@@ -7301,14 +7301,14 @@ unsafe fn terrain_plan(d: *mut Draw, t: *mut Json) {
         (*d).selected = false;
         let units = plan_units(PlanRef::from_raw(plan()));
         let mut labels = ContourLabels::new(PlanRef::from_raw(t), units);
-        let field = terrain_field(plan());
-        let dash = (*d).dash;
-        (*d).dash = 0;
-        visit_contours(field, t, units, |points, z, primary| {
-            contour_line(d, &mut labels, points, z, primary);
-        });
-        (*d).dash = dash;
-        terrain_free(field);
+        if let Some(ground) = acquire_terrain(PlanRef::from_raw(plan())) {
+            let dash = (*d).dash;
+            (*d).dash = 0;
+            visit_contours(ground.as_ptr(), t, units, |points, z, primary| {
+                contour_line(d, &mut labels, points, z, primary);
+            });
+            (*d).dash = dash;
+        }
     }
     if !show {
         return;
@@ -7484,16 +7484,15 @@ unsafe fn terrain_plan(d: *mut Draw, t: *mut Json) {
         }
     }
     if !(*d).dc.is_null() && (selected(t) as i32) != 0 && !cleared && !app().printing.get() {
-        let field: *mut TerrainField = terrain_field(plan());
-        let manual: bool =
-            (get(t, c"refPoint".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json));
-        if !field.is_null() || (manual as i32) != 0 {
+        let terrain = PlanRef::from_raw(t);
+        let manual = !terrain.field(c"refPoint").is_null();
+        let reference = if manual {
+            Some(terrain.field(c"refPoint").xy())
+        } else {
+            acquire_terrain(PlanRef::from_raw(plan())).map(|field| field.view().reference)
+        };
+        if let Some(pos) = reference {
             (*d).selected = false;
-            let pos: V = if (manual as i32) != 0 {
-                pt(t, c"refPoint".as_ptr().cast_mut())
-            } else {
-                (*field).reference
-            };
             let r: f64 = 6.0f64 / tool_zoom();
             let ink: u32 = rgb(12730636u32);
             elevation_mark(d, pos, r, ink, true);
@@ -7513,7 +7512,6 @@ unsafe fn terrain_plan(d: *mut Draw, t: *mut Json) {
                 true,
             );
         }
-        terrain_free(field);
     }
 }
 

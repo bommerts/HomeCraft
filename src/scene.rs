@@ -590,15 +590,14 @@ pub unsafe extern "C" fn catalog_mesh(s: *mut Scene, o: *mut Json, w: *mut Json,
         ) as i32)
             != 0
     {
-        base = landscape_height(
-            (*s).ground,
-            xy(o),
-            number(
-                settings((*s).plan),
-                c"grade".as_ptr().cast_mut(),
-                grade_height((*s).plan),
-            ),
-        ) + num(o, c"elevation".as_ptr().cast_mut());
+        let plan = PlanRef::from_raw((*s).plan);
+        let grade = plan.settings().number(c"grade", site_grade(plan));
+        let ground = (*s)
+            .ground
+            .as_ref()
+            .and_then(|header| TerrainView::read(header));
+        let object = PlanRef::from_raw(o);
+        base = ground.map_or(grade - 0.6, |g| g.landscape(object.xy())) + object.num(c"elevation");
     }
     if w.is_null() && !get(def, c"plant".as_ptr().cast_mut()).is_null() {
         plant_model(s, o, def, base);
@@ -1594,7 +1593,7 @@ mod output {
     /// A synchronous pass through a native scene. The material book can keep
     /// the current owner after drawing, so owners come from the plan. Temporary
     /// geometry can only supply points and cuts, never a material owner.
-    pub(super) struct SceneOutput<'a> {
+    pub(crate) struct SceneOutput<'a> {
         scene: std::ptr::NonNull<Scene>,
         plan: PlanRef<'a>,
         owner: PlanRef<'a>,
@@ -1606,7 +1605,7 @@ mod output {
         /// The scene and its callbacks satisfy scene_build for this pass. The
         /// initial owner is null or a node of the scene plan, which stays live
         /// through both this pass and any use of the resulting material book.
-        pub(super) unsafe fn bind(scene: *mut Scene, owner: *mut Json) -> Self {
+        pub(crate) unsafe fn bind(scene: *mut Scene, owner: *mut Json) -> Self {
             let ptr = std::ptr::NonNull::new(scene).expect("live scene");
             // SAFETY: the scene and owner belong to the active build. Do not
             // hold a reference to the scene across a call to the triangle sink.
@@ -1624,17 +1623,17 @@ mod output {
                 framing,
             }
         }
-        pub(super) fn plan(&self) -> PlanRef<'a> {
+        pub(crate) fn plan(&self) -> PlanRef<'a> {
             self.plan
         }
-        pub(super) fn owner(&self) -> PlanRef<'a> {
+        pub(crate) fn owner(&self) -> PlanRef<'a> {
             self.owner
         }
-        pub(super) fn framing(&self) -> bool {
+        pub(crate) fn framing(&self) -> bool {
             self.framing
         }
 
-        pub(super) fn part(
+        pub(crate) fn part(
             &mut self,
             collection: &std::ffi::CStr,
             index: Option<i32>,
@@ -1652,7 +1651,7 @@ mod output {
             }
         }
 
-        pub(super) fn material(&mut self, slot: &'static std::ffi::CStr, fallback: u32) -> u32 {
+        pub(crate) fn material(&mut self, slot: &'static std::ffi::CStr, fallback: u32) -> u32 {
             // SAFETY: only the saved drawing supplies the retained owner.
             unsafe {
                 finish(
@@ -1664,18 +1663,44 @@ mod output {
             }
         }
 
-        pub(super) fn beam(&mut self, a: V, b: V, width: f64, low: f64, high: f64, color: u32) {
+        pub(crate) fn surface(
+            &mut self,
+            slot: &'static std::ffi::CStr,
+            base: &std::ffi::CStr,
+            fallback: u32,
+        ) -> u32 {
+            // SAFETY: the book retains only the drawing owner and its own
+            // material entries. The base name is read during this call.
+            unsafe {
+                surface_finish(
+                    self.scene.as_ptr(),
+                    self.owner.as_ptr().cast_mut(),
+                    slot.as_ptr().cast_mut(),
+                    base.as_ptr().cast_mut(),
+                    fallback,
+                )
+            }
+        }
+
+        pub(crate) fn triangle(&mut self, a: V3, b: V3, c: V3, color: u32) {
+            // SAFETY: bind ties this pass to a writable scene with a live
+            // callback and context. No scene borrow crosses the callback.
+            let (sink, user) = unsafe { (self.scene.as_ref().triangle, self.scene.as_ref().user) };
+            unsafe { sink.emit(user, a, b, c, color) };
+        }
+
+        pub(crate) fn beam(&mut self, a: V, b: V, width: f64, low: f64, high: f64, color: u32) {
             self.block(beam_points(a, b, width), low, high, color);
         }
-        pub(super) fn block(&mut self, points: [V; 4], low: f64, high: f64, color: u32) {
+        pub(crate) fn block(&mut self, points: [V; 4], low: f64, high: f64, color: u32) {
             // SAFETY: bind guarantees the sink. All coordinates are copied.
             unsafe { block(self.scene.as_ptr(), points, low, high, color, color) }
         }
-        pub(super) fn panel(&mut self, points: &[V], top: f64, depth: f64, color: u32) {
+        pub(crate) fn panel(&mut self, points: &[V], top: f64, depth: f64, color: u32) {
             // SAFETY: the slice is read synchronously with no roof projection.
             unsafe { slab(self.scene.as_ptr(), points, top, depth, null_mut(), color) }
         }
-        pub(super) fn sheet(
+        pub(crate) fn sheet(
             &mut self,
             profile: &SheetProfile<'_>,
             top: f64,
@@ -1685,13 +1710,13 @@ mod output {
             // SAFETY: the sink receives only copied coordinates and colors.
             unsafe { draw_sheet(self.scene.as_ptr(), profile, top, depth, null_mut(), color) }
         }
-        pub(super) fn quad(&mut self, a: V3, b: V3, c: V3, d: V3, color: u32) {
+        pub(crate) fn quad(&mut self, a: V3, b: V3, c: V3, d: V3, color: u32) {
             // SAFETY: bind guarantees the sink. All coordinates are copied.
             unsafe { quad(self.scene.as_ptr(), a, b, c, d, color) }
         }
     }
 }
-use output::SceneOutput;
+pub(crate) use output::SceneOutput;
 
 fn vent_model(out: &mut SceneOutput<'_>, c: V, u: V, normal: V, top: f64, height: f64) {
     let p = add(c, mul(normal, 0.1));
@@ -6840,7 +6865,7 @@ struct SceneGeometry {
     scene: std::ptr::NonNull<Scene>,
     _stacks: Vec<Chimney>,
     previous: (*mut Chimney, i32),
-    owned_ground: *mut TerrainField,
+    owned_ground: Option<TerrainOwner>,
 }
 
 impl SceneGeometry {
@@ -6855,9 +6880,9 @@ impl SceneGeometry {
         let scene = unsafe { ptr.as_mut() };
         let mut stacks = unsafe { scene_chimneys(scene) };
         let owned_ground = if terrain && scene.ground.is_null() && !scene.framing {
-            unsafe { terrain_field(scene.plan) }
+            unsafe { acquire_terrain(PlanRef::from_raw(scene.plan)) }
         } else {
-            null_mut()
+            None
         };
         let previous = (scene.stacks, scene.nstacks);
         scene.nstacks = stacks.len() as i32;
@@ -6866,8 +6891,8 @@ impl SceneGeometry {
         } else {
             stacks.as_mut_ptr()
         };
-        if !owned_ground.is_null() {
-            scene.ground = owned_ground;
+        if let Some(field) = &owned_ground {
+            scene.ground = field.as_ptr();
         }
         Self {
             scene: ptr,
@@ -6887,11 +6912,9 @@ impl Drop for SceneGeometry {
         // SAFETY: the scene outlives this guard and no callback is active.
         let scene = unsafe { self.scene.as_mut() };
         (scene.stacks, scene.nstacks) = self.previous;
-        if !self.owned_ground.is_null() {
+        if self.owned_ground.is_some() {
+            // Detach before the last Rust owner can release the field.
             scene.ground = null_mut();
-            // SAFETY: bind took exactly one terrain reference. A field
-            // supplied by the caller is never recorded here.
-            unsafe { terrain_free(self.owned_ground) }
         }
     }
 }

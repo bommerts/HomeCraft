@@ -881,16 +881,18 @@ pub unsafe extern "C" fn draw_ground(
             c"cleared".as_ptr().cast_mut(),
         )
     {
-        let f: *mut TerrainField = if !(*s).ground.is_null() {
-            (*s).ground
+        let drawing = PlanRef::from_raw(p);
+        let held = if (*s).ground.is_null() {
+            acquire_terrain(drawing)
         } else {
-            terrain_field(p)
+            None
         };
-        if !f.is_null() {
-            z = fmin(z, terrain_bottom(f, get(p, c"terrain".as_ptr().cast_mut())));
-        }
-        if (*s).ground.is_null() {
-            terrain_free(f);
+        let ground = held
+            .as_ref()
+            .map(TerrainOwner::view)
+            .or_else(|| (*s).ground.as_ref().and_then(|h| TerrainView::read(h)));
+        if let Some(field) = ground {
+            z = fmin(z, field.bottom(drawing.field(c"terrain")));
         }
     }
     let center: V3 = V3 {

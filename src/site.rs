@@ -1,224 +1,287 @@
 use crate::*;
 use std::ffi::CStr;
+/// An opaque pointer in the native document. Only this module creates
+/// or releases the underlying Rust cache.
 #[repr(C)]
-#[derive(Copy, Clone, Default)]
 pub struct TerrainCache {
-    pub field: *mut TerrainField,
-    pub perimeter: *mut Json,
-    pub stamp: u64,
-    pub last_z: f64,
-    pub frozen: bool,
-    pub has_z: bool,
+    _opaque: [u8; 0],
 }
+
+/// Keeping the perimeter separate from the computed survey preserves
+/// handle identity during automatic rebuilds.
+#[derive(Default)]
+struct SurveyCache {
+    field: Option<TerrainOwner>,
+    perimeter: Option<json::Owned>,
+    stamp: u64,
+    last_z: Option<f64>,
+    frozen: bool,
+}
+
+fn surface_stamp(plan: PlanRef<'_>) -> u64 {
+    let t = plan.field(c"terrain");
+    let mut stamp = plan.settings().field(c"grade").stamp(0);
+    stamp = plan.property(c"foundation.grade").stamp(stamp);
+    for key in [
+        c"perimeter",
+        c"points",
+        c"lines",
+        c"modifiers",
+        c"breaks",
+        c"smoothing",
+        c"pad",
+        c"padMargin",
+        c"datum",
+        c"elevationMode",
+        c"surfaceAt",
+        c"refPoint",
+        c"quality",
+        c"triangles",
+        c"clipBuilding",
+    ] {
+        stamp = t.field(key).stamp(stamp);
+    }
+    stamp = first_site_floor(plan).field(c"id").stamp(stamp);
+    for key in [
+        c"walls",
+        c"wallTypes",
+        c"propertyLines",
+        c"paved",
+        c"terrainWalls",
+        c"fences",
+    ] {
+        stamp = plan.field(key).stamp(stamp);
+    }
+    stamp
+}
+
+impl SurveyCache {
+    fn clear(&mut self) {
+        self.field = None;
+        self.frozen = false;
+    }
+
+    fn refresh(&mut self, library: PlanRef<'_>, plan: PlanRef<'_>) -> Option<&TerrainOwner> {
+        let t = plan.field(c"terrain");
+        if t.is_null() || t.flag(c"cleared") {
+            self.clear();
+            return None;
+        }
+        let freeze = !t.option(c"autoRebuild", true);
+        if freeze && self.frozen && self.field.is_some() {
+            return self.field.as_ref();
+        }
+        let stamp = surface_stamp(plan);
+        if self.field.is_none() || self.stamp != stamp {
+            self.clear();
+            self.field = TerrainOwner::compute(library, plan);
+            self.stamp = stamp;
+        }
+        self.frozen = freeze;
+        self.field.as_ref()
+    }
+
+    fn commit(&mut self, library: PlanRef<'_>, plan: PlanRef<'_>) {
+        let t = plan.field(c"terrain");
+        if t.is_null() || t.flag(c"cleared") {
+            self.clear();
+        } else if !t.option(c"autoRebuild", true) {
+            self.refresh(library, plan);
+        } else {
+            self.frozen = false;
+        }
+    }
+
+    fn outdated(&self, plan: PlanRef<'_>) -> bool {
+        let t = plan.field(c"terrain");
+        !t.is_null()
+            && !t.flag(c"cleared")
+            && !t.option(c"autoRebuild", true)
+            && self.field.is_some()
+            && self.frozen
+            && self.stamp != surface_stamp(plan)
+    }
+
+    fn outline(&mut self, b: Bounds) -> &mut json::Owned {
+        let ring = self.perimeter.get_or_insert_with(json::Owned::empty_array);
+        let corners = [b.lo, v(b.hi.x, b.lo.y), b.hi, v(b.lo.x, b.hi.y)];
+        for (i, p) in corners.into_iter().enumerate() {
+            if (i as i32) < ring.view().count() {
+                ring.edit().at(i as i32).set_xy(p);
+            } else {
+                ring.edit().append_owned(owned_point(p));
+            }
+        }
+        ring
+    }
+}
+
+/// # Safety
+/// The supplied document owns its cache and no perimeter views are in use.
 #[no_mangle]
 pub unsafe extern "C" fn terrain_forget(d: *mut Document) {
-    if (*d).terrain_cache.is_null() {
+    let Some(doc) = (unsafe { d.as_mut() }) else {
         return;
+    };
+    let cache = std::mem::replace(&mut doc.terrain_cache, null_mut());
+    if !cache.is_null() {
+        // SAFETY: terrain_reset installed the sole boxed cache. Detach it
+        // before releasing the survey and the editable automatic perimeter.
+        unsafe { std::mem::drop(Box::from_raw(cache.cast::<SurveyCache>())) };
     }
-    terrain_free((*(*d).terrain_cache).field);
-    drop((*(*d).terrain_cache).perimeter);
-    free((*d).terrain_cache as *mut c_void);
-    (*d).terrain_cache = null_mut::<TerrainCache>();
 }
 
+/// # Safety
+/// Supply an editable document on its owning thread. No perimeter views
+/// survive a reset. Existing survey owners can continue to read their data.
 #[no_mangle]
 pub unsafe extern "C" fn terrain_reset(d: *mut Document) {
-    terrain_forget(d);
-    (*d).terrain_cache =
-        (resize(null_mut::<c_void>(), size_of::<TerrainCache>()) as *mut TerrainCache);
-    (*(*d).terrain_cache) = TerrainCache::default();
-    if !option(
-        get((*d).plan, c"terrain".as_ptr().cast_mut()),
-        c"autoRebuild".as_ptr().cast_mut(),
-        true,
-    ) {
-        terrain_rebuild(d);
-    }
-}
-
-unsafe fn surface_stamp(p: *mut Json) -> u64 {
-    let t: *mut Json = get(p, c"terrain".as_ptr().cast_mut());
-    let mut keys: [*mut i8; 15] = [
-        c"perimeter".as_ptr().cast_mut(),
-        c"points".as_ptr().cast_mut(),
-        c"lines".as_ptr().cast_mut(),
-        c"modifiers".as_ptr().cast_mut(),
-        c"breaks".as_ptr().cast_mut(),
-        c"smoothing".as_ptr().cast_mut(),
-        c"pad".as_ptr().cast_mut(),
-        c"padMargin".as_ptr().cast_mut(),
-        c"datum".as_ptr().cast_mut(),
-        c"elevationMode".as_ptr().cast_mut(),
-        c"surfaceAt".as_ptr().cast_mut(),
-        c"refPoint".as_ptr().cast_mut(),
-        c"quality".as_ptr().cast_mut(),
-        c"triangles".as_ptr().cast_mut(),
-        c"clipBuilding".as_ptr().cast_mut(),
-    ];
-    let mut stamp: u64 = json_stamp(0u64, get(settings(p), c"grade".as_ptr().cast_mut()));
-    stamp = json_stamp(stamp, property(p, c"foundation.grade".as_ptr().cast_mut()));
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 15]>() / size_of::<*mut i8>()) as i32)) {
-            stamp = json_stamp(stamp, get(t, keys[i as usize]));
-            i += 1;
-        }
-    }
-    let mut sets: [*mut i8; 6] = [
-        c"walls".as_ptr().cast_mut(),
-        c"wallTypes".as_ptr().cast_mut(),
-        c"propertyLines".as_ptr().cast_mut(),
-        c"paved".as_ptr().cast_mut(),
-        c"terrainWalls".as_ptr().cast_mut(),
-        c"fences".as_ptr().cast_mut(),
-    ];
-    stamp = json_stamp(stamp, get(site_floor(p), c"id".as_ptr().cast_mut()));
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
-            stamp = json_stamp(stamp, get(p, sets[i as usize]));
-            i += 1;
-        }
-    }
-    return stamp;
-}
-
-unsafe fn clear_field(cache: *mut TerrainCache) {
-    if cache.is_null() {
+    if d.is_null() {
         return;
     }
-    terrain_free((*cache).field);
-    (*cache).field = null_mut::<TerrainField>();
-    (*cache).frozen = false;
+    unsafe { terrain_forget(d) };
+    let mut cache = Box::<SurveyCache>::default();
+    let drawing = unsafe { PlanRef::from_raw((*d).plan) };
+    if !drawing.field(c"terrain").option(c"autoRebuild", true) {
+        cache.refresh(unsafe { PlanRef::from_raw(scene_library().data) }, drawing);
+    }
+    unsafe { (*d).terrain_cache = Box::into_raw(cache).cast() };
 }
 
-unsafe fn cached_field(d: *mut Document) -> *mut TerrainField {
-    let p: *mut Json = (*d).plan;
-    let t: *mut Json = get(p, c"terrain".as_ptr().cast_mut());
-    let cache: *mut TerrainCache = (*d).terrain_cache;
-    if cache.is_null() || t.is_null() || (flag(t, c"cleared".as_ptr().cast_mut()) as i32) != 0 {
-        clear_field(cache);
-        return null_mut::<TerrainField>();
-    }
-    let freeze: bool = !option(t, c"autoRebuild".as_ptr().cast_mut(), true);
-    if (freeze as i32) != 0 && ((*cache).frozen as i32) != 0 && !(*cache).field.is_null() {
-        return (*cache).field;
-    }
-    let stamp: u64 = surface_stamp(p);
-    if (*cache).field.is_null() || (*cache).stamp != stamp {
-        clear_field(cache);
-        (*cache).field = terrain_compute(p);
-        (*cache).stamp = stamp;
-    }
-    (*cache).frozen = freeze;
-    return (*cache).field;
-}
-
+/// # Safety
+/// The document owns a writable cache and its plan remains readable.
 #[no_mangle]
 pub unsafe extern "C" fn terrain_rebuild(d: *mut Document) {
-    clear_field((*d).terrain_cache);
-    cached_field(d);
+    let Some(doc) = (unsafe { d.as_ref() }) else {
+        return;
+    };
+    if let Some(cache) = unsafe { doc.terrain_cache.cast::<SurveyCache>().as_mut() } {
+        cache.clear();
+        let (library, plan) = unsafe {
+            (
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(doc.plan),
+            )
+        };
+        cache.refresh(library, plan);
+    }
 }
 
+/// # Safety
+/// On the document thread the cache is writable and the plan is readable.
 #[no_mangle]
 pub unsafe extern "C" fn terrain_commit(d: *mut Document) {
-    let cache: *mut TerrainCache = (*d).terrain_cache;
-    if cache.is_null() {
+    let Some(doc) = (unsafe { d.as_ref() }) else {
         return;
-    }
-    let t: *mut Json = get((*d).plan, c"terrain".as_ptr().cast_mut());
-    if t.is_null() || (flag(t, c"cleared".as_ptr().cast_mut()) as i32) != 0 {
-        clear_field(cache);
-    } else if !option(t, c"autoRebuild".as_ptr().cast_mut(), true) {
-        cached_field(d);
-    } else {
-        (*cache).frozen = false;
+    };
+    if let Some(cache) = unsafe { doc.terrain_cache.cast::<SurveyCache>().as_mut() } {
+        let (library, plan) = unsafe {
+            (
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(doc.plan),
+            )
+        };
+        cache.commit(library, plan);
     }
 }
 
+/// # Safety
+/// The document, cache and plan must be readable for this call.
 #[no_mangle]
 pub unsafe extern "C" fn terrain_outdated(d: *mut Document) -> bool {
-    let c: *mut TerrainCache = (*d).terrain_cache;
-    let t: *mut Json = get((*d).plan, c"terrain".as_ptr().cast_mut());
-    return !t.is_null()
-        && !flag(t, c"cleared".as_ptr().cast_mut())
-        && !option(t, c"autoRebuild".as_ptr().cast_mut(), true)
-        && !c.is_null()
-        && !(*c).field.is_null()
-        && ((*c).frozen as i32) != 0
-        && (*c).stamp != surface_stamp((*d).plan);
+    let Some(doc) = (unsafe { d.as_ref() }) else {
+        return false;
+    };
+    unsafe { doc.terrain_cache.cast::<SurveyCache>().as_ref() }
+        .is_some_and(|cache| cache.outdated(unsafe { PlanRef::from_raw(doc.plan) }))
 }
 
-// Editing an automatic boundary fixes it in place. Reading its handles must
-// leave it automatic so later additions can still expand the site.
-
+/// # Safety
+/// Supply a readable terrain on the editor thread. The returned borrowed
+/// perimeter expires when the drawing is changed or the cache is reset.
 #[no_mangle]
 pub unsafe extern "C" fn site_perimeter(t: *mut Json) -> *mut Json {
-    let pts: *mut Json = get(t, c"perimeter".as_ptr().cast_mut());
-    let c: *mut TerrainCache = app().doc.get().terrain_cache;
-    if c.is_null()
-        || t.is_null()
-        || t != get(plan(), c"terrain".as_ptr().cast_mut())
-        || count(pts) >= 3
-    {
-        return pts;
+    if t.is_null() || !editor_available() {
+        return null_mut();
     }
-    let b: Bounds = site_perimeter_bounds(plan());
+    let (terrain, drawing) = unsafe { (PlanRef::from_raw(t), PlanRef::from_raw(plan())) };
+    let pts = terrain.field(c"perimeter");
+    let cache = app().doc.get().terrain_cache.cast::<SurveyCache>();
+    if cache.is_null() || !terrain.same_node(drawing.field(c"terrain")) || pts.count() >= 3 {
+        return pts.as_ptr().cast_mut();
+    }
+    let b = site_extent(
+        unsafe { PlanRef::from_raw(scene_library().data) },
+        drawing,
+        true,
+    );
     if !b.valid {
-        return null_mut::<Json>();
+        return null_mut();
     }
-    let mut q: [V; 4] = [b.lo, v(b.hi.x, b.lo.y), b.hi, v(b.lo.x, b.hi.y)];
-    if (*c).perimeter.is_null() {
-        (*c).perimeter = node(ARRAY);
+    // SAFETY: editing only the automatic outline leaves the plan unchanged.
+    unsafe { &mut *cache }.outline(b).as_mut_ptr()
+}
+
+/// # Safety
+/// The plan and current scene catalog remain readable. Access to the
+/// active document's terrain cache is exclusive for this computation.
+pub(crate) unsafe fn acquire_terrain(drawing: PlanRef<'_>) -> Option<TerrainOwner> {
+    if !rendering_copy() && !editor_available() {
+        return None;
     }
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[V; 4]>() / size_of::<V>()) as i32)) {
-            if i < count((*c).perimeter) {
-                setxy(at((*c).perimeter, i), q[i as usize]);
-            } else {
-                push((*c).perimeter, point(q[i as usize]));
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    if !rendering_copy() {
+        let doc = app().doc.get();
+        if drawing.as_ptr() == doc.plan {
+            // SAFETY: the cache is separate from the plan. Refresh does
+            // not call the UI or hand out a reference to the cache.
+            if let Some(cache) = unsafe { doc.terrain_cache.cast::<SurveyCache>().as_mut() } {
+                return cache.refresh(library, drawing)?.retain();
             }
-            i += 1;
         }
     }
-    return (*c).perimeter;
+    TerrainOwner::compute(library, drawing)
 }
 
+/// # Safety
+/// Supply a readable drawing. The caller releases the returned reference
+/// with terrain_free on the same thread.
 #[no_mangle]
 pub unsafe extern "C" fn terrain_field(p: *mut Json) -> *mut TerrainField {
-    if rendering_copy() || p != app().doc.get().plan || app().doc.get().terrain_cache.is_null() {
-        return terrain_compute(p);
-    }
-    let f: *mut TerrainField = cached_field(app().doc.as_ptr());
-    if !f.is_null() {
-        (*f).refs += 1;
-    }
-    return f;
+    unsafe { acquire_terrain(PlanRef::from_raw(p)) }.map_or(null_mut(), TerrainOwner::into_raw)
 }
 
+/// # Safety
+/// On the editor thread, the plan and its cache are available for reading.
 #[no_mangle]
 pub unsafe extern "C" fn site_default_elevation(q: V) -> f64 {
-    let cache: *mut TerrainCache = app().doc.get().terrain_cache;
-    if !cache.is_null() && ((*cache).has_z as i32) != 0 {
-        return (*cache).last_z;
+    if !editor_available() {
+        return 0.;
     }
-    let f: *mut TerrainField = terrain_field(plan());
-    let z: f64 = terrain_value(f, q);
-    terrain_free(f);
-    return if units(plan()) >= MM {
-        (round(z * 2.54f64) / 2.54f64)
+    let doc = app().doc.get();
+    if let Some(z) =
+        unsafe { doc.terrain_cache.cast::<SurveyCache>().as_ref() }.and_then(|cache| cache.last_z)
+    {
+        return z;
+    }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let z = unsafe { acquire_terrain(drawing) }.map_or(0., |owner| owner.view().value(q));
+    if plan_units(drawing) >= MM {
+        round(z * 2.54) / 2.54
     } else {
         round(z)
-    };
+    }
 }
 
+/// # Safety
+/// The editor thread owns the current cache and may update it.
 #[no_mangle]
 pub unsafe extern "C" fn site_last_elevation(z: f64) {
-    let cache: *mut TerrainCache = app().doc.get().terrain_cache;
-    if !cache.is_null() {
-        (*cache).last_z = z;
-        (*cache).has_z = true;
+    if !editor_available() {
+        return;
+    }
+    if let Some(cache) = unsafe { app().doc.get().terrain_cache.cast::<SurveyCache>().as_mut() } {
+        cache.last_z = Some(z);
     }
 }
 
@@ -1849,9 +1912,9 @@ pub unsafe extern "C" fn site_click(p: V) -> bool {
     }
     let t: *mut Json = terrain_edit();
     let q: V = snap_position(p, false, false, false, false);
-    let f: *mut TerrainField = terrain_field(plan());
-    let height: f64 = site_height(f, q, grade_height(plan()));
-    terrain_free(f);
+    let drawing = PlanRef::from_raw(plan());
+    let height =
+        acquire_terrain(drawing).map_or_else(|| site_grade(drawing), |g| g.view().site_height(q));
     setpt(t, c"refPoint".as_ptr().cast_mut(), q);
     setnum(
         t,
@@ -2255,24 +2318,21 @@ pub unsafe extern "C" fn terrain_settings() -> bool {
     setnum(draft, c"grade".as_ptr().cast_mut(), grade);
     let metric: bool = units(plan()) >= MM;
     let cleared: bool = flag(t, c"cleared".as_ptr().cast_mut());
-    let field: *mut TerrainField = terrain_field(plan());
-    describe_terrain(draft, t, field);
-    let ref_: V = if !get(t, c"refPoint".as_ptr().cast_mut()).is_null() {
-        pt(t, c"refPoint".as_ptr().cast_mut())
+    let held = acquire_terrain(PlanRef::from_raw(plan()));
+    describe_terrain(
+        draft,
+        t,
+        held.as_ref().map_or(null_mut(), TerrainOwner::as_ptr),
+    );
+    let field = held.as_ref().map(TerrainOwner::view);
+    let saved = PlanRef::from_raw(t).field(c"refPoint");
+    let ref_ = if !saved.is_null() {
+        saved.xy()
     } else {
-        (if !field.is_null() {
-            (*field).reference
-        } else {
-            v(0.0f64, 0.0f64)
-        })
+        field.map_or(V::default(), |f| f.reference)
     };
-    let z: f64 = if !field.is_null() {
-        (*field).datum
-    } else {
-        0.0f64
-    };
-    let here: f64 = site_height(field, ref_, num(draft, c"grade".as_ptr().cast_mut()));
-    terrain_free(field);
+    let z = field.map_or(0., |g| g.datum);
+    let here = field.map_or(grade, |g| g.site_height(ref_));
     let mats: *mut Json = property(scene_library().data, c"site.materials".as_ptr().cast_mut());
     let mut fields: [Setting; 54] = [Setting { page: wide_ptr!("Terrain"), path: c"grade".as_ptr().cast_mut(), label: wide_ptr!("Finished grade"), type_: DISTANCE, initial:   -12i32  as f64 , min:   -120000i32  as f64 , max: 120000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"elevationMode".as_ptr().cast_mut(), label: wide_ptr!("Elevation reference"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Automatic|reference=Reference point|contour0=Zero contour|pad=Building pad elevation".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"datum".as_ptr().cast_mut(), label: wide_ptr!("Building pad elevation"), type_: DISTANCE, initial: z, min:  -10000000.0f64 , max: 10000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"surfaceAt".as_ptr().cast_mut(), label: wide_ptr!("Reference height"), type_: DISTANCE, initial: num(draft, c"grade".as_ptr().cast_mut()), min:  -10000000.0f64 , max: 10000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"pad".as_ptr().cast_mut(), label: wide_ptr!("Flatten under building"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"padMargin".as_ptr().cast_mut(), label: wide_ptr!("Pad margin"), type_: DISTANCE, initial: 60.0f64, min: 0.0f64, max: 100000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"clipBuilding".as_ptr().cast_mut(), label: wide_ptr!("Cut around buildings"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"automaticBounds".as_ptr().cast_mut(), label: wide_ptr!("Automatic perimeter"), type_: CHECK_BOX, initial: (((count(get(t, c"perimeter".as_ptr().cast_mut())) < 3) as i32) as f64), ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"autoRebuild".as_ptr().cast_mut(), label: wide_ptr!("Auto rebuild terrain"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Reference"), path: c"_status".as_ptr().cast_mut(), label: wide_ptr!("Status"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Reference"), path: c"_range".as_ptr().cast_mut(), label: wide_ptr!("Elevation range"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Reference"), path: c"_datum".as_ptr().cast_mut(), label: wide_ptr!("Current pad elevation"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Reference"), path: c"_x".as_ptr().cast_mut(), label: wide_ptr!("Reference X"), type_: DISTANCE, initial:  ref_ .x, min:  -10000000.0f64 , max: 10000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Reference"), path: c"_y".as_ptr().cast_mut(), label: wide_ptr!("Reference Y"), type_: DISTANCE, initial:  ref_ .y, min:  -10000000.0f64 , max: 10000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Reference"), path: c"_outside".as_ptr().cast_mut(), label: wide_ptr!("Items outside perimeter"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Reference"), path: c"_fit".as_ptr().cast_mut(), label: wide_ptr!("Fit perimeter to building"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Reference"), path: c"_rebuild".as_ptr().cast_mut(), label: wide_ptr!("Rebuild on OK"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Surface"), path: c"quality".as_ptr().cast_mut(), label: wide_ptr!("Mesh quality"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"low=Low|medium=Medium|high=High|custom=Custom".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Surface"), path: c"triangles".as_ptr().cast_mut(), label: wide_ptr!("Custom triangle target"), type_: INTEGER, initial: 32000.0f64, min: 200.0f64, max: 124000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Surface"), path: c"smoothing".as_ptr().cast_mut(), label: wide_ptr!("Surface smoothing"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"linear=Linear|low=Low|medium=Medium|high=High".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Surface"), path: c"material".as_ptr().cast_mut(), label: wide_ptr!("Material"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("Surface"), path: c"skirtMaterial".as_ptr().cast_mut(), label: wide_ptr!("Skirt material"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("Surface"), path: c"skirt".as_ptr().cast_mut(), label: wide_ptr!("Skirt depth"), type_: DISTANCE, initial: 24.0f64, min: 0.0f64, max: 1000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Surface"), path: c"skirtMode".as_ptr().cast_mut(), label: wide_ptr!("Skirt bottom"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"flat=Flat|follow=Follow terrain".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Contours"), path: c"showContours".as_ptr().cast_mut(), label: wide_ptr!("Show contours"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Contours"), path: c"contourInterval".as_ptr().cast_mut(), label: wide_ptr!("Contour interval"), type_: POSITIVE, initial:  if  (metric as i32) != 0  { (250.0f64 / 25.4f64) } else { 12.0f64 } , min: 0.1f64, max: 1000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Contours"), path: c"primaryEvery".as_ptr().cast_mut(), label: wide_ptr!("Primary every"), type_: INTEGER, initial:  (if  (metric as i32) != 0  { 4 } else { 5 }) as f64 , min: 1.0f64, max: 1000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Contours"), path: c"contourOffset".as_ptr().cast_mut(), label: wide_ptr!("Contour offset"), type_: DISTANCE, initial: 0.0f64, min:  -10000000.0f64 , max: 10000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Contours"), path: c"labelContours".as_ptr().cast_mut(), label: wide_ptr!("Label contours"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Contours"), path: c"labelSecondary".as_ptr().cast_mut(), label: wide_ptr!("Label secondary"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Contours"), path: c"highlightNegative".as_ptr().cast_mut(), label: wide_ptr!("Highlight negative"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Contours"), path: c"labelUnits".as_ptr().cast_mut(), label: wide_ptr!("Label units"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Plan units|ft=Decimal feet|in=Feet and inches|m=Meters|mm=Millimeters".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Contours"), path: c"contourSmoothing".as_ptr().cast_mut(), label: wide_ptr!("Smoothing passes"), type_: INTEGER, initial: 1.0f64, min: 0.0f64, max: 6.0f64, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"lineColor".as_ptr().cast_mut(), label: wide_ptr!("Perimeter color"), type_: HEX_COLOR, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"lineWeight".as_ptr().cast_mut(), label: wide_ptr!("Line weight"), type_: INTEGER, initial: 2.0f64, min: 1.0f64, max: 12.0f64, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"linePattern".as_ptr().cast_mut(), label: wide_ptr!("Line pattern"), type_: CHOICE, initial: 2.0f64, min: 0.0f64, max: 0.0f64, options: c"solid=Solid|dashed=Dashed|dash-dot=Dash-dot".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"fill".as_ptr().cast_mut(), label: wide_ptr!("Fill terrain"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"fillColor".as_ptr().cast_mut(), label: wide_ptr!("Fill color"), type_: HEX_COLOR, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"showLabel".as_ptr().cast_mut(), label: wide_ptr!("Show label"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"labelText".as_ptr().cast_mut(), label: wide_ptr!("Label"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"description".as_ptr().cast_mut(), label: wide_ptr!("Description"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"comments".as_ptr().cast_mut(), label: wide_ptr!("Comments"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Measurements"), path: c"_length".as_ptr().cast_mut(), label: wide_ptr!("Perimeter"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Measurements"), path: c"_area".as_ptr().cast_mut(), label: wide_ptr!("Area"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Measurements"), path: c"_volume".as_ptr().cast_mut(), label: wide_ptr!("Volume"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Measurements"), path: c"_edges".as_ptr().cast_mut(), label: wide_ptr!("Perimeter edges"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Measurements"), path: c"_triangles".as_ptr().cast_mut(), label: wide_ptr!("Surface triangles"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Measurements"), path: c"_size".as_ptr().cast_mut(), label: wide_ptr!("Triangle size"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Elevation data"), path: c"_points".as_ptr().cast_mut(), label: wide_ptr!("Elevation points"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Elevation data"), path: c"_lines".as_ptr().cast_mut(), label: wide_ptr!("Lines and regions"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Elevation data"), path: c"_breaks".as_ptr().cast_mut(), label: wide_ptr!("Terrain breaks"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Elevation data"), path: c"_mods".as_ptr().cast_mut(), label: wide_ptr!("Modifiers and holes"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Elevation data"), path: c"_defaultContours".as_ptr().cast_mut(), label: wide_ptr!("Reset contour spacing"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Elevation data"), path: c"_remove".as_ptr().cast_mut(), label: wide_ptr!("Remove elevation data"), type_: CHECK_BOX, ..Default::default() }];
     let mut ui: Inspector = Inspector {
@@ -4119,6 +4179,58 @@ pub unsafe extern "C" fn site_specification(o: *mut Json) -> bool {
 #[cfg(test)]
 mod site_tests {
     use super::*;
+
+    #[test]
+    fn readers_keep_their_survey_across_freeze_rebuild_and_close() {
+        let mut plan = json::Owned::from_bytes(
+            br#"{
+            "terrain":{"autoRebuild":false,"quality":"low",
+            "perimeter":[{"x":0,"y":0},{"x":100,"y":0},{"x":100,"y":100},{"x":0,"y":100}]},
+            "settings":{"grade":-12}
+        }"#,
+        )
+        .unwrap();
+        let mut cache = SurveyCache::default();
+        let first = cache
+            .refresh(PlanRef::empty(), plan.view())
+            .unwrap()
+            .retain()
+            .unwrap();
+        plan.edit().field(c"settings").set_number(c"grade", -3.);
+        assert!(cache.outdated(plan.view()));
+        let keep = cache.refresh(PlanRef::empty(), plan.view()).unwrap();
+        assert_eq!(keep.as_ptr(), first.as_ptr());
+        cache.clear();
+        let changed = cache
+            .refresh(PlanRef::empty(), plan.view())
+            .unwrap()
+            .retain()
+            .unwrap();
+        assert!(!cache.outdated(plan.view()));
+        std::mem::drop((cache, plan));
+        assert_eq!(first.view().grade, -12.);
+        assert_eq!(changed.view().grade, -3.);
+        assert_ne!(changed.as_ptr(), first.as_ptr());
+        assert_eq!(first.view().perimeter.count(), 4);
+        assert!(first.view().inside(v(50., 50.)));
+    }
+
+    #[test]
+    fn automatic_perimeter_moves_without_replacing_grip_nodes() {
+        let mut cache = SurveyCache::default();
+        let mut bounds = Bounds {
+            valid: true,
+            lo: v(-10., -20.),
+            hi: v(10., 20.),
+        };
+        let corner = cache.outline(bounds).view().at(0).as_ptr();
+        cache.clear();
+        bounds.lo = v(-40., -60.);
+        let changed = cache.outline(bounds).view();
+        assert_eq!(changed.count(), 4);
+        assert_eq!(changed.at(0).as_ptr(), corner);
+        assert_eq!(dist(changed.at(0).xy(), bounds.lo), 0.);
+    }
 
     #[test]
     fn moving_a_gate_stops_before_the_next_gate_and_at_path_ends() {

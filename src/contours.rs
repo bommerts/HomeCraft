@@ -654,13 +654,8 @@ unsafe fn contour_paths(f: *mut TerrainField, settings: ContourSettings) -> Opti
             return Some(Rc::clone(current));
         }
     }
-    let (grid, heights, rings) = unsafe {
-        (
-            TerrainGrid::of(f),
-            terrain_heights(field),
-            PlanRef::from_raw(field.rings),
-        )
-    };
+    let (grid, heights) = unsafe { terrain_heights(field) }?;
+    let rings = unsafe { PlanRef::from_raw(field.rings) };
     let map = Rc::new(ContourMap::trace(
         settings,
         grid,

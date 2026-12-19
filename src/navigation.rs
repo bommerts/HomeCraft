@@ -897,16 +897,21 @@ unsafe fn draw_placement(hit: PaintHit, pos: V, index: i32) {
             room: -1i32,
             ..Default::default()
         };
-        if !get(app().item.get(), c"plant".as_ptr().cast_mut()).is_null() {
-            s.ground = terrain_field(p);
-        }
+        let terrain = if !PlanRef::from_raw(app().item.get())
+            .field(c"plant")
+            .is_null()
+        {
+            acquire_terrain(PlanRef::from_raw(p))
+        } else {
+            None
+        };
+        s.ground = terrain.as_ref().map_or(null_mut(), TerrainOwner::as_ptr);
         let base: f64 = num(l, c"elevation".as_ptr().cast_mut())
             + room_offset(p, l, &raw mut f, xy(o))
             + num(o, c"elevation".as_ptr().cast_mut());
         glBegin(4u32);
         object_model(&raw mut s, o, base);
         glEnd();
-        terrain_free(s.ground);
         if old != index {
             free_faces(&raw mut f);
         }

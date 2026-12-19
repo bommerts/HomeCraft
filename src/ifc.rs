@@ -4012,16 +4012,15 @@ unsafe fn faceset(w: *mut Writer, t: &Tessellation, closed: bool, kind: i32) -> 
     return item;
 }
 
-unsafe fn ground_mesh(w: *mut Writer, field: *mut TerrainField) -> i32 {
-    if field.is_null() || count((*field).perimeter) < 3 || !(*field).box_.valid {
+unsafe fn ground_mesh(w: *mut Writer, field: Option<TerrainView<'_>>) -> i32 {
+    let Some(field) = field else {
+        return 0;
+    };
+    if field.perimeter.count() < 3 || !field.bounds.valid {
         return 0;
     }
-    let t = grid_mesh(
-        (*field).box_,
-        |p| terrain_inside(field, p),
-        |p| site_height(field, p, 0.0f64),
-    );
-    return faceset(w, &t, false, IS_GROUND);
+    let t = grid_mesh(field.bounds, |p| field.inside(p), |p| field.site_height(p));
+    unsafe { faceset(w, &t, false, IS_GROUND) }
 }
 
 /// Cover a box with triangles, keeping those whose middle is `inside`. Points
@@ -4069,7 +4068,7 @@ fn grid_mesh(area: Bounds, inside: impl Fn(V) -> bool, height: impl Fn(V) -> f64
     t
 }
 
-unsafe fn site_shape_ifc(w: *mut Writer, field: *mut TerrainField) -> i32 {
+unsafe fn site_shape_ifc(w: *mut Writer, field: Option<TerrainView<'_>>) -> i32 {
     let mut reps: [i32; 2] = [0; 2];
     let mut n: i32 = 0;
     let terrain: i32 = ground_mesh(w, field);
@@ -4221,7 +4220,12 @@ fn trunk_mesh(radius: f64, height: f64) -> Tessellation {
     t
 }
 
-unsafe fn paving_solid(w: *mut Writer, o: *mut Json, field: *mut TerrainField, grade: f64) -> i32 {
+unsafe fn paving_solid(
+    w: *mut Writer,
+    o: *mut Json,
+    field: Option<TerrainView<'_>>,
+    grade: f64,
+) -> i32 {
     let mut q = paving_points(PlanRef::from_raw(o));
     if !(3..=MAX_POINTS as usize).contains(&q.len()) {
         return 0;
@@ -4234,7 +4238,8 @@ unsafe fn paving_solid(w: *mut Writer, o: *mut Json, field: *mut TerrainField, g
         return 0;
     }
     let depth: f64 = fmax(1.0f64, number(o, c"thickness".as_ptr().cast_mut(), 4.0f64));
-    let t = paving_mesh(&q, depth, |p| paving_height(field, o, p, grade));
+    let item = PlanRef::from_raw(o);
+    let t = paving_mesh(&q, depth, |p| paved_surface(field, item, p, grade));
     return faceset(w, &t, true, IS_PAVING);
 }
 
@@ -4309,7 +4314,7 @@ fn paving_mesh(q: &[V], depth: f64, height: impl Fn(V) -> f64) -> Tessellation {
     t
 }
 
-unsafe fn export_site(w: *mut Writer, field: *mut TerrainField) {
+unsafe fn export_site(w: *mut Writer, field: Option<TerrainView<'_>>) {
     let p: *mut Json = plan();
     let site: *mut Json = get(scene_library().data, c"site".as_ptr().cast_mut());
     let paved: *mut Json = get(p, c"paved".as_ptr().cast_mut());
@@ -4402,8 +4407,8 @@ unsafe fn export_site(w: *mut Writer, field: *mut TerrainField) {
                         w,
                         a,
                         b,
-                        site_height(field, a, grade),
-                        site_height(field, b, grade),
+                        field.map_or(grade, |g| g.site_height(a)),
+                        field.map_or(grade, |g| g.site_height(b)),
                         h,
                         thick,
                         IS_FENCE,
@@ -4496,7 +4501,7 @@ unsafe fn export_site(w: *mut Writer, field: *mut TerrainField) {
                     ) as i32)
                         != 0;
                 let z: f64 = if (ground as i32) != 0 {
-                    site_height(field, xy(o), grade)
+                    field.map_or(grade, |g| g.site_height(xy(o)))
                 } else {
                     (num(l, c"elevation".as_ptr().cast_mut())
                         + num(o, c"elevation".as_ptr().cast_mut()))
@@ -4807,11 +4812,12 @@ unsafe fn building_model(
     properties(&raw mut w, project, c"O3HD_Plan".as_ptr().cast_mut(), &data);
     w.site_pl = local(&raw mut w, 0, zero, 0.0f64, east);
     let site: bool = include_part(&raw mut w, c"site".as_ptr().cast_mut());
-    let field: *mut TerrainField = (if (site as i32) != 0 {
-        terrain_field(plan())
+    let held = if site {
+        acquire_terrain(PlanRef::from_raw(plan()))
     } else {
-        null_mut::<TerrainField>()
-    });
+        None
+    };
+    let field = held.as_ref().map(TerrainOwner::view);
     let shape0: i32 = if (site as i32) != 0 {
         site_shape_ifc(&raw mut w, field)
     } else {
@@ -4839,7 +4845,7 @@ unsafe fn building_model(
     fputc(44, f);
     compound_angle(f, cfg, c"longitude".as_ptr().cast_mut(), 180.0f64);
     fputs(c",0.,$,$);\n".as_ptr().cast_mut(), f);
-    if (site as i32) != 0 && !field.is_null() {
+    if field.is_some() {
         write_design(
             &raw mut w,
             w.site,
@@ -4952,7 +4958,6 @@ unsafe fn building_model(
     if (site as i32) != 0 && !w.failed {
         export_site(&raw mut w, field);
     }
-    terrain_free(field);
     export_assemblies(&raw mut w);
     fputs(c"ENDSEC;\nEND-ISO-10303-21;\n".as_ptr().cast_mut(), f);
     if !summary.is_null() {

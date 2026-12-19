@@ -17500,7 +17500,13 @@ static void test_terrain_rebuild(void) {
     site_last_elevation(124);
     CLOSE_TO(site_default_elevation(v(0, 0)), 124);
     select_one(NULL);
+    TerrainField *held = terrain_field(p);
+    CHECK(held && held->refs == 2);
+    double saved_height = terrain_value(held, v(100, 60));
     release_doc(&app.doc);
+    CHECK(held->refs == 1 && count(held->perimeter) == 4);
+    CLOSE_TO(terrain_value(held, v(100, 60)), saved_height);
+    terrain_free(held);
     CHECK(load_doc(&app.doc, empty_plan()));
     CHECK(site_command(SITE_BOUNDARY) && app.sel == get(plan(), "terrain") && app.tool == SELECT_TOOL);
     CLOSE_TO(site_default_elevation(v(0, 0)), 0);

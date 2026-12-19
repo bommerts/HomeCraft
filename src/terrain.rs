@@ -4,8 +4,8 @@
 //! Plans and scenes arrive as raw pointers through the C interface. Each entry
 //! point copies the outlines it needs, and the solver works on owned buffers.
 use crate::*;
-use std::cmp::Ordering;
 use std::ffi::{CStr, CString};
+use std::{cell::Cell, cmp::Ordering, rc::Rc};
 
 const MAX_SAMPLES: usize = 320;
 const DENSE_SAMPLES: usize = 6000;
@@ -20,10 +20,9 @@ const NO_BOUNDS: Bounds = Bounds {
     valid: false,
 };
 
-/// The graded profile along one paved path. The field owns a list of these,
-/// newest first.
+/// A graded road profile. The survey owns a vector in drawing order.
+#[derive(Clone)]
 struct TerrainBand {
-    next: Option<Box<TerrainBand>>,
     id: CString,
     points: Vec<V>,
     ds: f64,
@@ -36,12 +35,6 @@ struct Sample {
     p: V,
     z: f64,
     t: f64,
-}
-
-/// The JSON lookups only read their key, though the C interface takes it as
-/// a mutable pointer.
-const fn key(name: &CStr) -> *mut i8 {
-    name.as_ptr().cast_mut()
 }
 
 /// Order numbers without separating the two zeros.
@@ -715,16 +708,20 @@ pub(crate) struct TerrainGrid {
 }
 
 impl TerrainGrid {
-    /// # Safety
-    /// `f` must point to a live field, whose grid sizes are positive.
-    pub(crate) unsafe fn of(f: *const TerrainField) -> Self {
-        Self {
-            lo: (*f).box_.lo,
-            dx: (*f).dx,
-            dy: (*f).dy,
-            nx: (*f).nx as usize,
-            ny: (*f).ny as usize,
+    pub(crate) fn read(field: &TerrainField) -> Option<Self> {
+        let nx = usize::try_from(field.nx).ok()?;
+        let ny = usize::try_from(field.ny).ok()?;
+        let nodes = nx.checked_add(1)?.checked_mul(ny.checked_add(1)?)?;
+        if nx == 0 || ny == 0 || nodes > isize::MAX as usize / size_of::<f64>() {
+            return None;
         }
+        Some(Self {
+            lo: field.box_.lo,
+            dx: field.dx,
+            dy: field.dy,
+            nx,
+            ny,
+        })
     }
 
     pub(crate) fn stride(&self) -> usize {
@@ -768,58 +765,171 @@ impl TerrainGrid {
 }
 
 /// # Safety
-/// `f` must point to a live field from `terrain_compute`. The field must not
-/// be released while the heights are in use.
-pub(crate) unsafe fn terrain_heights(f: &TerrainField) -> &[f64] {
-    std::slice::from_raw_parts(f.z, TerrainGrid::of(f).nodes())
+/// A non-null height pointer addresses the row-major grid in this header.
+/// Its allocation must remain readable throughout the returned borrow.
+pub(crate) unsafe fn terrain_heights(field: &TerrainField) -> Option<(TerrainGrid, &[f64])> {
+    let grid = TerrainGrid::read(field)?;
+    if field.z.is_null() {
+        return None;
+    }
+    // SAFETY: read checked the dimensions and byte length. The field
+    // owns the indicated number of samples for the lifetime of this view.
+    let heights = unsafe { std::slice::from_raw_parts(field.z, grid.nodes()) };
+    Some((grid, heights))
 }
 
 fn smooth(x: f64) -> f64 {
-    let x = clamp(x, 0.0, 1.0);
-    x * x * (3.0 - 2.0 * x)
+    let x = clamp(x, 0., 1.);
+    x * x * (3. - 2. * x)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn terrain_value(f: *mut TerrainField, at0: V) -> f64 {
-    if f.is_null() {
-        return 0.0;
-    }
-    TerrainGrid::of(f).value(terrain_heights(&*f), at0)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn site_height(f: *mut TerrainField, at0: V, fallback: f64) -> f64 {
-    if f.is_null() {
-        return fallback;
-    }
-    (terrain_value(f, at0) + (*f).grade) - (*f).datum
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn landscape_height(f: *mut TerrainField, mut q: V, grade: f64) -> f64 {
-    if !f.is_null() && count((*f).perimeter) >= 3 && !in_outline((*f).perimeter, q) {
-        let mut on = ORIGIN;
-        let d = site_project((*f).perimeter, true, q, null_mut(), &mut on, null_mut());
-        if d > 1e-07 {
-            q = add(on, mul(sub(on, q), 0.5 / d));
-        }
-    }
-    site_height(f, q, grade) - 0.6
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn terrain_bottom(f: *mut TerrainField, t: *mut Json) -> f64 {
-    ((*f).low + (*f).grade) - (*f).datum - 0.6 - number(t, key(c"skirt"), 24.0) - 1.0
-}
-
-/// Interpolate a profile with a height every `ds` along a path.
+/// Interpolate a profile with a height every ds along a path.
 fn profile_height(z: &[f64], ds: f64, s: f64) -> f64 {
     let n = z.len() - 1;
-    let t = clamp(s / ds, 0.0, n as f64);
+    let t = clamp(s / ds, 0., n as f64);
     let k = (t as usize).min(n - 1);
     z[k] + (z[k + 1] - z[k]) * (t - k as f64)
 }
 
+/// Immutable survey data. A query does not borrow the mutable contour
+/// cache or reference count in the native header.
+#[derive(Clone, Copy)]
+pub(crate) struct TerrainView<'a> {
+    pub(crate) bounds: Bounds,
+    pub(crate) grid: TerrainGrid,
+    pub(crate) heights: &'a [f64],
+    pub(crate) rings: PlanRef<'a>,
+    pub(crate) perimeter: PlanRef<'a>,
+    pub(crate) grade: f64,
+    pub(crate) datum: f64,
+    pub(crate) low: f64,
+    pub(crate) high: f64,
+    pub(crate) reference: V,
+    bands: &'a [TerrainBand],
+}
+
+impl<'a> TerrainView<'a> {
+    /// # Safety
+    /// The field owns or borrows a valid grid and readable outlines.
+    /// Its opaque bands are null or supplied by TerrainOwner. Keep the
+    /// data alive and unchanged until all derived views have ended.
+    pub(crate) unsafe fn read(field: &'a TerrainField) -> Option<Self> {
+        let (grid, heights) = unsafe { terrain_heights(field) }?;
+        let (rings, perimeter, bands) = unsafe {
+            (
+                PlanRef::from_raw(field.rings),
+                PlanRef::from_raw(field.perimeter),
+                field
+                    .bands
+                    .cast::<Vec<TerrainBand>>()
+                    .as_ref()
+                    .map_or(&[][..], Vec::as_slice),
+            )
+        };
+        Some(Self {
+            grid,
+            heights,
+            rings,
+            perimeter,
+            bands,
+            bounds: field.box_,
+            grade: field.grade,
+            datum: field.datum,
+            low: field.low,
+            high: field.high,
+            reference: field.reference,
+        })
+    }
+
+    pub(crate) fn value(self, pos: V) -> f64 {
+        self.grid.value(self.heights, pos)
+    }
+    pub(crate) fn site_height(self, pos: V) -> f64 {
+        (self.value(pos) + self.grade) - self.datum
+    }
+    pub(crate) fn landscape(self, mut pos: V) -> f64 {
+        if self.perimeter.count() >= 3 && !inside_ring(self.perimeter, pos) {
+            let found = SitePath::Saved(self.perimeter).project(true, pos, false);
+            if found.distance > 1e-7 {
+                pos = add(found.on, mul(sub(found.on, pos), 0.5 / found.distance));
+            }
+        }
+        self.site_height(pos) - 0.6
+    }
+
+    pub(crate) fn paving(self, line: Option<&CStr>, raise: f64, pos: V) -> f64 {
+        // The most recently graded path wins when IDs are repeated.
+        if let Some(b) =
+            line.and_then(|name| self.bands.iter().rev().find(|b| b.id.as_c_str() == name))
+        {
+            let station = SitePath::Points(&b.points).project(false, pos, true).along;
+            let z = profile_height(&b.z, b.ds, station);
+            return (self.grade + z) - self.datum - 0.6 + raise;
+        }
+        self.landscape(pos) + raise
+    }
+
+    pub(crate) fn bottom(self, terrain: PlanRef<'_>) -> f64 {
+        (self.low + self.grade) - self.datum - 0.6 - terrain.number(c"skirt", 24.) - 1.
+    }
+
+    pub(crate) fn inside(self, pos: V) -> bool {
+        within_rings(self.rings, pos)
+    }
+}
+
+fn within_rings(rings: PlanRef<'_>, pos: V) -> bool {
+    rings
+        .children()
+        .fold(false, |hit, ring| hit ^ inside_ring(ring, pos))
+}
+
+pub(crate) fn paved_surface(
+    field: Option<TerrainView<'_>>,
+    item: PlanRef<'_>,
+    pos: V,
+    grade: f64,
+) -> f64 {
+    let raise = item.number(c"raise", 1.);
+    let line = item.is(c"shape", c"line").then(|| item.id());
+    field.map_or(grade - 0.6 + raise, |ground| {
+        ground.paving(line, raise, pos)
+    })
+}
+
+/// # Safety
+/// A non-null field satisfies TerrainView::read for this query.
+#[no_mangle]
+pub unsafe extern "C" fn terrain_value(f: *mut TerrainField, pos: V) -> f64 {
+    unsafe { f.as_ref().and_then(|h| TerrainView::read(h)) }.map_or(0., |g| g.value(pos))
+}
+
+/// # Safety
+/// A non-null field satisfies TerrainView::read for this query.
+#[no_mangle]
+pub unsafe extern "C" fn site_height(f: *mut TerrainField, pos: V, fallback: f64) -> f64 {
+    unsafe { f.as_ref().and_then(|h| TerrainView::read(h)) }
+        .map_or(fallback, |g| g.site_height(pos))
+}
+
+/// # Safety
+/// A non-null field satisfies TerrainView::read for this query.
+#[no_mangle]
+pub unsafe extern "C" fn landscape_height(f: *mut TerrainField, pos: V, grade: f64) -> f64 {
+    unsafe { f.as_ref().and_then(|h| TerrainView::read(h)) }
+        .map_or(grade - 0.6, |g| g.landscape(pos))
+}
+
+/// # Safety
+/// Non-null inputs are a readable field and terrain settings.
+#[no_mangle]
+pub unsafe extern "C" fn terrain_bottom(f: *mut TerrainField, t: *mut Json) -> f64 {
+    unsafe { f.as_ref().and_then(|h| TerrainView::read(h)) }
+        .map_or(0., |g| g.bottom(unsafe { PlanRef::from_raw(t) }))
+}
+
+/// # Safety
+/// A non-null field satisfies TerrainView::read and the paving is readable.
 #[no_mangle]
 pub unsafe extern "C" fn paving_height(
     field: *mut TerrainField,
@@ -827,91 +937,171 @@ pub unsafe extern "C" fn paving_height(
     pos: V,
     grade: f64,
 ) -> f64 {
-    let raise = number(paved, key(c"raise"), 1.0);
-    if !field.is_null() && is(paved, key(c"shape"), key(c"line")) {
-        let name = CStr::from_ptr(id(paved));
-        let mut next = (*field).bands.cast::<TerrainBand>().as_ref();
-        while let Some(b) = next {
-            if b.id.as_c_str() == name {
-                let s = project(b.points.len(), false, pos, true, |i| b.points[i]).along;
-                let z = profile_height(&b.z, b.ds, s);
-                return (((*field).grade + z) - (*field).datum - 0.6) + raise;
-            }
-            next = b.next.as_deref();
+    let (ground, item) = unsafe {
+        (
+            field.as_ref().and_then(|h| TerrainView::read(h)),
+            PlanRef::from_raw(paved),
+        )
+    };
+    paved_surface(ground, item, pos, grade)
+}
+
+/// # Safety
+/// A non-null field supplies a readable collection of terrain rings.
+#[no_mangle]
+pub unsafe extern "C" fn terrain_inside(f: *mut TerrainField, pos: V) -> bool {
+    let Some(field) = (unsafe { f.as_ref() }) else {
+        return false;
+    };
+    within_rings(unsafe { PlanRef::from_raw(field.rings) }, pos)
+}
+
+/// The first field is the native ABI record. Cell allows the cache and
+/// diagnostic reference count to change without borrowing the survey data.
+/// The allocation stays at one address for every native and Rust owner.
+#[repr(C)]
+struct TerrainStorage {
+    header: Cell<TerrainField>,
+    grid: TerrainGrid,
+    heights: Box<[f64]>,
+    perimeter: json::Owned,
+    rings: json::Owned,
+    bands: Vec<TerrainBand>,
+}
+
+impl Drop for TerrainStorage {
+    fn drop(&mut self) {
+        // SAFETY: the field owns this cache slot. Visitors hold their
+        // own references and do not borrow this header.
+        unsafe { free_contours(self.header.get().contours) }
+    }
+}
+
+/// One reference on the field's thread. Native callers release returned
+/// references with terrain_free. Rust callers simply drop the owner.
+pub(crate) struct TerrainOwner(Rc<TerrainStorage>);
+
+impl TerrainOwner {
+    pub(crate) fn compute(library: PlanRef<'_>, plan: PlanRef<'_>) -> Option<Self> {
+        compute_ground(library, plan).map(Self::new)
+    }
+
+    fn new(model: GroundModel) -> Self {
+        let GroundModel {
+            mut header,
+            perimeter,
+            heights,
+            rings,
+            bands,
+        } = model;
+        let grid = TerrainGrid::read(&header).expect("computed grid within the survey limit");
+        assert_eq!(heights.len(), grid.nodes());
+        let heights = heights.into_boxed_slice();
+        header.z = null_mut();
+        header.perimeter = perimeter.as_ptr().cast_mut();
+        header.rings = rings.as_ptr().cast_mut();
+        header.bands = null_mut();
+        header.contours = null_mut();
+        header.refs = 1;
+        let storage = Rc::new(TerrainStorage {
+            header: Cell::new(header),
+            grid,
+            heights,
+            perimeter,
+            rings,
+            bands,
+        });
+        header.z = storage.heights.as_ptr().cast_mut();
+        if !storage.bands.is_empty() {
+            header.bands = std::ptr::from_ref(&storage.bands).cast_mut().cast();
+        }
+        storage.header.set(header);
+        Self(storage)
+    }
+
+    pub(crate) fn view(&self) -> TerrainView<'_> {
+        let field = self.0.header.get();
+        TerrainView {
+            grid: self.0.grid,
+            heights: &self.0.heights,
+            bands: &self.0.bands,
+            perimeter: self.0.perimeter.view(),
+            rings: self.0.rings.view(),
+            bounds: field.box_,
+            grade: field.grade,
+            datum: field.datum,
+            low: field.low,
+            high: field.high,
+            reference: field.reference,
         }
     }
-    landscape_height(field, pos, grade) + raise
+
+    pub(crate) fn retain(&self) -> Option<Self> {
+        let refs = i32::try_from(Rc::strong_count(&self.0))
+            .ok()?
+            .checked_add(1)?;
+        let held = Self(Rc::clone(&self.0));
+        self.0.header.set(TerrainField {
+            refs,
+            ..self.0.header.get()
+        });
+        Some(held)
+    }
+
+    fn independent(&self) -> Self {
+        // Build a new record so no pointer to an editor cache, survey
+        // point, saved outline or profile crosses to the render worker.
+        Self::new(GroundModel {
+            header: self.0.header.get(),
+            heights: self.0.heights.to_vec(),
+            perimeter: self
+                .0
+                .perimeter
+                .view()
+                .duplicate()
+                .expect("owned perimeter"),
+            rings: self.0.rings.view().duplicate().expect("owned rings"),
+            bands: self.0.bands.clone(),
+        })
+    }
+
+    /// A borrowed native record. The recipient cannot release this reference.
+    pub(crate) fn as_ptr(&self) -> *mut TerrainField {
+        self.0.header.as_ptr()
+    }
+
+    pub(crate) fn into_raw(self) -> *mut TerrainField {
+        // Transfer one strong reference to the ABI. Dropping self below
+        // leaves exactly the count held before the transfer.
+        Rc::into_raw(Rc::clone(&self.0)).cast_mut().cast()
+    }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn terrain_inside(f: *mut TerrainField, at0: V) -> bool {
-    if f.is_null() {
-        return false;
+impl Drop for TerrainOwner {
+    fn drop(&mut self) {
+        // Only the Rust count governs lifetime. Mirror it in the native
+        // record for callers that inspect how many references remain.
+        let refs = (Rc::strong_count(&self.0) - 1) as i32;
+        self.0.header.set(TerrainField {
+            refs,
+            ..self.0.header.get()
+        });
     }
-    let mut yes = false;
-    for i in 0..count((*f).rings) {
-        yes ^= in_outline(at((*f).rings, i), at0);
-    }
-    yes
 }
 
-/// One owned terrain reference. Rendering needs the exact surface shown by
-/// the editor, which can differ from recomputing a frozen survey. Never
-/// let a render thread share its caches or its non-atomic reference count.
-pub(crate) struct RenderTerrain(std::ptr::NonNull<TerrainField>);
+/// Only an independent, uniquely held terrain can enter a render job.
+pub(crate) struct RenderTerrain(TerrainOwner);
 
 impl RenderTerrain {
     /// # Safety
     /// Capture on the editor thread from its current, live plan.
     pub(crate) unsafe fn capture(plan: *mut Json) -> Option<Self> {
-        let field = Self(std::ptr::NonNull::new(unsafe { terrain_field(plan) })?);
-        // SAFETY: terrain_field gave us a retained reference. No callbacks
-        // can run while we read it. A fresh uncached field is already unique.
-        if unsafe { field.0.as_ref().refs } == 1 {
-            return Some(field);
-        }
-        Some(field.independent())
-    }
-
-    fn independent(&self) -> Self {
-        // SAFETY: only capture constructs this owner, from terrain_compute
-        // or the editor cache. All three allocations live through this copy.
-        let (source, heights, rings, perimeter) = unsafe {
-            let source = self.0.as_ref();
-            (
-                source,
-                terrain_heights(source).to_vec().into_boxed_slice(),
-                PlanRef::from_raw(source.rings).duplicate(),
-                PlanRef::from_raw(source.perimeter).duplicate(),
-            )
-        };
-        // Copy profiles iteratively, preserving the order used for roads
-        // with matching IDs. Contours are derived lazily by the new owner.
-        let mut bands = None;
-        let mut tail = &mut bands;
-        // SAFETY: the band chain belongs to this same live field.
-        let mut current = unsafe { source.bands.cast::<TerrainBand>().as_ref() };
-        while let Some(item) = current {
-            let copy = tail.insert(Box::new(TerrainBand {
-                next: None,
-                id: item.id.clone(),
-                points: item.points.clone(),
-                ds: item.ds,
-                z: item.z.clone(),
-            }));
-            tail = &mut copy.next;
-            current = item.next.as_deref();
-        }
-        let field = Box::new(TerrainField {
-            z: Box::into_raw(heights).cast(),
-            rings: rings.map_or(null_mut(), crate::json::Owned::into_raw),
-            perimeter: perimeter.map_or(null_mut(), crate::json::Owned::into_raw),
-            refs: 1,
-            contours: null_mut(),
-            bands: bands.map_or(null_mut(), Box::into_raw).cast(),
-            ..*source
-        });
-        Self(std::ptr::NonNull::new(Box::into_raw(field)).expect("boxed terrain"))
+        let field = unsafe { acquire_terrain(PlanRef::from_raw(plan)) }?;
+        Some(Self(if Rc::strong_count(&field.0) == 1 {
+            field
+        } else {
+            field.independent()
+        }))
     }
 
     pub(crate) fn as_ptr(&self) -> *mut TerrainField {
@@ -919,41 +1109,18 @@ impl RenderTerrain {
     }
 }
 
-impl Drop for RenderTerrain {
-    fn drop(&mut self) {
-        // SAFETY: exactly one retained reference, with the same allocation
-        // layout and ownership as terrain_compute, including all caches.
-        unsafe {
-            terrain_free(self.as_ptr());
-        }
-    }
-}
-
+/// # Safety
+/// Release one owned reference from terrain_compute or terrain_field,
+/// on its owning thread. Stack grid descriptors and borrowed pointers
+/// do not own references.
 #[no_mangle]
 pub unsafe extern "C" fn terrain_free(field: *mut TerrainField) {
-    if field.is_null() {
-        return;
+    if !field.is_null() {
+        // SAFETY: into_raw transferred one Rc at this address. Storage
+        // is repr(C) with the transparent native Cell at offset zero.
+        let storage = unsafe { Rc::from_raw(field.cast::<TerrainStorage>()) };
+        std::mem::drop(TerrainOwner(storage));
     }
-    (*field).refs -= 1;
-    if (*field).refs > 0 {
-        return;
-    }
-    // SAFETY: `terrain_compute` took the field, its heights and its bands from
-    // boxes, and the last reference has just been given up.
-    let nodes = TerrainGrid::of(field).nodes();
-    let field = Box::from_raw(field);
-    let heights = std::ptr::slice_from_raw_parts_mut(field.z, nodes);
-    std::mem::drop(Box::from_raw(heights));
-    if !field.bands.is_null() {
-        // Unlink one band at a time. A long list must not recurse.
-        let mut next = Some(Box::from_raw(field.bands.cast::<TerrainBand>()));
-        while let Some(mut band) = next {
-            next = band.next.take();
-        }
-    }
-    free_contours(field.contours);
-    drop(field.perimeter);
-    drop(field.rings);
 }
 
 /// Readings in the same one-inch cell contribute equally. The first location
@@ -1692,7 +1859,7 @@ fn grade_line(
     (ds, profile)
 }
 
-fn grade_path(grid: &TerrainGrid, heights: &mut [f64], o: PlanRef<'_>) -> Option<Box<TerrainBand>> {
+fn grade_path(grid: &TerrainGrid, heights: &mut [f64], o: PlanRef<'_>) -> Option<TerrainBand> {
     let points = path_points(o, false);
     let len = line_length(&points);
     if len < 1.0 {
@@ -1703,13 +1870,12 @@ fn grade_path(grid: &TerrainGrid, heights: &mut [f64], o: PlanRef<'_>) -> Option
     let half = (width + shoulders) * 0.5;
     let margin = clamp(width * 0.3, 18.0, 60.0);
     let (ds, z) = grade_line(grid, heights, &points, len, half, margin);
-    Some(Box::new(TerrainBand {
-        next: None,
+    Some(TerrainBand {
         id: o.id().to_owned(),
         points,
         ds,
         z,
-    }))
+    })
 }
 
 fn building_pad(
@@ -1823,7 +1989,7 @@ struct GroundModel {
     heights: Vec<f64>,
     perimeter: json::Owned,
     rings: json::Owned,
-    bands: Option<Box<TerrainBand>>,
+    bands: Vec<TerrainBand>,
 }
 
 fn compute_ground(library: PlanRef<'_>, p: PlanRef<'_>) -> Option<GroundModel> {
@@ -1907,19 +2073,22 @@ fn compute_ground(library: PlanRef<'_>, p: PlanRef<'_>) -> Option<GroundModel> {
         }
     }
     building_pad(&mut f, &grid, &mut heights, &perimeter, t, &footprints);
-    let mut bands = None;
+    let mut bands = Vec::new();
     for o in p.field(c"paved").children() {
         if !o.is(c"shape", c"line")
             || !matches!(o.text(c"kind").to_bytes(), b"driveway" | b"sidewalk")
         {
             continue;
         }
-        if let Some(mut band) = grade_path(&grid, &mut heights, o) {
-            let cost = (band.z.len() + band.points.len() * 2 + 16) as i32;
-            if cost <= BAND_SAMPLE_LIMIT - f.band_samples {
-                f.band_samples += cost;
-                band.next = bands.take();
-                bands = Some(band);
+        if let Some(band) = grade_path(&grid, &mut heights, o) {
+            let cost = band
+                .z
+                .len()
+                .saturating_add(band.points.len().saturating_mul(2))
+                .saturating_add(16);
+            if cost <= (BAND_SAMPLE_LIMIT - f.band_samples) as usize {
+                f.band_samples += cost as i32;
+                bands.push(band);
             }
         }
     }
@@ -1954,22 +2123,16 @@ fn compute_ground(library: PlanRef<'_>, p: PlanRef<'_>) -> Option<GroundModel> {
 /// the returned field on this thread with terrain_free.
 #[no_mangle]
 pub unsafe extern "C" fn terrain_compute(p: *mut Json) -> *mut TerrainField {
+    if !rendering_copy() && !editor_available() {
+        return null_mut();
+    }
     let (library, plan) = unsafe {
         (
             PlanRef::from_raw(scene_library().data),
             PlanRef::from_raw(p),
         )
     };
-    let Some(model) = compute_ground(library, plan) else {
-        return null_mut();
-    };
-    Box::into_raw(Box::new(TerrainField {
-        z: Box::into_raw(model.heights.into_boxed_slice()).cast(),
-        rings: model.rings.into_raw(),
-        perimeter: model.perimeter.into_raw(),
-        bands: model.bands.map_or(null_mut(), Box::into_raw).cast(),
-        ..model.header
-    }))
+    TerrainOwner::compute(library, plan).map_or(null_mut(), TerrainOwner::into_raw)
 }
 
 /// Where an outline edge crosses the two sides of a strip.
@@ -2074,24 +2237,29 @@ fn scan_triangles(grid: Option<&TerrainGrid>, rings: &[Vec<V>], mut emit: impl F
     }
 }
 
-/// # Safety
-/// `field` and `rings` must be null or live.
-unsafe fn visit_triangles(field: *mut TerrainField, rings: *mut Json, emit: impl FnMut(V, V, V)) {
-    let mut n = 0;
-    for i in 0..count(rings) {
-        let size = count(at(rings, i));
-        if size > OUTLINE_LIMIT as i32 - n {
+// Validate the aggregate point limit before allocating. Only coordinates
+// are used after the first callback, never a borrowed native path buffer.
+pub(crate) fn surface_triangles(
+    grid: Option<TerrainGrid>,
+    rings: PlanRef<'_>,
+    emit: impl FnMut(V, V, V),
+) {
+    let mut total = 0;
+    for ring in rings.children() {
+        let size = ring.count() as usize;
+        if size > OUTLINE_LIMIT - total {
             return;
         }
-        n += size;
+        total += size;
     }
-    if n < 3 {
-        return;
+    if total >= 3 {
+        scan_triangles(grid.as_ref(), &outlines(rings), emit);
     }
-    let grid = (!field.is_null()).then(|| TerrainGrid::of(field));
-    scan_triangles(grid.as_ref(), &outlines(PlanRef::from_raw(rings)), emit);
 }
 
+/// # Safety
+/// Input descriptors and paths are readable through the initial copy.
+/// Each invocation of visit must accept context and the copied vertices.
 #[no_mangle]
 pub unsafe extern "C" fn terrain_triangles(
     field: *mut TerrainField,
@@ -2099,27 +2267,37 @@ pub unsafe extern "C" fn terrain_triangles(
     visit: Option<GroundTriangle>,
     context: *mut c_void,
 ) {
-    let Some(visit) = visit else {
-        return;
+    let Some(visit) = visit else { return };
+    let (grid, paths) = unsafe {
+        (
+            field.as_ref().and_then(TerrainGrid::read),
+            PlanRef::from_raw(rings),
+        )
     };
-    visit_triangles(field, rings, |a, b, c| visit(context, a, b, c));
-}
-
-/// # Safety
-/// `s` must be a live scene with a triangle callback.
-unsafe fn draw_face(s: *mut Scene, a: V3, b: V3, c: V3, rgb: u32) {
-    (*s).triangle.emit((*s).user, a, b, c, rgb);
+    surface_triangles(grid, paths, |a, b, c| unsafe { visit(context, a, b, c) });
 }
 
 /// A point on the finished ground, with height as the second coordinate.
-unsafe fn ground_point(f: *mut TerrainField, q: V) -> V3 {
+fn ground_point(field: TerrainView<'_>, q: V) -> V3 {
     V3 {
         x: q.x,
-        y: site_height(f, q, 0.0) - 0.6,
+        y: field.site_height(q) - 0.6,
         z: q.y,
     }
 }
 
+fn ground_surface(out: &mut SceneOutput<'_>, field: TerrainView<'_>) {
+    let rgb = out.surface(c"surface", out.owner().text(c"material"), 9676396);
+    surface_triangles(Some(field.grid), field.rings, |a, b, c| {
+        let [a, b, c] = [a, b, c].map(|q| ground_point(field, q));
+        out.triangle(a, c, b, rgb);
+    });
+}
+
+/// # Safety
+/// The drawing, optional scene and supplied ground stay live during callbacks.
+/// The material book may retain the drawing owner. The optional contour
+/// callback must accept context and the coordinates of each segment.
 #[no_mangle]
 pub unsafe extern "C" fn terrain_mesh(
     p: *mut Json,
@@ -2127,71 +2305,93 @@ pub unsafe extern "C" fn terrain_mesh(
     contour: Option<Contour>,
     context: *mut c_void,
 ) {
-    let mut f = if scene.is_null() {
-        null_mut()
-    } else {
-        (*scene).ground
+    let (drawing, borrowed) = unsafe {
+        (
+            PlanRef::from_raw(p),
+            scene.as_ref().map_or(null_mut(), |s| s.ground),
+        )
     };
-    let own = f.is_null();
-    if own {
-        f = terrain_field(p);
-    }
-    if f.is_null() {
+    let held = if borrowed.is_null() {
+        unsafe { acquire_terrain(drawing) }
+    } else {
+        None
+    };
+    let raw = held.as_ref().map_or(borrowed, TerrainOwner::as_ptr);
+    if raw.is_null() {
         return;
     }
-    let t = get(p, key(c"terrain"));
+    let terrain = drawing.field(c"terrain").as_ptr().cast_mut();
     if !scene.is_null() {
-        let material = text(t, key(c"material"));
-        let rgb = surface_finish(scene, t, key(c"surface"), material, 9676396);
-        visit_triangles(f, (*f).rings, |a, b, c| {
-            let [a, b, c] = [a, b, c].map(|q| ground_point(f, q));
-            draw_face(scene, a, c, b, rgb);
+        // Copy a caller's descriptor before drawing. Reentry can update
+        // the contour slot or reference count in the original header.
+        let header = unsafe { borrowed.as_ref().copied() };
+        let field = held.as_ref().map(TerrainOwner::view).or_else(|| {
+            header
+                .as_ref()
+                .and_then(|h| unsafe { TerrainView::read(h) })
         });
+        if let Some(field) = field {
+            let mut out = unsafe { SceneOutput::bind(scene, terrain) };
+            ground_surface(&mut out, field);
+        }
     }
     if let Some(visit) = contour {
-        visit_contours(f, t, units(p), |path, z, primary| {
+        let mut segment = |path: &[V], z, primary| {
             for ends in path.windows(2) {
-                visit(context, ends[0], ends[1], z, primary);
+                unsafe { visit(context, ends[0], ends[1], z, primary) };
             }
-        });
-    }
-    if own {
-        terrain_free(f);
+        };
+        unsafe { visit_contours(raw, terrain, plan_units(drawing), &mut segment) };
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn terrain_skirt(s: *mut Scene) {
-    let f = (*s).ground;
-    let t = get((*s).plan, key(c"terrain"));
-    let depth = number(t, key(c"skirt"), 24.0);
-    if f.is_null() || depth <= 0.0 {
+fn skirt_surface(out: &mut SceneOutput<'_>, field: TerrainView<'_>) {
+    let terrain = out.owner();
+    let depth = terrain.number(c"skirt", 24.);
+    if depth <= 0. {
         return;
     }
-    let follow = is(t, key(c"skirtMode"), key(c"follow"));
-    let material = text(t, key(c"skirtMaterial"));
-    let rgb = surface_finish(s, t, key(c"skirt"), material, 8808003);
-    let bottom = ((*f).low + (*f).grade) - (*f).datum - 0.6 - depth;
-    let spacing = fmin((*f).dx, (*f).dy);
-    for i in 0..count((*f).rings) {
-        let r = outline_points(PlanRef::from_raw((*f).rings).at(i));
+    let follow = terrain.is(c"skirtMode", c"follow");
+    let rgb = out.surface(c"skirt", terrain.text(c"skirtMaterial"), 8808003);
+    let bottom = ((field.low + field.grade) - field.datum) - 0.6 - depth;
+    let spacing = fmin(field.grid.dx, field.grid.dy);
+    for ring in field.rings.children() {
+        let r = outline_points(ring);
         for (j, &a) in r.iter().enumerate() {
             let b = r[(j + 1) % r.len()];
-            let steps = clamp(ceil(dist(a, b) / spacing), 1.0, 512.0) as i32;
-            let mut last: Option<(V3, V3)> = None;
+            let steps = clamp(ceil(dist(a, b) / spacing), 1., 512.) as i32;
+            let mut last = None;
             for k in 0..=steps {
                 let q = add(a, mul(sub(b, a), k as f64 / steps as f64));
-                let top = ground_point(f, q);
+                let top = ground_point(field, q);
                 let y = if follow { top.y - depth } else { bottom };
                 let base = V3 { y, ..top };
                 if let Some((last, below)) = last {
-                    draw_face(s, last, top, base, rgb);
-                    draw_face(s, last, base, below, rgb);
+                    out.triangle(last, top, base, rgb);
+                    out.triangle(last, base, below, rgb);
                 }
                 last = Some((top, base));
             }
         }
     }
+}
+
+/// # Safety
+/// The scene, ground data and drawing satisfy the terrain_mesh contract.
+#[no_mangle]
+pub unsafe extern "C" fn terrain_skirt(s: *mut Scene) {
+    let Some(scene) = (unsafe { s.as_ref() }) else {
+        return;
+    };
+    let Some(header) = (unsafe { scene.ground.as_ref().copied() }) else {
+        return;
+    };
+    let Some(field) = (unsafe { TerrainView::read(&header) }) else {
+        return;
+    };
+    let terrain = unsafe { PlanRef::from_raw(scene.plan) }.field(c"terrain");
+    let mut out = unsafe { SceneOutput::bind(s, terrain.as_ptr().cast_mut()) };
+    skirt_surface(&mut out, field);
 }
 
 #[cfg(test)]
@@ -2433,47 +2633,61 @@ mod tests {
 
     #[test]
     fn released_fields_take_long_band_lists_with_them() {
-        let mut bands: Option<Box<TerrainBand>> = None;
-        for _ in 0..100000 {
-            bands = Some(Box::new(TerrainBand {
-                next: bands.take(),
-                id: CString::default(),
-                points: Vec::new(),
-                ds: 1.0,
-                z: Vec::new(),
-            }));
-        }
-        let field = Box::into_raw(Box::new(TerrainField {
+        let sample = TerrainBand {
+            id: CString::default(),
+            points: Vec::new(),
+            ds: 1.,
+            z: vec![0., 0.],
+        };
+        let bands = vec![sample; 100000];
+        let header = TerrainField {
             box_: NO_BOUNDS,
             nx: 1,
             ny: 1,
-            dx: 10.0,
-            dy: 10.0,
-            datum: 0.0,
-            grade: 0.0,
-            low: 0.0,
-            high: 0.0,
-            z: Box::into_raw(vec![2.5; 4].into_boxed_slice()).cast(),
+            dx: 10.,
+            dy: 10.,
+            datum: 0.,
+            grade: 0.,
+            low: 0.,
+            high: 0.,
+            z: null_mut(),
             rings: null_mut(),
             reference: ORIGIN,
-            refs: 2,
+            refs: 1,
             perimeter: null_mut(),
             contours: null_mut(),
-            bands: bands.map_or(null_mut(), Box::into_raw).cast(),
+            bands: null_mut(),
             band_samples: 0,
-        }));
-        let held = RenderTerrain(std::ptr::NonNull::new(field).unwrap());
+        };
+        let held = TerrainOwner::new(GroundModel {
+            header,
+            heights: vec![2.5; 4],
+            perimeter: json::Owned::empty_array(),
+            rings: json::Owned::empty_array(),
+            bands,
+        });
         let snapshot = held.independent();
-        // SAFETY: one test reference plus held, with a separately owned
-        // snapshot. No render pointer aliases either the grid or a band.
+        let field = held.retain().unwrap().into_raw();
+        // SAFETY: each pointer is backed by a live owner. Only the
+        // reference given out by into_raw is handed to terrain_free.
         unsafe {
+            assert_eq!((*field).refs, 2);
             assert_eq!((*snapshot.as_ptr()).refs, 1);
             assert_ne!((*snapshot.as_ptr()).bands, (*field).bands);
             assert_ne!((*snapshot.as_ptr()).z, (*field).z);
+            assert_ne!((*snapshot.as_ptr()).perimeter, (*field).perimeter);
+            assert_ne!((*snapshot.as_ptr()).rings, (*field).rings);
             std::mem::drop(held);
-            assert_eq!(terrain_value(field, v(3.0, 3.0)), 2.5);
+            assert_eq!((*field).refs, 1);
+            assert_eq!(terrain_value(field, v(3., 3.)), 2.5);
             terrain_free(field);
-            assert_eq!(terrain_value(snapshot.as_ptr(), v(3.0, 3.0)), 2.5);
+            assert_eq!(terrain_value(snapshot.as_ptr(), v(3., 3.)), 2.5);
+        }
+        let mut invalid = header;
+        assert!(unsafe { terrain_heights(&invalid) }.is_none());
+        for (nx, ny) in [(0, 1), (1, -1), (i32::MAX, i32::MAX)] {
+            (invalid.nx, invalid.ny) = (nx, ny);
+            assert!(TerrainGrid::read(&invalid).is_none());
         }
     }
 }

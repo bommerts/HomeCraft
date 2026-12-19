@@ -3704,11 +3704,12 @@ unsafe fn selected_landscape(p: *mut Json, rows: *mut Json, scope: *mut Json) {
             i += 1;
         }
     }
-    let field: *mut TerrainField = (if (terrain as i32) != 0 && count(walls) != 0 {
-        terrain_field(p)
+    let held = if terrain && count(walls) != 0 {
+        acquire_terrain(PlanRef::from_raw(p))
     } else {
-        null_mut::<TerrainField>()
-    });
+        None
+    };
+    let field = held.as_ref().map_or(null_mut(), TerrainOwner::as_ptr);
     {
         let mut i: i32 = 0;
         'cycle6: while i < count(walls) {
@@ -3786,7 +3787,6 @@ unsafe fn selected_landscape(p: *mut Json, rows: *mut Json, scope: *mut Json) {
             i += 1;
         }
     }
-    terrain_free(field);
     if terrain {
         let b: Bounds = site_bounds(p);
         let wh: V = sub(b.hi, b.lo);
