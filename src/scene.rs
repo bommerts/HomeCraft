@@ -4428,7 +4428,7 @@ pub unsafe extern "C" fn ceiling_at(
         'cycle1: while k < count(levels) {
             if at(levels, k) == level && k + 1 < count(levels) {
                 let above: *mut Json = at(levels, k + 1);
-                let upper = DetectedFaces::new(p, id(above));
+                let upper = DetectedFaces::new(PlanRef::from_raw(p), PlanRef::from_raw(above).id());
                 let found = upper.room_at(pos).map(|j| upper.rooms()[j].tag);
                 if let Some(tag) = found.filter(|&tag| {
                     !(strcmp(room_kind(lib, p, tag), c"open-below".as_ptr().cast_mut()) == 0)
@@ -5189,7 +5189,8 @@ pub unsafe extern "C" fn ceiling_peak(
         room: index,
         ..Default::default()
     };
-    let upper = (!next.is_null()).then(|| DetectedFaces::new(p, id(next)));
+    let upper = (!next.is_null())
+        .then(|| DetectedFaces::new(PlanRef::from_raw(p), PlanRef::from_raw(next).id()));
     let upper_rooms = upper.as_ref().map_or(&[][..], |found| found.rooms());
     let mut m: RoomMeasure = RoomMeasure::default();
     ceiling_model(
@@ -5227,7 +5228,8 @@ pub unsafe extern "C" fn measure_rooms(
         faces: rooms,
         ..Default::default()
     };
-    let upper = (!next.is_null()).then(|| DetectedFaces::new(p, id(next)));
+    let upper = (!next.is_null())
+        .then(|| DetectedFaces::new(PlanRef::from_raw(p), PlanRef::from_raw(next).id()));
     let upper_rooms = upper.as_ref().map_or(&[][..], |found| found.rooms());
     let mut below: *mut Json = stair_openings(p, index);
     let mut above: *mut Json = stair_openings(p, index + 1);
@@ -5336,7 +5338,10 @@ pub unsafe extern "C" fn build_wall_profiles(
                     }
                 }
                 if upper.is_none() && !next.is_null() {
-                    upper = Some(DetectedFaces::new(p, id(next)));
+                    upper = Some(DetectedFaces::new(
+                        PlanRef::from_raw(p),
+                        PlanRef::from_raw(next).id(),
+                    ));
                 }
                 ceiling_model(
                     &raw mut scene,
@@ -6947,7 +6952,10 @@ pub unsafe extern "C" fn scene_build(s: *mut Scene) {
                     && !next.is_null()
                     && f.n != 0
                 {
-                    upper = Some(DetectedFaces::new(p, id(next)));
+                    upper = Some(DetectedFaces::new(
+                        PlanRef::from_raw(p),
+                        PlanRef::from_raw(next).id(),
+                    ));
                 }
                 if (*s).ceilings {
                     {

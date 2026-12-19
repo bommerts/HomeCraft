@@ -1,4 +1,7 @@
 use crate::*;
+/// # Safety
+/// All graph nodes and the active plan must be live and readable. A
+/// non-null output buffer must have room for two room indices.
 #[no_mangle]
 pub unsafe extern "C" fn opening_rooms(
     f: *mut Faces,
@@ -6,17 +9,12 @@ pub unsafe extern "C" fn opening_rooms(
     o: *mut Json,
     sides: *mut i32,
 ) -> bool {
-    let mut exterior: bool = false;
-    opening_side(scene_library(), plan(), f, w, o, sides, &raw mut exterior);
-    return (if (*text(o, c"location".as_ptr().cast_mut()) as i32) != 0 {
-        (is(
-            o,
-            c"location".as_ptr().cast_mut(),
-            c"exterior".as_ptr().cast_mut(),
-        ) as i32)
-    } else {
-        (exterior as i32)
-    }) != 0;
+    let position = read_opening_sides(scene_library(), plan(), f, w, o);
+    let exterior = position.exterior_for(PlanRef::from_raw(o));
+    if !sides.is_null() {
+        sides.cast::<[i32; 2]>().write(position.rooms)
+    }
+    exterior
 }
 
 unsafe fn priced(
@@ -89,36 +87,19 @@ fn casing_length(o: PlanRef<'_>, r: PlanRef<'_>, trim: f64, bottom: bool) -> f64
 }
 
 unsafe fn opening_part(rows: *mut Json, w: *mut Json, o: *mut Json, f: *mut Faces) {
-    let mut sides: [i32; 2] = [0; 2];
-    let ext: bool = opening_rooms(f, w, o, &raw mut sides as *mut i32);
-    let mut privacy: bool = false;
-    {
-        let mut i: i32 = 0;
-        while i < 2 {
-            if sides[i as usize] >= 0 {
-                let tag: *mut Json = (*(*f).room.offset(sides[i as usize] as isize)).tag;
-                {
-                    let place = &raw mut privacy;
-                    *place = ((*place as i32)
-                        | (((is(
-                            tag,
-                            c"type".as_ptr().cast_mut(),
-                            c"bath".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                            || (is(
-                                tag,
-                                c"type".as_ptr().cast_mut(),
-                                c"bedroom".as_ptr().cast_mut(),
-                            ) as i32)
-                                != 0) as i32))
-                        != 0;
-                    *place
-                };
-            }
-            i += 1;
-        }
-    }
+    let position = read_opening_sides(scene_library(), plan(), f, w, o);
+    let ext = position.exterior_for(PlanRef::from_raw(o));
+    let graph = FaceView::from_raw(f);
+    let privacy = position
+        .rooms
+        .into_iter()
+        .filter_map(|i| graph.room(i))
+        .any(|r| {
+            matches!(
+                PlanRef::from_raw(r.tag).text(c"type").to_bytes(),
+                b"bath" | b"bedroom"
+            )
+        });
     let spec: *mut Json = definition(scene_library(), o);
     let r: *mut Json = opening_details(o);
     let def: *mut Json = get(spec, c"defaults".as_ptr().cast_mut());

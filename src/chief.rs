@@ -651,8 +651,7 @@ fn extend(bounds: &mut Bounds, p: V) {
 
 impl DetectedFaces {
     fn detect_floor(plan: &mut OwnedTree, level: &CStr) -> Self {
-        // SAFETY: the plan is live and detection only reads the level id.
-        unsafe { Self::new(plan.0, level.as_ptr().cast_mut()) }
+        Self::new(plan.view(), level)
     }
 
     /// The edges with this room on either side.

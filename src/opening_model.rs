@@ -3558,15 +3558,9 @@ pub unsafe extern "C" fn opening_model(s: *mut Scene, o: *mut Json, w: *mut Json
         ),
         ..Default::default()
     };
-    b.exterior = opening_side(
-        (*s).lib,
-        (*s).plan,
-        (*s).faces,
-        w,
-        o,
-        null_mut::<i32>(),
-        &raw mut b.outside,
-    );
+    let sides = read_opening_sides((*s).lib, (*s).plan, (*s).faces, w, o);
+    b.outside = sides.exterior;
+    b.exterior = sides.direction;
     opening_colors(&raw mut b);
     let e: Elevation = elevation(
         along(w, num(o, c"offset".as_ptr().cast_mut())),

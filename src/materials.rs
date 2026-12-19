@@ -820,7 +820,7 @@ pub unsafe extern "C" fn shared_side(faces: *mut Faces, wall: *mut Json, left: b
     several_rooms(wall_edges(faces), wall, left)
 }
 
-fn write_side(out: &mut [i8; 128], left: bool, name: Option<&CStr>) -> bool {
+pub(crate) fn write_wall_side(out: &mut [i8; 128], left: bool, name: Option<&CStr>) -> bool {
     let side = if left { c"left" } else { c"right" };
     copy_label(out, side);
     let Some(name) = name else {
@@ -852,7 +852,7 @@ pub(crate) unsafe fn wall_finish_slot(
     } else {
         Some(c"outside")
     };
-    write_side(out, left, name)
+    write_wall_side(out, left, name)
 }
 
 /// # Safety

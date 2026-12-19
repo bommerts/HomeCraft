@@ -54,14 +54,9 @@ fn column_for<'a>(columns: PlanItem<'a>, key: &CStr) -> Option<PlanItem<'a>> {
 
 /// Put an independent tree in a field, replacing its old contents.
 fn put_tree(object: &mut PlanEdit<'_>, key: &CStr, tree: ScheduleTree) {
-    // SAFETY: put copies the key and takes ownership, even when it refuses.
-    unsafe {
-        put(
-            object.as_mut_ptr(),
-            key.as_ptr().cast_mut(),
-            tree.into_raw(),
-        )
-    };
+    if let Some(value) = tree.into_owned() {
+        object.replace(key, value);
+    }
 }
 
 fn available_columns(
@@ -70,7 +65,7 @@ fn available_columns(
     rows: PlanRef<'_>,
     extra: bool,
 ) -> ScheduleTree {
-    let mut tree = ScheduleTree::new(ARRAY);
+    let mut tree = ScheduleTree::array();
     for c in def.item(c"columns").items() {
         if def.is(c"id", c"electrical-schedule") && c.is(c"key", c"total") {
             floor_columns(p, rows, &mut tree.edit());
@@ -145,7 +140,7 @@ fn chosen_columns(
     spec: PlanRef<'_>,
     sum: bool,
 ) -> ScheduleTree {
-    let mut tree = ScheduleTree::new(ARRAY);
+    let mut tree = ScheduleTree::array();
     for key in spec.field(c"columns").children() {
         let key = key.as_text();
         if let Some(c) = column_for(all, key) {
@@ -181,16 +176,8 @@ fn add_quantity(cols: &mut PlanEdit<'_>) {
     c.set_text(c"align", c"right");
     c.set_text(c"format", c"count");
     c.set_flag(c"total", true);
-    let count = cols.view().count().max(0) as usize;
-    if marks >= count {
-        return;
-    }
-    // SAFETY: the exclusive edit keeps the array of `count` slots live, and
-    // rotating them keeps every child owned exactly once.
-    unsafe {
-        let child = (*cols.as_mut_ptr()).child;
-        std::slice::from_raw_parts_mut(child, count)[marks..].rotate_right(1);
-    }
+    let last = cols.view().count() - 1;
+    cols.move_slot(last, marks as i32);
 }
 
 /// Compare complete UTF-8 fields. Windows' natural sort keeps D2 before D10
@@ -423,7 +410,7 @@ fn merge_cell(g: &mut PlanEdit<'_>, r: PlanItem<'_>, c: PlanRef<'_>, first: bool
 
 /// Combine rows that agree on every descriptive column, in first-seen order.
 fn group_rows(rows: &[PlanItem<'_>], cols: PlanRef<'_>, limited: &mut bool) -> ScheduleTree {
-    let mut tree = ScheduleTree::new(ARRAY);
+    let mut tree = ScheduleTree::array();
     let mut groups = tree.edit();
     // At most half full, so every search ends at an empty slot.
     let mut slots = vec![None; (rows.len() * 2).max(8).next_power_of_two()];
@@ -480,7 +467,7 @@ fn custom_mark(spec: PlanRef<'_>, row: usize) -> TextBuf<256> {
 }
 
 fn totals_line(cols: PlanRef<'_>, totals: &[f64], p: PlanItem<'_>) -> ScheduleTree {
-    let mut line = ScheduleTree::new(ARRAY);
+    let mut line = ScheduleTree::array();
     let mut cells = line.edit();
     for (i, (c, &total)) in cols.children().zip(totals).enumerate() {
         if c.flag(c"total") {
@@ -558,7 +545,7 @@ fn build_table(
         .position(|c| mark_key(c.text(c"key")))
         .filter(|_| renumber);
     let mut totals = vec![0.0; cols.count().max(0) as usize];
-    let mut lines = ScheduleTree::new(ARRAY);
+    let mut lines = ScheduleTree::array();
     let mut out = lines.edit();
     let mut bytes = 0;
     for (i, r) in shown.iter().enumerate() {
@@ -566,7 +553,7 @@ fn build_table(
             limited = true;
             break;
         }
-        let mut line = push_tree(&mut out, ScheduleTree::new(ARRAY));
+        let mut line = push_tree(&mut out, ScheduleTree::array());
         for (j, (c, total)) in cols.children().zip(&mut totals).enumerate() {
             let key = c.text(c"key");
             if r.field(key).kind() == NUMBER {
@@ -588,7 +575,7 @@ fn build_table(
     }
     let minimum = clamp(spec.num(c"minRows").round(), 0.0, 200.0) as i32;
     while out.view().count() < minimum {
-        let mut line = push_tree(&mut out, ScheduleTree::new(ARRAY));
+        let mut line = push_tree(&mut out, ScheduleTree::array());
         for _ in &totals {
             push_text(&mut line, c"");
         }
@@ -598,7 +585,7 @@ fn build_table(
         .any(|c| c.flag(c"total"))
         .then(|| totals_line(cols, &totals, p));
 
-    let mut table = ScheduleTree::new(OBJECT);
+    let mut table = ScheduleTree::object();
     let mut t = table.edit();
     put_tree(&mut t, c"columns", columns);
     put_tree(&mut t, c"rows", lines);
@@ -658,7 +645,7 @@ pub unsafe extern "C" fn report_table(
     n: i32,
     numeric: i32,
 ) -> *mut Json {
-    let mut table = ScheduleTree::new(OBJECT);
+    let mut table = ScheduleTree::object();
     let mut t = table.edit();
     t.default_array(c"columns");
     setstr(t.as_mut_ptr(), c"title".as_ptr().cast_mut(), title);
@@ -1495,7 +1482,7 @@ fn filter_text(items: PlanRef<'_>) -> CString {
 
 /// Read distinct names from an edited line. A blank line removes the filter.
 fn store_filter(spec: &mut PlanEdit<'_>, name: &CStr, line: &CStr) {
-    let mut list = ScheduleTree::new(ARRAY);
+    let mut list = ScheduleTree::array();
     for part in line.to_bytes().split(|&b| b == b',') {
         let part = trimmed(part);
         if part.is_empty() || part.len() >= 1024 {
@@ -1583,9 +1570,9 @@ fn store_columns(
     fields: &[ColumnField],
     filters: [(&CStr, &CStr); 2],
 ) -> bool {
-    let mut columns = ScheduleTree::new(ARRAY);
-    let mut labels = ScheduleTree::new(OBJECT);
-    let mut totals = ScheduleTree::new(ARRAY);
+    let mut columns = ScheduleTree::array();
+    let mut labels = ScheduleTree::object();
+    let mut totals = ScheduleTree::array();
     let edited = draft.item();
     for position in 1..=fields.len() {
         for (c, field) in all.children().zip(fields) {
@@ -1637,7 +1624,7 @@ fn store_columns(
 }
 
 fn sort_choices(all: PlanRef<'_>) -> ScheduleTree {
-    let mut tree = ScheduleTree::new(ARRAY);
+    let mut tree = ScheduleTree::array();
     let mut choices = tree.edit();
     let mut add = |id: &CStr, label: &CStr| {
         let mut row = choices.append_object();
@@ -1821,7 +1808,7 @@ pub unsafe extern "C" fn schedule_options(
     let spec = if base.kind() == OBJECT {
         base.duplicate()
     } else {
-        ScheduleTree::new(OBJECT)
+        ScheduleTree::object()
     };
     let all = available_columns(source, def, rows.item().view(), true);
     let shown = chosen_columns(
@@ -1839,7 +1826,7 @@ pub unsafe extern "C" fn schedule_options(
     let marks = all.item().children().any(|c| mark_key(c.text(c"key")));
     let on_sheet = placed.is(c"kind", c"schedule");
 
-    let mut draft = ScheduleTree::new(OBJECT);
+    let mut draft = ScheduleTree::object();
     let mut edit = draft.edit();
     put_tree(&mut edit, c"spec", spec);
     edit.set_text(c"floors", &floors);
@@ -1852,7 +1839,7 @@ pub unsafe extern "C" fn schedule_options(
         settings.extend(numbering_settings());
     }
     if !item.is_null() {
-        let mut display = ScheduleTree::new(OBJECT);
+        let mut display = ScheduleTree::object();
         for name in DISPLAY_KEYS {
             let field = placed.item(name);
             if !field.is_null() {
@@ -1946,14 +1933,14 @@ pub unsafe extern "C" fn schedule_specification(o: *mut Json) -> bool {
 #[no_mangle]
 pub unsafe extern "C" fn choose_schedule(h: *mut c_void, sum: *mut bool) -> *mut i8 {
     let schedules = PlanItem::from_raw(scene_library().data).item(c"schedules");
-    let mut choices = ScheduleTree::new(ARRAY);
+    let mut choices = ScheduleTree::array();
     let mut edit = choices.edit();
     for s in schedules.children() {
         let mut row = edit.append_object();
         row.set_text(c"label", s.text(c"title"));
         row.set_text(c"id", s.id());
     }
-    let mut draft = ScheduleTree::new(OBJECT);
+    let mut draft = ScheduleTree::object();
     let mut edit = draft.edit();
     edit.set_text(c"schedule", schedules.child(0).id());
     edit.set_flag(c"sum", *sum);

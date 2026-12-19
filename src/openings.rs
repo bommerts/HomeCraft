@@ -1517,18 +1517,88 @@ pub unsafe extern "C" fn explode_selected() -> bool {
 /* The higher ranked side is inside. Equal room kinds leave the wall
 direction in control of windows and the hinge side in control of doors. */
 
-unsafe fn room_rank(lib: Library, p: *mut Json, faces: *mut Faces, index: i32) -> i32 {
-    if faces.is_null() || index < 0 {
-        return 0;
+#[derive(Debug, PartialEq)]
+pub(crate) struct OpeningSides {
+    pub(crate) rooms: [i32; 2],
+    pub(crate) exterior: bool,
+    pub(crate) direction: i32,
+}
+
+impl OpeningSides {
+    pub(crate) fn exterior_for(&self, opening: PlanRef<'_>) -> bool {
+        match opening.text(c"location").to_bytes() {
+            b"" => self.exterior,
+            b"exterior" => true,
+            _ => false,
+        }
     }
-    let kind: *mut i8 = room_kind(lib, p, (*(*faces).room.offset(index as isize)).tag);
-    return if (choice_listed(c"interior|attic|open-below", CStr::from_ptr(kind)) as i32) != 0 {
-        2
+}
+
+pub(crate) fn opening_facing<'a>(
+    faces: FaceView<'_>,
+    w: PlanRef<'_>,
+    o: PlanRef<'_>,
+    kind: impl Fn(usize) -> &'a CStr,
+) -> OpeningSides {
+    let mid = w.along(o.num(c"offset"));
+    let d = mul(perp(unit(w.direction())), w.num(c"thickness") * 0.5 + 4.0);
+    let rooms = [faces.room_at(add(mid, d)), faces.room_at(sub(mid, d))];
+    let [left, right] = rooms.map(|i| {
+        let Ok(i) = usize::try_from(i) else { return 0 };
+        if choice_listed(c"interior|attic|open-below", kind(i)) {
+            2
+        } else {
+            1
+        }
+    });
+    let exterior = if left == 0 && right == 0 && faces.room(0).is_none() {
+        w.is(c"typeAuto", c"exterior")
+            || (!w.is(c"typeAuto", c"interior") && w.num(c"thickness") > 5.0)
+    } else {
+        left != right
+    };
+    let direction = if left != right {
+        if left < right {
+            1
+        } else {
+            -1
+        }
+    } else if o.is(c"kind", c"door") && !o.flag(c"swingRight") {
+        -1
     } else {
         1
     };
+    OpeningSides {
+        rooms,
+        exterior,
+        direction: if o.flag(c"reverseSides") {
+            -direction
+        } else {
+            direction
+        },
+    }
 }
 
+/// # Safety
+/// All input nodes, including room tags in the detected graph, must be
+/// live and readable throughout this call.
+pub(crate) unsafe fn read_opening_sides(
+    lib: Library,
+    p: *mut Json,
+    f: *mut Faces,
+    w: *mut Json,
+    o: *mut Json,
+) -> OpeningSides {
+    let graph = FaceView::from_raw(f);
+    opening_facing(graph, PlanRef::from_raw(w), PlanRef::from_raw(o), |i| {
+        let tag = graph.room(i as i32).map_or(null_mut(), |r| r.tag);
+        CStr::from_ptr(room_kind(lib, p, tag))
+    })
+}
+
+/// # Safety
+/// The plan, walls, openings, catalog and room graph must be readable.
+/// A non-null sides buffer must accept two indices and exterior one bool.
 #[no_mangle]
 pub unsafe extern "C" fn opening_side(
     lib: Library,
@@ -1539,59 +1609,84 @@ pub unsafe extern "C" fn opening_side(
     sides: *mut i32,
     exterior: *mut bool,
 ) -> i32 {
-    let mid: V = along(w, num(o, c"offset".as_ptr().cast_mut()));
-    let d: V = mul(
-        perp(unit(vec(w))),
-        num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64 + 4.0f64,
-    );
-    let a: i32 = if !faces.is_null() {
-        room_at(faces, add(mid, d))
-    } else {
-        (-1i32)
-    };
-    let b: i32 = if !faces.is_null() {
-        room_at(faces, sub(mid, d))
-    } else {
-        (-1i32)
-    };
+    let result = read_opening_sides(lib, p, faces, w, o);
     if !sides.is_null() {
-        (*sides.offset(0isize)) = a;
-        (*sides.offset(1isize)) = b;
+        sides.cast::<[i32; 2]>().write(result.rooms);
     }
-    let left: i32 = room_rank(lib, p, faces, a);
-    let right: i32 = room_rank(lib, p, faces, b);
     if !exterior.is_null() {
-        (*exterior) = left != right;
-        if left == 0 && right == 0 && (faces.is_null() || (*faces).n == 0) {
-            (*exterior) = (is(
-                w,
-                c"typeAuto".as_ptr().cast_mut(),
-                c"exterior".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-                || (!is(
-                    w,
-                    c"typeAuto".as_ptr().cast_mut(),
-                    c"interior".as_ptr().cast_mut(),
-                ) && num(w, c"thickness".as_ptr().cast_mut()) > 5.0f64);
-        }
+        exterior.write(result.exterior);
     }
-    let side: i32 = (if left != right {
-        (if left < right { 1 } else { (-1i32) })
-    } else {
-        (if (is(o, c"kind".as_ptr().cast_mut(), c"door".as_ptr().cast_mut()) as i32) != 0
-            && !flag(o, c"swingRight".as_ptr().cast_mut())
-        {
-            (-1i32)
-        } else {
-            1
-        })
-    });
-    return if (flag(o, c"reverseSides".as_ptr().cast_mut()) as i32) != 0 {
-        (-side)
-    } else {
-        side
-    };
+    result.direction
+}
+
+#[cfg(test)]
+mod facing_tests {
+    use super::*;
+
+    #[test]
+    fn door_swing_and_explicit_location_are_separate_from_physical_sides() {
+        let p = json::Owned::from_bytes(br#"{"walls":[{"levelId":"l","thickness":6}]}"#).unwrap();
+        let w = p.view().field(c"walls").at(0);
+        let graph = DetectedFaces::new(p.view(), c"l");
+        let mut door =
+            json::Owned::from_bytes(br#"{"kind":"door","location":"interior"}"#).unwrap();
+        let facing = |o: &json::Owned| {
+            opening_facing(FaceView::detected(&graph), w, o.view(), |_| unreachable!())
+        };
+        let first = facing(&door);
+        assert_eq!(
+            first,
+            OpeningSides {
+                rooms: [-1, -1],
+                exterior: true,
+                direction: -1
+            }
+        );
+        assert!(!first.exterior_for(door.view()));
+        door.edit().set_flag(c"reverseSides", true);
+        assert_eq!(facing(&door).direction, 1);
+        door.edit().set_flag(c"swingRight", true);
+        assert_eq!(facing(&door).direction, -1);
+        door.edit().unset(c"location");
+        assert!(first.exterior_for(door.view()));
+    }
+
+    #[test]
+    fn ranking_rooms_does_not_exchange_their_geometric_indices() {
+        let p = json::Owned::from_bytes(
+            br#"{"walls":[
+            {"levelId":"l","a":{"x":0,"y":50},"b":{"x":100,"y":50},"thickness":6},
+            {"levelId":"l","a":{"x":0,"y":0},"b":{"x":100,"y":0}},
+            {"levelId":"l","a":{"x":100,"y":0},"b":{"x":100,"y":100}},
+            {"levelId":"l","a":{"x":100,"y":100},"b":{"x":0,"y":100}},
+            {"levelId":"l","a":{"x":0,"y":100},"b":{"x":0,"y":0}}]}"#,
+        )
+        .unwrap();
+        let w = p.view().field(c"walls").at(0);
+        let o = json::Owned::from_bytes(br#"{"kind":"window","offset":40}"#).unwrap();
+        let graph = DetectedFaces::new(p.view(), c"l");
+        let face = FaceView::detected(&graph);
+        let normal = opening_facing(face, w, o.view(), |_| c"interior");
+        assert!(!normal.exterior);
+        assert_eq!(normal.direction, 1);
+        let [left, right] = normal.rooms;
+        assert!(left >= 0 && right >= 0 && left != right);
+        let exposed = opening_facing(face, w, o.view(), |i| {
+            if i as i32 == left {
+                c"attic"
+            } else {
+                c"exterior"
+            }
+        });
+        assert_eq!(
+            exposed,
+            OpeningSides {
+                rooms: normal.rooms,
+                exterior: true,
+                direction: -1
+            }
+        );
+    }
 }
 
 fn placement_type(tool: i32, variant: i32, style: PlanRef<'_>, exterior: bool) -> i32 {
@@ -1640,18 +1735,8 @@ unsafe fn opening_draft(
     let o: *mut Json = node(OBJECT);
     setnum(o, c"offset".as_ptr().cast_mut(), offset);
     setstr(o, c"wallId".as_ptr().cast_mut(), id(w));
-    let mut exterior: bool = false;
-    if !w.is_null() {
-        opening_side(
-            scene_library(),
-            plan(),
-            app().faces.as_ptr(),
-            w,
-            o,
-            null_mut::<i32>(),
-            &raw mut exterior,
-        );
-    }
+    let exterior = !w.is_null()
+        && read_opening_sides(scene_library(), plan(), app().faces.as_ptr(), w, o).exterior;
     let type_: i32 = placement_type(tool, variant, PlanRef::from_raw(style), exterior);
     let t = &OPENING_TYPES[type_ as usize];
     let custom: *mut Json = stored_type(PlanRef::from_raw(plan()), type_)
@@ -2952,15 +3037,7 @@ pub unsafe extern "C" fn opening_leaves(
     leaves: *mut Leaf,
 ) -> i32 {
     let r: *mut Json = resolve_opening(plan(), def, o);
-    let side: i32 = opening_side(
-        scene_library(),
-        plan(),
-        app().faces.as_ptr(),
-        w,
-        o,
-        null_mut::<i32>(),
-        null_mut::<bool>(),
-    );
+    let side = read_opening_sides(scene_library(), plan(), app().faces.as_ptr(), w, o).direction;
     let n: i32 = opening_panels(plan(), def, w, o, r, side, three, leaves);
     drop(r);
     return n;

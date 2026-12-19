@@ -608,7 +608,7 @@ pub unsafe extern "C" fn site_footprints(p: *mut Json) -> *mut Json {
     if l.is_null() {
         return node(ARRAY);
     }
-    let mut faces = DetectedFaces::new(p, id(l));
+    let mut faces = DetectedFaces::new(PlanRef::from_raw(p), PlanRef::from_raw(l).id());
     let rings = level_footprints(p, faces.as_ptr_for_read());
     if rings.is_null() {
         node(ARRAY)
@@ -627,7 +627,7 @@ pub unsafe extern "C" fn foundation_layout(p: *mut Json) -> *mut Json {
     }
     let piers: bool = is(f, c"type".as_ptr().cast_mut(), c"piers".as_ptr().cast_mut());
     let edges = {
-        let mut faces = DetectedFaces::new(p, id(l));
+        let mut faces = DetectedFaces::new(PlanRef::from_raw(p), PlanRef::from_raw(l).id());
         boundary_edges(p, faces.as_ptr_for_read())
     };
 
@@ -737,7 +737,7 @@ unsafe fn foundation_tags(p: *mut Json, level: *mut Json, above: *mut Faces) -> 
     let f: *mut Json = get(p, c"foundation".as_ptr().cast_mut());
     let tags: *mut Json = get(p, c"roomTags".as_ptr().cast_mut());
     let m: *mut Json = get(p, c"materials".as_ptr().cast_mut());
-    let rooms = DetectedFaces::new(p, id(level));
+    let rooms = DetectedFaces::new(PlanRef::from_raw(p), PlanRef::from_raw(level).id());
     if rooms.limited() {
         return false;
     }
@@ -1409,7 +1409,7 @@ pub unsafe extern "C" fn sync_foundation(p: *mut Json, mut force: bool) -> bool 
         }
         return true;
     }
-    let mut faces = DetectedFaces::new(p, id(l));
+    let mut faces = DetectedFaces::new(PlanRef::from_raw(p), PlanRef::from_raw(l).id());
     if faces.limited() {
         return false;
     }

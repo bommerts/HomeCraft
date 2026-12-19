@@ -43,8 +43,10 @@ pub unsafe extern "C" fn type_width(t: *mut Json) -> f64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn wall_top(w: *mut Json, distance: f64) -> f64 {
-    let w = PlanRef::from_raw(w);
+    wall_height_at(PlanRef::from_raw(w), distance)
+}
 
+pub(crate) fn wall_height_at(w: PlanRef<'_>, distance: f64) -> f64 {
     let start: f64 = w.num(c"height");
     let end: f64 = w.number(c"heightB", start);
     return start

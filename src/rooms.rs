@@ -20,6 +20,7 @@ unsafe fn elements<'a, T>(p: *const T, n: i32) -> &'a [T] {
 /// pointers only identify plan nodes and are never read through this view.
 #[derive(Clone, Copy)]
 pub(crate) struct FaceView<'a> {
+    detected: Option<&'a DetectedFaces>,
     rooms: &'a [Room],
     edges: &'a [Stretch],
 }
@@ -31,11 +32,13 @@ impl<'a> FaceView<'a> {
     pub(crate) unsafe fn from_raw(f: *const Faces) -> Self {
         if f.is_null() {
             return Self {
+                detected: None,
                 rooms: &[],
                 edges: &[],
             };
         }
         Self {
+            detected: None,
             rooms: elements((*f).room, (*f).n),
             edges: elements((*f).edge, (*f).edges),
         }
@@ -43,6 +46,7 @@ impl<'a> FaceView<'a> {
 
     pub(crate) fn detected(f: &'a DetectedFaces) -> Self {
         Self {
+            detected: Some(f),
             rooms: f.rooms(),
             edges: f.edges(),
         }
@@ -53,6 +57,9 @@ impl<'a> FaceView<'a> {
     }
 
     pub(crate) fn corners(self, index: i32) -> &'a [V] {
+        if let Some(graph) = self.detected {
+            return graph.corners(index as usize);
+        }
         // SAFETY: the constructors promise the arrays of every room.
         self.room(index)
             .map_or(&[], |r| unsafe { elements(r.p, r.n) })
@@ -73,6 +80,9 @@ impl<'a> FaceView<'a> {
 
     /// Edge k is stretch k/2, reversed when odd.
     fn boundary_edges(self, index: i32) -> &'a [i32] {
+        if let Some(graph) = self.detected {
+            return graph.boundary(index as usize);
+        }
         // SAFETY: as above, with one edge per corner.
         self.room(index)
             .map_or(&[], |r| unsafe { elements(r.edges, r.n) })
@@ -227,7 +237,7 @@ pub unsafe extern "C" fn room_bounds(r: *mut Room) -> Bounds {
 
 /// The room types of the library, with the changes stored in one plan.
 #[derive(Clone, Copy)]
-struct RoomProfiles<'a> {
+pub(crate) struct RoomProfiles<'a> {
     types: PlanRef<'a>,
     /// Functions fall back to the loaded library when none is given.
     functions: PlanRef<'a>,
@@ -249,7 +259,7 @@ impl<'a> RoomProfiles<'a> {
         Self::new(library, functions, plan)
     }
 
-    fn new(library: PlanRef<'a>, functions: PlanRef<'a>, plan: PlanRef<'a>) -> Self {
+    pub(crate) fn new(library: PlanRef<'a>, functions: PlanRef<'a>, plan: PlanRef<'a>) -> Self {
         Self {
             types: library.field(c"rooms"),
             functions: functions.field(c"rooms"),
@@ -290,7 +300,7 @@ impl<'a> RoomProfiles<'a> {
         }
     }
 
-    fn kind(self, tag: PlanRef<'a>) -> &'a CStr {
+    pub(crate) fn kind(self, tag: PlanRef<'a>) -> &'a CStr {
         let name = self.function(tag);
         if choice_listed(c"deck|court|balcony", name) {
             c"exterior"
@@ -310,7 +320,7 @@ impl<'a> RoomProfiles<'a> {
         }
     }
 
-    fn room_name(self, tag: PlanRef<'a>) -> &'a CStr {
+    pub(crate) fn room_name(self, tag: PlanRef<'a>) -> &'a CStr {
         let name = tag.text(c"name");
         if !name.is_empty() {
             return name;
@@ -1062,12 +1072,17 @@ fn is_low_wall(w: PlanRef<'_>) -> bool {
     choice_listed(c"divider|railing|deck-railing", w.text(c"kind"))
 }
 
-unsafe fn boundary_height(faces: FaceView<'_>, index: i32, fallback: f64) -> f64 {
+fn height_along_boundary<'a>(
+    faces: FaceView<'_>,
+    index: i32,
+    fallback: f64,
+    mut resolve: impl FnMut(*mut Json) -> PlanRef<'a>,
+) -> f64 {
     let mut result = 10000000000.0;
     for e in faces.boundary(index) {
-        let w = PlanRef::from_raw(e.wall);
-        if !is_low_wall(w) {
-            result = fmin(result, wall_top(e.wall, dist(w.point(c"a"), e.a)));
+        let w = resolve(e.wall);
+        if !w.is_null() && !is_low_wall(w) {
+            result = fmin(result, wall_height_at(w, dist(w.point(c"a"), e.a)));
         }
     }
     if result < 10000000000.0 {
@@ -1075,6 +1090,34 @@ unsafe fn boundary_height(faces: FaceView<'_>, index: i32, fallback: f64) -> f64
     } else {
         fallback
     }
+}
+
+pub(crate) fn detected_ceiling(
+    plan: PlanRef<'_>,
+    graph: &DetectedFaces,
+    index: i32,
+    fallback: f64,
+) -> f64 {
+    let faces = FaceView::detected(graph);
+    let Some(room) = faces.room(index) else {
+        return fallback;
+    };
+    let height = plan
+        .field(c"roomTags")
+        .resolve_child(room.tag)
+        .field(c"ceiling")
+        .num(c"height");
+    if height > 0.0 {
+        return height;
+    }
+    let walls = plan.field(c"walls");
+    height_along_boundary(faces, index, fallback, |id| walls.resolve_child(id))
+}
+
+/// # Safety
+/// The graph must belong to a plan whose walls remain readable.
+unsafe fn boundary_height(faces: FaceView<'_>, index: i32, fallback: f64) -> f64 {
+    height_along_boundary(faces, index, fallback, |p| PlanRef::from_raw(p))
 }
 
 #[no_mangle]
@@ -1723,7 +1766,7 @@ unsafe fn auto_rooms() {
     for i in 0..count(levels) {
         let l = at(levels, i);
         let level = PlanRef::from_raw(l);
-        let graph = DetectedFaces::new(plan(), id(l));
+        let graph = DetectedFaces::new(PlanRef::from_raw(plan()), PlanRef::from_raw(l).id());
         let faces = FaceView::detected(&graph);
         let profiles = RoomProfiles::from_raw(scene_library(), plan());
         for (j, r) in faces.rooms.iter().enumerate() {
@@ -1808,7 +1851,7 @@ pub unsafe extern "C" fn room_summary() -> *mut Json {
         let mut floor = PlanEdit::from_raw(floor0);
         floor.set_text(c"id", level.id());
         floor.set_text(c"name", level.text(c"name"));
-        let graph = DetectedFaces::new(plan(), id(l));
+        let graph = DetectedFaces::new(PlanRef::from_raw(plan()), PlanRef::from_raw(l).id());
         let faces = FaceView::detected(&graph);
         let profiles = RoomProfiles::from_raw(scene_library(), plan());
         for (j, r) in faces.rooms.iter().enumerate() {
@@ -2319,7 +2362,7 @@ unsafe fn ceiling_limit(room: *mut Room, level: *mut Json) -> f64 {
     }
     let (upper, lower) = (PlanRef::from_raw(above), PlanRef::from_raw(level));
     let top = upper.num(c"elevation") - lower.num(c"elevation") - upper.num(c"floorThickness");
-    let graph = DetectedFaces::new(plan(), id(above));
+    let graph = DetectedFaces::new(PlanRef::from_raw(plan()), PlanRef::from_raw(above).id());
     let profiles = RoomProfiles::from_raw(scene_library(), plan());
     let mut limit = f64::INFINITY;
     for r in graph.rooms() {

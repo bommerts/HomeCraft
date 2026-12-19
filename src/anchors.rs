@@ -818,67 +818,47 @@ pub unsafe extern "C" fn normalize_dimensions(p: *mut Json, migration: bool) {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dim_exterior(e: Stretch) -> i32 {
-    if (is(
-        e.wall,
-        c"kind".as_ptr().cast_mut(),
-        c"railing".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (is(
-            e.wall,
-            c"kind".as_ptr().cast_mut(),
-            c"deck-railing".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(
-            e.wall,
-            c"kind".as_ptr().cast_mut(),
-            c"divider".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(
-            e.wall,
-            c"kind".as_ptr().cast_mut(),
-            c"slab-footing".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        return 0;
+pub(crate) fn exterior_edge(wall: PlanRef<'_>, e: Stretch) -> i32 {
+    if matches!(
+        wall.text(c"kind").to_bytes(),
+        b"railing" | b"deck-railing" | b"divider" | b"slab-footing"
+    ) {
+        0
+    } else {
+        i32::from(e.right >= 0) - i32::from(e.left >= 0)
     }
-    return ((e.right >= 0) as i32) - ((e.left >= 0) as i32);
 }
 
+/// # Safety
+/// The stretch must refer to a live wall or null.
+#[no_mangle]
+pub unsafe extern "C" fn dim_exterior(e: Stretch) -> i32 {
+    exterior_edge(PlanRef::from_raw(e.wall), e)
+}
+
+pub(crate) fn outside_at(faces: FaceView<'_>, wall: PlanRef<'_>, q: V) -> i32 {
+    for e in faces.edges() {
+        if e.wall != wall.as_ptr().cast_mut() || dist(q, closest(q, e.a, e.b)) > 0.01 {
+            continue;
+        }
+        if (e.left < 0) == (e.right < 0) {
+            return 0;
+        }
+        let side = if e.left < 0 { 1 } else { -1 };
+        return if dot(wall.direction(), sub(e.b, e.a)) >= 0.0 {
+            side
+        } else {
+            -side
+        };
+    }
+    0
+}
+
+/// # Safety
+/// Borrow the wall and the detected room arrays for this call only.
 #[no_mangle]
 pub unsafe extern "C" fn dim_outside(f: *mut Faces, w: *mut Json, q: V) -> i32 {
-    if !f.is_null() {
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < (*f).edges {
-                {
-                    let st: Stretch = *(*f).edge.offset(i as isize);
-                    if st.wall != w || dist(q, closest(q, st.a, st.b)) > 0.01f64 {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    if (((st.left < 0) as i32) == ((st.right < 0) as i32)) {
-                        return 0;
-                    }
-                    return (if st.left < 0 { 1 } else { (-1i32) })
-                        * (if dot(vec(w), sub(st.b, st.a)) >= 0.0f64 {
-                            1
-                        } else {
-                            (-1i32)
-                        });
-                }
-                i += 1;
-            }
-        }
-    }
-    return 0;
+    outside_at(FaceView::from_raw(f), PlanRef::from_raw(w), q)
 }
 
 #[no_mangle]

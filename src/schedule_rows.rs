@@ -16,115 +16,83 @@ const LABEL_LIMIT: usize = 2048;
 
 /// A plan node with its original pointer, for native helpers that take one.
 #[derive(Clone, Copy)]
-pub(crate) struct PlanItem<'a> {
-    raw: *mut Json,
-    view: PlanRef<'a>,
-}
+pub(crate) struct PlanItem<'a>(PlanRef<'a>);
 
 impl<'a> PlanItem<'a> {
     /// # Safety
-    /// As for `PlanRef::from_raw`: null, or a live tree left unchanged for `'a`.
+    /// The source must be null or a live tree, unchanged for this borrow.
     pub(crate) unsafe fn from_raw(raw: *mut Json) -> Self {
-        Self {
-            raw,
-            view: unsafe { PlanRef::from_raw(raw) },
-        }
+        Self(unsafe { PlanRef::from_raw(raw) })
     }
 
-    /// A missing node, with no fields or children.
     pub(crate) fn none() -> Self {
-        // SAFETY: an empty view borrows nothing.
-        unsafe { Self::from_raw(null_mut()) }
+        Self(PlanRef::empty())
     }
-
     pub(crate) fn raw(self) -> *mut Json {
-        self.raw
+        self.0.as_ptr().cast_mut()
     }
-
     pub(crate) fn view(self) -> PlanRef<'a> {
-        self.view
+        self.0
     }
-
     pub(crate) fn item(self, name: &CStr) -> Self {
-        // SAFETY: a field belongs to this borrowed tree.
-        unsafe { Self::from_raw(get(self.raw, name.as_ptr().cast_mut())) }
+        Self(self.0.field(name))
     }
-
     pub(crate) fn child(self, index: i32) -> Self {
-        // SAFETY: `at` checks the index, and a child belongs to this tree.
-        unsafe { Self::from_raw(at(self.raw, index)) }
+        Self(self.0.at(index))
     }
-
     pub(crate) fn items(self) -> impl Iterator<Item = Self> {
-        (0..self.view.count()).map(move |i| self.child(i))
+        self.0.children().map(Self)
     }
-
-    /// The stored number of any node. Text and lists hold zero.
     pub(crate) fn stored_number(self) -> f64 {
-        // SAFETY: the pointer is null or a live node, as promised on creation.
-        unsafe { self.raw.as_ref() }.map_or(0.0, |j| j.number)
+        self.0.scalar_number()
     }
-
     pub(crate) fn duplicate(self) -> ScheduleTree {
-        // SAFETY: copying only reads the source and returns a separate tree.
-        unsafe { ScheduleTree::from_raw(copy(self.raw)) }
+        ScheduleTree(self.0.duplicate())
     }
-
     pub(crate) fn stamp(self, seed: u64) -> u64 {
-        // SAFETY: hashing only reads this live tree, or accepts null.
-        unsafe { json_stamp(seed, self.raw) }
+        self.0.stamp(seed)
     }
 }
 
 impl<'a> Deref for PlanItem<'a> {
     type Target = PlanRef<'a>;
-
-    fn deref(&self) -> &PlanRef<'a> {
-        &self.view
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
 
-/// The only owner of a tree being built, released on every early return.
-pub(crate) struct ScheduleTree(*mut Json);
+/// Native row builders may return no table. Every present table has one owner.
+pub(crate) struct ScheduleTree(Option<json::Owned>);
 
 impl ScheduleTree {
-    pub(crate) fn new(kind: i32) -> Self {
-        Self(node(kind))
+    pub(crate) fn array() -> Self {
+        Self(Some(json::Owned::empty_array()))
+    }
+    pub(crate) fn object() -> Self {
+        Self(Some(json::Owned::empty_object()))
     }
 
     /// # Safety
-    /// The caller gives up its only reference to this tree, or passes null.
+    /// A non-null root must be detached, editable and exclusively transferred.
     pub(crate) unsafe fn from_raw(raw: *mut Json) -> Self {
-        Self(raw)
+        Self(unsafe { json::Owned::take_root(raw) })
     }
 
+    pub(crate) fn into_owned(self) -> Option<json::Owned> {
+        self.0
+    }
     pub(crate) fn into_raw(self) -> *mut Json {
-        std::mem::ManuallyDrop::new(self).0
+        self.0.map_or(null_mut(), json::Owned::into_raw)
     }
 
     pub(crate) fn item(&self) -> PlanItem<'_> {
-        // SAFETY: this borrow prevents edits until the view is finished.
-        unsafe { PlanItem::from_raw(self.0) }
+        PlanItem(self.0.as_ref().map_or(PlanRef::empty(), json::Owned::view))
     }
 
     pub(crate) fn edit(&mut self) -> PlanEdit<'_> {
-        // SAFETY: we are the sole owner and are borrowed exclusively.
-        unsafe { PlanEdit::from_raw(self.0) }
-    }
-}
-
-impl Deref for ScheduleTree {
-    type Target = PlanRef<'static>;
-
-    fn deref(&self) -> &Self::Target {
-        unreachable!("use item() for a view with the right lifetime")
-    }
-}
-
-impl Drop for ScheduleTree {
-    fn drop(&mut self) {
-        // SAFETY: we are the sole owner, and null is accepted.
-        unsafe { crate::drop(self.0) }
+        self.0
+            .as_mut()
+            .map_or_else(PlanEdit::missing, json::Owned::edit)
     }
 }
 
@@ -162,15 +130,16 @@ pub(crate) fn set_string(row: &mut PlanEdit<'_>, key: &CStr, value: String) {
 
 /// Add an independent tree to a list, and borrow it there.
 pub(crate) fn push_tree<'a>(list: &'a mut PlanEdit<'_>, tree: ScheduleTree) -> PlanEdit<'a> {
-    // SAFETY: push takes ownership, even when it refuses the tree. The result
-    // is null or a child that borrows the list.
-    unsafe { PlanEdit::from_raw(push(list.as_mut_ptr(), tree.into_raw())) }
+    let index = list.view().count();
+    if tree.into_owned().is_some_and(|row| list.append_owned(row)) {
+        list.at(index)
+    } else {
+        PlanEdit::missing()
+    }
 }
 
 pub(crate) fn push_text(list: &mut PlanEdit<'_>, value: &CStr) {
-    // SAFETY: string_value copies the text into a new, independent node.
-    let text = unsafe { ScheduleTree::from_raw(string_value(value.as_ptr().cast_mut())) };
-    push_tree(list, text);
+    list.append_owned(json::Owned::text(value));
 }
 
 /// Order the entries added to a list since `start`, in the same way as
@@ -245,8 +214,19 @@ impl<'a> Source<'a> {
     }
 
     fn definition(self, o: PlanItem<'_>) -> PlanItem<'a> {
-        // SAFETY: a definition belongs to the catalog or plan.
-        unsafe { PlanItem::from_raw(definition(self.lib, o.raw())) }
+        PlanItem(catalog_definition(self.catalog, o.view()))
+    }
+
+    fn profiles(self) -> RoomProfiles<'a> {
+        RoomProfiles::new(self.catalog, self.catalog, self.plan.view())
+    }
+
+    fn materials(self) -> SurfaceLookup<'a> {
+        SurfaceLookup {
+            plan: self.plan.view(),
+            library: self.catalog,
+            loaded: self.catalog,
+        }
     }
 
     fn metric(self) -> bool {
@@ -268,27 +248,23 @@ impl<'a> Source<'a> {
     }
 
     fn room_name(self, tag: PlanItem<'a>) -> &'a CStr {
-        // SAFETY: the name is static or belongs to the plan or catalog.
-        unsafe { borrowed(room_name(self.lib, self.plan.raw(), tag.raw())) }
+        self.profiles().room_name(tag.view())
     }
 
     fn surface(self, owner: PlanItem<'a>, slot: &CStr) -> &'a CStr {
-        let slot = slot.as_ptr().cast_mut();
-        // SAFETY: the material ID is static or belongs to the plan.
-        unsafe { borrowed(surface_override(self.plan.raw(), owner.raw(), slot)) }
+        self.materials().override_for(owner.view(), slot)
     }
 
     fn default_surface(self, owner: PlanItem<'a>, slot: &CStr) -> &'a CStr {
-        let (p, slot) = (self.plan.raw(), slot.as_ptr().cast_mut());
-        // SAFETY: the material ID is static or belongs to the plan or catalog.
-        unsafe { borrowed(surface_default(self.lib, p, owner.raw(), slot)) }
+        self.materials().default_for(owner.view(), slot)
     }
 
     fn material_name(self, material: &'a CStr) -> &'a CStr {
-        let (p, key) = (self.plan.raw(), material.as_ptr().cast_mut());
-        // SAFETY: the material belongs to the plan or catalog.
-        let def = unsafe { PlanRef::from_raw(material_def(self.lib, p, key)) };
-        text_or(def, c"name", material)
+        text_or(
+            material_named(self.catalog, self.plan.view(), material),
+            c"name",
+            material,
+        )
     }
 
     fn finish(self, o: PlanItem<'a>, key: &CStr, fallback: &'a CStr) -> &'a CStr {
@@ -297,14 +273,12 @@ impl<'a> Source<'a> {
     }
 
     fn faces(self, level: PlanRef<'_>) -> DetectedFaces {
-        // SAFETY: detection only reads the live plan and this ID.
-        unsafe { DetectedFaces::new(self.plan.raw(), level.id().as_ptr().cast_mut()) }
+        DetectedFaces::new(self.plan.view(), level.id())
     }
 
     fn face_tag(self, faces: &DetectedFaces, index: usize) -> PlanItem<'a> {
         let tag = faces.rooms().get(index).map_or(null_mut(), |r| r.tag);
-        // SAFETY: faces come from this plan, so a tag is one of its nodes.
-        unsafe { PlanItem::from_raw(tag) }
+        PlanItem(self.plan.field(c"roomTags").resolve_child(tag))
     }
 
     fn room_at_label(self, faces: &DetectedFaces, pos: V) -> &'a CStr {
@@ -392,8 +366,10 @@ fn wall_finish<'a>(
     e: Stretch,
     room: usize,
 ) -> &'a CStr {
-    // SAFETY: a detected wall is a node of the unchanged source plan.
-    let wall = unsafe { PlanItem::from_raw(e.wall) };
+    let wall = PlanItem(src.plan.field(c"walls").resolve_child(e.wall));
+    if wall.is_null() {
+        return c"";
+    }
     let left = e.left == room as i32;
     let side = if left { c"left" } else { c"right" };
     let mut material = src.surface(wall, side);
@@ -403,15 +379,11 @@ fn wall_finish<'a>(
     if material.is_empty() {
         material = c"paint-white";
     }
-    let mut found = false;
-    // SAFETY: the faces and wall are live. face_slot writes at most 128 bytes.
-    let slot = unsafe {
-        TextBuf::<128>::fill(|out| {
-            found = face_slot(faces.as_ptr_for_read(), e.wall, left, room as i32, out);
-        })
-    };
-    if found {
-        let shared = src.surface(wall, slot.text());
+    let mut slot = [0; 128];
+    let name =
+        several_rooms(faces.edges(), wall.raw(), left).then(|| src.face_tag(faces, room).id());
+    if write_wall_side(&mut slot, left, name) {
+        let shared = src.surface(wall, fixed_cstr(&slot));
         if !shared.is_empty() {
             material = shared;
         }
@@ -451,8 +423,7 @@ fn room_row(
 ) {
     let area = faces.rooms()[index].area;
     let tag = src.face_tag(faces, index);
-    // SAFETY: the tag belongs to the plan, and the kind is static or its text.
-    let kind = unsafe { borrowed(room_kind(src.lib, src.plan.raw(), tag.raw())) };
+    let kind = src.profiles().kind(tag.view());
     let type_ = tag.text(c"type");
     let exterior = kind == c"exterior";
     let open = kind == c"open-below";
@@ -484,8 +455,7 @@ fn room_row(
     r.set_text(c"finish", finish);
     if !exterior && kind != c"attic" {
         let wall_height = l.num(c"height");
-        // SAFETY: the index is one of these live faces.
-        let h = unsafe { ceiling_base(faces.as_ptr_for_read(), index as i32, wall_height) };
+        let h = detected_ceiling(src.plan.view(), faces, index as i32, wall_height);
         r.set_number(c"ceiling", h);
         let volume = if src.metric() {
             (area * h / 6102.374409473228).round() / 10.0
@@ -543,9 +513,8 @@ fn number_rows(rows: &mut PlanEdit<'_>, start: i32, prefix: char) {
 fn exterior_wall(w: PlanItem<'_>, faces: &DetectedFaces) -> bool {
     !w.text(c"extSide").is_empty()
         || faces.edges().iter().any(|&e| {
-            // SAFETY: the edge wall is this live wall when it is inspected.
             e.wall == w.raw()
-                && (unsafe { dim_exterior(e) } != 0
+                && (exterior_edge(w.view(), e) != 0
                     || (w.is(c"kind", c"deck-railing") && (e.left >= 0) != (e.right >= 0)))
         })
 }
@@ -577,8 +546,7 @@ fn wall_rows(src: Source<'_>, l: PlanRef<'_>, faces: &DetectedFaces, rows: &mut 
         dimension_text(src, r, c"height", w.num(c"height"));
         let len = length(w.direction());
         r.set_number(c"length", len);
-        // SAFETY: the wall is a live node of the source plan.
-        let heights = unsafe { wall_top(w.raw(), 0.0) + wall_top(w.raw(), len) };
+        let heights = wall_height_at(w.view(), 0.0) + wall_height_at(w.view(), len);
         r.set_number(c"area", len * heights * 0.5);
         let location = if exterior_wall(w, faces) {
             c"Exterior"
@@ -719,7 +687,7 @@ pub unsafe extern "C" fn bay_components(o: *mut Json) -> *mut Json {
     let styles: Vec<&CStr> = (0..n)
         .map(|i| borrowed(bay_style(details.item().raw(), i, n)))
         .collect();
-    let mut parts = ScheduleTree::new(ARRAY);
+    let mut parts = ScheduleTree::array();
     bay_parts(
         PlanRef::from_raw(o),
         details.item().view(),
@@ -893,13 +861,12 @@ impl OpeningLevel<'_> {
             return;
         }
         let src = self.src;
-        let mut sides = [0; 2];
-        // SAFETY: all nodes and faces are live. The lookup fills two sides.
-        let exterior = unsafe {
-            let faces = faces.as_ptr_for_read();
-            opening_rooms(faces, w.raw(), o.raw(), sides.as_mut_ptr())
-        };
-        let mut new = ScheduleTree::new(OBJECT);
+        let position = opening_facing(FaceView::detected(faces), w.view(), o.view(), |i| {
+            src.profiles().kind(src.face_tag(faces, i).view())
+        });
+        let exterior = position.exterior_for(o.view());
+        let sides = position.rooms;
+        let mut new = ScheduleTree::object();
         self.describe(o, exterior, &mut new.edit());
         let same = if self.sum {
             let new = new.item().view();
@@ -1022,7 +989,7 @@ fn mark_openings(p: PlanRef<'_>, window: bool, rows: &mut PlanEdit<'_>) {
 }
 
 fn opening_rows(src: Source<'_>, window: bool, sum: bool, limited: &mut bool) -> ScheduleTree {
-    let mut tree = ScheduleTree::new(ARRAY);
+    let mut tree = ScheduleTree::array();
     let mut rows = tree.edit();
     for (k, level) in src.plan.field(c"levels").children().enumerate() {
         let group = OpeningLevel {
@@ -1033,8 +1000,7 @@ fn opening_rows(src: Source<'_>, window: bool, sum: bool, limited: &mut bool) ->
         };
         let mut faces = None;
         for o in src.plan.item(c"openings").items() {
-            // SAFETY: both nodes are live, and the host wall belongs to the plan.
-            let w = unsafe { PlanItem::from_raw(host(src.plan.raw(), o.raw())) };
+            let w = PlanItem(src.plan.field(c"walls").find_id(o.text(c"wallId")));
             if o.is(c"kind", c"window") != window || !w.is(c"levelId", level.id()) {
                 continue;
             }
@@ -1062,7 +1028,7 @@ fn opening_rows(src: Source<'_>, window: bool, sum: bool, limited: &mut bool) ->
 pub unsafe extern "C" fn opening_marks(p: *mut Json) -> *mut Json {
     let src = Source::new(p);
     let sum = sum_openings(PlanRef::from_raw(app().prefs.get()));
-    let mut marks = ScheduleTree::new(OBJECT);
+    let mut marks = ScheduleTree::object();
     let mut edit = marks.edit();
     for window in [false, true] {
         let rows = opening_rows(src, window, sum, &mut false);
@@ -1155,7 +1121,7 @@ fn timber_cut<'a>(src: Source<'a>, m: &'a Timber) -> Cut<'a> {
 }
 
 fn frame_rows(src: Source<'_>, limited: &mut bool) -> ScheduleTree {
-    let mut tree = ScheduleTree::new(ARRAY);
+    let mut tree = ScheduleTree::array();
     let mut rows = tree.edit();
     let every = FRAME_EVERY as u32;
     // SAFETY: the plan is live, and the guard takes over the new frame.
@@ -1275,7 +1241,7 @@ fn connection_text(r: &mut PlanEdit<'_>, ports: PlanItem<'_>) {
     if ports.children().any(|port| port.is(c"type", c"wh-cold")) {
         append_unique(r, c"connections", c"CW in, HW out", c", ");
     }
-    let mut parts = ScheduleTree::new(OBJECT);
+    let mut parts = ScheduleTree::object();
     for (kind, label, group) in KINDS {
         for port in ports.items().filter(|port| port.is(c"type", kind)) {
             // SAFETY: the port is live, and the buffer has the required 80 bytes.
@@ -1361,7 +1327,7 @@ fn duct_row(src: Source<'_>, rows: &mut PlanEdit<'_>, o: PlanItem<'_>, info: Pla
     };
     let description = joined_text(240, &[info.text(c"title"), c", ", shape]);
     let level = src.level_position(o.text(c"levelId"));
-    let mut tree = ScheduleTree::new(OBJECT);
+    let mut tree = ScheduleTree::object();
     let mut r = tree.edit();
     r.set_number(c"_rank", 4.0);
     r.set_number(c"_kind", kind);
@@ -1409,7 +1375,7 @@ fn mounting_text(src: Source<'_>, o: PlanRef<'_>, it: PlanRef<'_>) -> CString {
 }
 
 fn equipment_rows(src: Source<'_>, hvac: bool, limited: &mut bool) -> ScheduleTree {
-    let mut tree = ScheduleTree::new(ARRAY);
+    let mut tree = ScheduleTree::array();
     let mut rows = tree.edit();
     for o in src.plan.item(c"objects").items() {
         let it = src.definition(o);
@@ -1448,7 +1414,7 @@ fn equipment_rows(src: Source<'_>, hvac: bool, limited: &mut bool) -> ScheduleTr
             _ => (0.0, c"Equipment"),
         };
         let level = src.level_position(o.text(c"levelId"));
-        let mut new = ScheduleTree::new(OBJECT);
+        let mut new = ScheduleTree::object();
         let mut r = new.edit();
         r.set_number(c"_rank", rank);
         r.set_number(c"_level", f64::from(level));
@@ -1549,7 +1515,7 @@ fn plant_row(src: Source<'_>, r: &mut PlanEdit<'_>, group: PlanRef<'_>, species:
 
 /// Plant groups in catalog order.
 fn plant_rows(src: Source<'_>, limited: &mut bool) -> ScheduleTree {
-    let mut tree = ScheduleTree::new(ARRAY);
+    let mut tree = ScheduleTree::array();
     let mut rows = tree.edit();
     // SAFETY: the plan and catalog are live, and we own the new list.
     let (groups, catalog) = unsafe {
@@ -1644,7 +1610,7 @@ fn electrical_rows(src: Source<'_>) -> ScheduleTree {
 
 /// Rooms, walls, furniture and notes, floor by floor.
 fn level_rows(src: Source<'_>, key: &CStr, limited: &mut bool) -> ScheduleTree {
-    let mut tree = ScheduleTree::new(ARRAY);
+    let mut tree = ScheduleTree::array();
     if src.catalog.field(c"schedules").find_id(key).is_null() {
         return tree;
     }
@@ -1728,9 +1694,7 @@ pub unsafe extern "C" fn schedule_data(
 
 #[cfg(test)]
 pub(crate) fn test_tree(source: &str) -> ScheduleTree {
-    // SAFETY: the parser only reads this text and returns an independent tree.
-    let tree =
-        unsafe { ScheduleTree::from_raw(parse(source.as_ptr().cast_mut().cast(), source.len())) };
+    let tree = ScheduleTree(json::Owned::from_bytes(source.as_bytes()));
     assert!(!tree.item().is_null(), "invalid test tree");
     tree
 }
@@ -1762,6 +1726,45 @@ mod tests {
     }
 
     #[test]
+    fn schedule_rechecks_room_and_wall_identities_after_removal() {
+        let mut p = test_tree(
+            r#"{"walls":[
+            {"levelId":"l","a":{"x":0,"y":0},"b":{"x":120,"y":0},"height":96},
+            {"levelId":"l","a":{"x":120,"y":0},"b":{"x":120,"y":80},"height":96},
+            {"levelId":"l","a":{"x":120,"y":80},"b":{"x":0,"y":80},"height":96},
+            {"levelId":"l","a":{"x":0,"y":80},"b":{"x":0,"y":0},"height":96}
+        ],"roomTags":[{"id":"r","name":"Office","levelId":"l","at":{"x":40,"y":30},"ceiling":{"height":84}}]}"#,
+        );
+        let mut graph = DetectedFaces::new(p.item().view(), c"l");
+        assert_eq!(bare(&p).face_tag(&graph, 0).id(), c"r");
+        assert_eq!(detected_ceiling(p.item().view(), &graph, 0, 120.), 84.);
+        p.edit().unset(c"roomTags");
+        assert!(bare(&p).face_tag(&graph, 0).is_null());
+        assert_eq!(detected_ceiling(p.item().view(), &graph, 0, 120.), 96.);
+        let edge = graph.edges()[0];
+        p.edit().unset(c"walls");
+        assert!(wall_finish(bare(&p), &mut graph, edge, 0).is_empty());
+        assert_eq!(detected_ceiling(p.item().view(), &graph, 0, 120.), 120.);
+        assert_eq!(graph.room_at(v(40., 30.)), Some(0));
+        assert_eq!(FaceView::detected(&graph).room_at(v(40., 30.)), 0);
+        assert!(graph.corners(usize::MAX).is_empty());
+        assert!(graph.boundary(usize::MAX).is_empty());
+    }
+
+    #[test]
+    fn a_missing_schedule_never_creates_a_dangling_row() {
+        let mut empty = ScheduleTree(None);
+        empty.edit().set_number(c"qty", 1.0);
+        assert!(empty.item().is_null());
+        assert!(push_tree(&mut empty.edit(), ScheduleTree::object())
+            .view()
+            .is_null());
+        let mut present = ScheduleTree::array();
+        assert!(push_tree(&mut present.edit(), empty).view().is_null());
+        assert_eq!(present.item().count(), 0);
+    }
+
+    #[test]
     fn joined_text_stops_where_a_c_buffer_would() {
         assert_eq!(joined_text(6, &[c"abc", c"def"]).as_c_str(), c"abcde");
         assert_eq!(joined_text(7, &[c"abc", c"def"]).as_c_str(), c"abcdef");
@@ -1771,7 +1774,7 @@ mod tests {
 
     #[test]
     fn values_are_listed_once_and_stay_under_the_limit() {
-        let mut row = ScheduleTree::new(OBJECT);
+        let mut row = ScheduleTree::object();
         let mut r = row.edit();
         for name in [c"Den", c"Den, Hall", c"", c"Den", c"Hall"] {
             append_unique(&mut r, c"room", name, c", ");
@@ -1823,7 +1826,7 @@ mod tests {
         let names = [c"b", c"A", c"a", c"B", c"c"];
         let mut tagged: Vec<(usize, &CStr)> = names.into_iter().enumerate().collect();
         crt_sort(&mut tagged, |a, b| compare_names(a.1, b.1));
-        let mut rows = ScheduleTree::new(ARRAY);
+        let mut rows = ScheduleTree::array();
         for (i, name) in names.iter().enumerate() {
             let mut edit = rows.edit();
             let mut r = edit.append_object();
@@ -1936,7 +1939,7 @@ mod tests {
         let o = test_tree(r#"{"id":"w1","wallId":"a","height":48,"sill":24,"glass":"tinted"}"#);
         let details = test_tree(r#"{"glass":"clear","lites":"3x3"}"#);
         let points = [v(-40., 0.), v(-34., 0.), v(34., 0.), v(54., 0.), v(0., 0.)];
-        let mut parts = ScheduleTree::new(ARRAY);
+        let mut parts = ScheduleTree::array();
         bay_parts(
             o.item().view(),
             details.item().view(),
@@ -1995,7 +1998,7 @@ mod tests {
     fn capacities_prefer_the_object_and_group_thousands() {
         let o = test_tree(r#"{"props":{"btu":36000,"fuel":"gas","cfm":"bad"}}"#);
         let it = test_tree(r#"{"defaultProps":{"gallons":40,"btu":1,"tons":2.5,"cfm":5}}"#);
-        let mut row = ScheduleTree::new(OBJECT);
+        let mut row = ScheduleTree::object();
         add_capacity(&mut row.edit(), o.item().view(), it.item().view());
         assert_eq!(
             row.item().text(c"rating"),
@@ -2011,14 +2014,14 @@ mod tests {
         );
         assert_eq!(text(r#"{"btu":999}"#).unwrap().as_c_str(), c"999 BTU/h");
         assert_eq!(text(r#"{"btu":"999"}"#), None);
-        let mut empty = ScheduleTree::new(OBJECT);
+        let mut empty = ScheduleTree::object();
         add_capacity(&mut empty.edit(), it.item().view(), o.item().view());
         assert_eq!(empty.item().text(c"rating"), c"-");
     }
 
     #[test]
     fn repeated_equipment_shares_a_row_and_totals_its_length() {
-        let mut rows = ScheduleTree::new(ARRAY);
+        let mut rows = ScheduleTree::array();
         for source in [
             r#"{"_level":0,"_catalog":"duct","size":"8","_length":10}"#,
             r#"{"_level":1,"_catalog":"duct","size":"8","_length":10}"#,

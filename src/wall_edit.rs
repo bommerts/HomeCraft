@@ -974,7 +974,10 @@ unsafe fn affected_rooms(edit: &WallEdit) -> Vec<Vec<RoomBoundary>> {
             }
         }
         if crossed {
-            let before = DetectedFaces::new(edit.p, level);
+            let before = DetectedFaces::new(
+                PlanRef::from_raw(edit.p),
+                PlanRef::from_raw(at(levels, i)).id(),
+            );
             if !before.limited() {
                 for k in 0..before.rooms().len() {
                     items.extend(room_boundary(edit, &before, k, true));
@@ -996,7 +999,10 @@ unsafe fn carry_room_tags(edit: &WallEdit, changes: &[Vec<RoomBoundary>]) {
         if items.is_empty() {
             continue;
         }
-        let after = DetectedFaces::new(edit.p, id(at(levels, i as i32)));
+        let after = DetectedFaces::new(
+            PlanRef::from_raw(edit.p),
+            PlanRef::from_raw(at(levels, i as i32)).id(),
+        );
         if after.limited() {
             continue;
         }

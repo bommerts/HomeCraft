@@ -67,17 +67,8 @@ fn export<T: Copy>(values: &[T]) -> *mut T {
     }
 }
 
-/// Borrow the children of a node. The list must not grow or shrink meanwhile.
-unsafe fn items<'a>(j: *mut Json) -> &'a [*mut Json] {
-    if j.is_null() {
-        &[]
-    } else {
-        view((*j).child, (*j).n)
-    }
-}
-
-unsafe fn ring_points<'a>(ring: *mut Json) -> impl Iterator<Item = V> + 'a {
-    items(ring).iter().map(|&p| unsafe { xy(p) })
+fn ring_points(ring: PlanRef<'_>) -> impl Iterator<Item = V> + '_ {
+    ring.children().map(PlanRef::xy)
 }
 
 /// Numeric order with equal zeros. NaN has a fixed place, since the standard
@@ -221,10 +212,11 @@ pub extern "C" fn point(p: V) -> *mut Json {
     owned_point(p).into_raw()
 }
 
-unsafe fn ring_node(points: impl Iterator<Item = V>) -> *mut Json {
-    let ring = node(ARRAY);
+pub(crate) fn owned_ring(points: impl IntoIterator<Item = V>) -> json::Owned {
+    let mut ring = json::Owned::empty_array();
+    let mut out = ring.edit();
     for p in points {
-        push(ring, point(p));
+        out.append_owned(owned_point(p));
     }
     ring
 }
@@ -522,7 +514,7 @@ unsafe fn grow_item(b: &mut Bounds, plan: *mut Json, level: *mut i8, group: &CSt
                 fmax(num(x, key(c"rx")), num(x, key(c"ry"))),
             )
         };
-        for q in ring_points(pts) {
+        for q in ring_points(PlanRef::from_raw(pts)) {
             grow(b, sub(q, v(r, r)));
             grow(b, add(q, v(r, r)));
         }
@@ -2178,47 +2170,88 @@ pub(crate) fn smallest_ring<'a>(rings: impl Iterator<Item = (Bounds, f64, &'a [V
     best
 }
 
-/// Owns the room geometry of one detection pass. Wall and tag pointers
-/// only identify nodes in the source plan. They are never owned here.
-pub(crate) struct DetectedFaces(Faces);
+/// A detection pass owns its coordinates, boundary indices and stretches.
+/// Wall and tag identities are opaque. Resolve them against the live plan
+/// before use if the source could have changed.
+pub(crate) struct DetectedFaces {
+    rooms: Vec<Room>,
+    outlines: Vec<RoomOutline>,
+    edges: Vec<Stretch>,
+    native: Faces,
+}
+
+/// Neither buffer changes size after construction. Moving the owner keeps
+/// the array addresses in the corresponding native Room valid.
+struct RoomOutline {
+    corners: Vec<V>,
+    edges: Vec<i32>,
+}
 
 impl DetectedFaces {
-    /// # Safety
-    /// Both arguments must be readable by detect. Resolve wall and tag
-    /// identities against the live plan before using them after an edit.
-    pub(crate) unsafe fn new(plan: *mut Json, level: *mut i8) -> Self {
-        Self(unsafe { detect(plan, level) })
+    pub(crate) fn new(plan: PlanRef<'_>, level: &CStr) -> Self {
+        detect_rooms(plan, level).0
+    }
+
+    fn from_geometry(faces: Vec<Face>, edges: Vec<Stretch>, limited: bool) -> Self {
+        let mut rooms = Vec::with_capacity(faces.len());
+        let mut outlines = Vec::with_capacity(faces.len());
+        for face in faces {
+            let Face {
+                ring,
+                edges,
+                area,
+                standard_area,
+                bounds,
+                tag,
+            } = face;
+            assert_eq!(ring.len(), edges.len());
+            rooms.push(Room {
+                p: ring.as_ptr().cast_mut(),
+                label: label_point(&ring, area),
+                n: ring.len() as i32,
+                area,
+                tag,
+                edges: edges.as_ptr().cast_mut(),
+                standard_area,
+                bounds,
+            });
+            outlines.push(RoomOutline {
+                corners: ring,
+                edges,
+            });
+        }
+        Self {
+            rooms,
+            outlines,
+            edges,
+            native: Faces {
+                limited,
+                ..Faces::default()
+            },
+        }
     }
 
     pub(crate) fn limited(&self) -> bool {
-        self.0.limited
+        self.native.limited
     }
-
     pub(crate) fn rooms(&self) -> &[Room] {
-        // SAFETY: detect supplies these arrays until the owner is dropped.
-        unsafe { view(self.0.room, self.0.n) }
+        &self.rooms
     }
-
     pub(crate) fn edges(&self) -> &[Stretch] {
-        // SAFETY: the edge array is owned alongside the rooms.
-        unsafe { view(self.0.edge, self.0.edges) }
+        &self.edges
     }
 
     pub(crate) fn boundary(&self, index: usize) -> &[i32] {
-        let room = &self.rooms()[index];
-        // SAFETY: each detected room owns one edge index per corner.
-        unsafe { view(room.edges, room.n) }
+        self.outlines.get(index).map_or(&[], |o| &o.edges)
     }
 
     pub(crate) fn corners(&self, index: usize) -> &[V] {
-        let room = &self.rooms()[index];
-        // SAFETY: only rooms returned by detect can reach this method.
-        unsafe { view(room.p, room.n) }
+        self.outlines.get(index).map_or(&[], |o| &o.corners)
     }
 
     pub(crate) fn room_at(&self, p: V) -> Option<usize> {
         let rings = self
-            .rooms()
+            .rooms
             .iter()
             .enumerate()
             .map(|(i, r)| (r.bounds, r.area, self.corners(i)));
@@ -2226,40 +2259,72 @@ impl DetectedFaces {
     }
 
     pub(crate) fn set_tag(&mut self, index: usize, tag: &mut PlanEdit<'_>) {
-        // SAFETY: the exclusive borrow permits updating the one identity.
-        assert!(index < self.rooms().len());
-        unsafe { (*self.0.room.add(index)).tag = tag.as_mut_ptr() };
+        if let Some(room) = self.rooms.get_mut(index) {
+            room.tag = tag.as_mut_ptr();
+        }
     }
 
-    /// For native readers that still accept a mutable pointer. Do not free
-    /// or modify the arrays through this pointer.
+    /// Borrow a native view for synchronous readers. The arrays belong to
+    /// Rust. They must not be freed, modified or used after this owner moves.
     pub(crate) fn as_ptr_for_read(&mut self) -> *mut Faces {
-        &raw mut self.0
+        self.native.n = self.rooms.len() as i32;
+        self.native.room = if self.rooms.is_empty() {
+            null_mut()
+        } else {
+            self.rooms.as_ptr().cast_mut()
+        };
+        self.native.edges = self.edges.len() as i32;
+        self.native.edge = self.edges.as_ptr().cast_mut();
+        &raw mut self.native
+    }
+
+    /// Only the external ABI requires allocations the caller can free.
+    fn export(&self) -> Faces {
+        let rooms: Vec<_> = self
+            .rooms
+            .iter()
+            .enumerate()
+            .map(|(i, r)| Room {
+                p: export(self.corners(i)),
+                edges: export(self.boundary(i)),
+                ..*r
+            })
+            .collect();
+        Faces {
+            room: if rooms.is_empty() {
+                null_mut()
+            } else {
+                export(&rooms)
+            },
+            n: rooms.len() as i32,
+            edge: export(&self.edges),
+            edges: self.edges.len() as i32,
+            limited: self.limited(),
+            ..Faces::default()
+        }
     }
 }
 
-impl Drop for DetectedFaces {
-    fn drop(&mut self) {
-        // SAFETY: one owner, with no remaining references to its arrays.
-        unsafe { free_faces(&mut self.0) }
-    }
-}
-
+/// # Safety
+/// A non-null graph must retain all of its room and edge arrays for the call.
 #[no_mangle]
 pub unsafe extern "C" fn room_at(f: *mut Faces, p: V) -> i32 {
-    let rooms = view((*f).room, (*f).n).iter();
-    smallest_ring(rooms.map(|r| (r.bounds, r.area, view(r.p, r.n))), p)
+    FaceView::from_raw(f).room_at(p)
 }
 
+/// # Safety
+/// A non-null pointer must refer to the exclusive owner returned by detect
+/// or detect_boundaries, or to an already cleared graph.
 #[no_mangle]
 pub unsafe extern "C" fn free_faces(f: *mut Faces) {
-    for r in view((*f).room, (*f).n) {
-        free(r.p as *mut c_void);
-        free(r.edges as *mut c_void);
+    let Some(slot) = f.as_mut() else { return };
+    let graph = std::mem::take(slot);
+    for r in view(graph.room, graph.n) {
+        free(r.p.cast());
+        free(r.edges.cast());
     }
-    free((*f).room as *mut c_void);
-    free((*f).edge as *mut c_void);
-    f.write(zeroed());
+    free(graph.room.cast());
+    free(graph.edge.cast());
 }
 
 /// A wall centerline and the distances where other walls cross it.
@@ -2590,24 +2655,44 @@ fn standard_area(face: &Face, edges: &[Stretch], halves: &[Half]) -> f64 {
     fabs(doubled_area(&mut corners)) * 0.5
 }
 
+/// # Safety
+/// The plan and terminated level id must be readable. Free the result
+/// exactly once with free_faces. It borrows wall and tag identities.
 #[no_mangle]
 pub unsafe extern "C" fn detect(plan: *mut Json, level: *mut i8) -> Faces {
     detect_boundaries(plan, level, null_mut())
 }
 
+/// # Safety
+/// Same as detect. A non-null outer array must be writable once the graph
+/// has been copied, and receives ownership of the boundary rings.
 #[no_mangle]
 pub unsafe extern "C" fn detect_boundaries(
     plan: *mut Json,
     level: *mut i8,
     outer: *mut Json,
 ) -> Faces {
+    if level.is_null() {
+        return DetectedFaces::from_geometry(Vec::new(), Vec::new(), false).export();
+    }
+    let (graph, boundaries) = detect_rooms(PlanRef::from_raw(plan), CStr::from_ptr(level));
+    if !outer.is_null() {
+        let mut out = PlanEdit::from_raw(outer);
+        for ring in boundaries {
+            out.append_owned(owned_ring(ring));
+        }
+    }
+    graph.export()
+}
+
+pub(crate) fn detect_rooms(plan: PlanRef<'_>, level: &CStr) -> (DetectedFaces, Vec<Vec<V>>) {
     let mut limited = false;
     let mut lines = Vec::new();
-    for &w in items(get(plan, key(c"walls"))) {
-        let d = vec(w);
-        if !is(w, key(c"levelId"), level)
-            || flag(w, key(c"noRoomDef"))
-            || is(w, key(c"kind"), key(c"slab-footing"))
+    for w in plan.field(c"walls").children() {
+        let d = w.direction();
+        if !w.is(c"levelId", level)
+            || w.flag(c"noRoomDef")
+            || w.is(c"kind", c"slab-footing")
             || length(d) < 0.51
         {
             continue;
@@ -2618,63 +2703,38 @@ pub unsafe extern "C" fn detect_boundaries(
         }
         let len = length(d);
         lines.push(Line {
-            a: pt(w, key(c"a")),
-            b: pt(w, key(c"b")),
+            a: w.point(c"a"),
+            b: w.point(c"b"),
             u: unit(d),
             len,
-            half: num(w, key(c"thickness")) / 2.0,
-            wall: w,
+            half: w.num(c"thickness") / 2.0,
+            wall: w.as_ptr().cast_mut(),
             cuts: vec![0.0, len],
         });
     }
     if limited || !cut_lines(&mut lines) {
-        return Faces {
-            edge: export(&[]),
-            limited: true,
-            ..zeroed()
-        };
+        return (
+            DetectedFaces::from_geometry(Vec::new(), Vec::new(), true),
+            Vec::new(),
+        );
     }
     let (nodes, mut halves, mut edges) = link_lines(&mut lines);
     let (mut faces, boundaries) = trace_faces(&nodes, &mut halves, &mut edges);
-    if !outer.is_null() {
-        for ring in boundaries {
-            push(outer, ring_node(ring.into_iter()));
-        }
-    }
-    let tags = items(get(plan, key(c"roomTags"))).iter();
-    let tags = tags
-        .filter(|&&tag| is(tag, key(c"levelId"), level))
-        .map(|&tag| (pt(tag, key(c"at")), tag))
+    let tags = plan
+        .field(c"roomTags")
+        .children()
+        .filter(|tag| tag.is(c"levelId", level))
+        .map(|tag| (tag.point(c"at"), tag.as_ptr().cast_mut()))
         .collect();
     match_rooms(&mut faces, &edges, tags);
     fill_sides(&faces, &mut edges, &halves);
     for i in 0..faces.len() {
         faces[i].standard_area = standard_area(&faces[i], &edges, &halves);
     }
-    let rooms: Vec<Room> = faces
-        .iter()
-        .map(|face| Room {
-            p: export(&face.ring),
-            label: label_point(&face.ring, face.area),
-            n: face.ring.len() as i32,
-            area: face.area,
-            tag: face.tag,
-            edges: export(&face.edges),
-            standard_area: face.standard_area,
-            bounds: face.bounds,
-        })
-        .collect();
-    Faces {
-        room: if rooms.is_empty() {
-            null_mut()
-        } else {
-            export(&rooms)
-        },
-        n: rooms.len() as i32,
-        edge: export(&edges),
-        edges: edges.len() as i32,
-        ..zeroed()
-    }
+    (
+        DetectedFaces::from_geometry(faces, edges, false),
+        boundaries,
+    )
 }
 
 /// Whether a point is inside a ring or within .01 of its border.
@@ -2691,9 +2751,15 @@ fn touches_ring(points: impl Iterator<Item = V>, q: V) -> bool {
     hit
 }
 
+/// # Safety
+/// The ring must be null or readable for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn in_outline(ring: *mut Json, q: V) -> bool {
-    (3..=8192).contains(&count(ring)) && touches_ring(ring_points(ring), q)
+    inside_ring(PlanRef::from_raw(ring), q)
+}
+
+pub(crate) fn inside_ring(ring: PlanRef<'_>, q: V) -> bool {
+    (3..=8192).contains(&ring.count()) && touches_ring(ring_points(ring), q)
 }
 
 /* Intersection with an infinite line, including collinear boundary edges. */
@@ -2758,7 +2824,8 @@ pub unsafe extern "C" fn ring_spans(
     out: *mut Range1,
     cap: i32,
 ) -> i32 {
-    if !(3..=8192).contains(&count(ring)) || hi <= lo || cap < 1 {
+    let ring = PlanRef::from_raw(ring);
+    if !(3..=8192).contains(&ring.count()) || hi <= lo || cap < 1 || out.is_null() {
         return 0;
     }
     let limit = Range1 { lo, hi };
@@ -2953,23 +3020,35 @@ fn trace_borders(edges: &mut [OutlineEdge]) -> Option<Vec<Vec<V>>> {
     Some(out)
 }
 
+/// # Safety
+/// Input rings must stay readable. The caller receives ownership of a new
+/// set of rings or null if the input exceeded the geometry limits.
 #[no_mangle]
 pub unsafe extern "C" fn shape_boolean(
     left: *mut Json,
     right: *mut Json,
     operation: i32,
 ) -> *mut Json {
-    let mut total = 0;
+    combine_shapes(PlanRef::from_raw(left), PlanRef::from_raw(right), operation)
+        .map_or(null_mut(), json::Owned::into_raw)
+}
+
+pub(crate) fn combine_shapes(
+    left: PlanRef<'_>,
+    right: PlanRef<'_>,
+    operation: i32,
+) -> Option<json::Owned> {
+    let mut total = 0usize;
     let mut rings = Vec::new();
     for (set, second) in [(left, false), (right, true)] {
-        for &ring in items(set) {
-            let n = items(ring).len();
+        for ring in set.children() {
+            let n = ring.count().max(0) as usize;
             if n < 3 {
                 continue;
             }
             total += n;
             if total > 4096 {
-                return null_mut();
+                return None;
             }
             let q: Vec<V> = ring_points(ring).collect();
             rings.push(AreaRing {
@@ -2979,20 +3058,22 @@ pub unsafe extern "C" fn shape_boolean(
             });
         }
     }
-    let Some(traced) =
-        boolean_borders(&rings, operation).and_then(|mut edges| trace_borders(&mut edges))
-    else {
-        return null_mut();
-    };
-    let out = node(ARRAY);
-    for ring in traced {
-        push(out, ring_node(ring.into_iter()));
+    let mut edges = boolean_borders(&rings, operation)?;
+    let mut result = json::Owned::empty_array();
+    for ring in trace_borders(&mut edges)? {
+        result.edit().append_owned(owned_ring(ring));
     }
-    out
+    Some(result)
 }
 
+/// # Safety
+/// The ring must be null or readable for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn polygon_signed_area(ring: *mut Json) -> f64 {
+    ring_signed_area(PlanRef::from_raw(ring))
+}
+
+pub(crate) fn ring_signed_area(ring: PlanRef<'_>) -> f64 {
     doubled_area(ring_points(ring)) * 0.5
 }
 
@@ -3185,7 +3266,7 @@ mod tests {
             let plan = Plan::new(&format!(r#"{{"walls":[{}]}}"#, box_walls().join(",")));
             // SAFETY: both inputs are live for detection. Never follow the
             // wall or tag pointers after leaving this scope.
-            unsafe { DetectedFaces::new(plan.0, key(c"L")) }
+            DetectedFaces::new(unsafe { PlanRef::from_raw(plan.0) }, c"L")
         };
         assert!(!faces.limited());
         assert_eq!(faces.rooms().len(), 1);
@@ -3344,10 +3425,10 @@ mod tests {
             (&hole, SHAPE_DIFFERENCE, vec![64.0, -4.0]),
         ] {
             let result = Plan(unsafe { shape_boolean(a.0, other.0, operation) });
-            let rings = unsafe { items(result.0) };
-            assert_eq!(rings.len(), areas.len());
-            for (&ring, area) in rings.iter().zip(areas) {
-                assert!((unsafe { polygon_signed_area(ring) } - area).abs() < 1e-9);
+            let rings = unsafe { PlanRef::from_raw(result.0) };
+            assert_eq!(rings.count() as usize, areas.len());
+            for (ring, area) in rings.children().zip(areas) {
+                assert!((ring_signed_area(ring) - area).abs() < 1e-9);
             }
         }
         let many = vec![r#"{"x":1,"y":1}"#; 4097].join(",");

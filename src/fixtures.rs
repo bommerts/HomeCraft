@@ -2809,15 +2809,7 @@ pub unsafe extern "C" fn treatment_model(s: *mut Scene, o: *mut Json, w: *mut Js
     let mid: V = along(w, num(o, c"offset".as_ptr().cast_mut()));
     let mut u: V = unit(vec(w));
     let mut n: V = perp(u);
-    let side: f64 = (-opening_side(
-        (*s).lib,
-        (*s).plan,
-        (*s).faces,
-        w,
-        o,
-        null_mut::<i32>(),
-        null_mut::<bool>(),
-    ) as f64);
+    let side = -f64::from(read_opening_sides((*s).lib, (*s).plan, (*s).faces, w, o).direction);
     n = mul(n, side);
     u = mul(u, side);
     let r: *mut Json = resolve_opening((*s).plan, definition((*s).lib, o), o);

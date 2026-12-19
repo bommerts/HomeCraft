@@ -424,6 +424,13 @@ impl<'a> PlanRef<'a> {
         i32::try_from(index).ok()
     }
 
+    /// Recover a view only if the candidate still belongs to this list.
+    /// The candidate is compared for identity and never dereferenced.
+    pub(crate) fn resolve_child(self, candidate: *mut Json) -> Self {
+        self.child_index(candidate)
+            .map_or(Self::empty(), |i| self.at(i))
+    }
+
     pub(crate) fn at(self, index: i32) -> Self {
         let child = self
             .0
@@ -519,6 +526,13 @@ pub(crate) struct PlanEdit<'a> {
 }
 
 impl<'a> PlanEdit<'a> {
+    pub(crate) fn missing() -> Self {
+        Self {
+            root: null_mut(),
+            lifetime: PhantomData,
+        }
+    }
+
     /// # Safety
     /// The tree must be null or live, editable and exclusively available
     /// for this borrow. No callbacks may edit or release it during the borrow.

@@ -2142,21 +2142,14 @@ unsafe fn opening_plan(d: *mut Draw, o: *mut Json, w: *mut Json, def: *mut Json)
     let r: *mut Json = opening_details(o);
     let casing: *mut Json = get(r, c"casing".as_ptr().cast_mut());
     let f: *mut i8 = text(r, c"family".as_ptr().cast_mut());
-    let mut exterior: bool = false;
     let win: bool = is(
         o,
         c"kind".as_ptr().cast_mut(),
         c"window".as_ptr().cast_mut(),
     );
-    let side: i32 = opening_side(
-        scene_library(),
-        plan(),
-        app().faces.as_ptr(),
-        w,
-        o,
-        null_mut::<i32>(),
-        &raw mut exterior,
-    );
+    let position = read_opening_sides(scene_library(), plan(), app().faces.as_ptr(), w, o);
+    let side = position.direction;
+    let exterior = position.exterior;
     let width: f64 = num(o, c"width".as_ptr().cast_mut());
     let off: f64 = num(o, c"offset".as_ptr().cast_mut());
     let th: f64 = num(w, c"thickness".as_ptr().cast_mut());
@@ -11739,15 +11732,8 @@ unsafe fn opening_labels(d: *mut Draw, p: *mut Json, ops: *mut Json) {
                 } else {
                     (-1i32)
                 };
-                let exterior: i32 = opening_side(
-                    scene_library(),
-                    p,
-                    app().faces.as_ptr(),
-                    w,
-                    o,
-                    null_mut::<i32>(),
-                    null_mut::<bool>(),
-                );
+                let exterior =
+                    read_opening_sides(scene_library(), p, app().faces.as_ptr(), w, o).direction;
                 let side: i32 = if (window as i32) != 0
                     || (is(
                         o,

@@ -1741,7 +1741,8 @@ unsafe fn build_room_cards(lens: *mut Json, headset: bool) {
     };
     let cuts = unsafe { read_camera_cuts(p, lens) };
     let camera = unsafe { PlanRef::from_raw(lens) };
-    let levels = unsafe { PlanRef::from_raw(p) }.field(c"levels");
+    let source = unsafe { PlanRef::from_raw(p) };
+    let levels = source.field(c"levels");
     let order = card_levels(
         levels.count(),
         app().level.get(),
@@ -1754,7 +1755,7 @@ unsafe fn build_room_cards(lens: *mut Json, headset: bool) {
     'levels: for floor in order {
         let level = levels.at(floor);
         let elevation = level.num(c"elevation");
-        let faces = unsafe { DetectedFaces::new(p, level.id().as_ptr().cast_mut()) };
+        let faces = DetectedFaces::new(source, level.id());
         for (index, room) in faces.rooms().iter().enumerate() {
             let lines = unsafe { caption_text(room, faces.corners(index), true) };
             if !lines.has_name() {

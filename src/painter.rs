@@ -777,9 +777,7 @@ unsafe fn collect_paint(
         if out.limited || (!whole && l != hit.level) {
             continue;
         }
-        // SAFETY: these arrays and their plan identities stay live through
-        // this iteration. Every exit releases them via DetectedFaces.
-        let detected = unsafe { DetectedFaces::new(p, level.id().as_ptr().cast_mut()) };
+        let detected = DetectedFaces::new(plan, level.id());
         let faces = FaceView::detected(&detected);
         out.limited |= detected.limited();
         if face && matches!(scope, PaintScope::Component | PaintScope::Object) {
@@ -921,7 +919,10 @@ unsafe fn apply_paint(
         if hit.level != level {
             level = hit.level;
             // SAFETY: each hit has a non-null level from this plan.
-            faces = Some(unsafe { DetectedFaces::new(p, id(level)) });
+            faces = Some(DetectedFaces::new(
+                unsafe { PlanRef::from_raw(p) },
+                unsafe { PlanRef::from_raw(level) }.id(),
+            ));
         }
         let value = ids
             .get(&hit.source)
