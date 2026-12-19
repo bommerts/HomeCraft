@@ -156,8 +156,8 @@ impl CadPolyline {
         let mut total = self
             .points
             .windows(2)
-            .map(|line| dist(line[0], line[1]))
-            .sum::<f64>();
+            // An empty path has positive zero length, including in exports.
+            .fold(0., |total, line| total + dist(line[0], line[1]));
         if self.closed && self.points.len() > 1 {
             total += dist(self.points[0], self.points[self.points.len() - 1]);
         }
@@ -441,88 +441,99 @@ pub unsafe extern "C" fn normalize_cad(p: *mut Json) {
     }
 }
 
-const ARC_MODE: [*mut i8; 5] = [
-    c"free".as_ptr().cast_mut(),
-    c"center".as_ptr().cast_mut(),
-    c"startEndOn".as_ptr().cast_mut(),
-    c"tangent".as_ptr().cast_mut(),
-    c"about".as_ptr().cast_mut(),
-];
+const ARC_MODE: [&std::ffi::CStr; 5] = [c"free", c"center", c"startEndOn", c"tangent", c"about"];
+
+fn arc_mode(prefs: PlanRef<'_>) -> i32 {
+    ARC_MODE
+        .iter()
+        .position(|name| prefs.is(c"arcCreationMode", name))
+        .map_or(CAD_ARC_FREE, |i| CAD_ARC_FREE + i as i32)
+}
+
+/// # Safety
+/// The editor preferences must be live on this thread.
 #[no_mangle]
 pub unsafe extern "C" fn cad_arc_mode() -> i32 {
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-            if is(
-                app().prefs.get(),
-                c"arcCreationMode".as_ptr().cast_mut(),
-                ARC_MODE[i as usize],
-            ) {
-                return CAD_ARC_FREE + i;
-            }
-            i += 1;
-        }
-    }
-    return CAD_ARC_FREE;
+    arc_mode(unsafe { PlanRef::from_raw(app().prefs.get()) })
 }
 
-unsafe fn triplet(a: V, mid: V, b: V) -> *mut Json {
-    let pts: *mut Json = node(ARRAY);
-    push(pts, point(a));
-    push(pts, point(mid));
-    push(pts, point(b));
-    return pts;
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn cad_arc_points(mode: i32, a: V, b: V, c: V, mut sweep: f64) -> *mut Json {
-    let mut center: V = V::default();
-    let mut delta: f64 = 0.0;
-    if mode == CAD_ARC_FREE || mode == CAD_ARC_THIRD {
-        if dist(a, b) < 0.05f64 || !arc_geometry(a, c, b, &raw mut center, &raw mut delta) {
-            return null_mut::<Json>();
+fn arc_triplet(mode: i32, a: V, b: V, c: V, sweep: f64) -> Option<[V; 3]> {
+    use std::f64::consts::TAU;
+    if matches!(mode, CAD_ARC_FREE | CAD_ARC_THIRD) {
+        if dist(a, b) < 0.05 {
+            return None;
         }
-        return triplet(a, c, b);
+        arc_through(a, c, b)?;
+        return Some([a, c, b]);
     }
     if mode == CAD_ARC_TANGENT {
-        let t: V = sub(b, a);
-        if length(t) < 1e-06f64 {
-            return null_mut::<Json>();
+        let tangent = sub(b, a);
+        if length(tangent) < 1e-6 {
+            return None;
         }
-        let n: V = perp(unit(t));
-        let d: V = sub(c, a);
-        let den: f64 = 2.0f64 * dot(d, n);
-        if fabs(den) < 1e-06f64 || length(d) < 0.25f64 {
-            return null_mut::<Json>();
+        let n = perp(unit(tangent));
+        let d = sub(c, a);
+        let den = 2. * dot(d, n);
+        if fabs(den) < 1e-6 || length(d) < 0.25 {
+            return None;
         }
-        let k: f64 = dot(d, d) / den;
-        center = add(a, mul(n, k));
-        let u: V = sub(a, center);
-        let w: V = sub(c, center);
-        delta = atan2(cross(u, w), dot(u, w));
-        if k * delta < 0.0f64 {
-            delta += if k > 0.0f64 {
-                (2.0f64 * 3.141592653589793f64)
-            } else {
-                ((-2i32 as f64) * 3.141592653589793f64)
-            };
+        let k = dot(d, d) / den;
+        let center = add(a, mul(n, k));
+        let u = sub(a, center);
+        let w = sub(c, center);
+        let mut delta = atan2(cross(u, w), dot(u, w));
+        if k * delta < 0. {
+            delta += if k > 0. { TAU } else { -TAU };
         }
-        return triplet(a, add(center, rotate(u, delta * 0.5f64)), c);
+        return Some([a, add(center, rotate(u, delta * 0.5)), c]);
     }
-    let radial: V = sub(b, a);
-    if length(radial) < 0.25f64 || fabs(sweep) < 1e-06f64 {
-        return null_mut::<Json>();
+    let radial = sub(b, a);
+    if length(radial) < 0.25 || fabs(sweep) < 1e-6 {
+        return None;
     }
-    sweep = clamp(
-        sweep,
-        0.002f64 - 2.0f64 * 3.141592653589793f64,
-        2.0f64 * 3.141592653589793f64 - 0.002f64,
-    );
-    return triplet(
+    let angle = clamp(sweep, 0.002 - TAU, TAU - 0.002);
+    Some([
         b,
-        add(a, rotate(radial, sweep * 0.5f64)),
-        add(a, rotate(radial, sweep)),
-    );
+        add(a, rotate(radial, angle * 0.5)),
+        add(a, rotate(radial, angle)),
+    ])
+}
+
+/// Transfer a fresh array of three points to the native caller.
+#[no_mangle]
+pub extern "C" fn cad_arc_points(mode: i32, a: V, b: V, c: V, sweep: f64) -> *mut Json {
+    arc_triplet(mode, a, b, c, sweep).map_or(null_mut(), |points| owned_ring(points).into_raw())
+}
+
+#[test]
+fn empty_cad_path_preserves_positive_zero_length() {
+    let shape = json::Owned::empty_object();
+    assert_eq!(shape_length(shape.view()).to_bits(), 0);
+}
+
+#[test]
+fn arc_point_orders_and_degenerate_inputs() {
+    let start = v(1., 0.);
+    let mid = v(0., 1.);
+    let end = v(-1., 0.);
+    let origin = v(0., 0.);
+    for mode in [CAD_ARC_FREE, CAD_ARC_THIRD] {
+        let pts = arc_triplet(mode, start, end, mid, 0.).unwrap();
+        for (a, b) in pts.into_iter().zip([start, mid, end]) {
+            assert!(dist(a, b) < 1e-9);
+        }
+        assert!(arc_triplet(mode, start, end, origin, 0.).is_none());
+    }
+    assert!(arc_triplet(CAD_ARC_TANGENT, start, start, end, 0.).is_none());
+    assert!(arc_triplet(CAD_ARC_TANGENT, start, end, origin, 0.).is_none());
+    let pts = arc_triplet(CAD_ARC_TANGENT, start, v(1., 1.), end, 0.).unwrap();
+    assert!(dist(pts[1], mid) < 1e-9);
+    for mode in [CAD_ARC_CENTER, CAD_ARC_ABOUT] {
+        assert!(arc_triplet(mode, origin, start, end, 0.).is_none());
+        assert!(arc_triplet(mode, origin, origin, end, 1.).is_none());
+        let pts = arc_triplet(mode, origin, start, end, -std::f64::consts::PI).unwrap();
+        assert!(dist(pts[1], v(0., -1.)) < 1e-9 && dist(pts[2], end) < 1e-9);
+    }
 }
 
 fn cad_round(p: V) -> V {
@@ -740,66 +751,166 @@ fn rejected_cad_changes_leave_original_points_and_flags_intact() {
     }
 }
 
-unsafe fn use_defaults(p: *mut Json, o: *mut Json) {
-    let cfg: *mut Json = get(settings(p), c"cadDefaults".as_ptr().cast_mut());
-    let closed: bool = (flag(o, c"closed".as_ptr().cast_mut()) as i32) != 0
-        || (is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"ellipse".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"circle".as_ptr().cast_mut(),
-        ) as i32)
-            != 0;
-    let mut keys: [*mut i8; 7] = [
-        c"color".as_ptr().cast_mut(),
-        c"weight".as_ptr().cast_mut(),
-        c"layer".as_ptr().cast_mut(),
-        c"dash".as_ptr().cast_mut(),
-        c"fill".as_ptr().cast_mut(),
-        c"arrowStart".as_ptr().cast_mut(),
-        c"arrowEnd".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        'cycle1: while (i < ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let val: *mut Json = get(cfg, keys[i as usize]);
-                if val.is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if i == 4 && (!closed || (*str(val)) == 0) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if i >= 5
-                    && ((closed as i32) != 0
-                        || (is(o, c"kind".as_ptr().cast_mut(), c"point".as_ptr().cast_mut())
-                            as i32)
-                            != 0
-                        || strcmp(str(val), c"none".as_ptr().cast_mut()) == 0)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                put(o, keys[i as usize], copy(val));
-            }
-            i += 1;
+/// Build each shape independently of the destination. Both preview and
+/// commit use these fields, in the order written to existing plan files.
+struct CadStyle<'a>(PlanRef<'a>);
+
+impl<'a> CadStyle<'a> {
+    fn read(drawing: PlanRef<'a>) -> Self {
+        Self(drawing.settings().field(c"cadDefaults"))
+    }
+    fn apply(&self, mut shape: PlanEdit<'_>) {
+        let closed = shape.view().flag(c"closed")
+            || matches!(
+                shape.view().text(c"kind").to_bytes(),
+                b"ellipse" | b"circle"
+            );
+        let arrows = !closed && !shape.view().is(c"kind", c"point");
+        for key in [c"color", c"weight", c"layer", c"dash"] {
+            shape.copy_field(self.0, key);
         }
+        if closed && !self.0.text(c"fill").is_empty() {
+            shape.copy_field(self.0, c"fill");
+        }
+        if arrows {
+            for key in [c"arrowStart", c"arrowEnd"] {
+                if !self.0.is(key, c"none") {
+                    shape.copy_field(self.0, key);
+                }
+            }
+        }
+    }
+    fn shape(&self, kind: &std::ffi::CStr, points: json::Owned, closed: bool) -> json::Owned {
+        let mut result = json::Owned::empty_object();
+        let mut shape = result.edit();
+        shape.set_text(c"kind", kind);
+        shape.replace(c"pts", points);
+        if closed {
+            shape.set_flag(c"closed", true);
+        }
+        self.apply(shape);
+        result
+    }
+    fn bounded(&self, cmd: i32, a: V, b: V) -> Option<json::Owned> {
+        let x = fabs(a.x - b.x);
+        let y = fabs(a.y - b.y);
+        let circle = matches!(cmd, CIRCLE_TOOL | CAD_CIRCLE_RAD);
+        let ellipse = matches!(cmd, CAD_ELLIPSE | CAD_OVAL);
+        let radius = dist(a, b) * if cmd == CAD_CIRCLE_RAD { 1. } else { 0.5 };
+        if if circle {
+            radius < 0.25
+        } else {
+            x < 1. || y < 1.
+        } {
+            return None;
+        }
+        let mut result = json::Owned::empty_object();
+        let mut shape = result.edit();
+        if circle || ellipse {
+            let center = if cmd == CAD_CIRCLE_RAD {
+                a
+            } else {
+                mul(add(a, b), 0.5)
+            };
+            shape.replace(c"pts", owned_ring([cad_round(center)]));
+            if circle {
+                shape.set_text(c"kind", c"circle");
+                shape.set_number(c"r", round(radius * 1000.) * 0.001);
+            } else {
+                shape.set_text(c"kind", c"ellipse");
+                shape.set_number(c"rx", x * 0.5);
+                shape.set_number(c"ry", y * 0.5);
+                if cmd == CAD_OVAL {
+                    shape.set_flag(c"oval", true);
+                }
+            }
+        } else {
+            let (x0, x1) = (fmin(a.x, b.x), fmax(a.x, b.x));
+            let (y0, y1) = (fmin(a.y, b.y), fmax(a.y, b.y));
+            let corners = [v(x0, y0), v(x1, y0), v(x1, y1), v(x0, y1)];
+            shape.replace(c"pts", owned_ring(corners.map(cad_round)));
+            shape.set_text(c"kind", c"polyline");
+            shape.set_flag(c"closed", true);
+            shape.set_flag(if cmd == CAD_BOX { c"box" } else { c"rect" }, true);
+        }
+        self.apply(shape);
+        Some(result)
+    }
+    fn line(&self, cmd: i32, a: V, b: V) -> Option<json::Owned> {
+        let [a, b] = [a, b].map(cad_round);
+        if dist(a, b) <= 0.05 {
+            return None;
+        }
+        let mut result = json::Owned::empty_object();
+        let mut shape = result.edit();
+        shape.replace(c"pts", owned_ring([a, b]));
+        shape.set_text(c"kind", c"line");
+        if cmd == CAD_GUIDE {
+            shape.set_text(c"layer", c"cad-construction");
+            shape.set_flag(c"construction", true);
+            if self.0.flag(c"constructionInfinite") {
+                shape.set_flag(c"infinite", true);
+            }
+            shape.set_text(c"dash", c"dashed");
+        } else {
+            self.apply(shape.reborrow());
+            if cmd == CAD_ARROW {
+                shape.set_text(c"arrowEnd", c"arrow");
+            }
+        }
+        Some(result)
+    }
+    fn chain(
+        &self,
+        variant: i32,
+        points: impl IntoIterator<Item = V>,
+        mut closed: bool,
+    ) -> Option<json::Owned> {
+        let mut clean = Vec::new();
+        for p in points.into_iter().map(cad_round) {
+            if clean.last().is_none_or(|&last| dist(p, last) > 0.05) {
+                clean.push(p);
+            }
+        }
+        if clean.len() < 2 {
+            return None;
+        }
+        if clean.len() > 3 && dist(clean[0], clean[clean.len() - 1]) < 0.5 {
+            clean.pop();
+            closed = true;
+        }
+        let count = clean.len();
+        let mut result = json::Owned::empty_object();
+        let mut shape = result.edit();
+        shape.replace(c"pts", owned_ring(clean));
+        if closed && count >= 3 {
+            shape.set_flag(c"closed", true);
+        }
+        let kind = match variant {
+            CAD_SPLINE if count < 3 => c"line",
+            CAD_SPLINE => c"spline",
+            _ => c"polyline",
+        };
+        shape.set_text(c"kind", kind);
+        self.apply(shape);
+        Some(result)
     }
 }
 
+fn insert_shape<'a>(
+    drawing: &'a mut PlanEdit<'_>,
+    level: &std::ffi::CStr,
+    shape: json::Owned,
+) -> PlanEdit<'a> {
+    let mut row = drawing.append_entity(c"cadShapes", Some(level));
+    row.merge(shape);
+    row
+}
+
+/// # Safety
+/// Lend the drawing exclusively, and supply live terminated strings and
+/// a readable point list. Any of these may be stored in the drawing.
+/// The returned row belongs to it.
 #[no_mangle]
 pub unsafe extern "C" fn cad_create(
     p: *mut Json,
@@ -808,222 +919,161 @@ pub unsafe extern "C" fn cad_create(
     pts: *mut Json,
     closed: bool,
 ) -> *mut Json {
-    if p.is_null() || level.is_null() || count(pts) == 0 {
-        return null_mut::<Json>();
+    use std::ffi::CStr;
+    if p.is_null() || level.is_null() || kind.is_null() {
+        return null_mut();
     }
-    let o: *mut Json = create(p, c"cadShapes".as_ptr().cast_mut(), level);
-    setstr(o, c"kind".as_ptr().cast_mut(), kind);
-    put(o, c"pts".as_ptr().cast_mut(), copy(pts));
-    if closed {
-        setbool(o, c"closed".as_ptr().cast_mut(), true);
+    let points = unsafe { PlanRef::from_raw(pts) };
+    if points.count() == 0 {
+        return null_mut();
     }
-    use_defaults(p, o);
-    return o;
+    let Some(points) = points.duplicate() else {
+        return null_mut();
+    };
+    let level = unsafe { CStr::from_ptr(level) }.to_owned();
+    let style = CadStyle::read(unsafe { PlanRef::from_raw(p) });
+    let draft = style.shape(unsafe { CStr::from_ptr(kind) }, points, closed);
+    insert_shape(&mut unsafe { PlanEdit::from_raw(p) }, &level, draft).as_mut_ptr()
 }
 
-unsafe fn add_draft(shape: *mut Json) -> *mut Json {
-    if shape.is_null() {
-        return null_mut::<Json>();
-    }
-    let o: *mut Json = create(plan(), c"cadShapes".as_ptr().cast_mut(), level_id());
-    merge_fields(o, shape);
-    drop(shape);
-    return o;
+/// # Safety
+/// Append to the current drawing on its owning thread, with no active
+/// borrows. The shape must already contain everything needed to insert it.
+unsafe fn add_draft(draft: Option<json::Owned>) -> *mut Json {
+    let Some(shape) = draft else {
+        return null_mut();
+    };
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let level = drawing
+        .view()
+        .field(c"levels")
+        .at(app().level.get())
+        .id()
+        .to_owned();
+    insert_shape(&mut drawing, &level, shape).as_mut_ptr()
 }
 
-unsafe fn box_shape(cmd: i32, a: V, b: V) -> *mut Json {
-    let x: f64 = fabs(a.x - b.x);
-    let y: f64 = fabs(a.y - b.y);
-    let circle: bool = cmd == CIRCLE_TOOL || cmd == CAD_CIRCLE_RAD;
-    let ellipse: bool = cmd == CAD_ELLIPSE || cmd == CAD_OVAL;
-    let radius: f64 = dist(a, b)
-        * (if cmd == CAD_CIRCLE_RAD {
-            1.0f64
-        } else {
-            0.5f64
-        });
-    if ((if (circle as i32) != 0 {
-        ((radius < 0.25f64) as i32)
-    } else {
-        ((x < 1.0f64 || y < 1.0f64) as i32)
-    }) != 0)
-    {
-        return null_mut::<Json>();
-    }
-    let o: *mut Json = node(OBJECT);
-    let pts: *mut Json = put(o, c"pts".as_ptr().cast_mut(), node(ARRAY));
-    setstr(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        if (circle as i32) != 0 {
-            c"circle".as_ptr().cast_mut()
-        } else {
-            (if (ellipse as i32) != 0 {
-                c"ellipse".as_ptr().cast_mut()
-            } else {
-                c"polyline".as_ptr().cast_mut()
-            })
-        },
-    );
-    if (circle as i32) != 0 || (ellipse as i32) != 0 {
-        push(
-            pts,
-            point(cad_round(if cmd == CAD_CIRCLE_RAD {
-                a
-            } else {
-                mul(add(a, b), 0.5f64)
-            })),
-        );
-    } else {
-        let x0: f64 = fmin(a.x, b.x);
-        let x1: f64 = fmax(a.x, b.x);
-        let y0: f64 = fmin(a.y, b.y);
-        let y1: f64 = fmax(a.y, b.y);
-        push(pts, point(cad_round(v(x0, y0))));
-        push(pts, point(cad_round(v(x1, y0))));
-        push(pts, point(cad_round(v(x1, y1))));
-        push(pts, point(cad_round(v(x0, y1))));
-        setbool(o, c"closed".as_ptr().cast_mut(), true);
-        setbool(
-            o,
-            if cmd == CAD_BOX {
-                c"box".as_ptr().cast_mut()
-            } else {
-                c"rect".as_ptr().cast_mut()
-            },
-            true,
-        );
-    }
-    if circle {
-        setnum(
-            o,
-            c"r".as_ptr().cast_mut(),
-            round(radius * 1000.0f64) * 0.001f64,
-        );
-    }
-    if ellipse {
-        setnum(o, c"rx".as_ptr().cast_mut(), x * 0.5f64);
-        setnum(o, c"ry".as_ptr().cast_mut(), y * 0.5f64);
-        if cmd == CAD_OVAL {
-            setbool(o, c"oval".as_ptr().cast_mut(), true);
-        }
-    }
-    use_defaults(plan(), o);
-    return o;
-}
-
+/// # Safety
+/// The active drawing must be available for exclusive editing.
+/// The result is a borrowed row, invalidated by edits to the drawing.
 #[no_mangle]
 pub unsafe extern "C" fn cad_box(cmd: i32, a: V, b: V) -> *mut Json {
-    return add_draft(box_shape(cmd, a, b));
+    let style = CadStyle::read(unsafe { PlanRef::from_raw(plan()) });
+    let draft = style.bounded(cmd, a, b);
+    unsafe { add_draft(draft) }
 }
 
-unsafe fn line_shape(mut a: V, mut b: V, cmd: i32) -> *mut Json {
-    a = cad_round(a);
-    b = cad_round(b);
-    if dist(a, b) <= 0.05f64 {
-        return null_mut::<Json>();
-    }
-    let o: *mut Json = node(OBJECT);
-    let pts: *mut Json = put(o, c"pts".as_ptr().cast_mut(), node(ARRAY));
-    setstr(o, c"kind".as_ptr().cast_mut(), c"line".as_ptr().cast_mut());
-    push(pts, point(a));
-    push(pts, point(b));
-    if cmd == CAD_GUIDE {
-        setstr(
-            o,
-            c"layer".as_ptr().cast_mut(),
-            c"cad-construction".as_ptr().cast_mut(),
-        );
-        setbool(o, c"construction".as_ptr().cast_mut(), true);
-        if flag(
-            get(settings(plan()), c"cadDefaults".as_ptr().cast_mut()),
-            c"constructionInfinite".as_ptr().cast_mut(),
-        ) {
-            setbool(o, c"infinite".as_ptr().cast_mut(), true);
-        }
-        setstr(
-            o,
-            c"dash".as_ptr().cast_mut(),
-            c"dashed".as_ptr().cast_mut(),
-        );
-    } else {
-        use_defaults(plan(), o);
-        if cmd == CAD_ARROW {
-            setstr(
-                o,
-                c"arrowEnd".as_ptr().cast_mut(),
-                c"arrow".as_ptr().cast_mut(),
-            );
-        }
-    }
-    return o;
+unsafe fn add_cad_line(a: V, b: V, cmd: i32) -> bool {
+    let style = CadStyle::read(unsafe { PlanRef::from_raw(plan()) });
+    let draft = style.line(cmd, a, b);
+    !unsafe { add_draft(draft) }.is_null()
+}
+unsafe fn add_cad_arc(points: [V; 3]) -> bool {
+    let style = CadStyle::read(unsafe { PlanRef::from_raw(plan()) });
+    let draft = style.shape(c"arc", owned_ring(points), false);
+    !unsafe { add_draft(Some(draft)) }.is_null()
 }
 
-unsafe fn cad_line(a: V, b: V, cmd: i32) -> *mut Json {
-    return add_draft(line_shape(a, b, cmd));
-}
-
-unsafe fn chain_shape(pts: *mut Json, mut closed: bool) -> *mut Json {
-    let o: *mut Json = node(OBJECT);
-    let clean: *mut Json = put(o, c"pts".as_ptr().cast_mut(), node(ARRAY));
-    {
-        let mut i: i32 = 0;
-        while i < count(pts) {
-            {
-                let q: V = cad_round(xy(at(pts, i)));
-                if count(clean) == 0 || dist(q, xy(at(clean, count(clean) - 1))) > 0.05f64 {
-                    push(clean, point(q));
-                }
-            }
-            i += 1;
-        }
-    }
-    if count(clean) > 3 && dist(xy(at(clean, 0)), xy(at(clean, count(clean) - 1))) < 0.5f64 {
-        remove_at(clean, count(clean) - 1);
-        closed = true;
-    }
-    if count(clean) < 2 {
-        drop(o);
-        return null_mut::<Json>();
-    }
-    if (closed as i32) != 0 && count(clean) >= 3 {
-        setbool(o, c"closed".as_ptr().cast_mut(), true);
-    }
-    setstr(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        if app().variant.get() == CAD_SPLINE {
-            (if count(clean) < 3 {
-                c"line".as_ptr().cast_mut()
-            } else {
-                c"spline".as_ptr().cast_mut()
-            })
-        } else {
-            c"polyline".as_ptr().cast_mut()
-        },
-    );
-    use_defaults(plan(), o);
-    return o;
+unsafe fn chain_draft(pts: *mut Json, closed: bool) -> Option<json::Owned> {
+    let style = CadStyle::read(unsafe { PlanRef::from_raw(plan()) });
+    let track = unsafe { PlanRef::from_raw(pts) };
+    style.chain(
+        app().variant.get(),
+        track.children().map(PlanRef::xy),
+        closed,
+    )
 }
 
 unsafe extern "C" fn finish_poly(pts: *mut Json) {
-    if !add_draft(chain_shape(pts, false)).is_null() {
-        changed(true);
+    // The editor lends the sketch until this callback returns. Copy only
+    // its coordinates before any change can trigger another editor command.
+    let draft = unsafe { chain_draft(pts, false) };
+    if !unsafe { add_draft(draft) }.is_null() {
+        unsafe { changed(true) };
     }
 }
 
+const TEMPORARY_POINTS: i32 = 4096;
+fn remember_cad_point(mut points: PlanEdit<'_>, level: &std::ffi::CStr, q: V) {
+    let count = points.view().count();
+    if count >= TEMPORARY_POINTS {
+        points.retain_indices(count - TEMPORARY_POINTS + 1..count);
+    }
+    let mut item = owned_point(cad_round(q));
+    item.edit().set_text(c"levelId", level);
+    points.append_owned(item);
+}
+
+/// # Safety
+/// The editor owns the drawing and a separate, writable temporary point
+/// list. Finish editing the list before dispatching window messages.
 #[no_mangle]
 pub unsafe extern "C" fn cad_add_point(q: V) {
     if app().cad_points.get().is_null() {
-        app().cad_points.set(node(ARRAY));
+        app().cad_points.set(json::Owned::empty_array().into_raw());
     }
-    if count(app().cad_points.get()) >= 4096 {
-        remove_at(app().cad_points.get(), 0);
+    let level = unsafe { PlanRef::from_raw(plan()) }
+        .field(c"levels")
+        .at(app().level.get())
+        .id();
+    remember_cad_point(
+        unsafe { PlanEdit::from_raw(app().cad_points.get()) },
+        level,
+        q,
+    );
+    unsafe {
+        update_ui();
+        redraw();
     }
-    let item: *mut Json = push(app().cad_points.get(), point(cad_round(q)));
-    setstr(item, c"levelId".as_ptr().cast_mut(), level_id());
-    update_ui();
-    redraw();
+}
+
+#[test]
+fn shape_styles_follow_geometry_and_remain_independent_of_the_plan() {
+    let mut drawing=json::Owned::from_bytes(br##"{"settings":{"cadDefaults":{"color":"#cd0090","arrowStart":"none","arrowEnd":"circle","constructionInfinite":true,"fill":"#0077aa"}}}"##).unwrap();
+    let style = CadStyle::read(drawing.view());
+    let a = v(-21., -13.);
+    let b = v(5., 13.);
+    let line = style.line(CAD_ARROW, a, b).unwrap();
+    assert!(
+        line.view().is(c"arrowEnd", c"arrow")
+            && !line.view().has(c"arrowStart")
+            && !line.view().has(c"fill")
+    );
+    let guide = style.line(CAD_GUIDE, b, a).unwrap();
+    assert!(guide.view().flag(c"infinite") && !guide.view().has(c"color"));
+    assert!(style.line(LINE_TOOL, a, a).is_none());
+    assert!(style.bounded(CAD_BOX, a, a).is_none());
+    let oval = style.bounded(CAD_OVAL, b, a).unwrap();
+    assert!(
+        oval.view().flag(c"oval")
+            && oval.view().is(c"fill", c"#0077aa")
+            && !oval.view().has(c"arrowEnd")
+    );
+    let chain = style.chain(CAD_SPLINE, [a, a, b], false).unwrap();
+    assert!(chain.view().is(c"kind", c"line") && chain.view().field(c"pts").count() == 2);
+    let closed = style
+        .chain(CAD_SPLINE, [a, b, v(3., 4.), add(a, v(0.03, 0.))], false)
+        .unwrap();
+    assert!(
+        closed.view().is(c"kind", c"spline")
+            && closed.view().flag(c"closed")
+            && !closed.view().has(c"arrowEnd")
+    );
+    assert_eq!(closed.view().field(c"pts").count(), 3);
+    drawing.edit().unset(c"settings");
+    assert!(closed.view().is(c"color", c"#cd0090"));
+}
+
+#[test]
+fn temporary_cad_points_keep_only_the_latest_entries_on_their_own_floor() {
+    let mut points = owned_ring((0..TEMPORARY_POINTS + 3).map(|i| v(i as f64, 0.)));
+    remember_cad_point(points.edit(), c"upper", v(-4.1236, 2.));
+    remember_cad_point(points.edit(), c"ground", v(65.9999, 2.));
+    assert_eq!(points.view().count(), TEMPORARY_POINTS);
+    assert_eq!(points.view().at(0).xy().x, 5.);
+    assert!(dist(last_cad_point(points.view(), c"upper"), v(-4.124, 2.)) < 1e-9);
+    assert_eq!(last_cad_point(points.view(), c"ground").x, 66.);
+    assert_eq!(last_cad_point(points.view(), c"missing").x, 0.);
 }
 
 /// The reference point is local to the current floor. The temporary point
@@ -1209,7 +1259,7 @@ unsafe fn typed_cad(cmd: i32) {
         }
         if cmd == CAD_INPUT_POINT {
             unsafe { cad_add_point(point) };
-        } else if !unsafe { cad_line(start, point, LINE_TOOL) }.is_null() {
+        } else if unsafe { add_cad_line(start, point, LINE_TOOL) } {
             unsafe {
                 cad_add_point(point);
                 changed(true);
@@ -1225,18 +1275,7 @@ unsafe fn typed_cad(cmd: i32) {
     if unsafe { CadOrigin::capture() } != Some(origin) {
         return;
     }
-    let mut points = owned_ring(arc.points);
-    if !unsafe {
-        cad_create(
-            plan(),
-            level_id(),
-            c"arc".as_ptr().cast_mut(),
-            points.as_mut_ptr(),
-            false,
-        )
-    }
-    .is_null()
-    {
+    if unsafe { add_cad_arc(arc.points) } {
         unsafe {
             cad_add_point(arc.points[2]);
             changed(true);
@@ -2432,51 +2471,104 @@ pub unsafe extern "C" fn cad_motion(q: V) {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn cad_preview(q: V) -> *mut Json {
-    let a: *mut Json = app().arc_track.get();
-    if count(a) == 0 {
-        return null_mut::<Json>();
+enum CadPreview {
+    Line([V; 2]),
+    Arc([V; 3]),
+}
+
+impl CadPreview {
+    fn points(self) -> json::Owned {
+        match self {
+            Self::Line(points) => owned_ring(points),
+            Self::Arc(points) => owned_ring(points),
+        }
     }
-    let start: V = xy(at(a, 0));
-    if (chain_tool(app().variant.get()) as i32) != 0 || count(a) == 1 {
-        let pts: *mut Json = node(ARRAY);
-        push(pts, point(start));
-        push(pts, point(q));
-        return pts;
+    fn arc(self) -> Option<[V; 3]> {
+        match self {
+            Self::Line(_) => None,
+            Self::Arc(points) => Some(points),
+        }
     }
-    let mode: i32 = cad_arc_mode();
-    if mode == CAD_ARC_FREE
-        && get(app().tool_options.get(), c"clicks".as_ptr().cast_mut()).is_null()
-    {
-        let normal: V = perp(unit(sub(q, start)));
-        let mut mid: V = v(0.0f64, 0.0f64);
-        let mut max0: f64 = 0.0f64;
-        {
-            let mut i: i32 = 0;
-            while i < count(a) {
-                {
-                    let p: V = xy(at(a, i));
-                    let d: f64 = fabs(dot(normal, sub(p, start)));
-                    if d > max0 {
-                        max0 = d;
-                        mid = p;
-                    }
-                }
-                i += 1;
+}
+
+fn preview_points(
+    track: PlanRef<'_>,
+    variant: i32,
+    mode: i32,
+    options: PlanRef<'_>,
+    q: V,
+) -> Option<CadPreview> {
+    if track.count() == 0 {
+        return None;
+    }
+    let start = track.at(0).xy();
+    if chain_tool(variant) || track.count() == 1 {
+        return Some(CadPreview::Line([start, q]));
+    }
+    if mode == CAD_ARC_FREE && !options.has(c"clicks") {
+        let normal = perp(unit(sub(q, start)));
+        let mut mid = V::default();
+        let mut max = 0.;
+        for p in track.children().map(PlanRef::xy) {
+            let d = fabs(dot(normal, sub(p, start)));
+            if d > max {
+                max = d;
+                mid = p;
             }
         }
-        return if dist(start, q) >= 0.5f64 && max0 >= fmax(0.5f64, 0.02f64 * dist(start, q)) {
-            cad_arc_points(mode, start, q, mid, 0.0f64)
-        } else {
-            null_mut::<Json>()
-        };
+        let chord = dist(start, q);
+        if !(chord >= 0.5 && max >= fmax(0.5, 0.02 * chord)) {
+            return None;
+        }
+        return arc_triplet(mode, start, q, mid, 0.).map(CadPreview::Arc);
     }
-    let sweep: f64 = num(app().tool_options.get(), c"sweep".as_ptr().cast_mut());
-    if (mode == CAD_ARC_CENTER || mode == CAD_ARC_ABOUT) && fabs(sweep) < 0.01f64 {
-        return null_mut::<Json>();
+    let sweep = options.num(c"sweep");
+    if matches!(mode, CAD_ARC_CENTER | CAD_ARC_ABOUT) && fabs(sweep) < 0.01 {
+        return None;
     }
-    return cad_arc_points(mode, start, xy(at(a, 1)), q, sweep);
+    arc_triplet(mode, start, track.at(1).xy(), q, sweep).map(CadPreview::Arc)
+}
+
+/// # Safety
+/// Read the current tool on the editor thread with no concurrent edits.
+unsafe fn current_preview(q: V) -> Option<CadPreview> {
+    let (track, options, mode) = unsafe {
+        (
+            PlanRef::from_raw(app().arc_track.get()),
+            PlanRef::from_raw(app().tool_options.get()),
+            cad_arc_mode(),
+        )
+    };
+    preview_points(track, app().variant.get(), mode, options, q)
+}
+
+/// # Safety
+/// The editor thread owns the current tool. The caller takes ownership
+/// of the returned array.
+#[no_mangle]
+pub unsafe extern "C" fn cad_preview(q: V) -> *mut Json {
+    unsafe { current_preview(q) }.map_or(null_mut(), |preview| preview.points().into_raw())
+}
+
+#[test]
+fn freehand_preview_uses_the_greatest_deviation_and_never_commits_a_guide_line() {
+    let options = json::Owned::empty_object();
+    let a = v(0., 0.);
+    let b = v(50., 0.);
+    let preview = |points: &[V]| {
+        let track = owned_ring(points.iter().copied());
+        preview_points(track.view(), ARC_TOOL, CAD_ARC_FREE, options.view(), b)
+    };
+    assert!(preview(&[]).is_none());
+    assert!(preview(&[a]).unwrap().arc().is_none());
+    assert!(preview(&[a, v(5., 0.999)]).is_none());
+    let mid = v(10., -12.);
+    let arc = preview(&[a, v(5., 3.), mid, v(20., 12.)])
+        .unwrap()
+        .arc()
+        .unwrap();
+    assert_eq!(arc[1].y, mid.y);
+    assert_eq!(arc[1].x, mid.x);
 }
 
 fn cad_poly() -> bool {
@@ -2591,7 +2683,7 @@ unsafe fn cad_vertex(q: V) {
     app().clear_typed();
     if cad_poly() {
         if n >= 3 && dist(xy(at(track, 0)), q) < 0.5f64 {
-            let draft: *mut Json = chain_shape(track, true);
+            let draft = chain_draft(track, true);
             drop(app().sketch.get());
             app().sketch.set(null_mut::<Json>());
             if !add_draft(draft).is_null() {
@@ -2605,7 +2697,7 @@ unsafe fn cad_vertex(q: V) {
     } else if n == 0 {
         arc_mark(q);
     } else if chain_tool(cmd) {
-        if !cad_line(xy(at(track, 0)), q, cmd).is_null() {
+        if add_cad_line(xy(at(track, 0)), q, cmd) {
             setxy(at(track, 0), q);
             changed(true);
         }
@@ -2626,13 +2718,15 @@ unsafe fn cad_vertex(q: V) {
     }
 }
 
-unsafe fn arc_end(pts: *mut Json) {
-    arc_reset();
-    if count(pts) == 3 {
-        cad_create(plan(), level_id(), c"arc".as_ptr().cast_mut(), pts, false);
-        changed(true);
+unsafe fn arc_end(arc: Option<[V; 3]>) {
+    unsafe {
+        arc_reset();
     }
-    drop(pts);
+    if let Some(pts) = arc {
+        if unsafe { add_cad_arc(pts) } {
+            unsafe { changed(true) }
+        }
+    }
 }
 
 unsafe fn arc_press(q: V) -> bool {
@@ -2654,7 +2748,7 @@ unsafe fn arc_press(q: V) -> bool {
         arc_mark(q);
         return mode == CAD_ARC_ABOUT;
     }
-    arc_end(cad_preview(q));
+    arc_end(current_preview(q).and_then(CadPreview::arc));
     return false;
 }
 
@@ -2675,7 +2769,7 @@ unsafe fn arc_release(q: V, keys: u64, moved: bool) {
     }
     cad_hover(q, keys);
     if mode == CAD_ARC_FREE || (mode == CAD_ARC_ABOUT && count(app().arc_track.get()) == 2) {
-        arc_end(cad_preview(app().end.get()));
+        arc_end(current_preview(app().end.get()).and_then(CadPreview::arc));
     } else if count(app().arc_track.get()) == 1
         && dist(app().start.get(), app().end.get()) >= 0.25f64
     {
@@ -2742,40 +2836,41 @@ pub unsafe extern "C" fn cad_release(q: V, keys: u64, moved: bool) {
     redraw();
 }
 
+/// # Safety
+/// Read the active drawing, options and current sketch on the editor
+/// thread. The result is detached and can outlive all three.
+pub(crate) unsafe fn active_cad_draft() -> Option<json::Owned> {
+    if !cad_drawing() {
+        return None;
+    }
+    let track = unsafe { PlanRef::from_raw(drawing_points()) };
+    if track.count() == 0 {
+        return None;
+    }
+    let style = CadStyle::read(unsafe { PlanRef::from_raw(plan()) });
+    let cmd = app().variant.get();
+    let b = app().end.get();
+    if cmd == ARC_TOOL {
+        let arc = unsafe { current_preview(b) }?.arc()?;
+        return Some(style.shape(c"arc", owned_ring(arc), false));
+    }
+    let a = track.at(track.count() - 1).xy();
+    if cad_poly() {
+        let extra = (dist(a, b) > 0.05).then_some(b);
+        let points = track.children().map(PlanRef::xy).chain(extra);
+        style.chain(cmd, points, false)
+    } else if chain_tool(cmd) {
+        style.line(cmd, a, b)
+    } else {
+        style.bounded(cmd, a, b)
+    }
+}
+
+/// # Safety
+/// Called on the editor thread. The caller owns the result.
 #[no_mangle]
 pub unsafe extern "C" fn cad_draft() -> *mut Json {
-    let track: *mut Json = drawing_points();
-    if !cad_drawing() || count(track) == 0 {
-        return null_mut::<Json>();
-    }
-    if app().variant.get() == ARC_TOOL {
-        let pts: *mut Json = cad_preview(app().end.get());
-        if count(pts) != 3 {
-            drop(pts);
-            return null_mut::<Json>();
-        }
-        let o: *mut Json = node(OBJECT);
-        setstr(o, c"kind".as_ptr().cast_mut(), c"arc".as_ptr().cast_mut());
-        put(o, c"pts".as_ptr().cast_mut(), pts);
-        use_defaults(plan(), o);
-        return o;
-    }
-    let a: V = xy(at(track, count(track) - 1));
-    let b: V = app().end.get();
-    if cad_poly() {
-        let pts: *mut Json = copy(track);
-        if dist(a, b) > 0.05f64 {
-            push(pts, point(b));
-        }
-        let o: *mut Json = chain_shape(pts, false);
-        drop(pts);
-        return o;
-    }
-    return if (chain_tool(app().variant.get()) as i32) != 0 {
-        line_shape(a, b, app().variant.get())
-    } else {
-        box_shape(app().variant.get(), a, b)
-    };
+    unsafe { active_cad_draft() }.map_or(null_mut(), json::Owned::into_raw)
 }
 
 #[no_mangle]
@@ -2868,7 +2963,7 @@ pub unsafe extern "C" fn cad_click(p: V) -> bool {
         let a: V = xy(at(app().arc_track.get(), 0));
         app().start.set(a);
         let q: V = snap_position(p, true, keydown(17), keydown(83), keydown(16));
-        if !cad_line(a, q, cmd).is_null() {
+        if add_cad_line(a, q, cmd) {
             setxy(at(app().arc_track.get(), 0), q);
             changed(true);
         }
@@ -2896,11 +2991,9 @@ pub unsafe extern "C" fn cad_draw(a: V, b: V) -> bool {
         return false;
     }
     if cmd == ARC_TOOL {
-        let pts: *mut Json = cad_preview(b);
-        if !pts.is_null() && count(pts) == 3 {
-            arc_end(pts);
+        if let Some(pts) = current_preview(b).and_then(CadPreview::arc) {
+            arc_end(Some(pts));
         } else {
-            drop(pts);
             arc_reset();
             if app().tool_options.get().is_null() {
                 app().tool_options.set(node(OBJECT));
@@ -2918,7 +3011,7 @@ pub unsafe extern "C" fn cad_draw(a: V, b: V) -> bool {
     } else if chain_tool(cmd) {
         if dist(a, b) < 0.06f64 {
             arc_mark(a);
-        } else if !cad_line(a, b, cmd).is_null() {
+        } else if add_cad_line(a, b, cmd) {
             changed(true);
         }
     } else if !cad_box(cmd, a, b).is_null() {
@@ -2940,7 +3033,7 @@ pub unsafe extern "C" fn cad_command(cmd: i32) -> bool {
         setstr(
             app().prefs.get(),
             c"arcCreationMode".as_ptr().cast_mut(),
-            ARC_MODE[(cmd - CAD_ARC_FREE) as usize],
+            ARC_MODE[(cmd - CAD_ARC_FREE) as usize].as_ptr().cast_mut(),
         );
         preferences_save();
         start_variant(ARC_TOOL, ARC_TOOL, node(OBJECT));
