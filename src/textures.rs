@@ -141,44 +141,45 @@ fn image_quality(bag: &Com<IPropertyBag2>, quality: f64) -> bool {
     unsafe { ((*(*ptr).lpVtbl).Write)(ptr, 1, &mut key, &mut value) >= 0 }
 }
 
-/// # Safety
-/// factory must remain a live WIC factory on the calling apartment. The
-/// stream and every created interface stay owned through their last call.
-unsafe fn encode_wic(
-    factory: *mut IWICImagingFactory,
+// WIC consumes one checked strip at a time. The factory, destination
+// stream and frame all stay on the caller's apartment until commit.
+fn encode_wic(
+    factory: &ComRef<'_, IWICImagingFactory>,
     stream: &Com<IStream>,
     spec: ImageSpec,
     source: &mut impl RowSource,
 ) -> bool {
-    if factory.is_null() || spec.format == Format::Webp {
-        return false;
-    }
-    let jpeg = spec.format == Format::Jpeg;
-    let container = if jpeg {
-        &raw const GUID_ContainerFormatJpeg
-    } else {
-        &raw const GUID_ContainerFormatPng
+    let factory = factory.ptr();
+    let container = match spec.format {
+        Format::Jpeg => &raw const GUID_ContainerFormatJpeg,
+        Format::Png => &raw const GUID_ContainerFormatPng,
+        Format::Webp => return false,
     };
     let mut encoder = null_mut();
-    if ((*(*factory).lpVtbl).CreateEncoder)(factory, container, null_mut(), &mut encoder) < 0 {
+    // SAFETY: each factory method receives an output slot matching the
+    // requested interface. Capture the returned reference before continuing.
+    if unsafe { ((*(*factory).lpVtbl).CreateEncoder)(factory, container, null_mut(), &mut encoder) }
+        < 0
+    {
         return false;
     }
-    let Some(encoder) = Com::from_raw(encoder) else {
+    let Some(encoder) = (unsafe { Com::from_raw(encoder) }) else {
         return false;
     };
     let enc = encoder.ptr();
-    if ((*(*enc).lpVtbl).Initialize)(enc, stream.ptr(), WICBitmapEncoderNoCache) < 0 {
+    if unsafe { ((*(*enc).lpVtbl).Initialize)(enc, stream.ptr(), WICBitmapEncoderNoCache) } < 0 {
         return false;
     }
     let mut frame = null_mut();
     let mut bag = null_mut();
-    let result = ((*(*enc).lpVtbl).CreateNewFrame)(
-        enc,
-        &mut frame,
-        if jpeg { &mut bag } else { null_mut() },
-    );
-    let frame = Com::from_raw(frame);
-    let bag = Com::from_raw(bag);
+    let jpeg = spec.format == Format::Jpeg;
+    // SAFETY: request a property bag only when the codec uses one. Both
+    // interface owners are established before attempting configuration.
+    let result = unsafe {
+        ((*(*enc).lpVtbl).CreateNewFrame)(enc, &mut frame, if jpeg { &mut bag } else { null_mut() })
+    };
+    let frame = unsafe { Com::from_raw(frame) };
+    let bag = unsafe { Com::from_raw(bag) };
     let Some(frame) = frame.filter(|_| result >= 0) else {
         return false;
     };
@@ -186,52 +187,109 @@ unsafe fn encode_wic(
         return false;
     }
     let frame_ptr = frame.ptr();
-    let table = &*(*frame_ptr).lpVtbl;
-    let requested = if spec.alpha {
-        GUID_WICPixelFormat32bppBGRA
-    } else {
-        GUID_WICPixelFormat24bppBGR
+    // SAFETY: these read-only WIC pixel format GUIDs are linked for
+    // the lifetime of the process. WIC receives a writable local copy.
+    let requested = unsafe {
+        if spec.alpha {
+            GUID_WICPixelFormat32bppBGRA
+        } else {
+            GUID_WICPixelFormat24bppBGR
+        }
     };
     let mut format = requested;
-    if (table.Initialize)(frame_ptr, bag.as_ref().map_or(null_mut(), Com::ptr)) < 0
-        || (table.SetSize)(frame_ptr, spec.width as u32, spec.height as u32) < 0
-        || (table.SetResolution)(frame_ptr, spec.dpi, spec.dpi) < 0
-        || (table.SetPixelFormat)(frame_ptr, &mut format) < 0
-        || requested != format
-    {
+    // SAFETY: the frame owns its vtable, and the descriptor contains
+    // positive dimensions from ImageSpec. Reject any format substitution
+    // before a single strip is sent to the encoder.
+    let table = unsafe { &*(*frame_ptr).lpVtbl };
+    let ready = unsafe {
+        (table.Initialize)(frame_ptr, bag.as_ref().map_or(null_mut(), Com::ptr)) >= 0
+            && (table.SetSize)(frame_ptr, spec.width as u32, spec.height as u32) >= 0
+            && (table.SetResolution)(frame_ptr, spec.dpi, spec.dpi) >= 0
+            && (table.SetPixelFormat)(frame_ptr, &mut format) >= 0
+    };
+    if !ready || requested != format {
         return false;
     }
-    // WIC treats the input as read-only. It consumes the complete strip
-    // synchronously before the provider can recycle or overwrite it.
-    spec.strips(source, |count, stride, bytes| {
-        (table.WritePixels)(
-            frame_ptr,
-            count,
-            stride,
-            bytes.len() as u32,
-            bytes.as_ptr().cast_mut(),
-        ) >= 0
-    }) && (table.Commit)(frame_ptr) >= 0
-        && ((*(*enc).lpVtbl).Commit)(enc) >= 0
+    let written = spec.strips(source, |count, stride, bytes| {
+        let Ok(size) = u32::try_from(bytes.len()) else {
+            return false;
+        };
+        if count.checked_mul(stride) != Some(size) {
+            return false;
+        }
+        // SAFETY: WIC reads exactly this strip synchronously. Its
+        // declaration omits const. No source reference is retained.
+        unsafe {
+            (table.WritePixels)(frame_ptr, count, stride, size, bytes.as_ptr().cast_mut()) >= 0
+        }
+    });
+    // SAFETY: the frame and encoder still own their references. Commit
+    // the frame first and abandon incomplete output on any failure.
+    written && unsafe { (table.Commit)(frame_ptr) >= 0 && ((*(*enc).lpVtbl).Commit)(enc) >= 0 }
 }
 
-/// # Safety
-/// The factory and its apartment must stay live through stream creation.
-unsafe fn image_stream(
-    factory: *mut IWICImagingFactory,
-    spec: ImageSpec,
-    source: &mut impl RowSource,
-) -> Option<Com<IStream>> {
-    let mut stream = null_mut();
-    if CreateStreamOnHGlobal(null_mut(), 1, &mut stream) < 0 {
-        return None;
+/// Only a private completed HGLOBAL stream can be borrowed as bytes.
+/// The borrowed factory keeps the stream on its original apartment.
+struct EncodedStream<'a> {
+    stream: Com<IStream>,
+    _factory: ComRef<'a, IWICImagingFactory>,
+}
+
+impl<'a> EncodedStream<'a> {
+    fn create(
+        factory: ComRef<'a, IWICImagingFactory>,
+        spec: ImageSpec,
+        source: &mut impl RowSource,
+    ) -> Option<Self> {
+        let mut stream = null_mut();
+        // SAFETY: a fresh stream allocates its own movable memory and
+        // frees it with the final Release, including on encoder failure.
+        if unsafe { CreateStreamOnHGlobal(null_mut(), 1, &mut stream) } < 0 {
+            return None;
+        }
+        let stream = unsafe { Com::from_raw(stream) }?;
+        encode_wic(&factory, &stream, spec, source).then_some(Self {
+            stream,
+            _factory: factory,
+        })
     }
-    let stream = Com::from_raw(stream)?;
-    encode_wic(factory, &stream, spec, source).then_some(stream)
+
+    fn lock(&mut self) -> Option<StreamBytes<'_>> {
+        let ptr = self.stream.ptr();
+        let mut stat = std::mem::MaybeUninit::<tagSTATSTG>::uninit();
+        let mut memory = null_mut();
+        // SAFETY: the stream was created above, with no other writer.
+        // NONAME requests no string and the handle stays owned by the stream.
+        if unsafe { ((*(*ptr).lpVtbl).Stat)(ptr, stat.as_mut_ptr(), STATFLAG_NONAME as u32) } < 0
+            || unsafe { GetHGlobalFromStream(ptr, &mut memory) } < 0
+            || memory.is_null()
+        {
+            return None;
+        }
+        // SAFETY: only the initialized size field is read. This stream
+        // stays mutably borrowed throughout the lifetime of the lock.
+        let size = unsafe { (*stat.as_ptr()).cbSize.QuadPart };
+        let len = usize::try_from(size).ok()?;
+        if len == 0 || len > isize::MAX as usize || len > unsafe { GlobalSize(memory) } {
+            return None;
+        }
+        let data = std::ptr::NonNull::new(unsafe { GlobalLock(memory) }.cast::<u8>())?;
+        Some(StreamBytes {
+            _stream: &mut self.stream,
+            memory,
+            data,
+            len,
+        })
+    }
+
+    /// # Safety
+    /// The recipient takes the single owned stream reference and must
+    /// release it on this apartment before the factory lifetime ends.
+    unsafe fn into_native(self) -> *mut IStream {
+        self.stream.into_raw()
+    }
 }
 
-/// The stream owns this global memory. Hold its lock only while copying
-/// the encoded bytes, and never release or resize the stream under the lock.
 struct StreamBytes<'a> {
     _stream: &'a mut Com<IStream>,
     memory: *mut c_void,
@@ -239,35 +297,7 @@ struct StreamBytes<'a> {
     len: usize,
 }
 
-impl<'a> StreamBytes<'a> {
-    /// # Safety
-    /// The stream was freshly created by image_stream, with no other writer.
-    unsafe fn lock(stream: &'a mut Com<IStream>) -> Option<Self> {
-        let ptr = stream.ptr();
-        let mut stat = std::mem::MaybeUninit::<tagSTATSTG>::uninit();
-        let mut memory = null_mut();
-        if ((*(*ptr).lpVtbl).Stat)(ptr, stat.as_mut_ptr(), STATFLAG_NONAME as u32) < 0
-            || GetHGlobalFromStream(ptr, &mut memory) < 0
-            || memory.is_null()
-        {
-            return None;
-        }
-        // Only the initialized size field is needed. Do not read any
-        // optional fields or padding left unspecified by the provider.
-        let size = (&raw const (*stat.as_ptr()).cbSize.QuadPart).read();
-        let len = usize::try_from(size).ok()?;
-        if len == 0 || len > isize::MAX as usize || len > GlobalSize(memory) {
-            return None;
-        }
-        let data = std::ptr::NonNull::new(GlobalLock(memory).cast::<u8>())?;
-        Some(Self {
-            _stream: stream,
-            memory,
-            data,
-            len,
-        })
-    }
-
+impl StreamBytes<'_> {
     fn bytes(&self) -> &[u8] {
         // SAFETY: the byte count was checked against the allocation and
         // the encoded extent, and the stream remains locked for this borrow.
@@ -370,7 +400,9 @@ pub(crate) fn save_strips(
     }
     // Row exports have historically written 24-bit PNG and JPEG files.
     spec.alpha = false;
-    let apartment = ComApartment::single_threaded();
+    let Some(apartment) = ComApartment::try_single_threaded() else {
+        return false;
+    };
     // SAFETY: the apartment outlives every interface used below.
     let Some(factory) = (unsafe { imaging_factory() }) else {
         return false;
@@ -381,8 +413,7 @@ pub(crate) fn save_strips(
     let Some(stream) = file.stream.as_ref() else {
         return false;
     };
-    // SAFETY: this factory and stream belong to the calling thread.
-    if !unsafe { encode_wic(factory.ptr(), stream, spec, source) } {
+    if !encode_wic(&factory.lend(), stream, spec, source) {
         return false;
     }
     file.finish(path, canceled)
@@ -430,10 +461,8 @@ pub(crate) fn with_rgb_png<R>(
 ) -> Option<R> {
     let spec = ImageSpec::new(width, height, PlanRef::empty())?;
     let mut rows = MemoryRows::new(pixels, width, height)?;
-    // SAFETY: the borrowed factory is live in its apartment. A new
-    // private stream stays owned until after the read lock is released.
-    let mut stream = unsafe { image_stream(factory.ptr(), spec, &mut rows)? };
-    let data = unsafe { StreamBytes::lock(&mut stream)? };
+    let mut stream = EncodedStream::create(factory.lend(), spec, &mut rows)?;
+    let data = stream.lock()?;
     Some(read(data.bytes()))
 }
 
@@ -455,7 +484,13 @@ pub unsafe extern "C" fn bitmap_png(
     let Some(mut rows) = spec.native(pixels) else {
         return null_mut();
     };
-    image_stream(factory, spec, &mut rows).map_or(null_mut(), Com::into_raw)
+    // SAFETY: the C caller retains the original factory and accepts
+    // ownership of one completed stream reference in this apartment.
+    let Some(factory) = (unsafe { ComRef::from_raw(factory) }) else {
+        return null_mut();
+    };
+    EncodedStream::create(factory, spec, &mut rows)
+        .map_or(null_mut(), |s| unsafe { s.into_native() })
 }
 
 /// The decoder owns exactly width * height initialized BGRA pixels.
@@ -550,7 +585,44 @@ pub(crate) unsafe fn imaging_factory() -> Option<Com<IWICImagingFactory>> {
     unsafe { Com::from_raw(factory) }
 }
 
-unsafe fn read_bitmap(
+fn bitmap_size(w: u32, h: u32, limit: i32) -> Option<(u32, u32)> {
+    if !(1..=4096).contains(&limit)
+        || !(1..=32768).contains(&w)
+        || !(1..=32768).contains(&h)
+        || u64::from(w) * u64::from(h) > 100_000_000
+    {
+        return None;
+    }
+    if w.max(h) <= limit as u32 {
+        return Some((w, h));
+    }
+    let ratio = f64::from(limit) / f64::from(w.max(h));
+    let scale = |n: u32| (f64::from(n) * ratio).round().max(1.) as u32;
+    Some((scale(w), scale(h)))
+}
+
+#[test]
+fn picture_size_limits_precede_scaling_and_preserve_thin_images() {
+    assert_eq!(bitmap_size(32768, 1, 4096), Some((4096, 1)));
+    assert_eq!(bitmap_size(1, 32768, 1), Some((1, 1)));
+    assert_eq!(bitmap_size(640, 480, 1024), Some((640, 480)));
+    assert_eq!(bitmap_size(10000, 10000, 96), Some((96, 96)));
+    for (w, h, limit) in [
+        (0, 2, 96),
+        (2, 0, 96),
+        (32769, 1, 1),
+        (1, 32769, 1),
+        (10001, 10000, 256),
+        (u32::MAX, u32::MAX, 1),
+        (512, 512, 4097),
+        (8, 8, 0),
+        (1, 1, -1),
+    ] {
+        assert!(bitmap_size(w, h, limit).is_none());
+    }
+}
+
+fn read_bitmap(
     factory: &Com<IWICImagingFactory>,
     decoder: &Com<IWICBitmapDecoder>,
     limit: i32,
@@ -561,72 +633,75 @@ unsafe fn read_bitmap(
     let factory = factory.ptr();
     let decoder = decoder.ptr();
     let mut frame = null_mut();
-    if ((*(*decoder).lpVtbl).GetFrame)(decoder, 0, &mut frame) < 0 {
+    // SAFETY: the decoder lends its first frame as a new COM reference.
+    if unsafe { ((*(*decoder).lpVtbl).GetFrame)(decoder, 0, &mut frame) } < 0 {
         return None;
     }
-    let frame = Com::from_raw(frame)?;
-    let (mut w, mut h) = (0, 0);
-    if ((*(*frame.ptr()).lpVtbl).GetSize)(frame.ptr(), &mut w, &mut h) < 0
-        || !(1..=32768).contains(&w)
-        || !(1..=32768).contains(&h)
-        || u64::from(w) * u64::from(h) > 100_000_000
-    {
+    let frame = unsafe { Com::from_raw(frame) }?;
+    let (mut width, mut height) = (0, 0);
+    // SAFETY: GetSize writes two independent UINT outputs.
+    if unsafe { ((*(*frame.ptr()).lpVtbl).GetSize)(frame.ptr(), &mut width, &mut height) } < 0 {
         return None;
     }
-    let mut src = frame.ptr().cast::<IWICBitmapSource>();
-    // Keep the optional scaler alive through the converter's final CopyPixels.
+    let (w, h) = bitmap_size(width, height, limit)?;
+    let mut source = frame.ptr().cast::<IWICBitmapSource>();
     let scaler;
-    if w > limit as u32 || h > limit as u32 {
-        let ratio = f64::from(limit) / f64::from(w.max(h));
-        w = (f64::from(w) * ratio).round().max(1.) as u32;
-        h = (f64::from(h) * ratio).round().max(1.) as u32;
-        let mut scale = null_mut();
-        if ((*(*factory).lpVtbl).CreateBitmapScaler)(factory, &mut scale) < 0 {
+    if (w, h) != (width, height) {
+        let mut raw = null_mut();
+        // SAFETY: the factory owns the vtable and writes a single
+        // reference. The frame implements IWICBitmapSource and stays live
+        // until after the scaler and converter have been dropped.
+        if unsafe { ((*(*factory).lpVtbl).CreateBitmapScaler)(factory, &mut raw) } < 0 {
             return None;
         }
-        scaler = Com::from_raw(scale)?;
-        if ((*(*scaler.ptr()).lpVtbl).Initialize)(
-            scaler.ptr(),
-            src,
-            w,
-            h,
-            WICBitmapInterpolationModeFant,
-        ) < 0
+        scaler = unsafe { Com::from_raw(raw) }?;
+        if unsafe {
+            ((*(*raw).lpVtbl).Initialize)(raw, source, w, h, WICBitmapInterpolationModeFant)
+        } < 0
         {
             return None;
         }
-        src = scaler.ptr().cast();
+        source = scaler.ptr().cast();
     }
     let mut converter = null_mut();
-    if ((*(*factory).lpVtbl).CreateFormatConverter)(factory, &mut converter) < 0 {
+    // SAFETY: the selected frame or scaler implements IWICBitmapSource.
+    // No palette is borrowed and all owners survive the final copy.
+    if unsafe { ((*(*factory).lpVtbl).CreateFormatConverter)(factory, &mut converter) } < 0 {
         return None;
     }
-    let converter = Com::from_raw(converter)?;
-    if ((*(*converter.ptr()).lpVtbl).Initialize)(
-        converter.ptr(),
-        src,
-        &raw const GUID_WICPixelFormat32bppBGRA,
-        WICBitmapDitherTypeNone,
-        null_mut(),
-        0.0,
-        WICBitmapPaletteTypeCustom,
-    ) < 0
+    let converter = unsafe { Com::from_raw(converter) }?;
+    let conv = converter.ptr();
+    if unsafe {
+        ((*(*conv).lpVtbl).Initialize)(
+            conv,
+            source,
+            &raw const GUID_WICPixelFormat32bppBGRA,
+            WICBitmapDitherTypeNone,
+            null_mut(),
+            0.,
+            WICBitmapPaletteTypeCustom,
+        )
+    } < 0
     {
         return None;
     }
     let mut picture = DecodedPicture::blank(w as i32, h as i32)?;
-    // The allocation is bounded to 4096 per side with four bytes per pixel.
-    if ((*(*converter.ptr()).lpVtbl).CopyPixels)(
-        converter.ptr(),
-        null_mut(),
-        w * 4,
-        w * h * 4,
-        picture.pixels.as_mut_ptr().cast(),
-    ) < 0
-    {
+    let stride = w.checked_mul(4)?;
+    let capacity = u32::try_from(std::mem::size_of_val(picture.pixels.as_slice())).ok()?;
+    if stride.checked_mul(h)? != capacity {
         return None;
     }
-    Some(picture)
+    // SAFETY: the converter's full BGRA image fits this exact output slice.
+    let status = unsafe {
+        ((*(*conv).lpVtbl).CopyPixels)(
+            conv,
+            null_mut(),
+            stride,
+            capacity,
+            picture.pixels.as_mut_ptr().cast(),
+        )
+    };
+    (status >= 0).then_some(picture)
 }
 
 /// Windows' base64 data URLs use standard padding and no line breaks.
@@ -711,12 +786,10 @@ fn embed_picture(
     spec: ImageSpec,
     source: &mut impl RowSource,
 ) -> bool {
-    // SAFETY: the owner keeps the factory alive and the unshared memory
-    // stream remains locked for the duration of the copy.
-    let Some(mut stream) = (unsafe { image_stream(factory.ptr(), spec, source) }) else {
+    let Some(mut stream) = EncodedStream::create(factory.lend(), spec, source) else {
         return false;
     };
-    let Some(data) = (unsafe { StreamBytes::lock(&mut stream) }) else {
+    let Some(data) = stream.lock() else {
         return false;
     };
     if data.len > 6 * 1024 * 1024 {
@@ -733,7 +806,9 @@ fn embed_jpeg(picture: PlanEdit<'_>, mut spec: ImageSpec, rows: &mut impl RowSou
     if spec.width > 4096 || spec.height > 4096 || picture.view().is_null() {
         return false;
     }
-    let _apartment = ComApartment::single_threaded();
+    let Some(_apartment) = ComApartment::try_single_threaded() else {
+        return false;
+    };
     // SAFETY: the apartment outlives all references created here.
     let Some(factory) = (unsafe { imaging_factory() }) else {
         return false;
@@ -781,7 +856,9 @@ pub unsafe extern "C" fn import_picture(
     {
         return false;
     }
-    let _apartment = ComApartment::single_threaded();
+    let Some(_apartment) = ComApartment::try_single_threaded() else {
+        return false;
+    };
     let Some(factory) = imaging_factory() else {
         return false;
     };
@@ -895,7 +972,7 @@ fn image_bytes(data: &[u8], hdr: bool) -> Option<Vec<u8>> {
 
 fn decode_url(url: &[u8], limit: i32) -> Option<DecodedPicture> {
     let mut data = image_bytes(url, false)?;
-    let _apartment = ComApartment::single_threaded();
+    let _apartment = ComApartment::try_single_threaded()?;
     // SAFETY: owned COM interfaces are dropped in reverse order. WIC's
     // in-memory stream and its decoder both die before their backing bytes.
     unsafe {
@@ -3450,14 +3527,16 @@ unsafe fn encode_file(file: *mut c_void, spec: ImageSpec, rows: &mut MemoryRows<
             spec.quality as i32,
         );
     }
-    let _apartment = ComApartment::single_threaded();
+    let Some(_apartment) = ComApartment::try_single_threaded() else {
+        return false;
+    };
     let Some(factory) = imaging_factory() else {
         return false;
     };
-    let Some(mut stream) = image_stream(factory.ptr(), spec, rows) else {
+    let Some(mut stream) = EncodedStream::create(factory.lend(), spec, rows) else {
         return false;
     };
-    let Some(data) = StreamBytes::lock(&mut stream) else {
+    let Some(data) = stream.lock() else {
         return false;
     };
     let bytes = data.bytes();
