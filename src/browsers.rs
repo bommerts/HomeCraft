@@ -1285,6 +1285,8 @@ struct Panel {
     route: RefCell<Option<Rc<PanelWalk>>>,
     resume: RefCell<Option<(std::ffi::CString, f64)>>,
     preview_epoch: Cell<u64>,
+    property_epoch: Cell<u64>,
+    applying: Cell<bool>,
 }
 
 type Panels = [Option<Rc<Panel>>; PANEL_COUNT as usize];
@@ -1331,6 +1333,8 @@ fn register_panel(index: i32) -> Option<Rc<Panel>> {
             route: RefCell::default(),
             resume: RefCell::default(),
             preview_epoch: Cell::new(0),
+            property_epoch: Cell::new(0),
+            applying: Cell::new(false),
         });
         *slot = Some(Rc::clone(&owner));
         Some(owner)
@@ -3929,106 +3933,205 @@ unsafe fn selection_actions(b: *mut Browser, g: *mut Json) {
     );
 }
 
-unsafe fn property_item(b: *mut Browser, row: *mut Json) -> *mut Json {
-    return (if num(row, c"type".as_ptr().cast_mut()) == (NODE_FIELD as f64) {
-        (*b).property_table()
-            .field(PlanRef::from_raw(row).text(c"field"))
-            .as_ptr()
-            .cast_mut()
-    } else {
-        null_mut::<Json>()
-    });
-}
-
-unsafe fn property_input(b: *mut Browser, m: *mut Json) -> *mut c_void {
-    let kind: i32 = num(m, c"type".as_ptr().cast_mut()) as i32;
-    return if kind == CHECK_BOX || kind == CHOICE {
-        (*b).option
-    } else {
-        (*b).value
-    };
-}
-
-unsafe fn property_load(b: *mut Browser, m: *mut Json) {
-    if (*b).value.is_null() {
-        return;
-    }
-    if m.is_null() {
-        ShowWindow((*b).value, 0);
-        ShowWindow((*b).option, 0);
-        return;
-    }
-    let mixed: bool = flag(m, c"mixed".as_ptr().cast_mut());
-    let input: *mut c_void = property_input(b, m);
-    if input == (*b).option {
-        ((SendMessageW(input, 331u32, 0u64, 0i64) as u32) as i32);
-        let mut cur: i32 = -1i32;
-        if (num(m, c"type".as_ptr().cast_mut()) as i32) == CHECK_BOX {
-            ((SendMessageW(input, 323u32, 0u64, wide_ptr!("No") as i64) as u32) as i32);
-            ((SendMessageW(input, 323u32, 0u64, wide_ptr!("Yes") as i64) as u32) as i32);
-            cur = flag(m, c"value".as_ptr().cast_mut()) as i32;
+impl Browser {
+    fn property(&self, row: PlanRef<'_>) -> PlanRef<'_> {
+        if row.num(c"type") as i32 == NODE_FIELD {
+            self.property_table().field(row.text(c"field"))
         } else {
-            let list: *mut Json = get(m, c"items".as_ptr().cast_mut());
-            {
-                let mut i: i32 = 0;
-                while i < count(list) {
-                    {
-                        let item: *mut Json = at(list, i);
-                        let mut label: [u16; 512] = [0; 512];
-                        write_wide(&mut label, PlanRef::from_raw(item).text(c"label"));
-                        let index: i32 =
-                            (SendMessageW(input, 323u32, 0u64, (&raw mut label as *mut u16) as i64)
-                                as u32) as i32;
-                        if index >= 0 {
-                            ((SendMessageW(input, 337u32, index as u64, i as i64) as u32) as i32);
-                        }
-                        if is(m, c"value".as_ptr().cast_mut(), id(item)) {
-                            cur = index;
-                        }
+            PlanRef::empty()
+        }
+    }
+
+    fn input_for(&self, row: PlanRef<'_>) -> *mut c_void {
+        let field = self.property(row);
+        if field.is_null() {
+            null_mut()
+        } else if matches!(field.num(c"type") as i32, CHECK_BOX | CHOICE) {
+            self.option
+        } else {
+            self.value
+        }
+    }
+}
+
+/// A panel can survive several complete trees. A single tree can load
+/// several fields while a control message is still on the stack.
+struct PropertyControls {
+    tree: PropertyTree,
+    selection: u64,
+    field: u64,
+    edit: *mut c_void,
+    combo: *mut c_void,
+    apply: *mut c_void,
+    info: *mut c_void,
+    list: *mut c_void,
+}
+
+impl PropertyControls {
+    fn capture(b: *mut Browser, loading: bool) -> Option<Self> {
+        let tree = PropertyTree::capture(b)?;
+        let owner = &tree.owner;
+        if loading {
+            owner
+                .property_epoch
+                .set(owner.property_epoch.get().wrapping_add(1));
+        }
+        // SAFETY: registration pins the current controls. No window
+        // messages occur during these short scalar reads from the Cell.
+        let state = unsafe { &*owner.state.as_ptr() };
+        if state.value.is_null() || state.option.is_null() {
+            return None;
+        }
+        Some(Self {
+            selection: owner.preview_epoch.get(),
+            field: owner.property_epoch.get(),
+            edit: state.value,
+            combo: state.option,
+            apply: state.use_,
+            info: state.info,
+            list: state.tree,
+            tree,
+        })
+    }
+
+    fn current(&self) -> bool {
+        self.tree.current()
+            && self.tree.owner.property_epoch.get() == self.field
+            && self.tree.owner.preview_epoch.get() == self.selection
+    }
+
+    fn snapshot(&self, row: PlanRef<'_>) -> Option<json::Owned> {
+        if !self.current() {
+            return None;
+        }
+        // SAFETY: the caller holds this panel on the editor thread. No
+        // borrow of its table survives the copy.
+        unsafe { (*self.tree.owner.state.as_ptr()).property(row) }.duplicate()
+    }
+
+    /// # Safety
+    /// The pinned panel owns a live edit or combo control on this thread.
+    unsafe fn focus(&self, choice: bool) {
+        if !self.current() {
+            return;
+        }
+        // SAFETY: focusing can synchronously select another field.
+        unsafe { SetFocus(if choice { self.combo } else { self.edit }) };
+        if !choice && self.current() {
+            unsafe { SendMessageW(self.edit, 177, 0, -1) };
+        }
+    }
+
+    /// # Safety
+    /// The panel is live on its owning thread. The private descriptor is
+    /// independent of all panel state, including the current row table.
+    unsafe fn load(&self, field: PlanRef<'_>, format: PropertyFormat) {
+        if !self.current() {
+            return;
+        }
+        if field.is_null() {
+            unsafe { ShowWindow(self.edit, 0) };
+            if self.current() {
+                unsafe { ShowWindow(self.combo, 0) };
+            }
+            return;
+        }
+        let mixed = field.flag(c"mixed");
+        let kind = field.num(c"type") as i32;
+        if matches!(kind, CHECK_BOX | CHOICE) {
+            // SAFETY: the control copies the supplied text synchronously.
+            // Recheck the row after every potentially reentrant message.
+            unsafe { SendMessageW(self.combo, 331, 0, 0) };
+            let mut selected = -1;
+            if kind == CHECK_BOX {
+                for caption in [wide_ptr!("No"), wide_ptr!("Yes")] {
+                    if !self.current() {
+                        return;
                     }
-                    i += 1;
+                    unsafe { SendMessageW(self.combo, 323, 0, caption as i64) };
+                }
+                selected = i32::from(field.flag(c"value"));
+            } else {
+                for (slot, item) in field.field(c"items").children().enumerate() {
+                    if !self.current() {
+                        return;
+                    }
+                    let mut caption = [0; 512];
+                    write_wide(&mut caption, item.text(c"label"));
+                    let result =
+                        unsafe { SendMessageW(self.combo, 323, 0, caption.as_ptr() as i64) };
+                    let Ok(index) = i32::try_from(result) else {
+                        return;
+                    };
+                    if !self.current() {
+                        return;
+                    }
+                    if index >= 0 {
+                        unsafe { SendMessageW(self.combo, 337, index as u64, slot as i64) };
+                    }
+                    if field.is(c"value", item.id()) {
+                        selected = index;
+                    }
                 }
             }
-        }
-        ((SendMessageW(
-            input,
-            334u32,
-            (if (mixed as i32) != 0 { (-1i32) } else { cur }) as u64,
-            0i64,
-        ) as u32) as i32);
-    } else {
-        let raw = PropertyFormat::read(PlanRef::from_raw(plan())).value(PlanRef::from_raw(m));
-        let mut label = [0; 1024];
-        write_wide(&mut label, &raw);
-        SetWindowTextW(
-            input,
-            if (mixed as i32) != 0 {
-                wide_ptr!("")
-            } else {
-                (&raw mut label as *mut u16)
-            },
-        );
-        SendMessageW(input, 185u32, 0u64, 0i64);
-        SendMessageW(
-            input,
-            (5376 + 1) as u32,
-            1u64,
-            (if (mixed as i32) != 0 {
+            if !self.current() {
+                return;
+            }
+            let index = if mixed { -1 } else { selected };
+            unsafe { SendMessageW(self.combo, 334, index as u64, 0) };
+        } else {
+            let mut label = [0; 1024];
+            if !mixed {
+                write_wide(&mut label, &format.value(field));
+            }
+            // SAFETY: label is terminated and remains live until SetWindowText
+            // returns. A nested selection owns any newer value and cue.
+            unsafe { SetWindowTextW(self.edit, label.as_mut_ptr()) };
+            if !self.current() {
+                return;
+            }
+            unsafe { SendMessageW(self.edit, 185, 0, 0) };
+            if !self.current() {
+                return;
+            }
+            let cue = if mixed {
                 wide_ptr!("Multiple values")
             } else {
                 wide_ptr!("")
-            }) as i64,
-        );
+            };
+            unsafe { SendMessageW(self.edit, 5377, 1, cue as i64) };
+        }
+        if self.current() {
+            unsafe { EnableWindow(self.apply, 0) };
+        }
     }
-    EnableWindow((*b).use_, 0);
+
+    /// # Safety
+    /// The panel's editor controls belong to the current thread.
+    unsafe fn restore(&self, field: PlanRef<'_>, format: PropertyFormat) {
+        unsafe { self.load(field, format) };
+        if self.current() {
+            unsafe { SetFocus(self.list) };
+        }
+    }
 }
 
-unsafe fn property_focus(b: *mut Browser, m: *mut Json) {
-    let input: *mut c_void = property_input(b, m);
-    SetFocus(input);
-    if input == (*b).value {
-        SendMessageW(input, 177u32, 0u64, -1i32 as i64);
-    }
+/// # Safety
+/// The registered panel and current drawing must be live on this thread.
+/// The supplied tree row is borrowed only to locate an owned field.
+unsafe fn property_load(b: *mut Browser, row: PlanRef<'_>) {
+    let Some(ui) = PropertyControls::capture(b, true) else {
+        return;
+    };
+    let field = ui.snapshot(row);
+    let format = PropertyFormat::read(unsafe { PlanRef::from_raw(plan()) });
+    // SAFETY: only the copied field and display settings are used from now on.
+    unsafe {
+        ui.load(
+            field.as_ref().map_or_else(PlanRef::empty, |f| f.view()),
+            format,
+        )
+    };
 }
 
 // Placement choices affect the live tool. They never become plan settings.
@@ -4330,207 +4433,400 @@ unsafe fn placement_choices(b: *mut Browser, g: *mut Json) {
     );
 }
 
-unsafe fn apply_tool_choice(key: *mut i8, value: *mut i8) -> bool {
-    if strcmp(key, c"$paintLayer".as_ptr().cast_mut()) == 0 && app().edit_mode.get() == LAYER_PAINT
-    {
-        if strlen(value) >= size_of::<[i8; 512]>() {
-            return false;
-        }
-        snprintf(
-            app().picked_layer.as_ptr().cast::<i8>(),
-            size_of::<[i8; 512]>(),
-            c"%s".as_ptr().cast_mut(),
-            value,
-        );
-    } else if strcmp(key, c"$from".as_ptr().cast_mut()) == 0 && app().tool.get() == WIRE {
-        app()
-            .wire_star
-            .set(strcmp(value, c"star".as_ptr().cast_mut()) == 0);
-    } else if strcmp(key, c"$system".as_ptr().cast_mut()) == 0 {
-        let mut commands: [i32; 8] = [
-            COLD,
-            HOT,
-            DRAIN,
-            PIPE_VENT,
-            PIPE_GAS,
-            DUCT,
-            DUCT_RETURN,
-            DUCT_FLEX,
-        ];
-        let mut cmd: i32 = 0;
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[i32; 8]>() / size_of::<i32>()) as i32)) {
-                if strcmp(mep_tool_kind(commands[i as usize]), value) == 0 {
-                    cmd = commands[i as usize];
-                }
-                i += 1;
+/// # Safety
+/// Run on the editor thread. The editor owns its current tool options,
+/// which may be replaced here. Neither argument borrows those options.
+unsafe fn apply_tool_choice(key: &CStr, value: &CStr) -> bool {
+    let editor = app();
+    match key.to_bytes() {
+        b"$paintLayer" if editor.edit_mode.get() == LAYER_PAINT => {
+            if value.to_bytes().len() >= editor.picked_layer.get().len() {
+                return false;
             }
+            editor.picked_layer.set(fixed_text(value));
         }
-        if cmd == 0 || (*mep_tool_kind(app().variant.get())) == 0 {
-            return false;
+        b"$from" if editor.tool.get() == WIRE => editor.wire_star.set(value == c"star"),
+        b"$system" => {
+            let Some(cmd) = [
+                COLD,
+                HOT,
+                DRAIN,
+                PIPE_VENT,
+                PIPE_GAS,
+                DUCT,
+                DUCT_RETURN,
+                DUCT_FLEX,
+            ]
+            .into_iter()
+            .rev()
+            .find(|&cmd| run_kind(cmd) == value) else {
+                return false;
+            };
+            if run_kind(editor.variant.get()).is_empty() {
+                return false;
+            }
+            editor.variant.set(cmd);
+            editor.tool.set(match cmd {
+                DUCT_RETURN | DUCT_FLEX => DUCT,
+                PIPE_VENT | PIPE_GAS => COLD,
+                _ => cmd,
+            });
+            let library = unsafe { PlanRef::from_raw(scene_library().data) };
+            editor.action.set(fixed_text(action_label(library, cmd)));
         }
-        app().variant.set(cmd);
-        app().tool.set(if cmd == DUCT_RETURN || cmd == DUCT_FLEX {
-            DUCT
-        } else {
-            (if cmd == PIPE_VENT || cmd == PIPE_GAS {
-                COLD
+        b"$item" if editor.tool.get() == PLACE => {
+            let item = unsafe { PlanRef::from_raw(scene_library().data) }
+                .field(c"items")
+                .field(value);
+            if item.is_null() {
+                return false;
+            }
+            unsafe { choose_placement_item(item.as_ptr().cast_mut()) };
+        }
+        b"$width" if editor.tool.get() == PLACE => {
+            let library = unsafe { PlanRef::from_raw(scene_library().data) };
+            let item = library.field(c"items").resolve_child(editor.item.get());
+            if item.is_null() || cabinet_spec(library, item).is_null() {
+                return false;
+            }
+            let Some((width, _)) = numeric_prefix(value) else {
+                return false;
+            };
+            if !(0.25..=600.).contains(&width) {
+                return false;
+            }
+            let Some(size) = (unsafe { placement_size() }) else {
+                return false;
+            };
+            // SAFETY: options belong exclusively to this tool and no
+            // Windows messages are dispatched during the edit.
+            if (size.width - width).abs() < 0.0001 {
+                unsafe { PlanEdit::from_raw(editor.tool_options.get()) }.unset(c"width");
             } else {
-                cmd
-            })
-        });
-        snprintf(
-            app().action.as_ptr().cast::<i8>(),
-            size_of::<[i8; 128]>(),
-            c"%s".as_ptr().cast_mut(),
-            action_name(cmd),
-        );
-    } else if strcmp(key, c"$item".as_ptr().cast_mut()) == 0 && app().tool.get() == PLACE {
-        let item: *mut Json = get(
-            get(scene_library().data, c"items".as_ptr().cast_mut()),
-            value,
-        );
-        if item.is_null() {
-            return false;
-        }
-        choose_placement_item(item);
-    } else if strcmp(key, c"$width".as_ptr().cast_mut()) == 0
-        && app().tool.get() == PLACE
-        && !cabinet_type(app().item.get()).is_null()
-    {
-        let width: f64 = strtod(value, null_mut::<*mut i8>());
-        if (!(fpclassify(2, 1, -1i32, -2i32, 0, width as f64) <= 0)
-            || width < 0.25f64
-            || width > 600.0f64)
-        {
-            return false;
-        }
-        let Some(size) = placement_size() else {
-            return false;
-        };
-        if (size.width - width).abs() < 0.0001 {
-            unset(app().tool_options.get(), c"width".as_ptr().cast_mut());
-        } else {
-            if app().tool_options.get().is_null() {
-                app().tool_options.set(node(OBJECT));
+                if editor.tool_options.get().is_null() {
+                    editor
+                        .tool_options
+                        .set(json::Owned::empty_object().into_raw());
+                }
+                unsafe { PlanEdit::from_raw(editor.tool_options.get()) }
+                    .set_number(c"width", width);
             }
-            setnum(
-                app().tool_options.get(),
-                c"width".as_ptr().cast_mut(),
-                width,
-            );
         }
-    } else {
-        return false;
+        _ => return false,
     }
-    return true;
+    true
 }
 
-unsafe fn property_apply(b: *mut Browser) {
-    let m: *mut Json = property_item(b, current_row(b).raw());
-    if m.is_null() || ((*b).filling as i32) != 0 || IsWindowEnabled((*b).use_) == 0 {
-        return;
+#[test]
+fn property_choices_reject_partial_or_oversized_windows_indices() {
+    let mut options = json::Owned::from_bytes(br#"{"items":[{"id":"one"},{"id":"two"}]}"#).unwrap();
+    options.edit().set_number(c"type", CHOICE as f64);
+    assert_eq!(
+        selected_option(options.view(), 1).unwrap().view().as_text(),
+        c"two"
+    );
+    for index in [-1, 2, i64::MIN, 1_i64 << 32, (1_i64 << 32) + 1, i64::MAX] {
+        assert!(selected_option(options.view(), index).is_none());
     }
-    let kind: i32 = num(m, c"type".as_ptr().cast_mut()) as i32;
-    let mut value: *mut Json = null_mut::<Json>();
-    if property_input(b, m) == (*b).option {
-        let pos: i32 = (SendMessageW((*b).option, 327u32, 0u64, 0i64) as u32) as i32;
-        if pos < 0 {
-            return;
+    options.edit().set_number(c"type", CHECK_BOX as f64);
+    assert!(selected_option(options.view(), 0).is_some());
+    assert!(selected_option(options.view(), 1).is_some());
+    assert!(selected_option(options.view(), 2).is_none());
+}
+
+#[test]
+fn property_controls_expire_on_field_changes_and_reopening() {
+    let owner = register_panel(P_PROPERTIES).unwrap();
+    let state = owner.state.as_ptr();
+    // SAFETY: the panel is private to this thread. No native calls
+    // are made with the two stand-in control handles.
+    unsafe {
+        (*state).value = std::ptr::dangling_mut();
+        (*state).option = std::ptr::dangling_mut();
+    }
+    let first = PropertyControls::capture(state, true).unwrap();
+    let pending = PropertyControls::capture(state, false).unwrap();
+    assert!(first.current() && pending.current());
+    let next = PropertyControls::capture(state, true).unwrap();
+    assert!(!first.current() && !pending.current() && next.current());
+    let _update = PreviewUpdate::begin(state).unwrap();
+    assert!(!next.current());
+    let last = PropertyControls::capture(state, true).unwrap();
+    unregister_panel(P_PROPERTIES, owner.ticket);
+    let replacement = register_panel(P_PROPERTIES).unwrap();
+    assert!(!last.current());
+    unregister_panel(P_PROPERTIES, replacement.ticket);
+}
+
+enum PropertyInput {
+    Value(json::Owned),
+    Unchanged,
+    Invalid,
+}
+
+fn selected_option(field: PlanRef<'_>, data: i64) -> Option<json::Owned> {
+    let index = i32::try_from(data).ok()?;
+    if field.num(c"type") as i32 == CHECK_BOX {
+        return (0..=1)
+            .contains(&index)
+            .then(|| json::Owned::boolean(index == 1));
+    }
+    let item = field.field(c"items").at(index);
+    (!item.is_null()).then(|| json::Owned::text(item.id()))
+}
+
+impl PropertyControls {
+    /// # Safety
+    /// The caller owns a private field and these Windows controls are
+    /// registered on this thread. No live editor data is borrowed.
+    unsafe fn read(&self, field: PlanRef<'_>, format: PropertyFormat) -> Option<PropertyInput> {
+        if !self.current() {
+            return None;
         }
-        if kind == CHECK_BOX {
-            value = node(J_BOOL);
-            (*value).number = ((pos != 0) as i32) as f64;
-        } else {
-            let item: *mut Json = at(
-                get(m, c"items".as_ptr().cast_mut()),
-                ((SendMessageW((*b).option, 336u32, pos as u64, 0i64) as u64) as i64) as i32,
-            );
-            if item.is_null() {
-                return;
+        let kind = field.num(c"type") as i32;
+        if matches!(kind, CHECK_BOX | CHOICE) {
+            // SAFETY: both requests are scalar queries. Windows returns
+            // signed pointer-sized data. Reject oversized or stale tags.
+            let index = unsafe { SendMessageW(self.combo, 327, 0, 0) };
+            if !self.current() {
+                return None;
             }
-            value = string_value(id(item));
+            let tag = if kind == CHECK_BOX {
+                index
+            } else {
+                let index = u32::try_from(i32::try_from(index).ok()?).ok()?;
+                let data = unsafe { SendMessageW(self.combo, 336, u64::from(index), 0) };
+                if !self.current() {
+                    return None;
+                }
+                data
+            };
+            return selected_option(field, tag).map(PropertyInput::Value);
         }
-    } else {
-        let mut buf: [u16; 1024] = [0; 1024];
-        GetWindowTextW((*b).value, buf.as_mut_ptr(), buf.len() as i32);
-        if (flag(m, c"mixed".as_ptr().cast_mut()) as i32) != 0 && keep_mixed_value(&buf) {
-            property_load(b, m);
-            SetFocus((*b).tree);
-            return;
+        let mut text = [0; 1024];
+        // SAFETY: the buffer includes room for the NUL. Read the length
+        // again to catch a truncated or replaced value before parsing.
+        let n = unsafe { GetWindowTextW(self.edit, text.as_mut_ptr(), text.len() as i32) };
+        if !self.current() {
+            return None;
         }
-        let field = PlanRef::from_raw(m);
-        let Some(parsed) = windows_input(&buf).and_then(|text| {
+        let full = unsafe { GetWindowTextLengthW(self.edit) };
+        if !self.current() {
+            return None;
+        }
+        if n != full {
+            return Some(PropertyInput::Invalid);
+        }
+        let text = text.get(..=usize::try_from(n).ok()?)?;
+        if text.last() != Some(&0) || text[..text.len() - 1].contains(&0) {
+            return Some(PropertyInput::Invalid);
+        }
+        if field.flag(c"mixed") && keep_mixed_value(text) {
+            return Some(PropertyInput::Unchanged);
+        }
+        let parsed = windows_input(text).and_then(|value| {
             setting_value(
-                &text,
-                PropertyFormat::read(PlanRef::from_raw(plan())).units(kind),
-                units(plan()),
+                &value,
+                format.units(kind),
+                format.unit,
                 field.num(c"min"),
                 field.num(c"max"),
             )
-        }) else {
-            SetWindowTextW(
-                (*b).info,
-                wide_ptr!("Enter a valid value within the allowed range."),
-            );
-            property_focus(b, m);
+        });
+        Some(parsed.map_or(PropertyInput::Invalid, PropertyInput::Value))
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct PropertyTool {
+    tool: i32,
+    variant: i32,
+    mode: i32,
+    stamp: u64,
+}
+
+impl PropertyTool {
+    /// # Safety
+    /// Read only the initialized editor's current tool, options and
+    /// catalog selections. None of these lookups may dispatch messages.
+    unsafe fn capture() -> Self {
+        let editor = app();
+        let tool = editor.tool.get();
+        let variant = editor.variant.get();
+        let mode = editor.edit_mode.get();
+        let mut stamp = unsafe { PlanRef::from_raw(editor.tool_options.get()) }.stamp(0);
+        if mode == LAYER_PAINT {
+            stamp ^= LAYER_PAINT as u64;
+            for &byte in fixed_cstr(&editor.picked_layer.get()).to_bytes() {
+                stamp = stamp.wrapping_mul(31).wrapping_add(u64::from(byte));
+            }
+        }
+        if tool == PLACE {
+            stamp = unsafe { PlanRef::from_raw(scene_library().data) }
+                .field(c"items")
+                .resolve_child(editor.item.get())
+                .field(c"id")
+                .stamp(stamp);
+        }
+        if opening_tool() {
+            stamp = unsafe { PlanRef::from_raw(scene_library().data) }
+                .field(c"styles")
+                .resolve_child(editor.style.get())
+                .field(c"id")
+                .stamp(stamp);
+        }
+        if tool == STAIR {
+            stamp ^= editor
+                .stair_kind
+                .get()
+                .wrapping_mul(2)
+                .wrapping_add(i32::from(editor.stair_down.get())) as u64;
+        }
+        if tool == WIRE {
+            stamp ^= editor.wire_first.get() as usize as u64 ^ u64::from(editor.wire_star.get());
+        }
+        if tool == PAINT_TOOL {
+            stamp = unsafe { PlanRef::from_raw(editor.prefs.get()) }
+                .field(c"materials")
+                .stamp(stamp);
+        }
+        Self {
+            tool,
+            variant,
+            mode,
+            stamp,
+        }
+    }
+}
+
+/// # Safety
+/// Run only on the editor thread with a registered, live panel. All
+/// values are copied before asking a control or a tool to dispatch.
+unsafe fn property_apply(b: *mut Browser) {
+    let Some(ui) = PropertyControls::capture(b, false) else {
+        return;
+    };
+    let owner = &ui.tree.owner;
+    if owner.applying.get() || unsafe { (*b).filling } {
+        return;
+    }
+    let _busy = TemporaryCell::new(&owner.applying, true);
+    // SAFETY: take the identity of both the drawing and tool before any
+    // of the window messages that can synchronously change them.
+    let Some(mark) = (unsafe { PropertyMark::capture() }) else {
+        return;
+    };
+    let tool = unsafe { PropertyTool::capture() };
+    if unsafe { IsWindowEnabled(ui.apply) } == 0 || !ui.current() {
+        return;
+    }
+    let row = unsafe { current_row(b) };
+    let Some(field) = ui.snapshot(row.view()) else {
+        return;
+    };
+    let m = field.view();
+    let Some(key) = m.key() else {
+        return;
+    };
+    let (placement, defaults) =
+        unsafe { ((*b).placement, fixed_cstr(&(*b).defaults_key).to_owned()) };
+    let format = PropertyFormat::read(unsafe { PlanRef::from_raw(plan()) });
+    let Some(input) = (unsafe { ui.read(m, format) }) else {
+        return;
+    };
+    if !ui.current() || !unsafe { mark.current() } || unsafe { PropertyTool::capture() } != tool {
+        return;
+    }
+    let value = match input {
+        PropertyInput::Unchanged => {
+            unsafe { ui.restore(m, format) };
             return;
-        };
-        value = parsed.into_raw();
+        }
+        PropertyInput::Invalid => {
+            unsafe {
+                SetWindowTextW(
+                    ui.info,
+                    wide_ptr!("Enter a valid value within the allowed range."),
+                );
+                ui.focus(false);
+            }
+            return;
+        }
+        PropertyInput::Value(value) => value,
+    };
+    let mut changes = json::Owned::empty_object();
+    changes.edit().replace(key, value);
+    let local = m.flag(c"tool");
+    if placement == 0 && !local {
+        let label = bounded_label(&[m.text(c"label")], 80);
+        app()
+            .action
+            .set(fixed_text(&bounded_label(&[c"Change ", &label], 127)));
     }
-    let changes: *mut Json = node(OBJECT);
-    put(changes, (*m).key, value);
-    let local: bool = flag(m, c"tool".as_ptr().cast_mut());
-    if (*b).placement == 0 && !local {
-        format_utf8!(
-            ((app().action.as_ptr()) as *mut i8),
-            size_of::<[i8; 128]>(),
-            c"Change %.80s".as_ptr().cast_mut(),
-            text(m, c"label".as_ptr().cast_mut())
-        );
-    }
-    let mut ok: bool = false;
-    if !app().sel.get().is_null() && app().tool.get() != WIRE && !local {
-        ok = apply_selection_fields(changes);
-    } else if (*b).placement != 0 || (local as i32) != 0 {
-        ok = (if (local as i32) != 0 {
-            (apply_tool_choice((*m).key, str(value)) as i32)
+    // SAFETY: use independent values and paths even if the first command
+    // replaces the field table. No access to the original drawing remains.
+    let ok = if !app().sel.get().is_null() && tool.tool != WIRE && !local {
+        unsafe { apply_selected_changes(changes) }
+    } else if local || placement != 0 {
+        let ok = if local {
+            unsafe { apply_tool_choice(key, changes.view().text(key)) }
         } else {
-            (visit_placement(
-                (*b).placement,
-                (*b).property_table().as_ptr().cast_mut(),
-                changes,
-            ) as i32)
-        }) != 0;
+            unsafe {
+                apply_property_source(PropertySource::Placement(placement), m, changes.view())
+            }
+        };
         if ok {
-            browser_refresh(P_PROPERTIES, true);
-            update_ui();
-            redraw();
+            unsafe {
+                browser_refresh(P_PROPERTIES, true);
+                update_ui();
+                redraw();
+            }
         }
-    } else if (*(&raw mut (*b).defaults_key as *mut i8)) != 0 {
-        ok = visit_defaults(
-            &raw mut (*b).defaults_key as *mut i8,
-            (*b).property_table().as_ptr().cast_mut(),
-            changes,
-        );
-        changed(ok);
+        ok
+    } else if !defaults.is_empty() {
+        let ok = unsafe {
+            apply_property_source(PropertySource::Defaults(&defaults), m, changes.view())
+        };
+        unsafe { changed(ok) };
+        ok
     } else {
-        ok = floor_settings(plan(), app().level.get(), changes);
+        let ok = unsafe { floor_settings(plan(), app().level.get(), changes.as_mut_ptr()) };
         if ok {
-            changed(true);
+            unsafe { changed(true) };
         }
+        ok
+    };
+    if !ok && ui.current() {
+        unsafe {
+            SetWindowTextW(
+                ui.info,
+                wide_ptr!("This setting does not fit. Check the dimensions and try again."),
+            );
+            ui.focus(matches!(m.num(c"type") as i32, CHECK_BOX | CHOICE));
+        }
+    } else if ok
+        && registered_panel(owner.ticket).is_some_and(|current| Rc::ptr_eq(&current, owner))
+    {
+        // The command may have deliberately refreshed this tree. Focus
+        // only its original control, never a replacement panel.
+        unsafe { SetFocus(ui.list) };
     }
-    drop(changes);
-    if !ok {
-        SetWindowTextW(
-            (*b).info,
-            wide_ptr!("This setting does not fit. Check the dimensions and try again."),
-        );
-        property_focus(b, property_item(b, current_row(b).raw()));
-    } else {
-        SetFocus((*b).tree);
-    }
+}
+
+/// # Safety
+/// The property section is current and both arguments are private
+/// snapshots, valid until control returns from the synchronous command.
+unsafe fn apply_property_source(
+    source: PropertySource<'_>,
+    field: PlanRef<'_>,
+    changes: PlanRef<'_>,
+) -> bool {
+    let Some(key) = field.key() else {
+        return false;
+    };
+    let mut fields = json::Owned::empty_object();
+    fields.edit().copy_value(key, field);
+    unsafe { source.apply(fields.view(), changes) }
 }
 
 unsafe fn placement_command() -> i32 {
@@ -8525,7 +8821,10 @@ unsafe fn activate(b: *mut Browser, r: *mut Json) {
                 cost_action(r);
             }
             NODE_FIELD => {
-                property_focus(b, property_item(b, r));
+                if let Some(ui) = PropertyControls::capture(b, false) {
+                    let choice = (*b).input_for(PlanRef::from_raw(r)) == ui.combo;
+                    ui.focus(choice);
+                }
             }
             NODE_INFO => {
                 if (*b).index == P_ESTIMATE {
@@ -8841,7 +9140,7 @@ unsafe fn preview_selection(b: *mut Browser) {
         }
     }
     if !(*b).value.is_null() {
-        property_load(b, property_item(b, row.as_ptr().cast_mut()));
+        property_load(b, row);
         if !update.current() {
             return;
         }
@@ -10751,15 +11050,11 @@ unsafe fn size_browser(b: *mut Browser) {
         }
         ShowWindow((*b).child_list, 0);
     }
-    let field0: *mut Json = if !(*b).value.is_null() {
-        property_item(b, current_row(b).raw())
+    let input = if !(*b).value.is_null() {
+        let selected = current_row(b);
+        (*b).input_for(selected.view())
     } else {
-        null_mut::<Json>()
-    };
-    let input: *mut c_void = if !field0.is_null() {
-        property_input(b, field0)
-    } else {
-        null_mut::<c_void>()
+        null_mut()
     };
     if (*b).index == P_ESTIMATE {
         let scope: bool = h >= 115;
@@ -11572,10 +11867,15 @@ unsafe extern "C" fn browser_proc(
                     return 0i64;
                 }
                 B_USE => {
-                    if !(*b).value.is_null() && !property_item(b, current_row(b).raw()).is_null() {
+                    let ui = PropertyControls::capture(b, false);
+                    let row = current_row(b);
+                    if ui.as_ref().is_some_and(|ui| !ui.current()) {
+                        return 0;
+                    }
+                    if ui.is_some() && !(*b).property(row.view()).is_null() {
                         property_apply(b);
                     } else {
-                        activate(b, current_row(b).raw());
+                        activate(b, row.raw());
                     }
                     return 0i64;
                 }
@@ -12109,41 +12409,8 @@ pub unsafe extern "C" fn browser_refresh(index: i32, model: bool) {
     (*b).selection_stamp = selected_keys;
     let mut tools: bool = app().tool.get() != (*b).tool || app().variant.get() != (*b).variant;
     if index == P_PROPERTIES {
-        let mut stamp: u64 = json_stamp(0u64, app().tool_options.get());
-        if app().edit_mode.get() == LAYER_PAINT {
-            stamp ^= LAYER_PAINT as u64;
-            {
-                let mut c: *mut u8 = (app().picked_layer.as_ptr().cast::<i8>()) as *mut u8;
-                while (*c) != 0 {
-                    stamp = stamp * (31u32 as u64) + (*c as u64);
-                    c = c.add(1);
-                }
-            }
-        }
-        if app().tool.get() == PLACE {
-            stamp = json_stamp(stamp, get(app().item.get(), c"id".as_ptr().cast_mut()));
-        }
-        if opening_tool() {
-            stamp = json_stamp(stamp, get(app().style.get(), c"id".as_ptr().cast_mut()));
-        }
-        if app().tool.get() == STAIR {
-            stamp ^= (app().stair_kind.get() * 2 + (app().stair_down.get() as i32)) as u64;
-        }
-        if app().tool.get() == WIRE {
-            stamp ^= ((app().wire_first.get() as usize) ^ ((app().wire_star.get() as u64) as usize))
-                as u64;
-        }
-        if app().tool.get() == PAINT_TOOL {
-            stamp = json_stamp(
-                stamp,
-                get(app().prefs.get(), c"materials".as_ptr().cast_mut()),
-            );
-        }
-        {
-            let place = &raw mut tools;
-            *place = ((*place as i32) | ((stamp != (*b).tool_stamp) as i32)) != 0;
-            *place
-        };
+        let stamp = PropertyTool::capture().stamp;
+        tools |= stamp != (*b).tool_stamp;
         (*b).tool_stamp = stamp;
     }
     (*b).revision = rev;
@@ -12330,8 +12597,15 @@ pub unsafe extern "C" fn browser_input(m: *mut tagMSG) -> bool {
                         return true;
                     }
                     if (*m).wParam == 27u64 {
-                        property_load(b, property_item(b, current_row(b).raw()));
-                        SetFocus((*b).tree);
+                        if let Some(ui) = PropertyControls::capture(b, true) {
+                            let row = current_row(b);
+                            if let Some(field) = ui.snapshot(row.view()) {
+                                ui.restore(
+                                    field.view(),
+                                    PropertyFormat::read(PlanRef::from_raw(plan())),
+                                );
+                            }
+                        }
                         return true;
                     }
                     if (*m).wParam == 13u64 {

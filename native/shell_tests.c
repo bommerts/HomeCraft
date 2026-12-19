@@ -3314,6 +3314,15 @@ static HWND edit_property(const char *key, bool choice) {
     key_event(GetDlgItem(host, 2), VK_RETURN, false, false, false);
     return input;
 }
+static LRESULT CALLBACK interrupt_property(HWND control, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR key, DWORD_PTR data) {
+    if (msg != key || (msg == CB_ADDSTRING && (!lp || wcscmp((const wchar_t *)lp, L"Crosshatch"))))
+        return DefSubclassProc(control, msg, wp, lp);
+    CHECK(RemoveWindowSubclass(control, interrupt_property, key));
+    LRESULT result = DefSubclassProc(control, msg, wp, lp);
+    *(bool *)data = true;
+    browser_reveal(P_PROPERTIES, msg == CB_ADDSTRING ? "prop:bearing" : "prop:floorThickness");
+    return result;
+}
 static void property_commands(void) {
     command(NEW_PLAN);
     command(SELECT_TOOL);
@@ -3333,6 +3342,12 @@ static void property_commands(void) {
     CHECK(app.doc.current == old && num(floor_data(), "height") == height);
     key_event(field0, VK_ESCAPE, false, false, false);
     CHECK(!IsWindowEnabled(GetDlgItem(host, 7)));
+    bool switched = false;
+    CHECK(SetWindowTextW(field0, L"109 in"));
+    CHECK(SetWindowSubclass(field0, interrupt_property, WM_GETTEXT, (DWORD_PTR)&switched));
+    key_event(field0, VK_RETURN, false, false, false);
+    CHECK(switched && app.doc.current == old && num(floor_data(), "height") == height);
+    field0 = edit_property("prop:height", false);
     CHECK(SetWindowTextW(field0, L"9' 3 1/2\""));
     SendDlgItemMessageW(host, 7, BM_CLICK, 0, 0);
     CHECK(num(floor_data(), "height") == 111.5);
@@ -3349,8 +3364,20 @@ static void property_commands(void) {
     changed(true);
     CHECK(TreeView_GetCount(tree) > 18);
     field0 = edit_property("prop:hatch", true);
+    switched = false;
+    CHECK(SetWindowSubclass(field0, interrupt_property, CB_ADDSTRING, (DWORD_PTR)&switched));
+    key_event(field0, VK_ESCAPE, false, false, false);
+    CHECK(switched && ComboBox_GetCount(field0) == 2 && ComboBox_GetCurSel(field0) == 1);
+    field0 = edit_property("prop:hatch", true);
     int pos = ComboBox_FindStringExact(field0, -1, L"Crosshatch");
     CHECK(pos >= 0);
+    old = app.doc.current;
+    LRESULT slot = SendMessageW(field0, CB_GETITEMDATA, pos, 0);
+    CHECK(slot >= 0 && SendMessageW(field0, CB_SETITEMDATA, pos, slot | ((LPARAM)1 << 32)) != CB_ERR);
+    combo_select(host, 77, pos);
+    key_event(field0, VK_RETURN, false, false, false);
+    CHECK(app.doc.current == old && !is(app.sel, "hatch", "cross"));
+    CHECK(SendMessageW(field0, CB_SETITEMDATA, pos, slot) != CB_ERR);
     combo_select(host, 77, pos);
     key_event(field0, VK_RETURN, false, false, false);
     CHECK(is(app.sel, "hatch", "cross"));
