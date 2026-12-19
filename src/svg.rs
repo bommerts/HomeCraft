@@ -419,268 +419,269 @@ pub(crate) unsafe fn svg_pixels(
     Some(image)
 }
 
-/* Direct2D's SVG subset omits text. Convert the short labels in our
-embedded icon sheet to outlines with the local Windows fonts. This
-parser accepts only our resource format, never an imported drawing. */
-
-unsafe fn icon_write(out: *mut IStream, data: *mut i8, n: usize) -> bool {
-    let mut written: u32 = 0;
-    return (n <= ((1024 * 1024) as usize)
-        && ((*(*out).lpVtbl).Write)(out, data as *mut c_void, n as u32, &raw mut written) >= 0
-        && (written as usize) == n);
+// Direct2D's SVG subset omits text. Only our embedded icon sheet uses
+// these short labels and this fixed attribute order. Imported drawings
+// always go through XmlLite.
+#[derive(Debug, PartialEq)]
+struct IconCaption<'a> {
+    x: f64,
+    y: f64,
+    size: f64,
+    weight: i32,
+    family: &'a str,
+    color: &'a str,
+    label: &'a str,
 }
 
-unsafe fn icon_caption(dc: *mut c_void, out: *mut IStream, tag: *mut i8) -> bool {
-    let mut face: [i8; 32] = [0; 32];
-    let mut color0: [i8; 8] = [0; 8];
-    let mut text0: [i8; 32] = [0; 32];
-    let mut weight: i32 = 0;
-    let mut x: f64 = 0.0;
-    let mut y: f64 = 0.0;
-    let mut size: f64 = 0.0;
-    if (      sscanf(tag, c"<text x=\"%lf\" y=\"%lf\" font-family=\"%31[^\"]\" font-size=\"%lf\" font-weight=\"%d\" text-anchor=\"middle\" fill=\"%7[^\"]\" stroke=\"none\">%31[^<]".as_ptr().cast_mut(),  &raw mut x ,  &raw mut y ,   &raw mut face  as *mut i8 ,  &raw mut size ,  &raw mut weight ,   &raw mut color0  as *mut i8 ,   &raw mut text0  as *mut i8 ) != 7  || !(fpclassify(2, 1,  -1i32 ,  -2i32 , 0, ( x + y  + size) as f64) <= 0)  ||  fabs(x) > 100.0f64   ||  fabs(y) > 100.0f64   ||  size <= 0.0f64   ||  size > 100.0f64   ||  ( *(( &raw mut color0  as *mut i8)).offset(0isize)  as i32) != 35 ) {
-return false;
-}
-    let mut family: [u16; 32] = [0; 32];
-    let mut label: [u16; 32] = [0; 32];
-    write_wide(&mut family, fixed_cstr(&face));
-    write_wide(&mut label, fixed_cstr(&text0));
-    let font: *mut c_void = CreateFontW(
-        -1024i32,
-        0,
-        0,
-        0,
-        weight,
-        0u32,
-        0u32,
-        0u32,
-        1u32,
-        7u32,
-        0u32,
-        4u32,
-        0u32,
-        &raw mut family as *mut u16,
-    );
-    if font.is_null() {
-        return false;
-    }
-    let old: *mut c_void = SelectObject(dc, font);
-    let mut ok: bool = !old.is_null()
-        && BeginPath(dc) != 0
-        && TextOutW(
-            dc,
-            0,
-            0,
-            &raw mut label as *mut u16,
-            wcslen(&raw mut label as *mut u16) as i32,
-        ) != 0
-        && EndPath(dc) != 0;
-    let count0: i32 = (if (ok as i32) != 0 {
-        GetPath(dc, null_mut::<tagPOINT>(), null_mut::<u8>(), 0)
-    } else {
-        0
-    });
-    ok = count0 > 0 && count0 <= 4096;
-    if ok {
-        let points: *mut tagPOINT =
-            (malloc(((count0 as usize) * size_of::<tagPOINT>())) as *mut tagPOINT);
-        let types: *mut u8 = malloc(count0 as usize) as *mut u8;
-        let cap: usize = (count0 as usize) * 32usize + 256usize;
-        let path: *mut i8 = malloc(cap) as *mut i8;
-        ok = !points.is_null()
-            && !types.is_null()
-            && !path.is_null()
-            && GetPath(dc, points, types, count0) == count0;
-        if ok {
-            let header: i32 = snprintf(path,  256usize , c"<path fill=\"%s\" stroke=\"none\" transform=\"translate(%.5f %.5f) scale(%.9f)\" d=\"".as_ptr().cast_mut(),   &raw mut color0  as *mut i8 , x, y,  size / 1024.0f64 );
-            ok = header > 0 && header < 256;
-            let mut n: usize = header as usize;
-            let mut curve: i32 = 0;
-            {
-                let mut i: i32 = 0;
-                'cycle1: while ((ok as i32) != 0 && i < count0) {
-                    {
-                        let type_: i32 = (*types.offset(i as isize) as i32) & (!1);
-                        let cmd: i8 = (if type_ == 6 {
-                            77
-                        } else {
-                            (if type_ == 2 {
-                                76
-                            } else {
-                                (if curve != 0 { 32 } else { 67 })
-                            })
-                        }) as i8;
-                        curve = if type_ == 4 { ((curve + 1) % 3) } else { 0 };
-                        let added: i32 = snprintf(
-                            path.offset(n as isize),
-                            cap - n,
-                            c"%c%ld %ld".as_ptr().cast_mut(),
-                            cmd as i32,
-                            (*points.offset(i as isize)).x,
-                            (*points.offset(i as isize)).y,
-                        );
-                        if added < 0 || added >= 30 {
-                            ok = false;
-                            break 'cycle1;
-                        }
-                        n += added as usize;
-                        if ((*types.offset(i as isize) as i32) & 1) != 0 {
-                            (*path.offset({
-                                let old = n;
-                                n += 1;
-                                old
-                            } as isize)) = 90 as i8;
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            if ((ok as i32) != 0 && n <= cap - 3usize) {
-                memcpy(
-                    path.offset(n as isize) as *mut c_void,
-                    c"\"/>".as_ptr().cast_mut() as *mut c_void,
-                    3usize,
-                );
-                ok = icon_write(out, path, n + 3usize);
-            } else {
-                ok = false;
-            }
+impl<'a> IconCaption<'a> {
+    fn parse(tag: &'a str) -> Option<Self> {
+        let (x, rest) = tag.strip_prefix("<text x=\"")?.split_once("\" y=\"")?;
+        let (y, rest) = rest.split_once("\" font-family=\"")?;
+        let (family, rest) = rest.split_once("\" font-size=\"")?;
+        let (size, rest) = rest.split_once("\" font-weight=\"")?;
+        let (weight, rest) = rest.split_once("\" text-anchor=\"middle\" fill=\"")?;
+        let (color, label) = rest.split_once("\" stroke=\"none\">")?;
+        let x = x.parse::<f64>().ok()?;
+        let y = y.parse::<f64>().ok()?;
+        let size = size.parse::<f64>().ok()?;
+        let weight = weight.parse().ok()?;
+        if !(-100.0..=100.).contains(&x)
+            || !(-100.0..=100.).contains(&y)
+            || !(size > 0. && size <= 100.)
+            || !(1..=31).contains(&family.len())
+            || family.contains(['"', '\0'])
+            || !(1..=31).contains(&label.len())
+            || label.contains(['<', '\0'])
+            || !matches!(color.len(), 4 | 7)
+            || !color
+                .strip_prefix('#')?
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit())
+        {
+            return None;
         }
-        free(points as *mut c_void);
-        free(types as *mut c_void);
-        free(path as *mut c_void);
-    }
-    AbortPath(dc);
-    if !old.is_null() {
-        SelectObject(dc, old);
-    }
-    DeleteObject(font);
-    return ok;
-}
-
-unsafe fn dark_ink(data: *mut i8) {
-    const palette: &[[*mut i8; 2]; 8] = &[
-        [
-            c"#3a3f46".as_ptr().cast_mut(),
-            c"#d9dde2".as_ptr().cast_mut(),
-        ],
-        [
-            c"#6c737c".as_ptr().cast_mut(),
-            c"#a6adb5".as_ptr().cast_mut(),
-        ],
-        [
-            c"#ffffff".as_ptr().cast_mut(),
-            c"#474b51".as_ptr().cast_mut(),
-        ],
-        [
-            c"#dde1e6".as_ptr().cast_mut(),
-            c"#5a6068".as_ptr().cast_mut(),
-        ],
-        [
-            c"#c6e6fa".as_ptr().cast_mut(),
-            c"#4f7894".as_ptr().cast_mut(),
-        ],
-        [
-            c"#a8cdf4".as_ptr().cast_mut(),
-            c"#4d7aa8".as_ptr().cast_mut(),
-        ],
-        [
-            c"#c7c3b8".as_ptr().cast_mut(),
-            c"#8d8a82".as_ptr().cast_mut(),
-        ],
-        [
-            c"#334155".as_ptr().cast_mut(),
-            c"#d9dde2".as_ptr().cast_mut(),
-        ],
-    ];
-    {
-        let mut p: *mut i8 = strchr(data, 35);
-        while !p.is_null() {
-            {
-                {
-                    let mut i: i32 = 0;
-                    'cycle2: while (i
-                        < ((size_of::<[[*mut i8; 2]; 8]>() / size_of::<[*mut i8; 2]>()) as i32))
-                    {
-                        if strncmp(p, palette[i as usize][0], 7usize) == 0
-                            && (*p.offset(7isize) as i32) == 34
-                        {
-                            memcpy(
-                                p as *mut c_void,
-                                palette[i as usize][1] as *mut c_void,
-                                7usize,
-                            );
-                            break 'cycle2;
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            p = strchr(p.offset(1isize), 35);
-        }
-    }
-}
-
-unsafe fn icon_markup(data: *mut u8, bytes: usize, dark: bool) -> *mut IStream {
-    if data.is_null() || bytes == 0 || bytes > ((1024 * 1024) as usize) {
-        return null_mut::<IStream>();
-    }
-    let copy0: *mut i8 = malloc(bytes + 1usize) as *mut i8;
-    if copy0.is_null() {
-        return null_mut::<IStream>();
-    }
-    memcpy(copy0 as *mut c_void, data as *mut c_void, bytes);
-    (*copy0.offset(bytes as isize)) = 0 as i8;
-    if dark {
-        dark_ink(copy0);
-    }
-    let mut stream: *mut IStream = SHCreateMemStream(null_mut::<u8>(), 0u32);
-    let dc: *mut c_void = CreateCompatibleDC(null_mut::<c_void>());
-    let mut ok: bool = !stream.is_null() && !dc.is_null();
-    if !dc.is_null() {
-        SetTextAlign(dc, (6 | 24) as u32);
-        SetBkMode(dc, 1);
-    }
-    let mut p: *mut i8 = copy0;
-    let mut tag: *mut i8 = null_mut::<i8>();
-    let mut captions: i32 = 0;
-    while ((ok as i32) != 0
-        && !({
-            let value = strstr(p, c"<text ".as_ptr().cast_mut());
-            tag = value;
-            value
+        Some(Self {
+            x,
+            y,
+            size,
+            weight,
+            family,
+            color,
+            label,
         })
-        .is_null())
-    {
-        let end: *mut i8 = strstr(tag, c"</text>".as_ptr().cast_mut());
-        ok = (!end.is_null()
-            && {
-                captions += 1;
-                captions
-            } <= 512
-            && (icon_write(stream, p, tag.offset_from(p) as usize) as i32) != 0
-            && (icon_caption(dc, stream, tag) as i32) != 0);
-        if ok {
-            p = end.offset(7isize);
+    }
+
+    fn outline(&self, dc: &mut gdi::MemoryDc) -> Option<String> {
+        let mut font = tagLOGFONTW {
+            lfHeight: -1024,
+            lfWeight: self.weight,
+            lfCharSet: 1,
+            lfOutPrecision: 7,
+            lfQuality: 4,
+            ..Default::default()
+        };
+        for (to, from) in font.lfFaceName.iter_mut().zip(self.family.encode_utf16()) {
+            *to = from;
+        }
+        let label: Vec<_> = self.label.encode_utf16().collect();
+        let points = dc.glyph_outline(font, &label)?;
+        self.path(&points)
+    }
+
+    fn path(&self, points: &[(tagPOINT, u8)]) -> Option<String> {
+        use std::fmt::Write;
+        if !(1..=4096).contains(&points.len()) {
+            return None;
+        }
+        let mut path = String::new();
+        path.try_reserve_exact(256 + 32 * points.len()).ok()?;
+        write!(path, "<path fill=\"{}\" stroke=\"none\" transform=\"translate({:.5} {:.5}) scale({:.9})\" d=\"",
+            self.color, self.x, self.y, self.size/1024.).ok()?;
+        let mut curve = 0;
+        for &(position, kind) in points {
+            let command = match kind & !1 {
+                6 if curve == 0 => 'M',
+                2 if curve == 0 => 'L',
+                4 => {
+                    let start = curve == 0;
+                    curve = (curve + 1) % 3;
+                    if start {
+                        'C'
+                    } else {
+                        ' '
+                    }
+                }
+                _ => return None,
+            };
+            write!(path, "{command}{} {}", position.x, position.y).ok()?;
+            if kind & 1 != 0 {
+                if curve != 0 {
+                    return None;
+                }
+                path.push('Z');
+            }
+        }
+        if curve != 0 {
+            return None;
+        }
+        path.push_str("\"/>");
+        Some(path)
+    }
+}
+
+fn dark_ink(data: &mut [u8]) {
+    const PALETTE: [(&[u8; 7], &[u8; 7]); 8] = [
+        (b"#3a3f46", b"#d9dde2"),
+        (b"#6c737c", b"#a6adb5"),
+        (b"#ffffff", b"#474b51"),
+        (b"#dde1e6", b"#5a6068"),
+        (b"#c6e6fa", b"#4f7894"),
+        (b"#a8cdf4", b"#4d7aa8"),
+        (b"#c7c3b8", b"#8d8a82"),
+        (b"#334155", b"#d9dde2"),
+    ];
+    for part in data.rsplit_mut(|b| *b == b'"').skip(1) {
+        if let Some(color) = part.last_chunk_mut::<7>() {
+            if let Some((_, ink)) = PALETTE.iter().find(|(key, _)| *key == color) {
+                color.copy_from_slice(*ink);
+            }
         }
     }
-    ok = ((ok as i32) != 0
-        && (icon_write(stream, p, strlen(p)) as i32) != 0
-        && ((*(*stream).lpVtbl).Seek)(
-            stream,
-            zeroed::<_LARGE_INTEGER>(),
+}
+
+const MAX_ICON_BYTES: usize = 1024 * 1024;
+
+fn icon_markup(
+    data: &mut [u8],
+    dark: bool,
+    mut write: impl FnMut(&[u8]) -> Option<()>,
+) -> Option<()> {
+    if !(1..=MAX_ICON_BYTES).contains(&data.len()) || data.contains(&0) {
+        return None;
+    }
+    if dark {
+        dark_ink(data);
+    }
+    let mut content = std::str::from_utf8(data).ok()?;
+    let mut dc = gdi::MemoryDc::screen()?;
+    let mut captions = 0;
+    while let Some(start) = content.find("<text ") {
+        captions += 1;
+        if captions > 512 {
+            return None;
+        }
+        let (plain, next) = content.split_at(start);
+        let (tag, rest) = next.split_once("</text>")?;
+        let caption = IconCaption::parse(tag)?;
+        write(plain.as_bytes())?;
+        write(caption.outline(&mut dc)?.as_bytes())?;
+        content = rest;
+    }
+    write(content.as_bytes())
+}
+
+fn rewind(stream: &mut Com<IStream>) -> Option<()> {
+    let p = stream.ptr();
+    // SAFETY: the stream is live on this thread. Seek to the beginning
+    // without requesting an output position.
+    let status = unsafe {
+        ((*(*p).lpVtbl).Seek)(
+            p,
+            _LARGE_INTEGER { QuadPart: 0 },
             STREAM_SEEK_SET as u32,
-            null_mut::<_ULARGE_INTEGER>(),
-        ) >= 0);
-    if !dc.is_null() {
-        DeleteDC(dc);
+            null_mut(),
+        )
+    };
+    (status >= 0).then_some(())
+}
+
+fn write_icon(stream: &mut Com<IStream>, bytes: &[u8]) -> Option<()> {
+    if bytes.is_empty() {
+        return Some(());
     }
-    free(copy0 as *mut c_void);
-    if !ok && !stream.is_null() {
-        ((*(*stream).lpVtbl).Release)(stream);
-        stream = null_mut::<IStream>();
+    if bytes.len() > MAX_ICON_BYTES {
+        return None;
     }
-    return stream;
+    let p = stream.ptr();
+    let count = u32::try_from(bytes.len()).ok()?;
+    let mut written = 0;
+    // SAFETY: IStream::Write reads exactly this slice synchronously, and
+    // reports the accepted byte count in a separate local.
+    let status =
+        unsafe { ((*(*p).lpVtbl).Write)(p, bytes.as_ptr().cast_mut().cast(), count, &mut written) };
+    (status >= 0 && written == count).then_some(())
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+
+    const SAMPLE: &str = "<text x=\"10\" y=\"13.5\" font-family=\"Segoe UI\" font-size=\"7\" font-weight=\"800\" text-anchor=\"middle\" fill=\"#3a3f46\" stroke=\"none\">ft²";
+
+    #[test]
+    fn checked_icon_captions_preserve_coordinates_and_curve_groups() {
+        let caption = IconCaption::parse(SAMPLE).unwrap();
+        assert_eq!(caption.label, "ft²");
+        let p = tagPOINT { x: 1, y: -2 };
+        let points = [6, 2, 4, 4, 5].map(|k| (p, k));
+        assert_eq!(caption.path(&points).as_deref(), Some("<path fill=\"#3a3f46\" stroke=\"none\" transform=\"translate(10.00000 13.50000) scale(0.006835938)\" d=\"M1 -2L1 -2C1 -2 1 -2 1 -2Z\"/>"));
+        assert!(caption.path(&points[..4]).is_none());
+        assert!(caption.path(&[(p, 6), (p, 1)]).is_none());
+        assert!(caption.path(&vec![(p, 2); 4097]).is_none());
+    }
+
+    #[test]
+    fn embedded_icon_captions_support_short_and_full_hex_colors() {
+        let source = include_str!("../native/icons.svg");
+        let mut colors = std::collections::HashSet::new();
+        for (start, _) in source.match_indices("<text ") {
+            let (tag, _) = source[start..].split_once("</text>").unwrap();
+            let caption = IconCaption::parse(tag).unwrap();
+            colors.insert(caption.color.len());
+        }
+        assert!(colors.contains(&4) && colors.contains(&7));
+    }
+
+    #[test]
+    fn icons_require_bounded_complete_fields() {
+        for (from, to) in [
+            ("10", "NaN"),
+            ("10", "-101"),
+            ("13.5", "inf"),
+            ("7\"", "0\""),
+            ("ft²", ""),
+            ("Segoe UI", ""),
+            ("#3a3f46", "#aaaaag"),
+            ("800", "999999999999"),
+            ("ft²", "a\0b"),
+        ] {
+            assert!(IconCaption::parse(&SAMPLE.replace(from, to)).is_none());
+        }
+        assert!(IconCaption::parse(&SAMPLE.replace("ft²", &"x".repeat(32))).is_none());
+        let mut bad = b"<svg><text no end".to_vec();
+        assert!(icon_markup(&mut bad, false, |_| Some(())).is_none());
+        assert!(icon_markup(&mut [0xff], false, |_| Some(())).is_none());
+        assert!(icon_markup(&mut vec![b'x'; MAX_ICON_BYTES + 1], false, |_| Some(())).is_none());
+    }
+
+    #[test]
+    fn icon_substitution_uses_entire_color_and_propagates_short_writes() {
+        let mut data = b"x=\"#ffffff\" y=\"#ffffff00\" z=\"#a8cdf4\"".to_vec();
+        dark_ink(&mut data);
+        assert_eq!(&data, b"x=\"#474b51\" y=\"#ffffff00\" z=\"#4d7aa8\"");
+        let mut text = format!("<svg>{SAMPLE}</text></svg>").into_bytes();
+        let mut calls = 0;
+        assert!(icon_markup(&mut text, true, |bytes| {
+            calls += 1;
+            if calls == 2 {
+                assert!(bytes.starts_with(b"<path fill=\"#d9dde2\""));
+                return None;
+            }
+            Some(())
+        })
+        .is_none());
+        assert_eq!(calls, 2);
+    }
 }
 
 /// # Safety
@@ -737,73 +738,71 @@ pub(crate) unsafe fn render_icon_sheet(n: i32, px: i32, dark: bool) -> Option<Ve
     let rows: i32 = ((n + columns) - 1) / columns;
     let w: i32 = columns * 2 * px;
     let h: i32 = rows * 2 * px;
-    let hr: i32 = CoInitializeEx(null_mut::<c_void>(), COINIT_APARTMENTTHREADED as u32);
-    let mut factory: *mut IWICImagingFactory = null_mut::<IWICImagingFactory>();
-    let mut bitmap: *mut IWICBitmap = null_mut::<IWICBitmap>();
-    let src: *mut IStream = icon_markup(data, bytes, dark);
+    if bytes > MAX_ICON_BYTES {
+        return None;
+    }
+    // SAFETY: the caller keeps this module loaded. LockResource supplies
+    // at least the checked number of immutable bytes from SizeofResource.
+    let mut markup = unsafe { std::slice::from_raw_parts(data, bytes) }.to_vec();
+    let _apartment = ComApartment::single_threaded();
+    // SAFETY: an empty shell memory stream transfers one reference, held
+    // until the bitmap and Direct2D target have finished using it.
+    let mut src = unsafe { Com::from_raw(SHCreateMemStream(null_mut(), 0)) }?;
+    icon_markup(&mut markup, dark, |bytes| write_icon(&mut src, bytes))?;
+    rewind(&mut src)?;
+    let factory = unsafe { imaging_factory() }?;
+    let mut bitmap = null_mut::<IWICBitmap>();
     let size: D2D_SIZE_F = D2D_SIZE_F {
         width: (columns as f32) * 40.0f32,
         height: (rows as f32) * 40.0f32,
     };
-    let mut ok: bool = (!src.is_null()
-        && CoCreateInstance(
-            &raw const CLSID_WICImagingFactory2,
-            null_mut::<IUnknown>(),
-            CLSCTX_INPROC_SERVER as u32,
-            &raw const IID_IWICImagingFactory,
-            &raw mut factory as *mut *mut c_void,
-        ) >= 0
-        && ((*(*factory).lpVtbl).CreateBitmap)(
-            factory,
+    let factory_ptr = factory.ptr();
+    // SAFETY: validated icon dimensions and a separate bitmap output slot.
+    if unsafe {
+        ((*(*factory_ptr).lpVtbl).CreateBitmap)(
+            factory_ptr,
             w as u32,
             h as u32,
             &raw const GUID_WICPixelFormat32bppPBGRA,
             WICBitmapCacheOnLoad,
-            &raw mut bitmap,
-        ) >= 0
-        && (draw_vector(
-            bitmap,
-            src,
+            &mut bitmap,
+        )
+    } < 0
+    {
+        return None;
+    }
+    let target = unsafe { Com::from_raw(bitmap) }?;
+    if !unsafe {
+        draw_vector(
+            target.ptr(),
+            src.ptr(),
             size,
             w,
             h,
-            if (px & 1) != 0 { (-0.5f32) } else { 0.0f32 },
-        ) as i32)
-            != 0);
-    if ok {
-        for (i, icon) in pixels.chunks_exact_mut((px * px) as usize).enumerate() {
-            let i = i as i32;
-            let mut region = WICRect {
-                X: (i % columns) * 2 * px + px / 2,
-                Y: (i / columns) * 2 * px + px / 2,
-                Width: px,
-                Height: px,
-            };
-            // WIC writes one checked rectangle into its own contiguous tile.
-            if ((*(*bitmap).lpVtbl).CopyPixels)(
-                bitmap,
-                &mut region,
-                (px * 4) as u32,
-                std::mem::size_of_val(icon) as u32,
-                icon.as_mut_ptr().cast(),
-            ) < 0
-            {
-                ok = false;
-                break;
-            }
+            if px & 1 != 0 { -0.5 } else { 0. },
+        )
+    } {
+        return None;
+    }
+    for (i, icon) in pixels.chunks_exact_mut((px * px) as usize).enumerate() {
+        let i = i as i32;
+        let mut region = WICRect {
+            X: (i % columns) * 2 * px + px / 2,
+            Y: (i / columns) * 2 * px + px / 2,
+            Width: px,
+            Height: px,
+        };
+        // WIC writes one checked rectangle into its own contiguous tile.
+        if ((*(*bitmap).lpVtbl).CopyPixels)(
+            bitmap,
+            &mut region,
+            (px * 4) as u32,
+            std::mem::size_of_val(icon) as u32,
+            icon.as_mut_ptr().cast(),
+        ) < 0
+        {
+            return None;
         }
     }
-    if !bitmap.is_null() {
-        ((*(*bitmap).lpVtbl).Release)(bitmap);
-    }
-    if !factory.is_null() {
-        ((*(*factory).lpVtbl).Release)(factory);
-    }
-    if !src.is_null() {
-        ((*(*src).lpVtbl).Release)(src);
-    }
-    if hr >= 0 {
-        CoUninitialize();
-    }
-    ok.then_some(pixels)
+    Some(pixels)
 }

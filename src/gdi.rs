@@ -696,6 +696,61 @@ impl Drop for ClientDc {
 
 pub(crate) struct MemoryDc(NonNull<c_void>);
 
+/// Collect a single text outline in a private DC. Windows can leave a
+/// partially recorded path on failure. End that path before restoring
+/// the previous font and releasing the temporary one.
+struct GlyphPath<'a>(&'a mut MemoryDc);
+
+impl Drop for GlyphPath<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the path was started on this DC and has no other user.
+        unsafe {
+            AbortPath(self.0.raw());
+        }
+    }
+}
+
+impl MemoryDc {
+    pub(crate) fn glyph_outline(
+        &mut self,
+        font: tagLOGFONTW,
+        label: &[u16],
+    ) -> Option<Vec<(tagPOINT, u8)>> {
+        let length = i32::try_from(label.len()).ok()?;
+        if length == 0 || length > 31 || !font.lfFaceName.contains(&0) {
+            return None;
+        }
+        let font = DrawingObject::from_logfont(font)?;
+        let dc = self.raw();
+        // SAFETY: the private DC and font outlive this saved selection.
+        let _restore = unsafe { SavedDc::save(dc) }?;
+        if unsafe { SelectObject(dc, font.raw()) }.is_null()
+            || unsafe { SetTextAlign(dc, 6 | 24) } == u32::MAX
+            || unsafe { SetBkMode(dc, 1) } == 0
+            || unsafe { BeginPath(dc) } == 0
+        {
+            return None;
+        }
+        let _abort = GlyphPath(self);
+        // SAFETY: GDI reads only this short, initialized UTF-16 slice.
+        if unsafe { TextOutW(dc, 0, 0, label.as_ptr().cast_mut(), length) } == 0
+            || unsafe { EndPath(dc) } == 0
+        {
+            return None;
+        }
+        // SAFETY: with zero capacity GetPath only reports the point count.
+        let count = unsafe { GetPath(dc, null_mut(), null_mut(), 0) };
+        if !(1..=4096).contains(&count) {
+            return None;
+        }
+        let mut positions = vec![tagPOINT::default(); count as usize];
+        let mut kinds = vec![0u8; positions.len()];
+        // SAFETY: both arrays are sized for the exact same positive count.
+        let loaded = unsafe { GetPath(dc, positions.as_mut_ptr(), kinds.as_mut_ptr(), count) };
+        (loaded == count).then(|| positions.into_iter().zip(kinds).collect())
+    }
+}
+
 impl MemoryDc {
     pub(crate) fn screen() -> Option<Self> {
         // SAFETY: null asks for a display-compatible memory DC.
