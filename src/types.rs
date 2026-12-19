@@ -730,7 +730,7 @@ pub struct WallPreset {
     pub style: [i8; 32],
 }
 #[repr(C)]
-#[derive(Copy, Clone, Default)]
+#[derive(Copy, Clone, Default, PartialEq)]
 pub struct BeamPreset {
     pub width: f64,
     pub depth: f64,

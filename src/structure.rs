@@ -1,5 +1,7 @@
 use crate::*;
+use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString};
+use std::rc::Rc;
 static BEAM_DEPTHS: [f64; 5] = [3.5f64, 5.5f64, 7.25f64, 9.25f64, 11.25f64];
 pub(crate) fn nominal_beam_size(beam: PlanRef<'_>) -> i32 {
     let plies = beam.num(c"plies");
@@ -413,46 +415,57 @@ pub unsafe extern "C" fn item_placement(it: *mut Json, pos: V, w: *mut Json, ang
 
 #[no_mangle]
 pub unsafe extern "C" fn rotate_placement(backwards: bool) -> bool {
-    if app().tool.get() != PLACE || app().item.get().is_null() {
+    if !editor_available() || app().tool.get() != PLACE || app().item.get().is_null() {
         return false;
     }
-    app().placement_angle.set(remainder(
-        app().placement_angle.get()
-            + (((if (backwards as i32) != 0 { (-1i32) } else { 1 }) as f64) * 3.141592653589793f64)
-                / 2.0f64,
-        2.0f64 * 3.141592653589793f64,
-    ));
-    if app().variant.get() == STRUCT_COLUMN || app().variant.get() == STRUCT_SOFFIT {
-        app().structure_angles.as_array_of_cells()
-            [((app().variant.get() == STRUCT_SOFFIT) as i32) as usize]
-            .set(app().placement_angle.get());
+    let editor = app();
+    let turn = if backwards {
+        -std::f64::consts::FRAC_PI_2
+    } else {
+        std::f64::consts::FRAC_PI_2
+    };
+    let angle = remainder(editor.placement_angle.get() + turn, std::f64::consts::TAU);
+    editor.placement_angle.set(angle);
+    let variant = editor.variant.get();
+    if matches!(variant, STRUCT_COLUMN | STRUCT_SOFFIT) {
+        editor.structure_angles.as_array_of_cells()[usize::from(variant == STRUCT_SOFFIT)]
+            .set(angle);
     }
-    redraw();
+    unsafe {
+        redraw();
+    }
     return true;
 }
 
+/// # Safety
+/// Only the editor thread may select a placement item. Stored choices
+/// are identities and must still belong to the active catalog.
 unsafe fn structure_tool(cmd: i32) -> bool {
-    let k: i32 = (cmd == STRUCT_SOFFIT) as i32;
-    let mut item: *mut Json = app().structure_items.get()[k as usize];
-    if item.is_null() {
-        item = get(
-            get(scene_library().data, c"items".as_ptr().cast_mut()),
-            if k != 0 {
-                c"soffit-box".as_ptr().cast_mut()
-            } else {
-                c"col-square-post".as_ptr().cast_mut()
-            },
-        );
-    }
+    let editor = app();
+    let soffit = cmd == STRUCT_SOFFIT;
+    let index = usize::from(soffit);
+    let items = unsafe { PlanRef::from_raw(scene_library().data) }.field(c"items");
+    let prior = items.resolve_child(editor.structure_items.get()[index]);
+    let item = if prior.is_null() {
+        items.field(if soffit {
+            c"soffit-box"
+        } else {
+            c"col-square-post"
+        })
+    } else {
+        prior
+    };
     if item.is_null() {
         return false;
     }
-    app().item.set(item);
-    start_variant(PLACE, cmd, null_mut::<Json>());
-    app()
-        .placement_angle
-        .set(app().structure_angles.get()[k as usize]);
-    return true;
+    editor.item.set(item.as_ptr().cast_mut());
+    unsafe { start_variant(PLACE, cmd, null_mut()) }
+    if editor.tool.get() == PLACE && editor.variant.get() == cmd {
+        editor
+            .placement_angle
+            .set(editor.structure_angles.get()[index]);
+    }
+    true
 }
 
 pub(crate) fn apply_beam_preset(mut beam: PlanEdit<'_>, preset: BeamPreset, a: V, b: V) {
@@ -580,703 +593,613 @@ fn beam_labels_and_sizes_respect_the_legacy_limits() {
     );
 }
 
+/// # Safety
+/// Run on the editor thread with live catalog and drawing roots.
 #[no_mangle]
 pub unsafe extern "C" fn structure_command(cmd: i32) -> bool {
-    if cmd == NEW_BEAM_OPTIONS || cmd == RESET_BEAM_OPTIONS {
-        if cmd == RESET_BEAM_OPTIONS {
-            app().beam_preset.set(BeamPreset::default());
-        } else {
-            let o: *mut Json = node(OBJECT);
-            beam_settings(o, app().mouse.get(), app().mouse.get());
-            beam_dialog(o, true);
-            drop(o);
-        }
-        update_ui();
-        redraw();
-        return true;
+    if !editor_available() {
+        return false;
     }
-    if cmd == STRUCT_COLUMN || cmd == STRUCT_SOFFIT {
-        return structure_tool(cmd);
-    }
-    return false;
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct StructureEdit {
-    pub initial: *mut Json,
-    pub previous: *mut Json,
-    pub bottom: [i8; 64],
-    pub name: [i8; 256],
-    pub ceiling: [i8; 64],
-}
-impl Default for StructureEdit {
-    fn default() -> Self {
-        Self {
-            initial: null_mut(),
-            previous: null_mut(),
-            bottom: [0; 64],
-            name: [0; 256],
-            ceiling: [0; 64],
-        }
-    }
-}
-
-unsafe fn set_stock_name(o: *mut Json) {
-    let size: i32 = beam_size(o);
-    let mut shape: [i8; 24] = [0; 24];
-    if size != 0 {
-        snprintf(
-            &raw mut shape as *mut i8,
-            size_of::<[i8; 24]>(),
-            c"2x%d".as_ptr().cast_mut(),
-            size,
-        );
-    } else {
-        strcpy(&raw mut shape as *mut i8, c"solid".as_ptr().cast_mut());
-    }
-    setstr(o, c"stock".as_ptr().cast_mut(), &raw mut shape as *mut i8);
-}
-
-unsafe fn resize_beam(draft: *mut Json, previous: *mut Json) {
-    let stock: *mut i8 = text(draft, c"stock".as_ptr().cast_mut());
-    let ply_change: bool =
-        num(previous, c"plies".as_ptr().cast_mut()) != num(draft, c"plies".as_ptr().cast_mut());
-    if !is(previous, c"stock".as_ptr().cast_mut(), stock) {
-        if !(strcmp(stock, c"solid".as_ptr().cast_mut()) == 0)
-            && beam_size(previous) == 0
-            && !ply_change
-        {
-            setnum(
-                draft,
-                c"plies".as_ptr().cast_mut(),
-                clamp(
-                    round(num(draft, c"width".as_ptr().cast_mut()) / 1.5f64),
-                    1.0f64,
-                    8.0f64,
-                ),
-            );
-        }
-        beam_stock(draft, stock);
-    } else if ((ply_change as i32) != 0
-        && fabs(
-            num(previous, c"width".as_ptr().cast_mut())
-                - 1.5f64 * num(previous, c"plies".as_ptr().cast_mut()),
-        ) < 0.06f64
-        && fabs(
-            num(previous, c"width".as_ptr().cast_mut()) - num(draft, c"width".as_ptr().cast_mut()),
-        ) < 1e-07f64)
-    {
-        setnum(
-            draft,
-            c"width".as_ptr().cast_mut(),
-            1.5f64 * num(draft, c"plies".as_ptr().cast_mut()),
-        );
-    }
-    set_stock_name(draft);
-    setpt(
-        draft,
-        c"b".as_ptr().cast_mut(),
-        add(
-            pt(draft, c"a".as_ptr().cast_mut()),
-            rotate(
-                v(num(draft, c"length".as_ptr().cast_mut()), 0.0f64),
-                num(draft, c"angle".as_ptr().cast_mut()),
-            ),
-        ),
-    );
-    if flag(draft, c"atCeiling".as_ptr().cast_mut()) {
-        let mid: V = mul(
-            add(
-                pt(draft, c"a".as_ptr().cast_mut()),
-                pt(draft, c"b".as_ptr().cast_mut()),
-            ),
-            0.5f64,
-        );
-        setnum(
-            draft,
-            c"top".as_ptr().cast_mut(),
-            room_heights(
-                SurfaceLookup::active(plan()),
-                PlanRef::from_raw(floor_data()),
-                FaceView::from_raw(app().faces.as_ptr()),
-                mid,
-            )
-            .ceiling,
-        );
-    }
-}
-
-unsafe extern "C" fn beam_edited(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
-    let e: *mut StructureEdit = context as *mut StructureEdit;
-    let t: *mut Json = inspector_draft((*e).initial, changes);
-    resize_beam(t, (*e).previous);
-    let mut keys: [*mut i8; 5] = [
-        c"stock".as_ptr().cast_mut(),
-        c"plies".as_ptr().cast_mut(),
-        c"width".as_ptr().cast_mut(),
-        c"depth".as_ptr().cast_mut(),
-        c"top".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-            sync_inspector_field(h, (*e).initial, changes, t, keys[i as usize]);
-            i += 1;
-        }
-    }
-    enable_inspector_field(
-        h,
-        c"top".as_ptr().cast_mut(),
-        !flag(t, c"atCeiling".as_ptr().cast_mut()),
-    );
-    enable_inspector_field(
-        h,
-        c"finish".as_ptr().cast_mut(),
-        !flag(t, c"reset".as_ptr().cast_mut()),
-    );
-    plan_length(
-        &raw mut (*e).bottom as *mut i8,
-        num(t, c"top".as_ptr().cast_mut()) - num(t, c"depth".as_ptr().cast_mut()),
-        plan(),
-    );
-    beam_label(t, false, &raw mut (*e).name as *mut i8);
-    refresh_inspector_field(h, c"_bottom".as_ptr().cast_mut());
-    refresh_inspector_field(h, c"_automatic".as_ptr().cast_mut());
-    drop((*e).previous);
-    (*e).previous = t;
-}
-
-unsafe fn beam_dialog(o: *mut Json, preset: bool) {
-    let t: *mut Json = copy(o);
-    let materials: *mut Json = (if (preset as i32) != 0 {
-        null_mut::<Json>()
-    } else {
-        finish_choices(
-            c"Use standard finish".as_ptr().cast_mut(),
-            c"".as_ptr().cast_mut(),
-        )
-    });
-    let mut key: [i8; 512] = [0; 512];
-    snprintf(
-        &raw mut key as *mut i8,
-        size_of::<[i8; 512]>(),
-        c"%s:body".as_ptr().cast_mut(),
-        id(o),
-    );
-    set_stock_name(t);
-    setbool(
-        t,
-        c"atCeiling".as_ptr().cast_mut(),
-        get(o, c"top".as_ptr().cast_mut()).is_null(),
-    );
-    setnum(
-        t,
-        c"top".as_ptr().cast_mut(),
-        beam_top(
-            scene_library(),
-            plan(),
-            floor_data(),
-            app().faces.as_ptr(),
-            o,
-        ),
-    );
-    setnum(t, c"length".as_ptr().cast_mut(), length(vec(o)));
-    setnum(t, c"angle".as_ptr().cast_mut(), atan2(vec(o).y, vec(o).x));
-    setstr(
-        t,
-        c"finish".as_ptr().cast_mut(),
-        text(
-            get(plan(), c"materials".as_ptr().cast_mut()),
-            &raw mut key as *mut i8,
-        ),
-    );
-    let mut e: StructureEdit = StructureEdit {
-        initial: t,
-        previous: copy(t),
-        ..Default::default()
-    };
-    let mut fields: [Setting; 16] = [
-        Setting {
-            page: wide_ptr!("Beam"),
-            path: c"stock".as_ptr().cast_mut(),
-            label: wide_ptr!("Stock"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"solid=Solid or custom size|2x4=2x4|2x6=2x6|2x8=2x8|2x10=2x10|2x12=2x12"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Beam"),
-            path: c"plies".as_ptr().cast_mut(),
-            label: wide_ptr!("Number of plies"),
-            type_: INTEGER,
-            initial: 3.0f64,
-            min: 1.0f64,
-            max: 8.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Beam"),
-            path: c"width".as_ptr().cast_mut(),
-            label: wide_ptr!("Width"),
-            type_: POSITIVE,
-            initial: 4.5f64,
-            min: 0.5f64,
-            max: 1200.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Beam"),
-            path: c"depth".as_ptr().cast_mut(),
-            label: wide_ptr!("Depth"),
-            type_: POSITIVE,
-            initial: 9.25f64,
-            min: 0.5f64,
-            max: 1200.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Beam"),
-            path: c"atCeiling".as_ptr().cast_mut(),
-            label: wide_ptr!("Top at ceiling"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Beam"),
-            path: c"top".as_ptr().cast_mut(),
-            label: wide_ptr!("Top above floor"),
-            type_: DISTANCE,
-            initial: 96.0f64,
-            min: -12000i32 as f64,
-            max: 12000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Beam"),
-            path: c"material".as_ptr().cast_mut(),
-            label: wide_ptr!("Construction"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"wood=Exposed wood|drywall=Drywall wrap"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Beam"),
-            path: c"_bottom".as_ptr().cast_mut(),
-            label: wide_ptr!("Bottom above floor"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut e.bottom as *mut i8,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Beam"),
-            path: c"_automatic".as_ptr().cast_mut(),
-            label: wide_ptr!("Automatic label"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut e.name as *mut i8,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Finish and label"),
-            path: c"finish".as_ptr().cast_mut(),
-            label: wide_ptr!("Surface finish"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: materials,
-        },
-        Setting {
-            page: wide_ptr!("Finish and label"),
-            path: c"reset".as_ptr().cast_mut(),
-            label: wide_ptr!("Restore standard finish"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Finish and label"),
-            path: c"label".as_ptr().cast_mut(),
-            label: wide_ptr!("Label (blank for automatic)"),
-            type_: LABEL,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Position"),
-            path: c"a.x".as_ptr().cast_mut(),
-            label: wide_ptr!("Start X"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -1000000.0f64,
-            max: 1000000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Position"),
-            path: c"a.y".as_ptr().cast_mut(),
-            label: wide_ptr!("Start Y"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -1000000.0f64,
-            max: 1000000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Position"),
-            path: c"length".as_ptr().cast_mut(),
-            label: wide_ptr!("Length"),
-            type_: POSITIVE,
-            initial: 120.0f64,
-            min: 1.0f64,
-            max: 100000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Position"),
-            path: c"angle".as_ptr().cast_mut(),
-            label: wide_ptr!("Angle (degrees)"),
-            type_: DEGREES,
-            initial: 0.0f64,
-            min: -360i32 as f64,
-            max: 360.0f64,
-            ..Default::default()
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: if (preset as i32) != 0 {
-            wide_ptr!("New Beam Settings")
-        } else {
-            wide_ptr!("Beam Specification")
-        },
-        target: t,
-        fields: &raw mut fields as *mut Setting,
-        count: (if (preset as i32) != 0 {
-            9
-        } else {
-            ((size_of::<[Setting; 16]>() / size_of::<Setting>()) as i32)
-        }),
-        context: &raw mut e as *mut c_void,
-        on_edit: Some(beam_edited),
-        ..Default::default()
-    };
-    let ok: bool = inspect_settings(&raw mut ui);
-    if (ok as i32) != 0 && (visiting_specs() as i32) != 0 {
-        if (flag(t, c"atCeiling".as_ptr().cast_mut()) as i32) != 0
-            && (flag(e.previous, c"atCeiling".as_ptr().cast_mut()) as i32) != 0
-            && fabs(
-                num(t, c"top".as_ptr().cast_mut()) - num(e.previous, c"top".as_ptr().cast_mut()),
-            ) > 0.001f64
-        {
-            setbool(t, c"atCeiling".as_ptr().cast_mut(), false);
-        }
-        resize_beam(t, e.previous);
-    }
-    drop(e.previous);
-    if ok {
-        if preset {
-            app().beam_preset.set(BeamPreset {
-                width: num(t, c"width".as_ptr().cast_mut()),
-                depth: num(t, c"depth".as_ptr().cast_mut()),
-                top: num(t, c"top".as_ptr().cast_mut()),
-                plies: num(t, c"plies".as_ptr().cast_mut()) as i32,
-                drywall: is(
-                    t,
-                    c"material".as_ptr().cast_mut(),
-                    c"drywall".as_ptr().cast_mut(),
-                ),
-                fixed: !flag(t, c"atCeiling".as_ptr().cast_mut()),
-            });
-            drop(t);
-            release_finish_choices(materials);
-            return;
-        }
-        setpt(
-            t,
-            c"b".as_ptr().cast_mut(),
-            add(
-                pt(t, c"a".as_ptr().cast_mut()),
-                rotate(
-                    v(num(t, c"length".as_ptr().cast_mut()), 0.0f64),
-                    num(t, c"angle".as_ptr().cast_mut()),
-                ),
-            ),
-        );
-        let mut keys: [*mut i8; 7] = [
-            c"a".as_ptr().cast_mut(),
-            c"b".as_ptr().cast_mut(),
-            c"width".as_ptr().cast_mut(),
-            c"depth".as_ptr().cast_mut(),
-            c"plies".as_ptr().cast_mut(),
-            c"label".as_ptr().cast_mut(),
-            c"material".as_ptr().cast_mut(),
-        ];
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32)) {
-                if !get(t, keys[i as usize]).is_null() {
-                    put(o, keys[i as usize], copy(get(t, keys[i as usize])));
+    match cmd {
+        NEW_BEAM_OPTIONS | RESET_BEAM_OPTIONS => {
+            if cmd == RESET_BEAM_OPTIONS {
+                app().beam_preset.set(BeamPreset::default())
+            } else {
+                unsafe {
+                    beam_dialog(None);
                 }
-                i += 1;
             }
+            unsafe {
+                update_ui();
+                redraw();
+            }
+            true
         }
-        if flag(t, c"atCeiling".as_ptr().cast_mut()) {
-            unset(o, c"top".as_ptr().cast_mut());
-        } else {
-            setnum(
-                o,
-                c"top".as_ptr().cast_mut(),
-                num(t, c"top".as_ptr().cast_mut()),
-            );
-        }
-        if (*trim_field(o, c"label".as_ptr().cast_mut())) == 0 {
-            unset(o, c"label".as_ptr().cast_mut());
-        }
-        if (flag(t, c"reset".as_ptr().cast_mut()) as i32) != 0
-            || (*text(t, c"finish".as_ptr().cast_mut())) == 0
-        {
-            unset(
-                get(plan(), c"materials".as_ptr().cast_mut()),
-                &raw mut key as *mut i8,
-            );
-        } else {
-            setstr(
-                ensure(plan(), c"materials".as_ptr().cast_mut(), OBJECT),
-                &raw mut key as *mut i8,
-                text(t, c"finish".as_ptr().cast_mut()),
-            );
-        }
-        changed(true);
+        STRUCT_COLUMN | STRUCT_SOFFIT => unsafe { structure_tool(cmd) },
+        _ => false,
     }
-    drop(t);
-    release_finish_choices(materials);
+}
+
+fn set_stock_name(mut draft: PlanEdit<'_>) {
+    let name = match nominal_beam_size(draft.view()) {
+        4 => c"2x4",
+        6 => c"2x6",
+        8 => c"2x8",
+        10 => c"2x10",
+        12 => c"2x12",
+        _ => c"solid",
+    };
+    draft.set_text(c"stock", name);
+}
+
+fn position_beam(mut draft: PlanEdit<'_>) {
+    let row = draft.view();
+    let end = add(
+        row.point(c"a"),
+        rotate(v(row.num(c"length"), 0.), row.num(c"angle")),
+    );
+    draft.set_point(c"b", end);
+}
+
+fn resize_beam(mut draft: PlanEdit<'_>, previous: PlanRef<'_>, height: impl FnOnce(V) -> f64) {
+    let current = draft.view();
+    let stock = current.text(c"stock");
+    let plies = current.num(c"plies");
+    let ply_change = previous.num(c"plies") != plies;
+    if !previous.is(c"stock", stock) {
+        let selected = BeamStock::read(stock);
+        if stock != c"solid" && nominal_beam_size(previous) == 0 && !ply_change {
+            draft.set_number(c"plies", clamp(round(current.num(c"width") / 1.5), 1., 8.));
+        }
+        selected.apply(draft.reborrow());
+    } else if ply_change
+        && (previous.num(c"width") - 1.5 * previous.num(c"plies")).abs() < 0.06
+        && (previous.num(c"width") - current.num(c"width")).abs() < 1e-7
+    {
+        draft.set_number(c"width", 1.5 * plies);
+    }
+    set_stock_name(draft.reborrow());
+    position_beam(draft.reborrow());
+    if draft.view().flag(c"atCeiling") {
+        let mid = mul(add(draft.view().point(c"a"), draft.view().point(c"b")), 0.5);
+        draft.set_number(c"top", height(mid));
+    }
 }
 
 fn manually_sized(old: PlanRef<'_>, now: PlanRef<'_>) -> bool {
-    return fabs(old.num(c"height") - now.num(c"height")) > 0.01f64
-        || fabs(old.num(c"elevation") - now.num(c"elevation")) > 0.01f64;
+    (old.num(c"height") - now.num(c"height")).abs() > 0.01
+        || (old.num(c"elevation") - now.num(c"elevation")).abs() > 0.01
 }
 
-unsafe extern "C" fn structure_edited(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
-    let e: *mut StructureEdit = context as *mut StructureEdit;
-    let t: *mut Json = inspector_draft((*e).initial, changes);
-    let ceiling = room_heights(
-        SurfaceLookup::active(plan()),
-        PlanRef::from_raw(floor_data()),
-        FaceView::from_raw(app().faces.as_ptr()),
-        PlanRef::from_raw(t).xy(),
-    )
-    .clearance();
-    plan_length(&raw mut (*e).ceiling as *mut i8, ceiling, plan());
-    refresh_inspector_field(h, c"_ceiling".as_ptr().cast_mut());
-    if flag(t, c"fit".as_ptr().cast_mut()) {
-        if (flag((*e).previous, c"fit".as_ptr().cast_mut()) as i32) != 0
-            && (manually_sized(PlanRef::from_raw((*e).previous), PlanRef::from_raw(t)) as i32) != 0
-        {
-            setbool(t, c"fit".as_ptr().cast_mut(), false);
+fn beam_fields(materials: Option<&InspectorChoices>) -> InspectorFields {
+    let mut fields = InspectorFields::default();
+    fields
+        .add(wide_str!("Beam"), c"stock", wide_str!("Stock"), CHOICE)
+        .options(c"solid=Solid or custom size|2x4=2x4|2x6=2x6|2x8=2x8|2x10=2x10|2x12=2x12");
+    fields
+        .add(
+            wide_str!("Beam"),
+            c"plies",
+            wide_str!("Number of plies"),
+            INTEGER,
+        )
+        .range(3., 1., 8.);
+    fields
+        .add(wide_str!("Beam"), c"width", wide_str!("Width"), POSITIVE)
+        .range(4.5, 0.5, 1200.);
+    fields
+        .add(wide_str!("Beam"), c"depth", wide_str!("Depth"), POSITIVE)
+        .range(9.25, 0.5, 1200.);
+    fields
+        .add(
+            wide_str!("Beam"),
+            c"atCeiling",
+            wide_str!("Top at ceiling"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Beam"),
+            c"top",
+            wide_str!("Top above floor"),
+            DISTANCE,
+        )
+        .range(96., -12000., 12000.);
+    fields
+        .add(
+            wide_str!("Beam"),
+            c"material",
+            wide_str!("Construction"),
+            CHOICE,
+        )
+        .options(c"wood=Exposed wood|drywall=Drywall wrap");
+    fields
+        .add(
+            wide_str!("Beam"),
+            c"_bottom",
+            wide_str!("Bottom above floor"),
+            READ_FIELD,
+        )
+        .options(c"");
+    fields
+        .add(
+            wide_str!("Beam"),
+            c"_automatic",
+            wide_str!("Automatic label"),
+            READ_FIELD,
+        )
+        .options(c"");
+    if let Some(materials) = materials {
+        fields
+            .add(
+                wide_str!("Finish and label"),
+                c"finish",
+                wide_str!("Surface finish"),
+                CHOICE,
+            )
+            .shared_items(materials);
+        fields.add(
+            wide_str!("Finish and label"),
+            c"reset",
+            wide_str!("Restore standard finish"),
+            CHECK_BOX,
+        );
+        fields.add(
+            wide_str!("Finish and label"),
+            c"label",
+            wide_str!("Label (blank for automatic)"),
+            LABEL,
+        );
+        fields
+            .add(
+                wide_str!("Position"),
+                c"a.x",
+                wide_str!("Start X"),
+                DISTANCE,
+            )
+            .range(0., -1000000., 1000000.);
+        fields
+            .add(
+                wide_str!("Position"),
+                c"a.y",
+                wide_str!("Start Y"),
+                DISTANCE,
+            )
+            .range(0., -1000000., 1000000.);
+        fields
+            .add(
+                wide_str!("Position"),
+                c"length",
+                wide_str!("Length"),
+                POSITIVE,
+            )
+            .range(120., 1., 100000.);
+        fields
+            .add(
+                wide_str!("Position"),
+                c"angle",
+                wide_str!("Angle (degrees)"),
+                DEGREES,
+            )
+            .range(0., -360., 360.);
+    }
+    fields
+}
+fn structure_fields(kind: i32) -> InspectorFields {
+    let mut fields = InspectorFields::default();
+    fields
+        .add(wide_str!("Size"), c"width", wide_str!("Width"), POSITIVE)
+        .range(0., 0.1, 12000.);
+    fields
+        .add(wide_str!("Size"), c"depth", wide_str!("Depth"), POSITIVE)
+        .range(0., 0.1, 12000.);
+    fields
+        .add(wide_str!("Size"), c"height", wide_str!("Height"), POSITIVE)
+        .range(0., 0.1, 12000.);
+    fields
+        .add(
+            wide_str!("Size"),
+            c"elevation",
+            wide_str!("Above floor"),
+            DISTANCE,
+        )
+        .range(0., -12000., 12000.);
+    fields.add(
+        wide_str!("Size"),
+        c"fit",
+        if kind == 1 {
+            wide_str!("Fit floor to ceiling")
         } else {
-            fit_size(PlanEdit::from_raw(t), ceiling);
-        }
-        let mut keys: [*mut i8; 3] = [
-            c"fit".as_ptr().cast_mut(),
-            c"height".as_ptr().cast_mut(),
-            c"elevation".as_ptr().cast_mut(),
-        ];
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
-                sync_inspector_field(h, (*e).initial, changes, t, keys[i as usize]);
-                i += 1;
+            wide_str!("Place under ceiling")
+        },
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Size"),
+            c"rotation",
+            wide_str!("Rotation (degrees)"),
+            DEGREES,
+        )
+        .range(0., -360., 360.);
+    fields
+        .add(wide_str!("Size"), c"x", wide_str!("X"), DISTANCE)
+        .range(0., -1000000., 1000000.);
+    fields
+        .add(wide_str!("Size"), c"y", wide_str!("Y"), DISTANCE)
+        .range(0., -1000000., 1000000.);
+    fields
+        .add(
+            wide_str!("Size"),
+            c"_ceiling",
+            wide_str!("Ceiling here"),
+            READ_FIELD,
+        )
+        .options(c"");
+    fields.add(wide_str!("Label"), c"label", wide_str!("Label"), LABEL);
+    fields
+}
+
+struct StructureEdit {
+    drawing: Option<DrawingMark>,
+    view: ViewMark,
+    beam: bool,
+    initial: json::Owned,
+    previous: RefCell<json::Owned>,
+    busy: Cell<bool>,
+}
+impl StructureEdit {
+    fn new(initial: PlanRef<'_>, beam: bool) -> Option<Rc<Self>> {
+        Some(Rc::new(Self {
+            drawing: DrawingMark::capture(),
+            view: ViewMark::capture(),
+            beam,
+            initial: initial.duplicate()?,
+            previous: RefCell::new(initial.duplicate()?),
+            busy: Cell::new(false),
+        }))
+    }
+    fn current(&self) -> bool {
+        self.view.current() && DrawingMark::capture() == self.drawing
+    }
+
+    /// # Safety
+    /// The private draft and fields remain exclusively available until
+    /// the synchronous inspector closes. Only the registration is shared.
+    unsafe fn run(
+        self: &Rc<Self>,
+        mut fields: InspectorFields,
+        title: &[u16],
+        draft: &mut json::Owned,
+    ) -> bool {
+        let Some(registration) = InspectorContext::register(self.clone()) else {
+            return false;
+        };
+        let ui = Inspector {
+            context: registration.token(),
+            on_edit: Some(structure_edited),
+            ..Default::default()
+        };
+        let accepted = unsafe { fields.edit_using(title, draft, ui) };
+        std::mem::drop(registration);
+        accepted && self.current()
+    }
+}
+
+/// # Safety
+/// The live inspector identifies the registered edit. All ceiling and
+/// measurement queries finish before any control sends a nested message.
+unsafe extern "C" fn structure_edited(h: *mut c_void, changes: *mut Json, token: *mut c_void) {
+    let Some(state) = InspectorContext::<StructureEdit>::lookup(token) else {
+        return;
+    };
+    let Some(ui) = InspectorUpdate::for_edit(h, changes, token) else {
+        return;
+    };
+    if !state.current() || state.busy.get() {
+        return;
+    }
+    let _busy = TemporaryCell::new(&state.busy, true);
+    let initial = state.initial.view();
+    let Some(mut draft) = ui.draft(initial) else {
+        return;
+    };
+    let Some((keys, text)) = (|| {
+        let prior = state.previous.try_borrow().ok()?;
+        let (lookup, level, faces) = unsafe {
+            (
+                SurfaceLookup::active(plan()),
+                PlanRef::from_raw(floor_data()),
+                FaceView::from_raw(app().faces.as_ptr()),
+            )
+        };
+        let heights = |p| room_heights(lookup, level, faces, p);
+        let (keys, value): (&[&CStr], f64) = if state.beam {
+            resize_beam(draft.edit(), prior.view(), |p| heights(p).ceiling);
+            (
+                &[c"stock", c"plies", c"width", c"depth", c"top"],
+                draft.view().num(c"top") - draft.view().num(c"depth"),
+            )
+        } else {
+            let ceiling = heights(draft.view().xy()).clearance();
+            if draft.view().flag(c"fit") {
+                if prior.view().flag(c"fit") && manually_sized(prior.view(), draft.view()) {
+                    draft.edit().set_flag(c"fit", false)
+                } else {
+                    fit_size(draft.edit(), ceiling)
+                }
+                (&[c"fit", c"height", c"elevation"], ceiling)
+            } else {
+                (&[], ceiling)
             }
+        };
+        let text = CString::new(plan_length_text(lookup.plan, value).as_bytes()).ok()?;
+        Some((keys, text))
+    })() else {
+        return;
+    };
+    if !state.beam {
+        ui.readout(c"_ceiling", &text);
+    }
+    for &key in keys {
+        ui.sync(initial, draft.view(), key)
+    }
+    if state.beam {
+        ui.enable(c"top", !draft.view().flag(c"atCeiling"));
+        ui.enable(c"finish", !draft.view().flag(c"reset"));
+        ui.readout(c"_bottom", &text);
+        ui.readout(c"_automatic", &beam_description(draft.view(), false));
+    }
+    if ui.active() && state.current() {
+        state.previous.replace(draft);
+    }
+}
+
+fn beam_draft(mut beam: json::Owned, top: f64, finish: &CStr) -> json::Owned {
+    let mut row = beam.edit();
+    set_stock_name(row.reborrow());
+    row.set_flag(c"atCeiling", !row.view().has(c"top"));
+    row.set_number(c"top", top);
+    let direction = row.view().direction();
+    row.set_number(c"length", length(direction));
+    row.set_number(c"angle", atan2(direction.y, direction.x));
+    row.set_text(c"finish", finish);
+    beam
+}
+
+fn commit_beam(mut plan: PlanEdit<'_>, index: i32, key: &CStr, mut draft: PlanEdit<'_>) {
+    position_beam(draft.reborrow());
+    let source = draft.view();
+    let mut beam = plan.reborrow().into_field(c"beams").into_at(index);
+    for name in [
+        c"a",
+        c"b",
+        c"width",
+        c"depth",
+        c"plies",
+        c"label",
+        c"material",
+    ] {
+        beam.copy_field(source, name);
+    }
+    if source.flag(c"atCeiling") {
+        beam.unset(c"top")
+    } else {
+        beam.set_number(c"top", source.num(c"top"))
+    }
+    let label = trimmed_name(beam.view().text(c"label"));
+    if label.is_empty() {
+        beam.unset(c"label")
+    } else {
+        beam.set_text(c"label", &label)
+    }
+    let finish = source.text(c"finish");
+    if source.flag(c"reset") || finish.is_empty() {
+        plan.field(c"materials").unset(key)
+    } else {
+        plan.ensure_object(c"materials").set_text(key, finish)
+    }
+}
+
+/// # Safety
+/// The editor owns the current plan, ceiling graph and material catalog.
+/// Only an owned draft, values and checked identity cross the modal call.
+unsafe fn beam_dialog(target: Option<DrawingRow>) {
+    let editor = app();
+    let prior = editor.beam_preset.get();
+    let lookup = unsafe { SurfaceLookup::active(plan()) };
+    let drawing = lookup.plan;
+    let source = if let Some(row) = target {
+        let Some(index) = row.locate(drawing) else {
+            return;
+        };
+        let Some(beam) = drawing.field(c"beams").at(index).duplicate() else {
+            return;
+        };
+        beam
+    } else {
+        let mut beam = json::Owned::empty_object();
+        let pos = editor.mouse.get();
+        apply_beam_preset(beam.edit(), prior, pos, pos);
+        beam
+    };
+    let materials = target.map(|_| {
+        let mut items = material_choices(
+            lookup.library,
+            unsafe { PlanRef::from_raw(editor.catalog.get()) },
+            drawing,
+        );
+        items
+            .edit()
+            .append_owned(named_choice(c"", c"Use standard finish"));
+        InspectorChoices::new(items)
+    });
+    let key = bounded_label(&[source.view().id(), c":body"], 511);
+    let finishes = drawing.field(c"materials");
+    let finish = finishes.text(&key).to_owned();
+    let top = beam_elevation(
+        lookup,
+        unsafe { PlanRef::from_raw(floor_data()) },
+        unsafe { FaceView::from_raw(editor.faces.as_ptr()) },
+        source.view(),
+    );
+    let mut draft = beam_draft(source, top, &finish);
+    let Some(state) = StructureEdit::new(draft.view(), true) else {
+        return;
+    };
+    let title: &[u16] = if target.is_none() {
+        wide_str!("New Beam Settings")
+    } else {
+        wide_str!("Beam Specification")
+    };
+    if !unsafe { state.run(beam_fields(materials.as_ref()), title, &mut draft) } {
+        return;
+    }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    if visiting_specs() {
+        let previous = state.previous.borrow();
+        if draft.view().flag(c"atCeiling")
+            && previous.view().flag(c"atCeiling")
+            && (draft.view().num(c"top") - previous.view().num(c"top")).abs() > 0.001
+        {
+            draft.edit().set_flag(c"atCeiling", false);
+        }
+        let (current, level, faces) = unsafe {
+            (
+                SurfaceLookup::active(plan()),
+                PlanRef::from_raw(floor_data()),
+                FaceView::from_raw(editor.faces.as_ptr()),
+            )
+        };
+        resize_beam(draft.edit(), previous.view(), |p| {
+            room_heights(current, level, faces, p).ceiling
+        });
+    }
+    let Some(row) = target else {
+        if editor.beam_preset.get() == prior {
+            let row = draft.view();
+            editor.beam_preset.set(BeamPreset {
+                width: row.num(c"width"),
+                depth: row.num(c"depth"),
+                top: row.num(c"top"),
+                plies: row.num(c"plies") as i32,
+                drywall: row.is(c"material", c"drywall"),
+                fixed: !row.flag(c"atCeiling"),
+            });
+        }
+        return;
+    };
+    let Some(index) = row.locate(drawing) else {
+        return;
+    };
+    if drawing.field(c"materials").text(&key) != finish.as_c_str() {
+        return;
+    }
+    commit_beam(
+        unsafe { PlanEdit::from_raw(plan()) },
+        index,
+        &key,
+        draft.edit(),
+    );
+    unsafe {
+        changed(true);
+    }
+}
+
+fn apply_structure(mut item: PlanEdit<'_>, mut draft: json::Owned, fit: bool) {
+    draft.edit().unset(c"fit");
+    if draft.view().field(c"props").kind() != OBJECT {
+        draft.edit().replace_object(c"props");
+    }
+    let mut props = draft.edit().into_field(c"props");
+    if fit {
+        props.set_flag(c"autoFit", true)
+    } else {
+        for key in [c"fitCeiling", c"autoFit", c"fitted"] {
+            props.unset(key);
         }
     }
-    drop((*e).previous);
-    (*e).previous = t;
+    if props.view().count() == 0 {
+        draft.edit().unset(c"props");
+        item.unset(c"props");
+    } else {
+        item.copy_field(draft.view(), c"props");
+    }
+    item.merge(draft);
 }
 
+/// # Safety
+/// The editor must own the active plan and inspector. The candidate
+/// pointer is compared only against live drawing rows, never followed.
 #[no_mangle]
 pub unsafe extern "C" fn structure_spec(o: *mut Json) -> bool {
-    if find_id(get(plan(), c"beams".as_ptr().cast_mut()), id(o)) == o {
-        beam_dialog(o, false);
+    if !editor_available() || o.is_null() {
+        return false;
+    }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    if let Some(row) = DrawingRow::capture(drawing, c"beams", o) {
+        unsafe {
+            beam_dialog(Some(row));
+        }
         return true;
     }
-    let kind = structural_item(PlanRef::from_raw(o));
+    let Some(row) = DrawingRow::capture(drawing, c"objects", o) else {
+        return false;
+    };
+    let item = drawing.field(c"objects").resolve_child(o);
+    let kind = structural_item(item);
     if kind == 0 {
         return false;
     }
-    let t: *mut Json = copy(o);
-    setbool(
-        t,
-        c"fit".as_ptr().cast_mut(),
-        flag(
-            get(o, c"props".as_ptr().cast_mut()),
-            c"fitCeiling".as_ptr().cast_mut(),
-        ),
-    );
-    let mut e: StructureEdit = StructureEdit {
-        initial: t,
-        previous: copy(t),
-        ..Default::default()
+    let Some(mut draft) = item.duplicate() else {
+        return true;
     };
-    let mut f: [Setting; 10] = [
-        Setting {
-            page: wide_ptr!("Size"),
-            path: c"width".as_ptr().cast_mut(),
-            label: wide_ptr!("Width"),
-            type_: POSITIVE,
-            initial: 0.0f64,
-            min: 0.1f64,
-            max: 12000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Size"),
-            path: c"depth".as_ptr().cast_mut(),
-            label: wide_ptr!("Depth"),
-            type_: POSITIVE,
-            initial: 0.0f64,
-            min: 0.1f64,
-            max: 12000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Size"),
-            path: c"height".as_ptr().cast_mut(),
-            label: wide_ptr!("Height"),
-            type_: POSITIVE,
-            initial: 0.0f64,
-            min: 0.1f64,
-            max: 12000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Size"),
-            path: c"elevation".as_ptr().cast_mut(),
-            label: wide_ptr!("Above floor"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -12000i32 as f64,
-            max: 12000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Size"),
-            path: c"fit".as_ptr().cast_mut(),
-            label: if kind == 1 {
-                wide_ptr!("Fit floor to ceiling")
-            } else {
-                wide_ptr!("Place under ceiling")
-            },
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Size"),
-            path: c"rotation".as_ptr().cast_mut(),
-            label: wide_ptr!("Rotation (degrees)"),
-            type_: DEGREES,
-            initial: 0.0f64,
-            min: -360i32 as f64,
-            max: 360.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Size"),
-            path: c"x".as_ptr().cast_mut(),
-            label: wide_ptr!("X"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -1000000.0f64,
-            max: 1000000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Size"),
-            path: c"y".as_ptr().cast_mut(),
-            label: wide_ptr!("Y"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -1000000.0f64,
-            max: 1000000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Size"),
-            path: c"_ceiling".as_ptr().cast_mut(),
-            label: wide_ptr!("Ceiling here"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut e.ceiling as *mut i8,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Label"),
-            path: c"label".as_ptr().cast_mut(),
-            label: wide_ptr!("Label"),
-            type_: LABEL,
-            ..Default::default()
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: if kind == 1 {
-            wide_ptr!("Column Specification")
-        } else {
-            wide_ptr!("Soffit Specification")
-        },
-        target: t,
-        fields: &raw mut f as *mut Setting,
-        count: ((size_of::<[Setting; 10]>() / size_of::<Setting>()) as i32),
-        context: &raw mut e as *mut c_void,
-        on_edit: Some(structure_edited),
-        ..Default::default()
+    draft
+        .edit()
+        .set_flag(c"fit", item.field(c"props").flag(c"fitCeiling"));
+    let Some(state) = StructureEdit::new(draft.view(), false) else {
+        return true;
     };
-    if inspect_settings(&raw mut ui) {
-        let mut fit: bool = flag(t, c"fit".as_ptr().cast_mut());
-        if (visiting_specs() as i32) != 0
-            && (flag(e.previous, c"fit".as_ptr().cast_mut()) as i32) != 0
-            && (manually_sized(PlanRef::from_raw(e.previous), PlanRef::from_raw(t)) as i32) != 0
-        {
-            fit = false;
-        }
-        unset(t, c"fit".as_ptr().cast_mut());
-        let props: *mut Json = ensure(t, c"props".as_ptr().cast_mut(), OBJECT);
-        if !fit {
-            unset(props, c"fitCeiling".as_ptr().cast_mut());
-            unset(props, c"autoFit".as_ptr().cast_mut());
-            unset(props, c"fitted".as_ptr().cast_mut());
-        } else {
-            setbool(props, c"autoFit".as_ptr().cast_mut(), true);
-        }
-        if count(props) != 0 {
-            put(o, c"props".as_ptr().cast_mut(), copy(props));
-        } else {
-            unset(t, c"props".as_ptr().cast_mut());
-            unset(o, c"props".as_ptr().cast_mut());
-        }
-        merge_fields(o, t);
+    let title: &[u16] = if kind == 1 {
+        wide_str!("Column Specification")
+    } else {
+        wide_str!("Soffit Specification")
+    };
+    if !unsafe { state.run(structure_fields(kind), title, &mut draft) } {
+        return true;
+    }
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let Some(index) = row.locate(drawing.view()) else {
+        return true;
+    };
+    let fit = draft.view().flag(c"fit")
+        && !(visiting_specs()
+            && state.initial.view().flag(c"fit")
+            && manually_sized(state.initial.view(), draft.view()));
+    apply_structure(drawing.field(c"objects").at(index), draft, fit);
+    unsafe {
         changed(true);
     }
-    drop(e.previous);
-    drop(t);
-    return true;
+    true
+}
+
+#[test]
+fn resize_beam_keeps_manual_dimensions_and_samples_the_new_midpoint() {
+    let mut beam = json::Owned::empty_object();
+    apply_beam_preset(beam.edit(), BeamPreset::default(), v(4., 7.), v(26., 7.));
+    let mut draft = beam_draft(beam, 96., c"");
+    let previous = draft.view().duplicate().unwrap();
+    draft.edit().set_number(c"plies", 4.);
+    draft.edit().set_number(c"length", 40.);
+    resize_beam(draft.edit(), previous.view(), |mid| mid.x + mid.y);
+    assert_eq!(draft.view().num(c"top"), 31.);
+    assert_eq!(draft.view().num(c"width"), 6.);
+    draft.edit().set_number(c"width", 7.25);
+    draft.edit().set_flag(c"atCeiling", false);
+    resize_beam(draft.edit(), previous.view(), |_| panic!("manual top"));
+    assert_eq!(draft.view().num(c"width"), 7.25);
+    assert!(draft.view().is(c"stock", c"solid"));
 }
 
 #[cfg(test)]

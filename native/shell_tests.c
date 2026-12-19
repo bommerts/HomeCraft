@@ -8963,6 +8963,18 @@ static int inspect_solid(HWND h) {
     check_dimension(h, 2, 108);
     return IDOK;
 }
+// Simulate a nested editor changing the same item without advancing
+// undo history. The outer draft no longer describes this beam.
+static int nested_beam_change(HWND h) {
+    inspector_change(h, 2, L"7 in");
+    setstr(app.sel, "label", "Nested change");
+    return IDOK;
+}
+static int nested_preset_change(HWND h) {
+    inspector_change(h, 1, L"5");
+    app.beam_preset = (BeamPreset){.plies = 1, .width = 1.5, .depth = 3.5};
+    return IDOK;
+}
 static int custom_column(HWND h) {
     CHECK(IsDlgButtonChecked(h, 304) == BST_CHECKED);
     check_dimension(h, 8, 126);
@@ -9023,6 +9035,13 @@ static void structure_commands(void) {
     expect_inspector(L"Beam Specification", inspect_solid);
     command(SPEC);
     CHECK(app.doc.current == step);
+    expect_inspector(L"Beam Specification", nested_beam_change);
+    command(SPEC);
+    CHECK(app.doc.current == step && is(beam, "label", "Nested change") && num(beam, "width") == 5.5);
+    setstr(beam, "label", "Ridge");
+    expect_inspector(L"New Beam Settings", nested_preset_change);
+    command(NEW_BEAM_OPTIONS);
+    CHECK(app.beam_preset.plies == 1 && app.beam_preset.depth == 3.5);
     select_one(col);
     expect_inspector(L"Column Specification", custom_column);
     command(SPEC);
