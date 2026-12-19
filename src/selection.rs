@@ -265,6 +265,186 @@ pub unsafe extern "C" fn item_bounds(o: *mut Json) -> Bounds {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SelectionOrigin {
+    Stored,
+    TemporaryRoom,
+    FramingPreview,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SelectedRow<'a> {
+    pub(crate) source: SelectionOrigin,
+    pub(crate) row: PlanRef<'a>,
+    pub(crate) group: &'static CStr,
+    pub(crate) index: i32,
+}
+
+impl<'a> SelectedRow<'a> {
+    /// Resolve the address through a current owner. Never inspect a retired
+    /// selection address, even to read an ID or test which tool produced it.
+    pub(crate) fn resolve(
+        drawing: PlanRef<'a>,
+        temporary: PlanRef<'a>,
+        preview: PlanRef<'a>,
+        selected: *mut Json,
+    ) -> Option<Self> {
+        if selected.is_null() {
+            return None;
+        }
+        if preview.as_ptr() == selected {
+            return Some(Self {
+                source: SelectionOrigin::FramingPreview,
+                row: preview,
+                group: c"framingMembers",
+                index: -1,
+            });
+        }
+        if let Some((group, index, row)) = stored_entity(drawing, selected) {
+            return Some(Self {
+                source: SelectionOrigin::Stored,
+                row,
+                group,
+                index,
+            });
+        }
+        let row = temporary.field(c"roomTags").resolve_child(selected);
+        (!row.is_null()).then_some(Self {
+            source: SelectionOrigin::TemporaryRoom,
+            row,
+            group: c"roomTags",
+            index: -1,
+        })
+    }
+}
+
+/// Keep one slot per identity in selection order, including missing and
+/// repeated rows. Measurements use valid rows even in a stale selection.
+fn resolve_selection<'a>(
+    drawing: PlanRef<'a>,
+    temporary: PlanRef<'a>,
+    preview: PlanRef<'a>,
+    identities: &[*mut Json],
+) -> Vec<Option<SelectedRow<'a>>> {
+    let mut wanted: std::collections::HashMap<_, Option<SelectedRow<'a>>> = identities
+        .iter()
+        .copied()
+        .filter(|id| !id.is_null())
+        .map(|id| (id, None))
+        .collect();
+    let mut remaining = wanted.len();
+    let mut accept = |entry: SelectedRow<'a>| {
+        if let Some(slot) = wanted.get_mut(&entry.row.as_ptr().cast_mut()) {
+            if slot.is_none() {
+                *slot = Some(entry);
+                remaining -= 1;
+            }
+        }
+        remaining == 0
+    };
+    if !accept(SelectedRow {
+        row: preview,
+        source: SelectionOrigin::FramingPreview,
+        group: c"framingMembers",
+        index: -1,
+    }) {
+        visit_stored_rows(drawing, |group, index, row| {
+            accept(SelectedRow {
+                row,
+                group,
+                index,
+                source: SelectionOrigin::Stored,
+            })
+        });
+        for row in temporary.field(c"roomTags").children() {
+            if accept(SelectedRow {
+                row,
+                group: c"roomTags",
+                index: -1,
+                source: SelectionOrigin::TemporaryRoom,
+            }) {
+                break;
+            }
+        }
+    }
+    identities
+        .iter()
+        .map(|id| wanted.get(id).copied().flatten())
+        .collect()
+}
+
+/// # Safety
+/// The editor's temporary room tags and framing preview must stay live
+/// and unchanged while the result is borrowed. Never dispatch messages
+/// or mutate the editor while using these rows.
+pub(crate) unsafe fn selected_items<'a>(
+    drawing: PlanRef<'a>,
+    editor: &'a App,
+) -> Option<Vec<SelectedRow<'a>>> {
+    // Edits require every slot to resolve before changing any object.
+    unsafe { selection_slots(drawing, editor) }
+        .into_iter()
+        .collect()
+}
+
+/// # Safety
+/// Keep the drawing and both temporary owners alive until all returned
+/// slots have been consumed, as for selected_items.
+unsafe fn selection_slots<'a>(
+    drawing: PlanRef<'a>,
+    editor: &'a App,
+) -> Vec<Option<SelectedRow<'a>>> {
+    let (temporary, preview) = unsafe {
+        (
+            PlanRef::from_raw(editor.room_refs.get()),
+            PlanRef::from_raw(editor.preview_member.get()),
+        )
+    };
+    let len = editor.selection_len();
+    let ids = (0..len).map(|i| editor.selection_at(i as i32));
+    if len < 8 {
+        ids.map(|id| SelectedRow::resolve(drawing, temporary, preview, id))
+            .collect()
+    } else {
+        resolve_selection(drawing, temporary, preview, &ids.collect::<Vec<_>>())
+    }
+}
+
+#[test]
+fn each_selected_row_keeps_its_owner_slot_and_order() {
+    let plan=json::Owned::from_bytes(br#"{"foundation":{"built":true},"walls":[{},{}],"levels":[{}],"terrain":{"points":[{},{}],"lines":[{}]},"livingAreaLabels":[{}],"sunShadows":[{}]}"#).unwrap();
+    let drawing = plan.view();
+    let temp = json::Owned::from_bytes(br#"{"roomTags":[{},{}]}"#).unwrap();
+    let preview = json::Owned::empty_object();
+    let mut ids = Vec::new();
+    visit_stored_rows(drawing, |_, _, row| {
+        ids.push(row.as_ptr().cast_mut());
+        false
+    });
+    assert_eq!(ids.len(), 10);
+    ids.reverse();
+    ids.push(temp.view().field(c"roomTags").at(1).as_ptr().cast_mut());
+    ids.push(preview.view().as_ptr().cast_mut());
+    ids.push(ids[1]);
+    let rows = resolve_selection(drawing, temp.view(), preview.view(), &ids);
+    assert_eq!(ids.len(), rows.len());
+    for (&identity, item) in ids.iter().zip(&rows) {
+        let item = item.unwrap();
+        let single = SelectedRow::resolve(drawing, temp.view(), preview.view(), identity).unwrap();
+        assert_eq!(item.row.as_ptr(), identity);
+        assert_eq!(item.group, single.group);
+        assert_eq!(item.index, single.index);
+        assert!(item.source == single.source);
+    }
+    ids.push(std::ptr::dangling_mut());
+    let stale = resolve_selection(drawing, temp.view(), preview.view(), &ids);
+    assert!(stale.last().unwrap().is_none());
+    assert_eq!(stale.iter().flatten().count(), rows.len());
+    assert!(stale.into_iter().collect::<Option<Vec<_>>>().is_none());
+    ids[0] = null_mut();
+    assert!(resolve_selection(drawing, temp.view(), preview.view(), &ids[..10])[0].is_none());
+}
+
 /// Temporary room labels and framing previews live alongside the drawing.
 /// Recover the row through one of those owners before inspecting any fields.
 pub(crate) fn live_selection<'a>(
@@ -273,13 +453,8 @@ pub(crate) fn live_selection<'a>(
     preview: PlanRef<'a>,
     identity: *mut Json,
 ) -> PlanRef<'a> {
-    if identity == preview.as_ptr().cast_mut() {
-        return preview;
-    }
-    stored_entity(drawing, identity).map_or_else(
-        || references.field(c"roomTags").resolve_child(identity),
-        |(_, _, row)| row,
-    )
+    SelectedRow::resolve(drawing, references, preview, identity)
+        .map_or_else(PlanRef::empty, |item| item.row)
 }
 
 /// # Safety
@@ -291,17 +466,16 @@ unsafe fn measure_selection(mut visit: impl FnMut(PlanRef<'_>, Bounds)) -> Bound
     if count == 0 {
         return bounds;
     }
-    let (drawing, library, references, preview) = unsafe {
+    let (drawing, library) = unsafe {
         (
             PlanRef::from_raw(plan()),
             PlanRef::from_raw(scene_library().data),
-            PlanRef::from_raw(app().room_refs.get()),
-            PlanRef::from_raw(app().preview_member.get()),
         )
     };
-    for i in 0..count {
-        let id = selected_at(i);
-        let row = live_selection(drawing, references, preview, id);
+    let editor = app();
+    // SAFETY: measurement and its consumer only read this editor.
+    for slot in unsafe { selection_slots(drawing, &editor) } {
+        let row = slot.map_or_else(PlanRef::empty, |item| item.row);
         let current = unsafe { active_extent(library, drawing, row) };
         if current.valid {
             grow(&mut bounds, current.lo);
@@ -2265,17 +2439,12 @@ pub unsafe extern "C" fn roof_edge(w: *mut Json, offset: f64, outside: *mut V) -
     true
 }
 
-unsafe fn describe<'a>(drawing: PlanRef<'a>, object: PlanRef<'a>) -> Subject<'a> {
-    let raw = object.as_ptr().cast_mut();
-    let group = if raw == app().preview_member.get() {
-        c"framingMembers"
-    } else if let Some((group, _)) = entity_location(drawing, object) {
-        group
-    } else if !raw.is_null() && on_editor_thread() && automatic_room(raw) {
-        c"roomTags"
-    } else {
-        c""
-    };
+/// # Safety
+/// The editor's face graph belongs to this drawing and remains readable
+/// while computing the exterior sides of walls and openings.
+unsafe fn describe<'a>(drawing: PlanRef<'a>, selected: SelectedRow<'a>) -> Subject<'a> {
+    let group = selected.group;
+    let object = selected.row;
     let exterior = match kind_for_object(group, object).to_bytes() {
         b"wall" => current_roof_normal(object, -1.).is_some(),
         b"opening" => {
@@ -2619,8 +2788,15 @@ pub(crate) unsafe fn selection_actions(
     }
     let drawing = PlanRef::from_raw(plan());
     let profiles = RoomProfiles::new(library, library, drawing);
-    let subjects: Vec<_> = (0..count)
-        .map(|i| describe(drawing, PlanRef::from_raw(selected_at(i))))
+    let editor = app();
+    // SAFETY: actions only inspect the live selection. A missing row
+    // invalidates the command set before any action can be enabled.
+    let Some(rows) = (unsafe { selected_items(drawing, &editor) }) else {
+        return Vec::new();
+    };
+    let subjects: Vec<_> = rows
+        .into_iter()
+        .map(|item| unsafe { describe(drawing, item) })
         .collect();
     let view = if app().view.get() == PLAN_VIEW {
         c"plan"

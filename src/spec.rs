@@ -931,63 +931,12 @@ pub unsafe extern "C" fn visit_placement(cmd: i32, fields: *mut Json, changes: *
     unsafe { PropertySource::Placement(cmd).native_visit(fields, changes) }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SourceRow {
-    Stored,
-    TemporaryRoom,
-    FramingPreview,
-}
-
-#[derive(Clone, Copy)]
-struct PropertyItem<'a> {
-    source: SourceRow,
-    row: PlanRef<'a>,
-    group: &'static CStr,
-    index: i32,
-}
-
-impl<'a> PropertyItem<'a> {
-    /// Resolve the address through a current owner. Never inspect a retired
-    /// selection address, even to read an ID or test which tool produced it.
-    fn resolve(
-        drawing: PlanRef<'a>,
-        temporary: PlanRef<'a>,
-        preview: PlanRef<'a>,
-        selected: *mut Json,
-    ) -> Option<Self> {
-        if selected.is_null() {
-            return None;
-        }
-        if preview.as_ptr() == selected {
-            return Some(Self {
-                source: SourceRow::FramingPreview,
-                row: preview,
-                group: c"framingMembers",
-                index: -1,
-            });
-        }
-        if let Some((group, index, row)) = stored_entity(drawing, selected) {
-            return Some(Self {
-                source: SourceRow::Stored,
-                row,
-                group,
-                index,
-            });
-        }
-        let row = temporary.field(c"roomTags").resolve_child(selected);
-        (!row.is_null()).then_some(Self {
-            source: SourceRow::TemporaryRoom,
-            row,
-            group: c"roomTags",
-            index: -1,
-        })
-    }
-
+impl<'a> SelectedRow<'a> {
     fn layer(self, library: PlanRef<'a>, drawing: PlanRef<'a>) -> Option<&'a CStr> {
         if self.row.id().is_empty() || type_for_group(self.group).is_empty() {
             return None;
         }
-        if self.source == SourceRow::FramingPreview {
+        if self.source == SelectionOrigin::FramingPreview {
             return Some(c"framing");
         }
         let fallback = group_layer_name(library, drawing, self.group, self.row);
@@ -999,7 +948,7 @@ fn layer_field(
     mut fields: PlanEdit<'_>,
     library: PlanRef<'_>,
     drawing: PlanRef<'_>,
-    selection: &[PropertyItem<'_>],
+    selection: &[SelectedRow<'_>],
 ) {
     let Some((first, others)) = selection.split_first() else {
         return;
@@ -1026,25 +975,6 @@ fn layer_field(
     clear.set_text(c"label", c"Use default layer");
     clear.set_text(c"id", c"");
     append_layer_choices(items, library, drawing, false);
-}
-
-/// # Safety
-/// The drawing, temporary room references and preview must be the editor's
-/// live, independent roots and stay readable throughout this borrow.
-unsafe fn selected_items<'a>(
-    drawing: PlanRef<'a>,
-    editor: &'a App,
-) -> Option<Vec<PropertyItem<'a>>> {
-    // SAFETY: the caller keeps these roots live until selection reads end.
-    let (temporary, preview) = unsafe {
-        (
-            PlanRef::from_raw(editor.room_refs.get()),
-            PlanRef::from_raw(editor.preview_member.get()),
-        )
-    };
-    (0..editor.selection_len())
-        .map(|i| PropertyItem::resolve(drawing, temporary, preview, editor.selection_at(i as i32)))
-        .collect()
 }
 
 fn legal(field: PlanRef<'_>, change: PlanRef<'_>) -> bool {
@@ -1087,10 +1017,12 @@ struct TrialTarget {
 }
 
 impl TrialTarget {
-    fn capture(item: PropertyItem<'_>) -> Option<Self> {
+    fn capture(item: SelectedRow<'_>) -> Option<Self> {
         let detached = match item.source {
-            SourceRow::Stored => None,
-            SourceRow::TemporaryRoom | SourceRow::FramingPreview => Some(item.row.duplicate()?),
+            SelectionOrigin::Stored => None,
+            SelectionOrigin::TemporaryRoom | SelectionOrigin::FramingPreview => {
+                Some(item.row.duplicate()?)
+            }
         };
         let curve = if item.group == c"walls" {
             item.row.field(c"curve").id()
@@ -1341,7 +1273,7 @@ impl PropertyPreview {
         }
     }
 
-    fn apply_details(self, mut model: PlanEdit<'_>, item: PropertyItem<'_>, library: PlanRef<'_>) {
+    fn apply_details(self, mut model: PlanEdit<'_>, item: SelectedRow<'_>, library: PlanRef<'_>) {
         let group = item.group;
         let Some(index) = model.view().field(group).id_index(item.row.id()) else {
             return;
@@ -1907,12 +1839,12 @@ fn layer_field_only_reads_items_from_known_selection_owners() {
     let temp = json::Owned::from_bytes(br#"{"roomTags":[{"id":"temporary"}]}"#).unwrap();
     let preview = json::Owned::from_bytes(br#"{"id":"beam"}"#).unwrap();
     let lookup =
-        |identity| PropertyItem::resolve(drawing.view(), temp.view(), preview.view(), identity);
+        |identity| SelectedRow::resolve(drawing.view(), temp.view(), preview.view(), identity);
     assert!(lookup(std::ptr::dangling_mut()).is_none());
     assert!(lookup(null_mut()).is_none());
     let room = lookup(temp.view().field(c"roomTags").at(0).as_ptr().cast_mut()).unwrap();
     assert_eq!(room.group, c"roomTags");
-    assert!(room.source == SourceRow::TemporaryRoom);
+    assert!(room.source == SelectionOrigin::TemporaryRoom);
     let timber = lookup(preview.view().as_ptr().cast_mut()).unwrap();
     assert_eq!(
         timber.layer(PlanRef::empty(), drawing.view()),
@@ -1937,7 +1869,7 @@ fn trial_targets_follow_moved_rows_without_using_a_removed_slot() {
     .unwrap();
     let mut model = drawing.view().duplicate().unwrap();
     let capture = |row: PlanRef<'_>| {
-        let item = PropertyItem::resolve(
+        let item = SelectedRow::resolve(
             drawing.view(),
             PlanRef::empty(),
             PlanRef::empty(),
@@ -1966,7 +1898,7 @@ fn preview_extras_only_change_the_selected_collection_and_keep_other_fields() {
     .unwrap();
     for group in [c"roofPlanes", c"fences", c"moldingPolylines", c"objects"] {
         let item = source.view().field(group).at(0);
-        let selected = PropertyItem::resolve(
+        let selected = SelectedRow::resolve(
             source.view(),
             PlanRef::empty(),
             PlanRef::empty(),

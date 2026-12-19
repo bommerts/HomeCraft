@@ -4958,22 +4958,11 @@ impl HeldSelection {
     /// The editor thread owns the active drawing and preview roots. The
     /// selection itself may be stale, so find each row via its owner.
     unsafe fn read() -> Option<Self> {
-        let (drawing, references, preview) = unsafe {
-            (
-                PlanRef::from_raw(plan()),
-                PlanRef::from_raw(app().room_refs.get()),
-                PlanRef::from_raw(app().preview_member.get()),
-            )
-        };
-        let mut rows = Vec::with_capacity(app().selection_len());
-        for i in 0..selection_count() {
-            let id = selected_at(i);
-            let row = live_selection(drawing, references, preview, id);
-            if row.is_null() {
-                return None;
-            }
-            rows.push((id, row.stamp(0)));
-        }
+        let editor = app();
+        let rows = unsafe { selected_items(PlanRef::from_raw(plan()), &editor) }?
+            .into_iter()
+            .map(|item| (item.row.as_ptr().cast_mut(), item.row.stamp(0)))
+            .collect();
         Some(Self {
             drawing: DrawingMark::capture(),
             rows,

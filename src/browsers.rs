@@ -12366,47 +12366,43 @@ pub unsafe extern "C" fn browser_refresh(index: i32, model: bool) {
     let mut changed0: bool =
         (*b).revision != rev || (*b).level != app().level.get() || (*b).view != view;
     if index == P_PROJECT || index == P_CAMERAS {
-        let mut stamp: u32 = 0u32;
-        {
-            let mut s: *mut u16 = app().path.as_ptr().cast::<u16>();
-            while (*s) != 0 {
-                stamp = stamp * 31u32 + (*s as u32);
-                s = s.add(1);
-            }
-        }
-        let page: i32 = open_page();
-        let n: i32 = view_count();
-        {
-            let place = &raw mut changed0;
-            *place = ((*place as i32)
-                | (((*b).open_views != n || (*b).open_page != page || (*b).file_stamp != stamp)
-                    as i32))
-                != 0;
-            *place
-        };
+        let stamp = wide_content(&app().path.get())
+            .iter()
+            .fold(0u32, |hash, &unit| {
+                hash.wrapping_mul(31).wrapping_add(u32::from(unit))
+            });
+        let page = open_page();
+        let n = view_count();
+        changed0 |= (*b).open_views != n || (*b).open_page != page || (*b).file_stamp != stamp;
         (*b).open_views = n;
         (*b).open_page = page;
         (*b).file_stamp = stamp;
     }
-    let mut selected_keys: u64 = 0u64;
-    if index == P_LAYERS || index == P_PROPERTIES || (asset_panel(index) as i32) != 0 {
-        {
-            let mut j: i32 = 0;
-            while j < selection_count() {
-                {
-                    let o: *mut Json = selected_at(j);
-                    selected_keys = json_stamp(selected_keys, get(o, c"id".as_ptr().cast_mut()));
-                    if (*id(o)) == 0 {
-                        selected_keys ^= (o as usize) as u64;
-                    }
-                }
-                j += 1;
+    let selection = if matches!(index, P_LAYERS | P_PROPERTIES) || asset_panel(index) {
+        // SAFETY: no panel or control calls until both the ID and stamp
+        // have been copied from their current owners.
+        let editor = app();
+        let rows = unsafe { selected_items(PlanRef::from_raw(plan()), &editor) };
+        let active = rows
+            .as_ref()
+            .and_then(|rows| rows.first())
+            .map_or(c"", |item| item.row.id());
+        let mut stamp = 0;
+        for item in rows.as_deref().unwrap_or_default() {
+            stamp = item.row.field(c"id").stamp(stamp);
+            if item.row.id().is_empty() {
+                stamp ^= item.row.as_ptr() as usize as u64;
             }
         }
-    }
-    let selection: bool = !(strcmp(&raw mut (*b).active_item as *mut i8, id(app().sel.get())) == 0)
-        || selected_keys != (*b).selection_stamp;
-    (*b).selection_stamp = selected_keys;
+        let changed = rows.is_none()
+            || fixed_cstr(&(*b).active_item) != active
+            || stamp != (*b).selection_stamp;
+        (*b).active_item = fixed_text(active);
+        (*b).selection_stamp = stamp;
+        changed
+    } else {
+        false
+    };
     let mut tools: bool = app().tool.get() != (*b).tool || app().variant.get() != (*b).variant;
     if index == P_PROPERTIES {
         let stamp = PropertyTool::capture().stamp;
@@ -12418,12 +12414,6 @@ pub unsafe extern "C" fn browser_refresh(index: i32, model: bool) {
     (*b).view = view;
     (*b).tool = app().tool.get();
     (*b).variant = app().variant.get();
-    snprintf(
-        &raw mut (*b).active_item as *mut i8,
-        size_of::<[i8; 512]>(),
-        c"%s".as_ptr().cast_mut(),
-        id(app().sel.get()),
-    );
     if !(*b).child_list.is_null()
         && (*(&raw mut (*b).query as *mut u16)) == 0
         && !model
@@ -12456,8 +12446,7 @@ pub unsafe extern "C" fn browser_refresh(index: i32, model: bool) {
     }
     if !model
         && !changed0
-        && !((selection as i32) != 0
-            && (index == P_PROPERTIES || index == P_LAYERS || (asset_panel(index) as i32) != 0))
+        && !selection
         && !((tools as i32) != 0
             && (index == P_PALETTE || index == P_PROPERTIES || index == P_BROWSER))
     {

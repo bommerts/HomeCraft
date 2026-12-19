@@ -708,56 +708,86 @@ pub(crate) fn entity_location(
     stored_location(plan, item.as_ptr().cast_mut())
 }
 
+/// All locations that can be selected in a drawing. A foundation or
+/// terrain root is its own owner and uses the legacy slot number -1.
+#[derive(Clone, Copy)]
+struct StoredGroup<'a> {
+    name: &'static CStr,
+    rows: PlanRef<'a>,
+    single: bool,
+}
+
+fn stored_groups<'a>(plan: PlanRef<'a>) -> impl Iterator<Item = StoredGroup<'a>> {
+    let single = |name, rows| StoredGroup {
+        name,
+        rows,
+        single: true,
+    };
+    let lists = |root: PlanRef<'a>, names: &'static [&'static CStr]| {
+        names.iter().map(move |&name| StoredGroup {
+            name,
+            rows: root.field(name),
+            single: false,
+        })
+    };
+    let foundation = plan.field(c"foundation");
+    let terrain = plan.field(c"terrain");
+    foundation
+        .flag(c"built")
+        .then_some(single(c"foundation", foundation))
+        .into_iter()
+        .chain(lists(plan, &COLLECTIONS))
+        .chain(std::iter::once(single(c"terrain", terrain)))
+        .chain(lists(plan, &[c"livingAreaLabels", c"sunShadows"]))
+        .chain(lists(
+            terrain,
+            &[c"points", c"lines", c"modifiers", c"breaks"],
+        ))
+}
+
 /// Look up a possibly retired identity without dereferencing it.
 pub(crate) fn stored_location(
     plan: PlanRef<'_>,
     candidate: *mut Json,
 ) -> Option<(&'static CStr, i32)> {
-    if candidate.is_null() {
-        return None;
-    }
-    if candidate == plan.field(c"foundation").as_ptr().cast_mut()
-        && plan.field(c"foundation").flag(c"built")
-    {
-        return Some((c"foundation", -1));
-    }
-    let find = |owner: PlanRef<'_>, groups: &[&'static CStr]| {
-        groups.iter().find_map(|&group| {
-            owner
-                .field(group)
-                .child_index(candidate)
-                .map(|i| (group, i))
-        })
-    };
-    if let Some(found) = find(plan, &COLLECTIONS) {
-        return Some(found);
-    }
-    let terrain = plan.field(c"terrain");
-    if terrain.as_ptr().cast_mut() == candidate {
-        return Some((c"terrain", -1));
-    }
-    find(plan, &[c"livingAreaLabels", c"sunShadows"])
-        .or_else(|| find(terrain, &[c"points", c"lines", c"modifiers", c"breaks"]))
+    stored_entity(plan, candidate).map(|(group, index, _)| (group, index))
 }
 
-/// Recover a view through live storage. The candidate itself may have
-/// been removed, or may identify one of the terrain's nested rows.
 pub(crate) fn stored_entity(
     plan: PlanRef<'_>,
     candidate: *mut Json,
 ) -> Option<(&'static CStr, i32, PlanRef<'_>)> {
-    let (group, index) = stored_location(plan, candidate)?;
-    let row = if index < 0 {
-        plan.field(group)
-    } else if matches!(
-        group.to_bytes(),
-        b"points" | b"lines" | b"modifiers" | b"breaks"
-    ) {
-        plan.field(c"terrain").field(group).at(index)
-    } else {
-        plan.field(group).at(index)
-    };
-    (row.as_ptr().cast_mut() == candidate).then_some((group, index, row))
+    if candidate.is_null() {
+        return None;
+    }
+    stored_groups(plan).find_map(|g| {
+        if g.single {
+            return (g.rows.as_ptr() == candidate).then_some((g.name, -1, g.rows));
+        }
+        let index = g.rows.child_index(candidate)?;
+        Some((g.name, index, g.rows.at(index)))
+    })
+}
+
+/// Stop as soon as all the requested addresses have been matched.
+/// A large selection should traverse each collection at most once.
+pub(crate) fn visit_stored_rows<'a>(
+    plan: PlanRef<'a>,
+    mut done: impl FnMut(&'static CStr, i32, PlanRef<'a>) -> bool,
+) {
+    for group in stored_groups(plan) {
+        if group.single {
+            if !group.rows.is_null() && done(group.name, -1, group.rows) {
+                break;
+            }
+        } else {
+            for (index, row) in (0..).zip(group.rows.children()) {
+                if done(group.name, index, row) {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 /// # Safety
