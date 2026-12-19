@@ -10849,6 +10849,8 @@ static void test_shared_history(void) {
         CHECK(commit_action(&d, "Change counter"));
     }
     CHECK(d.current == base + 70 && d.last == d.current);
+    CHECK(d.history[base].data.n && d.history[base].data.fields[0] ==
+                                        d.history[d.current].data.fields[0]);
     CHECK(d.bytes >= (size_t)size && d.bytes < 2u * 1024u * 1024u);
     size_t bytes = d.bytes;
     CHECK(commit(&d) && d.bytes == bytes);
@@ -10883,6 +10885,21 @@ static void test_shared_history(void) {
     char *s = encode(d.plan);
     CHECK(s && SAME(s, d.history[d.current].json));
     free(s);
+
+    // Commit invalidates the schedule cache before normalizing the drawing.
+    // A command caption borrowed at entry must survive that invalidation.
+    drop(d.schedule_cache);
+    d.schedule_cache = node(OBJECT);
+    setstr(d.schedule_cache, "caption", "Edit from schedule");
+    setnum(d.plan, "counter", 144);
+    CHECK(commit_action(&d, text(d.schedule_cache, "caption")));
+    CHECK(SAME(d.history[d.current].label, "Edit from schedule"));
+    int cursor = d.current;
+    d.current = INT_MAX;
+    CHECK(!travel(&d, 0) && !travel(&d, -INT_MAX));
+    CHECK(!saved_walls(&d) && !drawing_revision(&d));
+    d.current = cursor;
+    CHECK(travel(&d, -1) && travel(&d, 1) && num(d.plan, "counter") == 144);
     release_doc(&d);
     CHECK(!d.bytes && !d.plan && !d.display.n);
 }

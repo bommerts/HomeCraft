@@ -1,7 +1,6 @@
 use crate::*;
 use std::{
     ffi::{CStr, CString},
-    mem::MaybeUninit,
     sync::atomic::{AtomicU32, Ordering},
 };
 
@@ -1272,53 +1271,16 @@ const EMPTY_STEP: Snapshot = Snapshot {
     data: NO_FIELDS,
 };
 
-/// Encoded text in a CRT block, freed unless it is handed to the document.
-struct PlanText {
-    text: *mut i8,
-    len: usize,
-}
-
-impl PlanText {
-    fn as_bytes(&self) -> &[u8] {
-        if self.text.is_null() {
-            return &[];
-        }
-        // SAFETY: both constructors store a block holding `len` written bytes,
-        // and only this value can free it.
-        unsafe { std::slice::from_raw_parts(self.text.cast(), self.len) }
-    }
-
-    /// Hand the block to the caller, who must free it through the CRT.
-    fn into_raw(mut self) -> *mut i8 {
-        std::mem::replace(&mut self.text, null_mut())
-    }
-}
-
-impl Drop for PlanText {
-    fn drop(&mut self) {
-        // SAFETY: this value owns the CRT block. `into_raw` leaves null.
-        unsafe { free(self.text.cast()) };
-    }
-}
-
 /// A plan encoded once, along with where each top-level field starts.
 struct EncodedPlan {
-    text: PlanText,
+    text: json::Encoded,
     starts: Vec<usize>,
 }
 
 impl EncodedPlan {
-    /// # Safety
-    /// `p` must be a valid plan tree.
-    unsafe fn new(p: *mut Json) -> Option<Self> {
-        let mut starts = vec![0; count(p).max(0) as usize + 1];
-        let text = encode_fields(p, starts.as_mut_ptr());
-        // The last offset is the length of the whole plan.
-        let len = starts.last().copied().unwrap_or(0);
-        (!text.is_null()).then_some(Self {
-            text: PlanText { text, len },
-            starts,
-        })
+    fn new(p: PlanRef<'_>) -> Option<Self> {
+        let (text, starts) = p.encode_members()?;
+        Some(Self { text, starts })
     }
 
     /// The `"key":value` text of each field, without its separator.
@@ -1343,24 +1305,6 @@ fn object_size(fields: impl Iterator<Item = usize>) -> Option<usize> {
         }
     }
     Some(size)
-}
-
-/// Write a NUL-terminated object and return the number of bytes written.
-fn write_object<'a>(out: &mut [MaybeUninit<u8>], fields: impl Iterator<Item = &'a [u8]>) -> usize {
-    let mut pos = 0;
-    let mut put = |bytes: &[u8]| {
-        out[pos..pos + bytes.len()].write_copy_of_slice(bytes);
-        pos += bytes.len();
-    };
-    put(b"{");
-    for (i, field) in fields.enumerate() {
-        if i > 0 {
-            put(b",");
-        }
-        put(field);
-    }
-    put(b"}\0");
-    pos
 }
 
 /// The positions worth checking for an unchanged field. Edits rarely add or
@@ -1405,10 +1349,19 @@ fn sheet_field(key: &[u8]) -> bool {
 
 /// The step that `delta` leads to, if the history holds it.
 fn travel_target(current: i32, last: i32, delta: i32) -> Option<usize> {
+    if !(0..=MAX_UNDOS).contains(&last) || !(0..=last).contains(&current) {
+        return None;
+    }
     let next = current.checked_add(delta)?;
     (0..=last)
         .contains(&next)
         .then(|| usize::try_from(next).ok())?
+}
+
+impl Document {
+    fn current_step(&self) -> Option<&Snapshot> {
+        self.history.get(travel_target(self.current, self.last, 0)?)
+    }
 }
 
 fn step_label(label: &[u8]) -> [i8; 128] {
@@ -1513,8 +1466,11 @@ impl<'a> FieldCapture<'a> {
 }
 
 unsafe fn drawing_fields(d: *mut Document, display: bool) -> u64 {
-    let doc = &*d;
-    let model = field_list(&doc.history[doc.current as usize].data);
+    let Some(doc) = d.as_ref() else { return 0 };
+    let Some(step) = doc.current_step() else {
+        return 0;
+    };
+    let model = field_list(&step.data);
     let view = if display {
         field_list(&doc.display)
     } else {
@@ -1538,17 +1494,18 @@ pub unsafe extern "C" fn layer_style_revision(d: *mut Document) -> u64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn saved_walls(d: *mut Document) -> *mut Json {
-    let doc = &*d;
-    field_list(&doc.history[doc.current as usize].data)
+    let Some(step) = d.as_ref().and_then(Document::current_step) else {
+        return null_mut();
+    };
+    field_list(&step.data)
         .iter()
         .find_map(|&f| {
             field_text(f)
                 .strip_prefix(b"\"walls\":")
                 .filter(|value| !value.is_empty())
         })
-        .map_or(null_mut(), |value| {
-            parse(value.as_ptr().cast_mut().cast(), value.len())
-        })
+        .and_then(json::Owned::from_bytes)
+        .map_or(null_mut(), json::Owned::into_raw)
 }
 
 /// Release one reference to each field and leave the list empty.
@@ -1618,24 +1575,27 @@ unsafe fn capture_fields(doc: &mut Document, plan: EncodedPlan) -> (Snapshot, Hi
 unsafe fn assemble_fields(
     model: &[*mut HistoryField],
     display: &[*mut HistoryField],
-) -> Option<PlanText> {
+) -> Option<json::Encoded> {
     let fields = || model.iter().chain(display).map(|&f| field_text(f));
     let len = object_size(fields().map(<[u8]>::len))?;
-    let text = resize(null_mut(), len + 1).cast::<i8>();
-    let out = std::slice::from_raw_parts_mut(text.cast::<MaybeUninit<u8>>(), len + 1);
-    let written = write_object(out, fields());
-    debug_assert_eq!(written, len + 1);
-    Some(PlanText { text, len })
+    json::Encoded::join_fields(len, fields())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn release_doc(d: *mut Document) {
+    if d.is_null() {
+        return;
+    }
     terrain_forget(d);
     drop((*d).schedule_cache);
     drop((*d).plan);
     let doc = &mut *d;
-    for i in 0..=doc.last {
-        free_step(&mut doc.bytes, &mut doc.history[i as usize]);
+    // Every unused slot is empty. Release owned slots even if native
+    // navigation left the cursor or the last index out of range.
+    for step in &mut doc.history {
+        if !step.json.is_null() || !step.data.fields.is_null() {
+            free_step(&mut doc.bytes, step);
+        }
     }
     free_fields(&mut doc.bytes, &mut doc.display);
     // Zero is the empty document. Clear it in place: it is too big to move.
@@ -1729,29 +1689,44 @@ fn roof_stamp(p: PlanRef<'_>) -> u64 {
 /// # Safety
 /// The caller must already have dropped or handed over the previous plan. The
 /// terrain code reads the document through `d`, so hold no reference to it.
-unsafe fn install_plan(d: *mut Document, p: *mut Json) {
-    (*d).plan = p;
-    terrain_reset(d);
-    (*d).room_stamp = room_stamp(PlanRef::from_raw(p));
-    (*d).roof_stamp = roof_stamp(PlanRef::from_raw(p));
-    (*d).shadow_stamp = shadow_stamp(PlanRef::from_raw(p));
+unsafe fn install_plan(d: *mut Document, drawing: json::Owned) {
+    let p = drawing.into_raw();
+    // SAFETY: the old root has been released and the document is exclusively
+    // writable. Terrain sees the new owner before reading the drawing.
+    unsafe {
+        (*d).plan = p;
+        terrain_reset(d);
+        let plan = PlanRef::from_raw(p);
+        (*d).room_stamp = room_stamp(plan);
+        (*d).roof_stamp = roof_stamp(plan);
+        (*d).shadow_stamp = shadow_stamp(plan);
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn load_doc(d: *mut Document, p: *mut Json) -> bool {
+    // SAFETY: the native call consumes a detached drawing on either outcome.
+    let Some(drawing) = (unsafe { json::Owned::take_root(p) }) else {
+        return false;
+    };
+    unsafe { load_drawing(d, drawing) }
+}
+
+/// # Safety
+/// The editor services used by migration must be live. The destination
+/// must be null or a uniquely writable, initialized document.
+pub(crate) unsafe fn load_drawing(d: *mut Document, mut drawing: json::Owned) -> bool {
     static NEXT_INSTANCE: AtomicU32 = AtomicU32::new(1);
-    if !migrate(p) {
-        drop(p);
+    if d.is_null() || !migrate(drawing.as_mut_ptr()) {
         return false;
     }
-    center_room_tags(p);
-    let Some(plan) = EncodedPlan::new(p) else {
-        drop(p);
+    center_room_tags(drawing.as_mut_ptr());
+    let Some(plan) = EncodedPlan::new(drawing.view()) else {
         return false;
     };
     release_doc(d);
     (*d).instance = NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed);
-    install_plan(d, p);
+    install_plan(d, drawing);
     let doc = &mut *d;
     let (mut initial, display) = capture_fields(doc, plan);
     initial.label = fixed_text(b"Initial plan");
@@ -1777,8 +1752,8 @@ impl PreviewDocument {
             storage.as_mut_ptr().write_bytes(0, 1);
             Self(storage.assume_init())
         };
-        // SAFETY: load_doc consumes the drawing on success and on failure.
-        unsafe { load_doc(doc.0.as_mut(), drawing.into_raw()) }.then_some(doc)
+        // SAFETY: migration is available and the destination is private.
+        unsafe { load_drawing(doc.0.as_mut(), drawing) }.then_some(doc)
     }
 
     pub(crate) fn drawing(&self) -> PlanRef<'_> {
@@ -1796,50 +1771,75 @@ impl Drop for PreviewDocument {
 
 #[no_mangle]
 pub unsafe extern "C" fn travel(d: *mut Document, delta: i32) -> bool {
-    let doc = &mut *d;
+    // SAFETY: the editor lends exclusive access to its document for travel.
+    let Some(doc) = (unsafe { d.as_mut() }) else {
+        return false;
+    };
     let Some(next) = travel_target(doc.current, doc.last, delta) else {
         return false;
     };
     // Parse before changing anything, so a failure leaves the document intact.
-    let p = if delta == 0 {
-        let saved = c_bytes(doc.history[next].json);
-        parse(saved.as_ptr().cast_mut().cast(), saved.len())
-    } else {
-        let Some(plan) = assemble_fields(
-            field_list(&doc.history[next].data),
-            field_list(&doc.display),
-        ) else {
+    let drawing = if delta == 0 {
+        let text = doc.history[next].json;
+        if text.is_null() {
+            return false;
+        }
+        // SAFETY: only the current step owns a complete terminated text.
+        let saved = unsafe { CStr::from_ptr(text) };
+        let Some(drawing) = json::Owned::from_bytes(saved.to_bytes()) else {
             return false;
         };
-        let p = parse(plan.text, plan.len);
-        if !p.is_null() {
-            // Only the current step keeps its whole text.
-            let before = &mut doc.history[doc.current as usize].json;
-            free(std::mem::replace(before, null_mut()).cast());
-            doc.history[next].json = plan.into_raw();
-        }
-        p
+        drawing
+    } else {
+        // SAFETY: both lists belong to this document until parsing finishes.
+        let Some(plan) = (unsafe {
+            assemble_fields(
+                field_list(&doc.history[next].data),
+                field_list(&doc.display),
+            )
+        }) else {
+            return false;
+        };
+        let Some(drawing) = json::Owned::from_bytes(plan.as_bytes()) else {
+            return false;
+        };
+        // Only the current step keeps its whole text.
+        let before = &mut doc.history[doc.current as usize].json;
+        // SAFETY: take the previous step's sole CRT allocation.
+        unsafe { free(std::mem::replace(before, null_mut()).cast()) };
+        doc.history[next].json = plan.into_raw();
+        drawing
     };
-    if p.is_null() {
-        return false;
+    // SAFETY: detach both owned trees first. No borrowed fields or
+    // references to the document survive the change of root.
+    unsafe {
+        drop(std::mem::replace(&mut doc.schedule_cache, null_mut()));
+        drop(std::mem::replace(&mut doc.plan, null_mut()));
+        install_plan(d, drawing);
+        (*d).current = next as i32;
     }
-    drop(std::mem::replace(&mut doc.schedule_cache, null_mut()));
-    drop(std::mem::replace(&mut doc.plan, null_mut()));
-    install_plan(d, p);
-    (*d).current = next as i32;
     true
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dirty(d: *mut Document) -> bool {
-    let doc = &*d;
-    doc.history[doc.current as usize].revision != doc.saved
+    // SAFETY: a non-null document is readable for this query.
+    let Some(doc) = (unsafe { d.as_ref() }) else {
+        return false;
+    };
+    doc.current_step()
+        .is_some_and(|step| step.revision != doc.saved)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn mark_saved(d: *mut Document) {
-    let doc = &mut *d;
-    doc.saved = doc.history[doc.current as usize].revision;
+    // SAFETY: a non-null document is writable for this call.
+    let Some(doc) = (unsafe { d.as_mut() }) else {
+        return;
+    };
+    if let Some(step) = doc.current_step() {
+        doc.saved = step.revision;
+    }
 }
 
 unsafe fn discard_oldest(doc: &mut Document) {
@@ -1869,19 +1869,22 @@ unsafe fn trim_history(doc: &mut Document) {
 
 #[no_mangle]
 pub unsafe extern "C" fn history_limit(d: *mut Document, steps: i32) {
-    let doc = &mut *d;
+    let Some(doc) = (unsafe { d.as_mut() }) else {
+        return;
+    };
+    if doc.current_step().is_none() {
+        return;
+    }
     doc.max_undos = steps.clamp(0, MAX_UNDOS);
     trim_history(doc);
 }
 
-unsafe fn save_step(d: *mut Document, label: *mut i8) -> bool {
-    // Read the label first, in case it points into the history.
-    let label = step_label(c_bytes(label));
-    let doc = &mut *d;
-    if doc.current < 0 || doc.last < doc.current || doc.last > MAX_UNDOS {
+unsafe fn save_step(d: *mut Document, label: [i8; 128]) -> bool {
+    let Some(doc) = d.as_mut() else { return false };
+    if doc.current_step().is_none() {
         return false;
     }
-    let Some(plan) = EncodedPlan::new(doc.plan) else {
+    let Some(plan) = EncodedPlan::new(PlanRef::from_raw(doc.plan)) else {
         travel(d, 0);
         return false;
     };
@@ -1900,7 +1903,7 @@ unsafe fn save_step(d: *mut Document, label: *mut i8) -> bool {
     if view {
         // Every step is saved with the new display settings.
         for saved in &mut doc.history[..=doc.last as usize] {
-            doc.revision += 1;
+            doc.revision = doc.revision.wrapping_add(1);
             saved.revision = doc.revision;
         }
     }
@@ -1913,7 +1916,7 @@ unsafe fn save_step(d: *mut Document, label: *mut i8) -> bool {
         if doc.current == MAX_UNDOS {
             discard_oldest(doc);
         }
-        doc.revision += 1;
+        doc.revision = doc.revision.wrapping_add(1);
         step.revision = doc.revision;
         step.label = label;
         step.time_label = current_time_label();
@@ -1930,6 +1933,12 @@ unsafe fn save_step(d: *mut Document, label: *mut i8) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn commit_action(d: *mut Document, label: *mut i8) -> bool {
+    // The caller may borrow the label from a row removed during
+    // normalization or from a step that saving is about to release.
+    let label = step_label(c_bytes(label));
+    if d.as_ref().and_then(Document::current_step).is_none() {
+        return false;
+    }
     (*d).edit_error = null_mut::<u16>();
     drop((*d).schedule_cache);
     (*d).schedule_cache = null_mut::<Json>();
@@ -4710,7 +4719,7 @@ mod tests {
             doc.0.max_undos = 50;
             doc.set(plan);
             unsafe {
-                let plan = EncodedPlan::new(doc.0.plan).unwrap();
+                let plan = EncodedPlan::new(PlanRef::from_raw(doc.0.plan)).unwrap();
                 let (step, display) = capture_fields(&mut doc.0, plan);
                 doc.0.history[0] = step;
                 doc.0.display = display;
@@ -4728,7 +4737,7 @@ mod tests {
 
         fn save(&mut self, plan: &str) {
             self.set(plan);
-            unsafe { assert!(save_step(&raw mut *self.0, c"Edit".as_ptr().cast_mut())) };
+            unsafe { assert!(save_step(&raw mut *self.0, step_label(b"Edit"))) };
             self.check();
         }
 
@@ -4739,7 +4748,7 @@ mod tests {
         }
 
         fn plan(&self) -> String {
-            let plan = unsafe { EncodedPlan::new(self.0.plan) }.unwrap();
+            let plan = unsafe { EncodedPlan::new(PlanRef::from_raw(self.0.plan)) }.unwrap();
             String::from_utf8(plan.text.as_bytes().to_vec()).unwrap()
         }
 
@@ -4783,6 +4792,36 @@ mod tests {
 
     fn label(text: &[i8]) -> &[u8] {
         unsafe { c_bytes(text.as_ptr()) }
+    }
+
+    #[test]
+    fn corrupt_navigation_cannot_index_or_trim_history() {
+        let mut doc = TestDoc::new(r#"{"walls":[1]}"#);
+        doc.save(r#"{"walls":[2]}"#);
+        let bytes = doc.0.bytes;
+        for (current, last) in [(i32::MIN, 1), (2, 1), (1, i32::MAX), (0, -1), (101, 101)] {
+            doc.0.current = current;
+            doc.0.last = last;
+            let d = &raw mut *doc.0;
+            // SAFETY: only navigation indices have changed. Ownership
+            // of every snapshot and both allocated lists is intact.
+            unsafe {
+                assert!(!travel(d, 0));
+                assert!(!travel(d, i32::MIN));
+                assert!(!travel(d, i32::MAX));
+                assert!(!save_step(d, step_label(b"invalid")));
+                assert_eq!(drawing_revision(d), 0);
+                assert!(saved_walls(d).is_null());
+                history_limit(d, 0);
+                mark_saved(d);
+                assert!(!dirty(d));
+            }
+            assert_eq!(
+                (doc.0.current, doc.0.last, doc.0.bytes, doc.0.max_undos),
+                (current, last, bytes, 50)
+            );
+        }
+        // Drop must still release every snapshot with an invalid cursor.
     }
 
     #[test]

@@ -16,7 +16,7 @@ use std::cmp::Ordering;
 use std::ffi::{c_void, CStr};
 use std::io::Write;
 use std::marker::PhantomData;
-use std::mem::{ManuallyDrop, MaybeUninit};
+use std::mem::ManuallyDrop;
 use std::ptr::{self, null_mut, NonNull};
 use std::slice;
 
@@ -2023,7 +2023,7 @@ impl Writer {
     fn emit(
         &mut self,
         node: Option<Node>,
-        mut offsets: Option<&mut [MaybeUninit<usize>]>,
+        mut offsets: Option<&mut Vec<usize>>,
         depth: usize,
     ) -> Option<()> {
         if depth > DEPTH_LIMIT || self.values == VALUE_LIMIT {
@@ -2044,7 +2044,7 @@ impl Writer {
                         self.append(b",")?;
                     }
                     if let Some(offsets) = offsets.as_deref_mut() {
-                        offsets[i].write(self.out.len);
+                        offsets.push(self.out.len);
                     }
                     if object {
                         self.quote(child?.key()?)?;
@@ -2054,7 +2054,7 @@ impl Writer {
                 }
                 self.append(if object { b"}" } else { b"]" })?;
                 if let Some(offsets) = offsets {
-                    offsets[n].write(self.out.len);
+                    offsets.push(self.out.len);
                 }
                 Some(())
             }
@@ -2077,6 +2077,36 @@ impl Writer {
 /// The encoded allocation remains owned through the entire synchronous write.
 pub(crate) struct Encoded(CrtVec<u8>);
 impl Encoded {
+    /// Transfer one terminated copy to a native document or caller.
+    pub(crate) fn into_raw(mut self) -> Text {
+        self.0.push(0);
+        self.0.into_raw().0.cast()
+    }
+
+    /// Assemble already encoded object members without a second plan-sized copy.
+    pub(crate) fn join_fields<'a>(
+        len: usize,
+        fields: impl Iterator<Item = &'a [u8]>,
+    ) -> Option<Self> {
+        if !(2..=BYTE_LIMIT).contains(&len) {
+            return None;
+        }
+        let mut writer = Writer {
+            out: CrtVec::with_capacity(len + 1),
+            limit: len,
+            ..Writer::new()
+        };
+        writer.append(b"{")?;
+        for (i, field) in fields.enumerate() {
+            if i > 0 {
+                writer.append(b",")?;
+            }
+            writer.append(field)?;
+        }
+        writer.append(b"}")?;
+        (writer.out.len == len).then_some(Self(writer.out))
+    }
+
     pub(crate) fn as_bytes(&self) -> &[u8] {
         // SAFETY: successful serialization emits at least one byte.
         // All bytes up to len have been initialized, within BYTE_LIMIT.
@@ -2085,6 +2115,19 @@ impl Encoded {
 }
 
 impl PlanRef<'_> {
+    /// Each offset marks the start of a member. The last marks the end of
+    /// the encoded container, including its closing delimiter.
+    pub(crate) fn encode_members(self) -> Option<(Encoded, Vec<usize>)> {
+        let node = self.0?;
+        if !matches!(node.kind(), OBJECT | ARRAY) {
+            return None;
+        }
+        let mut starts = Vec::new();
+        let mut writer = Writer::new();
+        writer.emit(Some(node), Some(&mut starts), 0)?;
+        Some((Encoded(writer.out), starts))
+    }
+
     pub(crate) fn encode_bounded(self, limit: usize) -> Option<Encoded> {
         let mut writer = Writer {
             limit: limit.min(BYTE_LIMIT),
@@ -2103,17 +2146,20 @@ pub unsafe extern "C" fn encode(j: Tree) -> Text {
 /// When present, `offsets` has room for one more entry than `j` has children.
 #[no_mangle]
 pub unsafe extern "C" fn encode_fields(j: Tree, offsets: *mut usize) -> Text {
-    let node = Node::from_raw(j);
-    let offsets = node.filter(|_| !offsets.is_null()).map(|node| {
-        // The caller normally leaves this space uninitialized.
-        slice::from_raw_parts_mut(offsets.cast(), node.slots().len() + 1)
-    });
-    let mut writer = Writer::new();
-    if writer.emit(node, offsets, 0).is_none() {
-        return null_mut();
+    // SAFETY: the caller lends a readable tree for this call.
+    let plan = unsafe { PlanRef::from_raw(j) };
+    if offsets.is_null() || !matches!(plan.kind(), OBJECT | ARRAY) {
+        return plan
+            .encode_bounded(BYTE_LIMIT)
+            .map_or(null_mut(), Encoded::into_raw);
     }
-    writer.out.push(0);
-    writer.out.into_raw().0.cast()
+    let Some((encoded, starts)) = plan.encode_members() else {
+        return null_mut();
+    };
+    // SAFETY: the caller provides one writable slot per child plus one
+    // for the end. The temporary vector is private to this call.
+    unsafe { ptr::copy_nonoverlapping(starts.as_ptr(), offsets, starts.len()) };
+    encoded.into_raw()
 }
 
 #[no_mangle]
@@ -2278,6 +2324,28 @@ mod tests {
             text(saved.node()).unwrap(),
             br#"{"width":43.5,"def":"door"}"#
         );
+    }
+
+    #[test]
+    fn undo_encoding_owns_member_offsets_and_checks_reassembled_lengths() {
+        let (encoded, starts) = {
+            let tree = read(br#"{"a":[3,4],"b":{"v":"x"}}"#).unwrap();
+            tree.view().encode_members().unwrap()
+        };
+        assert_eq!(starts, [1, 11, encoded.as_bytes().len()]);
+        let fields = [
+            &encoded.as_bytes()[1..10],
+            &encoded.as_bytes()[11..encoded.as_bytes().len() - 1],
+        ];
+        let len = encoded.as_bytes().len();
+        let joined = Encoded::join_fields(len, fields.into_iter()).unwrap();
+        assert_eq!(joined.as_bytes(), encoded.as_bytes());
+        for wrong in [0, 1, len - 1, len + 1, usize::MAX] {
+            assert!(Encoded::join_fields(wrong, fields.into_iter()).is_none());
+        }
+        let empty = read(b"{}").unwrap();
+        assert_eq!(empty.view().encode_members().unwrap().1, [2]);
+        assert!(read(b"5").unwrap().view().encode_members().is_none());
     }
 
     #[test]
