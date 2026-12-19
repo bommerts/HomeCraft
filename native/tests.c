@@ -9925,6 +9925,29 @@ static void test_library_browser(void) {
     select_one(NULL);
     release_doc(&app.doc);
 }
+static LRESULT CALLBACK reset_during_layout(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR key,
+                                            DWORD_PTR data) {
+    if (msg == TCM_GETITEMCOUNT) {
+        RemoveWindowSubclass(h, reset_during_layout, key);
+        *(bool *)data = true;
+        dock_init();
+        // The old control must survive this send but stop accepting edits.
+        CHECK(IsWindow(h) && !panel_visible(P_BROWSER));
+        SendMessageW(GetParent(h), WM_COMMAND, 3, (LPARAM)GetDlgItem(GetParent(h), 3));
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
+
+static HWND dock_test_tabs(HWND parent) {
+    for (HWND child = GetWindow(parent, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+        HWND tabs = GetDlgItem(child, 2);
+        wchar_t name[64];
+        if (tabs && GetClassNameW(tabs, name, COUNT(name)) && !wcscmp(name, L"SysTabControl32"))
+            return tabs;
+    }
+    return NULL;
+}
+
 static void test_dock_controls(void) {
 
     bool side = app.side;
@@ -10071,6 +10094,24 @@ static void test_dock_controls(void) {
     work = dock_arrange(bounds0);
     CHECK(work.left == 225 && work.right == 1095);
     CHECK(!IsWindowVisible(app.main));
+    HWND tabs = dock_test_tabs(app.main);
+    CHECK(tabs);
+    HWND title = GetDlgItem(GetParent(tabs), 1);
+    CHECK(title);
+    SendMessageW(title, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(2, 2));
+    CHECK(GetCapture() == title);
+    SetCapture(app.main);
+    CHECK(GetCapture() == app.main);
+    ReleaseCapture();
+    CHECK(!GetCapture());
+    bool reset = false;
+    CHECK(SetWindowSubclass(tabs, reset_during_layout, 1, (DWORD_PTR)&reset));
+    work = dock_arrange(bounds0);
+    CHECK(reset && !IsWindow(tabs));
+    CHECK(work.left == bounds0.left && work.right == bounds0.right);
+    work = dock_arrange(bounds0);
+    CHECK(work.left == 225 && work.right == 1095);
+    CHECK(panel_visible(P_BROWSER) && panel_visible(P_PALETTE));
     SelectObject(mem, before);
     DeleteObject(bitmap);
     DeleteDC(mem);

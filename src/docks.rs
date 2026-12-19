@@ -1,560 +1,483 @@
 use crate::*;
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    ffi::CStr,
+    rc::Rc,
+};
 #[repr(C)]
 #[derive(Copy, Clone)]
-struct DocksRecord4 {
-    pub id: *mut i8,
+struct PanelInfo {
+    pub id: &'static CStr,
     pub title: *mut u16,
     pub label: *mut u16,
 }
-const PANELS: [DocksRecord4; 12] = [
-    DocksRecord4 {
-        id: c"library-browser".as_ptr().cast_mut(),
+const PANELS: [PanelInfo; 12] = [
+    PanelInfo {
+        id: c"library-browser",
         title: wide_ptr!("Library Browser"),
         label: wide_ptr!("Library"),
     },
-    DocksRecord4 {
-        id: c"materials".as_ptr().cast_mut(),
+    PanelInfo {
+        id: c"materials",
         title: wide_ptr!("Materials"),
         label: wide_ptr!("Materials"),
     },
-    DocksRecord4 {
-        id: c"layers".as_ptr().cast_mut(),
+    PanelInfo {
+        id: c"layers",
         title: wide_ptr!("Active Layer Display Options"),
         label: wide_ptr!("Layers"),
     },
-    DocksRecord4 {
-        id: c"project-browser".as_ptr().cast_mut(),
+    PanelInfo {
+        id: c"project-browser",
         title: wide_ptr!("Project Browser"),
         label: wide_ptr!("Project"),
     },
-    DocksRecord4 {
-        id: c"tool-palette".as_ptr().cast_mut(),
+    PanelInfo {
+        id: c"tool-palette",
         title: wide_ptr!("Child Tool Palette"),
         label: wide_ptr!("Tool Palette"),
     },
-    DocksRecord4 {
-        id: c"properties".as_ptr().cast_mut(),
+    PanelInfo {
+        id: c"properties",
         title: wide_ptr!("Object Properties"),
         label: wide_ptr!("Properties"),
     },
-    DocksRecord4 {
-        id: c"action-history".as_ptr().cast_mut(),
+    PanelInfo {
+        id: c"action-history",
         title: wide_ptr!("Action History"),
         label: wide_ptr!("History"),
     },
-    DocksRecord4 {
-        id: c"walkthrough-preview".as_ptr().cast_mut(),
+    PanelInfo {
+        id: c"walkthrough-preview",
         title: wide_ptr!("Walkthrough Preview"),
         label: wide_ptr!("Walkthrough"),
     },
-    DocksRecord4 {
-        id: c"cameras".as_ptr().cast_mut(),
+    PanelInfo {
+        id: c"cameras",
         title: wide_ptr!("Cameras"),
         label: wide_ptr!("Cameras"),
     },
-    DocksRecord4 {
-        id: c"estimate".as_ptr().cast_mut(),
+    PanelInfo {
+        id: c"estimate",
         title: wide_ptr!("Estimate"),
         label: wide_ptr!("Estimate"),
     },
-    DocksRecord4 {
-        id: c"library".as_ptr().cast_mut(),
+    PanelInfo {
+        id: c"library",
         title: wide_ptr!("Library"),
         label: wide_ptr!("Catalog"),
     },
-    DocksRecord4 {
-        id: c"openings-library".as_ptr().cast_mut(),
+    PanelInfo {
+        id: c"openings-library",
         title: wide_ptr!("Doors & Windows"),
         label: wide_ptr!("Doors && Windows"),
     },
 ];
+
+fn panel_key(index: i32) -> &'static CStr {
+    PANELS.get(index as usize).map_or(c"", |panel| panel.id)
+}
+
 #[no_mangle]
 pub extern "C" fn panel_id(index: i32) -> *mut i8 {
-    return (if index >= 0 && index < PANEL_COUNT {
-        PANELS[index as usize].id
-    } else {
-        c"".as_ptr().cast_mut()
-    });
+    panel_key(index).as_ptr().cast_mut()
 }
 
 #[no_mangle]
 pub extern "C" fn panel_title(index: i32) -> *mut u16 {
-    return (if index >= 0 && index < PANEL_COUNT {
-        PANELS[index as usize].title
+    PANELS
+        .get(index as usize)
+        .map_or(wide_ptr!(""), |p| p.title)
+}
+
+fn panel_number(key: &CStr) -> Option<i32> {
+    PANELS
+        .iter()
+        .position(|panel| panel.id == key)
+        .map(|n| n as i32)
+}
+
+fn side_name(side: i32) -> &'static CStr {
+    if side == 0 {
+        c"left"
     } else {
-        wide_ptr!("")
-    });
+        c"right"
+    }
 }
 
-unsafe fn panel_number(key: *mut i8) -> i32 {
-    {
-        let mut i: i32 = 0;
-        while i < PANEL_COUNT {
-            if strcmp(key, PANELS[i as usize].id) == 0 {
-                return i;
+fn side_at(layout: PlanRef<'_>, side: i32) -> PlanRef<'_> {
+    layout.field(c"docks").field(side_name(side))
+}
+
+fn side_mut<'a>(layout: &'a mut PlanEdit<'_>, side: i32) -> PlanEdit<'a> {
+    layout.field(c"docks").into_field(side_name(side))
+}
+
+fn groups_at(layout: PlanRef<'_>, side: i32) -> PlanRef<'_> {
+    side_at(layout, side).field(c"groups")
+}
+
+fn locate(ids: PlanRef<'_>, key: &CStr) -> Option<i32> {
+    ids.children()
+        .position(|v| v.as_text() == key)
+        .map(|i| i as i32)
+}
+
+fn active_panel(group: PlanRef<'_>) -> Option<i32> {
+    let ids = group.field(c"ids");
+    let selected = group.text(c"active");
+    panel_number(selected)
+        .filter(|_| locate(ids, selected).is_some())
+        .or_else(|| ids.children().find_map(|item| panel_number(item.as_text())))
+}
+
+fn new_group() -> json::Owned {
+    let mut row = json::Owned::empty_object();
+    row.edit().default_array(c"ids");
+    row.edit().set_number(c"size", 1.);
+    row
+}
+
+fn find_panel(layout: PlanRef<'_>, key: &CStr) -> Option<DockPos> {
+    for side in 0..2 {
+        for (group, row) in groups_at(layout, side).children().enumerate() {
+            if let Some(index) = locate(row.field(c"ids"), key) {
+                return Some(DockPos {
+                    side,
+                    group: group as i32,
+                    index,
+                });
             }
-            i += 1;
         }
     }
-    return -1i32;
+    None
 }
 
-fn side_name(side: i32) -> *mut i8 {
-    return if side != 0 {
-        c"right".as_ptr().cast_mut()
-    } else {
-        c"left".as_ptr().cast_mut()
-    };
+fn panel_is_visible(layout: PlanRef<'_>, index: i32) -> bool {
+    let key = panel_key(index);
+    !key.is_empty()
+        && find_panel(layout, key).is_some_and(|pos| {
+            !side_at(layout, pos.side).flag(c"collapsed")
+                && active_panel(groups_at(layout, pos.side).at(pos.group)) == Some(index)
+        })
 }
 
-unsafe fn dock_at(layout: *mut Json, side: i32) -> *mut Json {
-    return get(get(layout, c"docks".as_ptr().cast_mut()), side_name(side));
+fn set_width(mut layout: PlanEdit<'_>, side: i32, width: i32) {
+    side_mut(&mut layout, side).set_number(c"width", width.clamp(170, 640) as f64);
 }
 
-unsafe fn groups_at(layout: *mut Json, side: i32) -> *mut Json {
-    return get(dock_at(layout, side), c"groups".as_ptr().cast_mut());
-}
-
-unsafe fn locate(a: *mut Json, key: *mut i8) -> i32 {
-    {
-        let mut i: i32 = 0;
-        while i < count(a) {
-            if strcmp(str(at(a, i)), key) == 0 {
-                return i;
-            }
-            i += 1;
-        }
-    }
-    return -1i32;
-}
-
-unsafe fn active_panel(group: *mut Json) -> i32 {
-    let ids: *mut Json = get(group, c"ids".as_ptr().cast_mut());
-    let active: i32 = panel_number(text(group, c"active".as_ptr().cast_mut()));
-    if active >= 0 && locate(ids, panel_id(active)) >= 0 {
-        return active;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(ids) {
-            {
-                let p: i32 = panel_number(str(at(ids, i)));
-                if p >= 0 {
-                    return p;
-                }
-            }
-            i += 1;
-        }
-    }
-    return -1i32;
-}
-
-unsafe fn new_group(groups: *mut Json, index: i32) -> *mut Json {
-    let group: *mut Json = push(groups, node(OBJECT));
-    put(group, c"ids".as_ptr().cast_mut(), node(ARRAY));
-    setnum(group, c"size".as_ptr().cast_mut(), 1.0f64);
-    if index >= 0 && index < count(groups) - 1 {
-        memmove(
-            (*groups).child.offset(index as isize).offset(1isize) as *mut c_void,
-            (*groups).child.offset(index as isize) as *mut c_void,
-            (((count(groups) - index - 1) as usize) * size_of::<*mut Json>()),
-        );
-        (*(*groups).child.offset(index as isize)) = group;
-    }
-    return group;
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dock_find(layout: *mut Json, key: *mut i8) -> DockPos {
-    {
-        let mut s: i32 = 0;
-        while s < 2 {
-            {
-                let groups: *mut Json = groups_at(layout, s);
-                {
-                    let mut i: i32 = 0;
-                    while i < count(groups) {
-                        {
-                            let j: i32 =
-                                locate(get(at(groups, i), c"ids".as_ptr().cast_mut()), key);
-                            if j >= 0 {
-                                return DockPos {
-                                    side: s,
-                                    group: i,
-                                    index: j,
-                                };
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            s += 1;
-        }
-    }
-    return DockPos {
-        side: -1i32,
-        group: -1i32,
-        index: -1i32,
-    };
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dock_visible(layout: *mut Json, index: i32) -> bool {
-    let at0: DockPos = dock_find(layout, panel_id(index));
-    return at0.side >= 0
-        && !flag(dock_at(layout, at0.side), c"collapsed".as_ptr().cast_mut())
-        && active_panel(at(groups_at(layout, at0.side), at0.group)) == index;
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dock_width(layout: *mut Json, side: i32, width: i32) {
-    setnum(
-        dock_at(layout, side),
-        c"width".as_ptr().cast_mut(),
-        clamp(width as f64, 170.0f64, 640.0f64),
-    );
-}
-
-unsafe fn remember_key(layout: *mut Json, key: *mut i8) {
-    let known: *mut Json = get(layout, c"known".as_ptr().cast_mut());
-    if locate(known, key) < 0 {
-        push(known, string_value(key));
+fn remember_key(layout: &mut PlanEdit<'_>, key: &CStr) {
+    let mut known = layout.field(c"known");
+    if locate(known.view(), key).is_none() {
+        known.append_owned(json::Owned::text(key));
     }
 }
 
-unsafe fn add_panel(
-    layout: *mut Json,
+fn add_panel(
+    layout: &mut PlanEdit<'_>,
     side: i32,
     group: i32,
-    key: *mut i8,
+    key: &CStr,
     target: i32,
     activate: bool,
-) {
-    let groups: *mut Json = groups_at(layout, side);
-    let mut g: *mut Json = at(groups, group);
-    if target == DOCK_END || g.is_null() {
-        g = new_group(groups, -1i32);
-    } else if target != DOCK_TAB {
-        g = new_group(groups, group + ((target == DOCK_BELOW) as i32));
-    }
-    push(get(g, c"ids".as_ptr().cast_mut()), string_value(key));
-    if (activate as i32) != 0 || (*text(g, c"active".as_ptr().cast_mut())) == 0 {
-        setstr(g, c"active".as_ptr().cast_mut(), key);
-    }
-    if activate {
-        setbool(
-            dock_at(layout, side),
-            c"collapsed".as_ptr().cast_mut(),
-            false,
-        );
-    }
-    unset(get(layout, c"last".as_ptr().cast_mut()), key);
-    remember_key(layout, key);
-}
-
-unsafe fn remove_panel(layout: *mut Json, pos: DockPos, closest: bool) {
-    let groups: *mut Json = groups_at(layout, pos.side);
-    let g: *mut Json = at(groups, pos.group);
-    let ids: *mut Json = get(g, c"ids".as_ptr().cast_mut());
-    let active: bool = is(g, c"active".as_ptr().cast_mut(), str(at(ids, pos.index)));
-    remove_at(ids, pos.index);
-    if count(ids) == 0 {
-        remove_at(groups, pos.group);
-    } else if active {
-        setstr(
-            g,
-            c"active".as_ptr().cast_mut(),
-            str(at(
-                ids,
-                if (closest as i32) != 0 {
-                    (fmin(pos.index as f64, (count(ids) - 1) as f64) as i32)
-                } else {
-                    0
-                },
-            )),
-        );
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dock_show(layout: *mut Json, index: i32, show: bool) -> bool {
-    let key: *mut i8 = panel_id(index);
-    if (*key) == 0 || get(layout, c"docks".as_ptr().cast_mut()).is_null() {
+) -> bool {
+    let mut dock = side_mut(layout, side);
+    let mut groups = dock.field(c"groups");
+    let n = groups.view().count();
+    let dest = if target == DOCK_END || !(0..n).contains(&group) {
+        n
+    } else {
+        group + i32::from(target == DOCK_BELOW)
+    };
+    if (dest == n || target != DOCK_TAB) && !groups.insert_owned(dest, new_group()) {
         return false;
     }
-    let pos: DockPos = dock_find(layout, key);
-    if !show {
-        if pos.side < 0 {
-            return false;
-        }
-        remove_panel(layout, pos, true);
-        let last: *mut Json = put(get(layout, c"last".as_ptr().cast_mut()), key, node(OBJECT));
-        setstr(last, c"dock".as_ptr().cast_mut(), side_name(pos.side));
-        setnum(last, c"group".as_ptr().cast_mut(), pos.group as f64);
-    } else if pos.side < 0 {
-        let last: *mut Json = get(get(layout, c"last".as_ptr().cast_mut()), key);
-        let side: i32 = if !last.is_null() {
-            (is(
-                last,
-                c"dock".as_ptr().cast_mut(),
-                c"right".as_ptr().cast_mut(),
-            ) as i32)
-        } else {
-            ((index != P_PALETTE) as i32)
-        };
-        let g: i32 = fmin(
-            num(last, c"group".as_ptr().cast_mut()),
-            (count(groups_at(layout, side)) - 1) as f64,
-        ) as i32;
-        add_panel(layout, side, g, key, DOCK_TAB, true);
-    } else {
-        let g: *mut Json = at(groups_at(layout, pos.side), pos.group);
-        setstr(g, c"active".as_ptr().cast_mut(), key);
-        setbool(
-            dock_at(layout, pos.side),
-            c"collapsed".as_ptr().cast_mut(),
-            false,
-        );
+    let mut row = groups.at(dest);
+    if !row.field(c"ids").append_owned(json::Owned::text(key)) {
+        return false;
     }
-    return true;
+    if activate || row.view().text(c"active").is_empty() {
+        row.set_text(c"active", key);
+    }
+    if activate {
+        dock.set_flag(c"collapsed", false);
+    }
+    layout.field(c"last").unset(key);
+    remember_key(layout, key);
+    true
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dock_move(
-    layout: *mut Json,
+fn remove_panel(layout: &mut PlanEdit<'_>, pos: DockPos, closest: bool) {
+    let mut dock = side_mut(layout, pos.side);
+    let mut groups = dock.field(c"groups");
+    let mut group = groups.at(pos.group);
+    let active = group.view().is(
+        c"active",
+        group.view().field(c"ids").at(pos.index).as_text(),
+    );
+    let mut ids = group.field(c"ids");
+    ids.remove(pos.index);
+    let n = ids.view().count();
+    if n == 0 {
+        groups.remove(pos.group);
+    } else if active {
+        let next = if closest { pos.index.min(n - 1) } else { 0 };
+        let key = ids.view().at(next).as_text().to_owned();
+        group.set_text(c"active", &key);
+    }
+}
+
+fn show_panel(mut layout: PlanEdit<'_>, index: i32, show: bool) -> bool {
+    let key = panel_key(index);
+    if key.is_empty() || layout.view().field(c"docks").kind() != OBJECT {
+        return false;
+    }
+    let pos = find_panel(layout.view(), key);
+    if !show {
+        let Some(pos) = pos else { return false };
+        remove_panel(&mut layout, pos, true);
+        let mut last = layout.field(c"last");
+        last.replace_object(key);
+        let mut saved = last.field(key);
+        saved.set_text(c"dock", side_name(pos.side));
+        saved.set_number(c"group", pos.group as f64);
+    } else if let Some(pos) = pos {
+        let mut dock = side_mut(&mut layout, pos.side);
+        dock.field(c"groups").at(pos.group).set_text(c"active", key);
+        dock.set_flag(c"collapsed", false);
+    } else {
+        let last = layout.view().field(c"last").field(key);
+        let side = i32::from(if last.is_null() {
+            index != P_PALETTE
+        } else {
+            last.is(c"dock", c"right")
+        });
+        let group = (last.num(c"group") as i32).min(groups_at(layout.view(), side).count() - 1);
+        return add_panel(&mut layout, side, group, key, DOCK_TAB, true);
+    }
+    true
+}
+
+fn move_panel(
+    mut layout: PlanEdit<'_>,
     index: i32,
     side: i32,
     mut group: i32,
     target: i32,
 ) -> bool {
-    let key: *mut i8 = panel_id(index);
-    if (*key) == 0
-        || side < 0
-        || side > 1
-        || target < DOCK_TAB
-        || target > DOCK_END
-        || groups_at(layout, side).is_null()
+    let key = panel_key(index);
+    let dest = groups_at(layout.view(), side);
+    if key.is_empty()
+        || !(0..=1).contains(&side)
+        || !(DOCK_TAB..=DOCK_END).contains(&target)
+        || dest.kind() != ARRAY
     {
         return false;
     }
-    let pos: DockPos = dock_find(layout, key);
-    if pos.side >= 0 {
-        let only: bool = count(get(
-            at(groups_at(layout, pos.side), pos.group),
-            c"ids".as_ptr().cast_mut(),
-        )) == 1;
+    if target == DOCK_TAB
+        && !dest.at(group).is_null()
+        && dest.at(group).field(c"ids").kind() != ARRAY
+    {
+        return false;
+    }
+    if let Some(pos) = find_panel(layout.view(), key) {
+        let only = groups_at(layout.view(), pos.side)
+            .at(pos.group)
+            .field(c"ids")
+            .count()
+            == 1;
         if pos.side == side
             && pos.group == group
             && target != DOCK_END
-            && (target == DOCK_TAB || (only as i32) != 0)
+            && (target == DOCK_TAB || only)
         {
             return false;
         }
-        remove_panel(layout, pos, false);
-        if ((only as i32) != 0 && pos.side == side && pos.group < group) {
+        remove_panel(&mut layout, pos, false);
+        if only && pos.side == side && pos.group < group {
             group -= 1;
         }
     }
-    add_panel(layout, side, group, key, target, true);
-    return true;
+    add_panel(&mut layout, side, group, key, target, true)
 }
 
-unsafe fn valid_key(key: *mut i8) -> bool {
-    return ((*key as i32) != 0 && strlen(key) <= 80usize);
+fn valid_key(key: &CStr) -> bool {
+    (1..=80).contains(&key.to_bytes().len())
 }
 
+fn normalized_layout(raw: PlanRef<'_>) -> json::Owned {
+    let raw = if raw.num(c"v") == 1. && raw.field(c"docks").kind() == OBJECT {
+        raw
+    } else {
+        PlanRef::empty()
+    };
+    let mut data = json::Owned::empty_object();
+    let mut out = data.edit();
+    out.replace_object(c"docks");
+    out.default_array(c"known");
+    out.replace_object(c"last");
+    out.set_number(c"v", 1.);
+    let prior = raw.field(c"known");
+    if prior.kind() == ARRAY {
+        for key in prior
+            .children()
+            .map(PlanRef::as_text)
+            .filter(|k| valid_key(k))
+        {
+            if out.view().field(c"known").count() >= 64 {
+                break;
+            }
+            remember_key(&mut out, key);
+        }
+    }
+    // Unknown but valid panel names survive a save and can become active
+    // in a later version. A panel may occur only once across both sides.
+    let mut seen = std::collections::HashSet::new();
+    for side in 0..2 {
+        let input = side_at(raw, side);
+        out.field(c"docks").replace_object(side_name(side));
+        let mut dock = side_mut(&mut out, side);
+        let width = input.number(c"width", if side == 0 { 220. } else { 300. });
+        dock.set_number(c"width", width.clamp(170., 640.).round());
+        dock.set_flag(c"collapsed", input.flag(c"collapsed"));
+        let mut groups = dock.require_array(c"groups");
+        let source = input.field(c"groups");
+        if source.kind() != ARRAY {
+            continue;
+        }
+        let mut remaining = 48;
+        for row in source.children() {
+            if remaining == 0 {
+                break;
+            }
+            let ids = row.field(c"ids");
+            if ids.kind() != ARRAY {
+                continue;
+            }
+            let keys: Vec<_> = ids
+                .children()
+                .map(PlanRef::as_text)
+                .filter(|k| valid_key(k) && seen.insert(*k))
+                .take(remaining)
+                .collect();
+            let Some(&first) = keys.first() else { continue };
+            remaining -= keys.len();
+            let mut group = new_group();
+            group.edit().set_strings(c"ids", keys.iter().copied());
+            let size = row.num(c"size");
+            if size > 0.05 && size < 20. {
+                group.edit().set_number(c"size", size);
+            }
+            let choice = row.text(c"active");
+            group.edit().set_text(
+                c"active",
+                if keys.contains(&choice) {
+                    choice
+                } else {
+                    first
+                },
+            );
+            groups.append_owned(group);
+        }
+    }
+    let previous = raw.field(c"last");
+    if previous.kind() == OBJECT {
+        let mut last = out.field(c"last");
+        for entry in previous.children() {
+            if last.view().count() >= 64 {
+                break;
+            }
+            let Some(key) = entry.key().filter(|k| valid_key(k)) else {
+                continue;
+            };
+            if !(entry.is(c"dock", c"left") || entry.is(c"dock", c"right"))
+                || entry.field(c"group").kind() != NUMBER
+            {
+                continue;
+            }
+            last.replace_object(key);
+            let mut dest = last.field(key);
+            dest.set_text(c"dock", entry.text(c"dock"));
+            dest.set_number(c"group", entry.num(c"group").clamp(0., 64.).floor());
+        }
+    }
+    for p in [P_PALETTE, P_BROWSER, P_PROJECT] {
+        let key = panel_key(p);
+        if locate(out.view().field(c"known"), key).is_none()
+            && find_panel(out.view(), key).is_none()
+        {
+            add_panel(&mut out, i32::from(p != P_PALETTE), 0, key, DOCK_TAB, false);
+        }
+    }
+    for panel in PANELS {
+        remember_key(&mut out, panel.id);
+    }
+    data
+}
+
+/// # Safety
+/// The layout is null or readable for this call. Supply a terminated key.
 #[no_mangle]
-pub unsafe extern "C" fn dock_layout(mut raw: *mut Json) -> *mut Json {
-    if num(raw, c"v".as_ptr().cast_mut()) != 1.0f64
-        || get(raw, c"docks".as_ptr().cast_mut()).is_null()
-        || (*get(raw, c"docks".as_ptr().cast_mut())).kind != OBJECT
-    {
-        raw = null_mut::<Json>();
+pub unsafe extern "C" fn dock_find(layout: *mut Json, key: *mut i8) -> DockPos {
+    let missing = DockPos {
+        side: -1,
+        group: -1,
+        index: -1,
+    };
+    if key.is_null() {
+        return missing;
     }
-    let out: *mut Json = node(OBJECT);
-    let docks: *mut Json = put(out, c"docks".as_ptr().cast_mut(), node(OBJECT));
-    let known: *mut Json = put(out, c"known".as_ptr().cast_mut(), node(ARRAY));
-    let last: *mut Json = put(out, c"last".as_ptr().cast_mut(), node(OBJECT));
-    setnum(out, c"v".as_ptr().cast_mut(), 1.0f64);
-    let prior: *mut Json = get(raw, c"known".as_ptr().cast_mut());
-    if !prior.is_null() && (*prior).kind == ARRAY {
-        {
-            let mut i: i32 = 0;
-            while i < count(prior) {
-                {
-                    let key: *mut i8 = str(at(prior, i));
-                    if ((valid_key(key) as i32) != 0 && count(known) < 64) {
-                        remember_key(out, key);
-                    }
-                }
-                i += 1;
-            }
-        }
-    }
-    {
-        let mut s: i32 = 0;
-        'cycle2: while s < 2 {
-            {
-                let d: *mut Json = dock_at(raw, s);
-                let copy0: *mut Json = put(docks, side_name(s), node(OBJECT));
-                dock_width(
-                    out,
-                    s,
-                    round(clamp(
-                        number(
-                            d,
-                            c"width".as_ptr().cast_mut(),
-                            (if s != 0 { 300 } else { 220 }) as f64,
-                        ),
-                        170.0f64,
-                        640.0f64,
-                    )) as i32,
-                );
-                setbool(
-                    copy0,
-                    c"collapsed".as_ptr().cast_mut(),
-                    flag(d, c"collapsed".as_ptr().cast_mut()),
-                );
-                let groups: *mut Json = put(copy0, c"groups".as_ptr().cast_mut(), node(ARRAY));
-                let source: *mut Json = get(d, c"groups".as_ptr().cast_mut());
-                if source.is_null() || (*source).kind != ARRAY {
-                    {
-                        s += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let mut total: i32 = 0;
-                {
-                    let mut i: i32 = 0;
-                    'cycle3: while i < count(source) {
-                        {
-                            let g: *mut Json = at(source, i);
-                            let ids: *mut Json = get(g, c"ids".as_ptr().cast_mut());
-                            let mut dst: *mut Json = null_mut::<Json>();
-                            if ids.is_null() || (*ids).kind != ARRAY {
-                                {
-                                    i += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            {
-                                let mut j: i32 = 0;
-                                'cycle4: while j < count(ids) {
-                                    {
-                                        let key: *mut i8 = str(at(ids, j));
-                                        if !valid_key(key)
-                                            || total >= 48
-                                            || dock_find(out, key).side >= 0
-                                        {
-                                            {
-                                                j += 1;
-                                                continue 'cycle4;
-                                            }
-                                        }
-                                        if dst.is_null() {
-                                            dst = new_group(groups, -1i32);
-                                        }
-                                        push(
-                                            get(dst, c"ids".as_ptr().cast_mut()),
-                                            string_value(key),
-                                        );
-                                        total += 1;
-                                    }
-                                    j += 1;
-                                }
-                            }
-                            if !dst.is_null() {
-                                let size: f64 = num(g, c"size".as_ptr().cast_mut());
-                                if size > 0.05f64 && size < 20.0f64 {
-                                    setnum(dst, c"size".as_ptr().cast_mut(), size);
-                                }
-                                let a: *mut Json = get(dst, c"ids".as_ptr().cast_mut());
-                                let choice: *mut i8 = text(g, c"active".as_ptr().cast_mut());
-                                setstr(
-                                    dst,
-                                    c"active".as_ptr().cast_mut(),
-                                    if locate(a, choice) >= 0 {
-                                        choice
-                                    } else {
-                                        str(at(a, 0))
-                                    },
-                                );
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            s += 1;
-        }
-    }
-    let previous: *mut Json = get(raw, c"last".as_ptr().cast_mut());
-    if !previous.is_null() && (*previous).kind == OBJECT {
-        {
-            let mut i: i32 = 0;
-            'cycle5: while i < count(previous) {
-                {
-                    let v0: *mut Json = at(previous, i);
-                    if !valid_key((*v0).key)
-                        || count(last) >= 64
-                        || (!is(v0, c"dock".as_ptr().cast_mut(), c"left".as_ptr().cast_mut())
-                            && !is(
-                                v0,
-                                c"dock".as_ptr().cast_mut(),
-                                c"right".as_ptr().cast_mut(),
-                            ))
-                        || get(v0, c"group".as_ptr().cast_mut()).is_null()
-                        || (*get(v0, c"group".as_ptr().cast_mut())).kind != NUMBER
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle5;
-                        }
-                    }
-                    let dest: *mut Json = put(last, (*v0).key, node(OBJECT));
-                    setstr(
-                        dest,
-                        c"dock".as_ptr().cast_mut(),
-                        text(v0, c"dock".as_ptr().cast_mut()),
-                    );
-                    setnum(
-                        dest,
-                        c"group".as_ptr().cast_mut(),
-                        floor(clamp(
-                            num(v0, c"group".as_ptr().cast_mut()),
-                            0.0f64,
-                            64.0f64,
-                        )),
-                    );
-                }
-                i += 1;
-            }
-        }
-    }
-    let mut defaults: [i32; 3] = [P_PALETTE, P_BROWSER, P_PROJECT];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[i32; 3]>() / size_of::<i32>()) as i32)) {
-            {
-                let p: i32 = defaults[i as usize];
-                let key: *mut i8 = panel_id(p);
-                if locate(known, key) < 0 && dock_find(out, key).side < 0 {
-                    add_panel(out, (p != P_PALETTE) as i32, 0, key, DOCK_TAB, false);
-                }
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut p: i32 = 0;
-        while p < PANEL_COUNT {
-            remember_key(out, panel_id(p));
-            p += 1;
-        }
-    }
-    return out;
+    find_panel(unsafe { PlanRef::from_raw(layout) }, unsafe {
+        CStr::from_ptr(key)
+    })
+    .unwrap_or(missing)
+}
+
+/// # Safety
+/// Supply a readable layout or null.
+#[no_mangle]
+pub unsafe extern "C" fn dock_visible(layout: *mut Json, index: i32) -> bool {
+    panel_is_visible(unsafe { PlanRef::from_raw(layout) }, index)
+}
+
+/// # Safety
+/// The caller lends exclusive access to the layout for this call.
+#[no_mangle]
+pub unsafe extern "C" fn dock_width(layout: *mut Json, side: i32, width: i32) {
+    set_width(unsafe { PlanEdit::from_raw(layout) }, side, width)
+}
+
+/// # Safety
+/// The caller lends exclusive access to the layout for this call.
+#[no_mangle]
+pub unsafe extern "C" fn dock_show(layout: *mut Json, index: i32, show: bool) -> bool {
+    show_panel(unsafe { PlanEdit::from_raw(layout) }, index, show)
+}
+
+/// # Safety
+/// The caller lends exclusive access to the layout for this call.
+#[no_mangle]
+pub unsafe extern "C" fn dock_move(
+    layout: *mut Json,
+    index: i32,
+    side: i32,
+    group: i32,
+    target: i32,
+) -> bool {
+    move_panel(
+        unsafe { PlanEdit::from_raw(layout) },
+        index,
+        side,
+        group,
+        target,
+    )
+}
+
+/// # Safety
+/// Supply a readable layout or null. The caller owns the returned tree.
+#[no_mangle]
+pub unsafe extern "C" fn dock_layout(raw: *mut Json) -> *mut Json {
+    normalized_layout(unsafe { PlanRef::from_raw(raw) }).into_raw()
 }
 
 #[repr(C)]
@@ -577,7 +500,11 @@ struct Frame {
     pub rail: bool,
 }
 struct DockUI {
-    layout: Cell<*mut Json>,
+    layout: RefCell<Option<json::Owned>>,
+    generation: Cell<u64>,
+    pending: Cell<Option<bool>>,
+    changing: Cell<bool>,
+    capture: Cell<*mut c_void>,
     stamp: Cell<u64>,
     frames: Box<[Cell<Frame>]>,
     edges: Cell<[*mut c_void; 2]>,
@@ -601,7 +528,11 @@ struct DockUI {
 impl Default for DockUI {
     fn default() -> Self {
         Self {
-            layout: Cell::new(Default::default()),
+            layout: RefCell::default(),
+            generation: Cell::default(),
+            pending: Cell::default(),
+            changing: Cell::default(),
+            capture: Cell::default(),
             stamp: Cell::new(Default::default()),
             frames: vec![Cell::default(); 12].into_boxed_slice(),
             edges: Cell::new(Default::default()),
@@ -626,7 +557,8 @@ impl Default for DockUI {
 }
 impl DockUI {
     fn reset(&self) {
-        self.layout.set(Default::default());
+        self.layout.take();
+        self.capture.take();
         self.stamp.set(Default::default());
         for slot in &self.frames {
             slot.take();
@@ -684,75 +616,197 @@ unsafe fn control(
     return h;
 }
 
-unsafe fn position(h: *mut c_void, x: i32, y: i32, w: i32, height: i32, visible0: bool) {
-    if h.is_null() {
-        return;
+impl DockUI {
+    // Only short synchronous queries and edits borrow the tree. Each
+    // Windows call uses an independent value, never a borrowed child.
+    fn read<R>(&self, query: impl FnOnce(PlanRef<'_>) -> R) -> R {
+        let layout = self.layout.borrow();
+        query(layout.as_ref().map_or(PlanRef::empty(), json::Owned::view))
     }
-    if visible0 {
-        MoveWindow(
-            h,
-            x,
-            y,
-            fmax(w as f64, 1.0f64) as i32,
-            fmax(height as f64, 1.0f64) as i32,
-            1,
-        );
+
+    fn edit<R>(&self, operation: impl FnOnce(PlanEdit<'_>) -> R) -> R {
+        let mut layout = self.layout.borrow_mut();
+        operation(
+            layout
+                .as_mut()
+                .map_or_else(PlanEdit::missing, json::Owned::edit),
+        )
     }
-    ShowWindow(h, if (visible0 as i32) != 0 { 8 } else { 0 });
+
+    fn load(&self, raw: PlanRef<'_>, dropdown: bool) {
+        let mut layout = normalized_layout(raw);
+        if dropdown {
+            show_panel(layout.edit(), P_PALETTE, false);
+        }
+        self.layout.replace(Some(layout));
+    }
+
+    fn current(&self, ticket: u64) -> bool {
+        ticket != 0 && self.ready.get() && self.generation.get() == ticket
+    }
+
+    fn interactive(&self) -> bool {
+        self.ready.get() && !self.arranging.get()
+    }
+
+    fn active_frames(&self) -> &[Cell<Frame>] {
+        &self.frames[..(self.count.get() as usize).min(self.frames.len())]
+    }
+
+    fn frame(&self, ticket: u64, matches: impl Fn(Frame) -> bool) -> Option<Frame> {
+        if !self.current(ticket) {
+            return None;
+        }
+        self.active_frames()
+            .iter()
+            .map(Cell::get)
+            .find(|&f| matches(f))
+    }
+
+    fn split_pair(&self, index: i32) -> Option<[Frame; 2]> {
+        let start = usize::try_from(index).ok()?;
+        let [a, b, ..] = self.active_frames().get(start..)? else {
+            return None;
+        };
+        let [a, b] = [a.get(), b.get()];
+        (!a.rail && !b.rail && a.side == b.side && a.group != b.group).then_some([a, b])
+    }
+
+    fn resize_pair(&self, [a, b]: [Frame; 2], weights: [f64; 2]) {
+        self.edit(|mut layout| {
+            let mut side = side_mut(&mut layout, a.side);
+            let mut groups = side.field(c"groups");
+            groups.at(a.group).set_number(c"size", weights[0]);
+            groups.at(b.group).set_number(c"size", weights[1]);
+        });
+    }
+}
+
+fn next_dock_ticket() -> Option<u64> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |ticket| {
+        ticket.checked_add(1)
+    })
+    .ok()
+}
+
+struct Arrangement<'a> {
+    dock: &'a DockUI,
+    ticket: u64,
+}
+
+impl<'a> Arrangement<'a> {
+    fn begin(dock: &'a DockUI) -> Option<Self> {
+        if !dock.ready.get() || dock.arranging.replace(true) {
+            return None;
+        }
+        Some(Self {
+            dock,
+            ticket: dock.generation.get(),
+        })
+    }
+
+    fn current(&self) -> bool {
+        self.dock.current(self.ticket)
+    }
+
+    /// # Safety
+    /// The control is null or belongs to this layout on the editor thread.
+    unsafe fn position(&self, h: *mut c_void, x: i32, y: i32, w: i32, height: i32, show: bool) {
+        if h.is_null() || !self.current() {
+            return;
+        }
+        if show {
+            MoveWindow(h, x, y, w.max(1), height.max(1), 1);
+        }
+        if self.current() {
+            ShowWindow(h, if show { 8 } else { 0 });
+        }
+    }
+}
+
+impl Drop for Arrangement<'_> {
+    fn drop(&mut self) {
+        if self.dock.generation.get() == self.ticket {
+            self.dock.arranging.set(false);
+        }
+    }
 }
 
 unsafe fn apply_change(remember: bool) {
     let dock = DOCK.with(Rc::clone);
-    if !dock.ready.get() {
+    if !dock.interactive() {
         return;
     }
+    let ticket = dock.generation.get();
     app().side.set(true);
-    setbool(app().prefs.get(), c"showSidebar".as_ptr().cast_mut(), true);
-    if remember {
-        let saved: *mut Json = put(
-            app().prefs.get(),
-            c"sideWindows".as_ptr().cast_mut(),
-            copy(dock.layout.get()),
-        );
-        dock.stamp.set(json_stamp(0u64, saved));
-        SetTimer(app().main.get(), 8u64, 300u32, None);
+    {
+        // SAFETY: the owner thread edits preferences only until the first
+        // operation that can dispatch a window message.
+        let mut prefs = unsafe { PlanEdit::from_raw(app().prefs.get()) };
+        prefs.set_flag(c"showSidebar", true);
+        if remember {
+            if let Some(saved) = dock.read(|layout| layout.duplicate()) {
+                prefs.replace(c"sideWindows", saved);
+                dock.stamp.set(prefs.view().field(c"sideWindows").stamp(0));
+            }
+        }
     }
-    arrange_windows();
     if remember {
+        SetTimer(app().main.get(), 8, 300, None);
+    }
+    if dock.current(ticket) {
+        arrange_windows();
+    }
+    if remember && dock.current(ticket) {
         update_ui();
     }
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn panel_visible(index: i32) -> bool {
-    let dock = DOCK.with(Rc::clone);
-    return (dock.ready.get() as i32) != 0
-        && (app().side.get() as i32) != 0
-        && (dock_visible(dock.layout.get(), index) as i32) != 0;
+pub extern "C" fn panel_visible(index: i32) -> bool {
+    editor_available()
+        && DOCK.with(|dock| {
+            dock.ready.get()
+                && app().side.get()
+                && dock.read(|layout| panel_is_visible(layout, index))
+        })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn panel(index: i32) {
     let dock = DOCK.with(Rc::clone);
-    if !dock.ready.get() || !dock_show(dock.layout.get(), index, true) {
+    if !dock.interactive() || !dock.edit(|layout| show_panel(layout, index, true)) {
         return;
     }
+    let ticket = dock.generation.get();
     apply_change(true);
-    browser_refresh(index, true);
+    if dock.current(ticket) {
+        browser_refresh(index, true);
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn panel_reveal(index: i32, folder: *mut i8) {
+    // A refresh in panel() may invalidate a folder name in browser data.
+    let folder = (!folder.is_null()).then(|| CStr::from_ptr(folder).to_owned());
+    let ticket = DOCK.with(|dock| dock.generation.get());
     panel(index);
-    if panel_visible(index) {
-        browser_reveal(index, folder);
+    if DOCK.with(|dock| dock.current(ticket)) && panel_visible(index) {
+        browser_reveal(
+            index,
+            folder
+                .as_ref()
+                .map_or(null_mut(), |s| s.as_ptr().cast_mut()),
+        );
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn panel_close(index: i32) {
     let dock = DOCK.with(Rc::clone);
-    if (dock.ready.get() as i32) != 0 && (dock_show(dock.layout.get(), index, false) as i32) != 0 {
+    if dock.interactive() && dock.edit(|layout| show_panel(layout, index, false)) {
         apply_change(true);
     }
 }
@@ -760,39 +814,37 @@ pub unsafe extern "C" fn panel_close(index: i32) {
 #[no_mangle]
 pub unsafe extern "C" fn panel_width(index: i32, width: i32) {
     let dock = DOCK.with(Rc::clone);
-    if !panel_visible(index) {
+    if !dock.interactive() || !panel_visible(index) {
         return;
     }
-    let pos: DockPos = dock_find(dock.layout.get(), panel_id(index));
-    if pos.side >= 0
-        && (width as f64)
-            != num(
-                dock_at(dock.layout.get(), pos.side),
-                c"width".as_ptr().cast_mut(),
-            )
-    {
-        dock_width(dock.layout.get(), pos.side, width);
+    let changed = dock.edit(|layout| {
+        let Some(pos) = find_panel(layout.view(), panel_key(index)) else {
+            return false;
+        };
+        if side_at(layout.view(), pos.side).num(c"width") == width as f64 {
+            return false;
+        }
+        set_width(layout, pos.side, width);
+        true
+    });
+    if changed {
         apply_change(true);
     }
 }
 
 unsafe fn restore_panels() {
     let dock = DOCK.with(Rc::clone);
-    drop(dock.layout.get());
-    dock.layout.set(dock_layout(null_mut::<Json>()));
-    if is(
-        app().prefs.get(),
-        c"toolbarMode".as_ptr().cast_mut(),
-        c"dropdown".as_ptr().cast_mut(),
-    ) {
-        dock_show(dock.layout.get(), P_PALETTE, false);
+    if !dock.interactive() {
+        return;
     }
+    let dropdown = PlanRef::from_raw(app().prefs.get()).is(c"toolbarMode", c"dropdown");
+    dock.load(PlanRef::empty(), dropdown);
     apply_change(true);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dock_command(cmd: i32) -> bool {
-    let mut index: i32 = cmd - DOCK_FIRST;
+    let mut index = cmd.saturating_sub(DOCK_FIRST);
     if cmd == TOOLS_PANEL {
         index = P_PALETTE;
     }
@@ -859,6 +911,9 @@ pub unsafe extern "C" fn dock_refresh(model: bool) {
 #[no_mangle]
 pub unsafe extern "C" fn dock_input(m: *mut tagMSG) -> bool {
     let dock = DOCK.with(Rc::clone);
+    if m.is_null() {
+        return false;
+    }
     if dock.mode.get() != 0 && (*m).message == 256u32 && (*m).wParam == 27u64 {
         stop_drag(false);
         return true;
@@ -866,33 +921,37 @@ pub unsafe extern "C" fn dock_input(m: *mut tagMSG) -> bool {
     return (dock.ready.get() as i32) != 0 && (browser_input(m) as i32) != 0;
 }
 
-unsafe fn window_menu(f: *mut Frame, p: i32, screen: tagPOINT) {
+unsafe fn window_menu(f: Frame, p: i32, screen: tagPOINT) {
     let dock = DOCK.with(Rc::clone);
-    let menu: *mut c_void = CreatePopupMenu();
+    let ticket = dock.generation.get();
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
     AppendMenuW(
         menu,
-        (0 | (if (*f).side != 0 { 0 } else { (8 | 1) })) as u32,
+        (0 | (if f.side != 0 { 0 } else { (8 | 1) })) as u32,
         1u64,
         wide_ptr!("Dock Left"),
     );
     AppendMenuW(
         menu,
-        (0 | (if (*f).side != 0 { (8 | 1) } else { 0 })) as u32,
+        (0 | (if f.side != 0 { (8 | 1) } else { 0 })) as u32,
         2u64,
         wide_ptr!("Dock Right"),
     );
     AppendMenuW(
         menu,
-        (0 | (if ((*f).rail as i32) != 0 { 8 } else { 0 })) as u32,
+        (0 | (if (f.rail as i32) != 0 { 8 } else { 0 })) as u32,
         3u64,
         wide_ptr!("Auto Hide"),
     );
     AppendMenuW(menu, 2048u32, 0u64, null_mut::<u16>());
-    if (*f).n > 1 {
+    if f.n > 1 {
         AppendMenuW(menu, 0u32, 6u64, wide_ptr!("Split Above"));
         AppendMenuW(menu, 0u32, 7u64, wide_ptr!("Split Below"));
     }
-    if count(groups_at(dock.layout.get(), (*f).side)) > 1 {
+    if dock.read(|layout| groups_at(layout, f.side).count()) > 1 {
         AppendMenuW(menu, 0u32, 8u64, wide_ptr!("Group with Other Tabs"));
     }
     AppendMenuW(menu, 0u32, 4u64, wide_ptr!("Close"));
@@ -900,292 +959,262 @@ unsafe fn window_menu(f: *mut Frame, p: i32, screen: tagPOINT) {
     AppendMenuW(menu, 0u32, 5u64, wide_ptr!("Restore Side Windows"));
     let cmd: i32 = native_popup(menu, (256 | 2) as u32, screen.x, screen.y, app().main.get());
     DestroyMenu(menu);
-    if cmd == 0 {
+    if cmd == 0 || !dock.interactive() || dock.frame(ticket, |now| f.matches(now)).is_none() {
         return;
     }
-    if cmd < 3 {
-        dock_move(dock.layout.get(), p, cmd - 1, -1i32, DOCK_END);
-    } else if cmd == 3 {
-        setbool(
-            dock_at(dock.layout.get(), (*f).side),
-            c"collapsed".as_ptr().cast_mut(),
-            !(*f).rail,
-        );
-    } else if cmd == 4 {
-        dock_show(dock.layout.get(), p, false);
-    } else if cmd == 5 {
+    if cmd == 5 {
         restore_panels();
         return;
-    } else if cmd == 8 {
-        dock_move(
-            dock.layout.get(),
-            p,
-            (*f).side,
-            if (*f).group == 0 { 1 } else { 0 },
-            DOCK_TAB,
-        );
-    } else {
-        dock_move(
-            dock.layout.get(),
-            p,
-            (*f).side,
-            (*f).group,
-            if cmd == 6 { DOCK_ABOVE } else { DOCK_BELOW },
-        );
     }
+    dock.edit(|mut layout| match cmd {
+        1 | 2 => {
+            move_panel(layout, p, cmd - 1, -1, DOCK_END);
+        }
+        3 => side_mut(&mut layout, f.side).set_flag(c"collapsed", !f.rail),
+        4 => {
+            show_panel(layout, p, false);
+        }
+        8 => {
+            move_panel(layout, p, f.side, i32::from(f.group == 0), DOCK_TAB);
+        }
+        6 | 7 => {
+            move_panel(
+                layout,
+                p,
+                f.side,
+                f.group,
+                if cmd == 6 { DOCK_ABOVE } else { DOCK_BELOW },
+            );
+        }
+        _ => {}
+    });
     apply_change(true);
 }
 
 unsafe fn drop_border() {
     let dock = DOCK.with(Rc::clone);
-    if IsRectEmpty(dock.drop.as_ptr()) == 0 && IsWindowVisible(app().main.get()) != 0 {
-        let dc: *mut c_void = GetDCEx(app().main.get(), null_mut::<c_void>(), (2 | 32) as u32);
+    let mut rect = dock.drop.get();
+    let main = app().main.get();
+    if IsRectEmpty(&mut rect) == 0 && IsWindowVisible(main) != 0 {
+        let dc = GetDCEx(main, null_mut(), 2 | 32);
         if !dc.is_null() {
-            DrawFocusRect(dc, dock.drop.as_ptr());
-            ReleaseDC(app().main.get(), dc);
+            DrawFocusRect(dc, &mut rect);
+            ReleaseDC(main, dc);
         }
     }
+}
+
+fn contains(r: tagRECT, pt: tagPOINT) -> bool {
+    (r.left..r.right).contains(&pt.x) && (r.top..r.bottom).contains(&pt.y)
+}
+
+fn drag_location(dock: &DockUI, pt: tagPOINT) -> Option<(i32, i32, i32, tagRECT)> {
+    let mut bounds = dock.bounds.get();
+    if !contains(bounds, pt) {
+        return None;
+    }
+    for f in dock.active_frames().iter().map(Cell::get) {
+        let mut rect = f.area;
+        if !contains(rect, pt) {
+            continue;
+        }
+        let h = rect.bottom.saturating_sub(rect.top);
+        let kind = if pt.y < rect.top + h / 4 {
+            rect.bottom -= h / 2;
+            DOCK_ABOVE
+        } else if pt.y > rect.bottom - h / 4 {
+            rect.top += h / 2;
+            DOCK_BELOW
+        } else {
+            DOCK_TAB
+        };
+        return Some((f.side, f.group, kind, rect));
+    }
+    if pt.x > bounds.left.saturating_add(ui_px(48)) && pt.x < bounds.right.saturating_sub(ui_px(48))
+    {
+        return None;
+    }
+    let side = i32::from(i64::from(pt.x) > (i64::from(bounds.left) + i64::from(bounds.right)) / 2);
+    if side == 0 {
+        bounds.right = bounds.left.saturating_add(ui_px(170))
+    } else {
+        bounds.left = bounds.right.saturating_sub(ui_px(170))
+    }
+    Some((side, -1, DOCK_END, bounds))
 }
 
 unsafe fn drag_target(pt: tagPOINT) {
     let dock = DOCK.with(Rc::clone);
     drop_border();
-    SetRectEmpty(dock.drop.as_ptr());
-    dock.dst_side.set(-1i32);
-    if PtInRect(dock.bounds.as_ptr(), pt) == 0 {
-        return;
+    dock.drop.set(tagRECT::default());
+    dock.dst_side.set(-1);
+    if let Some((side, group, kind, bounds)) = drag_location(&dock, pt) {
+        dock.dst_side.set(side);
+        dock.dst_group.set(group);
+        dock.dst_kind.set(kind);
+        dock.drop.set(bounds);
+        drop_border();
     }
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < dock.count.get() {
-            {
-                let f: *mut Frame = dock.frames[i as usize].as_ptr();
-                if PtInRect(&raw mut (*f).area, pt) == 0 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                dock.dst_side.set((*f).side);
-                dock.dst_group.set((*f).group);
-                dock.drop.set((*f).area);
-                let height: i32 = (*f).area.bottom - (*f).area.top;
-                if pt.y < (*f).area.top + height / 4 {
-                    dock.dst_kind.set(DOCK_ABOVE);
-                    {
-                        let next = height / 2;
-                        dock.drop.update(|mut state| {
-                            state.bottom -= next;
-                            state
-                        });
-                    };
-                } else if pt.y > (*f).area.bottom - height / 4 {
-                    dock.dst_kind.set(DOCK_BELOW);
-                    {
-                        let next = height / 2;
-                        dock.drop.update(|mut state| {
-                            state.top += next;
-                            state
-                        });
-                    };
-                } else {
-                    dock.dst_kind.set(DOCK_TAB);
-                }
-                break 'cycle1;
-            }
-            i += 1;
-        }
-    }
-    if dock.dst_side.get() < 0
-        && (pt.x <= dock.bounds.get().left + ui_px(48)
-            || pt.x >= dock.bounds.get().right - ui_px(48))
-    {
-        dock.dst_side.set(
-            if pt.x <= (dock.bounds.get().left + dock.bounds.get().right) / 2 {
-                0
-            } else {
-                1
-            },
-        );
-        dock.dst_group.set(-1i32);
-        dock.dst_kind.set(DOCK_END);
-        dock.drop.set(dock.bounds.get());
-        if dock.dst_side.get() == 0 {
-            {
-                let next = dock.drop.get().left + ui_px(170);
-                dock.drop.update(|mut state| {
-                    state.right = next;
-                    state
-                });
-            };
-        } else {
-            {
-                let next = dock.drop.get().right - ui_px(170);
-                dock.drop.update(|mut state| {
-                    state.left = next;
-                    state
-                });
-            };
-        }
-    }
-    drop_border();
 }
 
 unsafe fn start_drag(h: *mut c_void, mode: i32, index: i32, pt: tagPOINT) {
     let dock = DOCK.with(Rc::clone);
-    if dock.mode.get() != 0 || index < 0 {
+    if !dock.interactive() || dock.mode.get() != 0 || h.is_null() {
         return;
+    }
+    match mode {
+        DRAG_WIDTH if (0..=1).contains(&index) => {
+            dock.initial
+                .set(dock.read(|layout| side_at(layout, index).num(c"width") as i32));
+        }
+        DRAG_HEIGHT => {
+            let Some([a, b]) = dock.split_pair(index) else {
+                return;
+            };
+            dock.initial.set(a.area.bottom.saturating_sub(a.area.top));
+            dock.weights.set(dock.read(|layout| {
+                let groups = groups_at(layout, a.side);
+                [a, b].map(|f| groups.at(f.group).num(c"size"))
+            }));
+        }
+        DRAG_TITLE if !panel_key(index).is_empty() => {}
+        _ => return,
     }
     dock.mode.set(mode);
     dock.dragging.set(0);
     dock.start.set(pt);
     dock.subject.set(index);
-    dock.dst_side.set(-1i32);
-    if mode == DRAG_WIDTH {
-        dock.initial.set(num(
-            dock_at(dock.layout.get(), index),
-            c"width".as_ptr().cast_mut(),
-        ) as i32);
-    }
-    if mode == DRAG_HEIGHT {
-        let a: *mut Frame = dock.frames[index as usize].as_ptr();
-        let b: *mut Frame = a.offset(1isize);
-        let groups: *mut Json = groups_at(dock.layout.get(), (*a).side);
-        dock.initial.set((*a).area.bottom - (*a).area.top);
-        dock.weights.as_array_of_cells()[0]
-            .set(num(at(groups, (*a).group), c"size".as_ptr().cast_mut()));
-        dock.weights.as_array_of_cells()[1]
-            .set(num(at(groups, (*b).group), c"size".as_ptr().cast_mut()));
-    }
+    dock.dst_side.set(-1);
+    dock.capture.set(h);
     SetCapture(h);
+    if dock.capture.get() == h && GetCapture() != h {
+        dock.mode.set(0);
+        dock.capture.set(null_mut());
+    }
 }
 
 unsafe fn move_drag(pt: tagPOINT) {
     let dock = DOCK.with(Rc::clone);
-    let dx: i32 = pt.x - dock.start.get().x;
-    let dy: i32 = pt.y - dock.start.get().y;
-    if dock.mode.get() == DRAG_TITLE {
-        if dock.dragging.get() == 0 && abs(dx) + abs(dy) < ui_px(6) {
-            return;
-        }
-        dock.dragging.set(1);
-        drag_target(pt);
-        SetCursor(LoadCursorW(
-            null_mut::<c_void>(),
-            (if dock.dst_side.get() < 0 {
-                ((32648u16 as u64) as *mut u16)
+    let dx = pt.x.saturating_sub(dock.start.get().x);
+    let dy = pt.y.saturating_sub(dock.start.get().y);
+    let index = dock.subject.get();
+    match dock.mode.get() {
+        DRAG_TITLE => {
+            if dock.dragging.get() == 0
+                && dx.unsigned_abs().saturating_add(dy.unsigned_abs()) < ui_px(6) as u32
+            {
+                return;
+            }
+            dock.dragging.set(1);
+            drag_target(pt);
+            let cursor = if dock.dst_side.get() < 0 {
+                32648
             } else {
-                ((32646u16 as u64) as *mut u16)
-            }),
-        ));
-    } else if dock.mode.get() == DRAG_WIDTH {
-        dock_width(
-            dock.layout.get(),
-            dock.subject.get(),
-            dock.initial.get() + ui_units(if dock.subject.get() != 0 { (-dx) } else { dx }),
-        );
-        apply_change(false);
-    } else if dock.mode.get() == DRAG_HEIGHT {
-        let a: *mut Frame = dock.frames[dock.subject.get() as usize].as_ptr();
-        let b: *mut Frame = a.offset(1isize);
-        let h: i32 = (*b).area.bottom - (*a).area.top - ui_px(5);
-        if h < ui_px(80) {
-            return;
+                32646
+            };
+            SetCursor(LoadCursorW(null_mut(), cursor as *mut u16));
         }
-        let share: f64 = clamp(
-            (dock.initial.get() + dy) as f64,
-            fmin(ui_px(80) as f64, (h as f64) * 0.3f64),
-            (h as f64) - fmin(ui_px(80) as f64, (h as f64) * 0.3f64),
-        ) / (h as f64);
-        let total: f64 = dock.weights.get()[0] + dock.weights.get()[1];
-        let groups: *mut Json = groups_at(dock.layout.get(), (*a).side);
-        setnum(
-            at(groups, (*a).group),
-            c"size".as_ptr().cast_mut(),
-            clamp(total * share, 0.051f64, 19.99f64),
-        );
-        setnum(
-            at(groups, (*b).group),
-            c"size".as_ptr().cast_mut(),
-            clamp(total * (1.0f64 - share), 0.051f64, 19.99f64),
-        );
-        apply_change(false);
+        DRAG_WIDTH => {
+            let delta = ui_units(if index != 0 { dx.saturating_neg() } else { dx });
+            dock.edit(|layout| set_width(layout, index, dock.initial.get().saturating_add(delta)));
+            apply_change(false);
+        }
+        DRAG_HEIGHT => {
+            let Some([a, b]) = dock.split_pair(index) else {
+                return;
+            };
+            let height = b
+                .area
+                .bottom
+                .saturating_sub(a.area.top)
+                .saturating_sub(ui_px(5));
+            if height < ui_px(80) {
+                return;
+            }
+            let h = height as f64;
+            let min = (ui_px(80) as f64).min(h * 0.3);
+            let share = ((dock.initial.get() as f64 + dy as f64).clamp(min, h - min)) / h;
+            let [first, second] = dock.weights.get();
+            dock.resize_pair(
+                [a, b],
+                [share, 1. - share].map(|part| ((first + second) * part).clamp(0.051, 19.99)),
+            );
+            apply_change(false);
+        }
+        _ => {}
     }
 }
 
-unsafe fn stop_drag(mut commit0: bool) {
+unsafe fn stop_drag(mut commit: bool) {
     let dock = DOCK.with(Rc::clone);
-    let mode: i32 = dock.mode.get();
+    // End the gesture before releasing capture. Windows sends
+    // WM_CAPTURECHANGED synchronously, sometimes to another control.
+    let mode = dock.mode.replace(0);
     if mode == 0 {
         return;
     }
+    let ticket = dock.generation.get();
+    let capture = dock.capture.replace(null_mut());
+    let dragging = dock.dragging.replace(0) != 0;
+    let subject = dock.subject.get();
     if mode == DRAG_TITLE {
         drop_border();
-        SetRectEmpty(dock.drop.as_ptr());
-        if (commit0 as i32) != 0 && dock.dragging.get() != 0 && dock.dst_side.get() >= 0 {
-            dock_move(
-                dock.layout.get(),
-                dock.subject.get(),
-                dock.dst_side.get(),
-                dock.dst_group.get(),
-                dock.dst_kind.get(),
-            );
-        } else if (commit0 as i32) != 0 && dock.dragging.get() == 0 {
-            dock_show(dock.layout.get(), dock.subject.get(), true);
+        dock.drop.set(tagRECT::default());
+        if commit && dragging && dock.dst_side.get() >= 0 {
+            dock.edit(|layout| {
+                move_panel(
+                    layout,
+                    subject,
+                    dock.dst_side.get(),
+                    dock.dst_group.get(),
+                    dock.dst_kind.get(),
+                )
+            });
+        } else if commit && !dragging {
+            dock.edit(|layout| show_panel(layout, subject, true));
         } else {
-            commit0 = false;
+            commit = false
         }
-    } else if !commit0 {
+    } else if !commit {
         if mode == DRAG_WIDTH {
-            dock_width(dock.layout.get(), dock.subject.get(), dock.initial.get());
-        } else {
-            let a: *mut Frame = dock.frames[dock.subject.get() as usize].as_ptr();
-            let b: *mut Frame = a.offset(1isize);
-            let groups: *mut Json = groups_at(dock.layout.get(), (*a).side);
-            setnum(
-                at(groups, (*a).group),
-                c"size".as_ptr().cast_mut(),
-                dock.weights.get()[0],
-            );
-            setnum(
-                at(groups, (*b).group),
-                c"size".as_ptr().cast_mut(),
-                dock.weights.get()[1],
-            );
+            dock.edit(|layout| set_width(layout, subject, dock.initial.get()));
+        } else if let Some(pair) = dock.split_pair(subject) {
+            dock.resize_pair(pair, dock.weights.get());
         }
-        apply_change(false);
     }
-    dock.mode.set(0);
-    dock.dragging.set(0);
-    if !GetCapture().is_null() {
+    if !capture.is_null() && GetCapture() == capture {
         ReleaseCapture();
     }
-    if commit0 {
-        apply_change(true);
+    if dock.current(ticket) && (commit || mode != DRAG_TITLE) {
+        apply_change(commit);
     }
 }
 
 unsafe fn handle_drag(h: *mut c_void, msg: u32, pt: tagPOINT) -> bool {
     let dock = DOCK.with(Rc::clone);
-    if dock.mode.get() == 0 {
+    if dock.mode.get() == 0 || h != dock.capture.get() {
         return false;
     }
-    if msg == 533u32 || msg == 31u32 {
+    if msg == 533 || msg == 31 {
         stop_drag(false);
         return true;
     }
     if h != GetCapture() {
         return false;
     }
-    if msg == 512u32 {
-        move_drag(pt);
-        return true;
+    match msg {
+        512 => move_drag(pt),
+        514 => stop_drag(true),
+        _ => return false,
     }
-    if msg == 514u32 {
-        stop_drag(true);
-        return true;
+    true
+}
+
+fn message_point(lp: i64) -> tagPOINT {
+    tagPOINT {
+        x: lp as i16 as i32,
+        y: (lp >> 16) as i16 as i32,
     }
-    return false;
 }
 
 unsafe extern "C" fn sash_proc(
@@ -1194,49 +1223,52 @@ unsafe extern "C" fn sash_proc(
     wp: u64,
     lp: i64,
     sid: u64,
-    ref_: u64,
+    ticket: u64,
 ) -> i64 {
-    let width: bool = sid == 1u64;
-    let mut pt: tagPOINT = tagPOINT {
-        x: ((((lp as u64) & 65535u64) as u16) as i16) as i32,
-        y: (((((lp as u64) >> 16) & 65535u64) as u16) as i16) as i32,
+    let dock = DOCK.with(Rc::clone);
+    let width = sid == 1;
+    if !dock.current(ticket) {
+        return DefSubclassProc(h, msg, wp, lp);
+    }
+    let index = if width {
+        dock.edges.get().iter().position(|&edge| edge == h)
+    } else {
+        dock.active_frames()
+            .iter()
+            .position(|slot| slot.get().split == h)
     };
-    if msg == 513u32 || msg == 512u32 {
-        MapWindowPoints(h, app().main.get(), &raw mut pt, 1u32);
-        if msg == 513u32 {
+    let Some(index) = index else {
+        return DefSubclassProc(h, msg, wp, lp);
+    };
+    let mut pt = message_point(lp);
+    if msg == 513 || msg == 512 {
+        MapWindowPoints(h, app().main.get(), &mut pt, 1);
+        if msg == 513 && dock.current(ticket) {
             start_drag(
                 h,
-                if (width as i32) != 0 {
-                    DRAG_WIDTH
-                } else {
-                    DRAG_HEIGHT
-                },
-                ref_ as i32,
+                if width { DRAG_WIDTH } else { DRAG_HEIGHT },
+                index as i32,
                 pt,
             );
-            return 0i64;
+            return 0;
         }
     }
     if handle_drag(h, msg, pt) {
-        return 0i64;
+        return 0;
     }
-    return sash_default(h, msg, wp, lp, width);
+    sash_default(h, msg, wp, lp, width)
 }
 
-unsafe fn tab_hit(f: *mut Frame, h: *mut c_void, pt: tagPOINT) -> i32 {
-    if h != (*f).tabs {
-        return (*f).active;
+unsafe fn tab_hit(f: Frame, h: *mut c_void, pt: tagPOINT) -> i32 {
+    if h != f.tabs {
+        return f.active;
     }
-    let mut hit: tagTCHITTESTINFO = tagTCHITTESTINFO {
-        pt: pt,
+    let mut hit = tagTCHITTESTINFO {
+        pt,
         ..Default::default()
     };
-    let i: i32 = SendMessageW(h, (4864 + 13) as u32, 0u64, &raw mut hit as i64) as i32;
-    return (if i >= 0 && i < (*f).n {
-        (*f).ids[i as usize]
-    } else {
-        (-1i32)
-    });
+    let i = SendMessageW(h, 4864 + 13, 0, &raw mut hit as i64);
+    f.panels().get(i as usize).copied().unwrap_or(-1)
 }
 
 unsafe extern "C" fn dock_drag(
@@ -1244,49 +1276,51 @@ unsafe extern "C" fn dock_drag(
     msg: u32,
     wp: u64,
     lp: i64,
-    sid: u64,
-    ref_: u64,
+    _sid: u64,
+    ticket: u64,
 ) -> i64 {
-    sid;
-    let f: *mut Frame = ref_ as *mut Frame;
-    let mut pt: tagPOINT = tagPOINT {
-        x: ((((lp as u64) & 65535u64) as u16) as i16) as i32,
-        y: (((((lp as u64) >> 16) & 65535u64) as u16) as i16) as i32,
+    let dock = DOCK.with(Rc::clone);
+    let Some(f) = dock.frame(ticket, |f| f.title == h || f.tabs == h) else {
+        return DefSubclassProc(h, msg, wp, lp);
     };
-    let mut p: i32 = (*f).active;
-    if msg == 123u32 {
-        if pt.x == (-1i32) && pt.y == (-1i32) {
-            GetCursorPos(&raw mut pt);
+    let mut pt = message_point(lp);
+    if msg == 123 {
+        let p = if pt.x == -1 && pt.y == -1 {
+            GetCursorPos(&mut pt);
+            f.active
         } else {
-            let mut local: tagPOINT = pt;
-            ScreenToClient(h, &raw mut local);
-            p = tab_hit(f, h, local);
-        }
-        if p >= 0 {
+            let mut local = pt;
+            ScreenToClient(h, &mut local);
+            tab_hit(f, h, local)
+        };
+        if p >= 0 && dock.current(ticket) && dock.interactive() {
             window_menu(f, p, pt);
         }
-        return 0i64;
+        return 0;
     }
-    if msg == 513u32 || msg == 519u32 || msg == 512u32 {
-        p = tab_hit(f, h, pt);
-        MapWindowPoints(h, app().main.get(), &raw mut pt, 1u32);
-        if msg == 519u32 && p >= 0 {
-            panel_close(p);
-            return 0i64;
+    if msg == 513 || msg == 519 || msg == 512 {
+        let p = tab_hit(f, h, pt);
+        MapWindowPoints(h, app().main.get(), &mut pt, 1);
+        if !dock.current(ticket) {
+            return 0;
         }
-        if msg == 513u32 && p >= 0 {
+        if msg == 519 && p >= 0 {
+            panel_close(p);
+            return 0;
+        }
+        if msg == 513 && p >= 0 {
             start_drag(h, DRAG_TITLE, p, pt);
-            return 0i64;
+            return 0;
         }
     }
     if handle_drag(h, msg, pt) {
-        return 0i64;
+        return 0;
     }
-    return DefSubclassProc(h, msg, wp, lp);
+    DefSubclassProc(h, msg, wp, lp)
 }
 
 const RAIL_TAB: i32 = 20;
-unsafe fn label_font(side: i32) -> *mut c_void {
+unsafe fn label_font(side: i32) -> Option<gdi::DrawingObject> {
     let mut font: tagLOGFONTW = tagLOGFONTW::default();
     GetObjectW(
         app().font.get(),
@@ -1299,23 +1333,27 @@ unsafe fn label_font(side: i32) -> *mut c_void {
         value
     };
     font.lfHeight = -ui_px(12);
-    return CreateFontIndirectW(&raw mut font);
+    gdi::DrawingObject::from_logfont(font)
 }
 
-unsafe fn draw_rail(f: *mut Frame, p: i32, d: *mut tagDRAWITEMSTRUCT) {
+unsafe fn draw_rail(f: Frame, p: i32, d: &tagDRAWITEMSTRUCT) {
     let dock = DOCK.with(Rc::clone);
-    let mut r: tagRECT = (*d).rcItem;
-    let dc: *mut c_void = (*d).hDC;
-    let saved: i32 = SaveDC(dc);
+    let mut r: tagRECT = d.rcItem;
+    let dc: *mut c_void = d.hDC;
+    // Declare the selected font first, so it outlives the DC restoration.
+    let font;
+    let Some(_saved) = gdi::SavedDc::save(dc) else {
+        return;
+    };
     SetDCBrushColor(dc, ui_colors().border);
     FillRect(dc, &raw mut r, GetStockObject(18));
     InflateRect(&raw mut r, -ui_px(1), -ui_px(1));
     SetDCBrushColor(
         dc,
-        if ((*d).itemState & 1u32) != 0 {
+        if (d.itemState & 1u32) != 0 {
             ui_colors().pressed
         } else {
-            (if (*d).hwndItem == dock.hot.get() {
+            (if d.hwndItem == dock.hot.get() {
                 ui_colors().hover
             } else {
                 ui_colors().inactive
@@ -1323,7 +1361,7 @@ unsafe fn draw_rail(f: *mut Frame, p: i32, d: *mut tagDRAWITEMSTRUCT) {
         },
     );
     FillRect(dc, &raw mut r, GetStockObject(18));
-    if ((*d).itemState & 16u32) != 0 {
+    if (d.itemState & 16u32) != 0 {
         DrawFocusRect(dc, &raw mut r);
     }
     let height: i32 = r.bottom - r.top;
@@ -1338,7 +1376,7 @@ unsafe fn draw_rail(f: *mut Frame, p: i32, d: *mut tagDRAWITEMSTRUCT) {
         let y: i32 = if height < ui_px(32) {
             (((r.top + r.bottom) - ui_px(16)) / 2)
         } else {
-            (if (*f).side != 0 {
+            (if f.side != 0 {
                 (r.top + ui_px(5))
             } else {
                 (r.bottom - ui_px(21))
@@ -1352,9 +1390,9 @@ unsafe fn draw_rail(f: *mut Frame, p: i32, d: *mut tagDRAWITEMSTRUCT) {
         );
     }
     if height >= ui_px(40) {
-        let font: *mut c_void = label_font((*f).side);
-        if !font.is_null() {
-            SelectObject(dc, font);
+        font = label_font(f.side);
+        if let Some(ref font) = font {
+            SelectObject(dc, font.raw());
             SetBkMode(dc, 1);
             SetTextColor(dc, ui_colors().text);
             SetTextAlign(dc, (0 | 0) as u32);
@@ -1362,15 +1400,9 @@ unsafe fn draw_rail(f: *mut Frame, p: i32, d: *mut tagDRAWITEMSTRUCT) {
             let mut extent: tagSIZE = tagSIZE::default();
             let n: i32 = lstrlenW(label);
             GetTextExtentPoint32W(dc, label, n, &raw mut extent);
-            let x: i32 = (r.left
-                + r.right
-                + (if (*f).side != 0 {
-                    extent.cy
-                } else {
-                    (-extent.cy)
-                }))
-                / 2;
-            let y: i32 = if (*f).side != 0 {
+            let x: i32 =
+                (r.left + r.right + (if f.side != 0 { extent.cy } else { (-extent.cy) })) / 2;
+            let y: i32 = if f.side != 0 {
                 (r.top + ui_px(25))
             } else {
                 (r.bottom - ui_px(25))
@@ -1385,12 +1417,8 @@ unsafe fn draw_rail(f: *mut Frame, p: i32, d: *mut tagDRAWITEMSTRUCT) {
                 n as u32,
                 null_mut::<i32>(),
             );
-            RestoreDC(dc, saved);
-            DeleteObject(font);
-            return;
         }
     }
-    RestoreDC(dc, saved);
 }
 
 unsafe extern "C" fn rail_proc(
@@ -1402,8 +1430,10 @@ unsafe extern "C" fn rail_proc(
     ref_: u64,
 ) -> i64 {
     let dock = DOCK.with(Rc::clone);
-    let f: *mut Frame = ref_ as *mut Frame;
-    let p: i32 = sid as i32;
+    let p = sid as i32;
+    let Some(f) = dock.frame(ref_, |f| f.buttons.get(sid as usize) == Some(&h)) else {
+        return DefSubclassProc(h, msg, wp, lp);
+    };
     if msg == 512u32 && dock.hot.get() != h {
         if !dock.hot.get().is_null() {
             InvalidateRect(dock.hot.get(), null_mut::<tagRECT>(), 0);
@@ -1431,75 +1461,30 @@ unsafe extern "C" fn rail_proc(
             pt = tagPOINT::default();
             ClientToScreen(h, &raw mut pt);
         }
-        window_menu(f, p, pt);
+        if dock.interactive() && f.rail && f.panels().contains(&p) {
+            window_menu(f, p, pt);
+        }
         return 0i64;
     }
-    if msg == 519u32 {
+    if msg == 519u32 && f.rail && f.panels().contains(&p) {
         panel_close(p);
         return 0i64;
     }
     return DefSubclassProc(h, msg, wp, lp);
 }
 
-unsafe fn display_rail(f: *mut Frame, w: i32, h: i32) {
-    let mut show: [bool; 12] = [false; 12];
-    let mut top: i32 = ui_px(2);
-    if (*f).rail {
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < (*f).n {
-                {
-                    let p: i32 = (*f).ids[i as usize];
-                    show[p as usize] = true;
-                    let mut button: *mut c_void = (*f).buttons[p as usize];
-                    if button.is_null() {
-                        button = {
-                            let value = control(
-                                (*f).host,
-                                wide_ptr!("BUTTON"),
-                                panel_title(p),
-                                (11 | 65536) as u32,
-                                RAIL_TAB + p,
-                            );
-                            (*f).buttons[p as usize] = value;
-                            value
-                        };
-                        if button.is_null() {
-                            {
-                                i += 1;
-                                continue 'cycle1;
-                            }
-                        }
-                        SetWindowSubclass(button, rail_proc, p as u64, f as u64);
-                        theme_control(button);
-                        control_tip((*f).tips, (*f).host, button, panel_title(p));
-                    }
-                    let span: i32 = fmin(
-                        ui_px(36 + 7 * lstrlenW(panel_title(p))) as f64,
-                        ((h - top) / ((*f).n - i)) as f64,
-                    ) as i32;
-                    position(
-                        button,
-                        ui_px(1),
-                        top,
-                        w - ui_px(2),
-                        span - ui_px(2),
-                        span > ui_px(2),
-                    );
-                    top += span;
-                }
-                i += 1;
-            }
-        }
+impl Frame {
+    fn panels(&self) -> &[i32] {
+        &self.ids[..(self.n as usize).min(self.ids.len())]
     }
-    {
-        let mut i: i32 = 0;
-        while i < PANEL_COUNT {
-            if !(*f).buttons[i as usize].is_null() && !show[i as usize] {
-                ShowWindow((*f).buttons[i as usize], 0);
-            }
-            i += 1;
-        }
+
+    fn matches(&self, other: Self) -> bool {
+        self.host == other.host
+            && self.side == other.side
+            && self.group == other.group
+            && self.active == other.active
+            && self.rail == other.rail
+            && self.panels() == other.panels()
     }
 }
 
@@ -1508,616 +1493,719 @@ unsafe extern "C" fn dock_host(
     msg: u32,
     wp: u64,
     lp: i64,
-    sid: u64,
-    ref_: u64,
+    _sid: u64,
+    ticket: u64,
 ) -> i64 {
     let dock = DOCK.with(Rc::clone);
-    sid;
-    let f: *mut Frame = ref_ as *mut Frame;
-    if (msg == 43u32
-        && wp >= (RAIL_TAB as u64)
-        && wp < ((RAIL_TAB + PANEL_COUNT) as u64)
-        && lp != 0)
-    {
-        draw_rail(f, (wp as i32) - RAIL_TAB, lp as *mut tagDRAWITEMSTRUCT);
-        return 1i64;
-    }
-    if msg == 273u32 && !dock.arranging.get() {
-        let p: i32 = (((wp & 65535u64) as u16) as i32) - RAIL_TAB;
-        if (((*f).rail as i32) != 0
-            && p >= 0
-            && p < PANEL_COUNT
-            && (lp as *mut c_void) == (*f).buttons[p as usize]
-            && ((((wp >> 16) & 65535u64) as u16) as i32) == 0)
-        {
-            panel(p);
-            return 0i64;
-        }
-        if (lp as *mut c_void) == (*f).close {
-            panel_close((*f).active);
-            return 0i64;
-        }
-        if (lp as *mut c_void) == (*f).hide {
-            setbool(
-                dock_at(dock.layout.get(), (*f).side),
-                c"collapsed".as_ptr().cast_mut(),
-                !(*f).rail,
-            );
-            apply_change(true);
-            return 0i64;
-        }
-    }
-    if msg == 78u32 && !dock.arranging.get() {
-        let n: *mut tagNMHDR = lp as *mut tagNMHDR;
-        if (*n).hwndFrom == (*f).tabs && (*n).code == (-551i32 as u32) {
-            let index: i32 = SendMessageW((*f).tabs, (4864 + 11) as u32, 0u64, 0i64) as i32;
-            if index >= 0 && index < (*f).n {
-                panel((*f).ids[index as usize]);
-            }
-            return 0i64;
-        }
-    }
-    return DefSubclassProc(h, msg, wp, lp);
-}
-
-unsafe fn make_frame(index: i32) {
-    let dock = DOCK.with(Rc::clone);
-    let f: *mut Frame = dock.frames[index as usize].as_ptr();
-    if !(*f).host.is_null() {
-        return;
-    }
-    (*f).host = control(
-        app().main.get(),
-        wide_ptr!("STATIC"),
-        wide_ptr!(""),
-        (33554432 | 256) as u32,
-        0,
-    );
-    SetWindowSubclass((*f).host, dock_host, 1u64, f as u64);
-    (*f).title = control(
-        (*f).host,
-        wide_ptr!("STATIC"),
-        wide_ptr!(""),
-        ((((512 | 256) | 16384) | 12) | 128) as u32,
-        1,
-    );
-    (*f).tabs = control(
-        (*f).host,
-        wide_ptr!("SysTabControl32"),
-        wide_ptr!(""),
-        (0 | 32768) as u32,
-        2,
-    );
-    SendMessageW(
-        (*f).tabs,
-        (4864 + 43) as u32,
-        0u64,
-        (((((((5u64 & 65535u64) as u16) as u32) | ((((3u64 & 65535u64) as u16) as u32) << 16))
-            as i32) as u32) as i64),
-    );
-    SetWindowSubclass((*f).title, dock_drag, 1u64, f as u64);
-    SetWindowSubclass((*f).tabs, dock_drag, 1u64, f as u64);
-    (*f).close = control((*f).host, wide_ptr!("BUTTON"), wide_ptr!("×"), 0u32, 3);
-    (*f).hide = control((*f).host, wide_ptr!("BUTTON"), wide_ptr!(""), 0u32, 4);
-    (*f).tips = CreateWindowExW(
-        0u32,
-        wide_ptr!("tooltips_class32"),
-        null_mut::<u16>(),
-        2147483648u32 | 1u32,
-        2147483648u32 as i32,
-        2147483648u32 as i32,
-        2147483648u32 as i32,
-        2147483648u32 as i32,
-        (*f).host,
-        null_mut::<c_void>(),
-        app().instance.get(),
-        null_mut::<c_void>(),
-    );
-    control_tip((*f).tips, (*f).host, (*f).close, wide_ptr!("Close"));
-    control_tip(
-        (*f).tips,
-        (*f).host,
-        (*f).hide,
-        wide_ptr!("Auto Hide (collapse to the edge)"),
-    );
-    (*f).split = control(
-        app().main.get(),
-        wide_ptr!("STATIC"),
-        wide_ptr!(""),
-        256u32,
-        0,
-    );
-    SetWindowSubclass((*f).split, sash_proc, 2u64, index as u64);
-    theme_apply((*f).host);
-}
-
-unsafe fn layout_tabs(f: *mut Frame, g: *mut Json) {
-    let ids: *mut Json = get(g, c"ids".as_ptr().cast_mut());
-    let mut n: i32 = 0;
-    let mut active: i32 = 0;
-    let mut prev: i32 = SendMessageW((*f).tabs, (4864 + 4) as u32, 0u64, 0i64) as i32;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(ids) {
-            {
-                let p: i32 = panel_number(str(at(ids, i)));
-                if p < 0 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if p == (*f).active {
-                    active = n;
-                }
-                if n >= prev || (*f).ids[n as usize] != p {
-                    let mut item: tagTCITEMW = tagTCITEMW {
-                        mask: 1u32,
-                        pszText: PANELS[p as usize].label,
-                        ..Default::default()
-                    };
-                    SendMessageW(
-                        (*f).tabs,
-                        (if n >= prev { (4864 + 62) } else { (4864 + 61) }) as u32,
-                        n as u64,
-                        &raw mut item as i64,
-                    );
-                }
-                (*f).ids[{
-                    let old = n;
-                    n += 1;
-                    old
-                } as usize] = p;
-            }
-            i += 1;
-        }
-    }
-    while prev > n {
-        (SendMessageW(
-            (*f).tabs,
-            (4864 + 8) as u32,
-            {
-                prev -= 1;
-                prev
-            } as u64,
-            0i64,
-        ) as i32);
-    }
-    (*f).n = n;
-    if (SendMessageW((*f).tabs, (4864 + 11) as u32, 0u64, 0i64) as i32) != active {
-        (SendMessageW((*f).tabs, (4864 + 12) as u32, active as u64, 0i64) as i32);
-    }
-}
-
-unsafe fn layout_frame(
-    index: i32,
-    group: *mut Json,
-    side: i32,
-    g: i32,
-    mut r: tagRECT,
-    rail: bool,
-    divider: bool,
-) {
-    let dock = DOCK.with(Rc::clone);
-    make_frame(index);
-    let f: *mut Frame = dock.frames[index as usize].as_ptr();
-    (*f).area = r;
-    (*f).active = active_panel(group);
-    (*f).side = side;
-    (*f).group = g;
-    (*f).rail = rail;
-    layout_tabs(f, group);
-    let w: i32 = r.right - r.left;
-    let h: i32 = r.bottom - r.top;
-    let top: i32 = if (rail as i32) != 0 {
-        ui_px(25)
-    } else {
-        (fmin(
-            h as f64,
-            (if (*f).n > 1 { ui_px(53) } else { ui_px(26) }) as f64,
-        ) as i32)
+    let Some(f) = dock.frame(ticket, |f| f.host == h) else {
+        return DefSubclassProc(h, msg, wp, lp);
     };
-    SetWindowTextW((*f).title, panel_title((*f).active));
-    SetWindowTextW(
-        (*f).hide,
-        if side != 0 {
-            wide_ptr!("›")
-        } else {
-            wide_ptr!("‹")
-        },
-    );
-    position((*f).title, ui_px(5), 0, w - ui_px(59), ui_px(25), !rail);
-    position(
-        (*f).close,
-        w - ui_px(25),
-        ui_px(1),
-        ui_px(23),
-        ui_px(23),
-        !rail,
-    );
-    position(
-        (*f).hide,
-        w - ui_px(50),
-        ui_px(1),
-        ui_px(23),
-        ui_px(23),
-        !rail,
-    );
-    display_rail(f, w, h);
-    position(
-        (*f).tabs,
-        ui_px(1),
-        ui_px(26),
-        w - ui_px(2),
-        ui_px(27),
-        !rail && (*f).n > 1,
-    );
-    position(
-        (*f).host,
-        r.left,
-        r.top,
-        w,
-        if (rail as i32) != 0 { h } else { top },
-        true,
-    );
-    position(
-        (*f).split,
-        r.left,
-        r.bottom,
-        w,
-        ui_px(5),
-        !rail && (divider as i32) != 0,
-    );
-    if !rail && w > 0 && h > top {
-        r.top += top;
-        let p: i32 = (*f).active;
-        browser_init(p, app().main.get());
-        browser_position(p, r, true);
-        if !dock.shown.get()[p as usize] {
-            browser_refresh(p, true);
+    if msg == 43 && (RAIL_TAB as u64..(RAIL_TAB + PANEL_COUNT) as u64).contains(&wp) && lp != 0 {
+        // SAFETY: WM_DRAWITEM supplies a DRAWITEMSTRUCT for this dispatch.
+        let draw = &*(lp as *const tagDRAWITEMSTRUCT);
+        let p = wp as i32 - RAIL_TAB;
+        if !draw.hwndItem.is_null() && draw.hwndItem == f.buttons[p as usize] {
+            draw_rail(f, p, draw);
+            return 1;
         }
-        dock.shown.as_array_of_cells()[p as usize].set(true);
     }
-}
-
-unsafe fn dock_sections(groups: *mut Json, indexes: *mut i32, weight: *mut f64) -> i32 {
-    let mut n: i32 = 0;
-    (*weight) = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(groups) {
-            {
-                let g: *mut Json = at(groups, i);
-                if active_panel(g) < 0 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
+    if msg == 273 && dock.interactive() && lp != 0 && (wp >> 16) as u16 == 0 {
+        let p = wp as u16 as i32 - RAIL_TAB;
+        let control = lp as *mut c_void;
+        if f.rail && f.panels().contains(&p) && f.buttons.get(p as usize) == Some(&control) {
+            panel(p);
+            return 0;
+        }
+        if control == f.close {
+            panel_close(f.active);
+            return 0;
+        }
+        if control == f.hide {
+            dock.edit(|mut layout| side_mut(&mut layout, f.side).set_flag(c"collapsed", !f.rail));
+            apply_change(true);
+            return 0;
+        }
+    }
+    if msg == 78 && dock.interactive() && lp != 0 {
+        // SAFETY: only the WM_NOTIFY header is needed, before any send.
+        let n = lp as *const tagNMHDR;
+        if (*n).hwndFrom == f.tabs && (*n).code == -551i32 as u32 && !f.tabs.is_null() {
+            let index = SendMessageW(f.tabs, 4864 + 11, 0, 0) as usize;
+            if let Some(&p) = f.panels().get(index) {
+                if dock.frame(ticket, |now| f.matches(now)).is_some() {
+                    panel(p);
                 }
-                (*indexes.offset({
-                    let old = n;
-                    n += 1;
-                    old
-                } as isize)) = i;
-                *weight += num(g, c"size".as_ptr().cast_mut());
             }
-            i += 1;
+            return 0;
         }
     }
-    return n;
+    DefSubclassProc(h, msg, wp, lp)
 }
 
-unsafe fn read_layout() {
-    let dock = DOCK.with(Rc::clone);
-    let saved: *mut Json = get(app().prefs.get(), c"sideWindows".as_ptr().cast_mut());
-    let stamp: u64 = json_stamp(0u64, saved);
-    if !dock.layout.get().is_null() && stamp == dock.stamp.get() {
+impl Arrangement<'_> {
+    // Windows keeps only the lifetime ticket. Each callback must find its
+    // own handle among the current frames on this thread.
+    unsafe fn make_frame(&self, slot: &Cell<Frame>) -> Option<Frame> {
+        let mut f = slot.get();
+        if !f.host.is_null() {
+            return Some(f);
+        }
+        f.host = control(
+            app().main.get(),
+            wide_ptr!("STATIC"),
+            wide_ptr!(""),
+            33554432 | 256,
+            0,
+        );
+        slot.set(f);
+        if !self.current() || f.host.is_null() {
+            return None;
+        }
+        SetWindowSubclass(f.host, dock_host, 1, self.ticket);
+        f.title = control(
+            f.host,
+            wide_ptr!("STATIC"),
+            wide_ptr!(""),
+            512 | 256 | 16384 | 12 | 128,
+            1,
+        );
+        f.tabs = control(
+            f.host,
+            wide_ptr!("SysTabControl32"),
+            wide_ptr!(""),
+            32768,
+            2,
+        );
+        if !self.current() {
+            return None;
+        }
+        SendMessageW(f.tabs, 4864 + 43, 0, 5 | (3 << 16));
+        SetWindowSubclass(f.title, dock_drag, 1, self.ticket);
+        SetWindowSubclass(f.tabs, dock_drag, 1, self.ticket);
+        f.close = control(f.host, wide_ptr!("BUTTON"), wide_ptr!("×"), 0, 3);
+        f.hide = control(f.host, wide_ptr!("BUTTON"), wide_ptr!(""), 0, 4);
+        f.tips = CreateWindowExW(
+            0,
+            wide_ptr!("tooltips_class32"),
+            null_mut(),
+            2147483648 | 1,
+            i32::MIN,
+            i32::MIN,
+            i32::MIN,
+            i32::MIN,
+            f.host,
+            null_mut(),
+            app().instance.get(),
+            null_mut(),
+        );
+        control_tip(f.tips, f.host, f.close, wide_ptr!("Close"));
+        control_tip(
+            f.tips,
+            f.host,
+            f.hide,
+            wide_ptr!("Auto Hide (collapse to the edge)"),
+        );
+        if !self.current() {
+            return None;
+        }
+        f.split = control(app().main.get(), wide_ptr!("STATIC"), wide_ptr!(""), 256, 0);
+        slot.set(f);
+        if !self.current() {
+            return None;
+        }
+        SetWindowSubclass(f.split, sash_proc, 2, self.ticket);
+        theme_apply(f.host);
+        self.current().then_some(f)
+    }
+
+    unsafe fn layout_tabs(&self, f: &mut Frame, group: &DockGroup) {
+        let mut prev = SendMessageW(f.tabs, 4864 + 4, 0, 0).max(0) as usize;
+        let mut active = 0;
+        for (i, &p) in group.panels.iter().enumerate() {
+            if !self.current() {
+                return;
+            }
+            if p == group.active {
+                active = i
+            }
+            if i >= prev || f.ids[i] != p {
+                let mut item = tagTCITEMW {
+                    mask: 1,
+                    pszText: PANELS[p as usize].label,
+                    ..Default::default()
+                };
+                SendMessageW(
+                    f.tabs,
+                    4864 + if i >= prev { 62 } else { 61 },
+                    i as u64,
+                    &raw mut item as i64,
+                );
+            }
+            f.ids[i] = p;
+        }
+        f.n = group.panels.len() as i32;
+        while prev > group.panels.len() && self.current() {
+            prev -= 1;
+            if SendMessageW(f.tabs, 4864 + 8, prev as u64, 0) == 0 {
+                break;
+            }
+        }
+        if self.current()
+            && SendMessageW(f.tabs, 4864 + 11, 0, 0) != active as i64
+            && self.current()
+        {
+            SendMessageW(f.tabs, 4864 + 12, active as u64, 0);
+        }
+    }
+
+    unsafe fn display_rail(&self, slot: &Cell<Frame>, f: &mut Frame, w: i32, h: i32) {
+        let mut show = [false; PANEL_COUNT as usize];
+        let mut top = ui_px(2);
+        if f.rail {
+            for i in 0..f.n as usize {
+                if !self.current() {
+                    return;
+                }
+                let p = f.ids[i];
+                show[p as usize] = true;
+                let mut button = f.buttons[p as usize];
+                if button.is_null() {
+                    button = control(
+                        f.host,
+                        wide_ptr!("BUTTON"),
+                        panel_title(p),
+                        11 | 65536,
+                        RAIL_TAB + p,
+                    );
+                    if button.is_null() || !self.current() {
+                        continue;
+                    }
+                    f.buttons[p as usize] = button;
+                    slot.set(*f);
+                    SetWindowSubclass(button, rail_proc, p as u64, self.ticket);
+                    theme_control(button);
+                    control_tip(f.tips, f.host, button, panel_title(p));
+                }
+                let span =
+                    ui_px(36 + 7 * lstrlenW(panel_title(p))).min((h - top) / (f.n - i as i32));
+                self.position(
+                    button,
+                    ui_px(1),
+                    top,
+                    w - ui_px(2),
+                    span - ui_px(2),
+                    span > ui_px(2),
+                );
+                top += span;
+            }
+        }
+        for (button, shown) in f.buttons.into_iter().zip(show) {
+            if self.current() && !button.is_null() && !shown {
+                ShowWindow(button, 0);
+            }
+        }
+    }
+
+    unsafe fn layout_frame(
+        &self,
+        group: &DockGroup,
+        side: i32,
+        mut r: tagRECT,
+        rail: bool,
+        divider: bool,
+    ) {
+        let dock = self.dock;
+        let index = dock.count.get();
+        let Some(slot) = dock.frames.get(index as usize) else {
+            return;
+        };
+        dock.count.set(index + 1);
+        let Some(mut f) = self.make_frame(slot) else {
+            return;
+        };
+        f.area = r;
+        f.active = group.active;
+        f.side = side;
+        f.group = group.index;
+        f.rail = rail;
+        self.layout_tabs(&mut f, group);
+        if !self.current() {
+            return;
+        }
+        slot.set(f);
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        let top = if rail {
+            ui_px(25)
+        } else {
+            h.min(ui_px(if f.n > 1 { 53 } else { 26 }))
+        };
+        SetWindowTextW(f.title, panel_title(f.active));
+        if !self.current() {
+            return;
+        }
+        SetWindowTextW(
+            f.hide,
+            if side != 0 {
+                wide_ptr!("›")
+            } else {
+                wide_ptr!("‹")
+            },
+        );
+        self.position(f.title, ui_px(5), 0, w - ui_px(59), ui_px(25), !rail);
+        self.position(
+            f.close,
+            w - ui_px(25),
+            ui_px(1),
+            ui_px(23),
+            ui_px(23),
+            !rail,
+        );
+        self.position(f.hide, w - ui_px(50), ui_px(1), ui_px(23), ui_px(23), !rail);
+        self.display_rail(slot, &mut f, w, h);
+        self.position(
+            f.tabs,
+            ui_px(1),
+            ui_px(26),
+            w - ui_px(2),
+            ui_px(27),
+            !rail && f.n > 1,
+        );
+        self.position(f.host, r.left, r.top, w, if rail { h } else { top }, true);
+        self.position(f.split, r.left, r.bottom, w, ui_px(5), !rail && divider);
+        if self.current() && !rail && w > 0 && h > top {
+            r.top += top;
+            let p = f.active;
+            browser_init(p, app().main.get());
+            if !self.current() {
+                return;
+            }
+            browser_position(p, r, true);
+            if self.current() && !dock.shown.get()[p as usize] {
+                browser_refresh(p, true);
+            }
+            dock.shown.as_array_of_cells()[p as usize].set(true);
+        }
+    }
+}
+
+// Layout is calculated from values, so a control can send a nested message
+// without invalidating a JSON row used by the rest of the pass.
+struct DockGroup {
+    index: i32,
+    active: i32,
+    panels: Vec<i32>,
+    tab_count: i32,
+    size: f64,
+}
+
+impl DockGroup {
+    fn share(&self, rail: bool) -> f64 {
+        if rail {
+            self.tab_count as f64
+        } else {
+            self.size
+        }
+    }
+}
+
+#[derive(Default)]
+struct DockSide {
+    groups: Vec<DockGroup>,
+    rail: bool,
+    width: i32,
+}
+
+impl DockSide {
+    fn read(layout: PlanRef<'_>, side: i32) -> Self {
+        let dock = side_at(layout, side);
+        let groups: Vec<_> = dock
+            .field(c"groups")
+            .children()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                let active = active_panel(row)?;
+                let ids = row.field(c"ids");
+                Some(DockGroup {
+                    index: index as i32,
+                    active,
+                    panels: ids
+                        .children()
+                        .filter_map(|v| panel_number(v.as_text()))
+                        .take(PANELS.len())
+                        .collect(),
+                    tab_count: ids.count(),
+                    size: row.num(c"size"),
+                })
+            })
+            .take(PANELS.len())
+            .collect();
+        let rail = dock.flag(c"collapsed");
+        let width = if groups.is_empty() {
+            0
+        } else if rail {
+            ui_px(26)
+        } else {
+            ui_px(5 + dock.num(c"width") as i32)
+        };
+        Self {
+            groups,
+            rail,
+            width,
+        }
+    }
+
+    fn fit(sides: &mut [Self; 2], width: i32) {
+        let space = width.saturating_sub(ui_px(175)).max(0);
+        if sides[0].width + sides[1].width <= space {
+            return;
+        }
+        for i in 0..2 {
+            let other = sides[1 - i].width;
+            let side = &mut sides[i];
+            if side.width != 0 && !side.rail {
+                side.width = side.width.min(ui_px(175).max(space - other));
+            }
+        }
+        for i in 0..2 {
+            if sides[0].width + sides[1].width <= space {
+                break;
+            }
+            if sides[i].width != 0 {
+                sides[i].rail = true;
+                sides[i].width = ui_px(26);
+            }
+        }
+        for i in 0..2 {
+            if sides[0].width + sides[1].width <= space {
+                break;
+            }
+            sides[i].width = 0;
+        }
+    }
+
+    fn heights(&self, height: i32, gap: i32) -> Vec<i32> {
+        let n = self.groups.len() as i32;
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut available = (height - (n - 1) * gap).max(0);
+        let min_height = ui_px(120).min(available / n);
+        let mut remaining: f64 = self.groups.iter().map(|g| g.share(self.rail)).sum();
+        self.groups
+            .iter()
+            .enumerate()
+            .map(|(i, g)| {
+                let share = g.share(self.rail);
+                let after = n - i as i32 - 1;
+                let h = if after == 0 {
+                    available
+                } else {
+                    let portion = (available as f64 * share / remaining).round() as i32;
+                    portion.clamp(min_height, available - min_height * after)
+                };
+                available -= h;
+                remaining -= share;
+                h
+            })
+            .collect()
+    }
+}
+
+unsafe fn read_layout(dock: &DockUI) {
+    let prefs = PlanRef::from_raw(app().prefs.get());
+    let saved = prefs.field(c"sideWindows");
+    let stamp = saved.stamp(0);
+    if dock.layout.borrow().is_some() && stamp == dock.stamp.get() {
         return;
     }
     dock.stamp.set(stamp);
-    drop(dock.layout.get());
-    dock.layout.set(dock_layout(saved));
-    if is(
-        app().prefs.get(),
-        c"toolbarMode".as_ptr().cast_mut(),
-        c"dropdown".as_ptr().cast_mut(),
-    ) {
-        dock_show(dock.layout.get(), P_PALETTE, false);
+    dock.load(saved, prefs.is(c"toolbarMode", c"dropdown"));
+}
+
+impl Arrangement<'_> {
+    unsafe fn arrange(&self, mut area: tagRECT) -> tagRECT {
+        let dock = self.dock;
+        read_layout(dock);
+        dock.bounds.set(area);
+        let mut sides = if app().side.get() {
+            dock.read(|layout| [0, 1].map(|i| DockSide::read(layout, i)))
+        } else {
+            Default::default()
+        };
+        let height = area.bottom.saturating_sub(area.top).max(1);
+        DockSide::fit(&mut sides, area.right.saturating_sub(area.left));
+        let mut visible = [false; PANEL_COUNT as usize];
+        dock.count.set(0);
+        for (i, side) in sides.iter().enumerate() {
+            let w = side.width;
+            let x = if i != 0 {
+                area.right.saturating_sub(w)
+            } else {
+                area.left
+            };
+            let edge = if w != 0 && !side.rail { ui_px(5) } else { 0 };
+            self.position(
+                dock.edges.get()[i],
+                if i != 0 {
+                    x
+                } else {
+                    x.saturating_add(w - edge)
+                },
+                area.top,
+                edge,
+                height,
+                edge > 0,
+            );
+            if w == 0 {
+                continue;
+            }
+            let left = x + if i != 0 { edge } else { 0 };
+            let right = left + (w - edge);
+            let mut top = area.top;
+            let gap = if side.rail { 0 } else { ui_px(5) };
+            for (j, (group, h)) in side
+                .groups
+                .iter()
+                .zip(side.heights(height, gap))
+                .enumerate()
+            {
+                if !self.current() {
+                    return area;
+                }
+                let r = tagRECT {
+                    left,
+                    top,
+                    right,
+                    bottom: top.saturating_add(h),
+                };
+                self.layout_frame(group, i as i32, r, side.rail, j + 1 < side.groups.len());
+                visible[group.active as usize] =
+                    !side.rail && h > if group.panels.len() > 1 { 53 } else { 26 };
+                top = r.bottom.saturating_add(gap);
+            }
+        }
+        for slot in dock.frames.iter().skip(dock.count.get() as usize) {
+            let f = slot.get();
+            for h in [f.host, f.split] {
+                if self.current() && !h.is_null() {
+                    ShowWindow(h, 0);
+                }
+            }
+        }
+        for (p, show) in visible.into_iter().enumerate() {
+            if !self.current() {
+                return area;
+            }
+            if !show && dock.shown.get()[p] {
+                browser_position(p as i32, tagRECT::default(), false);
+            }
+            dock.shown.as_array_of_cells()[p].set(show);
+        }
+        area.left += sides[0].width;
+        area.right -= sides[1].width;
+        area
     }
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn dock_arrange(mut area: tagRECT) -> tagRECT {
+pub unsafe extern "C" fn dock_arrange(area: tagRECT) -> tagRECT {
     let dock = DOCK.with(Rc::clone);
-    if !dock.ready.get() || (dock.arranging.get() as i32) != 0 {
+    let result = {
+        let Some(arrangement) = Arrangement::begin(&dock) else {
+            return area;
+        };
+        arrangement.arrange(area)
+    };
+    // A synchronous notification may have asked to reset these controls.
+    // Finish the current send and end its borrows before destroying them.
+    if let Some(restart) = dock.pending.take() {
+        change_docks(&dock, restart);
         return area;
     }
-    dock.arranging.set(true);
-    read_layout();
-    dock.bounds.set(area);
-    let mut n: [i32; 2] = [0; 2];
-    let mut groups: [[i32; 12]; 2] = [[0; 12]; 2];
-    let mut widths: [i32; 2] = [0; 2];
-    let height: i32 = fmax(1.0f64, (area.bottom - area.top) as f64) as i32;
-    let mut weight: [f64; 2] = [0.0; 2];
-    let mut rail: [bool; 2] = [false; 2];
-    let mut visible0: [bool; 12] = [false; 12];
-    if app().side.get() {
-        {
-            let mut i: i32 = 0;
-            while i < 2 {
-                {
-                    let d: *mut Json = dock_at(dock.layout.get(), i);
-                    n[i as usize] = dock_sections(
-                        get(d, c"groups".as_ptr().cast_mut()),
-                        (&raw mut groups as *mut [i32; 12]).offset(i as isize) as *mut i32,
-                        (&raw mut weight as *mut f64).offset(i as isize),
-                    );
-                    rail[i as usize] = flag(d, c"collapsed".as_ptr().cast_mut());
-                    widths[i as usize] = if n[i as usize] != 0 {
-                        ui_px(if (rail[i as usize] as i32) != 0 {
-                            26
-                        } else {
-                            (5 + (num(d, c"width".as_ptr().cast_mut()) as i32))
-                        })
-                    } else {
-                        0
-                    };
+    result
+}
+
+unsafe fn change_docks(dock: &DockUI, init: bool) {
+    if !editor_available() {
+        return;
+    }
+    if dock.changing.get() {
+        if !init {
+            dock.pending.set(Some(false));
+        }
+        return;
+    }
+    if dock.arranging.get() {
+        dock.ready.set(false);
+        dock.pending.set(Some(init));
+        return;
+    }
+    let _busy = EditorGuard::enter();
+    dock.changing.set(true);
+    dock.ready.set(false);
+    if dock.generation.replace(0) != 0 {
+        stop_drag(false);
+        KillTimer(app().main.get(), 8);
+        browser_dispose();
+        for slot in &dock.frames {
+            let f = slot.take();
+            // Destroying the host also destroys its tab, buttons and
+            // owned tooltip. The splitter is a sibling of the host.
+            for h in [f.host, f.split] {
+                if !h.is_null() {
+                    DestroyWindow(h);
                 }
-                i += 1;
             }
         }
-        let space: i32 = fmax(0.0f64, (area.right - area.left - ui_px(175)) as f64) as i32;
-        if widths[0] + widths[1] > space {
-            {
-                let mut i: i32 = 0;
-                while i < 2 {
-                    if widths[i as usize] != 0 && !rail[i as usize] {
-                        widths[i as usize] = fmin(
-                            widths[i as usize] as f64,
-                            fmax(ui_px(175) as f64, (space - widths[(1 - i) as usize]) as f64),
-                        ) as i32;
-                    }
-                    i += 1;
+        for edge in dock.edges.take() {
+            if !edge.is_null() {
+                DestroyWindow(edge);
+            }
+        }
+        dock.reset();
+    }
+    if init && dock.pending.get().is_none() {
+        if let Some(ticket) = next_dock_ticket() {
+            dock.generation.set(ticket);
+            read_layout(dock);
+            for slot in dock.edges.as_array_of_cells() {
+                let h = control(app().main.get(), wide_ptr!("STATIC"), wide_ptr!(""), 256, 0);
+                slot.set(h);
+                if !h.is_null() {
+                    SetWindowSubclass(h, sash_proc, 1, ticket);
                 }
             }
-            {
-                let mut i: i32 = 0;
-                while (i < 2 && widths[0] + widths[1] > space) {
-                    if widths[i as usize] != 0 {
-                        rail[i as usize] = true;
-                        widths[i as usize] = ui_px(26);
-                    }
-                    i += 1;
-                }
-            }
-            {
-                let mut i: i32 = 0;
-                while (i < 2 && widths[0] + widths[1] > space) {
-                    widths[i as usize] = 0;
-                    i += 1;
-                }
-            }
+            dock.ready.set(dock.pending.get().is_none());
         }
     }
-    dock.count.set(0);
-    {
-        let mut i: i32 = 0;
-        'cycle5: while i < 2 {
-            {
-                let w: i32 = widths[i as usize];
-                let x: i32 = if i != 0 { (area.right - w) } else { area.left };
-                let edge: i32 = if w != 0 && !rail[i as usize] {
-                    ui_px(5)
-                } else {
-                    0
-                };
-                position(
-                    dock.edges.get()[i as usize],
-                    if i != 0 { x } else { ((x + w) - edge) },
-                    area.top,
-                    edge,
-                    height,
-                    edge > 0,
-                );
-                if w == 0 {
-                    {
-                        i += 1;
-                        continue 'cycle5;
-                    }
-                }
-                let left: i32 = x + (if i != 0 { edge } else { 0 });
-                let right: i32 = (left + w) - edge;
-                let mut top: i32 = area.top;
-                if rail[i as usize] {
-                    weight[i as usize] = 0.0f64;
-                    {
-                        let mut j: i32 = 0;
-                        while (j < n[i as usize]) {
-                            weight[i as usize] += count(get(
-                                at(
-                                    groups_at(dock.layout.get(), i),
-                                    *((&raw mut groups as *mut [i32; 12]).offset(i as isize)
-                                        as *mut i32)
-                                        .offset(j as isize),
-                                ),
-                                c"ids".as_ptr().cast_mut(),
-                            )) as f64;
-                            j += 1;
-                        }
-                    }
-                }
-                let gap: i32 = if (rail[i as usize] as i32) != 0 {
-                    0
-                } else {
-                    ui_px(5)
-                };
-                let min_height: i32 = fmin(
-                    ui_px(120) as f64,
-                    fmax(
-                        0.0f64,
-                        ((height - (n[i as usize] - 1) * gap) / n[i as usize]) as f64,
-                    ),
-                ) as i32;
-                let mut available: i32 =
-                    fmax(0.0f64, (height - (n[i as usize] - 1) * gap) as f64) as i32;
-                let mut remaining: f64 = weight[i as usize];
-                {
-                    let mut j: i32 = 0;
-                    while (j < n[i as usize]) {
-                        {
-                            let k: i32 = *((&raw mut groups as *mut [i32; 12]).offset(i as isize)
-                                as *mut i32)
-                                .offset(j as isize);
-                            let group: *mut Json = at(groups_at(dock.layout.get(), i), k);
-                            let share: f64 = if (rail[i as usize] as i32) != 0 {
-                                (count(get(group, c"ids".as_ptr().cast_mut())) as f64)
-                            } else {
-                                num(group, c"size".as_ptr().cast_mut())
-                            };
-                            let h: i32 = if j + 1 == n[i as usize] {
-                                available
-                            } else {
-                                (clamp(
-                                    round(((available as f64) * share) / remaining),
-                                    min_height as f64,
-                                    (available - min_height * (n[i as usize] - j - 1)) as f64,
-                                ) as i32)
-                            };
-                            layout_frame(
-                                {
-                                    let old = dock.count.get();
-                                    {
-                                        let next = 1;
-                                        dock.count.update(|mut state| {
-                                            state += next;
-                                            state
-                                        });
-                                    };
-                                    old
-                                },
-                                group,
-                                i,
-                                k,
-                                tagRECT {
-                                    left: left,
-                                    top: top,
-                                    right: right,
-                                    bottom: top + h,
-                                },
-                                rail[i as usize],
-                                (j + 1 < n[i as usize]),
-                            );
-                            let p: i32 = active_panel(group);
-                            visible0[p as usize] = !rail[i as usize]
-                                && h > (if dock.frames[(dock.count.get() - 1) as usize].get().n > 1
-                                {
-                                    53
-                                } else {
-                                    26
-                                });
-                            available -= h;
-                            top += h + gap;
-                            remaining -= share;
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
+    dock.changing.set(false);
+    if dock.pending.take() == Some(false) && dock.generation.get() != 0 {
+        change_docks(dock, false);
     }
-    {
-        let mut i: i32 = dock.count.get();
-        while i < PANEL_COUNT {
-            {
-                let f: *mut Frame = dock.frames[i as usize].as_ptr();
-                if !(*f).host.is_null() {
-                    ShowWindow((*f).host, 0);
-                }
-                if !(*f).split.is_null() {
-                    ShowWindow((*f).split, 0);
-                }
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut p: i32 = 0;
-        while p < PANEL_COUNT {
-            {
-                if !visible0[p as usize] && (dock.shown.get()[p as usize] as i32) != 0 {
-                    browser_position(p, tagRECT::default(), false);
-                }
-                dock.shown.as_array_of_cells()[p as usize].set(visible0[p as usize]);
-            }
-            p += 1;
-        }
-    }
-    area.left += widths[0];
-    area.right -= widths[1];
-    dock.arranging.set(false);
-    return area;
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dock_dispose() {
-    let dock = DOCK.with(Rc::clone);
-    if !dock.ready.replace(false) {
-        return;
-    }
-    let _busy = EditorGuard::enter();
-    stop_drag(false);
-    KillTimer(app().main.get(), 8u64);
-    dock.ready.set(false);
-    browser_dispose();
-    {
-        let mut i: i32 = 0;
-        while i < PANEL_COUNT {
-            {
-                if !dock.frames[i as usize].get().host.is_null() {
-                    DestroyWindow(dock.frames[i as usize].get().host);
-                }
-                if !dock.frames[i as usize].get().split.is_null() {
-                    DestroyWindow(dock.frames[i as usize].get().split);
-                }
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < 2 {
-            if !dock.edges.get()[i as usize].is_null() {
-                DestroyWindow(dock.edges.get()[i as usize]);
-            }
-            i += 1;
-        }
-    }
-    drop(dock.layout.get());
-    dock.reset();
+    DOCK.with(|dock| change_docks(dock, false))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dock_init() {
-    let dock = DOCK.with(Rc::clone);
-    dock_dispose();
-    read_layout();
-    {
-        let mut i: i32 = 0;
-        while i < 2 {
-            {
-                dock.edges.as_array_of_cells()[i as usize].set(control(
-                    app().main.get(),
-                    wide_ptr!("STATIC"),
-                    wide_ptr!(""),
-                    256u32,
-                    0,
-                ));
-                SetWindowSubclass(dock.edges.get()[i as usize], sash_proc, 1u64, i as u64);
-            }
-            i += 1;
+    DOCK.with(|dock| change_docks(dock, true))
+}
+
+#[cfg(test)]
+mod dock_tests {
+    use super::*;
+
+    #[test]
+    fn edits_preserve_opaque_tabs_and_remove_cross_side_duplicates() {
+        let input = json::Owned::from_bytes(br#"{"v":1,"docks":{
+            "left":{"groups":[{"ids":["future","layers","future"],"active":"future","size":4}]},
+            "right":{"groups":[{"ids":["layers","library-browser"],"active":"layers","size":21}]}},
+            "known":["tool-palette","project-browser"],"last":{"layers":{"dock":"left","group":33.8}}}"#).unwrap();
+        let mut saved = normalized_layout(input.view());
+        let left = groups_at(saved.view(), 0).at(0);
+        assert_eq!(left.field(c"ids").count(), 2);
+        assert!(left.is(c"active", c"future"));
+        assert_eq!(active_panel(left), Some(P_LAYERS));
+        let right = groups_at(saved.view(), 1).at(0);
+        assert_eq!(right.field(c"ids").count(), 1);
+        assert_eq!(right.num(c"size"), 1.);
+        assert_eq!(right.text(c"active"), panel_key(P_BROWSER));
+        assert_eq!(
+            saved.view().property(c"last.layers.group").scalar_number(),
+            33.
+        );
+        assert!(move_panel(saved.edit(), P_LAYERS, 1, 0, DOCK_BELOW));
+        assert_eq!(groups_at(saved.view(), 0).at(0).field(c"ids").count(), 1);
+        assert_eq!(find_panel(saved.view(), c"layers").unwrap().group, 1);
+        assert_eq!(DockSide::read(saved.view(), 0).width, 0);
+        let restored = normalized_layout(saved.view());
+        assert_eq!(restored.view().stamp(0), saved.view().stamp(0));
+    }
+
+    #[test]
+    fn malformed_positions_and_invalid_commands_leave_the_original_panel_intact() {
+        let mut layout = normalized_layout(PlanRef::empty());
+        let before = layout.view().stamp(0);
+        for (p, s, g, t) in [
+            (-1, 0, 0, DOCK_END),
+            (P_PALETTE, 2, 0, DOCK_TAB),
+            (P_BROWSER, 1, 0, 99),
+            (P_PALETTE, 0, 0, DOCK_ABOVE),
+        ] {
+            assert!(!move_panel(layout.edit(), p, s, g, t));
+        }
+        assert_eq!(layout.view().stamp(0), before);
+        layout
+            .edit()
+            .field(c"docks")
+            .field(c"right")
+            .set_null(c"groups");
+        assert!(!move_panel(layout.edit(), P_PALETTE, 1, 0, DOCK_TAB));
+        assert!(panel_is_visible(layout.view(), P_PALETTE));
+        assert!(!show_panel(PlanEdit::missing(), P_BROWSER, true));
+    }
+
+    #[test]
+    fn panel_heights_conserve_available_pixels_at_small_and_large_sizes() {
+        let mut layout = normalized_layout(PlanRef::empty());
+        for p in [P_LAYERS, P_PROJECT, P_MATERIALS] {
+            assert!(move_panel(layout.edit(), p, 1, -1, DOCK_END));
+        }
+        let side = DockSide::read(layout.view(), 1);
+        assert_eq!(side.groups.len(), 4);
+        for h in [0, 9, 15, 42, 480, 897, 4400] {
+            let heights = side.heights(h, 5);
+            assert!(heights.iter().all(|n| *n >= 0));
+            assert_eq!(heights.iter().sum::<i32>(), (h - 15).max(0));
+        }
+        for width in [0, 174, 175, 218, 460, 700, 1200] {
+            let mut sides = [0, 1].map(|s| DockSide::read(layout.view(), s));
+            DockSide::fit(&mut sides, width);
+            assert!(sides[0].width + sides[1].width <= (width - ui_px(175)).max(0));
         }
     }
-    dock.ready.set(true);
+
+    #[test]
+    fn layout_tickets_and_split_indexes_reject_stale_or_unrelated_frames() {
+        let dock = DockUI::default();
+        let ticket = next_dock_ticket().unwrap();
+        dock.ready.set(true);
+        dock.generation.set(ticket);
+        dock.count.set(2);
+        let host = std::ptr::dangling_mut();
+        dock.frames[0].set(Frame {
+            host,
+            ..Frame::default()
+        });
+        dock.frames[1].set(Frame {
+            side: 1,
+            group: 1,
+            ..Frame::default()
+        });
+        assert!(dock.frame(ticket, |f| f.host == host).is_some());
+        for i in [-1, 0, 1, 2, i32::MAX] {
+            assert!(dock.split_pair(i).is_none());
+        }
+        dock.frames[1].set(Frame {
+            group: 1,
+            ..Frame::default()
+        });
+        assert!(dock.split_pair(0).is_some());
+        let pass = Arrangement::begin(&dock).unwrap();
+        assert!(Arrangement::begin(&dock).is_none());
+        assert!(!dock.interactive());
+        std::mem::drop(pass);
+        assert!(dock.interactive());
+        dock.generation.set(next_dock_ticket().unwrap());
+        assert!(dock.frame(ticket, |f| f.host == host).is_none());
+        assert!(std::thread::spawn(
+            move || DOCK.with(|local| local.frame(ticket, |_| true).is_none())
+        )
+        .join()
+        .unwrap());
+    }
 }

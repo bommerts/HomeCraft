@@ -585,6 +585,13 @@ impl<'a> PlanEdit<'a> {
         unsafe { PlanEdit::from_raw(child) }
     }
 
+    /// Consume the parent borrow so a nested edit can be returned directly.
+    pub(crate) fn into_field(self, name: &CStr) -> PlanEdit<'a> {
+        let child = raw(self.view().field(name).0);
+        // SAFETY: the parent is consumed and cannot be edited alongside its child.
+        unsafe { PlanEdit::from_raw(child) }
+    }
+
     pub(crate) fn replace(&mut self, name: &CStr, value: Owned) {
         // SAFETY: put copies the key and consumes the independent value even on failure.
         unsafe {

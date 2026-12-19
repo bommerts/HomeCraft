@@ -282,6 +282,13 @@ impl Drop for SavedDc {
 pub(crate) struct DrawingObject(NonNull<c_void>);
 
 impl DrawingObject {
+    pub(crate) fn from_logfont(mut font: tagLOGFONTW) -> Option<Self> {
+        *font.lfFaceName.last_mut()? = 0;
+        // SAFETY: the face name is terminated and GDI copies this complete
+        // descriptor. A successful call transfers ownership of a new font.
+        NonNull::new(unsafe { CreateFontIndirectW(&mut font) }).map(Self)
+    }
+
     pub(crate) fn ui_font(
         height: i32,
         weight: i32,
