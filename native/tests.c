@@ -3495,6 +3495,28 @@ static void test_structure(void) {
     select_one(NULL);
     release_doc(&app.doc);
 }
+typedef struct {
+    Json *plan, *stair;
+    int outer, inner;
+} NestedStairs;
+
+static void nested_tread(void *context, const Tread *step) {
+    NestedStairs *check = context;
+    check->inner++;
+    if (step->count)
+        step->points[0] = v(50000, 50000);
+}
+static void visit_tread_twice(void *context, const Tread *step) {
+    NestedStairs *check = context;
+    if (check->outer++ == 0) {
+        CHECK(step->count == 4);
+        V first = step->points[0];
+        StairLayout other = stair_layout(check->plan, check->stair, nested_tread, check);
+        CHECK(other.treads == check->inner);
+        CLOSE_TO(dist(first, step->points[0]), 0);
+    }
+}
+
 static void test_stair_heights(void) {
     Json *a = json("[[{\"x\":0,\"y\":0},{\"x\":8,\"y\":0},{\"x\":8,\"y\":8},{\"x\":0,\"y\":8}]]");
     Json *b = json("[[{\"x\":4,\"y\":0},{\"x\":16,\"y\":0},{\"x\":16,\"y\":4},{\"x\":4,\"y\":4}]]");
@@ -3529,8 +3551,10 @@ static void test_stair_heights(void) {
         }
         double x = test ? 160 : 21;
         Json *o = new_stair(p, l, 0, v(x, 340), v(x, 182.5), false);
-        StairLayout layout = stair_layout(p, o, NULL, NULL);
+        NestedStairs nest = {.plan = p, .stair = o};
+        StairLayout layout = stair_layout(p, o, visit_tread_twice, &nest);
         CHECK(layout.risers == 16 && layout.treads == 15 && layout.reaches_above);
+        CHECK(nest.outer == 15 && nest.inner == 15);
         CLOSE_TO(layout.rise, 108);
         CLOSE_TO(layout.riser, 6.75);
         CLOSE_TO(layout.tread, 10.5);

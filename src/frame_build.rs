@@ -3497,9 +3497,7 @@ pub(crate) unsafe fn generate_auto_frame(
         && !graph.rooms().is_empty()
         && floor_enabled(plan, level, index)
     {
-        // SAFETY: the stair solver reads this live drawing and transfers a
-        // detached tree of cutouts, or null if the floor has no stair cuts.
-        let stairs = unsafe { json::Owned::take_root(stair_openings(p, index)) };
+        let stairs = floor_stair_cuts(plan, index, None);
         platform_frame(
             f,
             library,

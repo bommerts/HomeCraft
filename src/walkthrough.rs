@@ -582,13 +582,15 @@ unsafe fn walk_heights(p: *mut Json, walk: *mut Json, points: &[V]) -> Vec<f64> 
     }
     let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
     let base: *mut Json = find_id(levels, text(walk, c"levelId".as_ptr().cast_mut()));
-    let stairs: *mut Json = get(p, c"stairs".as_ptr().cast_mut());
     let decks: *mut Json = get(p, c"decks".as_ptr().cast_mut());
     if base.is_null() || count(levels) > 256 {
         return Vec::new();
     }
-    let boxes: Vec<Bounds> = (0..count(stairs))
-        .map(|i| stair_layout(p, at(stairs, i), None, null_mut::<c_void>()).box_)
+    let drawing = unsafe { PlanRef::from_raw(p) };
+    let stair_rows = drawing.field(c"stairs");
+    let boxes: Vec<_> = stair_rows
+        .children()
+        .map(|s| stair_profile(drawing, s).box_)
         .collect();
     let mut rooms: Vec<Faces> = (0..count(levels))
         .map(|i| detect(p, id(at(levels, i))))
@@ -630,7 +632,7 @@ unsafe fn walk_heights(p: *mut Json, walk: *mut Json, points: &[V]) -> Vec<f64> 
                     || q.x > b.hi.x + 0.01
                     || q.y < b.lo.y - 0.01
                     || q.y > b.hi.y + 0.01);
-            near.then(|| stair_surface(p, at(stairs, i as i32), q, feet))
+            near.then(|| step_height(drawing, stair_rows.at(i as i32), q, feet))
         });
         let mut surface = highest(treads, feet - STEP_LIMIT, limit);
         if surface.is_none() {

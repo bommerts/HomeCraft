@@ -5372,11 +5372,7 @@ pub(crate) unsafe fn room_measures(
     };
     let upper = (!next.is_null()).then(|| DetectedFaces::new(plan, next.id()));
     let upper_rooms = upper.as_ref().map_or(&[][..], |found| found.rooms());
-    let cuts = |floor| {
-        // SAFETY: the solver reads the borrowed plan and transfers a
-        // detached array. Ownership stays here until all measures finish.
-        unsafe { json::Owned::take_root(stair_openings(scene.plan, floor)) }
-    };
+    let cuts = |floor| floor_stair_cuts(plan, floor, None);
     let mut below = cuts(index);
     let mut above = cuts(index.saturating_add(1));
     let stacks = drawing_chimneys(catalog, loaded, plan);

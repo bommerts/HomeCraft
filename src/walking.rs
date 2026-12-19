@@ -245,34 +245,19 @@ unsafe fn patch(w: *mut WalkWorld, q: *mut V, n: i32, z: f64, origin: V, slope: 
     );
 }
 
-unsafe extern "C" fn stair_patch(ctx: *mut c_void, t: *mut Tread) {
-    let w: *mut WalkWorld = ctx as *mut WalkWorld;
-    let mut z: f64 = (*t).top;
-    let mut slope: V = V::default();
-    if (*t).flight != 0 || ((*t).ramp as i32) != 0 {
-        let d: V = sub((*t).back[0], (*t).front[0]);
-        slope = mul(d, (*t).step / fmax(1e-09f64, dot(d, d)));
-        z -= (*t).step
-            * (if ((*t).ramp as i32) != 0 {
-                1.0f64
-            } else {
-                0.5f64
-            });
-        {
-            let mut i: i32 = 0;
-            while i < 2 {
-                (*w).block(
-                    (*t).front[i as usize],
-                    (*t).back[i as usize],
-                    1.5f64,
-                    (*t).top - (*t).step - ((if ((*t).ramp as i32) != 0 { 2 } else { 10 }) as f64),
-                    (*t).top + 2.0f64,
-                );
-                i += 1;
-            }
+fn stair_patch(world: &mut WalkWorld, t: StairStep<'_>) {
+    let mut z = t.top;
+    let mut slope = V::default();
+    if t.flight != 0 || t.ramp {
+        let d = sub(t.back[0], t.front[0]);
+        slope = mul(d, t.step / fmax(1e-9, dot(d, d)));
+        z -= t.step * if t.ramp { 1. } else { 0.5 };
+        let bottom = t.top - t.step - if t.ramp { 2. } else { 10. };
+        for (a, b) in t.front.into_iter().zip(t.back) {
+            world.block(a, b, 1.5, bottom, t.top + 2.);
         }
     }
-    patch(w, (*t).points, (*t).count, z, (*t).front[0], slope, false);
+    world.patch(t.points, z, t.front[0], slope, false);
 }
 
 unsafe fn rails(w: *mut WalkWorld, list: *mut RailList) {
@@ -627,15 +612,8 @@ impl WalkWorld {
         }
         for stair in drawing.field(c"stairs").children() {
             let object = stair.as_ptr().cast_mut();
-            // SAFETY: stair_layout invokes the visitor synchronously and
-            // does not keep the context after returning.
+            visit_stair(drawing, stair, |step| stair_patch(&mut world, step));
             unsafe {
-                stair_layout(
-                    p,
-                    object,
-                    Some(stair_patch),
-                    std::ptr::from_mut(&mut world).cast(),
-                );
                 stair_rails(p, object, &mut runs);
                 rails(&mut world, &mut runs);
             }

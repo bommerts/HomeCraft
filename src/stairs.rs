@@ -10,227 +10,321 @@ pub static stair_types: [StaticText; 8] = [
     StaticText::new(c"ramp"),
     StaticText::new(c"landing"),
 ];
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct Flight {
-    pub layout: StairLayout,
-    pub origin: V,
-    pub turn: f64,
-    pub rotation: f64,
-    pub width: f64,
-    pub tread: f64,
-    pub step: f64,
-    pub index: i32,
-    pub flight: i32,
-    pub step_index: i32,
-    pub count: i32,
-    pub runs: i32,
-    pub stair: *mut Json,
-    pub spiral: bool,
-    pub visitor: Option<TreadVisitor>,
-    pub context: *mut c_void,
-}
-/* Work in inches across and up the flight. Every view consumes the same
-transformed tread polygons, including the wedges through a turn. */
-
-unsafe fn to_plan(f: *mut Flight, q: V) -> V {
-    return add((*f).origin, rotate(v((*f).turn * q.x, -q.y), (*f).rotation));
+/// Temporary tread geometry. Every vertex belongs to this callback,
+/// including curved steps whose number of points varies by angle.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct StairStep<'a> {
+    pub(crate) points: &'a [V],
+    pub(crate) top: f64,
+    pub(crate) step: f64,
+    pub(crate) ramp: bool,
+    pub(crate) landing: bool,
+    pub(crate) front: [V; 2],
+    pub(crate) back: [V; 2],
+    pub(crate) start: f64,
+    pub(crate) end: f64,
+    pub(crate) index: i32,
+    pub(crate) flight: i32,
+    pub(crate) first_step: bool,
+    pub(crate) last_step: bool,
+    pub(crate) last: bool,
 }
 
-unsafe fn emit(
-    f: *mut Flight,
-    q: *mut V,
-    n: i32,
-    a: V,
-    b: V,
-    c: V,
-    d: V,
-    landing: bool,
-    ramp: bool,
-) {
-    let layout: *mut StairLayout = &raw mut (*f).layout;
-    let mut area: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            area += cross(*q.offset(i as isize), *q.offset(((i + 1) % n) as isize));
-            i += 1;
+impl StairStep<'_> {
+    /// The C visitor receives a separate buffer since its ABI permits
+    /// writable points. Nested layouts have independent storage.
+    fn native(self, points: &mut [V; 32]) -> Tread {
+        let n = self.points.len();
+        points[..n].copy_from_slice(self.points);
+        Tread {
+            points: points.as_mut_ptr(),
+            count: n as i32,
+            top: self.top,
+            step: self.step,
+            ramp: self.ramp,
+            landing: self.landing,
+            front: self.front,
+            back: self.back,
+            start: self.start,
+            end: self.end,
+            index: self.index,
+            flight: self.flight,
+            first_step: self.first_step,
+            last_step: self.last_step,
+            last: self.last,
         }
     }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                include(
-                    &raw mut (*layout).local,
-                    v(
-                        (*f).turn * (*q.offset(i as isize)).x,
-                        -(*q.offset(i as isize)).y,
-                    ),
-                );
-                (*q.offset(i as isize)) = to_plan(f, *q.offset(i as isize));
-                include(&raw mut (*layout).box_, *q.offset(i as isize));
+}
+
+#[derive(Clone, Copy)]
+enum StairShape {
+    Platform {
+        length: f64,
+        ramp: bool,
+    },
+    Arc {
+        inner: f64,
+        angle: f64,
+        spiral: bool,
+    },
+    Turn {
+        split: i32,
+        gap: f64,
+        reverse: bool,
+        split_landing: bool,
+        winder: bool,
+    },
+    Straight,
+}
+
+struct Flight<'a> {
+    layout: StairLayout,
+    shape: StairShape,
+    origin: V,
+    turn: f64,
+    rotation: f64,
+    width: f64,
+    tread: f64,
+    step: f64,
+    index: i32,
+    flight: i32,
+    step_index: i32,
+    count: i32,
+    runs: i32,
+    breakline: bool,
+    break_at: Option<f64>,
+    visit: &'a mut dyn FnMut(StairStep<'_>),
+}
+
+impl Flight<'_> {
+    fn to_plan(&self, p: V) -> V {
+        add(self.origin, rotate(v(self.turn * p.x, -p.y), self.rotation))
+    }
+
+    /// Clip a break line to the current straight flight. A landing or
+    /// wedge uses its front edge directly.
+    fn mark_break(&mut self, t: StairStep<'_>, begin: V, end: V, length: f64) {
+        let layout = &mut self.layout;
+        if !self.breakline || layout.has_break || layout.risers <= 1 {
+            return;
+        }
+        let offset = if let Some(at) = self.break_at {
+            let x = at - layout.path;
+            if !(-0.0001..=length + 0.0001).contains(&x) {
+                return;
             }
-            i += 1;
-        }
-    }
-    if landing {
-        (*layout).landing_area += fabs(area) / 2.0f64;
-    } else if ramp {
-        (*layout).ramp_area += fabs(area) / 2.0f64;
-    } else {
-        (*layout).treads += 1;
-    }
-    (*f).index += 1;
-    let mut slab0: Tread = Tread {
-        points: q,
-        count: n,
-        top: (*layout).base + (*f).step * ((*f).index as f64),
-        step: (*f).step,
-        ramp: ramp,
-        landing: landing,
-        front: [to_plan(f, a), to_plan(f, b)],
-        back: [to_plan(f, c), to_plan(f, d)],
-        ..Default::default()
-    };
-    if (*f).turn < 0.0f64 {
-        let mut p: V = slab0.front[0];
-        slab0.front[0] = slab0.front[1];
-        slab0.front[1] = p;
-        p = slab0.back[0];
-        slab0.back[0] = slab0.back[1];
-        slab0.back[1] = p;
-    }
-    let index: i32 = (*f).index - 1;
-    slab0.index = index;
-    slab0.flight = (*f).flight;
-    slab0.last = !landing && (*f).index == (*layout).risers - 1;
-    if index == 0 {
-        (*layout).bottom[0] = slab0.front[0];
-        (*layout).bottom[1] = slab0.front[1];
-    }
-    if !(*f).spiral || !landing {
-        (*layout).top[0] = slab0.back[0];
-        (*layout).top[1] = slab0.back[1];
-    }
-    let begin: V = mul(add(slab0.front[0], slab0.front[1]), 0.5f64);
-    let end: V = mul(add(slab0.back[0], slab0.back[1]), 0.5f64);
-    let len: f64 = dist(begin, end);
-    slab0.start = (*layout).path;
-    if (*f).flight != 0 {
-        slab0.first_step = (*f).step_index == 0;
-        slab0.last_step = (*f).step_index + 1 == (*f).count;
-    }
-    if !(*layout).has_break
-        && (*layout).risers > 1
-        && (option((*f).stair, c"breakline".as_ptr().cast_mut(), true) as i32) != 0
-    {
-        let fixed: bool = (get((*f).stair, c"breakAt".as_ptr().cast_mut())
-            != (null_mut::<c_void>() as *mut Json));
-        let x: f64 = num((*f).stair, c"breakAt".as_ptr().cast_mut()) - (*layout).path;
-        let cut: bool = ((if (fixed as i32) != 0 {
-            ((x >= (-0.0001f64) && x <= len + 0.0001f64) as i32)
+            x
         } else {
-            (((index as f64) == ceil(48.0f64 / (*f).step - 1e-09f64) - 1.0f64
-                && index < (*layout).risers - 2) as i32)
-        }) != 0);
-        if cut {
-            (*layout).has_break = true;
-            (*layout).break_index = index;
-            (*layout).break_flight = (*f).flight;
-            if (*f).flight != 0 {
-                let start0: f64 = ((*f).step_index as f64) * (*f).tread;
-                let total: f64 = ((*f).count as f64) * (*f).tread;
-                let mut sl: f64 = (((*f).width + 4.0f64) * 0.5f64) / sqrt(3.0f64);
-                if total < 2.0f64 * sl + 1.0f64 {
-                    sl = 0.0f64;
-                }
-                let s: f64 = clamp(
-                    start0
-                        + (if (fixed as i32) != 0 {
-                            x
-                        } else {
-                            ((*f).tread * 0.5f64)
-                        }),
-                    sl,
-                    total - sl,
-                ) - start0;
-                let travel0: V = unit(sub(end, begin));
-                let across: V = unit(sub(slab0.front[1], slab0.front[0]));
-                (*layout).break_a = add(
-                    sub(slab0.front[0], mul(across, 2.0f64)),
-                    mul(travel0, s - sl),
-                );
-                (*layout).break_b = add(
-                    add(slab0.front[1], mul(across, 2.0f64)),
-                    mul(travel0, s + sl),
-                );
-                (*layout).break_at = (*layout).path + s;
-            } else {
-                (*layout).break_a = slab0.front[0];
-                (*layout).break_b = slab0.front[1];
-                (*layout).break_at = (*layout).path;
-            }
-        }
-    }
-    (*layout).path += len;
-    slab0.end = (*layout).path;
-    if (*f).index == 1 || (*f).index == (*layout).risers / 2 {
-        (*layout).label = mul(
-            add(
-                add(slab0.front[0], slab0.front[1]),
-                add(slab0.back[0], slab0.back[1]),
-            ),
-            0.25f64,
-        );
-    }
-    if let Some(visit) = (*f).visitor {
-        visit((*f).context, &raw mut slab0);
-    }
-}
-
-unsafe fn section(f: *mut Flight, start: V, across: V, up: V, landing: bool, ramp: bool) {
-    let mut q: [V; 4] = [
-        start,
-        add(start, across),
-        add(add(start, across), up),
-        add(start, up),
-    ];
-    emit(
-        f,
-        &raw mut q as *mut V,
-        4,
-        q[0],
-        q[1],
-        q[3],
-        q[2],
-        landing,
-        ramp,
-    );
-}
-
-unsafe fn run(f: *mut Flight, a: V, axis: V, count0: i32) {
-    let across: V = mul(perp(axis), -(*f).width);
-    let up: V = mul(axis, (*f).tread);
-    (*f).flight = {
-        (*f).runs += 1;
-        (*f).runs
-    };
-    if ((*f).flight <= ((size_of::<[i32; 2]>() / size_of::<i32>()) as i32)) {
-        (*f).layout.flights[((*f).flight - 1) as usize] = count0;
-    }
-    (*f).count = count0;
-    {
-        let mut i: i32 = 0;
-        while i < count0 {
+            if f64::from(t.index) != ceil(48. / self.step - 1e-9) - 1.
+                || t.index >= layout.risers - 2
             {
-                (*f).step_index = i;
-                section(f, add(a, mul(up, i as f64)), across, up, false, false);
+                return;
             }
-            i += 1;
+            self.tread * 0.5
+        };
+        layout.has_break = true;
+        layout.break_index = t.index;
+        layout.break_flight = self.flight;
+        if self.flight == 0 {
+            [layout.break_a, layout.break_b] = t.front;
+            layout.break_at = layout.path;
+            return;
+        }
+        let start = f64::from(self.step_index) * self.tread;
+        let total = f64::from(self.count) * self.tread;
+        let mut slant = (self.width + 4.) * 0.5 / sqrt(3.);
+        if total < 2. * slant + 1. {
+            slant = 0.;
+        }
+        let s = clamp(start + offset, slant, total - slant) - start;
+        let travel = unit(sub(end, begin));
+        let across = unit(sub(t.front[1], t.front[0]));
+        layout.break_a = add(sub(t.front[0], mul(across, 2.)), mul(travel, s - slant));
+        layout.break_b = add(add(t.front[1], mul(across, 2.)), mul(travel, s + slant));
+        layout.break_at = layout.path + s;
+    }
+
+    fn emit(&mut self, points: &mut [V], front: [V; 2], back: [V; 2], landing: bool, ramp: bool) {
+        let area = points
+            .iter()
+            .zip(points.iter().cycle().skip(1))
+            .fold(0., |sum, (&a, &b)| sum + cross(a, b));
+        for q in points.iter_mut() {
+            grow(&mut self.layout.local, v(self.turn * q.x, -q.y));
+            *q = self.to_plan(*q);
+            grow(&mut self.layout.box_, *q);
+        }
+        if landing {
+            self.layout.landing_area += fabs(area) / 2.;
+        } else if ramp {
+            self.layout.ramp_area += fabs(area) / 2.;
+        } else {
+            self.layout.treads += 1;
+        }
+        self.index += 1;
+        let mut t = StairStep {
+            points,
+            top: self.layout.base + self.step * f64::from(self.index),
+            step: self.step,
+            ramp,
+            landing,
+            front: front.map(|q| self.to_plan(q)),
+            back: back.map(|q| self.to_plan(q)),
+            index: self.index - 1,
+            flight: self.flight,
+            last: !landing && self.index == self.layout.risers - 1,
+            start: self.layout.path,
+            first_step: self.flight != 0 && self.step_index == 0,
+            last_step: self.flight != 0 && self.step_index + 1 == self.count,
+            end: 0.,
+        };
+        if self.turn < 0. {
+            t.front.swap(0, 1);
+            t.back.swap(0, 1);
+        }
+        if t.index == 0 {
+            self.layout.bottom = t.front;
+        }
+        if !landing || !matches!(self.shape, StairShape::Arc { spiral: true, .. }) {
+            self.layout.top = t.back;
+        }
+        let begin = mul(add(t.front[0], t.front[1]), 0.5);
+        let end = mul(add(t.back[0], t.back[1]), 0.5);
+        let length = dist(begin, end);
+        self.mark_break(t, begin, end, length);
+        self.layout.path += length;
+        t.end = self.layout.path;
+        if self.index == 1 || self.index == self.layout.risers / 2 {
+            self.layout.label = mul(
+                add(add(t.front[0], t.front[1]), add(t.back[0], t.back[1])),
+                0.25,
+            );
+        }
+        (self.visit)(t);
+    }
+
+    fn section(&mut self, start: V, across: V, up: V, landing: bool, ramp: bool) {
+        let a = add(start, across);
+        let (b, c) = (add(a, up), add(start, up));
+        self.emit(&mut [start, a, b, c], [start, a], [c, b], landing, ramp);
+    }
+
+    fn run(&mut self, start: V, axis: V, count: i32) {
+        let across = mul(perp(axis), -self.width);
+        let up = mul(axis, self.tread);
+        self.runs += 1;
+        self.flight = self.runs;
+        if let Some(n) = self.layout.flights.get_mut((self.flight - 1) as usize) {
+            *n = count;
+        }
+        self.count = count;
+        for i in 0..count {
+            self.step_index = i;
+            self.section(add(start, mul(up, f64::from(i))), across, up, false, false);
+        }
+        self.flight = 0;
+    }
+
+    fn arc(&mut self, inner: f64, angle: f64, spiral: bool) {
+        let outer = inner + self.width;
+        let segments = (ceil(angle * 30. / std::f64::consts::PI) as usize).clamp(2, 15);
+        let count = 2 * segments + 2;
+        for i in 0..self.layout.risers - 1 {
+            let mut buffer = [V::default(); 32];
+            let q = &mut buffer[..count];
+            for j in 0..=segments {
+                let phi = (f64::from(i) + j as f64 / segments as f64) * angle;
+                let radial = v(-cos(phi), sin(phi));
+                q[j] = mul(radial, inner);
+                q[count - 1 - j] = mul(radial, outer);
+            }
+            let front = [q[count - 1], q[0]];
+            let back = [q[segments + 1], q[segments]];
+            self.emit(q, front, back, false, false);
+        }
+        if spiral {
+            let r = outer + 1.;
+            let phi = f64::from(self.layout.risers - 1) * angle;
+            let radial = v(-cos(phi), sin(phi));
+            let axis = mul(perp(radial), -1.);
+            let square = [v(-r, -r), v(r, -r), v(r, r), v(-r, r)];
+            let mut tmp = [V::default(); 8];
+            let mut q = [V::default(); 8];
+            let n = clip_into(&square, radial, 0., &mut tmp);
+            let n = clip_into(&tmp[..n], axis, 0., &mut q);
+            self.emit(
+                &mut q[..n],
+                [mul(radial, outer), mul(radial, inner)],
+                [mul(axis, r), v(0., 0.)],
+                true,
+                false,
+            );
         }
     }
-    (*f).flight = 0;
+
+    fn corner(&mut self, split: i32, gap: f64, reverse: bool, split_landing: bool, winder: bool) {
+        let w = self.width;
+        let half = w * 0.5;
+        let y = f64::from(split - 1) * self.tread;
+        self.run(v(-half, 0.), v(0., 1.), split - 1);
+        let extra = if winder { 2 } else { i32::from(split_landing) };
+        if winder {
+            let k = w / sqrt(3.);
+            let p = v(half, y);
+            let [a, b, c, d, e] = [
+                v(-half, y),
+                v(-half, y + k),
+                v(-half, y + w),
+                v(half - k, y + w),
+                v(half, y + w),
+            ];
+            self.emit(&mut [p, a, b], [a, p], [b, p], false, false);
+            self.emit(&mut [p, b, c, d], [b, p], [d, p], false, false);
+            self.emit(&mut [p, d, e], [d, p], [e, p], false, false);
+        } else {
+            let across = if split_landing {
+                w + gap / 2.
+            } else if reverse {
+                2. * w + gap
+            } else {
+                w
+            };
+            self.section(v(-half, y), v(across, 0.), v(0., w), true, false);
+            if split_landing {
+                self.section(v(-half + across, y), v(across, 0.), v(0., w), true, false);
+            }
+        }
+        let rest = self.layout.risers - split - extra - 1;
+        if reverse {
+            self.run(v(half + w + gap, y), v(0., -1.), rest);
+        } else {
+            self.run(v(half, y + w), v(1., 0.), rest);
+        }
+    }
+
+    fn build(mut self) -> StairLayout {
+        let w = self.width;
+        match self.shape {
+            StairShape::Platform { length, ramp } => {
+                let y = if ramp { 0. } else { -length / 2. };
+                self.section(v(-w * 0.5, y), v(w, 0.), v(0., length), !ramp, ramp);
+            }
+            StairShape::Arc {
+                inner,
+                angle,
+                spiral,
+            } => self.arc(inner, angle, spiral),
+            StairShape::Turn {
+                split,
+                gap,
+                reverse,
+                split_landing,
+                winder,
+            } => self.corner(split, gap, reverse, split_landing, winder),
+            StairShape::Straight => self.run(v(-w * 0.5, 0.), v(0., 1.), self.layout.risers - 1),
+        }
+        self.layout
+    }
 }
 
 fn best_risers(rise: f64, target: f64, maximum: f64) -> i32 {
@@ -265,17 +359,9 @@ fn stair_count(cfg: PlanRef<'_>, o: PlanRef<'_>, rise: f64) -> i32 {
     ) as i32;
 }
 
-unsafe fn landing_rise(cfg: *mut Json, o: *mut Json, height: f64) -> f64 {
-    let n: i32 = stair_count(
-        PlanRef::from_raw(cfg),
-        PlanRef::from_raw(null_mut::<Json>()),
-        height,
-    );
-    return number(
-        o,
-        c"rise".as_ptr().cast_mut(),
-        (ceil((n as f64) * 0.5f64) * height) / (n as f64),
-    );
+fn landing_rise(cfg: PlanRef<'_>, stair: PlanRef<'_>, height: f64) -> f64 {
+    let n = f64::from(stair_count(cfg, PlanRef::empty(), height));
+    stair.number(c"rise", ceil(n * 0.5) * height / n)
 }
 
 fn entry_distance(l: PlanRef<'_>, origin: V, forward: V) -> f64 {
@@ -317,315 +403,195 @@ fn entry_distance(l: PlanRef<'_>, origin: V, forward: V) -> f64 {
     };
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn down_drop(p: *mut Json, l: *mut Json) -> f64 {
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let z: f64 = num(l, c"elevation".as_ptr().cast_mut());
+fn drop_to_lower_floor(plan: PlanRef<'_>, level: PlanRef<'_>) -> f64 {
+    let levels = plan.field(c"levels");
+    let z = level.num(c"elevation");
+    if let Some(index) = levels
+        .child_index(level.as_ptr().cast_mut())
+        .filter(|&i| i > 0)
     {
-        let mut i: i32 = 1;
-        while i < count(levels) {
-            if at(levels, i) == l {
-                let below: *mut Json = at(levels, i - 1);
-                let h: f64 = z - num(below, c"elevation".as_ptr().cast_mut());
-                if ((is(
-                    below,
-                    c"kind".as_ptr().cast_mut(),
-                    c"floor".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                    || num(below, c"height".as_ptr().cast_mut()) >= 72.0f64)
-                    && h >= 6.0f64
-                {
-                    return h;
-                }
-            }
-            i += 1;
+        let below = levels.at(index - 1);
+        let height = z - below.num(c"elevation");
+        if (below.is(c"kind", c"floor") || below.num(c"height") >= 72.) && height >= 6. {
+            return height;
         }
     }
-    let drop0: f64 = z - number(settings(p), c"grade".as_ptr().cast_mut(), grade_height(p));
-    return if drop0 >= 6.0f64 { drop0 } else { 30.0f64 };
+    let height = z - finished_grade(plan);
+    if height >= 6. {
+        height
+    } else {
+        30.
+    }
 }
 
-unsafe fn resolve_heights(p: *mut Json, o: *mut Json) -> StairLayout {
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let all: *mut Json = get(p, c"stairs".as_ptr().cast_mut());
-    let cfg: *mut Json = get(settings(p), c"stairs".as_ptr().cast_mut());
-    let l: *mut Json = find_id(levels, text(o, c"levelId".as_ptr().cast_mut()));
-    let mut above: *mut Json = null_mut::<Json>();
-    {
-        let mut i: i32 = 0;
-        while i < count(levels) {
-            if l == at(levels, i) {
-                above = at(levels, i + 1);
-            }
-            i += 1;
-        }
-    }
-    let floor0: f64 = num(l, c"elevation".as_ptr().cast_mut());
-    let mut height: f64 = if !above.is_null() {
-        (num(above, c"elevation".as_ptr().cast_mut()) - floor0)
+/// # Safety
+/// Both arguments are readable nodes for this calculation.
+#[no_mangle]
+pub unsafe extern "C" fn down_drop(p: *mut Json, l: *mut Json) -> f64 {
+    unsafe { drop_to_lower_floor(PlanRef::from_raw(p), PlanRef::from_raw(l)) }
+}
+
+fn resolve_heights(plan: PlanRef<'_>, stair: PlanRef<'_>) -> StairLayout {
+    let levels = plan.field(c"levels");
+    let cfg = plan.settings().field(c"stairs");
+    let level = levels.find_id(stair.text(c"levelId"));
+    let above = levels
+        .child_index(level.as_ptr().cast_mut())
+        .map_or(PlanRef::empty(), |i| levels.at(i + 1));
+    let floor = level.num(c"elevation");
+    let height = if above.is_null() {
+        level.number(c"height", 96.) + plan.settings().number(c"floorThickness", 12.)
     } else {
-        (number(l, c"height".as_ptr().cast_mut(), 96.0f64)
-            + number(settings(p), c"floorThickness".as_ptr().cast_mut(), 12.0f64))
+        above.num(c"elevation") - floor
     };
-    height = clamp(height, 1.0f64, 100000.0f64);
-    let len: f64 = clamp(
-        number(o, c"length".as_ptr().cast_mut(), 360.0f64),
-        1.0f64,
-        100000.0f64,
-    );
-    let ramp: bool = is(o, c"type".as_ptr().cast_mut(), c"ramp".as_ptr().cast_mut());
-    let spiral: bool = is(
-        o,
-        c"type".as_ptr().cast_mut(),
-        c"spiral".as_ptr().cast_mut(),
-    );
-    let mut result: StairLayout = StairLayout {
-        base: floor0,
-        upper: above,
-        floor: floor0,
+    let height = clamp(height, 1., 100000.);
+    let length = clamp(stair.number(c"length", 360.), 1., 100000.);
+    let ramp = stair.is(c"type", c"ramp");
+    let spiral = stair.is(c"type", c"spiral");
+    let mut result = StairLayout {
+        base: floor,
+        upper: above.as_ptr().cast_mut(),
+        floor,
         floor_height: height,
         ..Default::default()
     };
-    if is(
-        o,
-        c"type".as_ptr().cast_mut(),
-        c"landing".as_ptr().cast_mut(),
-    ) {
-        result.rise = landing_rise(cfg, o, height);
+    if stair.is(c"type", c"landing") {
+        result.rise = landing_rise(cfg, stair, height);
         return result;
     }
-    if !get(o, c"bottom".as_ptr().cast_mut()).is_null() {
-        result.base = num(o, c"bottom".as_ptr().cast_mut());
-        result.rise = fmax(1.0f64, number(o, c"rise".as_ptr().cast_mut(), height));
-    } else if flag(o, c"down".as_ptr().cast_mut()) {
-        result.rise = fmax(
-            1.0f64,
-            number(
-                o,
-                c"rise".as_ptr().cast_mut(),
-                if (ramp as i32) != 0 {
-                    fmin(30.0f64, len / 12.0f64)
-                } else {
-                    down_drop(p, l)
-                },
-            ),
-        );
-        result.base = floor0 - result.rise;
+    if !stair.field(c"bottom").is_null() {
+        result.base = stair.num(c"bottom");
+        result.rise = fmax(1., stair.number(c"rise", height));
+    } else if stair.flag(c"down") {
+        let automatic = if ramp {
+            fmin(30., length / 12.)
+        } else {
+            drop_to_lower_floor(plan, level)
+        };
+        result.rise = fmax(1., stair.number(c"rise", automatic));
+        result.base = floor - result.rise;
         result.down = true;
         return result;
     } else {
-        let mut start: V = xy(o);
-        let direction: V = rotate(
-            v(0.0f64, -1i32 as f64),
-            num(o, c"rotation".as_ptr().cast_mut()),
-        );
-        if (spiral as i32) != 0
-            || (is(
-                o,
-                c"type".as_ptr().cast_mut(),
-                c"curved".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-        {
-            let w: f64 = num(o, c"width".as_ptr().cast_mut());
-            let r: f64 = number(
-                o,
-                c"innerRadius".as_ptr().cast_mut(),
-                if (spiral as i32) != 0 {
-                    2.25f64
+        let mut start = stair.xy();
+        let direction = rotate(v(0., -1.), stair.num(c"rotation"));
+        if spiral || stair.is(c"type", c"curved") {
+            let w = stair.num(c"width");
+            let r = stair.number(c"innerRadius", if spiral { 2.25 } else { 48. })
+                + if spiral {
+                    w / 2.
                 } else {
-                    48.0f64
-                },
-            ) + (if (spiral as i32) != 0 {
-                (w / 2.0f64)
-            } else {
-                clamp(
-                    number(o, c"walkline".as_ptr().cast_mut(), 12.0f64),
-                    1.0f64,
-                    w,
-                )
-            });
+                    clamp(stair.number(c"walkline", 12.), 1., w)
+                };
             start = add(
                 start,
                 mul(
                     perp(direction),
-                    if (is(o, c"turn".as_ptr().cast_mut(), c"left".as_ptr().cast_mut()) as i32) != 0
-                    {
-                        r
-                    } else {
-                        (-r)
-                    },
+                    if stair.is(c"turn", c"left") { r } else { -r },
                 ),
             );
         }
-        let mut base: f64 = 0.0f64;
-        {
-            let mut i: i32 = 0;
-            'cycle2: while i < count(all) {
-                {
-                    let other: *mut Json = at(all, i);
-                    if other == o
-                        || !is(
-                            other,
-                            c"type".as_ptr().cast_mut(),
-                            c"landing".as_ptr().cast_mut(),
-                        )
-                        || !is(other, c"levelId".as_ptr().cast_mut(), id(l))
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle2;
-                        }
-                    }
-                    let c: V = rotate(
-                        sub(start, xy(other)),
-                        -num(other, c"rotation".as_ptr().cast_mut()),
-                    );
-                    if fabs(c.x) > num(other, c"width".as_ptr().cast_mut()) / 2.0f64 + 2.0f64
-                        || fabs(c.y)
-                            > number(
-                                other,
-                                c"length".as_ptr().cast_mut(),
-                                num(other, c"width".as_ptr().cast_mut()),
-                            ) / 2.0f64
-                                + 2.0f64
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle2;
-                        }
-                    }
-                    let h: f64 = landing_rise(cfg, other, height);
-                    if h > base {
-                        base = h;
-                        result.bottom_landing = other;
-                    }
-                }
-                i += 1;
+        let landings = || {
+            plan.field(c"stairs")
+                .children()
+                .filter(|other| other.is(c"type", c"landing") && other.is(c"levelId", level.id()))
+        };
+        let mut base = 0.;
+        for other in landings() {
+            if other.same_node(stair) {
+                continue;
+            }
+            let local = rotate(sub(start, other.xy()), -other.num(c"rotation"));
+            let w = other.num(c"width");
+            if fabs(local.x) > w / 2. + 2. || fabs(local.y) > other.number(c"length", w) / 2. + 2. {
+                continue;
+            }
+            let h = landing_rise(cfg, other, height);
+            if h > base {
+                base = h;
+                result.bottom_landing = other.as_ptr().cast_mut();
             }
         }
-        result.base = floor0 + base;
-        result.rise = number(
-            o,
-            c"rise".as_ptr().cast_mut(),
-            if (ramp as i32) != 0 {
-                fmin(30.0f64, len / 12.0f64)
+        result.base = floor + base;
+        result.rise = stair.number(
+            c"rise",
+            if ramp {
+                fmin(30., length / 12.)
             } else {
-                (height - base)
+                height - base
             },
         );
-        if get(o, c"rise".as_ptr().cast_mut()).is_null()
-            && ((ramp as i32) != 0
-                || (is(
-                    o,
-                    c"type".as_ptr().cast_mut(),
-                    c"straight".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0)
-        {
-            let n: i32 = stair_count(
-                PlanRef::from_raw(cfg),
-                PlanRef::from_raw(o),
-                fmax(1.0f64, height - base),
-            );
-            let run0: f64 = if (ramp as i32) != 0 {
-                len
+        if stair.field(c"rise").is_null() && (ramp || stair.is(c"type", c"straight")) {
+            let count = stair_count(cfg, stair, fmax(1., height - base));
+            let run = if ramp {
+                length
             } else {
-                (fmax((n - 1) as f64, 1.0f64) * number(o, c"tread".as_ptr().cast_mut(), 10.5f64))
+                fmax(f64::from(count - 1), 1.) * stair.number(c"tread", 10.5)
             };
-            {
-                let mut j: i32 = 0;
-                'cycle3: while j < count(all) {
-                    {
-                        let other: *mut Json = at(all, j);
-                        if other == result.bottom_landing
-                            || !is(
-                                other,
-                                c"type".as_ptr().cast_mut(),
-                                c"landing".as_ptr().cast_mut(),
-                            )
-                            || !is(other, c"levelId".as_ptr().cast_mut(), id(l))
-                        {
-                            {
-                                j += 1;
-                                continue 'cycle3;
-                            }
-                        }
-                        let d: f64 = entry_distance(PlanRef::from_raw(other), start, direction);
-                        if d < 6.0f64
-                            || d > run0 + 24.0f64
-                            || (result.run_lock > 0.0f64 && d >= result.run_lock)
-                        {
-                            {
-                                j += 1;
-                                continue 'cycle3;
-                            }
-                        }
-                        let h: f64 = landing_rise(cfg, other, height);
-                        if h <= base + 3.0f64 {
-                            {
-                                j += 1;
-                                continue 'cycle3;
-                            }
-                        }
-                        result.rise = h - base;
-                        result.run_lock = d;
-                        result.top_landing = other;
-                    }
-                    j += 1;
+            for other in landings() {
+                if other.as_ptr() == result.bottom_landing {
+                    continue;
                 }
+                let d = entry_distance(other, start, direction);
+                if d < 6. || d > run + 24. || (result.run_lock > 0. && d >= result.run_lock) {
+                    continue;
+                }
+                let h = landing_rise(cfg, other, height);
+                if h <= base + 3. {
+                    continue;
+                }
+                result.rise = h - base;
+                result.run_lock = d;
+                result.top_landing = other.as_ptr().cast_mut();
             }
         }
-        result.rise = fmax(1.0f64, result.rise);
+        result.rise = fmax(1., result.rise);
     }
-    result.reaches_above = !above.is_null()
-        && fabs((result.base + result.rise) - num(above, c"elevation".as_ptr().cast_mut()))
-            < 1.0f64;
-    return result;
+    result.reaches_above =
+        !above.is_null() && fabs((result.base + result.rise) - above.num(c"elevation")) < 1.;
+    result
 }
 
-fn locked_tread(run0: f64, n: i32, nominal: f64) -> f64 {
-    let t: f64 = if n > 0 { (run0 / (n as f64)) } else { 0.0f64 };
-    return if t >= 6.0f64 && t <= 20.0f64 {
+fn locked_tread(run: f64, count: i32, nominal: f64) -> f64 {
+    let t = if count > 0 {
+        run / f64::from(count)
+    } else {
+        0.
+    };
+    if (6. ..=20.).contains(&t) {
         t
     } else {
         nominal
-    };
+    }
 }
 
+fn fitted_stair(
+    plan: PlanRef<'_>,
+    stair: PlanRef<'_>,
+    run: f64,
+    minimum: bool,
+) -> (&'static std::ffi::CStr, f64) {
+    if stair.is(c"treadLock", c"depth") {
+        let count = clamp(round(run / fmax(1., stair.num(c"tread"))) + 1., 2., 80.);
+        return (c"risers", count);
+    }
+    let cfg = plan.settings().field(c"stairs");
+    let h = resolve_heights(plan, stair);
+    let n = stair_count(cfg, stair, h.rise);
+    let mut tread = round(locked_tread(run, n - 1, stair.number(c"tread", 10.5)) * 16.) / 16.;
+    if minimum && stair.text(c"treadLock").is_empty() {
+        tread = fmax(tread, cfg.number(c"minTread", 10.));
+    }
+    (c"tread", tread)
+}
+
+/// # Safety
+/// Read the plan first, then update the stair with exclusive access.
 #[no_mangle]
 pub unsafe extern "C" fn fit_stair_run(p: *mut Json, o: *mut Json, run0: f64, minimum: bool) {
-    let cfg: *mut Json = get(settings(p), c"stairs".as_ptr().cast_mut());
-    if is(
-        o,
-        c"treadLock".as_ptr().cast_mut(),
-        c"depth".as_ptr().cast_mut(),
-    ) {
-        setnum(
-            o,
-            c"risers".as_ptr().cast_mut(),
-            clamp(
-                round(run0 / fmax(1.0f64, num(o, c"tread".as_ptr().cast_mut()))) + 1.0f64,
-                2.0f64,
-                80.0f64,
-            ),
-        );
-        return;
-    }
-    let h: StairLayout = resolve_heights(p, o);
-    let n: i32 = stair_count(PlanRef::from_raw(cfg), PlanRef::from_raw(o), h.rise);
-    let mut t: f64 = round(
-        locked_tread(
-            run0,
-            n - 1,
-            number(o, c"tread".as_ptr().cast_mut(), 10.5f64),
-        ) * 16.0f64,
-    ) / 16.0f64;
-    if (minimum as i32) != 0 && (*text(o, c"treadLock".as_ptr().cast_mut())) == 0 {
-        t = fmax(t, number(cfg, c"minTread".as_ptr().cast_mut(), 10.0f64));
-    }
-    setnum(o, c"tread".as_ptr().cast_mut(), t);
+    let (key, value) =
+        unsafe { fitted_stair(PlanRef::from_raw(p), PlanRef::from_raw(o), run0, minimum) };
+    unsafe { PlanEdit::from_raw(o) }.set_number(key, value);
 }
 
 #[no_mangle]
@@ -797,15 +763,156 @@ pub unsafe extern "C" fn new_stair(
     return o;
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn spiral_well_half(o: *mut Json) -> f64 {
-    let o = PlanRef::from_raw(o);
-
-    return clamp(o.number(c"innerRadius", 2.25f64), 0.5f64, 10000.0f64)
-        + clamp(o.number(c"width", 36.0f64), 1.0f64, 10000.0f64)
-        + 1.0f64;
+pub(crate) fn spiral_radius(stair: PlanRef<'_>) -> f64 {
+    clamp(stair.number(c"innerRadius", 2.25), 0.5, 10000.)
+        + clamp(stair.number(c"width", 36.), 1., 10000.)
+        + 1.
 }
 
+/// # Safety
+/// The supplied stair is readable.
+#[no_mangle]
+pub unsafe extern "C" fn spiral_well_half(o: *mut Json) -> f64 {
+    spiral_radius(unsafe { PlanRef::from_raw(o) })
+}
+
+/// Capture all settings and floor heights before invoking a visitor. The
+/// layout's native pointers are node identities. Building uses only values.
+fn prepare_flight<'a>(
+    plan: PlanRef<'_>,
+    stair: PlanRef<'_>,
+    visit: &'a mut dyn FnMut(StairStep<'_>),
+) -> Flight<'a> {
+    use std::f64::consts::PI;
+    let defaults = plan.settings().field(c"stairs");
+    let mut h = resolve_heights(plan, stair);
+    let kind = stair.text(c"type").to_bytes();
+    let (ramp, landing, reverse, angle, winder, spiral, curved) = (
+        kind == b"ramp",
+        kind == b"landing",
+        kind == b"u",
+        kind == b"l",
+        kind == b"winder",
+        kind == b"spiral",
+        kind == b"curved",
+    );
+    let split_landing = reverse && stair.flag(c"splitLanding");
+    let width = clamp(stair.number(c"width", 36.), 1., 10000.);
+    let mut tread = clamp(stair.number(c"tread", 10.5), 0.1, 1000.);
+    let rise = clamp(h.rise, 1., 100000.);
+    let mut length = clamp(
+        stair.number(c"length", if landing { width } else { 360. }),
+        1.,
+        100000.,
+    );
+    let minimum = if winder {
+        5
+    } else if split_landing {
+        4
+    } else if angle || reverse {
+        3
+    } else {
+        2
+    };
+    let count = if ramp || landing {
+        1
+    } else {
+        stair_count(defaults, stair, rise).clamp(minimum, 512)
+    };
+    if h.run_lock > 0. {
+        if ramp {
+            length = h.run_lock;
+        } else {
+            tread = locked_tread(h.run_lock, count - 1, tread);
+        }
+    }
+    let step = rise / f64::from(count);
+    h.tread = if ramp || landing { length } else { tread };
+    h.riser = if ramp || landing { 0. } else { step };
+    h.rise = rise;
+    h.risers = if ramp || landing { 0 } else { count };
+    if !landing && !ramp && !spiral {
+        h.high_riser = h.riser > defaults.number(c"maxRiser", 7.75) + 1e-6;
+        h.short_tread = tread < defaults.number(c"minTread", 10.) - 1e-6;
+    }
+    let shape = if ramp || landing {
+        StairShape::Platform { length, ramp }
+    } else if spiral || curved {
+        let inner = clamp(
+            stair.number(c"innerRadius", if spiral { 2.25 } else { 48. }),
+            0.5,
+            10000.,
+        );
+        let radius = inner + clamp(stair.number(c"walkline", 12.), 1., width);
+        let angle = clamp(
+            if spiral {
+                stair.number(c"treadAngle", 30.) * PI / 180.
+            } else {
+                tread / radius
+            },
+            0.001,
+            PI / 2.,
+        );
+        StairShape::Arc {
+            inner,
+            angle,
+            spiral,
+        }
+    } else if angle || reverse || winder {
+        let extra = if winder { 2 } else { i32::from(split_landing) };
+        let half = ceil(f64::from(count - extra) / 2.);
+        let split = clamp(
+            round(stair.number(c"split", half)),
+            1.,
+            f64::from(count - 1 - extra),
+        ) as i32;
+        let gap = clamp(stair.number(c"gap", 4.), 0., 10000.);
+        StairShape::Turn {
+            split,
+            gap,
+            reverse,
+            split_landing,
+            winder,
+        }
+    } else {
+        StairShape::Straight
+    };
+    Flight {
+        layout: h,
+        shape,
+        origin: stair.xy(),
+        turn: if stair.is(c"turn", c"left") { -1. } else { 1. },
+        rotation: stair.num(c"rotation"),
+        width,
+        tread,
+        step,
+        index: 0,
+        flight: 0,
+        step_index: 0,
+        count: 0,
+        runs: 0,
+        breakline: stair.option(c"breakline", true),
+        break_at: (!stair.field(c"breakAt").is_null()).then(|| stair.num(c"breakAt")),
+        visit,
+    }
+}
+
+pub(crate) fn visit_stair(
+    plan: PlanRef<'_>,
+    stair: PlanRef<'_>,
+    mut visit: impl FnMut(StairStep<'_>),
+) -> StairLayout {
+    prepare_flight(plan, stair, &mut visit).build()
+}
+
+pub(crate) fn stair_profile(plan: PlanRef<'_>, stair: PlanRef<'_>) -> StairLayout {
+    visit_stair(plan, stair, |_| {})
+}
+
+/// # Safety
+/// The plan and stair are readable while dimensions are collected. The
+/// caller supplies a valid synchronous callback and context. Each tread and
+/// its points expire on return. Keep the plan live to use returned node IDs.
 #[no_mangle]
 pub unsafe extern "C" fn stair_layout(
     p: *mut Json,
@@ -813,555 +920,159 @@ pub unsafe extern "C" fn stair_layout(
     visitor: Option<TreadVisitor>,
     context: *mut c_void,
 ) -> StairLayout {
-    let defaults: *mut Json = get(settings(p), c"stairs".as_ptr().cast_mut());
-    let mut h: StairLayout = resolve_heights(p, o);
-    let ramp: bool = is(o, c"type".as_ptr().cast_mut(), c"ramp".as_ptr().cast_mut());
-    let landing: bool = is(
-        o,
-        c"type".as_ptr().cast_mut(),
-        c"landing".as_ptr().cast_mut(),
-    );
-    let u: bool = is(o, c"type".as_ptr().cast_mut(), c"u".as_ptr().cast_mut());
-    let angle: bool = is(o, c"type".as_ptr().cast_mut(), c"l".as_ptr().cast_mut());
-    let winder: bool = is(
-        o,
-        c"type".as_ptr().cast_mut(),
-        c"winder".as_ptr().cast_mut(),
-    );
-    let split_landing: bool =
-        (u as i32) != 0 && (flag(o, c"splitLanding".as_ptr().cast_mut()) as i32) != 0;
-    let spiral: bool = is(
-        o,
-        c"type".as_ptr().cast_mut(),
-        c"spiral".as_ptr().cast_mut(),
-    );
-    let curved: bool = is(
-        o,
-        c"type".as_ptr().cast_mut(),
-        c"curved".as_ptr().cast_mut(),
-    );
-    let w: f64 = clamp(
-        number(o, c"width".as_ptr().cast_mut(), 36.0f64),
-        1.0f64,
-        10000.0f64,
-    );
-    let half: f64 = w * 0.5f64;
-    let mut t: f64 = clamp(
-        number(o, c"tread".as_ptr().cast_mut(), 10.5f64),
-        0.1f64,
-        1000.0f64,
-    );
-    let rise: f64 = clamp(h.rise, 1.0f64, 100000.0f64);
-    let mut len: f64 = clamp(
-        number(
-            o,
-            c"length".as_ptr().cast_mut(),
-            if (landing as i32) != 0 { w } else { 360.0f64 },
-        ),
-        1.0f64,
-        100000.0f64,
-    );
-    let minimum: i32 = if (winder as i32) != 0 {
-        5
-    } else {
-        (if (split_landing as i32) != 0 {
-            4
-        } else {
-            (if (angle as i32) != 0 || (u as i32) != 0 {
-                3
-            } else {
-                2
-            })
-        })
+    let mut emit = |step: StairStep<'_>| {
+        if let Some(visit) = visitor {
+            let mut buffer = [V::default(); 32];
+            let mut tread = step.native(&mut buffer);
+            // SAFETY: both stack records remain alive for this call only.
+            unsafe { visit(context, &mut tread) };
+        }
     };
-    let n: i32 = if (landing as i32) != 0 || (ramp as i32) != 0 {
-        1
-    } else {
-        (clamp(
-            stair_count(PlanRef::from_raw(defaults), PlanRef::from_raw(o), rise) as f64,
-            minimum as f64,
-            512.0f64,
-        ) as i32)
-    };
-    if h.run_lock > 0.0f64 {
-        if ramp {
-            len = h.run_lock;
-        } else {
-            t = locked_tread(h.run_lock, n - 1, t);
-        }
-    }
-    h.tread = if (ramp as i32) != 0 || (landing as i32) != 0 {
-        len
-    } else {
-        t
-    };
-    h.riser = if (landing as i32) != 0 || (ramp as i32) != 0 {
-        0.0f64
-    } else {
-        (rise / (n as f64))
-    };
-    if !landing && !ramp && !spiral {
-        h.high_riser =
-            h.riser > number(defaults, c"maxRiser".as_ptr().cast_mut(), 7.75f64) + 1e-06f64;
-        h.short_tread = t < number(defaults, c"minTread".as_ptr().cast_mut(), 10.0f64) - 1e-06f64;
-    }
-    let mut f: Flight = Flight {
-        layout: h,
-        origin: xy(o),
-        turn: (if (is(o, c"turn".as_ptr().cast_mut(), c"left".as_ptr().cast_mut()) as i32) != 0 {
-            (-1i32)
-        } else {
-            1
-        }) as f64,
-        rotation: num(o, c"rotation".as_ptr().cast_mut()),
-        width: w,
-        tread: t,
-        step: rise / (n as f64),
-        stair: o,
-        spiral: spiral,
-        visitor: visitor,
-        context: context,
-        ..Default::default()
-    };
-    f.layout.rise = rise;
-    f.layout.risers = if (ramp as i32) != 0 || (landing as i32) != 0 {
-        0
-    } else {
-        n
-    };
-    if (ramp as i32) != 0 || (landing as i32) != 0 {
-        section(
-            &raw mut f,
-            v(
-                -half,
-                if (landing as i32) != 0 {
-                    ((-len) / 2.0f64)
-                } else {
-                    0.0f64
-                },
-            ),
-            v(w, 0.0f64),
-            v(0.0f64, len),
-            landing,
-            ramp,
-        );
-    } else if (spiral as i32) != 0 || (curved as i32) != 0 {
-        let inner: f64 = clamp(
-            number(
-                o,
-                c"innerRadius".as_ptr().cast_mut(),
-                if (spiral as i32) != 0 {
-                    2.25f64
-                } else {
-                    48.0f64
-                },
-            ),
-            0.5f64,
-            10000.0f64,
-        );
-        let outer: f64 = inner + w;
-        let radius: f64 = inner
-            + clamp(
-                number(o, c"walkline".as_ptr().cast_mut(), 12.0f64),
-                1.0f64,
-                w,
-            );
-        let da: f64 = clamp(
-            if (spiral as i32) != 0 {
-                ((number(o, c"treadAngle".as_ptr().cast_mut(), 30.0f64) * 3.141592653589793f64)
-                    / 180.0f64)
-            } else {
-                (t / radius)
-            },
-            0.001f64,
-            3.141592653589793f64 / 2.0f64,
-        );
-        let mut segments: i32 = ceil((da * 30.0f64) / 3.141592653589793f64) as i32;
-        if segments < 2 {
-            segments = 2;
-        }
-        if segments > 15 {
-            segments = 15;
-        }
-        {
-            let mut i: i32 = 0;
-            while i < n - 1 {
-                {
-                    let mut q: [V; 32] = [V::default(); 32];
-                    {
-                        let mut j: i32 = 0;
-                        while j <= segments {
-                            {
-                                let phi: f64 = ((i as f64) + (j as f64) / (segments as f64)) * da;
-                                let p0: V = v(-cos(phi), sin(phi));
-                                q[j as usize] = mul(p0, inner);
-                                q[((segments * 2 + 1) - j) as usize] = mul(p0, outer);
-                            }
-                            j += 1;
-                        }
-                    }
-                    emit(
-                        &raw mut f,
-                        &raw mut q as *mut V,
-                        2 * segments + 2,
-                        q[(segments * 2 + 1) as usize],
-                        q[0],
-                        q[(segments + 1) as usize],
-                        q[segments as usize],
-                        false,
-                        false,
-                    );
-                }
-                i += 1;
-            }
-        }
-        if spiral {
-            let r: f64 = spiral_well_half(o);
-            let phi: f64 = ((n - 1) as f64) * da;
-            let radial: V = v(-cos(phi), sin(phi));
-            let axis: V = mul(perp(radial), -1i32 as f64);
-            let mut q: [V; 8] = {
-                let mut values = [V::default(); 8];
-                values[0] = v(-r, -r);
-                values[1] = v(r, -r);
-                values[2] = v(r, r);
-                values[3] = v(-r, r);
-                values
-            };
-            let mut temp: [V; 8] = [V::default(); 8];
-            let mut count0: i32 = clip_polygon(
-                &raw mut q as *mut V,
-                4,
-                radial,
-                0.0f64,
-                &raw mut temp as *mut V,
-                8,
-            );
-            count0 = clip_polygon(
-                &raw mut temp as *mut V,
-                count0,
-                axis,
-                0.0f64,
-                &raw mut q as *mut V,
-                8,
-            );
-            emit(
-                &raw mut f,
-                &raw mut q as *mut V,
-                count0,
-                mul(radial, outer),
-                mul(radial, inner),
-                mul(axis, r),
-                v(0.0f64, 0.0f64),
-                true,
-                false,
-            );
-        }
-    } else if (angle as i32) != 0 || (u as i32) != 0 || (winder as i32) != 0 {
-        let extra: i32 = if (winder as i32) != 0 {
-            2
-        } else {
-            (if (split_landing as i32) != 0 { 1 } else { 0 })
-        };
-        let split: i32 = clamp(
-            round(number(
-                o,
-                c"split".as_ptr().cast_mut(),
-                ceil(((n - extra) as f64) / 2.0f64),
-            )),
-            1.0f64,
-            (n - 1 - extra) as f64,
-        ) as i32;
-        let y: f64 = ((split - 1) as f64) * t;
-        let gap: f64 = clamp(
-            number(o, c"gap".as_ptr().cast_mut(), 4.0f64),
-            0.0f64,
-            10000.0f64,
-        );
-        run(&raw mut f, v(-half, 0.0f64), v(0.0f64, 1.0f64), split - 1);
-        if winder {
-            let k: f64 = w / sqrt(3.0f64);
-            let p0: V = v(half, y);
-            let mut corner: [V; 5] = [
-                v(-half, y),
-                v(-half, y + k),
-                v(-half, y + w),
-                v(half - k, y + w),
-                v(half, y + w),
-            ];
-            let mut first: [V; 3] = [p0, corner[0], corner[1]];
-            let mut second: [V; 4] = [p0, corner[1], corner[2], corner[3]];
-            let mut third: [V; 3] = [p0, corner[3], corner[4]];
-            emit(
-                &raw mut f,
-                &raw mut first as *mut V,
-                3,
-                corner[0],
-                p0,
-                corner[1],
-                p0,
-                false,
-                false,
-            );
-            emit(
-                &raw mut f,
-                &raw mut second as *mut V,
-                4,
-                corner[1],
-                p0,
-                corner[3],
-                p0,
-                false,
-                false,
-            );
-            emit(
-                &raw mut f,
-                &raw mut third as *mut V,
-                3,
-                corner[3],
-                p0,
-                corner[4],
-                p0,
-                false,
-                false,
-            );
-        } else {
-            let across: f64 = if (u as i32) != 0 {
-                (if (split_landing as i32) != 0 {
-                    (w + gap / 2.0f64)
-                } else {
-                    (2.0f64 * w + gap)
-                })
-            } else {
-                w
-            };
-            section(
-                &raw mut f,
-                v(-half, y),
-                v(across, 0.0f64),
-                v(0.0f64, w),
-                true,
-                false,
-            );
-            if split_landing {
-                section(
-                    &raw mut f,
-                    v((-half) + across, y),
-                    v(across, 0.0f64),
-                    v(0.0f64, w),
-                    true,
-                    false,
-                );
-            }
-        }
-        if u {
-            run(
-                &raw mut f,
-                v(half + w + gap, y),
-                v(0.0f64, -1i32 as f64),
-                n - split - extra - 1,
-            );
-        } else {
-            run(
-                &raw mut f,
-                v(half, y + w),
-                v(1.0f64, 0.0f64),
-                n - split - extra - 1,
-            );
-        }
-    } else {
-        run(&raw mut f, v(-half, 0.0f64), v(0.0f64, 1.0f64), n - 1);
-    }
-    return f.layout;
+    let flight = unsafe { prepare_flight(PlanRef::from_raw(p), PlanRef::from_raw(o), &mut emit) };
+    flight.build()
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
 struct StairCuts {
-    pub o: *mut Json,
-    pub rings: *mut Json,
-    pub last: *mut Json,
-    pub threshold: f64,
-    pub lo: [f64; 2],
-    pub hi: [f64; 2],
-    pub vertices: i32,
-}
-unsafe fn poly_vertices(q: *mut V, n: i32) -> *mut Json {
-    let r: *mut Json = node(ARRAY);
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            push(r, point(*q.offset(i as isize)));
-            i += 1;
-        }
-    }
-    return r;
+    threshold: f64,
+    start: V,
+    up: V,
+    lo: [f64; 2],
+    hi: [f64; 2],
+    vertices: usize,
+    rings: Vec<Vec<V>>,
+    join: bool,
 }
 
-unsafe extern "C" fn open_tread(ctx: *mut c_void, step: *mut Tread) {
-    let cuts: *mut StairCuts = ctx as *mut StairCuts;
-    let n: i32 = (*step).count;
-    if n < 3 || n > 32 || (*cuts).vertices + n > 4096 {
-        return;
-    }
-    let mut q: *mut V = (*step).points;
-    let mut trimmed: [V; 4] = [V::default(); 4];
-    if ((*step).flight != 0 || ((*step).ramp as i32) != 0) && n == 4 {
-        let rise: f64 = fmax((*step).step, 1e-09f64);
-        let base: f64 = (*step).top
-            - (if ((*step).ramp as i32) != 0 {
-                rise
-            } else {
-                0.0f64
-            });
-        let fraction: f64 = ((*cuts).threshold - base) / rise;
-        if fraction >= 1.0f64 - 1e-08f64 {
+impl StairCuts {
+    fn extend(&mut self, t: StairStep<'_>) {
+        let mut q = t.points;
+        if !(3..=32).contains(&q.len()) || self.vertices + q.len() > 4096 {
             return;
         }
-        if fraction > 0.0f64 {
-            trimmed[0] = add(
-                *q.offset(0isize),
-                mul(sub(*q.offset(3isize), *q.offset(0isize)), fraction),
-            );
-            trimmed[1] = add(
-                *q.offset(1isize),
-                mul(sub(*q.offset(2isize), *q.offset(1isize)), fraction),
-            );
-            trimmed[2] = *q.offset(2isize);
-            trimmed[3] = *q.offset(3isize);
-            q = &raw mut trimmed as *mut V;
-        }
-        if (*step).flight > 0 && (*step).flight <= 2 {
-            let u: V = rotate(
-                v(0.0f64, -1i32 as f64),
-                num((*cuts).o, c"rotation".as_ptr().cast_mut()),
-            );
-            let a: f64 = dot(sub(*q.offset(0isize), xy((*cuts).o)), u);
-            let b: f64 = dot(sub(*q.offset(3isize), xy((*cuts).o)), u);
-            let j: i32 = (*step).flight - 1;
-            (*cuts).lo[j as usize] = fmin((*cuts).lo[j as usize], fmin(a, b));
-            (*cuts).hi[j as usize] = fmax((*cuts).hi[j as usize], fmax(a, b));
-        }
-    } else if (*step).top <= (*cuts).threshold {
-        return;
-    }
-    if (*step).flight != 0
-        && n == 4
-        && count((*cuts).last) == 4
-        && dist(*q.offset(0isize), xy(at((*cuts).last, 3))) < 1e-05f64
-        && dist(*q.offset(1isize), xy(at((*cuts).last, 2))) < 1e-05f64
-    {
-        setxy(at((*cuts).last, 2), *q.offset(2isize));
-        setxy(at((*cuts).last, 3), *q.offset(3isize));
-        return;
-    }
-    let r: *mut Json = push((*cuts).rings, poly_vertices(q, n));
-    (*cuts).last = if (*step).flight != 0 {
-        r
-    } else {
-        null_mut::<Json>()
-    };
-    (*cuts).vertices += n;
-}
-
-unsafe fn weld_outlines(rings: *mut Json) -> *mut Json {
-    if count(rings) <= 1 {
-        return rings;
-    }
-    let union0: *mut Json = shape_boolean(rings, null_mut::<Json>(), SHAPE_UNION);
-    if union0.is_null() {
-        return rings;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(union0) {
-            if polygon_signed_area(at(union0, i)) < 0.0f64 {
-                drop(union0);
-                return rings;
+        let trimmed;
+        if (t.flight != 0 || t.ramp) && q.len() == 4 {
+            let rise = fmax(t.step, 1e-9);
+            let base = t.top - if t.ramp { rise } else { 0. };
+            let fraction = (self.threshold - base) / rise;
+            if fraction >= 1. - 1e-8 {
+                return;
             }
-            i += 1;
+            if fraction > 0. {
+                trimmed = [
+                    add(q[0], mul(sub(q[3], q[0]), fraction)),
+                    add(q[1], mul(sub(q[2], q[1]), fraction)),
+                    q[2],
+                    q[3],
+                ];
+                q = &trimmed;
+            }
+            if (1..=2).contains(&t.flight) {
+                let a = dot(sub(q[0], self.start), self.up);
+                let b = dot(sub(q[3], self.start), self.up);
+                let j = (t.flight - 1) as usize;
+                self.lo[j] = fmin(self.lo[j], fmin(a, b));
+                self.hi[j] = fmax(self.hi[j], fmax(a, b));
+            }
+        } else if t.top <= self.threshold {
+            return;
         }
+        if t.flight != 0 && q.len() == 4 && self.join {
+            if let Some(last) = self.rings.last_mut().filter(|last| last.len() == 4) {
+                if dist(q[0], last[3]) < 1e-5 && dist(q[1], last[2]) < 1e-5 {
+                    last[2..].copy_from_slice(&q[2..]);
+                    return;
+                }
+            }
+        }
+        self.rings.push(q.to_vec());
+        self.join = t.flight != 0;
+        self.vertices += q.len();
     }
-    drop(rings);
-    return union0;
 }
 
+fn weld_outlines(rings: json::Owned) -> json::Owned {
+    if rings.view().count() > 1 {
+        if let Some(union) = combine_shapes(rings.view(), PlanRef::empty(), SHAPE_UNION) {
+            if !union
+                .view()
+                .children()
+                .any(|ring| ring_signed_area(ring) < 0.)
+            {
+                return union;
+            }
+        }
+    }
+    rings
+}
+
+pub(crate) fn well_rings(plan: PlanRef<'_>, stair: PlanRef<'_>, upper: PlanRef<'_>) -> json::Owned {
+    let clearance = clamp(
+        plan.settings().field(c"stairs").number(c"headroom", 80.),
+        1.,
+        600.,
+    );
+    let threshold = upper.num(c"elevation") - upper.num(c"floorThickness") - clearance;
+    let rotation = stair.num(c"rotation");
+    let mut rings = json::Owned::empty_array();
+    if stair.is(c"type", c"spiral") {
+        let l = stair_profile(plan, stair);
+        if l.base + l.rise > threshold {
+            let side = 2. * spiral_radius(stair);
+            rings.edit().append_owned(owned_ring(footprint_points(
+                stair.xy(),
+                rotation,
+                side,
+                side,
+            )));
+        }
+        return rings;
+    }
+    let mut cuts = StairCuts {
+        threshold,
+        start: stair.xy(),
+        up: rotate(v(0., -1.), rotation),
+        lo: [f64::INFINITY; 2],
+        hi: [f64::NEG_INFINITY; 2],
+        vertices: 0,
+        rings: Vec::new(),
+        join: false,
+    };
+    visit_stair(plan, stair, |step| cuts.extend(step));
+    for points in cuts.rings {
+        rings.edit().append_owned(owned_ring(points));
+    }
+    if stair.is(c"type", c"u") {
+        let lo = fmax(cuts.lo[0], cuts.lo[1]);
+        let hi = fmin(cuts.hi[0], cuts.hi[1]);
+        let gap = stair.number(c"gap", 4.);
+        if hi > lo && gap > 0. {
+            let sign = if stair.is(c"turn", c"left") { -1. } else { 1. };
+            let center = v((stair.num(c"width") + gap) * 0.5 * sign, -(lo + hi) * 0.5);
+            let at = add(stair.xy(), rotate(center, rotation));
+            rings
+                .edit()
+                .append_owned(owned_ring(footprint_points(at, rotation, gap, hi - lo)));
+        }
+    }
+    weld_outlines(rings)
+}
+
+/// # Safety
+/// Inputs remain readable during this call. The caller owns the returned array.
 #[no_mangle]
 pub unsafe extern "C" fn stair_well(p: *mut Json, o: *mut Json, upper: *mut Json) -> *mut Json {
-    let clearance: f64 = clamp(
-        number(
-            get(settings(p), c"stairs".as_ptr().cast_mut()),
-            c"headroom".as_ptr().cast_mut(),
-            80.0f64,
-        ),
-        1.0f64,
-        600.0f64,
-    );
-    let mut cuts: StairCuts = StairCuts {
-        o: o,
-        rings: node(ARRAY),
-        threshold: num(upper, c"elevation".as_ptr().cast_mut())
-            - num(upper, c"floorThickness".as_ptr().cast_mut())
-            - clearance,
-        lo: [f64::INFINITY, f64::INFINITY],
-        hi: [-(1e+300f64 as f32) as f64, -(1e+300f64 as f32) as f64],
-        ..Default::default()
-    };
-    if is(
-        o,
-        c"type".as_ptr().cast_mut(),
-        c"spiral".as_ptr().cast_mut(),
-    ) {
-        let l: StairLayout = stair_layout(p, o, None, null_mut::<c_void>());
-        if l.base + l.rise > cuts.threshold {
-            let side: f64 = 2.0f64 * spiral_well_half(o);
-            let mut q: [V; 4] = [V::default(); 4];
-            footprint(
-                xy(o),
-                num(o, c"rotation".as_ptr().cast_mut()),
-                side,
-                side,
-                &raw mut q as *mut V,
-            );
-            push(cuts.rings, poly_vertices(&raw mut q as *mut V, 4));
-        }
-        return cuts.rings;
+    unsafe {
+        well_rings(
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(o),
+            PlanRef::from_raw(upper),
+        )
     }
-    stair_layout(p, o, Some(open_tread), &raw mut cuts as *mut c_void);
-    if is(o, c"type".as_ptr().cast_mut(), c"u".as_ptr().cast_mut()) {
-        let lo: f64 = fmax(cuts.lo[0], cuts.lo[1]);
-        let hi: f64 = fmin(cuts.hi[0], cuts.hi[1]);
-        let gap: f64 = number(o, c"gap".as_ptr().cast_mut(), 4.0f64);
-        if hi > lo && gap > 0.0f64 {
-            let mut q: [V; 4] = [V::default(); 4];
-            let center: V = v(
-                (num(o, c"width".as_ptr().cast_mut()) + gap)
-                    * 0.5f64
-                    * ((if (is(o, c"turn".as_ptr().cast_mut(), c"left".as_ptr().cast_mut()) as i32)
-                        != 0
-                    {
-                        (-1i32)
-                    } else {
-                        1
-                    }) as f64),
-                (-(lo + hi)) * 0.5f64,
-            );
-            footprint(
-                add(
-                    xy(o),
-                    rotate(center, num(o, c"rotation".as_ptr().cast_mut())),
-                ),
-                num(o, c"rotation".as_ptr().cast_mut()),
-                gap,
-                hi - lo,
-                &raw mut q as *mut V,
-            );
-            push(cuts.rings, poly_vertices(&raw mut q as *mut V, 4));
-        }
-    }
-    return weld_outlines(cuts.rings);
+    .into_raw()
 }
 
+/// # Safety
+/// Both nodes are readable for this query.
 #[no_mangle]
 pub unsafe extern "C" fn through_floor(p: *mut Json, o: *mut Json, index: i32) -> bool {
     through_floor_for(PlanRef::from_raw(p), PlanRef::from_raw(o), index)
@@ -1380,71 +1091,90 @@ fn through_floor_for(p: PlanRef<'_>, o: PlanRef<'_>, index: i32) -> bool {
             || (!lower.is_null() && (lower.is(c"kind", c"floor") || lower.num(c"height") >= 72.0)))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct WellSource {
+    pub(crate) point: V,
+    pub(crate) index: i32,
+    pub(crate) area: f64,
+}
+
+pub(crate) fn floor_stair_cuts(
+    plan: PlanRef<'_>,
+    index: i32,
+    mut sources: Option<&mut Vec<WellSource>>,
+) -> Option<json::Owned> {
+    let stairs = plan.field(c"stairs");
+    let upper = plan.field(c"levels").at(index);
+    if upper.is_null() || stairs.count() == 0 {
+        return None;
+    }
+    let mut rings = json::Owned::empty_array();
+    for (i, stair) in stairs.children().enumerate() {
+        if !through_floor_for(plan, stair, index) {
+            continue;
+        }
+        let well = well_rings(plan, stair, upper);
+        if let Some(samples) = sources.as_mut() {
+            for poly in well.view().children() {
+                let (a, b) = (poly.at(0).xy(), poly.at(1).xy());
+                let area = ring_signed_area(poly);
+                let point = add(
+                    mul(add(a, b), 0.5),
+                    mul(perp(unit(sub(b, a))), copysign(0.01, area)),
+                );
+                samples.push(WellSource {
+                    point,
+                    index: i as i32,
+                    area: fabs(area),
+                });
+            }
+        }
+        rings.edit().append_rows(well);
+    }
+    Some(weld_outlines(rings))
+}
+
+/// # Safety
+/// The plan is readable. The optional sources array is editable after
+/// the query. The caller owns the returned rings.
 #[no_mangle]
 pub unsafe extern "C" fn stair_outlines(p: *mut Json, index: i32, sources: *mut Json) -> *mut Json {
-    let stairs: *mut Json = get(p, c"stairs".as_ptr().cast_mut());
-    let upper: *mut Json = at(get(p, c"levels".as_ptr().cast_mut()), index);
-    if upper.is_null() || count(stairs) == 0 {
-        return null_mut::<Json>();
-    }
-    let rings: *mut Json = node(ARRAY);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(stairs) {
-            {
-                let o: *mut Json = at(stairs, i);
-                if !through_floor(p, o, index) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let well: *mut Json = stair_well(p, o, upper);
-                {
-                    let mut j: i32 = 0;
-                    while j < count(well) {
-                        {
-                            push(rings, copy(at(well, j)));
-                            if !sources.is_null() {
-                                let poly: *mut Json = at(well, j);
-                                let a: V = xy(at(poly, 0));
-                                let b: V = xy(at(poly, 1));
-                                let area: f64 = polygon_signed_area(poly);
-                                let q: V = add(
-                                    mul(add(a, b), 0.5f64),
-                                    mul(perp(unit(sub(b, a))), copysign(0.01f64, area)),
-                                );
-                                let sample: *mut Json = push(sources, point(q));
-                                setnum(sample, c"index".as_ptr().cast_mut(), i as f64);
-                                setnum(sample, c"area".as_ptr().cast_mut(), fabs(area));
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                drop(well);
-            }
-            i += 1;
+    let mut samples = Vec::new();
+    let output = (!sources.is_null()).then_some(&mut samples);
+    let result = floor_stair_cuts(unsafe { PlanRef::from_raw(p) }, index, output);
+    if !samples.is_empty() {
+        let mut target = unsafe { PlanEdit::from_raw(sources) };
+        for sample in samples {
+            let mut point = owned_point(sample.point);
+            point.edit().set_number(c"index", f64::from(sample.index));
+            point.edit().set_number(c"area", sample.area);
+            target.append_owned(point);
         }
     }
-    return weld_outlines(rings);
+    result.map_or(null_mut(), json::Owned::into_raw)
 }
 
+/// # Safety
+/// The plan is readable. The caller owns the returned rings.
 #[no_mangle]
 pub unsafe extern "C" fn stair_openings(p: *mut Json, index: i32) -> *mut Json {
-    return stair_outlines(p, index, null_mut::<Json>());
+    floor_stair_cuts(unsafe { PlanRef::from_raw(p) }, index, None)
+        .map_or(null_mut(), json::Owned::into_raw)
 }
 
+pub(crate) fn stair_midpoint(plan: PlanRef<'_>, stair: PlanRef<'_>) -> V {
+    let b = stair_profile(plan, stair).local;
+    add(
+        stair.xy(),
+        rotate(mul(add(b.lo, b.hi), 0.5), stair.num(c"rotation")),
+    )
+}
+
+/// # Safety
+/// Both inputs are readable for the measurement.
 #[no_mangle]
 pub unsafe extern "C" fn stair_center(p: *mut Json, o: *mut Json) -> V {
-    let b: Bounds = stair_layout(p, o, None, null_mut::<c_void>()).local;
-    return add(
-        xy(o),
-        rotate(
-            mul(add(b.lo, b.hi), 0.5f64),
-            num(o, c"rotation".as_ptr().cast_mut()),
-        ),
-    );
+    unsafe { stair_midpoint(PlanRef::from_raw(p), PlanRef::from_raw(o)) }
 }
 
 unsafe fn swap_stair_sides(o: *mut Json, left: *mut i8, right: *mut i8) {
@@ -2077,75 +1807,97 @@ pub unsafe extern "C" fn normalize_stairs(p: *mut Json, loading: bool) {
     }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct WalkTest {
-    pub pos: V,
-    pub last: f64,
-    pub best: f64,
-    pub delta: f64,
-}
-unsafe extern "C" fn inspect_step(ctx: *mut c_void, t: *mut Tread) {
-    let test: *mut WalkTest = ctx as *mut WalkTest;
-    let q: V = (*test).pos;
-    if !inside(q, (*t).points, (*t).count) {
-        let mut edge: bool = false;
+pub(crate) fn step_height(plan: PlanRef<'_>, stair: PlanRef<'_>, pos: V, last: f64) -> f64 {
+    let (mut best, mut nearest) = (f64::NEG_INFINITY, f64::INFINITY);
+    visit_stair(plan, stair, |t| {
+        let points = t.points;
+        if !contains(points, pos)
+            && !points
+                .iter()
+                .zip(points.iter().cycle().skip(1))
+                .any(|(&a, &b)| dist(pos, closest(pos, a, b)) < 1e-5)
         {
-            let mut i: i32 = 0;
-            'cycle1: while i < (*t).count {
-                if (dist(
-                    q,
-                    closest(
-                        q,
-                        *(*t).points.offset(i as isize),
-                        *(*t).points.offset(((i + 1) % (*t).count) as isize),
-                    ),
-                ) < 1e-05f64)
-                {
-                    edge = true;
-                    break 'cycle1;
-                }
-                i += 1;
-            }
-        }
-        if !edge {
             return;
         }
-    }
-    let mut z: f64 = (*t).top;
-    if (*t).flight != 0 || ((*t).ramp as i32) != 0 {
-        let d: V = sub((*t).back[0], (*t).front[0]);
-        let f: f64 = clamp(
-            dot(sub(q, (*t).front[0]), d) / fmax(1e-09f64, dot(d, d)),
-            0.0f64,
-            1.0f64,
-        );
-        z += (*t).step
-            * (f - (if ((*t).ramp as i32) != 0 {
-                1.0f64
-            } else {
-                0.5f64
-            }));
-    }
-    let delta: f64 = (if (fpclassify(2, 1, -1i32, -2i32, 0, (*test).last as f64) <= 0) {
-        fabs(z - (*test).last)
-    } else {
-        (-z)
+        let mut z = t.top;
+        if t.flight != 0 || t.ramp {
+            let d = sub(t.back[0], t.front[0]);
+            let f = clamp(dot(sub(pos, t.front[0]), d) / fmax(1e-9, dot(d, d)), 0., 1.);
+            z += t.step * (f - if t.ramp { 1. } else { 0.5 });
+        }
+        let delta = if last.is_finite() { fabs(z - last) } else { -z };
+        if delta < nearest {
+            best = z;
+            nearest = delta;
+        }
     });
-    if delta < (*test).delta {
-        (*test).best = z;
-        (*test).delta = delta;
-    }
+    best
 }
 
+/// # Safety
+/// Both nodes are null or readable until the stair dimensions are copied.
 #[no_mangle]
 pub unsafe extern "C" fn stair_surface(p: *mut Json, o: *mut Json, pos: V, near_z: f64) -> f64 {
-    let mut test: WalkTest = WalkTest {
-        pos: pos,
-        last: near_z,
-        best: -(1e+300f64 as f32) as f64,
-        delta: f64::INFINITY,
-    };
-    stair_layout(p, o, Some(inspect_step), &raw mut test as *mut c_void);
-    return test.best;
+    unsafe { step_height(PlanRef::from_raw(p), PlanRef::from_raw(o), pos, near_z) }
+}
+
+#[cfg(test)]
+mod stair_tests {
+    use super::*;
+    #[test]
+    fn arc_segments_stay_in_the_native_vertex_budget() {
+        let mut stair = json::Owned::from_bytes(
+            br#"{"type":"spiral","risers":512,"treadAngle":10000,"width":39}"#,
+        )
+        .unwrap();
+        for turn in [c"right", c"left"] {
+            stair.edit().set_text(c"turn", turn);
+            let mut steps = 0;
+            let layout = visit_stair(PlanRef::empty(), stair.view(), |step| {
+                let n = step.points.len();
+                if step.landing {
+                    assert!((3..=8).contains(&n));
+                } else {
+                    assert_eq!(n, 32);
+                }
+                steps += 1;
+            });
+            assert_eq!(steps, 512);
+            assert_eq!(layout.treads, 511);
+        }
+    }
+
+    #[test]
+    fn prepared_flight_retains_dimensions_after_the_draft_is_released() {
+        let mut total = 0;
+        let mut count = |t: StairStep<'_>| {
+            assert_eq!(t.points.len(), 4);
+            total += 1;
+        };
+        let flight = {
+            let stair = json::Owned::from_bytes(
+                br#"{"type":"straight","risers":11,"tread":9,"breakAt":12}"#,
+            )
+            .unwrap();
+            prepare_flight(PlanRef::empty(), stair.view(), &mut count)
+        };
+        let layout = flight.build();
+        assert_eq!(total, 10);
+        assert_eq!(layout.path, 90.);
+        assert!(layout.has_break);
+    }
+
+    #[test]
+    fn stair_opening_collects_sources_before_extending_the_output() {
+        let drawing=json::Owned::from_bytes(br#"{"levels":[{"id":"a","elevation":0},{"id":"b","elevation":108,"floorThickness":12}],
+            "stairs":[{"type":"straight","levelId":"a","tread":10.5,"risers":16,"width":36}]}"#).unwrap();
+        let mut sources = Vec::new();
+        let rings = floor_stair_cuts(drawing.view(), 1, Some(&mut sources)).unwrap();
+        assert_eq!(rings.view().count(), 1);
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].index, 0);
+        let ring = rings.view().at(0);
+        assert_eq!(sources[0].area, ring_signed_area(ring).abs());
+        assert!(inside_ring(ring, sources[0].point));
+    }
 }
