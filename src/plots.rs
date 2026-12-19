@@ -58,6 +58,7 @@ struct Projection {
 }
 #[derive(Default)]
 struct Plot {
+    instance: u32,
     plan0: usize,
     stamp: u64,
     revision: u64,
@@ -74,6 +75,7 @@ struct Plot {
 // or window call, which could reenter the editor and evict this plot.
 #[derive(Default)]
 struct PlotCache {
+    generation: u64,
     slots: [Option<Arc<Plot>>; MAX_PLOT_CACHE],
     next: usize,
 }
@@ -97,7 +99,17 @@ impl PlotCache {
         self.slots[index] = Some(plot.clone());
         plot
     }
+    fn publish(&mut self, generation: u64, plot: Plot) -> Option<Arc<Plot>> {
+        (generation == self.generation).then(|| self.store(plot))
+    }
+    fn remove(&mut self, address: usize, stamp: u64) {
+        self.generation = self.generation.wrapping_add(1);
+        if let Some(index) = self.slot(address, stamp) {
+            self.slots[index] = None;
+        }
+    }
     fn clear(&mut self, cmd: i32) {
+        self.generation = self.generation.wrapping_add(1);
         for slot in &mut self.slots {
             if slot
                 .as_ref()
@@ -110,6 +122,7 @@ impl PlotCache {
 }
 fn plot_cache() -> MutexGuard<'static, PlotCache> {
     static CACHE: Mutex<PlotCache> = Mutex::new(PlotCache {
+        generation: 0,
         slots: [const { None }; MAX_PLOT_CACHE],
         next: 0,
     });
@@ -123,7 +136,9 @@ pub extern "C" fn clear_plots(cmd: i32) {
 
 #[no_mangle]
 pub extern "C" fn dispose_plots() {
-    *plot_cache() = PlotCache::default();
+    let mut cache = plot_cache();
+    cache.clear(LY_UPDATE);
+    cache.next = 0;
 }
 
 /// Resolve a saved view through its owner. A deleted camera falls back
@@ -920,171 +935,176 @@ fn finish_projection(plot: &mut Plot, mut p: Projection, extent: Bounds) -> bool
     return plot.valid;
 }
 
-unsafe fn render_live(plot: &mut Plot, o: *mut Json) -> bool {
-    let cam = linked_camera(PlanRef::from_raw(plan()), PlanRef::from_raw(o))
-        .as_ptr()
-        .cast_mut();
-    if cam.is_null() {
+/// # Safety
+/// The current drawing and renderer are available to this editor thread.
+/// Only the detached camera and private surface are used during the blit.
+unsafe fn render_live(plot: &mut Plot, request: CameraRequest, aspect: f64) -> bool {
+    let dimension = |n: f64| clamp(round(n), 1., 1600.) as i32;
+    let w = dimension(1600. * aspect);
+    let h = dimension(1600. / aspect);
+    let Some(count) = gl::pixel_count(w, h) else {
+        return false;
+    };
+    let Some(mut surface) = MemorySurface::dib(w, -h) else {
+        return false;
+    };
+    if plot.pixels.try_reserve_exact(count).is_err() {
         return false;
     }
-    let aspect: f64 = clamp(
-        num(o, c"w".as_ptr().cast_mut()) / fmax(0.05f64, num(o, c"h".as_ptr().cast_mut())),
-        0.01f64,
-        100.0f64,
-    );
-    let w: i32 = clamp(round(1600.0f64 * aspect), 1.0f64, 1600.0f64) as i32;
-    let h: i32 = clamp(round(1600.0f64 / aspect), 1.0f64, 1600.0f64) as i32;
-    let dc: *mut c_void = CreateCompatibleDC(null_mut::<c_void>());
-    if dc.is_null() {
+    let r = tagRECT {
+        left: 0,
+        top: 0,
+        right: w,
+        bottom: h,
+    };
+    if !unsafe { request.paint(surface.dc(), r) } {
         return false;
     }
-    let mut info: tagBITMAPINFO = tagBITMAPINFO::default();
-    info.bmiHeader = tagBITMAPINFOHEADER {
-        biSize: (size_of::<tagBITMAPINFOHEADER>() as u32),
-        biWidth: w,
-        biHeight: -h,
-        biPlanes: 1u16,
-        biBitCount: 32u16,
-        ..Default::default()
+    // SAFETY: all GL and GDI commands on this private DC have completed.
+    // The borrow ends before surface drop restores the original bitmap.
+    let Some(pixels) = (unsafe { surface.pixels_mut() }) else {
+        return false;
     };
-    let mut data: *mut c_void = null_mut::<c_void>();
-    let bitmap: *mut c_void = CreateDIBSection(
-        dc,
-        &raw mut info,
-        0u32,
-        &raw mut data,
-        null_mut::<c_void>(),
-        0u32,
-    );
-    let old: *mut c_void = if !bitmap.is_null() {
-        SelectObject(dc, bitmap)
-    } else {
-        null_mut::<c_void>()
-    };
-    let count = (w as usize) * (h as usize);
-    let ready = !old.is_null() && !data.is_null() && plot.pixels.try_reserve_exact(count).is_ok();
-    if ready {
-        // SAFETY: the new 32-bit DIB has exactly w*h pixels. Initialize even
-        // the pixels outside the part painted by the camera.
-        std::ptr::write_bytes(data.cast::<u32>(), 0, count);
+    if pixels.len() != count {
+        return false;
     }
-    let ok = ready
-        && (draw_camera(
-            dc,
-            tagRECT {
-                left: 0,
-                top: 0,
-                right: w,
-                bottom: h,
-            },
-            cam,
-        ) as i32)
-            != 0;
-    if ok {
-        GdiFlush();
-        // SAFETY: the initialized DIB stays selected and alive through the copy.
-        plot.pixels
-            .extend_from_slice(std::slice::from_raw_parts(data.cast::<u32>(), count));
-        plot.w = w;
-        plot.h = h;
-    }
-    if !old.is_null() {
-        SelectObject(dc, old);
-    }
-    if !bitmap.is_null() {
-        DeleteObject(bitmap);
-    }
-    DeleteDC(dc);
-    return ok;
+    plot.pixels.extend_from_slice(pixels);
+    plot.w = w;
+    plot.h = h;
+    true
+}
+
+fn sheet_plot(item: PlanRef<'_>) -> bool {
+    matches!(item.text(c"kind").to_bytes(), b"view3d" | b"elevation")
+}
+
+fn live_plot(item: PlanRef<'_>) -> bool {
+    item.is(c"kind", c"view3d") && !item.is(c"style", c"lines")
 }
 
 /// # Safety
-/// Read a live plot item and the current drawing without dispatching.
-unsafe fn current_plot_stamp(o: *mut Json) -> u64 {
-    let item = unsafe { PlanRef::from_raw(o) };
+/// Read the initialized document history on the editor thread.
+unsafe fn plot_revision() -> u64 {
+    unsafe { drawing_revision(app().doc.as_ptr()) }
+}
+
+/// # Safety
+/// The drawing and its history are readable on the editor thread.
+pub(crate) unsafe fn sheet_plot_stale(item: PlanRef<'_>) -> bool {
+    if !on_editor_thread() || !sheet_plot(item) {
+        return false;
+    }
     let drawing = unsafe { PlanRef::from_raw(plan()) };
-    plot_stamp(item, linked_camera(drawing, item))
+    let stamp = plot_stamp(item, linked_camera(drawing, item));
+    let previous = plot_cache().find(drawing.as_ptr() as usize, stamp);
+    match previous.filter(|plot| plot.instance == app().doc.get().instance) {
+        Some(plot) => plot.revision != unsafe { plot_revision() },
+        None => !item.text(c"imageId").is_empty(),
+    }
 }
 
-fn find_plot(stamp: u64) -> Option<Arc<Plot>> {
-    let address = plan() as usize;
-    plot_cache().find(address, stamp)
-}
-
+/// # Safety
+/// Supply a live sheet item or null on the editor thread.
 #[no_mangle]
 pub unsafe extern "C" fn plot_stale(o: *mut Json) -> bool {
-    if !is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"view3d".as_ptr().cast_mut(),
-    ) && !is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"elevation".as_ptr().cast_mut(),
-    ) {
+    if !on_editor_thread() {
         return false;
     }
-    match find_plot(current_plot_stamp(o)) {
-        Some(p) => p.revision != drawing_revision(app().doc.as_ptr()),
-        None => *text(o, c"imageId".as_ptr().cast_mut()) != 0,
+    unsafe { sheet_plot_stale(PlanRef::from_raw(o)) }
+}
+
+enum PlotInput {
+    Live(CameraRequest, f64),
+    Lines(LineView),
+}
+
+impl PlotInput {
+    fn read(drawing: PlanRef<'_>, item: PlanRef<'_>, camera: PlanRef<'_>) -> Option<Self> {
+        if live_plot(item) {
+            if camera.is_null() {
+                return None;
+            }
+            Some(Self::Live(CameraRequest::capture(camera)?, aspect(item)))
+        } else {
+            Some(Self::Lines(LineView::read(drawing, item, camera)?))
+        }
     }
 }
 
-unsafe fn cached_plot(o: *mut Json, output: bool) -> Option<Arc<Plot>> {
-    let stamp = current_plot_stamp(o);
-    let revision = drawing_revision(app().doc.as_ptr());
-    let view = PlanRef::from_raw(o);
-    let camera = view.is(c"kind", c"view3d");
-    let live = camera && !view.is(c"style", c"lines");
-    if let Some(p) = find_plot(stamp) {
-        if p.revision == revision || (!output && !(camera && view.flag(c"always"))) {
-            return Some(p);
-        }
+/// # Safety
+/// Run on the editor thread with a readable drawing and history. Copy
+/// all inputs before entering GDI or OpenGL. No cache lock, sheet item
+/// or camera reference is used across a drawing callback.
+unsafe fn cached_plot(item: PlanRef<'_>, output: bool, refresh: bool) -> Option<Arc<Plot>> {
+    if !sheet_plot(item) {
+        return None;
     }
-    let mut next = Plot {
-        plan0: plan() as usize,
+    let mark = DrawingMark::capture()?;
+    let _guard = EditorGuard::enter();
+    let revision = unsafe { plot_revision() };
+    let instance = app().doc.get().instance;
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let camera = linked_camera(drawing, item);
+    let stamp = plot_stamp(item, camera);
+    let plan0 = drawing.as_ptr() as usize;
+    let generation = {
+        let mut cache = plot_cache();
+        if refresh {
+            cache.remove(plan0, stamp);
+        } else if let Some(plot) = cache.find(plan0, stamp).filter(|p| p.instance == instance) {
+            let always = item.is(c"kind", c"view3d") && item.flag(c"always");
+            if plot.revision == revision || (!output && !always) {
+                return Some(plot);
+            }
+        }
+        cache.generation
+    };
+    let input = PlotInput::read(drawing, item, camera)?;
+    let mut plot = Plot {
+        plan0,
+        instance,
         stamp,
         revision,
-        live,
+        live: matches!(input, PlotInput::Live(..)),
         ..Default::default()
     };
-    let ok = if live {
-        render_live(&mut next, o)
-    } else {
-        let drawing = unsafe { PlanRef::from_raw(plan()) };
-        let input = LineView::read(drawing, view, linked_camera(drawing, view))?;
-        unsafe { calculate_plot(&mut next, input) }
+    // SAFETY: both inputs own their poses. The drawing guard keeps the
+    // scene alive, including while the native context is being switched.
+    let ok = match input {
+        PlotInput::Live(request, ratio) => unsafe { render_live(&mut plot, request, ratio) },
+        PlotInput::Lines(view) => unsafe { calculate_plot(&mut plot, view) },
     };
-    ok.then(|| plot_cache().store(next))
+    if !ok || !mark.current() {
+        return None;
+    }
+    let mut cache = plot_cache();
+    cache.publish(generation, plot)
 }
 
+/// # Safety
+/// The active drawing and its scene are live on the editor thread.
+pub(crate) unsafe fn refresh_sheet_plot(item: PlanRef<'_>) -> bool {
+    unsafe { cached_plot(item, true, true) }.is_some()
+}
+
+/// # Safety
+/// Supply a readable sheet item or null on the editor thread.
 #[no_mangle]
 pub unsafe extern "C" fn refresh_plot(o: *mut Json) -> bool {
-    if !is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"view3d".as_ptr().cast_mut(),
-    ) && !is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"elevation".as_ptr().cast_mut(),
-    ) {
+    if !on_editor_thread() {
         return false;
     }
-    let address = plan() as usize;
-    let stamp = current_plot_stamp(o);
-    {
-        let mut cache = plot_cache();
-        if let Some(i) = cache.slot(address, stamp) {
-            cache.slots[i] = None;
-        }
-    }
-    cached_plot(o, true).is_some()
+    unsafe { refresh_sheet_plot(PlanRef::from_raw(o)) }
 }
 
+/// # Safety
+/// Supply a readable sheet item or null on the editor thread.
 #[no_mangle]
 pub unsafe extern "C" fn plot_segments(o: *mut Json, style: i32) -> i32 {
-    let Some(plot) = cached_plot(o, true) else {
+    if !on_editor_thread() {
+        return -1;
+    }
+    let Some(plot) = (unsafe { cached_plot(PlanRef::from_raw(o), true, false) }) else {
         return -1;
     };
     plot.lines
@@ -1093,6 +1113,85 @@ pub unsafe extern "C" fn plot_segments(o: *mut Json, style: i32) -> i32 {
         .count() as i32
 }
 
+impl Plot {
+    fn paint(&self, dc: &mut SavedDc, r: tagRECT, dpi: f64) -> bool {
+        let Some((w, h)) = r.positive_extent() else {
+            return false;
+        };
+        if !dc.clip(r) {
+            return false;
+        }
+        if self.live {
+            let Some(image) = Dib32::top_down(self.w, self.h, &self.pixels) else {
+                return false;
+            };
+            return dc.stretch(r, image);
+        }
+        let size = sub(self.ext.hi, self.ext.lo);
+        if !self.ext.valid || size.x <= 0. || size.y <= 0. || !dpi.is_finite() {
+            return false;
+        }
+        let sx = f64::from(w) / size.x;
+        let sy = f64::from(h) / size.y;
+        let point = |x, y| {
+            let bound = |v: f64| v.round().clamp(-8_000_000., 8_000_000.) as i32;
+            tagPOINT {
+                x: bound(f64::from(r.left) + (f64::from(x) - self.ext.lo.x) * sx),
+                y: bound(f64::from(r.top) + (self.ext.hi.y - f64::from(y)) * sy),
+            }
+        };
+        for style in 0..4 {
+            let pen = if style == 1 {
+                Pen::dashed(false, 0x666666)
+            } else {
+                let mm = if style >= 2 { 0.5 } else { 0.2 };
+                let width = (dpi * mm / 25.4).round().max(1.) as i32;
+                Pen::solid(width, 0x181b1c)
+            };
+            let Some(pen) = pen else {
+                return false;
+            };
+            let Some(stroke) = dc.pen(&pen) else {
+                return false;
+            };
+            for line in self.lines.iter().filter(|line| line.style == style) {
+                let start = point(line.x, line.y);
+                let end = point(line.u, line.v);
+                if (start.x != end.x || start.y != end.y) && !stroke.segment(start, end) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// # Safety
+/// The destination is a live DC on the editor thread. The drawing
+/// and scene are available until the requested plot has been rendered.
+pub(crate) unsafe fn draw_sheet_plot(
+    dc: *mut c_void,
+    r: tagRECT,
+    item: PlanRef<'_>,
+    dpi: f64,
+    output: bool,
+) -> bool {
+    if r.positive_extent().is_none() {
+        return false;
+    }
+    let Some(plot) = (unsafe { cached_plot(item, output, false) }) else {
+        return false;
+    };
+    // SAFETY: the plot is pinned independently of the cache until the
+    // final stroke. Restore the original mapping and clipping on exit.
+    let Some(mut target) = (unsafe { SavedDc::save(dc) }) else {
+        return false;
+    };
+    plot.paint(&mut target, r, dpi) && target.restore()
+}
+
+/// # Safety
+/// Supply a live DC and readable sheet item on the editor thread.
 #[no_mangle]
 pub unsafe extern "C" fn draw_plot(
     dc: *mut c_void,
@@ -1101,176 +1200,92 @@ pub unsafe extern "C" fn draw_plot(
     dpi: f64,
     output: bool,
 ) -> bool {
-    if r.left >= r.right || r.top >= r.bottom {
+    if !on_editor_thread() {
         return false;
     }
-    let Some(plot) = cached_plot(o, output) else {
-        return false;
-    };
-    let saved: i32 = SaveDC(dc);
-    if saved == 0 {
-        return false;
-    }
-    IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
-    let mut ok: bool = true;
-    if plot.live {
-        let mut info: tagBITMAPINFO = tagBITMAPINFO::default();
-        info.bmiHeader = tagBITMAPINFOHEADER {
-            biSize: (size_of::<tagBITMAPINFOHEADER>() as u32),
-            biWidth: plot.w,
-            biHeight: -plot.h,
-            biPlanes: 1u16,
-            biBitCount: 32u16,
-            ..Default::default()
-        };
-        SetStretchBltMode(dc, 4);
-        ok = StretchDIBits(
-            dc,
-            r.left,
-            r.top,
-            r.right - r.left,
-            r.bottom - r.top,
-            0,
-            0,
-            plot.w,
-            plot.h,
-            plot.pixels.as_ptr().cast_mut().cast(),
-            &raw mut info,
-            0u32,
-            13369376u32,
-        ) > 0;
-    } else {
-        let size: V = sub(plot.ext.hi, plot.ext.lo);
-        let sx: f64 = ((r.right - r.left) as f64) / size.x;
-        let sy: f64 = ((r.bottom - r.top) as f64) / size.y;
-        {
-            let mut style: i32 = 0;
-            'cycle1: while style < 4 {
-                {
-                    let ink: u32 = (if style == 1 {
-                        ((((102u8 as i32) | (((102u8 as u16) as i32) << 8)) as u32)
-                            | ((102u8 as u32) << 16))
-                    } else {
-                        ((((28u8 as i32) | (((27u8 as u16) as i32) << 8)) as u32)
-                            | ((24u8 as u32) << 16))
-                    });
-                    let pen: *mut c_void = CreatePen(
-                        if style == 1 { 1 } else { 0 },
-                        if style == 1 {
-                            1
-                        } else {
-                            (fmax(
-                                1.0f64,
-                                round((dpi * (if style >= 2 { 0.5f64 } else { 0.2f64 })) / 25.4f64),
-                            ) as i32)
-                        },
-                        ink,
-                    );
-                    if pen.is_null() {
-                        ok = false;
-                        break 'cycle1;
-                    }
-                    let prior: *mut c_void = SelectObject(dc, pen);
-                    for s in plot.lines.iter().filter(|s| s.style == style) {
-                        let x: i32 = clamp(
-                            round((r.left as f64) + ((s.x as f64) - plot.ext.lo.x) * sx),
-                            -8000000i32 as f64,
-                            8000000.0f64,
-                        ) as i32;
-                        let y: i32 = clamp(
-                            round((r.top as f64) + (plot.ext.hi.y - (s.y as f64)) * sy),
-                            -8000000i32 as f64,
-                            8000000.0f64,
-                        ) as i32;
-                        let u: i32 = clamp(
-                            round((r.left as f64) + ((s.u as f64) - plot.ext.lo.x) * sx),
-                            -8000000i32 as f64,
-                            8000000.0f64,
-                        ) as i32;
-                        let v0: i32 = clamp(
-                            round((r.top as f64) + (plot.ext.hi.y - (s.v as f64)) * sy),
-                            -8000000i32 as f64,
-                            8000000.0f64,
-                        ) as i32;
-                        if x != u || y != v0 {
-                            MoveToEx(dc, x, y, null_mut::<tagPOINT>());
-                            LineTo(dc, u, v0);
-                        }
-                    }
-                    SelectObject(dc, prior);
-                    DeleteObject(pen);
-                }
-                style += 1;
-            }
-        }
-    }
-    RestoreDC(dc, saved);
-    return ok;
+    unsafe { draw_sheet_plot(dc, r, PlanRef::from_raw(o), dpi, output) }
 }
 
+fn sheet_plot_items(layout: PlanRef<'_>, cmd: i32) -> impl Iterator<Item = PlanRef<'_>> {
+    std::iter::once(layout.field(c"master"))
+        .chain(
+            layout
+                .field(c"sheets")
+                .children()
+                .map(|page| page.field(c"items")),
+        )
+        .flat_map(|list| list.children())
+        .filter(move |&row| {
+            sheet_plot(row)
+                && match cmd {
+                    LY_LIVE => live_plot(row),
+                    LY_PLOTS => !live_plot(row),
+                    _ => true,
+                }
+        })
+}
+
+/// # Safety
+/// Run on the editor thread. The layout must remain readable until its
+/// view list is copied. Later callbacks can replace sheets or their rows.
+pub(crate) unsafe fn update_sheet_plots(layout: PlanRef<'_>, cmd: i32) -> bool {
+    clear_plots(cmd);
+    let Some(mark) = DrawingMark::capture() else {
+        return false;
+    };
+    // Copy only views requested by this command. Images, schedules and
+    // other large sheet resources don't belong in the update list.
+    let Some(items) = sheet_plot_items(layout, cmd)
+        .map(PlanRef::duplicate)
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    let mut ok = true;
+    for item in items {
+        if !mark.current() {
+            return false;
+        }
+        // SAFETY: independent input. One missing camera must not prevent
+        // the remaining views from updating.
+        ok &= unsafe { cached_plot(item.view(), true, false) }.is_some();
+    }
+    ok
+}
+
+/// # Safety
+/// Supply the editor's live layout or null on its owning thread.
 #[no_mangle]
 pub unsafe extern "C" fn update_plots(layout: *mut Json, cmd: i32) -> bool {
-    clear_plots(cmd);
-    let a: *mut Json = get(layout, c"sheets".as_ptr().cast_mut());
-    let mut ok: bool = true;
-    {
-        let mut i: i32 = -1i32;
-        while i < count(a) {
-            {
-                let items: *mut Json = if i < 0 {
-                    get(layout, c"master".as_ptr().cast_mut())
-                } else {
-                    get(at(a, i), c"items".as_ptr().cast_mut())
-                };
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while j < count(items) {
-                        {
-                            let o: *mut Json = at(items, j);
-                            if !is(
-                                o,
-                                c"kind".as_ptr().cast_mut(),
-                                c"view3d".as_ptr().cast_mut(),
-                            ) && !is(
-                                o,
-                                c"kind".as_ptr().cast_mut(),
-                                c"elevation".as_ptr().cast_mut(),
-                            ) {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let live: bool = (is(
-                                o,
-                                c"kind".as_ptr().cast_mut(),
-                                c"view3d".as_ptr().cast_mut(),
-                            ) as i32)
-                                != 0
-                                && !is(
-                                    o,
-                                    c"style".as_ptr().cast_mut(),
-                                    c"lines".as_ptr().cast_mut(),
-                                );
-                            if (cmd == LY_LIVE && !live) || (cmd == LY_PLOTS && (live as i32) != 0)
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if cached_plot(o, true).is_none() {
-                                ok = false;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
+    if !on_editor_thread() {
+        return false;
     }
-    return ok;
+    unsafe { update_sheet_plots(PlanRef::from_raw(layout), cmd) }
+}
+
+#[test]
+fn sheet_updates_keep_master_first_and_skip_embedded_images() {
+    let source=json::Owned::from_bytes(br#"{"master":[{"id":"m","kind":"elevation"}],"sheets":[{"items":[{"id":"a","kind":"view3d"},{"id":"b","kind":"image"}]},{"items":[{"id":"c","kind":"view3d","style":"lines"},{"id":"d","kind":"elevation"}]}]}"#).unwrap();
+    let ids = |cmd| {
+        sheet_plot_items(source.view(), cmd)
+            .map(|item| item.id())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(LY_UPDATE), [c"m", c"a", c"c", c"d"]);
+    assert_eq!(ids(LY_LIVE), [c"a"]);
+    assert_eq!(ids(LY_PLOTS), [c"m", c"c", c"d"]);
+}
+
+#[test]
+fn a_retired_render_cannot_overwrite_the_current_sheet() {
+    let mut cache = PlotCache::default();
+    let first = cache.generation;
+    cache.remove(4, 5);
+    assert!(cache.publish(first, Plot::default()).is_none());
+    let next = cache.generation;
+    cache.clear(LY_LIVE);
+    assert!(cache.publish(next, Plot::default()).is_none());
+    assert!(cache.publish(cache.generation, Plot::default()).is_some());
 }
 
 #[cfg(test)]

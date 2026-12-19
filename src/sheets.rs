@@ -1635,9 +1635,9 @@ unsafe fn draw_item(
                 c"lines".as_ptr().cast_mut(),
             ));
         let picture: bool = (((((legacy as i32) != 0) && !output)
-            && ((plot_stale(o) as i32) != 0))
+            && sheet_plot_stale(PlanRef::from_raw(o)))
             && ((draw_picture(dc, layout, o, r) as i32) != 0));
-        if ((!picture && !draw_plot(dc, r, o, 102.0f64, output))
+        if ((!picture && !draw_sheet_plot(dc, r, PlanRef::from_raw(o), 102., output))
             && !(((legacy as i32) != 0) && ((draw_picture(dc, layout, o, r) as i32) != 0)))
         {
             return false;

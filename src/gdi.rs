@@ -589,6 +589,13 @@ impl Stroke<'_> {
         }
     }
 
+    pub(crate) fn segment(&self, start: tagPOINT, end: tagPOINT) -> bool {
+        // SAFETY: the selected pen and DC both outlive this stroke. Use
+        // the original GDI primitives so metafiles keep identical paths.
+        let dc = self.dc.as_ptr();
+        unsafe { MoveToEx(dc, start.x, start.y, null_mut()) != 0 && LineTo(dc, end.x, end.y) != 0 }
+    }
+
     pub(crate) fn line(&self, points: &[tagPOINT]) -> bool {
         let Ok(n) = i32::try_from(points.len()) else {
             return false;

@@ -1196,7 +1196,7 @@ unsafe fn sheet_status(e: *mut SheetEditor, ok: bool) {
         tip = c"Click to position the view. Esc keeps the suggested position."
             .as_ptr()
             .cast_mut();
-    } else if plot_stale(primary(e)) {
+    } else if sheet_plot_stale(PlanRef::from_raw(primary(e))) {
         tip = c"The model has changed. Update the selected view to see the latest drawing."
             .as_ptr()
             .cast_mut();
@@ -4211,7 +4211,12 @@ add_table(e);
 LY_UPDATE | LY_LIVE | LY_PLOTS | LY_REFRESH_ONE => {
 {
 let cursor_guard=WaitCursor::enter();
-if  (if  cmd == LY_REFRESH_ONE  { (!refresh_plot(o) as i32) } else { (!update_plots(layout, cmd) as i32) }) != 0  {
+let updated=if cmd==LY_REFRESH_ONE{
+    refresh_sheet_plot(PlanRef::from_raw(o))
+}else{
+    update_sheet_plots(PlanRef::from_raw(layout),cmd)
+};
+if !updated {
 warning(h, wide_ptr!("One or more views could not be updated. Check their camera links."));
 }
 std::mem::drop(cursor_guard);
