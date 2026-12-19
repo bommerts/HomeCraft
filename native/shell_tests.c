@@ -11844,6 +11844,25 @@ static int vertical_member(HWND h) {
     inspector_change(h, 3, L"82 in");
     return IDOK;
 }
+static int stale_member_label(HWND h) {
+    inspector_page(h, L"Member");
+    setstr(app.sel, "label", "Changed during inspection");
+    inspector_change(h, 6, L"Stale value");
+    return IDOK;
+}
+static int replace_member_preview(HWND h) {
+    inspector_page(h, L"Member");
+    Json *other = pick_frame_member(v(32, 0), NULL);
+    CHECK(other && other == app.preview_member && !app.sel);
+    select_one(other);
+    inspector_change(h, 6, L"Stale preview");
+    return IDOK;
+}
+static int secondary_member_label(HWND h) {
+    inspector_page(h, L"Member");
+    inspector_change(h, 6, L"Second member");
+    return IDOK;
+}
 static void member_commands(void) {
     command(NEW_PLAN);
     command(SELECT_TOOL);
@@ -11923,6 +11942,36 @@ static void member_commands(void) {
     CHECK(apply_selection_fields(release));
     drop(release);
     CHECK(!app.sel && count(get(plan(), "framingMembers")) == 1 &&
+          !flag(at(get(plan(), "walls"), 0), "retainFraming"));
+
+    Json *manual = at(get(plan(), "framingMembers"), 0);
+    select_one(manual);
+    int step = app.doc.current;
+    expect_inspector(L"Framing Member", stale_member_label);
+    command(SPEC);
+    CHECK(app.sel == manual && is(manual, "label", "Changed during inspection") && step == app.doc.current);
+    changed(true);
+
+    o = pick_frame_member(v(16, 0), NULL);
+    CHECK(o && o == app.preview_member);
+    select_one(o);
+    stamp = json_stamp(0, plan());
+    expect_inspector(L"Framing Member", replace_member_preview);
+    command(SPEC);
+    CHECK(stamp == json_stamp(0, plan()) && app.sel == app.preview_member);
+
+    o = app.preview_member;
+    manual = at(get(plan(), "framingMembers"), 0);
+    stamp = json_stamp(0, manual);
+    select_one(manual);
+    CHECK(toggle_selection(o) && selection_count() == 2);
+    expect_inspector(L"Framing Member", secondary_member_label);
+    CHECK(frame_specification(o));
+    CHECK(selection_count() == 2 && selected_at(0) == manual && json_stamp(0, manual) == stamp);
+    CHECK(selected_at(1) != o && is(selected_at(1), "label", "Second member"));
+    CHECK(read_timber(plan(), selected_at(1), &m) && m.parent && flag(m.parent, "retainFraming"));
+    command(UNDO);
+    CHECK(count(get(plan(), "framingMembers")) == 1 &&
           !flag(at(get(plan(), "walls"), 0), "retainFraming"));
     expect_prompt(L"Open Architect", L"Save changes", IDNO);
     command(NEW_PLAN);

@@ -1598,9 +1598,103 @@ pub unsafe extern "C" fn retain_frame(
     unsafe { retain_assembly(&mut PlanEdit::from_raw(p), group, parent, retain) }
 }
 
+/// A generated member is identified by its assembly, role and both ends.
+/// The parent is compared only against live rows. Its address is never read.
+struct RetainMember {
+    group: i32,
+    parent: *const Json,
+    role: CString,
+    a: V3,
+    b: V3,
+}
+
+impl RetainMember {
+    fn new(member: &FrameMember<'_>) -> Self {
+        Self {
+            group: member.geometry.group,
+            parent: member.parent.as_ptr(),
+            role: member.role.to_owned(),
+            a: member.geometry.a,
+            b: member.geometry.b,
+        }
+    }
+
+    fn matches(&self, a: V3, b: V3) -> bool {
+        close_ends(self.a, self.b, a, b)
+    }
+
+    /// # Safety
+    /// Generation uses the active drawing's catalog and scene context.
+    unsafe fn resolve(&self, plan: &mut PlanEdit<'_>) -> Option<i32> {
+        let view = plan.view();
+        let parent = view
+            .field(frame_collection(self.group)?)
+            .resolve_child(self.parent.cast_mut());
+        if parent.is_null() || self.role.is_empty() {
+            return None;
+        }
+        let key = owner_name(self.group, parent);
+        if !frame_parent(view, &key).same_node(parent) {
+            return None;
+        }
+        let members = view.field(c"framingMembers");
+        let index = if members.children().any(|row| row.is(c"owner", &key)) {
+            members.children().position(|item| {
+                item.is(c"role", &self.role)
+                    && FrameMember::read(view, item).is_some_and(|stored| {
+                        stored.parent.same_node(parent)
+                            && self.matches(stored.geometry.a, stored.geometry.b)
+                    })
+            })?
+        } else {
+            if self.group != FRAME_WALL
+                && !matches!(view.field(c"framingRetained").kind(), NIL | ARRAY)
+            {
+                return None;
+            }
+            // Prepare the full assembly first. A stale preview must not retain
+            // an unrelated assembly or change the plan on a failed lookup.
+            let request = Rebuild {
+                mask: self.group as u32,
+                owner: self.parent,
+                force: true,
+                selected: None,
+            };
+            let updates = {
+                // SAFETY: the scene and drawing remain readable until all
+                // generated geometry and names have been copied.
+                let frame = unsafe { FrameParts::build(view, request.mask, true, None) };
+                FrameUpdates::prepare(view, &request, &frame)?
+            };
+            let position = updates.fresh.iter().position(|m| {
+                let [ax, ay, az, bx, by, bz, ..] = m.values;
+                m.role == self.role
+                    && m.owner == key
+                    && self.matches(
+                        V3 {
+                            x: ax,
+                            y: ay,
+                            z: az,
+                        },
+                        V3 {
+                            x: bx,
+                            y: by,
+                            z: bz,
+                        },
+                    )
+            })?;
+            let index = updates.keep.iter().filter(|&&v| v).count() + position;
+            updates.apply(plan)?;
+            index
+        };
+        let index = i32::try_from(index).ok()?;
+        set_retained(plan, self.group, self.parent, true).then_some(index)
+    }
+}
+
 /// # Safety
-/// The timber and its optional role are readable. The caller supplies
-/// an editable drawing and retains ownership of existing source links.
+/// The timber and its optional role are readable. The drawing is editable
+/// in the active scene context and existing source links stay caller-owned.
 #[no_mangle]
 pub unsafe extern "C" fn retain_timber(p: *mut Json, m: *mut Timber) -> *mut Json {
     let Some(m) = (unsafe { m.as_ref() }).copied() else {
@@ -1612,24 +1706,19 @@ pub unsafe extern "C" fn retain_timber(p: *mut Json, m: *mut Timber) -> *mut Jso
     if m.parent.is_null() || m.role.is_null() {
         return null_mut();
     }
-    let role = unsafe { CStr::from_ptr(m.role) }.to_owned();
+    let request = RetainMember {
+        group: m.group,
+        parent: m.parent,
+        role: unsafe { CStr::from_ptr(m.role) }.to_owned(),
+        a: m.a,
+        b: m.b,
+    };
+    // SAFETY: no references to the drawing are retained by the request.
     let mut plan = unsafe { PlanEdit::from_raw(p) };
-    if !unsafe { retain_assembly(&mut plan, m.group, m.parent, true) } {
+    let Some(index) = (unsafe { request.resolve(&mut plan) }) else {
         return null_mut();
-    }
-    let view = plan.view();
-    for item in view.field(c"framingMembers").children() {
-        if !item.is(c"role", &role) {
-            continue;
-        }
-        let Some(stored) = FrameMember::read(view, item) else {
-            continue;
-        };
-        if stored.parent.as_ptr() == m.parent && same_ends(&stored.geometry, &m) {
-            return item.as_ptr().cast_mut();
-        }
-    }
-    null_mut()
+    };
+    plan.field(c"framingMembers").at(index).as_mut_ptr()
 }
 
 fn member_corners(m: &Timber) -> [V3; 8] {
@@ -1877,8 +1966,12 @@ fn matching_geometry(a: &Timber, b: &Timber) -> bool {
     a.group == b.group && same_ends(a, b)
 }
 fn same_ends(a: &Timber, b: &Timber) -> bool {
-    let u = plus(a.a, times(b.a, -1.));
-    let v = plus(a.b, times(b.b, -1.));
+    close_ends(a.a, a.b, b.a, b.b)
+}
+
+fn close_ends(a: V3, b: V3, other_a: V3, other_b: V3) -> bool {
+    let u = plus(a, times(other_a, -1.));
+    let v = plus(b, times(other_b, -1.));
     dot3(u, u) + dot3(v, v) < 1e-5
 }
 
@@ -4137,40 +4230,66 @@ pub unsafe extern "C" fn frame_command(cmd: i32) -> bool {
 
 /* A hit on a live assembly is transient. Its first edit makes a retained copy. */
 
-#[no_mangle]
-pub unsafe extern "C" fn timber_pick(m: *mut Timber) -> *mut Json {
-    if m.is_null() {
-        return null_mut::<Json>();
+/// # Safety
+/// On the editor thread, the previous proxy must be detached, owned by
+/// the editor and no longer borrowed. Replacing it ends its native lifetime.
+unsafe fn install_preview(record: MemberRecord) -> *mut Json {
+    let mut proxy = json::Owned::empty_object();
+    record.update(proxy.edit());
+    proxy.edit().set_text(c"id", c"auto:member");
+    proxy.edit().set_text(c"levelId", &record.level);
+    let editor = app();
+    let old = editor.preview_member.get();
+    if editor.contains_item(old) {
+        editor.context_selection.set(false);
+        editor.dim_extensions.set(false);
+        if !editor.toggle_item(old) {
+            return null_mut();
+        }
     }
-    if !(*m).source.is_null() {
-        return (if (item_locked((*m).source) as i32) != 0 {
-            null_mut::<Json>()
-        } else {
-            (*m).source
-        });
-    }
-    if (*m).parent.is_null() || (layer_locked(c"framing".as_ptr().cast_mut()) as i32) != 0 {
-        return null_mut::<Json>();
-    }
-    let proxy: *mut Json = write_timber(plan(), m, node(OBJECT));
-    if proxy.is_null() {
-        return null_mut::<Json>();
-    }
-    setstr(
-        proxy,
-        c"id".as_ptr().cast_mut(),
-        c"auto:member".as_ptr().cast_mut(),
-    );
-    setstr(proxy, c"levelId".as_ptr().cast_mut(), id((*m).level));
-    if !app().preview_member.get().is_null() && (selected(app().preview_member.get()) as i32) != 0 {
-        toggle_selection(app().preview_member.get());
-    }
-    drop(app().preview_member.get());
-    app().preview_member.set(proxy);
-    return proxy;
+    let raw = proxy.into_raw();
+    editor.preview_member.set(raw);
+    // SAFETY: the editor transferred its detached proxy after deselection.
+    std::mem::drop(unsafe { json::Owned::take_root(old) });
+    raw
 }
 
-fn nearest_member(frame: &FrameParts<'_>, plan: PlanRef<'_>, pos: V, zoom: f64) -> Option<Timber> {
+/// # Safety
+/// The member and its source links must be readable. A generated member
+/// replaces the previous unborrowed proxy on the editor thread.
+#[no_mangle]
+pub unsafe extern "C" fn timber_pick(m: *mut Timber) -> *mut Json {
+    if !on_editor_thread() {
+        return null_mut();
+    }
+    let Some(member) = (unsafe { m.as_ref() }) else {
+        return null_mut();
+    };
+    if !member.source.is_null() {
+        return if unsafe { item_locked(member.source) } {
+            null_mut()
+        } else {
+            member.source
+        };
+    }
+    if member.parent.is_null()
+        || unsafe { PlanRef::from_raw(plan()) }
+            .field(c"layerLocks")
+            .flag(c"framing")
+    {
+        return null_mut();
+    }
+    // SAFETY: copy all identifiers and strings before changing the selection.
+    let record = unsafe { MemberRecord::capture(member) };
+    unsafe { install_preview(record) }
+}
+
+fn nearest_member(
+    frame: &FrameParts<'_>,
+    plan: PlanRef<'_>,
+    pos: V,
+    zoom: f64,
+) -> Option<MemberRecord> {
     let mut best = None;
     let mut score = f64::INFINITY;
     for member in frame.members() {
@@ -4200,62 +4319,84 @@ fn nearest_member(frame: &FrameParts<'_>, plan: PlanRef<'_>, pos: V, zoom: f64) 
             value += 20.
         }
         if value < score {
-            best = Some(*m);
+            best = Some(member);
             score = value;
         }
     }
-    best
+    best.map(|m| MemberRecord::read(m.timber, m.level, m.parent, m.role, m.size, m.chord))
 }
 
+/// # Safety
+/// The active drawing, its scene and fallback are readable during picking.
+/// The caller releases any borrow of the previous proxy before picking.
 #[no_mangle]
-pub unsafe extern "C" fn pick_frame_member(pos: V, mut fallback: *mut Json) -> *mut Json {
-    let p: *mut Json = plan();
-    if (layer_locked(c"framing".as_ptr().cast_mut()) as i32) != 0
-        || !visible(p, c"framing".as_ptr().cast_mut(), false)
-        || !get(fallback, c"g".as_ptr().cast_mut()).is_null()
-        || strcmp(
-            entity_group(p, fallback),
-            c"framingLines".as_ptr().cast_mut(),
-        ) == 0
+pub unsafe extern "C" fn pick_frame_member(pos: V, fallback: *mut Json) -> *mut Json {
+    if !on_editor_thread() {
+        return fallback;
+    }
+    let (drawing, item) = unsafe { (PlanRef::from_raw(plan()), PlanRef::from_raw(fallback)) };
+    if drawing.field(c"layerLocks").flag(c"framing")
+        || !layer_visible(drawing, c"framing", false)
+        || !item.field(c"g").is_null()
+        || drawing
+            .field(c"framingLines")
+            .child_index(fallback)
+            .is_some()
     {
         return fallback;
     }
-    let plan = PlanRef::from_raw(p);
-    let f = FrameParts::for_level(plan, level_id());
-    if let Some(mut best) = nearest_member(&f, plan, pos, tool_zoom()) {
-        fallback = timber_pick(&raw mut best);
-    }
-    return fallback;
+    let record = {
+        let f = unsafe { FrameParts::for_level(drawing, level_id()) };
+        nearest_member(&f, drawing, pos, tool_zoom())
+    };
+    record.map_or(fallback, |r| unsafe { install_preview(r) })
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn resolve_frame_edit() -> bool {
-    let o: *mut Json = app().preview_member.get();
-    if o.is_null() || !selected(o) {
-        return true;
+fn replace_preview_selection(preview: *mut Json, stored: *mut Json) {
+    let editor = app();
+    if editor.sel.get() == preview {
+        editor.sel.set(stored);
     }
-    let mut m: Timber = Timber::default();
-    if !read_timber(plan(), o, &raw mut m) || m.parent.is_null() {
-        return false;
-    }
-    m.source = null_mut::<Json>();
-    let stored: *mut Json = retain_timber(plan(), &raw mut m);
-    if stored.is_null() {
-        return false;
-    }
-    if app().sel.get() == o {
-        app().sel.set(stored);
-    }
-    {
-        let mut i: i32 = 0;
-        while i < app().others_count.get() {
-            if app().others.as_array_of_cells()[i as usize].get() == o {
-                app().others.as_array_of_cells()[i as usize].set(stored);
-            }
-            i += 1;
+    for slot in &editor.others.as_array_of_cells()[..editor.secondary_count()] {
+        if slot.get() == preview {
+            slot.set(stored);
         }
     }
-    return true;
+}
+
+/// # Safety
+/// Resolve a live preview into the editor's writable drawing. All prior
+/// borrows of the framing arrays must have ended before this call.
+unsafe fn retain_preview(preview: *mut Json, request: &RetainMember) -> Option<i32> {
+    if preview.is_null() || preview != app().preview_member.get() || !selected(preview) {
+        return None;
+    }
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let index = unsafe { request.resolve(&mut drawing) }?;
+    let stored = drawing.field(c"framingMembers").at(index).as_mut_ptr();
+    replace_preview_selection(preview, stored);
+    Some(index)
+}
+
+/// # Safety
+/// On the editor thread the plan is writable and the preview is live.
+#[no_mangle]
+pub unsafe extern "C" fn resolve_frame_edit() -> bool {
+    if !on_editor_thread() {
+        return false;
+    }
+    let preview = app().preview_member.get();
+    if !selected(preview) {
+        return true;
+    }
+    let request = {
+        let (drawing, item) = unsafe { (PlanRef::from_raw(plan()), PlanRef::from_raw(preview)) };
+        let Some(member) = FrameMember::read(drawing, item) else {
+            return false;
+        };
+        RetainMember::new(&member)
+    };
+    unsafe { retain_preview(preview, &request) }.is_some()
 }
 
 /// # Safety
@@ -4791,678 +4932,699 @@ unsafe fn line_specification(o: *mut Json) -> bool {
     true
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct MemberEdit {
-    pub ui: *mut Inspector,
-    pub original: Timber,
-    pub previous: *mut Json,
-    pub vertical: bool,
-}
-unsafe fn top_offset(m: *mut Timber) -> f64 {
-    return ((*m).depth * 0.5f64) / fmax(0.2f64, fabs((*m).axis.y));
+fn top_offset(m: &Timber) -> f64 {
+    (m.depth * 0.5) / fmax(0.2, m.axis.y.abs())
 }
 
 fn moved_field(o: PlanRef<'_>, prev: PlanRef<'_>, key: &CStr) -> bool {
     (o.num(key) - prev.num(key)).abs() > 1e-7
 }
 
-/* Synchronize the span and its endpoints. Heights refer to the upper edge,
-while the stored timber runs along its centerline. */
+fn member_roles(names: PlanRef<'_>, role: &CStr) -> json::Owned {
+    let mut list = json::Owned::empty_array();
+    let mut add = |key: &CStr, label: &CStr| {
+        let mut row = json::Owned::empty_object();
+        row.edit().set_text(c"label", label);
+        row.edit().set_text(c"id", key);
+        list.edit().append_owned(row);
+    };
+    for name in names.children() {
+        if let Some(key) = name.key() {
+            add(key, name.as_text());
+        }
+    }
+    if names.field(role).is_null() {
+        add(role, role);
+    }
+    list
+}
 
-unsafe fn member_values(
-    edit: *mut MemberEdit,
-    draft: *mut Json,
-    previous: *mut Json,
-    out: *mut Timber,
-) -> bool {
-    let mut m: Timber = (*edit).original;
-    let base: f64 = num(m.level, c"elevation".as_ptr().cast_mut());
-    let stock = FramingStock::named(PlanRef::from_raw(draft).text(c"size"));
-    m.role = text(draft, c"role".as_ptr().cast_mut());
-    m.size = stock.name().as_ptr().cast_mut();
-    m.plies = clamp(num(draft, c"plies".as_ptr().cast_mut()), 1.0f64, 12.0f64) as i32;
-    let beam: bool = strcmp(m.role, c"roof-beam".as_ptr().cast_mut()) == 0;
-    let stock_change: bool = !is(previous, c"size".as_ptr().cast_mut(), m.size);
-    if ((stock_change as i32) != 0
-        || (beam as i32)
-            != (is(
-                previous,
-                c"role".as_ptr().cast_mut(),
-                c"roof-beam".as_ptr().cast_mut(),
-            ) as i32)
-        || ((beam as i32) != 0
-            && (moved_field(
-                PlanRef::from_raw(draft),
-                PlanRef::from_raw(previous),
-                c"plies",
-            ) as i32)
-                != 0))
-        && !moved_field(
-            PlanRef::from_raw(draft),
-            PlanRef::from_raw(previous),
+fn member_source(group: i32, parent: PlanRef<'_>) -> CString {
+    match group {
+        FRAME_FLOOR | FRAME_CEILING => {
+            let name = bounded_label(&[parent.text(c"name")], 400);
+            let which = if group == FRAME_FLOOR {
+                c"Floor"
+            } else {
+                c"Ceiling"
+            };
+            bounded_label(&[which, c" platform of ", &name], 511)
+        }
+        FRAME_WALL => c"Wall framing".to_owned(),
+        _ => c"Roof plane framing".to_owned(),
+    }
+}
+
+fn vertical_member(m: &Timber) -> bool {
+    hypot(m.b.x - m.a.x, m.b.z - m.a.z) < 1. && (m.a.y - m.b.y).abs() >= 0.1
+}
+
+fn member_fields(
+    mut draft: PlanEdit<'_>,
+    library: PlanRef<'_>,
+    member: &FrameMember<'_>,
+    keep: bool,
+    automatic: bool,
+    live: bool,
+) -> InspectorFields {
+    let m = &member.geometry;
+    let vertical = vertical_member(m);
+    let roles = member_roles(library.field(c"timberRoles"), member.role);
+    draft.set_text(c"role", member.role);
+    draft.set_text(c"size", member.size);
+    draft.set_text(c"label", fixed_cstr(&m.label));
+    draft.set_text(c"follow", member.item.text(c"follow"));
+    draft.set_flag(c"plumb", m.plumb);
+    draft.set_number(c"plies", f64::from(m.plies.max(1)));
+    let base = member.level.num(c"elevation");
+    for (key, value) in [
+        (c"ax", m.a.x),
+        (c"az", m.a.z),
+        (c"ay", m.a.y + top_offset(m) - base),
+        (c"bx", m.b.x),
+        (c"bz", m.b.z),
+        (c"by", m.b.y + top_offset(m) - base),
+        (c"width", m.width),
+        (c"depth", m.depth),
+    ] {
+        draft.set_number(key, value);
+    }
+    let mut fields = InspectorFields::default();
+
+    fields
+        .add(wide_str!("Member"), c"role", wide_str!("Role"), CHOICE)
+        .items(roles);
+    fields
+        .add(wide_str!("Member"), c"size", wide_str!("Stock"), CHOICE)
+        .options(c"2x3|2x4|2x6|2x8|2x10|2x12|I-9.5|I-11.875|I-14|I-16");
+    fields
+        .add(
+            wide_str!("Member"),
             c"width",
+            wide_str!("Actual width"),
+            POSITIVE,
         )
-    {
-        setnum(
-            draft,
-            c"width".as_ptr().cast_mut(),
-            stock.width() * ((if (beam as i32) != 0 { m.plies } else { 1 }) as f64),
+        .range(m.width, 0.01f64, 1200.);
+    fields
+        .add(
+            wide_str!("Member"),
+            c"depth",
+            wide_str!("Actual depth"),
+            POSITIVE,
+        )
+        .range(m.depth, 0.01f64, 1200.);
+    fields
+        .add(wide_str!("Member"), c"plies", wide_str!("Plies"), INTEGER)
+        .range(fmax(1., m.plies as f64), 1., 12.);
+    fields
+        .add(
+            wide_str!("Member"),
+            c"plumb",
+            wide_str!("Plumb cuts"),
+            CHECK_BOX,
+        )
+        .initial(f64::from(m.plumb));
+    fields.add(
+        wide_str!("Member"),
+        c"label",
+        wide_str!("Plan label"),
+        LABEL,
+    );
+    if !member.parent.is_null() {
+        let owner = member_source(m.group, member.parent);
+        draft.set_flag(c"_retainAssembly", keep);
+        fields
+            .add(
+                wide_str!("Member"),
+                c"_source",
+                wide_str!("Built from"),
+                READ_FIELD,
+            )
+            .options(&owner);
+        fields.add(
+            wide_str!("Member"),
+            c"_retainAssembly",
+            wide_str!("Retain Framing"),
+            CHECK_BOX,
         );
     }
-    if (stock_change as i32) != 0
-        && !moved_field(
-            PlanRef::from_raw(draft),
-            PlanRef::from_raw(previous),
-            c"depth",
-        )
-    {
-        setnum(draft, c"depth".as_ptr().cast_mut(), stock.depth());
+    fields.add(
+        wide_str!("Position"),
+        c"ax",
+        if vertical {
+            wide_str!("X")
+        } else {
+            wide_str!("Start X")
+        },
+        DISTANCE,
+    );
+    fields.add(
+        wide_str!("Position"),
+        c"az",
+        if vertical {
+            wide_str!("Y")
+        } else {
+            wide_str!("Start Y")
+        },
+        DISTANCE,
+    );
+    if vertical {
+        draft.set_number(c"bottom", fmin(m.a.y, m.b.y) - base);
+        draft.set_number(c"_height", (m.b.y - m.a.y).abs());
+        fields.add(
+            wide_str!("Position"),
+            c"bottom",
+            wide_str!("Bottom above floor"),
+            DISTANCE,
+        );
+        fields
+            .add(
+                wide_str!("Position"),
+                c"_height",
+                wide_str!("Height"),
+                POSITIVE,
+            )
+            .range(0., 0.1f64, 1000000.);
+    } else {
+        draft.set_number(c"_length", hypot(m.b.x - m.a.x, m.b.z - m.a.z));
+        fields.add(
+            wide_str!("Position"),
+            c"ay",
+            wide_str!("Start top above floor"),
+            DISTANCE,
+        );
+        fields.add(wide_str!("Position"), c"bx", wide_str!("End X"), DISTANCE);
+        fields.add(wide_str!("Position"), c"bz", wide_str!("End Y"), DISTANCE);
+        fields.add(
+            wide_str!("Position"),
+            c"by",
+            wide_str!("End top above floor"),
+            DISTANCE,
+        );
+        fields
+            .add(
+                wide_str!("Position"),
+                c"_length",
+                wide_str!("Plan length"),
+                POSITIVE,
+            )
+            .range(0., 1., 1000000.);
+        if member.parent.is_null() {
+            fields
+                .add(
+                    wide_str!("Position"),
+                    c"follow",
+                    wide_str!("Follow"),
+                    CHOICE,
+                )
+                .options(c"=Fixed|platform=Floor or ceiling|roof=Roof");
+        }
     }
-    m.width = num(draft, c"width".as_ptr().cast_mut());
-    m.depth = num(draft, c"depth".as_ptr().cast_mut());
-    m.plumb = flag(draft, c"plumb".as_ptr().cast_mut());
-    snprintf(
-        &raw mut m.label as *mut i8,
-        size_of::<[i8; 80]>(),
-        c"%s".as_ptr().cast_mut(),
-        text(draft, c"label".as_ptr().cast_mut()),
-    );
-    let a: V = v(
-        num(draft, c"ax".as_ptr().cast_mut()),
-        num(draft, c"az".as_ptr().cast_mut()),
-    );
-    let mut b: V = v(
-        num(draft, c"bx".as_ptr().cast_mut()),
-        num(draft, c"bz".as_ptr().cast_mut()),
-    );
-    if (*edit).vertical {
-        let bottom: f64 = base + num(draft, c"bottom".as_ptr().cast_mut());
-        let height: f64 = num(draft, c"_height".as_ptr().cast_mut());
-        if height < 0.1f64 {
-            return false;
+    if !member.parent.is_null() {
+        let note = if keep && automatic {
+            c"Uncheck Retain Framing to restore automatic framing."
+        } else if keep {
+            c"Kept during rebuilds"
+        } else if live {
+            c"Editing retains the assembly"
+        } else {
+            c"Rebuilding replaces this member unless retained."
+        };
+        fields
+            .add(
+                wide_str!("Position"),
+                c"_state",
+                wide_str!("Framing"),
+                READ_FIELD,
+            )
+            .options(note);
+    }
+    fields
+}
+
+/// Heights in the dialog refer to the top edge. Stored geometry follows
+/// the centerline. Rebuild from the same starting shape on each keystroke.
+fn member_values(
+    library: PlanRef<'_>,
+    plan: PlanRef<'_>,
+    member: &FrameMember<'_>,
+    mut draft: PlanEdit<'_>,
+    previous: PlanRef<'_>,
+) -> Option<MemberRecord> {
+    let original = &member.geometry;
+    let mut m = *original;
+    let base = member.level.num(c"elevation");
+    let stock = FramingStock::named(draft.view().text(c"size"));
+    let mut role = draft.view().text(c"role").to_owned();
+    m.plies = clamp(draft.view().num(c"plies"), 1., 12.) as i32;
+    let beam = role.as_c_str() == c"roof-beam";
+    let stock_change = !previous.is(c"size", stock.name());
+    if (stock_change
+        || beam != previous.is(c"role", c"roof-beam")
+        || (beam && moved_field(draft.view(), previous, c"plies")))
+        && !moved_field(draft.view(), previous, c"width")
+    {
+        draft.set_number(
+            c"width",
+            stock.width() * if beam { f64::from(m.plies) } else { 1. },
+        );
+    }
+    if stock_change && !moved_field(draft.view(), previous, c"depth") {
+        draft.set_number(c"depth", stock.depth());
+    }
+    let input = draft.view();
+    m.width = input.num(c"width");
+    m.depth = input.num(c"depth");
+    m.plumb = input.flag(c"plumb");
+    if !(m.width > 0. && m.depth > 0. && m.width.is_finite() && m.depth.is_finite())
+        || role.is_empty()
+    {
+        return None;
+    }
+    copy_label(&mut m.label, input.text(c"label"));
+    let a = v(input.num(c"ax"), input.num(c"az"));
+    let mut b = v(input.num(c"bx"), input.num(c"bz"));
+    if vertical_member(original) {
+        let bottom = base + input.num(c"bottom");
+        let height = input.num(c"_height");
+        if height < 0.1 {
+            return None;
         }
-        if fabs(height - fabs(m.b.y - m.a.y)) > 1e-07f64 {
-            m.precut = 0.0f64;
+        if (height - (m.b.y - m.a.y).abs()).abs() > 1e-7 {
+            m.precut = 0.;
         }
-        let up: bool = m.a.y <= m.b.y;
+        let up = m.a.y <= m.b.y;
         m.a = V3 {
             x: a.x,
-            y: bottom + (if (up as i32) != 0 { 0.0f64 } else { height }),
+            y: bottom + if up { 0. } else { height },
             z: a.y,
         };
         m.b = V3 {
-            x: (a.x + b.x) - (*edit).original.a.x,
-            y: bottom + (if (up as i32) != 0 { height } else { 0.0f64 }),
-            z: (a.y + b.y) - (*edit).original.a.z,
+            x: (a.x + b.x) - original.a.x,
+            y: bottom + if up { height } else { 0. },
+            z: (a.y + b.y) - original.a.z,
         };
     } else {
-        if moved_field(
-            PlanRef::from_raw(draft),
-            PlanRef::from_raw(previous),
-            c"_length",
-        ) {
-            let mut u: V = unit(sub(b, a));
-            if length(u) < 0.5f64 {
-                u = v(1.0f64, 0.0f64);
+        if moved_field(input, previous, c"_length") {
+            let mut dir = unit(sub(b, a));
+            if length(dir) < 0.5 {
+                dir = v(1., 0.);
             }
-            b = add(a, mul(u, num(draft, c"_length".as_ptr().cast_mut())));
-            setnum(draft, c"bx".as_ptr().cast_mut(), b.x);
-            setnum(draft, c"bz".as_ptr().cast_mut(), b.y);
+            b = add(a, mul(dir, input.num(c"_length")));
+            draft.set_number(c"bx", b.x);
+            draft.set_number(c"bz", b.y);
         }
-        let run0: f64 = dist(a, b);
-        if run0 < 1.0f64 - 1e-07f64 {
-            return false;
+        let run = dist(a, b);
+        if run < 1. - 1e-7 {
+            return None;
         }
-        setnum(draft, c"_length".as_ptr().cast_mut(), run0);
-        let height: bool =
-            (moved_field(PlanRef::from_raw(draft), PlanRef::from_raw(previous), c"ay") as i32) != 0
-                || (moved_field(PlanRef::from_raw(draft), PlanRef::from_raw(previous), c"by")
-                    as i32)
-                    != 0;
-        if (height as i32) != 0
-            && (is(
-                previous,
-                c"follow".as_ptr().cast_mut(),
-                text(draft, c"follow".as_ptr().cast_mut()),
-            ) as i32)
-                != 0
-        {
-            setstr(
-                draft,
-                c"follow".as_ptr().cast_mut(),
-                c"".as_ptr().cast_mut(),
-            );
+        draft.set_number(c"_length", run);
+        let input = draft.view();
+        let height = moved_field(input, previous, c"ay") || moved_field(input, previous, c"by");
+        if height && previous.is(c"follow", input.text(c"follow")) {
+            draft.set_text(c"follow", c"");
         }
+        let input = draft.view();
         m.a = V3 {
             x: a.x,
-            y: base + num(draft, c"ay".as_ptr().cast_mut()),
+            y: base + input.num(c"ay"),
             z: a.y,
         };
         m.b = V3 {
             x: b.x,
-            y: base + num(draft, c"by".as_ptr().cast_mut()),
+            y: base + input.num(c"by"),
             z: b.y,
         };
-        if fabs(m.b.y - m.a.y - ((*edit).original.b.y - (*edit).original.a.y)) > 1e-07f64
-            || dist(a, v((*edit).original.a.x, (*edit).original.a.z)) > 1e-05f64
-            || dist(b, v((*edit).original.b.x, (*edit).original.b.z)) > 1e-05f64
-            || (beam as i32)
-                != ((strcmp((*edit).original.role, c"roof-beam".as_ptr().cast_mut()) == 0) as i32)
+        if (m.b.y - m.a.y - (original.b.y - original.a.y)).abs() > 1e-7
+            || dist(a, v(original.a.x, original.a.z)) > 1e-5
+            || dist(b, v(original.b.x, original.b.z)) > 1e-5
+            || beam != (member.role == c"roof-beam")
         {
-            change_member_axis(&raw mut m);
+            set_axis(&mut m, &role);
         }
-        let offset: f64 = top_offset(&raw mut m);
+        let offset = top_offset(&m);
         m.a.y -= offset;
         m.b.y -= offset;
-        if m.parent.is_null() && (*text(draft, c"follow".as_ptr().cast_mut()) as i32) != 0 {
-            drawn_timber(plan(), &raw mut m, draft);
-            setnum(
-                draft,
-                c"ay".as_ptr().cast_mut(),
-                (m.a.y + top_offset(&raw mut m)) - base,
-            );
-            setnum(
-                draft,
-                c"by".as_ptr().cast_mut(),
-                (m.b.y + top_offset(&raw mut m)) - base,
-            );
-            setbool(draft, c"plumb".as_ptr().cast_mut(), m.plumb);
+        let follow = input.text(c"follow");
+        if member.parent.is_null() && !follow.is_empty() {
+            if let Some(name) = follow_member(library, plan, member.level, &mut m, &role, follow) {
+                role = name.to_owned();
+            }
+            draft.set_number(c"ay", m.a.y + top_offset(&m) - base);
+            draft.set_number(c"by", m.b.y + top_offset(&m) - base);
+            draft.set_flag(c"plumb", m.plumb);
         }
     }
-    if member_length(&m) < 0.1 {
-        return false;
+    let length = member_length(&m);
+    if length < 0.1 || !length.is_finite() {
+        return None;
     }
-    (*out) = m;
-    return true;
+    Some(MemberRecord::read(
+        &m,
+        member.level,
+        member.parent,
+        &role,
+        stock.name(),
+        member.chord,
+    ))
 }
 
-unsafe extern "C" fn member_edited(h: *mut c_void, changes: *mut Json, ctx: *mut c_void) {
-    let edit: *mut MemberEdit = ctx as *mut MemberEdit;
-    let t: *mut Json = inspector_draft((*(*edit).ui).target, changes);
-    let mut m: Timber = Timber::default();
-    if !member_values(edit, t, (*edit).previous, &raw mut m) {
-        (*(*edit).ui).validation_error = wide_ptr!(
-            "The member must have a positive length and a horizontal span of at least one inch."
-        );
-        drop(t);
+#[derive(Clone, Copy)]
+enum MemberTarget {
+    Stored(DrawingRow),
+    Preview { identity: *mut Json, stamp: u64 },
+}
+
+/// Identifiers and change checks only. No borrowed plan row, native
+/// inspector, or borrowed label survives a dialog message.
+struct MemberEdit {
+    mark: DrawingMark,
+    target: MemberTarget,
+    floor: DrawingRow,
+    parent: Option<DrawingRow>,
+    keep: bool,
+    automatic: bool,
+    initial: json::Owned,
+    previous: RefCell<json::Owned>,
+    busy: std::cell::Cell<bool>,
+}
+
+enum MemberDestination {
+    Stored(i32),
+    Preview(*mut Json, RetainMember),
+}
+
+struct MemberChange {
+    record: MemberRecord,
+    destination: MemberDestination,
+    parent: *const Json,
+    group: i32,
+}
+
+impl MemberEdit {
+    fn begin(
+        library: PlanRef<'_>,
+        drawing: PlanRef<'_>,
+        preview: PlanRef<'_>,
+        identity: *mut Json,
+    ) -> Option<(Self, InspectorFields, json::Owned)> {
+        let mark = DrawingMark::capture()?;
+        if identity.is_null() || !mark.matches(drawing) {
+            return None;
+        }
+        let live = identity == preview.as_ptr().cast_mut();
+        let (target, item) = if live {
+            (
+                MemberTarget::Preview {
+                    identity,
+                    stamp: preview.stamp(0),
+                },
+                preview,
+            )
+        } else {
+            let row = DrawingRow::capture(drawing, c"framingMembers", identity)?;
+            (
+                MemberTarget::Stored(row),
+                drawing.field(c"framingMembers").resolve_child(identity),
+            )
+        };
+        let mut member = FrameMember::read(drawing, item)?;
+        member.follow(library, drawing);
+        let group = member.geometry.group;
+        let floor = DrawingRow::capture(drawing, c"levels", member.level.as_ptr().cast_mut())?;
+        let parent = if member.parent.is_null() {
+            None
+        } else {
+            Some(DrawingRow::capture(
+                drawing,
+                frame_collection(group)?,
+                member.parent.as_ptr().cast_mut(),
+            )?)
+        };
+        let keep = retained_frame(drawing, group, member.parent);
+        let automatic = automatic_frame(drawing, group);
+        let mut draft = json::Owned::empty_object();
+        let fields = member_fields(draft.edit(), library, &member, keep, automatic, live);
+        let edit = Self {
+            mark,
+            target,
+            floor,
+            parent,
+            keep,
+            automatic,
+            initial: draft.view().duplicate()?,
+            previous: RefCell::new(draft.view().duplicate()?),
+            busy: std::cell::Cell::new(false),
+        };
+        Some((edit, fields, draft))
+    }
+
+    fn resolve<'a>(
+        &self,
+        library: PlanRef<'a>,
+        drawing: PlanRef<'a>,
+        preview: PlanRef<'a>,
+    ) -> Option<(FrameMember<'a>, MemberDestination)> {
+        let floor = drawing.field(c"levels").at(self.floor.locate(drawing)?);
+        let (item, index) = match self.target {
+            MemberTarget::Stored(row) => {
+                let index = row.locate(drawing)?;
+                (drawing.field(c"framingMembers").at(index), Some(index))
+            }
+            MemberTarget::Preview { identity, stamp } => {
+                if identity != preview.as_ptr().cast_mut() || stamp != preview.stamp(0) {
+                    return None;
+                }
+                (preview, None)
+            }
+        };
+        let mut member = FrameMember::read(drawing, item)?;
+        if !member.level.same_node(floor) {
+            return None;
+        }
+        let destination = match index {
+            Some(i) => MemberDestination::Stored(i),
+            None => {
+                MemberDestination::Preview(item.as_ptr().cast_mut(), RetainMember::new(&member))
+            }
+        };
+        member.follow(library, drawing);
+        let group = member.geometry.group;
+        let parent = match self.parent {
+            Some(row) => drawing
+                .field(frame_collection(group)?)
+                .at(row.locate(drawing)?),
+            None => PlanRef::empty(),
+        };
+        if !member.parent.same_node(parent)
+            || self.keep != retained_frame(drawing, group, parent)
+            || self.automatic != automatic_frame(drawing, group)
+        {
+            return None;
+        }
+        Some((member, destination))
+    }
+
+    /// # Safety
+    /// The editor owns the live drawing, library and optional preview.
+    /// No window calls occur until all three borrows have ended.
+    unsafe fn evaluate(&self, draft: PlanEdit<'_>) -> Result<MemberChange, MemberFailure> {
+        if !self.mark.current() {
+            return Err(MemberFailure::Stale);
+        }
+        let (drawing, library, preview) = unsafe {
+            (
+                PlanRef::from_raw(plan()),
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(app().preview_member.get()),
+            )
+        };
+        let (member, destination) = self
+            .resolve(library, drawing, preview)
+            .ok_or(MemberFailure::Stale)?;
+        let record = member_values(
+            library,
+            drawing,
+            &member,
+            draft,
+            self.previous.borrow().view(),
+        )
+        .ok_or(MemberFailure::Invalid)?;
+        Ok(MemberChange {
+            record,
+            destination,
+            parent: member.parent.as_ptr(),
+            group: member.geometry.group,
+        })
+    }
+}
+
+enum MemberFailure {
+    Invalid,
+    Stale,
+}
+
+impl MemberChange {
+    /// # Safety
+    /// Apply immediately after successful evaluation, without dispatching
+    /// messages or changing the editor selection in between.
+    unsafe fn apply(self, state: &MemberEdit, draft: PlanRef<'_>) -> bool {
+        let retain = draft.flag(c"_retainAssembly");
+        if state.keep && !retain && state.automatic {
+            // SAFETY: clear the selection before releasing its frame rows.
+            unsafe {
+                select_one(null_mut());
+            }
+            return unsafe {
+                retain_assembly(
+                    &mut PlanEdit::from_raw(plan()),
+                    self.group,
+                    self.parent,
+                    false,
+                )
+            };
+        }
+        let index = match self.destination {
+            MemberDestination::Preview(preview, key) => {
+                let Some(index) = (unsafe { retain_preview(preview, &key) }) else {
+                    return false;
+                };
+                index
+            }
+            MemberDestination::Stored(index) => {
+                if !self.parent.is_null()
+                    && state.keep != retain
+                    && !set_retained(
+                        &mut unsafe { PlanEdit::from_raw(plan()) },
+                        self.group,
+                        self.parent,
+                        retain,
+                    )
+                {
+                    return false;
+                }
+                index
+            }
+        };
+        // SAFETY: no drawing views remain. A preview can be a secondary
+        // selection, so use the returned row, never the primary selection.
+        let mut row = unsafe { PlanEdit::from_raw(plan()) }
+            .into_field(c"framingMembers")
+            .into_at(index);
+        if row.view().is_null() {
+            return false;
+        }
+        if self.parent.is_null() {
+            let follow = draft.text(c"follow");
+            if follow.is_empty() {
+                row.unset(c"follow");
+            } else {
+                row.set_text(c"follow", follow);
+            }
+        }
+        self.record.update(row);
+        true
+    }
+}
+
+/// # Safety
+/// Called by a registered inspector on its editor thread. The arguments
+/// are checked as identities before accessing the private draft.
+unsafe extern "C" fn member_edited(h: *mut c_void, changes: *mut Json, token: *mut c_void) {
+    let Some(state) = InspectorContext::<MemberEdit>::lookup(token) else {
+        return;
+    };
+    let Some(ui) = InspectorUpdate::for_edit(h, changes, token) else {
+        return;
+    };
+    if state.busy.get() || !state.mark.current() {
         return;
     }
-    (*(*edit).ui).validation_error = null_mut::<u16>();
-    let mut keys: [*mut i8; 9] = [
-        c"width".as_ptr().cast_mut(),
-        c"depth".as_ptr().cast_mut(),
-        c"_length".as_ptr().cast_mut(),
-        c"bx".as_ptr().cast_mut(),
-        c"bz".as_ptr().cast_mut(),
-        c"ay".as_ptr().cast_mut(),
-        c"by".as_ptr().cast_mut(),
-        c"follow".as_ptr().cast_mut(),
-        c"plumb".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 9]>() / size_of::<*mut i8>()) as i32)) {
-            sync_inspector_field(h, (*(*edit).ui).target, changes, t, keys[i as usize]);
-            i += 1;
+    let _busy = TemporaryCell::new(&state.busy, true);
+    let Some(mut draft) = ui.draft(state.initial.view()) else {
+        return;
+    };
+    // SAFETY: re-read the live drawing for this synchronous calculation.
+    match unsafe { state.evaluate(draft.edit()) } {
+        Err(MemberFailure::Stale) => {
+            ui.validation(None);
+            return;
         }
+        Err(MemberFailure::Invalid) => {
+            ui.validation(Some(wide_str!("The member must have a positive length and a horizontal span of at least one inch.")));
+            return;
+        }
+        Ok(_) => ui.validation(None),
     }
-    drop((*edit).previous);
-    (*edit).previous = t;
+    for key in [
+        c"width", c"depth", c"_length", c"bx", c"bz", c"ay", c"by", c"follow", c"plumb",
+    ] {
+        if !ui.active() || !state.mark.current() {
+            return;
+        }
+        ui.sync(state.initial.view(), draft.view(), key);
+    }
+    state.previous.replace(draft);
 }
 
+/// # Safety
+/// The editor owns its active drawing, catalog and temporary preview.
+/// The target is compared by identity only, then resolved again after
+/// Windows returns control to the editor.
 #[no_mangle]
-pub unsafe extern "C" fn frame_specification(mut o: *mut Json) -> bool {
-    if o.is_null() {
+pub unsafe extern "C" fn frame_specification(o: *mut Json) -> bool {
+    if !on_editor_thread() || o.is_null() {
         return false;
     }
-    if strcmp(entity_group(plan(), o), c"framingLines".as_ptr().cast_mut()) == 0 {
-        return line_specification(o);
-    }
-    let mut m: Timber = Timber::default();
-    if !read_timber(plan(), o, &raw mut m) {
-        return false;
-    }
-    if m.parent.is_null() {
-        drawn_timber(plan(), &raw mut m, o);
-    }
-    let draft: *mut Json = node(OBJECT);
-    let roles: *mut Json = node(ARRAY);
-    let names: *mut Json = get(scene_library().data, c"timberRoles".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(names) {
-            {
-                let name: *mut Json = at(names, i);
-                setstr(
-                    list_row(roles, str(name), null_mut::<i8>()),
-                    c"id".as_ptr().cast_mut(),
-                    (*name).key,
-                );
-            }
-            i += 1;
+    let (state, mut fields, mut draft) = {
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        if drawing.field(c"framingLines").child_index(o).is_some() {
+            return unsafe { line_specification(o) };
         }
-    }
-    if get(names, m.role).is_null() {
-        setstr(
-            list_row(roles, m.role, null_mut::<i8>()),
-            c"id".as_ptr().cast_mut(),
-            m.role,
-        );
-    }
-    setstr(draft, c"role".as_ptr().cast_mut(), m.role);
-    setstr(draft, c"size".as_ptr().cast_mut(), m.size);
-    setstr(
-        draft,
-        c"label".as_ptr().cast_mut(),
-        &raw mut m.label as *mut i8,
-    );
-    setstr(
-        draft,
-        c"follow".as_ptr().cast_mut(),
-        text(o, c"follow".as_ptr().cast_mut()),
-    );
-    setbool(draft, c"plumb".as_ptr().cast_mut(), m.plumb);
-    setnum(
-        draft,
-        c"plies".as_ptr().cast_mut(),
-        fmax(1.0f64, m.plies as f64),
-    );
-    let base: f64 = num(m.level, c"elevation".as_ptr().cast_mut());
-    let run0: f64 = hypot(m.b.x - m.a.x, m.b.z - m.a.z);
-    let vertical: bool = run0 < 1.0f64 && fabs(m.a.y - m.b.y) >= 0.1f64;
-    let mut values: [f64; 8] = [
-        m.a.x,
-        m.a.z,
-        (m.a.y + top_offset(&raw mut m)) - base,
-        m.b.x,
-        m.b.z,
-        (m.b.y + top_offset(&raw mut m)) - base,
-        m.width,
-        m.depth,
-    ];
-    let mut keys: [*mut i8; 8] = [
-        c"ax".as_ptr().cast_mut(),
-        c"az".as_ptr().cast_mut(),
-        c"ay".as_ptr().cast_mut(),
-        c"bx".as_ptr().cast_mut(),
-        c"bz".as_ptr().cast_mut(),
-        c"by".as_ptr().cast_mut(),
-        c"width".as_ptr().cast_mut(),
-        c"depth".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
-            setnum(draft, keys[i as usize], values[i as usize]);
-            i += 1;
-        }
-    }
-    let mut fields: [Setting; 18] = {
-        let mut values = [Setting::default(); 18];
-        values[0] = Setting {
-            page: wide_ptr!("Member"),
-            path: c"role".as_ptr().cast_mut(),
-            label: wide_ptr!("Role"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: roles,
+        let (library, preview) = unsafe {
+            (
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(app().preview_member.get()),
+            )
         };
-        values[1] = Setting {
-            page: wide_ptr!("Member"),
-            path: c"size".as_ptr().cast_mut(),
-            label: wide_ptr!("Stock"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"2x3|2x4|2x6|2x8|2x10|2x12|I-9.5|I-11.875|I-14|I-16"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        };
-        values[2] = Setting {
-            page: wide_ptr!("Member"),
-            path: c"width".as_ptr().cast_mut(),
-            label: wide_ptr!("Actual width"),
-            type_: POSITIVE,
-            initial: m.width,
-            min: 0.01f64,
-            max: 1200.0f64,
-            ..Default::default()
-        };
-        values[3] = Setting {
-            page: wide_ptr!("Member"),
-            path: c"depth".as_ptr().cast_mut(),
-            label: wide_ptr!("Actual depth"),
-            type_: POSITIVE,
-            initial: m.depth,
-            min: 0.01f64,
-            max: 1200.0f64,
-            ..Default::default()
-        };
-        values[4] = Setting {
-            page: wide_ptr!("Member"),
-            path: c"plies".as_ptr().cast_mut(),
-            label: wide_ptr!("Plies"),
-            type_: INTEGER,
-            initial: fmax(1.0f64, m.plies as f64),
-            min: 1.0f64,
-            max: 12.0f64,
-            ..Default::default()
-        };
-        values[5] = Setting {
-            page: wide_ptr!("Member"),
-            path: c"plumb".as_ptr().cast_mut(),
-            label: wide_ptr!("Plumb cuts"),
-            type_: CHECK_BOX,
-            initial: m.plumb as i32 as f64,
-            ..Default::default()
-        };
-        values[6] = Setting {
-            page: wide_ptr!("Member"),
-            path: c"label".as_ptr().cast_mut(),
-            label: wide_ptr!("Plan label"),
-            type_: LABEL,
-            ..Default::default()
+        let Some(values) = MemberEdit::begin(library, drawing, preview, o) else {
+            return false;
         };
         values
     };
-    let mut n: i32 = 7;
-    let keep: bool = !m.parent.is_null() && (frame_retained(plan(), m.group, m.parent) as i32) != 0;
-    let mut owner: [i8; 512] = [0; 512];
-    if !m.parent.is_null() {
-        if m.group == FRAME_FLOOR || m.group == FRAME_CEILING {
-            format_utf8!(
-                ((&raw mut owner) as *mut i8),
-                size_of::<[i8; 512]>(),
-                c"%s platform of %.400s".as_ptr().cast_mut(),
-                (if ((m).group == FRAME_FLOOR) {
-                    c"Floor".as_ptr().cast_mut()
-                } else {
-                    c"Ceiling".as_ptr().cast_mut()
-                }),
-                text((m).parent, c"name".as_ptr().cast_mut())
-            );
-        } else {
-            strcpy(
-                &raw mut owner as *mut i8,
-                if m.group == FRAME_WALL {
-                    c"Wall framing".as_ptr().cast_mut()
-                } else {
-                    c"Roof plane framing".as_ptr().cast_mut()
-                },
-            );
-        }
-        setbool(draft, c"_retainAssembly".as_ptr().cast_mut(), keep);
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Member"),
-            path: c"_source".as_ptr().cast_mut(),
-            label: wide_ptr!("Built from"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut owner as *mut i8,
-            ..Default::default()
-        };
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Member"),
-            path: c"_retainAssembly".as_ptr().cast_mut(),
-            label: wide_ptr!("Retain Framing"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-    }
-    fields[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Position"),
-        path: c"ax".as_ptr().cast_mut(),
-        label: if (vertical as i32) != 0 {
-            wide_ptr!("X")
-        } else {
-            wide_ptr!("Start X")
-        },
-        type_: DISTANCE,
-        ..Default::default()
+    let state = Rc::new(state);
+    let Some(context) = InspectorContext::register(state.clone()) else {
+        return true;
     };
-    fields[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Position"),
-        path: c"az".as_ptr().cast_mut(),
-        label: if (vertical as i32) != 0 {
-            wide_ptr!("Y")
-        } else {
-            wide_ptr!("Start Y")
-        },
-        type_: DISTANCE,
-        ..Default::default()
-    };
-    if vertical {
-        setnum(
-            draft,
-            c"bottom".as_ptr().cast_mut(),
-            fmin(m.a.y, m.b.y) - base,
-        );
-        setnum(draft, c"_height".as_ptr().cast_mut(), fabs(m.b.y - m.a.y));
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Position"),
-            path: c"bottom".as_ptr().cast_mut(),
-            label: wide_ptr!("Bottom above floor"),
-            type_: DISTANCE,
-            ..Default::default()
-        };
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Position"),
-            path: c"_height".as_ptr().cast_mut(),
-            label: wide_ptr!("Height"),
-            type_: POSITIVE,
-            initial: 0.0f64,
-            min: 0.1f64,
-            max: 1000000.0f64,
-            ..Default::default()
-        };
-    } else {
-        setnum(draft, c"_length".as_ptr().cast_mut(), run0);
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Position"),
-            path: c"ay".as_ptr().cast_mut(),
-            label: wide_ptr!("Start top above floor"),
-            type_: DISTANCE,
-            ..Default::default()
-        };
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Position"),
-            path: c"bx".as_ptr().cast_mut(),
-            label: wide_ptr!("End X"),
-            type_: DISTANCE,
-            ..Default::default()
-        };
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Position"),
-            path: c"bz".as_ptr().cast_mut(),
-            label: wide_ptr!("End Y"),
-            type_: DISTANCE,
-            ..Default::default()
-        };
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Position"),
-            path: c"by".as_ptr().cast_mut(),
-            label: wide_ptr!("End top above floor"),
-            type_: DISTANCE,
-            ..Default::default()
-        };
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Position"),
-            path: c"_length".as_ptr().cast_mut(),
-            label: wide_ptr!("Plan length"),
-            type_: POSITIVE,
-            initial: 0.0f64,
-            min: 1.0f64,
-            max: 1000000.0f64,
-            ..Default::default()
-        };
-        if m.parent.is_null() {
-            fields[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Position"),
-                path: c"follow".as_ptr().cast_mut(),
-                label: wide_ptr!("Follow"),
-                type_: CHOICE,
-                initial: 0.0f64,
-                min: 0.0f64,
-                max: 0.0f64,
-                options: c"=Fixed|platform=Floor or ceiling|roof=Roof"
-                    .as_ptr()
-                    .cast_mut(),
-                ..Default::default()
-            };
-        }
-    }
-    if !m.parent.is_null() {
-        let note: *mut i8 = if (keep as i32) != 0 && (frame_auto(plan(), m.group) as i32) != 0 {
-            c"Uncheck Retain Framing to restore automatic framing."
-                .as_ptr()
-                .cast_mut()
-        } else {
-            (if (keep as i32) != 0 {
-                c"Kept during rebuilds".as_ptr().cast_mut()
-            } else {
-                (if o == app().preview_member.get() {
-                    c"Editing retains the assembly".as_ptr().cast_mut()
-                } else {
-                    c"Rebuilding replaces this member unless retained."
-                        .as_ptr()
-                        .cast_mut()
-                })
-            })
-        };
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Position"),
-            path: c"_state".as_ptr().cast_mut(),
-            label: wide_ptr!("Framing"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: note,
-            ..Default::default()
-        };
-    }
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Framing Member Specification"),
-        target: draft,
-        fields: &raw mut fields as *mut Setting,
-        count: n,
+    let options = Inspector {
+        context: context.token(),
         on_edit: Some(member_edited),
-        ..Default::default()
+        ..Inspector::default()
     };
-    let mut edit: MemberEdit = MemberEdit {
-        ui: &raw mut ui,
-        original: m,
-        previous: copy(draft),
-        vertical: vertical,
-    };
-    ui.context = &raw mut edit as *mut c_void;
-    let initial: u64 = json_stamp(0u64, draft);
-    if inspect_settings(&raw mut ui) {
-        let mut result: Timber = Timber::default();
-        if !member_values(&raw mut edit, draft, edit.previous, &raw mut result) {
-            changed(false);
-        } else if json_stamp(0u64, draft) != initial {
-            let live: bool = o == app().preview_member.get();
-            let retain: bool = flag(draft, c"_retainAssembly".as_ptr().cast_mut());
-            if (keep as i32) != 0 && !retain && (frame_auto(plan(), m.group) as i32) != 0 {
-                select_one(null_mut::<Json>());
-                changed(retain_frame(plan(), m.group, m.parent, false));
-            } else if (live as i32) != 0 && (!selected(o) || !resolve_frame_edit()) {
-                changed(false);
-            } else if !live
-                && !m.parent.is_null()
-                && (keep as i32) != (retain as i32)
-                && !set_retained(&mut PlanEdit::from_raw(plan()), m.group, m.parent, retain)
-            {
-                changed(false);
-            } else {
-                if live {
-                    o = app().sel.get();
-                }
-                if m.parent.is_null() {
-                    if (*text(draft, c"follow".as_ptr().cast_mut())) != 0 {
-                        setstr(
-                            o,
-                            c"follow".as_ptr().cast_mut(),
-                            text(draft, c"follow".as_ptr().cast_mut()),
-                        );
-                    } else {
-                        unset(o, c"follow".as_ptr().cast_mut());
-                    }
-                }
-                changed(
-                    (write_timber(plan(), &raw mut result, o)
-                        != (null_mut::<c_void>() as *mut Json)),
-                );
-            }
-        } else if visiting_specs() {
-            changed(true);
-        }
+    // SAFETY: the registration and the owned field table outlive dispatch.
+    if !unsafe {
+        fields.edit_using(
+            wide_str!("Framing Member Specification"),
+            &mut draft,
+            options,
+        )
+    } {
+        return true;
     }
-    drop(edit.previous);
-    drop(roles);
-    drop(draft);
-    return true;
+    std::mem::drop(context);
+    // SAFETY: evaluation revalidates both the drawing and the original
+    // source. The detached record is applied before the next UI call.
+    let ok = match unsafe { state.evaluate(draft.edit()) } {
+        Err(MemberFailure::Stale) => return true,
+        Err(MemberFailure::Invalid) => false,
+        Ok(change) if draft.view().stamp(0) != state.initial.view().stamp(0) => unsafe {
+            change.apply(&state, draft.view())
+        },
+        Ok(_) if visiting_specs() => true,
+        Ok(_) => return true,
+    };
+    unsafe { changed(ok) };
+    true
 }
 
 #[cfg(test)]
@@ -5853,4 +6015,106 @@ fn framing_reference_updates_only_the_marker_on_its_floor() {
             .count(),
         0
     );
+}
+
+#[test]
+fn member_dimensions_match_stock_until_explicitly_overridden() {
+    let plan = json::Owned::from_bytes(br#"{"levels":[{"id":"L","elevation":10}]}"#).unwrap();
+    let row = json::Owned::from_bytes(
+        br#"{"levelId":"L","role":"rafter","size":"2x4","g":[1,2,3,45,2,3,1.5,3.5]}"#,
+    )
+    .unwrap();
+    let member = FrameMember::read(plan.view(), row.view()).unwrap();
+    let mut draft = json::Owned::empty_object();
+    member_fields(draft.edit(), PlanRef::empty(), &member, false, false, false);
+    let prev = draft.view().duplicate().unwrap();
+    let apply = |d: &mut json::Owned| {
+        member_values(
+            PlanRef::empty(),
+            plan.view(),
+            &member,
+            d.edit(),
+            prev.view(),
+        )
+    };
+    draft.edit().set_text(c"size", c"2x10");
+    draft.edit().set_text(c"role", c"roof-beam");
+    draft.edit().set_number(c"plies", 3.);
+    let result = apply(&mut draft).unwrap();
+    assert_eq!(&result.values[6..8], &[4.5, 9.25]);
+    draft.edit().set_number(c"width", 7.);
+    draft.edit().set_number(c"_length", 50.);
+    let result = apply(&mut draft).unwrap();
+    assert_eq!(result.values[6], 7.);
+    assert_eq!(result.values[3], 51.);
+    for bad in [0., -1.] {
+        draft.edit().set_number(c"width", bad);
+        assert!(apply(&mut draft).is_none());
+    }
+    draft.edit().set_number(c"width", 1.5);
+    draft.edit().set_number(c"_length", 0.4);
+    assert!(apply(&mut draft).is_none());
+}
+
+#[test]
+fn member_edit_rechecks_related_rows_before_applying() {
+    with_test_editor(|| {
+        let mut drawing = json::Owned::from_bytes(br#"{
+            "levels":[{"id":"L"}], "walls":[{"id":"w"}],
+            "framingMembers":[{"id":"m","levelId":"L","owner":"wall:w","group":"wall","role":"stud","g":[0,96,0,0,0,0,1.5,3.5]}]}"#).unwrap();
+        let doc = Document {
+            plan: drawing.as_mut_ptr(),
+            ..app().doc.get()
+        };
+        let editor = app();
+        let _restore = TemporaryCell::new(&editor.doc, doc);
+        let id = drawing
+            .view()
+            .field(c"framingMembers")
+            .at(0)
+            .as_ptr()
+            .cast_mut();
+        for collection in [c"levels", c"walls", c"framingMembers"] {
+            let edit = MemberEdit::begin(PlanRef::empty(), drawing.view(), PlanRef::empty(), id)
+                .unwrap()
+                .0;
+            assert!(edit
+                .resolve(PlanRef::empty(), drawing.view(), PlanRef::empty())
+                .is_some());
+            drawing
+                .edit()
+                .field(collection)
+                .at(0)
+                .set_text(c"name", c"updated");
+            assert!(edit
+                .resolve(PlanRef::empty(), drawing.view(), PlanRef::empty())
+                .is_none());
+        }
+    });
+}
+
+#[test]
+fn stale_member_does_not_retain_other_boards() {
+    let mut drawing = json::Owned::from_bytes(br#"{
+        "levels":[{"id":"L"}], "walls":[{"id":"w"}],
+        "framingMembers":[{"id":"m","levelId":"L","owner":"wall:w","group":"wall","role":"stud","g":[0,96,0,0,0,0,1.5,3.5]}]}"#).unwrap();
+    let item = drawing.view().field(c"framingMembers").at(0);
+    let mut request = RetainMember::new(&FrameMember::read(drawing.view(), item).unwrap());
+    request.a.y = 100.;
+    let stamp = drawing.view().stamp(0);
+    // SAFETY: this private plan already holds the assembly and needs no scene.
+    assert!(unsafe { request.resolve(&mut drawing.edit()) }.is_none());
+    assert_eq!(drawing.view().stamp(0), stamp);
+}
+
+#[test]
+fn member_inspector_ignores_an_unregistered_context() {
+    // SAFETY: a closed inspector's token is compared by value only.
+    unsafe {
+        member_edited(
+            null_mut(),
+            std::ptr::dangling_mut(),
+            std::ptr::dangling_mut(),
+        )
+    }
 }
