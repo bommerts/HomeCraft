@@ -1,70 +1,86 @@
 use crate::*;
-unsafe extern "C" fn measure_preview(ctx: *mut c_void, a: V3, b: V3, c: V3, rgb: u32) {
-    let p: *mut SpecPreview = ctx as *mut SpecPreview;
-    let mut q: [V3; 3] = [a, b, c];
-    rgb;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < 3 {
-            {
-                if !(fpclassify(
-                    2,
-                    1,
-                    -1i32,
-                    -2i32,
-                    0,
-                    (q[i as usize].x + q[i as usize].y + q[i as usize].z) as f64,
-                ) <= 0)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if !(*p).ground.valid {
-                    (*p).low = {
-                        let value = q[i as usize].y;
-                        (*p).high = value;
-                        value
-                    };
-                }
-                (*p).low = fmin((*p).low, q[i as usize].y);
-                (*p).high = fmax((*p).high, q[i as usize].y);
-                include(&raw mut (*p).ground, v(q[i as usize].x, q[i as usize].z));
+
+/// The triangle sink is independent of any visible preview. No view or
+/// drawing pointer is required to extend the measured bounds.
+#[derive(Default)]
+struct ModelExtent {
+    ground: Bounds,
+    low: f64,
+    high: f64,
+}
+
+impl ModelExtent {
+    fn triangle(&mut self, vertices: [V3; 3]) {
+        for q in vertices {
+            if !(q.x + q.y + q.z).is_finite() {
+                continue;
             }
-            i += 1;
+            if !self.ground.valid {
+                self.low = q.y;
+                self.high = q.y;
+            }
+            self.low = fmin(self.low, q.y);
+            self.high = fmax(self.high, q.y);
+            grow(&mut self.ground, v(q.x, q.z));
         }
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn preview_dispose(p: *mut SpecPreview) {
-    drop((*p).plan);
-    drop((*p).hosts);
-    (*p).plan = {
-        let value = null_mut::<Json>();
-        (*p).hosts = value;
-        value
-    };
+/// # Safety
+/// The synchronous scene builder supplies the private measurement record
+/// for one triangle at a time. This callback never dispatches more work.
+unsafe extern "C" fn measure_preview(ctx: *mut c_void, a: V3, b: V3, c: V3, _rgb: u32) {
+    if let Some(extent) = unsafe { ctx.cast::<ModelExtent>().as_mut() } {
+        extent.triangle([a, b, c]);
+    }
 }
 
+/// # Safety
+/// A non-null preview is initialized, writable and owns both roots. There
+/// are no outstanding readers. Null the fields before releasing storage.
+#[no_mangle]
+pub unsafe extern "C" fn preview_dispose(p: *mut SpecPreview) {
+    let Some(preview) = (unsafe { p.as_mut() }) else {
+        return;
+    };
+    let plan = std::mem::take(&mut preview.plan);
+    let hosts = std::mem::take(&mut preview.hosts);
+    unsafe {
+        drop(plan);
+        if hosts != plan {
+            drop(hosts);
+        }
+    }
+}
+
+fn initial_rotation(plan: PlanRef) -> f64 {
+    let item = plan.field(c"objects").at(0);
+    let wall = plan.field(c"walls").at(0);
+    if !item.is_null() {
+        item.num(c"rotation")
+    } else if !wall.is_null() {
+        let direction = wall.direction();
+        atan2(direction.y, direction.x)
+    } else {
+        0.
+    }
+}
+
+fn reset_view(view: &mut SpecPreview, rotation: f64) {
+    view.pan = v(0., 0.);
+    view.scale = 1.;
+    view.yaw = atan(0.8) - rotation;
+    view.pitch = atan2(0.55, hypot(1., 0.8));
+}
+
+/// # Safety
+/// A non-null preview must be writable and its optional plan readable.
 #[no_mangle]
 pub unsafe extern "C" fn preview_reset(p: *mut SpecPreview) {
-    (*p).pan = v(0.0f64, 0.0f64);
-    (*p).scale = 1.0f64;
-    let item: *mut Json = at(get((*p).plan, c"objects".as_ptr().cast_mut()), 0);
-    let w: *mut Json = at(get((*p).plan, c"walls".as_ptr().cast_mut()), 0);
-    let rotation: f64 = if !item.is_null() {
-        num(item, c"rotation".as_ptr().cast_mut())
-    } else {
-        (if !w.is_null() {
-            atan2(vec(w).y, vec(w).x)
-        } else {
-            0.0f64
-        })
-    };
-    (*p).yaw = atan(0.8f64) - rotation;
-    (*p).pitch = atan2(0.55f64, hypot(1.0f64, 0.8f64));
+    if let Some(preview) = unsafe { p.as_mut() } {
+        let rotation = initial_rotation(unsafe { PlanRef::from_raw(preview.plan) });
+        reset_view(preview, rotation);
+    }
 }
 
 unsafe fn room_section(model: *mut Json, rooms: *mut Faces, index: i32) -> RoomSection {
@@ -178,19 +194,92 @@ unsafe fn keep_id(ids: *mut Json, key: *mut i8) {
     }
 }
 
+/// A preview owns a detached model, including its list of opening hosts.
+/// Ownership reaches the C representation only at an exported boundary.
+pub(crate) struct PreviewDrawing {
+    pub(crate) model: json::Owned,
+    pub(crate) hosts: Option<json::Owned>,
+}
+
+impl PreviewDrawing {
+    pub(crate) fn new(model: json::Owned, hosts: json::Owned) -> Self {
+        Self {
+            model,
+            hosts: Some(hosts),
+        }
+    }
+
+    fn native_view(&mut self, view: SpecPreview) -> SpecPreview {
+        SpecPreview {
+            plan: self.model.as_mut_ptr(),
+            hosts: self
+                .hosts
+                .as_mut()
+                .map_or(null_mut(), json::Owned::as_mut_ptr),
+            ..view
+        }
+    }
+
+    /// # Safety
+    /// The library and active selection stay readable on the editor thread.
+    pub(crate) unsafe fn measure(&mut self, view: &mut SpecPreview) -> bool {
+        let mut record = self.native_view(*view);
+        let ready = unsafe { measure_model(&mut record) };
+        *view = SpecPreview {
+            plan: null_mut(),
+            hosts: null_mut(),
+            ..record
+        };
+        ready
+    }
+
+    /// # Safety
+    /// The destination is an exclusive initialized native preview. Its old
+    /// roots are detached from these new, independently owned roots.
+    pub(crate) unsafe fn publish(self, preview: *mut SpecPreview, view: SpecPreview) {
+        if preview.is_null() {
+            return;
+        }
+        unsafe {
+            preview_dispose(preview);
+            preview.write(SpecPreview {
+                plan: self.model.into_raw(),
+                hosts: self.hosts.map_or(null_mut(), json::Owned::into_raw),
+                ..view
+            });
+        }
+    }
+}
+
+/// # Safety
+/// On the editor thread the caller transfers detached model and host
+/// roots to an exclusive initialized preview, even if measurement fails.
+/// Invalid or already-owned inputs are rejected without a transfer.
 #[no_mangle]
 pub unsafe extern "C" fn preview_scene(
     p: *mut SpecPreview,
     model: *mut Json,
     hosts: *mut Json,
 ) -> bool {
-    preview_dispose(p);
-    (*p) = SpecPreview {
-        plan: model,
-        hosts: hosts,
-        ..Default::default()
+    if !editor_available() || p.is_null() || model.is_null() || model == hosts {
+        return false;
+    }
+    let prior = unsafe { *p };
+    let owned = [plan(), prior.plan, prior.hosts];
+    if owned.contains(&model) || (!hosts.is_null() && owned.contains(&hosts)) {
+        return false;
+    }
+    let Some(model) = (unsafe { json::Owned::take_root(model) }) else {
+        return false;
     };
-    return measure_model(p);
+    let mut drawing = PreviewDrawing {
+        model,
+        hosts: unsafe { json::Owned::take_root(hosts) },
+    };
+    let mut view = SpecPreview::default();
+    let ready = unsafe { drawing.measure(&mut view) };
+    unsafe { drawing.publish(p, view) };
+    ready
 }
 
 #[no_mangle]
@@ -400,43 +489,53 @@ pub unsafe extern "C" fn preview_model(p: *mut SpecPreview, model: *mut Json) ->
     setbool(show, c"plumbing".as_ptr().cast_mut(), true);
     setbool(show, c"hvac".as_ptr().cast_mut(), true);
     setbool(show, c"framing".as_ptr().cast_mut(), (*p).frame);
-    return measure_model(p);
+    return measure_model(&mut *p);
 }
 
-unsafe fn measure_model(p: *mut SpecPreview) -> bool {
-    let model: *mut Json = (*p).plan;
-    let mut s: Scene = Scene {
-        lib: scene_library(),
-        plan: model,
+/// # Safety
+/// The record refers to a private live model and optional host map. The
+/// editor's catalog, graph and selection are available for fallback bounds.
+unsafe fn measure_model(view: &mut SpecPreview) -> bool {
+    let mut extent = ModelExtent::default();
+    let library = scene_library();
+    let mut scene = Scene {
+        lib: library,
+        plan: view.plan,
         triangle: Triangle::new(measure_preview),
-        user: p as *mut c_void,
-        framing: (*p).frame,
         glass: Triangle::new(measure_preview),
-        opening_hosts: (*p).hosts,
-        ..Default::default()
+        user: (&raw mut extent).cast(),
+        framing: view.frame,
+        opening_hosts: view.hosts,
+        ..Scene::default()
     };
-    scene_build(&raw mut s);
-    if (*p).ground.valid {
-        include(&raw mut (*p).flat, (*p).ground.lo);
-        include(&raw mut (*p).flat, (*p).ground.hi);
+    // SAFETY: scene_build runs both sinks synchronously and the record
+    // and its target stay at fixed addresses for the whole call.
+    unsafe { scene_build(&mut scene) };
+    view.ground = extent.ground;
+    view.low = extent.low;
+    view.high = extent.high;
+    if view.ground.valid {
+        grow(&mut view.flat, view.ground.lo);
+        grow(&mut view.flat, view.ground.hi);
     }
-    if !(*p).flat.valid {
-        let floor = PlanRef::from_raw(plan())
+    let drawing = unsafe { PlanRef::from_raw(view.plan) };
+    if !view.flat.valid {
+        let floor = unsafe { PlanRef::from_raw(plan()) }
             .field(c"levels")
             .at(app().level.get());
-        (*p).flat = drawing_extent(
-            PlanRef::from_raw(scene_library().data),
-            PlanRef::from_raw(model),
+        view.flat = drawing_extent(
+            unsafe { PlanRef::from_raw(library.data) },
+            drawing,
             Some(floor.id()),
         );
     }
-    if !(*p).flat.valid {
-        (*p).flat = selection_bounds();
+    if !view.flat.valid {
+        view.flat = unsafe { selection_bounds() };
     }
-    if (*p).scale <= 0.0f64 {
-        preview_reset(p);
+    if view.scale <= 0. {
+        reset_view(view, initial_rotation(drawing));
     }
-    return (*p).flat.valid;
+    view.flat.valid
 }
 
 unsafe fn paint_plan(p: *mut SpecPreview, dc: *mut c_void, r: tagRECT) {

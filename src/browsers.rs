@@ -492,6 +492,135 @@ pub unsafe extern "C" fn replace_from_library(item: *mut Json, source: i32) -> i
     unsafe { replace_selected(PlanRef::from_raw(item), kind) }
 }
 
+fn asset_drawing(
+    library: PlanRef,
+    drawing: PlanRef,
+    item: PlanRef,
+    source: AssetSource,
+    elevation: bool,
+    placement: Option<PlanRef>,
+) -> Option<PreviewDrawing> {
+    if item.is_null() {
+        return None;
+    }
+    let mut model = library
+        .field(c"templates")
+        .at(0)
+        .field(c"plan")
+        .duplicate()?;
+    let level = model.view().field(c"levels").at(0);
+    if level.is_null() {
+        return None;
+    }
+    let floor = level.id().to_owned();
+    let mut hosts = json::Owned::empty_object();
+    match source {
+        AssetSource::Style => {
+            let draft = placement.unwrap_or_else(PlanRef::empty);
+            let width = draft.number(c"width", item.field(c"defaults").number(c"width", 32.));
+            let span = width + 24.;
+            let wall_index = WallSpec::new(&floor, c"interior", 5.).insert(
+                &mut model.edit(),
+                v(0., 0.),
+                v(span, 0.),
+            )?;
+            let index = model.view().field(c"openings").count();
+            let height = {
+                let mut plan = model.edit();
+                let mut opening = plan.append_entity(c"openings", None);
+                assign_opening(opening.reborrow(), item);
+                if !draft.is_null() {
+                    opening.set_number(c"height", draft.num(c"height"));
+                    opening.set_number(c"sill", draft.num(c"sill"));
+                }
+                opening.set_number(c"width", width);
+                if elevation {
+                    opening.set_flag(c"showOpen3d", false);
+                }
+                opening.view().num(c"height") + opening.view().num(c"sill") + 8.
+            };
+            let mut wall = model.edit().into_field(c"walls").into_at(wall_index);
+            let h = fmax(wall.view().num(c"height"), height);
+            wall.set_number(c"height", h);
+            hosts.edit().set_flag(wall.view().id(), true);
+            let plan = model.view();
+            let position = opening_position(
+                plan,
+                plan.field(c"walls").at(wall_index),
+                plan.field(c"openings").at(index),
+                span * 0.5,
+            )?;
+            position.apply(model.edit().into_field(c"openings").into_at(index));
+        }
+        AssetSource::Object => {
+            let mut plan = model.edit();
+            let index = plan.view().field(c"objects").count();
+            plan.append_entity(c"objects", Some(&floor));
+            let (mut objects, levels) = plan.field_with(c"objects", c"levels");
+            let mut row = objects.at(index);
+            if row.view().is_null() {
+                return None;
+            }
+            row.set_xy(v(0., 0.));
+            assign_object(row.reborrow(), item, levels.at(0));
+            if let Some(options) = placement {
+                if let Some(mut size) = ObjectDimensions::for_item(library, drawing, item) {
+                    if options.has(c"width") {
+                        size.width = options.num(c"width");
+                    }
+                    size.apply(row);
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(PreviewDrawing::new(model, hosts))
+}
+
+fn align_elevation(view: &mut SpecPreview) {
+    view.yaw = 0.;
+    view.pitch = 0.;
+    let bounds = view.ground;
+    let height = view.high - view.low;
+    let extent = fmax(height, bounds.hi.x - bounds.lo.x);
+    if extent > 0. {
+        view.scale = hypot(dist(bounds.hi, bounds.lo), height) / extent;
+    }
+}
+
+/// # Safety
+/// The active catalog, drawing and placement options must be readable.
+/// No pointers to any of them are stored in the new model.
+unsafe fn prepare_asset(
+    item: PlanRef,
+    source: AssetSource,
+    elevation: bool,
+    placement: bool,
+) -> Option<PreviewDrawing> {
+    let preset = if placement && source == AssetSource::Style {
+        // SAFETY: each opening preset is a new detached object.
+        unsafe { json::Owned::take_root(opening_preset()) }
+    } else {
+        None
+    };
+    let options = match (placement, source) {
+        (true, AssetSource::Style) => preset.as_ref().map(json::Owned::view),
+        (true, AssetSource::Object) => Some(unsafe { PlanRef::from_raw(app().tool_options.get()) }),
+        _ => None,
+    };
+    asset_drawing(
+        unsafe { PlanRef::from_raw(scene_library().data) },
+        unsafe { PlanRef::from_raw(plan()) },
+        item,
+        source,
+        elevation,
+        options,
+    )
+}
+
+/// # Safety
+/// The preview is exclusively writable, and the source is readable until
+/// preparation finishes. A source in the previous model is allowed.
 unsafe fn asset_model(
     preview: *mut SpecPreview,
     item: *mut Json,
@@ -499,130 +628,38 @@ unsafe fn asset_model(
     elevation: bool,
     placement: bool,
 ) -> bool {
-    if item.is_null() || (source != LIB_OBJECT && source != LIB_STYLE) {
+    if !editor_available() || preview.is_null() || item.is_null() {
         return false;
     }
-    preview_dispose(preview);
-    let p: *mut Json = copy(get(
-        at(
-            get(scene_library().data, c"templates".as_ptr().cast_mut()),
-            0,
-        ),
-        c"plan".as_ptr().cast_mut(),
-    ));
-    let level: *mut Json = at(get(p, c"levels".as_ptr().cast_mut()), 0);
-    if p.is_null() || level.is_null() {
-        drop(p);
+    let Some(kind) = AssetSource::from_id(source).filter(|s| s.replacement_group().is_some())
+    else {
         return false;
+    };
+    let Some(mut drawing) =
+        (unsafe { prepare_asset(PlanRef::from_raw(item), kind, elevation, placement) })
+    else {
+        unsafe { preview_dispose(preview) };
+        return false;
+    };
+    let mut view = SpecPreview::default();
+    let ready = unsafe { drawing.measure(&mut view) };
+    if ready && elevation {
+        align_elevation(&mut view);
     }
-    let hosts: *mut Json = node(OBJECT);
-    if source == LIB_STYLE {
-        let draft: *mut Json = (if (placement as i32) != 0 {
-            opening_preset()
-        } else {
-            null_mut::<Json>()
-        });
-        let w0: f64 = number(
-            draft,
-            c"width".as_ptr().cast_mut(),
-            number(
-                get(item, c"defaults".as_ptr().cast_mut()),
-                c"width".as_ptr().cast_mut(),
-                32.0f64,
-            ),
-        );
-        let wall: *mut Json = wall_add(
-            p,
-            id(level),
-            v(0.0f64, 0.0f64),
-            v(w0 + 24.0f64, 0.0f64),
-            5.0f64,
-            c"interior".as_ptr().cast_mut(),
-        );
-        let o: *mut Json = create(p, c"openings".as_ptr().cast_mut(), null_mut::<i8>());
-        assign_opening(PlanEdit::from_raw(o), PlanRef::from_raw(item));
-        if !draft.is_null() {
-            setnum(
-                o,
-                c"height".as_ptr().cast_mut(),
-                num(draft, c"height".as_ptr().cast_mut()),
-            );
-            setnum(
-                o,
-                c"sill".as_ptr().cast_mut(),
-                num(draft, c"sill".as_ptr().cast_mut()),
-            );
-            drop(draft);
-        }
-        setnum(o, c"width".as_ptr().cast_mut(), w0);
-        if elevation {
-            setbool(o, c"showOpen3d".as_ptr().cast_mut(), false);
-        }
-        if !wall.is_null() {
-            setnum(
-                wall,
-                c"height".as_ptr().cast_mut(),
-                fmax(
-                    num(wall, c"height".as_ptr().cast_mut()),
-                    num(o, c"height".as_ptr().cast_mut())
-                        + num(o, c"sill".as_ptr().cast_mut())
-                        + 8.0f64,
-                ),
-            );
-        }
-        if !position_saved_opening(PlanEdit::from_raw(p), wall, o, (w0 + 24.) * 0.5) {
-            drop(p);
-            drop(hosts);
-            return false;
-        }
-        setbool(hosts, id(wall), true);
-    } else {
-        let o: *mut Json = create(p, c"objects".as_ptr().cast_mut(), id(level));
-        setxy(o, v(0.0f64, 0.0f64));
-        assign_object(
-            PlanEdit::from_raw(o),
-            PlanRef::from_raw(item),
-            PlanRef::from_raw(level),
-        );
-        if (placement as i32) != 0 && !cabinet_type(item).is_null() {
-            cabinet_size(plan(), o);
-            if !get(app().tool_options.get(), c"width".as_ptr().cast_mut()).is_null() {
-                setnum(
-                    o,
-                    c"width".as_ptr().cast_mut(),
-                    num(app().tool_options.get(), c"width".as_ptr().cast_mut()),
-                );
-            }
-        }
-    }
-    let ready: bool = preview_scene(preview, p, hosts);
-    if (ready as i32) != 0 && (elevation as i32) != 0 {
-        (*preview).yaw = {
-            let value = 0.0f64;
-            (*preview).pitch = value;
-            value
-        };
-        let extent: f64 = fmax(
-            (*preview).high - (*preview).low,
-            (*preview).ground.hi.x - (*preview).ground.lo.x,
-        );
-        if extent > 0.0f64 {
-            (*preview).scale = hypot(
-                dist((*preview).ground.hi, (*preview).ground.lo),
-                (*preview).high - (*preview).low,
-            ) / extent;
-        }
-    }
-    return ready;
+    unsafe { drawing.publish(preview, view) };
+    ready
 }
 
+/// # Safety
+/// Call with a writable, initialized preview and a readable item on the
+/// editor thread. The preview owns the prepared scene upon return.
 #[no_mangle]
 pub unsafe extern "C" fn preview_asset(
     preview: *mut SpecPreview,
     item: *mut Json,
     source: i32,
 ) -> bool {
-    return asset_model(preview, item, source, false, false);
+    unsafe { asset_model(preview, item, source, false, false) }
 }
 
 const NODE_FOLDER: i32 = 0;

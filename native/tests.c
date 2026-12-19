@@ -10123,8 +10123,16 @@ static void test_library_browser(void) {
     uint64_t stamp = json_stamp(0, plan());
     SpecPreview preview = {0};
     CHECK(preview_asset(&preview, box, LIB_OBJECT) && preview.ground.valid);
+    Json *source = put(preview.plan, "nestedAsset", copy(box));
+    CHECK(preview_asset(&preview, source, LIB_OBJECT) && preview.ground.valid);
+    CHECK(is(at(get(preview.plan, "objects"), 0), "catalogId", id(box)));
+    Json *old = preview.plan, *hosts = preview.hosts;
+    CHECK(!preview_scene(&preview, old, hosts) && !preview_scene(&preview, plan(), NULL));
+    CHECK(preview.plan == old && preview.hosts == hosts);
     CHECK(preview_asset(&preview, at(styles, 0), LIB_STYLE) && preview.ground.valid);
     CHECK(preview_asset(&preview, win, LIB_STYLE) && preview.ground.valid);
+    preview_dispose(&preview);
+    CHECK(!preview.plan && !preview.hosts);
     preview_dispose(&preview);
     CHECK(json_stamp(0, plan()) == stamp && app.sel == opening);
     select_one(NULL);
