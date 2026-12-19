@@ -1,6 +1,8 @@
 use crate::*;
 use std::{
+    cell::Cell,
     ffi::{CStr, CString},
+    ptr::NonNull,
     sync::atomic::{AtomicU32, Ordering},
 };
 
@@ -1243,15 +1245,91 @@ pub unsafe extern "C" fn visible(p: *mut Json, layer: *mut i8, three: bool) -> b
     layer.is_null() || unsafe { layer_visible(PlanRef::from_raw(p), CStr::from_ptr(layer), three) }
 }
 
-/// One top-level plan field, shared by every undo step that left it alone. It
-/// is a single CRT block: this header, then `len` bytes of encoded text.
+/// Native history slots point to opaque, shared fields. Preserve the
+/// existing contiguous header and payload, including the undo byte charge.
 #[repr(C)]
-#[derive(Copy, Clone)]
 pub struct HistoryField {
-    pub len: usize,
-    pub refs: i32,
-    pub data: *mut i8,
-    pub drawing_stamp: u64,
+    len: usize,
+    refs: Cell<i32>,
+    data: *mut i8,
+    drawing_stamp: u64,
+}
+
+/// One owned reference in a document's array of HistoryField pointers.
+/// NonNull keeps the handle on the owning thread. Only the count changes
+/// after publication, so reading an older step while capturing a new one
+/// leaves every live text slice valid.
+#[repr(transparent)]
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct RetainedField(NonNull<HistoryField>);
+
+impl RetainedField {
+    fn new(text: &[u8], drawing_stamp: u64) -> Self {
+        // A field is a slice of an encoded plan, bounded by PLAN_BYTES.
+        let bytes = size_of::<HistoryField>()
+            .checked_add(text.len())
+            .expect("field size");
+        // SAFETY: resize returns aligned CRT storage or aborts. The header
+        // and text fit in the new block, separate from the source slice.
+        unsafe {
+            let field = resize(null_mut(), bytes).cast::<HistoryField>();
+            let data = field.add(1).cast::<u8>();
+            std::ptr::copy_nonoverlapping(text.as_ptr(), data, text.len());
+            field.write(HistoryField {
+                len: text.len(),
+                refs: Cell::new(1),
+                data: data.cast(),
+                drawing_stamp,
+            });
+            Self(NonNull::new_unchecked(field))
+        }
+    }
+
+    fn header(&self) -> &HistoryField {
+        // SAFETY: this handle holds one live reference until Drop.
+        unsafe { self.0.as_ref() }
+    }
+
+    fn text(&self) -> &[u8] {
+        let field = self.header();
+        // SAFETY: the payload is initialized with the header, is immutable,
+        // and cannot be released while this handle is borrowed.
+        unsafe { std::slice::from_raw_parts(field.data.cast(), field.len) }
+    }
+
+    fn bytes(&self) -> usize {
+        size_of::<HistoryField>() + self.header().len
+    }
+
+    fn references(&self) -> i32 {
+        self.header().refs.get()
+    }
+}
+
+impl Clone for RetainedField {
+    fn clone(&self) -> Self {
+        // The 101 slots and the in-progress capture bound normal sharing.
+        // Never let an overflowing count create an untracked reference.
+        let count = self
+            .references()
+            .checked_add(1)
+            .expect("history field count");
+        self.header().refs.set(count);
+        Self(self.0)
+    }
+}
+
+impl Drop for RetainedField {
+    fn drop(&mut self) {
+        let count = self.references();
+        if count == 1 {
+            // SAFETY: this is the last owned handle. Header and payload
+            // share the one CRT allocation created in new.
+            unsafe { free(self.0.as_ptr().cast()) };
+        } else {
+            self.header().refs.set(count - 1);
+        }
+    }
 }
 
 const HISTORY_SLOTS: usize = 101;
@@ -1388,79 +1466,56 @@ fn current_time_label() -> [i8; 12] {
     }
 }
 
-/// Borrow the field pointers of one step.
-///
 /// # Safety
-/// The list must be empty or built by `FieldCapture::finish`, and not yet freed.
-unsafe fn field_list(list: &HistoryFields) -> &[*mut HistoryField] {
+/// The list must be empty or a live list published by FieldCapture.
+/// The native document must keep ownership throughout the borrow.
+unsafe fn field_list(list: &HistoryFields) -> &[RetainedField] {
     if list.n <= 0 || list.fields.is_null() {
-        &[]
-    } else {
-        std::slice::from_raw_parts(list.fields, list.n as usize)
+        return &[];
     }
+    // SAFETY: finish stores exactly this many pointer-sized owned handles.
+    unsafe { std::slice::from_raw_parts(list.fields.cast(), list.n as usize) }
 }
 
-/// Borrow the text of a retained field. Only its header ever changes, so the
-/// slice stays valid while the reference count is edited.
-///
-/// # Safety
-/// `f` must stay retained while the slice is in use.
-unsafe fn field_text<'a>(f: *mut HistoryField) -> &'a [u8] {
-    std::slice::from_raw_parts((*f).data.cast(), (*f).len)
-}
-
-unsafe fn new_field(text: &[u8]) -> *mut HistoryField {
-    let f = resize(null_mut(), size_of::<HistoryField>() + text.len()).cast::<HistoryField>();
-    let data = f.add(1).cast::<u8>();
-    std::ptr::copy_nonoverlapping(text.as_ptr(), data, text.len());
-    f.write(HistoryField {
-        len: text.len(),
-        refs: 1,
-        data: data.cast(),
-        drawing_stamp: 0,
-    });
-    f
-}
-
-/// Collects the fields of a new step, sharing those that match the old one.
+/// A partial capture owns all its references. Discarding one also rolls
+/// back its increments without touching the document's byte accounting.
 struct FieldCapture<'a> {
-    old: &'a [*mut HistoryField],
-    new: Vec<*mut HistoryField>,
+    old: &'a [RetainedField],
+    new: Vec<RetainedField>,
 }
 
 impl<'a> FieldCapture<'a> {
-    /// # Safety
-    /// Every field in `old` must stay retained while this value is in use.
-    unsafe fn new(old: &'a [*mut HistoryField]) -> Self {
+    fn new(old: &'a [RetainedField]) -> Self {
         Self {
             old,
             new: Vec::with_capacity(old.len() + 1),
         }
     }
 
-    /// Returns the field only when it had to be stored.
-    unsafe fn retain(&mut self, text: &[u8]) -> Option<*mut HistoryField> {
+    /// Only charge for a field's allocation when no older step holds it.
+    fn retain(&mut self, text: &[u8], stamp: impl FnOnce() -> u64) -> usize {
         let shared = nearby(self.new.len(), self.old.len())
-            .map(|k| self.old[k])
-            .find(|&f| field_text(f) == text);
+            .map(|k| &self.old[k])
+            .find(|f| f.text() == text);
         if let Some(f) = shared {
-            (*f).refs += 1;
-            self.new.push(f);
-            return None;
+            self.new.push(f.clone());
+            return size_of::<RetainedField>();
         }
-        let f = new_field(text);
-        self.new.push(f);
-        Some(f)
+        let field = RetainedField::new(text, stamp());
+        let bytes = field.bytes();
+        self.new.push(field);
+        size_of::<RetainedField>() + bytes
     }
 
-    /// Move the references into a CRT list, which `free_fields` releases.
     fn finish(self) -> HistoryFields {
         if self.new.is_empty() {
             return NO_FIELDS;
         }
+        // A plan has at most one slot for each of its top-level members.
+        let n = i32::try_from(self.new.len()).expect("history member count");
         HistoryFields {
-            fields: own_slice(&self.new),
-            n: self.new.len() as i32,
+            fields: Box::into_raw(self.new.into_boxed_slice()).cast(),
+            n,
         }
     }
 }
@@ -1476,7 +1531,7 @@ unsafe fn drawing_fields(d: *mut Document, display: bool) -> u64 {
     } else {
         &[]
     };
-    combine_stamps(model.iter().chain(view).map(|&f| (*f).drawing_stamp))
+    combine_stamps(model.iter().chain(view).map(|f| f.header().drawing_stamp))
 }
 
 #[no_mangle]
@@ -1499,8 +1554,8 @@ pub unsafe extern "C" fn saved_walls(d: *mut Document) -> *mut Json {
     };
     field_list(&step.data)
         .iter()
-        .find_map(|&f| {
-            field_text(f)
+        .find_map(|f| {
+            f.text()
                 .strip_prefix(b"\"walls\":")
                 .filter(|value| !value.is_empty())
         })
@@ -1514,16 +1569,20 @@ pub unsafe extern "C" fn saved_walls(d: *mut Document) -> *mut Json {
 /// The list must own its references, and `bytes` must include their storage.
 unsafe fn free_fields(bytes: &mut usize, list: &mut HistoryFields) {
     let list = std::mem::replace(list, NO_FIELDS);
-    let fields = field_list(&list);
-    for &f in fields {
-        (*f).refs -= 1;
-        if (*f).refs == 0 {
-            *bytes -= size_of::<HistoryField>() + (*f).len;
-            free(f.cast());
+    if list.fields.is_null() {
+        return;
+    }
+    let ptr =
+        std::ptr::slice_from_raw_parts_mut(list.fields.cast::<RetainedField>(), list.n as usize);
+    // SAFETY: finish transferred a boxed slice, and replacing the list
+    // above detached its sole owner. Each element releases one reference.
+    let fields = unsafe { Box::from_raw(ptr) };
+    *bytes -= size_of_val(fields.as_ref());
+    for field in Vec::from(fields) {
+        if field.references() == 1 {
+            *bytes -= field.bytes();
         }
     }
-    *bytes -= size_of_val(fields);
-    free(list.fields.cast());
 }
 
 /// Release a step and leave its slot empty.
@@ -1542,24 +1601,17 @@ unsafe fn free_step(bytes: &mut usize, step: &mut Snapshot) {
 /// # Safety
 /// `plan` must be the encoded form of `doc.plan`.
 unsafe fn capture_fields(doc: &mut Document, plan: EncodedPlan) -> (Snapshot, HistoryFields) {
-    let p = doc.plan;
-    let mut model = FieldCapture::new(field_list(&doc.history[doc.current as usize].data));
-    let mut view = FieldCapture::new(field_list(&doc.display));
-    for (field, text) in PlanRef::from_raw(p).children().zip(plan.fields()) {
-        let key = field.key().unwrap_or(c"").to_bytes();
-        let list = if display_field(key) {
-            &mut view
-        } else {
-            &mut model
-        };
-        doc.bytes += size_of::<*mut HistoryField>();
-        if let Some(stored) = list.retain(text) {
-            doc.bytes += size_of::<HistoryField>() + text.len();
-            if !sheet_field(key) {
-                (*stored).drawing_stamp = field.stamp(0);
-            }
-        }
-    }
+    // SAFETY: the caller supplies the current tree and live lists.
+    // No document storage changes while we borrow the previous step.
+    let (drawing, previous, display) = unsafe {
+        (
+            PlanRef::from_raw(doc.plan),
+            field_list(&doc.history[doc.current as usize].data),
+            field_list(&doc.display),
+        )
+    };
+    let (model, view, charge) = collect_fields(drawing, &plan, previous, display);
+    doc.bytes += charge;
     let step = Snapshot {
         data: model.finish(),
         json: plan.text.into_raw(),
@@ -1568,15 +1620,30 @@ unsafe fn capture_fields(doc: &mut Document, plan: EncodedPlan) -> (Snapshot, Hi
     (step, view.finish())
 }
 
+fn collect_fields<'a>(
+    drawing: PlanRef<'_>,
+    plan: &EncodedPlan,
+    previous: &'a [RetainedField],
+    display: &'a [RetainedField],
+) -> (FieldCapture<'a>, FieldCapture<'a>, usize) {
+    let mut model = FieldCapture::new(previous);
+    let mut view = FieldCapture::new(display);
+    let mut charge = 0;
+    for (field, text) in drawing.children().zip(plan.fields()) {
+        let key = field.key().unwrap_or(c"").to_bytes();
+        let list = if display_field(key) {
+            &mut view
+        } else {
+            &mut model
+        };
+        charge += list.retain(text, || if sheet_field(key) { 0 } else { field.stamp(0) });
+    }
+    (model, view, charge)
+}
+
 /// Join retained fields into one plan, unless it would exceed the size limit.
-///
-/// # Safety
-/// Every field must stay retained during the call.
-unsafe fn assemble_fields(
-    model: &[*mut HistoryField],
-    display: &[*mut HistoryField],
-) -> Option<json::Encoded> {
-    let fields = || model.iter().chain(display).map(|&f| field_text(f));
+fn assemble_fields(model: &[RetainedField], display: &[RetainedField]) -> Option<json::Encoded> {
+    let fields = || model.iter().chain(display).map(RetainedField::text);
     let len = object_size(fields().map(<[u8]>::len))?;
     json::Encoded::join_fields(len, fields())
 }
@@ -4752,7 +4819,7 @@ mod tests {
             String::from_utf8(plan.text.as_bytes().to_vec()).unwrap()
         }
 
-        fn model(&self, step: usize) -> &[*mut HistoryField] {
+        fn model(&self, step: usize) -> &[RetainedField] {
             unsafe { field_list(&self.0.history[step].data) }
         }
 
@@ -4767,13 +4834,13 @@ mod tests {
                 .chain([display])
             {
                 bytes += size_of_val(list);
-                for &f in list {
+                for f in list {
                     *held.entry(f).or_default() += 1;
                 }
             }
             for (&f, &refs) in &held {
-                assert_eq!(unsafe { (*f).refs }, refs);
-                bytes += size_of::<HistoryField>() + unsafe { (*f).len };
+                assert_eq!(f.references(), refs);
+                bytes += size_of::<HistoryField>() + f.text().len();
             }
             assert_eq!(doc.bytes, bytes);
             for (i, step) in doc.history.iter().enumerate() {
@@ -4792,6 +4859,49 @@ mod tests {
 
     fn label(text: &[i8]) -> &[u8] {
         unsafe { c_bytes(text.as_ptr()) }
+    }
+
+    #[test]
+    fn abandoned_capture_releases_shared_and_private_references() {
+        let doc = TestDoc::new(r#"{"walls":[1],"rendering":{}}"#);
+        let old = doc.model(0);
+        let view = unsafe { field_list(&doc.0.display) };
+        let saved = doc.0.bytes;
+        let edited = json::Owned::from_bytes(br#"{"new":1,"walls":[1],"rendering":{}}"#).unwrap();
+        let plan = EncodedPlan::new(edited.view()).unwrap();
+        {
+            let (model, display, charge) = collect_fields(edited.view(), &plan, old, view);
+            assert_eq!(model.new[1], old[0]);
+            assert_eq!(display.new[0], view[0]);
+            assert_eq!(old[0].references(), 2);
+            assert_eq!(view[0].references(), 2);
+            assert_eq!(
+                charge,
+                3 * size_of::<*mut HistoryField>() + size_of::<HistoryField>() + 7
+            );
+            assert_eq!(doc.0.bytes, saved);
+        }
+        assert_eq!(old[0].references(), 1);
+        assert_eq!(view[0].references(), 1);
+        doc.check();
+    }
+
+    #[test]
+    fn retained_field_outlives_the_document_and_keeps_its_stamp() {
+        let doc = TestDoc::new(r#"{"walls":[1]}"#);
+        let field = doc.model(0)[0].clone();
+        let stamp = field.header().drawing_stamp;
+        assert_ne!(stamp, 0);
+        // The document counts shared allocations once and only the final
+        // owner pays for this field. Account for the external test handle.
+        let allocation = field.bytes();
+        let mut doc = doc;
+        unsafe { release_doc(&raw mut *doc.0) };
+        assert_eq!(doc.0.bytes, 0);
+        assert_eq!(field.references(), 1);
+        assert_eq!(field.header().drawing_stamp, stamp);
+        assert_eq!(field.text(), br#""walls":[1]"#);
+        assert_eq!(allocation, size_of::<HistoryField>() + field.text().len());
     }
 
     #[test]
@@ -4958,7 +5068,7 @@ mod tests {
         assert_eq!(object_size([PLAN_BYTES - 2].into_iter()), Some(PLAN_BYTES));
         assert_eq!(object_size([PLAN_BYTES - 2, 0].into_iter()), None);
         assert_eq!(object_size([usize::MAX].into_iter()), None);
-        let empty = unsafe { assemble_fields(&[], &[]) }.unwrap();
+        let empty = assemble_fields(&[], &[]).unwrap();
         assert_eq!(empty.as_bytes(), b"{}");
     }
 
