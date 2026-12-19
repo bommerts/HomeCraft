@@ -12312,6 +12312,46 @@ static int change_drawing_during_template_save(HWND h) {
     app.doc.revision++;
     return IDOK;
 }
+static HWND template_picker;
+static int replace_open_template(HWND h) {
+    CHECK(IsWindow(template_picker) && !GetWindowLongPtrW(template_picker, DWLP_USER));
+    inspector_change(h, 0, L"Old edit");
+    CHECK(template_insert(plan(), "Another entry", "", true));
+    setstr(at(get(app.templates, "items"), 0), "description", "Changed in another dialog");
+    paint_control(template_picker, 12);
+    SendMessageW(template_picker, WM_COMMAND, IDOK, (LPARAM)GetDlgItem(template_picker, IDOK));
+    CHECK(IsWindow(template_picker));
+    return IDOK;
+}
+static int stale_template_selection(HWND h) {
+    CHECK(!GetWindowLongPtrW(h, DWLP_USER));
+    HWND list = GetDlgItem(h, 11);
+    combo_select(h, 10, 3);
+    CHECK(ListBox_GetCount(list) == 2);
+    LRESULT old = SendMessageW(list, LB_GETITEMDATA, 0, 0);
+    combo_select(h, 10, 0);
+    combo_select(h, 10, 3);
+    LRESULT fresh = SendMessageW(list, LB_GETITEMDATA, 0, 0);
+    CHECK(old > 0 && fresh > 0 && old != fresh);
+    CHECK(SendMessageW(list, LB_SETITEMDATA, 0, old) != LB_ERR);
+    dialog_pick(h, 11, 0);
+    CHECK(!IsWindowEnabled(GetDlgItem(h, IDOK)) && !IsWindowEnabled(GetDlgItem(h, 19)));
+    CHECK(SendMessageW(list, LB_SETITEMDATA, 0, fresh) != LB_ERR);
+    dialog_pick(h, 11, 0);
+    CHECK(IsWindowEnabled(GetDlgItem(h, IDOK)) && IsWindowEnabled(GetDlgItem(h, 19)));
+    template_picker = h;
+    dialog_press(h, 17);
+    template_picker = NULL;
+    CHECK(IsWindow(h) && count(get(app.templates, "items")) == 3);
+    CHECK(is(at(get(app.templates, "items"), 0), "name", "ÉTÉ House"));
+    dialog_press(h, IDOK);
+    CHECK(IsWindow(h) && ListBox_GetCount(list) == 3);
+    wchar_t description[120];
+    CHECK(GetDlgItemTextW(h, 14, description, COUNT(description)) &&
+          !wcscmp(description, L"Changed in another dialog"));
+    paint_control(h, 12);
+    return IDCANCEL;
+}
 static void template_library_commands(const wchar_t *dir) {
     command(NEW_PLAN);
     Json *original = app.templates;
@@ -12323,6 +12363,15 @@ static void template_library_commands(const wchar_t *dir) {
     expect_prompt(L"Save as Plan Template", L"Replace the existing template", IDNO);
     command(SAVE_TEMPLATE);
     CHECK(count(get(app.templates, "items")) == 1 && is(item, "description", "Original"));
+    template_preferences_begin();
+    CHECK(template_insert(plan(), "Before reentry", "", true));
+    Json *drawing = plan();
+    expect_step((DialogStep){219, L"New Plan From Template", NULL, stale_template_selection});
+    expect_inspector(L"Edit Template", replace_open_template);
+    command(USER_TEMPLATES);
+    CHECK(plan() == drawing && count(get(app.templates, "items")) == 3);
+    CHECK(template_preferences_end(false));
+    CHECK(at(get(app.templates, "items"), 0) == item && is(item, "description", "Original"));
     template_preferences_begin();
     CHECK(template_insert(plan(), "Before reentry", "", true));
     expect_inspector(L"Save as Plan Template", replace_library_during_template_save);

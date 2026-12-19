@@ -12,10 +12,6 @@ fn wants_metric(prefs: PlanRef<'_>) -> bool {
         || (!prefs.is(c"newPlanUnits", c"imperial") && metric_unit(prefs.text(c"units")))
 }
 
-unsafe fn metric_defaults() -> bool {
-    wants_metric(PlanRef::from_raw(app().prefs.get()))
-}
-
 fn normalize_display(plan: &mut PlanEdit<'_>, prefs: PlanRef<'_>) {
     let display = plan.view().settings().field(c"unitDisplay");
     let shown = display.text(c"units");
@@ -120,12 +116,6 @@ pub unsafe extern "C" fn metric_plan(p: *mut Json) -> bool {
     uses_metric(unsafe { PlanRef::from_raw(p) })
 }
 
-unsafe fn system_of(p: *mut Json) -> *mut i8 {
-    template_units(unsafe { PlanRef::from_raw(p) })
-        .as_ptr()
-        .cast_mut()
-}
-
 fn default_field(metric: bool) -> &'static CStr {
     if metric {
         c"defaultMetricTemplate"
@@ -167,22 +157,6 @@ fn chosen_template<'a>(
     } else {
         chosen
     }
-}
-
-/// # Safety
-/// Read the active library and preferences on the editor thread. The result
-/// expires when the editor replaces its template profile.
-unsafe fn default_template(metric: bool) -> *mut Json {
-    let (library, profile, prefs) = unsafe {
-        (
-            PlanRef::from_raw(scene_library().data),
-            PlanRef::from_raw(app().templates.get()),
-            PlanRef::from_raw(app().prefs.get()),
-        )
-    };
-    chosen_template(library, profile, prefs, metric)
-        .as_ptr()
-        .cast_mut()
 }
 
 fn migrate_profile(library: PlanRef<'_>, mut prefs: PlanEdit<'_>, mut profile: PlanEdit<'_>) {
@@ -1468,14 +1442,26 @@ struct EditedTemplate {
 /// The dialog owner is live on the editor thread. The current template
 /// profile and drawing must be readable, with no other live mutable borrow.
 /// Treat the selection as an identity, never as a borrowed row.
-unsafe fn edit_template(owner: *mut c_void, selection: *mut Json) -> Option<EditedTemplate> {
+unsafe fn edit_template(
+    owner: *mut c_void,
+    selection: Option<TemplateKey>,
+) -> Option<EditedTemplate> {
     let profile = unsafe { PlanRef::from_raw(app().templates.get()) };
     let revision = TemplateRevision::capture(profile);
     let items = profile.field(c"items");
-    let existing = if selection.is_null() {
-        None
-    } else {
-        Some(items.child_index(selection)?)
+    let existing = match selection {
+        None => None,
+        Some(TemplateKey {
+            slot: TemplateSlot::Local(index),
+            stamp,
+        }) => {
+            let row = items.at(index);
+            if row.is_null() || row.stamp(0) != stamp {
+                return None;
+            }
+            Some(index)
+        }
+        Some(_) => return None,
     };
     let mut draft = json::Owned::empty_object();
     if let Some(index) = existing {
@@ -1894,13 +1880,14 @@ pub unsafe extern "C" fn template_file(t: *mut Json, defaults: bool) -> *mut Jso
         .map_or(null_mut(), json::Owned::into_raw)
 }
 
-/// # Safety
-/// Run on the editor thread with a live entry. Build a detached export
-/// before opening the common dialog, which may replace the template library.
-unsafe fn export_template(t: *mut Json, defaults: bool) {
-    let current = DrawingPath::current(&app());
-    let (suggested, file) = {
-        let entry = unsafe { PlanRef::from_raw(t) };
+struct TemplateExport {
+    current: DrawingPath,
+    suggested: DrawingPath,
+    file: Option<json::Owned>,
+}
+impl TemplateExport {
+    fn new(library: PlanRef<'_>, entry: PlanRef<'_>, defaults: bool) -> Self {
+        let current = DrawingPath::current(&app());
         let suggested = export_name(
             &current,
             entry.text(c"name"),
@@ -1908,22 +1895,37 @@ unsafe fn export_template(t: *mut Json, defaults: bool) {
             wide_content(wide_str!(".house")),
         )
         .unwrap_or_default();
-        let library = unsafe { PlanRef::from_raw(scene_library().data) };
-        (suggested, template_document(library, entry, defaults))
-    };
-    let Some(path) = (unsafe { choose_file(suggested.units(), true, "house", TEMPLATE_FILTER) })
-    else {
-        return;
-    };
-    if !path.allowed_target()
-        || path.same_file_name(&current)
-        || path.same_file_name(&DrawingPath::current(&app()))
-    {
-        unsafe { notice(wide_ptr!("Choose a separate .house file for the template.")) };
-    } else if !file
-        .is_some_and(|data| save_json(path.units(), data.view(), ProfileFile::Templates.limit()))
-    {
-        unsafe { notice(wide_ptr!("The file could not be written.")) };
+        Self {
+            current,
+            suggested,
+            file: template_document(library, entry, defaults),
+        }
+    }
+
+    /// # Safety
+    /// Use the live main window on the UI thread. The file dialog may
+    /// change the library or the current path, so keep only detached data.
+    unsafe fn save(self) {
+        let Self {
+            current,
+            suggested,
+            file,
+        } = self;
+        let Some(path) =
+            (unsafe { choose_file(suggested.units(), true, "house", TEMPLATE_FILTER) })
+        else {
+            return;
+        };
+        if !path.allowed_target()
+            || path.same_file_name(&current)
+            || path.same_file_name(&DrawingPath::current(&app()))
+        {
+            unsafe { notice(wide_ptr!("Choose a separate .house file for the template.")) };
+        } else if !file.is_some_and(|data| {
+            save_json(path.units(), data.view(), ProfileFile::Templates.limit())
+        }) {
+            unsafe { notice(wide_ptr!("The file could not be written.")) };
+        }
     }
 }
 
@@ -1964,7 +1966,7 @@ fn defaults_entry(
 /// # Safety
 /// The editor is initialized on this thread and owns all three trees.
 unsafe fn export_defaults(saved: bool, metric: bool) {
-    let Some(mut entry) = (unsafe {
+    let Some(entry) = (unsafe {
         defaults_entry(
             PlanRef::from_raw(scene_library().data),
             PlanRef::from_raw(app().templates.get()),
@@ -1975,7 +1977,9 @@ unsafe fn export_defaults(saved: bool, metric: bool) {
     }) else {
         return;
     };
-    unsafe { export_template(entry.as_mut_ptr(), true) };
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    let export = TemplateExport::new(library, entry.view(), true);
+    unsafe { export.save() };
 }
 
 /// A preview is a drawing snapshot. No pointers into a document, a room
@@ -2494,481 +2498,681 @@ changed(true);
 }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TemplateSlot {
+    BuiltIn(i32),
+    Local(i32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TemplateKey {
+    slot: TemplateSlot,
+    stamp: u64,
+}
+
+struct TemplateRow {
+    key: TemplateKey,
+    label: Vec<u16>,
+}
+
+/// Borrow the three live trees only while reading. A modal command or a
+/// list notification can replace any of them, including a row at the same index.
+#[derive(Clone, Copy)]
+struct TemplateSources<'a> {
+    library: PlanRef<'a>,
+    profile: PlanRef<'a>,
+    prefs: PlanRef<'a>,
+}
+
+impl<'a> TemplateSources<'a> {
+    fn entry(self, slot: TemplateSlot) -> PlanRef<'a> {
+        match slot {
+            TemplateSlot::BuiltIn(index) => self.library.field(c"templates").at(index),
+            TemplateSlot::Local(index) => self.profile.field(c"items").at(index),
+        }
+    }
+
+    fn key(self, slot: TemplateSlot) -> Option<TemplateKey> {
+        let entry = self.entry(slot);
+        (!entry.is_null()).then(|| TemplateKey {
+            slot,
+            stamp: entry.stamp(0),
+        })
+    }
+
+    fn resolve(self, key: TemplateKey) -> Option<PlanRef<'a>> {
+        let entry = self.entry(key.slot);
+        (!entry.is_null() && entry.stamp(0) == key.stamp).then_some(entry)
+    }
+
+    fn default(self, metric: bool) -> PlanRef<'a> {
+        chosen_template(self.library, self.profile, self.prefs, metric)
+    }
+
+    fn rows(self, filter: i32, selected: Option<TemplateKey>) -> (Vec<TemplateRow>, Option<usize>) {
+        let mut rows = Vec::new();
+        let mut first = None;
+        let defaults = [self.default(false), self.default(true)];
+        let preferred = defaults[usize::from(wants_metric(self.prefs))];
+        let slots = (0..self.library.field(c"templates").count())
+            .map(TemplateSlot::BuiltIn)
+            .chain((0..self.profile.field(c"items").count()).map(TemplateSlot::Local));
+        for slot in slots {
+            let entry = self.entry(slot);
+            let local = matches!(slot, TemplateSlot::Local(_));
+            let metric = uses_metric(entry.field(c"plan"));
+            if (filter == 1 && metric) || (filter == 2 && !metric) || (filter == 3 && !local) {
+                continue;
+            }
+            let Some(key) = self.key(slot) else {
+                continue;
+            };
+            let mut name = [0u16; 1024];
+            write_wide(&mut name, entry.text(c"name"));
+            let mut label = if name[0] == 0 {
+                wide_content(wide_str!("Unnamed template")).to_vec()
+            } else {
+                wide_content(&name).to_vec()
+            };
+            if local {
+                label.extend("  (mine)".encode_utf16());
+            }
+            if entry.same_node(defaults[usize::from(metric)]) {
+                label.extend("  *".encode_utf16());
+            }
+            label.push(0);
+            if selected.map_or_else(|| entry.same_node(preferred), |id| id == key) {
+                first = Some(rows.len());
+            }
+            rows.push(TemplateRow { key, label });
+        }
+        (rows, first)
+    }
+
+    fn remove(self, key: TemplateKey) -> Option<(json::Owned, Option<&'static CStr>)> {
+        let TemplateSlot::Local(index) = key.slot else {
+            return None;
+        };
+        let entry = self.resolve(key)?;
+        let default = default_field(uses_metric(entry.field(c"plan")));
+        let reset = self.prefs.is(default, entry.id()).then_some(default);
+        let mut next = self.profile.duplicate()?;
+        next.edit().field(c"items").take_slot(index)?;
+        Some((next, reset))
+    }
+}
+
+/// # Safety
+/// Read the editor's live trees on its thread. The closure must finish
+/// before sending messages, mutating the trees or opening another dialog.
+unsafe fn inspect_templates<T>(read: impl for<'a> FnOnce(TemplateSources<'a>) -> T) -> T {
+    // SAFETY: the closure cannot return a borrowed view of any of these trees.
+    read(unsafe {
+        TemplateSources {
+            library: PlanRef::from_raw(scene_library().data),
+            profile: PlanRef::from_raw(app().templates.get()),
+            prefs: PlanRef::from_raw(app().prefs.get()),
+        }
+    })
+}
+
+struct TemplateResult {
+    plan: json::Owned,
+    default: Option<DefaultChoice>,
+}
+
+struct TemplateSelection {
+    key: TemplateKey,
+    settings: json::Owned,
+    applied: Option<u64>,
+}
+
+impl TemplateSelection {
+    fn read(
+        &self,
+        src: TemplateSources<'_>,
+        use_mine: bool,
+        make_default: bool,
+    ) -> Option<TemplateResult> {
+        let entry = src.resolve(self.key)?;
+        let saved = src.profile.field(template_units(self.settings.view()));
+        let applied = (use_mine && !saved.is_null()).then(|| saved.stamp(0));
+        if applied != self.applied {
+            return None;
+        }
+        Some(TemplateResult {
+            plan: open_template(entry, src.profile, use_mine)?,
+            default: make_default.then(|| DefaultChoice::from_entry(entry)),
+        })
+    }
+}
+
 #[derive(Default)]
 struct TemplateDialog {
     layout: DialogLayout,
-    preview: std::rc::Rc<TemplatePreview>,
-    drawing: Option<PreviewDocument>,
-    result: *mut Json,
+    rows: Vec<TemplateRow>,
+    displayed: Option<TemplateKey>,
+    generation: u32,
+    selection: Option<TemplateSelection>,
+    result: Option<TemplateResult>,
     use_mine: bool,
     make_default: bool,
+    drawing: Option<DrawingMark>,
+}
+
+// Owner-draw messages can arrive during a list refresh or a nested prompt.
+// Keep the immutable picture separate from the state lent to the command.
+type TemplatePicture = std::cell::RefCell<std::rc::Rc<TemplatePreview>>;
+
+struct TemplateDetails {
+    preview: TemplatePreview,
+    selection: Option<TemplateSelection>,
+    description: Vec<u16>,
+    label: Vec<u16>,
+    hint: Vec<u16>,
+    default_hint: Vec<u16>,
+    local: bool,
+    have_mine: bool,
+    is_default: bool,
+}
+impl TemplateDetails {
+    /// # Safety
+    /// On the editor thread the catalog and preferences must stay live
+    /// during preview migration. No messages may be sent until it finishes.
+    unsafe fn load(src: TemplateSources<'_>, key: Option<TemplateKey>, use_mine: bool) -> Self {
+        let entry = key
+            .and_then(|key| src.resolve(key))
+            .unwrap_or_else(PlanRef::empty);
+        let local = !entry.is_null() && matches!(key.map(|k| k.slot), Some(TemplateSlot::Local(_)));
+        let mut description = vec![0u16; 4096];
+        write_wide(&mut description, entry.text(c"description"));
+        let doc = open_template(entry, src.profile, use_mine)
+            .and_then(|data| unsafe { PreviewDocument::load(data) });
+        let drawing = doc
+            .as_ref()
+            .map_or(PlanRef::empty(), PreviewDocument::drawing);
+        let preview = TemplatePreview::new(src.library, drawing);
+        let label = preview.label(drawing, !entry.is_null());
+        let metric = preview.metric.unwrap_or(false);
+        let is_default = !entry.is_null() && entry.same_node(src.default(metric));
+        let mine = if drawing.is_null() {
+            PlanRef::empty()
+        } else {
+            src.profile.field(template_units(drawing))
+        };
+        let have_mine = !mine.is_null();
+        let selection = key
+            .filter(|_| !drawing.is_null())
+            .map(|key| TemplateSelection {
+                key,
+                settings: settings_snapshot(drawing),
+                applied: (use_mine && have_mine).then(|| mine.stamp(0)),
+            });
+        let mut date = [0u16; 32];
+        write_wide(&mut date, mine.text(c"saved"));
+        date[10] = 0;
+        let mut hint = "Start with My Defaults".encode_utf16().collect::<Vec<_>>();
+        if !have_mine {
+            hint.extend(" (none saved for these units)".encode_utf16());
+        } else if date[0] != 0 {
+            hint.extend(" saved on ".encode_utf16());
+            hint.extend_from_slice(wide_content(&date));
+        }
+        hint.push(0);
+        let action = if is_default {
+            "Default template"
+        } else {
+            "Set as default"
+        };
+        let unit = if metric { "metric" } else { "U.S." };
+        let default_hint = format!("{action} for new {unit} plans")
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        Self {
+            preview,
+            selection,
+            description,
+            label,
+            hint,
+            default_hint,
+            local,
+            have_mine,
+            is_default,
+        }
+    }
 }
 
 impl TemplateDialog {
-    fn plan(&self) -> PlanRef<'_> {
-        self.drawing
-            .as_ref()
-            .map_or(PlanRef::empty(), PreviewDocument::drawing)
+    fn selected(&self, list: TextList<'_>) -> Option<TemplateKey> {
+        let index = list.selected(self.generation, self.rows.len())?;
+        Some(self.rows.get(index)?.key)
     }
-}
-unsafe fn template_at(i: i32) -> *mut Json {
-    let built: *mut Json = get(scene_library().data, c"templates".as_ptr().cast_mut());
-    return if i < count(built) {
-        at(built, i)
-    } else {
-        at(
-            get(app().templates.get(), c"items".as_ptr().cast_mut()),
-            i - count(built),
-        )
-    };
-}
 
-unsafe fn selected_template(h: *mut c_void) -> *mut Json {
-    let i: i32 = SendDlgItemMessageW(h, 11, 392u32, 0u64, 0i64) as i32;
-    return (if i < 0 {
-        null_mut::<Json>()
-    } else {
-        template_at(SendDlgItemMessageW(h, 11, 409u32, i as u64, 0i64) as i32)
-    });
-}
-
-unsafe fn template_options(h: *mut c_void, d: *mut TemplateDialog) {
-    let t: *mut Json = selected_template(h);
-    let p: *mut Json = (*d).plan().as_ptr().cast_mut();
-    let user: bool = !t.is_null()
-        && find_id(
-            get(app().templates.get(), c"items".as_ptr().cast_mut()),
-            id(t),
-        ) == t;
-    let metric: bool = !p.is_null() && (metric_plan(p) as i32) != 0;
-    let is_default: bool = !t.is_null() && t == default_template(metric);
-    let mine: *mut Json = if !p.is_null() {
-        get(app().templates.get(), system_of(p))
-    } else {
-        null_mut::<Json>()
-    };
-    let mut hint: [u16; 160] = [0; 160];
-    let mut date: [u16; 32] = [0; 32];
-    write_wide(&mut date, PlanRef::from_raw(mine).text(c"saved"));
-    date[10] = 0u16;
-    swprintf(
-        &raw mut hint as *mut u16,
-        (((size_of::<[u16; 160]>() / size_of::<u16>()) as i32) as usize),
-        wide_ptr!("Start with My Defaults%ls%ls"),
-        if !mine.is_null() {
-            (if (*(&raw mut date as *mut u16) as i32) != 0 {
-                wide_ptr!(" saved on ")
-            } else {
-                wide_ptr!("")
-            })
-        } else {
-            wide_ptr!(" (none saved for these units)")
-        },
-        &raw mut date as *mut u16,
-    );
-    SetDlgItemTextW(h, 20, &raw mut hint as *mut u16);
-    swprintf(
-        &raw mut hint as *mut u16,
-        (((size_of::<[u16; 160]>() / size_of::<u16>()) as i32) as usize),
-        if (is_default as i32) != 0 {
-            wide_ptr!("Default template for new %ls plans")
-        } else {
-            wide_ptr!("Set as default for new %ls plans")
-        },
-        if (metric as i32) != 0 {
-            wide_ptr!("metric")
-        } else {
-            wide_ptr!("U.S.")
-        },
-    );
-    SetDlgItemTextW(h, 21, &raw mut hint as *mut u16);
-    CheckDlgButton(
-        h,
-        20,
-        (if ((*d).use_mine as i32) != 0 && !mine.is_null() {
-            1
-        } else {
-            0
-        }) as u32,
-    );
-    CheckDlgButton(
-        h,
-        21,
-        (if ((*d).make_default as i32) != 0 || (is_default as i32) != 0 {
-            1
-        } else {
-            0
-        }) as u32,
-    );
-    EnableWindow(
-        GetDlgItem(h, 20),
-        ((mine != (null_mut::<c_void>() as *mut Json)) as i32),
-    );
-    EnableWindow(GetDlgItem(h, 21), (!p.is_null() && !is_default) as i32);
-    EnableWindow(
-        GetDlgItem(h, 16),
-        ((p != (null_mut::<c_void>() as *mut Json)) as i32),
-    );
-    EnableWindow(GetDlgItem(h, 17), user as i32);
-    EnableWindow(GetDlgItem(h, 19), user as i32);
-    EnableWindow(
-        GetDlgItem(h, 23),
-        ((p != (null_mut::<c_void>() as *mut Json)) as i32),
-    );
-    EnableWindow(
-        GetDlgItem(h, 1),
-        ((p != (null_mut::<c_void>() as *mut Json)) as i32),
-    );
-}
-
-unsafe fn refresh_template(h: *mut c_void, d: *mut TemplateDialog) {
-    let t: *mut Json = selected_template(h);
-    let entry = PlanRef::from_raw(t);
-    let mut description = [0u16; 4096];
-    write_wide(&mut description, entry.text(c"description"));
-    let data = open_template(
-        entry,
-        PlanRef::from_raw(app().templates.get()),
-        (*d).use_mine,
-    );
-    (*d).drawing = data.and_then(|data| PreviewDocument::load(data));
-    let drawing = (*d).plan();
-    let preview = TemplatePreview::new(PlanRef::from_raw(scene_library().data), drawing);
-    let mut label = preview.label(drawing, !t.is_null());
-    (*d).preview = std::rc::Rc::new(preview);
-    template_options(h, d);
-    SetDlgItemTextW(h, 13, label.as_mut_ptr());
-    SetDlgItemTextW(h, 14, description.as_mut_ptr());
-    InvalidateRect(GetDlgItem(h, 12), null_mut(), 0);
-}
-
-unsafe fn select_template(h: *mut c_void, d: *mut TemplateDialog) {
-    (*d).make_default = false;
-    refresh_template(h, d);
-}
-
-unsafe fn template_list(h: *mut c_void, d: *mut TemplateDialog, selected0: *mut Json) {
-    let built: *mut Json = get(scene_library().data, c"templates".as_ptr().cast_mut());
-    let items: *mut Json = get(app().templates.get(), c"items".as_ptr().cast_mut());
-    let filter: i32 = SendDlgItemMessageW(h, 10, 327u32, 0u64, 0i64) as i32;
-    let mut first: i32 = 0;
-    SendDlgItemMessageW(h, 11, 11u32, 0u64, 0i64);
-    SendDlgItemMessageW(h, 11, 388u32, 0u64, 0i64);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(built) + count(items) {
-            {
-                let t: *mut Json = template_at(i);
-                let p: *mut Json = get(t, c"plan".as_ptr().cast_mut());
-                let metric: bool = metric_plan(p);
-                let user: bool = i >= count(built);
-                if (filter == 1 && (metric as i32) != 0)
-                    || (filter == 2 && !metric)
-                    || (filter == 3 && !user)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut name: [u16; 1024] = [0; 1024];
-                let mut label: [u16; 1100] = [0; 1100];
-                write_wide(&mut name, PlanRef::from_raw(t).text(c"name"));
-                swprintf(
-                    &raw mut label as *mut u16,
-                    (((size_of::<[u16; 1100]>() / size_of::<u16>()) as i32) as usize),
-                    wide_ptr!("%ls%ls%ls"),
-                    if (*(&raw mut name as *mut u16) as i32) != 0 {
-                        (&raw mut name as *mut u16)
-                    } else {
-                        wide_ptr!("Unnamed template")
-                    },
-                    if (user as i32) != 0 {
-                        wide_ptr!("  (mine)")
-                    } else {
-                        wide_ptr!("")
-                    },
-                    if t == default_template(metric) {
-                        wide_ptr!("  *")
-                    } else {
-                        wide_ptr!("")
-                    },
-                );
-                let j: i32 =
-                    SendDlgItemMessageW(h, 11, 384u32, 0u64, (&raw mut label as *mut u16) as i64)
-                        as i32;
-                if j >= 0 {
-                    SendDlgItemMessageW(h, 11, 410u32, j as u64, i as i64);
-                    if t == selected0 {
-                        first = j;
-                    }
-                }
-            }
-            i += 1;
-        }
+    fn filters(window: DialogWindow<'_>) {
+        let groups: [&[u16]; 4] = [
+            wide_str!("All templates"),
+            wide_str!("U.S. units"),
+            wide_str!("Metric units"),
+            wide_str!("My templates"),
+        ];
+        window.combo(10, groups, 0);
     }
-    SendDlgItemMessageW(h, 11, 390u32, first as u64, 0i64);
-    SendDlgItemMessageW(h, 11, 11u32, 1u64, 0i64);
-    InvalidateRect(GetDlgItem(h, 11), null_mut::<tagRECT>(), 1);
-    select_template(h, d);
-}
 
-unsafe extern "C" fn template_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let mut d: *mut TemplateDialog = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut TemplateDialog);
-    if msg == 272u32 {
-        static anchors: [DialogAnchor; 15] = [
-            DialogAnchor {
-                id: 11,
-                flags: GROW_Y,
-            },
-            DialogAnchor {
-                id: 12,
-                flags: GROW_X | GROW_Y,
-            },
-            DialogAnchor {
-                id: 13,
-                flags: GROW_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 14,
-                flags: GROW_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 15,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 16,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 17,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 18,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 19,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 20,
-                flags: GROW_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 21,
-                flags: GROW_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 22,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 23,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 1,
-                flags: MOVE_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 2,
-                flags: MOVE_X | MOVE_Y,
-            },
-        ];
-        let mut groups: [*mut u16; 4] = [
-            wide_ptr!("All templates"),
-            wide_ptr!("U.S. units"),
-            wide_ptr!("Metric units"),
-            wide_ptr!("My templates"),
-        ];
-        d = lp as *mut TemplateDialog;
-        SetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            lp,
-        );
-        (*d).layout = dialog_layout(h, &anchors);
+    /// # Safety
+    /// A live template dialog and its standard string list are required.
+    /// Never retain a tree view across a control update.
+    unsafe fn refill(
+        &mut self,
+        window: DialogWindow<'_>,
+        list: TextList<'_>,
+        picture: &TemplatePicture,
+        selected: Option<TemplateKey>,
+    ) {
+        let Some(filter) = window.combo_index(10) else {
+            return;
+        };
+        let (rows, first) = unsafe { inspect_templates(|src| src.rows(filter, selected)) };
+        self.generation = self.generation.wrapping_add(1);
+        self.rows = rows;
+        self.make_default = false;
+        if list
+            .refill(
+                self.rows.iter().map(|row| row.label.as_slice()),
+                self.generation,
+                first,
+            )
+            .is_none()
         {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[*mut u16; 4]>() / size_of::<*mut u16>()) as i32)) {
-                SendDlgItemMessageW(h, 10, 323u32, 0u64, groups[i as usize] as i64);
-                i += 1;
-            }
+            self.rows.clear();
         }
-        SendDlgItemMessageW(h, 10, 334u32, 0u64, 0i64);
-        template_list(h, d, default_template(metric_defaults()));
-        SetFocus(GetDlgItem(h, 11));
-        return 0i64;
+        unsafe { self.refresh(window, list, picture) };
     }
-    if d.is_null() {
-        return 0i64;
+
+    /// # Safety
+    /// Called on the editor thread with the same live resource as refill.
+    unsafe fn refresh(
+        &mut self,
+        window: DialogWindow<'_>,
+        list: TextList<'_>,
+        picture: &TemplatePicture,
+    ) {
+        let key = self.selected(list);
+        if !window.is_live() {
+            return;
+        }
+        let details =
+            unsafe { inspect_templates(|src| TemplateDetails::load(src, key, self.use_mine)) };
+        self.selection = details.selection;
+        self.displayed = key;
+        picture.replace(std::rc::Rc::new(details.preview));
+        let valid = self.selection.is_some();
+        window.child_text(20, &details.hint);
+        window.child_text(21, &details.default_hint);
+        window.check(20, self.use_mine && details.have_mine);
+        window.check(21, self.make_default || details.is_default);
+        window.enable_child(20, details.have_mine);
+        window.enable_child(21, valid && !details.is_default);
+        for id in [16, 23, 1] {
+            window.enable_child(id, valid);
+        }
+        for id in [17, 19] {
+            window.enable_child(id, details.local);
+        }
+        window.child_text(13, &details.label);
+        window.child_text(14, &details.description);
+        window.invalidate_child(12);
     }
-    if resize_dialog(h, (*d).layout, msg, wp, lp) {
-        return 1i64;
+
+    /// # Safety
+    /// Use the current editor profile and its matching template dialog.
+    unsafe fn delete(
+        &mut self,
+        window: DialogWindow<'_>,
+        list: TextList<'_>,
+        picture: &TemplatePicture,
+        key: TemplateKey,
+    ) {
+        if !matches!(key.slot, TemplateSlot::Local(_)) {
+            return;
+        }
+        let Some(revision) = (unsafe {
+            inspect_templates(|src| {
+                src.resolve(key)
+                    .map(|_| TemplateRevision::capture(src.profile))
+            })
+        }) else {
+            return;
+        };
+        // The prompt may change the profile, drawing, list selection or window.
+        if unsafe {
+            native_prompt(
+                window.handle,
+                wide_ptr!("Delete this template from the local library?"),
+                wide_ptr!("Plan Templates"),
+                4 | 32 | 256,
+            )
+        } != 6
+            || !window.is_live()
+            || self.selected(list) != Some(key)
+            || !unsafe { revision.current() }
+        {
+            return;
+        }
+        let Some((next, reset)) = (unsafe { inspect_templates(|src| src.remove(key)) }) else {
+            return;
+        };
+        if !unsafe { store_templates(next) } {
+            unsafe { template_error() };
+            return;
+        }
+        if let Some(field) = reset {
+            unsafe { PlanEdit::from_raw(app().prefs.get()) }.unset(field);
+            unsafe { preferences_save() };
+        }
+        unsafe { self.refill(window, list, picture, None) };
     }
-    if msg == 43u32 && wp == 12u64 {
-        let Some(di) = (lp as *const tagDRAWITEMSTRUCT).as_ref() else {
+
+    /// # Safety
+    /// Only process commands from dialog 219 on the editor thread.
+    unsafe fn edited(
+        &mut self,
+        window: DialogWindow<'_>,
+        list: TextList<'_>,
+        picture: &TemplatePicture,
+        control: i32,
+        edit: EditedTemplate,
+    ) {
+        if !window.is_live() {
+            return;
+        }
+        let slot = TemplateSlot::Local(edit.index);
+        if edit.start {
+            let plan = unsafe {
+                inspect_templates(|src| open_template(src.entry(slot), PlanRef::empty(), false))
+            };
+            if let Some(plan) = plan {
+                self.result = Some(TemplateResult {
+                    plan,
+                    default: None,
+                });
+                window.end(true);
+            }
+        } else {
+            let key = unsafe { inspect_templates(|src| src.key(slot)) };
+            if control != 17 {
+                Self::filters(window);
+            }
+            unsafe { self.refill(window, list, picture, key) };
+        }
+    }
+
+    /// # Safety
+    /// The callback must have the original message from resource 219.
+    /// The editor and catalog stay live, but individual rows can change.
+    unsafe fn message(
+        &mut self,
+        window: DialogWindow<'_>,
+        msg: u32,
+        wp: u64,
+        lp: i64,
+        picture: &TemplatePicture,
+    ) -> i64 {
+        let h = window.handle;
+        if unsafe { resize_dialog(h, self.layout, msg, wp, lp) } {
+            return 1;
+        }
+        if !matches!(msg, 272 | 273) {
+            return 0;
+        }
+        if msg == 273 && wp & 65535 == 2 {
+            window.end(false);
+            return 1;
+        }
+        // SAFETY: the unsorted Unicode list in resource 219 owns its strings.
+        let Some(list) = (unsafe { TextList::attach(window, 11) }) else {
             return 0;
         };
-        let preview = std::rc::Rc::clone(&(*d).preview);
-        if let Some(mut canvas) = SavedDc::save(di.hDC) {
-            preview.paint(&mut canvas, di.rcItem);
+        if msg == 272 {
+            static anchors: [DialogAnchor; 15] = [
+                DialogAnchor {
+                    id: 11,
+                    flags: GROW_Y,
+                },
+                DialogAnchor {
+                    id: 12,
+                    flags: GROW_X | GROW_Y,
+                },
+                DialogAnchor {
+                    id: 13,
+                    flags: GROW_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 14,
+                    flags: GROW_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 15,
+                    flags: MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 16,
+                    flags: MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 17,
+                    flags: MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 18,
+                    flags: MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 19,
+                    flags: MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 20,
+                    flags: GROW_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 21,
+                    flags: GROW_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 22,
+                    flags: MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 23,
+                    flags: MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 1,
+                    flags: MOVE_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 2,
+                    flags: MOVE_X | MOVE_Y,
+                },
+            ];
+
+            self.layout = unsafe { dialog_layout(h, &anchors) };
+            Self::filters(window);
+            unsafe { self.refill(window, list, picture, None) };
+            window.focus_edit(11, false);
+            return 0;
         }
-        return 1i64;
-    }
-    if msg != 273u32 {
-        return 0i64;
-    }
-    let control: i32 = ((wp & 65535u64) as u16) as i32;
-    let event: i32 = (((wp >> 16) & 65535u64) as u16) as i32;
-    let t: *mut Json = selected_template(h);
-    if control == 2 {
-        EndDialog(h, 2i64);
-    } else if control == 10 && event == 1 {
-        template_list(h, d, t);
-    } else if control == 11 && event == 1 {
-        select_template(h, d);
-    } else if control == 20 {
-        (*d).use_mine = IsDlgButtonChecked(h, 20) == 1u32;
-        refresh_template(h, d);
-    } else if control == 21 {
-        (*d).make_default = IsDlgButtonChecked(h, 21) == 1u32;
-    } else if (control == 1 || (control == 11 && event == 2))
-        && (*d).drawing.is_some()
-        && !t.is_null()
-    {
-        (*d).result = t;
-        EndDialog(h, 1i64);
-    } else if control == 15 || control == 17 || control == 18 {
-        let added = if control == 15 {
-            read_template(h, TemplateImport::Library).map(|index| EditedTemplate {
-                index,
-                start: false,
-            })
-        } else {
-            edit_template(h, if control == 17 { t } else { null_mut() })
-        };
-        if let Some(edit) = added {
-            let added = PlanRef::from_raw(app().templates.get())
-                .field(c"items")
-                .at(edit.index)
-                .as_ptr()
-                .cast_mut();
-            if edit.start {
-                (*d).result = added;
-                (*d).use_mine = {
-                    let value = false;
-                    (*d).make_default = value;
-                    value
+        let control = (wp & 65535) as i32;
+        let event = ((wp >> 16) & 65535) as i32;
+        let key = self.selected(list);
+        if !window.is_live() || self.drawing.is_some_and(|mark| !mark.same_drawing()) {
+            return 0;
+        }
+        let selected = key.filter(|&k| Some(k) == self.displayed);
+        match control {
+            10 if event == 1 => unsafe { self.refill(window, list, picture, key) },
+            11 if event == 1 => {
+                self.make_default = false;
+                unsafe { self.refresh(window, list, picture) };
+            }
+            20 => {
+                self.use_mine = window.checked(20);
+                unsafe { self.refresh(window, list, picture) };
+            }
+            21 => self.make_default = window.checked(21),
+            1 | 11 if control == 1 || event == 2 => {
+                let Some(shown) = self.selection.as_ref().filter(|s| Some(s.key) == selected)
+                else {
+                    return 0;
                 };
-                EndDialog(h, 1i64);
-            } else {
-                if control != 17 {
-                    SendDlgItemMessageW(h, 10, 334u32, 0u64, 0i64);
+                self.result = unsafe {
+                    inspect_templates(|src| shown.read(src, self.use_mine, self.make_default))
+                };
+                if self.result.is_some() {
+                    window.end(true);
+                } else {
+                    unsafe { self.refill(window, list, picture, key) };
                 }
-                template_list(h, d, added);
             }
-        }
-    } else if control == 16 && !t.is_null() {
-        export_template(t, false);
-    } else if control == 19
-        && !t.is_null()
-        && find_id(
-            get(app().templates.get(), c"items".as_ptr().cast_mut()),
-            id(t),
-        ) == t
-    {
-        if native_prompt(
-            h,
-            wide_ptr!("Delete this template from the local library?"),
-            wide_ptr!("Plan Templates"),
-            ((4 | 32) | 256) as u32,
-        ) == 6
-        {
-            let key: *mut i8 = default_key(metric_plan(get(t, c"plan".as_ptr().cast_mut())));
-            let current: bool = is(app().prefs.get(), key, id(t));
-            let mut data = PlanRef::from_raw(app().templates.get())
-                .duplicate()
-                .unwrap_or_else(json::Owned::empty_object);
-            let id = PlanRef::from_raw(t).id();
-            let mut items = data.edit().into_field(c"items");
-            if let Some(index) = items
-                .view()
-                .child_index(items.view().find_id(id).as_ptr().cast_mut())
-            {
-                items.take_slot(index);
-            }
-            if !store_templates(data) {
-                template_error();
-            } else {
-                if current {
-                    unset(app().prefs.get(), key);
-                    preferences_save();
+            15 | 17 | 18 => {
+                let added = match control {
+                    15 => unsafe { read_template(h, TemplateImport::Library) }.map(|index| {
+                        EditedTemplate {
+                            index,
+                            start: false,
+                        }
+                    }),
+                    17 if selected.is_some() => unsafe { edit_template(h, selected) },
+                    18 => unsafe { edit_template(h, None) },
+                    _ => None,
+                };
+                if let Some(edit) = added {
+                    unsafe { self.edited(window, list, picture, control, edit) };
                 }
-                template_list(h, d, default_template(metric_defaults()));
             }
-        }
-    } else if control == 22 {
-        let metric: bool = (if !t.is_null() {
-            (metric_plan(get(t, c"plan".as_ptr().cast_mut())) as i32)
-        } else {
-            (metric_defaults() as i32)
-        }) != 0;
-        manage_defaults(h, metric);
-        refresh_template(h, d);
-    } else if control == 23 && (*d).drawing.is_some() && !t.is_null() {
-        if ((*d).use_mine as i32) != 0
-            && !get(
-                app().templates.get(),
-                system_of((*d).plan().as_ptr().cast_mut()),
-            )
-            .is_null()
-        {
-            if let Some(drawing) = open_template(PlanRef::from_raw(t), PlanRef::empty(), false)
-                .and_then(|plan| PreviewDocument::load(plan))
-            {
-                import_options(h, settings_snapshot(drawing.drawing()));
+            16 => {
+                let file = unsafe {
+                    inspect_templates(|src| {
+                        Some(TemplateExport::new(
+                            src.library,
+                            src.resolve(selected?)?,
+                            false,
+                        ))
+                    })
+                };
+                if let Some(file) = file {
+                    unsafe { file.save() };
+                }
             }
-        } else {
-            import_options(h, settings_snapshot((*d).plan()));
+            19 => {
+                if let Some(key) = selected {
+                    unsafe { self.delete(window, list, picture, key) };
+                }
+            }
+            22 => {
+                let metric = unsafe {
+                    inspect_templates(|src| {
+                        selected.and_then(|k| src.resolve(k)).map_or_else(
+                            || wants_metric(src.prefs),
+                            |entry| uses_metric(entry.field(c"plan")),
+                        )
+                    })
+                };
+                unsafe { manage_defaults(h, metric) };
+                if window.is_live() {
+                    unsafe { self.refresh(window, list, picture) };
+                }
+            }
+            23 => {
+                let Some(shown) = self.selection.as_ref().filter(|s| Some(s.key) == selected)
+                else {
+                    return 0;
+                };
+                let settings = unsafe {
+                    inspect_templates(|src| {
+                        let entry = src.resolve(shown.key)?;
+                        if shown.applied.is_some() {
+                            // Import the original settings, even when the thumbnail
+                            // is showing this user's saved defaults.
+                            let plan = open_template(entry, PlanRef::empty(), false)?;
+                            let doc = PreviewDocument::load(plan)?;
+                            Some(settings_snapshot(doc.drawing()))
+                        } else {
+                            shown.settings.view().duplicate()
+                        }
+                    })
+                };
+                if let Some(settings) = settings {
+                    unsafe { import_options(h, settings) };
+                }
+            }
+            _ => return 0,
         }
-    } else {
-        return 0i64;
+        1
     }
-    return 1i64;
 }
 
+/// # Safety
+/// Use the UI thread's live main window, drawing and template profile.
 unsafe fn templates() {
-    let mut d: TemplateDialog = TemplateDialog {
-        use_mine: option(
-            get(app().prefs.get(), c"templates".as_ptr().cast_mut()),
-            c"useMyDefaults".as_ptr().cast_mut(),
-            true,
-        ),
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    let dialog = TemplateDialog {
+        drawing: DrawingMark::capture(),
+        use_mine: unsafe {
+            inspect_templates(|src| src.prefs.field(c"templates").option(c"useMyDefaults", true))
+        },
         ..Default::default()
     };
-    let result: i64 = native_dialog(
-        app().instance.get(),
-        (219u16 as u64) as *mut u16,
-        app().main.get(),
-        template_proc,
-        &raw mut d as i64,
-    );
-    if result == 1 && !d.result.is_null() {
-        let choice = DefaultChoice::from_entry(PlanRef::from_raw(d.result));
-        if install_plan(
-            plan_from_template(d.result, d.use_mine),
-            wide_ptr!(""),
-            false,
-        ) && d.make_default
-        {
-            choice.save();
+    let slot = Rc::new(Cell::new(Some(dialog)));
+    let callback = slot.clone();
+    let picture = RefCell::new(Rc::new(TemplatePreview::default()));
+    // SAFETY: the registration owns its state. A nested message can repaint
+    // the last complete picture but cannot start a second command.
+    let result = unsafe {
+        run_dialog(app().main.get(), 219, move |window, msg, wp, lp| {
+            if msg == 43 && wp == 12 {
+                // WM_DRAWITEM lends the record and DC only for this message.
+                let Some(item) = (lp as *const tagDRAWITEMSTRUCT).as_ref().copied() else {
+                    return 0;
+                };
+                if item.CtlID != 12
+                    || item.hwndItem.is_null()
+                    || item.hwndItem != GetDlgItem(window.handle, 12)
+                {
+                    return 0;
+                }
+                let preview = Rc::clone(&picture.borrow());
+                if let Some(mut canvas) = SavedDc::save(item.hDC) {
+                    preview.paint(&mut canvas, item.rcItem);
+                }
+                return 1;
+            }
+            let Some(mut state) = callback.take() else {
+                return 0;
+            };
+            let handled = state.message(window, msg, wp, lp, &picture);
+            callback.set(Some(state));
+            handled
+        })
+    };
+    if result != 1 {
+        return;
+    }
+    let Some(dialog) = slot.take() else {
+        return;
+    };
+    if dialog.drawing.is_some_and(|mark| !mark.same_drawing()) {
+        return;
+    }
+    let Some(selected) = dialog.result else {
+        return;
+    };
+    // install_plan consumes the detached drawing on success or cancellation.
+    if unsafe { install_plan(selected.plan.into_raw(), wide_ptr!(""), false) } {
+        if let Some(choice) = selected.default {
+            unsafe { choice.save() };
         }
     }
 }
@@ -2985,7 +3189,7 @@ pub unsafe extern "C" fn template_command(cmd: i32) {
     match cmd {
         USER_TEMPLATES => unsafe { templates() },
         SAVE_TEMPLATE => {
-            let Some(edit) = (unsafe { edit_template(owner, null_mut()) }) else {
+            let Some(edit) = (unsafe { edit_template(owner, None) }) else {
                 return;
             };
             if edit.start {
@@ -3013,6 +3217,70 @@ mod storage_tests {
     use super::*;
     fn profile(value: &[u8]) -> json::Owned {
         json::Owned::from_bytes(value).unwrap()
+    }
+
+    #[test]
+    fn picker_separates_local_rows_from_built_ins_and_filters_by_units() {
+        let library=profile(br#"{"templates":[{"id":"blank","name":"Standard","plan":{}},{"id":"blank-metric","name":"Metric","plan":{"units":"metric"}}]}"#);
+        let local = profile(br#"{"items":[{"id":"user:1","name":"My Plan","plan":{}}]}"#);
+        let prefs = profile(br#"{"defaultTemplate":"user:1","newPlanUnits":"imperial"}"#);
+        let src = TemplateSources {
+            library: library.view(),
+            profile: local.view(),
+            prefs: prefs.view(),
+        };
+        let (rows, first) = src.rows(0, None);
+        assert_eq!(first, Some(2));
+        let labels = rows
+            .iter()
+            .map(|row| String::from_utf16(wide_content(&row.label)).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(labels, ["Standard", "Metric  *", "My Plan  (mine)  *"]);
+        assert!(src.remove(rows[0].key).is_none());
+        assert_eq!(src.rows(1, Some(rows[2].key)).1, Some(1));
+        assert_eq!(src.rows(2, None).0.len(), 1);
+        assert_eq!(src.rows(3, None).0[0].key, rows[2].key);
+        let (deleted, field) = src.remove(rows[2].key).unwrap();
+        assert_eq!(field, Some(c"defaultTemplate"));
+        assert_eq!(deleted.view().field(c"items").count(), 0);
+        assert_eq!(local.view().field(c"items").count(), 1);
+    }
+
+    #[test]
+    fn picker_rechecks_the_content_of_reused_slots_and_saved_settings() {
+        let mut local=profile(br#"{"items":[{"id":"user:1","plan":{"settings":{"ceilingHeight":96}}}],"imperial":{"settings":{"ceilingHeight":110}}}"#);
+        fn src(profile: PlanRef<'_>) -> TemplateSources<'_> {
+            TemplateSources {
+                library: PlanRef::empty(),
+                prefs: PlanRef::empty(),
+                profile,
+            }
+        }
+        let mut saved = local.view().duplicate().unwrap();
+        let initial = src(saved.view());
+        let key = initial.key(TemplateSlot::Local(0)).unwrap();
+        let selection = TemplateSelection {
+            key,
+            settings: settings_snapshot(initial.entry(key.slot).field(c"plan")),
+            applied: Some(initial.profile.field(c"imperial").stamp(0)),
+        };
+        let result = selection.read(initial, true, true).unwrap();
+        assert!(result.default.is_some());
+        local
+            .edit()
+            .field(c"imperial")
+            .field(c"settings")
+            .set_number(c"ceilingHeight", 120.);
+        assert!(selection.read(src(local.view()), true, false).is_none());
+        local
+            .edit()
+            .field(c"items")
+            .at(0)
+            .set_text(c"name", c"Replacement");
+        assert!(src(local.view()).remove(key).is_none());
+        assert!(src(local.view()).resolve(key).is_none());
+        saved.edit().unset(c"items");
+        assert_eq!(result.plan.view().settings().num(c"ceilingHeight"), 110.);
     }
 
     #[test]
