@@ -1008,7 +1008,10 @@ impl<'a> PlanEdit<'a> {
         }
     }
 
-    fn merge(&mut self, mut source: Owned) {
+    pub(crate) fn merge(&mut self, mut source: Owned) {
+        if self.view().kind() != OBJECT || source.view().kind() != OBJECT {
+            return;
+        }
         for index in 0..source.node().slots().len() {
             let Some(item) = source.take_child(index) else {
                 continue;

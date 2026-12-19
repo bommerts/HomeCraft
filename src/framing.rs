@@ -371,10 +371,6 @@ pub unsafe extern "C" fn frame_retained(p: *mut Json, group: i32, parent: *mut J
     unsafe { retained_frame(PlanRef::from_raw(p), group, PlanRef::from_raw(parent)) }
 }
 
-unsafe fn live_member(p: *mut Json, group: i32, parent: *mut Json) -> bool {
-    parent.is_null() || unsafe { frame_auto(p, group) && !frame_retained(p, group, parent) }
-}
-
 pub(crate) fn member_length(m: &Timber) -> f64 {
     let d = plus(m.b, times(m.a, -1.));
     sqrt(dot3(d, d))
@@ -986,159 +982,92 @@ pub unsafe extern "C" fn write_timber(
     plan.field(c"framingMembers").at(i).as_mut_ptr()
 }
 
-unsafe fn set_range(s: *mut Json, key: *mut i8, fallback: f64, lo: f64, hi: f64, integer: bool) {
-    if get(s, key).is_null() {
+fn ensure_framing_plan(plan: &mut PlanEdit<'_>) {
+    if !matches!(plan.view().field(c"layerSets").kind(), ARRAY | NIL) {
         return;
     }
-    let x: f64 = clamp(number(s, key, fallback), lo, hi);
-    setnum(s, key, if (integer as i32) != 0 { round(x) } else { x });
-}
-
-unsafe fn ensure_framing_plan(p: *mut Json) {
-    let sets: *mut Json = ensure(p, c"layerSets".as_ptr().cast_mut(), ARRAY);
-    let mut set: *mut Json = find_id(sets, c"framing-plan".as_ptr().cast_mut());
-    if set.is_null() {
-        set = push(sets, node(OBJECT));
-        setstr(
-            set,
-            c"id".as_ptr().cast_mut(),
-            c"framing-plan".as_ptr().cast_mut(),
-        );
-        setstr(
-            set,
-            c"name".as_ptr().cast_mut(),
-            c"Framing Plan".as_ptr().cast_mut(),
-        );
-        let layers: *mut Json = ensure(set, c"overrides".as_ptr().cast_mut(), OBJECT);
-        setbool(layers, c"framing".as_ptr().cast_mut(), true);
-        setbool(layers, c"framing-labels".as_ptr().cast_mut(), true);
-        setbool(layers, c"rooms".as_ptr().cast_mut(), false);
-        setbool(layers, c"room-labels".as_ptr().cast_mut(), false);
-        setbool(layers, c"objects".as_ptr().cast_mut(), false);
-    }
-    let layers: *mut Json = ensure(set, c"overrides".as_ptr().cast_mut(), OBJECT);
-    if get(layers, c"framing-lines".as_ptr().cast_mut()).is_null() {
-        setbool(layers, c"framing-lines".as_ptr().cast_mut(), true);
+    let mut sets = plan.require_array(c"layerSets");
+    let index = sets
+        .view()
+        .children()
+        .position(|set| set.is(c"id", c"framing-plan"));
+    let mut set = if let Some(index) = index {
+        sets.at(index as i32)
+    } else {
+        let mut set = sets.append_object();
+        set.set_text(c"id", c"framing-plan");
+        set.set_text(c"name", c"Framing Plan");
+        let mut layers = set.ensure_object(c"overrides");
+        layers.set_flag(c"framing", true);
+        layers.set_flag(c"framing-labels", true);
+        layers.set_flag(c"rooms", false);
+        layers.set_flag(c"room-labels", false);
+        layers.set_flag(c"objects", false);
+        set
+    };
+    let mut layers = set.ensure_object(c"overrides");
+    if layers.view().field(c"framing-lines").is_null() {
+        layers.set_flag(c"framing-lines", true);
     }
 }
 
+fn normalize_assemblies(mut plan: PlanEdit<'_>, loading: bool) {
+    if loading {
+        ensure_framing_plan(&mut plan);
+        let mut settings = plan.field(c"settings");
+        for (key, fallback, lo, hi, integer) in [
+            (c"studSpacing", 16., 8., 48., false),
+            (c"joistSpacing", 16., 8., 48., false),
+            (c"rafterSpacing", 24., 8., 48., false),
+            (c"lookoutSpacing", 24., 12., 48., false),
+            (c"topPlates", 2., 1., 3., true),
+            (c"bottomPlates", 1., 1., 2., true),
+            (c"headerPlies", 2., 1., 4., true),
+            (c"roofBeamPlies", 2., 1., 4., true),
+        ] {
+            if !settings.view().field(key).is_null() {
+                let x = clamp(settings.view().number(key, fallback), lo, hi);
+                settings.set_number(key, if integer { round(x) } else { x });
+            }
+        }
+        if plan.view().field(c"framingRetained").kind() != ARRAY {
+            plan.unset(c"framingRetained")
+        }
+    }
+    let drawing = plan.view();
+    let levels = drawing.field(c"levels");
+    let lines: Vec<_> = drawing
+        .field(c"framingLines")
+        .children()
+        .map(|line| {
+            !levels.find_id(line.text(c"levelId")).is_null()
+                && !line.field(c"a").is_null()
+                && !line.field(c"b").is_null()
+        })
+        .collect();
+    let members: Vec<_> = drawing
+        .field(c"framingMembers")
+        .children()
+        .map(|item| {
+            FrameMember::read(drawing, item)
+                .is_some_and(|member| item.text(c"owner").is_empty() || !member.parent.is_null())
+        })
+        .collect();
+    let retained: Vec<_> = drawing
+        .field(c"framingRetained")
+        .children()
+        .map(|key| !frame_parent(drawing, key.as_text()).is_null())
+        .collect();
+    keep_frame_rows(&mut plan, c"framingLines", &lines);
+    keep_frame_rows(&mut plan, c"framingMembers", &members);
+    plan.field(c"framingRetained").retain_slots(&retained);
+}
+
+/// # Safety
+/// The drawing must be exclusively editable during normalization.
 #[no_mangle]
 pub unsafe extern "C" fn normalize_frames(p: *mut Json, loading: bool) {
-    let s: *mut Json = settings(p);
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let lines: *mut Json = get(p, c"framingLines".as_ptr().cast_mut());
-    let members: *mut Json = get(p, c"framingMembers".as_ptr().cast_mut());
-    let mut held: *mut Json = get(p, c"framingRetained".as_ptr().cast_mut());
-    if loading {
-        ensure_framing_plan(p);
-        set_range(
-            s,
-            c"studSpacing".as_ptr().cast_mut(),
-            16.0f64,
-            8.0f64,
-            48.0f64,
-            false,
-        );
-        set_range(
-            s,
-            c"joistSpacing".as_ptr().cast_mut(),
-            16.0f64,
-            8.0f64,
-            48.0f64,
-            false,
-        );
-        set_range(
-            s,
-            c"rafterSpacing".as_ptr().cast_mut(),
-            24.0f64,
-            8.0f64,
-            48.0f64,
-            false,
-        );
-        set_range(
-            s,
-            c"lookoutSpacing".as_ptr().cast_mut(),
-            24.0f64,
-            12.0f64,
-            48.0f64,
-            false,
-        );
-        set_range(
-            s,
-            c"topPlates".as_ptr().cast_mut(),
-            2.0f64,
-            1.0f64,
-            3.0f64,
-            true,
-        );
-        set_range(
-            s,
-            c"bottomPlates".as_ptr().cast_mut(),
-            1.0f64,
-            1.0f64,
-            2.0f64,
-            true,
-        );
-        set_range(
-            s,
-            c"headerPlies".as_ptr().cast_mut(),
-            2.0f64,
-            1.0f64,
-            4.0f64,
-            true,
-        );
-        set_range(
-            s,
-            c"roofBeamPlies".as_ptr().cast_mut(),
-            2.0f64,
-            1.0f64,
-            4.0f64,
-            true,
-        );
-        if !held.is_null() && (*held).kind != ARRAY {
-            unset(p, c"framingRetained".as_ptr().cast_mut());
-            held = null_mut::<Json>();
-        }
-    }
-    {
-        let mut i: i32 = count(lines) - 1;
-        while i >= 0 {
-            {
-                let o: *mut Json = at(lines, i);
-                if find_id(levels, text(o, c"levelId".as_ptr().cast_mut())).is_null()
-                    || get(o, c"a".as_ptr().cast_mut()).is_null()
-                    || get(o, c"b".as_ptr().cast_mut()).is_null()
-                {
-                    erase(p, o);
-                }
-            }
-            i -= 1;
-        }
-    }
-    {
-        let mut i: i32 = count(members) - 1;
-        while i >= 0 {
-            {
-                let o: *mut Json = at(members, i);
-                let mut m: Timber = Timber::default();
-                if !read_timber(p, o, &raw mut m)
-                    || ((*text(o, c"owner".as_ptr().cast_mut()) as i32) != 0 && m.parent.is_null())
-                {
-                    erase(p, o);
-                }
-            }
-            i -= 1;
-        }
-    }
-    {
-        let mut i: i32 = count(held) - 1;
-        while i >= 0 {
-            if parent_object(p, str(at(held, i))).is_null() {
-                remove_at(held, i);
-            }
-            i -= 1;
-        }
-    }
+    normalize_assemblies(unsafe { PlanEdit::from_raw(p) }, loading)
 }
 
 struct WallTransfer {
@@ -1352,181 +1281,142 @@ pub unsafe extern "C" fn build_frame(
     unsafe { FrameParts::build(PlanRef::from_raw(p), mask, derived, level) }.into_raw()
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+const FRAME_GROUPS: [i32; 4] = [FRAME_WALL, FRAME_FLOOR, FRAME_CEILING, FRAME_ROOF];
+
+/// Only an identity. Resolve a target through the current drawing before
+/// reading or editing it. No target owns or dereferences the address.
+#[derive(Clone, Copy, Default)]
 struct FrameTarget {
-    pub parent: *mut Json,
-    pub mask: u32,
-    pub have: u32,
-    pub build: u32,
-}
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct FrameSelection {
-    pub items: *mut FrameTarget,
-    pub n: i32,
-}
-/// Orders targets by parent address, as the selection lookup expects.
-fn target_key(t: &FrameTarget) -> usize {
-    t.parent as usize
-}
-
-unsafe fn find_target(selection: *mut FrameSelection, parent: *mut Json) -> *mut FrameTarget {
-    if selection.is_null() || parent.is_null() {
-        return null_mut::<FrameTarget>();
-    }
-    let n = usize::try_from((*selection).n).unwrap_or(0);
-    if n == 0 || (*selection).items.is_null() {
-        return null_mut::<FrameTarget>();
-    }
-    // SAFETY: a selection owns `n` targets, sorted by `target_key` before
-    // any lookup, and nothing else touches them during this call.
-    let items = unsafe { core::slice::from_raw_parts_mut((*selection).items, n) };
-    match items.binary_search_by_key(&(parent as usize), target_key) {
-        Ok(i) => &raw mut items[i],
-        Err(_) => null_mut::<FrameTarget>(),
-    }
-}
-
-unsafe fn replace_member(
-    p: *mut Json,
-    group: i32,
-    owner: *mut Json,
+    parent: *const Json,
     mask: u32,
-    parent: *mut Json,
-    force: bool,
-    selection: *mut FrameSelection,
-) -> bool {
-    if ((group as u32) & mask) == 0 || owner.is_null() || (!parent.is_null() && parent != owner) {
-        return false;
-    }
-    if !selection.is_null() {
-        let t: *mut FrameTarget = find_target(selection, owner);
-        return !t.is_null() && ((*t).build & (group as u32)) != 0;
-    }
-    return (force as i32) != 0 || !frame_retained(p, group, owner);
+    have: u32,
+    build: u32,
 }
 
-// Stored members have no dependent geometry. Remove their bindings before
-// compacting the array so large rebuilds need only one pass over the members.
+fn target_index(items: &[FrameTarget], parent: *const Json) -> Option<usize> {
+    if parent.is_null() {
+        return None;
+    }
+    items
+        .binary_search_by_key(&parent.addr(), |t| t.parent.addr())
+        .ok()
+}
 
-unsafe fn discard_members(p: *mut Json, removed: *mut bool) {
-    let members: *mut Json = get(p, c"framingMembers".as_ptr().cast_mut());
-    if members.is_null() {
+fn combine_targets(items: &mut Vec<FrameTarget>) {
+    items.sort_unstable_by_key(|target| target.parent.addr());
+    items.dedup_by(|next, previous| {
+        if next.parent != previous.parent {
+            return false;
+        }
+        previous.mask |= next.mask;
+        true
+    });
+}
+
+#[derive(Default)]
+struct Rebuild<'a> {
+    mask: u32,
+    owner: *const Json,
+    force: bool,
+    selected: Option<&'a [FrameTarget]>,
+}
+
+impl Rebuild<'_> {
+    fn replaces(&self, plan: PlanRef<'_>, group: i32, owner: PlanRef<'_>) -> bool {
+        if group as u32 & self.mask == 0
+            || owner.is_null()
+            || !self.owner.is_null() && owner.as_ptr() != self.owner
+        {
+            return false;
+        }
+        if let Some(items) = self.selected {
+            return target_index(items, owner.as_ptr())
+                .is_some_and(|i| items[i].build & group as u32 != 0);
+        }
+        self.force || !retained_frame(plan, group, owner)
+    }
+}
+
+fn keep_frame_rows(plan: &mut PlanEdit<'_>, collection: &CStr, keep: &[bool]) {
+    let rows = plan.view().field(collection);
+    if rows.kind() != ARRAY || rows.count() as usize != keep.len() {
         return;
     }
-    {
-        let mut i: i32 = 0;
-        while i < count(members) {
-            if *removed.offset(i as isize) {
-                clear_entity_bindings(p, at(members, i));
-            }
-            i += 1;
+    for (index, &preserve) in keep.iter().enumerate() {
+        if !preserve {
+            clear_row_bindings(plan, collection, index as i32)
         }
     }
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < count(members) {
-            {
-                let item: *mut Json = at(members, i);
-                if *removed.offset(i as isize) {
-                    drop(item);
-                } else {
-                    (*(*members).child.offset({
-                        let old = n;
-                        n += 1;
-                        old
-                    } as isize)) = item;
-                }
-            }
-            i += 1;
-        }
-    }
-    (*members).n = n;
+    plan.field(collection).retain_slots(keep);
 }
 
-unsafe fn store_targets(
-    p: *mut Json,
-    mask: u32,
-    parent: *mut Json,
-    force: bool,
-    selection: *mut FrameSelection,
-    built: *mut i32,
-) -> bool {
-    let mut f: HouseFrame = build_frame(p, mask, true, null_mut::<i8>());
-    let members: *mut Json = get(p, c"framingMembers".as_ptr().cast_mut());
-    let member_count: i32 = count(members);
-    let remove: *mut bool = ((if member_count != 0 {
-        resize(
-            null_mut::<c_void>(),
-            ((member_count as usize) * size_of::<bool>()),
-        )
-    } else {
-        null_mut::<c_void>()
-    }) as *mut bool);
-    let mut fresh: i32 = 0;
-    let mut keep: i32 = 0;
-    {
-        let mut j: i32 = 0;
-        while j < f.n {
-            {
-                let m: Timber = *f.items.offset(j as isize);
-                if replace_member(p, m.group, m.parent, mask, parent, force, selection) {
-                    (*f.items.offset({
-                        let old = fresh;
-                        fresh += 1;
-                        old
-                    } as isize)) = m;
-                }
-            }
-            j += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < member_count {
-            {
-                let key: *mut i8 = text(at(members, i), c"owner".as_ptr().cast_mut());
-                let group: i32 = group_id(key);
-                (*remove.offset(i as isize)) = ((group as u32) & mask) != 0
-                    && (replace_member(
-                        p,
-                        group,
-                        parent_object(p, key),
-                        mask,
-                        parent,
-                        force,
-                        selection,
-                    ) as i32)
-                        != 0;
-                if !(*remove.offset(i as isize)) {
-                    keep += 1;
-                }
-            }
-            i += 1;
-        }
-    }
-    let mut ok: bool = !f.limited && fresh + keep <= 24000;
-    if ok {
-        discard_members(p, remove);
-        {
-            let mut j: i32 = 0;
-            while (j < fresh && (ok as i32) != 0) {
-                ok = (write_timber(p, f.items.offset(j as isize), null_mut::<Json>())
-                    != (null_mut::<c_void>() as *mut Json));
-                j += 1;
-            }
-        }
-    }
-    if !built.is_null() {
-        (*built) = if (ok as i32) != 0 { fresh } else { 0 };
-    }
-    free(remove as *mut c_void);
-    free_frame(&raw mut f);
-    return ok;
+struct FrameUpdates {
+    keep: Vec<bool>,
+    fresh: Vec<MemberRecord>,
 }
 
+impl FrameUpdates {
+    fn prepare(plan: PlanRef<'_>, request: &Rebuild<'_>, frame: &FrameParts<'_>) -> Option<Self> {
+        let rows = plan.field(c"framingMembers");
+        if frame.limited() || (!rows.is_null() && rows.kind() != ARRAY) {
+            return None;
+        }
+        let keep: Vec<_> = rows
+            .children()
+            .map(|row| {
+                let key = row.text(c"owner");
+                let group = frame_category(key);
+                group as u32 & request.mask == 0
+                    || !request.replaces(plan, group, frame_parent(plan, key))
+            })
+            .collect();
+        let mut left = 24_000usize.checked_sub(keep.iter().filter(|&&v| v).count())?;
+        let mut fresh = Vec::new();
+        for m in frame.members() {
+            if request.replaces(plan, m.timber.group, m.parent) {
+                left = left.checked_sub(1)?;
+                fresh.push(MemberRecord::read(
+                    m.timber, m.level, m.parent, m.role, m.size, m.chord,
+                ));
+            }
+        }
+        Some(Self { keep, fresh })
+    }
+
+    fn apply(self, plan: &mut PlanEdit<'_>) -> Option<i32> {
+        if plan.view().field(c"framingMembers").count() as usize != self.keep.len() {
+            return None;
+        }
+        keep_frame_rows(plan, c"framingMembers", &self.keep);
+        let built = self.fresh.len() as i32;
+        if built > 0 {
+            plan.default_array(c"framingMembers");
+            let mut rows = plan.field(c"framingMembers");
+            for record in self.fresh {
+                if !rows.append_owned(record.new_row()) {
+                    return None;
+                }
+            }
+        }
+        Some(built)
+    }
+}
+
+/// # Safety
+/// The current drawing and catalog stay available for generation.
+/// All linked fields are copied before any previous row is released.
+unsafe fn store_targets(plan: &mut PlanEdit<'_>, request: Rebuild<'_>) -> Option<i32> {
+    let updates = {
+        let view = plan.view();
+        let frame = unsafe { FrameParts::build(view, request.mask, true, None) };
+        FrameUpdates::prepare(view, &request, &frame)?
+    };
+    updates.apply(plan)
+}
+
+/// # Safety
+/// Supply the editable drawing in the current drawing context.
+/// A non-null owner is compared by identity only.
 #[no_mangle]
 pub unsafe extern "C" fn store_frame(
     p: *mut Json,
@@ -1534,77 +1424,117 @@ pub unsafe extern "C" fn store_frame(
     parent: *mut Json,
     force: bool,
 ) -> bool {
-    return store_targets(
-        p,
+    if p.is_null() {
+        return false;
+    }
+    let request = Rebuild {
         mask,
-        parent,
+        owner: parent,
         force,
-        null_mut::<FrameSelection>(),
-        null_mut::<i32>(),
-    );
+        selected: None,
+    };
+    unsafe { store_targets(&mut PlanEdit::from_raw(p), request) }.is_some()
 }
 
-unsafe fn remove_auto_copies(p: *mut Json, group: i32, parent: *mut Json) {
-    let members: *mut Json = get(p, c"framingMembers".as_ptr().cast_mut());
-    if count(members) == 0 {
-        return;
-    }
-    let remove: *mut bool = (resize(
-        null_mut::<c_void>(),
-        ((count(members) as usize) * size_of::<bool>()),
-    ) as *mut bool);
-    {
-        let mut j: i32 = 0;
-        while j < count(members) {
-            {
-                let key: *mut i8 = text(at(members, j), c"owner".as_ptr().cast_mut());
-                let obj: *mut Json = if group_id(key) == group {
-                    parent_object(p, key)
-                } else {
-                    null_mut::<Json>()
-                };
-                (*remove.offset(j as isize)) = !obj.is_null()
-                    && (parent.is_null() || parent == obj)
-                    && !frame_retained(p, group, obj);
+fn remove_auto_copies(plan: &mut PlanEdit<'_>, mask: u32, parent: *const Json) {
+    let view = plan.view();
+    let keep: Vec<_> = view
+        .field(c"framingMembers")
+        .children()
+        .map(|item| {
+            let key = item.text(c"owner");
+            let group = frame_category(key);
+            if group as u32 & mask == 0 {
+                return true;
             }
-            j += 1;
-        }
-    }
-    discard_members(p, remove);
-    free(remove as *mut c_void);
+            let owner = frame_parent(view, key);
+            owner.is_null()
+                || (!parent.is_null() && parent != owner.as_ptr())
+                || retained_frame(view, group, owner)
+        })
+        .collect();
+    keep_frame_rows(plan, c"framingMembers", &keep);
 }
 
-unsafe fn set_retained(p: *mut Json, group: i32, parent: *mut Json, retain: bool) -> bool {
-    let key = owner_name(group, unsafe { PlanRef::from_raw(parent) });
+fn set_retained(plan: &mut PlanEdit<'_>, group: i32, parent: *const Json, retain: bool) -> bool {
+    let Some(collection) = frame_collection(group) else {
+        return false;
+    };
+    let owners = plan.view().field(collection);
+    let Some(index) = owners.child_index(parent.cast_mut()) else {
+        return false;
+    };
     if group == FRAME_WALL {
+        let mut wall = plan.field(collection).into_at(index);
         if retain {
-            setbool(parent, c"retainFraming".as_ptr().cast_mut(), true);
+            wall.set_flag(c"retainFraming", true)
         } else {
-            unset(parent, c"retainFraming".as_ptr().cast_mut());
+            wall.unset(c"retainFraming")
         }
-    } else {
-        let a: *mut Json = ensure(p, c"framingRetained".as_ptr().cast_mut(), ARRAY);
-        if a.is_null() {
+        return true;
+    }
+    let key = owner_name(group, owners.at(index));
+    if !matches!(plan.view().field(c"framingRetained").kind(), ARRAY | NIL) {
+        return false;
+    }
+    let mut held = plan.require_array(c"framingRetained");
+    held.retain_rows(|item| item.as_text() != key.as_c_str());
+    if retain {
+        return held.append_owned(json::Owned::text(&key));
+    }
+    if held.view().count() == 0 {
+        plan.unset(c"framingRetained")
+    }
+    true
+}
+
+/// # Safety
+/// The current drawing and catalog stay available for generation.
+unsafe fn retain_assembly(
+    plan: &mut PlanEdit<'_>,
+    group: i32,
+    parent: *const Json,
+    retain: bool,
+) -> bool {
+    let Some(collection) = frame_collection(group) else {
+        return false;
+    };
+    let owner = plan
+        .view()
+        .field(collection)
+        .resolve_child(parent.cast_mut());
+    if owner.is_null() {
+        return false;
+    }
+    let key = owner_name(group, owner);
+    if retain
+        && !plan
+            .view()
+            .field(c"framingMembers")
+            .children()
+            .any(|item| item.is(c"owner", &key))
+    {
+        let request = Rebuild {
+            mask: group as u32,
+            owner: parent,
+            force: true,
+            selected: None,
+        };
+        if unsafe { store_targets(plan, request) }.is_none() {
             return false;
         }
-        {
-            let mut i: i32 = count(a) - 1;
-            while i >= 0 {
-                if strcmp(str(at(a, i)), key.as_ptr().cast_mut()) == 0 {
-                    remove_at(a, i);
-                }
-                i -= 1;
-            }
-        }
-        if retain {
-            push(a, string_value(key.as_ptr().cast_mut()));
-        } else if count(a) == 0 {
-            unset(p, c"framingRetained".as_ptr().cast_mut());
-        }
     }
-    return true;
+    if !set_retained(plan, group, parent, retain) {
+        return false;
+    }
+    if !retain && automatic_frame(plan.view(), group) {
+        remove_auto_copies(plan, group as u32, parent)
+    }
+    true
 }
 
+/// # Safety
+/// The drawing is exclusively editable in the current assembly context.
 #[no_mangle]
 pub unsafe extern "C" fn retain_frame(
     p: *mut Json,
@@ -1612,72 +1542,41 @@ pub unsafe extern "C" fn retain_frame(
     parent: *mut Json,
     retain: bool,
 ) -> bool {
-    if parent.is_null() || group == FRAME_OTHER {
-        return false;
-    }
-    let key = owner_name(group, unsafe { PlanRef::from_raw(parent) });
-    let members: *mut Json = get(p, c"framingMembers".as_ptr().cast_mut());
-    let mut found: bool = false;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(members) {
-            if is(
-                at(members, i),
-                c"owner".as_ptr().cast_mut(),
-                key.as_ptr().cast_mut(),
-            ) {
-                found = true;
-                break 'cycle1;
-            }
-            i += 1;
-        }
-    }
-    if (retain as i32) != 0 && !found && !store_frame(p, group as u32, parent, true) {
-        return false;
-    }
-    if !set_retained(p, group, parent, retain) {
-        return false;
-    }
-    if !retain && (frame_auto(p, group) as i32) != 0 {
-        remove_auto_copies(p, group, parent);
-    }
-    return true;
+    unsafe { retain_assembly(&mut PlanEdit::from_raw(p), group, parent, retain) }
 }
 
+/// # Safety
+/// The timber and its optional role are readable. The caller supplies
+/// an editable drawing and retains ownership of existing source links.
 #[no_mangle]
 pub unsafe extern "C" fn retain_timber(p: *mut Json, m: *mut Timber) -> *mut Json {
-    if !(*m).source.is_null() {
-        return (*m).source;
+    let Some(m) = (unsafe { m.as_ref() }).copied() else {
+        return null_mut();
+    };
+    if !m.source.is_null() {
+        return m.source;
     }
-    if (*m).parent.is_null() || !retain_frame(p, (*m).group, (*m).parent, true) {
-        return null_mut::<Json>();
+    if m.parent.is_null() || m.role.is_null() {
+        return null_mut();
     }
-    let members: *mut Json = get(p, c"framingMembers".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(members) {
-            {
-                let o: *mut Json = at(members, i);
-                let mut t: Timber = Timber::default();
-                if !is(o, c"role".as_ptr().cast_mut(), (*m).role)
-                    || !read_timber(p, o, &raw mut t)
-                    || t.parent != (*m).parent
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let a: V3 = plus(t.a, times((*m).a, -1i32 as f64));
-                let b: V3 = plus(t.b, times((*m).b, -1i32 as f64));
-                if dot3(a, a) + dot3(b, b) < 1e-05f64 {
-                    return o;
-                }
-            }
-            i += 1;
+    let role = unsafe { CStr::from_ptr(m.role) }.to_owned();
+    let mut plan = unsafe { PlanEdit::from_raw(p) };
+    if !unsafe { retain_assembly(&mut plan, m.group, m.parent, true) } {
+        return null_mut();
+    }
+    let view = plan.view();
+    for item in view.field(c"framingMembers").children() {
+        if !item.is(c"role", &role) {
+            continue;
+        }
+        let Some(stored) = FrameMember::read(view, item) else {
+            continue;
+        };
+        if stored.parent.as_ptr() == m.parent && same_ends(&stored.geometry, &m) {
+            return item.as_ptr().cast_mut();
         }
     }
-    return null_mut::<Json>();
+    null_mut()
 }
 
 fn member_corners(m: &Timber) -> [V3; 8] {
@@ -1922,9 +1821,12 @@ pub unsafe extern "C" fn frame_visible(p: *mut Json, m: *mut Timber, plan_view: 
 }
 
 fn matching_geometry(a: &Timber, b: &Timber) -> bool {
+    a.group == b.group && same_ends(a, b)
+}
+fn same_ends(a: &Timber, b: &Timber) -> bool {
     let u = plus(a.a, times(b.a, -1.));
     let v = plus(a.b, times(b.b, -1.));
-    a.group == b.group && dot3(u, u) + dot3(v, v) < 1e-5
+    dot3(u, u) + dot3(v, v) < 1e-5
 }
 
 /// # Safety
@@ -2045,56 +1947,50 @@ pub unsafe extern "C" fn framing_model(s: *mut Scene) {
     unsafe { (*s).section_solid = before }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn frame_overlay(enable: bool) {
-    thread_local! { static PREVIOUS: std::cell::Cell<[i8;512]> = const { std::cell::Cell::new([0;512]) }; }
-    let mut previous = PREVIOUS.get();
-    let p: *mut Json = plan();
-    if (enable as i32)
-        == (is(
-            p,
-            c"activeLayerSet".as_ptr().cast_mut(),
-            c"framing-plan".as_ptr().cast_mut(),
-        ) as i32)
-    {
+fn toggle_overlay(mut plan: PlanEdit<'_>, enable: bool, previous: &mut [i8; 512]) {
+    if enable == plan.view().is(c"activeLayerSet", c"framing-plan") {
         return;
     }
     if enable {
-        ensure_framing_plan(p);
-        snprintf(
-            previous.as_mut_ptr(),
-            size_of::<[i8; 512]>(),
-            c"%s".as_ptr().cast_mut(),
-            text(p, c"activeLayerSet".as_ptr().cast_mut()),
-        );
-        PREVIOUS.set(previous);
-        setstr(
-            p,
-            c"activeLayerSet".as_ptr().cast_mut(),
-            c"framing-plan".as_ptr().cast_mut(),
-        );
-    } else {
-        let sets: *mut Json = get(p, c"layerSets".as_ptr().cast_mut());
-        let mut old: *mut Json = find_id(sets, previous.as_mut_ptr());
-        {
-            let mut i: i32 = 0;
-            while i < count(sets) {
-                if old.is_null()
-                    && !is(
-                        at(sets, i),
-                        c"id".as_ptr().cast_mut(),
-                        c"framing-plan".as_ptr().cast_mut(),
-                    )
-                {
-                    old = at(sets, i);
-                }
-                i += 1;
-            }
-        }
-        if !old.is_null() {
-            setstr(p, c"activeLayerSet".as_ptr().cast_mut(), id(old));
-        }
+        ensure_framing_plan(&mut plan);
+        copy_label(previous, plan.view().text(c"activeLayerSet"));
+        plan.set_text(c"activeLayerSet", c"framing-plan");
+        return;
     }
+    let sets = plan.view().field(c"layerSets");
+    let original = sets.find_id(fixed_cstr(previous));
+    let old = if original.is_null() {
+        sets.children().find(|set| !set.is(c"id", c"framing-plan"))
+    } else {
+        Some(original)
+    };
+    if let Some(set) = old {
+        let id = set.id().to_owned();
+        plan.set_text(c"activeLayerSet", &id)
+    }
+}
+
+/// # Safety
+/// Called by the editor when its drawing is exclusively editable.
+#[no_mangle]
+pub unsafe extern "C" fn frame_overlay(enable: bool) {
+    thread_local! {
+        static PREVIOUS:std::cell::Cell<Option<(u32,[i8;512])>>=const{std::cell::Cell::new(None)};
+    }
+    if !on_editor_thread() {
+        return;
+    }
+    let doc = app().doc.get();
+    let mut previous = PREVIOUS
+        .get()
+        .filter(|(instance, _)| *instance == doc.instance)
+        .map_or([0; 512], |(_, id)| id);
+    toggle_overlay(
+        unsafe { PlanEdit::from_raw(doc.plan) },
+        enable,
+        &mut previous,
+    );
+    PREVIOUS.set(Some((doc.instance, previous)));
 }
 
 unsafe fn show_framing_layer() {
@@ -2215,75 +2111,62 @@ pub unsafe extern "C" fn frame_click(pos: V) -> bool {
 /* Turning off auto rebuild captures the current model for every owner.
 Subsequent one-time builds may target just one floor or ceiling. */
 
+/// # Safety
+/// The editable drawing is available in the current assembly context.
+/// The two optional settings trees are readable and may belong to the plan.
 #[no_mangle]
 pub unsafe extern "C" fn configure_framing(
     p: *mut Json,
     changes: *mut Json,
     once: *mut Json,
 ) -> bool {
-    let mut was: u32 = 0u32;
-    let mut all: u32 = 0u32;
-    {
-        let mut group: i32 = 1;
-        while group <= FRAME_ROOF {
-            if frame_auto(p, group) {
-                was |= group as u32;
+    // SAFETY: take both snapshots before a merge can invalidate either.
+    let (changes, once) = unsafe {
+        (
+            PlanRef::from_raw(changes).duplicate(),
+            PlanRef::from_raw(once).duplicate(),
+        )
+    };
+    let mut drawing = unsafe { PlanEdit::from_raw(p) };
+    let before = FRAME_GROUPS.map(|g| automatic_frame(drawing.view(), g));
+    if let Some(changes) = changes {
+        drawing.field(c"settings").merge(changes)
+    }
+    let once = once.as_ref().map_or(PlanRef::empty(), json::Owned::view);
+    let mut all = 0;
+    for (group, was) in FRAME_GROUPS.into_iter().zip(before) {
+        if automatic_frame(drawing.view(), group) {
+            if !was {
+                remove_auto_copies(&mut drawing, group as u32, null_mut())
             }
-            group *= 2;
-        }
-    }
-    if !changes.is_null() {
-        merge_fields(settings(p), changes);
-    }
-    {
-        let mut group: i32 = 1;
-        'cycle2: while group <= FRAME_ROOF {
-            {
-                if frame_auto(p, group) {
-                    if (was & (group as u32)) == 0 {
-                        remove_auto_copies(p, group, null_mut::<Json>());
-                    }
-                    {
-                        group *= 2;
-                        continue 'cycle2;
-                    }
-                }
-                let name: *mut i8 = frame_group(group);
-                if (was & (group as u32)) != 0 {
-                    all |= group as u32;
-                    {
-                        group *= 2;
-                        continue 'cycle2;
-                    }
-                }
-                if !flag(once, name) {
-                    {
-                        group *= 2;
-                        continue 'cycle2;
-                    }
-                }
-                let where_: *mut i8 = if group == FRAME_FLOOR {
-                    text(once, c"floorLevel".as_ptr().cast_mut())
-                } else {
-                    (if group == FRAME_CEILING {
-                        text(once, c"ceilingLevel".as_ptr().cast_mut())
-                    } else {
-                        c"".as_ptr().cast_mut()
-                    })
+        } else if was {
+            all |= group as u32;
+        } else if once.flag(group_name(group)) {
+            let target = match group {
+                FRAME_FLOOR => once.text(c"floorLevel"),
+                FRAME_CEILING => once.text(c"ceilingLevel"),
+                _ => c"",
+            };
+            if target.is_empty() || target == c"all" {
+                all |= group as u32;
+            } else {
+                let owner = drawing.view().field(c"levels").find_id(target).as_ptr();
+                let request = Rebuild {
+                    mask: group as u32,
+                    owner,
+                    ..Rebuild::default()
                 };
-                if (*where_) == 0 || strcmp(where_, c"all".as_ptr().cast_mut()) == 0 {
-                    all |= group as u32;
-                } else {
-                    let l: *mut Json = find_id(get(p, c"levels".as_ptr().cast_mut()), where_);
-                    if l.is_null() || !store_frame(p, group as u32, l, false) {
-                        return false;
-                    }
+                if owner.is_null() || unsafe { store_targets(&mut drawing, request) }.is_none() {
+                    return false;
                 }
             }
-            group *= 2;
         }
     }
-    return (all == 0 || (store_frame(p, all, null_mut::<Json>(), false) as i32) != 0);
+    let request = Rebuild {
+        mask: all,
+        ..Rebuild::default()
+    };
+    all == 0 || unsafe { store_targets(&mut drawing, request) }.is_some()
 }
 
 #[repr(C)]
@@ -3874,224 +3757,212 @@ mod header_tests {
     }
 }
 
-unsafe fn manual_assembly(
-    p: *mut Json,
-    o: *mut Json,
-    mask: *mut i32,
-    parent: *mut *mut Json,
-) -> bool {
-    (*parent) = o;
-    (*mask) = 0;
-    let group: *mut i8 = entity_group(p, o);
-    if strcmp(group, c"walls".as_ptr().cast_mut()) == 0 {
-        (*mask) = FRAME_WALL;
-    } else if strcmp(group, c"roofPlanes".as_ptr().cast_mut()) == 0 {
-        (*mask) = FRAME_ROOF;
-    } else if strcmp(group, c"roomTags".as_ptr().cast_mut()) == 0 {
-        (*parent) = find_id(
-            get(p, c"levels".as_ptr().cast_mut()),
-            text(o, c"levelId".as_ptr().cast_mut()),
-        );
-        (*mask) = FRAME_FLOOR | FRAME_CEILING;
-    } else if o == app().preview_member.get()
-        || strcmp(group, c"framingMembers".as_ptr().cast_mut()) == 0
-    {
-        (*parent) = parent_object(p, text(o, c"owner".as_ptr().cast_mut()));
-        (*mask) = group_id(text(o, c"owner".as_ptr().cast_mut()));
-    }
-    return (*mask) != 0 && !(*parent).is_null();
+fn can_rebuild(plan: PlanRef<'_>, member: PlanRef<'_>) -> bool {
+    let key = member.text(c"owner");
+    let owner = frame_parent(plan, key);
+    !owner.is_null() && !retained_frame(plan, frame_category(key), owner)
 }
 
+/// # Safety
+/// The drawing and optional member are readable.
 #[no_mangle]
 pub unsafe extern "C" fn rebuildable_parent(p: *mut Json, member: *mut Json) -> bool {
-    let owner: *mut i8 = text(member, c"owner".as_ptr().cast_mut());
-    let parent: *mut Json = parent_object(p, owner);
-    return !parent.is_null() && !frame_retained(p, group_id(owner), parent);
+    unsafe { can_rebuild(PlanRef::from_raw(p), PlanRef::from_raw(member)) }
+}
+
+fn assembly_target(
+    plan: PlanRef<'_>,
+    rooms: PlanRef<'_>,
+    preview: PlanRef<'_>,
+    identity: *mut Json,
+    cmd: i32,
+) -> Option<FrameTarget> {
+    if identity.is_null() {
+        return None;
+    }
+    let member = if preview.as_ptr() == identity {
+        preview
+    } else {
+        plan.field(c"framingMembers").resolve_child(identity)
+    };
+    let (owner, mask) = if !member.is_null() {
+        if cmd == FRAME_PARENT && !can_rebuild(plan, member) {
+            return None;
+        }
+        let key = member.text(c"owner");
+        (frame_parent(plan, key), frame_category(key))
+    } else if cmd == FRAME_PARENT {
+        return None;
+    } else if let Some(i) = plan.field(c"walls").child_index(identity) {
+        (plan.field(c"walls").at(i), FRAME_WALL)
+    } else if let Some(i) = plan.field(c"roofPlanes").child_index(identity) {
+        (plan.field(c"roofPlanes").at(i), FRAME_ROOF)
+    } else {
+        let stored = plan.field(c"roomTags").resolve_child(identity);
+        let room = if stored.is_null() {
+            rooms.resolve_child(identity)
+        } else {
+            stored
+        };
+        if room.is_null() {
+            return None;
+        }
+        (
+            plan.field(c"levels").find_id(room.text(c"levelId")),
+            FRAME_FLOOR | FRAME_CEILING,
+        )
+    };
+    (!owner.is_null()).then_some(FrameTarget {
+        parent: owner.as_ptr(),
+        mask: mask as u32,
+        ..FrameTarget::default()
+    })
+}
+
+struct AssemblyEdit {
+    items: Vec<FrameTarget>,
+    build: u32,
+    release: u32,
+    retention: Vec<(i32, *const Json, bool)>,
+}
+
+impl AssemblyEdit {
+    fn prepare(plan: PlanRef<'_>, cmd: i32, mut items: Vec<FrameTarget>) -> Self {
+        combine_targets(&mut items);
+        if cmd == FRAME_KEEP {
+            for member in plan.field(c"framingMembers").children() {
+                let key = member.text(c"owner");
+                let parent = frame_parent(plan, key);
+                if let Some(i) = target_index(&items, parent.as_ptr()) {
+                    items[i].have |= frame_category(key) as u32;
+                }
+            }
+        }
+        let (mut build, mut release) = (0, 0);
+        let mut retention = Vec::new();
+        for target in &mut items {
+            for group in FRAME_GROUPS {
+                let bit = group as u32;
+                if target.mask & bit == 0 {
+                    continue;
+                }
+                let Some(collection) = frame_collection(group) else {
+                    continue;
+                };
+                let owner = plan
+                    .field(collection)
+                    .resolve_child(target.parent.cast_mut());
+                if owner.is_null() {
+                    continue;
+                }
+                let retained = retained_frame(plan, group, owner);
+                if cmd == FRAME_KEEP {
+                    if !retained && target.have & bit == 0 {
+                        target.build |= bit
+                    }
+                    if retained && automatic_frame(plan, group) {
+                        release |= bit
+                    }
+                    retention.push((group, target.parent, !retained));
+                } else if !retained && (cmd == FRAME_PARENT || !automatic_frame(plan, group)) {
+                    target.build |= bit;
+                }
+            }
+            build |= target.build;
+        }
+        Self {
+            items,
+            build,
+            release,
+            retention,
+        }
+    }
+
+    /// # Safety
+    /// The drawing and catalog are live on the editor thread. Nothing
+    /// invokes a window callback between preparation and the final write.
+    unsafe fn apply(self, mut plan: PlanEdit<'_>) -> Option<i32> {
+        for (group, owner, retain) in self.retention {
+            if !set_retained(&mut plan, group, owner, retain) {
+                return None;
+            }
+        }
+        if self.release != 0 {
+            remove_auto_copies(&mut plan, self.release, null_mut())
+        }
+        if self.build == 0 {
+            return Some(0);
+        }
+        let request = Rebuild {
+            mask: self.build,
+            selected: Some(&self.items),
+            ..Rebuild::default()
+        };
+        unsafe { store_targets(&mut plan, request) }
+    }
 }
 
 unsafe fn selected_frame(cmd: i32) {
-    let p: *mut Json = plan();
-    let n: i32 = selection_count();
-    let mut selection: FrameSelection = FrameSelection {
-        items: ((if n != 0 {
-            resize(
-                null_mut::<c_void>(),
-                ((n as usize) * size_of::<FrameTarget>()),
-            )
-        } else {
-            null_mut::<c_void>()
-        }) as *mut FrameTarget),
-        ..Default::default()
+    let Some(mark) = DrawingMark::capture() else {
+        return;
     };
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < n {
-            {
-                let o: *mut Json = selected_at(i);
-                let mut parent: *mut Json = null_mut::<Json>();
-                let mut mask: i32 = 0;
-                if cmd == FRAME_PARENT && !rebuildable_parent(p, o) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if !manual_assembly(p, o, &raw mut mask, &raw mut parent) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                (*selection.items.offset({
-                    let old = selection.n;
-                    selection.n += 1;
-                    old
-                } as isize)) = FrameTarget {
-                    parent: parent,
-                    mask: mask as u32,
-                    ..Default::default()
-                };
-            }
-            i += 1;
-        }
-    }
-    if selection.n == 0 {
-        free(selection.items as *mut c_void);
-        notice(if cmd == FRAME_PARENT {
+    let p = plan();
+    let edit = {
+        // SAFETY: these are the live drawing and editor-owned transient
+        // rows. Resolve each selected identity before reading its fields.
+        let (drawing, rooms, preview) = unsafe {
+            (
+                PlanRef::from_raw(p),
+                PlanRef::from_raw(app().room_refs.get()).field(c"roomTags"),
+                PlanRef::from_raw(app().preview_member.get()),
+            )
+        };
+        let targets = (0..selection_count())
+            .filter_map(|i| assembly_target(drawing, rooms, preview, selected_at(i), cmd))
+            .collect();
+        AssemblyEdit::prepare(drawing, cmd, targets)
+    };
+    if edit.items.is_empty() {
+        let message = if cmd == FRAME_PARENT {
             wide_ptr!("Select stored framing whose parent is not retained.")
         } else {
             wide_ptr!("Select a wall, room, roof plane or stored framing member first.")
-        });
+        };
+        unsafe { notice(message) }
         return;
     }
-    // SAFETY: the selection owns `n` targets, all written above.
-    unsafe { core::slice::from_raw_parts_mut(selection.items, selection.n as usize) }
-        .sort_unstable_by_key(target_key);
-    let mut unique: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < selection.n {
-            {
-                let t: FrameTarget = *selection.items.offset(i as isize);
-                if unique != 0
-                    && (*selection.items.offset((unique - 1) as isize)).parent == t.parent
-                {
-                    (*selection.items.offset((unique - 1) as isize)).mask |= t.mask;
-                } else {
-                    (*selection.items.offset({
-                        let old = unique;
-                        unique += 1;
-                        old
-                    } as isize)) = t;
-                }
+    if edit.build == 0 && cmd != FRAME_KEEP {
+        let status = app().status.get();
+        if !status.is_null() {
+            unsafe {
+                SetWindowTextW(
+                    status,
+                    wide_ptr!("Selected framing is automatic or retained. No rebuild is needed."),
+                );
             }
-            i += 1;
-        }
-    }
-    selection.n = unique;
-    if cmd == FRAME_KEEP {
-        let members: *mut Json = get(p, c"framingMembers".as_ptr().cast_mut());
-        {
-            let mut i: i32 = 0;
-            while i < count(members) {
-                {
-                    let key: *mut i8 = text(at(members, i), c"owner".as_ptr().cast_mut());
-                    let t: *mut FrameTarget =
-                        find_target(&raw mut selection, parent_object(p, key));
-                    if !t.is_null() {
-                        (*t).have |= group_id(key) as u32;
-                    }
-                }
-                i += 1;
-            }
-        }
-    }
-    let mut build: u32 = 0u32;
-    let mut released: u32 = 0u32;
-    let mut ok: bool = true;
-    {
-        let mut i: i32 = 0;
-        while (i < selection.n && (ok as i32) != 0) {
-            {
-                let t: *mut FrameTarget = selection.items.offset(i as isize);
-                {
-                    let mut group: i32 = 1;
-                    'cycle5: while (group <= FRAME_ROOF && (ok as i32) != 0) {
-                        {
-                            if ((*t).mask & (group as u32)) == 0 {
-                                {
-                                    group *= 2;
-                                    continue 'cycle5;
-                                }
-                            }
-                            let retained: bool = frame_retained(p, group, (*t).parent);
-                            if cmd == FRAME_KEEP {
-                                if !retained && ((*t).have & (group as u32)) == 0 {
-                                    (*t).build |= group as u32;
-                                }
-                                if (retained as i32) != 0 && (frame_auto(p, group) as i32) != 0 {
-                                    released |= group as u32;
-                                }
-                                ok = set_retained(p, group, (*t).parent, !retained);
-                            } else if !retained && (cmd == FRAME_PARENT || !frame_auto(p, group)) {
-                                (*t).build |= group as u32;
-                            }
-                        }
-                        group *= 2;
-                    }
-                }
-                build |= (*t).build;
-            }
-            i += 1;
-        }
-    }
-    if build == 0 && cmd != FRAME_KEEP {
-        free(selection.items as *mut c_void);
-        if !app().status.get().is_null() {
-            SetWindowTextW(
-                app().status.get(),
-                wide_ptr!("Selected framing is automatic or retained. No rebuild is needed."),
-            );
         }
         return;
     }
-    select_one(null_mut::<Json>());
-    {
-        let mut group: i32 = 1;
-        while (group <= FRAME_ROOF && (ok as i32) != 0) {
-            if (released & (group as u32)) != 0 {
-                remove_auto_copies(p, group, null_mut::<Json>());
+    // SAFETY: selection clearing only updates local editor fields. It
+    // happens before replacing any selected row. End the plan edit before
+    // changed can run a modal prompt, undo the change or load another plan.
+    let result = unsafe {
+        select_one(null_mut());
+        edit.apply(PlanEdit::from_raw(p))
+    };
+    unsafe { changed(result.is_some()) }
+    if let Some(built) = result.filter(|_| cmd != FRAME_KEEP && mark.same_drawing()) {
+        let status = app().status.get();
+        if !status.is_null() {
+            let suffix = if built == 1 { "" } else { "s" };
+            let label: Vec<_> = format!("Rebuilt {built} framing member{suffix}.")
+                .encode_utf16()
+                .chain([0])
+                .collect();
+            unsafe {
+                SetWindowTextW(status, label.as_ptr().cast_mut());
             }
-            group *= 2;
         }
-    }
-    let mut built: i32 = 0;
-    if (ok as i32) != 0 && build != 0 {
-        ok = store_targets(
-            p,
-            build,
-            null_mut::<Json>(),
-            false,
-            &raw mut selection,
-            &raw mut built,
-        );
-    }
-    free(selection.items as *mut c_void);
-    changed(ok);
-    if (ok as i32) != 0 && !app().status.get().is_null() && cmd != FRAME_KEEP {
-        let mut label: [u16; 128] = [0; 128];
-        swprintf(
-            &raw mut label as *mut u16,
-            (((size_of::<[u16; 128]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("Rebuilt %d framing member%ls."),
-            built,
-            if built == 1 {
-                wide_ptr!("")
-            } else {
-                wide_ptr!("s")
-            },
-        );
-        SetWindowTextW(app().status.get(), &raw mut label as *mut u16);
     }
 }
 
@@ -4099,52 +3970,55 @@ unsafe fn selected_frame(cmd: i32) {
 // overview. Restore the recorded overrides without hiding layers the user
 // has turned back on since. New views isolate framing inside their own tab.
 
-unsafe fn restore_overview(p: *mut Json, show: bool) -> bool {
-    let stash: *mut Json = get(p, c"framingOverview".as_ptr().cast_mut());
-    let old: *mut Json = get(stash, c"layers".as_ptr().cast_mut());
-    let layers: *mut Json = visibility(p, true);
-    if old.is_null() || (*old).kind != OBJECT || layers.is_null() || (*layers).kind != OBJECT {
+fn restore_overview(mut plan: PlanEdit<'_>, show: bool) -> bool {
+    let stash = plan.view().field(c"framingOverview");
+    if stash.field(c"layers").kind() != OBJECT || plan.view().field(c"layers3d").kind() != OBJECT {
         return false;
     }
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(old) {
-            {
-                let prior: *mut Json = at(old, i);
-                let live: *mut Json = get(layers, (*prior).key);
-                if live.is_null() || (*live).kind != J_BOOL || (*live).number != 0.0 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if (*prior).kind == NIL {
-                    unset(layers, (*prior).key);
-                } else if (*prior).kind == J_BOOL {
-                    setbool(layers, (*prior).key, (*prior).number != 0.0f64);
-                }
-            }
-            i += 1;
+    let old = stash
+        .field(c"layers")
+        .children()
+        .filter_map(|item| {
+            let name = item.key()?.to_owned();
+            let value = match item.kind() {
+                NIL => None,
+                J_BOOL => Some(item.scalar_number() != 0.),
+                _ => return None,
+            };
+            Some((name, value))
+        })
+        .collect::<Vec<_>>();
+    let before = stash.field(c"framing");
+    let framing = if !show {
+        Some(false)
+    } else if before.kind() == J_BOOL {
+        Some(before.scalar_number() != 0.)
+    } else {
+        None
+    };
+    let mut layers = plan.field(c"layers3d");
+    for (name, value) in old {
+        let live = layers.view().field(&name);
+        if live.kind() != J_BOOL || live.scalar_number() != 0. {
+            continue;
+        }
+        if let Some(value) = value {
+            layers.set_flag(&name, value)
+        } else {
+            layers.unset(&name)
         }
     }
-    let before: *mut Json = get(stash, c"framing".as_ptr().cast_mut());
-    if !show {
-        setbool(layers, c"framing".as_ptr().cast_mut(), false);
-    } else if !before.is_null() && (*before).kind == J_BOOL {
-        setbool(
-            layers,
-            c"framing".as_ptr().cast_mut(),
-            (*before).number != 0.0f64,
-        );
+    if let Some(value) = framing {
+        layers.set_flag(c"framing", value)
     } else {
-        unset(layers, c"framing".as_ptr().cast_mut());
+        layers.unset(c"framing")
     }
-    unset(p, c"framingOverview".as_ptr().cast_mut());
-    return true;
+    plan.unset(c"framingOverview");
+    true
 }
 
 unsafe fn framing_overview(ortho: bool) {
-    if restore_overview(plan(), true) {
+    if restore_overview(PlanEdit::from_raw(plan()), true) {
         changed(true);
         if app().view.get() == PLAN_VIEW || app().view.get() == FRAME_VIEW {
             show_view(ORBIT_VIEW);
@@ -4230,7 +4104,7 @@ pub unsafe extern "C" fn frame_command(cmd: i32) -> bool {
             SHOW_FRAME => {
                 let on: bool = app().view.get() != FRAME_VIEW
                     && !visible(p, c"framing".as_ptr().cast_mut(), true);
-                if (on as i32) != 0 || !restore_overview(p, false) {
+                if (on as i32) != 0 || !restore_overview(PlanEdit::from_raw(p), false) {
                     setbool(
                         ensure(p, c"layers3d".as_ptr().cast_mut(), OBJECT),
                         c"framing".as_ptr().cast_mut(),
@@ -5666,7 +5540,7 @@ pub unsafe extern "C" fn frame_specification(mut o: *mut Json) -> bool {
             } else if !live
                 && !m.parent.is_null()
                 && (keep as i32) != (retain as i32)
-                && !set_retained(plan(), m.group, m.parent, retain)
+                && !set_retained(&mut PlanEdit::from_raw(plan()), m.group, m.parent, retain)
             {
                 changed(false);
             } else {
@@ -5713,33 +5587,29 @@ mod tests {
 
     #[test]
     fn find_target_searches_sorted_parents() {
-        let mut nodes = [Json::default(), Json::default(), Json::default()];
-        let base = nodes.as_mut_ptr();
-        let mut items: Vec<FrameTarget> = (0..3)
+        let nodes = [Json::default(), Json::default(), Json::default()];
+        let mut items: Vec<_> = nodes
+            .iter()
+            .enumerate()
             .rev()
-            .map(|i| FrameTarget {
-                // SAFETY: indexes stay inside `nodes`.
-                parent: unsafe { base.add(i) },
-                mask: i as u32,
-                ..Default::default()
+            .map(|(i, node)| FrameTarget {
+                parent: node,
+                mask: 1 << i,
+                ..FrameTarget::default()
             })
             .collect();
-        items.sort_unstable_by_key(target_key);
-        let mut selection = FrameSelection {
-            items: items.as_mut_ptr(),
-            n: 3,
-        };
-        // SAFETY: `selection` borrows `items`, which outlives these calls.
-        unsafe {
-            let hit = find_target(&raw mut selection, base.add(1));
-            assert!(!hit.is_null());
-            assert_eq!((*hit).mask, 1);
-            assert!(find_target(&raw mut selection, null_mut()).is_null());
-            let mut other = Json::default();
-            assert!(find_target(&raw mut selection, &raw mut other).is_null());
-            selection.n = 0;
-            assert!(find_target(&raw mut selection, base).is_null());
-        }
+        items.push(FrameTarget {
+            parent: &nodes[1],
+            mask: 8,
+            ..FrameTarget::default()
+        });
+        combine_targets(&mut items);
+        assert_eq!(items.len(), 3);
+        let i = target_index(&items, &nodes[1]).unwrap();
+        assert_eq!(items[i].mask, 10);
+        assert_eq!(target_index(&items, null_mut()), None);
+        assert_eq!(target_index(&items, &Json::default()), None);
+        assert_eq!(target_index(&[], &nodes[0]), None);
     }
 }
 
@@ -5844,4 +5714,76 @@ fn framing_layers_and_member_roles_control_visibility() {
     assert!(!shown_on_plan(line, FRAME_ROOF, c"rafter", c"bottom"));
     assert!(shown_on_plan(line, FRAME_WALL, c"king", c""));
     assert!(!shown_on_plan(line, FRAME_WALL, c"top-plate", c""));
+}
+
+#[test]
+fn framing_selection_resolves_live_rooms_and_rejects_unknown_addresses() {
+    let plan=json::Owned::from_bytes(br#"{"levels":[{"id":"L:1"}],"framingMembers":[{"owner":"floor:L:1"}],"settings":{"framingAuto":{"ceiling":false}}}"#).unwrap();
+    let rooms = json::Owned::from_bytes(br#"[{"levelId":"L:1"}]"#).unwrap();
+    let plan = plan.view();
+    let rooms = rooms.view();
+    let target = |identity, cmd| assembly_target(plan, rooms, PlanRef::empty(), identity, cmd);
+    assert!(target(std::ptr::dangling_mut(), FRAME_SELECTED).is_none());
+    let room = rooms.at(0).as_ptr().cast_mut();
+    let member = plan.field(c"framingMembers").at(0).as_ptr().cast_mut();
+    assert!(target(room, FRAME_PARENT).is_none());
+    let items = vec![
+        target(room, FRAME_SELECTED).unwrap(),
+        target(member, FRAME_SELECTED).unwrap(),
+    ];
+    let edited = AssemblyEdit::prepare(plan, FRAME_SELECTED, items.clone());
+    assert_eq!(edited.items.len(), 1);
+    assert_eq!(edited.build, FRAME_CEILING as u32);
+    let keep = AssemblyEdit::prepare(plan, FRAME_KEEP, items);
+    assert_eq!(keep.items[0].have, FRAME_FLOOR as u32);
+    assert_eq!(keep.build, FRAME_CEILING as u32);
+    assert_eq!(keep.retention.len(), 2);
+}
+
+#[test]
+fn framing_cleanup_keeps_manual_members_and_unrelated_bindings() {
+    let mut plan=json::Owned::from_bytes(br#"{
+      "levels":[{"id":"L:1"}],"settings":{"studSpacing":0,"bottomPlates":1.7},
+      "framingLines":[{"id":"l","levelId":"L:1","a":{},"b":{}},{"id":"del","levelId":"lost","a":{},"b":{}}],
+      "framingMembers":[
+        {"id":"m","levelId":"L:1","role":"stud","g":[0,0,0,1,0,0,1,1]},
+        {"id":"o","levelId":"L:1","role":"stud","owner":"wall:missing","g":[0,0,0,1,0,0,1,1]}],
+      "framingRetained":["ceiling:L:1","wall:gone"],
+      "materials":{"m:wood":"a","o:wood":"b","del:wood":"b"},
+      "objectLayers":{"framingMembers:m":"a","framingMembers:o":"b","framingLines:del":"b"}
+    }"#).unwrap();
+    normalize_assemblies(plan.edit(), true);
+    let view = plan.view();
+    assert_eq!(view.field(c"framingLines").count(), 1);
+    assert_eq!(view.field(c"framingMembers").at(0).id(), c"m");
+    assert_eq!(view.field(c"framingMembers").count(), 1);
+    assert_eq!(view.field(c"framingRetained").count(), 1);
+    assert_eq!(
+        view.field(c"framingRetained").at(0).as_text(),
+        c"ceiling:L:1"
+    );
+    assert_eq!(view.field(c"materials").count(), 1);
+    assert_eq!(view.field(c"objectLayers").count(), 1);
+    assert_eq!(view.settings().num(c"bottomPlates"), 2.);
+    assert_eq!(view.settings().num(c"studSpacing"), 8.);
+    let stamp = view.stamp(41);
+    assert!(!set_retained(
+        &mut plan.edit(),
+        FRAME_WALL,
+        std::ptr::dangling(),
+        true
+    ));
+    assert_eq!(plan.view().stamp(41), stamp);
+}
+
+#[test]
+fn past_framing_overview_does_not_hide_reenabled_layers() {
+    let mut plan=json::Owned::from_bytes(br#"{"framingOverview":{"layers":{"walls":true,"roof":false,"old":null},"framing":false},"layers3d":{"walls":false,"roof":true,"old":false,"framing":true}}"#).unwrap();
+    assert!(restore_overview(plan.edit(), true));
+    let layers = plan.view().field(c"layers3d");
+    assert!(layers.flag(c"walls"));
+    assert!(layers.flag(c"roof"));
+    assert!(layers.field(c"old").is_null());
+    assert!(!layers.flag(c"framing"));
+    assert!(!restore_overview(plan.edit(), false));
 }
