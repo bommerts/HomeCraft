@@ -2478,12 +2478,27 @@ pub unsafe extern "C" fn rebuild_roofs(p: *mut Json, style: *mut i8, fallback: *
     return true;
 }
 
+/// Returns true if the drawing's automatic rebuild setting also needs
+/// to be turned off. Manual planes keep their existing flags.
+pub(crate) fn mark_edited_plane(mut plane: PlanEdit<'_>) -> bool {
+    if !plane.view().flag(c"auto") {
+        return false;
+    }
+    plane.set_flag(c"auto", false);
+    plane.set_flag(c"edited", true);
+    true
+}
+
+/// # Safety
+/// Both nodes are writable. The plane may belong to the drawing or be
+/// a detached plane. No other accesses overlap these sequential edits.
 #[no_mangle]
 pub unsafe extern "C" fn mark_plane(p: *mut Json, r: *mut Json) {
-    if flag(r, c"auto".as_ptr().cast_mut()) {
-        setbool(r, c"auto".as_ptr().cast_mut(), false);
-        setbool(r, c"edited".as_ptr().cast_mut(), true);
-        setbool(settings(p), c"autoRoof".as_ptr().cast_mut(), false);
+    // SAFETY: release the child edit before borrowing its possible parent.
+    if mark_edited_plane(unsafe { PlanEdit::from_raw(r) }) {
+        unsafe { PlanEdit::from_raw(p) }
+            .field(c"settings")
+            .set_flag(c"autoRoof", false);
     }
 }
 

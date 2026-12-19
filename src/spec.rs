@@ -1293,137 +1293,145 @@ pub unsafe extern "C" fn selection_fields() -> *mut Json {
     unsafe { selected_fields() }.into_raw()
 }
 
+/// A preview can differ from the inspector's editable property table.
+/// Compound edits have their own validation and must never be written
+/// back to the live selection just to produce a picture.
+pub(crate) struct PropertyPreview {
+    edits: Vec<FieldChange>,
+    geometry: Option<json::Owned>,
+    fixture: Option<FixtureChange>,
+    moldings: [Option<json::Owned>; 2],
+    gates: Option<json::Owned>,
+    front: Option<json::Owned>,
+}
+
+impl PropertyPreview {
+    pub(crate) fn read(fields: PlanRef<'_>, changes: PlanRef<'_>) -> Self {
+        let geometry = changes.field(c"_roofGeometry").duplicate();
+        let edits = changes
+            .children()
+            .filter_map(|value| {
+                // Solved roof geometry already includes the dimensional edits.
+                if geometry.is_some()
+                    && value.kind() == NUMBER
+                    && value.key() != Some(c"rafterDepth")
+                {
+                    return None;
+                }
+                FieldChange::read(fields, value)
+            })
+            .collect();
+        let array = |key: &CStr| {
+            let value = changes.field(key);
+            if value.kind() == ARRAY {
+                value.duplicate()
+            } else {
+                None
+            }
+        };
+        Self {
+            edits,
+            geometry,
+            fixture: changes
+                .has(c"_fixtureSources")
+                .then(|| FixtureChange::read(changes)),
+            moldings: [array(c"items"), array(c"skip")],
+            gates: array(c"gates"),
+            front: array(c"props.face"),
+        }
+    }
+
+    fn apply_details(self, mut model: PlanEdit<'_>, item: PropertyItem<'_>, library: PlanRef<'_>) {
+        let group = item.group;
+        let Some(index) = model.view().field(group).id_index(item.row.id()) else {
+            return;
+        };
+        let mut list = model.field(group);
+        let mut row = list.at(index);
+        match group.to_bytes() {
+            b"roofPlanes" => {
+                if let Some(geometry) = self.geometry {
+                    row.merge(geometry);
+                    if mark_edited_plane(row) {
+                        model.field(c"settings").set_flag(c"autoRoof", false);
+                    }
+                }
+            }
+            b"objects" => {
+                if let Some(light) = self.fixture {
+                    if provides_light(library, item.row) {
+                        light.apply_sources(row.reborrow());
+                    }
+                }
+                if let Some(front) = self.front {
+                    if !cabinet_spec(library, item.row).is_null() {
+                        if front.view().count() == 0 {
+                            row.field(c"props").unset(c"face");
+                        } else {
+                            row.ensure_object(c"props").replace(c"face", front);
+                        }
+                    }
+                }
+            }
+            b"moldingPolylines" => {
+                for (key, value) in [c"items", c"skip"].into_iter().zip(self.moldings) {
+                    if let Some(value) = value {
+                        row.replace(key, value);
+                    }
+                }
+            }
+            b"fences" => {
+                if let Some(gates) = self.gates {
+                    row.replace(c"gates", gates);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// # Safety
+    /// Use the active editor with a live plan and catalog. The inspector
+    /// must have released all borrows of its draft before starting a visit.
+    pub(crate) unsafe fn model(mut self) -> Option<json::Owned> {
+        if !editor_available() || visiting_specs() {
+            return None;
+        }
+        let mut result = if self.edits.is_empty() {
+            // SAFETY: no callbacks are made while copying the live drawing.
+            unsafe { PlanRef::from_raw(plan()) }.duplicate()?
+        } else {
+            let mode = VisitMode::Apply(std::mem::take(&mut self.edits));
+            unsafe { visit_selection(mode) }?.model
+        };
+        if selection_count() == 1 {
+            let editor = app();
+            // SAFETY: the original editor has been restored. Only the
+            // independent result is edited during this final lookup.
+            let (drawing, library) = unsafe {
+                (
+                    PlanRef::from_raw(plan()),
+                    PlanRef::from_raw(scene_library().data),
+                )
+            };
+            let items = unsafe { selected_items(drawing, &editor) }?;
+            self.apply_details(result.edit(), *items.first()?, library);
+        }
+        Some(result)
+    }
+}
+
+/// # Safety
+/// The editor is initialized. Lend readable fields and changes for the
+/// initial snapshot. Ownership of the returned model passes to the caller.
 #[no_mangle]
 pub unsafe extern "C" fn spec_model(fields: *mut Json, changes: *mut Json) -> *mut Json {
-    let edits: *mut Json = node(OBJECT);
-    let geometry: *mut Json = get(changes, c"_roofGeometry".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(changes) {
-            {
-                let item: *mut Json = at(changes, i);
-                if !geometry.is_null()
-                    && (*item).kind == NUMBER
-                    && !(strcmp((*item).key, c"rafterDepth".as_ptr().cast_mut()) == 0)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if legal(
-                    PlanRef::from_raw(get(fields, (*item).key)),
-                    PlanRef::from_raw(item),
-                ) {
-                    put(edits, (*item).key, copy(item));
-                }
-            }
-            i += 1;
-        }
+    if !editor_available() {
+        return null_mut();
     }
-    let result: *mut Json = if count(edits) != 0 {
-        property_changes(PlanRef::from_raw(fields), PlanRef::from_raw(edits))
-            .and_then(|edits| visit_selection(VisitMode::Apply(edits)))
-            .map_or(null_mut(), |trial| trial.model.into_raw())
-    } else {
-        copy(plan())
-    };
-    if !result.is_null() && !geometry.is_null() && selection_count() == 1 {
-        let plane: *mut Json = find_id(
-            get(result, c"roofPlanes".as_ptr().cast_mut()),
-            id(app().sel.get()),
-        );
-        if !plane.is_null() {
-            merge_fields(plane, geometry);
-            mark_plane(result, plane);
-        }
-    }
-    if !result.is_null()
-        && !get(changes, c"_fixtureSources".as_ptr().cast_mut()).is_null()
-        && selection_count() == 1
-        && (has_lights(app().sel.get()) as i32) != 0
-    {
-        let item: *mut Json = find_id(
-            get(result, c"objects".as_ptr().cast_mut()),
-            id(app().sel.get()),
-        );
-        if !item.is_null() {
-            FixtureChange::read(PlanRef::from_raw(changes)).apply_sources(PlanEdit::from_raw(item));
-        }
-    }
-    if !result.is_null()
-        && selection_count() == 1
-        && (!get(changes, c"items".as_ptr().cast_mut()).is_null()
-            || !get(changes, c"skip".as_ptr().cast_mut()).is_null())
-        && strcmp(
-            entity_group(plan(), app().sel.get()),
-            c"moldingPolylines".as_ptr().cast_mut(),
-        ) == 0
-    {
-        let path: *mut Json = find_id(
-            get(result, c"moldingPolylines".as_ptr().cast_mut()),
-            id(app().sel.get()),
-        );
-        let mut keys: [*mut i8; 2] = [c"items".as_ptr().cast_mut(), c"skip".as_ptr().cast_mut()];
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[*mut i8; 2]>() / size_of::<*mut i8>()) as i32)) {
-                {
-                    let v0: *mut Json = get(changes, keys[i as usize]);
-                    if !path.is_null() && !v0.is_null() && (*v0).kind == ARRAY {
-                        put(path, keys[i as usize], copy(v0));
-                    }
-                }
-                i += 1;
-            }
-        }
-    }
-    let gates: *mut Json = get(changes, c"gates".as_ptr().cast_mut());
-    if !result.is_null()
-        && !gates.is_null()
-        && (*gates).kind == ARRAY
-        && selection_count() == 1
-        && strcmp(
-            entity_group(plan(), app().sel.get()),
-            c"fences".as_ptr().cast_mut(),
-        ) == 0
-    {
-        let fence: *mut Json = find_id(
-            get(result, c"fences".as_ptr().cast_mut()),
-            id(app().sel.get()),
-        );
-        if !fence.is_null() {
-            put(fence, c"gates".as_ptr().cast_mut(), copy(gates));
-        }
-    }
-    let face: *mut Json = get(changes, c"props.face".as_ptr().cast_mut());
-    if !result.is_null()
-        && !face.is_null()
-        && (*face).kind == ARRAY
-        && selection_count() == 1
-        && !cabinet_type(app().sel.get()).is_null()
-    {
-        let item: *mut Json = find_id(
-            get(result, c"objects".as_ptr().cast_mut()),
-            id(app().sel.get()),
-        );
-        if !item.is_null() {
-            if count(face) != 0 {
-                put(
-                    ensure(item, c"props".as_ptr().cast_mut(), OBJECT),
-                    c"face".as_ptr().cast_mut(),
-                    copy(face),
-                );
-            } else {
-                unset(
-                    get(item, c"props".as_ptr().cast_mut()),
-                    c"face".as_ptr().cast_mut(),
-                );
-            }
-        }
-    }
-    drop(edits);
-    return result;
+    // SAFETY: copy the native trees before any inspector or drawing switch.
+    let preview =
+        unsafe { PropertyPreview::read(PlanRef::from_raw(fields), PlanRef::from_raw(changes)) };
+    unsafe { preview.model() }.map_or(null_mut(), json::Owned::into_raw)
 }
 
 unsafe fn apply_edits(fields: *mut Json, changes: *mut Json) -> bool {
@@ -1905,4 +1913,71 @@ fn trial_targets_follow_moved_rows_without_using_a_removed_slot() {
     assert_eq!(wall.lookup(model.view()).id(), c"b");
     model.edit().field(c"walls").at(0).set_text(c"id", c"new");
     assert!(wall.lookup(model.view()).is_null());
+}
+
+#[test]
+fn preview_extras_only_change_the_selected_collection_and_keep_other_fields() {
+    let source = json::Owned::from_bytes(br#"{"settings":{"autoRoof":true},"roofPlanes":[{"id":"same","auto":true,"eave":4}],"fences":[{"id":"same","gates":[]}],"moldingPolylines":[{"id":"same","items":[]}],"objects":[{"id":"same","catalogId":"base","props":{"face":[1]}}]}"#).unwrap();
+    let catalog = json::Owned::from_bytes(br#"{"cabinets":{"types":{"base":{}}}}"#).unwrap();
+    let changes = json::Owned::from_bytes(
+        br#"{"_roofGeometry":{"pitch":6},"gates":[1,2],"props.face":[],"items":[3],"skip":[1]}"#,
+    )
+    .unwrap();
+    for group in [c"roofPlanes", c"fences", c"moldingPolylines", c"objects"] {
+        let item = source.view().field(group).at(0);
+        let selected = PropertyItem::resolve(
+            source.view(),
+            PlanRef::empty(),
+            PlanRef::empty(),
+            item.as_ptr().cast_mut(),
+        )
+        .unwrap();
+        let mut trial = source.view().duplicate().unwrap();
+        let request = PropertyPreview::read(PlanRef::empty(), changes.view());
+        request.apply_details(trial.edit(), selected, catalog.view());
+        for name in [c"roofPlanes", c"fences", c"moldingPolylines", c"objects"] {
+            assert_eq!(
+                source
+                    .view()
+                    .field(name)
+                    .same_value(trial.view().field(name)),
+                name != group
+            );
+        }
+        let row = trial.view().field(group).at(0);
+        assert_eq!(
+            trial.view().settings().flag(c"autoRoof"),
+            group != c"roofPlanes"
+        );
+        match group.to_bytes() {
+            b"roofPlanes" => {
+                assert!(row.flag(c"edited") && !row.flag(c"auto"));
+                assert_eq!(row.num(c"eave"), 4.);
+                assert_eq!(row.num(c"pitch"), 6.);
+            }
+            b"objects" => assert!(!row.field(c"props").has(c"face")),
+            b"moldingPolylines" => assert!(row.has(c"skip") && row.field(c"items").count() == 1),
+            b"fences" => assert_eq!(row.field(c"gates").count(), 2),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn solved_roof_dimensions_keep_the_separate_rafter_depth_edit() {
+    let mut fields = json::Owned::from_bytes(br#"{"pitch":{},"rafterDepth":{}}"#).unwrap();
+    for name in [c"pitch", c"rafterDepth"] {
+        fields
+            .edit()
+            .field(name)
+            .set_number(c"type", f64::from(DISTANCE));
+    }
+    let changes =
+        json::Owned::from_bytes(br#"{"pitch":8,"rafterDepth":5,"_roofGeometry":{"pitch":10}}"#)
+            .unwrap();
+    let preview = PropertyPreview::read(fields.view(), changes.view());
+    std::mem::drop((fields, changes));
+    assert_eq!(preview.edits.len(), 1);
+    assert_eq!(preview.edits[0].key.as_c_str(), c"rafterDepth");
+    assert_eq!(preview.geometry.unwrap().view().num(c"pitch"), 10.);
 }

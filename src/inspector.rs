@@ -2614,9 +2614,20 @@ unsafe fn update_preview(h: *mut c_void, s: &InspectorState) {
         InvalidateRect(s.pane.get(), null_mut::<tagRECT>(), 0);
         return;
     }
-    // SAFETY: spec_model releases a fresh trial root to the caller.
-    let Some(draft) = (unsafe { json::Owned::take_root(spec_model(s.schema(), s.changes())) })
-    else {
+    let request = {
+        let Ok(changes) = s.changes.try_borrow() else {
+            return;
+        };
+        PropertyPreview::read(
+            s.schema
+                .as_ref()
+                .map_or_else(PlanRef::empty, |fields| fields.view()),
+            changes.view(),
+        )
+    };
+    // SAFETY: the inspector owns the request. Its field table and draft
+    // are no longer borrowed when the editor runs the trial.
+    let Some(draft) = (unsafe { request.model() }) else {
         return;
     };
     if s.closed.get() {
@@ -4016,8 +4027,8 @@ pub unsafe extern "C" fn inspect_settings(options: *mut Inspector) -> bool {
     let schema =
         if !ui.material && ui.diagram.is_none() && preview && unsafe { selection_count() } != 0 {
             if ui.preview_fields.is_null() {
-                // SAFETY: selection_fields returns a new independent tree.
-                unsafe { json::Owned::take_root(selection_fields()) }
+                // SAFETY: the current editor owns the active selection.
+                Some(unsafe { selected_fields() })
             } else {
                 unsafe { PlanRef::from_raw(ui.preview_fields) }.duplicate()
             }
