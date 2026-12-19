@@ -643,7 +643,11 @@ unsafe fn migrate(p: *mut Json) -> bool {
     normalize_cad(p);
     normalize_imports(p, true);
     normalize_trim(p, true);
-    normalize_electrical(p, true);
+    repair_electrical(
+        PlanRef::from_raw(scene_library().data),
+        PlanEdit::from_raw(p),
+        true,
+    );
     normalize_mep(p, true);
     normalize_layout(p, true);
     repair_dimensions(PlanRef::empty(), &mut PlanEdit::from_raw(p), true);
@@ -1835,7 +1839,11 @@ pub unsafe extern "C" fn commit_action(d: *mut Document, label: *mut i8) -> bool
     normalize_cad((*d).plan);
     normalize_imports((*d).plan, false);
     normalize_trim((*d).plan, false);
-    normalize_electrical((*d).plan, false);
+    repair_electrical(
+        PlanRef::from_raw(scene_library().data),
+        PlanEdit::from_raw((*d).plan),
+        false,
+    );
     normalize_mep((*d).plan, false);
     if !sync_foundation((*d).plan, false) {
         (*d).edit_error = wide_ptr!("The foundation could not be rebuilt. Check the first-floor walls. The previous plan was restored.");
