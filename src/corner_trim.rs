@@ -785,222 +785,217 @@ pub unsafe extern "C" fn corner_model(s: *mut Scene) {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn corner_specification(o: *mut Json) -> bool {
-    if o.is_null() || !(strcmp(entity_group(plan(), o), c"cornerTrims".as_ptr().cast_mut()) == 0) {
-        return false;
+fn corner_fields(quoin: bool, limits: Range1, materials: &InspectorChoices) -> InspectorFields {
+    let mut fields = InspectorFields::default();
+    let page = wide_str!("Size and position");
+    fields
+        .add(page, c"width", wide_str!("Width"), POSITIVE)
+        .range(if quoin { 12. } else { 3.5 }, 0.5, 96.);
+    fields
+        .add(page, c"thickness", wide_str!("Thickness"), POSITIVE)
+        .range(if quoin { 1. } else { 0.75 }, 0.01, 24.);
+    fields
+        .add(page, c"autoTop", wide_str!("Follow wall height"), CHECK_BOX)
+        .initial(1.);
+    fields
+        .add(page, c"top", wide_str!("Top"), DISTANCE)
+        .range(limits.hi, -1200., 2400.);
+    fields
+        .add(page, c"autoBottom", wide_str!("Follow floor"), CHECK_BOX)
+        .initial(1.);
+    fields
+        .add(page, c"bottom", wide_str!("Bottom"), DISTANCE)
+        .range(limits.lo, -1200., 2400.);
+    fields
+        .add(page, c"material", wide_str!("Material"), CHOICE)
+        .shared_items(materials);
+    fields.add(page, c"reset", wide_str!("Use plan defaults"), CHECK_BOX);
+    if quoin {
+        let page = wide_str!("Quoins");
+        fields
+            .add(page, c"blockHeight", wide_str!("Block height"), POSITIVE)
+            .range(8., 0.5, 120.);
+        fields
+            .add(page, c"gap", wide_str!("Spacing"), DISTANCE)
+            .range(1., 0., 120.);
+        fields
+            .add(page, c"style", wide_str!("Style"), CHOICE)
+            .options(c"uniform=Uniform|staggered=Staggered|mirrored=Mirrored");
+        fields.add(page, c"swap", wide_str!("Swap sides"), CHECK_BOX);
     }
-    let quoin: bool = is(o, c"kind".as_ptr().cast_mut(), c"quoin".as_ptr().cast_mut());
-    let p: *mut Json = plan();
-    let l: *mut Json = floor_data();
-    let materials: *mut Json = finish_choices(null_mut::<i8>(), null_mut::<i8>());
-    let draft: *mut Json = copy(o);
-    let def: *mut Json = copy(get(
-        get(scene_library().data, c"trim".as_ptr().cast_mut()),
-        if (quoin as i32) != 0 {
-            c"quoin".as_ptr().cast_mut()
-        } else {
-            c"board".as_ptr().cast_mut()
-        },
-    ));
-    let drawing = PlanRef::from_raw(p);
-    PlanEdit::from_raw(def).merge_from(defaults(drawing, quoin));
-    let graph = CornerGraph::new(drawing, FaceView::from_raw(app().faces.as_ptr()));
-    let item = PlanRef::from_raw(o);
-    let level = PlanRef::from_raw(l);
-    let Range1 { lo, hi } = graph
-        .resolve(item, &graph.corners(None))
-        .map(|c| c.extents(drawing, level, item))
-        .unwrap_or(Range1 {
-            lo: 0.,
-            hi: level.num(c"height"),
-        });
-    setbool(
-        draft,
-        c"autoTop".as_ptr().cast_mut(),
-        get(o, c"top".as_ptr().cast_mut()).is_null(),
-    );
-    setbool(
-        draft,
-        c"autoBottom".as_ptr().cast_mut(),
-        get(o, c"bottom".as_ptr().cast_mut()).is_null(),
-    );
-    let mut f: [Setting; 12] = [
-        Setting {
-            page: wide_ptr!("Size and position"),
-            path: c"width".as_ptr().cast_mut(),
-            label: wide_ptr!("Width"),
-            type_: POSITIVE,
-            initial: if (quoin as i32) != 0 { 12.0f64 } else { 3.5f64 },
-            min: 0.5f64,
-            max: 96.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Size and position"),
-            path: c"thickness".as_ptr().cast_mut(),
-            label: wide_ptr!("Thickness"),
-            type_: POSITIVE,
-            initial: if (quoin as i32) != 0 { 1.0f64 } else { 0.75f64 },
-            min: 0.01f64,
-            max: 24.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Size and position"),
-            path: c"autoTop".as_ptr().cast_mut(),
-            label: wide_ptr!("Follow wall height"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Size and position"),
-            path: c"top".as_ptr().cast_mut(),
-            label: wide_ptr!("Top"),
-            type_: DISTANCE,
-            initial: hi,
-            min: -1200i32 as f64,
-            max: 2400.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Size and position"),
-            path: c"autoBottom".as_ptr().cast_mut(),
-            label: wide_ptr!("Follow floor"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Size and position"),
-            path: c"bottom".as_ptr().cast_mut(),
-            label: wide_ptr!("Bottom"),
-            type_: DISTANCE,
-            initial: lo,
-            min: -1200i32 as f64,
-            max: 2400.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Size and position"),
-            path: c"material".as_ptr().cast_mut(),
-            label: wide_ptr!("Material"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: materials,
-        },
-        Setting {
-            page: wide_ptr!("Size and position"),
-            path: c"reset".as_ptr().cast_mut(),
-            label: wide_ptr!("Use plan defaults"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Quoins"),
-            path: c"blockHeight".as_ptr().cast_mut(),
-            label: wide_ptr!("Block height"),
-            type_: POSITIVE,
-            initial: 8.0f64,
-            min: 0.5f64,
-            max: 120.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Quoins"),
-            path: c"gap".as_ptr().cast_mut(),
-            label: wide_ptr!("Spacing"),
-            type_: DISTANCE,
-            initial: 1.0f64,
-            min: 0.0f64,
-            max: 120.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Quoins"),
-            path: c"style".as_ptr().cast_mut(),
-            label: wide_ptr!("Style"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"uniform=Uniform|staggered=Staggered|mirrored=Mirrored"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Quoins"),
-            path: c"swap".as_ptr().cast_mut(),
-            label: wide_ptr!("Swap sides"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: if (quoin as i32) != 0 {
-            wide_ptr!("Quoin Specification")
-        } else {
-            wide_ptr!("Corner Board Specification")
-        },
-        target: draft,
-        fields: &raw mut f as *mut Setting,
-        count: (if (quoin as i32) != 0 {
-            ((size_of::<[Setting; 12]>() / size_of::<Setting>()) as i32)
-        } else {
-            8
-        }),
-        defaults: def,
-        ..Default::default()
-    };
-    if inspect_settings(&raw mut ui) {
-        let reset: bool = flag(draft, c"reset".as_ptr().cast_mut());
-        let top: bool = flag(draft, c"autoTop".as_ptr().cast_mut());
-        let bottom: bool = flag(draft, c"autoBottom".as_ptr().cast_mut());
-        unset(draft, c"reset".as_ptr().cast_mut());
-        unset(draft, c"autoTop".as_ptr().cast_mut());
-        unset(draft, c"autoBottom".as_ptr().cast_mut());
-        if !top && get(draft, c"top".as_ptr().cast_mut()).is_null() {
-            setnum(draft, c"top".as_ptr().cast_mut(), hi);
+    fields
+}
+
+struct CornerEdit {
+    row: DrawingRow,
+    view: ViewMark,
+    stamp: u64,
+    quoin: bool,
+    limits: Range1,
+    draft: json::Owned,
+    defaults: Option<json::Owned>,
+    fields: InspectorFields,
+}
+
+impl CornerEdit {
+    fn dependencies(drawing: PlanRef, quoin: bool) -> u64 {
+        let sides = drawing.field(c"walls").stamp(0);
+        let floors = drawing.field(c"levels").stamp(sides);
+        defaults(drawing, quoin).stamp(floors)
+    }
+    fn prepare(
+        drawing: PlanRef,
+        level: PlanRef,
+        library: PlanRef,
+        catalog: PlanRef,
+        faces: FaceView,
+        identity: *mut Json,
+    ) -> Option<Self> {
+        let row = DrawingRow::capture(drawing, TRIMS, identity)?;
+        let item = drawing.field(TRIMS).resolve_child(identity);
+        let quoin = item.is(c"kind", c"quoin");
+        let mut draft = item.duplicate()?;
+        draft.edit().set_flag(c"autoTop", !item.has(c"top"));
+        draft.edit().set_flag(c"autoBottom", !item.has(c"bottom"));
+        let mut base = library
+            .field(c"trim")
+            .field(if quoin { c"quoin" } else { c"board" })
+            .duplicate();
+        if let Some(def) = &mut base {
+            def.edit().merge_from(defaults(drawing, quoin));
         }
-        if !bottom && get(draft, c"bottom".as_ptr().cast_mut()).is_null() {
-            setnum(draft, c"bottom".as_ptr().cast_mut(), lo);
+        let graph = CornerGraph::new(drawing, faces);
+        let limits = graph
+            .resolve(item, &graph.corners(None))
+            .map(|c| c.extents(drawing, level, item))
+            .unwrap_or(Range1 {
+                lo: 0.,
+                hi: level.num(c"height"),
+            });
+        let materials = finish_picker(library, catalog, drawing);
+        let fields = corner_fields(quoin, limits, &materials);
+        Some(Self {
+            row,
+            view: ViewMark::capture(),
+            stamp: Self::dependencies(drawing, quoin),
+            quoin,
+            limits,
+            draft,
+            defaults: base,
+            fields,
+        })
+    }
+
+    fn apply(self, mut drawing: PlanEdit) -> Result<bool, ()> {
+        let Some(index) = self.row.locate(drawing.view()) else {
+            return Ok(false);
+        };
+        if self.stamp != Self::dependencies(drawing.view(), self.quoin) {
+            return Ok(false);
+        }
+        let mut draft = self.draft;
+        let reset = draft.view().flag(c"reset");
+        let top = draft.view().flag(c"autoTop");
+        let bottom = draft.view().flag(c"autoBottom");
+        for key in [c"reset", c"autoTop", c"autoBottom"] {
+            draft.edit().unset(key);
+        }
+        for (automatic, key, fallback) in [
+            (top, c"top", self.limits.hi),
+            (bottom, c"bottom", self.limits.lo),
+        ] {
+            if !automatic && !draft.view().has(key) {
+                draft.edit().set_number(key, fallback);
+            }
         }
         if !reset
             && !top
             && !bottom
-            && num(draft, c"top".as_ptr().cast_mut())
-                <= num(draft, c"bottom".as_ptr().cast_mut()) + 0.25f64
+            && draft.view().num(c"top") <= draft.view().num(c"bottom") + 0.25
         {
-            notice(wide_ptr!("The top must be above the bottom."));
+            return Err(());
+        }
+        let mut target = drawing.field(TRIMS).into_at(index);
+        target.merge(draft);
+        if reset {
+            for key in [
+                c"width",
+                c"thickness",
+                c"autoTop",
+                c"top",
+                c"autoBottom",
+                c"bottom",
+                c"material",
+                c"reset",
+                c"blockHeight",
+                c"gap",
+                c"style",
+                c"swap",
+            ] {
+                target.unset(key);
+            }
+        }
+        if top {
+            target.unset(c"top");
+        }
+        if bottom {
+            target.unset(c"bottom");
+        }
+        Ok(true)
+    }
+
+    /// # Safety
+    /// The editor thread owns the active drawing. No drawing references
+    /// survive the inspector and only the private draft is editable.
+    unsafe fn run(mut self) {
+        let title: &[u16] = if self.quoin {
+            wide_str!("Quoin Specification")
         } else {
-            merge_fields(o, draft);
-            if reset {
-                {
-                    let mut i: i32 = 0;
-                    while (i < ((size_of::<[Setting; 12]>() / size_of::<Setting>()) as i32)) {
-                        unset(o, f[i as usize].path);
-                        i += 1;
-                    }
-                }
-            }
-            if top {
-                unset(o, c"top".as_ptr().cast_mut());
-            }
-            if bottom {
-                unset(o, c"bottom".as_ptr().cast_mut());
-            }
-            changed(true);
+            wide_str!("Corner Board Specification")
+        };
+        let ui = Inspector {
+            defaults: self
+                .defaults
+                .as_mut()
+                .map_or(null_mut(), json::Owned::as_mut_ptr),
+            ..Default::default()
+        };
+        if !unsafe { self.fields.edit_using(title, &mut self.draft, ui) } || !self.view.current() {
+            return;
+        }
+        match self.apply(unsafe { PlanEdit::from_raw(plan()) }) {
+            Ok(true) => unsafe { changed(true) },
+            Err(()) => unsafe { notice(wide_ptr!("The top must be above the bottom.")) },
+            Ok(false) => {}
         }
     }
-    drop(draft);
-    release_finish_choices(materials);
-    drop(def);
-    return true;
+}
+
+/// # Safety
+/// The current editor document and its room graph are live and editable.
+/// The incoming address is used only to locate an existing corner row.
+#[no_mangle]
+pub unsafe extern "C" fn corner_specification(o: *mut Json) -> bool {
+    if !editor_available() || o.is_null() {
+        return false;
+    }
+    let edit = unsafe {
+        CornerEdit::prepare(
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(floor_data()),
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(app().catalog.get()),
+            FaceView::from_raw(app().faces.as_ptr()),
+            o,
+        )
+    };
+    let Some(edit) = edit else {
+        return false;
+    };
+    unsafe {
+        edit.run();
+    }
+    true
 }
 
 #[cfg(test)]

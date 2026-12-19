@@ -13859,6 +13859,21 @@ static int molding_report_check(HWND h) {
     dialog_press(h, IDOK);
     return IDOK;
 }
+static int resize_corner_board(HWND h) {
+    inspector_page(h, L"Size and position");
+    inspector_change(h, 0, L"7 in");
+    return IDOK;
+}
+static int concurrent_corner_board(HWND h) {
+    resize_corner_board(h);
+    setnum(at(get(plan(), "cornerTrims"), 0), "width", 8.25);
+    return IDOK;
+}
+static int reset_corner_board(HWND h) {
+    inspector_page(h, L"Size and position");
+    inspector_check(h, 7, true);
+    return IDOK;
+}
 static void corner_trim_commands(void) {
     command(NEW_PLAN);
     command(SELECT_TOOL);
@@ -13902,6 +13917,18 @@ static void corner_trim_commands(void) {
     CHECK(step == app.doc.current && app.sel == a && count(rows) == 1);
     command(TRIM_BOARDS);
     CHECK(count(rows) == 4);
+    a = at(rows, 0);
+    step = app.doc.current;
+    expect_inspector(L"Corner Board Specification", concurrent_corner_board);
+    CHECK(corner_specification(a));
+    CHECK(app.doc.current == step && num(a, "width") == 8.25);
+    expect_inspector(L"Corner Board Specification", resize_corner_board);
+    CHECK(corner_specification(a));
+    CHECK(app.doc.current == step + 1 && num(a, "width") == 7);
+    CHECK(!get(a, "top") && !get(a, "bottom") && !get(a, "autoTop") && !get(a, "autoBottom"));
+    expect_inspector(L"Corner Board Specification", reset_corner_board);
+    CHECK(corner_specification(a));
+    CHECK(app.doc.current == step + 2 && !get(a, "width") && !get(a, "reset"));
     command(TRIM_QUOIN);
     CHECK(corner_tool() && corner_preview(v(42, 42), preview));
     CHECK(fabs(dist(preview[0], preview[1]) - 14) < .001);
