@@ -2347,9 +2347,6 @@ pub unsafe extern "C" fn append_light_fields(
     ui.on_edit = Some(native_light_page);
 }
 
-/// # Safety
-/// The active editor owns the live drawing and the modal parent window.
-/// The item is used as an identity only and is resolved after inspection.
 fn unique_set_name(sets: PlanRef<'_>, base: &CStr, capacity: usize) -> CString {
     let mut name = bounded_label(&[base], capacity.saturating_sub(1));
     let truncated = bounded_label(&[base], capacity.saturating_sub(16));
@@ -2361,14 +2358,6 @@ fn unique_set_name(sets: PlanRef<'_>, base: &CStr, capacity: usize) -> CString {
         name = bounded_label(&[&truncated, &n], capacity.saturating_sub(1));
     }
     name
-}
-
-fn trimmed_name(value: &CStr) -> CString {
-    let visible = |b: &u8| !matches!(*b, b' ' | b'\n' | b'\t' | b'\r');
-    let bytes = value.to_bytes();
-    let start = bytes.iter().position(visible).unwrap_or(bytes.len());
-    let end = bytes.iter().rposition(visible).map_or(start, |i| i + 1);
-    CString::new(&bytes[start..end]).unwrap_or_default()
 }
 
 extern "C" fn selection_set_fields(h: *mut c_void, edits: *mut Json, context: *mut c_void) {

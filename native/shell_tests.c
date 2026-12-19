@@ -7248,6 +7248,44 @@ static void macro_state_commands(void) {
     check_ui_idle();
 }
 
+static int stale_style_edit(HWND h) {
+    inspector_change(h, 1, L"18 in");
+    Json *styles = copy(note_styles(plan()));
+    setnum(find_id(styles, "default"), "size", 11);
+    put(settings(plan()), "textStyles", styles);
+    return IDOK;
+}
+static int stale_note_type_removal(HWND h) {
+    inspector_check(h, 2, true);
+    Json *note = create(plan(), "annotations", level_id());
+    setstr(note, "kind", "note");
+    setstr(note, "type", "permit");
+    setpt(note, "at", v(72, 72));
+    return IDOK;
+}
+static void style_state_commands(void) {
+    command(NEW_PLAN);
+    command(SELECT_TOOL);
+    Json *p = plan();
+    int step = app.doc.current;
+    expect_choice(L"Text Styles", L"Default");
+    expect_inspector(L"Text Styles", stale_style_edit);
+    command(NOTE_STYLES);
+    CHECK(app.doc.current == step && num(find_id(note_styles(p), "default"), "size") == 11);
+    Json *types = put(settings(p), "noteTypes", copy(note_types(p)));
+    Json *type = push(types, node(OBJECT));
+    setstr(type, "id", "permit");
+    setstr(type, "name", "Permit");
+    setstr(type, "shape", "box");
+    expect_choice(L"Note Types", L"Permit");
+    expect_inspector(L"Note Types", stale_note_type_removal);
+    command(NOTE_TYPES);
+    CHECK(app.doc.current == step && find_id(note_types(p), "permit") == type);
+    CHECK(is(at(get(p, "annotations"), 0), "type", "permit"));
+    command(NEW_PLAN);
+    check_ui_idle();
+}
+
 static int stale_note_fields(HWND h) {
     inspector_change(h, 0, L"Older draft");
     setstr(app.sel, "text", "Updated during specification");
@@ -15250,6 +15288,7 @@ int main(int argc, char **argv) {
     RUN_TEST(macro_commands());
     RUN_TEST(macro_state_commands());
     RUN_TEST(annotation_state_commands());
+    RUN_TEST(style_state_commands());
     RUN_TEST(plan_text_commands());
     RUN_TEST(search_state_commands());
     RUN_TEST(note_style_commands());

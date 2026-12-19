@@ -2148,6 +2148,15 @@ impl SearchLocale {
     }
 }
 
+/// Trim the same four ASCII whitespace characters as native text fields.
+pub(crate) fn trimmed_name(value: &std::ffi::CStr) -> std::ffi::CString {
+    let visible = |b: &u8| !matches!(*b, b' ' | b'\n' | b'\t' | b'\r');
+    let bytes = value.to_bytes();
+    let start = bytes.iter().position(visible).unwrap_or(bytes.len());
+    let end = bytes.iter().rposition(visible).map_or(start, |i| i + 1);
+    std::ffi::CString::new(&bytes[start..end]).unwrap_or_default()
+}
+
 /// Join native text fields with a byte limit, matching the original
 /// byte-oriented formatting even when a UTF-8 sequence crosses the limit.
 pub(crate) fn bounded_label(parts: &[&std::ffi::CStr], max_bytes: usize) -> std::ffi::CString {

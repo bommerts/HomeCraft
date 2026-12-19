@@ -1754,580 +1754,559 @@ unsafe fn manage_macros() {
     }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct TextStyleEdit {
-    pub ui: *mut Inspector,
-    pub list: *mut Json,
-    pub used: bool,
+const MAX_NOTE_STYLES: i32 = 1024;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum NoteList {
+    Styles,
+    Types,
 }
-unsafe extern "C" fn style_changed(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
-    let e: *mut TextStyleEdit = context as *mut TextStyleEdit;
-    let draft: *mut Json = (*(*e).ui).target;
-    let removing: bool = flag(edits, c"_remove".as_ptr().cast_mut());
-    if !get(draft, c"_fill".as_ptr().cast_mut()).is_null() {
-        enable_inspector_field(
-            h,
-            c"fill".as_ptr().cast_mut(),
-            !removing
-                && (option(
-                    edits,
-                    c"_fill".as_ptr().cast_mut(),
-                    flag(draft, c"_fill".as_ptr().cast_mut()),
-                ) as i32)
-                    != 0,
-        );
-    }
-    (*(*e).ui).validation_error = null_mut::<u16>();
-    if removing {
-        if (*e).used {
-            (*(*e).ui).validation_error =
-                wide_ptr!("Notes use this type. Change their type first.");
+
+impl NoteList {
+    fn key(self) -> &'static CStr {
+        match self {
+            Self::Styles => c"textStyles",
+            Self::Types => c"noteTypes",
         }
-        return;
     }
-    let source: *mut Json = if !get(edits, c"name".as_ptr().cast_mut()).is_null() {
-        edits
-    } else {
-        draft
-    };
-    let name: *mut i8 = trim_field(source, c"name".as_ptr().cast_mut());
-    if (*name) == 0 {
-        (*(*e).ui).validation_error = wide_ptr!("Enter a name.");
+
+    fn preference(self) -> &'static CStr {
+        match self {
+            Self::Styles => c"annoEditTextStyle",
+            Self::Types => c"annoEditNoteType",
+        }
     }
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count((*e).list) {
-            {
-                let entry: *mut Json = at((*e).list, i);
-                if entry != draft && (is(entry, c"name".as_ptr().cast_mut(), name) as i32) != 0 {
-                    (*(*e).ui).validation_error = wide_ptr!("Enter a unique name.");
-                    break 'cycle1;
-                }
+
+    fn title(self) -> &'static [u16] {
+        match self {
+            Self::Styles => wide_str!("Text Styles"),
+            Self::Types => wide_str!("Note Types"),
+        }
+    }
+
+    fn entries<'a>(self, lib: PlanRef<'a>, drawing: PlanRef<'a>) -> PlanRef<'a> {
+        match self {
+            Self::Styles => text_styles(lib, drawing),
+            Self::Types => note_choices_for(lib, drawing),
+        }
+    }
+    fn inputs(self, drawing: PlanRef<'_>) -> u64 {
+        let kind = match self {
+            Self::Styles => c"text",
+            Self::Types => c"note",
+        };
+        drawing
+            .field(c"annotations")
+            .stamp(note_inputs(drawing, kind))
+    }
+    fn prompt(self, list: PlanRef<'_>, prefs: PlanRef<'_>) -> (ChoicePrompt, i32) {
+        let (add, hint) = match self {
+            Self::Styles => (c"Add a style", c"color"),
+            Self::Types => (c"Add a note type", c"shape"),
+        };
+        let mut rows = vec![ListChoice::new(add, c"", 0, true)];
+        let mut initial = i32::from(list.count() != 0);
+        for (i, item) in list.children().enumerate() {
+            let index = i as i32 + 1;
+            rows.push(ListChoice::new(
+                item.text(c"name"),
+                item.text(hint),
+                index,
+                true,
+            ));
+            if prefs.is(self.preference(), item.id()) {
+                initial = index;
             }
-            i += 1;
         }
+        if self == Self::Styles {
+            rows.push(ListChoice::new(
+                c"Copy a text style...",
+                c"Choose an existing style as a starting point.",
+                list.count() + 1,
+                true,
+            ));
+            rows.push(ListChoice::new(
+                c"Restore Standard Styles",
+                c"Restore the supplied text styles and keep custom styles.",
+                list.count() + 2,
+                true,
+            ));
+        }
+        (
+            ChoicePrompt::new(self.title(), rows, initial, wide_str!("Edit")),
+            initial,
+        )
+    }
+
+    fn new_entry(self, list: PlanRef<'_>, source: PlanRef<'_>) -> Option<json::Owned> {
+        let copy = !source.is_null();
+        let mut draft = source.duplicate().unwrap_or_else(json::Owned::empty_object);
+        let (prefix, name) = match self {
+            Self::Styles => ("text", c"New Style"),
+            Self::Types => ("note", c"New Type"),
+        };
+        let base = if copy { source.text(c"name") } else { name };
+        let code = (1..=list.count().checked_add(1)?)
+            .filter_map(|k| CString::new(format!("{prefix}-{k}")).ok())
+            .find(|id| list.find_id(id).is_null())?;
+        let mut entry = draft.edit();
+        entry.set_text(c"id", &code);
+        entry.set_text(c"name", &style_name(list, base, copy)?);
+        if !copy {
+            match self {
+                Self::Styles => entry.set_number(c"size", 6.),
+                Self::Types => entry.set_text(c"shape", c"hexagon"),
+            }
+        }
+        Some(draft)
     }
 }
 
-unsafe fn name_taken(list: *mut Json, name: *mut i8) -> bool {
-    {
-        let mut i: i32 = 0;
-        while i < count(list) {
-            if is(at(list, i), c"name".as_ptr().cast_mut(), name) {
-                return true;
-            }
-            i += 1;
-        }
-    }
-    return false;
+fn copy_style_prompt(list: PlanRef<'_>, initial: i32) -> ChoicePrompt {
+    let rows = list
+        .children()
+        .enumerate()
+        .map(|(i, o)| ListChoice::new(o.text(c"name"), o.text(c"color"), i as i32, true))
+        .collect();
+    ChoicePrompt::new(
+        wide_str!("Copy Text Style"),
+        rows,
+        initial - 1,
+        wide_str!("Copy"),
+    )
 }
 
-unsafe fn style_name(list: *mut Json, entry: *mut Json, base: *mut i8, duplicate: bool) {
-    let mut code: [i8; 4096] = [0; 4096];
-    let mut n: usize = strnlen(base, 4050usize);
-    while n != 0 && (((*base.offset(n as isize) as u8) as i32) & 192) == 128 {
+fn restore_standard_styles(standard: PlanRef<'_>, list: PlanRef<'_>) -> Option<json::Owned> {
+    if standard.kind() != ARRAY || standard.count() > MAX_NOTE_STYLES {
+        return None;
+    }
+    let mut result = standard.duplicate()?;
+    for entry in list
+        .children()
+        .filter(|o| standard.find_id(o.id()).is_null())
+    {
+        if result.view().count() >= MAX_NOTE_STYLES
+            || !result.edit().append_owned(entry.duplicate()?)
+        {
+            return None;
+        }
+    }
+    Some(result)
+}
+
+fn style_name(list: PlanRef<'_>, base: &CStr, copy: bool) -> Option<CString> {
+    let bytes = base.to_bytes();
+    let mut n = bytes.len().min(4050);
+    while n > 0 && bytes.get(n).is_some_and(|b| b & 192 == 128) {
         n -= 1;
     }
-    {
-        let mut k: i32 = 1;
-        'cycle2: loop {
-            {
-                if k == 1 {
-                    format_utf8!(
-                        ((&raw mut code) as *mut i8),
-                        size_of::<[i8; 4096]>(),
-                        c"%.*s%s".as_ptr().cast_mut(),
-                        (n as i32),
-                        base,
-                        (if ((duplicate as i32) != 0) {
-                            c" copy".as_ptr().cast_mut()
-                        } else {
-                            c"".as_ptr().cast_mut()
-                        })
-                    );
+    let prefix = CString::new(&bytes[..n]).ok()?;
+    let suffix = if copy { c" copy" } else { c"" };
+    for k in 1..=list.count().checked_add(1)? {
+        let serial = if k == 1 {
+            CString::default()
+        } else {
+            CString::new(format!(" {k}")).ok()?
+        };
+        let name = bounded_label(&[&prefix, suffix, &serial], 4095);
+        if !list.children().any(|row| row.is(c"name", &name)) {
+            return Some(name);
+        }
+    }
+    None
+}
+
+struct StyleForm {
+    name: CString,
+    others: std::collections::HashSet<CString>,
+    fill: Option<bool>,
+    used: bool,
+    removable: bool,
+}
+
+impl StyleForm {
+    fn for_entry(
+        kind: NoteList,
+        list: PlanRef<'_>,
+        index: Option<i32>,
+        drawing: PlanRef<'_>,
+        mut entry: PlanEdit<'_>,
+    ) -> Self {
+        let fill = (kind == NoteList::Styles).then(|| !entry.view().text(c"fill").is_empty());
+        if let Some(fill) = fill {
+            entry.set_flag(c"_fill", fill);
+        }
+        let id = entry.view().id();
+        let removable =
+            index.is_some() && list.count() > 1 && !(kind == NoteList::Styles && id == c"default");
+        let used = kind == NoteList::Types
+            && index.is_some()
+            && drawing
+                .field(c"annotations")
+                .children()
+                .any(|o| o.is(c"kind", c"note") && o.is(c"type", id));
+        let others = list
+            .children()
+            .enumerate()
+            .filter(|(i, _)| Some(*i as i32) != index)
+            .map(|(_, r)| r.text(c"name").to_owned())
+            .collect();
+        Self {
+            name: trimmed_name(entry.view().text(c"name")),
+            others,
+            fill,
+            used,
+            removable,
+        }
+    }
+
+    fn fields(&self) -> InspectorFields {
+        let mut fields = InspectorFields::default();
+        fields.add(wide_str!("General"), c"name", wide_str!("Name"), LABEL);
+        if self.fill.is_some() {
+            fields
+                .add(
+                    wide_str!("General"),
+                    c"size",
+                    wide_str!("Character height"),
+                    POSITIVE,
+                )
+                .range(6., 0.5, 240.);
+            fields.add(wide_str!("General"), c"bold", wide_str!("Bold"), CHECK_BOX);
+            fields.add(
+                wide_str!("General"),
+                c"italic",
+                wide_str!("Italic"),
+                CHECK_BOX,
+            );
+            fields.add(
+                wide_str!("General"),
+                c"underline",
+                wide_str!("Underline"),
+                CHECK_BOX,
+            );
+            fields
+                .add(
+                    wide_str!("General"),
+                    c"color",
+                    wide_str!("Text color"),
+                    HEX_COLOR,
+                )
+                .options(c"#22211e");
+            fields.add(
+                wide_str!("General"),
+                c"_fill",
+                wide_str!("Fill background"),
+                CHECK_BOX,
+            );
+            fields
+                .add(
+                    wide_str!("General"),
+                    c"fill",
+                    wide_str!("Fill color"),
+                    HEX_COLOR,
+                )
+                .options(c"#ffffff");
+        } else {
+            fields
+                .add(wide_str!("General"), c"shape", wide_str!("Shape"), CHOICE)
+                .options(SHAPES);
+        }
+        if self.removable {
+            fields.add(
+                wide_str!("General"),
+                c"_remove",
+                wide_str!("Remove this entry"),
+                CHECK_BOX,
+            );
+        }
+        fields
+    }
+
+    fn validate(&self, mut changes: PlanEdit<'_>) -> (Option<bool>, Option<&'static [u16]>) {
+        let removing = self.removable && changes.view().flag(c"_remove");
+        let fill = self
+            .fill
+            .map(|v| !removing && changes.view().option(c"_fill", v));
+        if removing {
+            return (
+                fill,
+                if self.used {
+                    Some(wide_str!("Notes use this type. Change their type first."))
                 } else {
-                    format_utf8!(
-                        ((&raw mut code) as *mut i8),
-                        size_of::<[i8; 4096]>(),
-                        c"%.*s%s %d".as_ptr().cast_mut(),
-                        (n as i32),
-                        base,
-                        (if ((duplicate as i32) != 0) {
-                            c" copy".as_ptr().cast_mut()
-                        } else {
-                            c"".as_ptr().cast_mut()
-                        }),
-                        k
-                    );
-                }
-                if !name_taken(list, &raw mut code as *mut i8) {
-                    break 'cycle2;
-                }
-            }
-            k += 1;
+                    None
+                },
+            );
+        }
+        let name: &CStr = if changes.view().field(c"name").is_null() {
+            &self.name
+        } else {
+            let next = trimmed_name(changes.view().text(c"name"));
+            changes.set_text(c"name", &next);
+            changes.view().text(c"name")
+        };
+        let error: Option<&'static [u16]> = if self.others.contains(name) {
+            Some(wide_str!("Enter a unique name."))
+        } else if name.is_empty() {
+            Some(wide_str!("Enter a name."))
+        } else {
+            None
+        };
+        (fill, error)
+    }
+}
+
+extern "C" fn style_changed(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
+    let Some(form) = InspectorContext::<StyleForm>::lookup(context) else {
+        return;
+    };
+    let Some(ui) = InspectorUpdate::for_edit(h, edits, context) else {
+        return;
+    };
+    let Some((fill, error)) = ui.edit(|changes| form.validate(changes)) else {
+        return;
+    };
+    ui.validation(error);
+    if let Some(enabled) = fill {
+        ui.enable(c"fill", enabled);
+    }
+}
+
+fn remap_style(kind: NoteList, mut drawing: PlanEdit<'_>, old: &CStr, next: &CStr) {
+    let (annotation, field) = match kind {
+        NoteList::Styles => (c"text", c"style"),
+        NoteList::Types => (c"note-schedule", c"type"),
+    };
+    let mut notes = drawing.field(c"annotations");
+    for i in 0..notes.view().count() {
+        let mut o = notes.at(i);
+        if o.view().is(c"kind", annotation) && o.view().is(field, old) {
+            o.set_text(field, next);
         }
     }
-    setstr(entry, c"name".as_ptr().cast_mut(), &raw mut code as *mut i8);
-}
-
-unsafe fn remember_note_entry(key: *mut i8, value: *mut i8) {
-    if ((*value as i32) != 0 && strlen(value) <= 256usize) {
-        setstr(app().prefs.get(), key, value);
-    } else {
-        unset(app().prefs.get(), key);
-    }
-}
-
-unsafe fn note_manager(cmd: i32) {
-    let style: bool = cmd == NOTE_STYLES;
-    let title: *mut u16 = if (style as i32) != 0 {
-        wide_ptr!("Text Styles")
-    } else {
-        wide_ptr!("Note Types")
-    };
-    let key: *mut i8 = if (style as i32) != 0 {
-        c"textStyles".as_ptr().cast_mut()
-    } else {
-        c"noteTypes".as_ptr().cast_mut()
-    };
-    let pref: *mut i8 = if (style as i32) != 0 {
-        c"annoEditTextStyle".as_ptr().cast_mut()
-    } else {
-        c"annoEditNoteType".as_ptr().cast_mut()
-    };
-    let s: *mut Json = settings(plan());
-    let src: *mut Json = if (style as i32) != 0 {
-        note_styles(plan())
-    } else {
-        note_types(plan())
-    };
-    let list: *mut Json = if !src.is_null() {
-        copy(src)
-    } else {
-        node(ARRAY)
-    };
-    let rows: *mut Json = node(ARRAY);
-    let mut initial: i32 = if count(list) != 0 { 1 } else { 0 };
-    list_row(
-        rows,
-        if (style as i32) != 0 {
-            c"Add a style".as_ptr().cast_mut()
-        } else {
-            c"Add a note type".as_ptr().cast_mut()
-        },
-        null_mut::<i8>(),
-    );
+    if kind == NoteList::Styles
+        && drawing
+            .view()
+            .settings()
+            .field(c"textDefaults")
+            .is(c"style", old)
     {
-        let mut i: i32 = 0;
-        while i < count(list) {
-            {
-                let entry: *mut Json = at(list, i);
-                list_row(
-                    rows,
-                    text(entry, c"name".as_ptr().cast_mut()),
-                    text(
-                        entry,
-                        if (style as i32) != 0 {
-                            c"color".as_ptr().cast_mut()
-                        } else {
-                            c"shape".as_ptr().cast_mut()
-                        },
-                    ),
-                );
-                if is(app().prefs.get(), pref, id(entry)) {
-                    initial = i + 1;
-                }
-            }
-            i += 1;
-        }
+        drawing
+            .field(c"settings")
+            .field(c"textDefaults")
+            .set_text(c"style", next);
     }
-    let copy_index: i32 = count(rows);
-    if style {
-        list_row(
-            rows,
-            c"Copy a text style...".as_ptr().cast_mut(),
-            c"Choose an existing style as a starting point."
-                .as_ptr()
-                .cast_mut(),
-        );
-        list_row(
-            rows,
-            c"Restore Standard Styles".as_ptr().cast_mut(),
-            c"Restore the supplied text styles and keep custom styles."
-                .as_ptr()
-                .cast_mut(),
-        );
-    }
-    let mut choice: i32 = ChoicePrompt::read(
-        wide_units(title),
-        PlanRef::from_raw(rows),
-        initial,
-        wide_str!("Edit"),
-    )
-    .show(null_mut::<c_void>());
-    if (style as i32) != 0 && choice == copy_index + 1 {
-        let standard: *mut Json = property(
-            scene_library().data,
-            c"annotation.styles".as_ptr().cast_mut(),
-        );
-        let result: *mut Json = copy(standard);
-        {
-            let mut j: i32 = 0;
-            while j < count(list) {
-                if find_id(standard, id(at(list, j))).is_null() {
-                    push(result, copy(at(list, j)));
-                }
-                j += 1;
-            }
+}
+
+struct NoteCatalog {
+    kind: NoteList,
+    inputs: u64,
+    list: json::Owned,
+}
+
+impl NoteCatalog {
+    fn read(kind: NoteList, lib: PlanRef<'_>, drawing: PlanRef<'_>) -> Option<Self> {
+        let source = kind.entries(lib, drawing);
+        if !matches!(source.kind(), ARRAY | NIL) || source.count() > MAX_NOTE_STYLES {
+            return None;
         }
-        if count(result) > 1024 {
-            drop(result);
-            notice(wide_ptr!(
-                "Remove a custom style before restoring the standard styles."
-            ));
-        } else {
-            put(s, key, result);
+        Some(Self {
+            kind,
+            inputs: kind.inputs(drawing),
+            list: source.duplicate().unwrap_or_else(json::Owned::empty_array),
+        })
+    }
+    fn matches(&self, drawing: PlanRef<'_>) -> bool {
+        self.kind.inputs(drawing) == self.inputs
+    }
+    fn apply(
+        mut self,
+        mut drawing: PlanEdit<'_>,
+        index: Option<i32>,
+        mut draft: json::Owned,
+        form: &StyleForm,
+    ) -> Option<CString> {
+        if !self.matches(drawing.view()) {
+            return None;
+        }
+        let chosen =
+            if let Some(i) = index.filter(|_| form.removable && draft.view().flag(c"_remove")) {
+                if form.used {
+                    return None;
+                }
+                let next = if self.kind == NoteList::Styles
+                    && !self.list.view().find_id(c"default").is_null()
+                {
+                    c"default"
+                } else {
+                    self.list.view().at(if i == 0 { 1 } else { 0 }).id()
+                }
+                .to_owned();
+                let original = self.list.view().at(i);
+                if original.is_null() {
+                    return None;
+                }
+                remap_style(self.kind, drawing.reborrow(), original.id(), &next);
+                self.list.edit().remove(i);
+                next
+            } else {
+                let name = trimmed_name(draft.view().text(c"name"));
+                if name.is_empty() || form.others.contains(name.as_c_str()) {
+                    return None;
+                }
+                if name.as_c_str() != draft.view().text(c"name") {
+                    draft.edit().set_text(c"name", &name);
+                }
+                if self.kind == NoteList::Styles {
+                    if !draft.view().flag(c"_fill") {
+                        draft.edit().unset(c"fill");
+                    } else if draft.view().text(c"fill").is_empty() {
+                        draft.edit().set_text(c"fill", c"#ffffff");
+                    }
+                    draft.edit().unset(c"_fill");
+                }
+                draft.edit().unset(c"_remove");
+                let id = draft.view().id().to_owned();
+                if let Some(i) = index {
+                    self.list.edit().exchange(i, draft)?;
+                } else if self.list.view().count() >= MAX_NOTE_STYLES
+                    || !self.list.edit().append_owned(draft)
+                {
+                    return None;
+                }
+                id
+            };
+        drawing
+            .field(c"settings")
+            .replace(self.kind.key(), self.list);
+        Some(chosen)
+    }
+}
+
+fn remember_note_entry(mut prefs: PlanEdit<'_>, kind: NoteList, value: &CStr) {
+    if (1..=256).contains(&value.count_bytes()) {
+        prefs.set_text(kind.preference(), value);
+    } else {
+        prefs.unset(kind.preference());
+    }
+}
+
+/// # Safety
+/// Called on the editor thread with the drawing, preferences and library
+/// loaded. Each modal step owns its data. Reacquire the drawing afterwards.
+unsafe fn note_manager(cmd: i32) {
+    let Some(mark) = DrawingMark::capture() else {
+        return;
+    };
+    let kind = if cmd == NOTE_STYLES {
+        NoteList::Styles
+    } else {
+        NoteList::Types
+    };
+    let lib = unsafe { PlanRef::from_raw(app().lib.get().data) };
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some(catalog) = NoteCatalog::read(kind, lib, drawing) else {
+        return;
+    };
+    let list = catalog.list.view();
+    let prefs = unsafe { PlanRef::from_raw(app().prefs.get()) };
+    let (prompt, initial) = kind.prompt(list, prefs);
+    let choice = unsafe { prompt.show(null_mut()) };
+    if choice < 0 || !mark.current() || !catalog.matches(unsafe { PlanRef::from_raw(plan()) }) {
+        return;
+    }
+
+    if kind == NoteList::Styles && choice == list.count() + 2 {
+        let standard =
+            unsafe { PlanRef::from_raw(app().lib.get().data) }.property(c"annotation.styles");
+        let Some(restored) = restore_standard_styles(standard, list) else {
+            unsafe {
+                notice(wide_ptr!(
+                    "Remove a custom style before restoring the standard styles."
+                ));
+            }
+            return;
+        };
+        unsafe { PlanEdit::from_raw(plan()) }
+            .field(c"settings")
+            .replace(kind.key(), restored);
+        unsafe {
             changed(true);
         }
-        drop(rows);
-        drop(list);
         return;
     }
-    let mut source: *mut Json = null_mut::<Json>();
-    if (style as i32) != 0 && choice == copy_index {
-        remove_at(rows, copy_index + 1);
-        remove_at(rows, copy_index);
-        remove_at(rows, 0);
-        let k: i32 = ChoicePrompt::read(
-            wide_str!("Copy Text Style"),
-            PlanRef::from_raw(rows),
-            initial - 1,
-            wide_str!("Copy"),
-        )
-        .show(null_mut::<c_void>());
-        source = at(list, k);
-        choice = if !source.is_null() { 0 } else { (-1i32) };
-    }
-    drop(rows);
-    if choice < 0 || (choice == 0 && count(list) >= 1024) {
-        if choice == 0 {
-            notice(wide_ptr!("This list already contains 1,024 entries."));
+    let copy = kind == NoteList::Styles && choice == list.count() + 1;
+    let source = if copy {
+        let k = unsafe { copy_style_prompt(list, initial).show(null_mut()) };
+        if k < 0 || !mark.current() || list.at(k).is_null() {
+            return;
         }
-        drop(list);
+        list.at(k)
+    } else {
+        PlanRef::empty()
+    };
+    let index = (!copy && choice > 0).then_some(choice - 1);
+    let mut draft = if let Some(i) = index {
+        let Some(existing) = list.at(i).duplicate() else {
+            return;
+        };
+        existing
+    } else {
+        if list.count() >= MAX_NOTE_STYLES {
+            unsafe {
+                notice(wide_ptr!("This list already contains 1,024 entries."));
+            }
+            return;
+        }
+        let Some(entry) = kind.new_entry(list, source) else {
+            return;
+        };
+        entry
+    };
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    if !catalog.matches(drawing) {
         return;
     }
-    let draft: *mut Json = if choice != 0 {
-        at(list, choice - 1)
-    } else {
-        (if !source.is_null() {
-            copy(source)
-        } else {
-            node(OBJECT)
-        })
-    };
-    if choice == 0 {
-        let mut code: [i8; 64] = [0; 64];
-        {
-            let mut k: i32 = 1;
-            'cycle3: loop {
-                {
-                    snprintf(
-                        &raw mut code as *mut i8,
-                        size_of::<[i8; 64]>(),
-                        c"%s-%d".as_ptr().cast_mut(),
-                        if (style as i32) != 0 {
-                            c"text".as_ptr().cast_mut()
-                        } else {
-                            c"note".as_ptr().cast_mut()
-                        },
-                        k,
-                    );
-                    if find_id(list, &raw mut code as *mut i8).is_null() {
-                        break 'cycle3;
-                    }
-                }
-                k += 1;
-            }
-        }
-        setstr(draft, c"id".as_ptr().cast_mut(), &raw mut code as *mut i8);
-        style_name(
-            list,
-            draft,
-            if !source.is_null() {
-                text(source, c"name".as_ptr().cast_mut())
-            } else {
-                (if (style as i32) != 0 {
-                    c"New Style".as_ptr().cast_mut()
-                } else {
-                    c"New Type".as_ptr().cast_mut()
-                })
-            },
-            (source != (null_mut::<c_void>() as *mut Json)),
+    let form = Rc::new(StyleForm::for_entry(
+        kind,
+        list,
+        index,
+        drawing,
+        draft.edit(),
+    ));
+    if index.is_some() {
+        remember_note_entry(
+            unsafe { PlanEdit::from_raw(app().prefs.get()) },
+            kind,
+            draft.view().id(),
         );
-        if source.is_null() {
-            if style {
-                setnum(draft, c"size".as_ptr().cast_mut(), 6.0f64);
-            } else {
-                setstr(
-                    draft,
-                    c"shape".as_ptr().cast_mut(),
-                    c"hexagon".as_ptr().cast_mut(),
-                );
-            }
-        }
-        push(list, draft);
     }
-    let mut f: [Setting; 10] = {
-        let mut values = [Setting::default(); 10];
-        values[0] = Setting {
-            page: wide_ptr!("General"),
-            path: c"name".as_ptr().cast_mut(),
-            label: wide_ptr!("Name"),
-            type_: LABEL,
-            ..Default::default()
-        };
-        values
+    let Some(ticket) = InspectorContext::register(form.clone()) else {
+        return;
     };
-    let mut n: i32 = 1;
-    if style {
-        setbool(
-            draft,
-            c"_fill".as_ptr().cast_mut(),
-            (*text(draft, c"fill".as_ptr().cast_mut()) as i32) != 0,
-        );
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"size".as_ptr().cast_mut(),
-            label: wide_ptr!("Character height"),
-            type_: POSITIVE,
-            initial: 6.0f64,
-            min: 0.5f64,
-            max: 240.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"bold".as_ptr().cast_mut(),
-            label: wide_ptr!("Bold"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"italic".as_ptr().cast_mut(),
-            label: wide_ptr!("Italic"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"underline".as_ptr().cast_mut(),
-            label: wide_ptr!("Underline"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"color".as_ptr().cast_mut(),
-            label: wide_ptr!("Text color"),
-            type_: HEX_COLOR,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"#22211e".as_ptr().cast_mut(),
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"_fill".as_ptr().cast_mut(),
-            label: wide_ptr!("Fill background"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"fill".as_ptr().cast_mut(),
-            label: wide_ptr!("Fill color"),
-            type_: HEX_COLOR,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"#ffffff".as_ptr().cast_mut(),
-            ..Default::default()
-        };
-    } else {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"shape".as_ptr().cast_mut(),
-            label: wide_ptr!("Shape"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: SHAPES.as_ptr().cast_mut(),
-            ..Default::default()
-        };
-    }
-    let removable: bool = choice != 0
-        && count(list) > 1
-        && !((style as i32) != 0
-            && (is(
-                draft,
-                c"id".as_ptr().cast_mut(),
-                c"default".as_ptr().cast_mut(),
-            ) as i32)
-                != 0);
-    if removable {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"_remove".as_ptr().cast_mut(),
-            label: wide_ptr!("Remove this entry"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-    }
-    let objects: *mut Json = get(plan(), c"annotations".as_ptr().cast_mut());
-    let mut state: TextStyleEdit = TextStyleEdit {
-        list: list,
-        ..Default::default()
-    };
-    if !style && choice != 0 {
-        {
-            let mut i: i32 = 0;
-            while i < count(objects) {
-                if (is(
-                    at(objects, i),
-                    c"kind".as_ptr().cast_mut(),
-                    c"note".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                    && (is(at(objects, i), c"type".as_ptr().cast_mut(), id(draft)) as i32) != 0
-                {
-                    state.used = true;
-                }
-                i += 1;
-            }
-        }
-    }
-    if choice != 0 {
-        remember_note_entry(pref, id(draft));
-    }
-    let mut ui: Inspector = Inspector {
-        title: title,
-        target: draft,
-        fields: &raw mut f as *mut Setting,
-        count: n,
-        context: &raw mut state as *mut c_void,
+    let options = Inspector {
+        context: ticket.token(),
         on_edit: Some(style_changed),
-        ..Default::default()
+        ..Inspector::default()
     };
-    state.ui = &raw mut ui;
-    if inspect_settings(&raw mut ui) {
-        if (flag(draft, c"_remove".as_ptr().cast_mut()) as i32) != 0
-            && (removable as i32) != 0
-            && !state.used
-        {
-            let next: *mut i8 = if (style as i32) != 0
-                && !find_id(list, c"default".as_ptr().cast_mut()).is_null()
-            {
-                c"default".as_ptr().cast_mut()
-            } else {
-                id(at(list, if choice == 1 { 1 } else { 0 }))
-            };
-            let field0: *mut i8 = if (style as i32) != 0 {
-                c"style".as_ptr().cast_mut()
-            } else {
-                c"type".as_ptr().cast_mut()
-            };
-            {
-                let mut i: i32 = 0;
-                while i < count(objects) {
-                    {
-                        let o: *mut Json = at(objects, i);
-                        if (if (style as i32) != 0 {
-                            (is(o, c"kind".as_ptr().cast_mut(), c"text".as_ptr().cast_mut()) as i32)
-                        } else {
-                            (is(
-                                o,
-                                c"kind".as_ptr().cast_mut(),
-                                c"note-schedule".as_ptr().cast_mut(),
-                            ) as i32)
-                        }) != 0
-                            && (is(o, field0, id(draft)) as i32) != 0
-                        {
-                            setstr(o, field0, next);
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            let defaults: *mut Json = get(s, c"textDefaults".as_ptr().cast_mut());
-            if (style as i32) != 0
-                && (is(defaults, c"style".as_ptr().cast_mut(), id(draft)) as i32) != 0
-            {
-                setstr(defaults, c"style".as_ptr().cast_mut(), next);
-            }
-            remember_note_entry(pref, next);
-            remove_at(list, choice - 1);
-        } else {
-            if style {
-                if !flag(draft, c"_fill".as_ptr().cast_mut()) {
-                    unset(draft, c"fill".as_ptr().cast_mut());
-                } else if (*text(draft, c"fill".as_ptr().cast_mut())) == 0 {
-                    setstr(
-                        draft,
-                        c"fill".as_ptr().cast_mut(),
-                        c"#ffffff".as_ptr().cast_mut(),
-                    );
-                }
-                unset(draft, c"_fill".as_ptr().cast_mut());
-            }
-            unset(draft, c"_remove".as_ptr().cast_mut());
-            if choice == 0 {
-                remember_note_entry(pref, id(draft));
-            }
-        }
-        put(s, key, list);
+    // SAFETY: the inspector receives a detached entry and a scoped ticket.
+    // The application never receives an address into the list or our stack.
+    let ok = unsafe { form.fields().edit_using(kind.title(), &mut draft, options) };
+    std::mem::drop(ticket);
+    if !ok || !mark.current() {
+        return;
+    }
+    let Some(chosen) = catalog.apply(unsafe { PlanEdit::from_raw(plan()) }, index, draft, &form)
+    else {
+        return;
+    };
+    remember_note_entry(
+        unsafe { PlanEdit::from_raw(app().prefs.get()) },
+        kind,
+        &chosen,
+    );
+    unsafe {
         changed(true);
-    } else {
-        drop(list);
     }
 }
 
@@ -3508,6 +3487,73 @@ pub unsafe extern "C" fn note_command(cmd: i32) -> bool {
 #[cfg(test)]
 mod inline_tests {
     use super::*;
+
+    #[test]
+    fn new_styles_bound_utf8_names_and_skip_colliding_numbers() {
+        let list=json::Owned::from_bytes(br#"[{"id":"text-1","name":"New Style"},{"id":"text-3","name":"New Style 2"},{"name":"New Style copy"}]"#).unwrap();
+        let draft = NoteList::Styles
+            .new_entry(list.view(), PlanRef::empty())
+            .unwrap();
+        assert_eq!(draft.view().id(), c"text-2");
+        assert!(draft.view().is(c"name", c"New Style 3"));
+        let copy = NoteList::Styles
+            .new_entry(list.view(), list.view().at(0))
+            .unwrap();
+        assert!(copy.view().is(c"name", c"New Style copy 2"));
+        let base = CString::new(format!("{}🌲", "a".repeat(4049))).unwrap();
+        let capped = style_name(list.view(), &base, true).unwrap();
+        assert_eq!(capped.count_bytes(), 4054);
+        assert!(capped.to_str().unwrap().ends_with(" copy"));
+    }
+
+    #[test]
+    fn style_validation_rejects_duplicate_and_blank_names_without_changing_other_rows() {
+        let list = json::Owned::from_bytes(br#"[{"name":"One"},{"name":"Two"}]"#).unwrap();
+        let mut draft = list.view().at(0).duplicate().unwrap();
+        let form = StyleForm::for_entry(
+            NoteList::Styles,
+            list.view(),
+            Some(0),
+            PlanRef::empty(),
+            draft.edit(),
+        );
+        let mut changes = json::Owned::empty_object();
+        for (name, valid) in [
+            (c" \tTwo", false),
+            (c"  ", false),
+            (c"One", true),
+            (c"  Three  ", true),
+        ] {
+            changes.edit().set_text(c"name", name);
+            let (fill, error) = form.validate(changes.edit());
+            assert_eq!(fill, Some(false));
+            assert_eq!(error.is_none(), valid);
+        }
+        assert!(changes.view().is(c"name", c"Three"));
+        assert!(list.view().at(0).is(c"name", c"One"));
+        assert!(list.view().at(1).is(c"name", c"Two"));
+        changes.edit().set_flag(c"_fill", true);
+        assert_eq!(form.validate(changes.edit()).0, Some(true));
+    }
+
+    #[test]
+    fn restored_styles_keep_custom_names_and_reject_overflow() {
+        let standard = json::Owned::from_bytes(br#"[{"id":"default","size":6}]"#).unwrap();
+        let mut list =
+            json::Owned::from_bytes(br#"[{"id":"default","size":14},{"id":"new","name":"New"}]"#)
+                .unwrap();
+        let restored = restore_standard_styles(standard.view(), list.view()).unwrap();
+        assert_eq!(restored.view().count(), 2);
+        assert_eq!(restored.view().at(0).num(c"size"), 6.);
+        assert!(restored.view().at(1).is(c"name", c"New"));
+        for _ in 2..MAX_NOTE_STYLES {
+            list.edit().append_object();
+        }
+        assert!(restore_standard_styles(standard.view(), list.view()).is_some());
+        list.edit().append_object();
+        assert!(restore_standard_styles(standard.view(), list.view()).is_none());
+        assert_eq!(list.view().at(0).num(c"size"), 14.);
+    }
 
     #[test]
     fn note_commits_only_persistent_fields_and_keeps_manual_sizes() {
