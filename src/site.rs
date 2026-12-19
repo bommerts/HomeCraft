@@ -912,18 +912,31 @@ pub unsafe extern "C" fn site_shape(cmd: i32, a: V, b: V) -> *mut Json {
     return ring;
 }
 
+pub(crate) fn site_material<'a>(
+    lookup: SurfaceLookup<'a>,
+    owner: PlanRef<'a>,
+) -> &'a std::ffi::CStr {
+    let paint = lookup.override_for(owner, c"surface");
+    if !paint.is_empty() {
+        return paint;
+    }
+    let base = owner.text(c"material");
+    if base.is_empty() {
+        c"concrete"
+    } else {
+        base
+    }
+}
+
+/// # Safety
+/// The plan, owner and active catalog must remain readable. The result
+/// borrows the supplied plan or owner, or is the static default.
 #[no_mangle]
 pub unsafe extern "C" fn site_surface(p: *mut Json, o: *mut Json) -> *mut i8 {
-    let paint: *mut i8 = surface_override(p, o, c"surface".as_ptr().cast_mut());
-    return if (*paint as i32) != 0 {
-        paint
-    } else {
-        (if (*text(o, c"material".as_ptr().cast_mut()) as i32) != 0 {
-            text(o, c"material".as_ptr().cast_mut())
-        } else {
-            c"concrete".as_ptr().cast_mut()
-        })
-    };
+    // SAFETY: the source trees stay live through the returned borrow.
+    unsafe { site_material(SurfaceLookup::active(p), PlanRef::from_raw(o)) }
+        .as_ptr()
+        .cast_mut()
 }
 
 pub(crate) fn site_distance(item: PlanRef<'_>) -> f64 {

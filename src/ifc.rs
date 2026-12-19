@@ -1467,239 +1467,356 @@ unsafe fn value_property(w: *mut Writer, name: *mut i8, kind: *mut i8, value: *m
     return n;
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Design {
-    pub name: *mut i8,
-    pub fields: *mut i8,
+/// These property sets are shared by IFC input and output. Their field
+/// names, units and ordering are part of the saved design.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DesignKind {
+    Length,
+    Real,
+    Label,
+    Flag,
 }
-const STAIR_DESIGN: Design = Design { name: c"O3HD_Stair".as_ptr().cast_mut(), fields: c"stype dx dy rrotation dwidth dtread dnosing drise rrisers dlength dbottom dgap douterRadius dinnerRadius rtreadAngle rsplit sturn bdown brailLeft brailRight dskirtInset drailingHeight drailHeight dtreadThickness bopenRisers bclosedBottom bfullHeight bshowArrow ssupport".as_ptr().cast_mut() };
-const DECK_DESIGN: Design = Design { name: c"O3HD_Deck".as_ptr().cast_mut(), fields: c"skind bslab dthickness dheight brailing drailingHeight drailOffset rsteps.edge rsteps.at dsteps.width dsteps.tread dsteps.rise rsteps.count bsteps.railLeft bsteps.railRight sdeckMaterial srailingMaterial srailingStyle dboardWidth dboardGap rboardAngle rborderPlanks bnoBorderAgainstWalls dmaxPlankLength doverhang sjoistSize djoistSpacing bbeams sbeamSize rbeamPlies sbeamPosition dbeamSpacing dbeamEdgeOffset bposts spostSize dpostSpacing bfootings bskirt smaterial".as_ptr().cast_mut() };
-const DECK_EDGE_DESIGN: Design = Design { name: c"O3HD_DeckEdge".as_ptr().cast_mut(), fields: c"dheight dthickness sdeckRail.edge sdeckRail.style ddeckRail.postSpacing bdeckRail.postToBeam slabel".as_ptr().cast_mut() };
-const SLAB_DESIGN: Design = Design { name: c"O3HD_Slab".as_ptr().cast_mut(), fields: c"dfooting.depth dfooting.width dfooting.offset dfooting.chamferWidth dfooting.chamferHeight".as_ptr().cast_mut() };
-const PAVING_DESIGN: Design = Design { name: c"O3HD_Paving".as_ptr().cast_mut(), fields: c"skind sshape dwidth draise dthickness smaterial slabel bcurb dcurbHeight dcurbWidth bspline".as_ptr().cast_mut() };
-const FENCE_DESIGN: Design = Design {
-    name: c"O3HD_Fence".as_ptr().cast_mut(),
-    fields: c"sstyle dheight dpostSpacing bclosed smaterial bsmooth"
-        .as_ptr()
-        .cast_mut(),
+
+#[derive(Clone, Copy)]
+struct Design {
+    name: &'static CStr,
+    fields: &'static [(&'static CStr, DesignKind)],
+}
+
+const STAIR_DESIGN: Design = Design {
+    name: c"O3HD_Stair",
+    fields: &[
+        (c"type", DesignKind::Label),
+        (c"x", DesignKind::Length),
+        (c"y", DesignKind::Length),
+        (c"rotation", DesignKind::Real),
+        (c"width", DesignKind::Length),
+        (c"tread", DesignKind::Length),
+        (c"nosing", DesignKind::Length),
+        (c"rise", DesignKind::Length),
+        (c"risers", DesignKind::Real),
+        (c"length", DesignKind::Length),
+        (c"bottom", DesignKind::Length),
+        (c"gap", DesignKind::Length),
+        (c"outerRadius", DesignKind::Length),
+        (c"innerRadius", DesignKind::Length),
+        (c"treadAngle", DesignKind::Real),
+        (c"split", DesignKind::Real),
+        (c"turn", DesignKind::Label),
+        (c"down", DesignKind::Flag),
+        (c"railLeft", DesignKind::Flag),
+        (c"railRight", DesignKind::Flag),
+        (c"skirtInset", DesignKind::Length),
+        (c"railingHeight", DesignKind::Length),
+        (c"railHeight", DesignKind::Length),
+        (c"treadThickness", DesignKind::Length),
+        (c"openRisers", DesignKind::Flag),
+        (c"closedBottom", DesignKind::Flag),
+        (c"fullHeight", DesignKind::Flag),
+        (c"showArrow", DesignKind::Flag),
+        (c"support", DesignKind::Label),
+    ],
 };
-const TERRAIN_DESIGN: Design = Design { name: c"O3HD_Terrain".as_ptr().cast_mut(), fields: c"ddatum bpad dpadMargin dcontourInterval rprimaryEvery bshowContours blabelContours smaterial sskirtMaterial dskirt squality".as_ptr().cast_mut() };
+const DECK_DESIGN: Design = Design {
+    name: c"O3HD_Deck",
+    fields: &[
+        (c"kind", DesignKind::Label),
+        (c"slab", DesignKind::Flag),
+        (c"thickness", DesignKind::Length),
+        (c"height", DesignKind::Length),
+        (c"railing", DesignKind::Flag),
+        (c"railingHeight", DesignKind::Length),
+        (c"railOffset", DesignKind::Length),
+        (c"steps.edge", DesignKind::Real),
+        (c"steps.at", DesignKind::Real),
+        (c"steps.width", DesignKind::Length),
+        (c"steps.tread", DesignKind::Length),
+        (c"steps.rise", DesignKind::Length),
+        (c"steps.count", DesignKind::Real),
+        (c"steps.railLeft", DesignKind::Flag),
+        (c"steps.railRight", DesignKind::Flag),
+        (c"deckMaterial", DesignKind::Label),
+        (c"railingMaterial", DesignKind::Label),
+        (c"railingStyle", DesignKind::Label),
+        (c"boardWidth", DesignKind::Length),
+        (c"boardGap", DesignKind::Length),
+        (c"boardAngle", DesignKind::Real),
+        (c"borderPlanks", DesignKind::Real),
+        (c"noBorderAgainstWalls", DesignKind::Flag),
+        (c"maxPlankLength", DesignKind::Length),
+        (c"overhang", DesignKind::Length),
+        (c"joistSize", DesignKind::Label),
+        (c"joistSpacing", DesignKind::Length),
+        (c"beams", DesignKind::Flag),
+        (c"beamSize", DesignKind::Label),
+        (c"beamPlies", DesignKind::Real),
+        (c"beamPosition", DesignKind::Label),
+        (c"beamSpacing", DesignKind::Length),
+        (c"beamEdgeOffset", DesignKind::Length),
+        (c"posts", DesignKind::Flag),
+        (c"postSize", DesignKind::Label),
+        (c"postSpacing", DesignKind::Length),
+        (c"footings", DesignKind::Flag),
+        (c"skirt", DesignKind::Flag),
+        (c"material", DesignKind::Label),
+    ],
+};
+const DECK_EDGE_DESIGN: Design = Design {
+    name: c"O3HD_DeckEdge",
+    fields: &[
+        (c"height", DesignKind::Length),
+        (c"thickness", DesignKind::Length),
+        (c"deckRail.edge", DesignKind::Label),
+        (c"deckRail.style", DesignKind::Label),
+        (c"deckRail.postSpacing", DesignKind::Length),
+        (c"deckRail.postToBeam", DesignKind::Flag),
+        (c"label", DesignKind::Label),
+    ],
+};
+const SLAB_DESIGN: Design = Design {
+    name: c"O3HD_Slab",
+    fields: &[
+        (c"footing.depth", DesignKind::Length),
+        (c"footing.width", DesignKind::Length),
+        (c"footing.offset", DesignKind::Length),
+        (c"footing.chamferWidth", DesignKind::Length),
+        (c"footing.chamferHeight", DesignKind::Length),
+    ],
+};
+const PAVING_DESIGN: Design = Design {
+    name: c"O3HD_Paving",
+    fields: &[
+        (c"kind", DesignKind::Label),
+        (c"shape", DesignKind::Label),
+        (c"width", DesignKind::Length),
+        (c"raise", DesignKind::Length),
+        (c"thickness", DesignKind::Length),
+        (c"material", DesignKind::Label),
+        (c"label", DesignKind::Label),
+        (c"curb", DesignKind::Flag),
+        (c"curbHeight", DesignKind::Length),
+        (c"curbWidth", DesignKind::Length),
+        (c"spline", DesignKind::Flag),
+    ],
+};
+const FENCE_DESIGN: Design = Design {
+    name: c"O3HD_Fence",
+    fields: &[
+        (c"style", DesignKind::Label),
+        (c"height", DesignKind::Length),
+        (c"postSpacing", DesignKind::Length),
+        (c"closed", DesignKind::Flag),
+        (c"material", DesignKind::Label),
+        (c"smooth", DesignKind::Flag),
+    ],
+};
+const TERRAIN_DESIGN: Design = Design {
+    name: c"O3HD_Terrain",
+    fields: &[
+        (c"datum", DesignKind::Length),
+        (c"pad", DesignKind::Flag),
+        (c"padMargin", DesignKind::Length),
+        (c"contourInterval", DesignKind::Length),
+        (c"primaryEvery", DesignKind::Real),
+        (c"showContours", DesignKind::Flag),
+        (c"labelContours", DesignKind::Flag),
+        (c"material", DesignKind::Label),
+        (c"skirtMaterial", DesignKind::Label),
+        (c"skirt", DesignKind::Length),
+        (c"quality", DesignKind::Label),
+    ],
+};
 const OPENING_DESIGN: Design = Design {
-    name: c"O3HD_Opening".as_ptr().cast_mut(),
-    fields: c"sstyle bhingeAtB bswingRight bleftHand breversed soperation"
-        .as_ptr()
-        .cast_mut(),
+    name: c"O3HD_Opening",
+    fields: &[
+        (c"style", DesignKind::Label),
+        (c"hingeAtB", DesignKind::Flag),
+        (c"swingRight", DesignKind::Flag),
+        (c"leftHand", DesignKind::Flag),
+        (c"reversed", DesignKind::Flag),
+        (c"operation", DesignKind::Label),
+    ],
 };
 const WALL_DESIGN: Design = Design {
-    name: c"O3HD_Wall".as_ptr().cast_mut(),
-    fields: c"skind dheightB bnoRoomDef bnoLocate".as_ptr().cast_mut(),
+    name: c"O3HD_Wall",
+    fields: &[
+        (c"kind", DesignKind::Label),
+        (c"heightB", DesignKind::Length),
+        (c"noRoomDef", DesignKind::Flag),
+        (c"noLocate", DesignKind::Flag),
+    ],
 };
-const PLANE_DESIGN: Design = Design { name: c"O3HD_RoofPlane".as_ptr().cast_mut(), fields: c"smaterial drafterDepth drafterSpacing dthickness rpitch dbaseHeight dbaseA.x dbaseA.y dbaseB.x dbaseB.y rup.x rup.y".as_ptr().cast_mut() };
-unsafe fn design_field(fields: *mut *mut i8, key: *mut i8) -> i8 {
-    let start: *mut i8 = *fields;
-    if (*start) == 0 {
-        return 0 as i8;
-    }
-    let end: *mut i8 = start.offset(strcspn(start, c" ".as_ptr().cast_mut()) as isize);
-    if end.offset_from(start) <= 1isize || end.offset_from(start) > 64isize {
-        return 0 as i8;
-    }
-    memcpy(
-        key as *mut c_void,
-        start.offset(1isize) as *mut c_void,
-        (end.offset_from(start) - 1isize) as usize,
-    );
-    (*key.offset((end.offset_from(start) - 1isize) as isize)) = 0 as i8;
-    (*fields) = end.offset((((*end as i32) == 32) as i32) as isize);
-    return *start;
-}
+const PLANE_DESIGN: Design = Design {
+    name: c"O3HD_RoofPlane",
+    fields: &[
+        (c"material", DesignKind::Label),
+        (c"rafterDepth", DesignKind::Length),
+        (c"rafterSpacing", DesignKind::Length),
+        (c"thickness", DesignKind::Length),
+        (c"pitch", DesignKind::Real),
+        (c"baseHeight", DesignKind::Length),
+        (c"baseA.x", DesignKind::Length),
+        (c"baseA.y", DesignKind::Length),
+        (c"baseB.x", DesignKind::Length),
+        (c"baseB.y", DesignKind::Length),
+        (c"up.x", DesignKind::Real),
+        (c"up.y", DesignKind::Real),
+    ],
+};
 
-unsafe fn control_points(w: *mut Writer, key: *mut i8, points: *mut Json, elevations: bool) -> i32 {
-    if count(points) == 0 || count(points) > MAX_POINTS || ((*w).failed as i32) != 0 {
-        return 0;
+/// # Safety
+/// The writer owns an open CRT stream for the duration of this call.
+unsafe fn control_points(
+    w: *mut Writer,
+    key: &CStr,
+    points: PlanRef<'_>,
+    elevations: bool,
+) -> Option<i32> {
+    if !(1..=MAX_POINTS).contains(&points.count()) || unsafe { (*w).failed } {
+        return None;
     }
-    let ref_: i32 = begin_entity(w, c"IFCPROPERTYLISTVALUE".as_ptr().cast_mut());
-    fprintf(
-        (*w).file,
-        c"'%s','Plan coordinates in project length units',("
-            .as_ptr()
-            .cast_mut(),
-        key,
-    );
-    {
-        let mut i: i32 = 0;
-        while i < count(points) {
-            {
-                let item: *mut Json = at(points, i);
-                let q: V = if (elevations as i32) != 0 {
-                    pt(item, c"p".as_ptr().cast_mut())
-                } else {
-                    xy(item)
-                };
-                fprintf(
-                    (*w).file,
-                    c"%sIFCLENGTHMEASURE(%.10f),IFCLENGTHMEASURE(%.10f)"
-                        .as_ptr()
-                        .cast_mut(),
-                    if i != 0 {
-                        c",".as_ptr().cast_mut()
-                    } else {
-                        c"".as_ptr().cast_mut()
-                    },
-                    q.x * 0.0254f64,
-                    q.y * 0.0254f64,
-                );
-                if elevations {
-                    fprintf(
-                        (*w).file,
-                        c",IFCLENGTHMEASURE(%.10f)".as_ptr().cast_mut(),
-                        num(item, c"z".as_ptr().cast_mut()) * 0.0254f64,
-                    );
-                }
+    // SAFETY: the file is live. The fixed print formats take a terminated
+    // key followed by one pair or triple of double coordinates per sample.
+    let (file, index) = unsafe {
+        let index = begin_entity(w, c"IFCPROPERTYLISTVALUE".as_ptr().cast_mut());
+        let file = (*w).file;
+        fprintf(
+            file,
+            c"'%s','Plan coordinates in project length units',("
+                .as_ptr()
+                .cast_mut(),
+            key.as_ptr(),
+        );
+        (file, index)
+    };
+    for (i, row) in points.children().enumerate() {
+        let q = if elevations {
+            row.point(c"p")
+        } else {
+            row.xy()
+        };
+        unsafe {
+            if i != 0 {
+                fputc(44, file);
             }
-            i += 1;
+            fprintf(
+                file,
+                c"IFCLENGTHMEASURE(%.10f),IFCLENGTHMEASURE(%.10f)"
+                    .as_ptr()
+                    .cast_mut(),
+                q.x * 0.0254,
+                q.y * 0.0254,
+            );
+            if elevations {
+                fprintf(
+                    file,
+                    c",IFCLENGTHMEASURE(%.10f)".as_ptr().cast_mut(),
+                    row.num(c"z") * 0.0254,
+                );
+            }
         }
     }
-    fputs(c"),$);\n".as_ptr().cast_mut(), (*w).file);
-    return ref_;
+    unsafe { fputs(c"),$);\n".as_ptr().cast_mut(), file) };
+    Some(index)
 }
 
-unsafe fn write_design(w: *mut Writer, target: i32, o: *mut Json, mut spec: Design) {
-    if o.is_null() || target == 0 || ((*w).failed as i32) != 0 {
+enum DesignValue<'a> {
+    Label(&'a CStr),
+    Flag(bool),
+    Number(&'static CStr, f64),
+}
+
+fn design_value<'a>(row: PlanRef<'a>, key: &CStr, kind: DesignKind) -> Option<DesignValue<'a>> {
+    let field = row.property(key);
+    match kind {
+        DesignKind::Label if !field.as_text().is_empty() => {
+            Some(DesignValue::Label(field.as_text()))
+        }
+        DesignKind::Flag if field.kind() == J_BOOL => {
+            Some(DesignValue::Flag(field.scalar_number() != 0.))
+        }
+        DesignKind::Length | DesignKind::Real
+            if field.kind() == NUMBER && field.scalar_number().is_finite() =>
+        {
+            let x = field.scalar_number();
+            Some(if kind == DesignKind::Length {
+                DesignValue::Number(c"IFCLENGTHMEASURE", x * 0.0254)
+            } else {
+                DesignValue::Number(c"IFCREAL", x)
+            })
+        }
+        _ => None,
+    }
+}
+
+/// # Safety
+/// The writer exclusively owns the stream. Keys come from the static
+/// design specifications. User text is quoted by value_property.
+unsafe fn write_design_value(w: *mut Writer, key: &CStr, value: DesignValue<'_>) -> i32 {
+    match value {
+        DesignValue::Label(name) => unsafe {
+            value_property(
+                w,
+                key.as_ptr().cast_mut(),
+                c"IFCLABEL".as_ptr().cast_mut(),
+                name.as_ptr().cast_mut(),
+            )
+        },
+        DesignValue::Flag(on) => unsafe {
+            let id = begin_entity(w, c"IFCPROPERTYSINGLEVALUE".as_ptr().cast_mut());
+            fprintf(
+                (*w).file,
+                c"'%s',$,IFCBOOLEAN(.%c.),$);\n".as_ptr().cast_mut(),
+                key.as_ptr(),
+                if on { 84i32 } else { 70i32 },
+            );
+            id
+        },
+        DesignValue::Number(kind, x) => unsafe {
+            let id = begin_entity(w, c"IFCPROPERTYSINGLEVALUE".as_ptr().cast_mut());
+            fprintf(
+                (*w).file,
+                c"'%s',$,%s(%.12f),$);\n".as_ptr().cast_mut(),
+                key.as_ptr(),
+                kind.as_ptr(),
+                x,
+            );
+            id
+        },
+    }
+}
+
+/// # Safety
+/// The drawing and catalog remain readable during this synchronous export.
+/// The writer is live and has exclusive access to its stream.
+unsafe fn write_design(w: *mut Writer, target: i32, row: PlanRef<'_>, spec: Design) {
+    if row.is_null() || target == 0 || unsafe { (*w).failed } {
         return;
     }
-    let mut items: [i32; 64] = [0; 64];
-    let mut n: i32 = 0;
-    let mut key: [i8; 64] = [0; 64];
-    let mut kind: i8 = 0;
-    'cycle1: while (n < ((size_of::<[i32; 64]>() / size_of::<i32>()) as i32) - 2
-        && ({
-            let value = design_field(&raw mut spec.fields, &raw mut key as *mut i8);
-            kind = value;
-            value
-        } as i32)
-            != 0)
-    {
-        if strcmp(spec.name, PAVING_DESIGN.name) == 0
-            && strcmp(&raw mut key as *mut i8, c"material".as_ptr().cast_mut()) == 0
-        {
-            items[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = value_property(
-                w,
-                &raw mut key as *mut i8,
-                c"IFCLABEL".as_ptr().cast_mut(),
-                site_surface(plan(), o),
-            );
-            {
-                continue 'cycle1;
-            }
+    let mut items = Vec::with_capacity(spec.fields.len() + 2);
+    for &(key, kind) in spec.fields {
+        if items.len() == 62 {
+            break;
         }
-        let x: *mut Json = property(o, &raw mut key as *mut i8);
-        if x.is_null() {
-            {
-                continue 'cycle1;
-            }
-        }
-        if (kind as i32) == 115 && (*str(x) as i32) != 0 {
-            items[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = value_property(
-                w,
-                &raw mut key as *mut i8,
-                c"IFCLABEL".as_ptr().cast_mut(),
-                str(x),
-            );
-        } else if (kind as i32) == 98 && (*x).kind == J_BOOL {
-            items[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = entity!(
-                w,
-                c"IFCPROPERTYSINGLEVALUE".as_ptr().cast_mut(),
-                c"'%s',$,IFCBOOLEAN(.%c.),$".as_ptr().cast_mut(),
-                ((&raw mut key) as *mut i8),
-                (if ((*x).number != 0.0) { 84 } else { 70 })
-            );
-        } else if (((kind as i32) == 100 || (kind as i32) == 114)
-            && (*x).kind == NUMBER
-            && fpclassify(2, 1, -1i32, -2i32, 0, (*x).number as f64) <= 0)
-        {
-            items[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = entity!(
-                w,
-                c"IFCPROPERTYSINGLEVALUE".as_ptr().cast_mut(),
-                c"'%s',$,%s(%.12f),$".as_ptr().cast_mut(),
-                ((&raw mut key) as *mut i8),
-                (if ((kind as i32) == 100) {
-                    c"IFCLENGTHMEASURE".as_ptr().cast_mut()
-                } else {
-                    c"IFCREAL".as_ptr().cast_mut()
-                }),
-                ((*x).number
-                    * (if ((kind as i32) == 100) {
-                        0.0254f64
-                    } else {
-                        1.0f64
-                    }))
-            );
+        let value = if spec.name == PAVING_DESIGN.name && key == c"material" {
+            // SAFETY: the active drawing and its catalog cannot change here.
+            let lookup = unsafe { SurfaceLookup::active(plan()) };
+            Some(DesignValue::Label(site_material(lookup, row)))
+        } else {
+            design_value(row, key, kind)
+        };
+        if let Some(value) = value {
+            items.push(unsafe { write_design_value(w, key, value) });
         }
     }
-    if strcmp(spec.name, TERRAIN_DESIGN.name) == 0 {
-        let border: i32 = control_points(
-            w,
-            c"Perimeter".as_ptr().cast_mut(),
-            get(o, c"perimeter".as_ptr().cast_mut()),
-            false,
-        );
-        let samples: i32 = control_points(
-            w,
-            c"Survey".as_ptr().cast_mut(),
-            get(o, c"points".as_ptr().cast_mut()),
-            true,
-        );
-        if border != 0 {
-            items[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = border;
-        }
-        if samples != 0 {
-            items[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = samples;
-        }
-    } else if strcmp(spec.name, FENCE_DESIGN.name) == 0
-        || strcmp(spec.name, PAVING_DESIGN.name) == 0
-    {
-        let path: i32 = control_points(
-            w,
-            c"Path".as_ptr().cast_mut(),
-            get(o, c"pts".as_ptr().cast_mut()),
-            false,
-        );
-        if path != 0 {
-            items[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = path;
-        }
+    if spec.name == TERRAIN_DESIGN.name {
+        items.extend(unsafe { control_points(w, c"Perimeter", row.field(c"perimeter"), false) });
+        items.extend(unsafe { control_points(w, c"Survey", row.field(c"points"), true) });
+    } else if spec.name == FENCE_DESIGN.name || spec.name == PAVING_DESIGN.name {
+        items.extend(unsafe { control_points(w, c"Path", row.field(c"pts"), false) });
     }
-    if n != 0 {
-        properties(w, target, spec.name, &items[..n as usize]);
+    if !items.is_empty() {
+        unsafe { properties(w, target, spec.name.as_ptr().cast_mut(), &items) }
     }
 }
 
@@ -2090,7 +2207,7 @@ unsafe fn export_opening(
         opening,
     );
     if empty {
-        write_design(w, opening, o, OPENING_DESIGN);
+        write_design(w, opening, PlanRef::from_raw(o), OPENING_DESIGN);
         return;
     }
     let reverse: bool = (door as i32) != 0 && !flag(o, c"swingRight".as_ptr().cast_mut());
@@ -2184,7 +2301,7 @@ unsafe fn export_opening(
     } else {
         (*w).windows += 1;
     }
-    write_design(w, fill, o, OPENING_DESIGN);
+    write_design(w, fill, PlanRef::from_raw(o), OPENING_DESIGN);
     relate(
         w,
         c"IFCRELFILLSELEMENT".as_ptr().cast_mut(),
@@ -2390,9 +2507,9 @@ unsafe fn export_walls(w: *mut Writer, parts: &mut Refs, level: *mut Json, rooms
                     (*w).file,
                 );
                 parts.push(ref_);
-                write_design(w, ref_, obj, WALL_DESIGN);
+                write_design(w, ref_, PlanRef::from_raw(obj), WALL_DESIGN);
                 if deck {
-                    write_design(w, ref_, obj, DECK_EDGE_DESIGN);
+                    write_design(w, ref_, PlanRef::from_raw(obj), DECK_EDGE_DESIGN);
                 }
                 if rail {
                     (*w).railings += 1;
@@ -2884,7 +3001,7 @@ unsafe fn export_roofs(w: *mut Writer, parts: &mut Refs, l: *mut Json) {
                     id(o),
                 );
                 fputs(c",.ROOF.);\n".as_ptr().cast_mut(), (*w).file);
-                write_design(w, slab, o, PLANE_DESIGN);
+                write_design(w, slab, PlanRef::from_raw(o), PLANE_DESIGN);
                 slabs.push(slab);
                 (*w).roofs += 1;
             }
@@ -3229,7 +3346,7 @@ unsafe fn finish_stair(w: *mut Writer, parts: &mut Refs, s: &mut StairParts) {
         != 0
         && s.parts.len() == 1
     {
-        write_design(w, s.parts[0], s.o, STAIR_DESIGN);
+        write_design(w, s.parts[0], PlanRef::from_raw(s.o), STAIR_DESIGN);
         parts.push(s.parts[0]);
     } else {
         #[repr(C)]
@@ -3327,7 +3444,7 @@ unsafe fn finish_stair(w: *mut Writer, parts: &mut Refs, s: &mut StairParts) {
             STAIRS[k as usize].kind,
         );
         if !s.deck {
-            write_design(w, whole, s.o, STAIR_DESIGN);
+            write_design(w, whole, PlanRef::from_raw(s.o), STAIR_DESIGN);
         }
         group(w, whole, &mut s.parts, false);
         parts.push(whole);
@@ -3480,7 +3597,7 @@ unsafe fn export_decks(w: *mut Writer, parts: &mut Refs, l: *mut Json, rooms: *m
                 );
                 fputs(c",.FLOOR.);\n".as_ptr().cast_mut(), (*w).file);
                 parts.push(ref_);
-                write_design(w, ref_, d.cfg, DECK_DESIGN);
+                write_design(w, ref_, PlanRef::from_raw(d.cfg), DECK_DESIGN);
                 export_finish(w, ref_, o, d.surface_slot);
                 (*w).decks += 1;
                 export_rail(w, parts, o, d.rails, base, true);
@@ -3641,7 +3758,7 @@ unsafe fn export_slab(w: *mut Writer, parts: &mut Refs, slab: *mut Json) {
     parts.push(ref_);
     (*w).slabs += 1;
     export_finish(w, ref_, slab, c"surface".as_ptr().cast_mut());
-    write_design(w, ref_, slab, SLAB_DESIGN);
+    write_design(w, ref_, PlanRef::from_raw(slab), SLAB_DESIGN);
     let width: f64 = num(edge, c"width".as_ptr().cast_mut());
     let extra: f64 = num(edge, c"depth".as_ptr().cast_mut()) - depth;
     let offset: f64 = num(edge, c"offset".as_ptr().cast_mut());
@@ -4334,7 +4451,7 @@ unsafe fn export_site(w: *mut Writer, field: Option<TerrainView<'_>>) {
                 );
                 fputs(c",.USERDEFINED.);\n".as_ptr().cast_mut(), (*w).file);
                 parts.push(slab);
-                write_design(w, slab, o, PAVING_DESIGN);
+                write_design(w, slab, PlanRef::from_raw(o), PAVING_DESIGN);
                 (*w).paving += 1;
             }
             i += 1;
@@ -4422,7 +4539,7 @@ unsafe fn export_site(w: *mut Writer, field: Option<TerrainView<'_>>) {
                 );
                 fputs(c",.USERDEFINED.);\n".as_ptr().cast_mut(), (*w).file);
                 parts.push(ref_);
-                write_design(w, ref_, o, FENCE_DESIGN);
+                write_design(w, ref_, PlanRef::from_raw(o), FENCE_DESIGN);
                 (*w).fences += 1;
             }
             i += 1;
@@ -4816,7 +4933,7 @@ unsafe fn building_model(
         write_design(
             &raw mut w,
             w.site,
-            get(plan(), c"terrain".as_ptr().cast_mut()),
+            PlanRef::from_raw(plan()).field(c"terrain"),
             TERRAIN_DESIGN,
         );
     }
@@ -7653,211 +7770,134 @@ fn wall_entity<'file>(e: Entity<'file>) -> bool {
             && !eq(arg(e, 4), c"'FENCE'"));
 }
 
-unsafe fn read_control_points<'file>(
-    s: &mut Step<'file>,
-    list: Value<'file>,
-    survey: bool,
-) -> *mut Json {
-    let a: *mut Json = node(ARRAY);
-    let size: i32 = if (survey as i32) != 0 { 3 } else { 2 };
-    let mut k: i32 = 0;
-    let mut x: [f64; 3] = [0.0; 3];
-    for t in child_tokens(list) {
-        if s.budget.exhausted() || s.vertices > 100000 || !eq(t, c"IFCLENGTHMEASURE") {
-            drop(a);
-            return null_mut::<Json>();
+fn read_control_points(s: &mut Step<'_>, list: Value<'_>, survey: bool) -> Option<json::Owned> {
+    let size = if survey { 3 } else { 2 };
+    let mut points = json::Owned::empty_array();
+    let mut sample = [0.; 3];
+    let mut k = 0;
+    for value in list.children() {
+        if s.budget.exhausted() || s.vertices > 100_000 || !eq(value, c"IFCLENGTHMEASURE") {
+            return None;
         }
         s.budget.charge();
-        x[{
-            let old = k;
-            k += 1;
-            old
-        } as usize] = real(t) * s.scale;
-        if k == size {
-            if count(a) >= MAX_POINTS {
-                drop(a);
-                return null_mut::<Json>();
-            }
-            let q: V = sub(v(x[0], x[1]), s.shift);
-            if fabs(q.x) > 10000000.0f64 || fabs(q.y) > 10000000.0f64 || fabs(x[2]) > 10000000.0f64
-            {
-                drop(a);
-                return null_mut::<Json>();
-            }
-            if survey {
-                let sample: *mut Json = push(a, node(OBJECT));
-                assign_entity_id(sample, c"points".as_ptr().cast_mut());
-                setpt(sample, c"p".as_ptr().cast_mut(), q);
-                setnum(sample, c"z".as_ptr().cast_mut(), x[2]);
-            } else {
-                push(a, point(q));
-            }
-            k = 0;
-            s.vertices += 1;
+        sample[k] = real(value) * s.scale;
+        k += 1;
+        if k < size {
+            continue;
         }
+        if points.view().count() >= MAX_POINTS {
+            return None;
+        }
+        let q = sub(v(sample[0], sample[1]), s.shift);
+        if q.x.abs() > 1e7 || q.y.abs() > 1e7 || sample[2].abs() > 1e7 {
+            return None;
+        }
+        if survey {
+            let mut sample_row = json::Owned::empty_object();
+            let mut row = sample_row.edit();
+            row.set_text(c"id", &entity_name(b'p'));
+            row.set_point(c"p", q);
+            row.set_number(c"z", sample[2]);
+            points.edit().append_owned(sample_row);
+        } else {
+            points.edit().append_owned(owned_point(q));
+        }
+        k = 0;
+        s.vertices += 1;
     }
-    if k != 0 || count(a) == 0 {
-        drop(a);
-        return null_mut::<Json>();
-    }
-    return a;
+    (k == 0 && points.view().count() > 0).then_some(points)
 }
 
-unsafe fn read_design<'file>(
+fn read_design_value(
+    s: &Step<'_>,
+    key: &CStr,
+    kind: DesignKind,
+    data: Value<'_>,
+) -> Option<json::Owned> {
+    match kind {
+        DesignKind::Length | DesignKind::Real => {
+            let mut x = match kind {
+                DesignKind::Length if eq(data, c"IFCLENGTHMEASURE") => real(data) * s.scale,
+                DesignKind::Real if eq(data, c"IFCREAL") => real(data),
+                _ => return None,
+            };
+            match key.to_bytes() {
+                b"x" | b"baseA.x" | b"baseB.x" => x -= s.shift.x,
+                b"y" | b"baseA.y" | b"baseB.y" => x -= s.shift.y,
+                _ => {}
+            }
+            (x.abs() <= 1e7).then(|| json::Owned::number(x))
+        }
+        DesignKind::Flag if eq(data, c"IFCBOOLEAN") => {
+            Some(json::Owned::boolean(eq(unpack(data), c".T.")))
+        }
+        DesignKind::Label if eq(data, c"IFCLABEL") => {
+            let mut caption = [0; 1024];
+            label(unpack(data), &mut caption);
+            Some(json::Owned::text(fixed_cstr(&caption)))
+        }
+        _ => None,
+    }
+}
+
+fn read_design<'file>(
     s: &mut Step<'file>,
     e: Entity<'file>,
-    o: *mut Json,
+    mut row: PlanEdit<'_>,
     spec: Design,
 ) -> bool {
-    let mut name: [i8; 1024] = [0; 1024];
-    {
-        let mut i: i32 = e.associations();
-        'cycle1: while i != 0 && !s.budget.exhausted() {
-            {
-                s.budget.charge();
-                let ps: Entity<'file> = association(s, i).set;
-                if !isa(ps, c"IFCPROPERTYSET") {
-                    {
-                        i = association(s, i).next;
-                        continue 'cycle1;
-                    }
-                }
-                label(arg(ps, 2), &mut name);
-                if !(strcmp(&raw mut name as *mut i8, spec.name) == 0) {
-                    {
-                        i = association(s, i).next;
-                        continue 'cycle1;
-                    }
-                }
-                let values: Value<'file> = arg(ps, 4);
-                let mut n: i32 = 0;
-                'cycle2: for t in child_tokens(values) {
-                    if {
-                        n += 1;
-                        n
-                    } > 64
-                        || s.budget.exhausted()
-                    {
-                        break 'cycle2;
-                    }
-                    let prop: Entity<'file> = lookup(s, t);
-                    label(arg(prop, 0), &mut name);
-                    let data: Value<'file> = arg(prop, 2);
-                    if isa(prop, c"IFCPROPERTYLISTVALUE") {
-                        let terrain: bool = strcmp(spec.name, TERRAIN_DESIGN.name) == 0;
-                        let survey: bool = (terrain as i32) != 0
-                            && strcmp(&raw mut name as *mut i8, c"Survey".as_ptr().cast_mut()) == 0;
-                        let path: bool =
-                            strcmp(&raw mut name as *mut i8, c"Path".as_ptr().cast_mut()) == 0
-                                && (strcmp(spec.name, PAVING_DESIGN.name) == 0
-                                    || strcmp(spec.name, FENCE_DESIGN.name) == 0);
-                        if ((terrain as i32) != 0
-                            && strcmp(&raw mut name as *mut i8, c"Perimeter".as_ptr().cast_mut())
-                                == 0)
-                            || (survey as i32) != 0
-                            || (path as i32) != 0
-                        {
-                            let q: *mut Json = read_control_points(s, data, survey);
-                            if count(q)
-                                >= (if (survey as i32) != 0 {
-                                    1
-                                } else {
-                                    (if (path as i32) != 0 { 2 } else { 3 })
-                                })
-                            {
-                                put(
-                                    o,
-                                    if (survey as i32) != 0 {
-                                        c"points".as_ptr().cast_mut()
-                                    } else {
-                                        (if (path as i32) != 0 {
-                                            c"pts".as_ptr().cast_mut()
-                                        } else {
-                                            c"perimeter".as_ptr().cast_mut()
-                                        })
-                                    },
-                                    q,
-                                );
-                            } else {
-                                drop(q);
-                            }
-                        }
-                        continue 'cycle2;
-                    }
-                    if !isa(prop, c"IFCPROPERTYSINGLEVALUE") {
-                        continue 'cycle2;
-                    }
-                    let mut fields: *mut i8 = spec.fields;
-                    if strcmp(spec.name, PAVING_DESIGN.name) == 0
-                        && strcmp(&raw mut name as *mut i8, c"smooth".as_ptr().cast_mut()) == 0
-                    {
-                        strcpy(&raw mut name as *mut i8, c"spline".as_ptr().cast_mut());
-                    }
-                    let mut key: [i8; 64] = [0; 64];
-                    let mut kind: i8 = 0;
-                    'cycle3: while ({
-                        let value = design_field(&raw mut fields, &raw mut key as *mut i8);
-                        kind = value;
-                        value
-                    } as i32)
-                        != 0
-                    {
-                        if !(strcmp(&raw mut name as *mut i8, &raw mut key as *mut i8) == 0) {
-                            {
-                                continue 'cycle3;
-                            }
-                        }
-                        let mut v0: *mut Json = null_mut::<Json>();
-                        if ((kind as i32) == 100 && (eq(data, c"IFCLENGTHMEASURE") as i32) != 0)
-                            || ((kind as i32) == 114 && (eq(data, c"IFCREAL") as i32) != 0)
-                        {
-                            let mut x: f64 = real(data)
-                                * (if (kind as i32) == 100 {
-                                    s.scale
-                                } else {
-                                    1.0f64
-                                });
-                            if strcmp(&raw mut key as *mut i8, c"x".as_ptr().cast_mut()) == 0
-                                || strcmp(&raw mut key as *mut i8, c"baseA.x".as_ptr().cast_mut())
-                                    == 0
-                                || strcmp(&raw mut key as *mut i8, c"baseB.x".as_ptr().cast_mut())
-                                    == 0
-                            {
-                                x -= s.shift.x;
-                            }
-                            if strcmp(&raw mut key as *mut i8, c"y".as_ptr().cast_mut()) == 0
-                                || strcmp(&raw mut key as *mut i8, c"baseA.y".as_ptr().cast_mut())
-                                    == 0
-                                || strcmp(&raw mut key as *mut i8, c"baseB.y".as_ptr().cast_mut())
-                                    == 0
-                            {
-                                x -= s.shift.y;
-                            }
-                            if fabs(x) > 10000000.0f64 {
-                                break 'cycle3;
-                            }
-                            v0 = node(NUMBER);
-                            (*v0).number = x;
-                        } else if (kind as i32) == 98 && (eq(data, c"IFCBOOLEAN") as i32) != 0 {
-                            v0 = node(J_BOOL);
-                            (*v0).number = eq(unpack(data), c".T.") as i32 as f64;
-                        } else if (kind as i32) == 115 && (eq(data, c"IFCLABEL") as i32) != 0 {
-                            let mut caption: [i8; 1024] = [0; 1024];
-                            label(unpack(data), &mut caption);
-                            v0 = string_value(&raw mut caption as *mut i8);
-                        }
-                        if !v0.is_null() {
-                            assign_property(o, &raw mut key as *mut i8, v0);
-                        }
-                        break 'cycle3;
-                    }
-                }
-                return true;
-            }
-            i = association(s, i).next;
+    let mut name = [0; 1024];
+    let mut index = e.associations();
+    while index != 0 && !s.budget.exhausted() {
+        s.budget.charge();
+        let Association { set, next } = association(s, index);
+        index = next;
+        if !isa(set, c"IFCPROPERTYSET") {
+            continue;
         }
+        label(arg(set, 2), &mut name);
+        if fixed_cstr(&name) != spec.name {
+            continue;
+        }
+        for value in arg(set, 4).children().take(64) {
+            if s.budget.exhausted() {
+                break;
+            }
+            let prop = lookup(s, value);
+            label(arg(prop, 0), &mut name);
+            let title = fixed_cstr(&name);
+            let data = arg(prop, 2);
+            if isa(prop, c"IFCPROPERTYLISTVALUE") {
+                let (key, minimum) = match (spec.name.to_bytes(), title.to_bytes()) {
+                    (b"O3HD_Terrain", b"Perimeter") => (c"perimeter", 3),
+                    (b"O3HD_Terrain", b"Survey") => (c"points", 1),
+                    (b"O3HD_Paving" | b"O3HD_Fence", b"Path") => (c"pts", 2),
+                    _ => continue,
+                };
+                if let Some(points) = read_control_points(s, data, minimum == 1) {
+                    if points.view().count() >= minimum {
+                        row.replace(key, points)
+                    }
+                }
+                continue;
+            }
+            if !isa(prop, c"IFCPROPERTYSINGLEVALUE") {
+                continue;
+            }
+            let name = if spec.name == PAVING_DESIGN.name && title == c"smooth" {
+                c"spline"
+            } else {
+                title
+            };
+            if let Some(&(key, kind)) = spec.fields.iter().find(|(key, _)| *key == name) {
+                if let Some(v) = read_design_value(s, key, kind, data) {
+                    row.replace_property(key, Some(v));
+                }
+            }
+        }
+        return true;
     }
-    return false;
+    false
 }
 
 unsafe fn read_layer<'file>(
@@ -8391,13 +8431,13 @@ unsafe fn import_wall<'file>(
                         c"railing".as_ptr().cast_mut(),
                     );
                 }
-                read_design(s, e, obj, WALL_DESIGN);
+                read_design(s, e, PlanEdit::from_raw(obj), WALL_DESIGN);
                 if is(
                     obj,
                     c"kind".as_ptr().cast_mut(),
                     c"deck-railing".as_ptr().cast_mut(),
                 ) {
-                    read_design(s, e, obj, DECK_EDGE_DESIGN);
+                    read_design(s, e, PlanEdit::from_raw(obj), DECK_EDGE_DESIGN);
                 }
                 if arc {
                     let c: *mut Json = put(obj, c"curve".as_ptr().cast_mut(), node(OBJECT));
@@ -8789,45 +8829,28 @@ unsafe fn import_space<'file>(
     return true;
 }
 
-unsafe fn import_stair<'file>(
+fn import_stair<'file>(
     s: &mut Step<'file>,
-    p: *mut Json,
+    mut plan: PlanEdit<'_>,
     e: Entity<'file>,
-    l: &Floor<'file>,
+    floor: &Floor<'file>,
 ) -> bool {
-    let stair: *mut Json = node(OBJECT);
-    let known: bool = read_design(s, e, stair, STAIR_DESIGN);
-    let mut valid: bool = false;
-    {
-        let mut i: i32 = 0;
-        while (i < stair_types.len() as i32) {
-            if is(
-                stair,
-                c"type".as_ptr().cast_mut(),
-                stair_types[i as usize].as_ptr(),
-            ) {
-                valid = true;
-            }
-            i += 1;
-        }
-    }
-    if !known
-        || !valid
-        || get(stair, c"x".as_ptr().cast_mut()).is_null()
-        || get(stair, c"y".as_ptr().cast_mut()).is_null()
-    {
-        drop(stair);
+    let mut stair = json::Owned::empty_object();
+    if !read_design(s, e, stair.edit(), STAIR_DESIGN) {
         return false;
     }
-    setstr(
-        stair,
-        c"levelId".as_ptr().cast_mut(),
-        l.id.as_ptr().cast_mut(),
-    );
-    assign_entity_id(stair, c"stairs".as_ptr().cast_mut());
-    read_entity_id(&mut PlanEdit::from_raw(stair), e, c"ifcGuid");
-    push(ensure(p, c"stairs".as_ptr().cast_mut(), ARRAY), stair);
-    return true;
+    let data = stair.view();
+    if !stair_types.iter().any(|name| data.is(c"type", name.text()))
+        || !data.has(c"x")
+        || !data.has(c"y")
+    {
+        return false;
+    }
+    let mut row = stair.edit();
+    row.set_text(c"levelId", &floor.id);
+    row.set_text(c"id", &entity_name(b's'));
+    read_entity_id(&mut row, e, c"ifcGuid");
+    plan.ensure_array(c"stairs").append_owned(stair)
 }
 
 unsafe fn import_finish<'file>(
@@ -9062,7 +9085,7 @@ unsafe fn import_slab<'file>(
             },
         );
         read_entity_id(&mut PlanEdit::from_raw(tag), e, c"ifcPlatformGuid");
-        read_design(s, e, cfg, DECK_DESIGN);
+        read_design(s, e, PlanEdit::from_raw(cfg), DECK_DESIGN);
         setnum(
             cfg,
             c"height".as_ptr().cast_mut(),
@@ -9165,11 +9188,11 @@ unsafe fn import_slab<'file>(
             c"material".as_ptr().cast_mut(),
             c"roof-shingle-charcoal".as_ptr().cast_mut(),
         );
-        read_design(s, e, obj, PLANE_DESIGN);
+        read_design(s, e, PlanEdit::from_raw(obj), PLANE_DESIGN);
         profile_cuts(s, g, obj, null_mut::<Json>());
     } else if foundation {
         setnum(obj, c"top".as_ptr().cast_mut(), top - l.elevation);
-        read_design(s, e, obj, SLAB_DESIGN);
+        read_design(s, e, PlanEdit::from_raw(obj), SLAB_DESIGN);
         import_finish(s, p, e, obj, c"surface".as_ptr().cast_mut());
         profile_cuts(s, g, obj, p);
     } else if deck {
@@ -9187,7 +9210,7 @@ unsafe fn import_slab<'file>(
                 })
             },
         );
-        read_design(s, e, obj, DECK_DESIGN);
+        read_design(s, e, PlanEdit::from_raw(obj), DECK_DESIGN);
         import_finish(
             s,
             p,
@@ -9216,7 +9239,7 @@ unsafe fn import_slab<'file>(
             c"kind".as_ptr().cast_mut(),
             c"patio".as_ptr().cast_mut(),
         );
-        if !read_design(s, e, obj, PAVING_DESIGN) {
+        if !read_design(s, e, PlanEdit::from_raw(obj), PAVING_DESIGN) {
             setnum(obj, c"raise".as_ptr().cast_mut(), top - grade_height(p));
         }
     }
@@ -9319,79 +9342,64 @@ unsafe fn import_object<'file>(
     return true;
 }
 
-unsafe fn import_fence<'file>(s: &mut Step<'file>, p: *mut Json, e: Entity<'file>) -> bool {
-    let obj: *mut Json = node(OBJECT);
-    setstr(
-        obj,
-        c"style".as_ptr().cast_mut(),
-        c"privacy".as_ptr().cast_mut(),
-    );
-    setnum(obj, c"height".as_ptr().cast_mut(), 72.0f64);
-    setnum(obj, c"postSpacing".as_ptr().cast_mut(), 96.0f64);
-    if !read_design(s, e, obj, FENCE_DESIGN) || count(get(obj, c"pts".as_ptr().cast_mut())) < 2 {
-        drop(obj);
+fn import_fence<'file>(s: &mut Step<'file>, mut plan: PlanEdit<'_>, e: Entity<'file>) -> bool {
+    let mut fence = json::Owned::empty_object();
+    let mut row = fence.edit();
+    row.set_text(c"style", c"privacy");
+    row.set_number(c"height", 72.);
+    row.set_number(c"postSpacing", 96.);
+    if !read_design(s, e, row.reborrow(), FENCE_DESIGN) || row.view().field(c"pts").count() < 2 {
         return false;
     }
-    assign_entity_id(obj, c"fences".as_ptr().cast_mut());
-    read_entity_id(&mut PlanEdit::from_raw(obj), e, c"ifcGuid");
-    push(ensure(p, c"fences".as_ptr().cast_mut(), ARRAY), obj);
-    return true;
+    row.set_text(c"id", &entity_name(b'f'));
+    read_entity_id(&mut row, e, c"ifcGuid");
+    plan.ensure_array(c"fences").append_owned(fence)
 }
 
-unsafe fn import_site<'file>(s: &mut Step<'file>, p: *mut Json) {
-    let e: Entity<'file> = s.site;
+fn import_site<'file>(s: &mut Step<'file>, mut plan: PlanEdit<'_>) {
+    let e = s.site;
     if e.is_null() {
         return;
     }
-    let mut f: Frame = IDENTITY;
+    let mut f = IDENTITY;
     if !eq(arg(e, 5), c"$") && !placement(s, &mut f, link_to(s, e, 5), 0) {
         return;
     }
     f.start.x -= s.shift.x;
     f.start.y += s.shift.y;
-    let terrain: *mut Json = node(OBJECT);
-    if (read_design(s, e, terrain, TERRAIN_DESIGN) as i32) != 0
-        && count(get(terrain, c"perimeter".as_ptr().cast_mut())) >= 3
+    let mut terrain = json::Owned::empty_object();
+    if read_design(s, e, terrain.edit(), TERRAIN_DESIGN)
+        && terrain.view().field(c"perimeter").count() >= 3
     {
-        put(p, c"terrain".as_ptr().cast_mut(), terrain);
-    } else {
-        drop(terrain);
+        plan.replace(c"terrain", terrain);
     }
-    let reps: Value<'file> = shape_reps(s, e);
-    'cycle1: for t in child_tokens(reps) {
+    for t in shape_reps(s, e).children() {
         if s.budget.exhausted() {
-            break 'cycle1;
+            break;
         }
-        let rep: Entity<'file> = lookup(s, t);
+        let rep = lookup(s, t);
         if !eq(arg(rep, 1), c"'FootPrint'") {
-            continue 'cycle1;
+            continue;
         }
-        let list: Value<'file> = arg(rep, 3);
-        'cycle2: for pt0 in child_tokens(list) {
+        for point in arg(rep, 3).children() {
             if s.budget.exhausted()
                 || s.vertices > 100000
-                || count(get(p, c"propertyLines".as_ptr().cast_mut())) >= MAX_PRODUCTS
+                || plan.view().field(c"propertyLines").count() >= MAX_PRODUCTS
             {
-                break 'cycle2;
+                break;
             }
-            let mut path: Curve = Curve::default();
-            curve_items(s, lookup(s, pt0), f, &mut path, 0);
-            if !path.failed && path.points.len() >= 2 {
-                let mut corners: &[V3] = &path.points;
-                let closed: bool = corners.len() >= 4
-                    && dist(flat(corners[0]), flat(corners[corners.len() - 1])) < 0.001f64;
-                if closed {
-                    corners = &corners[..corners.len() - 1];
-                }
-                let line0: *mut Json =
-                    create(p, c"propertyLines".as_ptr().cast_mut(), null_mut::<i8>());
-                let pts: *mut Json = put(line0, c"pts".as_ptr().cast_mut(), node(ARRAY));
-                for &corner in corners {
-                    push(pts, point(flat(corner)));
-                }
-                setbool(line0, c"closed".as_ptr().cast_mut(), closed);
-                s.vertices += path.points.len() as i32;
+            let mut path = Curve::default();
+            curve_items(s, lookup(s, point), f, &mut path, 0);
+            if path.failed || path.points.len() < 2 {
+                continue;
             }
+            let pts = &path.points;
+            let closed = pts.len() >= 4 && dist(flat(pts[0]), flat(pts[pts.len() - 1])) < 0.001;
+            let corners = &pts[..pts.len() - usize::from(closed)];
+            let mut line = plan.append_entity(c"propertyLines", None);
+            line.replace(c"pts", owned_ring(corners.iter().copied().map(flat)));
+            line.set_flag(c"closed", closed);
+            s.vertices += pts.len() as i32;
         }
     }
 }
@@ -9618,7 +9626,7 @@ unsafe fn import_opening<'file>(
             }
         }
     }
-    read_design(s, e, o, OPENING_DESIGN);
+    read_design(s, e, PlanEdit::from_raw(o), OPENING_DESIGN);
     if !opening.is_null() {
         opening.set_consumed(true);
     }
@@ -9720,7 +9728,7 @@ unsafe fn convert<'file>(s: &mut Step<'file>, p: *mut Json, skipped: &mut i32) -
     if !heal_walls(s, p) {
         return false;
     }
-    import_site(s, p);
+    import_site(s, PlanEdit::from_raw(p));
     {
         let mut i: i32 = 0;
         'cycle2: while i < item_count(s) {
@@ -9760,7 +9768,7 @@ unsafe fn convert<'file>(s: &mut Step<'file>, p: *mut Json, skipped: &mut i32) -
                     }
                 }
                 if fence {
-                    e.set_consumed(import_fence(s, p, e));
+                    e.set_consumed(import_fence(s, PlanEdit::from_raw(p), e));
                     {
                         i += 1;
                         continue 'cycle2;
@@ -9783,7 +9791,7 @@ unsafe fn convert<'file>(s: &mut Step<'file>, p: *mut Json, skipped: &mut i32) -
                 }
                 let l = floors.floor_mut(e, g.body.start.z);
                 if stair {
-                    e.set_consumed(import_stair(s, p, e, l));
+                    e.set_consumed(import_stair(s, PlanEdit::from_raw(p), e, l));
                 } else if g.n() >= 3 {
                     e.set_consumed(
                         (if (slab as i32) != 0 {
@@ -10324,6 +10332,54 @@ mod tests {
         }
         assert_eq!(step.omissions.len(), 25);
         assert_eq!(step.omissions[24].0, "Other");
+    }
+
+    #[test]
+    fn design_properties_reject_wrong_types_and_partial_coordinate_sets() {
+        let designs = [
+            STAIR_DESIGN,
+            DECK_DESIGN,
+            DECK_EDGE_DESIGN,
+            SLAB_DESIGN,
+            PAVING_DESIGN,
+            FENCE_DESIGN,
+            TERRAIN_DESIGN,
+            OPENING_DESIGN,
+            WALL_DESIGN,
+            PLANE_DESIGN,
+        ];
+        assert_eq!(designs.iter().map(|d| d.fields.len()).sum::<usize>(), 130);
+        for design in designs {
+            let mut keys = HashSet::new();
+            assert!(design.fields.len() <= 62);
+            assert!(design
+                .fields
+                .iter()
+                .all(|(name, _)| keys.insert(*name) && name.count_bytes() <= 63));
+        }
+        let source = file(
+            "",
+            concat!(
+                "#1=A((IFCLENGTHMEASURE(12.),IFCLENGTHMEASURE(24.)),",
+                "(IFCLENGTHMEASURE(12.),IFCLENGTHMEASURE(24.),IFCLENGTHMEASURE(36.)),",
+                "IFCBOOLEAN(.T.),IFCREAL(10000001.),IFCLENGTHMEASURE(27.));"
+            ),
+        );
+        let index = part21::parse(&source).unwrap();
+        let mut s = Step::start(&index, 16);
+        s.scale = 0.5;
+        s.shift = v(2., 4.);
+        let e = s.item(0);
+        assert!(read_control_points(&mut s, arg(e, 0), true).is_none());
+        let survey = read_control_points(&mut s, arg(e, 1), true).unwrap();
+        let point = survey.view().at(0);
+        assert_eq!(point.point(c"p").x, 4.);
+        assert_eq!(point.point(c"p").y, 8.);
+        assert_eq!(point.num(c"z"), 18.);
+        assert!(read_design_value(&s, c"x", DesignKind::Length, arg(e, 2)).is_none());
+        assert!(read_design_value(&s, c"pitch", DesignKind::Real, arg(e, 3)).is_none());
+        let v = read_design_value(&s, c"baseB.x", DesignKind::Length, arg(e, 4)).unwrap();
+        assert_eq!(v.view().as_number(0.), 11.5);
     }
 
     #[test]
