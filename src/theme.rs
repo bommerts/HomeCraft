@@ -1472,6 +1472,7 @@ impl Drop for ReportRedraw<'_> {
 
 #[derive(Clone, Copy)]
 pub(crate) enum ReportEvent {
+    Return,
     Changed,
     EndEdit,
     Click { row: i32, column: i32, twice: bool },
@@ -1774,6 +1775,7 @@ impl<'a> ReportList<'a> {
         }
         match code {
             -101 => Some(ReportEvent::Changed),
+            -4 => Some(ReportEvent::Return),
             -180 | -108 => Some(ReportEvent::EndEdit),
             -2 | -3 => {
                 let a = lp as *const tagNMITEMACTIVATE;
@@ -1888,6 +1890,23 @@ impl ReportList<'_> {
             SendMessageW(self.grid, 4096 + 3, slot, raw as i64);
         }
         self.live()
+    }
+
+    pub(crate) fn align_numbers(self, columns: std::ops::Range<usize>) {
+        let mut format = tagLVCOLUMNW {
+            mask: 1,
+            fmt: 1,
+            ..Default::default()
+        };
+        for index in columns {
+            if !self.live() {
+                return;
+            }
+            // SAFETY: LVM_SETCOLUMNW copies only the right alignment flag.
+            unsafe {
+                SendMessageW(self.grid, 4096 + 96, index as u64, &raw mut format as i64);
+            }
+        }
     }
 
     pub(crate) fn set_column(self, index: i32, name: &[u16]) {

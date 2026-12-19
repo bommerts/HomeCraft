@@ -8709,6 +8709,11 @@ static int inspect_area_summary(HWND h) {
     child_click(rooms, 0, true);
     return IDOK;
 }
+static int change_area_type(HWND h) {
+    Json *edits = ensure(plan(), "roomTypeEdits", OBJECT);
+    setstr(ensure(edits, "garage", OBJECT), "label", "Changed since opening");
+    return inspect_area_summary(h);
+}
 static void area_commands(void) {
     command(NEW_PLAN);
     Json *p = plan();
@@ -8741,6 +8746,11 @@ static void area_commands(void) {
     expect_step((DialogStep){235, L"Area Summary", NULL, NULL});
     command(AREA_LIST);
     CHECK(!app.level && json_stamp(0, p) == stamp && app.doc.current == step);
+    expect_step((DialogStep){235, L"Area Summary", NULL, change_area_type});
+    command(AREA_LIST);
+    CHECK(!app.level && app.doc.current == step && is(property(p, "roomTypeEdits.garage"), "label", "Changed since opening"));
+    unset(p, "roomTypeEdits");
+    CHECK(json_stamp(0, p) == stamp);
     expect_step((DialogStep){235, L"Area Summary", NULL, inspect_area_summary});
     command(AREA_LIST);
     CHECK(app.level == 1 && app.view == PLAN_VIEW && app.tool == SELECT_TOOL);

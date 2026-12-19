@@ -2044,41 +2044,43 @@ fn accumulate(row: &mut PlanEdit<'_>, field: &CStr, amount: f64) {
     row.set_number(field, total);
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn room_summary() -> *mut Json {
-    let result = node(OBJECT);
-    let floors = put(result, native(c"floors"), node(ARRAY));
-    let levels = get(plan(), native(c"levels"));
-    for i in 0..count(levels) {
-        let l = at(levels, i);
-        let level = PlanRef::from_raw(l);
-        let floor0 = push(floors, node(OBJECT));
-        let rooms = put(floor0, native(c"rooms"), node(ARRAY));
-        let mut floor = PlanEdit::from_raw(floor0);
-        floor.set_text(c"id", level.id());
-        floor.set_text(c"name", level.text(c"name"));
-        let graph = DetectedFaces::new(PlanRef::from_raw(plan()), PlanRef::from_raw(l).id());
+pub(crate) fn room_areas(library: PlanRef, drawing: PlanRef) -> json::Owned {
+    let mut summary = json::Owned::empty_object();
+    summary
+        .edit()
+        .replace(c"floors", json::Owned::empty_array());
+    let profiles = RoomProfiles::new(library, library, drawing);
+    let units = plan_units(drawing);
+    let tags = drawing.field(c"roomTags");
+    for level in drawing.field(c"levels").children() {
+        let mut floor = json::Owned::empty_object();
+        floor.edit().replace(c"rooms", json::Owned::empty_array());
+        floor.edit().set_text(c"id", level.id());
+        floor.edit().set_text(c"name", level.text(c"name"));
+        let graph = DetectedFaces::new(drawing, level.id());
         let faces = FaceView::detected(&graph);
-        let profiles = RoomProfiles::from_raw(scene_library(), plan());
-        for (j, r) in faces.rooms.iter().enumerate() {
-            let j = j as i32;
-            let tag = PlanRef::from_raw(r.tag);
+        for (index, r) in faces.rooms().iter().enumerate() {
+            let j = index as i32;
+            let tag = tags.resolve_child(r.tag);
             let kind = profiles.kind(tag);
-            let mut row = PlanEdit::from_raw(push(rooms, node(OBJECT)));
+            let living = profiles.living(drawing, faces, j, level);
+            let conditioned = profiles.counts(tag, true);
+            let area = r.standard_area;
+            let mut rooms = floor.edit().into_field(c"rooms");
+            let mut row = rooms.append_object();
             row.set_text(c"name", profiles.room_name(tag));
-            let size = size_label(ring_dimensions(faces.corners(j)), units(plan()));
-            row.set_text(c"dims", &size);
+            row.set_text(
+                c"dims",
+                &size_label(ring_dimensions(faces.corners(j)), units),
+            );
             row.set_text(c"kind", kind);
             row.set_text(c"type", tag.text(c"type"));
             row.set_text(c"id", tag.id());
             row.set_point(c"at", r.label);
-            let living = profiles.living(PlanRef::from_raw(plan()), faces, j, level);
-            let conditioned = profiles.counts(tag, true);
-            let area = r.standard_area;
             row.set_number(c"interior", r.area);
             row.set_number(c"standard", area);
-            row.set_number(c"living", if living { area } else { 0.0 });
-            row.set_number(c"conditioned", if conditioned { area } else { 0.0 });
+            row.set_number(c"living", if living { area } else { 0. });
+            row.set_number(c"conditioned", if conditioned { area } else { 0. });
             let group = if living {
                 c"living"
             } else if choice_listed(c"garage|porch|exterior", kind) {
@@ -2086,8 +2088,7 @@ pub unsafe extern "C" fn room_summary() -> *mut Json {
             } else {
                 c"other"
             };
-            for total in [floor0, result] {
-                let mut total = PlanEdit::from_raw(total);
+            for mut total in [floor.edit(), summary.edit()] {
                 if conditioned {
                     accumulate(&mut total, c"conditioned", area);
                 }
@@ -2098,20 +2099,37 @@ pub unsafe extern "C" fn room_summary() -> *mut Json {
                 }
             }
         }
+        summary.edit().field(c"floors").append_owned(floor);
     }
-    result
+    summary
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct AreaReport {
-    pub layout: DialogLayout,
-    pub summary: *mut Json,
-    pub floors: *mut Json,
-    pub choice: *mut Json,
-    pub level: i32,
-    pub filling: bool,
+/// # Safety
+/// Read the active drawing on the editor thread. Ownership of the complete
+/// summary passes to the caller, without borrowed room or floor pointers.
+#[no_mangle]
+pub unsafe extern "C" fn room_summary() -> *mut Json {
+    if !editor_available() {
+        return null_mut();
+    }
+    unsafe {
+        room_areas(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+        )
+    }
+    .into_raw()
 }
+
+struct AreaReport {
+    layout: DialogLayout,
+    summary: json::Owned,
+    labels: std::collections::HashMap<CString, CString>,
+    units: i32,
+    level: i32,
+    choice: Option<V>,
+}
+
 const FLOOR_TITLES: [&CStr; 8] = [
     c"Floor",
     c"Living Area",
@@ -2145,410 +2163,385 @@ fn by_area(x: PlanRef<'_>, y: PlanRef<'_>) -> Ordering {
     }
 }
 
-unsafe fn summary_columns(h: *mut c_void) {
-    fit_summary(GetDlgItem(h, 10), FLOOR_TITLES, FLOOR_SIZES, 1..8);
-    fit_summary(GetDlgItem(h, 11), ROOM_TITLES, ROOM_SIZES, 3..5);
+enum AreaOutput<'a, 'b> {
+    List(ReportList<'a>),
+    Text(&'b mut TabbedReport),
 }
 
-/// Size the columns of one list and align its numbers to the right.
-unsafe fn fit_summary<const N: usize>(
-    grid: *mut c_void,
-    titles: [&CStr; N],
-    mut sizes: [i32; N],
-    numeric: std::ops::Range<u64>,
-) {
-    let words: [[u16; 64]; N] = titles.map(wide_label);
-    list_columns(grid, words.each_ref().map(|word| word.as_slice()), sizes);
-    let mut fmt = tagLVCOLUMNW {
-        mask: 1,
-        fmt: 1,
-        ..Default::default()
-    };
-    for j in numeric {
-        SendMessageW(grid, 4096 + 96, j, &raw mut fmt as i64);
-    }
-}
-
-unsafe fn summary_row<const N: usize>(
-    grid: *mut c_void,
-    out: Option<&mut TabbedReport>,
-    cells: [&CStr; N],
-) {
-    if let Some(out) = out {
-        out.row(cells);
-        return;
-    }
-    let words: [[u16; 512]; N] = cells.map(wide_label);
-    insert_report_row(grid, words.each_ref().map(|word| word.as_slice()));
-}
-
-unsafe fn floor_summary_rows(
-    summary: PlanRef<'_>,
-    grid: *mut c_void,
-    mut out: Option<&mut TabbedReport>,
-) {
-    const KEYS: [&CStr; 7] = [
-        c"living",
-        c"garage",
-        c"porch",
-        c"exterior",
-        c"other",
-        c"conditioned",
-        c"interior",
-    ];
-    if let Some(out) = out.as_deref_mut() {
-        out.row(FLOOR_TITLES);
-    }
-    let floors = summary.field(c"floors");
-    let u = units(plan());
-    let rows = floors
-        .children()
-        .map(|floor| (floor.text(c"name"), floor))
-        .chain([(c"Total", summary)]);
-    for (name, entry) in rows {
-        let values = KEYS.map(|key| {
-            let area = entry.num(key);
-            if area > 0.0 {
-                area_label(area, u)
-            } else {
-                CString::default()
+impl AreaOutput<'_, '_> {
+    fn row<const N: usize>(&mut self, cells: [&CStr; N]) -> Option<()> {
+        match self {
+            Self::Text(out) => {
+                out.row(cells);
+                (!out.failed()).then_some(())
             }
-        });
-        let mut cells = [name; 8];
-        for (cell, value) in cells[1..].iter_mut().zip(&values) {
-            *cell = value;
+            Self::List(list) => {
+                let words: [[u16; 512]; N] = cells.map(wide_label);
+                list.insert(words.each_ref().map(|s| s.as_slice()), 0)?;
+                Some(())
+            }
         }
-        summary_row(grid, out.as_deref_mut(), cells);
     }
 }
 
-unsafe fn room_summary_rows(
-    floor: PlanRef<'_>,
-    grid: *mut c_void,
-    mut out: Option<&mut TabbedReport>,
-) {
-    let rooms = floor.field(c"rooms");
-    if let Some(out) = out.as_deref_mut().filter(|_| rooms.count() != 0) {
-        out.row([c""]);
-        out.row([floor.text(c"name")]);
-        out.row(ROOM_TITLES);
+impl AreaReport {
+    fn new(library: PlanRef, drawing: PlanRef, level: i32) -> Self {
+        let mut summary = room_areas(library, drawing);
+        let profiles = RoomProfiles::new(library, library, drawing);
+        let mut labels = std::collections::HashMap::new();
+        let mut floors = summary.edit().into_field(c"floors");
+        for i in 0..floors.view().count() {
+            let mut rooms = floors.at(i).into_field(c"rooms");
+            rooms.sort_rows(by_area);
+            for room in rooms.view().children() {
+                let kind = room.text(c"type");
+                if !kind.is_empty() && kind != c"unspecified" && !labels.contains_key(kind) {
+                    labels.insert(kind.to_owned(), profiles.type_name(kind).to_owned());
+                }
+            }
+        }
+        Self {
+            summary,
+            layout: DialogLayout::default(),
+            units: plan_units(drawing),
+            labels,
+            level,
+            choice: None,
+        }
     }
-    let copying = out.is_some();
-    let answer = |yes: bool| match (yes, copying) {
-        (true, _) => c"Yes",
-        (false, true) => c"No",
-        (false, false) => c"",
-    };
-    let profiles = RoomProfiles::from_raw(scene_library(), plan());
-    let u = units(plan());
-    for r in rooms.children() {
-        let type_ = r.text(c"type");
-        let name = if type_.is_empty() || type_ == c"unspecified" {
-            c"Unspecified"
-        } else {
-            profiles.type_name(type_)
+    fn floors(&self) -> PlanRef<'_> {
+        self.summary.view().field(c"floors")
+    }
+
+    fn columns(floors: ReportList, rooms: ReportList) {
+        let titles: [[u16; 64]; 8] = FLOOR_TITLES.map(wide_label);
+        floors.columns(titles.each_ref().map(|s| s.as_slice()), FLOOR_SIZES);
+        floors.align_numbers(1..8);
+        let titles: [[u16; 64]; 7] = ROOM_TITLES.map(wide_label);
+        rooms.columns(titles.each_ref().map(|s| s.as_slice()), ROOM_SIZES);
+        rooms.align_numbers(3..5);
+    }
+
+    fn floor_rows(&self, mut out: AreaOutput) -> Option<()> {
+        const KEYS: [&CStr; 7] = [
+            c"living",
+            c"garage",
+            c"porch",
+            c"exterior",
+            c"other",
+            c"conditioned",
+            c"interior",
+        ];
+        if matches!(out, AreaOutput::Text(_)) {
+            out.row(FLOOR_TITLES)?;
+        }
+        for (name, entry) in self
+            .floors()
+            .children()
+            .map(|f| (f.text(c"name"), f))
+            .chain([(c"Total", self.summary.view())])
+        {
+            let values = KEYS.map(|key| {
+                let area = entry.num(key);
+                if area > 0. {
+                    area_label(area, self.units)
+                } else {
+                    CString::default()
+                }
+            });
+            let mut cells = [name; 8];
+            for (cell, value) in cells[1..].iter_mut().zip(&values) {
+                *cell = value;
+            }
+            out.row(cells)?;
+        }
+        Some(())
+    }
+
+    fn room_rows(&self, floor: PlanRef, mut out: AreaOutput) -> Option<()> {
+        let rooms = floor.field(c"rooms");
+        let copying = matches!(out, AreaOutput::Text(_));
+        if copying && rooms.count() != 0 {
+            out.row([c""])?;
+            out.row([floor.text(c"name")])?;
+            out.row(ROOM_TITLES)?;
+        }
+        let answer = |yes| match (yes, copying) {
+            (true, _) => c"Yes",
+            (false, true) => c"No",
+            (false, false) => c"",
         };
-        let interior = area_label(r.num(c"interior"), u);
-        let standard = area_label(r.num(c"standard"), u);
-        let cells = [
-            r.text(c"name"),
-            name,
-            r.text(c"dims"),
-            &interior,
-            if !copying && r.is(c"kind", c"open-below") {
-                c""
-            } else {
-                &standard
-            },
-            answer(r.num(c"living") > 0.0),
-            answer(r.num(c"conditioned") > 0.0),
-        ];
-        summary_row(grid, out.as_deref_mut(), cells);
-        if out.as_deref().is_some_and(TabbedReport::failed) {
-            break;
+        for r in rooms.children() {
+            let name = self
+                .labels
+                .get(r.text(c"type"))
+                .map_or(c"Unspecified", CString::as_c_str);
+            let interior = area_label(r.num(c"interior"), self.units);
+            let standard = area_label(r.num(c"standard"), self.units);
+            out.row([
+                r.text(c"name"),
+                name,
+                r.text(c"dims"),
+                &interior,
+                if !copying && r.is(c"kind", c"open-below") {
+                    c""
+                } else {
+                    &standard
+                },
+                answer(r.num(c"living") > 0.),
+                answer(r.num(c"conditioned") > 0.),
+            ])?;
         }
+        Some(())
     }
-}
 
-unsafe fn show_floor_areas(h: *mut c_void, d: *mut AreaReport, i: i32) {
-    if (*d).filling {
-        return;
+    fn text(&self) -> Option<CString> {
+        let mut out = TabbedReport::default();
+        self.floor_rows(AreaOutput::Text(&mut out))?;
+        for floor in self.floors().children() {
+            self.room_rows(floor, AreaOutput::Text(&mut out))?;
+        }
+        out.finish()
     }
-    (*d).filling = true;
-    (*d).level = i;
-    let grid: *mut c_void = GetDlgItem(h, 11);
-    SendMessageW(grid, 11u32, 0u64, 0i64);
-    (SendMessageW(grid, (4096 + 9) as u32, 0u64, 0i64) as i32);
-    let floor0: *mut Json = at((*d).floors, i);
-    let n: i32 = count(get(floor0, c"rooms".as_ptr().cast_mut()));
-    if !floor0.is_null() {
-        let mut name: [u16; 512] = [0; 512];
-        let mut title: [u16; 640] = [0; 640];
-        write_wide(&mut name, PlanRef::from_raw(floor0).text(c"name"));
-        swprintf(
-            &raw mut title as *mut u16,
-            (640 as usize),
-            wide_ptr!("%ls   (%d room%ls)"),
-            &raw mut name as *mut u16,
-            n,
-            if n == 1 {
-                wide_ptr!("")
-            } else {
-                wide_ptr!("s")
-            },
-        );
-        SetDlgItemTextW(h, 15, &raw mut title as *mut u16);
-        room_summary_rows(PlanRef::from_raw(floor0), grid, None);
-    } else {
-        SetDlgItemTextW(h, 15, wide_ptr!("Select a floor to see individual rooms."));
+    fn show_floor(&mut self, window: DialogWindow, grid: ReportList, i: i32) -> Option<()> {
+        self.level = i;
+        let redraw = grid.refill()?;
+        let floor = self.floors().at(i);
+        let count = floor.field(c"rooms").count();
+        if floor.is_null() {
+            window.child_text(15, wide_str!("Select a floor to see individual rooms."));
+        } else {
+            let name = wide_label::<512>(floor.text(c"name"));
+            let mut title = [0u16; 640];
+            write_units(&mut title, &name);
+            let suffix = if count == 1 { "" } else { "s" };
+            append_wide(&mut title, &format!("   ({count} room{suffix})"));
+            window.child_text(15, &title);
+            self.room_rows(floor, AreaOutput::List(grid))?;
+        }
+        if count > 0 {
+            grid.select(0);
+        }
+        window.enable_child(1, count > 0);
+        std::mem::drop(redraw);
+        Some(())
     }
-    if n != 0 {
-        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-        _macro_lvi.stateMask = (2 | 1) as u32;
-        _macro_lvi.state = (2 | 1) as u32;
-        SendMessageW(grid, (4096 + 43) as u32, 0u64, &raw mut _macro_lvi as i64);
-    }
-    EnableWindow(GetDlgItem(h, 1), (n > 0) as i32);
-    SendMessageW(grid, 11u32, 1u64, 0i64);
-    InvalidateRect(grid, null_mut::<tagRECT>(), 1);
-    (*d).filling = false;
-}
 
-unsafe extern "C" fn area_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let mut d: *mut AreaReport = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut AreaReport);
-    if msg == 272u32 {
-        // The layout code only reads this table.
-        static ANCHORS: [DialogAnchor; 8] = [
-            DialogAnchor {
-                id: 10,
-                flags: GROW_X,
-            },
-            DialogAnchor {
-                id: 11,
-                flags: GROW_X | GROW_Y,
-            },
-            DialogAnchor {
-                id: 14,
-                flags: GROW_X,
-            },
-            DialogAnchor {
-                id: 15,
-                flags: GROW_X,
-            },
-            DialogAnchor {
-                id: 16,
-                flags: GROW_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 12,
-                flags: MOVE_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 1,
-                flags: MOVE_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 2,
-                flags: MOVE_X | MOVE_Y,
-            },
-        ];
-        d = lp as *mut AreaReport;
-        SetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            lp,
-        );
-        (*d).layout = dialog_layout(h, &ANCHORS);
-        (*d).filling = true;
-        {
-            let mut j: i32 = 10;
-            while j <= 11 {
-                (SendMessageW(
-                    GetDlgItem(h, j),
-                    (4096 + 54) as u32,
-                    0u64,
-                    (((32 | 65536) | 16384) | 1) as i64,
-                ) as u32);
-                j += 1;
+    fn select(&mut self, window: DialogWindow, rooms: ReportList) {
+        let Some(index) = rooms.selected() else {
+            return;
+        };
+        let row = self.floors().at(self.level).field(c"rooms").at(index);
+        if !row.is_null() {
+            self.choice = Some(row.point(c"at"));
+            window.end(true);
+        }
+    }
+
+    unsafe fn message(&mut self, window: DialogWindow, msg: u32, wp: u64, lp: i64) -> i64 {
+        if !matches!(msg, 272 | 273 | 5 | 36 | 78) {
+            return 0;
+        }
+        if msg == 273 && wp as u16 == 2 {
+            window.end_with(2);
+            return 1;
+        }
+        // SAFETY: resource 235 owns both standard list views.
+        let (Some(floors), Some(rooms)) = (unsafe { ReportList::attach(window, 10) }, unsafe {
+            ReportList::attach(window, 11)
+        }) else {
+            if msg == 272 {
+                window.end(false);
             }
-        }
-        summary_columns(h);
-        let list: *mut c_void = GetDlgItem(h, 10);
-        floor_summary_rows(PlanRef::from_raw((*d).summary), list, None);
-        {
-            let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-            _macro_lvi.stateMask = (2 | 1) as u32;
-            _macro_lvi.state = (2 | 1) as u32;
-            SendMessageW(
-                list,
-                (4096 + 43) as u32,
-                app().level.get() as u64,
-                &raw mut _macro_lvi as i64,
-            );
-        }
-        (SendMessageW(
-            list,
-            (4096 + 19) as u32,
-            app().level.get() as u64,
-            (((((((0u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-                as i32) as u32) as i64),
-        ) as i32);
-        (*d).filling = false;
-        show_floor_areas(h, d, app().level.get());
-        SetFocus(list);
-        return 0i64;
-    }
-    if d.is_null() {
-        return 0i64;
-    }
-    if resize_dialog(h, (*d).layout, msg, wp, lp) {
-        if msg == 5u32 {
-            summary_columns(h);
-        }
-        return 1i64;
-    }
-    let rooms: *mut c_void = GetDlgItem(h, 11);
-    if msg == 78u32 && !(*d).filling {
-        let header: *mut tagNMHDR = lp as *mut tagNMHDR;
-        if wp == 10u64 && (*header).code == (-101i32 as u32) {
-            let e: *mut tagNMLISTVIEW = lp as *mut tagNMLISTVIEW;
-            if ((*e).uNewState & 2u32) != 0 && ((*e).uOldState & 2u32) == 0 {
-                show_floor_areas(h, d, (*e).iItem);
+            return 0;
+        };
+        if msg == 272 {
+            static ANCHORS: [DialogAnchor; 8] = [
+                DialogAnchor {
+                    id: 10,
+                    flags: GROW_X,
+                },
+                DialogAnchor {
+                    id: 11,
+                    flags: GROW_X | GROW_Y,
+                },
+                DialogAnchor {
+                    id: 14,
+                    flags: GROW_X,
+                },
+                DialogAnchor {
+                    id: 15,
+                    flags: GROW_X,
+                },
+                DialogAnchor {
+                    id: 16,
+                    flags: GROW_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 12,
+                    flags: MOVE_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 1,
+                    flags: MOVE_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 2,
+                    flags: MOVE_X | MOVE_Y,
+                },
+            ];
+            self.layout = unsafe { dialog_layout(window.handle, &ANCHORS) };
+            floors.configure();
+            rooms.configure();
+            Self::columns(floors, rooms);
+            if self.floor_rows(AreaOutput::List(floors)).is_none() {
+                window.end(false);
+                return 0;
             }
-        } else if wp == 11u64 && (*header).code == (-101i32 as u32) {
-            EnableWindow(
-                GetDlgItem(h, 1),
-                ((SendMessageW(rooms, (4096 + 50) as u32, 0u64, 0i64) as u32) > 0u32) as i32,
-            );
-        } else if wp == 11u64
-            && ((*header).code == (-4i32 as u32)
-                || ((*header).code == (-3i32 as u32)
-                    && (*(lp as *mut tagNMITEMACTIVATE)).iItem >= 0))
-        {
-            SendMessageW(h, 273u32, 1u64, 0i64);
+            floors.select(self.level);
+            if self.show_floor(window, rooms, self.level).is_none() {
+                window.end(false);
+                return 0;
+            }
+            floors.focus();
+            return 0;
         }
-    }
-    if msg == 273u32 {
-        'cases2: {
-            match ((wp & 65535u64) as u16) as i32 {
-                12 => {
-                    let mut out = TabbedReport::default();
-                    floor_summary_rows(PlanRef::from_raw((*d).summary), null_mut(), Some(&mut out));
-                    {
-                        let mut i: i32 = 0;
-                        while i < count((*d).floors) {
-                            room_summary_rows(
-                                PlanRef::from_raw(at((*d).floors, i)),
-                                null_mut(),
-                                Some(&mut out),
-                            );
-                            i += 1;
-                        }
+        if unsafe { resize_dialog(window.handle, self.layout, msg, wp, lp) } {
+            if msg == 5 {
+                Self::columns(floors, rooms);
+            }
+            return 1;
+        }
+        if msg == 78 {
+            if let Some(ReportEvent::Changed) = unsafe { floors.event(wp, lp) } {
+                if let Some(i) = floors.selected() {
+                    if i != self.level && self.show_floor(window, rooms, i).is_none() {
+                        window.end(false);
                     }
-                    let ok = out
-                        .finish()
-                        .and_then(|text| ClipboardBlock::text(&text))
-                        .is_some_and(|block| block.give_to(h));
-                    SetDlgItemTextW(
-                        h,
-                        16,
-                        if (ok as i32) != 0 {
-                            wide_ptr!("Copied the area summary for all floors.")
-                        } else {
-                            wide_ptr!("Could not copy the area summary.")
-                        },
-                    );
-                    return 1i64;
                 }
-                1 => {
-                    (*d).choice = at(
-                        get(at((*d).floors, (*d).level), c"rooms".as_ptr().cast_mut()),
-                        (SendMessageW(
-                            rooms,
-                            (4096 + 12) as u32,
-                            -1i32 as u64,
-                            (((((((2u64 & 65535u64) as u16) as u32)
-                                | ((((0u64 & 65535u64) as u16) as u32) << 16))
-                                as i32) as u32) as i64),
-                        ) as i32),
-                    );
-                    if !(*d).choice.is_null() {
-                        EndDialog(h, 1i64);
+            } else {
+                match unsafe { rooms.event(wp, lp) } {
+                    Some(ReportEvent::Changed) => {
+                        window.enable_child(1, rooms.selected().is_some())
                     }
-                    return 1i64;
+                    Some(ReportEvent::Return | ReportEvent::Click { twice: true, .. }) => {
+                        self.select(window, rooms)
+                    }
+                    _ => {}
                 }
-                2 => {
-                    EndDialog(h, 2i64);
-                    return 1i64;
-                }
-                _ => {}
             }
+            return 0;
+        }
+        if msg != 273 {
+            return 0;
+        }
+        match wp as u16 {
+            12 => {
+                // SAFETY: text is independent of the editor. The clipboard
+                // takes ownership of its block only on success.
+                let ok = self
+                    .text()
+                    .and_then(|s| ClipboardBlock::text(&s))
+                    .is_some_and(|block| {
+                        window.is_live() && unsafe { block.give_to(window.handle) }
+                    });
+                window.child_text(
+                    16,
+                    if ok {
+                        wide_str!("Copied the area summary for all floors.")
+                    } else {
+                        wide_str!("Could not copy the area summary.")
+                    },
+                );
+                1
+            }
+            1 => {
+                self.select(window, rooms);
+                1
+            }
+            _ => 0,
         }
     }
-    return 0i64;
 }
 
+/// # Safety
+/// The drawing and detected floor graph are live on the editor thread.
+/// No floor, room or shape reference survives a native view or tool change.
 #[no_mangle]
 pub unsafe extern "C" fn show_area_summary() {
-    let summary: *mut Json = room_summary();
-    let floors: *mut Json = get(summary, c"floors".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(floors) {
-            {
-                let rooms: *mut Json = get(at(floors, i), c"rooms".as_ptr().cast_mut());
-                PlanEdit::from_raw(rooms).sort_rows(by_area);
-            }
-            i += 1;
-        }
-    }
-    let mut d: AreaReport = AreaReport {
-        summary: summary,
-        floors: floors,
-        ..Default::default()
+    let Some(mark) = DrawingMark::capture() else {
+        return;
     };
-    if native_dialog(
-        app().instance.get(),
-        (235u16 as u64) as *mut u16,
-        app().main.get(),
-        area_dialog,
-        &raw mut d as i64,
-    ) == 1i64
-        && !d.choice.is_null()
-    {
-        let q: V = pt(d.choice, c"at".as_ptr().cast_mut());
+    let view = ViewMark::capture();
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let stamp = RoomTarget::stamp(drawing);
+    let report = AreaReport::new(
+        unsafe { PlanRef::from_raw(scene_library().data) },
+        drawing,
+        app().level.get(),
+    );
+    let (result, report) = unsafe { run_form(app().main.get(), 235, report, AreaReport::message) };
+    let Some(point) = report.choice else {
+        return;
+    };
+    let same = |mark: DrawingMark| {
+        mark.current() && RoomTarget::stamp(unsafe { PlanRef::from_raw(plan()) }) == stamp
+    };
+    if result != 1 || !view.current() || !same(mark) {
+        return;
+    }
+    unsafe {
         show_view(PLAN_VIEW);
-        if d.level != app().level.get() {
-            change_floor(d.level);
-        }
-        let index: i32 = if app().level.get() == d.level {
-            room_at(app().faces.as_ptr(), q)
-        } else {
-            (-1i32)
-        };
-        if index >= 0 {
-            set_tool(SELECT_TOOL);
-            remember_zoom();
-            let b: Bounds = room_bounds(app().faces.get().room.offset(index as isize));
-            app().center.set(mul(add(b.lo, b.hi), 0.5f64));
-            app().zoom.set(clamp(
-                0.8f64
-                    * fmin(
-                        (app().width.get() as f64) / fmax(1.0f64, b.hi.x - b.lo.x),
-                        (app().height.get() as f64) / fmax(1.0f64, b.hi.y - b.lo.y),
-                    ),
-                0.002f64,
-                80.0f64,
-            ));
-            select_one(room_at_point(q));
-            redraw();
-            update_ui();
+    }
+    if app().view.get() != PLAN_VIEW || !same(mark.on_floor(app().level.get())) {
+        return;
+    }
+    if report.level != app().level.get() {
+        unsafe {
+            change_floor(report.level);
         }
     }
-    drop(summary);
+    let destination = mark.on_floor(report.level);
+    if !same(destination) || app().view.get() != PLAN_VIEW {
+        return;
+    }
+    if unsafe { FaceView::from_raw(app().faces.as_ptr()) }.room_at(point) < 0 {
+        return;
+    }
+    let target = ViewMark::capture();
+    unsafe {
+        set_tool(SELECT_TOOL);
+    }
+    if !same(destination) || !target.current() || app().tool.get() != SELECT_TOOL {
+        return;
+    }
+    unsafe {
+        remember_zoom();
+    }
+    if !same(destination) || !target.current() {
+        return;
+    }
+    let faces = unsafe { FaceView::from_raw(app().faces.as_ptr()) };
+    let index = faces.room_at(point);
+    if index < 0 {
+        return;
+    }
+    let b = ring_bounds(faces.corners(index));
+    if !b.valid {
+        return;
+    }
+    let scale = 0.8
+        * fmin(
+            f64::from(app().width.get()) / fmax(1., b.hi.x - b.lo.x),
+            f64::from(app().height.get()) / fmax(1., b.hi.y - b.lo.y),
+        );
+    app().center.set(mul(add(b.lo, b.hi), 0.5));
+    app().zoom.set(clamp(scale, 0.002, 80.));
+    unsafe {
+        select_one(room_reference(index));
+        redraw();
+        update_ui();
+    }
 }
 
 fn has_room_ceiling(profiles: RoomProfiles, tag: PlanRef) -> bool {
