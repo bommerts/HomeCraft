@@ -1034,55 +1034,65 @@ pub unsafe extern "C" fn object_visible(
     return visible(p, object_layer(p, o, fallback), three);
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn visibility(p: *mut Json, three: bool) -> *mut Json {
-    return if (three as i32) != 0 {
-        get(p, c"layers3d".as_ptr().cast_mut())
+pub(crate) fn view_layers(plan: PlanRef<'_>, three: bool) -> PlanRef<'_> {
+    if three {
+        plan.field(c"layers3d")
     } else {
-        get(
-            find_id(
-                get(p, c"layerSets".as_ptr().cast_mut()),
-                text(p, c"activeLayerSet".as_ptr().cast_mut()),
-            ),
-            c"overrides".as_ptr().cast_mut(),
-        )
-    };
+        plan.field(c"layerSets")
+            .find_id(plan.text(c"activeLayerSet"))
+            .field(c"overrides")
+    }
 }
 
+/// # Safety
+/// The plan is readable. It owns the returned layer settings.
 #[no_mangle]
-pub unsafe extern "C" fn visible(p: *mut Json, layer: *mut i8, three: bool) -> bool {
-    if layer.is_null() || (*layer) == 0 {
+pub unsafe extern "C" fn visibility(p: *mut Json, three: bool) -> *mut Json {
+    view_layers(unsafe { PlanRef::from_raw(p) }, three)
+        .as_ptr()
+        .cast_mut()
+}
+
+pub(crate) fn layer_visible(plan: PlanRef<'_>, layer: &CStr, three: bool) -> bool {
+    if layer.is_empty() {
         return true;
     }
-    let over: *mut Json = visibility(p, three);
-    if !get(over, layer).is_null() {
-        return flag(over, layer);
+    let overrides = view_layers(plan, three);
+    if !overrides.field(layer).is_null() {
+        return overrides.flag(layer);
     }
-    if ((three as i32) != 0
-        && (strcmp(layer, c"plumbing".as_ptr().cast_mut()) == 0
-            || strcmp(layer, c"hvac".as_ptr().cast_mut()) == 0
-            || strcmp(layer, c"room-labels-3d".as_ptr().cast_mut()) == 0))
-        || (!three && strcmp(layer, c"opening-headers".as_ptr().cast_mut()) == 0)
-        || strcmp(layer, c"framing".as_ptr().cast_mut()) == 0
-        || strcmp(layer, c"framing-labels".as_ptr().cast_mut()) == 0
-    {
-        return false;
+    match layer.to_bytes() {
+        b"plumbing" | b"hvac" | b"room-labels-3d" if three => false,
+        b"opening-headers" if !three => false,
+        b"framing" | b"framing-labels" => false,
+        _ => {
+            let Some(key) = layer.to_bytes_with_nul().strip_prefix(b"user:") else {
+                return true;
+            };
+            let id = CStr::from_bytes_with_nul(key).expect("terminated suffix of layer name");
+            plan.field(c"userLayers")
+                .find_id(id)
+                .option(if three { c"visible3d" } else { c"visible" }, true)
+        }
     }
-    if strncmp(layer, c"user:".as_ptr().cast_mut(), 5usize) == 0 {
-        return option(
-            find_id(
-                get(p, c"userLayers".as_ptr().cast_mut()),
-                layer.offset(5isize),
-            ),
-            if (three as i32) != 0 {
-                c"visible3d".as_ptr().cast_mut()
-            } else {
-                c"visible".as_ptr().cast_mut()
-            },
-            true,
-        );
-    }
-    return true;
+}
+
+pub(crate) fn item_visible(
+    plan: PlanRef<'_>,
+    group: &CStr,
+    item: PlanRef<'_>,
+    fallback: &CStr,
+    three: bool,
+) -> bool {
+    let name = assigned_layer(plan, group, item, Some(fallback)).unwrap_or(fallback);
+    layer_visible(plan, name, three)
+}
+
+/// # Safety
+/// The plan is readable and the optional layer name is terminated.
+#[no_mangle]
+pub unsafe extern "C" fn visible(p: *mut Json, layer: *mut i8, three: bool) -> bool {
+    layer.is_null() || unsafe { layer_visible(PlanRef::from_raw(p), CStr::from_ptr(layer), three) }
 }
 
 /// One top-level plan field, shared by every undo step that left it alone. It

@@ -451,51 +451,60 @@ pub unsafe extern "C" fn chimney_info(p: *mut Json, o: *mut Json, out: *mut Chim
     return true;
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn chimney_list(s: *mut Scene) {
-    (*s).stacks = null_mut::<Chimney>();
-    (*s).nstacks = 0;
-    if (*s).framing {
-        return;
-    }
-    let a: *mut Json = get((*s).plan, c"objects".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(a) {
-            {
-                let o: *mut Json = at(a, i);
-                let mut c: Chimney = Chimney::default();
-                if get(
-                    get(definition((*s).lib, o), c"fx".as_ptr().cast_mut()),
-                    c"chimney".as_ptr().cast_mut(),
-                )
-                .is_null()
-                    || !object_visible((*s).plan, o, c"fireplaces".as_ptr().cast_mut(), true)
-                    || !chimney_info((*s).plan, o, &raw mut c)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if ((*s).nstacks % 8) == 0 {
-                    (*s).stacks = (resize(
-                        (*s).stacks as *mut c_void,
-                        (size_of::<Chimney>() * (((*s).nstacks as usize) + 8usize)),
-                    ) as *mut Chimney);
-                }
-                (*(*s).stacks.offset({
-                    let old = (*s).nstacks;
-                    (*s).nstacks += 1;
-                    old
-                } as isize)) = c;
-                if (*s).nstacks == 1024 {
-                    break 'cycle1;
-                }
+/// # Safety
+/// The scene and catalog must stay readable. The returned geometry owns
+/// its corners. Its object identities remain borrowed from the plan.
+pub(crate) unsafe fn drawing_chimneys(lib: Library, p: *mut Json) -> Vec<Chimney> {
+    // SAFETY: no object or library edits occur during this traversal.
+    let (lib, plan) = unsafe { (PlanRef::from_raw(lib.data), PlanRef::from_raw(p)) };
+    let mut stacks = Vec::new();
+    for item in plan.field(c"objects").children() {
+        if catalog_definition(lib, item)
+            .field(c"fx")
+            .field(c"chimney")
+            .is_null()
+            || !item_visible(plan, c"objects", item, c"fireplaces", true)
+        {
+            continue;
+        }
+        let mut chimney = Chimney::default();
+        // SAFETY: the item is live and the output is a complete local value.
+        if unsafe { chimney_info(p, item.as_ptr().cast_mut(), &mut chimney) } {
+            stacks.push(chimney);
+            if stacks.len() == 1024 {
+                break;
             }
-            i += 1;
         }
     }
+    stacks
+}
+
+/// # Safety
+/// The caller owns a scene with no pending stack allocation. Its plan and
+/// library are live. The caller releases the returned stack array with free.
+#[no_mangle]
+pub unsafe extern "C" fn chimney_list(s: *mut Scene) {
+    let Some(scene) = (unsafe { s.as_mut() }) else {
+        return;
+    };
+    scene.stacks = null_mut();
+    scene.nstacks = 0;
+    if scene.framing {
+        return;
+    }
+    let stacks = unsafe { drawing_chimneys(scene.lib, scene.plan) };
+    if stacks.is_empty() {
+        return;
+    }
+    // SAFETY: the native ABI owns a separate CRT array with exactly one
+    // initialized slot per stack. Contents are scalar values and identities.
+    let raw = unsafe { resize(null_mut(), size_of_val(stacks.as_slice())) }.cast::<Chimney>();
+    if raw.is_null() {
+        return;
+    }
+    unsafe { raw.copy_from_nonoverlapping(stacks.as_ptr(), stacks.len()) };
+    scene.stacks = raw;
+    scene.nstacks = stacks.len() as i32;
 }
 
 unsafe fn add_cut(cuts: *mut *mut Json, c: *mut Chimney) {

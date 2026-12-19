@@ -1,4 +1,5 @@
 use crate::*;
+use std::ffi::CStr;
 /// # Safety
 /// All graph nodes and the active plan must be live and readable. A
 /// non-null output buffer must have room for two room indices.
@@ -616,618 +617,382 @@ pub unsafe extern "C" fn opening_costs(rows: *mut Json, w: *mut Json, o: *mut Js
     }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+#[derive(Clone, Copy)]
 struct Outlet {
-    pub pos: V3,
-    pub level: *mut Json,
-    pub group: i32,
-    pub placed: bool,
-}
-unsafe fn terminal(l: *mut Json, o: *mut Json) -> V3 {
-    let p: V = device_anchor(o);
-    return V3 {
-        x: p.x,
-        y: p.y,
-        z: num(l, c"elevation".as_ptr().cast_mut())
-            + num(o, c"elevation".as_ptr().cast_mut())
-            + num(o, c"height".as_ptr().cast_mut()) * 0.5f64,
-    };
+    pos: V3,
+    level: Option<i32>,
+    group: usize,
+    placed: bool,
 }
 
-unsafe fn panel_point(p: *mut Json) -> V3 {
-    let a: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    let l: *mut Json = site_floor(p);
-    {
-        let mut i: i32 = 0;
-        while i < count(a) {
-            {
-                let o: *mut Json = at(a, i);
-                if is(
-                    o,
-                    c"catalogId".as_ptr().cast_mut(),
-                    c"el-panel".as_ptr().cast_mut(),
-                ) {
-                    return terminal(
-                        find_id(
-                            get(p, c"levels".as_ptr().cast_mut()),
-                            text(o, c"levelId".as_ptr().cast_mut()),
-                        ),
-                        o,
-                    );
-                }
-            }
-            i += 1;
+fn terminal(lib: PlanRef<'_>, level: PlanRef<'_>, item: PlanRef<'_>) -> V3 {
+    let point = connection_anchor(lib, item);
+    V3 {
+        x: point.x,
+        y: point.y,
+        z: level.num(c"elevation") + item.num(c"elevation") + item.num(c"height") * 0.5,
+    }
+}
+
+fn panel_point(lib: PlanRef<'_>, plan: PlanRef<'_>) -> V3 {
+    for item in plan.field(c"objects").children() {
+        if item.is(c"catalogId", c"el-panel") {
+            let floor = plan.field(c"levels").find_id(item.text(c"levelId"));
+            return terminal(lib, floor, item);
         }
     }
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let mut b: Bounds = Bounds::default();
+    let floor = first_site_floor(plan);
+    let mut bounds = Bounds::default();
+    for wall in plan
+        .field(c"walls")
+        .children()
+        .filter(|w| w.is(c"levelId", floor.id()))
     {
-        let mut i: i32 = 0;
-        while i < count(walls) {
-            if is(at(walls, i), c"levelId".as_ptr().cast_mut(), id(l)) {
-                include(&raw mut b, pt(at(walls, i), c"a".as_ptr().cast_mut()));
-                include(&raw mut b, pt(at(walls, i), c"b".as_ptr().cast_mut()));
-            }
-            i += 1;
+        for key in [c"a", c"b"] {
+            crate::geometry::grow(&mut bounds, wall.point(key));
         }
     }
-    return (if (b.valid as i32) != 0 {
+    if bounds.valid {
         V3 {
-            x: b.lo.x,
-            y: b.lo.y,
-            z: num(l, c"elevation".as_ptr().cast_mut()) + 48.0f64,
+            x: bounds.lo.x,
+            y: bounds.lo.y,
+            z: floor.num(c"elevation") + 48.,
         }
     } else {
         V3::default()
-    });
+    }
 }
 
 fn cable_run(a: V3, b: V3) -> f64 {
-    return fabs(a.x - b.x) + fabs(a.y - b.y) + fabs(a.z - b.z) + 24.0f64;
+    (a.x - b.x).abs() + (a.y - b.y).abs() + (a.z - b.z).abs() + 24.
 }
 
-unsafe fn cable_chain(panel: V3, points: *mut Outlet, n: i32) -> f64 {
-    let mut sum: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < n {
-            {
-                if (*points.offset(i as isize)).placed {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut last: V3 = panel;
+/// Connect the nearest remaining outlets on the same floor and circuit.
+/// The home run to the first outlet is counted separately.
+fn cable_chain(panel: V3, points: &mut [Outlet]) -> f64 {
+    let mut sum = 0.;
+    for i in 0..points.len() {
+        if points[i].placed {
+            continue;
+        }
+        let reference = points[i];
+        let mut last = panel;
+        let mut first = true;
+        loop {
+            let mut best = f64::INFINITY;
+            let mut next = None;
+            for outlet in &mut points[i..] {
+                if outlet.placed
+                    || outlet.level != reference.level
+                    || outlet.group != reference.group
                 {
-                    let mut first: bool = true;
-                    'cycle2: loop {
-                        {
-                            let mut next: i32 = -1i32;
-                            let mut min: f64 = f64::INFINITY;
-                            {
-                                let mut j: i32 = i;
-                                'cycle3: while j < n {
-                                    {
-                                        if ((*points.offset(j as isize)).placed as i32) != 0
-                                            || (*points.offset(j as isize)).level
-                                                != (*points.offset(i as isize)).level
-                                            || (*points.offset(j as isize)).group
-                                                != (*points.offset(i as isize)).group
-                                        {
-                                            {
-                                                j += 1;
-                                                continue 'cycle3;
-                                            }
-                                        }
-                                        let d: f64 = hypot(
-                                            (*points.offset(j as isize)).pos.x - last.x,
-                                            (*points.offset(j as isize)).pos.y - last.y,
-                                        );
-                                        if d < min {
-                                            min = d;
-                                            next = j;
-                                        }
-                                    }
-                                    j += 1;
-                                }
-                            }
-                            if next < 0 {
-                                break 'cycle2;
-                            }
-                            (*points.offset(next as isize)).placed = true;
-                            if !first {
-                                sum += cable_run(last, (*points.offset(next as isize)).pos);
-                            }
-                            last = (*points.offset(next as isize)).pos;
-                        }
-                        first = false;
-                    }
+                    continue;
+                }
+                let distance = hypot(outlet.pos.x - last.x, outlet.pos.y - last.y);
+                if distance < best {
+                    best = distance;
+                    next = Some(outlet);
                 }
             }
-            i += 1;
+            let Some(next) = next else { break };
+            next.placed = true;
+            if !first {
+                sum += cable_run(last, next.pos);
+            }
+            last = next.pos;
+            first = false;
         }
     }
-    return sum * 1.2f64;
+    sum * 1.2
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn electrical_costs(p: *mut Json, level: *mut i8, report: *mut Json) {
-    let rows: *mut Json = get(report, c"rows".as_ptr().cast_mut());
-    let objects: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    if count(objects) == 0 {
+fn connection_cable(lib: PlanRef<'_>, plan: PlanRef<'_>, level: Option<&CStr>, total: &mut f64) {
+    let wires = plan.field(c"wires");
+    if wires.count() == 0 {
         return;
     }
-    let mut scene: Scene = Scene {
-        lib: scene_library(),
-        plan: p,
-        ..Default::default()
-    };
-    chimney_list(&raw mut scene);
-    let mut pipe: f64 = 0.0f64;
-    let mut brick: f64 = 0.0f64;
+    for floor in plan
+        .field(c"levels")
+        .children()
+        .filter(|l| level.is_none_or(|id| l.id() == id))
     {
-        let mut i: i32 = 0;
-        'cycle1: while i < scene.nstacks {
-            {
-                let c: Chimney = *scene.stacks.offset(i as isize);
-                if !level.is_null() && !is(c.owner, c"levelId".as_ptr().cast_mut(), level) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if c.pipe {
-                    pipe += (c.top - c.base) / 12.0f64;
-                } else {
-                    brick += (c.top - c.base) / 12.0f64;
-                }
+        let mut rooms = None;
+        for wire in wires
+            .children()
+            .filter(|wire| wire.is(c"levelId", floor.id()))
+        {
+            let pair = wire_endpoints(plan, wire);
+            let Some(shape) = WireShape::between(lib, plan, wire, pair) else {
+                continue;
+            };
+            let faces = rooms.get_or_insert_with(|| DetectedFaces::new(plan, floor.id()));
+            let mut length = shape.length();
+            for item in pair {
+                let height = floor.num(c"height");
+                let h = faces
+                    .room_at(item.xy())
+                    .map_or(height, |i| detected_ceiling(plan, faces, i as i32, height));
+                length += fmax(0., h - item.num(c"elevation") - item.num(c"height") * 0.5);
             }
-            i += 1;
+            *total += length * 1.2;
         }
     }
-    free(scene.stacks as *mut c_void);
-    priced(
-        rows,
-        c"Fireplaces".as_ptr().cast_mut(),
-        c"chimney-masonry".as_ptr().cast_mut(),
-        c"Masonry chimney with crown and flue liner"
-            .as_ptr()
-            .cast_mut(),
-        c"lf".as_ptr().cast_mut(),
-        round(brick * 10.0f64) / 10.0f64,
-        260.0f64,
-    );
-    priced(
-        rows,
-        c"Fireplaces".as_ptr().cast_mut(),
-        c"chimney-pipe".as_ptr().cast_mut(),
-        c"Stovepipe / class-A chimney".as_ptr().cast_mut(),
-        c"lf".as_ptr().cast_mut(),
-        round(pipe * 10.0f64) / 10.0f64,
-        85.0f64,
-    );
-    let labels: *mut Json = switch_labels(p, level);
-    const LIGHT: i32 = 0;
-    const GENERAL: i32 = 1;
-    const COUNTER: i32 = 2;
-    const RANGE: i32 = 3;
-    const DRYER: i32 = 4;
-    const NONE_GROUP: i32 = 5;
-    let mut group: [i32; 5] = [0; 5];
-    let mut boxes: [i32; 4] = [0; 4];
-    let mut additional: i32 = 0;
-    let mut n: i32 = 0;
-    let mut center: [V3; 3] = [V3::default(); 3];
-    let panel: V3 = panel_point(p);
-    let mut cable: [f64; 4] = [0.0; 4];
-    let points: *mut Outlet = (resize(
-        null_mut::<c_void>(),
-        (size_of::<Outlet>() * (fmin(4096.0f64, count(objects) as f64) as usize)),
-    ) as *mut Outlet);
-    let cat: *mut i8 = c"Electrical".as_ptr().cast_mut();
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(objects) {
-            {
-                let o: *mut Json = at(objects, i);
-                if (!level.is_null() && !is(o, c"levelId".as_ptr().cast_mut(), level))
-                    || !device_connectable(o)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let l: *mut Json = find_id(levels, text(o, c"levelId".as_ptr().cast_mut()));
-                let m: *mut Json = device_meta(o);
-                if m.is_null() {
-                    additional += 1;
-                    if is(
-                        definition(scene_library(), o),
-                        c"mount".as_ptr().cast_mut(),
-                        c"ceiling".as_ptr().cast_mut(),
-                    ) {
-                        boxes[1] += 1;
-                    }
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let pos: V3 = terminal(l, o);
-                let mut code: [i8; 192] = [0; 192];
-                snprintf(
-                    &raw mut code as *mut i8,
-                    size_of::<[i8; 192]>(),
-                    c"elec-%s".as_ptr().cast_mut(),
-                    id(m),
-                );
-                let mut name: *mut i8 = text(m, c"description".as_ptr().cast_mut());
-                let mut cost: f64 = num(m, c"cost".as_ptr().cast_mut());
-                if (is(
-                    m,
-                    c"kind".as_ptr().cast_mut(),
-                    c"switch".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                    && (*text(m, c"mod".as_ptr().cast_mut())) == 0
-                    && !is(
-                        m,
-                        c"id".as_ptr().cast_mut(),
-                        c"el-switch-wp".as_ptr().cast_mut(),
-                    )
-                {
-                    let type_: *mut i8 = text(labels, id(o));
-                    let three: bool = strcmp(type_, c"S3".as_ptr().cast_mut()) == 0;
-                    let four: bool = strcmp(type_, c"S4".as_ptr().cast_mut()) == 0;
-                    snprintf(
-                        &raw mut code as *mut i8,
-                        size_of::<[i8; 192]>(),
-                        c"elec-switch-s%s".as_ptr().cast_mut(),
-                        if (three as i32) != 0 {
-                            c"3".as_ptr().cast_mut()
-                        } else {
-                            (if (four as i32) != 0 {
-                                c"4".as_ptr().cast_mut()
-                            } else {
-                                c"".as_ptr().cast_mut()
-                            })
-                        },
-                    );
-                    name = if (three as i32) != 0 {
-                        c"3-way switch, 15 A".as_ptr().cast_mut()
-                    } else {
-                        (if (four as i32) != 0 {
-                            c"4-way switch, 15 A".as_ptr().cast_mut()
-                        } else {
-                            c"Single-pole switch, 15 A".as_ptr().cast_mut()
-                        })
-                    };
-                    cost = (if (three as i32) != 0 {
-                        6
-                    } else {
-                        (if (four as i32) != 0 { 14 } else { 3 })
-                    }) as f64;
-                }
-                cost_ref(
-                    priced(
-                        rows,
-                        cat,
-                        &raw mut code as *mut i8,
-                        name,
-                        c"ea".as_ptr().cast_mut(),
-                        1.0f64,
-                        cost,
-                    ),
-                    o,
-                );
-                boxes[0] += is(m, c"box".as_ptr().cast_mut(), c"wall".as_ptr().cast_mut()) as i32;
-                boxes[1] += is(
-                    m,
-                    c"box".as_ptr().cast_mut(),
-                    c"ceiling".as_ptr().cast_mut(),
-                ) as i32;
-                boxes[2] += is(m, c"box".as_ptr().cast_mut(), c"fan".as_ptr().cast_mut()) as i32;
-                boxes[3] += flag(m, c"plate".as_ptr().cast_mut()) as i32;
-                let mut g: i32 = NONE_GROUP;
-                if (is(m, c"kind".as_ptr().cast_mut(), c"light".as_ptr().cast_mut()) as i32) != 0
-                    || (is(m, c"kind".as_ptr().cast_mut(), c"fan".as_ptr().cast_mut()) as i32) != 0
-                {
-                    g = LIGHT;
-                } else if is(
-                    m,
-                    c"circuit".as_ptr().cast_mut(),
-                    c"range".as_ptr().cast_mut(),
-                ) {
-                    g = RANGE;
-                } else if is(
-                    m,
-                    c"circuit".as_ptr().cast_mut(),
-                    c"dryer".as_ptr().cast_mut(),
-                ) {
-                    g = DRYER;
-                } else if (is(
-                    m,
-                    c"kind".as_ptr().cast_mut(),
-                    c"outlet".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                    && (*text(m, c"circuit".as_ptr().cast_mut())) == 0
-                {
-                    g = if (is(
-                        m,
-                        c"id".as_ptr().cast_mut(),
-                        c"el-outlet-gfci".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                        && pos.z - num(l, c"elevation".as_ptr().cast_mut()) >= 36.0f64
-                    {
-                        COUNTER
-                    } else {
-                        GENERAL
-                    };
-                }
-                if g == NONE_GROUP {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                group[g as usize] += 1;
-                if g == RANGE || g == DRYER {
-                    cable[(if g == RANGE { 2 } else { 3 }) as usize] +=
-                        cable_run(panel, pos) * 1.1f64;
-                } else {
-                    center[g as usize] = plus(center[g as usize], pos);
-                    if g != LIGHT {
-                        if n < 4096 {
-                            (*points.offset({
-                                let old = n;
-                                n += 1;
-                                old
-                            } as isize)) = Outlet {
-                                pos: pos,
-                                level: l,
-                                group: g,
-                                ..Default::default()
-                            };
-                        } else {
-                            setbool(report, c"limited".as_ptr().cast_mut(), true);
-                        }
-                    }
-                }
-            }
-            i += 1;
+}
+
+fn electrical_cost_rows(
+    lib: PlanRef<'_>,
+    plan: PlanRef<'_>,
+    level: Option<&CStr>,
+    mut report: PlanEdit<'_>,
+    brick: f64,
+    pipe: f64,
+) {
+    let mut rows = report.field(c"rows");
+    for (code, name, length, rate) in [
+        (
+            c"chimney-masonry",
+            c"Masonry chimney with crown and flue liner",
+            brick,
+            260.,
+        ),
+        (c"chimney-pipe", c"Stovepipe / class-A chimney", pipe, 85.),
+    ] {
+        if let Some(mut row) = add_quantity(
+            &mut rows,
+            c"Fireplaces",
+            code,
+            name,
+            c"lf",
+            round(length * 10.) / 10.,
+        ) {
+            row.set_number(c"unitCost", rate);
         }
     }
-    drop(labels);
-    let mut breakers: [i32; 5] = [
-        (group[LIGHT as usize] + additional + 11) / 12,
-        (group[GENERAL as usize] + 7) / 8,
-        if group[COUNTER as usize] != 0 {
-            (fmax(2.0f64, ((group[COUNTER as usize] + 5) / 6) as f64) as i32)
+
+    const LIGHT: usize = 0;
+    const GENERAL: usize = 1;
+    const COUNTER: usize = 2;
+    const RANGE: usize = 3;
+    const DRYER: usize = 4;
+    let mut group = [0usize; 5];
+    let mut boxes = [0usize; 4];
+    let mut additional = 0usize;
+    let mut center = [V3::default(); 3];
+    let panel = panel_point(lib, plan);
+    let mut cable = [0.; 4];
+    let mut points = Vec::new();
+    let mut limited = false;
+    let labels = labels_for_switches(lib, plan, level);
+    let levels = plan.field(c"levels");
+    for item in plan.field(c"objects").children() {
+        if level.is_some_and(|id| !item.is(c"levelId", id)) || !connectable(lib, item) {
+            continue;
+        }
+        let floor = levels.find_id(item.text(c"levelId"));
+        let spec = catalog_definition(lib, item);
+        let meta = spec.field(c"electrical");
+        if meta.is_null() {
+            additional += 1;
+            boxes[1] += usize::from(spec.is(c"mount", c"ceiling"));
+            continue;
+        }
+        let pos = terminal(lib, floor, item);
+        let code;
+        let (key, name, cost) = if meta.is(c"kind", c"switch")
+            && meta.text(c"mod").is_empty()
+            && meta.id() != c"el-switch-wp"
+        {
+            match labels.view().text(item.id()).to_bytes() {
+                b"S3" => (c"elec-switch-s3", c"3-way switch, 15 A", 6.),
+                b"S4" => (c"elec-switch-s4", c"4-way switch, 15 A", 14.),
+                _ => (c"elec-switch-s", c"Single-pole switch, 15 A", 3.),
+            }
+        } else {
+            code = bounded_label(&[c"elec-", meta.id()], 191);
+            (
+                code.as_c_str(),
+                meta.text(c"description"),
+                meta.num(c"cost"),
+            )
+        };
+        if let Some(mut row) = add_quantity(&mut rows, c"Electrical", key, name, c"ea", 1.) {
+            row.set_number(c"unitCost", cost);
+            reference_item(&mut row, item);
+        }
+        for (i, key) in [c"wall", c"ceiling", c"fan"].into_iter().enumerate() {
+            boxes[i] += usize::from(meta.is(c"box", key));
+        }
+        boxes[3] += usize::from(meta.flag(c"plate"));
+        let g = if matches!(meta.text(c"kind").to_bytes(), b"light" | b"fan") {
+            LIGHT
+        } else if meta.is(c"circuit", c"range") {
+            RANGE
+        } else if meta.is(c"circuit", c"dryer") {
+            DRYER
+        } else if meta.is(c"kind", c"outlet") && meta.text(c"circuit").is_empty() {
+            if meta.id() == c"el-outlet-gfci" && pos.z - floor.num(c"elevation") >= 36. {
+                COUNTER
+            } else {
+                GENERAL
+            }
+        } else {
+            continue;
+        };
+        group[g] += 1;
+        if g == RANGE || g == DRYER {
+            cable[if g == RANGE { 2 } else { 3 }] += cable_run(panel, pos) * 1.1;
+        } else {
+            center[g] = plus(center[g], pos);
+            if g != LIGHT {
+                if points.len() < 4096 {
+                    points.push(Outlet {
+                        pos,
+                        level: levels.child_index(floor.as_ptr().cast_mut()),
+                        group: g,
+                        placed: false,
+                    });
+                } else {
+                    limited = true;
+                }
+            }
+        }
+    }
+    let breakers = [
+        (group[LIGHT] + additional).div_ceil(12),
+        group[GENERAL].div_ceil(8),
+        if group[COUNTER] != 0 {
+            2.max(group[COUNTER].div_ceil(6))
         } else {
             0
         },
-        group[RANGE as usize],
-        group[DRYER as usize],
+        group[RANGE],
+        group[DRYER],
     ];
-    {
-        let mut i: i32 = 0;
-        while i < 3 {
-            if group[i as usize] != 0 {
-                cable[(if i == LIGHT { 0 } else { 1 }) as usize] += (breakers[i as usize] as f64)
-                    * cable_run(
-                        panel,
-                        times(center[i as usize], 1.0f64 / (group[i as usize] as f64)),
-                    );
-            }
-            i += 1;
+    for i in 0..3 {
+        if group[i] != 0 {
+            cable[usize::from(i != LIGHT)] +=
+                breakers[i] as f64 * cable_run(panel, times(center[i], 1. / group[i] as f64));
         }
     }
-    cable[1] += cable_chain(panel, points, n);
-    free(points as *mut c_void);
-    let wires: *mut Json = get(p, c"wires".as_ptr().cast_mut());
-    if count(wires) != 0 {
-        {
-            let mut k: i32 = 0;
-            'cycle4: while k < count(levels) {
-                {
-                    let l: *mut Json = at(levels, k);
-                    if !level.is_null() && !(strcmp(level, id(l)) == 0) {
-                        {
-                            k += 1;
-                            continue 'cycle4;
-                        }
-                    }
-                    let mut rooms: Faces = Faces::default();
-                    let mut detected: bool = false;
-                    {
-                        let mut j: i32 = 0;
-                        'cycle5: while j < count(wires) {
-                            {
-                                let wire: *mut Json = at(wires, j);
-                                if !is(wire, c"levelId".as_ptr().cast_mut(), id(l)) {
-                                    {
-                                        j += 1;
-                                        continue 'cycle5;
-                                    }
-                                }
-                                let mut pair: [*mut Json; 2] = [
-                                    find_id(objects, text(wire, c"from".as_ptr().cast_mut())),
-                                    find_id(objects, text(wire, c"to".as_ptr().cast_mut())),
-                                ];
-                                if pair[0].is_null() || pair[1].is_null() {
-                                    {
-                                        j += 1;
-                                        continue 'cycle5;
-                                    }
-                                }
-                                if !detected {
-                                    rooms = detect(p, id(l));
-                                    detected = true;
-                                }
-                                let mut length0: f64 = wire_length(p, wire);
-                                {
-                                    let mut side: i32 = 0;
-                                    while side < 2 {
-                                        {
-                                            let o: *mut Json = pair[side as usize];
-                                            let room: i32 = room_at(&raw mut rooms, xy(o));
-                                            let h: f64 = if room >= 0 {
-                                                ceiling_base(
-                                                    &raw mut rooms,
-                                                    room,
-                                                    num(l, c"height".as_ptr().cast_mut()),
-                                                )
-                                            } else {
-                                                num(l, c"height".as_ptr().cast_mut())
-                                            };
-                                            length0 += fmax(
-                                                0.0f64,
-                                                h - num(o, c"elevation".as_ptr().cast_mut())
-                                                    - num(o, c"height".as_ptr().cast_mut())
-                                                        * 0.5f64,
-                                            );
-                                        }
-                                        side += 1;
-                                    }
-                                }
-                                cable[0] += length0 * 1.2f64;
-                            }
-                            j += 1;
-                        }
-                    }
-                    free_faces(&raw mut rooms);
-                }
-                k += 1;
-            }
-        }
-    }
-    #[repr(C)]
-    #[derive(Copy, Clone)]
-    struct TakeoffRecord338 {
-        pub code: *mut i8,
-        pub label: *mut i8,
-        pub cost: f64,
-    }
-    const STOCK: [TakeoffRecord338; 12] = [
-        TakeoffRecord338 {
-            code: c"elec-box-1g".as_ptr().cast_mut(),
-            label: c"Device box, 1-gang (new work)".as_ptr().cast_mut(),
-            cost: 1.2f64,
-        },
-        TakeoffRecord338 {
-            code: c"elec-box-ceiling".as_ptr().cast_mut(),
-            label: c"Ceiling box, round".as_ptr().cast_mut(),
-            cost: 3.0f64,
-        },
-        TakeoffRecord338 {
-            code: c"elec-box-fan".as_ptr().cast_mut(),
-            label: c"Fan-rated ceiling box".as_ptr().cast_mut(),
-            cost: 12.0f64,
-        },
-        TakeoffRecord338 {
-            code: c"elec-plate-1g".as_ptr().cast_mut(),
-            label: c"Cover plate, 1-gang".as_ptr().cast_mut(),
-            cost: 1.5f64,
-        },
-        TakeoffRecord338 {
-            code: c"elec-nm-14-2".as_ptr().cast_mut(),
-            label: c"NM-B cable 14/2 with ground (lighting)"
-                .as_ptr()
-                .cast_mut(),
-            cost: 0.65f64,
-        },
-        TakeoffRecord338 {
-            code: c"elec-nm-12-2".as_ptr().cast_mut(),
-            label: c"NM-B cable 12/2 with ground (receptacles)"
-                .as_ptr()
-                .cast_mut(),
-            cost: 0.95f64,
-        },
-        TakeoffRecord338 {
-            code: c"elec-nm-6-3".as_ptr().cast_mut(),
-            label: c"NM-B cable 6/3 with ground (range)".as_ptr().cast_mut(),
-            cost: 4.6f64,
-        },
-        TakeoffRecord338 {
-            code: c"elec-nm-10-3".as_ptr().cast_mut(),
-            label: c"NM-B cable 10/3 with ground (dryer)".as_ptr().cast_mut(),
-            cost: 1.9f64,
-        },
-        TakeoffRecord338 {
-            code: c"elec-brk-15".as_ptr().cast_mut(),
-            label: c"Breaker 15 A single-pole AFCI (lighting)"
-                .as_ptr()
-                .cast_mut(),
-            cost: 45.0f64,
-        },
-        TakeoffRecord338 {
-            code: c"elec-brk-20".as_ptr().cast_mut(),
-            label: c"Breaker 20 A single-pole AFCI/GFCI (receptacles)"
-                .as_ptr()
-                .cast_mut(),
-            cost: 48.0f64,
-        },
-        TakeoffRecord338 {
-            code: c"elec-brk-50-2p".as_ptr().cast_mut(),
-            label: c"Breaker 50 A 2-pole (range)".as_ptr().cast_mut(),
-            cost: 22.0f64,
-        },
-        TakeoffRecord338 {
-            code: c"elec-brk-30-2p".as_ptr().cast_mut(),
-            label: c"Breaker 30 A 2-pole (dryer)".as_ptr().cast_mut(),
-            cost: 18.0f64,
-        },
+    cable[1] += cable_chain(panel, &mut points);
+    connection_cable(lib, plan, level, &mut cable[0]);
+    let circuits = [
+        breakers[LIGHT],
+        breakers[GENERAL] + breakers[COUNTER],
+        breakers[RANGE],
+        breakers[DRYER],
     ];
-    let mut circuits: [i32; 4] = [
-        breakers[LIGHT as usize],
-        breakers[GENERAL as usize] + breakers[COUNTER as usize],
-        breakers[RANGE as usize],
-        breakers[DRYER as usize],
+    const STOCK: [(&CStr, &CStr, f64); 12] = [
+        (c"elec-box-1g", c"Device box, 1-gang (new work)", 1.2),
+        (c"elec-box-ceiling", c"Ceiling box, round", 3.0),
+        (c"elec-box-fan", c"Fan-rated ceiling box", 12.0),
+        (c"elec-plate-1g", c"Cover plate, 1-gang", 1.5),
+        (
+            c"elec-nm-14-2",
+            c"NM-B cable 14/2 with ground (lighting)",
+            0.65,
+        ),
+        (
+            c"elec-nm-12-2",
+            c"NM-B cable 12/2 with ground (receptacles)",
+            0.95,
+        ),
+        (c"elec-nm-6-3", c"NM-B cable 6/3 with ground (range)", 4.6),
+        (c"elec-nm-10-3", c"NM-B cable 10/3 with ground (dryer)", 1.9),
+        (
+            c"elec-brk-15",
+            c"Breaker 15 A single-pole AFCI (lighting)",
+            45.0,
+        ),
+        (
+            c"elec-brk-20",
+            c"Breaker 20 A single-pole AFCI/GFCI (receptacles)",
+            48.0,
+        ),
+        (c"elec-brk-50-2p", c"Breaker 50 A 2-pole (range)", 22.0),
+        (c"elec-brk-30-2p", c"Breaker 30 A 2-pole (dryer)", 18.0),
     ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[TakeoffRecord338; 12]>() / size_of::<TakeoffRecord338>()) as i32)) {
-            {
-                let wire: bool = i >= 4 && i < 8;
-                let q: f64 = (if (wire as i32) != 0 {
-                    ceil(cable[(i % 4) as usize] / 12.0f64)
-                } else {
-                    ((if i < 4 {
-                        boxes[i as usize]
-                    } else {
-                        circuits[(i % 4) as usize]
-                    }) as f64)
-                });
-                let r: *mut Json = priced(
-                    rows,
-                    cat,
-                    STOCK[i as usize].code,
-                    STOCK[i as usize].label,
-                    if (wire as i32) != 0 {
-                        c"lf".as_ptr().cast_mut()
-                    } else {
-                        c"ea".as_ptr().cast_mut()
-                    },
-                    q,
-                    STOCK[i as usize].cost,
+    for (i, (code, label, rate)) in STOCK.into_iter().enumerate() {
+        let (unit, quantity) = match i {
+            0..=3 => (c"ea", boxes[i] as f64),
+            4..=7 => (c"lf", ceil(cable[i - 4] / 12.)),
+            _ => (c"ea", circuits[i - 8] as f64),
+        };
+        if let Some(mut row) = add_quantity(&mut rows, c"Electrical", code, label, unit, quantity) {
+            row.set_number(c"unitCost", rate);
+            if unit == c"lf" {
+                row.set_text(
+                    c"notes",
+                    c"Drawn connections x 1.2 plus home runs to the panel",
                 );
-                if (wire as i32) != 0 && !r.is_null() {
-                    setstr(
-                        r,
-                        c"notes".as_ptr().cast_mut(),
-                        c"Drawn connections x 1.2 plus home runs to the panel"
-                            .as_ptr()
-                            .cast_mut(),
-                    );
-                }
             }
-            i += 1;
         }
     }
+    if limited {
+        report.set_flag(c"limited", true);
+    }
+}
+
+/// # Safety
+/// The input plan and catalog are readable. Level is null or terminated.
+/// The report is an editable, independent tree.
+#[no_mangle]
+pub unsafe extern "C" fn electrical_costs(p: *mut Json, level: *mut i8, report: *mut Json) {
+    if report.is_null() {
+        return;
+    }
+    let (lib, plan, level) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            (!level.is_null()).then(|| CStr::from_ptr(level)),
+        )
+    };
+    if plan.field(c"objects").count() == 0 {
+        return;
+    }
+    // SAFETY: chimney owners are objects in the borrowed drawing.
+    let stacks = unsafe { drawing_chimneys(scene_library(), p) };
+    let (mut brick, mut pipe) = (0., 0.);
+    for c in stacks {
+        if level.is_some_and(|name| !unsafe { PlanRef::from_raw(c.owner) }.is(c"levelId", name)) {
+            continue;
+        }
+        let amount = (c.top - c.base) / 12.;
+        if c.pipe {
+            pipe += amount;
+        } else {
+            brick += amount;
+        }
+    }
+    // SAFETY: only the separate report is written.
+    electrical_cost_rows(
+        lib,
+        plan,
+        level,
+        unsafe { PlanEdit::from_raw(report) },
+        brick,
+        pipe,
+    );
+}
+
+#[test]
+fn outlet_traversal_never_connects_distinct_floors_or_circuits() {
+    let outlet = |x, level, group| Outlet {
+        pos: V3 { x, y: 0., z: 0. },
+        level: Some(level),
+        group,
+        placed: false,
+    };
+    let mut points = [
+        outlet(20., 0, 1),
+        outlet(10., 0, 1),
+        outlet(35., 1, 1),
+        outlet(70., 0, 2),
+        outlet(30., 1, 1),
+    ];
+    let length = cable_chain(V3::default(), &mut points);
+    assert_eq!(length, 1.2 * (10. + 24. + 5. + 24.));
+    assert!(points.iter().all(|outlet| outlet.placed));
+    assert_eq!(cable_chain(V3::default(), &mut []), 0.);
 }

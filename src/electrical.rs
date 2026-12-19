@@ -22,7 +22,7 @@ pub unsafe extern "C" fn device_meta(o: *mut Json) -> *mut Json {
     .cast_mut()
 }
 
-fn connectable(lib: PlanRef<'_>, item: PlanRef<'_>) -> bool {
+pub(crate) fn connectable(lib: PlanRef<'_>, item: PlanRef<'_>) -> bool {
     !item.is(c"catalogId", c"el-added-light")
         && (!catalog_definition(lib, item).field(c"electrical").is_null()
             || provides_light(lib, item))
@@ -1174,7 +1174,7 @@ pub unsafe extern "C" fn connect_wire(p: *mut Json, a: *mut Json, b: *mut Json) 
 
 /// Resolve the two endpoints independently so an incomplete wire can
 /// still report its surviving device in the connection inspector.
-fn endpoints<'a>(plan: PlanRef<'a>, wire: PlanRef<'_>) -> [PlanRef<'a>; 2] {
+pub(crate) fn wire_endpoints<'a>(plan: PlanRef<'a>, wire: PlanRef<'_>) -> [PlanRef<'a>; 2] {
     let objects = plan.field(c"objects");
     [c"from", c"to"].map(|key| objects.find_id(wire.text(key)))
 }
@@ -1203,7 +1203,7 @@ pub unsafe extern "C" fn wire_radius(o: *mut Json) -> f64 {
 }
 
 fn wire_anchors(lib: PlanRef<'_>, plan: PlanRef<'_>, wire: PlanRef<'_>) -> Option<[V; 2]> {
-    let pair = endpoints(plan, wire);
+    let pair = wire_endpoints(plan, wire);
     if pair.iter().any(|item| item.is_null()) {
         return None;
     }
@@ -1218,7 +1218,15 @@ pub(crate) struct WireShape {
 
 impl WireShape {
     pub(crate) fn read(lib: PlanRef<'_>, plan: PlanRef<'_>, wire: PlanRef<'_>) -> Option<Self> {
-        let pair = endpoints(plan, wire);
+        Self::between(lib, plan, wire, wire_endpoints(plan, wire))
+    }
+
+    pub(crate) fn between(
+        lib: PlanRef<'_>,
+        plan: PlanRef<'_>,
+        wire: PlanRef<'_>,
+        pair: [PlanRef<'_>; 2],
+    ) -> Option<Self> {
         if pair.iter().any(|item| item.is_null()) {
             return None;
         }
@@ -1743,7 +1751,7 @@ pub(crate) fn related_devices<'a>(
         && !item.field(c"to").is_null()
         && wires.child_index(item.as_ptr().cast_mut()).is_some()
     {
-        let pair = endpoints(plan, item);
+        let pair = wire_endpoints(plan, item);
         if pair.iter().any(|item| item.is_null()) {
             return Vec::new();
         }
@@ -1821,10 +1829,11 @@ impl SwitchChange {
         }
         let set = current_light_set(plan);
         let mut lights = Vec::with_capacity(peers.len());
-        let mut on = false;
+        // Any lit target makes the next switch action turn the group off.
+        let mut on = true;
         for (index, light) in plan.field(c"objects").children().enumerate() {
             if peers.contains(&light.as_ptr()) {
-                on |= !LightState::read(set, light).on;
+                on &= !LightState::read(set, light).on;
                 lights.push(index as i32);
             }
         }
@@ -1882,164 +1891,95 @@ fn schedule_device_kind(o: PlanRef<'_>) -> i32 {
         .unwrap_or(names.len()) as i32
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn electrical_schedule(p: *mut Json, level: *mut i8) -> *mut Json {
-    let rows: *mut Json = node(ARRAY);
-    let items: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    let labels: *mut Json = switch_labels(p, level);
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(items) {
-            {
-                let o: *mut Json = at(items, i);
-                let m: *mut Json = device_meta(o);
-                let it: *mut Json = definition(scene_library(), o);
-                if (!level.is_null() && !is(o, c"levelId".as_ptr().cast_mut(), level))
-                    || !device_connectable(o)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut code: *mut i8 = text(labels, id(o));
-                let sw: bool = (*code as i32) != 0;
-                let wp: bool = is(
-                    it,
-                    c"id".as_ptr().cast_mut(),
-                    c"el-switch-wp".as_ptr().cast_mut(),
-                );
-                if !sw {
-                    code = if !m.is_null() {
-                        text(m, c"code".as_ptr().cast_mut())
-                    } else {
-                        c"L".as_ptr().cast_mut()
-                    };
-                }
-                let mut key: [i8; 256] = [0; 256];
-                if sw {
-                    snprintf(
-                        &raw mut key as *mut i8,
-                        size_of::<[i8; 256]>(),
-                        c"switch:%s%s".as_ptr().cast_mut(),
-                        code,
-                        if (wp as i32) != 0 {
-                            c":wp".as_ptr().cast_mut()
-                        } else {
-                            c"".as_ptr().cast_mut()
-                        },
-                    );
-                } else {
-                    snprintf(
-                        &raw mut key as *mut i8,
-                        size_of::<[i8; 256]>(),
-                        c"%s".as_ptr().cast_mut(),
-                        id(it),
-                    );
-                }
-                let mut row: *mut Json = find_id(rows, &raw mut key as *mut i8);
-                if row.is_null() {
-                    let mut desc: *mut i8 = if !m.is_null() {
-                        text(m, c"description".as_ptr().cast_mut())
-                    } else {
-                        text(it, c"name".as_ptr().cast_mut())
-                    };
-                    let mut label: [i8; 512] = [0; 512];
-                    let mut symbol: [i8; 128] = [0; 128];
-                    let mut detail: [i8; 320] = [0; 320];
-                    if sw {
-                        let ways = match CStr::from_ptr(code).to_bytes().get(1) {
-                            Some(b'4') => c"4-way switch",
-                            Some(b'3') => c"3-way switch",
-                            _ => c"Single-pole switch",
-                        }
-                        .as_ptr()
-                        .cast_mut();
-                        let extra: *mut i8 =
-                            if (is(m, c"mod".as_ptr().cast_mut(), c"D".as_ptr().cast_mut()) as i32)
-                                != 0
-                            {
-                                c", dimmer".as_ptr().cast_mut()
-                            } else {
-                                (if (is(m, c"mod".as_ptr().cast_mut(), c"T".as_ptr().cast_mut())
-                                    as i32)
-                                    != 0
-                                {
-                                    c", timer".as_ptr().cast_mut()
-                                } else {
-                                    (if (wp as i32) != 0 {
-                                        c", weatherproof".as_ptr().cast_mut()
-                                    } else {
-                                        c"".as_ptr().cast_mut()
-                                    })
-                                })
-                            };
-                        snprintf(
-                            &raw mut detail as *mut i8,
-                            size_of::<[i8; 320]>(),
-                            c"%s%s".as_ptr().cast_mut(),
-                            ways,
-                            extra,
-                        );
-                        desc = &raw mut detail as *mut i8;
-                    }
-                    snprintf(
-                        &raw mut symbol as *mut i8,
-                        size_of::<[i8; 128]>(),
-                        c"%s%s".as_ptr().cast_mut(),
-                        code,
-                        if (wp as i32) != 0 {
-                            c" WP".as_ptr().cast_mut()
-                        } else {
-                            c"".as_ptr().cast_mut()
-                        },
-                    );
-                    snprintf(
-                        &raw mut label as *mut i8,
-                        size_of::<[i8; 512]>(),
-                        c"%s   %s".as_ptr().cast_mut(),
-                        &raw mut symbol as *mut i8,
-                        desc,
-                    );
-                    row = list_row(rows, &raw mut label as *mut i8, null_mut::<i8>());
-                    setstr(row, c"id".as_ptr().cast_mut(), &raw mut key as *mut i8);
-                    setstr(row, c"catalogId".as_ptr().cast_mut(), id(it));
-                    setstr(
-                        row,
-                        c"symbol".as_ptr().cast_mut(),
-                        &raw mut symbol as *mut i8,
-                    );
-                    setstr(row, c"description".as_ptr().cast_mut(), desc);
-                    setstr(
-                        row,
-                        c"kind".as_ptr().cast_mut(),
-                        if !m.is_null() {
-                            text(m, c"kind".as_ptr().cast_mut())
-                        } else {
-                            c"light".as_ptr().cast_mut()
-                        },
-                    );
-                }
-                let by_level: *mut Json = ensure(row, c"levels".as_ptr().cast_mut(), OBJECT);
-                let name: *mut i8 = text(o, c"levelId".as_ptr().cast_mut());
-                setnum(by_level, name, num(by_level, name) + 1.0f64);
-                setnum(
-                    row,
-                    c"total".as_ptr().cast_mut(),
-                    num(row, c"total".as_ptr().cast_mut()) + 1.0f64,
-                );
-                setnum(
-                    row,
-                    c"lumens".as_ptr().cast_mut(),
-                    num(row, c"lumens".as_ptr().cast_mut()) + fixture_lumens(o),
-                );
-            }
-            i += 1;
+fn switch_description(code: &CStr, meta: PlanRef<'_>, weatherproof: bool) -> std::ffi::CString {
+    let ways = match code.to_bytes().get(1) {
+        Some(b'4') => c"4-way switch",
+        Some(b'3') => c"3-way switch",
+        _ => c"Single-pole switch",
+    };
+    let suffix = match meta.text(c"mod").to_bytes() {
+        b"D" => c", dimmer",
+        b"T" => c", timer",
+        _ if weatherproof => c", weatherproof",
+        _ => c"",
+    };
+    bounded_label(&[ways, suffix], 319)
+}
+
+pub(crate) fn electrical_table(
+    lib: PlanRef<'_>,
+    plan: PlanRef<'_>,
+    level: Option<&CStr>,
+) -> json::Owned {
+    let mut rows = json::Owned::empty_array();
+    let labels = labels_for_switches(lib, plan, level);
+    let levels = plan.field(c"levels");
+    for item in plan.field(c"objects").children() {
+        if level.is_some_and(|id| !item.is(c"levelId", id)) || !connectable(lib, item) {
+            continue;
         }
+        let spec = catalog_definition(lib, item);
+        let meta = spec.field(c"electrical");
+        let label = labels.view().text(item.id());
+        let is_switch = !label.is_empty();
+        let weatherproof = spec.is(c"id", c"el-switch-wp");
+        let code = if is_switch {
+            label
+        } else if meta.is_null() {
+            c"L"
+        } else {
+            meta.text(c"code")
+        };
+        let key = if is_switch {
+            bounded_label(
+                &[c"switch:", code, if weatherproof { c":wp" } else { c"" }],
+                255,
+            )
+        } else {
+            bounded_label(&[spec.id()], 255)
+        };
+        let index = rows.view().children().position(|row| row.is(c"id", &key));
+        let mut schedule = rows.edit();
+        let mut row = if let Some(i) = index {
+            schedule.at(i as i32)
+        } else {
+            let mut row = schedule.append_object();
+            let switch;
+            let description = if is_switch {
+                switch = switch_description(code, meta, weatherproof);
+                switch.as_c_str()
+            } else if !meta.is_null() {
+                meta.text(c"description")
+            } else {
+                spec.text(c"name")
+            };
+            let symbol = bounded_label(&[code, if weatherproof { c" WP" } else { c"" }], 127);
+            let title = bounded_label(&[&symbol, c"   ", description], 511);
+            row.set_text(c"label", &title);
+            row.set_text(c"id", &key);
+            row.set_text(c"catalogId", spec.id());
+            row.set_text(c"symbol", &symbol);
+            row.set_text(c"description", description);
+            row.set_text(
+                c"kind",
+                if meta.is_null() {
+                    c"light"
+                } else {
+                    meta.text(c"kind")
+                },
+            );
+            row
+        };
+        let floor = item.text(c"levelId");
+        let mut tally = row.ensure_object(c"levels");
+        tally.set_number(floor, tally.view().num(floor) + 1.);
+        row.set_number(c"total", row.view().num(c"total") + 1.);
+        row.set_number(
+            c"lumens",
+            row.view().num(c"lumens") + fixture_output(lib, item),
+        );
     }
-    let levels = PlanRef::from_raw(levels);
-    let mut schedule = PlanEdit::from_raw(rows);
+    let mut schedule = rows.edit();
     for i in 0..schedule.view().count() {
         let mut row = schedule.at(i);
         let hint = schedule_hint(row.view(), levels);
@@ -2051,17 +1991,24 @@ pub unsafe extern "C" fn electrical_schedule(p: *mut Json, level: *mut i8) -> *m
     schedule.sort_rows(|a, b| {
         schedule_device_kind(a)
             .cmp(&schedule_device_kind(b))
-            .then_with(|| {
-                // Preserve the Windows case-insensitive order of device names.
-                _stricmp(
-                    a.text(c"description").as_ptr().cast_mut(),
-                    b.text(c"description").as_ptr().cast_mut(),
-                )
-                .cmp(&0)
-            })
+            .then_with(|| compare_names(a.text(c"description"), b.text(c"description")))
     });
-    drop(labels);
-    return rows;
+    rows
+}
+
+/// # Safety
+/// The plan and catalog are readable. Level is null or terminated.
+/// The caller receives the complete, independently owned schedule.
+#[no_mangle]
+pub unsafe extern "C" fn electrical_schedule(p: *mut Json, level: *mut i8) -> *mut Json {
+    unsafe {
+        electrical_table(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            (!level.is_null()).then(|| CStr::from_ptr(level)),
+        )
+    }
+    .into_raw()
 }
 
 unsafe fn unlocked_connection(p: *mut Json, wire: *mut Json) -> bool {
@@ -2311,7 +2258,7 @@ pub unsafe extern "C" fn electrical_specification(o: *mut Json) -> bool {
     {
         let draft: *mut Json = copy(o);
         let labels: *mut Json = switch_labels(p, text(o, c"levelId".as_ptr().cast_mut()));
-        let [a, b] = endpoints(PlanRef::from_raw(p), PlanRef::from_raw(o))
+        let [a, b] = wire_endpoints(PlanRef::from_raw(p), PlanRef::from_raw(o))
             .map(|item| item.as_ptr().cast_mut());
         let mut from: [i8; 64] = [0; 64];
         let mut to: [i8; 64] = [0; 64];
@@ -3073,6 +3020,30 @@ mod circuit_tests {
         let lights = plan.view().field(c"objects");
         assert!(lights.at(1).field(c"props").flag(c"on"));
         assert!(lights.at(2).field(c"props").is_null());
+    }
+
+    #[test]
+    fn mixed_switch_group_turns_off_then_on() {
+        let lib = json::Owned::from_bytes(
+            br#"{"items":{"sw":{"electrical":{"kind":"switch"}},"lamp":{"lights":[{}]}}}"#,
+        )
+        .unwrap();
+        let mut plan = json::Owned::from_bytes(
+            br#"{"objects":[
+          {"id":"s","catalogId":"sw","levelId":"L"},
+          {"id":"a","catalogId":"lamp","levelId":"L","props":{"on":true}},
+          {"id":"b","catalogId":"lamp","levelId":"L","props":{"on":false}}
+        ],"wires":[{"from":"s","to":"a"},{"from":"s","to":"b"}]}"#,
+        )
+        .unwrap();
+        for expected in [false, true] {
+            let switch = plan.view().field(c"objects").at(0);
+            let action = SwitchChange::new(lib.view(), plan.view(), switch).unwrap();
+            action.apply(plan.edit());
+            for item in plan.view().field(c"objects").children().skip(1) {
+                assert_eq!(item.field(c"props").flag(c"on"), expected);
+            }
+        }
     }
 
     #[test]

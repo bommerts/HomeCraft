@@ -1586,9 +1586,7 @@ fn spread_levels(tree: &mut ScheduleTree) {
 }
 
 fn electrical_rows(src: Source<'_>) -> ScheduleTree {
-    // SAFETY: the plan is live, and we own the new list.
-    let mut tree =
-        unsafe { ScheduleTree::from_raw(electrical_schedule(src.plan.raw(), null_mut())) };
+    let mut tree = ScheduleTree(Some(electrical_table(src.catalog, src.plan.view(), None)));
     spread_levels(&mut tree);
     tree
 }

@@ -4354,6 +4354,29 @@ pub unsafe extern "C" fn rise_axis(r: *mut Room, c: *mut Json, f: *mut Faces, va
 /* Local vertical coordinates are measured from the level datum. A room can
 raise or lower its finished floor independently of adjacent rooms. */
 
+pub(crate) fn room_base_offset(
+    lib: PlanRef<'_>,
+    plan: PlanRef<'_>,
+    level: PlanRef<'_>,
+    tag: PlanRef<'_>,
+) -> f64 {
+    if let Some(kind) = room_platform_kind(lib, plan, tag) {
+        return deck_elevation(tag, kind);
+    }
+    let mut z = floor_adjustment(tag);
+    let foundation = plan.field(c"foundation");
+    if level.same_node(first_site_floor(plan))
+        && foundation.flag(c"built")
+        && RoomProfiles::new(PlanRef::empty(), lib, plan).kind(tag) == c"garage"
+    {
+        z -= foundation.number(c"garageDrop", 4.);
+    }
+    z
+}
+
+/// # Safety
+/// This drawing, its scene library and the supplied room buffers and tags
+/// remain readable while the containing room is located.
 #[no_mangle]
 pub unsafe extern "C" fn room_offset(
     p: *mut Json,
@@ -4361,26 +4384,19 @@ pub unsafe extern "C" fn room_offset(
     faces: *mut Faces,
     pos: V,
 ) -> f64 {
-    let i: i32 = room_at(faces, pos);
-    if i < 0 {
-        return 0.0f64;
+    // SAFETY: room_at and face_rooms borrow the same unchanged buffers.
+    let Some(room) = unsafe { face_rooms(faces) }.get(unsafe { room_at(faces, pos) } as usize)
+    else {
+        return 0.;
+    };
+    unsafe {
+        room_base_offset(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(level),
+            PlanRef::from_raw(room.tag),
+        )
     }
-    let tag: *mut Json = face_rooms(faces)[i as usize].tag;
-    let foundation: *mut Json = get(p, c"foundation".as_ptr().cast_mut());
-    if is_platform(p, tag) {
-        return platform_height(p, tag);
-    }
-    let mut z: f64 = room_floor_offset(tag);
-    if (level == site_floor(p)
-        && (flag(foundation, c"built".as_ptr().cast_mut()) as i32) != 0
-        && strcmp(
-            room_kind(Library::default(), p, tag),
-            c"garage".as_ptr().cast_mut(),
-        ) == 0)
-    {
-        z -= number(foundation, c"garageDrop".as_ptr().cast_mut(), 4.0f64);
-    }
-    return z;
 }
 
 /// The corners of a ceiling plane, then the same outline grown by a foot.

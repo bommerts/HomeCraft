@@ -192,356 +192,231 @@ pub unsafe extern "C" fn create_light_set(
 }
 
 fn source_total(list: PlanRef<'_>) -> f64 {
-    let mut sum: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < list.count() {
-            sum += clamp(list.at(i).number(c"lumens", 800.0f64), 0.0f64, 100000.0f64);
-            i += 1;
-        }
-    }
-    return sum;
+    list.children()
+        .fold(0., |n, source| n + source_lumens(source))
 }
 
-fn scaled(value: f64, now: f64, before: f64) -> f64 {
-    return if before > 1e-06f64 {
-        ((value * now) / before)
-    } else {
-        value
-    };
+fn source_lumens(source: PlanRef<'_>) -> f64 {
+    clamp(source.number(c"lumens", 800.), 0., 100000.)
 }
 
-// Allocate the rounded fixture total once. Cap outliers first, then carry
-// the rounding remainder forward so three 500 lm lamps can total 1000 lm.
-
-unsafe fn distribute_power(list: *mut Json, desired: f64) {
-    let mut weights: [f64; 64] = [0.0; 64];
-    let mut total: f64 = 0.0f64;
-    let mut n: i32 = 0;
-    let mut lights: [*mut Json; 64] = [null_mut::<Json>(); 64];
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(list) {
-            {
-                let s: *mut Json = at(list, i);
-                if (*s).kind == OBJECT {
-                    lights[n as usize] = s;
-                    weights[n as usize] = clamp(
-                        number(s, c"lumens".as_ptr().cast_mut(), 800.0f64),
-                        0.0f64,
-                        100000.0f64,
-                    );
-                    total += weights[{
-                        let old = n;
-                        n += 1;
-                        old
-                    } as usize];
-                    if (n == ((size_of::<[*mut Json; 64]>() / size_of::<*mut Json>()) as i32)) {
-                        break 'cycle1;
-                    }
-                }
+// Cap outliers first. Carry the rounding remainder to the next lamp so
+// the total remains exact, even for a fixture with unequal lamp weights.
+fn distribute_power(list: &mut PlanEdit<'_>, desired: f64) {
+    let mut weights: Vec<_> = list
+        .view()
+        .children()
+        .enumerate()
+        .filter(|(_, item)| item.kind() == OBJECT)
+        .take(64)
+        .map(|(i, item)| (i as i32, source_lumens(item)))
+        .collect();
+    let mut total: f64 = weights.iter().map(|&(_, amount)| amount).sum();
+    let mut open = weights.len();
+    let mut remaining = round(clamp(desired, 0., open as f64 * 100000.));
+    loop {
+        let before = open;
+        for (index, weight) in &mut weights {
+            if total <= 1e-8 {
+                break;
             }
-            i += 1;
-        }
-    }
-    let mut remaining: f64 = round(clamp(desired, 0.0f64, (n as f64) * 100000.0f64));
-    let mut open: i32 = n;
-    'cycle2: loop {
-        let before: i32 = open;
-        {
-            let mut i: i32 = 0;
-            while i < n && total > 1e-08f64 {
-                if weights[i as usize] >= 0.0f64
-                    && remaining * weights[i as usize] >= 100000.0f64 * total
-                {
-                    setnum(
-                        lights[i as usize],
-                        c"lumens".as_ptr().cast_mut(),
-                        100000.0f64,
-                    );
-                    remaining -= 100000.0f64;
-                    total -= weights[i as usize];
-                    weights[i as usize] = -1i32 as f64;
-                    open -= 1;
-                }
-                i += 1;
+            if *weight >= 0. && remaining * *weight >= 100000. * total {
+                list.at(*index).set_number(c"lumens", 100000.);
+                remaining -= 100000.;
+                total -= *weight;
+                *weight = -1.;
+                open -= 1;
             }
         }
         if open == before {
-            break 'cycle2;
+            break;
         }
     }
-    {
-        let mut i: i32 = 0;
-        'cycle4: while i < n {
-            {
-                if (weights[i as usize] < 0.0f64) {
-                    {
-                        i += 1;
-                        continue 'cycle4;
-                    }
-                }
-                let part: f64 = if total > 1e-08f64 {
-                    ((remaining * weights[i as usize]) / total)
-                } else {
-                    (remaining / (open as f64))
-                };
-                let value: f64 = clamp(
-                    round(part),
-                    fmax(0.0f64, remaining - ((open - 1) as f64) * 100000.0f64),
-                    fmin(100000.0f64, remaining),
-                );
-                setnum(lights[i as usize], c"lumens".as_ptr().cast_mut(), value);
-                remaining -= value;
-                total -= weights[i as usize];
-                open -= 1;
-            }
-            i += 1;
+    for (index, weight) in weights {
+        if weight < 0. {
+            continue;
         }
+        let part = if total > 1e-8 {
+            remaining * weight / total
+        } else {
+            remaining / open as f64
+        };
+        let value = clamp(
+            round(part),
+            fmax(0., remaining - (open - 1) as f64 * 100000.),
+            fmin(100000., remaining),
+        );
+        list.at(index).set_number(c"lumens", value);
+        remaining -= value;
+        total -= weight;
+        open -= 1;
     }
 }
 
+fn size_source(mut source: PlanEdit<'_>, spec: PlanRef<'_>, fixture: PlanRef<'_>) {
+    let kelvin = fixture.field(c"props").num(c"kelvin");
+    if kelvin >= 1000. {
+        source.set_number(c"kelvin", kelvin);
+        source.unset(c"color");
+    }
+    let (y, base) = if spec.is(c"mount", c"wall") {
+        (c"height", c"depth")
+    } else {
+        (c"depth", c"height")
+    };
+    for (axis, dimension) in [(c"x", c"width"), (c"y", y), (c"fromBase", base)] {
+        let before = spec.num(dimension);
+        let mut amount = source.view().num(axis);
+        if before > 1e-6 {
+            amount = amount * fixture.num(dimension) / before;
+        }
+        source.set_number(axis, amount);
+    }
+    let mut angle = source.view().num(c"direction") * std::f64::consts::PI / 180.;
+    if fixture.flag(c"mirrored") {
+        angle = std::f64::consts::PI - angle;
+    }
+    source.set_number(
+        c"direction",
+        fmod(
+            (angle - fixture.num(c"rotation")) * 180. / std::f64::consts::PI + 720.,
+            360.,
+        ),
+    );
+}
+
+fn clean_source(mut src: PlanEdit<'_>, index: usize) {
+    if src.view().text(c"name").is_empty() {
+        let label = std::ffi::CString::new(format!("Light {}", index + 1)).unwrap();
+        src.set_text(c"name", &label);
+    }
+    if !src.view().is(c"type", c"spot") {
+        src.set_text(c"type", c"point");
+    }
+    let output = source_lumens(src.view());
+    src.set_number(c"lumens", output);
+    let k = src.view().field(c"kelvin");
+    // Explicit null temperature selects a custom six-digit color.
+    if k.is_null()
+        || k.kind() != NIL
+        || parse_color(src.view().text(c"color").to_bytes(), false).is_none()
+    {
+        src.set_number(
+            c"kelvin",
+            clamp(src.view().number(c"kelvin", 2700.), 1000., 12000.),
+        );
+    }
+    src.set_number(
+        c"cutoff",
+        clamp(src.view().number(c"cutoff", 90.), 1., 180.),
+    );
+    src.set_number(c"tilt", clamp(src.view().number(c"tilt", -90.), -90., 90.));
+    src.set_number(
+        c"direction",
+        fmod(fmod(src.view().num(c"direction"), 360.) + 360., 360.),
+    );
+    src.set_number(
+        c"dropoff",
+        clamp(src.view().number(c"dropoff", 0.65), 0., 1.),
+    );
+    for key in [c"x", c"y", c"fromBase"] {
+        src.set_number(key, clamp(src.view().num(key), -240., 240.));
+    }
+    src.set_flag(c"on", src.view().option(c"on", true));
+}
+
+pub(crate) fn fixture_sources(lib: PlanRef<'_>, item: PlanRef<'_>) -> json::Owned {
+    let spec = catalog_definition(lib, item);
+    let props = item.field(c"props");
+    let own = props.field(c"lightSources");
+    let custom = own.kind() == ARRAY && own.count() > 0;
+    let sources = if custom { own } else { spec.field(c"lights") };
+    let mut result = json::Owned::empty_array();
+    for (i, source) in sources
+        .children()
+        .enumerate()
+        .filter(|(_, s)| s.kind() == OBJECT)
+        .take(64)
+    {
+        let Some(mut draft) = source.duplicate() else {
+            continue;
+        };
+        if !custom {
+            size_source(draft.edit(), spec, item);
+        }
+        clean_source(draft.edit(), i);
+        result.edit().append_owned(draft);
+    }
+    let desired = props.number(c"lumens", -1.);
+    if !custom && desired >= 0. {
+        distribute_power(&mut result.edit(), desired);
+    }
+    result
+}
+
+pub(crate) fn fixture_output(lib: PlanRef<'_>, item: PlanRef<'_>) -> f64 {
+    if !provides_light(lib, item) {
+        return 0.;
+    }
+    source_total(fixture_sources(lib, item).view())
+}
+
+/// # Safety
+/// The fixture and catalog are readable. The caller owns the new list.
 #[no_mangle]
 pub unsafe extern "C" fn light_sources(o: *mut Json) -> *mut Json {
-    let it: *mut Json = definition(scene_library(), o);
-    let props: *mut Json = get(o, c"props".as_ptr().cast_mut());
-    let own: *mut Json = get(props, c"lightSources".as_ptr().cast_mut());
-    let custom: bool = !own.is_null() && (*own).kind == ARRAY && count(own) > 0;
-    let src: *mut Json = if (custom as i32) != 0 {
-        own
-    } else {
-        get(it, c"lights".as_ptr().cast_mut())
-    };
-    let result: *mut Json = node(ARRAY);
-    let desired: f64 = number(props, c"lumens".as_ptr().cast_mut(), -1i32 as f64);
-    let kelvin: f64 = num(props, c"kelvin".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(src) {
-            {
-                let source: *mut Json = at(src, i);
-                if (*source).kind != OBJECT {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if count(result) >= 64 {
-                    break 'cycle1;
-                }
-                let q: *mut Json = push(result, copy(source));
-                let amount: f64 = number(q, c"lumens".as_ptr().cast_mut(), 800.0f64);
-                if !custom {
-                    if kelvin >= 1000.0f64 {
-                        setnum(q, c"kelvin".as_ptr().cast_mut(), kelvin);
-                        unset(q, c"color".as_ptr().cast_mut());
-                    }
-                    let wall: bool = is(
-                        it,
-                        c"mount".as_ptr().cast_mut(),
-                        c"wall".as_ptr().cast_mut(),
-                    );
-                    setnum(
-                        q,
-                        c"x".as_ptr().cast_mut(),
-                        scaled(
-                            num(q, c"x".as_ptr().cast_mut()),
-                            num(o, c"width".as_ptr().cast_mut()),
-                            num(it, c"width".as_ptr().cast_mut()),
-                        ),
-                    );
-                    let x: *mut i8 = if (wall as i32) != 0 {
-                        c"height".as_ptr().cast_mut()
-                    } else {
-                        c"depth".as_ptr().cast_mut()
-                    };
-                    let y: *mut i8 = if (wall as i32) != 0 {
-                        c"depth".as_ptr().cast_mut()
-                    } else {
-                        c"height".as_ptr().cast_mut()
-                    };
-                    setnum(
-                        q,
-                        c"y".as_ptr().cast_mut(),
-                        scaled(num(q, c"y".as_ptr().cast_mut()), num(o, x), num(it, x)),
-                    );
-                    setnum(
-                        q,
-                        c"fromBase".as_ptr().cast_mut(),
-                        scaled(
-                            num(q, c"fromBase".as_ptr().cast_mut()),
-                            num(o, y),
-                            num(it, y),
-                        ),
-                    );
-                    let mut angle: f64 = (num(q, c"direction".as_ptr().cast_mut())
-                        * 3.141592653589793f64)
-                        / 180.0f64;
-                    if flag(o, c"mirrored".as_ptr().cast_mut()) {
-                        angle = 3.141592653589793f64 - angle;
-                    }
-                    setnum(
-                        q,
-                        c"direction".as_ptr().cast_mut(),
-                        fmod(
-                            ((angle - num(o, c"rotation".as_ptr().cast_mut())) * 180.0f64)
-                                / 3.141592653589793f64
-                                + 720.0f64,
-                            360.0f64,
-                        ),
-                    );
-                }
-                if (*text(q, c"name".as_ptr().cast_mut())) == 0 {
-                    let mut label: [i8; 64] = [0; 64];
-                    snprintf(
-                        &raw mut label as *mut i8,
-                        size_of::<[i8; 64]>(),
-                        c"Light %d".as_ptr().cast_mut(),
-                        i + 1,
-                    );
-                    setstr(q, c"name".as_ptr().cast_mut(), &raw mut label as *mut i8);
-                }
-                if !is(q, c"type".as_ptr().cast_mut(), c"spot".as_ptr().cast_mut()) {
-                    setstr(q, c"type".as_ptr().cast_mut(), c"point".as_ptr().cast_mut());
-                }
-                setnum(
-                    q,
-                    c"lumens".as_ptr().cast_mut(),
-                    clamp(amount, 0.0f64, 100000.0f64),
-                );
-                let k: *mut Json = get(q, c"kelvin".as_ptr().cast_mut());
-                let hex: *mut i8 = text(q, c"color".as_ptr().cast_mut());
-                if k.is_null() || (*k).kind != NIL || !valid_color(hex) {
-                    setnum(
-                        q,
-                        c"kelvin".as_ptr().cast_mut(),
-                        clamp(
-                            number(q, c"kelvin".as_ptr().cast_mut(), 2700.0f64),
-                            1000.0f64,
-                            12000.0f64,
-                        ),
-                    );
-                }
-                setnum(
-                    q,
-                    c"cutoff".as_ptr().cast_mut(),
-                    clamp(
-                        number(q, c"cutoff".as_ptr().cast_mut(), 90.0f64),
-                        1.0f64,
-                        180.0f64,
-                    ),
-                );
-                setnum(
-                    q,
-                    c"tilt".as_ptr().cast_mut(),
-                    clamp(
-                        number(q, c"tilt".as_ptr().cast_mut(), -90i32 as f64),
-                        -90i32 as f64,
-                        90.0f64,
-                    ),
-                );
-                setnum(
-                    q,
-                    c"direction".as_ptr().cast_mut(),
-                    fmod(
-                        fmod(num(q, c"direction".as_ptr().cast_mut()), 360.0f64) + 360.0f64,
-                        360.0f64,
-                    ),
-                );
-                setnum(
-                    q,
-                    c"dropoff".as_ptr().cast_mut(),
-                    clamp(
-                        number(q, c"dropoff".as_ptr().cast_mut(), 0.65f64),
-                        0.0f64,
-                        1.0f64,
-                    ),
-                );
-                let mut keys: [*mut i8; 3] = [
-                    c"x".as_ptr().cast_mut(),
-                    c"y".as_ptr().cast_mut(),
-                    c"fromBase".as_ptr().cast_mut(),
-                ];
-                {
-                    let mut j: i32 = 0;
-                    while j < 3 {
-                        setnum(
-                            q,
-                            keys[j as usize],
-                            clamp(num(q, keys[j as usize]), -240i32 as f64, 240.0f64),
-                        );
-                        j += 1;
-                    }
-                }
-                setbool(
-                    q,
-                    c"on".as_ptr().cast_mut(),
-                    option(q, c"on".as_ptr().cast_mut(), true),
-                );
-            }
-            i += 1;
-        }
+    unsafe {
+        fixture_sources(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(o),
+        )
     }
-    if !custom && desired >= 0.0f64 {
-        distribute_power(result, desired);
-    }
-    return result;
+    .into_raw()
 }
 
+/// # Safety
+/// The fixture and catalog are readable during this call.
 #[no_mangle]
 pub unsafe extern "C" fn fixture_lumens(o: *mut Json) -> f64 {
-    if !has_lights(o) {
-        return 0.0f64;
+    unsafe {
+        fixture_output(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(o),
+        )
     }
-    let list: *mut Json = light_sources(o);
-    let amount: f64 = source_total(PlanRef::from_raw(list));
-    drop(list);
-    return amount;
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn set_light_power(o: *mut Json, lumens: f64, kelvin: f64) {
-    let props: *mut Json = ensure(o, c"props".as_ptr().cast_mut(), OBJECT);
-    let own: *mut Json = get(props, c"lightSources".as_ptr().cast_mut());
-    if count(own) != 0 {
-        if lumens >= 0.0f64 {
-            distribute_power(own, lumens);
+pub(crate) fn adjust_fixture(mut item: PlanEdit<'_>, lumens: f64, kelvin: f64) {
+    let mut props = item.ensure_object(c"props");
+    let mut own = props.field(c"lightSources");
+    if own.view().count() != 0 {
+        if lumens >= 0. {
+            distribute_power(&mut own, lumens);
         }
-        {
-            let mut i: i32 = 0;
-            while i < count(own) {
-                {
-                    let src: *mut Json = at(own, i);
-                    if kelvin >= 1000.0f64 {
-                        setnum(
-                            src,
-                            c"kelvin".as_ptr().cast_mut(),
-                            clamp(kelvin, 1000.0f64, 12000.0f64),
-                        );
-                        unset(src, c"color".as_ptr().cast_mut());
-                    }
-                }
-                i += 1;
+        if kelvin >= 1000. {
+            for i in 0..own.view().count() {
+                let mut src = own.at(i);
+                src.set_number(c"kelvin", clamp(kelvin, 1000., 12000.));
+                src.unset(c"color");
             }
         }
-        unset(props, c"lumens".as_ptr().cast_mut());
-        unset(props, c"kelvin".as_ptr().cast_mut());
+        props.unset(c"lumens");
+        props.unset(c"kelvin");
     } else {
-        if lumens >= 0.0f64 {
-            setnum(
-                props,
-                c"lumens".as_ptr().cast_mut(),
-                round(clamp(lumens, 0.0f64, 6400000.0f64)),
-            );
+        if lumens >= 0. {
+            props.set_number(c"lumens", round(clamp(lumens, 0., 6400000.)));
         }
-        if kelvin >= 1000.0f64 {
-            setnum(
-                props,
-                c"kelvin".as_ptr().cast_mut(),
-                clamp(kelvin, 1000.0f64, 12000.0f64),
-            );
+        if kelvin >= 1000. {
+            props.set_number(c"kelvin", clamp(kelvin, 1000., 12000.));
         }
     }
+}
+
+/// # Safety
+/// The caller owns this editable fixture for the duration of the edit.
+#[no_mangle]
+pub unsafe extern "C" fn set_light_power(o: *mut Json, lumens: f64, kelvin: f64) {
+    adjust_fixture(unsafe { PlanEdit::from_raw(o) }, lumens, kelvin)
 }
 
 #[no_mangle]
@@ -583,30 +458,27 @@ fn linear_channel(code: u32, adapt: bool) -> f64 {
     };
 }
 
-unsafe fn light_tint(src: *mut Json) -> V3 {
-    let k: bool = num(src, c"kelvin".as_ptr().cast_mut()) >= 1000.0f64;
-    let rgb: u32 = if (k as i32) != 0 {
-        kelvin_rgb(num(src, c"kelvin".as_ptr().cast_mut()))
+fn light_tint(src: PlanRef<'_>) -> V3 {
+    let kelvin = src.num(c"kelvin");
+    let adapt = kelvin >= 1000.;
+    let rgb = if adapt {
+        kelvin_rgb(kelvin)
     } else {
-        color(text(src, c"color".as_ptr().cast_mut()), 16768964u32)
+        parse_color(src.text(c"color").to_bytes(), true).unwrap_or(16768964)
     };
-    let c: V3 = V3 {
-        x: linear_channel(rgb >> 16, k),
-        y: linear_channel(rgb >> 8, k),
-        z: linear_channel(rgb, k),
+    let c = V3 {
+        x: linear_channel(rgb >> 16, adapt),
+        y: linear_channel(rgb >> 8, adapt),
+        z: linear_channel(rgb, adapt),
     };
-    return if (k as i32) != 0 {
+    if adapt {
         times(
             c,
-            1.0f64
-                / fmax(
-                    1e-06f64,
-                    0.2126f64 * c.x + 0.7152f64 * c.y + 0.0722f64 * c.z,
-                ),
+            1. / fmax(1e-6, 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z),
         )
     } else {
         c
-    };
+    }
 }
 
 #[no_mangle]
@@ -623,69 +495,41 @@ pub extern "C" fn light_gain(lumens: f64, spot: bool, half_angle: f64) -> f64 {
     return cd * 39.37f64 * 39.37f64 * 0.035f64;
 }
 
-unsafe fn lamp_of(
-    o: *mut Json,
-    it: *mut Json,
-    src: *mut Json,
+fn lamp_of(
+    item: PlanRef<'_>,
+    spec: PlanRef<'_>,
+    src: PlanRef<'_>,
     z: f64,
     power: f64,
     range: f64,
 ) -> Lamp {
-    let x: f64 = num(src, c"x".as_ptr().cast_mut());
-    let y: f64 = num(src, c"y".as_ptr().cast_mut());
-    let depth: f64 = num(src, c"fromBase".as_ptr().cast_mut());
-    let h: f64 = num(o, c"height".as_ptr().cast_mut());
-    let wall: bool = is(
-        it,
-        c"mount".as_ptr().cast_mut(),
-        c"wall".as_ptr().cast_mut(),
-    );
-    let q: V = add(
-        xy(o),
-        rotate(
-            v(
-                if (flag(o, c"mirrored".as_ptr().cast_mut()) as i32) != 0 {
-                    (-x)
-                } else {
-                    x
-                },
-                if (wall as i32) != 0 {
-                    (depth - num(o, c"depth".as_ptr().cast_mut()) * 0.5f64)
-                } else {
-                    y
-                },
-            ),
-            num(o, c"rotation".as_ptr().cast_mut()),
-        ),
-    );
-    let up: f64 = if (wall as i32) != 0 {
-        (h * 0.5f64 + y)
-    } else {
-        (if (is(
-            it,
-            c"mount".as_ptr().cast_mut(),
-            c"ceiling".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            (h - depth)
+    let h = item.num(c"height");
+    let x = src.num(c"x");
+    let y = src.num(c"y");
+    let depth = src.num(c"fromBase");
+    let wall = spec.is(c"mount", c"wall");
+    let local = v(
+        if item.flag(c"mirrored") { -x } else { x },
+        if wall {
+            depth - item.num(c"depth") * 0.5
         } else {
-            depth
-        })
+            y
+        },
+    );
+    let q = add(item.xy(), rotate(local, item.num(c"rotation")));
+    let up = if wall {
+        h * 0.5 + y
+    } else if spec.is(c"mount", c"ceiling") {
+        h - depth
+    } else {
+        depth
     };
-    let tilt: f64 = (num(src, c"tilt".as_ptr().cast_mut()) * 3.141592653589793f64) / 180.0f64;
-    let dir: f64 = (num(src, c"direction".as_ptr().cast_mut()) * 3.141592653589793f64) / 180.0f64;
-    let half: f64 = clamp(
-        num(src, c"cutoff".as_ptr().cast_mut()) * 0.5f64,
-        1.0f64,
-        89.0f64,
-    );
-    let spot: bool = is(
-        src,
-        c"type".as_ptr().cast_mut(),
-        c"spot".as_ptr().cast_mut(),
-    );
-    let l: Lamp = Lamp {
+    let radians = |degrees: f64| degrees * std::f64::consts::PI / 180.;
+    let tilt = radians(src.num(c"tilt"));
+    let dir = radians(src.num(c"direction"));
+    let half = clamp(src.num(c"cutoff") * 0.5, 1., 89.);
+    let spot = src.is(c"type", c"spot");
+    Lamp {
         point: V3 {
             x: q.x,
             y: z + up,
@@ -694,17 +538,16 @@ unsafe fn lamp_of(
         dir: V3 {
             x: cos(tilt) * cos(dir),
             y: sin(tilt),
-            z: (-cos(tilt)) * sin(dir),
+            z: -cos(tilt) * sin(dir),
         },
         rgb: light_tint(src),
-        gain: light_gain(num(src, c"lumens".as_ptr().cast_mut()) * power, spot, half),
-        range: range,
-        cosine: cos((half * 3.141592653589793f64) / 180.0f64),
-        dropoff: num(src, c"dropoff".as_ptr().cast_mut()),
-        spot: spot,
-        shadows: flag(src, c"shadows".as_ptr().cast_mut()),
-    };
-    return l;
+        gain: light_gain(src.num(c"lumens") * power, spot, half),
+        range,
+        cosine: cos(radians(half)),
+        dropoff: src.num(c"dropoff"),
+        spot,
+        shadows: src.flag(c"shadows"),
+    }
 }
 
 fn rank_lamp(l: Lamp, eye: V3) -> f64 {
@@ -778,6 +621,78 @@ impl RankedLights {
         result.count = (a + b) as i32;
         result
     }
+}
+
+#[test]
+fn source_limit_counts_only_lamps_and_respects_temperature_and_color() {
+    let mut item = json::Owned::from_bytes(
+        br##"{"props":{"lightSources":[
+        null,{"color":"#123456","kelvin":null,"direction":-450,"fromBase":300},
+        {"color":"#fff","kelvin":null}]}}"##,
+    )
+    .unwrap();
+    for _ in 0..80 {
+        item.edit()
+            .field(c"props")
+            .field(c"lightSources")
+            .append_object();
+    }
+    let stamp = item.view().stamp(0);
+    let list = fixture_sources(PlanRef::empty(), item.view());
+    assert_eq!(item.view().stamp(0), stamp);
+    assert_eq!(list.view().count(), 64);
+    let first = list.view().at(0);
+    assert_eq!(first.text(c"name"), c"Light 2");
+    assert_eq!(first.num(c"direction"), 270.);
+    assert_eq!(first.num(c"fromBase"), 240.);
+    assert_eq!(first.field(c"kelvin").kind(), NIL);
+    assert_eq!(list.view().at(1).num(c"kelvin"), 2700.);
+    adjust_fixture(item.edit(), 6400001., 13000.);
+    let sources = item.view().field(c"props").field(c"lightSources");
+    assert_eq!(sources.at(1).num(c"kelvin"), 12000.);
+    assert!(sources.at(1).field(c"color").is_null());
+    assert_eq!(sources.at(64).num(c"lumens"), 100000.);
+    assert!(sources.at(65).field(c"lumens").is_null());
+}
+
+#[test]
+fn lamp_distribution_caps_outliers_and_assigns_the_exact_remainder() {
+    let mut list =
+        json::Owned::from_bytes(br#"[{"lumens":1},{"lumens":100000},{"lumens":0},{"lumens":1}]"#)
+            .unwrap();
+    distribute_power(&mut list.edit(), 100003.);
+    assert_eq!(source_total(list.view()), 100003.);
+    assert_eq!(list.view().at(1).num(c"lumens"), 100000.);
+    assert_eq!(list.view().at(0).num(c"lumens"), 2.);
+    assert_eq!(list.view().at(3).num(c"lumens"), 1.);
+    distribute_power(&mut list.edit(), 0.);
+    distribute_power(&mut list.edit(), 101.);
+    assert_eq!(source_total(list.view()), 101.);
+    assert_eq!(list.view().at(0).num(c"lumens"), 25.);
+}
+
+#[test]
+fn collected_lamps_follow_layer_overrides_and_independent_mark_limits() {
+    let mut plan=json::Owned::from_bytes(br#"{
+        "levels":[{"id":"L","elevation":10}],
+        "objects":[{"id":"lamp","catalogId":"el","levelId":"L","x":10,"y":5,"elevation":6,
+            "props":{"lightSources":[{"fromBase":1,"showPosition":true},{"fromBase":2,"showPosition":true}]}}],
+        "layers3d":{"electrical":false}}"#).unwrap();
+    let lib = json::Owned::from_bytes(br#"{"items":{"el":{"layer":"electrical"}}}"#).unwrap();
+    let collect = |plan: PlanRef<'_>| emission(lib.view(), plan, 1., V3::default(), Some(10), 1);
+    assert!(collect(plan.view()).marks.is_empty());
+    plan.edit().field(c"layers3d").set_flag(c"electrical", true);
+    let out = collect(plan.view());
+    assert_eq!(out.lamps.count, 2);
+    assert_eq!(out.marks.len(), 1);
+    assert_eq!(out.marks[0].y, 17.);
+    let mut props = plan
+        .edit()
+        .into_field(c"objects")
+        .into_at(0)
+        .into_field(c"props");
+    props.set_flag(c"on", false);
+    assert_eq!(collect(plan.view()).lamps.count, 0);
 }
 
 #[test]
@@ -921,59 +836,75 @@ unsafe fn collect_emission(
     capacity: Option<i32>,
     max_marks: usize,
 ) -> Emission {
+    // SAFETY: capture the scene and brightness before collecting lamps.
+    // All room lists, light sources and ranked lamps are Rust-owned.
+    unsafe {
+        emission(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            LightSettings::current().brightness,
+            eye,
+            capacity,
+            max_marks,
+        )
+    }
+}
+
+fn emission(
+    lib: PlanRef<'_>,
+    plan: PlanRef<'_>,
+    brightness: f64,
+    eye: V3,
+    capacity: Option<i32>,
+    max_marks: usize,
+) -> Emission {
     let mut ranked = RankedLights::default();
     let mut marks = Vec::new();
     let cap = capacity.unwrap_or(0).clamp(0, 64) as usize;
-    let items = get(p, c"objects".as_ptr().cast_mut());
-    let levels = get(p, c"levels".as_ptr().cast_mut());
-    let brightness = LightSettings::current().brightness;
-    for i in 0..count(levels) {
-        let level = at(levels, i);
+    let items = plan.field(c"objects");
+    let set = current_light_set(plan);
+    for level in plan.field(c"levels").children() {
         let mut faces = None;
-        for j in 0..count(items) {
-            let o = at(items, j);
-            if !is(o, c"levelId".as_ptr().cast_mut(), id(level)) || !has_lights(o) {
+        for item in items.children() {
+            if !item.is(c"levelId", level.id()) || !provides_light(lib, item) {
                 continue;
             }
-            if capacity.is_none()
-                && PlanRef::from_raw(o)
-                    .field(c"props")
-                    .field(c"lightSources")
-                    .is_null()
+            if capacity.is_none() && item.field(c"props").field(c"lightSources").is_null() {
+                continue;
+            }
+            let spec = catalog_definition(lib, item);
+            let state = LightState::read(set, item);
+            if !state.on
+                || state.brightness <= 0.
+                || !item_visible(plan, c"objects", item, spec.text(c"layer"), true)
             {
                 continue;
             }
-            let it = definition(scene_library(), o);
-            let mut power = 0.;
-            if !light_state(p, o, &mut power)
-                || power <= 0.
-                || !object_visible(p, o, text(it, c"layer".as_ptr().cast_mut()), true)
-            {
-                continue;
-            }
-            let f = faces.get_or_insert_with(|| detect(p, id(level)));
-            let q = xy(o);
-            let index = room_at(f, q);
-            let range = if index < 0 || index >= f.n || f.room.is_null() {
-                360.
-            } else {
-                clamp(
-                    length(room_dimensions(f.room.add(index as usize))) * 1.3,
-                    120.,
-                    480.,
+            let faces = faces.get_or_insert_with(|| DetectedFaces::new(plan, level.id()));
+            let (range, offset) = if let Some(i) = faces.room_at(item.xy()) {
+                let size = ring_dimensions(faces.corners(i));
+                let tag = plan.field(c"roomTags").resolve_child(faces.rooms()[i].tag);
+                (
+                    clamp(length(size) * 1.3, 120., 480.),
+                    room_base_offset(lib, plan, level, tag),
                 )
+            } else {
+                (360., 0.)
             };
-            let base = num(level, c"elevation".as_ptr().cast_mut())
-                + room_offset(p, level, f, q)
-                + num(o, c"elevation".as_ptr().cast_mut());
-            let sources = light_sources(o);
-            for k in 0..count(sources) {
-                let src = at(sources, k);
-                let light = PlanRef::from_raw(src);
+            let base = level.num(c"elevation") + offset + item.num(c"elevation");
+            let sources = fixture_sources(lib, item);
+            for light in sources.view().children() {
                 if !light.flag(c"on") || light.num(c"lumens") <= 0. {
                     continue;
                 }
-                let lamp = lamp_of(o, it, src, base, power * brightness, range);
+                let lamp = lamp_of(
+                    item,
+                    spec,
+                    light,
+                    base,
+                    state.brightness * brightness,
+                    range,
+                );
                 if marks.len() < max_marks && light.flag(c"showPosition") {
                     marks.push(lamp.point);
                 }
@@ -981,10 +912,6 @@ unsafe fn collect_emission(
                     ranked.insert(lamp, eye, cap);
                 }
             }
-            drop(sources);
-        }
-        if let Some(mut faces) = faces {
-            free_faces(&mut faces);
         }
     }
     Emission {

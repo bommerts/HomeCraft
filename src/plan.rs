@@ -26,7 +26,7 @@ struct Draw {
     pub test: V,
     pub hit: *mut Json,
     pub owner: *mut Json,
-    pub switches: *mut Json,
+    switches: Option<std::rc::Rc<json::Owned>>,
     pub selected: bool,
     pub selecting: bool,
     pub measuring: bool,
@@ -2563,14 +2563,18 @@ unsafe fn symbol(d: *mut Draw, w: *mut Json, o: *mut Json) {
                     &mut poly[..]
                 } else if is(a, c"k".as_ptr().cast_mut(), c"text".as_ptr().cast_mut()) {
                     let c: V = pt(a, c"at".as_ptr().cast_mut());
-                    let mut label: *mut i8 = text((*d).switches, id(o));
-                    if (*label) == 0 {
-                        label = text(a, c"text".as_ptr().cast_mut());
-                    }
+                    let key = PlanRef::from_raw(o).id();
+                    let label = (*d)
+                        .switches
+                        .as_ref()
+                        .map(|labels| labels.view().text(key))
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or_else(|| primitive.text(c"text"))
+                        .to_owned();
                     caption(
                         d,
                         add(p, add(mul(axis, c.x * sx), mul(normal, c.y * sy))),
-                        label,
+                        label.as_ptr().cast_mut(),
                         11,
                         ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
                             | ((38u8 as u32) << 16)),
@@ -11956,7 +11960,14 @@ unsafe fn draw_all(d: *mut Draw) {
     (*d).note_budget = 4000000;
     (*d).hatch_budget = 4000000;
     if !(*d).dc.is_null() && count(get(plan(), c"wires".as_ptr().cast_mut())) != 0 {
-        (*d).switches = switch_labels(plan(), level_id());
+        let lib = PlanRef::from_raw(scene_library().data);
+        let drawing = PlanRef::from_raw(plan());
+        let level = drawing.field(c"levels").at(app().level.get()).id();
+        (*d).switches = Some(std::rc::Rc::new(labels_for_switches(
+            lib,
+            drawing,
+            Some(level),
+        )));
     }
     site_plan(d);
     solar_plan(d, true);
@@ -12615,8 +12626,7 @@ unsafe fn draw_all(d: *mut Draw) {
     plan_tables(d, p);
     camera_plan(d);
     solar_plan(d, false);
-    drop((*d).switches);
-    (*d).switches = null_mut::<Json>();
+    (*d).switches = None;
     owner(d, null_mut::<Json>());
 }
 

@@ -173,11 +173,11 @@ pub unsafe extern "C" fn platform_height(p: *mut Json, tag: *mut Json) -> f64 {
             PlanRef::from_raw(tag),
         )
     };
-    let fallback = if room_use(library, plan, tag) == c"deck" {
-        -7.5
-    } else {
-        -1.0
-    };
+    deck_elevation(tag, room_use(library, plan, tag))
+}
+
+pub(crate) fn deck_elevation(tag: PlanRef<'_>, kind: &CStr) -> f64 {
+    let fallback = if kind == c"deck" { -7.5 } else { -1.0 };
     tag.field(c"deck").number(c"height", fallback)
 }
 

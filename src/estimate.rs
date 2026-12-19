@@ -131,7 +131,7 @@ pub unsafe extern "C" fn quantity(
     .map_or(null_mut(), |mut row| row.as_mut_ptr())
 }
 
-fn add_quantity<'a>(
+pub(crate) fn add_quantity<'a>(
     rows: &'a mut PlanEdit<'_>,
     category: &CStr,
     code: &CStr,
@@ -170,7 +170,7 @@ pub unsafe extern "C" fn cost_ref(line: *mut Json, o: *mut Json) {
     }
 }
 
-fn reference_item(line: &mut PlanEdit<'_>, object: PlanRef<'_>) {
+pub(crate) fn reference_item(line: &mut PlanEdit<'_>, object: PlanRef<'_>) {
     let id = object.id();
     if id.is_empty() || id.to_bytes().len() > 512 {
         return;
