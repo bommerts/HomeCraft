@@ -2819,15 +2819,6 @@ fn perspective_title(rear: bool) -> &'static CStr {
     }
 }
 
-/// Plan Y is Z in a camera, whose own Y is its height.
-fn set_camera_point(camera: &mut PlanEdit<'_>, name: &CStr, q: V, height: f64) {
-    camera.replace_object(name);
-    let mut point = camera.field(name);
-    point.set_number(c"x", q.x);
-    point.set_number(c"y", height);
-    point.set_number(c"z", q.y);
-}
-
 /// A camera that shows the whole plan from the front or rear.
 fn overview_pose(b: Bounds, rear: bool) -> OwnedTree {
     let center = middle(b);

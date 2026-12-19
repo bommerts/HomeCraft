@@ -140,16 +140,17 @@ pub extern "C" fn cad_paper_color(c: u32, fill: bool, mono: bool) -> u32 {
 }
 
 /// The shared drawing data an imported object refers to.
-fn source_data<'a>(p: PlanRef<'a>, o: PlanRef<'_>) -> PlanRef<'a> {
+pub(crate) fn imported_source<'a>(p: PlanRef<'a>, o: PlanRef<'_>) -> PlanRef<'a> {
     p.field(c"cadData").field(o.text(c"src"))
 }
 
+/// # Safety
+/// Both nodes are readable. The drawing owns the returned source.
 #[no_mangle]
 pub unsafe extern "C" fn cad_source_data(p: *mut Json, o: *mut Json) -> *mut Json {
-    return get(
-        get(p, c"cadData".as_ptr().cast_mut()),
-        text(o, c"src".as_ptr().cast_mut()),
-    );
+    unsafe { imported_source(PlanRef::from_raw(p), PlanRef::from_raw(o)) }
+        .as_ptr()
+        .cast_mut()
 }
 
 fn imported_point(imp: PlanRef<'_>, mut local: V) -> V {
@@ -167,7 +168,7 @@ fn imported_point(imp: PlanRef<'_>, mut local: V) -> V {
 
 /// The corners of a placed drawing, starting at its origin. None without data.
 fn outline(p: PlanRef<'_>, o: PlanRef<'_>) -> Option<[V; 4]> {
-    let d = source_data(p, o);
+    let d = imported_source(p, o);
     if d.is_null() {
         return None;
     }
@@ -304,7 +305,7 @@ fn drawing_name(name: &CStr) -> &CStr {
 /// Whether the import at `index` still has a drawing to show.
 fn usable_import(p: PlanRef<'_>, index: i32, valid_level: bool, loading: bool) -> bool {
     let o = p.field(c"cadImports").at(index);
-    let d = source_data(p, o);
+    let d = imported_source(p, o);
     d.kind() == OBJECT
         && d.field(c"shapes").kind() == ARRAY
         && d.field(c"layers").kind() == ARRAY
@@ -357,7 +358,7 @@ fn repair_imports(p: &mut PlanEdit<'_>, loading: bool) {
             continue;
         }
         let src = o.text(c"src").to_owned();
-        let name = drawing_name(source_data(view, o).text(c"name")).to_owned();
+        let name = drawing_name(imported_source(view, o).text(c"name")).to_owned();
         if !used.contains(&src) {
             if loading {
                 upgrade_colors(&mut p.field(c"cadData").field(&src));

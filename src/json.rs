@@ -423,6 +423,11 @@ impl<'a> PlanRef<'a> {
     }
 
     #[inline]
+    pub(crate) fn has(self, name: &CStr) -> bool {
+        !self.field(name).is_null()
+    }
+
+    #[inline]
     pub(crate) fn field(self, name: &CStr) -> Self {
         Self(self.0.and_then(|node| node.get(name.into())))
     }

@@ -1,31 +1,31 @@
 use crate::*;
 use std::ffi::CStr;
-const POINTS: [*mut i8; 14] = [
-    c"a".as_ptr().cast_mut(),
-    c"b".as_ptr().cast_mut(),
-    c"at".as_ptr().cast_mut(),
-    c"tip".as_ptr().cast_mut(),
-    c"baseA".as_ptr().cast_mut(),
-    c"baseB".as_ptr().cast_mut(),
-    c"start".as_ptr().cast_mut(),
-    c"end".as_ptr().cast_mut(),
-    c"center".as_ptr().cast_mut(),
-    c"origin".as_ptr().cast_mut(),
-    c"labelAt".as_ptr().cast_mut(),
-    c"refPoint".as_ptr().cast_mut(),
-    c"p".as_ptr().cast_mut(),
-    c"c".as_ptr().cast_mut(),
+const POINTS: [&CStr; 14] = [
+    c"a",
+    c"b",
+    c"at",
+    c"tip",
+    c"baseA",
+    c"baseB",
+    c"start",
+    c"end",
+    c"center",
+    c"origin",
+    c"labelAt",
+    c"refPoint",
+    c"p",
+    c"c",
 ];
-const PATHS: [*mut i8; 9] = [
-    c"pts".as_ptr().cast_mut(),
-    c"mid".as_ptr().cast_mut(),
-    c"outline".as_ptr().cast_mut(),
-    c"points".as_ptr().cast_mut(),
-    c"polygon".as_ptr().cast_mut(),
-    c"vertices".as_ptr().cast_mut(),
-    c"path".as_ptr().cast_mut(),
-    c"breaks".as_ptr().cast_mut(),
-    c"perimeter".as_ptr().cast_mut(),
+const PATHS: [&CStr; 9] = [
+    c"pts",
+    c"mid",
+    c"outline",
+    c"points",
+    c"polygon",
+    c"vertices",
+    c"path",
+    c"breaks",
+    c"perimeter",
 ];
 #[no_mangle]
 pub unsafe extern "C" fn item_bounds(o: *mut Json) -> Bounds {
@@ -301,7 +301,7 @@ pub unsafe extern "C" fn item_bounds(o: *mut Json) -> Bounds {
         let mut j: i32 = 0;
         while (j < ((size_of::<[*mut i8; 14]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let value: *mut Json = get(o, POINTS[j as usize]);
+                let value: *mut Json = get(o, POINTS[j as usize].as_ptr().cast_mut());
                 if !get(value, c"x".as_ptr().cast_mut()).is_null() {
                     include(&raw mut b, xy(value));
                 }
@@ -313,7 +313,7 @@ pub unsafe extern "C" fn item_bounds(o: *mut Json) -> Bounds {
         let mut j: i32 = 0;
         while (j < ((size_of::<[*mut i8; 9]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let a: *mut Json = get(o, PATHS[j as usize]);
+                let a: *mut Json = get(o, PATHS[j as usize].as_ptr().cast_mut());
                 {
                     let mut i: i32 = 0;
                     while i < count(a) {
@@ -370,498 +370,325 @@ fn direction(mut p: V, t: Transform) -> V {
     if t.reflect {
         p.y = -p.y;
     }
-    return rotate(
-        p,
-        if (t.reflect as i32) != 0 {
-            (2.0f64 * t.angle)
-        } else {
-            t.angle
-        },
-    );
+    rotate(p, if t.reflect { 2. * t.angle } else { t.angle })
 }
 
 #[no_mangle]
 pub extern "C" fn mapped(p: V, t: Transform) -> V {
-    return add(add(t.center, t.delta), direction(sub(p, t.center), t));
+    add(add(t.center, t.delta), direction(sub(p, t.center), t))
 }
 
-unsafe fn transform_point(q: *mut Json, t: Transform) {
-    if !get(q, c"x".as_ptr().cast_mut()).is_null() && !get(q, c"y".as_ptr().cast_mut()).is_null() {
-        setxy(q, mapped(xy(q), t));
+fn transform_point(mut point: PlanEdit<'_>, t: Transform) {
+    if point.view().has(c"x") && point.view().has(c"y") {
+        point.set_xy(mapped(point.view().xy(), t));
     }
 }
 
+fn transform_path(mut points: PlanEdit<'_>, t: Transform) {
+    for i in 0..points.view().count() {
+        transform_point(points.at(i), t);
+    }
+}
+
+fn transform_camera(mut item: PlanEdit<'_>, t: Transform) {
+    for (key, end) in [(c"position", c"a"), (c"target", c"b")] {
+        let q = mapped(camera_plan_point(item.view(), key), t);
+        let height = item.view().field(key).num(c"y");
+        set_camera_point(&mut item, key, q, height);
+        transform_point(item.field(c"section").field(end), t);
+    }
+    if t.reflect && item.view().has(c"section") {
+        let mut section = item.field(c"section");
+        section.set_number(c"look", -section.view().num(c"look"));
+        let mut notes = item.field(c"notes");
+        for i in 0..notes.view().count() {
+            let mut note = notes.at(i);
+            for key in [c"a", c"b"] {
+                let mut q = note.field(key);
+                if !q.view().is_null() {
+                    q.set_number(c"x", -q.view().num(c"x"));
+                }
+            }
+        }
+    }
+    item.unset(c"auto");
+}
+
+fn transform_walk(mut item: PlanEdit<'_>, t: Transform) {
+    transform_point(item.field(c"focus"), t);
+    if t.reflect {
+        let mut points = item.field(c"points");
+        for i in 0..points.view().count() {
+            let mut point = points.at(i);
+            let mut key = point.field(c"key");
+            if key.view().has(c"angle") {
+                key.set_number(c"angle", -key.view().num(c"angle"));
+            }
+        }
+    }
+}
+
+fn transform_member(mut item: PlanEdit<'_>, t: Transform, start: V, end: V) {
+    set_member_ends(item.reborrow(), mapped(start, t), mapped(end, t));
+    let mut geometry = item.field(c"g");
+    let x = geometry.view().at(8);
+    let y = geometry.view().at(10);
+    if x.kind() == NUMBER && y.kind() == NUMBER {
+        let axis = direction(v(x.scalar_number(), y.scalar_number()), t);
+        geometry.at(8).update_scalar(axis.x);
+        geometry.at(10).update_scalar(axis.y);
+    }
+}
+
+/// Transform the geometry shared by plan items. Paths and cutouts stay
+/// borrowed from their owning item, including both supported ring formats.
+pub(crate) fn transform_geometry(mut item: PlanEdit<'_>, t: Transform) {
+    if item.view().field(c"labelSpec").flag(c"absolute") {
+        transform_point(item.field(c"labelSpec"), t);
+    }
+    transform_point(item.reborrow(), t);
+    if item.view().has(c"curve") {
+        let mut curve = item.field(c"curve");
+        let c = mapped(v(curve.view().num(c"cx"), curve.view().num(c"cy")), t);
+        curve.set_number(c"cx", c.x);
+        curve.set_number(c"cy", c.y);
+    }
+    for key in POINTS {
+        transform_point(item.field(key), t);
+    }
+    let mut leaders = item.field(c"leaders");
+    for i in 0..leaders.view().count() {
+        transform_path(leaders.at(i).field(c"pts"), t);
+    }
+    for key in PATHS {
+        transform_path(item.field(key), t);
+    }
+    for key in [c"holes", c"cutouts"] {
+        let mut rings = item.field(key);
+        for i in 0..rings.view().count() {
+            let ring = rings.at(i);
+            let points = if ring.view().kind() == OBJECT {
+                ring.into_field(c"pts")
+            } else {
+                ring
+            };
+            transform_path(points, t);
+        }
+    }
+    for key in [c"n", c"up"] {
+        if item.view().field(key).has(c"x") {
+            item.set_point(key, direction(item.view().point(key), t));
+        }
+    }
+}
+
+fn transform_measurement(mut item: PlanEdit<'_>, t: Transform) {
+    let o = item.view();
+    if !o.has(c"offset") || !o.has(c"a") || o.has(c"wallId") {
+        return;
+    }
+    match o.text(c"kind").to_bytes() {
+        b"linear" | b"horizontal" | b"vertical" => {
+            let axis = direction(dimension_axis(o), t);
+            item.set_text(c"kind", c"linear");
+            item.set_number(c"dir", atan2(axis.y, axis.x));
+        }
+        b"angular" | b"aligned" => {}
+        _ => return,
+    }
+    let mut extensions = item.field(c"exts");
+    for i in 0..extensions.view().count() {
+        let mut ext = extensions.at(i);
+        let mut seg = ext.field(c"seg");
+        let label = seg.view();
+        if label.has(c"dx") || label.has(c"dy") {
+            let diff = direction(v(label.num(c"dx"), label.num(c"dy")), t);
+            seg.set_number(c"dx", diff.x);
+            seg.set_number(c"dy", diff.y);
+        }
+        if seg.view().has(c"angle") {
+            let angle = seg.view().num(c"angle");
+            seg.set_number(
+                c"angle",
+                if t.reflect {
+                    2. * t.angle - angle
+                } else {
+                    angle + t.angle
+                },
+            );
+        }
+    }
+    detach_automatic_dimension(item);
+}
+
+fn orient_item(mut item: PlanEdit<'_>, t: Transform, imported: bool) {
+    let o = item.view();
+    let block = o.has(c"def") && o.has(c"at");
+    let note = o.has(c"at") && o.is(c"kind", c"text");
+    let ellipse = o.is(c"kind", c"ellipse");
+    let key = if ellipse {
+        c"rot"
+    } else if block || note {
+        c"angle"
+    } else {
+        c"rotation"
+    };
+    let object = o.has(c"catalogId");
+    if o.has(key) || object || ellipse || block || note {
+        let angle = o.num(key);
+        let next = if t.reflect {
+            2. * t.angle - angle + if object { std::f64::consts::PI } else { 0. }
+        } else {
+            angle + t.angle
+        };
+        item.set_number(key, next);
+    }
+    if !t.reflect {
+        return;
+    }
+    if block {
+        item.set_number(c"sy", -item.view().number(c"sy", 1.));
+    }
+    if imported {
+        item.set_flag(c"mirrorY", !item.view().flag(c"mirrorY"));
+    }
+    if object {
+        item.set_flag(c"mirrored", !item.view().flag(c"mirrored"));
+    }
+    if item.view().has(c"thickness") && item.view().has(c"a") && !item.view().has(c"n") {
+        item.set_flag(c"reverseLayers", !item.view().flag(c"reverseLayers"));
+    }
+    if item.view().has(c"bulge") {
+        item.set_number(c"bulge", -item.view().num(c"bulge"));
+    }
+    let o = item.view();
+    if o.has(c"offset") && !o.has(c"wallId") && !o.is(c"kind", c"angular") {
+        item.set_number(c"offset", -o.num(c"offset"));
+    }
+}
+
+/// Resolve links to the drawing before taking the exclusive item edit.
+#[derive(Default)]
+pub(crate) struct ItemTransform {
+    run: bool,
+    imported: bool,
+}
+
+impl ItemTransform {
+    pub(crate) fn resolve(lib: PlanRef<'_>, plan: PlanRef<'_>, item: PlanRef<'_>) -> Self {
+        Self {
+            run: item.has(c"pts") && !run_definition(lib, item).is_null(),
+            imported: item.has(c"src") && !imported_source(plan, item).is_null(),
+        }
+    }
+
+    pub(crate) fn apply(self, mut item: PlanEdit<'_>, t: Transform) {
+        if self.run {
+            item.unset(c"startAt");
+            item.unset(c"endAt");
+        }
+        if item.view().has(c"position") && item.view().has(c"target") {
+            transform_camera(item, t);
+            return;
+        }
+        if item.view().has(c"points") && item.view().has(c"speed") {
+            transform_walk(item.reborrow(), t);
+        }
+        if let Some((start, end)) = member_ends(item.view()) {
+            transform_member(item, t, start, end);
+            return;
+        }
+        transform_geometry(item.reborrow(), t);
+        if t.reflect || t.angle != 0. {
+            transform_measurement(item.reborrow(), t);
+            orient_item(item, t, self.imported);
+        }
+    }
+}
+
+/// # Safety
+/// The item is writable. If it belongs to the active drawing, the
+/// drawing and its terrain cache must be available on this thread.
 #[no_mangle]
 pub unsafe extern "C" fn transform_item(o: *mut Json, t: Transform) {
-    if !o.is_null() && o == get(plan(), c"terrain".as_ptr().cast_mut()) {
-        let mut per: *mut Json = site_perimeter(o);
-        if !per.is_null() && per != get(o, c"perimeter".as_ptr().cast_mut()) {
-            per = put(o, c"perimeter".as_ptr().cast_mut(), copy(per));
-        }
-        {
-            let mut i: i32 = 0;
-            while i < count(per) {
-                transform_point(at(per, i), t);
-                i += 1;
-            }
-        }
+    if o.is_null() {
         return;
     }
-    if !get(o, c"pts".as_ptr().cast_mut()).is_null() && !run_info(o).is_null() {
-        unset(o, c"startAt".as_ptr().cast_mut());
-        unset(o, c"endAt".as_ptr().cast_mut());
-    }
-    if !get(o, c"position".as_ptr().cast_mut()).is_null()
-        && !get(o, c"target".as_ptr().cast_mut()).is_null()
-    {
-        let s: *mut Json = get(o, c"section".as_ptr().cast_mut());
-        {
-            let mut i: i32 = 0;
-            while i < 2 {
-                {
-                    let key: *mut i8 = if i != 0 {
-                        c"target".as_ptr().cast_mut()
-                    } else {
-                        c"position".as_ptr().cast_mut()
-                    };
-                    camera_point(
-                        o,
-                        key,
-                        mapped(camera_xz(o, key), t),
-                        num(get(o, key), c"y".as_ptr().cast_mut()),
-                    );
-                    transform_point(
-                        get(
-                            s,
-                            if i != 0 {
-                                c"b".as_ptr().cast_mut()
-                            } else {
-                                c"a".as_ptr().cast_mut()
-                            },
-                        ),
-                        t,
-                    );
-                }
-                i += 1;
-            }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let item = unsafe { PlanRef::from_raw(o) };
+    if item.same_node(drawing.field(c"terrain")) {
+        // An automatic perimeter belongs to the survey cache. Copy it
+        // into the item before the transform so the cache stays unchanged.
+        let boundary = unsafe { PlanRef::from_raw(site_perimeter(o)) };
+        if boundary.is_null() {
+            return;
         }
-        if (t.reflect as i32) != 0 && !s.is_null() {
-            setnum(
-                s,
-                c"look".as_ptr().cast_mut(),
-                -num(s, c"look".as_ptr().cast_mut()),
-            );
-            let notes: *mut Json = get(o, c"notes".as_ptr().cast_mut());
-            {
-                let mut j: i32 = 0;
-                while j < count(notes) {
-                    {
-                        let mut k: i32 = 0;
-                        while k < 2 {
-                            {
-                                let q: *mut Json = get(
-                                    at(notes, j),
-                                    if k != 0 {
-                                        c"b".as_ptr().cast_mut()
-                                    } else {
-                                        c"a".as_ptr().cast_mut()
-                                    },
-                                );
-                                if !q.is_null() {
-                                    setnum(
-                                        q,
-                                        c"x".as_ptr().cast_mut(),
-                                        -num(q, c"x".as_ptr().cast_mut()),
-                                    );
-                                }
-                            }
-                            k += 1;
-                        }
-                    }
-                    j += 1;
-                }
-            }
-        }
-        unset(o, c"auto".as_ptr().cast_mut());
-        return;
-    }
-    if !get(o, c"points".as_ptr().cast_mut()).is_null()
-        && !get(o, c"speed".as_ptr().cast_mut()).is_null()
-    {
-        transform_point(get(o, c"focus".as_ptr().cast_mut()), t);
-        if t.reflect {
-            let pts0: *mut Json = get(o, c"points".as_ptr().cast_mut());
-            {
-                let mut j: i32 = 0;
-                while j < count(pts0) {
-                    {
-                        let key: *mut Json = get(at(pts0, j), c"key".as_ptr().cast_mut());
-                        if !get(key, c"angle".as_ptr().cast_mut()).is_null() {
-                            setnum(
-                                key,
-                                c"angle".as_ptr().cast_mut(),
-                                -num(key, c"angle".as_ptr().cast_mut()),
-                            );
-                        }
-                    }
-                    j += 1;
-                }
-            }
-        }
-    }
-    if let Some((start, end)) = member_ends(unsafe { PlanRef::from_raw(o) }) {
-        let mut member = unsafe { PlanEdit::from_raw(o) };
-        set_member_ends(member.reborrow(), mapped(start, t), mapped(end, t));
-        let mut geometry = member.field(c"g");
-        let x = geometry.view().at(8);
-        let y = geometry.view().at(10);
-        if x.kind() == NUMBER && y.kind() == NUMBER {
-            let axis = direction(v(x.scalar_number(), y.scalar_number()), t);
-            geometry.at(8).update_scalar(axis.x);
-            geometry.at(10).update_scalar(axis.y);
-        }
-        return;
-    }
-    if flag(
-        get(o, c"labelSpec".as_ptr().cast_mut()),
-        c"absolute".as_ptr().cast_mut(),
-    ) {
-        transform_point(get(o, c"labelSpec".as_ptr().cast_mut()), t);
-    }
-    transform_point(o, t);
-    let curve: *mut Json = get(o, c"curve".as_ptr().cast_mut());
-    if !curve.is_null() {
-        let c: V = mapped(
-            v(
-                num(curve, c"cx".as_ptr().cast_mut()),
-                num(curve, c"cy".as_ptr().cast_mut()),
-            ),
-            t,
-        );
-        setnum(curve, c"cx".as_ptr().cast_mut(), c.x);
-        setnum(curve, c"cy".as_ptr().cast_mut(), c.y);
-    }
-    {
-        let mut j: i32 = 0;
-        while (j < ((size_of::<[*mut i8; 14]>() / size_of::<*mut i8>()) as i32)) {
-            transform_point(get(o, POINTS[j as usize]), t);
-            j += 1;
-        }
-    }
-    let leaders: *mut Json = get(o, c"leaders".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(leaders) {
-            {
-                let pts: *mut Json = get(at(leaders, i), c"pts".as_ptr().cast_mut());
-                {
-                    let mut k: i32 = 0;
-                    while k < count(pts) {
-                        transform_point(at(pts, k), t);
-                        k += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut j: i32 = 0;
-        while (j < ((size_of::<[*mut i8; 9]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let a: *mut Json = get(o, PATHS[j as usize]);
-                {
-                    let mut k: i32 = 0;
-                    while k < count(a) {
-                        transform_point(at(a, k), t);
-                        k += 1;
-                    }
-                }
-            }
-            j += 1;
-        }
-    }
-    let mut cut: [*mut i8; 2] = [c"holes".as_ptr().cast_mut(), c"cutouts".as_ptr().cast_mut()];
-    {
-        let mut j: i32 = 0;
-        while (j < ((size_of::<[*mut i8; 2]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let holes: *mut Json = get(o, cut[j as usize]);
-                {
-                    let mut k: i32 = 0;
-                    while k < count(holes) {
-                        {
-                            let mut ring: *mut Json = at(holes, k);
-                            if (*ring).kind == OBJECT {
-                                ring = get(ring, c"pts".as_ptr().cast_mut());
-                            }
-                            {
-                                let mut m: i32 = 0;
-                                while m < count(ring) {
-                                    transform_point(at(ring, m), t);
-                                    m += 1;
-                                }
-                            }
-                        }
-                        k += 1;
-                    }
-                }
-            }
-            j += 1;
-        }
-    }
-    if !get(get(o, c"n".as_ptr().cast_mut()), c"x".as_ptr().cast_mut()).is_null() {
-        setpt(
-            o,
-            c"n".as_ptr().cast_mut(),
-            direction(pt(o, c"n".as_ptr().cast_mut()), t),
-        );
-    }
-    if !get(get(o, c"up".as_ptr().cast_mut()), c"x".as_ptr().cast_mut()).is_null() {
-        setpt(
-            o,
-            c"up".as_ptr().cast_mut(),
-            direction(pt(o, c"up".as_ptr().cast_mut()), t),
-        );
-    }
-    if !t.reflect && t.angle == 0.0 {
-        return;
-    }
-    if !get(o, c"offset".as_ptr().cast_mut()).is_null()
-        && !get(o, c"a".as_ptr().cast_mut()).is_null()
-        && get(o, c"wallId".as_ptr().cast_mut()).is_null()
-        && ((is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"linear".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            || (is(
-                o,
-                c"kind".as_ptr().cast_mut(),
-                c"horizontal".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            || (is(
-                o,
-                c"kind".as_ptr().cast_mut(),
-                c"vertical".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            || (is(
-                o,
-                c"kind".as_ptr().cast_mut(),
-                c"angular".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            || (is(
-                o,
-                c"kind".as_ptr().cast_mut(),
-                c"aligned".as_ptr().cast_mut(),
-            ) as i32)
-                != 0)
-    {
-        if !is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"angular".as_ptr().cast_mut(),
-        ) && !is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"aligned".as_ptr().cast_mut(),
-        ) {
-            let axis: V = direction(dim_axis(o), t);
-            setstr(
-                o,
-                c"kind".as_ptr().cast_mut(),
-                c"linear".as_ptr().cast_mut(),
-            );
-            setnum(o, c"dir".as_ptr().cast_mut(), atan2(axis.y, axis.x));
-        }
-        let exts: *mut Json = get(o, c"exts".as_ptr().cast_mut());
-        {
-            let mut i: i32 = 0;
-            while i < count(exts) {
-                {
-                    let seg: *mut Json = get(at(exts, i), c"seg".as_ptr().cast_mut());
-                    if !get(seg, c"dx".as_ptr().cast_mut()).is_null()
-                        || !get(seg, c"dy".as_ptr().cast_mut()).is_null()
-                    {
-                        let diff: V = direction(
-                            v(
-                                num(seg, c"dx".as_ptr().cast_mut()),
-                                num(seg, c"dy".as_ptr().cast_mut()),
-                            ),
-                            t,
-                        );
-                        setnum(seg, c"dx".as_ptr().cast_mut(), diff.x);
-                        setnum(seg, c"dy".as_ptr().cast_mut(), diff.y);
-                    }
-                    if !get(seg, c"angle".as_ptr().cast_mut()).is_null() {
-                        setnum(
-                            seg,
-                            c"angle".as_ptr().cast_mut(),
-                            if (t.reflect as i32) != 0 {
-                                (2.0f64 * t.angle - num(seg, c"angle".as_ptr().cast_mut()))
-                            } else {
-                                (num(seg, c"angle".as_ptr().cast_mut()) + t.angle)
-                            },
-                        );
-                    }
-                }
-                i += 1;
-            }
-        }
-        dim_detach_auto(o);
-    }
-    let block: bool = !get(o, c"def".as_ptr().cast_mut()).is_null()
-        && !get(o, c"at".as_ptr().cast_mut()).is_null();
-    let note: bool = !get(o, c"at".as_ptr().cast_mut()).is_null()
-        && (is(o, c"kind".as_ptr().cast_mut(), c"text".as_ptr().cast_mut()) as i32) != 0;
-    let key: *mut i8 = if (is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"ellipse".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-    {
-        c"rot".as_ptr().cast_mut()
-    } else {
-        (if (block as i32) != 0 || (note as i32) != 0 {
-            c"angle".as_ptr().cast_mut()
+        let automatic = if boundary.same_node(item.field(c"perimeter")) {
+            None
         } else {
-            c"rotation".as_ptr().cast_mut()
-        })
-    };
-    let object: bool =
-        (get(o, c"catalogId".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json));
-    if !get(o, key).is_null()
-        || (object as i32) != 0
-        || (is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"ellipse".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (block as i32) != 0
-        || (note as i32) != 0
-    {
-        let angle: f64 = num(o, key);
-        setnum(
-            o,
-            key,
-            if (t.reflect as i32) != 0 {
-                ((2.0f64 * t.angle - angle)
-                    + (if (object as i32) != 0 {
-                        3.141592653589793f64
-                    } else {
-                        0.0f64
-                    }))
-            } else {
-                (angle + t.angle)
-            },
-        );
+            boundary.duplicate()
+        };
+        let mut terrain = unsafe { PlanEdit::from_raw(o) };
+        if let Some(ring) = automatic {
+            terrain.replace(c"perimeter", ring);
+        }
+        transform_path(terrain.field(c"perimeter"), t);
+        return;
     }
-    if t.reflect {
-        if block {
-            setnum(
-                o,
-                c"sy".as_ptr().cast_mut(),
-                -number(o, c"sy".as_ptr().cast_mut(), 1.0f64),
-            );
-        }
-        if !get(o, c"src".as_ptr().cast_mut()).is_null() && !cad_source_data(plan(), o).is_null() {
-            setbool(
-                o,
-                c"mirrorY".as_ptr().cast_mut(),
-                !flag(o, c"mirrorY".as_ptr().cast_mut()),
-            );
-        }
-        if object {
-            setbool(
-                o,
-                c"mirrored".as_ptr().cast_mut(),
-                !flag(o, c"mirrored".as_ptr().cast_mut()),
-            );
-        }
-        if !get(o, c"thickness".as_ptr().cast_mut()).is_null()
-            && !get(o, c"a".as_ptr().cast_mut()).is_null()
-            && get(o, c"n".as_ptr().cast_mut()).is_null()
-        {
-            setbool(
-                o,
-                c"reverseLayers".as_ptr().cast_mut(),
-                !flag(o, c"reverseLayers".as_ptr().cast_mut()),
-            );
-        }
-        if !get(o, c"bulge".as_ptr().cast_mut()).is_null() {
-            setnum(
-                o,
-                c"bulge".as_ptr().cast_mut(),
-                -num(o, c"bulge".as_ptr().cast_mut()),
-            );
-        }
-        if !get(o, c"offset".as_ptr().cast_mut()).is_null()
-            && get(o, c"wallId".as_ptr().cast_mut()).is_null()
-            && !is(
-                o,
-                c"kind".as_ptr().cast_mut(),
-                c"angular".as_ptr().cast_mut(),
-            )
-        {
-            setnum(
-                o,
-                c"offset".as_ptr().cast_mut(),
-                -num(o, c"offset".as_ptr().cast_mut()),
-            );
-        }
-    }
+    let input = ItemTransform::resolve(
+        unsafe { PlanRef::from_raw(scene_library().data) },
+        drawing,
+        item,
+    );
+    input.apply(unsafe { PlanEdit::from_raw(o) }, t);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn translate_body(o: *mut Json, delta: V) {
-    transform_item(
-        o,
-        Transform {
-            delta: delta,
-            ..Default::default()
-        },
-    );
+    unsafe {
+        transform_item(
+            o,
+            Transform {
+                delta,
+                ..Default::default()
+            },
+        )
+    };
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn transform_roof_children(plane: *mut Json, t: Transform) {
-    let p: *mut Json = plan();
-    if find_id(get(p, c"roofPlanes".as_ptr().cast_mut()), id(plane)) != plane {
-        return;
-    }
-    let mut sets: [*mut i8; 2] = [
-        c"skylights".as_ptr().cast_mut(),
-        c"dormers".as_ptr().cast_mut(),
-    ];
-    {
-        let mut k: i32 = 0;
-        while (k < ((size_of::<[*mut i8; 2]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let list: *mut Json = get(p, sets[k as usize]);
-                {
-                    let mut i: i32 = 0;
-                    while i < count(list) {
-                        {
-                            let child: *mut Json = at(list, i);
-                            if (is(child, c"planeId".as_ptr().cast_mut(), id(plane)) as i32) != 0
-                                && !selected(child)
-                            {
-                                transform_item(child, t);
-                            }
-                        }
-                        i += 1;
-                    }
-                }
+fn move_roof_children(
+    mut drawing: PlanEdit<'_>,
+    plane_id: &CStr,
+    t: Transform,
+    is_selected: impl Fn(*mut Json) -> bool,
+) {
+    for group in [c"skylights", c"dormers"] {
+        let mut list = drawing.field(group);
+        for i in 0..list.view().count() {
+            let mut child = list.at(i);
+            if child.view().is(c"planeId", plane_id) && !is_selected(child.as_mut_ptr()) {
+                ItemTransform::default().apply(child, t);
             }
-            k += 1;
         }
     }
+}
+
+/// # Safety
+/// The active plan must be editable. Use the plane as an identity
+/// only and copy its ID before mutating any dependent items.
+#[no_mangle]
+pub unsafe extern "C" fn transform_roof_children(plane: *mut Json, t: Transform) {
+    if !on_editor_thread() {
+        return;
+    }
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let planes = drawing.view().field(c"roofPlanes");
+    let source = planes.resolve_child(plane);
+    if source.is_null() || !planes.find_id(source.id()).same_node(source) {
+        return;
+    }
+    let id = source.id().to_owned();
+    move_roof_children(drawing.reborrow(), &id, t, |row| selected(row));
 }
 
 #[no_mangle]
@@ -4253,5 +4080,80 @@ mod selection_action_tests {
         assert!(normal(&graph, 5.).is_none());
         edge.left = -1;
         assert!(dist(normal(&graph, 5.).unwrap(), v(0., 1.)) < 1e-9);
+    }
+}
+
+#[cfg(test)]
+mod transform_tests {
+    use super::*;
+
+    #[test]
+    fn reflected_camera_keeps_elevation_and_reverses_section_and_notes() {
+        let mut camera = json::Owned::from_bytes(
+            br#"{
+            "auto":true,
+            "position":{"x":1,"y":8,"z":5},"target":{"x":3,"y":4,"z":-3},
+            "section":{"look":-1,"a":{"x":12,"y":4},"b":{"x":10,"y":1}},
+            "notes":[{"a":{"x":3,"y":2}},{}]
+        }"#,
+        )
+        .unwrap();
+        let motion = Transform {
+            reflect: true,
+            delta: v(1., 4.),
+            ..Default::default()
+        };
+        ItemTransform::default().apply(camera.edit(), motion);
+        let row = camera.view();
+        assert!(!row.has(c"auto"));
+        assert_eq!(camera_plan_point(row, c"position").y, -1.);
+        assert_eq!(camera_plan_point(row, c"target").x, 4.);
+        assert_eq!(row.field(c"position").num(c"y"), 8.);
+        assert_eq!(row.field(c"target").num(c"y"), 4.);
+        assert_eq!(row.field(c"section").point(c"a").y, 0.);
+        assert_eq!(row.field(c"section").num(c"look"), 1.);
+        assert_eq!(row.field(c"notes").at(0).point(c"a").x, -3.);
+        assert_eq!(row.field(c"notes").at(1).count(), 0);
+    }
+
+    #[test]
+    fn paths_transform_only_complete_coordinates_in_either_ring_format() {
+        let mut item = json::Owned::from_bytes(
+            br#"{
+            "holes":[[{"x":1,"y":5},{"x":17}],null,{"unknown":true}],
+            "cutouts":[{"pts":[{"x":2,"y":3}]}],"leaders":[{"pts":[{"x":-6,"y":-9}]}]
+        }"#,
+        )
+        .unwrap();
+        let t = Transform {
+            delta: v(7., 3.),
+            ..Default::default()
+        };
+        transform_geometry(item.edit(), t);
+        let row = item.view();
+        assert_eq!(row.field(c"holes").at(0).at(0).xy().x, 8.);
+        let partial = row.field(c"holes").at(0).at(1);
+        assert_eq!(partial.num(c"x"), 17.);
+        assert!(!partial.has(c"y"));
+        assert_eq!(row.field(c"cutouts").at(0).field(c"pts").at(0).xy().y, 6.);
+        assert_eq!(row.field(c"leaders").at(0).field(c"pts").at(0).xy().y, -6.);
+    }
+
+    #[test]
+    fn roof_child_moves_once_and_selected_items_are_left_to_the_selection() {
+        let mut drawing=json::Owned::from_bytes(br#"{
+            "skylights":[{"planeId":"top","center":{"x":1,"y":2}},{"planeId":"bottom","center":{"x":2,"y":3}}],
+            "dormers":[{"planeId":"top","at":{"x":3,"y":4}}]
+        }"#).unwrap();
+        let selected = drawing.view().field(c"dormers").at(0).as_ptr().cast_mut();
+        let t = Transform {
+            delta: v(20., 10.),
+            ..Default::default()
+        };
+        move_roof_children(drawing.edit(), c"top", t, |p| p == selected);
+        let sky = drawing.view().field(c"skylights");
+        assert_eq!(sky.at(0).point(c"center").x, 21.);
+        assert_eq!(sky.at(1).point(c"center").x, 2.);
+        assert_eq!(drawing.view().field(c"dormers").at(0).point(c"at").x, 3.);
     }
 }

@@ -2,7 +2,7 @@ use crate::*;
 use std::ffi::CString;
 use std::rc::Rc;
 
-fn detach_auto(mut dim: PlanEdit<'_>) {
+pub(crate) fn detach_automatic_dimension(mut dim: PlanEdit<'_>) {
     for key in [c"auto", c"autoRoom", c"autoAt", c"autoKind"] {
         dim.unset(key);
     }
@@ -10,7 +10,7 @@ fn detach_auto(mut dim: PlanEdit<'_>) {
 
 #[no_mangle]
 pub unsafe extern "C" fn dim_detach_auto(d: *mut Json) {
-    detach_auto(unsafe { PlanEdit::from_raw(d) });
+    detach_automatic_dimension(unsafe { PlanEdit::from_raw(d) });
 }
 
 fn appearance(fields: &mut InspectorFields) {
@@ -682,7 +682,7 @@ impl DimensionForm {
         for key in [c"_defaultLengths", c"_measure", c"_unlink", c"_reset"] {
             edit.unset(key);
         }
-        detach_auto(edit.reborrow());
+        detach_automatic_dimension(edit.reborrow());
         if unlink {
             edit.unset(c"anchors");
         }
@@ -1229,7 +1229,7 @@ unsafe fn dimension_detail(row: DrawingRow, mode: Detail) -> Option<()> {
     if !accepted {
         return None;
     }
-    detach_auto(draft.edit());
+    detach_automatic_dimension(draft.edit());
     let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
     let current = detail_index(row, drawing.view(), style, app().sel.get())?;
     if drawing

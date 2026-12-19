@@ -1,21 +1,44 @@
 use crate::*;
 /* Plan coordinates are (x,z) in the model. Elevation is always y. */
 
-#[no_mangle]
-pub unsafe extern "C" fn camera_xz(o: *mut Json, key: *mut i8) -> V {
-    let q: *mut Json = get(o, key);
-    return v(
-        num(q, c"x".as_ptr().cast_mut()),
-        num(q, c"z".as_ptr().cast_mut()),
-    );
+pub(crate) fn camera_plan_point(camera: PlanRef<'_>, key: &std::ffi::CStr) -> V {
+    let point = camera.field(key);
+    v(point.num(c"x"), point.num(c"z"))
 }
 
+/// Plan Y is Z in a camera, whose own Y is its height.
+pub(crate) fn set_camera_point(
+    camera: &mut PlanEdit<'_>,
+    name: &std::ffi::CStr,
+    q: V,
+    height: f64,
+) {
+    camera.replace_object(name);
+    let mut point = camera.field(name);
+    point.set_number(c"x", q.x);
+    point.set_number(c"y", height);
+    point.set_number(c"z", q.y);
+}
+
+/// # Safety
+/// Borrow the camera and terminated field name for this lookup.
+#[no_mangle]
+pub unsafe extern "C" fn camera_xz(o: *mut Json, key: *mut i8) -> V {
+    if key.is_null() {
+        return V::default();
+    }
+    unsafe { camera_plan_point(PlanRef::from_raw(o), std::ffi::CStr::from_ptr(key)) }
+}
+
+/// # Safety
+/// The camera must be writable. Copy the name before replacing its field.
 #[no_mangle]
 pub unsafe extern "C" fn camera_point(o: *mut Json, key: *mut i8, q: V, height: f64) {
-    let point0: *mut Json = put(o, key, node(OBJECT));
-    setnum(point0, c"x".as_ptr().cast_mut(), q.x);
-    setnum(point0, c"y".as_ptr().cast_mut(), height);
-    setnum(point0, c"z".as_ptr().cast_mut(), q.y);
+    if key.is_null() {
+        return;
+    }
+    let key = unsafe { std::ffi::CStr::from_ptr(key) }.to_owned();
+    set_camera_point(&mut unsafe { PlanEdit::from_raw(o) }, &key, q, height);
 }
 
 #[no_mangle]
