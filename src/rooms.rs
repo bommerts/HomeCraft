@@ -2682,7 +2682,7 @@ pub unsafe extern "C" fn can_delete_ceilings() -> bool {
     return false;
 }
 
-fn plane_outline(plane: PlanRef<'_>) -> [V; 4] {
+pub(crate) fn plane_outline(plane: PlanRef<'_>) -> [V; 4] {
     let a = plane.point(c"a");
     let b = plane.point(c"b");
     let depth = mul(unit(plane.point(c"up")), plane.num(c"depth"));

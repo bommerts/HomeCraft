@@ -1589,118 +1589,235 @@ unsafe fn profiled_wall(
     }
 }
 
-unsafe extern "C" fn vent_model(ctx: *mut c_void, c: V, u: V, normal: V, top: f64, height: f64) {
-    let s: *mut Scene = ctx as *mut Scene;
-    let mut p: V = add(c, mul(normal, 0.1f64));
-    beam(
-        s,
-        sub(p, mul(u, 8.0f64)),
-        add(p, mul(u, 8.0f64)),
-        0.4f64,
+mod output {
+    use super::*;
+    /// A synchronous pass through a native scene. The material book can keep
+    /// the current owner after drawing, so owners come from the plan. Temporary
+    /// geometry can only supply points and cuts, never a material owner.
+    pub(super) struct SceneOutput<'a> {
+        scene: std::ptr::NonNull<Scene>,
+        plan: PlanRef<'a>,
+        owner: PlanRef<'a>,
+        framing: bool,
+    }
+
+    impl<'a> SceneOutput<'a> {
+        /// # Safety
+        /// The scene and its callbacks satisfy scene_build for this pass. The
+        /// initial owner is null or a node of the scene plan, which stays live
+        /// through both this pass and any use of the resulting material book.
+        pub(super) unsafe fn bind(scene: *mut Scene, owner: *mut Json) -> Self {
+            let ptr = std::ptr::NonNull::new(scene).expect("live scene");
+            // SAFETY: the scene and owner belong to the active build. Do not
+            // hold a reference to the scene across a call to the triangle sink.
+            let (plan, owner, framing) = unsafe {
+                (
+                    PlanRef::from_raw((*scene).plan),
+                    PlanRef::from_raw(owner),
+                    (*scene).framing,
+                )
+            };
+            Self {
+                scene: ptr,
+                plan,
+                owner,
+                framing,
+            }
+        }
+        pub(super) fn plan(&self) -> PlanRef<'a> {
+            self.plan
+        }
+        pub(super) fn owner(&self) -> PlanRef<'a> {
+            self.owner
+        }
+        pub(super) fn framing(&self) -> bool {
+            self.framing
+        }
+
+        pub(super) fn part(
+            &mut self,
+            collection: &std::ffi::CStr,
+            index: Option<i32>,
+            layer: &'static std::ffi::CStr,
+        ) {
+            let parent = self.plan.field(collection);
+            self.owner = index.map_or(parent, |i| parent.at(i));
+            // SAFETY: the owner is from this drawing, and the layer is static.
+            unsafe {
+                scene_part(
+                    self.scene.as_ptr(),
+                    self.owner.as_ptr().cast_mut(),
+                    layer.as_ptr().cast_mut(),
+                )
+            }
+        }
+
+        pub(super) fn material(&mut self, slot: &'static std::ffi::CStr, fallback: u32) -> u32 {
+            // SAFETY: only the saved drawing supplies the retained owner.
+            unsafe {
+                finish(
+                    self.scene.as_ptr(),
+                    self.owner.as_ptr().cast_mut(),
+                    slot.as_ptr().cast_mut(),
+                    fallback,
+                )
+            }
+        }
+
+        pub(super) fn beam(&mut self, a: V, b: V, width: f64, low: f64, high: f64, color: u32) {
+            self.block(beam_points(a, b, width), low, high, color);
+        }
+        pub(super) fn block(&mut self, points: [V; 4], low: f64, high: f64, color: u32) {
+            // SAFETY: bind guarantees the sink. All coordinates are copied.
+            unsafe { block(self.scene.as_ptr(), points, low, high, color, color) }
+        }
+        pub(super) fn panel(&mut self, points: &[V], top: f64, depth: f64, color: u32) {
+            // SAFETY: the slice is read synchronously with no roof projection.
+            unsafe { slab(self.scene.as_ptr(), points, top, depth, null_mut(), color) }
+        }
+        pub(super) fn sheet(
+            &mut self,
+            points: &[V],
+            top: f64,
+            depth: f64,
+            color: u32,
+            cuts: PlanRef<'_>,
+        ) {
+            // SAFETY: surface consumes both borrows synchronously. It emits
+            // copied triangles and retains neither points nor cuts.
+            unsafe {
+                surface(
+                    self.scene.as_ptr(),
+                    points,
+                    top,
+                    depth,
+                    null_mut(),
+                    color,
+                    cuts.as_ptr().cast_mut(),
+                )
+            }
+        }
+        pub(super) fn quad(&mut self, a: V3, b: V3, c: V3, d: V3, color: u32) {
+            // SAFETY: bind guarantees the sink. All coordinates are copied.
+            unsafe { quad(self.scene.as_ptr(), a, b, c, d, color) }
+        }
+    }
+}
+use output::SceneOutput;
+
+fn vent_model(out: &mut SceneOutput<'_>, c: V, u: V, normal: V, top: f64, height: f64) {
+    let p = add(c, mul(normal, 0.1));
+    out.beam(
+        sub(p, mul(u, 8.)),
+        add(p, mul(u, 8.)),
+        0.4,
         top - height,
         top,
-        2566699u32,
+        2566699,
     );
-    p = add(c, mul(normal, 0.35f64));
-    {
-        let mut i: i32 = 0;
-        while i <= 4 {
-            {
-                let y: f64 = top - (height * (i as f64)) / 4.0f64;
-                let half: V = mul(u, (if i == 0 || i == 4 { 8 } else { 7 }) as f64);
-                beam(
-                    s,
-                    sub(p, half),
-                    add(p, half),
-                    0.3f64,
-                    fmax(top - height, y - 0.35f64),
-                    fmin(top, y + 0.35f64),
-                    10659497u32,
-                );
-            }
-            i += 1;
+    let p = add(c, mul(normal, 0.35));
+    for i in 0..=4 {
+        let y = top - height * f64::from(i) / 4.;
+        let half = mul(u, if i == 0 || i == 4 { 8. } else { 7. });
+        out.beam(
+            sub(p, half),
+            add(p, half),
+            0.3,
+            fmax(top - height, y - 0.35),
+            fmin(top, y + 0.35),
+            10659497,
+        );
+    }
+}
+
+fn foundation_sills(
+    out: &mut SceneOutput<'_>,
+    graph: FaceView<'_>,
+    ends: [V; 4],
+    top: f64,
+    depth: f64,
+) {
+    let wall = out.owner();
+    let u = unit(wall.direction());
+    let normal = perp(u);
+    let len = length(wall.direction());
+    let start = wall.point(c"a");
+    let th = wall.num(c"thickness");
+    let width = fmin(th, clamp(wall.number(c"sillWidth", 5.5), 0.5, 48.));
+    let count = clamp(round(wall.number(c"sillCount", 1.)), 1., 4.) as i32;
+    let color = out.material(c"sill", 11833185);
+    let mut runs = graph
+        .edges()
+        .iter()
+        .copied()
+        .filter(|e| e.wall == wall.as_ptr().cast_mut())
+        .peekable();
+    let whole = runs.peek().is_none().then(|| Stretch {
+        a: start,
+        b: wall.point(c"b"),
+        wall: wall.as_ptr().cast_mut(),
+        left: -1,
+        right: -1,
+    });
+    for e in runs.chain(whole) {
+        let mut a = [V::default(); 12];
+        let mut b = [V::default(); 12];
+        a[..4].copy_from_slice(&ends);
+        let mut n = 4;
+        if dist(e.a, start) > 0.51 {
+            n = clip_into(&a[..n], u, dot(e.a, u), &mut b);
+            a[..n].copy_from_slice(&b[..n]);
+        }
+        if dot(sub(e.b, start), u) < len - 0.51 {
+            n = clip_into(&a[..n], mul(u, -1.), -dot(e.b, u), &mut b);
+            a[..n].copy_from_slice(&b[..n]);
+        }
+        let mid = dot(start, normal) + f64::from(outside_span(e)) * (th - width) / 2.;
+        n = clip_into(&a[..n], normal, mid - width / 2., &mut b);
+        n = clip_into(&b[..n], mul(normal, -1.), -mid - width / 2., &mut a);
+        if n < 3 {
+            continue;
+        }
+        for k in 0..count {
+            let gap = if k == count - 1 {
+                0.
+            } else {
+                fmin(depth / f64::from(count) * 0.15, 0.02)
+            };
+            out.panel(
+                &a[..n],
+                top - depth + f64::from(k + 1) * depth / f64::from(count) - gap,
+                depth / f64::from(count) - gap,
+                color,
+            );
         }
     }
 }
 
-unsafe fn foundation_sills(s: *mut Scene, w: *mut Json, ends: [V; 4], top: f64, depth: f64) {
-    let u: V = unit(vec(w));
-    let normal: V = perp(u);
-    let len: f64 = length(vec(w));
-    let th: f64 = num(w, c"thickness".as_ptr().cast_mut());
-    let width: f64 = fmin(
-        th,
-        clamp(
-            number(w, c"sillWidth".as_ptr().cast_mut(), 5.5f64),
-            0.5f64,
-            48.0f64,
-        ),
-    );
-    let count0: i32 = clamp(
-        round(number(w, c"sillCount".as_ptr().cast_mut(), 1.0f64)),
-        1.0f64,
-        4.0f64,
-    ) as i32;
-    let color: u32 = finish(s, w, c"sill".as_ptr().cast_mut(), 11833185u32);
-    let mut runs: Vec<Stretch> = face_edges((*s).faces)
-        .iter()
-        .copied()
-        .filter(|e| e.wall == w)
-        .collect();
-    if runs.is_empty() {
-        runs.push(Stretch {
-            a: pt(w, c"a".as_ptr().cast_mut()),
-            b: pt(w, c"b".as_ptr().cast_mut()),
-            wall: w,
-            left: -1i32,
-            right: -1i32,
-        });
-    }
-    for e in runs {
-        let mut a: [V; 12] = [V::default(); 12];
-        let mut b: [V; 12] = [V::default(); 12];
-        a[..4].copy_from_slice(&ends);
-        let mut n: usize = 4;
-        if dist(e.a, pt(w, c"a".as_ptr().cast_mut())) > 0.51f64 {
-            n = clip_into(&a[..n], u, dot(e.a, u), &mut b);
-            a[..n].copy_from_slice(&b[..n]);
-        }
-        if dot(sub(e.b, pt(w, c"a".as_ptr().cast_mut())), u) < len - 0.51f64 {
-            n = clip_into(&a[..n], mul(u, -1i32 as f64), -dot(e.b, u), &mut b);
-            a[..n].copy_from_slice(&b[..n]);
-        }
-        let mid: f64 = dot(pt(w, c"a".as_ptr().cast_mut()), normal)
-            + ((outside_span(e) as f64) * (th - width)) / 2.0f64;
-        n = clip_into(&a[..n], normal, mid - width / 2.0f64, &mut b);
-        n = clip_into(
-            &b[..n],
-            mul(normal, -1i32 as f64),
-            (-mid) - width / 2.0f64,
-            &mut a,
+fn foundation_wall(
+    out: &mut SceneOutput<'_>,
+    graph: FaceView<'_>,
+    ends: [V; 4],
+    base: f64,
+    height: f64,
+) {
+    let (plan, wall) = (out.plan(), out.owner());
+    let sill = sill_depth_for(plan, wall);
+    if has_wall_footing(plan, wall) && layer_visible(plan, c"footings", true) {
+        let corners = footing_points(plan, wall, graph);
+        let concrete = out.material(c"footing", 11184294);
+        let depth = wall.number(
+            c"footingDepth",
+            plan.field(c"foundation").number(c"footingDepth", 8.),
         );
-        if n < 3 {
-            continue;
-        }
-        {
-            let mut k: i32 = 0;
-            while k < count0 {
-                {
-                    let gap: f64 = if k == count0 - 1 {
-                        0.0f64
-                    } else {
-                        fmin((depth / (count0 as f64)) * 0.15f64, 0.02f64)
-                    };
-                    slab(
-                        s,
-                        &a[..n],
-                        ((top - depth) + (((k + 1) as f64) * depth) / (count0 as f64)) - gap,
-                        depth / (count0 as f64) - gap,
-                        null_mut::<Json>(),
-                        color,
-                    );
-                }
-                k += 1;
-            }
+        out.block(corners, base - depth, base - 0.05, concrete);
+    }
+    if sill > 0. && layer_visible(plan, c"foundation", true) {
+        foundation_sills(out, graph, ends, base + height, sill);
+    }
+    if !out.framing() {
+        if let Some(layout) = VentLayout::new(plan, wall, graph) {
+            layout.visit(|c, u, n, t, h| vent_model(out, c, u, n, t, h));
         }
     }
 }
@@ -1792,34 +1909,10 @@ unsafe fn wall_model(
             c"kind".as_ptr().cast_mut(),
             c"foundation".as_ptr().cast_mut(),
         ) {
-            let sill0: f64 = sill_depth((*s).plan, w);
-            if (has_footing((*s).plan, w) as i32) != 0
-                && (visible((*s).plan, c"footings".as_ptr().cast_mut(), true) as i32) != 0
-            {
-                let mut corners: [V; 4] = [V::default(); 4];
-                footing_corners((*s).plan, w, (*s).faces, &raw mut corners as *mut V);
-                let concrete: u32 = finish(s, w, c"footing".as_ptr().cast_mut(), 11184294u32);
-                block(
-                    s,
-                    corners,
-                    base - number(
-                        w,
-                        c"footingDepth".as_ptr().cast_mut(),
-                        number(foundation, c"footingDepth".as_ptr().cast_mut(), 8.0f64),
-                    ),
-                    base - 0.05f64,
-                    concrete,
-                    concrete,
-                );
-            }
-            if sill0 > 0.0f64
-                && (visible((*s).plan, c"foundation".as_ptr().cast_mut(), true) as i32) != 0
-            {
-                foundation_sills(s, w, ends, base + height, sill0);
-            }
-            if !(*s).framing {
-                foundation_vents((*s).plan, w, (*s).faces, Some(vent_model), s as *mut c_void);
-            }
+            // SAFETY: w and the current face graph belong to this scene pass.
+            let (mut out, graph) =
+                unsafe { (SceneOutput::bind(s, w), FaceView::from_raw((*s).faces)) };
+            foundation_wall(&mut out, graph, ends, base, height);
         } else if !(*s).framing
             && (visible((*s).plan, c"floors".as_ptr().cast_mut(), true) as i32) != 0
         {
@@ -5396,74 +5489,53 @@ pub unsafe extern "C" fn build_wall_profiles(
     }
 }
 
-unsafe fn slab_model(s: *mut Scene, o: *mut Json, base: f64, added_cuts: *mut Json) {
-    let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-    let f: *mut Json = get(o, c"footing".as_ptr().cast_mut());
-    let n: i32 = count(pts);
-    if ((flag(o, c"hole".as_ptr().cast_mut()) as i32) != 0 || n < 3 || n > 2048) {
+fn slab_model(
+    out: &mut SceneOutput<'_>,
+    slab: PlanRef<'_>,
+    base: f64,
+    added_cuts: Option<PlanRef<'_>>,
+) {
+    let pts = slab.field(c"pts");
+    if slab.flag(c"hole") || !(3..=2048).contains(&pts.count()) {
         return;
     }
-    let thick: f64 = clamp(
-        number(o, c"thickness".as_ptr().cast_mut(), 4.0f64),
-        0.01f64,
-        12000.0f64,
-    );
-    let z: f64 = base + num(o, c"top".as_ptr().cast_mut());
-    let q = ring_vec(PlanRef::from_raw(pts));
-    let mut outer: Vec<V> = vec![V::default(); q.len()];
-    let mut inner: Vec<V> = vec![V::default(); q.len()];
-    let mut taper: Vec<V> = vec![V::default(); q.len()];
-    let rgb: u32 = finish(
-        s,
-        if !added_cuts.is_null() {
-            get((*s).plan, c"foundation".as_ptr().cast_mut())
-        } else {
-            o
-        },
-        c"surface".as_ptr().cast_mut(),
-        12894648u32,
-    );
-    let holes: *mut Json = slab_cuts((*s).plan, o);
-    {
-        let mut i: i32 = 0;
-        while i < count(added_cuts) {
-            push(holes, copy(at(added_cuts, i)));
-            i += 1;
-        }
+    let thick = clamp(slab.number(c"thickness", 4.), 0.01, 12000.);
+    let z = base + slab.num(c"top");
+    let q = ring_vec(pts);
+    let rgb = out.material(c"surface", 12894648);
+    let mut holes = slab_holes(out.plan(), slab);
+    if let Some(added) = added_cuts.and_then(PlanRef::duplicate) {
+        holes.edit().append_rows(added);
     }
-    surface(s, &q, z, thick, null_mut::<Json>(), rgb, holes);
-    drop(holes);
-    let d: f64 = num(f, c"depth".as_ptr().cast_mut()) - thick;
-    if d > 0.0f64
-        && num(f, c"width".as_ptr().cast_mut()) > 0.0f64
-        && (visible((*s).plan, c"footings".as_ptr().cast_mut(), true) as i32) != 0
-    {
-        if !offset_outline(&q, -num(f, c"offset".as_ptr().cast_mut()), &mut outer) {
-            outer.copy_from_slice(&q);
-        }
-        let cut: bool = offset_outline(
-            &q,
-            num(f, c"width".as_ptr().cast_mut()) - num(f, c"offset".as_ptr().cast_mut()),
-            &mut inner,
-        );
-        let voids: *mut Json = node(ARRAY);
-        if cut {
-            push(voids, ring_points(&inner));
-        }
-        surface(s, &outer, z - thick, d, null_mut::<Json>(), rgb, voids);
-        drop(voids);
-        let cw: f64 = num(f, c"chamferWidth".as_ptr().cast_mut());
-        let ch: f64 = clamp(num(f, c"chamferHeight".as_ptr().cast_mut()), 0.0f64, d);
-        if (cut as i32) != 0
-            && cw > 0.01f64
-            && ch > 0.01f64
-            && offset_outline(&inner, cw, &mut taper)
-        {
-            let len = inner.len();
-            for i in 0..len {
-                let j = (i + 1) % len;
-                quad(
-                    s,
+    out.sheet(&q, z, thick, rgb, holes.view());
+
+    let footing = slab.field(c"footing");
+    let depth = footing.num(c"depth") - thick;
+    let width = footing.num(c"width");
+    if !(depth > 0. && width > 0. && layer_visible(out.plan(), c"footings", true)) {
+        return;
+    }
+    let offset = footing.num(c"offset");
+    let mut outer = vec![V::default(); q.len()];
+    if !offset_outline(&q, -offset, &mut outer) {
+        outer.copy_from_slice(&q);
+    }
+    let mut inner = vec![V::default(); q.len()];
+    let cut = offset_outline(&q, width - offset, &mut inner);
+    let mut voids = json::Owned::empty_array();
+    if cut {
+        voids.edit().append_owned(owned_ring(inner.iter().copied()));
+    }
+    out.sheet(&outer, z - thick, depth, rgb, voids.view());
+
+    let cw = footing.num(c"chamferWidth");
+    let ch = clamp(footing.num(c"chamferHeight"), 0., depth);
+    if cut && cw > 0.01 && ch > 0.01 {
+        let mut taper = vec![V::default(); q.len()];
+        if offset_outline(&inner, cw, &mut taper) {
+            for i in 0..inner.len() {
+                let j = (i + 1) % inner.len();
+                out.quad(
                     xyz(inner[i], z - thick - ch),
                     xyz(inner[j], z - thick - ch),
                     xyz(taper[j], z - thick),
@@ -5641,224 +5713,131 @@ unsafe fn room_platform(
     }
 }
 
-unsafe fn foundation_objects(s: *mut Scene, l: *mut Json, rooms: *mut Faces) {
-    let p: *mut Json = (*s).plan;
-    let f: *mut Json = get(p, c"foundation".as_ptr().cast_mut());
-    let base: f64 = num(l, c"elevation".as_ptr().cast_mut());
-    let slabs: *mut Json = get(p, c"slabs".as_ptr().cast_mut());
-    let piers: *mut Json = get(p, c"piers".as_ptr().cast_mut());
-    if !(*s).framing {
-        {
-            let mut i: i32 = 0;
-            while i < count(slabs) {
-                {
-                    let o: *mut Json = at(slabs, i);
-                    if (is(o, c"levelId".as_ptr().cast_mut(), id(l)) as i32) != 0
-                        && (object_visible(p, o, c"slabs".as_ptr().cast_mut(), true) as i32) != 0
-                    {
-                        scene_part(s, o, c"slabs".as_ptr().cast_mut());
-                        slab_model(s, o, base, null_mut::<Json>());
-                    }
-                }
-                i += 1;
+fn foundation_objects(
+    out: &mut SceneOutput<'_>,
+    level: PlanRef<'_>,
+    graph: FaceView<'_>,
+    library: PlanRef<'_>,
+    loaded: PlanRef<'_>,
+) {
+    let plan = out.plan();
+    let f = plan.field(c"foundation");
+    let base = level.num(c"elevation");
+    if !out.framing() {
+        for (i, slab) in plan.field(c"slabs").children().enumerate() {
+            if slab.is(c"levelId", level.id()) && item_visible(plan, c"slabs", slab, c"slabs", true)
+            {
+                out.part(c"slabs", Some(i as i32), c"slabs");
+                slab_model(out, slab, base, None);
             }
         }
-        {
-            let mut i: i32 = 0;
-            'cycle2: while i < count(piers) {
-                {
-                    let o: *mut Json = at(piers, i);
-                    if !is(o, c"levelId".as_ptr().cast_mut(), id(l))
-                        || !object_visible(p, o, c"footings".as_ptr().cast_mut(), true)
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle2;
-                        }
-                    }
-                    scene_part(s, o, c"footings".as_ptr().cast_mut());
-                    let mut q: [V; 32] = [V::default(); 32];
-                    let n: i32 = pier_outline(o, &raw mut q as *mut V);
-                    surface(
-                        s,
-                        ring_prefix(&q, n),
-                        base + num(o, c"top".as_ptr().cast_mut()),
-                        number(
-                            o,
-                            c"height".as_ptr().cast_mut(),
-                            (if (is(
-                                o,
-                                c"shape".as_ptr().cast_mut(),
-                                c"square".as_ptr().cast_mut(),
-                            ) as i32)
-                                != 0
-                            {
-                                8
-                            } else {
-                                24
-                            }) as f64,
-                        ),
-                        null_mut::<Json>(),
-                        finish(
-                            s,
-                            o,
-                            c"body".as_ptr().cast_mut(),
-                            finish(s, o, c"surface".as_ptr().cast_mut(), 12368562u32),
-                        ),
-                        null_mut::<Json>(),
-                    );
-                }
-                i += 1;
+        for (i, pier) in plan.field(c"piers").children().enumerate() {
+            if !pier.is(c"levelId", level.id())
+                || !item_visible(plan, c"piers", pier, c"footings", true)
+            {
+                continue;
             }
+            out.part(c"piers", Some(i as i32), c"footings");
+            let outline = PierOutline::read(pier);
+            let z = base + pier.num(c"top");
+            let height = pier.number(
+                c"height",
+                if pier.is(c"shape", c"square") {
+                    8.
+                } else {
+                    24.
+                },
+            );
+            let surface = out.material(c"surface", 12368562);
+            let body = out.material(c"body", surface);
+            out.sheet(outline.points(), z, height, body, PlanRef::empty());
         }
     }
-    if !flag(f, c"built".as_ptr().cast_mut())
-        || !object_visible(p, f, c"foundation".as_ptr().cast_mut(), true)
-    {
+    if !f.flag(c"built") || !item_visible(plan, c"foundation", f, c"foundation", true) {
         return;
     }
-    scene_part(s, f, c"foundation".as_ptr().cast_mut());
-    if (is(f, c"type".as_ptr().cast_mut(), c"slab".as_ptr().cast_mut()) as i32) != 0
-        && !(*s).framing
-        && l == site_floor(p)
-    {
-        let layout: *mut Json = foundation_layout(p);
-        let rings: *mut Json = get(layout, c"loops".as_ptr().cast_mut());
-        let garages: *mut Json = node(ARRAY);
-        {
-            let mut i: usize = 0;
-            let found = face_rooms(rooms);
-            while i < found.len() {
-                {
-                    let r: &Room = &found[i];
-                    if (strcmp(room_kind((*s).lib, p, r.tag), c"garage".as_ptr().cast_mut()) == 0
-                        && number(f, c"garageDrop".as_ptr().cast_mut(), 4.0f64) > 0.0f64)
-                        || room_floor_offset(r.tag) < (-0.001f64)
-                    {
-                        push(garages, ring_points(room_ring(r)));
-                    }
-                }
-                i += 1;
-            }
-        }
-        {
-            let mut i: i32 = 0;
-            while i < count(rings) {
-                {
-                    let o: *mut Json = monolithic_slab(p, at(rings, i));
-                    slab_model(
-                        s,
-                        o,
-                        base - (if (visible(p, c"floors".as_ptr().cast_mut(), true) as i32) != 0 {
-                            0.0625f64
-                        } else {
-                            0.0f64
-                        }),
-                        garages,
-                    );
-                    drop(o);
-                }
-                i += 1;
-            }
-        }
-        let bearing: *mut Json = get(layout, c"bearing".as_ptr().cast_mut());
-        if visible(p, c"footings".as_ptr().cast_mut(), true) {
-            {
-                let mut k: i32 = 0;
-                while k < count(bearing) {
-                    {
-                        let line: *mut Json = at(bearing, k);
-                        beam(
-                            s,
-                            pt(line, c"a".as_ptr().cast_mut()),
-                            pt(line, c"b".as_ptr().cast_mut()),
-                            number(f, c"footingWidth".as_ptr().cast_mut(), 16.0f64),
-                            base - number(f, c"slabEdgeDepth".as_ptr().cast_mut(), 20.0f64),
-                            base - number(f, c"slabThickness".as_ptr().cast_mut(), 4.0f64),
-                            finish(s, f, c"surface".as_ptr().cast_mut(), 11184294u32),
-                        );
-                    }
-                    k += 1;
-                }
-            }
-        }
-        drop(garages);
-        drop(layout);
-    } else if (is(f, c"type".as_ptr().cast_mut(), c"piers".as_ptr().cast_mut()) as i32) != 0
-        && (is(f, c"levelId".as_ptr().cast_mut(), id(l)) as i32) != 0
-    {
-        let layout: *mut Json = foundation_layout(p);
-        let beams: *mut Json = get(layout, c"beams".as_ptr().cast_mut());
-        let pads: *mut Json = get(layout, c"piers".as_ptr().cast_mut());
-        let z: f64 = base + num(l, c"height".as_ptr().cast_mut());
-        let d: f64 = number(f, c"pierDiameter".as_ptr().cast_mut(), 12.0f64);
-        let concrete: f64 = fmin(
-            number(settings(p), c"grade".as_ptr().cast_mut(), grade_height(p)) + 8.0f64,
-            z - 11.25f64,
+    out.part(c"foundation", None, c"foundation");
+    if f.is(c"type", c"slab") && !out.framing() && level.same_node(first_site_floor(plan)) {
+        let layout = footing_layout(loaded, plan);
+        let mut garages = json::Owned::empty_array();
+        let profiles = RoomProfiles::new(
+            library,
+            if library.is_null() { loaded } else { library },
+            plan,
         );
-        {
-            let mut i: i32 = 0;
-            while i < count(beams) {
-                {
-                    let o: *mut Json = at(beams, i);
-                    beam(
-                        s,
-                        pt(o, c"a".as_ptr().cast_mut()),
-                        pt(o, c"b".as_ptr().cast_mut()),
-                        4.5f64,
-                        z - 9.25f64,
-                        z,
-                        finish(s, f, c"beam".as_ptr().cast_mut(), 12360046u32),
-                    );
-                }
-                i += 1;
+        let tags = plan.field(c"roomTags");
+        for (i, room) in graph.rooms().iter().enumerate() {
+            let tag = tags.resolve_child(room.tag);
+            if (profiles.kind(tag) == c"garage" && f.number(c"garageDrop", 4.) > 0.)
+                || floor_adjustment(tag) < -0.001
+            {
+                garages
+                    .edit()
+                    .append_owned(owned_ring(graph.corners(i as i32).iter().copied()));
             }
         }
-        {
-            let mut i: i32 = 0;
-            while i < count(pads) {
-                {
-                    let o: *mut Json = at(pads, i);
-                    let mut q: [V; 32] = [V::default(); 32];
-                    setnum(o, c"width".as_ptr().cast_mut(), d);
-                    let pad_corners = footprint_points(xy(o), 0.0f64, pier_pad(f), pier_pad(f));
-                    if visible(p, c"footings".as_ptr().cast_mut(), true) {
-                        let pad: u32 = finish(s, f, c"footing".as_ptr().cast_mut(), 12039339u32);
-                        block(
-                            s,
-                            pad_corners,
-                            base - number(f, c"footingDepth".as_ptr().cast_mut(), 8.0f64),
-                            base,
-                            pad,
-                            pad,
-                        );
-                    }
-                    let n: i32 = pier_outline(o, &raw mut q as *mut V);
-                    if concrete > base {
-                        surface(
-                            s,
-                            ring_prefix(&q, n),
-                            concrete,
-                            concrete - base,
-                            null_mut::<Json>(),
-                            finish(s, f, c"pier".as_ptr().cast_mut(), 12236462u32),
-                            null_mut::<Json>(),
-                        );
-                    }
-                    let post: u32 = finish(s, f, c"post".as_ptr().cast_mut(), 12031593u32);
-                    block(
-                        s,
-                        footprint_points(xy(o), 0.0f64, 5.5f64, 5.5f64),
-                        concrete,
-                        z - 9.25f64,
-                        post,
-                        post,
-                    );
-                }
-                i += 1;
+        let floor = base
+            - if layer_visible(plan, c"floors", true) {
+                0.0625
+            } else {
+                0.
+            };
+        for points in layout.outlines {
+            let ring = owned_ring(points);
+            let slab = foundation_slab(plan, ring.view());
+            slab_model(out, slab.view(), floor, Some(garages.view()));
+        }
+        if layer_visible(plan, c"footings", true) {
+            let w = f.number(c"footingWidth", 16.);
+            let bottom = base - f.number(c"slabEdgeDepth", 20.);
+            let top = base - f.number(c"slabThickness", 4.);
+            for [a, b] in layout.bearing {
+                let concrete = out.material(c"surface", 11184294);
+                out.beam(a, b, w, bottom, top, concrete);
             }
         }
-        drop(layout);
+    } else if f.is(c"type", c"piers") && f.is(c"levelId", level.id()) {
+        let layout = footing_layout(loaded, plan);
+        let z = base + level.num(c"height");
+        let d = f.number(c"pierDiameter", 12.);
+        let concrete = fmin(
+            plan.settings().number(c"grade", site_grade(plan)) + 8.,
+            z - 11.25,
+        );
+        for [a, b] in layout.beams {
+            let wood = out.material(c"beam", 12360046);
+            out.beam(a, b, 4.5, z - 9.25, z, wood);
+        }
+        let width = pad_width(f);
+        for center in layout.posts {
+            if layer_visible(plan, c"footings", true) {
+                let pad = out.material(c"footing", 12039339);
+                out.block(
+                    footprint_points(center, 0., width, width),
+                    base - f.number(c"footingDepth", 8.),
+                    base,
+                    pad,
+                );
+            }
+            if concrete > base {
+                let outline = PierOutline::round(center, d);
+                let color = out.material(c"pier", 12236462);
+                out.sheet(
+                    outline.points(),
+                    concrete,
+                    concrete - base,
+                    color,
+                    PlanRef::empty(),
+                );
+            }
+            let post = out.material(c"post", 12031593);
+            out.block(
+                footprint_points(center, 0., 5.5, 5.5),
+                concrete,
+                z - 9.25,
+                post,
+            );
+        }
     }
 }
 
@@ -7071,7 +7050,18 @@ pub unsafe extern "C" fn scene_build(s: *mut Scene) {
                     render_rails(s, &mut rails);
                 }
                 (*s).section_solid = true;
-                foundation_objects(s, l, &raw mut f);
+                // SAFETY: this synchronous pass borrows the current level,
+                // graph, and libraries until the triangle callbacks return.
+                let (mut out, level, graph, library, loaded) = unsafe {
+                    (
+                        SceneOutput::bind(s, null_mut()),
+                        PlanRef::from_raw(l),
+                        FaceView::from_raw(&raw const f),
+                        PlanRef::from_raw((*s).lib.data),
+                        PlanRef::from_raw(scene_library().data),
+                    )
+                };
+                foundation_objects(&mut out, level, graph, library, loaded);
                 (*s).section_solid = false;
                 if !(*s).framing {
                     scene_part(s, null_mut::<Json>(), c"moldings".as_ptr().cast_mut());

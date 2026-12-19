@@ -1855,66 +1855,47 @@ pub unsafe extern "C" fn site_click(p: V) -> bool {
     return true;
 }
 
+fn cut_footprints(mut terrain: PlanEdit<'_>, footprints: Vec<Vec<V>>) -> bool {
+    let mut modifiers = terrain.require_array(c"modifiers");
+    let mut any = false;
+    for ring in footprints {
+        let exists = modifiers.view().children().any(|item| {
+            let points = item.field(c"pts");
+            item.is(c"kind", c"hole")
+                && points.count() as usize == ring.len()
+                && points
+                    .children()
+                    .zip(&ring)
+                    .all(|(saved, &point)| dist(saved.xy(), point) <= 0.001)
+        });
+        if exists {
+            continue;
+        }
+        let mut cut = modifiers.append_object();
+        cut.set_text(c"id", &entity_name(b'm'));
+        cut.set_text(c"kind", c"hole");
+        cut.set_number(c"height", 0.);
+        cut.replace(c"pts", owned_ring(ring));
+        any = true;
+    }
+    any
+}
+
 unsafe fn cut_buildings() {
-    let loops: *mut Json = site_footprints(plan());
-    if count(loops) == 0 {
-        drop(loops);
+    // Complete detection before editing terrain or opening a modal notice.
+    let loops = unsafe {
+        building_footprints(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+        )
+    };
+    if loops.is_empty() {
         notice(wide_ptr!(
             "No closed building footprint was found on the site floor."
         ));
         return;
     }
-    let t: *mut Json = terrain_edit();
-    let mods: *mut Json = ensure(t, c"modifiers".as_ptr().cast_mut(), ARRAY);
-    let mut any: bool = false;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(loops) {
-            {
-                let ring: *mut Json = at(loops, i);
-                let mut exists: bool = false;
-                {
-                    let mut j: i32 = 0;
-                    while j < count(mods) {
-                        if is(
-                            at(mods, j),
-                            c"kind".as_ptr().cast_mut(),
-                            c"hole".as_ptr().cast_mut(),
-                        ) {
-                            let q: *mut Json = get(at(mods, j), c"pts".as_ptr().cast_mut());
-                            let mut same: bool = count(q) == count(ring);
-                            {
-                                let mut h: i32 = 0;
-                                while h < count(ring) {
-                                    if dist(xy(at(q, h)), xy(at(ring, h))) > 0.001f64 {
-                                        same = false;
-                                    }
-                                    h += 1;
-                                }
-                            }
-                            if same {
-                                exists = true;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                if exists {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let o: *mut Json = create(t, c"modifiers".as_ptr().cast_mut(), null_mut::<i8>());
-                setstr(o, c"kind".as_ptr().cast_mut(), c"hole".as_ptr().cast_mut());
-                setnum(o, c"height".as_ptr().cast_mut(), 0.0f64);
-                put(o, c"pts".as_ptr().cast_mut(), copy(ring));
-                any = true;
-            }
-            i += 1;
-        }
-    }
-    drop(loops);
+    let any = cut_footprints(unsafe { PlanEdit::from_raw(terrain_edit()) }, loops);
     if any {
         changed(true);
     }

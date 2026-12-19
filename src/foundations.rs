@@ -38,55 +38,57 @@ struct BoundaryEdge {
     thickness: f64,
 }
 
-unsafe fn side_kind(p: *mut Json, f: &Faces, i: i32) -> i32 {
-    if i < 0 || i >= f.n || f.room.is_null() {
-        return OUTSIDE;
-    }
-    let room: *mut Room = f.room.offset(i as isize);
-    if !building_room(p, room) {
-        return OUTSIDE;
-    }
-    return if strcmp(
-        room_kind(scene_library(), p, (*room).tag),
-        c"garage".as_ptr().cast_mut(),
-    ) == 0
-    {
+fn side_kind(profiles: RoomProfiles<'_>, tags: PlanRef<'_>, room: &Room) -> i32 {
+    let kind = profiles.kind(tags.resolve_child(room.tag));
+    if !building_kind(kind) {
+        OUTSIDE
+    } else if kind == c"garage" {
         GARAGE
     } else {
         ROOM
-    };
+    }
 }
 
-/// Reads the detected room edges once so the layout itself needs no pointers.
-unsafe fn boundary_edges(p: *mut Json, f: *mut Faces) -> Vec<BoundaryEdge> {
-    let f: &Faces = &*f;
-    let stretches: &[Stretch] = if f.edge.is_null() || f.edges <= 0 {
-        &[]
-    } else {
-        // SAFETY: detect owns `edges` entries until free_faces.
-        std::slice::from_raw_parts(f.edge, f.edges as usize)
-    };
-    let mut edges: Vec<BoundaryEdge> = Vec::with_capacity(stretches.len());
-    for e in stretches {
-        let left: i32 = side_kind(p, f, e.left);
-        let right: i32 = side_kind(p, f, e.right);
-        let outside: bool = left == OUTSIDE || right == OUTSIDE;
-        edges.push(BoundaryEdge {
-            a: e.a,
-            b: e.b,
-            left,
-            right,
-            bearing: left == ROOM
-                && right == ROOM
-                && flag(e.wall, c"bearingFooting".as_ptr().cast_mut()),
-            thickness: if outside {
-                num(e.wall, c"thickness".as_ptr().cast_mut())
-            } else {
-                0.0f64
-            },
-        });
-    }
-    return edges;
+/// Resolve opaque edge and room identities against this drawing. One room
+/// classification serves every adjacent footing.
+fn boundary_edges(
+    library: PlanRef<'_>,
+    plan: PlanRef<'_>,
+    faces: FaceView<'_>,
+) -> Vec<BoundaryEdge> {
+    let profiles = RoomProfiles::new(library, library, plan);
+    let tags = plan.field(c"roomTags");
+    let kinds: Vec<_> = faces
+        .rooms()
+        .iter()
+        .map(|room| side_kind(profiles, tags, room))
+        .collect();
+    let side = |index: i32| kinds.get(index as usize).copied().unwrap_or(OUTSIDE);
+    let walls = plan.field(c"walls");
+    faces
+        .edges()
+        .iter()
+        .filter_map(|e| {
+            let wall = walls.resolve_child(e.wall);
+            if wall.is_null() {
+                return None;
+            }
+            let left = side(e.left);
+            let right = side(e.right);
+            Some(BoundaryEdge {
+                a: e.a,
+                b: e.b,
+                left,
+                right,
+                bearing: left == ROOM && right == ROOM && wall.flag(c"bearingFooting"),
+                thickness: if left == OUTSIDE || right == OUTSIDE {
+                    wall.num(c"thickness")
+                } else {
+                    0.
+                },
+            })
+        })
+        .collect()
 }
 
 fn root_segment(lines: &mut [Support], mut i: usize) -> usize {
@@ -440,10 +442,6 @@ fn support_lines_from(edges: &[BoundaryEdge], width: f64, perimeter: bool) -> Ve
     return lines;
 }
 
-unsafe fn support_lines(p: *mut Json, f: *mut Faces, width: f64, perimeter: bool) -> Vec<Support> {
-    return support_lines_from(&boundary_edges(p, f), width, perimeter);
-}
-
 /// Walks the exterior lines into closed rings, always taking the sharpest
 /// left turn. Marks the lines it visits as used.
 fn ring_loops(lines: &mut [Support]) -> Vec<Vec<V>> {
@@ -487,20 +485,27 @@ fn ring_loops(lines: &mut [Support]) -> Vec<Vec<V>> {
     return rings;
 }
 
-unsafe fn loops_from_lines(lines: &mut [Support]) -> *mut Json {
-    let rings: *mut Json = node(ARRAY);
-    for points in ring_loops(lines) {
-        let ring: *mut Json = node(ARRAY);
-        for q in points {
-            push(ring, point(q));
+fn building_loops(edges: &[BoundaryEdge]) -> Vec<Vec<V>> {
+    let mut lines = support_lines_from(edges, 0., true);
+    let mut rings = ring_loops(&mut lines);
+    rings.retain_mut(|ring| {
+        if !(3..=2048).contains(&ring.len()) {
+            return false;
         }
-        if normalize_outline(ring) {
-            push(rings, ring);
-        } else {
-            drop(ring);
+        if outline_area(ring) < 0. {
+            ring.reverse();
         }
+        simple_outline(ring)
+    });
+    rings
+}
+
+fn saved_loops(rings: &[Vec<V>]) -> json::Owned {
+    let mut output = json::Owned::empty_array();
+    for ring in rings {
+        output.edit().append_owned(owned_ring(ring.iter().copied()));
     }
-    return rings;
+    output
 }
 
 type Girder = [V; 2];
@@ -582,10 +587,8 @@ fn pier_girders(beams: &mut Vec<Girder>, rings: &[Vec<V>], axis: V, spacing: f64
     return piers;
 }
 
-unsafe fn put_girders(result: *mut Json, key: &CStr, beams: &[Girder]) {
-    let list: *mut Json = put(result, key.as_ptr().cast_mut(), node(ARRAY));
-    // SAFETY: the list was just created and is only reachable from here.
-    let mut list = PlanEdit::from_raw(list);
+fn put_girders(mut result: PlanEdit<'_>, key: &CStr, beams: &[Girder]) {
+    let mut list = result.require_array(key);
     for &[a, b] in beams {
         let mut item = list.append_object();
         item.set_point(c"a", a);
@@ -593,61 +596,110 @@ unsafe fn put_girders(result: *mut Json, key: &CStr, beams: &[Girder]) {
     }
 }
 
+/// # Safety
+/// The scene library, drawing and detected room arrays are readable.
+/// The returned array belongs to the caller.
 #[no_mangle]
 pub unsafe extern "C" fn level_footprints(p: *mut Json, faces: *mut Faces) -> *mut Json {
-    if (*faces).limited {
-        return null_mut::<Json>();
+    let Some(faces) = (unsafe { faces.as_ref() }) else {
+        return null_mut();
+    };
+    if faces.limited {
+        return null_mut();
     }
-    let mut lines: Vec<Support> = support_lines(p, faces, 0.0f64, true);
-    return loops_from_lines(&mut lines);
+    let (library, plan, graph) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            FaceView::from_raw(faces),
+        )
+    };
+    saved_loops(&building_loops(&boundary_edges(library, plan, graph))).into_raw()
 }
 
+pub(crate) fn building_footprints(library: PlanRef<'_>, plan: PlanRef<'_>) -> Vec<Vec<V>> {
+    let level = first_site_floor(plan);
+    if level.is_null() {
+        return Vec::new();
+    }
+    let faces = DetectedFaces::new(plan, level.id());
+    if faces.limited() {
+        return Vec::new();
+    }
+    building_loops(&boundary_edges(library, plan, FaceView::detected(&faces)))
+}
+
+/// # Safety
+/// The plan and scene library are readable. The caller owns the result.
 #[no_mangle]
 pub unsafe extern "C" fn site_footprints(p: *mut Json) -> *mut Json {
-    let l: *mut Json = site_floor(p);
-    if l.is_null() {
-        return node(ARRAY);
-    }
-    let mut faces = DetectedFaces::new(PlanRef::from_raw(p), PlanRef::from_raw(l).id());
-    let rings = level_footprints(p, faces.as_ptr_for_read());
-    if rings.is_null() {
-        node(ARRAY)
-    } else {
-        rings
-    }
+    let (library, plan) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+        )
+    };
+    saved_loops(&building_footprints(library, plan)).into_raw()
 }
 
+/// # Safety
+/// The plan and scene library are readable. The caller owns the result.
 #[no_mangle]
 pub unsafe extern "C" fn foundation_layout(p: *mut Json) -> *mut Json {
-    let result: *mut Json = node(OBJECT);
-    let f: *mut Json = get(p, c"foundation".as_ptr().cast_mut());
-    let l: *mut Json = site_floor(p);
-    if l.is_null() || !flag(f, c"built".as_ptr().cast_mut()) {
+    let (library, plan) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+        )
+    };
+    let layout = footing_layout(library, plan);
+    let mut result = json::Owned::empty_object();
+    let f = plan.field(c"foundation");
+    if !first_site_floor(plan).is_null() && f.flag(c"built") {
+        result
+            .edit()
+            .replace(c"loops", saved_loops(&layout.outlines));
+        if f.is(c"type", c"slab") {
+            put_girders(result.edit(), c"bearing", &layout.bearing);
+        }
+        if f.is(c"type", c"piers") {
+            put_girders(result.edit(), c"beams", &layout.beams);
+            result.edit().replace(c"piers", owned_ring(layout.posts));
+        }
+    }
+    result.into_raw()
+}
+
+#[derive(Default)]
+pub(crate) struct FootingLayout {
+    pub(crate) outlines: Vec<Vec<V>>,
+    pub(crate) bearing: Vec<Girder>,
+    pub(crate) beams: Vec<Girder>,
+    pub(crate) posts: Vec<V>,
+}
+
+pub(crate) fn footing_layout(library: PlanRef<'_>, plan: PlanRef<'_>) -> FootingLayout {
+    let mut result = FootingLayout::default();
+    let f = plan.field(c"foundation");
+    let level = first_site_floor(plan);
+    if level.is_null() || !f.flag(c"built") {
         return result;
     }
-    let piers: bool = is(f, c"type".as_ptr().cast_mut(), c"piers".as_ptr().cast_mut());
-    let edges = {
-        let mut faces = DetectedFaces::new(PlanRef::from_raw(p), PlanRef::from_raw(l).id());
-        boundary_edges(p, faces.as_ptr_for_read())
-    };
-
-    let mut outline: Vec<Support> = support_lines_from(&edges, 0.0f64, true);
-    let rings: *mut Json = put(
-        result,
-        c"loops".as_ptr().cast_mut(),
-        loops_from_lines(&mut outline),
-    );
-    if is(f, c"type".as_ptr().cast_mut(), c"slab".as_ptr().cast_mut()) {
-        let width: f64 = number(f, c"footingWidth".as_ptr().cast_mut(), 16.0f64);
+    let faces = DetectedFaces::new(plan, level.id());
+    let edges = boundary_edges(library, plan, FaceView::detected(&faces));
+    let outlines = building_loops(&edges);
+    result.outlines = outlines;
+    if f.is(c"type", c"slab") {
+        let width = f.number(c"footingWidth", 16.);
         let mut bearing: Vec<Girder> = Vec::new();
         for s in support_lines_from(&edges, width, false) {
             if !s.exterior && !s.garage {
                 add_girder(&mut bearing, s.a, s.b);
             }
         }
-        put_girders(result, c"bearing", &bearing);
+        result.bearing = bearing;
     }
-    if piers {
+    if f.is(c"type", c"piers") {
         let mut beams: Vec<Girder> = Vec::new();
         let mut axis: V = v(1.0f64, 0.0f64);
         let mut longest: f64 = 0.0f64;
@@ -658,21 +710,11 @@ pub unsafe extern "C" fn foundation_layout(p: *mut Json) -> *mut Json {
                 axis = s.dir;
             }
         }
-        // SAFETY: the rings belong to `result` and are not edited while read.
-        let outlines: Vec<Vec<V>> = items(PlanRef::from_raw(rings)).map(ring_points).collect();
-        let spacing: f64 = clamp(
-            number(f, c"pierSpacing".as_ptr().cast_mut(), 96.0f64),
-            24.0f64,
-            12000.0f64,
-        );
-        let posts: Vec<V> = pier_girders(&mut beams, &outlines, axis, spacing);
-        put_girders(result, c"beams", &beams);
-        let list: *mut Json = put(result, c"piers".as_ptr().cast_mut(), node(ARRAY));
-        for q in posts {
-            push(list, point(q));
-        }
+        let spacing = clamp(f.number(c"pierSpacing", 96.), 24., 12000.);
+        result.posts = pier_girders(&mut beams, &result.outlines, axis, spacing);
+        result.beams = beams;
     }
-    return result;
+    result
 }
 
 pub(crate) fn site_grade(plan: PlanRef<'_>) -> f64 {
@@ -737,7 +779,7 @@ unsafe fn foundation_height(f: *mut Json) -> f64 {
     );
 }
 
-unsafe fn foundation_tags(p: *mut Json, level: *mut Json, above: *mut Faces) -> bool {
+unsafe fn foundation_tags(p: *mut Json, level: *mut Json, above: FaceView<'_>) -> bool {
     let f: *mut Json = get(p, c"foundation".as_ptr().cast_mut());
     let tags: *mut Json = get(p, c"roomTags".as_ptr().cast_mut());
     let m: *mut Json = get(p, c"materials".as_ptr().cast_mut());
@@ -764,7 +806,19 @@ unsafe fn foundation_tags(p: *mut Json, level: *mut Json, above: *mut Faces) -> 
         } else if !PlanRef::from_raw(tag).flag(c"foundationAuto") {
             continue;
         }
-        let garage = side_kind(p, &*above, room_at(above, room.label)) == GARAGE;
+        let garage = above.room(above.room_at(room.label)).is_some_and(|found| {
+            let (library, drawing) = unsafe {
+                (
+                    PlanRef::from_raw(scene_library().data),
+                    PlanRef::from_raw(p),
+                )
+            };
+            side_kind(
+                RoomProfiles::new(library, library, drawing),
+                drawing.field(c"roomTags"),
+                found,
+            ) == GARAGE
+        });
         let mut tag = PlanEdit::from_raw(tag);
         tag.set_point(
             c"at",
@@ -1413,14 +1467,22 @@ pub unsafe extern "C" fn sync_foundation(p: *mut Json, mut force: bool) -> bool 
         }
         return true;
     }
-    let mut faces = DetectedFaces::new(PlanRef::from_raw(p), PlanRef::from_raw(l).id());
+    let (library, drawing) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+        )
+    };
+    let faces = DetectedFaces::new(drawing, first_site_floor(drawing).id());
     if faces.limited() {
         return false;
     }
+    let profiles = RoomProfiles::new(library, library, drawing);
+    let tags = drawing.field(c"roomTags");
     let occupied = faces
         .rooms()
         .iter()
-        .any(|room| building_room(p, std::ptr::from_ref(room).cast_mut()));
+        .any(|room| side_kind(profiles, tags, room) != OUTSIDE);
     let mut level: *mut Json = find_id(levels, text(f, c"levelId".as_ptr().cast_mut()));
     if !is(f, c"type".as_ptr().cast_mut(), c"slab".as_ptr().cast_mut())
         && (!level.is_null() || (occupied as i32) != 0)
@@ -1430,12 +1492,14 @@ pub unsafe extern "C" fn sync_foundation(p: *mut Json, mut force: bool) -> bool 
                 return false;
             }
             level = create(p, c"levels".as_ptr().cast_mut(), null_mut::<i8>());
-            // SAFETY: create appended the level, so `levels` owns count(levels)
-            // child slots. Shift the others up and put the new level first.
-            let slots: &mut [*mut Json] =
-                std::slice::from_raw_parts_mut((*levels).child, count(levels) as usize);
-            slots.copy_within(..slots.len() - 1, 1);
-            slots[0] = level;
+            // Rotate only a successfully appended level. The array owns
+            // its child slots throughout the move.
+            let mut rows = unsafe { PlanEdit::from_raw(levels) };
+            let last = rows.view().count() - 1;
+            if level.is_null() || rows.view().at(last).as_ptr() != level || !rows.move_slot(last, 0)
+            {
+                return false;
+            }
             setstr(
                 level,
                 c"name".as_ptr().cast_mut(),
@@ -1467,16 +1531,20 @@ pub unsafe extern "C" fn sync_foundation(p: *mut Json, mut force: bool) -> bool 
             if is(f, c"type".as_ptr().cast_mut(), c"piers".as_ptr().cast_mut()) {
                 Vec::new()
             } else {
-                support_lines(
-                    p,
-                    faces.as_ptr_for_read(),
+                let edges = boundary_edges(
+                    library,
+                    unsafe { PlanRef::from_raw(p) },
+                    FaceView::detected(&faces),
+                );
+                support_lines_from(
+                    &edges,
                     number(f, c"wallThickness".as_ptr().cast_mut(), 8.0f64),
                     false,
                 )
             };
         let ok: bool =
             lines.len() <= BASE_SEGMENTS as usize && match_supports(p, level, &mut lines);
-        if !ok || !foundation_tags(p, level, faces.as_ptr_for_read()) {
+        if !ok || !foundation_tags(p, level, FaceView::detected(&faces)) {
             return false;
         }
     }
@@ -1579,7 +1647,7 @@ pub unsafe extern "C" fn sill_depth(p: *mut Json, w: *mut Json) -> f64 {
     sill_depth_for(PlanRef::from_raw(p), PlanRef::from_raw(w))
 }
 
-fn sill_depth_for(p: PlanRef<'_>, w: PlanRef<'_>) -> f64 {
+pub(crate) fn sill_depth_for(p: PlanRef<'_>, w: PlanRef<'_>) -> f64 {
     if !w.is(c"kind", c"foundation")
         || !w.option(
             c"sillPlate",
@@ -1660,38 +1728,155 @@ pub extern "C" fn outside_span(e: Stretch) -> i32 {
     });
 }
 
+pub(crate) fn footing_points(plan: PlanRef<'_>, wall: PlanRef<'_>, graph: FaceView<'_>) -> [V; 4] {
+    let mut points = section_shape(
+        plan,
+        WallSet::all(plan.field(c"walls")),
+        wall,
+        WALL_FOOTING,
+        0.,
+        length(wall.direction()),
+    );
+    let amount = footing_offset_for(plan, wall);
+    if amount.abs() < 1e-5 {
+        return points;
+    }
+    let mut side = 1;
+    let mut best = 0.;
+    for &edge in graph.edges() {
+        if edge.wall == wall.as_ptr().cast_mut()
+            && outside_span(edge) != 0
+            && dist(edge.a, edge.b) > best
+        {
+            best = dist(edge.a, edge.b);
+            side = outside_span(edge);
+        }
+    }
+    let shift = mul(perp(unit(wall.direction())), -amount * f64::from(side));
+    for point in &mut points {
+        *point = add(*point, shift);
+    }
+    points
+}
+
+/// # Safety
+/// The plan, wall and optional graph are readable. A non-null output
+/// must hold four writable points.
 #[no_mangle]
 pub unsafe extern "C" fn footing_corners(p: *mut Json, w: *mut Json, faces: *mut Faces, q: *mut V) {
-    section_corners(p, w, WALL_FOOTING, 0.0f64, length(vec(w)), q);
-    let amount: f64 = footing_offset(p, w);
-    if fabs(amount) < 1e-05f64 {
+    if q.is_null() {
         return;
     }
-    let mut side: i32 = 1;
-    let mut best: f64 = 0.0f64;
-    {
-        let mut j: i32 = 0;
-        while !faces.is_null() && j < (*faces).edges {
-            {
-                let e: Stretch = *(*faces).edge.offset(j as isize);
-                if e.wall == w && outside_span(e) != 0 && dist(e.a, e.b) > best {
-                    best = dist(e.a, e.b);
-                    side = outside_span(e);
+    let points = unsafe {
+        footing_points(
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(w),
+            FaceView::from_raw(faces),
+        )
+    };
+    unsafe { q.cast::<[V; 4]>().write(points) };
+}
+
+struct VentSpan {
+    normal: V,
+    start: f64,
+    length: f64,
+    count: i32,
+}
+
+/// Native builders may reenter the editor. Snapshot only the wall's
+/// exterior spans and opening clearances before invoking any callback.
+pub(crate) struct VentLayout {
+    origin: V,
+    axis: V,
+    radius: f64,
+    top: f64,
+    height: f64,
+    spans: Vec<VentSpan>,
+    openings: Vec<(f64, f64)>,
+}
+
+impl VentLayout {
+    pub(crate) fn new(plan: PlanRef<'_>, wall: PlanRef<'_>, graph: FaceView<'_>) -> Option<Self> {
+        let f = plan.field(c"foundation");
+        if !wall.flag(c"foundationAuto")
+            || !f.flag(c"built")
+            || !f.is(c"type", c"crawlspace")
+            || !f.option(c"vents", true)
+        {
+            return None;
+        }
+        let level = plan.field(c"levels").find_id(wall.text(c"levelId"));
+        let concrete = level.num(c"elevation") + wall.num(c"height") - sill_depth_for(plan, wall);
+        let exposure = concrete - plan.settings().number(c"grade", site_grade(plan));
+        if exposure < 3.5 {
+            return None;
+        }
+        let axis = unit(wall.direction());
+        let origin = wall.point(c"a");
+        let spans = graph
+            .edges()
+            .iter()
+            .filter_map(|&e| {
+                if e.wall != wall.as_ptr().cast_mut() || outside_span(e) == 0 {
+                    return None;
                 }
-            }
-            j += 1;
-        }
+                let length = dist(e.a, e.b);
+                if length < 60. {
+                    return None;
+                }
+                Some(VentSpan {
+                    normal: mul(perp(axis), f64::from(outside_span(e))),
+                    start: dot(sub(e.a, origin), axis),
+                    length,
+                    count: clamp(floor(length / 120.), 1., 512.) as i32,
+                })
+            })
+            .collect();
+        let openings = plan
+            .field(c"openings")
+            .children()
+            .filter(|op| op.is(c"wallId", wall.id()))
+            .map(|op| (op.num(c"offset"), op.num(c"width") * 0.5 + 20.))
+            .collect();
+        Some(Self {
+            origin,
+            axis,
+            radius: wall.num(c"thickness") * 0.5,
+            top: concrete - 0.75,
+            height: fmin(6., exposure - 1.5),
+            spans,
+            openings,
+        })
     }
-    let shift: V = mul(perp(unit(vec(w))), (-amount) * (side as f64));
-    {
-        let mut i: i32 = 0;
-        while i < 4 {
-            (*q.offset(i as isize)) = add(*q.offset(i as isize), shift);
-            i += 1;
+
+    pub(crate) fn visit(&self, mut build: impl FnMut(V, V, V, f64, f64)) -> i32 {
+        let mut total = 0;
+        for span in &self.spans {
+            for i in 0..span.count {
+                let pos = span.start + span.length * (f64::from(i) + 0.5) / f64::from(span.count);
+                if self
+                    .openings
+                    .iter()
+                    .any(|&(center, radius)| (center - pos).abs() < radius)
+                {
+                    continue;
+                }
+                let center = add(
+                    add(self.origin, mul(self.axis, pos)),
+                    mul(span.normal, self.radius),
+                );
+                build(center, self.axis, span.normal, self.top, self.height);
+                total += 1;
+            }
         }
+        total
     }
 }
 
+/// # Safety
+/// The plan, wall and optional detected edges are readable on entry.
+/// The caller supplies a valid callback context for each invocation.
 #[no_mangle]
 pub unsafe extern "C" fn foundation_vents(
     p: *mut Json,
@@ -1700,347 +1885,253 @@ pub unsafe extern "C" fn foundation_vents(
     build: Option<VentBuilder>,
     ctx: *mut c_void,
 ) -> i32 {
-    let f: *mut Json = get(p, c"foundation".as_ptr().cast_mut());
-    let ops: *mut Json = get(p, c"openings".as_ptr().cast_mut());
-    if faces.is_null()
-        || !flag(w, c"foundationAuto".as_ptr().cast_mut())
-        || !flag(f, c"built".as_ptr().cast_mut())
-        || !is(
-            f,
-            c"type".as_ptr().cast_mut(),
-            c"crawlspace".as_ptr().cast_mut(),
+    if faces.is_null() {
+        return 0;
+    }
+    let Some(layout) = (unsafe {
+        VentLayout::new(
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(w),
+            FaceView::from_raw(faces),
         )
-        || !option(f, c"vents".as_ptr().cast_mut(), true)
-    {
+    }) else {
         return 0;
-    }
-    let level: *mut Json = find_id(
-        get(p, c"levels".as_ptr().cast_mut()),
-        text(w, c"levelId".as_ptr().cast_mut()),
-    );
-    let concrete: f64 = (num(level, c"elevation".as_ptr().cast_mut())
-        + num(w, c"height".as_ptr().cast_mut()))
-        - sill_depth(p, w);
-    let exposure: f64 =
-        concrete - number(settings(p), c"grade".as_ptr().cast_mut(), grade_height(p));
-    if exposure < 3.5f64 {
-        return 0;
-    }
-    let axis: V = unit(vec(w));
-    let mut total: i32 = 0;
-    {
-        let mut j: i32 = 0;
-        'cycle1: while j < (*faces).edges {
-            {
-                let e: Stretch = *(*faces).edge.offset(j as isize);
-                if e.wall != w || outside_span(e) == 0 {
-                    {
-                        j += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let len: f64 = dist(e.a, e.b);
-                if len < 60.0f64 {
-                    {
-                        j += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let n: i32 = clamp(floor(len / 120.0f64), 1.0f64, 512.0f64) as i32;
-                let normal: V = mul(perp(axis), outside_span(e) as f64);
-                let s0: f64 = dot(sub(e.a, pt(w, c"a".as_ptr().cast_mut())), axis);
-                {
-                    let mut k: i32 = 0;
-                    'cycle2: while k < n {
-                        {
-                            let pos: f64 = s0 + (len * ((k as f64) + 0.5f64)) / (n as f64);
-                            let mut clear: bool = true;
-                            {
-                                let mut i: i32 = 0;
-                                'cycle3: while i < count(ops) {
-                                    {
-                                        let op: *mut Json = at(ops, i);
-                                        if ((is(op, c"wallId".as_ptr().cast_mut(), id(w)) as i32)
-                                            != 0
-                                            && fabs(num(op, c"offset".as_ptr().cast_mut()) - pos)
-                                                < num(op, c"width".as_ptr().cast_mut()) * 0.5f64
-                                                    + 20.0f64)
-                                        {
-                                            clear = false;
-                                            break 'cycle3;
-                                        }
-                                    }
-                                    i += 1;
-                                }
-                            }
-                            if !clear {
-                                {
-                                    k += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            total += 1;
-                            let c: V = add(
-                                along(w, pos),
-                                mul(normal, num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64),
-                            );
-                            if let Some(build) = build {
-                                build(
-                                    ctx,
-                                    c,
-                                    axis,
-                                    normal,
-                                    concrete - 0.75f64,
-                                    fmin(6.0f64, exposure - 1.5f64),
-                                );
-                            }
-                        }
-                        k += 1;
-                    }
-                }
-            }
-            j += 1;
+    };
+    layout.visit(|center, axis, normal, top, height| {
+        if let Some(build) = build {
+            // SAFETY: only copied values and the supplied context cross the ABI.
+            unsafe { build(ctx, center, axis, normal, top, height) }
         }
-    }
-    return total;
+    })
 }
 
+pub(crate) fn pad_width(f: PlanRef<'_>) -> f64 {
+    fmax(24., round(f.number(c"pierDiameter", 12.) * 2.))
+}
+
+/// # Safety
+/// The foundation node is readable or null.
 #[no_mangle]
 pub unsafe extern "C" fn pier_pad(f: *mut Json) -> f64 {
-    let f = PlanRef::from_raw(f);
-
-    return fmax(24.0f64, round(f.number(c"pierDiameter", 12.0f64) * 2.0f64));
+    pad_width(unsafe { PlanRef::from_raw(f) })
 }
 
+pub(crate) enum PierOutline {
+    Square([V; 4]),
+    Round([V; 32]),
+}
+
+impl PierOutline {
+    pub(crate) fn read(pier: PlanRef<'_>) -> Self {
+        let square = pier.is(c"shape", c"square");
+        let width = clamp(
+            pier.number(c"width", if square { 24. } else { 12. }),
+            0.1,
+            12000.,
+        );
+        if square {
+            Self::Square(footprint_points(
+                pier.xy(),
+                pier.num(c"rotation"),
+                width,
+                width,
+            ))
+        } else {
+            Self::round(pier.xy(), width)
+        }
+    }
+    pub(crate) fn round(center: V, width: f64) -> Self {
+        let radius = v(clamp(width, 0.1, 12000.) * 0.5, 0.);
+        Self::Round(std::array::from_fn(|i| {
+            add(
+                center,
+                rotate(radius, (2. * std::f64::consts::PI * i as f64) / 32.),
+            )
+        }))
+    }
+    pub(crate) fn points(&self) -> &[V] {
+        match self {
+            Self::Square(points) => points,
+            Self::Round(points) => points,
+        }
+    }
+}
+
+/// # Safety
+/// The pier is readable. The destination fits four points for a square
+/// or 32 for a round pier. The source is consumed before writing.
 #[no_mangle]
 pub unsafe extern "C" fn pier_outline(pier: *mut Json, q: *mut V) -> i32 {
-    let square: bool = is(
-        pier,
-        c"shape".as_ptr().cast_mut(),
-        c"square".as_ptr().cast_mut(),
-    );
-    let width: f64 = clamp(
-        number(
-            pier,
-            c"width".as_ptr().cast_mut(),
-            (if (square as i32) != 0 { 24 } else { 12 }) as f64,
-        ),
-        0.1f64,
-        12000.0f64,
-    );
-    if square {
-        footprint(
-            xy(pier),
-            num(pier, c"rotation".as_ptr().cast_mut()),
-            width,
-            width,
-            q,
-        );
-        return 4;
+    if q.is_null() {
+        return 0;
     }
-    {
-        let mut i: i32 = 0;
-        while i < 32 {
-            (*q.offset(i as isize)) = add(
-                xy(pier),
-                rotate(
-                    v(width / 2.0f64, 0.0f64),
-                    (2.0f64 * 3.141592653589793f64 * (i as f64)) / 32.0f64,
-                ),
-            );
-            i += 1;
-        }
-    }
-    return 32;
+    let shape = PierOutline::read(unsafe { PlanRef::from_raw(pier) });
+    let points = shape.points();
+    unsafe { q.copy_from_nonoverlapping(points.as_ptr(), points.len()) };
+    points.len() as i32
 }
 
-unsafe fn slab_anchor(pts: *mut Json) -> V {
-    // SAFETY: the ring is only read here.
-    let mut q: Vec<V> = ring_points(PlanRef::from_raw(pts));
-    let n: i32 = q.len() as i32;
-    return polygon_label(q.as_mut_ptr(), n, ring_area(q.as_mut_ptr(), n));
+fn slab_anchor(pts: PlanRef<'_>) -> V {
+    let q = ring_points(pts);
+    label_point(&q, outline_area(&q))
 }
 
-unsafe fn slab_target(pts: *mut Json, exclude: *mut Json) -> bool {
-    let p: *mut Json = plan();
-    let slabs: *mut Json = get(p, c"slabs".as_ptr().cast_mut());
-    let f: *mut Json = get(p, c"foundation".as_ptr().cast_mut());
-    if count(pts) < 3 || count(pts) > 2048 {
+fn slab_target(
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    level: PlanRef<'_>,
+    pts: PlanRef<'_>,
+    exclude: *const Json,
+) -> bool {
+    if !(3..=2048).contains(&pts.count()) {
         return false;
     }
-    let center: V = slab_anchor(pts);
-    {
-        let mut i: i32 = 0;
-        while i < count(slabs) {
-            {
-                let o: *mut Json = at(slabs, i);
-                if o != exclude
-                    && (is(o, c"levelId".as_ptr().cast_mut(), level_id()) as i32) != 0
-                    && !flag(o, c"hole".as_ptr().cast_mut())
-                    && (in_outline(get(o, c"pts".as_ptr().cast_mut()), center) as i32) != 0
-                {
-                    return true;
-                }
-            }
-            i += 1;
-        }
+    let center = slab_anchor(pts);
+    if drawing.field(c"slabs").children().any(|slab| {
+        slab.as_ptr() != exclude
+            && slab.is(c"levelId", level.id())
+            && !slab.flag(c"hole")
+            && inside_ring(slab.field(c"pts"), center)
+    }) {
+        return true;
     }
-    if (flag(f, c"built".as_ptr().cast_mut()) as i32) != 0
-        && (is(f, c"type".as_ptr().cast_mut(), c"slab".as_ptr().cast_mut()) as i32) != 0
-        && floor_data() == site_floor(p)
-    {
-        let rings: *mut Json = site_footprints(p);
-        let mut hit: bool = false;
-        {
-            let mut i: i32 = 0;
-            'cycle2: while i < count(rings) {
-                if in_outline(at(rings, i), center) {
-                    hit = true;
-                    break 'cycle2;
-                }
-                i += 1;
-            }
-        }
-        drop(rings);
-        return hit;
-    }
-    return false;
+    let foundation = drawing.field(c"foundation");
+    foundation.flag(c"built")
+        && foundation.is(c"type", c"slab")
+        && level.same_node(first_site_floor(drawing))
+        && building_footprints(library, drawing)
+            .iter()
+            .any(|ring| touches_ring(ring.iter().copied(), center))
 }
 
+/// Slab holes share a 2048-vertex budget with the slab itself. Only an
+/// accepted hole consumes space. The returned rings borrow the drawing.
+pub(crate) fn slab_openings<'a>(
+    plan: PlanRef<'a>,
+    slab: PlanRef<'a>,
+) -> impl Iterator<Item = PlanRef<'a>> {
+    let poly = slab.field(c"pts");
+    let mut remaining = if !slab.flag(c"hole") && (3..=2048).contains(&poly.count()) {
+        2048 - poly.count()
+    } else {
+        0
+    };
+    let mut corners = None;
+    plan.field(c"slabs")
+        .children()
+        .filter_map(move |candidate| {
+            let ring = candidate.field(c"pts");
+            if !candidate.flag(c"hole")
+                || !candidate.is(c"levelId", slab.text(c"levelId"))
+                || !(3..=remaining).contains(&ring.count())
+            {
+                return None;
+            }
+            let points = corners.get_or_insert_with(|| ring_points(poly));
+            if !contains(points, slab_anchor(ring)) {
+                return None;
+            }
+            remaining -= ring.count();
+            Some(ring)
+        })
+}
+
+pub(crate) fn slab_holes(plan: PlanRef<'_>, slab: PlanRef<'_>) -> json::Owned {
+    let mut rings = json::Owned::empty_array();
+    for ring in slab_openings(plan, slab) {
+        if let Some(points) = ring.duplicate() {
+            rings.edit().append_owned(points);
+        }
+    }
+    rings
+}
+
+/// # Safety
+/// Plan and slab are readable. The caller owns the returned array.
 #[no_mangle]
 pub unsafe extern "C" fn slab_cuts(p: *mut Json, slab: *mut Json) -> *mut Json {
-    let slabs: *mut Json = get(p, c"slabs".as_ptr().cast_mut());
-    let rings: *mut Json = node(ARRAY);
-    let poly: *mut Json = get(slab, c"pts".as_ptr().cast_mut());
-    if ((flag(slab, c"hole".as_ptr().cast_mut()) as i32) != 0
-        || count(poly) < 3
-        || count(poly) > 2048)
-    {
-        return rings;
-    }
-    let mut vertices: i32 = count(poly);
-    // SAFETY: the outline is only read here.
-    let mut q: Vec<V> = ring_points(PlanRef::from_raw(poly));
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(slabs) {
-            {
-                let h: *mut Json = at(slabs, i);
-                let pts: *mut Json = get(h, c"pts".as_ptr().cast_mut());
-                if !flag(h, c"hole".as_ptr().cast_mut())
-                    || !is(
-                        h,
-                        c"levelId".as_ptr().cast_mut(),
-                        text(slab, c"levelId".as_ptr().cast_mut()),
-                    )
-                    || count(pts) < 3
-                    || count(pts) + vertices > 2048
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                if inside(slab_anchor(pts), q.as_mut_ptr(), count(poly)) {
-                    push(rings, copy(pts));
-                    vertices += count(pts);
-                }
-            }
-            i += 1;
-        }
-    }
-    return rings;
+    unsafe { slab_holes(PlanRef::from_raw(p), PlanRef::from_raw(slab)) }.into_raw()
 }
 
+pub(crate) fn foundation_slab(plan: PlanRef<'_>, ring: PlanRef<'_>) -> json::Owned {
+    let f = plan.field(c"foundation");
+    let mut s = json::Owned::empty_object();
+    let mut slab = s.edit();
+    slab.ensure_object(c"footing");
+    slab.set_text(c"levelId", first_site_floor(plan).id());
+    slab.copy_value(c"pts", ring);
+    slab.set_number(c"thickness", f.number(c"slabThickness", 4.));
+    let mut foot = slab.field(c"footing");
+    foot.set_number(c"width", f.number(c"footingWidth", 16.));
+    foot.set_number(c"depth", f.number(c"slabEdgeDepth", 20.));
+    if f.option(c"slabChamfer", true) {
+        foot.set_number(c"chamferWidth", f.number(c"chamferWidth", 8.));
+        foot.set_number(c"chamferHeight", f.number(c"chamferHeight", 8.));
+    }
+    s
+}
+
+/// # Safety
+/// Plan and ring are readable. The caller owns the returned slab.
 #[no_mangle]
 pub unsafe extern "C" fn monolithic_slab(p: *mut Json, ring: *mut Json) -> *mut Json {
-    let f: *mut Json = get(p, c"foundation".as_ptr().cast_mut());
-    let s: *mut Json = node(OBJECT);
-    let foot: *mut Json = put(s, c"footing".as_ptr().cast_mut(), node(OBJECT));
-    setstr(s, c"levelId".as_ptr().cast_mut(), id(site_floor(p)));
-    put(s, c"pts".as_ptr().cast_mut(), copy(ring));
-    setnum(
-        s,
-        c"thickness".as_ptr().cast_mut(),
-        number(f, c"slabThickness".as_ptr().cast_mut(), 4.0f64),
-    );
-    setnum(
-        foot,
-        c"width".as_ptr().cast_mut(),
-        number(f, c"footingWidth".as_ptr().cast_mut(), 16.0f64),
-    );
-    setnum(
-        foot,
-        c"depth".as_ptr().cast_mut(),
-        number(f, c"slabEdgeDepth".as_ptr().cast_mut(), 20.0f64),
-    );
-    if option(f, c"slabChamfer".as_ptr().cast_mut(), true) {
-        setnum(
-            foot,
-            c"chamferWidth".as_ptr().cast_mut(),
-            number(f, c"chamferWidth".as_ptr().cast_mut(), 8.0f64),
-        );
-        setnum(
-            foot,
-            c"chamferHeight".as_ptr().cast_mut(),
-            number(f, c"chamferHeight".as_ptr().cast_mut(), 8.0f64),
-        );
-    }
-    return s;
+    unsafe { foundation_slab(PlanRef::from_raw(p), PlanRef::from_raw(ring)) }.into_raw()
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn slab_volume(p: *mut Json, slab: *mut Json) -> f64 {
-    let pts: *mut Json = get(slab, c"pts".as_ptr().cast_mut());
-    let f: *mut Json = get(slab, c"footing".as_ptr().cast_mut());
-    let n: i32 = count(pts);
-    if ((flag(slab, c"hole".as_ptr().cast_mut()) as i32) != 0 || n < 3 || n > 2048) {
-        return 0.0f64;
+pub(crate) fn concrete_volume(plan: PlanRef<'_>, slab: PlanRef<'_>) -> f64 {
+    let pts = slab.field(c"pts");
+    if slab.flag(c"hole") || !(3..=2048).contains(&pts.count()) {
+        return 0.;
     }
-    let t: f64 = number(slab, c"thickness".as_ptr().cast_mut(), 4.0f64);
-    let depth: f64 = num(f, c"depth".as_ptr().cast_mut()) - t;
-    let holes: *mut Json = slab_cuts(p, slab);
-    let mut volume: f64 = t * cut_area(PlanRef::from_raw(pts), PlanRef::from_raw(holes));
-    drop(holes);
-    if depth <= 0.0f64 || num(f, c"width".as_ptr().cast_mut()) <= 0.0f64 {
+    let footing = slab.field(c"footing");
+    let thickness = slab.number(c"thickness", 4.);
+    let depth = footing.num(c"depth") - thickness;
+    let width = footing.num(c"width");
+    let mut volume = thickness * cut_area(pts, slab_holes(plan, slab).view());
+    if depth <= 0. || width <= 0. {
         return volume;
     }
-    // SAFETY: the outline is only read here. Each ring below has n points.
-    let mut q: Vec<V> = ring_points(PlanRef::from_raw(pts));
-    let mut outer: Vec<V> = vec![V::default(); q.len()];
-    let mut inner: Vec<V> = vec![V::default(); q.len()];
-    if !offset_ring(
-        q.as_mut_ptr(),
-        n,
-        -num(f, c"offset".as_ptr().cast_mut()),
-        outer.as_mut_ptr(),
-    ) {
-        outer.copy_from_slice(&q);
+    let points = ring_points(pts);
+    let offset = footing.num(c"offset");
+    let mut outer = vec![V::default(); points.len()];
+    let mut inner = vec![V::default(); points.len()];
+    if !offset_outline(&points, -offset, &mut outer) {
+        outer.copy_from_slice(&points);
     }
-    let hollow: bool = offset_ring(
-        q.as_mut_ptr(),
-        n,
-        num(f, c"width".as_ptr().cast_mut()) - num(f, c"offset".as_ptr().cast_mut()),
-        inner.as_mut_ptr(),
-    );
-    let inside_area: f64 = if hollow {
-        fabs(ring_area(inner.as_mut_ptr(), n))
+    let hollow = offset_outline(&points, width - offset, &mut inner);
+    let inside = if hollow {
+        outline_area(&inner).abs()
     } else {
-        0.0f64
+        0.
     };
-    volume += fmax(0.0f64, fabs(ring_area(outer.as_mut_ptr(), n)) - inside_area) * depth;
+    volume += fmax(0., outline_area(&outer).abs() - inside) * depth;
     if hollow {
-        let run: f64 = fmax(0.0f64, num(f, c"chamferWidth".as_ptr().cast_mut()));
-        let rise: f64 = clamp(num(f, c"chamferHeight".as_ptr().cast_mut()), 0.0f64, depth);
-        for (i, &a) in inner.iter().enumerate() {
-            volume += dist(a, inner[(i + 1) % inner.len()]) * run * rise * 0.5f64;
+        let run = fmax(0., footing.num(c"chamferWidth"));
+        let rise = clamp(footing.num(c"chamferHeight"), 0., depth);
+        for (&a, &b) in inner.iter().zip(inner.iter().cycle().skip(1)) {
+            volume += dist(a, b) * run * rise * 0.5;
         }
     }
-    return volume;
+    volume
+}
+
+/// # Safety
+/// Both nodes are readable for this calculation.
+#[no_mangle]
+pub unsafe extern "C" fn slab_volume(p: *mut Json, slab: *mut Json) -> f64 {
+    unsafe { concrete_volume(PlanRef::from_raw(p), PlanRef::from_raw(slab)) }
 }
 
 unsafe extern "C" fn place_slab(points: *mut Json) {
-    if app().variant.get() == SLAB_CUT && !slab_target(points, null_mut::<Json>()) {
+    if app().variant.get() == SLAB_CUT
+        && !slab_target(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(floor_data()),
+            PlanRef::from_raw(points),
+            null_mut(),
+        )
+    {
         notice(wide_ptr!("Draw the hole inside a slab on this floor."));
         return;
     }
@@ -2382,7 +2473,13 @@ pub unsafe extern "C" fn foundation_specification(o: *mut Json) -> bool {
         if (slab as i32) != 0
             && (flag(temp, c"hole".as_ptr().cast_mut()) as i32) != 0
             && !flag(o, c"hole".as_ptr().cast_mut())
-            && !slab_target(get(o, c"pts".as_ptr().cast_mut()), o)
+            && !slab_target(
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(plan()),
+                PlanRef::from_raw(floor_data()),
+                PlanRef::from_raw(o).field(c"pts"),
+                o,
+            )
         {
             drop(temp);
             release_finish_choices(materials);
@@ -2821,20 +2918,139 @@ mod support_tests {
     #[test]
     fn openings_return_to_the_nearest_wall_on_the_level() {
         let source = br#"{"walls":[{"levelId":"b","a":{"x":0,"y":0},"b":{"x":100,"y":0}},{"levelId":"f","kind":"divider","a":{"x":0,"y":3},"b":{"x":100,"y":3}},{"levelId":"f","a":{"x":0,"y":5},"b":{"x":100,"y":5}},{"levelId":"f","a":{"x":0,"y":40},"b":{"x":100,"y":40}}]}"#;
-        // SAFETY: this is a private tree. All views end before release.
-        unsafe {
-            let p = parse(source.as_ptr().cast_mut().cast(), source.len());
-            assert!(!p.is_null());
-            let plan = PlanRef::from_raw(p);
-            let walls = plan.field(c"walls");
-            let (index, offset) = opening_host(walls, c"f", v(30., 2.)).unwrap();
-            assert_eq!((index, offset), (2, 30.));
-            assert!(opening_host(walls, c"f", v(30., 20.)).is_none());
-            assert!(opening_host(walls, c"f", v(130., 5.)).is_none());
-            let breaks = level_breaks(plan, walls.at(2));
-            assert!(breaks.is_empty());
-            assert_eq!(ring_points(walls).len(), 4);
-            drop(p);
+        let drawing = json::Owned::from_bytes(source).unwrap();
+        let plan = drawing.view();
+        let walls = plan.field(c"walls");
+        let (index, offset) = opening_host(walls, c"f", v(30., 2.)).unwrap();
+        assert_eq!((index, offset), (2, 30.));
+        assert!(opening_host(walls, c"f", v(30., 20.)).is_none());
+        assert!(opening_host(walls, c"f", v(130., 5.)).is_none());
+        let breaks = level_breaks(plan, walls.at(2));
+        assert!(breaks.is_empty());
+        assert_eq!(ring_points(walls).len(), 4);
+    }
+
+    #[test]
+    fn vent_callback_can_replace_its_source() {
+        struct Rebuild {
+            plan: json::Owned,
+            centers: Vec<f64>,
         }
+        unsafe extern "C" fn change(context: *mut c_void, center: V, _: V, _: V, _: f64, _: f64) {
+            // SAFETY: the test supplies this context for the whole visit.
+            let current = unsafe { &mut *context.cast::<Rebuild>() };
+            current.centers.push(center.x);
+            if current.centers.len() == 1 {
+                current.plan = json::Owned::empty_object();
+            }
+        }
+        let mut current = Rebuild {
+            plan: json::Owned::from_bytes(
+                br#"{
+              "foundation":{"built":true,"type":"crawlspace"},
+              "walls":[{"id":"w","foundationAuto":true,"height":42,"thickness":8,
+                        "a":{"x":0,"y":0},"b":{"x":480,"y":0}}],
+              "openings":[{"wallId":"w","offset":180,"width":20}]
+            }"#,
+            )
+            .unwrap(),
+            centers: Vec::new(),
+        };
+        let source = current.plan.as_mut_ptr();
+        let wall = current
+            .plan
+            .view()
+            .field(c"walls")
+            .at(0)
+            .as_ptr()
+            .cast_mut();
+        let mut edge = Stretch {
+            a: v(0., 0.),
+            b: v(480., 0.),
+            left: 0,
+            right: -1,
+            wall,
+        };
+        let mut faces = Faces {
+            edge: &raw mut edge,
+            edges: 1,
+            ..Default::default()
+        };
+        // SAFETY: all geometry is live on entry. The callback owns the
+        // drawing after the initial layout is copied, and only replaces it once.
+        let count = unsafe {
+            foundation_vents(
+                source,
+                wall,
+                &raw mut faces,
+                Some(change),
+                (&raw mut current).cast(),
+            )
+        };
+        assert_eq!(count, 3);
+        assert_eq!(current.centers, [60., 300., 420.]);
+        assert!(current.plan.view().field(c"walls").is_null());
+    }
+
+    #[test]
+    fn slab_budget_only_counts_accepted_cuts() {
+        let mut drawing = json::Owned::empty_object();
+        let mut root = drawing.edit();
+        let mut slabs = root.require_array(c"slabs");
+        let mut slab = slabs.append_object();
+        slab.set_text(c"levelId", c"L");
+        slab.replace(
+            c"pts",
+            owned_ring(footprint_points(v(0., 0.), 0., 100., 100.)),
+        );
+        for (level, x, n) in [
+            (c"upper", 0., 4),
+            (c"L", 120., 4),
+            (c"L", 0., 2),
+            (c"L", 0., 2045),
+            (c"L", 0., 2041),
+            (c"L", 0., 4),
+            (c"L", 20., 3),
+        ] {
+            let mut hole = slabs.append_object();
+            hole.set_text(c"levelId", level);
+            hole.set_flag(c"hole", true);
+            hole.replace(
+                c"pts",
+                owned_ring((0..n).map(|i| {
+                    add(
+                        v(x, 0.),
+                        rotate(v(5., 0.), std::f64::consts::TAU * i as f64 / n as f64),
+                    )
+                })),
+            );
+        }
+        let plan = root.view();
+        let slab = plan.field(c"slabs").at(0);
+        let counts: Vec<_> = slab_openings(plan, slab).map(PlanRef::count).collect();
+        assert_eq!(counts, [2041, 3]);
+        let cut = plan.field(c"slabs").at(1);
+        assert_eq!(slab_openings(plan, cut).count(), 0);
+        assert_eq!(concrete_volume(plan, cut), 0.);
+    }
+
+    #[test]
+    fn pier_outlines_respect_the_native_output_length() {
+        let square =
+            json::Owned::from_bytes(br#"{"shape":"square","width":10,"x":15,"y":12}"#).unwrap();
+        let outline = PierOutline::read(square.view());
+        assert_eq!(outline.points().len(), 4);
+        assert_eq!(outline_area(outline.points()).abs(), 100.);
+        let mut output = [v(99., 99.); 5];
+        // SAFETY: the square branch writes four points to this five point array.
+        let n = unsafe { pier_outline(square.as_ptr().cast_mut(), output.as_mut_ptr()) };
+        assert_eq!(n, 4);
+        assert!(same(output[4], v(99., 99.)));
+        let round = PierOutline::round(v(-1., 12.), 8.);
+        assert_eq!(round.points().len(), 32);
+        assert!(round
+            .points()
+            .iter()
+            .all(|&p| (dist(p, v(-1., 12.)) - 4.).abs() < 1e-9));
     }
 }

@@ -3652,11 +3652,11 @@ unsafe fn export_slab(w: *mut Writer, parts: &mut Refs, slab: *mut Json) {
     let z: f64 = num(slab, c"top".as_ptr().cast_mut()) - depth;
     let q: Vec<V> = ring_points(outline0);
     let mut holes: Refs = Refs::new();
-    let cuts: *mut Json = slab_cuts(plan(), slab);
-    for i in 0..count(cuts) {
-        holes.push(line(w, &ring_points(at(cuts, i)), true));
+    let (drawing, piece) = unsafe { (PlanRef::from_raw(plan()), PlanRef::from_raw(slab)) };
+    for cut in slab_openings(drawing, piece) {
+        let points: Vec<_> = cut.children().map(PlanRef::xy).collect();
+        holes.push(line(w, &points, true));
     }
-    drop(cuts);
     let body: i32 = concrete_body(w, &q, &holes, depth);
     let pl: i32 = local(w, (*w).floor, v(0.0f64, 0.0f64), z, v(1.0f64, 0.0f64));
     let ref_: i32 = product(

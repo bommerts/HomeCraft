@@ -37,25 +37,13 @@ pub unsafe extern "C" fn item_bounds(o: *mut Json) -> Bounds {
         return site_perimeter_bounds(plan());
     }
     if o == get(plan(), c"foundation".as_ptr().cast_mut()) {
-        let layout: *mut Json = foundation_layout(plan());
-        let loops: *mut Json = get(layout, c"loops".as_ptr().cast_mut());
-        {
-            let mut i: i32 = 0;
-            while i < count(loops) {
-                {
-                    let ring: *mut Json = at(loops, i);
-                    {
-                        let mut j: i32 = 0;
-                        while j < count(ring) {
-                            include(&raw mut b, xy(at(ring, j)));
-                            j += 1;
-                        }
-                    }
-                }
-                i += 1;
-            }
+        let layout = footing_layout(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+        );
+        for point in layout.outlines.into_iter().flatten() {
+            grow(&mut b, point);
         }
-        drop(layout);
         return b;
     }
     let sun: *mut Json = solar_source(o);
@@ -112,14 +100,8 @@ pub unsafe extern "C" fn item_bounds(o: *mut Json) -> Bounds {
         && !get(o, c"x".as_ptr().cast_mut()).is_null()
         && find_id(get(plan(), c"piers".as_ptr().cast_mut()), id(o)) == o
     {
-        let mut q: [V; 32] = [V::default(); 32];
-        let n: i32 = pier_outline(o, &raw mut q as *mut V);
-        {
-            let mut k: i32 = 0;
-            while k < n {
-                include(&raw mut b, q[k as usize]);
-                k += 1;
-            }
+        for &point in PierOutline::read(PlanRef::from_raw(o)).points() {
+            grow(&mut b, point);
         }
         return b;
     }

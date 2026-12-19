@@ -3996,15 +3996,10 @@ unsafe fn selected_landscape(p: *mut Json, rows: *mut Json, scope: *mut Json) {
         } else {
             (wh.x * wh.y)
         };
-        let loops: *mut Json = site_footprints(p);
-        {
-            let mut i: i32 = 0;
-            while i < count(loops) {
-                area -= polygon_area(PlanRef::from_raw(at(loops, i)));
-                i += 1;
-            }
+        let library = unsafe { PlanRef::from_raw(scene_library().data) };
+        for ring in building_footprints(library, unsafe { PlanRef::from_raw(p) }) {
+            area -= outline_area(&ring).abs();
         }
-        drop(loops);
         rate(
             quantity(
                 rows,

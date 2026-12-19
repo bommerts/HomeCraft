@@ -451,16 +451,15 @@ unsafe fn grow_item(b: &mut Bounds, plan: *mut Json, level: *mut i8, group: &CSt
         b"cadImports" => return grow_box(b, imported_bounds(plan, x)),
         b"cadBlocks" => return grow_box(b, cad_block_bounds(plan, x)),
         b"cadShapes" => return include_cad(b, x),
-        b"ceilingPlanes" | b"piers" => {
-            let mut q = [v(0.0, 0.0); 32];
-            let n = if group == b"piers" {
-                pier_outline(x, q.as_mut_ptr()).max(0) as usize
-            } else {
-                ceiling_corners(x, q.as_mut_ptr());
-                4
-            };
-            for &p in &q[..n] {
-                grow(b, p);
+        b"piers" => {
+            for &point in PierOutline::read(PlanRef::from_raw(x)).points() {
+                grow(b, point);
+            }
+            return;
+        }
+        b"ceilingPlanes" => {
+            for point in plane_outline(PlanRef::from_raw(x)) {
+                grow(b, point);
             }
             return;
         }

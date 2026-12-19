@@ -9345,139 +9345,50 @@ unsafe fn foundation_plan(d: *mut Draw) {
             || ((is(f, c"type".as_ptr().cast_mut(), c"slab".as_ptr().cast_mut()) as i32) != 0
                 && site_floor(p) == floor_data()))
     {
-        let layout: *mut Json = foundation_layout(p);
-        let beams: *mut Json = get(layout, c"beams".as_ptr().cast_mut());
-        let pads: *mut Json = get(layout, c"piers".as_ptr().cast_mut());
-        let rings: *mut Json = get(layout, c"loops".as_ptr().cast_mut());
+        let drawing = PlanRef::from_raw(p);
+        let foundation = drawing.field(c"foundation");
+        let layout = footing_layout(PlanRef::from_raw(scene_library().data), drawing);
+        let slab = foundation.is(c"type", c"slab");
+        let width = foundation.number(c"footingWidth", 16.);
+        let pads = pad_width(foundation);
+        let diameter = foundation.number(c"pierDiameter", 12.);
+        let show_footings = layer_visible(drawing, c"footings", false);
         owner(d, f);
-        {
-            let mut i: i32 = 0;
-            while i < count(rings) {
-                {
-                    let ring: *mut Json = at(rings, i);
-                    let mut q = points(ring);
-                    path(
-                        d,
-                        vertex_prefix(&q, count(ring)),
-                        true,
-                        ((((131u8 as i32) | (((127u8 as u16) as i32) << 8)) as u32)
-                            | ((118u8 as u32) << 16)),
-                        4294967295u32,
-                        1,
-                    );
-                    if (is(f, c"type".as_ptr().cast_mut(), c"slab".as_ptr().cast_mut()) as i32) != 0
-                        && (visible(p, c"footings".as_ptr().cast_mut(), false) as i32) != 0
-                    {
-                        let mut inner = vec![V::default(); q.len()];
-                        if offset_outline(
-                            &q,
-                            number(f, c"footingWidth".as_ptr().cast_mut(), 16.0f64),
-                            &mut inner,
-                        ) {
-                            path(
-                                d,
-                                vertex_prefix(&inner, count(ring)),
-                                true,
-                                ((((148u8 as i32) | (((145u8 as u16) as i32) << 8)) as u32)
-                                    | ((135u8 as u32) << 16)),
-                                4294967295u32,
-                                1,
-                            );
-                        }
-                    }
-                }
-                i += 1;
-            }
-        }
-        let bearing: *mut Json = get(layout, c"bearing".as_ptr().cast_mut());
-        if visible(p, c"footings".as_ptr().cast_mut(), false) {
-            {
-                let mut i: i32 = 0;
-                while i < count(bearing) {
-                    {
-                        let line: *mut Json = at(bearing, i);
-                        let mut q: [V; 4] = [V::default(); 4];
-                        let a: V = pt(line, c"a".as_ptr().cast_mut());
-                        let b: V = pt(line, c"b".as_ptr().cast_mut());
-                        footprint(
-                            mul(add(a, b), 0.5f64),
-                            atan2(b.y - a.y, b.x - a.x),
-                            dist(a, b),
-                            number(f, c"footingWidth".as_ptr().cast_mut(), 16.0f64),
-                            &raw mut q as *mut V,
-                        );
-                        path(
-                            d,
-                            &q,
-                            true,
-                            ((((148u8 as i32) | (((145u8 as u16) as i32) << 8)) as u32)
-                                | ((135u8 as u32) << 16)),
-                            4294967295u32,
-                            1,
-                        );
-                    }
-                    i += 1;
+        for ring in &layout.outlines {
+            path(d, ring, true, 0x767f83, u32::MAX, 1);
+            if slab && show_footings {
+                let mut inner = vec![V::default(); ring.len()];
+                if offset_outline(ring, width, &mut inner) {
+                    path(d, &inner, true, 0x879194, u32::MAX, 1);
                 }
             }
         }
-        {
-            let mut i: i32 = 0;
-            while i < count(beams) {
-                segment(
-                    d,
-                    pt(at(beams, i), c"a".as_ptr().cast_mut()),
-                    pt(at(beams, i), c"b".as_ptr().cast_mut()),
-                    ((((144u8 as i32) | (((120u8 as u16) as i32) << 8)) as u32)
-                        | ((91u8 as u32) << 16)),
-                    px(clamp(4.5f64 * tool_zoom(), 1.0f64, 256.0f64)),
+        if show_footings {
+            for [a, b] in layout.bearing {
+                let points = footprint_points(
+                    mul(add(a, b), 0.5),
+                    atan2(b.y - a.y, b.x - a.x),
+                    dist(a, b),
+                    width,
                 );
-                i += 1;
+                path(d, &points, true, 0x879194, u32::MAX, 1);
             }
         }
-        {
-            let mut i: i32 = 0;
-            while i < count(pads) {
-                {
-                    let pad: *mut Json = at(pads, i);
-                    let mut q: [V; 32] = [V::default(); 32];
-                    footprint(
-                        xy(pad),
-                        0.0f64,
-                        pier_pad(f),
-                        pier_pad(f),
-                        &raw mut q as *mut V,
-                    );
-                    path(
-                        d,
-                        vertex_prefix(&q, 4),
-                        true,
-                        ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
-                            | ((38u8 as u32) << 16)),
-                        ((((231u8 as i32) | (((226u8 as u16) as i32) << 8)) as u32)
-                            | ((216u8 as u32) << 16)),
-                        1,
-                    );
-                    setnum(
-                        pad,
-                        c"width".as_ptr().cast_mut(),
-                        number(f, c"pierDiameter".as_ptr().cast_mut(), 12.0f64),
-                    );
-                    pier_outline(pad, &raw mut q as *mut V);
-                    path(
-                        d,
-                        &q,
-                        true,
-                        ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
-                            | ((38u8 as u32) << 16)),
-                        ((((181u8 as i32) | (((178u8 as u16) as i32) << 8)) as u32)
-                            | ((172u8 as u32) << 16)),
-                        1,
-                    );
-                }
-                i += 1;
-            }
+        for [a, b] in layout.beams {
+            segment(d, a, b, 0x5b7890, px(clamp(4.5 * tool_zoom(), 1., 256.)));
         }
-        drop(layout);
+        for pad in layout.posts {
+            let corners = footprint_points(pad, 0., pads, pads);
+            path(d, &corners, true, 0x262a2b, 0xd8e2e7, 1);
+            path(
+                d,
+                PierOutline::round(pad, diameter).points(),
+                true,
+                0x262a2b,
+                0xacb2b5,
+                1,
+            );
+        }
     }
     if visible(p, c"footings".as_ptr().cast_mut(), false) {
         let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
@@ -9492,8 +9403,11 @@ unsafe fn foundation_plan(d: *mut Draw) {
                             continue 'cycle5;
                         }
                     }
-                    let mut q: [V; 4] = [V::default(); 4];
-                    footing_corners(p, w, app().faces.as_ptr(), &raw mut q as *mut V);
+                    let q = footing_points(
+                        PlanRef::from_raw(p),
+                        PlanRef::from_raw(w),
+                        FaceView::from_raw(app().faces.as_ptr()),
+                    );
                     owner(d, w);
                     path(
                         d,
@@ -9606,12 +9520,11 @@ unsafe fn foundation_plan(d: *mut Draw) {
                         continue 'cycle8;
                     }
                 }
-                let mut q: [V; 32] = [V::default(); 32];
-                let n: i32 = pier_outline(o, &raw mut q as *mut V);
+                let outline = PierOutline::read(PlanRef::from_raw(o));
                 owner(d, o);
                 path(
                     d,
-                    vertex_prefix(&q, n),
+                    outline.points(),
                     true,
                     ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
                         | ((38u8 as u32) << 16)),
