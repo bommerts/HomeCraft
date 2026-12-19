@@ -13977,58 +13977,33 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         ) as i32)
             != 0
     {
-        let mut list: [Clearance; 8] = [Clearance::default(); 8];
-        let n: i32 = clearances(
-            plan(),
-            app().sel.get(),
-            tool_zoom(),
-            &raw mut list as *mut Clearance,
-        );
-        {
-            let mut j: i32 = 0;
-            while j < n {
-                {
-                    let mut g: Clearance = list[j as usize];
-                    let a: V = add(g.a, g.shift);
-                    let b: V = add(g.b, g.shift);
-                    let size: f64 = fmin(7.0f64 / tool_zoom(), g.value / 3.0f64);
-                    segment(&raw mut d, a, b, PALETTE.get().line, 1);
-                    line_head(
-                        &raw mut d,
-                        a,
-                        b,
-                        c"arrow".as_ptr().cast_mut(),
-                        size,
-                        PALETTE.get().line,
-                        1,
-                    );
-                    line_head(
-                        &raw mut d,
-                        b,
-                        a,
-                        c"arrow".as_ptr().cast_mut(),
-                        size,
-                        PALETTE.get().line,
-                        1,
-                    );
-                    if length(g.shift) > 0.001f64 {
-                        segment(&raw mut d, g.a, a, PALETTE.get().line, 1);
-                        segment(&raw mut d, g.b, b, PALETTE.get().line, 1);
-                    }
-                    styled_caption(
-                        &raw mut d,
-                        mul(add(a, b), 0.5f64),
-                        &raw mut g.label as *mut i8,
-                        13,
-                        PALETTE.get().line,
-                        0.0f64,
-                        true,
-                        false,
-                        true,
-                    );
-                }
-                j += 1;
+        let zoom = tool_zoom();
+        let gaps =
+            dimension_clearances(unsafe { PlanRef::from_raw(plan()) }, app().sel.get(), zoom);
+        let ink = PALETTE.get().line;
+        let mut canvas = unsafe { PlanCanvas::bind(&mut d) };
+        for gap in gaps {
+            let a = add(gap.a, gap.shift);
+            let b = add(gap.b, gap.shift);
+            let size = fmin(7. / zoom, gap.value / 3.);
+            canvas.line(a, b, ink, 1);
+            canvas.head(a, b, c"arrow", size, ink, 1);
+            canvas.head(b, a, c"arrow", size, ink, 1);
+            if length(gap.shift) > 0.001 {
+                canvas.line(gap.a, a, ink, 1);
+                canvas.line(gap.b, b, ink, 1);
             }
+            canvas.caption(
+                mul(add(a, b), 0.5),
+                fixed_cstr(&gap.label),
+                13,
+                ink,
+                0.,
+                true,
+                false,
+                true,
+                6,
+            );
         }
     }
     let selected_dim: bool = selection_count() == 1

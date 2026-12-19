@@ -2673,108 +2673,57 @@ unsafe fn add_grip(g: *mut PlanGrips, code: i32, q: V) {
     } as usize] = code;
 }
 
-unsafe fn rotate_grip(w: *mut Json, mid: V) -> V {
-    let u: V = unit(vec(w));
-    let normal: V = perp(u);
-    let zoom: f64 = fmax(0.01f64, tool_zoom());
-    let reach: f64 = num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64 + 18.0f64 / zoom;
-    let home: V = sub(mid, mul(normal, reach));
-    let mut pick0: V = home;
-    if !option(
-        app().prefs.get(),
-        c"temporaryDimensions".as_ptr().cast_mut(),
-        true,
-    ) {
+fn rotate_grip(plan: PlanRef<'_>, prefs: PlanRef<'_>, wall: PlanRef<'_>, mid: V, scale: f64) -> V {
+    let u = unit(wall.direction());
+    let normal = perp(u);
+    let zoom = fmax(0.01, scale);
+    let reach = wall.num(c"thickness") * 0.5 + 18. / zoom;
+    let home = sub(mid, mul(normal, reach));
+    if !prefs.option(c"temporaryDimensions", true) {
         return home;
     }
-    let mut dims: [Clearance; 8] = [Clearance::default(); 8];
-    let n: i32 = clearances(plan(), w, tool_zoom(), &raw mut dims as *mut Clearance);
-    let tolerance: f64 = (handle_radius() + 5) as f64;
-    let mut best: f64 = f64::INFINITY;
-    {
-        let mut k: i32 = -3i32;
-        'cycle1: while k <= 3 {
-            {
-                let x: f64 = ((18 * k) as f64) / zoom;
-                if fabs(x) >= length(vec(w)) * 0.5f64 {
-                    {
-                        k += 1;
-                        continue 'cycle1;
-                    }
-                }
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while j < 2 + n * 2 {
-                        {
-                            let mut off: f64 = if j != 0 {
-                                (reach + (12.0f64 + tolerance) / zoom)
-                            } else {
-                                (-reach)
-                            };
-                            if j >= 2 {
-                                let mut d: Clearance = dims[((j - 2) / 2) as usize];
-                                let a: V = add(d.a, d.shift);
-                                let b: V = add(d.b, d.shift);
-                                let mut out: f64 = dot(sub(mul(add(a, b), 0.5f64), mid), normal);
-                                if (j % 2) != 0 {
-                                    out = dot(sub(a, mid), normal);
-                                }
-                                off = copysign(
-                                    fabs(out)
-                                        + (tolerance
-                                            + 10.0f64
-                                            + (strlen(&raw mut d.label as *mut i8) as f64)
-                                                * 3.6f64
-                                                * fabs(normal.x))
-                                            / zoom,
-                                    out,
-                                );
-                            }
-                            let q: V = add(add(mid, mul(u, x)), mul(normal, off));
-                            let distance: f64 = dist(home, q);
-                            if distance >= best {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let mut clear: bool = true;
-                            {
-                                let mut i: i32 = 0;
-                                while (i < n && (clear as i32) != 0) {
-                                    {
-                                        let mut d: Clearance = dims[i as usize];
-                                        let a: V = add(d.a, d.shift);
-                                        let b: V = add(d.b, d.shift);
-                                        let diff: V = mul(sub(q, mul(add(a, b), 0.5f64)), zoom);
-                                        if ((fabs(diff.x)
-                                            < (strlen(&raw mut d.label as *mut i8) as f64)
-                                                * 3.6f64
-                                                + 4.0f64
-                                                + tolerance
-                                            && fabs(diff.y) < 8.0f64 + tolerance)
-                                            || dist(q, closest(q, a, b)) * zoom
-                                                < 4.0f64 + tolerance)
-                                        {
-                                            clear = false;
-                                        }
-                                    }
-                                    i += 1;
-                                }
-                            }
-                            if clear {
-                                pick0 = q;
-                                best = distance;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            k += 1;
+    let dims = dimension_clearances(plan, wall.as_ptr().cast_mut(), scale);
+    let tolerance = (grip_radius(prefs) + 5) as f64;
+    let mut best = f64::INFINITY;
+    let mut pick = home;
+    let mut offsets = vec![-reach, reach + (12. + tolerance) / zoom];
+    for gap in &dims {
+        let a = add(gap.a, gap.shift);
+        let b = add(gap.b, gap.shift);
+        let label = fixed_cstr(&gap.label).to_bytes().len() as f64 * 3.6;
+        for pt in [mul(add(a, b), 0.5), a] {
+            let out = dot(sub(pt, mid), normal);
+            offsets.push(
+                (out.abs() + (tolerance + 10. + label * normal.x.abs()) / zoom).copysign(out),
+            );
         }
     }
-    return pick0;
+    for k in -3..=3 {
+        let x = (18 * k) as f64 / zoom;
+        if x.abs() >= length(wall.direction()) * 0.5 {
+            continue;
+        }
+        for &off in &offsets {
+            let q = add(add(mid, mul(u, x)), mul(normal, off));
+            let distance = dist(home, q);
+            if distance >= best {
+                continue;
+            }
+            let blocked = dims.iter().any(|gap| {
+                let a = add(gap.a, gap.shift);
+                let b = add(gap.b, gap.shift);
+                let diff = mul(sub(q, mul(add(a, b), 0.5)), zoom);
+                let width = fixed_cstr(&gap.label).to_bytes().len() as f64 * 3.6;
+                (diff.x.abs() < width + 4. + tolerance && diff.y.abs() < 8. + tolerance)
+                    || dist(q, closest(q, a, b)) * zoom < 4. + tolerance
+            });
+            if !blocked {
+                pick = q;
+                best = distance
+            }
+        }
+    }
+    pick
 }
 
 unsafe fn stair_grips(g: *mut PlanGrips, o: *mut Json) {
@@ -3435,7 +3384,17 @@ pub unsafe extern "C" fn plan_grips() -> PlanGrips {
         if !get(o, c"thickness".as_ptr().cast_mut()).is_null()
             && find_id(get(plan(), c"walls".as_ptr().cast_mut()), id(o)) == o
         {
-            add_grip(&raw mut g, GRIP_ROTATE, rotate_grip(o, g.center));
+            add_grip(
+                &raw mut g,
+                GRIP_ROTATE,
+                rotate_grip(
+                    PlanRef::from_raw(plan()),
+                    PlanRef::from_raw(app().prefs.get()),
+                    PlanRef::from_raw(o),
+                    g.center,
+                    tool_zoom(),
+                ),
+            );
         }
         add_grip(&raw mut g, GRIP_MOVE, g.center);
     }
