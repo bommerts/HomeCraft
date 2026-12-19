@@ -9606,6 +9606,13 @@ static void test_spec_preview(void) {
             color_pixels++;
     }
     CHECK(!color_pixels);
+    SpecPreview section = {.plan = pv.plan, .technique = 4, .scale = 1, .room = {.valid = true}};
+    memset(section.room.type, 'x', sizeof(section.room.type));
+    section.room.finish = section.room.slab = section.room.ceiling = 1e100;
+    section.room.floor = -1e100;
+    HGDIOBJ font = GetCurrentObject(dc, OBJ_FONT);
+    CHECK(preview_paint(&section, dc, (RECT){4, 4, 316, 236}));
+    CHECK(GetCurrentObject(dc, OBJ_FONT) == font && GetMapMode(dc) == MM_TEXT);
     SelectObject(dc, old);
     DeleteObject(bitmap);
     DeleteDC(dc);

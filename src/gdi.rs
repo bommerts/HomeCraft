@@ -1098,7 +1098,52 @@ impl SurfaceDrawing<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum LabelAlignment {
+    Left,
+    Center,
+    Right,
+}
+
 impl SavedDc {
+    /// Map a logical page onto the supplied viewport, restoring all four
+    /// settings with the saved DC even if one of the mapping calls fails.
+    pub(crate) fn map_viewport(
+        &mut self,
+        logical: [i32; 2],
+        size: [i32; 2],
+        origin: tagPOINT,
+    ) -> bool {
+        if logical.contains(&0) || size.contains(&0) {
+            return false;
+        }
+        let dc = self.dc();
+        // SAFETY: this guard owns the mapping level. All arguments are
+        // coordinates or null pointers for unneeded previous values.
+        unsafe {
+            SetMapMode(dc, 8) != 0
+                && SetWindowExtEx(dc, logical[0], logical[1], null_mut()) != 0
+                && SetViewportExtEx(dc, size[0], size[1], null_mut()) != 0
+                && SetViewportOrgEx(dc, origin.x, origin.y, null_mut()) != 0
+        }
+    }
+
+    pub(crate) fn offset_viewport(&mut self, x: i32, y: i32) -> bool {
+        // SAFETY: only scalar offsets are consumed on the saved DC.
+        unsafe { OffsetViewportOrgEx(self.dc(), x, y, null_mut()) != 0 }
+    }
+
+    pub(crate) fn label(
+        &mut self,
+        rect: tagRECT,
+        ink: u32,
+        text: &[u16],
+        align: LabelAlignment,
+        ellipsis: bool,
+    ) {
+        draw_aligned(self, rect, ink, wide_content(text), align, ellipsis);
+    }
+
     /// Intersect a drawing's saved clip with a polygon and blend one
     /// compatible color pixel across it. The caller restores the clip by
     /// dropping the saved level before drawing any outline.
@@ -1380,16 +1425,32 @@ impl TextRun<'_> {
     }
 }
 
-fn draw_centered(state: &SavedDc, mut bounds: tagRECT, ink: u32, text: &[u16], ellipsis: bool) {
+fn draw_centered(state: &SavedDc, bounds: tagRECT, ink: u32, text: &[u16], ellipsis: bool) {
+    draw_aligned(state, bounds, ink, text, LabelAlignment::Center, ellipsis);
+}
+
+fn draw_aligned(
+    state: &SavedDc,
+    mut bounds: tagRECT,
+    ink: u32,
+    text: &[u16],
+    align: LabelAlignment,
+    ellipsis: bool,
+) {
     let Ok(count) = i32::try_from(text.len()) else {
         return;
     };
     if count == 0 {
         return;
     }
-    let flags = 32 | 1 | 4 | 2048 | if ellipsis { 32768 } else { 0 };
+    let side = match align {
+        LabelAlignment::Left => 0,
+        LabelAlignment::Center => 1,
+        LabelAlignment::Right => 2,
+    };
+    let flags = 32 | side | 4 | 2048 | if ellipsis { 32768 } else { 0 };
     let dc = state.handle.as_ptr();
-    // SAFETY: a single centered line, with no accelerator parsing or
+    // SAFETY: a single literal line, with no accelerator parsing or
     // DT_MODIFYSTRING. DrawTextW reads exactly count units synchronously.
     unsafe {
         SetTextColor(dc, ink);

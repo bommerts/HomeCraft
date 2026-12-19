@@ -623,7 +623,7 @@ unsafe fn paint_plan(view: &SpecPreview, dc: *mut c_void, r: tagRECT) -> bool {
     let Some(mut saved) = (unsafe { SavedDc::save(dc) }) else {
         return false;
     };
-    if !saved.clip(r) || unsafe { OffsetViewportOrgEx(dc, r.left, r.top, null_mut()) } == 0 {
+    if !saved.clip(r) || !saved.offset_viewport(r.left, r.top) {
         return false;
     }
     let editor = app();
@@ -657,363 +657,280 @@ unsafe fn paint_plan(view: &SpecPreview, dc: *mut c_void, r: tagRECT) -> bool {
     saved.restore()
 }
 
-unsafe fn band(dc: *mut c_void, x0: i32, y0: i32, x1: i32, y1: i32, color0: u32) {
-    SetDCBrushColor(dc, color0);
-    if y1 > y0 {
-        Rectangle(dc, x0, y0, x1, y1);
+struct RoomDiagram<'a> {
+    dc: &'a mut SavedDc,
+    ink: u32,
+    mark: u32,
+    background: u32,
+    lengths: LengthFormat,
+}
+
+fn section_point(x: i32, y: i32) -> tagPOINT {
+    tagPOINT { x, y }
+}
+fn section_rect(left: i32, top: i32, right: i32, bottom: i32) -> tagRECT {
+    tagRECT {
+        left,
+        top,
+        right,
+        bottom,
     }
 }
 
-unsafe fn section_dim(
-    dc: *mut c_void,
-    x: i32,
-    y0: i32,
-    y1: i32,
-    rough: bool,
-    value: f64,
-    p: *mut Json,
-) {
-    if y1 - y0 < 12 {
-        return;
-    }
-    MoveToEx(dc, x, y0, null_mut::<tagPOINT>());
-    LineTo(dc, x, y1);
-    let mut a: [tagPOINT; 3] = [
-        tagPOINT {
-            x: x - 3,
-            y: y0 + 6,
-        },
-        tagPOINT { x: x, y: y0 },
-        tagPOINT {
-            x: x + 3,
-            y: y0 + 6,
-        },
-    ];
-    let mut b: [tagPOINT; 3] = [
-        tagPOINT {
-            x: x - 3,
-            y: y1 - 6,
-        },
-        tagPOINT { x: x, y: y1 },
-        tagPOINT {
-            x: x + 3,
-            y: y1 - 6,
-        },
-    ];
-    Polyline(dc, &raw mut a as *mut tagPOINT, 3);
-    Polyline(dc, &raw mut b as *mut tagPOINT, 3);
-    let mut buf: [i8; 64] = [0; 64];
-    let mut caption: [u16; 64] = [0; 64];
-    plan_length(&raw mut buf as *mut i8, value, p);
-    write_wide(&mut caption, fixed_cstr(&buf));
-    let mid: i32 = (y0 + y1) / 2;
-    let mut title: tagRECT = tagRECT {
-        left: if (rough as i32) != 0 {
-            (x + 7)
-        } else {
-            (x - 130)
-        },
-        top: mid - 18,
-        right: if (rough as i32) != 0 {
-            (x + 105)
-        } else {
-            (x - 7)
-        },
-        bottom: mid,
-    };
-    let flags: u32 = ((4 | 32) | (if (rough as i32) != 0 { 0 } else { 2 })) as u32;
-    DrawTextW(
-        dc,
-        if (rough as i32) != 0 {
-            wide_ptr!("R")
-        } else {
-            wide_ptr!("F")
-        },
-        1,
-        &raw mut title,
-        flags,
-    );
-    OffsetRect(&raw mut title, 0, 18);
-    DrawTextW(
-        dc,
-        &raw mut caption as *mut u16,
-        -1i32,
-        &raw mut title,
-        flags | 32768u32,
-    );
+/// Leave room for thickness, offsets and arrowheads even for a malformed
+/// section supplied by a native caller. The diagram is 356 by 248 units.
+fn section_coordinate(n: f64) -> i32 {
+    (round(n) as i32).clamp(-1_000_000, 1_000_000)
 }
 
-unsafe fn paint_room_section(p: *mut SpecPreview, dc: *mut c_void, mut r: tagRECT) -> bool {
-    let mut d: RoomSection = (*p).room;
-    if !d.valid {
-        return false;
-    }
-    let saved: i32 = SaveDC(dc);
-    if saved == 0 {
-        return false;
-    }
-    let mut bg: u32 = ui_colors().field;
-    let mut ink: u32 = ui_colors().text;
-    let mut mark: u32 = ui_colors().accent;
-    if bg == ink {
-        bg = GetSysColor(5);
-        ink = GetSysColor(8);
-        mark = GetSysColor(13);
-    }
-    if (*p).monochrome {
-        bg = grayscale(bg);
-        ink = grayscale(ink);
-        mark = ink;
-    }
-    IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
-    SelectObject(dc, GetStockObject(18));
-    SetDCBrushColor(dc, bg);
-    FillRect(dc, &raw mut r, GetStockObject(18));
-    let k: f64 = fmin(
-        ((r.right - r.left) as f64) / 356.0f64,
-        ((r.bottom - r.top) as f64) / 248.0f64,
-    ) * (*p).scale;
-    SetMapMode(dc, 8);
-    SetWindowExtEx(dc, 356, 248, null_mut::<tagSIZE>());
-    SetViewportExtEx(
-        dc,
-        fmax(1.0f64, round(356.0f64 * k)) as i32,
-        fmax(1.0f64, round(248.0f64 * k)) as i32,
-        null_mut::<tagSIZE>(),
-    );
-    SetViewportOrgEx(
-        dc,
-        round((((r.right + r.left) as f64) * 0.5f64 - 178.0f64 * k) + (*p).pan.x) as i32,
-        round((((r.bottom + r.top) as f64) * 0.5f64 - 124.0f64 * k) + (*p).pan.y) as i32,
-        null_mut::<tagPOINT>(),
-    );
-    SelectObject(dc, GetStockObject(19));
-    SetDCPenColor(dc, ink);
-    SetBkMode(dc, 1);
-    SetTextColor(dc, ink);
-    let mut lf: tagLOGFONTW = tagLOGFONTW::default();
-    GetObjectW(
-        if !app().font.get().is_null() {
-            app().font.get()
-        } else {
-            GetStockObject(17)
-        },
-        (size_of::<tagLOGFONTW>() as i32),
-        &raw mut lf as *mut c_void,
-    );
-    lf.lfHeight = -15i32;
-    lf.lfWidth = 0;
-    let font: *mut c_void = CreateFontIndirectW(&raw mut lf);
-    if !font.is_null() {
-        SelectObject(dc, font);
-    }
-    let structure: u32 = blend_color(bg, ink, 0.14f64);
-    let finish: u32 = blend_color(bg, mark, 0.64f64);
-    let vault: bool = strcmp(&raw mut d.type_ as *mut i8, c"vaulted".as_ptr().cast_mut()) == 0;
-    let cathedral: bool = strcmp(
-        &raw mut d.type_ as *mut i8,
-        c"cathedral".as_ptr().cast_mut(),
-    ) == 0;
-    let top: f64 = fmax(
-        d.peak + d.depth + 4.0f64,
-        if (d.above as i32) != 0 {
-            (d.upper + 12.0f64)
-        } else {
-            d.ceiling
-        },
-    );
-    let bottom: f64 =
-        d.floor - d.floor_finish - d.slab - ((if (d.below as i32) != 0 { 12 } else { 5 }) as f64);
-    let factor: f64 = 214.0f64 / fmax(1.0f64, top - bottom);
-    let floor0: i32 = round(231.0f64 - (d.floor - bottom) * factor) as i32;
-    let subfloor: i32 = floor0 + (fmax(3.0f64, round(d.floor_finish * factor)) as i32);
-    let plate: i32 = round(231.0f64 - (d.ceiling - bottom) * factor) as i32;
-    let peak: i32 = round(231.0f64 - (d.peak - bottom) * factor) as i32;
-    let ceiling: i32 = plate + (fmax(3.0f64, round(d.finish * factor)) as i32);
-    let under: i32 = subfloor + (fmax(3.0f64, round(d.slab * factor)) as i32);
-    band(
-        dc,
-        22,
-        subfloor,
-        234,
-        under,
-        if (d.below as i32) != 0 {
-            structure
-        } else {
-            blend_color(bg, ink, 0.34f64)
-        },
-    );
-    band(dc, 34, floor0, 222, subfloor + 1, finish);
-    if d.below {
-        MoveToEx(dc, 22, under + 6, null_mut::<tagPOINT>());
-        LineTo(dc, 234, under + 6);
-    }
-    band(
-        dc,
-        22,
-        if (vault as i32) != 0 { peak } else { plate },
-        34,
-        subfloor + 1,
-        structure,
-    );
-    band(dc, 222, plate, 234, subfloor + 1, structure);
-    if strcmp(&raw mut d.type_ as *mut i8, c"none".as_ptr().cast_mut()) == 0 {
-        let mut message: tagRECT = tagRECT {
-            left: 34,
-            top: plate,
-            right: 222,
-            bottom: floor0,
-        };
-        DrawTextW(
-            dc,
-            wide_ptr!("No ceiling"),
-            -1i32,
-            &raw mut message,
-            ((4 | 1) | 32) as u32,
-        );
-    } else if (vault as i32) != 0 || (cathedral as i32) != 0 {
-        let mut slope: [tagPOINT; 6] = [
-            tagPOINT {
-                x: 34,
-                y: if (vault as i32) != 0 { peak } else { plate },
-            },
-            tagPOINT {
-                x: 128,
-                y: if (cathedral as i32) != 0 {
-                    peak
-                } else {
-                    ((peak + plate) / 2)
-                },
-            },
-            tagPOINT { x: 222, y: plate },
-            tagPOINT { x: 222, y: ceiling },
-            tagPOINT {
-                x: 128,
-                y: ((if (cathedral as i32) != 0 {
-                    peak
-                } else {
-                    ((peak + plate) / 2)
-                }) + ceiling)
-                    - plate,
-            },
-            tagPOINT {
-                x: 34,
-                y: ((if (vault as i32) != 0 { peak } else { plate }) + ceiling) - plate,
-            },
-        ];
-        SetDCBrushColor(dc, finish);
-        Polygon(
-            dc,
-            &raw mut slope as *mut tagPOINT,
-            ((size_of::<[tagPOINT; 6]>() / size_of::<tagPOINT>()) as i32),
-        );
-    } else {
-        if !d.above {
-            band(
-                dc,
-                22,
-                peak - (fmax(3.0f64, round(d.depth * factor)) as i32),
-                234,
-                peak,
-                structure,
-            );
+impl RoomDiagram<'_> {
+    fn band(&mut self, left: i32, top: i32, right: i32, bottom: i32, color: u32) {
+        if bottom > top {
+            self.dc
+                .rectangle(section_rect(left, top, right, bottom), self.ink, color);
         }
-        let drop: i32 = clamp(
-            round(d.drop * factor),
-            4.0f64,
-            fmax(4.0f64, (floor0 - ceiling - 6) as f64),
-        ) as i32;
-        if strcmp(&raw mut d.type_ as *mut i8, c"tray".as_ptr().cast_mut()) == 0 {
-            let mid: i32 = (peak + ceiling) - plate;
-            let mut tray: [tagPOINT; 6] = [
-                tagPOINT {
-                    x: 34,
-                    y: mid + drop,
-                },
-                tagPOINT {
-                    x: 75,
-                    y: mid + drop,
-                },
-                tagPOINT { x: 75, y: mid },
-                tagPOINT { x: 181, y: mid },
-                tagPOINT {
-                    x: 181,
-                    y: mid + drop,
-                },
-                tagPOINT {
-                    x: 222,
-                    y: mid + drop,
-                },
-            ];
-            band(dc, 75, peak, 182, mid + 1, finish);
-            Polyline(
-                dc,
-                &raw mut tray as *mut tagPOINT,
-                ((size_of::<[tagPOINT; 6]>() / size_of::<tagPOINT>()) as i32),
+    }
+
+    fn dimension(&mut self, top: i32, bottom: i32, rough: bool, value: f64) {
+        if bottom - top < 12 {
+            return;
+        }
+        let (x, left, right, label, align) = if rough {
+            (
+                247,
+                254,
+                352,
+                wide_str!("R").as_slice(),
+                LabelAlignment::Left,
+            )
+        } else {
+            (
+                198,
+                68,
+                191,
+                wide_str!("F").as_slice(),
+                LabelAlignment::Right,
+            )
+        };
+        let pt = section_point;
+        self.dc.line(pt(x, top), pt(x, bottom), self.mark);
+        for (y, dy) in [(top, 6), (bottom, -6)] {
+            self.dc
+                .polyline(&[pt(x - 3, y + dy), pt(x, y), pt(x + 3, y + dy)], self.mark);
+        }
+        let mid = (top + bottom) / 2;
+        self.dc.label(
+            section_rect(left, mid - 18, right, mid),
+            self.ink,
+            label,
+            align,
+            false,
+        );
+        let caption: Vec<_> = self.lengths.text(value).encode_utf16().collect();
+        self.dc.label(
+            section_rect(left, mid, right, mid + 18),
+            self.ink,
+            &caption,
+            align,
+            true,
+        );
+    }
+
+    fn draw(&mut self, d: RoomSection) {
+        let structure = blend_color(self.background, self.ink, 0.14);
+        let finish = blend_color(self.background, self.mark, 0.64);
+        let shape = fixed_cstr(&d.type_);
+        let vault = shape == c"vaulted";
+        let top = fmax(
+            d.peak + d.depth + 4.,
+            if d.above { d.upper + 12. } else { d.ceiling },
+        );
+        let bottom = d.floor - d.floor_finish - d.slab - if d.below { 12. } else { 5. };
+        let factor = 214. / fmax(1., top - bottom);
+        let y = |height| section_coordinate(231. - (height - bottom) * factor);
+        let thickness = |depth| section_coordinate(depth * factor).max(3);
+        let floor = y(d.floor);
+        let subfloor = floor + thickness(d.floor_finish);
+        let plate = y(d.ceiling);
+        let peak = y(d.peak);
+        let ceiling = plate + thickness(d.finish);
+        let under = subfloor + thickness(d.slab);
+        let pt = section_point;
+        self.band(
+            22,
+            subfloor,
+            234,
+            under,
+            if d.below {
+                structure
+            } else {
+                blend_color(self.background, self.ink, 0.34)
+            },
+        );
+        self.band(34, floor, 222, subfloor + 1, finish);
+        if d.below {
+            self.dc
+                .line(pt(22, under + 6), pt(234, under + 6), self.ink);
+        }
+        self.band(
+            22,
+            if vault { peak } else { plate },
+            34,
+            subfloor + 1,
+            structure,
+        );
+        self.band(222, plate, 234, subfloor + 1, structure);
+        if shape == c"none" {
+            self.dc.label(
+                section_rect(34, plate, 222, floor),
+                self.ink,
+                wide_str!("No ceiling"),
+                LabelAlignment::Center,
+                false,
+            );
+        } else if vault || shape == c"cathedral" {
+            let left = if vault { peak } else { plate };
+            let mid = if vault { (peak + plate) / 2 } else { peak };
+            let offset = ceiling - plate;
+            self.dc.polygon(
+                &[
+                    pt(34, left),
+                    pt(128, mid),
+                    pt(222, plate),
+                    pt(222, ceiling),
+                    pt(128, mid + offset),
+                    pt(34, left + offset),
+                ],
+                self.ink,
+                finish,
             );
         } else {
-            band(dc, 34, plate, 222, ceiling + 1, finish);
-            if strcmp(&raw mut d.type_ as *mut i8, c"coffered".as_ptr().cast_mut()) == 0 {
-                {
-                    let mut x: i32 = 81;
-                    while x < 222 {
-                        band(dc, x - 4, ceiling, x + 4, ceiling + drop, finish);
-                        x += 47;
+            if !d.above {
+                self.band(22, peak - thickness(d.depth), 234, peak, structure);
+            }
+            let drop = section_coordinate(d.drop * factor).clamp(4, (floor - ceiling - 6).max(4));
+            if shape == c"tray" {
+                let mid = peak + ceiling - plate;
+                self.band(75, peak, 182, mid + 1, finish);
+                self.dc.polyline(
+                    &[
+                        pt(34, mid + drop),
+                        pt(75, mid + drop),
+                        pt(75, mid),
+                        pt(181, mid),
+                        pt(181, mid + drop),
+                        pt(222, mid + drop),
+                    ],
+                    self.ink,
+                );
+            } else {
+                self.band(34, plate, 222, ceiling + 1, finish);
+                if shape == c"coffered" {
+                    for x in (81..222).step_by(47) {
+                        self.band(x - 4, ceiling, x + 4, ceiling + drop, finish);
                     }
                 }
             }
         }
+        if d.above {
+            let upper = y(d.upper);
+            self.band(
+                38,
+                upper,
+                234,
+                upper + thickness(d.platform).max(4),
+                structure,
+            );
+            self.dc.label(
+                section_rect(38, upper - 20, 234, upper),
+                self.ink,
+                wide_str!("Floor above"),
+                LabelAlignment::Center,
+                false,
+            );
+        }
+        if shape != c"none" {
+            self.dimension(plate, subfloor, true, d.ceiling - d.floor + d.floor_finish);
+            self.dimension(ceiling, floor, false, d.ceiling - d.floor - d.finish);
+        }
     }
-    if d.above {
-        let y: i32 = round(231.0f64 - (d.upper - bottom) * factor) as i32;
-        band(
-            dc,
-            38,
-            y,
-            234,
-            y + (fmax(4.0f64, round(d.platform * factor)) as i32),
-            structure,
-        );
-        let mut label: tagRECT = tagRECT {
-            left: 38,
-            top: y - 20,
-            right: 234,
-            bottom: y,
-        };
-        DrawTextW(
-            dc,
-            wide_ptr!("Floor above"),
-            -1i32,
-            &raw mut label,
-            ((1 | 32) | 4) as u32,
+}
+
+/// # Safety
+/// The editor font, drawing and DC are readable on this UI thread.
+/// The DC is borrowed through restoration of its complete drawing state.
+unsafe fn paint_room_section(view: &SpecPreview, dc: *mut c_void, r: tagRECT) -> bool {
+    if !view.room.valid {
+        return false;
+    }
+    let lengths = LengthFormat::of(unsafe { PlanRef::from_raw(view.plan) });
+    let colors = ui_colors();
+    let (mut background, mut ink, mut mark) = (colors.field, colors.text, colors.accent);
+    if background == ink {
+        // SAFETY: these are process-owned system colors.
+        (background, ink, mark) = unsafe { (GetSysColor(5), GetSysColor(8), GetSysColor(13)) };
+    }
+    if view.monochrome {
+        background = grayscale(background);
+        ink = grayscale(ink);
+        mark = ink;
+    }
+    let mut style = tagLOGFONTW::default();
+    let base = app().font.get();
+    // SAFETY: the editor or Windows owns the font. GDI copies only the
+    // fields that fit in this local LOGFONT.
+    unsafe {
+        GetObjectW(
+            if base.is_null() {
+                GetStockObject(17)
+            } else {
+                base
+            },
+            size_of::<tagLOGFONTW>() as i32,
+            (&raw mut style).cast(),
         );
     }
-    if !(strcmp(&raw mut d.type_ as *mut i8, c"none".as_ptr().cast_mut()) == 0) {
-        SetDCPenColor(dc, mark);
-        section_dim(
-            dc,
-            247,
-            plate,
-            subfloor,
-            true,
-            (d.ceiling - d.floor) + d.floor_finish,
-            (*p).plan,
-        );
-        section_dim(
-            dc,
-            198,
-            ceiling,
-            floor0,
-            false,
-            d.ceiling - d.floor - d.finish,
-            (*p).plan,
-        );
+    style.lfHeight = -15;
+    style.lfWidth = 0;
+    let font = DrawingObject::from_logfont(style);
+    let Some(mut saved) = (unsafe { SavedDc::save(dc) }) else {
+        return false;
+    };
+    if !saved.clip(r) {
+        return false;
     }
-    RestoreDC(dc, saved);
-    if !font.is_null() {
-        DeleteObject(font);
+    saved.fill(r, background);
+    let k = fmin(
+        (f64::from(r.right) - f64::from(r.left)) / 356.,
+        (f64::from(r.bottom) - f64::from(r.top)) / 248.,
+    ) * view.scale;
+    let size = [
+        (round(356. * k) as i32).max(1),
+        (round(248. * k) as i32).max(1),
+    ];
+    let origin = section_point(
+        round((f64::from(r.left) + f64::from(r.right)) * 0.5 - 178. * k + view.pan.x) as i32,
+        round((f64::from(r.top) + f64::from(r.bottom)) * 0.5 - 124. * k + view.pan.y) as i32,
+    );
+    if !saved.map_viewport([356, 248], size, origin) {
+        return false;
     }
-    return true;
+    saved.transparent();
+    if let Some(font) = &font {
+        // SAFETY: the saved level is restored before the font is dropped.
+        unsafe {
+            SelectObject(dc, font.raw());
+        }
+    }
+    RoomDiagram {
+        dc: &mut saved,
+        ink,
+        mark,
+        background,
+        lengths,
+    }
+    .draw(view.room);
+    saved.restore()
 }
 
 fn configure_camera(view: &SpecPreview, width: i32, height: i32) -> json::Owned {
@@ -1052,7 +969,7 @@ fn configure_camera(view: &SpecPreview, width: i32, height: i32) -> json::Owned 
 /// # Safety
 /// The DC and model are lent for the entire paint. The detached model is
 /// exclusive to this invocation. A room diagram only reads its plan.
-unsafe fn paint_preview(mut view: SpecPreview, dc: *mut c_void, r: tagRECT) -> bool {
+unsafe fn paint_preview(view: SpecPreview, dc: *mut c_void, r: tagRECT) -> bool {
     let (Some(w), Some(h)) = (r.right.checked_sub(r.left), r.bottom.checked_sub(r.top)) else {
         return false;
     };
@@ -1060,7 +977,7 @@ unsafe fn paint_preview(mut view: SpecPreview, dc: *mut c_void, r: tagRECT) -> b
         return false;
     }
     if view.technique == 4 {
-        return unsafe { paint_room_section(&mut view, dc, r) };
+        return unsafe { paint_room_section(&view, dc, r) };
     }
     if !view.flat.valid || view.plan == plan() {
         return false;
