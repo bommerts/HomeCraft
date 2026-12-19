@@ -1,20 +1,31 @@
 use crate::*;
+pub(crate) fn building_kind(kind: &std::ffi::CStr) -> bool {
+    !matches!(kind.to_bytes(), b"exterior" | b"porch")
+}
+
+/// # Safety
+/// Read only from a live scene plan, room and room tag, or null.
 #[no_mangle]
 pub unsafe extern "C" fn building_room(p: *mut Json, r: *mut Room) -> bool {
     if r.is_null() {
         return false;
     }
-    let kind: *mut i8 = room_kind(scene_library(), p, (*r).tag);
-    return !(strcmp(kind, c"exterior".as_ptr().cast_mut()) == 0)
-        && !(strcmp(kind, c"porch".as_ptr().cast_mut()) == 0);
+    let library = PlanRef::from_raw(scene_library().data);
+    let profiles = RoomProfiles::new(library, library, PlanRef::from_raw(p));
+    building_kind(profiles.kind(PlanRef::from_raw((*r).tag)))
 }
 
 unsafe fn outside(p: *mut Json, f: *mut Faces, e: Stretch) -> i32 {
-    let left: bool =
-        e.left >= 0 && (building_room(p, (*f).room.offset(e.left as isize)) as i32) != 0;
-    let right: bool =
-        e.right >= 0 && (building_room(p, (*f).room.offset(e.right as isize)) as i32) != 0;
-    return (left as i32) - (right as i32);
+    let faces = FaceView::from_raw(f);
+    let library = PlanRef::from_raw(scene_library().data);
+    let profiles = RoomProfiles::new(library, library, PlanRef::from_raw(p));
+    let [left, right] = [e.left, e.right].map(|index| {
+        faces.room(index).is_some_and(|room| {
+            // SAFETY: room tags belong to the live face graph supplied here.
+            building_kind(profiles.kind(unsafe { PlanRef::from_raw(room.tag) }))
+        })
+    });
+    i32::from(left) - i32::from(right)
 }
 
 unsafe fn copy_face(

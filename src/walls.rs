@@ -297,40 +297,36 @@ pub unsafe extern "C" fn curve_chain(p: *mut Json, w: *mut Json, chain: *mut Cur
     return true;
 }
 
-unsafe fn layered_wall(w: *mut Json) -> bool {
-    return (*text(w, c"kind".as_ptr().cast_mut())) == 0
-        || (is(w, c"kind".as_ptr().cast_mut(), c"wall".as_ptr().cast_mut()) as i32) != 0
-        || (is(
-            w,
-            c"kind".as_ptr().cast_mut(),
-            c"interior".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(
-            w,
-            c"kind".as_ptr().cast_mut(),
-            c"exterior".as_ptr().cast_mut(),
-        ) as i32)
-            != 0;
+fn layered_wall(wall: PlanRef<'_>) -> bool {
+    matches!(
+        wall.text(c"kind").to_bytes(),
+        b"" | b"wall" | b"interior" | b"exterior"
+    )
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn has_wall_layers(p: *mut Json, wall: *mut Json) -> bool {
-    if get(wall, c"a".as_ptr().cast_mut()).is_null()
-        || get(wall, c"b".as_ptr().cast_mut()).is_null()
-        || get(wall, c"thickness".as_ptr().cast_mut()).is_null()
-        || !get(wall, c"n".as_ptr().cast_mut()).is_null()
+pub(crate) fn wall_has_layers(plan: PlanRef<'_>, wall: PlanRef<'_>) -> bool {
+    if [c"a", c"b", c"thickness"]
+        .iter()
+        .any(|key| wall.field(key).is_null())
+        || !wall.field(c"n").is_null()
     {
         return false;
     }
-    return ((if (*text(wall, c"typeId".as_ptr().cast_mut()) as i32) != 0 {
-        ((find_id(
-            get(p, c"wallTypes".as_ptr().cast_mut()),
-            text(wall, c"typeId".as_ptr().cast_mut()),
-        ) != (null_mut::<c_void>() as *mut Json)) as i32)
+    let kind = wall.text(c"typeId");
+    if kind.is_empty() {
+        layered_wall(wall)
     } else {
-        (layered_wall(wall) as i32)
-    }) != 0);
+        !plan.field(c"wallTypes").find_id(kind).is_null()
+    }
+}
+
+/// # Safety
+/// Supply null or readable plan and wall nodes for this call.
+#[no_mangle]
+pub unsafe extern "C" fn has_wall_layers(p: *mut Json, wall: *mut Json) -> bool {
+    wall_has_layers(unsafe { PlanRef::from_raw(p) }, unsafe {
+        PlanRef::from_raw(wall)
+    })
 }
 
 unsafe fn clean_types(types: *mut Json) {
@@ -586,7 +582,7 @@ unsafe fn normalize_wall(
 ) {
     let types: *mut Json = get(p, c"wallTypes".as_ptr().cast_mut());
     let mut type_: *mut Json = find_id(types, text(w, c"typeId".as_ptr().cast_mut()));
-    let layered: bool = layered_wall(w);
+    let layered: bool = layered_wall(PlanRef::from_raw(w));
     if !layered {
         unset(w, c"pony".as_ptr().cast_mut());
         if !get(w, c"typeAuto".as_ptr().cast_mut()).is_null()
@@ -763,7 +759,7 @@ pub unsafe extern "C" fn normalize_wall_types(p: *mut Json, loading: bool, legac
             while i < count(walls) {
                 {
                     let w: *mut Json = at(walls, i);
-                    if layered_wall(w) {
+                    if layered_wall(PlanRef::from_raw(w)) {
                         unset(w, c"typeId".as_ptr().cast_mut());
                         unset(w, c"typeAuto".as_ptr().cast_mut());
                     }

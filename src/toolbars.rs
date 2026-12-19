@@ -824,8 +824,8 @@ impl ToolMenu {
 
     /// # Safety
     /// Supply a live parent on this thread, and a terminated label.
-    unsafe fn attach(self, parent: *mut c_void, label: *mut u16) {
-        if unsafe { AppendMenuW(parent, 16, self.raw() as u64, label) } != 0 {
+    unsafe fn attach(self, parent: *mut c_void, flags: u32, label: *mut u16) {
+        if unsafe { AppendMenuW(parent, flags | 16, self.raw() as u64, label) } != 0 {
             std::mem::forget(self);
         }
     }
@@ -896,7 +896,7 @@ pub unsafe extern "C" fn tools_menu(m: *mut c_void) {
                 n == pixels,
             );
         }
-        size.attach(m, wide_ptr!("Button Size"));
+        size.attach(m, 0, wide_ptr!("Button Size"));
     }
     AppendMenuW(m, 2048, 0, null_mut());
     for (i, (mut label, checked)) in sections.into_iter().enumerate() {
@@ -1287,212 +1287,223 @@ unsafe fn setup_bar(h: *mut c_void, px: i32, icons: *mut c_void) {
     SendMessageW(h, (1024 + 60) as u32, 0u64, 0i64);
 }
 
+// A rebuild can change the commands that occupy an edit button number.
+// Store independent names and submenu data, never catalog row addresses.
+struct EditButton {
+    id: CString,
+    label: CString,
+    shortcut: CString,
+    hint: CString,
+    children: Option<Vec<(i32, CString)>>,
+    icon: i32,
+    cmd: i32,
+    band: i32,
+    enabled: bool,
+    checked: bool,
+}
+
+fn edit_label(label: &CStr, shortcut: &CStr, menu: bool) -> CString {
+    let gap = if shortcut.is_empty() {
+        c""
+    } else if menu {
+        c"\t"
+    } else {
+        c"    "
+    };
+    bounded_label(&[label, gap, shortcut], 767)
+}
+
+impl EditButton {
+    fn from_action(keys: ShortcutMap<'_>, a: SelectionAction<'_>) -> Self {
+        let definition = a.definition;
+        let actions = keys.library.field(c"actions");
+        let item = actions.find_id(definition.id());
+        let icon = if definition.field(c"icon").is_null() {
+            definition.id()
+        } else {
+            definition.text(c"icon")
+        };
+        let children = definition.field(c"children");
+        let children = (!children.is_null()).then(|| {
+            children
+                .children()
+                .enumerate()
+                .map(|(i, kid)| {
+                    let cmd = if a.cmd == ALIGN_ITEMS {
+                        EDIT_ALIGN + i as i32
+                    } else {
+                        command_for(keys.library, kid.id().to_bytes())
+                    };
+                    let key = keys.caption(actions.find_id(kid.id()));
+                    (cmd, edit_label(kid.text(c"label"), key, true))
+                })
+                .collect()
+        });
+        Self {
+            id: definition.id().to_owned(),
+            label: definition.text(c"label").to_owned(),
+            shortcut: keys.caption(item).to_owned(),
+            hint: item.text(c"hint").to_owned(),
+            children,
+            icon: keys.library.field(c"icons").number(icon, -2.) as i32,
+            cmd: a.cmd,
+            band: a.band,
+            enabled: a.enabled,
+            checked: a.checked,
+        }
+    }
+
+    fn title(&self, menu: bool) -> [u16; 512] {
+        let mut text = [0; 512];
+        write_wide(&mut text, &edit_label(&self.label, &self.shortcut, menu));
+        text
+    }
+
+    fn status_text(&self) -> Vec<u16> {
+        let title = self.title(false);
+        let mut hint = [0; 768];
+        write_wide(&mut hint, &self.hint);
+        [wide_content(&title), &[32; 4], wide_content(&hint), &[0]].concat()
+    }
+
+    fn menu(&self) -> Option<ToolMenu> {
+        let children = self.children.as_ref()?;
+        let menu = ToolMenu::new()?;
+        for (cmd, label) in children {
+            let mut title = [0; 512];
+            write_wide(&mut title, label);
+            // SAFETY: the local menu owns a copy of this terminated label.
+            unsafe {
+                AppendMenuW(menu.raw(), 0, *cmd as u64, title.as_mut_ptr());
+            }
+        }
+        Some(menu)
+    }
+}
+
+unsafe fn current_edit_buttons() -> Rc<[EditButton]> {
+    let library = PlanRef::from_raw(scene_library().data);
+    let entries = selection_actions(library, EDIT_CAP as usize);
+    let keys = ShortcutMap::new(
+        library,
+        PlanRef::from_raw(app().prefs.get()),
+        shortcut_context(),
+    );
+    entries
+        .into_iter()
+        .map(|a| EditButton::from_action(keys, a))
+        .collect()
+}
+
+#[derive(Default)]
 struct EditToolbar {
     bar: Cell<*mut c_void>,
-    entries: Box<[Cell<EditAction>]>,
-    count: Cell<i32>,
+    entries: RefCell<Rc<[EditButton]>>,
     px: Cell<i32>,
     rows: Cell<i32>,
     width: Cell<i32>,
     updating: Cell<bool>,
 }
-impl Default for EditToolbar {
-    fn default() -> Self {
-        Self {
-            bar: Cell::new(Default::default()),
-            entries: vec![Cell::default(); 128].into_boxed_slice(),
-            count: Cell::new(Default::default()),
-            px: Cell::new(Default::default()),
-            rows: Cell::new(Default::default()),
-            width: Cell::new(Default::default()),
-            updating: Cell::new(Default::default()),
-        }
-    }
-}
+
 impl EditToolbar {
     fn reset(&self) {
-        self.bar.set(Default::default());
-        for slot in &self.entries {
-            slot.take();
-        }
-        self.count.set(Default::default());
-        self.px.set(Default::default());
-        self.rows.set(Default::default());
-        self.width.set(Default::default());
-        self.updating.set(Default::default());
+        self.bar.take();
+        self.entries.take();
+        self.px.take();
+        self.rows.take();
+        self.width.take();
+        self.updating.take();
+    }
+
+    fn buttons(&self) -> Rc<[EditButton]> {
+        self.entries.borrow().clone()
+    }
+
+    fn current(&self, bar: *mut c_void, entries: &Rc<[EditButton]>) -> bool {
+        self.bar.get() == bar && Rc::ptr_eq(entries, &self.entries.borrow())
     }
 }
+
+fn context_button(entries: &[EditButton], code: i32) -> Option<&EditButton> {
+    entries.get(usize::try_from(code.checked_sub(EDIT_BASE)?).ok()?)
+}
+
 thread_local! {
     static EDITING: Rc<EditToolbar> = Rc::default();
 }
 
 #[no_mangle]
 pub extern "C" fn edit_toolbar() -> *mut c_void {
-    let editing = EDITING.with(Rc::clone);
-    return editing.bar.get();
+    EDITING.with(|edit| edit.bar.get())
 }
 
-unsafe fn edit_text(definition0: *mut Json, out: *mut u16, capacity: i32, menu: bool) {
-    let a: *mut Json = find_id(
-        get(scene_library().data, c"actions".as_ptr().cast_mut()),
-        id(definition0),
-    );
-    let key: *mut i8 = hotkey_text(a);
-    let mut label: [i8; 768] = [0; 768];
-    snprintf(
-        &raw mut label as *mut i8,
-        size_of::<[i8; 768]>(),
-        c"%s%s%s".as_ptr().cast_mut(),
-        text(definition0, c"label".as_ptr().cast_mut()),
-        if (*key as i32) != 0 {
-            (if (menu as i32) != 0 {
-                c"\t".as_ptr().cast_mut()
-            } else {
-                c"    ".as_ptr().cast_mut()
-            })
-        } else {
-            c"".as_ptr().cast_mut()
-        },
-        key,
-    );
-    wide(out, capacity, &raw mut label as *mut i8);
-}
-
-unsafe fn edit_children(action: EditAction) -> *mut c_void {
-    let m: *mut c_void = CreatePopupMenu();
-    let kids: *mut Json = get(action.definition, c"children".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(kids) {
-            {
-                let mut title: [u16; 512] = [0; 512];
-                let kid: *mut Json = at(kids, i);
-                let cmd: i32 = if action.cmd == ALIGN_ITEMS {
-                    (EDIT_ALIGN + i)
-                } else {
-                    command_id(id(kid))
-                };
-                edit_text(
-                    kid,
-                    &raw mut title as *mut u16,
-                    ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-                    true,
-                );
-                AppendMenuW(m, 0u32, cmd as u64, &raw mut title as *mut u16);
-            }
-            i += 1;
-        }
-    }
-    return m;
-}
-
+/// # Safety
+/// The menu must be live and editable on the editor thread.
 #[no_mangle]
 pub unsafe extern "C" fn edit_context(m: *mut c_void) {
-    let mut list: [EditAction; 128] = [EditAction::default(); 128];
-    let n: i32 = edit_actions(
-        &raw mut list as *mut EditAction,
-        ((size_of::<[EditAction; 128]>() / size_of::<EditAction>()) as i32),
-    );
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let action: EditAction = list[i as usize];
-                if i != 0 && list[(i - 1) as usize].band != action.band {
-                    AppendMenuW(m, 2048u32, 0u64, null_mut::<u16>());
-                }
-                let mut title: [u16; 512] = [0; 512];
-                edit_text(
-                    action.definition,
-                    &raw mut title as *mut u16,
-                    ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-                    true,
-                );
-                let flags: u32 = ((0 | (if (action.enabled as i32) != 0 { 0 } else { 1 }))
-                    | (if (action.checked as i32) != 0 { 8 } else { 0 }))
-                    as u32;
-                if !get(action.definition, c"children".as_ptr().cast_mut()).is_null() {
-                    AppendMenuW(
-                        m,
-                        flags | 16u32,
-                        edit_children(action) as u64,
-                        &raw mut title as *mut u16,
-                    );
-                } else {
-                    AppendMenuW(m, flags, action.cmd as u64, &raw mut title as *mut u16);
-                }
+    if m.is_null() || !editor_available() {
+        return;
+    }
+    let list = current_edit_buttons();
+    let mut band = None;
+    for item in list.iter() {
+        if band.is_some_and(|n| n != item.band) {
+            AppendMenuW(m, 2048, 0, null_mut());
+        }
+        band = Some(item.band);
+        let mut title = item.title(true);
+        let flags = u32::from(!item.enabled) | 8 * u32::from(item.checked);
+        if item.children.is_some() {
+            if let Some(menu) = item.menu() {
+                menu.attach(m, flags, title.as_mut_ptr());
             }
-            i += 1;
+        } else {
+            AppendMenuW(m, flags, item.cmd as u64, title.as_mut_ptr());
         }
     }
-}
-
-fn context_button(code: i32) -> *mut EditAction {
-    let editing = EDITING.with(Rc::clone);
-    if (code < EDIT_BASE
-        || code >= EDIT_BASE + editing.count.get()
-        || code >= EDIT_BASE + ((size_of::<[EditAction; 128]>() / size_of::<EditAction>()) as i32))
-    {
-        return null_mut::<EditAction>();
-    }
-    return editing.entries[(code - EDIT_BASE) as usize].as_ptr();
 }
 
 unsafe fn edit_toolbar_command(cmd: i32) -> bool {
     let editing = EDITING.with(Rc::clone);
-    if cmd >= EDIT_ALIGN && cmd < EDIT_ALIGN + 8 {
+    if (EDIT_ALIGN..EDIT_ALIGN + 8).contains(&cmd) {
         if selection_count() > 1 {
-            let k: i32 = cmd - EDIT_ALIGN;
-            snprintf(
-                app().action.as_ptr().cast::<i8>(),
-                size_of::<[i8; 128]>(),
-                c"%s".as_ptr().cast_mut(),
-                text(
-                    at(
-                        get(
-                            find_id(
-                                get(scene_library().data, c"editBar".as_ptr().cast_mut()),
-                                c"edit.align".as_ptr().cast_mut(),
-                            ),
-                            c"children".as_ptr().cast_mut(),
-                        ),
-                        k,
-                    ),
-                    c"label".as_ptr().cast_mut(),
-                ),
-            );
+            let k = cmd - EDIT_ALIGN;
+            let label = PlanRef::from_raw(scene_library().data)
+                .field(c"editBar")
+                .find_id(c"edit.align")
+                .field(c"children")
+                .at(k)
+                .text(c"label");
+            app().action.set(fixed_text(label));
             changed(align_items(k));
         }
         return true;
     }
-    let entry: *mut EditAction = context_button(cmd);
-    if entry.is_null() {
+    let entries = editing.buttons();
+    let Some(entry) = context_button(&entries, cmd) else {
         return false;
-    }
-    if (editing.updating.get() as i32) != 0 || !(*entry).enabled {
+    };
+    if editing.updating.get() || !entry.enabled {
         return true;
     }
-    let mut action: i32 = (*entry).cmd;
-    if !get((*entry).definition, c"children".as_ptr().cast_mut()).is_null() {
-        let mut rc: tagRECT = tagRECT::default();
-        if SendMessageW(
-            editing.bar.get(),
-            (1024 + 51) as u32,
-            cmd as u64,
-            &raw mut rc as i64,
-        ) == 0
+    let bar = editing.bar.get();
+    let mut action = entry.cmd;
+    if entry.children.is_some() {
+        let mut rect = tagRECT::default();
+        if SendMessageW(bar, 1024 + 51, cmd as u64, &raw mut rect as i64) == 0
+            || !editing.current(bar, &entries)
         {
             return true;
         }
-        MapWindowPoints(
-            editing.bar.get(),
-            null_mut::<c_void>(),
-            &raw mut rc as *mut tagPOINT,
-            2u32,
-        );
-        let m: *mut c_void = edit_children(*entry);
-        action = native_popup(m, (32 | 256) as u32, rc.left, rc.top, app().main.get());
-        DestroyMenu(m);
+        MapWindowPoints(bar, null_mut(), (&raw mut rect).cast(), 2);
+        let Some(menu) = entry.menu() else {
+            return true;
+        };
+        action = native_popup(menu.raw(), 32 | 256, rect.left, rect.top, app().main.get());
+        std::mem::drop(menu);
+        if !editing.current(bar, &entries) {
+            return true;
+        }
     }
     if action != 0 {
         if app().drag.get() != 0 {
@@ -1505,65 +1516,48 @@ unsafe fn edit_toolbar_command(cmd: i32) -> bool {
         });
         run_toolbar(action);
     }
-    return true;
+    true
 }
 
 unsafe fn edit_notify(n: *mut tagNMHDR) -> bool {
     let editing = EDITING.with(Rc::clone);
-    if editing.bar.get().is_null()
-        || (editing.updating.get() as i32) != 0
-        || (*n).hwndFrom != editing.bar.get()
-    {
+    let bar = editing.bar.get();
+    if bar.is_null() || editing.updating.get() || (*n).hwndFrom != bar {
         return false;
     }
-    if (*n).code == (-710i32 as u32) {
-        return edit_toolbar_command((*(n as *mut tagNMTOOLBARW)).iItem);
-    }
-    if (*n).code == (-719i32 as u32) {
-        let tip: *mut tagNMTBGETINFOTIPW = n as *mut tagNMTBGETINFOTIPW;
-        let entry: *mut EditAction = context_button((*tip).iItem);
-        if !entry.is_null() && (*tip).cchTextMax > 0 {
-            edit_text(
-                (*entry).definition,
-                (*tip).pszText,
-                (*tip).cchTextMax,
-                false,
-            );
-            return true;
+    let entries = editing.buttons();
+    match (*n).code as i32 {
+        -710 => edit_toolbar_command((*n.cast::<tagNMTOOLBARW>()).iItem),
+        -719 => {
+            let tip = n.cast::<tagNMTBGETINFOTIPW>();
+            let Some(entry) = context_button(&entries, (*tip).iItem) else {
+                return false;
+            };
+            if (*tip).pszText.is_null() || (*tip).cchTextMax <= 0 {
+                return false;
+            }
+            let title = edit_label(&entry.label, &entry.shortcut, false);
+            // SAFETY: WM_NOTIFY supplies the output extent. The private
+            // title cannot overlap the native buffer, even for a small tip.
+            wide((*tip).pszText, (*tip).cchTextMax, title.as_ptr());
+            true
         }
-    }
-    if (*n).code == (-713i32 as u32) {
-        let hot: *mut tagNMTBHOTITEM = n as *mut tagNMTBHOTITEM;
-        let entry: *mut EditAction = context_button((*hot).idNew);
-        if entry.is_null() || ((*hot).dwFlags & 32u32) != 0 {
-            status();
-        } else if !app().status.get().is_null() {
-            let a: *mut Json = find_id(
-                get(scene_library().data, c"actions".as_ptr().cast_mut()),
-                id((*entry).definition),
-            );
-            let mut title: [u16; 512] = [0; 512];
-            let mut hint: [u16; 768] = [0; 768];
-            let mut msg: [u16; 1290] = [0; 1290];
-            edit_text(
-                (*entry).definition,
-                &raw mut title as *mut u16,
-                ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-                false,
-            );
-            write_wide(&mut hint, PlanRef::from_raw(a).text(c"hint"));
-            swprintf(
-                &raw mut msg as *mut u16,
-                (((size_of::<[u16; 1290]>() / size_of::<u16>()) as i32) as usize),
-                wide_ptr!("%ls    %ls"),
-                &raw mut title as *mut u16,
-                &raw mut hint as *mut u16,
-            );
-            SetWindowTextW(app().status.get(), &raw mut msg as *mut u16);
+        -713 => {
+            let hot = n.cast::<tagNMTBHOTITEM>();
+            if let Some(entry) =
+                context_button(&entries, (*hot).idNew).filter(|_| (*hot).dwFlags & 32 == 0)
+            {
+                if !app().status.get().is_null() {
+                    let mut text = entry.status_text();
+                    SetWindowTextW(app().status.get(), text.as_mut_ptr());
+                }
+            } else {
+                status()
+            }
+            true
         }
-        return true;
+        _ => false,
     }
-    return false;
 }
 
 unsafe fn init_edit_bar() {
@@ -1596,173 +1590,152 @@ unsafe fn edit_toolbar_reset() {
     }
 }
 
-unsafe fn edit_rows(width: i32) -> i32 {
-    let editing = EDITING.with(Rc::clone);
+fn rows_for(entries: &[EditButton], px: i32, width: i32) -> i32 {
+    let mut w = ui_px(4);
+    for (i, b) in entries.iter().enumerate() {
+        if i != 0 && b.band != entries[i - 1].band {
+            w += ui_px(10)
+        }
+        w += px + ui_px(8) + if b.children.is_some() { ui_px(18) } else { 0 };
+    }
+    (f64::from(w) / f64::from(width.max(1)))
+        .ceil()
+        .clamp(1., 4.) as i32
+}
+
+unsafe fn edit_rows(editing: &EditToolbar, width: i32) -> i32 {
     if editing.bar.get().is_null()
         || editing.px.get() == 0
-        || !option(app().prefs.get(), c"showToolbars".as_ptr().cast_mut(), true)
+        || !PlanRef::from_raw(app().prefs.get()).option(c"showToolbars", true)
     {
         return 0;
     }
-    let mut w: i32 = ui_px(4);
-    {
-        let mut i: i32 = 0;
-        while i < editing.count.get() {
-            {
-                if i != 0
-                    && editing.entries[(i - 1) as usize].get().band
-                        != editing.entries[i as usize].get().band
-                {
-                    w += ui_px(10);
-                }
-                w += editing.px.get()
-                    + ui_px(8)
-                    + (if !get(
-                        editing.entries[i as usize].get().definition,
-                        c"children".as_ptr().cast_mut(),
-                    )
-                    .is_null()
-                    {
-                        ui_px(18)
-                    } else {
-                        0
-                    });
-            }
-            i += 1;
-        }
-    }
-    return clamp(
-        ceil((w as f64) / fmax(1.0f64, width as f64)),
-        1.0f64,
-        4.0f64,
-    ) as i32;
+    rows_for(&editing.buttons(), editing.px.get(), width)
 }
 
+/// # Safety
+/// Arrange controls belonging to the active editor thread.
 #[no_mangle]
 pub unsafe extern "C" fn edit_arrange(width: i32, bottom: i32) -> i32 {
     let editing = EDITING.with(Rc::clone);
-    if editing.bar.get().is_null() {
+    let bar = editing.bar.get();
+    if bar.is_null() {
         return 0;
     }
+    let buttons = editing.buttons();
+    let current = || editing.current(bar, &buttons);
+    let rows = edit_rows(&editing, width);
     editing.width.set(width);
-    editing.rows.set(edit_rows(width));
-    let mut height: i32 = 0;
-    if editing.rows.get() > 0 {
+    editing.rows.set(rows);
+    let mut height = 0;
+    if rows > 0 {
         height = editing.px.get() + ui_px(10);
-        let n: i32 = SendMessageW(editing.bar.get(), (1024 + 24) as u32, 0u64, 0i64) as i32;
-        if n > 0 {
-            let mut bounds: tagRECT = tagRECT::default();
-            let mut last: tagRECT = tagRECT::default();
+        let count = SendMessageW(bar, 1024 + 24, 0, 0);
+        if !current() {
+            return 0;
+        }
+        if count > 0 {
+            let mut rect = tagRECT::default();
             SendMessageW(
-                editing.bar.get(),
-                (1024 + 39) as u32,
-                ((((((((editing.rows.get() as u64) & 65535u64) as u16) as u32)
-                    | ((((1u64 & 65535u64) as u16) as u32) << 16)) as i32) as u32)
-                    as u64),
-                &raw mut bounds as i64,
+                bar,
+                1024 + 39,
+                rows as u64 | (1 << 16),
+                &raw mut rect as i64,
             );
-            if SendMessageW(
-                editing.bar.get(),
-                (1024 + 29) as u32,
-                (n - 1) as u64,
-                &raw mut last as i64,
-            ) != 0
-            {
-                height = fmax(height as f64, (last.bottom + ui_px(2)) as f64) as i32;
+            if !current() {
+                return 0;
+            }
+            if SendMessageW(bar, 1024 + 29, (count - 1) as u64, &raw mut rect as i64) != 0 {
+                height = height.max(rect.bottom.saturating_add(ui_px(2)));
             }
         }
-        MoveWindow(editing.bar.get(), 0, bottom - height, width, height, 1);
+        if !current() {
+            return 0;
+        }
+        MoveWindow(bar, 0, bottom.saturating_sub(height), width, height, 1);
     }
-    ShowWindow(editing.bar.get(), if height != 0 { 8 } else { 0 });
-    return height;
+    if !current() {
+        return 0;
+    }
+    ShowWindow(bar, if height != 0 { 8 } else { 0 });
+    height
 }
 
 unsafe fn edit_refresh(icons: *mut c_void, px: i32) {
     let editing = EDITING.with(Rc::clone);
-    if editing.bar.get().is_null() || (editing.updating.get() as i32) != 0 {
+    let bar = editing.bar.get();
+    if bar.is_null() || editing.updating.get() {
         return;
     }
-    editing.updating.set(true);
-    let mut next: [EditAction; 128] = [EditAction::default(); 128];
-    let n: i32 = edit_actions(
-        &raw mut next as *mut EditAction,
-        ((size_of::<[EditAction; 128]>() / size_of::<EditAction>()) as i32),
-    );
-    let mut rebuild: bool = n != editing.count.get()
-        || editing.px.get() != px
-        || icons
-            != (SendMessageW(editing.bar.get(), (1024 + 49) as u32, 0u64, 0i64) as *mut c_void);
-    {
-        let mut i: i32 = 0;
-        while !rebuild && i < n {
-            rebuild = editing.entries[i as usize].get().definition != next[i as usize].definition;
-            i += 1;
-        }
+    let _busy = TemporaryCell::new(&editing.updating, true);
+    let prior = editing.buttons();
+    let next = current_edit_buttons();
+    let rebuild = px != editing.px.get()
+        || next.len() != prior.len()
+        || icons != SendMessageW(bar, 1024 + 49, 0, 0) as *mut c_void
+        || prior
+            .iter()
+            .zip(next.iter())
+            .any(|(a, b)| a.id != b.id || a.icon != b.icon || a.band != b.band);
+    if !editing.current(bar, &prior) {
+        return;
     }
-    editing.count.set(n);
+    editing.entries.replace(Rc::clone(&next));
     editing.px.set(px);
-    for (entry, action) in editing.entries.iter().zip(&next[..n as usize]) {
-        entry.set(*action);
-    }
-    let bar: *mut c_void = editing.bar.get();
+    let current = || editing.current(bar, &next);
     if rebuild {
-        let mut total: i32 = SendMessageW(bar, (1024 + 24) as u32, 0u64, 0i64) as i32;
-        while total > 0 {
-            SendMessageW(
-                bar,
-                (1024 + 22) as u32,
-                {
-                    total -= 1;
-                    total
-                } as u64,
-                0i64,
-            );
+        let total = SendMessageW(bar, 1024 + 24, 0, 0);
+        for i in (0..total).rev() {
+            if !current() {
+                return;
+            }
+            SendMessageW(bar, 1024 + 22, i as u64, 0);
+        }
+        if !current() {
+            return;
         }
         setup_bar(bar, px, icons);
     }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let a: EditAction = next[i as usize];
-                let code: i32 = EDIT_BASE + i;
-                if rebuild {
-                    if i != 0 && next[(i - 1) as usize].band != a.band {
-                        let mut sep: _TBBUTTON = _TBBUTTON {
-                            iBitmap: ui_px(8),
-                            fsStyle: 1u8,
-                            ..Default::default()
-                        };
-                        SendMessageW(bar, (1024 + 68) as u32, 1u64, &raw mut sep as i64);
-                    }
-                    let def: *mut Json = a.definition;
-                    let name: *mut i8 = if !get(def, c"icon".as_ptr().cast_mut()).is_null() {
-                        text(def, c"icon".as_ptr().cast_mut())
-                    } else {
-                        id(def)
-                    };
-                    let mut b: _TBBUTTON = _TBBUTTON {
-                        iBitmap: icon_number(name),
-                        idCommand: code,
-                        fsStyle: (if !get(def, c"children".as_ptr().cast_mut()).is_null() {
-                            128
-                        } else {
-                            0
-                        }) as u8,
-                        iString: -1i32 as i64,
-                        ..Default::default()
-                    };
-                    SendMessageW(bar, (1024 + 68) as u32, 1u64, &raw mut b as i64);
-                }
-                SendMessageW(bar, (1024 + 1) as u32, code as u64, a.enabled as i64);
-                SendMessageW(bar, (1024 + 2) as u32, code as u64, a.checked as i64);
-            }
-            i += 1;
+    for (i, a) in next.iter().enumerate() {
+        let code = EDIT_BASE + i as i32;
+        if !current() {
+            return;
         }
+        if rebuild {
+            if i > 0 && next[i - 1].band != a.band {
+                let mut sep = _TBBUTTON {
+                    iBitmap: ui_px(8),
+                    fsStyle: 1,
+                    ..Default::default()
+                };
+                SendMessageW(bar, 1024 + 68, 1, &raw mut sep as i64);
+                if !current() {
+                    return;
+                }
+            }
+            let mut button = _TBBUTTON {
+                iBitmap: a.icon,
+                idCommand: code,
+                fsStyle: if a.children.is_some() { 128 } else { 0 },
+                iString: -1,
+                ..Default::default()
+            };
+            SendMessageW(bar, 1024 + 68, 1, &raw mut button as i64);
+            if !current() {
+                return;
+            }
+        }
+        SendMessageW(bar, 1024 + 1, code as u64, i64::from(a.enabled));
+        if !current() {
+            return;
+        }
+        SendMessageW(bar, 1024 + 2, code as u64, i64::from(a.checked));
     }
-    editing.updating.set(false);
-    if editing.width.get() != 0 && edit_rows(editing.width.get()) != editing.rows.get() {
-        PostMessageW(app().main.get(), (32768 + 80) as u32, 0u64, 0i64);
+    if current()
+        && editing.width.get() != 0
+        && edit_rows(&editing, editing.width.get()) != editing.rows.get()
+    {
+        PostMessageW(app().main.get(), 32768 + 80, 0, 0);
     }
 }
 

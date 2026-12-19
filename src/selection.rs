@@ -1,4 +1,5 @@
 use crate::*;
+use std::ffi::CStr;
 const POINTS: [*mut i8; 14] = [
     c"a".as_ptr().cast_mut(),
     c"b".as_ptr().cast_mut(),
@@ -2307,850 +2308,541 @@ fn split_path_at(mut object: PlanEdit<'_>, p: V) -> bool {
     true
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Subject {
-    pub kind: *mut i8,
-    pub exterior: bool,
-    pub copy: bool,
-    pub move_: bool,
-    pub reflect: bool,
+#[derive(Clone, Copy)]
+struct Subject<'a> {
+    object: PlanRef<'a>,
+    kind: &'a CStr,
+    exterior: bool,
+    copy: bool,
+    movable: bool,
+    reflect: bool,
 }
+
+impl<'a> Subject<'a> {
+    fn new(group: &'a CStr, object: PlanRef<'a>, exterior: bool) -> Self {
+        let kind = kind_for_object(group, object);
+        let reflect = group == c"annotations"
+            || matches!(
+                kind.to_bytes(),
+                b"dimension"
+                    | b"cad"
+                    | b"cad-import"
+                    | b"cad-block"
+                    | b"countertop"
+                    | b"molding-polyline"
+                    | b"corner-trim"
+                    | b"framing-line"
+                    | b"framing-member"
+            );
+        let movable = !matches!(kind.to_bytes(), b"wire" | b"foundation");
+        let copy = movable
+            && !matches!(
+                kind.to_bytes(),
+                b"wall-region" | b"living-area" | b"terrain"
+            );
+        Self {
+            object,
+            kind,
+            exterior,
+            copy,
+            movable,
+            reflect,
+        }
+    }
+
+    fn native(self) -> *mut Json {
+        self.object.as_ptr().cast_mut()
+    }
+}
+
+fn roof_normal(
+    faces: FaceView<'_>,
+    wall: PlanRef<'_>,
+    offset: f64,
+    building: impl Fn(&Room) -> bool,
+) -> Option<V> {
+    if wall.is_null() {
+        return None;
+    }
+    let position = (offset >= 0.).then(|| wall.along(offset));
+    for edge in faces.edges() {
+        if edge.wall != wall.as_ptr().cast_mut() {
+            continue;
+        }
+        if position.is_some_and(|q| dist(q, closest(q, edge.a, edge.b)) > 0.01) {
+            continue;
+        }
+        let [left, right] =
+            [edge.left, edge.right].map(|index| faces.room(index).is_some_and(&building));
+        if left != right {
+            return Some(mul(
+                perp(unit(sub(edge.b, edge.a))),
+                if left { -1. } else { 1. },
+            ));
+        }
+    }
+    None
+}
+
+/// # Safety
+/// The active face graph and all its room tags must remain valid on this
+/// thread. The calculation never sends messages or changes the selection.
+unsafe fn current_roof_normal(wall: PlanRef<'_>, offset: f64) -> Option<V> {
+    if wall.is_null() || !here(wall.as_ptr().cast_mut()) {
+        return None;
+    }
+    let faces = app().faces.get();
+    let library = PlanRef::from_raw(scene_library().data);
+    let profiles = RoomProfiles::new(library, library, PlanRef::from_raw(plan()));
+    roof_normal(FaceView::from_raw(&faces), wall, offset, |room| {
+        // SAFETY: room tags belong to this live graph.
+        building_kind(profiles.kind(unsafe { PlanRef::from_raw(room.tag) }))
+    })
+}
+
+/// # Safety
+/// Supply a live editor wall (or null) and, if requested, space for a
+/// single direction. The active face graph must remain unchanged.
 #[no_mangle]
 pub unsafe extern "C" fn roof_edge(w: *mut Json, offset: f64, outside: *mut V) -> bool {
-    if w.is_null() || !here(w) {
+    if !editor_available() {
         return false;
     }
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < app().faces.get().edges {
-            {
-                let e: Stretch = *app().faces.get().edge.offset(i as isize);
-                if e.wall != w {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if offset >= 0.0f64 {
-                    let q: V = along(w, offset);
-                    if dist(q, closest(q, e.a, e.b)) > 0.01f64 {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                }
-                let left: bool = e.left >= 0
-                    && (building_room(plan(), app().faces.get().room.offset(e.left as isize))
-                        as i32)
-                        != 0;
-                let right: bool = e.right >= 0
-                    && (building_room(plan(), app().faces.get().room.offset(e.right as isize))
-                        as i32)
-                        != 0;
-                if (left as i32) != (right as i32) {
-                    if !outside.is_null() {
-                        (*outside) = mul(
-                            perp(unit(sub(e.b, e.a))),
-                            (if (left as i32) != 0 { (-1i32) } else { 1 }) as f64,
-                        );
-                    }
-                    return true;
-                }
-            }
-            i += 1;
+    let Some(normal) = (unsafe { current_roof_normal(PlanRef::from_raw(w), offset) }) else {
+        return false;
+    };
+    if !outside.is_null() {
+        unsafe { outside.write(normal) }
+    }
+    true
+}
+
+unsafe fn describe<'a>(drawing: PlanRef<'a>, object: PlanRef<'a>) -> Subject<'a> {
+    let raw = object.as_ptr().cast_mut();
+    let group = if raw == app().preview_member.get() {
+        c"framingMembers"
+    } else if let Some((group, _)) = entity_location(drawing, object) {
+        group
+    } else if !raw.is_null() && on_editor_thread() && automatic_room(raw) {
+        c"roomTags"
+    } else {
+        c""
+    };
+    let exterior = match kind_for_object(group, object).to_bytes() {
+        b"wall" => current_roof_normal(object, -1.).is_some(),
+        b"opening" => {
+            let wall = drawing.field(c"walls").find_id(object.text(c"wallId"));
+            current_roof_normal(wall, object.num(c"offset")).is_some()
+                && !wall.field(c"roof").flag(c"gable")
+        }
+        _ => false,
+    };
+    Subject::new(group, object, exterior)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SelectionAction<'a> {
+    pub definition: PlanRef<'a>,
+    pub cmd: i32,
+    pub band: i32,
+    pub enabled: bool,
+    pub checked: bool,
+}
+
+impl SelectionAction<'_> {
+    fn native(self) -> EditAction {
+        EditAction {
+            definition: self.definition.as_ptr().cast_mut(),
+            cmd: self.cmd,
+            band: self.band,
+            enabled: self.enabled,
+            checked: self.checked,
         }
     }
-    return false;
 }
 
-unsafe fn describe(o: *mut Json) -> Subject {
-    let group: *mut i8 = if o == app().preview_member.get() {
-        c"framingMembers".as_ptr().cast_mut()
-    } else {
-        entity_group(plan(), o)
-    };
-    let t: *mut i8 = entity_kind(group, o);
-    let reflection: bool = strcmp(group, c"annotations".as_ptr().cast_mut()) == 0
-        || strcmp(t, c"dimension".as_ptr().cast_mut()) == 0
-        || strcmp(t, c"cad".as_ptr().cast_mut()) == 0
-        || strcmp(t, c"cad-import".as_ptr().cast_mut()) == 0
-        || strcmp(t, c"cad-block".as_ptr().cast_mut()) == 0
-        || strcmp(t, c"countertop".as_ptr().cast_mut()) == 0
-        || strcmp(t, c"molding-polyline".as_ptr().cast_mut()) == 0
-        || strcmp(t, c"corner-trim".as_ptr().cast_mut()) == 0
-        || strcmp(t, c"framing-line".as_ptr().cast_mut()) == 0
-        || strcmp(t, c"framing-member".as_ptr().cast_mut()) == 0;
-    let move_: bool = !(strcmp(t, c"wire".as_ptr().cast_mut()) == 0)
-        && !(strcmp(t, c"foundation".as_ptr().cast_mut()) == 0);
-    let duplicate: bool = (move_ as i32) != 0
-        && !(strcmp(t, c"wall-region".as_ptr().cast_mut()) == 0)
-        && !(strcmp(t, c"living-area".as_ptr().cast_mut()) == 0)
-        && !(strcmp(t, c"terrain".as_ptr().cast_mut()) == 0);
-    let exterior: bool = ((if strcmp(t, c"wall".as_ptr().cast_mut()) == 0 {
-        (roof_edge(o, -1i32 as f64, null_mut::<V>()) as i32)
-    } else {
-        (if strcmp(t, c"opening".as_ptr().cast_mut()) == 0 {
-            (((roof_edge(
-                host(plan(), o),
-                num(o, c"offset".as_ptr().cast_mut()),
-                null_mut::<V>(),
-            ) as i32)
-                != 0
-                && !flag(
-                    get(host(plan(), o), c"roof".as_ptr().cast_mut()),
-                    c"gable".as_ptr().cast_mut(),
-                )) as i32)
-        } else {
-            0
-        })
-    }) != 0);
-    return Subject {
-        kind: t,
-        exterior: exterior,
-        copy: duplicate,
-        move_: move_,
-        reflect: reflection,
-    };
-}
-
-unsafe fn compatible(types: *mut Json, kind: *mut i8) -> bool {
-    if types.is_null() {
-        return true;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(types) {
-            if strcmp(str(at(types, i)), kind) == 0 {
-                return true;
-            }
-            i += 1;
-        }
-    }
-    return false;
-}
-
-unsafe fn paint_action(a: *mut EditAction) -> bool {
-    let cmd: i32 = (*a).cmd;
-    if app().tool.get() != PAINT_TOOL || app().variant.get() == PAINT_PICK {
+fn paint_action(a: &mut SelectionAction<'_>, opts: PlanRef<'_>, tool: i32, variant: i32) -> bool {
+    if tool != PAINT_TOOL || variant == PAINT_PICK {
         return false;
     }
-    let opts: *mut Json = get(app().prefs.get(), c"materials".as_ptr().cast_mut());
-    let adjust: bool = app().variant.get() == PAINT_EDIT;
-    if cmd >= MAT_COMPONENT && cmd <= MAT_WHOLE {
-        const SCOPES: [*mut i8; 5] = [
-            c"component".as_ptr().cast_mut(),
-            c"object".as_ptr().cast_mut(),
-            c"room".as_ptr().cast_mut(),
-            c"floor".as_ptr().cast_mut(),
-            c"plan".as_ptr().cast_mut(),
-        ];
-        let mut scope: *mut i8 = text(
-            opts,
-            if (adjust as i32) != 0 {
-                c"adjustScope".as_ptr().cast_mut()
+    let adjust = variant == PAINT_EDIT;
+    match a.cmd {
+        MAT_COMPONENT..=MAT_WHOLE => {
+            let mut scope = opts.text(if adjust { c"adjustScope" } else { c"scope" });
+            if scope.is_empty() {
+                scope = if adjust { c"plan" } else { c"component" };
+            }
+            let scopes = [c"component", c"object", c"room", c"floor", c"plan"];
+            a.checked = scopes[(a.cmd - MAT_COMPONENT) as usize] == scope;
+        }
+        MAT_MATCH => a.checked = opts.option(c"match", true),
+        _ if adjust => return false,
+        MAT_DUPLICATE | MAT_RESTORE => {
+            let pick = opts.field(c"material");
+            let cleared = !pick.is_null() && pick.kind() == NIL;
+            if a.cmd == MAT_DUPLICATE {
+                a.enabled = !cleared
             } else {
-                c"scope".as_ptr().cast_mut()
-            },
-        );
-        if (*scope) == 0 {
-            scope = if (adjust as i32) != 0 {
-                c"plan".as_ptr().cast_mut()
+                a.checked = cleared
+            }
+        }
+        MAT_BLEND => a.checked = opts.flag(c"blend"),
+        _ => {}
+    }
+    true
+}
+
+fn matching_types(def: PlanRef<'_>, subjects: &[Subject<'_>]) -> bool {
+    let types = def.field(c"types");
+    !subjects.is_empty()
+        && (subjects.len() == 1 || !def.flag(c"single"))
+        && (types.is_null()
+            || subjects
+                .iter()
+                .all(|s| types.children().any(|t| t.as_text() == s.kind)))
+}
+
+fn cad_action(a: &mut SelectionAction<'_>, subjects: &[Subject<'_>]) -> bool {
+    if a.cmd == CAD_JOIN_CHAINS && subjects.len() < 2 {
+        return false;
+    }
+    a.checked = a.cmd == CAD_CLOSE;
+    subjects.iter().all(|s| {
+        let item = s.object;
+        let kind = item.text(c"kind").to_bytes();
+        match a.cmd {
+            CAD_CLOSE => {
+                a.checked &= item.flag(c"closed");
+                matches!(kind, b"polyline" | b"spline") && item.field(c"pts").count() >= 3
+            }
+            CAD_LINE_ARC => matches!(kind, b"line" | b"arc"),
+            CAD_SIMPLIFY => kind == b"polyline",
+            CAD_OFFSET => matches!(
+                kind,
+                b"line" | b"polyline" | b"arc" | b"circle" | b"ellipse"
+            ),
+            CAD_JOIN_CHAINS => kind == b"line" || (kind == b"polyline" && !item.flag(c"closed")),
+            _ => false,
+        }
+    })
+}
+
+fn drawing_action(
+    a: &mut SelectionAction<'_>,
+    subjects: &[Subject<'_>],
+    drawing: PlanRef<'_>,
+    profiles: RoomProfiles<'_>,
+) -> Option<bool> {
+    let first = subjects.first()?.object;
+    let n = subjects.len();
+    let cmd = a.cmd;
+    Some(match cmd {
+        ADD_BREAK | PARALLEL_ITEM | POINT_MOVE | CENTER_ITEM | COPY_POSITION | MULTIPLE_COPY
+        | TRANSFORM | REFLECT_ITEM | ALIGN_ITEMS => {
+            if cmd == REFLECT_ITEM {
+                a.enabled = subjects.iter().all(|s| s.reflect);
+                true
+            } else if cmd == COPY_POSITION || cmd == MULTIPLE_COPY {
+                subjects.iter().any(|s| s.copy)
             } else {
-                c"component".as_ptr().cast_mut()
+                subjects.iter().filter(|s| s.movable).take(2).count()
+                    > usize::from(cmd == ALIGN_ITEMS)
+            }
+        }
+        HINGE | SWING => subjects.iter().any(|s| s.object.is(c"kind", c"door")),
+        DIM_EXTENSIONS | DIM_TEXT | DIM_MARK => !first.is(c"kind", c"angular"),
+        SUN_CLEAR => {
+            let shadows = drawing.field(c"sunShadows");
+            a.enabled = subjects
+                .iter()
+                .any(|s| !shadows.field(s.object.id()).is_null());
+            true
+        }
+        ADD_STAIR_BREAK | REMOVE_STAIR_BREAK => {
+            !subjects
+                .iter()
+                .any(|s| matches!(s.object.text(c"type").to_bytes(), b"landing" | b"ramp"))
+                && subjects
+                    .iter()
+                    .any(|s| s.object.option(c"breakline", true) == (cmd == REMOVE_STAIR_BREAK))
+        }
+        EXPLODE_UNIT => !first.field(c"mulled").is_null(),
+        MOLD_ROOM_PATH => profiles.kind(first) != c"exterior",
+        EL_RESET_BOW => {
+            a.enabled = subjects.iter().any(|s| !s.object.field(c"bow").is_null());
+            true
+        }
+        CAD_BREAK => matches!(
+            first.text(c"kind").to_bytes(),
+            b"line" | b"polyline" | b"arc" | b"circle"
+        ),
+        CAD_JOIN | CAD_FILLET | CAD_CHAMFER | CAD_SET_RADIUS => first.is(c"kind", c"line"),
+        CAD_MAKE_BLOCK => n >= 2,
+        CAD_CLOSE | CAD_LINE_ARC | CAD_SIMPLIFY | CAD_OFFSET | CAD_JOIN_CHAINS => {
+            cad_action(a, subjects)
+        }
+        CAM_PATH => first.is(c"kind", c"perspective"),
+        SITE_DEL_REF => {
+            a.enabled = !first.field(c"refPoint").is_null();
+            true
+        }
+        GABLE_WINDOW => {
+            !drawing.field(c"layerLocks").flag(c"roof-gable-lines")
+                && subjects.iter().any(|s| s.exterior)
+        }
+        GABLE_WALLS | HIP_WALLS => {
+            let mut show = false;
+            a.checked = cmd == GABLE_WALLS;
+            for s in subjects.iter().filter(|s| s.exterior) {
+                let roof = s.object.field(c"roof");
+                a.checked &= roof.flag(c"gable");
+                show |= cmd != HIP_WALLS
+                    || roof.flag(c"gable")
+                    || roof.flag(c"dutch")
+                    || roof.flag(c"shedHigh");
+            }
+            show
+        }
+        REPLACE_LIBRARY => subjects.iter().all(|s| s.kind == subjects[0].kind),
+        _ => return None,
+    })
+}
+
+/// # Safety
+/// The drawing and each subject must be live in the current editor.
+/// The legacy geometry and layer queries here do not dispatch messages,
+/// transfer the input, or replace anything in the borrowed trees.
+unsafe fn editor_action(
+    a: &mut SelectionAction<'_>,
+    subjects: &[Subject<'_>],
+    drawing: PlanRef<'_>,
+) -> bool {
+    let Some(&first) = subjects.first() else {
+        return false;
+    };
+    let cmd = a.cmd;
+    let p = drawing.as_ptr().cast_mut();
+    let item = first.native();
+    match cmd {
+        PASTE_HOLD => a.enabled = !app().clipboard.get().is_null(),
+        MAKE_WELL => a.enabled = needs_stairwell(p, item, stair_layout(p, item, None, null_mut())),
+        OPEN_2D | CLOSE_2D | OPEN_3D | CLOSE_3D => {
+            let three = cmd >= OPEN_3D;
+            let open = matches!(cmd, OPEN_2D | OPEN_3D);
+            let key = if three { c"showOpen3d" } else { c"showOpen2d" };
+            let mut show = false;
+            a.enabled = false;
+            for subject in subjects {
+                if !operable(subject.native(), three) {
+                    continue;
+                }
+                show = true;
+                // SAFETY: the resolver returns a new detail tree, not the opening.
+                let details = json::Owned::take_root(opening_details(subject.native()));
+                let on = details.as_ref().is_some_and(|row| row.view().flag(key));
+                a.enabled |= on != open;
+            }
+            return show;
+        }
+        MAKE_UNIT => {
+            if subjects.len() < 2 {
+                return false;
+            }
+            a.enabled = can_mull();
+        }
+        EL_TO_GFCI | EL_TO_110 => {
+            let mut change = false;
+            for s in subjects {
+                let device = PlanRef::from_raw(device_meta(s.native()));
+                if !device.is(c"kind", c"outlet")
+                    || !device.is(c"mount", c"wall")
+                    || !device.field(c"circuit").is_null()
+                {
+                    return false;
+                }
+                change |= convertible_outlet(s.native(), cmd == EL_TO_GFCI);
+            }
+            return change;
+        }
+        EL_ON | EL_OFF | EL_BRIGHTNESS | EL_LIGHT_SET => {
+            return subjects.iter().any(|s| {
+                has_lights(s.native())
+                    && (matches!(cmd, EL_BRIGHTNESS | EL_LIGHT_SET)
+                        || light_state(p, s.native(), null_mut()) == (cmd == EL_OFF))
+            })
+        }
+        EL_SET_DEFAULT => {
+            return subjects.len() == 1
+                && (first.kind == c"wire" || !device_slot(item, false).is_null())
+        }
+        CAB_OPEN_DOORS | CAB_CLOSE_DOORS | CAB_OPEN_DRAWERS | CAB_CLOSE_DRAWERS | CAB_GENERATE => {
+            let opening = matches!(cmd, CAB_OPEN_DOORS | CAB_OPEN_DRAWERS);
+            let field = if cmd <= CAB_CLOSE_DOORS {
+                c"openDoors"
+            } else {
+                c"openDrawers"
             };
-        }
-        (*a).checked = strcmp(SCOPES[(cmd - MAT_COMPONENT) as usize], scope) == 0;
-        return true;
-    }
-    if cmd == MAT_MATCH {
-        (*a).checked = option(opts, c"match".as_ptr().cast_mut(), true);
-        return true;
-    }
-    if adjust {
-        return false;
-    }
-    let pick: *mut Json = get(opts, c"material".as_ptr().cast_mut());
-    if cmd == MAT_DUPLICATE {
-        (*a).enabled = pick.is_null() || (*pick).kind != NIL;
-    }
-    if cmd == MAT_RESTORE {
-        (*a).checked = !pick.is_null() && (*pick).kind == NIL;
-    }
-    if cmd == MAT_BLEND {
-        (*a).checked = flag(opts, c"blend".as_ptr().cast_mut());
-    }
-    return true;
-}
-
-unsafe fn edit_visible(a: *mut EditAction, subjects: *mut Subject, n: i32) -> bool {
-    let cmd: i32 = (*a).cmd;
-    let p: *mut Json = plan();
-    let first: *mut Json = app().sel.get();
-    let types: *mut Json = get((*a).definition, c"types".as_ptr().cast_mut());
-    if flag((*a).definition, c"empty".as_ptr().cast_mut()) {
-        return paint_action(a);
-    }
-    if n == 0 || (n > 1 && (flag((*a).definition, c"single".as_ptr().cast_mut()) as i32) != 0) {
-        return false;
-    }
-    if !types.is_null() {
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                if !compatible(types, (*subjects.offset(i as isize)).kind) {
+            a.enabled = cmd == CAB_GENERATE;
+            for s in subjects {
+                let o = s.native();
+                if cabinet_type(o).is_null() || item_locked(o) {
                     return false;
                 }
-                i += 1;
-            }
-        }
-    }
-    (*a).checked =
-        app().edit_mode.get() == cmd || app().variant.get() == cmd || app().copy_mode.get() == cmd;
-    'cases2: {
-        match cmd {
-            PASTE_HOLD => {
-                (*a).enabled = (app().clipboard.get() != (null_mut::<c_void>() as *mut Json));
-                return true;
-            }
-            ADD_BREAK | PARALLEL_ITEM | POINT_MOVE | CENTER_ITEM | COPY_POSITION
-            | MULTIPLE_COPY | TRANSFORM | REFLECT_ITEM | ALIGN_ITEMS => {
-                let mut movable: i32 = 0;
-                let mut copies: i32 = 0;
-                {
-                    let mut i: i32 = 0;
-                    while i < n {
-                        {
-                            if cmd == REFLECT_ITEM && !(*subjects.offset(i as isize)).reflect {
-                                (*a).enabled = false;
-                            }
-                            movable += (*subjects.offset(i as isize)).move_ as i32;
-                            copies += (*subjects.offset(i as isize)).copy as i32;
-                        }
-                        i += 1;
+                if cmd == CAB_GENERATE {
+                    if !cabinet(p, o).top {
+                        return false;
                     }
-                }
-                if cmd == ALIGN_ITEMS {
-                    return movable > 1;
-                }
-                if cmd == MULTIPLE_COPY || cmd == COPY_POSITION {
-                    return copies > 0;
-                }
-                return cmd == REFLECT_ITEM || movable > 0;
-            }
-            HINGE | SWING => {
-                {
-                    let mut i: i32 = 0;
-                    while i < n {
-                        if is(
-                            selected_at(i),
-                            c"kind".as_ptr().cast_mut(),
-                            c"door".as_ptr().cast_mut(),
-                        ) {
-                            return true;
-                        }
-                        i += 1;
-                    }
-                }
-                return false;
-            }
-            DIM_EXTENSIONS | DIM_TEXT | DIM_MARK => {
-                return !is(
-                    first,
-                    c"kind".as_ptr().cast_mut(),
-                    c"angular".as_ptr().cast_mut(),
-                );
-            }
-            SUN_CLEAR => {
-                (*a).enabled = false;
-                {
-                    let mut i: i32 = 0;
-                    while i < n {
-                        if !get(
-                            get(p, c"sunShadows".as_ptr().cast_mut()),
-                            id(selected_at(i)),
-                        )
-                        .is_null()
-                        {
-                            (*a).enabled = true;
-                        }
-                        i += 1;
-                    }
-                }
-                return true;
-            }
-            MAKE_WELL => {
-                (*a).enabled =
-                    needs_stairwell(p, first, stair_layout(p, first, None, null_mut::<c_void>()));
-                return true;
-            }
-            ADD_STAIR_BREAK | REMOVE_STAIR_BREAK => {
-                let mut show: bool = false;
-                {
-                    let mut i: i32 = 0;
-                    while i < n {
-                        {
-                            let o: *mut Json = selected_at(i);
-                            if (is(
-                                o,
-                                c"type".as_ptr().cast_mut(),
-                                c"landing".as_ptr().cast_mut(),
-                            ) as i32)
-                                != 0
-                                || (is(o, c"type".as_ptr().cast_mut(), c"ramp".as_ptr().cast_mut())
-                                    as i32)
-                                    != 0
-                            {
-                                return false;
-                            }
-                            if (option(o, c"breakline".as_ptr().cast_mut(), true) as i32)
-                                == ((cmd == REMOVE_STAIR_BREAK) as i32)
-                            {
-                                show = true;
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-                return show;
-            }
-            OPEN_2D | CLOSE_2D | OPEN_3D | CLOSE_3D => {
-                let three: bool = cmd >= OPEN_3D;
-                let open: bool = cmd == OPEN_2D || cmd == OPEN_3D;
-                let mut show: bool = false;
-                (*a).enabled = false;
-                {
-                    let mut i: i32 = 0;
-                    'cycle7: while i < n {
-                        {
-                            let o: *mut Json = selected_at(i);
-                            if !operable(o, three) {
-                                {
-                                    i += 1;
-                                    continue 'cycle7;
-                                }
-                            }
-                            show = true;
-                            let k: *mut i8 = if (three as i32) != 0 {
-                                c"showOpen3d".as_ptr().cast_mut()
-                            } else {
-                                c"showOpen2d".as_ptr().cast_mut()
-                            };
-                            let r: *mut Json = opening_details(o);
-                            let on: bool = flag(r, k);
-                            drop(r);
-                            if (on as i32) != (open as i32) {
-                                (*a).enabled = true;
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-                return show;
-            }
-            MAKE_UNIT => {
-                if n < 2 {
+                } else if !cabinet_has_fronts(o) {
                     return false;
                 }
-                (*a).enabled = can_mull();
-                return true;
+                a.enabled |= s.object.field(c"props").flag(field) != opening;
             }
-            EXPLODE_UNIT => {
-                return (get(first, c"mulled".as_ptr().cast_mut())
-                    != (null_mut::<c_void>() as *mut Json));
-            }
-            MOLD_ROOM_PATH => {
-                return !(strcmp(
-                    room_kind(scene_library(), p, first),
-                    c"exterior".as_ptr().cast_mut(),
-                ) == 0);
-            }
-            EL_TO_GFCI | EL_TO_110 => {
-                let mut change: bool = false;
-                {
-                    let mut i: i32 = 0;
-                    while i < n {
-                        {
-                            let o: *mut Json = selected_at(i);
-                            let m: *mut Json = device_meta(o);
-                            if !is(
-                                m,
-                                c"kind".as_ptr().cast_mut(),
-                                c"outlet".as_ptr().cast_mut(),
-                            ) || !is(
-                                m,
-                                c"mount".as_ptr().cast_mut(),
-                                c"wall".as_ptr().cast_mut(),
-                            ) || !get(m, c"circuit".as_ptr().cast_mut()).is_null()
-                            {
-                                return false;
-                            }
-                            if convertible_outlet(o, cmd == EL_TO_GFCI) {
-                                change = true;
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-                return change;
-            }
-            EL_RESET_BOW => {
-                (*a).enabled = false;
-                {
-                    let mut i: i32 = 0;
-                    while i < n {
-                        if !get(selected_at(i), c"bow".as_ptr().cast_mut()).is_null() {
-                            (*a).enabled = true;
-                        }
-                        i += 1;
-                    }
-                }
-                return true;
-            }
-            EL_ON | EL_OFF | EL_BRIGHTNESS | EL_LIGHT_SET => {
-                {
-                    let mut i: i32 = 0;
-                    while i < n {
-                        {
-                            let o: *mut Json = selected_at(i);
-                            if ((has_lights(o) as i32) != 0
-                                && (cmd == EL_BRIGHTNESS
-                                    || cmd == EL_LIGHT_SET
-                                    || (light_state(p, o, null_mut::<f64>()) as i32)
-                                        == ((cmd == EL_OFF) as i32)))
-                            {
-                                return true;
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-                return false;
-            }
-            EL_SET_DEFAULT => {
-                return (n == 1
-                    && (strcmp((*subjects.offset(0isize)).kind, c"wire".as_ptr().cast_mut())
-                        == 0
-                        || device_slot(first, false) != (null_mut::<c_void>() as *mut i8)));
-            }
-            CAB_OPEN_DOORS | CAB_CLOSE_DOORS | CAB_OPEN_DRAWERS | CAB_CLOSE_DRAWERS
-            | CAB_GENERATE => {
-                let opening: bool = cmd == CAB_OPEN_DOORS || cmd == CAB_OPEN_DRAWERS;
-                let field_name: *mut i8 = if cmd <= CAB_CLOSE_DOORS {
-                    c"openDoors".as_ptr().cast_mut()
+        }
+        CAB_SET_DEFAULT => return PlanRef::from_raw(cabinet_type(item)).flag(c"standard"),
+        WALK_PREVIEW => a.checked = walk_panel_path() == item,
+        WALK_KEY_ADD => {
+            a.enabled = !item_locked(item);
+            a.checked = app().variant.get() == cmd
+                && PlanRef::from_raw(app().tool_options.get()).is(c"id", first.object.id());
+        }
+        WALK_KEY_DELETE => {
+            a.enabled = !item_locked(item)
+                && first
+                    .object
+                    .field(c"points")
+                    .at(app().picked_frame.get())
+                    .field(c"key")
+                    .count()
+                    > 0;
+        }
+        REVERSE_WALL => {
+            return subjects
+                .iter()
+                .any(|s| wall_has_layers(drawing, s.object) && !item_locked(s.native()))
+        }
+        REMOVE_GABLE => {
+            return drawing.field(c"gableLines").children().any(|line| {
+                !item_locked(line.as_ptr().cast_mut())
+                    && subjects.iter().any(|s| covers_opening(line, s.object.id()))
+            })
+        }
+        FRAME_SELECTED => {
+            a.enabled = subjects.iter().any(|s| {
+                if s.kind == c"room" {
+                    let level = drawing
+                        .field(c"levels")
+                        .find_id(s.object.text(c"levelId"))
+                        .as_ptr()
+                        .cast_mut();
+                    !level.is_null()
+                        && (!frame_retained(p, FRAME_FLOOR, level)
+                            || !frame_retained(p, FRAME_CEILING, level))
                 } else {
-                    c"openDrawers".as_ptr().cast_mut()
-                };
-                (*a).enabled = cmd == CAB_GENERATE;
-                {
-                    let mut i: i32 = 0;
-                    while i < n {
-                        {
-                            let o: *mut Json = selected_at(i);
-                            let k: *mut Json = cabinet_type(o);
-                            if k.is_null() || (item_locked(o) as i32) != 0 {
-                                return false;
-                            }
-                            if (if cmd == CAB_GENERATE {
-                                (!cabinet(p, o).top as i32)
-                            } else {
-                                (!cabinet_has_fronts(o) as i32)
-                            }) != 0
-                            {
-                                return false;
-                            }
-                            if (flag(get(o, c"props".as_ptr().cast_mut()), field_name) as i32)
-                                != (opening as i32)
-                            {
-                                (*a).enabled = true;
-                            }
-                        }
-                        i += 1;
-                    }
+                    !frame_retained(
+                        p,
+                        if s.kind == c"wall" {
+                            FRAME_WALL
+                        } else {
+                            FRAME_ROOF
+                        },
+                        s.native(),
+                    )
                 }
-                return true;
-            }
-            CAB_SET_DEFAULT => {
-                return flag(cabinet_type(first), c"standard".as_ptr().cast_mut());
-            }
-            CAD_BREAK => {
-                return (is(
-                    first,
-                    c"kind".as_ptr().cast_mut(),
-                    c"line".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                    || (is(
-                        first,
-                        c"kind".as_ptr().cast_mut(),
-                        c"polyline".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    || (is(
-                        first,
-                        c"kind".as_ptr().cast_mut(),
-                        c"arc".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    || (is(
-                        first,
-                        c"kind".as_ptr().cast_mut(),
-                        c"circle".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0;
-            }
-            CAD_JOIN | CAD_FILLET | CAD_CHAMFER | CAD_SET_RADIUS => {
-                return is(
-                    first,
-                    c"kind".as_ptr().cast_mut(),
-                    c"line".as_ptr().cast_mut(),
-                );
-            }
-            CAD_MAKE_BLOCK => {
-                return n >= 2;
-            }
-            CAD_CLOSE | CAD_LINE_ARC | CAD_SIMPLIFY | CAD_OFFSET | CAD_JOIN_CHAINS => {
-                if cmd == CAD_JOIN_CHAINS && n < 2 {
-                    return false;
-                }
-                (*a).checked = cmd == CAD_CLOSE;
-                {
-                    let mut i: i32 = 0;
-                    while i < n {
-                        {
-                            let o: *mut Json = selected_at(i);
-                            let line: bool =
-                                is(o, c"kind".as_ptr().cast_mut(), c"line".as_ptr().cast_mut());
-                            let poly: bool = is(
-                                o,
-                                c"kind".as_ptr().cast_mut(),
-                                c"polyline".as_ptr().cast_mut(),
-                            );
-                            let arc: bool =
-                                is(o, c"kind".as_ptr().cast_mut(), c"arc".as_ptr().cast_mut());
-                            if cmd == CAD_CLOSE {
-                                if (!poly
-                                    && !is(
-                                        o,
-                                        c"kind".as_ptr().cast_mut(),
-                                        c"spline".as_ptr().cast_mut(),
-                                    ))
-                                    || count(get(o, c"pts".as_ptr().cast_mut())) < 3
-                                {
-                                    return false;
-                                }
-                                if !flag(o, c"closed".as_ptr().cast_mut()) {
-                                    (*a).checked = false;
-                                }
-                            }
-                            if cmd == CAD_LINE_ARC && !line && !arc {
-                                return false;
-                            }
-                            if cmd == CAD_SIMPLIFY && !poly {
-                                return false;
-                            }
-                            if cmd == CAD_OFFSET
-                                && !line
-                                && !poly
-                                && !arc
-                                && !is(
-                                    o,
-                                    c"kind".as_ptr().cast_mut(),
-                                    c"circle".as_ptr().cast_mut(),
-                                )
-                                && !is(
-                                    o,
-                                    c"kind".as_ptr().cast_mut(),
-                                    c"ellipse".as_ptr().cast_mut(),
-                                )
-                            {
-                                return false;
-                            }
-                            if cmd == CAD_JOIN_CHAINS
-                                && !line
-                                && (!poly || (flag(o, c"closed".as_ptr().cast_mut()) as i32) != 0)
-                            {
-                                return false;
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-                return true;
-            }
-            CAM_PATH => {
-                return is(
-                    first,
-                    c"kind".as_ptr().cast_mut(),
-                    c"perspective".as_ptr().cast_mut(),
-                );
-            }
-            WALK_PREVIEW => {
-                (*a).checked = walk_panel_path() == first;
-                return true;
-            }
-            WALK_KEY_ADD => {
-                (*a).enabled = !item_locked(first);
-                (*a).checked = app().variant.get() == cmd
-                    && (is(
-                        app().tool_options.get(),
-                        c"id".as_ptr().cast_mut(),
-                        id(first),
-                    ) as i32)
-                        != 0;
-                return true;
-            }
-            WALK_KEY_DELETE => {
-                (*a).enabled = !item_locked(first)
-                    && count(get(
-                        at(
-                            get(first, c"points".as_ptr().cast_mut()),
-                            app().picked_frame.get(),
-                        ),
-                        c"key".as_ptr().cast_mut(),
-                    )) > 0;
-                return true;
-            }
-            SITE_DEL_REF => {
-                (*a).enabled = (get(first, c"refPoint".as_ptr().cast_mut())
-                    != (null_mut::<c_void>() as *mut Json));
-                return true;
-            }
-            GABLE_WINDOW => {
-                if layer_locked(c"roof-gable-lines".as_ptr().cast_mut()) {
-                    return false;
-                }
-                {
-                    let mut i: i32 = 0;
-                    while i < n {
-                        if (*subjects.offset(i as isize)).exterior {
-                            return true;
-                        }
-                        i += 1;
-                    }
-                }
-                return false;
-            }
-            GABLE_WALLS | HIP_WALLS => {
-                let mut show: bool = false;
-                (*a).checked = cmd == GABLE_WALLS;
-                {
-                    let mut i: i32 = 0;
-                    'cycle14: while i < n {
-                        {
-                            if !(*subjects.offset(i as isize)).exterior {
-                                {
-                                    i += 1;
-                                    continue 'cycle14;
-                                }
-                            }
-                            let roof: *mut Json = get(selected_at(i), c"roof".as_ptr().cast_mut());
-                            if !flag(roof, c"gable".as_ptr().cast_mut()) {
-                                (*a).checked = false;
-                            }
-                            if cmd != HIP_WALLS
-                                || (flag(roof, c"gable".as_ptr().cast_mut()) as i32) != 0
-                                || (flag(roof, c"dutch".as_ptr().cast_mut()) as i32) != 0
-                                || (flag(roof, c"shedHigh".as_ptr().cast_mut()) as i32) != 0
-                            {
-                                show = true;
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-                return show;
-            }
-            REVERSE_WALL => {
-                {
-                    let mut i: i32 = 0;
-                    while i < n {
-                        if (has_wall_layers(p, selected_at(i)) as i32) != 0
-                            && !item_locked(selected_at(i))
-                        {
-                            return true;
-                        }
-                        i += 1;
-                    }
-                }
-                return false;
-            }
-            REMOVE_GABLE => {
-                let lines: *mut Json = get(p, c"gableLines".as_ptr().cast_mut());
-                {
-                    let mut i: i32 = 0;
-                    while i < count(lines) {
-                        {
-                            let mut j: i32 = 0;
-                            while j < n {
-                                if !item_locked(at(lines, i))
-                                    && (gable_covers(at(lines, i), id(selected_at(j))) as i32) != 0
-                                {
-                                    return true;
-                                }
-                                j += 1;
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-                return false;
-            }
-            FRAME_SELECTED => {
-                (*a).enabled = false;
-                {
-                    let mut i: i32 = 0;
-                    while i < n {
-                        {
-                            let o: *mut Json = selected_at(i);
-                            if strcmp(
-                                (*subjects.offset(i as isize)).kind,
-                                c"room".as_ptr().cast_mut(),
-                            ) == 0
-                            {
-                                let l: *mut Json = find_id(
-                                    get(p, c"levels".as_ptr().cast_mut()),
-                                    text(o, c"levelId".as_ptr().cast_mut()),
-                                );
-                                if !l.is_null()
-                                    && (!frame_retained(p, FRAME_FLOOR, l)
-                                        || !frame_retained(p, FRAME_CEILING, l))
-                                {
-                                    (*a).enabled = true;
-                                }
-                            } else if !frame_retained(
-                                p,
-                                if strcmp(
-                                    (*subjects.offset(i as isize)).kind,
-                                    c"wall".as_ptr().cast_mut(),
-                                ) == 0
-                                {
-                                    FRAME_WALL
-                                } else {
-                                    FRAME_ROOF
-                                },
-                                o,
-                            ) {
-                                (*a).enabled = true;
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-                return true;
-            }
-            FRAME_PARENT => {
-                (*a).enabled = false;
-                {
-                    let mut i: i32 = 0;
-                    while i < n {
-                        if rebuildable_parent(p, selected_at(i)) {
-                            (*a).enabled = true;
-                        }
-                        i += 1;
-                    }
-                }
-                return true;
-            }
-            REPLACE_LIBRARY => {
-                {
-                    let mut i: i32 = 1;
-                    while i < n {
-                        if !(strcmp(
-                            (*subjects.offset(0isize)).kind,
-                            (*subjects.offset(i as isize)).kind,
-                        ) == 0)
-                        {
-                            return false;
-                        }
-                        i += 1;
-                    }
-                }
-                return true;
-            }
-            _ => {
-                return true;
+            });
+        }
+        FRAME_PARENT => a.enabled = subjects.iter().any(|s| rebuildable_parent(p, s.native())),
+        _ => {}
+    }
+    true
+}
+
+/// # Safety
+/// The editor thread must keep its selection, face graph and plan fixed for
+/// this query. Results borrow only the supplied command catalog.
+pub(crate) unsafe fn selection_actions(
+    library: PlanRef<'_>,
+    capacity: usize,
+) -> Vec<SelectionAction<'_>> {
+    if capacity == 0 || !editor_available() || !workspace_active().is_null() || walker_view() {
+        return Vec::new();
+    }
+    let count = selection_count();
+    if count == 0 && app().tool.get() != PAINT_TOOL {
+        return Vec::new();
+    }
+    let drawing = PlanRef::from_raw(plan());
+    let profiles = RoomProfiles::new(library, library, drawing);
+    let subjects: Vec<_> = (0..count)
+        .map(|i| describe(drawing, PlanRef::from_raw(selected_at(i))))
+        .collect();
+    let view = if app().view.get() == PLAN_VIEW {
+        c"plan"
+    } else {
+        c"3d"
+    };
+    let mut result = Vec::new();
+    for definition in library.field(c"editBar").children() {
+        if !definition.field(c"view").is_null() && !definition.is(c"view", view) {
+            continue;
+        }
+        let cmd = command_for(library, definition.id().to_bytes());
+        if cmd == 0 {
+            continue;
+        }
+        let mut item = SelectionAction {
+            definition,
+            cmd,
+            band: definition.num(c"band") as i32,
+            enabled: true,
+            checked: false,
+        };
+        let show = if definition.flag(c"empty") {
+            paint_action(
+                &mut item,
+                PlanRef::from_raw(app().prefs.get()).field(c"materials"),
+                app().tool.get(),
+                app().variant.get(),
+            )
+        } else if matching_types(definition, &subjects) {
+            item.checked = app().edit_mode.get() == cmd
+                || app().variant.get() == cmd
+                || app().copy_mode.get() == cmd;
+            drawing_action(&mut item, &subjects, drawing, profiles)
+                .unwrap_or_else(|| editor_action(&mut item, &subjects, drawing))
+        } else {
+            false
+        };
+        if show {
+            item.cmd = match cmd {
+                EL_ON => EL_SELECTION_ON,
+                EL_OFF => EL_SELECTION_OFF,
+                other => other,
+            };
+            result.push(item);
+            if result.len() == capacity {
+                break;
             }
         }
     }
+    result
 }
 
+/// # Safety
+/// Supply space for capacity native actions on the editor thread. The
+/// returned definitions are borrowed until the command catalog is released.
 #[no_mangle]
 pub unsafe extern "C" fn edit_actions(out: *mut EditAction, capacity: i32) -> i32 {
-    if (out.is_null()
-        || capacity <= 0
-        || !workspace_active().is_null()
-        || (walker_view() as i32) != 0)
-    {
+    if out.is_null() || capacity <= 0 || !editor_available() {
         return 0;
     }
-    let mut total: i32 = 0;
-    let n: i32 = selection_count();
-    if n == 0 && app().tool.get() != PAINT_TOOL {
-        return 0;
+    let actions =
+        unsafe { selection_actions(PlanRef::from_raw(scene_library().data), capacity as usize) };
+    for (i, action) in actions.iter().enumerate() {
+        // SAFETY: the query stops at capacity. Do not read the caller's
+        // potentially uninitialized buffer or touch any unused tail.
+        unsafe { out.add(i).write(action.native()) };
     }
-    let subjects: *mut Subject = ((if n != 0 {
-        resize(null_mut::<c_void>(), ((n as usize) * size_of::<Subject>()))
-    } else {
-        null_mut::<c_void>()
-    }) as *mut Subject);
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            (*subjects.offset(i as isize)) = describe(selected_at(i));
-            i += 1;
-        }
-    }
-    let view: *mut i8 = if app().view.get() == PLAN_VIEW {
-        c"plan".as_ptr().cast_mut()
-    } else {
-        c"3d".as_ptr().cast_mut()
-    };
-    let defs: *mut Json = get(scene_library().data, c"editBar".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(defs) {
-            {
-                let t: *mut Json = at(defs, i);
-                if !get(t, c"view".as_ptr().cast_mut()).is_null()
-                    && !is(t, c"view".as_ptr().cast_mut(), view)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let mut item: EditAction = EditAction {
-                    definition: t,
-                    cmd: command_id(id(t)),
-                    band: num(t, c"band".as_ptr().cast_mut()) as i32,
-                    enabled: true,
-                    checked: false,
-                };
-                if item.cmd != 0 && (edit_visible(&raw mut item, subjects, n) as i32) != 0 {
-                    if item.cmd == EL_ON || item.cmd == EL_OFF {
-                        item.cmd = if item.cmd == EL_ON {
-                            EL_SELECTION_ON
-                        } else {
-                            EL_SELECTION_OFF
-                        };
-                    }
-                    (*out.offset({
-                        let old = total;
-                        total += 1;
-                        old
-                    } as isize)) = item;
-                    if total >= capacity {
-                        break 'cycle2;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    free(subjects as *mut c_void);
-    return total;
+    actions.len() as i32
 }
 
 /* Add in order of priority so a small symbol never hides its move or rotation grip. */
@@ -4465,5 +4157,109 @@ mod alignment_tests {
             7,
             |_, _| false
         ));
+    }
+}
+
+#[cfg(test)]
+mod selection_action_tests {
+    use super::*;
+
+    fn action(cmd: i32) -> SelectionAction<'static> {
+        SelectionAction {
+            definition: PlanRef::empty(),
+            cmd,
+            band: 0,
+            enabled: true,
+            checked: false,
+        }
+    }
+
+    #[test]
+    fn paint_default_differs_from_a_cleared_material() {
+        let mut prefs = json::Owned::empty_object();
+        let mut a = action(MAT_DUPLICATE);
+        assert!(paint_action(&mut a, prefs.view(), PAINT_TOOL, 0));
+        assert!(a.enabled);
+        prefs.edit().set_null(c"material");
+        assert!(paint_action(&mut a, prefs.view(), PAINT_TOOL, 0));
+        assert!(!a.enabled);
+        a.cmd = MAT_RESTORE;
+        assert!(paint_action(&mut a, prefs.view(), PAINT_TOOL, 0));
+        assert!(a.checked);
+        assert!(!paint_action(&mut a, prefs.view(), PAINT_TOOL, PAINT_EDIT));
+        a.cmd = MAT_WHOLE;
+        assert!(paint_action(&mut a, prefs.view(), PAINT_TOOL, PAINT_EDIT));
+        assert!(a.checked);
+        assert!(!paint_action(&mut a, prefs.view(), PAINT_TOOL, PAINT_PICK));
+    }
+
+    #[test]
+    fn selection_requires_all_types_and_tracks_closed_and_open_shapes() {
+        let selection=json::Owned::from_bytes(br#"[{"kind":"polyline","pts":[1,2,3],"closed":true},{"kind":"spline","pts":[4,5,6]},{"kind":"cloud"}]"#).unwrap();
+        let rows = selection.view();
+        let one = Subject::new(c"cadShapes", rows.at(0), false);
+        let two = Subject::new(c"cadShapes", rows.at(1), false);
+        let cloud = Subject::new(c"annotations", rows.at(2), false);
+        assert_eq!(cloud.kind, c"revision-cloud");
+        assert!(cloud.reflect);
+        let def = json::Owned::from_bytes(br#"{"types":["cad"]}"#).unwrap();
+        assert!(!matching_types(def.view(), &[]));
+        assert!(matching_types(def.view(), &[one, two]));
+        assert!(!matching_types(def.view(), &[one, two, cloud]));
+        let mut a = action(CAD_CLOSE);
+        assert!(cad_action(&mut a, &[one]));
+        assert!(a.checked);
+        assert!(cad_action(&mut a, &[one, two]));
+        assert!(!a.checked);
+        a.cmd = CAD_JOIN_CHAINS;
+        assert!(!cad_action(&mut a, &[one, two]));
+    }
+
+    #[test]
+    fn invalid_room_indexes_never_escape_the_face_graph() {
+        let wall = json::Owned::from_bytes(br#"{"a":{"x":0,"y":0},"b":{"x":20,"y":0}}"#).unwrap();
+        let mut ring = [v(0., 0.), v(10., 0.), v(10., 10.)];
+        let mut sides = [0, 0, 0];
+        let mut room = Room {
+            p: ring.as_mut_ptr(),
+            n: 3,
+            label: v(5., 3.),
+            area: 50.,
+            tag: null_mut(),
+            edges: sides.as_mut_ptr(),
+            standard_area: 50.,
+            bounds: ring_bounds(&ring),
+        };
+        let mut edge = Stretch {
+            a: ring[0],
+            b: ring[1],
+            wall: wall.as_ptr().cast_mut(),
+            left: i32::MAX,
+            right: i32::MIN,
+        };
+        let graph = Faces {
+            room: &mut room,
+            n: 1,
+            edge: &raw mut edge,
+            edges: 1,
+            ..Default::default()
+        };
+        let normal = |graph: &Faces, offset| {
+            // SAFETY: these stack-backed room and edge slices are only read during this call.
+            roof_normal(
+                unsafe { FaceView::from_raw(graph) },
+                wall.view(),
+                offset,
+                |_| true,
+            )
+        };
+        assert!(normal(&graph, -1.).is_none());
+        edge.left = 0;
+        assert!(normal(&graph, 15.).is_none());
+        assert!(dist(normal(&graph, 5.).unwrap(), v(0., -1.)) < 1e-9);
+        edge.right = 0;
+        assert!(normal(&graph, 5.).is_none());
+        edge.left = -1;
+        assert!(dist(normal(&graph, 5.).unwrap(), v(0., 1.)) < 1e-9);
     }
 }

@@ -10243,6 +10243,12 @@ static void test_edit_bar(void) {
     app.tool = PAINT_TOOL;
     int n = edit_actions(list, COUNT(list));
     CHECK(n == 9 && list[0].cmd == MAT_COMPONENT && list[0].checked);
+    EditAction limited[2] = {{.cmd = -3}, {.cmd = -4}};
+    CHECK(edit_actions(NULL, 1) == 0);
+    CHECK(edit_actions(limited, 0) == 0 && edit_actions(limited, -1) == 0);
+    CHECK(limited[0].cmd == -3 && limited[1].cmd == -4);
+    CHECK(edit_actions(limited, 1) == 1 && limited[0].definition == list[0].definition);
+    CHECK(limited[0].cmd == MAT_COMPONENT && limited[0].checked && limited[1].cmd == -4);
     tools_refresh();
     CHECK(SendMessageW(bar, TB_BUTTONCOUNT, 0, 0) == 9);
     CHECK(SendMessageW(bar, TB_ISBUTTONCHECKED, EDIT_BASE, 0));

@@ -248,7 +248,7 @@ fn normalize_living_labels(plan: &mut PlanEdit<'_>) {
     }
 }
 
-fn covers_opening(line: PlanRef<'_>, opening: &CStr) -> bool {
+pub(crate) fn covers_opening(line: PlanRef<'_>, opening: &CStr) -> bool {
     !opening.is_empty()
         && (line.is(c"openingId", opening)
             || line
@@ -689,8 +689,7 @@ pub unsafe extern "C" fn entity_position(
     group.as_ptr().cast_mut()
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn entity_type(group: *mut i8) -> *mut i8 {
+fn type_for_group(group: &CStr) -> &CStr {
     static NAMES: [(&CStr, &CStr); 43] = [
         (c"walls", c"wall"),
         (c"livingAreaLabels", c"living-area"),
@@ -736,27 +735,50 @@ pub unsafe extern "C" fn entity_type(group: *mut i8) -> *mut i8 {
         (c"siteFeatures", c"siteFeature"),
         (c"moldings", c"molding"),
     ];
-    let wanted = c_bytes(group);
     NAMES
         .iter()
-        .find(|(name, _)| name.to_bytes() == wanted)
-        .map_or(group, |(_, kind)| kind.as_ptr().cast_mut())
+        .find(|(name, _)| *name == group)
+        .map_or(group, |(_, kind)| kind)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn entity_kind(group: *mut i8, o: *mut Json) -> *mut i8 {
-    if strcmp(group, c"annotations".as_ptr().cast_mut()) == 0 {
-        if is(o, c"kind".as_ptr().cast_mut(), c"north".as_ptr().cast_mut()) {
-            return c"north-arrow".as_ptr().cast_mut();
-        }
-        if is(o, c"kind".as_ptr().cast_mut(), c"cloud".as_ptr().cast_mut()) {
-            return c"revision-cloud".as_ptr().cast_mut();
-        }
-        if (*text(o, c"kind".as_ptr().cast_mut())) != 0 {
-            return text(o, c"kind".as_ptr().cast_mut());
+pub(crate) fn kind_for_object<'a>(group: &'a CStr, object: PlanRef<'a>) -> &'a CStr {
+    if group == c"annotations" {
+        let kind = object.text(c"kind");
+        match kind.to_bytes() {
+            b"north" => return c"north-arrow",
+            b"cloud" => return c"revision-cloud",
+            b"" => {}
+            _ => return kind,
         }
     }
-    return entity_type(group);
+    type_for_group(group)
+}
+
+/// # Safety
+/// A non-null group must be terminated. The result can borrow that name.
+#[no_mangle]
+pub unsafe extern "C" fn entity_type(group: *mut i8) -> *mut i8 {
+    if group.is_null() {
+        return null_mut();
+    }
+    type_for_group(unsafe { CStr::from_ptr(group) })
+        .as_ptr()
+        .cast_mut()
+}
+
+/// # Safety
+/// The returned name may borrow the supplied group or annotation. Supply
+/// a terminated group and a null or readable object.
+#[no_mangle]
+pub unsafe extern "C" fn entity_kind(group: *mut i8, o: *mut Json) -> *mut i8 {
+    if group.is_null() {
+        return null_mut();
+    }
+    kind_for_object(unsafe { CStr::from_ptr(group) }, unsafe {
+        PlanRef::from_raw(o)
+    })
+    .as_ptr()
+    .cast_mut()
 }
 
 /* Layer references are typed. A wall and a fixture imported with the same

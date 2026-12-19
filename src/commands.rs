@@ -1039,9 +1039,10 @@ pub unsafe extern "C" fn search_action(edit: bool) -> i32 {
         return 0;
     }
     let prompt = if edit {
-        let mut list = [EditAction::default(); 128];
-        // SAFETY: edit_actions writes at most the supplied number of entries.
-        let count = unsafe { edit_actions(list.as_mut_ptr(), list.len() as i32) };
+        // SAFETY: query the current selection before opening the command prompt.
+        let list = unsafe {
+            selection_actions(PlanRef::from_raw(scene_library().data), EDIT_CAP as usize)
+        };
         let keys = ShortcutMap::new(
             PlanRef::from_raw(scene_library().data),
             PlanRef::from_raw(app().prefs.get()),
@@ -1049,11 +1050,11 @@ pub unsafe extern "C" fn search_action(edit: bool) -> i32 {
         );
         let actions = keys.library.field(c"actions");
         let mut rows = Vec::new();
-        for item in list.iter().take(count.max(0) as usize) {
+        for item in list {
             if !item.enabled || matches!(item.cmd, 0 | EDIT_SEARCH | TOOL_SEARCH) {
                 continue;
             }
-            let def = PlanRef::from_raw(item.definition);
+            let def = item.definition;
             rows.push(action_choice(
                 keys,
                 actions.find_id(def.id()),
