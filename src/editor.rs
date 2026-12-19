@@ -5689,7 +5689,7 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
         let mut grips: PlanGrips = plan_grips();
         let mut special: i32 = grip_hit(&raw mut grips, app().mouse.get());
         if special == 0 && selection_count() == 1 {
-            special = dim_grip(app().sel.get(), app().mouse.get());
+            special = selected_dimension_handle(app().mouse.get());
         }
         if special == 0 && selection_count() == 1 {
             special = selected_grip(app().sel.get(), app().mouse.get());

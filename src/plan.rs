@@ -12904,57 +12904,35 @@ unsafe fn stair_dimensions(d: *mut Draw, o: *mut Json) {
     );
 }
 
-unsafe extern "C" fn draw_dim_handle(data: *mut c_void, code: i32, p: V) {
-    let d: *mut Draw = data as *mut Draw;
-    let mut size: f64 = ((2 * PALETTE.get().handle_size + 1) as f64) / tool_zoom();
-    if code >= DIM_ROTATE_GRIP && code < DIM_GAP_GRIP {
-        disk_plan(
-            d,
-            p,
-            size * 0.52f64,
-            PALETTE.get().line,
-            PALETTE.get().secondary,
-            1,
-        );
+fn draw_dim_handle(canvas: &mut PlanCanvas<'_>, code: i32, p: V) {
+    let palette = PALETTE.get();
+    let mut size = f64::from(2 * palette.handle_size + 1) / tool_zoom();
+    if (DIM_ROTATE_GRIP..DIM_GAP_GRIP).contains(&code) {
+        canvas.disk(p, size * 0.52, palette.line, palette.secondary, 1);
         return;
     }
-    let point0: bool = code < DIM_LABEL_GRIP;
-    let label: bool = code >= DIM_LABEL_GRIP && code < DIM_ROTATE_GRIP;
-    let mut q: [V; 4] = [V::default(); 4];
-    if !point0 {
-        size *= if (label as i32) != 0 { 0.7f64 } else { 0.85f64 };
+    let point = code < DIM_LABEL_GRIP;
+    let label = (DIM_LABEL_GRIP..DIM_ROTATE_GRIP).contains(&code);
+    if !point {
+        size *= if label { 0.7 } else { 0.85 };
     }
-    footprint(
-        p,
-        if (point0 as i32) != 0 || code == DIM_ADD_GRIP {
-            0.0f64
-        } else {
-            (3.141592653589793f64 / 4.0f64)
-        },
-        size,
-        size,
-        &raw mut q as *mut V,
-    );
-    path(
-        d,
-        &q,
-        true,
-        PALETTE.get().line,
-        if (point0 as i32) != 0 {
-            PALETTE.get().handle
-        } else {
-            (if (label as i32) != 0 {
-                PALETTE.get().selected_edge
-            } else {
-                PALETTE.get().secondary
-            })
-        },
-        1,
-    );
+    let angle = if point || code == DIM_ADD_GRIP {
+        0.
+    } else {
+        std::f64::consts::PI / 4.
+    };
+    let fill = if point {
+        palette.handle
+    } else if label {
+        palette.selected_edge
+    } else {
+        palette.secondary
+    };
+    canvas.polygon(&footprint_points(p, angle, size, size), palette.line, fill);
     if code == DIM_ADD_GRIP {
-        let u: V = v(size * 0.38f64, 0.0f64);
-        segment(d, sub(p, u), add(p, u), PALETTE.get().line, 1);
-        segment(d, sub(p, perp(u)), add(p, perp(u)), PALETTE.get().line, 1);
+        let u = v(size * 0.38, 0.);
+        canvas.line(sub(p, u), add(p, u), palette.line, 1);
+        canvas.line(sub(p, perp(u)), add(p, perp(u)), palette.line, 1);
     }
 }
 
@@ -14064,11 +14042,16 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         grips.unwrap_or_else(|| (selected_item.point(c"a"), selected_item.point(c"b")));
     if selected_dim {
         if !app().printing.get() {
-            dim_handles(
-                app().sel.get(),
-                Some(draw_dim_handle),
-                &raw mut d as *mut c_void,
+            let handles = dimension_handles(
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(plan()),
+                selected_item,
+                app().dim_extensions.get(),
             );
+            let mut canvas = PlanCanvas::bind(&mut d);
+            for (code, point) in handles {
+                draw_dim_handle(&mut canvas, code, point);
+            }
         }
     } else if let Some((a, b)) = grips {
         {

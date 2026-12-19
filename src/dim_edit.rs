@@ -1443,6 +1443,65 @@ pub unsafe extern "C" fn dim_edit_command(cmd: i32) -> bool {
     return true;
 }
 
+/// The native visitor may edit the plan or release the original
+/// dimension on its very first call. Finish all reads before dispatch.
+pub(crate) fn dimension_handles(
+    lib: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    dim: PlanRef<'_>,
+    extensions: bool,
+) -> Vec<(i32, V)> {
+    let n = dimension_count(dim);
+    if dim.field(c"a").is_null() || !(2..=DIM_MAX_POINTS).contains(&n) {
+        return Vec::new();
+    }
+    let layout = DimensionLayout::new(lib, drawing, dim);
+    let mut handles = Vec::with_capacity(n as usize);
+    if extensions && !layout.angular {
+        for foot in layout.feet.iter().filter(|f| f.extension) {
+            handles.push((DIM_GAP_GRIP + foot.index, foot.start));
+            handles.push((DIM_OVER_GRIP + foot.index, foot.end));
+        }
+        return handles;
+    }
+    for j in 0..n {
+        handles.push((DIM_GRIP + j, dimension_point(dim, j)));
+    }
+    if layout.angular {
+        return handles;
+    }
+    let [first, .., last] = layout.feet.as_slice() else {
+        return handles;
+    };
+    for t in layout.texts.iter().filter(|t| !t.secondary) {
+        handles.push((DIM_LABEL_GRIP + t.seg, t.center));
+        handles.push((
+            DIM_ROTATE_GRIP + t.seg,
+            add(
+                t.center,
+                mul(v(sin(t.angle), -cos(t.angle)), 1.1 * layout.size),
+            ),
+        ));
+    }
+    let lo = first.foot;
+    let hi = last.foot;
+    let up = v(sin(layout.angle), -cos(layout.angle));
+    handles.push((DIM_EXTEND_LOW, sub(lo, mul(layout.u, layout.size * 1.6))));
+    handles.push((DIM_EXTEND_HIGH, add(hi, mul(layout.u, layout.size * 1.6))));
+    handles.push((
+        DIM_ADD_GRIP,
+        sub(
+            add(mul(add(lo, hi), 0.5), mul(layout.u, 2.2 * layout.size)),
+            mul(up, 0.2 * layout.size),
+        ),
+    ));
+    handles
+}
+
+/// # Safety
+/// The editor must own the active drawing and catalog. The dimension must
+/// be readable through snapshot creation. The visitor and its context stay
+/// valid until the final handle is delivered, even during nested calls.
 #[no_mangle]
 pub unsafe extern "C" fn dim_handles(
     d: *mut Json,
@@ -1452,109 +1511,98 @@ pub unsafe extern "C" fn dim_handles(
     let Some(visit) = visit else {
         return;
     };
-    if d.is_null() || get(d, c"a".as_ptr().cast_mut()).is_null() || dim_count(d) > DIM_MAX_POINTS {
+    if !on_editor_thread() || d.is_null() {
         return;
     }
-    let mut l: DimLayout = dim_layout(plan(), d);
-    if (app().dim_extensions.get() as i32) != 0 && app().sel.get() == d && !l.angular {
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < l.n {
-                {
-                    let f: DimFoot = *l.feet.offset(i as isize);
-                    if !f.extension {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    visit(data, DIM_GAP_GRIP + f.index, f.start);
-                    visit(data, DIM_OVER_GRIP + f.index, f.end);
-                }
-                i += 1;
-            }
+    let handles = unsafe {
+        dimension_handles(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(d),
+            app().dim_extensions.get() && app().sel.get() == d,
+        )
+    };
+    for (code, pos) in handles {
+        // SAFETY: dispatch only copied coordinates and the caller's context.
+        unsafe {
+            visit(data, code, pos);
         }
-    } else {
-        {
-            let mut j: i32 = 0;
-            while j < dim_count(d) {
-                visit(data, DIM_GRIP + j, dim_point(d, j));
-                j += 1;
-            }
-        }
-        if !l.angular && l.n >= 2 {
-            {
-                let mut j: i32 = 0;
-                'cycle3: while j < l.labels {
-                    {
-                        let t: *mut DimText = l.texts.offset(j as isize);
-                        if (*t).secondary {
-                            {
-                                j += 1;
-                                continue 'cycle3;
-                            }
-                        }
-                        visit(data, DIM_LABEL_GRIP + (*t).seg, (*t).center);
-                        visit(
-                            data,
-                            DIM_ROTATE_GRIP + (*t).seg,
-                            add(
-                                (*t).center,
-                                mul(v(sin((*t).angle), -cos((*t).angle)), 1.1f64 * l.size),
-                            ),
-                        );
-                    }
-                    j += 1;
-                }
-            }
-            let lo: V = (*l.feet.offset(0isize)).foot;
-            let hi: V = (*l.feet.offset((l.n - 1) as isize)).foot;
-            let up: V = v(sin(l.angle), -cos(l.angle));
-            visit(data, DIM_EXTEND_LOW, sub(lo, mul(l.u, l.size * 1.6f64)));
-            visit(data, DIM_EXTEND_HIGH, add(hi, mul(l.u, l.size * 1.6f64)));
-            visit(
-                data,
-                DIM_ADD_GRIP,
-                sub(
-                    add(mul(add(lo, hi), 0.5f64), mul(l.u, 2.2f64 * l.size)),
-                    mul(up, 0.2f64 * l.size),
-                ),
-            );
-        }
-    }
-    free_dim_layout(&raw mut l);
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct GripQuery {
-    pub q: V,
-    pub best: f64,
-    pub hit: i32,
-}
-unsafe extern "C" fn closest_dim_grip(data: *mut c_void, code: i32, p: V) {
-    let query: *mut GripQuery = data as *mut GripQuery;
-    let delta: f64 = dist((*query).q, p);
-    if delta < (*query).best {
-        (*query).best = delta;
-        (*query).hit = code;
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dim_grip(d: *mut Json, q: V) -> i32 {
-    if get(d, c"a".as_ptr().cast_mut()).is_null()
-        || !(strcmp(entity_group(plan(), d), c"dimensions".as_ptr().cast_mut()) == 0)
-    {
+fn closest_dimension_handle(handles: &[(i32, V)], q: V, tolerance: f64) -> i32 {
+    let mut best = tolerance;
+    let mut hit = 0;
+    for &(code, p) in handles {
+        let delta = dist(q, p);
+        if delta < best {
+            best = delta;
+            hit = code;
+        }
+    }
+    hit
+}
+
+pub(crate) fn dimension_hit(
+    lib: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    prefs: PlanRef<'_>,
+    identity: *mut Json,
+    q: V,
+    zoom: f64,
+    extensions: bool,
+) -> i32 {
+    let dim = drawing.field(c"dimensions").resolve_child(identity);
+    if dim.is_null() {
         return 0;
     }
-    let mut query: GripQuery = GripQuery {
-        q: q,
-        best: ((handle_radius() + 4) as f64) / fmax(0.02f64, tool_zoom()),
-        hit: 0,
-    };
-    dim_handles(d, Some(closest_dim_grip), &raw mut query as *mut c_void);
-    return query.hit;
+    let tolerance = f64::from(grip_radius(prefs) + 4) / fmax(0.02, zoom);
+    closest_dimension_handle(
+        &dimension_handles(lib, drawing, dim, extensions),
+        q,
+        tolerance,
+    )
+}
+
+/// # Safety
+/// Requires a readable editor drawing, preferences and catalog. Look up
+/// the candidate by identity only before using its geometry.
+#[no_mangle]
+pub unsafe extern "C" fn dim_grip(d: *mut Json, q: V) -> i32 {
+    if !on_editor_thread() {
+        return 0;
+    }
+    unsafe {
+        dimension_hit(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(app().prefs.get()),
+            d,
+            q,
+            tool_zoom(),
+            app().dim_extensions.get() && app().sel.get() == d,
+        )
+    }
+}
+
+/// # Safety
+/// Call during mouse processing with the editor drawing, preferences
+/// and catalog live on their owning thread.
+pub unsafe fn selected_dimension_handle(q: V) -> i32 {
+    if !on_editor_thread() {
+        return 0;
+    }
+    unsafe {
+        dimension_hit(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(app().prefs.get()),
+            app().sel.get(),
+            q,
+            tool_zoom(),
+            app().dim_extensions.get(),
+        )
+    }
 }
 
 unsafe fn snapped_offset(d: *mut Json, delta: V) -> f64 {
@@ -1607,18 +1655,20 @@ unsafe fn snapped_offset(d: *mut Json, delta: V) -> f64 {
 }
 
 unsafe fn extend_dimension(d: *mut Json, low: bool, dest: V) -> bool {
-    let mut l: DimLayout = dim_layout(plan(), d);
-    if (l.n < 2 || (l.angular as i32) != 0) {
-        free_dim_layout(&raw mut l);
+    let layout = DimensionLayout::new(
+        PlanRef::from_raw(scene_library().data),
+        PlanRef::from_raw(plan()),
+        PlanRef::from_raw(d),
+    );
+    let [first, .., last] = layout.feet.as_slice() else {
+        return false;
+    };
+    if layout.angular {
         return false;
     }
-    let from: V = (*l
-        .feet
-        .offset((if (low as i32) != 0 { 0 } else { (l.n - 1) }) as isize))
-    .foot;
-    let u: V = l.u;
-    let along: f64 = dot(sub(dest, from), u);
-    free_dim_layout(&raw mut l);
+    let from = if low { first.foot } else { last.foot };
+    let u = layout.u;
+    let along = dot(sub(dest, from), u);
     if ((if (low as i32) != 0 {
         ((along > (-1i32 as f64)) as i32)
     } else {
@@ -1751,138 +1801,86 @@ unsafe fn extend_dimension(d: *mut Json, low: bool, dest: V) -> bool {
     return dim_count(d) > count0;
 }
 
-unsafe fn adjust_extension(d: *mut Json, handle: i32, dest: V) -> bool {
-    let over: bool = handle >= DIM_OVER_GRIP;
-    let i: i32 = handle
-        - (if (over as i32) != 0 {
-            DIM_OVER_GRIP
-        } else {
-            DIM_GAP_GRIP
-        });
-    if (i < 0
-        || i >= dim_count(d)
-        || (is(
-            d,
-            c"kind".as_ptr().cast_mut(),
-            c"angular".as_ptr().cast_mut(),
-        ) as i32)
-            != 0)
-    {
+fn adjust_extension(mut dim: PlanEdit<'_>, handle: i32, dest: V) -> bool {
+    let over = handle >= DIM_OVER_GRIP;
+    let Some(i) = handle.checked_sub(if over { DIM_OVER_GRIP } else { DIM_GAP_GRIP }) else {
+        return false;
+    };
+    let original = dim.view();
+    if !(0..dimension_count(original)).contains(&i) || original.is(c"kind", c"angular") {
         return false;
     }
-    let p: V = dim_point(d, i);
-    let normal: V = perp(dim_axis(d));
-    let offset: f64 = dot(sub(pt(d, c"a".as_ptr().cast_mut()), p), normal)
-        + num(d, c"offset".as_ptr().cast_mut());
-    let dir: V = mul(normal, ((if offset < 0.0f64 { (-1i32) } else { 1 }) as f64));
-    let distance: f64 = dot(sub(dest, p), dir)
-        - (if (over as i32) != 0 {
-            fabs(offset)
-        } else {
-            0.0f64
-        });
-    setnum(
-        dim_extension(d, i),
-        if (over as i32) != 0 {
-            c"over".as_ptr().cast_mut()
-        } else {
-            c"gap".as_ptr().cast_mut()
-        },
-        fmax(0.0f64, round(distance * 100.0f64) / 100.0f64),
+    let p = dimension_point(original, i);
+    let normal = perp(dimension_axis(original));
+    let offset = dot(sub(original.point(c"a"), p), normal) + original.num(c"offset");
+    let direction = mul(normal, if offset < 0. { -1. } else { 1. });
+    let distance = dot(sub(dest, p), direction) - if over { fabs(offset) } else { 0. };
+    dimension_extension(&mut dim, i).set_number(
+        if over { c"over" } else { c"gap" },
+        fmax(0., round(distance * 100.) / 100.),
     );
-    return true;
+    true
 }
 
-unsafe fn adjust_label(d: *mut Json, handle: i32, delta: V, dest: V) -> bool {
-    let turn: bool = handle >= DIM_ROTATE_GRIP;
-    let i: i32 = handle
-        - (if (turn as i32) != 0 {
-            DIM_ROTATE_GRIP
-        } else {
-            DIM_LABEL_GRIP
-        });
-    if (i < 0
-        || i >= dim_count(d)
-        || (is(
-            d,
-            c"kind".as_ptr().cast_mut(),
-            c"angular".as_ptr().cast_mut(),
-        ) as i32)
-            != 0)
-    {
+fn adjust_label(
+    mut dim: PlanEdit<'_>,
+    layout: &DimensionLayout,
+    handle: i32,
+    delta: V,
+    dest: V,
+    fine: bool,
+    zoom: f64,
+) -> bool {
+    use std::f64::consts::PI;
+    let turn = handle >= DIM_ROTATE_GRIP;
+    let Some(i) = handle.checked_sub(if turn {
+        DIM_ROTATE_GRIP
+    } else {
+        DIM_LABEL_GRIP
+    }) else {
+        return false;
+    };
+    if !(0..dimension_count(dim.view())).contains(&i) || layout.angular {
         return false;
     }
-    let mut l: DimLayout = dim_layout(plan(), d);
-    let mut ok: bool = false;
-    {
-        let mut j: i32 = 0;
-        'cycle1: while j < l.labels {
-            {
-                let t: DimText = *l.texts.offset(j as isize);
-                if (t.secondary as i32) != 0 || t.seg != i {
-                    {
-                        j += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let ext: *mut Json = dim_extension(d, i);
-                let seg: *mut Json = ensure(ext, c"seg".as_ptr().cast_mut(), OBJECT);
-                if seg.is_null() {
-                    break 'cycle1;
-                }
-                if turn {
-                    let to: V = sub(dest, t.center);
-                    let step: f64 =
-                        if (app().drag_shift.get() as i32) != 0 || (keydown(16) as i32) != 0 {
-                            (3.141592653589793f64 / 180.0f64)
-                        } else {
-                            (3.141592653589793f64 / 12.0f64)
-                        };
-                    let mut a: f64 =
-                        floor((atan2(to.y, to.x) + 3.141592653589793f64 / 2.0f64) / step + 0.5f64)
-                            * step;
-                    a = atan2(sin(a), cos(a));
-                    if fabs(atan2(sin(a - l.angle), cos(a - l.angle))) < 1e-06f64 {
-                        unset(seg, c"angle".as_ptr().cast_mut());
-                    } else {
-                        setnum(
-                            seg,
-                            c"angle".as_ptr().cast_mut(),
-                            round(a * 1000000.0f64) / 1000000.0f64,
-                        );
-                    }
-                } else {
-                    let shift: V = sub(add(t.center, delta), t.home);
-                    if length(shift) * fmax(0.05f64, tool_zoom()) < 8.0f64 {
-                        unset(seg, c"dx".as_ptr().cast_mut());
-                        unset(seg, c"dy".as_ptr().cast_mut());
-                    } else {
-                        setnum(
-                            seg,
-                            c"dx".as_ptr().cast_mut(),
-                            round(shift.x * 100.0f64) / 100.0f64,
-                        );
-                        setnum(
-                            seg,
-                            c"dy".as_ptr().cast_mut(),
-                            round(shift.y * 100.0f64) / 100.0f64,
-                        );
-                    }
-                }
-                if count(seg) == 0 {
-                    unset(ext, c"seg".as_ptr().cast_mut());
-                }
-                if count(ext) == 0 {
-                    set_dimension_option(&mut PlanEdit::from_raw(d), c"exts", i, None);
-                }
-                ok = true;
-                break 'cycle1;
-            }
-            j += 1;
+    let Some(text) = layout.texts.iter().find(|t| !t.secondary && t.seg == i) else {
+        return false;
+    };
+    let mut ext = dimension_extension(&mut dim, i);
+    if !matches!(ext.view().field(c"seg").kind(), NIL | OBJECT) {
+        return false;
+    }
+    let mut seg = ext.ensure_object(c"seg");
+    if seg.view().is_null() {
+        return false;
+    }
+    if turn {
+        let to = sub(dest, text.center);
+        let step = if fine { PI / 180. } else { PI / 12. };
+        let a = floor((atan2(to.y, to.x) + PI / 2.) / step + 0.5) * step;
+        let angle = atan2(sin(a), cos(a));
+        if fabs(atan2(sin(angle - layout.angle), cos(angle - layout.angle))) < 1e-6 {
+            seg.unset(c"angle");
+        } else {
+            seg.set_number(c"angle", round(angle * 1e6) / 1e6);
+        }
+    } else {
+        let shift = sub(add(text.center, delta), text.home);
+        if length(shift) * fmax(0.05, zoom) < 8. {
+            seg.unset(c"dx");
+            seg.unset(c"dy");
+        } else {
+            seg.set_number(c"dx", round(shift.x * 100.) / 100.);
+            seg.set_number(c"dy", round(shift.y * 100.) / 100.);
         }
     }
-    free_dim_layout(&raw mut l);
-    return ok;
+    if seg.view().count() == 0 {
+        ext.unset(c"seg");
+    }
+    if ext.view().count() == 0 {
+        set_dimension_option(&mut dim, c"exts", i, None);
+    }
+    true
 }
 
 #[no_mangle]
@@ -1908,11 +1906,25 @@ pub unsafe extern "C" fn dim_drag(
             return false;
         }
     } else if handle >= DIM_GAP_GRIP && handle < DIM_EXTEND_LOW {
-        if !adjust_extension(d, handle, dest) {
+        if !adjust_extension(PlanEdit::from_raw(d), handle, dest) {
             return false;
         }
     } else if handle >= DIM_LABEL_GRIP && handle < DIM_GAP_GRIP {
-        if !adjust_label(d, handle, delta, dest) {
+        let layout = DimensionLayout::new(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(d),
+        );
+        let fine = app().drag_shift.get() || keydown(16);
+        if !adjust_label(
+            PlanEdit::from_raw(d),
+            &layout,
+            handle,
+            delta,
+            dest,
+            fine,
+            tool_zoom(),
+        ) {
             return false;
         }
     } else if handle >= DIM_GRIP || handle == 1 || handle == 2 {

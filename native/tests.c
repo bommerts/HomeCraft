@@ -19413,6 +19413,26 @@ static void test_annotation_gestures(void) {
     drop(app.prefs);
     app.prefs = pref;
 }
+typedef struct {
+    Json *original;
+    Json *live;
+    int count;
+    int codes[7];
+    V points[7];
+} HandleVisit;
+
+static void remove_dimension_during_visit(void *ptr, int code, V p) {
+    HandleVisit *v0 = ptr;
+    CHECK(v0->count < COUNT(v0->codes));
+    if (!v0->count) {
+        drop(v0->original);
+        v0->original = NULL;
+        CHECK(dim_grip(v0->live, p) == DIM_GRIP);
+    }
+    v0->codes[v0->count] = code;
+    v0->points[v0->count++] = p;
+}
+
 static void test_dimension_dragging(void) {
 
     CHECK(load_doc(&app.doc, empty_plan()));
@@ -19441,6 +19461,14 @@ static void test_dimension_dragging(void) {
     DimLayout l = dim_layout(p, d);
     CHECK(l.n == 2 && l.labels == 1);
     V center = l.texts[0].center, rp = sub(center, v(0, l.size * 1.1));
+    HandleVisit handles = {copy(d), d};
+    dim_handles(handles.original, remove_dimension_during_visit, &handles);
+    CHECK(!handles.original && handles.count == 7);
+    CHECK(handles.codes[0] == DIM_GRIP && handles.codes[1] == DIM_GRIP + 1);
+    CHECK(handles.codes[2] == DIM_LABEL_GRIP && handles.codes[3] == DIM_ROTATE_GRIP);
+    CHECK(handles.codes[4] == DIM_EXTEND_LOW && handles.codes[5] == DIM_EXTEND_HIGH && handles.codes[6] == DIM_ADD_GRIP);
+    CLOSE_TO(dist(handles.points[2], center), 0.);
+    CLOSE_TO(dist(handles.points[3], rp), 0.);
     CHECK(dim_grip(d, center) == DIM_LABEL_GRIP);
     CHECK(dim_grip(d, rp) == DIM_ROTATE_GRIP);
     CHECK(dim_grip(d, v(120 - l.size * 1.6, 180)) == DIM_EXTEND_LOW);

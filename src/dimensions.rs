@@ -1,7 +1,7 @@
 use crate::*;
 /* Matching array slots refer to the same measured feature, even when the display is sorted. */
 
-fn point_count(d: PlanRef<'_>) -> i32 {
+pub(crate) fn dimension_count(d: PlanRef<'_>) -> i32 {
     if d.is(c"kind", c"angular") {
         3
     } else {
@@ -11,7 +11,7 @@ fn point_count(d: PlanRef<'_>) -> i32 {
 
 #[no_mangle]
 pub unsafe extern "C" fn dim_count(d: *mut Json) -> i32 {
-    point_count(PlanRef::from_raw(d))
+    dimension_count(PlanRef::from_raw(d))
 }
 
 enum Position {
@@ -26,7 +26,7 @@ fn position(d: PlanRef<'_>, i: i32) -> Position {
     if d.is(c"kind", c"angular") {
         return Position::Named(if i == 2 { c"c" } else { c"b" });
     }
-    if i == point_count(d) - 1 {
+    if i == dimension_count(d) - 1 {
         Position::Named(c"b")
     } else {
         Position::Middle(i.saturating_sub(1))
@@ -38,7 +38,7 @@ pub unsafe extern "C" fn dim_point(d: *mut Json, i: i32) -> V {
     dimension_point(PlanRef::from_raw(d), i)
 }
 
-fn dimension_point(d: PlanRef<'_>, i: i32) -> V {
+pub(crate) fn dimension_point(d: PlanRef<'_>, i: i32) -> V {
     match position(d, i) {
         Position::Named(key) => d.point(key),
         Position::Middle(index) => d.field(c"mid").at(index).xy(),
@@ -46,7 +46,7 @@ fn dimension_point(d: PlanRef<'_>, i: i32) -> V {
 }
 
 fn set_position(d: &mut PlanEdit<'_>, i: i32, p: V) {
-    if !(0..point_count(d.view())).contains(&i) {
+    if !(0..dimension_count(d.view())).contains(&i) {
         return;
     }
     match position(d.view(), i) {
@@ -84,7 +84,7 @@ pub(crate) fn set_dimension_option(
     index: i32,
     value: Option<json::Owned>,
 ) {
-    let count = point_count(d.view());
+    let count = dimension_count(d.view());
     let clearing = value.is_none();
     if !(0..count).contains(&index) || (clearing && d.view().field(key).is_null()) {
         return;
@@ -170,7 +170,7 @@ pub(crate) fn insert_dimension_point(
     q: V,
     mut anchor: Option<json::Owned>,
 ) -> Option<i32> {
-    let n = point_count(d.view());
+    let n = dimension_count(d.view());
     if n >= DIM_MAX_POINTS
         || d.view().kind() != OBJECT
         || d.view().is(c"kind", c"angular")
@@ -207,7 +207,7 @@ pub unsafe extern "C" fn dim_insert(d: *mut Json, q: V, anchor: *mut Json) -> i3
 }
 
 fn remove_position(d: &mut PlanEdit<'_>, index: i32) -> bool {
-    let n = point_count(d.view());
+    let n = dimension_count(d.view());
     if n <= 2 || !(0..n).contains(&index) || d.view().is(c"kind", c"angular") {
         return false;
     }
@@ -766,7 +766,7 @@ impl DimensionLayout {
     }
 
     pub(crate) fn new(lib: PlanRef<'_>, plan: PlanRef<'_>, dim: PlanRef<'_>) -> Self {
-        let count = point_count(dim);
+        let count = dimension_count(dim);
         if !(2..=DIM_MAX_POINTS).contains(&count)
             || dim.field(c"a").is_null()
             || dim.field(c"b").is_null()
@@ -1240,7 +1240,7 @@ mod point_tests {
             insert_dimension_point(&mut d.edit(), v(10., 0.), anchor),
             Some(1)
         );
-        assert_eq!(point_count(d.view()), 3);
+        assert_eq!(dimension_count(d.view()), 3);
         assert_eq!(d.view().field(c"anchors").at(1).id(), c"middle");
         assert_eq!(d.view().field(c"anchors").at(2).as_ptr(), last);
         assert_eq!(d.view().field(c"exts").at(1).kind(), NIL);

@@ -3110,7 +3110,7 @@ unsafe extern "C" fn canvas_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
                             };
                             if code == 0 && app().drag.get() == 0 && selection_count() == 1 {
                                 code =
-                                    dim_grip(app().sel.get(), world(v(at0.x as f64, at0.y as f64)));
+                                    selected_dimension_handle(world(v(at0.x as f64, at0.y as f64)));
                             }
                             if (code >= 1 && code < GRIP_END)
                                 || code >= LEADER_GRIP
