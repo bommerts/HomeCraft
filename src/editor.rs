@@ -3765,9 +3765,9 @@ pub unsafe extern "C" fn cancel_drag() {
     app().snap_active.set(false);
     drop(app().sketch.get());
     app().sketch.set(null_mut::<Json>());
-    drop(app().draft_path.get());
-    app().draft_path.set(null_mut::<Json>());
-    app().walk_click_valid.set(false);
+    unsafe {
+        discard_walk_draft();
+    }
     app().drag.set(0);
     app().chain.set(false);
     reset_wiring();
@@ -3820,41 +3820,38 @@ pub unsafe extern "C" fn pointer_motion(raw: V, keys: u64) {
         .drag_shift
         .set((keys & 4u64) != 0u64 || (keydown(16) as i32) != 0);
     let drawing_path: bool = app().tool.get() == WALK_PATH && app().edit_mode.get() == 0;
-    if ((drawing_path as i32) != 0
-        || (app().tool.get() == SELECT_TOOL
-            && app().handle.get() >= 100
-            && app().handle.get() < DIM_GRIP
-            && !get(app().sel.get(), c"points".as_ptr().cast_mut()).is_null()
-            && !get(app().sel.get(), c"speed".as_ptr().cast_mut()).is_null()
-            && selection_count() == 1))
+    let path = if drawing_path {
+        unsafe { PlanRef::from_raw(app().draft_path.get()) }
+    } else if app().tool.get() == SELECT_TOOL
+        && (100..DIM_GRIP).contains(&app().handle.get())
+        && app().selection_len() == 1
     {
-        let points: *mut Json = get(
-            if (drawing_path as i32) != 0 {
-                app().draft_path.get()
-            } else {
-                app().sel.get()
-            },
-            c"points".as_ptr().cast_mut(),
-        );
-        let index: i32 = (app().handle.get() - 100) / 2;
-        let anchor: *mut Json = (if (drawing_path as i32) != 0 {
-            at(points, count(points) - 1)
+        unsafe { PlanRef::from_raw(plan()) }
+            .field(c"walkPaths")
+            .resolve_child(app().sel.get())
+    } else {
+        PlanRef::empty()
+    };
+    if drawing_path || (path.has(c"points") && path.has(c"speed")) {
+        let points = path.field(c"points");
+        let anchor = if drawing_path {
+            points.at(points.count() - 1)
+        } else if app().handle.get() % 2 != 0 {
+            PlanRef::empty()
         } else {
-            (if (app().handle.get() % 2) != 0 {
-                null_mut::<Json>()
-            } else {
-                at(points, if index != 0 { (index - 1) } else { 1 })
-            })
-        });
-        let keep: V = app().start.get();
+            let index = (app().handle.get() - 100) / 2;
+            points.at(if index != 0 { index - 1 } else { 1 })
+        };
+        let keep = app().start.get();
         if !anchor.is_null() {
-            app().start.set(xy(anchor));
+            app().start.set(anchor.xy());
         }
+        let constrain = !anchor.is_null() && !app().drag_shift.get();
         app().end.set(snap_position(
             raw,
-            !anchor.is_null() && !app().drag_shift.get(),
+            constrain,
             app().drag_ctrl.get(),
-            (drawing_path as i32) != 0 || (keydown(83) as i32) != 0,
+            drawing_path || keydown(83),
             false,
         ));
         app().start.set(keep);
@@ -5877,20 +5874,18 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
     if t == WALK_PATH {
         if msg == 513u32 {
             pointer_motion(app().mouse.get(), keys);
-            let n: i32 = count(get(app().draft_path.get(), c"points".as_ptr().cast_mut()));
+            let n: i32 = draft_point_count();
             if n == 0
                 || !app().walk_click_valid.get()
                 || dist(app().mouse.get(), app().last_walk_click.get()) * tool_zoom() >= 8.0f64
             {
                 walk_click(app().end.get());
-                if count(get(app().draft_path.get(), c"points".as_ptr().cast_mut())) > n {
+                if draft_point_count() > n {
                     app().last_walk_click.set(app().mouse.get());
                     app().walk_click_valid.set(true);
                 }
             }
-        } else if msg == 515u32
-            && count(get(app().draft_path.get(), c"points".as_ptr().cast_mut())) >= 2
-        {
+        } else if msg == 515u32 && draft_point_count() >= 2 {
             media_command(WALK_PATH);
         }
         return;

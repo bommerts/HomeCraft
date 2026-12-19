@@ -2817,233 +2817,401 @@ pub unsafe extern "C" fn render_media(
     success || control.canceled()
 }
 
-unsafe fn new_route() -> *mut Json {
-    let walk: *mut Json = node(OBJECT);
-    put(walk, c"points".as_ptr().cast_mut(), node(ARRAY));
-    let mut name: [i8; 64] = [0; 64];
-    let paths: *mut Json = get(plan(), c"walkPaths".as_ptr().cast_mut());
-    let n: i32 = count(paths);
-    let mut used = vec![false; n.max(0) as usize + 1];
-    for i in 0..n {
-        let s: *mut i8 = text(at(paths, i), c"name".as_ptr().cast_mut());
-        if strncmp(s, c"Path ".as_ptr().cast_mut(), 5) != 0 || !(49..=57).contains(&*s.offset(5)) {
+fn route_name(paths: PlanRef<'_>) -> std::ffi::CString {
+    let mut used = vec![false; paths.count().max(0) as usize];
+    for path in paths.children() {
+        let Some(suffix) = path.text(c"name").to_bytes().strip_prefix(b"Path ") else {
+            continue;
+        };
+        if !matches!(suffix.first(), Some(b'1'..=b'9')) {
             continue;
         }
-        let mut end: *mut i8 = null_mut::<i8>();
-        let taken: i32 = strtol(s.offset(5), &raw mut end, 10);
-        if *end == 0 && taken > 0 && taken <= n {
-            used[taken as usize] = true;
+        let Some(taken) = std::str::from_utf8(suffix)
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+        else {
+            continue;
+        };
+        if let Some(slot) = used.get_mut(taken - 1) {
+            *slot = true;
         }
     }
-    let next = (1..=n).find(|&i| !used[i as usize]).unwrap_or(n + 1);
-    snprintf(
-        &raw mut name as *mut i8,
-        size_of::<[i8; 64]>(),
-        c"Path %d".as_ptr().cast_mut(),
-        next,
-    );
-    setstr(walk, c"name".as_ptr().cast_mut(), &raw mut name as *mut i8);
-    setstr(walk, c"levelId".as_ptr().cast_mut(), level_id());
-    let defaults: *mut Json = camera_defaults(plan());
-    setnum(
-        walk,
-        c"eyeHeight".as_ptr().cast_mut(),
-        number(defaults, c"pathEyeHeight".as_ptr().cast_mut(), 60.0f64),
-    );
-    setnum(
-        walk,
-        c"speed".as_ptr().cast_mut(),
-        number(defaults, c"pathSpeed".as_ptr().cast_mut(), 36.0f64),
-    );
-    setnum(
-        walk,
-        c"fov".as_ptr().cast_mut(),
-        number(defaults, c"fov".as_ptr().cast_mut(), 55.0f64),
-    );
-    setnum(walk, c"pitch".as_ptr().cast_mut(), 0.0f64);
-    return walk;
+    let index = used.iter().position(|&flag| !flag).unwrap_or(used.len()) + 1;
+    std::ffi::CString::new(format!("Path {index}")).expect("numbered path")
 }
 
+fn new_route(drawing: PlanRef<'_>, level: i32, points: impl IntoIterator<Item = V>) -> json::Owned {
+    let defaults = drawing.settings().field(c"cameraDefaults");
+    let mut route = json::Owned::empty_object();
+    let mut walk = route.edit();
+    walk.replace(c"points", owned_ring(points));
+    walk.set_text(c"name", &route_name(drawing.field(c"walkPaths")));
+    walk.set_text(c"levelId", drawing.field(c"levels").at(level).id());
+    walk.set_number(c"eyeHeight", defaults.number(c"pathEyeHeight", 60.));
+    walk.set_number(c"speed", defaults.number(c"pathSpeed", 36.));
+    walk.set_number(c"fov", defaults.number(c"fov", 55.));
+    walk.set_number(c"pitch", 0.);
+    route
+}
+
+enum WalkClick {
+    Limit,
+    Close,
+    Continue,
+}
+
+fn add_walk_point(mut walk: PlanEdit<'_>, q: V, zoom: f64) -> WalkClick {
+    let mut points = walk.field(c"points");
+    let n = points.view().count();
+    if n >= 4096 {
+        return WalkClick::Limit;
+    }
+    if n >= 3 && dist(q, points.view().at(0).xy()) * zoom < 8. {
+        walk.set_flag(c"closed", true);
+        return WalkClick::Close;
+    }
+    if n == 0 || dist(q, points.view().at(n - 1).xy()) > 1. {
+        points.append_owned(owned_point(q));
+    }
+    WalkClick::Continue
+}
+
+/// # Safety
+/// The editor owns the draft root. Existing native callers may inspect
+/// it between events, but must not keep views while the editor changes it.
 #[no_mangle]
 pub unsafe extern "C" fn walk_click(q: V) {
-    if app().draft_path.get().is_null() {
-        app().draft_path.set(new_route());
-    }
-    let a: *mut Json = get(app().draft_path.get(), c"points".as_ptr().cast_mut());
-    let n: i32 = count(a);
-    if n >= 4096 {
-        notice(wide_ptr!("A walkthrough can have up to 4,096 points."));
+    if !editor_available() {
         return;
     }
-    if n >= 3 && dist(q, xy(at(a, 0))) * tool_zoom() < 8.0f64 {
-        setbool(app().draft_path.get(), c"closed".as_ptr().cast_mut(), true);
-        media_command(WALK_PATH);
-        return;
+    let editor = app();
+    if editor.draft_path.get().is_null() {
+        let draft = new_route(unsafe { PlanRef::from_raw(plan()) }, editor.level.get(), []);
+        editor.draft_path.set(draft.into_raw());
     }
-    if n == 0 || dist(q, xy(at(a, n - 1))) > 1.0f64 {
-        push(a, point(q));
+    let zoom = tool_zoom();
+    let draft = unsafe { PlanEdit::from_raw(editor.draft_path.get()) };
+    match add_walk_point(draft, q, zoom) {
+        WalkClick::Limit => unsafe {
+            notice(wide_ptr!("A walkthrough can have up to 4,096 points."));
+        },
+        WalkClick::Close => unsafe {
+            media_command(WALK_PATH);
+        },
+        WalkClick::Continue => {
+            editor.end.set(q);
+            unsafe {
+                redraw();
+            }
+        }
     }
-    app().end.set(q);
-    redraw();
 }
 
+/// # Safety
+/// Take the editor's sole ownership of the draft root between gestures.
+/// No preview or gesture may borrow it across this boundary.
+pub(crate) unsafe fn take_walk_draft() -> Option<json::Owned> {
+    let editor = app();
+    editor.walk_click_valid.set(false);
+    unsafe { json::Owned::take_root(editor.draft_path.take()) }
+}
+
+/// # Safety
+/// The editor is cancelling a gesture or shutting down. No live
+/// consumer may be reading the draft while it is released.
+pub unsafe fn discard_walk_draft() {
+    std::mem::drop(unsafe { take_walk_draft() });
+}
+
+/// # Safety
+/// The editor draft, if present, must still be live.
+pub(crate) unsafe fn draft_point_count() -> i32 {
+    unsafe { PlanRef::from_raw(app().draft_path.get()) }
+        .field(c"points")
+        .count()
+}
+
+/// # Safety
+/// Handle keys on the editor thread between draft preview calls.
 #[no_mangle]
 pub unsafe extern "C" fn walk_draft_key(key: i32) -> bool {
-    if app().view.get() != PLAN_VIEW
-        || app().tool.get() != WALK_PATH
-        || app().draft_path.get().is_null()
+    if !editor_available() {
+        return false;
+    }
+    let editor = app();
+    if editor.view.get() != PLAN_VIEW
+        || editor.tool.get() != WALK_PATH
+        || editor.draft_path.get().is_null()
     {
         return false;
     }
-    if key == 13 {
-        media_command(WALK_PATH);
-    } else if key == 27 || key == 8 {
-        let a: *mut Json = get(app().draft_path.get(), c"points".as_ptr().cast_mut());
-        if key == 8 {
-            remove_at(a, count(a) - 1);
+    match key {
+        13 => unsafe {
+            media_command(WALK_PATH);
+        },
+        27 | 8 => {
+            let mut points =
+                unsafe { PlanEdit::from_raw(editor.draft_path.get()) }.into_field(c"points");
+            if key == 8 {
+                let index = points.view().count() - 1;
+                points.remove(index);
+            }
+            editor.walk_click_valid.set(false);
+            if key == 27 || points.view().count() == 0 {
+                unsafe {
+                    cancel_drag();
+                }
+            } else {
+                unsafe {
+                    pointer_motion(editor.mouse.get(), 0);
+                }
+            }
+            unsafe {
+                redraw();
+                status();
+            }
         }
-        app().walk_click_valid.set(false);
-        if key == 27 || count(a) == 0 {
-            cancel_drag();
-        } else {
-            pointer_motion(app().mouse.get(), 0u64);
-        }
-        redraw();
-        status();
-    } else {
-        return false;
+        _ => return false,
     }
-    return true;
+    true
 }
 
-/* Keep the CAD drawing intact. Join matching endpoints in either direction. */
+struct WalkSegment<'a> {
+    points: PlanRef<'a>,
+    first: V,
+    last: V,
+}
 
+impl WalkSegment<'_> {
+    /// End matches win over start matches, in original selection order.
+    /// For prepends the new points are visited from the join outwards.
+    fn join(&self, chain: &std::collections::VecDeque<V>) -> Option<(bool, bool)> {
+        if chain.is_empty() {
+            return Some((false, false));
+        }
+        let start = *chain.front()?;
+        let end = *chain.back()?;
+        if dist(end, self.first) <= 0.5 {
+            Some((false, false))
+        } else if dist(end, self.last) <= 0.5 {
+            Some((false, true))
+        } else if dist(start, self.last) <= 0.5 {
+            Some((true, true))
+        } else if dist(start, self.first) <= 0.5 {
+            Some((true, false))
+        } else {
+            None
+        }
+    }
+}
+
+/// Assemble the first connected chain without editing its source CAD
+/// shapes. Check the whole size before allocating or reading the points.
+fn route_from_shapes<'a>(
+    drawing: PlanRef<'_>,
+    level: i32,
+    selection: impl IntoIterator<Item = PlanRef<'a>>,
+) -> Option<json::Owned> {
+    let floor = drawing.field(c"levels").at(level).id();
+    let mut segments = Vec::new();
+    let mut total = 1usize;
+    let mut closed = false;
+    for shape in selection {
+        if !shape.is(c"levelId", floor)
+            || !matches!(shape.text(c"kind").to_bytes(), b"line" | b"polyline")
+        {
+            return None;
+        }
+        let points = shape.field(c"pts");
+        let n = points.count();
+        if !(2..=4096).contains(&n) {
+            return None;
+        }
+        total += n as usize - 1;
+        closed |= shape.flag(c"closed");
+        if total > 4096 || closed && !segments.is_empty() {
+            return None;
+        }
+        segments.push(WalkSegment {
+            points,
+            first: points.at(0).xy(),
+            last: points.at(n - 1).xy(),
+        });
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    let mut chain = std::collections::VecDeque::with_capacity(total);
+    while !segments.is_empty() {
+        let (index, (prepend, reverse)) = segments
+            .iter()
+            .enumerate()
+            .find_map(|(i, s)| Some((i, s.join(&chain)?)))?;
+        let segment = segments.remove(index);
+        let n = segment.points.count();
+        for z in i32::from(!chain.is_empty())..n {
+            let q = segment.points.at(if reverse { n - z - 1 } else { z }).xy();
+            if prepend {
+                chain.push_front(q);
+            } else {
+                chain.push_back(q);
+            }
+        }
+    }
+    if chain.len() > 2 && dist(*chain.front()?, *chain.back()?) <= 0.5 {
+        closed = true;
+        chain.pop_back();
+    }
+    let mut draft = new_route(drawing, level, chain);
+    draft.edit().set_flag(c"closed", closed);
+    Some(draft)
+}
+
+/// # Safety
+/// The native host can also select detached CAD rows. It must lend
+/// every selected row through this synchronous copy and owns the result.
 #[no_mangle]
 pub unsafe extern "C" fn selected_path() -> *mut Json {
-    let n: i32 = selection_count();
-    if n == 0 || n > 4095 {
-        return null_mut::<Json>();
+    if !editor_available() {
+        return null_mut();
     }
-    let mut chain = vec![v(0.0, 0.0); 8192];
-    let mut used: [bool; 4096] = [false; 4096];
-    let mut a: i32 = 4096;
-    let mut b: i32 = a;
-    let mut closed: bool = false;
-    'to_invalid: {
-        {
-            let mut k: i32 = 0;
-            while k < n {
-                {
-                    let mut found: bool = false;
-                    {
-                        let mut i: i32 = 0;
-                        'cycle2: while i < n {
-                            {
-                                if used[i as usize] {
-                                    {
-                                        i += 1;
-                                        continue 'cycle2;
-                                    }
-                                }
-                                let o: *mut Json = selected_at(i);
-                                let list: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-                                let len: i32 = count(list);
-                                if (!here(o)
-                                    || (!is(
-                                        o,
-                                        c"kind".as_ptr().cast_mut(),
-                                        c"line".as_ptr().cast_mut(),
-                                    ) && !is(
-                                        o,
-                                        c"kind".as_ptr().cast_mut(),
-                                        c"polyline".as_ptr().cast_mut(),
-                                    ))
-                                    || len < 2
-                                    || (len + b) - a - (if k != 0 { 1 } else { 0 }) > 4096
-                                    || ((flag(o, c"closed".as_ptr().cast_mut()) as i32) != 0
-                                        && n != 1))
-                                {
-                                    break 'to_invalid;
-                                }
-                                let start: V = xy(at(list, 0));
-                                let end: V = xy(at(list, len - 1));
-                                let mut prepend: bool = false;
-                                let mut reverse: bool = false;
-                                if k != 0 {
-                                    if (dist(chain[(b - 1) as usize], start) <= 0.5f64) {
-                                        reverse = false;
-                                    } else if (dist(chain[(b - 1) as usize], end) <= 0.5f64) {
-                                        reverse = true;
-                                    } else if (dist(chain[a as usize], end) <= 0.5f64) {
-                                        prepend = true;
-                                    } else if (dist(chain[a as usize], start) <= 0.5f64) {
-                                        prepend = {
-                                            let value = true;
-                                            reverse = value;
-                                            value
-                                        };
-                                    } else {
-                                        {
-                                            i += 1;
-                                            continue 'cycle2;
-                                        }
-                                    }
-                                }
-                                {
-                                    let mut z: i32 = if k != 0 { 1 } else { 0 };
-                                    while z < len {
-                                        {
-                                            let pt0: V = xy(at(
-                                                list,
-                                                if (reverse as i32) != (prepend as i32) {
-                                                    (len - z - 1)
-                                                } else {
-                                                    z
-                                                },
-                                            ));
-                                            if prepend {
-                                                a -= 1;
-                                                chain[a as usize] = pt0;
-                                            } else {
-                                                chain[b as usize] = pt0;
-                                                b += 1;
-                                            }
-                                        }
-                                        z += 1;
-                                    }
-                                }
-                                closed = flag(o, c"closed".as_ptr().cast_mut());
-                                used[i as usize] = true;
-                                found = true;
-                                break 'cycle2;
-                            }
-                            i += 1;
-                        }
-                    }
-                    if !found {
-                        break 'to_invalid;
-                    }
-                }
-                k += 1;
+    let editor = app();
+    if !(1..=4095).contains(&editor.selection_len()) {
+        return null_mut();
+    }
+    let rows = (0..editor.selection_len())
+        .map(|i| unsafe { PlanRef::from_raw(editor.selection_at(i as i32)) });
+    route_from_shapes(
+        unsafe { PlanRef::from_raw(plan()) },
+        editor.level.get(),
+        rows,
+    )
+    .map_or(null_mut(), json::Owned::into_raw)
+}
+
+fn remove_short_legs(mut walk: PlanEdit<'_>) -> bool {
+    let mut points = walk.field(c"points");
+    let mut previous = None;
+    points.retain_rows(|point| {
+        let q = point.xy();
+        if previous.is_some_and(|p| dist(p, q) <= 2.) {
+            return false;
+        }
+        previous = Some(q);
+        true
+    });
+    points.view().count() >= 2
+}
+
+/// # Safety
+/// Transfer the current editor draft or read selected drawing rows on
+/// the UI thread. The settings dialog edits only this private route.
+unsafe fn finish_walk(drafted: bool) {
+    let Some(mark) = DrawingMark::capture() else {
+        return;
+    };
+    let editor = app();
+    let view = ViewMark::capture();
+    let mut walk = if drafted {
+        let Some(mut draft) = (unsafe { take_walk_draft() }) else {
+            unsafe {
+                redraw();
+            }
+            return;
+        };
+        if !remove_short_legs(draft.edit()) {
+            unsafe {
+                redraw();
+            }
+            return;
+        }
+        draft
+    } else {
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        let shapes = drawing.field(c"cadShapes");
+        let rows = (0..editor.selection_len())
+            .map(|i| shapes.resolve_child(editor.selection_at(i as i32)));
+        let Some(draft) = route_from_shapes(drawing, editor.level.get(), rows) else {
+            unsafe {
+                notice(wide_ptr!(
+                    "Select one CAD polyline or a connected chain of CAD lines on this floor."
+                ));
+            }
+            return;
+        };
+        draft
+    };
+    if !valid_walk(walk.view()) {
+        unsafe {
+            notice(wide_ptr!(
+                "The path is too short or too long. Choose another route."
+            ));
+        }
+    } else if drafted || unsafe { path_spec(editor.main.get(), walk.as_mut_ptr()) } {
+        if !mark.current() || !view.current() {
+            return;
+        }
+        let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+        let floor = drawing
+            .view()
+            .field(c"levels")
+            .at(editor.level.get())
+            .id()
+            .to_owned();
+        let mut entry = drawing.append_entity(c"walkPaths", Some(&floor));
+        entry.merge(walk);
+        let target = entry.as_mut_ptr();
+        if !target.is_null() {
+            unsafe {
+                select_one(target);
+                changed(true);
             }
         }
-        if (b - a > 2 && dist(chain[a as usize], chain[(b - 1) as usize]) <= 0.5f64) {
-            closed = true;
-            b -= 1;
-        }
-        let walk: *mut Json = new_route();
-        let points: *mut Json = get(walk, c"points".as_ptr().cast_mut());
-        {
-            let mut i: i32 = a;
-            while i < b {
-                push(points, point(chain[i as usize]));
-                i += 1;
-            }
-        }
-        setbool(walk, c"closed".as_ptr().cast_mut(), closed);
-        return walk;
     }
-    return null_mut::<Json>();
+    if drafted && mark.same_drawing() && view.current() {
+        unsafe {
+            set_tool(SELECT_TOOL);
+        }
+    }
+}
+
+#[test]
+fn route_names_use_only_canonical_positive_numbers() {
+    let paths=json::Owned::from_bytes(br#"[{"name":"Path 1"},{"name":"Path 02"},{"name":"Path 2 "},{"name":"Path +2"},{"name":"Path 3"},{"name":"Path 9999999999999999999999999999999"}]"#).unwrap();
+    assert_eq!(route_name(paths.view()).as_c_str(), c"Path 2");
+}
+
+#[test]
+fn a_walk_accepts_either_end_of_each_segment_and_detects_closure() {
+    let drawing=json::Owned::from_bytes(br#"{"levels":[{"id":"f"}],"cadShapes":[{"levelId":"f","kind":"line","pts":[{"x":5},{"x":12}]},{"levelId":"f","kind":"polyline","pts":[{"x":5},{"y":10},{"x":-4}]},{"levelId":"f","kind":"line","pts":[{"x":-4},{"x":12}]}]}"#).unwrap();
+    let rows = drawing.view().field(c"cadShapes");
+    let walk = route_from_shapes(drawing.view(), 0, rows.children()).unwrap();
+    assert!(walk.view().flag(c"closed"));
+    let points = walk.view().field(c"points");
+    assert_eq!(points.count(), 4);
+    assert_eq!(points.at(0).xy().x, -4.);
+    assert_eq!(points.at(1).xy().y, 10.);
+    assert_eq!(points.at(3).xy().x, 12.);
+    assert_eq!(rows.at(0).field(c"pts").count(), 2);
+    assert!(route_from_shapes(drawing.view(), 1, rows.children()).is_none());
+}
+
+#[test]
+fn a_draft_keeps_the_last_accepted_point_as_the_short_leg_anchor() {
+    let mut walk = new_route(
+        PlanRef::empty(),
+        0,
+        [v(0., 0.), v(1., 0.), v(2., 0.), v(3., 0.)],
+    );
+    assert!(remove_short_legs(walk.edit()));
+    assert_eq!(walk.view().field(c"points").count(), 2);
+    assert_eq!(walk.view().field(c"points").at(1).xy().x, 3.);
+    add_walk_point(walk.edit(), v(8., 0.), 1.);
+    assert!(matches!(
+        add_walk_point(walk.edit(), v(0., 0.), 1.),
+        WalkClick::Close
+    ));
+    assert!(walk.view().flag(c"closed"));
 }
 
 #[repr(C)]
@@ -3866,63 +4034,9 @@ unsafe fn still_options(opt: *mut Json, panorama: bool) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn media_command(mut cmd: i32) {
-    if cmd == PATH_FROM_CAD || cmd == WALK_PATH {
-        let walk: *mut Json = if cmd == WALK_PATH {
-            app().draft_path.get()
-        } else {
-            selected_path()
-        };
-        if cmd == WALK_PATH {
-            app().draft_path.set(null_mut::<Json>());
-            app().walk_click_valid.set(false);
-            let pts: *mut Json = get(walk, c"points".as_ptr().cast_mut());
-            let mut prev: i32 = 0;
-            {
-                let mut k: i32 = 1;
-                while k < count(pts) {
-                    if dist(xy(at(pts, prev)), xy(at(pts, k))) <= 2.0f64 {
-                        remove_at(pts, k);
-                    } else {
-                        prev = {
-                            let place = &raw mut k;
-                            let old = *place;
-                            *place += 1;
-                            old
-                        };
-                    }
-                }
-            }
-            if count(pts) < 2 {
-                drop(walk);
-                redraw();
-                return;
-            }
-        }
-        if walk.is_null() {
-            notice(wide_ptr!(
-                "Select one CAD polyline or a connected chain of CAD lines on this floor."
-            ));
-            return;
-        }
-        if walk_curve(walk, null_mut::<*mut V>(), null_mut::<i32>()) == 0.0 {
-            notice(wide_ptr!(
-                "The path is too short or too long. Choose another route."
-            ));
-        } else if cmd == WALK_PATH || (path_spec(app().main.get(), walk) as i32) != 0 {
-            let entry: *mut Json = create(plan(), c"walkPaths".as_ptr().cast_mut(), level_id());
-            {
-                let mut i: i32 = 0;
-                while i < count(walk) {
-                    put(entry, (*at(walk, i)).key, copy(at(walk, i)));
-                    i += 1;
-                }
-            }
-            select_one(entry);
-            changed(true);
-        }
-        drop(walk);
-        if cmd == WALK_PATH {
-            set_tool(SELECT_TOOL);
+    if matches!(cmd, PATH_FROM_CAD | WALK_PATH) {
+        unsafe {
+            finish_walk(cmd == WALK_PATH);
         }
         return;
     }

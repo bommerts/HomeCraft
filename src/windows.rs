@@ -3990,7 +3990,9 @@ unsafe fn dispose_desktop() {
     drop(app().lib.take().data);
     drop(app().preview_member.take());
     clear_clipboard();
-    drop(app().draft_path.take());
+    unsafe {
+        discard_walk_draft();
+    }
     drop(app().cad_points.take());
     let font = app().font.take();
     if !font.is_null() {

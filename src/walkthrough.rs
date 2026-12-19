@@ -505,51 +505,77 @@ fn highest(surfaces: impl Iterator<Item = f64>, low: f64, high: f64) -> Option<f
         .reduce(f64::max)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn release_route(r: *mut Route) {
-    free((*r).pts as *mut c_void);
-    free((*r).cum as *mut c_void);
-    free((*r).feet as *mut c_void);
-    free((*r).keys as *mut c_void);
-    (*r) = Route::default();
+pub(crate) fn valid_walk(walk: PlanRef<'_>) -> bool {
+    Trace::default().build(walk)
 }
 
-/// Fill an empty route. The caller releases it, even for a rejected path.
-/// Its keys refer to the points of `walk`.
+/// # Safety
+/// Release only a native route produced by path_curve, or an empty one.
+#[no_mangle]
+pub unsafe extern "C" fn release_route(r: *mut Route) {
+    let Some(route) = (unsafe { r.as_mut() }) else {
+        return;
+    };
+    let old = std::mem::take(route);
+    // SAFETY: these four independent allocations were transferred to
+    // the caller with the CRT allocator. Clearing first permits reuse.
+    unsafe {
+        free(old.pts.cast());
+        free(old.cum.cast());
+        free(old.feet.cast());
+        free(old.keys.cast());
+    }
+}
+
+/// # Safety
+/// Lend a readable path and empty, writable output. Its borrowed key
+/// identities last until the path changes. Even a rejected route may
+/// own arrays, so release the output with release_route in both cases.
 #[no_mangle]
 pub unsafe extern "C" fn path_curve(walk: *mut Json, r: *mut Route) -> bool {
-    let mut trace = Trace::default();
-    let ready = trace.build(PlanRef::from_raw(walk));
-    let list: *mut Json = get(walk, c"points".as_ptr().cast_mut());
-    for (key, control) in trace.keys.iter_mut().zip(&trace.controls) {
-        key.point = at(list, control.index);
+    if r.is_null() {
+        return false;
     }
-    (*r).pts = crt_copy(&trace.points);
-    (*r).cum = crt_copy(&trace.along);
-    (*r).keys = crt_copy(&trace.keys);
-    (*r).n = trace.points.len() as i32;
-    (*r).controls = trace.keys.len() as i32;
-    (*r).length = trace.length;
-    (*r).duration = trace.duration;
-    (*r).closed = trace.closed;
+    let mut trace = Trace::default();
+    let ready = trace.build(unsafe { PlanRef::from_raw(walk) });
+    for (key, control) in trace.keys.iter_mut().zip(&trace.controls) {
+        key.point = control.point.as_ptr().cast_mut();
+    }
+    let native = Route {
+        pts: crt_copy(&trace.points),
+        cum: crt_copy(&trace.along),
+        keys: crt_copy(&trace.keys),
+        n: trace.points.len() as i32,
+        controls: trace.keys.len() as i32,
+        length: trace.length,
+        duration: trace.duration,
+        closed: trace.closed,
+        ..Default::default()
+    };
+    unsafe {
+        r.write(native);
+    }
     ready
 }
 
+/// # Safety
+/// The path is readable during the calculation. If both outputs are
+/// provided they must be writable and the caller owns the point array.
 #[no_mangle]
 pub unsafe extern "C" fn walk_curve(walk: *mut Json, points: *mut *mut V, n: *mut i32) -> f64 {
-    let mut r: Route = Route::default();
-    let duration: f64 = if path_curve(walk, &raw mut r) {
-        r.duration
-    } else {
-        0.0
-    };
+    let mut trace = Trace::default();
+    let ready = trace.build(unsafe { PlanRef::from_raw(walk) });
     if !points.is_null() && !n.is_null() {
-        (*points) = r.pts;
-        (*n) = if duration > 0.0 { r.n } else { 0 };
-        r.pts = null_mut::<V>();
+        unsafe {
+            points.write(crt_copy(&trace.points));
+            n.write(if ready { trace.points.len() as i32 } else { 0 });
+        }
     }
-    release_route(&raw mut r);
-    duration
+    if ready {
+        trace.duration
+    } else {
+        0.
+    }
 }
 
 #[no_mangle]
