@@ -5455,8 +5455,21 @@ static int lamp_sources(HWND h) {
 static int track_sources(HWND h) {
     HWND list = GetDlgItem(h, 10);
     CHECK(ListView_GetItemCount(list) == 3);
+    LVITEMW first = {.mask = LVIF_PARAM, .iItem = 0};
+    CHECK(ListView_GetItem(list, &first) && first.lParam);
+    LPARAM initial = first.lParam;
     dialog_press(h, 12);
     CHECK(ListView_GetItemCount(list) == 4);
+    CHECK(ListView_GetItem(list, &first) && first.lParam != initial);
+    LPARAM current = first.lParam;
+    first.lParam = initial;
+    CHECK(ListView_SetItem(list, &first));
+    grid_click(h, 0, L"On");
+    first.lParam = current;
+    CHECK(ListView_SetItem(list, &first));
+    NMITEMACTIVATE stale = {.hdr = {GetDlgItem(h, 12), 10, NM_CLICK}, .iItem = 0, .iSubItem = 4};
+    SendMessageW(h, WM_NOTIFY, 10, (LPARAM)&stale);
+    CHECK(grid_row(h, L"On", L"Yes") == 0);
     child_click(list, 3, true);
     CHECK(grid_row(h, L"Name", L"Artwork") == 3);
     dialog_press(h, 14);

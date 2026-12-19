@@ -997,6 +997,32 @@ impl InspectorState {
     }
 }
 
+/// A dependent field update is valid only in the dialog that sent it.
+/// Handle reuse and another dialog using the same field name are harmless.
+pub(crate) struct InspectorUpdate(Rc<InspectorState>);
+
+impl InspectorUpdate {
+    pub(crate) fn for_edit(h: *mut c_void, edits: *mut Json, context: *mut c_void) -> Option<Self> {
+        let state = InspectorState::for_host(h)?;
+        (state.options.context == context && state.changes() == edits).then_some(Self(state))
+    }
+    pub(crate) fn active(&self) -> bool {
+        !self.0.closed.get() && !self.0.host.get().is_null()
+    }
+    pub(crate) fn refresh(&self, key: &CStr) {
+        if self.active() {
+            // SAFETY: the inspector owns its live host on this thread.
+            unsafe { refresh_inspector_field(self.0.host.get(), key.as_ptr().cast_mut()) }
+        }
+    }
+    pub(crate) fn enable(&self, key: &CStr, on: bool) {
+        if self.active() {
+            // SAFETY: the host and path are live for this message.
+            unsafe { enable_inspector_field(self.0.host.get(), key.as_ptr().cast_mut(), on) }
+        }
+    }
+}
+
 pub(crate) fn inspector_initial(h: *mut c_void, path: &CStr) -> Option<f64> {
     let s = InspectorState::for_host(h)?;
     let index = s.fixed_paths.iter().position(|p| p.as_c_str() == path)?;
@@ -4159,6 +4185,18 @@ impl InspectorFields {
     /// Run on the editor thread. Use the inspector's supported field kinds
     /// and lend only a private draft inaccessible to other callbacks.
     pub(crate) unsafe fn edit(&mut self, title: &[u16], draft: &mut json::Owned) -> bool {
+        unsafe { self.edit_using(title, draft, Inspector::default()) }
+    }
+
+    /// # Safety
+    /// Same requirements as edit. The optional owner, defaults and callback
+    /// context must remain valid until the modal dispatcher has returned.
+    pub(crate) unsafe fn edit_using(
+        &mut self,
+        title: &[u16],
+        draft: &mut json::Owned,
+        options: Inspector,
+    ) -> bool {
         let mut title = chooser_caption(title);
         let mut fields: Vec<_> = self.0.iter_mut().map(InspectorField::descriptor).collect();
         let Ok(count) = i32::try_from(fields.len()) else {
@@ -4169,7 +4207,7 @@ impl InspectorFields {
             target: draft.as_mut_ptr(),
             fields: fields.as_mut_ptr(),
             count,
-            ..Default::default()
+            ..options
         };
         // SAFETY: the target and descriptor storage are independent and
         // remain live throughout the modal call or synchronous batch visit.

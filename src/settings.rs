@@ -2002,7 +2002,7 @@ unsafe fn edit_device_default(owner: *mut c_void, cfg: &mut json::Owned, slot: &
         unsafe { inspect_settings(&raw mut ui) }
     } else {
         // SAFETY: light editing has exclusive access to the local draft.
-        unsafe { light_device_defaults(owner, draft.as_mut_ptr()) }
+        unsafe { edit_light_defaults(owner, draft.edit()) }
     };
     if ok {
         let item = device_in(unsafe { PlanRef::from_raw(scene_library().data) }, &id);

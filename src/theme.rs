@@ -1207,6 +1207,226 @@ pub(crate) use dialogs::{run_dialog, DialogWindow};
 
 // List views use a writable pointer type for both read and write messages.
 // Insert and set messages only read the string until SendMessageW returns.
+
+/// One list view in a registered dialog. The borrow ends with the current
+/// message. Check both its registration and its child identity whenever a
+/// synchronous message could have destroyed the parent or the control.
+#[derive(Clone, Copy)]
+pub(crate) struct ReportList<'a> {
+    window: DialogWindow<'a>,
+    id: i32,
+    grid: *mut c_void,
+}
+
+pub(crate) struct ReportRedraw<'a>(ReportList<'a>);
+
+impl Drop for ReportRedraw<'_> {
+    fn drop(&mut self) {
+        let list = self.0;
+        if list.live() {
+            // SAFETY: this guard disabled drawing on the very same list.
+            unsafe {
+                SendMessageW(list.grid, 11, 1, 0);
+            }
+            if list.live() {
+                unsafe {
+                    InvalidateRect(list.grid, null_mut(), 1);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ReportEvent {
+    Changed,
+    Click { row: i32, column: i32, twice: bool },
+    Key(u16),
+}
+
+impl<'a> ReportList<'a> {
+    /// # Safety
+    /// The resource provides a Unicode list view with this ID. Its control
+    /// procedure must consume input strings and structures synchronously,
+    /// without retaining addresses or replacing the child during a message.
+    pub(crate) unsafe fn attach(window: DialogWindow<'a>, id: i32) -> Option<Self> {
+        if !window.is_live() {
+            return None;
+        }
+        let grid = unsafe { GetDlgItem(window.handle, id) };
+        if grid.is_null() {
+            return None;
+        }
+        let mut name = [0u16; 64];
+        // SAFETY: the buffer holds the advertised number of UTF-16 units.
+        let n = unsafe { GetClassNameW(grid, name.as_mut_ptr(), name.len() as i32) };
+        if n <= 0 || wide_content(&name) != wide_content(wide_str!("SysListView32")) {
+            return None;
+        }
+        Some(Self { window, id, grid })
+    }
+    pub(crate) fn live(self) -> bool {
+        self.window.is_live() && unsafe { GetDlgItem(self.window.handle, self.id) } == self.grid
+    }
+    pub(crate) fn configure(self) {
+        if self.live() {
+            // SAFETY: LVM_SETEXTENDEDLISTVIEWSTYLE takes two integers.
+            unsafe {
+                SendMessageW(self.grid, 4096 + 54, 0, 1 | 32 | 65536 | 16384);
+            }
+        }
+    }
+    pub(crate) fn columns<const N: usize>(self, titles: [&[u16]; N], weights: [i32; N]) {
+        if let Some(labels) = list_labels(titles).filter(|_| self.live()) {
+            // SAFETY: all titles are terminated and live for this call.
+            unsafe {
+                set_columns_while(self.grid, &labels, &weights, || self.live());
+            }
+        }
+    }
+    pub(crate) fn refill(self) -> Option<ReportRedraw<'a>> {
+        if !self.live() {
+            return None;
+        }
+        // SAFETY: WM_SETREDRAW and LVM_DELETEALLITEMS take no pointers.
+        unsafe {
+            SendMessageW(self.grid, 11, 0, 0);
+        }
+        let redraw = ReportRedraw(self);
+        if !self.live() {
+            return None;
+        }
+        unsafe {
+            SendMessageW(self.grid, 4096 + 9, 0, 0);
+        }
+        self.live().then_some(redraw)
+    }
+    pub(crate) fn insert<const N: usize>(self, values: [&[u16]; N], tag: i64) -> Option<i32> {
+        let labels = list_labels(values)?;
+        if !self.live() {
+            return None;
+        }
+        // SAFETY: each call borrows only terminated local labels.
+        let row = unsafe { insert_row_while(self.grid, &labels, Some(tag), || self.live()) };
+        (row >= 0 && self.live()).then_some(row)
+    }
+    pub(crate) fn selected(self) -> Option<i32> {
+        if !self.live() {
+            return None;
+        }
+        // SAFETY: LVM_GETNEXTITEM searches from the start for a selected row.
+        let row = unsafe { SendMessageW(self.grid, 4096 + 12, u64::MAX, 2) } as i32;
+        (row >= 0 && self.live()).then_some(row)
+    }
+    pub(crate) fn tag(self, row: i32) -> Option<i64> {
+        if row < 0 || !self.live() {
+            return None;
+        }
+        // SAFETY: a synchronous read of the numeric list item data.
+        let tag = unsafe { list_item_tag(self.grid, row)? };
+        self.live().then_some(tag)
+    }
+    pub(crate) fn select(self, row: i32) {
+        if row < 0 || !self.live() {
+            return;
+        }
+        let mut item = tagLVITEMW {
+            stateMask: 3,
+            state: 3,
+            ..Default::default()
+        };
+        // SAFETY: LVM_SETITEMSTATE copies only the state bits. Selection
+        // mark and visibility take integer row numbers.
+        unsafe {
+            SendMessageW(self.grid, 4096 + 43, row as u64, &raw mut item as i64);
+        }
+        if self.live() {
+            unsafe {
+                SendMessageW(self.grid, 4096 + 67, 0, row as i64);
+            }
+        }
+        if self.live() {
+            unsafe {
+                SendMessageW(self.grid, 4096 + 19, row as u64, 0);
+            }
+        }
+    }
+    pub(crate) fn focus(self) {
+        if self.live() {
+            unsafe {
+                SetFocus(self.grid);
+            }
+        }
+    }
+    /// # Safety
+    /// This is the original WM_NOTIFY data from a control on this thread.
+    /// The notification code determines the payload type.
+    pub(crate) unsafe fn event(self, wp: u64, lp: i64) -> Option<ReportEvent> {
+        if wp != self.id as u64 || lp == 0 || !self.live() {
+            return None;
+        }
+        let hdr = lp as *const tagNMHDR;
+        // SAFETY: the common header may be part of a packed NMLVKEYDOWN.
+        // Copy the identifying fields before any further window messages.
+        let (sender, id, code) = unsafe {
+            (
+                (&raw const (*hdr).hwndFrom).read_unaligned(),
+                (&raw const (*hdr).idFrom).read_unaligned(),
+                (&raw const (*hdr).code).read_unaligned() as i32,
+            )
+        };
+        if sender != self.grid || id != wp {
+            return None;
+        }
+        match code {
+            -101 => Some(ReportEvent::Changed),
+            -2 | -3 => {
+                let a = lp as *const tagNMITEMACTIVATE;
+                let (row, column) = unsafe { ((*a).iItem, (*a).iSubItem) };
+                (row >= 0).then_some(ReportEvent::Click {
+                    row,
+                    column,
+                    twice: code == -3,
+                })
+            }
+            -155 => Some(ReportEvent::Key(unsafe {
+                (*(lp as *const tagLVKEYDOWN)).wVKey
+            })),
+            _ => None,
+        }
+    }
+}
+
+impl DialogWindow<'_> {
+    pub(crate) fn enable_child(self, id: i32, on: bool) {
+        if !self.is_live() {
+            return;
+        }
+        // SAFETY: use only an existing child of the registered host.
+        let child = unsafe { GetDlgItem(self.handle, id) };
+        if self.is_live() && !child.is_null() {
+            unsafe {
+                EnableWindow(child, i32::from(on));
+            }
+        }
+    }
+    pub(crate) fn child_text(self, id: i32, text: &[u16]) {
+        if self.is_live() && text.contains(&0) {
+            // SAFETY: the control synchronously copies the terminated input.
+            unsafe {
+                SetDlgItemTextW(self.handle, id, text.as_ptr().cast_mut());
+            }
+        }
+    }
+    pub(crate) fn end(self, accepted: bool) {
+        if self.is_live() {
+            unsafe {
+                EndDialog(self.handle, i64::from(accepted));
+            }
+        }
+    }
+}
+
 fn list_labels<const N: usize>(labels: [&[u16]; N]) -> Option<[*mut u16; N]> {
     labels
         .iter()
@@ -1282,6 +1502,16 @@ pub unsafe extern "C" fn fit_report_columns(
 }
 
 unsafe fn set_columns(grid: *mut c_void, titles: &[*mut u16], weights: &[i32]) {
+    // Native callers guarantee the lifetime of the list for the entire call.
+    unsafe { set_columns_while(grid, titles, weights, || true) }
+}
+
+unsafe fn set_columns_while(
+    grid: *mut c_void,
+    titles: &[*mut u16],
+    weights: &[i32],
+    live: impl Fn() -> bool,
+) {
     if grid.is_null() || titles.len() != weights.len() {
         return;
     }
@@ -1298,8 +1528,14 @@ unsafe fn set_columns(grid: *mut c_void, titles: &[*mut u16], weights: &[i32]) {
             return;
         };
         let header = SendMessageW(grid, 4096 + 31, 0, 0) as *mut c_void;
+        if !live() {
+            return;
+        }
         let existing = SendMessageW(header, 4608, 0, 0).max(0) as usize;
         for (i, (&title, width)) in titles.iter().zip(widths).enumerate() {
+            if !live() {
+                return;
+            }
             if i < existing {
                 SendMessageW(grid, 4096 + 30, i as u64, i64::from(width as u16));
             } else {
@@ -1446,6 +1682,16 @@ pub(crate) unsafe fn insert_tagged_row<const N: usize>(
 }
 
 unsafe fn insert_row(grid: *mut c_void, cells: &[*mut u16], tag: Option<i64>) -> i32 {
+    // Native callers guarantee the lifetime of the list for the entire call.
+    unsafe { insert_row_while(grid, cells, tag, || true) }
+}
+
+unsafe fn insert_row_while(
+    grid: *mut c_void,
+    cells: &[*mut u16],
+    tag: Option<i64>,
+    live: impl Fn() -> bool,
+) -> i32 {
     let Some(&first) = cells.first() else {
         return -1;
     };
@@ -1461,9 +1707,15 @@ unsafe fn insert_row(grid: *mut c_void, cells: &[*mut u16], tag: Option<i64>) ->
             pszText: first,
             ..Default::default()
         };
+        if !live() {
+            return -1;
+        }
         let row = SendMessageW(grid, 4096 + 77, 0, &raw mut item as i64) as i32;
         if row >= 0 {
             for (i, &text) in cells.iter().enumerate().skip(1) {
+                if !live() {
+                    return -1;
+                }
                 let mut sub = tagLVITEMW {
                     iSubItem: i as i32,
                     pszText: text,

@@ -1,5 +1,10 @@
 use crate::gl::{self, fixed::*};
 use crate::*;
+use std::{
+    cell::{Cell, RefCell},
+    ffi::{CStr, CString},
+    rc::Rc,
+};
 pub(crate) fn current_light_set(plan: PlanRef<'_>) -> PlanRef<'_> {
     plan.field(c"lightSets")
         .find_id(plan.settings().field(c"electrical").text(c"lightSet"))
@@ -1057,851 +1062,750 @@ fn apply_lamps(lamps: &[Lamp]) {
     }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct SourceEdit {
-    pub item: *mut Json,
-    pub lumens: f64,
-    pub temp: f64,
-    pub custom: bool,
-}
-const bulb_options: &[i8; 224] = &[
-    111i8, 116, 104, 101, 114, 61, 79, 116, 104, 101, 114, 124, 49, 48, 48, 61, 49, 48, 48, 32,
-    108, 109, 32, 40, 97, 99, 99, 101, 110, 116, 41, 124, 51, 48, 48, 61, 51, 48, 48, 32, 108, 109,
-    32, 40, 50, 53, 32, 87, 32, 101, 113, 46, 41, 124, 52, 53, 48, 61, 52, 53, 48, 32, 108, 109,
-    32, 40, 52, 48, 32, 87, 32, 101, 113, 46, 41, 124, 54, 53, 48, 61, 54, 53, 48, 32, 108, 109,
-    32, 40, 76, 69, 68, 32, 100, 111, 119, 110, 108, 105, 103, 104, 116, 41, 124, 56, 48, 48, 61,
-    56, 48, 48, 32, 108, 109, 32, 40, 54, 48, 32, 87, 32, 101, 113, 46, 41, 124, 49, 49, 48, 48,
-    61, 49, 49, 48, 48, 32, 108, 109, 32, 40, 55, 53, 32, 87, 32, 101, 113, 46, 41, 124, 49, 54,
-    48, 48, 61, 49, 54, 48, 48, 32, 108, 109, 32, 40, 49, 48, 48, 32, 87, 32, 101, 113, 46, 41,
-    124, 50, 54, 48, 48, 61, 50, 54, 48, 48, 32, 108, 109, 32, 40, 49, 53, 48, 32, 87, 32, 101,
-    113, 46, 41, 124, 51, 53, 48, 48, 61, 51, 53, 48, 48, 32, 108, 109, 32, 40, 76, 69, 68, 32,
-    112, 97, 110, 101, 108, 41, 0,
-];
-const TEMPERATURE_OPTIONS: &std::ffi::CStr = c"other=Other|2200=2200 K (candle)|2700=2700 K (warm white)|3000=3000 K (soft white)|3500=3500 K (neutral white)|4000=4000 K (cool white)|5000=5000 K (daylight)|6500=6500 K (cool daylight)|custom=Custom Color";
-unsafe fn select_preset(values: *mut Json, path: *mut i8, choices: *mut i8, value: f64) {
-    let mut key: [i8; 32] = [0; 32];
-    let mut search: [i8; 36] = [0; 36];
-    snprintf(
-        &raw mut key as *mut i8,
-        size_of::<[i8; 32]>(),
-        c"%.10g".as_ptr().cast_mut(),
-        value,
-    );
-    snprintf(
-        &raw mut search as *mut i8,
-        size_of::<[i8; 36]>(),
-        c"|%s=".as_ptr().cast_mut(),
-        &raw mut key as *mut i8,
-    );
-    setstr(
-        values,
-        path,
-        if !strstr(choices, &raw mut search as *mut i8).is_null() {
-            (&raw mut key as *mut i8)
-        } else {
-            c"other".as_ptr().cast_mut()
-        },
-    );
+const BULB_OPTIONS:&CStr=c"other=Other|100=100 lm (accent)|300=300 lm (25 W eq.)|450=450 lm (40 W eq.)|650=650 lm (LED downlight)|800=800 lm (60 W eq.)|1100=1100 lm (75 W eq.)|1600=1600 lm (100 W eq.)|2600=2600 lm (150 W eq.)|3500=3500 lm (LED panel)";
+const TEMPERATURE_OPTIONS:&CStr=c"other=Other|2200=2200 K (candle)|2700=2700 K (warm white)|3000=3000 K (soft white)|3500=3500 K (neutral white)|4000=4000 K (cool white)|5000=5000 K (daylight)|6500=6500 K (cool daylight)|custom=Custom Color";
+const STOCK_TEMPERATURES:&CStr=c"other=Other|2200=2200 K (candle)|2700=2700 K (warm white)|3000=3000 K (soft white)|3500=3500 K (neutral white)|4000=4000 K (cool white)|5000=5000 K (daylight)|6500=6500 K (cool daylight)";
+
+fn select_preset(values: &mut PlanEdit<'_>, path: &CStr, options: &CStr, value: f64) {
+    let key = decimal_key(value);
+    let known = options
+        .to_bytes()
+        .split(|&b| b == b'|')
+        .any(|part| part.split(|&b| b == b'=').next() == Some(key.to_bytes()));
+    values.set_text(path, if known { &key } else { c"other" });
 }
 
-unsafe fn adjust_preset(
-    h: *mut c_void,
-    edits: *mut Json,
-    preset: *mut i8,
-    field0: *mut i8,
-    choices: *mut i8,
-    previous: *mut f64,
+fn adjust_preset(
+    edits: &mut PlanEdit<'_>,
+    preset: &'static CStr,
+    field: &'static CStr,
+    choices: &CStr,
+    previous: &mut f64,
+    custom: bool,
+) -> Option<&'static CStr> {
+    let mut value = edits.view().number(field, *previous);
+    let mut refresh = None;
+    if value != *previous && !custom {
+        select_preset(edits, preset, choices, value);
+        refresh = Some(preset);
+    } else if let Some(selected) = edits
+        .view()
+        .text(preset)
+        .to_str()
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0. && *v != value)
+    {
+        value = selected;
+        edits.set_number(field, value);
+        refresh = Some(field);
+    }
+    *previous = value;
+    refresh
+}
+
+#[derive(Clone, Copy)]
+struct SourceEdit {
+    lumens: f64,
+    temp: f64,
+    custom: bool,
+    original_spot: bool,
+    had_color: bool,
+}
+
+impl SourceEdit {
+    fn new(item: PlanRef<'_>, lumens: f64, temp: f64, custom: bool) -> Self {
+        Self {
+            lumens,
+            temp,
+            custom,
+            original_spot: item.is(c"type", c"spot"),
+            had_color: !item.field(c"color").is_null(),
+        }
+    }
+
+    fn initialize(&self, mut draft: PlanEdit<'_>) {
+        select_preset(&mut draft, c"_bulb", BULB_OPTIONS, self.lumens);
+        if self.custom {
+            draft.set_text(c"_temperature", c"custom")
+        } else {
+            select_preset(&mut draft, c"_temperature", TEMPERATURE_OPTIONS, self.temp)
+        }
+    }
+
+    fn update(&mut self, mut edits: PlanEdit<'_>) -> (bool, [Option<&'static CStr>; 3]) {
+        let custom = if edits.view().field(c"_temperature").is_null() {
+            self.custom
+        } else {
+            edits.view().is(c"_temperature", c"custom")
+        };
+        let spot = if edits.view().field(c"type").is_null() {
+            self.original_spot
+        } else {
+            edits.view().is(c"type", c"spot")
+        };
+        let bulb = adjust_preset(
+            &mut edits,
+            c"_bulb",
+            c"lumens",
+            BULB_OPTIONS,
+            &mut self.lumens,
+            false,
+        );
+        let temp = adjust_preset(
+            &mut edits,
+            c"_temperature",
+            c"kelvin",
+            TEMPERATURE_OPTIONS,
+            &mut self.temp,
+            custom,
+        );
+        let color = if custom
+            && !self.custom
+            && !self.had_color
+            && edits.view().field(c"color").is_null()
+        {
+            let hex = CString::new(format!("#{:06X}", kelvin_rgb(self.temp))).unwrap();
+            edits.set_text(c"color", &hex);
+            Some(c"color")
+        } else {
+            None
+        };
+        self.custom = custom;
+        (spot, [bulb, temp, color])
+    }
+
+    fn finish(self, mut src: PlanEdit<'_>) {
+        if self.custom {
+            src.set_null(c"kelvin");
+            if src.view().text(c"color").is_empty() {
+                src.set_text(c"color", c"#FFF1DC")
+            }
+        } else {
+            src.set_number(c"kelvin", self.temp);
+            src.unset(c"color");
+        }
+        src.set_number(
+            c"direction",
+            fmod(src.view().num(c"direction") + 360., 360.),
+        );
+        src.set_number(c"dropoff", src.view().num(c"_drop") * 0.01);
+        for key in [c"_bulb", c"_temperature", c"_drop"] {
+            src.unset(key);
+        }
+    }
+
+    /// # Safety
+    /// The owner is a live editor window or null and only the inspector
+    /// can change this independent draft during the call.
+    unsafe fn show(
+        self,
+        owner: *mut c_void,
+        title: &[u16],
+        mut fields: InspectorFields,
+        draft: &mut json::Owned,
+    ) -> Option<Self> {
+        let edit = Rc::new(Cell::new(self));
+        let context = InspectorContext::register(edit.clone())?;
+        let ui = Inspector {
+            owner,
+            context: context.token(),
+            on_edit: Some(source_changed),
+            ..Default::default()
+        };
+        unsafe { fields.edit_using(title, draft, ui) }.then(|| edit.get())
+    }
+}
+
+/// # Safety
+/// Called synchronously with the inspector's private changes tree.
+unsafe extern "C" fn source_changed(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
+    let Some(state) = InspectorContext::<Cell<SourceEdit>>::lookup(context) else {
+        return;
+    };
+    let Some(ui) = InspectorUpdate::for_edit(h, edits, context) else {
+        return;
+    };
+    let mut edit = state.get();
+    // SAFETY: the dispatcher excludes another edit during this callback.
+    let (spot, refresh) = edit.update(unsafe { PlanEdit::from_raw(edits) });
+    state.set(edit);
+    // Release the edits borrow before any window message.
+    for name in refresh.into_iter().flatten() {
+        ui.refresh(name)
+    }
+    ui.enable(c"color", edit.custom);
+    ui.enable(c"kelvin", !edit.custom);
+    for key in [c"tilt", c"direction", c"cutoff", c"_drop"] {
+        ui.enable(key, spot)
+    }
+}
+
+fn bulb_fields(
+    fields: &mut InspectorFields,
+    page: &[u16],
+    initial: f64,
+    limit: f64,
+    temp: f64,
     custom: bool,
 ) {
-    let mut value: f64 = number(edits, field0, *previous);
-    if value != (*previous) && !custom {
-        select_preset(edits, preset, choices, value);
-        refresh_inspector_field(h, preset);
-    } else {
-        let selected_value: f64 = atof(text(edits, preset));
-        if selected_value > 0.0f64 && value != selected_value {
-            value = selected_value;
-            setnum(edits, field0, value);
-            refresh_inspector_field(h, field0);
-        }
-    }
-    (*previous) = value;
+    fields
+        .add(page, c"_bulb", wide_str!("Max intensity"), CHOICE)
+        .options(BULB_OPTIONS);
+    fields
+        .add(page, c"lumens", wide_str!("Intensity (lm)"), REAL_VALUE)
+        .range(initial, 0., limit);
+    fields
+        .add(page, c"_temperature", wide_str!("Temperature"), CHOICE)
+        .options(if custom {
+            TEMPERATURE_OPTIONS
+        } else {
+            STOCK_TEMPERATURES
+        });
+    fields
+        .add(
+            page,
+            c"kelvin",
+            wide_str!("Color temperature (K)"),
+            REAL_VALUE,
+        )
+        .range(temp, 1000., 12000.);
 }
 
-unsafe extern "C" fn source_changed(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
-    let e: *mut SourceEdit = context as *mut SourceEdit;
-    let custom: bool = (if !get(edits, c"_temperature".as_ptr().cast_mut()).is_null() {
-        (is(
-            edits,
-            c"_temperature".as_ptr().cast_mut(),
-            c"custom".as_ptr().cast_mut(),
-        ) as i32)
-    } else {
-        ((*e).custom as i32)
-    }) != 0;
-    let spot: bool = is(
-        if !get(edits, c"type".as_ptr().cast_mut()).is_null() {
-            edits
-        } else {
-            (*e).item
-        },
-        c"type".as_ptr().cast_mut(),
-        c"spot".as_ptr().cast_mut(),
-    );
-    adjust_preset(
-        h,
-        edits,
-        c"_bulb".as_ptr().cast_mut(),
-        c"lumens".as_ptr().cast_mut(),
-        bulb_options.as_ptr().cast_mut(),
-        &raw mut (*e).lumens,
+/// # Safety
+/// Supply a private device draft and a valid editor window or null. The
+/// active catalog is accessed only before the modal message loop starts.
+pub(crate) unsafe fn edit_light_defaults(owner: *mut c_void, mut device: PlanEdit<'_>) -> bool {
+    let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+    let item = device.view();
+    let list = fixture_sources(lib, item);
+    let output = source_total(list.view());
+    let temp = list.view().at(0).number(c"kelvin", 2700.);
+    let edit = SourceEdit::new(item, output, temp, false);
+    let mut values = json::Owned::empty_object();
+    edit.initialize(values.edit());
+    let mut fields = InspectorFields::default();
+    let page = wide_str!("Default device");
+    fields
+        .add(page, c"_item", wide_str!("Library object"), READ_FIELD)
+        .options(catalog_definition(lib, item).text(c"name"));
+    bulb_fields(
+        &mut fields,
+        page,
+        output,
+        f64::from(list.view().count()) * 100000.,
+        temp,
         false,
     );
-    adjust_preset(
-        h,
-        edits,
-        c"_temperature".as_ptr().cast_mut(),
-        c"kelvin".as_ptr().cast_mut(),
-        TEMPERATURE_OPTIONS.as_ptr().cast_mut(),
-        &raw mut (*e).temp,
-        custom,
-    );
-    if (custom as i32) != 0
-        && !(*e).custom
-        && get(edits, c"color".as_ptr().cast_mut()).is_null()
-        && get((*e).item, c"color".as_ptr().cast_mut()).is_null()
+    let props = device.ensure_object(c"props");
+    fields
+        .add(page, c"brightness", wide_str!("Brightness (%)"), REAL_VALUE)
+        .range(props.view().number(c"brightness", 100.), 0., 1000.);
+    if unsafe {
+        edit.show(
+            owner,
+            wide_str!("Electrical Device Defaults"),
+            fields,
+            &mut values,
+        )
+    }
+    .is_none()
     {
-        let mut hex: [i8; 16] = [0; 16];
-        snprintf(
-            &raw mut hex as *mut i8,
-            size_of::<[i8; 16]>(),
-            c"#%06X".as_ptr().cast_mut(),
-            kelvin_rgb((*e).temp),
-        );
-        setstr(edits, c"color".as_ptr().cast_mut(), &raw mut hex as *mut i8);
-        refresh_inspector_field(h, c"color".as_ptr().cast_mut());
-    }
-    (*e).custom = custom;
-    enable_inspector_field(h, c"color".as_ptr().cast_mut(), custom);
-    enable_inspector_field(h, c"kelvin".as_ptr().cast_mut(), !custom);
-    let mut angles: [*mut i8; 4] = [
-        c"tilt".as_ptr().cast_mut(),
-        c"direction".as_ptr().cast_mut(),
-        c"cutoff".as_ptr().cast_mut(),
-        c"_drop".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-            enable_inspector_field(h, angles[i as usize], spot);
-            i += 1;
-        }
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn light_device_defaults(owner: *mut c_void, device: *mut Json) -> bool {
-    let it: *mut Json = definition(scene_library(), device);
-    let list: *mut Json = light_sources(device);
-    let output: f64 = source_total(PlanRef::from_raw(list));
-    let temp: f64 = number(at(list, 0), c"kelvin".as_ptr().cast_mut(), 2700.0f64);
-    let mut edit: SourceEdit = SourceEdit {
-        item: device,
-        lumens: output,
-        temp: temp,
-        custom: false,
-    };
-    let values: *mut Json = node(OBJECT);
-    select_preset(
-        values,
-        c"_bulb".as_ptr().cast_mut(),
-        bulb_options.as_ptr().cast_mut(),
-        output,
-    );
-    select_preset(
-        values,
-        c"_temperature".as_ptr().cast_mut(),
-        TEMPERATURE_OPTIONS.as_ptr().cast_mut(),
-        temp,
-    );
-    let props: *mut Json = ensure(device, c"props".as_ptr().cast_mut(), OBJECT);
-    let mut f: [Setting; 6] = [Setting { page: wide_ptr!("Default device"), path: c"_item".as_ptr().cast_mut(), label: wide_ptr!("Library object"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: text(it, c"name".as_ptr().cast_mut()), ..Default::default() }, Setting { page: wide_ptr!("Default device"), path: c"_bulb".as_ptr().cast_mut(), label: wide_ptr!("Max intensity"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   bulb_options.as_ptr().cast_mut() , ..Default::default() }, Setting { page: wide_ptr!("Default device"), path: c"lumens".as_ptr().cast_mut(), label: wide_ptr!("Intensity (lm)"), type_: REAL_VALUE, initial: output, min: 0.0f64, max:  (count(list) as f64) * 100000.0f64 , ..Default::default() }, Setting { page: wide_ptr!("Default device"), path: c"_temperature".as_ptr().cast_mut(), label: wide_ptr!("Temperature"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"other=Other|2200=2200 K (candle)|2700=2700 K (warm white)|3000=3000 K (soft white)|3500=3500 K (neutral white)|4000=4000 K (cool white)|5000=5000 K (daylight)|6500=6500 K (cool daylight)".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Default device"), path: c"kelvin".as_ptr().cast_mut(), label: wide_ptr!("Color temperature (K)"), type_: REAL_VALUE, initial: temp, min: 1000.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Default device"), path: c"brightness".as_ptr().cast_mut(), label: wide_ptr!("Brightness (%)"), type_: REAL_VALUE, initial: number(props, c"brightness".as_ptr().cast_mut(), 100.0f64), min: 0.0f64, max: 1000.0f64, ..Default::default() }];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Electrical Device Defaults"),
-        target: values,
-        fields: &raw mut f as *mut Setting,
-        count: ((size_of::<[Setting; 6]>() / size_of::<Setting>()) as i32),
-        owner: owner,
-        context: &raw mut edit as *mut c_void,
-        on_edit: Some(source_changed),
-        ..Default::default()
-    };
-    let ok: bool = inspect_settings(&raw mut ui);
-    if ok {
-        set_light_power(
-            device,
-            number(values, c"lumens".as_ptr().cast_mut(), -1i32 as f64),
-            number(values, c"kelvin".as_ptr().cast_mut(), -1i32 as f64),
-        );
-        if !get(values, c"brightness".as_ptr().cast_mut()).is_null() {
-            setnum(
-                props,
-                c"brightness".as_ptr().cast_mut(),
-                round(num(values, c"brightness".as_ptr().cast_mut())),
-            );
-        }
-    }
-    drop(list);
-    drop(values);
-    return ok;
-}
-
-unsafe fn edit_source(owner: *mut c_void, src: *mut Json) -> bool {
-    let k: *mut Json = get(src, c"kelvin".as_ptr().cast_mut());
-    let mut edit: SourceEdit = SourceEdit {
-        item: src,
-        lumens: number(src, c"lumens".as_ptr().cast_mut(), 800.0f64),
-        temp: number(src, c"kelvin".as_ptr().cast_mut(), 2700.0f64),
-        custom: !k.is_null() && (*k).kind == NIL,
-    };
-    select_preset(
-        src,
-        c"_bulb".as_ptr().cast_mut(),
-        bulb_options.as_ptr().cast_mut(),
-        edit.lumens,
-    );
-    if edit.custom {
-        setstr(
-            src,
-            c"_temperature".as_ptr().cast_mut(),
-            c"custom".as_ptr().cast_mut(),
-        );
-    } else {
-        select_preset(
-            src,
-            c"_temperature".as_ptr().cast_mut(),
-            TEMPERATURE_OPTIONS.as_ptr().cast_mut(),
-            edit.temp,
-        );
-    }
-    setnum(
-        src,
-        c"_drop".as_ptr().cast_mut(),
-        number(src, c"dropoff".as_ptr().cast_mut(), 0.65f64) * 100.0f64,
-    );
-    let mut f: [Setting; 17] = [
-        Setting {
-            page: wide_ptr!("Source"),
-            path: c"name".as_ptr().cast_mut(),
-            label: wide_ptr!("Name"),
-            type_: LABEL,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Source"),
-            path: c"on".as_ptr().cast_mut(),
-            label: wide_ptr!("On (this light)"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Source"),
-            path: c"type".as_ptr().cast_mut(),
-            label: wide_ptr!("Source type"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"point=Point Light|spot=Spot Light".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Source"),
-            path: c"_bulb".as_ptr().cast_mut(),
-            label: wide_ptr!("Max intensity"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: bulb_options.as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Source"),
-            path: c"lumens".as_ptr().cast_mut(),
-            label: wide_ptr!("Intensity (lm)"),
-            type_: REAL_VALUE,
-            initial: 800.0f64,
-            min: 0.0f64,
-            max: 100000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Source"),
-            path: c"_temperature".as_ptr().cast_mut(),
-            label: wide_ptr!("Temperature"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: TEMPERATURE_OPTIONS.as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Source"),
-            path: c"kelvin".as_ptr().cast_mut(),
-            label: wide_ptr!("Color temperature (K)"),
-            type_: REAL_VALUE,
-            initial: 2700.0f64,
-            min: 1000.0f64,
-            max: 12000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Source"),
-            path: c"color".as_ptr().cast_mut(),
-            label: wide_ptr!("Custom color"),
-            type_: HEX_COLOR,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"#FFF1DC".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Source"),
-            path: c"shadows".as_ptr().cast_mut(),
-            label: wide_ptr!("Cast shadows in renders"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Position and aim"),
-            path: c"fromBase".as_ptr().cast_mut(),
-            label: wide_ptr!("From base"),
-            type_: DISTANCE,
-            initial: 2.0f64,
-            min: -240i32 as f64,
-            max: 240.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Position and aim"),
-            path: c"x".as_ptr().cast_mut(),
-            label: wide_ptr!("X position"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -240i32 as f64,
-            max: 240.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Position and aim"),
-            path: c"y".as_ptr().cast_mut(),
-            label: wide_ptr!("Y position"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -240i32 as f64,
-            max: 240.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Position and aim"),
-            path: c"tilt".as_ptr().cast_mut(),
-            label: wide_ptr!("Tilt (degrees)"),
-            type_: REAL_VALUE,
-            initial: -90i32 as f64,
-            min: -90i32 as f64,
-            max: 90.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Position and aim"),
-            path: c"direction".as_ptr().cast_mut(),
-            label: wide_ptr!("Direction (degrees)"),
-            type_: REAL_VALUE,
-            initial: 0.0f64,
-            min: -360i32 as f64,
-            max: 360.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Position and aim"),
-            path: c"cutoff".as_ptr().cast_mut(),
-            label: wide_ptr!("Cut off (degrees)"),
-            type_: REAL_VALUE,
-            initial: 90.0f64,
-            min: 1.0f64,
-            max: 180.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Position and aim"),
-            path: c"_drop".as_ptr().cast_mut(),
-            label: wide_ptr!("Drop off rate (%)"),
-            type_: REAL_VALUE,
-            initial: 65.0f64,
-            min: 0.0f64,
-            max: 100.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Position and aim"),
-            path: c"showPosition".as_ptr().cast_mut(),
-            label: wide_ptr!("Show position in camera view"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Light Source"),
-        target: src,
-        fields: &raw mut f as *mut Setting,
-        count: ((size_of::<[Setting; 17]>() / size_of::<Setting>()) as i32),
-        owner: owner,
-        context: &raw mut edit as *mut c_void,
-        on_edit: Some(source_changed),
-        ..Default::default()
-    };
-    if !inspect_settings(&raw mut ui) {
         return false;
     }
-    if edit.custom {
-        put(src, c"kelvin".as_ptr().cast_mut(), node(NIL));
-        if (*text(src, c"color".as_ptr().cast_mut())) == 0 {
-            setstr(
-                src,
-                c"color".as_ptr().cast_mut(),
-                c"#FFF1DC".as_ptr().cast_mut(),
-            );
-        }
+    let values = values.view();
+    adjust_fixture(
+        device.reborrow(),
+        values.number(c"lumens", -1.),
+        values.number(c"kelvin", -1.),
+    );
+    if !values.field(c"brightness").is_null() {
+        device
+            .ensure_object(c"props")
+            .set_number(c"brightness", round(values.num(c"brightness")));
+    }
+    true
+}
+
+/// # Safety
+/// The device is a detached editable draft kept live exclusively through
+/// the modal dialog. The owner is a valid editor window or null.
+#[no_mangle]
+pub unsafe extern "C" fn light_device_defaults(owner: *mut c_void, device: *mut Json) -> bool {
+    if !on_editor_thread() || device.is_null() {
+        return false;
+    }
+    unsafe { edit_light_defaults(owner, PlanEdit::from_raw(device)) }
+}
+
+/// # Safety
+/// The parent dialog owns this detached lamp and the owner window.
+unsafe fn edit_source(owner: *mut c_void, src: &mut json::Owned) -> bool {
+    let item = src.view();
+    let k = item.field(c"kelvin");
+    let edit = SourceEdit::new(
+        item,
+        item.number(c"lumens", 800.),
+        item.number(c"kelvin", 2700.),
+        !k.is_null() && k.kind() == NIL,
+    );
+    let dropoff = item.number(c"dropoff", 0.65) * 100.;
+    edit.initialize(src.edit());
+    src.edit().set_number(c"_drop", dropoff);
+    let mut fields = InspectorFields::default();
+    let source = wide_str!("Source");
+    fields.add(source, c"name", wide_str!("Name"), LABEL);
+    fields
+        .add(source, c"on", wide_str!("On (this light)"), CHECK_BOX)
+        .initial(1.);
+    fields
+        .add(source, c"type", wide_str!("Source type"), CHOICE)
+        .options(c"point=Point Light|spot=Spot Light");
+    bulb_fields(&mut fields, source, 800., 100000., 2700., true);
+    fields
+        .add(source, c"color", wide_str!("Custom color"), HEX_COLOR)
+        .options(c"#FFF1DC");
+    fields.add(
+        source,
+        c"shadows",
+        wide_str!("Cast shadows in renders"),
+        CHECK_BOX,
+    );
+    let pos = wide_str!("Position and aim");
+    fields
+        .add(pos, c"fromBase", wide_str!("From base"), DISTANCE)
+        .range(2., -240., 240.);
+    fields
+        .add(pos, c"x", wide_str!("X position"), DISTANCE)
+        .range(0., -240., 240.);
+    fields
+        .add(pos, c"y", wide_str!("Y position"), DISTANCE)
+        .range(0., -240., 240.);
+    fields
+        .add(pos, c"tilt", wide_str!("Tilt (degrees)"), REAL_VALUE)
+        .range(-90., -90., 90.);
+    fields
+        .add(
+            pos,
+            c"direction",
+            wide_str!("Direction (degrees)"),
+            REAL_VALUE,
+        )
+        .range(0., -360., 360.);
+    fields
+        .add(pos, c"cutoff", wide_str!("Cut off (degrees)"), REAL_VALUE)
+        .range(90., 1., 180.);
+    fields
+        .add(pos, c"_drop", wide_str!("Drop off rate (%)"), REAL_VALUE)
+        .range(65., 0., 100.);
+    fields.add(
+        pos,
+        c"showPosition",
+        wide_str!("Show position in camera view"),
+        CHECK_BOX,
+    );
+    let Some(edit) = (unsafe { edit.show(owner, wide_str!("Light Source"), fields, src) }) else {
+        return false;
+    };
+    edit.finish(src.edit());
+    true
+}
+
+struct SourceRows {
+    list: json::Owned,
+    catalog: json::Owned,
+    generation: u32,
+    reset: bool,
+    modified: bool,
+}
+
+fn new_source(number: i32) -> json::Owned {
+    let mut source = json::Owned::empty_object();
+    let mut row = source.edit();
+    row.set_text(c"name", &CString::new(format!("Light {number}")).unwrap());
+    row.set_text(c"type", c"point");
+    for (key, value) in [
+        (c"lumens", 800.),
+        (c"kelvin", 2700.),
+        (c"fromBase", 2.),
+        (c"tilt", -90.),
+        (c"direction", 0.),
+        (c"cutoff", 90.),
+        (c"dropoff", 0.65),
+        (c"x", 0.),
+        (c"y", 0.),
+    ] {
+        row.set_number(key, value);
+    }
+    row.set_flag(c"on", true);
+    row.set_flag(c"shadows", false);
+    row.set_flag(c"showPosition", false);
+    source
+}
+
+fn source_cells(source: PlanRef<'_>) -> [Vec<u16>; 7] {
+    let mut name = [0; 256];
+    let mut color = [0; 32];
+    let mut lumens = [0; 48];
+    write_wide(&mut name, source.text(c"name"));
+    append_wide(&mut lumens, &format!("{:.0} lm", source.num(c"lumens")));
+    let temp = source.num(c"kelvin");
+    if temp > 0. {
+        append_wide(&mut color, &format!("{temp:.0} K"));
     } else {
-        setnum(src, c"kelvin".as_ptr().cast_mut(), edit.temp);
-        unset(src, c"color".as_ptr().cast_mut());
+        write_wide(&mut color, source.text(c"color"));
     }
-    setnum(
-        src,
-        c"direction".as_ptr().cast_mut(),
-        fmod(
-            num(src, c"direction".as_ptr().cast_mut()) + 360.0f64,
-            360.0f64,
-        ),
-    );
-    setnum(
-        src,
-        c"dropoff".as_ptr().cast_mut(),
-        num(src, c"_drop".as_ptr().cast_mut()) * 0.01f64,
-    );
-    unset(src, c"_bulb".as_ptr().cast_mut());
-    unset(src, c"_temperature".as_ptr().cast_mut());
-    unset(src, c"_drop".as_ptr().cast_mut());
-    return true;
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct Sources {
-    pub h: *mut c_void,
-    pub grid: *mut c_void,
-    pub list: *mut Json,
-    pub catalog: *mut Json,
-    pub layout: DialogLayout,
-    pub loading: bool,
-    pub reset: bool,
-    pub modified: bool,
-}
-unsafe fn source_columns(grid: *mut c_void) {
-    let names: [&[u16]; 7] = [
-        wide_str!("Name"),
-        wide_str!("Type"),
-        wide_str!("Intensity"),
-        wide_str!("Color"),
-        wide_str!("On"),
-        wide_str!("Shadows"),
-        wide_str!("Position"),
-    ];
-    let weights: [i32; 7] = [26, 11, 15, 15, 8, 13, 12];
-    list_columns(grid, names, weights);
-}
-
-unsafe fn source_selection(d: *mut Sources) -> i32 {
-    return (SendMessageW(
-        (*d).grid,
-        (4096 + 12) as u32,
-        -1i32 as u64,
-        (((((((2u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-            as i32) as u32) as i64),
-    ) as i32);
-}
-
-unsafe fn source_buttons(d: *mut Sources) {
-    let selected0: bool = source_selection(d) >= 0;
-    let space: bool = count((*d).list) < 64;
-    EnableWindow(GetDlgItem((*d).h, 12), space as i32);
-    EnableWindow(GetDlgItem((*d).h, 13), selected0 as i32);
-    EnableWindow(
-        GetDlgItem((*d).h, 14),
-        ((space as i32) != 0 && (selected0 as i32) != 0) as i32,
-    );
-    EnableWindow(
-        GetDlgItem((*d).h, 15),
-        (count((*d).list) > 1 && (selected0 as i32) != 0) as i32,
-    );
-    EnableWindow(
-        GetDlgItem((*d).h, 16),
-        (count((*d).catalog) > 0 && !(*d).reset) as i32,
-    );
-}
-
-unsafe fn source_fill(d: *mut Sources, mut focus: i32) {
-    let grid: *mut c_void = (*d).grid;
-    (*d).loading = true;
-    SendMessageW(grid, 11u32, 0u64, 0i64);
-    (SendMessageW(grid, (4096 + 9) as u32, 0u64, 0i64) as i32);
-    let mut lit: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < count((*d).list) {
-            {
-                let s: *mut Json = at((*d).list, i);
-                let mut name: [u16; 256] = [0; 256];
-                let mut lm: [u16; 48] = [0; 48];
-                let mut color: [u16; 32] = [0; 32];
-                write_wide(&mut name, PlanRef::from_raw(s).text(c"name"));
-                swprintf(
-                    &raw mut lm as *mut u16,
-                    (((size_of::<[u16; 48]>() / size_of::<u16>()) as i32) as usize),
-                    wide_ptr!("%.0f lm"),
-                    num(s, c"lumens".as_ptr().cast_mut()),
-                );
-                if num(s, c"kelvin".as_ptr().cast_mut()) > 0.0f64 {
-                    swprintf(
-                        &raw mut color as *mut u16,
-                        (((size_of::<[u16; 32]>() / size_of::<u16>()) as i32) as usize),
-                        wide_ptr!("%.0f K"),
-                        num(s, c"kelvin".as_ptr().cast_mut()),
-                    );
-                } else {
-                    write_wide(&mut color, PlanRef::from_raw(s).text(c"color"));
-                }
-                let on: bool = option(s, c"on".as_ptr().cast_mut(), true);
-                if on {
-                    lit += num(s, c"lumens".as_ptr().cast_mut());
-                }
-                let cells: [&[u16]; 7] = [
-                    &name,
-                    if (is(s, c"type".as_ptr().cast_mut(), c"spot".as_ptr().cast_mut()) as i32) != 0
-                    {
-                        wide_str!("Spot")
-                    } else {
-                        wide_str!("Point")
-                    },
-                    &lm,
-                    &color,
-                    if (on as i32) != 0 {
-                        wide_str!("Yes")
-                    } else {
-                        wide_str!("No")
-                    },
-                    if (flag(s, c"shadows".as_ptr().cast_mut()) as i32) != 0 {
-                        wide_str!("Yes")
-                    } else {
-                        wide_str!("No")
-                    },
-                    if (flag(s, c"showPosition".as_ptr().cast_mut()) as i32) != 0 {
-                        wide_str!("Show")
-                    } else {
-                        wide_str!("Hide")
-                    },
-                ];
-                insert_report_row(grid, cells);
-            }
-            i += 1;
-        }
-    }
-    let mut info: [u16; 160] = [0; 160];
-    swprintf(
-        &raw mut info as *mut u16,
-        (((size_of::<[u16; 160]>() / size_of::<u16>()) as i32) as usize),
-        wide_ptr!("%d of 64 sources. %.0f lm enabled out of %.0f lm."),
-        count((*d).list),
-        lit,
-        source_total(PlanRef::from_raw((*d).list)),
-    );
-    SetDlgItemTextW((*d).h, 17, &raw mut info as *mut u16);
-    if focus >= count((*d).list) {
-        focus = count((*d).list) - 1;
-    }
-    if focus >= 0 {
-        {
-            let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-            _macro_lvi.stateMask = (2 | 1) as u32;
-            _macro_lvi.state = (2 | 1) as u32;
-            SendMessageW(
-                grid,
-                (4096 + 43) as u32,
-                focus as u64,
-                &raw mut _macro_lvi as i64,
-            );
-        }
-        (SendMessageW(grid, (4096 + 67) as u32, 0u64, focus as i64) as i32);
-        (SendMessageW(
-            grid,
-            (4096 + 19) as u32,
-            focus as u64,
-            (((((((0u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-                as i32) as u32) as i64),
-        ) as i32);
-    }
-    SendMessageW(grid, 11u32, 1u64, 0i64);
-    InvalidateRect(grid, null_mut::<tagRECT>(), 1);
-    (*d).loading = false;
-    source_buttons(d);
-}
-
-unsafe fn source_action(d: *mut Sources, cmd: i32, mut pos: i32) {
-    let n: i32 = count((*d).list);
-    if cmd == 16 {
-        if count((*d).catalog) == 0 {
-            return;
-        }
-        drop((*d).list);
-        (*d).list = copy((*d).catalog);
-        pos = 0;
-    } else if cmd == 12 {
-        if n >= 64 {
-            return;
-        }
-        let s: *mut Json = push((*d).list, node(OBJECT));
-        let mut name: [i8; 64] = [0; 64];
-        snprintf(
-            &raw mut name as *mut i8,
-            size_of::<[i8; 64]>(),
-            c"Light %d".as_ptr().cast_mut(),
-            n + 1,
-        );
-        setstr(s, c"name".as_ptr().cast_mut(), &raw mut name as *mut i8);
-        setstr(s, c"type".as_ptr().cast_mut(), c"point".as_ptr().cast_mut());
-        setnum(s, c"lumens".as_ptr().cast_mut(), 800.0f64);
-        setnum(s, c"kelvin".as_ptr().cast_mut(), 2700.0f64);
-        setnum(s, c"fromBase".as_ptr().cast_mut(), 2.0f64);
-        setnum(s, c"tilt".as_ptr().cast_mut(), -90i32 as f64);
-        setnum(s, c"direction".as_ptr().cast_mut(), 0.0f64);
-        setnum(s, c"cutoff".as_ptr().cast_mut(), 90.0f64);
-        setnum(s, c"dropoff".as_ptr().cast_mut(), 0.65f64);
-        setnum(s, c"x".as_ptr().cast_mut(), 0.0f64);
-        setnum(s, c"y".as_ptr().cast_mut(), 0.0f64);
-        setbool(s, c"on".as_ptr().cast_mut(), true);
-        setbool(s, c"shadows".as_ptr().cast_mut(), false);
-        setbool(s, c"showPosition".as_ptr().cast_mut(), false);
-        pos = n;
-    } else {
-        let s: *mut Json = at((*d).list, pos);
-        if s.is_null() {
-            return;
-        }
-        if cmd == 13 {
-            let draft: *mut Json = copy(s);
-            if !edit_source((*d).h, draft) {
-                drop(draft);
-                return;
-            }
-            (*(*(*d).list).child.offset(pos as isize)) = draft;
-            drop(s);
-        } else if cmd == 14 {
-            if n >= 64 {
-                return;
-            }
-            let mut name: [i8; 4200] = [0; 4200];
-            snprintf(
-                &raw mut name as *mut i8,
-                size_of::<[i8; 4200]>(),
-                c"%s copy".as_ptr().cast_mut(),
-                text(s, c"name".as_ptr().cast_mut()),
-            );
-            setstr(
-                push((*d).list, copy(s)),
-                c"name".as_ptr().cast_mut(),
-                &raw mut name as *mut i8,
-            );
-            pos = n;
-        } else if cmd == 15 {
-            if n <= 1 {
-                return;
-            }
-            remove_at((*d).list, pos);
-        } else if cmd >= 18 && cmd <= 20 {
-            let key: *mut i8 = if cmd == 18 {
-                c"on".as_ptr().cast_mut()
-            } else {
-                (if cmd == 19 {
-                    c"shadows".as_ptr().cast_mut()
-                } else {
-                    c"showPosition".as_ptr().cast_mut()
-                })
-            };
-            setbool(s, key, !option(s, key, cmd == 18));
+    let yes = |on| {
+        if on {
+            wide_str!("Yes").to_vec()
         } else {
-            return;
+            wide_str!("No").to_vec()
         }
-    }
-    (*d).reset = cmd == 16;
-    (*d).modified = true;
-    source_fill(d, pos);
+    };
+    [
+        name.to_vec(),
+        if source.is(c"type", c"spot") {
+            wide_str!("Spot").to_vec()
+        } else {
+            wide_str!("Point").to_vec()
+        },
+        lumens.to_vec(),
+        color.to_vec(),
+        yes(source.option(c"on", true)),
+        yes(source.flag(c"shadows")),
+        if source.flag(c"showPosition") {
+            wide_str!("Show").to_vec()
+        } else {
+            wide_str!("Hide").to_vec()
+        },
+    ]
 }
 
-unsafe extern "C" fn source_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let mut d: *mut Sources = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut Sources);
-    if msg == 272u32 {
-        static anchors: [DialogAnchor; 9] = [
-            DialogAnchor {
-                id: 10,
-                flags: GROW_X | GROW_Y,
-            },
-            DialogAnchor {
-                id: 12,
-                flags: MOVE_X,
-            },
-            DialogAnchor {
-                id: 13,
-                flags: MOVE_X,
-            },
-            DialogAnchor {
-                id: 14,
-                flags: MOVE_X,
-            },
-            DialogAnchor {
-                id: 15,
-                flags: MOVE_X,
-            },
-            DialogAnchor {
-                id: 16,
-                flags: MOVE_X,
-            },
-            DialogAnchor {
-                id: 17,
-                flags: GROW_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 1,
-                flags: MOVE_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 2,
-                flags: MOVE_X | MOVE_Y,
-            },
-        ];
-        d = lp as *mut Sources;
-        SetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            lp,
+impl SourceRows {
+    fn new(lib: PlanRef<'_>, item: PlanRef<'_>) -> Option<Self> {
+        let mut base = item.duplicate()?;
+        base.edit().unset(c"props");
+        Some(Self {
+            list: fixture_sources(lib, item),
+            catalog: fixture_sources(lib, base.view()),
+            generation: 1,
+            reset: false,
+            modified: false,
+        })
+    }
+    fn len(&self) -> i32 {
+        self.list.view().count()
+    }
+    fn index(&self, tag: i64) -> Option<i32> {
+        control_index(tag, self.generation, self.len() as usize).map(|n| n as i32)
+    }
+    fn edit_copy(&self, tag: i64) -> Option<json::Owned> {
+        self.list.view().at(self.index(tag)?).duplicate()
+    }
+    fn apply(&mut self, cmd: i32, tag: Option<i64>, edited: Option<json::Owned>) -> Option<i32> {
+        let n = self.len();
+        let next = self.generation.checked_add(1)?;
+        let focus = match cmd {
+            16 if self.catalog.view().count() > 0 => {
+                self.list = self.catalog.view().duplicate()?;
+                0
+            }
+            12 if n < 64 => self
+                .list
+                .edit()
+                .append_owned(new_source(n + 1))
+                .then_some(n)?,
+            13 => {
+                let index = self.index(tag?)?;
+                self.list.edit().exchange(index, edited?)?;
+                index
+            }
+            14 if n < 64 => {
+                let mut copy = self.edit_copy(tag?)?;
+                let label = bounded_label(&[copy.view().text(c"name"), c" copy"], 4199);
+                copy.edit().set_text(c"name", &label);
+                self.list.edit().append_owned(copy).then_some(n)?
+            }
+            15 if n > 1 => {
+                let index = self.index(tag?)?;
+                self.list.edit().take_slot(index)?;
+                index.min(n - 2)
+            }
+            18..=20 => {
+                let index = self.index(tag?)?;
+                let key = match cmd {
+                    18 => c"on",
+                    19 => c"shadows",
+                    _ => c"showPosition",
+                };
+                let mut src = self.list.edit().into_at(index);
+                let state = src.view().option(key, cmd == 18);
+                src.set_flag(key, !state);
+                index
+            }
+            _ => return None,
+        };
+        self.generation = next;
+        self.modified = true;
+        self.reset = cmd == 16;
+        Some(focus)
+    }
+    fn snapshot(&self) -> (u32, Vec<[Vec<u16>; 7]>, [u16; 160]) {
+        let list = self.list.view();
+        let lit = list
+            .children()
+            .filter(|s| s.option(c"on", true))
+            .map(|s| s.num(c"lumens"))
+            .sum::<f64>();
+        let mut text = [0; 160];
+        append_wide(
+            &mut text,
+            &format!(
+                "{} of 64 sources. {lit:.0} lm enabled out of {:.0} lm.",
+                list.count(),
+                source_total(list)
+            ),
         );
-        (*d).h = h;
-        (*d).grid = GetDlgItem(h, 10);
-        (*d).layout = dialog_layout(h, &anchors);
-        (SendMessageW(
-            (*d).grid,
-            (4096 + 54) as u32,
-            0u64,
-            (((1 | 32) | 65536) | 16384) as i64,
-        ) as u32);
-        source_columns((*d).grid);
-        source_fill(d, 0);
-        SetFocus((*d).grid);
-        return 0i64;
+        (
+            self.generation,
+            list.children().map(source_cells).collect(),
+            text,
+        )
     }
-    if d.is_null() {
-        return 0i64;
-    }
-    if resize_dialog(h, (*d).layout, msg, wp, lp) {
-        if msg == 5u32 {
-            source_columns((*d).grid);
+    fn finish(self) -> Option<json::Owned> {
+        if !self.modified {
+            None
+        } else if self.reset {
+            Some(json::Owned::empty_array())
+        } else {
+            Some(self.list)
         }
-        return 1i64;
     }
-    if msg == 78u32 && wp == 10u64 && !(*d).loading {
-        let event: *mut tagNMHDR = lp as *mut tagNMHDR;
-        if (*event).code == (-101i32 as u32) {
-            source_buttons(d);
-        }
-        if (*event).code == (-2i32 as u32) || (*event).code == (-3i32 as u32) {
-            let a: *mut tagNMITEMACTIVATE = lp as *mut tagNMITEMACTIVATE;
-            if (*a).iItem >= 0 {
-                if (*a).iSubItem >= 4 && (*a).iSubItem <= 6 {
-                    if (*event).code == (-2i32 as u32) {
-                        source_action(d, 14 + (*a).iSubItem, (*a).iItem);
-                    }
-                } else if (*event).code == (-3i32 as u32) {
-                    source_action(d, 13, (*a).iItem);
+}
+
+struct SourceTable {
+    rows: RefCell<SourceRows>,
+    layout: Cell<DialogLayout>,
+    dispatching: Cell<bool>,
+}
+
+impl SourceTable {
+    fn columns(list: ReportList<'_>) {
+        list.columns(
+            [
+                wide_str!("Name"),
+                wide_str!("Type"),
+                wide_str!("Intensity"),
+                wide_str!("Color"),
+                wide_str!("On"),
+                wide_str!("Shadows"),
+                wide_str!("Position"),
+            ],
+            [26, 11, 15, 15, 8, 13, 12],
+        );
+    }
+    fn buttons(&self, window: DialogWindow<'_>, list: ReportList<'_>) {
+        let tag = list.selected().and_then(|i| list.tag(i));
+        let (n, selected, reset) = {
+            let rows = self.rows.borrow();
+            (
+                rows.len(),
+                tag.and_then(|t| rows.index(t)).is_some(),
+                !rows.reset && rows.catalog.view().count() > 0,
+            )
+        };
+        window.enable_child(12, n < 64);
+        window.enable_child(13, selected);
+        window.enable_child(14, n < 64 && selected);
+        window.enable_child(15, n > 1 && selected);
+        window.enable_child(16, reset);
+    }
+    fn fill(&self, window: DialogWindow<'_>, list: ReportList<'_>, focus: i32) {
+        let (generation, rows, text) = self.rows.borrow().snapshot();
+        {
+            let Some(_redraw) = list.refill() else { return };
+            for (i, row) in rows.iter().enumerate() {
+                let Some(tag) = control_tag(generation, i) else {
+                    return;
+                };
+                if list
+                    .insert(row.each_ref().map(Vec::as_slice), tag)
+                    .is_none()
+                {
+                    window.end(false);
+                    return;
                 }
             }
-        }
-        if (*event).code == (-155i32 as u32) {
-            let key: u16 = (*(lp as *mut tagLVKEYDOWN)).wVKey;
-            let cmd: i32 = if (key as i32) == 113 {
-                13
-            } else {
-                (if (key as i32) == 45 {
-                    12
-                } else {
-                    (if (key as i32) == 46 {
-                        15
-                    } else {
-                        (if (key as i32) == 32 { 18 } else { 0 })
-                    })
-                })
-            };
-            if cmd != 0 {
-                source_action(d, cmd, source_selection(d));
+            window.child_text(17, &text);
+            if !rows.is_empty() {
+                list.select(focus.min(rows.len() as i32 - 1))
             }
         }
-        return 0i64;
+        self.buttons(window, list);
     }
-    if msg != 273u32 {
-        return 0i64;
+    /// # Safety
+    /// The current registration owns both the list and its modal inspector.
+    unsafe fn action(
+        &self,
+        window: DialogWindow<'_>,
+        list: ReportList<'_>,
+        cmd: i32,
+        row: Option<i32>,
+    ) {
+        let tag = row.and_then(|i| list.tag(i));
+        if !window.is_live() {
+            return;
+        }
+        let edited = if cmd == 13 {
+            let Some(mut draft) = tag.and_then(|t| self.rows.borrow().edit_copy(t)) else {
+                return;
+            };
+            // SAFETY: only a detached row enters the nested modal loop.
+            if !unsafe { edit_source(window.handle, &mut draft) }
+                || !list.live()
+                || row.and_then(|i| list.tag(i)) != tag
+            {
+                return;
+            }
+            Some(draft)
+        } else {
+            None
+        };
+        let focus = self.rows.borrow_mut().apply(cmd, tag, edited);
+        if let Some(i) = focus {
+            self.fill(window, list, i)
+        }
     }
-    let cmd: i32 = ((wp & 65535u64) as u16) as i32;
-    if cmd == 1 || cmd == 2 {
-        EndDialog(h, ((cmd == 1) as i32) as i64);
-    } else if cmd >= 12 && cmd <= 16 {
-        source_action(d, cmd, source_selection(d));
-    } else {
-        return 0i64;
+    /// # Safety
+    /// Called only by the Light Sources dialog with native message data.
+    unsafe fn message(&self, window: DialogWindow<'_>, msg: u32, wp: u64, lp: i64) -> i64 {
+        if !window.is_live() {
+            return 0;
+        }
+        if self.dispatching.get() {
+            return i64::from(msg == 273);
+        }
+        let _busy = TemporaryCell::new(&self.dispatching, true);
+        if msg == 273 && matches!(wp & 65535, 1 | 2) {
+            window.end(wp & 65535 == 1);
+            return 1;
+        }
+        let Some(list) = (unsafe { ReportList::attach(window, 10) }) else {
+            if msg == 272 {
+                window.end(false)
+            }
+            return 0;
+        };
+        if msg == 272 {
+            static ANCHORS: [DialogAnchor; 9] = [
+                DialogAnchor {
+                    id: 10,
+                    flags: GROW_X | GROW_Y,
+                },
+                DialogAnchor {
+                    id: 12,
+                    flags: MOVE_X,
+                },
+                DialogAnchor {
+                    id: 13,
+                    flags: MOVE_X,
+                },
+                DialogAnchor {
+                    id: 14,
+                    flags: MOVE_X,
+                },
+                DialogAnchor {
+                    id: 15,
+                    flags: MOVE_X,
+                },
+                DialogAnchor {
+                    id: 16,
+                    flags: MOVE_X,
+                },
+                DialogAnchor {
+                    id: 17,
+                    flags: GROW_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 1,
+                    flags: MOVE_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 2,
+                    flags: MOVE_X | MOVE_Y,
+                },
+            ];
+            self.layout
+                .set(unsafe { dialog_layout(window.handle, &ANCHORS) });
+            list.configure();
+            Self::columns(list);
+            self.fill(window, list, 0);
+            list.focus();
+            return 0;
+        }
+        if unsafe { resize_dialog(window.handle, self.layout.get(), msg, wp, lp) } {
+            if msg == 5 {
+                Self::columns(list)
+            }
+            return 1;
+        }
+        if msg == 78 {
+            // SAFETY: the list validates the sender before decoding the payload.
+            match unsafe { list.event(wp, lp) } {
+                Some(ReportEvent::Changed) => self.buttons(window, list),
+                Some(ReportEvent::Click { row, column, twice }) => {
+                    let cmd = match (column, twice) {
+                        (4..=6, false) => 14 + column,
+                        (4..=6, true) => return 0,
+                        (_, true) => 13,
+                        _ => return 0,
+                    };
+                    unsafe { self.action(window, list, cmd, Some(row)) }
+                }
+                Some(ReportEvent::Key(key)) => {
+                    let cmd = match key {
+                        113 => 13,
+                        45 => 12,
+                        46 => 15,
+                        32 => 18,
+                        _ => return 0,
+                    };
+                    unsafe { self.action(window, list, cmd, list.selected()) }
+                }
+                None => {}
+            }
+        }
+        if msg == 273 {
+            let cmd = (wp & 65535) as i32;
+            if (12..=16).contains(&cmd) {
+                unsafe { self.action(window, list, cmd, list.selected()) }
+                return 1;
+            }
+        }
+        0
     }
-    return 1i64;
 }
 
-unsafe fn edit_sources(h: *mut c_void, o: *mut Json) -> *mut Json {
-    let mut d: Sources = Sources::default();
-    d.list = light_sources(o);
-    let base: *mut Json = copy(o);
-    unset(base, c"props".as_ptr().cast_mut());
-    d.catalog = light_sources(base);
-    drop(base);
-    let save: bool = native_dialog(
-        app().instance.get(),
-        (229u16 as u64) as *mut u16,
-        h,
-        source_dialog,
-        &raw mut d as i64,
-    ) == 1i64
-        && (d.modified as i32) != 0;
-    drop(d.catalog);
-    if (save as i32) != 0 && !d.reset {
-        return d.list;
-    }
-    drop(d.list);
-    return (if (save as i32) != 0 {
-        node(ARRAY)
-    } else {
-        null_mut::<Json>()
+/// # Safety
+/// The parent window is a live inspector. No references to the drawing,
+/// catalog or the parent changes tree enter the nested dialog.
+unsafe fn edit_sources(owner: *mut c_void, rows: SourceRows) -> Option<json::Owned> {
+    let table = Rc::new(SourceTable {
+        rows: RefCell::new(rows),
+        layout: Cell::default(),
+        dispatching: Cell::new(false),
     });
+    let callback = table.clone();
+    // SAFETY: the callback owns its state and releases it upon unregistering.
+    let accepted = unsafe {
+        run_dialog(owner, 229, move |window, msg, wp, lp| {
+            callback.message(window, msg, wp, lp)
+        })
+    };
+    if accepted != 1 {
+        return None;
+    }
+    Rc::try_unwrap(table).ok()?.rows.into_inner().finish()
 }
 
 // The child table edits only the inspector's pending values. An empty list
@@ -1990,9 +1894,16 @@ unsafe extern "C" fn light_panel_change(h: *mut c_void, edits: *mut Json, contex
     }
     apply_source_data(preview, edits);
     if flag(edits, c"_editLights".as_ptr().cast_mut()) {
-        let new_list: *mut Json = edit_sources(h, preview);
-        if !new_list.is_null() {
-            put(edits, c"_fixtureSources".as_ptr().cast_mut(), new_list);
+        let rows = SourceRows::new(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(preview),
+        );
+        if let Some(new_list) = rows.and_then(|rows| edit_sources(h, rows)) {
+            put(
+                edits,
+                c"_fixtureSources".as_ptr().cast_mut(),
+                new_list.into_raw(),
+            );
             unset(edits, c"_fixtureLumens".as_ptr().cast_mut());
             unset(edits, c"_fixtureTemp".as_ptr().cast_mut());
             apply_source_data(preview, edits);
@@ -4177,4 +4088,76 @@ pub unsafe extern "C" fn lighting_command(cmd: i32) -> bool {
         changed(true);
     }
     return true;
+}
+
+#[cfg(test)]
+mod source_table_tests {
+    use super::*;
+
+    fn rows() -> SourceRows {
+        let mut list = json::Owned::empty_array();
+        list.edit().append_owned(new_source(1));
+        SourceRows {
+            catalog: list.view().duplicate().unwrap(),
+            list,
+            generation: 1,
+            modified: false,
+            reset: false,
+        }
+    }
+
+    #[test]
+    fn late_lamp_edits_cannot_replace_a_different_row() {
+        let mut data = rows();
+        let old = control_tag(data.generation, 0).unwrap();
+        let mut draft = data.edit_copy(old).unwrap();
+        draft.edit().set_number(c"lumens", 901.);
+        assert_eq!(data.apply(14, Some(old), None), Some(1));
+        assert_eq!(data.apply(13, Some(old), Some(draft)), None);
+        assert_eq!(data.apply(15, Some(old), None), None);
+        assert_eq!(data.list.view().at(0).num(c"lumens"), 800.);
+        assert_eq!(data.list.view().at(1).text(c"name"), c"Light 1 copy");
+        let current = control_tag(data.generation, 0).unwrap();
+        assert_eq!(data.apply(18, Some(current), None), Some(0));
+        assert!(!data.list.view().at(0).flag(c"on"));
+        assert!(data.list.view().at(1).flag(c"on"));
+    }
+
+    #[test]
+    fn source_changes_respect_both_limits_and_catalog_reset() {
+        assert!(rows().finish().is_none());
+        let mut data = rows();
+        assert_eq!(data.apply(15, control_tag(1, 0), None), None);
+        for expected in 1..64 {
+            assert_eq!(data.apply(12, None, None), Some(expected));
+        }
+        let latest = control_tag(data.generation, 63);
+        assert_eq!(data.apply(12, None, None), None);
+        assert_eq!(data.apply(14, latest, None), None);
+        assert_eq!(data.apply(15, latest, None), Some(62));
+        assert_eq!(data.apply(16, None, None), Some(0));
+        assert_eq!(data.len(), 1);
+        assert!(data.reset);
+        assert_eq!(data.finish().unwrap().view().count(), 0);
+    }
+
+    #[test]
+    fn custom_colors_and_numeric_temperatures_preserve_the_active_choice() {
+        let mut changes = json::Owned::empty_object();
+        let mut state = SourceEdit::new(PlanRef::empty(), 800., 2700., false);
+        state.initialize(changes.edit());
+        changes.edit().set_text(c"_temperature", c"custom");
+        state.update(changes.edit());
+        assert!(state.custom);
+        assert!(changes.view().text(c"color").to_bytes().starts_with(b"#"));
+        changes.edit().set_text(c"_temperature", c"5000");
+        state.update(changes.edit());
+        assert_eq!(changes.view().num(c"kelvin"), 5000.);
+        changes.edit().set_number(c"lumens", 777.);
+        state.update(changes.edit());
+        assert_eq!(changes.view().text(c"_bulb"), c"other");
+        state.finish(changes.edit());
+        assert!(changes.view().field(c"color").is_null());
+        assert!(changes.view().field(c"_temperature").is_null());
+    }
 }

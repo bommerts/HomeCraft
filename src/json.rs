@@ -543,6 +543,15 @@ impl<'a> PlanEdit<'a> {
         }
     }
 
+    /// Lend this same root to a helper, preventing access through the
+    /// original edit until the shorter borrow has ended.
+    pub(crate) fn reborrow(&mut self) -> PlanEdit<'_> {
+        PlanEdit {
+            root: self.root,
+            lifetime: PhantomData,
+        }
+    }
+
     pub(crate) fn as_mut_ptr(&mut self) -> *mut Json {
         self.root
     }
