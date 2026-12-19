@@ -194,7 +194,6 @@ pub(crate) fn sum_openings(prefs: PlanRef<'_>) -> bool {
 /// and native lookups return nodes and text owned by one of them.
 #[derive(Clone, Copy)]
 struct Source<'a> {
-    lib: Library,
     plan: PlanItem<'a>,
     catalog: PlanRef<'a>,
 }
@@ -207,7 +206,6 @@ impl<'a> Source<'a> {
     /// `p` is null or a live plan. It and the catalog stay unchanged for `'a`.
     unsafe fn new(p: *mut Json) -> Self {
         Self {
-            lib: scene_library(),
             plan: unsafe { PlanItem::from_raw(p) },
             catalog: unsafe { PlanRef::from_raw(scene_library().data) },
         }
@@ -463,10 +461,8 @@ fn room_row(
             r.set_text(c"ceilingFinish", finish);
         }
     }
-    // SAFETY: the lookup reads live nodes and gives us the new list.
-    let moldings =
-        unsafe { ScheduleTree::from_raw(room_moldings(src.lib, src.plan.raw(), tag.raw())) };
-    for m in moldings.item().children() {
+    let moldings = room_trim(src.catalog, src.plan.view(), tag.view());
+    for m in moldings.view().children() {
         let key = m.text(c"type");
         if key == c"base" || key == c"crown" {
             let profile = m.text(c"profile");
@@ -1645,13 +1641,6 @@ mod tests {
     /// A source without a catalog, for rows that need no native lookups.
     fn bare(p: &ScheduleTree) -> Source<'_> {
         Source {
-            lib: Library {
-                data: null_mut(),
-                models: null_mut(),
-                bytes: 0,
-                stock: null_mut(),
-                stock_bytes: 0,
-            },
             plan: p.item(),
             catalog: PlanItem::none().view(),
         }

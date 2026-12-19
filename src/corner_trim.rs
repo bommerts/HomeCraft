@@ -400,7 +400,10 @@ pub unsafe extern "C" fn normalize_trim(p: *mut Json, migration: bool) {
     let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
     if (migration as i32) != 0 && !get(scene_library().data, c"trim".as_ptr().cast_mut()).is_null()
     {
-        migrate_molding_lists(p);
+        migrate_trim(
+            PlanRef::from_raw(scene_library().data),
+            PlanEdit::from_raw(p),
+        );
     }
     if count(trim) == 0 {
         return;

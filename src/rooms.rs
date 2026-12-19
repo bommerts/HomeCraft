@@ -3565,12 +3565,14 @@ unsafe fn room_finish_edit(draft: &mut json::Owned, old: &CStr, target: &RoomTar
         reset_type_moldings(&mut draft.edit());
     }
     if draft.view().is(c"_roomMoldings", c"edit") {
-        // SAFETY: room_moldings creates a separate list for the caller.
-        let Some(mut items) = (unsafe {
-            json::Owned::take_root(room_moldings(scene_library(), plan(), draft.as_mut_ptr()))
-        }) else {
-            return false;
+        // SAFETY: finish all reads of the live model before dispatch.
+        let (library, drawing) = unsafe {
+            (
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(plan()),
+            )
         };
+        let mut items = room_trim(library, drawing, draft.view());
         if !unsafe { edit_molding_list(items.as_mut_ptr(), false) } || !unsafe { target.current() }
         {
             return false;
@@ -5110,14 +5112,14 @@ unsafe fn edit_room_types(
                         c"_moldingMode".as_ptr().cast_mut(),
                         c"freeze".as_ptr().cast_mut(),
                     ) {
-                        let room: *mut Json = node(OBJECT);
-                        setstr(room, c"type".as_ptr().cast_mut(), key);
-                        put(
-                            e,
-                            c"moldings".as_ptr().cast_mut(),
-                            room_moldings(scene_library(), p, room),
+                        let mut room = json::Owned::empty_object();
+                        room.edit().set_text(c"type", CStr::from_ptr(key));
+                        let list = room_trim(
+                            PlanRef::from_raw(scene_library().data),
+                            PlanRef::from_raw(p),
+                            room.view(),
                         );
-                        drop(room);
+                        PlanEdit::from_raw(e).replace(c"moldings", list);
                     }
                     change_label_parts(e, get(changes, c"labelParts".as_ptr().cast_mut()));
                     if count(e) == 0 {
@@ -5373,15 +5375,16 @@ unsafe fn type_fields(
         ) as i32)
             != 0
     {
-        let tag: *mut Json = node(OBJECT);
-        setstr(tag, c"type".as_ptr().cast_mut(), id(t));
-        let list: *mut Json = room_moldings(scene_library(), model, tag);
-        drop(tag);
-        ok = edit_molding_list(list, false);
+        let mut tag = json::Owned::empty_object();
+        tag.edit().set_text(c"type", PlanRef::from_raw(t).id());
+        let mut list = room_trim(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(model),
+            tag.view(),
+        );
+        ok = edit_molding_list(list.as_mut_ptr(), false);
         if ok {
-            put(values, c"moldings".as_ptr().cast_mut(), list);
-        } else {
-            drop(list);
+            PlanEdit::from_raw(values).replace(c"moldings", list);
         }
     }
     drop(mats);

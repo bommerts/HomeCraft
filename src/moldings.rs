@@ -1,4 +1,5 @@
 use crate::*;
+use std::ffi::CStr;
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct Piece {
@@ -40,31 +41,72 @@ impl Default for Section {
     }
 }
 
-const types: &[*mut i8; 3] = &[
-    c"base".as_ptr().cast_mut(),
-    c"chair".as_ptr().cast_mut(),
-    c"crown".as_ptr().cast_mut(),
-];
-const SLOTS: [*mut i8; 3] = [
-    c"base-molding".as_ptr().cast_mut(),
-    c"chair-rail".as_ptr().cast_mut(),
-    c"crown-molding".as_ptr().cast_mut(),
-];
-const NAMES: [*mut i8; 3] = [
-    c"Base Molding".as_ptr().cast_mut(),
-    c"Chair Rail".as_ptr().cast_mut(),
-    c"Crown Molding".as_ptr().cast_mut(),
-];
-fn kind_index(item: PlanRef<'_>) -> i32 {
-    return if (item.is(c"type", c"crown") as i32) != 0 {
-        2
-    } else {
-        (if (item.is(c"type", c"chair") as i32) != 0 {
-            1
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MoldingKind {
+    Base,
+    Chair,
+    Crown,
+}
+
+impl MoldingKind {
+    const ALL: [Self; 3] = [Self::Base, Self::Chair, Self::Crown];
+    fn named(name: &CStr) -> Self {
+        if name == c"crown" {
+            Self::Crown
+        } else if name == c"chair" {
+            Self::Chair
         } else {
-            0
-        })
-    };
+            Self::Base
+        }
+    }
+    fn key(self) -> &'static CStr {
+        match self {
+            Self::Base => c"base",
+            Self::Chair => c"chair",
+            Self::Crown => c"crown",
+        }
+    }
+    fn slot(self) -> &'static CStr {
+        match self {
+            Self::Base => c"base-molding",
+            Self::Chair => c"chair-rail",
+            Self::Crown => c"crown-molding",
+        }
+    }
+    fn label(self) -> &'static CStr {
+        match self {
+            Self::Base => c"Base Molding",
+            Self::Chair => c"Chair Rail",
+            Self::Crown => c"Crown Molding",
+        }
+    }
+    fn default_profile(self) -> &'static CStr {
+        match self {
+            Self::Base => c"base-colonial",
+            Self::Chair => c"chair-rail",
+            Self::Crown => c"crown-classic",
+        }
+    }
+    fn item(self, profile: PlanRef, height: f64, offset: f64) -> json::Owned {
+        let mut result = json::Owned::empty_object();
+        let mut item = result.edit();
+        item.set_text(c"profile", profile.id());
+        item.set_text(c"type", self.key());
+        item.set_number(
+            c"height",
+            if height > 0. {
+                height
+            } else {
+                profile.num(c"size")
+            },
+        );
+        item.set_number(c"vOffset", offset);
+        result
+    }
+}
+
+fn kind_index(item: PlanRef) -> i32 {
+    MoldingKind::named(item.text(c"type")) as i32
 }
 
 unsafe fn trim_data(lib: Library) -> *mut Json {
@@ -75,362 +117,314 @@ unsafe fn profile_by_id(lib: Library, key: *mut i8) -> *mut Json {
     return find_id(get(trim_data(lib), c"profiles".as_ptr().cast_mut()), key);
 }
 
-unsafe fn preferences(lib: Library, p: *mut Json) -> *mut Json {
-    let mut d: *mut Json = copy(get(trim_data(lib), c"defaults".as_ptr().cast_mut()));
-    if d.is_null() {
-        d = node(OBJECT);
+fn molding_defaults(library: PlanRef, drawing: PlanRef) -> json::Owned {
+    let mut defaults = library
+        .field(c"trim")
+        .field(c"defaults")
+        .duplicate()
+        .unwrap_or_else(json::Owned::empty_object);
+    defaults
+        .edit()
+        .merge_from(drawing.settings().field(c"moldings"));
+    defaults
+}
+
+#[derive(Clone, Copy)]
+struct MoldingSource<'a> {
+    library: PlanRef<'a>,
+    functions: PlanRef<'a>,
+    drawing: PlanRef<'a>,
+}
+
+impl<'a> MoldingSource<'a> {
+    fn new(library: PlanRef<'a>, drawing: PlanRef<'a>) -> Self {
+        Self {
+            library,
+            functions: library,
+            drawing,
+        }
     }
-    merge_fields(d, get(settings(p), c"moldings".as_ptr().cast_mut()));
-    return d;
-}
-
-unsafe fn profile_item(pr: *mut Json, kind: i32, height: f64, offset: f64) -> *mut Json {
-    let o: *mut Json = node(OBJECT);
-    setstr(o, c"profile".as_ptr().cast_mut(), id(pr));
-    setstr(o, c"type".as_ptr().cast_mut(), types[kind as usize]);
-    setnum(
-        o,
-        c"height".as_ptr().cast_mut(),
-        if height > 0.0f64 {
-            height
-        } else {
-            num(pr, c"size".as_ptr().cast_mut())
-        },
-    );
-    setnum(o, c"vOffset".as_ptr().cast_mut(), offset);
-    return o;
-}
-
-unsafe fn valid_moldings(lib: Library, p: *mut Json, items: *mut Json) -> *mut Json {
-    let out: *mut Json = node(ARRAY);
-    let mut fallback: [*mut i8; 3] = [
-        c"base-colonial".as_ptr().cast_mut(),
-        c"chair-rail".as_ptr().cast_mut(),
-        c"crown-classic".as_ptr().cast_mut(),
-    ];
-    let chair: f64 = number(
-        get(settings(p), c"moldings".as_ptr().cast_mut()),
-        c"chairRailHeight".as_ptr().cast_mut(),
-        34.0f64,
-    );
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(items) {
-            {
-                let item: *mut Json = at(items, i);
-                if (*item).kind != OBJECT {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let k: i32 = kind_index(PlanRef::from_raw(item));
-                let mut pr: *mut Json =
-                    profile_by_id(lib, text(item, c"profile".as_ptr().cast_mut()));
-                if pr.is_null() {
-                    pr = profile_by_id(lib, fallback[k as usize]);
-                }
-                if pr.is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let row: *mut Json = profile_item(
-                    pr,
-                    k,
-                    num(item, c"height".as_ptr().cast_mut()),
-                    number(
-                        item,
-                        c"vOffset".as_ptr().cast_mut(),
-                        if k == 1 { chair } else { 0.0f64 },
-                    ),
-                );
-                if num(item, c"width".as_ptr().cast_mut()) > 0.0f64 {
-                    setnum(
-                        row,
-                        c"width".as_ptr().cast_mut(),
-                        num(item, c"width".as_ptr().cast_mut()),
-                    );
-                }
-                if num(item, c"hOffset".as_ptr().cast_mut()) != 0.0f64 {
-                    setnum(
-                        row,
-                        c"hOffset".as_ptr().cast_mut(),
-                        num(item, c"hOffset".as_ptr().cast_mut()),
-                    );
-                }
-                push(out, row);
+    fn profile(self, id: &CStr) -> PlanRef<'a> {
+        self.library.field(c"trim").field(c"profiles").find_id(id)
+    }
+    fn chair_height(self) -> f64 {
+        self.drawing
+            .settings()
+            .field(c"moldings")
+            .number(c"chairRailHeight", 34.)
+    }
+    fn validated(self, items: PlanRef) -> json::Owned {
+        let mut result = json::Owned::empty_array();
+        for item in items.children().filter(|item| item.kind() == OBJECT) {
+            let kind = MoldingKind::named(item.text(c"type"));
+            let mut profile = self.profile(item.text(c"profile"));
+            if profile.is_null() {
+                profile = self.profile(kind.default_profile());
             }
-            i += 1;
+            if profile.is_null() {
+                continue;
+            }
+            let default = if kind == MoldingKind::Chair {
+                self.chair_height()
+            } else {
+                0.
+            };
+            let mut row = kind.item(
+                profile,
+                item.num(c"height"),
+                item.number(c"vOffset", default),
+            );
+            let width = item.num(c"width");
+            let offset = item.num(c"hOffset");
+            if width > 0. {
+                row.edit().set_number(c"width", width);
+            }
+            if offset != 0. {
+                row.edit().set_number(c"hOffset", offset);
+            }
+            result.edit().append_owned(row);
         }
+        result
     }
-    return out;
-}
 
-unsafe fn type_moldings(lib: Library, p: *mut Json, room: *mut Json) -> *mut Json {
-    let mut key: *mut i8 = text(room, c"type".as_ptr().cast_mut());
-    if (*key) == 0 {
-        key = c"unspecified".as_ptr().cast_mut();
-    }
-    let mut type_: *mut Json = find_id(get(lib.data, c"rooms".as_ptr().cast_mut()), key);
-    let edit: *mut Json = get(get(p, c"roomTypeEdits".as_ptr().cast_mut()), key);
-    if type_.is_null() && (*text(edit, c"from".as_ptr().cast_mut()) as i32) != 0 {
-        type_ = find_id(
-            get(lib.data, c"rooms".as_ptr().cast_mut()),
-            text(edit, c"from".as_ptr().cast_mut()),
-        );
-    }
-    let custom: *mut Json = get(edit, c"moldings".as_ptr().cast_mut());
-    if !custom.is_null() && (*custom).kind == ARRAY {
-        return valid_moldings(lib, p, custom);
-    }
-    let kind: *mut i8 = room_kind(lib, p, room);
-    let mut trim: *mut i8 = text(edit, c"trim".as_ptr().cast_mut());
-    if (*trim) == 0 {
-        trim = text(type_, c"trim".as_ptr().cast_mut());
-    }
-    if strcmp(kind, c"exterior".as_ptr().cast_mut()) == 0 {
-        trim = c"none".as_ptr().cast_mut();
-    } else if strcmp(kind, c"open-below".as_ptr().cast_mut()) == 0 {
-        trim = c"crown-only".as_ptr().cast_mut();
-    } else if type_.is_null() || !is(type_, c"kind".as_ptr().cast_mut(), kind) {
-        if !(strcmp(kind, c"interior".as_ptr().cast_mut()) == 0) {
-            trim = c"none".as_ptr().cast_mut();
-        } else if (*trim) == 0 || strcmp(trim, c"none".as_ptr().cast_mut()) == 0 {
-            trim = c"standard".as_ptr().cast_mut();
+    fn by_type(self, room: PlanRef) -> json::Owned {
+        let key = room.text(c"type");
+        let key = if key.is_empty() { c"unspecified" } else { key };
+        let edits = self.drawing.field(c"roomTypeEdits").field(key);
+        let custom = edits.field(c"moldings");
+        if custom.kind() == ARRAY {
+            return self.validated(custom);
         }
-    } else if (*trim) == 0 {
-        trim = if strcmp(kind, c"interior".as_ptr().cast_mut()) == 0 {
-            c"standard".as_ptr().cast_mut()
-        } else {
-            c"none".as_ptr().cast_mut()
-        };
+        let types = self.library.field(c"rooms");
+        let mut base = types.find_id(key);
+        if base.is_null() && !edits.text(c"from").is_empty() {
+            base = types.find_id(edits.text(c"from"));
+        }
+        let kind = RoomProfiles::new(self.library, self.functions, self.drawing).kind(room);
+        let mut trim = edits.text(c"trim");
+        if trim.is_empty() {
+            trim = base.text(c"trim");
+        }
+        if kind == c"exterior" {
+            trim = c"none";
+        } else if kind == c"open-below" {
+            trim = c"crown-only";
+        } else if base.is_null() || !base.is(c"kind", kind) {
+            if kind != c"interior" {
+                trim = c"none";
+            } else if trim.is_empty() || trim == c"none" {
+                trim = c"standard";
+            }
+        } else if trim.is_empty() {
+            trim = if kind == c"interior" {
+                c"standard"
+            } else {
+                c"none"
+            };
+        }
+        let formal = trim == c"formal";
+        let standard = trim == c"standard";
+        let dining = edits.option(c"chairRail", base.flag(c"chairRail"));
+        let defaults = molding_defaults(self.library, self.drawing);
+        let d = defaults.view();
+        let mut result = json::Owned::empty_array();
+        let base_on = formal || standard || trim == c"utility";
+        let chair_on = formal
+            && (d.is(c"chairRailIn", c"formal") || d.is(c"chairRailIn", c"dining") && dining);
+        let crown_on = (formal || trim == c"crown-only") && !d.is(c"crownIn", c"none")
+            || standard && d.is(c"crownIn", c"all");
+        for (which, active, key) in [
+            (MoldingKind::Base, base_on, c"baseProfile"),
+            (MoldingKind::Chair, chair_on, c"chairRailProfile"),
+            (MoldingKind::Crown, crown_on, c"crownProfile"),
+        ] {
+            if !active {
+                continue;
+            }
+            let profile = self.profile(d.text(key));
+            if profile.is_null() {
+                continue;
+            }
+            let (height, offset) = match which {
+                MoldingKind::Base => (d.num(c"baseHeight"), 0.),
+                MoldingKind::Chair => (profile.num(c"size"), d.num(c"chairRailHeight")),
+                MoldingKind::Crown => (d.num(c"crownHeight"), 0.),
+            };
+            let mut item = which.item(profile, height, offset);
+            if which == MoldingKind::Base && d.num(c"baseWidth") > 0. {
+                item.edit().set_number(c"width", d.num(c"baseWidth"));
+            }
+            result.edit().append_owned(item);
+        }
+        result
     }
-    let formal: bool = strcmp(trim, c"formal".as_ptr().cast_mut()) == 0;
-    let standard: bool = strcmp(trim, c"standard".as_ptr().cast_mut()) == 0;
-    let dining: bool = option(
-        edit,
-        c"chairRail".as_ptr().cast_mut(),
-        flag(type_, c"chairRail".as_ptr().cast_mut()),
-    );
-    let d: *mut Json = preferences(lib, p);
-    let out: *mut Json = node(ARRAY);
-    let mut active: [bool; 3] = [
-        (formal as i32) != 0
-            || (standard as i32) != 0
-            || strcmp(trim, c"utility".as_ptr().cast_mut()) == 0,
-        (formal as i32) != 0
-            && ((is(
-                d,
-                c"chairRailIn".as_ptr().cast_mut(),
-                c"formal".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-                || ((is(
-                    d,
-                    c"chairRailIn".as_ptr().cast_mut(),
-                    c"dining".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                    && (dining as i32) != 0)),
-        (((formal as i32) != 0 || strcmp(trim, c"crown-only".as_ptr().cast_mut()) == 0)
-            && !is(
-                d,
-                c"crownIn".as_ptr().cast_mut(),
-                c"none".as_ptr().cast_mut(),
-            ))
-            || ((standard as i32) != 0
-                && (is(
-                    d,
-                    c"crownIn".as_ptr().cast_mut(),
-                    c"all".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0),
-    ];
-    let mut keys: [*mut i8; 3] = [
-        c"baseProfile".as_ptr().cast_mut(),
-        c"chairRailProfile".as_ptr().cast_mut(),
-        c"crownProfile".as_ptr().cast_mut(),
-    ];
-    {
-        let mut k: i32 = 0;
-        'cycle1: while k < 3 {
-            {
-                if !active[k as usize] {
-                    {
-                        k += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let pr: *mut Json = profile_by_id(lib, text(d, keys[k as usize]));
-                if pr.is_null() {
-                    {
-                        k += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let h: f64 = if k == 1 {
-                    num(pr, c"size".as_ptr().cast_mut())
+
+    /// Legacy chair rail height was the mounting position. Its profile
+    /// supplied the section height, unlike base and crown moldings.
+    fn room(self, room: PlanRef) -> json::Owned {
+        let own = room.field(c"moldingList");
+        if own.kind() == ARRAY {
+            return self.validated(own);
+        }
+        let old = room.field(c"moldings");
+        if room.flag(c"foundationAuto") && room.is(c"name", c"Garage Slab") && old.is_null() {
+            return json::Owned::empty_array();
+        }
+        let defaults = self.by_type(room);
+        if old.kind() != OBJECT {
+            return defaults;
+        }
+        let mut result = json::Owned::empty_array();
+        for (kind, key) in MoldingKind::ALL
+            .into_iter()
+            .zip([c"base", c"chairRail", c"crown"])
+        {
+            let spec = old.field(key);
+            if spec.is_null() {
+                copy_courses(result.edit(), defaults.view(), kind);
+                continue;
+            }
+            let profile = self.profile(spec.text(c"profile"));
+            if profile.is_null() {
+                continue;
+            }
+            let h = spec.num(c"height");
+            let (height, offset) = if kind == MoldingKind::Chair {
+                (
+                    profile.num(c"size"),
+                    if h == 0. { self.chair_height() } else { h },
+                )
+            } else {
+                (h, 0.)
+            };
+            result
+                .edit()
+                .append_owned(kind.item(profile, height, offset));
+        }
+        result
+    }
+
+    fn chosen(self, tag: PlanRef, choices: PlanRef) -> json::Owned {
+        let defaults = self.by_type(tag);
+        let old = self.room(tag);
+        let mut result = json::Owned::empty_array();
+        for kind in MoldingKind::ALL {
+            let key = choices.text(kind.key());
+            if key == c"none" {
+                continue;
+            }
+            let profile = self.profile(key);
+            if !profile.is_null() && MoldingKind::named(profile.text(c"kind")) == kind {
+                let fallback = if kind == MoldingKind::Chair {
+                    self.chair_height()
                 } else {
-                    num(
-                        d,
-                        if k == 2 {
-                            c"crownHeight".as_ptr().cast_mut()
-                        } else {
-                            c"baseHeight".as_ptr().cast_mut()
-                        },
-                    )
+                    0.
                 };
-                let item: *mut Json = profile_item(
-                    pr,
-                    k,
-                    h,
-                    if k == 1 {
-                        num(d, c"chairRailHeight".as_ptr().cast_mut())
+                let offset = old
+                    .view()
+                    .children()
+                    .find(|row| MoldingKind::named(row.text(c"type")) == kind)
+                    .map_or(fallback, |previous| previous.number(c"vOffset", fallback));
+                result
+                    .edit()
+                    .append_owned(kind.item(profile, profile.num(c"size"), offset));
+            } else {
+                copy_courses(
+                    result.edit(),
+                    if key == c"default" {
+                        defaults.view()
                     } else {
-                        0.0f64
+                        old.view()
                     },
+                    kind,
                 );
-                if k == 0 && num(d, c"baseWidth".as_ptr().cast_mut()) > 0.0f64 {
-                    setnum(
-                        item,
-                        c"width".as_ptr().cast_mut(),
-                        num(d, c"baseWidth".as_ptr().cast_mut()),
-                    );
-                }
-                push(out, item);
             }
-            k += 1;
         }
+        result
     }
-    drop(d);
-    return out;
 }
 
+fn copy_courses(mut out: PlanEdit, rows: PlanRef, kind: MoldingKind) {
+    for item in rows
+        .children()
+        .filter(|row| MoldingKind::named(row.text(c"type")) == kind)
+    {
+        if let Some(copy) = item.duplicate() {
+            out.append_owned(copy);
+        }
+    }
+}
+
+pub(crate) fn room_trim(library: PlanRef, drawing: PlanRef, room: PlanRef) -> json::Owned {
+    MoldingSource::new(library, drawing).room(room)
+}
+
+/// # Safety
+/// The scene library and source trees are readable for this lookup.
+/// The caller receives a new independent list to release with drop.
 #[no_mangle]
 pub unsafe extern "C" fn room_moldings(lib: Library, p: *mut Json, room: *mut Json) -> *mut Json {
-    let own: *mut Json = get(room, c"moldingList".as_ptr().cast_mut());
-    if !own.is_null() && (*own).kind == ARRAY {
-        return valid_moldings(lib, p, own);
+    let (library, drawing, tag) = unsafe {
+        (
+            PlanRef::from_raw(lib.data),
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(room),
+        )
+    };
+    let functions = if library.is_null() {
+        unsafe { PlanRef::from_raw(scene_library().data) }
+    } else {
+        library
+    };
+    MoldingSource {
+        library,
+        functions,
+        drawing,
     }
-    if (flag(room, c"foundationAuto".as_ptr().cast_mut()) as i32) != 0
-        && (is(
-            room,
-            c"name".as_ptr().cast_mut(),
-            c"Garage Slab".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        && get(room, c"moldings".as_ptr().cast_mut()).is_null()
-    {
-        return node(ARRAY);
-    }
-    let defaults: *mut Json = type_moldings(lib, p, room);
-    let old: *mut Json = get(room, c"moldings".as_ptr().cast_mut());
-    if old.is_null() || (*old).kind != OBJECT {
-        return defaults;
-    }
-    let mut legacy: [*mut i8; 3] = [
-        c"base".as_ptr().cast_mut(),
-        c"chairRail".as_ptr().cast_mut(),
-        c"crown".as_ptr().cast_mut(),
-    ];
-    let out: *mut Json = node(ARRAY);
-    {
-        let mut k: i32 = 0;
-        'cycle1: while k < 3 {
-            {
-                let spec: *mut Json = get(old, legacy[k as usize]);
-                if spec.is_null() {
-                    {
-                        let mut i: i32 = 0;
-                        while i < count(defaults) {
-                            if kind_index(PlanRef::from_raw(at(defaults, i))) == k {
-                                push(out, copy(at(defaults, i)));
-                            }
-                            i += 1;
-                        }
-                    }
-                    {
-                        k += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let pr: *mut Json = profile_by_id(lib, text(spec, c"profile".as_ptr().cast_mut()));
-                if pr.is_null() {
-                    {
-                        k += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut h: f64 = num(spec, c"height".as_ptr().cast_mut());
-                if k == 1 && h == 0.0f64 {
-                    h = number(
-                        get(settings(p), c"moldings".as_ptr().cast_mut()),
-                        c"chairRailHeight".as_ptr().cast_mut(),
-                        34.0f64,
-                    );
-                }
-                push(
-                    out,
-                    profile_item(
-                        pr,
-                        k,
-                        if k == 1 {
-                            num(pr, c"size".as_ptr().cast_mut())
-                        } else {
-                            h
-                        },
-                        if k == 1 { h } else { 0.0f64 },
-                    ),
-                );
-            }
-            k += 1;
-        }
-    }
-    drop(defaults);
-    return out;
+    .room(tag)
+    .into_raw()
 }
 
+pub(crate) fn migrate_trim(library: PlanRef, mut drawing: PlanEdit) {
+    for i in 0..drawing.view().field(c"roomTags").count() {
+        let tag = drawing.view().field(c"roomTags").at(i);
+        let next = (tag.has(c"moldings") && !tag.has(c"moldingList"))
+            .then(|| room_trim(library, drawing.view(), tag));
+        let mut tags = drawing.field(c"roomTags");
+        let mut tag = tags.at(i);
+        if let Some(list) = next {
+            tag.replace(c"moldingList", list);
+        }
+        tag.unset(c"moldings");
+    }
+    for i in 0..drawing.view().field(c"moldingPolylines").count() {
+        let items = drawing
+            .view()
+            .field(c"moldingPolylines")
+            .at(i)
+            .field(c"items");
+        if items.is_null() {
+            continue;
+        }
+        let list = MoldingSource::new(library, drawing.view()).validated(items);
+        drawing
+            .field(c"moldingPolylines")
+            .at(i)
+            .replace(c"items", list);
+    }
+}
+
+/// # Safety
+/// The model is exclusively editable and the scene library is readable.
 #[no_mangle]
 pub unsafe extern "C" fn migrate_molding_lists(p: *mut Json) {
-    let rooms: *mut Json = get(p, c"roomTags".as_ptr().cast_mut());
-    let lines: *mut Json = get(p, c"moldingPolylines".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(rooms) {
-            {
-                let tag: *mut Json = at(rooms, i);
-                if !get(tag, c"moldings".as_ptr().cast_mut()).is_null()
-                    && get(tag, c"moldingList".as_ptr().cast_mut()).is_null()
-                {
-                    put(
-                        tag,
-                        c"moldingList".as_ptr().cast_mut(),
-                        room_moldings(scene_library(), p, tag),
-                    );
-                }
-                unset(tag, c"moldings".as_ptr().cast_mut());
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(lines) {
-            {
-                let o: *mut Json = at(lines, i);
-                if !get(o, c"items".as_ptr().cast_mut()).is_null() {
-                    put(
-                        o,
-                        c"items".as_ptr().cast_mut(),
-                        valid_moldings(scene_library(), p, get(o, c"items".as_ptr().cast_mut())),
-                    );
-                }
-            }
-            i += 1;
-        }
-    }
+    let (library, drawing) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanEdit::from_raw(p),
+        )
+    };
+    migrate_trim(library, drawing)
 }
 
 fn trim_wall(w: PlanRef<'_>) -> bool {
@@ -1391,7 +1385,10 @@ unsafe fn run_with_edges(
             if !pl.is_null() {
                 (&raw mut key as *mut i8)
             } else {
-                SLOTS[kind_index(PlanRef::from_raw(item)) as usize]
+                MoldingKind::named(PlanRef::from_raw(item).text(c"type"))
+                    .slot()
+                    .as_ptr()
+                    .cast_mut()
             },
             trim_material((*s).plan, pl),
             16184297u32,
@@ -1506,15 +1503,18 @@ pub unsafe extern "C" fn molding_model(s: *mut Scene) {
                         j += 1;
                     }
                 }
-                let list: *mut Json = room_moldings((*s).lib, (*s).plan, tag);
-                {
-                    let mut j: i32 = 0;
-                    while j < count(list) {
-                        run_with_edges(s, at(list, j), j, null_mut::<Json>(), interior);
-                        j += 1;
-                    }
+                let drawing = PlanRef::from_raw((*s).plan);
+                let room = drawing.field(c"roomTags").resolve_child(tag);
+                let list = room_trim(PlanRef::from_raw((*s).lib.data), drawing, room);
+                for (index, item) in list.view().children().enumerate() {
+                    run_with_edges(
+                        s,
+                        item.as_ptr().cast_mut(),
+                        index as i32,
+                        null_mut(),
+                        interior,
+                    );
                 }
-                drop(list);
             }
             i += 1;
         }
@@ -1590,7 +1590,7 @@ unsafe fn tally(
                     &raw mut key as *mut i8,
                     size_of::<[i8; 160]>(),
                     c"%s|%s|%.3f".as_ptr().cast_mut(),
-                    types[k as usize],
+                    MoldingKind::ALL[k as usize].key().as_ptr().cast_mut(),
                     id(pr),
                     h,
                 );
@@ -1601,7 +1601,7 @@ unsafe fn tally(
                         &raw mut label as *mut i8,
                         size_of::<[i8; 256]>(),
                         c"%s   %s   %.3g in".as_ptr().cast_mut(),
-                        NAMES[k as usize],
+                        MoldingKind::ALL[k as usize].label().as_ptr().cast_mut(),
                         text(pr, c"label".as_ptr().cast_mut()),
                         h,
                     );
@@ -1626,7 +1626,11 @@ unsafe fn tally(
                         );
                     }
                     setstr(row, c"code".as_ptr().cast_mut(), &raw mut code as *mut i8);
-                    setstr(row, c"type".as_ptr().cast_mut(), types[k as usize]);
+                    setstr(
+                        row,
+                        c"type".as_ptr().cast_mut(),
+                        MoldingKind::ALL[k as usize].key().as_ptr().cast_mut(),
+                    );
                     setnum(row, c"height".as_ptr().cast_mut(), h);
                     setnum(
                         row,
@@ -1687,7 +1691,12 @@ pub unsafe extern "C" fn molding_table(p: *mut Json) -> *mut Json {
                 let line: *mut Json = push(get(table, c"rows".as_ptr().cast_mut()), node(ARRAY));
                 push(
                     line,
-                    string_value(NAMES[kind_index(PlanRef::from_raw(o)) as usize]),
+                    string_value(
+                        MoldingKind::named(PlanRef::from_raw(o).text(c"type"))
+                            .label()
+                            .as_ptr()
+                            .cast_mut(),
+                    ),
                 );
                 let mut tmp: [i8; 256] = [0; 256];
                 let mut size: [i8; 64] = [0; 64];
@@ -1808,9 +1817,8 @@ pub unsafe extern "C" fn molding_totals(
                         {
                             continue;
                         }
-                        let list = room_moldings(s.lib, p, tag.as_ptr().cast_mut());
-                        tally(&raw mut s, rows, list, null_mut::<Json>(), interior);
-                        drop(list);
+                        let mut list = room_trim(PlanRef::from_raw(s.lib.data), plan, tag);
+                        tally(&raw mut s, rows, list.as_mut_ptr(), null_mut(), interior);
                     }
                 }
                 {
@@ -1926,8 +1934,13 @@ pub unsafe extern "C" fn molding_room_path(
         return null_mut::<Json>();
     }
     let room: *mut Room = (*faces).room.offset(index as isize);
-    let list: *mut Json = room_moldings(scene_library(), p, (*room).tag);
-    let item: *mut Json = at(list, choice);
+    let drawing = PlanRef::from_raw(p);
+    let mut list = room_trim(
+        PlanRef::from_raw(scene_library().data),
+        drawing,
+        drawing.field(c"roomTags").resolve_child((*room).tag),
+    );
+    let item = list.edit().at(choice).as_mut_ptr();
     let mut s: Scene = Scene {
         lib: scene_library(),
         plan: p,
@@ -1946,7 +1959,6 @@ pub unsafe extern "C" fn molding_room_path(
     );
     if r.count == 0 || (choice >= 0 && (item.is_null() || x.n == 0)) {
         release_runs(&raw mut r);
-        drop(list);
         return null_mut::<Json>();
     }
     if !item.is_null() {
@@ -2001,28 +2013,61 @@ pub unsafe extern "C" fn molding_room_path(
     }
     if !item.is_null() && !result.is_null() {
         let tag: *mut Json = tag_of(p, l, room);
-        remove_at(list, choice);
-        put(tag, c"moldingList".as_ptr().cast_mut(), list);
-        unset(tag, c"moldings".as_ptr().cast_mut());
-    } else {
-        drop(list);
+        list.edit().take_slot(choice);
+        let mut tag = PlanEdit::from_raw(tag);
+        tag.replace(c"moldingList", list);
+        tag.unset(c"moldings");
     }
     release_runs(&raw mut r);
     return result;
 }
 
-fn profile_kind(pr: PlanRef<'_>) -> i32 {
-    return if (pr.is(c"kind", c"crown") as i32) != 0 {
-        2
-    } else {
-        (if (pr.is(c"kind", c"chair") as i32) != 0 {
-            1
-        } else {
-            0
-        })
-    };
+fn profile_kind(pr: PlanRef) -> i32 {
+    MoldingKind::named(pr.text(c"kind")) as i32
 }
 
+fn replace_profiles(
+    source: MoldingSource,
+    owner: PlanRef,
+    index: i32,
+    profile: PlanRef,
+    all: bool,
+) -> Option<(&'static CStr, json::Owned, i32)> {
+    if owner.is_null() || profile.is_null() {
+        return None;
+    }
+    let (field, mut list) = if owner.has(c"pts") {
+        (c"items", owner.field(c"items").duplicate()?)
+    } else {
+        (c"moldingList", source.room(owner))
+    };
+    let mut count = 0;
+    for i in 0..list.view().count() {
+        let mut rows = list.edit();
+        let mut item = rows.at(i);
+        if if all {
+            kind_index(item.view()) != profile_kind(profile)
+        } else {
+            i != index
+        } {
+            continue;
+        }
+        if item.view().is(c"profile", profile.id())
+            && (item.view().num(c"height") - profile.num(c"size")).abs() < 1e-9
+        {
+            continue;
+        }
+        item.set_text(c"profile", profile.id());
+        item.set_number(c"height", profile.num(c"size"));
+        item.unset(c"width");
+        count += 1;
+    }
+    (count > 0).then_some((field, list, count))
+}
+
+/// # Safety
+/// The owner is writable and the other inputs readable. Prepare all
+/// replacements before writing. The profile may belong to the owner.
 #[no_mangle]
 pub unsafe extern "C" fn replace_moldings(
     p: *mut Json,
@@ -2031,71 +2076,27 @@ pub unsafe extern "C" fn replace_moldings(
     pr: *mut Json,
     all: bool,
 ) -> i32 {
-    if o.is_null() || pr.is_null() {
-        return 0;
-    }
-    let path: bool = (get(o, c"pts".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json));
-    let list: *mut Json = if (path as i32) != 0 {
-        copy(get(o, c"items".as_ptr().cast_mut()))
-    } else {
-        room_moldings(scene_library(), p, o)
+    let (library, drawing, owner, profile) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(o),
+            PlanRef::from_raw(pr),
+        )
     };
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(list) {
-            {
-                let item: *mut Json = at(list, i);
-                if (if (all as i32) != 0 {
-                    ((kind_index(PlanRef::from_raw(item)) != profile_kind(PlanRef::from_raw(pr)))
-                        as i32)
-                } else {
-                    ((i != index) as i32)
-                }) != 0
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if ((is(item, c"profile".as_ptr().cast_mut(), id(pr)) as i32) != 0
-                    && fabs(
-                        num(item, c"height".as_ptr().cast_mut())
-                            - num(pr, c"size".as_ptr().cast_mut()),
-                    ) < 1e-09f64)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                setstr(item, c"profile".as_ptr().cast_mut(), id(pr));
-                setnum(
-                    item,
-                    c"height".as_ptr().cast_mut(),
-                    num(pr, c"size".as_ptr().cast_mut()),
-                );
-                unset(item, c"width".as_ptr().cast_mut());
-                n += 1;
-            }
-            i += 1;
-        }
-    }
-    if n != 0 {
-        put(
-            o,
-            if (path as i32) != 0 {
-                c"items".as_ptr().cast_mut()
-            } else {
-                c"moldingList".as_ptr().cast_mut()
-            },
-            list,
-        );
-        unset(o, c"moldings".as_ptr().cast_mut());
-    } else {
-        drop(list);
-    }
-    return n;
+    let Some((key, list, n)) = replace_profiles(
+        MoldingSource::new(library, drawing),
+        owner,
+        index,
+        profile,
+        all,
+    ) else {
+        return 0;
+    };
+    let mut edit = unsafe { PlanEdit::from_raw(o) };
+    edit.replace(key, list);
+    edit.unset(c"moldings");
+    n
 }
 
 unsafe fn profile_rows(none: bool) -> *mut Json {
@@ -2518,11 +2519,11 @@ unsafe fn profile_tiles(h: *mut c_void, d: *mut ProfilePicker) {
                 if pr == (*d).choice {
                     current = pos;
                 }
-                let m: *mut Json = profile_item(
-                    pr,
-                    profile_kind(PlanRef::from_raw(pr)),
-                    num(pr, c"size".as_ptr().cast_mut()),
-                    0.0f64,
+                let profile = PlanRef::from_raw(pr);
+                let mut m = MoldingKind::named(profile.text(c"kind")).item(
+                    profile,
+                    profile.num(c"size"),
+                    0.,
                 );
                 profile_shape(
                     back,
@@ -2534,10 +2535,9 @@ unsafe fn profile_tiles(h: *mut c_void, d: *mut ProfilePicker) {
                     },
                     null_mut::<Json>(),
                     -1i32,
-                    m,
+                    m.as_mut_ptr(),
                     false,
                 );
-                drop(m);
                 if !images.is_null() {
                     ImageList_Add(images, bitmap, null_mut::<c_void>());
                 }
@@ -2674,7 +2674,11 @@ unsafe fn choose_profile() -> *mut Json {
 #[no_mangle]
 pub unsafe extern "C" fn molding_default_page(page: *mut u16) {
     let p: *mut Json = plan();
-    let draft: *mut Json = preferences(scene_library(), p);
+    let draft = molding_defaults(
+        PlanRef::from_raw(scene_library().data),
+        PlanRef::from_raw(p),
+    )
+    .into_raw();
     let profiles: *mut Json = profile_rows(true);
     let materials: *mut Json = finish_choices(null_mut::<i8>(), null_mut::<i8>());
     let base: *mut Json = get(settings(p), c"cornerBoards".as_ptr().cast_mut());
@@ -3244,7 +3248,10 @@ unsafe fn item_rows(rows: *mut Json, list: *mut Json) {
                     &raw mut hint as *mut i8,
                     size_of::<[i8; 220]>(),
                     c"%s, height %s, offset %s".as_ptr().cast_mut(),
-                    NAMES[kind_index(PlanRef::from_raw(item)) as usize],
+                    MoldingKind::named(PlanRef::from_raw(item).text(c"type"))
+                        .label()
+                        .as_ptr()
+                        .cast_mut(),
                     &raw mut height as *mut i8,
                     &raw mut offset as *mut i8,
                 );
@@ -3471,7 +3478,10 @@ unsafe fn trim_reload(d: *mut TrimEditor, mut focus: i32) {
                         profile_by_id(scene_library(), text(item, c"profile".as_ptr().cast_mut()));
                     wide_source(
                         &mut type_,
-                        NAMES[kind_index(PlanRef::from_raw(item)) as usize],
+                        MoldingKind::named(PlanRef::from_raw(item).text(c"type"))
+                            .label()
+                            .as_ptr()
+                            .cast_mut(),
                     );
                     wide_source(
                         &mut name,
@@ -3568,7 +3578,10 @@ unsafe fn trim_action(d: *mut TrimEditor, cmd: i32) {
                 } else {
                     0.0f64
                 };
-                course = profile_item(pr, kind, num(pr, c"size".as_ptr().cast_mut()), offset);
+                let profile = PlanRef::from_raw(pr);
+                course = MoldingKind::named(profile.text(c"kind"))
+                    .item(profile, profile.num(c"size"), offset)
+                    .into_raw();
             }
         }
         if course.is_null() {
@@ -3816,71 +3829,6 @@ unsafe fn can_trim(index: i32) -> bool {
         && !item_locked((*app().faces.get().room.offset(index as isize)).tag));
 }
 
-unsafe fn changed_profiles(tag: *mut Json, choices: *mut Json) -> *mut Json {
-    let defaults: *mut Json = type_moldings(scene_library(), plan(), tag);
-    let old: *mut Json = room_moldings(scene_library(), plan(), tag);
-    let out: *mut Json = node(ARRAY);
-    {
-        let mut k: i32 = 0;
-        'cycle1: while k < 3 {
-            {
-                let key: *mut i8 = text(choices, types[k as usize]);
-                if strcmp(key, c"none".as_ptr().cast_mut()) == 0 {
-                    {
-                        k += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let pr: *mut Json = profile_by_id(scene_library(), key);
-                if !pr.is_null() && profile_kind(PlanRef::from_raw(pr)) == k {
-                    let mut y: f64 = if k == 1 {
-                        number(
-                            get(settings(plan()), c"moldings".as_ptr().cast_mut()),
-                            c"chairRailHeight".as_ptr().cast_mut(),
-                            34.0f64,
-                        )
-                    } else {
-                        0.0f64
-                    };
-                    {
-                        let mut i: i32 = 0;
-                        'cycle2: while i < count(old) {
-                            if kind_index(PlanRef::from_raw(at(old, i))) == k {
-                                y = number(at(old, i), c"vOffset".as_ptr().cast_mut(), y);
-                                break 'cycle2;
-                            }
-                            i += 1;
-                        }
-                    }
-                    push(
-                        out,
-                        profile_item(pr, k, num(pr, c"size".as_ptr().cast_mut()), y),
-                    );
-                } else {
-                    let items: *mut Json = if strcmp(key, c"default".as_ptr().cast_mut()) == 0 {
-                        defaults
-                    } else {
-                        old
-                    };
-                    {
-                        let mut i: i32 = 0;
-                        while i < count(items) {
-                            if kind_index(PlanRef::from_raw(at(items, i))) == k {
-                                push(out, copy(at(items, i)));
-                            }
-                            i += 1;
-                        }
-                    }
-                }
-            }
-            k += 1;
-        }
-    }
-    drop(defaults);
-    drop(old);
-    return out;
-}
-
 #[no_mangle]
 pub unsafe extern "C" fn can_trim_rooms() -> bool {
     return selection_count() != 0 && selected_room() >= 0;
@@ -3894,7 +3842,10 @@ pub unsafe extern "C" fn apply_room_moldings(choices: *mut Json) -> bool {
         let mut k: i32 = 0;
         'cycle1: while k < 3 {
             {
-                let key: *mut i8 = text(choices, types[k as usize]);
+                let key: *mut i8 = text(
+                    choices,
+                    MoldingKind::ALL[k as usize].key().as_ptr().cast_mut(),
+                );
                 if (*key) == 0 || strcmp(key, c"keep".as_ptr().cast_mut()) == 0 {
                     {
                         k += 1;
@@ -3944,7 +3895,12 @@ pub unsafe extern "C" fn apply_room_moldings(choices: *mut Json) -> bool {
                     }
                     unset(tag, c"moldingList".as_ptr().cast_mut());
                 } else {
-                    let list: *mut Json = changed_profiles(tag, choices);
+                    let list = MoldingSource::new(
+                        PlanRef::from_raw(scene_library().data),
+                        PlanRef::from_raw(plan()),
+                    )
+                    .chosen(PlanRef::from_raw(tag), PlanRef::from_raw(choices))
+                    .into_raw();
                     if (flag(choices, c"_individual".as_ptr().cast_mut()) as i32) != 0
                         && !edit_molding_list(list, false)
                     {
@@ -4084,10 +4040,14 @@ unsafe fn rooms_dialog(index: i32, covers: bool, reset: bool) {
                         j += 1;
                     }
                 }
-                setstr(form, types[k as usize], c"keep".as_ptr().cast_mut());
+                setstr(
+                    form,
+                    MoldingKind::ALL[k as usize].key().as_ptr().cast_mut(),
+                    c"keep".as_ptr().cast_mut(),
+                );
                 f[k as usize] = Setting {
                     page: wide_ptr!("Moldings"),
-                    path: types[k as usize],
+                    path: MoldingKind::ALL[k as usize].key().as_ptr().cast_mut(),
                     label: labels[k as usize],
                     type_: CHOICE,
                     initial: 0.0f64,
@@ -4880,7 +4840,10 @@ unsafe fn convert_room(idx: i32) {
                     &raw mut label as *mut i8,
                     size_of::<[i8; 256]>(),
                     c"%s - %s".as_ptr().cast_mut(),
-                    NAMES[kind_index(PlanRef::from_raw(item)) as usize],
+                    MoldingKind::named(PlanRef::from_raw(item).text(c"type"))
+                        .label()
+                        .as_ptr()
+                        .cast_mut(),
                     text(x.profile, c"label".as_ptr().cast_mut()),
                 );
                 let row: *mut Json = list_row(rows, &raw mut label as *mut i8, null_mut::<i8>());
@@ -4981,12 +4944,10 @@ unsafe fn line_profile() -> *mut Json {
         name = c"board-1x4".as_ptr().cast_mut();
     }
     let pr: *mut Json = profile_by_id(scene_library(), name);
-    return profile_item(
-        pr,
-        profile_kind(PlanRef::from_raw(pr)),
-        num(pr, c"size".as_ptr().cast_mut()),
-        0.0f64,
-    );
+    let profile = PlanRef::from_raw(pr);
+    MoldingKind::named(profile.text(c"kind"))
+        .item(profile, profile.num(c"size"), 0.)
+        .into_raw()
 }
 
 unsafe fn create_molding(q: *mut Json, closed: bool) {
@@ -5210,7 +5171,10 @@ pub unsafe extern "C" fn molding_click(mut pos: V) -> bool {
         list_row(
             rows,
             c"All profiles of the same type".as_ptr().cast_mut(),
-            NAMES[profile_kind(PlanRef::from_raw(pr)) as usize],
+            MoldingKind::named(PlanRef::from_raw(pr).text(c"kind"))
+                .label()
+                .as_ptr()
+                .cast_mut(),
         );
         item_rows(rows, list);
         k = ChoicePrompt::read(
