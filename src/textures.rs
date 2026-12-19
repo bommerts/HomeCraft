@@ -2132,6 +2132,10 @@ pub unsafe extern "C" fn texture_uv(map: *mut MaterialMap, p: V3, normal: V3) ->
 
 /// Projects a model point onto the map's tiled texture plane.
 pub(crate) fn map_uv(map: &MaterialMap, p: V3, normal: V3) -> V {
+    project_texture(map.offset, map.angle, map.tile, p, normal)
+}
+
+fn project_texture(offset: V, angle: f64, tile: V, p: V3, normal: V3) -> V {
     let mut pos: V = v(p.x, -p.z);
     if fabs(normal.y) < 0.9999f64 {
         let horizontal: V = unit(v(normal.z, -normal.x));
@@ -2143,8 +2147,8 @@ pub(crate) fn map_uv(map: &MaterialMap, p: V3, normal: V3) -> V {
         let up: V3 = normalized(normal3(normal, u));
         pos = v(dot3(u, p), dot3(up, p));
     }
-    pos = rotate(sub(pos, map.offset), -map.angle);
-    v(pos.x / map.tile.x, (-pos.y) / map.tile.y)
+    pos = rotate(sub(pos, offset), -angle);
+    v(pos.x / tile.x, (-pos.y) / tile.y)
 }
 
 /// The texel grid of a map, row major. A map either has no buffer or one of
@@ -2163,9 +2167,14 @@ impl<'a, T: Copy> Texels<'a, T> {
         if data.is_null() || w < 1 || h < 1 {
             return None;
         }
-        let len = (w as usize) * (h as usize);
+        let len = (w as usize).checked_mul(h as usize)?;
+        if len.checked_mul(size_of::<T>())? > isize::MAX as usize || !data.is_aligned() {
+            return None;
+        }
         Some(Self {
-            data: std::slice::from_raw_parts(data, len),
+            // SAFETY: caller guarantees the allocation, and the byte count
+            // and alignment are valid for this particular pixel type.
+            data: unsafe { std::slice::from_raw_parts(data, len) },
             w,
             h,
         })
@@ -2181,7 +2190,7 @@ impl<'a, T: Copy> Texels<'a, T> {
         let j: i32 = wrap_index(floor(y) as i32, h);
         let ii: i32 = (i + 1) % w;
         let jj: i32 = (j + 1) % h;
-        let at = |col: i32, row: i32| self.data[(row * w + col) as usize];
+        let at = |col: i32, row: i32| self.data[row as usize * w as usize + col as usize];
         (
             [at(i, j), at(ii, j), at(i, jj), at(ii, jj)],
             frac(x),
@@ -2221,32 +2230,117 @@ fn luma(c: u32) -> f64 {
         / 255.0f64
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn texture_color(map: *mut MaterialMap, uv: V) -> u32 {
-    // SAFETY: the caller passes a live map whose buffers match its size.
-    let map: &MaterialMap = &*map;
-    match Texels::from_raw(map.pixels, map.width, map.height) {
-        Some(texels) if uv.x.is_finite() && uv.y.is_finite() => texels.color(uv),
-        _ => map.color | 4278190080u32,
+/// The immutable part of a prepared finish. Workers can borrow the two
+/// pixel grids, but have no access to the editable definition or GL name.
+pub(crate) struct MaterialSample<'a> {
+    color: u32,
+    pub(crate) width: i32,
+    pub(crate) height: i32,
+    pub(crate) opacity: f64,
+    pub(crate) glow: f64,
+    pub(crate) light: u32,
+    pub(crate) rough: f64,
+    pub(crate) metal: f64,
+    pub(crate) transmission: f64,
+    pub(crate) flame: bool,
+    pub(crate) bump: f64,
+    tile: V,
+    offset: V,
+    pub(crate) angle: f64,
+    pixels: Option<Texels<'a, u32>>,
+    relief: Option<Texels<'a, u8>>,
+    has_relief: bool,
+}
+
+impl<'a> MaterialSample<'a> {
+    /// # Safety
+    /// Both non-null buffers of a positive-sized map must be initialized
+    /// for width * height elements and remain unchanged for the borrow.
+    pub(crate) unsafe fn borrow(map: &'a MaterialMap) -> Self {
+        // SAFETY: borrow the buffers only as long as the prepared map.
+        let pixels = unsafe { Texels::from_raw(map.pixels, map.width, map.height) };
+        let relief = unsafe { Texels::from_raw(map.relief, map.width, map.height) };
+        Self {
+            color: map.color,
+            width: map.width,
+            height: map.height,
+            opacity: map.opacity,
+            glow: map.glow,
+            light: map.light,
+            rough: map.rough,
+            metal: map.metal,
+            transmission: map.transmission,
+            flame: map.flame,
+            bump: map.bump,
+            tile: map.tile,
+            offset: map.offset,
+            angle: map.angle,
+            pixels,
+            relief,
+            has_relief: !map.relief.is_null(),
+        }
+    }
+
+    pub(crate) fn has_pixels(&self) -> bool {
+        self.pixels.is_some()
+    }
+
+    pub(crate) fn uv(&self, p: V3, normal: V3) -> V {
+        project_texture(self.offset, self.angle, self.tile, p, normal)
+    }
+
+    pub(crate) fn color(&self, uv: V) -> u32 {
+        sample_color(self.pixels.as_ref(), self.color, uv)
+    }
+
+    pub(crate) fn height(&self, uv: V) -> f64 {
+        if !self.has_relief {
+            return luma(self.color(uv));
+        }
+        sample_height(self.relief.as_ref(), uv)
     }
 }
 
+fn sample_color(pixels: Option<&Texels<'_, u32>>, base: u32, uv: V) -> u32 {
+    match pixels {
+        Some(grid) if uv.x.is_finite() && uv.y.is_finite() => grid.color(uv),
+        _ => base | 0xff000000,
+    }
+}
+
+fn sample_height(relief: Option<&Texels<'_, u8>>, uv: V) -> f64 {
+    match relief {
+        Some(grid) if uv.x.is_finite() && uv.y.is_finite() => grid.height(uv),
+        _ => 0.5,
+    }
+}
+
+/// # Safety
+/// The caller supplies a live map with null or width * height color pixels.
+#[no_mangle]
+pub unsafe extern "C" fn texture_color(map: *mut MaterialMap, uv: V) -> u32 {
+    // SAFETY: this entry point only requires the color buffer.
+    let Some(map) = (unsafe { map.as_ref() }) else {
+        return 0xff000000;
+    };
+    let pixels = unsafe { Texels::from_raw(map.pixels, map.width, map.height) };
+    sample_color(pixels.as_ref(), map.color, uv)
+}
+
+/// # Safety
+/// Supply a live map with width * height relief values or, when relief
+/// is absent, a color buffer as required by texture_color.
 #[no_mangle]
 pub unsafe extern "C" fn texture_height(m: *mut MaterialMap, uv: V) -> f64 {
-    // SAFETY: the caller passes a live map whose buffers match its size.
-    let map: &MaterialMap = &*m;
+    let Some(map) = (unsafe { m.as_ref() }) else {
+        return 0.5;
+    };
+    // SAFETY: only the requested channel is accessed during the sample.
     if map.relief.is_null() {
-        return luma(texture_color(m, uv));
+        return luma(unsafe { texture_color(m, uv) });
     }
-    if !uv.x.is_finite() || !uv.y.is_finite() {
-        return 0.5f64;
-    }
-    match Texels::from_raw(map.relief, map.width, map.height) {
-        Some(texels) => texels.height(uv),
-        // The original read through the buffer regardless of its size; an
-        // empty grid has no texel, so give the neutral height instead.
-        None => 0.5f64,
-    }
+    let relief = unsafe { Texels::from_raw(map.relief, map.width, map.height) };
+    sample_height(relief.as_ref(), uv)
 }
 
 enum Finish<'a> {
@@ -2425,26 +2519,25 @@ pub unsafe extern "C" fn prepare_map(
     return true;
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct Studio {
-    pub map: *mut MaterialMap,
-    pub right: V3,
-    pub up: V3,
-    pub eye: V3,
-    pub w: i32,
-    pub h: i32,
-    pub center: V,
-    pub scale: f64,
-    pub sa: f64,
-    pub ca: f64,
-    pub contrast: f64,
-    pub pixels: *mut u32,
-    pub depth: *mut f32,
-    pub vector: bool,
-    pub mono: bool,
+struct Studio<'a> {
+    map: MaterialSample<'a>,
+    right: V3,
+    up: V3,
+    eye: V3,
+    w: i32,
+    h: i32,
+    center: V,
+    scale: f64,
+    sa: f64,
+    ca: f64,
+    contrast: f64,
+    pixels: Vec<u32>,
+    depth: Vec<f32>,
+    vector: bool,
+    mono: bool,
+    background: u32,
 }
-#[repr(C)]
+
 #[derive(Copy, Clone, Default)]
 struct SwatchVertex {
     pub point: V,
@@ -2452,12 +2545,12 @@ struct SwatchVertex {
     pub n: V3,
     pub depth: f64,
 }
-unsafe fn sample_uv(s: *mut Studio, mut pos: V) -> V {
-    let m: *mut MaterialMap = (*s).map;
-    pos = sub(pos, (*m).offset);
+fn sample_uv(s: &Studio<'_>, mut pos: V) -> V {
+    let m = &s.map;
+    pos = sub(pos, m.offset);
     return v(
-        (pos.x * (*s).ca + pos.y * (*s).sa) / (*m).tile.x,
-        (pos.x * (*s).sa - pos.y * (*s).ca) / (*m).tile.y,
+        (pos.x * s.ca + pos.y * s.sa) / m.tile.x,
+        (pos.x * s.sa - pos.y * s.ca) / m.tile.y,
     );
 }
 
@@ -2468,23 +2561,23 @@ fn luminance(c: u32) -> f64 {
         / 255.0f64;
 }
 
-unsafe fn sample_light(s: *mut Studio, uv: V, mut n: V3, bg: u32, flat: bool) -> u32 {
-    let m: *mut MaterialMap = (*s).map;
-    let tex: u32 = texture_color(m, uv);
+fn sample_light(s: &Studio<'_>, uv: V, mut n: V3, bg: u32, flat: bool) -> u32 {
+    let m = &s.map;
+    let tex: u32 = m.color(uv);
     let mut base: u32 = tex & 16777215u32;
-    let mut alpha: f64 = if (flat as i32) != 0 || ((*s).vector as i32) != 0 {
+    let mut alpha: f64 = if (flat as i32) != 0 || (s.vector as i32) != 0 {
         1.0f64
     } else {
-        (*m).opacity
+        m.opacity
     };
-    if !(*s).vector {
+    if !s.vector {
         alpha *= ((tex >> 24) as f64) / 255.0f64;
     }
     if !flat {
-        if !(*s).vector && !(*m).pixels.is_null() && (*m).bump > 0.0f64 {
-            let h: f64 = texture_height(m, uv);
-            let dx: f64 = texture_height(m, add(uv, v(1.0f64 / ((*m).width as f64), 0.0f64))) - h;
-            let dy: f64 = texture_height(m, add(uv, v(0.0f64, 1.0f64 / ((*m).height as f64)))) - h;
+        if !s.vector && m.has_pixels() && m.bump > 0.0f64 {
+            let h: f64 = m.height(uv);
+            let dx: f64 = m.height(add(uv, v(1.0f64 / (m.width as f64), 0.0f64))) - h;
+            let dy: f64 = m.height(add(uv, v(0.0f64, 1.0f64 / (m.height as f64)))) - h;
             n = normalized(plus(
                 n,
                 times(
@@ -2493,7 +2586,7 @@ unsafe fn sample_light(s: *mut Studio, uv: V, mut n: V3, bg: u32, flat: bool) ->
                         y: dy,
                         z: 0.0f64,
                     },
-                    (*m).bump * 2.0f64,
+                    m.bump * 2.0f64,
                 ),
             ));
         }
@@ -2508,12 +2601,12 @@ unsafe fn sample_light(s: *mut Studio, uv: V, mut n: V3, bg: u32, flat: bool) ->
                 },
             ),
         );
-        if (*s).vector {
-            base = scale_color(base, 1.0f64 - 0.7f64 * (*s).contrast * (1.0f64 - d));
+        if s.vector {
+            base = scale_color(base, 1.0f64 - 0.7f64 * s.contrast * (1.0f64 - d));
         } else {
             let lens: f64 = 1.0f64 - clamp(n.z, 0.0f64, 1.0f64);
             let f: f64 = pow(lens, 5.0f64);
-            let gloss: f64 = 1.0f64 - (*m).rough;
+            let gloss: f64 = 1.0f64 - m.rough;
             let highlight: f64 = pow(
                 fmax(
                     0.0f64,
@@ -2528,8 +2621,7 @@ unsafe fn sample_light(s: *mut Studio, uv: V, mut n: V3, bg: u32, flat: bool) ->
                 ),
                 5.0f64 + 310.0f64 * gloss * gloss,
             );
-            let light: f64 =
-                (0.44f64 + 0.54f64 * d + 0.08f64 * n.y) * (1.0f64 - (*m).metal * 0.56f64);
+            let light: f64 = (0.44f64 + 0.54f64 * d + 0.08f64 * n.y) * (1.0f64 - m.metal * 0.56f64);
             let r: V3 = plus(
                 times(n, 2.0f64 * n.z),
                 V3 {
@@ -2552,272 +2644,205 @@ unsafe fn sample_light(s: *mut Studio, uv: V, mut n: V3, bg: u32, flat: bool) ->
                 1.4f64,
             );
             let spec: f64 =
-                (0.06f64 + 0.63f64 * gloss + 0.31f64 * (*m).metal) * highlight + 0.34f64 * f;
-            let sheen: f64 = gloss * (0.05f64 + 0.32f64 * (*m).metal);
-            base = scale_color(base, light + (*m).metal * env * 0.68f64);
+                (0.06f64 + 0.63f64 * gloss + 0.31f64 * m.metal) * highlight + 0.34f64 * f;
+            let sheen: f64 = gloss * (0.05f64 + 0.32f64 * m.metal);
+            base = scale_color(base, light + m.metal * env * 0.68f64);
             base = mix_rgba(base, scale_color(15200511u32, env), sheen);
             base = mix_rgba(base, 16777215u32, spec);
-            if (*m).glow > 0.0f64 {
-                base = mix_rgba(base, (*m).light, 1.0f64 - exp(-(*m).glow));
+            if m.glow > 0.0f64 {
+                base = mix_rgba(base, m.light, 1.0f64 - exp(-m.glow));
             }
-            alpha *= 1.0f64 - clamp((*m).transmission, 0.0f64, 1.0f64) * 0.64f64;
+            alpha *= 1.0f64 - clamp(m.transmission, 0.0f64, 1.0f64) * 0.64f64;
             alpha += f * (1.0f64 - alpha);
         }
     }
-    if (*s).mono {
+    if s.mono {
         base = scale_color(16777215u32, luminance(base));
     }
     return mix_rgba(bg, base, alpha) & 16777215u32;
 }
 
-unsafe fn studio_vertex(s: *mut Studio, pos: V3, normal: V3, uv: V) -> SwatchVertex {
-    let xy0: V = v(dot3(pos, (*s).right), -dot3(pos, (*s).up));
+fn studio_vertex(s: &Studio<'_>, pos: V3, normal: V3, uv: V) -> SwatchVertex {
+    let xy0: V = v(dot3(pos, s.right), -dot3(pos, s.up));
     let sn: V3 = V3 {
-        x: dot3(normal, (*s).right),
-        y: dot3(normal, (*s).up),
-        z: dot3(normal, (*s).eye),
+        x: dot3(normal, s.right),
+        y: dot3(normal, s.up),
+        z: dot3(normal, s.eye),
     };
     return SwatchVertex {
-        point: add((*s).center, mul(xy0, (*s).scale)),
+        point: add(s.center, mul(xy0, s.scale)),
         uv: sample_uv(s, uv),
         n: sn,
-        depth: dot3(pos, (*s).eye),
+        depth: dot3(pos, s.eye),
     };
 }
 
-unsafe fn studio_bg(s: *mut Studio, x: i32, y: i32) -> u32 {
-    let bg: u32 = (if (ui_colors().dark as i32) != 0 {
-        (if ((*s).vector as i32) != 0 {
-            4868684
-        } else {
-            3552825
-        })
-    } else {
-        (if ((*s).vector as i32) != 0 {
-            16777215
-        } else {
-            15395045
-        })
-    }) as u32;
+fn studio_bg(s: &Studio<'_>, x: i32, y: i32) -> u32 {
+    let bg = s.background;
     return scale_color(
         bg,
-        (1.03f64 - (0.08f64 * (y as f64)) / ((*s).h as f64))
-            + (0.02f64 * (x as f64)) / ((*s).w as f64),
+        (1.03f64 - (0.08f64 * (y as f64)) / (s.h as f64)) + (0.02f64 * (x as f64)) / (s.w as f64),
     );
 }
 
-unsafe fn swatch_triangle(s: *mut Studio, a: SwatchVertex, b: SwatchVertex, c: SwatchVertex) {
-    let ab: V = sub(b.point, a.point);
-    let ac: V = sub(c.point, a.point);
-    let den: f64 = cross(ab, ac);
-    if fabs(den) < 1e-10f64 {
+fn swatch_triangle(s: &mut Studio<'_>, a: SwatchVertex, b: SwatchVertex, c: SwatchVertex) {
+    let ab = sub(b.point, a.point);
+    let ac = sub(c.point, a.point);
+    let den = cross(ab, ac);
+    if !den.is_finite() || den.abs() < 1e-10 {
         return;
     }
-    let x0: i32 = fmax(0.0f64, floor(fmin(a.point.x, fmin(b.point.x, c.point.x)))) as i32;
-    let x1: i32 = fmin(
-        ((*s).w - 1) as f64,
-        ceil(fmax(a.point.x, fmax(b.point.x, c.point.x))),
-    ) as i32;
-    let y0: i32 = fmax(0.0f64, floor(fmin(a.point.y, fmin(b.point.y, c.point.y)))) as i32;
-    let y1: i32 = fmin(
-        ((*s).h - 1) as f64,
-        ceil(fmax(a.point.y, fmax(b.point.y, c.point.y))),
-    ) as i32;
-    {
-        let mut j: i32 = y0;
-        while j <= y1 {
-            {
-                let mut i: i32 = x0;
-                'cycle2: while i <= x1 {
-                    {
-                        let q: V = sub(v((i as f64) + 0.5f64, (j as f64) + 0.5f64), a.point);
-                        let t: f64 = cross(q, ac) / den;
-                        let u: f64 = cross(ab, q) / den;
-                        let w: f64 = 1.0f64 - t - u;
-                        if t < (-1e-08f64) || u < (-1e-08f64) || w < (-1e-08f64) {
-                            {
-                                i += 1;
-                                continue 'cycle2;
-                            }
-                        }
-                        let k: i32 = j * (*s).w + i;
-                        let z: f64 = a.depth * w + b.depth * t + c.depth * u;
-                        if (z <= (*(*s).depth.offset(k as isize) as f64)) {
-                            {
-                                i += 1;
-                                continue 'cycle2;
-                            }
-                        }
-                        (*(*s).depth.offset(k as isize)) = z as f32;
-                        let uv: V = add(mul(a.uv, w), add(mul(b.uv, t), mul(c.uv, u)));
-                        let mut n: V3 =
-                            normalized(plus(times(a.n, w), plus(times(b.n, t), times(c.n, u))));
-                        if n.z < 0.0f64 {
-                            n = times(n, -1i32 as f64);
-                        }
-                        (*(*s).pixels.offset(k as isize)) =
-                            sample_light(s, uv, n, studio_bg(s, i, j), false);
-                    }
-                    i += 1;
-                }
+    let bounds = |a: f64, b: f64, c: f64, limit: i32| {
+        let first = a.min(b.min(c)).floor().max(0.) as i32;
+        let last = a.max(b.max(c)).ceil().min(f64::from(limit - 1)) as i32;
+        first..=last
+    };
+    let columns = bounds(a.point.x, b.point.x, c.point.x, s.w);
+    for j in bounds(a.point.y, b.point.y, c.point.y, s.h) {
+        for i in columns.clone() {
+            let q = sub(v(f64::from(i) + 0.5, f64::from(j) + 0.5), a.point);
+            let t = cross(q, ac) / den;
+            let u = cross(ab, q) / den;
+            let w = 1. - t - u;
+            if t < -1e-8 || u < -1e-8 || w < -1e-8 {
+                continue;
             }
-            j += 1;
+            let index = (j * s.w + i) as usize;
+            let z = a.depth * w + b.depth * t + c.depth * u;
+            if z <= f64::from(s.depth[index]) {
+                continue;
+            }
+            s.depth[index] = z as f32;
+            let uv = add(mul(a.uv, w), add(mul(b.uv, t), mul(c.uv, u)));
+            let mut n = normalized(plus(times(a.n, w), plus(times(b.n, t), times(c.n, u))));
+            if n.z < 0. {
+                n = times(n, -1.);
+            }
+            s.pixels[index] = sample_light(s, uv, n, studio_bg(s, i, j), false);
         }
     }
 }
 
-unsafe fn sample_face(s: *mut Studio, normal: V3, length0: f64, d: f64) {
-    let center: V3 = times(normal, d);
-    let u: V3 = if fabs(normal.y) > 0.9f64 {
+fn sample_face(s: &mut Studio<'_>, normal: V3, length: f64, d: f64) {
+    let center = times(normal, d);
+    let u = if normal.y.abs() > 0.9 {
         V3 {
-            x: 1.0f64,
-            y: 0.0f64,
-            z: 0.0f64,
+            x: 1.,
+            y: 0.,
+            z: 0.,
         }
     } else {
         V3 {
             x: normal.z,
-            y: 0.0f64,
+            y: 0.,
             z: -normal.x,
         }
     };
-    let up: V3 = normal3(normal, u);
-    let mut verts: [SwatchVertex; 4] = [SwatchVertex::default(); 4];
-    {
-        let mut i: i32 = 0;
-        while i < 4 {
-            {
-                let x: f64 = (if (i & 1) != 0 { 0.5f64 } else { (-0.5f64) }) * length0;
-                let y: f64 = (if (i & 2) != 0 { 0.5f64 } else { (-0.5f64) }) * length0;
-                verts[i as usize] = studio_vertex(
-                    s,
-                    plus(center, plus(times(u, x), times(up, y))),
-                    normal,
-                    v(x, y),
-                );
-            }
-            i += 1;
-        }
-    }
+    let up = normal3(normal, u);
+    let verts: [SwatchVertex; 4] = std::array::from_fn(|i| {
+        let x = if i & 1 != 0 { 0.5 } else { -0.5 } * length;
+        let y = if i & 2 != 0 { 0.5 } else { -0.5 } * length;
+        studio_vertex(
+            s,
+            plus(center, plus(times(u, x), times(up, y))),
+            normal,
+            v(x, y),
+        )
+    });
     swatch_triangle(s, verts[0], verts[1], verts[2]);
     swatch_triangle(s, verts[2], verts[1], verts[3]);
 }
 
-// A curved profile revolved about the vertical axis forms the pot, lid and sphere.
-// The spout and handle follow curved centre lines with a changing tube radius.
+// Each profile has 80 sides and a shared seam. The pot, lid and sphere
+// revolve around the vertical axis. The spout and handle follow a tube.
+type ProfileRow = [SwatchVertex; 81];
 
-unsafe fn studio_row(
-    s: *mut Studio,
-    prev: *mut SwatchVertex,
+fn studio_row(
+    s: &mut Studio<'_>,
+    prev: &mut ProfileRow,
     start: bool,
     center: V3,
     tangent: V,
     normal: V,
     radius: f64,
-    length0: f64,
-    h: f64,
+    length: f64,
+    height: f64,
     tube: bool,
 ) {
-    let mut cur: [SwatchVertex; 81] = [SwatchVertex::default(); 81];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[SwatchVertex; 81]>() / size_of::<SwatchVertex>()) as i32)) {
-            {
-                let u: f64 = ((i as f64)
-                    / ((((size_of::<[SwatchVertex; 81]>() / size_of::<SwatchVertex>()) as i32)
-                        as f64)
-                        - 1.0f64));
-                let t: f64 = (u - 0.5f64) * 3.141592653589793f64 * 2.0f64;
-                let axis: V3 = if (tube as i32) != 0 {
-                    V3 {
-                        x: -tangent.y,
-                        y: tangent.x,
-                        z: 0.0f64,
-                    }
-                } else {
-                    V3 {
-                        x: 1.0f64,
-                        y: 0.0f64,
-                        z: 0.0f64,
-                    }
-                };
-                let outward: V3 = plus(
-                    times(axis, sin(t)),
-                    V3 {
-                        x: 0.0f64,
-                        y: 0.0f64,
-                        z: cos(t),
-                    },
-                );
-                let n: V3 = if (tube as i32) != 0 {
-                    outward
-                } else {
-                    plus(
-                        times(outward, normal.x),
-                        V3 {
-                            x: 0.0f64,
-                            y: normal.y,
-                            z: 0.0f64,
-                        },
-                    )
-                };
-                cur[i as usize] = studio_vertex(
-                    s,
-                    plus(center, times(outward, radius)),
-                    n,
-                    v((u - 0.5f64) * length0, h),
-                );
-                if i != 0 && !start {
-                    swatch_triangle(
-                        s,
-                        *prev.offset((i - 1) as isize),
-                        *prev.offset(i as isize),
-                        cur[(i - 1) as usize],
-                    );
-                    swatch_triangle(
-                        s,
-                        cur[(i - 1) as usize],
-                        *prev.offset(i as isize),
-                        cur[i as usize],
-                    );
-                }
-            }
-            i += 1;
+    let axis = if tube {
+        V3 {
+            x: -tangent.y,
+            y: tangent.x,
+            z: 0.,
+        }
+    } else {
+        V3 {
+            x: 1.,
+            y: 0.,
+            z: 0.,
+        }
+    };
+    let mut cur = [SwatchVertex::default(); 81];
+    let sides = (cur.len() - 1) as f64;
+    for (i, vertex) in cur.iter_mut().enumerate() {
+        let u = i as f64 / sides - 0.5;
+        let t = u * std::f64::consts::PI * 2.;
+        let outward = plus(
+            times(axis, sin(t)),
+            V3 {
+                x: 0.,
+                y: 0.,
+                z: cos(t),
+            },
+        );
+        let n = if tube {
+            outward
+        } else {
+            plus(
+                times(outward, normal.x),
+                V3 {
+                    x: 0.,
+                    y: normal.y,
+                    z: 0.,
+                },
+            )
+        };
+        *vertex = studio_vertex(
+            s,
+            plus(center, times(outward, radius)),
+            n,
+            v(u * length, height),
+        );
+    }
+    if !start {
+        for (old, new) in prev.windows(2).zip(cur.windows(2)) {
+            swatch_triangle(s, old[0], old[1], new[0]);
+            swatch_triangle(s, new[0], old[1], new[1]);
         }
     }
-    memcpy(
-        prev as *mut c_void,
-        (&raw mut cur as *mut SwatchVertex) as *mut c_void,
-        size_of::<[SwatchVertex; 81]>(),
-    );
+    *prev = cur;
 }
 
-unsafe fn sample_sphere(s: *mut Studio) {
-    let mut row: [SwatchVertex; 81] = [SwatchVertex::default(); 81];
-    {
-        let mut j: i32 = 0;
-        while j <= 40 {
-            {
-                let t: f64 = ((j as f64) / 40.0f64 - 0.5f64) * 3.141592653589793f64;
-                studio_row(
-                    s,
-                    &raw mut row as *mut SwatchVertex,
-                    j == 0,
-                    V3 {
-                        x: 0.0f64,
-                        y: 15.0f64 * sin(t),
-                        z: 0.0f64,
-                    },
-                    v(0.0f64, 0.0f64),
-                    v(cos(t), sin(t)),
-                    15.0f64 * cos(t),
-                    3.141592653589793f64 * 30.0f64,
-                    15.0f64 * t,
-                    false,
-                );
-            }
-            j += 1;
-        }
+fn sample_sphere(s: &mut Studio<'_>) {
+    let mut row = [SwatchVertex::default(); 81];
+    for j in 0..=40 {
+        let t = (f64::from(j) / 40. - 0.5) * std::f64::consts::PI;
+        studio_row(
+            s,
+            &mut row,
+            j == 0,
+            V3 {
+                x: 0.,
+                y: 15. * sin(t),
+                z: 0.,
+            },
+            v(0., 0.),
+            v(cos(t), sin(t)),
+            15. * cos(t),
+            std::f64::consts::PI * 30.,
+            15. * t,
+            false,
+        );
     }
 }
 
@@ -2845,17 +2870,16 @@ fn profile_point(path: &[V3], u: f64) -> V3 {
     );
 }
 
-unsafe fn sample_curve(s: *mut Studio, path: &[V3], tube: bool) {
+fn sample_curve(s: &mut Studio<'_>, path: &[V3], tube: bool) {
     if path.len() < 2 {
         return;
     }
-    let n = path.len() as i32;
+    let n = path.len();
     let mut row: [SwatchVertex; 81] = [SwatchVertex::default(); 81];
     let mut length0: f64 = 0.0f64;
     let mut prev: V = V::default();
     {
-        let mut i: i32 = 0;
-        while i <= (n - 1) * 5 {
+        for i in 0..=(n - 1).saturating_mul(5) {
             {
                 let f: f64 = (i as f64) * 0.2f64;
                 let a: V3 = profile_point(path, f - 0.01f64);
@@ -2869,7 +2893,7 @@ unsafe fn sample_curve(s: *mut Studio, path: &[V3], tube: bool) {
                 prev = pos;
                 studio_row(
                     s,
-                    &raw mut row as *mut SwatchVertex,
+                    &mut row,
                     i == 0,
                     V3 {
                         x: if (tube as i32) != 0 { b.x } else { 0.0f64 },
@@ -2884,12 +2908,11 @@ unsafe fn sample_curve(s: *mut Studio, path: &[V3], tube: bool) {
                     tube,
                 );
             }
-            i += 1;
         }
     }
 }
 
-unsafe fn sample_teapot(s: *mut Studio) {
+fn sample_teapot(s: &mut Studio<'_>) {
     const body: &[V3; 13] = &[
         V3 {
             x: 0.0f64,
@@ -3099,319 +3122,320 @@ unsafe fn sample_teapot(s: *mut Studio) {
     sample_curve(s, spout, true);
 }
 
+/// Rendering needs only the view settings, never the preview's model or
+/// host pointers. These fields can outlive a synchronous inspector update.
+#[derive(Clone, Copy)]
+struct SampleView {
+    yaw: f64,
+    pitch: f64,
+    pan: V,
+    scale: f64,
+    shape: usize,
+    flat: bool,
+    vector: bool,
+    mono: bool,
+}
+
+impl From<&SpecPreview> for SampleView {
+    fn from(p: &SpecPreview) -> Self {
+        let flat = p.technique >= 4;
+        Self {
+            yaw: p.yaw,
+            pitch: p.pitch,
+            pan: p.pan,
+            scale: p.scale,
+            shape: p.technique.clamp(0, 5) as usize,
+            flat,
+            vector: p.technique == 5 || (!flat && p.weights),
+            mono: p.monochrome,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SampleSize {
+    width: i32,
+    height: i32,
+    count: usize,
+}
+
+impl SampleSize {
+    fn new(r: tagRECT) -> Option<Self> {
+        let width = r.right.checked_sub(r.left)?;
+        let height = r.bottom.checked_sub(r.top)?;
+        if !(1..=4096).contains(&width) || !(1..=4096).contains(&height) {
+            return None;
+        }
+        let count = (width as usize).checked_mul(height as usize)?;
+        (count <= 4_194_304).then_some(Self {
+            width,
+            height,
+            count,
+        })
+    }
+}
+
+fn render_sample(
+    map: MaterialSample<'_>,
+    view: SampleView,
+    size: SampleSize,
+    contrast: f64,
+    dark: bool,
+) -> Vec<u32> {
+    let (w, h) = (size.width, size.height);
+    let cy = cos(view.yaw);
+    let sy = sin(view.yaw);
+    let ct = cos(view.pitch);
+    let st = sin(view.pitch);
+    let span = [36., 35., 45., 62., 48., 48.][view.shape];
+    let right = V3 {
+        x: cy,
+        y: 0.,
+        z: -sy,
+    };
+    let eye = V3 {
+        x: sy * ct,
+        y: st,
+        z: cy * ct,
+    };
+    let mut s = Studio {
+        right,
+        eye,
+        up: normal3(eye, right),
+        w,
+        h,
+        center: add(v(f64::from(w) * 0.5, f64::from(h) * 0.5), view.pan),
+        scale: f64::from(w.min(h)) / span * clamp(view.scale, 0.1, 30.),
+        sa: sin(map.angle),
+        ca: cos(map.angle),
+        vector: view.vector,
+        mono: view.mono,
+        background: match (dark, view.vector) {
+            (true, true) => 4868684,
+            (true, false) => 3552825,
+            (false, true) => 16777215,
+            (false, false) => 15395045,
+        },
+        contrast,
+        map,
+        pixels: vec![0; size.count],
+        depth: if view.flat {
+            Vec::new()
+        } else {
+            vec![f32::NEG_INFINITY; size.count]
+        },
+    };
+    if view.flat {
+        let normal = V3 {
+            x: 0.,
+            y: 0.,
+            z: 1.,
+        };
+        for j in 0..h {
+            for i in 0..w {
+                let uv = sample_uv(
+                    &s,
+                    v(
+                        (f64::from(i) + 0.5 - s.center.x) / s.scale,
+                        (s.center.y - f64::from(j) - 0.5) / s.scale,
+                    ),
+                );
+                let bg = if (i / 10 + j / 10) & 1 != 0 {
+                    15658734
+                } else {
+                    13421772
+                };
+                s.pixels[(j * w + i) as usize] = sample_light(&s, uv, normal, bg, true);
+            }
+        }
+        return s.pixels;
+    }
+
+    let base = [7., 15., 12., 0.][view.shape];
+    for j in 0..h {
+        for i in 0..w {
+            let x = (f64::from(i) - s.center.x) / s.scale;
+            let y = (f64::from(j) - s.center.y) / s.scale - base * ct;
+            let d = (x - 1.5) * (x - 1.5) / 120. + y * y / (4. + 48. * st * st);
+            let shade = if view.vector || base == 0. {
+                1.
+            } else {
+                1. - 0.33 * exp(-d)
+            };
+            s.pixels[(j * w + i) as usize] = scale_color(studio_bg(&s, i, j), shade);
+        }
+    }
+    match view.shape {
+        0 => sample_teapot(&mut s),
+        1 => sample_sphere(&mut s),
+        2 => {
+            for normal in [
+                V3 {
+                    x: 1.,
+                    y: 0.,
+                    z: 0.,
+                },
+                V3 {
+                    x: -1.,
+                    y: 0.,
+                    z: 0.,
+                },
+                V3 {
+                    x: 0.,
+                    y: 1.,
+                    z: 0.,
+                },
+                V3 {
+                    x: 0.,
+                    y: -1.,
+                    z: 0.,
+                },
+                V3 {
+                    x: 0.,
+                    y: 0.,
+                    z: 1.,
+                },
+                V3 {
+                    x: 0.,
+                    y: 0.,
+                    z: -1.,
+                },
+            ] {
+                if dot3(s.eye, normal) > 0. {
+                    sample_face(&mut s, normal, 24., 12.);
+                }
+            }
+        }
+        _ => sample_face(
+            &mut s,
+            V3 {
+                x: 0.,
+                y: 1.,
+                z: 0.,
+            },
+            42.,
+            0.,
+        ),
+    }
+    if view.vector {
+        let stride = w as usize;
+        for j in 1..h - 1 {
+            for i in 1..w - 1 {
+                let t = (j * w + i) as usize;
+                if s.depth[t].is_finite()
+                    && [t + 1, t - 1, t - stride, t + stride]
+                        .iter()
+                        .any(|&k| !s.depth[k].is_finite())
+                {
+                    s.pixels[t] = 0x222222;
+                }
+            }
+        }
+    }
+    s.pixels
+}
+
+/// # Safety
+/// The caller is on the editor thread with a valid output DC. The map
+/// owns its buffers, its definition and the optional image stay readable,
+/// and the map must not be replaced or accessed again while being prepared.
+pub(crate) unsafe fn paint_material_sample(
+    preview: &SpecPreview,
+    dc: *mut c_void,
+    r: tagRECT,
+    map: &mut MaterialMap,
+    image: PlanRef<'_>,
+) -> bool {
+    if dc.is_null() || map.def.is_null() {
+        return false;
+    }
+    let Some(size) = SampleSize::new(r) else {
+        return false;
+    };
+    let view = SampleView::from(preview);
+    // SAFETY: the pinned definition and source are read only to prepare
+    // the map. No editor pointers are passed to the pixel renderer.
+    let source = unsafe {
+        let plan = PlanRef::from_raw(plan());
+        let key = PlanRef::from_raw(map.def).text(c"texture");
+        if let Some(id) = key.to_bytes().strip_prefix(b"asset:") {
+            if !image.is_null() && image.id().to_bytes() == id {
+                image.as_ptr().cast_mut()
+            } else if !plan
+                .field(c"textures")
+                .children()
+                .any(|item| item.id().to_bytes() == id)
+            {
+                app().catalog.get()
+            } else {
+                plan.as_ptr().cast_mut()
+            }
+        } else {
+            plan.as_ptr().cast_mut()
+        }
+    };
+    unsafe {
+        material_pixels(map, source, 256, view.vector);
+    }
+    let contrast = if view.vector {
+        // SAFETY: material_pattern returns an independent definition.
+        let pattern = unsafe { json::Owned::take_root(material_pattern(map.def)) };
+        let shading = pattern
+            .as_ref()
+            .map_or(50., |o| o.view().number(c"shading", 50.));
+        clamp(shading / 100., 0., 1.)
+    } else {
+        0.
+    };
+    // SAFETY: material_pixels prepared both grids or selected the solid
+    // fallback. Only immutable reads occur until render_sample returns.
+    let sample = unsafe { MaterialSample::borrow(map) };
+    let mut pixels = render_sample(sample, view, size, contrast, ui_colors().dark);
+    let mut info = tagBITMAPINFO {
+        bmiHeader: tagBITMAPINFOHEADER {
+            biSize: size_of::<tagBITMAPINFOHEADER>() as u32,
+            biWidth: size.width,
+            biHeight: -size.height,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // SAFETY: GDI consumes the complete top-down buffer before returning.
+    unsafe {
+        SetDIBitsToDevice(
+            dc,
+            r.left,
+            r.top,
+            size.width as u32,
+            size.height as u32,
+            0,
+            0,
+            0,
+            size.height as u32,
+            pixels.as_mut_ptr().cast(),
+            &raw mut info,
+            0,
+        ) > 0
+    }
+}
+
+/// # Safety
+/// Supply a readable preview, an exclusive material map, a valid editor
+/// DC and an optional live image as required by paint_material_sample.
 #[no_mangle]
 pub unsafe extern "C" fn sample_preview(
     p: *mut SpecPreview,
     dc: *mut c_void,
     r: tagRECT,
     map: *mut MaterialMap,
-    image0: *mut Json,
+    image: *mut Json,
 ) -> bool {
-    let w: i32 = r.right - r.left;
-    let h: i32 = r.bottom - r.top;
-    if dc.is_null()
-        || (*map).def.is_null()
-        || w < 1
-        || h < 1
-        || w > 4096
-        || h > 4096
-        || w * h > 4194304
-    {
+    if p.is_null() || map.is_null() {
         return false;
     }
-    let flat: bool = (*p).technique >= 4;
-    let vector: bool = (*p).technique == 5 || (!flat && ((*p).weights as i32) != 0);
-    let key: *mut i8 = text((*map).def, c"texture".as_ptr().cast_mut());
-    let mut source: *mut Json = plan();
-    if strncmp(key, c"asset:".as_ptr().cast_mut(), 6usize) == 0 {
-        if !image0.is_null()
-            && (is(image0, c"id".as_ptr().cast_mut(), key.offset(6isize)) as i32) != 0
-        {
-            source = image0;
-        } else if find_id(
-            get(source, c"textures".as_ptr().cast_mut()),
-            key.offset(6isize),
-        )
-        .is_null()
-        {
-            source = app().catalog.get();
-        }
-    }
-    material_pixels(map, source, 256, vector);
-    let cy: f64 = cos((*p).yaw);
-    let sy: f64 = sin((*p).yaw);
-    let ct: f64 = cos((*p).pitch);
-    let st: f64 = sin((*p).pitch);
-    let mut span: [f64; 6] = [36.0f64, 35.0f64, 45.0f64, 62.0f64, 48.0f64, 48.0f64];
-    let shape: i32 = (clamp(
-        (*p).technique as f64,
-        0.0f64,
-        ((((size_of::<[f64; 6]>() / size_of::<f64>()) as i32) - 1) as f64),
-    ) as i32);
-    let mut s: Studio = Studio {
-        map: map,
-        right: V3 {
-            x: cy,
-            y: 0.0f64,
-            z: -sy,
-        },
-        eye: V3 {
-            x: sy * ct,
-            y: st,
-            z: cy * ct,
-        },
-        w: w,
-        h: h,
-        center: add(v((w as f64) * 0.5f64, (h as f64) * 0.5f64), (*p).pan),
-        scale: (fmin(w as f64, h as f64) / span[shape as usize])
-            * clamp((*p).scale, 0.1f64, 30.0f64),
-        sa: sin((*map).angle),
-        ca: cos((*map).angle),
-        vector: vector,
-        mono: (*p).monochrome,
-        ..Default::default()
-    };
-    s.up = normal3(s.eye, s.right);
-    if vector {
-        let pattern: *mut Json = material_pattern((*map).def);
-        s.contrast = clamp(
-            number(pattern, c"shading".as_ptr().cast_mut(), 50.0f64) / 100.0f64,
-            0.0f64,
-            1.0f64,
-        );
-        drop(pattern);
-    }
-    let n: usize = (w as usize) * (h as usize);
-    s.pixels = (resize(null_mut::<c_void>(), n * size_of::<u32>()) as *mut u32);
-    if flat {
-        {
-            let mut j: i32 = 0;
-            while j < h {
-                {
-                    let mut i: i32 = 0;
-                    while i < w {
-                        {
-                            let uv: V = sample_uv(
-                                &raw mut s,
-                                v(
-                                    (((i as f64) + 0.5f64) - s.center.x) / s.scale,
-                                    (s.center.y - (j as f64) - 0.5f64) / s.scale,
-                                ),
-                            );
-                            (*s.pixels.offset((j * w + i) as isize)) = sample_light(
-                                &raw mut s,
-                                uv,
-                                V3 {
-                                    x: 0.0f64,
-                                    y: 0.0f64,
-                                    z: 1.0f64,
-                                },
-                                (if ((i / 10 + j / 10) & 1) != 0 {
-                                    15658734
-                                } else {
-                                    13421772
-                                }) as u32,
-                                true,
-                            );
-                        }
-                        i += 1;
-                    }
-                }
-                j += 1;
-            }
-        }
-    } else {
-        s.depth = (resize(null_mut::<c_void>(), n * size_of::<f32>()) as *mut f32);
-        let base: f64 = (if shape == 0 {
-            7
-        } else {
-            (if shape == 1 {
-                15
-            } else {
-                (if shape == 2 { 12 } else { 0 })
-            })
-        }) as f64;
-        {
-            let mut j: i32 = 0;
-            while j < h {
-                {
-                    let mut i: i32 = 0;
-                    while i < w {
-                        {
-                            let x: f64 = ((i as f64) - s.center.x) / s.scale;
-                            let y: f64 = ((j as f64) - s.center.y) / s.scale - base * ct;
-                            let d: f64 = ((x - 1.5f64) * (x - 1.5f64)) / 120.0f64
-                                + (y * y) / (4.0f64 + 48.0f64 * st * st);
-                            (*s.depth.offset((j * w + i) as isize)) = -(1e+300f64 as f32);
-                            (*s.pixels.offset((j * w + i) as isize)) = scale_color(
-                                studio_bg(&raw mut s, i, j),
-                                if (vector as i32) != 0 || base == 0.0 {
-                                    1.0f64
-                                } else {
-                                    (1.0f64 - 0.33f64 * exp(-d))
-                                },
-                            );
-                        }
-                        i += 1;
-                    }
-                }
-                j += 1;
-            }
-        }
-        if shape == 0 {
-            sample_teapot(&raw mut s);
-        } else if shape == 1 {
-            sample_sphere(&raw mut s);
-        } else if shape == 2 {
-            let mut normals: [V3; 6] = [
-                V3 {
-                    x: 1.0f64,
-                    y: 0.0f64,
-                    z: 0.0f64,
-                },
-                V3 {
-                    x: -1i32 as f64,
-                    y: 0.0f64,
-                    z: 0.0f64,
-                },
-                V3 {
-                    x: 0.0f64,
-                    y: 1.0f64,
-                    z: 0.0f64,
-                },
-                V3 {
-                    x: 0.0f64,
-                    y: -1i32 as f64,
-                    z: 0.0f64,
-                },
-                V3 {
-                    x: 0.0f64,
-                    y: 0.0f64,
-                    z: 1.0f64,
-                },
-                V3 {
-                    x: 0.0f64,
-                    y: 0.0f64,
-                    z: -1i32 as f64,
-                },
-            ];
-            {
-                let mut k: i32 = 0;
-                while (k < ((size_of::<[V3; 6]>() / size_of::<V3>()) as i32)) {
-                    if dot3(s.eye, normals[k as usize]) > 0.0f64 {
-                        sample_face(&raw mut s, normals[k as usize], 24.0f64, 12.0f64);
-                    }
-                    k += 1;
-                }
-            }
-        } else {
-            sample_face(
-                &raw mut s,
-                V3 {
-                    x: 0.0f64,
-                    y: 1.0f64,
-                    z: 0.0f64,
-                },
-                42.0f64,
-                0.0f64,
-            );
-        }
-        if vector {
-            {
-                let mut j: i32 = 1;
-                while j < h - 1 {
-                    {
-                        let mut i: i32 = 1;
-                        'cycle7: while i < w - 1 {
-                            {
-                                let t: i32 = j * w + i;
-                                if !(fpclassify(
-                                    2,
-                                    1,
-                                    -1i32,
-                                    -2i32,
-                                    0,
-                                    *s.depth.offset(t as isize) as f64,
-                                ) <= 0)
-                                {
-                                    {
-                                        i += 1;
-                                        continue 'cycle7;
-                                    }
-                                }
-                                if (!(fpclassify(
-                                    2,
-                                    1,
-                                    -1i32,
-                                    -2i32,
-                                    0,
-                                    *s.depth.offset((t + 1) as isize) as f64,
-                                ) <= 0)
-                                    || !(fpclassify(
-                                        2,
-                                        1,
-                                        -1i32,
-                                        -2i32,
-                                        0,
-                                        *s.depth.offset((t - 1) as isize) as f64,
-                                    ) <= 0)
-                                    || !(fpclassify(
-                                        2,
-                                        1,
-                                        -1i32,
-                                        -2i32,
-                                        0,
-                                        *s.depth.offset((t - w) as isize) as f64,
-                                    ) <= 0)
-                                    || !(fpclassify(
-                                        2,
-                                        1,
-                                        -1i32,
-                                        -2i32,
-                                        0,
-                                        *s.depth.offset((t + w) as isize) as f64,
-                                    ) <= 0))
-                                {
-                                    (*s.pixels.offset(t as isize)) = 2236962u32;
-                                }
-                            }
-                            i += 1;
-                        }
-                    }
-                    j += 1;
-                }
-            }
-        }
-        free(s.depth as *mut c_void);
-    }
-    let mut bi: tagBITMAPINFO = tagBITMAPINFO {
-        bmiHeader: tagBITMAPINFOHEADER {
-            biSize: (size_of::<tagBITMAPINFOHEADER>() as u32),
-            biWidth: w,
-            biHeight: -h,
-            biPlanes: 1u16,
-            biBitCount: 32u16,
-            biCompression: 0u32,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let done: i32 = SetDIBitsToDevice(
-        dc,
-        r.left,
-        r.top,
-        w as u32,
-        h as u32,
-        0,
-        0,
-        0u32,
-        h as u32,
-        s.pixels as *mut c_void,
-        &raw mut bi,
-        0u32,
-    );
-    free(s.pixels as *mut c_void);
-    return done > 0;
+    unsafe { paint_material_sample(&*p, dc, r, &mut *map, PlanRef::from_raw(image)) }
 }
 
 /// # Safety
@@ -3995,6 +4019,108 @@ fn image_decoding_checks_dimensions_color_and_payloads() {
 #[cfg(test)]
 mod sampling_tests {
     use super::*;
+
+    #[test]
+    fn sample_size_bounds_area_and_coordinate_differences() {
+        let mut rect = tagRECT {
+            left: 0,
+            top: 0,
+            right: 4096,
+            bottom: 1024,
+        };
+        assert_eq!(SampleSize::new(rect).unwrap().count, 4_194_304);
+        rect.bottom += 1;
+        assert!(SampleSize::new(rect).is_none());
+        rect.bottom = 1;
+        rect.right = 4097;
+        assert!(SampleSize::new(rect).is_none());
+        rect.left = i32::MIN;
+        assert!(SampleSize::new(rect).is_none());
+        rect.left = 4097;
+        assert!(SampleSize::new(rect).is_none());
+        rect.left = 4096;
+        rect.top = i32::MIN;
+        assert!(SampleSize::new(rect).is_none());
+    }
+
+    #[test]
+    fn every_shape_handles_a_one_pixel_edge_and_translated_views() {
+        let map = MaterialMap {
+            color: 0x204060,
+            tile: v(12., 12.),
+            opacity: 1.,
+            ..Default::default()
+        };
+        for technique in [i32::MIN, 0, 1, 2, 3, 4, 5, i32::MAX] {
+            for (width, height) in [(1, 1), (2, 7), (7, 1), (16, 17)] {
+                let preview = SpecPreview {
+                    technique,
+                    pan: v(0.3, -0.6),
+                    pitch: 0.5,
+                    yaw: 0.2,
+                    weights: true,
+                    monochrome: true,
+                    scale: 1.,
+                    ..Default::default()
+                };
+                let size = SampleSize::new(tagRECT {
+                    left: 0,
+                    top: 0,
+                    right: width,
+                    bottom: height,
+                })
+                .unwrap();
+                // SAFETY: this solid material has no pixel or relief pointers.
+                let sample = unsafe { MaterialSample::borrow(&map) };
+                let image = render_sample(sample, SampleView::from(&preview), size, 0.5, true);
+                assert_eq!(image.len(), size.count);
+                if technique >= 4 {
+                    assert!(image.iter().all(|&px| px == (px & 255) * 0x010101));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn borrowed_texels_match_native_color_and_height() {
+        let mut grid = [0xff13579b, 0xc0214365, 0x80112233, 0xff888888];
+        let mut relief = [0, 255, 64, 192];
+        let mut map = MaterialMap {
+            color: 0x432111,
+            pixels: grid.as_mut_ptr(),
+            width: 2,
+            height: 2,
+            tile: v(3., 2.),
+            angle: 0.65,
+            offset: v(1., -3.),
+            ..Default::default()
+        };
+        for pointer in [null_mut(), relief.as_mut_ptr()] {
+            map.relief = pointer;
+            let raw = &raw mut map;
+            // SAFETY: the four-cell arrays live for all reads, and the
+            // native sampling functions do not modify them or the map.
+            let sample = unsafe { MaterialSample::borrow(&map) };
+            for x in [-1.5, -0.15, 0., 0.75, 1.54, f64::INFINITY, f64::NAN] {
+                let uv = v(x, 0.37);
+                assert_eq!(sample.color(uv), unsafe { texture_color(raw, uv) });
+                assert_eq!(sample.height(uv), unsafe { texture_height(raw, uv) });
+            }
+            let point = V3 {
+                x: 0.5,
+                y: 0.75,
+                z: -3.,
+            };
+            let n = V3 {
+                x: 0.,
+                y: 1.,
+                z: 0.,
+            };
+            let reference = map_uv(&map, point, n);
+            let uv = sample.uv(point, n);
+            assert_eq!((uv.x, uv.y), (reference.x, reference.y));
+        }
+    }
 
     #[test]
     fn texels_blend_and_wrap() {

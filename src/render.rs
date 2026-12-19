@@ -9,7 +9,6 @@ use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError, RwLock,
 };
 use std::thread::{self, JoinHandle};
-use trace_maps::{TraceMap, TraceMaps};
 
 const WHITE: V3 = V3 {
     x: 1.0,
@@ -691,63 +690,34 @@ fn rgb_vector(c: u32) -> V3 {
     }
 }
 
-mod trace_maps {
-    use crate::{texture_color, texture_height, texture_uv, MaterialBook, MaterialMap, V, V3};
-    use core::ptr::from_ref;
+/// A render worker borrows only scalar material settings and bounded
+/// image slices. The editable material book stays with the scene owner.
+struct TraceMaps<'a>(Vec<MaterialSample<'a>>);
 
-    /// Prepared materials that render workers can share.
-    #[derive(Copy, Clone)]
-    pub struct TraceMaps<'a>(&'a [MaterialMap]);
-    /// One prepared material. Only TraceMaps hands these out.
-    #[derive(Copy, Clone)]
-    pub struct TraceMap<'a>(&'a MaterialMap);
-    // SAFETY: TraceMaps::new requires the images to stay allocated and unchanged
-    // for 'a, so workers only read through the raw pointers in each map.
-    unsafe impl Sync for TraceMaps<'_> {}
-
-    impl<'a> TraceMaps<'a> {
-        /// # Safety
-        /// `book.maps` must hold `book.n` maps. Each map's `pixels` and `relief`
-        /// must be null or hold `width * height` initialized values. All of it
-        /// must stay allocated and unchanged for `'a`.
-        pub unsafe fn new(book: &'a MaterialBook) -> Self {
-            TraceMaps(if book.maps.is_null() || book.n <= 0 {
-                &[]
-            } else {
-                core::slice::from_raw_parts(book.maps, book.n as usize)
-            })
+impl<'a> TraceMaps<'a> {
+    /// # Safety
+    /// The book owns n initialized maps and their complete pixel and
+    /// relief buffers. They must stay allocated and unchanged for 'a.
+    unsafe fn new(book: &'a MaterialBook) -> Self {
+        if book.maps.is_null() || book.n <= 0 {
+            return Self(Vec::new());
         }
-
-        /// Faces without a material use a negative index.
-        pub fn get(&self, index: i32) -> Option<TraceMap<'a>> {
-            let maps = self.0;
-            maps.get(usize::try_from(index).ok()?).map(TraceMap)
-        }
+        // SAFETY: the book is frozen for the lifetime of the tracer.
+        let maps = unsafe { core::slice::from_raw_parts(book.maps, book.n as usize) };
+        Self(
+            maps.iter()
+                .map(|m| unsafe { MaterialSample::borrow(m) })
+                .collect(),
+        )
     }
 
-    // SAFETY, for each call below: TraceMaps::new established the image sizes.
-    // The texture functions only read, and they wrap positions into the image.
-    impl<'a> TraceMap<'a> {
-        pub fn values(self) -> &'a MaterialMap {
-            self.0
-        }
-
-        pub fn uv(self, p: V3, normal: V3) -> V {
-            unsafe { texture_uv(from_ref(self.0).cast_mut(), p, normal) }
-        }
-
-        pub fn color(self, uv: V) -> u32 {
-            unsafe { texture_color(from_ref(self.0).cast_mut(), uv) }
-        }
-
-        pub fn height(self, uv: V) -> f64 {
-            unsafe { texture_height(from_ref(self.0).cast_mut(), uv) }
-        }
+    fn get(&self, index: i32) -> Option<&MaterialSample<'a>> {
+        self.0.get(usize::try_from(index).ok()?)
     }
 }
 
-fn raised_normal(map: TraceMap, n: V3, uv: V) -> V3 {
-    let m = map.values();
+fn raised_normal(map: &MaterialSample<'_>, n: V3, uv: V) -> V3 {
+    let m = map;
     let du = 1.0 / (m.width as f64);
     let dv = 1.0 / (m.height as f64);
     let u = map.height(add(uv, v(du, 0.0))) - map.height(sub(uv, v(du, 0.0)));
@@ -820,14 +790,13 @@ impl Tracer<'_> {
             let Some((facet, d)) = self.mesh.hit(ray, 1000000000000.0, false) else {
                 return plus(sum, tint(flux, self.sky(ray.dir)));
             };
-            let map = self.maps.get(facet.map);
-            let material = map.map(TraceMap::values);
+            let material = self.maps.get(facet.map);
             let mut n = normalized(normal3(facet.ab, facet.ac));
             let surface = plus(ray.origin, times(ray.dir, d));
             let mut rgb = facet.color & 16777215;
             let mut opacity = material.map_or(1.0, |m| m.opacity);
-            if let Some(map) = map.filter(|m| !m.values().pixels.is_null()) {
-                let m = map.values();
+            if let Some(map) = material.filter(|m| m.has_pixels()) {
+                let m = map;
                 let uv = if m.flame {
                     card_uv(
                         surface,
@@ -4171,6 +4140,37 @@ mod tests {
         assert_eq!(frame.pixels[14..], [2, 7, 7, 7, 7, 7]);
         assert_eq!(frame.radiance.unwrap()[29..31], [1.0, 2.0]);
         assert_eq!(frame.surfaces.unwrap()[14..], [0, 7, 7, 7, 7, 7]);
+    }
+
+    #[test]
+    fn render_workers_borrow_textures_without_editor_or_gl_handles() {
+        fn shareable<T: Send + Sync>() {}
+        shareable::<TraceMaps<'_>>();
+        let mut pixels = [0xff102030, 0xffeeddcc];
+        let mut relief = [255, 0];
+        let mut materials = [MaterialMap {
+            pixels: pixels.as_mut_ptr(),
+            relief: relief.as_mut_ptr(),
+            width: 2,
+            height: 1,
+            ..Default::default()
+        }];
+        let book = MaterialBook {
+            maps: materials.as_mut_ptr(),
+            n: 1,
+            cap: 1,
+            ..Default::default()
+        };
+        // SAFETY: the complete initialized arrays stay put through both joins.
+        let maps = unsafe { TraceMaps::new(&book) };
+        assert!(maps.get(-1).is_none());
+        assert!(maps.get(1).is_none());
+        thread::scope(|scope| {
+            let first = scope.spawn(|| maps.get(0).unwrap().color(v(0.25, 0.5)));
+            let second = scope.spawn(|| maps.get(0).unwrap().height(v(0.75, 0.5)));
+            assert_eq!(first.join().unwrap(), 0xff102030);
+            assert_eq!(second.join().unwrap(), 0.);
+        });
     }
 
     #[test]

@@ -2388,7 +2388,9 @@ unsafe extern "C" fn pane_proc(
                 .material
                 .as_ref()
                 .map_or(s.options.target, |m| m.as_ptr().cast_mut());
-            let mut maps = samples.maps.borrow_mut();
+            let Ok(mut maps) = samples.maps.try_borrow_mut() else {
+                return 0;
+            };
             let map = &mut maps[usize::from(p.technique == 5 || (p.technique < 4 && p.weights))];
             if map.def.is_null() {
                 material_properties(map, plan(), target);
@@ -2401,7 +2403,8 @@ unsafe extern "C" fn pane_proc(
                     .as_ref()
                     .map_or(s.options.image, |i| i.as_ptr().cast_mut());
             }
-            drawn = sample_preview(p, back, r, map, image);
+            // The sample owner and its map borrow survive a nested paint.
+            drawn = paint_material_sample(p, back, r, map, PlanRef::from_raw(image));
         } else {
             drawn = preview_paint(p, back, r);
         }
