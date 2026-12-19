@@ -6112,18 +6112,17 @@ pub unsafe extern "C" fn wall_click(p: V) -> bool {
         return true;
     }
     if app().variant.get() == WALL_HATCH {
-        let w: *mut Json = nearest_wall(p, 18.0f64 / tool_zoom(), null_mut::<Json>());
-        if !w.is_null() {
-            if (*text(w, c"hatch".as_ptr().cast_mut())) != 0 {
-                unset(w, c"hatch".as_ptr().cast_mut());
+        // SAFETY: finish the wall edit before notifying the editor.
+        let drawing = unsafe { PlanEdit::from_raw(plan()) };
+        if let Some(index) = editor_wall_slot(drawing.view(), p, 18. / tool_zoom()) {
+            let mut row = drawing.into_field(c"walls").into_at(index);
+            if row.view().text(c"hatch").is_empty() {
+                row.set_text(c"hatch", c"diagonal");
             } else {
-                setstr(
-                    w,
-                    c"hatch".as_ptr().cast_mut(),
-                    c"diagonal".as_ptr().cast_mut(),
-                );
+                row.unset(c"hatch");
             }
-            select_one(w);
+            let selected = row.as_mut_ptr();
+            select_one(selected);
             changed(true);
         }
         return true;

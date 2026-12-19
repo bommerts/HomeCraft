@@ -11682,37 +11682,85 @@ pub unsafe extern "C" fn marquee_select(a: V, b: V, mode: i32) {
     redraw();
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn nearest_wall(pos: V, mut tolerance: f64, skip: *mut Json) -> *mut Json {
-    let walls: *mut Json = get(plan(), c"walls".as_ptr().cast_mut());
-    let mut hit: *mut Json = null_mut();
-    for i in 0..count(walls) {
-        let w: *mut Json = at(walls, i);
-        if w == skip
-            || !here(w)
-            || !object_visible(
-                plan(),
-                w,
-                c"walls".as_ptr().cast_mut(),
-                app().view.get() != PLAN_VIEW,
-            )
+/// The first wall wins ties, and a point exactly at the tolerance does
+/// not hit. Skip is a row number, never a borrowed or detached pointer.
+pub(crate) fn nearest_wall_slot(
+    drawing: PlanRef,
+    level: &CStr,
+    three: bool,
+    pos: V,
+    mut tolerance: f64,
+    skip: Option<i32>,
+) -> Option<i32> {
+    let walls = drawing.field(c"walls");
+    let mut hit = None;
+    for i in 0..walls.count() {
+        let row = walls.at(i);
+        if Some(i) == skip
+            || !row.is(c"levelId", level)
+            || !item_visible(drawing, c"walls", row, c"walls", three)
         {
             continue;
         }
-        let delta = dist(
-            pos,
-            closest(
-                pos,
-                pt(w, c"a".as_ptr().cast_mut()),
-                pt(w, c"b".as_ptr().cast_mut()),
-            ),
-        );
+        let delta = dist(pos, closest(pos, row.point(c"a"), row.point(c"b")));
         if delta < tolerance {
             tolerance = delta;
-            hit = w;
+            hit = Some(i);
         }
     }
     hit
+}
+
+pub(crate) fn editor_wall_slot(drawing: PlanRef, pos: V, tolerance: f64) -> Option<i32> {
+    let editor = app();
+    nearest_wall_slot(
+        drawing,
+        drawing.field(c"levels").at(editor.level.get()).id(),
+        editor.view.get() != PLAN_VIEW,
+        pos,
+        tolerance,
+        None,
+    )
+}
+
+/// # Safety
+/// The active drawing stays readable during the scan. The optional
+/// skip address is used only for comparison. The result borrows the plan.
+#[no_mangle]
+pub unsafe extern "C" fn nearest_wall(pos: V, tolerance: f64, skip: *mut Json) -> *mut Json {
+    if !on_editor_thread() {
+        return null_mut();
+    }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let walls = drawing.field(c"walls");
+    let level = drawing.field(c"levels").at(app().level.get()).id();
+    nearest_wall_slot(
+        drawing,
+        level,
+        app().view.get() != PLAN_VIEW,
+        pos,
+        tolerance,
+        walls.child_index(skip),
+    )
+    .map_or(null_mut(), |i| walls.at(i).as_ptr().cast_mut())
+}
+
+#[test]
+fn nearest_visible_wall_checks_floor_ties_skip_and_view_layers() {
+    let plan=json::Owned::from_bytes(br#"{
+        "walls":[
+            {"id":"hidden","levelId":"a","a":{"x":0,"y":0},"b":{"x":100,"y":0}},
+            {"id":"other","levelId":"b","a":{"x":0,"y":0},"b":{"x":100,"y":0}},
+            {"id":"first","levelId":"a","a":{"x":0,"y":2},"b":{"x":100,"y":2}},
+            {"id":"tie","levelId":"a","a":{"x":0,"y":-2},"b":{"x":100,"y":-2}}
+        ],"objectLayers":{"wall:hidden":"special"},"layerSets":[{"id":"set","overrides":{"special":false}}],
+        "activeLayerSet":"set","layers3d":{"special":true}
+    }"#).unwrap();
+    let hit = |three, tol, skip| nearest_wall_slot(plan.view(), c"a", three, v(40., 0.), tol, skip);
+    assert_eq!(hit(false, 2., None), None);
+    assert_eq!(hit(false, 3., None), Some(2));
+    assert_eq!(hit(false, 3., Some(2)), Some(3));
+    assert_eq!(hit(true, 3., None), Some(0));
 }
 
 fn walk_arrow(

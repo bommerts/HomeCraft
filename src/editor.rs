@@ -3467,152 +3467,259 @@ pub unsafe extern "C" fn finish_line(a: V, b: V) {
     changed(ok);
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn place_at(pos: V) {
-    if opening_tool() {
-        if !place_candidate(opening_candidate(null_mut::<Json>(), pos, null_mut::<V>())) {
-            notice(wide_ptr!(
-                "Choose a clear section of an unlocked wall long enough for this opening."
-            ));
+/// Track the last point within the pick radius, as in the original
+/// tool. A changed terrain invalidates both a pick and a pending insert.
+struct ElevationEdit {
+    position: V,
+    stamp: u64,
+    index: Option<i32>,
+    height: Option<f64>,
+}
+impl ElevationEdit {
+    fn capture(drawing: PlanRef, position: V, zoom: f64) -> Self {
+        let terrain = drawing.field(c"terrain");
+        let points = terrain.field(c"points");
+        let index = (0..points.count())
+            .rev()
+            .find(|&i| dist(points.at(i).point(c"p"), position) * zoom <= 8.);
+        Self {
+            position,
+            stamp: terrain.stamp(0),
+            index,
+            height: index.map(|i| points.at(i).num(c"z")),
         }
+    }
+
+    fn apply(self, mut drawing: PlanEdit, site: PlanRef, z: f64) -> bool {
+        let terrain = drawing.view().field(c"terrain");
+        let points = terrain.field(c"points");
+        if !z.is_finite()
+            || self.stamp != terrain.stamp(0)
+            || !matches!(points.kind(), NIL | ARRAY)
+            || self.index.is_some_and(|i| points.at(i).kind() != OBJECT)
+        {
+            return false;
+        }
+        prepare_terrain(&mut drawing, site);
+        let mut terrain = drawing.field(c"terrain");
+        let mut point = match self.index {
+            Some(index) => terrain.into_field(c"points").into_at(index),
+            None => {
+                let mut row = terrain.append_entity(c"points", None);
+                row.set_point(c"p", self.position);
+                row
+            }
+        };
+        if point.view().is_null() {
+            return false;
+        }
+        point.set_number(c"z", z);
+        true
+    }
+}
+
+#[test]
+fn terrain_picks_use_the_last_hit_and_reject_changed_destinations() {
+    let mut drawing = json::Owned::from_bytes(
+        br#"{"terrain":{"points":[{"p":{"x":1,"y":2},"z":0},{"p":{"x":4,"y":2},"z":6}]}}"#,
+    )
+    .unwrap();
+    let site = PlanRef::empty();
+    let edit = ElevationEdit::capture(drawing.view(), v(1., 2.), 2.);
+    assert_eq!(edit.height, Some(6.));
+    let insert = ElevationEdit::capture(drawing.view(), v(10., 2.), 2.);
+    assert_eq!(insert.height, None);
+    assert!(edit.apply(drawing.edit(), site, 45.));
+    let stamp = drawing.view().stamp(0);
+    assert!(!insert.apply(drawing.edit(), site, 25.));
+    assert_eq!(stamp, drawing.view().stamp(0));
+    let points = drawing.view().field(c"terrain").field(c"points");
+    assert_eq!(points.at(0).num(c"z"), 0.);
+    assert_eq!(points.at(1).num(c"z"), 45.);
+    let pick = ElevationEdit::capture(drawing.view(), v(1., 2.), 2.);
+    drawing.edit().unset(c"terrain");
+    assert!(!pick.apply(drawing.edit(), site, 4.));
+    assert!(!drawing.view().has(c"terrain"));
+}
+
+/// # Safety
+/// This is the current editor's placement command. Finish each read
+/// of the drawing or its cache before dispatching a dialog or update.
+unsafe fn place_elevation(mark: DrawingMark, pos: V) {
+    let view = ViewMark::capture();
+    // SAFETY: only the value, position and validation data leave this read.
+    let pick = ElevationEdit::capture(unsafe { PlanRef::from_raw(plan()) }, pos, tool_zoom());
+    let z = pick
+        .height
+        .unwrap_or_else(|| unsafe { site_default_elevation(pos) });
+    let mut draft = json::Owned::empty_object();
+    draft.edit().set_number(c"z", z);
+    let mut form = PropertyForm::new(wide_str!("Elevation Point"));
+    form.add(
+        PropertyTarget::Item,
+        draft.view(),
+        c"z",
+        wide_str!("Elevation"),
+        DISTANCE,
+    );
+    // SAFETY: the private draft remains alive even if a nested command
+    // changes the document or removes its terrain while the dialog is up.
+    if !unsafe { form.edit_private(draft.edit()) }
+        || !mark.current()
+        || !view.current()
+        || app().tool.get() != SITE_POINT
+    {
         return;
     }
-    let p: *mut Json = plan();
-    let mut o: *mut Json = null_mut::<Json>();
-    let w: *mut Json = if app().tool.get() == PLACE {
-        null_mut::<Json>()
-    } else {
-        nearest_wall(
-            pos,
-            fmax(14.0f64 / fmax(0.05f64, tool_zoom()), 8.0f64),
-            null_mut::<Json>(),
+    let z = draft.view().num(c"z");
+    // SAFETY: the plan and the read-only catalog are separate. The edit
+    // ends before changing the cache or notifying the application.
+    let (drawing, site) = unsafe {
+        (
+            PlanEdit::from_raw(plan()),
+            PlanRef::from_raw(scene_library().data).field(c"site"),
         )
     };
-    let t: i32 = app().tool.get();
-    let ok: bool = true;
-    if t == SITE_POINT {
-        let pts: *mut Json = get(
-            get(p, c"terrain".as_ptr().cast_mut()),
-            c"points".as_ptr().cast_mut(),
-        );
-        let mut nearby: *mut Json = null_mut::<Json>();
-        {
-            let mut i: i32 = 0;
-            while i < count(pts) {
-                if dist(pt(at(pts, i), c"p".as_ptr().cast_mut()), pos) * tool_zoom() <= 8.0f64 {
-                    nearby = at(pts, i);
-                }
-                i += 1;
-            }
-        }
-        let draft: *mut Json = node(OBJECT);
-        setnum(
-            draft,
-            c"z".as_ptr().cast_mut(),
-            if !nearby.is_null() {
-                num(nearby, c"z".as_ptr().cast_mut())
-            } else {
-                site_default_elevation(pos)
-            },
-        );
-        let mut f = PropertyForm::new(wide_str!("Elevation Point"));
-        f.add(
-            PropertyTarget::Item,
-            PlanRef::from_raw(draft),
-            c"z",
-            wide_str!("Elevation"),
-            DISTANCE,
-        );
-        if f.edit_private(PlanEdit::from_raw(draft)) {
-            let site: *mut Json = terrain_edit();
-            if nearby.is_null() {
-                nearby = create(site, c"points".as_ptr().cast_mut(), null_mut::<i8>());
-                setpt(nearby, c"p".as_ptr().cast_mut(), pos);
-            }
-            setnum(
-                nearby,
-                c"z".as_ptr().cast_mut(),
-                num(draft, c"z".as_ptr().cast_mut()),
-            );
-            site_last_elevation(num(draft, c"z".as_ptr().cast_mut()));
+    if pick.apply(drawing, site, z) {
+        unsafe {
+            site_last_elevation(z);
             changed(true);
         }
-        drop(draft);
+    }
+}
+
+/// # Safety
+/// The editor owns the active document, its caches and window. No
+/// outstanding drawing borrows may span this command or its dialogs.
+#[no_mangle]
+pub unsafe extern "C" fn place_at(pos: V) {
+    let Some(mark) = DrawingMark::capture() else {
+        return;
+    };
+    if opening_tool() {
+        // SAFETY: consume the placement while its candidate is current.
+        if !unsafe { place_candidate(opening_candidate(null_mut(), pos, null_mut())) } {
+            unsafe {
+                notice(wide_ptr!(
+                    "Choose a clear section of an unlocked wall long enough for this opening."
+                ))
+            };
+        }
         return;
     }
-    if t == BREAK_TOOL {
-        if !w.is_null() && !item_locked(w) {
-            // SAFETY: the hit is an identity. No drawing borrow crosses changed().
-            let mut drawing = unsafe { PlanEdit::from_raw(p) };
-            let index = drawing.view().field(c"walls").child_index(w);
-            changed(index.is_some_and(|i| cut_wall(&mut drawing, i, pos)));
+    let item = match app().tool.get() {
+        SITE_POINT => {
+            unsafe { place_elevation(mark, pos) };
+            return;
         }
-        return;
+        BREAK_TOOL => {
+            // SAFETY: hit testing and the cut are synchronous. No catalog
+            // or drawing borrow survives into the change notification.
+            let (mut drawing, lib) = unsafe {
+                (
+                    PlanEdit::from_raw(plan()),
+                    PlanRef::from_raw(scene_library().data),
+                )
+            };
+            let Some(index) =
+                editor_wall_slot(drawing.view(), pos, fmax(14. / fmax(0.05, tool_zoom()), 8.))
+            else {
+                return;
+            };
+            if group_locked(
+                lib,
+                drawing.view(),
+                c"walls",
+                drawing.view().field(c"walls").at(index),
+            ) {
+                return;
+            }
+            let ok = cut_wall(&mut drawing, index, pos);
+            unsafe { changed(ok) };
+            return;
+        }
+        PLACE if !app().item.get().is_null() => {
+            if unsafe { electrical_place(pos) }
+                || !mark.current()
+                || app().tool.get() != PLACE
+                || app().item.get().is_null()
+            {
+                return;
+            }
+            let row = unsafe { place_item(pos) };
+            if row.is_null() || !mark.current() {
+                return;
+            }
+            row
+        }
+        PAINT_TOOL => {
+            unsafe { paint_click(pos) };
+            return;
+        }
+        TEXT_TOOL => {
+            let view = ViewMark::capture();
+            let level = unsafe { PlanRef::from_raw(plan()) }
+                .field(c"levels")
+                .at(mark.level)
+                .id()
+                .to_owned();
+            let mut text = json::Owned::empty_object();
+            let mut row = text.edit();
+            row.set_text(c"id", &entity_name(b'a'));
+            row.set_text(c"levelId", &level);
+            row.set_point(c"at", pos);
+            row.set_text(c"kind", c"text");
+            row.set_text(c"text", c"Text");
+            row.set_number(c"size", 8.);
+            let mut form = PropertyForm::new(wide_str!("Text Specification"));
+            form.add(
+                PropertyTarget::Item,
+                row.view(),
+                c"text",
+                wide_str!("Text"),
+                LABEL,
+            );
+            form.add(
+                PropertyTarget::Item,
+                row.view(),
+                c"size",
+                wide_str!("Text size"),
+                POSITIVE,
+            );
+            // Only the detached draft can be edited or discarded by this
+            // dialog. Reacquire the destination after every nested callback.
+            if !unsafe { form.edit_private(row) }
+                || !view.current()
+                || !mark.current()
+                || app().tool.get() != TEXT_TOOL
+                || unsafe { PlanRef::from_raw(plan()) }
+                    .field(c"levels")
+                    .at(mark.level)
+                    .id()
+                    != level.as_c_str()
+            {
+                return;
+            }
+            let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+            drawing.default_array(c"annotations");
+            let mut rows = drawing.field(c"annotations");
+            let index = rows.view().count();
+            if !rows.append_owned(text) {
+                return;
+            }
+            rows.at(index).as_mut_ptr()
+        }
+        WIRE => {
+            unsafe { wire_click(pos, keydown(16)) };
+            return;
+        }
+        _ => return,
+    };
+    // SAFETY: the new row belongs to this drawing and is no longer borrowed.
+    unsafe {
+        select_one(item);
+        changed(true);
     }
-    if t == PLACE && !app().item.get().is_null() {
-        if electrical_place(pos) {
-            return;
-        }
-        o = place_item(pos);
-        if o.is_null() {
-            return;
-        }
-    } else if t == PAINT_TOOL {
-        paint_click(pos);
-        return;
-    } else if t == TEXT_TOOL {
-        let Some(mark) = DrawingMark::capture() else {
-            return;
-        };
-        let level = PlanRef::from_raw(floor_data()).id().to_owned();
-        let mut text = json::Owned::empty_object();
-        let mut row = text.edit();
-        row.set_text(c"id", &entity_name(b'a'));
-        row.set_text(c"levelId", &level);
-        row.set_point(c"at", pos);
-        row.set_text(c"kind", c"text");
-        row.set_text(c"text", c"Text");
-        row.set_number(c"size", 8.);
-        let mut form = PropertyForm::new(wide_str!("Text Specification"));
-        form.add(
-            PropertyTarget::Item,
-            row.view(),
-            c"text",
-            wide_str!("Text"),
-            LABEL,
-        );
-        form.add(
-            PropertyTarget::Item,
-            row.view(),
-            c"size",
-            wide_str!("Text size"),
-            POSITIVE,
-        );
-        // Only the detached draft can be edited or discarded by this
-        // dialog. Reacquire the destination after every nested callback.
-        if !form.edit_private(row)
-            || !mark.current()
-            || app().tool.get() != TEXT_TOOL
-            || PlanRef::from_raw(floor_data()).id() != level.as_c_str()
-        {
-            return;
-        }
-        let mut drawing = PlanEdit::from_raw(plan());
-        drawing.default_array(c"annotations");
-        let mut rows = drawing.field(c"annotations");
-        let index = rows.view().count();
-        if !rows.append_owned(text) {
-            return;
-        }
-        o = rows.at(index).as_mut_ptr();
-    } else if t == WIRE {
-        wire_click(pos, keydown(16));
-        return;
-    } else {
-        return;
-    }
-    select_one(o);
-    changed(ok);
 }
 
 #[no_mangle]

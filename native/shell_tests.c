@@ -13450,6 +13450,12 @@ static int edit_point_elevation(HWND h) {
     inspector_change(h, 0, L"22 in");
     return IDOK;
 }
+static int remove_point_during_edit(HWND h) {
+    check_dimension(h, 0, 22);
+    inspector_change(h, 0, L"71 in");
+    remove_at(get(get(plan(), "terrain"), "points"), 0);
+    return IDOK;
+}
 static int verify_point_elevation(HWND h) {
     check_dimension(h, 0, 22);
     inspector_change(h, 0, L"47 in");
@@ -13503,6 +13509,13 @@ static void landscape_commands(void) {
     place_at(v(384, 288));
     Json *points = get(t, "points");
     CHECK(count(points) == 1 && num(at(points, 0), "z") == 22);
+    int before_elevation = app.doc.current;
+    Json *saved_point = copy(at(points, 0));
+    expect_inspector(L"Elevation Point", remove_point_during_edit);
+    place_at(v(385, 289));
+    CHECK(!count(points) && app.doc.current == before_elevation);
+    CHECK(site_default_elevation(v(385, 289)) == 22);
+    push(points, saved_point);
     expect_inspector(L"Elevation Point", verify_point_elevation);
     place_at(v(385, 289));
     CHECK(count(points) == 1 && num(at(points, 0), "z") == 47 && pt(at(points, 0), "p").x == 384);

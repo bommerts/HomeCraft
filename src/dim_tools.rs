@@ -715,10 +715,17 @@ pub unsafe extern "C" fn dim_draw(a: V, b: V) -> bool {
         return true;
     }
     if click && cmd == DIM_END {
-        let wall = unsafe { nearest_wall(raw, 12. / fmax(tool_zoom(), 0.02), null_mut()) };
         let result = unsafe {
             tool_input(|input| {
-                let w = input.drawing.field(c"walls").resolve_child(wall);
+                let index = nearest_wall_slot(
+                    input.drawing,
+                    input.level,
+                    editor.view.get() != PLAN_VIEW,
+                    raw,
+                    12. / input.zoom,
+                    None,
+                )?;
+                let w = input.drawing.field(c"walls").at(index);
                 end_dimension(input.drawing, Some(input.faces), w, raw)
             })
         };
