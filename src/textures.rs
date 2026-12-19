@@ -1,7 +1,10 @@
 use crate::*;
+pub(crate) const PICTURE_FILTER: &str = "Images (*.png, *.jpg, *.gif, *.bmp, *.tif, *.webp, *.svg)\0*.png;*.jpg;*.jpeg;*.gif;*.bmp;*.tif;*.tiff;*.webp;*.svg\0All files\0*.*\0";
+
 #[no_mangle]
 pub extern "C" fn picture_filter() -> *mut u16 {
-    return wide_ptr!("Images (*.png, *.jpg, *.gif, *.bmp, *.tif, *.webp, *.svg)\0*.png;*.jpg;*.jpeg;*.gif;*.bmp;*.tif;*.tiff;*.webp;*.svg\0All files\0*.*\0");
+    static FILTER: [u16; PICTURE_FILTER.len() + 1] = utf16(PICTURE_FILTER);
+    FILTER.as_ptr().cast_mut()
 }
 
 use crate::webp::{MemoryRows, NativeRows, RowSource};
@@ -842,6 +845,116 @@ pub unsafe extern "C" fn picture_jpeg(picture: *mut Json, pixels: *mut u8, w: i3
     embed_jpeg(PlanEdit::from_raw(picture), spec, &mut rows)
 }
 
+/// Inspect and decode from one read-only stream. The shell denies writers
+/// while this handle is open, including between the size and codec calls.
+pub(crate) struct PictureInput<'a> {
+    source: Com<IStream>,
+    _factory: std::marker::PhantomData<&'a Com<IWICImagingFactory>>,
+}
+
+impl<'a> PictureInput<'a> {
+    pub(crate) fn open(
+        path: &DrawingPath,
+        max_bytes: usize,
+        _factory: &ComRef<'a, IWICImagingFactory>,
+    ) -> Option<Self> {
+        if path.is_empty() {
+            return None;
+        }
+        let mut source = null_mut();
+        // SAFETY: DrawingPath owns its terminator, and the shell writes
+        // one stream reference for the lifetime of the borrowed apartment.
+        if unsafe { SHCreateStreamOnFileEx(path.as_ptr(), 32, 0, 0, null_mut(), &mut source) } < 0 {
+            return None;
+        }
+        let source = unsafe { Com::from_raw(source) }?;
+        let p = source.ptr();
+        let mut stat = std::mem::MaybeUninit::<tagSTATSTG>::uninit();
+        // SAFETY: Stat fills STATSTG on success. NONAME suppresses the
+        // allocated string. Only the initialized file size is read.
+        if unsafe { ((*(*p).lpVtbl).Stat)(p, stat.as_mut_ptr(), STATFLAG_NONAME as u32) } < 0 {
+            return None;
+        }
+        let bytes = unsafe { (*stat.as_ptr()).cbSize.QuadPart };
+        if !(1..=max_bytes as u64).contains(&bytes) {
+            return None;
+        }
+        Some(Self {
+            source,
+            _factory: std::marker::PhantomData,
+        })
+    }
+
+    pub(crate) fn source(&mut self) -> &mut Com<IStream> {
+        &mut self.source
+    }
+
+    fn decode(&mut self, factory: &Com<IWICImagingFactory>, limit: i32) -> Option<DecodedPicture> {
+        let mut decoder = null_mut();
+        let f = factory.ptr();
+        // SAFETY: the factory, shared apartment and open input survive
+        // both metadata inspection and the last frame read.
+        if unsafe {
+            ((*(*f).lpVtbl).CreateDecoderFromStream)(
+                f,
+                self.source.ptr(),
+                null_mut(),
+                WICDecodeMetadataCacheOnDemand,
+                &mut decoder,
+            )
+        } < 0
+        {
+            return None;
+        }
+        let decoder = unsafe { Com::from_raw(decoder) }?;
+        read_bitmap(factory, &decoder, limit)
+    }
+}
+
+fn picture_name_from_file(path: &[u16], fallback: &'static std::ffi::CStr) -> std::ffi::CString {
+    std::ffi::CString::new(String::from_utf16_lossy(path))
+        .ok()
+        .filter(|s| s.as_bytes().len() < 1024)
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
+/// The file, codec and all drawing resources are released before the
+/// caller installs the completed image in an editor or a pending draft.
+pub(crate) fn picture_from_file(
+    path: &DrawingPath,
+    limit: i32,
+    average: bool,
+) -> Option<(json::Owned, u32)> {
+    if path.is_empty() || !(1..=4096).contains(&limit) {
+        return None;
+    }
+    let _apartment = ComApartment::try_single_threaded()?;
+    // SAFETY: the apartment guard outlives the factory and all children.
+    let factory = unsafe { imaging_factory() }?;
+    let image = if path.has_extension(".svg") {
+        svg_pixels(factory.lend(), path, limit)?
+    } else {
+        PictureInput::open(path, 64 * 1024 * 1024, &factory.lend())?.decode(&factory, limit)?
+    };
+    let (w, h) = (image.width, image.height);
+    let mut spec = ImageSpec::new(w, h, PlanRef::empty())?;
+    spec.alpha = true;
+    let mut rows = MemoryRows::new(bgra_bytes(&image.pixels), w, h)?;
+    let mut data = json::Owned::empty_object();
+    if !embed_picture(data.edit(), &factory, spec, &mut rows) {
+        return None;
+    }
+    let name = picture_name_from_file(crate::files::path_leaf(path.units()), c"Imported image");
+    let mut info = data.edit();
+    info.set_text(c"name", &name);
+    info.set_number(c"width", f64::from(w));
+    info.set_number(c"height", f64::from(h));
+    Some((data, if average { image.average() } else { 0 }))
+}
+
+/// # Safety
+/// Supply a terminated path and an exclusive live picture object. The
+/// optional color output must be writable and distinct from that object.
 #[no_mangle]
 pub unsafe extern "C" fn import_picture(
     path: *mut u16,
@@ -849,66 +962,26 @@ pub unsafe extern "C" fn import_picture(
     limit: i32,
     average: *mut u32,
 ) -> bool {
-    let mut info: _WIN32_FILE_ATTRIBUTE_DATA = _WIN32_FILE_ATTRIBUTE_DATA::default();
-    if GetFileAttributesExW(path, GetFileExInfoStandard, &raw mut info as *mut c_void) == 0
-        || info.nFileSizeHigh != 0
-        || info.nFileSizeLow > 64u32 * 1024u32 * 1024u32
-    {
+    if picture.is_null() {
         return false;
     }
-    let Some(_apartment) = ComApartment::try_single_threaded() else {
+    let Some(path) = (unsafe { DrawingPath::from_native(path) }) else {
         return false;
     };
-    let Some(factory) = imaging_factory() else {
+    let _busy = EditorGuard::enter();
+    let Some((image, color)) = picture_from_file(&path, limit, !average.is_null()) else {
         return false;
     };
-    let extension = wcsrchr(path, 46);
-    let decoded = if !extension.is_null() && _wcsicmp(extension, wide_ptr!(".svg")) == 0 {
-        svg_pixels(factory.lend(), crate::files::wide_units(path), limit)
-    } else {
-        let mut decoder = null_mut();
-        if ((*(*factory.ptr()).lpVtbl).CreateDecoderFromFilename)(
-            factory.ptr(),
-            path,
-            null_mut(),
-            0x8000_0000,
-            WICDecodeMetadataCacheOnDemand,
-            &mut decoder,
-        ) < 0
-        {
-            return false;
-        }
-        let Some(decoder) = Com::from_raw(decoder) else {
-            return false;
-        };
-        read_bitmap(&factory, &decoder, limit)
-    };
-    let Some(mut image) = decoded else {
-        return false;
-    };
-    let (w, h) = (image.width, image.height);
-    let Some(mut spec) = ImageSpec::new(w, h, PlanRef::empty()) else {
-        return false;
-    };
-    spec.alpha = true;
-    let Some(mut rows) = MemoryRows::new(bgra_bytes(&image.pixels), w, h) else {
-        return false;
-    };
-    let name = crate::files::path_leaf(crate::files::wide_units(path));
-    let title = std::ffi::CString::new(String::from_utf16_lossy(name)).ok();
-    if !embed_picture(PlanEdit::from_raw(picture), &factory, spec, &mut rows) {
+    // SAFETY: the caller lends its output only for the final commit.
+    let mut target = unsafe { PlanEdit::from_raw(picture) };
+    if target.view().kind() != OBJECT {
         return false;
     }
-    let mut target = PlanEdit::from_raw(picture);
-    let title = title
-        .as_deref()
-        .filter(|s| s.to_bytes().len() < 1024)
-        .unwrap_or(c"Imported image");
-    target.set_text(c"name", title);
-    target.set_number(c"width", f64::from(w));
-    target.set_number(c"height", f64::from(h));
+    target.merge(image);
     if !average.is_null() {
-        average.write(image.average());
+        unsafe {
+            average.write(color);
+        }
     }
     true
 }
@@ -3895,58 +3968,50 @@ pub unsafe extern "C" fn read_hdr(
     true
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn import_hdr(path: *mut u16, img: *mut Json) -> bool {
+pub(crate) fn panorama_from_file(path: &DrawingPath) -> Option<json::Owned> {
     use std::io::Read;
     use std::os::windows::ffi::OsStringExt;
-    if path.is_null() {
-        return false;
-    }
-    let wide = std::slice::from_raw_parts(path, wcslen(path));
-    let source = std::ffi::OsString::from_wide(wide);
-    let Ok(file) = std::fs::File::open(&source) else {
-        return false;
-    };
-    let Ok(meta) = file.metadata() else {
-        return false;
-    };
-    let len = meta.len();
+    let file = std::fs::File::open(std::ffi::OsString::from_wide(path.units())).ok()?;
+    let len = file.metadata().ok()?.len();
     if !(16..=radiance::MAX_BYTES as u64).contains(&len) {
-        return false;
+        return None;
     }
     let mut data = Vec::new();
-    if data.try_reserve_exact(len as usize + 1).is_err()
-        || file.take(len + 1).read_to_end(&mut data).ok() != Some(len as usize)
-    {
-        return false;
+    data.try_reserve_exact(len as usize + 1).ok()?;
+    if file.take(len + 1).read_to_end(&mut data).ok()? != len as usize {
+        return None;
     }
-    let Some(image) = radiance::Image::parse(&data) else {
+    let image = radiance::Image::parse(&data)?;
+    image.decode(|_, _| {})?;
+    let mut img = json::Owned::empty_object();
+    if !embed_bytes(img.edit(), &data, b"data:application/octet-stream;base64,") {
+        return None;
+    }
+    let name = path.units().rsplit(|&c| c == 92).next().unwrap_or_default();
+    let mut target = img.edit();
+    target.set_text(c"name", &picture_name_from_file(name, c"Panorama"));
+    target.set_number(c"width", image.width as f64);
+    target.set_number(c"height", image.height as f64);
+    target.set_flag(c"hdr", true);
+    Some(img)
+}
+
+/// # Safety
+/// The input is terminated. The caller lends a live object for the
+/// completed panorama, with no other outstanding borrows.
+#[no_mangle]
+pub unsafe extern "C" fn import_hdr(path: *mut u16, img: *mut Json) -> bool {
+    let Some(path) = (unsafe { DrawingPath::from_native(path) }) else {
         return false;
     };
-    if image.decode(|_, _| {}).is_none() {
+    let Some(image) = panorama_from_file(&path) else {
+        return false;
+    };
+    let mut target = unsafe { PlanEdit::from_raw(img) };
+    if target.view().kind() != OBJECT {
         return false;
     }
-    let (w, h) = (image.width, image.height);
-    if !embed_bytes(
-        PlanEdit::from_raw(img),
-        &data,
-        b"data:application/octet-stream;base64,",
-    ) {
-        return false;
-    }
-    let name = wide.rsplit(|&c| c == 92).next().unwrap_or_default();
-    let title = std::ffi::CString::new(String::from_utf16_lossy(name)).ok();
-    let mut target = PlanEdit::from_raw(img);
-    target.set_text(
-        c"name",
-        title
-            .as_deref()
-            .filter(|s| s.to_bytes().len() < 1024)
-            .unwrap_or(c"Panorama"),
-    );
-    target.set_number(c"width", w as f64);
-    target.set_number(c"height", h as f64);
-    target.set_flag(c"hdr", true);
+    target.merge(image);
     true
 }
 

@@ -480,10 +480,17 @@ pub(crate) unsafe fn choose_file(
     let mut file = vec![0; DRAWING_PATH_UNITS];
     file[..suggested.len()].copy_from_slice(suggested);
     let _dialog = EditorGuard::enter();
+    // Opening pictures and backdrops accepts several extensions. An
+    // omitted default passes a null pointer to the common dialog.
+    let default_extension = if ext.len() == 1 {
+        null_mut()
+    } else {
+        ext.as_mut_ptr()
+    };
     if !native_file(
         file.as_mut_ptr(),
         save,
-        ext.as_mut_ptr(),
+        default_extension,
         filter.as_mut_ptr(),
     ) {
         return None;

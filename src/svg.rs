@@ -620,8 +620,10 @@ pub unsafe extern "C" fn svg_picture(
     let Some(factory) = (unsafe { ComRef::from_raw(factory) }) else {
         return false;
     };
-    let path = unsafe { crate::files::wide_units(path) };
-    let Some(image) = svg_pixels(factory, path, limit) else {
+    let Some(path) = (unsafe { DrawingPath::from_native(path) }) else {
+        return false;
+    };
+    let Some(image) = svg_pixels(factory, &path, limit) else {
         return false;
     };
     unsafe { image.write_native(pixels, width, height) }
@@ -660,39 +662,21 @@ fn svg_colors_preserve_transparent_and_opaque_pixels() {
 
 pub(crate) fn svg_pixels(
     factory: ComRef<'_, IWICImagingFactory>,
-    path: &[u16],
+    path: &DrawingPath,
     limit: i32,
 ) -> Option<DecodedPicture> {
-    if path.is_empty() || path.len() >= 32768 || path.contains(&0) || !(1..=4096).contains(&limit) {
+    if !(1..=4096).contains(&limit) {
         return None;
     }
-    let mut name = path.to_vec();
-    name.push(0);
-    let mut src = null_mut();
-    // SAFETY: the path is terminated and the shell returns a read-only
-    // stream. Deny writers until inspection and drawing are both complete.
-    if unsafe { SHCreateStreamOnFileEx(name.as_mut_ptr(), 32, 0, 0, null_mut(), &mut src) } < 0 {
-        return None;
-    }
-    let mut src = unsafe { Com::from_raw(src) }?;
-    let p = src.ptr();
-    let mut stat = std::mem::MaybeUninit::<tagSTATSTG>::uninit();
-    // SAFETY: Stat fills STATSTG on success. NONAME requests no allocated
-    // string. Only the file-size field of this output is read.
-    if unsafe { ((*(*p).lpVtbl).Stat)(p, stat.as_mut_ptr(), STATFLAG_NONAME as u32) } < 0 {
-        return None;
-    }
-    let bytes = unsafe { (*stat.as_ptr()).cbSize.QuadPart };
-    if !(1..=MAX_SVG_BYTES as u64).contains(&bytes) {
-        return None;
-    }
-    let size = svg_viewport(&mut src)?;
+    let mut input = PictureInput::open(path, MAX_SVG_BYTES, &factory)?;
+    let src = input.source();
+    let size = svg_viewport(src)?;
     let scale = (f64::from(limit) / f64::from(size.width.max(size.height))).min(1.);
     let w = (f64::from(size.width) * scale).round().max(1.) as i32;
     let h = (f64::from(size.height) * scale).round().max(1.) as i32;
     let mut image = DecodedPicture::blank(w, h)?;
     let mut target = VectorBitmap::new(factory, w, h)?;
-    target.render(&mut src, size, 0.)?;
+    target.render(src, size, 0.)?;
     target.copy(
         WICRect {
             X: 0,

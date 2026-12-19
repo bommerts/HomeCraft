@@ -945,9 +945,16 @@ static void svg_commands(const wchar_t *dir) {
                              "<!DOCTYPE svg><svg/>",
                              "<svg height=\"3\" width=\"10000001\"/>"};
     uint64_t stamp = json_stamp(0, o);
+    average = 0x123456;
+    CHECK(!import_picture(NULL, o, 128, &average));
+    CHECK(!import_picture(path, NULL, 128, &average));
+    CHECK(!import_picture(path, o, 0, &average));
+    CHECK(!import_picture(path, o, 4097, &average));
+    CHECK(average == 0x123456 && stamp == json_stamp(0, o));
     for (int i = 0; i < COUNT(invalid); i++) {
         CHECK(save_bytes(path, invalid[i]));
         CHECK(!import_picture(path, o, 128, &average) && stamp == json_stamp(0, o));
+        CHECK(average == 0x123456);
     }
     CHECK(DeleteFileW(path));
     drop(o);
