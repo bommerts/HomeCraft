@@ -5156,6 +5156,18 @@ static int back_to_auto(HWND h) {
     inspector_check(h, 0, true);
     return IDOK;
 }
+static int update_framing_during_dialog(HWND h) {
+    inspector_page(h, L"Floors and ceilings");
+    inspector_change(h, 3, L"19 in");
+    setnum(settings(plan()), "joistSpacing", 27);
+    return IDOK;
+}
+static int update_floor_during_dialog(HWND h) {
+    inspector_page(h, L"Floor");
+    inspector_change(h, 1, L"21 in");
+    setnum(ensure(floor_data(), "framing", OBJECT), "floorSpacing", 25);
+    return IDOK;
+}
 static int reset_level_framing(HWND h) {
     inspector_page(h, L"Floor");
     check_dimension(h, 1, 22);
@@ -5252,6 +5264,15 @@ static void framing_commands(void) {
     expect_inspector(L"Framing on This Floor", reset_level_framing);
     command(FRAME_LEVEL);
     CHECK(!get(floor_data(), "framing"));
+    step = app.doc.current;
+    expect_inspector(L"Build Framing", update_framing_during_dialog);
+    command(FRAMING_DEFAULTS);
+    check_ui_idle();
+    CHECK(app.doc.current == step && num(settings(plan()), "joistSpacing") == 27);
+    expect_inspector(L"Framing on This Floor", update_floor_during_dialog);
+    command(FRAME_LEVEL);
+    check_ui_idle();
+    CHECK(app.doc.current == step && num(get(floor_data(), "framing"), "floorSpacing") == 25);
     expect_prompt(L"Open Architect", L"Save changes", IDNO);
     command(NEW_PLAN);
 }

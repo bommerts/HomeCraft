@@ -169,60 +169,44 @@ pub extern "C" fn stock_depth(depth: f64) -> *mut Lumber {
     return std::ptr::from_ref(&sizes[best as usize]).cast_mut();
 }
 
-unsafe fn automatic_joist(level: *mut Json) -> *mut Lumber {
-    let depth: f64 = number(level, c"floorThickness".as_ptr().cast_mut(), 12.0f64);
-    {
-        let mut i: i32 = (((size_of::<[Lumber; 10]>() / size_of::<Lumber>()) as i32) - 1);
-        while i >= 7 {
-            if (sizes[i as usize].depth <= depth + 1e-06f64) {
-                return std::ptr::from_ref(&sizes[i as usize]).cast_mut();
-            }
-            i -= 1;
-        }
-    }
-    {
-        let mut i: i32 = 5;
-        while i >= 0 {
-            if (sizes[i as usize].depth <= (depth - 0.75f64) + 1e-06f64) {
-                return std::ptr::from_ref(&sizes[i as usize]).cast_mut();
-            }
-            i -= 1;
-        }
-    }
-    return lumber(c"2x4".as_ptr().cast_mut());
+fn automatic_joist(level: PlanRef<'_>) -> usize {
+    let depth = level.number(c"floorThickness", 12.);
+    (7..sizes.len())
+        .rev()
+        .find(|&i| sizes[i].depth <= depth + 1e-6)
+        .or_else(|| {
+            (0..6)
+                .rev()
+                .find(|&i| sizes[i].depth <= depth - 0.75 + 1e-6)
+        })
+        .unwrap_or(1)
 }
 
+pub(crate) fn joist_index(plan: PlanRef<'_>, level: PlanRef<'_>, ceiling: bool) -> usize {
+    let (size, fallback) = if ceiling {
+        (c"ceilingSize", c"ceilingJoistSize")
+    } else {
+        (c"floorSize", c"joistSize")
+    };
+    let local = level.field(c"framing").text(size);
+    let name = if local.is_empty() {
+        plan.settings().text(fallback)
+    } else {
+        local
+    };
+    stock_index(name).unwrap_or_else(|| if ceiling { 2 } else { automatic_joist(level) })
+}
+
+pub(crate) fn joist_size(plan: PlanRef<'_>, level: PlanRef<'_>, ceiling: bool) -> &'static Lumber {
+    &sizes[joist_index(plan, level, ceiling)]
+}
+
+/// # Safety
+/// Both nodes are readable. The result belongs to the read-only stock table.
 #[no_mangle]
 pub unsafe extern "C" fn joist_stock(p: *mut Json, level: *mut Json, ceiling: bool) -> *mut Lumber {
-    let cfg: *mut Json = get(level, c"framing".as_ptr().cast_mut());
-    let mut size: *mut i8 = text(
-        cfg,
-        if (ceiling as i32) != 0 {
-            c"ceilingSize".as_ptr().cast_mut()
-        } else {
-            c"floorSize".as_ptr().cast_mut()
-        },
-    );
-    if (*size) == 0 {
-        size = text(
-            settings(p),
-            if (ceiling as i32) != 0 {
-                c"ceilingJoistSize".as_ptr().cast_mut()
-            } else {
-                c"joistSize".as_ptr().cast_mut()
-            },
-        );
-    }
-    if (*size as i32) != 0
-        && !(strcmp(size, c"auto".as_ptr().cast_mut()) == 0)
-        && strcmp((*lumber(size)).size, size) == 0
-    {
-        return lumber(size);
-    }
-    if ceiling {
-        return lumber(c"2x6".as_ptr().cast_mut());
-    }
-    return automatic_joist(level);
+    let stock = unsafe { joist_size(PlanRef::from_raw(p), PlanRef::from_raw(level), ceiling) };
+    std::ptr::from_ref(stock).cast_mut()
 }
 
 fn header_stock_index(table: PlanRef<'_>, width: f64) -> usize {
@@ -2127,12 +2111,27 @@ pub unsafe extern "C" fn configure_framing(
             PlanRef::from_raw(once).duplicate(),
         )
     };
-    let mut drawing = unsafe { PlanEdit::from_raw(p) };
+    let once = once.as_ref().map_or(PlanRef::empty(), json::Owned::view);
+    unsafe { apply_framing(PlanEdit::from_raw(p), changes, once) }
+}
+
+fn build_level<'a>(once: PlanRef<'a>, group: i32) -> &'a CStr {
+    match group {
+        FRAME_FLOOR => once.text(c"floorLevel"),
+        FRAME_CEILING => once.text(c"ceilingLevel"),
+        _ => c"",
+    }
+}
+
+unsafe fn apply_framing(
+    mut drawing: PlanEdit<'_>,
+    changes: Option<json::Owned>,
+    once: PlanRef<'_>,
+) -> bool {
     let before = FRAME_GROUPS.map(|g| automatic_frame(drawing.view(), g));
     if let Some(changes) = changes {
         drawing.field(c"settings").merge(changes)
     }
-    let once = once.as_ref().map_or(PlanRef::empty(), json::Owned::view);
     let mut all = 0;
     for (group, was) in FRAME_GROUPS.into_iter().zip(before) {
         if automatic_frame(drawing.view(), group) {
@@ -2142,11 +2141,7 @@ pub unsafe extern "C" fn configure_framing(
         } else if was {
             all |= group as u32;
         } else if once.flag(group_name(group)) {
-            let target = match group {
-                FRAME_FLOOR => once.text(c"floorLevel"),
-                FRAME_CEILING => once.text(c"ceilingLevel"),
-                _ => c"",
-            };
+            let target = build_level(once, group);
             if target.is_empty() || target == c"all" {
                 all |= group as u32;
             } else {
@@ -2169,1000 +2164,902 @@ pub unsafe extern "C" fn configure_framing(
     all == 0 || unsafe { store_targets(&mut drawing, request) }.is_some()
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
 struct FrameEdit {
-    pub levels: *mut Json,
-    pub member_count: [i8; 96],
-    pub stored: [i8; 112],
-}
-impl Default for FrameEdit {
-    fn default() -> Self {
-        Self {
-            levels: null_mut(),
-            member_count: [0; 96],
-            stored: [0; 112],
-        }
-    }
+    mark: DrawingMark,
+    settings: json::Owned,
+    levels: json::Owned,
+    revisions: RefCell<json::Owned>,
+    busy: std::cell::Cell<bool>,
 }
 
-unsafe extern "C" fn edit_framing(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
-    let d: *mut FrameEdit = context as *mut FrameEdit;
-    let s: *mut Json = settings(plan());
-    let mut groups: [*mut i8; 4] = [
-        c"wall".as_ptr().cast_mut(),
-        c"floor".as_ptr().cast_mut(),
-        c"ceiling".as_ptr().cast_mut(),
-        c"roof".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let mut automatic: [i8; 64] = [0; 64];
-                let mut once: [i8; 64] = [0; 64];
-                let mut level: [i8; 64] = [0; 64];
-                snprintf(
-                    &raw mut automatic as *mut i8,
-                    size_of::<[i8; 64]>(),
-                    c"framingAuto.%s".as_ptr().cast_mut(),
-                    groups[i as usize],
-                );
-                snprintf(
-                    &raw mut once as *mut i8,
-                    size_of::<[i8; 64]>(),
-                    c"_once.%s".as_ptr().cast_mut(),
-                    groups[i as usize],
-                );
-                snprintf(
-                    &raw mut level as *mut i8,
-                    size_of::<[i8; 64]>(),
-                    c"_once.%sLevel".as_ptr().cast_mut(),
-                    groups[i as usize],
-                );
-                let enabled: bool = !option(
-                    changes,
-                    &raw mut automatic as *mut i8,
-                    option(
-                        get(s, c"framingAuto".as_ptr().cast_mut()),
-                        groups[i as usize],
-                        true,
-                    ),
-                );
-                enable_inspector_field(h, &raw mut once as *mut i8, enabled);
-                if i == 1 || i == 2 {
-                    enable_inspector_field(
-                        h,
-                        &raw mut level as *mut i8,
-                        (enabled as i32) != 0
-                            && (flag(changes, &raw mut once as *mut i8) as i32) != 0,
-                    );
-                }
-            }
-            i += 1;
-        }
+impl FrameEdit {
+    fn new(mark: DrawingMark, plan: PlanRef<'_>) -> Option<Self> {
+        Some(Self {
+            mark,
+            settings: plan.settings().duplicate()?,
+            levels: plan.field(c"levels").duplicate()?,
+            revisions: RefCell::new(json::Owned::empty_object()),
+            busy: std::cell::Cell::new(false),
+        })
     }
-    enable_inspector_field(
-        h,
-        c"lookoutSpacing".as_ptr().cast_mut(),
-        option(
-            changes,
-            c"lookouts".as_ptr().cast_mut(),
-            option(s, c"lookouts".as_ptr().cast_mut(), true),
-        ),
-    );
-    if flag(changes, c"_headers".as_ptr().cast_mut()) {
-        let mut initial = get(changes, c"headerTable".as_ptr().cast_mut());
-        if initial.is_null() {
-            initial = get(s, c"headerTable".as_ptr().cast_mut());
-        }
-        if let Some(table) = header_table(h, initial) {
-            PlanEdit::from_raw(changes).replace(c"headerTable", table);
-        }
+
+    fn unchanged(&self, plan: PlanRef<'_>) -> bool {
+        self.mark.matches(plan)
+            && self.settings.view().stamp(0) == plan.settings().stamp(0)
+            && self.levels.view().stamp(0) == plan.field(c"levels").stamp(0)
     }
-    if flag(changes, c"_editLevel".as_ptr().cast_mut()) {
-        let l: *mut Json = if !get(changes, c"_floor".as_ptr().cast_mut()).is_null() {
-            find_id(
-                get(plan(), c"levels".as_ptr().cast_mut()),
-                text(changes, c"_floor".as_ptr().cast_mut()),
-            )
+
+    fn floor_options(&self, plan: PlanRef<'_>, changes: PlanRef<'_>) -> Option<FloorSettings> {
+        let level = if changes.field(c"_floor").is_null() {
+            self.levels.view().at(app().level.get())
         } else {
-            floor_data()
+            self.levels.view().find_id(changes.text(c"_floor"))
         };
-        if l.is_null() {
-            return;
+        if level.is_null() {
+            return None;
         }
-        let prior: *mut Json = get((*d).levels, id(l));
-        let temp: *mut Json = copy(s);
-        {
-            let mut i: i32 = 0;
-            while i < count(changes) {
-                {
-                    let v0: *mut Json = at(changes, i);
-                    if (*(*v0).key as i32) != 95 {
-                        assign_property(temp, (*v0).key, copy(v0));
-                    }
-                }
-                i += 1;
+        let mut temp = self.settings.view().duplicate()?;
+        for value in changes.children() {
+            if let Some(key) = value.key().filter(|key| !key.to_bytes().starts_with(b"_")) {
+                temp.edit().copy_property(key, value);
             }
         }
-        let result: *mut Json = level_settings(
-            h,
-            l,
-            temp,
-            if !prior.is_null() {
-                prior
-            } else {
-                get(l, c"framing".as_ptr().cast_mut())
-            },
-        );
-        if !result.is_null() {
-            put((*d).levels, id(l), result);
+        let revisions = self.revisions.try_borrow().ok()?;
+        let prior = revisions.view().field(level.id());
+        let prior = if prior.is_null() {
+            level.field(c"framing")
+        } else {
+            prior
+        };
+        Some(FloorSettings::new(plan, level, temp.view(), prior))
+    }
+
+    fn apply_floors(&self, mut levels: PlanEdit<'_>) {
+        for result in self.revisions.borrow().view().children() {
+            let Some(id) = result.key() else { continue };
+            let index = levels
+                .view()
+                .children()
+                .position(|level| level.is(c"id", id));
+            if let Some(i) = index {
+                apply_level_framing(levels.at(i as i32), result);
+            }
         }
-        drop(temp);
     }
 }
 
-unsafe fn apply_level_framing(l: *mut Json, result: *mut Json) {
-    if count(result) != 0 {
-        put(l, c"framing".as_ptr().cast_mut(), copy(result));
-    } else {
-        unset(l, c"framing".as_ptr().cast_mut());
+/// # Safety
+/// Run on the registered inspector's thread. A nested editor can close
+/// the outer window or replace its drawing while processing messages.
+unsafe extern "C" fn edit_framing(h: *mut c_void, edits: *mut Json, token: *mut c_void) {
+    let Some(state) = InspectorContext::<FrameEdit>::lookup(token) else {
+        return;
+    };
+    let Some(ui) = InspectorUpdate::for_edit(h, edits, token) else {
+        return;
+    };
+    if !state.mark.current() || state.busy.get() {
+        return;
     }
+    let _busy = TemporaryCell::new(&state.busy, true);
+    let Some((enabled, lookouts, headers, floor)) = ui.edit(|changes| {
+        let changes = changes.view();
+        let settings = state.settings.view();
+        let auto = settings.field(c"framingAuto");
+        let enabled = [
+            (c"wall", c"framingAuto.wall", c"_once.wall", None),
+            (
+                c"floor",
+                c"framingAuto.floor",
+                c"_once.floor",
+                Some(c"_once.floorLevel"),
+            ),
+            (
+                c"ceiling",
+                c"framingAuto.ceiling",
+                c"_once.ceiling",
+                Some(c"_once.ceilingLevel"),
+            ),
+            (c"roof", c"framingAuto.roof", c"_once.roof", None),
+        ]
+        .map(|(key, path, once, level)| {
+            let manual = !changes.option(path, auto.option(key, true));
+            (once, manual, level, manual && changes.flag(once))
+        });
+        (
+            enabled,
+            changes.option(c"lookouts", settings.option(c"lookouts", true)),
+            changes.flag(c"_headers"),
+            changes.flag(c"_editLevel"),
+        )
+    }) else {
+        return;
+    };
+    for (once, manual, level, selected) in enabled {
+        ui.enable(once, manual);
+        if let Some(key) = level {
+            ui.enable(key, selected)
+        }
+    }
+    ui.enable(c"lookoutSpacing", lookouts);
+    if headers && ui.active() && state.mark.current() {
+        let Some(table) = ui.edit(|changes| {
+            let initial = changes.view().field(c"headerTable");
+            let initial = if initial.is_null() {
+                state.settings.view().field(c"headerTable")
+            } else {
+                initial
+            };
+            // SAFETY: the active drawing is used only to copy opening widths.
+            HeaderTable::new(
+                initial,
+                unsafe { PlanRef::from_raw(plan()) }.field(c"openings"),
+            )
+        }) else {
+            return;
+        };
+        if let Some(result) = unsafe { header_table(h, table) } {
+            if !state.mark.current() {
+                return;
+            }
+            ui.edit(|mut changes| changes.replace(c"headerTable", result));
+        }
+    }
+    if floor && ui.active() && state.mark.current() {
+        // SAFETY: no native calls until the dialog owns its fields.
+        let Some(dialog) = ui
+            .edit(|changes| {
+                state.floor_options(unsafe { PlanRef::from_raw(plan()) }, changes.view())
+            })
+            .flatten()
+        else {
+            return;
+        };
+        if let Some((id, result)) = unsafe { dialog.show(h) } {
+            if ui.active() && state.mark.current() {
+                state.revisions.borrow_mut().edit().replace(&id, result);
+            }
+        }
+    }
+}
+
+fn framing_choices(levels: PlanRef<'_>, all: bool) -> json::Owned {
+    let mut rows = json::Owned::empty_array();
+    let mut list = rows.edit();
+    let mut add = |id: &CStr, name: &CStr| {
+        let mut row = list.append_object();
+        row.set_text(c"label", name);
+        row.set_text(c"id", id);
+    };
+    if all {
+        add(c"all", c"All floors")
+    }
+    for l in levels.children() {
+        add(l.id(), l.text(c"name"))
+    }
+    rows
+}
+
+fn framing_options(levels: PlanRef<'_>, total: &CStr, stored: &CStr) -> InspectorFields {
+    let mut fields = InspectorFields::default();
+    fields
+        .add(
+            wide_str!("Automatic rebuild"),
+            c"framingAuto.wall",
+            wide_str!("Wall framing"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Automatic rebuild"),
+            c"framingAuto.floor",
+            wide_str!("Floor framing"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Automatic rebuild"),
+            c"framingAuto.ceiling",
+            wide_str!("Ceiling framing"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Automatic rebuild"),
+            c"framingAuto.roof",
+            wide_str!("Roof framing"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Automatic rebuild"),
+            c"_count",
+            wide_str!("Current members"),
+            READ_FIELD,
+        )
+        .options(total);
+    fields
+        .add(
+            wide_str!("Automatic rebuild"),
+            c"_stored",
+            wide_str!("Stored members"),
+            READ_FIELD,
+        )
+        .options(stored);
+    fields
+        .add(
+            wide_str!("Automatic rebuild"),
+            c"_floor",
+            wide_str!("Floor"),
+            CHOICE,
+        )
+        .items(framing_choices(levels, false));
+    fields
+        .add(
+            wide_str!("Automatic rebuild"),
+            c"_editLevel",
+            wide_str!("Floor and ceiling"),
+            ACTION_FIELD,
+        )
+        .options(c"Edit Framing...");
+    fields
+        .add(
+            wide_str!("Build framing once"),
+            c"_once.info",
+            wide_str!("Applies to"),
+            READ_FIELD,
+        )
+        .options(c"Framing with automatic rebuild off");
+    fields.add(
+        wide_str!("Build framing once"),
+        c"_once.wall",
+        wide_str!("Wall framing"),
+        CHECK_BOX,
+    );
+    fields.add(
+        wide_str!("Build framing once"),
+        c"_once.floor",
+        wide_str!("Floor framing"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Build framing once"),
+            c"_once.floorLevel",
+            wide_str!("Floor"),
+            CHOICE,
+        )
+        .items(framing_choices(levels, true));
+    fields.add(
+        wide_str!("Build framing once"),
+        c"_once.ceiling",
+        wide_str!("Ceiling framing"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Build framing once"),
+            c"_once.ceilingLevel",
+            wide_str!("Ceiling"),
+            CHOICE,
+        )
+        .items(framing_choices(levels, true));
+    fields.add(
+        wide_str!("Build framing once"),
+        c"_once.roof",
+        wide_str!("Roof framing"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Walls"),
+            c"studSpacing",
+            wide_str!("Stud spacing"),
+            POSITIVE,
+        )
+        .range(16., 8., 48.);
+    fields
+        .add(
+            wide_str!("Walls"),
+            c"exteriorStudSize",
+            wide_str!("Exterior studs"),
+            CHOICE,
+        )
+        .options(c"auto=Automatic|2x3|2x4|2x6|2x8|2x10|2x12");
+    fields
+        .add(
+            wide_str!("Walls"),
+            c"interiorStudSize",
+            wide_str!("Interior studs"),
+            CHOICE,
+        )
+        .options(c"auto=Automatic|2x3|2x4|2x6|2x8|2x10|2x12");
+    fields
+        .add(
+            wide_str!("Walls"),
+            c"topPlates",
+            wide_str!("Top plates"),
+            INTEGER,
+        )
+        .range(2., 1., 3.);
+    fields
+        .add(
+            wide_str!("Walls"),
+            c"bottomPlates",
+            wide_str!("Bottom plates"),
+            INTEGER,
+        )
+        .range(1., 1., 2.);
+    fields
+        .add(
+            wide_str!("Walls"),
+            c"headerPlies",
+            wide_str!("Header plies"),
+            INTEGER,
+        )
+        .range(2., 1., 4.);
+    fields
+        .add(
+            wide_str!("Walls"),
+            c"_headers",
+            wide_str!("Opening widths"),
+            ACTION_FIELD,
+        )
+        .options(c"Header Sizes...");
+    fields
+        .add(
+            wide_str!("Connections"),
+            c"wallCorners",
+            wide_str!("Corners"),
+            CHOICE,
+        )
+        .options(c"standard=Standard (3 studs)|reduced=Reduced (2 studs)");
+    fields
+        .add(
+            wide_str!("Connections"),
+            c"wallIntersections",
+            wide_str!("Intersections"),
+            CHOICE,
+        )
+        .options(c"standard=Standard (3 studs)|reduced=Reduced (2 studs)");
+    fields.add(
+        wide_str!("Connections"),
+        c"wallBlockingExt",
+        wide_str!("Exterior blocking"),
+        CHECK_BOX,
+    );
+    fields.add(
+        wide_str!("Connections"),
+        c"wallBlockingInt",
+        wide_str!("Interior blocking"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Floors and ceilings"),
+            c"frameFirstFloor",
+            wide_str!("Frame first floor"),
+            CHOICE,
+        )
+        .options(c"auto=Automatic|yes=Yes|no=No");
+    fields
+        .add(
+            wide_str!("Floors and ceilings"),
+            c"joistSize",
+            wide_str!("Floor joists"),
+            CHOICE,
+        )
+        .options(c"auto=Automatic|2x3|2x4|2x6|2x8|2x10|2x12|I-9.5|I-11.875|I-14|I-16");
+    fields
+        .add(
+            wide_str!("Floors and ceilings"),
+            c"ceilingJoistSize",
+            wide_str!("Ceiling joists"),
+            CHOICE,
+        )
+        .initial(2.)
+        .options(c"2x3|2x4|2x6|2x8|2x10|2x12|I-9.5|I-11.875|I-14|I-16");
+    fields
+        .add(
+            wide_str!("Floors and ceilings"),
+            c"joistSpacing",
+            wide_str!("Joist spacing"),
+            POSITIVE,
+        )
+        .range(16., 8., 48.);
+    fields
+        .add(
+            wide_str!("Floors and ceilings"),
+            c"bearJoists",
+            wide_str!("At supports"),
+            CHOICE,
+        )
+        .options(c"lap=Lap 8 inches|butt=Butt ends");
+    fields.add(
+        wide_str!("Floors and ceilings"),
+        c"floorFramingRef",
+        wide_str!("Use reference marker"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Floors and ceilings"),
+            c"rimJoists",
+            wide_str!("Rim joists"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Floors and ceilings"),
+            c"midspanBlocking",
+            wide_str!("Midspan blocking"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Roof"),
+            c"rafterSpacing",
+            wide_str!("Rafter spacing"),
+            POSITIVE,
+        )
+        .range(24., 8., 48.);
+    fields
+        .add(
+            wide_str!("Roof"),
+            c"trussChord",
+            wide_str!("Truss chords"),
+            CHOICE,
+        )
+        .initial(1.)
+        .options(c"2x3|2x4|2x6|2x8|2x10|2x12");
+    fields.add(
+        wide_str!("Roof"),
+        c"roofFramingRef",
+        wide_str!("Use reference marker"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Roof"),
+            c"collarTies",
+            wide_str!("Collar ties"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Roof"),
+            c"ridgeBoard",
+            wide_str!("Ridge board"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Roof"),
+            c"subfascia",
+            wide_str!("Subfascia"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Roof"),
+            c"lookouts",
+            wide_str!("Lookouts"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Roof"),
+            c"lookoutSpacing",
+            wide_str!("Lookout spacing"),
+            POSITIVE,
+        )
+        .range(24., 12., 48.);
+    fields
+        .add(
+            wide_str!("Drawn members"),
+            c"generalFramingSize",
+            wide_str!("General framing"),
+            CHOICE,
+        )
+        .initial(2.)
+        .options(c"2x3|2x4|2x6|2x8|2x10|2x12|I-9.5|I-11.875|I-14|I-16");
+    fields
+        .add(
+            wide_str!("Drawn members"),
+            c"roofBeamSize",
+            wide_str!("Roof beam"),
+            CHOICE,
+        )
+        .initial(4.)
+        .options(c"2x3|2x4|2x6|2x8|2x10|2x12");
+    fields
+        .add(
+            wide_str!("Drawn members"),
+            c"roofBeamPlies",
+            wide_str!("Roof beam plies"),
+            INTEGER,
+        )
+        .range(2., 1., 4.);
+    fields
+        .add(
+            wide_str!("Drawn members"),
+            c"blockingStyle",
+            wide_str!("Blocking pattern"),
+            CHOICE,
+        )
+        .initial(1.)
+        .options(c"inline=In line|stagger=Staggered");
+    fields
+}
+
+fn built_on_request(plan: PlanRef<'_>, once: PlanRef<'_>) -> bool {
+    plan.field(c"framingMembers").children().any(|member| {
+        let key = member.text(c"owner");
+        let group = frame_category(key);
+        if group >= FRAME_OTHER || !once.flag(group_name(group)) || automatic_frame(plan, group) {
+            return false;
+        }
+        let parent = frame_parent(plan, key);
+        if parent.is_null() || retained_frame(plan, group, parent) {
+            return false;
+        }
+        let level = build_level(once, group);
+        level.is_empty() || level == c"all" || level == parent.id()
+    })
 }
 
 unsafe fn framing_defaults() {
-    let p: *mut Json = plan();
-    let s: *mut Json = settings(p);
-    let draft: *mut Json = copy(s);
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let choices: *mut Json = node(ARRAY);
-    let floors: *mut Json = node(ARRAY);
-    let mut d: FrameEdit = FrameEdit {
-        levels: node(OBJECT),
-        ..Default::default()
+    let Some(mark) = DrawingMark::capture() else {
+        return;
     };
-    setstr(
-        list_row(choices, c"All floors".as_ptr().cast_mut(), null_mut::<i8>()),
-        c"id".as_ptr().cast_mut(),
-        c"all".as_ptr().cast_mut(),
-    );
+    let p = plan();
+    let (state, mut draft, mut fields) = {
+        // SAFETY: the editor owns the plan. No native view leaves this scope.
+        let drawing = unsafe { PlanRef::from_raw(p) };
+        let Some(state) = FrameEdit::new(mark, drawing).map(Rc::new) else {
+            return;
+        };
+        let Some(mut draft) = state.settings.view().duplicate() else {
+            return;
+        };
+        let levels = state.levels.view();
+        draft
+            .edit()
+            .set_text(c"_floor", levels.at(app().level.get()).id());
+        let (total, stored) = if visiting_specs() {
+            (CString::default(), CString::default())
+        } else {
+            let frame = unsafe { FrameParts::build(drawing, FRAME_EVERY as u32, false, None) };
+            let members = drawing.field(c"framingMembers");
+            let drawn = members
+                .children()
+                .filter(|item| item.text(c"owner").is_empty())
+                .count();
+            let frozen = members.count() as usize - drawn;
+            let suffix = if frame.limited() { " (partial)" } else { "" };
+            let count = frame.timbers().len();
+            (
+                CString::new(format!("{count}{suffix}")).unwrap(),
+                CString::new(format!("{frozen} built or retained, {drawn} drawn")).unwrap(),
+            )
+        };
+        let fields = framing_options(levels, &total, &stored);
+        (state, draft, fields)
+    };
+    let Some(context) = InspectorContext::register(state.clone()) else {
+        return;
+    };
+    let options=Inspector{
+        context:context.token(),on_edit:Some(edit_framing),
+        help:wide_ptr!("Choose which parts to rebuild automatically as you work. Use a one-time build to replace framing on demand. Retain Framing protects edited assemblies.\n\nJoists normally span the shorter distance between supports. Draw a Joist Direction line to set their direction."),
+        ..Inspector::default()
+    };
+    if !unsafe { fields.edit_using(wide_str!("Build Framing"), &mut draft, options) }
+        || !mark.current()
     {
-        let mut i: i32 = 0;
-        while i < count(levels) {
-            {
-                let l: *mut Json = at(levels, i);
-                setstr(
-                    list_row(
-                        choices,
-                        text(l, c"name".as_ptr().cast_mut()),
-                        null_mut::<i8>(),
-                    ),
-                    c"id".as_ptr().cast_mut(),
-                    id(l),
-                );
-                setstr(
-                    list_row(
-                        floors,
-                        text(l, c"name".as_ptr().cast_mut()),
-                        null_mut::<i8>(),
-                    ),
-                    c"id".as_ptr().cast_mut(),
-                    id(l),
-                );
-            }
-            i += 1;
-        }
+        return;
     }
-    setstr(draft, c"_floor".as_ptr().cast_mut(), level_id());
-    if !visiting_specs() {
-        let plan = PlanRef::from_raw(p);
-        let frame = FrameParts::build(plan, FRAME_EVERY as u32, false, None);
-        let (mut frozen, mut drawn) = (0, 0);
-        for item in plan.field(c"framingMembers").children() {
-            if item.text(c"owner").is_empty() {
-                drawn += 1
+    if !state.unchanged(unsafe { PlanRef::from_raw(p) }) {
+        return;
+    }
+    let once = draft.view().field(c"_once").duplicate();
+    draft.edit().unset(c"_once");
+    draft.edit().unset(c"_floor");
+    let once = once.as_ref().map_or(PlanRef::empty(), json::Owned::view);
+    // SAFETY: the original drawing is still current. Clear selection
+    // before replacing any members, then end the edit before prompting.
+    let ok = unsafe {
+        select_one(null_mut());
+        let mut drawing = PlanEdit::from_raw(p);
+        state.apply_floors(drawing.field(c"levels"));
+        apply_framing(drawing, Some(draft), once)
+    };
+    let three = app().view.get() != PLAN_VIEW;
+    let prompt = ok && once.count() != 0 && !visiting_specs() && {
+        let drawing = unsafe { PlanRef::from_raw(p) };
+        built_on_request(drawing, once) && !layer_visible(drawing, c"framing", three)
+    };
+    if prompt {
+        let answer = unsafe {
+            native_prompt(
+                app().main.get(),
+                wide_ptr!("Framing is hidden in this view. Turn on the framing layers?"),
+                wide_ptr!("Build Framing"),
+                36,
+            )
+        };
+        if !mark.current() {
+            return;
+        }
+        if answer == 6 {
+            if three {
+                unsafe { PlanEdit::from_raw(p) }
+                    .ensure_object(c"layers3d")
+                    .set_flag(c"framing", true)
             } else {
-                frozen += 1
+                unsafe { frame_overlay(true) }
             }
         }
-        let suffix = if frame.limited() { " (partial)" } else { "" };
-        let total = frame.timbers().len();
-        let count = CString::new(format!("{total}{suffix}")).unwrap();
-        let summary = CString::new(format!("{frozen} built or retained, {drawn} drawn")).unwrap();
-        copy_label(&mut d.member_count, &count);
-        copy_label(&mut d.stored, &summary);
     }
-    let mut fields: [Setting; 46] = [
-        Setting {
-            page: wide_ptr!("Automatic rebuild"),
-            path: c"framingAuto.wall".as_ptr().cast_mut(),
-            label: wide_ptr!("Wall framing"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Automatic rebuild"),
-            path: c"framingAuto.floor".as_ptr().cast_mut(),
-            label: wide_ptr!("Floor framing"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Automatic rebuild"),
-            path: c"framingAuto.ceiling".as_ptr().cast_mut(),
-            label: wide_ptr!("Ceiling framing"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Automatic rebuild"),
-            path: c"framingAuto.roof".as_ptr().cast_mut(),
-            label: wide_ptr!("Roof framing"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Automatic rebuild"),
-            path: c"_count".as_ptr().cast_mut(),
-            label: wide_ptr!("Current members"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut d.member_count as *mut i8,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Automatic rebuild"),
-            path: c"_stored".as_ptr().cast_mut(),
-            label: wide_ptr!("Stored members"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut d.stored as *mut i8,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Automatic rebuild"),
-            path: c"_floor".as_ptr().cast_mut(),
-            label: wide_ptr!("Floor"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: floors,
-        },
-        Setting {
-            page: wide_ptr!("Automatic rebuild"),
-            path: c"_editLevel".as_ptr().cast_mut(),
-            label: wide_ptr!("Floor and ceiling"),
-            type_: ACTION_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"Edit Framing...".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Build framing once"),
-            path: c"_once.info".as_ptr().cast_mut(),
-            label: wide_ptr!("Applies to"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"Framing with automatic rebuild off".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Build framing once"),
-            path: c"_once.wall".as_ptr().cast_mut(),
-            label: wide_ptr!("Wall framing"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Build framing once"),
-            path: c"_once.floor".as_ptr().cast_mut(),
-            label: wide_ptr!("Floor framing"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Build framing once"),
-            path: c"_once.floorLevel".as_ptr().cast_mut(),
-            label: wide_ptr!("Floor"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: choices,
-        },
-        Setting {
-            page: wide_ptr!("Build framing once"),
-            path: c"_once.ceiling".as_ptr().cast_mut(),
-            label: wide_ptr!("Ceiling framing"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Build framing once"),
-            path: c"_once.ceilingLevel".as_ptr().cast_mut(),
-            label: wide_ptr!("Ceiling"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: choices,
-        },
-        Setting {
-            page: wide_ptr!("Build framing once"),
-            path: c"_once.roof".as_ptr().cast_mut(),
-            label: wide_ptr!("Roof framing"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Walls"),
-            path: c"studSpacing".as_ptr().cast_mut(),
-            label: wide_ptr!("Stud spacing"),
-            type_: POSITIVE,
-            initial: 16.0f64,
-            min: 8.0f64,
-            max: 48.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Walls"),
-            path: c"exteriorStudSize".as_ptr().cast_mut(),
-            label: wide_ptr!("Exterior studs"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"auto=Automatic|2x3|2x4|2x6|2x8|2x10|2x12"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Walls"),
-            path: c"interiorStudSize".as_ptr().cast_mut(),
-            label: wide_ptr!("Interior studs"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"auto=Automatic|2x3|2x4|2x6|2x8|2x10|2x12"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Walls"),
-            path: c"topPlates".as_ptr().cast_mut(),
-            label: wide_ptr!("Top plates"),
-            type_: INTEGER,
-            initial: 2.0f64,
-            min: 1.0f64,
-            max: 3.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Walls"),
-            path: c"bottomPlates".as_ptr().cast_mut(),
-            label: wide_ptr!("Bottom plates"),
-            type_: INTEGER,
-            initial: 1.0f64,
-            min: 1.0f64,
-            max: 2.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Walls"),
-            path: c"headerPlies".as_ptr().cast_mut(),
-            label: wide_ptr!("Header plies"),
-            type_: INTEGER,
-            initial: 2.0f64,
-            min: 1.0f64,
-            max: 4.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Walls"),
-            path: c"_headers".as_ptr().cast_mut(),
-            label: wide_ptr!("Opening widths"),
-            type_: ACTION_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"Header Sizes...".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Connections"),
-            path: c"wallCorners".as_ptr().cast_mut(),
-            label: wide_ptr!("Corners"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"standard=Standard (3 studs)|reduced=Reduced (2 studs)"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Connections"),
-            path: c"wallIntersections".as_ptr().cast_mut(),
-            label: wide_ptr!("Intersections"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"standard=Standard (3 studs)|reduced=Reduced (2 studs)"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Connections"),
-            path: c"wallBlockingExt".as_ptr().cast_mut(),
-            label: wide_ptr!("Exterior blocking"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Connections"),
-            path: c"wallBlockingInt".as_ptr().cast_mut(),
-            label: wide_ptr!("Interior blocking"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Floors and ceilings"),
-            path: c"frameFirstFloor".as_ptr().cast_mut(),
-            label: wide_ptr!("Frame first floor"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"auto=Automatic|yes=Yes|no=No".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Floors and ceilings"),
-            path: c"joistSize".as_ptr().cast_mut(),
-            label: wide_ptr!("Floor joists"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"auto=Automatic|2x3|2x4|2x6|2x8|2x10|2x12|I-9.5|I-11.875|I-14|I-16"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Floors and ceilings"),
-            path: c"ceilingJoistSize".as_ptr().cast_mut(),
-            label: wide_ptr!("Ceiling joists"),
-            type_: CHOICE,
-            initial: 2.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"2x3|2x4|2x6|2x8|2x10|2x12|I-9.5|I-11.875|I-14|I-16"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Floors and ceilings"),
-            path: c"joistSpacing".as_ptr().cast_mut(),
-            label: wide_ptr!("Joist spacing"),
-            type_: POSITIVE,
-            initial: 16.0f64,
-            min: 8.0f64,
-            max: 48.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Floors and ceilings"),
-            path: c"bearJoists".as_ptr().cast_mut(),
-            label: wide_ptr!("At supports"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"lap=Lap 8 inches|butt=Butt ends".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Floors and ceilings"),
-            path: c"floorFramingRef".as_ptr().cast_mut(),
-            label: wide_ptr!("Use reference marker"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Floors and ceilings"),
-            path: c"rimJoists".as_ptr().cast_mut(),
-            label: wide_ptr!("Rim joists"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Floors and ceilings"),
-            path: c"midspanBlocking".as_ptr().cast_mut(),
-            label: wide_ptr!("Midspan blocking"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Roof"),
-            path: c"rafterSpacing".as_ptr().cast_mut(),
-            label: wide_ptr!("Rafter spacing"),
-            type_: POSITIVE,
-            initial: 24.0f64,
-            min: 8.0f64,
-            max: 48.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Roof"),
-            path: c"trussChord".as_ptr().cast_mut(),
-            label: wide_ptr!("Truss chords"),
-            type_: CHOICE,
-            initial: 1.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"2x3|2x4|2x6|2x8|2x10|2x12".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Roof"),
-            path: c"roofFramingRef".as_ptr().cast_mut(),
-            label: wide_ptr!("Use reference marker"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Roof"),
-            path: c"collarTies".as_ptr().cast_mut(),
-            label: wide_ptr!("Collar ties"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Roof"),
-            path: c"ridgeBoard".as_ptr().cast_mut(),
-            label: wide_ptr!("Ridge board"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Roof"),
-            path: c"subfascia".as_ptr().cast_mut(),
-            label: wide_ptr!("Subfascia"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Roof"),
-            path: c"lookouts".as_ptr().cast_mut(),
-            label: wide_ptr!("Lookouts"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Roof"),
-            path: c"lookoutSpacing".as_ptr().cast_mut(),
-            label: wide_ptr!("Lookout spacing"),
-            type_: POSITIVE,
-            initial: 24.0f64,
-            min: 12.0f64,
-            max: 48.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Drawn members"),
-            path: c"generalFramingSize".as_ptr().cast_mut(),
-            label: wide_ptr!("General framing"),
-            type_: CHOICE,
-            initial: 2.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"2x3|2x4|2x6|2x8|2x10|2x12|I-9.5|I-11.875|I-14|I-16"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Drawn members"),
-            path: c"roofBeamSize".as_ptr().cast_mut(),
-            label: wide_ptr!("Roof beam"),
-            type_: CHOICE,
-            initial: 4.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"2x3|2x4|2x6|2x8|2x10|2x12".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Drawn members"),
-            path: c"roofBeamPlies".as_ptr().cast_mut(),
-            label: wide_ptr!("Roof beam plies"),
-            type_: INTEGER,
-            initial: 2.0f64,
-            min: 1.0f64,
-            max: 4.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Drawn members"),
-            path: c"blockingStyle".as_ptr().cast_mut(),
-            label: wide_ptr!("Blocking pattern"),
-            type_: CHOICE,
-            initial: 1.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"inline=In line|stagger=Staggered".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-    ];
-    let mut ui: Inspector = Inspector { title: wide_ptr!("Build Framing"), target: draft, fields:   &raw mut fields  as *mut Setting , count: ((size_of::<[Setting; 46]>() / size_of::<Setting>()) as i32), context:   &raw mut d  as *mut c_void , on_edit:  Some(edit_framing), help: wide_ptr!("Choose which parts to rebuild automatically as you work. Use a one-time build to replace framing on demand. Retain Framing protects edited assemblies.\n\nJoists normally span the shorter distance between supports. Draw a Joist Direction line to set their direction."), ..Default::default() };
-    if inspect_settings(&raw mut ui) {
-        let once: *mut Json = copy(get(draft, c"_once".as_ptr().cast_mut()));
-        unset(draft, c"_once".as_ptr().cast_mut());
-        unset(draft, c"_floor".as_ptr().cast_mut());
-        {
-            let mut i: i32 = 0;
-            while i < count(d.levels) {
-                {
-                    let result: *mut Json = at(d.levels, i);
-                    apply_level_framing(find_id(levels, (*result).key), result);
-                }
-                i += 1;
-            }
-        }
-        select_one(null_mut::<Json>());
-        let ok: bool = configure_framing(p, draft, once);
-        if (ok as i32) != 0 && count(once) != 0 && !visiting_specs() {
-            let mut built: bool = false;
-            let stored: *mut Json = get(p, c"framingMembers".as_ptr().cast_mut());
-            {
-                let mut i: i32 = 0;
-                'cycle4: while i < count(stored) {
-                    {
-                        let owner: *mut i8 = text(at(stored, i), c"owner".as_ptr().cast_mut());
-                        let group: i32 = group_id(owner);
-                        if group >= FRAME_OTHER
-                            || !flag(once, frame_group(group))
-                            || (frame_auto(p, group) as i32) != 0
-                        {
-                            {
-                                i += 1;
-                                continue 'cycle4;
-                            }
-                        }
-                        let parent: *mut Json = parent_object(p, owner);
-                        if !parent.is_null() && !frame_retained(p, group, parent) {
-                            let which: *mut i8 = if group == FRAME_FLOOR {
-                                text(once, c"floorLevel".as_ptr().cast_mut())
-                            } else {
-                                (if group == FRAME_CEILING {
-                                    text(once, c"ceilingLevel".as_ptr().cast_mut())
-                                } else {
-                                    c"".as_ptr().cast_mut()
-                                })
-                            };
-                            if (*which) == 0
-                                || strcmp(which, c"all".as_ptr().cast_mut()) == 0
-                                || strcmp(which, id(parent)) == 0
-                            {
-                                built = true;
-                                break 'cycle4;
-                            }
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            let three: bool = app().view.get() != PLAN_VIEW;
-            if (built as i32) != 0
-                && !visible(p, c"framing".as_ptr().cast_mut(), three)
-                && native_prompt(
-                    app().main.get(),
-                    wide_ptr!("Framing is hidden in this view. Turn on the framing layers?"),
-                    wide_ptr!("Build Framing"),
-                    (4 | 32) as u32,
-                ) == 6
-            {
-                if three {
-                    setbool(
-                        ensure(p, c"layers3d".as_ptr().cast_mut(), OBJECT),
-                        c"framing".as_ptr().cast_mut(),
-                        true,
-                    );
-                } else {
-                    frame_overlay(true);
-                }
-            }
-        }
-        changed(ok);
-        drop(once);
-    }
-    drop(d.levels);
-    drop(draft);
-    drop(floors);
-    drop(choices);
+    unsafe { changed(ok) }
 }
 
-unsafe fn level_settings(
-    owner: *mut c_void,
-    l: *mut Json,
-    s: *mut Json,
-    prior: *mut Json,
-) -> *mut Json {
-    let mut draft: *mut Json = if !prior.is_null() && (*prior).kind == OBJECT {
-        copy(prior)
-    } else {
-        node(OBJECT)
-    };
-    let defaults: *mut Json = node(OBJECT);
-    let mut source: [*mut i8; 4] = [
-        c"joistSize".as_ptr().cast_mut(),
-        c"ceilingJoistSize".as_ptr().cast_mut(),
-        c"bearJoists".as_ptr().cast_mut(),
-        c"bearJoists".as_ptr().cast_mut(),
-    ];
-    let mut keys: [*mut i8; 4] = [
-        c"floorSize".as_ptr().cast_mut(),
-        c"ceilingSize".as_ptr().cast_mut(),
-        c"floorBear".as_ptr().cast_mut(),
-        c"ceilingBear".as_ptr().cast_mut(),
-    ];
-    let mut fallback: [*mut i8; 4] = [
-        c"auto".as_ptr().cast_mut(),
-        c"2x6".as_ptr().cast_mut(),
-        c"lap".as_ptr().cast_mut(),
-        c"lap".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-            setstr(
-                defaults,
-                keys[i as usize],
-                if (*text(s, source[i as usize]) as i32) != 0 {
-                    text(s, source[i as usize])
-                } else {
-                    fallback[i as usize]
-                },
-            );
-            i += 1;
+/// All fields of a floor edit are independent of the drawing before
+/// Windows receives the dialog, including the inherited choice strings.
+struct FloorSettings {
+    id: CString,
+    title: Vec<u16>,
+    fields: InspectorFields,
+    defaults: json::Owned,
+    initial: [(&'static CStr, f64); 6],
+    draft: json::Owned,
+}
+
+impl FloorSettings {
+    fn new(plan: PlanRef<'_>, level: PlanRef<'_>, s: PlanRef<'_>, prior: PlanRef<'_>) -> Self {
+        let draft = if prior.kind() == OBJECT {
+            prior.duplicate().unwrap()
+        } else {
+            json::Owned::empty_object()
+        };
+        let mut defaults = json::Owned::empty_object();
+        for (key, source, fallback) in [
+            (c"floorSize", c"joistSize", c"auto"),
+            (c"ceilingSize", c"ceilingJoistSize", c"2x6"),
+            (c"floorBear", c"bearJoists", c"lap"),
+            (c"ceilingBear", c"bearJoists", c"lap"),
+        ] {
+            let value = s.text(source);
+            defaults
+                .edit()
+                .set_text(key, if value.is_empty() { fallback } else { value });
+        }
+        let mut name = [0u16; 160];
+        write_wide(&mut name, level.text(c"name"));
+        let title = "Framing on This Floor ("
+            .encode_utf16()
+            .chain(wide_content(&name).iter().copied())
+            .chain([b')' as u16, 0])
+            .collect();
+        let depth = plan_length_text(plan, level.number(c"floorThickness", 12.));
+        let stock = automatic_joist(level);
+        let size = if sizes[stock].nominal == 0 {
+            beam_label(sizes[stock].depth)
+        } else {
+            STOCK_NAMES[stock]
+        };
+        let description =
+            CString::new(format!("{depth}, automatic {}", size.to_string_lossy())).unwrap();
+        let spacing = s.number(c"joistSpacing", 16.);
+        let reference = s.flag(c"floorFramingRef");
+        let rims = s.option(c"rimJoists", true);
+        let blocking = s.option(c"midspanBlocking", true);
+        let mut fields = InspectorFields::default();
+        fields
+            .add(
+                wide_str!("Floor"),
+                c"floorSize",
+                wide_str!("Joists"),
+                CHOICE,
+            )
+            .options(c"auto=Automatic|2x3|2x4|2x6|2x8|2x10|2x12|I-9.5|I-11.875|I-14|I-16");
+        fields
+            .add(
+                wide_str!("Floor"),
+                c"floorSpacing",
+                wide_str!("Spacing"),
+                POSITIVE,
+            )
+            .range(spacing, 8., 48.);
+        fields
+            .add(
+                wide_str!("Floor"),
+                c"floorBear",
+                wide_str!("At supports"),
+                CHOICE,
+            )
+            .options(c"lap=Lap 8 inches|butt=Butt ends");
+        fields
+            .add(
+                wide_str!("Floor"),
+                c"floorRef",
+                wide_str!("Use reference marker"),
+                CHECK_BOX,
+            )
+            .initial(f64::from(reference));
+        fields
+            .add(
+                wide_str!("Floor"),
+                c"rims",
+                wide_str!("Rim joists"),
+                CHECK_BOX,
+            )
+            .initial(f64::from(rims));
+        fields
+            .add(
+                wide_str!("Floor"),
+                c"blocking",
+                wide_str!("Midspan blocking"),
+                CHECK_BOX,
+            )
+            .initial(f64::from(blocking));
+        fields
+            .add(
+                wide_str!("Floor"),
+                c"_structure",
+                wide_str!("Floor structure"),
+                READ_FIELD,
+            )
+            .options(&description);
+        fields
+            .add(
+                wide_str!("Ceiling"),
+                c"ceilingSize",
+                wide_str!("Joists"),
+                CHOICE,
+            )
+            .initial(3.)
+            .options(c"auto=Automatic|2x3|2x4|2x6|2x8|2x10|2x12|I-9.5|I-11.875|I-14|I-16");
+        fields
+            .add(
+                wide_str!("Ceiling"),
+                c"ceilingSpacing",
+                wide_str!("Spacing"),
+                POSITIVE,
+            )
+            .range(spacing, 8., 48.);
+        fields
+            .add(
+                wide_str!("Ceiling"),
+                c"ceilingBear",
+                wide_str!("At supports"),
+                CHOICE,
+            )
+            .options(c"lap=Lap 8 inches|butt=Butt ends");
+        fields
+            .add(
+                wide_str!("Ceiling"),
+                c"ceilingRef",
+                wide_str!("Use reference marker"),
+                CHECK_BOX,
+            )
+            .initial(f64::from(reference));
+        fields.add(
+            wide_str!("Reset"),
+            c"reset",
+            wide_str!("Use plan defaults"),
+            CHECK_BOX,
+        );
+        let initial = [
+            (c"floorSpacing", spacing),
+            (c"ceilingSpacing", spacing),
+            (c"floorRef", f64::from(reference)),
+            (c"ceilingRef", f64::from(reference)),
+            (c"rims", f64::from(rims)),
+            (c"blocking", f64::from(blocking)),
+        ];
+        Self {
+            id: level.id().to_owned(),
+            title,
+            fields,
+            defaults,
+            initial,
+            draft,
         }
     }
-    let mut description: [i8; 128] = [0; 128];
-    let mut depth: [i8; 64] = [0; 64];
-    plan_length(
-        &raw mut depth as *mut i8,
-        number(l, c"floorThickness".as_ptr().cast_mut(), 12.0f64),
-        plan(),
-    );
-    let auto_size: *mut Lumber = automatic_joist(l);
-    snprintf(
-        &raw mut description as *mut i8,
-        size_of::<[i8; 128]>(),
-        c"%s, automatic %s".as_ptr().cast_mut(),
-        &raw mut depth as *mut i8,
-        stock_label(auto_size),
-    );
-    let mut fields: [Setting; 12] = [
-        Setting {
-            page: wide_ptr!("Floor"),
-            path: c"floorSize".as_ptr().cast_mut(),
-            label: wide_ptr!("Joists"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"auto=Automatic|2x3|2x4|2x6|2x8|2x10|2x12|I-9.5|I-11.875|I-14|I-16"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Floor"),
-            path: c"floorSpacing".as_ptr().cast_mut(),
-            label: wide_ptr!("Spacing"),
-            type_: POSITIVE,
-            initial: number(s, c"joistSpacing".as_ptr().cast_mut(), 16.0f64),
-            min: 8.0f64,
-            max: 48.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Floor"),
-            path: c"floorBear".as_ptr().cast_mut(),
-            label: wide_ptr!("At supports"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"lap=Lap 8 inches|butt=Butt ends".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Floor"),
-            path: c"floorRef".as_ptr().cast_mut(),
-            label: wide_ptr!("Use reference marker"),
-            type_: CHECK_BOX,
-            initial: flag(s, c"floorFramingRef".as_ptr().cast_mut()) as i32 as f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Floor"),
-            path: c"rims".as_ptr().cast_mut(),
-            label: wide_ptr!("Rim joists"),
-            type_: CHECK_BOX,
-            initial: option(s, c"rimJoists".as_ptr().cast_mut(), true) as i32 as f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Floor"),
-            path: c"blocking".as_ptr().cast_mut(),
-            label: wide_ptr!("Midspan blocking"),
-            type_: CHECK_BOX,
-            initial: option(s, c"midspanBlocking".as_ptr().cast_mut(), true) as i32 as f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Floor"),
-            path: c"_structure".as_ptr().cast_mut(),
-            label: wide_ptr!("Floor structure"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut description as *mut i8,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Ceiling"),
-            path: c"ceilingSize".as_ptr().cast_mut(),
-            label: wide_ptr!("Joists"),
-            type_: CHOICE,
-            initial: 3.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"auto=Automatic|2x3|2x4|2x6|2x8|2x10|2x12|I-9.5|I-11.875|I-14|I-16"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Ceiling"),
-            path: c"ceilingSpacing".as_ptr().cast_mut(),
-            label: wide_ptr!("Spacing"),
-            type_: POSITIVE,
-            initial: number(s, c"joistSpacing".as_ptr().cast_mut(), 16.0f64),
-            min: 8.0f64,
-            max: 48.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Ceiling"),
-            path: c"ceilingBear".as_ptr().cast_mut(),
-            label: wide_ptr!("At supports"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"lap=Lap 8 inches|butt=Butt ends".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Ceiling"),
-            path: c"ceilingRef".as_ptr().cast_mut(),
-            label: wide_ptr!("Use reference marker"),
-            type_: CHECK_BOX,
-            initial: flag(s, c"floorFramingRef".as_ptr().cast_mut()) as i32 as f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Reset"),
-            path: c"reset".as_ptr().cast_mut(),
-            label: wide_ptr!("Use plan defaults"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-    ];
-    let mut caption: [u16; 256] = [0; 256];
-    let mut name: [u16; 160] = [0; 160];
-    write_wide(&mut name, PlanRef::from_raw(l).text(c"name"));
-    swprintf(
-        &raw mut caption as *mut u16,
-        (((size_of::<[u16; 256]>() / size_of::<u16>()) as i32) as usize),
-        wide_ptr!("Framing on This Floor (%ls)"),
-        &raw mut name as *mut u16,
-    );
-    let mut ui: Inspector = Inspector {
-        title: &raw mut caption as *mut u16,
-        target: draft,
-        fields: &raw mut fields as *mut Setting,
-        count: ((size_of::<[Setting; 12]>() / size_of::<Setting>()) as i32),
-        owner: owner,
-        defaults: defaults,
-        ..Default::default()
-    };
-    let ok: bool = inspect_settings(&raw mut ui);
-    if !ok || (flag(draft, c"reset".as_ptr().cast_mut()) as i32) != 0 {
-        drop(draft);
-        draft = (if (ok as i32) != 0 {
-            node(OBJECT)
-        } else {
-            null_mut::<Json>()
-        });
-    } else {
-        unset(draft, c"reset".as_ptr().cast_mut());
-        {
-            let mut i: i32 = 0;
-            'cycle2: while (i < ((size_of::<[Setting; 12]>() / size_of::<Setting>()) as i32)) {
-                {
-                    let f: *mut Setting = (&raw mut fields as *mut Setting).offset(i as isize);
-                    let v0: *mut Json = get(draft, (*f).path);
-                    if v0.is_null() || (*f).type_ == READ_FIELD {
-                        {
-                            i += 1;
-                            continue 'cycle2;
-                        }
-                    }
-                    let inherited: bool = (if (*f).type_ == CHOICE {
-                        (is(defaults, (*f).path, str(v0)) as i32)
-                    } else {
-                        (((*v0).number == (*f).initial) as i32)
-                    }) != 0;
-                    if inherited {
-                        unset(draft, (*f).path);
-                    }
+
+    fn finish(mut self) -> json::Owned {
+        if self.draft.view().flag(c"reset") {
+            return json::Owned::empty_object();
+        }
+        let mut draft = self.draft.edit();
+        draft.unset(c"reset");
+        for value in self.defaults.view().children() {
+            if let Some(key) = value.key() {
+                if value.as_text() == draft.view().text(key) {
+                    draft.unset(key)
                 }
-                i += 1;
             }
         }
+        for (key, initial) in self.initial {
+            let item = draft.view().field(key);
+            if !item.is_null() && item.scalar_number() == initial {
+                draft.unset(key)
+            }
+        }
+        self.draft
     }
-    drop(defaults);
-    return draft;
+
+    /// # Safety
+    /// The current editor owns the parent window for the modal call.
+    unsafe fn show(mut self, owner: *mut c_void) -> Option<(CString, json::Owned)> {
+        let options = Inspector {
+            owner,
+            defaults: self.defaults.as_mut_ptr(),
+            ..Inspector::default()
+        };
+        if !unsafe {
+            self.fields
+                .edit_using(&self.title, &mut self.draft, options)
+        } {
+            return None;
+        }
+        let id = std::mem::take(&mut self.id);
+        Some((id, self.finish()))
+    }
+}
+
+fn apply_level_framing(mut level: PlanEdit<'_>, result: PlanRef<'_>) {
+    if result.count() == 0 {
+        level.unset(c"framing")
+    } else {
+        level.copy_value(c"framing", result)
+    }
 }
 
 unsafe fn level_framing() {
-    let l: *mut Json = floor_data();
-    let result: *mut Json = level_settings(
-        app().main.get(),
-        l,
-        settings(plan()),
-        get(l, c"framing".as_ptr().cast_mut()),
-    );
-    if !result.is_null() {
-        apply_level_framing(l, result);
-        drop(result);
-        changed(true);
+    let Some(mark) = DrawingMark::capture() else {
+        return;
+    };
+    let index = app().level.get();
+    let (dialog, stamp) = {
+        // SAFETY: copy the caption, options and values before entering the modal loop.
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        let level = drawing.field(c"levels").at(index);
+        if level.is_null() {
+            return;
+        }
+        (
+            FloorSettings::new(drawing, level, drawing.settings(), level.field(c"framing")),
+            level.stamp(0),
+        )
+    };
+    let Some((id, result)) = (unsafe { dialog.show(app().main.get()) }) else {
+        return;
+    };
+    if !mark.current() {
+        return;
     }
+    {
+        // SAFETY: the modal editor has returned to its original drawing.
+        let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+        let level = drawing.field(c"levels").into_at(index);
+        if level.view().id() != id.as_c_str() || level.view().stamp(0) != stamp {
+            return;
+        }
+        apply_level_framing(level, result.view());
+    }
+    unsafe { changed(true) }
 }
 
 const HEADER_ROWS: usize = 512;
@@ -3650,14 +3547,10 @@ impl HeaderEdit {
     }
 }
 
-unsafe fn header_table(owner: *mut c_void, initial: *mut Json) -> Option<json::Owned> {
+unsafe fn header_table(owner: *mut c_void, prepared: Option<HeaderTable>) -> Option<json::Owned> {
     let _guard = EditorGuard::enter();
-    let instance = app().doc.get().instance;
-    let source = plan();
-    let Some(table) = HeaderTable::new(
-        PlanRef::from_raw(initial),
-        PlanRef::from_raw(source).field(c"openings"),
-    ) else {
+    let mark = DrawingMark::capture()?;
+    let Some(table) = prepared else {
         native_prompt(
             owner,
             wide_ptr!("This table has too many width limits to edit."),
@@ -3684,22 +3577,29 @@ unsafe fn header_table(owner: *mut c_void, initial: *mut Json) -> Option<json::O
         };
         state.message(window, msg, wp, lp)
     });
-    if accepted != 1 || app().doc.get().instance != instance || plan() != source {
+    if accepted != 1 || !mark.current() {
         return None;
     }
     Some(Rc::try_unwrap(state).ok()?.into_inner().table.into_plan())
 }
 
 unsafe fn edit_headers() {
-    let current = PlanRef::from_raw(plan()).settings().field(c"headerTable");
-    let stamp = current.stamp(0);
-    let Some(table) = header_table(app().main.get(), current.as_ptr().cast_mut()) else {
+    let (stamp, prepared) = {
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        let current = drawing.settings().field(c"headerTable");
+        (
+            current.stamp(0),
+            HeaderTable::new(current, drawing.field(c"openings")),
+        )
+    };
+    let Some(table) = (unsafe { header_table(app().main.get(), prepared) }) else {
         return;
     };
-    let mut live = PlanEdit::from_raw(settings(plan()));
-    if live.view().field(c"headerTable").stamp(0) == stamp {
-        live.replace(c"headerTable", table);
-        changed(true);
+    let mut active = unsafe { PlanEdit::from_raw(plan()) };
+    let mut settings = active.field(c"settings");
+    if settings.view().field(c"headerTable").stamp(0) == stamp {
+        settings.replace(c"headerTable", table);
+        unsafe { changed(true) }
     }
 }
 
@@ -5786,4 +5686,49 @@ fn past_framing_overview_does_not_hide_reenabled_layers() {
     assert!(layers.field(c"old").is_null());
     assert!(!layers.flag(c"framing"));
     assert!(!restore_overview(plan.edit(), false));
+}
+
+#[test]
+fn custom_joists_and_automatic_stock_follow_the_original_thresholds() {
+    let mut home=json::Owned::from_bytes(br#"{"levels":[{"id":"L1","floorThickness":12}],"settings":{"ceilingJoistSize":"2x8","joistSize":"2x4"}}"#).unwrap();
+    let l = home.view().field(c"levels").at(0);
+    assert_eq!(STOCK_NAMES[automatic_joist(l)], c"I-11.875");
+    assert_eq!(STOCK_NAMES[joist_index(home.view(), l, true)], c"2x8");
+    assert_eq!(STOCK_NAMES[joist_index(home.view(), l, false)], c"2x4");
+    let mut floor = home.edit().into_field(c"levels").into_at(0);
+    floor.set_number(c"floorThickness", 10.);
+    floor
+        .ensure_object(c"framing")
+        .set_text(c"floorSize", c"auto");
+    let l = home.view().field(c"levels").at(0);
+    assert_eq!(STOCK_NAMES[joist_index(home.view(), l, false)], c"2x10");
+}
+
+#[test]
+fn floor_framing_draft_owns_its_input_and_only_keeps_explicit_overrides() {
+    let dialog = {
+        let home=json::Owned::from_bytes(br#"{"levels":[{"id":"L1","name":"First","framing":{"floorSize":"2x10","ceilingSize":"2x8","floorSpacing":20,"ceilingSpacing":18,"floorBear":"lap","rims":true,"blocking":false,"reset":false}}],"settings":{"joistSize":"2x10","joistSpacing":20}}"#).unwrap();
+        let l = home.view().field(c"levels").at(0);
+        FloorSettings::new(home.view(), l, home.view().settings(), l.field(c"framing"))
+    };
+    let result = dialog.finish();
+    let data = result.view();
+    assert_eq!(data.count(), 3);
+    assert_eq!(data.text(c"ceilingSize"), c"2x8");
+    assert_eq!(data.num(c"ceilingSpacing"), 18.);
+    assert!(!data.option(c"blocking", true));
+}
+
+#[test]
+fn once_builds_ignore_automatic_floors_and_retained_assemblies() {
+    let mut home=json::Owned::from_bytes(br#"{"levels":[{"id":"L1"}],"framingMembers":[{"owner":"floor:L1"}],"settings":{"framingAuto":{"floor":false}}}"#).unwrap();
+    let mut once = json::Owned::from_bytes(br#"{"floor":true,"floorLevel":"L2"}"#).unwrap();
+    assert!(!built_on_request(home.view(), once.view()));
+    once.edit().set_text(c"floorLevel", c"all");
+    assert!(built_on_request(home.view(), once.view()));
+    home.edit().set_strings(c"framingRetained", [c"floor:L1"]);
+    assert!(!built_on_request(home.view(), once.view()));
+    home.edit().unset(c"framingRetained");
+    home.edit().field(c"settings").unset(c"framingAuto");
+    assert!(!built_on_request(home.view(), once.view()));
 }
