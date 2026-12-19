@@ -1617,7 +1617,11 @@ pub unsafe extern "C" fn apply_foundation(p: *mut Json, options: *mut Json) -> b
                 let mut i: i32 = 0;
                 'cycle1: while i < count(levels) {
                     if at(levels, i) == level {
-                        if !delete_level(p, i) {
+                        if !remove_floor(
+                            PlanRef::from_raw(scene_library().data),
+                            PlanEdit::from_raw(p),
+                            i,
+                        ) {
                             drop(next);
                             return false;
                         }

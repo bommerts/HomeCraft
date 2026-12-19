@@ -2010,20 +2010,21 @@ fn settle_region(walls: PlanRef<'_>, r: &mut PlanEdit<'_>) -> bool {
     r.view().num(c"s1") - r.view().num(c"s0") >= 0.5
 }
 
+pub(crate) fn settle_regions(mut plan: PlanEdit<'_>) {
+    for i in (0..plan.view().field(c"wallRegions").count()).rev() {
+        let (mut regions, walls) = plan.field_with(c"wallRegions", c"walls");
+        if !settle_region(walls, &mut regions.at(i)) {
+            clear_row_bindings(&mut plan, c"wallRegions", i);
+            plan.field(c"wallRegions").remove(i);
+        }
+    }
+}
+
 /// # Safety
 /// A non-null plan must be exclusively available for editing.
 #[no_mangle]
 pub unsafe extern "C" fn normalize_regions(p: *mut Json) {
-    let mut plan = PlanEdit::from_raw(p);
-    // End all child borrows before erase clears layer and material bindings.
-    for i in (0..plan.view().field(c"wallRegions").count()).rev() {
-        let (mut regions, walls) = plan.field_with(c"wallRegions", c"walls");
-        let mut region = regions.at(i);
-        if !settle_region(walls, &mut region) {
-            let target = region.as_mut_ptr();
-            erase(plan.as_mut_ptr(), target);
-        }
-    }
+    settle_regions(unsafe { PlanEdit::from_raw(p) });
 }
 
 /// The parts of [lo, hi] on one face that no branch covers.

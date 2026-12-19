@@ -656,7 +656,7 @@ unsafe fn migrate(p: *mut Json) -> bool {
     normalize_render(p, true);
     site_normalize(p, true);
     normalize_living_labels(&mut PlanEdit::from_raw(p));
-    normalize_regions(p);
+    settle_regions(PlanEdit::from_raw(p));
     prune_layers(PlanEdit::from_raw(p));
     return true;
 }
@@ -688,17 +688,27 @@ pub(crate) fn entity_location(
     plan: PlanRef<'_>,
     item: PlanRef<'_>,
 ) -> Option<(&'static CStr, i32)> {
-    if item.is_null() {
+    stored_location(plan, item.as_ptr().cast_mut())
+}
+
+/// Look up a possibly retired identity without dereferencing it.
+pub(crate) fn stored_location(
+    plan: PlanRef<'_>,
+    candidate: *mut Json,
+) -> Option<(&'static CStr, i32)> {
+    if candidate.is_null() {
         return None;
     }
-    if item.same_node(plan.field(c"foundation")) && item.flag(c"built") {
+    if candidate == plan.field(c"foundation").as_ptr().cast_mut()
+        && plan.field(c"foundation").flag(c"built")
+    {
         return Some((c"foundation", -1));
     }
     let find = |owner: PlanRef<'_>, groups: &[&'static CStr]| {
         groups.iter().find_map(|&group| {
             owner
                 .field(group)
-                .child_index(item.as_ptr().cast_mut())
+                .child_index(candidate)
                 .map(|i| (group, i))
         })
     };
@@ -706,7 +716,7 @@ pub(crate) fn entity_location(
         return Some(found);
     }
     let terrain = plan.field(c"terrain");
-    if item.same_node(terrain) {
+    if terrain.as_ptr().cast_mut() == candidate {
         return Some((c"terrain", -1));
     }
     find(plan, &[c"livingAreaLabels", c"sunShadows"])
@@ -721,7 +731,7 @@ pub unsafe extern "C" fn entity_position(
     item: *mut Json,
     index: *mut i32,
 ) -> *mut i8 {
-    let found = unsafe { entity_location(PlanRef::from_raw(p), PlanRef::from_raw(item)) };
+    let found = stored_location(unsafe { PlanRef::from_raw(p) }, item);
     let (group, slot) = found.unwrap_or_else(|| {
         // SAFETY: transient room labels are owned by the active editor, not
         // stored in the drawing. Check their identities only on this thread.
@@ -1867,7 +1877,7 @@ pub unsafe extern "C" fn commit_action(d: *mut Document, label: *mut i8) -> bool
     site_normalize((*d).plan, false);
     terrain_commit(d);
     normalize_living_labels(&mut PlanEdit::from_raw((*d).plan));
-    normalize_regions((*d).plan);
+    settle_regions(PlanEdit::from_raw((*d).plan));
     if !adopt_finishes((*d).plan) {
         (*d).edit_error = wide_ptr!(
             "The plan could not include the selected materials. The previous plan was restored."
@@ -2208,112 +2218,172 @@ pub unsafe extern "C" fn clear_entity_bindings(p: *mut Json, item: *mut Json) {
     remove_bindings(&mut unsafe { PlanEdit::from_raw(p) }, layers, materials);
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn erase(p: *mut Json, item: *mut Json) {
-    if item.is_null() {
+fn terrain_group(group: &CStr) -> bool {
+    matches!(
+        group.to_bytes(),
+        b"points" | b"lines" | b"modifiers" | b"breaks"
+    )
+}
+
+fn clear_appearance(plan: &mut PlanEdit<'_>, group: &CStr, index: i32) {
+    let drawing = plan.view();
+    let row = if index < 0 {
+        drawing.field(group)
+    } else if terrain_group(group) {
+        drawing.field(c"terrain").field(group).at(index)
+    } else {
+        drawing.field(group).at(index)
+    };
+    if row.is_null() {
         return;
     }
-    clear_entity_bindings(p, item);
-    let ops: *mut Json = get(p, c"openings".as_ptr().cast_mut());
-    if find_id(get(p, c"walls".as_ptr().cast_mut()), id(item)) == item {
-        let regions: *mut Json = get(p, c"wallRegions".as_ptr().cast_mut());
-        {
-            let mut j: i32 = count(regions) - 1;
-            while j >= 0 {
-                if is(at(regions, j), c"wallId".as_ptr().cast_mut(), id(item)) {
-                    erase(p, at(regions, j));
-                }
-                j -= 1;
-            }
+    let layers = bound_layers(drawing, row, group);
+    let materials = bound_materials(drawing, row);
+    remove_bindings(plan, layers, materials);
+}
+
+/// A cabinet may own inserted fixtures. Compute the complete set first
+/// so that a child earlier in the array cannot invalidate its parent's
+/// index. Visiting each slot at most once also bounds malformed cycles.
+fn object_family(lib: PlanRef<'_>, items: PlanRef<'_>, index: i32) -> Vec<i32> {
+    let root = items.at(index);
+    let mut family = vec![index];
+    if !root.has(c"catalogId") || cabinet_spec(lib, root).is_null() {
+        return family;
+    }
+    let mut seen = vec![false; items.count() as usize];
+    let Some(first) = seen.get_mut(index as usize) else {
+        return Vec::new();
+    };
+    *first = true;
+    let mut next = 0;
+    while let Some(&i) = family.get(next) {
+        next += 1;
+        let parent = items.at(i);
+        if cabinet_spec(lib, parent).is_null() {
+            continue;
         }
-        {
-            let mut i: i32 = count(ops) - 1;
-            while i >= 0 {
-                if is(at(ops, i), c"wallId".as_ptr().cast_mut(), id(item)) {
-                    clear_layer(p, at(ops, i));
-                    erase_materials(p, at(ops, i));
-                    remove_at(ops, i);
-                }
-                i -= 1;
+        for (j, child) in items.children().enumerate() {
+            if !seen[j] && carries_fixture(lib, parent, child) {
+                seen[j] = true;
+                family.push(j as i32);
             }
         }
     }
-    if !get(item, c"catalogId".as_ptr().cast_mut()).is_null() {
-        if !cabinet_type(item).is_null() {
-            let objects: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-            {
-                let mut i: i32 = count(objects) - 1;
-                while i >= 0 {
-                    if carries_fixture(
-                        PlanRef::from_raw(scene_library().data),
-                        PlanRef::from_raw(item),
-                        PlanRef::from_raw(objects).at(i),
-                    ) {
-                        erase(p, at(objects, i));
-                    }
-                    i -= 1;
-                }
-            }
+    family.sort_unstable();
+    family
+}
+
+fn erase_object(lib: PlanRef<'_>, plan: &mut PlanEdit<'_>, index: i32) {
+    let drawing = plan.view();
+    let items = drawing.field(c"objects");
+    let family = object_family(lib, items, index);
+    let ids: std::collections::HashSet<_> = family
+        .iter()
+        .map(|&i| items.at(i))
+        .filter(|item| item.has(c"catalogId"))
+        .map(PlanRef::id)
+        .collect();
+    let wires = drawing.field(c"wires");
+    let removed: Vec<_> = (0..wires.count())
+        .rev()
+        .filter(|&i| {
+            let wire = wires.at(i);
+            ids.contains(wire.text(c"from")) || ids.contains(wire.text(c"to"))
+        })
+        .collect();
+    for i in removed {
+        clear_row_layer(plan, c"wires", i);
+        plan.field(c"wires").remove(i);
+    }
+    for &i in family.iter().rev() {
+        clear_row_bindings(plan, c"objects", i);
+        plan.field(c"objects").remove(i);
+    }
+}
+
+/// Erase a checked entity without retaining borrowed labels or material
+/// keys across a removal. Level, texture and layer set deletion are separate
+/// operations with their own checks.
+pub(crate) fn erase_row(
+    lib: PlanRef<'_>,
+    plan: &mut PlanEdit<'_>,
+    group: &CStr,
+    index: i32,
+) -> bool {
+    if group == c"objects" {
+        if plan.view().field(group).at(index).is_null() {
+            return false;
         }
-        let wires: *mut Json = get(p, c"wires".as_ptr().cast_mut());
+        erase_object(lib, plan, index);
+        return true;
+    }
+    if terrain_group(group) {
+        if plan
+            .view()
+            .field(c"terrain")
+            .field(group)
+            .at(index)
+            .is_null()
         {
-            let mut i: i32 = count(wires) - 1;
-            while i >= 0 {
-                {
-                    let wire: *mut Json = at(wires, i);
-                    if (is(wire, c"from".as_ptr().cast_mut(), id(item)) as i32) != 0
-                        || (is(wire, c"to".as_ptr().cast_mut(), id(item)) as i32) != 0
-                    {
-                        clear_layer(p, wire);
-                        remove_at(wires, i);
-                    }
+            return false;
+        }
+        clear_appearance(plan, group, index);
+        plan.field(c"terrain").field(group).remove(index);
+        return true;
+    }
+    if !COLLECTIONS[1..COLLECTIONS.len() - 2].contains(&group) {
+        clear_appearance(plan, group, index);
+        return false;
+    }
+    let items = plan.view().field(group);
+    let target = items.at(index);
+    if target.is_null() {
+        return false;
+    }
+    if group == c"walls" && items.find_id(target.id()).same_node(target) {
+        let wall = target.id().to_owned();
+        for children in [c"wallRegions", c"openings"] {
+            for i in (0..plan.view().field(children).count()).rev() {
+                if plan.view().field(children).at(i).is(c"wallId", &wall) {
+                    clear_row_bindings(plan, children, i);
+                    plan.field(children).remove(i);
                 }
-                i -= 1;
             }
         }
     }
-    let mut site: [*mut i8; 4] = [
-        c"points".as_ptr().cast_mut(),
-        c"lines".as_ptr().cast_mut(),
-        c"modifiers".as_ptr().cast_mut(),
-        c"breaks".as_ptr().cast_mut(),
-    ];
-    {
-        let mut j: i32 = 0;
-        while (j < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let a: *mut Json = get(get(p, c"terrain".as_ptr().cast_mut()), site[j as usize]);
-                {
-                    let mut i: i32 = 0;
-                    while i < count(a) {
-                        if at(a, i) == item {
-                            remove_at(a, i);
-                            return;
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            j += 1;
-        }
+    clear_row_bindings(plan, group, index);
+    plan.field(group).remove(index);
+    true
+}
+
+/// # Safety
+/// The caller owns the editable drawing and keeps the scene library
+/// readable. The candidate is used for identity only. Rows already removed
+/// with their parent require no further access.
+#[no_mangle]
+pub unsafe extern "C" fn erase(p: *mut Json, item: *mut Json) {
+    if p.is_null() || item.is_null() {
+        return;
     }
-    {
-        let mut j: i32 = 1;
-        while (j < (COLLECTIONS.len() as i32) - 2) {
-            {
-                let a: *mut Json = get(p, COLLECTIONS[j as usize].as_ptr().cast_mut());
-                {
-                    let mut k: i32 = 0;
-                    while k < count(a) {
-                        if at(a, k) == item {
-                            remove_at(a, k);
-                            return;
-                        }
-                        k += 1;
-                    }
-                }
-            }
-            j += 1;
+    let mut plan = unsafe { PlanEdit::from_raw(p) };
+    if let Some((group, index)) = stored_location(plan.view(), item) {
+        let lib = if group == c"objects" {
+            // SAFETY: the catalog is separate from the editable document.
+            unsafe { PlanRef::from_raw(scene_library().data) }
+        } else {
+            PlanRef::empty()
+        };
+        erase_row(lib, &mut plan, group, index);
+    } else if on_editor_thread() && !rendering_copy() {
+        // Transient room labels have their own editor-owned collection.
+        // Only read a candidate after matching it to a live child.
+        let labels = unsafe { PlanRef::from_raw(app().room_refs.get()) };
+        let label = labels.field(c"roomTags").resolve_child(item);
+        if !label.is_null() {
+            let layers = bound_layers(plan.view(), label, c"roomTags");
+            let materials = bound_materials(plan.view(), label);
+            remove_bindings(&mut plan, layers, materials);
         }
     }
 }
@@ -4323,25 +4393,20 @@ fn numbered_floor(name: &[u8]) -> bool {
         .is_some_and(|digits| !digits.is_empty() && digits.iter().all(u8::is_ascii_digit))
 }
 
-unsafe fn renumber(p: *mut Json) {
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let mut value: i32 = 0;
-    for i in 0..count(levels) {
-        let level: *mut Json = at(levels, i);
-        if !is(
-            level,
-            c"kind".as_ptr().cast_mut(),
-            c"floor".as_ptr().cast_mut(),
-        ) {
+fn renumber(mut plan: PlanEdit<'_>) {
+    let mut levels = plan.field(c"levels");
+    let mut value = 0;
+    for i in 0..levels.view().count() {
+        let mut level = levels.at(i);
+        if !level.view().is(c"kind", c"floor") {
             continue;
         }
         value += 1;
-        if numbered_floor(c_bytes(text(level, c"name".as_ptr().cast_mut()))) {
-            let name = c_text(format!("Floor {value}"));
-            setstr(level, c"name".as_ptr().cast_mut(), name.as_ptr().cast_mut());
+        if numbered_floor(level.view().text(c"name").to_bytes()) {
+            level.set_text(c"name", &c_text(format!("Floor {value}")));
         }
     }
-    restack(p);
+    stack_levels(&mut levels);
 }
 
 #[no_mangle]
@@ -4367,7 +4432,7 @@ pub unsafe extern "C" fn exchange_levels(p: *mut Json, first: i32, second: i32) 
     {
         return false;
     }
-    renumber(p);
+    renumber(PlanEdit::from_raw(p));
     true
 }
 
@@ -4420,7 +4485,7 @@ pub unsafe extern "C" fn new_floor(
             num(options, c"floorThickness".as_ptr().cast_mut()),
         );
     }
-    renumber(p);
+    renumber(PlanEdit::from_raw(p));
     if !from.is_null() {
         derive_walls(p, from, l, false);
     }
@@ -4433,14 +4498,11 @@ pub unsafe extern "C" fn insert_level(p: *mut Json, index: i32) -> bool {
     return !l.is_null() && !new_floor(p, index, l, null_mut::<Json>()).is_null();
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn can_delete_level(p: *mut Json, l: *mut Json) -> bool {
-    let levels = unsafe { PlanRef::from_raw(p) }.field(c"levels");
-    let Some(index) = levels.child_index(l) else {
-        return false;
-    };
-    levels.count() >= 2
-        && (!levels.at(index).is(c"kind", c"floor")
+pub(crate) fn removable_level(levels: PlanRef<'_>, index: i32) -> bool {
+    let target = levels.at(index);
+    !target.is_null()
+        && levels.count() >= 2
+        && (!target.is(c"kind", c"floor")
             || levels
                 .children()
                 .filter(|level| level.is(c"kind", c"floor"))
@@ -4448,65 +4510,71 @@ pub unsafe extern "C" fn can_delete_level(p: *mut Json, l: *mut Json) -> bool {
                 .is_some())
 }
 
+/// # Safety
+/// The drawing must be readable or null. The level is compared by identity.
 #[no_mangle]
-pub unsafe extern "C" fn delete_level(p: *mut Json, index: i32) -> bool {
-    let a: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let l: *mut Json = at(a, index);
-    if !can_delete_level(p, l) {
+pub unsafe extern "C" fn can_delete_level(p: *mut Json, l: *mut Json) -> bool {
+    let levels = unsafe { PlanRef::from_raw(p) }.field(c"levels");
+    levels
+        .child_index(l)
+        .is_some_and(|index| removable_level(levels, index))
+}
+
+pub(crate) fn remove_floor(lib: PlanRef<'_>, mut plan: PlanEdit<'_>, index: i32) -> bool {
+    let levels = plan.view().field(c"levels");
+    if !removable_level(levels, index) {
         return false;
     }
-    let level: *mut i8 = id(l);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(p) {
-            {
-                let arr: *mut Json = at(p, i);
-                if arr == a || (*arr).kind != ARRAY {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                {
-                    let mut j: i32 = count(arr) - 1;
-                    'cycle2: while j >= 0 {
-                        {
-                            let o: *mut Json = at(arr, j);
-                            if !is(o, c"levelId".as_ptr().cast_mut(), level) {
-                                {
-                                    j -= 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            clear_layer(p, o);
-                            erase_materials(p, o);
-                            if strcmp((*arr).key, c"walls".as_ptr().cast_mut()) == 0
-                                || strcmp((*arr).key, c"objects".as_ptr().cast_mut()) == 0
-                            {
-                                erase(p, o);
-                            } else {
-                                remove_at(arr, j);
-                            }
-                        }
-                        j -= 1;
-                    }
-                }
+    let level = levels.at(index).id().to_owned();
+    // Layer cleanup may change other children. Copy only array names, not
+    // their contents, and look up each surviving row immediately before use.
+    let groups: Vec<_> = plan
+        .view()
+        .children()
+        .filter(|a| a.kind() == ARRAY)
+        .filter_map(PlanRef::key)
+        .filter(|&key| key != c"levels")
+        .map(CStr::to_owned)
+        .collect();
+    for group in groups {
+        for row in (0..plan.view().field(&group).count()).rev() {
+            if !plan.view().field(&group).at(row).is(c"levelId", &level) {
+                continue;
             }
-            i += 1;
+            if matches!(group.to_bytes(), b"walls" | b"objects") {
+                erase_row(lib, &mut plan, &group, row);
+            } else {
+                clear_row_bindings(&mut plan, &group, row);
+                plan.field(&group).remove(row);
+            }
         }
     }
-    let f: *mut Json = get(p, c"foundation".as_ptr().cast_mut());
-    if is(f, c"levelId".as_ptr().cast_mut(), level) {
-        setbool(f, c"built".as_ptr().cast_mut(), false);
-        setbool(f, c"auto".as_ptr().cast_mut(), false);
-        unset(f, c"levelId".as_ptr().cast_mut());
-        if option(f, c"gradeAuto".as_ptr().cast_mut(), true) {
-            unset(settings(p), c"grade".as_ptr().cast_mut());
+    let mut foundation = plan.field(c"foundation");
+    if foundation.view().is(c"levelId", &level) {
+        foundation.set_flag(c"built", false);
+        foundation.set_flag(c"auto", false);
+        foundation.unset(c"levelId");
+        if foundation.view().option(c"gradeAuto", true) {
+            plan.field(c"settings").unset(c"grade");
         }
     }
-    remove_at(a, index);
-    renumber(p);
-    return true;
+    plan.field(c"levels").remove(index);
+    renumber(plan);
+    true
+}
+
+/// # Safety
+/// The caller grants exclusive editing of the plan. The active scene
+/// catalog remains readable while resolving hosted objects.
+#[no_mangle]
+pub unsafe extern "C" fn delete_level(p: *mut Json, index: i32) -> bool {
+    unsafe {
+        remove_floor(
+            PlanRef::from_raw(scene_library().data),
+            PlanEdit::from_raw(p),
+            index,
+        )
+    }
 }
 
 unsafe fn main_layer(type_: *mut Json) -> *mut Json {
@@ -5120,4 +5188,50 @@ mod tests {
         assert!(same_run(a, b, v(10.0, -0.1), v(-0.1, 0.0)));
         assert!(!same_run(a, b, a, v(11.0, 0.0)));
     }
+}
+
+#[test]
+fn erase_finds_attached_items_before_removing_any_slot() {
+    let lib = json::Owned::from_bytes(
+        br#"{"items":{"sink":{"special":"counter"}},"cabinets":{"types":{"base":{}}}}"#,
+    )
+    .unwrap();
+    let mut drawing=json::Owned::from_bytes(br#"{
+        "objects":[
+            {"id":"sink1","catalogId":"sink","host":{"id":"base"},"levelId":"a"},
+            {"id":"keep","catalogId":"sink","host":{"id":"base"},"levelId":"b"},
+            {"id":"base","catalogId":"base","levelId":"a"},
+            {"id":"sink2","catalogId":"sink","host":{"id":"base"},"levelId":"a"}
+        ],
+        "materials":{"sink2:finish":"red","base:body":"oak","keep:body":"green"},
+        "objectLayers":{"objects:sink1":"x","wires:w1":"x","objects:keep":"y"},
+        "wires":[{"id":"w1","from":"sink1","to":"keep"},{"id":"w2","from":"keep","to":"base"},{"id":"w3","from":"keep","to":"other"}]
+    }"#).unwrap();
+    let child = drawing.view().field(c"objects").at(0).as_ptr().cast_mut();
+    assert!(erase_row(lib.view(), &mut drawing.edit(), c"objects", 2));
+    assert!(stored_location(drawing.view(), child).is_none());
+    for (group, id) in [(c"objects", c"keep"), (c"wires", c"w3")] {
+        let rows = drawing.view().field(group);
+        assert_eq!(rows.count(), 1);
+        assert_eq!(rows.at(0).id(), id);
+    }
+    assert_eq!(drawing.view().field(c"objectLayers").count(), 1);
+    assert_eq!(drawing.view().field(c"materials").count(), 1);
+}
+
+#[test]
+fn an_already_removed_identity_cannot_erase_another_row() {
+    let mut drawing=json::Owned::from_bytes(br#"{"walls":[{"id":"a"},{"id":"b"}],"wallRegions":[{"wallId":"a"}],"openings":[{"id":"o","wallId":"a"},{"id":"p","wallId":"b"}]}"#).unwrap();
+    let wall = drawing.view().field(c"walls").at(0).as_ptr().cast_mut();
+    let opening = drawing.view().field(c"openings").at(0).as_ptr().cast_mut();
+    // SAFETY: only the drawing is dereferenced. The second and third calls
+    // receive the retired identities from the same deletion command.
+    unsafe {
+        erase(drawing.as_mut_ptr(), wall);
+        erase(drawing.as_mut_ptr(), opening);
+        erase(drawing.as_mut_ptr(), wall);
+    }
+    assert_eq!(drawing.view().field(c"walls").count(), 1);
+    assert_eq!(drawing.view().field(c"openings").at(0).id(), c"p");
+    assert_eq!(drawing.view().field(c"wallRegions").count(), 0);
 }

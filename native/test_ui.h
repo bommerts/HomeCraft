@@ -66,6 +66,8 @@ static inline void expect_prompt(const wchar_t *title, const wchar_t *contains, 
     CHECK(title && answer_count < COUNT(answers));
     answers[answer_count++] = (TestAnswer){title, contains, answer};
 }
+// Exercise commands whose source can change while a modal prompt is open.
+static void (*before_prompt_answer)(void);
 int native_prompt(HWND owner, const wchar_t *message, const wchar_t *title, UINT flags) {
     (void)owner;
     (void)flags;
@@ -76,6 +78,11 @@ int native_prompt(HWND owner, const wchar_t *message, const wchar_t *title, UINT
     }
     int choice = answers[0].answer;
     memmove(answers, answers + 1, (size_t)--answer_count * sizeof *answers);
+    if (before_prompt_answer) {
+        void (*run)(void) = before_prompt_answer;
+        before_prompt_answer = NULL;
+        run();
+    }
     return choice;
 }
 static inline void expect_file(bool save, const wchar_t *ext, const wchar_t *result) {

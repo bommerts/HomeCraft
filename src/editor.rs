@@ -1519,14 +1519,20 @@ pub unsafe extern "C" fn edit_command(command: i32) {
                 break 'cases2;
             }
             REMOVE_LEVEL => {
-                if !can_delete_level(p, floor_data()) {
+                let Some(mark) = DrawingMark::capture() else {
+                    return;
+                };
+                let index = app().level.get();
+                let drawing = PlanRef::from_raw(p);
+                let levels = drawing.field(c"levels");
+                if !removable_level(levels, index) {
                     return;
                 }
-                if is(
-                    get(p, c"foundation".as_ptr().cast_mut()),
-                    c"levelId".as_ptr().cast_mut(),
-                    level_id(),
-                ) {
+                let stamp = drawing.stamp(0);
+                if drawing
+                    .field(c"foundation")
+                    .is(c"levelId", levels.at(index).id())
+                {
                     delete_foundation(false);
                     return;
                 }
@@ -1539,7 +1545,16 @@ pub unsafe extern "C" fn edit_command(command: i32) {
                 {
                     return;
                 }
-                ok = delete_level(p, app().level.get());
+                // The modal prompt can replace the document, change floors
+                // or add items that were not part of the confirmation.
+                if !mark.current() || PlanRef::from_raw(plan()).stamp(0) != stamp {
+                    return;
+                }
+                ok = remove_floor(
+                    PlanRef::from_raw(scene_library().data),
+                    PlanEdit::from_raw(plan()),
+                    index,
+                );
                 select_one(null_mut::<Json>());
             }
             SWAP_UP | SWAP_DOWN => {
@@ -3603,32 +3618,50 @@ pub unsafe extern "C" fn place_at(pos: V) {
         paint_click(pos);
         return;
     } else if t == TEXT_TOOL {
-        o = create(p, c"annotations".as_ptr().cast_mut(), level_id());
-        setpt(o, c"at".as_ptr().cast_mut(), pos);
-        setstr(o, c"kind".as_ptr().cast_mut(), c"text".as_ptr().cast_mut());
-        setstr(o, c"text".as_ptr().cast_mut(), c"Text".as_ptr().cast_mut());
-        setnum(o, c"size".as_ptr().cast_mut(), 8.0f64);
-        let mut f = PropertyForm::new(&[]);
-        f.title = wide_str!("Text Specification");
-        f.add(
+        let Some(mark) = DrawingMark::capture() else {
+            return;
+        };
+        let level = PlanRef::from_raw(floor_data()).id().to_owned();
+        let mut text = json::Owned::empty_object();
+        let mut row = text.edit();
+        row.set_text(c"id", &entity_name(b'a'));
+        row.set_text(c"levelId", &level);
+        row.set_point(c"at", pos);
+        row.set_text(c"kind", c"text");
+        row.set_text(c"text", c"Text");
+        row.set_number(c"size", 8.);
+        let mut form = PropertyForm::new(wide_str!("Text Specification"));
+        form.add(
             PropertyTarget::Item,
-            PlanRef::from_raw(o),
+            row.view(),
             c"text",
             wide_str!("Text"),
             LABEL,
         );
-        f.add(
+        form.add(
             PropertyTarget::Item,
-            PlanRef::from_raw(o),
+            row.view(),
             c"size",
             wide_str!("Text size"),
             POSITIVE,
         );
-        if !f.show(null_mut()) {
-            erase(p, o);
+        // Only the detached draft can be edited or discarded by this
+        // dialog. Reacquire the destination after every nested callback.
+        if !form.edit_private(row)
+            || !mark.current()
+            || app().tool.get() != TEXT_TOOL
+            || PlanRef::from_raw(floor_data()).id() != level.as_c_str()
+        {
             return;
         }
-        f.apply(PropertyTarget::Item, PlanEdit::from_raw(o));
+        let mut drawing = PlanEdit::from_raw(plan());
+        drawing.default_array(c"annotations");
+        let mut rows = drawing.field(c"annotations");
+        let index = rows.view().count();
+        if !rows.append_owned(text) {
+            return;
+        }
+        o = rows.at(index).as_mut_ptr();
     } else if t == WIRE {
         wire_click(pos, keydown(16));
         return;

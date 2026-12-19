@@ -8622,6 +8622,11 @@ static int configure_first_floor(HWND h) {
     render_diagram(h);
     return IDCANCEL;
 }
+static void switch_floor_in_delete_prompt(void) {
+    CHECK(app.level == 1);
+    app.level = 2;
+}
+
 static void level_commands(void) {
     command(NEW_PLAN);
     bool previous_ghost = app.ghost, previous_above = app.above;
@@ -8676,6 +8681,12 @@ static void level_commands(void) {
     CHECK(app.level == 2 && is(floor_data(), "name", "Floor 3"));
     command(SWAP_DOWN);
     CHECK(app.level == 1 && is(floor_data(), "name", "Floor 2"));
+    stamp = json_stamp(0, plan());
+    before_prompt_answer = switch_floor_in_delete_prompt;
+    expect_prompt(L"Delete Current Floor", NULL, IDYES);
+    command(REMOVE_LEVEL);
+    CHECK(!before_prompt_answer && app.level == 2 && json_stamp(0, plan()) == stamp);
+    app.level = 1;
     expect_prompt(L"Delete Current Floor", NULL, IDYES);
     command(REMOVE_LEVEL);
     CHECK(app.level == 1 && is(floor_data(), "name", "Loft") && num(floor_data(), "elevation") == 125);

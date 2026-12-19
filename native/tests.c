@@ -18337,6 +18337,38 @@ static int plant_defaults_test(HWND h) {
     inspector_change(h, 3, L"7");
     return IDOK;
 }
+static int type_text_label(HWND h) {
+    CHECK(!count(get(plan(), "annotations")));
+    inspector_change(h, 0, L"Entry");
+    return IDOK;
+}
+static int type_on_changed_floor(HWND h) {
+    int answer = type_text_label(h);
+    app.level = 1;
+    return answer;
+}
+static void test_modal_text_placement(void) {
+    CHECK(load_doc(&app.doc, empty_plan()));
+    app.level = 0;
+    app.view = PLAN_VIEW;
+    CHECK(add_level(plan(), floor_data(), false));
+    set_tool(TEXT_TOOL);
+    expected_dialog = 207;
+    dialog_test = type_on_changed_floor;
+    place_at(v(14, 9));
+    CHECK(!dialog_test && app.level == 1 && !count(get(plan(), "annotations")));
+    app.level = 0;
+    dialog_test = type_text_label;
+    place_at(v(14, 9));
+    Json *note = at(get(plan(), "annotations"), 0);
+    CHECK(!dialog_test && note && is(note, "text", "Entry") && is(note, "levelId", level_id()));
+    CHECK(dist(pt(note, "at"), v(14, 9)) < 1e-6 && num(note, "size") == 8);
+    expected_dialog = 0;
+    select_one(NULL);
+    set_tool(SELECT_TOOL);
+    release_doc(&app.doc);
+}
+
 static void test_plant_dialogs(void) {
 
     INITCOMMONCONTROLSEX init = {sizeof init, ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES};
@@ -26253,6 +26285,7 @@ static void desktop_tests(Json *lib) {
     test_terrain_rebuild();
     test_terrain_contours();
     test_site_features();
+    test_modal_text_placement();
     test_plant_dialogs();
     test_plants();
     test_cad_edits();
