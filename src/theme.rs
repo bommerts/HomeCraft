@@ -1240,6 +1240,7 @@ impl Drop for ReportRedraw<'_> {
 #[derive(Clone, Copy)]
 pub(crate) enum ReportEvent {
     Changed,
+    EndEdit,
     Click { row: i32, column: i32, twice: bool },
     Key(u16),
 }
@@ -1351,6 +1352,149 @@ impl<'a> ReportList<'a> {
             }
         }
     }
+    /// Fixed column widths are measured in the dialog's original layout
+    /// units. Only the checkbox style differs from a regular report.
+    pub(crate) fn checked_columns<const N: usize>(
+        self,
+        titles: [&[u16]; N],
+        widths: [i32; N],
+        right: &[usize],
+    ) -> bool {
+        let Some(labels) = list_labels(titles).filter(|_| self.live()) else {
+            return false;
+        };
+        // SAFETY: the flags are scalar extended list styles.
+        unsafe {
+            SendMessageW(self.grid, 4096 + 54, 0, 1 | 4 | 32 | 65536 | 16384);
+        }
+        for (i, (title, width)) in labels.into_iter().zip(widths).enumerate() {
+            if !self.live() {
+                return false;
+            }
+            let mut r = tagRECT {
+                right: width,
+                ..Default::default()
+            };
+            // SAFETY: the current dialog maps a local RECT in place.
+            if unsafe { MapDialogRect(self.window.handle, &mut r) } == 0 {
+                return false;
+            }
+            let mut column = tagLVCOLUMNW {
+                mask: 7,
+                fmt: i32::from(right.contains(&i)),
+                cx: r.right,
+                pszText: title,
+                ..Default::default()
+            };
+            // SAFETY: the list copies the column and terminated name now.
+            if unsafe { SendMessageW(self.grid, 4096 + 97, i as u64, &raw mut column as i64) } < 0 {
+                return false;
+            }
+        }
+        self.live()
+    }
+    pub(crate) fn pause_drawing(self) -> Option<ReportRedraw<'a>> {
+        if !self.live() || unsafe { IsWindowVisible(self.grid) } == 0 {
+            return None;
+        }
+        // SAFETY: the guard restores WM_SETREDRAW when the list is visible.
+        // Turning redraw on for an initially hidden list would show it.
+        unsafe {
+            SendMessageW(self.grid, 11, 0, 0);
+        }
+        Some(ReportRedraw(self))
+    }
+    pub(crate) fn set_cell(self, row: i32, column: i32, text: &[u16]) {
+        if row < 0 || column < 0 || !text.contains(&0) || !self.live() {
+            return;
+        }
+        let mut cell = tagLVITEMW {
+            iSubItem: column,
+            pszText: text.as_ptr().cast_mut(),
+            ..Default::default()
+        };
+        // SAFETY: the list copies a terminated string during LVM_SETITEMTEXTW.
+        unsafe {
+            SendMessageW(self.grid, 4096 + 116, row as u64, &raw mut cell as i64);
+        }
+    }
+    fn state(self, row: i32, mask: u32) -> u32 {
+        if row < 0 || !self.live() {
+            return 0;
+        }
+        // SAFETY: LVM_GETITEMSTATE takes two integers.
+        unsafe { SendMessageW(self.grid, 4096 + 44, row as u64, i64::from(mask)) as u32 }
+    }
+    fn set_state(self, row: i32, mask: u32, value: u32) {
+        if !self.live() {
+            return;
+        }
+        let mut item = tagLVITEMW {
+            stateMask: mask,
+            state: value,
+            ..Default::default()
+        };
+        // SAFETY: LVM_SETITEMSTATE copies the state. Row -1 means all rows.
+        unsafe {
+            SendMessageW(self.grid, 4096 + 43, row as u64, &raw mut item as i64);
+        }
+    }
+    pub(crate) fn check_row(self, row: i32, checked: bool) {
+        if row >= 0 {
+            self.set_state(row, 0xf000, if checked { 2 << 12 } else { 1 << 12 })
+        }
+    }
+    pub(crate) fn mark(self, row: i32) {
+        if row >= 0 {
+            self.set_state(row, 2, 2)
+        }
+    }
+    pub(crate) fn focus_row(self, row: i32) {
+        if row < 0 {
+            return;
+        }
+        if self.state(row, 2) == 0 {
+            self.set_state(-1, 2, 0)
+        }
+        self.set_state(row, 3, 3)
+    }
+    fn next(self, row: i32, flags: i64) -> Option<i32> {
+        if !self.live() {
+            return None;
+        }
+        // SAFETY: LVM_GETNEXTITEM uses the previous index and a state mask.
+        let found = unsafe { SendMessageW(self.grid, 4096 + 12, row as u64, flags) } as i32;
+        (found > row && self.live()).then_some(found)
+    }
+    pub(crate) fn focused(self) -> Option<i32> {
+        self.next(-1, 1)
+    }
+    pub(crate) fn selections(self) -> impl Iterator<Item = i32> + 'a {
+        std::iter::successors(self.selected(), move |&i| self.next(i, 2))
+    }
+    /// # Safety
+    /// The argument must be the complete live NMLISTVIEW from this
+    /// control's LVN_ITEMCHANGED notification.
+    pub(crate) unsafe fn state_change(self, lp: i64) -> Option<(i32, bool, Option<bool>)> {
+        if lp == 0 {
+            return None;
+        }
+        let lv = lp as *const tagNMLISTVIEW;
+        // SAFETY: copy the notification before any further window messages.
+        let (row, old, new) = unsafe { ((*lv).iItem, (*lv).uOldState, (*lv).uNewState) };
+        if row < 0 {
+            return None;
+        }
+        let changed = old ^ new;
+        let checked = if changed & 0xf000 != 0 {
+            let image = self.state(row, 0xf000) >> 12;
+            (1..=2).contains(&image).then_some(image == 2)
+        } else {
+            None
+        };
+        Some((row, changed & 2 != 0, checked))
+    }
+
     pub(crate) fn focus(self) {
         if self.live() {
             unsafe {
@@ -1380,6 +1524,7 @@ impl<'a> ReportList<'a> {
         }
         match code {
             -101 => Some(ReportEvent::Changed),
+            -180 | -108 => Some(ReportEvent::EndEdit),
             -2 | -3 => {
                 let a = lp as *const tagNMITEMACTIVATE;
                 let (row, column) = unsafe { ((*a).iItem, (*a).iSubItem) };
@@ -1797,6 +1942,350 @@ fn list_labels_require_terminators_and_columns_share_rounding() {
     assert!(column_widths(0, &[1, 1]).is_none());
 }
 
+/// A report cell edit is identified by a non-reused number. Focus loss
+/// posts that number so an old message cannot finish a replacement editor.
+pub(crate) const REPORT_FINISH: u32 = 32768 + 54;
+
+struct InputBinding {
+    owner: *mut c_void,
+    handle: std::cell::Cell<*mut c_void>,
+    combo: bool,
+}
+
+impl InputBinding {
+    fn live(&self) -> Option<*mut c_void> {
+        let handle = self.handle.get();
+        // The subclass clears this field before passing WM_NCDESTROY on.
+        if handle.is_null() || unsafe { GetDlgItem(self.owner, 32) } != handle {
+            return None;
+        }
+        Some(handle)
+    }
+}
+
+// SAFETY: Windows invokes this subclass on the creating thread. The
+// registration pins the binding until all nested dispatch has returned.
+unsafe extern "C" fn report_keys(
+    h: *mut c_void,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+    sid: u64,
+    ticket: u64,
+) -> i64 {
+    let state =
+        InspectorContext::<InputBinding>::lookup(std::ptr::without_provenance_mut(ticket as usize));
+    if msg == 130 {
+        if let Some(binding) = state {
+            if binding.handle.get() == h {
+                binding.handle.set(null_mut())
+            }
+        }
+        unsafe {
+            RemoveWindowSubclass(h, report_keys, sid);
+        }
+    } else if let Some(binding) = state.filter(|b| b.live() == Some(h)) {
+        if matches!(wp, 9 | 13 | 27) {
+            if msg == 135 {
+                return 4;
+            }
+            if msg == 256 {
+                if binding.combo && wp != 9 && unsafe { SendMessageW(h, 343, 0, 0) } != 0 {
+                    return unsafe { DefSubclassProc(h, msg, wp, lp) };
+                }
+                if binding.live() == Some(h) {
+                    unsafe {
+                        SendMessageW(binding.owner, REPORT_FINISH, wp, ticket as i64);
+                    }
+                }
+                return 0;
+            }
+        }
+    }
+    unsafe { DefSubclassProc(h, msg, wp, lp) }
+}
+
+pub(crate) struct ReportInput {
+    state: std::rc::Rc<InputBinding>,
+    registration: InspectorContext<InputBinding>,
+}
+
+impl Drop for ReportInput {
+    fn drop(&mut self) {
+        if let Some(handle) = self.state.live() {
+            // SAFETY: this is still the child created by this registration.
+            // Invalidate it before destruction can send focus notifications.
+            self.state.handle.set(null_mut());
+            unsafe {
+                DestroyWindow(handle);
+            }
+        }
+    }
+}
+
+impl ReportInput {
+    pub(crate) fn ticket(&self) -> i64 {
+        self.registration.token().addr() as i64
+    }
+    pub(crate) fn live(&self) -> bool {
+        self.state.live().is_some()
+    }
+    pub(crate) fn on_command(&self, notification: i32, lp: i64) {
+        if matches!(notification, 512 | 4 | 9) && self.state.live() == Some(lp as *mut c_void) {
+            // SAFETY: post only a number, never control or Rust addresses.
+            unsafe {
+                PostMessageW(self.state.owner, REPORT_FINISH, 0, self.ticket());
+            }
+        }
+    }
+    pub(crate) fn show(&self) {
+        if let Some(h) = self.state.live() {
+            // SAFETY: the cell belongs to this dialog. Show it above siblings
+            // without changing its position, size or the active window.
+            unsafe {
+                SetWindowPos(h, null_mut(), 0, 0, 0, 0, 2 | 1 | 64 | 16);
+            }
+        }
+        if let Some(h) = self.state.live() {
+            unsafe {
+                SetFocus(h);
+            }
+        }
+    }
+    pub(crate) fn number(&self, value: u32) {
+        if self.state.combo || !self.live() {
+            return;
+        }
+        // SAFETY: the edit consumes each scalar setting synchronously.
+        unsafe {
+            SetDlgItemInt(self.state.owner, 32, value, 0);
+        }
+        if let Some(h) = self.state.live() {
+            unsafe {
+                SendMessageW(h, 197, 16, 0);
+            }
+        }
+        if let Some(h) = self.state.live() {
+            unsafe {
+                SendMessageW(h, 177, 0, -1);
+            }
+        }
+    }
+    pub(crate) fn text(&self) -> Option<Vec<u16>> {
+        let h = self.state.live()?;
+        let mut buf = [0u16; 40];
+        // SAFETY: the local buffer includes space for a trailing zero.
+        let len = unsafe { GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32) };
+        if !self.live() {
+            return None;
+        }
+        Some(buf.get(..usize::try_from(len).ok()?)?.to_vec())
+    }
+    pub(crate) fn choice(&self, text: &[u16], value: i64, first: bool) -> Option<i32> {
+        if !self.state.combo || !text.contains(&0) {
+            return None;
+        }
+        let h = self.state.live()?;
+        // SAFETY: this is a string combo box. It copies the terminated
+        // text, then stores a numeric value for the new entry.
+        let code = if first { 330 } else { 323 };
+        let index = unsafe { SendMessageW(h, code, 0, text.as_ptr() as i64) };
+        if index < 0 || !self.live() {
+            return None;
+        }
+        (unsafe { SendMessageW(h, 337, index as u64, value) } != -1 && self.live())
+            .then_some(index as i32)
+    }
+    pub(crate) fn pick(&self, index: i32) {
+        if self.state.combo {
+            if let Some(h) = self.state.live() {
+                // SAFETY: CB_SETCURSEL takes an integer index.
+                unsafe {
+                    SendMessageW(h, 334, index as u64, 0);
+                }
+            }
+        }
+    }
+    pub(crate) fn selection(&self) -> Option<(i32, i64)> {
+        if !self.state.combo {
+            return None;
+        }
+        let h = self.state.live()?;
+        // SAFETY: both queries operate on the current combo's integer data.
+        let index = unsafe { SendMessageW(h, 327, 0, 0) };
+        if index < 0 || !self.live() {
+            return None;
+        }
+        let value = unsafe { SendMessageW(h, 336, index as u64, 0) };
+        self.live().then_some((index as i32, value))
+    }
+}
+
+impl ReportList<'_> {
+    pub(crate) fn input(self, row: i32, column: i32, combo: bool) -> Option<ReportInput> {
+        if row < 0 || column < 0 || !self.live() {
+            return None;
+        }
+        let owner = self.window.handle;
+        if !unsafe { GetDlgItem(owner, 32) }.is_null() {
+            return None;
+        }
+        let state = std::rc::Rc::new(InputBinding {
+            owner,
+            handle: std::cell::Cell::new(null_mut()),
+            combo,
+        });
+        let registration = InspectorContext::register(state.clone())?;
+        // SAFETY: the list is registered to this dialog. Recheck it around
+        // scrolling and child creation, both of which can dispatch messages.
+        let handle = unsafe { editor_while(self.grid, row, column, combo, || self.live()) }?;
+        state.handle.set(handle);
+        let input = ReportInput {
+            state,
+            registration,
+        };
+        // SAFETY: only the registration number crosses the native boundary.
+        if unsafe { SetWindowSubclass(handle, report_keys, 1, input.ticket() as u64) } == 0 {
+            return None;
+        }
+        Some(input)
+    }
+}
+
+fn clip_cell(mut bounds: tagRECT, header: tagRECT, client: tagRECT) -> Option<tagRECT> {
+    bounds.left = header.left.max(client.left);
+    bounds.right = header.right.min(client.right);
+    bounds.top = bounds.top.max(header.bottom);
+    bounds.bottom = bounds.bottom.min(client.bottom);
+    (bounds.left < bounds.right && bounds.top < bounds.bottom).then_some(bounds)
+}
+
+/// # Safety
+/// The list is Unicode, on the calling thread, and has a header. The
+/// predicate checks that it remains the same control after reentry.
+unsafe fn editor_while(
+    list: *mut c_void,
+    row: i32,
+    col: i32,
+    combo: bool,
+    live: impl Fn() -> bool,
+) -> Option<*mut c_void> {
+    if list.is_null() || row < 0 || col < 0 || !live() {
+        return None;
+    }
+    // SAFETY: list view and header messages operate on live local RECTs
+    // and copy their results before returning.
+    let owner = unsafe { GetParent(list) };
+    let header = unsafe { SendMessageW(list, 4096 + 31, 0, 0) } as *mut c_void;
+    if owner.is_null() || header.is_null() || !live() {
+        return None;
+    }
+    unsafe {
+        SendMessageW(list, 4096 + 19, row as u64, 0);
+    }
+    let mut client = tagRECT::default();
+    if !live() || unsafe { GetClientRect(list, &mut client) } == 0 {
+        return None;
+    }
+    let header_rect = || {
+        if !live()
+            || unsafe { SendMessageW(list, 4096 + 31, 0, 0) } as *mut c_void != header
+            || !live()
+        {
+            return None;
+        }
+        let mut sub = tagRECT::default();
+        if unsafe { SendMessageW(header, 4608 + 7, col as u64, &raw mut sub as i64) } == 0
+            || !live()
+        {
+            return None;
+        }
+        // SAFETY: a Win32 RECT holds the two POINTs expected by MapWindowPoints.
+        unsafe {
+            MapWindowPoints(header, list, (&raw mut sub).cast(), 2);
+        }
+        Some(sub)
+    };
+    let mut sub = header_rect()?;
+    let mut bounds = tagRECT {
+        top: col,
+        ..Default::default()
+    };
+    if unsafe { SendMessageW(list, 4096 + 56, row as u64, &raw mut bounds as i64) } == 0 || !live()
+    {
+        return None;
+    }
+    let offset = if sub.left < 0 {
+        sub.left
+    } else {
+        sub.right.saturating_sub(client.right).max(0)
+    };
+    if offset != 0 {
+        unsafe {
+            SendMessageW(list, 4096 + 20, offset as u64, 0);
+        }
+        sub = header_rect()?;
+    }
+    let mut bounds = clip_cell(bounds, sub, client)?;
+    unsafe {
+        MapWindowPoints(list, owner, (&raw mut bounds).cast(), 2);
+    }
+    let width = bounds.right.checked_sub(bounds.left)?;
+    let height = if combo {
+        220
+    } else {
+        bounds.bottom.checked_sub(bounds.top)?
+    };
+    let (extra, class, style) = if combo {
+        (0, wide_ptr!("COMBOBOX"), 3 | 2097152)
+    } else {
+        (512, wide_ptr!("EDIT"), 128)
+    };
+    // SAFETY: standard child classes with static names. Windows owns the
+    // child until its parent or its registered editor destroys it.
+    let edit = unsafe {
+        CreateWindowExW(
+            extra,
+            class,
+            wide_ptr!(""),
+            1073741824 | style,
+            bounds.left,
+            bounds.top,
+            width,
+            height,
+            owner,
+            32usize as *mut c_void,
+            app().instance.get(),
+            null_mut(),
+        )
+    };
+    if edit.is_null() {
+        return None;
+    }
+    let still_here = || live() && unsafe { GetDlgItem(owner, 32) } == edit;
+    if !still_here() {
+        return None;
+    }
+    unsafe {
+        theme_control(edit);
+    }
+    if !still_here() {
+        return None;
+    }
+    let font = unsafe { SendMessageW(list, 49, 0, 0) };
+    if !still_here() {
+        return None;
+    }
+    unsafe {
+        SendMessageW(edit, 48, font as u64, 0);
+    }
+    still_here().then_some(edit)
+}
+
+/// # Safety
+/// Supply a live list view with no existing cell editor. Its parent and
+/// controls must remain open until this call returns. The caller or parent
+/// destroys the returned child window.
 #[no_mangle]
 pub unsafe extern "C" fn report_editor(
     list: *mut c_void,
@@ -1804,101 +2293,49 @@ pub unsafe extern "C" fn report_editor(
     col: i32,
     combo: bool,
 ) -> *mut c_void {
-    let h: *mut c_void = GetParent(list);
-    let header: *mut c_void = SendMessageW(list, (4096 + 31) as u32, 0u64, 0i64) as *mut c_void;
-    (SendMessageW(
-        list,
-        (4096 + 19) as u32,
-        row as u64,
-        (((((((0u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-            as i32) as u32) as i64),
-    ) as i32);
-    let mut bounds: tagRECT = tagRECT::default();
-    let mut sub: tagRECT = tagRECT::default();
-    let mut visible0: tagRECT = tagRECT::default();
-    if (GetClientRect(list, &raw mut visible0) == 0
-        || (SendMessageW(header, (4608 + 7) as u32, col as u64, &raw mut sub as i64) as i32) == 0
-        || (SendMessageW(
-            list,
-            (4096 + 56) as u32,
-            row as u64,
-            (if !(&raw mut bounds).is_null() {
-                {
-                    {
-                        (*(&raw mut bounds)).top = col;
-                        (*(&raw mut bounds)).left = 0
-                    };
-                    (&raw mut bounds as i64)
-                }
-            } else {
-                ((null_mut::<c_void>() as *mut tagRECT) as i64)
-            }),
-        ) as i32)
-            == 0)
-    {
-        return null_mut::<c_void>();
-    }
-    MapWindowPoints(header, list, &raw mut sub as *mut tagPOINT, 2u32);
-    let offset: i32 = if sub.left < 0 {
-        sub.left
-    } else {
-        (if sub.right > visible0.right {
-            (sub.right - visible0.right)
-        } else {
-            0
-        })
+    unsafe { editor_while(list, row, col, combo, || true) }.unwrap_or(null_mut())
+}
+
+#[test]
+fn cell_editor_stays_below_the_header_and_inside_the_list() {
+    let client = tagRECT {
+        right: 100,
+        bottom: 90,
+        ..Default::default()
     };
-    if offset != 0 {
-        (SendMessageW(list, (4096 + 20) as u32, offset as u64, 0i64) as i32);
-        (SendMessageW(header, (4608 + 7) as u32, col as u64, &raw mut sub as i64) as i32);
-        MapWindowPoints(header, list, &raw mut sub as *mut tagPOINT, 2u32);
-    }
-    visible0.top = sub.bottom;
-    bounds.left = sub.left;
-    bounds.right = sub.right;
-    if IntersectRect(&raw mut bounds, &raw mut bounds, &raw mut visible0) == 0 {
-        return null_mut::<c_void>();
-    }
-    MapWindowPoints(list, h, &raw mut bounds as *mut tagPOINT, 2u32);
-    let style: u32 = (1073741824
-        | (if (combo as i32) != 0 {
-            (3 | 2097152)
-        } else {
-            128
-        })) as u32;
-    let edit: *mut c_void = CreateWindowExW(
-        (if (combo as i32) != 0 { 0 } else { 512 }) as u32,
-        if (combo as i32) != 0 {
-            wide_ptr!("COMBOBOX")
-        } else {
-            wide_ptr!("EDIT")
+    let header = tagRECT {
+        left: 10,
+        right: 120,
+        bottom: 20,
+        ..Default::default()
+    };
+    let cell = tagRECT {
+        top: 14,
+        bottom: 35,
+        ..Default::default()
+    };
+    let r = clip_cell(cell, header, client).unwrap();
+    assert_eq!((r.left, r.top, r.right, r.bottom), (10, 20, 100, 35));
+    assert!(clip_cell(
+        tagRECT {
+            top: 90,
+            bottom: 120,
+            ..cell
         },
-        wide_ptr!(""),
-        style,
-        bounds.left,
-        bounds.top,
-        bounds.right - bounds.left,
-        if (combo as i32) != 0 {
-            220
-        } else {
-            (bounds.bottom - bounds.top)
+        header,
+        client
+    )
+    .is_none());
+    assert!(clip_cell(
+        tagRECT {
+            top: 1,
+            bottom: 20,
+            ..cell
         },
-        h,
-        32i64 as *mut c_void,
-        app().instance.get(),
-        null_mut::<c_void>(),
-    );
-    if edit.is_null() {
-        return null_mut::<c_void>();
-    }
-    theme_control(edit);
-    SendMessageW(
-        edit,
-        48u32,
-        SendMessageW(list, 49u32, 0u64, 0i64) as u64,
-        0i64,
-    );
-    return edit;
+        header,
+        client
+    )
+    .is_none());
 }
 
 /// Measure a dialog using anchors that outlive every window message.

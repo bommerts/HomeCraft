@@ -1830,6 +1830,7 @@ impl SourceTable {
             // SAFETY: the list validates the sender before decoding the payload.
             match unsafe { list.event(wp, lp) } {
                 Some(ReportEvent::Changed) => self.buttons(window, list),
+                Some(ReportEvent::EndEdit) => {}
                 Some(ReportEvent::Click { row, column, twice }) => {
                     let cmd = match (column, twice) {
                         (4..=6, false) => 14 + column,
