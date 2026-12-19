@@ -210,170 +210,137 @@ pub unsafe extern "C" fn run_label(o: *mut Json, out: *mut i8) {
     }
 }
 
-unsafe fn clean_run(pts: *mut Json) {
-    if pts.is_null() || (*pts).kind != ARRAY {
+// Keep the existing point objects. In particular, snapping metadata may
+// live on a point and must survive removal of redundant intermediate rows.
+fn clean_run(mut points: PlanEdit<'_>) {
+    let rows = points.view();
+    if rows.kind() != ARRAY {
         return;
     }
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(pts) {
-            {
-                let j: *mut Json = at(pts, i);
-                let q: V = xy(j);
-                if (!(fpclassify(
-                    2,
-                    1,
-                    -1i32,
-                    -2i32,
-                    0,
-                    number(j, c"x".as_ptr().cast_mut(), f32::NAN as f64) as f64,
-                ) <= 0)
-                    || !(fpclassify(
-                        2,
-                        1,
-                        -1i32,
-                        -2i32,
-                        0,
-                        number(j, c"y".as_ptr().cast_mut(), f32::NAN as f64) as f64,
-                    ) <= 0)
-                    || (n != 0 && dist(xy(at(pts, n - 1)), q) <= 0.05f64))
-                {
-                    drop(j);
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if n >= 2 {
-                    let b: V = xy(at(pts, n - 1));
-                    let u: V = sub(b, xy(at(pts, n - 2)));
-                    let w: V = sub(q, b);
-                    if dot(u, w) > 0.0f64 && fabs(cross(u, w)) <= 1e-06f64 * length(u) * length(w) {
-                        drop(at(pts, n - 1));
-                        n -= 1;
-                    }
-                }
-                (*(*pts).child.offset({
-                    let old = n;
-                    n += 1;
-                    old
-                } as isize)) = j;
-            }
-            i += 1;
+    let mut kept = Vec::new();
+    for i in 0..rows.count() {
+        let point = rows.at(i);
+        if !point.number(c"x", f64::NAN).is_finite() || !point.number(c"y", f64::NAN).is_finite() {
+            continue;
         }
+        let q = point.xy();
+        if let Some(&j) = kept.last() {
+            let b = rows.at(j).xy();
+            if dist(b, q) <= 0.05 {
+                continue;
+            }
+            if kept.len() >= 2 {
+                let u = sub(b, rows.at(kept[kept.len() - 2]).xy());
+                let w = sub(q, b);
+                if dot(u, w) > 0. && cross(u, w).abs() <= 1e-6 * length(u) * length(w) {
+                    kept.pop();
+                }
+            }
+        }
+        kept.push(i);
     }
-    (*pts).n = n;
+    points.retain_indices(kept);
 }
 
-unsafe fn clean_spec(r: *mut Json) {
-    if run_info(r).is_null() {
-        setstr(r, c"kind".as_ptr().cast_mut(), c"cold".as_ptr().cast_mut());
+fn clean_spec(lib: PlanRef<'_>, mut run: PlanEdit<'_>) {
+    if run_definition(lib, run.view()).is_null() {
+        run.set_text(c"kind", c"cold");
     }
-    let k: *mut Json = run_info(r);
-    if num(r, c"size".as_ptr().cast_mut()) <= 0.0f64 {
-        setnum(
-            r,
-            c"size".as_ptr().cast_mut(),
-            num(k, c"defaultSize".as_ptr().cast_mut()),
-        );
+    let kind = run_definition(lib, run.view());
+    if run.view().num(c"size") <= 0. {
+        run.set_number(c"size", kind.num(c"defaultSize"));
     }
-    if !is(
-        r,
-        c"elevation".as_ptr().cast_mut(),
-        c"custom".as_ptr().cast_mut(),
-    ) && !is(
-        r,
-        c"elevation".as_ptr().cast_mut(),
-        c"joists".as_ptr().cast_mut(),
-    ) && !is(
-        r,
-        c"elevation".as_ptr().cast_mut(),
-        c"ceiling".as_ptr().cast_mut(),
+    if !matches!(
+        run.view().text(c"elevation").to_bytes(),
+        b"custom" | b"joists" | b"ceiling"
     ) {
-        setstr(
-            r,
-            c"elevation".as_ptr().cast_mut(),
-            text(k, c"defaultElevation".as_ptr().cast_mut()),
-        );
+        run.set_text(c"elevation", kind.text(c"defaultElevation"));
     }
-    if !air(r) {
-        unset(r, c"shape".as_ptr().cast_mut());
-        unset(r, c"ductWidth".as_ptr().cast_mut());
-        unset(r, c"ductHeight".as_ptr().cast_mut());
-    } else if rectangular(r) {
-        if num(r, c"ductWidth".as_ptr().cast_mut()) <= 0.0f64 {
-            setnum(r, c"ductWidth".as_ptr().cast_mut(), 12.0f64);
+    if !is_duct(lib, run.view()) {
+        for key in [c"shape", c"ductWidth", c"ductHeight"] {
+            run.unset(key);
         }
-        if num(r, c"ductHeight".as_ptr().cast_mut()) <= 0.0f64 {
-            setnum(r, c"ductHeight".as_ptr().cast_mut(), 8.0f64);
-        }
-    } else if is(
-        r,
-        c"kind".as_ptr().cast_mut(),
-        c"flex-duct".as_ptr().cast_mut(),
-    ) {
-        setstr(
-            r,
-            c"shape".as_ptr().cast_mut(),
-            c"round".as_ptr().cast_mut(),
-        );
-    }
-    if !is(r, c"kind".as_ptr().cast_mut(), c"drain".as_ptr().cast_mut())
-        || num(r, c"slope".as_ptr().cast_mut()) < 0.0f64
-    {
-        unset(r, c"slope".as_ptr().cast_mut());
-    }
-    if !is(r, c"material".as_ptr().cast_mut(), id(run_material(r))) {
-        unset(r, c"material".as_ptr().cast_mut());
-    }
-    let mut numbers: [*mut i8; 4] = [
-        c"riseStart".as_ptr().cast_mut(),
-        c"riseEnd".as_ptr().cast_mut(),
-        c"z".as_ptr().cast_mut(),
-        c"slope".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-            if !(fpclassify(
-                2,
-                1,
-                -1i32,
-                -2i32,
-                0,
-                number(r, numbers[i as usize], f32::NAN as f64) as f64,
-            ) <= 0)
-            {
-                unset(r, numbers[i as usize]);
+    } else if has_rectangular_section(run.view()) {
+        for (key, default) in [(c"ductWidth", 12.), (c"ductHeight", 8.)] {
+            if run.view().num(key) <= 0. {
+                run.set_number(key, default);
             }
-            i += 1;
+        }
+    } else if run.view().is(c"kind", c"flex-duct") {
+        run.set_text(c"shape", c"round");
+    }
+    if !run.view().is(c"kind", c"drain") || run.view().num(c"slope") < 0. {
+        run.unset(c"slope");
+    }
+    if !run
+        .view()
+        .is(c"material", pipe_material_spec(lib, run.view()).id())
+    {
+        run.unset(c"material");
+    }
+    for key in [c"riseStart", c"riseEnd", c"z", c"slope"] {
+        if !run.view().number(key, f64::NAN).is_finite() {
+            run.unset(key);
         }
     }
-    if (*text(r, c"startAt".as_ptr().cast_mut())) == 0 {
-        unset(r, c"startAt".as_ptr().cast_mut());
-    }
-    if (*text(r, c"endAt".as_ptr().cast_mut())) == 0 {
-        unset(r, c"endAt".as_ptr().cast_mut());
+    for key in [c"startAt", c"endAt"] {
+        if run.view().text(key).is_empty() {
+            run.unset(key);
+        }
     }
 }
 
-unsafe fn run_spec(p: *mut Json, kind: *mut i8, automatic: bool) -> *mut Json {
-    let mut spec: *mut Json = copy(get(mep(c"defaults".as_ptr().cast_mut()), kind));
-    if spec.is_null() {
-        spec = node(OBJECT);
-    }
+fn run_spec(lib: PlanRef<'_>, plan: PlanRef<'_>, kind: &CStr, automatic: bool) -> json::Owned {
+    let mut result = lib
+        .field(c"mep")
+        .field(c"defaults")
+        .field(kind)
+        .duplicate()
+        .unwrap_or_else(json::Owned::empty_object);
+    let mut spec = result.edit();
     if !automatic {
-        merge_fields(
-            spec,
-            get(get(settings(p), c"mepDefaults".as_ptr().cast_mut()), kind),
-        );
+        spec.merge_from(plan.settings().field(c"mepDefaults").field(kind));
     }
-    setstr(spec, c"kind".as_ptr().cast_mut(), kind);
-    clean_spec(spec);
-    return spec;
+    spec.set_text(c"kind", kind);
+    clean_spec(lib, spec);
+    result
 }
 
+fn prepare_run(
+    lib: PlanRef<'_>,
+    plan: PlanRef<'_>,
+    level: &CStr,
+    kind: &CStr,
+    points: PlanRef<'_>,
+    automatic: bool,
+) -> Option<json::Owned> {
+    if lib.field(c"mep").field(c"kinds").field(kind).is_null()
+        || points.kind() != ARRAY
+        || plan.field(c"levels").find_id(level).is_null()
+    {
+        return None;
+    }
+    let mut points = points.duplicate()?;
+    clean_run(points.edit());
+    if points.view().count() < 2 {
+        return None;
+    }
+    let mut result = json::Owned::empty_object();
+    let mut run = result.edit();
+    run.set_text(c"id", &entity_name(b'm'));
+    run.set_text(c"levelId", level);
+    run.merge_from(run_spec(lib, plan, kind, automatic).view());
+    run.replace(c"pts", points);
+    if automatic {
+        run.set_flag(c"auto", true);
+    }
+    Some(result)
+}
+
+/// # Safety
+/// The drawing must be editable on this thread. The input tree and both
+/// terminated names must be readable until the new run has been prepared.
+/// The result borrows the drawing and expires when the run is removed.
 #[no_mangle]
 pub unsafe extern "C" fn new_run(
     p: *mut Json,
@@ -382,300 +349,234 @@ pub unsafe extern "C" fn new_run(
     pts: *mut Json,
     automatic: bool,
 ) -> *mut Json {
-    if get(mep(c"kinds".as_ptr().cast_mut()), kind).is_null()
-        || pts.is_null()
-        || (*pts).kind != ARRAY
-        || find_id(get(p, c"levels".as_ptr().cast_mut()), level).is_null()
-    {
-        return null_mut::<Json>();
+    if level.is_null() || kind.is_null() {
+        return null_mut();
     }
-    let q: *mut Json = copy(pts);
-    clean_run(q);
-    if count(q) < 2 {
-        drop(q);
-        return null_mut::<Json>();
-    }
-    let r: *mut Json = create(p, c"mepRuns".as_ptr().cast_mut(), level);
-    let spec: *mut Json = run_spec(p, kind, automatic);
-    merge_fields(r, spec);
-    drop(spec);
-    put(r, c"pts".as_ptr().cast_mut(), q);
-    if automatic {
-        setbool(r, c"auto".as_ptr().cast_mut(), true);
-    }
-    return r;
+    // SAFETY: all inputs are read together. They can belong to the drawing
+    // itself because no borrow survives into the append below.
+    let Some(run) = (unsafe {
+        prepare_run(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            CStr::from_ptr(level),
+            CStr::from_ptr(kind),
+            PlanRef::from_raw(pts),
+            automatic,
+        )
+    }) else {
+        return null_mut();
+    };
+    // SAFETY: the prepared run is independent of the editable drawing.
+    let mut plan = unsafe { PlanEdit::from_raw(p) };
+    let Some(index) = append_prepared_run(&mut plan, run) else {
+        return null_mut();
+    };
+    plan.field(c"mepRuns").at(index).as_mut_ptr()
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn run_move_end(o: *mut Json, start: bool, q: V) {
-    let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-    let n: i32 = count(pts);
-    if n < 2 {
+fn move_end(mut points: PlanEdit<'_>, start: bool, q: V) {
+    let rows = points.view();
+    let n = rows.count();
+    if rows.kind() != ARRAY || n < 2 {
         return;
     }
-    let first: *mut Json = at(pts, if (start as i32) != 0 { 0 } else { (n - 1) });
-    let next: *mut Json = at(pts, if (start as i32) != 0 { 1 } else { (n - 2) });
-    let a: V = xy(first);
-    let b: V = xy(next);
-    let h: bool = fabs(a.y - b.y) < 1e-06f64;
-    let vert: bool = fabs(a.x - b.x) < 1e-06f64;
-    setxy(first, q);
+    let (first, next) = if start { (0, 1) } else { (n - 1, n - 2) };
+    let a = rows.at(first).xy();
+    let b = rows.at(next).xy();
+    let horizontal = (a.y - b.y).abs() < 1e-6;
+    let vertical = (a.x - b.x).abs() < 1e-6;
+    points.at(first).set_xy(q);
     if n > 2 {
-        if h {
-            setnum(next, c"y".as_ptr().cast_mut(), q.y);
-        } else if vert {
-            setnum(next, c"x".as_ptr().cast_mut(), q.x);
+        if horizontal {
+            points.at(next).set_number(c"y", q.y);
+        } else if vertical {
+            points.at(next).set_number(c"x", q.x);
         }
-    } else if ((h as i32) != 0 || (vert as i32) != 0)
-        && fabs(q.x - b.x) > 1e-06f64
-        && fabs(q.y - b.y) > 1e-06f64
-    {
-        let c: *mut Json = push(
-            pts,
-            point(if (h as i32) != 0 {
-                v(q.x, b.y)
-            } else {
-                v(b.x, q.y)
-            }),
-        );
-        (*(*pts).child.offset(2isize)) = *(*pts).child.offset(1isize);
-        (*(*pts).child.offset(1isize)) = c;
+    } else if (horizontal || vertical) && (q.x - b.x).abs() > 1e-6 && (q.y - b.y).abs() > 1e-6 {
+        let corner = if horizontal { v(q.x, b.y) } else { v(b.x, q.y) };
+        points.insert_owned(1, owned_point(corner));
     }
-    clean_run(pts);
+    clean_run(points);
 }
 
-unsafe fn clean_defaults(o: *mut Json, kind: *mut i8) {
-    let info: *mut Json = get(mep(c"kinds".as_ptr().cast_mut()), kind);
-    let duct: bool = is(
-        info,
-        c"family".as_ptr().cast_mut(),
-        c"duct".as_ptr().cast_mut(),
+/// # Safety
+/// The run must be null or exclusively editable for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn run_move_end(o: *mut Json, start: bool, q: V) {
+    // SAFETY: only the child list is used during the exclusive edit.
+    move_end(
+        unsafe { PlanEdit::from_raw(o) }.into_field(c"pts"),
+        start,
+        q,
     );
-    {
-        let mut i: i32 = count(o) - 1;
-        'cycle1: while i >= 0 {
-            {
-                let j: *mut Json = at(o, i);
-                let key: *mut i8 = (*j).key;
-                if key.is_null() {
-                    remove_at(o, i);
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
-                }
-                let finite: bool = ((*j).kind == NUMBER
-                    && fpclassify(2, 1, -1i32, -2i32, 0, (*j).number as f64) <= 0);
-                if (strcmp(key, c"size".as_ptr().cast_mut()) == 0
-                    || ((duct as i32) != 0
-                        && (strcmp(key, c"ductWidth".as_ptr().cast_mut()) == 0
-                            || strcmp(key, c"ductHeight".as_ptr().cast_mut()) == 0)))
-                    && (finite as i32) != 0
-                    && (*j).number > 0.0f64
-                {
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
-                }
-                if strcmp(key, c"elevation".as_ptr().cast_mut()) == 0
-                    && ((is(o, key, c"ceiling".as_ptr().cast_mut()) as i32) != 0
-                        || (is(o, key, c"custom".as_ptr().cast_mut()) as i32) != 0
-                        || (is(o, key, c"joists".as_ptr().cast_mut()) as i32) != 0)
-                {
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
-                }
-                if strcmp(key, c"shape".as_ptr().cast_mut()) == 0
-                    && (duct as i32) != 0
-                    && ((is(o, key, c"round".as_ptr().cast_mut()) as i32) != 0
-                        || (!(strcmp(kind, c"flex-duct".as_ptr().cast_mut()) == 0)
-                            && (is(o, key, c"rect".as_ptr().cast_mut()) as i32) != 0))
-                {
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
-                }
-                if strcmp(key, c"slope".as_ptr().cast_mut()) == 0
-                    && strcmp(kind, c"drain".as_ptr().cast_mut()) == 0
-                    && (finite as i32) != 0
-                    && (*j).number >= 0.0f64
-                {
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
-                }
-                if strcmp(key, c"z".as_ptr().cast_mut()) == 0 && (finite as i32) != 0 {
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
-                }
-                if strcmp(key, c"material".as_ptr().cast_mut()) == 0
-                    && compatible(
-                        PlanRef::from_raw(mep(c"materials".as_ptr().cast_mut()))
-                            .find_id(CStr::from_ptr(text(o, key))),
-                        CStr::from_ptr(kind),
-                    )
-                {
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
-                }
-                remove_at(o, i);
+}
+
+fn clean_defaults(lib: PlanRef<'_>, mut defaults: PlanEdit<'_>, kind: &CStr) {
+    let mep = lib.field(c"mep");
+    let duct = mep.field(c"kinds").field(kind).is(c"family", c"duct");
+    for i in (0..defaults.view().count()).rev() {
+        let field = defaults.view().at(i);
+        let number = field.as_number(f64::NAN);
+        let positive = number.is_finite() && number > 0.;
+        let valid = match field.key().map(CStr::to_bytes) {
+            Some(b"size") => positive,
+            Some(b"ductWidth" | b"ductHeight") => duct && positive,
+            Some(b"elevation") => matches!(
+                defaults.view().text(c"elevation").to_bytes(),
+                b"ceiling" | b"custom" | b"joists"
+            ),
+            Some(b"shape") => {
+                duct && (defaults.view().is(c"shape", c"round")
+                    || (kind != c"flex-duct" && defaults.view().is(c"shape", c"rect")))
             }
-            i -= 1;
+            Some(b"slope") => kind == c"drain" && number.is_finite() && number >= 0.,
+            Some(b"z") => number.is_finite(),
+            Some(b"material") => compatible(
+                mep.field(c"materials")
+                    .find_id(defaults.view().text(c"material")),
+                kind,
+            ),
+            _ => false,
+        };
+        if !valid {
+            defaults.remove(i);
         }
     }
 }
 
-unsafe fn migrate_mep(p: *mut Json) {
-    let sets: *mut Json = get(p, c"layerSets".as_ptr().cast_mut());
-    let cfg: *mut Json = settings(p);
-    let defs: *mut Json = get(cfg, c"mepDefaults".as_ptr().cast_mut());
-    let base: *mut Json = get(
-        at(
-            get(scene_library().data, c"templates".as_ptr().cast_mut()),
-            0,
-        ),
-        c"plan".as_ptr().cast_mut(),
-    );
-    let originals: *mut Json = get(base, c"layerSets".as_ptr().cast_mut());
-    let mut names: [*mut i8; 4] = [
-        c"electrical-plan".as_ptr().cast_mut(),
-        c"framing-plan".as_ptr().cast_mut(),
-        c"plumbing-plan".as_ptr().cast_mut(),
-        c"hvac-plan".as_ptr().cast_mut(),
+fn migrate_mep(lib: PlanRef<'_>, mut plan: PlanEdit<'_>) {
+    let originals = lib
+        .field(c"templates")
+        .at(0)
+        .field(c"plan")
+        .field(c"layerSets");
+    let first = !plan.view().flag(c"mepLayerSets");
+    let upgrade = plan.view().num(c"mepLayerSetsVersion") < 3.;
+    let mut sets = plan.field(c"layerSets");
+    let layers = [
+        c"plumbing",
+        c"hvac",
+        c"electrical",
+        c"electrical-wiring",
+        c"roof",
+        c"roof-trim",
     ];
-    let first: bool = !flag(p, c"mepLayerSets".as_ptr().cast_mut());
-    let upgrade: bool = num(p, c"mepLayerSetsVersion".as_ptr().cast_mut()) < 3.0f64;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let mut set: *mut Json = find_id(sets, names[i as usize]);
-                if set.is_null() && i >= 2 && (first as i32) != 0 {
-                    set = push(sets, copy(find_id(originals, names[i as usize])));
+    let names = [
+        c"electrical-plan",
+        c"framing-plan",
+        c"plumbing-plan",
+        c"hvac-plan",
+    ];
+    for (i, name) in names.into_iter().enumerate() {
+        let index = (0..sets.view().count()).find(|&index| sets.view().at(index).is(c"id", name));
+        let index = match index {
+            Some(index) => index,
+            None if first && i >= 2 => {
+                let Some(original) = originals.find_id(name).duplicate() else {
+                    continue;
+                };
+                let index = sets.view().count();
+                if !sets.append_owned(original) {
+                    continue;
                 }
-                if set.is_null() || !upgrade {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let over: *mut Json = ensure(set, c"overrides".as_ptr().cast_mut(), OBJECT);
-                let mut layers: [*mut i8; 6] = [
-                    c"plumbing".as_ptr().cast_mut(),
-                    c"hvac".as_ptr().cast_mut(),
-                    c"electrical".as_ptr().cast_mut(),
-                    c"electrical-wiring".as_ptr().cast_mut(),
-                    c"roof".as_ptr().cast_mut(),
-                    c"roof-trim".as_ptr().cast_mut(),
-                ];
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while (j
-                        < (if i < 2 {
-                            2
-                        } else {
-                            ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)
-                        }))
-                    {
-                        {
-                            if (i == 2 && j == 0)
-                                || (i == 3 && j == 1)
-                                || !get(over, layers[j as usize]).is_null()
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            setbool(over, layers[j as usize], false);
-                        }
-                        j += 1;
-                    }
-                }
+                index
             }
-            i += 1;
+            None => continue,
+        };
+        if !upgrade {
+            continue;
+        }
+        let mut set = sets.at(index);
+        if set.view().field(c"overrides").kind() == NIL {
+            set.replace(c"overrides", json::Owned::empty_object());
+        }
+        let mut overrides = set.field(c"overrides");
+        if overrides.view().kind() != OBJECT {
+            continue;
+        }
+        let limit = if i < 2 { 2 } else { layers.len() };
+        for (j, &layer) in layers[..limit].iter().enumerate() {
+            if i != j + 2 && overrides.view().field(layer).is_null() {
+                overrides.set_flag(layer, false);
+            }
         }
     }
     if first {
-        setbool(p, c"mepLayerSets".as_ptr().cast_mut(), true);
+        plan.set_flag(c"mepLayerSets", true);
     }
     if upgrade {
-        setnum(p, c"mepLayerSetsVersion".as_ptr().cast_mut(), 3.0f64);
+        plan.set_number(c"mepLayerSetsVersion", 3.);
     }
-    if !defs.is_null() && (*defs).kind != OBJECT {
-        unset(cfg, c"mepDefaults".as_ptr().cast_mut());
-    } else {
-        {
-            let mut i: i32 = count(defs) - 1;
-            while i >= 0 {
-                {
-                    let d: *mut Json = at(defs, i);
-                    if (*d).key.is_null()
-                        || get(mep(c"kinds".as_ptr().cast_mut()), (*d).key).is_null()
-                        || (*d).kind != OBJECT
-                    {
-                        remove_at(defs, i);
-                    } else {
-                        clean_defaults(d, (*d).key);
-                    }
-                }
-                i -= 1;
+    let mut cfg = plan.field(c"settings");
+    let mut defaults = cfg.field(c"mepDefaults");
+    if defaults.view().kind() == OBJECT {
+        let kinds = lib.field(c"mep").field(c"kinds");
+        for index in (0..defaults.view().count()).rev() {
+            let entry = defaults.view().at(index);
+            if let Some(kind) = entry
+                .key()
+                .filter(|key| entry.kind() == OBJECT && !kinds.field(key).is_null())
+                .map(CStr::to_owned)
+            {
+                clean_defaults(lib, defaults.at(index), &kind);
+            } else {
+                defaults.remove(index);
             }
         }
+    } else if !defaults.view().is_null() {
+        cfg.unset(c"mepDefaults");
     }
-    let auto0: *mut Json = get(p, c"mepAuto".as_ptr().cast_mut());
-    if !auto0.is_null() && (*auto0).kind != OBJECT {
-        unset(p, c"mepAuto".as_ptr().cast_mut());
+    let auto = plan.view().field(c"mepAuto");
+    if !auto.is_null() && auto.kind() != OBJECT {
+        plan.unset(c"mepAuto");
     }
 }
 
+fn normalize_runs(lib: PlanRef<'_>, mut plan: PlanEdit<'_>) -> Vec<i32> {
+    let (mut runs, levels) = plan.field_with(c"mepRuns", c"levels");
+    let mut discarded = Vec::new();
+    for i in (0..runs.view().count()).rev() {
+        let mut run = runs.at(i);
+        clean_run(run.field(c"pts"));
+        let points = run.view().field(c"pts");
+        if points.kind() != ARRAY
+            || points.count() < 2
+            || levels.find_id(run.view().text(c"levelId")).is_null()
+        {
+            discarded.push(i);
+        } else {
+            clean_spec(lib, run);
+        }
+    }
+    discarded
+}
+
+/// # Safety
+/// The caller owns the editable drawing on the scene thread. Its library
+/// is separate from the drawing, and is stable during migration.
 #[no_mangle]
 pub unsafe extern "C" fn normalize_mep(p: *mut Json, migration: bool) {
-    if mep(c"kinds".as_ptr().cast_mut()).is_null() {
+    // SAFETY: only the independent catalog remains borrowed between edits.
+    let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+    if lib.field(c"mep").field(c"kinds").is_null() {
         return;
     }
     if migration {
-        migrate_mep(p);
+        migrate_mep(lib, unsafe { PlanEdit::from_raw(p) });
     }
-    let runs: *mut Json = get(p, c"mepRuns".as_ptr().cast_mut());
-    {
-        let mut i: i32 = count(runs) - 1;
-        'cycle1: while i >= 0 {
-            {
-                let r: *mut Json = at(runs, i);
-                let pts: *mut Json = get(r, c"pts".as_ptr().cast_mut());
-                clean_run(pts);
-                if find_id(
-                    get(p, c"levels".as_ptr().cast_mut()),
-                    text(r, c"levelId".as_ptr().cast_mut()),
-                )
-                .is_null()
-                    || pts.is_null()
-                    || (*pts).kind != ARRAY
-                    || count(pts) < 2
-                {
-                    clear_entity_bindings(p, r);
-                    remove_at(runs, i);
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
-                }
-                clean_spec(r);
-            }
-            i -= 1;
+    // Release all child borrows before changing layer and material bindings.
+    let discarded = normalize_runs(lib, unsafe { PlanEdit::from_raw(p) });
+    for i in discarded {
+        // SAFETY: removal is in reverse index order. Clearing bindings does
+        // not remove the run or its siblings, and retains no references.
+        unsafe {
+            let row = PlanEdit::from_raw(p).field(c"mepRuns").at(i).as_mut_ptr();
+            clear_entity_bindings(p, row);
+            PlanEdit::from_raw(p).field(c"mepRuns").remove(i);
         }
     }
-    follow_systems(p, migration);
+    // SAFETY: the drawing has no remaining tree borrows.
+    unsafe { follow_systems(p, migration) };
 }
 
 #[no_mangle]
@@ -1307,39 +1208,23 @@ pub unsafe extern "C" fn run_model(s: *mut Scene, o: *mut Json, overlay: bool) {
 
 /* Pipe and duct tools use the same sketch editor as open trim paths. */
 
+pub(crate) fn run_kind(cmd: i32) -> &'static CStr {
+    match cmd {
+        COLD => c"cold",
+        HOT => c"hot",
+        DRAIN => c"drain",
+        PIPE_VENT => c"vent",
+        PIPE_GAS => c"gas",
+        DUCT => c"supply-duct",
+        DUCT_RETURN => c"return-duct",
+        DUCT_FLEX => c"flex-duct",
+        _ => c"",
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn mep_tool_kind(cmd: i32) -> *mut i8 {
-    'cases1: {
-        match cmd {
-            COLD => {
-                return c"cold".as_ptr().cast_mut();
-            }
-            HOT => {
-                return c"hot".as_ptr().cast_mut();
-            }
-            DRAIN => {
-                return c"drain".as_ptr().cast_mut();
-            }
-            PIPE_VENT => {
-                return c"vent".as_ptr().cast_mut();
-            }
-            PIPE_GAS => {
-                return c"gas".as_ptr().cast_mut();
-            }
-            DUCT => {
-                return c"supply-duct".as_ptr().cast_mut();
-            }
-            DUCT_RETURN => {
-                return c"return-duct".as_ptr().cast_mut();
-            }
-            DUCT_FLEX => {
-                return c"flex-duct".as_ptr().cast_mut();
-            }
-            _ => {
-                return c"".as_ptr().cast_mut();
-            }
-        }
-    }
+    run_kind(cmd).as_ptr().cast_mut()
 }
 
 #[repr(C)]
@@ -1627,10 +1512,12 @@ pub unsafe extern "C" fn edit_run_handle(
 ) -> bool {
     let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
     let leg: bool = (handle & 1) != 0;
+    if handle < 100 {
+        return false;
+    }
     let i: i32 = (handle - 100) / 2;
     let last: i32 = count(pts) - 1;
     if (run_info(o).is_null()
-        || handle < 100
         || last < 1
         || i + (leg as i32) > last
         || !(fpclassify(
@@ -1724,143 +1611,134 @@ pub unsafe extern "C" fn edit_run_handle(
             }
         }
     }
-    let edited: *mut Json = copy(pts);
-    setxy(at(edited, i), dest);
-    if leg {
-        setxy(at(edited, i + 1), add(b, sub(dest, a)));
-    }
-    clean_run(edited);
-    if count(edited) < 2 {
-        drop(edited);
+    commit_handle(PlanEdit::from_raw(o), i, leg, dest, fixed_cstr(&key))
+}
+
+fn commit_handle(mut run: PlanEdit<'_>, i: i32, leg: bool, dest: V, key: &CStr) -> bool {
+    let rows = run.view().field(c"pts");
+    let last = rows.count() - 1;
+    if rows.kind() != ARRAY || last < 1 || i < 0 || i > last - i32::from(leg) {
         return false;
     }
-    put(o, c"pts".as_ptr().cast_mut(), edited);
-    {
-        let mut end: i32 = 0;
-        'cycle2: while end < 2 {
-            {
-                if (if end != 0 {
-                    ((i + (leg as i32) != last) as i32)
-                } else {
-                    ((i != 0) as i32)
-                }) != 0
-                {
-                    {
-                        end += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let field: *mut i8 = if end != 0 {
-                    c"endAt".as_ptr().cast_mut()
-                } else {
-                    c"startAt".as_ptr().cast_mut()
-                };
-                if (*(&raw mut key as *mut i8)) != 0 {
-                    setstr(o, field, &raw mut key as *mut i8);
-                } else {
-                    unset(o, field);
-                }
+    let Some(mut draft) = rows.duplicate() else {
+        return false;
+    };
+    draft.edit().at(i).set_xy(dest);
+    if leg {
+        let moved = add(rows.at(i + 1).xy(), sub(dest, rows.at(i).xy()));
+        draft.edit().at(i + 1).set_xy(moved);
+    }
+    clean_run(draft.edit());
+    if draft.view().count() < 2 {
+        return false;
+    }
+    run.replace(c"pts", draft);
+    for (field, moved) in [(c"startAt", i == 0), (c"endAt", i + i32::from(leg) == last)] {
+        if moved {
+            if key.is_empty() {
+                run.unset(field);
+            } else {
+                run.set_text(field, key);
             }
-            end += 1;
         }
     }
-    return true;
+    true
 }
 
-unsafe fn same_spec(o: *mut Json, spec: *mut Json) -> bool {
-    if !is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        text(spec, c"kind".as_ptr().cast_mut()),
-    ) || !is(
-        o,
-        c"elevation".as_ptr().cast_mut(),
-        text(spec, c"elevation".as_ptr().cast_mut()),
-    ) || !(strcmp(id(run_material(o)), id(run_material(spec))) == 0)
-        || (rectangular(o) as i32) != (rectangular(spec) as i32)
+fn same_spec(lib: PlanRef<'_>, run: PlanRef<'_>, spec: PlanRef<'_>) -> bool {
+    let rectangular = |item| is_duct(lib, item) && has_rectangular_section(item);
+    if !run.is(c"kind", spec.text(c"kind"))
+        || !run.is(c"elevation", spec.text(c"elevation"))
+        || pipe_material_spec(lib, run).id() != pipe_material_spec(lib, spec).id()
+        || rectangular(run) != rectangular(spec)
+        || (run.is(c"elevation", c"custom")
+            && (run.number(c"z", 48.) - spec.number(c"z", 48.)).abs() > 0.001)
+        || (run.is(c"kind", c"drain") && (run.num(c"slope") - spec.num(c"slope")).abs() > 1e-6)
     {
         return false;
     }
-    if (is(
-        o,
-        c"elevation".as_ptr().cast_mut(),
-        c"custom".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        && fabs(
-            number(o, c"z".as_ptr().cast_mut(), 48.0f64)
-                - number(spec, c"z".as_ptr().cast_mut(), 48.0f64),
-        ) > 0.001f64
-    {
-        return false;
-    }
-    if (is(o, c"kind".as_ptr().cast_mut(), c"drain".as_ptr().cast_mut()) as i32) != 0
-        && fabs(num(o, c"slope".as_ptr().cast_mut()) - num(spec, c"slope".as_ptr().cast_mut()))
-            > 1e-06f64
-    {
-        return false;
-    }
-    return ((if (rectangular(o) as i32) != 0 {
-        ((fabs(run_width(o) - run_width(spec)) < 0.001f64
-            && fabs(
-                num(o, c"ductHeight".as_ptr().cast_mut())
-                    - num(spec, c"ductHeight".as_ptr().cast_mut()),
-            ) < 0.001f64) as i32)
+    if rectangular(run) {
+        (outside_width(lib, run) - outside_width(lib, spec)).abs() < 0.001
+            && (run.num(c"ductHeight") - spec.num(c"ductHeight")).abs() < 0.001
     } else {
-        ((fabs(num(o, c"size".as_ptr().cast_mut()) - num(spec, c"size".as_ptr().cast_mut()))
-            < 1e-06f64) as i32)
-    }) != 0);
+        (run.num(c"size") - spec.num(c"size")).abs() < 1e-6
+    }
 }
 
-unsafe fn append_run_point(pts: *mut Json, p: V, shift: bool, ctrl: bool, key: *mut i8) {
-    let n: i32 = count(pts);
-    if n > 2045 {
+fn append_run_point(mut points: PlanEdit<'_>, p: V, shift: bool, ctrl: bool, key: &CStr) {
+    let n = points.view().count();
+    if n > 2045 || points.view().kind() != ARRAY {
         return;
     }
-    if n != 0 {
-        let prev: *mut Json = at(pts, n - 1);
-        let a: V = xy(prev);
-        let d: V = sub(p, a);
-        if length(d) < 0.05f64 {
+    if n > 0 {
+        let prev = points.view().at(n - 1);
+        let a = prev.xy();
+        let d = sub(p, a);
+        if length(d) < 0.05 {
             return;
         }
-        if !ctrl && fabs(d.x) > 0.01f64 && fabs(d.y) > 0.01f64 {
-            if shift {
-                if fabs(fabs(d.x) - fabs(d.y)) > 0.01f64 {
-                    push(
-                        pts,
-                        point(if fabs(d.x) > fabs(d.y) {
-                            v(p.x - copysign(fabs(d.y), d.x), a.y)
-                        } else {
-                            v(a.x, p.y - copysign(fabs(d.x), d.y))
-                        }),
-                    );
-                }
+        let (dx, dy) = (d.x.abs(), d.y.abs());
+        if !ctrl && dx > 0.01 && dy > 0.01 {
+            let elbow = if shift {
+                ((dx - dy).abs() > 0.01).then(|| {
+                    if dx > dy {
+                        v(p.x - copysign(dy, d.x), a.y)
+                    } else {
+                        v(a.x, p.y - copysign(dx, d.y))
+                    }
+                })
             } else {
-                let dir: V = if n > 1 {
-                    sub(a, xy(at(pts, n - 2)))
+                let dir = if n > 1 {
+                    sub(a, points.view().at(n - 2).xy())
+                } else if !prev.field(c"direction").is_null() {
+                    prev.field(c"direction").xy()
                 } else {
-                    (if !get(prev, c"direction".as_ptr().cast_mut()).is_null() {
-                        pt(prev, c"direction".as_ptr().cast_mut())
-                    } else {
-                        d
-                    })
+                    d
                 };
-                push(
-                    pts,
-                    point(if fabs(dir.x) >= fabs(dir.y) {
-                        v(p.x, a.y)
-                    } else {
-                        v(a.x, p.y)
-                    }),
-                );
+                Some(if dir.x.abs() >= dir.y.abs() {
+                    v(p.x, a.y)
+                } else {
+                    v(a.x, p.y)
+                })
+            };
+            if let Some(elbow) = elbow {
+                points.append_owned(owned_point(elbow));
             }
         }
     }
-    let j: *mut Json = push(pts, point(p));
-    if !key.is_null() && (*key as i32) != 0 {
-        setstr(j, c"attachment".as_ptr().cast_mut(), key);
+    let mut tip = owned_point(p);
+    if !key.is_empty() {
+        tip.edit().set_text(c"attachment", key);
     }
+    points.append_owned(tip);
+}
+
+fn join_points(
+    existing: PlanRef<'_>,
+    extension: PlanRef<'_>,
+    prepend: bool,
+) -> Option<json::Owned> {
+    if extension.count() < 2 || existing.kind() != ARRAY || extension.kind() != ARRAY {
+        return None;
+    }
+    let mut result = json::Owned::empty_array();
+    let mut points = result.edit();
+    let extra = 1..extension.count();
+    if prepend {
+        for i in extra.clone().rev() {
+            points.append_owned(extension.at(i).duplicate()?);
+        }
+    }
+    for row in existing.children() {
+        points.append_owned(row.duplicate()?);
+    }
+    if !prepend {
+        for i in extra {
+            points.append_owned(extension.at(i).duplicate()?);
+        }
+    }
+    clean_run(points);
+    (result.view().count() >= 2).then_some(result)
 }
 
 #[no_mangle]
@@ -1880,251 +1758,219 @@ pub unsafe extern "C" fn run_point(mut p: V, shift: bool, ctrl: bool) {
             null_mut::<Json>(),
         );
     }
-    append_run_point(app().sketch.get(), p, shift, ctrl, &raw mut key as *mut i8);
+    append_run_point(
+        PlanEdit::from_raw(app().sketch.get()),
+        p,
+        shift,
+        ctrl,
+        fixed_cstr(&key),
+    );
     app().start.set(p);
     redraw();
 }
 
-unsafe fn matching_run(pos: V, spec: *mut Json, prepend: *mut bool) -> *mut Json {
-    let runs: *mut Json = get(plan(), c"mepRuns".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(runs) {
+fn matching_end(
+    lib: PlanRef<'_>,
+    runs: PlanRef<'_>,
+    level: &CStr,
+    pos: V,
+    spec: PlanRef<'_>,
+    locked: impl Fn(PlanRef<'_>) -> bool,
+) -> Option<(i32, bool)> {
+    for i in 0..runs.count() {
+        let run = runs.at(i);
+        if !run.is(c"levelId", level)
+            || run.flag(c"auto")
+            || locked(run)
+            || !same_spec(lib, run, spec)
+        {
+            continue;
+        }
+        let pts = run.field(c"pts");
+        if pts.count() < 2 {
+            continue;
+        }
+        for (start, index, rise, at) in [
+            (false, pts.count() - 1, c"riseEnd", c"endAt"),
+            (true, 0, c"riseStart", c"startAt"),
+        ] {
+            if dist(pos, pts.at(index).xy()) < 0.5
+                && run.field(rise).is_null()
+                && run.field(at).is_null()
             {
-                let r: *mut Json = at(runs, i);
-                let pts: *mut Json = get(r, c"pts".as_ptr().cast_mut());
-                if !here(r)
-                    || (flag(r, c"auto".as_ptr().cast_mut()) as i32) != 0
-                    || (item_locked(r) as i32) != 0
-                    || !same_spec(r, spec)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while j < 2 {
-                        {
-                            if dist(pos, xy(at(pts, if j != 0 { 0 } else { (count(pts) - 1) })))
-                                >= 0.5f64
-                                || !get(
-                                    r,
-                                    if j != 0 {
-                                        c"riseStart".as_ptr().cast_mut()
-                                    } else {
-                                        c"riseEnd".as_ptr().cast_mut()
-                                    },
-                                )
-                                .is_null()
-                                || !get(
-                                    r,
-                                    if j != 0 {
-                                        c"startAt".as_ptr().cast_mut()
-                                    } else {
-                                        c"endAt".as_ptr().cast_mut()
-                                    },
-                                )
-                                .is_null()
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            (*prepend) = j != 0;
-                            return r;
-                        }
-                        j += 1;
-                    }
-                }
+                return Some((i, start));
             }
-            i += 1;
         }
     }
-    return null_mut::<Json>();
+    None
 }
 
-unsafe fn run_anchor(point0: *mut Json, r: *mut Json, at_start: bool) {
-    let pts: *mut Json = get(r, c"pts".as_ptr().cast_mut());
-    if r.is_null() || count(pts) < 2 {
+fn run_anchor(mut point: PlanEdit<'_>, run: PlanRef<'_>, start: bool) {
+    let pts = run.field(c"pts");
+    let n = pts.count();
+    if n < 2 {
         return;
     }
-    let anchor: V = xy(at(
-        pts,
-        if (at_start as i32) != 0 {
-            0
-        } else {
-            (count(pts) - 1)
-        },
-    ));
-    let prev: V = xy(at(
-        pts,
-        if (at_start as i32) != 0 {
-            1
-        } else {
-            (count(pts) - 2)
-        },
-    ));
-    setxy(point0, anchor);
-    setpt(point0, c"direction".as_ptr().cast_mut(), sub(anchor, prev));
-    setstr(point0, c"continue".as_ptr().cast_mut(), id(r));
-    setbool(point0, c"first".as_ptr().cast_mut(), at_start);
+    let anchor = pts.at(if start { 0 } else { n - 1 }).xy();
+    let prev = pts.at(if start { 1 } else { n - 2 }).xy();
+    point.set_xy(anchor);
+    point.set_point(c"direction", sub(anchor, prev));
+    point.set_text(c"continue", run.id());
+    point.set_flag(c"first", start);
 }
 
-unsafe fn run_install(pts: *mut Json, keep: bool) {
-    let p: *mut Json = plan();
-    let runs: *mut Json = get(p, c"mepRuns".as_ptr().cast_mut());
-    let kind: *mut i8 = mep_tool_kind(app().variant.get());
-    let first: *mut Json = at(pts, 0);
-    let last: *mut Json = at(pts, count(pts) - 1);
-    if count(pts) < 2 {
-        return;
-    }
-    let mut keys: [[i8; 256]; 2] = [[0; 256]; 2];
-    snprintf(
-        (&raw mut keys as *mut [i8; 256]).offset(0isize) as *mut i8,
-        256usize,
-        c"%s".as_ptr().cast_mut(),
-        text(first, c"attachment".as_ptr().cast_mut()),
-    );
-    snprintf(
-        (&raw mut keys as *mut [i8; 256]).offset(1isize) as *mut i8,
-        256usize,
-        c"%s".as_ptr().cast_mut(),
-        text(last, c"attachment".as_ptr().cast_mut()),
-    );
-    let mut r: *mut Json = null_mut::<Json>();
-    let spec: *mut Json = run_spec(p, kind, false);
-    let mut prepend: bool = false;
-    if !get(first, c"continue".as_ptr().cast_mut()).is_null() {
-        r = find_id(runs, text(first, c"continue".as_ptr().cast_mut()));
-        prepend = flag(first, c"first".as_ptr().cast_mut());
-        let seq: *mut Json = get(r, c"pts".as_ptr().cast_mut());
-        if r.is_null()
-            || !here(r)
-            || (item_locked(r) as i32) != 0
-            || !is(r, c"kind".as_ptr().cast_mut(), kind)
+fn continued_run(
+    lib: PlanRef<'_>,
+    plan: PlanRef<'_>,
+    level: &CStr,
+    kind: &CStr,
+    first: PlanRef<'_>,
+    locked: impl Fn(PlanRef<'_>) -> bool,
+) -> Result<Option<(i32, bool)>, ()> {
+    let runs = plan.field(c"mepRuns");
+    if !first.field(c"continue").is_null() {
+        let index = (0..runs.count())
+            .find(|&i| runs.at(i).is(c"id", first.text(c"continue")))
+            .ok_or(())?;
+        let run = runs.at(index);
+        let pts = run.field(c"pts");
+        let start = first.flag(c"first");
+        if !run.is(c"levelId", level)
+            || locked(run)
+            || !run.is(c"kind", kind)
+            || pts.count() < 2
             || dist(
-                xy(first),
-                xy(at(
-                    seq,
-                    if (prepend as i32) != 0 {
-                        0
-                    } else {
-                        (count(seq) - 1)
-                    },
-                )),
-            ) > 0.01f64
+                first.xy(),
+                pts.at(if start { 0 } else { pts.count() - 1 }).xy(),
+            ) > 0.01
         {
-            drop(spec);
-            cancel_drag();
-            return;
+            return Err(());
         }
-    } else if (*((&raw mut keys as *mut [i8; 256]).offset(0isize) as *mut i8).offset(0isize)) == 0 {
-        r = matching_run(xy(first), spec, &raw mut prepend);
+        return Ok(Some((index, start)));
     }
-    drop(spec);
-    {
-        let mut i: i32 = 0;
-        while i < count(pts) {
-            {
-                let v0: *mut Json = at(pts, i);
-                unset(v0, c"attachment".as_ptr().cast_mut());
-                unset(v0, c"continue".as_ptr().cast_mut());
-                unset(v0, c"first".as_ptr().cast_mut());
-                unset(v0, c"direction".as_ptr().cast_mut());
-            }
-            i += 1;
-        }
+    if !first.text(c"attachment").is_empty() {
+        return Ok(None);
     }
-    if !r.is_null() {
-        let seq: *mut Json = get(r, c"pts".as_ptr().cast_mut());
-        let newpts: *mut Json = node(ARRAY);
-        if prepend {
-            {
-                let mut j: i32 = count(pts) - 1;
-                while j > 0 {
-                    push(newpts, copy(at(pts, j)));
-                    j -= 1;
-                }
-            }
-        }
-        {
-            let mut i: i32 = 0;
-            while i < count(seq) {
-                push(newpts, copy(at(seq, i)));
-                i += 1;
-            }
-        }
-        if !prepend {
-            {
-                let mut j: i32 = 1;
-                while j < count(pts) {
-                    push(newpts, copy(at(pts, j)));
-                    j += 1;
-                }
-            }
-        }
-        clean_run(newpts);
-        if count(newpts) < 2 {
-            drop(newpts);
-            return;
-        }
-        put(r, c"pts".as_ptr().cast_mut(), newpts);
-        unset(
-            r,
-            if (prepend as i32) != 0 {
-                c"startAt".as_ptr().cast_mut()
-            } else {
-                c"endAt".as_ptr().cast_mut()
-            },
-        );
-    } else {
-        r = new_run(p, level_id(), kind, pts, false);
-        if !r.is_null()
-            && (*((&raw mut keys as *mut [i8; 256]).offset(0isize) as *mut i8) as i32) != 0
-        {
-            setstr(
-                r,
-                c"startAt".as_ptr().cast_mut(),
-                (&raw mut keys as *mut [i8; 256]).offset(0isize) as *mut i8,
-            );
+    let spec = run_spec(lib, plan, kind, false);
+    Ok(matching_end(
+        lib,
+        runs,
+        level,
+        first.xy(),
+        spec.view(),
+        locked,
+    ))
+}
+
+// A run is added to the drawing only after its complete, independent
+// draft has been prepared. Continuing a run keeps the same object.
+fn install_points_in(
+    plan: &mut PlanEdit<'_>,
+    lib: PlanRef<'_>,
+    level: &CStr,
+    kind: &CStr,
+    mut pts: PlanEdit<'_>,
+    continuation: Option<(i32, bool)>,
+) -> Option<i32> {
+    let n = pts.view().count();
+    if n < 2 {
+        return None;
+    }
+    let first = bounded_label(&[pts.view().at(0).text(c"attachment")], 255);
+    let last = bounded_label(&[pts.view().at(n - 1).text(c"attachment")], 255);
+    for i in 0..n {
+        let mut row = pts.at(i);
+        for key in [c"attachment", c"continue", c"first", c"direction"] {
+            row.unset(key);
         }
     }
-    if r.is_null() {
+    if let Some((index, start)) = continuation {
+        let mut run = plan.field(c"mepRuns").into_at(index);
+        let joined = join_points(run.view().field(c"pts"), pts.view(), start)?;
+        run.replace(c"pts", joined);
+        let field = if start { c"startAt" } else { c"endAt" };
+        run.unset(field);
+        if !last.is_empty() {
+            run.set_text(field, &last);
+        }
+        return Some(index);
+    }
+    let mut run = prepare_run(lib, plan.view(), level, kind, pts.view(), false)?;
+    if !first.is_empty() {
+        run.edit().set_text(c"startAt", &first);
+    }
+    if !last.is_empty() {
+        run.edit().set_text(c"endAt", &last);
+    }
+    append_prepared_run(plan, run)
+}
+
+fn append_prepared_run(plan: &mut PlanEdit<'_>, run: json::Owned) -> Option<i32> {
+    if plan.view().field(c"mepRuns").is_null() {
+        plan.replace(c"mepRuns", json::Owned::empty_array());
+    }
+    let mut rows = plan.field(c"mepRuns");
+    let index = rows.view().count();
+    rows.append_owned(run).then_some(index)
+}
+
+/// # Safety
+/// The caller has detached the editable sketch from the active drawing.
+/// Layer queries here read the same editor plan without calling its UI.
+unsafe fn run_install(pts: *mut Json, keep: bool) {
+    // SAFETY: only independent, immutable inputs are borrowed for matching.
+    let (lib, p, sketch, level) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            plan(),
+            PlanEdit::from_raw(pts),
+            CStr::from_ptr(level_id()).to_owned(),
+        )
+    };
+    if sketch.view().count() < 2 {
         return;
     }
-    if (*((&raw mut keys as *mut [i8; 256]).offset(1isize) as *mut i8)) != 0 {
-        setstr(
-            r,
-            if (prepend as i32) != 0 {
-                c"startAt".as_ptr().cast_mut()
-            } else {
-                c"endAt".as_ptr().cast_mut()
-            },
-            (&raw mut keys as *mut [i8; 256]).offset(1isize) as *mut i8,
-        );
-    }
+    let kind = run_kind(app().variant.get());
+    let continuation = continued_run(
+        lib,
+        unsafe { PlanRef::from_raw(p) },
+        &level,
+        kind,
+        sketch.view().at(0),
+        |run| unsafe { item_locked(run.as_ptr().cast_mut()) },
+    );
+    let Ok(continuation) = continuation else {
+        unsafe { cancel_drag() };
+        return;
+    };
+    let prepend = continuation.is_some_and(|(_, start)| start);
+    let last = sketch.view().at(sketch.view().count() - 1).xy();
+    // SAFETY: the read used to resolve the target has ended. No callback
+    // can change the plan before the index is resolved and updated.
+    let mut plan = unsafe { PlanEdit::from_raw(p) };
+    let Some(index) = install_points_in(&mut plan, lib, &level, kind, sketch, continuation) else {
+        return;
+    };
+    let mut run = plan.field(c"mepRuns").into_at(index);
     if keep {
-        let anchor: *mut Json = point(xy(last));
-        run_anchor(anchor, r, prepend);
-        app().sketch.set(node(ARRAY));
-        push(app().sketch.get(), anchor);
-        app().start.set({
-            let value = {
-                let value = xy(anchor);
-                app().snapped.set(value);
-                value
-            };
-            app().end.set(value);
-            value
-        });
+        let mut anchor = owned_point(last);
+        run_anchor(anchor.edit(), run.view(), prepend);
+        let point = anchor.view().xy();
+        let mut next = json::Owned::empty_array();
+        next.edit().append_owned(anchor);
+        app().sketch.set(next.into_raw());
+        app().start.set(point);
+        app().snapped.set(point);
+        app().end.set(point);
     }
-    select_one(r);
-    app().clear_typed();
-    changed(true);
+    let target = run.as_mut_ptr();
+    // SAFETY: only the live identity is passed on. No tree view is
+    // inspected after the selection and change callbacks start.
+    unsafe {
+        select_one(target);
+        app().clear_typed();
+        changed(true);
+    }
 }
 
 unsafe extern "C" fn finish_run(pts: *mut Json) {
@@ -2138,7 +1984,7 @@ pub unsafe extern "C" fn run_drawing() -> bool {
         .get()
         .is_some_and(|done| std::ptr::fn_addr_eq(done, finish_run as SketchDone))
         && app().view.get() == PLAN_VIEW
-        && (*mep_tool_kind(app().variant.get()) as i32) != 0
+        && !run_kind(app().variant.get()).is_empty()
         && app().edit_mode.get() == 0;
 }
 
@@ -2199,49 +2045,54 @@ pub unsafe extern "C" fn run_motion(raw: V, keys: u64) {
     );
 }
 
-unsafe fn build_leg(q: V, shift: bool, ctrl: bool, key: *mut i8) {
-    if app().sketch.get().is_null() || dist(xy(at(app().sketch.get(), 0)), q) < 0.25f64 {
+unsafe fn build_leg(q: V, shift: bool, ctrl: bool, key: &CStr) {
+    let sketch = app().sketch.get();
+    if sketch.is_null() || dist(unsafe { PlanRef::from_raw(sketch) }.at(0).xy(), q) < 0.25 {
         return;
     }
-    let pts: *mut Json = app().sketch.get();
-    app().sketch.set(null_mut::<Json>());
-    append_run_point(pts, q, shift, ctrl, key);
-    run_install(pts, true);
-    drop(pts);
+    // SAFETY: clear the editor slot before acquiring sole ownership.
+    app().sketch.set(null_mut());
+    if let Some(mut pts) = unsafe { json::Owned::take_root(sketch) } {
+        append_run_point(pts.edit(), q, shift, ctrl, key);
+        unsafe { run_install(pts.as_mut_ptr(), true) };
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn run_click(raw: V, keys: u64) {
-    let shift: bool = (keys & 4u64) != 0u64 || (keydown(16) as i32) != 0;
-    let ctrl: bool = (keys & 8u64) != 0u64 || (keydown(17) as i32) != 0;
-    let mut key: [i8; 256] = [0; 256];
-    let q: V = run_cursor(raw, shift, ctrl, &raw mut key as *mut i8);
+    let shift = (keys & 4) != 0 || keydown(16);
+    let ctrl = (keys & 8) != 0 || keydown(17);
+    let mut key = [0i8; 256];
+    let q = run_cursor(raw, shift, ctrl, key.as_mut_ptr());
     if !app().sketch.get().is_null() {
-        build_leg(q, shift, ctrl, &raw mut key as *mut i8);
+        build_leg(q, shift, ctrl, fixed_cstr(&key));
     } else {
-        app().sketch.set(node(ARRAY));
-        append_run_point(app().sketch.get(), q, shift, ctrl, &raw mut key as *mut i8);
-        if (*(&raw mut key as *mut i8)) == 0 {
-            let spec: *mut Json = run_spec(plan(), mep_tool_kind(app().variant.get()), false);
-            let mut prepend: bool = false;
-            let r: *mut Json = matching_run(q, spec, &raw mut prepend);
-            if !r.is_null() {
-                run_anchor(at(app().sketch.get(), 0), r, prepend);
+        let mut pts = json::Owned::empty_array();
+        append_run_point(pts.edit(), q, shift, ctrl, fixed_cstr(&key));
+        if key[0] == 0 {
+            let lib = PlanRef::from_raw(scene_library().data);
+            let plan = PlanRef::from_raw(plan());
+            let spec = run_spec(lib, plan, run_kind(app().variant.get()), false);
+            let runs = plan.field(c"mepRuns");
+            if let Some((index, start)) = matching_end(
+                lib,
+                runs,
+                CStr::from_ptr(level_id()),
+                q,
+                spec.view(),
+                |row| item_locked(row.as_ptr().cast_mut()),
+            ) {
+                run_anchor(pts.edit().at(0), runs.at(index), start);
             }
-            drop(spec);
         }
-        app().start.set({
-            let value = {
-                let value = xy(at(app().sketch.get(), 0));
-                app().snapped.set(value);
-                value
-            };
-            app().end.set(value);
-            value
-        });
+        let start = pts.view().at(0).xy();
+        app().sketch.set(pts.into_raw());
+        app().start.set(start);
+        app().snapped.set(start);
+        app().end.set(start);
+        app().clear_typed();
+        status();
     }
-    app().clear_typed();
-    status();
     redraw();
 }
 
@@ -2304,7 +2155,7 @@ pub unsafe extern "C" fn run_key(key: i32) -> bool {
             round(b.x * 1000.0f64) / 1000.0f64,
             round(b.y * 1000.0f64) / 1000.0f64,
         );
-        build_leg(b, false, true, null_mut::<i8>());
+        build_leg(b, false, true, c"");
     }
     app().clear_typed();
     redraw();
@@ -2320,18 +2171,25 @@ pub unsafe extern "C" fn run_preview() -> *mut Json {
     {
         return null_mut::<Json>();
     }
-    let r: *mut Json = run_spec(plan(), mep_tool_kind(app().variant.get()), false);
-    let pts: *mut Json = copy(app().sketch.get());
+    let mut run = run_spec(
+        PlanRef::from_raw(scene_library().data),
+        PlanRef::from_raw(plan()),
+        run_kind(app().variant.get()),
+        false,
+    );
+    let Some(mut pts) = PlanRef::from_raw(app().sketch.get()).duplicate() else {
+        return null_mut();
+    };
     append_run_point(
-        pts,
+        pts.edit(),
         app().end.get(),
         app().drag_shift.get(),
         app().drag_ctrl.get(),
-        null_mut::<i8>(),
+        c"",
     );
-    put(r, c"pts".as_ptr().cast_mut(), pts);
-    setstr(r, c"levelId".as_ptr().cast_mut(), level_id());
-    return r;
+    run.edit().replace(c"pts", pts);
+    run.edit().set_text(c"levelId", CStr::from_ptr(level_id()));
+    run.into_raw()
 }
 
 unsafe fn default_rise(r: *mut Json) -> f64 {
@@ -2359,47 +2217,10 @@ unsafe fn default_rise(r: *mut Json) -> f64 {
     return round(run_height(plan(), r) + 24.0f64);
 }
 
-unsafe fn reverse_run(r: *mut Json) {
-    let a: *mut Json = get(r, c"pts".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        let mut j: i32 = count(a) - 1;
-        while i < j {
-            {
-                let x: *mut Json = at(a, i);
-                (*(*a).child.offset(i as isize)) = at(a, j);
-                (*(*a).child.offset(j as isize)) = x;
-            }
-            {
-                i += 1;
-                j -= 1
-            };
-        }
-    }
-    let mut keys: [[*mut i8; 2]; 2] = [
-        [c"startAt".as_ptr().cast_mut(), c"endAt".as_ptr().cast_mut()],
-        [
-            c"riseStart".as_ptr().cast_mut(),
-            c"riseEnd".as_ptr().cast_mut(),
-        ],
-    ];
-    {
-        let mut k: i32 = 0;
-        while (k < ((size_of::<[[*mut i8; 2]; 2]>() / size_of::<[*mut i8; 2]>()) as i32)) {
-            {
-                let u: *mut i8 = *((&raw mut keys as *mut [*mut i8; 2]).offset(k as isize)
-                    as *mut *mut i8)
-                    .offset(0isize);
-                let v0: *mut i8 = *((&raw mut keys as *mut [*mut i8; 2]).offset(k as isize)
-                    as *mut *mut i8)
-                    .offset(1isize);
-                let first: *mut Json = copy(get(r, u));
-                assign_property(r, u, copy(get(r, v0)));
-                assign_property(r, v0, first);
-            }
-            k += 1;
-        }
-    }
+fn reverse_run(mut run: PlanEdit<'_>) {
+    run.field(c"pts").reverse_rows();
+    run.swap_fields(c"startAt", c"endAt");
+    run.swap_fields(c"riseStart", c"riseEnd");
 }
 
 unsafe fn run_summary(
@@ -2942,7 +2763,10 @@ unsafe fn edit_spec(target: *mut Json, defaults: bool) {
                 i += 1;
             }
         }
-        clean_spec(draft);
+        clean_spec(
+            PlanRef::from_raw(scene_library().data),
+            PlanEdit::from_raw(draft),
+        );
         if defaults {
             let all: *mut Json =
                 ensure(settings(plan()), c"mepDefaults".as_ptr().cast_mut(), OBJECT);
@@ -2952,12 +2776,16 @@ unsafe fn edit_spec(target: *mut Json, defaults: bool) {
                     unset(settings(plan()), c"mepDefaults".as_ptr().cast_mut());
                 }
             } else {
-                clean_defaults(draft, text(target, c"kind".as_ptr().cast_mut()));
+                clean_defaults(
+                    PlanRef::from_raw(scene_library().data),
+                    PlanEdit::from_raw(draft),
+                    PlanRef::from_raw(target).text(c"kind"),
+                );
                 put(all, text(target, c"kind".as_ptr().cast_mut()), copy(draft));
             }
         } else {
             if flag(draft, c"_reverse".as_ptr().cast_mut()) {
-                reverse_run(draft);
+                reverse_run(PlanEdit::from_raw(draft));
             }
             unset(draft, c"_reverse".as_ptr().cast_mut());
             let label: *mut Json = get(draft, c"label".as_ptr().cast_mut());
@@ -3020,9 +2848,13 @@ pub unsafe extern "C" fn mep_defaults_for(kind: *mut i8) {
     if find_id(mep(c"kinds".as_ptr().cast_mut()), kind).is_null() {
         return;
     }
-    let r: *mut Json = run_spec(plan(), kind, false);
-    edit_spec(r, true);
-    drop(r);
+    let mut run = run_spec(
+        PlanRef::from_raw(scene_library().data),
+        PlanRef::from_raw(plan()),
+        CStr::from_ptr(kind),
+        false,
+    );
+    edit_spec(run.as_mut_ptr(), true);
 }
 
 unsafe fn edit_defaults() {
@@ -3209,7 +3041,7 @@ pub unsafe extern "C" fn can_remove_runs() -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn mep_command(cmd: i32) -> bool {
-    if (*mep_tool_kind(cmd)) != 0 {
+    if !run_kind(cmd).is_empty() {
         let base: i32 = if cmd == DUCT_FLEX || cmd == DUCT_RETURN {
             DUCT
         } else {
@@ -3295,6 +3127,138 @@ pub unsafe extern "C" fn mep_command(cmd: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn move_end_and_reverse_keep_endpoint_data_with_each_tip() {
+        let mut run = json::Owned::from_bytes(
+            br#"{"startAt":"A","riseEnd":12,"pts":[
+            {"x":0,"y":0},{"x":30,"y":0,"note":"kept"}]}"#,
+        )
+        .unwrap();
+        let end = run.view().field(c"pts").at(1).as_ptr();
+        move_end(run.edit().field(c"pts"), true, v(10., 20.));
+        let rows = run.view().field(c"pts");
+        assert_eq!(rows.count(), 3);
+        assert!(near(dist(rows.at(1).xy(), v(10., 0.)), 0.));
+        assert_eq!(rows.at(2).as_ptr(), end);
+        reverse_run(run.edit());
+        assert_eq!(run.view().field(c"pts").at(0).as_ptr(), end);
+        assert_eq!(run.view().text(c"endAt"), c"A");
+        assert_eq!(run.view().num(c"riseStart"), 12.);
+        assert!(run.view().field(c"startAt").is_null());
+        assert!(run.view().field(c"riseEnd").is_null());
+    }
+
+    #[test]
+    fn discarded_handle_draft_does_not_replace_points_or_attachment() {
+        let mut run = json::Owned::from_bytes(
+            br#"{"startAt":"A","pts":[
+            {"x":0,"y":0},{"x":30,"y":0}]}"#,
+        )
+        .unwrap();
+        let stamp = run.view().stamp(0);
+        for (i, leg) in [(0, false), (1, true), (i32::MIN, true), (i32::MAX, false)] {
+            assert!(!commit_handle(run.edit(), i, leg, v(30., 0.), c"rejected"));
+            assert_eq!(stamp, run.view().stamp(0));
+        }
+        assert!(commit_handle(run.edit(), 0, true, v(1., 2.), c""));
+        assert!(run.view().field(c"startAt").is_null());
+        assert_eq!(run.view().field(c"pts").at(1).num(c"x"), 31.);
+    }
+
+    #[test]
+    fn cleanup_rejects_missing_coordinates_but_keeps_turnarounds() {
+        let mut path = json::Owned::from_bytes(
+            br#"[null,{"x":1},{"x":0,"y":1},
+            {"x":0.05,"y":1},{"x":4,"y":1},{"x":10,"y":1,"note":"turn"},
+            {"x":1,"y":1},false]"#,
+        )
+        .unwrap();
+        let turn = path.view().at(5).as_ptr();
+        clean_run(path.edit());
+        assert_eq!(path.view().count(), 3);
+        assert_eq!(path.view().at(1).as_ptr(), turn);
+        assert_eq!(path.view().at(1).text(c"note"), c"turn");
+    }
+
+    #[test]
+    fn extending_a_run_preserves_its_identity_and_strips_sketch_fields() {
+        let lib =
+            json::Owned::from_bytes(br#"{"mep":{"kinds":{"cold":{"defaultSize":1}}}}"#).unwrap();
+        let mut plan = json::Owned::from_bytes(
+            br#"{"levels":[{"id":"L"}],"mepRuns":[
+            {"id":"r","levelId":"L","kind":"cold","startAt":"tap","pts":[
+                {"x":0,"y":0},{"x":10,"y":0}]}]}"#,
+        )
+        .unwrap();
+        let original = plan.view().field(c"mepRuns").at(0).as_ptr();
+        let mut path = json::Owned::from_bytes(
+            br#"[{"continue":"r","first":true,"x":0,"y":0},
+             {"x":0,"y":5,"attachment":"B"}]"#,
+        )
+        .unwrap();
+        let find = |locked| {
+            continued_run(
+                lib.view(),
+                plan.view(),
+                c"L",
+                c"cold",
+                path.view().at(0),
+                |_| locked,
+            )
+        };
+        assert!(find(true).is_err());
+        let target = find(false).unwrap();
+        assert_eq!(target, Some((0, true)));
+        assert_eq!(
+            install_points_in(
+                &mut plan.edit(),
+                lib.view(),
+                c"L",
+                c"cold",
+                path.edit(),
+                target
+            ),
+            Some(0)
+        );
+        let run = plan.view().field(c"mepRuns").at(0);
+        assert_eq!(run.as_ptr(), original);
+        assert_eq!(run.text(c"startAt"), c"B");
+        let points = run.field(c"pts");
+        assert_eq!(points.count(), 3);
+        assert!(points.at(0).field(c"attachment").is_null());
+        assert_eq!(points.at(0).num(c"y"), 5.);
+        assert_eq!(points.at(2).num(c"x"), 10.);
+    }
+
+    #[test]
+    fn migration_filters_defaults_and_keeps_existing_layer_overrides() {
+        let lib = json::Owned::from_bytes(
+            br#"{"mep":{"kinds":{"cold":{},"flex-duct":{"family":"duct"}}},
+            "templates":[{"plan":{"layerSets":[{"id":"plumbing-plan"},{"id":"hvac-plan"}]}}]}"#,
+        )
+        .unwrap();
+        let mut plan = json::Owned::from_bytes(
+            br#"{"settings":{"mepDefaults":{"cold":{"size":1,"ductWidth":4,"bad":null},
+            "flex-duct":{"shape":"rect","ductHeight":12},"bad":{}}},"layerSets":[
+            {"id":"electrical-plan","overrides":{"hvac":true}}],"mepAuto":4}"#,
+        )
+        .unwrap();
+        migrate_mep(lib.view(), plan.edit());
+        let settings = plan.view().settings().field(c"mepDefaults");
+        assert_eq!(settings.count(), 2);
+        assert_eq!(settings.field(c"cold").count(), 1);
+        assert_eq!(settings.field(c"flex-duct").count(), 1);
+        assert!(plan.view().field(c"mepAuto").is_null());
+        let sets = plan.view().field(c"layerSets");
+        assert_eq!(sets.count(), 3);
+        assert!(sets.at(0).field(c"overrides").flag(c"hvac"));
+        assert!(sets.at(1).field(c"overrides").field(c"plumbing").is_null());
+        assert!(sets.at(2).field(c"overrides").field(c"hvac").is_null());
+        let stamp = plan.view().stamp(0);
+        migrate_mep(lib.view(), plan.edit());
+        assert_eq!(plan.view().stamp(0), stamp);
+    }
 
     #[test]
     fn run_sizes_keep_native_diameters_and_reject_incompatible_materials() {

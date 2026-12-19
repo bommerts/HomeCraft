@@ -16329,6 +16329,8 @@ static void test_run_edit(void) {
     drop(pts);
     select_one(r);
     CHECK(!ring_grip(get(r, "pts"), v(530, 220)));
+    CHECK(!edit_run_handle(r, INT_MIN, v(540, 220), v(520, 220), true));
+    CHECK(!edit_run_handle(r, INT_MAX, v(540, 220), v(520, 220), true));
     CHECK(!edit_run_handle(r, 102, v(540, 220), v(520, 220), true));
     CHECK(count(get(r, "pts")) == 2 && !edit_run_handle(r, 103, v(0, 0), v(1, 1), true));
     test_drawing();

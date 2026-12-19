@@ -485,68 +485,45 @@ fn straight_side(a: PlanRef<'_>, b: PlanRef<'_>, c: PlanRef<'_>) -> bool {
     return fabs(cross(first, next)) < 0.0001f64 && dot(first, next) > 0.0f64;
 }
 
-unsafe fn clean_boundary(ring: *mut Json) {
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(ring) {
-            {
-                let q: *mut Json = at(ring, i);
-                if n > 0 && dist(xy(at(ring, n - 1)), xy(q)) < 0.05f64 {
-                    drop(q);
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                while n > 1
-                    && (straight_side(
-                        PlanRef::from_raw(at(ring, n - 2)),
-                        PlanRef::from_raw(at(ring, n - 1)),
-                        PlanRef::from_raw(q),
-                    ) as i32)
-                        != 0
-                {
-                    drop(at(ring, {
-                        n -= 1;
-                        n
-                    }));
-                }
-                (*(*ring).child.offset({
-                    let old = n;
-                    n += 1;
-                    old
-                } as isize)) = q;
-            }
-            i += 1;
-        }
+fn clean_boundary(mut ring: PlanEdit<'_>) {
+    let vertices = ring.view();
+    if vertices.kind() != ARRAY {
+        return;
     }
-    (*ring).n = n;
-    'cycle3: while {
-        let value = count(ring);
-        n = value;
-        value
-    } > 3
-    {
-        if (dist(xy(at(ring, n - 1)), xy(at(ring, 0))) < 0.05f64
-            || (straight_side(
-                PlanRef::from_raw(at(ring, n - 2)),
-                PlanRef::from_raw(at(ring, n - 1)),
-                PlanRef::from_raw(at(ring, 0)),
-            ) as i32)
-                != 0)
+    let mut kept = std::collections::VecDeque::new();
+    for i in 0..vertices.count() {
+        let q = vertices.at(i);
+        if kept
+            .back()
+            .is_some_and(|&j| dist(vertices.at(j).xy(), q.xy()) < 0.05)
         {
-            remove_at(ring, n - 1);
-        } else if straight_side(
-            PlanRef::from_raw(at(ring, n - 1)),
-            PlanRef::from_raw(at(ring, 0)),
-            PlanRef::from_raw(at(ring, 1)),
-        ) {
-            remove_at(ring, 0);
+            continue;
+        }
+        while kept.len() >= 2 {
+            let n = kept.len();
+            if !straight_side(vertices.at(kept[n - 2]), vertices.at(kept[n - 1]), q) {
+                break;
+            }
+            kept.pop_back();
+        }
+        kept.push_back(i);
+    }
+    // Clean up the seam only while three vertices can still survive.
+    while kept.len() > 3 {
+        let n = kept.len();
+        let last = vertices.at(kept[n - 1]);
+        let first = vertices.at(kept[0]);
+        if dist(last.xy(), first.xy()) < 0.05
+            || straight_side(vertices.at(kept[n - 2]), last, first)
+        {
+            kept.pop_back();
+        } else if straight_side(last, first, vertices.at(kept[1])) {
+            kept.pop_front();
         } else {
-            break 'cycle3;
+            break;
         }
     }
+    ring.retain_indices(kept);
 }
 
 fn facade_edges(ring: PlanRef<'_>) -> Option<(Vec<Facade>, V)> {
@@ -607,7 +584,7 @@ fn group_facades(
 }
 
 unsafe fn exterior_polygon(f: *mut DimFloor, ring: *mut Json) {
-    clean_boundary(ring);
+    clean_boundary(PlanEdit::from_raw(ring));
     if (*f).limited
         || count(ring) < 3
         || polygon_signed_area(ring).abs()
@@ -1570,6 +1547,25 @@ pub unsafe extern "C" fn refresh_dimensions(p: *mut Json) {
 #[cfg(test)]
 mod facade_tests {
     use super::*;
+    #[test]
+    fn boundary_reduces_straights_across_the_seam_without_replacing_corners() {
+        let mut ring = json::Owned::from_bytes(
+            br#"[
+            {"x":1,"y":0},{"x":2,"y":0,"id":"corner"},{"x":2,"y":0.02},
+            {"x":2,"y":1},{"x":2,"y":2},{"x":0,"y":2},
+            {"x":0,"y":0},{"x":1,"y":0}]"#,
+        )
+        .unwrap();
+        let corner = ring.view().at(1).as_ptr();
+        clean_boundary(ring.edit());
+        assert_eq!(ring.view().count(), 4);
+        assert_eq!(ring.view().at(0).as_ptr(), corner);
+        assert_eq!(ring.view().at(0).id(), c"corner");
+        let stamp = ring.view().stamp(0);
+        clean_boundary(ring.edit());
+        assert_eq!(ring.view().stamp(0), stamp);
+    }
+
     #[test]
     fn parallel_walls_group_by_outward_direction() {
         let mut edges = [v(0., 1.), v(1., 0.), v(0., 1.), v(0., -1.)].map(|n| Facade {

@@ -1,4 +1,5 @@
 use crate::*;
+use std::ffi::CStr;
 #[repr(C)]
 #[derive(Copy, Clone, Default)]
 pub struct TerrainCache {
@@ -221,606 +222,344 @@ pub unsafe extern "C" fn site_last_elevation(z: f64) {
     }
 }
 
+fn site_preferences(plan: PlanRef<'_>, site: PlanRef<'_>) -> json::Owned {
+    let mut result = site
+        .field(c"defaults")
+        .duplicate()
+        .unwrap_or_else(json::Owned::empty_object);
+    result.edit().merge_from(plan.settings().field(c"site"));
+    result
+}
+
+/// # Safety
+/// Supply a readable drawing or null while the scene catalog is loaded.
+/// The caller owns the resulting preference tree.
 #[no_mangle]
 pub unsafe extern "C" fn site_prefs(p: *mut Json) -> *mut Json {
-    let mut def: *mut Json = copy(property(
-        scene_library().data,
-        c"site.defaults".as_ptr().cast_mut(),
-    ));
-    if def.is_null() {
-        def = node(OBJECT);
-    }
-    merge_fields(def, get(settings(p), c"site".as_ptr().cast_mut()));
-    return def;
+    site_preferences(
+        unsafe { PlanRef::from_raw(p) },
+        unsafe { PlanRef::from_raw(scene_library().data) }.field(c"site"),
+    )
+    .into_raw()
+}
+
+fn terrain_defaults(plan: PlanRef<'_>, site: PlanRef<'_>) -> json::Owned {
+    let cfg = site_preferences(plan, site);
+    let settings = cfg.view();
+    let mut result = site
+        .field(c"terrain")
+        .duplicate()
+        .unwrap_or_else(json::Owned::empty_object);
+    let mut terrain = result.edit();
+    terrain.set_text(c"id", c"terrain");
+    terrain.set_flag(c"pad", settings.option(c"pad", true));
+    terrain.set_number(c"padMargin", settings.number(c"padMargin", 60.));
+    terrain.set_text(c"material", settings.text(c"terrainMaterial"));
+    terrain.set_text(c"skirtMaterial", settings.text(c"skirtMaterial"));
+    terrain.set_number(c"skirt", settings.number(c"skirt", 24.));
+    terrain.set_flag(c"showContours", true);
+    terrain.set_null(c"contourInterval");
+    terrain.set_null(c"primaryEvery");
+    result
 }
 
 unsafe fn initial_terrain(p: *mut Json) -> *mut Json {
-    let cfg: *mut Json = site_prefs(p);
-    let mut t: *mut Json = copy(property(
-        scene_library().data,
-        c"site.terrain".as_ptr().cast_mut(),
-    ));
-    if t.is_null() {
-        t = node(OBJECT);
-    }
-    setstr(t, c"id".as_ptr().cast_mut(), c"terrain".as_ptr().cast_mut());
-    setbool(
-        t,
-        c"pad".as_ptr().cast_mut(),
-        option(cfg, c"pad".as_ptr().cast_mut(), true),
-    );
-    setnum(
-        t,
-        c"padMargin".as_ptr().cast_mut(),
-        number(cfg, c"padMargin".as_ptr().cast_mut(), 60.0f64),
-    );
-    setstr(
-        t,
-        c"material".as_ptr().cast_mut(),
-        text(cfg, c"terrainMaterial".as_ptr().cast_mut()),
-    );
-    setstr(
-        t,
-        c"skirtMaterial".as_ptr().cast_mut(),
-        text(cfg, c"skirtMaterial".as_ptr().cast_mut()),
-    );
-    setnum(
-        t,
-        c"skirt".as_ptr().cast_mut(),
-        number(cfg, c"skirt".as_ptr().cast_mut(), 24.0f64),
-    );
-    setbool(t, c"showContours".as_ptr().cast_mut(), true);
-    put(t, c"contourInterval".as_ptr().cast_mut(), node(NIL));
-    put(t, c"primaryEvery".as_ptr().cast_mut(), node(NIL));
-    drop(cfg);
-    return t;
+    terrain_defaults(
+        PlanRef::from_raw(p),
+        PlanRef::from_raw(scene_library().data).field(c"site"),
+    )
+    .into_raw()
 }
 
+/// # Safety
+/// Called with exclusive access to the active drawing. The returned
+/// terrain remains a child of that drawing.
 #[no_mangle]
 pub unsafe extern "C" fn terrain_edit() -> *mut Json {
-    let mut t: *mut Json = get(plan(), c"terrain".as_ptr().cast_mut());
-    if t.is_null() || (*t).kind != OBJECT {
-        t = put(
-            plan(),
-            c"terrain".as_ptr().cast_mut(),
-            initial_terrain(plan()),
-        );
+    let mut drawing = PlanEdit::from_raw(plan());
+    if drawing.view().field(c"terrain").kind() != OBJECT {
+        let site = PlanRef::from_raw(scene_library().data).field(c"site");
+        let initial = terrain_defaults(drawing.view(), site);
+        drawing.replace(c"terrain", initial);
     }
-    let mut groups: [*mut i8; 5] = [
-        c"perimeter".as_ptr().cast_mut(),
-        c"points".as_ptr().cast_mut(),
-        c"lines".as_ptr().cast_mut(),
-        c"modifiers".as_ptr().cast_mut(),
-        c"breaks".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-            ensure(t, groups[i as usize], ARRAY);
-            i += 1;
+    let mut terrain = drawing.field(c"terrain");
+    for key in [c"perimeter", c"points", c"lines", c"modifiers", c"breaks"] {
+        if terrain.view().field(key).kind() == NIL {
+            terrain.replace(key, json::Owned::empty_array())
         }
     }
-    setbool(t, c"cleared".as_ptr().cast_mut(), false);
-    return t;
+    terrain.set_flag(c"cleared", false);
+    terrain.as_mut_ptr()
 }
 
-unsafe fn bound_value(o: *mut Json, key: *mut i8, def: f64, lo: f64, hi: f64) {
-    let x: f64 = number(o, key, f32::NAN as f64);
-    if (!(fpclassify(2, 1, -1i32, -2i32, 0, x as f64) <= 0) || x < lo || x > hi) {
-        setnum(
-            o,
-            key,
-            clamp(
-                (if (fpclassify(2, 1, -1i32, -2i32, 0, x as f64) <= 0) {
-                    x
-                } else {
-                    def
-                }),
-                lo,
-                hi,
-            ),
-        );
+fn bound_value(item: &mut PlanEdit<'_>, key: &CStr, default: f64, lo: f64, hi: f64) {
+    let value = item.view().number(key, f64::NAN);
+    if !value.is_finite() || value < lo || value > hi {
+        let value = if value.is_finite() { value } else { default };
+        item.set_number(key, value.clamp(lo, hi));
     }
 }
 
-unsafe fn site_coord(q: *mut Json) -> bool {
-    if q.is_null() || (*q).kind != OBJECT {
-        return false;
+fn site_coord(mut point: PlanEdit<'_>) -> Option<V> {
+    if point.view().kind() != OBJECT {
+        return None;
     }
-    bound_value(
-        q,
-        c"x".as_ptr().cast_mut(),
-        0.0f64,
-        -10000000.0f64,
-        10000000.0f64,
-    );
-    bound_value(
-        q,
-        c"y".as_ptr().cast_mut(),
-        0.0f64,
-        -10000000.0f64,
-        10000000.0f64,
-    );
-    return true;
+    for key in [c"x", c"y"] {
+        bound_value(&mut point, key, 0., -10_000_000., 10_000_000.);
+    }
+    Some(point.view().xy())
 }
 
-// Consecutive clicks closer than half an inch do not form a segment.
-// Compact in place, keeping surviving points and their references stable.
-
-unsafe fn clean_route(a: *mut Json, closed: bool) -> i32 {
-    if a.is_null() || (*a).kind != ARRAY {
+// Consecutive clicks within half an inch do not form a segment.
+// Keep surviving child identities, including any custom point fields.
+fn clean_route(mut points: PlanEdit<'_>, closed: bool) -> i32 {
+    if points.view().kind() != ARRAY {
         return 0;
     }
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < count(a) {
-            {
-                let q: *mut Json = at(a, i);
-                if (site_coord(q) as i32) != 0 && (n == 0 || dist(xy(q), xy(at(a, n - 1))) > 0.5f64)
-                {
-                    (*(*a).child.offset({
-                        let old = n;
-                        n += 1;
-                        old
-                    } as isize)) = q;
-                } else {
-                    drop(q);
-                }
-            }
-            i += 1;
+    let mut previous = None;
+    points.retain_edits(|point| {
+        let Some(p) = site_coord(point) else {
+            return false;
+        };
+        if previous.is_some_and(|prev| dist(prev, p) <= 0.5) {
+            return false;
         }
+        previous = Some(p);
+        true
+    });
+    let rows = points.view();
+    let n = rows.count();
+    if closed && n > 2 && dist(rows.at(0).xy(), rows.at(n - 1).xy()) <= 0.5 {
+        points.remove(n - 1)
     }
-    if ((closed as i32) != 0 && n > 2 && dist(xy(at(a, 0)), xy(at(a, n - 1))) <= 0.5f64) {
-        drop(at(a, {
-            n -= 1;
-            n
-        }));
-    }
-    (*a).n = n;
-    return n;
+    points.view().count()
 }
 
-unsafe fn bound_gates(f: *mut Json) {
-    let gates: *mut Json = get(f, c"gates".as_ptr().cast_mut());
+fn bound_gates(fence: &mut PlanEdit<'_>) {
+    let gates = fence.view().field(c"gates");
     if gates.is_null() {
         return;
     }
-    if (*gates).kind != ARRAY {
-        unset(f, c"gates".as_ptr().cast_mut());
+    if gates.kind() != ARRAY {
+        fence.unset(c"gates");
         return;
     }
-    let total: f64 = site_path_length(
-        get(f, c"pts".as_ptr().cast_mut()),
-        flag(f, c"closed".as_ptr().cast_mut()),
-    );
-    {
-        let mut i: i32 = count(gates) - 1;
-        'cycle1: while i >= 0 {
-            {
-                let g: *mut Json = at(gates, i);
-                if (*g).kind != OBJECT || total < 12.0f64 {
-                    remove_at(gates, i);
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
-                }
-                bound_value(
-                    g,
-                    c"width".as_ptr().cast_mut(),
-                    42.0f64,
-                    12.0f64,
-                    if num(g, c"width".as_ptr().cast_mut()) > total {
-                        fmax(12.0f64, total - 12.0f64)
-                    } else {
-                        total
-                    },
-                );
-                let r: f64 = num(g, c"width".as_ptr().cast_mut()) / 2.0f64;
-                bound_value(g, c"s".as_ptr().cast_mut(), 0.0f64, r, total - r);
+    let route = fence.view().field(c"pts");
+    let total = terrain::path_length(route.count() as usize, fence.view().flag(c"closed"), |i| {
+        route.at(i as i32).xy()
+    });
+    let mut gates = fence.field(c"gates");
+    gates.retain_edits(|mut gate| {
+        if gate.view().kind() != OBJECT || total < 12. {
+            return false;
+        }
+        let upper = if gate.view().num(c"width") > total {
+            (total - 12.).max(12.)
+        } else {
+            total
+        };
+        bound_value(&mut gate, c"width", 42., 12., upper);
+        let half = gate.view().num(c"width") / 2.;
+        bound_value(&mut gate, c"s", 0., half, total - half);
+        true
+    });
+    if gates.view().count() == 0 {
+        fence.unset(c"gates")
+    }
+}
+
+fn clean_site_item(mut item: PlanEdit<'_>, group: &CStr, site: PlanRef<'_>, loading: bool) -> bool {
+    if item.view().kind() != OBJECT {
+        return false;
+    }
+    if item.view().id().is_empty() {
+        let Some(&prefix) = group.to_bytes().first() else {
+            return false;
+        };
+        item.set_text(c"id", &entity_name(prefix));
+    }
+    let mut closed = item.view().flag(c"closed");
+    match group.to_bytes() {
+        b"points" | b"lines" => {
+            let point = group == c"points";
+            if point && site_coord(item.field(c"p")).is_none() {
+                return false;
             }
-            i -= 1;
+            bound_value(&mut item, c"z", 0., -10_000_000., 10_000_000.);
+            if point {
+                return true;
+            }
         }
+        b"modifiers" => {
+            if !matches!(
+                item.view().text(c"kind").to_bytes(),
+                b"hill" | b"valley" | b"flat" | b"raised" | b"lowered" | b"hole"
+            ) {
+                return false;
+            }
+            bound_value(&mut item, c"height", 48., -1_000_000., 1_000_000.);
+            if site_coord(item.field(c"c")).is_some() {
+                bound_value(&mut item, c"r", 60., 0., 1_000_000.);
+                return item.view().num(c"r") >= 6.;
+            }
+            item.unset(c"c");
+            closed = true;
+        }
+        b"paved" => {
+            if item.view().is(c"shape", c"polygon") {
+                item.set_text(c"shape", c"area");
+            }
+            closed = item.view().is(c"shape", c"area");
+            if !closed && !item.view().is(c"shape", c"line") {
+                item.set_text(c"shape", c"line");
+            }
+            let styles = site.field(c"paved");
+            if loading && styles.field(item.view().text(c"kind")).is_null() {
+                item.set_text(c"kind", c"path");
+            }
+            if item.view().text(c"material").is_empty() {
+                item.set_text(c"material", c"concrete");
+            }
+            bound_value(&mut item, c"width", 48., 1., 100_000.);
+            bound_value(&mut item, c"thickness", 4., 0.01, 240.);
+            if !item.view().field(c"raise").is_null() {
+                bound_value(&mut item, c"raise", 1., -10_000., 10_000.);
+            } else if loading {
+                let raise = styles.field(item.view().text(c"kind")).number(c"raise", 1.);
+                item.set_number(c"raise", raise);
+            }
+        }
+        b"terrainWalls" => {
+            if loading
+                && site
+                    .field(c"walls")
+                    .field(item.view().text(c"kind"))
+                    .is_null()
+            {
+                item.set_text(c"kind", c"wall");
+            }
+            if item.view().text(c"material").is_empty() {
+                item.set_text(c"material", c"concrete");
+            }
+            bound_value(&mut item, c"height", 24., 0., 2400.);
+            bound_value(&mut item, c"thickness", 8., 0.01, 240.);
+            closed = false;
+        }
+        b"fences" => {
+            if loading
+                && site
+                    .field(c"styles")
+                    .field(item.view().text(c"style"))
+                    .is_null()
+            {
+                item.set_text(c"style", c"privacy");
+            }
+            bound_value(&mut item, c"height", 72., 1., 600.);
+            bound_value(&mut item, c"postSpacing", 96., 12., 1200.);
+        }
+        b"breaks" => closed = false,
+        _ => {}
     }
-    if count(gates) == 0 {
-        unset(f, c"gates".as_ptr().cast_mut());
-    }
-}
-
-unsafe fn clean_site_item(o: *mut Json, group: *mut i8, loading: bool) -> bool {
-    if (*o).kind != OBJECT {
+    if clean_route(item.field(c"pts"), closed) < if closed { 3 } else { 2 } {
         return false;
     }
-    if (*id(o)) == 0 {
-        assign_entity_id(o, group);
+    if group == c"fences" {
+        bound_gates(&mut item);
     }
-    if strcmp(group, c"points".as_ptr().cast_mut()) == 0 {
-        if !site_coord(get(o, c"p".as_ptr().cast_mut())) {
-            return false;
-        }
-        bound_value(
-            o,
-            c"z".as_ptr().cast_mut(),
-            0.0f64,
-            -10000000.0f64,
-            10000000.0f64,
-        );
-        return true;
+    true
+}
+
+fn clean_terrain(mut terrain: PlanEdit<'_>, defaults: Option<PlanRef<'_>>) {
+    if terrain.view().id().is_empty() {
+        terrain.set_text(c"id", c"terrain");
     }
-    let mut closed: bool = flag(o, c"closed".as_ptr().cast_mut());
-    if strcmp(group, c"modifiers".as_ptr().cast_mut()) == 0 {
-        if !is(o, c"kind".as_ptr().cast_mut(), c"hill".as_ptr().cast_mut())
-            && !is(
-                o,
-                c"kind".as_ptr().cast_mut(),
-                c"valley".as_ptr().cast_mut(),
-            )
-            && !is(o, c"kind".as_ptr().cast_mut(), c"flat".as_ptr().cast_mut())
-            && !is(
-                o,
-                c"kind".as_ptr().cast_mut(),
-                c"raised".as_ptr().cast_mut(),
-            )
-            && !is(
-                o,
-                c"kind".as_ptr().cast_mut(),
-                c"lowered".as_ptr().cast_mut(),
-            )
-            && !is(o, c"kind".as_ptr().cast_mut(), c"hole".as_ptr().cast_mut())
+    let perimeter = terrain.view().field(c"perimeter");
+    if perimeter.kind() != ARRAY
+        || (perimeter.count() != 0 && clean_route(terrain.field(c"perimeter"), true) < 3)
+    {
+        terrain.replace(c"perimeter", json::Owned::empty_array());
+    }
+    if let Some(defaults) = defaults {
+        let old = terrain.view();
+        if old.num(c"contourInterval") == 12.
+            && old.number(c"primaryEvery", 5.) == 5.
+            && !old.flag(c"customContours")
         {
-            return false;
+            terrain.set_null(c"contourInterval");
+            terrain.set_null(c"primaryEvery");
         }
-        bound_value(
-            o,
-            c"height".as_ptr().cast_mut(),
-            48.0f64,
-            -1000000.0f64,
-            1000000.0f64,
-        );
-        if site_coord(get(o, c"c".as_ptr().cast_mut())) {
-            bound_value(o, c"r".as_ptr().cast_mut(), 60.0f64, 0.0f64, 1000000.0f64);
-            return num(o, c"r".as_ptr().cast_mut()) >= 6.0f64;
-        }
-        unset(o, c"c".as_ptr().cast_mut());
-        closed = true;
-    } else if strcmp(group, c"lines".as_ptr().cast_mut()) == 0 {
-        bound_value(
-            o,
-            c"z".as_ptr().cast_mut(),
-            0.0f64,
-            -10000000.0f64,
-            10000000.0f64,
-        );
-    } else if strcmp(group, c"paved".as_ptr().cast_mut()) == 0 {
-        if is(
-            o,
-            c"shape".as_ptr().cast_mut(),
-            c"polygon".as_ptr().cast_mut(),
+        if !matches!(
+            terrain.view().text(c"elevationMode").to_bytes(),
+            b"auto" | b"reference" | b"contour0" | b"pad"
         ) {
-            setstr(o, c"shape".as_ptr().cast_mut(), c"area".as_ptr().cast_mut());
+            let pad = terrain.view().number(c"datum", f64::NAN).is_finite();
+            terrain.set_text(c"elevationMode", if pad { c"pad" } else { c"auto" });
         }
-        closed = is(o, c"shape".as_ptr().cast_mut(), c"area".as_ptr().cast_mut());
-        if !closed && !is(o, c"shape".as_ptr().cast_mut(), c"line".as_ptr().cast_mut()) {
-            setstr(o, c"shape".as_ptr().cast_mut(), c"line".as_ptr().cast_mut());
+        for item in defaults.children() {
+            if let Some(key) = item.key().filter(|key| terrain.view().field(key).is_null()) {
+                terrain.copy_value(key, item);
+            }
         }
-        if (loading as i32) != 0
-            && get(
-                property(scene_library().data, c"site.paved".as_ptr().cast_mut()),
-                text(o, c"kind".as_ptr().cast_mut()),
-            )
-            .is_null()
-        {
-            setstr(o, c"kind".as_ptr().cast_mut(), c"path".as_ptr().cast_mut());
-        }
-        if (*text(o, c"material".as_ptr().cast_mut())) == 0 {
-            setstr(
-                o,
-                c"material".as_ptr().cast_mut(),
-                c"concrete".as_ptr().cast_mut(),
-            );
-        }
-        bound_value(
-            o,
-            c"width".as_ptr().cast_mut(),
-            48.0f64,
-            1.0f64,
-            100000.0f64,
-        );
-        bound_value(
-            o,
-            c"thickness".as_ptr().cast_mut(),
-            4.0f64,
-            0.01f64,
-            240.0f64,
-        );
-        if !get(o, c"raise".as_ptr().cast_mut()).is_null() {
-            bound_value(
-                o,
-                c"raise".as_ptr().cast_mut(),
-                1.0f64,
-                -10000.0f64,
-                10000.0f64,
-            );
-        } else if loading {
-            setnum(
-                o,
-                c"raise".as_ptr().cast_mut(),
-                number(
-                    get(
-                        property(scene_library().data, c"site.paved".as_ptr().cast_mut()),
-                        text(o, c"kind".as_ptr().cast_mut()),
-                    ),
-                    c"raise".as_ptr().cast_mut(),
-                    1.0f64,
-                ),
-            );
-        }
-    } else if strcmp(group, c"terrainWalls".as_ptr().cast_mut()) == 0 {
-        if (loading as i32) != 0
-            && get(
-                property(scene_library().data, c"site.walls".as_ptr().cast_mut()),
-                text(o, c"kind".as_ptr().cast_mut()),
-            )
-            .is_null()
-        {
-            setstr(o, c"kind".as_ptr().cast_mut(), c"wall".as_ptr().cast_mut());
-        }
-        if (*text(o, c"material".as_ptr().cast_mut())) == 0 {
-            setstr(
-                o,
-                c"material".as_ptr().cast_mut(),
-                c"concrete".as_ptr().cast_mut(),
-            );
-        }
-        bound_value(o, c"height".as_ptr().cast_mut(), 24.0f64, 0.0f64, 2400.0f64);
-        bound_value(
-            o,
-            c"thickness".as_ptr().cast_mut(),
-            8.0f64,
-            0.01f64,
-            240.0f64,
-        );
-        closed = false;
-    } else if strcmp(group, c"fences".as_ptr().cast_mut()) == 0 {
-        if (loading as i32) != 0
-            && get(
-                property(scene_library().data, c"site.styles".as_ptr().cast_mut()),
-                text(o, c"style".as_ptr().cast_mut()),
-            )
-            .is_null()
-        {
-            setstr(
-                o,
-                c"style".as_ptr().cast_mut(),
-                c"privacy".as_ptr().cast_mut(),
-            );
-        }
-        bound_value(o, c"height".as_ptr().cast_mut(), 72.0f64, 1.0f64, 600.0f64);
-        bound_value(
-            o,
-            c"postSpacing".as_ptr().cast_mut(),
-            96.0f64,
-            12.0f64,
-            1200.0f64,
-        );
-    } else if strcmp(group, c"breaks".as_ptr().cast_mut()) == 0 {
-        closed = false;
     }
-    let n: i32 = clean_route(get(o, c"pts".as_ptr().cast_mut()), closed);
-    if (n < (if (closed as i32) != 0 { 3 } else { 2 })) {
-        return false;
+    if !terrain.view().field(c"refPoint").is_null()
+        && site_coord(terrain.field(c"refPoint")).is_none()
+    {
+        terrain.unset(c"refPoint");
     }
-    if strcmp(group, c"fences".as_ptr().cast_mut()) == 0 {
-        bound_gates(o);
+    for (name, default, low, high) in [
+        (c"contourInterval", 12., 0.1, 1_000_000.),
+        (c"primaryEvery", 5., 1., 1000.),
+    ] {
+        if terrain.view().number(name, f64::NAN).is_finite() {
+            bound_value(&mut terrain, name, default, low, high);
+        }
     }
-    return true;
+    for (name, default, low, high) in [
+        (c"contourSmoothing", 1., 0., 6.),
+        (c"triangles", 32_000., 200., 124_000.),
+        (c"padMargin", 60., 0., 100_000.),
+        (c"skirt", 24., 0., 1_000_000.),
+    ] {
+        if !terrain.view().field(name).is_null() {
+            bound_value(&mut terrain, name, default, low, high);
+        }
+    }
 }
 
+fn normalize_site(mut plan: PlanEdit<'_>, site: PlanRef<'_>, loading: bool) {
+    let terrain = plan.view().field(c"terrain");
+    if terrain.kind() == OBJECT {
+        let defaults = loading.then(|| terrain_defaults(plan.view(), site));
+        clean_terrain(
+            plan.field(c"terrain"),
+            defaults.as_ref().map(json::Owned::view),
+        );
+    } else if !terrain.is_null() {
+        plan.unset(c"terrain");
+    }
+    let clean = |parent: &mut PlanEdit<'_>, key: &CStr| {
+        if !parent.view().field(key).is_null() {
+            parent
+                .require_array(key)
+                .retain_edits(|row| clean_site_item(row, key, site, loading));
+        }
+    };
+    let mut terrain = plan.field(c"terrain");
+    for key in [c"points", c"lines", c"modifiers", c"breaks"] {
+        clean(&mut terrain, key);
+    }
+    for key in [c"propertyLines", c"paved", c"fences", c"terrainWalls"] {
+        clean(&mut plan, key);
+    }
+}
+
+/// # Safety
+/// The plan is null or exclusively editable. The current scene supplies
+/// a separate read-only catalog for defaults and migration.
 #[no_mangle]
 pub unsafe extern "C" fn site_normalize(p: *mut Json, loading: bool) {
-    let mut t: *mut Json = get(p, c"terrain".as_ptr().cast_mut());
-    if !t.is_null() && (*t).kind != OBJECT {
-        unset(p, c"terrain".as_ptr().cast_mut());
-        t = null_mut::<Json>();
-    }
-    if !t.is_null() {
-        if (*id(t)) == 0 {
-            setstr(t, c"id".as_ptr().cast_mut(), c"terrain".as_ptr().cast_mut());
-        }
-        let per: *mut Json = get(t, c"perimeter".as_ptr().cast_mut());
-        if per.is_null() || (*per).kind != ARRAY || (count(per) != 0 && clean_route(per, true) < 3)
-        {
-            put(t, c"perimeter".as_ptr().cast_mut(), node(ARRAY));
-        }
-        if loading {
-            let legacy: bool = num(t, c"contourInterval".as_ptr().cast_mut()) == 12.0f64
-                && number(t, c"primaryEvery".as_ptr().cast_mut(), 5.0f64) == 5.0f64
-                && !flag(t, c"customContours".as_ptr().cast_mut());
-            if legacy {
-                put(t, c"contourInterval".as_ptr().cast_mut(), node(NIL));
-                put(t, c"primaryEvery".as_ptr().cast_mut(), node(NIL));
-            }
-            if !is(
-                t,
-                c"elevationMode".as_ptr().cast_mut(),
-                c"auto".as_ptr().cast_mut(),
-            ) && !is(
-                t,
-                c"elevationMode".as_ptr().cast_mut(),
-                c"reference".as_ptr().cast_mut(),
-            ) && !is(
-                t,
-                c"elevationMode".as_ptr().cast_mut(),
-                c"contour0".as_ptr().cast_mut(),
-            ) && !is(
-                t,
-                c"elevationMode".as_ptr().cast_mut(),
-                c"pad".as_ptr().cast_mut(),
-            ) {
-                setstr(
-                    t,
-                    c"elevationMode".as_ptr().cast_mut(),
-                    (if (fpclassify(
-                        2,
-                        1,
-                        -1i32,
-                        -2i32,
-                        0,
-                        number(t, c"datum".as_ptr().cast_mut(), f32::NAN as f64) as f64,
-                    ) <= 0)
-                    {
-                        c"pad".as_ptr().cast_mut()
-                    } else {
-                        c"auto".as_ptr().cast_mut()
-                    }),
-                );
-            }
-            let base: *mut Json = initial_terrain(p);
-            {
-                let mut i: i32 = 0;
-                while i < count(base) {
-                    {
-                        let item: *mut Json = at(base, i);
-                        if get(t, (*item).key).is_null() {
-                            put(t, (*item).key, copy(item));
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            drop(base);
-        }
-        if !get(t, c"refPoint".as_ptr().cast_mut()).is_null()
-            && !site_coord(get(t, c"refPoint".as_ptr().cast_mut()))
-        {
-            unset(t, c"refPoint".as_ptr().cast_mut());
-        }
-        if (fpclassify(
-            2,
-            1,
-            -1i32,
-            -2i32,
-            0,
-            number(t, c"contourInterval".as_ptr().cast_mut(), f32::NAN as f64) as f64,
-        ) <= 0)
-        {
-            bound_value(
-                t,
-                c"contourInterval".as_ptr().cast_mut(),
-                12.0f64,
-                0.1f64,
-                1000000.0f64,
-            );
-        }
-        if (fpclassify(
-            2,
-            1,
-            -1i32,
-            -2i32,
-            0,
-            number(t, c"primaryEvery".as_ptr().cast_mut(), f32::NAN as f64) as f64,
-        ) <= 0)
-        {
-            bound_value(
-                t,
-                c"primaryEvery".as_ptr().cast_mut(),
-                5.0f64,
-                1.0f64,
-                1000.0f64,
-            );
-        }
-        if !get(t, c"contourSmoothing".as_ptr().cast_mut()).is_null() {
-            bound_value(
-                t,
-                c"contourSmoothing".as_ptr().cast_mut(),
-                1.0f64,
-                0.0f64,
-                6.0f64,
-            );
-        }
-        if !get(t, c"triangles".as_ptr().cast_mut()).is_null() {
-            bound_value(
-                t,
-                c"triangles".as_ptr().cast_mut(),
-                32000.0f64,
-                200.0f64,
-                124000.0f64,
-            );
-        }
-        if !get(t, c"padMargin".as_ptr().cast_mut()).is_null() {
-            bound_value(
-                t,
-                c"padMargin".as_ptr().cast_mut(),
-                60.0f64,
-                0.0f64,
-                100000.0f64,
-            );
-        }
-        if !get(t, c"skirt".as_ptr().cast_mut()).is_null() {
-            bound_value(
-                t,
-                c"skirt".as_ptr().cast_mut(),
-                24.0f64,
-                0.0f64,
-                1000000.0f64,
-            );
-        }
-    }
-    let mut groups: [*mut i8; 8] = [
-        c"points".as_ptr().cast_mut(),
-        c"lines".as_ptr().cast_mut(),
-        c"modifiers".as_ptr().cast_mut(),
-        c"breaks".as_ptr().cast_mut(),
-        c"propertyLines".as_ptr().cast_mut(),
-        c"paved".as_ptr().cast_mut(),
-        c"fences".as_ptr().cast_mut(),
-        c"terrainWalls".as_ptr().cast_mut(),
-    ];
-    {
-        let mut k: i32 = 0;
-        'cycle2: while (k < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let parent: *mut Json = if k < 4 { t } else { p };
-                let list: *mut Json = get(parent, groups[k as usize]);
-                if list.is_null() {
-                    {
-                        k += 1;
-                        continue 'cycle2;
-                    }
-                }
-                if (*list).kind != ARRAY {
-                    put(parent, groups[k as usize], node(ARRAY));
-                    {
-                        k += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let mut n: i32 = 0;
-                {
-                    let mut i: i32 = 0;
-                    while i < count(list) {
-                        {
-                            let o: *mut Json = at(list, i);
-                            if clean_site_item(o, groups[k as usize], loading) {
-                                (*(*list).child.offset({
-                                    let old = n;
-                                    n += 1;
-                                    old
-                                }
-                                    as isize)) = o;
-                            } else {
-                                drop(o);
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-                (*list).n = n;
-            }
-            k += 1;
-        }
-    }
+    let site = unsafe { PlanRef::from_raw(scene_library().data) }.field(c"site");
+    normalize_site(unsafe { PlanEdit::from_raw(p) }, site, loading);
 }
 
 pub(crate) fn site_open_path(o: PlanRef<'_>, group: &std::ffi::CStr) -> bool {
@@ -4403,4 +4142,58 @@ pub unsafe extern "C" fn site_specification(o: *mut Json) -> bool {
         changed(true);
     }
     return true;
+}
+
+#[cfg(test)]
+mod site_tests {
+    use super::*;
+
+    #[test]
+    fn closed_routes_keep_original_points_and_bound_coordinates() {
+        let mut route = json::Owned::from_bytes(
+            br#"[null,{"x":0,"y":0,"id":"A"},
+            {"x":0.5,"y":0},{"x":5e10,"y":-4e10,"note":"original"},
+            false,{"x":0.01}]"#,
+        )
+        .unwrap();
+        let vertex = route.view().at(3).as_ptr();
+        assert_eq!(clean_route(route.edit(), true), 2);
+        assert_eq!(route.view().at(0).id(), c"A");
+        let second = route.view().at(1);
+        assert_eq!(second.as_ptr(), vertex);
+        assert_eq!(second.text(c"note"), c"original");
+        assert_eq!(second.num(c"x"), 10_000_000.);
+        assert_eq!(second.num(c"y"), -10_000_000.);
+        assert_eq!(clean_route(route.edit(), true), 2);
+    }
+
+    #[test]
+    fn terrain_migration_distinguishes_absent_and_default_contours() {
+        let site = json::Owned::empty_object();
+        let mut plan = json::Owned::empty_object();
+        normalize_site(plan.edit(), site.view(), true);
+        assert!(plan.view().field(c"terrain").is_null());
+        plan.edit().replace(
+            c"terrain",
+            json::Owned::from_bytes(
+                br#"{
+            "datum":0,"contourInterval":12,"primaryEvery":5,
+            "refPoint":true,"points":[{},{"p":{},"id":"kept"}]} "#,
+            )
+            .unwrap(),
+        );
+        normalize_site(plan.edit(), site.view(), true);
+        let terrain = plan.view().field(c"terrain");
+        assert!(terrain.is(c"elevationMode", c"pad"));
+        for key in [c"primaryEvery", c"contourInterval"] {
+            assert!(!terrain.field(key).is_null());
+            assert_eq!(terrain.field(key).kind(), NIL);
+        }
+        assert!(terrain.field(c"refPoint").is_null());
+        assert_eq!(terrain.field(c"points").count(), 1);
+        assert_eq!(terrain.field(c"points").at(0).id(), c"kept");
+        let stamp = terrain.stamp(0);
+        normalize_site(plan.edit(), site.view(), true);
+        assert_eq!(plan.view().field(c"terrain").stamp(0), stamp);
+    }
 }

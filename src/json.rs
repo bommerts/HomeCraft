@@ -790,6 +790,53 @@ impl<'a> PlanEdit<'a> {
         }
     }
 
+    /// Edit children without exposing their parent. Every slot remains
+    /// owned and initialized until the last predicate returns.
+    pub(crate) fn retain_edits(&mut self, mut keep: impl FnMut(PlanEdit<'_>) -> bool) {
+        if self.view().kind() != ARRAY {
+            return;
+        }
+        let decisions: Vec<_> = (0..self.view().count()).map(|i| keep(self.at(i))).collect();
+        if decisions.contains(&false) {
+            self.retain_slots(&decisions);
+        }
+    }
+
+    /// Keep the specified original rows in their existing order. An
+    /// invalid index leaves the entire list unchanged.
+    pub(crate) fn retain_indices(&mut self, indices: impl IntoIterator<Item = i32>) {
+        if self.view().kind() != ARRAY {
+            return;
+        }
+        let mut keep = vec![false; self.view().count() as usize];
+        for index in indices {
+            let Some(slot) = keep.get_mut(index as usize) else {
+                return;
+            };
+            *slot = true;
+        }
+        if keep.contains(&false) {
+            self.retain_slots(&keep)
+        }
+    }
+
+    /// Preserve the serialized order of existing fields. Missing values
+    /// are distinct from a stored null when an endpoint is reversed.
+    pub(crate) fn swap_fields(&mut self, first: &CStr, second: &CStr) {
+        if first == second || self.view().kind() != OBJECT {
+            return;
+        }
+        let a = self.view().field(first).duplicate();
+        let b = self.view().field(second).duplicate();
+        for (key, value) in [(first, b), (second, a)] {
+            if let Some(value) = value {
+                self.replace(key, value)
+            } else {
+                self.unset(key)
+            }
+        }
+    }
+
     /// Preserve the display order within each group, including ties.
     pub(crate) fn stable_order_by<K: Ord>(&mut self, key: impl Fn(PlanRef<'_>) -> K) {
         // SAFETY: the array owns each child. Its order can change but no
@@ -1800,6 +1847,37 @@ pub unsafe extern "C" fn json_stamp(seed: u64, j: Tree) -> u64 {
 mod tests {
     use super::*;
     use std::ffi::CString;
+
+    #[test]
+    fn retain_indices_is_atomic_and_preserves_original_order() {
+        let mut rows = Owned::from_bytes(br#"["a","b","c","d"]"#).unwrap();
+        let stamp = rows.view().stamp(0);
+        for invalid in [-1, 4, i32::MAX] {
+            rows.edit().retain_indices([2, invalid]);
+            assert_eq!(rows.view().stamp(0), stamp);
+        }
+        rows.edit().retain_indices([3, 1, 1]);
+        assert_eq!(rows.view().count(), 2);
+        assert_eq!(rows.view().at(0).as_text(), c"b");
+        assert_eq!(rows.view().at(1).as_text(), c"d");
+        rows.edit().retain_indices([]);
+        assert_eq!(rows.view().count(), 0);
+    }
+
+    #[test]
+    fn swapping_fields_preserves_explicit_null_and_absent_keys() {
+        let mut row = Owned::from_bytes(br#"{"a":null,"b":"B"}"#).unwrap();
+        row.edit().swap_fields(c"a", c"c");
+        assert!(row.view().field(c"a").is_null());
+        assert!(!row.view().field(c"c").is_null());
+        assert_eq!(row.view().field(c"c").kind(), NIL);
+        row.edit().swap_fields(c"b", c"c");
+        assert_eq!(row.view().text(c"c"), c"B");
+        assert_eq!(row.view().count(), 2);
+        let stamp = row.view().stamp(0);
+        row.edit().swap_fields(c"c", c"c");
+        assert_eq!(row.view().stamp(0), stamp);
+    }
 
     #[test]
     fn insert_and_move_check_bounds_before_transferring_children() {
