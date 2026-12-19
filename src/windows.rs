@@ -3262,6 +3262,12 @@ unsafe extern "C" fn canvas_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
                 return 0i64;
             }
             533 | 31 | 8 => {
+                if h == app().gl.get() && section_capture_lost(h) {
+                    if msg != 533 && GetCapture() == h {
+                        ReleaseCapture();
+                    }
+                    redraw();
+                }
                 if h == app().gl.get() && (msg != 533u32 || (walker_locked() as i32) != 0) {
                     walker_stop();
                 }

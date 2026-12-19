@@ -7978,6 +7978,95 @@ static void test_walkthrough_recording(void) {
     CHECK(DeleteFileW(path));
 }
 static int annotation_body(HWND h);
+static int section_position_edit(HWND h) {
+    inspector_page(h, L"Position");
+    inspector_change(h, 1, L"12 in");
+    inspector_change(h, 3, L"72 in");
+    CHECK(IsWindowEnabled(GetDlgItem(h, IDOK)));
+    return IDOK;
+}
+static int section_changed_note(HWND h) {
+    inspector_page(h, L"Position");
+    inspector_change(h, 1, L"22 in");
+    Json *notes = get(current_camera(), "notes");
+    CHECK(count(notes) == 4);
+    setpt(at(notes, 3), "a", v(-238, 24));
+    return IDOK;
+}
+static int section_replaced_text(HWND h) {
+    Json *notes = get(current_camera(), "notes");
+    CHECK(count(notes) == 4);
+    remove_at(notes, 2);
+    CHECK(SetDlgItemTextW(h, 16, L"Discard this stale edit"));
+    SendMessageW(h, WM_COMMAND, IDOK, 0);
+    return IDOK;
+}
+static LRESULT CALLBACK section_release(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR test,
+                                        DWORD_PTR data) {
+    bool *called = (bool *)data;
+    if (msg == WM_CAPTURECHANGED && !*called) {
+        *called = true;
+        CHECK(!section_pointer(WM_LBUTTONUP, 0, v(0, 0)));
+        Json *cam = current_camera(), *notes = get(cam, "notes");
+        CHECK(cam && count(notes) == 3);
+        if (test == 1) {
+            Json *replacement = copy(at(notes, 2));
+            setpt(replacement, "a", v(-238, 34));
+            remove_at(notes, 2);
+            CHECK(push(notes, replacement));
+        } else if (test == 2) {
+            section_reset();
+        } else {
+            remove_at(get(plan(), "cameras"), 0);
+        }
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
+static void section_callback_edits(void) {
+    Json *cam = current_camera(), *notes = get(cam, "notes");
+    CHECK(cam && count(notes) == 3 && count(get(plan(), "cameras")) == 1);
+    Json *segment = section_note(cam, LINE_TOOL, v(-238, 10), v(-238, 60), NULL);
+    CHECK(segment && commit(&app.doc));
+    V hit = section_pixel(v(-238, 45));
+    CHECK(section_pointer(WM_LBUTTONDOWN, 0, hit));
+    CHECK(section_pointer(WM_LBUTTONUP, 0, hit) && section_selected());
+    expected_dialog = 207;
+    dialog_test = section_position_edit;
+    CHECK(section_command(SPEC) && !dialog_test);
+    CLOSE_TO(pt(segment, "a").y, 12);
+    CLOSE_TO(pt(segment, "b").y, 72);
+    int prior = app.doc.current;
+    dialog_test = section_changed_note;
+    CHECK(section_command(SPEC) && !dialog_test && app.doc.current == prior);
+    CLOSE_TO(pt(segment, "a").y, 24);
+    expected_dialog = 208;
+    dialog_test = section_replaced_text;
+    CHECK(section_pointer(WM_LBUTTONDBLCLK, 0, section_pixel(v(-150, 39))));
+    CHECK(!dialog_test && app.doc.current == prior && count(notes) == 3);
+    CHECK(at(notes, 2) == segment && !get(segment, "text") && !section_selected());
+    HWND old = app.gl;
+    app.gl = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 480, 360, HWND_MESSAGE, NULL, GetModuleHandleW(NULL), NULL);
+    CHECK(app.gl && !IsWindowVisible(app.gl));
+    for (UINT_PTR test = 1; test <= 3; ++test) {
+        bool called = false;
+        CHECK(SetWindowSubclass(app.gl, section_release, test, (DWORD_PTR)&called));
+        CHECK(section_pointer(WM_LBUTTONDOWN, 0, hit));
+        CHECK(GetCapture() == app.gl && section_selected());
+        V end = section_pixel(v(-208, 53));
+        CHECK(section_pointer(WM_MOUSEMOVE, MK_LBUTTON, end));
+        CHECK(section_pointer(WM_LBUTTONUP, 0, end));
+        CHECK(called && GetCapture() != app.gl && app.doc.current == prior);
+        CHECK(RemoveWindowSubclass(app.gl, section_release, test));
+        if (test < 3) {
+            CLOSE_TO(dist(pt(at(notes, 2), "a"), v(-238, 34)), 0);
+            CLOSE_TO(dist(pt(at(notes, 2), "b"), v(-238, 72)), 0);
+        } else {
+            CHECK(!current_camera() && !section_selected());
+        }
+    }
+    CHECK(DestroyWindow(app.gl));
+    app.gl = old;
+}
 static void test_section_notes(void) {
     CHECK(load_doc(&app.doc, empty_plan()));
     app.level = 0;
@@ -8063,6 +8152,7 @@ static void test_section_notes(void) {
     CHECK(section_pointer(WM_MOUSEMOVE, MK_LBUTTON, section_pixel(v(-149, 39))));
     CHECK(section_pointer(WM_LBUTTONUP, 0, section_pixel(v(-149, 39))));
     CLOSE_TO(dist(pt(multiline, "a"), v(-150, 25)), 0);
+    section_callback_edits();
     section_reset();
     clear_camera();
     app.view = PLAN_VIEW;

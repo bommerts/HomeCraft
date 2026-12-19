@@ -695,10 +695,12 @@ unsafe extern "C" fn triangle(arg: *mut c_void, a: V3, b: V3, c: V3, code: u32) 
     let mut rgb = code;
     if code & 0x2000_0000 != 0 {
         // SAFETY: the active frame pins the section camera and its lens.
-        for p in points {
-            unsafe {
-                section_vertex(p);
-            }
+        if !app().printing.get() {
+            mark_section_vertices(
+                unsafe { PlanRef::from_raw(app().lens.get()) },
+                app().yaw.get(),
+                &points,
+            );
         }
         rgb = 3749427;
     }
