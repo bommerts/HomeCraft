@@ -4196,8 +4196,11 @@ pub unsafe extern "C" fn edge_flags(indices: *mut Json, n: i32) -> *mut bool {
     if n <= 0 {
         return null_mut::<bool>();
     }
-    let mut flags = vec![false; n as usize];
-    let indices = unsafe { PlanRef::from_raw(indices) };
+    own_slice(&edge_mask(unsafe { PlanRef::from_raw(indices) }, n))
+}
+
+pub(crate) fn edge_mask(indices: PlanRef<'_>, n: i32) -> Vec<bool> {
+    let mut flags = vec![false; n.max(0) as usize];
     if indices.kind() == ARRAY {
         let numbers = indices
             .children()
@@ -4205,7 +4208,7 @@ pub unsafe extern "C" fn edge_flags(indices: *mut Json, n: i32) -> *mut bool {
             .map(PlanRef::scalar_number);
         mark_edges(&mut flags, numbers);
     }
-    own_slice(&flags)
+    flags
 }
 
 /// # Safety
