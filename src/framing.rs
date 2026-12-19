@@ -4163,662 +4163,522 @@ pub unsafe extern "C" fn change_member_axis(m: *mut Timber) {
     set_axis(m, role)
 }
 
-unsafe fn line_spacing(line: *mut Json) -> f64 {
-    let above: *mut Json = at(
-        get(plan(), c"levels".as_ptr().cast_mut()),
-        app().level.get() + 1,
-    );
-    let l: *mut Json = if !above.is_null() {
-        above
-    } else {
-        floor_data()
-    };
-    let spacing: f64 = number(
-        get(l, c"framing".as_ptr().cast_mut()),
-        if !above.is_null() {
-            c"floorSpacing".as_ptr().cast_mut()
-        } else {
-            c"ceilingSpacing".as_ptr().cast_mut()
-        },
-        number(
-            settings(plan()),
-            c"joistSpacing".as_ptr().cast_mut(),
-            16.0f64,
-        ),
-    );
-    return if num(line, c"spacing".as_ptr().cast_mut()) >= 4.0f64 {
-        clamp(num(line, c"spacing".as_ptr().cast_mut()), 4.0f64, 96.0f64)
-    } else {
-        clamp(spacing, 8.0f64, 48.0f64)
-    };
+#[derive(Clone, Copy)]
+pub(crate) struct JoistDefaults {
+    spacing: f64,
+    size: &'static CStr,
 }
 
+impl JoistDefaults {
+    pub(crate) fn read(plan: PlanRef<'_>, index: i32) -> Self {
+        let levels = plan.field(c"levels");
+        let above = levels.at(index.saturating_add(1));
+        let ceiling = above.is_null();
+        let floor = if ceiling { levels.at(index) } else { above };
+        let key = if ceiling {
+            c"ceilingSpacing"
+        } else {
+            c"floorSpacing"
+        };
+        let default = plan.settings().number(c"joistSpacing", 16.);
+        Self {
+            spacing: clamp(floor.field(c"framing").number(key, default), 8., 48.),
+            size: STOCK_NAMES[joist_index(plan, floor, ceiling)],
+        }
+    }
+
+    fn spacing(self, line: PlanRef<'_>) -> f64 {
+        let value = line.num(c"spacing");
+        if value >= 4. {
+            clamp(value, 4., 96.)
+        } else {
+            self.spacing
+        }
+    }
+
+    pub(crate) fn label(self, line: PlanRef<'_>) -> CString {
+        let size = line.text(c"size");
+        let size = if size.is_empty() || size == c"auto" {
+            self.size
+        } else {
+            size
+        };
+        bounded_label(
+            &[
+                size,
+                c" @ ",
+                &units::six_digits(self.spacing(line)),
+                c"\" O.C.",
+            ],
+            87,
+        )
+    }
+}
+
+/// # Safety
+/// The current drawing and line are readable. Supply 88 writable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn joist_line_label(line: *mut Json, label: *mut i8) {
-    let above: *mut Json = at(
-        get(plan(), c"levels".as_ptr().cast_mut()),
-        app().level.get() + 1,
-    );
-    let mut size: *mut i8 = text(line, c"size".as_ptr().cast_mut());
-    if (*size) == 0 || strcmp(size, c"auto".as_ptr().cast_mut()) == 0 {
-        size = (*joist_stock(
-            plan(),
-            if !above.is_null() {
-                above
-            } else {
-                floor_data()
-            },
-            above.is_null(),
-        ))
-        .size;
-    }
-    snprintf(
-        label,
-        88usize,
-        c"%s @ %g\" O.C.".as_ptr().cast_mut(),
-        size,
-        line_spacing(line),
-    );
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct FrameLineEdit {
-    pub ui: *mut Inspector,
-    pub previous: *mut Json,
-    pub model: *mut Json,
-    pub line: *mut Json,
-    pub stamp: u64,
-    pub info: [i8; 160],
-}
-impl Default for FrameLineEdit {
-    fn default() -> Self {
-        Self {
-            ui: null_mut(),
-            previous: null_mut(),
-            model: null_mut(),
-            line: null_mut(),
-            stamp: 0,
-            info: [0; 160],
-        }
-    }
-}
-
-unsafe fn frame_line_values(t: *mut Json, previous: *mut Json) {
-    if is(
-        t,
-        c"kind".as_ptr().cast_mut(),
-        c"reference-marker".as_ptr().cast_mut(),
-    ) {
-        setpt(t, c"b".as_ptr().cast_mut(), pt(t, c"a".as_ptr().cast_mut()));
+    if label.is_null() || !on_editor_thread() {
         return;
     }
-    if fabs(num(previous, c"_length".as_ptr().cast_mut()) - num(t, c"_length".as_ptr().cast_mut()))
-        > 1e-07f64
-        || fabs(
-            num(previous, c"_angle".as_ptr().cast_mut()) - num(t, c"_angle".as_ptr().cast_mut()),
-        ) > 1e-07f64
-    {
-        setpt(
-            t,
-            c"b".as_ptr().cast_mut(),
-            add(
-                pt(t, c"a".as_ptr().cast_mut()),
-                rotate(
-                    v(num(t, c"_length".as_ptr().cast_mut()), 0.0f64),
-                    -num(t, c"_angle".as_ptr().cast_mut()),
-                ),
-            ),
-        );
-    } else {
-        setnum(t, c"_length".as_ptr().cast_mut(), length(vec(t)));
-        setnum(t, c"_angle".as_ptr().cast_mut(), -atan2(vec(t).y, vec(t).x));
+    let defaults = JoistDefaults::read(unsafe { PlanRef::from_raw(plan()) }, app().level.get());
+    let text = defaults.label(unsafe { PlanRef::from_raw(line) });
+    // SAFETY: the label is bounded to 87 bytes plus its terminator.
+    unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), label, text.to_bytes_with_nul().len()) }
+}
+
+fn line_dimensions(mut draft: PlanEdit<'_>) {
+    let delta = draft.view().direction();
+    draft.set_number(c"_length", length(delta));
+    draft.set_number(c"_angle", -atan2(delta.y, delta.x));
+}
+
+fn frame_line_values(mut draft: PlanEdit<'_>, previous: PlanRef<'_>, defaults: JoistDefaults) {
+    let line = draft.view();
+    let a = line.point(c"a");
+    if line.is(c"kind", c"reference-marker") {
+        draft.set_point(c"b", a);
+        return;
     }
-    if (is(
-        t,
-        c"kind".as_ptr().cast_mut(),
-        c"joist-direction".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        && !flag(t, c"_custom".as_ptr().cast_mut())
-    {
-        if !flag(previous, c"_custom".as_ptr().cast_mut())
-            && fabs(
-                num(t, c"spacing".as_ptr().cast_mut())
-                    - num(previous, c"spacing".as_ptr().cast_mut()),
-            ) > 1e-07f64
-        {
-            setbool(t, c"_custom".as_ptr().cast_mut(), true);
+    if moved_field(line, previous, c"_length") || moved_field(line, previous, c"_angle") {
+        let delta = rotate(v(line.num(c"_length"), 0.), -line.num(c"_angle"));
+        draft.set_point(c"b", add(a, delta));
+    } else {
+        line_dimensions(draft.reborrow());
+    }
+    let line = draft.view();
+    if line.is(c"kind", c"joist-direction") && !line.flag(c"_custom") {
+        if !previous.flag(c"_custom") && moved_field(line, previous, c"spacing") {
+            draft.set_flag(c"_custom", true);
         } else {
-            setnum(
-                t,
-                c"spacing".as_ptr().cast_mut(),
-                line_spacing(null_mut::<Json>()),
-            );
+            draft.set_number(c"spacing", defaults.spacing)
         }
     }
 }
 
-unsafe fn apply_frame_line(o: *mut Json, draft: *mut Json) {
-    unset(draft, c"_length".as_ptr().cast_mut());
-    unset(draft, c"_angle".as_ptr().cast_mut());
-    let defaults: bool = (is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"joist-direction".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        && !flag(draft, c"_custom".as_ptr().cast_mut());
-    unset(draft, c"_custom".as_ptr().cast_mut());
-    merge_fields(o, draft);
-    if defaults {
-        unset(o, c"spacing".as_ptr().cast_mut());
+fn apply_frame_line(mut line: PlanEdit<'_>, mut draft: json::Owned) {
+    let inherited = line.view().is(c"kind", c"joist-direction") && !draft.view().flag(c"_custom");
+    for key in [c"_length", c"_angle", c"_custom"] {
+        draft.edit().unset(key)
     }
-    if (*text(o, c"size".as_ptr().cast_mut())) == 0 {
-        unset(o, c"size".as_ptr().cast_mut());
+    line.merge(draft);
+    if inherited {
+        line.unset(c"spacing")
     }
-    if (*text(o, c"style".as_ptr().cast_mut())) == 0 {
-        unset(o, c"style".as_ptr().cast_mut());
+    for key in [c"size", c"style"] {
+        if line.view().text(key).is_empty() {
+            line.unset(key)
+        }
     }
 }
 
+fn line_fields(mut draft: PlanEdit<'_>, defaults: JoistDefaults) -> InspectorFields {
+    let line = draft.view();
+    let marker = line.is(c"kind", c"reference-marker");
+    let bearing = line.is(c"kind", c"bearing-line");
+    let joist = line.is(c"kind", c"joist-direction");
+    let block = line.is(c"kind", c"blocking");
+    let girder = line.is(c"kind", c"girder-truss");
+    let mut fields = InspectorFields::default();
+
+    fields
+        .add(
+            wide_str!("Line"),
+            c"a.x",
+            if marker {
+                wide_str!("X")
+            } else {
+                wide_str!("Start X")
+            },
+            DISTANCE,
+        )
+        .range(0., -10000000., 10000000.);
+    fields
+        .add(
+            wide_str!("Line"),
+            c"a.y",
+            if marker {
+                wide_str!("Y")
+            } else {
+                wide_str!("Start Y")
+            },
+            DISTANCE,
+        )
+        .range(0., -10000000., 10000000.);
+    if !marker {
+        line_dimensions(draft.reborrow());
+        fields
+            .add(wide_str!("Line"), c"b.x", wide_str!("End X"), DISTANCE)
+            .range(0., -10000000., 10000000.);
+        fields
+            .add(wide_str!("Line"), c"b.y", wide_str!("End Y"), DISTANCE)
+            .range(0., -10000000., 10000000.);
+        fields
+            .add(wide_str!("Line"), c"_length", wide_str!("Length"), POSITIVE)
+            .range(0., 1., 10000000.);
+        fields
+            .add(
+                wide_str!("Line"),
+                c"_angle",
+                wide_str!("Angle (degrees)"),
+                DEGREES,
+            )
+            .range(0., -360., 360.);
+    }
+    if marker || bearing {
+        fields
+            .add(
+                wide_str!("Line"),
+                c"_guide",
+                wide_str!("Effect"),
+                READ_FIELD,
+            )
+            .options(if marker {
+                c"Reference for joists and rafters."
+            } else {
+                c"Joists lap or butt at this line."
+            });
+    } else {
+        fields
+            .add(
+                wide_str!("Framing"),
+                c"size",
+                if joist {
+                    wide_str!("Joists")
+                } else if block {
+                    wide_str!("Block size")
+                } else {
+                    wide_str!("Chords")
+                },
+                CHOICE,
+            )
+            .options(if joist {
+                c"=Use defaults|2x6|2x8|2x10|2x12|I-9.5|I-11.875|I-14|I-16"
+            } else if block {
+                c"=Use defaults|2x3|2x4|2x6|2x8|2x10|2x12|I-9.5|I-11.875|I-14|I-16"
+            } else {
+                c"=Use defaults|2x4|2x6"
+            });
+        if joist {
+            draft.set_flag(c"_custom", !draft.view().field(c"spacing").is_null());
+            draft.set_number(c"spacing", defaults.spacing(draft.view()));
+            fields.add(
+                wide_str!("Framing"),
+                c"_custom",
+                wide_str!("Custom spacing"),
+                CHECK_BOX,
+            );
+            fields
+                .add(
+                    wide_str!("Framing"),
+                    c"spacing",
+                    wide_str!("Spacing on center"),
+                    POSITIVE,
+                )
+                .range(0., 8., 48.);
+        }
+        if girder {
+            fields
+                .add(wide_str!("Framing"), c"plies", wide_str!("Plies"), INTEGER)
+                .range(2., 1., 4.);
+        }
+        if block {
+            fields
+                .add(wide_str!("Framing"), c"style", wide_str!("Pattern"), CHOICE)
+                .options(c"=Use defaults|inline=In line|stagger=Staggered");
+        }
+        fields
+            .add(
+                wide_str!("Framing"),
+                c"_info",
+                if joist {
+                    wide_str!("Label")
+                } else if block {
+                    wide_str!("Blocks")
+                } else {
+                    wide_str!("Truss")
+                },
+                READ_FIELD,
+            )
+            .options(c"");
+        if joist {
+            fields
+                .add(
+                    wide_str!("Framing"),
+                    c"_effect",
+                    wide_str!("Effect"),
+                    READ_FIELD,
+                )
+                .options(c"Joists run parallel to the line.");
+        }
+    }
+
+    fields
+}
+
+struct LinePreview {
+    model: json::Owned,
+    index: i32,
+    level: CString,
+}
+
+impl LinePreview {
+    fn new(plan: PlanRef<'_>, line: PlanRef<'_>, floor: i32) -> Option<Self> {
+        let mut model = json::Owned::empty_object();
+        for key in [
+            c"levels",
+            c"layerSets",
+            c"activeLayerSet",
+            c"framingMembers",
+            c"framingLines",
+            c"framingRetained",
+            c"walls",
+            c"openings",
+            c"wallTypes",
+            c"beams",
+            c"roofPlanes",
+            c"skylights",
+            c"dormers",
+            c"roomTags",
+            c"stairs",
+            c"ceilingPlanes",
+            c"settings",
+            c"decks",
+            c"roomTypes",
+            c"roomTypeEdits",
+            c"foundation",
+        ] {
+            model.edit().copy_field(plan, key)
+        }
+        let index = plan
+            .field(c"framingLines")
+            .child_index(line.as_ptr().cast_mut())?;
+        let active = plan.text(c"activeLayerSet");
+        let sets = model.view().field(c"layerSets");
+        let position = sets.children().position(|set| set.is(c"id", active));
+        if let Some(i) = position {
+            let mut visibility = model
+                .edit()
+                .into_field(c"layerSets")
+                .into_at(i as i32)
+                .into_field(c"overrides");
+            visibility.set_flag(c"framing", true);
+            visibility.set_flag(c"framing-lines", true);
+            visibility.set_flag(c"framing-labels", false);
+        }
+        Some(Self {
+            model,
+            index,
+            level: plan.field(c"levels").at(floor).id().to_owned(),
+        })
+    }
+
+    /// # Safety
+    /// The editor catalog is available to the preview generator.
+    unsafe fn feedback(&mut self, draft: PlanRef<'_>, defaults: JoistDefaults) -> Option<CString> {
+        let item = self
+            .model
+            .edit()
+            .into_field(c"framingLines")
+            .into_at(self.index);
+        apply_frame_line(item, draft.duplicate()?);
+        match draft.text(c"kind").to_bytes() {
+            b"joist-direction" => return Some(defaults.label(draft)),
+            b"reference-marker" | b"bearing-line" => return None,
+            _ => (),
+        }
+        let drawing = self.model.view();
+        let line = drawing.field(c"framingLines").at(self.index);
+        let frame =
+            unsafe { FrameParts::build(drawing, FRAME_EVERY as u32, false, Some(&self.level)) };
+        if frame.limited() {
+            return Some(c"Framing limit reached.".to_owned());
+        }
+        let mut count = 0;
+        let mut label = c"";
+        for m in frame.members().filter(|m| m.source.same_node(line)) {
+            let text = fixed_cstr(&m.timber.label);
+            if !text.is_empty() {
+                label = text
+            }
+            count += 1;
+        }
+        let text = if draft.is(c"kind", c"blocking") {
+            return CString::new(count.to_string()).ok();
+        } else if !label.is_empty() {
+            label
+        } else if length(draft.direction()) < 24. {
+            c"Trusses need at least 24 inches."
+        } else if draft.is(c"kind", c"floor-truss") {
+            c"Place inside a floor or ceiling."
+        } else {
+            c"Draw across roof planes."
+        };
+        Some(text.to_owned())
+    }
+}
+
+struct FrameLineEdit {
+    mark: DrawingMark,
+    defaults: JoistDefaults,
+    initial: json::Owned,
+    previous: RefCell<json::Owned>,
+    preview: RefCell<Option<LinePreview>>,
+    stamp: std::cell::Cell<Option<u64>>,
+    busy: std::cell::Cell<bool>,
+}
+
+/// # Safety
+/// The inspector lends its paint DC and a readable temporary draft.
 unsafe extern "C" fn framing_example(
     dc: *mut c_void,
     r: tagRECT,
     draft: *mut Json,
-    ctx: *mut c_void,
+    token: *mut c_void,
 ) {
-    let e: *mut FrameLineEdit = ctx as *mut FrameLineEdit;
-    let mut pv: SpecPreview = SpecPreview {
-        plan: (*e).model,
-        scale: 1.0f64,
+    let Some(state) = InspectorContext::<FrameLineEdit>::lookup(token) else {
+        return;
+    };
+    if !state.mark.current() || dc.is_null() {
+        return;
+    }
+    // A nested paint sees no preview while this one is in use.
+    let Some(mut preview) = state.preview.take() else {
+        return;
+    };
+    let mut pv = SpecPreview {
+        plan: preview.model.as_mut_ptr(),
+        scale: 1.,
         technique: 3,
-        ..Default::default()
+        ..SpecPreview::default()
     };
-    pv.flat = bounds((*e).model, level_id());
-    include(&raw mut pv.flat, pt(draft, c"a".as_ptr().cast_mut()));
-    include(&raw mut pv.flat, pt(draft, c"b".as_ptr().cast_mut()));
-    preview_paint(&raw mut pv, dc, r);
+    let line = unsafe { PlanRef::from_raw(draft) };
+    // SAFETY: the local preview exclusively owns its model. Painting is
+    // synchronous and restores the editor's drawing before returning.
+    unsafe {
+        pv.flat = bounds(pv.plan, preview.level.as_ptr().cast_mut());
+        include(&raw mut pv.flat, line.point(c"a"));
+        include(&raw mut pv.flat, line.point(c"b"));
+        preview_paint(&raw mut pv, dc, r);
+    }
+    state.preview.replace(Some(preview));
 }
 
-unsafe fn line_feedback(e: *mut FrameLineEdit, t: *mut Json) {
-    let draft: *mut Json = copy(t);
-    apply_frame_line((*e).line, draft);
-    drop(draft);
-    if is(
-        t,
-        c"kind".as_ptr().cast_mut(),
-        c"joist-direction".as_ptr().cast_mut(),
-    ) {
-        joist_line_label(t, &raw mut (*e).info as *mut i8);
+unsafe extern "C" fn framing_line_edits(h: *mut c_void, edits: *mut Json, token: *mut c_void) {
+    let Some(state) = InspectorContext::<FrameLineEdit>::lookup(token) else {
         return;
-    }
-    if (is(
-        t,
-        c"kind".as_ptr().cast_mut(),
-        c"reference-marker".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (is(
-            t,
-            c"kind".as_ptr().cast_mut(),
-            c"bearing-line".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        return;
-    }
-    let frame = FrameParts::for_level(PlanRef::from_raw((*e).model), level_id());
-    let mut count = 0;
-    let mut label = c"";
-    for m in frame.timbers().iter().filter(|m| m.source == (*e).line) {
-        let text = fixed_cstr(&m.label);
-        if !text.is_empty() {
-            label = text
-        }
-        count += 1;
-    }
-    let line = PlanRef::from_raw(t);
-    let message = if frame.limited() {
-        c"Framing limit reached."
-    } else if line.is(c"kind", c"blocking") {
-        copy_label(&mut (*e).info, &CString::new(count.to_string()).unwrap());
-        return;
-    } else if !label.is_empty() {
-        label
-    } else if length(vec(t)) < 24. {
-        c"Trusses need at least 24 inches."
-    } else if line.is(c"kind", c"floor-truss") {
-        c"Place inside a floor or ceiling."
-    } else {
-        c"Draw across roof planes."
     };
-    copy_label(&mut (*e).info, message);
-}
-
-unsafe extern "C" fn framing_line_edits(h: *mut c_void, edits: *mut Json, ctx: *mut c_void) {
-    let e: *mut FrameLineEdit = ctx as *mut FrameLineEdit;
-    let t: *mut Json = inspector_draft((*(*e).ui).target, edits);
-    frame_line_values(t, (*e).previous);
-    let marker: bool = is(
-        t,
-        c"kind".as_ptr().cast_mut(),
-        c"reference-marker".as_ptr().cast_mut(),
-    );
-    (*(*e).ui).validation_error = null_mut::<u16>();
-    if !marker && length(vec(t)) < 1.0f64 - 1e-07f64 {
-        (*(*e).ui).validation_error = wide_ptr!("The endpoints must be at least one inch apart.");
-        drop(t);
+    let Some(ui) = InspectorUpdate::for_edit(h, edits, token) else {
+        return;
+    };
+    if state.busy.get() || !state.mark.current() {
         return;
     }
+    let _busy = TemporaryCell::new(&state.busy, true);
+    let Some(mut draft) = ui.draft(state.initial.view()) else {
+        return;
+    };
+    frame_line_values(draft.edit(), state.previous.borrow().view(), state.defaults);
+    let line = draft.view();
+    let marker = line.is(c"kind", c"reference-marker");
+    if !marker && length(line.direction()) < 1. - 1e-7 {
+        ui.validation(Some(wide_str!(
+            "The endpoints must be at least one inch apart."
+        )));
+        return;
+    }
+    ui.validation(None);
     if !marker {
-        let mut keys: [*mut i8; 6] = [
-            c"b.x".as_ptr().cast_mut(),
-            c"b.y".as_ptr().cast_mut(),
-            c"_length".as_ptr().cast_mut(),
-            c"_angle".as_ptr().cast_mut(),
-            c"_custom".as_ptr().cast_mut(),
-            c"spacing".as_ptr().cast_mut(),
-        ];
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
-                sync_inspector_field(h, (*(*e).ui).target, edits, t, keys[i as usize]);
-                i += 1;
+        for key in [
+            c"b.x", c"b.y", c"_length", c"_angle", c"_custom", c"spacing",
+        ] {
+            ui.sync(state.initial.view(), line, key);
+        }
+        ui.enable(c"spacing", line.flag(c"_custom"));
+    }
+    let stamp = line.stamp(0);
+    if state.stamp.get() != Some(stamp) && ui.active() && state.mark.current() {
+        if let Some(mut model) = state.preview.take() {
+            // SAFETY: no UI callback holds the private model or its drawing.
+            let text = unsafe { model.feedback(line, state.defaults) };
+            state.preview.replace(Some(model));
+            state.stamp.set(Some(stamp));
+            if let Some(text) = text {
+                ui.readout(c"_info", &text)
             }
         }
-        enable_inspector_field(
-            h,
-            c"spacing".as_ptr().cast_mut(),
-            flag(t, c"_custom".as_ptr().cast_mut()),
-        );
     }
-    let stamp: u64 = json_stamp(0u64, t);
-    if (*e).stamp != stamp {
-        line_feedback(e, t);
-        (*e).stamp = stamp;
-        refresh_inspector_field(h, c"_info".as_ptr().cast_mut());
-    }
-    drop((*e).previous);
-    (*e).previous = t;
+    state.previous.replace(draft);
 }
 
 unsafe fn line_specification(o: *mut Json) -> bool {
-    let marker: bool = is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"reference-marker".as_ptr().cast_mut(),
-    );
-    let bearing: bool = is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"bearing-line".as_ptr().cast_mut(),
-    );
-    let joist: bool = is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"joist-direction".as_ptr().cast_mut(),
-    );
-    let block: bool = is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"blocking".as_ptr().cast_mut(),
-    );
-    let draft: *mut Json = copy(o);
-    let mut e: FrameLineEdit = FrameLineEdit::default();
-    let mut n: i32 = 0;
-    let mut fields: [Setting; 14] = [Setting::default(); 14];
-    fields[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Line"),
-        path: c"a.x".as_ptr().cast_mut(),
-        label: if (marker as i32) != 0 {
-            wide_ptr!("X")
-        } else {
-            wide_ptr!("Start X")
-        },
-        type_: DISTANCE,
-        initial: 0.0f64,
-        min: -10000000.0f64,
-        max: 10000000.0f64,
-        ..Default::default()
+    let Some(mark) = DrawingMark::capture() else {
+        return false;
     };
-    fields[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Line"),
-        path: c"a.y".as_ptr().cast_mut(),
-        label: if (marker as i32) != 0 {
-            wide_ptr!("Y")
+    let (row, mut draft, mut fields, state, marker) = {
+        // SAFETY: resolve the selected line before copying it. No plan
+        // references or pointers into its arrays are used after dispatch.
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        let Some(row) = DrawingRow::capture(drawing, c"framingLines", o) else {
+            return false;
+        };
+        let line = drawing.field(c"framingLines").resolve_child(o);
+        let Some(mut draft) = line.duplicate() else {
+            return false;
+        };
+        let floor = app().level.get();
+        let defaults = JoistDefaults::read(drawing, floor);
+        let fields = line_fields(draft.edit(), defaults);
+        let preview = if visiting_specs() {
+            None
         } else {
-            wide_ptr!("Start Y")
-        },
-        type_: DISTANCE,
-        initial: 0.0f64,
-        min: -10000000.0f64,
-        max: 10000000.0f64,
-        ..Default::default()
-    };
-    if !marker {
-        setnum(draft, c"_length".as_ptr().cast_mut(), length(vec(o)));
-        setnum(
+            LinePreview::new(drawing, line, floor)
+        };
+        let state = Rc::new(FrameLineEdit {
+            mark,
+            defaults,
+            initial: draft.view().duplicate().unwrap(),
+            previous: RefCell::new(draft.view().duplicate().unwrap()),
+            preview: RefCell::new(preview),
+            busy: std::cell::Cell::new(false),
+            stamp: std::cell::Cell::new(None),
+        });
+        (
+            row,
             draft,
-            c"_angle".as_ptr().cast_mut(),
-            -atan2(vec(o).y, vec(o).x),
-        );
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Line"),
-            path: c"b.x".as_ptr().cast_mut(),
-            label: wide_ptr!("End X"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -10000000.0f64,
-            max: 10000000.0f64,
-            ..Default::default()
-        };
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Line"),
-            path: c"b.y".as_ptr().cast_mut(),
-            label: wide_ptr!("End Y"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -10000000.0f64,
-            max: 10000000.0f64,
-            ..Default::default()
-        };
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Line"),
-            path: c"_length".as_ptr().cast_mut(),
-            label: wide_ptr!("Length"),
-            type_: POSITIVE,
-            initial: 0.0f64,
-            min: 1.0f64,
-            max: 10000000.0f64,
-            ..Default::default()
-        };
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Line"),
-            path: c"_angle".as_ptr().cast_mut(),
-            label: wide_ptr!("Angle (degrees)"),
-            type_: DEGREES,
-            initial: 0.0f64,
-            min: -360i32 as f64,
-            max: 360.0f64,
-            ..Default::default()
-        };
-    }
-    if (marker as i32) != 0 || (bearing as i32) != 0 {
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Line"),
-            path: c"_guide".as_ptr().cast_mut(),
-            label: wide_ptr!("Effect"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: if (marker as i32) != 0 {
-                c"Reference for joists and rafters.".as_ptr().cast_mut()
-            } else {
-                c"Joists lap or butt at this line.".as_ptr().cast_mut()
-            },
-            ..Default::default()
-        };
-    } else {
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Framing"),
-            path: c"size".as_ptr().cast_mut(),
-            label: if (joist as i32) != 0 {
-                wide_ptr!("Joists")
-            } else {
-                (if (block as i32) != 0 {
-                    wide_ptr!("Block size")
-                } else {
-                    wide_ptr!("Chords")
-                })
-            },
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: if (joist as i32) != 0 {
-                c"=Use defaults|2x6|2x8|2x10|2x12|I-9.5|I-11.875|I-14|I-16"
-                    .as_ptr()
-                    .cast_mut()
-            } else {
-                (if (block as i32) != 0 {
-                    c"=Use defaults|2x3|2x4|2x6|2x8|2x10|2x12|I-9.5|I-11.875|I-14|I-16"
-                        .as_ptr()
-                        .cast_mut()
-                } else {
-                    c"=Use defaults|2x4|2x6".as_ptr().cast_mut()
-                })
-            },
-            ..Default::default()
-        };
-        if joist {
-            setbool(
-                draft,
-                c"_custom".as_ptr().cast_mut(),
-                (get(o, c"spacing".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json)),
-            );
-            setnum(draft, c"spacing".as_ptr().cast_mut(), line_spacing(o));
-            fields[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Framing"),
-                path: c"_custom".as_ptr().cast_mut(),
-                label: wide_ptr!("Custom spacing"),
-                type_: CHECK_BOX,
-                ..Default::default()
-            };
-            fields[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Framing"),
-                path: c"spacing".as_ptr().cast_mut(),
-                label: wide_ptr!("Spacing on center"),
-                type_: POSITIVE,
-                initial: 0.0f64,
-                min: 8.0f64,
-                max: 48.0f64,
-                ..Default::default()
-            };
-        }
-        if is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"girder-truss".as_ptr().cast_mut(),
-        ) {
-            fields[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Framing"),
-                path: c"plies".as_ptr().cast_mut(),
-                label: wide_ptr!("Plies"),
-                type_: INTEGER,
-                initial: 2.0f64,
-                min: 1.0f64,
-                max: 4.0f64,
-                ..Default::default()
-            };
-        }
-        if block {
-            fields[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Framing"),
-                path: c"style".as_ptr().cast_mut(),
-                label: wide_ptr!("Pattern"),
-                type_: CHOICE,
-                initial: 0.0f64,
-                min: 0.0f64,
-                max: 0.0f64,
-                options: c"=Use defaults|inline=In line|stagger=Staggered"
-                    .as_ptr()
-                    .cast_mut(),
-                ..Default::default()
-            };
-        }
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Framing"),
-            path: c"_info".as_ptr().cast_mut(),
-            label: if (joist as i32) != 0 {
-                wide_ptr!("Label")
-            } else {
-                (if (block as i32) != 0 {
-                    wide_ptr!("Blocks")
-                } else {
-                    wide_ptr!("Truss")
-                })
-            },
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut e.info as *mut i8,
-            ..Default::default()
-        };
-        if joist {
-            fields[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Framing"),
-                path: c"_effect".as_ptr().cast_mut(),
-                label: wide_ptr!("Effect"),
-                type_: READ_FIELD,
-                initial: 0.0f64,
-                min: 0.0f64,
-                max: 0.0f64,
-                options: c"Joists run parallel to the line.".as_ptr().cast_mut(),
-                ..Default::default()
-            };
-        }
-    }
-    e.previous = copy(draft);
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Framing Line Specification"),
-        target: draft,
-        fields: &raw mut fields as *mut Setting,
-        count: n,
-        diagram: Some(framing_example),
-        context: &raw mut e as *mut c_void,
-        on_edit: Some(framing_line_edits),
-        ..Default::default()
+            fields,
+            state,
+            line.is(c"kind", c"reference-marker"),
+        )
     };
-    e.ui = &raw mut ui;
-    if !visiting_specs() {
-        let mut groups: [*mut i8; 21] = [
-            c"levels".as_ptr().cast_mut(),
-            c"layerSets".as_ptr().cast_mut(),
-            c"activeLayerSet".as_ptr().cast_mut(),
-            c"framingMembers".as_ptr().cast_mut(),
-            c"framingLines".as_ptr().cast_mut(),
-            c"framingRetained".as_ptr().cast_mut(),
-            c"walls".as_ptr().cast_mut(),
-            c"openings".as_ptr().cast_mut(),
-            c"wallTypes".as_ptr().cast_mut(),
-            c"beams".as_ptr().cast_mut(),
-            c"roofPlanes".as_ptr().cast_mut(),
-            c"skylights".as_ptr().cast_mut(),
-            c"dormers".as_ptr().cast_mut(),
-            c"roomTags".as_ptr().cast_mut(),
-            c"stairs".as_ptr().cast_mut(),
-            c"ceilingPlanes".as_ptr().cast_mut(),
-            c"settings".as_ptr().cast_mut(),
-            c"decks".as_ptr().cast_mut(),
-            c"roomTypes".as_ptr().cast_mut(),
-            c"roomTypeEdits".as_ptr().cast_mut(),
-            c"foundation".as_ptr().cast_mut(),
-        ];
-        e.model = node(OBJECT);
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[*mut i8; 21]>() / size_of::<*mut i8>()) as i32)) {
-                if !get(plan(), groups[i as usize]).is_null() {
-                    put(
-                        e.model,
-                        groups[i as usize],
-                        copy(get(plan(), groups[i as usize])),
-                    );
-                }
-                i += 1;
-            }
-        }
-        e.line = find_id(get(e.model, c"framingLines".as_ptr().cast_mut()), id(o));
-        setbool(
-            visibility(e.model, false),
-            c"framing".as_ptr().cast_mut(),
-            true,
-        );
-        setbool(
-            visibility(e.model, false),
-            c"framing-lines".as_ptr().cast_mut(),
-            true,
-        );
-        setbool(
-            visibility(e.model, false),
-            c"framing-labels".as_ptr().cast_mut(),
-            false,
-        );
+    let Some(context) = InspectorContext::register(state.clone()) else {
+        return true;
+    };
+    let options = Inspector {
+        diagram: Some(framing_example),
+        context: context.token(),
+        on_edit: Some(framing_line_edits),
+        ..Inspector::default()
+    };
+    if !unsafe { fields.edit_using(wide_str!("Framing Line Specification"), &mut draft, options) } {
+        return true;
     }
-    if inspect_settings(&raw mut ui) {
-        if (visiting_specs() as i32) != 0 || (marker as i32) != 0 {
-            frame_line_values(draft, e.previous);
-        }
-        if !marker && length(vec(draft)) < 1.0f64 - 1e-07f64 {
-            changed(false);
-        } else {
-            apply_frame_line(o, draft);
-            changed(true);
-        }
+    let Some(i) = row.locate(unsafe { PlanRef::from_raw(plan()) }) else {
+        return true;
+    };
+    if visiting_specs() || marker {
+        frame_line_values(draft.edit(), state.previous.borrow().view(), state.defaults)
     }
-    drop(e.previous);
-    drop(e.model);
-    drop(draft);
-    return true;
+    let ok = marker || length(draft.view().direction()) >= 1. - 1e-7;
+    if ok {
+        let item = unsafe { PlanEdit::from_raw(plan()) }
+            .into_field(c"framingLines")
+            .into_at(i);
+        apply_frame_line(item, draft);
+    }
+    unsafe { changed(ok) }
+    true
 }
 
 #[repr(C)]
@@ -4833,8 +4693,8 @@ unsafe fn top_offset(m: *mut Timber) -> f64 {
     return ((*m).depth * 0.5f64) / fmax(0.2f64, fabs((*m).axis.y));
 }
 
-unsafe fn moved_field(o: *mut Json, prev: *mut Json, key: *mut i8) -> bool {
-    return fabs(num(o, key) - num(prev, key)) > 1e-07f64;
+fn moved_field(o: PlanRef<'_>, prev: PlanRef<'_>, key: &CStr) -> bool {
+    (o.num(key) - prev.num(key)).abs() > 1e-7
 }
 
 /* Synchronize the span and its endpoints. Heights refer to the upper edge,
@@ -4862,8 +4722,17 @@ unsafe fn member_values(
                 c"roof-beam".as_ptr().cast_mut(),
             ) as i32)
         || ((beam as i32) != 0
-            && (moved_field(draft, previous, c"plies".as_ptr().cast_mut()) as i32) != 0))
-        && !moved_field(draft, previous, c"width".as_ptr().cast_mut())
+            && (moved_field(
+                PlanRef::from_raw(draft),
+                PlanRef::from_raw(previous),
+                c"plies",
+            ) as i32)
+                != 0))
+        && !moved_field(
+            PlanRef::from_raw(draft),
+            PlanRef::from_raw(previous),
+            c"width",
+        )
     {
         setnum(
             draft,
@@ -4871,7 +4740,13 @@ unsafe fn member_values(
             (*stock).width * ((if (beam as i32) != 0 { m.plies } else { 1 }) as f64),
         );
     }
-    if (stock_change as i32) != 0 && !moved_field(draft, previous, c"depth".as_ptr().cast_mut()) {
+    if (stock_change as i32) != 0
+        && !moved_field(
+            PlanRef::from_raw(draft),
+            PlanRef::from_raw(previous),
+            c"depth",
+        )
+    {
         setnum(draft, c"depth".as_ptr().cast_mut(), (*stock).depth);
     }
     m.width = num(draft, c"width".as_ptr().cast_mut());
@@ -4912,7 +4787,11 @@ unsafe fn member_values(
             z: (a.y + b.y) - (*edit).original.a.z,
         };
     } else {
-        if moved_field(draft, previous, c"_length".as_ptr().cast_mut()) {
+        if moved_field(
+            PlanRef::from_raw(draft),
+            PlanRef::from_raw(previous),
+            c"_length",
+        ) {
             let mut u: V = unit(sub(b, a));
             if length(u) < 0.5f64 {
                 u = v(1.0f64, 0.0f64);
@@ -4926,8 +4805,11 @@ unsafe fn member_values(
             return false;
         }
         setnum(draft, c"_length".as_ptr().cast_mut(), run0);
-        let height: bool = (moved_field(draft, previous, c"ay".as_ptr().cast_mut()) as i32) != 0
-            || (moved_field(draft, previous, c"by".as_ptr().cast_mut()) as i32) != 0;
+        let height: bool =
+            (moved_field(PlanRef::from_raw(draft), PlanRef::from_raw(previous), c"ay") as i32) != 0
+                || (moved_field(PlanRef::from_raw(draft), PlanRef::from_raw(previous), c"by")
+                    as i32)
+                    != 0;
         if (height as i32) != 0
             && (is(
                 previous,
@@ -5731,4 +5613,48 @@ fn once_builds_ignore_automatic_floors_and_retained_assemblies() {
     home.edit().unset(c"framingRetained");
     home.edit().field(c"settings").unset(c"framingAuto");
     assert!(!built_on_request(home.view(), once.view()));
+}
+
+#[test]
+fn framing_reference_keeps_both_endpoints_at_the_same_location() {
+    let mut home=json::Owned::from_bytes(br#"{"levels":[{"id":"L1"}],"framingLines":[{"kind":"reference-marker","a":{"x":3,"y":5},"b":{"x":3,"y":5}}]}"#).unwrap();
+    let defaults = JoistDefaults::read(home.view(), 0);
+    let line = home.view().field(c"framingLines").at(0);
+    let mut draft = line.duplicate().unwrap();
+    draft.edit().set_point(c"a", v(45., -37.));
+    frame_line_values(draft.edit(), line, defaults);
+    assert_eq!(length(draft.view().direction()), 0.);
+    assert_eq!(draft.view().point(c"b").y, -37.);
+    assert_eq!(line.point(c"a").x, 3.);
+    apply_frame_line(home.edit().into_field(c"framingLines").into_at(0), draft);
+    assert_eq!(home.view().field(c"framingLines").at(0).point(c"b").x, 45.);
+}
+
+#[test]
+fn line_edits_preserve_direction_and_inherit_the_floor_above() {
+    let mut home=json::Owned::from_bytes(br#"{"levels":[{"id":"A"},{"id":"B","framing":{"floorSpacing":20,"floorSize":"2x12"}}],"framingLines":[{"kind":"joist-direction","a":{"x":-2,"y":5},"b":{"x":1,"y":9}}]}"#).unwrap();
+    let defaults = JoistDefaults::read(home.view(), 0);
+    let line = home.view().field(c"framingLines").at(0);
+    let mut draft = line.duplicate().unwrap();
+    let _fields = line_fields(draft.edit(), defaults);
+    assert_eq!(draft.view().num(c"_length"), 5.);
+    assert_eq!(defaults.label(draft.view()).as_c_str(), c"2x12 @ 20\" O.C.");
+    let previous = draft.view().duplicate().unwrap();
+    draft.edit().set_number(c"_length", 10.);
+    draft.edit().set_number(c"spacing", 14.);
+    frame_line_values(draft.edit(), previous.view(), defaults);
+    assert!(dist(draft.view().point(c"b"), v(4., 13.)) < 1e-10);
+    assert!(draft.view().flag(c"_custom"));
+    let previous = draft.view().duplicate().unwrap();
+    draft.edit().set_flag(c"_custom", false);
+    draft.edit().set_point(c"b", v(-2., -10.));
+    frame_line_values(draft.edit(), previous.view(), defaults);
+    assert_eq!(draft.view().num(c"_length"), 15.);
+    assert!((draft.view().num(c"_angle") - std::f64::consts::FRAC_PI_2).abs() < 1e-10);
+    assert_eq!(draft.view().num(c"spacing"), 20.);
+    apply_frame_line(home.edit().into_field(c"framingLines").into_at(0), draft);
+    let saved = home.view().field(c"framingLines").at(0);
+    for key in [c"_angle", c"_length", c"_custom", c"spacing"] {
+        assert!(saved.field(key).is_null());
+    }
 }

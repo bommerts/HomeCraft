@@ -8558,6 +8558,14 @@ static int default_direction_line(HWND h) {
     inspector_choose(h, 0, L"Use defaults");
     return IDOK;
 }
+static int stale_direction_line(HWND h) {
+    inspector_page(h, L"Line");
+    setstr(app.sel, "label", "Updated while open");
+    inspector_change(h, 4, L"88 in");
+    check_dimension(h, 4, 88);
+    render_diagram(h);
+    return IDOK;
+}
 static int move_reference_line(HWND h) {
     inspector_change(h, 0, L"4 ft");
     inspector_change(h, 1, L"6 ft");
@@ -8617,6 +8625,10 @@ static void frame_line_commands(void) {
     expect_inspector(NULL, default_direction_line);
     command(SPEC);
     CHECK(!get(line, "size") && !get(line, "spacing"));
+    int step = app.doc.current;
+    expect_inspector(NULL, stale_direction_line);
+    command(SPEC);
+    CHECK(is(line, "label", "Updated while open") && length(vec(line)) == 60 && step == app.doc.current);
     const int kinds[] = {FRAME_REF, FRAME_BLOCK, FRAME_FLOOR_TRUSS, FRAME_GIRDER};
     int (*edit[])(HWND) = {move_reference_line, set_blocking_line, set_truss_line, set_girder_line};
     for (int i = 0; i < COUNT(kinds); i++) {

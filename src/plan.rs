@@ -9863,16 +9863,9 @@ unsafe fn frame_line_plan(d: *mut Draw, line: *mut Json, labels: bool) {
         c"kind".as_ptr().cast_mut(),
         c"joist-direction".as_ptr().cast_mut(),
     ) {
-        let mut label: [i8; 88] = [0; 88];
-        joist_line_label(line, &raw mut label as *mut i8);
-        framing_arrow(
-            d,
-            a,
-            b,
-            if labels { fixed_cstr(&label) } else { c"" },
-            FRAME_FLOOR,
-            ink,
-        );
+        let label = JoistDefaults::read(PlanRef::from_raw(plan()), app().level.get())
+            .label(PlanRef::from_raw(line));
+        framing_arrow(d, a, b, if labels { &label } else { c"" }, FRAME_FLOOR, ink);
         return;
     }
     let bearing: bool = is(

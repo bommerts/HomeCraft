@@ -845,6 +845,7 @@ struct InspectorState {
     dispatching: Cell<bool>,
     options: Inspector,
     validation: *const Inspector,
+    validation_text: Cell<Option<&'static [u16]>>,
     fields: RefCell<Vec<Setting>>,
     fixed_paths: Vec<CString>,
     readouts: RefCell<std::collections::HashMap<CString, CString>>,
@@ -889,6 +890,7 @@ impl InspectorState {
             ticket,
             options,
             validation,
+            validation_text: Cell::new(None),
             schema,
             host: Cell::default(),
             closed: Cell::new(false),
@@ -1020,6 +1022,32 @@ impl InspectorUpdate {
         let mut changes = self.0.changes.try_borrow_mut().ok()?;
         Some(apply(changes.edit()))
     }
+    pub(crate) fn draft(&self, initial: PlanRef<'_>) -> Option<json::Owned> {
+        self.edit(|changes| edited_draft(initial, changes.view()))
+            .flatten()
+    }
+
+    pub(crate) fn sync(&self, initial: PlanRef<'_>, next: PlanRef<'_>, key: &CStr) {
+        let updated = self.edit(|mut changes| {
+            let Some(value) = changed_value(initial, changes.view(), next, key) else {
+                return false;
+            };
+            changes.replace(key, value);
+            true
+        });
+        if updated == Some(true) {
+            self.refresh(key)
+        }
+    }
+
+    /// Keep Rust validation on the registered instance. The callback
+    /// needs no address into the caller's modal descriptor.
+    pub(crate) fn validation(&self, message: Option<&'static [u16]>) {
+        if self.active() {
+            self.0.validation_text.set(message)
+        }
+    }
+
     pub(crate) fn readout(&self, key: &CStr, text: &CStr) {
         if self.active() && self.0.fixed_paths.iter().any(|name| name.as_c_str() == key) {
             self.0
@@ -1599,22 +1627,57 @@ pub unsafe extern "C" fn refresh_inspector_field(h: *mut c_void, path: *mut i8) 
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn inspector_draft(initial: *mut Json, changes: *mut Json) -> *mut Json {
-    let draft: *mut Json = copy(initial);
-    {
-        let mut i: i32 = 0;
-        while i < count(changes) {
-            {
-                let v0: *mut Json = at(changes, i);
-                assign_property(draft, (*v0).key, copy(v0));
-            }
-            i += 1;
+/// Build an independent preview, expanding dotted field names into
+/// nested properties. No borrow of a control's input survives dispatch.
+pub(crate) fn edited_draft(initial: PlanRef<'_>, changes: PlanRef<'_>) -> Option<json::Owned> {
+    let mut draft = initial.duplicate()?;
+    for item in changes.children() {
+        if let Some(key) = item.key() {
+            draft.edit().copy_property(key, item);
         }
     }
-    return draft;
+    Some(draft)
 }
 
+fn changed_value(
+    initial: PlanRef<'_>,
+    changes: PlanRef<'_>,
+    next: PlanRef<'_>,
+    key: &CStr,
+) -> Option<json::Owned> {
+    let pending = changes.field(key);
+    let current = if pending.is_null() {
+        initial.property(key)
+    } else {
+        pending
+    };
+    let value = next.property(key);
+    if value.is_null() {
+        return None;
+    }
+    if current.is_null()
+        || value.kind() != current.kind()
+        || (value.scalar_number() - current.scalar_number()).abs() > 1e-7
+        || current.as_text() != value.as_text()
+    {
+        value.duplicate()
+    } else {
+        None
+    }
+}
+
+/// # Safety
+/// The initial values and optional field changes must be readable.
+/// The caller owns the returned detached copy.
+#[no_mangle]
+pub unsafe extern "C" fn inspector_draft(initial: *mut Json, changes: *mut Json) -> *mut Json {
+    unsafe { edited_draft(PlanRef::from_raw(initial), PlanRef::from_raw(changes)) }
+        .map_or(null_mut(), json::Owned::into_raw)
+}
+
+/// # Safety
+/// The inspector owns its live host and editable changes. All source
+/// objects and the terminated field path are readable until copied.
 #[no_mangle]
 pub unsafe extern "C" fn sync_inspector_field(
     h: *mut c_void,
@@ -1623,19 +1686,21 @@ pub unsafe extern "C" fn sync_inspector_field(
     next: *mut Json,
     key: *mut i8,
 ) {
-    let mut current: *mut Json = get(changes, key);
-    if current.is_null() {
-        current = property(initial, key);
+    if key.is_null() || changes.is_null() {
+        return;
     }
-    let value: *mut Json = property(next, key);
-    if !value.is_null()
-        && (current.is_null()
-            || (*value).kind != (*current).kind
-            || fabs((*value).number - (*current).number) > 1e-07f64
-            || !(strcmp(str(current), str(value)) == 0))
-    {
-        put(changes, key, copy(value));
-        refresh_inspector_field(h, key);
+    let key = unsafe { CStr::from_ptr(key) }.to_owned();
+    let value = unsafe {
+        changed_value(
+            PlanRef::from_raw(initial),
+            PlanRef::from_raw(changes),
+            PlanRef::from_raw(next),
+            &key,
+        )
+    };
+    if let Some(value) = value {
+        unsafe { PlanEdit::from_raw(changes) }.replace(&key, value);
+        unsafe { refresh_inspector_field(h, key.as_ptr().cast_mut()) }
     }
 }
 
@@ -2110,8 +2175,16 @@ unsafe fn collect_fields(h: *mut c_void, state: &InspectorState) -> bool {
         if state.closed.get() {
             return false;
         }
-        // The editor may set or clear this value from inside on_edit.
-        let error = (*state.validation).validation_error;
+        if let Some(message) = state.validation_text.get() {
+            let mut message = chooser_caption(message);
+            SetDlgItemTextW(h, 13, message.as_mut_ptr());
+            return false;
+        }
+        // Legacy callers can also validate through their native descriptor.
+        let error = state
+            .validation
+            .as_ref()
+            .map_or(null_mut(), |ui| ui.validation_error);
         if !error.is_null() {
             SetDlgItemTextW(h, 13, error);
             return false;
@@ -2507,12 +2580,18 @@ unsafe extern "C" fn pane_proc(
         let back = buffer.dc();
         let mut drawn: bool = false;
         if let Some(diagram) = s.options.diagram {
-            let draft: *mut Json = inspector_draft(s.options.target, s.changes());
-            let font: *mut c_void =
-                SelectObject(back, SendMessageW(h, 49u32, 0u64, 0i64) as *mut c_void);
-            diagram(back, r, draft, s.options.context);
+            // Own the snapshot across both the font query and the diagram.
+            // Either can synchronously destroy this inspector.
+            let Some(mut draft) = s.changes.try_borrow().ok().and_then(|changes| {
+                edited_draft(PlanRef::from_raw(s.options.target), changes.view())
+            }) else {
+                return 0;
+            };
+            let font = SelectObject(back, SendMessageW(h, 49, 0, 0) as *mut c_void);
+            if !s.closed.get() && s.pane.get() == h {
+                diagram(back, r, draft.as_mut_ptr(), s.options.context);
+            }
             SelectObject(back, font);
-            drop(draft);
             drawn = true;
         } else if s.options.material {
             let samples = s.samples.borrow().clone();
@@ -4271,4 +4350,22 @@ fn inspector_fields_own_copied_text_and_choices_through_growth() {
         field.choices.as_ref().unwrap().view().at(0).as_text(),
         c"first"
     );
+}
+
+#[test]
+fn inspector_updates_use_the_latest_pending_value_and_own_the_result() {
+    let initial = json::Owned::from_bytes(br#"{"a":{"x":2,"y":4},"label":"original"}"#).unwrap();
+    let changes = json::Owned::from_bytes(br#"{"a.x":7,"label":"pending"}"#).unwrap();
+    let mut draft = edited_draft(initial.view(), changes.view()).unwrap();
+    assert_eq!(draft.view().point(c"a").x, 7.);
+    assert_eq!(draft.view().point(c"a").y, 4.);
+    assert!(changed_value(initial.view(), changes.view(), draft.view(), c"a.x").is_none());
+    draft.edit().field(c"a").set_number(c"x", 7.00000001);
+    assert!(changed_value(initial.view(), changes.view(), draft.view(), c"a.x").is_none());
+    draft.edit().field(c"a").set_number(c"x", 2.);
+    let value = changed_value(initial.view(), changes.view(), draft.view(), c"a.x").unwrap();
+    draft.edit().unset(c"a");
+    assert_eq!(value.view().scalar_number(), 2.);
+    assert_eq!(initial.view().point(c"a").x, 2.);
+    assert_eq!(draft.view().text(c"label"), c"pending");
 }
