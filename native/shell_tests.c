@@ -6725,6 +6725,13 @@ static int reject_mixed_slopes(HWND h) {
     inspector_change(h, 3, L"116 in");
     return IDOK;
 }
+static int change_shared_skylight_target(HWND h) {
+    inspector_page(h, L"Skylight");
+    inspector_change(h, 3, L"10 in");
+    CHECK(selection_count() == 64);
+    select_one(selected_at(4));
+    return IDOK;
+}
 static void shared_property_commands(void) {
     command(NEW_PLAN);
     command(SELECT_TOOL);
@@ -6752,6 +6759,16 @@ static void shared_property_commands(void) {
     CHECK(app.doc.current == index);
     type_property("prop:length", L"32 in");
     CHECK(app.doc.current == index + 1 && selection_count() == 64);
+    Json *skylights = get(plan(), "skylights");
+    uint64_t original = json_stamp(0, plan());
+    expect_inspector(L"Object Specification (64 selected)", change_shared_skylight_target);
+    expect_prompt(L"Open Architect", L"selection changed", IDOK);
+    command(SPEC);
+    CHECK(app.doc.current == index + 1 && json_stamp(0, plan()) == original);
+    CHECK(selection_count() == 1 && app.sel == at(skylights, 4));
+    select_one(NULL);
+    EACH (skylights, i)
+        CHECK(toggle_selection(at(skylights, i)));
     expect_inspector(L"Object Specification (64 selected)", edit_mixed_skylights);
     command(SPEC);
     CHECK(app.doc.current == index + 2 && selection_count() == 64);
@@ -13483,6 +13500,11 @@ static void foundation_commands(void) {
     setstr(edit, "type", "slab");
     expect_prompt(L"Build Foundation", L"Switching to a slab", IDNO);
     CHECK(!apply_selection_fields(edit));
+    before_prompt_answer = leave_foundation_selection;
+    expect_prompt(L"Build Foundation", L"Switching to a slab", IDYES);
+    CHECK(!apply_selection_fields(edit));
+    CHECK(!before_prompt_answer && !app.sel && plan() == p && is(f, "type", "basement"));
+    select_one(f);
     drop(edit);
     CHECK(app.sel == f && app.doc.current == step && count(get(p, "levels")) == 2);
     expect_prompt(L"Build Foundation", L"Switching to a slab", IDYES);

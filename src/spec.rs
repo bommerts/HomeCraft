@@ -1434,196 +1434,237 @@ pub unsafe extern "C" fn spec_model(fields: *mut Json, changes: *mut Json) -> *m
     unsafe { preview.model() }.map_or(null_mut(), json::Owned::into_raw)
 }
 
-unsafe fn apply_edits(fields: *mut Json, changes: *mut Json) -> bool {
-    if changes.is_null() || (*changes).kind != OBJECT || selection_count() == 0 {
-        return false;
+/// # Safety
+/// The trial is complete, the original drawing is still current and the
+/// editor has exclusive use of both. No modal calls can span the transfer.
+unsafe fn publish_trial(trial: SelectionTrial, foundation: bool) {
+    let replacements = trial.replacements();
+    let level = foundation
+        .then(|| support_level_index(trial.model.view()))
+        .flatten();
+    let editor = app();
+    let old = editor.doc.get().plan;
+    let cache = editor.doc.get().schedule_cache;
+    // Transfer the complete tree before publishing any of its identities.
+    let root = trial.model.into_raw();
+    editor.doc.update(|mut doc| {
+        doc.plan = root;
+        doc.schedule_cache = null_mut();
+        doc
+    });
+    if let Some(index) = level {
+        editor.level.set(index);
     }
-    if count(changes) == 0 {
-        return true;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(changes) {
-            {
-                let item: *mut Json = at(changes, i);
-                if !legal(
-                    PlanRef::from_raw(get(fields, (*item).key)),
-                    PlanRef::from_raw(item),
-                ) {
-                    return false;
-                }
-            }
-            i += 1;
-        }
-    }
-    let roof_lock: bool = !get(changes, c"lock".as_ptr().cast_mut()).is_null()
-        && find_id(
-            get(plan(), c"roofPlanes".as_ptr().cast_mut()),
-            id(app().sel.get()),
-        ) == app().sel.get();
-    if (roof_lock as i32) != 0 && count(changes) == 1 {
-        snprintf(
-            &raw mut (*app().roof_preset.as_ptr()).lock as *mut i8,
-            size_of::<[i8; 16]>(),
-            c"%s".as_ptr().cast_mut(),
-            text(changes, c"lock".as_ptr().cast_mut()),
-        );
-        browser_refresh(P_PROPERTIES, true);
-        update_ui();
-        return true;
-    }
-    let foundation: bool =
-        selection_count() == 1 && app().sel.get() == get(plan(), c"foundation".as_ptr().cast_mut());
-    if (foundation as i32) != 0 && !foundation_switch_allowed(plan(), changes) {
-        return false;
-    }
-    let Some(edits) = property_changes(PlanRef::from_raw(fields), PlanRef::from_raw(changes))
-    else {
-        return false;
-    };
-    let Some(result) = visit_selection(VisitMode::Apply(edits)) else {
-        return false;
-    };
-    if roof_lock {
-        snprintf(
-            &raw mut (*app().roof_preset.as_ptr()).lock as *mut i8,
-            size_of::<[i8; 16]>(),
-            c"%s".as_ptr().cast_mut(),
-            text(changes, c"lock".as_ptr().cast_mut()),
-        );
-    }
-    let old: *mut Json = plan();
-    // Selecting the first replacement clears the rest of the old selection.
-    // Resolve every item against the trial plan before changing any selection.
-    let replacements = result.replacements();
-    let trial = result.model.into_raw();
-    if let Some((&first, others)) = replacements.split_first() {
-        select_one(first);
-        for &item in others {
-            if !item.is_null() {
-                toggle_selection(item);
-            }
-        }
-    }
-    {
-        let value = trial;
-        app().doc.update(|mut state| {
-            state.plan = value;
-            state
-        });
-    };
-    if foundation {
-        let levels: *mut Json = get(trial, c"levels".as_ptr().cast_mut());
-        let l: *mut Json = foundation_level(trial);
-        {
-            let mut i: i32 = 0;
-            while i < count(levels) {
-                if at(levels, i) == l {
-                    app().level.set(i);
-                }
-                i += 1;
-            }
-        }
-    }
+    editor.picked_owner.set(null_mut());
     reset_wiring();
-    free_faces(app().faces.as_ptr());
-    drop(old);
-    changed(true);
-    return true;
+    // SAFETY: all identities were re-resolved against the finished trial.
+    // Original rows, the old room graph and any schedule cache remain
+    // alive until nothing in the selection refers to them.
+    unsafe {
+        select_one(replacements.first().copied().unwrap_or_default());
+        for &row in replacements.iter().skip(1).filter(|row| !row.is_null()) {
+            toggle_selection(row);
+        }
+        free_faces(editor.faces.as_ptr());
+        drop(cache);
+        drop(old);
+        changed(true);
+    }
 }
 
+/// # Safety
+/// The editor must own a live drawing. The fields and changes must be
+/// independent, private snapshots through any confirmation dialog.
+unsafe fn apply_edits(fields: PlanRef<'_>, changes: PlanRef<'_>) -> bool {
+    if !on_editor_thread() || visiting_specs() || selection_count() == 0 {
+        return false;
+    }
+    let Some(edits) = property_changes(fields, changes) else {
+        return false;
+    };
+    if edits.is_empty() {
+        return true;
+    }
+    let editor = app();
+    let (lock, foundation, switch) = {
+        // SAFETY: compare selection identity against current drawing rows.
+        // Release all views before invoking the foundation prompt.
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        let primary = editor.sel.get();
+        let roof = drawing.field(c"roofPlanes").resolve_child(primary);
+        let lock = (changes.has(c"lock")
+            && !roof.is_null()
+            && drawing
+                .field(c"roofPlanes")
+                .find_id(roof.id())
+                .same_node(roof))
+        .then(|| fixed_text::<16>(changes.text(c"lock")));
+        let foundation = selection_count() == 1 && drawing.field(c"foundation").as_ptr() == primary;
+        let switch = if foundation {
+            FoundationSwitch::check(drawing, changes)
+        } else {
+            FoundationSwitch::Direct
+        };
+        (lock, foundation, switch)
+    };
+    let store_lock = |lock| {
+        editor.roof_preset.update(|mut preset| {
+            preset.lock = lock;
+            preset
+        })
+    };
+    if let Some(lock) = lock.filter(|_| edits.len() == 1) {
+        store_lock(lock);
+        // SAFETY: the new setting is installed before notifying windows.
+        unsafe {
+            browser_refresh(P_PROPERTIES, true);
+            update_ui();
+        }
+        return true;
+    }
+    if switch != FoundationSwitch::Direct {
+        // SAFETY: a nested edit can invalidate the user's original choice.
+        // Never apply an answer to a different drawing, selection or floor.
+        let Some(mark) = (unsafe { PropertyMark::capture() }) else {
+            return false;
+        };
+        if !unsafe { switch.confirm() } || !unsafe { mark.current() } {
+            return false;
+        }
+    }
+    // SAFETY: the visit owns all edits until the editor has been restored.
+    let Some(trial) = (unsafe { visit_selection(VisitMode::Apply(edits)) }) else {
+        return false;
+    };
+    if let Some(lock) = lock {
+        store_lock(lock);
+    }
+    unsafe { publish_trial(trial, foundation) };
+    true
+}
+
+/// # Safety
+/// The editor owns its active selection. The caller transfers a private
+/// tree of requested changes, independent of any inspector callbacks.
+pub(crate) unsafe fn apply_selected_changes(changes: json::Owned) -> bool {
+    if !on_editor_thread() || visiting_specs() || changes.view().kind() != OBJECT {
+        return false;
+    }
+    let fields = unsafe { selected_fields() };
+    unsafe { apply_edits(fields.view(), changes.view()) }
+}
+
+/// # Safety
+/// The editor owns its current drawing. Changes must be a readable JSON
+/// object for the initial snapshot. A successful edit can release the
+/// previous drawing and all its children.
 #[no_mangle]
 pub unsafe extern "C" fn apply_selection_fields(changes: *mut Json) -> bool {
-    let fields: *mut Json = selection_fields();
-    let ok: bool = apply_edits(fields, changes);
-    drop(fields);
-    return ok;
+    if !on_editor_thread() {
+        return false;
+    }
+    // SAFETY: the native caller may have supplied an object in the plan.
+    let Some(edits) = (unsafe { PlanRef::from_raw(changes) }).duplicate() else {
+        return false;
+    };
+    unsafe { apply_selected_changes(edits) }
 }
 
+/// Copy a dynamic field into a modal form. Both static and generated
+/// pages use the original 256-unit display limit, including the terminator.
+pub(crate) fn add_property(
+    fields: &mut InspectorFields,
+    row: PlanRef<'_>,
+    page: &CStr,
+    key: &CStr,
+) {
+    let mut section = [0; 256];
+    let mut label = [0; 256];
+    write_wide(&mut section, page);
+    write_wide(&mut label, row.text(c"label"));
+    let field = fields
+        .add(&section, key, &label, row.num(c"type") as i32)
+        .range(0., row.num(c"min"), row.num(c"max"));
+    if let Some(items) = row.field(c"items").duplicate() {
+        field.items(items);
+    }
+}
+
+struct CommonProperties {
+    form: InspectorFields,
+    defaults: json::Owned,
+    mixed: json::Owned,
+}
+
+impl CommonProperties {
+    fn read(fields: PlanRef<'_>) -> Option<Self> {
+        let mut form = InspectorFields::default();
+        let mut defaults = json::Owned::empty_object();
+        let mut mixed = json::Owned::empty_object();
+        for row in fields.children() {
+            let key = row.key()?;
+            add_property(&mut form, row, row.text(c"page"), key);
+            defaults.edit().copy_property(key, row.field(c"value"));
+            if row.flag(c"mixed") {
+                mixed.edit().set_flag(key, true);
+            }
+        }
+        Some(Self {
+            form,
+            defaults,
+            mixed,
+        })
+    }
+}
+
+/// # Safety
+/// Call from the editor thread with the current document initialized.
+/// Inspector inputs are kept independent of the live selection.
 #[no_mangle]
 pub unsafe extern "C" fn inspect_selection() {
-    let fields: *mut Json = selection_fields();
-    if count(fields) == 0 {
-        notice(wide_ptr!("This selection has no common settings."));
-        drop(fields);
+    if !on_editor_thread() || visiting_specs() {
         return;
     }
-    let n: i32 = count(fields);
-    let f: *mut Setting =
-        (resize(null_mut::<c_void>(), (size_of::<Setting>() * (n as usize))) as *mut Setting);
-    let names: *mut [[u16; 256]; 2] = (resize(
-        null_mut::<c_void>(),
-        (size_of::<[[u16; 256]; 2]>() * (n as usize)),
-    ) as *mut [[u16; 256]; 2]);
-    let changes: *mut Json = node(OBJECT);
-    let defaults: *mut Json = node(OBJECT);
-    let mixed: *mut Json = node(OBJECT);
-    {
-        let mut i: i32 = 0;
-        while i < count(fields) {
-            {
-                let m: *mut Json = at(fields, i);
-                wide(
-                    (names.offset(i as isize) as *mut [u16; 256]).offset(0isize) as *mut u16,
-                    256,
-                    text(m, c"page".as_ptr().cast_mut()),
-                );
-                wide(
-                    (names.offset(i as isize) as *mut [u16; 256]).offset(1isize) as *mut u16,
-                    256,
-                    text(m, c"label".as_ptr().cast_mut()),
-                );
-                (*f.offset(i as isize)) = Setting {
-                    page: (names.offset(i as isize) as *mut [u16; 256]).offset(0isize) as *mut u16,
-                    path: (*m).key,
-                    label: (names.offset(i as isize) as *mut [u16; 256]).offset(1isize) as *mut u16,
-                    type_: num(m, c"type".as_ptr().cast_mut()) as i32,
-                    initial: 0.0f64,
-                    min: num(m, c"min".as_ptr().cast_mut()),
-                    max: num(m, c"max".as_ptr().cast_mut()),
-                    options: null_mut::<i8>(),
-                    items: get(m, c"items".as_ptr().cast_mut()),
-                };
-                assign_property(
-                    defaults,
-                    (*m).key,
-                    copy(get(m, c"value".as_ptr().cast_mut())),
-                );
-                if flag(m, c"mixed".as_ptr().cast_mut()) {
-                    setbool(mixed, (*m).key, true);
-                }
-            }
-            i += 1;
-        }
+    // SAFETY: resolve the initial selection before opening a modal dialog.
+    let Some(mark) = (unsafe { PropertyMark::capture() }) else {
+        return;
+    };
+    let mut fields = unsafe { selected_fields() };
+    if fields.view().count() == 0 {
+        unsafe { notice(wide_ptr!("This selection has no common settings.")) };
+        return;
     }
-    let mut title: [u16; 100] = [0; 100];
-    swprintf(
-        &raw mut title as *mut u16,
-        (((size_of::<[u16; 100]>() / size_of::<u16>()) as i32) as usize),
-        wide_ptr!("Object Specification (%d selected)"),
-        selection_count(),
-    );
-    let mut ui: Inspector = Inspector {
-        title: &raw mut title as *mut u16,
-        target: changes,
-        fields: f,
-        count: n,
-        defaults: defaults,
-        mixed: mixed,
-        preview_fields: fields,
+    let Some(mut common) = CommonProperties::read(fields.view()) else {
+        return;
+    };
+    let mut changes = json::Owned::empty_object();
+    let title: Vec<_> = format!("Object Specification ({} selected)", selection_count())
+        .encode_utf16()
+        .collect();
+    let options = Inspector {
+        defaults: common.defaults.as_mut_ptr(),
+        mixed: common.mixed.as_mut_ptr(),
+        preview_fields: fields.as_mut_ptr(),
         ..Default::default()
     };
-    if (inspect_settings(&raw mut ui) as i32) != 0 && !apply_edits(fields, changes) {
-        notice(wide_ptr!(
-            "One or more objects cannot accept these settings. The selection is unchanged."
-        ));
+    // SAFETY: the modal call borrows only local, owned data. The original
+    // drawing may have been replaced by the time the dialog returns.
+    if !unsafe { common.form.edit_using(&title, &mut changes, options) } {
+        return;
     }
-    drop(defaults);
-    drop(changes);
-    drop(mixed);
-    drop(fields);
-    free(f as *mut c_void);
-    free(names as *mut c_void);
+    if !unsafe { mark.current() } {
+        unsafe {
+            notice(wide_ptr!(
+                "The drawing or selection changed. The earlier edits were not applied."
+            ))
+        };
+    } else if !unsafe { apply_edits(fields.view(), changes.view()) } {
+        unsafe {
+            notice(wide_ptr!(
+                "One or more objects cannot accept these settings. The selection is unchanged."
+            ))
+        };
+    }
 }
 
 #[test]
