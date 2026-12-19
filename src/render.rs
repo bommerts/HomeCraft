@@ -3146,7 +3146,7 @@ unsafe fn finish_walk(drafted: bool) {
                 "The path is too short or too long. Choose another route."
             ));
         }
-    } else if drafted || unsafe { path_spec(editor.main.get(), walk.as_mut_ptr()) } {
+    } else if drafted || unsafe { edit_walk_path(editor.main.get(), &mut walk, None) } {
         if !mark.current() || !view.current() {
             return;
         }

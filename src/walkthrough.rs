@@ -1,5 +1,5 @@
 use crate::*;
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 
 /// Fields of a key frame, in the order of EYE, PITCH and HEADING.
 const TRACKS: [&CStr; 3] = [c"eyeHeight", c"pitch", c"angle"];
@@ -1043,8 +1043,16 @@ impl Playback {
     }
 }
 
+struct RunningWalk {
+    play: Playback,
+    _timer: Option<NavigationTimer>,
+    lens: *mut Json,
+    document: DrawingMark,
+    view: ViewMark,
+}
+
 thread_local! {
-    static PLAYBACK:std::cell::RefCell<Option<Playback>>=const { std::cell::RefCell::new(None) };
+    static PLAYBACK:std::cell::RefCell<Option<RunningWalk>>=const { std::cell::RefCell::new(None) };
     static STARTING:std::cell::Cell<bool>=const { std::cell::Cell::new(false) };
 }
 
@@ -1053,32 +1061,41 @@ pub extern "C" fn walk_playing() -> bool {
     PLAYBACK.with_borrow(Option::is_some)
 }
 
+/// # Safety
+/// The editor owns the current camera and may dispatch UI updates.
 #[no_mangle]
 pub unsafe extern "C" fn walk_stop() {
-    if PLAYBACK.take().is_none() {
+    let Some(running) = PLAYBACK.take() else {
         return;
+    };
+    let lens = running.lens;
+    std::mem::drop(running);
+    if !app().printing.get() && lens == app().lens.get() && !lens.is_null() {
+        unsafe { PlanEdit::from_raw(lens) }.unset(c"playback");
     }
-    if !app().main.get().is_null() {
-        KillTimer(app().main.get(), 3);
+    unsafe {
+        update_ui();
     }
-    if !app().printing.get() && !app().lens.get().is_null() {
-        unset(app().lens.get(), c"playback".as_ptr().cast_mut());
-    }
-    update_ui();
 }
 
+/// # Safety
+/// Called by the editor's timer, with the desktop ready to redraw.
 #[no_mangle]
 pub unsafe extern "C" fn walk_tick(now: u64) {
-    if !walk_playing() {
-        return;
-    }
-    if app().view.get() != WALK_VIEW {
-        walk_stop();
-        return;
-    }
-    let Some((eye, target, end)) =
-        PLAYBACK.with_borrow_mut(|slot| slot.as_mut().map(|play| play.advance(now)))
-    else {
+    let next = PLAYBACK.with_borrow_mut(|slot| {
+        let current = slot.as_mut()?;
+        Some(
+            (current.document.same_drawing()
+                && current.view.current()
+                && current.lens == app().lens.get())
+            .then(|| current.play.advance(now)),
+        )
+    });
+    let Some(frame) = next else { return };
+    let Some((eye, target, end)) = frame else {
+        unsafe {
+            walk_stop();
+        }
         return;
     };
     let delta = v(eye.x - target.x, eye.z - target.z);
@@ -1092,203 +1109,284 @@ pub unsafe extern "C" fn walk_tick(now: u64) {
         .focus_length
         .set(fmax(1., hypot(length(delta), eye.y - target.y)));
     if end {
-        walk_stop();
+        unsafe {
+            walk_stop();
+        }
     }
-    redraw();
+    unsafe {
+        redraw();
+    }
 }
 
 /// # Safety
 /// Supply a live walkthrough on the editor thread. All data used by the timer
 /// is copied before any editor command or window callback is dispatched.
 #[no_mangle]
-pub unsafe extern "C" fn walk_play(walk: *mut Json, loop_: bool, speed: f64) -> bool {
+pub unsafe extern "C" fn walk_play(walk: *mut Json, repeating: bool, speed: f64) -> bool {
+    let Some(mut document) = DrawingMark::capture() else {
+        return false;
+    };
     if STARTING.get() {
         return false;
     }
-    let Some(mut play) = Playback::prepare(
-        PlanRef::from_raw(plan()),
-        PlanRef::from_raw(walk),
-        speed,
-        loop_,
-    ) else {
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let path = unsafe { PlanRef::from_raw(walk) };
+    let Some(mut play) = (unsafe { Playback::prepare(drawing, path, speed, repeating) }) else {
         return false;
     };
-    let path = PlanRef::from_raw(walk);
     let name = path.text(c"name").to_owned();
-    let level = path.text(c"levelId").to_owned();
+    let level = drawing.field(c"levels").id_index(path.text(c"levelId"));
     let fov = clamp(
         path.number(
             c"fov",
-            PlanRef::from_raw(camera_defaults(plan())).number(c"fov", 55.),
+            drawing
+                .settings()
+                .field(c"cameraDefaults")
+                .number(c"fov", 55.),
         ),
         10.,
         120.,
     );
     scoped_value(&STARTING, true, || {
-        walk_stop();
-        set_tool(SELECT_TOOL);
-        let levels = PlanRef::from_raw(plan()).field(c"levels");
-        let index = levels.children().position(|v| v.id() == level.as_c_str());
-        if let Some(index) = index {
-            if index as i32 != app().level.get() {
-                change_floor(index as i32);
+        unsafe {
+            walk_stop();
+        }
+        if !document.current() {
+            return false;
+        }
+        unsafe {
+            set_tool(SELECT_TOOL);
+        }
+        if !document.current() {
+            return false;
+        }
+        if let Some(index) = level.filter(|&i| i != app().level.get()) {
+            document = document.on_floor(index);
+            unsafe {
+                change_floor(index);
+            }
+            if !document.current() {
+                return false;
             }
         }
-        show_view(WALK_VIEW);
-        frame_view();
+        unsafe {
+            show_view(WALK_VIEW);
+        }
+        if !document.current() || app().view.get() != WALK_VIEW {
+            return false;
+        }
+        let view = ViewMark::capture();
+        unsafe {
+            frame_view();
+        }
+        if !document.current() || !view.current() {
+            return false;
+        }
         app().fov.set(fov);
-        setstr(
-            app().lens.get(),
-            c"name".as_ptr().cast_mut(),
-            name.as_ptr().cast_mut(),
-        );
-        setbool(app().lens.get(), c"playback".as_ptr().cast_mut(), true);
-        let now = GetTickCount64();
+        let lens = app().lens.get();
+        {
+            let mut camera = unsafe { PlanEdit::from_raw(lens) };
+            camera.set_text(c"name", &name);
+            camera.set_flag(c"playback", true);
+        }
+        let now = unsafe { GetTickCount64() };
         play.now = now;
-        PLAYBACK.set(Some(play));
-        walk_tick(now);
+        let timer = if app().main.get().is_null() {
+            None
+        } else {
+            let Some(timer) = NavigationTimer::start(3) else {
+                unsafe { PlanEdit::from_raw(lens) }.unset(c"playback");
+                unsafe {
+                    update_ui();
+                }
+                return false;
+            };
+            Some(timer)
+        };
+        PLAYBACK.set(Some(RunningWalk {
+            play,
+            _timer: timer,
+            lens,
+            document,
+            view,
+        }));
+        unsafe {
+            walk_tick(now);
+        }
         if !walk_playing() {
             return false;
         }
-        if !app().main.get().is_null() && SetTimer(app().main.get(), 3, 16, None) == 0 {
-            walk_stop();
-            return false;
+        unsafe {
+            update_ui();
         }
-        update_ui();
-        true
+        walk_playing()
     })
 }
 
-unsafe fn edit_key_values(
-    owner: *mut c_void,
-    point0: *mut Json,
+/// A frame can be changed without keeping the point or the route alive
+/// while Windows runs a nested dialog.
+struct FrameEdit {
+    point: i32,
+    key: json::Owned,
     fixed: bool,
     last: bool,
-    mut k: Key,
-    title: *mut u16,
-    can_clear: bool,
-) -> bool {
-    let old: *mut Json = get(point0, c"key".as_ptr().cast_mut());
-    let mut key: *mut Json = if !old.is_null() && (*old).kind == OBJECT {
-        copy(old)
-    } else {
-        node(OBJECT)
-    };
-    let mut fields: [Setting; 7] = [Setting::default(); 7];
-    let mut n: i32 = 0;
-    fields[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Frame"),
-        path: c"eyeHeight".as_ptr().cast_mut(),
-        label: wide_ptr!("Eye height"),
-        type_: DISTANCE,
-        initial: k.value[EYE as usize],
-        min: -12000i32 as f64,
-        max: 12000.0f64,
-        ..Default::default()
-    };
-    if !fixed {
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Frame"),
-            path: c"angle".as_ptr().cast_mut(),
-            label: wide_ptr!("Turn (degrees)"),
-            type_: ANGLE_VALUE,
-            initial: remainder(k.value[HEADING as usize], 360.0f64),
-            min: -3600i32 as f64,
-            max: 3600.0f64,
-            ..Default::default()
-        };
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Frame"),
-            path: c"pitch".as_ptr().cast_mut(),
-            label: wide_ptr!("Tilt (degrees)"),
-            type_: ANGLE_VALUE,
-            initial: k.value[PITCH as usize],
-            min: -80i32 as f64,
-            max: 80.0f64,
-            ..Default::default()
-        };
+    sample: Key,
+    title: Vec<u16>,
+}
+
+impl FrameEdit {
+    fn from_track(walk: PlanRef<'_>, track: &WalkTrack, index: i32) -> Option<Self> {
+        Self::new(
+            walk,
+            track.control(index)?,
+            index,
+            track.key(index)?,
+            track.keys.len(),
+        )
     }
-    if !last {
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Frame"),
-            path: c"speed".as_ptr().cast_mut(),
-            label: wide_ptr!("Speed after (in/s, 0 to inherit)"),
-            type_: REAL_VALUE,
-            initial: k.speed,
-            min: 0.0f64,
-            max: 100000.0f64,
-            ..Default::default()
-        };
-    }
-    fields[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Frame"),
-        path: c"pause".as_ptr().cast_mut(),
-        label: wide_ptr!("Pause (seconds)"),
-        type_: REAL_VALUE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 600.0f64,
-        ..Default::default()
-    };
-    if (can_clear as i32) != 0 && count(key) != 0 {
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Frame"),
-            path: c"_clear".as_ptr().cast_mut(),
-            label: wide_ptr!("Clear key frame"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-    }
-    let mut ui: Inspector = Inspector {
-        title: title,
-        target: key,
-        fields: &raw mut fields as *mut Setting,
-        count: n,
-        owner: owner,
-        ..Default::default()
-    };
-    let ok: bool = inspect_settings(&raw mut ui);
-    if ok {
-        if num(key, c"pause".as_ptr().cast_mut()) <= 0.0f64 {
-            unset(key, c"pause".as_ptr().cast_mut());
+    fn new(
+        walk: PlanRef<'_>,
+        point: i32,
+        index: i32,
+        mut sample: Key,
+        count: usize,
+    ) -> Option<Self> {
+        let target = walk.field(c"points").at(point);
+        if target.is_null() {
+            return None;
         }
-        if num(key, c"speed".as_ptr().cast_mut()) <= 0.0f64 {
-            unset(key, c"speed".as_ptr().cast_mut());
+        // The closing sample has no editable point and does count for
+        // the speed field on the preceding leg.
+        let slot = usize::try_from(index).ok()?;
+        if slot >= count {
+            return None;
         }
-        if (flag(key, c"_clear".as_ptr().cast_mut()) as i32) != 0 || count(key) == 0 {
-            unset(point0, c"key".as_ptr().cast_mut());
+        let old = target.field(c"key");
+        let key = if old.kind() == OBJECT {
+            old.duplicate()?
         } else {
-            unset(key, c"_clear".as_ptr().cast_mut());
-            put(point0, c"key".as_ptr().cast_mut(), key);
-            key = null_mut::<Json>();
+            json::Owned::empty_object()
+        };
+        sample.point = null_mut();
+        let title = format!(
+            "Key Frame at Point {} ({:.1} seconds)\0",
+            slot + 1,
+            sample.arrival
+        )
+        .encode_utf16()
+        .collect();
+        Some(Self {
+            point,
+            key,
+            fixed: walk.has(c"focus"),
+            last: slot + 1 == count,
+            sample,
+            title,
+        })
+    }
+    fn fields(&self) -> InspectorFields {
+        let k = self.sample;
+        let mut fields = InspectorFields::default();
+        fields
+            .add(
+                wide_str!("Frame"),
+                c"eyeHeight",
+                wide_str!("Eye height"),
+                DISTANCE,
+            )
+            .range(k.value[EYE as usize], -12000., 12000.);
+        if !self.fixed {
+            fields
+                .add(
+                    wide_str!("Frame"),
+                    c"angle",
+                    wide_str!("Turn (degrees)"),
+                    ANGLE_VALUE,
+                )
+                .range(remainder(k.value[HEADING as usize], 360.), -3600., 3600.);
+            fields
+                .add(
+                    wide_str!("Frame"),
+                    c"pitch",
+                    wide_str!("Tilt (degrees)"),
+                    ANGLE_VALUE,
+                )
+                .range(k.value[PITCH as usize], -80., 80.);
+        }
+        if !self.last {
+            fields
+                .add(
+                    wide_str!("Frame"),
+                    c"speed",
+                    wide_str!("Speed after (in/s, 0 to inherit)"),
+                    REAL_VALUE,
+                )
+                .range(k.speed, 0., 100000.);
+        }
+        fields
+            .add(
+                wide_str!("Frame"),
+                c"pause",
+                wide_str!("Pause (seconds)"),
+                REAL_VALUE,
+            )
+            .range(0., 0., 600.);
+        if self.key.view().count() != 0 {
+            fields.add(
+                wide_str!("Frame"),
+                c"_clear",
+                wide_str!("Clear key frame"),
+                CHECK_BOX,
+            );
+        }
+        fields
+    }
+    /// The owner is null or the live parent of this synchronous form.
+    unsafe fn show(&mut self, owner: *mut c_void) -> bool {
+        unsafe {
+            self.fields().edit_using(
+                &self.title,
+                &mut self.key,
+                Inspector {
+                    owner,
+                    ..Default::default()
+                },
+            )
         }
     }
-    drop(key);
-    return ok;
+    fn apply(mut self, mut walk: PlanEdit<'_>) -> bool {
+        let mut target = walk.reborrow().into_field(c"points").into_at(self.point);
+        if target.view().is_null() {
+            return false;
+        }
+        for name in [c"pause", c"speed"] {
+            if self.key.view().num(name) <= 0. {
+                self.key.edit().unset(name);
+            }
+        }
+        if self.key.view().flag(c"_clear") || self.key.view().count() == 0 {
+            target.unset(c"key");
+        } else {
+            self.key.edit().unset(c"_clear");
+            target.replace(c"key", self.key);
+        }
+        true
+    }
+}
+
+/// # Safety
+/// Use on the editor thread with a live owner or null. The walk must
+/// be private to the caller for the duration of the modal edit.
+pub(crate) unsafe fn edit_walk_frame(
+    owner: *mut c_void,
+    walk: &mut json::Owned,
+    track: &WalkTrack,
+    index: i32,
+) -> bool {
+    let Some(mut edit) = FrameEdit::from_track(walk.view(), track, index) else {
+        return false;
+    };
+    (unsafe { edit.show(owner) }) && edit.apply(walk.edit())
 }
 
 #[no_mangle]
@@ -1313,6 +1411,53 @@ pub unsafe extern "C" fn adjacent_walk_key(r: *mut Route, time: f64, previous: b
     })
 }
 
+/// Capture identity before dispatch. Never use a saved point address to
+/// write a result after a dialog has pumped messages.
+struct WalkTarget {
+    document: Option<DrawingMark>,
+    view: ViewMark,
+    row: Option<DrawingRow>,
+    identity: *mut Json,
+    stamp: u64,
+}
+impl WalkTarget {
+    fn capture(drawing: PlanRef<'_>, walk: PlanRef<'_>) -> Self {
+        let identity = walk.as_ptr().cast_mut();
+        Self {
+            document: DrawingMark::capture(),
+            view: ViewMark::capture(),
+            row: DrawingRow::capture(drawing, c"walkPaths", identity),
+            identity,
+            stamp: walk.stamp(0),
+        }
+    }
+    /// # Safety
+    /// For detached inputs the ABI caller keeps the tree live and writable
+    /// across callbacks. Drawing rows are reacquired from the active plan.
+    unsafe fn commit(self, apply: impl FnOnce(PlanEdit<'_>) -> bool) -> bool {
+        if !self.view.current() || self.document != DrawingMark::capture() {
+            return false;
+        }
+        if let Some(row) = self.row {
+            let Some(index) = row.locate(unsafe { PlanRef::from_raw(plan()) }) else {
+                return false;
+            };
+            apply(
+                unsafe { PlanEdit::from_raw(plan()) }
+                    .into_field(c"walkPaths")
+                    .into_at(index),
+            )
+        } else {
+            let target = unsafe { PlanEdit::from_raw(self.identity) };
+            target.view().stamp(0) == self.stamp && apply(target)
+        }
+    }
+}
+
+/// # Safety
+/// The editor lends a path and the route arrays for the initial read.
+/// Detached paths must stay live and writable until return. The optional
+/// owner is the parent of the modal editor.
 #[no_mangle]
 pub unsafe extern "C" fn walk_frame_editor(
     owner: *mut c_void,
@@ -1320,310 +1465,284 @@ pub unsafe extern "C" fn walk_frame_editor(
     route: *mut Route,
     index: i32,
 ) -> bool {
-    if (walk.is_null()
-        || route.is_null()
-        || index < 0
-        || index >= (*route).controls
-        || (*(*route).keys.offset(index as isize)).point.is_null())
-    {
+    if !editor_available() || walk.is_null() {
         return false;
     }
-    let k: Key = *(*route).keys.offset(index as isize);
-    let mut title: [u16; 128] = [0; 128];
-    swprintf(
-        &raw mut title as *mut u16,
-        (((size_of::<[u16; 128]>() / size_of::<u16>()) as i32) as usize),
-        wide_ptr!("Key Frame at Point %d (%.1f seconds)"),
-        index + 1,
-        k.arrival,
-    );
-    return edit_key_values(
-        owner,
-        k.point,
-        (get(walk, c"focus".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json)),
-        index == (*route).controls - 1,
-        k,
-        &raw mut title as *mut u16,
-        true,
-    );
+    let walk = unsafe { PlanRef::from_raw(walk) };
+    let course = unsafe { Course::from_raw(route) };
+    let Some(&sample) = course.keys.get(index as usize) else {
+        return false;
+    };
+    let Some(point) = walk.field(c"points").child_index(sample.point) else {
+        return false;
+    };
+    let Some(mut edit) = FrameEdit::new(walk, point, index, sample, course.keys.len()) else {
+        return false;
+    };
+    let target = WalkTarget::capture(unsafe { PlanRef::from_raw(plan()) }, walk);
+    unsafe { edit.show(owner) && target.commit(|walk| edit.apply(walk)) }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn path_spec(owner: *mut c_void, o: *mut Json) -> bool {
-    let draft: *mut Json = copy(o);
-    let list: *mut Json = node(ARRAY);
-    let mut r: Route = Route::default();
-    let frames: bool = !visiting_specs() && (path_curve(draft, &raw mut r) as i32) != 0;
-    let mut info: [i8; 128] = [
-        0i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    let mut selected: i32 = 0;
-    if frames {
-        let mut best: f64 = f64::INFINITY;
-        {
-            let mut i: i32 = 0;
-            while (i < r.controls && !(*r.keys.offset(i as isize)).point.is_null()) {
-                {
-                    let k: Key = *r.keys.offset(i as isize);
-                    let mut key: [i8; 32] = [0; 32];
-                    let mut label: [i8; 100] = [0; 100];
-                    snprintf(
-                        &raw mut key as *mut i8,
-                        size_of::<[i8; 32]>(),
-                        c"%d".as_ptr().cast_mut(),
-                        i,
-                    );
-                    snprintf(
-                        &raw mut label as *mut i8,
-                        size_of::<[i8; 100]>(),
-                        c"%d    %.2f s%s".as_ptr().cast_mut(),
-                        i + 1,
-                        k.arrival,
-                        if count(get(k.point, c"key".as_ptr().cast_mut())) != 0 {
-                            c"    Key frame".as_ptr().cast_mut()
-                        } else {
-                            c"".as_ptr().cast_mut()
-                        },
-                    );
-                    setstr(
-                        list_row(list, &raw mut label as *mut i8, null_mut::<i8>()),
-                        c"id".as_ptr().cast_mut(),
-                        &raw mut key as *mut i8,
-                    );
-                    let mut d: f64 = dist(xy(k.point), app().mouse.get());
-                    if app().sel.get() == o
-                        && !at(
-                            get(o, c"points".as_ptr().cast_mut()),
-                            app().picked_frame.get(),
-                        )
-                        .is_null()
-                    {
-                        d = dist(
-                            xy(k.point),
-                            xy(at(
-                                get(o, c"points".as_ptr().cast_mut()),
-                                app().picked_frame.get(),
-                            )),
-                        );
-                    }
-                    if d < best {
-                        best = d;
-                        selected = i;
-                    }
-                }
-                i += 1;
-            }
+fn frame_choices(track: &WalkTrack, walk: PlanRef<'_>, near: V) -> (json::Owned, i32) {
+    let mut list = json::Owned::empty_array();
+    let mut best = f64::INFINITY;
+    let mut selected = 0;
+    let points = walk.field(c"points");
+    for (index, (&point, k)) in track.controls.iter().zip(&track.keys).enumerate() {
+        let target = points.at(point);
+        let marker = if target.field(c"key").count() != 0 {
+            "    Key frame"
+        } else {
+            ""
+        };
+        let label = CString::new(format!("{}    {:.2} s{}", index + 1, k.arrival, marker)).unwrap();
+        let id = CString::new(index.to_string()).unwrap();
+        let mut list = list.edit();
+        let mut row = list.append_object();
+        row.set_text(c"label", &label);
+        row.set_text(c"id", &id);
+        let d = dist(target.xy(), near);
+        if d < best {
+            best = d;
+            selected = index as i32;
         }
-        let mut len: [i8; 64] = [0; 64];
-        plan_length(&raw mut len as *mut i8, r.length, plan());
-        snprintf(
-            &raw mut info as *mut i8,
-            size_of::<[i8; 128]>(),
-            c"%s    %.1f s".as_ptr().cast_mut(),
-            &raw mut len as *mut i8,
-            r.duration,
-        );
     }
-    release_route(&raw mut r);
-    let mut f: [Setting; 13] = [
-        Setting {
-            page: wide_ptr!("Path"),
-            path: c"name".as_ptr().cast_mut(),
-            label: wide_ptr!("Name"),
-            type_: LABEL,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Path"),
-            path: c"eyeHeight".as_ptr().cast_mut(),
-            label: wide_ptr!("Eye height"),
-            type_: DISTANCE,
-            initial: 60.0f64,
-            min: -12000i32 as f64,
-            max: 12000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Path"),
-            path: c"speed".as_ptr().cast_mut(),
-            label: wide_ptr!("Inches per second"),
-            type_: REAL_VALUE,
-            initial: 36.0f64,
-            min: 1.0f64,
-            max: 100000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Path"),
-            path: c"fov".as_ptr().cast_mut(),
-            label: wide_ptr!("Field of view (degrees)"),
-            type_: REAL_VALUE,
-            initial: number(camera_defaults(plan()), c"fov".as_ptr().cast_mut(), 55.0f64),
-            min: 10.0f64,
-            max: 120.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Path"),
-            path: c"pitch".as_ptr().cast_mut(),
-            label: wide_ptr!("Tilt (degrees)"),
-            type_: ANGLE_VALUE,
-            initial: 0.0f64,
-            min: -80i32 as f64,
-            max: 80.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Path"),
-            path: c"closed".as_ptr().cast_mut(),
-            label: wide_ptr!("Close path"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Focus"),
-            path: c"_look".as_ptr().cast_mut(),
-            label: wide_ptr!("Look at fixed point"),
-            type_: CHECK_BOX,
-            initial: (((get(o, c"focus".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json))
-                as i32) as f64),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Focus"),
-            path: c"focus.x".as_ptr().cast_mut(),
-            label: wide_ptr!("Focus X"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -10000000.0f64,
-            max: 10000000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Focus"),
-            path: c"focus.y".as_ptr().cast_mut(),
-            label: wide_ptr!("Focus Y"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -10000000.0f64,
-            max: 10000000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Focus"),
-            path: c"focusHeight".as_ptr().cast_mut(),
-            label: wide_ptr!("Focus height"),
-            type_: DISTANCE,
-            initial: number(o, c"eyeHeight".as_ptr().cast_mut(), 60.0f64),
-            min: -12000i32 as f64,
-            max: 12000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Key Frames"),
-            path: c"_duration".as_ptr().cast_mut(),
-            label: wide_ptr!("Length and time"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut info as *mut i8,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Key Frames"),
-            path: c"_frame".as_ptr().cast_mut(),
-            label: wide_ptr!("Point and time"),
-            type_: CHOICE,
-            initial: selected as f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: list,
-        },
-        Setting {
-            page: wide_ptr!("Key Frames"),
-            path: c"_edit".as_ptr().cast_mut(),
-            label: wide_ptr!("Edit this frame after OK"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Walkthrough Path"),
-        target: draft,
-        fields: &raw mut f as *mut Setting,
-        count: (((size_of::<[Setting; 13]>() / size_of::<Setting>()) as i32)
-            - (if (frames as i32) != 0 { 0 } else { 3 })),
-        owner: owner,
-        ..Default::default()
-    };
-    let mut ok: bool = inspect_settings(&raw mut ui);
-    if ok {
-        let focus: bool = option(
-            draft,
-            c"_look".as_ptr().cast_mut(),
-            (get(o, c"focus".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json)),
+    (list, selected)
+}
+
+/// # Safety
+/// Owner is null or a live parent window on the editor thread. The
+/// caller owns a private copy, including during the nested frame editor.
+pub(crate) unsafe fn edit_walk_path(
+    owner: *mut c_void,
+    draft: &mut json::Owned,
+    picked: Option<i32>,
+) -> bool {
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let fov = drawing
+        .settings()
+        .field(c"cameraDefaults")
+        .number(c"fov", 55.);
+    let has_focus = draft.view().has(c"focus");
+    let mut selected = 0;
+    let mut fields = InspectorFields::default();
+    fields.add(wide_str!("Path"), c"name", wide_str!("Name"), LABEL);
+    fields
+        .add(
+            wide_str!("Path"),
+            c"eyeHeight",
+            wide_str!("Eye height"),
+            DISTANCE,
+        )
+        .range(60., -12000., 12000.);
+    fields
+        .add(
+            wide_str!("Path"),
+            c"speed",
+            wide_str!("Inches per second"),
+            REAL_VALUE,
+        )
+        .range(36., 1., 100000.);
+    fields
+        .add(
+            wide_str!("Path"),
+            c"fov",
+            wide_str!("Field of view (degrees)"),
+            REAL_VALUE,
+        )
+        .range(fov, 10., 120.);
+    fields
+        .add(
+            wide_str!("Path"),
+            c"pitch",
+            wide_str!("Tilt (degrees)"),
+            ANGLE_VALUE,
+        )
+        .range(0., -80., 80.);
+    fields.add(
+        wide_str!("Path"),
+        c"closed",
+        wide_str!("Close path"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Focus"),
+            c"_look",
+            wide_str!("Look at fixed point"),
+            CHECK_BOX,
+        )
+        .initial(f64::from(has_focus));
+    fields
+        .add(
+            wide_str!("Focus"),
+            c"focus.x",
+            wide_str!("Focus X"),
+            DISTANCE,
+        )
+        .range(0., -10000000., 10000000.);
+    fields
+        .add(
+            wide_str!("Focus"),
+            c"focus.y",
+            wide_str!("Focus Y"),
+            DISTANCE,
+        )
+        .range(0., -10000000., 10000000.);
+    fields
+        .add(
+            wide_str!("Focus"),
+            c"focusHeight",
+            wide_str!("Focus height"),
+            DISTANCE,
+        )
+        .range(draft.view().number(c"eyeHeight", 60.), -12000., 12000.);
+    let frames = if let Some(track) = (!visiting_specs())
+        .then(|| WalkTrack::build(draft.view()))
+        .flatten()
+    {
+        let near = picked
+            .map(|i| draft.view().field(c"points").at(i))
+            .filter(|p| !p.is_null())
+            .map(|p| p.xy())
+            .unwrap_or_else(|| app().mouse.get());
+        let (list, index) = frame_choices(&track, draft.view(), near);
+        selected = index;
+        let info = CString::new(format!(
+            "{}    {:.1} s",
+            plan_length_text(drawing, track.length()),
+            track.duration()
+        ))
+        .unwrap();
+        fields
+            .add(
+                wide_str!("Key Frames"),
+                c"_duration",
+                wide_str!("Length and time"),
+                READ_FIELD,
+            )
+            .options(&info);
+        fields
+            .add(
+                wide_str!("Key Frames"),
+                c"_frame",
+                wide_str!("Point and time"),
+                CHOICE,
+            )
+            .initial(selected as f64)
+            .items(list);
+        fields.add(
+            wide_str!("Key Frames"),
+            c"_edit",
+            wide_str!("Edit this frame after OK"),
+            CHECK_BOX,
         );
-        unset(draft, c"_look".as_ptr().cast_mut());
-        let edit: bool =
-            (frames as i32) != 0 && (flag(draft, c"_edit".as_ptr().cast_mut()) as i32) != 0;
-        if (frames as i32) != 0 && !get(draft, c"_frame".as_ptr().cast_mut()).is_null() {
-            selected = atoi(text(draft, c"_frame".as_ptr().cast_mut()));
-        }
-        unset(draft, c"_edit".as_ptr().cast_mut());
-        unset(draft, c"_frame".as_ptr().cast_mut());
-        if (focus as i32) != 0 && get(draft, c"focus".as_ptr().cast_mut()).is_null() {
-            setpt(draft, c"focus".as_ptr().cast_mut(), v(0.0f64, 0.0f64));
+        true
+    } else {
+        false
+    };
+    if !unsafe {
+        fields.edit_using(
+            wide_str!("Walkthrough Path"),
+            draft,
+            Inspector {
+                owner,
+                ..Default::default()
+            },
+        )
+    } {
+        return false;
+    }
+    let focus = draft.view().option(c"_look", has_focus);
+    let edit = frames && draft.view().flag(c"_edit");
+    if frames && draft.view().has(c"_frame") {
+        selected = draft
+            .view()
+            .text(c"_frame")
+            .to_str()
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(-1);
+    }
+    {
+        let mut path = draft.edit();
+        for name in [c"_look", c"_edit", c"_frame"] {
+            path.unset(name);
         }
         if !focus {
-            unset(draft, c"focus".as_ptr().cast_mut());
-            unset(draft, c"focusHeight".as_ptr().cast_mut());
+            path.unset(c"focus");
+            path.unset(c"focusHeight");
+        } else if !path.view().has(c"focus") {
+            path.set_point(c"focus", v(0., 0.));
         }
-        if get(draft, c"fov".as_ptr().cast_mut()).is_null() {
-            setnum(
-                draft,
-                c"fov".as_ptr().cast_mut(),
-                number(camera_defaults(plan()), c"fov".as_ptr().cast_mut(), 55.0f64),
-            );
-        }
-        if (*text(draft, c"name".as_ptr().cast_mut())) == 0 || !path_curve(draft, &raw mut r) {
-            if !visiting_specs() {
+        path.default_number(c"fov", fov);
+    }
+    let Some(track) =
+        WalkTrack::build(draft.view()).filter(|_| !draft.view().text(c"name").is_empty())
+    else {
+        if !visiting_specs() {
+            unsafe {
                 notice(wide_ptr!("Check the name and path length."));
             }
-            ok = false;
-        } else if edit {
-            ok = walk_frame_editor(owner, draft, &raw mut r, selected);
         }
-        if ok {
-            merge_fields(o, draft);
-            if !focus {
-                unset(o, c"focus".as_ptr().cast_mut());
-                unset(o, c"focusHeight".as_ptr().cast_mut());
-            }
-        }
-    }
-    release_route(&raw mut r);
-    drop(list);
-    drop(draft);
-    return ok;
+        return false;
+    };
+    !edit || unsafe { edit_walk_frame(owner, draft, &track, selected) }
 }
 
+pub(crate) fn apply_walk_path(mut path: PlanEdit<'_>, draft: json::Owned) {
+    let focus = draft.view().has(c"focus");
+    path.merge(draft);
+    if !focus {
+        path.unset(c"focus");
+        path.unset(c"focusHeight");
+    }
+}
+
+/// # Safety
+/// Use on the editor thread with a live parent or null. The path must
+/// be writable and, if independent of the drawing, live until return.
 #[no_mangle]
-pub unsafe extern "C" fn walk_specification(o: *mut Json) -> bool {
-    if get(o, c"points".as_ptr().cast_mut()).is_null()
-        || get(o, c"speed".as_ptr().cast_mut()).is_null()
-    {
+pub unsafe extern "C" fn path_spec(owner: *mut c_void, o: *mut Json) -> bool {
+    if !editor_available() {
         return false;
     }
-    if !item_locked(o) && (path_spec(app().main.get(), o) as i32) != 0 {
-        changed(true);
+    let walk = unsafe { PlanRef::from_raw(o) };
+    let Some(mut draft) = walk.duplicate() else {
+        return false;
+    };
+    let target = WalkTarget::capture(unsafe { PlanRef::from_raw(plan()) }, walk);
+    let picked = (app().sel.get() == o).then(|| app().picked_frame.get());
+    unsafe {
+        edit_walk_path(owner, &mut draft, picked)
+            && target.commit(|path| {
+                apply_walk_path(path, draft);
+                true
+            })
     }
-    return true;
+}
+
+/// # Safety
+/// The editor supplies a readable selection and a live inspector owner.
+#[no_mangle]
+pub unsafe extern "C" fn walk_specification(o: *mut Json) -> bool {
+    if !editor_available() {
+        return false;
+    }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let walk = drawing.field(c"walkPaths").resolve_child(o);
+    if !walk.has(c"points") || !walk.has(c"speed") {
+        return false;
+    }
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    if !group_locked(library, drawing, c"walkPaths", walk)
+        && unsafe { path_spec(app().main.get(), o) }
+    {
+        unsafe {
+            changed(true);
+        }
+    }
+    true
 }
 
 /// # Safety
@@ -1674,176 +1793,180 @@ pub unsafe extern "C" fn walk_key_click(q: V) -> bool {
     index.is_some() || remove
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn walk_command(cmd: i32) -> bool {
-    if cmd >= WALK_RECORD && cmd <= WALK_FRAME {
-        return record_command(cmd);
-    }
-    if cmd == WALK_STOP {
-        walk_stop();
-        return true;
-    }
-    if cmd == WALK_PREVIEW {
-        let paths: *mut Json = get(plan(), c"walkPaths".as_ptr().cast_mut());
-        let mut walk: *mut Json = find_id(paths, id(app().sel.get()));
-        if !walk.is_null() && walk_panel_path() == walk {
-            panel_close(P_WALK);
-            return true;
+fn path_choices(paths: PlanRef<'_>) -> Vec<ListChoice> {
+    paths
+        .children()
+        .enumerate()
+        .map(|(index, path)| {
+            let seconds = WalkTrack::build(path).map_or(0., |track| track.duration());
+            let hint = CString::new(format!(
+                "{} points, {:.1} seconds",
+                path.field(c"points").count(),
+                seconds
+            ))
+            .unwrap();
+            ListChoice::new(path.text(c"name"), &hint, index as i32, true)
+        })
+        .collect()
+}
+
+/// # Safety
+/// Called on the editor thread. Take no path references across the
+/// chooser, tool activation or floor and view switches.
+unsafe fn key_command(cmd: i32) {
+    let Some(mark) = DrawingMark::capture() else {
+        return;
+    };
+    let editor = app();
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let paths = drawing.field(c"walkPaths");
+    if paths.count() == 0 {
+        unsafe {
+            notice(wide_ptr!("Draw a walkthrough path first."));
         }
-        if walk.is_null() {
-            walk = at(paths, 0);
-        }
-        let mut path: [i8; 1024] = [
-            0i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        ];
-        if !walk.is_null() {
-            snprintf(
-                &raw mut path as *mut i8,
-                size_of::<[i8; 1024]>(),
-                c"doc/walks/%s".as_ptr().cast_mut(),
-                id(walk),
-            );
-        }
-        panel_reveal(P_WALK, &raw mut path as *mut i8);
-        return true;
+        return;
     }
-    if cmd != WALK_KEY_ADD && cmd != WALK_KEY_DELETE {
-        return false;
-    }
-    let paths: *mut Json = get(plan(), c"walkPaths".as_ptr().cast_mut());
-    let mut walk: *mut Json = null_mut::<Json>();
-    if count(paths) == 0 {
-        notice(wide_ptr!("Draw a walkthrough path first."));
-        return true;
-    }
-    if !app().sel.get().is_null() && !get(app().sel.get(), c"points".as_ptr().cast_mut()).is_null()
+    let index = if let Some(i) = paths
+        .child_index(editor.sel.get())
+        .or_else(|| paths.child_index(unsafe { walk_panel_path() }))
     {
-        walk = find_id(paths, id(app().sel.get()));
-    }
-    if walk.is_null() {
-        walk = walk_panel_path();
-    }
-    if walk.is_null() {
-        let rows: *mut Json = node(ARRAY);
-        {
-            let mut i: i32 = 0;
-            while i < count(paths) {
-                {
-                    let mut hint: [i8; 100] = [0; 100];
-                    snprintf(
-                        &raw mut hint as *mut i8,
-                        size_of::<[i8; 100]>(),
-                        c"%d points, %.1f seconds".as_ptr().cast_mut(),
-                        count(get(at(paths, i), c"points".as_ptr().cast_mut())),
-                        walk_curve(at(paths, i), null_mut::<*mut V>(), null_mut::<i32>()),
-                    );
-                    list_row(
-                        rows,
-                        text(at(paths, i), c"name".as_ptr().cast_mut()),
-                        &raw mut hint as *mut i8,
-                    );
-                }
-                i += 1;
-            }
-        }
-        let index: i32 = ChoicePrompt::read(
+        i
+    } else {
+        let view = ViewMark::capture();
+        let original = (paths.as_ptr(), paths.stamp(0));
+        let prompt = ChoicePrompt::new(
             wide_str!("Walkthrough Paths"),
-            PlanRef::from_raw(rows),
+            path_choices(paths),
             0,
             wide_str!("Choose"),
-        )
-        .show(null_mut::<c_void>());
-        drop(rows);
-        walk = at(paths, index);
-    }
-    if walk.is_null() || (item_locked(walk) as i32) != 0 {
-        return true;
-    }
-    if cmd == app().variant.get()
-        && (is(
-            app().tool_options.get(),
-            c"id".as_ptr().cast_mut(),
-            id(walk),
-        ) as i32)
-            != 0
-    {
-        set_tool(SELECT_TOOL);
-        return true;
-    }
-    if cmd == WALK_KEY_DELETE
-        && app().sel.get() == walk
-        && selection_count() == 1
-        && app().picked_frame.get() >= 0
-    {
-        let pt0: *mut Json = at(
-            get(walk, c"points".as_ptr().cast_mut()),
-            app().picked_frame.get(),
         );
-        if !get(pt0, c"key".as_ptr().cast_mut()).is_null() {
-            unset(pt0, c"key".as_ptr().cast_mut());
-            changed(true);
+        let answer = unsafe { prompt.show(null_mut()) };
+        if answer < 0 || !view.current() || !mark.current() {
+            return;
+        }
+        let current = unsafe { PlanRef::from_raw(plan()) }.field(c"walkPaths");
+        if original != (current.as_ptr(), current.stamp(0)) {
+            return;
+        }
+        answer
+    };
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let walk = drawing.field(c"walkPaths").at(index);
+    let Some(mut target) = DrawingRow::capture(drawing, c"walkPaths", walk.as_ptr().cast_mut())
+    else {
+        return;
+    };
+    if group_locked(
+        unsafe { PlanRef::from_raw(scene_library().data) },
+        drawing,
+        c"walkPaths",
+        walk,
+    ) {
+        return;
+    }
+    if cmd == editor.variant.get()
+        && unsafe { PlanRef::from_raw(editor.tool_options.get()) }.is(c"id", walk.id())
+    {
+        unsafe {
             set_tool(SELECT_TOOL);
         }
-        return true;
+        return;
     }
+    let picked = editor.picked_frame.get();
+    if cmd == WALK_KEY_DELETE
+        && walk.as_ptr() == editor.sel.get()
+        && editor.selection_len() == 1
+        && picked >= 0
     {
-        let data: *mut Json = node(OBJECT);
-        setstr(data, c"id".as_ptr().cast_mut(), id(walk));
-        let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-        {
-            let mut i: i32 = 0;
-            while i < count(levels) {
-                if (is(walk, c"levelId".as_ptr().cast_mut(), id(at(levels, i))) as i32) != 0
-                    && i != app().level.get()
-                {
-                    change_floor(i);
+        if walk.field(c"points").at(picked).has(c"key") {
+            unsafe { PlanEdit::from_raw(plan()) }
+                .into_field(c"walkPaths")
+                .into_at(index)
+                .into_field(c"points")
+                .into_at(picked)
+                .unset(c"key");
+            unsafe {
+                changed(true);
+            }
+            if mark.same_drawing() {
+                unsafe {
+                    set_tool(SELECT_TOOL);
                 }
-                i += 1;
             }
         }
-        show_view(PLAN_VIEW);
-        select_one(find_id(
-            get(plan(), c"walkPaths".as_ptr().cast_mut()),
-            id(data),
-        ));
-        start_variant(SELECT_TOOL, cmd, data);
+        return;
     }
-    return true;
+    let mut data = json::Owned::empty_object();
+    data.edit().set_text(c"id", walk.id());
+    if let Some(floor) = drawing
+        .field(c"levels")
+        .id_index(walk.text(c"levelId"))
+        .filter(|&i| i != editor.level.get())
+    {
+        target = target.on_floor(floor);
+        unsafe {
+            change_floor(floor);
+        }
+        if target
+            .locate(unsafe { PlanRef::from_raw(plan()) })
+            .is_none()
+        {
+            return;
+        }
+    }
+    unsafe {
+        show_view(PLAN_VIEW);
+    }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some(index) = target.locate(drawing) else {
+        return;
+    };
+    if editor.view.get() == PLAN_VIEW {
+        let path = drawing.field(c"walkPaths").at(index);
+        unsafe {
+            select_one(path.as_ptr().cast_mut());
+            start_variant(SELECT_TOOL, cmd, data.into_raw());
+        }
+    }
+}
+
+/// # Safety
+/// Dispatch an editor command with the desktop and drawing attached.
+#[no_mangle]
+pub unsafe extern "C" fn walk_command(cmd: i32) -> bool {
+    if !editor_available() {
+        return false;
+    }
+    match cmd {
+        WALK_RECORD..=WALK_FRAME => return unsafe { record_command(cmd) },
+        WALK_STOP => unsafe { walk_stop() },
+        WALK_PREVIEW => {
+            let paths = unsafe { PlanRef::from_raw(plan()) }.field(c"walkPaths");
+            let selected = paths.resolve_child(app().sel.get());
+            if !selected.is_null() && selected.as_ptr() == unsafe { walk_panel_path() } {
+                unsafe {
+                    panel_close(P_WALK);
+                }
+            } else {
+                let walk = if selected.is_null() {
+                    paths.at(0)
+                } else {
+                    selected
+                };
+                let folder = if walk.is_null() {
+                    CString::default()
+                } else {
+                    bounded_label(&[c"doc/walks/", walk.id()], 1023)
+                };
+                unsafe {
+                    panel_reveal(P_WALK, folder.as_ptr().cast_mut());
+                }
+            }
+        }
+        WALK_KEY_ADD | WALK_KEY_DELETE => unsafe { key_command(cmd) },
+        _ => return false,
+    }
+    true
 }
 
 #[cfg(test)]

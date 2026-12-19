@@ -20092,6 +20092,10 @@ static int cancel_walk_frame(HWND h) {
     inspector_change(h, 0, L"88 in");
     return IDCANCEL;
 }
+static int change_path_during_key_edit(HWND h) {
+    setstr(at(get(plan(), "walkPaths"), 0), "name", "Other edit");
+    return change_walk_key(h);
+}
 static int choose_walk_key(HWND h) {
     inspector_page(h, L"Path");
     inspector_change(h, 0, L"Saved path");
@@ -20167,6 +20171,17 @@ static void test_walk_frames(void) {
     app.faces = detect(p, level_id());
     select_one(walk);
     expected_dialog = 207;
+    Route edit_route = {0};
+    CHECK(path_curve(walk, &edit_route));
+    CHECK(!walk_frame_editor(NULL, walk, &edit_route, -1));
+    CHECK(!walk_frame_editor(NULL, walk, &edit_route, edit_route.controls));
+    Json *other_path = copy(walk);
+    CHECK(!walk_frame_editor(NULL, other_path, &edit_route, 0));
+    drop(other_path);
+    dialog_test = change_path_during_key_edit;
+    CHECK(!walk_frame_editor(NULL, walk, &edit_route, 1) && !dialog_test);
+    CHECK(is(walk, "name", "Other edit") && !get(at(get(walk, "points"), 1), "key"));
+    release_route(&edit_route);
     dialog_test = choose_walk_key;
     CHECK(walk_specification(walk) && !dialog_test && is(walk, "name", "Saved path"));
     key = get(at(get(walk, "points"), 1), "key");

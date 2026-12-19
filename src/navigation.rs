@@ -35,13 +35,13 @@ unsafe fn moved() {
 
 /// Timers are tied to the window that created them, even if the editor
 /// replaces its main window before ending this movement.
-struct NavigationTimer {
+pub(crate) struct NavigationTimer {
     window: std::ptr::NonNull<c_void>,
     id: u64,
 }
 
 impl NavigationTimer {
-    fn start(id: u64) -> Option<Self> {
+    pub(crate) fn start(id: u64) -> Option<Self> {
         let window = std::ptr::NonNull::new(app().main.get())?;
         // SAFETY: the editor window owns the timer. Without a function
         // pointer Windows posts WM_TIMER back to its own message loop.
