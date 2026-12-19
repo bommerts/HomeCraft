@@ -1032,156 +1032,265 @@ pub unsafe extern "C" fn render_image(path: *mut u16, w: i32, h: i32) -> bool {
     return capture_picture(path, w, h, null_mut::<Json>());
 }
 
+const BACKDROP_FILTER:&str="Backdrop images\0*.png;*.jpg;*.jpeg;*.webp;*.hdr;*.tif;*.tiff;*.gif;*.bmp\0Radiance panoramas\0*.hdr\0All files\0*.*\0";
+const BACKDROP_LIMIT: i32 = 64;
+const BACKDROP_BYTES: usize = 16 * 1024 * 1024;
+
+fn read_backdrop(path: &DrawingPath) -> Option<json::Owned> {
+    if path.has_extension(".hdr") {
+        panorama_from_file(path)
+    } else {
+        Some(picture_from_file(path, 2048, false)?.0)
+    }
+}
+
+struct BackdropChoice {
+    id: std::ffi::CString,
+    spherical: bool,
+}
+
+impl BackdropChoice {
+    fn from_asset(asset: PlanRef<'_>) -> Self {
+        Self {
+            id: asset.id().to_owned(),
+            spherical: asset.flag(c"spherical"),
+        }
+    }
+    fn apply(&self, mut settings: PlanEdit<'_>) {
+        settings.set_text(c"backdrop", c"image");
+        settings.set_text(c"backdropImage", &self.id);
+        settings.set_flag(c"backdropSpherical", self.spherical);
+    }
+}
+
+fn add_backdrop(mut drawing: PlanEdit<'_>, image: PlanRef<'_>) -> Option<BackdropChoice> {
+    let data = image.text(c"dataUrl");
+    let assets = drawing.view().field(c"renderBackdrops");
+    if data.is_empty() || (!assets.is_null() && assets.kind() != ARRAY) {
+        return None;
+    }
+    let mut bytes = data.count_bytes();
+    for asset in assets.children() {
+        let src = asset.text(c"src");
+        if data == src {
+            return Some(BackdropChoice::from_asset(asset));
+        }
+        bytes = bytes.checked_add(src.count_bytes())?;
+    }
+    if assets.count() >= BACKDROP_LIMIT || bytes > BACKDROP_BYTES {
+        return None;
+    }
+    let title = image.text(c"name").to_bytes();
+    let title = &title[..title.len().min(1023)];
+    let end = title
+        .iter()
+        .rposition(|&b| b == b'.')
+        .filter(|&i| i > 0)
+        .unwrap_or(title.len());
+    let title = std::ffi::CString::new(&title[..end]).ok()?;
+    let hdr = image.flag(c"hdr");
+    let sphere = hdr || (image.num(c"width") / image.num(c"height") - 2.).abs() < 0.05;
+    let mut asset = drawing.append_entity(c"renderBackdrops", None);
+    if asset.view().is_null() {
+        return None;
+    }
+    asset.set_text(c"name", &title);
+    asset.set_text(c"src", data);
+    asset.set_flag(c"spherical", sphere);
+    if hdr {
+        asset.set_flag(c"hdr", true);
+    }
+    Some(BackdropChoice::from_asset(asset.view()))
+}
+
+/// # Safety
+/// The caller lends a terminated path and live writable drawing and
+/// settings objects. Settings may be a child of the supplied drawing.
 #[no_mangle]
 pub unsafe extern "C" fn render_import(p: *mut Json, path: *mut u16, o: *mut Json) -> bool {
-    let ext: *mut u16 = if !path.is_null() {
-        wcsrchr(path, 46u16)
-    } else {
-        null_mut::<u16>()
-    };
-    let hdr: bool = !ext.is_null() && _wcsicmp(ext, wide_ptr!(".hdr")) == 0;
-    let img: *mut Json = node(OBJECT);
-    if (path.is_null()
-        || (if (hdr as i32) != 0 {
-            (import_hdr(path, img) as i32)
-        } else {
-            (import_picture(path, img, 2048, null_mut::<u32>()) as i32)
-        }) == 0)
-    {
-        drop(img);
+    if p.is_null() || o.is_null() {
         return false;
     }
-    let assets: *mut Json = ensure(p, c"renderBackdrops".as_ptr().cast_mut(), ARRAY);
-    let mut asset: *mut Json = null_mut::<Json>();
-    let data: *mut i8 = text(img, c"dataUrl".as_ptr().cast_mut());
-    let mut bytes: usize = strlen(data);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(assets) {
-            {
-                let a: *mut Json = at(assets, i);
-                if is(a, c"src".as_ptr().cast_mut(), data) {
-                    asset = a;
-                    break 'cycle1;
-                }
-                bytes += strlen(text(a, c"src".as_ptr().cast_mut()));
-            }
-            i += 1;
-        }
-    }
-    if asset.is_null() {
-        if assets.is_null() || count(assets) >= 64 || bytes > ((16u32 * 1024u32 * 1024u32) as usize)
-        {
-            drop(img);
-            return false;
-        }
-        asset = create(p, c"renderBackdrops".as_ptr().cast_mut(), null_mut::<i8>());
-        let mut title: [i8; 1024] = [0; 1024];
-        snprintf(
-            &raw mut title as *mut i8,
-            size_of::<[i8; 1024]>(),
-            c"%s".as_ptr().cast_mut(),
-            text(img, c"name".as_ptr().cast_mut()),
-        );
-        let dot: *mut i8 = strrchr(&raw mut title as *mut i8, 46);
-        if !dot.is_null() && dot > (&raw mut title as *mut i8) {
-            (*dot) = 0 as i8;
-        }
-        setstr(
-            asset,
-            c"name".as_ptr().cast_mut(),
-            &raw mut title as *mut i8,
-        );
-        setstr(asset, c"src".as_ptr().cast_mut(), data);
-        setbool(
-            asset,
-            c"spherical".as_ptr().cast_mut(),
-            ((hdr as i32) != 0
-                || fabs(
-                    num(img, c"width".as_ptr().cast_mut())
-                        / num(img, c"height".as_ptr().cast_mut())
-                        - 2.0f64,
-                ) < 0.05f64),
-        );
-        if hdr {
-            setbool(asset, c"hdr".as_ptr().cast_mut(), true);
-        }
-    }
-    setstr(
-        o,
-        c"backdrop".as_ptr().cast_mut(),
-        c"image".as_ptr().cast_mut(),
-    );
-    setstr(o, c"backdropImage".as_ptr().cast_mut(), id(asset));
-    setbool(
-        o,
-        c"backdropSpherical".as_ptr().cast_mut(),
-        flag(asset, c"spherical".as_ptr().cast_mut()),
-    );
-    drop(img);
-    return true;
+    let Some(path) = (unsafe { DrawingPath::from_native(path) }) else {
+        return false;
+    };
+    let _busy = EditorGuard::enter();
+    let Some(image) = read_backdrop(&path) else {
+        return false;
+    };
+    // Finish the parent edit and copy the asset ID before borrowing the
+    // settings object. Appending a row never replaces an existing child.
+    let Some(choice) = add_backdrop(unsafe { PlanEdit::from_raw(p) }, image.view()) else {
+        return false;
+    };
+    choice.apply(unsafe { PlanEdit::from_raw(o) });
+    true
 }
 
-unsafe fn clear_image_use(o: *mut Json, key: *mut i8) {
-    if is(o, c"backdropImage".as_ptr().cast_mut(), key) {
-        setstr(
-            o,
-            c"backdropImage".as_ptr().cast_mut(),
-            c"".as_ptr().cast_mut(),
-        );
-        if is(
-            o,
-            c"backdrop".as_ptr().cast_mut(),
-            c"image".as_ptr().cast_mut(),
-        ) {
-            setstr(
-                o,
-                c"backdrop".as_ptr().cast_mut(),
-                c"sky".as_ptr().cast_mut(),
-            );
-            setbool(o, c"sky".as_ptr().cast_mut(), true);
-        }
+fn clear_image_use(mut settings: PlanEdit<'_>, key: &std::ffi::CStr) {
+    if !settings.view().is(c"backdropImage", key) {
+        return;
+    }
+    settings.set_text(c"backdropImage", c"");
+    if settings.view().is(c"backdrop", c"image") {
+        settings.set_text(c"backdrop", c"sky");
+        settings.set_flag(c"sky", true);
     }
 }
 
+fn clear_view_images(mut views: PlanEdit<'_>, key: &std::ffi::CStr) {
+    for index in 0..views.view().count() {
+        clear_image_use(views.at(index), key);
+    }
+}
+
+fn discard_backdrop(mut drawing: PlanEdit<'_>, key: &std::ffi::CStr) -> bool {
+    let assets = drawing.view().field(c"renderBackdrops");
+    let Some(index) = assets.id_index(key) else {
+        return false;
+    };
+    clear_image_use(drawing.field(c"rendering"), key);
+    clear_view_images(drawing.field(c"renderViews"), key);
+    drawing.field(c"renderBackdrops").remove(index);
+    true
+}
+
+/// # Safety
+/// Supply a live drawing and terminated asset key. For the active drawing
+/// call on its editor thread with exclusive access to the render settings.
 #[no_mangle]
 pub unsafe extern "C" fn remove_backdrop(p: *mut Json, key: *mut i8) -> bool {
-    let assets: *mut Json = get(p, c"renderBackdrops".as_ptr().cast_mut());
-    let asset: *mut Json = find_id(assets, key);
-    if asset.is_null() {
+    if key.is_null() || p.is_null() {
         return false;
     }
-    let name: *mut i8 = id(asset);
-    clear_image_use(get(p, c"rendering".as_ptr().cast_mut()), name);
-    let views: *mut Json = get(p, c"renderViews".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(views) {
-            clear_image_use(at(views, i), name);
-            i += 1;
-        }
+    // The key can belong to the deleted asset or a field that is cleared.
+    let name = unsafe { std::ffi::CStr::from_ptr(key) }.to_owned();
+    if !discard_backdrop(unsafe { PlanEdit::from_raw(p) }, &name) {
+        return false;
     }
-    if p == plan() {
-        {
-            let mut i: i32 = 0;
-            while i < count(app().render_tabs.get()) {
-                clear_image_use(at(app().render_tabs.get(), i), name);
-                i += 1;
-            }
-        }
+    if on_editor_thread() && p == plan() {
+        clear_view_images(
+            unsafe { PlanEdit::from_raw(app().render_tabs.get()) },
+            &name,
+        );
         clear_backdrop();
     }
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < count(assets) {
-            if at(assets, i) == asset {
-                remove_at(assets, i);
-                break 'cycle3;
-            }
-            i += 1;
+    true
+}
+
+/// # Safety
+/// Initiated from the main editor on its window thread. Dialog callbacks
+/// and Windows codecs can both dispatch nested messages.
+unsafe fn choose_backdrop() {
+    let Some(mark) = DrawingMark::capture() else {
+        return;
+    };
+    let view = ViewMark::capture();
+    let Some(path) = (unsafe { choose_file(&[], false, "", BACKDROP_FILTER) }) else {
+        return;
+    };
+    if !mark.current() || !view.current() {
+        return;
+    }
+    let image = {
+        let _busy = EditorGuard::enter();
+        read_backdrop(&path)
+    };
+    if !mark.current() || !view.current() {
+        return;
+    }
+    let Some(choice) = image.as_ref().and_then(|image| {
+        // SAFETY: the checked document is current and the image is an
+        // independent tree. This edit makes no calls into window code.
+        add_backdrop(unsafe { PlanEdit::from_raw(plan()) }, image.view())
+    }) else {
+        unsafe {
+            notice(wide_ptr!("Could not import the backdrop. Check the image and the 16 MB total backdrop limit."));
+        }
+        return;
+    };
+    let mut patch = json::Owned::empty_object();
+    choice.apply(patch.edit());
+    if app().view.get() == PLAN_VIEW {
+        unsafe {
+            show_view(ORBIT_VIEW);
         }
     }
-    return true;
+    if mark.current() {
+        unsafe {
+            render_change(patch.as_mut_ptr());
+        }
+        if mark.same_drawing() {
+            unsafe {
+                changed(true);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod backdrop_tests {
+    use super::*;
+
+    fn example() -> json::Owned {
+        json::Owned::from_bytes(
+            br#"{"name":"Ridge.high.png","width":20,"height":10,"dataUrl":"image-data"}"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn backdrops_reuse_data_and_clear_only_the_views_using_it() {
+        let mut drawing = json::Owned::empty_object();
+        let image = example();
+        let choice = add_backdrop(drawing.edit(), image.view()).unwrap();
+        assert!(choice.spherical);
+        let second = add_backdrop(drawing.edit(), image.view()).unwrap();
+        assert_eq!(choice.id, second.id);
+        let assets = drawing.view().field(c"renderBackdrops");
+        assert_eq!(assets.count(), 1);
+        assert_eq!(assets.at(0).text(c"name"), c"Ridge.high");
+        choice.apply(drawing.edit().ensure_object(c"rendering"));
+        choice.apply(
+            drawing
+                .edit()
+                .ensure_object(c"renderViews")
+                .ensure_object(c"camera"),
+        );
+        drawing
+            .edit()
+            .field(c"renderViews")
+            .ensure_object(c"other")
+            .set_text(c"backdropImage", c"lake");
+        assert!(discard_backdrop(drawing.edit(), &choice.id));
+        assert!(!discard_backdrop(drawing.edit(), &choice.id));
+        assert!(drawing.view().field(c"rendering").flag(c"sky"));
+        let views = drawing.view().field(c"renderViews");
+        assert!(views.field(c"camera").is(c"backdrop", c"sky"));
+        assert!(views.field(c"other").is(c"backdropImage", c"lake"));
+    }
+
+    #[test]
+    fn full_backdrop_lists_can_reuse_an_image_but_cannot_grow() {
+        let mut drawing = json::Owned::empty_object();
+        let mut image = example();
+        image.edit().set_flag(c"hdr", true);
+        image.edit().set_number(c"width", 15.);
+        let choice = add_backdrop(drawing.edit(), image.view()).unwrap();
+        assert!(choice.spherical);
+        for _ in 1..BACKDROP_LIMIT {
+            drawing.edit().append_entity(c"renderBackdrops", None);
+        }
+        assert!(add_backdrop(drawing.edit(), image.view()).is_some());
+        image.edit().set_text(c"dataUrl", c"new-image");
+        let before = drawing.view().stamp(0);
+        assert!(add_backdrop(drawing.edit(), image.view()).is_none());
+        assert_eq!(before, drawing.view().stamp(0));
+        let mut malformed = json::Owned::from_bytes(br#"{"renderBackdrops":false}"#).unwrap();
+        let before = malformed.view().stamp(0);
+        assert!(add_backdrop(malformed.edit(), image.view()).is_none());
+        assert_eq!(before, malformed.view().stamp(0));
+    }
 }
 
 unsafe fn prepare_render_edit(patch: *mut Json, defaults: *mut Json) {
@@ -2352,9 +2461,10 @@ unsafe fn render_dialog(cmd: i32) {
             ),
         );
         if (flag(patch, c"_remove".as_ptr().cast_mut()) as i32) != 0 && !asset.is_null() {
-            clear_image_use(r, id(asset));
-            clear_image_use(patch, id(asset));
-            edited = remove_backdrop(plan(), id(asset));
+            let key = PlanRef::from_raw(asset).id().to_owned();
+            clear_image_use(PlanEdit::from_raw(r), &key);
+            clear_image_use(PlanEdit::from_raw(patch), &key);
+            edited = remove_backdrop(plan(), key.as_ptr().cast_mut());
             setstr(
                 patch,
                 c"backdropImage".as_ptr().cast_mut(),
@@ -3346,22 +3456,9 @@ pub unsafe extern "C" fn render_command(cmd: i32) -> bool {
         return false;
     }
     if cmd == R_IMPORT {
-        let path: *mut u16 = select_path(false, null_mut::<u16>(), wide_ptr!("Backdrop images\0*.png;*.jpg;*.jpeg;*.webp;*.hdr;*.tif;*.tiff;*.gif;*.bmp\0Radiance panoramas\0*.hdr\0All files\0*.*\0\0"));
-        if path.is_null() {
-            return true;
+        unsafe {
+            choose_backdrop();
         }
-        let patch: *mut Json = node(OBJECT);
-        if render_import(plan(), path, patch) {
-            if app().view.get() == PLAN_VIEW {
-                show_view(ORBIT_VIEW);
-            }
-            render_change(patch);
-            changed(true);
-        } else {
-            notice(wide_ptr!("Could not import the backdrop. Check the image and the 16 MB total backdrop limit."));
-        }
-        drop(patch);
-        free(path as *mut c_void);
         return true;
     }
     if app().view.get() == PLAN_VIEW && cmd != SUN_NIGHT {

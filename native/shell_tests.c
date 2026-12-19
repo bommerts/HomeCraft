@@ -14521,6 +14521,11 @@ static int remove_background(HWND h) {
     inspector_check(h, 7, true);
     return IDOK;
 }
+static void replace_backdrop_view(void) {
+    int slot = view_active();
+    CHECK(slot && app.view == ORBIT_VIEW && view_command(VIEW_CLOSE));
+    CHECK(view_open(ORBIT_VIEW, NULL, true) && view_active() == slot && app.view == ORBIT_VIEW);
+}
 static void sky_commands(const wchar_t *dir) {
     command(NEW_PLAN);
     command(SELECT_TOOL);
@@ -14556,6 +14561,15 @@ static void sky_commands(const wchar_t *dir) {
     uint32_t pixels[8] = {0xff000000, 0xffaaaaaa, 0xff5d4321, 0xff654321,
                           0xff009900, 0xff112233, 0xffaabbcc, 0xff334466};
     CHECK(bmp && write_pixels(bmp, (BYTE *)pixels, 4, 2) && !fclose(bmp));
+    expect_file(false, NULL, png);
+    before_file_answer = replace_backdrop_view;
+    command(R_IMPORT);
+    CHECK(!before_file_answer && !count(get(plan(), "renderBackdrops")));
+    expect_file(false, NULL, png);
+    before_file_answer = change_export_floor;
+    command(R_IMPORT);
+    CHECK(!before_file_answer && app.level == 1 && !count(get(plan(), "renderBackdrops")));
+    app.level = 0;
     expect_file(false, NULL, png);
     command(R_IMPORT);
     Json *assets = get(plan(), "renderBackdrops");

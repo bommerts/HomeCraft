@@ -322,6 +322,40 @@ impl TabTarget {
     }
 }
 
+/// A modal view command belongs to one tab and one live 3D camera.
+/// A view with the same slot and camera type may be a replacement.
+pub(crate) struct ViewMark {
+    active: Option<TabTarget>,
+    live: Option<TabTarget>,
+    mode: i32,
+}
+
+impl ViewMark {
+    pub(crate) fn capture() -> Self {
+        BOOK.with(|book| Self {
+            active: book.target(view_active()),
+            live: book.target(book.live.get()),
+            mode: if editor_available() {
+                app().view.get()
+            } else {
+                0
+            },
+        })
+    }
+    pub(crate) fn current(&self) -> bool {
+        if !editor_available() || self.mode != app().view.get() {
+            return false;
+        }
+        BOOK.with(|book| {
+            let same = |original: &Option<TabTarget>, slot| match original {
+                Some(target) => target.slot == slot && target.current(book),
+                None => book.target(slot).is_none(),
+            };
+            same(&self.active, view_active()) && same(&self.live, book.live.get())
+        })
+    }
+}
+
 struct TabPress {
     target: TabTarget,
     closing: bool,
