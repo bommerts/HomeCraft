@@ -3,13 +3,75 @@ use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString};
 use std::rc::Rc;
 
-// A visitor borrows the caller's JSON trees for a synchronous inspector pass.
-// Callbacks share the flags, never a pointer into another function's stack.
+/// A synchronous visit either builds an independent field table or applies
+/// checked, owned edits. Neither case retains the caller's JSON pointers.
+enum VisitMode {
+    Collect(RefCell<json::Owned>),
+    Apply(Vec<FieldChange>),
+}
+
+impl Default for VisitMode {
+    fn default() -> Self {
+        Self::Collect(RefCell::new(json::Owned::empty_object()))
+    }
+}
+
+impl VisitMode {
+    fn from_fields(fields: PlanRef<'_>, changes: PlanRef<'_>) -> Option<Self> {
+        if fields.kind() != OBJECT {
+            return None;
+        }
+        if changes.is_null() {
+            return Some(Self::Collect(RefCell::new(fields.duplicate()?)));
+        }
+        Some(Self::Apply(property_changes(fields, changes)?))
+    }
+
+    fn collecting(&self) -> bool {
+        matches!(self, Self::Collect(_))
+    }
+
+    fn no_fields(&self) -> bool {
+        matches!(self, Self::Collect(table) if table.borrow().view().count() == 0)
+    }
+
+    fn clear_fields(&self) {
+        if let Self::Collect(fields) = self {
+            fields.replace(json::Owned::empty_object());
+        }
+    }
+
+    fn into_table(self) -> Option<json::Owned> {
+        match self {
+            Self::Collect(table) => Some(table.into_inner()),
+            Self::Apply(_) => None,
+        }
+    }
+
+    fn layer(&self) -> Option<&CStr> {
+        let Self::Apply(changes) = self else {
+            return None;
+        };
+        changes
+            .iter()
+            .find(|change| change.key.as_c_str() == c"$layer")
+            .map(|change| change.value.view().as_text())
+    }
+
+    fn needs_inspector(&self) -> bool {
+        match self {
+            Self::Collect(_) => true,
+            Self::Apply(edits) => edits
+                .iter()
+                .any(|change| change.key.as_c_str() != c"$layer"),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Visit {
-    fields: *mut Json,
-    changes: *mut Json,
-    materials: Option<RefCell<json::Owned>>,
+    mode: VisitMode,
+    materials: Option<MaterialLists>,
     picker: RefCell<Option<InspectorChoices>>,
     surface_picker: RefCell<Option<InspectorChoices>>,
     first: Cell<bool>,
@@ -64,43 +126,88 @@ pub(crate) fn finish_picker(
     prepare()
 }
 
-// Batch visits are synchronous. All objects see the same material catalog,
-// with an optional first-class choice for clearing a particular override.
+type MaterialKey = (Option<CString>, Option<CString>);
 
-#[no_mangle]
-pub unsafe extern "C" fn finish_choices(label: *mut i8, value: *mut i8) -> *mut Json {
-    let pass = current_visit();
-    let cache = pass
-        .as_ref()
-        .and_then(|v| v.materials.as_ref())
-        .map_or(null_mut(), |catalog| catalog.borrow_mut().as_mut_ptr());
-    let key: *mut i8 = if !label.is_null() {
-        label
-    } else {
-        c"".as_ptr().cast_mut()
-    };
-    let mut list: *mut Json = get(cache, key);
-    if list.is_null() {
-        list = material_list();
-        if !label.is_null() {
-            setstr(
-                list_row(list, label, null_mut::<i8>()),
-                c"id".as_ptr().cast_mut(),
-                value,
-            );
+#[derive(Default)]
+struct MaterialLists(RefCell<std::collections::HashMap<MaterialKey, json::Owned>>);
+
+impl MaterialLists {
+    fn choices(&self, key: MaterialKey, build: impl FnOnce() -> json::Owned) -> *mut Json {
+        if let Some(list) = self.0.borrow_mut().get_mut(&key) {
+            return list.as_mut_ptr();
         }
-        if !cache.is_null() {
-            put(cache, key, list);
-        }
+        // Do not hold a borrow through list construction. If a nested
+        // request won the race for this key, keep the list it handed out.
+        let list = build();
+        self.0.borrow_mut().entry(key).or_insert(list).as_mut_ptr()
     }
-    return list;
+
+    fn owns(&self, row: *mut Json) -> bool {
+        self.0
+            .borrow()
+            .values()
+            .any(|list| list.view().as_ptr() == row)
+    }
 }
 
+/// # Safety
+/// The label and value are null or terminated. A selection visit lends
+/// its list until the end of the visit. In all cases, pair this operation
+/// with release_finish_choices while still in the same inspector.
+#[no_mangle]
+pub unsafe extern "C" fn finish_choices(label: *mut i8, value: *mut i8) -> *mut Json {
+    if !editor_available() {
+        return null_mut();
+    }
+    // SAFETY: the legacy strings and editor-owned catalog are stable
+    // through this synchronous read. All values copied into rows are owned.
+    let (label, value) = unsafe {
+        (
+            (!label.is_null()).then(|| CStr::from_ptr(label)),
+            (!value.is_null()).then(|| CStr::from_ptr(value)),
+        )
+    };
+    let prepare = || {
+        let mut list = unsafe {
+            material_choices(
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(app().catalog.get()),
+                PlanRef::from_raw(plan()),
+            )
+        };
+        if let Some(label) = label {
+            let mut rows = list.edit();
+            let mut row = rows.append_object();
+            row.set_text(c"label", label);
+            row.set_optional_text(c"id", value);
+        }
+        list
+    };
+    if let Some(pass) = current_visit() {
+        if let Some(cache) = &pass.materials {
+            return cache.choices(
+                (label.map(CStr::to_owned), value.map(CStr::to_owned)),
+                prepare,
+            );
+        }
+    }
+    prepare().into_raw()
+}
+
+/// # Safety
+/// Release only the result from a matching finish_choices call, before the
+/// owning inspector returns. Do not use the list afterwards.
 #[no_mangle]
 pub unsafe extern "C" fn release_finish_choices(list: *mut Json) {
-    if current_visit().is_none_or(|pass| pass.materials.is_none()) {
-        drop(list);
+    if current_visit().is_some_and(|pass| {
+        pass.materials
+            .as_ref()
+            .is_some_and(|cache| cache.owns(list))
+    }) {
+        return;
     }
+    // SAFETY: a list outside the active cache is exclusively caller-owned.
+    unsafe { drop(list) };
 }
 
 pub(crate) fn finish_slot(kind: i32, path: &CStr) -> Option<&CStr> {
@@ -632,40 +739,41 @@ pub(crate) unsafe fn visit_settings(ui: &Inspector, fields: &[Setting]) -> bool 
         pass.failed.set(true);
         return false;
     };
-    if pass.changes.is_null() {
-        // SAFETY: the caller lends a separate fields object. No borrowed
-        // labels or defaults are stored in the resulting description.
-        unsafe {
-            common_fields(
-                pass.first.get(),
-                PlanEdit::from_raw(pass.fields),
-                &rows,
-                PlanRef::from_raw(ui.target),
-                PlanRef::from_raw(ui.defaults),
-            );
+    match &pass.mode {
+        VisitMode::Collect(fields) => {
+            // Never enter an inspector while its output table is borrowed.
+            let Ok(mut table) = fields.try_borrow_mut() else {
+                pass.failed.set(true);
+                return false;
+            };
+            // SAFETY: the descriptor sources are unchanged until we return.
+            // common_fields copies values and cannot send window messages.
+            unsafe {
+                common_fields(
+                    pass.first.get(),
+                    table.edit(),
+                    &rows,
+                    PlanRef::from_raw(ui.target),
+                    PlanRef::from_raw(ui.defaults),
+                );
+            }
+            false
         }
-        return false;
+        VisitMode::Apply(changes) => {
+            // Resolve all names before changing any value in the target.
+            let valid = changes
+                .iter()
+                .all(|change| change.key.as_c_str() == c"$layer" || change.matches(&rows));
+            std::mem::drop(rows);
+            // SAFETY: the caller owns the target. No choices, defaults or
+            // descriptor labels are needed while it is being written.
+            let ok = valid && apply_fields(changes, unsafe { PlanEdit::from_raw(ui.target) });
+            if !ok {
+                pass.failed.set(true);
+            }
+            ok
+        }
     }
-    // Check every field before assigning any value. Copy the edits so a
-    // replacement cannot invalidate a later path, label or option list.
-    let Some(changes) = (unsafe {
-        property_changes(
-            PlanRef::from_raw(pass.fields),
-            PlanRef::from_raw(pass.changes),
-        )
-    }) else {
-        pass.failed.set(true);
-        return false;
-    };
-    let valid = changes
-        .iter()
-        .all(|change| change.key.as_c_str() == c"$layer" || change.matches(&rows));
-    std::mem::drop(rows);
-    if !valid || !apply_fields(&changes, unsafe { PlanEdit::from_raw(ui.target) }) {
-        pass.failed.set(true);
-        return false;
-    }
-    true
 }
 
 /// # Safety
@@ -684,112 +792,143 @@ pub unsafe extern "C" fn visit_fields(ui: *mut Inspector) -> bool {
     unsafe { visit_settings(&ui, fields) }
 }
 
-// A group of default settings can share the same inspectors and validators as
-// individual edits. Let their caller commit the whole group in one undo step.
+#[derive(Clone, Copy)]
+pub(crate) enum PropertySource<'a> {
+    Defaults(&'a CStr),
+    Placement(i32),
+}
 
+impl PropertySource<'_> {
+    /// # Safety
+    /// The editor thread must have an initialized drawing and tool state.
+    /// The source key must remain valid for the entire synchronous command.
+    unsafe fn run(self, mode: VisitMode) -> Option<VisitMode> {
+        if !editor_available() || visiting_specs() {
+            return None;
+        }
+        let pass = Rc::new(Visit {
+            mode,
+            first: Cell::new(true),
+            ..Default::default()
+        });
+        let registration = Registration::enter(&pass)?;
+        let _busy = EditorGuard::enter();
+        // SAFETY: registration routes the inspector into our local pass.
+        // No draft or table is borrowed while dispatching the command.
+        unsafe {
+            match self {
+                Self::Defaults(key) => default_editor(key.as_ptr().cast_mut()),
+                Self::Placement(cmd) => match cmd {
+                    NEW_WALL_OPTIONS => {
+                        wall_command(cmd);
+                    }
+                    NEW_OPENING_OPTIONS => {
+                        opening_command(cmd);
+                    }
+                    NEW_BEAM_OPTIONS => {
+                        structure_command(cmd);
+                    }
+                    NEW_DECK_OPTIONS => {
+                        deck_command(cmd);
+                    }
+                    NEW_STAIR_OPTIONS => {
+                        stair_command(cmd);
+                    }
+                    NEW_ROOF_OPTIONS => {
+                        roof_command(cmd);
+                    }
+                    NEW_SITE_OPTIONS => {
+                        site_command(cmd);
+                    }
+                    MAT_OPTIONS => {
+                        painter_command(cmd);
+                    }
+                    _ => return None,
+                },
+            }
+        }
+        std::mem::drop(registration);
+        let pass = Rc::try_unwrap(pass).ok()?;
+        if !pass.visited.get() || pass.failed.get() {
+            return None;
+        }
+        if !pass.mode.collecting() {
+            match self {
+                Self::Defaults(_) if !pass.applied.get() => return None,
+                Self::Placement(NEW_SITE_OPTIONS) if pass.applied.get() => {
+                    // SAFETY: the site command edits the active drawing.
+                    unsafe { changed(true) };
+                }
+                _ => {}
+            }
+        }
+        Some(pass.mode)
+    }
+
+    /// # Safety
+    /// Run on the editor thread with the requested section available.
+    pub(crate) unsafe fn collect(self) -> Option<json::Owned> {
+        unsafe { self.run(VisitMode::default()) }?.into_table()
+    }
+
+    /// # Safety
+    /// Run on the editor thread. The original fields and changes must be
+    /// independent of the active plan and any windows the command updates.
+    pub(crate) unsafe fn apply(self, fields: PlanRef<'_>, changes: PlanRef<'_>) -> bool {
+        let Some(edits) = property_changes(fields, changes) else {
+            return false;
+        };
+        unsafe { self.run(VisitMode::Apply(edits)) }.is_some()
+    }
+
+    /// # Safety
+    /// A read pass needs an exclusive fields object until return. For an
+    /// edit the caller lends both objects only until their values are copied.
+    unsafe fn native_visit(self, fields: *mut Json, changes: *mut Json) -> bool {
+        if !editor_available() || visiting_specs() || fields.is_null() {
+            return false;
+        }
+        // SAFETY: snapshot existing entries before dispatch. A group of
+        // default settings may share validators and one undo transaction.
+        let Some(mode) = (unsafe {
+            VisitMode::from_fields(PlanRef::from_raw(fields), PlanRef::from_raw(changes))
+        }) else {
+            return false;
+        };
+        let Some(result) = (unsafe { self.run(mode) }) else {
+            return false;
+        };
+        if let Some(table) = result.into_table() {
+            // SAFETY: a collection pass publishes to the supplied root only
+            // after all temporary callbacks and borrowed rows have expired.
+            return unsafe { PlanEdit::from_raw(fields) }.replace_contents(table);
+        }
+        true
+    }
+}
+
+/// # Safety
+/// Supply a terminated section key and a live fields object. For collection,
+/// grant exclusive access to fields. Otherwise lend a readable edits object.
 #[no_mangle]
 pub unsafe extern "C" fn visit_defaults(
     key: *mut i8,
     fields: *mut Json,
     changes: *mut Json,
 ) -> bool {
-    if visiting_specs() || fields.is_null() {
+    if key.is_null() {
         return false;
     }
-    {
-        let mut i: i32 = 0;
-        while i < count(changes) {
-            {
-                let change: *mut Json = at(changes, i);
-                if !legal(
-                    PlanRef::from_raw(get(fields, (*change).key)),
-                    PlanRef::from_raw(change),
-                ) {
-                    return false;
-                }
-            }
-            i += 1;
-        }
-    }
-    let pass = Rc::new(Visit {
-        fields,
-        changes,
-        first: Cell::new(true),
-        ..Default::default()
-    });
-    let Some(registration) = Registration::enter(&pass) else {
-        return false;
-    };
-    default_editor(key);
-    std::mem::drop(registration);
-    return pass.visited.get() && !pass.failed.get() && (changes.is_null() || pass.applied.get());
+    // SAFETY: own the key before invoking a section that may change defaults.
+    let key = unsafe { CStr::from_ptr(key) }.to_owned();
+    unsafe { PropertySource::Defaults(&key).native_visit(fields, changes) }
 }
 
-// These inspectors edit the next placement or painter, outside plan history.
-
+/// # Safety
+/// The same field and change ownership rules as visit_defaults apply.
 #[no_mangle]
 pub unsafe extern "C" fn visit_placement(cmd: i32, fields: *mut Json, changes: *mut Json) -> bool {
-    if visiting_specs() || fields.is_null() {
-        return false;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(changes) {
-            {
-                let change: *mut Json = at(changes, i);
-                if !legal(
-                    PlanRef::from_raw(get(fields, (*change).key)),
-                    PlanRef::from_raw(change),
-                ) {
-                    return false;
-                }
-            }
-            i += 1;
-        }
-    }
-    let pass = Rc::new(Visit {
-        fields,
-        changes,
-        first: Cell::new(true),
-        ..Default::default()
-    });
-    let Some(registration) = Registration::enter(&pass) else {
-        return false;
-    };
-    'cases2: {
-        match cmd {
-            NEW_WALL_OPTIONS => {
-                wall_command(cmd);
-            }
-            NEW_OPENING_OPTIONS => {
-                opening_command(cmd);
-            }
-            NEW_BEAM_OPTIONS => {
-                structure_command(cmd);
-            }
-            NEW_DECK_OPTIONS => {
-                deck_command(cmd);
-            }
-            NEW_STAIR_OPTIONS => {
-                stair_command(cmd);
-            }
-            NEW_ROOF_OPTIONS => {
-                roof_command(cmd);
-            }
-            NEW_SITE_OPTIONS => {
-                site_command(cmd);
-            }
-            MAT_OPTIONS => {
-                painter_command(cmd);
-            }
-            _ => {}
-        }
-    }
-    std::mem::drop(registration);
-    if cmd == NEW_SITE_OPTIONS && !changes.is_null() && pass.applied.get() && !pass.failed.get() {
-        changed(true);
-    }
-    return pass.visited.get() && !pass.failed.get();
+    unsafe { PropertySource::Placement(cmd).native_visit(fields, changes) }
 }
 
 unsafe fn lookup(p: *mut Json, group: *mut i8, index: i32, o: *mut Json) -> *mut Json {
@@ -906,10 +1045,18 @@ unsafe fn visit_selection(
     changes: *mut Json,
     retained: *mut *mut Json,
 ) -> *mut Json {
-    let n: i32 = selection_count();
-    if n == 0 || visiting_specs() {
-        return null_mut::<Json>();
+    if !editor_available() || visiting_specs() {
+        return null_mut();
     }
+    let n = selection_count();
+    if n == 0 {
+        return null_mut();
+    }
+    let Some(mode) = VisitMode::from_fields(PlanRef::from_raw(fields), PlanRef::from_raw(changes))
+    else {
+        return null_mut();
+    };
+    let _busy = EditorGuard::enter();
     let original = plan();
     let Some(mut owned_trial) = PlanRef::from_raw(original).duplicate() else {
         return null_mut();
@@ -923,21 +1070,15 @@ unsafe fn visit_selection(
     app().view.set(PLAN_VIEW);
     reset_wiring();
     let pass = Rc::new(Visit {
-        fields,
-        changes,
-        materials: Some(RefCell::new(json::Owned::empty_object())),
+        mode,
+        materials: Some(MaterialLists::default()),
         ..Default::default()
     });
     // The editor snapshot also restores the original drawing on early exit.
     let Some(registration) = Registration::enter(&pass) else {
         return null_mut();
     };
-    let has_edits: bool = count(changes)
-        > (if !get(changes, c"$layer".as_ptr().cast_mut()).is_null() {
-            1
-        } else {
-            0
-        });
+    let collecting = pass.mode.collecting();
     let first_group: *mut i8 =
         if saved.original().sel.get() == saved.original().preview_member.get() {
             c"framingMembers".as_ptr().cast_mut()
@@ -960,13 +1101,11 @@ unsafe fn visit_selection(
                 } else {
                     entity_position(original, before, &raw mut index)
                 };
-                if changes.is_null()
+                if collecting
                     && i != 0
-                    && (count(fields) == 0 || !(strcmp(group, first_group) == 0))
+                    && (pass.mode.no_fields() || !(strcmp(group, first_group) == 0))
                 {
-                    while count(fields) != 0 {
-                        remove_at(fields, count(fields) - 1);
-                    }
+                    pass.mode.clear_fields();
                     break 'cycle1;
                 }
                 let curve: *mut i8 = if strcmp(group, c"walls".as_ptr().cast_mut()) == 0 {
@@ -979,7 +1118,7 @@ unsafe fn visit_selection(
                     continue 'cycle1;
                 }
                 let mut o: *mut Json = null_mut::<Json>();
-                if (live as i32) != 0 && !changes.is_null() {
+                if (live as i32) != 0 && !collecting {
                     let mut m: Timber = Timber::default();
                     o = null_mut::<Json>();
                     if (read_timber(trial, before, &raw mut m) as i32) != 0 && !m.parent.is_null() {
@@ -1004,30 +1143,25 @@ unsafe fn visit_selection(
                 pass.first.set(i == 0);
                 pass.visited.set(false);
                 pass.applied.set(false);
-                if !changes.is_null() && !get(changes, c"$layer".as_ptr().cast_mut()).is_null() {
+                if let Some(layer) = pass.mode.layer() {
                     if (*curve) != 0 {
                         select_curve(o);
                     }
                     {
                         let mut j: i32 = 0;
                         while j < selection_count() {
-                            assign_layer(
-                                selected_at(j),
-                                text(changes, c"$layer".as_ptr().cast_mut()),
-                            );
+                            assign_layer(selected_at(j), layer.as_ptr().cast_mut());
                             j += 1;
                         }
                     }
                     select_one(o);
                 }
-                if changes.is_null() || (has_edits as i32) != 0 {
+                if pass.mode.needs_inspector() {
                     single_properties(SPEC);
-                    if changes.is_null() && !pass.visited.get() {
-                        while count(fields) != 0 {
-                            remove_at(fields, count(fields) - 1);
-                        }
+                    if collecting && !pass.visited.get() {
+                        pass.mode.clear_fields();
                     }
-                    if !changes.is_null() && (!pass.visited.get() || !pass.applied.get()) {
+                    if !collecting && (!pass.visited.get() || !pass.applied.get()) {
                         pass.failed.set(true);
                     }
                 }
@@ -1039,6 +1173,14 @@ unsafe fn visit_selection(
     std::mem::drop(saved);
     if pass.failed.get() {
         return null_mut();
+    }
+    let Ok(pass) = Rc::try_unwrap(pass) else {
+        return null_mut();
+    };
+    if let Some(table) = pass.mode.into_table() {
+        if !PlanEdit::from_raw(fields).replace_contents(table) {
+            return null_mut();
+        }
     }
     owned_trial.into_raw()
 }
@@ -1548,4 +1690,80 @@ mod shared_fields {
             assert!(inspector_rows(&ui).is_none());
         }
     }
+}
+
+#[test]
+fn material_list_reentry_preserves_earlier_borrows_and_distinguishes_clear_values() {
+    let lists = MaterialLists::default();
+    let key = (Some(c"Default".to_owned()), Some(c"one".to_owned()));
+    let mut nested = null_mut();
+    let outer = lists.choices(key.clone(), || {
+        nested = lists.choices(key.clone(), json::Owned::empty_array);
+        assert!(lists.owns(nested));
+        json::Owned::empty_array()
+    });
+    let other = lists.choices(
+        (key.0.clone(), Some(c"two".to_owned())),
+        json::Owned::empty_array,
+    );
+    assert_eq!(outer, nested);
+    assert_ne!(outer, other);
+    assert_eq!(lists.choices(key, || unreachable!()), nested);
+    assert!(lists.owns(nested) && lists.owns(other));
+}
+
+#[test]
+fn property_visit_uses_a_private_table_and_rejects_a_mismatched_second_field() {
+    let mut source = json::Owned::empty_object();
+    let a = Setting {
+        path: c"a".as_ptr().cast_mut(),
+        page: wide_ptr!("Group"),
+        label: wide_ptr!("First"),
+        type_: INTEGER,
+        ..Setting::EMPTY
+    };
+    let mut b = Setting {
+        path: c"b".as_ptr().cast_mut(),
+        page: wide_ptr!("Group"),
+        label: wide_ptr!("Second"),
+        type_: INTEGER,
+        ..Setting::EMPTY
+    };
+    let collect = Rc::new(Visit {
+        first: Cell::new(true),
+        ..Default::default()
+    });
+    let active = Registration::enter(&collect).unwrap();
+    let mut ui = Inspector {
+        target: source.as_mut_ptr(),
+        ..Default::default()
+    };
+    // SAFETY: the descriptors point to static strings and the target
+    // remains exclusive for each visit.
+    unsafe {
+        assert!(!visit_settings(&ui, &[a, b]));
+    }
+    assert!(collect.visited.get() && !collect.failed.get());
+    std::mem::drop(active);
+    let fields = Rc::try_unwrap(collect)
+        .ok()
+        .unwrap()
+        .mode
+        .into_table()
+        .unwrap();
+    let changes = json::Owned::from_bytes(br#"{"a":1,"b":2}"#).unwrap();
+    let mode = VisitMode::from_fields(fields.view(), changes.view()).unwrap();
+    std::mem::drop((fields, changes));
+    let pass = Rc::new(Visit {
+        mode,
+        ..Default::default()
+    });
+    let _registered = Registration::enter(&pass).unwrap();
+    b.label = wide_ptr!("Different");
+    ui.target = source.as_mut_ptr();
+    unsafe {
+        assert!(!visit_settings(&ui, &[a, b]));
+    }
+    assert!(pass.failed.get());
+    assert_eq!(source.view().count(), 0);
 }
