@@ -1034,58 +1034,78 @@ impl DxfWriter {
         if !self.ready() {
             return false;
         }
-        let e = shape.element;
         self.select_layer(if shape.layer.is_empty() {
             c"0"
         } else {
             shape.layer
         });
         let dash = stroke_code(shape.dash);
-        let width = if e.weight < 0. { 0.75 } else { e.weight / 25. };
-        let ink = from_rgb(if shape.owner.flag(c"mono") {
-            cad_paper_color(e.color, e.fill, true)
+        let width = if shape.weight < 0. {
+            0.75
         } else {
-            e.color
+            shape.weight / 25.
+        };
+        let ink = from_rgb(if shape.owner.flag(c"mono") {
+            cad_paper_color(shape.color, shape.fill, true)
+        } else {
+            shape.color
         });
-        let (stroke, fill) = if e.fill {
+        let (stroke, fill) = if shape.fill {
             (u32::MAX, ink)
         } else {
             (ink, u32::MAX)
         };
-        match e.kind {
-            IMPORT_PATH if e.hatch => self.pattern(shape.points, ink, e.angle, e.spacing, false),
-            IMPORT_PATH => self.path(
-                shape.points,
-                e.closed || e.fill,
+        match shape.geometry {
+            ImportedGeometry::Path {
+                points,
+                hatch: Some((angle, spacing)),
+            } => self.pattern(points, ink, angle, spacing, false),
+            ImportedGeometry::Path {
+                points,
+                hatch: None,
+            } => self.path(
+                points,
+                shape.closed || shape.fill,
                 stroke,
                 fill,
                 width,
-                if e.fill { 0 } else { dash },
+                if shape.fill { 0 } else { dash },
             ),
-            IMPORT_CIRCLE | IMPORT_ARC => {
-                let sweep = if e.kind == IMPORT_CIRCLE {
-                    std::f64::consts::TAU
-                } else {
-                    e.sweep
-                };
+            ImportedGeometry::Curve {
+                center,
+                radius,
+                angle,
+                sweep,
+                full,
+            } => {
                 self.circle(
-                    e.anchor, e.radius, e.angle, sweep, stroke, fill, width, dash,
+                    center,
+                    radius,
+                    angle,
+                    if full { std::f64::consts::TAU } else { sweep },
+                    stroke,
+                    fill,
+                    width,
+                    dash,
                 );
             }
-            IMPORT_POINT => self.spot(e.anchor, ink),
-            IMPORT_LABEL => {
+            ImportedGeometry::Point { center, .. } => self.spot(center, ink),
+            ImportedGeometry::Label {
+                anchor,
+                angle,
+                height,
+            } => {
                 let (align, base) = cad_alignment(shape.source);
                 self.caption(
-                    e.anchor,
+                    anchor,
                     shape.source.text(c"s"),
-                    e.height,
-                    e.angle,
+                    height,
+                    angle,
                     ink,
                     align,
                     base,
                 );
             }
-            _ => {}
         }
         self.ready()
     }
@@ -1132,13 +1152,35 @@ pub unsafe extern "C" fn dxf_primitive(w: *mut DxfWriter, e: *const ImportElemen
     // SAFETY: all borrowed fields are read synchronously and none are retained.
     unsafe {
         let e = &*e;
-        let shape = ImportedShape {
-            element: e,
-            points: if e.kind == IMPORT_PATH {
-                native_points(e.points, e.n)
-            } else {
-                &[]
+        let geometry = match e.kind {
+            IMPORT_PATH => ImportedGeometry::Path {
+                points: native_points(e.points, e.n),
+                hatch: e.hatch.then_some((e.angle, e.spacing)),
             },
+            IMPORT_POINT => ImportedGeometry::Point {
+                center: e.anchor,
+                radius: e.radius,
+            },
+            IMPORT_LABEL => ImportedGeometry::Label {
+                anchor: e.anchor,
+                angle: e.angle,
+                height: e.height,
+            },
+            IMPORT_CIRCLE | IMPORT_ARC => ImportedGeometry::Curve {
+                center: e.anchor,
+                radius: e.radius,
+                angle: e.angle,
+                sweep: e.sweep,
+                full: e.kind == IMPORT_CIRCLE,
+            },
+            _ => return (*w).ready(),
+        };
+        let shape = ImportedShape {
+            geometry,
+            color: e.color,
+            weight: e.weight,
+            closed: e.closed,
+            fill: e.fill,
             source: PlanRef::from_raw(e.source),
             owner: PlanRef::from_raw(e.owner),
             layer: if e.layer.is_null() {

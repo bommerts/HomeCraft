@@ -21905,6 +21905,24 @@ static bool visit_test(void *ctx, const ImportElement *e) {
         counts[7]++;
     return true;
 }
+typedef struct {
+    Json *plan;
+    int left, calls;
+} NestedImport;
+
+static bool visit_nested_import(void *context, const ImportElement *e) {
+    NestedImport *nested = context;
+    CHECK(++nested->calls == 1 && nested->left == 2);
+    CHECK(e->kind == IMPORT_PATH && e->n == 3 && e->points);
+    V before[3];
+    memcpy(before, e->points, sizeof(before));
+    int counts[8] = {0};
+    CHECK(!visit_import(nested->plan, e->owner, false, &nested->left, visit_test, counts));
+    CHECK(nested->left == 0 && counts[IMPORT_PATH] == 1 && counts[IMPORT_CIRCLE] == 1);
+    CHECK(!memcmp(before, e->points, sizeof(before)));
+    return true;
+}
+
 static void test_cad_imports(void) {
 
     Json *root = node(ARRAY), *child = root;
@@ -21978,6 +21996,9 @@ static void test_cad_imports(void) {
           counts[5] == 1 && counts[6] == 1 && counts[7] == 1);
     left = 4;
     CHECK(!visit_import(p, o, false, &left, visit_test, counts) && left == 0);
+    NestedImport nested = {p, 3, 0};
+    CHECK(!visit_import(p, o, false, &nested.left, visit_nested_import, &nested));
+    CHECK(nested.left == 0 && nested.calls == 1);
     CHECK(pick_plan(v(162, 70), false, false) == o && !pick_plan(v(162, 190), false, false));
     CHECK(pick_plan(v(260, 135), false, false) == o);
     V snap = snap_position(v(221, 96), false, false, false, false);

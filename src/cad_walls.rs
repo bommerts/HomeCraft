@@ -662,13 +662,17 @@ fn collect_path(
     segments: &mut Segments,
     include: &[bool],
     layer: usize,
-    e: &ImportElement,
-    points: &[V],
+    geometry: ImportedGeometry<'_>,
+    closed: bool,
 ) -> bool {
-    if e.kind != IMPORT_PATH || e.hatch || include.get(layer) != Some(&true) {
+    let ImportedGeometry::Path {
+        points,
+        hatch: None,
+    } = geometry
+    else {
         return true;
-    }
-    segments.add_path(points, e.closed)
+    };
+    include.get(layer) != Some(&true) || segments.add_path(points, closed)
 }
 
 /// # Safety
@@ -702,28 +706,30 @@ unsafe fn selected_segments() -> Segments {
     segments
 }
 
-/// # Safety
-/// `imported` must be a drawing in the current plan, and `options` a live tree.
-unsafe fn imported_segments(imported: *mut Json, options: *mut Json) -> Segments {
+fn imported_segments(
+    drawing: PlanRef<'_>,
+    imported: PlanRef<'_>,
+    options: PlanRef<'_>,
+) -> Segments {
     let mut segments = Segments::default();
-    let layers = PlanRef::from_raw(cad_source_data(plan(), imported)).field(c"layers");
+    let layers = imported_source(drawing, imported).field(c"layers");
     if layers.count() > IMPORT_LAYER_LIMIT {
         segments.too_many = true;
         return segments;
     }
     let include: Vec<bool> = (0..layers.count())
-        .map(|i| !cad_layer_hidden(options, layers.at(i).text(c"name").as_ptr().cast_mut()))
+        .map(|i| !layer_hidden(options, layers.at(i).text(c"name")))
         .collect();
     if include.is_empty() {
         return segments;
     }
-    let complete = visit_drawing(plan(), imported, false, null_mut(), |shape| {
+    let complete = visit_drawing(drawing, imported, false, None, |shape| {
         collect_path(
             &mut segments,
             &include,
             shape.source.num(c"l") as usize,
-            shape.element,
-            shape.points,
+            shape.geometry,
+            shape.closed,
         )
     });
     if !complete {
@@ -832,7 +838,11 @@ impl LineSource {
         self.segments = if self.imported.is_null() {
             selected_segments()
         } else {
-            imported_segments(self.imported, self.options.0)
+            imported_segments(
+                PlanRef::from_raw(plan()),
+                PlanRef::from_raw(self.imported),
+                PlanRef::from_raw(self.options.0),
+            )
         };
     }
 
@@ -1578,23 +1588,20 @@ mod tests {
     #[test]
     fn imported_paths_follow_their_layer() {
         let points = [v(0.0, 0.0), v(10.0, 0.0), v(10.0, 10.0)];
-        let mut e = ImportElement {
-            kind: IMPORT_PATH,
-            closed: true,
-            ..Default::default()
-        };
-        let visit = |e: &mut ImportElement, include: &[bool]| {
+        let visit = |closed, hatch, include: &[bool]| {
             let mut segments = Segments::default();
-            assert!(collect_path(&mut segments, include, 0, e, &points));
+            let geometry = ImportedGeometry::Path {
+                points: &points,
+                hatch,
+            };
+            assert!(collect_path(&mut segments, include, 0, geometry, closed));
             segments.lines.len()
         };
-        assert_eq!(visit(&mut e, &[true]), 3);
-        assert_eq!(visit(&mut e, &[false]), 0);
-        assert_eq!(visit(&mut e, &[]), 0);
-        e.closed = false;
-        assert_eq!(visit(&mut e, &[true]), 2);
-        e.hatch = true;
-        assert_eq!(visit(&mut e, &[true]), 0);
+        assert_eq!(visit(true, None, &[true]), 3);
+        assert_eq!(visit(true, None, &[false]), 0);
+        assert_eq!(visit(true, None, &[]), 0);
+        assert_eq!(visit(false, None, &[true]), 2);
+        assert_eq!(visit(false, Some((0., 1.)), &[true]), 0);
     }
 
     #[test]

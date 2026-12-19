@@ -3515,7 +3515,24 @@ mod canvas {
             paint(self);
             self.0.dash = previous;
         }
-        fn writer(&mut self) -> Option<&mut DxfWriter> {
+        pub(super) fn sample_layer(&mut self, layer: &CStr) {
+            if !self.0.samples.is_null() && !layer.is_empty() {
+                // SAFETY: this pass owns the separate sample tree. The
+                // selection points into it only until the pass finishes.
+                let mut samples = unsafe { PlanEdit::from_raw(self.0.samples) };
+                self.0.sample = samples.ensure_object(layer).as_mut_ptr();
+            }
+        }
+
+        pub(super) fn selection_outline(&mut self, points: &[V]) {
+            let previous = std::mem::replace(&mut self.0.selected, false);
+            self.with_dash(1, |canvas| {
+                canvas.closed(points, PALETTE.get().line, u32::MAX, 1)
+            });
+            self.0.selected = previous;
+        }
+
+        pub(super) fn writer(&mut self) -> Option<&mut DxfWriter> {
             // SAFETY: the active writer belongs exclusively to this pass.
             // The borrow ends before the canvas can issue another draw.
             unsafe { self.0.writer.as_mut() }
@@ -5486,180 +5503,128 @@ fn hatch_lines(
     true
 }
 
-unsafe fn imported_primitive(d: *mut Draw, shape: ImportedShape<'_>) -> bool {
-    if let Some(writer) = (*d).writer.as_mut() {
+fn imported_primitive(
+    canvas: &mut PlanCanvas<'_>,
+    drawing: PlanRef<'_>,
+    shape: ImportedShape<'_>,
+) -> bool {
+    if let Some(writer) = canvas.writer() {
         return writer.primitive(shape);
     }
-    let e = shape.element;
-    let mapped = shape.mapped.as_ptr().cast_mut();
-    if !(*d).samples.is_null() && !shape.mapped.is_empty() {
-        (*d).sample = ensure((*d).samples, mapped, OBJECT);
-    }
-    if (*d).dc.is_null() && !(*d).measuring && layer_locked(mapped) {
+    canvas.sample_layer(shape.mapped);
+    if !canvas.on_dc()
+        && !canvas.measuring()
+        && !shape.mapped.is_empty()
+        && drawing.field(c"layerLocks").flag(shape.mapped)
+    {
         return true;
     }
-    let ink = rgb(cad_paper_color(e.color, e.fill, shape.owner.flag(c"mono")));
-    let weight = clamp(round(e.weight / 25.0), 1.0, 3.0) as i32;
-    let saved = (*d).dash;
-    (*d).dash = if e.fill { 0 } else { cad_stroke(shape.dash) };
-    'cases1: {
-        match e.kind {
-            IMPORT_PATH => {
-                if e.hatch {
-                    PlanCanvas::bind(&mut *d).hatch(shape.points, e.angle, e.spacing, ink);
-                } else {
-                    path(
-                        d,
-                        shape.points,
-                        (e.closed as i32) != 0 || (e.fill as i32) != 0,
-                        if (e.fill as i32) != 0 {
-                            4294967295u32
-                        } else {
-                            ink
-                        },
-                        if (e.fill as i32) != 0 {
-                            ink
-                        } else {
-                            4294967295u32
-                        },
-                        weight,
-                    );
-                }
+    let ink = rgb(cad_paper_color(
+        shape.color,
+        shape.fill,
+        shape.owner.flag(c"mono"),
+    ));
+    let weight = clamp(round(shape.weight / 25.), 1., 3.) as i32;
+    let (edge, fill) = if shape.fill {
+        (u32::MAX, ink)
+    } else {
+        (ink, u32::MAX)
+    };
+    let dash = if shape.fill {
+        0
+    } else {
+        cad_stroke(shape.dash)
+    };
+    canvas.with_dash(dash, |canvas| match shape.geometry {
+        ImportedGeometry::Path {
+            points,
+            hatch: Some((angle, spacing)),
+        } => canvas.hatch(points, angle, spacing, ink),
+        ImportedGeometry::Path {
+            points,
+            hatch: None,
+        } => canvas.path(points, shape.closed || shape.fill, edge, fill, weight),
+        ImportedGeometry::Curve {
+            center,
+            radius,
+            angle,
+            sweep,
+            full,
+        } => {
+            let sweep = if full { std::f64::consts::TAU } else { sweep };
+            let mut n = clamp(
+                (sweep.abs() * (radius * app().zoom.get() * 0.5).sqrt()).ceil(),
+                if full { 24. } else { 4. },
+                256.,
+            ) as usize;
+            if full {
+                n = (n + 3) & !3;
             }
-            IMPORT_CIRCLE | IMPORT_ARC => {
-                let full: bool = e.kind == IMPORT_CIRCLE;
-                let mut q: [V; 257] = [V::default(); 257];
-                let sweep: f64 = if (full as i32) != 0 {
-                    (2.0f64 * 3.141592653589793f64)
-                } else {
-                    e.sweep
-                };
-                let mut n: i32 = clamp(
-                    ceil(fabs(sweep) * sqrt(e.radius * app().zoom.get() * 0.5f64)),
-                    (if (full as i32) != 0 { 24 } else { 4 }) as f64,
-                    256.0f64,
-                ) as i32;
-                if full {
-                    n = (n + 3) & (!3);
-                }
-                {
-                    let mut i: i32 = 0;
-                    while i <= n {
-                        q[i as usize] = add(
-                            e.anchor,
-                            rotate(
-                                v(e.radius, 0.0f64),
-                                e.angle + (sweep * (i as f64)) / (n as f64),
-                            ),
-                        );
-                        i += 1;
-                    }
-                }
-                path(
-                    d,
-                    vertex_prefix(&q, if (full as i32) != 0 { n } else { (n + 1) }),
-                    full,
-                    if (e.fill as i32) != 0 {
-                        4294967295u32
-                    } else {
-                        ink
-                    },
-                    if (e.fill as i32) != 0 {
-                        ink
-                    } else {
-                        4294967295u32
-                    },
-                    weight,
+            let mut q = [V::default(); 257];
+            let points = &mut q[..n + usize::from(!full)];
+            for (i, point) in points.iter_mut().enumerate() {
+                *point = add(
+                    center,
+                    rotate(v(radius, 0.), angle + sweep * i as f64 / n as f64),
                 );
-                break 'cases1;
             }
-            IMPORT_LABEL => {
-                let height: f64 = e.height / 0.72f64;
-                if (height * tool_zoom() < 2.5f64 && !app().printing.get()) || height <= 0.0f64 {
-                    break 'cases1;
-                }
-                let (align, base) = cad_alignment(shape.source);
-                let offset = (f64::from(base) - 1.0) * 0.5;
-                let size = clamp(round(height * tool_zoom()), 1.0, 4096.0) as i32;
-                for (line, bytes) in label_lines(shape.source.text(c"s")).enumerate() {
-                    let mut label = [0i8; 1024];
-                    for (dst, &src) in label.iter_mut().zip(bytes) {
-                        *dst = src as i8;
-                    }
-                    let delta = v(0.0, (line as f64 * 1.2 + offset) * height);
-                    let pos = add(e.anchor, rotate(delta, e.angle));
-                    PlanCanvas::bind(&mut *d).caption(
-                        pos,
-                        fixed_cstr(&label),
-                        size,
-                        ink,
-                        e.angle,
-                        false,
-                        false,
-                        false,
-                        align,
-                    );
-                }
-                break 'cases1;
-            }
-            IMPORT_POINT => {
-                disk_plan(d, e.anchor, e.radius, ink, ink, 1);
-            }
-            _ => {}
+            canvas.path(points, full, edge, fill, weight);
         }
-    }
-    (*d).dash = saved;
-    return true;
+        ImportedGeometry::Label {
+            anchor,
+            height,
+            angle,
+        } => {
+            let height = height / 0.72;
+            if (height * tool_zoom() < 2.5 && !app().printing.get()) || height <= 0.0 {
+                return;
+            }
+            let (align, base) = cad_alignment(shape.source);
+            let offset = (f64::from(base) - 1.0) * 0.5;
+            let size = clamp(round(height * tool_zoom()), 1.0, 4096.0) as i32;
+            for (line, bytes) in label_lines(shape.source.text(c"s")).enumerate() {
+                let label = CString::new(bytes).unwrap_or_default();
+                let delta = v(0.0, (line as f64 * 1.2 + offset) * height);
+                let pos = add(anchor, rotate(delta, angle));
+                canvas.caption(pos, &label, size, ink, angle, false, false, false, align);
+            }
+        }
+        ImportedGeometry::Point { center, radius } => canvas.disk(center, radius, ink, ink, 1),
+    });
+    true
 }
 
-unsafe fn draw_import(d: *mut Draw, o: *mut Json, remaining: *mut i32) -> bool {
-    let complete = visit_drawing(plan(), o, true, remaining, |shape| {
-        imported_primitive(d, shape)
+fn draw_import(
+    canvas: &mut PlanCanvas<'_>,
+    drawing: PlanRef<'_>,
+    item: PlanRef<'_>,
+    remaining: Option<&mut i32>,
+) -> bool {
+    let complete = visit_drawing(drawing, item, true, remaining, |shape| {
+        imported_primitive(canvas, drawing, shape)
     });
-    let mut q: [V; 4] = [V::default(); 4];
-    if !(*d).dc.is_null()
-        && ((*d).selected as i32) != 0
-        && (import_outline(plan(), o, &raw mut q as *mut V) as i32) != 0
-    {
-        let selected0: bool = (*d).selected;
-        (*d).selected = false;
-        (*d).dash = 1;
-        path(d, &q, true, PALETTE.get().line, 4294967295u32, 1);
-        (*d).dash = 0;
-        (*d).selected = selected0;
+    if canvas.on_dc() && canvas.selected() {
+        if let Some(outline) = imported_outline(drawing, item) {
+            canvas.selection_outline(&outline);
+        }
     }
-    return complete;
+    complete
 }
 
 unsafe fn linework(d: *mut Draw) {
-    let nums = annotation_numbers(PlanRef::from_raw(plan()));
-    let mut remaining: i32 = IMPORT_DRAW_LIMIT;
-    let imports: *mut Json = get(plan(), c"cadImports".as_ptr().cast_mut());
+    let drawing = PlanRef::from_raw(plan());
+    let level = PlanRef::from_raw(floor_data()).id();
+    let nums = annotation_numbers(drawing);
+    let mut remaining = IMPORT_DRAW_LIMIT;
+    for item in drawing
+        .field(c"cadImports")
+        .children()
+        .filter(|item| item.is(c"levelId", level))
     {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(imports) {
-            {
-                let o: *mut Json = at(imports, i);
-                if !here(o) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                owner(d, o);
-                if !draw_import(
-                    d,
-                    o,
-                    (if (app().printing.get() as i32) != 0 {
-                        null_mut::<i32>()
-                    } else {
-                        (&raw mut remaining)
-                    }),
-                ) {
-                    break 'cycle1;
-                }
-            }
-            i += 1;
+        owner(d, item.as_ptr().cast_mut());
+        let budget = (!app().printing.get()).then_some(&mut remaining);
+        if !draw_import(&mut PlanCanvas::bind(&mut *d), drawing, item, budget) {
+            break;
         }
     }
     let blocks: *mut Json = get(plan(), c"cadBlocks".as_ptr().cast_mut());
@@ -13931,7 +13896,12 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     }
                     d.selected = true;
                     let mut remaining = IMPORT_DRAW_LIMIT;
-                    draw_import(&mut d, draft.as_mut_ptr(), &mut remaining);
+                    draw_import(
+                        &mut PlanCanvas::bind(&mut d),
+                        drawing,
+                        draft.view(),
+                        Some(&mut remaining),
+                    );
                     d.selected = false;
                 }
             } else if selected_item.has(c"def") && selected_item.has(c"at") {

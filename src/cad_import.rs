@@ -474,7 +474,7 @@ pub unsafe extern "C" fn place_import(
     return o;
 }
 
-fn layer_hidden(o: PlanRef<'_>, name: &CStr) -> bool {
+pub(crate) fn layer_hidden(o: PlanRef<'_>, name: &CStr) -> bool {
     o.field(c"hidden").children().any(|h| h.as_text() == name)
 }
 
@@ -560,14 +560,28 @@ pub unsafe extern "C" fn visit_import(
     let Some(visit) = visit else {
         return true;
     };
-    // SAFETY: the host supplies live inputs and borrows the element and
-    // its points read-only, only for the duration of each callback.
-    unsafe {
-        visit_drawing(p, imp, displayed, remaining, |shape| {
-            let mut element = *shape.element;
-            visit(ctx, &mut element)
-        })
-    }
+    // SAFETY: the plan is readable during setup. The callback may add
+    // unrelated rows to it, so retain only the import and its source.
+    let imported = unsafe { PlanRef::from_raw(imp) };
+    let plan = unsafe { PlanRef::from_raw(p) };
+    let data = imported_source(plan, imported).as_ptr().cast_mut();
+    let forced = import_override(plan, imported).map(CStr::to_owned);
+    let data = unsafe { PlanRef::from_raw(data) };
+    let styles = display_styles(plan, data, imported, forced.as_deref(), displayed);
+    walk_import(
+        data,
+        imported,
+        &styles,
+        |charge| {
+            // SAFETY: any budget loan ends before a potentially nested callback.
+            charge.allowed(unsafe { remaining.as_mut() })
+        },
+        |shape| {
+            let mut element = shape.as_native();
+            // SAFETY: points and strings are read-only for this synchronous call.
+            unsafe { visit(ctx, &mut element) }
+        },
+    )
 }
 
 /// The display and exporter use identical horizontal and vertical alignment.
@@ -609,55 +623,188 @@ pub(crate) fn label_lines(label: &CStr) -> impl Iterator<Item = &[u8]> {
     .take(512)
 }
 
-/// The vertex buffer is reused between visits, so it cannot escape the callback.
+/// Only paths have vertices. A borrowed path cannot outlive a visit because
+/// the next path can reuse the same vertex buffer.
+#[derive(Clone, Copy)]
+pub(crate) enum ImportedGeometry<'a> {
+    Path {
+        points: &'a [V],
+        hatch: Option<(f64, f64)>,
+    },
+    Curve {
+        center: V,
+        radius: f64,
+        angle: f64,
+        sweep: f64,
+        full: bool,
+    },
+    Point {
+        center: V,
+        radius: f64,
+    },
+    Label {
+        anchor: V,
+        angle: f64,
+        height: f64,
+    },
+}
+
 pub(crate) struct ImportedShape<'a> {
-    pub(crate) element: &'a ImportElement,
-    pub(crate) points: &'a [V],
+    pub(crate) geometry: ImportedGeometry<'a>,
     pub(crate) source: PlanRef<'a>,
     pub(crate) owner: PlanRef<'a>,
     pub(crate) layer: &'a CStr,
     pub(crate) mapped: &'a CStr,
     pub(crate) dash: &'a CStr,
+    pub(crate) color: u32,
+    pub(crate) weight: f64,
+    pub(crate) fill: bool,
+    pub(crate) closed: bool,
 }
 
-/// # Safety
-/// The plan, import and budget have the same requirements as visit_import.
-/// The callback must leave the import and its drawing data unchanged.
-pub(crate) unsafe fn visit_drawing(
-    p: *mut Json,
-    imp: *mut Json,
+impl ImportedShape<'_> {
+    fn as_native(&self) -> ImportElement {
+        let mut e = ImportElement {
+            source: self.source.as_ptr().cast_mut(),
+            owner: self.owner.as_ptr().cast_mut(),
+            layer: self.layer.as_ptr().cast_mut(),
+            mapped: self.mapped.as_ptr().cast_mut(),
+            dash: self.dash.as_ptr().cast_mut(),
+            color: self.color,
+            weight: self.weight,
+            closed: self.closed,
+            fill: self.fill,
+            ..Default::default()
+        };
+        match self.geometry {
+            ImportedGeometry::Path { points, hatch } => {
+                e.kind = IMPORT_PATH;
+                e.points = points.as_ptr().cast_mut();
+                // Paths come from pairs in a JSON array with an i32 count.
+                e.n = points.len() as i32;
+                if let Some((angle, spacing)) = hatch {
+                    e.hatch = true;
+                    e.angle = angle;
+                    e.spacing = spacing;
+                }
+            }
+            ImportedGeometry::Point { center, radius } => {
+                e.kind = IMPORT_POINT;
+                e.anchor = center;
+                e.radius = radius;
+            }
+            ImportedGeometry::Label {
+                anchor,
+                angle,
+                height,
+            } => {
+                e.kind = IMPORT_LABEL;
+                e.anchor = anchor;
+                e.angle = angle;
+                e.height = height;
+            }
+            ImportedGeometry::Curve {
+                center,
+                radius,
+                angle,
+                sweep,
+                full,
+            } => {
+                e.kind = if full { IMPORT_CIRCLE } else { IMPORT_ARC };
+                e.anchor = center;
+                e.radius = radius;
+                e.angle = angle;
+                e.sweep = sweep;
+            }
+        }
+        e
+    }
+}
+
+fn import_override<'a>(plan: PlanRef<'a>, imported: PlanRef<'_>) -> Option<&'a CStr> {
+    if plan.field(c"objectLayers").count() == 0 {
+        return None;
+    }
+    let (group, _) = entity_location(plan, imported)?;
+    assigned_layer(plan, group, imported, Some(c""))
+}
+
+fn display_styles<'a>(
+    plan: PlanRef<'_>,
+    data: PlanRef<'a>,
+    imported: PlanRef<'a>,
+    forced: Option<&'a CStr>,
     displayed: bool,
-    remaining: *mut i32,
+) -> Vec<CadDisplay<'a>> {
+    data.field(c"layers")
+        .children()
+        .map(|layer| {
+            let name = layer.text(c"name");
+            let mapped = forced.unwrap_or_else(|| mapped_layer(imported, name));
+            CadDisplay {
+                name,
+                mapped,
+                dash: layer.text(c"dash"),
+                rgb: parse_color(layer.text(c"color").to_bytes(), true).unwrap_or(2039583),
+                weight: layer.number(c"lw", -1.0),
+                on: !displayed
+                    || (!layer_hidden(imported, name) && layer_visible(plan, mapped, false)),
+            }
+        })
+        .collect()
+}
+
+enum Charge {
+    Check,
+    Consume,
+}
+
+impl Charge {
+    fn allowed(self, remaining: Option<&mut i32>) -> bool {
+        let Some(left) = remaining else { return true };
+        if *left <= 0 {
+            return false;
+        }
+        if matches!(self, Self::Consume) {
+            *left -= 1
+        }
+        true
+    }
+}
+
+pub(crate) fn visit_drawing(
+    plan: PlanRef<'_>,
+    imported: PlanRef<'_>,
+    displayed: bool,
+    mut remaining: Option<&mut i32>,
+    visit: impl FnMut(ImportedShape<'_>) -> bool,
+) -> bool {
+    let data = imported_source(plan, imported);
+    let styles = display_styles(
+        plan,
+        data,
+        imported,
+        import_override(plan, imported),
+        displayed,
+    );
+    walk_import(
+        data,
+        imported,
+        &styles,
+        |charge| charge.allowed(remaining.as_deref_mut()),
+        visit,
+    )
+}
+
+fn walk_import(
+    data: PlanRef<'_>,
+    imported: PlanRef<'_>,
+    styles: &[CadDisplay<'_>],
+    mut budget: impl FnMut(Charge) -> bool,
     mut visit: impl FnMut(ImportedShape<'_>) -> bool,
 ) -> bool {
-    let d: *mut Json = cad_source_data(p, imp);
-    let layers: *mut Json = get(d, c"layers".as_ptr().cast_mut());
-    let shapes: *mut Json = get(d, c"shapes".as_ptr().cast_mut());
-    if count(layers) == 0 || count(shapes) == 0 {
+    if styles.is_empty() {
         return true;
-    }
-    // SAFETY: the visitor leaves the import and its data alone, so both views stay
-    // valid. There is no view of the whole plan, which the visitor may add to.
-    let (imported, data) = (PlanRef::from_raw(imp), PlanRef::from_raw(d));
-    // SAFETY: the mapping is borrowed from the live import or static text.
-    let override_ = CStr::from_ptr(object_layer(p, imp, c"".as_ptr().cast_mut()));
-    let mut styles: Vec<CadDisplay> = Vec::with_capacity(count(layers) as usize);
-    for l in data.field(c"layers").children() {
-        let name = l.text(c"name");
-        let mapped = if !override_.is_empty() {
-            override_
-        } else {
-            mapped_layer(imported, name)
-        };
-        styles.push(CadDisplay {
-            name,
-            mapped,
-            dash: l.text(c"dash"),
-            rgb: parse_color(l.text(c"color").to_bytes(), true).unwrap_or(2039583),
-            weight: l.number(c"lw", -1.0),
-            on: !displayed
-                || (!layer_hidden(imported, name) && visible(p, mapped.as_ptr().cast_mut(), false)),
-        });
     }
     let rot = imported.num(c"rotation");
     let scale = imported.number(c"scale", 1.0);
@@ -666,108 +813,114 @@ pub(crate) unsafe fn visit_drawing(
     let x = rotate(v(scale, 0.0), rot);
     let y = mul(perp(x), sign);
     let mut points: Vec<V> = Vec::new();
-    for i in 0..count(shapes) {
-        let source = at(shapes, i);
-        let s = PlanRef::from_raw(source);
+    for s in data.field(c"shapes").children() {
         let index = s.num(c"l");
-        if index < 0.0 || floor(index) != index {
+        if !index.is_finite() || index < 0.0 || index.fract() != 0.0 {
             continue;
         }
         let Some(&l) = styles.get(index as usize).filter(|l| l.on) else {
             continue;
         };
-        if !remaining.is_null() && *remaining <= 0 {
+        if !budget(Charge::Check) {
             return false;
         }
         let set = |name: &CStr| s.num(name) == 1.0 || s.flag(name);
-        let dash = if s.field(c"dash").is_null() {
-            l.dash
-        } else {
-            s.text(c"dash")
-        };
-        let mut e = ImportElement {
-            source,
-            owner: imp,
-            layer: l.name.as_ptr().cast_mut(),
-            mapped: l.mapped.as_ptr().cast_mut(),
-            dash: dash.as_ptr().cast_mut(),
-            color: parse_color(s.text(c"c").to_bytes(), true).unwrap_or(l.rgb),
-            weight: s.number(c"lw", l.weight),
-            fill: set(c"fill"),
-            closed: set(c"closed"),
-            ..Default::default()
-        };
+        let fill = set(c"fill");
         let kind = s.text(c"t").to_bytes();
-        if kind == b"pl" {
+        let geometry = if kind == b"pl" {
             let a = s.field(c"p");
-            let h = s.field(c"h");
-            e.kind = IMPORT_PATH;
-            e.n = a.count() / 2;
-            if e.n < 2 {
+            let count = a.count() / 2;
+            if count < 2 {
                 continue;
             }
             points.clear();
-            points.extend((0..e.n).map(|k| {
+            points.extend((0..count).map(|k| {
                 add(
                     origin,
                     add(mul(x, numeric(a, 2 * k)), mul(y, numeric(a, 2 * k + 1))),
                 )
             }));
-            e.points = points.as_mut_ptr();
-            e.hatch = !e.fill && h.count() >= 2;
-            if e.hatch {
-                e.angle = rot - (sign * numeric(h, 0) * 3.141592653589793) / 180.0;
-                e.spacing = fmax(0.01, scale * numeric(h, 1));
+            let h = s.field(c"h");
+            let hatch = (!fill && h.count() >= 2).then(|| {
+                (
+                    rot - (sign * numeric(h, 0) * std::f64::consts::PI) / 180.0,
+                    0.01f64.max(scale * numeric(h, 1)),
+                )
+            });
+            ImportedGeometry::Path {
+                points: &points,
+                hatch,
             }
         } else {
-            e.anchor = imported_point(imported, s.xy());
+            let anchor = imported_point(imported, s.xy());
+            if !anchor.x.is_finite()
+                || !anchor.y.is_finite()
+                || anchor.x.abs() > 1e14
+                || anchor.y.abs() > 1e14
+            {
+                continue;
+            }
             match kind {
-                b"pt" => {
-                    e.kind = IMPORT_POINT;
-                    e.radius = 1.25 * fmin(scale, 1.0) + 0.25;
-                }
+                b"pt" => ImportedGeometry::Point {
+                    center: anchor,
+                    radius: 1.25 * scale.min(1.) + 0.25,
+                },
                 b"tx" => {
-                    e.kind = IMPORT_LABEL;
-                    e.angle = rot + sign * s.num(c"r");
-                    e.height = s.num(c"h") * scale;
-                }
-                b"ci" | b"ar" => {
-                    e.radius = s.num(c"r") * scale;
-                    if !(e.radius > 0.0 && e.radius < 1e12) {
+                    let angle = rot + sign * s.num(c"r");
+                    let height = s.num(c"h") * scale;
+                    if !(anchor.x + anchor.y + angle + height).is_finite() {
                         continue;
                     }
-                    e.kind = if kind == b"ci" {
-                        IMPORT_CIRCLE
-                    } else {
-                        IMPORT_ARC
-                    };
-                    let full = 2.0 * 3.141592653589793;
-                    e.angle = rot + sign * s.num(c"a0");
-                    let mut span0 = s.num(c"a1") - s.num(c"a0");
-                    if span0 <= 0.0 {
-                        span0 = fmod(span0, full) + full;
+                    ImportedGeometry::Label {
+                        anchor,
+                        angle,
+                        height,
                     }
-                    e.sweep = sign * fmin(full, span0);
+                }
+                b"ci" | b"ar" => {
+                    let radius = s.num(c"r") * scale;
+                    if !(radius > 0.0 && radius < 1e12) {
+                        continue;
+                    }
+                    let turn = std::f64::consts::TAU;
+                    let angle = rot + sign * s.num(c"a0");
+                    let mut span = s.num(c"a1") - s.num(c"a0");
+                    if span <= 0.0 {
+                        span = span % turn + turn;
+                    }
+                    let sweep = sign * turn.min(span);
+                    if !(anchor.x + anchor.y + angle + sweep).is_finite() {
+                        continue;
+                    }
+                    ImportedGeometry::Curve {
+                        center: anchor,
+                        radius,
+                        angle,
+                        sweep,
+                        full: kind == b"ci",
+                    }
                 }
                 _ => continue,
             }
-            let sum = e.anchor.x + e.anchor.y + e.angle + e.height + e.sweep;
-            if !sum.is_finite() || fabs(e.anchor.x) > 1e14 || fabs(e.anchor.y) > 1e14 {
-                continue;
-            }
-        }
-        if !remaining.is_null() {
-            *remaining -= 1;
-        }
-        if !visit(ImportedShape {
-            element: &e,
-            points: &points[..e.n as usize],
-            source: s,
-            owner: imported,
-            layer: l.name,
-            mapped: l.mapped,
-            dash,
-        }) {
+        };
+        if !budget(Charge::Consume)
+            || !visit(ImportedShape {
+                geometry,
+                source: s,
+                owner: imported,
+                layer: l.name,
+                mapped: l.mapped,
+                dash: if s.field(c"dash").is_null() {
+                    l.dash
+                } else {
+                    s.text(c"dash")
+                },
+                color: parse_color(s.text(c"c").to_bytes(), true).unwrap_or(l.rgb),
+                weight: s.number(c"lw", l.weight),
+                fill,
+                closed: set(c"closed"),
+            })
+        {
             return false;
         }
     }
@@ -2022,19 +2175,38 @@ mod tests {
         assert_eq!(layer_counts(shapes.view(), 2), [2, 2]);
     }
 
-    unsafe extern "C" fn collect(ctx: *mut c_void, e: *mut ImportElement) -> bool {
-        // SAFETY: the test passes a list of rows, and the element is live.
-        unsafe {
-            let (rows, e) = (&mut *ctx.cast::<Vec<(i32, u32, Vec<(f64, f64)>)>>(), &*e);
-            let points = if e.points.is_null() {
-                vec![(e.anchor.x, e.anchor.y)]
-            } else {
-                let points = std::slice::from_raw_parts(e.points, e.n as usize);
-                points.iter().map(|p| (p.x, p.y)).collect()
-            };
-            rows.push((e.kind, e.color, points));
-        }
-        true
+    #[test]
+    fn imported_paths_keep_only_complete_pairs_and_stop_at_the_visitor() {
+        let plan = Doc::new(
+            r#"{"cadData":{"d":{"layers":[{"name":"A"}],"shapes":[
+            {"l":0,"t":"pl","p":[0,1,2,3,4],"h":[90,0]},
+            {"l":0,"t":"pt"}]}},"cadImports":[{"src":"d"}]}"#,
+        );
+        let row = plan.view().field(c"cadImports").at(0);
+        let mut left = 2;
+        assert!(!visit_drawing(
+            plan.view(),
+            row,
+            true,
+            Some(&mut left),
+            |shape| {
+                let ImportedGeometry::Path { points, hatch } = shape.geometry else {
+                    panic!("expected path")
+                };
+                assert_eq!(points.len(), 2);
+                assert_eq!(points[1].y, 3.0);
+                assert_eq!(hatch, Some((-std::f64::consts::FRAC_PI_2, 0.01)));
+                false
+            }
+        ));
+        assert_eq!(left, 1);
+        assert!(!visit_drawing(
+            plan.view(),
+            row,
+            false,
+            Some(&mut 0),
+            |_| panic!("budget exhausted")
+        ));
     }
 
     #[test]
@@ -2046,12 +2218,22 @@ mod tests {
                 {"l":0,"t":"pt","x":3,"y":4,"c":"#f00"},{"l":0,"t":"pt"}]}},
                 "cadImports":[{"src":"d","x":10,"y":20,"scale":2}]}"##,
         );
-        // SAFETY: the tree outlives the call, and `collect` takes a list of rows.
-        let visit = |remaining: &mut i32| unsafe {
-            let mut rows: Vec<(i32, u32, Vec<(f64, f64)>)> = Vec::new();
-            let imp = at(get(p.0, c"cadImports".as_ptr().cast_mut()), 0);
-            let ctx = (&raw mut rows).cast();
-            let complete = visit_import(p.0, imp, false, remaining, Some(collect), ctx);
+        let visit = |remaining: &mut i32| {
+            let mut rows = Vec::new();
+            let imp = p.view().field(c"cadImports").at(0);
+            let complete = visit_drawing(p.view(), imp, false, Some(remaining), |shape| {
+                let (kind, points) = match shape.geometry {
+                    ImportedGeometry::Point { center, .. } => {
+                        (IMPORT_POINT, vec![(center.x, center.y)])
+                    }
+                    ImportedGeometry::Path { points, .. } => {
+                        (IMPORT_PATH, points.iter().map(|p| (p.x, p.y)).collect())
+                    }
+                    _ => panic!("only valid paths and points should reach the visitor"),
+                };
+                rows.push((kind, shape.color, points));
+                true
+            });
             (complete, rows)
         };
         let mut remaining = 5;

@@ -2177,30 +2177,38 @@ fn snap_cad(s: &mut Snap, shape: PlanRef<'_>, drawing: bool, curves: bool) {
     snap_curve_segments(s, &cad_polyline(shape, 128), drawing);
 }
 
-fn snap_import(s: &mut Snap, e: &ImportElement, points: &[V], left: &mut usize) -> bool {
+fn snap_import(s: &mut Snap, geometry: ImportedGeometry<'_>, fill: bool, left: &mut usize) -> bool {
     if *left == 0 {
         return false;
     }
-    match e.kind {
-        IMPORT_PATH if !e.fill && !e.hatch => {
+    match geometry {
+        ImportedGeometry::Path {
+            points,
+            hatch: None,
+        } if !fill => {
             for &point in points.iter().take(*left) {
                 snap_candidate(s, point, 1, false);
                 *left -= 1;
             }
         }
-        IMPORT_POINT => {
-            snap_candidate(s, e.anchor, 1, false);
+        ImportedGeometry::Point { center, .. } => {
+            snap_candidate(s, center, 1, false);
             *left -= 1;
         }
-        IMPORT_CIRCLE | IMPORT_ARC => {
+        ImportedGeometry::Curve {
+            center,
+            radius,
+            angle,
+            sweep,
+            full,
+        } => {
             if s.options.centers {
-                snap_to(s, e.anchor, 1, false, SNAP_CENTER);
+                snap_to(s, center, 1, false, SNAP_CENTER);
                 *left -= 1;
             }
-            if e.kind == IMPORT_ARC {
-                for angle in [e.angle, e.angle + e.sweep].into_iter().take(*left) {
-                    let p = add(e.anchor, rotate(v(e.radius, 0.0), angle));
-                    snap_candidate(s, p, 1, false);
+            if !full {
+                for a in [angle, angle + sweep].into_iter().take(*left) {
+                    snap_candidate(s, add(center, rotate(v(radius, 0.), a)), 1, false);
                     *left -= 1;
                 }
             }
@@ -2210,149 +2218,62 @@ fn snap_import(s: &mut Snap, e: &ImportElement, points: &[V], left: &mut usize) 
     *left != 0
 }
 
-unsafe fn snap_drawing(s: &mut Snap, drawing: bool) {
-    let imports = get(plan(), c"cadImports".as_ptr().cast_mut());
+fn snap_drawing(
+    s: &mut Snap,
+    drawing: bool,
+    plan: PlanRef<'_>,
+    lib: PlanRef<'_>,
+    level: &CStr,
+    selecting: bool,
+) {
+    let eligible = |o: &PlanRef<'_>| {
+        o.is(c"levelId", level) && !(selecting && selected(o.as_ptr().cast_mut()))
+    };
+    let visible = |group: &CStr, o: PlanRef<'_>| {
+        item_visible(plan, group, o, group_layer_name(lib, plan, group, o), false)
+    };
     let mut left = IMPORT_SNAP_LIMIT as usize;
     let mut budget = IMPORT_DRAW_LIMIT;
-    for i in 0..count(imports) {
-        let o = at(imports, i);
-        if !here(o) || (app().tool.get() == SELECT_TOOL && selected(o)) {
-            continue;
-        }
-        if !visit_drawing(plan(), o, true, &mut budget, |shape| {
-            snap_import(s, shape.element, shape.points, &mut left)
+    for imported in plan.field(c"cadImports").children().filter(eligible) {
+        if !visit_drawing(plan, imported, true, Some(&mut budget), |shape| {
+            snap_import(s, shape.geometry, shape.fill, &mut left)
         }) {
             break;
         }
     }
-    let shapes: *mut Json = get(plan(), c"cadShapes".as_ptr().cast_mut());
-    let blocks: *mut Json = get(plan(), c"cadBlocks".as_ptr().cast_mut());
-    {
-        let mut pass: i32 = 0;
-        while pass < 2 {
-            {
-                {
-                    let mut i: i32 = 0;
-                    'cycle3: while i < count(shapes) {
-                        {
-                            let o: *mut Json = at(shapes, i);
-                            if !here(o)
-                                || (app().tool.get() == SELECT_TOOL && (selected(o) as i32) != 0)
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            if object_visible(
-                                plan(),
-                                o,
-                                group_layer(c"cadShapes".as_ptr().cast_mut(), o),
-                                false,
-                            ) {
-                                snap_cad(s, PlanRef::from_raw(o), drawing, pass > 0);
-                            }
-                        }
-                        i += 1;
-                    }
-                }
+    for curves in [false, true] {
+        for shape in plan.field(c"cadShapes").children().filter(eligible) {
+            if visible(c"cadShapes", shape) {
+                snap_cad(s, shape, drawing, curves);
             }
-            pass += 1;
         }
     }
-    {
-        let mut i: i32 = 0;
-        'cycle4: while i < count(blocks) {
-            {
-                let b: *mut Json = at(blocks, i);
-                if !here(b)
-                    || (app().tool.get() == SELECT_TOOL && (selected(b) as i32) != 0)
-                    || !object_visible(plan(), b, default_layer(b), false)
+    for block in plan.field(c"cadBlocks").children().filter(eligible) {
+        if !visible(c"cadBlocks", block) {
+            continue;
+        }
+        if s.options.centers {
+            snap_to(s, block.point(c"at"), 1, false, SNAP_CENTER);
+        }
+        let def = plan.field(c"cadBlockDefs").find_id(block.text(c"def"));
+        for curves in [false, true] {
+            for part in def.field(c"shapes").children() {
+                if matches!(
+                    part.text(c"kind").to_bytes(),
+                    b"arc" | b"circle" | b"ellipse" | b"spline"
+                ) != curves
                 {
-                    {
-                        i += 1;
-                        continue 'cycle4;
-                    }
+                    continue;
                 }
-                if s.options.centers {
-                    snap_to(s, pt(b, c"at".as_ptr().cast_mut()), 1, false, SNAP_CENTER);
-                }
-                let def: *mut Json = find_id(
-                    get(plan(), c"cadBlockDefs".as_ptr().cast_mut()),
-                    text(b, c"def".as_ptr().cast_mut()),
-                );
-                let shapes0: *mut Json = get(def, c"shapes".as_ptr().cast_mut());
-                let texts: *mut Json = get(def, c"texts".as_ptr().cast_mut());
-                {
-                    let mut pass: i32 = 0;
-                    while pass < 2 {
-                        {
-                            let mut j: i32 = 0;
-                            'cycle6: while j < count(shapes0) {
-                                {
-                                    let part: *mut Json = at(shapes0, j);
-                                    let curve: bool = (is(
-                                        part,
-                                        c"kind".as_ptr().cast_mut(),
-                                        c"arc".as_ptr().cast_mut(),
-                                    )
-                                        as i32)
-                                        != 0
-                                        || (is(
-                                            part,
-                                            c"kind".as_ptr().cast_mut(),
-                                            c"circle".as_ptr().cast_mut(),
-                                        ) as i32)
-                                            != 0
-                                        || (is(
-                                            part,
-                                            c"kind".as_ptr().cast_mut(),
-                                            c"ellipse".as_ptr().cast_mut(),
-                                        ) as i32)
-                                            != 0
-                                        || (is(
-                                            part,
-                                            c"kind".as_ptr().cast_mut(),
-                                            c"spline".as_ptr().cast_mut(),
-                                        ) as i32)
-                                            != 0;
-                                    if (curve as i32) != ((pass != 0) as i32) {
-                                        {
-                                            j += 1;
-                                            continue 'cycle6;
-                                        }
-                                    }
-                                    let block = PlanRef::from_raw(b);
-                                    let source = PlanRef::from_raw(part);
-                                    if stretched_part(block, source) {
-                                        snap_stretched(s, block, source, drawing);
-                                    } else if let Some(shape) = placed_shape(block, source) {
-                                        snap_cad(s, shape.view(), drawing, pass > 0);
-                                    }
-                                }
-                                j += 1;
-                            }
-                        }
-                        pass += 1;
-                    }
-                }
-                {
-                    let mut j: i32 = 0;
-                    while j < count(texts) {
-                        snap_candidate(
-                            s,
-                            transform_block(
-                                PlanRef::from_raw(b),
-                                PlanRef::from_raw(texts).at(j).point(c"at"),
-                            ),
-                            1,
-                            false,
-                        );
-                        j += 1;
-                    }
+                if stretched_part(block, part) {
+                    snap_stretched(s, block, part, drawing);
+                } else if let Some(shape) = placed_shape(block, part) {
+                    snap_cad(s, shape.view(), drawing, curves);
                 }
             }
-            i += 1;
+        }
+        for text in def.field(c"texts").children() {
+            snap_candidate(s, transform_block(block, text.point(c"at")), 1, false);
         }
     }
 }
@@ -2892,7 +2813,15 @@ pub unsafe extern "C" fn snap_position(
         }
     }
     if (s.objects as i32) != 0 && s.priority > 0 {
-        snap_drawing(&mut s, drawing);
+        // The snap search is synchronous and cannot edit or switch documents.
+        snap_drawing(
+            &mut s,
+            drawing,
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(floor_data()).id(),
+            app().tool.get() == SELECT_TOOL,
+        );
         snap_features(&mut s, drawing);
     }
     app().snap_kind.set(s.kind);
@@ -6186,18 +6115,18 @@ mod snap_tests {
     #[test]
     fn import_budget_can_stop_between_arc_endpoints() {
         let mut snap = query();
-        let e = ImportElement {
-            kind: IMPORT_ARC,
-            radius: 1.0,
-            angle: 0.0,
+        let e = ImportedGeometry::Curve {
+            center: V::default(),
+            radius: 1.,
+            angle: 0.,
             sweep: std::f64::consts::PI,
-            ..Default::default()
+            full: false,
         };
         let mut left = 1;
-        assert!(!snap_import(&mut snap, &e, &[], &mut left));
+        assert!(!snap_import(&mut snap, e, false, &mut left));
         assert_eq!(left, 0);
         assert_eq!(snap.best.x, 1.0);
-        assert!(!snap_import(&mut snap, &e, &[], &mut left));
+        assert!(!snap_import(&mut snap, e, false, &mut left));
         assert_eq!(left, 0);
     }
 }
