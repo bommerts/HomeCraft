@@ -740,6 +740,12 @@ impl<'a> PlanEdit<'a> {
     /// Publish a detached draft without changing the address or name
     /// that the parent uses for this node. Existing children are released.
     pub(crate) fn replace_contents(&mut self, mut draft: Owned) -> bool {
+        self.swap_contents(&mut draft)
+    }
+
+    /// Keep both owners and their keys stable, swapping only the values.
+    /// A temporary override can then return the original allocation.
+    pub(crate) fn swap_contents(&mut self, draft: &mut Owned) -> bool {
         // SAFETY: the edit exclusively borrows the destination. The draft
         // owns a disjoint tree, so neither node can contain the other.
         let Some(target) = (unsafe { self.root.as_mut() }) else {

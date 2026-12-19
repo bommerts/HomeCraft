@@ -1407,7 +1407,7 @@ unsafe fn map_image(request: MapRequest) -> Option<WalkMap> {
     unsafe {
         let _state = PlanOutput::begin(
             app().level.get(),
-            null_mut(),
+            PlanOutputOptions::default(),
             center,
             request.dpi as f64 / 192.,
             w,

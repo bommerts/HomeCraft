@@ -1093,7 +1093,7 @@ unsafe fn viewport(dc: *mut c_void, o: *mut Json, r: tagRECT, measure: *mut Boun
     }
     let state = PlanOutput::begin(
         level,
-        o,
+        PlanOutputOptions::read(PlanRef::from_raw(o)),
         v(
             num(o, c"cx".as_ptr().cast_mut()),
             num(o, c"cy".as_ptr().cast_mut()),

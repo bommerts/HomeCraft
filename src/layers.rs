@@ -1453,14 +1453,25 @@ unsafe fn inventory_rooms(q: *mut LayerQuery, index: i32, faces: *mut Faces) {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn floor_room_layers() -> *mut Json {
-    let mut q: LayerQuery = LayerQuery {
-        stats: node(OBJECT),
+/// # Safety
+/// Sample the current floor on the UI thread while its face cache is live.
+pub(crate) unsafe fn floor_layer_stats() -> json::Owned {
+    let mut stats = json::Owned::empty_object();
+    let mut query = LayerQuery {
+        stats: stats.as_mut_ptr(),
         ..Default::default()
     };
-    inventory_rooms(&raw mut q, app().level.get(), app().faces.as_ptr());
-    return q.stats;
+    unsafe {
+        inventory_rooms(&mut query, app().level.get(), app().faces.as_ptr());
+    }
+    stats
+}
+
+/// # Safety
+/// The editor thread lends a live floor and face cache. The caller owns the result.
+#[no_mangle]
+pub unsafe extern "C" fn floor_room_layers() -> *mut Json {
+    unsafe { floor_layer_stats() }.into_raw()
 }
 
 unsafe fn inventory_plan(q: *mut LayerQuery, other_floors: *mut Json) {
@@ -2738,10 +2749,10 @@ unsafe fn layer_grid_data(h: *mut c_void, p: *mut LayerPanel, query: &[u16]) {
     let selected0: bool = selection_count() != 0 && IsDlgButtonChecked(h, 14) != 1u32;
     let stamp: u64 = layer_style_revision(app().doc.as_ptr());
     if (*p).styles.is_null() || (*p).doc != plan() || (*p).stamp != stamp {
-        drop((*p).styles);
-        drop((*p).room_uses);
-        (*p).room_uses = node(OBJECT);
-        (*p).styles = plan_layer_styles((*p).room_uses);
+        let mut rooms = json::Owned::empty_object();
+        let styles = sample_layer_styles(rooms.edit());
+        drop(std::mem::replace(&mut (*p).room_uses, rooms.into_raw()));
+        drop(std::mem::replace(&mut (*p).styles, styles.into_raw()));
         (*p).doc = plan();
         (*p).stamp = stamp;
     }

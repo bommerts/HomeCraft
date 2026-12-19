@@ -11299,39 +11299,178 @@ unsafe fn draw_all(d: *mut Draw) {
     owner(d, null_mut::<Json>());
 }
 
+/// Own a temporary value without replacing the property node. Its name and
+/// address remain stable for other readers in the drawing pass.
+struct TemporaryField {
+    slot: *mut Json,
+    previous: json::Owned,
+}
+impl TemporaryField {
+    /// # Safety
+    /// The node must stay alive and not be changed by other code until
+    /// this guard drops. Nested substitutions finish in reverse order.
+    unsafe fn install(mut slot: PlanEdit<'_>, mut replacement: json::Owned) -> Option<Self> {
+        slot.swap_contents(&mut replacement).then(|| Self {
+            slot: slot.as_mut_ptr(),
+            previous: replacement,
+        })
+    }
+    /// Transfer a saved string to the native PlanWindow record. Only the
+    /// previous text goes across this ABI, never a pointer into options.
+    fn into_native_text(mut self) -> (*mut Json, *mut i8) {
+        debug_assert_eq!(self.previous.view().kind(), STRING);
+        let slot = std::mem::take(&mut self.slot);
+        // SAFETY: this detached, editable node owns the old string. Clearing
+        // its value lets the native snapshot take over ownership of the text.
+        let text = unsafe { std::mem::take(&mut (*self.previous.as_mut_ptr()).value) };
+        (slot, text)
+    }
+}
+impl Drop for TemporaryField {
+    fn drop(&mut self) {
+        if self.slot.is_null() {
+            return;
+        }
+        // SAFETY: the guard was created for a stable property and no drawing
+        // operation is using it during restoration.
+        unsafe { PlanEdit::from_raw(self.slot) }.swap_contents(&mut self.previous);
+    }
+}
+
+/// The layer choice and monochrome flag are independent of the tree from
+/// which they were read. No caller needs to keep the options alive.
+#[derive(Default)]
+pub(crate) struct PlanOutputOptions {
+    layer: Option<json::Owned>,
+    monochrome: bool,
+}
+impl PlanOutputOptions {
+    pub(crate) fn read(options: PlanRef<'_>) -> Self {
+        let layer = options.field(c"layerSetId");
+        Self {
+            layer: (layer.kind() == STRING).then(|| json::Owned::text(layer.as_text())),
+            monochrome: options.flag(c"mono"),
+        }
+    }
+    fn selected(self, drawing: PlanRef<'_>) -> Option<json::Owned> {
+        let layer = self.layer?;
+        if drawing.field(c"activeLayerSet").kind() != STRING
+            || drawing
+                .field(c"layerSets")
+                .find_id(layer.view().as_text())
+                .is_null()
+        {
+            return None;
+        }
+        Some(layer)
+    }
+}
+
 /// Own the temporary plan view until a strip, sheet or preview is finished.
 /// Restore the layer and faces before allowing desktop edits again.
 #[must_use]
-pub(crate) struct PlanOutput(PlanWindow, EditorGuard);
+pub(crate) struct PlanOutput {
+    state: Option<PlanWindow>,
+    layer: Option<TemporaryField>,
+    _guard: EditorGuard,
+}
 
 impl PlanOutput {
     /// # Safety
-    /// The plan and optional settings tree must stay alive and unchanged
-    /// until drop. Nested views must finish in reverse order.
+    /// The UI thread must keep the drawing alive and unchanged until drop.
+    /// Nested views must finish in reverse order.
     pub(crate) unsafe fn begin(
         level: i32,
-        options: *mut Json,
+        options: PlanOutputOptions,
         center: V,
         zoom: f64,
         width: i32,
         height: i32,
     ) -> Self {
         let guard = EditorGuard::enter();
-        // SAFETY: the caller keeps both trees and their strings alive.
-        let state = unsafe { begin_plan_output(level, options, center, zoom, width, height) };
-        Self(state, guard)
+        let state = PlanWindow {
+            faces: app().faces.get(),
+            colors: PALETTE.get(),
+            center: app().center.get(),
+            zoom: app().zoom.get(),
+            level: app().level.get(),
+            width: app().width.get(),
+            height: app().height.get(),
+            printing: app().printing.get(),
+            ghost: app().ghost.get(),
+            above: app().above.get(),
+            monochrome: app().monochrome.get(),
+            ..Default::default()
+        };
+        let mono = options.monochrome;
+        let root = unsafe { plan() };
+        let layer = options
+            .selected(unsafe { PlanRef::from_raw(root) })
+            .and_then(|replacement| {
+                // SAFETY: the guard keeps editor commands out while this layer
+                // is installed. Only this field changes before rendering starts.
+                unsafe {
+                    TemporaryField::install(
+                        PlanEdit::from_raw(root).into_field(c"activeLayerSet"),
+                        replacement,
+                    )
+                }
+            });
+        app().level.set(level);
+        app().center.set(center);
+        app().zoom.set(zoom);
+        app().width.set(width);
+        app().height.set(height);
+        app().printing.set(true);
+        app().ghost.set(false);
+        app().above.set(false);
+        app().monochrome.set(mono);
+        // SAFETY: both native lookups read the current editor on this thread.
+        unsafe {
+            PALETTE.set(drawing_colors(null_mut()));
+            app().faces.set(detect(root, level_id()));
+        }
+        Self {
+            state: Some(state),
+            layer,
+            _guard: guard,
+        }
+    }
+
+    /// The native caller takes responsibility for the entire snapshot and
+    /// must exclude editor commands until it calls end_plan_output.
+    unsafe fn into_native(mut self) -> PlanWindow {
+        let mut state = self.state.take().expect("view is only transferred once");
+        if let Some(layer) = self.layer.take() {
+            (state.active, state.value) = layer.into_native_text();
+        } else {
+            // SAFETY: the native record also exposes the original pointer
+            // when the caller did not request a different layer.
+            state.active = unsafe { get(plan(), c"activeLayerSet".as_ptr().cast_mut()) };
+            if let Some(active) = unsafe { state.active.as_ref() } {
+                state.value = active.value;
+            }
+        }
+        state
     }
 }
 
 impl Drop for PlanOutput {
     fn drop(&mut self) {
         // SAFETY: this owner restores its snapshot once, on the same thread.
-        unsafe {
-            end_plan_output(self.0);
+        if let Some(state) = self.state.take() {
+            unsafe {
+                restore_plan_view(state);
+            }
         }
+        // The layer guard restores its old contents before _guard drops.
     }
 }
 
+/// # Safety
+/// The native caller owns the editor on this thread. Supply null or
+/// readable options. Pair calls in reverse order with end_plan_output,
+/// keeping the drawing live and excluding edits until restoration.
 #[no_mangle]
 pub unsafe extern "C" fn begin_plan_output(
     level: i32,
@@ -11341,54 +11480,15 @@ pub unsafe extern "C" fn begin_plan_output(
     width: i32,
     height: i32,
 ) -> PlanWindow {
-    let active: *mut Json = get(plan(), c"activeLayerSet".as_ptr().cast_mut());
-    let layer: *mut Json = get(options, c"layerSetId".as_ptr().cast_mut());
-    let state: PlanWindow = PlanWindow {
-        faces: app().faces.get(),
-        colors: PALETTE.get(),
-        center: app().center.get(),
-        zoom: app().zoom.get(),
-        level: app().level.get(),
-        width: app().width.get(),
-        height: app().height.get(),
-        printing: app().printing.get(),
-        ghost: app().ghost.get(),
-        above: app().above.get(),
-        monochrome: app().monochrome.get(),
-        active: active,
-        value: if !active.is_null() {
-            (*active).value
-        } else {
-            null_mut::<i8>()
-        },
-    };
-    if !active.is_null()
-        && (*active).kind == STRING
-        && !layer.is_null()
-        && (*layer).kind == STRING
-        && !find_id(get(plan(), c"layerSets".as_ptr().cast_mut()), str(layer)).is_null()
-    {
-        (*active).value = (*layer).value;
-    }
-    app().level.set(level);
-    app().center.set(center);
-    app().zoom.set(zoom);
-    app().width.set(width);
-    app().height.set(height);
-    app().printing.set(true);
-    app().ghost.set(false);
-    app().above.set(false);
-    app()
-        .monochrome
-        .set(flag(options, c"mono".as_ptr().cast_mut()));
-    PALETTE.set(drawing_colors(null_mut::<Json>()));
-    app().faces.set(detect(plan(), level_id()));
-    return state;
+    let settings = PlanOutputOptions::read(unsafe { PlanRef::from_raw(options) });
+    unsafe { PlanOutput::begin(level, settings, center, zoom, width, height).into_native() }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn end_plan_output(state: PlanWindow) {
-    free_faces(app().faces.as_ptr());
+unsafe fn restore_plan_view(state: PlanWindow) {
+    // SAFETY: the temporary faces belong to the innermost output view.
+    unsafe {
+        free_faces(app().faces.as_ptr());
+    }
     app().faces.set(state.faces);
     PALETTE.set(state.colors);
     app().level.set(state.level);
@@ -11400,8 +11500,25 @@ pub unsafe extern "C" fn end_plan_output(state: PlanWindow) {
     app().ghost.set(state.ghost);
     app().above.set(state.above);
     app().monochrome.set(state.monochrome);
-    if !state.active.is_null() {
-        (*state.active).value = state.value;
+}
+
+/// # Safety
+/// Return the innermost, unmodified native snapshot exactly once on the
+/// same thread. The drawing and its active layer field must still be live.
+#[no_mangle]
+pub unsafe extern "C" fn end_plan_output(state: PlanWindow) {
+    unsafe {
+        restore_plan_view(state);
+    }
+    if let Some(active) = unsafe { state.active.as_mut() } {
+        if active.value != state.value {
+            // SAFETY: the selected string was allocated for the temporary
+            // view. The original allocation transfers back to the drawing.
+            let temporary = std::mem::replace(&mut active.value, state.value);
+            unsafe {
+                free(temporary.cast());
+            }
+        }
     }
 }
 
@@ -11433,8 +11550,16 @@ pub(crate) unsafe fn draw_dxf_floor(
         return false;
     };
     let zoom = clamp(options.number(c"zoom", 2.), 0.01, 256.);
-    let _state =
-        unsafe { PlanOutput::begin(index, options.as_ptr().cast_mut(), V::default(), zoom, 0, 0) };
+    let _state = unsafe {
+        PlanOutput::begin(
+            index,
+            PlanOutputOptions::read(options),
+            V::default(),
+            zoom,
+            0,
+            0,
+        )
+    };
     let mut draw = Draw {
         dc: dc.raw(),
         writer,
@@ -11447,119 +11572,159 @@ pub(crate) unsafe fn draw_dxf_floor(
     writer.ready()
 }
 
+fn sampling_overrides(users: PlanRef<'_>) -> json::Owned {
+    let mut overrides = json::Owned::empty_object();
+    let mut edit = overrides.edit();
+    for key in [c"framing", c"framing-labels", c"opening-headers"] {
+        edit.set_flag(key, true);
+    }
+    for user in users.children() {
+        let mut name = b"user:".to_vec();
+        let id = user.id().to_bytes();
+        name.extend_from_slice(&id[..id.len().min(511 - name.len())]);
+        if let Ok(name) = CString::new(name) {
+            edit.set_flag(&name, true);
+        }
+    }
+    overrides
+}
+
+/// # Safety
+/// The editor owns the drawing, faces and catalog for this pass. Room
+/// statistics must be separate from the plan and are not used by drawing.
+pub(crate) unsafe fn sample_layer_styles(mut room_uses: PlanEdit<'_>) -> json::Owned {
+    let mut samples = json::Owned::empty_object();
+    let _guard = EditorGuard::enter();
+    let root = unsafe { plan() };
+    let drawing = unsafe { PlanRef::from_raw(root) };
+    let floors = drawing.field(c"levels").count();
+    let Some(index) = drawing
+        .field(c"layerSets")
+        .id_index(drawing.text(c"activeLayerSet"))
+    else {
+        return samples;
+    };
+    if floors == 0 || view_layers(drawing, false).is_null() {
+        return samples;
+    }
+    let Some(dc) = MemoryDc::screen() else {
+        return samples;
+    };
+    let all = sampling_overrides(drawing.field(c"userLayers"));
+    let slot = unsafe { PlanEdit::from_raw(root) }
+        .into_field(c"layerSets")
+        .into_at(index)
+        .into_field(c"overrides");
+    // SAFETY: the editor guard excludes document changes, including while
+    // native drawing calls process messages. Restore the original overrides
+    // even if sampling stops early.
+    let Some(_layer) = (unsafe { TemporaryField::install(slot, all) }) else {
+        return samples;
+    };
+    for i in 0..floors {
+        let _view =
+            unsafe { PlanOutput::begin(i, PlanOutputOptions::default(), V::default(), 1., 0, 0) };
+        if !room_uses.view().is_null() {
+            let id = unsafe { PlanRef::from_raw(root) }
+                .field(c"levels")
+                .at(i)
+                .id();
+            room_uses.replace(id, unsafe { floor_layer_stats() });
+        }
+        let mut draw = Draw {
+            dc: dc.raw(),
+            samples: samples.as_mut_ptr(),
+            selecting: true,
+            measuring: true,
+            ..Default::default()
+        };
+        unsafe {
+            draw_all(&mut draw);
+        }
+    }
+    let mut values = samples.edit();
+    for i in 0..values.view().count() {
+        let mut row = values.at(i);
+        row.unset(c"weights");
+        row.unset(c"textSizes");
+    }
+    samples
+}
+
+/// # Safety
+/// The optional room statistics must be independently writable. The
+/// caller owns the returned sample tree.
 #[no_mangle]
 pub unsafe extern "C" fn plan_layer_styles(room_uses: *mut Json) -> *mut Json {
-    let p: *mut Json = plan();
-    let result: *mut Json = node(OBJECT);
-    let sets: *mut Json = get(p, c"layerSets".as_ptr().cast_mut());
-    let active: *mut Json = find_id(sets, text(p, c"activeLayerSet".as_ptr().cast_mut()));
-    let old: *mut Json = visibility(p, false);
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    if active.is_null() || old.is_null() || count(levels) == 0 {
-        return result;
-    }
-    let dc: *mut c_void = CreateCompatibleDC(null_mut::<c_void>());
-    if dc.is_null() {
-        return result;
-    }
-    let temp: *mut Json = node(OBJECT);
-    let all: *mut Json = put(temp, c"overrides".as_ptr().cast_mut(), node(OBJECT));
-    let users: *mut Json = get(p, c"userLayers".as_ptr().cast_mut());
-    setbool(all, c"framing".as_ptr().cast_mut(), true);
-    setbool(all, c"framing-labels".as_ptr().cast_mut(), true);
-    setbool(all, c"opening-headers".as_ptr().cast_mut(), true);
-    {
-        let mut i: i32 = 0;
-        while i < count(users) {
-            {
-                let mut key: [i8; 512] = [0; 512];
-                snprintf(
-                    &raw mut key as *mut i8,
-                    size_of::<[i8; 512]>(),
-                    c"user:%s".as_ptr().cast_mut(),
-                    id(at(users, i)),
-                );
-                setbool(all, &raw mut key as *mut i8, true);
-            }
-            i += 1;
-        }
-    }
-    let mut slot: i32 = -1i32;
-    {
-        let mut i: i32 = 0;
-        while i < count(active) {
-            if at(active, i) == old {
-                slot = i;
-            }
-            i += 1;
-        }
-    }
-    if slot >= 0 {
-        (*(*active).child.offset(slot as isize)) = all;
-        {
-            let mut i: i32 = 0;
-            while i < count(levels) {
-                {
-                    let saved =
-                        PlanOutput::begin(i, null_mut::<Json>(), v(0.0f64, 0.0f64), 1.0f64, 0, 0);
-                    if !room_uses.is_null() {
-                        put(room_uses, level_id(), floor_room_layers());
-                    }
-                    let mut d: Draw = Draw {
-                        dc: dc,
-                        samples: result,
-                        selecting: true,
-                        measuring: true,
-                        ..Default::default()
-                    };
-                    draw_all(&raw mut d);
-                    std::mem::drop(saved);
-                }
-                i += 1;
-            }
-        }
-        (*(*active).child.offset(slot as isize)) = old;
-    }
-    drop(temp);
-    DeleteDC(dc);
-    {
-        let mut i: i32 = 0;
-        while i < count(result) {
-            {
-                unset(at(result, i), c"weights".as_ptr().cast_mut());
-                unset(at(result, i), c"textSizes".as_ptr().cast_mut());
-            }
-            i += 1;
-        }
-    }
-    return result;
+    unsafe { sample_layer_styles(PlanEdit::from_raw(room_uses)) }.into_raw()
 }
 
+/// # Safety
+/// The editor thread owns a stable drawing and its detected faces.
+unsafe fn measure_current_plan(dc: Option<&MemoryDc>) -> Bounds {
+    let _guard = EditorGuard::enter();
+    let mut draw = Draw {
+        dc: dc.map_or(null_mut(), MemoryDc::raw),
+        selecting: true,
+        measuring: true,
+        ..Default::default()
+    };
+    unsafe {
+        draw_all(&mut draw);
+    }
+    draw.extent
+}
+
+/// # Safety
+/// The editor thread owns the drawing and its detected faces.
 #[no_mangle]
 pub unsafe extern "C" fn measure_output() -> Bounds {
-    let dc: *mut c_void = CreateCompatibleDC(null_mut::<c_void>());
-    let mut d: Draw = Draw {
-        dc: dc,
-        selecting: true,
-        measuring: true,
-        ..Default::default()
-    };
-    draw_all(&raw mut d);
-    if !dc.is_null() {
-        DeleteDC(dc);
-    }
-    return d.extent;
+    let dc = MemoryDc::screen();
+    unsafe { measure_current_plan(dc.as_ref()) }
 }
 
+/// # Safety
+/// The editor thread owns the drawing and its detected faces.
 #[no_mangle]
 pub unsafe extern "C" fn measure_plan() -> Bounds {
-    let mut d: Draw = Draw {
-        selecting: true,
-        measuring: true,
-        ..Default::default()
+    unsafe { measure_current_plan(None) }
+}
+
+#[test]
+fn output_settings_own_the_selected_layer_and_restore_nested_overrides() {
+    let mut drawing=json::Owned::from_bytes(br#"{"activeLayerSet":"start","layerSets":[{"id":"start","overrides":{"labels":false}},{"id":"end"}]}"#).unwrap();
+    let original = drawing.view().stamp(0);
+    let settings = {
+        let options = json::Owned::from_bytes(br#"{"layerSetId":"end","mono":true}"#).unwrap();
+        PlanOutputOptions::read(options.view())
     };
-    draw_all(&raw mut d);
-    return d.extent;
+    assert!(settings.monochrome);
+    let replacement = settings.selected(drawing.view()).unwrap();
+    {
+        // SAFETY: the local tree outlives both guards and is only read
+        // between the two substitutions.
+        let _outer = unsafe {
+            TemporaryField::install(drawing.edit().field(c"activeLayerSet"), replacement)
+        }
+        .unwrap();
+        assert!(drawing.view().is(c"activeLayerSet", c"end"));
+        {
+            let _inner = unsafe {
+                TemporaryField::install(
+                    drawing.edit().field(c"activeLayerSet"),
+                    json::Owned::text(c"start"),
+                )
+            }
+            .unwrap();
+            assert_eq!(drawing.view().stamp(0), original);
+        }
+        assert!(drawing.view().is(c"activeLayerSet", c"end"));
+    }
+    assert_eq!(drawing.view().stamp(0), original);
+    let missing = json::Owned::from_bytes(br#"{"layerSetId":"deleted"}"#).unwrap();
+    assert!(PlanOutputOptions::read(missing.view())
+        .selected(drawing.view())
+        .is_none());
 }
 
 #[no_mangle]

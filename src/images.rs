@@ -84,7 +84,14 @@ pub unsafe extern "C" fn image_layout(o: *mut Json, three: bool, out: *mut Image
         (*out).logical_width = size.cx;
         (*out).logical_height = size.cy;
     } else {
-        let state = PlanOutput::begin((*out).level, o, v(0.0f64, 0.0f64), 2.0f64, 4000, 4000);
+        let state = PlanOutput::begin(
+            (*out).level,
+            PlanOutputOptions::read(PlanRef::from_raw(o)),
+            v(0.0f64, 0.0f64),
+            2.0f64,
+            4000,
+            4000,
+        );
         let b: Bounds = measure_output();
         std::mem::drop(state);
         if !b.valid {
@@ -243,7 +250,7 @@ impl Picture {
         }
         let output = PlanOutput::begin(
             size.level,
-            options,
+            PlanOutputOptions::read(PlanRef::from_raw(options)),
             size.center,
             size.zoom,
             size.logical_width,
