@@ -1191,432 +1191,295 @@ pub unsafe extern "C" fn camera_paste(p: *mut Json, o: *mut Json, src: *mut Json
     paste.apply(unsafe { PlanEdit::from_raw(o) });
 }
 
-unsafe fn default_id(o: *mut Json, prefix: *mut i8, base: *mut i8, n: i32) {
-    let mut tmp: [i8; 64] = [0; 64];
-    if (*id(o)) == 0 {
-        snprintf(
-            &raw mut tmp as *mut i8,
-            size_of::<[i8; 64]>(),
-            c"%s%d".as_ptr().cast_mut(),
-            prefix,
-            n,
-        );
-        setstr(o, c"id".as_ptr().cast_mut(), &raw mut tmp as *mut i8);
+fn default_id(row: &mut PlanEdit<'_>, prefix: &str, base: &CStr, ordinal: usize) {
+    if row.view().id().is_empty() {
+        let id =
+            CString::new(format!("{prefix}{ordinal}")).expect("constant prefix and decimal digits");
+        row.set_text(c"id", &id);
     }
-    if (*text(o, c"name".as_ptr().cast_mut())) == 0 {
-        snprintf(
-            &raw mut tmp as *mut i8,
-            size_of::<[i8; 64]>(),
-            c"%s %d".as_ptr().cast_mut(),
-            base,
-            n,
-        );
-        setstr(o, c"name".as_ptr().cast_mut(), &raw mut tmp as *mut i8);
+    if row.view().text(c"name").is_empty() {
+        row.set_text(c"name", &numbered_name(base, ordinal));
     }
 }
 
-unsafe fn camera_number(v0: *mut Json, fallback: f64) -> f64 {
-    if v0.is_null() {
-        return fallback;
+fn camera_number(value: PlanRef<'_>, fallback: f64) -> f64 {
+    if value.kind() == NUMBER {
+        return value.scalar_number();
     }
-    if (*v0).kind == NUMBER {
-        return (*v0).number;
-    }
-    let s: *mut i8 = str(v0);
-    let mut end: *mut i8 = null_mut::<i8>();
-    let x: f64 = strtod(s, &raw mut end);
-    if (end == s || !(fpclassify(2, 1, -1i32, -2i32, 0, x as f64) <= 0)) {
-        return fallback;
-    }
-    return if (*end.offset(strspn(end, c" \t\n\r".as_ptr().cast_mut()) as isize) as i32) != 0 {
-        fallback
-    } else {
-        x
-    };
-}
-
-unsafe fn camera_coords(q: *mut Json, x: f64, y: f64, z: f64) {
-    if q.is_null() || (*q).kind != OBJECT {
-        return;
-    }
-    setnum(
-        q,
-        c"x".as_ptr().cast_mut(),
-        camera_number(get(q, c"x".as_ptr().cast_mut()), x),
-    );
-    setnum(
-        q,
-        c"y".as_ptr().cast_mut(),
-        camera_number(get(q, c"y".as_ptr().cast_mut()), y),
-    );
-    if (fpclassify(2, 1, -1i32, -2i32, 0, z as f64) <= 0) {
-        setnum(
-            q,
-            c"z".as_ptr().cast_mut(),
-            camera_number(get(q, c"z".as_ptr().cast_mut()), z),
-        );
-    }
-}
-
-unsafe fn camera_optional(o: *mut Json, key: *mut i8) {
-    let value: *mut Json = get(o, key);
-    if value.is_null() || (*value).kind == NUMBER {
-        return;
-    }
-    let v0: f64 = camera_number(value, f32::NAN as f64);
-    if (fpclassify(2, 1, -1i32, -2i32, 0, v0 as f64) <= 0) {
-        setnum(o, key, v0);
-    } else {
-        unset(o, key);
-    }
-}
-
-unsafe fn clean_walk_point(q: *mut Json) {
-    camera_coords(q, 0.0f64, 0.0f64, f32::NAN as f64);
-    let key: *mut Json = get(q, c"key".as_ptr().cast_mut());
-    if key.is_null() {
-        return;
-    }
-    if (*key).kind == OBJECT {
+    match numeric_prefix(value.as_text()) {
+        Some((number, tail))
+            if number.is_finite()
+                && tail
+                    .iter()
+                    .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r')) =>
         {
-            let mut i: i32 = count(key) - 1;
-            while i >= 0 {
-                {
-                    let field0: *mut Json = at(key, i);
-                    let name: *mut i8 = (*field0).key;
-                    let positive: bool = strcmp(name, c"pause".as_ptr().cast_mut()) == 0
-                        || strcmp(name, c"speed".as_ptr().cast_mut()) == 0;
-                    let value: f64 = camera_number(field0, f32::NAN as f64);
-                    if (!(fpclassify(2, 1, -1i32, -2i32, 0, value as f64) <= 0)
-                        || (if (positive as i32) != 0 {
-                            ((value <= 0.0f64) as i32)
-                        } else {
-                            ((!(strcmp(name, c"eyeHeight".as_ptr().cast_mut()) == 0)
-                                && !(strcmp(name, c"pitch".as_ptr().cast_mut()) == 0)
-                                && !(strcmp(name, c"angle".as_ptr().cast_mut()) == 0))
-                                as i32)
-                        }) != 0)
-                    {
-                        remove_at(key, i);
-                    } else if (*field0).kind != NUMBER {
-                        setnum(key, name, value);
-                    }
-                }
-                i -= 1;
+            number
+        }
+        _ => fallback,
+    }
+}
+
+fn camera_coords(mut point: PlanEdit<'_>, x: f64, y: f64, z: Option<f64>) {
+    if point.view().kind() != OBJECT {
+        return;
+    }
+    for (key, fallback) in [(c"x", Some(x)), (c"y", Some(y)), (c"z", z)] {
+        if let Some(value) = fallback {
+            point.set_number(key, camera_number(point.view().field(key), value));
+        }
+    }
+}
+
+fn optional_number(row: &mut PlanEdit<'_>, key: &CStr) {
+    let value = row.view().field(key);
+    if value.is_null() || value.kind() == NUMBER {
+        return;
+    }
+    let number = camera_number(value, f64::NAN);
+    if number.is_finite() {
+        row.set_number(key, number);
+    } else {
+        row.unset(key);
+    }
+}
+
+fn clean_walk_point(mut point: PlanEdit<'_>) -> bool {
+    if point.view().kind() != OBJECT {
+        return false;
+    }
+    camera_coords(point.reborrow(), 0., 0., None);
+    let mut key = point.field(c"key");
+    if key.view().kind() == OBJECT {
+        for i in (0..key.view().count()).rev() {
+            let field = key.view().at(i);
+            let name = field.key().unwrap_or(c"");
+            let value = camera_number(field, f64::NAN);
+            let valid = match name.to_bytes() {
+                b"pause" | b"speed" => value > 0.,
+                b"eyeHeight" | b"pitch" | b"angle" => true,
+                _ => false,
+            };
+            if !valid || !value.is_finite() {
+                key.remove(i);
+            } else if field.kind() != NUMBER {
+                let name = name.to_owned();
+                key.set_number(&name, value);
             }
         }
     }
-    if (*key).kind != OBJECT || count(key) == 0 {
-        unset(q, c"key".as_ptr().cast_mut());
+    if key.view().kind() != OBJECT || key.view().count() == 0 {
+        point.unset(c"key");
+    }
+    let q = point.view().xy();
+    q.x.abs() < 1e7 && q.y.abs() < 1e7
+}
+
+fn read_camera(cam: &mut PlanEdit<'_>, ordinal: usize) {
+    default_id(cam, "cam", c"Camera", ordinal);
+    if !cam.view().is(c"kind", c"orthographic") {
+        cam.set_text(c"kind", c"perspective");
+    }
+    if cam.view().field(c"position").kind() != OBJECT {
+        set_camera_point(cam, c"position", v(0., 0.), 60.);
+    }
+    camera_coords(cam.field(c"position"), 0., 60., Some(0.));
+    let position = camera_plan_point(cam.view(), c"position");
+    let y = cam.view().field(c"position").num(c"y");
+    let target = add(position, v(100., 0.));
+    if cam.view().field(c"target").kind() != OBJECT {
+        set_camera_point(cam, c"target", target, y);
+    }
+    camera_coords(cam.field(c"target"), position.x + 100., y, Some(position.y));
+    for key in [c"fov", c"eyeHeight", c"clipWithin"] {
+        optional_number(cam, key);
+    }
+    let mut section = cam.field(c"section");
+    if section.view().kind() == OBJECT {
+        for key in [c"a", c"b"] {
+            camera_coords(section.field(key), 0., 0., None);
+        }
+        optional_number(&mut section, c"look");
+        optional_number(&mut section, c"backClip");
     }
 }
 
+/// The floor is read through a separate sibling borrow. Changing a lens
+/// cannot invalidate it, even when a repair replaces whole fields.
+fn repair_camera(
+    mut cam: PlanEdit<'_>,
+    levels: PlanRef<'_>,
+    ordinal: usize,
+    loading: bool,
+) -> bool {
+    let id = cam.view().text(c"levelId");
+    let floor = levels.find_id(id);
+    if cam.view().kind() != OBJECT || (!id.is_empty() && floor.is_null()) {
+        return false;
+    }
+    if loading {
+        read_camera(&mut cam, ordinal);
+        let ortho = cam.view().is(c"kind", c"orthographic");
+        if cam.view().num(c"fov") <= 0. {
+            cam.set_number(c"fov", if ortho { 480. } else { 55. });
+        }
+        if cam.view().text(c"view").is_empty() {
+            let view = if ortho {
+                if cam.view().has(c"section") {
+                    c"section"
+                } else {
+                    c"ortho-overview"
+                }
+            } else if !floor.is_null() || camera_range(cam.view()) <= 1.01 {
+                c"camera"
+            } else {
+                c"overview"
+            };
+            cam.set_text(c"view", view);
+        }
+    }
+    if cam.view().is(c"view", c"camera") && !floor.is_null() && cam.view().has(c"eyeHeight") {
+        let y = floor.num(c"elevation") + cam.view().num(c"eyeHeight");
+        let old = cam.view().field(c"position").num(c"y");
+        if fabs(old - y) > 1e-6 {
+            let aimed = cam.view().field(c"target").num(c"y");
+            cam.field(c"target").set_number(c"y", y + aimed - old);
+            cam.field(c"position").set_number(c"y", y);
+        }
+    }
+    let mut section = cam.field(c"section");
+    if section.view().kind() == OBJECT && length(section.view().direction()) > 0.0001 {
+        if section.view().num(c"look") != -1. {
+            section.set_number(c"look", 1.);
+        }
+        let clip = section.view().field(c"clipY");
+        if !clip.is_null()
+            && (clip.count() != 2
+                || clip.at(0).kind() != NUMBER
+                || clip.at(1).kind() != NUMBER
+                || clip.at(0).scalar_number() >= clip.at(1).scalar_number())
+        {
+            section.unset(c"clipY");
+        }
+        section_plane(cam);
+    } else if !section.view().is_null() {
+        cam.unset(c"section");
+    }
+    true
+}
+
+fn repair_walk(mut path: PlanEdit<'_>, levels: PlanRef<'_>, ordinal: usize, loading: bool) -> bool {
+    if path.view().kind() != OBJECT || path.view().field(c"points").kind() != ARRAY {
+        return false;
+    }
+    if loading {
+        default_id(&mut path, "wp", c"Path", ordinal);
+        if path.view().text(c"levelId").is_empty() {
+            path.set_text(c"levelId", levels.at(0).id());
+        }
+        path.set_number(
+            c"eyeHeight",
+            camera_number(path.view().field(c"eyeHeight"), 60.),
+        );
+        path.set_number(
+            c"speed",
+            fmax(1., camera_number(path.view().field(c"speed"), 36.)),
+        );
+        for key in [c"pitch", c"fov", c"focusHeight"] {
+            optional_number(&mut path, key);
+        }
+        if path.view().has(c"focus") && path.view().field(c"focus").kind() != OBJECT {
+            path.unset(c"focus");
+        }
+        camera_coords(path.field(c"focus"), 0., 0., None);
+        path.field(c"points").retain_edits(clean_walk_point);
+    }
+    path.view().field(c"points").count() >= 2
+        && !levels.find_id(path.view().text(c"levelId")).is_null()
+}
+
+pub(crate) fn repair_cameras(mut drawing: PlanEdit<'_>, loading: bool) {
+    let (mut cameras, levels) = drawing.field_with(c"cameras", c"levels");
+    let mut ordinal = 0;
+    cameras.retain_edits(|cam| {
+        ordinal += 1;
+        repair_camera(cam, levels, ordinal, loading)
+    });
+    let (mut paths, levels) = drawing.field_with(c"walkPaths", c"levels");
+    let mut ordinal = 0;
+    paths.retain_edits(|path| {
+        ordinal += 1;
+        repair_walk(path, levels, ordinal, loading)
+    });
+}
+
+/// # Safety
+/// The caller lends an editable drawing with no outstanding child borrows.
 #[no_mangle]
 pub unsafe extern "C" fn normalize_cameras(p: *mut Json, loading: bool) {
-    let cams: *mut Json = get(p, c"cameras".as_ptr().cast_mut());
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let paths: *mut Json = get(p, c"walkPaths".as_ptr().cast_mut());
-    {
-        let mut i: i32 = count(cams) - 1;
-        'cycle1: while i >= 0 {
-            {
-                let c: *mut Json = at(cams, i);
-                let l: *mut Json = find_id(levels, text(c, c"levelId".as_ptr().cast_mut()));
-                if (*c).kind != OBJECT
-                    || ((*text(c, c"levelId".as_ptr().cast_mut()) as i32) != 0 && l.is_null())
-                {
-                    remove_at(cams, i);
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut a: *mut Json = get(c, c"position".as_ptr().cast_mut());
-                let mut b: *mut Json = get(c, c"target".as_ptr().cast_mut());
-                let s: *mut Json = get(c, c"section".as_ptr().cast_mut());
-                let ortho: bool = is(
-                    c,
-                    c"kind".as_ptr().cast_mut(),
-                    c"orthographic".as_ptr().cast_mut(),
-                );
-                if loading {
-                    default_id(
-                        c,
-                        c"cam".as_ptr().cast_mut(),
-                        c"Camera".as_ptr().cast_mut(),
-                        i + 1,
-                    );
-                    if !ortho {
-                        setstr(
-                            c,
-                            c"kind".as_ptr().cast_mut(),
-                            c"perspective".as_ptr().cast_mut(),
-                        );
-                    }
-                    if a.is_null() || (*a).kind != OBJECT {
-                        camera_point(
-                            c,
-                            c"position".as_ptr().cast_mut(),
-                            v(0.0f64, 0.0f64),
-                            60.0f64,
-                        );
-                        a = get(c, c"position".as_ptr().cast_mut());
-                    }
-                    camera_coords(a, 0.0f64, 60.0f64, 0.0f64);
-                    if b.is_null() || (*b).kind != OBJECT {
-                        camera_point(
-                            c,
-                            c"target".as_ptr().cast_mut(),
-                            add(
-                                camera_xz(c, c"position".as_ptr().cast_mut()),
-                                v(100.0f64, 0.0f64),
-                            ),
-                            num(a, c"y".as_ptr().cast_mut()),
-                        );
-                        b = get(c, c"target".as_ptr().cast_mut());
-                    }
-                    camera_coords(
-                        b,
-                        num(a, c"x".as_ptr().cast_mut()) + 100.0f64,
-                        num(a, c"y".as_ptr().cast_mut()),
-                        num(a, c"z".as_ptr().cast_mut()),
-                    );
-                    camera_optional(c, c"fov".as_ptr().cast_mut());
-                    camera_optional(c, c"eyeHeight".as_ptr().cast_mut());
-                    camera_optional(c, c"clipWithin".as_ptr().cast_mut());
-                    if !s.is_null() && (*s).kind == OBJECT {
-                        camera_coords(
-                            get(s, c"a".as_ptr().cast_mut()),
-                            0.0f64,
-                            0.0f64,
-                            f32::NAN as f64,
-                        );
-                        camera_coords(
-                            get(s, c"b".as_ptr().cast_mut()),
-                            0.0f64,
-                            0.0f64,
-                            f32::NAN as f64,
-                        );
-                        camera_optional(s, c"look".as_ptr().cast_mut());
-                        camera_optional(s, c"backClip".as_ptr().cast_mut());
-                    }
-                    if num(c, c"fov".as_ptr().cast_mut()) <= 0.0f64 {
-                        setnum(
-                            c,
-                            c"fov".as_ptr().cast_mut(),
-                            (if (ortho as i32) != 0 { 480 } else { 55 }) as f64,
-                        );
-                    }
-                    if (*text(c, c"view".as_ptr().cast_mut())) == 0 {
-                        let range: f64 = hypot(
-                            dist(
-                                camera_xz(c, c"position".as_ptr().cast_mut()),
-                                camera_xz(c, c"target".as_ptr().cast_mut()),
-                            ),
-                            num(a, c"y".as_ptr().cast_mut()) - num(b, c"y".as_ptr().cast_mut()),
-                        );
-                        setstr(
-                            c,
-                            c"view".as_ptr().cast_mut(),
-                            (if (ortho as i32) != 0 {
-                                (if !s.is_null() {
-                                    c"section".as_ptr().cast_mut()
-                                } else {
-                                    c"ortho-overview".as_ptr().cast_mut()
-                                })
-                            } else {
-                                (if !l.is_null() || range <= 1.01f64 {
-                                    c"camera".as_ptr().cast_mut()
-                                } else {
-                                    c"overview".as_ptr().cast_mut()
-                                })
-                            }),
-                        );
-                    }
-                }
-                if (is(
-                    c,
-                    c"view".as_ptr().cast_mut(),
-                    c"camera".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                    && !l.is_null()
-                    && !get(c, c"eyeHeight".as_ptr().cast_mut()).is_null()
-                {
-                    let y: f64 = num(l, c"elevation".as_ptr().cast_mut())
-                        + num(c, c"eyeHeight".as_ptr().cast_mut());
-                    if fabs(num(a, c"y".as_ptr().cast_mut()) - y) > 1e-06f64 {
-                        setnum(
-                            b,
-                            c"y".as_ptr().cast_mut(),
-                            (y + num(b, c"y".as_ptr().cast_mut()))
-                                - num(a, c"y".as_ptr().cast_mut()),
-                        );
-                        setnum(a, c"y".as_ptr().cast_mut(), y);
-                    }
-                }
-                if !s.is_null() && (*s).kind == OBJECT && length(vec(s)) > 0.0001f64 {
-                    if num(s, c"look".as_ptr().cast_mut()) != (-1i32 as f64) {
-                        setnum(s, c"look".as_ptr().cast_mut(), 1.0f64);
-                    }
-                    let clip: *mut Json = get(s, c"clipY".as_ptr().cast_mut());
-                    if !clip.is_null()
-                        && (count(clip) != 2
-                            || (*at(clip, 0)).kind != NUMBER
-                            || (*at(clip, 1)).kind != NUMBER
-                            || (*at(clip, 0)).number >= (*at(clip, 1)).number)
-                    {
-                        unset(s, c"clipY".as_ptr().cast_mut());
-                    }
-                    section_plane(PlanEdit::from_raw(c));
-                } else if !s.is_null() {
-                    unset(c, c"section".as_ptr().cast_mut());
-                }
-            }
-            i -= 1;
-        }
-    }
-    {
-        let mut i: i32 = count(paths) - 1;
-        'cycle2: while i >= 0 {
-            {
-                let path0: *mut Json = at(paths, i);
-                let points: *mut Json = get(path0, c"points".as_ptr().cast_mut());
-                if (*path0).kind != OBJECT || points.is_null() || (*points).kind != ARRAY {
-                    remove_at(paths, i);
-                    {
-                        i -= 1;
-                        continue 'cycle2;
-                    }
-                }
-                if loading {
-                    default_id(
-                        path0,
-                        c"wp".as_ptr().cast_mut(),
-                        c"Path".as_ptr().cast_mut(),
-                        i + 1,
-                    );
-                    if (*text(path0, c"levelId".as_ptr().cast_mut())) == 0 {
-                        setstr(path0, c"levelId".as_ptr().cast_mut(), id(at(levels, 0)));
-                    }
-                    setnum(
-                        path0,
-                        c"eyeHeight".as_ptr().cast_mut(),
-                        camera_number(get(path0, c"eyeHeight".as_ptr().cast_mut()), 60.0f64),
-                    );
-                    setnum(
-                        path0,
-                        c"speed".as_ptr().cast_mut(),
-                        fmax(
-                            1.0f64,
-                            camera_number(get(path0, c"speed".as_ptr().cast_mut()), 36.0f64),
-                        ),
-                    );
-                    camera_optional(path0, c"pitch".as_ptr().cast_mut());
-                    camera_optional(path0, c"fov".as_ptr().cast_mut());
-                    camera_optional(path0, c"focusHeight".as_ptr().cast_mut());
-                    if !get(path0, c"focus".as_ptr().cast_mut()).is_null()
-                        && (*get(path0, c"focus".as_ptr().cast_mut())).kind != OBJECT
-                    {
-                        unset(path0, c"focus".as_ptr().cast_mut());
-                    }
-                    camera_coords(
-                        get(path0, c"focus".as_ptr().cast_mut()),
-                        0.0f64,
-                        0.0f64,
-                        f32::NAN as f64,
-                    );
-                    {
-                        let mut j: i32 = count(points) - 1;
-                        'cycle3: while j >= 0 {
-                            {
-                                let q: *mut Json = at(points, j);
-                                if (*q).kind == OBJECT {
-                                    clean_walk_point(q);
-                                }
-                                if (*q).kind != OBJECT
-                                    || fabs(num(q, c"x".as_ptr().cast_mut())) >= 10000000.0f64
-                                    || fabs(num(q, c"y".as_ptr().cast_mut())) >= 10000000.0f64
-                                {
-                                    remove_at(points, j);
-                                    {
-                                        j -= 1;
-                                        continue 'cycle3;
-                                    }
-                                }
-                            }
-                            j -= 1;
-                        }
-                    }
-                }
-                if count(points) < 2
-                    || (*points).kind != ARRAY
-                    || find_id(levels, text(path0, c"levelId".as_ptr().cast_mut())).is_null()
-                {
-                    remove_at(paths, i);
-                }
-            }
-            i -= 1;
-        }
-    }
+    repair_cameras(unsafe { PlanEdit::from_raw(p) }, loading);
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn facing_span(e: Stretch, eye: V) -> bool {
-    let side: i32 = outside_span(e);
+pub(crate) fn faces_camera(edge: Stretch, wall: PlanRef<'_>, eye: V) -> bool {
+    let side = outside_span(edge);
     if side == 0
-        || (is(
-            e.wall,
-            c"kind".as_ptr().cast_mut(),
-            c"divider".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(
-            e.wall,
-            c"kind".as_ptr().cast_mut(),
-            c"slab-footing".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(
-            e.wall,
-            c"kind".as_ptr().cast_mut(),
-            c"railing".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(
-            e.wall,
-            c"kind".as_ptr().cast_mut(),
-            c"deck-railing".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
+        || matches!(
+            wall.text(c"kind").to_bytes(),
+            b"divider" | b"slab-footing" | b"railing" | b"deck-railing"
+        )
     {
         return false;
     }
-    let n: V = mul(perp(unit(sub(e.b, e.a))), side as f64);
-    return dot(n, sub(eye, e.a)) > num(e.wall, c"thickness".as_ptr().cast_mut()) * 0.5f64 + 1.0f64;
+    let normal = mul(perp(unit(sub(edge.b, edge.a))), f64::from(side));
+    dot(normal, sub(eye, edge.a)) > wall.num(c"thickness") * 0.5 + 1.
 }
 
+/// # Safety
+/// The edge must identify a readable wall for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn facing_span(edge: Stretch, eye: V) -> bool {
+    faces_camera(edge, unsafe { PlanRef::from_raw(edge.wall) }, eye)
+}
+
+/// Keep only values needed during object rendering. Native scene
+/// callbacks cannot invalidate this copy of the wall geometry.
+pub(crate) struct CameraWall {
+    origin: V,
+    axis: V,
+    thickness: f64,
+}
+
+impl CameraWall {
+    pub(crate) fn from_wall(wall: PlanRef<'_>) -> Self {
+        Self {
+            origin: wall.point(c"a"),
+            axis: wall.direction(),
+            thickness: wall.num(c"thickness"),
+        }
+    }
+
+    pub(crate) fn hides(&self, item: PlanRef<'_>) -> bool {
+        if item.num(c"elevation") < 30. && item.num(c"height") < 80. {
+            return false;
+        }
+        let offset = sub(item.xy(), self.origin);
+        let square = dot(self.axis, self.axis);
+        if square < 1e-6 {
+            return false;
+        }
+        let t = dot(offset, self.axis) / square;
+        if !(-0.05..=1.05).contains(&t) {
+            return false;
+        }
+        let reach = (self.thickness + fmin(item.num(c"width"), item.num(c"depth"))) * 0.5 + 2.;
+        length(sub(offset, mul(self.axis, t))) <= reach
+    }
+}
+
+/// # Safety
+/// Lend readable object and wall nodes or null pointers.
 #[no_mangle]
 pub unsafe extern "C" fn behind_wall(o: *mut Json, w: *mut Json) -> bool {
-    let o = PlanRef::from_raw(o);
-    let w = PlanRef::from_raw(w);
-
-    if o.num(c"elevation") < 30.0f64 && o.num(c"height") < 80.0f64 {
-        return false;
-    }
-    let d: V = w.direction();
-    let v0: V = sub(o.xy(), w.point(c"a"));
-    let square: f64 = dot(d, d);
-    if square < 1e-06f64 {
-        return false;
-    }
-    let t: f64 = dot(v0, d) / square;
-    if t < (-0.05f64) || t > 1.05f64 {
-        return false;
-    }
-    let reach: f64 =
-        (w.num(c"thickness") + fmin(o.num(c"width"), o.num(c"depth"))) * 0.5f64 + 2.0f64;
-    return length(sub(v0, mul(d, t))) <= reach;
+    unsafe { CameraWall::from_wall(PlanRef::from_raw(w)).hides(PlanRef::from_raw(o)) }
 }
 
 pub(crate) fn near_clip(walk: bool, distance: f64, camera: PlanRef<'_>) -> f64 {
@@ -1926,6 +1789,76 @@ mod extent_tests {
             .draft(CAM_WALL, v(0., 0.), v(50., 50.), None)
             .is_none());
         assert!(!drawing.view().has(c"cameras"));
+    }
+
+    #[test]
+    fn old_camera_numbers_keep_their_original_indices_and_field_rules() {
+        let mut plan=json::Owned::from_bytes(br#"{
+            "levels":[{"id":"first","elevation":-10}],
+            "cameras":[false,{"levelId":"gone"},{"levelId":"first","position":{"x":" 2.5e+2 \t","y":"40 ","z":"-4.5"},"eyeHeight":"62.25","fov":"55 deg","clipWithin":"Inf","section":{"a":{"x":"-1"},"b":{"x":12},"clipY":[3,2]}}]
+        }"#).unwrap();
+        repair_cameras(plan.edit(), true);
+        let cameras = plan.view().field(c"cameras");
+        assert_eq!(cameras.count(), 1);
+        let cam = cameras.at(0);
+        assert_eq!(cam.id(), c"cam3");
+        assert_eq!(cam.text(c"name"), c"Camera 3");
+        assert_eq!(cam.num(c"fov"), 55.);
+        assert!(!cam.has(c"clipWithin"));
+        assert!(!cam.field(c"section").has(c"clipY"));
+        assert_eq!(cam.field(c"position").num(c"x"), 250.);
+        assert_eq!(cam.field(c"target").num(c"x"), 350.);
+        assert_eq!(cam.field(c"target").num(c"y"), 52.25);
+        assert_eq!(cam.field(c"target").num(c"z"), -4.5);
+        let before = cam.stamp(0);
+        repair_cameras(plan.edit(), false);
+        assert_eq!(plan.view().field(c"cameras").at(0).stamp(0), before);
+    }
+
+    #[test]
+    fn repairs_keep_valid_keyframes_and_remove_incomplete_paths() {
+        let mut plan=json::Owned::from_bytes(br#"{
+            "levels":[{"id":"main"}],
+            "walkPaths":[{"points":[{},null]},false,{"speed":"0","focus":false,
+                "points":[{"x":10000000},null,{"x":"-2.25","key":{"pause":"0","angle":"90","speed":"1.5","other":10}},{"key":{"eyeHeight":"bad"}}]}]
+        }"#).unwrap();
+        repair_cameras(plan.edit(), true);
+        let paths = plan.view().field(c"walkPaths");
+        assert_eq!(paths.count(), 1);
+        let path = paths.at(0);
+        assert_eq!(path.id(), c"wp3");
+        assert_eq!(path.text(c"levelId"), c"main");
+        assert_eq!(path.num(c"speed"), 1.);
+        assert!(!path.has(c"focus"));
+        let points = path.field(c"points");
+        assert_eq!(points.count(), 2);
+        assert_eq!(points.at(0).num(c"x"), -2.25);
+        let key = points.at(0).field(c"key");
+        assert_eq!(key.count(), 2);
+        assert_eq!(key.num(c"angle"), 90.);
+        assert_eq!(key.num(c"speed"), 1.5);
+        assert!(!points.at(1).has(c"key"));
+    }
+
+    #[test]
+    fn hidden_object_test_uses_the_measured_wall_after_the_source_is_gone() {
+        let wall = {
+            let original = json::Owned::from_bytes(
+                br#"{"a":{"x":0,"y":0},"b":{"x":120,"y":0},"thickness":4}"#,
+            )
+            .unwrap();
+            CameraWall::from_wall(original.view())
+        };
+        let mut item =
+            json::Owned::from_bytes(br#"{"x":20,"y":5,"height":90,"width":24,"depth":28}"#)
+                .unwrap();
+        assert!(wall.hides(item.view()));
+        item.edit().set_number(c"height", 30.);
+        assert!(!wall.hides(item.view()));
+        item.edit().set_number(c"elevation", 50.);
+        assert!(wall.hides(item.view()));
+        item.edit().set_number(c"x", 180.);
+        assert!(!wall.hides(item.view()));
     }
 
     #[test]

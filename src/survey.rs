@@ -94,14 +94,10 @@ fn leading_number(text: &[u8]) -> Option<(f64, &[u8])> {
     let mut buffer = [0u8; ANGLE_CAPACITY];
     let n = text.len().min(ANGLE_CAPACITY - 1);
     buffer[..n].copy_from_slice(&text[..n]);
-    let start: *const i8 = buffer.as_ptr().cast();
-    let mut end = null_mut();
-    // SAFETY: the buffer is terminated, and `end` stays inside it.
-    let (x, used) = unsafe {
-        let x = strtod(start, &raw mut end);
-        (x, end.cast_const().offset_from(start) as usize)
-    };
-    (used > 0).then(|| (x, &text[used..]))
+    let input = CStr::from_bytes_until_nul(&buffer).ok()?;
+    let (x, tail) = numeric_prefix(input)?;
+    let used = input.to_bytes().len() - tail.len();
+    Some((x, text.get(used..)?))
 }
 
 /// Unsigned degrees, minutes and seconds in uppercase text. Units may be left

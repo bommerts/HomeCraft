@@ -6827,42 +6827,41 @@ unsafe fn roof_trim(s: *mut Scene, level: *mut Json) {
     }
 }
 
-/// Walls that face the camera, as a sorted set of unique pointers.
+/// Identities are only compared. Keep a copy of the geometry needed by
+/// later object visits, so a hidden wall is never read through its address.
 #[derive(Default)]
-struct Hidden(Vec<*mut Json>);
+struct Hidden(std::collections::BTreeMap<*mut Json, CameraWall>);
 
 impl Hidden {
-    fn new(mut walls: Vec<*mut Json>) -> Self {
-        walls.sort_unstable();
-        walls.dedup();
-        Self(walls)
+    fn facing(walls: PlanRef<'_>, faces: FaceView<'_>, eye: V) -> Self {
+        if faces.edges().is_empty() {
+            return Self::default();
+        }
+        let index: std::collections::HashMap<_, _> = walls
+            .children()
+            .map(|w| (w.as_ptr().cast_mut(), w))
+            .collect();
+        let mut hidden = Self::default();
+        for &edge in faces.edges() {
+            if let Some(&wall) = index.get(&edge.wall) {
+                if faces_camera(edge, wall, eye) {
+                    hidden
+                        .0
+                        .entry(edge.wall)
+                        .or_insert_with(|| CameraWall::from_wall(wall));
+                }
+            }
+        }
+        hidden
     }
 
     fn contains(&self, wall: *mut Json) -> bool {
-        self.0.binary_search(&wall).is_ok()
+        self.0.contains_key(&wall)
     }
-}
 
-/// # Safety
-/// `s` must be a live scene with live faces.
-unsafe fn hidden_walls(s: *mut Scene) -> Hidden {
-    if !(*s).hide_facing || (*(*s).faces).edges == 0 {
-        return Hidden::default();
+    fn hides(&self, item: PlanRef<'_>) -> bool {
+        self.0.values().any(|wall| wall.hides(item))
     }
-    let faces = (*s).faces;
-    let mut walls = Vec::new();
-    for &e in face_edges(faces) {
-        if facing_span(e, (*s).camera) {
-            walls.push(e.wall);
-        }
-    }
-    Hidden::new(walls)
-}
-
-/// # Safety
-/// `o` and every hidden wall must be live.
-unsafe fn object_hidden(hidden: &Hidden, o: *mut Json) -> bool {
-    hidden.0.iter().any(|&w| behind_wall(o, w))
 }
 
 /// The native scene borrows these records only during synchronous model
@@ -7193,7 +7192,15 @@ pub unsafe extern "C" fn scene_build(s: *mut Scene) {
                 drop(through);
                 drop(above);
                 rises.sort_by(rise_order);
-                let hidden: Hidden = hidden_walls(s);
+                let hidden = if (*s).hide_facing {
+                    Hidden::facing(
+                        PlanRef::from_raw(walls),
+                        FaceView::from_raw(&raw const f),
+                        (*s).camera,
+                    )
+                } else {
+                    Hidden::default()
+                };
                 {
                     let mut j: i32 = 0;
                     'cycle5: while j < count(walls) {
@@ -7316,7 +7323,7 @@ pub unsafe extern "C" fn scene_build(s: *mut Scene) {
                                         true,
                                     ) as i32)
                                         != 0
-                                    && !object_hidden(&hidden, o)
+                                    && !hidden.hides(PlanRef::from_raw(o))
                                 {
                                     scene_part(
                                         s,

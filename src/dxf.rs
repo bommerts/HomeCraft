@@ -524,16 +524,9 @@ fn real_value(value: Option<&CStr>, fallback: f64) -> f64 {
     let Some(value) = value else {
         return fallback;
     };
-    let start = value.as_ptr();
-    let mut end: *mut i8 = null_mut();
-    // SAFETY: `value` is NUL-terminated, so strtod reads only within it and sets
-    // `end` to a position inside it.
-    let val = unsafe { strtod(start, &mut end) };
-    let used = (end as usize).wrapping_sub(start as usize);
-    if used != 0 && used == value.to_bytes().len() && val.is_finite() && val.abs() <= 1e12 {
-        val
-    } else {
-        fallback
+    match numeric_prefix(value) {
+        Some((val, [])) if val.is_finite() && val.abs() <= 1e12 => val,
+        _ => fallback,
     }
 }
 

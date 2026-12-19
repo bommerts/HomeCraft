@@ -251,6 +251,21 @@ pub(crate) fn measurement_text(
     }
 }
 
+/// Read the same decimal, exponent and hexadecimal prefixes accepted
+/// by the original Windows drawing tools. Each caller decides if the
+/// remaining bytes and nonfinite values are valid for its file format.
+pub(crate) fn numeric_prefix(input: &CStr) -> Option<(f64, &[u8])> {
+    let mut end = std::ptr::null_mut();
+    // SAFETY: input is terminated. The CRT only reads it and returns
+    // an end pointer into that same buffer, possibly at its terminator.
+    let number = unsafe { crate::strtod(input.as_ptr(), &raw mut end) };
+    let used = (end as usize).checked_sub(input.as_ptr() as usize)?;
+    if used == 0 {
+        return None;
+    }
+    Some((number, input.to_bytes().get(used..)?))
+}
+
 /// Ten significant digits, with the same exponent thresholds as %.10g.
 /// Material codes and other saved keys depend on the exact spelling.
 pub(crate) fn decimal_key(x: f64) -> std::ffi::CString {

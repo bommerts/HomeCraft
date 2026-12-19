@@ -651,7 +651,7 @@ unsafe fn migrate(p: *mut Json) -> bool {
     normalize_mep(p, true);
     normalize_layout(p, true);
     repair_dimensions(PlanRef::empty(), &mut PlanEdit::from_raw(p), true);
-    normalize_cameras(p, true);
+    repair_cameras(PlanEdit::from_raw(p), true);
     repair_solar(
         PlanRef::from_raw(scene_library().data),
         PlanEdit::from_raw(p),
@@ -1875,7 +1875,7 @@ pub unsafe extern "C" fn commit_action(d: *mut Document, label: *mut i8) -> bool
         &mut PlanEdit::from_raw((*d).plan),
         false,
     );
-    normalize_cameras((*d).plan, false);
+    repair_cameras(PlanEdit::from_raw((*d).plan), false);
     repair_solar(
         PlanRef::from_raw(scene_library().data),
         PlanEdit::from_raw((*d).plan),

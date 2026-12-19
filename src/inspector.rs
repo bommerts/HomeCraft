@@ -651,15 +651,7 @@ unsafe fn number_style(h: *mut c_void) {
 // Point sizes historically accept the CRT's numeric prefixes, including
 // scientific notation. Use a checked suffix after the numeric conversion.
 fn point_size(text: &CStr) -> Option<f64> {
-    let mut end = null_mut();
-    // SAFETY: strtod borrows this terminated text and returns a position
-    // within that same allocation, including its terminator.
-    let size = unsafe { strtod(text.as_ptr(), &raw mut end) };
-    let used = (end as usize).checked_sub(text.as_ptr() as usize)?;
-    if used == 0 {
-        return None;
-    }
-    let tail = text.to_bytes().get(used..)?;
+    let (size, tail) = numeric_prefix(text)?;
     let start = tail.iter().position(|&b| !field_space(b))?;
     let suffix = &tail[start..];
     (suffix.get(..2)?.eq_ignore_ascii_case(b"pt")

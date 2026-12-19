@@ -6025,15 +6025,13 @@ unsafe extern "C" fn cabinet_face_action(h: *mut c_void, edits: *mut Json, conte
 
 /// Preserve decimal, exponent and hexadecimal parts accepted by Windows.
 fn numeric_code(code: &std::ffi::CStr, start: usize) -> (f64, usize) {
-    let tail = &code.to_bytes_with_nul()[start..];
-    let mut end = null_mut();
-    // SAFETY: tail ends at the original NUL. strtod only reads and returns
-    // the end of the number within that same string.
-    let number = unsafe { strtod(tail.as_ptr().cast_mut().cast(), &raw mut end) };
-    let used = (end as usize)
-        .saturating_sub(tail.as_ptr() as usize)
-        .clamp(1, tail.len() - 1);
-    (number, start + used)
+    if start >= code.to_bytes().len() {
+        return (0., code.to_bytes().len());
+    }
+    match numeric_prefix(&code[start..]) {
+        Some((number, rest)) => (number, code.to_bytes().len() - rest.len()),
+        None => (0., start.saturating_add(1)),
+    }
 }
 
 fn compare_codes(a: &std::ffi::CStr, b: &std::ffi::CStr) -> std::cmp::Ordering {

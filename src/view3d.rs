@@ -2753,7 +2753,7 @@ pub(crate) fn view_for_camera(cam: PlanRef<'_>) -> i32 {
     }
 }
 
-fn camera_range(cam: PlanRef<'_>) -> f64 {
+pub(crate) fn camera_range(cam: PlanRef<'_>) -> f64 {
     let height = cam.field(c"position").num(c"y") - cam.field(c"target").num(c"y");
     hypot(
         dist(
