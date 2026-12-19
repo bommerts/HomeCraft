@@ -1741,20 +1741,191 @@ impl DialogWindow<'_> {
             }
         }
     }
+    pub(crate) fn try_child_text(self, id: i32, text: &[u16]) -> bool {
+        if !self.is_live() || !text.contains(&0) {
+            return false;
+        }
+        // SAFETY: the control synchronously copies the terminated input.
+        let ok = unsafe { SetDlgItemTextW(self.handle, id, text.as_ptr().cast_mut()) };
+        ok != 0 && self.is_live()
+    }
+
     pub(crate) fn child_text(self, id: i32, text: &[u16]) {
+        self.try_child_text(id, text);
+    }
+
+    pub(crate) fn title(self, text: &[u16]) {
         if self.is_live() && text.contains(&0) {
-            // SAFETY: the control synchronously copies the terminated input.
+            // SAFETY: Windows copies the terminated caption synchronously.
             unsafe {
-                SetDlgItemTextW(self.handle, id, text.as_ptr().cast_mut());
+                SetWindowTextW(self.handle, text.as_ptr().cast_mut());
             }
         }
     }
+
+    /// # Safety
+    /// The child must be a standard Unicode edit control that consumes
+    /// EM_REPLACESEL text synchronously without retaining the pointer.
+    pub(crate) unsafe fn insert_text(self, id: i32, text: &[u16]) {
+        if self.is_live() && text.contains(&0) {
+            unsafe {
+                SendDlgItemMessageW(self.handle, id, 194, 1, text.as_ptr() as i64);
+            }
+        }
+    }
+
+    pub(crate) fn focus_edit(self, id: i32, select_all: bool) {
+        if !self.is_live() {
+            return;
+        }
+        // SAFETY: only the live child may receive focus. Setting focus
+        // can dispatch a nested message, so recheck before selection.
+        let child = unsafe { GetDlgItem(self.handle, id) };
+        if child.is_null() {
+            return;
+        }
+        unsafe {
+            SetFocus(child);
+        }
+        if select_all && self.is_live() && unsafe { GetDlgItem(self.handle, id) } == child {
+            // SAFETY: EM_SETSEL takes two offsets in the edit control.
+            unsafe {
+                SendMessageW(child, 177, 0, -1);
+            }
+        }
+    }
+
     pub(crate) fn end(self, accepted: bool) {
         if self.is_live() {
             unsafe {
                 EndDialog(self.handle, i64::from(accepted));
             }
         }
+    }
+}
+
+/// A single-selection string list box. Windows can sort its rows. The
+/// item data identifies a position in the caller's current population.
+#[derive(Clone, Copy)]
+pub(crate) struct TextList<'a> {
+    window: DialogWindow<'a>,
+    id: i32,
+    handle: *mut c_void,
+}
+
+enum ListAction {
+    Redraw(bool),
+    Reset,
+    Current,
+    Read(u64),
+    Tag(u64, i64),
+    Select(u64),
+}
+
+struct ListRedraw<'a>(TextList<'a>);
+impl Drop for ListRedraw<'_> {
+    fn drop(&mut self) {
+        let list = self.0;
+        let _ = list.send(ListAction::Redraw(true));
+        if list.live() {
+            // SAFETY: redraw this same list only, with no borrowed rectangle.
+            unsafe {
+                InvalidateRect(list.handle, null_mut(), 1);
+            }
+        }
+    }
+}
+
+impl<'a> TextList<'a> {
+    /// # Safety
+    /// The resource uses a standard Unicode list that copies strings
+    /// synchronously. Do not replace its procedure or destroy and recreate
+    /// the child during an operation.
+    pub(crate) unsafe fn attach(window: DialogWindow<'a>, id: i32) -> Option<Self> {
+        if !window.is_live() {
+            return None;
+        }
+        let handle = unsafe { GetDlgItem(window.handle, id) };
+        if handle.is_null() {
+            return None;
+        }
+        let mut class = [0u16; 32];
+        // SAFETY: class is writable for the advertised capacity.
+        let n = unsafe { GetClassNameW(handle, class.as_mut_ptr(), class.len() as i32) };
+        let style = unsafe { GetWindowLongPtrW(handle, -16) };
+        if n <= 0
+            || wide_content(&class) != wide_content(wide_str!("ListBox"))
+            || style & (8 | 2048 | 8192) != 0
+            || (style & (16 | 32) != 0 && style & 64 == 0)
+        {
+            return None;
+        }
+        Some(Self { window, id, handle })
+    }
+
+    fn live(self) -> bool {
+        self.window.is_live() && unsafe { GetDlgItem(self.window.handle, self.id) } == self.handle
+    }
+
+    fn send(self, action: ListAction) -> Option<i64> {
+        let (msg, wp, lp) = match action {
+            ListAction::Redraw(enabled) => (11, u64::from(enabled), 0),
+            ListAction::Reset => (388, 0, 0),
+            ListAction::Current => (392, 0, 0),
+            ListAction::Read(row) => (409, row, 0),
+            ListAction::Tag(row, tag) => (410, row, tag),
+            ListAction::Select(row) => (390, row, 0),
+        };
+        if !self.live() {
+            return None;
+        }
+        // SAFETY: private callers pass only scalar list messages and
+        // WM_SETREDRAW. Pointer-bearing messages are issued separately.
+        let reply = unsafe { SendMessageW(self.handle, msg, wp, lp) };
+        self.live().then_some(reply)
+    }
+
+    pub(crate) fn selected(self, generation: u32, len: usize) -> Option<usize> {
+        let row = u64::try_from(self.send(ListAction::Current)?).ok()?;
+        control_index(self.send(ListAction::Read(row))?, generation, len)
+    }
+
+    pub(crate) fn refill<'s>(
+        self,
+        labels: impl IntoIterator<Item = &'s [u16]>,
+        generation: u32,
+        selected: Option<usize>,
+    ) -> Option<()> {
+        self.send(ListAction::Redraw(false))?;
+        let _redraw = ListRedraw(self);
+        self.send(ListAction::Reset)?;
+        let mut count = 0;
+        for (index, label) in labels.into_iter().enumerate() {
+            let tag = control_tag(generation, index)?;
+            if !self.live() || !label.contains(&0) {
+                return None;
+            }
+            // SAFETY: this string list copies the terminated input. Its
+            // returned row may be different from the insertion order.
+            let row = unsafe { SendMessageW(self.handle, 384, 0, label.as_ptr() as i64) };
+            let row = u64::try_from(row).ok()?;
+            if self.send(ListAction::Tag(row, tag))? < 0 {
+                return None;
+            }
+            count += 1;
+        }
+        let mut row = 0;
+        if let Some(selected) = selected.filter(|&i| i < count) {
+            let tag = control_tag(generation, selected)?;
+            for i in 0..count {
+                if self.send(ListAction::Read(i as u64))? == tag {
+                    row = i;
+                    break;
+                }
+            }
+        }
+        self.send(ListAction::Select(row as u64))?;
+        Some(())
     }
 }
 

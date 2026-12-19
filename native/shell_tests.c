@@ -7191,6 +7191,63 @@ static void macro_commands(void) {
     check_ui_idle();
 }
 
+static HWND pending_macro_parent;
+static int nested_macro_edit(HWND h) {
+    CHECK(!GetWindowLongPtrW(h, DWLP_USER));
+    CHECK(IsWindow(pending_macro_parent));
+    SendMessageW(pending_macro_parent, WM_COMMAND, MAKEWPARAM(18, BN_CLICKED), 0);
+    CHECK(ListBox_GetCount(GetDlgItem(pending_macro_parent, 11)) == 1);
+    CHECK(SetDlgItemTextW(h, 10, L"new_name"));
+    dialog_press(h, IDOK);
+    return IDOK;
+}
+static int nested_macro_manager(HWND h) {
+    CHECK(!GetWindowLongPtrW(h, DWLP_USER));
+    HWND list = GetDlgItem(h, 11);
+    pick_macro(h, L"old_name");
+    LRESULT old = SendMessageW(list, LB_GETITEMDATA, 0, 0);
+    CHECK(old > 0);
+    combo_select(h, 10, 1);
+    combo_select(h, 10, 0);
+    LRESULT fresh = SendMessageW(list, LB_GETITEMDATA, 0, 0);
+    CHECK(old != fresh && fresh > 0);
+    CHECK(SendMessageW(list, LB_SETITEMDATA, 0, old) != LB_ERR);
+    CHECK(SendMessageW(list, LB_GETITEMDATA, 0, 0) == old);
+    dialog_pick(h, 11, 0);
+    CHECK(!IsWindowEnabled(GetDlgItem(h, 16)) && !IsWindowEnabled(GetDlgItem(h, 18)));
+    CHECK(SendMessageW(list, LB_SETITEMDATA, 0, fresh) != LB_ERR);
+    CHECK(SendMessageW(list, LB_GETITEMDATA, 0, 0) == fresh);
+    dialog_pick(h, 11, 0);
+    pending_macro_parent = h;
+    dialog_press(h, 16);
+    pending_macro_parent = NULL;
+    pick_macro(h, L"new_name");
+    setstr(at(get(plan(), "annotations"), 0), "text", "Edited during rename");
+    return IDOK;
+}
+static void macro_state_commands(void) {
+    command(NEW_PLAN);
+    Json *p = plan(), *note = create(p, "annotations", level_id());
+    setstr(note, "kind", "text");
+    setstr(note, "text", "%old_name%");
+    setpt(note, "at", v(45, 20));
+    Json *macros = put(settings(p), "textMacros", node(ARRAY));
+    Json *entry = push(macros, node(OBJECT));
+    setstr(entry, "name", "old_name");
+    setstr(entry, "value", "A");
+    changed(true);
+    int step = app.doc.current;
+    expect_step((DialogStep){231, NULL, NULL, nested_macro_manager});
+    expect_step((DialogStep){232, NULL, NULL, nested_macro_edit});
+    command(NOTE_MACROS);
+    CHECK(app.doc.current == step);
+    CHECK(is(at(get(settings(p), "textMacros"), 0), "name", "old_name"));
+    CHECK(is(at(get(p, "annotations"), 0), "text", "Edited during rename"));
+    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    command(NEW_PLAN);
+    check_ui_idle();
+}
+
 static int stale_search_item(HWND h) {
     HWND grid = GetDlgItem(h, 10);
     CHECK(!GetWindowLongPtrW(h, DWLP_USER));
@@ -15131,6 +15188,7 @@ int main(int argc, char **argv) {
     RUN_TEST(layer_paint_commands());
     RUN_TEST(terrain_tool_commands());
     RUN_TEST(macro_commands());
+    RUN_TEST(macro_state_commands());
     RUN_TEST(plan_text_commands());
     RUN_TEST(search_state_commands());
     RUN_TEST(note_style_commands());

@@ -1159,7 +1159,7 @@ pub(crate) fn macro_reference(name: &[u8]) -> Vec<u8> {
 }
 
 /// Fields of an annotation that may hold macro references.
-const MACRO_FIELDS: [&CStr; 4] = [c"text", c"lower", c"tag", c"title"];
+pub(crate) const MACRO_FIELDS: [&CStr; 4] = [c"text", c"lower", c"tag", c"title"];
 
 /// Check every new value and the shared budget before changing either
 /// list. A failed rename leaves the drawing and custom macros untouched.

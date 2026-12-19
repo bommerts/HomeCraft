@@ -172,180 +172,113 @@ unsafe fn editor_font(h: *mut c_void, ed: &InlineEditor) {
     std::mem::drop(old);
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct AnnotationsRecord45 {
-    pub name: *mut i8,
-    pub description: *mut i8,
-}
-const GLOBAL_MACROS: [AnnotationsRecord45; 11] = [
-    AnnotationsRecord45 {
-        name: c"date".as_ptr().cast_mut(),
-        description: c"Date".as_ptr().cast_mut(),
-    },
-    AnnotationsRecord45 {
-        name: c"date.short".as_ptr().cast_mut(),
-        description: c"Short date".as_ptr().cast_mut(),
-    },
-    AnnotationsRecord45 {
-        name: c"date.long".as_ptr().cast_mut(),
-        description: c"Long date".as_ptr().cast_mut(),
-    },
-    AnnotationsRecord45 {
-        name: c"time".as_ptr().cast_mut(),
-        description: c"Time".as_ptr().cast_mut(),
-    },
-    AnnotationsRecord45 {
-        name: c"file".as_ptr().cast_mut(),
-        description: c"Plan file name".as_ptr().cast_mut(),
-    },
-    AnnotationsRecord45 {
-        name: c"floor_name".as_ptr().cast_mut(),
-        description: c"Floor name".as_ptr().cast_mut(),
-    },
-    AnnotationsRecord45 {
-        name: c"degree".as_ptr().cast_mut(),
-        description: c"Degree symbol".as_ptr().cast_mut(),
-    },
-    AnnotationsRecord45 {
-        name: c"plus_minus".as_ptr().cast_mut(),
-        description: c"Plus or minus symbol".as_ptr().cast_mut(),
-    },
-    AnnotationsRecord45 {
-        name: c"diameter".as_ptr().cast_mut(),
-        description: c"Diameter symbol".as_ptr().cast_mut(),
-    },
-    AnnotationsRecord45 {
-        name: c"centerline".as_ptr().cast_mut(),
-        description: c"Centerline symbol".as_ptr().cast_mut(),
-    },
-    AnnotationsRecord45 {
-        name: c"squared".as_ptr().cast_mut(),
-        description: c"Squared symbol".as_ptr().cast_mut(),
-    },
+/// Global definitions are immutable. Per-drawing entries are owned by
+/// the drawing or the macro dialog's detached list.
+const GLOBAL_MACROS: [(&CStr, &CStr); 11] = [
+    (c"date", c"Date"),
+    (c"date.short", c"Short date"),
+    (c"date.long", c"Long date"),
+    (c"time", c"Time"),
+    (c"file", c"Plan file name"),
+    (c"floor_name", c"Floor name"),
+    (c"degree", c"Degree symbol"),
+    (c"plus_minus", c"Plus or minus symbol"),
+    (c"diameter", c"Diameter symbol"),
+    (c"centerline", c"Centerline symbol"),
+    (c"squared", c"Squared symbol"),
 ];
-unsafe fn insert_macro(
-    h: *mut c_void,
-    note: Option<PlanRef<'_>>,
-    custom: *mut Json,
-    skip: *mut i8,
-) {
-    let rows = node(ARRAY);
-    let on_sheet = note.is_some_and(|o| {
-        o.is(c"kind", c"text") && !o.field(c"fontSize").is_null() && o.field(c"levelId").is_null()
-    });
-    if on_sheet {
-        let mut vars: [*mut i8; 15] = [
-            c"page".as_ptr().cast_mut(),
-            c"numpages".as_ptr().cast_mut(),
-            c"sheet_name".as_ptr().cast_mut(),
-            c"sheet_number".as_ptr().cast_mut(),
-            c"scale".as_ptr().cast_mut(),
-            c"project".as_ptr().cast_mut(),
-            c"address".as_ptr().cast_mut(),
-            c"client".as_ptr().cast_mut(),
-            c"designer".as_ptr().cast_mut(),
-            c"company".as_ptr().cast_mut(),
-            c"phone".as_ptr().cast_mut(),
-            c"date".as_ptr().cast_mut(),
-            c"revision".as_ptr().cast_mut(),
-            c"notes".as_ptr().cast_mut(),
-            c"today".as_ptr().cast_mut(),
-        ];
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[*mut i8; 15]>() / size_of::<*mut i8>()) as i32)) {
-                {
-                    let mut name: [i8; 64] = [0; 64];
-                    snprintf(
-                        &raw mut name as *mut i8,
-                        size_of::<[i8; 64]>(),
-                        c"%%%s%%".as_ptr().cast_mut(),
-                        vars[i as usize],
-                    );
-                    list_row(
-                        rows,
-                        &raw mut name as *mut i8,
-                        c"Filled in on each printed page".as_ptr().cast_mut(),
-                    );
+
+const PAGE_MACROS: [&CStr; 15] = [
+    c"page",
+    c"numpages",
+    c"sheet_name",
+    c"sheet_number",
+    c"scale",
+    c"project",
+    c"address",
+    c"client",
+    c"designer",
+    c"company",
+    c"phone",
+    c"date",
+    c"revision",
+    c"notes",
+    c"today",
+];
+
+fn macro_token_text(name: &CStr) -> CString {
+    bounded_label(&[c"%", name, c"%"], 259)
+}
+
+struct MacroChoices {
+    rows: Vec<ListChoice>,
+    tokens: Vec<CString>,
+}
+
+impl MacroChoices {
+    fn read(
+        drawing: PlanRef<'_>,
+        level: &CStr,
+        note: Option<PlanRef<'_>>,
+        custom: PlanRef<'_>,
+        skip: Option<&CStr>,
+    ) -> Self {
+        let mut rows = Vec::new();
+        let mut tokens = Vec::new();
+        let mut add = |token: CString, hint: &CStr| {
+            rows.push(ListChoice::new(&token, hint, tokens.len() as i32, true));
+            tokens.push(token);
+        };
+        let sheet = note.is_some_and(|o| {
+            o.is(c"kind", c"text")
+                && !o.field(c"fontSize").is_null()
+                && o.field(c"levelId").is_null()
+        });
+        if sheet {
+            for name in PAGE_MACROS {
+                add(macro_token_text(name), c"Filled in on each printed page");
+            }
+        } else {
+            let level = note.map_or(level, |n| n.text(c"levelId"));
+            let names = GLOBAL_MACROS
+                .iter()
+                .map(|&(name, _)| name)
+                .chain(custom.children().map(|e| e.text(c"name")));
+            for name in names {
+                if skip == Some(name) || !valid_macro_name(name.to_bytes()) {
+                    continue;
                 }
-                i += 1;
+                let token = macro_token_text(name);
+                let hint = expanded_with(drawing, level, &token, custom);
+                add(token, &hint);
             }
         }
+        Self { rows, tokens }
     }
-    {
-        let mut i: i32 = 0;
-        'cycle2: while (!on_sheet
-            && i < ((size_of::<[AnnotationsRecord45; 11]>() / size_of::<AnnotationsRecord45>())
-                as i32)
-                + count(custom))
-        {
-            {
-                let key: *mut i8 = (if (i
-                    < ((size_of::<[AnnotationsRecord45; 11]>() / size_of::<AnnotationsRecord45>())
-                        as i32))
-                {
-                    GLOBAL_MACROS[i as usize].name
-                } else {
-                    text(
-                        at(
-                            custom,
-                            (i - ((size_of::<[AnnotationsRecord45; 11]>()
-                                / size_of::<AnnotationsRecord45>())
-                                as i32)),
-                        ),
-                        c"name".as_ptr().cast_mut(),
-                    )
-                });
-                if !skip.is_null() && strcmp(key, skip) == 0 {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                if !valid_macro(key) {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let mut token: [i8; 260] = [0; 260];
-                snprintf(
-                    &raw mut token as *mut i8,
-                    size_of::<[i8; 260]>(),
-                    c"%%%s%%".as_ptr().cast_mut(),
-                    key,
-                );
-                let value: *mut i8 = expand_with_macros(
-                    plan(),
-                    if let Some(o) = note {
-                        o.text(c"levelId").as_ptr().cast_mut()
-                    } else {
-                        level_id()
-                    },
-                    &raw mut token as *mut i8,
-                    custom,
-                );
-                list_row(rows, &raw mut token as *mut i8, value);
-                free(value as *mut c_void);
-            }
-            i += 1;
+
+    /// # Safety
+    /// Both supported dialogs have a Unicode multiline editor at ID 16.
+    /// The choice list owns every label before entering the modal loop.
+    unsafe fn insert(self, window: DialogWindow<'_>) {
+        if !window.is_live() {
+            return;
         }
+        let prompt = ChoicePrompt::new(
+            wide_str!("Insert Text Macro"),
+            self.rows,
+            0,
+            wide_str!("Insert"),
+        );
+        let index = unsafe { prompt.show(window.handle) };
+        if let Some(token) = usize::try_from(index).ok().and_then(|i| self.tokens.get(i)) {
+            let mut label = [0u16; 260];
+            write_wide(&mut label, token);
+            unsafe {
+                window.insert_text(16, &label);
+            }
+        }
+        window.focus_edit(16, false);
     }
-    let k: i32 = ChoicePrompt::read(
-        wide_str!("Insert Text Macro"),
-        PlanRef::from_raw(rows),
-        0,
-        wide_str!("Insert"),
-    )
-    .show(h);
-    if k >= 0 {
-        let mut token: [u16; 260] = [0; 260];
-        write_wide(&mut token, PlanRef::from_raw(at(rows, k)).text(c"label"));
-        SendDlgItemMessageW(h, 16, 194u32, 1u64, (&raw mut token as *mut u16) as i64);
-    }
-    drop(rows);
-    SetFocus(GetDlgItem(h, 16));
 }
 
 unsafe fn overlay_position(h: *mut c_void, at: V) {
@@ -395,19 +328,6 @@ fn multiline_text(text: &CStr, limit: usize) -> Option<Vec<u16>> {
     Some(units)
 }
 
-unsafe fn write_multiline(input: *mut c_void, src: *const i8, limit: i32) -> bool {
-    if src.is_null() {
-        return false;
-    }
-    // SAFETY: the native caller supplies terminated text. Copy it before
-    // SetWindowTextW, which can enter the window procedure synchronously.
-    let Some(mut text) = multiline_text(unsafe { CStr::from_ptr(src) }, limit.max(0) as usize)
-    else {
-        return false;
-    };
-    SetWindowTextW(input, text.as_mut_ptr()) != 0
-}
-
 #[derive(Debug, PartialEq)]
 enum NoteError {
     Empty,
@@ -441,26 +361,18 @@ fn note_value(text: &[u16], kind: &CStr) -> Result<CString, NoteError> {
     CString::new(value).map_err(|_| NoteError::Invalid)
 }
 
-unsafe fn read_note_value(h: *mut c_void, kind: &CStr) -> Option<CString> {
-    let n = GetWindowTextLengthW(GetDlgItem(h, 16));
-    let result = if (0..=2 * NOTE_MAX_TEXT).contains(&n) {
-        let mut buf = vec![0u16; n as usize + 1];
-        let used = GetDlgItemTextW(h, 16, buf.as_mut_ptr(), n + 1) as usize;
-        if used == n as usize {
-            note_value(&buf[..used], kind)
-        } else {
-            Err(NoteError::Invalid)
-        }
-    } else {
-        Err(NoteError::Invalid)
-    };
-    let error = match result {
+fn read_note_value(window: DialogWindow<'_>, kind: &CStr) -> Option<CString> {
+    // One extra unit distinguishes text that exceeds the edit limit
+    // even when a programmatic WM_SETTEXT bypassed the control settings.
+    let mut buf = vec![0u16; 2 * NOTE_MAX_TEXT as usize + 2];
+    let text = window.read_child(16, &mut buf)?;
+    let error: &[u16] = match note_value(text, kind) {
         Ok(value) => return Some(value),
-        Err(NoteError::Empty) => wide_ptr!("Enter some text or choose Cancel."),
-        Err(NoteError::SectionLimit) => wide_ptr!("Section text is limited to 4,096 UTF-8 bytes."),
-        Err(NoteError::Invalid) => wide_ptr!("Text is too long or contains an invalid character."),
+        Err(NoteError::Empty) => wide_str!("Enter some text or choose Cancel."),
+        Err(NoteError::SectionLimit) => wide_str!("Section text is limited to 4,096 UTF-8 bytes."),
+        Err(NoteError::Invalid) => wide_str!("Text is too long or contains an invalid character."),
     };
-    SetDlgItemTextW(h, 17, error);
+    window.child_text(17, error);
     None
 }
 
@@ -513,11 +425,17 @@ unsafe fn initialize_note(window: DialogWindow<'_>, ed: &InlineEditor) -> i64 {
     }
     let input = GetDlgItem(h, 16);
     let value = note.text(ed.field);
-    if !write_multiline(input, value.as_ptr(), NOTE_MAX_TEXT) {
+    let Some(value) = multiline_text(value, NOTE_MAX_TEXT as usize) else {
         EndDialog(h, -2);
         return 1;
+    };
+    if !window.try_child_text(16, &value) {
+        if window.is_live() {
+            EndDialog(h, -2);
+        }
+        return 1;
     }
-    if !window.is_live() {
+    if input.is_null() || GetDlgItem(h, 16) != input {
         return 0;
     }
     SendMessageW(input, 197, (NOTE_MAX_TEXT * 2) as u64, 0);
@@ -540,7 +458,7 @@ unsafe fn inline_command(window: DialogWindow<'_>, ed: &InlineEditor, wp: u64) -
             EndDialog(h, 0);
         }
         1 => {
-            let Some(text) = read_note_value(h, ed.note.view().text(c"kind")) else {
+            let Some(text) = read_note_value(window, ed.note.view().text(c"kind")) else {
                 return 1;
             };
             let style = SendDlgItemMessageW(h, 10, 327, 0, 0) as i32;
@@ -556,12 +474,20 @@ unsafe fn inline_command(window: DialogWindow<'_>, ed: &InlineEditor, wp: u64) -
                 EndDialog(h, 1);
             }
         }
-        15 => insert_macro(
-            h,
-            Some(ed.note.view()),
-            get(settings(plan()), c"textMacros".as_ptr().cast_mut()),
-            null_mut(),
-        ),
+        15 => {
+            let drawing = unsafe { PlanRef::from_raw(plan()) };
+            let level = drawing.field(c"levels").at(app().level.get()).id();
+            let choices = MacroChoices::read(
+                drawing,
+                level,
+                Some(ed.note.view()),
+                drawing.settings().field(c"textMacros"),
+                None,
+            );
+            unsafe {
+                choices.insert(window);
+            }
+        }
         10 if (wp >> 16) & 0xffff == 1 => {
             let index = SendDlgItemMessageW(h, 10, 327, 0, 0) as i32;
             let flags = ed.style(index).map_or([false; 3], |s| s.flags);
@@ -1589,538 +1515,548 @@ pub unsafe extern "C" fn annotation_default_page(page: *mut u16) {
     drop(draft);
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct MacroManager {
-    pub macros: *mut Json,
-    pub annotations: *mut Json,
-    pub dirty: bool,
-    pub global: bool,
-    pub loading: bool,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct MacroEdit {
-    pub manager: *mut MacroManager,
-    pub draft: *mut Json,
-    pub index: i32,
-    pub duplicate: bool,
-}
-unsafe fn known_name(list: *mut Json, skip: i32, name: *mut i8) -> bool {
-    {
-        let mut k: i32 = 0;
-        while (k
-            < ((size_of::<[AnnotationsRecord45; 11]>() / size_of::<AnnotationsRecord45>()) as i32))
-        {
-            if strcmp(name, GLOBAL_MACROS[k as usize].name) == 0 {
-                return true;
-            }
-            k += 1;
-        }
-    }
-    {
-        let mut j: i32 = 0;
-        while j < count(list) {
-            if j != skip && (is(at(list, j), c"name".as_ptr().cast_mut(), name) as i32) != 0 {
-                return true;
-            }
-            j += 1;
-        }
-    }
-    return false;
+const MAX_MACROS: i32 = 1024;
+struct MacroBook {
+    macros: json::Owned,
+    original: u64,
+    annotations: Option<(u64, json::Owned)>,
+    dirty: bool,
 }
 
-unsafe extern "C" fn macro_edit(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let mut e: *mut MacroEdit = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut MacroEdit);
-    if msg == 272u32 {
-        e = lp as *mut MacroEdit;
-        SetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            lp,
-        );
-        SetWindowTextW(
-            h,
-            if (*e).index >= 0 {
-                wide_ptr!("Edit Text Macro")
+impl MacroBook {
+    fn read(drawing: PlanRef<'_>) -> Option<Self> {
+        let source = drawing.settings().field(c"textMacros");
+        if source.count() > MAX_MACROS {
+            return None;
+        }
+        let macros = if source.kind() == ARRAY {
+            source.duplicate()?
+        } else {
+            json::Owned::empty_array()
+        };
+        Some(Self {
+            macros,
+            original: source.stamp(0),
+            annotations: None,
+            dirty: false,
+        })
+    }
+
+    fn known(&self, skip: Option<i32>, name: &CStr) -> bool {
+        GLOBAL_MACROS.iter().any(|&(key, _)| key == name)
+            || self
+                .macros
+                .view()
+                .children()
+                .enumerate()
+                .any(|(index, item)| Some(index as i32) != skip && item.is(c"name", name))
+    }
+
+    fn next_name(&self, source: PlanRef<'_>) -> CString {
+        let base = source.text(c"name");
+        let prefix = if !source.is_null() && valid_macro_name(base.to_bytes()) {
+            // Valid names contain ASCII only.
+            let name = base.to_str().unwrap_or("macro");
+            &name[..name.len().min(240)]
+        } else {
+            "macro"
+        };
+        let mut n = if source.is_null() { 1 } else { 2 };
+        loop {
+            let name = CString::new(format!("{prefix}_{n}")).unwrap_or_default();
+            if !self.known(None, &name) {
+                return name;
+            }
+            n += 1;
+        }
+    }
+
+    fn draft(&self, command: i32, selected: Option<i32>) -> Option<MacroDraft> {
+        let list = self.macros.view();
+        if command != 16 && list.count() >= MAX_MACROS {
+            return None;
+        }
+        let source = if command == 15 {
+            PlanRef::empty()
+        } else {
+            list.at(selected?)
+        };
+        if command != 15 && source.is_null() {
+            return None;
+        }
+        let mut item = source.duplicate().unwrap_or_else(json::Owned::empty_object);
+        if command != 16 {
+            item.edit().set_text(c"name", &self.next_name(source));
+        }
+        Some(MacroDraft {
+            item,
+            index: if command == 16 { selected } else { None },
+            duplicate: command == 17,
+        })
+    }
+
+    fn save(
+        &mut self,
+        drawing: PlanRef<'_>,
+        draft: &MacroDraft,
+        name: &CStr,
+        value: &CStr,
+    ) -> Option<i32> {
+        let mut entry = draft.item.view().duplicate()?;
+        entry.edit().set_text(c"value", value);
+        entry.edit().set_text(c"name", name);
+        let index = if let Some(index) = draft.index {
+            let previous = self.macros.edit().exchange(index, entry)?;
+            let old = previous.view().text(c"name");
+            if old != name && valid_macro_name(old.to_bytes()) {
+                let (_, notes) = self.annotations.get_or_insert_with(|| {
+                    let source = drawing.field(c"annotations");
+                    (
+                        source.stamp(0),
+                        source.duplicate().unwrap_or_else(json::Owned::empty_array),
+                    )
+                });
+                if !rename_references(notes.edit(), self.macros.edit(), old, name) {
+                    // No fields have been applied. Restore the original row
+                    // and keep the edit dialog open for a shorter name.
+                    self.macros.edit().exchange(index, previous);
+                    return None;
+                }
+            }
+            index
+        } else {
+            let index = self.macros.view().count();
+            if index >= MAX_MACROS || !self.macros.edit().append_owned(entry) {
+                return None;
+            }
+            index
+        };
+        self.dirty = true;
+        Some(index)
+    }
+
+    fn commit(self, mut drawing: PlanEdit<'_>) -> bool {
+        let settings = drawing.view().settings();
+        if !self.dirty
+            || settings.kind() != OBJECT
+            || settings.field(c"textMacros").stamp(0) != self.original
+        {
+            return false;
+        }
+        let old = drawing.view().field(c"annotations");
+        if self
+            .annotations
+            .as_ref()
+            .is_some_and(|(stamp, _)| old.stamp(0) != *stamp)
+        {
+            return false;
+        }
+        let mut settings = drawing.field(c"settings");
+        if self.macros.view().count() != 0 {
+            settings.replace(c"textMacros", self.macros);
+        } else {
+            settings.unset(c"textMacros");
+        }
+        if let Some((_, updated)) = self.annotations {
+            // Keep annotation identities and selection intact. Only fields
+            // containing renamed references can differ in this draft.
+            let mut notes = drawing.field(c"annotations");
+            for (i, src) in updated.view().children().enumerate() {
+                let mut dest = notes.at(i as i32);
+                for key in MACRO_FIELDS {
+                    if !src.field(key).is_null() && src.text(key) != dest.view().text(key) {
+                        dest.set_text(key, src.text(key));
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+struct MacroDraft {
+    item: json::Owned,
+    index: Option<i32>,
+    duplicate: bool,
+}
+
+fn checked_macro_name(text: &[u16]) -> Option<CString> {
+    let start = text.iter().position(|&c| !wide_space(c))?;
+    let end = text.iter().rposition(|&c| !wide_space(c))? + 1;
+    let name = String::from_utf16(&text[start..end]).ok()?;
+    if !valid_macro_name(name.as_bytes()) {
+        return None;
+    }
+    CString::new(name).ok()
+}
+
+struct MacroEditor {
+    mark: DrawingMark,
+    book: MacroBook,
+    draft: MacroDraft,
+    saved: Option<i32>,
+    too_long: bool,
+}
+
+impl MacroEditor {
+    fn initialize(&mut self, window: DialogWindow<'_>) {
+        window.title(if self.draft.index.is_some() {
+            wide_str!("Edit Text Macro")
+        } else if self.draft.duplicate {
+            wide_str!("Copy Text Macro")
+        } else {
+            wide_str!("New Text Macro")
+        });
+        let draft = self.draft.item.view();
+        let mut name = [0u16; 256];
+        write_wide(&mut name, draft.text(c"name"));
+        window.edit_limit(10, 256);
+        if !window.try_child_text(10, &name) {
+            window.end(false);
+            return;
+        }
+        window.edit_limit(16, (NOTE_MAX_TEXT * 2) as u16);
+        let Some(value) = multiline_text(draft.text(c"value"), NOTE_MAX_TEXT as usize) else {
+            self.too_long = true;
+            window.end(false);
+            return;
+        };
+        if !window.try_child_text(16, &value) {
+            self.too_long = true;
+            window.end(false);
+            return;
+        }
+        window.child_text(17,wide_str!("Use %name% in plan text and other macros. Renaming a macro updates its uses throughout the plan."));
+    }
+
+    /// # Safety
+    /// Called by the modal editor on the active drawing's owning thread.
+    unsafe fn accept(&mut self, window: DialogWindow<'_>) {
+        let mut units = [0u16; 258];
+        let name = window
+            .read_child(10, &mut units)
+            .filter(|s| s.len() <= 256)
+            .and_then(checked_macro_name);
+        let error: Option<&[u16]> = match name.as_deref() {
+            None => Some(wide_str!("Start with a letter or underscore. Use letters, numbers, dots and underscores, up to 255 characters.")),
+            Some(key) if self.book.known(self.draft.index, key) => { Some(wide_str!("A macro already uses that name.")) },
+            _ => None,
+        };
+        if let Some(error) = error {
+            window.child_text(17, error);
+            window.focus_edit(10, true);
+            return;
+        }
+        let Some(name) = name else {
+            return;
+        };
+        let Some(value) = read_note_value(window, c"") else {
+            return;
+        };
+        if !window.is_live() || !self.mark.current() {
+            window.end(false);
+            return;
+        }
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        self.saved = self.book.save(drawing, &self.draft, &name, &value);
+        if self.saved.is_some() {
+            window.end(true);
+        } else {
+            window.child_text(
+                17,
+                wide_str!("This name makes a reference too long. Try a shorter name."),
+            );
+        }
+    }
+
+    /// # Safety
+    /// The dialog registration owns this edit. No references into the
+    /// active drawing may be held while asking Windows for a choice.
+    unsafe fn message(&mut self, window: DialogWindow<'_>, msg: u32, wp: u64, _lp: i64) -> i64 {
+        if !matches!(msg, 272 | 273) || !window.is_live() {
+            return 0;
+        }
+        if !self.mark.current() {
+            window.end(false);
+            return 1;
+        }
+        if msg == 272 {
+            self.initialize(window);
+            return 1;
+        }
+        match wp & 0xffff {
+            2 => window.end(false),
+            15 => {
+                let list = self.book.macros.view();
+                let skip = self.draft.index.map(|i| list.at(i).text(c"name"));
+                let drawing = unsafe { PlanRef::from_raw(plan()) };
+                let level = drawing.field(c"levels").at(app().level.get()).id();
+                let choices = MacroChoices::read(drawing, level, None, list, skip);
+                unsafe {
+                    choices.insert(window);
+                }
+            }
+            1 => unsafe {
+                self.accept(window);
+            },
+            _ => return 0,
+        }
+        1
+    }
+}
+
+struct MacroManager {
+    mark: DrawingMark,
+    book: Option<MacroBook>,
+    generation: u32,
+    global: bool,
+}
+
+impl MacroManager {
+    fn selected(&self, list: TextList<'_>) -> Option<i32> {
+        let count = if self.global {
+            GLOBAL_MACROS.len()
+        } else {
+            self.book.as_ref()?.macros.view().count() as usize
+        };
+        list.selected(self.generation, count).map(|i| i as i32)
+    }
+
+    /// # Safety
+    /// The macro manager is running on the current drawing's thread.
+    unsafe fn preview(&self, window: DialogWindow<'_>, list: TextList<'_>) {
+        let Some(book) = &self.book else {
+            return;
+        };
+        let values = book.macros.view();
+        let room = values.count() < MAX_MACROS;
+        let entry = self.selected(list).and_then(|index| {
+            if self.global {
+                GLOBAL_MACROS.get(index as usize).copied()
             } else {
-                (if ((*e).duplicate as i32) != 0 {
-                    wide_ptr!("Copy Text Macro")
-                } else {
-                    wide_ptr!("New Text Macro")
-                })
+                let m = values.at(index);
+                (!m.is_null()).then(|| (m.text(c"name"), m.text(c"value")))
+            }
+        });
+        if !self.mark.current() || !window.is_live() {
+            window.end(false);
+            return;
+        }
+        let preview = entry.map(|(name, value)| {
+            let drawing = unsafe { PlanRef::from_raw(plan()) };
+            let level = drawing.field(c"levels").at(app().level.get()).id();
+            let custom = if self.global {
+                PlanRef::empty()
+            } else {
+                values
+            };
+            let expanded = expanded_with(drawing, level, &macro_token_text(name), custom);
+            let body = multiline_text(value, NOTE_MAX_TEXT as usize)
+                .unwrap_or_else(|| dialog_label("Value exceeds the text editor limit."));
+            let expanded = multiline_text(&expanded, 4 * NOTE_MAX_TEXT as usize)
+                .unwrap_or_else(|| dialog_label("Value exceeds the preview limit."));
+            (body, expanded)
+        });
+        let valid = preview.is_some();
+        window.enable_child(15, !self.global && room);
+        window.enable_child(16, !self.global && valid);
+        window.enable_child(17, !self.global && valid && room);
+        window.enable_child(18, !self.global && valid);
+        window.child_text(
+            12,
+            if self.global {
+                wide_str!("Description")
+            } else {
+                wide_str!("Macro value")
             },
         );
-        let mut name: [u16; 256] = [0; 256];
-        write_wide(&mut name, PlanRef::from_raw((*e).draft).text(c"name"));
-        SendDlgItemMessageW(h, 10, 197u32, 256u64, 0i64);
-        SetDlgItemTextW(h, 10, &raw mut name as *mut u16);
-        SendDlgItemMessageW(h, 16, 197u32, (NOTE_MAX_TEXT * 2) as u64, 0i64);
-        if !write_multiline(
-            GetDlgItem(h, 16),
-            text((*e).draft, c"value".as_ptr().cast_mut()),
-            NOTE_MAX_TEXT,
-        ) {
-            EndDialog(h, -2i32 as i64);
-            return 1i64;
-        }
-        SetDlgItemTextW(h, 17, wide_ptr!("Use %name% in plan text and other macros. Renaming a macro updates its uses throughout the plan."));
-        return 1i64;
-    }
-    if e.is_null() || msg != 273u32 {
-        return 0i64;
-    }
-    let list: *mut Json = (*(*e).manager).macros;
-    'cases1: {
-        match ((wp & 65535u64) as u16) as i32 {
-            2 => {
-                EndDialog(h, 2i64);
-                return 1i64;
-            }
-            15 => {
-                insert_macro(
-                    h,
-                    None,
-                    list,
-                    if (*e).index >= 0 {
-                        text(at(list, (*e).index), c"name".as_ptr().cast_mut())
-                    } else {
-                        null_mut::<i8>()
-                    },
-                );
-                return 1i64;
-            }
-            1 => {
-                let mut name: [u16; 257] = [0; 257];
-                GetDlgItemTextW(
-                    h,
-                    10,
-                    &raw mut name as *mut u16,
-                    ((size_of::<[u16; 257]>() / size_of::<u16>()) as i32),
-                );
-                let mut from: *mut u16 = &raw mut name as *mut u16;
-                while iswctype(*from, 8u16) != 0 {
-                    from = from.add(1);
-                }
-                let mut n: usize = wcslen(from);
-                while n != 0 && iswctype(*from.offset((n - 1usize) as isize), 8u16) != 0 {
-                    (*from.offset({
-                        n -= 1;
-                        n
-                    } as isize)) = 0u16;
-                }
-                let mut key: [i8; 256] = [0; 256];
-                let mut error: *mut u16 = null_mut::<u16>();
-                if (WideCharToMultiByte(
-                    65001u32,
-                    128u32,
-                    from,
-                    -1i32,
-                    &raw mut key as *mut i8,
-                    (size_of::<[i8; 256]>() as i32),
-                    null_mut::<i8>(),
-                    null_mut::<i32>(),
-                ) == 0
-                    || !valid_macro(&raw mut key as *mut i8))
-                {
-                    error = wide_ptr!("Start with a letter or underscore. Use letters, numbers, dots and underscores, up to 255 characters.");
-                } else if known_name(list, (*e).index, &raw mut key as *mut i8) {
-                    error = wide_ptr!("A macro already uses that name.");
-                }
-                if !error.is_null() {
-                    SetDlgItemTextW(h, 17, error);
-                    SetFocus(GetDlgItem(h, 10));
-                    SendDlgItemMessageW(h, 10, 177u32, 0u64, -1i32 as i64);
-                    return 1i64;
-                }
-                let Some(value) = read_note_value(h, c"") else {
-                    return 1;
-                };
-                PlanEdit::from_raw((*e).draft).set_text(c"value", &value);
-                setstr(
-                    (*e).draft,
-                    c"name".as_ptr().cast_mut(),
-                    &raw mut key as *mut i8,
-                );
-                if (*e).index >= 0 {
-                    let old: *mut Json = at(list, (*e).index);
-                    let prev: *mut i8 = text(old, c"name".as_ptr().cast_mut());
-                    (*(*list).child.offset((*e).index as isize)) = (*e).draft;
-                    if (valid_macro(prev) as i32) != 0
-                        && !(strcmp(prev, &raw mut key as *mut i8) == 0)
-                    {
-                        if (*(*e).manager).annotations.is_null() {
-                            (*(*e).manager).annotations =
-                                copy(get(plan(), c"annotations".as_ptr().cast_mut()));
-                        }
-                        if !rename_macro(
-                            (*(*e).manager).annotations,
-                            list,
-                            prev,
-                            &raw mut key as *mut i8,
-                        ) {
-                            (*(*list).child.offset((*e).index as isize)) = old;
-                            SetDlgItemTextW(
-                                h,
-                                17,
-                                wide_ptr!(
-                                    "This name makes a reference too long. Try a shorter name."
-                                ),
-                            );
-                            return 1i64;
-                        }
-                    }
-                    drop(old);
-                } else {
-                    push(list, (*e).draft);
-                }
-                (*e).draft = null_mut::<Json>();
-                (*(*e).manager).dirty = true;
-                EndDialog(h, 1i64);
-                return 1i64;
-            }
-            _ => {}
-        }
-    }
-    return 0i64;
-}
-
-unsafe fn macro_index(h: *mut c_void) -> i32 {
-    let k: i32 = SendDlgItemMessageW(h, 11, 392u32, 0u64, 0i64) as i32;
-    return (if k < 0 {
-        (-1i32)
-    } else {
-        (SendDlgItemMessageW(h, 11, 409u32, k as u64, 0i64) as i32)
-    });
-}
-
-unsafe fn macro_preview(h: *mut c_void, m: *mut MacroManager) {
-    let i: i32 = macro_index(h);
-    let global: bool = (*m).global;
-    let entry: *mut Json = (if (global as i32) != 0 {
-        null_mut::<Json>()
-    } else {
-        at((*m).macros, i)
-    });
-    let valid: bool = ((if (global as i32) != 0 {
-        ((i >= 0
-            && i < ((size_of::<[AnnotationsRecord45; 11]>() / size_of::<AnnotationsRecord45>())
-                as i32)) as i32)
-    } else {
-        ((entry != (null_mut::<c_void>() as *mut Json)) as i32)
-    }) != 0);
-    let room: bool = count((*m).macros) < 1024;
-    EnableWindow(GetDlgItem(h, 15), (!global && (room as i32) != 0) as i32);
-    EnableWindow(GetDlgItem(h, 16), (!global && (valid as i32) != 0) as i32);
-    EnableWindow(
-        GetDlgItem(h, 17),
-        (!global && (valid as i32) != 0 && (room as i32) != 0) as i32,
-    );
-    EnableWindow(GetDlgItem(h, 18), (!global && (valid as i32) != 0) as i32);
-    SetDlgItemTextW(
-        h,
-        12,
-        if (global as i32) != 0 {
-            wide_ptr!("Description")
+        if let Some((value, expanded)) = preview {
+            window.child_text(13, &value);
+            window.child_text(14, &expanded);
         } else {
-            wide_ptr!("Macro value")
-        },
-    );
-    if !valid {
-        SetDlgItemTextW(h, 13, wide_ptr!("Choose New to create a text macro."));
-        SetDlgItemTextW(h, 14, wide_ptr!(""));
-        return;
-    }
-    let name: *mut i8 = if (global as i32) != 0 {
-        GLOBAL_MACROS[i as usize].name
-    } else {
-        text(entry, c"name".as_ptr().cast_mut())
-    };
-    let value: *mut i8 = if (global as i32) != 0 {
-        GLOBAL_MACROS[i as usize].description
-    } else {
-        text(entry, c"value".as_ptr().cast_mut())
-    };
-    let mut key: [i8; 260] = [0; 260];
-    snprintf(
-        &raw mut key as *mut i8,
-        size_of::<[i8; 260]>(),
-        c"%%%s%%".as_ptr().cast_mut(),
-        name,
-    );
-    let expanded: *mut i8 = expand_with_macros(
-        plan(),
-        level_id(),
-        &raw mut key as *mut i8,
-        (if (global as i32) != 0 {
-            null_mut::<Json>()
-        } else {
-            (*m).macros
-        }),
-    );
-    if !write_multiline(GetDlgItem(h, 13), value, NOTE_MAX_TEXT) {
-        SetDlgItemTextW(h, 13, wide_ptr!("Value exceeds the text editor limit."));
-    }
-    if !write_multiline(GetDlgItem(h, 14), expanded, 4 * NOTE_MAX_TEXT) {
-        SetDlgItemTextW(h, 14, wide_ptr!("Value exceeds the preview limit."));
-    }
-    free(expanded as *mut c_void);
-}
-
-unsafe fn macro_list(h: *mut c_void, m: *mut MacroManager, selected0: i32) {
-    let list: *mut c_void = GetDlgItem(h, 11);
-    (*m).loading = true;
-    SendMessageW(list, 11u32, 0u64, 0i64);
-    SendMessageW(list, 388u32, 0u64, 0i64);
-    let n: i32 = (if ((*m).global as i32) != 0 {
-        ((size_of::<[AnnotationsRecord45; 11]>() / size_of::<AnnotationsRecord45>()) as i32)
-    } else {
-        count((*m).macros)
-    });
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let key: *mut i8 = if ((*m).global as i32) != 0 {
-                    GLOBAL_MACROS[i as usize].name
-                } else {
-                    text(at((*m).macros, i), c"name".as_ptr().cast_mut())
-                };
-                let mut name: [u16; 256] = [0; 256];
-                wide_source(&mut name, key);
-                let k: i32 = SendMessageW(
-                    list,
-                    384u32,
-                    0u64,
-                    (if (*(&raw mut name as *mut u16) as i32) != 0 {
-                        (&raw mut name as *mut u16)
-                    } else {
-                        wide_ptr!("(Unnamed)")
-                    }) as i64,
-                ) as i32;
-                if k >= 0 {
-                    SendMessageW(list, 410u32, k as u64, i as i64);
-                }
-            }
-            i += 1;
+            window.child_text(13, wide_str!("Choose New to create a text macro."));
+            window.child_text(14, wide_str!(""));
         }
     }
-    let mut select: i32 = 0;
-    if selected0 >= 0 {
+
+    /// # Safety
+    /// This is the live list box in the manager. The registration owns
+    /// the draft through all notifications emitted by the control.
+    unsafe fn fill(&mut self, window: DialogWindow<'_>, list: TextList<'_>, selected: Option<i32>) {
+        let Some(book) = &self.book else {
+            return;
+        };
+        let Some(next) = self.generation.checked_add(1) else {
+            window.end(false);
+            return;
+        };
+        self.generation = next;
+        let label = |name: &CStr| {
+            let mut buf = [0u16; 256];
+            write_wide(&mut buf, name);
+            if buf[0] == 0 {
+                write_wide(&mut buf, c"(Unnamed)");
+            }
+            buf
+        };
+        let names: Vec<_> = if self.global {
+            GLOBAL_MACROS.iter().map(|&(name, _)| label(name)).collect()
+        } else {
+            book.macros
+                .view()
+                .children()
+                .map(|e| label(e.text(c"name")))
+                .collect()
+        };
+        let selected = selected.and_then(|s| usize::try_from(s).ok());
+        if list
+            .refill(names.iter().map(|name| name.as_slice()), next, selected)
+            .is_none()
         {
-            let mut i: i32 = 0;
-            'cycle2: while i < n {
-                if SendMessageW(list, 409u32, i as u64, 0i64) == (selected0 as i64) {
-                    select = i;
-                    break 'cycle2;
-                }
-                i += 1;
+            window.end(false);
+            return;
+        }
+        unsafe {
+            self.preview(window, list);
+        }
+    }
+
+    /// # Safety
+    /// Transfer the book to the nested form. Parent messages cannot
+    /// inspect or mutate it while that form is active.
+    unsafe fn edit(&mut self, window: DialogWindow<'_>, list: TextList<'_>, command: i32) {
+        let selected = self.selected(list);
+        let Some(draft) = self.book.as_ref().and_then(|b| b.draft(command, selected)) else {
+            return;
+        };
+        if !window.is_live() {
+            return;
+        }
+        let Some(book) = self.book.take() else {
+            return;
+        };
+        let editor = MacroEditor {
+            mark: self.mark,
+            book,
+            draft,
+            saved: None,
+            too_long: false,
+        };
+        let (result, editor) =
+            unsafe { run_form(window.handle, 232, editor, MacroEditor::message) };
+        self.book = Some(editor.book);
+        if !window.is_live() {
+            return;
+        }
+        if !self.mark.current() {
+            window.end(false);
+            return;
+        }
+        if editor.too_long {
+            unsafe {
+                notice(wide_ptr!("This macro is too long to edit."));
+            }
+        }
+        if result == 1 && editor.saved.is_some() {
+            unsafe {
+                self.fill(window, list, editor.saved);
             }
         }
     }
-    SendMessageW(list, 390u32, select as u64, 0i64);
-    SendMessageW(list, 11u32, 1u64, 0i64);
-    InvalidateRect(list, null_mut::<tagRECT>(), 1);
-    (*m).loading = false;
-    macro_preview(h, m);
-}
 
-unsafe fn edit_macro(h: *mut c_void, m: *mut MacroManager, cmd: i32) {
-    let index: i32 = if cmd == 15 { (-1i32) } else { macro_index(h) };
-    let list: *mut Json = (*m).macros;
-    let source: *mut Json = at(list, index);
-    if (cmd != 15 && source.is_null()) || (cmd != 16 && count(list) >= 1024) {
-        return;
-    }
-    let mut e: MacroEdit = MacroEdit {
-        manager: m,
-        draft: if !source.is_null() {
-            copy(source)
-        } else {
-            node(OBJECT)
-        },
-        index: if cmd == 16 { index } else { (-1i32) },
-        duplicate: cmd == 17,
-    };
-    if cmd != 16 {
-        let mut name: [i8; 256] = [0; 256];
-        {
-            let mut suffix: i32 = if !source.is_null() { 2 } else { 1 };
-            'cycle1: loop {
-                {
-                    format_utf8!(
-                        ((&raw mut name) as *mut i8),
-                        size_of::<[i8; 256]>(),
-                        c"%.240s_%d".as_ptr().cast_mut(),
-                        (if (!(source).is_null()
-                            && ((valid_macro(text(source, c"name".as_ptr().cast_mut())) as i32)
-                                != 0))
-                        {
-                            text(source, c"name".as_ptr().cast_mut())
-                        } else {
-                            c"macro".as_ptr().cast_mut()
-                        }),
-                        suffix
-                    );
-                    if !known_name(list, -1i32, &raw mut name as *mut i8) {
-                        break 'cycle1;
+    /// # Safety
+    /// Use with dialog 231 and its single-selection Unicode string list.
+    unsafe fn message(&mut self, window: DialogWindow<'_>, msg: u32, wp: u64, _lp: i64) -> i64 {
+        if !matches!(msg, 272 | 273) || !window.is_live() {
+            return 0;
+        }
+        if !self.mark.current() {
+            window.end(false);
+            return 1;
+        }
+        let Some(list) = (unsafe { TextList::attach(window, 11) }) else {
+            window.end(false);
+            return 1;
+        };
+        if msg == 272 {
+            let titles: [&[u16]; 2] = [wide_str!("User Defined"), wide_str!("Global")];
+            if window.combo(10, titles, 0).is_none() {
+                window.end(false);
+                return 1;
+            }
+            unsafe {
+                self.fill(window, list, None);
+            }
+            return 1;
+        }
+        let mut cmd = (wp & 0xffff) as i32;
+        let code = (wp >> 16) & 0xffff;
+        if cmd == 11 && code == 2 {
+            cmd = 16;
+        }
+        match cmd {
+            1 | 2 => window.end(cmd == 1),
+            9 => unsafe {
+                native_prompt(window.handle,wide_ptr!("Type %name% in text, a callout, a marker or a note to display a macro's current value. User Defined macros are saved with the plan. Global macros include dates, file names, floor names and symbols. Select a macro to see its expansion before inserting it."),wide_ptr!("Help for Text Macro Management"),64);
+            },
+            10 if code == 1 => {
+                self.global = window.combo_index(10) == Some(1);
+                unsafe {
+                    self.fill(window, list, None);
+                }
+            }
+            11 if code == 1 => unsafe {
+                self.preview(window, list);
+            },
+            15..=17 if !self.global => unsafe {
+                self.edit(window, list, cmd);
+            },
+            18 if !self.global => {
+                if let (Some(i), Some(book)) = (self.selected(list), &mut self.book) {
+                    book.macros.edit().remove(i);
+                    book.dirty = true;
+                    unsafe {
+                        self.fill(window, list, Some(i));
                     }
                 }
-                suffix += 1;
             }
+            _ => return 0,
         }
-        setstr(
-            e.draft,
-            c"name".as_ptr().cast_mut(),
-            &raw mut name as *mut i8,
-        );
-    }
-    let result: i64 = native_dialog(
-        app().instance.get(),
-        (232u16 as u64) as *mut u16,
-        h,
-        macro_edit,
-        &raw mut e as i64,
-    );
-    drop(e.draft);
-    if result == (-2i32 as i64) {
-        notice(wide_ptr!("This macro is too long to edit."));
-    }
-    if result == 1i64 {
-        macro_list(h, m, if cmd == 16 { index } else { (count(list) - 1) });
+        1
     }
 }
 
-unsafe extern "C" fn macro_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let mut m: *mut MacroManager = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut MacroManager);
-    if msg == 272u32 {
-        m = lp as *mut MacroManager;
-        SetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            lp,
-        );
-        SendDlgItemMessageW(h, 10, 323u32, 0u64, wide_ptr!("User Defined") as i64);
-        SendDlgItemMessageW(h, 10, 323u32, 0u64, wide_ptr!("Global") as i64);
-        SendDlgItemMessageW(h, 10, 334u32, 0u64, 0i64);
-        macro_list(h, m, -1i32);
-        return 1i64;
-    }
-    if m.is_null() || ((*m).loading as i32) != 0 || msg != 273u32 {
-        return 0i64;
-    }
-    let mut cmd: i32 = ((wp & 65535u64) as u16) as i32;
-    let code: i32 = (((wp >> 16) & 65535u64) as u16) as i32;
-    if cmd == 1 || cmd == 2 {
-        EndDialog(h, cmd as i64);
-        return 1i64;
-    }
-    if cmd == 9 {
-        native_prompt(h, wide_ptr!("Type %name% in text, a callout, a marker or a note to display a macro's current value. User Defined macros are saved with the plan. Global macros include dates, file names, floor names and symbols. Select a macro to see its expansion before inserting it."), wide_ptr!("Help for Text Macro Management"),  (0 | 64) as u32 );
-        return 1i64;
-    }
-    if cmd == 10 && code == 1 {
-        (*m).global = SendDlgItemMessageW(h, 10, 327u32, 0u64, 0i64) == 1i64;
-        macro_list(h, m, -1i32);
-        return 1i64;
-    }
-    if cmd == 11 && code == 1 {
-        macro_preview(h, m);
-        return 1i64;
-    }
-    if (*m).global {
-        return 0i64;
-    }
-    if cmd == 11 && code == 2 {
-        cmd = 16;
-    }
-    if cmd >= 15 && cmd <= 17 {
-        edit_macro(h, m, cmd);
-        return 1i64;
-    }
-    if cmd == 18 {
-        let k: i32 = macro_index(h);
-        if k >= 0 {
-            remove_at((*m).macros, k);
-            (*m).dirty = true;
-            macro_list(h, m, k);
-        }
-        return 1i64;
-    }
-    return 0i64;
-}
-
+/// # Safety
+/// The editor owns the active plan. Reacquire it after the modal loop,
+/// then compare its revision and affected fields before committing.
 unsafe fn manage_macros() {
-    let s: *mut Json = settings(plan());
-    let macros: *mut Json = get(s, c"textMacros".as_ptr().cast_mut());
-    if count(macros) > 1024 {
-        notice(wide_ptr!("This plan exceeds the 1,024 macro editor limit."));
+    let Some(mark) = DrawingMark::capture() else {
+        return;
+    };
+    let Some(book) = MacroBook::read(unsafe { PlanRef::from_raw(plan()) }) else {
+        unsafe {
+            notice(wide_ptr!("This plan exceeds the 1,024 macro editor limit."));
+        }
+        return;
+    };
+    let manager = MacroManager {
+        mark,
+        book: Some(book),
+        generation: 0,
+        global: false,
+    };
+    let (result, manager) =
+        unsafe { run_form(app().main.get(), 231, manager, MacroManager::message) };
+    if result != 1 || !mark.current() {
         return;
     }
-    let mut m: MacroManager = MacroManager {
-        macros: if !macros.is_null() && (*macros).kind == ARRAY {
-            copy(macros)
-        } else {
-            node(ARRAY)
-        },
-        ..Default::default()
-    };
-    if native_dialog(
-        app().instance.get(),
-        (231u16 as u64) as *mut u16,
-        app().main.get(),
-        macro_dialog,
-        &raw mut m as i64,
-    ) == 1i64
-        && (m.dirty as i32) != 0
-    {
-        if count(m.macros) != 0 {
-            put(s, c"textMacros".as_ptr().cast_mut(), m.macros);
-            m.macros = null_mut::<Json>();
-        } else {
-            unset(s, c"textMacros".as_ptr().cast_mut());
-        }
-        let notes: *mut Json = get(plan(), c"annotations".as_ptr().cast_mut());
-        let mut keys: [*mut i8; 4] = [
-            c"text".as_ptr().cast_mut(),
-            c"lower".as_ptr().cast_mut(),
-            c"tag".as_ptr().cast_mut(),
-            c"title".as_ptr().cast_mut(),
-        ];
-        {
-            let mut i: i32 = 0;
-            while i < count(m.annotations) {
-                {
-                    let src: *mut Json = at(m.annotations, i);
-                    let dest: *mut Json = at(notes, i);
-                    {
-                        let mut k: i32 = 0;
-                        while (k < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-                            {
-                                let field: *mut i8 = keys[k as usize];
-                                if !get(src, field).is_null()
-                                    && !(strcmp(text(src, field), text(dest, field)) == 0)
-                                {
-                                    setstr(dest, field, text(src, field));
-                                }
-                            }
-                            k += 1;
-                        }
-                    }
-                }
-                i += 1;
+    if let Some(book) = manager.book {
+        if book.commit(unsafe { PlanEdit::from_raw(plan()) }) {
+            unsafe {
+                changed(true);
             }
         }
-        changed(true);
     }
-    drop(m.annotations);
-    drop(m.macros);
 }
 
 #[repr(C)]
@@ -3825,6 +3761,74 @@ pub unsafe extern "C" fn note_command(cmd: i32) -> bool {
 #[cfg(test)]
 mod inline_tests {
     use super::*;
+
+    #[test]
+    fn macro_names_are_trimmed_and_capped_before_lookup() {
+        let name = |s: &str| checked_macro_name(&s.encode_utf16().collect::<Vec<_>>());
+        assert_eq!(
+            name(" \t location.unit_1  ").unwrap().as_c_str(),
+            c"location.unit_1"
+        );
+        assert!(name(&"a".repeat(255)).is_some());
+        for invalid in ["\n   \t", "9bad", "bad name", "mile²", &"a".repeat(256)] {
+            assert!(name(invalid).is_none());
+        }
+        assert!(checked_macro_name(&[0xd801]).is_none());
+        let book = MacroBook::read(PlanRef::empty()).unwrap();
+        assert!(book.known(None, c"degree"));
+        assert!(!book.known(None, c"Degree"));
+    }
+
+    #[test]
+    fn macro_rename_can_retry_after_a_failed_exchange() {
+        let mut p=json::Owned::from_bytes(br#"{"settings":{"textMacros":[{"name":"a","value":"first"},{"name":"b","value":"%a%"}]},"annotations":[{}]}"#).unwrap();
+        let text = CString::new(format!("{}%a%", "X".repeat(NOTE_MAX_TEXT as usize - 3))).unwrap();
+        p.edit()
+            .field(c"annotations")
+            .at(0)
+            .set_text(c"text", &text);
+        let before = p.view().stamp(0);
+        let identity = p.view().field(c"annotations").at(0).as_ptr();
+        let mut book = MacroBook::read(p.view()).unwrap();
+        let draft = book.draft(16, Some(0)).unwrap();
+        assert!(book.save(p.view(), &draft, c"longer", c"changed").is_none());
+        assert_eq!(book.macros.view().at(0).text(c"value"), c"first");
+        assert_eq!(book.macros.view().at(1).text(c"value"), c"%a%");
+        assert_eq!(book.save(p.view(), &draft, c"x", c"second"), Some(0));
+        assert_eq!(p.view().stamp(0), before);
+        assert!(book.commit(p.edit()));
+        let macros = p.view().settings().field(c"textMacros");
+        let note = p.view().field(c"annotations").at(0);
+        assert_eq!(macros.at(0).text(c"name"), c"x");
+        assert_eq!(macros.at(1).text(c"value"), c"%x%");
+        assert_eq!(note.as_ptr(), identity);
+        assert!(note.text(c"text").to_bytes().ends_with(b"%x%"));
+    }
+
+    #[test]
+    fn macro_book_rejects_concurrent_macro_or_annotation_edits() {
+        for edit_macro in [false, true] {
+            let mut p=json::Owned::from_bytes(br#"{"settings":{"textMacros":[{"name":"first","value":"A"}]},"annotations":[{"text":"%first%"}]}"#).unwrap();
+            let mut book = MacroBook::read(p.view()).unwrap();
+            let draft = book.draft(16, Some(0)).unwrap();
+            assert_eq!(book.save(p.view(), &draft, c"second", c"B"), Some(0));
+            if edit_macro {
+                p.edit()
+                    .field(c"settings")
+                    .field(c"textMacros")
+                    .at(0)
+                    .set_text(c"value", c"C");
+            } else {
+                p.edit()
+                    .field(c"annotations")
+                    .at(0)
+                    .set_text(c"text", c"fresh");
+            }
+            let stamp = p.view().stamp(0);
+            assert!(!book.commit(p.edit()));
+            assert_eq!(p.view().stamp(0), stamp);
+        }
+    }
 
     #[test]
     fn note_text_round_trips_and_rejects_broken_surrogates() {
