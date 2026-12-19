@@ -3665,7 +3665,7 @@ impl RoomTarget {
         })
     }
 
-    fn stamp(drawing: PlanRef) -> u64 {
+    pub(crate) fn stamp(drawing: PlanRef) -> u64 {
         [
             c"levels",
             c"walls",

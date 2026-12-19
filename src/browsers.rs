@@ -5810,9 +5810,10 @@ unsafe fn estimate_rows(b: *mut Browser) {
     } else {
         ESTIMATE
     };
-    let scope: *mut Json = list_source(command);
-    let report: *mut Json = materials_list(plan(), scope, true);
-    drop(scope);
+    let Some(mut scope) = current_list(command) else {
+        return;
+    };
+    let report = materials_list(plan(), scope.as_mut_ptr(), true);
     let mut label: [i8; 1024] = [0; 1024];
     let mut value: [i8; 180] = [0; 180];
     let total: f64 = num(report, c"total".as_ptr().cast_mut());

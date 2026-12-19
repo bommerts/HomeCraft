@@ -31,133 +31,141 @@ const cost_units: &[*mut i8; 10] = &[
     c"lb".as_ptr().cast_mut(),
     c"hr".as_ptr().cast_mut(),
 ];
-unsafe fn selected_cost_room() -> *mut Json {
-    let tags: *mut Json = get(plan(), c"roomTags".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < selection_count() {
-            {
-                let o: *mut Json = selected_at(i);
-                if !o.is_null()
-                    && !get(o, c"at".as_ptr().cast_mut()).is_null()
-                    && ((automatic_room(o) as i32) != 0 || find_id(tags, id(o)) == o)
-                {
-                    return o;
-                }
-            }
-            i += 1;
-        }
-    }
-    return null_mut::<Json>();
+fn live_list(label: &CStr, scope: json::Owned) -> json::Owned {
+    let mut list = json::Owned::empty_object();
+    let mut row = list.edit();
+    row.replace(c"scope", scope);
+    row.set_text(c"kind", c"live");
+    row.set_text(c"scopeLabel", label);
+    row.set_text(c"name", label);
+    list
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn list_source(cmd: i32) -> *mut Json {
-    let src: *mut Json = node(OBJECT);
-    let scope: *mut Json = put(src, c"scope".as_ptr().cast_mut(), node(OBJECT));
-    setstr(
-        src,
-        c"kind".as_ptr().cast_mut(),
-        c"live".as_ptr().cast_mut(),
-    );
-    setstr(
-        scope,
-        c"kind".as_ptr().cast_mut(),
-        c"all".as_ptr().cast_mut(),
-    );
-    let mut label: *mut i8 = c"All floors".as_ptr().cast_mut();
-    if cmd == COST_FLOOR {
-        setstr(
-            scope,
-            c"kind".as_ptr().cast_mut(),
-            c"level".as_ptr().cast_mut(),
-        );
-        setstr(scope, c"levelId".as_ptr().cast_mut(), level_id());
-        label = text(floor_data(), c"name".as_ptr().cast_mut());
-    } else if cmd == COST_ROOM {
-        let tag: *mut Json = selected_cost_room();
-        if tag.is_null() {
-            drop(src);
-            return null_mut::<Json>();
-        }
-        setstr(
-            scope,
-            c"kind".as_ptr().cast_mut(),
-            c"room".as_ptr().cast_mut(),
-        );
-        setstr(scope, c"roomId".as_ptr().cast_mut(), id(tag));
-        if automatic_room(tag) {
-            setstr(
-                scope,
-                c"levelId".as_ptr().cast_mut(),
-                text(tag, c"levelId".as_ptr().cast_mut()),
-            );
-            setpt(
-                scope,
-                c"at".as_ptr().cast_mut(),
-                pt(tag, c"at".as_ptr().cast_mut()),
-            );
-        }
-        label = room_name(scene_library(), plan(), tag);
-    } else if cmd == COST_SELECTED {
-        setstr(
-            scope,
-            c"kind".as_ptr().cast_mut(),
-            c"selection".as_ptr().cast_mut(),
-        );
-        let refs: *mut Json = put(scope, c"refs".as_ptr().cast_mut(), node(ARRAY));
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < selection_count() {
-                {
-                    let o: *mut Json = selected_at(i);
-                    if (*id(o)) == 0 && o != get(plan(), c"terrain".as_ptr().cast_mut()) {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    let ref_: *mut Json = push(refs, node(OBJECT));
-                    let type_: *mut i8 = if o == get(plan(), c"terrain".as_ptr().cast_mut()) {
-                        c"terrain".as_ptr().cast_mut()
-                    } else {
-                        entity_type(entity_group(plan(), o))
-                    };
-                    setstr(ref_, c"type".as_ptr().cast_mut(), type_);
-                    setstr(
-                        ref_,
-                        c"id".as_ptr().cast_mut(),
-                        if (*id(o) as i32) != 0 {
-                            id(o)
-                        } else {
-                            c"terrain".as_ptr().cast_mut()
-                        },
-                    );
-                    if automatic_room(o) {
-                        setstr(
-                            ref_,
-                            c"levelId".as_ptr().cast_mut(),
-                            text(o, c"levelId".as_ptr().cast_mut()),
-                        );
-                        setpt(
-                            ref_,
-                            c"at".as_ptr().cast_mut(),
-                            pt(o, c"at".as_ptr().cast_mut()),
-                        );
-                    }
-                }
-                i += 1;
+fn list_scope(kind: &CStr) -> json::Owned {
+    let mut scope = json::Owned::empty_object();
+    scope.edit().set_text(c"kind", kind);
+    scope
+}
+
+fn all_floors() -> json::Owned {
+    live_list(c"All floors", list_scope(c"all"))
+}
+
+pub(crate) fn floor_list(floor: PlanRef) -> json::Owned {
+    let mut scope = list_scope(c"level");
+    scope.edit().set_text(c"levelId", floor.id());
+    live_list(floor.text(c"name"), scope)
+}
+
+fn room_list(label: &CStr, id: &CStr, point: Option<(&CStr, V)>) -> json::Owned {
+    let mut scope = list_scope(c"room");
+    scope.edit().set_text(c"roomId", id);
+    if let Some((level, at)) = point {
+        scope.edit().set_text(c"levelId", level);
+        scope.edit().set_point(c"at", at);
+    }
+    live_list(label, scope)
+}
+
+/// Selection addresses are lookup keys only. A room without a saved tag
+/// belongs to the editor's temporary room table until the next rebuild.
+#[derive(Clone, Copy)]
+struct CostSelection<'a> {
+    drawing: PlanRef<'a>,
+    temporary: PlanRef<'a>,
+    items: &'a [*mut Json],
+}
+
+impl<'a> CostSelection<'a> {
+    fn room(self) -> Option<(PlanRef<'a>, bool)> {
+        let tags = self.drawing.field(c"roomTags");
+        self.items.iter().find_map(|&key| {
+            let transient = self.temporary.resolve_child(key);
+            if transient.has(c"at") {
+                return Some((transient, true));
+            }
+            let row = tags.resolve_child(key);
+            (row.has(c"at") && tags.find_id(row.id()).as_ptr() == key).then_some((row, false))
+        })
+    }
+
+    fn room_source(self, library: PlanRef) -> Option<json::Owned> {
+        let (tag, automatic) = self.room()?;
+        let label = RoomProfiles::new(library, library, self.drawing).room_name(tag);
+        Some(room_list(
+            label,
+            tag.id(),
+            automatic.then(|| (tag.text(c"levelId"), tag.point(c"at"))),
+        ))
+    }
+
+    fn selected_source(self) -> Option<json::Owned> {
+        let mut refs = json::Owned::empty_array();
+        for &key in self.items {
+            let temp = self.temporary.resolve_child(key);
+            let (kind, row) = if !temp.is_null() {
+                (c"room", temp)
+            } else if let Some((group, _, row)) = stored_entity(self.drawing, key) {
+                (type_for_group(group), row)
+            } else {
+                continue;
+            };
+            let id = match row.id() {
+                s if !s.is_empty() => s,
+                _ if kind == c"terrain" => c"terrain",
+                _ => continue,
+            };
+            let mut rows = refs.edit();
+            let mut row_ref = rows.append_object();
+            row_ref.set_text(c"type", kind);
+            row_ref.set_text(c"id", id);
+            if !temp.is_null() {
+                row_ref.set_text(c"levelId", temp.text(c"levelId"));
+                row_ref.set_point(c"at", temp.point(c"at"));
             }
         }
-        if count(refs) == 0 {
-            drop(src);
-            return null_mut::<Json>();
+        if refs.view().count() == 0 {
+            return None;
         }
-        label = c"Selected items".as_ptr().cast_mut();
+        let mut scope = list_scope(c"selection");
+        scope.edit().replace(c"refs", refs);
+        Some(live_list(c"Selected items", scope))
     }
-    setstr(src, c"scopeLabel".as_ptr().cast_mut(), label);
-    setstr(src, c"name".as_ptr().cast_mut(), label);
-    return src;
+}
+
+/// # Safety
+/// The active drawing, temporary labels and library are readable on this
+/// thread. No source row or label is borrowed by the returned list.
+pub(crate) unsafe fn current_list(cmd: i32) -> Option<json::Owned> {
+    if !editor_available() {
+        return None;
+    }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    match cmd {
+        COST_FLOOR => Some(floor_list(drawing.field(c"levels").at(app().level.get()))),
+        COST_ROOM | COST_SELECTED => {
+            let items: Vec<_> = (0..selection_count()).map(|i| selected_at(i)).collect();
+            let selection = CostSelection {
+                drawing,
+                temporary: unsafe { PlanRef::from_raw(app().room_refs.get()) }.field(c"roomTags"),
+                items: &items,
+            };
+            if cmd == COST_ROOM {
+                selection.room_source(unsafe { PlanRef::from_raw(scene_library().data) })
+            } else {
+                selection.selected_source()
+            }
+        }
+        _ => Some(all_floors()),
+    }
+}
+
+/// # Safety
+/// Call on the editor thread with the current plan readable. The caller
+/// owns the returned root, or receives null for an unavailable scope.
+#[no_mangle]
+pub unsafe extern "C" fn list_source(cmd: i32) -> *mut Json {
+    unsafe { current_list(cmd) }.map_or(null_mut(), json::Owned::into_raw)
 }
 
 #[repr(C)]
@@ -2274,7 +2282,7 @@ unsafe fn commit_list(e: *mut ListEditor) {
         (*e).src = copy(saved);
     } else if (*id((*e).src)) != 0 {
         drop((*e).src);
-        (*e).src = list_source(ESTIMATE);
+        (*e).src = all_floors().into_raw();
     }
 }
 
@@ -3853,177 +3861,102 @@ unsafe fn change_source(h: *mut c_void, e: *mut ListEditor, src: *mut Json) {
     SetDlgItemTextW(h, 22, wide_ptr!(""));
 }
 
-unsafe fn choose_scope(h: *mut c_void) -> *mut Json {
-    let rows: *mut Json = node(ARRAY);
-    let floors: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-    list_row(rows, c"All floors".as_ptr().cast_mut(), null_mut::<i8>());
-    list_row(
-        rows,
-        c"Current selection".as_ptr().cast_mut(),
-        null_mut::<i8>(),
-    );
-    list_row(rows, c"Selected room".as_ptr().cast_mut(), null_mut::<i8>());
-    {
-        let mut i: i32 = 0;
-        while i < count(floors) {
-            list_row(
-                rows,
-                text(at(floors, i), c"name".as_ptr().cast_mut()),
-                c"Floor".as_ptr().cast_mut(),
-            );
-            i += 1;
-        }
+struct ScopePicker {
+    rows: Vec<ListChoice>,
+    sources: Vec<Option<json::Owned>>,
+}
+
+impl ScopePicker {
+    fn add(&mut self, label: &CStr, hint: &CStr, source: Option<json::Owned>) {
+        let Ok(index) = i32::try_from(self.sources.len()) else {
+            return;
+        };
+        self.rows.push(ListChoice::new(label, hint, index, true));
+        self.sources.push(source);
     }
-    let first_room: i32 = count(rows);
-    let summary: *mut Json = room_summary();
-    let levels: *mut Json = get(summary, c"floors".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(levels) {
-            {
-                let l: *mut Json = at(levels, i);
-                let rooms: *mut Json = get(l, c"rooms".as_ptr().cast_mut());
-                {
-                    let mut j: i32 = 0;
-                    while j < count(rooms) {
-                        {
-                            let room: *mut Json = at(rooms, j);
-                            let mut area: [i8; 64] = [0; 64];
-                            let mut hint: [i8; 512] = [0; 512];
-                            format_area(
-                                &raw mut area as *mut i8,
-                                num(room, c"interior".as_ptr().cast_mut()),
-                                units(plan()),
-                            );
-                            snprintf(
-                                &raw mut hint as *mut i8,
-                                size_of::<[i8; 512]>(),
-                                c"Room   %s   %s".as_ptr().cast_mut(),
-                                text(l, c"name".as_ptr().cast_mut()),
-                                &raw mut area as *mut i8,
-                            );
-                            let a: *mut Json = list_row(
-                                rows,
-                                text(room, c"name".as_ptr().cast_mut()),
-                                &raw mut hint as *mut i8,
-                            );
-                            let scope: *mut Json =
-                                put(a, c"scope".as_ptr().cast_mut(), node(OBJECT));
-                            setstr(
-                                scope,
-                                c"kind".as_ptr().cast_mut(),
-                                c"room".as_ptr().cast_mut(),
-                            );
-                            if (*id(room)) != 0 {
-                                setstr(scope, c"roomId".as_ptr().cast_mut(), id(room));
-                            } else {
-                                let mut key: [i8; 64] = [0; 64];
-                                snprintf(
-                                    &raw mut key as *mut i8,
-                                    size_of::<[i8; 64]>(),
-                                    c"auto-estimate-%d-%d".as_ptr().cast_mut(),
-                                    i,
-                                    j,
-                                );
-                                setstr(
-                                    scope,
-                                    c"roomId".as_ptr().cast_mut(),
-                                    &raw mut key as *mut i8,
-                                );
-                                setstr(scope, c"levelId".as_ptr().cast_mut(), id(l));
-                                setpt(
-                                    scope,
-                                    c"at".as_ptr().cast_mut(),
-                                    pt(room, c"at".as_ptr().cast_mut()),
-                                );
-                            }
-                            setstr(
-                                a,
-                                c"room".as_ptr().cast_mut(),
-                                text(room, c"name".as_ptr().cast_mut()),
-                            );
-                        }
-                        j += 1;
-                    }
-                }
+
+    fn prepare(
+        library: PlanRef,
+        drawing: PlanRef,
+        items: Option<json::Owned>,
+        selected_room: Option<json::Owned>,
+    ) -> Self {
+        let mut result = Self {
+            rows: Vec::new(),
+            sources: Vec::new(),
+        };
+        result.add(c"All floors", c"", Some(all_floors()));
+        result.add(c"Current selection", c"", items);
+        result.add(c"Selected room", c"", selected_room);
+        for level in drawing.field(c"levels").children() {
+            result.add(level.text(c"name"), c"Floor", Some(floor_list(level)));
+        }
+        let metric = plan_units(drawing) >= MM;
+        let summary = room_areas(library, drawing);
+        for (i, floor) in summary.view().field(c"floors").children().enumerate() {
+            for (j, room) in floor.field(c"rooms").children().enumerate() {
+                let area =
+                    std::ffi::CString::new(area_text(room.num(c"interior"), metric).as_bytes())
+                        .unwrap_or_default();
+                let hint = bounded_label(&[c"Room   ", floor.text(c"name"), c"   ", &area], 511);
+                let label = room.text(c"name");
+                let source = if room.id().is_empty() {
+                    let key = std::ffi::CString::new(format!("auto-estimate-{i}-{j}"))
+                        .unwrap_or_default();
+                    room_list(label, &key, Some((floor.id(), room.point(c"at"))))
+                } else {
+                    room_list(label, room.id(), None)
+                };
+                result.add(label, &hint, Some(source));
             }
-            i += 1;
         }
+        result
     }
-    drop(summary);
-    let choice: i32 = ChoicePrompt::read(
+}
+
+/// # Safety
+/// The owner is a live window on the editor thread. Read the plan only
+/// before and after the modal loop, never through a retained child pointer.
+unsafe fn choose_scope(h: *mut c_void) -> Option<json::Owned> {
+    let mark = DrawingMark::capture()?;
+    let view = ViewMark::capture();
+    let (ScopePicker { rows, mut sources }, stamp) = {
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        let library = unsafe { PlanRef::from_raw(scene_library().data) };
+        let (items, room) = unsafe { (current_list(COST_SELECTED), current_list(COST_ROOM)) };
+        (
+            ScopePicker::prepare(library, drawing, items, room),
+            RoomTarget::stamp(drawing),
+        )
+    };
+    let prompt = ChoicePrompt::new(
         wide_str!("Calculate Materials"),
-        PlanRef::from_raw(rows),
+        rows,
         0,
         wide_str!("Calculate"),
-    )
-    .show(h);
-    if choice >= first_room && choice < count(rows) {
-        let src: *mut Json = list_source(ESTIMATE);
-        let room: *mut Json = at(rows, choice);
-        put(
-            src,
-            c"scope".as_ptr().cast_mut(),
-            copy(get(room, c"scope".as_ptr().cast_mut())),
-        );
-        setstr(
-            src,
-            c"name".as_ptr().cast_mut(),
-            text(room, c"room".as_ptr().cast_mut()),
-        );
-        setstr(
-            src,
-            c"scopeLabel".as_ptr().cast_mut(),
-            text(room, c"room".as_ptr().cast_mut()),
-        );
-        drop(rows);
-        return src;
+    );
+    let index = usize::try_from(unsafe { prompt.show(h) }).ok()?;
+    if !mark.current()
+        || !view.current()
+        || RoomTarget::stamp(unsafe { PlanRef::from_raw(plan()) }) != stamp
+    {
+        return None;
     }
-    drop(rows);
-    if choice < 0 {
-        return null_mut::<Json>();
-    }
-    let src: *mut Json = list_source(if choice == 0 {
-        ESTIMATE
-    } else {
-        (if choice == 1 {
-            COST_SELECTED
-        } else {
-            (if choice == 2 { COST_ROOM } else { COST_FLOOR })
-        })
-    });
-    if src.is_null() {
-        native_prompt(
-            h,
-            if choice == 2 {
+    let source = sources.get_mut(index)?.take();
+    if index == 1 || index == 2 {
+        let Some(source) = source else {
+            let message = if index == 2 {
                 wide_ptr!("Select a room in the plan first.")
             } else {
                 wide_ptr!("Select items in the plan first.")
-            },
-            wide_ptr!("Materials"),
-            64u32,
-        );
-        return null_mut::<Json>();
+            };
+            unsafe { native_prompt(h, message, wide_ptr!("Materials"), 64) };
+            return None;
+        };
+        let live = unsafe { current_list(if index == 2 { COST_ROOM } else { COST_SELECTED }) }?;
+        return live.view().same_value(source.view()).then_some(source);
     }
-    if choice >= 3 {
-        let l: *mut Json = at(floors, choice - 3);
-        setstr(
-            get(src, c"scope".as_ptr().cast_mut()),
-            c"levelId".as_ptr().cast_mut(),
-            id(l),
-        );
-        setstr(
-            src,
-            c"name".as_ptr().cast_mut(),
-            text(l, c"name".as_ptr().cast_mut()),
-        );
-        setstr(
-            src,
-            c"scopeLabel".as_ptr().cast_mut(),
-            text(l, c"name".as_ptr().cast_mut()),
-        );
-    }
-    return src;
+    source
 }
 
 unsafe fn update_prices(h: *mut c_void, e: *mut ListEditor, out: bool) {
@@ -6033,7 +5966,7 @@ unsafe extern "C" fn list_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
             let newsrc: *mut Json = if !saved.is_null() {
                 copy(saved)
             } else {
-                list_source(ESTIMATE)
+                all_floors().into_raw()
             };
             drop((*e).src);
             (*e).src = newsrc;
@@ -6267,7 +6200,13 @@ unsafe extern "C" fn list_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
     'cases1: {
         match cmd {
             11 => {
-                change_source(h, e, choose_scope(h));
+                let Some(source) = choose_scope(h) else {
+                    return 1;
+                };
+                if workspace_find(ESTIMATE) != h {
+                    return 1;
+                }
+                change_source(h, e, source.into_raw());
             }
             13 | 14 => {
                 edit_cost(h, e, cmd == 14);
@@ -6289,7 +6228,7 @@ unsafe extern "C" fn list_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
                     s = if !old.is_null() {
                         copy(old)
                     } else {
-                        list_source(ESTIMATE)
+                        all_floors().into_raw()
                     };
                 }
                 change_source(h, e, s);
@@ -6548,7 +6487,7 @@ pub unsafe extern "C" fn cost_checks(menu: *mut c_void) {
     EnableMenuItem(
         menu,
         COST_ROOM as u32,
-        (0 | (if active.is_null() && !selected_cost_room().is_null() {
+        (0 | (if active.is_null() && current_list(COST_ROOM).is_some() {
             0
         } else {
             1
@@ -6595,9 +6534,9 @@ pub unsafe extern "C" fn costs_command(cmd: i32) -> bool {
         manage_lists(app().main.get())
     } else {
         (if cmd == ESTIMATE_FILE {
-            choose_scope(app().main.get())
+            choose_scope(app().main.get()).map_or(null_mut(), json::Owned::into_raw)
         } else {
-            list_source(cmd)
+            current_list(cmd).map_or(null_mut(), json::Owned::into_raw)
         })
     };
     if src.is_null() {
@@ -6749,6 +6688,52 @@ pub unsafe extern "C" fn show_materials_list(list_id: *mut i8) -> bool {
 #[cfg(test)]
 mod order_tests {
     use super::*;
+
+    #[test]
+    fn selection_skips_retired_addresses_and_owns_room_coordinates() {
+        let (room, items) = {
+            let plan=json::Owned::from_bytes(br#"{"objects":[{"id":"s"}],"terrain":{},"roomTags":[{"id":"b","at":{"x":5,"y":6}}]}"#).unwrap();
+            let temp = json::Owned::from_bytes(
+                br#"[{"id":"a","at":{"x":17,"y":32},"levelId":"up","name":"Office"}]"#,
+            )
+            .unwrap();
+            let invalid = std::ptr::dangling_mut();
+            let drawing = plan.view();
+            let temporary = temp.view();
+            let keys = [
+                invalid,
+                drawing.field(c"objects").at(0).as_ptr().cast_mut(),
+                temporary.at(0).as_ptr().cast_mut(),
+                drawing.field(c"terrain").as_ptr().cast_mut(),
+                drawing.field(c"roomTags").at(0).as_ptr().cast_mut(),
+            ];
+            let selected = CostSelection {
+                drawing,
+                temporary,
+                items: &keys,
+            };
+            let missing = CostSelection {
+                items: &keys[..1],
+                ..selected
+            };
+            assert!(missing.selected_source().is_none());
+            assert!(missing.room().is_none());
+            (
+                selected.room_source(PlanRef::empty()).unwrap(),
+                selected.selected_source().unwrap(),
+            )
+        };
+        assert!(room.view().is(c"name", c"Office"));
+        let scope = room.view().field(c"scope");
+        assert!(scope.is(c"roomId", c"a") && scope.is(c"levelId", c"up"));
+        assert_eq!(scope.point(c"at").x, 17.);
+        let refs = items.view().field(c"scope").field(c"refs");
+        assert_eq!(refs.count(), 4);
+        assert!(refs.at(0).is(c"type", c"object"));
+        assert_eq!(refs.at(1).point(c"at").y, 32.);
+        assert!(refs.at(2).is(c"id", c"terrain"));
+        assert!(!refs.at(3).has(c"at"));
+    }
 
     struct Tree(*mut Json);
 

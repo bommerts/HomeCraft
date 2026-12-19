@@ -1174,6 +1174,10 @@ static int first_room_in_list(HWND h) {
     CHECK(n > 3 + count(get(plan(), "levels")));
     return 4 + count(get(plan(), "levels"));
 }
+static int change_scope_floor(HWND h) {
+    setstr(floor_data(), "name", "Updated floor");
+    return first_room_in_list(h);
+}
 static int settings_list(HWND h) {
     inspector_page(h, L"Display");
     inspector_choose(h, 1, L"Large");
@@ -1206,6 +1210,14 @@ static void saved_list_commands(const wchar_t *dir) {
         CHECK(Header_GetItem(ListView_GetHeader(list), sort.iSubItem, &item));
         CHECK((item.fmt & (HDF_SORTUP | HDF_SORTDOWN)) == (i == 2 ? 0 : i ? HDF_SORTDOWN : HDF_SORTUP));
     }
+    wchar_t title[512], after[512];
+    GetWindowTextW(h, title, COUNT(title));
+    Json *previous_name = copy(get(floor_data(), "name"));
+    expect_step((DialogStep){206, L"Calculate Materials", NULL, change_scope_floor});
+    SendMessageW(h, WM_COMMAND, 11, 0);
+    GetWindowTextW(h, after, COUNT(after));
+    CHECK(!wcscmp(title, after) && ListView_GetItemCount(list) == full && is(floor_data(), "name", "Updated floor"));
+    put(floor_data(), "name", previous_name);
     expect_step((DialogStep){206, L"Calculate Materials", NULL, first_room_in_list});
     SendMessageW(h, WM_COMMAND, 11, 0);
     CHECK(count(get(plan(), "roomTags")) == tags && ListView_GetItemCount(list) > 0);
