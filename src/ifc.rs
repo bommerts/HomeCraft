@@ -5147,71 +5147,253 @@ pub unsafe extern "C" fn export_ifc() -> bool {
     return ok;
 }
 
-/// One scanned value. Its text stays in the file buffer, so a large import does
-/// not copy every word. A value is followed by its children, if any, and `span`
-/// counts all of them together with the value itself.
-#[derive(Copy, Clone, Default)]
+/// Offsets into the original file and the value table. A STEP file is
+/// limited to 32 MiB and three million tokens. Each descriptor is 12 bytes
+/// and owns no pointer into either allocation.
+#[derive(Copy, Clone, Debug, Default)]
 struct Token {
-    raw: *const u8,
-    pub len: i32,
-    pub span: i32,
+    start: u32,
+    end: u32,
+    span: u32,
 }
 impl Token {
-    /// The reader keeps the file buffer alive for as long as its tokens.
-    fn new(text: &[u8], span: usize) -> Self {
-        Self {
-            raw: text.as_ptr(),
-            len: text.len() as i32,
-            span: span as i32,
+    fn new(start: usize, end: usize, span: usize) -> Option<Self> {
+        Some(Self {
+            start: u32::try_from(start).ok()?,
+            end: u32::try_from(end).ok()?,
+            span: u32::try_from(span).ok()?,
+        })
+    }
+    fn text(self, source: &[u8]) -> &[u8] {
+        source
+            .get(self.start as usize..self.end as usize)
+            .unwrap_or_default()
+    }
+}
+
+/// A value is a checked span of the token table, including its descendants.
+#[derive(Copy, Clone, Default)]
+struct Value<'file> {
+    source: &'file [u8],
+    tokens: &'file [Token],
+}
+
+impl<'file> Value<'file> {
+    fn at(source: &'file [u8], tokens: &'file [Token], i: usize) -> Self {
+        let Some(tail) = tokens.get(i..) else {
+            return Self::default();
+        };
+        let Some(first) = tail.first() else {
+            return Self::default();
+        };
+        let Some(tokens) = tail.get(..first.span as usize) else {
+            return Self::default();
+        };
+        Self { source, tokens }
+    }
+    fn is_null(self) -> bool {
+        self.tokens.is_empty()
+    }
+    fn text(self) -> &'file [u8] {
+        self.tokens
+            .first()
+            .map_or(&[], |token| token.text(self.source))
+    }
+    fn children(self) -> impl Iterator<Item = Self> + 'file {
+        part21::children(self.tokens).map(move |i| Self::at(self.source, self.tokens, i))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Relation {
+    Level,
+    Parent,
+    Wall,
+    Fill,
+    Opening,
+    Material,
+    InstanceType,
+}
+
+/// Entity links are one-based positions in the sorted table. Zero denotes
+/// no link. The table never grows during conversion. Only each row's
+/// relationship and conversion state are mutable.
+#[derive(Default, Debug)]
+struct Item {
+    ref_: i32,
+    index: usize,
+    type_: Token,
+    links: [std::cell::Cell<u32>; 7],
+    associations: std::cell::Cell<i32>,
+    contained: std::cell::Cell<bool>,
+    consumed: std::cell::Cell<bool>,
+    obj: std::cell::Cell<*mut Json>,
+}
+
+#[derive(Copy, Clone, Default)]
+struct Entity<'file> {
+    file: Option<&'file part21::Index<'file>>,
+    slot: usize,
+}
+
+impl std::fmt::Debug for Entity<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Entity").field(&self.number()).finish()
+    }
+}
+
+impl PartialEq for Entity<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self.file, other.file) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::ptr::eq(a, b) && self.slot == other.slot,
+            _ => false,
         }
     }
 }
+impl Eq for Entity<'_> {}
+
+impl<'file> Entity<'file> {
+    fn at(file: &'file part21::Index<'file>, slot: usize) -> Self {
+        if slot < file.items.len() {
+            Self {
+                file: Some(file),
+                slot,
+            }
+        } else {
+            Self::default()
+        }
+    }
+    fn is_null(self) -> bool {
+        self.file.is_none()
+    }
+    fn row(self) -> Option<&'file Item> {
+        self.file?.items.get(self.slot)
+    }
+    fn number(self) -> i32 {
+        self.row().map_or(0, |row| row.ref_)
+    }
+    fn kind(self) -> &'file [u8] {
+        self.file
+            .zip(self.row())
+            .map_or(&[], |(file, row)| row.type_.text(file.source))
+    }
+    fn arguments(self) -> Value<'file> {
+        self.file
+            .zip(self.row())
+            .map_or_else(Value::default, |(file, row)| {
+                Value::at(file.source, &file.values, row.index)
+            })
+    }
+    fn link(self, kind: Relation) -> Self {
+        let Some((file, row)) = self.file.zip(self.row()) else {
+            return Self::default();
+        };
+        let Some(i) = row.links[kind as usize].get().checked_sub(1) else {
+            return Self::default();
+        };
+        Self::at(file, i as usize)
+    }
+    fn connect(self, kind: Relation, to: Self) {
+        let Some(row) = self.row() else { return };
+        let slot = match (self.file, to.file) {
+            (Some(a), Some(b)) if std::ptr::eq(a, b) => u32::try_from(to.slot + 1).unwrap_or(0),
+            _ => 0,
+        };
+        row.links[kind as usize].set(slot);
+    }
+    fn associations(self) -> i32 {
+        self.row().map_or(0, |r| r.associations.get())
+    }
+    fn set_associations(self, n: i32) {
+        if let Some(row) = self.row() {
+            row.associations.set(n)
+        }
+    }
+    fn consumed(self) -> bool {
+        self.row().is_some_and(|r| r.consumed.get())
+    }
+    fn set_consumed(self, value: bool) {
+        if let Some(row) = self.row() {
+            row.consumed.set(value)
+        }
+    }
+    fn contained(self) -> bool {
+        self.row().is_some_and(|r| r.contained.get())
+    }
+    fn mark_contained(self) {
+        if let Some(row) = self.row() {
+            row.contained.set(true)
+        }
+    }
+    fn object(self) -> *mut Json {
+        self.row().map_or(null_mut(), |r| r.obj.get())
+    }
+    fn set_object(self, value: *mut Json) {
+        if let Some(row) = self.row() {
+            row.obj.set(value)
+        }
+    }
+}
+
+/// Links are numbered from one, and zero ends the chain.
 #[derive(Copy, Clone, Default)]
-struct Item {
-    pub ref_: i32,
-    pub index: i32,
-    pub type_: Token,
-    pub args: *mut Token,
-    pub level: *mut Item,
-    pub parent: *mut Item,
-    pub wall: *mut Item,
-    pub fill: *mut Item,
-    pub opening: *mut Item,
-    pub material: *mut Item,
-    pub instance_type: *mut Item,
-    pub associations: i32,
-    pub contained: bool,
-    pub consumed: bool,
-    pub obj: *mut Json,
+struct Association<'file> {
+    set: Entity<'file>,
+    next: i32,
 }
-/// A link in the list of property sets on an item. Links are numbered from 1,
-/// and 0 ends the list.
-#[derive(Copy, Clone)]
-struct Association {
-    pub set: *mut Item,
-    pub next: i32,
-}
-/// The import owns every scanned item and value. Items point to each other and
-/// into `values`, so neither array may grow once the file has been scanned.
+
+/// Geometry traversal shares one limit across references and coordinates.
+/// Linked entities remain read-only while visits consume the same budget.
 #[derive(Default)]
-struct Step {
-    pub items: Vec<Item>,
-    pub values: Vec<Token>,
-    pub budget: i32,
-    pub links: Vec<Association>,
-    pub header: Option<usize>,
-    pub schema: Option<usize>,
-    pub rejected: i32,
-    pub vertices: i32,
-    pub project: *mut Item,
-    pub site: *mut Item,
-    pub application: *mut Item,
-    pub omissions: Vec<(String, i32)>,
-    pub scale: f64,
-    pub angle_scale: f64,
-    pub units: &'static str,
-    pub shift: V,
-    pub assumed: bool,
+struct VisitBudget(std::cell::Cell<i32>);
+impl VisitBudget {
+    fn exhausted(&self) -> bool {
+        self.0.get() <= 0
+    }
+    fn charge(&self) {
+        self.0.set((self.0.get() - 1).max(0))
+    }
+}
+
+#[derive(Default)]
+struct Step<'file> {
+    file: Option<&'file part21::Index<'file>>,
+    budget: VisitBudget,
+    links: Vec<Association<'file>>,
+    rejected: i32,
+    vertices: i32,
+    project: Entity<'file>,
+    site: Entity<'file>,
+    application: Entity<'file>,
+    omissions: Vec<(String, i32)>,
+    scale: f64,
+    angle_scale: f64,
+    units: &'static str,
+    shift: V,
+    assumed: bool,
+}
+
+impl<'file> Step<'file> {
+    fn start(file: &'file part21::Index<'file>, budget: i32) -> Self {
+        Self {
+            file: Some(file),
+            budget: VisitBudget(std::cell::Cell::new(budget.max(0))),
+            ..Default::default()
+        }
+    }
+    fn item(&self, i: i32) -> Entity<'file> {
+        self.file
+            .zip(usize::try_from(i).ok())
+            .map_or_else(Entity::default, |(file, i)| Entity::at(file, i))
+    }
+    fn header(&self, schema: bool) -> Value<'file> {
+        let Some(file) = self.file else {
+            return Value::default();
+        };
+        let index = if schema { file.schema } else { file.header };
+        index.map_or_else(Value::default, |i| Value::at(file.source, &file.values, i))
+    }
 }
 
 /// Reading STEP physical files (ISO 10303-21), with no access to raw memory.
@@ -5226,7 +5408,8 @@ mod part21 {
     const LABEL_LIMIT: usize = 1018;
 
     /// The values and items of a file. Items are sorted by their number.
-    pub struct Index {
+    pub struct Index<'file> {
+        pub source: &'file [u8],
         pub items: Vec<Item>,
         pub values: Vec<Token>,
         pub header: Option<usize>,
@@ -5330,7 +5513,7 @@ mod part21 {
             } else if text.is_empty() {
                 return None;
             }
-            self.values[index] = Token::new(text, self.values.len() - index);
+            self.values[index] = Token::new(start, start + text.len(), self.values.len() - index)?;
             Some(())
         }
 
@@ -5402,7 +5585,10 @@ mod part21 {
             .filter(|&number| number > 0 && number != i32::MAX)
     }
 
-    pub fn parse(src: &[u8]) -> Option<Index> {
+    pub fn parse(src: &[u8]) -> Option<Index<'_>> {
+        if src.len() > super::MAX_FILE_BYTES as usize {
+            return None;
+        }
         let mut scan = Scanner {
             src,
             pos: 0,
@@ -5440,6 +5626,7 @@ mod part21 {
             scan.space();
             scan.eat(b'=')?;
             scan.space();
+            let start = scan.pos;
             let name = scan.take_while(|b| b.is_ascii_alphanumeric() || b == b'_');
             if name.is_empty() {
                 scan.eat(b'(')?;
@@ -5448,8 +5635,8 @@ mod part21 {
             }
             items.push(Item {
                 ref_,
-                index: scan.parameters()? as i32,
-                type_: Token::new(name, 1),
+                index: scan.parameters()?,
+                type_: Token::new(start, start + name.len(), 1)?,
                 ..Default::default()
             });
         }
@@ -5457,14 +5644,10 @@ mod part21 {
         if items.is_empty() || items.windows(2).any(|pair| pair[0].ref_ == pair[1].ref_) {
             return None;
         }
-        let mut values = scan.values;
-        let first = values.as_mut_ptr();
-        for item in &mut items {
-            item.args = first.wrapping_add(item.index as usize);
-        }
         Some(Index {
+            source: src,
             items,
-            values,
+            values: scan.values,
             header,
             schema,
         })
@@ -5472,10 +5655,10 @@ mod part21 {
 
     /// The position of each child in a value and its descendants.
     pub fn children(list: &[Token]) -> impl Iterator<Item = usize> + '_ {
-        let mut next = 1;
+        let mut next = 1usize;
         std::iter::from_fn(move || {
             let index = next;
-            next += list.get(index)?.span.max(1) as usize;
+            next = next.checked_add(list.get(index)?.span.max(1) as usize)?;
             Some(index)
         })
     }
@@ -5591,119 +5774,79 @@ unsafe fn c_bytes<'a>(s: *const i8) -> &'a [u8] {
     CStr::from_ptr(s).to_bytes()
 }
 
-/// The text of a token, or nothing for a missing one.
-///
-/// # Safety
-/// `t` must be null or belong to a `Step` whose file buffer outlives the result.
-unsafe fn token_text<'a>(t: *const Token) -> &'a [u8] {
-    if t.is_null() || (*t).raw.is_null() {
-        return &[];
-    }
-    std::slice::from_raw_parts((*t).raw, (*t).len as usize)
+fn eq(t: Value<'_>, key: &CStr) -> bool {
+    !t.is_null() && t.text().eq_ignore_ascii_case(key.to_bytes())
+}
+fn isa(e: Entity<'_>, key: &CStr) -> bool {
+    !e.is_null() && e.kind().eq_ignore_ascii_case(key.to_bytes())
+}
+fn item_count(s: &Step<'_>) -> i32 {
+    s.file.map_or(0, |file| file.items.len() as i32)
+}
+fn item_at<'file>(s: &Step<'file>, i: i32) -> Entity<'file> {
+    s.item(i)
+}
+fn association<'file>(s: &Step<'file>, link: i32) -> Association<'file> {
+    link.checked_sub(1)
+        .and_then(|n| usize::try_from(n).ok())
+        .and_then(|i| s.links.get(i))
+        .copied()
+        .unwrap_or_default()
 }
 
-/// A value followed by its descendants, or nothing for a missing one.
-///
-/// # Safety
-/// `t` must be null or belong to a `Step` that outlives the result.
-unsafe fn token_list<'a>(t: *const Token) -> &'a [Token] {
-    if t.is_null() {
-        return &[];
-    }
-    std::slice::from_raw_parts(t, (*t).span as usize)
-}
-
-unsafe fn eq(t: *mut Token, s: *mut i8) -> bool {
-    !t.is_null() && token_text(t).eq_ignore_ascii_case(c_bytes(s))
-}
-
-unsafe fn isa(e: *mut Item, s: *mut i8) -> bool {
-    !e.is_null() && eq(&raw mut (*e).type_, s)
-}
-
-unsafe fn item_count(s: *mut Step) -> i32 {
-    let items = &(*s).items;
-    items.len() as i32
-}
-
-/// `i` must be less than `item_count`.
-unsafe fn item_at(s: *mut Step, i: i32) -> *mut Item {
-    let items = &mut (*s).items;
-    debug_assert!((i as usize) < items.len());
-    items.as_mut_ptr().wrapping_add(i as usize)
-}
-
-unsafe fn association(s: *mut Step, link: i32) -> Association {
-    let links = &(*s).links;
-    links[(link - 1) as usize]
-}
-
-/// The parameters of a header statement, or null if the file has none.
-unsafe fn header_value(s: *mut Step, index: Option<usize>) -> *mut Token {
-    let values = &mut (*s).values;
-    index.map_or(null_mut(), |i| values.as_mut_ptr().wrapping_add(i))
-}
-
-unsafe fn nth(list: *mut Token, index: i32) -> *mut Token {
+fn nth(list: Value<'_>, index: i32) -> Value<'_> {
     usize::try_from(index)
         .ok()
-        .and_then(|index| part21::children(token_list(list)).nth(index))
-        .map_or(null_mut(), |i| list.wrapping_add(i))
+        .and_then(|i| list.children().nth(i))
+        .unwrap_or_default()
 }
 
-/// Every child of a value, or nothing for a missing one.
-///
-/// # Safety
-/// `list` must be null or belong to a `Step` that outlives the result.
-unsafe fn child_tokens<'a>(list: *mut Token) -> impl Iterator<Item = *mut Token> + 'a {
-    let values: &'a [Token] = token_list(list);
-    part21::children(values).map(move |i| list.wrapping_add(i))
+fn child_tokens<'file>(list: Value<'file>) -> impl Iterator<Item = Value<'file>> + 'file {
+    list.children()
 }
 
-unsafe fn arg(e: *mut Item, index: i32) -> *mut Token {
-    if e.is_null() {
-        return null_mut();
+fn arg(e: Entity<'_>, index: i32) -> Value<'_> {
+    nth(e.arguments(), index)
+}
+
+fn real(mut t: Value<'_>) -> f64 {
+    while !t.is_null() && t.text().len() <= 64 {
+        if t.tokens.len() == 1 {
+            return part21::real(t.text());
+        }
+        t = nth(t, 0);
     }
-    nth((*e).args, index)
+    0.
 }
 
-unsafe fn real(t: *mut Token) -> f64 {
-    if t.is_null() || (*t).len > 64 {
-        return 0.0f64;
-    }
-    if (*t).span > 1 {
-        return real(nth(t, 0));
-    }
-    part21::real(token_text(t))
-}
-
-unsafe fn lookup(s: *mut Step, t: *mut Token) -> *mut Item {
-    let [b'#', digits @ ..] = token_text(t) else {
-        return null_mut();
+fn lookup<'file>(s: &Step<'file>, t: Value<'_>) -> Entity<'file> {
+    let [b'#', digits @ ..] = t.text() else {
+        return Entity::default();
     };
-    if !(1..=10).contains(&digits.len()) || (*s).budget <= 0 {
-        return null_mut();
+    if !(1..=10).contains(&digits.len()) || s.budget.exhausted() {
+        return Entity::default();
     }
-    (*s).budget -= 1;
-    let items = &mut (*s).items;
+    s.budget.charge();
+    let Some(file) = s.file else {
+        return Entity::default();
+    };
     part21::reference(digits)
-        .and_then(|number| items.binary_search_by_key(&number, |item| item.ref_).ok())
-        .map_or(null_mut(), |i| items.as_mut_ptr().wrapping_add(i))
+        .and_then(|id| file.items.binary_search_by_key(&id, |item| item.ref_).ok())
+        .map_or_else(Entity::default, |i| Entity::at(file, i))
 }
 
-unsafe fn link_to(s: *mut Step, e: *mut Item, index: i32) -> *mut Item {
-    return lookup(s, arg(e, index));
+fn link_to<'file>(s: &Step<'file>, e: Entity<'file>, index: i32) -> Entity<'file> {
+    lookup(s, arg(e, index))
 }
 
-unsafe fn label(t: *mut Token, out: &mut [i8; 1024]) {
+fn label(t: Value<'_>, out: &mut [i8; 1024]) {
     out.fill(0);
-    // The last byte always stays zero.
-    for (to, from) in out[..1023].iter_mut().zip(part21::label(token_text(t))) {
-        *to = from as i8;
+    for (to, from) in out[..1023].iter_mut().zip(part21::label(t.text())) {
+        *to = from as i8
     }
 }
 
-unsafe fn read_id(obj: *mut Json, e: *mut Item, key: *mut i8) {
+unsafe fn read_id<'file>(obj: *mut Json, e: Entity<'file>, key: *mut i8) {
     let mut guid: [i8; 1024] = [0; 1024];
     label(arg(e, 0), &mut guid);
     if guid_valid(&raw mut guid as *mut i8) {
@@ -5711,69 +5854,72 @@ unsafe fn read_id(obj: *mut Json, e: *mut Item, key: *mut i8) {
     }
 }
 
-unsafe fn unpack(t: *mut Token) -> *mut Token {
-    return if !t.is_null() && (*t).span > 1 {
+fn unpack(t: Value<'_>) -> Value<'_> {
+    if t.tokens.len() > 1 {
         nth(t, 0)
     } else {
         t
-    };
+    }
 }
 
-unsafe fn specification(s: *mut Step, mut e: *mut Item, set: *mut i8, key: *mut i8) -> *mut Token {
+fn specification<'file>(
+    s: &Step<'file>,
+    mut e: Entity<'file>,
+    set: Option<&CStr>,
+    key: &CStr,
+) -> Value<'file> {
     for _ in 0..2 {
         if e.is_null() {
             break;
         }
-        let mut link = (*e).associations;
-        while link != 0 && (*s).budget > 0 {
-            (*s).budget -= 1;
+        let mut link = e.associations();
+        while link != 0 && !s.budget.exhausted() {
+            s.budget.charge();
             let Association {
                 set: definition,
                 next,
             } = association(s, link);
             link = next;
-            if !set.is_null() && !eq(arg(definition, 2), set) {
+            if set.is_some_and(|wanted| !eq(arg(definition, 2), wanted)) {
                 continue;
             }
-            let quantity = isa(definition, c"IFCELEMENTQUANTITY".as_ptr().cast_mut());
+            let quantity = isa(definition, c"IFCELEMENTQUANTITY");
             let list = arg(definition, if quantity { 5 } else { 4 });
-            for i in part21::children(token_list(list)) {
-                if (*s).budget == 0 {
-                    return null_mut();
+            for value in list.children() {
+                if s.budget.exhausted() {
+                    return Value::default();
                 }
-                let entry = lookup(s, list.wrapping_add(i));
-                if eq(arg(entry, 0), key)
-                    && (quantity || isa(entry, c"IFCPROPERTYSINGLEVALUE".as_ptr().cast_mut()))
-                {
+                let entry = lookup(s, value);
+                if eq(arg(entry, 0), key) && (quantity || isa(entry, c"IFCPROPERTYSINGLEVALUE")) {
                     return arg(entry, if quantity { 3 } else { 2 });
                 }
             }
         }
-        e = (*e).instance_type;
+        e = e.link(Relation::InstanceType);
     }
-    null_mut()
+    Value::default()
 }
 
-unsafe fn unit_factor(s: *mut Step, e: *mut Item, angle: bool, depth: i32) -> f64 {
+unsafe fn unit_factor<'file>(s: &Step<'file>, e: Entity<'file>, angle: bool, depth: i32) -> f64 {
     if depth > 4
         || !eq(
             arg(e, 1),
             if (angle as i32) != 0 {
-                c".PLANEANGLEUNIT.".as_ptr().cast_mut()
+                c".PLANEANGLEUNIT."
             } else {
-                c".LENGTHUNIT.".as_ptr().cast_mut()
+                c".LENGTHUNIT."
             },
         )
     {
         return 0.0f64;
     }
-    if (isa(e, c"IFCSIUNIT".as_ptr().cast_mut()) as i32) != 0
+    if (isa(e, c"IFCSIUNIT") as i32) != 0
         && (eq(
             arg(e, 3),
             if (angle as i32) != 0 {
-                c".RADIAN.".as_ptr().cast_mut()
+                c".RADIAN."
             } else {
-                c".METRE.".as_ptr().cast_mut()
+                c".METRE."
             },
         ) as i32)
             != 0
@@ -5781,44 +5927,44 @@ unsafe fn unit_factor(s: *mut Step, e: *mut Item, angle: bool, depth: i32) -> f6
         #[repr(C)]
         #[derive(Copy, Clone)]
         struct IfcRecord2349 {
-            pub prefix: *mut i8,
+            pub prefix: &'static CStr,
             pub factor: f64,
         }
         const PREFIXES: [IfcRecord2349; 9] = [
             IfcRecord2349 {
-                prefix: c"$".as_ptr().cast_mut(),
+                prefix: c"$",
                 factor: 1.0f64,
             },
             IfcRecord2349 {
-                prefix: c".MILLI.".as_ptr().cast_mut(),
+                prefix: c".MILLI.",
                 factor: 0.001f64,
             },
             IfcRecord2349 {
-                prefix: c".CENTI.".as_ptr().cast_mut(),
+                prefix: c".CENTI.",
                 factor: 0.01f64,
             },
             IfcRecord2349 {
-                prefix: c".DECI.".as_ptr().cast_mut(),
+                prefix: c".DECI.",
                 factor: 0.1f64,
             },
             IfcRecord2349 {
-                prefix: c".KILO.".as_ptr().cast_mut(),
+                prefix: c".KILO.",
                 factor: 1000.0f64,
             },
             IfcRecord2349 {
-                prefix: c".MICRO.".as_ptr().cast_mut(),
+                prefix: c".MICRO.",
                 factor: 1e-06f64,
             },
             IfcRecord2349 {
-                prefix: c".DECA.".as_ptr().cast_mut(),
+                prefix: c".DECA.",
                 factor: 10.0f64,
             },
             IfcRecord2349 {
-                prefix: c".HECTO.".as_ptr().cast_mut(),
+                prefix: c".HECTO.",
                 factor: 100.0f64,
             },
             IfcRecord2349 {
-                prefix: c".NANO.".as_ptr().cast_mut(),
+                prefix: c".NANO.",
                 factor: 1e-09f64,
             },
         ];
@@ -5832,10 +5978,10 @@ unsafe fn unit_factor(s: *mut Step, e: *mut Item, angle: bool, depth: i32) -> f6
             }
         }
     }
-    if (isa(e, c"IFCCONVERSIONBASEDUNIT".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCCONVERSIONBASEDUNITWITHOFFSET".as_ptr().cast_mut()) as i32) != 0
+    if (isa(e, c"IFCCONVERSIONBASEDUNIT") as i32) != 0
+        || (isa(e, c"IFCCONVERSIONBASEDUNITWITHOFFSET") as i32) != 0
     {
-        let factor: *mut Item = link_to(s, e, 3);
+        let factor: Entity<'file> = link_to(s, e, 3);
         let x: f64 = real(arg(factor, 0)) * unit_factor(s, link_to(s, factor, 1), angle, depth + 1);
         if x > 0.0f64 {
             return x;
@@ -5867,7 +6013,7 @@ unsafe fn unit_factor(s: *mut Step, e: *mut Item, angle: bool, depth: i32) -> f6
     return 0.0f64;
 }
 
-unsafe fn read_angle(cfg: *mut Json, key: *mut i8, angles: *mut Token, limit: f64) {
+unsafe fn read_angle<'file>(cfg: *mut Json, key: *mut i8, angles: Value<'file>, limit: f64) {
     if nth(angles, 2).is_null() {
         return;
     }
@@ -5889,96 +6035,85 @@ unsafe fn read_angle(cfg: *mut Json, key: *mut i8, angles: *mut Token, limit: f6
     }
 }
 
-unsafe fn container_of(mut e: *mut Item) -> *mut Item {
+unsafe fn container_of<'file>(mut e: Entity<'file>) -> Entity<'file> {
     {
         let mut i: i32 = 0;
         while !e.is_null() && i < 32 {
             {
-                if !(*e).level.is_null() {
-                    return (*e).level;
+                if !e.link(Relation::Level).is_null() {
+                    return e.link(Relation::Level);
                 }
-                if isa(e, c"IFCBUILDINGSTOREY".as_ptr().cast_mut()) {
+                if isa(e, c"IFCBUILDINGSTOREY") {
                     return e;
                 }
             }
             {
                 i += 1;
-                e = (*e).parent
+                e = e.link(Relation::Parent)
             };
         }
     }
-    return null_mut::<Item>();
+    return Entity::default();
 }
 
-unsafe fn relationships(s: *mut Step, p: *mut Json) -> bool {
-    let mut units0: *mut Item = null_mut::<Item>();
-    let mut context: *mut Item = null_mut::<Item>();
-    let mut u: *mut Item = null_mut::<Item>();
-    let mut angle: *mut Item = null_mut::<Item>();
+unsafe fn relationships<'file>(s: &mut Step<'file>, p: *mut Json) -> bool {
+    let mut units0: Entity<'file> = Entity::default();
+    let mut context: Entity<'file> = Entity::default();
+    let mut u: Entity<'file> = Entity::default();
+    let mut angle: Entity<'file> = Entity::default();
     let cfg: *mut Json = ensure(p, c"settings".as_ptr().cast_mut(), OBJECT);
     {
         let mut i: i32 = 0;
         'cycle1: while i < item_count(s) {
             {
-                let e: *mut Item = item_at(s, i);
-                if (isa(e, c"IFCPROJECT".as_ptr().cast_mut()) as i32) != 0 && (*s).project.is_null()
-                {
-                    (*s).project = e;
+                let e: Entity<'file> = item_at(s, i);
+                if (isa(e, c"IFCPROJECT") as i32) != 0 && s.project.is_null() {
+                    s.project = e;
                     let mut guid: [i8; 1024] = [0; 1024];
                     label(arg(e, 0), &mut guid);
                     expand_project(p, &raw mut guid as *mut i8);
-                    let a: *mut Item = link_to(s, e, 8);
+                    let a: Entity<'file> = link_to(s, e, 8);
                     if !a.is_null() {
                         units0 = a;
                     }
-                } else if (isa(e, c"IFCUNITASSIGNMENT".as_ptr().cast_mut()) as i32) != 0
-                    && units0.is_null()
-                {
+                } else if (isa(e, c"IFCUNITASSIGNMENT") as i32) != 0 && units0.is_null() {
                     units0 = e;
-                } else if (isa(e, c"IFCAPPLICATION".as_ptr().cast_mut()) as i32) != 0
-                    && (*s).application.is_null()
-                {
-                    (*s).application = e;
-                } else if (isa(e, c"IFCSITE".as_ptr().cast_mut()) as i32) != 0
-                    && (*s).site.is_null()
-                {
-                    (*s).site = e;
-                } else if (isa(e, c"IFCGEOMETRICREPRESENTATIONCONTEXT".as_ptr().cast_mut()) as i32)
-                    != 0
-                    && (context.is_null()
-                        || (eq(arg(e, 1), c"'Model'".as_ptr().cast_mut()) as i32) != 0)
+                } else if (isa(e, c"IFCAPPLICATION") as i32) != 0 && s.application.is_null() {
+                    s.application = e;
+                } else if (isa(e, c"IFCSITE") as i32) != 0 && s.site.is_null() {
+                    s.site = e;
+                } else if (isa(e, c"IFCGEOMETRICREPRESENTATIONCONTEXT") as i32) != 0
+                    && (context.is_null() || (eq(arg(e, 1), c"'Model'") as i32) != 0)
                 {
                     context = e;
-                } else if isa(e, c"IFCRELVOIDSELEMENT".as_ptr().cast_mut()) {
-                    let opening: *mut Item = link_to(s, e, 5);
+                } else if isa(e, c"IFCRELVOIDSELEMENT") {
+                    let opening: Entity<'file> = link_to(s, e, 5);
                     if !opening.is_null() {
-                        (*opening).wall = link_to(s, e, 4);
+                        opening.connect(Relation::Wall, link_to(s, e, 4));
                     }
-                } else if isa(e, c"IFCRELFILLSELEMENT".as_ptr().cast_mut()) {
-                    let opening: *mut Item = link_to(s, e, 4);
-                    let fill: *mut Item = link_to(s, e, 5);
+                } else if isa(e, c"IFCRELFILLSELEMENT") {
+                    let opening: Entity<'file> = link_to(s, e, 4);
+                    let fill: Entity<'file> = link_to(s, e, 5);
                     if !opening.is_null() {
-                        (*opening).fill = fill;
+                        opening.connect(Relation::Fill, fill);
                     }
                     if !fill.is_null() {
-                        (*fill).opening = opening;
+                        fill.connect(Relation::Opening, opening);
                     }
                 } else {
-                    let contained: bool =
-                        isa(e, c"IFCRELCONTAINEDINSPATIALSTRUCTURE".as_ptr().cast_mut());
-                    let aggregate: bool = (isa(e, c"IFCRELAGGREGATES".as_ptr().cast_mut()) as i32)
-                        != 0
-                        || (isa(e, c"IFCRELNESTS".as_ptr().cast_mut()) as i32) != 0;
-                    let bytype: bool = isa(e, c"IFCRELDEFINESBYTYPE".as_ptr().cast_mut());
-                    let mat: bool = isa(e, c"IFCRELASSOCIATESMATERIAL".as_ptr().cast_mut());
-                    let props: bool = isa(e, c"IFCRELDEFINESBYPROPERTIES".as_ptr().cast_mut());
+                    let contained: bool = isa(e, c"IFCRELCONTAINEDINSPATIALSTRUCTURE");
+                    let aggregate: bool = (isa(e, c"IFCRELAGGREGATES") as i32) != 0
+                        || (isa(e, c"IFCRELNESTS") as i32) != 0;
+                    let bytype: bool = isa(e, c"IFCRELDEFINESBYTYPE");
+                    let mat: bool = isa(e, c"IFCRELASSOCIATESMATERIAL");
+                    let props: bool = isa(e, c"IFCRELDEFINESBYPROPERTIES");
                     if !contained && !aggregate && !bytype && !mat && !props {
                         {
                             i += 1;
                             continue 'cycle1;
                         }
                     }
-                    let parent: *mut Item =
+                    let parent: Entity<'file> =
                         link_to(s, e, if (aggregate as i32) != 0 { 4 } else { 5 });
                     if parent.is_null() {
                         {
@@ -5986,41 +6121,39 @@ unsafe fn relationships(s: *mut Step, p: *mut Json) -> bool {
                             continue 'cycle1;
                         }
                     }
-                    let list: *mut Token = arg(e, if (aggregate as i32) != 0 { 5 } else { 4 });
+                    let list: Value<'file> = arg(e, if (aggregate as i32) != 0 { 5 } else { 4 });
                     'cycle2: for t in child_tokens(list) {
-                        let obj: *mut Item = lookup(s, t);
-                        if (*s).budget == 0 {
+                        let obj: Entity<'file> = lookup(s, t);
+                        if s.budget.exhausted() {
                             return false;
                         }
                         if obj.is_null() || obj == parent {
                             continue 'cycle2;
                         }
                         if mat {
-                            (*obj).material = parent;
+                            obj.connect(Relation::Material, parent);
                         } else if bytype {
-                            (*obj).instance_type = parent;
+                            obj.connect(Relation::InstanceType, parent);
                         } else if props {
-                            let links = &mut (*s).links;
+                            let links = &mut s.links;
                             if links.len() >= MAX_ENTITIES as usize {
                                 return false;
                             }
                             links.push(Association {
                                 set: parent,
-                                next: (*obj).associations,
+                                next: obj.associations(),
                             });
-                            (*obj).associations = links.len() as i32;
+                            obj.set_associations(links.len() as i32);
                         } else {
-                            if (aggregate as i32) != 0 || (*obj).parent.is_null() {
-                                (*obj).parent = parent;
+                            if (aggregate as i32) != 0 || obj.link(Relation::Parent).is_null() {
+                                obj.connect(Relation::Parent, parent);
                             }
-                            if isa(parent, c"IFCBUILDINGSTOREY".as_ptr().cast_mut()) {
-                                (*obj).level = parent;
+                            if isa(parent, c"IFCBUILDINGSTOREY") {
+                                obj.connect(Relation::Level, parent);
                             }
-                            {
-                                let place = &raw mut (*obj).contained;
-                                *place = ((*place as i32) | (contained as i32)) != 0;
-                                *place
-                            };
+                            if contained {
+                                obj.mark_contained()
+                            }
                         }
                     }
                 }
@@ -6032,23 +6165,21 @@ unsafe fn relationships(s: *mut Step, p: *mut Json) -> bool {
         let mut i: i32 = 0;
         while i < item_count(s) {
             {
-                let e: *mut Item = item_at(s, i);
-                if !(*e).parent.is_null() && (*e).level.is_null() {
-                    (*e).level = container_of(e);
+                let e: Entity<'file> = item_at(s, i);
+                if !e.link(Relation::Parent).is_null() && e.link(Relation::Level).is_null() {
+                    e.connect(Relation::Level, container_of(e));
                 }
             }
             i += 1;
         }
     }
-    let units: *mut Token = arg(units0, 0);
+    let units: Value<'file> = arg(units0, 0);
     for t in child_tokens(units) {
-        let entry: *mut Item = lookup(s, t);
-        if u.is_null() && (eq(arg(entry, 1), c".LENGTHUNIT.".as_ptr().cast_mut()) as i32) != 0 {
+        let entry: Entity<'file> = lookup(s, t);
+        if u.is_null() && (eq(arg(entry, 1), c".LENGTHUNIT.") as i32) != 0 {
             u = entry;
         }
-        if angle.is_null()
-            && (eq(arg(entry, 1), c".PLANEANGLEUNIT.".as_ptr().cast_mut()) as i32) != 0
-        {
+        if angle.is_null() && (eq(arg(entry, 1), c".PLANEANGLEUNIT.") as i32) != 0 {
             angle = entry;
         }
     }
@@ -6057,15 +6188,15 @@ unsafe fn relationships(s: *mut Step, p: *mut Json) -> bool {
             let mut i: i32 = 0;
             while i < item_count(s) {
                 {
-                    let entry: *mut Item = item_at(s, i);
-                    if (eq(arg(entry, 1), c".LENGTHUNIT.".as_ptr().cast_mut()) as i32) != 0
-                        && (u.is_null() || !isa(entry, c"IFCSIUNIT".as_ptr().cast_mut()))
+                    let entry: Entity<'file> = item_at(s, i);
+                    if (eq(arg(entry, 1), c".LENGTHUNIT.") as i32) != 0
+                        && (u.is_null() || !isa(entry, c"IFCSIUNIT"))
                     {
                         u = entry;
                     }
                     if units0.is_null()
-                        && (eq(arg(entry, 1), c".PLANEANGLEUNIT.".as_ptr().cast_mut()) as i32) != 0
-                        && (angle.is_null() || !isa(entry, c"IFCSIUNIT".as_ptr().cast_mut()))
+                        && (eq(arg(entry, 1), c".PLANEANGLEUNIT.") as i32) != 0
+                        && (angle.is_null() || !isa(entry, c"IFCSIUNIT"))
                     {
                         angle = entry;
                     }
@@ -6074,23 +6205,23 @@ unsafe fn relationships(s: *mut Step, p: *mut Json) -> bool {
             }
         }
     }
-    (*s).angle_scale = unit_factor(s, angle, true, 0);
-    if ((*s).angle_scale > 1000.0f64
-        || !(fpclassify(2, 1, -1i32, -2i32, 0, (*s).angle_scale as f64) <= 0))
+    s.angle_scale = unit_factor(s, angle, true, 0);
+    if (s.angle_scale > 1000.0f64
+        || !(fpclassify(2, 1, -1i32, -2i32, 0, s.angle_scale as f64) <= 0))
     {
-        (*s).angle_scale = 0.0f64;
+        s.angle_scale = 0.0f64;
     }
-    (*s).assumed = u.is_null();
+    s.assumed = u.is_null();
     let m: f64 = if !u.is_null() {
         unit_factor(s, u, false, 0)
     } else {
         1.0f64
     };
-    (*s).scale = m / 0.0254f64;
-    if (*s).scale <= 0.0f64 || (*s).scale >= 1000000.0f64 {
+    s.scale = m / 0.0254f64;
+    if s.scale <= 0.0f64 || s.scale >= 1000000.0f64 {
         return false;
     }
-    (*s).units = [
+    s.units = [
         (1.0, "metres"),
         (0.001, "millimetres"),
         (0.01, "centimetres"),
@@ -6100,48 +6231,36 @@ unsafe fn relationships(s: *mut Step, p: *mut Json) -> bool {
     .into_iter()
     .find(|(size, _)| (m - size).abs() < 1e-9)
     .map_or("custom length units", |(_, name)| name);
-    let marked: *mut Token = unpack(specification(
-        s,
-        (*s).project,
-        null_mut::<i8>(),
-        c"'PlanUnits'".as_ptr().cast_mut(),
-    ));
+    let marked: Value<'file> = unpack(specification(s, s.project, None, c"'PlanUnits'"));
     setstr(
         p,
         c"units".as_ptr().cast_mut(),
-        if (eq(marked, c"'imperial'".as_ptr().cast_mut()) as i32) != 0
-            || (!eq(marked, c"'metric'".as_ptr().cast_mut())
-                && matches!((*s).units, "feet" | "inches"))
+        if (eq(marked, c"'imperial'") as i32) != 0
+            || (!eq(marked, c"'metric'") && matches!(s.units, "feet" | "inches"))
         {
             c"imperial".as_ptr().cast_mut()
         } else {
             c"metric".as_ptr().cast_mut()
         },
     );
-    let grade: *mut Token = specification(
-        s,
-        (*s).project,
-        c"'O3HD_Plan'".as_ptr().cast_mut(),
-        c"'Grade'".as_ptr().cast_mut(),
-    );
-    if ((eq(grade, c"IFCLENGTHMEASURE".as_ptr().cast_mut()) as i32) != 0
-        && fabs(real(grade) * (*s).scale) < 1000000.0f64)
+    let grade: Value<'file> = specification(s, s.project, Some(c"'O3HD_Plan'"), c"'Grade'");
+    if ((eq(grade, c"IFCLENGTHMEASURE") as i32) != 0 && fabs(real(grade) * s.scale) < 1000000.0f64)
     {
-        setnum(cfg, c"grade".as_ptr().cast_mut(), real(grade) * (*s).scale);
+        setnum(cfg, c"grade".as_ptr().cast_mut(), real(grade) * s.scale);
     }
     read_angle(
         cfg,
         c"latitude".as_ptr().cast_mut(),
-        arg((*s).site, 9),
+        arg(s.site, 9),
         90.0f64,
     );
     read_angle(
         cfg,
         c"longitude".as_ptr().cast_mut(),
-        arg((*s).site, 10),
+        arg(s.site, 10),
         180.0f64,
     );
-    let north: *mut Token = arg(link_to(s, context, 5), 0);
+    let north: Value<'file> = arg(link_to(s, context, 5), 0);
     let x: f64 = real(nth(north, 0));
     let y: f64 = real(nth(north, 1));
     if hypot(x, y) > 0.0001f64 {
@@ -6151,7 +6270,7 @@ unsafe fn relationships(s: *mut Step, p: *mut Json) -> bool {
             (atan2(x, y) * 180.0f64) / 3.141592653589793f64,
         );
     }
-    return (*s).budget > 0;
+    return !s.budget.exhausted();
 }
 
 #[repr(C)]
@@ -6196,7 +6315,7 @@ fn transform(f: Frame, q: V3) -> V3 {
     return plus(f.start, vector_at(f, q));
 }
 
-unsafe fn coords(list: *mut Token, scale: f64) -> V3 {
+unsafe fn coords<'file>(list: Value<'file>, scale: f64) -> V3 {
     return V3 {
         x: real(nth(list, 0)) * scale,
         y: real(nth(list, 1)) * scale,
@@ -6204,24 +6323,24 @@ unsafe fn coords(list: *mut Token, scale: f64) -> V3 {
     };
 }
 
-unsafe fn direction(e: *mut Item, fallback: V3) -> V3 {
-    return if (isa(e, c"IFCDIRECTION".as_ptr().cast_mut()) as i32) != 0 {
+unsafe fn direction<'file>(e: Entity<'file>, fallback: V3) -> V3 {
+    return if (isa(e, c"IFCDIRECTION") as i32) != 0 {
         normalized(coords(arg(e, 0), 1.0f64))
     } else {
         fallback
     };
 }
 
-unsafe fn axes(s: *mut Step, parent: *mut Frame, e: *mut Item) -> bool {
-    let two: bool = isa(e, c"IFCAXIS2PLACEMENT2D".as_ptr().cast_mut());
-    if !two && !isa(e, c"IFCAXIS2PLACEMENT3D".as_ptr().cast_mut()) {
+unsafe fn axes<'file>(s: &Step<'file>, parent: *mut Frame, e: Entity<'file>) -> bool {
+    let two: bool = isa(e, c"IFCAXIS2PLACEMENT2D");
+    if !two && !isa(e, c"IFCAXIS2PLACEMENT3D") {
         return false;
     }
-    let loc: *mut Item = link_to(s, e, 0);
-    if !isa(loc, c"IFCCARTESIANPOINT".as_ptr().cast_mut()) {
+    let loc: Entity<'file> = link_to(s, e, 0);
+    if !isa(loc, c"IFCCARTESIANPOINT") {
         return false;
     }
-    let start: V3 = coords(arg(loc, 0), (*s).scale);
+    let start: V3 = coords(arg(loc, 0), s.scale);
     let z: V3 = if (two as i32) != 0 {
         IDENTITY.z
     } else {
@@ -6245,13 +6364,16 @@ unsafe fn axes(s: *mut Step, parent: *mut Frame, e: *mut Item) -> bool {
     return true;
 }
 
-unsafe fn placement(s: *mut Step, parent: *mut Frame, e: *mut Item, depth: i32) -> bool {
-    if e.is_null() || !isa(e, c"IFCLOCALPLACEMENT".as_ptr().cast_mut()) || depth > 48 {
+unsafe fn placement<'file>(
+    s: &Step<'file>,
+    parent: *mut Frame,
+    e: Entity<'file>,
+    depth: i32,
+) -> bool {
+    if e.is_null() || !isa(e, c"IFCLOCALPLACEMENT") || depth > 48 {
         return false;
     }
-    if !eq(arg(e, 0), c"$".as_ptr().cast_mut())
-        && !placement(s, parent, link_to(s, e, 0), depth + 1)
-    {
+    if !eq(arg(e, 0), c"$") && !placement(s, parent, link_to(s, e, 0), depth + 1) {
         return false;
     }
     return axes(s, parent, link_to(s, e, 1));
@@ -6266,30 +6388,12 @@ fn compose_frame(f: Frame, d: Frame) -> Frame {
     };
 }
 
-unsafe fn mapping(s: *mut Step, f: *mut Frame, op: *mut Item) -> bool {
-    let two: bool = (isa(
-        op,
-        c"IFCCARTESIANTRANSFORMATIONOPERATOR2D".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (isa(
-            op,
-            c"IFCCARTESIANTRANSFORMATIONOPERATOR2DNONUNIFORM"
-                .as_ptr()
-                .cast_mut(),
-        ) as i32)
-            != 0;
+unsafe fn mapping<'file>(s: &Step<'file>, f: *mut Frame, op: Entity<'file>) -> bool {
+    let two: bool = (isa(op, c"IFCCARTESIANTRANSFORMATIONOPERATOR2D") as i32) != 0
+        || (isa(op, c"IFCCARTESIANTRANSFORMATIONOPERATOR2DNONUNIFORM") as i32) != 0;
     if !two
-        && !isa(
-            op,
-            c"IFCCARTESIANTRANSFORMATIONOPERATOR3D".as_ptr().cast_mut(),
-        )
-        && !isa(
-            op,
-            c"IFCCARTESIANTRANSFORMATIONOPERATOR3DNONUNIFORM"
-                .as_ptr()
-                .cast_mut(),
-        )
+        && !isa(op, c"IFCCARTESIANTRANSFORMATIONOPERATOR3D")
+        && !isa(op, c"IFCCARTESIANTRANSFORMATIONOPERATOR3DNONUNIFORM")
     {
         return false;
     }
@@ -6300,7 +6404,7 @@ unsafe fn mapping(s: *mut Step, f: *mut Frame, op: *mut Item) -> bool {
         direction(link_to(s, op, 4), IDENTITY.z)
     };
     let y: V3 = direction(link_to(s, op, 1), normalized(normal3(z, x)));
-    let a: f64 = if (eq(arg(op, 3), c"$".as_ptr().cast_mut()) as i32) != 0 {
+    let a: f64 = if (eq(arg(op, 3), c"$") as i32) != 0 {
         1.0f64
     } else {
         real(arg(op, 3))
@@ -6320,7 +6424,7 @@ unsafe fn mapping(s: *mut Step, f: *mut Frame, op: *mut Item) -> bool {
     if a <= 0.0f64 || b <= 0.0f64 || c <= 0.0f64 || fmax(a, fmax(b, c)) > 1000000.0f64 {
         return false;
     }
-    let origin: V3 = coords(arg(link_to(s, op, 2), 0), (*s).scale);
+    let origin: V3 = coords(arg(link_to(s, op, 2), 0), s.scale);
     (*f) = compose_frame(
         *f,
         Frame {
@@ -6349,15 +6453,15 @@ struct Curve {
 impl Curve {
     /// Add a point unless it repeats the last one. Each call costs one unit of
     /// the budget.
-    fn add(&mut self, budget: &mut i32, q: V3) {
+    fn add(&mut self, budget: &VisitBudget, q: V3) {
         if self.failed {
             return;
         }
-        if *budget == 0 || !valid_coord(q) {
+        if budget.exhausted() || !valid_coord(q) {
             self.failed = true;
             return;
         }
-        *budget -= 1;
+        budget.charge();
         if let Some(&last) = self.points.last() {
             let d: V3 = plus(q, times(last, -1.0));
             if dot3(d, d) < 1e-12f64 {
@@ -6383,8 +6487,8 @@ impl Curve {
         out
     }
 }
-unsafe fn curve_point(s: *mut Step, out: &mut Curve, q: V3) {
-    out.add(&mut (*s).budget, q);
+unsafe fn curve_point<'file>(s: &Step<'file>, out: &mut Curve, q: V3) {
+    out.add(&s.budget, q);
 }
 
 /// A point number that counts from 1.
@@ -6417,17 +6521,17 @@ fn arc_points(a: [V3; 3]) -> Vec<V3> {
         .collect()
 }
 
-unsafe fn index_curve(s: *mut Step, e: *mut Item, f: Frame, out: &mut Curve) {
+unsafe fn index_curve<'file>(s: &Step<'file>, e: Entity<'file>, f: Frame, out: &mut Curve) {
     let mut points: Vec<V3> = Vec::new();
     for t in child_tokens(arg(link_to(s, e, 0), 0)) {
-        if (*s).budget == 0 || points.len() >= MAX_POINTS as usize || nth(t, 1).is_null() {
+        if s.budget.exhausted() || points.len() >= MAX_POINTS as usize || nth(t, 1).is_null() {
             out.failed = true;
             break;
         }
-        (*s).budget -= 1;
-        points.push(coords(t, (*s).scale));
+        s.budget.charge();
+        points.push(coords(t, s.scale));
     }
-    let segments: *mut Token = arg(e, 1);
+    let segments: Value<'file> = arg(e, 1);
     if nth(segments, 0).is_null() {
         for &p in &points {
             curve_point(s, out, transform(f, p));
@@ -6435,11 +6539,11 @@ unsafe fn index_curve(s: *mut Step, e: *mut Item, f: Frame, out: &mut Curve) {
         return;
     }
     for t in child_tokens(segments) {
-        if (*s).budget == 0 || out.failed {
+        if s.budget.exhausted() || out.failed {
             break;
         }
-        (*s).budget -= 1;
-        let arc: bool = eq(t, c"IFCARCINDEX".as_ptr().cast_mut());
+        s.budget.charge();
+        let arc: bool = eq(t, c"IFCARCINDEX");
         let mut a: [V3; 3] = [V3::default(); 3];
         let mut k = 0;
         for j in child_tokens(nth(t, 0)) {
@@ -6467,8 +6571,8 @@ unsafe fn index_curve(s: *mut Step, e: *mut Item, f: Frame, out: &mut Curve) {
     }
 }
 
-unsafe fn ellipse_points(
-    s: *mut Step,
+unsafe fn ellipse_points<'file>(
+    s: &Step<'file>,
     out: &mut Curve,
     f: Frame,
     x: f64,
@@ -6507,46 +6611,48 @@ unsafe fn ellipse_points(
     }
 }
 
-unsafe fn curve_items(s: *mut Step, e: *mut Item, f: Frame, out: &mut Curve, depth: i32) {
+unsafe fn curve_items<'file>(
+    s: &Step<'file>,
+    e: Entity<'file>,
+    f: Frame,
+    out: &mut Curve,
+    depth: i32,
+) {
     if e.is_null() || ((*out).failed as i32) != 0 {
         return;
     }
-    if depth > 10 || (*s).budget == 0 {
+    if depth > 10 || s.budget.exhausted() {
         (*out).failed = true;
         return;
     }
-    (*s).budget -= 1;
-    if (isa(e, c"IFCPOLYLINE".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCPOLYLOOP".as_ptr().cast_mut()) as i32) != 0
-    {
-        let list: *mut Token = arg(e, 0);
+    s.budget.charge();
+    if (isa(e, c"IFCPOLYLINE") as i32) != 0 || (isa(e, c"IFCPOLYLOOP") as i32) != 0 {
+        let list: Value<'file> = arg(e, 0);
         'cycle1: for t in child_tokens(list) {
-            if (*s).budget == 0 || ((*out).failed as i32) != 0 {
+            if s.budget.exhausted() || ((*out).failed as i32) != 0 {
                 break 'cycle1;
             }
-            let point0: *mut Item = lookup(s, t);
-            if !isa(point0, c"IFCCARTESIANPOINT".as_ptr().cast_mut())
-                || nth(arg(point0, 0), 1).is_null()
-            {
+            let point0: Entity<'file> = lookup(s, t);
+            if !isa(point0, c"IFCCARTESIANPOINT") || nth(arg(point0, 0), 1).is_null() {
                 (*out).failed = true;
                 break 'cycle1;
             }
-            curve_point(s, out, transform(f, coords(arg(point0, 0), (*s).scale)));
+            curve_point(s, out, transform(f, coords(arg(point0, 0), s.scale)));
         }
-    } else if isa(e, c"IFCINDEXEDPOLYCURVE".as_ptr().cast_mut()) {
+    } else if isa(e, c"IFCINDEXEDPOLYCURVE") {
         index_curve(s, e, f, out);
-    } else if (isa(e, c"IFCCOMPOSITECURVE".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCCOMPOSITECURVEONSURFACE".as_ptr().cast_mut()) as i32) != 0
+    } else if (isa(e, c"IFCCOMPOSITECURVE") as i32) != 0
+        || (isa(e, c"IFCCOMPOSITECURVEONSURFACE") as i32) != 0
     {
-        let list: *mut Token = arg(e, 0);
+        let list: Value<'file> = arg(e, 0);
         'cycle2: for t in child_tokens(list) {
-            if (*s).budget == 0 || ((*out).failed as i32) != 0 {
+            if s.budget.exhausted() || ((*out).failed as i32) != 0 {
                 break 'cycle2;
             }
-            let part: *mut Item = lookup(s, t);
+            let part: Entity<'file> = lookup(s, t);
             let mut segment: Curve = Curve::default();
             curve_items(s, link_to(s, part, 2), f, &mut segment, depth + 1);
-            if eq(arg(part, 1), c".F.".as_ptr().cast_mut()) {
+            if eq(arg(part, 1), c".F.") {
                 segment.points.reverse();
             }
             if segment.failed || segment.points.len() < 2 {
@@ -6557,8 +6663,8 @@ unsafe fn curve_items(s: *mut Step, e: *mut Item, f: Frame, out: &mut Curve, dep
             }
         }
     } else {
-        let trimmed: bool = isa(e, c"IFCTRIMMEDCURVE".as_ptr().cast_mut());
-        let basis: *mut Item = if (trimmed as i32) != 0 {
+        let trimmed: bool = isa(e, c"IFCTRIMMEDCURVE");
+        let basis: Entity<'file> = if (trimmed as i32) != 0 {
             link_to(s, e, 0)
         } else {
             e
@@ -6572,17 +6678,18 @@ unsafe fn curve_items(s: *mut Step, e: *mut Item, f: Frame, out: &mut Curve, dep
                 let mut i: i32 = 0;
                 while i < 2 {
                     {
-                        let trim: *mut Token = arg(e, 1 + i);
+                        let trim: Value<'file> = arg(e, 1 + i);
                         for t in child_tokens(trim) {
-                            if (*s).budget == 0 {
+                            if s.budget.exhausted() {
                                 return;
                             }
-                            (*s).budget -= 1;
-                            let pt0: *mut Item = lookup(s, t);
-                            if isa(pt0, c"IFCCARTESIANPOINT".as_ptr().cast_mut()) {
-                                p[i as usize] = coords(arg(pt0, 0), (*s).scale);
+                            s.budget.charge();
+                            let pt0: Entity<'file> = lookup(s, t);
+                            if isa(pt0, c"IFCCARTESIANPOINT") {
+                                p[i as usize] = coords(arg(pt0, 0), s.scale);
                                 has[i as usize] = true;
-                            } else if token_text(unpack(t))
+                            } else if unpack(t)
+                                .text()
                                 .first()
                                 .is_some_and(|b| b"+-0123456789.".contains(b))
                             {
@@ -6595,23 +6702,21 @@ unsafe fn curve_items(s: *mut Step, e: *mut Item, f: Frame, out: &mut Curve, dep
                 }
             }
         }
-        if (isa(basis, c"IFCCIRCLE".as_ptr().cast_mut()) as i32) != 0
-            || (isa(basis, c"IFCELLIPSE".as_ptr().cast_mut()) as i32) != 0
-        {
+        if (isa(basis, c"IFCCIRCLE") as i32) != 0 || (isa(basis, c"IFCELLIPSE") as i32) != 0 {
             let mut pos: Frame = IDENTITY;
             if !axes(s, &raw mut pos, link_to(s, basis, 0)) {
                 return;
             }
-            let rx: f64 = real(arg(basis, 1)) * (*s).scale;
-            let ry: f64 = if (isa(basis, c"IFCELLIPSE".as_ptr().cast_mut()) as i32) != 0 {
-                (real(arg(basis, 2)) * (*s).scale)
+            let rx: f64 = real(arg(basis, 1)) * s.scale;
+            let ry: f64 = if (isa(basis, c"IFCELLIPSE") as i32) != 0 {
+                (real(arg(basis, 2)) * s.scale)
             } else {
                 rx
             };
             if rx <= 0.0f64 || ry <= 0.0f64 {
                 return;
             }
-            let mut factor: f64 = (*s).angle_scale;
+            let mut factor: f64 = s.angle_scale;
             if factor == 0.0 {
                 factor = if fabs(param[1] - param[0]) > 2.0f64 * 3.141592653589793f64 + 1e-06f64 {
                     (3.141592653589793f64 / 180.0f64)
@@ -6625,7 +6730,7 @@ unsafe fn curve_items(s: *mut Step, e: *mut Item, f: Frame, out: &mut Curve, dep
                     {
                         if (has[i as usize] as i32) != 0
                             && (!numbered[i as usize]
-                                || (eq(arg(e, 4), c".CARTESIAN.".as_ptr().cast_mut()) as i32) != 0)
+                                || (eq(arg(e, 4), c".CARTESIAN.") as i32) != 0)
                         {
                             let d: V3 = plus(p[i as usize], times(pos.start, -1i32 as f64));
                             param[i as usize] = atan2(dot3(d, pos.y) / ry, dot3(d, pos.x) / rx);
@@ -6639,9 +6744,7 @@ unsafe fn curve_items(s: *mut Step, e: *mut Item, f: Frame, out: &mut Curve, dep
                     i += 1;
                 }
             }
-            let sign: f64 = (if (trimmed as i32) != 0
-                && (eq(arg(e, 3), c".F.".as_ptr().cast_mut()) as i32) != 0
-            {
+            let sign: f64 = (if (trimmed as i32) != 0 && (eq(arg(e, 3), c".F.") as i32) != 0 {
                 (-1i32)
             } else {
                 1
@@ -6660,12 +6763,12 @@ unsafe fn curve_items(s: *mut Step, e: *mut Item, f: Frame, out: &mut Curve, dep
                 sweep * sign,
             );
         } else if trimmed {
-            if isa(basis, c"IFCLINE".as_ptr().cast_mut()) {
-                let origin: V3 = coords(arg(link_to(s, basis, 0), 0), (*s).scale);
-                let b: *mut Item = link_to(s, basis, 1);
+            if isa(basis, c"IFCLINE") {
+                let origin: V3 = coords(arg(link_to(s, basis, 0), 0), s.scale);
+                let b: Entity<'file> = link_to(s, basis, 1);
                 let vector: V3 = times(
                     direction(link_to(s, b, 0), IDENTITY.x),
-                    real(arg(b, 1)) * (*s).scale,
+                    real(arg(b, 1)) * s.scale,
                 );
                 {
                     let mut i: i32 = 0;
@@ -6690,7 +6793,7 @@ unsafe fn curve_items(s: *mut Step, e: *mut Item, f: Frame, out: &mut Curve, dep
     }
 }
 
-unsafe fn curve(s: *mut Step, e: *mut Item, f: Frame) -> Vec<V> {
+unsafe fn curve<'file>(s: &Step<'file>, e: Entity<'file>, f: Frame) -> Vec<V> {
     let mut out: Curve = Curve::default();
     curve_items(s, e, f, &mut out, 0);
     if out.failed {
@@ -6703,57 +6806,51 @@ unsafe fn curve(s: *mut Step, e: *mut Item, f: Frame) -> Vec<V> {
     return points;
 }
 
-unsafe fn profile_points(
-    s: *mut Step,
-    profile: *mut Item,
+unsafe fn profile_points<'file>(
+    s: &Step<'file>,
+    profile: Entity<'file>,
     mut f: Frame,
     out: &mut Curve,
     depth: i32,
 ) {
-    if profile.is_null() || depth > 8 || ((*out).failed as i32) != 0 || (*s).budget == 0 {
+    if profile.is_null() || depth > 8 || ((*out).failed as i32) != 0 || s.budget.exhausted() {
         return;
     }
-    (*s).budget -= 1;
-    if (isa(profile, c"IFCDERIVEDPROFILEDEF".as_ptr().cast_mut()) as i32) != 0
-        || (isa(profile, c"IFCMIRROREDPROFILEDEF".as_ptr().cast_mut()) as i32) != 0
+    s.budget.charge();
+    if (isa(profile, c"IFCDERIVEDPROFILEDEF") as i32) != 0
+        || (isa(profile, c"IFCMIRROREDPROFILEDEF") as i32) != 0
     {
         if mapping(s, &raw mut f, link_to(s, profile, 3)) {
             profile_points(s, link_to(s, profile, 2), f, out, depth + 1);
         }
-    } else if isa(profile, c"IFCCOMPOSITEPROFILEDEF".as_ptr().cast_mut()) {
-        let list: *mut Token = arg(profile, 2);
+    } else if isa(profile, c"IFCCOMPOSITEPROFILEDEF") {
+        let list: Value<'file> = arg(profile, 2);
         'cycle1: for t in child_tokens(list) {
-            if (*s).budget == 0 || ((*out).failed as i32) != 0 {
+            if s.budget.exhausted() || ((*out).failed as i32) != 0 {
                 break 'cycle1;
             }
             profile_points(s, lookup(s, t), f, out, depth + 1);
         }
-    } else if (isa(profile, c"IFCARBITRARYCLOSEDPROFILEDEF".as_ptr().cast_mut()) as i32) != 0
-        || (isa(
-            profile,
-            c"IFCARBITRARYPROFILEDEFWITHVOIDS".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
+    } else if (isa(profile, c"IFCARBITRARYCLOSEDPROFILEDEF") as i32) != 0
+        || (isa(profile, c"IFCARBITRARYPROFILEDEFWITHVOIDS") as i32) != 0
     {
         curve_items(s, link_to(s, profile, 2), f, out, 0);
     } else {
-        if !eq(arg(profile, 2), c"$".as_ptr().cast_mut())
-            && !axes(s, &raw mut f, link_to(s, profile, 2))
-        {
+        if !eq(arg(profile, 2), c"$") && !axes(s, &raw mut f, link_to(s, profile, 2)) {
             return;
         }
-        let mut x: f64 = real(arg(profile, 3)) * (*s).scale;
-        let mut y: f64 = real(arg(profile, 4)) * (*s).scale;
-        if (isa(profile, c"IFCCIRCLEPROFILEDEF".as_ptr().cast_mut()) as i32) != 0
-            || (isa(profile, c"IFCCIRCLEHOLLOWPROFILEDEF".as_ptr().cast_mut()) as i32) != 0
-            || (isa(profile, c"IFCELLIPSEPROFILEDEF".as_ptr().cast_mut()) as i32) != 0
+        let mut x: f64 = real(arg(profile, 3)) * s.scale;
+        let mut y: f64 = real(arg(profile, 4)) * s.scale;
+        if (isa(profile, c"IFCCIRCLEPROFILEDEF") as i32) != 0
+            || (isa(profile, c"IFCCIRCLEHOLLOWPROFILEDEF") as i32) != 0
+            || (isa(profile, c"IFCELLIPSEPROFILEDEF") as i32) != 0
         {
             ellipse_points(
                 s,
                 out,
                 f,
                 x,
-                if (isa(profile, c"IFCELLIPSEPROFILEDEF".as_ptr().cast_mut()) as i32) != 0 {
+                if (isa(profile, c"IFCELLIPSEPROFILEDEF") as i32) != 0 {
                     y
                 } else {
                     x
@@ -6763,28 +6860,22 @@ unsafe fn profile_points(
             );
             return;
         }
-        if (isa(profile, c"IFCLSHAPEPROFILEDEF".as_ptr().cast_mut()) as i32) != 0
-            || (isa(profile, c"IFCUSHAPEPROFILEDEF".as_ptr().cast_mut()) as i32) != 0
-            || (isa(profile, c"IFCCSHAPEPROFILEDEF".as_ptr().cast_mut()) as i32) != 0
-            || (isa(profile, c"IFCZSHAPEPROFILEDEF".as_ptr().cast_mut()) as i32) != 0
-            || (isa(profile, c"IFCTSHAPEPROFILEDEF".as_ptr().cast_mut()) as i32) != 0
+        if (isa(profile, c"IFCLSHAPEPROFILEDEF") as i32) != 0
+            || (isa(profile, c"IFCUSHAPEPROFILEDEF") as i32) != 0
+            || (isa(profile, c"IFCCSHAPEPROFILEDEF") as i32) != 0
+            || (isa(profile, c"IFCZSHAPEPROFILEDEF") as i32) != 0
+            || (isa(profile, c"IFCTSHAPEPROFILEDEF") as i32) != 0
         {
             let w: f64 = y;
             y = x;
             if w > 0.0f64 {
                 x = w;
             }
-        } else if !isa(profile, c"IFCRECTANGLEPROFILEDEF".as_ptr().cast_mut())
-            && !isa(
-                profile,
-                c"IFCROUNDEDRECTANGLEPROFILEDEF".as_ptr().cast_mut(),
-            )
-            && !isa(profile, c"IFCRECTANGLEHOLLOWPROFILEDEF".as_ptr().cast_mut())
-            && !isa(profile, c"IFCISHAPEPROFILEDEF".as_ptr().cast_mut())
-            && !isa(
-                profile,
-                c"IFCASYMMETRICISHAPEPROFILEDEF".as_ptr().cast_mut(),
-            )
+        } else if !isa(profile, c"IFCRECTANGLEPROFILEDEF")
+            && !isa(profile, c"IFCROUNDEDRECTANGLEPROFILEDEF")
+            && !isa(profile, c"IFCRECTANGLEHOLLOWPROFILEDEF")
+            && !isa(profile, c"IFCISHAPEPROFILEDEF")
+            && !isa(profile, c"IFCASYMMETRICISHAPEPROFILEDEF")
         {
             return;
         }
@@ -6852,36 +6943,36 @@ fn convex_outline(points: &mut Vec<V>) {
     *points = h;
 }
 
-unsafe fn shape_reps(s: *mut Step, e: *mut Item) -> *mut Token {
-    let q: *mut Item = link_to(s, e, 6);
+unsafe fn shape_reps<'file>(s: &Step<'file>, e: Entity<'file>) -> Value<'file> {
+    let q: Entity<'file> = link_to(s, e, 6);
     return arg(q, 2);
 }
 
-unsafe fn geometry(s: *mut Step, e: *mut Item, name: *mut i8) -> *mut Item {
-    let list: *mut Token = shape_reps(s, e);
+unsafe fn geometry<'file>(s: &Step<'file>, e: Entity<'file>, name: &CStr) -> Entity<'file> {
+    let list: Value<'file> = shape_reps(s, e);
     'cycle1: for t in child_tokens(list) {
-        if (*s).budget == 0 {
+        if s.budget.exhausted() {
             break 'cycle1;
         }
-        let rep: *mut Item = lookup(s, t);
+        let rep: Entity<'file> = lookup(s, t);
         if eq(arg(rep, 1), name) {
             return lookup(s, nth(arg(rep, 3), 0));
         }
     }
-    return null_mut::<Item>();
+    return Entity::default();
 }
 
 #[derive(Clone, Default)]
-struct Geometry {
+struct Geometry<'file> {
     pub f: Frame,
     pub body: Frame,
     pub points: Vec<V>,
     pub height: f64,
-    pub holes: *mut Token,
+    pub holes: Value<'file>,
     pub profile: bool,
     pub curved: bool,
 }
-impl Geometry {
+impl Geometry<'_> {
     fn n(&self) -> i32 {
         self.points.len() as i32
     }
@@ -6920,14 +7011,14 @@ fn ring_normal(ring: &[V3]) -> V3 {
 }
 
 /// The outer boundary of a face, or its first one.
-unsafe fn face_border(s: *mut Step, bounds: *mut Token) -> Option<*mut Item> {
-    let mut border: *mut Item = null_mut::<Item>();
+unsafe fn face_border<'file>(s: &Step<'file>, bounds: Value<'file>) -> Option<Entity<'file>> {
+    let mut border: Entity<'file> = Entity::default();
     for bound in child_tokens(bounds) {
-        let item: *mut Item = lookup(s, bound);
-        if (*s).budget == 0 {
+        let item: Entity<'file> = lookup(s, bound);
+        if s.budget.exhausted() {
             return None;
         }
-        if isa(item, c"IFCFACEOUTERBOUND".as_ptr().cast_mut()) {
+        if isa(item, c"IFCFACEOUTERBOUND") {
             return Some(item);
         }
         if border.is_null() {
@@ -6937,19 +7028,18 @@ unsafe fn face_border(s: *mut Step, bounds: *mut Token) -> Option<*mut Item> {
     Some(border)
 }
 
-unsafe fn loop_points(s: *mut Step, border: *mut Item, f: Frame) -> Option<Vec<V3>> {
-    let loop_: *mut Item = link_to(s, border, 0);
-    if !isa(loop_, c"IFCPOLYLOOP".as_ptr().cast_mut()) {
+unsafe fn loop_points<'file>(s: &Step<'file>, border: Entity<'file>, f: Frame) -> Option<Vec<V3>> {
+    let loop_: Entity<'file> = link_to(s, border, 0);
+    if !isa(loop_, c"IFCPOLYLOOP") {
         return None;
     }
     let mut ring: Vec<V3> = Vec::new();
     for p in child_tokens(arg(loop_, 0)) {
-        let spot: *mut Item = lookup(s, p);
-        if ring.len() >= MAX_POINTS as usize || !isa(spot, c"IFCCARTESIANPOINT".as_ptr().cast_mut())
-        {
+        let spot: Entity<'file> = lookup(s, p);
+        if ring.len() >= MAX_POINTS as usize || !isa(spot, c"IFCCARTESIANPOINT") {
             return None;
         }
-        let a: V3 = transform(f, coords(arg(spot, 0), (*s).scale));
+        let a: V3 = transform(f, coords(arg(spot, 0), s.scale));
         if [a.x, a.y, a.z].iter().any(|&x| fabs(x) > 10000000.0f64) {
             return None;
         }
@@ -6959,22 +7049,26 @@ unsafe fn loop_points(s: *mut Step, border: *mut Item, f: Frame) -> Option<Vec<V
 }
 
 /// One of the two flat faces of a slab.
-struct SlabFace {
+struct SlabFace<'file> {
     ring: Vec<V3>,
     normal: V3,
-    bounds: *mut Token,
+    bounds: Value<'file>,
 }
 
 /// The original exporter also writes sloped slabs as a faceted solid with
 /// vertical edges. Only accept a pair of parallel, matching plan outlines.
-unsafe fn faceted_slab(s: *mut Step, solid0: *mut Item, g: &mut Geometry) -> Option<()> {
-    let mut found: Vec<SlabFace> = Vec::with_capacity(2);
+unsafe fn faceted_slab<'file>(
+    s: &Step<'file>,
+    solid0: Entity<'file>,
+    g: &mut Geometry<'file>,
+) -> Option<()> {
+    let mut found: Vec<SlabFace<'file>> = Vec::with_capacity(2);
     for t in child_tokens(arg(link_to(s, solid0, 0), 0)) {
-        if (*s).budget == 0 {
+        if s.budget.exhausted() {
             return None;
         }
-        let bounds: *mut Token = arg(lookup(s, t), 0);
-        let border: *mut Item = face_border(s, bounds)?;
+        let bounds: Value<'file> = arg(lookup(s, t), 0);
+        let border: Entity<'file> = face_border(s, bounds)?;
         let ring = loop_points(s, border, g.f)?;
         let normal: V3 = ring_normal(&ring);
         if fabs(normal.z) < 1e-06f64 {
@@ -7017,8 +7111,8 @@ unsafe fn faceted_slab(s: *mut Step, solid0: *mut Item, g: &mut Geometry) -> Opt
 
 /// What a solid covers while it is read. Points beyond the limit only count
 /// towards `total` and the box.
-struct Body<'a> {
-    pub g: &'a mut Geometry,
+struct Body<'a, 'file> {
+    pub g: &'a mut Geometry<'file>,
     /// The size of a plain extruded profile, which may describe the solid.
     pub flat: usize,
     pub u: V,
@@ -7028,20 +7122,20 @@ struct Body<'a> {
     pub total: i32,
     pub failed: bool,
 }
-unsafe fn body_point(s: *mut Step, b: &mut Body, a: V3) {
-    b.add(&mut (*s).budget, a);
+unsafe fn body_point<'file>(s: &Step<'file>, b: &mut Body<'_, 'file>, a: V3) {
+    b.add(&s.budget, a);
 }
 
-impl Body<'_> {
-    fn add(&mut self, budget: &mut i32, a: V3) {
+impl Body<'_, '_> {
+    fn add(&mut self, budget: &VisitBudget, a: V3) {
         if self.failed {
             return;
         }
-        if *budget == 0 || !valid_coord(a) {
+        if budget.exhausted() || !valid_coord(a) {
             self.failed = true;
             return;
         }
-        *budget -= 1;
+        budget.charge();
         if self.total == 0 {
             self.bottom = a.z;
             self.top = a.z;
@@ -7058,11 +7152,16 @@ impl Body<'_> {
     }
 }
 
-unsafe fn sweep_shape(s: *mut Step, e: *mut Item, mut f: Frame, b: &mut Body) {
-    if !eq(arg(e, 1), c"$".as_ptr().cast_mut()) && !axes(s, &raw mut f, link_to(s, e, 1)) {
+unsafe fn sweep_shape<'file>(
+    s: &Step<'file>,
+    e: Entity<'file>,
+    mut f: Frame,
+    b: &mut Body<'_, 'file>,
+) {
+    if !eq(arg(e, 1), c"$") && !axes(s, &raw mut f, link_to(s, e, 1)) {
         return;
     }
-    let profile: *mut Item = link_to(s, e, 0);
+    let profile: Entity<'file> = link_to(s, e, 0);
     let mut outline: Curve = Curve::default();
     profile_points(s, profile, IDENTITY, &mut outline, 0);
     let mut ring: Vec<V3> = outline.points;
@@ -7072,13 +7171,13 @@ unsafe fn sweep_shape(s: *mut Step, e: *mut Item, mut f: Frame, b: &mut Body) {
     if ring.len() > 3 && dist(flat(ring[0]), flat(ring[ring.len() - 1])) < 1e-06f64 {
         ring.pop();
     }
-    if isa(e, c"IFCREVOLVEDAREASOLID".as_ptr().cast_mut()) {
-        let op: *mut Item = link_to(s, e, 2);
-        let pivot: V3 = coords(arg(link_to(s, op, 0), 0), (*s).scale);
+    if isa(e, c"IFCREVOLVEDAREASOLID") {
+        let op: Entity<'file> = link_to(s, e, 2);
+        let pivot: V3 = coords(arg(link_to(s, op, 0), 0), s.scale);
         let axis: V3 = direction(link_to(s, op, 1), IDENTITY.z);
         let mut angle: f64 = real(arg(e, 3));
-        if (*s).angle_scale != 0.0 {
-            angle *= (*s).angle_scale;
+        if s.angle_scale != 0.0 {
+            angle *= s.angle_scale;
         } else if fabs(angle) > 2.0f64 * 3.141592653589793f64 + 1e-06f64 {
             angle *= 3.141592653589793f64 / 180.0f64;
         }
@@ -7089,29 +7188,26 @@ unsafe fn sweep_shape(s: *mut Step, e: *mut Item, mut f: Frame, b: &mut Body) {
         }
         return;
     }
-    let len: f64 = real(arg(e, 3)) * (*s).scale;
+    let len: f64 = real(arg(e, 3)) * s.scale;
     if len <= 0.0f64 || len > 10000000.0f64 {
         return;
     }
     let dir: V3 = times(vector_at(f, direction(link_to(s, e, 2), IDENTITY.z)), len);
-    let tapered: bool = isa(e, c"IFCEXTRUDEDAREASOLIDTAPERED".as_ptr().cast_mut());
+    let tapered: bool = isa(e, c"IFCEXTRUDEDAREASOLIDTAPERED");
     let flatbase: bool = b.total == 0
         && !tapered
         && fabs(f.x.z) < 1e-07f64
         && fabs(f.y.z) < 1e-07f64
         && hypot(dir.x, dir.y) < 1e-06f64
         && fabs(dir.z) > 0.001f64
-        && !isa(profile, c"IFCCOMPOSITEPROFILEDEF".as_ptr().cast_mut());
+        && !isa(profile, c"IFCCOMPOSITEPROFILEDEF");
     for &p in &ring {
         body_point(s, b, transform(f, p));
     }
     if flatbase {
         b.g.profile = true;
         b.g.body = f;
-        if isa(
-            profile,
-            c"IFCARBITRARYPROFILEDEFWITHVOIDS".as_ptr().cast_mut(),
-        ) {
+        if isa(profile, c"IFCARBITRARYPROFILEDEFWITHVOIDS") {
             b.g.holes = arg(profile, 3);
         }
         b.flat = ring.len();
@@ -7141,92 +7237,92 @@ fn revolve(corner: V3, pivot: V3, axis: V3, angle: f64) -> [V3; 25] {
     })
 }
 
-unsafe fn body_item(s: *mut Step, e: *mut Item, mut f: Frame, b: &mut Body, depth: i32) {
-    if e.is_null() || ((*b).failed as i32) != 0 || (*s).budget == 0 || depth > 14 {
+unsafe fn body_item<'file>(
+    s: &Step<'file>,
+    e: Entity<'file>,
+    mut f: Frame,
+    b: &mut Body<'_, 'file>,
+    depth: i32,
+) {
+    if e.is_null() || ((*b).failed as i32) != 0 || s.budget.exhausted() || depth > 14 {
         return;
     }
-    (*s).budget -= 1;
-    let mut parts: *mut Token = null_mut::<Token>();
-    if (isa(e, c"IFCEXTRUDEDAREASOLID".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCEXTRUDEDAREASOLIDTAPERED".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCREVOLVEDAREASOLID".as_ptr().cast_mut()) as i32) != 0
+    s.budget.charge();
+    let mut parts: Value<'file> = Value::default();
+    if (isa(e, c"IFCEXTRUDEDAREASOLID") as i32) != 0
+        || (isa(e, c"IFCEXTRUDEDAREASOLIDTAPERED") as i32) != 0
+        || (isa(e, c"IFCREVOLVEDAREASOLID") as i32) != 0
     {
         sweep_shape(s, e, f, b);
-    } else if (isa(e, c"IFCBOOLEANCLIPPINGRESULT".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCBOOLEANRESULT".as_ptr().cast_mut()) as i32) != 0
+    } else if (isa(e, c"IFCBOOLEANCLIPPINGRESULT") as i32) != 0
+        || (isa(e, c"IFCBOOLEANRESULT") as i32) != 0
     {
         body_item(s, link_to(s, e, 1), f, b, depth + 1);
-        if eq(arg(e, 0), c".UNION.".as_ptr().cast_mut()) {
+        if eq(arg(e, 0), c".UNION.") {
             body_item(s, link_to(s, e, 2), f, b, depth + 1);
         }
-    } else if isa(e, c"IFCMAPPEDITEM".as_ptr().cast_mut()) {
-        let src: *mut Item = link_to(s, e, 0);
-        if !isa(src, c"IFCREPRESENTATIONMAP".as_ptr().cast_mut())
-            || !mapping(s, &raw mut f, link_to(s, e, 1))
-        {
+    } else if isa(e, c"IFCMAPPEDITEM") {
+        let src: Entity<'file> = link_to(s, e, 0);
+        if !isa(src, c"IFCREPRESENTATIONMAP") || !mapping(s, &raw mut f, link_to(s, e, 1)) {
             return;
         }
-        if !eq(arg(src, 0), c"$".as_ptr().cast_mut()) && !axes(s, &raw mut f, link_to(s, src, 0)) {
+        if !eq(arg(src, 0), c"$") && !axes(s, &raw mut f, link_to(s, src, 0)) {
             return;
         }
         parts = arg(link_to(s, src, 1), 3);
-    } else if (isa(e, c"IFCFACETEDBREP".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCFACETEDBREPWITHVOIDS".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCADVANCEDBREP".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCADVANCEDBREPWITHVOIDS".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCCSGSOLID".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCFACEOUTERBOUND".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCFACEBOUND".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCVERTEXPOINT".as_ptr().cast_mut()) as i32) != 0
+    } else if (isa(e, c"IFCFACETEDBREP") as i32) != 0
+        || (isa(e, c"IFCFACETEDBREPWITHVOIDS") as i32) != 0
+        || (isa(e, c"IFCADVANCEDBREP") as i32) != 0
+        || (isa(e, c"IFCADVANCEDBREPWITHVOIDS") as i32) != 0
+        || (isa(e, c"IFCCSGSOLID") as i32) != 0
+        || (isa(e, c"IFCFACEOUTERBOUND") as i32) != 0
+        || (isa(e, c"IFCFACEBOUND") as i32) != 0
+        || (isa(e, c"IFCVERTEXPOINT") as i32) != 0
     {
         body_item(s, link_to(s, e, 0), f, b, depth + 1);
-    } else if (isa(e, c"IFCCLOSEDSHELL".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCOPENSHELL".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCCONNECTEDFACESET".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCFACE".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCFACESURFACE".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCADVANCEDFACE".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCEDGELOOP".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCPOLYLOOP".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCSHELLBASEDSURFACEMODEL".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCFACEBASEDSURFACEMODEL".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCGEOMETRICSET".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCGEOMETRICCURVESET".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCPOLYLINE".as_ptr().cast_mut()) as i32) != 0
+    } else if (isa(e, c"IFCCLOSEDSHELL") as i32) != 0
+        || (isa(e, c"IFCOPENSHELL") as i32) != 0
+        || (isa(e, c"IFCCONNECTEDFACESET") as i32) != 0
+        || (isa(e, c"IFCFACE") as i32) != 0
+        || (isa(e, c"IFCFACESURFACE") as i32) != 0
+        || (isa(e, c"IFCADVANCEDFACE") as i32) != 0
+        || (isa(e, c"IFCEDGELOOP") as i32) != 0
+        || (isa(e, c"IFCPOLYLOOP") as i32) != 0
+        || (isa(e, c"IFCSHELLBASEDSURFACEMODEL") as i32) != 0
+        || (isa(e, c"IFCFACEBASEDSURFACEMODEL") as i32) != 0
+        || (isa(e, c"IFCGEOMETRICSET") as i32) != 0
+        || (isa(e, c"IFCGEOMETRICCURVESET") as i32) != 0
+        || (isa(e, c"IFCPOLYLINE") as i32) != 0
     {
         parts = arg(e, 0);
-    } else if isa(e, c"IFCORIENTEDEDGE".as_ptr().cast_mut()) {
+    } else if isa(e, c"IFCORIENTEDEDGE") {
         body_item(s, link_to(s, e, 2), f, b, depth + 1);
-    } else if (isa(e, c"IFCEDGE".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCEDGECURVE".as_ptr().cast_mut()) as i32) != 0
-    {
+    } else if (isa(e, c"IFCEDGE") as i32) != 0 || (isa(e, c"IFCEDGECURVE") as i32) != 0 {
         body_item(s, link_to(s, e, 0), f, b, depth + 1);
         body_item(s, link_to(s, e, 1), f, b, depth + 1);
-    } else if isa(e, c"IFCCARTESIANPOINT".as_ptr().cast_mut()) {
-        body_point(s, b, transform(f, coords(arg(e, 0), (*s).scale)));
-    } else if (isa(e, c"IFCTRIANGULATEDFACESET".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCPOLYGONALFACESET".as_ptr().cast_mut()) as i32) != 0
+    } else if isa(e, c"IFCCARTESIANPOINT") {
+        body_point(s, b, transform(f, coords(arg(e, 0), s.scale)));
+    } else if (isa(e, c"IFCTRIANGULATEDFACESET") as i32) != 0
+        || (isa(e, c"IFCPOLYGONALFACESET") as i32) != 0
     {
-        let list: *mut Token = arg(link_to(s, e, 0), 0);
+        let list: Value<'file> = arg(link_to(s, e, 0), 0);
         'cycle1: for t in child_tokens(list) {
-            if ((*b).failed as i32) != 0 || (*s).budget == 0 {
+            if ((*b).failed as i32) != 0 || s.budget.exhausted() {
                 break 'cycle1;
             }
-            body_point(s, b, transform(f, coords(t, (*s).scale)));
+            body_point(s, b, transform(f, coords(t, s.scale)));
         }
-    } else if (isa(e, c"IFCBOUNDINGBOX".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCBLOCK".as_ptr().cast_mut()) as i32) != 0
-    {
-        if isa(e, c"IFCBLOCK".as_ptr().cast_mut()) {
+    } else if (isa(e, c"IFCBOUNDINGBOX") as i32) != 0 || (isa(e, c"IFCBLOCK") as i32) != 0 {
+        if isa(e, c"IFCBLOCK") {
             if !axes(s, &raw mut f, link_to(s, e, 0)) {
                 return;
             }
         } else {
-            f.start = transform(f, coords(arg(link_to(s, e, 0), 0), (*s).scale));
+            f.start = transform(f, coords(arg(link_to(s, e, 0), 0), s.scale));
         }
-        let x: f64 = real(arg(e, 1)) * (*s).scale;
-        let y: f64 = real(arg(e, 2)) * (*s).scale;
-        let z: f64 = real(arg(e, 3)) * (*s).scale;
+        let x: f64 = real(arg(e, 1)) * s.scale;
+        let y: f64 = real(arg(e, 2)) * s.scale;
+        let z: f64 = real(arg(e, 3)) * s.scale;
         {
             let mut i: i32 = 0;
             while i < 8 {
@@ -7247,69 +7343,65 @@ unsafe fn body_item(s: *mut Step, e: *mut Item, mut f: Frame, b: &mut Body, dept
         }
     }
     'cycle3: for t in child_tokens(parts) {
-        if (*s).budget == 0 || ((*b).failed as i32) != 0 {
+        if s.budget.exhausted() || ((*b).failed as i32) != 0 {
             break 'cycle3;
         }
         body_item(s, lookup(s, t), f, b, depth + 1);
     }
 }
 
-unsafe fn rep_priority(rep: *mut Item) -> i32 {
-    let name: *mut Token = arg(rep, 1);
-    if (eq(name, c"'Body'".as_ptr().cast_mut()) as i32) != 0
-        || (eq(name, c"'Facetation'".as_ptr().cast_mut()) as i32) != 0
-        || (eq(name, c"'Brep'".as_ptr().cast_mut()) as i32) != 0
-        || (eq(name, c"'Mesh'".as_ptr().cast_mut()) as i32) != 0
-        || (eq(name, c"'Surface'".as_ptr().cast_mut()) as i32) != 0
+unsafe fn rep_priority<'file>(rep: Entity<'file>) -> i32 {
+    let name: Value<'file> = arg(rep, 1);
+    if (eq(name, c"'Body'") as i32) != 0
+        || (eq(name, c"'Facetation'") as i32) != 0
+        || (eq(name, c"'Brep'") as i32) != 0
+        || (eq(name, c"'Mesh'") as i32) != 0
+        || (eq(name, c"'Surface'") as i32) != 0
     {
         return 0;
     }
-    if eq(name, c"'Box'".as_ptr().cast_mut()) {
+    if eq(name, c"'Box'") {
         return 1;
     }
-    if (eq(name, c"'Axis'".as_ptr().cast_mut()) as i32) != 0
-        || (eq(name, c"'FootPrint'".as_ptr().cast_mut()) as i32) != 0
-        || (eq(name, c"'Plan'".as_ptr().cast_mut()) as i32) != 0
-        || (eq(name, c"'Annotation'".as_ptr().cast_mut()) as i32) != 0
-        || (eq(name, c"'Profile'".as_ptr().cast_mut()) as i32) != 0
+    if (eq(name, c"'Axis'") as i32) != 0
+        || (eq(name, c"'FootPrint'") as i32) != 0
+        || (eq(name, c"'Plan'") as i32) != 0
+        || (eq(name, c"'Annotation'") as i32) != 0
+        || (eq(name, c"'Profile'") as i32) != 0
     {
         return -1i32;
     }
     return 2;
 }
 
-unsafe fn slab_type(e: *mut Item) -> bool {
-    return (isa(e, c"IFCSLAB".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCSLABSTANDARDCASE".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCSLABELEMENTEDCASE".as_ptr().cast_mut()) as i32) != 0;
+unsafe fn slab_type<'file>(e: Entity<'file>) -> bool {
+    return (isa(e, c"IFCSLAB") as i32) != 0
+        || (isa(e, c"IFCSLABSTANDARDCASE") as i32) != 0
+        || (isa(e, c"IFCSLABELEMENTEDCASE") as i32) != 0;
 }
 
-unsafe fn pad_type(e: *mut Item) -> bool {
-    return ((isa(e, c"IFCFOOTING".as_ptr().cast_mut()) as i32) != 0
-        && (eq(arg(e, 8), c".PAD_FOOTING.".as_ptr().cast_mut()) as i32) != 0)
-        || (isa(e, c"IFCPILE".as_ptr().cast_mut()) as i32) != 0;
+unsafe fn pad_type<'file>(e: Entity<'file>) -> bool {
+    return ((isa(e, c"IFCFOOTING") as i32) != 0 && (eq(arg(e, 8), c".PAD_FOOTING.") as i32) != 0)
+        || (isa(e, c"IFCPILE") as i32) != 0;
 }
 
-unsafe fn read_geometry(s: *mut Step, e: *mut Item, g: &mut Geometry) -> bool {
+unsafe fn read_geometry<'file>(s: &Step<'file>, e: Entity<'file>, g: &mut Geometry<'file>) -> bool {
     *g = Geometry {
         f: IDENTITY,
         ..Default::default()
     };
-    if !eq(arg(e, 5), c"$".as_ptr().cast_mut()) && !placement(s, &raw mut g.f, link_to(s, e, 5), 0)
-    {
+    if !eq(arg(e, 5), c"$") && !placement(s, &raw mut g.f, link_to(s, e, 5), 0) {
         return false;
     }
     if !valid_coord(g.f.start) {
         return false;
     }
-    g.f.start.x -= (*s).shift.x;
-    g.f.start.y += (*s).shift.y;
+    g.f.start.x -= s.shift.x;
+    g.f.start.y += s.shift.y;
     g.body = g.f;
     if slab_type(e) {
-        let solid0: *mut Item = geometry(s, e, c"'Body'".as_ptr().cast_mut());
-        if isa(solid0, c"IFCFACETEDBREP".as_ptr().cast_mut())
-            && faceted_slab(s, solid0, g).is_some()
-        {
+        let solid0: Entity<'file> = geometry(s, e, c"'Body'");
+        if isa(solid0, c"IFCFACETEDBREP") && faceted_slab(s, solid0, g).is_some() {
             return true;
         }
     }
@@ -7327,19 +7419,19 @@ unsafe fn read_geometry(s: *mut Step, e: *mut Item, g: &mut Geometry) -> bool {
     if length(b.u) < 0.5f64 {
         b.u = v(1.0f64, 0.0f64);
     }
-    let reps: *mut Token = shape_reps(s, e);
+    let reps: Value<'file> = shape_reps(s, e);
     let mut pass: i32 = 0;
     'read: while pass < 3 && b.total == 0 {
         for t in child_tokens(reps) {
-            if (*s).budget == 0 || b.failed {
+            if s.budget.exhausted() || b.failed {
                 break 'read;
             }
-            let rep: *mut Item = lookup(s, t);
+            let rep: Entity<'file> = lookup(s, t);
             if rep_priority(rep) != pass {
                 continue;
             }
             for item in child_tokens(arg(rep, 3)) {
-                if (*s).budget == 0 || b.failed {
+                if s.budget.exhausted() || b.failed {
                     break 'read;
                 }
                 body_item(s, lookup(s, item), frame, &mut b, 0);
@@ -7347,11 +7439,11 @@ unsafe fn read_geometry(s: *mut Step, e: *mut Item, g: &mut Geometry) -> bool {
         }
         pass += 1;
     }
-    let valid = !b.failed && (*s).budget != 0;
+    let valid = !b.failed && !s.budget.exhausted();
     b.finish(valid)
 }
 
-impl Body<'_> {
+impl Body<'_, '_> {
     /// Settle the outline. Anything but one plain profile becomes the convex
     /// outline of its points, or their box if there are too many.
     fn finish(self, valid: bool) -> bool {
@@ -7365,7 +7457,7 @@ impl Body<'_> {
         }
         if !g.profile || self.flat != self.total as usize {
             g.profile = false;
-            g.holes = null_mut::<Token>();
+            g.holes = Value::default();
             g.body = g.f;
             if self.total > MAX_POINTS {
                 let Bounds { lo, hi, .. } = self.box_;
@@ -7386,8 +7478,8 @@ impl Body<'_> {
 
 #[repr(C)]
 #[derive(Copy, Clone, Default)]
-struct Floor {
-    pub source: *mut Item,
+struct Floor<'file> {
+    pub source: Entity<'file>,
     pub data: *mut Json,
     pub elevation: f64,
     pub attribute: f64,
@@ -7396,17 +7488,15 @@ struct Floor {
     pub has_placement: bool,
 }
 
-unsafe fn door_item(e: *mut Item) -> bool {
-    return (isa(e, c"IFCDOOR".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCDOORSTANDARDCASE".as_ptr().cast_mut()) as i32) != 0;
+unsafe fn door_item<'file>(e: Entity<'file>) -> bool {
+    return (isa(e, c"IFCDOOR") as i32) != 0 || (isa(e, c"IFCDOORSTANDARDCASE") as i32) != 0;
 }
 
-unsafe fn window_item(e: *mut Item) -> bool {
-    return (isa(e, c"IFCWINDOW".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCWINDOWSTANDARDCASE".as_ptr().cast_mut()) as i32) != 0;
+unsafe fn window_item<'file>(e: Entity<'file>) -> bool {
+    return (isa(e, c"IFCWINDOW") as i32) != 0 || (isa(e, c"IFCWINDOWSTANDARDCASE") as i32) != 0;
 }
 
-unsafe fn storeys(s: *mut Step, p: *mut Json, floors: *mut Floor) -> i32 {
+unsafe fn storeys<'file>(s: &mut Step<'file>, p: *mut Json, floors: *mut Floor<'file>) -> i32 {
     let mut n: i32 = 0;
     let mut used: i32 = 0;
     let mut distinct: bool = false;
@@ -7414,27 +7504,26 @@ unsafe fn storeys(s: *mut Step, p: *mut Json, floors: *mut Floor) -> i32 {
         let mut i: i32 = 0;
         'cycle1: while i < item_count(s) {
             {
-                let e: *mut Item = item_at(s, i);
-                if !(*e).level.is_null()
-                    && !(*(*e).level).consumed
+                let e: Entity<'file> = item_at(s, i);
+                if !e.link(Relation::Level).is_null()
+                    && !e.link(Relation::Level).consumed()
                     && ((wall_entity(e) as i32) != 0
-                        || (isa(e, c"IFCSPACE".as_ptr().cast_mut()) as i32) != 0
+                        || (isa(e, c"IFCSPACE") as i32) != 0
                         || (door_item(e) as i32) != 0
                         || (window_item(e) as i32) != 0
-                        || ((furnishing(e) as i32) != 0
-                            && !eq(arg(e, 6), c"$".as_ptr().cast_mut()))
-                        || (isa(e, c"IFCSTAIR".as_ptr().cast_mut()) as i32) != 0
-                        || (isa(e, c"IFCRAMP".as_ptr().cast_mut()) as i32) != 0
-                        || (isa(e, c"IFCROOF".as_ptr().cast_mut()) as i32) != 0
+                        || ((furnishing(e) as i32) != 0 && !eq(arg(e, 6), c"$"))
+                        || (isa(e, c"IFCSTAIR") as i32) != 0
+                        || (isa(e, c"IFCRAMP") as i32) != 0
+                        || (isa(e, c"IFCROOF") as i32) != 0
                         || (pad_type(e) as i32) != 0
                         || ((slab_type(e) as i32) != 0
-                            && (!eq(arg(e, 4), c"$".as_ptr().cast_mut())
-                                || (eq(arg(e, 8), c".BASESLAB.".as_ptr().cast_mut()) as i32) != 0)))
+                            && (!eq(arg(e, 4), c"$")
+                                || (eq(arg(e, 8), c".BASESLAB.") as i32) != 0)))
                 {
-                    (*(*e).level).consumed = true;
+                    e.link(Relation::Level).set_consumed(true);
                     used += 1;
                 }
-                if !isa(e, c"IFCBUILDINGSTOREY".as_ptr().cast_mut()) {
+                if !isa(e, c"IFCBUILDINGSTOREY") {
                     {
                         i += 1;
                         continue 'cycle1;
@@ -7443,7 +7532,7 @@ unsafe fn storeys(s: *mut Step, p: *mut Json, floors: *mut Floor) -> i32 {
                 if n == 256 {
                     return 0;
                 }
-                let z: f64 = real(arg(e, 9)) * (*s).scale;
+                let z: f64 = real(arg(e, 9)) * s.scale;
                 let mut f: Frame = IDENTITY;
                 let placed: bool = placement(s, &raw mut f, link_to(s, e, 5), 0);
                 if !valid_coord(f.start) || fabs(z) > 100000000.0f64 {
@@ -7452,12 +7541,7 @@ unsafe fn storeys(s: *mut Step, p: *mut Json, floors: *mut Floor) -> i32 {
                 if n != 0 && fabs(f.start.z - (*floors.offset(0isize)).elevation) > 0.5f64 {
                     distinct = true;
                 }
-                let h: f64 = real(specification(
-                    s,
-                    e,
-                    null_mut::<i8>(),
-                    c"'NetHeight'".as_ptr().cast_mut(),
-                )) * (*s).scale;
+                let h: f64 = real(specification(s, e, None, c"'NetHeight'")) * s.scale;
                 (*floors.offset({
                     let old = n;
                     n += 1;
@@ -7486,9 +7570,7 @@ unsafe fn storeys(s: *mut Step, p: *mut Json, floors: *mut Floor) -> i32 {
         while i < n {
             {
                 let l: *mut Floor = floors.offset(i as isize);
-                if !(*l).has_placement
-                    || (!distinct && !eq(arg((*l).source, 9), c"$".as_ptr().cast_mut()))
-                {
+                if !(*l).has_placement || (!distinct && !eq(arg((*l).source, 9), c"$")) {
                     (*l).elevation = (*l).attribute;
                 }
             }
@@ -7504,24 +7586,14 @@ unsafe fn storeys(s: *mut Step, p: *mut Json, floors: *mut Floor) -> i32 {
     }
     let mut kept: i32 = 0;
     let mut base: i32 = 0;
-    let own: bool = (eq(
-        arg((*s).application, 2),
-        c"'Open Architect'".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || !specification(
-            s,
-            (*s).project,
-            c"'O3HD_Plan'".as_ptr().cast_mut(),
-            c"'PlanUnits'".as_ptr().cast_mut(),
-        )
-        .is_null();
+    let own: bool = (eq(arg(s.application, 2), c"'Open Architect'") as i32) != 0
+        || !specification(s, s.project, Some(c"'O3HD_Plan'"), c"'PlanUnits'").is_null();
     {
         let mut i: i32 = 0;
         'cycle3: while i < n {
             {
                 let mut l: Floor = *floors.offset(i as isize);
-                if !own && used != 0 && !l.source.is_null() && !(*l.source).consumed {
+                if !own && used != 0 && !l.source.is_null() && !l.source.consumed() {
                     {
                         i += 1;
                         continue 'cycle3;
@@ -7532,7 +7604,8 @@ unsafe fn storeys(s: *mut Step, p: *mut Json, floors: *mut Floor) -> i32 {
                         < (if (own as i32) != 0 { 0.01f64 } else { 12.0f64 }))
                 {
                     if !l.source.is_null() {
-                        (*l.source).obj = (*floors.offset((kept - 1) as isize)).data;
+                        l.source
+                            .set_object((*floors.offset((kept - 1) as isize)).data);
                     }
                     {
                         i += 1;
@@ -7560,7 +7633,7 @@ unsafe fn storeys(s: *mut Step, p: *mut Json, floors: *mut Floor) -> i32 {
                 );
                 read_id(l.data, l.source, c"ifcGuid".as_ptr().cast_mut());
                 if !l.source.is_null() {
-                    (*l.source).obj = l.data;
+                    l.source.set_object(l.data);
                 }
                 if (kept != 0
                     && fabs(l.elevation)
@@ -7603,15 +7676,20 @@ unsafe fn storeys(s: *mut Step, p: *mut Json, floors: *mut Floor) -> i32 {
     return kept;
 }
 
-unsafe fn floor_of(e: *mut Item, floors: *mut Floor, n: i32, z: f64) -> *mut Floor {
+unsafe fn floor_of<'file>(
+    e: Entity<'file>,
+    floors: *mut Floor<'file>,
+    n: i32,
+    z: f64,
+) -> *mut Floor<'file> {
     let mut best: *mut Floor = floors;
     {
         let mut i: i32 = 0;
         while i < n {
             {
-                if !(*e).level.is_null()
-                    && ((*floors.offset(i as isize)).source == (*e).level
-                        || (*floors.offset(i as isize)).data == (*(*e).level).obj)
+                if !e.link(Relation::Level).is_null()
+                    && ((*floors.offset(i as isize)).source == e.link(Relation::Level)
+                        || (*floors.offset(i as isize)).data == e.link(Relation::Level).object())
                 {
                     return floors.offset(i as isize);
                 }
@@ -7646,7 +7724,7 @@ fn common_measure(values: &mut [f64]) -> f64 {
     return value;
 }
 
-unsafe fn heights(p: *mut Json, floors: *mut Floor, n: i32) {
+unsafe fn heights<'file>(p: *mut Json, floors: *mut Floor<'file>, n: i32) {
     let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
     let cfg: *mut Json = settings(p);
     let mut values: Vec<f64> = Vec::with_capacity(count(walls) as usize);
@@ -7831,41 +7909,42 @@ fn extents(points: &[V], u: V) -> Extents {
     };
 }
 
-unsafe fn wall_entity(e: *mut Item) -> bool {
-    return (isa(e, c"IFCWALL".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCWALLSTANDARDCASE".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCWALLELEMENTEDCASE".as_ptr().cast_mut()) as i32) != 0
-        || ((isa(e, c"IFCRAILING".as_ptr().cast_mut()) as i32) != 0
-            && !eq(arg(e, 8), c".HANDRAIL.".as_ptr().cast_mut())
-            && !eq(arg(e, 4), c"'Deck Rail'".as_ptr().cast_mut())
-            && !eq(arg(e, 4), c"'FENCE'".as_ptr().cast_mut()));
+unsafe fn wall_entity<'file>(e: Entity<'file>) -> bool {
+    return (isa(e, c"IFCWALL") as i32) != 0
+        || (isa(e, c"IFCWALLSTANDARDCASE") as i32) != 0
+        || (isa(e, c"IFCWALLELEMENTEDCASE") as i32) != 0
+        || ((isa(e, c"IFCRAILING") as i32) != 0
+            && !eq(arg(e, 8), c".HANDRAIL.")
+            && !eq(arg(e, 4), c"'Deck Rail'")
+            && !eq(arg(e, 4), c"'FENCE'"));
 }
 
-unsafe fn read_control_points(s: *mut Step, list: *mut Token, survey: bool) -> *mut Json {
+unsafe fn read_control_points<'file>(
+    s: &mut Step<'file>,
+    list: Value<'file>,
+    survey: bool,
+) -> *mut Json {
     let a: *mut Json = node(ARRAY);
     let size: i32 = if (survey as i32) != 0 { 3 } else { 2 };
     let mut k: i32 = 0;
     let mut x: [f64; 3] = [0.0; 3];
     for t in child_tokens(list) {
-        if (*s).budget == 0
-            || (*s).vertices > 100000
-            || !eq(t, c"IFCLENGTHMEASURE".as_ptr().cast_mut())
-        {
+        if s.budget.exhausted() || s.vertices > 100000 || !eq(t, c"IFCLENGTHMEASURE") {
             drop(a);
             return null_mut::<Json>();
         }
-        (*s).budget -= 1;
+        s.budget.charge();
         x[{
             let old = k;
             k += 1;
             old
-        } as usize] = real(t) * (*s).scale;
+        } as usize] = real(t) * s.scale;
         if k == size {
             if count(a) >= MAX_POINTS {
                 drop(a);
                 return null_mut::<Json>();
             }
-            let q: V = sub(v(x[0], x[1]), (*s).shift);
+            let q: V = sub(v(x[0], x[1]), s.shift);
             if fabs(q.x) > 10000000.0f64 || fabs(q.y) > 10000000.0f64 || fabs(x[2]) > 10000000.0f64
             {
                 drop(a);
@@ -7880,7 +7959,7 @@ unsafe fn read_control_points(s: *mut Step, list: *mut Token, survey: bool) -> *
                 push(a, point(q));
             }
             k = 0;
-            (*s).vertices += 1;
+            s.vertices += 1;
         }
     }
     if k != 0 || count(a) == 0 {
@@ -7890,15 +7969,20 @@ unsafe fn read_control_points(s: *mut Step, list: *mut Token, survey: bool) -> *
     return a;
 }
 
-unsafe fn read_design(s: *mut Step, e: *mut Item, o: *mut Json, spec: Design) -> bool {
+unsafe fn read_design<'file>(
+    s: &mut Step<'file>,
+    e: Entity<'file>,
+    o: *mut Json,
+    spec: Design,
+) -> bool {
     let mut name: [i8; 1024] = [0; 1024];
     {
-        let mut i: i32 = (*e).associations;
-        'cycle1: while i != 0 && (*s).budget > 0 {
+        let mut i: i32 = e.associations();
+        'cycle1: while i != 0 && !s.budget.exhausted() {
             {
-                (*s).budget -= 1;
-                let ps: *mut Item = association(s, i).set;
-                if !isa(ps, c"IFCPROPERTYSET".as_ptr().cast_mut()) {
+                s.budget.charge();
+                let ps: Entity<'file> = association(s, i).set;
+                if !isa(ps, c"IFCPROPERTYSET") {
                     {
                         i = association(s, i).next;
                         continue 'cycle1;
@@ -7911,21 +7995,21 @@ unsafe fn read_design(s: *mut Step, e: *mut Item, o: *mut Json, spec: Design) ->
                         continue 'cycle1;
                     }
                 }
-                let values: *mut Token = arg(ps, 4);
+                let values: Value<'file> = arg(ps, 4);
                 let mut n: i32 = 0;
                 'cycle2: for t in child_tokens(values) {
                     if {
                         n += 1;
                         n
                     } > 64
-                        || (*s).budget == 0
+                        || s.budget.exhausted()
                     {
                         break 'cycle2;
                     }
-                    let prop: *mut Item = lookup(s, t);
+                    let prop: Entity<'file> = lookup(s, t);
                     label(arg(prop, 0), &mut name);
-                    let data: *mut Token = arg(prop, 2);
-                    if isa(prop, c"IFCPROPERTYLISTVALUE".as_ptr().cast_mut()) {
+                    let data: Value<'file> = arg(prop, 2);
+                    if isa(prop, c"IFCPROPERTYLISTVALUE") {
                         let terrain: bool = strcmp(spec.name, TERRAIN_DESIGN.name) == 0;
                         let survey: bool = (terrain as i32) != 0
                             && strcmp(&raw mut name as *mut i8, c"Survey".as_ptr().cast_mut()) == 0;
@@ -7966,7 +8050,7 @@ unsafe fn read_design(s: *mut Step, e: *mut Item, o: *mut Json, spec: Design) ->
                         }
                         continue 'cycle2;
                     }
-                    if !isa(prop, c"IFCPROPERTYSINGLEVALUE".as_ptr().cast_mut()) {
+                    if !isa(prop, c"IFCPROPERTYSINGLEVALUE") {
                         continue 'cycle2;
                     }
                     let mut fields: *mut i8 = spec.fields;
@@ -7990,14 +8074,12 @@ unsafe fn read_design(s: *mut Step, e: *mut Item, o: *mut Json, spec: Design) ->
                             }
                         }
                         let mut v0: *mut Json = null_mut::<Json>();
-                        if ((kind as i32) == 100
-                            && (eq(data, c"IFCLENGTHMEASURE".as_ptr().cast_mut()) as i32) != 0)
-                            || ((kind as i32) == 114
-                                && (eq(data, c"IFCREAL".as_ptr().cast_mut()) as i32) != 0)
+                        if ((kind as i32) == 100 && (eq(data, c"IFCLENGTHMEASURE") as i32) != 0)
+                            || ((kind as i32) == 114 && (eq(data, c"IFCREAL") as i32) != 0)
                         {
                             let mut x: f64 = real(data)
                                 * (if (kind as i32) == 100 {
-                                    (*s).scale
+                                    s.scale
                                 } else {
                                     1.0f64
                                 });
@@ -8007,7 +8089,7 @@ unsafe fn read_design(s: *mut Step, e: *mut Item, o: *mut Json, spec: Design) ->
                                 || strcmp(&raw mut key as *mut i8, c"baseB.x".as_ptr().cast_mut())
                                     == 0
                             {
-                                x -= (*s).shift.x;
+                                x -= s.shift.x;
                             }
                             if strcmp(&raw mut key as *mut i8, c"y".as_ptr().cast_mut()) == 0
                                 || strcmp(&raw mut key as *mut i8, c"baseA.y".as_ptr().cast_mut())
@@ -8015,22 +8097,17 @@ unsafe fn read_design(s: *mut Step, e: *mut Item, o: *mut Json, spec: Design) ->
                                 || strcmp(&raw mut key as *mut i8, c"baseB.y".as_ptr().cast_mut())
                                     == 0
                             {
-                                x -= (*s).shift.y;
+                                x -= s.shift.y;
                             }
                             if fabs(x) > 10000000.0f64 {
                                 break 'cycle3;
                             }
                             v0 = node(NUMBER);
                             (*v0).number = x;
-                        } else if (kind as i32) == 98
-                            && (eq(data, c"IFCBOOLEAN".as_ptr().cast_mut()) as i32) != 0
-                        {
+                        } else if (kind as i32) == 98 && (eq(data, c"IFCBOOLEAN") as i32) != 0 {
                             v0 = node(J_BOOL);
-                            (*v0).number =
-                                eq(unpack(data), c".T.".as_ptr().cast_mut()) as i32 as f64;
-                        } else if (kind as i32) == 115
-                            && (eq(data, c"IFCLABEL".as_ptr().cast_mut()) as i32) != 0
-                        {
+                            (*v0).number = eq(unpack(data), c".T.") as i32 as f64;
+                        } else if (kind as i32) == 115 && (eq(data, c"IFCLABEL") as i32) != 0 {
                             let mut caption: [i8; 1024] = [0; 1024];
                             label(unpack(data), &mut caption);
                             v0 = string_value(&raw mut caption as *mut i8);
@@ -8049,7 +8126,12 @@ unsafe fn read_design(s: *mut Step, e: *mut Item, o: *mut Json, spec: Design) ->
     return false;
 }
 
-unsafe fn read_layer(s: *mut Step, layer: *mut Item, i: i32, width: f64) -> *mut Json {
+unsafe fn read_layer<'file>(
+    s: &mut Step<'file>,
+    layer: Entity<'file>,
+    i: i32,
+    width: f64,
+) -> *mut Json {
     #[repr(C)]
     #[derive(Copy, Clone)]
     struct IfcRecord3541 {
@@ -8127,7 +8209,7 @@ unsafe fn read_layer(s: *mut Step, layer: *mut Item, i: i32, width: f64) -> *mut
     {
         use_ = &raw mut role as *mut i8;
     }
-    if eq(arg(layer, 2), c".T.".as_ptr().cast_mut()) {
+    if eq(arg(layer, 2), c".T.") {
         use_ = c"air".as_ptr().cast_mut();
     }
     if i != 0 && strcmp(use_, c"cladding".as_ptr().cast_mut()) == 0 {
@@ -8158,47 +8240,45 @@ unsafe fn read_layer(s: *mut Step, layer: *mut Item, i: i32, width: f64) -> *mut
     return l;
 }
 
-unsafe fn read_assembly(
-    s: *mut Step,
+unsafe fn read_assembly<'file>(
+    s: &mut Step<'file>,
     p: *mut Json,
-    e: *mut Item,
-    usage: *mut *mut Item,
+    e: Entity<'file>,
+    usage: *mut Entity<'file>,
     thickness: *mut f64,
 ) -> *mut Json {
-    let mut set: *mut Item = (*e).material;
-    if set.is_null() && !(*e).instance_type.is_null() {
-        set = (*(*e).instance_type).material;
+    let mut set: Entity<'file> = e.link(Relation::Material);
+    if set.is_null() && !e.link(Relation::InstanceType).is_null() {
+        set = e.link(Relation::InstanceType).link(Relation::Material);
     }
-    if (isa(set, c"IFCMATERIALLAYERSETUSAGE".as_ptr().cast_mut()) as i32) != 0
-        || (isa(set, c"IFCMATERIALLAYERSETUSAGETAPERING".as_ptr().cast_mut()) as i32) != 0
+    if (isa(set, c"IFCMATERIALLAYERSETUSAGE") as i32) != 0
+        || (isa(set, c"IFCMATERIALLAYERSETUSAGETAPERING") as i32) != 0
     {
         (*usage) = set;
         set = link_to(s, set, 0);
     }
-    if set.is_null() || !isa(set, c"IFCMATERIALLAYERSET".as_ptr().cast_mut()) {
+    if set.is_null() || !isa(set, c"IFCMATERIALLAYERSET") {
         return null_mut::<Json>();
     }
-    if !(*set).obj.is_null() {
-        (*thickness) = type_width((*set).obj);
-        return (*set).obj;
+    if !set.object().is_null() {
+        (*thickness) = type_width(set.object());
+        return set.object();
     }
-    let list: *mut Token = arg(set, 0);
+    let list: Value<'file> = arg(set, 0);
     let mut total: f64 = 0.0f64;
-    let mut layers: [*mut Item; 128] = [null_mut::<Item>(); 128];
+    let mut layers: [Entity<'file>; 128] = [Entity::default(); 128];
     let mut n: i32 = 0;
     'cycle1: for t in child_tokens(list) {
-        if ((*s).budget == 0
-            || n >= ((size_of::<[*mut Item; 128]>() / size_of::<*mut Item>()) as i32))
+        if (s.budget.exhausted()
+            || n >= ((size_of::<[Entity<'file>; 128]>() / size_of::<Entity<'file>>()) as i32))
         {
             return null_mut::<Json>();
         }
-        let layer: *mut Item = lookup(s, t);
-        if !isa(layer, c"IFCMATERIALLAYER".as_ptr().cast_mut())
-            && !isa(layer, c"IFCMATERIALLAYERWITHOFFSETS".as_ptr().cast_mut())
-        {
+        let layer: Entity<'file> = lookup(s, t);
+        if !isa(layer, c"IFCMATERIALLAYER") && !isa(layer, c"IFCMATERIALLAYERWITHOFFSETS") {
             continue 'cycle1;
         }
-        let x: f64 = real(arg(layer, 1)) * (*s).scale;
+        let x: f64 = real(arg(layer, 1)) * s.scale;
         if x < 0.0f64 || x > 2000.0f64 {
             return null_mut::<Json>();
         }
@@ -8213,13 +8293,10 @@ unsafe fn read_assembly(
         return null_mut::<Json>();
     }
     (*thickness) = total;
-    if n < 2
-        || count(get(p, c"wallTypes".as_ptr().cast_mut())) >= 1024
-        || (*s).vertices > 100000 - n
-    {
+    if n < 2 || count(get(p, c"wallTypes".as_ptr().cast_mut())) >= 1024 || s.vertices > 100000 - n {
         return null_mut::<Json>();
     }
-    (*s).vertices += n;
+    s.vertices += n;
     let mut name: [i8; 1024] = [0; 1024];
     let mut key: [i8; 64] = [0; 64];
     label(arg(set, 1), &mut name);
@@ -8239,10 +8316,10 @@ unsafe fn read_assembly(
         let mut i: i32 = 0;
         while i < n {
             {
-                let layer: *mut Item = layers[i as usize];
+                let layer: Entity<'file> = layers[i as usize];
                 let l: *mut Json = push(
                     stack,
-                    read_layer(s, layer, i, real(arg(layer, 1)) * (*s).scale),
+                    read_layer(s, layer, i, real(arg(layer, 1)) * s.scale),
                 );
                 if (main < 0
                     && (is(
@@ -8290,11 +8367,11 @@ unsafe fn read_assembly(
     let old: *mut Json = find_id(types, &raw mut key as *mut i8);
     if !old.is_null() {
         drop(type_);
-        (*set).obj = old;
+        set.set_object(old);
         return old;
     }
     setstr(type_, c"id".as_ptr().cast_mut(), &raw mut key as *mut i8);
-    (*set).obj = push(types, type_);
+    set.set_object(push(types, type_));
     return type_;
 }
 
@@ -8354,18 +8431,18 @@ fn mid_span(points: &[V], profile: bool, u: V) -> (V, V) {
     return (add(box0.center, mul(u, lo)), add(box0.center, mul(u, hi)));
 }
 
-unsafe fn wall_path(s: *mut Step, e: *mut Item, f: Frame) -> Vec<V> {
+unsafe fn wall_path<'file>(s: &mut Step<'file>, e: Entity<'file>, f: Frame) -> Vec<V> {
     let mut path: Curve = Curve::default();
     for t in child_tokens(shape_reps(s, e)) {
-        if (*s).budget == 0 {
+        if s.budget.exhausted() {
             break;
         }
-        let rep: *mut Item = lookup(s, t);
-        if !eq(arg(rep, 1), c"'Axis'".as_ptr().cast_mut()) {
+        let rep: Entity<'file> = lookup(s, t);
+        if !eq(arg(rep, 1), c"'Axis'") {
             continue;
         }
         for part in child_tokens(arg(rep, 3)) {
-            if (*s).budget == 0 || path.failed {
+            if s.budget.exhausted() || path.failed {
                 break;
             }
             curve_items(s, lookup(s, part), f, &mut path, 0);
@@ -8378,22 +8455,22 @@ unsafe fn wall_path(s: *mut Step, e: *mut Item, f: Frame) -> Vec<V> {
     return path.plan(1e-05f64);
 }
 
-unsafe fn import_wall(
-    s: *mut Step,
+unsafe fn import_wall<'file>(
+    s: &mut Step<'file>,
     p: *mut Json,
-    e: *mut Item,
-    g: &Geometry,
-    floor0: *mut Floor,
+    e: Entity<'file>,
+    g: &Geometry<'file>,
+    floor0: *mut Floor<'file>,
 ) -> bool {
     let mut axis: Vec<V> = wall_path(s, e, g.f);
     let mut n: i32 = axis.len() as i32;
     if n < 2 && g.n() < 2 {
         return false;
     }
-    let mut usage: *mut Item = null_mut::<Item>();
+    let mut usage: Entity<'file> = Entity::default();
     let mut total: f64 = 0.0f64;
     let mut type_: *mut Json = read_assembly(s, p, e, &raw mut usage, &raw mut total);
-    let sign: f64 = (if (eq(arg(usage, 2), c".NEGATIVE.".as_ptr().cast_mut()) as i32) != 0 {
+    let sign: f64 = (if (eq(arg(usage, 2), c".NEGATIVE.") as i32) != 0 {
         (-1i32)
     } else {
         1
@@ -8464,8 +8541,8 @@ unsafe fn import_wall(
             measured = box0.depth;
             move_ = cross(u, sub(box0.center, a));
         } else if !usage.is_null() && total > 0.0f64 {
-            move_ = (real(arg(usage, 3)) * (*s).scale + sign * total * 0.5f64)
-                * dot(flat(g.f.y), perp(u));
+            move_ =
+                (real(arg(usage, 3)) * s.scale + sign * total * 0.5f64) * dot(flat(g.f.y), perp(u));
         }
         if n >= 2 && (fabs(move_) < 0.75f64 || g.n() < 3) {
             a = add(a, mul(perp(u), move_));
@@ -8497,21 +8574,20 @@ unsafe fn import_wall(
     {
         return false;
     }
-    let ext: *mut Token = unpack(specification(
+    let ext: Value<'file> = unpack(specification(
         s,
         e,
-        c"'Pset_WallCommon'".as_ptr().cast_mut(),
-        c"'IsExternal'".as_ptr().cast_mut(),
+        Some(c"'Pset_WallCommon'"),
+        c"'IsExternal'",
     ));
     if !type_.is_null()
         && get(type_, c"use".as_ptr().cast_mut()).is_null()
-        && ((eq(ext, c".T.".as_ptr().cast_mut()) as i32) != 0
-            || (eq(ext, c".F.".as_ptr().cast_mut()) as i32) != 0)
+        && ((eq(ext, c".T.") as i32) != 0 || (eq(ext, c".F.") as i32) != 0)
     {
         setstr(
             type_,
             c"use".as_ptr().cast_mut(),
-            if (eq(ext, c".T.".as_ptr().cast_mut()) as i32) != 0 {
+            if (eq(ext, c".T.") as i32) != 0 {
                 c"exterior".as_ptr().cast_mut()
             } else {
                 c"interior".as_ptr().cast_mut()
@@ -8530,8 +8606,8 @@ unsafe fn import_wall(
                     }
                 }
                 let obj: *mut Json = create(p, c"walls".as_ptr().cast_mut(), id((*floor0).data));
-                if (*e).obj.is_null() {
-                    (*e).obj = obj;
+                if e.object().is_null() {
+                    e.set_object(obj);
                     read_id(obj, e, c"ifcGuid".as_ptr().cast_mut());
                 }
                 setpt(obj, c"a".as_ptr().cast_mut(), axis[(i - 1) as usize]);
@@ -8556,16 +8632,10 @@ unsafe fn import_wall(
                 if (reverse as i32) != 0 && !type_.is_null() {
                     setbool(obj, c"reverseLayers".as_ptr().cast_mut(), true);
                 }
-                if (eq(ext, c".T.".as_ptr().cast_mut()) as i32) != 0
-                    || (eq(ext, c".F.".as_ptr().cast_mut()) as i32) != 0
-                {
-                    setbool(
-                        obj,
-                        c"_external".as_ptr().cast_mut(),
-                        eq(ext, c".T.".as_ptr().cast_mut()),
-                    );
+                if (eq(ext, c".T.") as i32) != 0 || (eq(ext, c".F.") as i32) != 0 {
+                    setbool(obj, c"_external".as_ptr().cast_mut(), eq(ext, c".T."));
                 }
-                if isa(e, c"IFCRAILING".as_ptr().cast_mut()) {
+                if isa(e, c"IFCRAILING") {
                     setstr(
                         obj,
                         c"kind".as_ptr().cast_mut(),
@@ -8587,7 +8657,7 @@ unsafe fn import_wall(
                         &raw mut key as *mut i8,
                         size_of::<[i8; 64]>(),
                         c"ifc-curve-%d".as_ptr().cast_mut(),
-                        (*e).ref_,
+                        e.number(),
                     );
                     setstr(c, c"id".as_ptr().cast_mut(), &raw mut key as *mut i8);
                     setnum(c, c"cx".as_ptr().cast_mut(), center.x);
@@ -8603,7 +8673,7 @@ unsafe fn import_wall(
             i += 1;
         }
     }
-    return ((*e).obj != (null_mut::<c_void>() as *mut Json));
+    return (e.object() != (null_mut::<c_void>() as *mut Json));
 }
 
 #[repr(C)]
@@ -8660,7 +8730,7 @@ fn heal_end(all: &mut [Joint], index: usize, second: bool) {
     j.u = unit(sub(j.b, j.a));
 }
 
-unsafe fn heal_walls(s: *mut Step, p: *mut Json) -> bool {
+unsafe fn heal_walls<'file>(s: &mut Step<'file>, p: *mut Json) -> bool {
     let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
     let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
     if count(walls) == 0 {
@@ -8679,7 +8749,7 @@ unsafe fn heal_walls(s: *mut Step, p: *mut Json) -> bool {
     }
     let c: V = mul(add(box0.lo, box0.hi), 0.5f64);
     if fabs(c.x) > 12000.0f64 || fabs(c.y) > 12000.0f64 {
-        (*s).shift = v(
+        s.shift = v(
             round(box0.lo.x / 12.0f64) * 12.0f64,
             round(box0.lo.y / 12.0f64) * 12.0f64,
         );
@@ -8704,8 +8774,8 @@ unsafe fn heal_walls(s: *mut Step, p: *mut Json) -> bool {
                             if joints.len() >= 8192 {
                                 return false;
                             }
-                            let a: V = sub(pt(w, c"a".as_ptr().cast_mut()), (*s).shift);
-                            let b: V = sub(pt(w, c"b".as_ptr().cast_mut()), (*s).shift);
+                            let a: V = sub(pt(w, c"a".as_ptr().cast_mut()), s.shift);
+                            let b: V = sub(pt(w, c"b".as_ptr().cast_mut()), s.shift);
                             if fabs(a.x) >= 10000000.0f64
                                 || fabs(a.y) >= 10000000.0f64
                                 || fabs(b.x) >= 10000000.0f64
@@ -8718,12 +8788,12 @@ unsafe fn heal_walls(s: *mut Step, p: *mut Json) -> bool {
                                 setnum(
                                     curve0,
                                     c"cx".as_ptr().cast_mut(),
-                                    num(curve0, c"cx".as_ptr().cast_mut()) - (*s).shift.x,
+                                    num(curve0, c"cx".as_ptr().cast_mut()) - s.shift.x,
                                 );
                                 setnum(
                                     curve0,
                                     c"cy".as_ptr().cast_mut(),
-                                    num(curve0, c"cy".as_ptr().cast_mut()) - (*s).shift.y,
+                                    num(curve0, c"cy".as_ptr().cast_mut()) - s.shift.y,
                                 );
                             }
                             joints.push(Joint {
@@ -8870,12 +8940,12 @@ unsafe fn guess_room(name: *mut i8) -> *mut i8 {
     return c"".as_ptr().cast_mut();
 }
 
-unsafe fn import_space(
-    s: *mut Step,
+unsafe fn import_space<'file>(
+    s: &mut Step<'file>,
     p: *mut Json,
-    e: *mut Item,
-    g: &Geometry,
-    l: *mut Floor,
+    e: Entity<'file>,
+    g: &Geometry<'file>,
+    l: *mut Floor<'file>,
     rooms: *mut Faces,
 ) -> bool {
     if (*rooms).n == 0 {
@@ -8928,8 +8998,8 @@ unsafe fn import_space(
         unpack(specification(
             s,
             e,
-            c"'Pset_SpaceCommon'".as_ptr().cast_mut(),
-            c"'Reference'".as_ptr().cast_mut(),
+            Some(c"'Pset_SpaceCommon'"),
+            c"'Reference'",
         )),
         &mut ref_,
     );
@@ -8970,7 +9040,12 @@ unsafe fn import_space(
     return true;
 }
 
-unsafe fn import_stair(s: *mut Step, p: *mut Json, e: *mut Item, l: *mut Floor) -> bool {
+unsafe fn import_stair<'file>(
+    s: &mut Step<'file>,
+    p: *mut Json,
+    e: Entity<'file>,
+    l: *mut Floor<'file>,
+) -> bool {
     let stair: *mut Json = node(OBJECT);
     let known: bool = read_design(s, e, stair, STAIR_DESIGN);
     let mut valid: bool = false;
@@ -9002,15 +9077,16 @@ unsafe fn import_stair(s: *mut Step, p: *mut Json, e: *mut Item, l: *mut Floor) 
     return true;
 }
 
-unsafe fn import_finish(s: *mut Step, p: *mut Json, e: *mut Item, o: *mut Json, slot: *mut i8) {
+unsafe fn import_finish<'file>(
+    s: &mut Step<'file>,
+    p: *mut Json,
+    e: Entity<'file>,
+    o: *mut Json,
+    slot: *mut i8,
+) {
     let mut finish: [i8; 1024] = [0; 1024];
     label(
-        unpack(specification(
-            s,
-            e,
-            c"'O3HD_Surface'".as_ptr().cast_mut(),
-            c"'Finish'".as_ptr().cast_mut(),
-        )),
+        unpack(specification(s, e, Some(c"'O3HD_Surface'"), c"'Finish'")),
         &mut finish,
     );
     if (*(&raw mut finish as *mut i8)) != 0 {
@@ -9018,12 +9094,12 @@ unsafe fn import_finish(s: *mut Step, p: *mut Json, e: *mut Item, o: *mut Json, 
     }
 }
 
-unsafe fn import_pier(
-    s: *mut Step,
+unsafe fn import_pier<'file>(
+    s: &mut Step<'file>,
     p: *mut Json,
-    e: *mut Item,
-    g: &Geometry,
-    l: *mut Floor,
+    e: Entity<'file>,
+    g: &Geometry<'file>,
+    l: *mut Floor<'file>,
 ) -> bool {
     if !g.profile
         || !g.holes.is_null()
@@ -9094,17 +9170,22 @@ unsafe fn import_pier(
 /* A cutting polygon belongs to the floor, so the same hole in two
 overlapping slabs must become a single editable drawing object. */
 
-unsafe fn duplicate_slab_cut(s: *mut Step, p: *mut Json, level: *mut i8, q: &[V]) -> bool {
+unsafe fn duplicate_slab_cut<'file>(
+    s: &mut Step<'file>,
+    p: *mut Json,
+    level: *mut i8,
+    q: &[V],
+) -> bool {
     let n = q.len() as i32;
     let slabs: *mut Json = get(p, c"slabs".as_ptr().cast_mut());
     {
         let mut i: i32 = 0;
         'cycle1: while i < count(slabs) {
             {
-                if (*s).budget == 0 {
+                if s.budget.exhausted() {
                     return true;
                 }
-                (*s).budget -= 1;
+                s.budget.charge();
                 let o: *mut Json = at(slabs, i);
                 let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
                 if !flag(o, c"hole".as_ptr().cast_mut())
@@ -9117,10 +9198,12 @@ unsafe fn duplicate_slab_cut(s: *mut Step, p: *mut Json, level: *mut i8, q: &[V]
                     }
                 }
                 let mut k: i32 = 0;
-                while (k < n && (*s).budget != 0 && dist(xy(at(pts, k)), q[k as usize]) < 1e-05f64)
+                while (k < n
+                    && !s.budget.exhausted()
+                    && dist(xy(at(pts, k)), q[k as usize]) < 1e-05f64)
                 {
                     k += 1;
-                    (*s).budget -= 1;
+                    s.budget.charge();
                 }
                 if k == n {
                     return true;
@@ -9132,22 +9215,27 @@ unsafe fn duplicate_slab_cut(s: *mut Step, p: *mut Json, level: *mut i8, q: &[V]
     return false;
 }
 
-unsafe fn profile_cuts(s: *mut Step, g: &Geometry, obj: *mut Json, p: *mut Json) {
+unsafe fn profile_cuts<'file>(
+    s: &mut Step<'file>,
+    g: &Geometry<'file>,
+    obj: *mut Json,
+    p: *mut Json,
+) {
     if g.holes.is_null() || nth(g.holes, 0).is_null() {
         return;
     }
     let mut found: i32 = 0;
     let mut vertices: i32 = g.n();
-    let holes: *mut Token = g.holes;
+    let holes: Value<'file> = g.holes;
     'cycle1: for t in child_tokens(holes) {
-        if (*s).budget == 0 || found >= 256 {
+        if s.budget.exhausted() || found >= 256 {
             break 'cycle1;
         }
-        let bound: *mut Item = lookup(s, t);
-        if isa(bound, c"IFCFACEOUTERBOUND".as_ptr().cast_mut()) {
+        let bound: Entity<'file> = lookup(s, t);
+        if isa(bound, c"IFCFACEOUTERBOUND") {
             continue 'cycle1;
         }
-        let brep: bool = isa(bound, c"IFCFACEBOUND".as_ptr().cast_mut());
+        let brep: bool = isa(bound, c"IFCFACEBOUND");
         let points: Vec<V> = curve(
             s,
             if (brep as i32) != 0 {
@@ -9162,7 +9250,7 @@ unsafe fn profile_cuts(s: *mut Step, g: &Geometry, obj: *mut Json, p: *mut Json)
             continue 'cycle1;
         }
         if {
-            let place = &raw mut (*s).vertices;
+            let place = &raw mut s.vertices;
             *place = (*place) + n;
             *place
         } > 100000
@@ -9192,21 +9280,21 @@ unsafe fn profile_cuts(s: *mut Step, g: &Geometry, obj: *mut Json, p: *mut Json)
     }
 }
 
-unsafe fn import_slab(
-    s: *mut Step,
+unsafe fn import_slab<'file>(
+    s: &mut Step<'file>,
     p: *mut Json,
-    e: *mut Item,
-    g: &Geometry,
-    l: *mut Floor,
+    e: Entity<'file>,
+    g: &Geometry<'file>,
+    l: *mut Floor<'file>,
 ) -> bool {
-    let roof: bool = (eq(arg(e, 8), c".ROOF.".as_ptr().cast_mut()) as i32) != 0
-        || (isa((*e).parent, c"IFCROOF".as_ptr().cast_mut()) as i32) != 0;
-    let deck: bool = (eq(arg(e, 4), c"'Deck'".as_ptr().cast_mut()) as i32) != 0
-        || (eq(arg(e, 4), c"'Porch'".as_ptr().cast_mut()) as i32) != 0
-        || (eq(arg(e, 4), c"'Patio'".as_ptr().cast_mut()) as i32) != 0;
+    let roof: bool = (eq(arg(e, 8), c".ROOF.") as i32) != 0
+        || (isa(e.link(Relation::Parent), c"IFCROOF") as i32) != 0;
+    let deck: bool = (eq(arg(e, 4), c"'Deck'") as i32) != 0
+        || (eq(arg(e, 4), c"'Porch'") as i32) != 0
+        || (eq(arg(e, 4), c"'Patio'") as i32) != 0;
     if !roof
-        && ((eq(arg(e, 4), c"'Deck Room'".as_ptr().cast_mut()) as i32) != 0
-            || (eq(arg(e, 4), c"'Porch Room'".as_ptr().cast_mut()) as i32) != 0)
+        && ((eq(arg(e, 4), c"'Deck Room'") as i32) != 0
+            || (eq(arg(e, 4), c"'Porch Room'") as i32) != 0)
     {
         let tag: *mut Json = create(p, c"roomTags".as_ptr().cast_mut(), id((*l).data));
         let cfg: *mut Json = ensure(tag, c"deck".as_ptr().cast_mut(), OBJECT);
@@ -9214,7 +9302,7 @@ unsafe fn import_slab(
         setstr(
             tag,
             c"type".as_ptr().cast_mut(),
-            if (eq(arg(e, 4), c"'Porch Room'".as_ptr().cast_mut()) as i32) != 0 {
+            if (eq(arg(e, 4), c"'Porch Room'") as i32) != 0 {
                 c"porch".as_ptr().cast_mut()
             } else {
                 c"deck".as_ptr().cast_mut()
@@ -9230,16 +9318,15 @@ unsafe fn import_slab(
         import_finish(s, p, e, tag, c"floor".as_ptr().cast_mut());
         return true;
     }
-    let paved: bool = eq(arg(e, 4), c"'PAVING'".as_ptr().cast_mut());
-    let foundation: bool =
-        (eq(arg(e, 8), c".BASESLAB.".as_ptr().cast_mut()) as i32) != 0 && !roof && !deck && !paved;
+    let paved: bool = eq(arg(e, 4), c"'PAVING'");
+    let foundation: bool = (eq(arg(e, 8), c".BASESLAB.") as i32) != 0 && !roof && !deck && !paved;
     if ((foundation as i32) != 0
         && (!g.profile || g.n() > 2048 || g.height < 0.01f64 || g.height > 12000.0f64))
     {
         return false;
     }
     if !roof && !deck && !paved && !foundation {
-        if eq(arg(e, 8), c".FLOOR.".as_ptr().cast_mut()) {
+        if eq(arg(e, 8), c".FLOOR.") {
             if (*l).slab == 0.0 {
                 (*l).slab = g.height;
             }
@@ -9249,16 +9336,12 @@ unsafe fn import_slab(
     }
     if !g.profile
         && (roof as i32) != 0
-        && (isa(
-            geometry(s, e, c"'Body'".as_ptr().cast_mut()),
-            c"IFCFACETEDBREP".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
+        && (isa(geometry(s, e, c"'Body'"), c"IFCFACETEDBREP") as i32) != 0
     {
         return false;
     }
-    if (roof as i32) != 0 && (isa((*e).parent, c"IFCROOF".as_ptr().cast_mut()) as i32) != 0 {
-        (*(*e).parent).consumed = true;
+    if (roof as i32) != 0 && (isa(e.link(Relation::Parent), c"IFCROOF") as i32) != 0 {
+        e.link(Relation::Parent).set_consumed(true);
     }
     let obj: *mut Json = create(
         p,
@@ -9342,10 +9425,10 @@ unsafe fn import_slab(
         setstr(
             obj,
             c"kind".as_ptr().cast_mut(),
-            if (eq(arg(e, 4), c"'Patio'".as_ptr().cast_mut()) as i32) != 0 {
+            if (eq(arg(e, 4), c"'Patio'") as i32) != 0 {
                 c"patio".as_ptr().cast_mut()
             } else {
-                (if (eq(arg(e, 4), c"'Porch'".as_ptr().cast_mut()) as i32) != 0 {
+                (if (eq(arg(e, 4), c"'Porch'") as i32) != 0 {
                     c"porch".as_ptr().cast_mut()
                 } else {
                     c"deck".as_ptr().cast_mut()
@@ -9388,7 +9471,12 @@ unsafe fn import_slab(
     return true;
 }
 
-unsafe fn import_object(p: *mut Json, e: *mut Item, g: &Geometry, mut l: *mut Floor) -> bool {
+unsafe fn import_object<'file>(
+    p: *mut Json,
+    e: Entity<'file>,
+    g: &Geometry<'file>,
+    mut l: *mut Floor<'file>,
+) -> bool {
     let mut size: Extents = extents(&g.points, unit(flat(g.f.x)));
     if size.width <= 0.0f64
         || size.depth <= 0.0f64
@@ -9398,9 +9486,7 @@ unsafe fn import_object(p: *mut Json, e: *mut Item, g: &Geometry, mut l: *mut Fl
     {
         return false;
     }
-    if (isa(e, c"IFCBEAM".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCBEAMSTANDARDCASE".as_ptr().cast_mut()) as i32) != 0
-    {
+    if (isa(e, c"IFCBEAM") as i32) != 0 || (isa(e, c"IFCBEAMSTANDARDCASE") as i32) != 0 {
         let beam: *mut Json = create(p, c"beams".as_ptr().cast_mut(), id((*l).data));
         if size.depth > size.width {
             size = extents(&g.points, perp(size.u));
@@ -9433,7 +9519,7 @@ unsafe fn import_object(p: *mut Json, e: *mut Item, g: &Geometry, mut l: *mut Fl
         get(scene_library().data, c"items".as_ptr().cast_mut()),
         &raw mut tag as *mut i8,
     );
-    let plant: bool = (isa(e, c"IFCGEOGRAPHICELEMENT".as_ptr().cast_mut()) as i32) != 0
+    let plant: bool = (isa(e, c"IFCGEOGRAPHICELEMENT") as i32) != 0
         && _strnicmp(
             text(def, c"category".as_ptr().cast_mut()),
             c"Plants".as_ptr().cast_mut(),
@@ -9487,7 +9573,7 @@ unsafe fn import_object(p: *mut Json, e: *mut Item, g: &Geometry, mut l: *mut Fl
     return true;
 }
 
-unsafe fn import_fence(s: *mut Step, p: *mut Json, e: *mut Item) -> bool {
+unsafe fn import_fence<'file>(s: &mut Step<'file>, p: *mut Json, e: Entity<'file>) -> bool {
     let obj: *mut Json = node(OBJECT);
     setstr(
         obj,
@@ -9506,17 +9592,17 @@ unsafe fn import_fence(s: *mut Step, p: *mut Json, e: *mut Item) -> bool {
     return true;
 }
 
-unsafe fn import_site(s: *mut Step, p: *mut Json) {
-    let e: *mut Item = (*s).site;
+unsafe fn import_site<'file>(s: &mut Step<'file>, p: *mut Json) {
+    let e: Entity<'file> = s.site;
     if e.is_null() {
         return;
     }
     let mut f: Frame = IDENTITY;
-    if !eq(arg(e, 5), c"$".as_ptr().cast_mut()) && !placement(s, &raw mut f, link_to(s, e, 5), 0) {
+    if !eq(arg(e, 5), c"$") && !placement(s, &raw mut f, link_to(s, e, 5), 0) {
         return;
     }
-    f.start.x -= (*s).shift.x;
-    f.start.y += (*s).shift.y;
+    f.start.x -= s.shift.x;
+    f.start.y += s.shift.y;
     let terrain: *mut Json = node(OBJECT);
     if (read_design(s, e, terrain, TERRAIN_DESIGN) as i32) != 0
         && count(get(terrain, c"perimeter".as_ptr().cast_mut())) >= 3
@@ -9525,19 +9611,19 @@ unsafe fn import_site(s: *mut Step, p: *mut Json) {
     } else {
         drop(terrain);
     }
-    let reps: *mut Token = shape_reps(s, e);
+    let reps: Value<'file> = shape_reps(s, e);
     'cycle1: for t in child_tokens(reps) {
-        if (*s).budget == 0 {
+        if s.budget.exhausted() {
             break 'cycle1;
         }
-        let rep: *mut Item = lookup(s, t);
-        if !eq(arg(rep, 1), c"'FootPrint'".as_ptr().cast_mut()) {
+        let rep: Entity<'file> = lookup(s, t);
+        if !eq(arg(rep, 1), c"'FootPrint'") {
             continue 'cycle1;
         }
-        let list: *mut Token = arg(rep, 3);
+        let list: Value<'file> = arg(rep, 3);
         'cycle2: for pt0 in child_tokens(list) {
-            if (*s).budget == 0
-                || (*s).vertices > 100000
+            if s.budget.exhausted()
+                || s.vertices > 100000
                 || count(get(p, c"propertyLines".as_ptr().cast_mut())) >= MAX_PRODUCTS
             {
                 break 'cycle2;
@@ -9558,34 +9644,39 @@ unsafe fn import_site(s: *mut Step, p: *mut Json) {
                     push(pts, point(flat(corner)));
                 }
                 setbool(line0, c"closed".as_ptr().cast_mut(), closed);
-                (*s).vertices += path.points.len() as i32;
+                s.vertices += path.points.len() as i32;
             }
         }
     }
 }
 
-unsafe fn import_opening(
-    s: *mut Step,
+unsafe fn import_opening<'file>(
+    s: &mut Step<'file>,
     p: *mut Json,
-    e: *mut Item,
-    floors: *mut Floor,
+    e: Entity<'file>,
+    floors: *mut Floor<'file>,
     n: i32,
 ) -> bool {
     let door: bool = door_item(e);
     let window: bool = window_item(e);
-    let fill: *mut Item = (if (door as i32) != 0 || (window as i32) != 0 {
+    let fill: Entity<'file> = (if (door as i32) != 0 || (window as i32) != 0 {
         e
     } else {
-        null_mut::<Item>()
+        Entity::default()
     });
-    let opening: *mut Item = if !fill.is_null() { (*fill).opening } else { e };
-    let anchor: *mut Item = (if !opening.is_null() && (wall_entity((*opening).wall) as i32) != 0 {
-        (*opening).wall
+    let opening: Entity<'file> = if !fill.is_null() {
+        fill.link(Relation::Opening)
     } else {
-        null_mut::<Item>()
-    });
+        e
+    };
+    let anchor: Entity<'file> =
+        (if !opening.is_null() && (wall_entity(opening.link(Relation::Wall)) as i32) != 0 {
+            opening.link(Relation::Wall)
+        } else {
+            Entity::default()
+        });
     let mut wall: *mut Json = if !anchor.is_null() {
-        (*anchor).obj
+        anchor.object()
     } else {
         null_mut::<Json>()
     };
@@ -9597,10 +9688,7 @@ unsafe fn import_opening(
     if !fill.is_null() && (!ok || g.n() == 0) {
         let old: Frame = if (ok as i32) != 0 { g.f } else { IDENTITY };
         if read_geometry(s, fill, &mut g) {
-            if (ok as i32) != 0
-                && g.n() == 0
-                && (eq(arg(fill, 5), c"$".as_ptr().cast_mut()) as i32) != 0
-            {
+            if (ok as i32) != 0 && g.n() == 0 && (eq(arg(fill, 5), c"$") as i32) != 0 {
                 g.f = {
                     let value = old;
                     g.body = value;
@@ -9617,7 +9705,7 @@ unsafe fn import_opening(
         }
     }
     if !ok || {
-        let place = &raw mut (*s).vertices;
+        let place = &raw mut s.vertices;
         *place = (*place) + g.n();
         *place
     } > 100000
@@ -9641,8 +9729,8 @@ unsafe fn import_opening(
         })
     };
     let size: Extents = extents(&g.points, u);
-    let mut width: f64 = real(arg(fill, 9)) * (*s).scale;
-    let mut height: f64 = real(arg(fill, 8)) * (*s).scale;
+    let mut width: f64 = real(arg(fill, 9)) * s.scale;
+    let mut height: f64 = real(arg(fill, 8)) * s.scale;
     if width <= 0.0f64 {
         width = size.width;
     }
@@ -9655,10 +9743,7 @@ unsafe fn import_opening(
     let mut sill: f64 = g.body.start.z - (*l).elevation;
     if fill.is_null()
         && (height < 60.0f64 || sill >= 6.0f64)
-        && !eq(
-            arg((*s).application, 2),
-            c"'Open Architect'".as_ptr().cast_mut(),
-        )
+        && !eq(arg(s.application, 2), c"'Open Architect'")
     {
         return false;
     }
@@ -9736,13 +9821,7 @@ unsafe fn import_opening(
         c"offset".as_ptr().cast_mut(),
         clamp(offset, 0.0f64, span),
     );
-    if !window
-        && fabs(sill) < 3.0f64
-        && !eq(
-            arg((*s).application, 2),
-            c"'Open Architect'".as_ptr().cast_mut(),
-        )
-    {
+    if !window && fabs(sill) < 3.0f64 && !eq(arg(s.application, 2), c"'Open Architect'") {
         sill = 0.0f64;
     }
     setnum(o, c"sill".as_ptr().cast_mut(), fmax(0.0f64, sill));
@@ -9767,28 +9846,23 @@ unsafe fn import_opening(
         placement(s, &raw mut f, link_to(s, fill, 5), 0);
         let swing: bool = dot(flat(f.y), perp(u)) < 0.0f64;
         setbool(o, c"swingRight".as_ptr().cast_mut(), swing);
-        let mut op: *mut Token = arg(fill, 11);
-        if op.is_null()
-            || (eq(op, c"$".as_ptr().cast_mut()) as i32) != 0
-            || (eq(op, c".NOTDEFINED.".as_ptr().cast_mut()) as i32) != 0
-        {
+        let mut op: Value<'file> = arg(fill, 11);
+        if op.is_null() || (eq(op, c"$") as i32) != 0 || (eq(op, c".NOTDEFINED.") as i32) != 0 {
             op = arg(fill, 10);
         }
-        if (op.is_null()
-            || (eq(op, c"$".as_ptr().cast_mut()) as i32) != 0
-            || (eq(op, c".NOTDEFINED.".as_ptr().cast_mut()) as i32) != 0)
-            && !(*fill).instance_type.is_null()
+        if (op.is_null() || (eq(op, c"$") as i32) != 0 || (eq(op, c".NOTDEFINED.") as i32) != 0)
+            && !fill.link(Relation::InstanceType).is_null()
         {
             op = arg(
-                (*fill).instance_type,
-                if (isa((*fill).instance_type, c"IFCDOORSTYLE".as_ptr().cast_mut()) as i32) != 0 {
+                fill.link(Relation::InstanceType),
+                if (isa(fill.link(Relation::InstanceType), c"IFCDOORSTYLE") as i32) != 0 {
                     8
                 } else {
                     10
                 },
             );
         }
-        let operation0 = token_text(op);
+        let operation0 = op.text();
         if operation0.len() < 128 {
             if contains_term(operation0, b"LEFT|RIGHT") {
                 setbool(
@@ -9807,32 +9881,30 @@ unsafe fn import_opening(
     }
     read_design(s, e, o, OPENING_DESIGN);
     if !opening.is_null() {
-        (*opening).consumed = true;
+        opening.set_consumed(true);
     }
     return true;
 }
 
-unsafe fn furnishing(e: *mut Item) -> bool {
-    if (isa(e, c"IFCFLOWTERMINAL".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCBEAM".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCBEAMSTANDARDCASE".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCSYSTEMFURNITUREELEMENT".as_ptr().cast_mut()) as i32) != 0
+unsafe fn furnishing<'file>(e: Entity<'file>) -> bool {
+    if (isa(e, c"IFCFLOWTERMINAL") as i32) != 0
+        || (isa(e, c"IFCBEAM") as i32) != 0
+        || (isa(e, c"IFCBEAMSTANDARDCASE") as i32) != 0
+        || (isa(e, c"IFCSYSTEMFURNITUREELEMENT") as i32) != 0
     {
         return true;
     }
-    CLASSES
-        .iter()
-        .any(|rule| isa(e, rule.entity.as_ptr().cast_mut()))
+    CLASSES.iter().any(|rule| isa(e, rule.entity))
 }
 
-unsafe fn omit_item(s: *mut Step, e: *mut Item) {
-    if (*e).consumed {
+unsafe fn omit_item<'file>(s: &mut Step<'file>, e: Entity<'file>) {
+    if e.consumed() {
         return;
     }
-    (*e).consumed = true;
-    let name = token_text(&raw const (*e).type_);
-    record_omission(&mut (*s).omissions, name);
-    (*s).rejected += 1;
+    e.set_consumed(true);
+    let name = e.kind();
+    record_omission(&mut s.omissions, name);
+    s.rejected += 1;
 }
 
 fn record_omission(omissions: &mut Vec<(String, i32)>, name: &[u8]) {
@@ -9850,12 +9922,12 @@ fn record_omission(omissions: &mut Vec<(String, i32)>, name: &[u8]) {
     }
 }
 
-unsafe fn is_opening(e: *mut Item) -> bool {
-    return (isa(e, c"IFCOPENINGELEMENT".as_ptr().cast_mut()) as i32) != 0
-        || (isa(e, c"IFCOPENINGSTANDARDCASE".as_ptr().cast_mut()) as i32) != 0;
+unsafe fn is_opening<'file>(e: Entity<'file>) -> bool {
+    return (isa(e, c"IFCOPENINGELEMENT") as i32) != 0
+        || (isa(e, c"IFCOPENINGSTANDARDCASE") as i32) != 0;
 }
 
-unsafe fn convert(s: *mut Step, p: *mut Json, skipped: &mut i32) -> bool {
+unsafe fn convert<'file>(s: &mut Step<'file>, p: *mut Json, skipped: &mut i32) -> bool {
     let mut floors: [Floor; 256] = [Floor::default(); 256];
     setnum(p, c"version".as_ptr().cast_mut(), 2.0f64);
     put(p, c"walls".as_ptr().cast_mut(), node(ARRAY));
@@ -9872,7 +9944,7 @@ unsafe fn convert(s: *mut Step, p: *mut Json, skipped: &mut i32) -> bool {
         let mut i: i32 = 0;
         'cycle1: while i < item_count(s) {
             {
-                let e: *mut Item = item_at(s, i);
+                let e: Entity<'file> = item_at(s, i);
                 if !wall_entity(e) {
                     {
                         i += 1;
@@ -9883,7 +9955,7 @@ unsafe fn convert(s: *mut Step, p: *mut Json, skipped: &mut i32) -> bool {
                     products += 1;
                     products
                 } > MAX_PRODUCTS
-                    || (*s).budget == 0
+                    || s.budget.exhausted()
                 {
                     return false;
                 }
@@ -9901,10 +9973,10 @@ unsafe fn convert(s: *mut Step, p: *mut Json, skipped: &mut i32) -> bool {
                     omit_item(s, e);
                     *skipped += 1;
                 } else {
-                    (*e).consumed = true;
+                    e.set_consumed(true);
                 }
                 if {
-                    let place = &raw mut (*s).vertices;
+                    let place = &raw mut s.vertices;
                     *place = (*place) + g.n();
                     *place
                 } > 100000
@@ -9923,16 +9995,16 @@ unsafe fn convert(s: *mut Step, p: *mut Json, skipped: &mut i32) -> bool {
         let mut i: i32 = 0;
         'cycle2: while i < item_count(s) {
             {
-                let e: *mut Item = item_at(s, i);
+                let e: Entity<'file> = item_at(s, i);
                 let slab: bool = slab_type(e);
-                let stair: bool = (isa(e, c"IFCSTAIR".as_ptr().cast_mut()) as i32) != 0
-                    || (isa(e, c"IFCRAMP".as_ptr().cast_mut()) as i32) != 0
+                let stair: bool = (isa(e, c"IFCSTAIR") as i32) != 0
+                    || (isa(e, c"IFCRAMP") as i32) != 0
                     || ((slab as i32) != 0
-                        && (eq(arg(e, 8), c".LANDING.".as_ptr().cast_mut()) as i32) != 0
-                        && !isa((*e).parent, c"IFCSTAIR".as_ptr().cast_mut()));
-                let fence: bool = (isa(e, c"IFCRAILING".as_ptr().cast_mut()) as i32) != 0
-                    && (eq(arg(e, 4), c"'FENCE'".as_ptr().cast_mut()) as i32) != 0;
-                if ((*e).consumed as i32) != 0
+                        && (eq(arg(e, 8), c".LANDING.") as i32) != 0
+                        && !isa(e.link(Relation::Parent), c"IFCSTAIR"));
+                let fence: bool =
+                    (isa(e, c"IFCRAILING") as i32) != 0 && (eq(arg(e, 4), c"'FENCE'") as i32) != 0;
+                if (e.consumed() as i32) != 0
                     || (!slab && !stair && !fence && !pad_type(e) && !furnishing(e))
                 {
                     {
@@ -9944,13 +10016,13 @@ unsafe fn convert(s: *mut Step, p: *mut Json, skipped: &mut i32) -> bool {
                     products += 1;
                     products
                 } > MAX_PRODUCTS
-                    || (*s).budget == 0
-                    || (*s).vertices > 100000
+                    || s.budget.exhausted()
+                    || s.vertices > 100000
                 {
                     return false;
                 }
-                if (isa((*e).parent, c"IFCSTAIR".as_ptr().cast_mut()) as i32) != 0
-                    || (isa((*e).parent, c"IFCRAMP".as_ptr().cast_mut()) as i32) != 0
+                if (isa(e.link(Relation::Parent), c"IFCSTAIR") as i32) != 0
+                    || (isa(e.link(Relation::Parent), c"IFCRAMP") as i32) != 0
                 {
                     {
                         i += 1;
@@ -9958,7 +10030,7 @@ unsafe fn convert(s: *mut Step, p: *mut Json, skipped: &mut i32) -> bool {
                     }
                 }
                 if fence {
-                    (*e).consumed = import_fence(s, p, e);
+                    e.set_consumed(import_fence(s, p, e));
                     {
                         i += 1;
                         continue 'cycle2;
@@ -9972,7 +10044,7 @@ unsafe fn convert(s: *mut Step, p: *mut Json, skipped: &mut i32) -> bool {
                     }
                 }
                 if {
-                    let place = &raw mut (*s).vertices;
+                    let place = &raw mut s.vertices;
                     *place = (*place) + g.n();
                     *place
                 } > 100000
@@ -9981,22 +10053,21 @@ unsafe fn convert(s: *mut Step, p: *mut Json, skipped: &mut i32) -> bool {
                 }
                 let l: *mut Floor = floor_of(e, &raw mut floors as *mut Floor, n, g.body.start.z);
                 if stair {
-                    (*e).consumed = import_stair(s, p, e, l);
+                    e.set_consumed(import_stair(s, p, e, l));
                 } else if g.n() >= 3 {
-                    (*e).consumed = (if (slab as i32) != 0 {
-                        (import_slab(s, p, e, &g, l) as i32)
-                    } else {
-                        (if (pad_type(e) as i32) != 0 {
-                            (import_pier(s, p, e, &g, l) as i32)
+                    e.set_consumed(
+                        (if (slab as i32) != 0 {
+                            (import_slab(s, p, e, &g, l) as i32)
                         } else {
-                            (import_object(p, e, &g, l) as i32)
-                        })
-                    }) != 0;
+                            (if (pad_type(e) as i32) != 0 {
+                                (import_pier(s, p, e, &g, l) as i32)
+                            } else {
+                                (import_object(p, e, &g, l) as i32)
+                            })
+                        }) != 0,
+                    );
                 }
-                if !(*e).consumed
-                    && !(*e).contained
-                    && !isa((*e).parent, c"IFCROOF".as_ptr().cast_mut())
-                {
+                if !e.consumed() && !e.contained() && !isa(e.link(Relation::Parent), c"IFCROOF") {
                     omit_item(s, e);
                 }
             }
@@ -10010,11 +10081,11 @@ unsafe fn convert(s: *mut Step, p: *mut Json, skipped: &mut i32) -> bool {
         let mut i: i32 = 0;
         'cycle3: while i < item_count(s) {
             {
-                let e: *mut Item = item_at(s, i);
-                if !isa(e, c"IFCSPACE".as_ptr().cast_mut())
+                let e: Entity<'file> = item_at(s, i);
+                if !isa(e, c"IFCSPACE")
                     && !door_item(e)
                     && !window_item(e)
-                    && !((is_opening(e) as i32) != 0 && (*e).fill.is_null())
+                    && !((is_opening(e) as i32) != 0 && e.link(Relation::Fill).is_null())
                 {
                     {
                         i += 1;
@@ -10025,15 +10096,15 @@ unsafe fn convert(s: *mut Step, p: *mut Json, skipped: &mut i32) -> bool {
                     products += 1;
                     products
                 } > MAX_PRODUCTS
-                    || (*s).budget == 0
-                    || (*s).vertices > 100000
+                    || s.budget.exhausted()
+                    || s.vertices > 100000
                 {
                     ok = false;
                     break 'cycle3;
                 }
-                if !isa(e, c"IFCSPACE".as_ptr().cast_mut()) {
-                    (*e).consumed = import_opening(s, p, e, &raw mut floors as *mut Floor, n);
-                    if !(*e).consumed {
+                if !isa(e, c"IFCSPACE") {
+                    e.set_consumed(import_opening(s, p, e, &raw mut floors as *mut Floor, n));
+                    if !e.consumed() {
                         *skipped += 1;
                     }
                 } else {
@@ -10044,11 +10115,11 @@ unsafe fn convert(s: *mut Step, p: *mut Json, skipped: &mut i32) -> bool {
                         let j: i32 = l.offset_from(&raw mut floors as *mut Floor) as i32;
                         let found =
                             rooms[j as usize].get_or_insert_with(|| detect(p, id((*l).data)));
-                        (*s).vertices += g.n();
-                        (*e).consumed = import_space(s, p, e, &g, l, found);
+                        s.vertices += g.n();
+                        e.set_consumed(import_space(s, p, e, &g, l, found));
                     }
                 }
-                if !(*e).consumed {
+                if !e.consumed() {
                     omit_item(s, e);
                 }
             }
@@ -10058,7 +10129,7 @@ unsafe fn convert(s: *mut Step, p: *mut Json, skipped: &mut i32) -> bool {
     for found in rooms.iter_mut().flatten() {
         free_faces(found);
     }
-    if !ok || (*s).budget == 0 || (*s).vertices > 100000 {
+    if !ok || s.budget.exhausted() || s.vertices > 100000 {
         return false;
     }
     let mut decks: i32 = count(get(p, c"decks".as_ptr().cast_mut()));
@@ -10076,12 +10147,12 @@ unsafe fn convert(s: *mut Step, p: *mut Json, skipped: &mut i32) -> bool {
         let mut i: i32 = 0;
         'cycle6: while i < item_count(s) {
             {
-                let e: *mut Item = item_at(s, i);
-                if ((*e).consumed as i32) != 0
-                    || !(*e).contained
-                    || (isa(e, c"IFCBUILDINGSTOREY".as_ptr().cast_mut()) as i32) != 0
-                    || (isa(e, c"IFCSITE".as_ptr().cast_mut()) as i32) != 0
-                    || (isa(e, c"IFCBUILDING".as_ptr().cast_mut()) as i32) != 0
+                let e: Entity<'file> = item_at(s, i);
+                if (e.consumed() as i32) != 0
+                    || !e.contained()
+                    || (isa(e, c"IFCBUILDINGSTOREY") as i32) != 0
+                    || (isa(e, c"IFCSITE") as i32) != 0
+                    || (isa(e, c"IFCBUILDING") as i32) != 0
                     || (is_opening(e) as i32) != 0
                 {
                     {
@@ -10089,8 +10160,8 @@ unsafe fn convert(s: *mut Step, p: *mut Json, skipped: &mut i32) -> bool {
                         continue 'cycle6;
                     }
                 }
-                if (isa(e, c"IFCRAILING".as_ptr().cast_mut()) as i32) != 0
-                    && (eq(arg(e, 4), c"'Deck Rail'".as_ptr().cast_mut()) as i32) != 0
+                if (isa(e, c"IFCRAILING") as i32) != 0
+                    && (eq(arg(e, 4), c"'Deck Rail'") as i32) != 0
                     && decks != 0
                 {
                     {
@@ -10098,8 +10169,8 @@ unsafe fn convert(s: *mut Step, p: *mut Json, skipped: &mut i32) -> bool {
                         continue 'cycle6;
                     }
                 }
-                if (isa(e, c"IFCSTAIR".as_ptr().cast_mut()) as i32) != 0
-                    && (eq(arg(e, 2), c"'Deck Steps'".as_ptr().cast_mut()) as i32) != 0
+                if (isa(e, c"IFCSTAIR") as i32) != 0
+                    && (eq(arg(e, 2), c"'Deck Steps'") as i32) != 0
                     && decks != 0
                 {
                     {
@@ -10155,25 +10226,22 @@ fn import_text<const N: usize>(value: &CStr, fallback: &CStr) -> String {
     String::from_utf16_lossy(wide_content(&buffer))
 }
 
-/// # Safety
-/// Item and token pointers must belong to the live source document.
-unsafe fn import_heading(s: *mut Step) -> ImportHeading {
+/// Copy display labels before releasing the input file.
+fn import_heading(s: &Step<'_>) -> ImportHeading {
     let mut schema = [0i8; 1024];
     let mut name = [0i8; 1024];
     let mut program = [0i8; 1024];
     let mut version = [0i8; 1024];
-    // SAFETY: labels are copied into private, terminated buffers before
-    // the step or its backing source can be released.
-    unsafe {
-        label(nth(nth(header_value(s, (*s).schema), 0), 0), &mut schema);
-        label(arg((*s).project, 5), &mut name);
+    {
+        label(nth(nth(s.header(true), 0), 0), &mut schema);
+        label(arg(s.project, 5), &mut name);
         if name[0] == 0 {
-            label(arg((*s).project, 2), &mut name)
+            label(arg(s.project, 2), &mut name)
         }
-        label(arg((*s).application, 2), &mut program);
-        label(arg((*s).application, 1), &mut version);
+        label(arg(s.application, 2), &mut program);
+        label(arg(s.application, 1), &mut version);
         if program[0] == 0 {
-            let names = header_value(s, (*s).header);
+            let names = s.header(false);
             label(nth(names, 5), &mut program);
             if program[0] == 0 {
                 label(nth(names, 4), &mut program)
@@ -10200,7 +10268,12 @@ unsafe fn import_heading(s: *mut Step) -> ImportHeading {
     }
 }
 
-fn import_report(s: &Step, drawing: PlanRef<'_>, heading: ImportHeading, out: &mut [u16; 2048]) {
+fn import_report(
+    s: &Step<'_>,
+    drawing: PlanRef<'_>,
+    heading: ImportHeading,
+    out: &mut [u16; 2048],
+) {
     use std::fmt::Write as _;
     let ImportHeading {
         title,
@@ -10303,25 +10376,18 @@ pub(crate) unsafe fn import_ifc(
 ) -> Option<json::Owned> {
     *skipped = 0;
     let path = OsString::from_wide(path);
-    // The token table borrows the text until conversion and reporting finish.
+    // Tokens and relationships cannot outlive this source.
     let source = read_source(path.as_ref())?;
     let index = part21::parse(&source)?;
-    let mut s = Step {
-        items: index.items,
-        values: index.values,
-        header: index.header,
-        schema: index.schema,
-        budget: 6_000_000,
-        ..Default::default()
-    };
+    let mut s = Step::start(&index, 6_000_000);
     let mut plan = json::Owned::empty_object();
-    // SAFETY: the scanned arrays and source stay live and the fresh plan
-    // is private throughout conversion. Failed conversions drop it here.
-    if !unsafe { convert(&raw mut s, plan.as_mut_ptr(), skipped) } {
+    // SAFETY: the fresh plan is private throughout conversion. Failed
+    // conversions drop it here, after all temporary rows are retired.
+    if !unsafe { convert(&mut s, plan.as_mut_ptr(), skipped) } {
         return None;
     }
     if let Some(out) = summary {
-        let heading = unsafe { import_heading(&raw mut s) };
+        let heading = import_heading(&s);
         import_report(&s, plan.view(), heading, out);
     }
     Some(plan)
@@ -10458,20 +10524,17 @@ mod tests {
     }
 
     /// Write a value back in its shortest form.
-    fn show(list: &[Token]) -> String {
-        let text = unsafe { token_text(&list[0]) };
+    fn show(value: Value<'_>) -> String {
+        let text = value.text();
         let mut out = String::from_utf8(text.to_vec()).unwrap();
-        let children: Vec<String> = part21::children(list)
-            .map(|i| show(&list[i..i + list[i].span as usize]))
-            .collect();
+        let children: Vec<_> = value.children().map(show).collect();
         if !children.is_empty() || text.is_empty() {
-            out += &format!("({})", children.join(","));
+            out += &format!("({})", children.join(","))
         }
         out
     }
-
     fn show_at(index: &part21::Index, start: usize) -> String {
-        show(&index.values[start..start + index.values[start].span as usize])
+        show(Value::at(index.source, &index.values, start))
     }
 
     fn label_of(text: &[u8]) -> String {
@@ -10532,6 +10595,37 @@ mod tests {
         }
         assert_eq!(step.omissions.len(), 25);
         assert_eq!(step.omissions[24].0, "Other");
+    }
+
+    #[test]
+    fn token_views_and_links_are_confined_to_one_file() {
+        let source = file("", "#1=IFCPROJECT(#2);#2=IFCWALL((42.,9.),$);");
+        let first = part21::parse(&source).unwrap();
+        let other = part21::parse(&source).unwrap();
+        let step = Step::start(&first, 2);
+        let project = step.item(0);
+        let wall = link_to(&step, project, 0);
+        assert_eq!(wall, step.item(1));
+        assert_eq!(wall.number(), 2);
+        assert_eq!(real(nth(arg(wall, 0), 1)), 9.);
+        project.connect(Relation::Wall, wall);
+        assert_eq!(project.link(Relation::Wall), wall);
+        project.connect(Relation::Wall, Entity::at(&other, 1));
+        assert!(project.link(Relation::Wall).is_null());
+        assert!(step.item(-1).is_null());
+        assert!(step.item(i32::MAX).is_null());
+        assert!(association(&step, i32::MIN).set.is_null());
+        assert!(association(&step, 1).set.is_null());
+        let too_long = Token {
+            start: 0,
+            end: u32::MAX,
+            span: 2,
+        };
+        assert!(too_long.text(&source).is_empty());
+        assert!(Value::at(&source, &[too_long], 0).is_null());
+        assert!(Value::at(&source, &first.values, usize::MAX).is_null());
+        assert!(Token::new(0, usize::MAX, 1).is_none());
+        assert_eq!(size_of::<Token>(), 12);
     }
 
     #[test]
@@ -10607,32 +10701,29 @@ mod tests {
     fn follow_references_within_budget() {
         let source = file("", "#30=C(#10,#99,#1x);#10=A((1,2),'b',IFCREAL(2.5));");
         let index = part21::parse(&source).unwrap();
-        let mut s = Step {
-            items: index.items,
-            values: index.values,
-            budget: 3,
-            ..Default::default()
-        };
-        let s = &raw mut s;
-        unsafe {
+        let mut state = Step::start(&index, 3);
+        let s = &mut state;
+        {
             assert_eq!(item_count(s), 2);
             let (a, c) = (item_at(s, 0), item_at(s, 1));
-            assert!(isa(a, c"a".as_ptr().cast_mut()));
+            assert!(isa(a, c"a"));
             assert_eq!(link_to(s, c, 0), a);
             assert!(link_to(s, c, 1).is_null());
             assert!(link_to(s, c, 2).is_null());
-            assert_eq!((*s).budget, 0);
+            assert!(s.budget.exhausted());
             assert!(link_to(s, c, 0).is_null());
-            assert!(arg(c, 3).is_null() && arg(c, -1).is_null() && arg(null_mut(), 0).is_null());
+            assert!(
+                arg(c, 3).is_null() && arg(c, -1).is_null() && arg(Entity::default(), 0).is_null()
+            );
             assert_eq!(real(nth(arg(a, 0), 1)), 2.0);
             assert_eq!(real(arg(a, 2)), 2.5);
-            assert!(eq(arg(a, 1), c"'B'".as_ptr().cast_mut()));
-            assert!(!eq(null_mut(), c"".as_ptr().cast_mut()));
+            assert!(eq(arg(a, 1), c"'B'"));
+            assert!(!eq(Value::default(), c""));
             let mut name = [1; 1024];
             label(arg(a, 1), &mut name);
             assert_eq!(name[..3], [98, 0, 0]);
             assert_eq!(name[1023], 0);
-            assert!(header_value(s, (*s).header).is_null());
+            assert!(s.header(false).is_null());
         }
     }
 
