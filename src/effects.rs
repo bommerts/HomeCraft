@@ -747,52 +747,52 @@ pub extern "C" fn draw_reflections(eye: V3) {
     let scale = fmin(1.0, (size as f64) / fmax(vp[2] as f64, vp[3] as f64));
     let w = fmax(1.0, (vp[2] as f64) * scale) as i32;
     let h = fmax(1.0, (vp[3] as f64) * scale) as i32;
-    glPushAttrib(1048575);
-    glViewport(0, 0, w, h);
-    let mut reflections = Vec::with_capacity(6);
-    for m in &book.items {
-        if reflections.len() >= 6 {
-            break;
+    let Some(reflections) = gl::draw_layer(gl::Layer::Scene, || {
+        glViewport(0, 0, w, h);
+        let mut reflections = Vec::with_capacity(6);
+        for m in &book.items {
+            if reflections.len() >= 6 {
+                break;
+            }
+            if m.area < 16.0 {
+                continue;
+            }
+            let Some(texture) = gl::FrameTexture::create(size) else {
+                continue;
+            };
+            let (plane, matrix) = reflection(m.normal, m.k, eye);
+            if !gl::reflected(&matrix, &plane, list) {
+                continue;
+            }
+            glCopyTexSubImage2D(3553, 0, 0, 0, 0, 0, w, h);
+            reflections.push((m, texture));
         }
-        if m.area < 16.0 {
-            continue;
-        }
-        let Some(texture) = gl::FrameTexture::create(size) else {
-            continue;
-        };
-        let (plane, matrix) = reflection(m.normal, m.k, eye);
-        glPushMatrix();
-        gl::reflection(&matrix, &plane);
-        glEnable(12288);
-        glClear(16384 | 256);
+        reflections
+    }) else {
         glCallList(list);
-        glDisable(12288);
-        glPopMatrix();
-        glCopyTexSubImage2D(3553, 0, 0, 0, 0, 0, w, h);
-        reflections.push((m, texture));
-    }
-    glPopAttrib();
+        return;
+    };
     glClear(16384 | 256);
     glCallList(list);
-    glPushAttrib(1048575);
-    glEnable(3553);
-    glDisable(2896);
-    glDisable(3042);
-    glColor3ub(232, 231, 228);
-    glDepthFunc(515);
-    glEnable(32823);
-    glPolygonOffset(-1.0, -1.0);
-    for (m, texture) in reflections {
-        texture.bind();
-        glBegin(4);
-        for &p in m.faces.iter().flatten() {
-            let (s, t, q) = mirror_coords(p, &model, &proj, w, h, size);
-            glTexCoord4d(s, t, 0.0, q);
-            glVertex3d(p.x, p.y, p.z);
+    gl::draw_layer(gl::Layer::Scene, || {
+        glEnable(3553);
+        glDisable(2896);
+        glDisable(3042);
+        glColor3ub(232, 231, 228);
+        glDepthFunc(515);
+        glEnable(32823);
+        glPolygonOffset(-1.0, -1.0);
+        for (m, texture) in reflections {
+            texture.bind();
+            glBegin(4);
+            for &p in m.faces.iter().flatten() {
+                let (s, t, q) = mirror_coords(p, &model, &proj, w, h, size);
+                glTexCoord4d(s, t, 0.0, q);
+                glVertex3d(p.x, p.y, p.z);
+            }
+            glEnd();
         }
-        glEnd();
-    }
-    glPopAttrib();
+    });
 }
 
 /// Settings for one frame. The pixel buffers are passed separately so that the
@@ -1455,27 +1455,17 @@ pub(crate) fn show_image(pixels: &[u32], width: i32, height: i32, sx: f64, sy: f
     if !gl::is_current() || gl::pixel_count(width, height) != Some(pixels.len()) {
         return false;
     }
-    glPushAttrib(1048575);
-    glDisable(2929);
-    glDisable(2896);
-    glDisable(3042);
-    glDisable(3008);
-    glDisable(3553);
-    glMatrixMode(5889);
-    glPushMatrix();
-    glLoadIdentity();
-    glMatrixMode(5888);
-    glPushMatrix();
-    glLoadIdentity();
-    glRasterPos2d(-1.0, if sy < 0.0 { 1.0 } else { -1.0 });
-    glPixelZoom(sx as f32, sy as f32);
-    let shown = gl::draw_pixels(width, height, pixels);
-    glPopMatrix();
-    glMatrixMode(5889);
-    glPopMatrix();
-    glMatrixMode(5888);
-    glPopAttrib();
-    shown
+    gl::draw_layer(gl::Layer::Image, || {
+        glDisable(2929);
+        glDisable(2896);
+        glDisable(3042);
+        glDisable(3008);
+        glDisable(3553);
+        glRasterPos2d(-1., if sy < 0. { 1. } else { -1. });
+        glPixelZoom(sx as f32, sy as f32);
+        gl::draw_pixels(width, height, pixels)
+    })
+    .unwrap_or(false)
 }
 
 /// # Safety

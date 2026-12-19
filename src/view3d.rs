@@ -1449,89 +1449,71 @@ unsafe fn minimap() {
     if map.is_none() && !walker_locked() {
         return;
     }
-    glPushAttrib(((((((8192 | 1) | 16384) | 8) | 4096) | 4) | 524288) as u32);
-    glDisable(2896u32);
-    glDisable(2929u32);
-    glDisable(2884u32);
-    glDisable(3553u32);
-    glDisable(3042u32);
-    glDisable(2912u32);
-    glPolygonMode(1032u32, 6914u32);
-    glMatrixMode(5889u32);
-    glPushMatrix();
-    glLoadIdentity();
-    glOrtho(
-        0.0f64,
-        app().width.get() as f64,
-        app().height.get() as f64,
-        0.0f64,
-        -1i32 as f64,
-        1.0f64,
-    );
-    glMatrixMode(5888u32);
-    glPushMatrix();
-    glLoadIdentity();
-    if let Some(map) = map {
-        glEnable(3089u32);
-        glScissor(inset, inset, w, h);
-        glRasterPos2i(inset, app().height.get() - inset);
-        gl::draw_pixels(w, h, &map.pixels);
-        glTranslated(
-            (inset as f64) + (w as f64) * 0.5f64 + delta.x,
-            (((app().height.get() - inset) as f64) - (h as f64) * 0.5f64) + delta.y,
-            0.0f64,
-        );
-        glScaled(factor, factor, 1.0f64);
-        glRotated(
-            ((-app().yaw.get()) * 180.0f64) / 3.141592653589793f64,
-            0.0f64,
-            0.0f64,
-            1.0f64,
-        );
-        glEnable(3042u32);
-        glBlendFunc(770u32, 771u32);
-        glColor4ub(224u8, 85u8, 47u8, 46u8);
-        glBegin(6u32);
-        glVertex2i(0, 0);
-        {
-            let mut i: i32 = -12i32;
-            while i <= 12 {
-                glVertex2d(
-                    60.0f64 * sin((i as f64) / 24.0f64),
-                    (-60i32 as f64) * cos((i as f64) / 24.0f64),
-                );
-                i += 1;
+    let (width, height) = (app().width.get(), app().height.get());
+    let locked = walker_locked();
+    let yaw = app().yaw.get();
+    gl::draw_layer(gl::Layer::Map { width, height }, || {
+        glDisable(2896);
+        glDisable(2929);
+        glDisable(2884);
+        glDisable(3553);
+        glDisable(3042);
+        glDisable(2912);
+        glPolygonMode(1032, 6914);
+        if let Some(map) = map {
+            glEnable(3089u32);
+            glScissor(inset, inset, w, h);
+            glRasterPos2i(inset, height - inset);
+            gl::draw_pixels(w, h, &map.pixels);
+            glTranslated(
+                (inset as f64) + (w as f64) * 0.5f64 + delta.x,
+                (((height - inset) as f64) - (h as f64) * 0.5f64) + delta.y,
+                0.0f64,
+            );
+            glScaled(factor, factor, 1.0f64);
+            glRotated(
+                ((-yaw) * 180.0f64) / 3.141592653589793f64,
+                0.0f64,
+                0.0f64,
+                1.0f64,
+            );
+            glEnable(3042u32);
+            glBlendFunc(770u32, 771u32);
+            glColor4ub(224u8, 85u8, 47u8, 46u8);
+            glBegin(6u32);
+            glVertex2i(0, 0);
+            {
+                let mut i: i32 = -12i32;
+                while i <= 12 {
+                    glVertex2d(
+                        60.0f64 * sin((i as f64) / 24.0f64),
+                        (-60i32 as f64) * cos((i as f64) / 24.0f64),
+                    );
+                    i += 1;
+                }
             }
+            glEnd();
+            glDisable(3042u32);
+            glColor3ub(224u8, 85u8, 47u8);
+            glBegin(4u32);
+            glVertex2i(0, -10i32);
+            glVertex2i(-6i32, 6);
+            glVertex2i(6, 6);
+            glEnd();
+            glDisable(3089u32);
         }
-        glEnd();
-        glDisable(3042u32);
-        glColor3ub(224u8, 85u8, 47u8);
-        glBegin(4u32);
-        glVertex2i(0, -10i32);
-        glVertex2i(-6i32, 6);
-        glVertex2i(6, 6);
-        glEnd();
-        glDisable(3089u32);
-    }
-    if walker_locked() {
-        glLoadIdentity();
-        glTranslated(
-            (app().width.get() as f64) * 0.5f64,
-            (app().height.get() as f64) * 0.5f64,
-            0.0f64,
-        );
-        glScaled(factor, factor, 1.0f64);
-        glColor3ub(35u8, 35u8, 35u8);
-        glRecti(-6i32, -2i32, 6, 2);
-        glRecti(-2i32, -6i32, 2, 6);
-        glColor3ub(255u8, 255u8, 255u8);
-        glRecti(-5i32, -1i32, 5, 1);
-        glRecti(-1i32, -5i32, 1, 5);
-    }
-    glPopMatrix();
-    glMatrixMode(5889u32);
-    glPopMatrix();
-    glPopAttrib();
+        if locked {
+            glLoadIdentity();
+            glTranslated((width as f64) * 0.5f64, (height as f64) * 0.5f64, 0.0f64);
+            glScaled(factor, factor, 1.0f64);
+            glColor3ub(35u8, 35u8, 35u8);
+            glRecti(-6i32, -2i32, 6, 2);
+            glRecti(-2i32, -6i32, 2, 6);
+            glColor3ub(255u8, 255u8, 255u8);
+            glRecti(-5i32, -1i32, 5, 1);
+            glRecti(-1i32, -5i32, 1, 5);
+        }
+    });
 }
 
 #[no_mangle]
@@ -1843,56 +1825,56 @@ fn draw_room_cards(walk: bool) {
         y: m[5],
         z: m[9],
     };
-    glPushAttrib(1048575u32);
-    glDisable(2896u32);
-    glDisable(2884u32);
-    glDepthMask(0u8);
-    glEnable(3553u32);
-    glEnable(3042u32);
-    glBlendFunc(770u32, 771u32);
-    glColor4ub(255u8, 255u8, 255u8, 255u8);
-    for index in (0..count).rev() {
-        let Some(mut card) = gl::card(index) else {
-            continue;
-        };
-        card.screen = Bounds::default();
-        card.through = !walk && app().level.get() == card.floor;
-        if card.through {
-            glDisable(2929);
-        } else {
-            glEnable(2929);
-        }
-        glBindTexture(3553, card.texture);
-        let a = times(u, card.half.x);
-        let b = times(v0, card.half.y);
-        let left = plus(card.center, times(a, -1.0));
-        let right = plus(card.center, a);
-        let q = [
-            plus(left, b),
-            plus(right, b),
-            plus(right, times(b, -1.0)),
-            plus(left, times(b, -1.0)),
-        ];
-        glBegin(7);
-        for (i, point) in q.iter().enumerate() {
-            glTexCoord2i(i32::from(i == 1 || i == 2), i32::from(i >= 2));
-            glVertex3d(point.x, point.y, point.z);
-        }
-        glEnd();
-        for point in [q[0], q[2]] {
-            if let Some(screen) = gl::project(point, &m, &p, &viewport) {
-                if (0.0..=1.0).contains(&screen.z) {
-                    card.depth = screen.z;
-                    geometry::grow(
-                        &mut card.screen,
-                        v(screen.x, f64::from(viewport[3]) - screen.y),
-                    );
+    gl::draw_layer(gl::Layer::Scene, || {
+        glDisable(2896u32);
+        glDisable(2884u32);
+        glDepthMask(0u8);
+        glEnable(3553u32);
+        glEnable(3042u32);
+        glBlendFunc(770u32, 771u32);
+        glColor4ub(255u8, 255u8, 255u8, 255u8);
+        for index in (0..count).rev() {
+            let Some(mut card) = gl::card(index) else {
+                continue;
+            };
+            card.screen = Bounds::default();
+            card.through = !walk && app().level.get() == card.floor;
+            if card.through {
+                glDisable(2929);
+            } else {
+                glEnable(2929);
+            }
+            glBindTexture(3553, card.texture);
+            let a = times(u, card.half.x);
+            let b = times(v0, card.half.y);
+            let left = plus(card.center, times(a, -1.0));
+            let right = plus(card.center, a);
+            let q = [
+                plus(left, b),
+                plus(right, b),
+                plus(right, times(b, -1.0)),
+                plus(left, times(b, -1.0)),
+            ];
+            glBegin(7);
+            for (i, point) in q.iter().enumerate() {
+                glTexCoord2i(i32::from(i == 1 || i == 2), i32::from(i >= 2));
+                glVertex3d(point.x, point.y, point.z);
+            }
+            glEnd();
+            for point in [q[0], q[2]] {
+                if let Some(screen) = gl::project(point, &m, &p, &viewport) {
+                    if (0.0..=1.0).contains(&screen.z) {
+                        card.depth = screen.z;
+                        geometry::grow(
+                            &mut card.screen,
+                            v(screen.x, f64::from(viewport[3]) - screen.y),
+                        );
+                    }
                 }
             }
+            gl::update_card(index, card);
         }
-        gl::update_card(index, card);
-    }
-    glPopAttrib();
+    });
 }
 
 #[no_mangle]
@@ -1961,30 +1943,25 @@ pub(crate) fn overlay_image(pixels: &mut [u32], w: i32, h: i32, left: i32, botto
     if gl::pixel_count(w, h) != Some(pixels.len()) || !gl::is_current() {
         return;
     }
-    for pixel in pixels.iter_mut().filter(|c| **c != 0) {
-        *pixel = swap_red_blue(*pixel) | 0xff000000;
+    let (width, height) = (app().width.get(), app().height.get());
+    if width <= 0 || height <= 0 {
+        return;
     }
-    glPushAttrib((((8192 | 16384) | 1) | 4096) as u32);
-    glDisable(2929u32);
-    glDisable(2896u32);
-    glDisable(3553u32);
-    glEnable(3008u32);
-    glAlphaFunc(516u32, 0.5f32);
-    glMatrixMode(5889u32);
-    glPushMatrix();
-    glLoadIdentity();
-    glMatrixMode(5888u32);
-    glPushMatrix();
-    glLoadIdentity();
-    glRasterPos2d(
-        (2.0f64 * (left as f64)) / (app().width.get() as f64) - 1.0f64,
-        (2.0f64 * (bottom as f64)) / (app().height.get() as f64) - 1.0f64,
-    );
-    gl::draw_pixels(w, h, pixels);
-    glPopMatrix();
-    glMatrixMode(5889u32);
-    glPopMatrix();
-    glPopAttrib();
+    gl::draw_layer(gl::Layer::Label, || {
+        for pixel in pixels.iter_mut().filter(|c| **c != 0) {
+            *pixel = swap_red_blue(*pixel) | 0xff000000;
+        }
+        glDisable(2929);
+        glDisable(2896);
+        glDisable(3553);
+        glEnable(3008);
+        glAlphaFunc(516, 0.5);
+        glRasterPos2d(
+            2. * left as f64 / width as f64 - 1.,
+            2. * bottom as f64 / height as f64 - 1.,
+        );
+        gl::draw_pixels(w, h, pixels);
+    });
 }
 
 fn compass_heading(degrees: f64) -> *mut u16 {
@@ -2141,164 +2118,65 @@ unsafe fn sky_indicator(options: *mut Json) {
     }
 }
 
-unsafe fn coordinate_axes() {
-    if ((app().printing.get() as i32) != 0
-        || app().width.get() < ui_px(152)
-        || app().height.get() < ui_px(152)
-        || !option(app().prefs.get(), c"axesFloating".as_ptr().cast_mut(), true))
+fn coordinate_axes(preferences: PlanRef<'_>) {
+    let (width, height) = (app().width.get(), app().height.get());
+    if app().printing.get()
+        || width < ui_px(152)
+        || height < ui_px(152)
+        || !preferences.option(c"axesFloating", true)
     {
         return;
     }
     let m = gl::modelview();
-    glPushAttrib(1048575u32);
-    glDisable(2896u32);
-    glDisable(3553u32);
-    glDisable(2929u32);
-    glMatrixMode(5889u32);
-    glPushMatrix();
-    glLoadIdentity();
-    glOrtho(
-        0.0f64,
-        app().width.get() as f64,
-        0.0f64,
-        app().height.get() as f64,
-        -1i32 as f64,
-        1.0f64,
-    );
-    glMatrixMode(5888u32);
-    glPushMatrix();
-    glLoadIdentity();
-    let mut axes: [V; 3] = [
-        V { x: m[0], y: m[1] },
-        V { x: -m[8], y: -m[9] },
-        V { x: m[4], y: m[5] },
-    ];
-    const COLORS: [[u8; 3]; 3] = [
-        [224u8, 60u8, 49u8],
-        [46u8, 157u8, 58u8],
-        [47u8, 111u8, 224u8],
-    ];
-    const glyphs: &[[V; 6]; 3] = &[
-        {
-            let mut values = [V { x: 0., y: 0. }; 6];
-            values[0] = V {
-                x: -3i32 as f64,
-                y: 4.0f64,
-            };
-            values[1] = V {
-                x: 3.0f64,
-                y: -4i32 as f64,
-            };
-            values[2] = V {
-                x: 3.0f64,
-                y: 4.0f64,
-            };
-            values[3] = V {
-                x: -3i32 as f64,
-                y: -4i32 as f64,
-            };
-            values
-        },
-        [
-            V {
-                x: -3i32 as f64,
-                y: 4.0f64,
-            },
-            V { x: 0., y: 0. },
-            V {
-                x: 3.0f64,
-                y: 4.0f64,
-            },
-            V { x: 0., y: 0. },
-            V { x: 0., y: 0. },
-            V {
-                x: 0.0f64,
-                y: -4i32 as f64,
-            },
-        ],
-        [
-            V {
-                x: -3i32 as f64,
-                y: 4.0f64,
-            },
-            V {
-                x: 3.0f64,
-                y: 4.0f64,
-            },
-            V {
-                x: 3.0f64,
-                y: 4.0f64,
-            },
-            V {
-                x: -3i32 as f64,
-                y: -4i32 as f64,
-            },
-            V {
-                x: -3i32 as f64,
-                y: -4i32 as f64,
-            },
-            V {
-                x: 3.0f64,
-                y: -4i32 as f64,
-            },
+    let axes = [v(m[0], m[1]), v(-m[8], -m[9]), v(m[4], m[5])];
+    let factor = ui_dpi() as f32 / 96.;
+    const GLYPHS: [&[(f64, f64)]; 3] = [
+        &[(-3., 4.), (3., -4.), (3., 4.), (-3., -4.)],
+        &[(-3., 4.), (0., 0.), (3., 4.), (0., 0.), (0., 0.), (0., -4.)],
+        &[
+            (-3., 4.),
+            (3., 4.),
+            (3., 4.),
+            (-3., -4.),
+            (-3., -4.),
+            (3., -4.),
         ],
     ];
-    {
-        let mut k: i32 = 0;
-        while k < 3 {
-            {
-                let u: V = axes[k as usize];
-                let tip: V = mul(u, 27.0f64);
-                let wing: V = mul(perp(unit(u)), 2.5f64);
-                let a: V = add(mul(u, 21.0f64), wing);
-                let b: V = sub(mul(u, 21.0f64), wing);
-                glLoadIdentity();
-                let factor: f32 = (ui_dpi() as f32) / 96.0f32;
-                glScalef(factor, factor, 1.0f32);
-                glTranslated(44.0f64, 44.0f64, 0.0f64);
-                let [red, green, blue] = COLORS[k as usize];
-                glColor3ub(red, green, blue);
-                glLineWidth(2.0f32 * factor);
-                glBegin(1u32);
-                glVertex2i(0, 0);
-                glVertex2d(21.0f64 * u.x, 21.0f64 * u.y);
-                glEnd();
-                glBegin(4u32);
-                glVertex2d(tip.x, tip.y);
-                glVertex2d(a.x, a.y);
-                glVertex2d(b.x, b.y);
-                glEnd();
-                glTranslated(round(33.0f64 * u.x), round(33.0f64 * u.y), 0.0f64);
-                {
-                    let mut pass: i32 = 0;
-                    while pass < 2 {
-                        {
-                            glLineWidth(factor * (if pass != 0 { 1.5f32 } else { 3.5f32 }));
-                            if pass != 0 {
-                                let [red, green, blue] = COLORS[k as usize];
-                                glColor3ub(red, green, blue);
-                            } else {
-                                glColor3ub(255u8, 255u8, 255u8);
-                            }
-                            glBegin(1u32);
-                            let end = if k == 0 { 4 } else { 6 };
-                            for point in &glyphs[k as usize][..end] {
-                                glVertex2d(point.x, point.y);
-                            }
-                            glEnd();
-                        }
-                        pass += 1;
-                    }
-                }
+    const COLORS: [[u8; 3]; 3] = [[224, 60, 49], [46, 157, 58], [47, 111, 224]];
+    gl::draw_layer(gl::Layer::Axes { width, height }, || {
+        glDisable(2896);
+        glDisable(3553);
+        glDisable(2929);
+        for ((u, glyph), color) in axes.into_iter().zip(GLYPHS).zip(COLORS) {
+            let wing = mul(perp(unit(u)), 2.5);
+            let base = mul(u, 21.);
+            glLoadIdentity();
+            glScalef(factor, factor, 1.);
+            glTranslated(44., 44., 0.);
+            let [r, g, b] = color;
+            glColor3ub(r, g, b);
+            glLineWidth(2. * factor);
+            glBegin(1);
+            glVertex2i(0, 0);
+            glVertex2d(base.x, base.y);
+            glEnd();
+            glBegin(4);
+            for point in [mul(u, 27.), add(base, wing), sub(base, wing)] {
+                glVertex2d(point.x, point.y);
             }
-            k += 1;
+            glEnd();
+            glTranslated(round(33. * u.x), round(33. * u.y), 0.);
+            for (weight, [r, g, b]) in [(3.5, [255; 3]), (1.5, color)] {
+                glLineWidth(factor * weight);
+                glColor3ub(r, g, b);
+                glBegin(1);
+                for &(x, y) in glyph {
+                    glVertex2d(x, y)
+                }
+                glEnd();
+            }
         }
-    }
-    glPopMatrix();
-    glMatrixMode(5889u32);
-    glPopMatrix();
-    glMatrixMode(5888u32);
-    glPopAttrib();
+    });
 }
 
 #[no_mangle]
@@ -2648,7 +2526,7 @@ pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
     if head.is_some() {
         return;
     }
-    coordinate_axes();
+    coordinate_axes(unsafe { PlanRef::from_raw(app().prefs.get()) });
     if !app().printing.get()
         && (app().model_hover.get() as i32) != 0
         && app().drag.get() == 0

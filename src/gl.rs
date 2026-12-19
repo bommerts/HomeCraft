@@ -222,6 +222,7 @@ enum Activity {
     Idle,
     Switching,
     Drawing,
+    Overlay,
     Transfer,
 }
 
@@ -249,7 +250,8 @@ impl Access {
                 (
                     Activity::Idle,
                     Activity::Switching | Activity::Drawing | Activity::Transfer
-                ) | (Activity::Drawing, Activity::Transfer)
+                ) | (Activity::Idle | Activity::Drawing, Activity::Overlay)
+                    | (Activity::Drawing | Activity::Overlay, Activity::Transfer)
             )
         {
             return None;
@@ -278,6 +280,146 @@ fn current() -> Option<Rc<Context>> {
 
 pub(crate) fn is_current() -> bool {
     current().is_some()
+}
+
+/// Each overlay owns the exact attribute groups it changes. Screen-space
+/// drawings also get private projection and modelview matrices.
+#[derive(Clone, Copy)]
+pub(crate) enum Layer {
+    Scene,
+    Lines,
+    Image,
+    Label,
+    Map { width: i32, height: i32 },
+    Axes { width: i32, height: i32 },
+}
+
+impl Layer {
+    fn attributes(self) -> u32 {
+        match self {
+            Self::Scene | Self::Axes { .. } | Self::Image => 0x000f_ffff,
+            Self::Lines => 8192 | 4 | 1,
+            Self::Label => 8192 | 16384 | 1 | 4096,
+            Self::Map { .. } => 8192 | 1 | 16384 | 8 | 4096 | 4 | 524288,
+        }
+    }
+    fn matrices(self) -> bool {
+        !matches!(self, Self::Scene | Self::Lines)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Stack {
+    Attributes,
+    Model,
+    Projection,
+}
+
+impl Stack {
+    fn space(self) -> bool {
+        let (depth, limit) = match self {
+            Self::Attributes => (0x0bb0, 0x0d35),
+            Self::Model => (0x0ba3, 0x0d36),
+            Self::Projection => (0x0ba4, 0x0d38),
+        };
+        let mut used = -1;
+        let mut maximum = 0;
+        // SAFETY: every selector above writes exactly one GLint.
+        unsafe {
+            glGetIntegerv(depth, &mut used);
+            glGetIntegerv(limit, &mut maximum);
+        }
+        used >= 0 && used < maximum
+    }
+}
+
+struct LayerState {
+    context: Rc<Context>,
+    matrices: bool,
+    _access: Access,
+}
+
+impl LayerState {
+    fn begin(layer: Layer) -> Option<Self> {
+        let access = Access::begin(Activity::Overlay)?;
+        let context = current()?;
+        let matrices = layer.matrices();
+        if let Layer::Map { width, height } | Layer::Axes { width, height } = layer {
+            if width <= 0 || height <= 0 {
+                return None;
+            }
+        }
+        // A failed push must never be followed by a pop of the caller's
+        // stack. Check all capacities before changing any drawing state.
+        if !Stack::Attributes.space()
+            || (matrices && (!Stack::Model.space() || !Stack::Projection.space()))
+        {
+            return None;
+        }
+        glPushAttrib(layer.attributes());
+        if matrices {
+            glMatrixMode(5889);
+            glPushMatrix();
+            glLoadIdentity();
+            match layer {
+                Layer::Map { width, height } => {
+                    glOrtho(0., width as f64, height as f64, 0., -1., 1.)
+                }
+                Layer::Axes { width, height } => {
+                    glOrtho(0., width as f64, 0., height as f64, -1., 1.)
+                }
+                _ => {}
+            }
+            glMatrixMode(5888);
+            glPushMatrix();
+            glLoadIdentity();
+        }
+        Some(Self {
+            context,
+            matrices,
+            _access: access,
+        })
+    }
+}
+
+impl Drop for LayerState {
+    fn drop(&mut self) {
+        if !self.context.is_current() {
+            return;
+        }
+        if self.matrices {
+            glMatrixMode(5888);
+            glPopMatrix();
+            glMatrixMode(5889);
+            glPopMatrix();
+        }
+        // The transform group includes the incoming matrix mode.
+        glPopAttrib();
+    }
+}
+
+/// Keep the context pinned until the last pop, including an early return.
+/// A driver callback cannot enter another overlay or switch the context.
+pub(crate) fn draw_layer<T>(layer: Layer, draw: impl FnOnce() -> T) -> Option<T> {
+    let _state = LayerState::begin(layer)?;
+    Some(draw())
+}
+
+/// Mirror rendering needs one temporary model matrix per surface. Draw
+/// only inside an active scene layer so the context cannot be replaced.
+pub(crate) fn reflected(matrix: &[f64; 16], plane: &[f64; 4], list: u32) -> bool {
+    if ACTIVITY.get() != Activity::Overlay || !is_current() || !Stack::Model.space() {
+        return false;
+    }
+    glMatrixMode(5888);
+    glPushMatrix();
+    reflection(matrix, plane);
+    glEnable(12288);
+    glClear(16384 | 256);
+    glCallList(list);
+    glDisable(12288);
+    glPopMatrix();
+    true
 }
 
 /// OpenXR function pointers and framebuffer names belong to the context
@@ -800,7 +942,7 @@ pub(crate) fn material(emission: &[f32; 4], specular: &[f32; 4]) {
     }
 }
 
-pub(crate) fn reflection(matrix: &[f64; 16], plane: &[f64; 4]) {
+fn reflection(matrix: &[f64; 16], plane: &[f64; 4]) {
     // SAFETY: GL copies a 4x4 matrix and a plane equation during the calls.
     unsafe {
         glMultMatrixd(matrix.as_ptr());
@@ -1204,6 +1346,90 @@ pub(crate) fn upload_bgra(
         Some(texture) => texture.retain(),
         None => Some(name),
     }
+}
+
+#[test]
+fn overlays_restore_the_incoming_view_and_reject_nested_draws() {
+    with_test_editor(|| {
+        let surface = MemorySurface::dib(32, 32).unwrap();
+        // SAFETY: this test keeps the private bitmap DC alive until release.
+        assert!(unsafe { init_gl(surface.dc(), true) });
+        let frame = Frame::begin().unwrap();
+        glMatrixMode(5888);
+        glTranslated(4., 9., 3.);
+        glMatrixMode(5889);
+        glScaled(2., 3., 4.);
+        let original = (modelview(), projection());
+        let result = std::panic::catch_unwind(|| {
+            draw_layer(
+                Layer::Axes {
+                    width: 32,
+                    height: 32,
+                },
+                || {
+                    assert!(draw_layer(Layer::Image, || ()).is_none());
+                    assert!(Frame::begin().is_none());
+                    release_gl();
+                    assert!(is_current());
+                    glTranslated(5., 2., 8.);
+                    glMatrixMode(5889);
+                    panic!("stop while drawing the axes");
+                },
+            );
+        });
+        assert!(result.is_err());
+        assert_eq!(ACTIVITY.get(), Activity::Drawing);
+        assert_eq!((modelview(), projection()), original);
+        // The incoming mode was projection, so only it should change here.
+        glTranslated(0., 1., 1.);
+        assert_eq!(modelview(), original.0);
+        assert_ne!(projection(), original.1);
+        let pixels = [0x11223344];
+        assert_eq!(
+            draw_layer(Layer::Image, || draw_pixels(1, 1, &pixels)),
+            Some(true)
+        );
+        assert_eq!(glGetError(), 0);
+        std::mem::drop(frame);
+        release_gl();
+    })
+}
+
+#[test]
+fn a_full_projection_stack_cannot_pop_the_callers_matrix() {
+    with_test_editor(|| {
+        let surface = MemorySurface::dib(12, 12).unwrap();
+        // SAFETY: the bitmap outlives the context.
+        assert!(unsafe { init_gl(surface.dc(), true) });
+        glMatrixMode(5889);
+        let mut pushed = 0;
+        while Stack::Projection.space() {
+            glPushMatrix();
+            pushed += 1;
+            assert!(pushed < 65536);
+        }
+        glTranslated(4., 1., 7.);
+        let before = projection();
+        assert_eq!(draw_layer(Layer::Label, || true), None);
+        assert_eq!(
+            draw_layer(
+                Layer::Map {
+                    width: 0,
+                    height: 10
+                },
+                || true
+            ),
+            None
+        );
+        assert_eq!(projection(), before);
+        assert!(!Stack::Projection.space());
+        assert_eq!(ACTIVITY.get(), Activity::Idle);
+        for _ in 0..pushed {
+            glPopMatrix()
+        }
+        assert_eq!(glGetError(), 0);
+        release_gl();
+    })
 }
 
 #[test]

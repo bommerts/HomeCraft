@@ -2425,50 +2425,81 @@ pub unsafe extern "C" fn region_pointer(msg: u32, pixel: V) -> bool {
     return true;
 }
 
+fn region_vertices(drawing: PlanRef<'_>, drag: AppPart3, start: V, end: V) -> Option<[V3; 4]> {
+    let wall = drawing.field(c"walls").resolve_child(drag.wall);
+    if wall.is_null() || dist(start, end) <= 4. {
+        return None;
+    }
+    let (a, b) = (drag.a, drag.b);
+    let y0 = drag.base + fmax(0., fmin(a.y, b.y));
+    let y1 = drag.base + fmax(a.y, b.y);
+    if y1 <= y0 {
+        return None;
+    }
+    let offset = mul(drag.normal, wall.num(c"thickness") * 0.5 + 0.3);
+    let p = add(wall.along(a.x), offset);
+    let q = add(wall.along(b.x), offset);
+    Some([(p, y0), (q, y0), (q, y1), (p, y1)].map(|(v, y)| V3 { x: v.x, y, z: v.y }))
+}
+
+/// # Safety
+/// The editor lends its drawing and preferences until the vertices and
+/// color have been copied. No tree access survives into the GL commands.
 #[no_mangle]
 pub unsafe extern "C" fn region_preview() {
-    let w: *mut Json = app().region_drag.get().wall;
-    if w.is_null()
-        || !(strcmp(entity_group(plan(), w), c"walls".as_ptr().cast_mut()) == 0)
-        || dist(app().start.get(), app().end.get()) <= 4.0f64
-    {
+    if !on_editor_thread() {
         return;
     }
-    let a: V = app().region_drag.get().a;
-    let b: V = app().region_drag.get().b;
-    let n: V = app().region_drag.get().normal;
-    let y0: f64 = app().region_drag.get().base + fmax(0.0f64, fmin(a.y, b.y));
-    let y1: f64 = app().region_drag.get().base + fmax(a.y, b.y);
-    if y1 <= y0 {
+    let editor = app();
+    let Some(vertices) = region_vertices(
+        unsafe { PlanRef::from_raw(plan()) },
+        editor.region_drag.get(),
+        editor.start.get(),
+        editor.end.get(),
+    ) else {
         return;
-    }
-    let offset: V = mul(
-        n,
-        num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64 + 0.3f64,
+    };
+    let ink = plan_palette(unsafe { PlanRef::from_raw(editor.prefs.get()) }).line;
+    gl::draw_layer(gl::Layer::Scene, || {
+        glDisable(2929);
+        glDisable(2896);
+        glDisable(3553);
+        glDisable(2884);
+        glEnable(3042);
+        glBlendFunc(770, 771);
+        glColor4ub(ink as u8, (ink >> 8) as u8, (ink >> 16) as u8, 90);
+        glBegin(7);
+        for p in vertices {
+            glVertex3d(p.x, p.y, p.z)
+        }
+        glEnd();
+    });
+}
+
+#[test]
+fn removed_walls_do_not_produce_region_previews() {
+    let mut plan =
+        json::Owned::from_bytes(br#"{"walls":[{"a":{},"b":{"x":60},"thickness":6}]}"#).unwrap();
+    let drag = AppPart3 {
+        wall: plan.view().field(c"walls").at(0).as_ptr().cast_mut(),
+        a: v(5., -8.),
+        b: v(50., 30.),
+        normal: v(0., 1.),
+        base: 8.,
+    };
+    let points = region_vertices(plan.view(), drag, v(0., 0.), v(60., 40.)).unwrap();
+    assert_eq!(
+        [
+            points[0].x,
+            points[0].y,
+            points[0].z,
+            points[2].x,
+            points[2].y
+        ],
+        [5., 8., 3.3, 50., 38.]
     );
-    let p: V = add(along(w, a.x), offset);
-    let q: V = add(along(w, b.x), offset);
-    glPushAttrib(1048575u32);
-    glDisable(2929u32);
-    glDisable(2896u32);
-    glDisable(3553u32);
-    glDisable(2884u32);
-    glEnable(3042u32);
-    glBlendFunc(770u32, 771u32);
-    let ink: u32 = drawing_colors(app().prefs.get()).line;
-    glColor4ub(
-        ((ink as u64) & 255u64) as u8,
-        (((((ink as u16) as i32) >> 8) as u64) & 255u64) as u8,
-        (((ink >> 16) as u64) & 255u64) as u8,
-        90u8,
-    );
-    glBegin(7u32);
-    glVertex3d(p.x, y0, p.y);
-    glVertex3d(q.x, y0, q.y);
-    glVertex3d(q.x, y1, q.y);
-    glVertex3d(p.x, y1, p.y);
-    glEnd();
-    glPopAttrib();
+    plan.edit().field(c"walls").remove(0);
+    assert!(region_vertices(plan.view(), drag, v(0., 0.), v(60., 40.)).is_none());
 }
 
 #[repr(C)]

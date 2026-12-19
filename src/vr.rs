@@ -931,43 +931,43 @@ unsafe fn poll_hands(vr: &mut Viewer, time: i64, head: V3) {
 }
 
 fn marker(vr: &Viewer) {
-    glPushAttrib(((8192 | 4) | 1) as u32);
-    glDisable(2896u32);
-    glDisable(3553u32);
-    glLineWidth(2.0f32);
-    for hand in &vr.hands {
-        if !hand.selecting || dot3(hand.ray, hand.ray) < 0.001f64 {
-            {
-                continue;
-            }
-        }
-        let p: V3 = hand.target;
-        if hand.valid {
-            glColor3ub(36u8, 190u8, 255u8);
-        } else {
-            glColor3ub(220u8, 220u8, 220u8);
-        }
-        glBegin(1u32);
-        glVertex3d(hand.ray.x, hand.ray.y, hand.ray.z);
-        glVertex3d(p.x, p.y, p.z);
-        glEnd();
-        if hand.valid {
-            glBegin(2u32);
-            {
-                let mut j: i32 = 0;
-                while j < 40 {
-                    glVertex3d(
-                        p.x + 9.0f64 * cos((3.141592653589793f64 * (j as f64)) / 20.0f64),
-                        p.y + 0.5f64,
-                        p.z + 9.0f64 * sin((3.141592653589793f64 * (j as f64)) / 20.0f64),
-                    );
-                    j += 1;
+    gl::draw_layer(gl::Layer::Lines, || {
+        glDisable(2896u32);
+        glDisable(3553u32);
+        glLineWidth(2.0f32);
+        for hand in &vr.hands {
+            if !hand.selecting || dot3(hand.ray, hand.ray) < 0.001f64 {
+                {
+                    continue;
                 }
             }
+            let p: V3 = hand.target;
+            if hand.valid {
+                glColor3ub(36u8, 190u8, 255u8);
+            } else {
+                glColor3ub(220u8, 220u8, 220u8);
+            }
+            glBegin(1u32);
+            glVertex3d(hand.ray.x, hand.ray.y, hand.ray.z);
+            glVertex3d(p.x, p.y, p.z);
             glEnd();
+            if hand.valid {
+                glBegin(2u32);
+                {
+                    let mut j: i32 = 0;
+                    while j < 40 {
+                        glVertex3d(
+                            p.x + 9.0f64 * cos((3.141592653589793f64 * (j as f64)) / 20.0f64),
+                            p.y + 0.5f64,
+                            p.z + 9.0f64 * sin((3.141592653589793f64 * (j as f64)) / 20.0f64),
+                        );
+                        j += 1;
+                    }
+                }
+                glEnd();
+            }
         }
-    }
-    glPopAttrib();
+    });
 }
 
 unsafe fn submit_eye(

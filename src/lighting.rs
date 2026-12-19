@@ -1048,23 +1048,23 @@ pub extern "C" fn draw_light_positions() {
     if data.marks.is_empty() {
         return;
     }
-    glPushAttrib(8192 | 1 | 4);
-    glDisable(2896);
-    glDisable(2929);
-    glDisable(3553);
-    glColor3ub(255, 140, 0);
-    glLineWidth(1.5);
-    glBegin(1);
-    for &q in &data.marks {
-        glVertex3d(q.x - 3., q.y, q.z);
-        glVertex3d(q.x + 3., q.y, q.z);
-        glVertex3d(q.x, q.y - 3., q.z);
-        glVertex3d(q.x, q.y + 3., q.z);
-        glVertex3d(q.x, q.y, q.z - 3.);
-        glVertex3d(q.x, q.y, q.z + 3.);
-    }
-    glEnd();
-    glPopAttrib();
+    gl::draw_layer(gl::Layer::Lines, || {
+        glDisable(2896);
+        glDisable(2929);
+        glDisable(3553);
+        glColor3ub(255, 140, 0);
+        glLineWidth(1.5);
+        glBegin(1);
+        for &q in &data.marks {
+            glVertex3d(q.x - 3., q.y, q.z);
+            glVertex3d(q.x + 3., q.y, q.z);
+            glVertex3d(q.x, q.y - 3., q.z);
+            glVertex3d(q.x, q.y + 3., q.z);
+            glVertex3d(q.x, q.y, q.z - 3.);
+            glVertex3d(q.x, q.y, q.z + 3.);
+        }
+        glEnd();
+    });
 }
 
 #[no_mangle]

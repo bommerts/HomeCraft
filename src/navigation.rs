@@ -983,78 +983,92 @@ fn place_marker(hit: PaintHit) {
     }
 }
 
+/// The editor thread lends its current catalog, active floor and tool
+/// selection through this synchronous placement preview.
 unsafe fn draw_placement(hit: PaintHit, pos: V, index: i32) {
-    let old: i32 = app().level.get();
-    app().level.set(index);
-    let mut fits: bool = true;
-    let p: *mut Json = plan();
-    let l: *mut Json = floor_data();
-    let mut o: *mut Json = null_mut::<Json>();
-    if app().tool.get() == PLACE
-        && !app().item.get().is_null()
-        && get(app().item.get(), c"electrical".as_ptr().cast_mut()).is_null()
-        && !(app().variant.get() >= EL_OUTLET && app().variant.get() <= EL_ADD_LIGHT)
-    {
-        o = placement_preview(pos, &raw mut fits);
-    }
-    let color: u32 = (if (fits as i32) != 0 {
-        drawing_colors(app().prefs.get()).line
-    } else {
-        ((((188u8 as i32) | (((45u8 as u16) as i32) << 8)) as u32) | ((31u8 as u32) << 16))
-    });
-    glPushAttrib(1048575u32);
-    glDisable(2896u32);
-    glDisable(3553u32);
-    glDisable(2884u32);
-    glEnable(3042u32);
-    glBlendFunc(770u32, 771u32);
-    glDepthMask(0u8);
-    glColor4ub(
-        ((color as u64) & 255u64) as u8,
-        (((((color as u16) as i32) >> 8) as u64) & 255u64) as u8,
-        (((color >> 16) as u64) & 255u64) as u8,
-        (if !o.is_null() { 96 } else { 245 }) as u8,
-    );
-    if !o.is_null() {
-        let mut f: Faces = if old == index {
-            app().faces.get()
-        } else {
-            detect(p, id(l))
-        };
-        let mut s: Scene = Scene {
-            lib: scene_library(),
-            plan: p,
-            triangle: Triangle::new(ghost_face),
-            glass: Triangle::new(ghost_face),
-            level: l,
-            faces: &raw mut f,
-            room: -1i32,
-            ..Default::default()
-        };
-        let terrain = if !PlanRef::from_raw(app().item.get())
-            .field(c"plant")
-            .is_null()
+    gl::draw_layer(gl::Layer::Scene, || {
+        let editor = app();
+        let old = editor.level.get();
+        let _level = TemporaryCell::new(&editor.level, index);
+        let p = plan();
+        // SAFETY: the preview has exclusive use of the editor for this pass.
+        let drawing = unsafe { PlanRef::from_raw(p) };
+        let level = drawing.field(c"levels").at(index);
+        if level.is_null() {
+            return;
+        }
+        let item = unsafe { PlanRef::from_raw(editor.item.get()) };
+        let mut fits = true;
+        let preview = if editor.tool.get() == PLACE
+            && !item.is_null()
+            && !item.has(c"electrical")
+            && !(EL_OUTLET..=EL_ADD_LIGHT).contains(&editor.variant.get())
         {
-            acquire_terrain(PlanRef::from_raw(p))
+            // SAFETY: placement_preview returns an independent root or null.
+            unsafe { json::Owned::take_root(placement_preview(pos, &mut fits)) }
         } else {
             None
         };
-        s.ground = terrain.as_ref().map_or(null_mut(), TerrainOwner::as_ptr);
-        let base: f64 = num(l, c"elevation".as_ptr().cast_mut())
-            + room_offset(p, l, &raw mut f, xy(o))
-            + num(o, c"elevation".as_ptr().cast_mut());
-        glBegin(4u32);
-        object_model(&raw mut s, o, base);
-        glEnd();
-        if old != index {
-            free_faces(&raw mut f);
+        let color = if fits {
+            plan_palette(unsafe { PlanRef::from_raw(editor.prefs.get()) }).line
+        } else {
+            188 | 45 << 8 | 31 << 16
+        };
+        glDisable(2896);
+        glDisable(3553);
+        glDisable(2884);
+        glEnable(3042);
+        glBlendFunc(770, 771);
+        glDepthMask(0);
+        glColor4ub(
+            color as u8,
+            (color >> 8) as u8,
+            (color >> 16) as u8,
+            if preview.is_some() { 96 } else { 245 },
+        );
+        let Some(mut preview) = preview else {
+            place_marker(hit);
+            return;
+        };
+        let lib = scene_library();
+        let mut detected = (old != index).then(|| DetectedFaces::new(drawing, level.id()));
+        let mut current = editor.faces.get();
+        let faces = detected
+            .as_mut()
+            .map_or(&raw mut current, DetectedFaces::as_ptr_for_read);
+        // SAFETY: both face owners outlive the scene. The cached floor is
+        // unchanged until drawing finishes and no pointer escapes.
+        let view = unsafe { FaceView::from_raw(faces) };
+        let terrain = if item.has(c"plant") {
+            unsafe { acquire_terrain(drawing) }
+        } else {
+            None
+        };
+        let mut scene = Scene {
+            lib,
+            plan: p,
+            triangle: Triangle::new(ghost_face),
+            glass: Triangle::new(ghost_face),
+            level: level.as_ptr().cast_mut(),
+            faces,
+            room: -1,
+            ground: terrain.as_ref().map_or(null_mut(), TerrainOwner::as_ptr),
+            ..Default::default()
+        };
+        let adjustment = view
+            .room(view.room_at(preview.view().xy()))
+            .map_or(0., |room| {
+                let tag = drawing.field(c"roomTags").resolve_child(room.tag);
+                room_base_offset(unsafe { PlanRef::from_raw(lib.data) }, drawing, level, tag)
+            });
+        let base = level.num(c"elevation") + adjustment + preview.view().num(c"elevation");
+        glBegin(4);
+        // SAFETY: the scene and its preview tree are live until the last triangle.
+        unsafe {
+            object_model(&mut scene, preview.as_mut_ptr(), base);
         }
-        drop(o);
-    } else {
-        place_marker(hit);
-    }
-    glPopAttrib();
-    app().level.set(old);
+        glEnd();
+    });
 }
 
 #[no_mangle]
