@@ -963,11 +963,10 @@ unsafe fn overhang_loop(r: &mut Run<'_>, top: &Counter, ring: &[V], outer: bool)
 
 /// Cut the sinks and cooktops of one cabinet from a top.
 unsafe fn basin_cuts(t: &Counter, c: Cabinet, custom: bool) {
-    let mut bowls = [Basin::default(); 2];
-    let n = cabinet_basins(c, bowls.as_mut_ptr());
-    let n = usize::try_from(n).unwrap_or(0).min(bowls.len());
     let props = PlanRef::from_raw(c.props);
-    for &b in &bowls[..n] {
+    let layout = cabinet_bowls(c);
+    let bowls = layout.as_slice();
+    for &b in bowls {
         if (b.apron && !custom)
             || b.vessel
             || !in_outline(t.outline, cabinet_xy(c, b.center.x, b.center.y))
@@ -976,7 +975,7 @@ unsafe fn basin_cuts(t: &Counter, c: Cabinet, custom: bool) {
         }
         let rim = !c.vanity
             && !b.apron
-            && (n == 2 || props.is(c"sink", c"single") || props.is(c"sink", c"drop-in"));
+            && (bowls.len() == 2 || props.is(c"sink", c"single") || props.is(c"sink", c"drop-in"));
         let expand = if b.cooktop {
             -0.5
         } else if rim {

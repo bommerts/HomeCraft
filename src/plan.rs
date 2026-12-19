@@ -10378,92 +10378,80 @@ unsafe fn cabinet_plan(d: *mut Draw, o: *mut Json) {
             1,
         );
     }
-    let mut basins: [Basin; 2] = [Basin::default(); 2];
-    let n: i32 = cabinet_basins(c, &raw mut basins as *mut Basin);
-    {
-        let mut j: i32 = 0;
-        while j < n {
-            {
-                let b: Basin = basins[j as usize];
-                let pts: *mut Json = basin_outline(c, b, 0.0f64);
-                let mut q = points(pts);
-                path(
-                    d,
-                    vertex_prefix(&q, count(pts)),
-                    true,
-                    ink,
-                    ((((220u8 as i32) | (((226u8 as u16) as i32) << 8)) as u32)
-                        | ((227u8 as u32) << 16)),
-                    1,
-                );
+    let layout = cabinet_bowls(c);
+    let bowls = layout.as_slice();
+    for &b in bowls {
+        let pts: *mut Json = basin_outline(c, b, 0.0f64);
+        let mut q = points(pts);
+        path(
+            d,
+            vertex_prefix(&q, count(pts)),
+            true,
+            ink,
+            ((((220u8 as i32) | (((226u8 as u16) as i32) << 8)) as u32) | ((227u8 as u32) << 16)),
+            1,
+        );
 
-                drop(pts);
-                if b.show_faucet {
-                    let tap: V = cabinet_xy(c, b.faucet.x, b.faucet.y);
-                    segment(
-                        d,
-                        tap,
-                        add(
-                            tap,
-                            mul(c.d, (if (c.vanity as i32) != 0 { 4 } else { 6 }) as f64),
-                        ),
-                        ink,
-                        2,
-                    );
-                }
+        drop(pts);
+        if b.show_faucet {
+            let tap: V = cabinet_xy(c, b.faucet.x, b.faucet.y);
+            segment(
+                d,
+                tap,
+                add(
+                    tap,
+                    mul(c.d, (if (c.vanity as i32) != 0 { 4 } else { 6 }) as f64),
+                ),
+                ink,
+                2,
+            );
+        }
+        {
+            let mut k: i32 = 0;
+            while (k < (if (b.cooktop as i32) != 0 { 4 } else { 1 })) {
                 {
-                    let mut k: i32 = 0;
-                    while (k < (if (b.cooktop as i32) != 0 { 4 } else { 1 })) {
-                        {
-                            let center: V = cabinet_xy(
-                                c,
-                                b.center.x
-                                    + (if (b.cooktop as i32) != 0 {
-                                        (((if (k & 1) != 0 { 1 } else { (-1i32) }) as f64)
-                                            * b.w
-                                            * 0.25f64)
-                                    } else {
-                                        0.0f64
-                                    }),
-                                b.center.y
-                                    + (if (b.cooktop as i32) != 0 {
-                                        (((if (k & 2) != 0 { 1 } else { (-1i32) }) as f64)
-                                            * b.d
-                                            * 0.24f64)
-                                    } else {
-                                        0.0f64
-                                    }),
+                    let center: V = cabinet_xy(
+                        c,
+                        b.center.x
+                            + (if (b.cooktop as i32) != 0 {
+                                (((if (k & 1) != 0 { 1 } else { (-1i32) }) as f64) * b.w * 0.25f64)
+                            } else {
+                                0.0f64
+                            }),
+                        b.center.y
+                            + (if (b.cooktop as i32) != 0 {
+                                (((if (k & 2) != 0 { 1 } else { (-1i32) }) as f64) * b.d * 0.24f64)
+                            } else {
+                                0.0f64
+                            }),
+                    );
+                    let mut ring: [V; 18] = [V::default(); 18];
+                    {
+                        let mut i: i32 = 0;
+                        while (i < ((size_of::<[V; 18]>() / size_of::<V>()) as i32)) {
+                            ring[i as usize] = add(
+                                center,
+                                rotate(
+                                    v(
+                                        if (b.cooktop as i32) != 0 {
+                                            (b.d * 0.16f64)
+                                        } else {
+                                            0.7f64
+                                        },
+                                        0.0f64,
+                                    ),
+                                    ((2.0f64 * 3.141592653589793f64 * (i as f64))
+                                        / (((size_of::<[V; 18]>() / size_of::<V>()) as i32)
+                                            as f64)),
+                                ),
                             );
-                            let mut ring: [V; 18] = [V::default(); 18];
-                            {
-                                let mut i: i32 = 0;
-                                while (i < ((size_of::<[V; 18]>() / size_of::<V>()) as i32)) {
-                                    ring[i as usize] = add(
-                                        center,
-                                        rotate(
-                                            v(
-                                                if (b.cooktop as i32) != 0 {
-                                                    (b.d * 0.16f64)
-                                                } else {
-                                                    0.7f64
-                                                },
-                                                0.0f64,
-                                            ),
-                                            ((2.0f64 * 3.141592653589793f64 * (i as f64))
-                                                / (((size_of::<[V; 18]>() / size_of::<V>()) as i32)
-                                                    as f64)),
-                                        ),
-                                    );
-                                    i += 1;
-                                }
-                            }
-                            path(d, &ring, true, ink, 4294967295u32, 1);
+                            i += 1;
                         }
-                        k += 1;
                     }
+                    path(d, &ring, true, ink, 4294967295u32, 1);
                 }
+                k += 1;
             }
-            j += 1;
         }
     }
     let doors: bool = flag(c.props, c"openDoors".as_ptr().cast_mut());
@@ -10572,7 +10560,7 @@ unsafe fn cabinet_plan(d: *mut Draw, o: *mut Json) {
         let at0: V = cabinet_xy(
             c,
             0.0f64,
-            if n != 0 {
+            if !bowls.is_empty() {
                 ((-c.depth) * 0.35f64)
             } else {
                 0.0f64

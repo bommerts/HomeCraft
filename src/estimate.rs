@@ -2972,9 +2972,9 @@ pub unsafe extern "C" fn cabinet_takeoff(p: *mut Json, rows: *mut Json, level: *
                         );
                     }
                 }
-                let mut bs: [Basin; 2] = [Basin::default(); 2];
-                let count0: i32 = cabinet_basins(c, &raw mut bs as *mut Basin);
-                if count0 != 0 && (bs[0].cooktop as i32) != 0 {
+                let layout = cabinet_bowls(c);
+                let count0 = layout.as_slice().len();
+                if layout.as_slice().first().is_some_and(|b| b.cooktop) {
                     rate(
                         quantity(
                             rows,
@@ -2986,19 +2986,19 @@ pub unsafe extern "C" fn cabinet_takeoff(p: *mut Json, rows: *mut Json, level: *
                         ),
                         1100.0f64,
                     );
-                } else if count0 != 0 {
+                } else if let Some(basin) = layout.as_slice().first() {
                     let type_: *mut i8 = if (c.vanity as i32) != 0 {
-                        (if (bs[0].vessel as i32) != 0 {
+                        (if (basin.vessel as i32) != 0 {
                             c"Vessel".as_ptr().cast_mut()
                         } else {
-                            (if (bs[0].oval as i32) != 0 {
+                            (if (basin.oval as i32) != 0 {
                                 c"Undermount".as_ptr().cast_mut()
                             } else {
                                 c"Integrated".as_ptr().cast_mut()
                             })
                         })
                     } else {
-                        (if (bs[0].apron as i32) != 0 {
+                        (if (basin.apron as i32) != 0 {
                             c"Farmhouse".as_ptr().cast_mut()
                         } else {
                             (if count0 == 2 {
@@ -3024,17 +3024,17 @@ pub unsafe extern "C" fn cabinet_takeoff(p: *mut Json, rows: *mut Json, level: *
                         c"kitchen".as_ptr().cast_mut()
                     };
                     let variant: *mut i8 = if (c.vanity as i32) != 0 {
-                        (if (bs[0].vessel as i32) != 0 {
+                        (if (basin.vessel as i32) != 0 {
                             c"vessel".as_ptr().cast_mut()
                         } else {
-                            (if (bs[0].oval as i32) != 0 {
+                            (if (basin.oval as i32) != 0 {
                                 c"undermount".as_ptr().cast_mut()
                             } else {
                                 c"integrated".as_ptr().cast_mut()
                             })
                         })
                     } else {
-                        (if (bs[0].apron as i32) != 0 {
+                        (if (basin.apron as i32) != 0 {
                             c"farmhouse".as_ptr().cast_mut()
                         } else {
                             (if count0 == 2 {
@@ -3075,17 +3075,17 @@ pub unsafe extern "C" fn cabinet_takeoff(p: *mut Json, rows: *mut Json, level: *
                         variant,
                     );
                     let desc: *mut i8 = if (c.vanity as i32) != 0 {
-                        (if (bs[0].vessel as i32) != 0 {
+                        (if (basin.vessel as i32) != 0 {
                             c"Vessel lavatory sink".as_ptr().cast_mut()
                         } else {
-                            (if (bs[0].oval as i32) != 0 {
+                            (if (basin.oval as i32) != 0 {
                                 c"Undermount lavatory sink".as_ptr().cast_mut()
                             } else {
                                 c"Integrated vanity top bowl".as_ptr().cast_mut()
                             })
                         })
                     } else {
-                        (if (bs[0].apron as i32) != 0 {
+                        (if (basin.apron as i32) != 0 {
                             c"Farmhouse (apron) sink".as_ptr().cast_mut()
                         } else {
                             (if count0 == 2 {
@@ -3112,12 +3112,12 @@ pub unsafe extern "C" fn cabinet_takeoff(p: *mut Json, rows: *mut Json, level: *
                         (if (c.vanity as i32) != 0 {
                             140
                         } else {
-                            (if (bs[0].apron as i32) != 0 { 650 } else { 320 })
+                            (if (basin.apron as i32) != 0 { 650 } else { 320 })
                         }) as f64,
                     );
                     cost_alias(bowl, &raw mut legacy as *mut i8);
                     cost_ref(bowl, o);
-                    if bs[0].show_faucet {
+                    if basin.show_faucet {
                         rate(
                             quantity(
                                 rows,

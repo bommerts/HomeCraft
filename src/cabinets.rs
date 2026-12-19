@@ -325,330 +325,247 @@ pub unsafe extern "C" fn cabinet_size(p: *mut Json, o: *mut Json) {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn cabinet(p: *mut Json, o: *mut Json) -> Cabinet {
-    let k: *mut Json = cabinet_type(o);
-    let u: V = rotate(v(1.0f64, 0.0f64), num(o, c"rotation".as_ptr().cast_mut()));
-    let mut c: Cabinet = Cabinet {
-        owner: o,
-        kind: k,
-        props: get(o, c"props".as_ptr().cast_mut()),
-        family: text(k, c"family".as_ptr().cast_mut()),
-        type_: text(k, c"type".as_ptr().cast_mut()),
-        defaults: family_of(PlanRef::from_raw(k)).as_ptr().cast_mut(),
-        center: xy(o),
-        u: if (flag(o, c"mirrored".as_ptr().cast_mut()) as i32) != 0 {
-            mul(u, -1i32 as f64)
+// Only the ABI conversion fills the raw identity and text fields. Fixture
+// calculations use numeric geometry and borrow their settings directly.
+fn cabinet_shape(spec: PlanRef<'_>, item: PlanRef<'_>) -> Cabinet {
+    let axis = rotate(v(1., 0.), item.num(c"rotation"));
+    let props = item.field(c"props");
+    let island = spec.is(c"family", c"island");
+    let vanity = spec.is(c"family", c"vanity");
+    let depth = clamp(item.num(c"depth"), 0.1, 100000.);
+    Cabinet {
+        center: item.xy(),
+        u: if item.flag(c"mirrored") {
+            mul(axis, -1.)
         } else {
-            u
+            axis
         },
-        d: perp(u),
-        width: clamp(num(o, c"width".as_ptr().cast_mut()), 0.1f64, 100000.0f64),
-        depth: clamp(num(o, c"depth".as_ptr().cast_mut()), 0.1f64, 100000.0f64),
-        height: clamp(num(o, c"height".as_ptr().cast_mut()), 0.1f64, 100000.0f64),
-        z: num(o, c"elevation".as_ptr().cast_mut()),
-        wall: is(
-            k,
-            c"family".as_ptr().cast_mut(),
-            c"wall".as_ptr().cast_mut(),
-        ),
-        island: is(
-            k,
-            c"family".as_ptr().cast_mut(),
-            c"island".as_ptr().cast_mut(),
-        ),
-        vanity: is(
-            k,
-            c"family".as_ptr().cast_mut(),
-            c"vanity".as_ptr().cast_mut(),
-        ),
-        filler: is(
-            k,
-            c"type".as_ptr().cast_mut(),
-            c"filler".as_ptr().cast_mut(),
-        ),
+        d: perp(axis),
+        width: clamp(item.num(c"width"), 0.1, 100000.),
+        depth,
+        height: clamp(item.num(c"height"), 0.1, 100000.),
+        z: item.num(c"elevation"),
+        wall: spec.is(c"family", c"wall"),
+        island,
+        vanity,
+        filler: spec.is(c"type", c"filler"),
+        top: (island || vanity || spec.is(c"family", c"base")) && props.option(c"countertop", true),
+        seat: if island {
+            clamp(props.number(c"seating", 12.), 0., fmax(0., depth - 12.))
+        } else {
+            0.
+        },
         ..Default::default()
-    };
-    if k.is_null() {
+    }
+}
+
+fn cabinet_data<'a>(lookup: SurfaceLookup<'a>, item: PlanRef<'a>) -> Cabinet {
+    let spec = cabinet_spec(lookup.loaded, item);
+    let mut c = cabinet_shape(spec, item);
+    c.owner = item.as_ptr().cast_mut();
+    c.kind = spec.as_ptr().cast_mut();
+    c.props = item.field(c"props").as_ptr().cast_mut();
+    c.family = spec.text(c"family").as_ptr().cast_mut();
+    c.type_ = spec.text(c"type").as_ptr().cast_mut();
+    c.defaults = family_of(spec).as_ptr().cast_mut();
+    if spec.is_null() {
         return c;
     }
-    c.top = ((c.island as i32) != 0
-        || (c.vanity as i32) != 0
-        || (is(
-            k,
-            c"family".as_ptr().cast_mut(),
-            c"base".as_ptr().cast_mut(),
-        ) as i32)
-            != 0)
-        && (option(c.props, c"countertop".as_ptr().cast_mut(), true) as i32) != 0;
-    c.thick = if (c.top as i32) != 0 {
-        clamp(
-            SurfaceLookup::active(p)
-                .cabinet_setting(PlanRef::from_raw(o), c"counterThickness")
-                .as_number(1.5f64),
-            0.25f64,
-            24.0f64,
-        )
-    } else {
-        0.0f64
-    };
-    c.overhang = clamp(
-        SurfaceLookup::active(p)
-            .cabinet_setting(PlanRef::from_raw(o), c"overhang")
-            .as_number(1.0f64),
-        0.0f64,
-        120.0f64,
-    );
-    if !c.wall
-        && !is(
-            k,
-            c"family".as_ptr().cast_mut(),
-            c"shelf".as_ptr().cast_mut(),
-        )
-        && !is(
-            k,
-            c"type".as_ptr().cast_mut(),
-            c"fridge".as_ptr().cast_mut(),
-        )
-        && {
-            let setting =
-                SurfaceLookup::active(p).cabinet_setting(PlanRef::from_raw(o), c"toeKick");
-            setting.kind() == J_BOOL && setting.scalar_number() != 0.0
+    let setting = |key: &CStr| lookup.cabinet_setting(item, key);
+    if c.top {
+        c.thick = clamp(setting(c"counterThickness").as_number(1.5), 0.25, 24.);
+    }
+    c.overhang = clamp(setting(c"overhang").as_number(1.), 0., 120.);
+    if !c.wall && !spec.is(c"family", c"shelf") && !spec.is(c"type", c"fridge") {
+        let kick = setting(c"toeKick");
+        if kick.kind() == J_BOOL && kick.scalar_number() != 0. {
+            c.toe = clamp(setting(c"toeHeight").as_number(4.), 0., c.height * 0.5);
+            c.recess = clamp(setting(c"toeDepth").as_number(3.), 0., c.depth * 0.5);
         }
-    {
-        c.toe = clamp(
-            SurfaceLookup::active(p)
-                .cabinet_setting(PlanRef::from_raw(o), c"toeHeight")
-                .as_number(4.0f64),
-            0.0f64,
-            c.height * 0.5f64,
-        );
-        c.recess = clamp(
-            SurfaceLookup::active(p)
-                .cabinet_setting(PlanRef::from_raw(o), c"toeDepth")
-                .as_number(3.0f64),
-            0.0f64,
-            c.depth * 0.5f64,
-        );
     }
-    if c.island {
-        c.seat = clamp(
-            number(c.props, c"seating".as_ptr().cast_mut(), 12.0f64),
-            0.0f64,
-            fmax(0.0f64, c.depth - 12.0f64),
-        );
-    }
-    return c;
+    c
+}
+
+/// # Safety
+/// The plan, item and active catalog must be live. The returned native
+/// record borrows its identity and labels from those trees.
+#[no_mangle]
+pub unsafe extern "C" fn cabinet(p: *mut Json, o: *mut Json) -> Cabinet {
+    // SAFETY: the lookup only reads the supplied trees.
+    unsafe { cabinet_data(SurfaceLookup::active(p), PlanRef::from_raw(o)) }
 }
 
 #[no_mangle]
 pub extern "C" fn cabinet_xy(c: Cabinet, x: f64, y: f64) -> V {
-    return add(c.center, add(mul(c.u, x), mul(c.d, y)));
+    add(c.center, add(mul(c.u, x), mul(c.d, y)))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn cabinet_basins(c: Cabinet, out: *mut Basin) -> i32 {
-    if !c.top {
-        return 0;
+#[derive(Default)]
+pub(crate) struct BasinLayout {
+    bowls: [Basin; 2],
+    count: usize,
+}
+
+impl BasinLayout {
+    pub(crate) fn as_slice(&self) -> &[Basin] {
+        &self.bowls[..self.count]
     }
-    let w: f64 = c.width;
-    let d: f64 = c.depth * 0.5f64;
-    let faucet: bool = option(c.props, c"faucet".as_ptr().cast_mut(), true);
-    if (c.island as i32) != 0
-        && (is(
-            c.props,
-            c"fixture".as_ptr().cast_mut(),
-            c"cooktop".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        (*out.offset(0isize)) = Basin {
-            center: V {
-                x: 0.0f64,
-                y: c.seat * 0.5f64,
-            },
-            w: fmin(30.0f64, w - 8.0f64),
-            d: fmin(21.0f64, c.depth - c.seat - 2.0f64),
+    fn pair(double: bool, spacing: f64, bowl: impl Fn(f64, bool) -> Basin) -> Self {
+        let mut layout = Self::default();
+        if double {
+            layout.bowls = [bowl(-spacing, true), bowl(spacing, false)];
+            layout.count = 2;
+        } else {
+            layout.bowls[0] = bowl(0., true);
+            layout.count = 1;
+        }
+        layout
+    }
+}
+
+fn lay_out_basins(c: Cabinet, props: PlanRef<'_>, kind: &CStr) -> BasinLayout {
+    if !c.top {
+        return BasinLayout::default();
+    }
+    let w = c.width;
+    let d = c.depth * 0.5;
+    let faucet = props.option(c"faucet", true);
+    if c.island && props.is(c"fixture", c"cooktop") {
+        let top = Basin {
+            center: v(0., c.seat * 0.5),
+            w: fmin(30., w - 8.),
+            d: fmin(21., c.depth - c.seat - 2.),
             cooktop: true,
             ..Default::default()
         };
-        return ((*out.offset(0isize)).w > 1.0f64 && (*out.offset(0isize)).d > 1.0f64) as i32;
+        return BasinLayout {
+            bowls: [top, Basin::default()],
+            count: usize::from(top.w > 1. && top.d > 1.),
+        };
     }
     if c.vanity {
-        if is(
-            c.props,
-            c"vanitySink".as_ptr().cast_mut(),
-            c"none".as_ptr().cast_mut(),
-        ) {
-            return 0;
+        if props.is(c"vanitySink", c"none") {
+            return BasinLayout::default();
         }
-        let n: i32 = if strcmp(c.type_, c"vanity-double".as_ptr().cast_mut()) == 0 {
-            2
-        } else {
-            1
-        };
-        let space: f64 = if n == 2 {
-            (w * 0.5f64 - 4.0f64)
-        } else {
-            (w - 6.0f64)
-        };
-        let vessel: bool = is(
-            c.props,
-            c"vanitySink".as_ptr().cast_mut(),
-            c"vessel".as_ptr().cast_mut(),
-        );
-        let integrated: bool = is(
-            c.props,
-            c"vanitySink".as_ptr().cast_mut(),
-            c"integrated".as_ptr().cast_mut(),
-        );
-        if space < 3.0f64 || c.depth < 9.0f64 {
-            return 0;
+        let double = kind == c"vanity-double";
+        let space = if double { w * 0.5 - 4. } else { w - 6. };
+        if space < 3. || c.depth < 9. {
+            return BasinLayout::default();
         }
-        let width: f64 = if (vessel as i32) != 0 {
-            fmin(16.0f64, space)
-        } else {
-            fmin(
-                (if (integrated as i32) != 0 { 18 } else { 17 }) as f64,
-                space,
-            )
-        };
-        let depth: f64 = if (vessel as i32) != 0 {
+        let vessel = props.is(c"vanitySink", c"vessel");
+        let integrated = props.is(c"vanitySink", c"integrated");
+        let width = fmin(
+            if vessel {
+                16.
+            } else if integrated {
+                18.
+            } else {
+                17.
+            },
+            space,
+        );
+        let depth = if vessel {
             width
         } else {
-            fmin(
-                (if (integrated as i32) != 0 { 13 } else { 14 }) as f64,
-                c.depth - 7.0f64,
-            )
+            fmin(if integrated { 13. } else { 14. }, c.depth - 7.)
         };
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                {
-                    let x: f64 = if n == 1 {
-                        0.0f64
-                    } else {
-                        (((if i != 0 { 1 } else { (-1i32) }) as f64) * (w * 0.25f64 + 1.0f64))
-                    };
-                    let y: f64 =
-                        d - ((if (vessel as i32) != 0 { 4 } else { 3 }) as f64) - depth * 0.5f64;
-                    (*out.offset(i as isize)) = Basin {
-                        center: V { x: x, y: y },
-                        faucet: V {
-                            x: x,
-                            y: fmax(
-                                (-d) + 1.5f64,
-                                y - depth * 0.5f64
-                                    - (if (vessel as i32) != 0 {
-                                        2.0f64
-                                    } else {
-                                        2.25f64
-                                    }),
-                            ),
-                        },
-                        w: width,
-                        d: depth,
-                        r: if (vessel as i32) != 0 {
-                            (width * 0.5f64)
-                        } else {
-                            3.0f64
-                        },
-                        depth: if (vessel as i32) != 0 { 5.5f64 } else { 6.0f64 },
-                        oval: !integrated,
-                        show_faucet: faucet,
-                        vessel: vessel,
-                        ..Default::default()
-                    };
-                }
-                i += 1;
-            }
-        }
-        return n;
+        let y = d - if vessel { 4. } else { 3. } - depth * 0.5;
+        let tap = fmax(-d + 1.5, y - depth * 0.5 - if vessel { 2. } else { 2.25 });
+        return BasinLayout::pair(double, w * 0.25 + 1., |x, _| Basin {
+            center: v(x, y),
+            faucet: v(x, tap),
+            w: width,
+            d: depth,
+            r: if vessel { width * 0.5 } else { 3. },
+            depth: if vessel { 5.5 } else { 6. },
+            oval: !integrated,
+            show_faucet: faucet,
+            vessel,
+            ..Default::default()
+        });
     }
-    if !(strcmp(c.type_, c"sink".as_ptr().cast_mut()) == 0)
-        && !((c.island as i32) != 0
-            && (is(
-                c.props,
-                c"fixture".as_ptr().cast_mut(),
-                c"sink".as_ptr().cast_mut(),
-            ) as i32)
-                != 0)
-    {
-        return 0;
+    if kind != c"sink" && !(c.island && props.is(c"fixture", c"sink")) {
+        return BasinLayout::default();
     }
-    let mut type_: *mut i8 = text(c.props, c"sink".as_ptr().cast_mut());
-    if (*type_) == 0 {
-        type_ = if (c.island as i32) != 0 {
-            c"undermount".as_ptr().cast_mut()
-        } else {
-            c"double".as_ptr().cast_mut()
-        };
-    }
-    if (c.island as i32) != 0
-        && (strcmp(type_, c"none".as_ptr().cast_mut()) == 0
-            || strcmp(type_, c"farmhouse".as_ptr().cast_mut()) == 0)
-    {
-        type_ = c"undermount".as_ptr().cast_mut();
-    }
-    if strcmp(type_, c"none".as_ptr().cast_mut()) == 0 {
-        return 0;
-    }
-    let apron: bool = strcmp(type_, c"farmhouse".as_ptr().cast_mut()) == 0;
-    let n: i32 = if strcmp(type_, c"double".as_ptr().cast_mut()) == 0 {
-        2
-    } else {
-        1
+    let style = match props.text(c"sink").to_bytes() {
+        b"" | b"none" | b"farmhouse" if c.island => c"undermount",
+        b"" => c"double",
+        b"none" => return BasinLayout::default(),
+        _ => props.text(c"sink"),
     };
-    let mut width: f64 = fmin(
-        (if (apron as i32) != 0 || n > 1 { 33 } else { 30 }) as f64,
-        w - ((if (apron as i32) != 0 { 4 } else { 6 }) as f64),
+    let apron = style == c"farmhouse";
+    let double = style == c"double";
+    let mut width = fmin(
+        if apron || double { 33. } else { 30. },
+        w - if apron { 4. } else { 6. },
     );
-    let depth: f64 = fmin(
-        (if (apron as i32) != 0 { 19 } else { 16 }) as f64,
-        c.depth - c.seat - ((if (apron as i32) != 0 { 4 } else { 8 }) as f64),
+    let depth = fmin(
+        if apron { 19. } else { 16. },
+        c.depth - c.seat - if apron { 4. } else { 8. },
     );
-    if n == 2 {
-        width = (width - 2.0f64) * 0.5f64;
+    if double {
+        width = (width - 2.) * 0.5;
     }
-    if width < 1.0f64 || depth < 1.0f64 {
+    if width < 1. || depth < 1. {
+        return BasinLayout::default();
+    }
+    let y = d - if apron { 0. } else { 3. } - depth * 0.5;
+    let tap = fmax(-d + c.seat + 1.5, y - depth * 0.5 - 2.5);
+    BasinLayout::pair(double, width * 0.5 + 1., |x, first| Basin {
+        center: v(x, y),
+        faucet: v(0., tap),
+        w: width,
+        d: depth,
+        r: if apron || style == c"undermount" {
+            1.
+        } else {
+            1.5
+        },
+        depth: if apron { 10. } else { 9. },
+        show_faucet: faucet && first,
+        apron,
+        ..Default::default()
+    })
+}
+
+pub(crate) fn fixture_basins(spec: PlanRef<'_>, item: PlanRef<'_>) -> BasinLayout {
+    lay_out_basins(
+        cabinet_shape(spec, item),
+        item.field(c"props"),
+        spec.text(c"type"),
+    )
+}
+
+/// # Safety
+/// The properties and type in the legacy cabinet must be live for this
+/// read. The returned layout contains values, with no borrowed pointers.
+pub(crate) unsafe fn cabinet_bowls(c: Cabinet) -> BasinLayout {
+    if !c.top {
+        return BasinLayout::default();
+    }
+    // SAFETY: both fields are read before returning the independent layout.
+    let kind = if c.type_.is_null() {
+        c""
+    } else {
+        unsafe { CStr::from_ptr(c.type_) }
+    };
+    lay_out_basins(c, unsafe { PlanRef::from_raw(c.props) }, kind)
+}
+
+/// # Safety
+/// The cabinet's borrowed fields must be readable. The caller provides
+/// writable storage for up to two basins, separate from those fields.
+#[no_mangle]
+pub unsafe extern "C" fn cabinet_basins(c: Cabinet, out: *mut Basin) -> i32 {
+    if out.is_null() {
         return 0;
     }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let x: f64 = if n == 1 {
-                    0.0f64
-                } else {
-                    (((if i != 0 { 1 } else { (-1i32) }) as f64) * (width * 0.5f64 + 1.0f64))
-                };
-                let y: f64 =
-                    d - ((if (apron as i32) != 0 { 0 } else { 3 }) as f64) - depth * 0.5f64;
-                (*out.offset(i as isize)) = Basin {
-                    center: V { x: x, y: y },
-                    faucet: V {
-                        x: 0.0f64,
-                        y: fmax((-d) + c.seat + 1.5f64, y - depth * 0.5f64 - 2.5f64),
-                    },
-                    w: width,
-                    d: depth,
-                    r: if (apron as i32) != 0
-                        || strcmp(type_, c"undermount".as_ptr().cast_mut()) == 0
-                    {
-                        1.0f64
-                    } else {
-                        1.5f64
-                    },
-                    depth: (if (apron as i32) != 0 { 10 } else { 9 }) as f64,
-                    show_faucet: (faucet as i32) != 0 && i == 0,
-                    apron: apron,
-                    ..Default::default()
-                };
-            }
-            i += 1;
-        }
-    }
-    return n;
+    // SAFETY: the layout is owned here and its initialized prefix contains
+    // at most two values. Do not write unused slots.
+    let layout = unsafe { cabinet_bowls(c) };
+    let bowls = layout.as_slice();
+    unsafe { std::ptr::copy_nonoverlapping(bowls.as_ptr(), out, bowls.len()) };
+    bowls.len() as i32
 }
 
 #[no_mangle]
@@ -806,10 +723,9 @@ pub unsafe extern "C" fn cabinet_outline(c: Cabinet, counter: bool) -> Footprint
             }
         }
     } else if counter {
-        let mut bowls: [Basin; 2] = [Basin::default(); 2];
-        if cabinet_basins(c, &raw mut bowls as *mut Basin) != 0 && (bowls[0].apron as i32) != 0 {
-            let r: f64 = bowls[0].w * 0.5f64;
-            let y: f64 = d - bowls[0].d;
+        if let Some(bowl) = cabinet_bowls(c).as_slice().first().filter(|b| b.apron) {
+            let r: f64 = bowl.w * 0.5f64;
+            let y: f64 = d - bowl.d;
             f = Footprint {
                 pt: {
                     let mut values = [V::default(); 16];
@@ -2635,9 +2551,8 @@ pub unsafe extern "C" fn cabinet_faces(
             );
             b = x;
         }
-        let mut basins: [Basin; 2] = [Basin::default(); 2];
-        if cabinet_basins(c, &raw mut basins as *mut Basin) != 0 && (basins[0].apron as i32) != 0 {
-            let half: f64 = basins[0].w * 0.5f64;
+        if let Some(bowl) = cabinet_bowls(c).as_slice().first().filter(|b| b.apron) {
+            let half: f64 = bowl.w * 0.5f64;
             let x: V = cabinet_xy(c, -half, d);
             let y: V = cabinet_xy(c, half, d);
             face_item(
@@ -5230,8 +5145,11 @@ unsafe fn face_show(d: *mut FaceEditor) {
     (*d).custom = count(get((*d).c.props, c"face".as_ptr().cast_mut())) > 0;
     (*d).editable = editable_front((*d).c);
     (*d).span = (*d).c.height - (*d).c.toe;
-    let mut bowls: [Basin; 2] = [Basin::default(); 2];
-    if cabinet_basins((*d).c, &raw mut bowls as *mut Basin) != 0 && (bowls[0].apron as i32) != 0 {
+    if cabinet_bowls((*d).c)
+        .as_slice()
+        .first()
+        .is_some_and(|b| b.apron)
+    {
         (*d).span = fmax(0.0f64, (*d).span - 9.0f64);
     }
     free((*d).faces as *mut c_void);
@@ -6525,6 +6443,48 @@ pub unsafe extern "C" fn cabinet_draw(a: V, b: V) -> bool {
 #[cfg(test)]
 mod cabinet_code_tests {
     use super::*;
+    #[test]
+    fn double_vanity_bowls_own_their_points_and_each_has_a_faucet() {
+        let spec =
+            json::Owned::from_bytes(br#"{"family":"vanity","type":"vanity-double"}"#).unwrap();
+        let mut item =
+            json::Owned::from_bytes(br#"{"width":60,"depth":24,"props":{"vanitySink":"vessel"}}"#)
+                .unwrap();
+        let layout = fixture_basins(spec.view(), item.view());
+        item.edit().field(c"props").set_text(c"vanitySink", c"none");
+        assert!(fixture_basins(spec.view(), item.view())
+            .as_slice()
+            .is_empty());
+        let bowls = layout.as_slice();
+        assert_eq!(bowls.len(), 2);
+        assert_eq!(bowls[0].center.x, -16.);
+        assert_eq!(bowls[1].center.x, 16.);
+        assert!(bowls
+            .iter()
+            .all(|b| b.show_faucet && b.vessel && b.w == b.d));
+    }
+
+    #[test]
+    fn island_sink_seating_and_cooktop_use_the_available_depth() {
+        let spec = json::Owned::from_bytes(br#"{"family":"island"}"#).unwrap();
+        let mut item = json::Owned::from_bytes(
+            br#"{"width":60,"depth":30,"props":{"seating":100,"fixture":"cooktop"}}"#,
+        )
+        .unwrap();
+        let cooktop = fixture_basins(spec.view(), item.view());
+        assert_eq!(cooktop.as_slice().len(), 1);
+        assert!(cooktop.as_slice()[0].cooktop);
+        assert_eq!(cooktop.as_slice()[0].d, 10.);
+        let mut props = item.edit().into_field(c"props");
+        props.set_text(c"fixture", c"sink");
+        props.set_text(c"sink", c"double");
+        let sink = fixture_basins(spec.view(), item.view());
+        assert_eq!(sink.as_slice().len(), 2);
+        assert!(sink.as_slice()[0].show_faucet);
+        assert!(!sink.as_slice()[1].show_faucet);
+        assert_eq!(sink.as_slice()[0].d, 4.);
+    }
+
     #[test]
     fn sort_by_width_then_suffix() {
         assert!(compare_codes(c"B9", c"B12").is_lt());

@@ -972,8 +972,7 @@ unsafe fn carcass(m: *mut Casework) {
     if strcmp(c.type_, c"fridge".as_ptr().cast_mut()) == 0 {
         low = fmax(z, h - clamp(c.height - 66.0f64, 12.0f64, 18.0f64));
     }
-    let mut bs: [Basin; 2] = [Basin::default(); 2];
-    let sinks: i32 = cabinet_basins(c, &raw mut bs as *mut Basin);
+    let sinks = !cabinet_bowls(c).as_slice().is_empty();
     if rect {
         let fridge: bool = strcmp(c.type_, c"fridge".as_ptr().cast_mut()) == 0;
         let side: f64 = if (fridge as i32) != 0 {
@@ -1029,7 +1028,7 @@ unsafe fn carcass(m: *mut Casework) {
             low + board,
             (*m).box_,
         );
-        if sinks == 0 {
+        if !sinks {
             panel_box(
                 s,
                 box_,
@@ -1122,7 +1121,7 @@ unsafe fn carcass(m: *mut Casework) {
             })
         })
     });
-    if sinks != 0
+    if sinks
         || strcmp(c.type_, c"drawer".as_ptr().cast_mut()) == 0
         || strcmp(c.type_, c"oven".as_ptr().cast_mut()) == 0
     {
@@ -1246,14 +1245,8 @@ pub unsafe extern "C" fn cabinet_model(s: *mut Scene, o: *mut Json, base: f64) {
         }
     }
     free(faces as *mut c_void);
-    let mut basins: [Basin; 2] = [Basin::default(); 2];
-    n = cabinet_basins(c, &raw mut basins as *mut Basin);
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            basin(&raw mut m, basins[i as usize]);
-            i += 1;
-        }
+    for &bowl in cabinet_bowls(c).as_slice() {
+        basin(&raw mut m, bowl);
     }
     (*s).room = room;
 }

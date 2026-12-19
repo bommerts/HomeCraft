@@ -618,7 +618,7 @@ unsafe fn migrate(p: *mut Json) -> bool {
     site_normalize(p, true);
     normalize_living_labels(&mut PlanEdit::from_raw(p));
     normalize_regions(p);
-    prune_layers(p);
+    prune_layers(PlanEdit::from_raw(p));
     return true;
 }
 
@@ -784,191 +784,244 @@ pub unsafe extern "C" fn entity_kind(group: *mut i8, o: *mut Json) -> *mut i8 {
 /* Layer references are typed. A wall and a fixture imported with the same
 identifier can still have separate layers. The identifier may contain ':'. */
 
-unsafe fn type_prefix(key: *mut i8, type_: *mut i8) -> bool {
-    c_bytes(key)
-        .strip_prefix(c_bytes(type_))
-        .is_some_and(|rest| rest.starts_with(b":"))
+/// Split on the first separator. Identifiers of imported objects and
+/// automatic rooms can themselves contain colons.
+fn layer_parts(key: &CStr) -> Option<(&[u8], &CStr)> {
+    let bytes = key.to_bytes_with_nul();
+    let split = bytes.iter().position(|&b| b == b':')?;
+    Some((
+        &bytes[..split],
+        CStr::from_bytes_with_nul(&bytes[split + 1..]).ok()?,
+    ))
 }
 
-unsafe fn layer_ref(p: *mut Json, entry: *mut Json, o: *mut Json, fallback: *mut i8) -> bool {
-    let key: *mut i8 = (*entry).key;
-    let sep: *mut i8 = if !key.is_null() {
-        strchr(key, 58)
-    } else {
-        null_mut::<i8>()
+fn layer_matches(key: &CStr, group: &CStr, item: PlanRef<'_>, fallback: Option<&CStr>) -> bool {
+    let Some((prefix, owner)) = layer_parts(key) else {
+        return false;
     };
-    if sep.is_null() || o.is_null() {
+    if group.is_empty() || owner.is_empty() {
         return false;
     }
-    let identifier: *mut i8 = if (*id(o) as i32) != 0 {
-        id(o)
+    let id = if item.id().is_empty() {
+        item.key().unwrap_or(c"")
     } else {
-        (*o).key
+        item.id()
     };
-    if identifier.is_null() || (*identifier) == 0 || !(strcmp(sep.offset(1isize), identifier) == 0)
-    {
+    if id != owner {
         return false;
     }
-    let group: *mut i8 = entity_group(p, o);
-    if (*group) == 0 {
-        return false;
+    if group == c"roomTags" && prefix == b"room-label" {
+        return fallback
+            .is_none_or(|name| matches!(name.to_bytes(), b"room-labels" | b"room-dims"));
     }
-    if strcmp(group, c"roomTags".as_ptr().cast_mut()) == 0
-        && (type_prefix(key, c"room-label".as_ptr().cast_mut()) as i32) != 0
-    {
-        return fallback.is_null()
-            || strcmp(fallback, c"room-labels".as_ptr().cast_mut()) == 0
-            || strcmp(fallback, c"room-dims".as_ptr().cast_mut()) == 0;
-    }
-    return (type_prefix(key, entity_kind(group, o)) as i32) != 0
-        || (type_prefix(key, group) as i32) != 0
-        || (strcmp(group, c"mepRuns".as_ptr().cast_mut()) == 0
-            && (type_prefix(key, c"mepRun".as_ptr().cast_mut()) as i32) != 0)
-        || (strcmp(group, c"walkPaths".as_ptr().cast_mut()) == 0
-            && (type_prefix(key, c"walkPath".as_ptr().cast_mut()) as i32) != 0)
-        || (strcmp(group, c"annotations".as_ptr().cast_mut()) == 0
-            && (type_prefix(key, c"annotation".as_ptr().cast_mut()) as i32) != 0);
+    prefix == kind_for_object(group, item).to_bytes()
+        || prefix == group.to_bytes()
+        || matches!(
+            (group.to_bytes(), prefix),
+            (b"mepRuns", b"mepRun") | (b"walkPaths", b"walkPath") | (b"annotations", b"annotation")
+        )
 }
 
+pub(crate) fn assigned_layer<'a>(
+    plan: PlanRef<'a>,
+    group: &CStr,
+    item: PlanRef<'_>,
+    fallback: Option<&CStr>,
+) -> Option<&'a CStr> {
+    if item.is_null() {
+        return None;
+    }
+    plan.field(c"objectLayers").children().find_map(|entry| {
+        let value = entry.as_text();
+        (!value.is_empty() && layer_matches(entry.key()?, group, item, fallback)).then_some(value)
+    })
+}
+
+// Resolve the indices while the drawing and owner are both readable.
+// Deletion can release the source of a borrowed label or material key.
+fn bound_layers(plan: PlanRef<'_>, item: PlanRef<'_>, group: &CStr) -> Vec<i32> {
+    let layers = plan.field(c"objectLayers");
+    (0..layers.count())
+        .rev()
+        .filter(|&i| {
+            layers
+                .at(i)
+                .key()
+                .is_some_and(|key| layer_matches(key, group, item, None))
+        })
+        .collect()
+}
+
+fn bound_materials(plan: PlanRef<'_>, item: PlanRef<'_>) -> Vec<i32> {
+    let id = item.id().to_bytes();
+    if id.is_empty() {
+        return Vec::new();
+    }
+    let materials = plan.field(c"materials");
+    (0..materials.count())
+        .rev()
+        .filter(|&i| {
+            materials.at(i).key().is_some_and(|key| {
+                let bytes = key.to_bytes();
+                slot_of(bytes, id).is_some() || bytes.splitn(2, |&b| b == b'@').nth(1) == Some(id)
+            })
+        })
+        .collect()
+}
+
+fn remove_bindings(plan: &mut PlanEdit<'_>, layers: Vec<i32>, materials: Vec<i32>) {
+    let mut overrides = plan.field(c"objectLayers");
+    for i in layers {
+        overrides.remove(i);
+    }
+    if !overrides.view().is_null() && overrides.view().count() == 0 {
+        plan.unset(c"objectLayers");
+    }
+    let mut finishes = plan.field(c"materials");
+    for i in materials {
+        finishes.remove(i);
+    }
+}
+
+/// Clear the layer and paint overrides for a stored collection row.
+/// Native transient labels go through clear_entity_bindings instead.
+pub(crate) fn clear_row_bindings(plan: &mut PlanEdit<'_>, collection: &CStr, index: i32) {
+    let drawing = plan.view();
+    let item = drawing.field(collection).at(index);
+    if item.is_null() {
+        return;
+    }
+    let layers = bound_layers(drawing, item, collection);
+    let materials = bound_materials(drawing, item);
+    remove_bindings(plan, layers, materials);
+}
+
+/// # Safety
+/// The plan is editable on the current thread. The item is null or
+/// readable during the lookup, including any transient editor label.
 #[no_mangle]
 pub unsafe extern "C" fn clear_layer(p: *mut Json, o: *mut Json) {
-    let over: *mut Json = get(p, c"objectLayers".as_ptr().cast_mut());
-    {
-        let mut i: i32 = count(over) - 1;
-        while i >= 0 {
-            if layer_ref(p, at(over, i), o, null_mut::<i8>()) {
-                remove_at(over, i);
-            }
-            i -= 1;
-        }
-    }
-    if !over.is_null() && count(over) == 0 {
-        unset(p, c"objectLayers".as_ptr().cast_mut());
-    }
+    // SAFETY: all reads end before removing any referenced storage.
+    let rows = unsafe {
+        bound_layers(
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(o),
+            CStr::from_ptr(entity_group(p, o)),
+        )
+    };
+    remove_bindings(&mut unsafe { PlanEdit::from_raw(p) }, rows, Vec::new());
 }
 
+fn layer_key(group: &CStr, item: PlanRef<'_>) -> Option<CString> {
+    let kind = kind_for_object(group, item);
+    let identifier = match group.to_bytes() {
+        b"livingAreaLabels" | b"sunShadows" | b"terrain" => item.key()?,
+        _ => item.id(),
+    };
+    if kind.is_empty() || identifier.is_empty() {
+        return None;
+    }
+    Some(c_text(
+        [kind.to_bytes(), b":", identifier.to_bytes()].concat(),
+    ))
+}
+
+/// # Safety
+/// The plan must be editable. The item and optional terminated layer
+/// name must remain readable through the initial lookup.
 #[no_mangle]
 pub unsafe extern "C" fn set_object_layer(p: *mut Json, o: *mut Json, layer: *mut i8) {
     if o.is_null() {
         return;
     }
-    let group: *mut i8 = entity_group(p, o);
-    let kind = c_bytes(entity_kind(group, o));
-    let identifier = c_bytes(
-        if matches!(
-            c_bytes(group),
-            b"livingAreaLabels" | b"sunShadows" | b"terrain"
-        ) {
-            (*o).key
-        } else {
-            id(o)
-        },
-    );
-    if kind.is_empty() || identifier.is_empty() {
+    // SAFETY: copy the name before removing its possible source.
+    let group = unsafe { CStr::from_ptr(entity_group(p, o)) };
+    let item = unsafe { PlanRef::from_raw(o) };
+    let Some(key) = layer_key(group, item) else {
         return;
-    }
-    // Clearing the old layer can free the text that `layer` points to.
-    let key = c_text([kind, b":", identifier].concat());
-    let value = c_text(c_bytes(layer));
-    clear_layer(p, o);
-    if !value.is_empty() {
-        setstr(
-            ensure(p, c"objectLayers".as_ptr().cast_mut(), OBJECT),
-            key.as_ptr().cast_mut(),
-            value.as_ptr().cast_mut(),
-        );
+    };
+    let value = if layer.is_null() {
+        None
+    } else {
+        Some(unsafe { CStr::from_ptr(layer) }.to_owned())
+    };
+    let rows = bound_layers(unsafe { PlanRef::from_raw(p) }, item, group);
+    let mut plan = unsafe { PlanEdit::from_raw(p) };
+    remove_bindings(&mut plan, rows, Vec::new());
+    if let Some(value) = value.filter(|name| !name.is_empty()) {
+        if plan.view().field(c"objectLayers").kind() == NIL {
+            plan.replace_object(c"objectLayers");
+        }
+        plan.field(c"objectLayers").set_text(&key, &value);
     }
 }
 
+/// # Safety
+/// The plan and item are readable, and fallback is null or terminated.
+/// The result borrows a string in the plan or the original fallback.
 #[no_mangle]
 pub unsafe extern "C" fn object_layer(p: *mut Json, o: *mut Json, fallback: *mut i8) -> *mut i8 {
-    let over: *mut Json = get(p, c"objectLayers".as_ptr().cast_mut());
-    if !o.is_null() && count(over) != 0 {
-        {
-            let mut i: i32 = 0;
-            while i < count(over) {
-                {
-                    let entry: *mut Json = at(over, i);
-                    if (*str(entry) as i32) != 0 && (layer_ref(p, entry, o, fallback) as i32) != 0 {
-                        return str(entry);
-                    }
-                }
-                i += 1;
-            }
-        }
+    // SAFETY: no tree edits or UI callbacks occur during lookup.
+    let drawing = unsafe { PlanRef::from_raw(p) };
+    if o.is_null() || drawing.field(c"objectLayers").count() == 0 {
+        return fallback;
     }
-    return fallback;
+    let group = unsafe { CStr::from_ptr(entity_group(p, o)) };
+    let name = (!fallback.is_null()).then(|| unsafe { CStr::from_ptr(fallback) });
+    assigned_layer(drawing, group, unsafe { PlanRef::from_raw(o) }, name)
+        .map_or(fallback, |s| s.as_ptr().cast_mut())
 }
 
-unsafe fn prune_layers(p: *mut Json) {
-    let mut users: *mut Json = get(p, c"userLayers".as_ptr().cast_mut());
-    let over: *mut Json = get(p, c"objectLayers".as_ptr().cast_mut());
-    if !users.is_null() && ((*users).kind != ARRAY || count(users) == 0) {
-        unset(p, c"userLayers".as_ptr().cast_mut());
-        users = null_mut::<Json>();
+fn live_layer(plan: PlanRef<'_>, entry: PlanRef<'_>) -> bool {
+    let Some((kind, id)) = entry.key().and_then(layer_parts) else {
+        return false;
+    };
+    let layer = entry.as_text();
+    if layer.is_empty() || id.is_empty() {
+        return false;
     }
-    if over.is_null() {
-        return;
-    }
-    if (*over).kind != OBJECT {
-        unset(p, c"objectLayers".as_ptr().cast_mut());
-        return;
-    }
-    {
-        let mut i: i32 = count(over) - 1;
-        while i >= 0 {
-            {
-                let e: *mut Json = at(over, i);
-                let layer: *mut i8 = str(e);
-                let key: *mut i8 = (*e).key;
-                let sep: *mut i8 = if !key.is_null() {
-                    strchr(key, 58)
-                } else {
-                    null_mut::<i8>()
-                };
-                let mut gone: bool = (*layer) == 0
-                    || sep.is_null()
-                    || (*sep.offset(1isize)) == 0
-                    || (strncmp(layer, c"user:".as_ptr().cast_mut(), 5usize) == 0
-                        && find_id(users, layer.offset(5isize)).is_null());
-                if !gone {
-                    let id0: *mut i8 = sep.offset(1isize);
-                    if (type_prefix(key, c"room".as_ptr().cast_mut()) as i32) != 0
-                        || (type_prefix(key, c"room-label".as_ptr().cast_mut()) as i32) != 0
-                    {
-                        gone = strncmp(id0, c"auto:".as_ptr().cast_mut(), 5usize) != 0
-                            && find_id(get(p, c"roomTags".as_ptr().cast_mut()), id0).is_null();
-                    } else if type_prefix(key, c"wall".as_ptr().cast_mut()) {
-                        gone = find_id(get(p, c"walls".as_ptr().cast_mut()), id0).is_null();
-                    } else if type_prefix(key, c"opening".as_ptr().cast_mut()) {
-                        gone = find_id(get(p, c"openings".as_ptr().cast_mut()), id0).is_null();
-                    } else if type_prefix(key, c"object".as_ptr().cast_mut()) {
-                        gone = find_id(get(p, c"objects".as_ptr().cast_mut()), id0).is_null();
-                    } else if type_prefix(key, c"living-area".as_ptr().cast_mut()) {
-                        gone = find_id(get(p, c"levels".as_ptr().cast_mut()), id0).is_null();
-                    } else if type_prefix(key, c"sunshadow".as_ptr().cast_mut()) {
-                        gone = get(get(p, c"sunShadows".as_ptr().cast_mut()), id0).is_null();
-                    } else if type_prefix(key, c"sunangle".as_ptr().cast_mut()) {
-                        gone = find_id(get(p, c"sunAngles".as_ptr().cast_mut()), id0).is_null();
-                    } else if type_prefix(key, c"terrain".as_ptr().cast_mut()) {
-                        gone = get(p, c"terrain".as_ptr().cast_mut()).is_null();
-                    } else if type_prefix(key, c"foundation".as_ptr().cast_mut()) {
-                        gone = !flag(
-                            get(p, c"foundation".as_ptr().cast_mut()),
-                            c"built".as_ptr().cast_mut(),
-                        );
-                    }
-                }
-                if gone {
-                    remove_at(over, i);
-                }
-            }
-            i -= 1;
+    if let Some(suffix) = layer.to_bytes_with_nul().strip_prefix(b"user:") {
+        let Ok(name) = CStr::from_bytes_with_nul(suffix) else {
+            return false;
+        };
+        if plan.field(c"userLayers").find_id(name).is_null() {
+            return false;
         }
     }
-    if count(over) == 0 {
-        unset(p, c"objectLayers".as_ptr().cast_mut());
+    let collection = match kind {
+        b"room" | b"room-label" if id.to_bytes().starts_with(b"auto:") => return true,
+        b"room" | b"room-label" => c"roomTags",
+        b"wall" => c"walls",
+        b"opening" => c"openings",
+        b"object" => c"objects",
+        b"living-area" => c"levels",
+        b"sunshadow" => return !plan.field(c"sunShadows").field(id).is_null(),
+        b"sunangle" => c"sunAngles",
+        b"terrain" => return !plan.field(c"terrain").is_null(),
+        b"foundation" => return plan.field(c"foundation").flag(c"built"),
+        _ => return true,
+    };
+    !plan.field(collection).find_id(id).is_null()
+}
+
+fn prune_layers(mut plan: PlanEdit<'_>) {
+    let users = plan.view().field(c"userLayers");
+    if !users.is_null() && (users.kind() != ARRAY || users.count() == 0) {
+        plan.unset(c"userLayers");
     }
+    let layers = plan.view().field(c"objectLayers");
+    if layers.is_null() {
+        return;
+    }
+    if layers.kind() != OBJECT {
+        plan.unset(c"objectLayers");
+        return;
+    }
+    let remove = (0..layers.count())
+        .rev()
+        .filter(|&i| !live_layer(plan.view(), layers.at(i)))
+        .collect();
+    remove_bindings(&mut plan, remove, Vec::new());
 }
 
 #[no_mangle]
@@ -1738,7 +1791,7 @@ pub unsafe extern "C" fn commit_action(d: *mut Document, label: *mut i8) -> bool
         travel(d, 0);
         return false;
     }
-    prune_layers((*d).plan);
+    prune_layers(PlanEdit::from_raw((*d).plan));
     update_shadows(d);
     if save_step(d, label) {
         return true;
@@ -2044,36 +2097,31 @@ pub unsafe extern "C" fn reflect_finishes(p: *mut Json, w: *mut Json) {
 }
 
 unsafe fn erase_materials(p: *mut Json, item: *mut Json) {
-    let materials: *mut Json = get(p, c"materials".as_ptr().cast_mut());
-    let n: usize = strlen(id(item));
-    if n == 0 {
-        return;
-    }
-    {
-        let mut i: i32 = count(materials) - 1;
-        while i >= 0 {
-            {
-                let key: *mut i8 = (*at(materials, i)).key;
-                let section: *mut i8 = if !key.is_null() {
-                    strchr(key, 64)
-                } else {
-                    null_mut::<i8>()
-                };
-                if !owner_slot(at(materials, i), item).is_null()
-                    || (!section.is_null() && strcmp(section.offset(1isize), id(item)) == 0)
-                {
-                    remove_at(materials, i);
-                }
-            }
-            i -= 1;
-        }
+    // SAFETY: the plan and item are readable until the lookup ends. Only
+    // the indices survive into the exclusive edit of the material list.
+    let rows = unsafe { bound_materials(PlanRef::from_raw(p), PlanRef::from_raw(item)) };
+    let mut materials = unsafe { PlanEdit::from_raw(p) }.into_field(c"materials");
+    for i in rows {
+        materials.remove(i);
     }
 }
 
+/// # Safety
+/// The live plan is exclusively editable. The item may be a child of
+/// that drawing or a separate readable transient editor object.
 #[no_mangle]
 pub unsafe extern "C" fn clear_entity_bindings(p: *mut Json, item: *mut Json) {
-    clear_layer(p, item);
-    erase_materials(p, item);
+    // SAFETY: compute both lists before any borrowed keys are released.
+    let (drawing, object, group) = unsafe {
+        (
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(item),
+            CStr::from_ptr(entity_group(p, item)),
+        )
+    };
+    let layers = bound_layers(drawing, object, group);
+    let materials = bound_materials(drawing, object);
+    remove_bindings(&mut unsafe { PlanEdit::from_raw(p) }, layers, materials);
 }
 
 #[no_mangle]
@@ -4820,6 +4868,54 @@ mod tests {
         assert_eq!(nearest_gap(25.0, 0.0, 100.0, blocked()), Some(20.0));
         assert_eq!(nearest_gap(75.0, 0.0, 100.0, blocked()), Some(80.0));
         assert_eq!(nearest_gap(75.0, 65.0, 75.0, blocked()), None);
+    }
+
+    #[test]
+    fn clearing_a_run_keeps_other_layer_types_with_the_same_identifier() {
+        let mut plan=json::Owned::from_bytes(br#"{
+            "mepRuns":[{"id":"a:b"}],"walls":[{"id":"a:b"}],
+            "objectLayers":{"run:a:b":"pipes","wall:a:b":"walls","mepRun:a:b":"old","mepRuns:a:b":"other","run:a:bc":"kept"},
+            "materials":{"a:b:body":"red","a:b:c0:body":"blue","a:b2:body":"green","w:left@a:b":"room"}}"#).unwrap();
+        let run = plan.view().field(c"mepRuns").at(0);
+        assert_eq!(
+            assigned_layer(plan.view(), c"mepRuns", run, None),
+            Some(c"pipes")
+        );
+        let stamp = plan.view().stamp(0);
+        clear_row_bindings(&mut plan.edit(), c"mepRuns", 2);
+        assert_eq!(plan.view().stamp(0), stamp);
+        clear_row_bindings(&mut plan.edit(), c"mepRuns", 0);
+        let layers = plan.view().field(c"objectLayers");
+        assert_eq!(layers.count(), 2);
+        assert_eq!(layers.text(c"wall:a:b"), c"walls");
+        assert_eq!(layers.text(c"run:a:bc"), c"kept");
+        assert_eq!(plan.view().field(c"materials").count(), 2);
+        assert_eq!(
+            plan.view().field(c"materials").text(c"a:b:c0:body"),
+            c"blue"
+        );
+    }
+
+    #[test]
+    fn pruning_resolves_user_layers_and_preserves_automatic_room_references() {
+        let mut plan = json::Owned::from_bytes(
+            br#"{
+            "userLayers":[{"id":"plan:1"}],"objects":[{"id":"1"},{"id":"2"}],
+            "objectLayers":{"object:1":"user:plan:1","object:2":"user:gone","wall:1":"exterior",
+            "room-label:auto:4":"text","room:auto:4":"rooms","wall:":"invalid","bad":"invalid"}}"#,
+        )
+        .unwrap();
+        prune_layers(plan.edit());
+        assert_eq!(plan.view().field(c"objectLayers").count(), 3);
+        let room = json::Owned::from_bytes(br#"{"id":"auto:4"}"#).unwrap();
+        assert_eq!(
+            assigned_layer(plan.view(), c"roomTags", room.view(), Some(c"room-dims")),
+            Some(c"text")
+        );
+        assert_eq!(
+            assigned_layer(plan.view(), c"roomTags", room.view(), Some(c"floors")),
+            Some(c"rooms")
+        );
     }
 
     #[test]

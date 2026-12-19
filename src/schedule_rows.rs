@@ -1346,19 +1346,16 @@ fn duct_row(src: Source<'_>, rows: &mut PlanEdit<'_>, o: PlanItem<'_>, info: Pla
 /// Name the sink in a cabinet, since the cabinet itself is not the fixture.
 fn equipment_name(src: Source<'_>, o: PlanItem<'_>, name: &CStr, hvac: bool) -> CString {
     let name = text_or(o.view(), c"label", name);
-    // SAFETY: the plan and object are live. A cabinet has at most two basins.
-    let sink = unsafe {
-        if hvac || cabinet_type(o.raw()).is_null() {
-            return name.to_owned();
-        }
-        let c = cabinet(src.plan.raw(), o.raw());
-        let mut basins = [Basin::default(); 2];
-        let n = cabinet_basins(c, basins.as_mut_ptr());
-        match (c.vanity, n > 1) {
-            (true, true) => c"2 lavatories",
-            (true, false) => c"lavatory",
-            _ => c"kitchen sink",
-        }
+    let spec = cabinet_spec(src.catalog, o.view());
+    if hvac || spec.is_null() {
+        return name.to_owned();
+    }
+    let sink = if !spec.is(c"family", c"vanity") {
+        c"kitchen sink"
+    } else if fixture_basins(spec, o.view()).as_slice().len() > 1 {
+        c"2 lavatories"
+    } else {
+        c"lavatory"
     };
     joined_text(1024, &[name, c" - ", sink])
 }

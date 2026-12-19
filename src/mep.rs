@@ -306,7 +306,7 @@ fn run_spec(lib: PlanRef<'_>, plan: PlanRef<'_>, kind: &CStr, automatic: bool) -
     result
 }
 
-fn prepare_run(
+pub(crate) fn prepare_run(
     lib: PlanRef<'_>,
     plan: PlanRef<'_>,
     level: &CStr,
@@ -374,7 +374,7 @@ pub unsafe extern "C" fn new_run(
     plan.field(c"mepRuns").at(index).as_mut_ptr()
 }
 
-fn move_end(mut points: PlanEdit<'_>, start: bool, q: V) {
+pub(crate) fn move_end(mut points: PlanEdit<'_>, start: bool, q: V) {
     let rows = points.view();
     let n = rows.count();
     if rows.kind() != ARRAY || n < 2 {
@@ -532,7 +532,7 @@ fn migrate_mep(lib: PlanRef<'_>, mut plan: PlanEdit<'_>) {
     }
 }
 
-fn normalize_runs(lib: PlanRef<'_>, mut plan: PlanEdit<'_>) -> Vec<i32> {
+fn normalize_runs(lib: PlanRef<'_>, plan: &mut PlanEdit<'_>) -> Vec<i32> {
     let (mut runs, levels) = plan.field_with(c"mepRuns", c"levels");
     let mut discarded = Vec::new();
     for i in (0..runs.view().count()).rev() {
@@ -564,16 +564,13 @@ pub unsafe extern "C" fn normalize_mep(p: *mut Json, migration: bool) {
     if migration {
         migrate_mep(lib, unsafe { PlanEdit::from_raw(p) });
     }
-    // Release all child borrows before changing layer and material bindings.
-    let discarded = normalize_runs(lib, unsafe { PlanEdit::from_raw(p) });
+    // SAFETY: the drawing stays exclusive through normalization. Release
+    // child borrows before changing layer and material bindings.
+    let mut plan = unsafe { PlanEdit::from_raw(p) };
+    let discarded = normalize_runs(lib, &mut plan);
     for i in discarded {
-        // SAFETY: removal is in reverse index order. Clearing bindings does
-        // not remove the run or its siblings, and retains no references.
-        unsafe {
-            let row = PlanEdit::from_raw(p).field(c"mepRuns").at(i).as_mut_ptr();
-            clear_entity_bindings(p, row);
-            PlanEdit::from_raw(p).field(c"mepRuns").remove(i);
-        }
+        clear_row_bindings(&mut plan, c"mepRuns", i);
+        plan.field(c"mepRuns").remove(i);
     }
     // SAFETY: the drawing has no remaining tree borrows.
     unsafe { follow_systems(p, migration) };
