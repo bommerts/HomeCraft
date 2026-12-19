@@ -761,136 +761,205 @@ unsafe fn caption(d: *mut Draw, at0: V, s: *mut i8, size: i32, ink: u32) {
     rotated_caption(d, at0, s, size, ink, 0.0f64);
 }
 
-unsafe fn owner_layer(d: *mut Draw, o: *mut Json, layer: *mut i8) {
-    (*d).owner = (if (*d).dc.is_null()
-        && !(*d).measuring
-        && ((item_locked(o) as i32) != 0
-            || (!layer.is_null() && (layer_locked(object_layer(plan(), o, layer)) as i32) != 0))
-    {
-        null_mut::<Json>()
-    } else {
-        o
-    });
-    if !(*d).samples.is_null() {
-        let key: *mut i8 = if !o.is_null() || !layer.is_null() {
-            object_layer(
-                plan(),
-                o,
-                if !layer.is_null() {
-                    layer
-                } else {
-                    default_layer(o)
-                },
-            )
-        } else {
-            null_mut::<i8>()
-        };
-        (*d).sample = (if !key.is_null() && (*key as i32) != 0 {
-            ensure((*d).samples, key, OBJECT)
-        } else {
-            null_mut::<Json>()
-        });
+/// Find attachments that travel with a copied object. A wire connected
+/// to an external device does not travel with the selected geometry.
+fn trace_attachment(
+    drawing: PlanRef<'_>,
+    clipboard: PlanRef<'_>,
+    item: PlanRef<'_>,
+    chosen: impl Fn(PlanRef<'_>) -> bool,
+) -> bool {
+    if item.is_null() {
+        return false;
     }
-    if !(*d).writer.is_null() {
-        let src: *mut i8 = text(o, c"dxfLayer".as_ptr().cast_mut());
-        if (*src) != 0 {
-            dxf_layer((*d).writer, src, true);
-        } else if !o.is_null() || !layer.is_null() {
-            dxf_layer(
-                (*d).writer,
-                object_layer(
-                    plan(),
-                    o,
-                    if !layer.is_null() {
-                        layer
-                    } else {
-                        default_layer(o)
-                    },
-                ),
-                false,
-            );
-        } else {
-            dxf_layer((*d).writer, c"0".as_ptr().cast_mut(), false);
+    let copied = |group: &CStr, id: &CStr| !clipboard.field(group).find_id(id).is_null();
+    let id = item.id();
+    if item.has(c"wallId") && copied(c"walls", item.text(c"wallId"))
+        || item.has(c"a") && item.has(c"thickness") && copied(c"walls", id)
+        || item.has(c"elecWall") && copied(c"objects", id)
+        || item.has(c"planeId") && (copied(c"skylights", id) || copied(c"dormers", id))
+    {
+        return true;
+    }
+    if item.has(c"from") && item.has(c"to") && copied(c"wires", id) {
+        let external = clipboard.field(c"externalDevices");
+        if !external.flag(item.text(c"from")) && !external.flag(item.text(c"to")) {
+            return true;
         }
     }
-    if (*d).selection_only {
-        (*d).skip_owner = !selected(o);
-        (*d).trace_attached = ((*d).skip_owner as i32) != 0
-            && !(*d).capture.is_null()
-            && !o.is_null()
-            && ((!get(o, c"wallId".as_ptr().cast_mut()).is_null()
-                && !find_id(
-                    get(app().clipboard.get(), c"walls".as_ptr().cast_mut()),
-                    text(o, c"wallId".as_ptr().cast_mut()),
-                )
-                .is_null())
-                || (!get(o, c"a".as_ptr().cast_mut()).is_null()
-                    && !get(o, c"thickness".as_ptr().cast_mut()).is_null()
-                    && !find_id(
-                        get(app().clipboard.get(), c"walls".as_ptr().cast_mut()),
-                        id(o),
-                    )
-                    .is_null())
-                || (!get(o, c"elecWall".as_ptr().cast_mut()).is_null()
-                    && !find_id(
-                        get(app().clipboard.get(), c"objects".as_ptr().cast_mut()),
-                        id(o),
-                    )
-                    .is_null())
-                || (!get(o, c"planeId".as_ptr().cast_mut()).is_null()
-                    && (!find_id(
-                        get(app().clipboard.get(), c"skylights".as_ptr().cast_mut()),
-                        id(o),
-                    )
-                    .is_null()
-                        || !find_id(
-                            get(app().clipboard.get(), c"dormers".as_ptr().cast_mut()),
-                            id(o),
-                        )
-                        .is_null()))
-                || (!get(o, c"from".as_ptr().cast_mut()).is_null()
-                    && !get(o, c"to".as_ptr().cast_mut()).is_null()
-                    && !find_id(
-                        get(app().clipboard.get(), c"wires".as_ptr().cast_mut()),
-                        id(o),
-                    )
-                    .is_null()
-                    && !flag(
-                        get(
-                            app().clipboard.get(),
-                            c"externalDevices".as_ptr().cast_mut(),
-                        ),
-                        text(o, c"from".as_ptr().cast_mut()),
-                    )
-                    && !flag(
-                        get(
-                            app().clipboard.get(),
-                            c"externalDevices".as_ptr().cast_mut(),
-                        ),
-                        text(o, c"to".as_ptr().cast_mut()),
-                    ))
-                || ((*id(get(o, c"host".as_ptr().cast_mut())) as i32) != 0
-                    && (selected(find_id(
-                        get(plan(), c"objects".as_ptr().cast_mut()),
-                        id(get(o, c"host".as_ptr().cast_mut())),
-                    )) as i32)
-                        != 0));
-    }
-    (*d).selected = !(*d).selecting
-        && !app().printing.get()
-        && ((selected(o) as i32) != 0
-            || ((flag(o, c"foundationAuto".as_ptr().cast_mut()) as i32) != 0
-                && (is(
-                    o,
-                    c"kind".as_ptr().cast_mut(),
-                    c"foundation".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                && (selected(get(plan(), c"foundation".as_ptr().cast_mut())) as i32) != 0));
+    let host = item.field(c"host").id();
+    !host.is_empty() && chosen(drawing.field(c"objects").find_id(host))
 }
 
+#[derive(Default)]
+struct DrawingLayer<'a> {
+    key: Option<&'a CStr>,
+    locked: bool,
+}
+
+impl<'a> DrawingLayer<'a> {
+    fn resolve(
+        lib: PlanRef<'a>,
+        drawing: PlanRef<'a>,
+        references: PlanRef<'a>,
+        item: PlanRef<'a>,
+        preview: bool,
+        explicit: Option<&'a CStr>,
+    ) -> Self {
+        if item.is_null() && explicit.is_none() {
+            return Self::default();
+        }
+        let group = entity_location(drawing, item)
+            .map(|(group, _)| group)
+            .unwrap_or_else(|| {
+                if !item.is_null()
+                    && references
+                        .field(c"roomTags")
+                        .child_index(item.as_ptr().cast_mut())
+                        .is_some()
+                {
+                    c"roomTags"
+                } else {
+                    c""
+                }
+            });
+        let primary = if preview {
+            c"framing"
+        } else {
+            group_layer_name(lib, drawing, group, item)
+        };
+        let effective =
+            |base: &'a CStr| assigned_layer(drawing, group, item, Some(base)).unwrap_or(base);
+        let key = effective(explicit.unwrap_or(primary));
+        let locks = drawing.field(c"layerLocks");
+        let locked = |key: &CStr| !key.is_empty() && locks.flag(key);
+        // A label or other secondary layer may be locked independently
+        // of the object that owns it. Either lock suppresses a hit.
+        let blocked =
+            locked(key) || explicit.is_some() && !item.is_null() && locked(effective(primary));
+        Self {
+            key: Some(key),
+            locked: blocked,
+        }
+    }
+}
+
+/// # Safety
+/// The drawing pass exclusively owns the sample tree and writer, separate
+/// from the read-only plan and clipboard. An item identity borrowed here
+/// must remain valid until the caller consumes the resulting hits.
+unsafe fn owner_layer(d: *mut Draw, o: *mut Json, layer: Option<&CStr>) {
+    let editor = app();
+    let (d, item, drawing) = unsafe { (&mut *d, PlanRef::from_raw(o), PlanRef::from_raw(plan())) };
+    let hit = d.dc.is_null() && !d.measuring;
+    let details = !d.samples.is_null() || !d.writer.is_null();
+    let needs_layer = details || hit && drawing.field(c"layerLocks").count() != 0;
+    let library = if needs_layer {
+        unsafe { PlanRef::from_raw(scene_library().data) }
+    } else {
+        PlanRef::empty()
+    };
+    let resolved = if needs_layer {
+        let references = unsafe { PlanRef::from_raw(editor.room_refs.get()) };
+        DrawingLayer::resolve(
+            library,
+            drawing,
+            references,
+            item,
+            !o.is_null() && o == editor.preview_member.get(),
+            layer,
+        )
+    } else {
+        DrawingLayer::default()
+    };
+    d.owner = if hit && resolved.locked {
+        null_mut()
+    } else {
+        o
+    };
+    if !d.samples.is_null() {
+        // SAFETY: samples are private to the pass. Reacquire a child
+        // for every owner before recording any ink, stroke or text.
+        let mut samples = unsafe { PlanEdit::from_raw(d.samples) };
+        d.sample = resolved
+            .key
+            .filter(|key| !key.is_empty())
+            .map_or(null_mut(), |key| samples.ensure_object(key).as_mut_ptr());
+    }
+    if let Some(writer) = unsafe { d.writer.as_mut() } {
+        let source = item.text(c"dxfLayer");
+        if source.is_empty() {
+            writer.plan_layer(library, drawing, resolved.key.unwrap_or(c"0"))
+        } else {
+            writer.select_layer(source)
+        }
+    }
+    let chosen = |row: PlanRef<'_>| editor.contains_item(row.as_ptr().cast_mut());
+    let primary = chosen(item);
+    if d.selection_only {
+        d.skip_owner = !primary;
+        d.trace_attached = d.skip_owner
+            && !d.capture.is_null()
+            && trace_attachment(
+                drawing,
+                unsafe { PlanRef::from_raw(editor.clipboard.get()) },
+                item,
+                chosen,
+            );
+    }
+    d.selected = !d.selecting
+        && !editor.printing.get()
+        && (primary
+            || item.flag(c"foundationAuto")
+                && item.is(c"kind", c"foundation")
+                && chosen(drawing.field(c"foundation")));
+}
+
+/// # Safety
+/// Same active pass and item lifetime as owner_layer.
 unsafe fn owner(d: *mut Draw, o: *mut Json) {
-    owner_layer(d, o, null_mut::<i8>());
+    unsafe { owner_layer(d, o, None) }
+}
+
+#[test]
+fn copied_attachments_distinguish_hosts_and_external_endpoints() {
+    let drawing = json::Owned::from_bytes(br#"{"objects":[{"id":"host"}]}"#).unwrap();
+    let clip=json::Owned::from_bytes(br#"{"walls":[{"id":"W"}],"wires":[{"id":"wire"}],"externalDevices":{"B":true},"skylights":[{"id":"sky"}]}"#).unwrap();
+    let traced = |s: &str| {
+        let item = json::Owned::from_bytes(s.as_bytes()).unwrap();
+        trace_attachment(drawing.view(), clip.view(), item.view(), |row| {
+            row.id() == c"host"
+        })
+    };
+    assert!(traced(r#"{"wallId":"W"}"#));
+    assert!(!traced(r#"{"wallId":"gone"}"#));
+    assert!(traced(r#"{"id":"sky","planeId":"P"}"#));
+    assert!(traced(r#"{"host":{"id":"host"}}"#));
+    assert!(!traced(r#"{"host":{"id":"retired"}}"#));
+    assert!(traced(r#"{"id":"wire","from":"A","to":"C"}"#));
+    assert!(!traced(r#"{"id":"wire","from":"A","to":"B"}"#));
+}
+
+#[test]
+fn hit_testing_honors_both_the_primary_and_the_label_layer() {
+    let mut drawing =
+        json::Owned::from_bytes(br#"{"walls":[{"id":"w"}],"layerLocks":{"labels":true}}"#).unwrap();
+    let resolve = |plan: PlanRef<'_>, explicit: &CStr| {
+        let row = plan.field(c"walls").at(0);
+        DrawingLayer::resolve(
+            PlanRef::empty(),
+            plan,
+            PlanRef::empty(),
+            row,
+            false,
+            Some(explicit),
+        )
+        .locked
+    };
+    assert!(resolve(drawing.view(), c"labels"));
+    assert!(!resolve(drawing.view(), c"details"));
+    drawing.edit().field(c"layerLocks").set_flag(c"walls", true);
+    assert!(resolve(drawing.view(), c"details"));
 }
 
 /// Copy the outline before invoking any drawing callbacks.
@@ -4490,7 +4559,7 @@ unsafe fn roof_plan(d: *mut Draw, planes: *mut Json) {
                         } else {
                             a
                         },
-                        c"roof".as_ptr().cast_mut(),
+                        Some(c"roof"),
                     );
                     (*d).has_roof = true;
                     note_obstacle(
@@ -5787,7 +5856,7 @@ unsafe fn linework(d: *mut Draw) {
                                     continue 'cycle7;
                                 }
                             }
-                            owner_layer(d, o, layer);
+                            owner_layer(d, o, (!layer.is_null()).then(|| CStr::from_ptr(layer)));
                             if k == 0 {
                                 let drawing = PlanRef::from_raw(plan());
                                 let deck = deck_shape(
@@ -6281,7 +6350,7 @@ unsafe fn terrain_plan(d: *mut Draw, t: *mut Json) {
         && (option(t, c"showContours".as_ptr().cast_mut(), true) as i32) != 0
         && (visible(plan(), c"contours".as_ptr().cast_mut(), false) as i32) != 0
     {
-        owner_layer(d, null_mut::<Json>(), c"contours".as_ptr().cast_mut());
+        owner_layer(d, null_mut::<Json>(), Some(c"contours"));
         (*d).selected = false;
         let units = plan_units(PlanRef::from_raw(plan()));
         let mut labels = ContourLabels::new(PlanRef::from_raw(t), units);
@@ -7355,11 +7424,7 @@ unsafe fn header_lines(d: *mut Draw, ops: *mut Json) {
     if (*d).dc.is_null() || !visible(plan(), c"opening-headers".as_ptr().cast_mut(), false) {
         return;
     }
-    owner_layer(
-        d,
-        null_mut::<Json>(),
-        c"opening-headers".as_ptr().cast_mut(),
-    );
+    owner_layer(d, null_mut::<Json>(), Some(c"opening-headers"));
     {
         let mut i: i32 = 0;
         'cycle1: while i < count(ops) {
@@ -7645,7 +7710,7 @@ unsafe fn ceiling_guides(d: *mut Draw) {
     if (*d).dc.is_null() || !visible(plan(), c"ceiling-lines".as_ptr().cast_mut(), false) {
         return;
     }
-    owner_layer(d, null_mut::<Json>(), c"ceiling-lines".as_ptr().cast_mut());
+    owner_layer(d, null_mut::<Json>(), Some(c"ceiling-lines"));
     {
         let mut i: i32 = 0;
         'cycle1: while i < app().faces.get().n {
@@ -7913,7 +7978,7 @@ unsafe fn opening_symbols(d: *mut Draw, p: *mut Json, ops: *mut Json) {
                         continue 'cycle1;
                     }
                 }
-                owner_layer(d, o, layer);
+                owner_layer(d, o, (!layer.is_null()).then(|| CStr::from_ptr(layer)));
                 symbol(d, w, o);
             }
             i += 1;
@@ -8171,7 +8236,7 @@ unsafe fn room_caption(d: *mut Draw, room: *mut Room) {
                 PALETTE.get().background
             };
         }
-        owner_layer(d, tag, c"room-labels".as_ptr().cast_mut());
+        owner_layer(d, tag, Some(c"room-labels"));
         if border || has_fill || mask {
             let corners = footprint_points(anchor, angle, width + 6., height + 3.);
             path(
@@ -8197,7 +8262,7 @@ unsafe fn room_caption(d: *mut Draw, room: *mut Room) {
         let ink = rgb(if bold { 2959908 } else { 5985350 });
         // SAFETY: drawing borrows the caption for the duration of the call.
         unsafe {
-            owner_layer(d, tag, layer.as_ptr().cast_mut());
+            owner_layer(d, tag, Some(layer));
             styled_caption(
                 d,
                 pos,
@@ -8763,6 +8828,7 @@ unsafe fn framing_plan(d: *mut Draw) {
         || count(get(p, c"framingMembers".as_ptr().cast_mut())) != 0
     {
         let plan = PlanRef::from_raw(p);
+        let library = PlanRef::from_raw(scene_library().data);
         let f = FrameParts::for_level(plan, level_id());
         let preview = app().preview_member.get();
         let current = if !preview.is_null() && selected(preview) {
@@ -8790,14 +8856,12 @@ unsafe fn framing_plan(d: *mut Draw) {
                 } else {
                     m.source
                 },
-                if !m.source.is_null() {
-                    null_mut::<i8>()
-                } else {
-                    c"framing".as_ptr().cast_mut()
-                },
+                m.source.is_null().then_some(c"framing"),
             );
-            if !(*d).writer.is_null() && m.source.is_null() {
-                dxf_layer((*d).writer, c"framing".as_ptr().cast_mut(), false);
+            if m.source.is_null() {
+                if let Some(writer) = (*d).writer.as_mut() {
+                    writer.plan_layer(library, plan, c"framing");
+                }
             }
             let outline = TimberOutline::project(m);
             let q = outline.points();
@@ -8854,12 +8918,7 @@ unsafe fn framing_plan(d: *mut Draw) {
         }
         owner(d, null_mut::<Json>());
         if !(*d).dc.is_null() && (labels as i32) != 0 {
-            if !(*d).samples.is_null() {
-                (*d).sample = ensure((*d).samples, c"framing-labels".as_ptr().cast_mut(), OBJECT);
-            }
-            if !(*d).writer.is_null() {
-                dxf_layer((*d).writer, c"framing-labels".as_ptr().cast_mut(), false);
-            }
+            owner_layer(d, null_mut(), Some(c"framing-labels"));
             for member in f.members() {
                 let m = member.timber;
                 if m.label[0] != 0 && m.span <= 0. && member.on_plan() {
@@ -9157,7 +9216,7 @@ unsafe fn cabinet_plan(d: *mut Draw, o: *mut Json) {
     if (object_visible(plan(), o, c"cabinet-labels".as_ptr().cast_mut(), false) as i32) != 0
         && (!(*d).samples.is_null() || tool_zoom() * c.width > 22.0f64)
     {
-        owner_layer(d, o, c"cabinet-labels".as_ptr().cast_mut());
+        owner_layer(d, o, Some(c"cabinet-labels"));
         let mut label: [i8; 128] = [0; 128];
         cabinet_label(plan(), o, &raw mut label as *mut i8);
         let angle: f64 = remainder(
@@ -10168,7 +10227,7 @@ unsafe fn opening_labels(d: *mut Draw, p: *mut Json, ops: *mut Json) {
                         setbool(cache, c"sum".as_ptr().cast_mut(), sum);
                     }
                 }
-                owner_layer(d, o, layer);
+                owner_layer(d, o, (!layer.is_null()).then(|| CStr::from_ptr(layer)));
                 let c: V = along(w, num(o, c"offset".as_ptr().cast_mut()));
                 let axis: V = unit(vec(w));
                 let normal: V = perp(axis);
@@ -10523,7 +10582,7 @@ unsafe fn draw_all(d: *mut Draw) {
                             continue 'cycle1;
                         }
                     }
-                    owner_layer(d, r.tag, c"rooms".as_ptr().cast_mut());
+                    owner_layer(d, r.tag, Some(c"rooms"));
                     let mut shade: u32 =
                         room_color(PlanRef::from_raw(plan()), PlanRef::from_raw(r.tag));
                     if app().tool.get() == PAINT_TOOL && !app().printing.get() {
@@ -10677,15 +10736,7 @@ unsafe fn draw_all(d: *mut Draw) {
                         continue 'cycle2;
                     }
                 }
-                owner_layer(
-                    d,
-                    w,
-                    if (footing as i32) != 0 {
-                        c"foundation".as_ptr().cast_mut()
-                    } else {
-                        c"walls".as_ptr().cast_mut()
-                    },
-                );
+                owner_layer(d, w, Some(if footing { c"foundation" } else { c"walls" }));
                 if dxf_centerlines((*d).writer) {
                     segment(
                         d,
@@ -10825,7 +10876,7 @@ unsafe fn draw_all(d: *mut Draw) {
                         && !(*d).selected
                         && (visible(p, c"wall-layers".as_ptr().cast_mut(), false) as i32) != 0
                     {
-                        owner_layer(d, null_mut::<Json>(), c"wall-layers".as_ptr().cast_mut());
+                        owner_layer(d, null_mut::<Json>(), Some(c"wall-layers"));
                         (*d).owner = w;
                         let spacing: f64 = 1.4f64 / fmax(0.001f64, tool_zoom());
                         let upper: bool =
@@ -10850,7 +10901,7 @@ unsafe fn draw_all(d: *mut Draw) {
                                 |q, layer, line| draw_layer_strip(d, &q, layer, line),
                             );
                         }
-                        owner_layer(d, w, c"walls".as_ptr().cast_mut());
+                        owner_layer(d, w, Some(c"walls"));
                         if (solid as i32) != 0 && (upper as i32) != 0 {
                             path(
                                 d,
@@ -10888,7 +10939,7 @@ unsafe fn draw_all(d: *mut Draw) {
                                 3
                             })
                         };
-                        owner_layer(d, null_mut::<Json>(), c"wall-hatching".as_ptr().cast_mut());
+                        owner_layer(d, null_mut::<Json>(), Some(c"wall-hatching"));
                         hatch_polygon(
                             d,
                             &q,
@@ -10896,7 +10947,7 @@ unsafe fn draw_all(d: *mut Draw) {
                             ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
                                 | ((38u8 as u32) << 16)),
                         );
-                        owner_layer(d, w, c"walls".as_ptr().cast_mut());
+                        owner_layer(d, w, Some(c"walls"));
                     }
                 }
             }
@@ -11003,7 +11054,7 @@ unsafe fn draw_all(d: *mut Draw) {
                         continue 'cycle5;
                     }
                 }
-                owner_layer(d, o, c"plant-labels".as_ptr().cast_mut());
+                owner_layer(d, o, Some(c"plant-labels"));
                 let height: i32 = clamp(round(6.0f64 * tool_zoom()), 9.0f64, 1024.0f64) as i32;
                 let here0: V = add(
                     xy(o),
@@ -11098,7 +11149,7 @@ unsafe fn draw_all(d: *mut Draw) {
                     && (object_visible(p, r.tag, c"rooms".as_ptr().cast_mut(), false) as i32) != 0
                     && (inside((*d).test, r.p, r.n) as i32) != 0
                 {
-                    owner_layer(d, r.tag, c"rooms".as_ptr().cast_mut());
+                    owner_layer(d, r.tag, Some(c"rooms"));
                     hit_score(&mut *d, 1000000.0f64);
                 }
                 room_caption(d, &raw mut r);
@@ -11121,7 +11172,7 @@ unsafe fn draw_all(d: *mut Draw) {
                             continue 'cycle9;
                         }
                     }
-                    owner_layer(d, o, c"roof".as_ptr().cast_mut());
+                    owner_layer(d, o, Some(c"roof"));
                     let item = PlanRef::from_raw(r);
                     let ring: Vec<_> = item.field(c"outline").children().map(PlanRef::xy).collect();
                     let degrees = PlanRef::from_raw(plan())

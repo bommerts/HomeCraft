@@ -1350,190 +1350,259 @@ fn in_box(p: V, a: V, b: V) -> bool {
         && p.y <= fmax(a.y, b.y) + 1e-06f64;
 }
 
-unsafe fn stretchable(o: *mut Json, a: V, b: V) -> bool {
-    if !here(o) {
-        return false;
+#[derive(Clone, Copy)]
+pub(crate) struct CadStretch {
+    a: V,
+    b: V,
+    delta: V,
+}
+
+impl CadStretch {
+    pub(crate) fn from_box(options: PlanRef<'_>, delta: V) -> Option<Self> {
+        options.has(c"a").then(|| Self {
+            a: options.point(c"a"),
+            b: options.point(c"b"),
+            delta,
+        })
     }
-    let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-    let mut included: bool = count(pts) == 0
-        && !get(o, c"at".as_ptr().cast_mut()).is_null()
-        && (in_box(pt(o, c"at".as_ptr().cast_mut()), a, b) as i32) != 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(pts) {
-            if in_box(xy(at(pts, i)), a, b) {
-                included = true;
-                break 'cycle1;
-            }
-            i += 1;
+
+    fn includes(self, p: V) -> bool {
+        in_box(p, self.a, self.b)
+    }
+
+    fn shifted(self, p: V) -> V {
+        let q = add(p, self.delta);
+        v(
+            floor(q.x * 1000. + 0.5) * 0.001,
+            floor(q.y * 1000. + 0.5) * 0.001,
+        )
+    }
+
+    fn target(
+        self,
+        lib: PlanRef<'_>,
+        drawing: PlanRef<'_>,
+        level: &std::ffi::CStr,
+        group: &std::ffi::CStr,
+        row: PlanRef<'_>,
+    ) -> Option<ItemTransform> {
+        if !row.is(c"levelId", level) {
+            return None;
         }
-    }
-    if !included {
-        return false;
-    }
-    let layer: *mut i8 = object_layer(plan(), o, default_layer(o));
-    return (visible(plan(), layer, false) as i32) != 0 && !layer_locked(layer);
-}
-
-fn shifted(p: V, delta: V) -> V {
-    let q: V = add(p, delta);
-    return v(
-        floor(q.x * 1000.0f64 + 0.5f64) * 0.001f64,
-        floor(q.y * 1000.0f64 + 0.5f64) * 0.001f64,
-    );
-}
-
-unsafe fn stretch_body(o: *mut Json, a: V, b: V, delta: V) {
-    let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-    if count(pts) == 0 {
-        let tip: V = pt(o, c"tip".as_ptr().cast_mut());
-        translate_body(
-            o,
-            sub(
-                shifted(pt(o, c"at".as_ptr().cast_mut()), delta),
-                pt(o, c"at".as_ptr().cast_mut()),
-            ),
-        );
-        if (is(o, c"kind".as_ptr().cast_mut(), c"label".as_ptr().cast_mut()) as i32) != 0
-            && !get(o, c"tip".as_ptr().cast_mut()).is_null()
+        let points = row.field(c"pts");
+        let inside = if points.count() == 0 {
+            row.has(c"at") && self.includes(row.point(c"at"))
+        } else {
+            points.children().any(|p| self.includes(p.xy()))
+        };
+        if !inside {
+            return None;
+        }
+        let layer = group_layer_name(lib, drawing, group, row);
+        if !item_visible(drawing, group, row, layer, false)
+            || group_locked(lib, drawing, group, row)
         {
-            setpt(o, c"tip".as_ptr().cast_mut(), tip);
+            return None;
         }
-        return;
+        Some(ItemTransform::resolve(lib, drawing, row))
     }
-    let mut moved: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < count(pts) {
+
+    fn apply(self, mut row: PlanEdit<'_>, change: ItemTransform) {
+        let mut points = row.field(c"pts");
+        let total = points.view().count();
+        if total == 0 {
+            let anchor = row.view().point(c"at");
+            let tip = row.view().point(c"tip");
+            change.apply(
+                row.reborrow(),
+                Transform {
+                    delta: sub(self.shifted(anchor), anchor),
+                    ..Default::default()
+                },
+            );
+            if row.view().is(c"kind", c"label") && row.view().has(c"tip") {
+                row.set_point(c"tip", tip)
+            }
+            return;
+        }
+        let mut moved = 0;
+        for i in 0..total {
+            let mut point = points.at(i);
+            let p = point.view().xy();
+            if self.includes(p) {
+                point.set_xy(self.shifted(p));
+                moved += 1;
+            }
+        }
+        let item = row.view();
+        if moved < total && (item.flag(c"box") || item.flag(c"rect")) {
+            let u = sub(vertex(item, 1), vertex(item, 0));
+            let w = sub(vertex(item, 3), vertex(item, 0));
+            if total != 4
+                || length(u) < 0.05
+                || length(w) < 0.05
+                || dot(unit(u), unit(w)).abs() > 0.0001
+                || dist(vertex(item, 2), add(vertex(item, 1), w)) > 0.002
             {
-                let p: V = xy(at(pts, i));
-                if in_box(p, a, b) {
-                    setxy(at(pts, i), shifted(p, delta));
-                    moved += 1;
-                }
+                row.unset(c"rect");
+                row.unset(c"box");
             }
-            i += 1;
         }
     }
-    if (moved < count(pts)
-        && ((flag(o, c"box".as_ptr().cast_mut()) as i32) != 0
-            || (flag(o, c"rect".as_ptr().cast_mut()) as i32) != 0))
-    {
-        let u: V = sub(
-            vertex(PlanRef::from_raw(o), 1),
-            vertex(PlanRef::from_raw(o), 0),
-        );
-        let w: V = sub(
-            vertex(PlanRef::from_raw(o), 3),
-            vertex(PlanRef::from_raw(o), 0),
-        );
-        if count(pts) != 4
-            || length(u) < 0.05f64
-            || length(w) < 0.05f64
-            || fabs(dot(unit(u), unit(w))) > 0.0001f64
-            || dist(
-                vertex(PlanRef::from_raw(o), 2),
-                add(vertex(PlanRef::from_raw(o), 1), w),
-            ) > 0.002f64
-        {
-            unset(o, c"rect".as_ptr().cast_mut());
-            unset(o, c"box".as_ptr().cast_mut());
+
+    pub(crate) fn preview(
+        self,
+        lib: PlanRef<'_>,
+        drawing: PlanRef<'_>,
+        level: &std::ffi::CStr,
+        group: &std::ffi::CStr,
+        row: PlanRef<'_>,
+    ) -> Option<json::Owned> {
+        let change = self.target(lib, drawing, level, group, row)?;
+        let mut draft = row.duplicate()?;
+        self.apply(draft.edit(), change);
+        Some(draft)
+    }
+
+    fn update(self, lib: PlanRef<'_>, mut plan: PlanEdit<'_>, floor: i32) -> bool {
+        if !self.delta.x.is_finite() || !self.delta.y.is_finite() || length(self.delta) < 0.0005 {
+            return false;
         }
+        let level = plan.view().field(c"levels").at(floor).id().to_owned();
+        let mut edited = false;
+        for group in [c"cadShapes", c"annotations", c"cadBlocks"] {
+            for i in 0..plan.view().field(group).count() {
+                let drawing = plan.view();
+                let Some(change) =
+                    self.target(lib, drawing, &level, group, drawing.field(group).at(i))
+                else {
+                    continue;
+                };
+                self.apply(plan.field(group).at(i), change);
+                edited = true;
+            }
+        }
+        edited
     }
 }
 
+/// # Safety
+/// The active editor lends the catalog and exclusive drawing for the
+/// stretch. No drawing callback runs during the edit.
 #[no_mangle]
 pub unsafe extern "C" fn cad_stretch(a: V, b: V, delta: V) -> bool {
-    if length(delta) < 0.0005f64 {
+    if !editor_available() {
         return false;
     }
-    let mut groups: [*mut i8; 3] = [
-        c"cadShapes".as_ptr().cast_mut(),
-        c"annotations".as_ptr().cast_mut(),
-        c"cadBlocks".as_ptr().cast_mut(),
-    ];
-    let mut ok: bool = false;
-    {
-        let mut k: i32 = 0;
-        while (k < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let items: *mut Json = get(plan(), groups[k as usize]);
-                {
-                    let mut i: i32 = 0;
-                    'cycle2: while i < count(items) {
-                        {
-                            let o: *mut Json = at(items, i);
-                            if !stretchable(o, a, b) {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            stretch_body(o, a, b, delta);
-                            ok = true;
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            k += 1;
-        }
-    }
-    return ok;
+    let (lib, drawing) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanEdit::from_raw(plan()),
+        )
+    };
+    CadStretch { a, b, delta }.update(lib, drawing, app().level.get())
 }
 
+/// # Safety
+/// The editor owns all active roots and the supplied row is readable.
+/// A successful preview belongs to the caller and must be released.
 #[no_mangle]
 pub unsafe extern "C" fn cad_stretch_preview(o: *mut Json) -> *mut Json {
-    if app().variant.get() != CAD_STRETCH
-        || app().drag.get() != DRAG_CAD
-        || (app().printing.get() as i32) != 0
-        || get(app().tool_options.get(), c"a".as_ptr().cast_mut()).is_null()
+    if !editor_available() {
+        return null_mut();
+    }
+    let editor = app();
+    if editor.variant.get() != CAD_STRETCH || editor.drag.get() != DRAG_CAD || editor.printing.get()
     {
-        return null_mut::<Json>();
+        return null_mut();
     }
-    let a: V = pt(app().tool_options.get(), c"a".as_ptr().cast_mut());
-    let b: V = pt(app().tool_options.get(), c"b".as_ptr().cast_mut());
-    if !stretchable(o, a, b) {
-        return null_mut::<Json>();
-    }
-    let preview: *mut Json = copy(o);
-    stretch_body(preview, a, b, sub(app().end.get(), app().start.get()));
-    return preview;
+    let options = unsafe { PlanRef::from_raw(editor.tool_options.get()) };
+    let Some(stretch) = CadStretch::from_box(options, sub(editor.end.get(), editor.start.get()))
+    else {
+        return null_mut();
+    };
+    let (lib, drawing, row) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(o),
+        )
+    };
+    let group = entity_location(drawing, row).map_or(c"", |(group, _)| group);
+    let level = drawing.field(c"levels").at(editor.level.get()).id();
+    stretch
+        .preview(lib, drawing, level, group, row)
+        .map_or(null_mut(), json::Owned::into_raw)
 }
 
+/// # Safety
+/// The current CAD tool owns its editable options on the editor thread.
 #[no_mangle]
 pub unsafe extern "C" fn cad_stretch_start(q: V) {
-    let ops: *mut Json = app().tool_options.get();
-    if get(ops, c"a".as_ptr().cast_mut()).is_null()
-        || !in_box(
-            q,
-            pt(ops, c"a".as_ptr().cast_mut()),
-            pt(ops, c"b".as_ptr().cast_mut()),
-        )
+    if !editor_available() {
+        return;
+    }
+    let mut options = unsafe { PlanEdit::from_raw(app().tool_options.get()) };
+    if !options.view().has(c"a")
+        || !in_box(q, options.view().point(c"a"), options.view().point(c"b"))
     {
-        unset(ops, c"a".as_ptr().cast_mut());
-        unset(ops, c"b".as_ptr().cast_mut());
+        options.unset(c"a");
+        options.unset(c"b");
     }
 }
 
+/// # Safety
+/// The editor lends separate tool and drawing roots. All changes to the
+/// tool rectangle finish before notifying the rest of the editor.
 #[no_mangle]
 pub unsafe extern "C" fn cad_stretch_release(start: V, end: V) {
-    let ops: *mut Json = app().tool_options.get();
-    if get(ops, c"a".as_ptr().cast_mut()).is_null() {
-        if fabs(start.x - end.x) >= 1.0f64 && fabs(start.y - end.y) >= 1.0f64 {
-            setpt(ops, c"a".as_ptr().cast_mut(), start);
-            setpt(ops, c"b".as_ptr().cast_mut(), end);
-        }
+    if !editor_available() {
         return;
     }
-    let a: V = pt(ops, c"a".as_ptr().cast_mut());
-    let b: V = pt(ops, c"b".as_ptr().cast_mut());
-    let delta: V = sub(end, start);
-    if cad_stretch(a, b, delta) {
-        setpt(ops, c"a".as_ptr().cast_mut(), add(a, delta));
-        setpt(ops, c"b".as_ptr().cast_mut(), add(b, delta));
-        changed(true);
+    let mut options = unsafe { PlanEdit::from_raw(app().tool_options.get()) };
+    let Some(stretch) = CadStretch::from_box(options.view(), sub(end, start)) else {
+        if (start.x - end.x).abs() >= 1. && (start.y - end.y).abs() >= 1. {
+            options.set_point(c"a", start);
+            options.set_point(c"b", end);
+        }
+        return;
+    };
+    let (lib, drawing) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanEdit::from_raw(plan()),
+        )
+    };
+    if stretch.update(lib, drawing, app().level.get()) {
+        options.set_point(c"a", add(stretch.a, stretch.delta));
+        options.set_point(c"b", add(stretch.b, stretch.delta));
+        unsafe {
+            changed(true);
+        }
     }
+}
+
+#[test]
+fn stretch_preview_and_commit_agree_and_preserve_label_leaders() {
+    let mut drawing=json::Owned::from_bytes(br#"{"levels":[{"id":"L"}],"annotations":[{"levelId":"L","kind":"label","at":{"x":7,"y":8},"tip":{"x":9,"y":13}}]}"#).unwrap();
+    let before = drawing.view().stamp(0);
+    let stretch = CadStretch {
+        a: v(12., 14.),
+        b: v(1., 1.),
+        delta: v(3.1254, 4.),
+    };
+    let row = drawing.view().field(c"annotations").at(0);
+    let preview = stretch
+        .preview(PlanRef::empty(), drawing.view(), c"L", c"annotations", row)
+        .unwrap();
+    assert_eq!(drawing.view().stamp(0), before);
+    assert_eq!(preview.view().point(c"at").x, 10.125);
+    assert_eq!(preview.view().point(c"tip").y, 13.);
+    assert!(stretch.update(PlanRef::empty(), drawing.edit(), 0));
+    assert_eq!(
+        preview.view().stamp(0),
+        drawing.view().field(c"annotations").at(0).stamp(0)
+    );
 }
 
 #[no_mangle]

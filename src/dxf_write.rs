@@ -240,6 +240,23 @@ impl DxfWriter {
         Some(writer)
     }
 
+    /// Source names and centerline exports keep their original spelling.
+    /// Resolve user and built-in layers while both trees are still borrowed.
+    pub(crate) fn plan_layer(&mut self, library: PlanRef<'_>, drawing: PlanRef<'_>, name: &CStr) {
+        if self.failed {
+            return;
+        }
+        let name = if name.is_empty() { c"0" } else { name };
+        let label = if self.centerlines {
+            name
+        } else if let Some(name) = after_prefix(name, b"cad:") {
+            name
+        } else {
+            layer_label(library, drawing, name)
+        };
+        self.select_layer(label)
+    }
+
     pub(crate) fn select_layer(&mut self, name: &CStr) {
         if !self.failed {
             self.layers.select(ascii_layer(&self.prefix, name));
@@ -343,8 +360,8 @@ pub unsafe extern "C" fn dxf_layer(w: *mut DxfWriter, name: *const i8, source: b
     let name = if name.is_empty() { c"0" } else { name };
     if source || writer.centerlines {
         writer.select_layer(name);
-    } else if let Some(name) = after_prefix(name, b"cad:") {
-        writer.select_layer(name);
+    } else if let Some(raw) = after_prefix(name, b"cad:") {
+        writer.select_layer(raw);
     } else {
         // SAFETY: both lookups are synchronous reads of this scene only.
         let (library, drawing) = unsafe {
@@ -353,7 +370,7 @@ pub unsafe extern "C" fn dxf_layer(w: *mut DxfWriter, name: *const i8, source: b
                 PlanRef::from_raw(plan()),
             )
         };
-        writer.select_layer(layer_label(library, drawing, name));
+        writer.plan_layer(library, drawing, name);
     }
 }
 
