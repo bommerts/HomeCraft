@@ -927,6 +927,24 @@ impl<'a> PlanEdit<'a> {
         self.array_slots().reverse();
     }
 
+    /// Retain object members by their exact key, including dotted inspector
+    /// paths. Remove from the end so surviving fields keep their order.
+    pub(crate) fn retain_fields(&mut self, mut keep: impl FnMut(&CStr) -> bool) {
+        if self.view().kind() != OBJECT {
+            return;
+        }
+        let remove: Vec<_> = self
+            .view()
+            .children()
+            .enumerate()
+            .filter(|(_, v)| v.key().is_some_and(|name| !keep(name)))
+            .map(|(i, _)| i as i32)
+            .collect();
+        for index in remove.into_iter().rev() {
+            self.remove(index);
+        }
+    }
+
     /// Decide what to keep before changing slots. A predicate sees only
     /// live children and cannot observe a partially compacted list.
     pub(crate) fn retain_rows(&mut self, mut keep: impl FnMut(PlanRef<'_>) -> bool) {

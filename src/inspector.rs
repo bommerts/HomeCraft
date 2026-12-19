@@ -4210,6 +4210,39 @@ pub(crate) use contexts::InspectorContext;
 #[derive(Default)]
 pub(crate) struct InspectorFields(Vec<InspectorField>);
 
+/// Choice rows whose root stays fixed while a modal action adds an item.
+/// The descriptor and the registered callback each keep an owner. Only
+/// the callback appends, after returning from any nested file dialogs.
+#[derive(Clone)]
+pub(crate) struct InspectorChoices(Rc<RefCell<json::Owned>>);
+
+pub(crate) fn named_choice(id: &CStr, label: &CStr) -> json::Owned {
+    let mut row = json::Owned::empty_object();
+    row.edit().set_text(c"label", label);
+    row.edit().set_text(c"id", id);
+    row
+}
+
+impl InspectorChoices {
+    pub(crate) fn new(items: json::Owned) -> Self {
+        Self(Rc::new(RefCell::new(items)))
+    }
+
+    pub(crate) fn include(&self, id: &CStr, label: &CStr) -> bool {
+        let Ok(mut items) = self.0.try_borrow_mut() else {
+            return false;
+        };
+        if !items.view().find_id(id).is_null() {
+            return true;
+        }
+        items.edit().append_owned(named_choice(id, label))
+    }
+
+    fn root(&self) -> *mut Json {
+        self.0.borrow_mut().as_mut_ptr()
+    }
+}
+
 pub(crate) struct InspectorField {
     page: Vec<u16>,
     key: CString,
@@ -4219,7 +4252,7 @@ pub(crate) struct InspectorField {
     min: f64,
     max: f64,
     options: Option<CString>,
-    choices: Option<json::Owned>,
+    choices: Option<InspectorChoices>,
 }
 
 impl InspectorField {
@@ -4238,7 +4271,11 @@ impl InspectorField {
         self
     }
     pub(crate) fn items(&mut self, items: json::Owned) -> &mut Self {
-        self.choices = Some(items);
+        self.choices = Some(InspectorChoices::new(items));
+        self
+    }
+    pub(crate) fn shared_items(&mut self, items: &InspectorChoices) -> &mut Self {
+        self.choices = Some(items.clone());
         self
     }
     fn descriptor(&mut self) -> Setting {
@@ -4256,8 +4293,8 @@ impl InspectorField {
                 .map_or(null_mut(), |s| s.as_ptr().cast_mut()),
             items: self
                 .choices
-                .as_mut()
-                .map_or(null_mut(), json::Owned::as_mut_ptr),
+                .as_ref()
+                .map_or(null_mut(), InspectorChoices::root),
         }
     }
 }
@@ -4300,6 +4337,19 @@ impl InspectorFields {
         draft: &mut json::Owned,
         options: Inspector,
     ) -> bool {
+        unsafe { self.inspect_live(title, draft.as_mut_ptr(), options) }
+    }
+
+    /// # Safety
+    /// A live editor target must stay allocated until the inspector returns.
+    /// Prevent replacement or teardown while callbacks are active. Release
+    /// all views before dispatch and lend the other options as in edit_using.
+    pub(crate) unsafe fn inspect_live(
+        &mut self,
+        title: &[u16],
+        target: *mut Json,
+        options: Inspector,
+    ) -> bool {
         let mut title = chooser_caption(title);
         let mut fields: Vec<_> = self.0.iter_mut().map(InspectorField::descriptor).collect();
         let Ok(count) = i32::try_from(fields.len()) else {
@@ -4307,7 +4357,7 @@ impl InspectorFields {
         };
         let mut ui = Inspector {
             title: title.as_mut_ptr(),
-            target: draft.as_mut_ptr(),
+            target,
             fields: fields.as_mut_ptr(),
             count,
             ..options
@@ -4339,8 +4389,55 @@ fn inspector_fields_own_copied_text_and_choices_through_growth() {
     assert_eq!(field.label.last(), Some(&0));
     assert_eq!(field.options.as_deref(), Some(c"old"));
     assert_eq!(
-        field.choices.as_ref().unwrap().view().at(0).as_text(),
+        field
+            .choices
+            .as_ref()
+            .unwrap()
+            .0
+            .borrow()
+            .view()
+            .at(0)
+            .as_text(),
         c"first"
+    );
+}
+
+#[test]
+fn shared_choices_pin_the_same_list_through_growth_and_ignore_duplicate_ids() {
+    let choices = InspectorChoices::new(json::Owned::empty_array());
+    let mut fields = InspectorFields::default();
+    fields
+        .add(
+            wide_str!("Plans"),
+            c"template",
+            wide_str!("Template"),
+            CHOICE,
+        )
+        .shared_items(&choices);
+    let first = fields.0[0].descriptor().items;
+    assert!(!first.is_null());
+    for i in 0..40 {
+        let id = CString::new(i.to_string()).unwrap();
+        assert!(choices.include(&id, c"Existing"));
+        assert!(choices.include(&id, c"Ignored"));
+    }
+    let held = choices.0.borrow();
+    assert_eq!(held.view().count(), 40);
+    assert_eq!(held.view().at(37).text(c"label"), c"Existing");
+    assert!(!choices.include(c"reentrant", c"Busy"));
+    std::mem::drop(held);
+    std::mem::drop(choices);
+    assert_eq!(first, fields.0[0].descriptor().items);
+    assert_eq!(
+        fields.0[0]
+            .choices
+            .as_ref()
+            .unwrap()
+            .0
+            .borrow()
+            .view()
+            .count(),
+        40
     );
 }
 

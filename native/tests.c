@@ -22857,8 +22857,18 @@ static unsigned template_picture(HWND h, bool site) {
     CHECK(dc && bitmap && pixels);
     HGDIOBJ old = SelectObject(dc, bitmap);
     DRAWITEMSTRUCT di = {.CtlID = 12, .hDC = dc, .rcItem = {0, 0, w, height}};
+    di.hwndItem = GetDlgItem(h, 11);
+    CHECK(di.hwndItem);
+    pixels[0] = 0x234567;
     SendMessageW(h, WM_DRAWITEM, 12, (LPARAM)&di);
     GdiFlush();
+    CHECK(pixels[0] == 0x234567);
+    di.hwndItem = NULL;
+    CHECK(SetBkMode(dc, OPAQUE));
+    HGDIOBJ pen = GetCurrentObject(dc, OBJ_PEN);
+    SendMessageW(h, WM_DRAWITEM, 12, (LPARAM)&di);
+    GdiFlush();
+    CHECK(GetBkMode(dc) == OPAQUE && GetCurrentObject(dc, OBJ_PEN) == pen);
     DWORD colors[] = {0x34322d, 0xa9d4ef, 0xf1e9da, 0xe6efdc, 0xb0503c, 0xd9d6cf, 0x8a7a62, 0x7fae63};
     int hits[COUNT(colors)] = {0};
     unsigned key = 2166136261u;

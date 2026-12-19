@@ -1350,6 +1350,11 @@ unsafe fn save_import(
 }
 
 unsafe fn accept_import(data: *mut ImportData, options: *mut Json) {
+    // A live Preferences inspector or template transaction retains its
+    // profile root until it has accepted or rolled back the preview.
+    if preferences_active() {
+        return;
+    }
     let mut failed: u32 = 0u32;
     let mut settings0: i32 = 0;
     let mut plans: i32 = 0;
@@ -1602,6 +1607,9 @@ unsafe fn review_import(data: *mut ImportData, name: *mut i8, partial: bool) {
 /// Must run on the UI thread with the session initialized.
 #[no_mangle]
 pub unsafe extern "C" fn import_profile() {
+    if !editor_available() || preferences_active() {
+        return;
+    }
     const PROFILES: [(&str, &CStr); 2] = [
         ("Open 3D House Designer", c"Open 3D House Designer"),
         ("Open Architect", c"Open Architect"),

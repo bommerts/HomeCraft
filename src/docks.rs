@@ -227,7 +227,7 @@ fn remove_panel(layout: &mut PlanEdit<'_>, pos: DockPos, closest: bool) {
     }
 }
 
-fn show_panel(mut layout: PlanEdit<'_>, index: i32, show: bool) -> bool {
+pub(crate) fn show_panel(mut layout: PlanEdit<'_>, index: i32, show: bool) -> bool {
     let key = panel_key(index);
     if key.is_empty() || layout.view().field(c"docks").kind() != OBJECT {
         return false;
@@ -305,7 +305,7 @@ fn valid_key(key: &CStr) -> bool {
     (1..=80).contains(&key.to_bytes().len())
 }
 
-fn normalized_layout(raw: PlanRef<'_>) -> json::Owned {
+pub(crate) fn normalized_layout(raw: PlanRef<'_>) -> json::Owned {
     let raw = if raw.num(c"v") == 1. && raw.field(c"docks").kind() == OBJECT {
         raw
     } else {

@@ -123,10 +123,6 @@ fn default_field(metric: bool) -> &'static CStr {
         c"defaultTemplate"
     }
 }
-fn default_key(metric: bool) -> *mut i8 {
-    default_field(metric).as_ptr().cast_mut()
-}
-
 fn blank_id(metric: bool) -> &'static CStr {
     if metric {
         c"blank-metric"
@@ -2307,105 +2303,210 @@ unsafe fn forget_defaults(h: *mut c_void, metric: bool) {
     }
 }
 
+pub(crate) fn template_choices(
+    library: PlanRef<'_>,
+    profile: PlanRef<'_>,
+) -> [InspectorChoices; 2] {
+    let mut lists = [json::Owned::empty_array(), json::Owned::empty_array()];
+    for entry in library
+        .field(c"templates")
+        .children()
+        .chain(profile.field(c"items").children())
+    {
+        let plan = entry.field(c"plan");
+        if !plan.is_null() && !entry.flag(c"defaultsOnly") {
+            lists[usize::from(uses_metric(plan))]
+                .edit()
+                .append_owned(named_choice(entry.id(), entry.text(c"name")));
+        }
+    }
+    lists.map(InspectorChoices::new)
+}
+
+struct PreferenceRequest {
+    browse: Option<bool>,
+    metric: bool,
+    import: bool,
+    export: bool,
+    forget: bool,
+}
+
+struct ProfileChoice {
+    metric: bool,
+    id: std::ffi::CString,
+    name: std::ffi::CString,
+}
+struct PreferenceReply {
+    added: Option<ProfileChoice>,
+    saved: bool,
+    info: std::ffi::CString,
+}
+
+impl PreferenceRequest {
+    fn read(changes: PlanRef<'_>, prefs: PlanRef<'_>) -> Self {
+        let browse = if changes.flag(c"_browseUS") {
+            Some(false)
+        } else {
+            changes.flag(c"_browseMetric").then_some(true)
+        };
+        let units = if changes.has(c"newPlanUnits") {
+            changes
+        } else {
+            prefs
+        };
+        Self {
+            browse,
+            metric: units.is(c"newPlanUnits", c"metric"),
+            import: changes.flag(c"_importMine"),
+            export: changes.flag(c"_exportMine"),
+            forget: changes.flag(c"_forgetMine"),
+        }
+    }
+
+    /// # Safety
+    /// All nested dialogs must have the same live owner and editor thread.
+    /// Test the registration again before continuing an interrupted command.
+    unsafe fn run(self, h: *mut c_void, active: impl Fn() -> bool) -> Option<PreferenceReply> {
+        let mut added = None;
+        if let Some(metric) = self.browse {
+            let result = unsafe { read_template(h, TemplateImport::ForUnit(metric)) };
+            if !active() {
+                return None;
+            }
+            if let Some(index) = result {
+                added = unsafe {
+                    inspect_templates(|src| {
+                        let entry = src.entry(TemplateSlot::Local(index));
+                        (!entry.is_null()).then(|| ProfileChoice {
+                            metric,
+                            id: entry.id().to_owned(),
+                            name: entry.text(c"name").to_owned(),
+                        })
+                    })
+                };
+            }
+        }
+        if self.import {
+            unsafe { read_template(h, TemplateImport::MyDefaults) };
+            if !active() {
+                return None;
+            }
+        }
+        let key = saved_field(self.metric);
+        if self.export && unsafe { inspect_templates(|src| src.profile.has(key)) } {
+            unsafe { export_defaults(true, self.metric) };
+            if !active() {
+                return None;
+            }
+        }
+        if self.forget {
+            unsafe { forget_defaults(h, self.metric) };
+            if !active() {
+                return None;
+            }
+        }
+        Some(unsafe {
+            inspect_templates(|src| PreferenceReply::new(src.profile, self.metric, added))
+        })
+    }
+}
+impl PreferenceReply {
+    fn new(profile: PlanRef<'_>, metric: bool, added: Option<ProfileChoice>) -> Self {
+        let mine = profile.field(saved_field(metric));
+        let saved = !mine.is_null();
+        let units = if metric { "Metric" } else { "U.S." };
+        let prefix = if saved { "saved " } else { "none saved" };
+        let date = mine.text(c"saved").to_bytes();
+        let date = String::from_utf8_lossy(&date[..date.len().min(10)]);
+        let info = std::ffi::CString::new(format!("{units} plans ({prefix}{date})")).unwrap();
+        Self { added, saved, info }
+    }
+    fn apply(&self, mut changes: PlanEdit<'_>) {
+        if let Some(choice) = &self.added {
+            changes.set_text(default_field(choice.metric), &choice.id);
+        }
+        changes.set_text(c"_savedDefaults", &self.info);
+    }
+}
+
+/// # Safety
+/// Forward only a live Preferences edit on the UI thread. Each choice
+/// list is owned by both the field and the callback registration.
+pub(crate) unsafe fn edit_template_choices(
+    h: *mut c_void,
+    ui: &InspectorUpdate,
+    lists: &[InspectorChoices; 2],
+) -> bool {
+    let Some(action) = ui.edit(|changes| {
+        PreferenceRequest::read(changes.view(), unsafe {
+            PlanRef::from_raw(app().prefs.get())
+        })
+    }) else {
+        return false;
+    };
+    let Some(result) = (unsafe { action.run(h, || ui.active()) }) else {
+        return false;
+    };
+    if let Some(entry) = &result.added {
+        if !lists[usize::from(entry.metric)].include(&entry.id, &entry.name) {
+            return false;
+        }
+    }
+    if ui.edit(|changes| result.apply(changes)).is_none() {
+        return false;
+    }
+    if let Some(entry) = &result.added {
+        ui.refresh(default_field(entry.metric));
+    }
+    ui.refresh(c"_savedDefaults");
+    ui.enable(c"_exportMine", result.saved);
+    ui.enable(c"_forgetMine", result.saved);
+    ui.active()
+}
+
+/// # Safety
+/// Native callers lend a live inspector, exclusive changes and two
+/// disjoint owned list roots for the complete synchronous call, including
+/// nested file dialogs. The pointers must remain valid until it returns.
 #[no_mangle]
 pub unsafe extern "C" fn template_preferences_edit(
     h: *mut c_void,
     changes: *mut Json,
     lists: *mut *mut Json,
 ) {
-    let action: *mut i8 = if (flag(changes, c"_browseUS".as_ptr().cast_mut()) as i32) != 0 {
-        c"US".as_ptr().cast_mut()
+    if !editor_available() || changes.is_null() {
+        return;
+    }
+    // Copy the fixed ABI array without lending the caller's storage across a message.
+    let roots = if lists.is_null() {
+        [null_mut(); 2]
     } else {
-        (if (flag(changes, c"_browseMetric".as_ptr().cast_mut()) as i32) != 0 {
-            c"metric".as_ptr().cast_mut()
-        } else {
-            c"".as_ptr().cast_mut()
-        })
+        unsafe { lists.cast::<[*mut Json; 2]>().read() }
     };
-    if (*action) != 0 {
-        let metric: bool = strcmp(action, c"metric".as_ptr().cast_mut()) == 0;
-        if let Some(index) = read_template(h, TemplateImport::ForUnit(metric)) {
-            let added = PlanRef::from_raw(app().templates.get())
-                .field(c"items")
-                .at(index)
-                .as_ptr()
-                .cast_mut();
-            let key: *mut i8 = default_key(metric);
-            let list: *mut Json = *lists.offset(metric as isize);
-            if find_id(list, id(added)).is_null() {
-                setstr(
-                    list_row(
-                        list,
-                        text(added, c"name".as_ptr().cast_mut()),
-                        null_mut::<i8>(),
-                    ),
-                    c"id".as_ptr().cast_mut(),
-                    id(added),
-                );
-            }
-            setstr(changes, key, id(added));
-            refresh_inspector_field(h, key);
-        }
-    }
-    let metric: bool = is(
-        if !get(changes, c"newPlanUnits".as_ptr().cast_mut()).is_null() {
-            changes
-        } else {
-            app().prefs.get()
-        },
-        c"newPlanUnits".as_ptr().cast_mut(),
-        c"metric".as_ptr().cast_mut(),
-    );
-    let key: *mut i8 = if (metric as i32) != 0 {
-        c"metric".as_ptr().cast_mut()
-    } else {
-        c"imperial".as_ptr().cast_mut()
+    let action = unsafe {
+        PreferenceRequest::read(
+            PlanRef::from_raw(changes),
+            PlanRef::from_raw(app().prefs.get()),
+        )
     };
-    if flag(changes, c"_importMine".as_ptr().cast_mut()) {
-        read_template(h, TemplateImport::MyDefaults);
-    }
-    if !get(app().templates.get(), key).is_null() {
-        if flag(changes, c"_exportMine".as_ptr().cast_mut()) {
-            export_defaults(true, metric);
-        }
-        if flag(changes, c"_forgetMine".as_ptr().cast_mut()) {
-            forget_defaults(h, metric);
+    let Some(result) = (unsafe { action.run(h, || true) }) else {
+        return;
+    };
+    if let Some(entry) = &result.added {
+        let mut list = unsafe { PlanEdit::from_raw(roots[usize::from(entry.metric)]) };
+        if list.view().find_id(&entry.id).is_null() {
+            list.append_owned(named_choice(&entry.id, &entry.name));
         }
     }
-    let mine: *mut Json = get(app().templates.get(), key);
-    let mut info: [i8; 144] = [0; 144];
-    format_utf8!(
-        ((&raw mut info) as *mut i8),
-        size_of::<[i8; 144]>(),
-        c"%s plans (%s%.10s)".as_ptr().cast_mut(),
-        (if ((metric as i32) != 0) {
-            c"Metric".as_ptr().cast_mut()
-        } else {
-            c"U.S.".as_ptr().cast_mut()
-        }),
-        (if !(mine).is_null() {
-            c"saved ".as_ptr().cast_mut()
-        } else {
-            c"none saved".as_ptr().cast_mut()
-        }),
-        text(mine, c"saved".as_ptr().cast_mut())
-    );
-    setstr(
-        changes,
-        c"_savedDefaults".as_ptr().cast_mut(),
-        &raw mut info as *mut i8,
-    );
-    refresh_inspector_field(h, c"_savedDefaults".as_ptr().cast_mut());
-    enable_inspector_field(
-        h,
-        c"_exportMine".as_ptr().cast_mut(),
-        (mine != (null_mut::<c_void>() as *mut Json)),
-    );
-    enable_inspector_field(
-        h,
-        c"_forgetMine".as_ptr().cast_mut(),
-        (mine != (null_mut::<c_void>() as *mut Json)),
-    );
+    result.apply(unsafe { PlanEdit::from_raw(changes) });
+    if let Some(entry) = &result.added {
+        unsafe { refresh_inspector_field(h, default_field(entry.metric).as_ptr().cast_mut()) };
+    }
+    unsafe {
+        refresh_inspector_field(h, c"_savedDefaults".as_ptr().cast_mut());
+        enable_inspector_field(h, c"_exportMine".as_ptr().cast_mut(), result.saved);
+        enable_inspector_field(h, c"_forgetMine".as_ptr().cast_mut(), result.saved);
+    }
 }
 
 fn saved_field(metric: bool) -> &'static CStr {
@@ -3181,9 +3282,10 @@ unsafe fn templates() {
                 let Some(item) = (lp as *const tagDRAWITEMSTRUCT).as_ref().copied() else {
                     return 0;
                 };
+                // Offscreen callers can identify the preview by control ID
+                // alone. A supplied window must match this dialog's child.
                 if item.CtlID != 12
-                    || item.hwndItem.is_null()
-                    || item.hwndItem != GetDlgItem(window.handle, 12)
+                    || (!item.hwndItem.is_null() && item.hwndItem != GetDlgItem(window.handle, 12))
                 {
                     return 0;
                 }

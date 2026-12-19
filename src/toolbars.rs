@@ -766,37 +766,20 @@ fn icon_cache_eviction_keeps_active_tiles_alive() {
 }
 
 static SIZES: [i32; 6] = [16, 20, 24, 28, 32, 40];
-#[no_mangle]
-pub unsafe extern "C" fn toolbar_sizes() -> *mut Json {
-    let items: *mut Json = node(ARRAY);
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[i32; 6]>() / size_of::<i32>()) as i32)) {
-            {
-                let mut value: [i8; 16] = [0; 16];
-                let mut label: [i8; 32] = [0; 32];
-                snprintf(
-                    &raw mut value as *mut i8,
-                    size_of::<[i8; 16]>(),
-                    c"%d".as_ptr().cast_mut(),
-                    SIZES[i as usize],
-                );
-                snprintf(
-                    &raw mut label as *mut i8,
-                    size_of::<[i8; 32]>(),
-                    c"%d px".as_ptr().cast_mut(),
-                    SIZES[i as usize],
-                );
-                setstr(
-                    list_row(items, &raw mut label as *mut i8, null_mut::<i8>()),
-                    c"id".as_ptr().cast_mut(),
-                    &raw mut value as *mut i8,
-                );
-            }
-            i += 1;
-        }
+pub(crate) fn toolbar_choices() -> json::Owned {
+    let mut items = json::Owned::empty_array();
+    for size in SIZES {
+        let id = std::ffi::CString::new(size.to_string()).unwrap();
+        let label = std::ffi::CString::new(format!("{size} px")).unwrap();
+        items.edit().append_owned(named_choice(&id, &label));
     }
-    return items;
+    items
+}
+
+/// Transfer one independent list to the native caller.
+#[no_mangle]
+pub extern "C" fn toolbar_sizes() -> *mut Json {
+    toolbar_choices().into_raw()
 }
 
 unsafe fn append_setting(m: *mut c_void, code: i32, label: *mut u16, active: bool) {

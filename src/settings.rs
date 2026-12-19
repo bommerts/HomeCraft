@@ -99,6 +99,10 @@ thread_local! {
     static RESET_OPTIONS: std::cell::Cell<[bool;5]> = const { std::cell::Cell::new([false;5]) };
 }
 
+pub(crate) fn preferences_active() -> bool {
+    IN_PREFERENCES.get() || template_preferences_active()
+}
+
 /// # Safety
 /// The editor must own a live, readable preferences tree on its UI thread.
 #[no_mangle]
@@ -113,7 +117,7 @@ pub unsafe extern "C" fn preferences_save() -> bool {
 /// existing trees exclusively, including the right to release them.
 #[no_mangle]
 pub unsafe extern "C" fn preferences_init(dir: *mut u16) {
-    if !editor_available() || IN_PREFERENCES.get() || template_preferences_active() {
+    if !editor_available() || preferences_active() {
         return;
     }
     // Copy the directory before replacing any of the editor's path buffers.
@@ -617,1173 +621,1034 @@ unsafe fn history() {
     }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct PreferenceDraft {
-    pub templates: [*mut Json; 2],
-    pub footprint: u64,
-}
-unsafe extern "C" fn preview_preferences(h: *mut c_void, changes: *mut Json, data: *mut c_void) {
-    let draft: *mut PreferenceDraft = data as *mut PreferenceDraft;
-    template_preferences_edit(h, changes, &raw mut (*draft).templates as *mut *mut Json);
-    let preset: bool = (flag(changes, c"_darkDrawing".as_ptr().cast_mut()) as i32) != 0
-        || (flag(changes, c"_resetDrawing".as_ptr().cast_mut()) as i32) != 0;
-    if preset {
-        drawing_preset(
-            app().prefs.get(),
-            flag(changes, c"_darkDrawing".as_ptr().cast_mut()),
-        );
-        {
-            let mut i: i32 = count(changes) - 1;
-            while i >= 0 {
-                if strncmp(
-                    (*at(changes, i)).key,
-                    c"viewColors.".as_ptr().cast_mut(),
-                    11usize,
-                ) == 0
-                {
-                    remove_at(changes, i);
-                }
-                i -= 1;
-            }
-        }
-        let mut fields: [*mut i8; 14] = [
-            c"planBackground".as_ptr().cast_mut(),
-            c"selectionLine".as_ptr().cast_mut(),
-            c"selectionLineOpacity".as_ptr().cast_mut(),
-            c"selectionFill".as_ptr().cast_mut(),
-            c"selectionFillOpacity".as_ptr().cast_mut(),
-            c"handleFill".as_ptr().cast_mut(),
-            c"secondaryHandleFill".as_ptr().cast_mut(),
-            c"selectedEdgeHandleFill".as_ptr().cast_mut(),
-            c"referenceGrid".as_ptr().cast_mut(),
-            c"referenceGridMajor".as_ptr().cast_mut(),
-            c"reference".as_ptr().cast_mut(),
-            c"snap".as_ptr().cast_mut(),
-            c"extension".as_ptr().cast_mut(),
-            c"crosshair".as_ptr().cast_mut(),
-        ];
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[*mut i8; 14]>() / size_of::<*mut i8>()) as i32)) {
-                {
-                    let mut path: [i8; 80] = [0; 80];
-                    snprintf(
-                        &raw mut path as *mut i8,
-                        size_of::<[i8; 80]>(),
-                        c"viewColors.%s".as_ptr().cast_mut(),
-                        fields[i as usize],
-                    );
-                    refresh_inspector_field(h, &raw mut path as *mut i8);
-                }
-                i += 1;
-            }
-        }
-    }
-    let stamp: u64 = json_stamp(0u64, changes);
-    if (*draft).footprint == 0 {
-        (*draft).footprint = stamp;
-        return;
-    }
-    if !preset && stamp == (*draft).footprint {
-        return;
-    }
-    (*draft).footprint = stamp;
-    let mode: bool = is(
-        app().prefs.get(),
-        c"toolbarMode".as_ptr().cast_mut(),
-        c"dropdown".as_ptr().cast_mut(),
+fn preference_fields(choices: &[InspectorChoices; 2], metric: bool) -> InspectorFields {
+    let mut fields = InspectorFields::default();
+    fields
+        .add(
+            wide_str!("Appearance"),
+            c"contextMenus",
+            wide_str!("Contextual menus"),
+            CHOICE,
+        )
+        .options(c"show=Show Contextual Menus|twice=Click Twice to Display|off=Do Not Show");
+    fields
+        .add(
+            wide_str!("Appearance"),
+            c"wallFill",
+            wide_str!("Wall fill in plan"),
+            CHOICE,
+        )
+        .options(c"none=Layer lines only|solid=Solid fill");
+    fields.add(
+        wide_str!("Appearance"),
+        c"monochrome",
+        wide_str!("Grayscale plan"),
+        CHECK_BOX,
     );
-    let theme: bool = !get(changes, c"interfaceTheme".as_ptr().cast_mut()).is_null()
-        && !is(
-            app().prefs.get(),
-            c"interfaceTheme".as_ptr().cast_mut(),
-            text(changes, c"interfaceTheme".as_ptr().cast_mut()),
-        );
-    {
-        let mut i: i32 = 0;
-        while i < count(changes) {
-            {
-                let item: *mut Json = at(changes, i);
-                if (*(*item).key.offset(0isize) as i32) != 95 {
-                    assign_property(app().prefs.get(), (*item).key, copy(item));
-                }
-            }
-            i += 1;
+    fields
+        .add(
+            wide_str!("Appearance"),
+            c"showLineWeights",
+            wide_str!("Show line weights"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Appearance"),
+            c"showToolbars",
+            wide_str!("Show toolbars"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Appearance"),
+            c"menuShowIcons",
+            wide_str!("Show icons in menus"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Appearance"),
+            c"showStatusBar",
+            wide_str!("Show status bar"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Appearance"),
+            c"showSidebar",
+            wide_str!("Show side windows"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Toolbars"),
+            c"toolbarMode",
+            wide_str!("Child tools"),
+            CHOICE,
+        )
+        .options(c"palette=Child Tool Palette|dropdown=Drop Down");
+    fields
+        .add(
+            wide_str!("Toolbars"),
+            c"_buttonSize",
+            wide_str!("Toolbar button size"),
+            CHOICE,
+        )
+        .initial(1.)
+        .items(toolbar_choices());
+    fields
+        .add(
+            wide_str!("Dimensions"),
+            c"temporaryDimensions",
+            wide_str!("Show temporary dimensions"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Dimensions"),
+            c"dimSeparationSnaps",
+            wide_str!("Dimension line separation snaps"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Colors"),
+            c"interfaceTheme",
+            wide_str!("Interface theme"),
+            CHOICE,
+        )
+        .options(c"system=Use System|light=Force Light|dark=Force Dark");
+    fields
+        .add(
+            wide_str!("Colors"),
+            c"_darkDrawing",
+            wide_str!("Plan background"),
+            ACTION_FIELD,
+        )
+        .options(c"Use dark plan colors");
+    fields
+        .add(
+            wide_str!("Colors"),
+            c"_resetDrawing",
+            wide_str!("Drawing colors"),
+            ACTION_FIELD,
+        )
+        .options(c"Reset view colors");
+    fields
+        .add(
+            wide_str!("Colors"),
+            c"viewColors.planBackground",
+            wide_str!("Plan background"),
+            HEX_COLOR,
+        )
+        .options(c"#ffffff");
+    fields
+        .add(
+            wide_str!("Colors"),
+            c"viewColors.selectionLine",
+            wide_str!("Selection line"),
+            HEX_COLOR,
+        )
+        .options(c"#0a64ff");
+    fields
+        .add(
+            wide_str!("Colors"),
+            c"viewColors.selectionLineOpacity",
+            wide_str!("Selection line opacity (%)"),
+            INTEGER,
+        )
+        .range(100., 0., 100.);
+    fields
+        .add(
+            wide_str!("Colors"),
+            c"viewColors.selectionFill",
+            wide_str!("Selection fill"),
+            HEX_COLOR,
+        )
+        .options(c"#0a64ff");
+    fields
+        .add(
+            wide_str!("Colors"),
+            c"viewColors.selectionFillOpacity",
+            wide_str!("Selection fill opacity (%)"),
+            INTEGER,
+        )
+        .range(12., 0., 100.);
+    fields
+        .add(
+            wide_str!("Colors"),
+            c"viewColors.handleFill",
+            wide_str!("Handle fill"),
+            HEX_COLOR,
+        )
+        .options(c"#ffffff");
+    fields
+        .add(
+            wide_str!("Colors"),
+            c"viewColors.secondaryHandleFill",
+            wide_str!("Secondary handle"),
+            HEX_COLOR,
+        )
+        .options(c"#00b050");
+    fields
+        .add(
+            wide_str!("Colors"),
+            c"viewColors.selectedEdgeHandleFill",
+            wide_str!("Selected edge handle"),
+            HEX_COLOR,
+        )
+        .options(c"#ff8c00");
+    fields
+        .add(
+            wide_str!("Colors"),
+            c"viewColors.referenceGrid",
+            wide_str!("Reference grid"),
+            HEX_COLOR,
+        )
+        .options(c"#e6e6e6");
+    fields
+        .add(
+            wide_str!("Colors"),
+            c"viewColors.referenceGridMajor",
+            wide_str!("Major grid"),
+            HEX_COLOR,
+        )
+        .options(c"#d0d0d0");
+    fields
+        .add(
+            wide_str!("Colors"),
+            c"viewColors.reference",
+            wide_str!("Reference display"),
+            HEX_COLOR,
+        )
+        .options(c"#e05050");
+    fields
+        .add(
+            wide_str!("Colors"),
+            c"viewColors.snap",
+            wide_str!("Snap indicators"),
+            HEX_COLOR,
+        )
+        .options(c"#ff00ff");
+    fields
+        .add(
+            wide_str!("Colors"),
+            c"viewColors.extension",
+            wide_str!("Extension lines"),
+            HEX_COLOR,
+        )
+        .options(c"#1e78ff");
+    fields
+        .add(
+            wide_str!("Colors"),
+            c"viewColors.crosshair",
+            wide_str!("Crosshairs"),
+            HEX_COLOR,
+        )
+        .options(c"#3c78ff");
+    fields
+        .add(
+            wide_str!("Dialogs/Side Windows"),
+            c"dialogMemory",
+            wide_str!("Remember size and position"),
+            CHOICE,
+        )
+        .options(c"always=Always|session=Per Session|never=Never");
+    fields.add(
+        wide_str!("Dialogs/Side Windows"),
+        c"dialogLastPanel",
+        wide_str!("Reopen last panel visited"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Dialogs/Side Windows"),
+            c"dialogPreview",
+            wide_str!("Dialog previews"),
+            CHOICE,
+        )
+        .options(c"standard=Standard|vector=Vector View");
+    fields
+        .add(
+            wide_str!("Library Browser"),
+            c"doorWindowLibrary.sumSimilar",
+            wide_str!("Group matching doors and windows"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("New Plans"),
+            c"newPlanUnits",
+            wide_str!("New plan units"),
+            CHOICE,
+        )
+        .options(c"imperial=U.S. units|metric=Metric");
+    fields
+        .add(
+            wide_str!("New Plans"),
+            c"defaultTemplate",
+            wide_str!("U.S. template"),
+            CHOICE,
+        )
+        .shared_items(&choices[0]);
+    fields
+        .add(
+            wide_str!("New Plans"),
+            c"defaultMetricTemplate",
+            wide_str!("Metric template"),
+            CHOICE,
+        )
+        .shared_items(&choices[1]);
+    fields
+        .add(
+            wide_str!("New Plans"),
+            c"templates.useMyDefaults",
+            wide_str!("Apply My Defaults"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("New Plans"),
+            c"_browseUS",
+            wide_str!("U.S. template file"),
+            ACTION_FIELD,
+        )
+        .options(c"Browse...");
+    fields
+        .add(
+            wide_str!("New Plans"),
+            c"_browseMetric",
+            wide_str!("Metric template file"),
+            ACTION_FIELD,
+        )
+        .options(c"Browse...");
+    fields.add(
+        wide_str!("My Defaults"),
+        c"_savedDefaults",
+        wide_str!("Saved defaults"),
+        READ_FIELD,
+    );
+    fields
+        .add(
+            wide_str!("My Defaults"),
+            c"_importMine",
+            wide_str!("Import My Defaults"),
+            ACTION_FIELD,
+        )
+        .options(c"Import...");
+    fields
+        .add(
+            wide_str!("My Defaults"),
+            c"_exportMine",
+            wide_str!("Export My Defaults"),
+            ACTION_FIELD,
+        )
+        .options(c"Export...");
+    fields
+        .add(
+            wide_str!("My Defaults"),
+            c"_forgetMine",
+            wide_str!("Forget My Defaults"),
+            ACTION_FIELD,
+        )
+        .options(c"Forget...");
+    fields
+        .add(
+            wide_str!("General"),
+            c"startup",
+            wide_str!("When the program starts"),
+            CHOICE,
+        )
+        .options(c"new=Open New Plan|last=Open Last Plan");
+    fields
+        .add(
+            wide_str!("General"),
+            c"undoEnabled",
+            wide_str!("Enable Undo"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("General"),
+            c"maxUndos",
+            wide_str!("Maximum Undos"),
+            INTEGER,
+        )
+        .range(50., 1., 100.);
+    fields
+        .add(
+            wide_str!("General"),
+            c"_historyNote",
+            wide_str!("Undo history"),
+            READ_FIELD,
+        )
+        .options(c"Turning Undo off clears all saved steps.");
+    fields
+        .add(
+            wide_str!("File Management"),
+            c"autosave",
+            wide_str!("Save recovery copy"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("File Management"),
+            c"recoveryMinutes",
+            wide_str!("Auto Save every (minutes)"),
+            INTEGER,
+        )
+        .range(10., 1., 120.);
+    fields
+        .add(
+            wide_str!("File Management"),
+            c"autoArchive",
+            wide_str!("Auto Archive Files"),
+            CHOICE,
+        )
+        .options(c"previous=Previous Save|daily=Daily|hourly=Hourly|off=Off");
+    fields
+        .add(
+            wide_str!("File Management"),
+            c"autoArchiveWarning",
+            wide_str!("Auto Archive Warning"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("File Management"),
+            c"autoArchiveMax",
+            wide_str!("Dated backups per plan"),
+            INTEGER,
+        )
+        .range(30., 1., 999.);
+    fields
+        .add(
+            wide_str!("File Management"),
+            c"_saveLimit",
+            wide_str!("Shared archive limit"),
+            READ_FIELD,
+        )
+        .options(c"512 files or 512 MB");
+    fields
+        .add(
+            wide_str!("File Management"),
+            c"_recoveryLimit",
+            wide_str!("Recovery limit"),
+            READ_FIELD,
+        )
+        .options(c"30 plans or 256 MB");
+    fields
+        .add(
+            wide_str!("Coordinate System"),
+            c"showGrid",
+            wide_str!("Show grid"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Coordinate System"),
+            c"displayGrid",
+            wide_str!("Drawing grid size"),
+            POSITIVE,
+        )
+        .range(if metric { 1000. / 25.4 } else { 48. }, 0.01, 12000.);
+    fields.add(
+        wide_str!("Coordinate System"),
+        c"axesFixed",
+        wide_str!("Fixed axes"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Coordinate System"),
+            c"axesFloating",
+            wide_str!("Floating axes"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields.add(
+        wide_str!("Coordinate System"),
+        c"axesOrigin",
+        wide_str!("Origin"),
+        CHECK_BOX,
+    );
+    fields.add(
+        wide_str!("Coordinate System"),
+        c"showBelow",
+        wide_str!("Show reference floor"),
+        CHECK_BOX,
+    );
+    fields.add(
+        wide_str!("Coordinate System"),
+        c"showAbove",
+        wide_str!("Also show floor above in plan"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Edit"),
+            c"crosshairs",
+            wide_str!("Crosshairs"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Edit"),
+            c"hotkeyPreset",
+            wide_str!("Keyboard shortcuts"),
+            CHOICE,
+        )
+        .options(c"default=Default|classic=Classic Open Architect keys");
+    fields
+        .add(
+            wide_str!("Edit"),
+            c"crosshairSize",
+            wide_str!("Crosshair size (%)"),
+            INTEGER,
+        )
+        .range(100., 1., 100.);
+    fields
+        .add(
+            wide_str!("Edit"),
+            c"handleSize",
+            wide_str!("Edit handle size"),
+            INTEGER,
+        )
+        .range(4., 1., 12.);
+    fields
+        .add(
+            wide_str!("Edit"),
+            c"startEndIndicators",
+            wide_str!("Start and end indicators"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Edit"),
+            c"marquee",
+            wide_str!("Marquee select"),
+            CHOICE,
+        )
+        .options(c"contained=Select Contained|intersected=Select Intersected|center=Select Center");
+    fields
+        .add(
+            wide_str!("Snap Properties"),
+            c"gridSnaps",
+            wide_str!("Grid snaps"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Snap Properties"),
+            c"grid",
+            wide_str!("Snap grid size"),
+            POSITIVE,
+        )
+        .range(if metric { 10. / 25.4 } else { 1. }, 0.001, 12000.);
+    fields
+        .add(
+            wide_str!("Snap Properties"),
+            c"angleSnaps",
+            wide_str!("Angle snaps"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Snap Properties"),
+            c"angleStep",
+            wide_str!("Angle increment (degrees)"),
+            ANGLE_VALUE,
+        )
+        .range(15., 0.01, 180.);
+    fields
+        .add(
+            wide_str!("Snap Properties"),
+            c"objectSnaps",
+            wide_str!("Object snaps"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Snap Properties"),
+            c"stopWhenConnected",
+            wide_str!("Stop when connected"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Snap Properties"),
+            c"snapRadius",
+            wide_str!("Snap distance (pixels)"),
+            INTEGER,
+        )
+        .range(12., 1., 80.);
+    fields
+        .add(
+            wide_str!("Snap Properties"),
+            c"scrollDistance",
+            wide_str!("Arrow-key pan distance"),
+            POSITIVE,
+        )
+        .range(if metric { 300. / 25.4 } else { 12. }, 0.001, 12000.);
+    fields
+        .add(
+            wide_str!("Object snaps"),
+            c"ends",
+            wide_str!("Endpoints"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Object snaps"),
+            c"midpoints",
+            wide_str!("Midpoints"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Object snaps"),
+            c"nearest",
+            wide_str!("Nearest on line"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Object snaps"),
+            c"intersections",
+            wide_str!("Intersections"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Object snaps"),
+            c"centers",
+            wide_str!("Centers"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Object snaps"),
+            c"perpendicular",
+            wide_str!("Perpendicular"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Object snaps"),
+            c"quadrants",
+            wide_str!("Circle quadrants"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Object snaps"),
+            c"showSnap",
+            wide_str!("Show snap marker"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Render"),
+            c"lighting.autoOn",
+            wide_str!("Interior lights in walk and night views"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Render"),
+            c"lighting.brightness",
+            wide_str!("Brightness multiplier"),
+            REAL_VALUE,
+        )
+        .range(1., 0., 10.);
+    fields
+        .add(
+            wide_str!("Render"),
+            c"lighting.maxLights",
+            wide_str!("Automatic light limit"),
+            INTEGER,
+        )
+        .range(12., 0., 64.);
+    fields.add(
+        wide_str!("Reset Options"),
+        c"_resetDialogs",
+        wide_str!("Reset dialog positions"),
+        CHECK_BOX,
+    );
+    fields.add(
+        wide_str!("Reset Options"),
+        c"_resetPrefs",
+        wide_str!("Reset preferences"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Reset Options"),
+            c"_resetHint",
+            wide_str!("Kept after reset"),
+            READ_FIELD,
+        )
+        .options(c"Recent files, favorites, master prices, templates and catalogs");
+    fields
+}
+
+struct PreferenceDraft {
+    templates: [InspectorChoices; 2],
+    footprint: std::cell::Cell<Option<u64>>,
+    updating: std::cell::Cell<bool>,
+}
+
+const PRESET_PATHS: [&CStr; 14] = [
+    c"viewColors.planBackground",
+    c"viewColors.selectionLine",
+    c"viewColors.selectionLineOpacity",
+    c"viewColors.selectionFill",
+    c"viewColors.selectionFillOpacity",
+    c"viewColors.handleFill",
+    c"viewColors.secondaryHandleFill",
+    c"viewColors.selectedEdgeHandleFill",
+    c"viewColors.referenceGrid",
+    c"viewColors.referenceGridMajor",
+    c"viewColors.reference",
+    c"viewColors.snap",
+    c"viewColors.extension",
+    c"viewColors.crosshair",
+];
+
+#[derive(Default)]
+struct PreferenceEffects {
+    preset: bool,
+    theme: bool,
+    redraw: bool,
+}
+
+fn preview_fields(
+    mut prefs: PlanEdit<'_>,
+    mut changes: PlanEdit<'_>,
+    last: &std::cell::Cell<Option<u64>>,
+) -> PreferenceEffects {
+    let dark = changes.view().flag(c"_darkDrawing");
+    let preset = dark || changes.view().flag(c"_resetDrawing");
+    if preset {
+        apply_preset(prefs.reborrow(), dark);
+        changes.retain_fields(|key| !key.to_bytes().starts_with(b"viewColors."));
+    }
+    let edits = changes.view();
+    let stamp = edits.stamp(0);
+    let previous = last.replace(Some(stamp));
+    if previous.is_none() || !preset && previous == Some(stamp) {
+        return PreferenceEffects {
+            preset,
+            ..Default::default()
+        };
+    }
+    let dropdown = prefs.view().is(c"toolbarMode", c"dropdown");
+    let theme = edits.has(c"interfaceTheme")
+        && !prefs
+            .view()
+            .is(c"interfaceTheme", edits.text(c"interfaceTheme"));
+    for change in edits.children() {
+        if let Some(path) = change
+            .key()
+            .filter(|path| !path.to_bytes().starts_with(b"_"))
+        {
+            prefs.copy_property(path, change);
         }
     }
-    if !get(changes, c"_buttonSize".as_ptr().cast_mut()).is_null() {
-        setnum(
-            app().prefs.get(),
-            c"toolbarButtonSize".as_ptr().cast_mut(),
-            atoi(text(changes, c"_buttonSize".as_ptr().cast_mut())) as f64,
-        );
+    if edits.has(c"_buttonSize") {
+        let size = edits
+            .text(c"_buttonSize")
+            .to_str()
+            .ok()
+            .and_then(|value| value.parse::<i32>().ok())
+            .unwrap_or(0);
+        prefs.set_number(c"toolbarButtonSize", f64::from(size));
     }
-    if (mode as i32)
-        != (is(
-            app().prefs.get(),
-            c"toolbarMode".as_ptr().cast_mut(),
-            c"dropdown".as_ptr().cast_mut(),
-        ) as i32)
-    {
-        let layout: *mut Json =
-            dock_layout(get(app().prefs.get(), c"sideWindows".as_ptr().cast_mut()));
-        dock_show(layout, P_PALETTE, mode);
-        put(
-            app().prefs.get(),
-            c"sideWindows".as_ptr().cast_mut(),
-            layout,
-        );
+    if dropdown != prefs.view().is(c"toolbarMode", c"dropdown") {
+        let mut layout = normalized_layout(prefs.view().field(c"sideWindows"));
+        show_panel(layout.edit(), P_PALETTE, dropdown);
+        prefs.replace(c"sideWindows", layout);
     }
-    if theme {
-        theme_update();
-        theme_apply(h);
+    PreferenceEffects {
+        preset,
+        theme,
+        redraw: true,
+    }
+}
+
+/// # Safety
+/// Attached only to a registered Preferences inspector. The trial pins the
+/// active profile until this call and all nested windows have returned.
+unsafe extern "C" fn preview_preferences(h: *mut c_void, changes: *mut Json, data: *mut c_void) {
+    let Some(state) = InspectorContext::<PreferenceDraft>::lookup(data) else {
+        return;
+    };
+    let Some(ui) = InspectorUpdate::for_edit(h, changes, data) else {
+        return;
+    };
+    if state.updating.get() || !IN_PREFERENCES.get() {
+        return;
+    }
+    let _busy = TemporaryCell::new(&state.updating, true);
+    if !unsafe { edit_template_choices(h, &ui, &state.templates) } {
+        return;
+    }
+    // SAFETY: the editor owns its trial profile. The inspector has a
+    // distinct changes tree. Finish both edits before updating Windows.
+    let Some(effects) = ui.edit(|edits| {
+        preview_fields(
+            unsafe { PlanEdit::from_raw(app().prefs.get()) },
+            edits,
+            &state.footprint,
+        )
+    }) else {
+        return;
+    };
+    if effects.preset {
+        for path in PRESET_PATHS {
+            ui.refresh(path);
+        }
+    }
+    if !effects.redraw || !ui.active() {
+        return;
+    }
+    if effects.theme {
+        unsafe { theme_update() };
+        if ui.active() {
+            unsafe { theme_apply(h) };
+        }
+    }
+    if !ui.active() {
+        return;
     }
     display_preferences(unsafe { PlanRef::from_raw(app().prefs.get()) });
     app().rebuild.set(true);
-    arrange_windows();
-    update_ui();
-    redraw();
+    // SAFETY: the live editor owns its controls and handles nested layout.
+    unsafe {
+        arrange_windows();
+        update_ui();
+        redraw();
+    }
 }
 
-unsafe fn reset_preferences() {
-    reset_dialog_memory();
-    let favorites: *mut Json = copy(property(
-        app().prefs.get(),
-        c"libraryBrowser.favorites".as_ptr().cast_mut(),
-    ));
-    {
-        let mut i: i32 = count(app().prefs.get()) - 1;
-        while i >= 0 {
-            {
-                let key: *mut i8 = (*at(app().prefs.get(), i)).key;
-                if !(strcmp(key, c"recentFiles".as_ptr().cast_mut()) == 0)
-                    && !(strcmp(key, c"mainWindow".as_ptr().cast_mut()) == 0)
-                    && !(strcmp(key, c"estimatingMasterList".as_ptr().cast_mut()) == 0)
-                {
-                    remove_at(app().prefs.get(), i);
-                }
-            }
-            i -= 1;
-        }
+fn restore_preferences(mut prefs: PlanEdit<'_>) {
+    let favorites = prefs
+        .view()
+        .property(c"libraryBrowser.favorites")
+        .duplicate();
+    prefs.retain_fields(|key| {
+        matches!(
+            key.to_bytes(),
+            b"recentFiles" | b"mainWindow" | b"estimatingMasterList"
+        )
+    });
+    if let Some(favorites) = favorites {
+        prefs.replace_property(c"libraryBrowser.favorites", Some(favorites));
     }
-    if !favorites.is_null() {
-        assign_property(
-            app().prefs.get(),
-            c"libraryBrowser.favorites".as_ptr().cast_mut(),
-            favorites,
-        );
-    }
-    setstr(
-        app().prefs.get(),
-        c"newPlanUnits".as_ptr().cast_mut(),
-        c"imperial".as_ptr().cast_mut(),
-    );
-    sync_plan_display();
-    dock_init();
+    prefs.set_text(c"newPlanUnits", c"imperial");
 }
 
-unsafe fn preferences() {
-    if IN_PREFERENCES.get() {
-        return;
-    }
-    let sizes: *mut Json = toolbar_sizes();
-    let imperial: *mut Json = node(ARRAY);
-    let metric: *mut Json = node(ARRAY);
-    let mut templates: [*mut Json; 2] = [
-        get(scene_library().data, c"templates".as_ptr().cast_mut()),
-        get(app().templates.get(), c"items".as_ptr().cast_mut()),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut Json; 2]>() / size_of::<*mut Json>()) as i32)) {
-            {
-                let mut j: i32 = 0;
-                'cycle2: while (j < count(templates[i as usize])) {
-                    {
-                        let entry: *mut Json = at(templates[i as usize], j);
-                        let p: *mut Json = get(entry, c"plan".as_ptr().cast_mut());
-                        if p.is_null()
-                            || (flag(entry, c"defaultsOnly".as_ptr().cast_mut()) as i32) != 0
-                        {
-                            {
-                                j += 1;
-                                continue 'cycle2;
-                            }
-                        }
-                        let list: *mut Json = if (metric_plan(p) as i32) != 0 {
-                            metric
-                        } else {
-                            imperial
-                        };
-                        setstr(
-                            list_row(
-                                list,
-                                text(entry, c"name".as_ptr().cast_mut()),
-                                null_mut::<i8>(),
-                            ),
-                            c"id".as_ptr().cast_mut(),
-                            id(entry),
-                        );
-                    }
-                    j += 1;
-                }
-            }
-            i += 1;
+fn preference_copy(before: PlanRef<'_>) -> json::Owned {
+    let mut preview = before.duplicate().unwrap_or_else(json::Owned::empty_object);
+    let size = clamp(before.number(c"toolbarButtonSize", 20.), 16., 40.);
+    let pixels = CString::new(format!("{size:.0}")).unwrap();
+    preview.edit().set_text(c"_buttonSize", &pixels);
+    preview
+}
+
+/// The editor owns the currently visible trial settings. This guard owns
+/// the original tree. Cancellation restores its identity as well as its data.
+struct PreferenceTrial {
+    original: Option<json::Owned>,
+    autosave: bool,
+    rollback: bool,
+    pending_templates: bool,
+}
+
+impl PreferenceTrial {
+    /// # Safety
+    /// Hold IN_PREFERENCES until this guard is dropped. Profile loading,
+    /// import and nested preference sessions must respect that exclusion.
+    unsafe fn begin() -> Self {
+        let before = unsafe { PlanRef::from_raw(app().prefs.get()) };
+        let autosave = before.option(c"autosave", true);
+        let copy = preference_copy(before);
+        let original = unsafe { json::Owned::take_root(app().prefs.replace(copy.into_raw())) };
+        template_preferences_begin();
+        Self {
+            original,
+            autosave,
+            rollback: true,
+            pending_templates: true,
         }
     }
-    let mut f: [Setting; 89] = [
-        Setting {
-            page: wide_ptr!("Appearance"),
-            path: c"contextMenus".as_ptr().cast_mut(),
-            label: wide_ptr!("Contextual menus"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"show=Show Contextual Menus|twice=Click Twice to Display|off=Do Not Show"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Appearance"),
-            path: c"wallFill".as_ptr().cast_mut(),
-            label: wide_ptr!("Wall fill in plan"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"none=Layer lines only|solid=Solid fill"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Appearance"),
-            path: c"monochrome".as_ptr().cast_mut(),
-            label: wide_ptr!("Grayscale plan"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Appearance"),
-            path: c"showLineWeights".as_ptr().cast_mut(),
-            label: wide_ptr!("Show line weights"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Appearance"),
-            path: c"showToolbars".as_ptr().cast_mut(),
-            label: wide_ptr!("Show toolbars"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Appearance"),
-            path: c"menuShowIcons".as_ptr().cast_mut(),
-            label: wide_ptr!("Show icons in menus"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Appearance"),
-            path: c"showStatusBar".as_ptr().cast_mut(),
-            label: wide_ptr!("Show status bar"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Appearance"),
-            path: c"showSidebar".as_ptr().cast_mut(),
-            label: wide_ptr!("Show side windows"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Toolbars"),
-            path: c"toolbarMode".as_ptr().cast_mut(),
-            label: wide_ptr!("Child tools"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"palette=Child Tool Palette|dropdown=Drop Down"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Toolbars"),
-            path: c"_buttonSize".as_ptr().cast_mut(),
-            label: wide_ptr!("Toolbar button size"),
-            type_: CHOICE,
-            initial: 1.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: sizes,
-        },
-        Setting {
-            page: wide_ptr!("Dimensions"),
-            path: c"temporaryDimensions".as_ptr().cast_mut(),
-            label: wide_ptr!("Show temporary dimensions"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Dimensions"),
-            path: c"dimSeparationSnaps".as_ptr().cast_mut(),
-            label: wide_ptr!("Dimension line separation snaps"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Colors"),
-            path: c"interfaceTheme".as_ptr().cast_mut(),
-            label: wide_ptr!("Interface theme"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"system=Use System|light=Force Light|dark=Force Dark"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Colors"),
-            path: c"_darkDrawing".as_ptr().cast_mut(),
-            label: wide_ptr!("Plan background"),
-            type_: ACTION_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"Use dark plan colors".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Colors"),
-            path: c"_resetDrawing".as_ptr().cast_mut(),
-            label: wide_ptr!("Drawing colors"),
-            type_: ACTION_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"Reset view colors".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Colors"),
-            path: c"viewColors.planBackground".as_ptr().cast_mut(),
-            label: wide_ptr!("Plan background"),
-            type_: HEX_COLOR,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"#ffffff".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Colors"),
-            path: c"viewColors.selectionLine".as_ptr().cast_mut(),
-            label: wide_ptr!("Selection line"),
-            type_: HEX_COLOR,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"#0a64ff".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Colors"),
-            path: c"viewColors.selectionLineOpacity".as_ptr().cast_mut(),
-            label: wide_ptr!("Selection line opacity (%)"),
-            type_: INTEGER,
-            initial: 100.0f64,
-            min: 0.0f64,
-            max: 100.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Colors"),
-            path: c"viewColors.selectionFill".as_ptr().cast_mut(),
-            label: wide_ptr!("Selection fill"),
-            type_: HEX_COLOR,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"#0a64ff".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Colors"),
-            path: c"viewColors.selectionFillOpacity".as_ptr().cast_mut(),
-            label: wide_ptr!("Selection fill opacity (%)"),
-            type_: INTEGER,
-            initial: 12.0f64,
-            min: 0.0f64,
-            max: 100.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Colors"),
-            path: c"viewColors.handleFill".as_ptr().cast_mut(),
-            label: wide_ptr!("Handle fill"),
-            type_: HEX_COLOR,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"#ffffff".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Colors"),
-            path: c"viewColors.secondaryHandleFill".as_ptr().cast_mut(),
-            label: wide_ptr!("Secondary handle"),
-            type_: HEX_COLOR,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"#00b050".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Colors"),
-            path: c"viewColors.selectedEdgeHandleFill".as_ptr().cast_mut(),
-            label: wide_ptr!("Selected edge handle"),
-            type_: HEX_COLOR,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"#ff8c00".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Colors"),
-            path: c"viewColors.referenceGrid".as_ptr().cast_mut(),
-            label: wide_ptr!("Reference grid"),
-            type_: HEX_COLOR,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"#e6e6e6".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Colors"),
-            path: c"viewColors.referenceGridMajor".as_ptr().cast_mut(),
-            label: wide_ptr!("Major grid"),
-            type_: HEX_COLOR,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"#d0d0d0".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Colors"),
-            path: c"viewColors.reference".as_ptr().cast_mut(),
-            label: wide_ptr!("Reference display"),
-            type_: HEX_COLOR,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"#e05050".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Colors"),
-            path: c"viewColors.snap".as_ptr().cast_mut(),
-            label: wide_ptr!("Snap indicators"),
-            type_: HEX_COLOR,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"#ff00ff".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Colors"),
-            path: c"viewColors.extension".as_ptr().cast_mut(),
-            label: wide_ptr!("Extension lines"),
-            type_: HEX_COLOR,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"#1e78ff".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Colors"),
-            path: c"viewColors.crosshair".as_ptr().cast_mut(),
-            label: wide_ptr!("Crosshairs"),
-            type_: HEX_COLOR,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"#3c78ff".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Dialogs/Side Windows"),
-            path: c"dialogMemory".as_ptr().cast_mut(),
-            label: wide_ptr!("Remember size and position"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"always=Always|session=Per Session|never=Never"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Dialogs/Side Windows"),
-            path: c"dialogLastPanel".as_ptr().cast_mut(),
-            label: wide_ptr!("Reopen last panel visited"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Dialogs/Side Windows"),
-            path: c"dialogPreview".as_ptr().cast_mut(),
-            label: wide_ptr!("Dialog previews"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"standard=Standard|vector=Vector View".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Library Browser"),
-            path: c"doorWindowLibrary.sumSimilar".as_ptr().cast_mut(),
-            label: wide_ptr!("Group matching doors and windows"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("New Plans"),
-            path: c"newPlanUnits".as_ptr().cast_mut(),
-            label: wide_ptr!("New plan units"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"imperial=U.S. units|metric=Metric".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("New Plans"),
-            path: c"defaultTemplate".as_ptr().cast_mut(),
-            label: wide_ptr!("U.S. template"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: imperial,
-        },
-        Setting {
-            page: wide_ptr!("New Plans"),
-            path: c"defaultMetricTemplate".as_ptr().cast_mut(),
-            label: wide_ptr!("Metric template"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: metric,
-        },
-        Setting {
-            page: wide_ptr!("New Plans"),
-            path: c"templates.useMyDefaults".as_ptr().cast_mut(),
-            label: wide_ptr!("Apply My Defaults"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("New Plans"),
-            path: c"_browseUS".as_ptr().cast_mut(),
-            label: wide_ptr!("U.S. template file"),
-            type_: ACTION_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"Browse...".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("New Plans"),
-            path: c"_browseMetric".as_ptr().cast_mut(),
-            label: wide_ptr!("Metric template file"),
-            type_: ACTION_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"Browse...".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("My Defaults"),
-            path: c"_savedDefaults".as_ptr().cast_mut(),
-            label: wide_ptr!("Saved defaults"),
-            type_: READ_FIELD,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("My Defaults"),
-            path: c"_importMine".as_ptr().cast_mut(),
-            label: wide_ptr!("Import My Defaults"),
-            type_: ACTION_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"Import...".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("My Defaults"),
-            path: c"_exportMine".as_ptr().cast_mut(),
-            label: wide_ptr!("Export My Defaults"),
-            type_: ACTION_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"Export...".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("My Defaults"),
-            path: c"_forgetMine".as_ptr().cast_mut(),
-            label: wide_ptr!("Forget My Defaults"),
-            type_: ACTION_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"Forget...".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("General"),
-            path: c"startup".as_ptr().cast_mut(),
-            label: wide_ptr!("When the program starts"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"new=Open New Plan|last=Open Last Plan".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("General"),
-            path: c"undoEnabled".as_ptr().cast_mut(),
-            label: wide_ptr!("Enable Undo"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("General"),
-            path: c"maxUndos".as_ptr().cast_mut(),
-            label: wide_ptr!("Maximum Undos"),
-            type_: INTEGER,
-            initial: 50.0f64,
-            min: 1.0f64,
-            max: 100.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("General"),
-            path: c"_historyNote".as_ptr().cast_mut(),
-            label: wide_ptr!("Undo history"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"Turning Undo off clears all saved steps."
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("File Management"),
-            path: c"autosave".as_ptr().cast_mut(),
-            label: wide_ptr!("Save recovery copy"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("File Management"),
-            path: c"recoveryMinutes".as_ptr().cast_mut(),
-            label: wide_ptr!("Auto Save every (minutes)"),
-            type_: INTEGER,
-            initial: 10.0f64,
-            min: 1.0f64,
-            max: 120.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("File Management"),
-            path: c"autoArchive".as_ptr().cast_mut(),
-            label: wide_ptr!("Auto Archive Files"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"previous=Previous Save|daily=Daily|hourly=Hourly|off=Off"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("File Management"),
-            path: c"autoArchiveWarning".as_ptr().cast_mut(),
-            label: wide_ptr!("Auto Archive Warning"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("File Management"),
-            path: c"autoArchiveMax".as_ptr().cast_mut(),
-            label: wide_ptr!("Dated backups per plan"),
-            type_: INTEGER,
-            initial: 30.0f64,
-            min: 1.0f64,
-            max: 999.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("File Management"),
-            path: c"_saveLimit".as_ptr().cast_mut(),
-            label: wide_ptr!("Shared archive limit"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"512 files or 512 MB".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("File Management"),
-            path: c"_recoveryLimit".as_ptr().cast_mut(),
-            label: wide_ptr!("Recovery limit"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"30 plans or 256 MB".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Coordinate System"),
-            path: c"showGrid".as_ptr().cast_mut(),
-            label: wide_ptr!("Show grid"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Coordinate System"),
-            path: c"displayGrid".as_ptr().cast_mut(),
-            label: wide_ptr!("Drawing grid size"),
-            type_: POSITIVE,
-            initial: if units(plan()) >= MM {
-                (1000.0f64 / 25.4f64)
-            } else {
-                48.0f64
-            },
-            min: 0.01f64,
-            max: 12000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Coordinate System"),
-            path: c"axesFixed".as_ptr().cast_mut(),
-            label: wide_ptr!("Fixed axes"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Coordinate System"),
-            path: c"axesFloating".as_ptr().cast_mut(),
-            label: wide_ptr!("Floating axes"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Coordinate System"),
-            path: c"axesOrigin".as_ptr().cast_mut(),
-            label: wide_ptr!("Origin"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Coordinate System"),
-            path: c"showBelow".as_ptr().cast_mut(),
-            label: wide_ptr!("Show reference floor"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Coordinate System"),
-            path: c"showAbove".as_ptr().cast_mut(),
-            label: wide_ptr!("Also show floor above in plan"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Edit"),
-            path: c"crosshairs".as_ptr().cast_mut(),
-            label: wide_ptr!("Crosshairs"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Edit"),
-            path: c"hotkeyPreset".as_ptr().cast_mut(),
-            label: wide_ptr!("Keyboard shortcuts"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"default=Default|classic=Classic Open Architect keys"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Edit"),
-            path: c"crosshairSize".as_ptr().cast_mut(),
-            label: wide_ptr!("Crosshair size (%)"),
-            type_: INTEGER,
-            initial: 100.0f64,
-            min: 1.0f64,
-            max: 100.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Edit"),
-            path: c"handleSize".as_ptr().cast_mut(),
-            label: wide_ptr!("Edit handle size"),
-            type_: INTEGER,
-            initial: 4.0f64,
-            min: 1.0f64,
-            max: 12.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Edit"),
-            path: c"startEndIndicators".as_ptr().cast_mut(),
-            label: wide_ptr!("Start and end indicators"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Edit"),
-            path: c"marquee".as_ptr().cast_mut(),
-            label: wide_ptr!("Marquee select"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options:
-                c"contained=Select Contained|intersected=Select Intersected|center=Select Center"
-                    .as_ptr()
-                    .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Snap Properties"),
-            path: c"gridSnaps".as_ptr().cast_mut(),
-            label: wide_ptr!("Grid snaps"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Snap Properties"),
-            path: c"grid".as_ptr().cast_mut(),
-            label: wide_ptr!("Snap grid size"),
-            type_: POSITIVE,
-            initial: if units(plan()) >= MM {
-                (10.0f64 / 25.4f64)
-            } else {
-                1.0f64
-            },
-            min: 0.001f64,
-            max: 12000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Snap Properties"),
-            path: c"angleSnaps".as_ptr().cast_mut(),
-            label: wide_ptr!("Angle snaps"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Snap Properties"),
-            path: c"angleStep".as_ptr().cast_mut(),
-            label: wide_ptr!("Angle increment (degrees)"),
-            type_: ANGLE_VALUE,
-            initial: 15.0f64,
-            min: 0.01f64,
-            max: 180.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Snap Properties"),
-            path: c"objectSnaps".as_ptr().cast_mut(),
-            label: wide_ptr!("Object snaps"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Snap Properties"),
-            path: c"stopWhenConnected".as_ptr().cast_mut(),
-            label: wide_ptr!("Stop when connected"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Snap Properties"),
-            path: c"snapRadius".as_ptr().cast_mut(),
-            label: wide_ptr!("Snap distance (pixels)"),
-            type_: INTEGER,
-            initial: 12.0f64,
-            min: 1.0f64,
-            max: 80.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Snap Properties"),
-            path: c"scrollDistance".as_ptr().cast_mut(),
-            label: wide_ptr!("Arrow-key pan distance"),
-            type_: POSITIVE,
-            initial: if units(plan()) >= MM {
-                (300.0f64 / 25.4f64)
-            } else {
-                12.0f64
-            },
-            min: 0.001f64,
-            max: 12000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Object snaps"),
-            path: c"ends".as_ptr().cast_mut(),
-            label: wide_ptr!("Endpoints"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Object snaps"),
-            path: c"midpoints".as_ptr().cast_mut(),
-            label: wide_ptr!("Midpoints"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Object snaps"),
-            path: c"nearest".as_ptr().cast_mut(),
-            label: wide_ptr!("Nearest on line"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Object snaps"),
-            path: c"intersections".as_ptr().cast_mut(),
-            label: wide_ptr!("Intersections"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Object snaps"),
-            path: c"centers".as_ptr().cast_mut(),
-            label: wide_ptr!("Centers"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Object snaps"),
-            path: c"perpendicular".as_ptr().cast_mut(),
-            label: wide_ptr!("Perpendicular"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Object snaps"),
-            path: c"quadrants".as_ptr().cast_mut(),
-            label: wide_ptr!("Circle quadrants"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Object snaps"),
-            path: c"showSnap".as_ptr().cast_mut(),
-            label: wide_ptr!("Show snap marker"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Render"),
-            path: c"lighting.autoOn".as_ptr().cast_mut(),
-            label: wide_ptr!("Interior lights in walk and night views"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Render"),
-            path: c"lighting.brightness".as_ptr().cast_mut(),
-            label: wide_ptr!("Brightness multiplier"),
-            type_: REAL_VALUE,
-            initial: 1.0f64,
-            min: 0.0f64,
-            max: 10.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Render"),
-            path: c"lighting.maxLights".as_ptr().cast_mut(),
-            label: wide_ptr!("Automatic light limit"),
-            type_: INTEGER,
-            initial: 12.0f64,
-            min: 0.0f64,
-            max: 64.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Reset Options"),
-            path: c"_resetDialogs".as_ptr().cast_mut(),
-            label: wide_ptr!("Reset dialog positions"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Reset Options"),
-            path: c"_resetPrefs".as_ptr().cast_mut(),
-            label: wide_ptr!("Reset preferences"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Reset Options"),
-            path: c"_resetHint".as_ptr().cast_mut(),
-            label: wide_ptr!("Kept after reset"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"Recent files, favorites, master prices, templates and catalogs"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-    ];
-    let autosave: bool = option(app().prefs.get(), c"autosave".as_ptr().cast_mut(), true);
-    let before: *mut Json = app().prefs.get();
-    app().prefs.set(copy(before));
-    let mut pixels: [i8; 24] = [0; 24];
-    snprintf(
-        &raw mut pixels as *mut i8,
-        size_of::<[i8; 24]>(),
-        c"%.0f".as_ptr().cast_mut(),
-        clamp(
-            number(before, c"toolbarButtonSize".as_ptr().cast_mut(), 20.0f64),
-            16.0f64,
-            40.0f64,
-        ),
-    );
-    setstr(
-        app().prefs.get(),
-        c"_buttonSize".as_ptr().cast_mut(),
-        &raw mut pixels as *mut i8,
-    );
-    let mut draft: PreferenceDraft = PreferenceDraft {
-        templates: [imperial, metric],
-        ..Default::default()
-    };
-    let mut ui: Inspector = Inspector { title: wide_ptr!("Preferences"), target:  app().prefs.get(), fields:   &raw mut f  as *mut Setting , count: ((size_of::<[Setting; 89]>() / size_of::<Setting>()) as i32), help: wide_ptr!("Preferences apply to the program across plans. You can preview changes such as the interface colors and toolbar layout while this dialog is open."), ..Default::default() };
-    ui.on_edit = Some(preview_preferences);
-    ui.context = &raw mut draft as *mut c_void;
-    template_preferences_begin();
-    let accepted = scoped_value(&IN_PREFERENCES, true, || {
-        let mut accepted: bool = inspect_settings(&raw mut ui);
-        if !template_preferences_end(accepted) {
-            accepted = false;
-            notice(wide_ptr!(
-                "The template library could not be saved. Preferences were left unchanged."
-            ));
+
+    /// # Safety
+    /// The editor, main window and active trial must still be live.
+    unsafe fn finish(mut self, accepted: bool) -> bool {
+        let saved = unsafe { template_preferences_end(accepted) };
+        self.pending_templates = false;
+        if !saved {
+            unsafe {
+                notice(wide_ptr!(
+                    "The template library could not be saved. Preferences were left unchanged."
+                ))
+            };
+            return false;
         }
         if !accepted {
-            drop(app().prefs.get());
-            app().prefs.set(before);
-        } else {
-            drop(before);
-            if flag(app().prefs.get(), c"_resetDialogs".as_ptr().cast_mut()) {
-                reset_dialog_memory();
-            }
-            if   (flag( app().prefs.get(), c"_resetPrefs".as_ptr().cast_mut()) as i32) != 0  &&  native_prompt( app().main.get(), wide_ptr!("Reset the application preferences? Recent plans, favorites, templates, catalogs and master prices will be kept."), wide_ptr!("Preferences"),  ((32 | 4) | 256) as u32 ) == 6   {
-reset_preferences();
-}
-            unset(app().prefs.get(), c"_savedDefaults".as_ptr().cast_mut());
-            unset(app().prefs.get(), c"_buttonSize".as_ptr().cast_mut());
-            unset(app().prefs.get(), c"_colorPreset".as_ptr().cast_mut());
-            unset(app().prefs.get(), c"_resetDialogs".as_ptr().cast_mut());
-            unset(app().prefs.get(), c"_resetPrefs".as_ptr().cast_mut());
-            if (autosave as i32) != 0
-                && !option(app().prefs.get(), c"autosave".as_ptr().cast_mut(), true)
-            {
-                recovery_close(true);
+            return false;
+        }
+        self.rollback = false;
+        let prefs = unsafe { PlanRef::from_raw(app().prefs.get()) };
+        let (dialogs, reset) = (prefs.flag(c"_resetDialogs"), prefs.flag(c"_resetPrefs"));
+        if dialogs {
+            unsafe { reset_dialog_memory() };
+        }
+        if reset
+            && unsafe {
+                let message = wide_ptr!(
+                    "Reset the application preferences? Recent plans, favorites, templates, catalogs and master prices will be kept."
+                );
+                native_prompt(
+                    app().main.get(),
+                    message,
+                    wide_ptr!("Preferences"),
+                    32 | 4 | 256,
+                )
+            } == 6
+        {
+            unsafe { reset_dialog_memory() };
+            restore_preferences(unsafe { PlanEdit::from_raw(app().prefs.get()) });
+            unsafe {
+                sync_plan_display();
+                dock_init();
             }
         }
-        accepted
-    });
-    preferences_apply();
-    theme_update();
-    browser_refresh(P_HISTORY, true);
-    view_refresh();
-    app().rebuild.set(true);
-    if (accepted as i32) != 0 && !preferences_save() {
-        notice(wide_ptr!(
-            "Preferences are in use for this session. Windows could not save them."
-        ));
+        let mut prefs = unsafe { PlanEdit::from_raw(app().prefs.get()) };
+        for path in [
+            c"_savedDefaults",
+            c"_buttonSize",
+            c"_colorPreset",
+            c"_resetDialogs",
+            c"_resetPrefs",
+        ] {
+            prefs.unset(path);
+        }
+        if self.autosave && !prefs.view().option(c"autosave", true) {
+            unsafe { recovery_close(true) };
+        }
+        true
     }
-    arrange_windows();
-    update_ui();
-    redraw();
-    drop(sizes);
-    drop(imperial);
-    drop(metric);
+}
+
+impl Drop for PreferenceTrial {
+    fn drop(&mut self) {
+        // SAFETY: the active trial owns the previous tree and excludes
+        // other profile replacement until both restorations have finished.
+        if self.pending_templates {
+            unsafe { template_preferences_end(false) };
+        }
+        if self.rollback {
+            let old = self
+                .original
+                .take()
+                .map_or(null_mut(), json::Owned::into_raw);
+            unsafe { drop(app().prefs.replace(old)) };
+        }
+    }
+}
+
+/// # Safety
+/// Open on the editor thread with live preferences, templates and controls.
+unsafe fn preferences() {
+    if !editor_available() || preferences_active() {
+        return;
+    }
+    let accepted = scoped_value(&IN_PREFERENCES, true, || {
+        let (templates, metric) = unsafe {
+            (
+                template_choices(
+                    PlanRef::from_raw(scene_library().data),
+                    PlanRef::from_raw(app().templates.get()),
+                ),
+                plan_units(PlanRef::from_raw(plan())) >= MM,
+            )
+        };
+        let mut fields = preference_fields(&templates, metric);
+        let draft = Rc::new(PreferenceDraft {
+            templates,
+            footprint: std::cell::Cell::new(None),
+            updating: std::cell::Cell::new(false),
+        });
+        let Some(registration) = InspectorContext::register(draft) else {
+            return false;
+        };
+        let trial = unsafe { PreferenceTrial::begin() };
+        // SAFETY: all refreshes read the same trial root. Replacement and
+        // cleanup are excluded until the synchronous inspector returns.
+        let options = Inspector {
+            help: wide_ptr!(
+                "Preferences apply to the program across plans. You can preview changes such as the interface colors and toolbar layout while this dialog is open."
+            ),
+            on_edit: Some(preview_preferences),
+            context: registration.token(),
+            ..Default::default()
+        };
+        let accepted =
+            unsafe { fields.inspect_live(wide_str!("Preferences"), app().prefs.get(), options) };
+        std::mem::drop(registration);
+        unsafe { trial.finish(accepted) }
+    });
+    // SAFETY: no dialog borrows survive and the selected profile is installed.
+    unsafe {
+        preferences_apply();
+        theme_update();
+        browser_refresh(P_HISTORY, true);
+        view_refresh();
+    }
+    app().rebuild.set(true);
+    if accepted && !unsafe { preferences_save() } {
+        unsafe {
+            notice(wide_ptr!(
+                "Preferences are in use for this session. Windows could not save them."
+            ))
+        };
+    }
+    unsafe {
+        arrange_windows();
+        update_ui();
+        redraw();
+    }
 }
 
 const units_options: &[i8; 71] = &[
@@ -3246,6 +3111,101 @@ pub unsafe extern "C" fn settings_action(cmd: i32) -> bool {
         }
     }
     return true;
+}
+
+#[cfg(test)]
+mod preference_tests {
+    use super::*;
+
+    fn data(bytes: &[u8]) -> json::Owned {
+        json::Owned::from_bytes(bytes).unwrap()
+    }
+
+    #[test]
+    fn preference_trial_restores_the_original_tree_on_exit_or_unwind() {
+        let original = data(br#"{"autosave":false,"toolbarButtonSize":20}"#).into_raw();
+        let old = app().prefs.replace(original);
+        for unwind in [false, true] {
+            let result = std::panic::catch_unwind(|| {
+                scoped_value(&IN_PREFERENCES, true, || {
+                    // SAFETY: this test thread owns both isolated editor roots.
+                    let trial = unsafe { PreferenceTrial::begin() };
+                    let preview = app().prefs.get();
+                    assert_ne!(preview, original);
+                    assert!(preferences_active());
+                    unsafe { PlanEdit::from_raw(preview) }.set_number(c"toolbarButtonSize", 40.);
+                    unsafe { preferences_init(null_mut()) };
+                    assert_eq!(app().prefs.get(), preview);
+                    if unwind {
+                        panic!("abandon open preferences");
+                    }
+                    assert!(!unsafe { trial.finish(false) });
+                })
+            });
+            assert_eq!(result.is_err(), unwind);
+            assert!(!preferences_active());
+            assert_eq!(app().prefs.get(), original);
+            let restored = unsafe { PlanRef::from_raw(original) };
+            assert_eq!(restored.num(c"toolbarButtonSize"), 20.);
+            assert!(!restored.has(c"_buttonSize"));
+        }
+        unsafe { drop(app().prefs.replace(old)) };
+    }
+
+    #[test]
+    fn preference_preview_copies_dotted_paths_once_and_skips_internal_actions() {
+        let mut prefs = data(br#"{"toolbarMode":"palette"}"#);
+        let mut edits = json::Owned::empty_object();
+        let last = std::cell::Cell::new(None);
+        assert!(!preview_fields(prefs.edit(), edits.edit(), &last).redraw);
+        edits=data(br#"{"_buttonSize":"28","_resetDialogs":true,"toolbarMode":"dropdown","interfaceTheme":"dark","lighting.maxLights":17}"#);
+        let effects = preview_fields(prefs.edit(), edits.edit(), &last);
+        assert!(effects.redraw && effects.theme && !effects.preset);
+        assert_eq!(prefs.view().num(c"toolbarButtonSize"), 28.);
+        assert_eq!(prefs.view().field(c"lighting").num(c"maxLights"), 17.);
+        assert!(!prefs.view().has(c"_resetDialogs"));
+        assert!(!preview_fields(prefs.edit(), edits.edit(), &last).redraw);
+        edits.edit().set_number(c"lighting.maxLights", 3.);
+        assert_eq!(prefs.view().field(c"lighting").num(c"maxLights"), 17.);
+    }
+
+    #[test]
+    fn drawing_presets_discard_only_color_overrides() {
+        let mut prefs = json::Owned::empty_object();
+        let mut edits=data(br##"{"_darkDrawing":true,"viewColors.selectionFill":"#abc","viewColors.custom":"#aaa","viewColorsEnabled":true,"custom":12}"##);
+        let last = std::cell::Cell::new(Some(0));
+        assert!(preview_fields(prefs.edit(), edits.edit(), &last).preset);
+        assert_eq!(
+            prefs.view().field(c"viewColors").text(c"selectionFill"),
+            c"#4c9bff"
+        );
+        assert!(prefs.view().flag(c"viewColorsEnabled"));
+        assert!(!edits.view().has(c"viewColors.custom"));
+        assert_eq!(prefs.view().num(c"custom"), 12.);
+        let mut reset = data(br#"{"_resetDrawing":true}"#);
+        assert!(preview_fields(prefs.edit(), reset.edit(), &last).preset);
+        assert!(!prefs.view().has(c"viewColors"));
+    }
+
+    #[test]
+    fn preference_reset_preserves_only_the_saved_lists_and_window() {
+        let mut prefs=data(br#"{"recentFiles":["a"],"mainWindow":{"left":50},"libraryBrowser":{"favorites":["x"],"expanded":true},"custom":45,"estimatingMasterList":{"x":25},"newPlanUnits":"metric"}"#);
+        restore_preferences(prefs.edit());
+        assert_eq!(prefs.view().count(), 5);
+        assert_eq!(prefs.view().field(c"recentFiles").at(0).as_text(), c"a");
+        assert_eq!(
+            prefs
+                .view()
+                .property(c"libraryBrowser.favorites")
+                .at(0)
+                .as_text(),
+            c"x"
+        );
+        assert_eq!(prefs.view().field(c"libraryBrowser").count(), 1);
+        assert_eq!(prefs.view().field(c"mainWindow").num(c"left"), 50.);
+        assert_eq!(prefs.view().field(c"estimatingMasterList").num(c"x"), 25.);
+        assert!(prefs.view().is(c"newPlanUnits", c"imperial"));
+    }
 }
 
 #[test]

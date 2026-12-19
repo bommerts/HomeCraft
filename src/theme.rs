@@ -289,7 +289,7 @@ pub(crate) fn plan_palette(prefs: PlanRef<'_>) -> PlanPalette {
     return p;
 }
 
-fn apply_preset(mut prefs: PlanEdit<'_>, dark: bool) {
+pub(crate) fn apply_preset(mut prefs: PlanEdit<'_>, dark: bool) {
     prefs.unset(c"viewColors");
     if !dark {
         return;

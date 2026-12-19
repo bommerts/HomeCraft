@@ -3075,6 +3075,19 @@ static int preview_settings(HWND h) {
     drop(old);
     return IDCANCEL;
 }
+static int failed_preference_save(HWND h) {
+    inspector_page(h, L"Toolbars");
+    inspector_choose(h, 1, L"40 px");
+    CHECK(num(app.prefs, "toolbarButtonSize") == 40);
+    CHECK(template_insert(plan(), "Trial only", "", true));
+    Json *settings = app.prefs, *library = app.templates;
+    CHECK(settings_action(PREFERENCES));
+    preferences_init(NULL);
+    import_profile();
+    CHECK(settings == app.prefs && library == app.templates);
+    CHECK(num(app.prefs, "toolbarButtonSize") == 40 && count(get(app.templates, "items")) == 1);
+    return IDOK;
+}
 static int accept_settings(HWND h) {
     inspector_page(h, L"Toolbars");
     inspector_choose(h, 0, L"Drop Down");
@@ -3135,6 +3148,18 @@ static void preferences_commands(const wchar_t *dir) {
     CHECK(!is(app.prefs, "defaultMetricTemplate", "user:1") && num(app.prefs, "toolbarButtonSize") == 20);
     CHECK(json_stamp(0, app.templates) == catalog &&
           GetFileAttributesW(app.templates_path) == INVALID_FILE_ATTRIBUTES);
+    Json *old_settings = app.prefs, *old_templates = app.templates;
+    wchar_t folder[COUNT(app.templates_path)];
+    wcscpy(folder, app.templates_path);
+    wcscat(app.templates_path, L"\\unavailable.json");
+    expect_inspector(L"Preferences", failed_preference_save);
+    expect_prompt(L"Open Architect", L"template library could not be saved", IDOK);
+    command(PREFERENCES);
+    wcscpy(app.templates_path, folder);
+    CHECK(app.prefs == old_settings && app.templates == old_templates);
+    CHECK(num(app.prefs, "toolbarButtonSize") == 20 && json_stamp(0, app.templates) == catalog);
+    CHECK(GetFileAttributesW(app.templates_path) == INVALID_FILE_ATTRIBUTES);
+    check_ui_idle();
     expect_inspector(L"Preferences", accept_settings);
     command(PREFERENCES);
     CHECK(!panel_visible(P_PALETTE) && num(app.prefs, "toolbarButtonSize") == 24);
