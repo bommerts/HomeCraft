@@ -3036,24 +3036,9 @@ unsafe extern "C" fn canvas_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
     'cases1: {
         match msg {
             255 => {
-                if h == app().gl.get() && (walker_locked() as i32) != 0 {
-                    if !walker_view() || GetCapture() != h || GetFocus() != h {
-                        walker_stop();
-                    } else {
-                        let mut data: tagRAWINPUT = zeroed::<tagRAWINPUT>();
-                        let mut size: u32 = (size_of::<tagRAWINPUT>() as u32);
-                        let bytes: u32 = GetRawInputData(
-                            lp as *mut c_void,
-                            268435459u32,
-                            &raw mut data as *mut c_void,
-                            &raw mut size,
-                            (size_of::<tagRAWINPUTHEADER>() as u32),
-                        );
-                        if bytes != (-1i32 as u32) {
-                            walker_mouse(&raw mut data, bytes);
-                        }
-                    }
-                }
+                // SAFETY: the WM_INPUT handle remains live until the default
+                // window procedure runs at the end of this dispatch.
+                unsafe { walk_input(h, lp) };
             }
             307 => {
                 SetTextColor(wp as *mut c_void, ui_colors().text);
@@ -3760,6 +3745,7 @@ unsafe extern "C" fn main_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i6
                     save_position(h);
                     recovery_close(true);
                     KillTimer(h, 1u64);
+                    stop_navigation_input();
                     recording_finish();
                     tools_dispose();
                     dock_dispose();
@@ -4001,6 +3987,7 @@ pub unsafe extern "C" fn desktop_dispose() {
 unsafe fn dispose_desktop() {
     // The same path handles partial startup and normal shutdown. Join the
     // preview worker and stop the viewer before freeing graphics or catalog data.
+    stop_navigation_input();
     preview_stop();
     vr_stop();
     release_gl();

@@ -154,6 +154,13 @@ static void camera_commands(void) {
     motion.data.mouse.lLastY = -23;
     double yaw = app.yaw, tilt = app.pitch, eye = app.eye;
     walker_mouse(&motion, sizeof(RAWINPUTHEADER));
+    walker_mouse(NULL, sizeof motion);
+    motion.header.dwSize = sizeof(RAWINPUTHEADER);
+    walker_mouse(&motion, sizeof motion);
+    motion.header.dwSize = sizeof motion + 1;
+    walker_mouse(&motion, sizeof motion);
+    CHECK(yaw == app.yaw && tilt == app.pitch);
+    motion.header.dwSize = sizeof motion;
     motion.header.dwType = RIM_TYPEKEYBOARD;
     walker_mouse(&motion, sizeof motion);
     motion.header.dwType = RIM_TYPEMOUSE;
@@ -171,6 +178,8 @@ static void camera_commands(void) {
     app.yaw = yaw;
     app.pitch = tilt;
     CHECK(walker_key('W', true, 1000) && walker_key(VK_UP, true, 1000));
+    walker_tick(980);
+    CHECK(dist(start, app.target) < .001);
     CHECK(walker_key('W', true, 1020) && walker_key(VK_UP, false, 1050));
     walker_tick(1100);
     CHECK(fabs(dist(start, app.target) - 6.6) < .001);

@@ -33,134 +33,317 @@ unsafe fn moved() {
     redraw();
 }
 
-unsafe fn nav_stop() {
-    if !app().main.get().is_null() {
-        KillTimer(app().main.get(), 2u64);
+/// Timers are tied to the window that created them, even if the editor
+/// replaces its main window before ending this movement.
+struct NavigationTimer {
+    window: std::ptr::NonNull<c_void>,
+    id: u64,
+}
+
+impl NavigationTimer {
+    fn start(id: u64) -> Option<Self> {
+        let window = std::ptr::NonNull::new(app().main.get())?;
+        // SAFETY: the editor window owns the timer. Without a function
+        // pointer Windows posts WM_TIMER back to its own message loop.
+        (unsafe { SetTimer(window.as_ptr(), id, 16, None) } != 0).then(|| Self { window, id })
     }
-    app().spin.set(0.0f64);
+}
+
+impl Drop for NavigationTimer {
+    fn drop(&mut self) {
+        // SAFETY: this is the window and timer registered by start.
+        unsafe { KillTimer(self.window.as_ptr(), self.id) };
+    }
+}
+
+fn nav_stop() {
+    SPIN_TIMER.take();
+    app().spin.set(0.);
 }
 
 unsafe fn nav_spin(speed: f64) {
     nav_stop();
-    if !get(app().lens.get(), c"section".as_ptr().cast_mut()).is_null() {
+    if !unsafe { PlanRef::from_raw(app().lens.get()) }
+        .field(c"section")
+        .is_null()
+    {
         return;
     }
-    app().spin.set(clamp(speed, -3i32 as f64, 3.0f64));
-    app().nav_time.set(GetTickCount64());
-    if !app().main.get().is_null() && SetTimer(app().main.get(), 2u64, 16u32, None) == 0 {
-        app().spin.set(0.0f64);
+    app().nav_time.set(unsafe { GetTickCount64() });
+    if !app().main.get().is_null() {
+        let Some(timer) = NavigationTimer::start(2) else {
+            return;
+        };
+        SPIN_TIMER.set(Some(timer));
+    }
+    app().spin.set(clamp(speed, -3., 3.));
+}
+
+#[derive(Copy, Clone, Default)]
+struct Walker {
+    time: u64,
+    keys: u32,
+    shift: bool,
+}
+
+impl Walker {
+    fn advance(&mut self, now: u64, facing: V) -> Option<V> {
+        if self.keys == 0 || now <= self.time {
+            return None;
+        }
+        let dt = fmin(0.15, (now - self.time) as f64 * 0.001);
+        self.time = now;
+        let mask = self.keys | (self.keys >> 4);
+        let axis =
+            |plus: u32, minus: u32| f64::from(mask & plus != 0) - f64::from(mask & minus != 0);
+        let (forward, right) = (axis(1, 2), axis(4, 8));
+        if forward == 0. && right == 0. {
+            return None;
+        }
+        let dir = add(mul(facing, forward), mul(perp(facing), right));
+        Some(mul(unit(dir), dt * if self.shift { 150. } else { 66. }))
     }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct Walker {
-    pub time: u64,
-    pub keys: u32,
-    pub shift: bool,
-    pub locked: bool,
-}
 thread_local! {
     static WALKER:std::cell::Cell<Walker>=std::cell::Cell::default();
+    static WALK_TIMER:std::cell::Cell<Option<NavigationTimer>>=const{std::cell::Cell::new(None)};
+    static SPIN_TIMER:std::cell::Cell<Option<NavigationTimer>>=const{std::cell::Cell::new(None)};
+    static POINTER:std::cell::RefCell<Option<WalkPointer>>=const{std::cell::RefCell::new(None)};
+    static CAPTURE_CHANGE:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+    static WALK_CANCEL:std::cell::Cell<u64>=const{std::cell::Cell::new(0)};
+}
+
+struct WalkPointer {
+    window: std::ptr::NonNull<c_void>,
+    hidden: bool,
+}
+
+impl WalkPointer {
+    fn register(target: *mut c_void) -> bool {
+        let mut device = tagRAWINPUTDEVICE {
+            usUsagePage: 1,
+            usUsage: 2,
+            // RIDEV_REMOVE requires a null target.
+            dwFlags: u32::from(target.is_null()),
+            hwndTarget: target,
+        };
+        // SAFETY: a single stack record is read synchronously.
+        unsafe {
+            RegisterRawInputDevices(&mut device, 1, size_of::<tagRAWINPUTDEVICE>() as u32) != 0
+        }
+    }
+
+    fn focused(window: *mut c_void) -> bool {
+        walker_view()&&!walk_playing()&&!window.is_null()&&app().gl.get()==window
+            // SAFETY: Windows checks this editor window handle. No references
+            // to editor state are held across focus or visibility queries.
+            &&unsafe{IsWindowVisible(window)!=0&&GetFocus()==window}
+    }
+
+    fn acquire(window: std::ptr::NonNull<c_void>, epoch: u64) -> Option<Self> {
+        let target = window.as_ptr();
+        if !Self::register(target) {
+            return None;
+        }
+        let mut lease = Self {
+            window,
+            hidden: false,
+        };
+        // SetCapture can run a previous owner's WM_CAPTURECHANGED handler,
+        // which in turn may stop navigation or replace the active view.
+        unsafe { SetCapture(target) };
+        if WALK_CANCEL.get() != epoch || !Self::focused(target) || unsafe { GetCapture() } != target
+        {
+            return None;
+        }
+        unsafe { SetCursor(null_mut()) };
+        lease.hidden = true;
+        (WALK_CANCEL.get() == epoch).then_some(lease)
+    }
+}
+
+impl Drop for WalkPointer {
+    fn drop(&mut self) {
+        Self::register(null_mut());
+        // SAFETY: release only our own capture. Cleanup runs after the
+        // owner has been removed from the thread-local slot.
+        unsafe {
+            if GetCapture() == self.window.as_ptr() {
+                ReleaseCapture();
+            }
+            if self.hidden {
+                SetCursor(LoadCursorW(null_mut(), 32512usize as *mut u16));
+            }
+        }
+    }
 }
 
 #[no_mangle]
 pub extern "C" fn walker_locked() -> bool {
-    WALKER.get().locked
+    on_editor_thread() && POINTER.with_borrow(Option::is_some)
 }
 
+/// # Safety
+/// Stop movement on the UI thread with live editor controls. Off-thread
+/// callers cannot release the editor's input registration.
 #[no_mangle]
 pub unsafe extern "C" fn walker_stop() {
-    let walker = WALKER.take();
-    if !app().main.get().is_null() && walker.keys != 0 {
-        KillTimer(app().main.get(), 10);
-    }
-    let lock = walker.locked;
-    if !lock {
+    if !on_editor_thread() {
         return;
     }
-    let mut mouse: tagRAWINPUTDEVICE = tagRAWINPUTDEVICE {
-        usUsagePage: 1u16,
-        usUsage: 2u16,
-        dwFlags: 1u32,
-        hwndTarget: null_mut::<c_void>(),
-    };
-    RegisterRawInputDevices(
-        &raw mut mouse,
-        1u32,
-        (size_of::<tagRAWINPUTDEVICE>() as u32),
-    );
-    if !app().gl.get().is_null() && GetCapture() == app().gl.get() {
-        ReleaseCapture();
+    if cancel_walk() {
+        unsafe {
+            status();
+            redraw();
+        }
     }
-    SetCursor(LoadCursorW(
-        null_mut::<c_void>(),
-        (32512u16 as u64) as *mut u16,
-    ));
-    status();
-    redraw();
 }
 
+/// # Safety
+/// Run on the UI thread before destroying the canvas. No other code
+/// may start navigation while the desktop is being disposed.
+pub unsafe fn stop_navigation_input() {
+    if on_editor_thread() {
+        nav_stop();
+        cancel_walk();
+    }
+}
+
+fn cancel_walk() -> bool {
+    WALK_CANCEL.set(WALK_CANCEL.get().wrapping_add(1));
+    WALKER.take();
+    WALK_TIMER.take();
+    let Some(lease) = POINTER.take() else {
+        return false;
+    };
+    scoped_value(&CAPTURE_CHANGE, true, || std::mem::drop(lease));
+    true
+}
+
+/// # Safety
+/// The active editor owns the GL window and may refresh its UI. No
+/// pointer or timer can be acquired on another thread.
 #[no_mangle]
 pub unsafe extern "C" fn walker_lock() -> bool {
-    if !walker_view()
-        || (walk_playing() as i32) != 0
-        || app().gl.get().is_null()
-        || IsWindowVisible(app().gl.get()) == 0
-        || GetFocus() != app().gl.get()
-    {
+    if !on_editor_thread() || CAPTURE_CHANGE.get() {
+        return false;
+    }
+    let Some(window) = std::ptr::NonNull::new(app().gl.get()) else {
+        return false;
+    };
+    if !WalkPointer::focused(window.as_ptr()) {
         return false;
     }
     if walker_locked() {
         return true;
     }
-    let mut mouse: tagRAWINPUTDEVICE = tagRAWINPUTDEVICE {
-        usUsagePage: 1u16,
-        usUsage: 2u16,
-        dwFlags: 0u32,
-        hwndTarget: app().gl.get(),
+    let epoch = WALK_CANCEL.get();
+    let Some(lease) = scoped_value(&CAPTURE_CHANGE, true, || {
+        WalkPointer::acquire(window, epoch)
+    }) else {
+        return false;
     };
-    if (RegisterRawInputDevices(
-        &raw mut mouse,
-        1u32,
-        (size_of::<tagRAWINPUTDEVICE>() as u32),
-    ) == 0)
-    {
-        return false;
+    POINTER.set(Some(lease));
+    unsafe {
+        status();
+        redraw();
     }
-    SetCapture(app().gl.get());
-    WALKER.set(Walker {
-        locked: true,
-        ..WALKER.get()
-    });
-    if GetCapture() != app().gl.get() {
-        walker_stop();
-        return false;
-    }
-    SetCursor(null_mut::<c_void>());
-    status();
-    redraw();
-    return true;
+    WALK_CANCEL.get() == epoch && walker_locked()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MouseMotion {
+    x: i32,
+    y: i32,
+}
+
+impl MouseMotion {
+    const SIZE: usize = offset_of!(tagRAWINPUT, data.mouse) + size_of::<tagRAWMOUSE>();
+
+    /// # Safety
+    /// A non-null packet contains at least size bytes. For a relative
+    /// mouse packet its header, flags and deltas are initialized.
+    unsafe fn read(packet: *const tagRAWINPUT, size: usize) -> Option<Self> {
+        if packet.is_null() || size < Self::SIZE {
+            return None;
+        }
+        // SAFETY: the size check covers the header and mouse payload.
+        // Read just the selected fields, without creating a reference to
+        // an unaligned buffer or reading a different member of the union.
+        let (kind, bytes) = unsafe {
+            (
+                (&raw const (*packet).header.dwType).read_unaligned(),
+                (&raw const (*packet).header.dwSize).read_unaligned() as usize,
+            )
+        };
+        if kind != 0 || !(Self::SIZE..=size).contains(&bytes) {
+            return None;
+        }
+        let mouse = unsafe { &raw const (*packet).data.mouse };
+        if unsafe { (&raw const (*mouse).usFlags).read_unaligned() } & 1 != 0 {
+            return None;
+        }
+        let (x, y) = unsafe {
+            (
+                (&raw const (*mouse).lLastX).read_unaligned(),
+                (&raw const (*mouse).lLastY).read_unaligned(),
+            )
+        };
+        (x != 0 || y != 0).then_some(Self { x, y })
+    }
+
+    /// # Safety
+    /// Navigation is active on the UI thread. The view and current
+    /// drawing can be read while the camera moves.
+    unsafe fn apply(self) {
+        if walker_view() && !walk_playing() {
+            unsafe { nav_orbit(f64::from(self.x) * -0.002, f64::from(self.y) * 0.002, true) };
+        }
+    }
+}
+
+/// # Safety
+/// The packet satisfies MouseMotion::read. The camera is editable on
+/// the editor thread. No packet borrow crosses the camera update.
 #[no_mangle]
 pub unsafe extern "C" fn walker_mouse(data: *mut tagRAWINPUT, size: u32) {
-    let needed: u32 = ((offset_of!(tagRAWINPUT, data.mouse) + size_of::<tagRAWMOUSE>()) as u32);
-    if (data.is_null()
-        || size < needed
-        || (*data).header.dwSize < needed
-        || (*data).header.dwSize > size
-        || (*data).header.dwType != 0u32
-        || (((*data).data.mouse.usFlags as i32) & 1) != 0
-        || !walker_view()
-        || (walk_playing() as i32) != 0)
-    {
+    if !on_editor_thread() {
         return;
     }
-    let x: i32 = (*data).data.mouse.lLastX;
-    let y: i32 = (*data).data.mouse.lLastY;
-    if x != 0 || y != 0 {
-        nav_orbit((x as f64) * (-0.002f64), (y as f64) * 0.002f64, true);
+    if let Some(motion) = unsafe { MouseMotion::read(data, size as usize) } {
+        unsafe { motion.apply() };
+    }
+}
+
+/// # Safety
+/// Dispatch a WM_INPUT for the active canvas. Its raw input handle is
+/// valid until the window procedure calls DefWindowProcW.
+pub unsafe fn walk_input(window: *mut c_void, input: i64) {
+    if !walker_locked() || window != app().gl.get() {
+        return;
+    }
+    if !WalkPointer::focused(window) || unsafe { GetCapture() } != window {
+        unsafe { walker_stop() };
+        return;
+    }
+    let mut data = std::mem::MaybeUninit::<tagRAWINPUT>::uninit();
+    let mut size = size_of::<tagRAWINPUT>() as u32;
+    // SAFETY: GetRawInputData is given the capacity of the aligned record.
+    // The failure sentinel and oversized packets fail the check below.
+    let bytes = unsafe {
+        GetRawInputData(
+            input as *mut c_void,
+            0x10000003,
+            data.as_mut_ptr().cast(),
+            &mut size,
+            size_of::<tagRAWINPUTHEADER>() as u32,
+        )
+    } as usize;
+    if bytes <= size_of::<tagRAWINPUT>() {
+        if let Some(motion) = unsafe { MouseMotion::read(data.as_ptr(), bytes) } {
+            unsafe { motion.apply() };
+        }
     }
 }
 
@@ -252,8 +435,7 @@ pub unsafe extern "C" fn nav_reset() {
     clear_walk_world();
     walker_stop();
     invalidate_walk_map();
-    drop(app().render_preview.get());
-    app().render_preview.set(null_mut::<Json>());
+    drop(app().render_preview.take());
     nav_stop();
     app().mouse_nav.set(
         if !get(app().lens.get(), c"section".as_ptr().cast_mut()).is_null() {
@@ -354,85 +536,83 @@ unsafe fn move_by(delta: V, rise: f64) {
     moved();
 }
 
+/// # Safety
+/// The editor may move its camera and refresh the active view on its
+/// owning thread. Reentrant stops cancel any pending key change.
 #[no_mangle]
 pub unsafe extern "C" fn walker_tick(now: u64) {
+    if !on_editor_thread() {
+        return;
+    }
     let mut walker = WALKER.get();
     if walker.keys == 0 {
         return;
     }
+    let main = app().main.get();
     if !walker_view()
-        || (walk_playing() as i32) != 0
-        || (!app().main.get().is_null() && IsWindowEnabled(app().main.get()) == 0)
+        || walk_playing()
+        || (!main.is_null() && unsafe { IsWindowEnabled(main) } == 0)
     {
-        walker_stop();
+        unsafe { walker_stop() };
         return;
     }
-    if now <= walker.time {
-        return;
-    }
-    let dt: f64 = fmin(0.15f64, ((now - walker.time) as f64) * 0.001f64);
-    walker.time = now;
+    let movement = walker.advance(now, horizontal());
     WALKER.set(walker);
-    let mask: u32 = walker.keys | (walker.keys >> 4);
-    let forward: i32 = (((mask & 1u32) != 0) as i32) - (((mask & 2u32) != 0) as i32);
-    let right: i32 = (((mask & 4u32) != 0) as i32) - (((mask & 8u32) != 0) as i32);
-    if forward == 0 && right == 0 {
-        return;
+    if let Some(delta) = movement {
+        unsafe { move_by(delta, 0.) };
     }
-    let f: V = horizontal();
-    let d: V = add(mul(f, forward as f64), mul(perp(f), right as f64));
-    move_by(
-        mul(
-            unit(d),
-            dt * ((if (walker.shift as i32) != 0 { 150 } else { 66 }) as f64),
-        ),
-        0.0f64,
-    );
 }
 
+/// # Safety
+/// Call during editor input dispatch. The camera and scene are available
+/// on the UI thread until the next call that can send a window message.
 #[no_mangle]
 pub unsafe extern "C" fn walker_key(key: i32, pressed: bool, now: u64) -> bool {
-    if !walker_view() || (walk_playing() as i32) != 0 {
+    if !on_editor_thread() || !walker_view() || walk_playing() {
         return false;
-    }
-    if key == 16 {
-        walker_tick(now);
-        WALKER.set(Walker {
-            shift: pressed,
-            ..WALKER.get()
-        });
-        return true;
     }
     const DIRECTIONS: [i32; 8] = [87, 83, 68, 65, 38, 40, 39, 37];
-    let Some(i) = DIRECTIONS.iter().position(|&k| k == key) else {
-        return false;
+    let bit = if key == 16 {
+        0
+    } else {
+        let Some(i) = DIRECTIONS.iter().position(|&code| code == key) else {
+            return false;
+        };
+        let bit = 1u32 << i;
+        if (WALKER.get().keys & bit != 0) == pressed {
+            return true;
+        }
+        bit
     };
-    let bit = 1u32 << i;
-    if (WALKER.get().keys & bit != 0) == pressed {
+    let epoch = WALK_CANCEL.get();
+    unsafe { walker_tick(now) };
+    // A movement or level switch can send focus and view change messages.
+    // A key from that earlier view must not restart a stopped timer.
+    if WALK_CANCEL.get() != epoch || !walker_view() || walk_playing() {
         return true;
     }
-    walker_tick(now);
-    let window = app().main.get();
-    if pressed && WALKER.get().keys == 0 {
-        nav_stop();
-        if !window.is_null() && SetTimer(window, 10, 16, None) == 0 {
-            return false;
-        }
-        WALKER.set(Walker {
-            time: now,
-            ..WALKER.get()
-        });
-    }
     let mut walker = WALKER.get();
-    if pressed {
+    if bit == 0 {
+        walker.shift = pressed;
+    } else if pressed {
+        if walker.keys == 0 {
+            nav_stop();
+            if !app().main.get().is_null() {
+                let Some(timer) = NavigationTimer::start(10) else {
+                    return false;
+                };
+                WALK_TIMER.set(Some(timer));
+            }
+            walker.time = now;
+        }
         walker.keys |= bit;
     } else {
         walker.keys &= !bit;
+        if walker.keys == 0 {
+            WALK_TIMER.take();
+        }
     }
     WALKER.set(walker);
-    if !pressed && walker.keys == 0 && !window.is_null() {
-        KillTimer(window, 10);
-    }
     true
 }
 
@@ -489,7 +669,7 @@ pub unsafe extern "C" fn nav_orbit(yaw: f64, pitch: f64, tilt: bool) {
 
 #[no_mangle]
 pub unsafe extern "C" fn nav_tick(now: u64) {
-    if app().spin.get() == 0.0 {
+    if !on_editor_thread() || app().spin.get() == 0.0 || now < app().nav_time.get() {
         return;
     }
     if app().view.get() == PLAN_VIEW
@@ -1421,4 +1601,94 @@ pub unsafe extern "C" fn nav_command(cmd: i32) -> bool {
     update_ui();
     redraw();
     return true;
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+    #[test]
+    fn unaligned_mouse_packets_must_fit_both_sizes() {
+        const CAP: usize = size_of::<tagRAWINPUT>();
+        let mut mem = [0u8; CAP + 1];
+        let ptr = mem[1..].as_mut_ptr().cast::<tagRAWINPUT>();
+        // SAFETY: every record field accepts zero, and the CAP initialized
+        // bytes after the first byte are sufficient for an unaligned record.
+        unsafe {
+            (&raw mut (*ptr).header.dwSize).write_unaligned(CAP as u32);
+            (&raw mut (*ptr).data.mouse.lLastX).write_unaligned(i32::MIN);
+            (&raw mut (*ptr).data.mouse.lLastY).write_unaligned(25);
+            for length in 0..CAP {
+                assert!(MouseMotion::read(ptr, length).is_none());
+            }
+            assert_eq!(
+                MouseMotion::read(ptr, CAP),
+                Some(MouseMotion { x: i32::MIN, y: 25 })
+            );
+            (&raw mut (*ptr).header.dwSize).write_unaligned((MouseMotion::SIZE - 1) as u32);
+            assert!(MouseMotion::read(ptr, CAP).is_none());
+            (&raw mut (*ptr).header.dwSize).write_unaligned(CAP as u32);
+            (&raw mut (*ptr).data.mouse.usFlags).write_unaligned(1);
+            assert!(MouseMotion::read(ptr, CAP).is_none());
+        }
+    }
+
+    #[test]
+    fn held_keys_share_directions_and_bound_late_timer_steps() {
+        let mut walker = Walker {
+            keys: 1 | 16,
+            time: 1000,
+            ..Walker::default()
+        };
+        let dir = v(1., 0.);
+        assert!(walker.advance(500, dir).is_none());
+        assert_eq!(walker.time, 1000);
+        let delta = walker.advance(1100, dir).unwrap();
+        assert!((delta.x - 6.6).abs() < 1e-8);
+        walker.keys |= 2;
+        assert!(walker.advance(2100, dir).is_none());
+        walker.keys = 1 | 4;
+        walker.shift = true;
+        let delta = walker.advance(5100, dir).unwrap();
+        assert!((length(delta) - 22.5).abs() < 1e-8);
+    }
+
+    #[test]
+    fn focus_loss_cancels_even_an_incomplete_capture() {
+        with_test_editor(|| {
+            let epoch = WALK_CANCEL.get();
+            WALKER.set(Walker {
+                keys: 16,
+                ..Walker::default()
+            });
+            scoped_value(&CAPTURE_CHANGE, true, || {
+                // SAFETY: this thread has a test editor and no real window.
+                assert!(!unsafe { walker_lock() });
+                unsafe { walker_stop() };
+                assert!(CAPTURE_CHANGE.get());
+            });
+            assert_ne!(WALK_CANCEL.get(), epoch);
+            assert_eq!(WALKER.get().keys, 0);
+            assert!(!CAPTURE_CHANGE.get());
+        });
+    }
+
+    #[test]
+    fn input_dispatch_ignores_other_threads() {
+        std::thread::spawn(|| {
+            assert!(!on_editor_thread());
+            // SAFETY: no UI handles are supplied or opened on this worker.
+            unsafe {
+                assert!(!walker_key(87, true, 100));
+                walker_tick(110);
+                walker_mouse(null_mut(), 0);
+                assert!(!walker_lock());
+                walker_stop();
+                stop_navigation_input();
+            }
+            assert!(!walker_locked());
+            assert_eq!(WALKER.get().keys, 0);
+        })
+        .join()
+        .unwrap();
+    }
 }
