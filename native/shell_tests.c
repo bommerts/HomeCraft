@@ -8370,6 +8370,40 @@ static int study_render(HWND h) {
     }
     return IDOK;
 }
+/* A synchronous label update can dispatch a second timer tick and a close.
+   The nested tick must not borrow the sheet or publish another frame. */
+static LRESULT CALLBACK cancel_during_study_tick(HWND h, UINT msg, WPARAM wp, LPARAM lp,
+                                                UINT_PTR token, DWORD_PTR unused) {
+    (void)unused;
+    if (msg != WM_SETTEXT)
+        return DefSubclassProc(h, msg, wp, lp);
+    CHECK(RemoveWindowSubclass(h, cancel_during_study_tick, token));
+    HWND dialog = GetParent(h);
+    LRESULT result = DefSubclassProc(h, msg, wp, lp);
+    uint64_t before = json_stamp(0, study_time());
+    SendMessageW(dialog, WM_TIMER, 1, 0);
+    CHECK(study_running() && before == json_stamp(0, study_time()));
+    SendMessageW(dialog, WM_COMMAND, IDCANCEL, 0);
+    return result;
+}
+static int study_cancel_nested(HWND h) {
+    CHECK(SetWindowSubclass(GetDlgItem(h, 10), cancel_during_study_tick, 503, 0));
+    uint64_t before = json_stamp(0, study_time());
+    SendMessageW(h, WM_TIMER, 1, 0);
+    CHECK(before == json_stamp(0, study_time()));
+    return IDCANCEL;
+}
+static LRESULT CALLBACK replace_during_study_label(HWND h, UINT msg, WPARAM wp, LPARAM lp,
+                                                  UINT_PTR token, DWORD_PTR unused) {
+    (void)unused;
+    if (msg != WM_SETTEXT)
+        return DefSubclassProc(h, msg, wp, lp);
+    CHECK(RemoveWindowSubclass(h, replace_during_study_label, token));
+    LRESULT result = DefSubclassProc(h, msg, wp, lp);
+    CHECK(solar_stop());
+    CHECK(solar_begin(get(settings(plan()), "sun"), true, 1, false, 1000));
+    return result;
+}
 static int study_cancel(HWND h) {
     SendMessageW(h, WM_TIMER, 1, 0);
     SendMessageW(h, WM_COMMAND, IDCANCEL, 0);
@@ -8465,7 +8499,7 @@ static void sun_study_commands(const wchar_t *dir) {
         }
         expect_inspector(L"Save Shadow Study", study_sequence);
         if (!i)
-            expect_step((DialogStep){204, L"Rendering Shadow Study", NULL, study_cancel});
+            expect_step((DialogStep){204, L"Rendering Shadow Study", NULL, study_cancel_nested});
         expect_file(true, L"png", file);
         command(SUN_IMAGES);
         for (int k = 0; k < n; k++) {
@@ -8495,6 +8529,14 @@ static void sun_study_commands(const wchar_t *dir) {
     command(UNDO);
     CHECK(is(get(settings(plan()), "sun"), "date", "2024-01-04") &&
           num(get(settings(plan()), "sun"), "minutes") == 533);
+    command(SUN_STUDY);
+    CHECK(study_running());
+    h = GetDlgItem(app.main, SUN_STUDY);
+    CHECK(h && SetWindowSubclass(GetDlgItem(h, 15), replace_during_study_label, 504, 0));
+    solar_tick(GetTickCount64() + 1000);
+    CHECK(study_running() && !IsWindow(h) && is(study_time(), "date", "2024-01-01"));
+    solar_tick(60000);
+    CHECK(is(study_time(), "date", "2024-02-29") && solar_stop());
     command(SUN_STUDY);
     CHECK(study_running());
     command(PLAN_VIEW);

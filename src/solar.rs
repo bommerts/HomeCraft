@@ -2770,527 +2770,540 @@ unsafe fn study_dialog() {
     }
 }
 
-unsafe fn hourly_path(
-    out: *mut u16,
-    capacity: usize,
-    base: *mut u16,
-    sun: *mut Json,
-    time: i32,
-) -> bool {
-    let n: i32 = swprintf(
-        out,
-        capacity,
-        wide_ptr!("%ls-%hs-%02d%02d.png"),
-        base,
-        text(sun, c"date".as_ptr().cast_mut()),
-        time / 60,
-        time % 60,
-    );
-    return (n > 0 && (n as usize) < capacity);
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct ShadowSheet {
-    pub times: [i32; 24],
-    pub count: i32,
-    pub done: i32,
-    pub columns: i32,
-    pub fw: i32,
-    pub fh: i32,
-    pub width: i32,
-    pub height: i32,
-    pub labels: bool,
-    pub cancelled: bool,
-    pub dc: *mut c_void,
-    pub old: *mut c_void,
-    pub bitmap: *mut c_void,
-    pub title: *mut c_void,
-    pub label: *mut c_void,
-    pub border: *mut c_void,
-    pub pixels: *mut u8,
-    pub files: [*mut c_void; 24],
-    pub bytes: i64,
-}
-// Open each new output exclusively and mark it for deletion until the whole
-// sequence is ready. Rollback uses the original handles, never a second
-// lookup by filename, so a collision cannot remove somebody else's file.
-
-unsafe fn keep_frame(file: *mut c_void, keep: bool) -> bool {
-    let mut info: _FILE_DISPOSITION_INFO = _FILE_DISPOSITION_INFO {
-        DeleteFileW: (if (keep as i32) != 0 { 0 } else { 1 }) as u8,
-    };
-    return (SetFileInformationByHandle(
-        file,
-        FileDispositionInfo,
-        &raw mut info as *mut c_void,
-        (size_of::<_FILE_DISPOSITION_INFO>() as u32),
-    ) != 0);
-}
-
-unsafe fn reserve_frames(
-    s: *mut ShadowSheet,
-    base: *mut u16,
-    sun: *mut Json,
-    name: *mut u16,
-) -> bool {
-    {
-        let mut i: i32 = 0;
-        while i < (*s).count {
-            {
-                if !hourly_path(name, PATH_CHARS as usize, base, sun, (*s).times[i as usize]) {
-                    return false;
-                }
-                let file: *mut c_void = CreateFileW(
-                    name,
-                    (1073741824 | 65536) as u32,
-                    0u32,
-                    null_mut::<_SECURITY_ATTRIBUTES>(),
-                    1u32,
-                    128u32,
-                    null_mut::<c_void>(),
-                );
-                if file == ((-1i32 as i64) as *mut c_void) {
-                    return false;
-                }
-                if !keep_frame(file, false) {
-                    CloseHandle(file);
-                    DeleteFileW(name);
-                    return false;
-                }
-                let fd: i32 = _open_osfhandle(file as isize, (1 | 32768) | 128);
-                if fd < 0 {
-                    CloseHandle(file);
-                    return false;
-                }
-                if ({
-                    let value = _fdopen(fd, c"wb".as_ptr().cast_mut());
-                    (*s).files[i as usize] = value;
-                    value
-                })
-                .is_null()
-                {
-                    _close(fd);
-                    return false;
-                }
-            }
-            i += 1;
-        }
-    }
-    return true;
-}
-
-unsafe fn prepare_sequence(s: *mut ShadowSheet, base: *mut u16, sun: *mut Json) -> bool {
-    let name: *mut u16 = file_buffer();
-    let ok: bool = reserve_frames(s, base, sun, name);
-    free(name as *mut c_void);
-    return ok;
-}
-
-unsafe fn finish_sequence(s: *mut ShadowSheet, mut ok: bool) -> bool {
-    {
-        let mut i: i32 = 0;
-        while ((ok as i32) != 0 && i < (*s).count) {
-            {
-                let file: *mut c_void = (*s).files[i as usize];
-                ok = !file.is_null()
-                    && (keep_frame(_get_osfhandle(_fileno(file)) as *mut c_void, true) as i32) != 0;
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < (*s).count {
-            {
-                let file: *mut c_void = (*s).files[i as usize];
-                if file.is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                if !ok {
-                    keep_frame(_get_osfhandle(_fileno(file)) as *mut c_void, false);
-                }
-                fclose(file);
-            }
-            i += 1;
-        }
-    }
-    return ok;
-}
-
-unsafe fn save_frame(s: *mut ShadowSheet) -> bool {
-    let file: *mut c_void = (*s).files[(*s).done as usize];
-    if !draw_camera(
-        (*s).dc,
-        tagRECT {
-            left: 0,
-            top: 0,
-            right: (*s).width,
-            bottom: (*s).height,
-        },
-        null_mut::<Json>(),
-    ) || GdiFlush() == 0
-        || !encode_pixels(
-            file,
-            (*s).pixels,
-            (*s).width,
-            (*s).height,
-            null_mut::<Json>(),
-        )
-        || ferror(file) != 0
-        || fflush(file) != 0
-        || _commit(_fileno(file)) != 0
-    {
-        return false;
-    }
-    let bytes: i64 = _ftelli64(file);
-    if bytes <= 0i64 {
-        return false;
-    }
-    (*s).bytes += bytes;
-    (*s).done += 1;
-    return (*s).bytes <= 512i64 * 1024i64 * 1024i64;
-}
-
 const STUDY_PADDING: i32 = 12;
 const STUDY_HEADER: i32 = 44;
-unsafe fn label_font(size: i32) -> *mut c_void {
-    return CreateFontW(
-        -size,
-        0,
-        0,
-        0,
-        600,
-        0u32,
-        0u32,
-        0u32,
-        1u32,
-        0u32,
-        0u32,
-        4u32,
-        0u32,
-        wide_ptr!("Segoe UI"),
-    );
+const SEQUENCE_LIMIT: usize = 512 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug)]
+struct StudySize {
+    frame_width: i32,
+    frame_height: i32,
+    columns: i32,
+    width: i32,
+    height: i32,
+    count: usize,
 }
 
-unsafe fn sheet_header(s: *mut ShadowSheet, sun: *mut Json) -> bool {
-    let setting: *mut Json = settings(plan());
-    (*s).dc = CreateCompatibleDC(null_mut::<c_void>());
-    if (*s).dc.is_null() {
-        return false;
-    }
-    let mut bi: tagBITMAPINFO = tagBITMAPINFO::default();
-    bi.bmiHeader.biSize = (size_of::<tagBITMAPINFOHEADER>() as u32);
-    bi.bmiHeader.biWidth = (*s).width;
-    bi.bmiHeader.biHeight = -(*s).height;
-    bi.bmiHeader.biPlanes = 1u16;
-    bi.bmiHeader.biBitCount = 32u16;
-    (*s).bitmap = CreateDIBSection(
-        (*s).dc,
-        &raw mut bi,
-        0u32,
-        &raw mut (*s).pixels as *mut *mut c_void,
-        null_mut::<c_void>(),
-        0u32,
-    );
-    (*s).title = label_font(18);
-    (*s).label = label_font(14);
-    (*s).border = CreateSolidBrush(
-        ((((214u8 as i32) | (((211u8 as u16) as i32) << 8)) as u32) | ((202u8 as u32) << 16)),
-    );
-    if (*s).bitmap.is_null()
-        || (*s).title.is_null()
-        || (*s).label.is_null()
-        || (*s).border.is_null()
-        || (*s).pixels.is_null()
-    {
-        return false;
-    }
-    (*s).old = SelectObject((*s).dc, (*s).bitmap);
-    if (*s).old.is_null() || PatBlt((*s).dc, 0, 0, (*s).width, (*s).height, 16711778u32) == 0 {
-        return false;
-    }
-    if !(*s).files[0].is_null() {
-        return true;
-    }
-    let old: *mut c_void = SelectObject((*s).dc, (*s).title);
-    SetBkMode((*s).dc, 1);
-    SetTextColor(
-        (*s).dc,
-        ((((42u8 as i32) | (((41u8 as u16) as i32) << 8)) as u32) | ((37u8 as u32) << 16)),
-    );
-    let mut location: [u16; 256] = [0; 256];
-    let mut heading: [u16; 420] = [0; 420];
-    if (*text(sun, c"city".as_ptr().cast_mut())) != 0 {
-        write_wide(&mut location, PlanRef::from_raw(sun).text(c"city"));
-    } else {
-        swprintf(
-            &raw mut location as *mut u16,
-            (((size_of::<[u16; 256]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("%.2f°, %.2f°"),
-            num(setting, c"latitude".as_ptr().cast_mut()),
-            num(setting, c"longitude".as_ptr().cast_mut()),
-        );
-    }
-    swprintf(
-        &raw mut heading as *mut u16,
-        (((size_of::<[u16; 420]>() / size_of::<u16>()) as i32) as usize),
-        wide_ptr!("Shadow study - %hs - %ls"),
-        text(sun, c"date".as_ptr().cast_mut()),
-        &raw mut location as *mut u16,
-    );
-    let mut title: tagRECT = tagRECT {
-        left: STUDY_PADDING,
-        top: 4,
-        right: (*s).width - STUDY_PADDING,
-        bottom: STUDY_HEADER + 4,
-    };
-    DrawTextW(
-        (*s).dc,
-        &raw mut heading as *mut u16,
-        -1i32,
-        &raw mut title,
-        (((4 | 32) | 2048) | 32768) as u32,
-    );
-    SelectObject((*s).dc, old);
-    return true;
-}
-
-unsafe fn sheet_frame(s: *mut ShadowSheet) -> bool {
-    let Some(study) = active_study() else {
-        return false;
-    };
-    let i: i32 = (*s).done;
-    let time: i32 = (*s).times[i as usize];
-    if !study.set_minutes(time) {
-        return false;
-    }
-    if !(*s).files[0].is_null() {
-        return save_frame(s);
-    }
-    let x: i32 = STUDY_PADDING + (i % (*s).columns) * ((*s).fw + STUDY_PADDING);
-    let y: i32 = STUDY_HEADER + STUDY_PADDING + (i / (*s).columns) * ((*s).fh + STUDY_PADDING);
-    let mut r: tagRECT = tagRECT {
-        left: x,
-        top: y,
-        right: x + (*s).fw,
-        bottom: y + (*s).fh,
-    };
-    if !draw_camera((*s).dc, r, null_mut::<Json>()) {
-        return false;
-    }
-    FrameRect((*s).dc, &raw mut r, (*s).border);
-    if (*s).labels {
-        let mut label: [u16; 32] = [0; 32];
-        append_wide(
-            &mut label,
-            &hour_text(time, plan_units(PlanRef::from_raw(plan())) >= MM),
-        );
-        let previous: *mut c_void = SelectObject((*s).dc, (*s).label);
-        let mut size: tagSIZE = tagSIZE::default();
-        GetTextExtentPoint32W(
-            (*s).dc,
-            &raw mut label as *mut u16,
-            wcslen(&raw mut label as *mut u16) as i32,
-            &raw mut size,
-        );
-        let mut box_: tagRECT = tagRECT {
-            left: x + 8,
-            top: y + 8,
-            right: x + 24 + size.cx,
-            bottom: y + 32,
+impl StudySize {
+    fn new(width: i32, height: i32, count: usize, separate: bool) -> Option<Self> {
+        if !(1..=24).contains(&count)
+            || !(1..=4096).contains(&width)
+            || !(1..=4096).contains(&height)
+        {
+            return None;
+        }
+        let mut size = Self {
+            frame_width: width,
+            frame_height: height,
+            columns: 1,
+            width,
+            height,
+            count,
         };
-        SetBkColor(
-            (*s).dc,
-            ((((34u8 as i32) | (((37u8 as u16) as i32) << 8)) as u32) | ((44u8 as u32) << 16)),
-        );
-        SetTextColor(
-            (*s).dc,
-            ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32) | ((255u8 as u32) << 16)),
-        );
-        ExtTextOutW(
-            (*s).dc,
-            x + 16,
-            y + 8 + (24 - size.cy) / 2,
-            2u32,
-            &raw mut box_,
-            &raw mut label as *mut u16,
-            wcslen(&raw mut label as *mut u16) as u32,
-            null_mut::<i32>(),
-        );
-        SelectObject((*s).dc, previous);
+        if !separate {
+            if !(160..=1920).contains(&width) || height < 40 {
+                return None;
+            }
+            // At most four columns and six rows. All products here fit i32.
+            size.columns = (1..=4).find(|&n| n * n >= count as i32).unwrap_or(4);
+            let rows = (count as i32 + size.columns - 1) / size.columns;
+            size.width = size.columns * (width + STUDY_PADDING) + STUDY_PADDING;
+            size.height = STUDY_HEADER + rows * (height + STUDY_PADDING) + STUDY_PADDING;
+            if size.height > 16384 || size.width * size.height > 64_000_000 {
+                return None;
+            }
+        }
+        Some(size)
     }
-    (*s).done += 1;
-    return true;
+
+    fn frame(self, index: usize, separate: bool) -> Option<tagRECT> {
+        if index >= self.count {
+            return None;
+        }
+        let i = index as i32;
+        let (left, top) = if separate {
+            (0, 0)
+        } else {
+            (
+                STUDY_PADDING + i % self.columns * (self.frame_width + STUDY_PADDING),
+                STUDY_HEADER
+                    + STUDY_PADDING
+                    + i / self.columns * (self.frame_height + STUDY_PADDING),
+            )
+        };
+        let r = tagRECT {
+            left,
+            top,
+            right: left + self.frame_width,
+            bottom: top + self.frame_height,
+        };
+        (r.right <= self.width && r.bottom <= self.height).then_some(r)
+    }
 }
 
-unsafe extern "C" fn sheet_progress(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let s: *mut ShadowSheet = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut ShadowSheet);
-    if msg == 272u32 {
-        SetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            lp,
-        );
-        SetWindowTextW(h, wide_ptr!("Rendering Shadow Study"));
-        if SetTimer(h, 1u64, 10u32, None) == 0 {
-            EndDialog(h, 0i64);
-        }
-        return 1i64;
+fn hourly_path(base: &DrawingPath, day: (i32, i32, i32), minutes: i32) -> Option<DrawingPath> {
+    if base.is_empty() || !(0..1440).contains(&minutes) {
+        return None;
     }
-    if s.is_null() {
-        return 0i64;
-    }
-    if msg == 16u32 || (msg == 273u32 && (((wp & 65535u64) as u16) as i32) == 2) {
-        (*s).cancelled = true;
-        KillTimer(h, 1u64);
-        EndDialog(h, 2i64);
-        return 1i64;
-    }
-    if msg == 275u32 && wp == 1u64 && (*s).done < (*s).count {
-        let mut label: [u16; 32] = [0; 32];
-        let mut title: [u16; 96] = [0; 96];
-        append_wide(
-            &mut label,
-            &hour_text(
-                (*s).times[(*s).done as usize],
-                plan_units(PlanRef::from_raw(plan())) >= MM,
-            ),
-        );
-        swprintf(
-            &raw mut title as *mut u16,
-            (((size_of::<[u16; 96]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("%ls   (%d of %d)"),
-            &raw mut label as *mut u16,
-            (*s).done + 1,
-            (*s).count,
-        );
-        SetDlgItemTextW(h, 10, &raw mut title as *mut u16);
-        SendDlgItemMessageW(
-            h,
-            11,
-            (1024 + 2) as u32,
-            (((*s).done * 100) / (*s).count) as u64,
-            0i64,
-        );
-        UpdateWindow(h);
-        let ok: bool = sheet_frame(s);
-        if !ok || (*s).done == (*s).count {
-            KillTimer(h, 1u64);
-            EndDialog(h, (if (ok as i32) != 0 { 1 } else { 0 }) as i64);
-        }
-        return 1i64;
-    }
-    return 0i64;
+    let mut units = base.units().to_vec();
+    let (y, m, d) = day;
+    units.extend(
+        format!(
+            "-{y:04}-{m:02}-{d:02}-{:02}{:02}.png",
+            minutes / 60,
+            minutes % 60
+        )
+        .encode_utf16(),
+    );
+    DrawingPath::new(&units)
 }
 
+/// Reserve every filename exclusively before the first frame. Only handles
+/// opened by this transaction can be rolled back, including a partial commit.
+struct FrameSequence {
+    files: Vec<std::fs::File>,
+    remaining: usize,
+    committed: bool,
+}
+
+impl FrameSequence {
+    fn disposition(file: &std::fs::File, delete: bool) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        let mut info = _FILE_DISPOSITION_INFO {
+            DeleteFileW: u8::from(delete),
+        };
+        // SAFETY: File owns an exclusive Windows handle with DELETE access.
+        // The typed disposition is copied for this request, never retained.
+        unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileDispositionInfo,
+                std::ptr::from_mut(&mut info).cast(),
+                size_of::<_FILE_DISPOSITION_INFO>() as u32,
+            ) != 0
+        }
+    }
+
+    fn reserve(base: &DrawingPath, day: (i32, i32, i32), times: &[i32]) -> Option<Self> {
+        use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt};
+        if !(1..=24).contains(&times.len()) {
+            return None;
+        }
+        let mut sequence = Self {
+            files: Vec::with_capacity(times.len()),
+            remaining: SEQUENCE_LIMIT,
+            committed: false,
+        };
+        for &time in times {
+            let path = hourly_path(base, day, time)?;
+            let name = std::ffi::OsString::from_wide(path.units());
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .share_mode(0)
+                .access_mode(0x4000_0000 | 0x1_0000)
+                .open(name)
+                .ok()?;
+            sequence.files.push(file);
+            if !Self::disposition(sequence.files.last()?, true) {
+                return None;
+            }
+        }
+        Some(sequence)
+    }
+
+    fn write(&mut self, index: usize, size: StudySize, pixels: &[u32]) -> bool {
+        use std::io::Write;
+        let Some(file) = self.files.get_mut(index) else {
+            return false;
+        };
+        let Some(_apartment) = ComApartment::try_single_threaded() else {
+            return false;
+        };
+        // SAFETY: the factory and all encoder references drop before COM.
+        let Some(factory) = (unsafe { imaging_factory() }) else {
+            return false;
+        };
+        with_rgb_png(
+            &factory,
+            size.width,
+            size.height,
+            bgra_bytes(pixels),
+            |bytes| {
+                let Some(left) = self.remaining.checked_sub(bytes.len()) else {
+                    return false;
+                };
+                if bytes.is_empty() || file.write_all(bytes).is_err() || file.sync_all().is_err() {
+                    return false;
+                }
+                self.remaining = left;
+                true
+            },
+        ) == Some(true)
+    }
+
+    fn finish(mut self) -> bool {
+        self.committed = self.files.iter().all(|file| Self::disposition(file, false));
+        self.committed
+    }
+}
+
+impl Drop for FrameSequence {
+    fn drop(&mut self) {
+        if !self.committed {
+            for file in &self.files {
+                Self::disposition(file, true);
+            }
+        }
+    }
+}
+
+fn study_heading(site: PlanRef<'_>, clock: PlanRef<'_>) -> Vec<u16> {
+    let mut text: Vec<_> = "Shadow study - ".encode_utf16().collect();
+    text.extend(windows_units(clock.text(c"date")).take(10));
+    text.extend(" - ".encode_utf16());
+    if clock.text(c"city").is_empty() {
+        text.extend(
+            format!(
+                "{:.2}°, {:.2}°",
+                site.num(c"latitude"),
+                site.num(c"longitude")
+            )
+            .encode_utf16(),
+        );
+    } else {
+        let mut place = [0; 256];
+        write_wide(&mut place, clock.text(c"city"));
+        text.extend_from_slice(wide_content(&place));
+    }
+    text
+}
+
+struct StudySurface {
+    image: MemorySurface,
+    label: Option<UiFont>,
+}
+
+impl StudySurface {
+    fn new(size: StudySize, heading: Option<&[u16]>, labels: bool) -> Option<Self> {
+        let mut image = MemorySurface::initialized(size.width, -size.height, |pixels| {
+            pixels.fill(0x00ff_ffff)
+        })?;
+        if let Some(heading) = heading {
+            let title = UiFont::new(-18, 0, 600, false, false, 4)?;
+            let mut surface = image.drawing()?;
+            let bounds = tagRECT {
+                left: STUDY_PADDING,
+                top: 4,
+                right: size.width - STUDY_PADDING,
+                bottom: STUDY_HEADER + 4,
+            };
+            if !surface.text(&title)?.line_label(bounds, 0x25292a, heading) {
+                return None;
+            }
+        }
+        let label = if labels {
+            Some(UiFont::new(-14, 0, 600, false, false, 4)?)
+        } else {
+            None
+        };
+        Some(Self { image, label })
+    }
+
+    fn annotate(&mut self, r: tagRECT, time: i32, metric: bool) -> Option<()> {
+        let mut surface = self.image.drawing()?;
+        surface.frame(r, 0xcad3d6);
+        if let Some(font) = &self.label {
+            let text: Vec<_> = hour_text(time, metric).encode_utf16().collect();
+            let mut label = surface.text(font)?;
+            let size = label.measure(&text)?;
+            let background = tagRECT {
+                left: r.left + 8,
+                top: r.top + 8,
+                right: r.left + 24 + size.cx,
+                bottom: r.top + 32,
+            };
+            label.style(0xffffff, 0, Some(0x2c2522));
+            let at = tagPOINT {
+                x: r.left + 16,
+                y: r.top + 8 + (24 - size.cy) / 2,
+            };
+            if !label.opaque(at, background, &text) {
+                return None;
+            }
+        }
+        Some(())
+    }
+}
+
+struct ShadowSheet {
+    times: Vec<i32>,
+    size: StudySize,
+    done: usize,
+    metric: bool,
+    surface: StudySurface,
+    files: Option<FrameSequence>,
+    study: Rc<Study>,
+    mark: DrawingMark,
+    view: ViewMark,
+}
+
+impl ShadowSheet {
+    fn prepare(
+        path: &DrawingPath,
+        drawing: PlanRef<'_>,
+        sun: PlanRef<'_>,
+        width: i32,
+        height: i32,
+        labels: bool,
+        separate: bool,
+    ) -> Option<Self> {
+        let mark = DrawingMark::capture()?;
+        if path.is_empty() || !mark.matches(drawing) {
+            return None;
+        }
+        let study = Rc::new(Study::from_sun(sun)?);
+        let site = drawing.settings();
+        let mut hours = [0; 24];
+        let n = daylight_frames(day_at(site, sun), &mut hours);
+        let size = StudySize::new(width, height, n, separate)?;
+        let times = hours[..n].to_vec();
+        let metric = plan_units(drawing) >= MM;
+        let heading = (!separate).then(|| study_heading(site, sun));
+        let view = ViewMark::capture();
+        let files = if separate {
+            Some(FrameSequence::reserve(
+                path,
+                study.timing.get().date,
+                &times,
+            )?)
+        } else {
+            None
+        };
+        let surface = StudySurface::new(size, heading.as_deref(), labels && !separate)?;
+        Some(Self {
+            times,
+            size,
+            done: 0,
+            metric,
+            surface,
+            files,
+            study,
+            mark,
+            view,
+        })
+    }
+
+    fn current(&self) -> bool {
+        self.study.current() && self.mark.current() && self.view.current()
+    }
+    fn complete(&self) -> bool {
+        self.done == self.times.len()
+    }
+
+    /// # Safety
+    /// The editor is rendering the active drawing. No other code may use
+    /// this surface or its DC during the synchronous render and encode.
+    unsafe fn next(&mut self, cancel: &Cell<bool>) -> bool {
+        if cancel.get() || !self.current() {
+            return false;
+        }
+        let Some(&time) = self.times.get(self.done) else {
+            return false;
+        };
+        let Some(rect) = self.size.frame(self.done, self.files.is_some()) else {
+            return false;
+        };
+        let _drawing = EditorGuard::enter();
+        if !self.study.set_minutes(time)
+            || !unsafe { draw_camera(self.surface.image.dc(), rect, null_mut()) }
+            || cancel.get()
+            || !self.current()
+        {
+            return false;
+        }
+        if let Some(files) = &mut self.files {
+            // SAFETY: the guard excludes recursive draws. The owned DIB
+            // synchronizes GDI writes before exposing its checked slice.
+            let Some(pixels) = (unsafe { self.surface.image.pixels_mut() }) else {
+                return false;
+            };
+            if !files.write(self.done, self.size, pixels) {
+                return false;
+            }
+        } else if self.surface.annotate(rect, time, self.metric).is_none() {
+            return false;
+        }
+        if cancel.get() || !self.current() {
+            return false;
+        }
+        self.done += 1;
+        true
+    }
+
+    fn save(mut self, path: &DrawingPath) -> bool {
+        if !self.complete() || !self.current() {
+            return false;
+        }
+        if let Some(files) = self.files {
+            return files.finish();
+        }
+        let Some(spec) = ImageSpec::new(self.size.width, self.size.height, PlanRef::empty()) else {
+            return false;
+        };
+        let mut bitmap = self.surface.image.finish();
+        // SAFETY: finish detached the bitmap and deleted the only DC.
+        let Some(pixels) = (unsafe { bitmap.pixels_mut() }) else {
+            return false;
+        };
+        save_pixels(path, spec, pixels, || {
+            !self.study.current() || !self.mark.current() || !self.view.current()
+        })
+    }
+}
+
+/// Only one timer tick can own the sheet. A nested close can cancel it,
+/// even when the current frame is inside a driver or the PNG encoder.
+struct StudyProgress {
+    job: Cell<Option<ShadowSheet>>,
+    cancelled: Cell<bool>,
+    ended: Cell<bool>,
+}
+
+impl StudyProgress {
+    fn end(&self, window: DialogWindow<'_>, result: i64) {
+        if self.ended.replace(true) {
+            return;
+        }
+        window.stop_timer(1);
+        window.end_with(result);
+    }
+
+    /// # Safety
+    /// Dispatch for the editor's modal progress dialog, resource 204.
+    unsafe fn message(&self, window: DialogWindow<'_>, msg: u32, wp: u64) -> i64 {
+        if self.ended.get() {
+            return 0;
+        }
+        match msg {
+            272 => {
+                window.title(wide_str!("Rendering Shadow Study"));
+                if !self.ended.get() && !window.restart_timer(1, 10) {
+                    self.end(window, 0);
+                }
+                1
+            }
+            16 | 273 if msg == 16 || wp & 0xffff == 2 => {
+                self.cancelled.set(true);
+                self.end(window, 2);
+                1
+            }
+            275 if wp == 1 => {
+                let Some(mut sheet) = self.job.take() else {
+                    return 0;
+                };
+                let Some(&time) = sheet.times.get(sheet.done) else {
+                    self.job.set(Some(sheet));
+                    return 0;
+                };
+                let count = sheet.times.len();
+                let when = hour_text(time, sheet.metric);
+                let caption: Vec<_> = format!("{when}   ({} of {count})\0", sheet.done + 1)
+                    .encode_utf16()
+                    .collect();
+                window.child_text(10, &caption);
+                if !self.ended.get() && window.is_live() {
+                    // SAFETY: the progress control takes a scalar percentage.
+                    unsafe {
+                        SendDlgItemMessageW(
+                            window.handle,
+                            11,
+                            1024 + 2,
+                            (sheet.done * 100 / count) as u64,
+                            0,
+                        );
+                    }
+                }
+                if !self.ended.get() && window.is_live() {
+                    unsafe {
+                        UpdateWindow(window.handle);
+                    }
+                }
+                let ok =
+                    !self.ended.get() && window.is_live() && unsafe { sheet.next(&self.cancelled) };
+                let complete = sheet.complete();
+                self.job.set(Some(sheet));
+                if !ok || complete {
+                    self.end(window, i64::from(ok));
+                }
+                1
+            }
+            _ => 0,
+        }
+    }
+}
+
+/// # Safety
+/// Use the current editor drawing and camera on the UI thread. The clock
+/// and output path have independent owners throughout the modal operation.
 unsafe fn render_study(
-    path: *mut u16,
-    sun: *mut Json,
+    path: &DrawingPath,
+    sun: PlanRef<'_>,
     width: i32,
     height: i32,
     labels: bool,
     separate: bool,
 ) -> bool {
-    if (study_running()
-        || path.is_null()
-        || (*path) == 0
-        || calendar(PlanRef::from_raw(sun)).is_none()
-        || width < (if (separate as i32) != 0 { 1 } else { 160 })
-        || width > (if (separate as i32) != 0 { 4096 } else { 1920 })
-        || height < (if (separate as i32) != 0 { 1 } else { 40 })
-        || height > 4096
-        || app().view.get() == PLAN_VIEW)
-    {
+    if !on_editor_thread() || study_running() || app().view.get() == PLAN_VIEW {
         return false;
     }
-    let mut s: ShadowSheet = ShadowSheet {
-        fw: width,
-        fh: height,
-        labels: labels,
-        ..Default::default()
-    };
-    s.count = daylight_frames(
-        day_at(PlanRef::from_raw(plan()).settings(), PlanRef::from_raw(sun)),
-        &mut s.times,
-    ) as i32;
-    if s.count < 1 {
-        return false;
-    }
-    if separate {
-        s.width = width;
-        s.height = height;
-        if !prepare_sequence(&raw mut s, path, sun) {
-            return finish_sequence(&raw mut s, false);
-        }
-    } else {
-        s.columns = fmin(4.0f64, ceil(sqrt(s.count as f64))) as i32;
-        let rows: i32 = ((s.count + s.columns) - 1) / s.columns;
-        s.width = s.columns * (s.fw + STUDY_PADDING) + STUDY_PADDING;
-        s.height = STUDY_HEADER + rows * (s.fh + STUDY_PADDING) + STUDY_PADDING;
-        if (s.width as usize) * (s.height as usize) > 64000000usize || s.height > 16384 {
-            return false;
-        }
-    }
-    let Some(next) = Study::from_sun(PlanRef::from_raw(sun)) else {
+    let Some(mut sheet) = ShadowSheet::prepare(
+        path,
+        unsafe { PlanRef::from_raw(plan()) },
+        sun,
+        width,
+        height,
+        labels,
+        separate,
+    ) else {
         return false;
     };
-    let next = Rc::new(next);
-    STUDY.set(Some(next.clone()));
-    let mut ok: bool = sheet_header(&raw mut s, sun);
-    if (ok as i32) != 0 && !app().main.get().is_null() {
-        ok = native_dialog(
-            app().instance.get(),
-            (204u16 as u64) as *mut u16,
-            app().main.get(),
-            sheet_progress,
-            &raw mut s as i64,
-        ) == 1i64;
+    if study_running() || !sheet.mark.current() || !sheet.view.current() {
+        return false;
+    }
+    let study = sheet.study.clone();
+    STUDY.set(Some(study.clone()));
+    let main = app().main.get();
+    let ok = if main.is_null() {
+        let cancel = Cell::new(false);
+        while !sheet.complete() && unsafe { sheet.next(&cancel) } {}
+        sheet.save(path)
     } else {
-        while ((ok as i32) != 0 && s.done < s.count) {
-            ok = sheet_frame(&raw mut s);
+        let progress = Rc::new(StudyProgress {
+            job: Cell::new(Some(sheet)),
+            cancelled: Cell::new(false),
+            ended: Cell::new(false),
+        });
+        let callback = progress.clone();
+        let result = unsafe {
+            run_dialog(main, 204, move |window, msg, wp, _| {
+                callback.message(window, msg, wp)
+            })
+        };
+        progress.cancelled.get()
+            || (result == 1 && progress.job.take().is_some_and(|job| job.save(path)))
+    };
+    if study.current() {
+        unsafe {
+            solar_stop();
         }
     }
-    if separate {
-        ok = finish_sequence(
-            &raw mut s,
-            (ok as i32) != 0 && s.done == s.count && !s.cancelled,
-        );
-    } else if ok {
-        ok = (s.done == s.count
-            && GdiFlush() != 0
-            && (save_picture(path, s.pixels, s.width, s.height, null_mut::<Json>()) as i32) != 0);
-    }
-    if !s.old.is_null() {
-        SelectObject(s.dc, s.old);
-    }
-    if !s.dc.is_null() {
-        DeleteDC(s.dc);
-    }
-    if !s.bitmap.is_null() {
-        DeleteObject(s.bitmap);
-    }
-    if !s.title.is_null() {
-        DeleteObject(s.title);
-    }
-    if !s.label.is_null() {
-        DeleteObject(s.label);
-    }
-    if !s.border.is_null() {
-        DeleteObject(s.border);
-    }
-    if next.current() {
-        solar_stop();
-    }
-    return (ok as i32) != 0 || (s.cancelled as i32) != 0;
+    ok
 }
 
+/// # Safety
+/// The path must be terminated and the clock readable until copied.
+/// Run on the editor thread with a live drawing and render context.
 #[no_mangle]
 pub unsafe extern "C" fn study_sheet(
     path: *mut u16,
@@ -3299,193 +3312,185 @@ pub unsafe extern "C" fn study_sheet(
     h: i32,
     labels: bool,
 ) -> bool {
-    return render_study(path, sun, w, h, labels, false);
+    let Some(path) = (unsafe { DrawingPath::from_native(path) }) else {
+        return false;
+    };
+    let Some(clock) = unsafe { PlanRef::from_raw(sun) }.duplicate() else {
+        return false;
+    };
+    unsafe { render_study(&path, clock.view(), w, h, labels, false) }
 }
 
+/// # Safety
+/// The base name must be terminated and the clock readable until copied.
+/// Run on the editor thread with a live drawing and render context.
 #[no_mangle]
 pub unsafe extern "C" fn study_images(base: *mut u16, sun: *mut Json, w: i32, h: i32) -> bool {
-    return render_study(base, sun, w, h, false, true);
+    let Some(base) = (unsafe { DrawingPath::from_native(base) }) else {
+        return false;
+    };
+    let Some(clock) = unsafe { PlanRef::from_raw(sun) }.duplicate() else {
+        return false;
+    };
+    unsafe { render_study(&base, clock.view(), w, h, false, true) }
 }
 
 unsafe extern "C" fn study_output_fields(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
-    context;
-    enable_inspector_field(
-        h,
-        c"labels".as_ptr().cast_mut(),
-        !is(
-            changes,
-            c"output".as_ptr().cast_mut(),
-            c"sequence".as_ptr().cast_mut(),
-        ),
-    );
+    let Some(ui) = InspectorUpdate::for_edit(h, changes, context) else {
+        return;
+    };
+    if let Some(labels) = ui.edit(|edits| !edits.view().is(c"output", c"sequence")) {
+        ui.enable(c"labels", labels);
+    }
 }
 
-unsafe fn save_study_images(current: *mut Json) {
-    let tracing = mode_command(active_render_settings().view()) == R_PBR;
-    if tracing {
-        notice(wide_ptr!(
-            "Choose a rendering technique other than Physically Based for a shadow study."
-        ));
+fn study_dimensions(sun: PlanRef<'_>, view_width: i32, view_height: i32) -> (i32, i32) {
+    let width = sun.number(c"width", 640.) as i32;
+    let mut height = sun.num(c"height") as i32;
+    if height == 0 {
+        let ratio = if view_width > 0 && view_height > 0 {
+            f64::from(view_height) / f64::from(view_width)
+        } else {
+            9. / 16.
+        };
+        height = clamp((f64::from(width) * ratio).round(), 40., 4096.) as i32;
+    }
+    (width, height)
+}
+
+/// # Safety
+/// Called on the UI thread. Prompt using an independent copy of the
+/// original study time, never a pointer into playback or the live drawing.
+unsafe fn save_study_images(current: Option<json::Owned>) {
+    let Some(mark) = DrawingMark::capture() else {
+        return;
+    };
+    let view = ViewMark::capture();
+    if mode_command(unsafe { active_render_settings() }.view()) == R_PBR {
+        unsafe {
+            notice(wide_ptr!(
+                "Choose a rendering technique other than Physically Based for a shadow study."
+            ));
+        }
         return;
     }
-    let sun: *mut Json = copy(if !current.is_null() {
-        current
-    } else {
-        get(settings(plan()), c"sun".as_ptr().cast_mut())
-    });
-    unset(sun, c"output".as_ptr().cast_mut());
-    unset(sun, c"width".as_ptr().cast_mut());
-    unset(sun, c"height".as_ptr().cast_mut());
-    unset(sun, c"labels".as_ptr().cast_mut());
-    let mut fields: [Setting; 7] = [
-        Setting {
-            page: wide_ptr!("Study"),
-            path: c"date".as_ptr().cast_mut(),
-            label: wide_ptr!("Date (YYYY-MM-DD)"),
-            type_: LABEL,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Study"),
-            path: c"output".as_ptr().cast_mut(),
-            label: wide_ptr!("Output"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"sheet=Single PNG sheet|sequence=Separate PNG images"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Study"),
-            path: c"width".as_ptr().cast_mut(),
-            label: wide_ptr!("Frame width (pixels)"),
-            type_: INTEGER,
-            initial: 640.0f64,
-            min: 160.0f64,
-            max: 4096.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Study"),
-            path: c"height".as_ptr().cast_mut(),
-            label: wide_ptr!("Height (0 for view ratio)"),
-            type_: INTEGER,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 4096.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Study"),
-            path: c"labels".as_ptr().cast_mut(),
-            label: wide_ptr!("Label each frame on the sheet"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Study"),
-            path: c"info".as_ptr().cast_mut(),
-            label: wide_ptr!("Sheet limit"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"1920 px per frame, 64 megapixels total"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Study"),
-            path: c"sequenceInfo".as_ptr().cast_mut(),
-            label: wide_ptr!("Separate image limits"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"4096 px per side, 512 MiB total".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Save Shadow Study Images"),
-        target: sun,
-        fields: &raw mut fields as *mut Setting,
-        count: ((size_of::<[Setting; 7]>() / size_of::<Setting>()) as i32),
-        on_edit: Some(study_output_fields),
-        ..Default::default()
+    let Some(mut sun) = current.or_else(|| {
+        unsafe { PlanRef::from_raw(plan()) }
+            .settings()
+            .field(c"sun")
+            .duplicate()
+    }) else {
+        return;
     };
-    let path: *mut u16 = file_buffer();
-    wcscpy(path, wide_ptr!("Shadow study"));
-    'cycle1: while inspect_settings(&raw mut ui) {
-        let separate: bool = is(
-            sun,
-            c"output".as_ptr().cast_mut(),
-            c"sequence".as_ptr().cast_mut(),
-        );
-        let w: i32 = number(sun, c"width".as_ptr().cast_mut(), 640.0f64) as i32;
-        let mut h: i32 = num(sun, c"height".as_ptr().cast_mut()) as i32;
-        if h == 0 {
-            h = clamp(
-                round(
-                    (w as f64)
-                        * (if app().width.get() > 0 && app().height.get() > 0 {
-                            ((app().height.get() as f64) / (app().width.get() as f64))
-                        } else {
-                            (9.0f64 / 16.0f64)
-                        }),
-                ),
-                40.0f64,
-                4096.0f64,
-            ) as i32;
-        }
-        if calendar(PlanRef::from_raw(sun)).is_none() || h < 40 || (!separate && w > 1920) {
-            notice(wide_ptr!("Enter a valid date. Use a frame height of 40 pixels or more, and up to 1920 pixels wide for a sheet."));
-            {
-                continue 'cycle1;
-            }
-        }
-        if !select_file(
-            path,
-            true,
-            wide_ptr!("png"),
-            wide_ptr!("PNG images\0*.png\0\0"),
-        ) {
-            break 'cycle1;
-        }
-        if app().view.get() == PLAN_VIEW {
-            show_view(ORBIT_VIEW);
-        }
-        if app().view.get() == PLAN_VIEW {
-            break 'cycle1;
-        }
-        let mut ok: bool = false;
-        if separate {
-            let ext: *mut u16 = wcsrchr(path, 46u16);
-            if !ext.is_null() && _wcsicmp(ext, wide_ptr!(".png")) == 0 {
-                (*ext) = 0u16;
-            }
-            ok = study_images(path, sun, w, h);
-        } else {
-            ok = study_sheet(
-                path,
-                sun,
-                w,
-                h,
-                option(sun, c"labels".as_ptr().cast_mut(), true),
-            );
-        }
-        if !ok {
-            notice(wide_ptr!("Could not finish the shadow study. Check the location and image size. For separate images use a new filename."));
-        }
-        break 'cycle1;
+    for name in [c"output", c"width", c"height", c"labels"] {
+        sun.edit().unset(name);
     }
-    free(path as *mut c_void);
-    drop(sun);
+    let mut fields = InspectorFields::default();
+    fields.add(
+        wide_str!("Study"),
+        c"date",
+        wide_str!("Date (YYYY-MM-DD)"),
+        LABEL,
+    );
+    fields
+        .add(wide_str!("Study"), c"output", wide_str!("Output"), CHOICE)
+        .options(c"sheet=Single PNG sheet|sequence=Separate PNG images");
+    fields
+        .add(
+            wide_str!("Study"),
+            c"width",
+            wide_str!("Frame width (pixels)"),
+            INTEGER,
+        )
+        .range(640., 160., 4096.);
+    fields
+        .add(
+            wide_str!("Study"),
+            c"height",
+            wide_str!("Height (0 for view ratio)"),
+            INTEGER,
+        )
+        .range(0., 0., 4096.);
+    fields
+        .add(
+            wide_str!("Study"),
+            c"labels",
+            wide_str!("Label each frame on the sheet"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Study"),
+            c"info",
+            wide_str!("Sheet limit"),
+            READ_FIELD,
+        )
+        .options(c"1920 px per frame, 64 megapixels total");
+    fields
+        .add(
+            wide_str!("Study"),
+            c"sequenceInfo",
+            wide_str!("Separate image limits"),
+            READ_FIELD,
+        )
+        .options(c"4096 px per side, 512 MiB total");
+    let active = || mark.current() && view.current() && !study_running();
+    while active() {
+        let options = Inspector {
+            on_edit: Some(study_output_fields),
+            ..Default::default()
+        };
+        if !unsafe { fields.edit_using(wide_str!("Save Shadow Study Images"), &mut sun, options) }
+            || !active()
+        {
+            return;
+        }
+        let sun = sun.view();
+        let separate = sun.is(c"output", c"sequence");
+        let (w, h) = study_dimensions(sun, app().width.get(), app().height.get());
+        if calendar(sun).is_none() || h < 40 || (!separate && w > 1920) {
+            unsafe {
+                notice(wide_ptr!("Enter a valid date. Use a frame height of 40 pixels or more, and up to 1920 pixels wide for a sheet."));
+            }
+            continue;
+        }
+        let Some(mut path) = (unsafe {
+            choose_file(
+                wide_content(wide_str!("Shadow study")),
+                true,
+                "png",
+                "PNG images\0*.png\0",
+            )
+        }) else {
+            return;
+        };
+        if !active() {
+            return;
+        }
+        if separate && path.has_extension(".png") {
+            let Some(base) = DrawingPath::new(&path.units()[..path.units().len() - 4]) else {
+                return;
+            };
+            path = base;
+        }
+        if app().view.get() == PLAN_VIEW {
+            unsafe {
+                show_view(ORBIT_VIEW);
+            }
+        }
+        if !mark.current() || app().view.get() == PLAN_VIEW || study_running() {
+            return;
+        }
+        if !unsafe { render_study(&path, sun, w, h, sun.option(c"labels", true), separate) }
+            && mark.current()
+        {
+            unsafe {
+                notice(wide_ptr!("Could not finish the shadow study. Check the location and image size. For separate images use a new filename."));
+            }
+        }
+        break;
+    }
 }
 
 /// # Safety
@@ -3501,12 +3506,12 @@ unsafe fn export_study() {
         }
         if mark.current() && !study_running() {
             unsafe {
-                save_study_images(null_mut());
+                save_study_images(None);
             }
         }
         return;
     };
-    let Some(mut clock) = study.snapshot() else {
+    let Some(clock) = study.snapshot() else {
         return;
     };
     let resume = study.playing();
@@ -3514,7 +3519,7 @@ unsafe fn export_study() {
         return;
     }
     unsafe {
-        save_study_images(clock.as_mut_ptr());
+        save_study_images(Some(clock));
     }
     if !mark.current() || study_running() || study.window().is_none() {
         return;
@@ -3863,6 +3868,51 @@ pub unsafe extern "C" fn solar_command(cmd: i32) -> bool {
 #[cfg(test)]
 mod calendar_tests {
     use super::*;
+    #[test]
+    fn study_sizes_bound_every_frame_before_allocating_a_bitmap() {
+        for count in 1..=24 {
+            let size = StudySize::new(160, 92, count, false).unwrap();
+            for i in 0..count {
+                let r = size.frame(i, false).unwrap();
+                assert!(
+                    r.left >= 12
+                        && r.top >= 56
+                        && r.right <= size.width - 12
+                        && r.bottom <= size.height - 12
+                );
+                assert_eq!((r.right - r.left, r.bottom - r.top), (160, 92));
+            }
+            assert!(size.frame(count, false).is_none());
+        }
+        for (w, h, n) in [
+            (160, 92, 0),
+            (160, 92, 25),
+            (1920, 4096, 24),
+            (1921, 40, 1),
+            (160, 39, 1),
+        ] {
+            assert!(StudySize::new(w, h, n, false).is_none());
+        }
+        assert!(StudySize::new(4096, 4096, 24, true).is_some());
+        assert!(StudySize::new(4097, 1, 1, true).is_none());
+        assert!(StudySize::new(i32::MAX, i32::MAX, 24, true).is_none());
+    }
+
+    #[test]
+    fn study_filenames_preserve_utf16_and_reject_overlong_paths() {
+        let base = DrawingPath::new(&[65, 0xd801]).unwrap();
+        let day = (2024, 2, 29);
+        let path = hourly_path(&base, day, 65).unwrap();
+        assert_eq!(&path.units()[..2], base.units());
+        assert_eq!(
+            String::from_utf16(&path.units()[2..]).unwrap(),
+            "-2024-02-29-0105.png"
+        );
+        assert!(hourly_path(&base, day, 1440).is_none());
+        let long = DrawingPath::new(&vec![65; DRAWING_PATH_UNITS - 1]).unwrap();
+        assert!(hourly_path(&long, day, 0).is_none());
+    }
+
     #[test]
     fn study_clock_keeps_typed_picker_state_and_handles_leap_years() {
         let original = json::Owned::from_bytes(br#"{"date":"2024-02-29","minutes":801}"#).unwrap();

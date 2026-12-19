@@ -415,6 +415,46 @@ impl TextRun<'_> {
         (ok != 0).then_some(result)
     }
 
+    pub(crate) fn line_label(&mut self, mut bounds: tagRECT, ink: u32, text: &[u16]) -> bool {
+        let Ok(count) = i32::try_from(text.len()) else {
+            return false;
+        };
+        let dc = self.saved.handle.as_ptr();
+        // SAFETY: a single left-aligned line with ellipsis. No string
+        // modification flag is set. The saved DC scopes both settings.
+        unsafe {
+            SetBkMode(dc, 1);
+            SetTextColor(dc, ink);
+            DrawTextW(
+                dc,
+                text.as_ptr().cast_mut(),
+                count,
+                &mut bounds,
+                4 | 32 | 2048 | 32768,
+            ) > 0
+        }
+    }
+
+    pub(crate) fn opaque(&self, at: tagPOINT, mut background: tagRECT, text: &[u16]) -> bool {
+        let Ok(count) = u32::try_from(text.len()) else {
+            return false;
+        };
+        // SAFETY: ETO_OPAQUE reads the local rectangle. No spacing
+        // array is supplied and the count is in UTF-16 code units.
+        unsafe {
+            ExtTextOutW(
+                self.saved.handle.as_ptr(),
+                at.x,
+                at.y,
+                2,
+                &mut background,
+                text.as_ptr().cast_mut(),
+                count,
+                null_mut(),
+            ) != 0
+        }
+    }
+
     pub(crate) fn draw(&self, at: tagPOINT, text: &[u16]) -> bool {
         let Ok(n) = i32::try_from(text.len()) else {
             return false;
