@@ -141,16 +141,6 @@ pub unsafe extern "C" fn pdf_name(path: *mut u16, layout: *mut Json, page: *mut 
     put_wide(path, DRAWING_PATH_UNITS, name.units());
 }
 
-struct PdfCursor(*mut c_void);
-impl Drop for PdfCursor {
-    fn drop(&mut self) {
-        // SAFETY: the cursor was displaced on this thread for one save.
-        unsafe {
-            SetCursor(self.0);
-        }
-    }
-}
-
 unsafe fn save_pages(
     h: *mut c_void,
     layout: *mut Json,
@@ -176,7 +166,7 @@ unsafe fn save_pages(
         return;
     };
     let ok = StagedFile::create(&path).is_some_and(|out| {
-        let _cursor = PdfCursor(SetCursor(LoadCursorW(null_mut(), 32514usize as *mut u16)));
+        let _cursor = WaitCursor::enter();
         let written = pdf_pages(out.stream(), layout, order, style);
         out.finish(written)
     });
@@ -3590,10 +3580,7 @@ unsafe fn send_layout_view(owner: *mut c_void, cmd: i32) {
             warning(owner, wide_ptr!("A page can hold up to 2,048 items."));
             break 'to_done;
         }
-        let cursor: *mut c_void = SetCursor(LoadCursorW(
-            null_mut::<c_void>(),
-            (32514u16 as u64) as *mut u16,
-        ));
+        let cursor_guard = WaitCursor::enter();
         let mut ok: bool = false;
         if all {
             ok = sheet_elevations(
@@ -3618,7 +3605,7 @@ unsafe fn send_layout_view(owner: *mut c_void, cmd: i32) {
                 free_position(layout, s, o);
             }
         }
-        SetCursor(cursor);
+        std::mem::drop(cursor_guard);
         if !ok {
             warning(
                 owner,
@@ -4141,9 +4128,9 @@ if  choice == 2  {
 return;
 }
 let first: i32 =  if  choice == 6  { 0 } else { count(a) } ;
-let cursor: *mut c_void = SetCursor(LoadCursorW(null_mut::<c_void>(),  ( 32514u16  as u64) as *mut u16 ));
+let cursor_guard=WaitCursor::enter();
 let ok: bool = default_pages(layout,  choice == 6 );
-SetCursor(cursor);
+std::mem::drop(cursor_guard);
 if !ok {
 warning(h, wide_ptr!("Could not create all pages. Check that the plan has drawable objects and room for the new pages."));
 return;
@@ -4235,11 +4222,11 @@ add_table(e);
 },
 LY_UPDATE | LY_LIVE | LY_PLOTS | LY_REFRESH_ONE => {
 {
-let cursor: *mut c_void = SetCursor(LoadCursorW(null_mut::<c_void>(),  ( 32514u16  as u64) as *mut u16 ));
+let cursor_guard=WaitCursor::enter();
 if  (if  cmd == LY_REFRESH_ONE  { (!refresh_plot(o) as i32) } else { (!update_plots(layout, cmd) as i32) }) != 0  {
 warning(h, wide_ptr!("One or more views could not be updated. Check their camera links."));
 }
-SetCursor(cursor);
+std::mem::drop(cursor_guard);
 break 'cases1;
 }
 },
@@ -5455,7 +5442,7 @@ unsafe extern "C" fn canvas_proc(
             }
             32 => {
                 if ((((lp as u64) & 65535u64) as u16) as i32) == 1 {
-                    let mut shape: *mut u16 = (32512u16 as u64) as *mut u16;
+                    let mut shape = SystemCursor::Arrow;
                     let mut pt: tagPOINT = tagPOINT::default();
                     GetCursorPos(&raw mut pt);
                     ScreenToClient(h, &raw mut pt);
@@ -5464,26 +5451,29 @@ unsafe extern "C" fn canvas_proc(
                         || (*e).gesture == PAN_PAGE
                         || (*e).gesture == PAN_VIEWPORT
                     {
-                        shape = (32649u16 as u64) as *mut u16;
+                        shape = SystemCursor::Hand;
                     } else if (*e).tool != LY_SELECT || ((*e).placing as i32) != 0 {
-                        shape = (32515u16 as u64) as *mut u16;
+                        shape = SystemCursor::Cross;
                     } else {
                         let handle: i32 = grip_at(e, pos);
                         if handle >= 0 {
-                            const GRIPS: [*mut u16; 8] = [
-                                (32642u16 as u64) as *mut u16,
-                                (32643u16 as u64) as *mut u16,
-                                (32642u16 as u64) as *mut u16,
-                                (32643u16 as u64) as *mut u16,
-                                (32645u16 as u64) as *mut u16,
-                                (32644u16 as u64) as *mut u16,
-                                (32645u16 as u64) as *mut u16,
-                                (32644u16 as u64) as *mut u16,
+                            const GRIPS: [SystemCursor; 8] = [
+                                SystemCursor::NorthWest,
+                                SystemCursor::NorthEast,
+                                SystemCursor::NorthWest,
+                                SystemCursor::NorthEast,
+                                SystemCursor::Vertical,
+                                SystemCursor::Horizontal,
+                                SystemCursor::Vertical,
+                                SystemCursor::Horizontal,
                             ];
                             shape = if (two_point_item(primary(e)) as i32) != 0 {
-                                ((32515u16 as u64) as *mut u16)
+                                SystemCursor::Cross
                             } else {
-                                GRIPS[handle as usize]
+                                GRIPS
+                                    .get(handle as usize)
+                                    .copied()
+                                    .unwrap_or(SystemCursor::Arrow)
                             };
                         } else if sheet_hit(
                             (*e).layout,
@@ -5493,13 +5483,13 @@ unsafe extern "C" fn canvas_proc(
                         ) >= 0
                         {
                             shape = if (held(18) as i32) != 0 {
-                                ((32649u16 as u64) as *mut u16)
+                                SystemCursor::Hand
                             } else {
-                                ((32646u16 as u64) as *mut u16)
+                                SystemCursor::Move
                             };
                         }
                     }
-                    SetCursor(LoadCursorW(null_mut::<c_void>(), shape));
+                    shape.show();
                     return 1i64;
                 }
             }

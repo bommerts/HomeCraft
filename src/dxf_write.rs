@@ -1765,16 +1765,13 @@ pub unsafe extern "C" fn export_drawing(command: i32) -> bool {
                     wide_ptr!("AutoCAD DXF (*.dxf)\0*.dxf\0")
                 },
             ) {
-                let previous: *mut c_void = SetCursor(LoadCursorW(
-                    null_mut::<c_void>(),
-                    (32514u16 as u64) as *mut u16,
-                ));
+                let cursor_guard = WaitCursor::enter();
                 ok = (if (dwg as i32) != 0 {
                     (save_dwg(&raw mut converter as *mut u16, path, options) as i32)
                 } else {
                     (save_dxf(path, options) as i32)
                 }) != 0;
-                SetCursor(previous);
+                std::mem::drop(cursor_guard);
             }
             free(path as *mut c_void);
         }

@@ -157,7 +157,7 @@ impl WalkPointer {
         {
             return None;
         }
-        unsafe { SetCursor(null_mut()) };
+        SystemCursor::hide();
         lease.hidden = true;
         (WALK_CANCEL.get() == epoch).then_some(lease)
     }
@@ -173,7 +173,7 @@ impl Drop for WalkPointer {
                 ReleaseCapture();
             }
             if self.hidden {
-                SetCursor(LoadCursorW(null_mut(), 32512usize as *mut u16));
+                SystemCursor::Arrow.show();
             }
         }
     }

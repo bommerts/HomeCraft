@@ -3000,16 +3000,13 @@ unsafe fn choose_model_path(o: *mut Json, converter: *mut u16) -> bool {
             free(mtl as *mut c_void);
         }
         if (ok as i32) != 0 && (write as i32) != 0 {
-            let before: *mut c_void = SetCursor(LoadCursorW(
-                null_mut::<c_void>(),
-                (32514u16 as u64) as *mut u16,
-            ));
+            let cursor_guard = WaitCursor::enter();
             ok = (if (dwg as i32) != 0 {
                 (save_dwg(converter, path, o) as i32)
             } else {
                 (save_model(path, o) as i32)
             }) != 0;
-            SetCursor(before);
+            std::mem::drop(cursor_guard);
         }
     }
     free(path as *mut c_void);

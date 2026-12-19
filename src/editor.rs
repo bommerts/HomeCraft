@@ -5726,11 +5726,9 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
         let mut hit: *mut Json = pick(app().mouse.get());
         app().last_click.set(app().mouse.get());
         app().have_click.set(true);
-        let mut grips: PlanGrips = plan_grips();
-        let mut special: i32 = grip_hit(&raw mut grips, app().mouse.get());
-        if special == 0 && selection_count() == 1 {
-            special = selected_dimension_handle(app().mouse.get());
-        }
+        let grips = plan_grips();
+        // The record and its selected-object views expire before capture.
+        let mut special = handle_at(&grips, app().mouse.get());
         if special == 0 && selection_count() == 1 {
             special = selected_grip(app().sel.get(), app().mouse.get());
         }

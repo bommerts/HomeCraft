@@ -1,4 +1,95 @@
 use crate::*;
+
+/// Stock cursors are shared Windows resources. The resource numbers are
+/// also the values required by the native grip_cursor interface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum SystemCursor {
+    Arrow = 32512,
+    Text = 32513,
+    Wait = 32514,
+    Cross = 32515,
+    NorthWest = 32642,
+    NorthEast = 32643,
+    Horizontal = 32644,
+    Vertical = 32645,
+    Move = 32646,
+    Forbidden = 32648,
+    Hand = 32649,
+}
+impl SystemCursor {
+    pub(crate) fn resource(self) -> *mut u16 {
+        self as usize as *mut u16
+    }
+
+    pub fn load(self) -> *mut c_void {
+        // SAFETY: the null module accepts these shared system identifiers.
+        // Windows owns the returned cursor, including while a class uses it.
+        unsafe { LoadCursorW(null_mut(), self.resource()) }
+    }
+    pub fn show(self) {
+        if on_editor_thread() {
+            let handle = self.load();
+            if !handle.is_null() {
+                // SAFETY: this is the system cursor just loaded on this thread.
+                unsafe { SetCursor(handle) };
+            }
+        }
+    }
+    pub fn hide() {
+        if on_editor_thread() {
+            // SAFETY: a null cursor temporarily hides the pointer during a walk.
+            unsafe { SetCursor(null_mut()) };
+        }
+    }
+}
+
+/// Keep changes local to the editor thread, including a nested save. If
+/// a nested window has installed its own cursor, leave that choice intact.
+#[must_use]
+pub struct WaitCursor {
+    active: *mut c_void,
+    previous: *mut c_void,
+}
+impl WaitCursor {
+    pub fn enter() -> Self {
+        let active = if on_editor_thread() {
+            SystemCursor::Wait.load()
+        } else {
+            null_mut()
+        };
+        let previous = if active.is_null() {
+            null_mut()
+        } else {
+            // SAFETY: shared system cursor. The previous cursor may be hidden.
+            unsafe { SetCursor(active) }
+        };
+        Self { active, previous }
+    }
+}
+impl Drop for WaitCursor {
+    fn drop(&mut self) {
+        // SAFETY: the handles keep the guard on the original thread. The
+        // editor installs only system cursors or the hidden cursor.
+        if !self.active.is_null() && unsafe { GetCursor() } == self.active {
+            unsafe { SetCursor(self.previous) };
+        }
+    }
+}
+
+#[test]
+fn cursor_changes_do_nothing_off_the_editor_thread() {
+    std::thread::spawn(|| {
+        assert!(!on_editor_thread());
+        let guard = WaitCursor::enter();
+        assert!(guard.active.is_null() && guard.previous.is_null());
+        SystemCursor::Cross.show();
+        SystemCursor::hide();
+    })
+    .join()
+    .unwrap();
+}
+
 /// # Safety
 /// The owner belongs to this thread. The text must be terminated and
 /// readable until copied, before clipboard callbacks begin.
@@ -696,14 +787,12 @@ pub unsafe extern "C" fn sash_default(
     width: bool,
 ) -> i64 {
     if msg == 32u32 {
-        SetCursor(LoadCursorW(
-            null_mut::<c_void>(),
-            if (width as i32) != 0 {
-                ((32644u16 as u64) as *mut u16)
-            } else {
-                ((32645u16 as u64) as *mut u16)
-            },
-        ));
+        if width {
+            SystemCursor::Horizontal
+        } else {
+            SystemCursor::Vertical
+        }
+        .show();
         return 1i64;
     }
     if msg == 15u32 {

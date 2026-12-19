@@ -2350,10 +2350,7 @@ unsafe extern "C" fn tab_proc(
         }
         if book.dragging.get() {
             tab_hover(h, hit_tab(h, pt), pt);
-            SetCursor(LoadCursorW(
-                null_mut::<c_void>(),
-                (32644u16 as u64) as *mut u16,
-            ));
+            SystemCursor::Horizontal.show();
             return 0i64;
         }
     }

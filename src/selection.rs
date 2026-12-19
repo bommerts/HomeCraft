@@ -3414,140 +3414,229 @@ pub unsafe extern "C" fn plan_grips() -> PlanGrips {
     return g;
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn grip_hit(g: *mut PlanGrips, q: V) -> i32 {
-    let mut point_index: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < count((*g).leaders) {
-            {
-                let pts: *mut Json = get(at((*g).leaders, i), c"pts".as_ptr().cast_mut());
-                {
-                    let mut j: i32 = 0;
-                    while j < count(pts) {
-                        {
-                            if (dist(q, xy(at(pts, j))) * tool_zoom()
-                                <= (handle_radius() as f64) + 3.5f64)
-                            {
-                                return LEADER_GRIP + point_index;
-                            }
-                            point_index += 1;
-                        }
-                        j += 1;
-                    }
-                }
+impl PlanGrips {
+    /// Read no more than the inline storage even for a malformed ABI count.
+    pub(crate) fn handles(&self) -> impl Iterator<Item = (i32, V)> + '_ {
+        self.code
+            .iter()
+            .copied()
+            .zip(self.at.iter().copied())
+            .take(usize::try_from(self.n).unwrap_or(0))
+    }
+
+    pub(crate) fn cursor(&self, code: i32, dimension: PlanRef<'_>) -> SystemCursor {
+        if (DIM_GRIP..=DIM_ADD_GRIP).contains(&code) {
+            if code < DIM_LABEL_GRIP || code == DIM_ADD_GRIP {
+                return SystemCursor::Cross;
             }
-            i += 1;
+            if code < DIM_ROTATE_GRIP {
+                return SystemCursor::Move;
+            }
+            if code < DIM_GAP_GRIP {
+                return SystemCursor::Hand;
+            }
+            let axis = dimension_axis(dimension);
+            return resize_cursor(if code < DIM_EXTEND_LOW {
+                perp(axis)
+            } else {
+                axis
+            });
+        }
+        match code {
+            1 | 2 | GRIP_NOTE_TIP | GRIP_CONNECT | GRIP_CURVE_A | GRIP_CURVE_B => {
+                SystemCursor::Cross
+            }
+            GRIP_NOTE_WIDTH => SystemCursor::Horizontal,
+            GRIP_MOVE | GRIP_SITE_REFERENCE | GRIP_SITE_GATE => SystemCursor::Move,
+            GRIP_SWING | GRIP_ROTATE => SystemCursor::Hand,
+            _ if code >= LEADER_GRIP => SystemCursor::Cross,
+            _ => self
+                .handles()
+                .find(|&(id, _)| id == code)
+                .map_or(SystemCursor::Arrow, |(_, point)| {
+                    resize_cursor(sub(point, self.center))
+                }),
         }
     }
-    if !(*g).fence.is_null()
-        && nearest_gate(
-            PlanRef::from_raw((*g).fence),
-            q,
-            gate_radius(PlanRef::from_raw(app().prefs.get()), tool_zoom()),
-        )
-        .is_some()
-    {
-        return GRIP_SITE_GATE;
-    }
-    let mut best: f64 = (handle_radius() as f64) + 3.5f64;
-    let mut code: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < (*g).n {
-            {
-                let diff: V = sub((*g).at[i as usize], q);
-                let distance: f64 = fmax(fabs(diff.x), fabs(diff.y)) * tool_zoom();
-                if distance <= best {
-                    best = distance;
-                    code = (*g).code[i as usize];
-                }
-            }
-            i += 1;
-        }
-    }
-    return code;
 }
 
+fn resize_cursor(direction: V) -> SystemCursor {
+    let sector =
+        floor(atan2(direction.y, direction.x) * 4. / std::f64::consts::PI + 0.5 + 4.) as i32 & 3;
+    match sector {
+        0 => SystemCursor::Horizontal,
+        1 => SystemCursor::NorthWest,
+        2 => SystemCursor::Vertical,
+        _ => SystemCursor::NorthEast,
+    }
+}
+
+/// A native grip record also borrows the selected object's fence and note
+/// leaders. Keep those views local to the input dispatch, never a drag.
+struct GripView<'a> {
+    grips: &'a PlanGrips,
+    leaders: PlanRef<'a>,
+    fence: PlanRef<'a>,
+}
+
+impl<'a> GripView<'a> {
+    /// # Safety
+    /// Use a freshly generated record or a native record whose two
+    /// optional trees remain readable for this borrow.
+    unsafe fn read(grips: &'a PlanGrips) -> Self {
+        Self {
+            grips,
+            leaders: unsafe { PlanRef::from_raw(grips.leaders) },
+            fence: unsafe { PlanRef::from_raw(grips.fence) },
+        }
+    }
+
+    fn hit(&self, q: V, prefs: PlanRef<'_>, zoom: f64) -> i32 {
+        let mut best = f64::from(grip_radius(prefs)) + 3.5;
+        let leaders = self
+            .leaders
+            .children()
+            .flat_map(|leader| leader.field(c"pts").children());
+        for (index, point) in leaders.enumerate() {
+            if dist(q, point.xy()) * zoom <= best {
+                return i32::try_from(index)
+                    .ok()
+                    .and_then(|n| LEADER_GRIP.checked_add(n))
+                    .unwrap_or(0);
+            }
+        }
+        if !self.fence.is_null() && nearest_gate(self.fence, q, gate_radius(prefs, zoom)).is_some()
+        {
+            return GRIP_SITE_GATE;
+        }
+        let mut hit = 0;
+        for (code, point) in self.grips.handles() {
+            let difference = sub(point, q);
+            let distance = difference.x.abs().max(difference.y.abs()) * zoom;
+            if distance <= best {
+                best = distance;
+                hit = code;
+            }
+        }
+        hit
+    }
+}
+
+/// # Safety
+/// Call during a mouse event with a freshly generated record. The
+/// selection, its nested lists and the editor preferences are live.
+pub(crate) unsafe fn handle_at(grips: &PlanGrips, q: V) -> i32 {
+    let (view, prefs) = unsafe { (GripView::read(grips), PlanRef::from_raw(app().prefs.get())) };
+    let code = view.hit(q, prefs, tool_zoom());
+    if code == 0 && selection_count() == 1 {
+        unsafe { selected_dimension_handle(q) }
+    } else {
+        code
+    }
+}
+
+/// # Safety
+/// Call on the owning editor thread with the active selection, plan,
+/// catalog and preferences live for this synchronous input event.
+pub unsafe fn selection_cursor(q: V) -> Option<SystemCursor> {
+    if !on_editor_thread() {
+        return None;
+    }
+    let grips = unsafe { plan_grips() };
+    let code = if app().drag.get() != 0 {
+        app().handle.get()
+    } else {
+        unsafe { handle_at(&grips, q) }
+    };
+    if !(1..GRIP_END).contains(&code)
+        && code < LEADER_GRIP
+        && !(DIM_GRIP..=DIM_ADD_GRIP).contains(&code)
+    {
+        return None;
+    }
+    let dimension = if (DIM_GAP_GRIP..DIM_ADD_GRIP).contains(&code) {
+        unsafe { PlanRef::from_raw(plan()) }
+            .field(c"dimensions")
+            .resolve_child(app().sel.get())
+    } else {
+        PlanRef::empty()
+    };
+    Some(grips.cursor(code, dimension))
+}
+
+/// # Safety
+/// Lend the initialized record, its optional fence and leader trees and
+/// the editor's current preferences for this synchronous hit test.
+#[no_mangle]
+pub unsafe extern "C" fn grip_hit(g: *mut PlanGrips, q: V) -> i32 {
+    if !editor_available() {
+        return 0;
+    }
+    let Some(grips) = (unsafe { g.as_ref() }) else {
+        return 0;
+    };
+    let (view, prefs) = unsafe { (GripView::read(grips), PlanRef::from_raw(app().prefs.get())) };
+    view.hit(q, prefs, tool_zoom())
+}
+
+/// # Safety
+/// Lend a readable grip record and, for dimension handles, the current
+/// selection on the editor thread. Return a resource number, never text.
 #[no_mangle]
 pub unsafe extern "C" fn grip_cursor(g: *mut PlanGrips, code: i32) -> *mut u16 {
-    if code == 1 || code == 2 {
-        return (32515u16 as u64) as *mut u16;
+    if !editor_available() {
+        return SystemCursor::Arrow.resource();
     }
-    if code >= DIM_GRIP && code <= DIM_ADD_GRIP {
-        if code < DIM_LABEL_GRIP || code == DIM_ADD_GRIP {
-            return (32515u16 as u64) as *mut u16;
-        }
-        if code < DIM_ROTATE_GRIP {
-            return (32646u16 as u64) as *mut u16;
-        }
-        if code < DIM_GAP_GRIP {
-            return (32649u16 as u64) as *mut u16;
-        }
-        let mut axis: V = dim_axis(app().sel.get());
-        if code < DIM_EXTEND_LOW {
-            axis = perp(axis);
-        }
-        let sector: i32 =
-            (floor((atan2(axis.y, axis.x) * 4.0f64) / 3.141592653589793f64 + 0.5f64 + 4.0f64)
-                as i32)
-                & 3;
-        return if sector == 0 {
-            ((32644u16 as u64) as *mut u16)
-        } else {
-            (if sector == 1 {
-                ((32642u16 as u64) as *mut u16)
-            } else {
-                (if sector == 2 {
-                    ((32645u16 as u64) as *mut u16)
-                } else {
-                    ((32643u16 as u64) as *mut u16)
-                })
-            })
-        };
+    let Some(grips) = (unsafe { g.as_ref() }) else {
+        return SystemCursor::Arrow.resource();
+    };
+    let dimension = if (DIM_GAP_GRIP..DIM_ADD_GRIP).contains(&code) {
+        unsafe { PlanRef::from_raw(app().sel.get()) }
+    } else {
+        PlanRef::empty()
+    };
+    grips.cursor(code, dimension).resource()
+}
+
+#[test]
+fn grip_hit_checks_inline_capacity_and_keeps_leader_priority() {
+    let mut grips = PlanGrips {
+        n: i32::MAX,
+        ..Default::default()
+    };
+    grips.code[0] = GRIP_MOVE;
+    grips.code[11] = GRIP_ROTATE;
+    assert_eq!(grips.handles().count(), 12);
+    let leaders =
+        json::Owned::from_bytes(br#"[{"pts":[{"x":-90,"y":-90}]},{"pts":[{"x":0,"y":0}]}]"#)
+            .unwrap();
+    let mut view = GripView {
+        grips: &grips,
+        leaders: leaders.view(),
+        fence: PlanRef::empty(),
+    };
+    assert_eq!(view.hit(v(0., 0.), PlanRef::empty(), 1.), LEADER_GRIP + 1);
+    view.leaders = PlanRef::empty();
+    assert_eq!(view.hit(v(0., 0.), PlanRef::empty(), 1.), GRIP_ROTATE);
+    grips.n = -1;
+    assert_eq!(grips.handles().count(), 0);
+    assert_eq!(
+        grips.cursor(GRIP_CORNER, PlanRef::empty()),
+        SystemCursor::Arrow
+    );
+}
+
+#[test]
+fn resize_cursor_matches_direction_and_is_symmetric() {
+    for (v0, cursor) in [
+        (v(1., 0.), SystemCursor::Horizontal),
+        (v(1., 1.), SystemCursor::NorthWest),
+        (v(0., 1.), SystemCursor::Vertical),
+        (v(-1., 1.), SystemCursor::NorthEast),
+    ] {
+        assert_eq!(resize_cursor(v0), cursor);
+        assert_eq!(resize_cursor(mul(v0, -1.)), cursor);
     }
-    if code == GRIP_NOTE_WIDTH {
-        return (32644u16 as u64) as *mut u16;
-    }
-    if code == GRIP_NOTE_TIP || code >= LEADER_GRIP {
-        return (32515u16 as u64) as *mut u16;
-    }
-    if code == GRIP_CONNECT || code == GRIP_CURVE_A || code == GRIP_CURVE_B {
-        return (32515u16 as u64) as *mut u16;
-    }
-    if code == GRIP_MOVE || code == GRIP_SITE_REFERENCE || code == GRIP_SITE_GATE {
-        return (32646u16 as u64) as *mut u16;
-    }
-    if code == GRIP_SWING || code == GRIP_ROTATE {
-        return (32649u16 as u64) as *mut u16;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < (*g).n {
-            if (*g).code[i as usize] == code {
-                let d: V = sub((*g).at[i as usize], (*g).center);
-                let sector: i32 =
-                    (floor((atan2(d.y, d.x) * 4.0f64) / 3.141592653589793f64 + 0.5f64 + 4.0f64)
-                        as i32)
-                        & 3;
-                return if sector == 0 {
-                    ((32644u16 as u64) as *mut u16)
-                } else {
-                    (if sector == 1 {
-                        ((32642u16 as u64) as *mut u16)
-                    } else {
-                        (if sector == 2 {
-                            ((32645u16 as u64) as *mut u16)
-                        } else {
-                            ((32643u16 as u64) as *mut u16)
-                        })
-                    })
-                };
-            }
-            i += 1;
-        }
-    }
-    return (32512u16 as u64) as *mut u16;
 }
 
 #[no_mangle]

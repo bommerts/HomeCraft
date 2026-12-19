@@ -1654,14 +1654,11 @@ pub unsafe extern "C" fn import_profile() {
     let Some(profile) = profile_folder(&roaming, &wide(name)) else {
         return;
     };
-    let before: *mut c_void = SetCursor(LoadCursorW(
-        null_mut::<c_void>(),
-        (32514u16 as u64) as *mut u16,
-    ));
+    let cursor_guard = WaitCursor::enter();
     let (raw, partial) = earlier_profile(&profile);
     let mut data: ImportData = prepare_import(raw);
     drop(raw);
-    SetCursor(before);
+    std::mem::drop(cursor_guard);
     if count(data.settings) == 0 && data.plans == 0 && data.finishes == 0 && data.defaults == 0 {
         if partial {
             notice(wide_ptr!(

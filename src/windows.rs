@@ -2378,16 +2378,13 @@ unsafe fn open_path(path: &DrawingPath) -> bool {
     } else if path.has_extension(".ifc") {
         let mut skipped: i32 = 0;
         let mut summary: [u16; 2048] = [0; 2048];
-        let previous: *mut c_void = SetCursor(LoadCursorW(
-            null_mut::<c_void>(),
-            (32514u16 as u64) as *mut u16,
-        ));
+        let cursor_guard = WaitCursor::enter();
         let p: *mut Json = read_ifc_details(
             path.as_ptr(),
             &raw mut skipped,
             &raw mut summary as *mut u16,
         );
-        SetCursor(previous);
+        std::mem::drop(cursor_guard);
         if p.is_null() {
             notice(wide_ptr!(
                 "No supported building geometry found. Use an uncompressed IFC file up to 32 MB."
@@ -3094,7 +3091,7 @@ unsafe extern "C" fn canvas_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
             32 => {
                 if ((((lp as u64) & 65535u64) as u16) as i32) == 1 {
                     if h == app().gl.get() && (walker_locked() as i32) != 0 {
-                        SetCursor(null_mut::<c_void>());
+                        SystemCursor::hide();
                         return 1i64;
                     }
                     if h == app().canvas.get()
@@ -3104,69 +3101,43 @@ unsafe extern "C" fn canvas_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
                     {
                         let mut at0: tagPOINT = tagPOINT::default();
                         if GetCursorPos(&raw mut at0) != 0 && ScreenToClient(h, &raw mut at0) != 0 {
-                            let mut grips: PlanGrips = plan_grips();
-                            let mut code: i32 = if app().drag.get() != 0 {
-                                app().handle.get()
-                            } else {
-                                grip_hit(&raw mut grips, world(v(at0.x as f64, at0.y as f64)))
-                            };
-                            if code == 0 && app().drag.get() == 0 && selection_count() == 1 {
-                                code =
-                                    selected_dimension_handle(world(v(at0.x as f64, at0.y as f64)));
-                            }
-                            if (code >= 1 && code < GRIP_END)
-                                || code >= LEADER_GRIP
-                                || (code >= DIM_GRIP && code <= DIM_ADD_GRIP)
-                            {
-                                SetCursor(LoadCursorW(
-                                    null_mut::<c_void>(),
-                                    grip_cursor(&raw mut grips, code),
-                                ));
-                                return 1i64;
+                            let q = world(v(at0.x as f64, at0.y as f64));
+                            if let Some(cursor) = selection_cursor(q) {
+                                cursor.show();
+                                return 1;
                             }
                         }
                     }
-                    if h == app().gl.get() && (solar_drag(app().mouse_nav.get()) as i32) != 0 {
-                        SetCursor(LoadCursorW(
-                            null_mut::<c_void>(),
-                            if app().mouse_nav.get() == R_ROTATE {
-                                ((32644u16 as u64) as *mut u16)
-                            } else {
-                                ((32515u16 as u64) as *mut u16)
-                            },
-                        ));
-                        return 1i64;
-                    }
-                    if h == app().gl.get()
+                    let gl = h == app().gl.get();
+                    let tool = app().tool.get();
+                    let variant = app().variant.get();
+                    let cursor = if gl && solar_drag(app().mouse_nav.get()) {
+                        if app().mouse_nav.get() == R_ROTATE {
+                            SystemCursor::Horizontal
+                        } else {
+                            SystemCursor::Cross
+                        }
+                    } else if gl
                         && (section_tool() != 0
                             || app().click_nav.get() != 0
-                            || (camera_placement(app().tool.get()) as i32) != 0
-                            || app().variant.get() == WALL_REGION
-                            || app().variant.get() == MOLD_REPLACE)
+                            || camera_placement(tool)
+                            || matches!(variant, WALL_REGION | MOLD_REPLACE))
                     {
-                        SetCursor(LoadCursorW(
-                            null_mut::<c_void>(),
-                            if section_tool() == TEXT_TOOL {
-                                ((32513u16 as u64) as *mut u16)
-                            } else {
-                                ((32515u16 as u64) as *mut u16)
-                            },
-                        ));
-                        return 1i64;
-                    }
-                    SetCursor(LoadCursorW(
-                        null_mut::<c_void>(),
-                        (if app().tool.get() == SELECT_TOOL
-                            || (h == app().gl.get()
-                                && app().tool.get() != PAINT_TOOL
-                                && !(app().variant.get() >= EL_OUTLET
-                                    && app().variant.get() <= EL_ADD_LIGHT))
-                        {
-                            ((32512u16 as u64) as *mut u16)
+                        if section_tool() == TEXT_TOOL {
+                            SystemCursor::Text
                         } else {
-                            ((32515u16 as u64) as *mut u16)
-                        }),
-                    ));
+                            SystemCursor::Cross
+                        }
+                    } else if tool == SELECT_TOOL
+                        || (gl
+                            && tool != PAINT_TOOL
+                            && !(EL_OUTLET..=EL_ADD_LIGHT).contains(&variant))
+                    {
+                        SystemCursor::Arrow
+                    } else {
+                        SystemCursor::Cross
+                    };
+                    cursor.show();
                     return 1i64;
                 }
             }
@@ -3859,7 +3830,7 @@ unsafe fn init_desktop(
     }
     let mut cls: tagWNDCLASSW = tagWNDCLASSW::default();
     cls.hInstance = instance;
-    cls.hCursor = LoadCursorW(null_mut::<c_void>(), (32512u16 as u64) as *mut u16);
+    cls.hCursor = SystemCursor::Arrow.load();
     cls.lpszClassName = wide_ptr!("ArchitectCanvas");
     cls.style = (8 | 32) as u32;
     cls.lpfnWndProc = Some(canvas_proc);

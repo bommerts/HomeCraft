@@ -1771,13 +1771,13 @@ unsafe fn file_name_start(path: *const u16) -> usize {
 /// and main window must be live.
 #[no_mangle]
 pub unsafe extern "C" fn import_drawing(path: *mut u16, exe: *mut u16) -> i32 {
-    let mut cursor: *mut c_void = SetCursor(LoadCursorW(null_mut(), 32514usize as *mut u16));
+    let cursor_guard = WaitCursor::enter();
     let file: *mut DxfFile = if !exe.is_null() {
         read_dwg(exe, path)
     } else {
         read_dxf(path)
     };
-    SetCursor(cursor);
+    std::mem::drop(cursor_guard);
     let Some(src) = Source::from_raw(file) else {
         return -1;
     };
@@ -1926,7 +1926,7 @@ pub unsafe extern "C" fn import_drawing(path: *mut u16, exe: *mut u16) -> i32 {
     ui.diagram = Some(dxf_preview);
     let mut result = 0;
     if inspect_settings(&mut ui) {
-        cursor = SetCursor(LoadCursorW(null_mut(), 32514usize as *mut u16));
+        let cursor_guard = WaitCursor::enter();
         let title = CStr::from_bytes_until_nul(&name).unwrap_or(c"Drawing");
         let options_view = PlanRef::from_raw(options.as_ptr());
         result = if apply_drawing(src, title, options_view, true) {
@@ -1934,7 +1934,7 @@ pub unsafe extern "C" fn import_drawing(path: *mut u16, exe: *mut u16) -> i32 {
         } else {
             -2
         };
-        SetCursor(cursor);
+        std::mem::drop(cursor_guard);
     }
     core::mem::drop(options);
     core::mem::drop(layers);

@@ -1107,12 +1107,12 @@ unsafe fn move_drag(pt: tagPOINT) {
             }
             dock.dragging.set(1);
             drag_target(pt);
-            let cursor = if dock.dst_side.get() < 0 {
-                32648
+            if dock.dst_side.get() < 0 {
+                SystemCursor::Forbidden
             } else {
-                32646
-            };
-            SetCursor(LoadCursorW(null_mut(), cursor as *mut u16));
+                SystemCursor::Move
+            }
+            .show();
         }
         DRAG_WIDTH => {
             let delta = ui_units(if index != 0 { dx.saturating_neg() } else { dx });

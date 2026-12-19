@@ -3025,6 +3025,7 @@ unsafe extern "C" {
     pub fn SetBrushOrgEx(a0: *mut c_void, a1: i32, a2: i32, a3: *mut tagPOINT) -> i32;
     pub fn SetCapture(a0: *mut c_void) -> *mut c_void;
     pub fn SetClipboardData(a0: u32, a1: *mut c_void) -> *mut c_void;
+    pub fn GetCursor() -> *mut c_void;
     pub fn SetCursor(a0: *mut c_void) -> *mut c_void;
     pub fn SetDCBrushColor(a0: *mut c_void, a1: u32) -> u32;
     pub fn SetDCPenColor(a0: *mut c_void, a1: u32) -> u32;

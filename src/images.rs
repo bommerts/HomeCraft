@@ -612,9 +612,9 @@ pub unsafe extern "C" fn export_plan_image() -> bool {
             level.text(c"name"),
         );
         if let Some(path) = request.and_then(|request| request.choose()) {
-            let old = SetCursor(LoadCursorW(null_mut(), (32514u16 as usize) as *mut u16));
+            let cursor_guard = WaitCursor::enter();
             ok = save_view_image(path.as_ptr(), o, false);
-            SetCursor(old);
+            std::mem::drop(cursor_guard);
         }
     }
     drop(o);

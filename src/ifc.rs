@@ -5134,12 +5134,9 @@ pub unsafe extern "C" fn export_ifc() -> bool {
             wide_ptr!("ifc"),
             wide_ptr!("IFC4 building (*.ifc)\0*.ifc\0"),
         ) {
-            let previous: *mut c_void = SetCursor(LoadCursorW(
-                null_mut::<c_void>(),
-                (32514u16 as u64) as *mut u16,
-            ));
+            let cursor_guard = WaitCursor::enter();
             ok = save_ifc(path, o, &raw mut summary as *mut u16);
-            SetCursor(previous);
+            std::mem::drop(cursor_guard);
             if ok {
                 notice(&raw mut summary as *mut u16);
             }
