@@ -3694,41 +3694,122 @@ impl PropertyTree {
     }
 
     /// # Safety
-    /// The editor thread owns the tree control. Text is owned by the
-    /// caller and kept stable while the synchronous insertions run.
-    unsafe fn group(&self, key: &CStr, label: &CStr) -> Option<*mut Json> {
+    /// The registered tree is live on its editor thread. Windows takes
+    /// a copy of the strings during insertion. A notification can rebuild
+    /// or close the panel, so only the current generation can continue.
+    unsafe fn group(&self, key: &CStr, label: &CStr, expanded: bool) -> Option<*mut c_void> {
         if !self.current() {
             return None;
         }
-        // SAFETY: the native insertion retains only a generation tag.
-        let row = unsafe {
-            group_row(
-                self.owner.state.as_ptr(),
-                null_mut(),
-                key.as_ptr().cast_mut(),
-                label.as_ptr().cast_mut(),
-                true,
-            )
-        };
-        (self.current() && !row.is_null()).then_some(row)
+        let b = self.owner.state.as_ptr();
+        // SAFETY: no control messages while the old row is inspected.
+        let existing = unsafe { (*b).rows_view().find_id(key) };
+        if !existing.is_null() {
+            return Some(unsafe { (*b).handle(existing.number(c"index", -1.) as i32) });
+        }
+        let root = -65536isize as *mut c_void;
+        let row = unsafe { add_tree_row(b, root, NODE_FOLDER, key, label) };
+        if !self.current() || row.is_null() {
+            return None;
+        }
+        // SAFETY: the table still owns this new row. Save only its native
+        // handle across subsequent calls, never its address.
+        let mut row = unsafe { PlanEdit::from_raw(row) };
+        row.set_flag(c"expanded", expanded);
+        let index = row.view().number(c"index", -1.) as i32;
+        Some(unsafe { (*b).handle(index) })
     }
 
     /// # Safety
     /// The caller owns the live panel's controls on the editor thread.
     unsafe fn insert(&self, line: PropertyLine) -> bool {
-        let Some(group) = (unsafe { self.group(&line.page, &line.section) }) else {
+        let Some(handle) = (unsafe { self.group(&line.page, &line.section, true) }) else {
             return false;
         };
-        // SAFETY: use the group only to look up its current tree handle.
-        let state = self.owner.state.as_ptr();
-        let handle = unsafe { handle_of(state, group) };
-        let row = unsafe { add_tree_row(state, handle, NODE_FIELD, &line.key, &line.label) };
+        let row = unsafe {
+            add_tree_row(
+                self.owner.state.as_ptr(),
+                handle,
+                NODE_FIELD,
+                &line.key,
+                &line.label,
+            )
+        };
         if !self.current() || row.is_null() {
             return false;
         }
         // SAFETY: no more messages before writing to this checked row.
         unsafe { PlanEdit::from_raw(row) }.set_text(c"field", &line.name);
         true
+    }
+
+    /// # Safety
+    /// Run on the current panel's thread. The supplied page is private.
+    unsafe fn show(&self, page: PropertyPage) {
+        if !self.current() {
+            return;
+        }
+        let b = self.owner.state.as_ptr();
+        // SAFETY: publish all field descriptors in one step, then release
+        // the panel borrow before any nested notification can use it.
+        let query = unsafe {
+            (*b).fields = page.fields;
+            (*b).placement = page.placement;
+            (*b).defaults_key = fixed_text(page.defaults.as_deref().unwrap_or(c""));
+            (*b).query
+        };
+        let root = -65536isize as *mut c_void;
+        let mut parent = root;
+        for line in page.lines {
+            if !self.current() {
+                return;
+            }
+            match line {
+                PanelLine::Group(key, label, expanded) => {
+                    let Some(handle) = (unsafe { self.group(key, &label, expanded) }) else {
+                        return;
+                    };
+                    parent = handle;
+                }
+                PanelLine::Root => parent = root,
+                PanelLine::Fields => unsafe { property_field_rows(b) },
+                PanelLine::Info(key, label) => {
+                    if label_matches(&query, &label, c"") {
+                        unsafe { add_tree_row(b, parent, NODE_INFO, &key, &label) };
+                    }
+                }
+                PanelLine::Command {
+                    cmd,
+                    caption,
+                    hint,
+                    section,
+                    tool,
+                } => {
+                    if !label_matches(&query, caption, hint.unwrap_or(c"")) {
+                        continue;
+                    }
+                    let key = if tool {
+                        c"tool:defaults".to_owned()
+                    } else {
+                        CString::new(format!("cmd:{cmd}")).unwrap_or_default()
+                    };
+                    let row = unsafe { add_tree_row(b, parent, NODE_COMMAND, &key, caption) };
+                    if !self.current() || row.is_null() {
+                        return;
+                    }
+                    // SAFETY: the row was resolved in this generation and
+                    // none of the following changes can send messages.
+                    let mut row = unsafe { PlanEdit::from_raw(row) };
+                    row.set_number(c"command", f64::from(cmd));
+                    if let Some(hint) = hint {
+                        row.set_text(c"hint", hint);
+                    }
+                    if let Some(section) = section {
+                        row.set_text(c"section", &section);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -3817,13 +3898,208 @@ impl FloorProperties {
     }
 }
 
+/// Build a complete page without lending the active drawing, selection
+/// or field table to a tree notification.
+#[derive(Default)]
+struct PropertyPage {
+    fields: Option<json::Owned>,
+    placement: i32,
+    defaults: Option<CString>,
+    lines: Vec<PanelLine>,
+}
+
+enum PanelLine {
+    Group(&'static CStr, CString, bool),
+    Root,
+    Fields,
+    Info(CString, CString),
+    Command {
+        cmd: i32,
+        caption: &'static CStr,
+        hint: Option<&'static CStr>,
+        section: Option<CString>,
+        tool: bool,
+    },
+}
+
+impl PropertyPage {
+    fn group(&mut self, key: &'static CStr, caption: &CStr, expanded: bool) {
+        self.lines
+            .push(PanelLine::Group(key, caption.to_owned(), expanded));
+    }
+
+    fn info(&mut self, key: &CStr, name: &CStr, value: &CStr) {
+        if !value.is_empty() {
+            self.lines.push(PanelLine::Info(
+                key.to_owned(),
+                bounded_label(&[name, c"   ", value], 1023),
+            ));
+        }
+    }
+
+    fn command(&mut self, cmd: i32, caption: &'static CStr) {
+        self.action(cmd, caption, None);
+    }
+
+    fn action(&mut self, cmd: i32, caption: &'static CStr, hint: Option<&'static CStr>) {
+        self.lines.push(PanelLine::Command {
+            cmd,
+            caption,
+            hint,
+            section: None,
+            tool: false,
+        });
+    }
+
+    fn edit_defaults(&mut self, section: &CStr, tool: bool) {
+        self.lines.push(PanelLine::Command {
+            cmd: DEFAULTS,
+            caption: c"Edit Tool Defaults...",
+            hint: Some(c"These settings are saved in the plan."),
+            section: Some(section.to_owned()),
+            tool,
+        });
+    }
+
+    fn show_fields(&mut self, fields: Option<json::Owned>) {
+        self.fields = fields;
+        self.lines.push(PanelLine::Fields);
+    }
+
+    fn floor(floor: FloorProperties) -> Self {
+        let mut page = Self::default();
+        page.group(c"page:Floor", &floor.name, true);
+        page.show_fields(Some(floor.fields));
+        page.info(c"elevation", c"Floor elevation", &floor.elevation);
+        page.group(c"totals", c"Plan totals", true);
+        for (key, label, value) in floor.totals {
+            page.info(key, label, &value);
+        }
+        page
+    }
+
+    fn selected(
+        library: PlanRef<'_>,
+        drawing: PlanRef<'_>,
+        rows: &[SelectedRow<'_>],
+        fields: json::Owned,
+    ) -> Self {
+        let mut page = Self::default();
+        let Some(first) = rows.first() else {
+            return page;
+        };
+        // A framing preview has its own display layer, but no saved group.
+        let group = |entry: &SelectedRow<'_>| {
+            if entry.source == SelectionOrigin::FramingPreview {
+                c""
+            } else {
+                entry.group
+            }
+        };
+        let kind = group(first);
+        let row = first.row;
+        let title = if rows.len() > 1 {
+            CString::new(format!("{} objects selected", rows.len())).unwrap_or_default()
+        } else {
+            bounded_label(&[c"Selected   ", kind], 1023)
+        };
+        page.group(c"main", &title, true);
+        page.action(SPEC, c"Open Object...", Some(c"Edit the selected objects."));
+        if kind == c"decks" && !row.is(c"kind", c"patio") {
+            page.action(
+                DECK_TO_ROOM,
+                c"Convert to Room...",
+                Some(c"Create a deck or porch room bounded by editable railing walls."),
+            );
+        }
+        if rows.len() > 1 {
+            // Keep first-occurrence order for the selection summary.
+            let mut counts: Vec<(&CStr, usize)> = Vec::new();
+            for entry in rows {
+                let key = group(entry);
+                let key = if key.is_empty() { c"items" } else { key };
+                if let Some((_, count)) = counts.iter_mut().find(|(name, _)| *name == key) {
+                    *count += 1;
+                } else {
+                    counts.push((key, 1));
+                }
+            }
+            for (key, count) in counts {
+                let count = CString::new(count.to_string()).unwrap_or_default();
+                page.lines.push(PanelLine::Info(
+                    bounded_label(&[c"summary:", key], 159),
+                    bounded_label(&[&count, c" ", key], 159),
+                ));
+            }
+            page.command(ROTATE_ITEM, c"Rotate 90 degrees");
+            page.command(DELETE_ITEM, c"Delete selected objects");
+        }
+        let layer = fields.view().has(c"$layer");
+        page.show_fields(Some(fields));
+        page.lines.push(PanelLine::Root);
+        if layer {
+            page.command(NEW_LAYER, c"New Layer...");
+        }
+        if rows.len() == 1 {
+            page.group(c"details", c"Object details", false);
+            page.info(c"identifier", c"ID", row.id());
+            for (key, label, name) in [
+                (c"name", c"Name", c"name"),
+                (c"label", c"Label", c"label"),
+                (c"type", c"Type", c"kind"),
+                (c"catalog", c"Library item", c"catalogId"),
+                (c"style", c"Style", c"style"),
+            ] {
+                page.info(key, label, row.text(name));
+            }
+            let floor = drawing.field(c"levels").find_id(row.text(c"levelId"));
+            page.info(c"floor", c"Floor", floor.text(c"name"));
+            let fallback = if first.source == SelectionOrigin::FramingPreview {
+                c"framing"
+            } else {
+                group_layer_name(library, drawing, kind, row)
+            };
+            let layer = assigned_layer(drawing, kind, row, Some(fallback)).unwrap_or(fallback);
+            page.info(c"layer", c"Layer", layer);
+            let lengths = LengthFormat::of(drawing);
+            let format = |n| CString::new(lengths.text(n).as_bytes()).unwrap_or_default();
+            for (key, label) in [
+                (c"x", c"X"),
+                (c"y", c"Y"),
+                (c"elevation", c"Elevation"),
+                (c"width", c"Width"),
+                (c"depth", c"Depth"),
+                (c"height", c"Height"),
+                (c"sill", c"Sill"),
+                (c"thickness", c"Thickness"),
+                (c"offset", c"Offset"),
+                (c"radius", c"Radius"),
+            ] {
+                if row.field(key).kind() == NUMBER {
+                    page.info(key, label, &format(row.num(key)));
+                }
+            }
+            if kind == c"walls" {
+                page.info(c"length", c"Length", &format(length(row.direction())));
+            }
+            if row.has(c"rotation") {
+                let degrees = row.num(c"rotation") * 180. / std::f64::consts::PI;
+                let number = CString::new(format!("{degrees:.2} degrees")).unwrap_or_default();
+                page.info(c"rotation", c"Rotation", &bounded_label(&[&number], 63));
+            }
+            page.lines.push(PanelLine::Root);
+        }
+        page.command(MANAGE_LAYERS, c"Active Layer Display Options...");
+        page
+    }
+}
+
 /// # Safety
 /// Run on the editor thread with a live drawing, room graph and panel.
 unsafe fn floor_property_rows(b: *mut Browser) {
     let Some(tree) = PropertyTree::capture(b) else {
         return;
     };
-    // SAFETY: compute areas and copy text before any control notifications.
     let floor = unsafe {
         FloorProperties::read(
             PlanRef::from_raw(plan()),
@@ -3831,106 +4107,7 @@ unsafe fn floor_property_rows(b: *mut Browser) {
             FaceView::from_raw(app().faces.as_ptr()),
         )
     };
-    unsafe { (*b).fields = Some(floor.fields) };
-    if unsafe { tree.group(c"page:Floor", &floor.name) }.is_none() {
-        return;
-    }
-    unsafe { property_field_rows(b) };
-    let Some(group) = (unsafe { tree.group(c"page:Floor", &floor.name) }) else {
-        return;
-    };
-    // SAFETY: reacquire each group before appending to it. Its previous
-    // address could have been invalidated by the preceding notification.
-    unsafe {
-        info_row(
-            b,
-            group,
-            c"elevation".as_ptr().cast_mut(),
-            c"Floor elevation".as_ptr().cast_mut(),
-            floor.elevation.as_ptr().cast_mut(),
-        );
-        for (key, label, value) in &floor.totals {
-            let Some(group) = tree.group(c"totals", c"Plan totals") else {
-                return;
-            };
-            info_row(
-                b,
-                group,
-                key.as_ptr().cast_mut(),
-                label.as_ptr().cast_mut(),
-                value.as_ptr().cast_mut(),
-            );
-        }
-    }
-}
-
-unsafe fn selection_actions(b: *mut Browser, g: *mut Json) {
-    let n: i32 = selection_count();
-    if n < 2 {
-        return;
-    }
-    let counts: *mut Json = node(OBJECT);
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let mut kind: *mut i8 = entity_group(plan(), selected_at(i));
-                if (*kind) == 0 {
-                    kind = c"items".as_ptr().cast_mut();
-                }
-                setnum(counts, kind, num(counts, kind) + 1.0f64);
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut j: i32 = 0;
-        while j < count(counts) {
-            {
-                let o: *mut Json = at(counts, j);
-                let mut label: [i8; 160] = [0; 160];
-                let mut key: [i8; 160] = [0; 160];
-                snprintf(
-                    &raw mut label as *mut i8,
-                    size_of::<[i8; 160]>(),
-                    c"%d %s".as_ptr().cast_mut(),
-                    (*o).number as i32,
-                    (*o).key,
-                );
-                snprintf(
-                    &raw mut key as *mut i8,
-                    size_of::<[i8; 160]>(),
-                    c"summary:%s".as_ptr().cast_mut(),
-                    (*o).key,
-                );
-                if match_label(b, &raw mut label as *mut i8, null_mut::<i8>()) {
-                    new_row(
-                        b,
-                        g,
-                        NODE_INFO,
-                        &raw mut key as *mut i8,
-                        &raw mut label as *mut i8,
-                    );
-                }
-            }
-            j += 1;
-        }
-    }
-    drop(counts);
-    command_row(
-        b,
-        g,
-        ROTATE_ITEM,
-        c"Rotate 90 degrees".as_ptr().cast_mut(),
-        null_mut::<i8>(),
-    );
-    command_row(
-        b,
-        g,
-        DELETE_ITEM,
-        c"Delete selected objects".as_ptr().cast_mut(),
-        null_mut::<i8>(),
-    );
+    unsafe { tree.show(PropertyPage::floor(floor)) };
 }
 
 impl Browser {
@@ -5629,216 +5806,29 @@ unsafe fn property_rows(b: *mut Browser) {
         );
         return;
     }
-    let kind: *mut i8 = entity_group(plan(), o);
-    let mut label: [i8; 1024] = [0; 1024];
-    if selection_count() > 1 {
-        snprintf(
-            &raw mut label as *mut i8,
-            size_of::<[i8; 1024]>(),
-            c"%d objects selected".as_ptr().cast_mut(),
-            selection_count(),
-        );
-    } else {
-        snprintf(
-            &raw mut label as *mut i8,
-            size_of::<[i8; 1024]>(),
-            c"Selected   %s".as_ptr().cast_mut(),
-            kind,
-        );
-    }
-    let mut g: *mut Json = group_row(
-        b,
-        null_mut::<Json>(),
-        c"main".as_ptr().cast_mut(),
-        &raw mut label as *mut i8,
-        true,
-    );
-    command_row(
-        b,
-        g,
-        SPEC,
-        c"Open Object...".as_ptr().cast_mut(),
-        c"Edit the selected objects.".as_ptr().cast_mut(),
-    );
-    if strcmp(kind, c"decks".as_ptr().cast_mut()) == 0
-        && !is(o, c"kind".as_ptr().cast_mut(), c"patio".as_ptr().cast_mut())
-    {
-        command_row(
-            b,
-            g,
-            DECK_TO_ROOM,
-            c"Convert to Room...".as_ptr().cast_mut(),
-            c"Create a deck or porch room bounded by editable railing walls."
-                .as_ptr()
-                .cast_mut(),
-        );
-    }
-    selection_actions(b, g);
-    (*b).fields = Some(selected_fields());
-    property_field_rows(b);
-    if (*b).property_table().has(c"$layer") {
-        command_row(
-            b,
-            null_mut::<Json>(),
-            NEW_LAYER,
-            c"New Layer...".as_ptr().cast_mut(),
-            null_mut::<i8>(),
-        );
-    }
-    if selection_count() > 1 {
-        command_row(
-            b,
-            null_mut::<Json>(),
-            MANAGE_LAYERS,
-            c"Active Layer Display Options...".as_ptr().cast_mut(),
-            null_mut::<i8>(),
-        );
+    let Some(tree) = PropertyTree::capture(b) else {
+        return;
+    };
+    // SAFETY: collect editable fields on a trial drawing first. Then take
+    // all labels from the restored selection before inserting any rows.
+    let fields = unsafe { selected_fields() };
+    if !tree.current() {
         return;
     }
-    g = group_row(
-        b,
-        null_mut::<Json>(),
-        c"details".as_ptr().cast_mut(),
-        c"Object details".as_ptr().cast_mut(),
-        false,
-    );
-    info_row(
-        b,
-        g,
-        c"identifier".as_ptr().cast_mut(),
-        c"ID".as_ptr().cast_mut(),
-        id(o),
-    );
-    info_row(
-        b,
-        g,
-        c"name".as_ptr().cast_mut(),
-        c"Name".as_ptr().cast_mut(),
-        text(o, c"name".as_ptr().cast_mut()),
-    );
-    info_row(
-        b,
-        g,
-        c"label".as_ptr().cast_mut(),
-        c"Label".as_ptr().cast_mut(),
-        text(o, c"label".as_ptr().cast_mut()),
-    );
-    info_row(
-        b,
-        g,
-        c"type".as_ptr().cast_mut(),
-        c"Type".as_ptr().cast_mut(),
-        text(o, c"kind".as_ptr().cast_mut()),
-    );
-    info_row(
-        b,
-        g,
-        c"catalog".as_ptr().cast_mut(),
-        c"Library item".as_ptr().cast_mut(),
-        text(o, c"catalogId".as_ptr().cast_mut()),
-    );
-    info_row(
-        b,
-        g,
-        c"style".as_ptr().cast_mut(),
-        c"Style".as_ptr().cast_mut(),
-        text(o, c"style".as_ptr().cast_mut()),
-    );
-    info_row(
-        b,
-        g,
-        c"floor".as_ptr().cast_mut(),
-        c"Floor".as_ptr().cast_mut(),
-        text(
-            find_id(
-                get(plan(), c"levels".as_ptr().cast_mut()),
-                text(o, c"levelId".as_ptr().cast_mut()),
-            ),
-            c"name".as_ptr().cast_mut(),
-        ),
-    );
-    info_row(
-        b,
-        g,
-        c"layer".as_ptr().cast_mut(),
-        c"Layer".as_ptr().cast_mut(),
-        object_layer(plan(), o, default_layer(o)),
-    );
-    let mut keys: [*mut i8; 10] = [
-        c"x".as_ptr().cast_mut(),
-        c"y".as_ptr().cast_mut(),
-        c"elevation".as_ptr().cast_mut(),
-        c"width".as_ptr().cast_mut(),
-        c"depth".as_ptr().cast_mut(),
-        c"height".as_ptr().cast_mut(),
-        c"sill".as_ptr().cast_mut(),
-        c"thickness".as_ptr().cast_mut(),
-        c"offset".as_ptr().cast_mut(),
-        c"radius".as_ptr().cast_mut(),
-    ];
-    let mut labels: [*mut i8; 10] = [
-        c"X".as_ptr().cast_mut(),
-        c"Y".as_ptr().cast_mut(),
-        c"Elevation".as_ptr().cast_mut(),
-        c"Width".as_ptr().cast_mut(),
-        c"Depth".as_ptr().cast_mut(),
-        c"Height".as_ptr().cast_mut(),
-        c"Sill".as_ptr().cast_mut(),
-        c"Thickness".as_ptr().cast_mut(),
-        c"Offset".as_ptr().cast_mut(),
-        c"Radius".as_ptr().cast_mut(),
-    ];
-    {
-        let mut j: i32 = 0;
-        while (j < ((size_of::<[*mut i8; 10]>() / size_of::<*mut i8>()) as i32)) {
-            if !get(o, keys[j as usize]).is_null() && (*get(o, keys[j as usize])).kind == NUMBER {
-                let mut value: [i8; 64] = [0; 64];
-                plan_length(&raw mut value as *mut i8, num(o, keys[j as usize]), plan());
-                info_row(
-                    b,
-                    g,
-                    keys[j as usize],
-                    labels[j as usize],
-                    &raw mut value as *mut i8,
-                );
-            }
-            j += 1;
-        }
-    }
-    if strcmp(kind, c"walls".as_ptr().cast_mut()) == 0 {
-        let mut value: [i8; 64] = [0; 64];
-        plan_length(&raw mut value as *mut i8, length(vec(o)), plan());
-        info_row(
-            b,
-            g,
-            c"length".as_ptr().cast_mut(),
-            c"Length".as_ptr().cast_mut(),
-            &raw mut value as *mut i8,
-        );
-    }
-    if !get(o, c"rotation".as_ptr().cast_mut()).is_null() {
-        let mut value: [i8; 64] = [0; 64];
-        snprintf(
-            &raw mut value as *mut i8,
-            size_of::<[i8; 64]>(),
-            c"%.2f degrees".as_ptr().cast_mut(),
-            (num(o, c"rotation".as_ptr().cast_mut()) * 180.0f64) / 3.141592653589793f64,
-        );
-        info_row(
-            b,
-            g,
-            c"rotation".as_ptr().cast_mut(),
-            c"Rotation".as_ptr().cast_mut(),
-            &raw mut value as *mut i8,
-        );
-    }
-    command_row(
-        b,
-        null_mut::<Json>(),
-        MANAGE_LAYERS,
-        c"Active Layer Display Options...".as_ptr().cast_mut(),
-        null_mut::<i8>(),
-    );
+    let editor = app();
+    let page = unsafe {
+        let drawing = PlanRef::from_raw(plan());
+        let Some(rows) = selected_items(drawing, &editor) else {
+            return;
+        };
+        PropertyPage::selected(
+            PlanRef::from_raw(scene_library().data),
+            drawing,
+            &rows,
+            fields,
+        )
+    };
+    unsafe { tree.show(page) };
 }
 
 const B_PLAN_TOTAL: i32 = 78;
@@ -13165,6 +13155,50 @@ mod catalog_tests {
         assert_eq!(loaded.size.get(), [1.41, 2.3, 3.7]);
         assert_eq!(fixed_cstr(&panel.filter_path), c"user/Materials");
     }
+}
+
+#[test]
+fn selected_property_page_copies_labels_and_keeps_summary_order() {
+    let (single, multiple) = {
+        let source=json::Owned::from_bytes(br#"{"walls":[{"id":"w","name":"North","a":{"x":1},"b":{"x":30},"rotation":0.25}],"decks":[{"id":"d"}]}"#).unwrap();
+        let drawing = source.view();
+        let resolve = |name| {
+            SelectedRow::resolve(
+                drawing,
+                PlanRef::empty(),
+                PlanRef::empty(),
+                drawing.field(name).at(0).as_ptr().cast_mut(),
+            )
+            .unwrap()
+        };
+        let w = resolve(c"walls");
+        let d = resolve(c"decks");
+        let page = |rows: &[SelectedRow<'_>]| {
+            PropertyPage::selected(PlanRef::empty(), drawing, rows, json::Owned::empty_object())
+        };
+        (page(&[w]), page(&[d, w, d]))
+    };
+    let labels = |page: PropertyPage| {
+        page.lines
+            .into_iter()
+            .filter_map(|line| match line {
+                PanelLine::Info(_, label) => Some(label),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let detail = labels(single);
+    assert!(detail.iter().any(|s| s.as_c_str() == c"Name   North"));
+    assert!(detail
+        .iter()
+        .any(|s| s.as_c_str() == c"Rotation   14.32 degrees"));
+    assert!(detail
+        .iter()
+        .any(|s| s.as_bytes().starts_with(b"Length   ")));
+    assert_eq!(
+        labels(multiple),
+        [c"2 decks".to_owned(), c"1 walls".to_owned()]
+    );
 }
 
 #[test]
