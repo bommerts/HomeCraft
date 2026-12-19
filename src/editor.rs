@@ -969,7 +969,14 @@ pub unsafe extern "C" fn single_properties(command: i32) {
             ok = false;
         }
         if !get(o, c"wallId".as_ptr().cast_mut()).is_null() {
-            ok = place_opening(p, host(p, o), o, num(o, c"offset".as_ptr().cast_mut()));
+            let item = PlanRef::from_raw(o);
+            let w = PlanRef::from_raw(p)
+                .field(c"walls")
+                .find_id(item.text(c"wallId"))
+                .as_ptr()
+                .cast_mut();
+            let offset = item.num(c"offset");
+            ok = position_saved_opening(PlanEdit::from_raw(p), w, o, offset);
         }
         if !values.field(c"length").is_null() {
             let end: V = along(o, values.num(c"length"));
@@ -1167,20 +1174,17 @@ pub unsafe extern "C" fn translate(mut o: *mut Json, delta: V, handle: i32, dest
         if w.is_null() {
             return false;
         }
-        let mut span_a: f64 = 0.0;
-        let mut span_b: f64 = 0.0;
-        let pos: f64 = num(o, c"offset".as_ptr().cast_mut());
-        wall_stretch(plan(), w, pos, &raw mut span_a, &raw mut span_b);
-        return place_opening(
-            plan(),
-            w,
-            o,
-            clamp(
-                pos + dot(delta, unit(vec(w))),
-                span_a + 1e-06f64,
-                span_b - 1e-06f64,
-            ),
-        );
+        let wall = unsafe { PlanRef::from_raw(w) };
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        let item = unsafe { PlanRef::from_raw(o) };
+        let pos = item.num(c"offset");
+        let (a, b) = wall_stretch_at(drawing, wall, pos);
+        let desired = clamp(pos + dot(delta, unit(wall.direction())), a + 1e-6, b - 1e-6);
+        let Some(at) = opening_position(drawing, wall, item, desired) else {
+            return false;
+        };
+        at.apply(unsafe { PlanEdit::from_raw(o) });
+        return true;
     }
     if (automatic_room(o) as i32) != 0 && (delta.x != 0.0 || delta.y != 0.0) {
         o = stored_room(room_index(o));

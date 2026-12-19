@@ -626,7 +626,7 @@ unsafe fn asset_model(
                 ),
             );
         }
-        if wall.is_null() || !place_opening(p, wall, o, (w0 + 24.0f64) * 0.5f64) {
+        if !position_saved_opening(PlanEdit::from_raw(p), wall, o, (w0 + 24.) * 0.5) {
             drop(p);
             drop(hosts);
             return false;

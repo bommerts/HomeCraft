@@ -232,42 +232,49 @@ pub unsafe extern "C" fn clearances(
     n as i32
 }
 
+/// # Safety
+/// Called on the editor thread, with exclusive access to the drawing for
+/// the move. The selection is checked by identity before reading any row.
 #[no_mangle]
 pub unsafe extern "C" fn move_clearance(o: *mut Json, u: V, current: f64, target: f64) -> bool {
-    if (o.is_null()
-        || target < 0.0f64
-        || target > 1000000.0f64
-        || !(fpclassify(2, 1, -1i32, -2i32, 0, target as f64) <= 0))
-    {
+    if !editor_available() || o.is_null() || !(0.0..=1_000_000.).contains(&target) {
         return false;
     }
-    let delta: V = mul(u, current - target);
-    if length(delta) < 1e-06f64 {
+    let delta = mul(u, current - target);
+    if !delta.x.is_finite() || !delta.y.is_finite() {
+        return false;
+    }
+    if length(delta) < 1e-6 {
         return true;
     }
-    let p: *mut Json = plan();
-    let w: *mut Json = host(p, o);
-    if !w.is_null() && find_id(get(p, c"openings".as_ptr().cast_mut()), id(o)) == o {
-        let desired: f64 = num(o, c"offset".as_ptr().cast_mut()) + dot(delta, unit(vec(w)));
-        let prev: f64 = num(o, c"offset".as_ptr().cast_mut());
-        let mut lo: f64 = 0.0;
-        let mut hi: f64 = 0.0;
-        opening_span(p, w, prev, &raw mut lo, &raw mut hi);
-        if desired - num(o, c"width".as_ptr().cast_mut()) * 0.5f64 < lo
-            || desired + num(o, c"width".as_ptr().cast_mut()) * 0.5f64 > hi
-        {
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some((group, item)) = measured_item(drawing, o) else {
+        return false;
+    };
+    if group == c"openings" {
+        let wall = drawing.field(c"walls").find_id(item.text(c"wallId"));
+        if wall.is_null() {
             return false;
         }
-        let ok: bool = ((place_opening(p, w, o, desired) as i32) != 0
-            && fabs(num(o, c"offset".as_ptr().cast_mut()) - desired) < 0.01f64);
-        if !ok {
-            setnum(o, c"offset".as_ptr().cast_mut(), prev);
+        let before = item.num(c"offset");
+        let desired = before + dot(delta, unit(wall.direction()));
+        let (lo, hi) = opening_range(drawing, wall, before);
+        let half = item.num(c"width") * 0.5;
+        if desired - half < lo || desired + half > hi {
+            return false;
         }
-        return ok;
+        let Some(at) = opening_position(drawing, wall, item, desired) else {
+            return false;
+        };
+        if (at.offset - desired).abs() >= 0.01 {
+            return false;
+        }
+        at.apply(unsafe { PlanEdit::from_raw(o) });
+        return true;
     }
-    return app().sel.get() == o
+    app().sel.get() == o
         && selection_count() == 1
-        && (transform_selection(delta, 0.0f64, v(0.0f64, 0.0f64), false) as i32) != 0;
+        && unsafe { transform_selection(delta, 0., V::default(), false) }
 }
 
 #[repr(C)]

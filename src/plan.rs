@@ -2115,7 +2115,15 @@ unsafe fn opening_plan(d: *mut Draw, o: *mut Json, w: *mut Json, def: *mut Json)
                         let start: V = if sign < 0.0f64 { a } else { b };
                         let free0: f64 = fmin(
                             width / (n as f64),
-                            fmax(0.0f64, room_beside(plan(), w, o, sign as i32) - 1.0f64),
+                            fmax(
+                                0.0f64,
+                                opening_space(
+                                    PlanRef::from_raw(plan()),
+                                    PlanRef::from_raw(w),
+                                    PlanRef::from_raw(o),
+                                    sign as i32,
+                                ) - 1.0f64,
+                            ),
                         );
                         (*d).dash = 4;
                         panel_mark(

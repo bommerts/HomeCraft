@@ -1164,8 +1164,8 @@ pub unsafe extern "C" fn sample_plan() -> *mut Json {
                 if cuts[i as usize].hinge {
                     setbool(o, c"hingeAtB".as_ptr().cast_mut(), true);
                 }
-                if !place_opening(
-                    p,
+                if !position_saved_opening(
+                    PlanEdit::from_raw(p),
                     walls[cuts[i as usize].wall as usize],
                     o,
                     cuts[i as usize].offset * 12.0f64,

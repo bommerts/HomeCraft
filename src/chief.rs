@@ -1363,12 +1363,9 @@ fn opening_size(r: Record, wall_len: f64, version: u32) -> Option<OpeningSize> {
 
 impl Chief<'_> {
     /// The clear stretch of a wall around a position along it.
-    fn clear_span(&mut self, wall: i32, offset: f64) -> (f64, f64) {
-        let wall = self.plan.edit().field(c"walls").at(wall).as_mut_ptr();
-        let (mut lo, mut hi) = (0.0, 0.0);
-        // SAFETY: the wall belongs to this plan, which the call only reads.
-        unsafe { opening_span(self.plan.0, wall, offset, &mut lo, &mut hi) };
-        (lo, hi)
+    fn clear_span(&self, wall: i32, offset: f64) -> (f64, f64) {
+        let drawing = self.plan.view();
+        opening_range(drawing, drawing.field(c"walls").at(wall), offset)
     }
 
     fn opening(&mut self, floor: usize, source: Run, r: Record) -> bool {

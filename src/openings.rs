@@ -1311,9 +1311,7 @@ unsafe fn mull_draft(apply: bool) -> *mut Json {
     let end: f64 =
         num(last, c"offset".as_ptr().cast_mut()) + num(last, c"width".as_ptr().cast_mut()) * 0.5f64;
     let mut center: f64 = (start + end) * 0.5f64;
-    let mut lo: f64 = 0.0;
-    let mut hi: f64 = 0.0;
-    opening_span(plan(), w, center, &raw mut lo, &raw mut hi);
+    let (lo, hi) = opening_range(PlanRef::from_raw(plan()), PlanRef::from_raw(w), center);
     if num(first, c"offset".as_ptr().cast_mut()) < lo
         || num(last, c"offset".as_ptr().cast_mut()) > hi
     {
@@ -1841,14 +1839,25 @@ pub unsafe extern "C" fn add_opening(
     variant: i32,
     style: *mut Json,
 ) -> *mut Json {
-    let o: *mut Json = opening_draft(w, offset, tool, variant, style, null_mut::<Json>());
-    let entry: *mut Json = (if (place_opening(plan(), w, o, offset) as i32) != 0 {
-        insert_opening(o)
-    } else {
-        null_mut::<Json>()
-    });
-    drop(o);
-    return entry;
+    // SAFETY: opening_draft produces a fresh root or null. Keep ownership
+    // through placement, then merge its fields into a new drawing row.
+    let Some(mut draft) = (unsafe {
+        json::Owned::take_root(opening_draft(w, offset, tool, variant, style, null_mut()))
+    }) else {
+        return null_mut();
+    };
+    if !position_opening_draft(
+        PlanRef::from_raw(plan()),
+        PlanRef::from_raw(w),
+        draft.edit(),
+        offset,
+    ) {
+        return null_mut();
+    }
+    let mut drawing = PlanEdit::from_raw(plan());
+    let mut row = drawing.append_entity(c"openings", None);
+    row.merge(draft);
+    row.as_mut_ptr()
 }
 
 #[no_mangle]
@@ -2021,141 +2030,130 @@ unsafe fn edit_opening_preset(reset: bool) {
     redraw();
 }
 
-unsafe fn opening_host(pos: V, reach: f64, unlocked: bool) -> *mut Json {
-    let walls: *mut Json = get(plan(), c"walls".as_ptr().cast_mut());
-    let mut hit: *mut Json = null_mut::<Json>();
-    let mut best: f64 = f64::INFINITY;
-    let mut best_line: f64 = f64::INFINITY;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(walls) {
-            {
-                let w: *mut Json = at(walls, i);
-                if !here(w)
-                    || (choice_listed(
-                        c"divider|deck-railing|railing|slab-footing",
-                        PlanRef::from_raw(w).text(c"kind"),
-                    ) as i32)
-                        != 0
-                    || !object_visible(plan(), w, c"walls".as_ptr().cast_mut(), false)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let a: V = pt(w, c"a".as_ptr().cast_mut());
-                let distance: f64 = dist(pos, closest(pos, a, pt(w, c"b".as_ptr().cast_mut())));
-                if distance > reach + num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64
-                    || ((unlocked as i32) != 0 && (item_locked(w) as i32) != 0)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let line: f64 = fabs(cross(unit(vec(w)), sub(pos, a)));
-                if distance < best - 1e-06f64
-                    || (fabs(best - distance) < 1e-06f64 && line < best_line - 1e-06f64)
-                {
-                    best = distance;
-                    best_line = line;
-                    hit = w;
-                }
-            }
-            i += 1;
+fn opening_host<'a>(
+    p: PlanRef<'a>,
+    level: &CStr,
+    pos: V,
+    reach: f64,
+    unlocked: bool,
+) -> PlanRef<'a> {
+    let mut hit = PlanRef::empty();
+    let mut best = f64::INFINITY;
+    let mut best_line = f64::INFINITY;
+    for w in p.field(c"walls").children() {
+        if !w.is(c"levelId", level)
+            || choice_listed(
+                c"divider|deck-railing|railing|slab-footing",
+                w.text(c"kind"),
+            )
+            || !item_visible(p, c"walls", w, c"walls", false)
+        {
+            continue;
+        }
+        let a = w.point(c"a");
+        let distance = dist(pos, closest(pos, a, w.point(c"b")));
+        if distance > reach + w.num(c"thickness") * 0.5
+            || (unlocked && group_locked(PlanRef::empty(), p, c"walls", w))
+        {
+            continue;
+        }
+        let line = cross(unit(w.direction()), sub(pos, a)).abs();
+        if distance < best - 1e-6 || ((best - distance).abs() < 1e-6 && line < best_line - 1e-6) {
+            best = distance;
+            best_line = line;
+            hit = w;
         }
     }
-    return hit;
+    hit
 }
 
-/* A drag may cross a junction only after the pointer is clearly closer to
-the new stretch. Try the current stretch if the new one is full. */
-
-#[no_mangle]
-pub unsafe extern "C" fn move_opening(o: *mut Json, target: V, paste: bool) -> bool {
-    let p: *mut Json = plan();
-    let old: *mut Json = (if (paste as i32) != 0 {
-        null_mut::<Json>()
+// Cross a junction only after the pointer is clearly closer to the new
+// stretch. Try the current stretch if the new one is full.
+fn dragged_opening(
+    p: PlanRef<'_>,
+    o: PlanRef<'_>,
+    level: &CStr,
+    target: V,
+    paste: bool,
+) -> Option<OpeningPosition> {
+    if o.is_null() || !target.x.is_finite() || !target.y.is_finite() {
+        return None;
+    }
+    let old = if paste {
+        PlanRef::empty()
     } else {
-        host(p, o)
-    });
-    if !paste && (old.is_null() || (item_locked(o) as i32) != 0 || (item_locked(old) as i32) != 0) {
-        return false;
-    }
-    let w: *mut Json = opening_host(
-        target,
-        (if (paste as i32) != 0 { 24 } else { 12 }) as f64,
-        true,
-    );
-    let mut first: f64 = 0.0f64;
-    let mut last: f64 = 0.0f64;
-    if !old.is_null() {
-        wall_stretch(
-            p,
-            old,
-            num(o, c"offset".as_ptr().cast_mut()),
-            &raw mut first,
-            &raw mut last,
-        );
-    }
-    if !w.is_null() {
-        let mut lo: f64 = 0.0;
-        let mut hi: f64 = 0.0;
-        let s: f64 = dot(sub(target, pt(w, c"a".as_ptr().cast_mut())), unit(vec(w)));
-        wall_stretch(p, w, s, &raw mut lo, &raw mut hi);
-        if (w != old || lo != first)
-            && hi - lo
-                >= (num(o, c"width".as_ptr().cast_mut())
-                    + num(w, c"thickness".as_ptr().cast_mut())
-                    + 2.0f64)
-                    - 1e-06f64
+        p.field(c"walls").find_id(o.text(c"wallId"))
+    };
+    if !paste {
+        let group = entity_location(p, o).map_or(c"", |(g, _)| g);
+        if old.is_null()
+            || group_locked(PlanRef::empty(), p, group, o)
+            || group_locked(PlanRef::empty(), p, c"walls", old)
         {
-            let to: f64 = dist(target, closest(target, along(w, lo), along(w, hi)));
-            if ((paste as i32) != 0
-                || to + 2.0f64 < dist(target, closest(target, along(old, first), along(old, last))))
-            {
-                let center: f64 = if (paste as i32) != 0 {
-                    s
-                } else {
-                    (lo + floor((s - lo) + 0.5f64))
-                };
-                if place_opening(p, w, o, clamp(center, lo + 1e-06f64, hi - 1e-06f64)) {
-                    return true;
-                }
+            return None;
+        }
+    }
+    let w = opening_host(p, level, target, if paste { 24. } else { 12. }, true);
+    let (first, last) = if old.is_null() {
+        (0., 0.)
+    } else {
+        wall_stretch_at(p, old, o.num(c"offset"))
+    };
+    let projection = |wall: PlanRef<'_>| dot(sub(target, wall.point(c"a")), unit(wall.direction()));
+    let distance =
+        |wall: PlanRef<'_>, a, b| dist(target, closest(target, wall.along(a), wall.along(b)));
+    if !w.is_null() {
+        let s = projection(w);
+        let (lo, hi) = wall_stretch_at(p, w, s);
+        if (!w.same_node(old) || lo != first)
+            && hi - lo >= o.num(c"width") + w.num(c"thickness") + 2. - 1e-6
+            && (paste || distance(w, lo, hi) + 2. < distance(old, first, last))
+        {
+            let center = if paste { s } else { lo + floor(s - lo + 0.5) };
+            if let Some(fit) = opening_position(p, w, o, clamp(center, lo + 1e-6, hi - 1e-6)) {
+                return Some(fit);
             }
         }
     }
     if old.is_null() {
-        return false;
+        return None;
     }
-    let s: f64 = dot(
-        sub(target, pt(old, c"a".as_ptr().cast_mut())),
-        unit(vec(old)),
-    );
-    return place_opening(
+    let s = projection(old);
+    opening_position(
         p,
         old,
         o,
-        clamp(
-            first + floor((s - first) + 0.5f64),
-            first + 1e-06f64,
-            last - 1e-06f64,
-        ),
-    );
+        clamp(first + floor(s - first + 0.5), first + 1e-6, last - 1e-6),
+    )
 }
 
-unsafe fn drag_hinge(o: *mut Json, w: *mut Json, dest: V) {
-    let u: V = unit(vec(w));
-    let dir: V = sub(dest, along(w, num(o, c"offset".as_ptr().cast_mut())));
-    if fabs(dot(dir, u)) > fmin(3.0f64, num(o, c"width".as_ptr().cast_mut()) / 6.0f64) {
-        setbool(o, c"hingeAtB".as_ptr().cast_mut(), dot(dir, u) > 0.0f64);
+/// # Safety
+/// Called on the editor thread. The plan and opening are readable for the
+/// search and the opening is exclusively writable for the final move.
+#[no_mangle]
+pub unsafe extern "C" fn move_opening(o: *mut Json, target: V, paste: bool) -> bool {
+    if !editor_available() {
+        return false;
     }
-    let depth: f64 = dot(dir, perp(u));
-    if (is(o, c"kind".as_ptr().cast_mut(), c"door".as_ptr().cast_mut()) as i32) != 0
-        && fabs(depth) > num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64
-    {
-        setbool(o, c"swingRight".as_ptr().cast_mut(), depth < 0.0f64);
+    let p = unsafe { PlanRef::from_raw(plan()) };
+    let level = p.field(c"levels").at(app().level.get()).id();
+    let Some(at) = dragged_opening(p, unsafe { PlanRef::from_raw(o) }, level, target, paste) else {
+        return false;
+    };
+    at.apply(unsafe { PlanEdit::from_raw(o) });
+    true
+}
+
+fn drag_hinge(mut o: PlanEdit<'_>, w: PlanRef<'_>, dest: V) {
+    let u = unit(w.direction());
+    let dir = sub(dest, w.along(o.view().num(c"offset")));
+    let side = dot(dir, u);
+    if side.abs() > fmin(3., o.view().num(c"width") / 6.) {
+        o.set_flag(c"hingeAtB", side > 0.)
+    }
+    let depth = dot(dir, perp(u));
+    if o.view().is(c"kind", c"door") && depth.abs() > w.num(c"thickness") * 0.5 {
+        o.set_flag(c"swingRight", depth < 0.)
     }
 }
 
@@ -2168,7 +2166,16 @@ pub unsafe extern "C" fn opening_candidate(
     let w: *mut Json = if !host0.is_null() {
         host0
     } else {
-        opening_host(pos, 24.0f64 / fmax(0.05f64, tool_zoom()) + 6.0f64, false)
+        let drawing = PlanRef::from_raw(plan());
+        opening_host(
+            drawing,
+            drawing.field(c"levels").at(app().level.get()).id(),
+            pos,
+            24. / fmax(0.05, tool_zoom()) + 6.,
+            false,
+        )
+        .as_ptr()
+        .cast_mut()
     };
     let mut placement: OpeningPlacement = OpeningPlacement {
         wall: w,
@@ -2272,9 +2279,7 @@ pub unsafe extern "C" fn opening_candidate(
         }
     }
     if placement.existing.is_null() {
-        let mut lo: f64 = 0.0;
-        let mut hi: f64 = 0.0;
-        wall_stretch(plan(), w, offset, &raw mut lo, &raw mut hi);
+        let (lo, hi) = wall_stretch_at(PlanRef::from_raw(plan()), PlanRef::from_raw(w), offset);
         let center: f64 = if !host0.is_null() {
             offset
         } else {
@@ -2306,10 +2311,15 @@ pub unsafe extern "C" fn opening_candidate(
                     + num(w, c"thickness".as_ptr().cast_mut())
                     + 2.0f64)
                     - 1e-06f64
-            && (place_opening(plan(), w, draft, center) as i32) != 0;
+            && position_opening_draft(
+                PlanRef::from_raw(plan()),
+                PlanRef::from_raw(w),
+                PlanEdit::from_raw(draft),
+                center,
+            );
     }
     if !toward.is_null() && dist(pos, *toward) * tool_zoom() > 4.0f64 {
-        drag_hinge(draft, w, *toward);
+        drag_hinge(PlanEdit::from_raw(draft), PlanRef::from_raw(w), *toward);
     }
     placement.draft = draft;
     return placement;
@@ -2578,39 +2588,35 @@ pub unsafe extern "C" fn bay_style(r: *mut Json, i: i32, n: i32) -> *mut i8 {
     };
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn room_beside(p: *mut Json, w: *mut Json, o: *mut Json, side: i32) -> f64 {
-    let mut lo: f64 = 0.0;
-    let mut hi: f64 = 0.0;
-    let center: f64 = num(o, c"offset".as_ptr().cast_mut());
-    let edge: f64 = center + (side as f64) * num(o, c"width".as_ptr().cast_mut()) * 0.5f64;
-    wall_stretch(p, w, center, &raw mut lo, &raw mut hi);
-    let mut room: f64 = (if side < 0 { (edge - lo) } else { (hi - edge) })
-        - num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64;
-    let ops: *mut Json = get(p, c"openings".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(ops) {
-            {
-                let x: *mut Json = at(ops, i);
-                if !is(x, c"wallId".as_ptr().cast_mut(), id(w))
-                    || (is(x, c"id".as_ptr().cast_mut(), id(o)) as i32) != 0
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let delta: f64 = (side as f64) * (num(x, c"offset".as_ptr().cast_mut()) - edge)
-                    - num(x, c"width".as_ptr().cast_mut()) * 0.5f64;
-                if delta >= (-0.01f64) {
-                    room = fmin(room, delta);
-                }
-            }
-            i += 1;
+pub(crate) fn opening_space(p: PlanRef<'_>, w: PlanRef<'_>, o: PlanRef<'_>, side: i32) -> f64 {
+    let center = o.num(c"offset");
+    let edge = center + side as f64 * o.num(c"width") * 0.5;
+    let (lo, hi) = wall_stretch_at(p, w, center);
+    let mut room = if side < 0 { edge - lo } else { hi - edge } - w.num(c"thickness") * 0.5;
+    for other in p.field(c"openings").children() {
+        if !other.is(c"wallId", w.id()) || other.is(c"id", o.id()) {
+            continue;
+        }
+        let delta = side as f64 * (other.num(c"offset") - edge) - other.num(c"width") * 0.5;
+        if delta >= -0.01 {
+            room = fmin(room, delta)
         }
     }
-    return fmax(room, 0.0f64);
+    fmax(room, 0.)
+}
+
+/// # Safety
+/// All input trees must remain readable for the calculation.
+#[no_mangle]
+pub unsafe extern "C" fn room_beside(p: *mut Json, w: *mut Json, o: *mut Json, side: i32) -> f64 {
+    unsafe {
+        opening_space(
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(w),
+            PlanRef::from_raw(o),
+            side,
+        )
+    }
 }
 
 /* All distances are measured from the same wall centerline for both views. */
@@ -2919,7 +2925,15 @@ pub unsafe extern "C" fn opening_panels(
                     x += (sign as f64)
                         * fmin(
                             span * pct,
-                            fmax(0.0f64, room_beside(p, w, o, sign) - 1.0f64),
+                            fmax(
+                                0.0f64,
+                                opening_space(
+                                    PlanRef::from_raw(p),
+                                    PlanRef::from_raw(w),
+                                    PlanRef::from_raw(o),
+                                    sign,
+                                ) - 1.0f64,
+                            ),
                         );
                 } else if (slider as i32) != 0 || (win_slide as i32) != 0 || (bypass as i32) != 0 {
                     let overlap: f64 = fmin(
@@ -2970,9 +2984,8 @@ pub unsafe extern "C" fn opening_panels(
                             0.85f64
                         });
                 } else if barn {
-                    let mut lo: f64 = 0.0;
-                    let mut hi: f64 = 0.0;
-                    wall_stretch(p, w, center, &raw mut lo, &raw mut hi);
+                    let (lo, hi) =
+                        wall_stretch_at(PlanRef::from_raw(p), PlanRef::from_raw(w), center);
                     span = width + 4.0f64;
                     x = (center - span * 0.5f64)
                         + ((if (at_b as i32) != 0 { 1 } else { (-1i32) }) as f64) * pct * span;
@@ -3723,14 +3736,10 @@ pub unsafe extern "C" fn opening_specification(o: *mut Json) -> bool {
         apply = configure_opening(draft, w, -1i32);
     }
     if apply {
-        let mut lo: f64 = 0.0;
-        let mut hi: f64 = 0.0;
-        wall_stretch(
-            plan(),
-            w,
+        let (lo, hi) = wall_stretch_at(
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(w),
             num(o, c"offset".as_ptr().cast_mut()),
-            &raw mut lo,
-            &raw mut hi,
         );
         let width: f64 = num(draft, c"width".as_ptr().cast_mut());
         let height: f64 = num(draft, c"height".as_ptr().cast_mut());
@@ -3743,9 +3752,14 @@ pub unsafe extern "C" fn opening_specification(o: *mut Json) -> bool {
         {
             fit = false;
         }
-        fit = (fit as i32) != 0
-            && (place_opening(plan(), w, draft, num(draft, c"offset".as_ptr().cast_mut())) as i32)
-                != 0;
+        let center = PlanRef::from_raw(draft).num(c"offset");
+        fit = fit
+            && position_opening_draft(
+                PlanRef::from_raw(plan()),
+                PlanRef::from_raw(w),
+                PlanEdit::from_raw(draft),
+                center,
+            );
         if fit {
             let old: *mut Json = get(o, c"treatments".as_ptr().cast_mut());
             let next: *mut Json = get(draft, c"treatments".as_ptr().cast_mut());

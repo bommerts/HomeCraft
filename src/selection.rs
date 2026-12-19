@@ -1182,9 +1182,13 @@ pub unsafe extern "C" fn hover_paste(p: V, ctrl: bool, suspend: bool) {
 unsafe fn center_on_wall(w: *mut Json, p: V) {
     let axis: V = unit(vec(w));
     let along0: f64 = dot(sub(p, pt(w, c"a".as_ptr().cast_mut())), axis);
-    let mut lo: f64 = 0.0;
-    let mut hi: f64 = 0.0;
-    wall_stretch(plan(), w, along0 + 1e-06f64, &raw mut lo, &raw mut hi);
+    let (lo, hi) = unsafe {
+        wall_stretch_at(
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(w),
+            along0 + 1e-6,
+        )
+    };
     let target: f64 = (lo + hi) / 2.0f64;
     // Opening placement and the group transform temporarily use different
     // selections. Save the original order before changing the active group.
@@ -1206,10 +1210,16 @@ unsafe fn center_on_wall(w: *mut Json, p: V) {
         if opening {
             let offset = item.num(c"offset");
             if host(plan(), o) == w && (lo..=hi).contains(&offset) {
-                ok = place_opening(plan(), w, o, target);
-                if !ok {
+                let Some(at) = opening_position(
+                    PlanRef::from_raw(plan()),
+                    PlanRef::from_raw(w),
+                    item,
+                    target,
+                ) else {
+                    ok = false;
                     break;
-                }
+                };
+                at.apply(PlanEdit::from_raw(o));
                 edited = true;
             }
         } else {
@@ -3570,80 +3580,57 @@ pub unsafe extern "C" fn grip_angle(center: V, start: V, dest: V, ctrl: bool, sh
     return snap_rotation(atan2(cross(a, b), dot(a, b)), ctrl, shift);
 }
 
-unsafe fn resize_jamb(o: *mut Json, w: *mut Json, grip: i32, dest: V) -> bool {
-    if !get(o, c"mulled".as_ptr().cast_mut()).is_null() {
-        return false;
+fn resized_jamb(
+    p: PlanRef<'_>,
+    o: PlanRef<'_>,
+    w: PlanRef<'_>,
+    grip: i32,
+    dest: V,
+) -> Option<(f64, f64)> {
+    if o.has(c"mulled") || !dest.x.is_finite() || !dest.y.is_finite() {
+        return None;
     }
-    let pos: f64 = num(o, c"offset".as_ptr().cast_mut());
-    let width: f64 = num(o, c"width".as_ptr().cast_mut());
-    let mut first: f64 = 0.0;
-    let mut last: f64 = 0.0;
-    wall_stretch(plan(), w, pos, &raw mut first, &raw mut last);
-    let margin: f64 = fmin(
-        num(w, c"thickness".as_ptr().cast_mut()) / 2.0f64 + 1.0f64,
-        (last - first) / 4.0f64,
-    );
-    let mut lo: f64 = first + margin;
-    let mut hi: f64 = last - margin;
-    let h: f64 = num(w, c"height".as_ptr().cast_mut());
-    let rise: f64 = number(w, c"heightB".as_ptr().cast_mut(), h) - h;
-    if fabs(rise) > 1e-06f64 {
-        let limit: f64 =
-            (((num(o, c"sill".as_ptr().cast_mut()) + num(o, c"height".as_ptr().cast_mut())) - h)
-                * length(vec(w)))
-                / rise;
-        if rise > 0.0f64 {
-            lo = fmax(lo, limit);
+    let pos = o.num(c"offset");
+    let width = o.num(c"width");
+    let (first, last) = wall_stretch_at(p, w, pos);
+    let margin = fmin(w.num(c"thickness") / 2. + 1., (last - first) / 4.);
+    let mut lo = first + margin;
+    let mut hi = last - margin;
+    let h = w.num(c"height");
+    let rise = w.number(c"heightB", h) - h;
+    if rise.abs() > 1e-6 {
+        let limit = (o.num(c"sill") + o.num(c"height") - h) * length(w.direction()) / rise;
+        if rise > 0. {
+            lo = fmax(lo, limit)
         } else {
-            hi = fmin(hi, limit);
+            hi = fmin(hi, limit)
         }
     }
-    let ops: *mut Json = get(plan(), c"openings".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(ops) {
-            {
-                let other: *mut Json = at(ops, i);
-                if !is(other, c"wallId".as_ptr().cast_mut(), id(w)) || strcmp(id(other), id(o)) == 0
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let x: f64 = num(other, c"offset".as_ptr().cast_mut());
-                let r: f64 = num(other, c"width".as_ptr().cast_mut()) * 0.5f64 + 2.0f64;
-                if x < pos {
-                    lo = fmax(lo, x + r);
-                } else {
-                    hi = fmin(hi, x - r);
-                }
-            }
-            i += 1;
+    for other in p.field(c"openings").children() {
+        if !other.is(c"wallId", w.id()) || other.id() == o.id() {
+            continue;
+        }
+        let x = other.num(c"offset");
+        let r = other.num(c"width") * 0.5 + 2.;
+        if x < pos {
+            lo = fmax(lo, x + r)
+        } else {
+            hi = fmin(hi, x - r)
         }
     }
-    let fixed: f64 = pos
-        + (if grip == GRIP_JAMB_A {
-            0.5f64
-        } else {
-            (-0.5f64)
-        }) * width;
-    if hi <= lo || fixed < lo - 1e-05f64 || fixed > hi + 1e-05f64 {
-        return false;
+    let fixed = pos + if grip == GRIP_JAMB_A { 0.5 } else { -0.5 } * width;
+    if hi <= lo || fixed < lo - 1e-5 || fixed > hi + 1e-5 {
+        return None;
     }
-    let x: f64 = dot(sub(dest, pt(w, c"a".as_ptr().cast_mut())), unit(vec(w)));
-    let mut end: f64 = first + floor((x - first) + 0.5f64);
-    if x >= fixed {
-        end = clamp(end, fmin(fixed + 12.0f64, hi), hi);
+    let x = dot(sub(dest, w.point(c"a")), unit(w.direction()));
+    let end = first + floor(x - first + 0.5);
+    let end = if x >= fixed {
+        clamp(end, fmin(fixed + 12., hi), hi)
     } else {
-        end = clamp(end, lo, fmax(lo, fixed - 12.0f64));
-    }
-    if fabs(end - fixed) < 1.0f64 {
-        return false;
-    }
-    setnum(o, c"offset".as_ptr().cast_mut(), (end + fixed) * 0.5f64);
-    setnum(o, c"width".as_ptr().cast_mut(), fabs(end - fixed));
-    return true;
+        clamp(end, lo, fmax(lo, fixed - 12.))
+    };
+    let width = (end - fixed).abs();
+    (width >= 1.).then_some(((end + fixed) * 0.5, width))
 }
 
 #[no_mangle]
@@ -3715,7 +3702,21 @@ pub unsafe extern "C" fn drag_shape(
             return false;
         }
         if grip != GRIP_SWING {
-            return resize_jamb(o, w, grip, dest);
+            let Some((offset, width)) = (unsafe {
+                resized_jamb(
+                    PlanRef::from_raw(plan()),
+                    PlanRef::from_raw(o),
+                    PlanRef::from_raw(w),
+                    grip,
+                    dest,
+                )
+            }) else {
+                return false;
+            };
+            let mut opening = unsafe { PlanEdit::from_raw(o) };
+            opening.set_number(c"offset", offset);
+            opening.set_number(c"width", width);
+            return true;
         }
         return swing_drag(o, w, dest);
     }

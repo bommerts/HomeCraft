@@ -3900,6 +3900,44 @@ fn nearest_gap(want: f64, mut start: f64, end: f64, mut blocked: Vec<Interval>) 
     best.is_finite().then_some(best)
 }
 
+/// Stretch between the wall ends or the closest intersecting walls on this floor.
+pub(crate) fn wall_stretch_at(p: PlanRef<'_>, w: PlanRef<'_>, want: f64) -> (f64, f64) {
+    let a = w.point(c"a");
+    let b = w.point(c"b");
+    let len = dist(a, b);
+    let mut lo = 0.;
+    let mut hi = len;
+    let u = unit(sub(b, a));
+    for other in p.field(c"walls").children() {
+        if other.same_node(w) || !other.is(c"levelId", w.text(c"levelId")) {
+            continue;
+        }
+        for q in [other.point(c"a"), other.point(c"b")] {
+            if dist(q, closest(q, a, b)) >= 0.5 {
+                continue;
+            }
+            let s = dot(sub(q, a), u);
+            if s <= 0.5 || s >= len - 0.5 {
+                continue;
+            }
+            if s < want {
+                lo = fmax(lo, s)
+            } else {
+                hi = fmin(hi, s)
+            }
+        }
+    }
+    (lo, hi)
+}
+
+pub(crate) fn opening_range(p: PlanRef<'_>, wall: PlanRef<'_>, want: f64) -> (f64, f64) {
+    let (lo, hi) = wall_stretch_at(p, wall, want);
+    let margin = fmin(wall.num(c"thickness") * 0.5 + 1., (hi - lo) / 4.);
+    (lo + margin, hi - margin)
+}
+
+/// # Safety
+/// Drawing and wall must be readable. Non-null outputs must be writable.
 #[no_mangle]
 pub unsafe extern "C" fn wall_stretch(
     p: *mut Json,
@@ -3908,71 +3946,17 @@ pub unsafe extern "C" fn wall_stretch(
     lo: *mut f64,
     hi: *mut f64,
 ) {
-    let a: V = pt(w, c"a".as_ptr().cast_mut());
-    let b: V = pt(w, c"b".as_ptr().cast_mut());
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let len: f64 = dist(a, b);
-    let mut s0: f64 = 0.0f64;
-    let mut s1: f64 = len;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(walls) {
-            {
-                let t: *mut Json = at(walls, i);
-                if t == w
-                    || !is(
-                        t,
-                        c"levelId".as_ptr().cast_mut(),
-                        text(w, c"levelId".as_ptr().cast_mut()),
-                    )
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                {
-                    let mut k: i32 = 0;
-                    'cycle2: while k < 2 {
-                        {
-                            let q: V = pt(
-                                t,
-                                if k != 0 {
-                                    c"b".as_ptr().cast_mut()
-                                } else {
-                                    c"a".as_ptr().cast_mut()
-                                },
-                            );
-                            if dist(q, closest(q, a, b)) >= 0.5f64 {
-                                {
-                                    k += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let s: f64 = dot(sub(q, a), unit(sub(b, a)));
-                            if s <= 0.5f64 || s >= len - 0.5f64 {
-                                {
-                                    k += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if s < want {
-                                s0 = fmax(s0, s);
-                            } else {
-                                s1 = fmin(s1, s);
-                            }
-                        }
-                        k += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
+    let (a, b) = unsafe { wall_stretch_at(PlanRef::from_raw(p), PlanRef::from_raw(w), want) };
+    if !lo.is_null() {
+        unsafe { lo.write(a) }
     }
-    (*lo) = s0;
-    (*hi) = s1;
+    if !hi.is_null() {
+        unsafe { hi.write(b) }
+    }
 }
 
+/// # Safety
+/// Drawing and wall must be readable. Non-null outputs must be writable.
 #[no_mangle]
 pub unsafe extern "C" fn opening_span(
     p: *mut Json,
@@ -3981,17 +3965,130 @@ pub unsafe extern "C" fn opening_span(
     lo: *mut f64,
     hi: *mut f64,
 ) {
-    let mut s0: f64 = 0.0;
-    let mut s1: f64 = 0.0;
-    wall_stretch(p, w, want, &raw mut s0, &raw mut s1);
-    let margin: f64 = fmin(
-        num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64 + 1.0f64,
-        (s1 - s0) / 4.0f64,
-    );
-    (*lo) = s0 + margin;
-    (*hi) = s1 - margin;
+    let (a, b) = unsafe { opening_range(PlanRef::from_raw(p), PlanRef::from_raw(w), want) };
+    if !lo.is_null() {
+        unsafe { lo.write(a) }
+    }
+    if !hi.is_null() {
+        unsafe { hi.write(b) }
+    }
 }
 
+/// A placement owns the destination identifier. Read the drawing to find
+/// room first, then apply both changes with exclusive access to the opening.
+pub(crate) struct OpeningPosition {
+    wall: std::ffi::CString,
+    pub(crate) offset: f64,
+}
+
+impl OpeningPosition {
+    pub(crate) fn apply(self, mut item: PlanEdit<'_>) {
+        item.set_text(c"wallId", &self.wall);
+        item.set_number(c"offset", self.offset);
+    }
+}
+
+pub(crate) fn opening_position(
+    p: PlanRef<'_>,
+    w: PlanRef<'_>,
+    o: PlanRef<'_>,
+    want: f64,
+) -> Option<OpeningPosition> {
+    if !want.is_finite()
+        || w.is_null()
+        || o.is_null()
+        || matches!(
+            w.text(c"kind").to_bytes(),
+            b"divider" | b"slab-footing" | b"railing" | b"deck-railing"
+        )
+    {
+        return None;
+    }
+    let width = o.num(c"width");
+    let sill = o.num(c"sill");
+    let height = o.num(c"height");
+    let h0 = w.num(c"height");
+    if width <= 0.
+        || height <= 0.
+        || sill < 0.
+        || sill + height > fmax(h0, w.num(c"heightB")) + 0.01
+    {
+        return None;
+    }
+    let (mut start, mut end) = opening_range(p, w, want);
+    start += width / 2.;
+    end -= width / 2.;
+    let h1 = w.number(c"heightB", h0);
+    if (h1 - h0).abs() > 1e-5 {
+        let threshold = ((sill + height - h0) * length(w.direction())) / (h1 - h0);
+        if h1 > h0 {
+            start = fmax(start, threshold + width / 2.)
+        } else {
+            end = fmin(end, threshold - width / 2.)
+        }
+    }
+    if start > end + 1e-6 {
+        return None;
+    }
+    let id = o.id();
+    let blocked = p
+        .field(c"openings")
+        .children()
+        .filter_map(|t| {
+            if t.same_node(o) || (!id.is_empty() && t.is(c"id", id)) || !t.is(c"wallId", w.id()) {
+                return None;
+            }
+            let center = t.num(c"offset");
+            let r = (t.num(c"width") + width) / 2. + 2.;
+            Some(Interval {
+                lo: center - r,
+                hi: center + r,
+            })
+        })
+        .collect();
+    let offset = nearest_gap(want, start, end, blocked)?;
+    Some(OpeningPosition {
+        wall: w.id().to_owned(),
+        offset,
+    })
+}
+
+/// Resolve both identities from the same plan before moving a saved row.
+pub(crate) fn position_saved_opening(
+    mut p: PlanEdit<'_>,
+    wall: *mut Json,
+    item: *mut Json,
+    want: f64,
+) -> bool {
+    let drawing = p.view();
+    let w = drawing.field(c"walls").resolve_child(wall);
+    let openings = drawing.field(c"openings");
+    let Some(index) = openings.child_index(item) else {
+        return false;
+    };
+    let Some(at) = opening_position(drawing, w, openings.at(index), want) else {
+        return false;
+    };
+    at.apply(p.field(c"openings").at(index));
+    true
+}
+
+pub(crate) fn position_opening_draft(
+    drawing: PlanRef<'_>,
+    wall: PlanRef<'_>,
+    draft: PlanEdit<'_>,
+    want: f64,
+) -> bool {
+    let Some(at) = opening_position(drawing, wall, draft.view(), want) else {
+        return false;
+    };
+    at.apply(draft);
+    true
+}
+
+/// # Safety
+/// The plan and wall are readable for the lookup. The opening must be
+/// exclusively writable after it, and may be a member of this plan.
 #[no_mangle]
 pub unsafe extern "C" fn place_opening(
     p: *mut Json,
@@ -3999,100 +4096,18 @@ pub unsafe extern "C" fn place_opening(
     o: *mut Json,
     want: f64,
 ) -> bool {
-    if w.is_null()
-        || o.is_null()
-        || (is(
-            w,
-            c"kind".as_ptr().cast_mut(),
-            c"divider".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(
-            w,
-            c"kind".as_ptr().cast_mut(),
-            c"slab-footing".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(
-            w,
-            c"kind".as_ptr().cast_mut(),
-            c"railing".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(
-            w,
-            c"kind".as_ptr().cast_mut(),
-            c"deck-railing".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        return false;
-    }
-    let width: f64 = num(o, c"width".as_ptr().cast_mut());
-    let sill: f64 = num(o, c"sill".as_ptr().cast_mut());
-    let height: f64 = num(o, c"height".as_ptr().cast_mut());
-    if width <= 0.0f64
-        || height <= 0.0f64
-        || sill < 0.0f64
-        || sill + height
-            > fmax(
-                num(w, c"height".as_ptr().cast_mut()),
-                num(w, c"heightB".as_ptr().cast_mut()),
-            ) + 0.01f64
-    {
-        return false;
-    }
-    let ops: *mut Json = get(p, c"openings".as_ptr().cast_mut());
-    let mut start: f64 = 0.0;
-    let mut end: f64 = 0.0;
-    opening_span(p, w, want, &raw mut start, &raw mut end);
-    start += width / 2.0f64;
-    end -= width / 2.0f64;
-    let h0: f64 = num(w, c"height".as_ptr().cast_mut());
-    let h1: f64 = number(w, c"heightB".as_ptr().cast_mut(), h0);
-    if fabs(h1 - h0) > 1e-05f64 {
-        let threshold: f64 = (((sill + height) - h0) * length(vec(w))) / (h1 - h0);
-        if h1 > h0 {
-            start = fmax(start, threshold + width / 2.0f64);
-        } else {
-            end = fmin(end, threshold - width / 2.0f64);
-        }
-    }
-    if start > end + 1e-06f64 {
-        return false;
-    }
-    let mut blocked = Vec::new();
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(ops) {
-            {
-                let t: *mut Json = at(ops, i);
-                if t == o
-                    || ((*id(o) as i32) != 0
-                        && (is(t, c"id".as_ptr().cast_mut(), id(o)) as i32) != 0)
-                    || !is(t, c"wallId".as_ptr().cast_mut(), id(w))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let center: f64 = num(t, c"offset".as_ptr().cast_mut());
-                let r: f64 = (num(t, c"width".as_ptr().cast_mut()) + width) / 2.0f64 + 2.0f64;
-                blocked.push(Interval {
-                    lo: center - r,
-                    hi: center + r,
-                });
-            }
-            i += 1;
-        }
-    }
-    let Some(best) = nearest_gap(want, start, end, blocked) else {
+    let Some(at) = (unsafe {
+        opening_position(
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(w),
+            PlanRef::from_raw(o),
+            want,
+        )
+    }) else {
         return false;
     };
-    setstr(o, c"wallId".as_ptr().cast_mut(), id(w));
-    setnum(o, c"offset".as_ptr().cast_mut(), best);
-    return true;
+    at.apply(unsafe { PlanEdit::from_raw(o) });
+    true
 }
 
 #[no_mangle]
@@ -4911,6 +4926,49 @@ mod tests {
             spans(&[touch(50.0, 1), touch(50.0, -1)]),
             [(0.0, 50.0), (50.0, 100.0)]
         );
+    }
+
+    #[test]
+    fn opening_limits_use_the_same_floor_and_the_lower_side_of_a_slope() {
+        let mut drawing=json::Owned::from_bytes(br#"{
+            "walls":[{"id":"w","levelId":"L","height":60,"heightB":120,"thickness":6,"a":{},"b":{"x":240}},
+                {"levelId":"L","a":{"x":140},"b":{"x":140,"y":30}},
+                {"levelId":"other","a":{"x":100},"b":{"x":100,"y":60}}],
+            "openings":[{"id":"door","width":24,"height":80,"wallId":"w","offset":106},
+                {"id":"other","width":24,"height":70,"wallId":"w","offset":192}]
+        }"#).unwrap();
+        let p = drawing.view();
+        let w = p.field(c"walls").at(0);
+        let door = p.field(c"openings").at(0);
+        assert_eq!(wall_stretch_at(p, w, 100.), (0., 140.));
+        assert_eq!(opening_range(p, w, 150.), (144., 236.));
+        assert_eq!(opening_position(p, w, door, 40.).unwrap().offset, 92.);
+        let fit = opening_position(p, w, door, 194.).unwrap();
+        assert_eq!(fit.offset, 218.);
+        assert_eq!(door.num(c"offset"), 106.);
+        assert!(opening_position(p, w, door, f64::NAN).is_none());
+        fit.apply(drawing.edit().field(c"openings").at(0));
+        assert_eq!(drawing.view().field(c"openings").at(0).num(c"offset"), 218.);
+    }
+
+    #[test]
+    fn a_detached_wall_or_opening_cannot_overwrite_a_saved_row() {
+        let mut drawing = json::Owned::from_bytes(
+            br#"{
+            "walls":[{"id":"w","height":96,"b":{"x":160}}],
+            "openings":[{"id":"door","width":30,"height":80,"wallId":"w","offset":70}]
+        }"#,
+        )
+        .unwrap();
+        let p = drawing.view();
+        let original = p.stamp(0);
+        let w = p.field(c"walls").at(0).as_ptr().cast_mut();
+        let o = p.field(c"openings").at(0).as_ptr().cast_mut();
+        let mut clone = p.duplicate().unwrap();
+        let other = clone.as_mut_ptr();
+        assert!(!position_saved_opening(drawing.edit(), other, o, 80.));
+        assert!(!position_saved_opening(drawing.edit(), w, other, 80.));
+        assert_eq!(drawing.view().stamp(0), original);
     }
 
     #[test]
