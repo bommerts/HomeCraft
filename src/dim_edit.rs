@@ -13,925 +13,767 @@ pub unsafe extern "C" fn dim_detach_auto(d: *mut Json) {
     detach_auto(unsafe { PlanEdit::from_raw(d) });
 }
 
-const appearance: &[Setting; 22] = &[
-    Setting {
-        page: wide_ptr!("Line and text"),
-        path: c"textSize".as_ptr().cast_mut(),
-        label: wide_ptr!("Text height"),
-        type_: POSITIVE,
-        initial: 6.0f64,
-        min: 0.1f64,
-        max: 120.0f64,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Line and text"),
-        path: c"textPos".as_ptr().cast_mut(),
-        label: wide_ptr!("Text position"),
-        type_: CHOICE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: c"above=Above|centered=Centered|below=Below"
-            .as_ptr()
-            .cast_mut(),
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Line and text"),
-        path: c"arrow".as_ptr().cast_mut(),
-        label: wide_ptr!("End mark"),
-        type_: CHOICE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: c"tick=Tick|arrow=Filled arrow|open=Open arrow|dot=Dot|none=None"
-            .as_ptr()
-            .cast_mut(),
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Line and text"),
-        path: c"arrowSize".as_ptr().cast_mut(),
-        label: wide_ptr!("Mark size (0 for auto)"),
-        type_: DISTANCE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 120.0f64,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Line and text"),
-        path: c"color".as_ptr().cast_mut(),
-        label: wide_ptr!("Line color (#RRGGBB)"),
-        type_: HEX_COLOR,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: c"#22211e".as_ptr().cast_mut(),
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Line and text"),
-        path: c"weight".as_ptr().cast_mut(),
-        label: wide_ptr!("Line weight"),
-        type_: REAL_VALUE,
-        initial: 0.75f64,
-        min: 0.01f64,
-        max: 24.0f64,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Line and text"),
-        path: c"layer".as_ptr().cast_mut(),
-        label: wide_ptr!("Layer"),
-        type_: LABEL,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: c"dimensions".as_ptr().cast_mut(),
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Line and text"),
-        path: c"textColor".as_ptr().cast_mut(),
-        label: wide_ptr!("Text color (#RRGGBB)"),
-        type_: HEX_COLOR,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Text"),
-        path: c"textBold".as_ptr().cast_mut(),
-        label: wide_ptr!("Bold text"),
-        type_: CHECK_BOX,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Text"),
-        path: c"textItalic".as_ptr().cast_mut(),
-        label: wide_ptr!("Italic text"),
-        type_: CHECK_BOX,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Text"),
-        path: c"textFill".as_ptr().cast_mut(),
-        label: wide_ptr!("White background"),
-        type_: CHECK_BOX,
-        initial: 1.0f64,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Text"),
-        path: c"leader".as_ptr().cast_mut(),
-        label: wide_ptr!("Leaders"),
-        type_: CHOICE,
-        initial: 1.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: c"none=None|straight=Straight|square=Square"
-            .as_ptr()
-            .cast_mut(),
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Text"),
-        path: c"leaderArrow".as_ptr().cast_mut(),
-        label: wide_ptr!("Arrow on leaders"),
-        type_: CHECK_BOX,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Text"),
-        path: c"rounding".as_ptr().cast_mut(),
-        label: wide_ptr!("Round by"),
-        type_: CHOICE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: c"grid=Common grid|distance=Each distance"
-            .as_ptr()
-            .cast_mut(),
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Text"),
-        path: c"roundPlus".as_ptr().cast_mut(),
-        label: wide_ptr!("Show rounding sign"),
-        type_: CHECK_BOX,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Text"),
-        path: c"roundTilde".as_ptr().cast_mut(),
-        label: wide_ptr!("Show ~ when rounded"),
-        type_: CHECK_BOX,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Extensions"),
-        path: c"extGap".as_ptr().cast_mut(),
-        label: wide_ptr!("Gap at object"),
-        type_: DISTANCE,
-        initial: 3.0f64,
-        min: 0.0f64,
-        max: 1200.0f64,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Extensions"),
-        path: c"extOver".as_ptr().cast_mut(),
-        label: wide_ptr!("Beyond line"),
-        type_: DISTANCE,
-        initial: 3.0f64,
-        min: 0.0f64,
-        max: 1200.0f64,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Extensions"),
-        path: c"extMode".as_ptr().cast_mut(),
-        label: wide_ptr!("Length measured from"),
-        type_: CHOICE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: c"gap=Measured object|toward=Dimension line"
-            .as_ptr()
-            .cast_mut(),
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Extensions"),
-        path: c"extToward".as_ptr().cast_mut(),
-        label: wide_ptr!("Toward object"),
-        type_: DISTANCE,
-        initial: 12.0f64,
-        min: 0.0f64,
-        max: 1200.0f64,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Extensions"),
-        path: c"centerSameAngle".as_ptr().cast_mut(),
-        label: wide_ptr!("Rotate center marks"),
-        type_: CHECK_BOX,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Extensions"),
-        path: c"centerOffset".as_ptr().cast_mut(),
-        label: wide_ptr!("Center mark offset"),
-        type_: DISTANCE,
-        initial: 2.0f64,
-        min: -120i32 as f64,
-        max: 120.0f64,
-        ..Setting::EMPTY
-    },
-];
-const defaults_only: &[Setting; 19] = &[
-    Setting {
-        page: wide_ptr!("Placement"),
-        path: c"reach".as_ptr().cast_mut(),
-        label: wide_ptr!("Find objects within"),
-        type_: DISTANCE,
-        initial: 24.0f64,
-        min: 0.0f64,
-        max: 1000000.0f64,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Placement"),
-        path: c"baselineSep".as_ptr().cast_mut(),
-        label: wide_ptr!("Baseline separation"),
-        type_: POSITIVE,
-        initial: 16.0f64,
-        min: 0.1f64,
-        max: 1200.0f64,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Placement"),
-        path: c"p2pOrientation".as_ptr().cast_mut(),
-        label: wide_ptr!("Point to point"),
-        type_: CHOICE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: c"auto=Automatic|aligned=Aligned|horizontal=Horizontal|vertical=Vertical"
-            .as_ptr()
-            .cast_mut(),
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Placement"),
-        path: c"autoCenter".as_ptr().cast_mut(),
-        label: wide_ptr!("Mark centerlines"),
-        type_: CHECK_BOX,
-        initial: 1.0f64,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Placement"),
-        path: c"offsetFrom".as_ptr().cast_mut(),
-        label: wide_ptr!("Measure offsets from"),
-        type_: CHOICE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: c"surface=Surface|center=Center".as_ptr().cast_mut(),
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Temporary"),
-        path: c"tempReach".as_ptr().cast_mut(),
-        label: wide_ptr!("Maximum distance"),
-        type_: DISTANCE,
-        initial: 600.0f64,
-        min: 0.0f64,
-        max: 1000000.0f64,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Temporary"),
-        path: c"tempWalls".as_ptr().cast_mut(),
-        label: wide_ptr!("Wall measurement"),
-        type_: CHOICE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: c"surfaces=Surfaces|centers=Centers".as_ptr().cast_mut(),
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Temporary"),
-        path: c"tempRowLimit".as_ptr().cast_mut(),
-        label: wide_ptr!("Rows per wall side"),
-        type_: INTEGER,
-        initial: 1.0f64,
-        min: 1.0f64,
-        max: 4.0f64,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Auto exterior"),
-        path: c"firstOffset".as_ptr().cast_mut(),
-        label: wide_ptr!("First line offset"),
-        type_: DISTANCE,
-        initial: 40.0f64,
-        min: 0.0f64,
-        max: 1200.0f64,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Auto exterior"),
-        path: c"separation".as_ptr().cast_mut(),
-        label: wide_ptr!("Line separation"),
-        type_: POSITIVE,
-        initial: 20.0f64,
-        min: 0.1f64,
-        max: 1200.0f64,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Auto exterior"),
-        path: c"extReach".as_ptr().cast_mut(),
-        label: wide_ptr!("Group setbacks within"),
-        type_: DISTANCE,
-        initial: 120.0f64,
-        min: 0.0f64,
-        max: 1000000.0f64,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Auto exterior"),
-        path: c"minArea".as_ptr().cast_mut(),
-        label: wide_ptr!("Min. area (sq in)"),
-        type_: REAL_VALUE,
-        initial: 144.0f64,
-        min: 0.0f64,
-        max: 10000000.0f64,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Auto exterior"),
-        path: c"overall".as_ptr().cast_mut(),
-        label: wide_ptr!("Overall size"),
-        type_: CHECK_BOX,
-        initial: 1.0f64,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Auto exterior"),
-        path: c"inner".as_ptr().cast_mut(),
-        label: wide_ptr!("Detail lines"),
-        type_: CHECK_BOX,
-        initial: 1.0f64,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Auto exterior"),
-        path: c"autoRefresh".as_ptr().cast_mut(),
-        label: wide_ptr!("Update after edits"),
-        type_: CHECK_BOX,
-        initial: 1.0f64,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Auto room"),
-        path: c"roomMinArea".as_ptr().cast_mut(),
-        label: wide_ptr!("Min. area (sq in)"),
-        type_: REAL_VALUE,
-        initial: 2880.0f64,
-        min: 0.0f64,
-        max: 10000000.0f64,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Auto room"),
-        path: c"roomOffset".as_ptr().cast_mut(),
-        label: wide_ptr!("Offset from wall"),
-        type_: POSITIVE,
-        initial: 18.0f64,
-        min: 0.1f64,
-        max: 1200.0f64,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Auto room"),
-        path: c"roomLinePos".as_ptr().cast_mut(),
-        label: wide_ptr!("Line placement"),
-        type_: CHOICE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: c"inside=Inside|outside=Outside".as_ptr().cast_mut(),
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Auto room"),
-        path: c"roomAutoRefresh".as_ptr().cast_mut(),
-        label: wide_ptr!("Update after edits"),
-        type_: CHECK_BOX,
-        initial: 1.0f64,
-        ..Setting::EMPTY
-    },
-];
-const formats: &[Setting; 9] = &[Setting { page: null_mut::<u16>(), path: c"units".as_ptr().cast_mut(), label: wide_ptr!("Units"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"default=Use plan units|ft-in=Feet and inches|in=Inches|ft=Decimal feet|mm=Millimeters|cm=Centimeters|m=Meters".as_ptr().cast_mut(), ..Setting::EMPTY }, Setting { page: null_mut::<u16>(), path: c"fraction".as_ptr().cast_mut(), label: wide_ptr!("Fraction divisor (0 auto)"), type_: INTEGER, initial: 0.0f64, min: 0.0f64, max: 256.0f64, ..Setting::EMPTY }, Setting { page: null_mut::<u16>(), path: c"decimals".as_ptr().cast_mut(), label: wide_ptr!("Decimal places"), type_: INTEGER, initial: 0.0f64, min: 0.0f64, max: 8.0f64, ..Setting::EMPTY }, Setting { page: null_mut::<u16>(), path: c"indicators".as_ptr().cast_mut(), label: wide_ptr!("Include unit symbols"), type_: CHECK_BOX, initial: 1.0f64, ..Setting::EMPTY }, Setting { page: null_mut::<u16>(), path: c"leadingZeros".as_ptr().cast_mut(), label: wide_ptr!("Show zero feet"), type_: CHECK_BOX, ..Setting::EMPTY }, Setting { page: null_mut::<u16>(), path: c"trailingZeros".as_ptr().cast_mut(), label: wide_ptr!("Keep trailing zeros"), type_: CHECK_BOX, initial: 1.0f64, ..Setting::EMPTY }, Setting { page: null_mut::<u16>(), path: c"asInches".as_ptr().cast_mut(), label: wide_ptr!("Inches for short distances"), type_: CHECK_BOX, ..Setting::EMPTY }, Setting { page: null_mut::<u16>(), path: c"asInchesBelow".as_ptr().cast_mut(), label: wide_ptr!("Up to"), type_: DISTANCE, initial: 12.0f64, min: 0.0f64, max: 12000.0f64, ..Setting::EMPTY }, Setting { page: null_mut::<u16>(), path: c"angleDecimals".as_ptr().cast_mut(), label: wide_ptr!("Angle decimal places"), type_: INTEGER, initial: 1.0f64, min: 0.0f64, max: 8.0f64, ..Setting::EMPTY }];
-const locations: &[Setting; 17] = &[
-    Setting {
-        page: null_mut::<u16>(),
-        path: c"walls".as_ptr().cast_mut(),
-        label: wide_ptr!("Walls"),
-        type_: CHOICE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: c"surfaces=Surfaces|none=None".as_ptr().cast_mut(),
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: null_mut::<u16>(),
-        path: c"extPrimary".as_ptr().cast_mut(),
-        label: wide_ptr!("Exterior outside"),
-        type_: CHECK_BOX,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: null_mut::<u16>(),
-        path: c"extSecondary".as_ptr().cast_mut(),
-        label: wide_ptr!("Exterior inside"),
-        type_: CHECK_BOX,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: null_mut::<u16>(),
-        path: c"intPrimary".as_ptr().cast_mut(),
-        label: wide_ptr!("Interior primary face"),
-        type_: CHECK_BOX,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: null_mut::<u16>(),
-        path: c"intSecondary".as_ptr().cast_mut(),
-        label: wide_ptr!("Interior other face"),
-        type_: CHECK_BOX,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: null_mut::<u16>(),
-        path: c"intCenters".as_ptr().cast_mut(),
-        label: wide_ptr!("Interior centers"),
-        type_: CHECK_BOX,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: null_mut::<u16>(),
-        path: c"wallWidths".as_ptr().cast_mut(),
-        label: wide_ptr!("Show wall widths"),
-        type_: CHECK_BOX,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: null_mut::<u16>(),
-        path: c"openings".as_ptr().cast_mut(),
-        label: wide_ptr!("Doors and windows"),
-        type_: CHECK_BOX,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: null_mut::<u16>(),
-        path: c"openSides".as_ptr().cast_mut(),
-        label: wide_ptr!("Opening sides"),
-        type_: CHECK_BOX,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: null_mut::<u16>(),
-        path: c"openCenters".as_ptr().cast_mut(),
-        label: wide_ptr!("Opening centers"),
-        type_: CHECK_BOX,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: null_mut::<u16>(),
-        path: c"openRough".as_ptr().cast_mut(),
-        label: wide_ptr!("Rough openings"),
-        type_: CHECK_BOX,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: null_mut::<u16>(),
-        path: c"objects".as_ptr().cast_mut(),
-        label: wide_ptr!("Objects"),
-        type_: CHECK_BOX,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: null_mut::<u16>(),
-        path: c"objSides".as_ptr().cast_mut(),
-        label: wide_ptr!("Object sides"),
-        type_: CHECK_BOX,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: null_mut::<u16>(),
-        path: c"objCenters".as_ptr().cast_mut(),
-        label: wide_ptr!("Object centers"),
-        type_: CHECK_BOX,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: null_mut::<u16>(),
-        path: c"cad".as_ptr().cast_mut(),
-        label: wide_ptr!("CAD shapes"),
-        type_: CHECK_BOX,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: null_mut::<u16>(),
-        path: c"cadLines".as_ptr().cast_mut(),
-        label: wide_ptr!("Straight CAD edges"),
-        type_: CHECK_BOX,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: null_mut::<u16>(),
-        path: c"cadEnds".as_ptr().cast_mut(),
-        label: wide_ptr!("CAD endpoints"),
-        type_: CHECK_BOX,
-        ..Setting::EMPTY
-    },
-];
-unsafe extern "C" fn dimension_changed(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
-    let d: *mut Json = context as *mut Json;
-    enable_inspector_field(
-        h,
-        c"dir".as_ptr().cast_mut(),
-        is(
-            if !get(edits, c"kind".as_ptr().cast_mut()).is_null() {
-                edits
-            } else {
-                d
-            },
-            c"kind".as_ptr().cast_mut(),
-            c"linear".as_ptr().cast_mut(),
-        ),
+fn appearance(fields: &mut InspectorFields) {
+    fields
+        .add(
+            wide_str!("Line and text"),
+            c"textSize",
+            wide_str!("Text height"),
+            POSITIVE,
+        )
+        .range(6., 0.1, 120.);
+    fields
+        .add(
+            wide_str!("Line and text"),
+            c"textPos",
+            wide_str!("Text position"),
+            CHOICE,
+        )
+        .options(c"above=Above|centered=Centered|below=Below");
+    fields
+        .add(
+            wide_str!("Line and text"),
+            c"arrow",
+            wide_str!("End mark"),
+            CHOICE,
+        )
+        .options(c"tick=Tick|arrow=Filled arrow|open=Open arrow|dot=Dot|none=None");
+    fields
+        .add(
+            wide_str!("Line and text"),
+            c"arrowSize",
+            wide_str!("Mark size (0 for auto)"),
+            DISTANCE,
+        )
+        .range(0., 0., 120.);
+    fields
+        .add(
+            wide_str!("Line and text"),
+            c"color",
+            wide_str!("Line color (#RRGGBB)"),
+            HEX_COLOR,
+        )
+        .options(c"#22211e");
+    fields
+        .add(
+            wide_str!("Line and text"),
+            c"weight",
+            wide_str!("Line weight"),
+            REAL_VALUE,
+        )
+        .range(0.75, 0.01, 24.);
+    fields
+        .add(
+            wide_str!("Line and text"),
+            c"layer",
+            wide_str!("Layer"),
+            LABEL,
+        )
+        .options(c"dimensions");
+    fields.add(
+        wide_str!("Line and text"),
+        c"textColor",
+        wide_str!("Text color (#RRGGBB)"),
+        HEX_COLOR,
     );
-    let mut toward: bool = is(
-        if !get(edits, c"extMode".as_ptr().cast_mut()).is_null() {
-            edits
-        } else {
-            get(settings(plan()), c"dimStyle".as_ptr().cast_mut())
-        },
-        c"extMode".as_ptr().cast_mut(),
-        c"toward".as_ptr().cast_mut(),
+    fields.add(
+        wide_str!("Text"),
+        c"textBold",
+        wide_str!("Bold text"),
+        CHECK_BOX,
     );
-    if !d.is_null()
-        && !get(d, c"extMode".as_ptr().cast_mut()).is_null()
-        && get(edits, c"extMode".as_ptr().cast_mut()).is_null()
-    {
-        toward = is(
-            d,
-            c"extMode".as_ptr().cast_mut(),
-            c"toward".as_ptr().cast_mut(),
-        );
-    }
-    enable_inspector_field(h, c"extToward".as_ptr().cast_mut(), toward);
+    fields.add(
+        wide_str!("Text"),
+        c"textItalic",
+        wide_str!("Italic text"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Text"),
+            c"textFill",
+            wide_str!("White background"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(wide_str!("Text"), c"leader", wide_str!("Leaders"), CHOICE)
+        .initial(1.)
+        .options(c"none=None|straight=Straight|square=Square");
+    fields.add(
+        wide_str!("Text"),
+        c"leaderArrow",
+        wide_str!("Arrow on leaders"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Text"),
+            c"rounding",
+            wide_str!("Round by"),
+            CHOICE,
+        )
+        .options(c"grid=Common grid|distance=Each distance");
+    fields.add(
+        wide_str!("Text"),
+        c"roundPlus",
+        wide_str!("Show rounding sign"),
+        CHECK_BOX,
+    );
+    fields.add(
+        wide_str!("Text"),
+        c"roundTilde",
+        wide_str!("Show ~ when rounded"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Extensions"),
+            c"extGap",
+            wide_str!("Gap at object"),
+            DISTANCE,
+        )
+        .range(3., 0., 1200.);
+    fields
+        .add(
+            wide_str!("Extensions"),
+            c"extOver",
+            wide_str!("Beyond line"),
+            DISTANCE,
+        )
+        .range(3., 0., 1200.);
+    fields
+        .add(
+            wide_str!("Extensions"),
+            c"extMode",
+            wide_str!("Length measured from"),
+            CHOICE,
+        )
+        .options(c"gap=Measured object|toward=Dimension line");
+    fields
+        .add(
+            wide_str!("Extensions"),
+            c"extToward",
+            wide_str!("Toward object"),
+            DISTANCE,
+        )
+        .range(12., 0., 1200.);
+    fields.add(
+        wide_str!("Extensions"),
+        c"centerSameAngle",
+        wide_str!("Rotate center marks"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Extensions"),
+            c"centerOffset",
+            wide_str!("Center mark offset"),
+            DISTANCE,
+        )
+        .range(2., -120., 120.);
 }
 
-unsafe fn dim_inspect(d: *mut Json) -> bool {
-    let mut prefix: [*mut i8; 8] = [
-        c"fmt".as_ptr().cast_mut(),
-        c"fmt2".as_ptr().cast_mut(),
-        c"locate.manual".as_ptr().cast_mut(),
-        c"locate.end".as_ptr().cast_mut(),
-        c"locate.centerline".as_ptr().cast_mut(),
-        c"locate.interior".as_ptr().cast_mut(),
-        c"locate.autoExterior".as_ptr().cast_mut(),
-        c"locate.autoRoom".as_ptr().cast_mut(),
-    ];
-    let mut titles: [*mut u16; 8] = [
-        wide_ptr!("Primary format"),
-        wide_ptr!("Secondary format"),
-        wide_ptr!("Locate - manual"),
-        wide_ptr!("Locate - ends"),
-        wide_ptr!("Locate - centerline"),
-        wide_ptr!("Locate - interior"),
-        wide_ptr!("Locate - exterior"),
-        wide_ptr!("Locate - room"),
-    ];
-    let mut fields: [Setting; 192] = [Setting::default(); 192];
-    let mut keys: [[i8; 64]; 192] = [[0; 64]; 192];
-    let mut n: i32 = 0;
-    let p: *mut Json = plan();
-    let s: *mut Json = dim_defaults(p);
-    let mut draft: *mut Json = if !d.is_null() {
-        copy(d)
+fn placement(fields: &mut InspectorFields) {
+    fields
+        .add(
+            wide_str!("Placement"),
+            c"reach",
+            wide_str!("Find objects within"),
+            DISTANCE,
+        )
+        .range(24., 0., 1000000.);
+    fields
+        .add(
+            wide_str!("Placement"),
+            c"baselineSep",
+            wide_str!("Baseline separation"),
+            POSITIVE,
+        )
+        .range(16., 0.1, 1200.);
+    fields
+        .add(
+            wide_str!("Placement"),
+            c"p2pOrientation",
+            wide_str!("Point to point"),
+            CHOICE,
+        )
+        .options(c"auto=Automatic|aligned=Aligned|horizontal=Horizontal|vertical=Vertical");
+    fields
+        .add(
+            wide_str!("Placement"),
+            c"autoCenter",
+            wide_str!("Mark centerlines"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Placement"),
+            c"offsetFrom",
+            wide_str!("Measure offsets from"),
+            CHOICE,
+        )
+        .options(c"surface=Surface|center=Center");
+    fields
+        .add(
+            wide_str!("Temporary"),
+            c"tempReach",
+            wide_str!("Maximum distance"),
+            DISTANCE,
+        )
+        .range(600., 0., 1000000.);
+    fields
+        .add(
+            wide_str!("Temporary"),
+            c"tempWalls",
+            wide_str!("Wall measurement"),
+            CHOICE,
+        )
+        .options(c"surfaces=Surfaces|centers=Centers");
+    fields
+        .add(
+            wide_str!("Temporary"),
+            c"tempRowLimit",
+            wide_str!("Rows per wall side"),
+            INTEGER,
+        )
+        .range(1., 1., 4.);
+    fields
+        .add(
+            wide_str!("Auto exterior"),
+            c"firstOffset",
+            wide_str!("First line offset"),
+            DISTANCE,
+        )
+        .range(40., 0., 1200.);
+    fields
+        .add(
+            wide_str!("Auto exterior"),
+            c"separation",
+            wide_str!("Line separation"),
+            POSITIVE,
+        )
+        .range(20., 0.1, 1200.);
+    fields
+        .add(
+            wide_str!("Auto exterior"),
+            c"extReach",
+            wide_str!("Group setbacks within"),
+            DISTANCE,
+        )
+        .range(120., 0., 1000000.);
+    fields
+        .add(
+            wide_str!("Auto exterior"),
+            c"minArea",
+            wide_str!("Min. area (sq in)"),
+            REAL_VALUE,
+        )
+        .range(144., 0., 10000000.);
+    fields
+        .add(
+            wide_str!("Auto exterior"),
+            c"overall",
+            wide_str!("Overall size"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Auto exterior"),
+            c"inner",
+            wide_str!("Detail lines"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Auto exterior"),
+            c"autoRefresh",
+            wide_str!("Update after edits"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Auto room"),
+            c"roomMinArea",
+            wide_str!("Min. area (sq in)"),
+            REAL_VALUE,
+        )
+        .range(2880., 0., 10000000.);
+    fields
+        .add(
+            wide_str!("Auto room"),
+            c"roomOffset",
+            wide_str!("Offset from wall"),
+            POSITIVE,
+        )
+        .range(18., 0.1, 1200.);
+    fields
+        .add(
+            wide_str!("Auto room"),
+            c"roomLinePos",
+            wide_str!("Line placement"),
+            CHOICE,
+        )
+        .options(c"inside=Inside|outside=Outside");
+    fields
+        .add(
+            wide_str!("Auto room"),
+            c"roomAutoRefresh",
+            wide_str!("Update after edits"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+}
+
+fn measurement_format(fields: &mut InspectorFields, secondary: bool) {
+    let (page, prefix): (&[u16], &std::ffi::CStr) = if secondary {
+        (wide_str!("Secondary format"), c"fmt2.")
     } else {
-        copy(get(settings(p), c"dimStyle".as_ptr().cast_mut()))
+        (wide_str!("Primary format"), c"fmt.")
     };
-    if draft.is_null() {
-        draft = node(OBJECT);
+    let path = |key: &std::ffi::CStr| bounded_label(&[prefix, key], 63);
+    if secondary {
+        fields.add(
+            page,
+            c"fmt2.on",
+            wide_str!("Show secondary units"),
+            CHECK_BOX,
+        );
     }
-    if !d.is_null() {
-        let mut l: DimLayout = dim_layout(p, d);
-        let measurement = if l.angular {
-            std::ffi::CString::new(format!("{:.3}°", l.total)).unwrap_or_default()
-        } else {
-            dimension_value(
-                PlanRef::from_raw(p),
-                PlanRef::from_raw(l.style).field(c"fmt"),
-                l.total,
+    fields.add(page,&path(c"units"),wide_str!("Units"),CHOICE).options(c"default=Use plan units|ft-in=Feet and inches|in=Inches|ft=Decimal feet|mm=Millimeters|cm=Centimeters|m=Meters");
+    fields
+        .add(
+            page,
+            &path(c"fraction"),
+            wide_str!("Fraction divisor (0 auto)"),
+            INTEGER,
+        )
+        .range(0., 0., 256.);
+    fields
+        .add(
+            page,
+            &path(c"decimals"),
+            wide_str!("Decimal places"),
+            INTEGER,
+        )
+        .range(0., 0., 8.);
+    fields
+        .add(
+            page,
+            &path(c"indicators"),
+            wide_str!("Include unit symbols"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields.add(
+        page,
+        &path(c"leadingZeros"),
+        wide_str!("Show zero feet"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            page,
+            &path(c"trailingZeros"),
+            wide_str!("Keep trailing zeros"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields.add(
+        page,
+        &path(c"asInches"),
+        wide_str!("Inches for short distances"),
+        CHECK_BOX,
+    );
+    fields
+        .add(page, &path(c"asInchesBelow"), wide_str!("Up to"), DISTANCE)
+        .range(12., 0., 12000.);
+    if !secondary {
+        fields
+            .add(
+                page,
+                &path(c"angleDecimals"),
+                wide_str!("Angle decimal places"),
+                INTEGER,
             )
+            .range(1., 0., 8.);
+    }
+}
+
+fn locate_fields(fields: &mut InspectorFields) {
+    let pages: [(&[u16], &std::ffi::CStr); 6] = [
+        (wide_str!("Locate - manual"), c"locate.manual."),
+        (wide_str!("Locate - ends"), c"locate.end."),
+        (wide_str!("Locate - centerline"), c"locate.centerline."),
+        (wide_str!("Locate - interior"), c"locate.interior."),
+        (wide_str!("Locate - exterior"), c"locate.autoExterior."),
+        (wide_str!("Locate - room"), c"locate.autoRoom."),
+    ];
+    for (page, prefix) in pages {
+        let path = |key: &std::ffi::CStr| bounded_label(&[prefix, key], 63);
+        fields
+            .add(page, &path(c"walls"), wide_str!("Walls"), CHOICE)
+            .options(c"surfaces=Surfaces|none=None");
+        fields.add(
+            page,
+            &path(c"extPrimary"),
+            wide_str!("Exterior outside"),
+            CHECK_BOX,
+        );
+        fields.add(
+            page,
+            &path(c"extSecondary"),
+            wide_str!("Exterior inside"),
+            CHECK_BOX,
+        );
+        fields.add(
+            page,
+            &path(c"intPrimary"),
+            wide_str!("Interior primary face"),
+            CHECK_BOX,
+        );
+        fields.add(
+            page,
+            &path(c"intSecondary"),
+            wide_str!("Interior other face"),
+            CHECK_BOX,
+        );
+        fields.add(
+            page,
+            &path(c"intCenters"),
+            wide_str!("Interior centers"),
+            CHECK_BOX,
+        );
+        fields.add(
+            page,
+            &path(c"wallWidths"),
+            wide_str!("Show wall widths"),
+            CHECK_BOX,
+        );
+        fields.add(
+            page,
+            &path(c"openings"),
+            wide_str!("Doors and windows"),
+            CHECK_BOX,
+        );
+        fields.add(
+            page,
+            &path(c"openSides"),
+            wide_str!("Opening sides"),
+            CHECK_BOX,
+        );
+        fields.add(
+            page,
+            &path(c"openCenters"),
+            wide_str!("Opening centers"),
+            CHECK_BOX,
+        );
+        fields.add(
+            page,
+            &path(c"openRough"),
+            wide_str!("Rough openings"),
+            CHECK_BOX,
+        );
+        fields.add(page, &path(c"objects"), wide_str!("Objects"), CHECK_BOX);
+        fields.add(
+            page,
+            &path(c"objSides"),
+            wide_str!("Object sides"),
+            CHECK_BOX,
+        );
+        fields.add(
+            page,
+            &path(c"objCenters"),
+            wide_str!("Object centers"),
+            CHECK_BOX,
+        );
+        fields.add(page, &path(c"cad"), wide_str!("CAD shapes"), CHECK_BOX);
+        fields.add(
+            page,
+            &path(c"cadLines"),
+            wide_str!("Straight CAD edges"),
+            CHECK_BOX,
+        );
+        fields.add(
+            page,
+            &path(c"cadEnds"),
+            wide_str!("CAD endpoints"),
+            CHECK_BOX,
+        );
+    }
+}
+
+struct DimensionOptions {
+    linear: bool,
+    toward: bool,
+}
+
+impl DimensionOptions {
+    fn new(dim: PlanRef<'_>, style: PlanRef<'_>) -> Self {
+        let mode = if dim.field(c"extMode").is_null() {
+            style
+        } else {
+            dim
         };
-        free_dim_layout(&mut l);
-        PlanEdit::from_raw(draft).set_text(c"_measure", &measurement);
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"_measure".as_ptr().cast_mut(),
-            label: wide_ptr!("Measured total"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: text(draft, c"_measure".as_ptr().cast_mut()),
-            ..Default::default()
+        Self {
+            linear: dim.is(c"kind", c"linear"),
+            toward: mode.is(c"extMode", c"toward"),
+        }
+    }
+
+    fn enabled(&self, edits: PlanRef<'_>) -> (bool, bool) {
+        let linear = if edits.field(c"kind").is_null() {
+            self.linear
+        } else {
+            edits.is(c"kind", c"linear")
         };
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"offset".as_ptr().cast_mut(),
-            label: if (is(
-                d,
-                c"kind".as_ptr().cast_mut(),
-                c"angular".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                wide_ptr!("Arc radius")
+        let toward = if edits.field(c"extMode").is_null() {
+            self.toward
+        } else {
+            edits.is(c"extMode", c"toward")
+        };
+        (linear, toward)
+    }
+}
+
+extern "C" fn dimension_changed(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
+    let Some(options) = InspectorContext::<DimensionOptions>::lookup(context) else {
+        return;
+    };
+    let Some(ui) = InspectorUpdate::for_edit(h, edits, context) else {
+        return;
+    };
+    let Some((linear, toward)) = ui.edit(|changes| options.enabled(changes.view())) else {
+        return;
+    };
+    ui.enable(c"dir", linear);
+    ui.enable(c"extToward", toward);
+}
+
+struct DimensionForm {
+    fields: InspectorFields,
+    draft: json::Owned,
+    defaults: json::Owned,
+    toggles: Rc<DimensionOptions>,
+    direction: f64,
+}
+
+impl DimensionForm {
+    fn new(lib: PlanRef<'_>, drawing: PlanRef<'_>, dim: PlanRef<'_>) -> Self {
+        let mut fields = InspectorFields::default();
+        let style = drawing.settings().field(c"dimStyle");
+        let mut defaults = dimension_defaults(lib, drawing);
+        let mut draft = option_draft(if dim.is_null() { style } else { dim });
+        let angular = dim.is(c"kind", c"angular");
+        let axis = dim.direction();
+        let direction = atan2(axis.y, axis.x);
+        if dim.is_null() {
+            placement(&mut fields);
+        } else {
+            let layout = DimensionLayout::new(lib, drawing, dim);
+            let measurement = if layout.angular {
+                CString::new(format!("{:.3}°", layout.total)).unwrap_or_default()
             } else {
-                wide_ptr!("Line offset")
-            },
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -1000000.0f64,
-            max: 1000000.0f64,
-            ..Default::default()
-        };
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"textOverride".as_ptr().cast_mut(),
-            label: wide_ptr!("Label (<> for value)"),
-            type_: LABEL,
-            ..Default::default()
-        };
-        if !is(
-            d,
-            c"kind".as_ptr().cast_mut(),
-            c"angular".as_ptr().cast_mut(),
-        ) {
-            (*(( &raw mut fields  as *mut Setting)).offset({ let place =  &raw mut n ; let old = *place; *place += 1; old } as isize)) = Setting { page: wide_ptr!("General"), path: c"kind".as_ptr().cast_mut(), label: wide_ptr!("Orientation"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"aligned=Aligned|horizontal=Horizontal|vertical=Vertical|linear=Specified angle".as_ptr().cast_mut(), ..Default::default() };
-            fields[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("General"),
-                path: c"dir".as_ptr().cast_mut(),
-                label: wide_ptr!("Angle in degrees"),
-                type_: DEGREES,
-                initial: atan2(vec(d).y, vec(d).x),
-                ..Default::default()
+                dimension_value(drawing, layout.style().field(c"fmt"), layout.total)
             };
-            fields[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("General"),
-                path: c"wallWidths".as_ptr().cast_mut(),
-                label: wide_ptr!("Show wall widths"),
-                type_: CHECK_BOX,
-                initial: 1.0f64,
-                ..Default::default()
-            };
-            fields[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("General"),
-                path: c"running".as_ptr().cast_mut(),
-                label: wide_ptr!("Running dimensions"),
-                type_: CHECK_BOX,
-                ..Default::default()
-            };
-            fields[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("General"),
-                path: c"_reset".as_ptr().cast_mut(),
-                label: wide_ptr!("Reset label positions"),
-                type_: CHECK_BOX,
-                ..Default::default()
-            };
-        }
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"_unlink".as_ptr().cast_mut(),
-            label: wide_ptr!("Detach from objects"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-        if flag(d, c"auto".as_ptr().cast_mut()) {
-            setstr(
-                s,
-                c"layer".as_ptr().cast_mut(),
-                c"dimensions-auto".as_ptr().cast_mut(),
+            draft.edit().set_text(c"_measure", &measurement);
+            fields
+                .add(
+                    wide_str!("General"),
+                    c"_measure",
+                    wide_str!("Measured total"),
+                    READ_FIELD,
+                )
+                .options(&measurement);
+            fields
+                .add(
+                    wide_str!("General"),
+                    c"offset",
+                    if angular {
+                        wide_str!("Arc radius")
+                    } else {
+                        wide_str!("Line offset")
+                    },
+                    DISTANCE,
+                )
+                .range(0., -1000000., 1000000.);
+            fields.add(
+                wide_str!("General"),
+                c"textOverride",
+                wide_str!("Label (<> for value)"),
+                LABEL,
             );
-        }
-    } else {
-        {
-            let mut j: i32 = 0;
-            while (j < ((size_of::<[Setting; 19]>() / size_of::<Setting>()) as i32)) {
-                fields[{
-                    let old = n;
-                    n += 1;
-                    old
-                } as usize] = defaults_only[j as usize];
-                j += 1;
+            if !angular {
+                fields.add(wide_str!("General"),c"kind",wide_str!("Orientation"),CHOICE).options(c"aligned=Aligned|horizontal=Horizontal|vertical=Vertical|linear=Specified angle");
+                fields
+                    .add(
+                        wide_str!("General"),
+                        c"dir",
+                        wide_str!("Angle in degrees"),
+                        DEGREES,
+                    )
+                    .initial(direction);
+                fields
+                    .add(
+                        wide_str!("General"),
+                        c"wallWidths",
+                        wide_str!("Show wall widths"),
+                        CHECK_BOX,
+                    )
+                    .initial(1.);
+                fields.add(
+                    wide_str!("General"),
+                    c"running",
+                    wide_str!("Running dimensions"),
+                    CHECK_BOX,
+                );
+                fields.add(
+                    wide_str!("General"),
+                    c"_reset",
+                    wide_str!("Reset label positions"),
+                    CHECK_BOX,
+                );
+            }
+            fields.add(
+                wide_str!("General"),
+                c"_unlink",
+                wide_str!("Detach from objects"),
+                CHECK_BOX,
+            );
+            if dim.flag(c"auto") {
+                defaults.edit().set_text(c"layer", c"dimensions-auto");
             }
         }
-    }
-    {
-        let mut j: i32 = 0;
-        while (j < ((size_of::<[Setting; 22]>() / size_of::<Setting>()) as i32)) {
-            fields[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = appearance[j as usize];
-            j += 1;
+        appearance(&mut fields);
+        if !dim.is_null() && !angular {
+            fields.add(
+                wide_str!("Extensions"),
+                c"_defaultLengths",
+                wide_str!("Reset all extension lengths"),
+                CHECK_BOX,
+            );
+        }
+        measurement_format(&mut fields, false);
+        measurement_format(&mut fields, true);
+        if dim.is_null() {
+            locate_fields(&mut fields);
+        }
+        Self {
+            fields,
+            draft,
+            defaults,
+            toggles: Rc::new(DimensionOptions::new(dim, style)),
+            direction,
         }
     }
-    if !d.is_null()
-        && !is(
-            d,
-            c"kind".as_ptr().cast_mut(),
-            c"angular".as_ptr().cast_mut(),
-        )
-    {
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Extensions"),
-            path: c"_defaultLengths".as_ptr().cast_mut(),
-            label: wide_ptr!("Reset all extension lengths"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-    }
-    {
-        let mut k: i32 = 0;
-        while (k
-            < (if !d.is_null() {
-                2
-            } else {
-                ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)
-            }))
-        {
-            {
-                if k == 1 {
-                    fields[{
-                        let old = n;
-                        n += 1;
-                        old
-                    } as usize] = Setting {
-                        page: titles[k as usize],
-                        path: c"fmt2.on".as_ptr().cast_mut(),
-                        label: wide_ptr!("Show secondary units"),
-                        type_: CHECK_BOX,
-                        ..Default::default()
-                    };
+
+    fn finish(mut self) -> json::Owned {
+        let mut edit = self.draft.edit();
+        if edit.view().is(c"kind", c"linear") {
+            edit.default_number(c"dir", self.direction);
+        }
+        let unlink = edit.view().flag(c"_unlink");
+        let reset = edit.view().flag(c"_reset");
+        let lengths = edit.view().flag(c"_defaultLengths");
+        for key in [c"_defaultLengths", c"_measure", c"_unlink", c"_reset"] {
+            edit.unset(key);
+        }
+        detach_auto(edit.reborrow());
+        if unlink {
+            edit.unset(c"anchors");
+        }
+        if lengths || reset {
+            let mut exts = edit.field(c"exts");
+            for i in 0..exts.view().count() {
+                let mut entry = exts.at(i);
+                if lengths {
+                    entry.unset(c"gap");
+                    entry.unset(c"over");
                 }
-                {
-                    let mut i: i32 = 0;
-                    'cycle4: while (i
-                        < (if k < 2 {
-                            ((size_of::<[Setting; 9]>() / size_of::<Setting>()) as i32)
-                        } else {
-                            ((size_of::<[Setting; 17]>() / size_of::<Setting>()) as i32)
-                        }))
-                    {
-                        {
-                            let mut f: Setting = (if k < 2 {
-                                formats[i as usize]
-                            } else {
-                                locations[i as usize]
-                            });
-                            if k == 1 && strcmp(f.path, c"angleDecimals".as_ptr().cast_mut()) == 0 {
-                                {
-                                    i += 1;
-                                    continue 'cycle4;
-                                }
-                            }
-                            snprintf(
-                                (&raw mut keys as *mut [i8; 64]).offset(n as isize) as *mut i8,
-                                size_of::<[i8; 64]>(),
-                                c"%s.%s".as_ptr().cast_mut(),
-                                prefix[k as usize],
-                                f.path,
-                            );
-                            f.page = titles[k as usize];
-                            f.path = (&raw mut keys as *mut [i8; 64]).offset(n as isize) as *mut i8;
-                            fields[{
-                                let old = n;
-                                n += 1;
-                                old
-                            } as usize] = f;
-                        }
-                        i += 1;
+                if reset {
+                    let mut seg = entry.field(c"seg");
+                    for key in [c"dx", c"dy", c"angle"] {
+                        seg.unset(key);
                     }
                 }
             }
-            k += 1;
         }
+        self.draft
     }
-    let mut ui: Inspector = Inspector {
-        title: if !d.is_null() {
-            wide_ptr!("Dimension Specification")
-        } else {
-            wide_ptr!("Dimension Defaults")
-        },
-        target: draft,
-        fields: &raw mut fields as *mut Setting,
-        count: n,
-        defaults: s,
-        context: d as *mut c_void,
+}
+
+fn style_stamp(drawing: PlanRef<'_>) -> u64 {
+    let settings = drawing.settings();
+    settings.field(c"dimStyle").stamp(
+        settings
+            .field(c"unitDisplay")
+            .stamp(drawing.field(c"units").stamp(0)),
+    )
+}
+
+/// An empty row selects the plan defaults. The dialog holds no pointers
+/// to either the active dimension or the plan's settings.
+unsafe fn dim_inspect(row: Option<DrawingRow>) -> bool {
+    let Some(mark) = DrawingMark::capture() else {
+        return false;
+    };
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let dim = if let Some(row) = row {
+        let Some(i) = row.locate(drawing) else {
+            return false;
+        };
+        drawing.field(c"dimensions").at(i)
+    } else {
+        PlanRef::empty()
+    };
+    let stamp = style_stamp(drawing);
+    let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+    let mut form = DimensionForm::new(lib, drawing, dim);
+    let Some(ticket) = InspectorContext::register(form.toggles.clone()) else {
+        return true;
+    };
+    let options = Inspector {
+        defaults: form.defaults.as_mut_ptr(),
+        context: ticket.token(),
         on_edit: Some(dimension_changed),
         ..Default::default()
     };
-    let ok: bool = inspect_settings(&raw mut ui);
-    if (ok as i32) != 0 && !d.is_null() {
-        if (is(
-            draft,
-            c"kind".as_ptr().cast_mut(),
-            c"linear".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            && get(draft, c"dir".as_ptr().cast_mut()).is_null()
+    let title: &[u16] = if row.is_some() {
+        wide_str!("Dimension Specification")
+    } else {
+        wide_str!("Dimension Defaults")
+    };
+    // SAFETY: the detached target, defaults and registration live through
+    // all nested inspector messages on this editor thread.
+    let accepted = unsafe { form.fields.edit_using(title, &mut form.draft, options) };
+    std::mem::drop(ticket);
+    if !accepted || !mark.current() {
+        return true;
+    }
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    if style_stamp(drawing.view()) != stamp {
+        return true;
+    }
+    if let Some(row) = row {
+        let Some(i) = row.locate(drawing.view()) else {
+            return true;
+        };
+        if !drawing
+            .field(c"dimensions")
+            .at(i)
+            .replace_contents(form.finish())
         {
-            setnum(draft, c"dir".as_ptr().cast_mut(), atan2(vec(d).y, vec(d).x));
+            return true;
         }
-        let unlink: bool = flag(draft, c"_unlink".as_ptr().cast_mut());
-        let reset: bool = flag(draft, c"_reset".as_ptr().cast_mut());
-        let lengths: bool = flag(draft, c"_defaultLengths".as_ptr().cast_mut());
-        unset(draft, c"_defaultLengths".as_ptr().cast_mut());
-        unset(draft, c"_measure".as_ptr().cast_mut());
-        unset(draft, c"_unlink".as_ptr().cast_mut());
-        unset(draft, c"_reset".as_ptr().cast_mut());
-        merge_fields(d, draft);
-        dim_detach_auto(d);
-        if unlink {
-            unset(d, c"anchors".as_ptr().cast_mut());
-        }
-        if lengths {
-            let exts: *mut Json = get(d, c"exts".as_ptr().cast_mut());
-            {
-                let mut i: i32 = 0;
-                while i < count(exts) {
-                    {
-                        unset(at(exts, i), c"gap".as_ptr().cast_mut());
-                        unset(at(exts, i), c"over".as_ptr().cast_mut());
-                    }
-                    i += 1;
-                }
-            }
-        }
-        if reset {
-            let a: *mut Json = get(d, c"exts".as_ptr().cast_mut());
-            {
-                let mut i: i32 = 0;
-                while i < count(a) {
-                    {
-                        let seg: *mut Json = get(at(a, i), c"seg".as_ptr().cast_mut());
-                        unset(seg, c"dx".as_ptr().cast_mut());
-                        unset(seg, c"dy".as_ptr().cast_mut());
-                        unset(seg, c"angle".as_ptr().cast_mut());
-                    }
-                    i += 1;
-                }
-            }
-        }
-    } else if ok {
-        put(settings(p), c"dimStyle".as_ptr().cast_mut(), copy(draft));
+    } else {
+        drawing.field(c"settings").replace(c"dimStyle", form.draft);
     }
-    drop(draft);
-    drop(s);
-    if ok {
-        changed(true);
-    }
-    return true;
+    unsafe { changed(true) };
+    true
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1343,7 +1185,7 @@ fn detail_index(
 ) -> Option<i32> {
     let i = row.locate(drawing)?;
     (drawing.field(c"dimensions").at(i).as_ptr().cast_mut() == selection
-        && drawing.settings().field(c"dimStyle").stamp(0) == style)
+        && style_stamp(drawing) == style)
         .then_some(i)
 }
 
@@ -1353,7 +1195,7 @@ unsafe fn dimension_detail(row: DrawingRow, mode: Detail) -> Option<()> {
     let drawing = unsafe { PlanRef::from_raw(plan()) };
     let original = drawing.field(c"dimensions").at(row.locate(drawing)?);
     let mut draft = original.duplicate()?;
-    let style = drawing.settings().field(c"dimStyle").stamp(0);
+    let style = style_stamp(drawing);
     let lib = unsafe { PlanRef::from_raw(scene_library().data) };
     let layout = DimensionLayout::new(lib, drawing, draft.view());
     let choice = dimension_choice(&layout, drawing, mode == Detail::Text, app().mouse.get())?;
@@ -1414,7 +1256,7 @@ pub unsafe extern "C" fn dim_specification(d: *mut Json) -> bool {
         unsafe { dimension_detail(row, Detail::Extension) };
         return true;
     }
-    unsafe { dim_inspect(d) }
+    unsafe { dim_inspect(Some(row)) }
 }
 
 #[no_mangle]
@@ -1423,7 +1265,7 @@ pub unsafe extern "C" fn dim_edit_command(cmd: i32) -> bool {
         return false;
     }
     if cmd == DIM_DEFAULTS {
-        return unsafe { dim_inspect(null_mut()) };
+        return unsafe { dim_inspect(None) };
     }
     if !matches!(cmd, DIM_EXTENSIONS | DIM_MARK | DIM_TEXT) {
         return false;

@@ -6840,6 +6840,23 @@ static int changed_segment_target(HWND h) {
     setnum(app.sel, "offset", -90);
     return IDOK;
 }
+static int changed_dimension_target(HWND h) {
+    inspector_change(h, 1, L"36 in");
+    setnum(app.sel, "offset", -105);
+    inspector_choose(h, 3, L"Specified angle");
+    CHECK(IsWindowEnabled(GetDlgItem(h, 304)));
+    return IDOK;
+}
+static int changed_dimension_defaults(HWND h) {
+    inspector_page(h, L"Placement");
+    inspector_change(h, 0, L"36 in");
+    Json *style = put(settings(plan()), "dimStyle", node(OBJECT));
+    setnum(style, "reach", 87);
+    inspector_page(h, L"Extensions");
+    inspector_choose(h, 2, L"Dimension line");
+    CHECK(IsWindowEnabled(GetDlgItem(h, 303)));
+    return IDOK;
+}
 static void dimension_state_commands(void) {
     command(NEW_PLAN);
     command(SELECT_TOOL);
@@ -6863,6 +6880,13 @@ static void dimension_state_commands(void) {
     command(DIM_TEXT);
     CHECK(app.doc.current == step && app.sel == d && num(d, "offset") == -90);
     CHECK(!get(d, "exts") && flag(d, "auto"));
+    expect_inspector(L"Dimension Specification", changed_dimension_target);
+    command(SPEC);
+    CHECK(app.doc.current == step && app.sel == d && num(d, "offset") == -105);
+    CHECK(is(d, "kind", "horizontal") && flag(d, "auto"));
+    expect_inspector(L"Dimension Defaults", changed_dimension_defaults);
+    command(DIM_DEFAULTS);
+    CHECK(app.doc.current == step && num(get(settings(plan()), "dimStyle"), "reach") == 87);
     expect_prompt(L"Open Architect", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
