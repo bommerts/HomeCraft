@@ -4074,3 +4074,131 @@ mod contexts {
 }
 
 pub(crate) use contexts::InspectorContext;
+
+/// Keep all inspector labels, paths and choice data in Rust storage until
+/// the synchronous inspector returns. Growing the field list does not
+/// invalidate a native descriptor because those are made only at dispatch.
+#[derive(Default)]
+pub(crate) struct InspectorFields(Vec<InspectorField>);
+
+pub(crate) struct InspectorField {
+    page: Vec<u16>,
+    key: CString,
+    label: Vec<u16>,
+    kind: i32,
+    initial: f64,
+    min: f64,
+    max: f64,
+    options: Option<CString>,
+    choices: Option<json::Owned>,
+}
+
+impl InspectorField {
+    pub(crate) fn range(&mut self, initial: f64, min: f64, max: f64) -> &mut Self {
+        self.initial = initial;
+        self.min = min;
+        self.max = max;
+        self
+    }
+    pub(crate) fn initial(&mut self, initial: f64) -> &mut Self {
+        self.initial = initial;
+        self
+    }
+    pub(crate) fn options(&mut self, text: &CStr) -> &mut Self {
+        self.options = Some(text.to_owned());
+        self
+    }
+    pub(crate) fn items(&mut self, items: json::Owned) -> &mut Self {
+        self.choices = Some(items);
+        self
+    }
+    fn descriptor(&mut self) -> Setting {
+        Setting {
+            page: self.page.as_mut_ptr(),
+            path: self.key.as_ptr().cast_mut(),
+            label: self.label.as_mut_ptr(),
+            type_: self.kind,
+            initial: self.initial,
+            min: self.min,
+            max: self.max,
+            options: self
+                .options
+                .as_ref()
+                .map_or(null_mut(), |s| s.as_ptr().cast_mut()),
+            items: self
+                .choices
+                .as_mut()
+                .map_or(null_mut(), json::Owned::as_mut_ptr),
+        }
+    }
+}
+
+impl InspectorFields {
+    pub(crate) fn add(
+        &mut self,
+        page: &[u16],
+        key: &CStr,
+        label: &[u16],
+        kind: i32,
+    ) -> &mut InspectorField {
+        self.0.push(InspectorField {
+            page: chooser_caption(page),
+            key: key.to_owned(),
+            label: chooser_caption(label),
+            kind,
+            initial: 0.,
+            min: 0.,
+            max: 0.,
+            options: None,
+            choices: None,
+        });
+        self.0.last_mut().unwrap()
+    }
+
+    /// # Safety
+    /// Run on the editor thread. Use the inspector's supported field kinds
+    /// and lend only a private draft inaccessible to other callbacks.
+    pub(crate) unsafe fn edit(&mut self, title: &[u16], draft: &mut json::Owned) -> bool {
+        let mut title = chooser_caption(title);
+        let mut fields: Vec<_> = self.0.iter_mut().map(InspectorField::descriptor).collect();
+        let Ok(count) = i32::try_from(fields.len()) else {
+            return false;
+        };
+        let mut ui = Inspector {
+            title: title.as_mut_ptr(),
+            target: draft.as_mut_ptr(),
+            fields: fields.as_mut_ptr(),
+            count,
+            ..Default::default()
+        };
+        // SAFETY: the target and descriptor storage are independent and
+        // remain live throughout the modal call or synchronous batch visit.
+        unsafe { inspect_settings(&mut ui) }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn inspector_fields_own_copied_text_and_choices_through_growth() {
+    let mut fields = InspectorFields::default();
+    let mut label = [65; 16];
+    let mut choices = json::Owned::empty_array();
+    choices.edit().append_owned(json::Owned::text(c"first"));
+    fields
+        .add(&label, c"name", &label, CHOICE)
+        .items(choices)
+        .options(c"old");
+    label.fill(0);
+    for _ in 0..100 {
+        fields.add(&label, c"active", &label, CHECK_BOX);
+    }
+    let field = &fields.0[0];
+    assert_eq!(field.label.len(), 17);
+    assert_eq!(&field.page[..16], &[65; 16]);
+    assert_eq!(field.label.last(), Some(&0));
+    assert_eq!(field.options.as_deref(), Some(c"old"));
+    assert_eq!(
+        field.choices.as_ref().unwrap().view().at(0).as_text(),
+        c"first"
+    );
+}

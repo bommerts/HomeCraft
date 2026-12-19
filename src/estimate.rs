@@ -4095,7 +4095,14 @@ unsafe fn run_cost(p: *mut Json, rows: *mut Json, o: *mut Json, tees: i32) {
     let mut legacy: [i8; 320] = [0; 320];
     let mut code: [i8; 320] = [0; 320];
     let mut fitting: [i8; 384] = [0; 384];
-    run_size(o, false, &raw mut display as *mut i8);
+    copy_label(
+        &mut display,
+        &run_size_text(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(o),
+            false,
+        ),
+    );
     if rect {
         snprintf(
             &raw mut nominal as *mut i8,
@@ -4379,7 +4386,12 @@ unsafe fn other_lines(p: *mut Json, rows: *mut Json, level: *mut i8) {
         }
     }
     drop(plants);
-    let junctions: *mut u8 = run_junctions(p, level);
+    let (junctions, _) = run_connections(
+        PlanRef::from_raw(scene_library().data),
+        PlanRef::from_raw(p),
+        (!level.is_null()).then(|| std::ffi::CStr::from_ptr(level)),
+        PlanRef::empty(),
+    );
     {
         let mut k: i32 = 0;
         while (k < ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32)) {
@@ -4808,7 +4820,12 @@ unsafe fn other_lines(p: *mut Json, rows: *mut Json, level: *mut i8) {
                                             p,
                                             rows,
                                             o,
-                                            tee_count(*junctions.offset(i as isize)),
+                                            tee_count(
+                                                junctions
+                                                    .get(i as usize)
+                                                    .copied()
+                                                    .unwrap_or_default(),
+                                            ),
                                         );
                                     }
                                     5 => {
@@ -4842,7 +4859,6 @@ unsafe fn other_lines(p: *mut Json, rows: *mut Json, level: *mut i8) {
             k += 1;
         }
     }
-    free(junctions as *mut c_void);
     {
         let mut k: i32 = 0;
         while k < count(rows) {

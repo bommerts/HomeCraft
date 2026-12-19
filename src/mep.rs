@@ -1,10 +1,6 @@
 use crate::*;
 use core::cmp::Ordering;
-use core::ffi::CStr;
-unsafe fn mep(group: *mut i8) -> *mut Json {
-    return get(get(scene_library().data, c"mep".as_ptr().cast_mut()), group);
-}
-
+use std::ffi::{CStr, CString};
 pub(crate) fn run_definition<'a>(library: PlanRef<'a>, item: PlanRef<'_>) -> PlanRef<'a> {
     library
         .field(c"mep")
@@ -37,7 +33,7 @@ fn has_rectangular_section(item: PlanRef<'_>) -> bool {
     !item.is(c"kind", c"flex-duct") && item.is(c"shape", c"rect")
 }
 
-fn outside_width(library: PlanRef<'_>, item: PlanRef<'_>) -> f64 {
+pub(crate) fn outside_width(library: PlanRef<'_>, item: PlanRef<'_>) -> f64 {
     let size = item.num(c"size");
     if is_duct(library, item) {
         return if has_rectangular_section(item) {
@@ -119,95 +115,101 @@ pub unsafe extern "C" fn run_width(o: *mut Json) -> f64 {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn run_size(o: *mut Json, metric: bool, out: *mut i8) {
-    let size: f64 = clamp(num(o, c"size".as_ptr().cast_mut()), 0.0f64, 1000000.0f64);
-    if !air(o) {
-        let ticks: i32 = round(size * 8.0f64) as i32;
-        let whole: i32 = ticks / 8;
-        let n: i32 = ticks % 8;
-        let divisor: i32 = if (n % 4) == 0 {
+pub(crate) fn run_size_text(lib: PlanRef<'_>, item: PlanRef<'_>, metric: bool) -> CString {
+    let size = clamp(item.num(c"size"), 0., 1_000_000.);
+    if !is_duct(lib, item) {
+        let ticks = round(size * 8.) as i32;
+        let whole = ticks / 8;
+        let n = ticks % 8;
+        let divisor = if n % 4 == 0 {
             4
+        } else if n % 2 == 0 {
+            2
         } else {
-            (if (n % 2) == 0 { 2 } else { 1 })
+            1
         };
-        if n == 0 {
-            snprintf(out, 80usize, c"%d\"".as_ptr().cast_mut(), whole);
+        let label = if n == 0 {
+            format!("{whole}\"")
         } else if whole == 0 {
-            snprintf(
-                out,
-                80usize,
-                c"%d/%d\"".as_ptr().cast_mut(),
-                n / divisor,
-                8 / divisor,
-            );
+            format!("{}/{}\"", n / divisor, 8 / divisor)
         } else {
-            snprintf(
-                out,
-                80usize,
-                c"%d-%d/%d\"".as_ptr().cast_mut(),
-                whole,
-                n / divisor,
-                8 / divisor,
-            );
-        }
-    } else if rectangular(o) {
-        let w: f64 = run_width(o);
-        let h: f64 = number(o, c"ductHeight".as_ptr().cast_mut(), 8.0f64);
+            format!("{whole}-{}/{}\"", n / divisor, 8 / divisor)
+        };
+        return CString::new(label).unwrap();
+    }
+    let number = |value: f64| {
         if metric {
-            snprintf(
-                out,
-                80usize,
-                c"%.0fx%.0f".as_ptr().cast_mut(),
-                round(w * 25.4f64),
-                round(h * 25.4f64),
-            );
+            let mm = round(value * 25.4);
+            if mm.is_finite() {
+                CString::new(format!("{mm:.0}")).unwrap()
+            } else {
+                six_digits(mm)
+            }
         } else {
-            snprintf(
-                out,
-                80usize,
-                c"%gx%g".as_ptr().cast_mut(),
-                round(w * 100.0f64) * 0.01f64,
-                round(h * 100.0f64) * 0.01f64,
-            );
+            six_digits(round(value * 100.) * 0.01)
         }
+    };
+    if has_rectangular_section(item) {
+        let w = number(outside_width(lib, item));
+        let h = number(item.number(c"ductHeight", 8.));
+        bounded_label(&[&w, c"x", &h], 79)
     } else if metric {
-        snprintf(
-            out,
-            80usize,
-            c"\xc3\x98%.0f".as_ptr().cast_mut(),
-            round(size * 25.4f64),
-        );
+        bounded_label(&[c"Ø", &number(size)], 79)
     } else {
-        snprintf(
-            out,
-            80usize,
-            c"%g\" \xc3\x98".as_ptr().cast_mut(),
-            round(size * 100.0f64) * 0.01f64,
-        );
+        bounded_label(&[&number(size), c"\" Ø"], 79)
     }
 }
 
+pub(crate) fn run_caption(lib: PlanRef<'_>, plan: PlanRef<'_>, item: PlanRef<'_>) -> CString {
+    let label = item.text(c"label");
+    if !label.is_empty() {
+        // The native limit is in bytes. Do not split a multibyte character
+        // at that boundary when a custom label is valid UTF-8.
+        let limit = label
+            .to_str()
+            .map_or(159, |text| text.floor_char_boundary(159));
+        return bounded_label(&[label], limit);
+    }
+    let size = run_size_text(lib, item, plan_units(plan) >= MM);
+    bounded_label(&[&size, c" ", run_definition(lib, item).text(c"abbr")], 159)
+}
+
+/// # Safety
+/// The item and active catalog must be readable. The destination has
+/// room for 80 bytes, including the terminator.
+#[no_mangle]
+pub unsafe extern "C" fn run_size(o: *mut Json, metric: bool, out: *mut i8) {
+    if out.is_null() {
+        return;
+    }
+    // SAFETY: produce an independent, bounded name before any writes.
+    let size = unsafe {
+        run_size_text(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(o),
+            metric,
+        )
+    };
+    unsafe { std::ptr::copy_nonoverlapping(size.as_ptr(), out, size.count_bytes() + 1) };
+}
+
+/// # Safety
+/// The plan, catalog and run remain readable and the destination
+/// provides 160 writable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn run_label(o: *mut Json, out: *mut i8) {
-    let mut size: [i8; 80] = [0; 80];
-    run_size(o, units(plan()) >= MM, &raw mut size as *mut i8);
-    if (*text(o, c"label".as_ptr().cast_mut())) != 0 {
-        snprintf(
-            out,
-            160usize,
-            c"%s".as_ptr().cast_mut(),
-            text(o, c"label".as_ptr().cast_mut()),
-        );
-    } else {
-        snprintf(
-            out,
-            160usize,
-            c"%s %s".as_ptr().cast_mut(),
-            &raw mut size as *mut i8,
-            text(run_info(o), c"abbr".as_ptr().cast_mut()),
-        );
+    if out.is_null() {
+        return;
     }
+    // SAFETY: only the owned, capped label survives the read.
+    let label = unsafe {
+        run_caption(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(o),
+        )
+    };
+    unsafe { std::ptr::copy_nonoverlapping(label.as_ptr(), out, label.count_bytes() + 1) };
 }
 
 // Keep the existing point objects. In particular, snapping metadata may
@@ -672,7 +674,11 @@ fn path_length(path: &[V3]) -> f64 {
 pub unsafe extern "C" fn run_length(p: *mut Json, o: *mut Json) -> f64 {
     // SAFETY: the caller passes live or null trees and does not edit them
     // during the call.
-    path_length(&run_path(PlanRef::from_raw(p), PlanRef::from_raw(o)))
+    run_distance(PlanRef::from_raw(p), PlanRef::from_raw(o))
+}
+
+pub(crate) fn run_distance(plan: PlanRef<'_>, run: PlanRef<'_>) -> f64 {
+    path_length(&run_path(plan, run))
 }
 
 #[no_mangle]
@@ -817,68 +823,83 @@ fn tee_mask(lines: &[Option<RunLine<'_>>]) -> (Vec<u8>, i32) {
     (mask, tees)
 }
 
-/// The tee mask of every run, and the tees on `host0` when it is given.
-///
-/// # Safety
-/// `p` must be a live plan or null, `level` a C string or null, and the
-/// catalog loaded. `host0` is only compared, never read.
-unsafe fn junctions(p: *mut Json, level: *mut i8, host0: *mut Json) -> (Vec<u8>, i32) {
-    let runs: *mut Json = get(p, c"mepRuns".as_ptr().cast_mut());
-    let size = usize::try_from(count(runs)).unwrap_or(0);
-    if size < 2 {
-        return (vec![0u8; size], 0);
+/// Build a mask in drawing order. Excluded levels still occupy their
+/// original indices, so the renderer and the estimate share one layout.
+pub(crate) fn run_connections(
+    lib: PlanRef<'_>,
+    plan: PlanRef<'_>,
+    level: Option<&CStr>,
+    host: PlanRef<'_>,
+) -> (Vec<u8>, i32) {
+    let runs = plan.field(c"mepRuns");
+    if runs.count() < 2 {
+        return (vec![0; runs.count() as usize], 0);
     }
-    let mut lines: Vec<Option<RunLine<'_>>> = Vec::with_capacity(size);
-    for i in 0..size as i32 {
-        let o: *mut Json = at(runs, i);
-        // SAFETY: the plan and the catalog are not edited during this call,
-        // so the texts borrowed here outlive `lines`.
-        let run = PlanRef::from_raw(o);
-        let pts = run.field(c"pts");
-        if pts.count() < 2 || (!level.is_null() && !is(o, c"levelId".as_ptr().cast_mut(), level)) {
-            lines.push(None);
-            continue;
-        }
-        lines.push(Some(RunLine {
-            level: run.text(c"levelId"),
-            system: PlanRef::from_raw(run_info(o)).text(c"system"),
-            pts: (0..pts.count()).map(|j| pts.at(j).xy()).collect(),
-            open: [
-                run.field(c"riseStart").is_null(),
-                run.field(c"riseEnd").is_null(),
-            ],
-            host: o == host0,
-        }));
-    }
+    let lines: Vec<_> = runs
+        .children()
+        .map(|run| {
+            let pts = run.field(c"pts");
+            if pts.count() < 2 || level.is_some_and(|name| !run.is(c"levelId", name)) {
+                return None;
+            }
+            Some(RunLine {
+                level: run.text(c"levelId"),
+                system: run_definition(lib, run).text(c"system"),
+                pts: pts.children().map(PlanRef::xy).collect(),
+                open: [
+                    run.field(c"riseStart").is_null(),
+                    run.field(c"riseEnd").is_null(),
+                ],
+                host: run.same_node(host),
+            })
+        })
+        .collect();
     tee_mask(&lines)
 }
 
-/// The caller releases the mask with `free`. It has one byte per run.
+/// # Safety
+/// The drawing and catalog are readable. Level is null or terminated.
+/// The caller releases the mask with free. It has one byte per run.
 #[no_mangle]
 pub unsafe extern "C" fn run_junctions(p: *mut Json, level: *mut i8) -> *mut u8 {
-    let (mask, _) = junctions(p, level, null_mut::<Json>());
-    let out: *mut u8 = resize(null_mut::<c_void>(), mask.len()) as *mut u8;
+    // SAFETY: all tree and name borrows end before allocating native storage.
+    let (mask, _) = unsafe {
+        run_connections(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            (!level.is_null()).then(|| CStr::from_ptr(level)),
+            PlanRef::empty(),
+        )
+    };
+    // SAFETY: the destination is fresh, and has one byte for each entry.
+    let out = unsafe { resize(null_mut(), mask.len()) }.cast::<u8>();
     if !out.is_null() && !mask.is_empty() {
-        // SAFETY: `out` is a fresh block of `mask.len()` bytes.
-        core::ptr::copy_nonoverlapping(mask.as_ptr(), out, mask.len());
+        unsafe { std::ptr::copy_nonoverlapping(mask.as_ptr(), out, mask.len()) };
     }
     out
 }
 
+/// # Safety
+/// The drawing and active catalog must be readable. The run pointer is
+/// compared to live entries before any of its fields are accessed.
 #[no_mangle]
 pub unsafe extern "C" fn run_tees(p: *mut Json, o: *mut Json) -> i32 {
-    let runs: *mut Json = get(p, c"mepRuns".as_ptr().cast_mut());
-    let (mask, _) = junctions(
-        p,
-        text(o, c"levelId".as_ptr().cast_mut()),
-        null_mut::<Json>(),
-    );
-    for (i, &bits) in mask.iter().enumerate() {
-        if at(runs, i as i32) == o {
-            return tee_count(bits);
-        }
-    }
-    0
+    // SAFETY: the query reads the drawing and catalog without editing either.
+    let (drawing, lib) = unsafe {
+        (
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(scene_library().data),
+        )
+    };
+    let runs = drawing.field(c"mepRuns");
+    let Some(index) = runs.child_index(o) else {
+        return 0;
+    };
+    let level = runs.at(index).text(c"levelId");
+    let (mask, _) = run_connections(lib, drawing, Some(level), PlanRef::empty());
+    mask.get(index as usize)
+        .copied()
+        .map_or(0, |bits| tee_count(bits))
 }
 
 unsafe fn rectangular_leg(s: *mut Scene, a: V3, b: V3, side: V3, w: f64, h: f64, rgb: u32) {
@@ -1224,88 +1245,6 @@ pub extern "C" fn mep_tool_kind(cmd: i32) -> *mut i8 {
     run_kind(cmd).as_ptr().cast_mut()
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Target {
-    pub raw: V,
-    pub q: V,
-    pub base: V,
-    pub vertex: V,
-    pub aligned: V,
-    pub segment: V,
-    pub nearest: f64,
-    pub align_distance: f64,
-    pub segment_distance: f64,
-    pub horizontal: bool,
-    pub guided: bool,
-    pub axis: bool,
-    pub key: [i8; 256],
-}
-unsafe fn point_target(s: *mut Target, q: V, key: *mut i8) {
-    let mut d: f64 = dist(q, (*s).raw);
-    if d < (*s).nearest {
-        (*s).nearest = d;
-        (*s).vertex = q;
-        snprintf(
-            &raw mut (*s).key as *mut i8,
-            size_of::<[i8; 256]>(),
-            c"%s".as_ptr().cast_mut(),
-            if !key.is_null() {
-                key
-            } else {
-                c"".as_ptr().cast_mut()
-            },
-        );
-    }
-    if !(*s).guided || !(*s).axis {
-        return;
-    }
-    d = fabs(if ((*s).horizontal as i32) != 0 {
-        (q.x - (*s).q.x)
-    } else {
-        (q.y - (*s).q.y)
-    });
-    if d < (*s).align_distance {
-        (*s).align_distance = d;
-        (*s).aligned = if ((*s).horizontal as i32) != 0 {
-            v(q.x, (*s).base.y)
-        } else {
-            v((*s).base.x, q.y)
-        };
-    }
-}
-
-unsafe fn line_target(s: *mut Target, a: V, b: V) {
-    let mut d: f64 = 0.0;
-    let mut q: V = V::default();
-    if !(*s).guided {
-        q = closest((*s).raw, a, b);
-        d = dist(q, (*s).raw);
-    } else {
-        let u: V = unit(sub((*s).q, (*s).base));
-        let seg: V = sub(b, a);
-        let diff: V = sub(a, (*s).base);
-        let den: f64 = cross(u, seg);
-        if fabs(den) < 1e-09f64 {
-            return;
-        }
-        let k: f64 = cross(diff, u) / den;
-        let t: f64 = cross(diff, seg) / den;
-        if k < (-1e-09f64) || k > 1.0f64 + 1e-09f64 || t < 0.5f64 {
-            return;
-        }
-        q = add((*s).base, mul(u, t));
-        d = dist(q, (*s).q);
-    }
-    if d < (*s).segment_distance {
-        (*s).segment_distance = d;
-        (*s).segment = v(
-            round(q.x * 100.0f64) / 100.0f64,
-            round(q.y * 100.0f64) / 100.0f64,
-        );
-    }
-}
-
 fn guide_point(from: V, raw: V, diagonal: bool, grid: f64) -> V {
     let delta: V = sub(raw, from);
     if diagonal {
@@ -1326,166 +1265,314 @@ fn guide_point(from: V, raw: V, diagonal: bool, grid: f64) -> V {
     return v(from.x, from.y + grid * floor(delta.y / grid + 0.5f64));
 }
 
-unsafe fn target_snap(
-    p: *mut Json,
-    level: *mut i8,
-    kind: *mut i8,
-    q: *mut V,
-    tol: f64,
-    key: *mut i8,
-    except: *mut Json,
-    from: *mut V,
-    diagonal: bool,
-) -> bool {
-    let mut s: Target = Target {
-        raw: *q,
-        q: *q,
-        nearest: tol,
-        align_distance: tol,
-        segment_distance: tol,
-        guided: (from != (null_mut::<c_void>() as *mut V)),
-        ..zeroed()
-    };
-    if !from.is_null() {
-        s.base = *from;
-        let grid: f64 =
-            if (option(app().prefs.get(), c"gridSnaps".as_ptr().cast_mut(), true) as i32) != 0 {
-                clamp(
-                    number(
-                        app().prefs.get(),
-                        c"grid".as_ptr().cast_mut(),
-                        if units(p) >= MM {
-                            (10.0f64 / 25.4f64)
-                        } else {
-                            1.0f64
-                        },
-                    ),
-                    0.001f64,
-                    12000.0f64,
-                )
-            } else {
-                0.001f64
-            };
-        s.q = guide_point(*from, s.raw, diagonal, grid);
-        s.horizontal = fabs(s.q.y - (*from).y) < 1e-08f64;
-        s.axis = ((s.horizontal as i32) != 0 || fabs(s.q.x - (*from).x) < 1e-08f64);
-    }
-    let objs: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    let runs: *mut Json = get(p, c"mepRuns".as_ptr().cast_mut());
-    let system: *mut i8 = text(
-        get(mep(c"kinds".as_ptr().cast_mut()), kind),
-        c"system".as_ptr().cast_mut(),
-    );
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(runs) {
-            {
-                let r: *mut Json = at(runs, i);
-                let pts: *mut Json = get(r, c"pts".as_ptr().cast_mut());
-                if r == except
-                    || !is(r, c"levelId".as_ptr().cast_mut(), level)
-                    || !is(run_info(r), c"system".as_ptr().cast_mut(), system)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                {
-                    let mut j: i32 = 0;
-                    while j < count(pts) {
-                        {
-                            let b: V = xy(at(pts, j));
-                            point_target(&raw mut s, b, null_mut::<i8>());
-                            if j != 0 {
-                                line_target(&raw mut s, xy(at(pts, j - 1)), b);
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < count(objs) {
-            {
-                let o: *mut Json = at(objs, i);
-                if !is(o, c"levelId".as_ptr().cast_mut(), level) {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                let diff: V = sub(xy(o), s.raw);
-                let reach: f64 =
-                    tol + length(v(
-                        num(o, c"depth".as_ptr().cast_mut()),
-                        num(o, c"width".as_ptr().cast_mut()),
-                    )) + 6.0f64;
-                if (if !s.guided || !s.axis {
-                    ((length(diff) > reach) as i32)
-                } else {
-                    ((fabs(if (s.horizontal as i32) != 0 {
-                        diff.x
-                    } else {
-                        diff.y
-                    }) > reach) as i32)
-                }) != 0
-                {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                let ports: *mut Json = mep_ports(p, o);
-                {
-                    let mut j: i32 = 0;
-                    while j < count(ports) {
-                        {
-                            let port: *mut Json = at(ports, j);
-                            if is(port, c"system".as_ptr().cast_mut(), system) {
-                                point_target(&raw mut s, xy(port), id(port));
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                if count(ports) == 0
-                    && !get(definition(scene_library(), o), c"mep".as_ptr().cast_mut()).is_null()
-                {
-                    point_target(&raw mut s, xy(o), null_mut::<i8>());
-                }
-                drop(ports);
-            }
-            i += 1;
-        }
-    }
-    (*key.offset(0isize)) = 0 as i8;
-    if s.nearest < tol {
-        snprintf(
-            key,
-            256usize,
-            c"%s".as_ptr().cast_mut(),
-            &raw mut s.key as *mut i8,
-        );
-        (*q) = s.vertex;
-    } else if ((s.guided as i32) != 0 && dist(s.base, s.q) < 1e-06f64) {
-        (*q) = s.q;
-        return false;
-    } else if s.segment_distance < tol {
-        (*q) = s.segment;
-    } else if s.align_distance < tol {
-        (*q) = s.aligned;
-    } else {
-        (*q) = s.q;
-        return false;
-    }
-    return true;
+#[derive(Default)]
+struct Target {
+    raw: V,
+    q: V,
+    base: V,
+    vertex: V,
+    aligned: V,
+    segment: V,
+    nearest: f64,
+    align_distance: f64,
+    segment_distance: f64,
+    horizontal: bool,
+    guided: bool,
+    axis: bool,
+    key: CString,
 }
 
+struct RunSnap {
+    point: V,
+    hit: bool,
+    key: CString,
+}
+
+impl Target {
+    fn point(&mut self, q: V, key: &CStr) {
+        let distance = dist(q, self.raw);
+        if distance < self.nearest {
+            self.nearest = distance;
+            self.vertex = q;
+            self.key = bounded_label(&[key], 255);
+        }
+        if !self.guided || !self.axis {
+            return;
+        }
+        let d = if self.horizontal {
+            q.x - self.q.x
+        } else {
+            q.y - self.q.y
+        }
+        .abs();
+        if d < self.align_distance {
+            self.align_distance = d;
+            self.aligned = if self.horizontal {
+                v(q.x, self.base.y)
+            } else {
+                v(self.base.x, q.y)
+            };
+        }
+    }
+
+    fn line(&mut self, a: V, b: V) {
+        let (point, distance) = if !self.guided {
+            let q = closest(self.raw, a, b);
+            (q, dist(q, self.raw))
+        } else {
+            let u = unit(sub(self.q, self.base));
+            let segment = sub(b, a);
+            let diff = sub(a, self.base);
+            let den = cross(u, segment);
+            if den.abs() < 1e-9 {
+                return;
+            }
+            let k = cross(diff, u) / den;
+            let t = cross(diff, segment) / den;
+            if k < -1e-9 || k > 1. + 1e-9 || t < 0.5 {
+                return;
+            }
+            let q = add(self.base, mul(u, t));
+            (q, dist(q, self.q))
+        };
+        if distance < self.segment_distance {
+            self.segment_distance = distance;
+            self.segment = v(round(point.x * 100.) / 100., round(point.y * 100.) / 100.);
+        }
+    }
+
+    fn finish(self, tol: f64) -> RunSnap {
+        if self.nearest < tol {
+            return RunSnap {
+                point: self.vertex,
+                hit: true,
+                key: self.key,
+            };
+        }
+        let (point, hit) = if self.guided && dist(self.base, self.q) < 1e-6 {
+            (self.q, false)
+        } else if self.segment_distance < tol {
+            (self.segment, true)
+        } else if self.align_distance < tol {
+            (self.aligned, true)
+        } else {
+            (self.q, false)
+        };
+        RunSnap {
+            point,
+            hit,
+            key: CString::default(),
+        }
+    }
+}
+
+struct RunDrawing<'a> {
+    lib: PlanRef<'a>,
+    plan: PlanRef<'a>,
+    prefs: PlanRef<'a>,
+}
+
+impl RunDrawing<'_> {
+    fn grid(&self) -> f64 {
+        let default = if plan_units(self.plan) >= MM {
+            10. / 25.4
+        } else {
+            1.
+        };
+        clamp(self.prefs.number(c"grid", default), 0.001, 12000.)
+    }
+
+    fn snap(
+        &self,
+        level: &CStr,
+        kind: &CStr,
+        raw: V,
+        tol: f64,
+        except: PlanRef<'_>,
+        guide: Option<(V, bool)>,
+    ) -> RunSnap {
+        let mut target = Target {
+            raw,
+            q: raw,
+            nearest: tol,
+            align_distance: tol,
+            segment_distance: tol,
+            guided: guide.is_some(),
+            ..Default::default()
+        };
+        if let Some((from, diagonal)) = guide {
+            let grid = if self.prefs.option(c"gridSnaps", true) {
+                self.grid()
+            } else {
+                0.001
+            };
+            target.base = from;
+            target.q = guide_point(from, raw, diagonal, grid);
+            target.horizontal = (target.q.y - from.y).abs() < 1e-8;
+            target.axis = target.horizontal || (target.q.x - from.x).abs() < 1e-8;
+        }
+        let system = self
+            .lib
+            .field(c"mep")
+            .field(c"kinds")
+            .field(kind)
+            .text(c"system");
+        for run in self.plan.field(c"mepRuns").children() {
+            if run.same_node(except)
+                || !run.is(c"levelId", level)
+                || !run_definition(self.lib, run).is(c"system", system)
+            {
+                continue;
+            }
+            let mut previous = None;
+            for row in run.field(c"pts").children() {
+                let point = row.xy();
+                target.point(point, c"");
+                if let Some(prev) = previous {
+                    target.line(prev, point);
+                }
+                previous = Some(point);
+            }
+        }
+        for item in self
+            .plan
+            .field(c"objects")
+            .children()
+            .filter(|o| o.is(c"levelId", level))
+        {
+            let delta = sub(item.xy(), raw);
+            let reach = tol + length(v(item.num(c"depth"), item.num(c"width"))) + 6.;
+            let distance = if !target.guided || !target.axis {
+                length(delta)
+            } else if target.horizontal {
+                delta.x.abs()
+            } else {
+                delta.y.abs()
+            };
+            if distance > reach {
+                continue;
+            }
+            let ports = fixture_ports(self.lib, self.plan, item);
+            for port in &ports {
+                if port.system == system {
+                    target.point(port.point, &port.id);
+                }
+            }
+            if ports.is_empty() && !catalog_definition(self.lib, item).field(c"mep").is_null() {
+                target.point(item.xy(), c"");
+            }
+        }
+        target.finish(tol)
+    }
+
+    fn handle(
+        &self,
+        item: PlanRef<'_>,
+        handle: i32,
+        from: V,
+        to: V,
+        free_move: bool,
+        tolerance: f64,
+        suppress: bool,
+    ) -> Option<HandleMove> {
+        if handle < 100
+            || !(from.x + from.y + to.x + to.y).is_finite()
+            || run_definition(self.lib, item).is_null()
+        {
+            return None;
+        }
+        let index = (handle - 100) / 2;
+        let leg = (handle & 1) != 0;
+        let points = item.field(c"pts");
+        let last = points.count() - 1;
+        if points.kind() != ARRAY || last < 1 || index > last - i32::from(leg) {
+            return None;
+        }
+        let grid = self.grid();
+        let snap = !free_move && self.prefs.option(c"gridSnaps", true);
+        let a = points.at(index).xy();
+        let mut dest = to;
+        let mut key = CString::default();
+        if leg {
+            let b = points.at(index + 1).xy();
+            let normal = perp(unit(sub(b, a)));
+            let mut step = dot(normal, sub(to, from));
+            if snap {
+                step = grid * floor(step / grid + 0.5);
+            }
+            if step.abs() < 0.001 {
+                return None;
+            }
+            dest = add(a, mul(normal, step));
+        } else {
+            let hit = (!suppress && self.prefs.option(c"objectSnaps", true)).then(|| {
+                let source = self.plan.field(c"mepRuns").find_id(item.id());
+                self.snap(
+                    item.text(c"levelId"),
+                    item.text(c"kind"),
+                    to,
+                    tolerance,
+                    source,
+                    None,
+                )
+            });
+            if let Some(hit) = hit.filter(|hit| hit.hit) {
+                dest = hit.point;
+                key = hit.key;
+            } else if !free_move {
+                if snap {
+                    dest = mul(v(round(to.x / grid), round(to.y / grid)), grid);
+                }
+                for neighbor in [index - 1, index + 1] {
+                    if !(0..=last).contains(&neighbor) {
+                        continue;
+                    }
+                    let other = points.at(neighbor).xy();
+                    if (dest.x - other.x).abs() < tolerance {
+                        dest.x = other.x;
+                    }
+                    if (dest.y - other.y).abs() < tolerance {
+                        dest.y = other.y;
+                    }
+                }
+            }
+        }
+        Some(HandleMove {
+            index,
+            leg,
+            dest,
+            key,
+        })
+    }
+}
+
+struct HandleMove {
+    index: i32,
+    leg: bool,
+    dest: V,
+    key: CString,
+}
+
+impl<'a> RunDrawing<'a> {
+    /// # Safety
+    /// Keep the drawing, active scene and preferences readable throughout
+    /// this borrow. End the borrow before editing or calling the UI.
+    unsafe fn read(p: *mut Json) -> Self {
+        // SAFETY: the caller pins all three roots on this thread.
+        unsafe {
+            Self {
+                plan: PlanRef::from_raw(p),
+                lib: PlanRef::from_raw(scene_library().data),
+                prefs: PlanRef::from_raw(app().prefs.get()),
+            }
+        }
+    }
+}
+
+/// # Safety
+/// Call on the editor thread with a readable drawing and terminated
+/// names. The point is initialized and writable and the key has 256
+/// writable bytes. The optional excluded item is used only as an identity.
 #[no_mangle]
 pub unsafe extern "C" fn run_snap(
     p: *mut Json,
@@ -1496,9 +1583,33 @@ pub unsafe extern "C" fn run_snap(
     key: *mut i8,
     except: *mut Json,
 ) -> bool {
-    return target_snap(p, level, kind, q, tol, key, except, null_mut::<V>(), false);
+    if level.is_null() || kind.is_null() || q.is_null() || key.is_null() || !on_editor_thread() {
+        return false;
+    }
+    // SAFETY: read all inputs before writing either output.
+    let hit = unsafe {
+        let drawing = RunDrawing::read(p);
+        let except = drawing.plan.field(c"mepRuns").resolve_child(except);
+        drawing.snap(
+            CStr::from_ptr(level),
+            CStr::from_ptr(kind),
+            q.read(),
+            tol,
+            except,
+            None,
+        )
+    };
+    // SAFETY: the independent result caps the key at 255 bytes plus NUL.
+    unsafe {
+        std::ptr::copy_nonoverlapping(hit.key.as_ptr(), key, hit.key.count_bytes() + 1);
+        q.write(hit.point);
+    }
+    hit.hit
 }
 
+/// # Safety
+/// The item must be editable on the editor thread. It may be either
+/// a live drawing item or an independent drag preview.
 #[no_mangle]
 pub unsafe extern "C" fn edit_run_handle(
     o: *mut Json,
@@ -1507,108 +1618,31 @@ pub unsafe extern "C" fn edit_run_handle(
     to: V,
     free_move: bool,
 ) -> bool {
-    let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-    let leg: bool = (handle & 1) != 0;
-    if handle < 100 {
+    if !on_editor_thread() {
         return false;
     }
-    let i: i32 = (handle - 100) / 2;
-    let last: i32 = count(pts) - 1;
-    if (run_info(o).is_null()
-        || last < 1
-        || i + (leg as i32) > last
-        || !(fpclassify(
-            2,
-            1,
-            -1i32,
-            -2i32,
-            0,
-            (from.x + from.y + to.x + to.y) as f64,
-        ) <= 0))
-    {
+    let tol = clamp(8. / fmax(tool_zoom(), 0.01), 0.1, 48.);
+    // SAFETY: the query finishes before obtaining the exclusive draft.
+    let Some(edit) = (unsafe {
+        RunDrawing::read(plan()).handle(
+            PlanRef::from_raw(o),
+            handle,
+            from,
+            to,
+            free_move,
+            tol,
+            keydown(83),
+        )
+    }) else {
         return false;
-    }
-    let grid: f64 = clamp(
-        number(
-            app().prefs.get(),
-            c"grid".as_ptr().cast_mut(),
-            if units(plan()) >= MM {
-                (10.0f64 / 25.4f64)
-            } else {
-                1.0f64
-            },
-        ),
-        0.001f64,
-        12000.0f64,
-    );
-    let snap: bool = !free_move
-        && (option(app().prefs.get(), c"gridSnaps".as_ptr().cast_mut(), true) as i32) != 0;
-    let a: V = xy(at(pts, i));
-    let b: V = xy(at(pts, i + 1));
-    let mut dest: V = to;
-    let mut key: [i8; 256] = [
-        0i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    if leg {
-        let normal: V = perp(unit(sub(b, a)));
-        let mut step: f64 = dot(normal, sub(to, from));
-        if snap {
-            step = grid * floor(step / grid + 0.5f64);
-        }
-        if fabs(step) < 0.001f64 {
-            return false;
-        }
-        dest = add(a, mul(normal, step));
-    } else {
-        let tol: f64 = clamp(8.0f64 / fmax(tool_zoom(), 0.01f64), 0.1f64, 48.0f64);
-        let source: *mut Json = find_id(get(plan(), c"mepRuns".as_ptr().cast_mut()), id(o));
-        if (keydown(83) as i32) != 0
-            || !option(app().prefs.get(), c"objectSnaps".as_ptr().cast_mut(), true)
-            || !run_snap(
-                plan(),
-                text(o, c"levelId".as_ptr().cast_mut()),
-                text(o, c"kind".as_ptr().cast_mut()),
-                &raw mut dest,
-                tol,
-                &raw mut key as *mut i8,
-                source,
-            )
-        {
-            if snap {
-                dest = mul(v(round(to.x / grid), round(to.y / grid)), grid);
-            }
-            {
-                let mut k: i32 = i - 1;
-                'cycle1: while !free_move && k <= i + 1 {
-                    {
-                        if k < 0 || k > last {
-                            {
-                                k += 2;
-                                continue 'cycle1;
-                            }
-                        }
-                        let other: V = xy(at(pts, k));
-                        if fabs(dest.x - other.x) < tol {
-                            dest.x = other.x;
-                        }
-                        if fabs(dest.y - other.y) < tol {
-                            dest.y = other.y;
-                        }
-                    }
-                    k += 2;
-                }
-            }
-        }
-    }
-    commit_handle(PlanEdit::from_raw(o), i, leg, dest, fixed_cstr(&key))
+    };
+    commit_handle(
+        unsafe { PlanEdit::from_raw(o) },
+        edit.index,
+        edit.leg,
+        edit.dest,
+        &edit.key,
+    )
 }
 
 fn commit_handle(mut run: PlanEdit<'_>, i: i32, leg: bool, dest: V, key: &CStr) -> bool {
@@ -1738,32 +1772,45 @@ fn join_points(
     (result.view().count() >= 2).then_some(result)
 }
 
+/// # Safety
+/// The active drawing and sketch belong to this editor thread. No other
+/// code may edit the sketch while adding the point.
 #[no_mangle]
-pub unsafe extern "C" fn run_point(mut p: V, shift: bool, ctrl: bool) {
-    if app().sketch.get().is_null() {
-        app().sketch.set(node(ARRAY));
+pub unsafe extern "C" fn run_point(p: V, shift: bool, ctrl: bool) {
+    if !on_editor_thread() {
+        return;
     }
-    let mut key: [i8; 256] = [0; 256];
-    if !ctrl {
-        run_snap(
-            plan(),
-            level_id(),
-            mep_tool_kind(app().variant.get()),
-            &raw mut p,
-            clamp(9.0f64 / tool_zoom(), 0.5f64, 12.0f64),
-            &raw mut key as *mut i8,
-            null_mut::<Json>(),
-        );
+    let hit = if ctrl {
+        RunSnap {
+            point: p,
+            hit: false,
+            key: CString::default(),
+        }
+    } else {
+        // SAFETY: read the drawing before borrowing the independent sketch.
+        unsafe {
+            RunDrawing::read(plan()).snap(
+                CStr::from_ptr(level_id()),
+                run_kind(app().variant.get()),
+                p,
+                clamp(9. / tool_zoom(), 0.5, 12.),
+                PlanRef::empty(),
+                None,
+            )
+        }
+    };
+    if app().sketch.get().is_null() {
+        app().sketch.set(json::Owned::empty_array().into_raw());
     }
     append_run_point(
-        PlanEdit::from_raw(app().sketch.get()),
-        p,
+        unsafe { PlanEdit::from_raw(app().sketch.get()) },
+        hit.point,
         shift,
         ctrl,
-        fixed_cstr(&key),
+        &hit.key,
     );
-    app().start.set(p);
-    redraw();
+    app().start.set(hit.point);
+    unsafe { redraw() };
 }
 
 fn matching_end(
@@ -1985,61 +2032,59 @@ pub unsafe extern "C" fn run_drawing() -> bool {
         && app().edit_mode.get() == 0;
 }
 
-unsafe fn run_cursor(raw: V, shift: bool, ctrl: bool, key: *mut i8) -> V {
-    let origin: *mut Json = at(app().sketch.get(), 0);
-    let mut q: V = raw;
-    let mut from: V = xy(origin);
-    let tol: f64 = if (option(app().prefs.get(), c"objectSnaps".as_ptr().cast_mut(), true) as i32)
-        != 0
-        && !keydown(83)
-    {
-        clamp(8.0f64 / fmax(tool_zoom(), 0.01f64), 0.1f64, 48.0f64)
-    } else {
-        0.0f64
-    };
-    let hit: bool = target_snap(
-        plan(),
-        level_id(),
-        mep_tool_kind(app().variant.get()),
-        &raw mut q,
-        tol,
-        key,
-        null_mut::<Json>(),
-        if !origin.is_null() && !ctrl {
-            (&raw mut from)
+/// # Safety
+/// The editor owns the active drawing and sketch. No UI calls may
+/// replace them while computing the snap.
+unsafe fn run_cursor(raw: V, shift: bool, ctrl: bool) -> RunSnap {
+    let suppress = keydown(83);
+    let tolerance = clamp(8. / fmax(tool_zoom(), 0.01), 0.1, 48.);
+    // SAFETY: return only the result and scalar preferences. Do not keep
+    // an editor borrow across the fallback snap operation.
+    let (mut hit, first, show) = unsafe {
+        let drawing = RunDrawing::read(plan());
+        let origin = PlanRef::from_raw(app().sketch.get()).at(0);
+        let tol = if drawing.prefs.option(c"objectSnaps", true) && !suppress {
+            tolerance
         } else {
-            null_mut::<V>()
-        },
-        shift,
-    );
-    if !hit && origin.is_null() && !ctrl {
-        q = snap_position(raw, false, false, keydown(83), false);
+            0.
+        };
+        let guide = (!origin.is_null() && !ctrl).then(|| (origin.xy(), shift));
+        let result = drawing.snap(
+            CStr::from_ptr(level_id()),
+            run_kind(app().variant.get()),
+            raw,
+            tol,
+            PlanRef::empty(),
+            guide,
+        );
+        (
+            result,
+            origin.is_null(),
+            drawing.prefs.option(c"showSnap", true),
+        )
+    };
+    if !hit.hit && first && !ctrl {
+        hit.point = unsafe { snap_position(raw, false, false, suppress, false) };
     }
-    app().snapped.set(q);
-    app().snap_active.set(
-        (option(app().prefs.get(), c"showSnap".as_ptr().cast_mut(), true) as i32) != 0
-            && ((hit as i32) != 0 || dist(raw, q) > 0.001f64),
-    );
+    app().snapped.set(hit.point);
+    app()
+        .snap_active
+        .set(show && (hit.hit || dist(raw, hit.point) > 0.001));
     app().snap_kind.set(SNAP_END);
-    app().end.set(q);
-    return q;
+    app().end.set(hit.point);
+    hit
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn run_motion(raw: V, keys: u64) {
-    let mut key: [i8; 256] = [0; 256];
-    app()
-        .drag_ctrl
-        .set((keys & 8u64) != 0u64 || (keydown(17) as i32) != 0);
-    app()
-        .drag_shift
-        .set((keys & 4u64) != 0u64 || (keydown(16) as i32) != 0);
-    run_cursor(
-        raw,
-        app().drag_shift.get(),
-        app().drag_ctrl.get(),
-        &raw mut key as *mut i8,
-    );
+    if !on_editor_thread() {
+        return;
+    }
+    let ctrl = (keys & 8) != 0 || keydown(17);
+    let shift = (keys & 4) != 0 || keydown(16);
+    app().drag_ctrl.set(ctrl);
+    app().drag_shift.set(shift);
+    unsafe { run_cursor(raw, shift, ctrl) };
 }
 
 unsafe fn build_leg(q: V, shift: bool, ctrl: bool, key: &CStr) {
@@ -2059,14 +2104,16 @@ unsafe fn build_leg(q: V, shift: bool, ctrl: bool, key: &CStr) {
 pub unsafe extern "C" fn run_click(raw: V, keys: u64) {
     let shift = (keys & 4) != 0 || keydown(16);
     let ctrl = (keys & 8) != 0 || keydown(17);
-    let mut key = [0i8; 256];
-    let q = run_cursor(raw, shift, ctrl, key.as_mut_ptr());
+    if !on_editor_thread() {
+        return;
+    }
+    let RunSnap { point: q, key, .. } = run_cursor(raw, shift, ctrl);
     if !app().sketch.get().is_null() {
-        build_leg(q, shift, ctrl, fixed_cstr(&key));
+        build_leg(q, shift, ctrl, &key);
     } else {
         let mut pts = json::Owned::empty_array();
-        append_run_point(pts.edit(), q, shift, ctrl, fixed_cstr(&key));
-        if key[0] == 0 {
+        append_run_point(pts.edit(), q, shift, ctrl, &key);
+        if key.is_empty() {
             let lib = PlanRef::from_raw(scene_library().data);
             let plan = PlanRef::from_raw(plan());
             let spec = run_spec(lib, plan, run_kind(app().variant.get()), false);
@@ -2189,29 +2236,22 @@ pub unsafe extern "C" fn run_preview() -> *mut Json {
     run.into_raw()
 }
 
-unsafe fn default_rise(r: *mut Json) -> f64 {
-    if is(
-        r,
-        c"elevation".as_ptr().cast_mut(),
-        c"ceiling".as_ptr().cast_mut(),
-    ) {
-        let l: *mut Json = find_id(
-            get(plan(), c"levels".as_ptr().cast_mut()),
-            text(r, c"levelId".as_ptr().cast_mut()),
-        );
-        return round(
-            number(l, c"height".as_ptr().cast_mut(), 96.0f64)
-                - ((if (air(r) as i32) != 0 { 0 } else { 12 }) as f64),
-        );
+fn default_rise(lib: PlanRef<'_>, plan: PlanRef<'_>, run: PlanRef<'_>) -> f64 {
+    let duct = is_duct(lib, run);
+    match run.text(c"elevation").to_bytes() {
+        b"ceiling" => {
+            let floor = plan.field(c"levels").find_id(run.text(c"levelId"));
+            round(floor.number(c"height", 96.) - if duct { 0. } else { 12. })
+        }
+        b"joists" => {
+            if duct {
+                0.
+            } else {
+                18.
+            }
+        }
+        _ => round(run_height_for(plan, run) + 24.),
     }
-    if is(
-        r,
-        c"elevation".as_ptr().cast_mut(),
-        c"joists".as_ptr().cast_mut(),
-    ) {
-        return (if (air(r) as i32) != 0 { 0 } else { 18 }) as f64;
-    }
-    return round(run_height(plan(), r) + 24.0f64);
 }
 
 fn reverse_run(mut run: PlanEdit<'_>) {
@@ -2220,654 +2260,402 @@ fn reverse_run(mut run: PlanEdit<'_>) {
     run.swap_fields(c"riseStart", c"riseEnd");
 }
 
-unsafe fn run_summary(
-    r: *mut Json,
-    length0: *mut i8,
-    length2: *mut i8,
-    height: *mut i8,
-    fit: *mut i8,
+fn measurements(
+    fields: &mut InspectorFields,
+    lib: PlanRef<'_>,
+    plan: PlanRef<'_>,
+    run: PlanRef<'_>,
 ) {
-    let pts: *mut Json = get(r, c"pts".as_ptr().cast_mut());
-    let mut total: f64 = 0.0f64;
-    let z: f64 = run_height(plan(), r);
-    {
-        let mut i: i32 = 1;
-        while i < count(pts) {
-            total += dist(xy(at(pts, i - 1)), xy(at(pts, i)));
-            i += 1;
-        }
-    }
-    let mut above: [i8; 64] = [0; 64];
-    plan_length(length0, run_length(plan(), r), plan());
-    plan_length(length2, total, plan());
-    plan_length(&raw mut above as *mut i8, fabs(z), plan());
-    if fabs(z) < 0.05f64 {
-        strcpy(height, c"At floor level".as_ptr().cast_mut());
+    let page = wide_str!("Measurements");
+    let pts = run.field(c"pts");
+    let total = terrain::path_length(pts.count() as usize, false, |i| pts.at(i as i32).xy());
+    let z = run_height_for(plan, run);
+    let height = if z.abs() < 0.05 {
+        "At floor level".to_owned()
     } else {
-        snprintf(
-            height,
-            96usize,
-            c"%s %s floor".as_ptr().cast_mut(),
-            &raw mut above as *mut i8,
-            if z < 0.0f64 {
-                c"below".as_ptr().cast_mut()
-            } else {
-                c"above".as_ptr().cast_mut()
-            },
-        );
-    }
-    let elbows: i32 = run_elbows(r);
-    let (_, tees) = junctions(plan(), text(r, c"levelId".as_ptr().cast_mut()), r);
-    snprintf(
-        fit,
-        80usize,
-        c"%d elbow%s, %d tee%s".as_ptr().cast_mut(),
-        elbows,
-        if elbows == 1 {
-            c"".as_ptr().cast_mut()
-        } else {
-            c"s".as_ptr().cast_mut()
-        },
-        tees,
-        if tees == 1 {
-            c"".as_ptr().cast_mut()
-        } else {
-            c"s".as_ptr().cast_mut()
-        },
+        let side = if z < 0. { "below" } else { "above" };
+        format!("{} {side} floor", plan_length_text(plan, z.abs()))
+    };
+    let elbows = run_elbows_for(run);
+    let (_, tees) = run_connections(lib, plan, Some(run.text(c"levelId")), run);
+    let plural = |n| if n == 1 { "" } else { "s" };
+    let fit = format!(
+        "{elbows} elbow{}, {tees} tee{}",
+        plural(elbows),
+        plural(tees)
     );
+    for (key, label, text) in [
+        (
+            c"_total",
+            wide_str!("Length").as_slice(),
+            plan_length_text(plan, run_distance(plan, run)).into_owned(),
+        ),
+        (
+            c"_plan",
+            wide_str!("Plan length"),
+            plan_length_text(plan, total).into_owned(),
+        ),
+        (c"_height", wide_str!("Centerline"), height),
+        (c"_fittings", wide_str!("Fittings"), fit),
+    ] {
+        fields
+            .add(page, key, label, READ_FIELD)
+            .options(&CString::new(text).unwrap());
+    }
+    if run.flag(c"auto") {
+        fields
+            .add(page, c"_origin", wide_str!("Origin"), READ_FIELD)
+            .options(if is_duct(lib, run) {
+                c"Connect Registers"
+            } else {
+                c"Connect Fixtures"
+            });
+    }
 }
 
-unsafe fn edit_spec(target: *mut Json, defaults: bool) {
-    let draft: *mut Json = copy(target);
-    let materials: *mut Json = node(ARRAY);
-    let list: *mut Json = mep(c"materials".as_ptr().cast_mut());
-    let kinds: *mut Json = mep(c"kinds".as_ptr().cast_mut());
-    let types: *mut Json = node(ARRAY);
-    {
-        let mut i: i32 = 0;
-        while i < count(kinds) {
-            if is(
-                at(kinds, i),
-                c"family".as_ptr().cast_mut(),
-                text(run_info(target), c"family".as_ptr().cast_mut()),
-            ) {
-                push(types, copy(at(kinds, i)));
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(list) {
-            if compatible(
-                PlanRef::from_raw(list).at(i),
-                PlanRef::from_raw(draft).text(c"kind"),
-            ) {
-                push(materials, copy(at(list, i)));
-            }
-            i += 1;
-        }
-    }
-    setstr(
-        draft,
-        c"material".as_ptr().cast_mut(),
-        id(run_material(draft)),
-    );
-    let duct: bool = air(draft);
-    let mut length0: [i8; 64] = [0; 64];
-    let mut length2: [i8; 64] = [0; 64];
-    let mut height: [i8; 96] = [0; 96];
-    let mut fit: [i8; 80] = [0; 80];
-    let mut f: [Setting; 25] = [Setting::default(); 25];
-    let mut n: i32 = 0;
-    if !defaults {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"kind".as_ptr().cast_mut(),
-            label: if (duct as i32) != 0 {
-                wide_ptr!("Duct type")
-            } else {
-                wide_ptr!("System")
-            },
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: types,
-        };
-    }
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("General"),
-        path: c"size".as_ptr().cast_mut(),
-        label: if (duct as i32) != 0 {
-            wide_ptr!("Round diameter")
-        } else {
-            wide_ptr!("Nominal size")
-        },
-        type_: POSITIVE,
-        initial: 1.0f64,
-        min: 0.01f64,
-        max: 240.0f64,
-        ..Default::default()
-    };
-    if !duct {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"material".as_ptr().cast_mut(),
-            label: wide_ptr!("Material"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: materials,
-        };
-    }
-    if (duct as i32) != 0
-        && !is(
-            draft,
-            c"kind".as_ptr().cast_mut(),
-            c"flex-duct".as_ptr().cast_mut(),
-        )
-    {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"shape".as_ptr().cast_mut(),
-            label: wide_ptr!("Duct shape"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"round=Round|rect=Rectangular".as_ptr().cast_mut(),
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"ductWidth".as_ptr().cast_mut(),
-            label: wide_ptr!("Rectangular width"),
-            type_: POSITIVE,
-            initial: 14.0f64,
-            min: 2.0f64,
-            max: 240.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"ductHeight".as_ptr().cast_mut(),
-            label: wide_ptr!("Rectangular height"),
-            type_: POSITIVE,
-            initial: 8.0f64,
-            min: 2.0f64,
-            max: 240.0f64,
-            ..Default::default()
-        };
-    }
-    if is(
-        draft,
-        c"kind".as_ptr().cast_mut(),
-        c"drain".as_ptr().cast_mut(),
-    ) {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"slope".as_ptr().cast_mut(),
-            label: wide_ptr!("Fall in inches per foot"),
-            type_: REAL_VALUE,
-            initial: 0.25f64,
-            min: 0.0f64,
-            max: 12.0f64,
-            ..Default::default()
-        };
-    }
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("General"),
-        path: c"elevation".as_ptr().cast_mut(),
-        label: wide_ptr!("Route"),
-        type_: CHOICE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: c"joists=Floor joists|ceiling=Ceiling|custom=Custom"
-            .as_ptr()
-            .cast_mut(),
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("General"),
-        path: c"z".as_ptr().cast_mut(),
-        label: wide_ptr!("Custom center height"),
-        type_: DISTANCE,
-        initial: (if (duct as i32) != 0 { 84 } else { 48 }) as f64,
-        min: -10000i32 as f64,
-        max: 10000.0f64,
-        ..Default::default()
-    };
-    if defaults {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"_reset".as_ptr().cast_mut(),
-            label: wide_ptr!("Restore original defaults"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-    } else {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"label".as_ptr().cast_mut(),
-            label: wide_ptr!("Plan label"),
-            type_: LABEL,
-            ..Default::default()
-        };
-        let rise: f64 = default_rise(draft);
-        setbool(
-            draft,
-            c"startRise".as_ptr().cast_mut(),
-            (get(draft, c"riseStart".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json)),
-        );
-        setbool(
-            draft,
-            c"endRise".as_ptr().cast_mut(),
-            (get(draft, c"riseEnd".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json)),
-        );
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Connections"),
-            path: c"startRise".as_ptr().cast_mut(),
-            label: wide_ptr!("Vertical leg at start"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Connections"),
-            path: c"riseStart".as_ptr().cast_mut(),
-            label: wide_ptr!("Start height above floor"),
-            type_: DISTANCE,
-            initial: rise,
-            min: -10000i32 as f64,
-            max: 10000.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Connections"),
-            path: c"endRise".as_ptr().cast_mut(),
-            label: wide_ptr!("Vertical leg at end"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Connections"),
-            path: c"riseEnd".as_ptr().cast_mut(),
-            label: wide_ptr!("End height above floor"),
-            type_: DISTANCE,
-            initial: rise,
-            min: -10000i32 as f64,
-            max: 10000.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Connections"),
-            path: c"_reverse".as_ptr().cast_mut(),
-            label: if (is(
-                draft,
-                c"kind".as_ptr().cast_mut(),
-                c"drain".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
+struct RunProperties {
+    draft: json::Owned,
+    fields: InspectorFields,
+    title: [u16; 96],
+    original_kind: CString,
+    duct: bool,
+}
+
+impl RunProperties {
+    fn new(
+        lib: PlanRef<'_>,
+        plan: PlanRef<'_>,
+        run: PlanRef<'_>,
+        defaults: bool,
+        batch: bool,
+    ) -> Option<Self> {
+        let mut draft = run.duplicate()?;
+        let kind = run_definition(lib, run);
+        draft
+            .edit()
+            .set_text(c"material", pipe_material_spec(lib, run).id());
+        let duct = is_duct(lib, run);
+        let mut fields = InspectorFields::default();
+        let general = wide_str!("General");
+        let mep = lib.field(c"mep");
+        if !defaults {
+            let mut types = json::Owned::empty_array();
+            for item in mep
+                .field(c"kinds")
+                .children()
+                .filter(|k| k.is(c"family", kind.text(c"family")))
             {
-                wide_ptr!("Reverse flow direction")
-            } else {
-                wide_ptr!("Reverse direction")
-            },
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-        if flag(draft, c"auto".as_ptr().cast_mut()) {
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Connections"),
-                path: c"auto".as_ptr().cast_mut(),
-                label: wide_ptr!("Allow automatic rerouting"),
-                type_: CHECK_BOX,
-                initial: 1.0f64,
-                ..Default::default()
-            };
-        }
-        if !visiting_specs() {
-            run_summary(
-                target,
-                &raw mut length0 as *mut i8,
-                &raw mut length2 as *mut i8,
-                &raw mut height as *mut i8,
-                &raw mut fit as *mut i8,
-            );
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Measurements"),
-                path: c"_total".as_ptr().cast_mut(),
-                label: wide_ptr!("Length"),
-                type_: READ_FIELD,
-                initial: 0.0f64,
-                min: 0.0f64,
-                max: 0.0f64,
-                options: &raw mut length0 as *mut i8,
-                ..Default::default()
-            };
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Measurements"),
-                path: c"_plan".as_ptr().cast_mut(),
-                label: wide_ptr!("Plan length"),
-                type_: READ_FIELD,
-                initial: 0.0f64,
-                min: 0.0f64,
-                max: 0.0f64,
-                options: &raw mut length2 as *mut i8,
-                ..Default::default()
-            };
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Measurements"),
-                path: c"_height".as_ptr().cast_mut(),
-                label: wide_ptr!("Centerline"),
-                type_: READ_FIELD,
-                initial: 0.0f64,
-                min: 0.0f64,
-                max: 0.0f64,
-                options: &raw mut height as *mut i8,
-                ..Default::default()
-            };
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Measurements"),
-                path: c"_fittings".as_ptr().cast_mut(),
-                label: wide_ptr!("Fittings"),
-                type_: READ_FIELD,
-                initial: 0.0f64,
-                min: 0.0f64,
-                max: 0.0f64,
-                options: &raw mut fit as *mut i8,
-                ..Default::default()
-            };
-            if flag(draft, c"auto".as_ptr().cast_mut()) {
-                f[{
-                    let old = n;
-                    n += 1;
-                    old
-                } as usize] = Setting {
-                    page: wide_ptr!("Measurements"),
-                    path: c"_origin".as_ptr().cast_mut(),
-                    label: wide_ptr!("Origin"),
-                    type_: READ_FIELD,
-                    initial: 0.0f64,
-                    min: 0.0f64,
-                    max: 0.0f64,
-                    options: if (duct as i32) != 0 {
-                        c"Connect Registers".as_ptr().cast_mut()
+                types.edit().append_owned(item.duplicate()?);
+            }
+            fields
+                .add(
+                    general,
+                    c"kind",
+                    if duct {
+                        wide_str!("Duct type")
                     } else {
-                        c"Connect Fixtures".as_ptr().cast_mut()
+                        wide_str!("System")
                     },
-                    ..Default::default()
-                };
-            }
+                    CHOICE,
+                )
+                .items(types);
         }
-    }
-    let mut title: [u16; 96] = [0; 96];
-    write_wide(
-        &mut title,
-        PlanRef::from_raw(run_info(draft)).text(c"title"),
-    );
-    let mut ui: Inspector = Inspector {
-        title: &raw mut title as *mut u16,
-        target: draft,
-        fields: &raw mut f as *mut Setting,
-        count: n,
-        ..Default::default()
-    };
-    if inspect_settings(&raw mut ui) {
-        if (is(
-            draft,
-            c"kind".as_ptr().cast_mut(),
-            c"drain".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            && get(draft, c"slope".as_ptr().cast_mut()).is_null()
-            && !is(
-                target,
-                c"kind".as_ptr().cast_mut(),
-                c"drain".as_ptr().cast_mut(),
+        fields
+            .add(
+                general,
+                c"size",
+                if duct {
+                    wide_str!("Round diameter")
+                } else {
+                    wide_str!("Nominal size")
+                },
+                POSITIVE,
             )
-        {
-            setnum(draft, c"slope".as_ptr().cast_mut(), 0.25f64);
+            .range(1., 0.01, 240.);
+        if !duct {
+            let mut materials = json::Owned::empty_array();
+            for material in mep
+                .field(c"materials")
+                .children()
+                .filter(|&m| compatible(m, run.text(c"kind")))
+            {
+                materials.edit().append_owned(material.duplicate()?);
+            }
+            fields
+                .add(general, c"material", wide_str!("Material"), CHOICE)
+                .items(materials);
+        } else if !run.is(c"kind", c"flex-duct") {
+            fields
+                .add(general, c"shape", wide_str!("Duct shape"), CHOICE)
+                .options(c"round=Round|rect=Rectangular");
+            fields
+                .add(
+                    general,
+                    c"ductWidth",
+                    wide_str!("Rectangular width"),
+                    POSITIVE,
+                )
+                .range(14., 2., 240.);
+            fields
+                .add(
+                    general,
+                    c"ductHeight",
+                    wide_str!("Rectangular height"),
+                    POSITIVE,
+                )
+                .range(8., 2., 240.);
         }
-        if (rectangular(draft) as i32) != 0
-            && get(draft, c"ductWidth".as_ptr().cast_mut()).is_null()
-        {
-            setnum(draft, c"ductWidth".as_ptr().cast_mut(), 14.0f64);
+        if run.is(c"kind", c"drain") {
+            fields
+                .add(
+                    general,
+                    c"slope",
+                    wide_str!("Fall in inches per foot"),
+                    REAL_VALUE,
+                )
+                .range(0.25, 0., 12.);
         }
-        if (is(
-            draft,
-            c"elevation".as_ptr().cast_mut(),
-            c"custom".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            && get(draft, c"z".as_ptr().cast_mut()).is_null()
-        {
-            setnum(
-                draft,
-                c"z".as_ptr().cast_mut(),
-                (if (duct as i32) != 0 { 84 } else { 48 }) as f64,
+        fields
+            .add(general, c"elevation", wide_str!("Route"), CHOICE)
+            .options(c"joists=Floor joists|ceiling=Ceiling|custom=Custom");
+        fields
+            .add(general, c"z", wide_str!("Custom center height"), DISTANCE)
+            .range(if duct { 84. } else { 48. }, -10000., 10000.);
+        if defaults {
+            fields.add(
+                general,
+                c"_reset",
+                wide_str!("Restore original defaults"),
+                CHECK_BOX,
             );
-        }
-        {
-            let mut i: i32 = 0;
-            while i < 2 {
-                {
-                    let use_: *mut i8 = if i != 0 {
-                        c"endRise".as_ptr().cast_mut()
-                    } else {
-                        c"startRise".as_ptr().cast_mut()
-                    };
-                    let h: *mut i8 = if i != 0 {
-                        c"riseEnd".as_ptr().cast_mut()
-                    } else {
-                        c"riseStart".as_ptr().cast_mut()
-                    };
-                    if !flag(draft, use_) {
-                        unset(draft, h);
-                    } else if get(draft, h).is_null() {
-                        setnum(draft, h, default_rise(draft));
-                    }
-                    unset(draft, use_);
-                }
-                i += 1;
+        } else {
+            fields.add(general, c"label", wide_str!("Plan label"), LABEL);
+            let tab = wide_str!("Connections");
+            let rise = default_rise(lib, plan, run);
+            for (flag, key, name, label) in [
+                (
+                    c"startRise",
+                    c"riseStart",
+                    wide_str!("Vertical leg at start").as_slice(),
+                    wide_str!("Start height above floor").as_slice(),
+                ),
+                (
+                    c"endRise",
+                    c"riseEnd",
+                    wide_str!("Vertical leg at end"),
+                    wide_str!("End height above floor"),
+                ),
+            ] {
+                draft.edit().set_flag(flag, !run.field(key).is_null());
+                fields.add(tab, flag, name, CHECK_BOX);
+                fields
+                    .add(tab, key, label, DISTANCE)
+                    .range(rise, -10000., 10000.);
+            }
+            fields.add(
+                tab,
+                c"_reverse",
+                if run.is(c"kind", c"drain") {
+                    wide_str!("Reverse flow direction")
+                } else {
+                    wide_str!("Reverse direction")
+                },
+                CHECK_BOX,
+            );
+            if run.flag(c"auto") {
+                fields
+                    .add(
+                        tab,
+                        c"auto",
+                        wide_str!("Allow automatic rerouting"),
+                        CHECK_BOX,
+                    )
+                    .initial(1.);
+            }
+            if !batch {
+                measurements(&mut fields, lib, plan, run);
             }
         }
-        clean_spec(
-            PlanRef::from_raw(scene_library().data),
-            PlanEdit::from_raw(draft),
-        );
-        if defaults {
-            let all: *mut Json =
-                ensure(settings(plan()), c"mepDefaults".as_ptr().cast_mut(), OBJECT);
-            if flag(draft, c"_reset".as_ptr().cast_mut()) {
-                unset(all, text(target, c"kind".as_ptr().cast_mut()));
-                if count(all) == 0 {
-                    unset(settings(plan()), c"mepDefaults".as_ptr().cast_mut());
-                }
-            } else {
-                clean_defaults(
-                    PlanRef::from_raw(scene_library().data),
-                    PlanEdit::from_raw(draft),
-                    PlanRef::from_raw(target).text(c"kind"),
-                );
-                put(all, text(target, c"kind".as_ptr().cast_mut()), copy(draft));
+        let mut title = [0; 96];
+        write_wide(&mut title, kind.text(c"title"));
+        Some(Self {
+            draft,
+            fields,
+            title,
+            original_kind: run.text(c"kind").to_owned(),
+            duct,
+        })
+    }
+
+    fn finish(&mut self, lib: PlanRef<'_>, plan: PlanRef<'_>) {
+        let mut run = self.draft.edit();
+        if run.view().is(c"kind", c"drain") && self.original_kind.as_c_str() != c"drain" {
+            run.default_number(c"slope", 0.25);
+        }
+        if is_duct(lib, run.view()) && has_rectangular_section(run.view()) {
+            run.default_number(c"ductWidth", 14.);
+        }
+        if run.view().is(c"elevation", c"custom") {
+            run.default_number(c"z", if self.duct { 84. } else { 48. });
+        }
+        for (enable, rise) in [(c"startRise", c"riseStart"), (c"endRise", c"riseEnd")] {
+            if !run.view().flag(enable) {
+                run.unset(rise);
+            } else if run.view().field(rise).is_null() {
+                let value = default_rise(lib, plan, run.view());
+                run.set_number(rise, value);
+            }
+            run.unset(enable);
+        }
+        clean_spec(lib, run);
+    }
+
+    fn apply_defaults(mut self, lib: PlanRef<'_>, mut config: PlanEdit<'_>) {
+        if config.view().field(c"mepDefaults").kind() == NIL {
+            config.replace_object(c"mepDefaults");
+        }
+        let mut defaults = config.field(c"mepDefaults");
+        if self.draft.view().flag(c"_reset") {
+            defaults.unset(&self.original_kind);
+            if defaults.view().count() == 0 {
+                config.unset(c"mepDefaults");
             }
         } else {
-            if flag(draft, c"_reverse".as_ptr().cast_mut()) {
-                reverse_run(PlanEdit::from_raw(draft));
-            }
-            unset(draft, c"_reverse".as_ptr().cast_mut());
-            let label: *mut Json = get(draft, c"label".as_ptr().cast_mut());
-            if !label.is_null() && (*label).kind == STRING {
-                let mut first: *mut i8 = (*label).value;
-                {
-                    let place = &raw mut first;
-                    *place =
-                        (*place).offset(strspn(first, c" \r\n\t".as_ptr().cast_mut()) as isize);
-                    *place
-                };
-                let mut len: usize = strlen(first);
-                while len != 0
-                    && !strchr(
-                        c" \r\n\t".as_ptr().cast_mut(),
-                        *first.offset((len - 1usize) as isize) as i32,
-                    )
-                    .is_null()
-                {
-                    len -= 1;
-                }
-                memmove((*label).value as *mut c_void, first as *mut c_void, len);
-                (*(*label).value.offset(len as isize)) = 0 as i8;
-                if len == 0 {
-                    unset(draft, c"label".as_ptr().cast_mut());
-                }
-            }
-            {
-                let mut i: i32 = count(target) - 1;
-                while i >= 0 {
-                    {
-                        let old: *mut Json = at(target, i);
-                        if get(draft, (*old).key).is_null() {
-                            remove_at(target, i);
-                        }
-                    }
-                    i -= 1;
-                }
-            }
-            merge_fields(target, draft);
+            clean_defaults(lib, self.draft.edit(), &self.original_kind);
+            defaults.replace(&self.original_kind, self.draft);
         }
-        changed(true);
     }
-    drop(types);
-    drop(materials);
-    drop(draft);
+
+    fn apply(mut self, mut target: PlanEdit<'_>) {
+        if self.draft.view().flag(c"_reverse") {
+            reverse_run(self.draft.edit());
+        }
+        self.draft.edit().unset(c"_reverse");
+        let label = self.draft.view().field(c"label");
+        if label.kind() == STRING {
+            let text = label.as_text().to_bytes();
+            let content = |b: &u8| !b" \r\n\t".contains(b);
+            if let (Some(first), Some(last)) = (
+                text.iter().position(content),
+                text.iter().rposition(content),
+            ) {
+                if first != 0 || last + 1 != text.len() {
+                    let clean = CString::new(&text[first..=last]).unwrap();
+                    self.draft.edit().set_text(c"label", &clean);
+                }
+            } else {
+                self.draft.edit().unset(c"label");
+            }
+        }
+        for i in (0..target.view().count()).rev() {
+            if target
+                .view()
+                .at(i)
+                .key()
+                .is_none_or(|key| self.draft.view().field(key).is_null())
+            {
+                target.remove(i);
+            }
+        }
+        target.merge_from(self.draft.view());
+    }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn mep_specification(o: *mut Json) -> bool {
-    if o.is_null() || !(strcmp(entity_group(plan(), o), c"mepRuns".as_ptr().cast_mut()) == 0) {
-        return false;
-    }
-    edit_spec(o, false);
-    return true;
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn mep_defaults_for(kind: *mut i8) {
-    if find_id(mep(c"kinds".as_ptr().cast_mut()), kind).is_null() {
+/// # Safety
+/// The editor owns the active document and catalog. Only the independent
+/// draft is lent to the modal dialog or batch visitor.
+unsafe fn edit_run_properties(mut props: RunProperties, target: Option<(*mut Json, u64)>) {
+    let instance = app().doc.get().instance;
+    let revision = app().doc.get().revision;
+    let source = plan();
+    // SAFETY: all choice lists and measurement strings belong to props.
+    if !unsafe { props.fields.edit(&props.title, &mut props.draft) } {
         return;
     }
-    let mut run = run_spec(
-        PlanRef::from_raw(scene_library().data),
-        PlanRef::from_raw(plan()),
-        CStr::from_ptr(kind),
-        false,
-    );
-    edit_spec(run.as_mut_ptr(), true);
+    let doc = app().doc.get();
+    if doc.instance != instance || doc.revision != revision || doc.plan != source {
+        return;
+    }
+    // SAFETY: resolve the current roots after the modal loop. No original
+    // item pointer is dereferenced until its identity is found in the plan.
+    let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+    let mut current = unsafe { PlanEdit::from_raw(source) };
+    props.finish(lib, current.view());
+    if let Some((identity, stamp)) = target {
+        let mut runs = current.field(c"mepRuns");
+        let Some(index) = runs.view().child_index(identity) else {
+            return;
+        };
+        if runs.view().at(index).stamp(0) != stamp {
+            return;
+        }
+        props.apply(runs.at(index));
+    } else {
+        props.apply_defaults(lib, current.field(c"settings"));
+    }
+    // SAFETY: all drawing edits end before dispatching notifications.
+    unsafe { changed(true) };
+}
+
+/// # Safety
+/// The active document must be editable on its owning thread. The input
+/// is only compared to live rows and may have been removed.
+#[no_mangle]
+pub unsafe extern "C" fn mep_specification(o: *mut Json) -> bool {
+    if !on_editor_thread() || o.is_null() {
+        return false;
+    }
+    // SAFETY: capture only a private draft and its source identity.
+    let (drawing, lib) = unsafe {
+        (
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(scene_library().data),
+        )
+    };
+    let run = drawing.field(c"mepRuns").resolve_child(o);
+    let Some(props) = RunProperties::new(lib, drawing, run, false, visiting_specs()) else {
+        return false;
+    };
+    let stamp = run.stamp(0);
+    unsafe { edit_run_properties(props, Some((o, stamp))) };
+    true
+}
+
+/// # Safety
+/// The editor owns the current drawing. The kind is null or terminated
+/// and stays readable until the draft has been created.
+#[no_mangle]
+pub unsafe extern "C" fn mep_defaults_for(kind: *mut i8) {
+    if !on_editor_thread() || kind.is_null() {
+        return;
+    }
+    let (kind, lib, drawing) = unsafe {
+        (
+            CStr::from_ptr(kind),
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+        )
+    };
+    if lib.field(c"mep").field(c"kinds").find_id(kind).is_null() {
+        return;
+    }
+    let run = run_spec(lib, drawing, kind, false);
+    if let Some(props) = RunProperties::new(lib, drawing, run.view(), true, visiting_specs()) {
+        unsafe { edit_run_properties(props, None) };
+    }
 }
 
 unsafe fn edit_defaults() {
-    let kind: *mut i8 = mep_tool_kind(app().variant.get());
-    let mut key: [i8; 64] = [0; 64];
-    snprintf(
-        &raw mut key as *mut i8,
-        size_of::<[i8; 64]>(),
-        c"mep-defaults-%s".as_ptr().cast_mut(),
-        if (*kind as i32) != 0 {
-            kind
-        } else {
-            c"cold".as_ptr().cast_mut()
-        },
+    let name = run_kind(app().variant.get());
+    let key = bounded_label(
+        &[
+            c"mep-defaults-",
+            if name.is_empty() { c"cold" } else { name },
+        ],
+        63,
     );
-    default_settings(&raw mut key as *mut i8);
+    // SAFETY: the default-settings dialog reads this owned key synchronously.
+    unsafe { default_settings(key.as_ptr().cast_mut()) };
 }
 
 /// The schedule columns that tell one kind of run from another. The texts
@@ -2892,127 +2680,113 @@ fn compare_runs(x: &RunGroup<'_>, y: &RunGroup<'_>) -> Ordering {
         .then_with(|| number_order(x.height, y.height))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn mep_schedule(p: *mut Json, level: *mut i8, hvac: bool) -> *mut Json {
-    let mut columns: [*mut i8; 8] = [
-        c"Floor".as_ptr().cast_mut(),
-        c"System".as_ptr().cast_mut(),
-        c"Material".as_ptr().cast_mut(),
-        c"Size".as_ptr().cast_mut(),
-        c"Runs".as_ptr().cast_mut(),
-        c"Total length".as_ptr().cast_mut(),
-        c"Elbows".as_ptr().cast_mut(),
-        c"Tees".as_ptr().cast_mut(),
+pub(crate) fn run_table(
+    lib: PlanRef<'_>,
+    plan: PlanRef<'_>,
+    level: Option<&CStr>,
+    hvac: bool,
+) -> json::Owned {
+    let columns = [
+        c"Floor",
+        c"System",
+        c"Material",
+        c"Size",
+        c"Runs",
+        c"Total length",
+        c"Elbows",
+        c"Tees",
     ];
-    let t: *mut Json = report_table(
-        if (hvac as i32) != 0 {
-            c"Ducts and Fittings".as_ptr().cast_mut()
+    let mut table = report_data(
+        if hvac {
+            c"Ducts and Fittings"
         } else {
-            c"Pipes and Fittings".as_ptr().cast_mut()
+            c"Pipes and Fittings"
         },
-        &raw mut columns as *mut *mut i8,
-        ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32),
+        columns,
         4,
     );
-    let runs: *mut Json = get(p, c"mepRuns".as_ptr().cast_mut());
-    let rows: *mut Json = get(t, c"rows".as_ptr().cast_mut());
-    let mut groups: Vec<RunGroup<'_>> = Vec::new();
-    for i in 0..count(runs) {
-        let r: *mut Json = at(runs, i);
-        if (!level.is_null() && !is(r, c"levelId".as_ptr().cast_mut(), level)) || air(r) != hvac {
+    let runs = plan.field(c"mepRuns");
+    let mut groups = Vec::new();
+    for i in 0..runs.count() {
+        let run = runs.at(i);
+        if level.is_some_and(|id| !run.is(c"levelId", id)) || is_duct(lib, run) != hvac {
             continue;
         }
-        // SAFETY: the plan and the catalog are only read until the table is
-        // complete, so these texts outlive `groups`.
+        let rect = hvac && has_rectangular_section(run);
         groups.push(RunGroup {
-            level: PlanRef::from_raw(r).text(c"levelId"),
-            type_: PlanRef::from_raw(run_info(r)).text(c"label"),
-            mat: PlanRef::from_raw(run_material(r)).text(c"label"),
-            width: if rectangular(r) {
-                run_width(r)
+            level: run.text(c"levelId"),
+            type_: run_definition(lib, run).text(c"label"),
+            mat: pipe_material_spec(lib, run).text(c"label"),
+            width: if rect {
+                outside_width(lib, run)
             } else {
-                num(r, c"size".as_ptr().cast_mut())
+                run.num(c"size")
             },
-            height: if rectangular(r) {
-                num(r, c"ductHeight".as_ptr().cast_mut())
-            } else {
-                0.0f64
-            },
+            height: if rect { run.num(c"ductHeight") } else { 0. },
             index: i,
         });
     }
     crt_sort(&mut groups, compare_runs);
-    let (junction, _) = junctions(p, level, null_mut::<Json>());
-    let n = groups.len();
+    let (junctions, _) = run_connections(lib, plan, level, PlanRef::empty());
     let mut i = 0;
-    while i < n {
-        if count(rows) >= 8192 {
-            setbool(t, c"limited".as_ptr().cast_mut(), true);
+    while i < groups.len() {
+        if table.view().field(c"rows").count() >= 8192 {
+            table.edit().set_flag(c"limited", true);
             break;
         }
-        let g: RunGroup<'_> = groups[i];
-        let mut total: f64 = 0.0f64;
-        let mut elbows: i32 = 0;
-        let mut tees: i32 = 0;
+        let group = groups[i];
+        let mut total = 0.;
+        let (mut elbows, mut tees) = (0_i64, 0_i64);
         let mut j = i;
         loop {
-            let r: *mut Json = at(runs, groups[j].index);
-            total += run_length(p, r);
-            elbows += run_elbows(r);
-            tees += tee_count(junction[groups[j].index as usize]);
+            let index = groups[j].index;
+            let run = runs.at(index);
+            total += run_distance(plan, run);
+            elbows += i64::from(run_elbows_for(run));
+            tees += i64::from(tee_count(junctions[index as usize]));
             j += 1;
-            if !(j < n && compare_runs(&groups[j], &g) == Ordering::Equal) {
+            if j == groups.len() || compare_runs(&groups[j], &group) != Ordering::Equal {
                 break;
             }
         }
-        let mut size: [i8; 80] = [0; 80];
-        let mut length0: [i8; 64] = [0; 64];
-        let mut qty: [i8; 32] = [0; 32];
-        let mut bend: [i8; 32] = [0; 32];
-        let mut tee: [i8; 32] = [0; 32];
-        run_size(at(runs, g.index), units(p) >= MM, &raw mut size as *mut i8);
-        plan_length(&raw mut length0 as *mut i8, total, p);
-        snprintf(
-            &raw mut qty as *mut i8,
-            size_of::<[i8; 32]>(),
-            c"%d".as_ptr().cast_mut(),
-            (j - i) as i32,
-        );
-        snprintf(
-            &raw mut bend as *mut i8,
-            size_of::<[i8; 32]>(),
-            c"%d".as_ptr().cast_mut(),
-            elbows,
-        );
-        snprintf(
-            &raw mut tee as *mut i8,
-            size_of::<[i8; 32]>(),
-            c"%d".as_ptr().cast_mut(),
-            tees,
-        );
-        let mut values: [*mut i8; 8] = [
-            text(
-                find_id(
-                    get(p, c"levels".as_ptr().cast_mut()),
-                    g.level.as_ptr().cast_mut(),
-                ),
-                c"name".as_ptr().cast_mut(),
-            ),
-            g.type_.as_ptr().cast_mut(),
-            g.mat.as_ptr().cast_mut(),
-            &raw mut size as *mut i8,
-            &raw mut qty as *mut i8,
-            &raw mut length0 as *mut i8,
-            &raw mut bend as *mut i8,
-            &raw mut tee as *mut i8,
-        ];
-        let row: *mut Json = push(rows, node(ARRAY));
-        for value in values {
-            push(row, string_value(value));
+        let size = run_size_text(lib, runs.at(group.index), plan_units(plan) >= MM);
+        let floor = plan.field(c"levels").find_id(group.level).text(c"name");
+        let length = CString::new(plan_length_text(plan, total).as_bytes()).unwrap();
+        let number = |n: i64| CString::new(n.to_string()).unwrap();
+        let mut row = json::Owned::empty_array();
+        for cell in [
+            floor,
+            group.type_,
+            group.mat,
+            &size,
+            &number((j - i) as i64),
+            &length,
+            &number(elbows),
+            &number(tees),
+        ] {
+            row.edit().append_owned(json::Owned::text(cell));
         }
+        table.edit().field(c"rows").append_owned(row);
         i = j;
     }
-    return t;
+    table
+}
+
+/// # Safety
+/// A supplied plan and catalog must be readable, and level is a
+/// terminated string or null. The caller owns the complete table.
+#[no_mangle]
+pub unsafe extern "C" fn mep_schedule(p: *mut Json, level: *mut i8, hvac: bool) -> *mut Json {
+    // SAFETY: the table copies its cells before these borrows end.
+    unsafe {
+        run_table(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            (!level.is_null()).then(|| CStr::from_ptr(level)),
+            hvac,
+        )
+    }
+    .into_raw()
 }
 
 unsafe fn removable_run(run: *mut Json) -> bool {
@@ -3124,6 +2898,111 @@ pub unsafe extern "C" fn mep_command(cmd: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_library() -> json::Owned {
+        json::Owned::from_bytes(
+            br#"{"mep":{"kinds":{
+            "cold":{"id":"cold","label":"Cold","family":"pipe","system":"water","abbr":"CW"},
+            "drain":{"id":"drain","family":"pipe","system":"waste"},
+            "supply-duct":{"id":"supply-duct","family":"duct","system":"air","abbr":"SA"}
+        }}}"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn snaps_obey_floor_system_and_strict_tolerance() {
+        let lib = test_library();
+        let plan = json::Owned::from_bytes(
+            br#"{"mepRuns":[
+            {"kind":"cold","levelId":"L","pts":[{"x":10,"y":0},{"x":10,"y":20}]},
+            {"kind":"drain","levelId":"L","pts":[{"x":9,"y":8}]},
+            {"kind":"cold","levelId":"U","pts":[{"x":9,"y":8}]}
+        ]}"#,
+        )
+        .unwrap();
+        let none = PlanRef::empty();
+        let drawing = RunDrawing {
+            lib: lib.view(),
+            plan: plan.view(),
+            prefs: none,
+        };
+        let snap = |tol, except, guide| drawing.snap(c"L", c"cold", v(9., 8.), tol, except, guide);
+        assert!(!snap(1., none, None).hit);
+        assert!(!snap(2., plan.view().field(c"mepRuns").at(0), None).hit);
+        let hit = snap(2., none, None);
+        assert!(hit.hit && near(dist(hit.point, v(10., 8.)), 0.) && hit.key.is_empty());
+        let guided = snap(2., none, Some((v(0., 9.), false)));
+        assert!(guided.hit && near(dist(guided.point, v(10., 9.)), 0.));
+        let vertex = drawing.snap(c"L", c"cold", v(10., 1.), 2., none, None);
+        assert!(vertex.hit && near(dist(vertex.point, v(10., 0.)), 0.));
+    }
+
+    #[test]
+    fn run_labels_keep_nominal_fractions_and_bound_custom_text() {
+        let lib = test_library();
+        let mut item = json::Owned::from_bytes(br#"{"kind":"cold","size":1.0625}"#).unwrap();
+        assert_eq!(
+            run_size_text(lib.view(), item.view(), true).as_c_str(),
+            c"1-1/8\""
+        );
+        item.edit().set_text(c"kind", c"supply-duct");
+        item.edit().set_number(c"size", 6.);
+        assert_eq!(
+            run_size_text(lib.view(), item.view(), true).as_c_str(),
+            c"Ø152"
+        );
+        let long = CString::new("ä".repeat(90)).unwrap();
+        item.edit().set_text(c"label", &long);
+        let caption = run_caption(lib.view(), PlanRef::empty(), item.view());
+        assert!(caption.count_bytes() < 160 && caption.to_str().is_ok());
+    }
+
+    #[test]
+    fn editing_a_run_is_transactional_and_keeps_endpoint_metadata() {
+        let lib = test_library();
+        let mut item = json::Owned::from_bytes(
+            br#"{"kind":"cold","size":1,"startAt":"fixture",
+            "pts":[{"x":1,"y":0},{"x":4,"y":0}]}"#,
+        )
+        .unwrap();
+        let before = item.view().stamp(0);
+        let mut props =
+            RunProperties::new(lib.view(), PlanRef::empty(), item.view(), false, true).unwrap();
+        props.draft.edit().set_text(c"label", c" \t return  \n");
+        props.draft.edit().set_text(c"kind", c"drain");
+        props.draft.edit().set_flag(c"_reverse", true);
+        props.finish(lib.view(), PlanRef::empty());
+        assert_eq!(item.view().stamp(0), before);
+        props.apply(item.edit());
+        assert_eq!(item.view().text(c"label"), c"return");
+        assert_eq!(item.view().num(c"slope"), 0.25);
+        assert!(item.view().field(c"_reverse").is_null());
+        assert_eq!(item.view().text(c"endAt"), c"fixture");
+        assert_eq!(item.view().field(c"pts").at(0).num(c"x"), 4.);
+    }
+
+    #[test]
+    fn schedule_groups_runs_but_respects_level_and_family() {
+        let lib = test_library();
+        let plan = json::Owned::from_bytes(
+            br#"{"levels":[{"id":"L","name":"Lower"}],"mepRuns":[
+            {"kind":"cold","levelId":"L","size":0.5,"pts":[{"x":10,"y":0},{"x":10,"y":20}]},
+            {"kind":"cold","levelId":"L","size":0.5,"pts":[{"x":0,"y":5},{"x":10,"y":5}]},
+            {"kind":"supply-duct","levelId":"L","size":6},
+            {"kind":"cold","levelId":"U","size":0.5}
+        ]}"#,
+        )
+        .unwrap();
+        let table = run_table(lib.view(), plan.view(), Some(c"L"), false);
+        let rows = table.view().field(c"rows");
+        assert_eq!(rows.count(), 1);
+        let row = rows.at(0);
+        assert_eq!(row.at(0).as_text(), c"Lower");
+        assert_eq!(row.at(3).as_text(), c"1/2\"");
+        assert_eq!(row.at(4).as_text(), c"2");
+        assert_eq!(row.at(7).as_text(), c"1");
+    }
 
     #[test]
     fn move_end_and_reverse_keep_endpoint_data_with_each_tip() {

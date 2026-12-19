@@ -10481,6 +10481,16 @@ static int duct_measures(HWND h) {
     check_combo_value(h, 3, L"1 elbow, 0 tees");
     return IDCANCEL;
 }
+static int stale_return_duct(HWND h) {
+    inspector_change(h, 3, L"36 in");
+    app.doc.instance++;
+    return IDOK;
+}
+static int changed_return_duct(HWND h) {
+    inspector_change(h, 3, L"37 in");
+    setnum(at(get(plan(), "mepRuns"), 0), "ductWidth", 23);
+    return IDOK;
+}
 static void placement_tools(void) {
     command(NEW_PLAN);
     panel(P_PROPERTIES);
@@ -10535,6 +10545,17 @@ static void placement_tools(void) {
     expect_inspector(L"Return Duct", duct_measures);
     command(SPEC);
     CHECK(step == app.doc.current);
+    unsigned instance = app.doc.instance;
+    expect_inspector(L"Return Duct", stale_return_duct);
+    CHECK(mep_specification(o));
+    CHECK(app.doc.instance == instance + 1);
+    app.doc.instance = instance;
+    CHECK(num(o, "ductWidth") == 22 && step == app.doc.current);
+    expect_inspector(L"Return Duct", changed_return_duct);
+    CHECK(mep_specification(o));
+    CHECK(num(o, "ductWidth") == 23 && step == app.doc.current);
+    setnum(o, "ductWidth", 22);
+    CHECK(!mep_specification(get(o, "pts")));
     expect_prompt(L"Open Architect", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();

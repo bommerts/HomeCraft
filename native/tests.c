@@ -16113,6 +16113,13 @@ static void test_run_defaults(void) {
     Json *pts = json("[{\"x\":0,\"y\":0},{\"x\":50,\"y\":0}]");
     Json *cold = new_run(p, id(l), "cold", pts, false), *duct = new_run(p, id(l), "return-duct", pts, false);
     CHECK(cold && duct && num(cold, "z") == -9 && is(cold, "elevation", "custom"));
+    V candidate = v(8, 10);
+    char attachment[257] = {1, 0};
+    attachment[256] = 85;
+    CHECK(!run_snap(p, id(l), "cold", &candidate, 1, NULL, NULL));
+    CHECK(!run_snap(p, id(l), "cold", NULL, 1, attachment, NULL) && attachment[0] == 1);
+    CHECK(!run_snap(p, id(l), "cold", &candidate, 1, attachment, NULL));
+    CHECK(!attachment[0] && attachment[256] == 85 && candidate.x == 8 && candidate.y == 10);
     char s[160];
     run_label(cold, s);
     CHECK(SAME(s, "1-1/4\" CW"));

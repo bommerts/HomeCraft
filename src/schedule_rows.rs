@@ -1231,7 +1231,7 @@ fn equipment_order(a: PlanRef<'_>, b: PlanRef<'_>) -> Ordering {
         .then_with(|| ((a.num(c"_order") - b.num(c"_order")) as i32).cmp(&0))
 }
 
-fn connection_text(r: &mut PlanEdit<'_>, ports: PlanItem<'_>) {
+fn connection_text(lib: PlanRef<'_>, r: &mut PlanEdit<'_>, ports: PlanItem<'_>) {
     const KINDS: [(&CStr, &CStr, &CStr); 4] = [
         (c"hot", c"HW ", c"water"),
         (c"cold", c"CW ", c"water"),
@@ -1244,9 +1244,8 @@ fn connection_text(r: &mut PlanEdit<'_>, ports: PlanItem<'_>) {
     let mut parts = ScheduleTree::object();
     for (kind, label, group) in KINDS {
         for port in ports.items().filter(|port| port.is(c"type", kind)) {
-            // SAFETY: the port is live, and the buffer has the required 80 bytes.
-            let size = unsafe { TextBuf::<80>::fill(|out| run_size(port.raw(), false, out)) };
-            let text = joined_text(96, &[label, size.text()]);
+            let size = run_size_text(lib, port.view(), false);
+            let text = joined_text(96, &[label, &size]);
             append_unique(&mut parts.edit(), group, &text, c", ");
         }
     }
@@ -1311,14 +1310,9 @@ fn duct_row(src: Source<'_>, rows: &mut PlanEdit<'_>, o: PlanItem<'_>, info: Pla
     } else {
         c"round"
     };
-    // SAFETY: the run is a live node of the plan, and the buffer has 80 bytes.
-    let (width, run, size) = unsafe {
-        (
-            run_width(o.raw()),
-            run_length(src.plan.raw(), o.raw()),
-            TextBuf::<80>::fill(|out| run_size(o.raw(), src.metric(), out)),
-        )
-    };
+    let width = outside_width(src.catalog, o.view());
+    let run = run_distance(src.plan.view(), o.view());
+    let size = run_size_text(src.catalog, o.view(), src.metric());
     let height = src.length(o.num(c"z"));
     let mounting = match o.text(c"elevation").to_bytes() {
         b"ceiling" => c"In ceiling".to_owned(),
@@ -1338,7 +1332,7 @@ fn duct_row(src: Source<'_>, rows: &mut PlanEdit<'_>, o: PlanItem<'_>, info: Pla
     r.set_number(c"_length", run);
     r.set_text(c"description", &description);
     r.set_text(c"type", type_);
-    r.set_text(c"size", size.text());
+    r.set_text(c"size", &size);
     r.set_text(c"mounting", &mounting);
     add_equipment(rows, tree);
 }
@@ -1421,7 +1415,7 @@ fn equipment_rows(src: Source<'_>, hvac: bool, limited: &mut bool) -> ScheduleTr
             r.set_text(c"type", type_);
             r.set_text(c"mounting", &mounting_text(src, o.view(), it.view()));
         } else {
-            connection_text(&mut r, ports.item());
+            connection_text(src.catalog, &mut r, ports.item());
         }
         add_equipment(&mut rows, new);
     }

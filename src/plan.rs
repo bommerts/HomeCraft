@@ -6140,15 +6140,18 @@ unsafe fn run_plan(d: *mut Draw, o: *mut Json, tees: i32, preview: bool) {
             i += 1;
         }
     }
-    let mut label: [i8; 160] = [0; 160];
-    run_label(o, &raw mut label as *mut i8);
+    let label = run_caption(
+        PlanRef::from_raw(scene_library().data),
+        PlanRef::from_raw(plan()),
+        PlanRef::from_raw(o),
+    );
     let size: f64 = if (duct as i32) != 0 {
         clamp(run_width(o) * 0.42f64, 3.0f64, 5.5f64)
     } else {
         4.5f64
     };
     let height: i32 = px(clamp(size * tool_zoom(), 8.0f64, 128.0f64));
-    let margin: f64 = (((strlen(&raw mut label as *mut i8) * (height as usize)) as f64) * 0.31f64)
+    let margin: f64 = (((label.count_bytes() * (height as usize)) as f64) * 0.31f64)
         / fmax(0.01f64, tool_zoom())
         + ((if (duct as i32) != 0 { 3 } else { 5 }) as f64);
     if len > 2.0f64 * margin {
@@ -6182,7 +6185,7 @@ unsafe fn run_plan(d: *mut Draw, o: *mut Json, tees: i32, preview: bool) {
         styled_caption(
             d,
             center,
-            &raw mut label as *mut i8,
+            label.as_ptr().cast_mut(),
             height,
             col,
             atan2(u.y, u.x),
@@ -6811,10 +6814,16 @@ unsafe fn linework(d: *mut Draw) {
                     }
                 }
                 if k == 3 {
-                    let tees: *mut u8 = if !(*d).dc.is_null() {
-                        run_junctions(plan(), level_id())
+                    let tees = if !(*d).dc.is_null() {
+                        run_connections(
+                            PlanRef::from_raw(scene_library().data),
+                            PlanRef::from_raw(plan()),
+                            Some(std::ffi::CStr::from_ptr(level_id())),
+                            PlanRef::empty(),
+                        )
+                        .0
                     } else {
-                        null_mut::<u8>()
+                        Vec::new()
                     };
                     {
                         let mut group: i32 = 0;
@@ -6850,11 +6859,11 @@ unsafe fn linework(d: *mut Draw) {
                                             run_plan(
                                                 d,
                                                 o,
-                                                if !tees.is_null() {
-                                                    (*tees.offset(i as isize) as i32)
-                                                } else {
-                                                    0
-                                                },
+                                                i32::from(
+                                                    tees.get(i as usize)
+                                                        .copied()
+                                                        .unwrap_or_default(),
+                                                ),
                                                 false,
                                             );
                                         }
@@ -6865,7 +6874,6 @@ unsafe fn linework(d: *mut Draw) {
                             group += 1;
                         }
                     }
-                    free(tees as *mut c_void);
                     {
                         k += 1;
                         continue 'cycle4;

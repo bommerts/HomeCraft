@@ -645,20 +645,41 @@ pub unsafe extern "C" fn report_table(
     n: i32,
     numeric: i32,
 ) -> *mut Json {
-    let mut table = ScheduleTree::object();
+    // SAFETY: take views of the native strings only for the table build.
+    let title = if title.is_null() {
+        c""
+    } else {
+        unsafe { CStr::from_ptr(title) }
+    };
+    let labels = unsafe { report_cells(headers, n) }.iter().map(|&cell| {
+        if cell.is_null() {
+            c""
+        } else {
+            unsafe { CStr::from_ptr(cell) }
+        }
+    });
+    report_data(title, labels, numeric).into_raw()
+}
+
+pub(crate) fn report_data<'a>(
+    title: &CStr,
+    headers: impl IntoIterator<Item = &'a CStr>,
+    numeric: i32,
+) -> json::Owned {
+    let mut table = json::Owned::empty_object();
     let mut t = table.edit();
     t.default_array(c"columns");
-    setstr(t.as_mut_ptr(), c"title".as_ptr().cast_mut(), title);
+    t.set_text(c"title", title);
     t.default_array(c"rows");
     let mut columns = t.field(c"columns");
-    for (i, &label) in report_cells(headers, n).iter().enumerate() {
-        let mut c = columns.append_object();
-        setstr(c.as_mut_ptr(), c"label".as_ptr().cast_mut(), label);
+    for (i, label) in headers.into_iter().enumerate() {
+        let mut column = columns.append_object();
+        column.set_text(c"label", label);
         if i as i32 >= numeric {
-            c.set_text(c"align", c"right");
+            column.set_text(c"align", c"right");
         }
     }
-    table.into_raw()
+    table
 }
 
 /// # Safety
@@ -2552,13 +2573,14 @@ unsafe extern "C" fn schedule_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64)
     'cases3: {
         match cmd {
             21 => {
-                let t: *mut Json = mep_schedule(
-                    plan(),
-                    null_mut::<i8>(),
-                    strcmp(key, c"hvac-schedule".as_ptr().cast_mut()) == 0,
+                let mut table = run_table(
+                    PlanRef::from_raw(scene_library().data),
+                    PlanRef::from_raw(plan()),
+                    None,
+                    CStr::from_ptr(key) == c"hvac-schedule",
                 );
                 let mut detail: ScheduleDialog = ScheduleDialog {
-                    table: t,
+                    table: table.as_mut_ptr(),
                     index: -1i32,
                     ..Default::default()
                 };
@@ -2569,7 +2591,6 @@ unsafe extern "C" fn schedule_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64)
                     schedule_dialog,
                     &raw mut detail as i64,
                 );
-                drop(t);
                 return 1i64;
             }
             20 => {

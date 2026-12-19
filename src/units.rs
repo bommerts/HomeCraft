@@ -254,6 +254,15 @@ pub(crate) fn measurement_text(
 /// Ten significant digits, with the same exponent thresholds as %.10g.
 /// Material codes and other saved keys depend on the exact spelling.
 pub(crate) fn decimal_key(x: f64) -> std::ffi::CString {
+    significant_decimal(x, 10)
+}
+
+/// Six significant digits for legacy size labels and dimension names.
+pub(crate) fn six_digits(x: f64) -> std::ffi::CString {
+    significant_decimal(x, 6)
+}
+
+fn significant_decimal(x: f64, precision: i32) -> std::ffi::CString {
     use std::ffi::CString;
     if !x.is_finite() {
         return match (x.is_nan(), x.is_sign_negative()) {
@@ -262,7 +271,7 @@ pub(crate) fn decimal_key(x: f64) -> std::ffi::CString {
             (false, false) => c"inf".to_owned(),
         };
     }
-    let rounded = format!("{:.9e}", x.abs());
+    let rounded = format!("{:.*e}", (precision - 1) as usize, x.abs());
     // Finite Rust exponential formatting always includes a decimal exponent.
     let (digits, exp) = rounded.split_once('e').expect("finite exponent");
     let exponent: i32 = exp.parse().expect("binary64 exponent");
@@ -270,11 +279,11 @@ pub(crate) fn decimal_key(x: f64) -> std::ffi::CString {
     if x.is_sign_negative() {
         out.push('-');
     }
-    if !(-4..10).contains(&exponent) {
+    if !(-4..precision).contains(&exponent) {
         out.push_str(digits.trim_end_matches('0').trim_end_matches('.'));
         out.push_str(&format!("e{exponent:+03}"));
     } else {
-        let places = (9 - exponent) as usize;
+        let places = (precision - 1 - exponent) as usize;
         let fixed = format!("{:.*}", places, x.abs());
         out.push_str(if places == 0 {
             &fixed
@@ -457,23 +466,25 @@ mod tests {
     use crate::{CM, INCHES, METERS};
 
     #[test]
-    fn decimal_keys_match_native_prices() {
+    fn price_keys_and_duct_sizes_match_native_number_formats() {
         fn check(x: f64) {
-            let mut native = [0i8; 64];
-            // SAFETY: a fixed double format and a bounded local destination.
-            unsafe {
-                crate::snprintf(
-                    native.as_mut_ptr(),
-                    native.len(),
-                    c"%.10g".as_ptr().cast_mut(),
-                    x,
+            for (format, text) in [(c"%.10g", decimal_key(x)), (c"%g", six_digits(x))] {
+                let mut native = [0i8; 64];
+                // SAFETY: fixed double formats and a bounded local destination.
+                unsafe {
+                    crate::snprintf(
+                        native.as_mut_ptr(),
+                        native.len(),
+                        format.as_ptr().cast_mut(),
+                        x,
+                    );
+                }
+                assert_eq!(
+                    text.as_c_str(),
+                    crate::fixed_cstr(&native),
+                    "{x:?} {format:?}"
                 );
             }
-            assert_eq!(
-                decimal_key(x).as_c_str(),
-                crate::fixed_cstr(&native),
-                "{x:?}"
-            );
         }
         for x in [
             0.0,
