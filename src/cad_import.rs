@@ -5,8 +5,10 @@
 use crate::dxf::name_order;
 use crate::scene::parse_color;
 use crate::*;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::ffi::{CStr, CString};
+use std::rc::Rc;
 
 /// Build the AutoCAD Color Index palette: ten fixed colors, 240 hue ramps and
 /// six greys. Computed at compile time, so lookups need no lazy setup.
@@ -1555,248 +1557,239 @@ pub unsafe extern "C" fn edit_import_layers(
     true
 }
 
-unsafe extern "C" fn drawing_options(h: *mut c_void, changes: *mut Json, ctx: *mut c_void) {
-    let draft: *mut Json = ctx as *mut Json;
-    if flag(changes, c"_layers".as_ptr().cast_mut()) {
-        let d: *mut Json = cad_source_data(plan(), draft);
-        edit_import_layers(
-            h,
-            get(d, c"layers".as_ptr().cast_mut()),
-            get(d, c"shapes".as_ptr().cast_mut()),
-            draft,
-            CAD_MAP_PLACED,
-        );
+fn import_fields(drawing: PlanRef<'_>, row: PlanRef<'_>, data: PlanRef<'_>) -> InspectorFields {
+    let mut fields = InspectorFields::default();
+    let page = wide_str!("Drawing");
+    fields.add(page, c"name", wide_str!("Name"), LABEL);
+    let floor = fields.add(page, c"levelId", wide_str!("Floor"), CHOICE);
+    if let Some(levels) = drawing.field(c"levels").duplicate() {
+        floor.items(levels);
+    }
+    for (key, label) in [
+        (c"x", wide_str!("Left").as_slice()),
+        (c"y", wide_str!("Top").as_slice()),
+    ] {
+        fields
+            .add(page, key, label, DISTANCE)
+            .range(0., -100000000., 100000000.);
+    }
+    fields
+        .add(page, c"rotation", wide_str!("Rotation"), DEGREES)
+        .range(0., -36000., 36000.);
+    fields
+        .add(page, c"scale", wide_str!("Scale"), REAL_VALUE)
+        .range(1., 0.0001, 10000.);
+    fields.add(page, c"mono", wide_str!("Monochrome"), CHECK_BOX);
+    fields
+        .add(page, c"_layers", wide_str!("DXF layers"), ACTION_FIELD)
+        .options(c"Layer Mapping...");
+    fields.add(
+        page,
+        c"_walls",
+        wide_str!("Convert to walls after OK"),
+        CHECK_BOX,
+    );
+
+    let page = wide_str!("Source");
+    let name = bounded_label(&[data.text(c"name")], 465);
+    let units = bounded_label(&[data.text(c"units")], 32);
+    let source = bounded_label(&[&name, c" (", &units, c")"], 511);
+    let scale = row.num(c"scale");
+    let length = |key: &CStr| plan_length_text(drawing, data.num(key) * scale);
+    let size = CString::new(format!("{} x {}", length(c"w"), length(c"h"))).unwrap_or_default();
+    let n = data.number(c"count", f64::from(data.field(c"shapes").count()));
+    let layers = data.field(c"layers").count();
+    let contents = CString::new(format!("{n:.0} entities on {layers} layers")).unwrap_or_default();
+    fields
+        .add(page, c"_source", page, READ_FIELD)
+        .options(&source);
+    fields
+        .add(page, c"_size", wide_str!("Placed size"), READ_FIELD)
+        .options(&size);
+    fields
+        .add(page, c"_count", wide_str!("Contents"), READ_FIELD)
+        .options(&contents);
+    fields
+}
+
+struct ImportEdit {
+    row: DrawingRow,
+    view: ViewMark,
+    layers: CadLayers,
+    initial: json::Owned,
+    mapping: RefCell<Option<LayerForm>>,
+    busy: Cell<bool>,
+}
+
+impl ImportEdit {
+    fn capture(
+        plan: PlanRef<'_>,
+        identity: *mut Json,
+    ) -> Option<(Rc<Self>, InspectorFields, json::Owned)> {
+        let row = DrawingRow::capture(plan, c"cadImports", identity)?;
+        let item = plan.field(c"cadImports").resolve_child(identity);
+        let data = imported_source(plan, item);
+        if !item.has(c"src") || data.is_null() {
+            return None;
+        }
+        let layers = CadLayers::read(data.field(c"layers"), data.field(c"shapes"));
+        let initial = layers.form(CadMapping::Placed, item).draft;
+        let state = Rc::new(Self {
+            row,
+            view: ViewMark::capture(),
+            layers,
+            initial,
+            mapping: RefCell::new(None),
+            busy: Cell::new(false),
+        });
+        Some((state, import_fields(plan, item, data), item.duplicate()?))
+    }
+
+    fn locate(&self, plan: PlanRef<'_>) -> Option<i32> {
+        if !self.view.current() {
+            return None;
+        }
+        let i = self.row.locate(plan)?;
+        let row = plan.field(c"cadImports").at(i);
+        (!imported_source(plan, row).is_null()).then_some(i)
+    }
+
+    fn form(&self) -> Option<LayerForm> {
+        let prior = self.mapping.try_borrow().ok()?;
+        let options = prior
+            .as_ref()
+            .map_or_else(|| self.initial.view(), |form| form.draft.view());
+        Some(self.layers.form(CadMapping::Placed, options))
     }
 }
 
+/// # Safety
+/// Only the registered inspector may request a layer editor. Release all
+/// inspector and drawing borrows before the nested modal loop.
+unsafe extern "C" fn drawing_options(h: *mut c_void, changes: *mut Json, token: *mut c_void) {
+    let Some(state) = InspectorContext::<ImportEdit>::lookup(token) else {
+        return;
+    };
+    let Some(ui) = InspectorUpdate::for_edit(h, changes, token) else {
+        return;
+    };
+    if state.busy.get()
+        || ui.edit(|edit| edit.view().flag(c"_layers")) != Some(true)
+        || state.locate(unsafe { PlanRef::from_raw(plan()) }).is_none()
+    {
+        return;
+    }
+    let _busy = TemporaryCell::new(&state.busy, true);
+    let Some(form) = state.form() else { return };
+    if let Some(accepted) = unsafe { form.run(h) } {
+        if ui.active() && state.locate(unsafe { PlanRef::from_raw(plan()) }).is_some() {
+            state.mapping.replace(Some(accepted));
+        }
+    }
+}
+
+/// Rotation is about the original drawing center. A simultaneous scale
+/// change still uses the previous outline, as in the interactive tool.
+fn position_import(
+    plan: PlanRef<'_>,
+    original: PlanRef<'_>,
+    mut draft: PlanEdit<'_>,
+) -> Option<i32> {
+    draft.unset(c"_walls");
+    if draft.view().text(c"name").is_empty() {
+        draft.set_text(c"name", original.text(c"name"));
+    }
+    let angle = draft.view().num(c"rotation") - original.num(c"rotation");
+    if angle.abs() > 1e-10 {
+        if let Some(outline) = imported_outline(plan, original) {
+            let arm = mul(sub(outline[2], outline[0]), 0.5);
+            draft.set_xy(add(draft.view().xy(), sub(arm, rotate(arm, angle))));
+        }
+    }
+    let levels = plan.field(c"levels");
+    (0..levels.count())
+        .rev()
+        .find(|&i| draft.view().is(c"levelId", levels.at(i).id()))
+}
+
+/// # Safety
+/// Run only on the editor thread. The row pointer is an identity and is
+/// resolved against the current drawing before reading or writing the row.
 #[no_mangle]
 pub unsafe extern "C" fn import_specification(o: *mut Json) -> bool {
-    if o.is_null() || get(o, c"src".as_ptr().cast_mut()).is_null() {
+    let Some(mark) = DrawingMark::capture() else {
         return false;
-    }
-    let d: *mut Json = cad_source_data(plan(), o);
-    if d.is_null() {
+    };
+    let Some((state, mut fields, mut draft)) =
+        ImportEdit::capture(unsafe { PlanRef::from_raw(plan()) }, o)
+    else {
         return false;
-    }
-    let draft: *mut Json = copy(o);
-    let mut details: [i8; 160] = [0; 160];
-    let mut w: [i8; 64] = [0; 64];
-    let mut h: [i8; 64] = [0; 64];
-    let mut size: [i8; 148] = [0; 148];
-    let mut source: [i8; 512] = [0; 512];
-    plan_length(
-        &raw mut w as *mut i8,
-        num(d, c"w".as_ptr().cast_mut()) * num(o, c"scale".as_ptr().cast_mut()),
-        plan(),
-    );
-    plan_length(
-        &raw mut h as *mut i8,
-        num(d, c"h".as_ptr().cast_mut()) * num(o, c"scale".as_ptr().cast_mut()),
-        plan(),
-    );
-    snprintf(
-        &raw mut size as *mut i8,
-        size_of::<[i8; 148]>(),
-        c"%s x %s".as_ptr().cast_mut(),
-        &raw mut w as *mut i8,
-        &raw mut h as *mut i8,
-    );
-    format_utf8!(
-        ((&raw mut source) as *mut i8),
-        size_of::<[i8; 512]>(),
-        c"%.465s (%.32s)".as_ptr().cast_mut(),
-        text(d, c"name".as_ptr().cast_mut()),
-        text(d, c"units".as_ptr().cast_mut())
-    );
-    snprintf(
-        &raw mut details as *mut i8,
-        size_of::<[i8; 160]>(),
-        c"%.0f entities on %d layers".as_ptr().cast_mut(),
-        number(
-            d,
-            c"count".as_ptr().cast_mut(),
-            count(get(d, c"shapes".as_ptr().cast_mut())) as f64,
-        ),
-        count(get(d, c"layers".as_ptr().cast_mut())),
-    );
-    let mut f: [Setting; 12] = [
-        Setting {
-            page: wide_ptr!("Drawing"),
-            path: c"name".as_ptr().cast_mut(),
-            label: wide_ptr!("Name"),
-            type_: LABEL,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Drawing"),
-            path: c"levelId".as_ptr().cast_mut(),
-            label: wide_ptr!("Floor"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: get(plan(), c"levels".as_ptr().cast_mut()),
-        },
-        Setting {
-            page: wide_ptr!("Drawing"),
-            path: c"x".as_ptr().cast_mut(),
-            label: wide_ptr!("Left"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -100000000.0f64,
-            max: 100000000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Drawing"),
-            path: c"y".as_ptr().cast_mut(),
-            label: wide_ptr!("Top"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -100000000.0f64,
-            max: 100000000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Drawing"),
-            path: c"rotation".as_ptr().cast_mut(),
-            label: wide_ptr!("Rotation"),
-            type_: DEGREES,
-            initial: 0.0f64,
-            min: -36000i32 as f64,
-            max: 36000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Drawing"),
-            path: c"scale".as_ptr().cast_mut(),
-            label: wide_ptr!("Scale"),
-            type_: REAL_VALUE,
-            initial: 1.0f64,
-            min: 0.0001f64,
-            max: 10000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Drawing"),
-            path: c"mono".as_ptr().cast_mut(),
-            label: wide_ptr!("Monochrome"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Drawing"),
-            path: c"_layers".as_ptr().cast_mut(),
-            label: wide_ptr!("DXF layers"),
-            type_: ACTION_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"Layer Mapping...".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Drawing"),
-            path: c"_walls".as_ptr().cast_mut(),
-            label: wide_ptr!("Convert to walls after OK"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Source"),
-            path: c"_source".as_ptr().cast_mut(),
-            label: wide_ptr!("Source"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut source as *mut i8,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Source"),
-            path: c"_size".as_ptr().cast_mut(),
-            label: wide_ptr!("Placed size"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut size as *mut i8,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Source"),
-            path: c"_count".as_ptr().cast_mut(),
-            label: wide_ptr!("Contents"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut details as *mut i8,
-            ..Default::default()
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("CAD Drawing"),
-        target: draft,
-        fields: &raw mut f as *mut Setting,
-        count: ((size_of::<[Setting; 12]>() / size_of::<Setting>()) as i32),
+    };
+    let Some(registration) = InspectorContext::register(state.clone()) else {
+        return true;
+    };
+    let ui = Inspector {
         owner: app().main.get(),
+        context: registration.token(),
+        on_edit: Some(drawing_options),
         ..Default::default()
     };
-    ui.on_edit = Some(drawing_options);
-    ui.context = draft as *mut c_void;
-    if inspect_settings(&raw mut ui) {
-        let convert: bool = flag(draft, c"_walls".as_ptr().cast_mut());
-        unset(draft, c"_walls".as_ptr().cast_mut());
-        if (*text(draft, c"name".as_ptr().cast_mut())) == 0 {
-            setstr(
-                draft,
-                c"name".as_ptr().cast_mut(),
-                text(o, c"name".as_ptr().cast_mut()),
-            );
+    // SAFETY: every descriptor and the edit target have private ownership.
+    // The registered callback cannot keep the inspector's edits alive.
+    let accepted = unsafe { fields.edit_using(wide_str!("CAD Drawing"), &mut draft, ui) };
+    std::mem::drop(registration);
+    if !accepted {
+        return true;
+    }
+    if let Some(mapping) = state.mapping.take() {
+        mapping.apply(draft.edit());
+    }
+    let convert = draft.view().flag(c"_walls");
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some(index) = state.locate(drawing) else {
+        return true;
+    };
+    let original = drawing.field(c"cadImports").at(index);
+    let destination = position_import(drawing, original, draft.edit()).unwrap_or(app().level.get());
+    let key = draft.view().id().to_owned();
+    if draft.view().stamp(0) != original.stamp(0) {
+        // SAFETY: the row has just been revalidated and no UI call or
+        // remaining read-only borrow intervenes before this edit.
+        let mut row = unsafe { PlanEdit::from_raw(plan()) }
+            .into_field(c"cadImports")
+            .into_at(index);
+        row.unset(c"layerMap");
+        row.unset(c"hidden");
+        row.merge(draft);
+        unsafe { changed(true) };
+    }
+    if !mark.same_drawing() || !state.view.current() {
+        return true;
+    }
+    let still_present = || {
+        // SAFETY: read only the current plan, never the saved identity.
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        let row = drawing.field(c"cadImports").resolve_child(o);
+        !row.is_null() && row.id() == key.as_c_str()
+    };
+    if destination != app().level.get() && still_present() {
+        unsafe { change_floor(destination) };
+        if !mark.on_floor(destination).same_drawing() || !still_present() {
+            return true;
         }
-        let angle: f64 =
-            num(draft, c"rotation".as_ptr().cast_mut()) - num(o, c"rotation".as_ptr().cast_mut());
-        if fabs(angle) > 1e-10f64 {
-            let mut q: [V; 4] = [V::default(); 4];
-            if import_outline(plan(), o, &raw mut q as *mut V) {
-                let arm: V = mul(sub(q[2], q[0]), 0.5f64);
-                setxy(draft, add(xy(draft), sub(arm, rotate(arm, angle))));
-            }
-        }
-        let mut index: i32 = app().level.get();
-        let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-        {
-            let mut i: i32 = 0;
-            while i < count(levels) {
-                if is(draft, c"levelId".as_ptr().cast_mut(), id(at(levels, i))) {
-                    index = i;
-                }
-                i += 1;
-            }
-        }
-        if json_stamp(0u64, draft) != json_stamp(0u64, o) {
-            unset(o, c"layerMap".as_ptr().cast_mut());
-            unset(o, c"hidden".as_ptr().cast_mut());
-            merge_fields(o, draft);
-            changed(true);
-        }
-        if index != app().level.get() {
-            change_floor(index);
-            select_one(find_id(
-                get(plan(), c"cadImports".as_ptr().cast_mut()),
-                id(draft),
-            ));
+        unsafe {
+            select_one(o);
             update_ui();
         }
-        if (convert as i32) != 0 && !app().sel.get().is_null() {
-            edit_command(CAD_WALLS);
-        }
     }
-    drop(draft);
-    return true;
+    if convert
+        && mark.on_floor(destination).same_drawing()
+        && app().sel.get() == o
+        && still_present()
+    {
+        unsafe { edit_command(CAD_WALLS) };
+    }
+    true
 }
 
 #[cfg(test)]

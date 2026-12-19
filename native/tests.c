@@ -21903,6 +21903,31 @@ static int stale_import_rows(HWND h) {
     SendMessageW(h, WM_COMMAND, IDOK, 0);
     return IDOK;
 }
+static int accept_placed_mapping(HWND h) {
+    HWND list = GetDlgItem(h, 13);
+    CHECK(ListView_GetItemCount(list) == 3);
+    SendMessageW(h, WM_COMMAND, 12, 0);
+    CHECK(IsWindowEnabled(GetDlgItem(h, IDOK)));
+    SendMessageW(h, WM_COMMAND, IDOK, 0);
+    return IDOK;
+}
+static int discard_placed_mapping(HWND h) {
+    inspector_page(h, L"Drawing");
+    expected_dialog = 218;
+    dialog_test = accept_placed_mapping;
+    SendMessageW(h, WM_COMMAND, MAKEWPARAM(307, BN_CLICKED), (LPARAM)GetDlgItem(h, 307));
+    CHECK(!dialog_test);
+    expected_dialog = 207;
+    return IDCANCEL;
+}
+static int stale_placed_mapping(HWND h) {
+    inspector_page(h, L"Drawing");
+    inspector_change(h, 0, L"Outdated");
+    Json *o = at(get(plan(), "cadImports"), 0);
+    CHECK(o);
+    setstr(o, "name", "Newer drawing");
+    return IDOK;
+}
 static int edit_import_scale(HWND h) {
     inspector_page(h, L"Drawing");
     inspector_change(h, 0, L"Survey");
@@ -22059,6 +22084,11 @@ static void test_cad_imports(void) {
     CHECK(dist(b.lo, v(180, -10)) < .001 && dist(b.hi, v(420, 390)) < .001);
     drop(draft);
     expected_dialog = 207;
+    uint64_t before_layer_edit = json_stamp(0, o);
+    dialog_test = discard_placed_mapping;
+    CHECK(import_specification(o) && !dialog_test && json_stamp(0, o) == before_layer_edit);
+    dialog_test = stale_placed_mapping;
+    CHECK(import_specification(o) && !dialog_test && is(o, "name", "Newer drawing"));
     dialog_test = edit_import_scale;
     CHECK(import_specification(o) && !dialog_test && is(o, "name", "Survey"));
     CLOSE_TO(num(o, "rotation"), PI * .5);
