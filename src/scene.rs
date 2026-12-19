@@ -2050,14 +2050,22 @@ pub unsafe extern "C" fn wall_region_area(
     return query.area;
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn roof_openings(plane: *mut Json) -> *mut Json {
-    let holes: *mut Json = get(plane, c"holes".as_ptr().cast_mut());
-    return if count(holes) != 0 {
+pub(crate) fn plane_openings(plane: PlanRef<'_>) -> PlanRef<'_> {
+    let holes = plane.field(c"holes");
+    if holes.count() != 0 {
         holes
     } else {
-        get(plane, c"cutouts".as_ptr().cast_mut())
-    };
+        plane.field(c"cutouts")
+    }
+}
+
+/// # Safety
+/// The plane is readable. Its owner also owns the returned array.
+#[no_mangle]
+pub unsafe extern "C" fn roof_openings(plane: *mut Json) -> *mut Json {
+    plane_openings(unsafe { PlanRef::from_raw(plane) })
+        .as_ptr()
+        .cast_mut()
 }
 
 #[repr(C)]

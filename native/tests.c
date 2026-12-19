@@ -647,6 +647,27 @@ static void test_drawing(void) {
         if ((((uint32_t *)bits)[i] & 0xffffffu) != 0xffffffu)
             ink++;
     CHECK(ink > 2000);
+    Json *runs = get(plan(), "mepRuns"), *planes = get(plan(), "roofPlanes");
+    if (count(runs) || count(planes)) {
+        int width = app.width, height = app.height, background = GetBkMode(dc);
+        V center = app.center;
+        double zoom = app.zoom;
+        POINT origin, after;
+        CHECK(GetViewportOrgEx(dc, &origin));
+        HGDIOBJ pen = GetCurrentObject(dc, OBJ_PEN), brush = GetCurrentObject(dc, OBJ_BRUSH);
+        RECT box = {10, 11, 647, 431};
+        if (count(runs)) {
+            draw_run_example(dc, box, runs);
+            draw_run_example(dc, (RECT){INT_MIN, 0, INT_MAX, 100}, runs);
+        }
+        if (count(planes))
+            draw_roof_example(dc, box, plan(), level_id());
+        CHECK(app.width == width && app.height == height && zoom == app.zoom);
+        CHECK(center.x == app.center.x && center.y == app.center.y);
+        CHECK(GetViewportOrgEx(dc, &after) && after.x == origin.x && after.y == origin.y);
+        CHECK(GetBkMode(dc) == background && GetCurrentObject(dc, OBJ_BRUSH) == brush &&
+              GetCurrentObject(dc, OBJ_PEN) == pen);
+    }
     SelectObject(dc, old);
     DeleteObject(bitmap);
     DeleteDC(dc);

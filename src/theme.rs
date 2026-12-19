@@ -164,11 +164,9 @@ fn linear_byte(value: u8) -> f64 {
     };
 }
 
-unsafe fn color_field(o: *mut Json, key: *mut i8, fallback: u32) -> u32 {
-    let value: u32 = color(text(o, key), fallback);
-    return (((((((value >> 16) & 255u32) as u8) as i32)
-        | ((((((value >> 8) & 255u32) as u8) as u16) as i32) << 8)) as u32)
-        | ((((value & 255u32) as u8) as u32) << 16));
+fn color_field(o: PlanRef<'_>, key: &std::ffi::CStr, fallback: u32) -> u32 {
+    let value = parse_color(o.text(key).to_bytes(), true).unwrap_or(fallback);
+    value.swap_bytes() >> 8
 }
 
 #[no_mangle]
@@ -249,10 +247,17 @@ pub(crate) fn palette_ink(base: u32, colors: &PlanPalette) -> u32 {
         | (((round(255.0f64 * (target + (b - l) * scale)) as u8) as u32) << 16));
 }
 
+/// # Safety
+/// The preferences must be readable for the palette lookup.
 #[no_mangle]
 pub unsafe extern "C" fn drawing_colors(prefs: *mut Json) -> PlanPalette {
-    let o: *mut Json = get(prefs, c"viewColors".as_ptr().cast_mut());
-    let bg: u32 = color_field(o, c"planBackground".as_ptr().cast_mut(), 16777215u32);
+    // SAFETY: the result contains only copied colors and dimensions.
+    plan_palette(unsafe { PlanRef::from_raw(prefs) })
+}
+
+pub(crate) fn plan_palette(prefs: PlanRef<'_>) -> PlanPalette {
+    let o = prefs.field(c"viewColors");
+    let bg: u32 = color_field(o, c"planBackground", 16777215u32);
     let luminance: f64 = 0.2126f64 * linear_byte(((bg as u64) & 255u64) as u8)
         + 0.7152f64 * linear_byte((((((bg as u16) as i32) >> 8) as u64) & 255u64) as u8)
         + 0.0722f64 * linear_byte((((bg >> 16) as u64) & 255u64) as u8);
@@ -260,31 +265,23 @@ pub unsafe extern "C" fn drawing_colors(prefs: *mut Json) -> PlanPalette {
         background: bg,
         line: blend_color(
             bg,
-            color_field(o, c"selectionLine".as_ptr().cast_mut(), 681215u32),
-            number(o, c"selectionLineOpacity".as_ptr().cast_mut(), 100.0f64) / 100.0f64,
+            color_field(o, c"selectionLine", 681215u32),
+            o.number(c"selectionLineOpacity", 100.0f64) / 100.0f64,
         ),
-        fill: color_field(o, c"selectionFill".as_ptr().cast_mut(), 681215u32),
-        handle: color_field(o, c"handleFill".as_ptr().cast_mut(), 16777215u32),
-        secondary: color_field(o, c"secondaryHandleFill".as_ptr().cast_mut(), 45136u32),
-        selected_edge: color_field(
-            o,
-            c"selectedEdgeHandleFill".as_ptr().cast_mut(),
-            16747520u32,
-        ),
-        grid: color_field(o, c"referenceGrid".as_ptr().cast_mut(), 15132390u32),
-        grid_major: color_field(o, c"referenceGridMajor".as_ptr().cast_mut(), 13684944u32),
-        snap: color_field(o, c"snap".as_ptr().cast_mut(), 16711935u32),
-        extension: color_field(o, c"extension".as_ptr().cast_mut(), 1997055u32),
-        crosshair: color_field(o, c"crosshair".as_ptr().cast_mut(), 3963135u32),
-        reference: color_field(o, c"reference".as_ptr().cast_mut(), 14700624u32),
+        fill: color_field(o, c"selectionFill", 681215u32),
+        handle: color_field(o, c"handleFill", 16777215u32),
+        secondary: color_field(o, c"secondaryHandleFill", 45136u32),
+        selected_edge: color_field(o, c"selectedEdgeHandleFill", 16747520u32),
+        grid: color_field(o, c"referenceGrid", 15132390u32),
+        grid_major: color_field(o, c"referenceGridMajor", 13684944u32),
+        snap: color_field(o, c"snap", 16711935u32),
+        extension: color_field(o, c"extension", 1997055u32),
+        crosshair: color_field(o, c"crosshair", 3963135u32),
+        reference: color_field(o, c"reference", 14700624u32),
         dark: luminance < 0.18f64,
-        handle_size: clamp(
-            round(number(prefs, c"handleSize".as_ptr().cast_mut(), 4.0f64)),
-            1.0f64,
-            12.0f64,
-        ) as i32,
+        handle_size: clamp(round(prefs.number(c"handleSize", 4.0f64)), 1.0f64, 12.0f64) as i32,
         fill_alpha: clamp(
-            number(o, c"selectionFillOpacity".as_ptr().cast_mut(), 12.0f64) / 100.0f64,
+            o.number(c"selectionFillOpacity", 12.0f64) / 100.0f64,
             0.0f64,
             1.0f64,
         ),
@@ -292,48 +289,50 @@ pub unsafe extern "C" fn drawing_colors(prefs: *mut Json) -> PlanPalette {
     return p;
 }
 
+fn apply_preset(mut prefs: PlanEdit<'_>, dark: bool) {
+    prefs.unset(c"viewColors");
+    if !dark {
+        return;
+    }
+    prefs.replace_object(c"viewColors");
+    let mut colors = prefs.field(c"viewColors");
+    for (name, color) in [
+        (c"planBackground", c"#1e1e1e"),
+        (c"referenceGrid", c"#2c2c2c"),
+        (c"referenceGridMajor", c"#3a3a3a"),
+        (c"handleFill", c"#1e1e1e"),
+        (c"selectionLine", c"#4c9bff"),
+        (c"selectionFill", c"#4c9bff"),
+        (c"crosshair", c"#5a8cff"),
+    ] {
+        colors.set_text(name, color);
+    }
+    colors.set_number(c"selectionFillOpacity", 18.);
+}
+
+/// # Safety
+/// The caller has exclusive access to this preferences tree.
 #[no_mangle]
 pub unsafe extern "C" fn drawing_preset(prefs: *mut Json, dark: bool) {
-    unset(prefs, c"viewColors".as_ptr().cast_mut());
-    if dark {
-        let o: *mut Json = put(prefs, c"viewColors".as_ptr().cast_mut(), node(OBJECT));
-        setstr(
-            o,
-            c"planBackground".as_ptr().cast_mut(),
-            c"#1e1e1e".as_ptr().cast_mut(),
-        );
-        setstr(
-            o,
-            c"referenceGrid".as_ptr().cast_mut(),
-            c"#2c2c2c".as_ptr().cast_mut(),
-        );
-        setstr(
-            o,
-            c"referenceGridMajor".as_ptr().cast_mut(),
-            c"#3a3a3a".as_ptr().cast_mut(),
-        );
-        setstr(
-            o,
-            c"handleFill".as_ptr().cast_mut(),
-            c"#1e1e1e".as_ptr().cast_mut(),
-        );
-        setstr(
-            o,
-            c"selectionLine".as_ptr().cast_mut(),
-            c"#4c9bff".as_ptr().cast_mut(),
-        );
-        setstr(
-            o,
-            c"selectionFill".as_ptr().cast_mut(),
-            c"#4c9bff".as_ptr().cast_mut(),
-        );
-        setstr(
-            o,
-            c"crosshair".as_ptr().cast_mut(),
-            c"#5a8cff".as_ptr().cast_mut(),
-        );
-        setnum(o, c"selectionFillOpacity".as_ptr().cast_mut(), 18.0f64);
-    }
+    // SAFETY: all writes end with this call.
+    apply_preset(unsafe { PlanEdit::from_raw(prefs) }, dark)
+}
+
+#[test]
+fn plan_colors_resolve_short_rgb_and_preserve_unrelated_preferences() {
+    let mut prefs =
+        json::Owned::from_bytes(br##"{"handleSize":5,"viewColors":{"selectionLine":"#abc"}}"##)
+            .unwrap();
+    let palette = plan_palette(prefs.view());
+    assert_eq!(palette.line, 0xccbbaa);
+    apply_preset(prefs.edit(), true);
+    let dark = plan_palette(prefs.view());
+    assert!(dark.dark);
+    assert_eq!(dark.line, 0xff9b4c);
+    assert_eq!(dark.handle_size, 5);
+    apply_preset(prefs.edit(), false);
+    assert!(prefs.view().field(c"viewColors").is_null());
+    assert_eq!(plan_palette(prefs.view()).background, 0xffffff);
 }
 
 #[no_mangle]

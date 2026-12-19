@@ -4925,64 +4925,99 @@ unsafe fn stair_plan(d: *mut Draw, o: *mut Json, above: bool) {
     );
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+/// A temporary viewport for a stair, roof or utility preview. Nested
+/// previews restore the surrounding viewport, including the palette.
 struct PlanExample {
-    pub save: i32,
-    pub width: i32,
-    pub height: i32,
-    pub center: V,
-    pub zoom: f64,
-    pub colors: PlanPalette,
-}
-unsafe fn begin_example(
-    before: *mut PlanExample,
-    dc: *mut c_void,
-    r: tagRECT,
-    box_: Bounds,
-) -> bool {
-    if !box_.valid || r.right - r.left < 32 || r.bottom - r.top < 32 {
-        return false;
-    }
-    (*before) = PlanExample {
-        save: SaveDC(dc),
-        width: app().width.get(),
-        height: app().height.get(),
-        center: app().center.get(),
-        zoom: app().zoom.get(),
-        colors: PALETTE.get(),
-    };
-    if (*before).save == 0 {
-        return false;
-    }
-    IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
-    SetViewportOrgEx(dc, r.left, r.top, null_mut::<tagPOINT>());
-    SetBkMode(dc, 1);
-    app().width.set(r.right - r.left);
-    app().height.set(r.bottom - r.top);
-    app().center.set(mul(add(box_.lo, box_.hi), 0.5f64));
-    app().zoom.set(fmin(
-        ((app().width.get() as f64) - 28.0f64) / fmax(1.0f64, box_.hi.x - box_.lo.x),
-        ((app().height.get() as f64) - 28.0f64) / fmax(1.0f64, box_.hi.y - box_.lo.y),
-    ));
-    PALETTE.set(drawing_colors(app().prefs.get()));
-    let mut area: tagRECT = tagRECT {
-        left: 0,
-        top: 0,
-        right: app().width.get(),
-        bottom: app().height.get(),
-    };
-    theme_fill(dc, &raw mut area, PALETTE.get().background);
-    return true;
+    _dc: SavedDc,
+    width: i32,
+    height: i32,
+    center: V,
+    zoom: f64,
+    colors: PlanPalette,
 }
 
-unsafe fn end_example(before: PlanExample, dc: *mut c_void) {
-    app().width.set(before.width);
-    app().height.set(before.height);
-    app().center.set(before.center);
-    app().zoom.set(before.zoom);
-    PALETTE.set(before.colors);
-    RestoreDC(dc, before.save);
+impl PlanExample {
+    /// # Safety
+    /// The editor thread owns this DC and its preferences for the preview.
+    /// End nested drawings before dropping the outer guard.
+    unsafe fn begin(dc: *mut c_void, r: tagRECT, bounds: Bounds) -> Option<Self> {
+        let width = r.right.checked_sub(r.left)?;
+        let height = r.bottom.checked_sub(r.top)?;
+        if !bounds.valid || width < 32 || height < 32 || !on_editor_thread() {
+            return None;
+        }
+        // SAFETY: the guard and saved DC stay on this thread.
+        let previous = Self {
+            _dc: unsafe { SavedDc::save(dc) }?,
+            width: app().width.get(),
+            height: app().height.get(),
+            center: app().center.get(),
+            zoom: app().zoom.get(),
+            colors: PALETTE.get(),
+        };
+        // SAFETY: the DC is live and saved. Any setup failure unwinds the
+        // selections and clipping region with the guard.
+        if unsafe {
+            IntersectClipRect(dc, r.left, r.top, r.right, r.bottom) == 0
+                || SetViewportOrgEx(dc, r.left, r.top, null_mut()) == 0
+                || SetBkMode(dc, 1) == 0
+        } {
+            return None;
+        }
+        app().width.set(width);
+        app().height.set(height);
+        app().center.set(mul(add(bounds.lo, bounds.hi), 0.5));
+        app().zoom.set(fmin(
+            (width as f64 - 28.) / fmax(1., bounds.hi.x - bounds.lo.x),
+            (height as f64 - 28.) / fmax(1., bounds.hi.y - bounds.lo.y),
+        ));
+        // SAFETY: read the preferences into a value before calling GDI.
+        PALETTE.set(plan_palette(unsafe {
+            PlanRef::from_raw(app().prefs.get())
+        }));
+        let mut area = tagRECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        };
+        unsafe { theme_fill(dc, &mut area, PALETTE.get().background) };
+        Some(previous)
+    }
+}
+
+impl Drop for PlanExample {
+    fn drop(&mut self) {
+        app().width.set(self.width);
+        app().height.set(self.height);
+        app().center.set(self.center);
+        app().zoom.set(self.zoom);
+        PALETTE.set(self.colors);
+    }
+}
+
+fn example_walls(plan: PlanRef<'_>, level: &std::ffi::CStr) -> Vec<(V, V, f64)> {
+    plan.field(c"walls")
+        .children()
+        .filter(|w| w.is(c"levelId", level))
+        .map(|w| (w.point(c"a"), w.point(c"b"), w.num(c"thickness")))
+        .collect()
+}
+
+unsafe fn draw_example_walls(draw: &mut Draw, walls: &[(V, V, f64)]) {
+    let zoom = tool_zoom();
+    for &(a, b, thickness) in walls {
+        // SAFETY: the drawing belongs to the active example viewport.
+        unsafe {
+            segment(
+                draw,
+                a,
+                b,
+                0xc2c2c2,
+                clamp(round(thickness * zoom), 1., 12.) as i32,
+            )
+        };
+    }
 }
 
 #[no_mangle]
@@ -4993,16 +5028,14 @@ pub unsafe extern "C" fn draw_stair_example(
     o: *mut Json,
     layout: StairLayout,
 ) {
-    let mut before: PlanExample = PlanExample::default();
-    if !begin_example(&raw mut before, dc, r, layout.box_) {
+    let Some(_viewport) = (unsafe { PlanExample::begin(dc, r, layout.box_) }) else {
         return;
-    }
+    };
     let mut d: Draw = Draw {
         dc: dc,
         ..Default::default()
     };
     draw_stair_layout(&raw mut d, p, o, false, layout);
-    end_example(before, dc);
 }
 
 unsafe fn below_stairs(d: *mut Draw, stairs: *mut Json) {
@@ -5132,38 +5165,45 @@ fn pitch_position(d: &mut Draw, c: V, u: V, ring: &[V], size: f64, span: f64) ->
     c
 }
 
-unsafe fn pitch_arrow(d: *mut Draw, r: PlanRef<'_>, ring: &[V], ink: u32, degrees: bool) {
-    if ring.len() < 3 || outline_area(ring).abs() < 16. * 144. || !r.field(c"dormerId").is_null() {
-        return;
+struct PitchArrow {
+    center: V,
+    up: V,
+    flat: bool,
+    label: std::ffi::CString,
+}
+
+fn pitch_label(pitch: f64, degrees: bool) -> std::ffi::CString {
+    if pitch < 0.01 {
+        return c"FLAT".to_owned();
     }
-    let u = unit(r.point(c"up"));
-    let mut c = ring_mean(ring);
-    if !contains(ring, c) {
-        let Some(point) = ring_ear_anchor(ring, |p| contains(ring, p)) else {
-            return;
-        };
-        c = point;
+    if degrees {
+        let angle = atan(pitch / 12.) * 180. / std::f64::consts::PI;
+        std::ffi::CString::new(format!("{angle:.1}°")).unwrap()
+    } else {
+        bounded_label(&[&four_digits(pitch), c" : 12"], 63)
+    }
+}
+
+fn roof_arrow(r: PlanRef<'_>, ring: &[V], degrees: bool) -> Option<PitchArrow> {
+    if ring.len() < 3 || outline_area(ring).abs() < 16. * 144. || !r.field(c"dormerId").is_null() {
+        return None;
+    }
+    let mut center = ring_mean(ring);
+    if !contains(ring, center) {
+        center = ring_ear_anchor(ring, |p| contains(ring, p))?;
     }
     let pitch = r.num(c"pitch");
+    Some(PitchArrow {
+        center,
+        up: unit(r.point(c"up")),
+        flat: pitch < 0.01,
+        label: pitch_label(pitch, degrees),
+    })
+}
 
-    let mut buf: [i8; 64] = [0; 64];
-    if pitch < 0.01f64 {
-        strcpy(&raw mut buf as *mut i8, c"FLAT".as_ptr().cast_mut());
-    } else if degrees {
-        snprintf(
-            &raw mut buf as *mut i8,
-            size_of::<[i8; 64]>(),
-            c"%.1f\xc2\xb0".as_ptr().cast_mut(),
-            (atan(pitch / 12.0f64) * 180.0f64) / 3.141592653589793f64,
-        );
-    } else {
-        snprintf(
-            &raw mut buf as *mut i8,
-            size_of::<[i8; 64]>(),
-            c"%.4g : 12".as_ptr().cast_mut(),
-            pitch,
-        );
-    }
+unsafe fn pitch_arrow(d: *mut Draw, arrow: &PitchArrow, ring: &[V], ink: u32) {
+    let mut c = arrow.center;
+    let u = arrow.up;
     let px_height: i32 = px(clamp(7.0f64 * tool_zoom(), 8.0f64, 48.0f64));
     c = pitch_position(
         &mut *d,
@@ -5171,17 +5211,17 @@ unsafe fn pitch_arrow(d: *mut Draw, r: PlanRef<'_>, ring: &[V], ink: u32, degree
         u,
         ring,
         (px_height as f64) / fmax(0.001f64, tool_zoom()),
-        ((if pitch < 0.01f64 { 0 } else { 33 }) as f64),
+        ((if arrow.flat { 0 } else { 33 }) as f64),
     );
-    caption(d, c, &raw mut buf as *mut i8, px_height, ink);
-    if pitch < 0.01f64 {
+    caption(d, c, arrow.label.as_ptr().cast_mut(), px_height, ink);
+    if arrow.flat {
         return;
     }
     let span: f64 = ring_ray_reach(ring, c, u, 38.0f64);
     let font: f64 = (px_height as f64) / fmax(0.001f64, tool_zoom());
     let gap: f64 = fmax(
         7.0f64,
-        font * (fabs(u.x) * paper_width(fixed_cstr(&buf), false, false) * 0.53f64
+        font * (fabs(u.x) * paper_width(&arrow.label, false, false) * 0.53f64
             + fabs(u.y) * 0.65f64)
             + 1.5f64,
     );
@@ -5196,6 +5236,43 @@ unsafe fn pitch_arrow(d: *mut Draw, r: PlanRef<'_>, ring: &[V], ink: u32, degree
     path(d, &a, true, ink, ink, 1);
 }
 
+struct RoofExample {
+    ring: Vec<V>,
+    holes: Vec<Vec<V>>,
+    arrow: Option<PitchArrow>,
+}
+
+fn example_planes(plan: PlanRef<'_>, level: &std::ffi::CStr) -> (Bounds, Vec<RoofExample>) {
+    let mut bounds = Bounds::default();
+    let degrees = plan.settings().flag(c"roofPitchDegrees");
+    let all = plan.field(c"roofPlanes");
+    let mut planes = Vec::new();
+    for plane in all.children().filter(|r| r.is(c"levelId", level)) {
+        let ring: Vec<_> = plane
+            .field(c"outline")
+            .children()
+            .map(PlanRef::xy)
+            .collect();
+        for &point in &ring {
+            crate::geometry::grow(&mut bounds, point);
+        }
+        let holes = plane_openings(plane)
+            .children()
+            .map(|ring| ring.children().map(PlanRef::xy).collect())
+            .collect();
+        let arrow = if ring.len() < 256 && all.count() < 256 {
+            roof_arrow(plane, &ring, degrees)
+        } else {
+            None
+        };
+        planes.push(RoofExample { ring, holes, arrow });
+    }
+    (bounds, planes)
+}
+
+/// # Safety
+/// The editor owns the DC for this preview. The plan and terminated
+/// level name must be readable while the geometry is copied.
 #[no_mangle]
 pub unsafe extern "C" fn draw_roof_example(
     dc: *mut c_void,
@@ -5203,117 +5280,37 @@ pub unsafe extern "C" fn draw_roof_example(
     p: *mut Json,
     level: *mut i8,
 ) {
-    let planes: *mut Json = get(p, c"roofPlanes".as_ptr().cast_mut());
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let mut box_: Bounds = Bounds::default();
-    {
-        let mut i: i32 = 0;
-        while i < count(planes) {
-            {
-                let plane: *mut Json = at(planes, i);
-                let outline: *mut Json = get(plane, c"outline".as_ptr().cast_mut());
-                if is(plane, c"levelId".as_ptr().cast_mut(), level) {
-                    {
-                        let mut j: i32 = 0;
-                        while j < count(outline) {
-                            include(&raw mut box_, xy(at(outline, j)));
-                            j += 1;
-                        }
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    let mut before: PlanExample = PlanExample::default();
-    if !begin_example(&raw mut before, dc, r, box_) {
+    if level.is_null() || dc.is_null() || !on_editor_thread() {
         return;
     }
-    let mut d: Draw = Draw {
-        dc: dc,
+    // SAFETY: all data needed after viewport setup is copied from the plan.
+    let (walls, bounds, planes) = unsafe {
+        let plan = PlanRef::from_raw(p);
+        let level = std::ffi::CStr::from_ptr(level);
+        let (bounds, planes) = example_planes(plan, level);
+        (example_walls(plan, level), bounds, planes)
+    };
+    let Some(_viewport) = (unsafe { PlanExample::begin(dc, r, bounds) }) else {
+        return;
+    };
+    let mut draw = Draw {
+        dc,
         ..Default::default()
     };
-    {
-        let mut i: i32 = 0;
-        while i < count(walls) {
-            {
-                let wall: *mut Json = at(walls, i);
-                if is(wall, c"levelId".as_ptr().cast_mut(), level) {
-                    segment(
-                        &raw mut d,
-                        pt(wall, c"a".as_ptr().cast_mut()),
-                        pt(wall, c"b".as_ptr().cast_mut()),
-                        ((((194u8 as i32) | (((194u8 as u16) as i32) << 8)) as u32)
-                            | ((194u8 as u32) << 16)),
-                        clamp(
-                            round(num(wall, c"thickness".as_ptr().cast_mut()) * tool_zoom()),
-                            1.0f64,
-                            12.0f64,
-                        ) as i32,
-                    );
-                }
+    let ink = 0x785b4d;
+    // SAFETY: the viewport owns this DC for the duration of the draw.
+    unsafe {
+        draw_example_walls(&mut draw, &walls);
+        for plane in planes {
+            path(&mut draw, &plane.ring, true, ink, u32::MAX, 1);
+            if let Some(arrow) = plane.arrow {
+                pitch_arrow(&mut draw, &arrow, &plane.ring, ink);
             }
-            i += 1;
+            for hole in plane.holes {
+                path(&mut draw, &hole, true, ink, u32::MAX, 1);
+            }
         }
     }
-    let degrees: bool = flag(settings(p), c"roofPitchDegrees".as_ptr().cast_mut());
-    let ink: u32 =
-        ((((77u8 as i32) | (((91u8 as u16) as i32) << 8)) as u32) | ((120u8 as u32) << 16));
-    {
-        let mut i: i32 = 0;
-        'cycle4: while i < count(planes) {
-            {
-                let plane: *mut Json = at(planes, i);
-                let outline: *mut Json = get(plane, c"outline".as_ptr().cast_mut());
-                let holes: *mut Json = roof_openings(plane);
-                if !is(plane, c"levelId".as_ptr().cast_mut(), level) {
-                    {
-                        i += 1;
-                        continue 'cycle4;
-                    }
-                }
-                let mut q = points(outline);
-                path(
-                    &raw mut d,
-                    vertex_prefix(&q, count(outline)),
-                    true,
-                    ink,
-                    4294967295u32,
-                    1,
-                );
-                if count(outline) < 256 && count(planes) < 256 {
-                    pitch_arrow(
-                        &raw mut d,
-                        PlanRef::from_raw(plane),
-                        vertex_prefix(&q, count(outline)),
-                        ink,
-                        degrees,
-                    );
-                }
-
-                {
-                    let mut j: i32 = 0;
-                    while j < count(holes) {
-                        {
-                            let loop_: *mut Json = at(holes, j);
-                            let mut q = points(loop_);
-                            path(
-                                &raw mut d,
-                                vertex_prefix(&q, count(loop_)),
-                                true,
-                                ink,
-                                4294967295u32,
-                                1,
-                            );
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    end_example(before, dc);
 }
 
 unsafe fn roof_plan(d: *mut Draw, planes: *mut Json) {
@@ -6179,16 +6176,10 @@ pub unsafe extern "C" fn draw_run_example(dc: *mut c_void, r: tagRECT, runs: *mu
         bounds.lo = sub(bounds.lo, v(12., 12.));
         bounds.hi = add(bounds.hi, v(12., 12.));
     }
-    let walls: Vec<_> = plan
-        .field(c"walls")
-        .children()
-        .filter(|w| w.is(c"levelId", level))
-        .map(|w| (w.field(c"a").xy(), w.field(c"b").xy(), w.num(c"thickness")))
-        .collect();
-    let mut before = PlanExample::default();
-    if !unsafe { begin_example(&mut before, dc, r, bounds) } {
+    let walls = example_walls(plan, level);
+    let Some(_viewport) = (unsafe { PlanExample::begin(dc, r, bounds) }) else {
         return;
-    }
+    };
     let zoom = tool_zoom();
     let items: Vec<_> = runs
         .children()
@@ -6201,19 +6192,10 @@ pub unsafe extern "C" fn draw_run_example(dc: *mut c_void, r: tagRECT, runs: *mu
     // SAFETY: use the original DC with the installed example viewport,
     // then restore it after the last independent drawing command.
     unsafe {
-        for (a, b, thickness) in walls {
-            segment(
-                &mut draw,
-                a,
-                b,
-                0xc2c2c2,
-                clamp(round(thickness * zoom), 1., 12.) as i32,
-            );
-        }
+        draw_example_walls(&mut draw, &walls);
         for run in &items {
             draw_run(&mut draw, run, 0);
         }
-        end_example(before, dc);
     }
 }
 
@@ -12652,16 +12634,14 @@ unsafe fn draw_all(d: *mut Draw) {
                         }
                     }
                     owner_layer(d, o, c"roof".as_ptr().cast_mut());
-                    let pts: *mut Json = get(r, c"outline".as_ptr().cast_mut());
-                    let mut q = points(pts);
-                    pitch_arrow(
-                        d,
-                        PlanRef::from_raw(r),
-                        vertex_prefix(&q, count(pts)),
-                        ((((77u8 as i32) | (((91u8 as u16) as i32) << 8)) as u32)
-                            | ((120u8 as u32) << 16)),
-                        flag(settings(plan()), c"roofPitchDegrees".as_ptr().cast_mut()),
-                    );
+                    let item = PlanRef::from_raw(r);
+                    let ring: Vec<_> = item.field(c"outline").children().map(PlanRef::xy).collect();
+                    let degrees = PlanRef::from_raw(plan())
+                        .settings()
+                        .flag(c"roofPitchDegrees");
+                    if let Some(arrow) = roof_arrow(item, &ring, degrees) {
+                        pitch_arrow(d, &arrow, &ring, 0x785b4d);
+                    }
                 }
                 i += 1;
             }
@@ -16473,6 +16453,28 @@ pub unsafe extern "C" fn zoom_to_selection() {
 #[cfg(test)]
 mod path_tests {
     use super::*;
+    #[test]
+    fn roof_preview_filters_the_level_and_preserves_legacy_openings() {
+        let plan = json::Owned::from_bytes(
+            br#"{"roofPlanes":[{"levelId":"L","pitch":3,
+          "outline":[{"x":0,"y":0},{"x":120,"y":0},{"x":120,"y":80},{"x":0,"y":80}],
+          "holes":[],"cutouts":[[{"x":2,"y":3}]]},
+          {"levelId":"U","outline":[{"x":800,"y":900}]}]}"#,
+        )
+        .unwrap();
+        let (bounds, planes) = example_planes(plan.view(), c"L");
+        std::mem::drop(plan);
+        assert_eq!(planes.len(), 1);
+        assert_eq!((bounds.hi.x, bounds.hi.y), (120., 80.));
+        assert_eq!(planes[0].holes[0][0].x, 2.);
+        assert_eq!(
+            planes[0].arrow.as_ref().unwrap().label.as_c_str(),
+            c"3 : 12"
+        );
+        assert_eq!(pitch_label(12., true).as_c_str(), c"45.0°");
+        assert_eq!(pitch_label(0., false).as_c_str(), c"FLAT");
+    }
+
     #[test]
     fn hatch_is_clipped_at_the_edges_and_limits_dense_patterns() {
         let corners = footprint_points(v(0., 0.), 0., 100., 20.);

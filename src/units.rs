@@ -258,6 +258,10 @@ pub(crate) fn decimal_key(x: f64) -> std::ffi::CString {
 }
 
 /// Six significant digits for legacy size labels and dimension names.
+pub(crate) fn four_digits(x: f64) -> std::ffi::CString {
+    significant_decimal(x, 4)
+}
+
 pub(crate) fn six_digits(x: f64) -> std::ffi::CString {
     significant_decimal(x, 6)
 }
@@ -468,7 +472,11 @@ mod tests {
     #[test]
     fn price_keys_and_duct_sizes_match_native_number_formats() {
         fn check(x: f64) {
-            for (format, text) in [(c"%.10g", decimal_key(x)), (c"%g", six_digits(x))] {
+            for (format, text) in [
+                (c"%.10g", decimal_key(x)),
+                (c"%g", six_digits(x)),
+                (c"%.4g", four_digits(x)),
+            ] {
                 let mut native = [0i8; 64];
                 // SAFETY: fixed double formats and a bounded local destination.
                 unsafe {
