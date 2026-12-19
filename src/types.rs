@@ -740,7 +740,7 @@ pub struct BeamPreset {
     pub fixed: bool,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq)]
 pub struct DeckPreset {
     pub material: [i8; 256],
     pub edges: [i8; 16],

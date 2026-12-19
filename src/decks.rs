@@ -3046,13 +3046,22 @@ pub unsafe extern "C" fn deck_specification(o: *mut Json) -> bool {
     if !editor_available() || o.is_null() {
         return false;
     }
-    if unsafe { PlanRef::from_raw(o) }.is(c"kind", c"deck-railing") {
+    // SAFETY: use the selection only as an identity until it has been
+    // resolved against a live drawing row.
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    if drawing
+        .field(c"walls")
+        .resolve_child(o)
+        .is(c"kind", c"deck-railing")
+    {
         unsafe {
             edit_deck_railing(o);
         }
         return true;
     }
-    if find_id(get(plan(), c"decks".as_ptr().cast_mut()), id(o)) != o {
+    let decks = drawing.field(c"decks");
+    let row = decks.resolve_child(o);
+    if row.is_null() || decks.find_id(row.id()).as_ptr() != o {
         return false;
     }
     let temp: *mut Json = node(OBJECT);
@@ -3255,241 +3264,409 @@ pub unsafe extern "C" fn deck_specification(o: *mut Json) -> bool {
     return true;
 }
 
-unsafe fn active_deck(cmd: i32) -> *mut DeckPreset {
-    return (if cmd == DECK {
-        (app().deck_preset.as_ptr().cast::<DeckPreset>())
-    } else {
-        (if cmd == DRAW_PORCH {
-            (app().deck_preset.as_ptr().cast::<DeckPreset>()).offset(1isize)
-        } else {
-            (if cmd == PATIO {
-                (app().deck_preset.as_ptr().cast::<DeckPreset>()).offset(2isize)
-            } else {
-                null_mut::<DeckPreset>()
-            })
-        })
-    });
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlatformTool {
+    Deck,
+    Porch,
+    Patio,
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn deck_preset(command: i32) -> *mut Json {
-    let d: *mut DeckPreset = active_deck(command);
-    if d.is_null() {
-        return null_mut::<Json>();
+impl PlatformTool {
+    fn read(command: i32) -> Option<Self> {
+        match command {
+            DECK => Some(Self::Deck),
+            DRAW_PORCH => Some(Self::Porch),
+            PATIO => Some(Self::Patio),
+            _ => None,
+        }
     }
-    let patio: bool = command == PATIO;
-    let o: *mut Json = node(OBJECT);
-    if (*d).fixed {
-        setnum(o, c"height".as_ptr().cast_mut(), (*d).height);
-    }
-    setstr(
-        o,
-        c"material".as_ptr().cast_mut(),
-        if (*(&raw mut (*d).material as *mut i8) as i32) != 0 {
-            (&raw mut (*d).material as *mut i8)
-        } else {
-            (if command == DECK {
-                c"decking-cedar".as_ptr().cast_mut()
-            } else {
-                c"concrete-broom".as_ptr().cast_mut()
-            })
-        },
-    );
-    setstr(
-        o,
-        c"edges".as_ptr().cast_mut(),
-        if (*(&raw mut (*d).edges as *mut i8) as i32) != 0 {
-            (&raw mut (*d).edges as *mut i8)
-        } else {
-            (if (patio as i32) != 0 {
-                c"open".as_ptr().cast_mut()
-            } else {
-                (if command == DECK {
-                    c"railing".as_ptr().cast_mut()
-                } else {
-                    c"auto".as_ptr().cast_mut()
-                })
-            })
-        },
-    );
-    setbool(
-        o,
-        c"steps".as_ptr().cast_mut(),
-        (if (*(&raw mut (*d).edges as *mut i8) as i32) != 0 {
-            ((*d).steps as i32)
-        } else {
-            (!patio as i32)
-        }) != 0,
-    );
-    setstr(
-        o,
-        c"style".as_ptr().cast_mut(),
-        if (*(&raw mut (*d).style as *mut i8) as i32) != 0 {
-            (&raw mut (*d).style as *mut i8)
-        } else {
-            c"balusters".as_ptr().cast_mut()
-        },
-    );
-    setnum(
-        o,
-        c"railHeight".as_ptr().cast_mut(),
-        if (*d).rail != 0.0 { (*d).rail } else { 36.0f64 },
-    );
-    return o;
-}
 
-unsafe fn edit_deck_preset(reset: bool) {
-    let d: *mut DeckPreset = active_deck(app().variant.get());
-    if d.is_null() {
-        return;
+    fn slot(self) -> usize {
+        match self {
+            Self::Deck => 0,
+            Self::Porch => 1,
+            Self::Patio => 2,
+        }
     }
-    if reset {
-        (*d) = DeckPreset::default();
-    } else {
-        let o: *mut Json = deck_preset(app().variant.get());
-        let mats: *mut Json = finish_choices(null_mut::<i8>(), null_mut::<i8>());
-        let patio: bool = app().variant.get() == PATIO;
-        let height: f64 = if (patio as i32) != 0 {
-            (number(
-                settings(plan()),
-                c"grade".as_ptr().cast_mut(),
-                grade_height(plan()),
-            ) - num(floor_data(), c"elevation".as_ptr().cast_mut()))
+    fn title(self) -> &'static [u16] {
+        match self {
+            Self::Deck => wide_str!("New Deck Settings"),
+            Self::Porch => wide_str!("New Porch Settings"),
+            Self::Patio => wide_str!("New Patio Settings"),
+        }
+    }
+    fn preset(self) -> DeckPreset {
+        app().deck_preset.as_array_of_cells()[self.slot()].get()
+    }
+    fn save(self, next: DeckPreset) {
+        app().deck_preset.as_array_of_cells()[self.slot()].set(next);
+    }
+    fn height(self, drawing: PlanRef, level: i32) -> f64 {
+        match self {
+            Self::Deck => -7.5,
+            Self::Porch => -1.,
+            Self::Patio => {
+                drawing.settings().number(c"grade", site_grade(drawing))
+                    - drawing.field(c"levels").at(level).num(c"elevation")
+            }
+        }
+    }
+    fn options(self, preset: &DeckPreset) -> json::Owned {
+        let mut options = json::Owned::empty_object();
+        let mut row = options.edit();
+        if preset.fixed {
+            row.set_number(c"height", preset.height);
+        }
+        let material = fixed_cstr(&preset.material);
+        let material = if !material.is_empty() {
+            material
+        } else if self == Self::Deck {
+            c"decking-cedar"
         } else {
-            (if app().variant.get() == DRAW_PORCH {
-                (-1i32 as f64)
-            } else {
-                (-7.5f64)
-            })
+            c"concrete-broom"
         };
-        setbool(o, c"automatic".as_ptr().cast_mut(), !(*d).fixed);
-        if !(*d).fixed {
-            setnum(o, c"height".as_ptr().cast_mut(), height);
-        }
-        let mut fields: [Setting; 7] = [Setting { page: wide_ptr!("Platform"), path: c"automatic".as_ptr().cast_mut(), label:  if  (patio as i32) != 0  { wide_ptr!("At grade") } else { wide_ptr!("Automatic height") } , type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Platform"), path: c"height".as_ptr().cast_mut(), label: wide_ptr!("Height above floor"), type_: DISTANCE, initial: height, min:   -12000i32  as f64 , max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Platform"), path: c"material".as_ptr().cast_mut(), label: wide_ptr!("Surface"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("Platform"), path: c"edges".as_ptr().cast_mut(), label: wide_ptr!("Open edges"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Railing above 30 inches|railing=Railing|open=No railing".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Platform"), path: c"steps".as_ptr().cast_mut(), label: wide_ptr!("Steps down to grade"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Platform"), path: c"style".as_ptr().cast_mut(), label: wide_ptr!("Railing style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"balusters=Wood balusters|metal=Metal balusters|cable=Cable|glass=Glass|horizontal=Horizontal boards".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Platform"), path: c"railHeight".as_ptr().cast_mut(), label: wide_ptr!("Railing height"), type_: POSITIVE, initial: 36.0f64, min: 12.0f64, max: 120.0f64, ..Default::default() }];
-        let mut ui: Inspector = Inspector {
-            title: if (patio as i32) != 0 {
-                wide_ptr!("New Patio Settings")
-            } else {
-                (if app().variant.get() == DRAW_PORCH {
-                    wide_ptr!("New Porch Settings")
-                } else {
-                    wide_ptr!("New Deck Settings")
-                })
-            },
-            target: o,
-            fields: &raw mut fields as *mut Setting,
-            count: (if (patio as i32) != 0 {
-                3
-            } else {
-                ((size_of::<[Setting; 7]>() / size_of::<Setting>()) as i32)
-            }),
-            ..Default::default()
+        row.set_text(c"material", material);
+        let edges = fixed_cstr(&preset.edges);
+        let default = match self {
+            Self::Deck => c"railing",
+            Self::Patio => c"open",
+            Self::Porch => c"auto",
         };
-        if inspect_settings(&raw mut ui) {
-            (*d).fixed = !flag(o, c"automatic".as_ptr().cast_mut());
-            (*d).height = num(o, c"height".as_ptr().cast_mut());
-            (*d).steps = flag(o, c"steps".as_ptr().cast_mut());
-            (*d).rail = num(o, c"railHeight".as_ptr().cast_mut());
-            snprintf(
-                &raw mut (*d).material as *mut i8,
-                size_of::<[i8; 256]>(),
-                c"%s".as_ptr().cast_mut(),
-                text(o, c"material".as_ptr().cast_mut()),
-            );
-            snprintf(
-                &raw mut (*d).edges as *mut i8,
-                size_of::<[i8; 16]>(),
-                c"%s".as_ptr().cast_mut(),
-                text(o, c"edges".as_ptr().cast_mut()),
-            );
-            snprintf(
-                &raw mut (*d).style as *mut i8,
-                size_of::<[i8; 32]>(),
-                c"%s".as_ptr().cast_mut(),
-                text(o, c"style".as_ptr().cast_mut()),
-            );
-        }
-        drop(o);
-        release_finish_choices(mats);
-    }
-    update_ui();
-    redraw();
-}
-
-unsafe extern "C" fn finish_deck(pts: *mut Json) {
-    if polygon_signed_area(pts) < 576.0f64 {
-        notice(wide_ptr!("Draw a platform of at least four square feet."));
-        return;
-    }
-    let opts: *mut Json = deck_preset(app().variant.get());
-    if !opts.is_null() && !app().tool_options.get().is_null() {
-        merge_fields(opts, app().tool_options.get());
-    }
-    let mut o: *mut Json = null_mut::<Json>();
-    if app().variant.get() == PATIO {
-        o = create(plan(), c"decks".as_ptr().cast_mut(), level_id());
-        setstr(o, c"kind".as_ptr().cast_mut(), c"patio".as_ptr().cast_mut());
-        put(o, c"pts".as_ptr().cast_mut(), copy(pts));
-        if !get(opts, c"height".as_ptr().cast_mut()).is_null() {
-            setnum(
-                o,
-                c"height".as_ptr().cast_mut(),
-                num(opts, c"height".as_ptr().cast_mut()),
-            );
-        }
-        if (*text(opts, c"material".as_ptr().cast_mut())) != 0 {
-            setstr(
-                o,
-                c"material".as_ptr().cast_mut(),
-                text(opts, c"material".as_ptr().cast_mut()),
-            );
-        }
-    } else {
-        o = add_deck_room(
-            plan(),
-            floor_data(),
-            if app().variant.get() == DRAW_PORCH {
-                c"porch".as_ptr().cast_mut()
+        row.set_text(c"edges", if edges.is_empty() { default } else { edges });
+        row.set_flag(
+            c"steps",
+            if edges.is_empty() {
+                self != Self::Patio
             } else {
-                c"deck".as_ptr().cast_mut()
+                preset.steps
             },
-            pts,
-            opts,
         );
+        let style = fixed_cstr(&preset.style);
+        row.set_text(
+            c"style",
+            if style.is_empty() {
+                c"balusters"
+            } else {
+                style
+            },
+        );
+        row.set_number(
+            c"railHeight",
+            if preset.rail == 0. { 36. } else { preset.rail },
+        );
+        options
     }
-    drop(opts);
-    if !o.is_null() {
-        select_one(o);
+
+    fn controls(self, height: f64, mats: &InspectorChoices) -> InspectorFields {
+        let patio = self == Self::Patio;
+        let mut fields = InspectorFields::default();
+        fields
+            .add(
+                wide_str!("Platform"),
+                c"automatic",
+                if patio {
+                    wide_str!("At grade")
+                } else {
+                    wide_str!("Automatic height")
+                },
+                CHECK_BOX,
+            )
+            .initial(1.);
+        fields
+            .add(
+                wide_str!("Platform"),
+                c"height",
+                wide_str!("Height above floor"),
+                DISTANCE,
+            )
+            .range(height, -12000., 12000.);
+        fields
+            .add(
+                wide_str!("Platform"),
+                c"material",
+                wide_str!("Surface"),
+                CHOICE,
+            )
+            .shared_items(mats);
+        if !patio {
+            fields
+                .add(
+                    wide_str!("Platform"),
+                    c"edges",
+                    wide_str!("Open edges"),
+                    CHOICE,
+                )
+                .options(c"auto=Railing above 30 inches|railing=Railing|open=No railing");
+            fields
+                .add(
+                    wide_str!("Platform"),
+                    c"steps",
+                    wide_str!("Steps down to grade"),
+                    CHECK_BOX,
+                )
+                .initial(1.);
+            fields.add(wide_str!("Platform"),c"style",wide_str!("Railing style"),CHOICE).options(c"balusters=Wood balusters|metal=Metal balusters|cable=Cable|glass=Glass|horizontal=Horizontal boards");
+            fields
+                .add(
+                    wide_str!("Platform"),
+                    c"railHeight",
+                    wide_str!("Railing height"),
+                    POSITIVE,
+                )
+                .range(36., 12., 120.);
+        }
+
+        fields
     }
-    changed((o != (null_mut::<c_void>() as *mut Json)));
+}
+
+/// Return an independent option tree. Fixed-size native fields must
+/// contain a terminator inside the field, even for a legacy preset.
+#[no_mangle]
+pub extern "C" fn deck_preset(command: i32) -> *mut Json {
+    if !on_editor_thread() {
+        return null_mut();
+    }
+    let Some(tool) = PlatformTool::read(command) else {
+        return null_mut();
+    };
+    tool.options(&tool.preset()).into_raw()
+}
+
+fn platform_preset(row: PlanRef) -> DeckPreset {
+    DeckPreset {
+        fixed: !row.flag(c"automatic"),
+        height: row.num(c"height"),
+        steps: row.flag(c"steps"),
+        rail: row.num(c"railHeight"),
+        material: fixed_text(row.text(c"material")),
+        edges: fixed_text(row.text(c"edges")),
+        style: fixed_text(row.text(c"style")),
+    }
+}
+
+/// # Safety
+/// The editor lends the active catalog, drawing and desktop while
+/// preparing the detached controls and applying an accepted change.
+unsafe fn edit_deck_preset(reset: bool) {
+    let Some(mark) = DrawingMark::capture() else {
+        return;
+    };
+    let Some(tool) = PlatformTool::read(app().variant.get()) else {
+        return;
+    };
+    let _guard = EditorGuard::enter();
+    let view = ViewMark::capture();
+    let initial = tool.preset();
+    if reset {
+        tool.save(DeckPreset::default());
+    } else {
+        let mut draft = tool.options(&initial);
+        // SAFETY: finish all reads before dispatching the inspector.
+        let (drawing, library, catalog) = unsafe {
+            (
+                PlanRef::from_raw(plan()),
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(app().catalog.get()),
+            )
+        };
+        let choices = finish_picker(library, catalog, drawing);
+        let height = tool.height(drawing, app().level.get());
+        draft.edit().set_flag(c"automatic", !initial.fixed);
+        if !initial.fixed {
+            draft.edit().set_number(c"height", height);
+        }
+        let mut fields = tool.controls(height, &choices);
+        // SAFETY: the caller owns the private draft and every choice.
+        let accepted = unsafe { fields.edit(tool.title(), &mut draft) };
+        if !mark.current()
+            || !view.current()
+            || PlatformTool::read(app().variant.get()) != Some(tool)
+            || tool.preset() != initial
+        {
+            return;
+        }
+        if accepted {
+            tool.save(platform_preset(draft.view()));
+        }
+    }
+    unsafe {
+        update_ui();
+        redraw();
+    }
+}
+
+fn add_patio(mut plan: PlanEdit, level: i32, points: json::Owned, opts: PlanRef) -> Option<i32> {
+    let floor = plan.view().field(c"levels").at(level);
+    if floor.is_null() {
+        return None;
+    }
+    let id = floor.id().to_owned();
+    let index = plan.view().field(c"decks").count();
+    let mut patio = plan.append_entity(c"decks", Some(&id));
+    if patio.view().is_null() {
+        return None;
+    }
+    patio.set_text(c"kind", c"patio");
+    patio.replace(c"pts", points);
+    if opts.has(c"height") {
+        patio.set_number(c"height", opts.num(c"height"));
+    }
+    if !opts.text(c"material").is_empty() {
+        patio.set_text(c"material", opts.text(c"material"));
+    }
+    Some(index)
+}
+
+/// # Safety
+/// The sketch tool lends a readable outline and the active document
+/// is editable. Copy the outline before modifying the drawing.
+unsafe extern "C" fn finish_deck(pts: *mut Json) {
+    let Some(mark) = DrawingMark::capture() else {
+        return;
+    };
+    let Some(tool) = PlatformTool::read(app().variant.get()) else {
+        return;
+    };
+    let Some(mut points) = unsafe { PlanRef::from_raw(pts) }.duplicate() else {
+        return;
+    };
+    if ring_signed_area(points.view()) < 576. {
+        unsafe { notice(wide_ptr!("Draw a platform of at least four square feet.")) };
+        return;
+    }
+    let mut options = tool.options(&tool.preset());
+    options
+        .edit()
+        .merge_from(unsafe { PlanRef::from_raw(app().tool_options.get()) });
+    let level = app().level.get();
+    if !mark.current() {
+        return;
+    }
+    // SAFETY: no drawing or sketch borrow crosses the selection update.
+    let (library, mut drawing) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanEdit::from_raw(plan()),
+        )
+    };
+    let (group, index) = if tool == PlatformTool::Patio {
+        (
+            c"decks",
+            add_patio(drawing.reborrow(), level, points, options.view()),
+        )
+    } else {
+        let kind = if tool == PlatformTool::Porch {
+            c"porch"
+        } else {
+            c"deck"
+        };
+        (
+            c"roomTags",
+            deck_outline(points.edit()).and_then(|outline| {
+                build_platform(library, &mut drawing, level, kind, &outline, options.view())
+            }),
+        )
+    };
+    if let Some(i) = index {
+        let row = drawing.field(group).at(i).as_mut_ptr();
+        unsafe { select_one(row) };
+    }
+    unsafe { changed(index.is_some()) };
+}
+
+#[test]
+fn platform_defaults_stay_inside_each_native_field() {
+    let mut preset = DeckPreset {
+        material: [65; 256],
+        edges: [66; 16],
+        style: [67; 32],
+        ..Default::default()
+    };
+    for (kind, edge, m, steps) in [
+        (PlatformTool::Deck, c"railing", c"decking-cedar", true),
+        (PlatformTool::Porch, c"auto", c"concrete-broom", true),
+        (PlatformTool::Patio, c"open", c"concrete-broom", false),
+    ] {
+        let options = kind.options(&preset);
+        let row = options.view();
+        assert!(row.is(c"material", m) && row.is(c"edges", edge) && row.is(c"style", c"balusters"));
+        assert_eq!(row.flag(c"steps"), steps);
+        assert_eq!(row.num(c"railHeight"), 36.);
+        assert!(!row.has(c"height"));
+    }
+    preset.fixed = true;
+    preset.height = -5.;
+    preset.rail = 42.;
+    preset.edges = fixed_text(c"railing");
+    preset.style = fixed_text(c"metal");
+    preset.material = fixed_text(c"cedar");
+    let options = PlatformTool::Deck.options(&preset);
+    assert!(platform_preset(options.view()) == preset);
+    assert!(PlatformTool::read(i32::MAX).is_none());
+    assert!(deck_preset(DECK).is_null());
+}
+
+#[test]
+fn stored_platform_conversion_validates_the_deck_and_transfers_its_finish() {
+    let mut drawing = json::Owned::from_bytes(
+        br#"{
+        "levels":[{"id":"L","height":96}],"walls":[],"settings":{"grade":-12},
+        "decks":[{"id":"D","levelId":"L","kind":"deck","boardWidth":8,
+         "pts":[{"x":0,"y":0},{"x":120,"y":0},{"x":120,"y":120},{"x":0,"y":120}]}],
+        "materials":{"D:framing":"steel","D:decking":"cedar"}
+    }"#,
+    )
+    .unwrap();
+    let deck = drawing.view().field(c"decks").at(0);
+    let mut other = deck.duplicate().unwrap();
+    assert!(convertible_deck(drawing.view(), other.as_mut_ptr()).is_none());
+    assert_eq!(
+        convertible_deck(drawing.view(), deck.as_ptr().cast_mut()),
+        Some(0)
+    );
+    let index = convert_platform(PlanRef::empty(), &mut drawing.edit(), 0).unwrap();
+    let p = drawing.view();
+    assert_eq!(p.field(c"decks").count(), 0);
+    let tag = p.field(c"roomTags").at(index);
+    assert_eq!(tag.field(c"deck").num(c"boardWidth"), 8.);
+    for (key, value) in [(c"framing", c"steel"), (c"floor", c"cedar")] {
+        assert!(p
+            .field(c"materials")
+            .is(&paint_key(tag.id(), key).unwrap(), value));
+    }
+    assert_eq!(p.field(c"materials").count(), 2);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn deck_command(cmd: i32) -> bool {
+    if !on_editor_thread() {
+        return false;
+    }
     if cmd == NEW_DECK_OPTIONS || cmd == RESET_DECK_OPTIONS {
         edit_deck_preset(cmd == RESET_DECK_OPTIONS);
         return true;
     }
     if cmd == DECK_TO_ROOM {
-        let old: *mut Json = app().sel.get();
-        if old.is_null()
-            || find_id(get(plan(), c"decks".as_ptr().cast_mut()), id(old)) != old
-            || (is(
-                old,
-                c"kind".as_ptr().cast_mut(),
-                c"patio".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-        {
+        let old = app().sel.get();
+        // SAFETY: validate by identity while the selection still belongs
+        // to this drawing. Clearing selection does not dispatch messages.
+        let Some(index) = convertible_deck(unsafe { PlanRef::from_raw(plan()) }, old) else {
             return true;
+        };
+        unsafe { select_one(null_mut()) };
+        let (library, mut drawing) = unsafe {
+            (
+                PlanRef::from_raw(scene_library().data),
+                PlanEdit::from_raw(plan()),
+            )
+        };
+        let tag = convert_platform(library, &mut drawing, index);
+        if let Some(index) = tag {
+            let selected = drawing.field(c"roomTags").at(index).as_mut_ptr();
+            unsafe { select_one(selected) };
         }
-        select_one(null_mut::<Json>());
-        let tag: *mut Json = convert_deck_room(plan(), old);
-        if !tag.is_null() {
-            select_one(tag);
-        }
-        changed((tag != (null_mut::<c_void>() as *mut Json)));
+        unsafe { changed(tag.is_some()) };
         return true;
     }
     if cmd == DECK_RAIL {
@@ -3512,12 +3689,27 @@ pub unsafe extern "C" fn deck_command(cmd: i32) -> bool {
     if deck_specification(app().sel.get()) {
         return true;
     }
-    let i: i32 = room_at(app().faces.as_ptr(), app().mouse.get());
-    if !app().sel.get().is_null() && (is_platform(plan(), app().sel.get()) as i32) != 0 {
+    // SAFETY: the current room graph and catalog are read only until
+    // the room inspector opens. Tags may have been deleted.
+    let (library, drawing, faces) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            FaceView::from_raw(app().faces.as_ptr()),
+        )
+    };
+    let platform = |tag| {
+        room_platform_kind(
+            library,
+            drawing,
+            drawing.field(c"roomTags").resolve_child(tag),
+        )
+        .is_some()
+    };
+    let i = faces.room_at(app().mouse.get());
+    if platform(app().sel.get()) {
         room_specification(app().sel.get(), -1i32);
-    } else if i >= 0
-        && (is_platform(plan(), (*app().faces.get().room.offset(i as isize)).tag) as i32) != 0
-    {
+    } else if faces.room(i).is_some_and(|room| platform(room.tag)) {
         room_specification(null_mut::<Json>(), i);
     } else {
         notice(wide_ptr!("Select a deck, porch or railing first."));

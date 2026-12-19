@@ -3576,6 +3576,16 @@ static int concurrent_railing_settings(HWND h) {
     wall_preset(HALF_WALL, DRAW_RAILING)->height = 40;
     return IDOK;
 }
+static int new_deck_height(HWND h) {
+    inspector_page(h, L"Platform");
+    inspector_change(h, 6, L"43 in");
+    return IDOK;
+}
+static int concurrent_deck_settings(HWND h) {
+    new_deck_height(h);
+    app.deck_preset[0].rail = 39;
+    return IDOK;
+}
 static void drawing_commands(void) {
     command(NEW_PLAN);
     command(SELECT_TOOL);
@@ -3619,6 +3629,12 @@ static void drawing_commands(void) {
     Json *deck = deck_preset(DECK);
     CHECK(is(deck, "edges", "open"));
     drop(deck);
+    expect_inspector(L"New Deck Settings", concurrent_deck_settings);
+    command(NEW_DECK_OPTIONS);
+    CHECK(app.deck_preset[0].rail == 39);
+    expect_inspector(L"New Deck Settings", new_deck_height);
+    command(NEW_DECK_OPTIONS);
+    CHECK(app.deck_preset[0].rail == 43);
     command(RESET_DECK_OPTIONS);
     command(ROOF_PLANE);
     type_property("prop:overhang", L"18 in");
