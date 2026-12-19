@@ -13641,11 +13641,19 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         draft_walk(&raw mut d);
     }
     let grip: f64 = ((2 * PALETTE.get().handle_size + 1) as f64) / tool_zoom();
+    let drawing = PlanRef::from_raw(plan());
+    let selected_item = live_selection(
+        drawing,
+        PlanRef::from_raw(app().room_refs.get()),
+        PlanRef::from_raw(app().preview_member.get()),
+        app().sel.get(),
+    );
+    let prefs = PlanRef::from_raw(app().prefs.get());
     // Own the selected vertices for the full pass, including the drag
     // preview. A later message may replace the automatic site boundary.
     let handles =
         if app().tool.get() == SELECT_TOOL && selection_count() == 1 && !app().printing.get() {
-            selected_handles(app().sel.get())
+            selected_handles(selected_item.as_ptr().cast_mut())
         } else {
             PathHandles::default()
         };
@@ -13653,23 +13661,14 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
     let run = !ring.is_empty() && handles.run;
     let site = !ring.is_empty() && handles.site;
     let open_ring = !ring.is_empty() && handles.open;
-    let cad_item: bool = selection_count() == 1 && (cad_selected(app().sel.get()) as i32) != 0;
-    if (cad_item as i32) != 0
-        && (is(
-            app().sel.get(),
-            c"kind".as_ptr().cast_mut(),
-            c"line".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
+    let cad_item =
+        selection_count() == 1 && selected_cad(drawing, app().level.get(), selected_item);
+    if cad_item
+        && selected_item.is(c"kind", c"line")
         && ring.len() == 2
-        && (option(
-            app().prefs.get(),
-            c"temporaryDimensions".as_ptr().cast_mut(),
-            true,
-        ) as i32)
-            != 0
+        && prefs.option(c"temporaryDimensions", true)
     {
-        dimension(&raw mut d, ring[0], ring[1], (-18i32 as f64) / tool_zoom());
+        dimension(&mut d, ring[0], ring[1], -18. / tool_zoom());
     }
     {
         let mut i = 0;
@@ -13796,13 +13795,6 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             );
         }
     }
-    let drawing = PlanRef::from_raw(plan());
-    let selected_item = live_selection(
-        drawing,
-        PlanRef::from_raw(app().room_refs.get()),
-        PlanRef::from_raw(app().preview_member.get()),
-        app().sel.get(),
-    );
     let selected_dim = selection_count() == 1
         && drawing
             .field(c"dimensions")
@@ -14139,7 +14131,8 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 4294967295u32,
                 1,
             );
-        } else if app().tool.get() == SELECT_TOOL && !app().sel.get().is_null() {
+        } else if app().tool.get() == SELECT_TOOL && !selected_item.is_null() {
+            let drag = ShapeDrag::active(b);
             if let Some(center) = group_center {
                 group_preview(&mut d, center, a, b);
             } else if selection_count() == 1
@@ -14199,56 +14192,60 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     d.selected = false;
                 }
             } else if stair_selected {
-                let draft: *mut Json = copy(app().sel.get());
-                if app().handle.get() > GRIP_MOVE && app().handle.get() < GRIP_END {
-                    drag_shape(
-                        draft,
-                        app().handle.get(),
-                        b,
-                        app().drag_ctrl.get(),
-                        app().drag_shift.get(),
-                    );
-                } else {
-                    setxy(draft, add(xy(draft), sub(b, a)));
+                if let Some(mut draft) = selected_item.duplicate() {
+                    if drag.handle > GRIP_MOVE && drag.handle < GRIP_END {
+                        if let Some(change) = drag.prepare(library, drawing, prefs, selected_item) {
+                            change.apply(draft.edit());
+                        }
+                    } else {
+                        draft.edit().set_xy(add(selected_item.xy(), sub(b, a)));
+                    }
+                    d.selected = true;
+                    stair_plan(&mut d, draft.as_mut_ptr(), false);
+                    d.selected = false;
+                    stair_dimensions(&mut d, draft.as_mut_ptr());
                 }
-                d.selected = true;
-                stair_plan(&raw mut d, draft, false);
-                d.selected = false;
-                stair_dimensions(&raw mut d, draft);
-                drop(draft);
-            } else if !get(app().sel.get(), c"src".as_ptr().cast_mut()).is_null()
-                && !cad_source_data(plan(), app().sel.get()).is_null()
+            } else if selected_item.has(c"src")
+                && !imported_source(drawing, selected_item).is_null()
             {
-                let draft: *mut Json = copy(app().sel.get());
-                if app().handle.get() == GRIP_ROTATE || app().handle.get() == GRIP_EDGE {
-                    resize_import(draft, app().handle.get(), a, b, app().drag_shift.get());
-                } else {
-                    translate_body(draft, sub(b, a));
+                if let Some(mut draft) = selected_item.duplicate() {
+                    if matches!(drag.handle, GRIP_ROTATE | GRIP_EDGE) {
+                        if let Some(change) = drag.prepare(library, drawing, prefs, selected_item) {
+                            change.apply(draft.edit());
+                        }
+                    } else {
+                        ItemTransform::resolve(library, drawing, selected_item).apply(
+                            draft.edit(),
+                            Transform {
+                                delta: sub(b, a),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    d.selected = true;
+                    let mut remaining = IMPORT_DRAW_LIMIT;
+                    draw_import(&mut d, draft.as_mut_ptr(), &mut remaining);
+                    d.selected = false;
                 }
-                d.selected = true;
-                let mut remaining: i32 = IMPORT_DRAW_LIMIT;
-                draw_import(&raw mut d, draft, &raw mut remaining);
-                d.selected = false;
-                drop(draft);
-            } else if !get(app().sel.get(), c"def".as_ptr().cast_mut()).is_null()
-                && !get(app().sel.get(), c"at".as_ptr().cast_mut()).is_null()
-            {
-                let draft: *mut Json = copy(app().sel.get());
-                if app().handle.get() == GRIP_ROTATE {
-                    drag_shape(
-                        draft,
-                        app().handle.get(),
-                        b,
-                        app().drag_ctrl.get(),
-                        app().drag_shift.get(),
-                    );
-                } else {
-                    translate_body(draft, sub(b, a));
+            } else if selected_item.has(c"def") && selected_item.has(c"at") {
+                if let Some(mut draft) = selected_item.duplicate() {
+                    if drag.handle == GRIP_ROTATE {
+                        if let Some(change) = drag.prepare(library, drawing, prefs, selected_item) {
+                            change.apply(draft.edit());
+                        }
+                    } else {
+                        ItemTransform::resolve(library, drawing, selected_item).apply(
+                            draft.edit(),
+                            Transform {
+                                delta: sub(b, a),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    d.selected = true;
+                    draw_block(&mut d, draft.as_mut_ptr());
+                    d.selected = false;
                 }
-                d.selected = true;
-                draw_block(&raw mut d, draft);
-                d.selected = false;
-                drop(draft);
             } else if cad_item {
                 let draft: *mut Json = copy(app().sel.get());
                 if cad_drag_shape(draft, app().handle.get(), a, b) {
@@ -14359,40 +14356,37 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 }
                 path(&raw mut d, &q, true, PALETTE.get().line, 4294967295u32, 2);
                 dimension(&raw mut d, center, q[0], 0.0f64);
-            } else if app().handle.get() > GRIP_MOVE && app().handle.get() < GRIP_END {
-                let draft: *mut Json = copy(app().sel.get());
-                if drag_shape(
-                    draft,
-                    app().handle.get(),
-                    b,
-                    app().drag_ctrl.get(),
-                    app().drag_shift.get(),
-                ) {
-                    let w: *mut Json = host(plan(), draft);
-                    if !w.is_null() {
-                        symbol(&raw mut d, w, draft);
-                    } else {
-                        let mut q: [V; 4] = [V::default(); 4];
-                        let width: f64 = num(draft, c"width".as_ptr().cast_mut());
-                        let depth: f64 = num(draft, c"depth".as_ptr().cast_mut());
-                        footprint(
-                            xy(draft),
-                            num(draft, c"rotation".as_ptr().cast_mut()),
-                            width,
-                            depth,
-                            &raw mut q as *mut V,
-                        );
-                        path(&raw mut d, &q, true, PALETTE.get().line, 4294967295u32, 2);
-                        preview_supported_items(&raw mut d, draft);
-                        if app().handle.get() == GRIP_ROTATE {
-                            dashed(&raw mut d, xy(draft), b, PALETTE.get().line);
+            } else if drag.handle > GRIP_MOVE && drag.handle < GRIP_END {
+                if let Some(mut draft) = selected_item.duplicate() {
+                    if drag
+                        .prepare(library, drawing, prefs, selected_item)
+                        .is_some_and(|change| change.apply(draft.edit()))
+                    {
+                        let wall = drawing
+                            .field(c"walls")
+                            .find_id(draft.view().text(c"wallId"));
+                        if !wall.is_null() {
+                            symbol(&mut d, wall.as_ptr().cast_mut(), draft.as_mut_ptr());
                         } else {
-                            dimension(&raw mut d, q[0], q[1], (-14i32 as f64) / tool_zoom());
-                            dimension(&raw mut d, q[1], q[2], (-14i32 as f64) / tool_zoom());
+                            let row = draft.view();
+                            let pos = row.xy();
+                            let q = footprint_points(
+                                pos,
+                                row.num(c"rotation"),
+                                row.num(c"width"),
+                                row.num(c"depth"),
+                            );
+                            path(&mut d, &q, true, PALETTE.get().line, u32::MAX, 2);
+                            preview_supported_items(&mut d, draft.as_mut_ptr());
+                            if drag.handle == GRIP_ROTATE {
+                                dashed(&mut d, pos, b, PALETTE.get().line);
+                            } else {
+                                dimension(&mut d, q[0], q[1], -14. / tool_zoom());
+                                dimension(&mut d, q[1], q[2], -14. / tool_zoom());
+                            }
                         }
                     }
                 }
-                drop(draft);
             } else if !app().drag_copy.get()
                 && !get(app().sel.get(), c"from".as_ptr().cast_mut()).is_null()
                 && !get(app().sel.get(), c"to".as_ptr().cast_mut()).is_null()

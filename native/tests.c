@@ -11688,6 +11688,11 @@ static void test_plan_grips(void) {
     select_one(obj);
     g = plan_grips();
     CHECK(g.n == 10 && grip_hit(&g, v(120, 115)) == GRIP_CORNER + 2);
+    CHECK(!drag_shape(NULL, GRIP_EDGE, v(201, 222), false, false));
+    CHECK(!drag_shape(obj, INT_MIN, v(201, 222), false, false));
+    CHECK(!drag_shape(obj, INT_MAX, v(201, 222), false, false));
+    CHECK(!drag_shape(obj, GRIP_EDGE, v(NAN, 222), false, false));
+    CHECK(num(obj, "width") == 40 && num(obj, "depth") == 30);
     CHECK(grip_cursor(&g, GRIP_EDGE) == IDC_SIZENS && grip_cursor(&g, GRIP_CORNER + 1) == IDC_SIZENESW);
     process_pointer(WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(440, 330));
     CHECK(app.handle == GRIP_CORNER + 2);

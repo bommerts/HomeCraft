@@ -566,7 +566,7 @@ fn locked_tread(run: f64, count: i32, nominal: f64) -> f64 {
     }
 }
 
-fn fitted_stair(
+pub(crate) fn fitted_stair(
     plan: PlanRef<'_>,
     stair: PlanRef<'_>,
     run: f64,

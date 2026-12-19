@@ -2781,141 +2781,6 @@ fn stair_grips(g: &mut PlanGrips, scale: GripScale, drawing: PlanRef<'_>, row: P
     );
 }
 
-unsafe fn drag_stair(o: *mut Json, grip: i32, dest: V, ctrl: bool, shift: bool) -> bool {
-    let mut h: StairLayout = stair_layout(plan(), o, None, null_mut::<c_void>());
-    let angle: f64 = num(o, c"rotation".as_ptr().cast_mut());
-    let w: f64 = num(o, c"width".as_ptr().cast_mut());
-    let origin: V = xy(o);
-    let local: V = rotate(sub(dest, origin), -angle);
-    if grip == GRIP_ROTATE {
-        let center: V = add(origin, rotate(middle(h.local), angle));
-        let delta: f64 = grip_angle(
-            center,
-            app().start.get(),
-            dest,
-            (ctrl as i32) != 0 || (shift as i32) != 0,
-            false,
-        );
-        if fabs(delta) < 1e-08f64 {
-            return false;
-        }
-        setxy(o, add(center, rotate(sub(origin, center), delta)));
-        setnum(
-            o,
-            c"rotation".as_ptr().cast_mut(),
-            remainder(angle + delta, 2.0f64 * 3.141592653589793f64),
-        );
-    } else if grip == GRIP_CORNER
-        && (is(
-            o,
-            c"type".as_ptr().cast_mut(),
-            c"landing".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        let fixed: V = v((-w) * 0.5f64, h.tread * 0.5f64);
-        let width: f64 = clamp(round(local.x - fixed.x), 12.0f64, 240.0f64);
-        let len: f64 = clamp(round(fixed.y - local.y), 12.0f64, 1200.0f64);
-        setnum(o, c"width".as_ptr().cast_mut(), width);
-        setnum(o, c"length".as_ptr().cast_mut(), len);
-        setxy(
-            o,
-            add(
-                origin,
-                rotate(add(fixed, v(width * 0.5f64, (-len) * 0.5f64)), angle),
-            ),
-        );
-    } else if grip == GRIP_EDGE + 1 {
-        if (is(
-            o,
-            c"type".as_ptr().cast_mut(),
-            c"spiral".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            || (is(
-                o,
-                c"type".as_ptr().cast_mut(),
-                c"curved".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-        {
-            let inner: f64 = number(
-                o,
-                c"innerRadius".as_ptr().cast_mut(),
-                if (is(
-                    o,
-                    c"type".as_ptr().cast_mut(),
-                    c"spiral".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                {
-                    2.25f64
-                } else {
-                    48.0f64
-                },
-            );
-            setnum(
-                o,
-                c"width".as_ptr().cast_mut(),
-                clamp(round(length(local) - inner), 12.0f64, 240.0f64),
-            );
-        } else {
-            let sign: f64 =
-                (if (is(o, c"turn".as_ptr().cast_mut(), c"left".as_ptr().cast_mut()) as i32) != 0
-                    && !is(
-                        o,
-                        c"type".as_ptr().cast_mut(),
-                        c"straight".as_ptr().cast_mut(),
-                    )
-                    && !is(o, c"type".as_ptr().cast_mut(), c"ramp".as_ptr().cast_mut())
-                {
-                    (-1i32)
-                } else {
-                    1
-                }) as f64;
-            let width: f64 = clamp(round(sign * local.x + w / 2.0f64), 18.0f64, 240.0f64);
-            setnum(o, c"width".as_ptr().cast_mut(), width);
-            setxy(
-                o,
-                add(
-                    origin,
-                    rotate(v((sign * (width - w)) / 2.0f64, 0.0f64), angle),
-                ),
-            );
-        }
-    } else if grip == GRIP_EDGE {
-        let run: f64 = fmax(12.0f64, round(-local.y));
-        if is(o, c"type".as_ptr().cast_mut(), c"ramp".as_ptr().cast_mut()) {
-            setnum(o, c"length".as_ptr().cast_mut(), fmin(run, 1200.0f64));
-        } else if is(
-            o,
-            c"type".as_ptr().cast_mut(),
-            c"straight".as_ptr().cast_mut(),
-        ) {
-            fit_stair_run(plan(), o, run, false);
-        } else {
-            let u: bool = is(o, c"type".as_ptr().cast_mut(), c"u".as_ptr().cast_mut());
-            let m: i32 = h.flights[(if (u as i32) != 0 { 0 } else { 1 }) as usize];
-            if m < 1 {
-                return false;
-            }
-            let t: f64 = (if (u as i32) != 0 {
-                ((-local.y) - w)
-            } else {
-                (fabs(local.x) - w / 2.0f64)
-            }) / (m as f64);
-            setnum(
-                o,
-                c"tread".as_ptr().cast_mut(),
-                round(clamp(t, 6.0f64, 20.0f64) * 16.0f64) / 16.0f64,
-            );
-        }
-    } else {
-        return false;
-    }
-    return true;
-}
-
 fn camera_handles(g: &mut PlanGrips, scale: GripScale, row: PlanRef<'_>) {
     let section = row.field(c"section");
     if !section.is_null() {
@@ -3513,37 +3378,63 @@ fn resize_cursor_matches_direction_and_is_symmetric() {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn snap_rotation(angle: f64, ctrl: bool, shift: bool) -> f64 {
-    if (ctrl as i32) != 0
-        || (!shift && !option(app().prefs.get(), c"angleSnaps".as_ptr().cast_mut(), true))
-    {
-        return remainder(angle, 2.0f64 * 3.141592653589793f64);
-    }
-    let step: f64 = ((if (shift as i32) != 0 {
-        45.0f64
-    } else {
-        clamp(
-            number(app().prefs.get(), c"angleStep".as_ptr().cast_mut(), 15.0f64),
-            0.01f64,
-            180.0f64,
-        )
-    }) * 3.141592653589793f64)
-        / 180.0f64;
-    return remainder(
-        floor(angle / step + 0.5f64) * step,
-        2.0f64 * 3.141592653589793f64,
-    );
+#[derive(Clone, Copy)]
+pub(crate) struct RotationSnap {
+    step: Option<f64>,
 }
 
+impl RotationSnap {
+    pub(crate) fn new(prefs: PlanRef<'_>, ctrl: bool, shift: bool) -> Self {
+        let step = if ctrl || (!shift && !prefs.option(c"angleSnaps", true)) {
+            None
+        } else {
+            let degrees = if shift {
+                45.
+            } else {
+                clamp(prefs.number(c"angleStep", 15.), 0.01, 180.)
+            };
+            Some(degrees * std::f64::consts::PI / 180.)
+        };
+        Self { step }
+    }
+
+    pub(crate) fn angle(self, angle: f64) -> f64 {
+        let result = self
+            .step
+            .map_or(angle, |step| floor(angle / step + 0.5) * step);
+        remainder(result, std::f64::consts::TAU)
+    }
+
+    pub(crate) fn delta(self, center: V, start: V, dest: V) -> f64 {
+        let a = sub(start, center);
+        let b = sub(dest, center);
+        if length(a) < 1e-8 || length(b) < 1e-8 {
+            return 0.;
+        }
+        self.angle(atan2(cross(a, b), dot(a, b)))
+    }
+}
+
+/// # Safety
+/// Any active editor preferences must be readable on this thread.
+#[no_mangle]
+pub unsafe extern "C" fn snap_rotation(angle: f64, ctrl: bool, shift: bool) -> f64 {
+    if !editor_available() {
+        return 0.;
+    }
+    let prefs = unsafe { PlanRef::from_raw(app().prefs.get()) };
+    RotationSnap::new(prefs, ctrl, shift).angle(angle)
+}
+
+/// # Safety
+/// Any active editor preferences must be readable on this thread.
 #[no_mangle]
 pub unsafe extern "C" fn grip_angle(center: V, start: V, dest: V, ctrl: bool, shift: bool) -> f64 {
-    let a: V = sub(start, center);
-    let b: V = sub(dest, center);
-    if length(a) < 1e-08f64 || length(b) < 1e-08f64 {
-        return 0.0f64;
+    if !editor_available() {
+        return 0.;
     }
-    return snap_rotation(atan2(cross(a, b), dot(a, b)), ctrl, shift);
+    let prefs = unsafe { PlanRef::from_raw(app().prefs.get()) };
+    RotationSnap::new(prefs, ctrl, shift).delta(center, start, dest)
 }
 
 fn resized_jamb(
@@ -3599,6 +3490,352 @@ fn resized_jamb(
     (width >= 1.).then_some(((end + fixed) * 0.5, width))
 }
 
+/// Compute the complete edit while the drawing is read-only. Only after
+/// that borrow ends do we apply it to the original row or a preview copy.
+pub(crate) enum ShapeChange {
+    Number(&'static CStr, f64),
+    RotateStair {
+        at: V,
+        angle: f64,
+    },
+    StairWidth {
+        width: f64,
+        at: V,
+    },
+    Resize {
+        width: f64,
+        second: &'static CStr,
+        size: f64,
+        at: V,
+    },
+    Jamb {
+        offset: f64,
+        width: f64,
+    },
+    Swing(DoorSwing, V),
+    Gate {
+        start: V,
+        end: V,
+        radius: f64,
+    },
+    Reference(V),
+    Import {
+        outline: [V; 4],
+        drag: ShapeDrag,
+    },
+}
+
+impl ShapeChange {
+    pub(crate) fn apply(self, mut row: PlanEdit<'_>) -> bool {
+        match self {
+            Self::Number(key, x) => row.set_number(key, x),
+            Self::RotateStair { at, angle } => {
+                row.set_xy(at);
+                row.set_number(c"rotation", angle);
+            }
+            Self::StairWidth { width, at } => {
+                row.set_number(c"width", width);
+                row.set_xy(at);
+            }
+            Self::Resize {
+                width,
+                second,
+                size,
+                at,
+            } => {
+                row.set_number(c"width", width);
+                row.set_number(second, size);
+                row.set_xy(at);
+            }
+            Self::Jamb { offset, width } => {
+                row.set_number(c"offset", offset);
+                row.set_number(c"width", width);
+            }
+            Self::Swing(swing, pos) => return swing.drag(row, pos),
+            Self::Gate { start, end, radius } => {
+                return relocate_gate(row, start, end, radius).is_some()
+            }
+            Self::Reference(at) => row.set_point(c"refPoint", at),
+            Self::Import { outline, drag } => {
+                return resize_placed(
+                    &mut row,
+                    outline,
+                    drag.handle,
+                    drag.start,
+                    drag.dest,
+                    drag.shift,
+                )
+            }
+        }
+        true
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ShapeDrag {
+    pub(crate) handle: i32,
+    pub(crate) start: V,
+    pub(crate) dest: V,
+    pub(crate) ctrl: bool,
+    pub(crate) shift: bool,
+    pub(crate) zoom: f64,
+}
+
+impl ShapeDrag {
+    fn stair(
+        self,
+        drawing: PlanRef<'_>,
+        prefs: PlanRef<'_>,
+        row: PlanRef<'_>,
+    ) -> Option<ShapeChange> {
+        let h = stair_profile(drawing, row);
+        let angle = row.num(c"rotation");
+        let w = row.num(c"width");
+        let origin = row.xy();
+        let local = rotate(sub(self.dest, origin), -angle);
+        let kind = row.text(c"type").to_bytes();
+        if self.handle == GRIP_ROTATE {
+            let center = add(origin, rotate(middle(h.local), angle));
+            let delta = RotationSnap::new(prefs, self.ctrl || self.shift, false)
+                .delta(center, self.start, self.dest);
+            if fabs(delta) < 1e-8 {
+                return None;
+            }
+            return Some(ShapeChange::RotateStair {
+                at: add(center, rotate(sub(origin, center), delta)),
+                angle: remainder(angle + delta, std::f64::consts::TAU),
+            });
+        }
+        if self.handle == GRIP_CORNER && kind == b"landing" {
+            let fixed = v(-w * 0.5, h.tread * 0.5);
+            let width = clamp(round(local.x - fixed.x), 12., 240.);
+            let size = clamp(round(fixed.y - local.y), 12., 1200.);
+            let at = add(
+                origin,
+                rotate(add(fixed, v(width * 0.5, -size * 0.5)), angle),
+            );
+            return Some(ShapeChange::Resize {
+                width,
+                second: c"length",
+                size,
+                at,
+            });
+        }
+        if self.handle == GRIP_EDGE + 1 {
+            if matches!(kind, b"spiral" | b"curved") {
+                let inner = row.number(c"innerRadius", if kind == b"spiral" { 2.25 } else { 48. });
+                return Some(ShapeChange::Number(
+                    c"width",
+                    clamp(round(length(local) - inner), 12., 240.),
+                ));
+            }
+            let sign = if row.is(c"turn", c"left") && !matches!(kind, b"straight" | b"ramp") {
+                -1.
+            } else {
+                1.
+            };
+            let width = clamp(round(sign * local.x + w / 2.), 18., 240.);
+            let at = add(origin, rotate(v(sign * (width - w) / 2., 0.), angle));
+            return Some(ShapeChange::StairWidth { width, at });
+        }
+        if self.handle != GRIP_EDGE {
+            return None;
+        }
+        let run = fmax(12., round(-local.y));
+        let (key, value) = match kind {
+            b"ramp" => (c"length", fmin(run, 1200.)),
+            b"straight" => fitted_stair(drawing, row, run, false),
+            _ => {
+                let u = kind == b"u";
+                let count = h.flights[usize::from(!u)];
+                if count < 1 {
+                    return None;
+                }
+                let tread = if u {
+                    -local.y - w
+                } else {
+                    fabs(local.x) - w / 2.
+                } / f64::from(count);
+                (c"tread", round(clamp(tread, 6., 20.) * 16.) / 16.)
+            }
+        };
+        Some(ShapeChange::Number(key, value))
+    }
+
+    fn object(
+        self,
+        library: PlanRef<'_>,
+        drawing: PlanRef<'_>,
+        row: PlanRef<'_>,
+        snap: RotationSnap,
+    ) -> Option<ShapeChange> {
+        if !row.has(c"catalogId") || !row.has(c"x") {
+            return None;
+        }
+        if self.handle == GRIP_ROTATE {
+            let dir = sub(self.dest, row.xy());
+            if length(dir) < 1e-8 {
+                return None;
+            }
+            let offset = if connectable(library, row) {
+                std::f64::consts::FRAC_PI_2
+            } else {
+                -std::f64::consts::FRAC_PI_2
+            };
+            return Some(ShapeChange::Number(
+                c"rotation",
+                snap.angle(atan2(dir.y, dir.x) + offset),
+            ));
+        }
+        // The four corners precede the four edge midpoints in the native record.
+        const SIGNS: [(f64, f64); 8] = [
+            (-1., -1.),
+            (1., -1.),
+            (1., 1.),
+            (-1., 1.),
+            (0., -1.),
+            (1., 0.),
+            (0., 1.),
+            (-1., 0.),
+        ];
+        let index = usize::try_from(self.handle.checked_sub(GRIP_CORNER)?).ok()?;
+        let &(sx, sy) = SIGNS.get(index)?;
+        let axis = rotate(v(1., 0.), row.num(c"rotation"));
+        let normal = perp(axis);
+        let mut width = row.num(c"width");
+        let mut depth = row.num(c"depth");
+        let half = |w, d| add(mul(axis, sx * w * 0.5), mul(normal, sy * d * 0.5));
+        let fixed = sub(row.xy(), half(width, depth));
+        let delta = sub(self.dest, fixed);
+        let options = drawing.settings().field(c"cabinets");
+        let (step, min_width) = if self.handle >= GRIP_EDGE
+            && !cabinet_spec(library, row).is_null()
+            && options.flag(c"useResizeIncrement")
+        {
+            let step = clamp(options.number(c"resizeIncrement", 3.), 0.0625, 120.);
+            let min_width = fmax(step, clamp(options.number(c"minWidth", 9.), 0.0625, 120.));
+            (step, min_width)
+        } else {
+            (1., 1.)
+        };
+        if sx != 0. {
+            width = clamp(
+                floor(sx * dot(delta, axis) / step + 0.5) * step,
+                min_width,
+                100000.,
+            );
+        }
+        if sy != 0. {
+            depth = clamp(
+                floor(sy * dot(delta, normal) / step + 0.5) * step,
+                step,
+                100000.,
+            );
+        }
+        Some(ShapeChange::Resize {
+            width,
+            second: c"depth",
+            size: depth,
+            at: add(fixed, half(width, depth)),
+        })
+    }
+
+    pub(crate) fn prepare(
+        self,
+        library: PlanRef<'_>,
+        drawing: PlanRef<'_>,
+        prefs: PlanRef<'_>,
+        row: PlanRef<'_>,
+    ) -> Option<ShapeChange> {
+        if row.is_null() || !(self.dest.x + self.dest.y).is_finite() {
+            return None;
+        }
+        if row.has(c"src") {
+            if let Some(outline) = imported_outline(drawing, row) {
+                return Some(ShapeChange::Import {
+                    outline,
+                    drag: self,
+                });
+            }
+        }
+        let snap = RotationSnap::new(prefs, self.ctrl, self.shift);
+        match self.handle {
+            GRIP_ROTATE if row.has(c"def") && row.has(c"at") => {
+                let delta = snap.delta(row.point(c"at"), self.start, self.dest);
+                return Some(ShapeChange::Number(
+                    c"angle",
+                    remainder(row.num(c"angle") + delta, std::f64::consts::TAU),
+                ));
+            }
+            GRIP_SITE_REFERENCE if row.has(c"refPoint") => {
+                return Some(ShapeChange::Reference(self.dest))
+            }
+            GRIP_SITE_GATE => {
+                return Some(ShapeChange::Gate {
+                    start: self.start,
+                    end: self.dest,
+                    radius: gate_radius(prefs, self.zoom),
+                })
+            }
+            GRIP_SITE_RADIUS if row.has(c"c") && row.has(c"r") => {
+                return Some(ShapeChange::Number(
+                    c"r",
+                    clamp(round(dist(self.dest, row.point(c"c"))), 6., 1e6),
+                ));
+            }
+            _ => {}
+        }
+        if row.has(c"type") && !drawing.field(c"stairs").find_id(row.id()).is_null() {
+            return self.stair(drawing, prefs, row);
+        }
+        if matches!(self.handle, GRIP_SWING | GRIP_JAMB_A | GRIP_JAMB_B) {
+            let wall = drawing.field(c"walls").find_id(row.text(c"wallId"));
+            if wall.is_null() {
+                return None;
+            }
+            if self.handle == GRIP_SWING {
+                let swing = DoorSwing::read(OpeningRules::new(library, drawing), row, wall)?;
+                return Some(ShapeChange::Swing(swing, self.dest));
+            }
+            let (offset, width) = resized_jamb(drawing, row, wall, self.handle, self.dest)?;
+            return Some(ShapeChange::Jamb { offset, width });
+        }
+        self.object(library, drawing, row, snap)
+    }
+
+    pub(crate) fn active(dest: V) -> Self {
+        Self {
+            handle: app().handle.get(),
+            start: app().start.get(),
+            dest,
+            ctrl: app().drag_ctrl.get(),
+            shift: app().drag_shift.get(),
+            zoom: tool_zoom(),
+        }
+    }
+}
+
+/// # Safety
+/// Use only on the editor thread with an editable selection, live catalog
+/// and preferences. No callbacks run while resolving or applying this edit.
+pub(crate) unsafe fn drag_selected_shape(dest: V) -> bool {
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    let prefs = unsafe { PlanRef::from_raw(app().prefs.get()) };
+    let Some((_, _, row)) = stored_entity(drawing, app().sel.get()) else {
+        return false;
+    };
+    let Some(change) = ShapeDrag::active(dest).prepare(library, drawing, prefs, row) else {
+        return false;
+    };
+    // SAFETY: the selected row still belongs to this drawing. The change
+    // holds no references to it and the read phase is over.
+    change.apply(unsafe { PlanEdit::from_raw(row.as_ptr().cast_mut()) })
+}
+
+/// # Safety
+/// Supply a live editable item or detached preview. Its drawing, catalog
+/// and preferences must be readable until the edit is prepared.
 #[no_mangle]
 pub unsafe extern "C" fn drag_shape(
     o: *mut Json,
@@ -3607,201 +3844,56 @@ pub unsafe extern "C" fn drag_shape(
     ctrl: bool,
     shift: bool,
 ) -> bool {
-    if (o.is_null() || !(fpclassify(2, 1, -1i32, -2i32, 0, (dest.x + dest.y) as f64) <= 0)) {
+    if o.is_null() || !editor_available() {
         return false;
     }
-    if !get(o, c"src".as_ptr().cast_mut()).is_null() && !cad_source_data(plan(), o).is_null() {
-        return resize_import(o, grip, app().start.get(), dest, shift);
-    }
-    if grip == GRIP_ROTATE
-        && !get(o, c"def".as_ptr().cast_mut()).is_null()
-        && !get(o, c"at".as_ptr().cast_mut()).is_null()
-    {
-        let angle: f64 = grip_angle(
-            pt(o, c"at".as_ptr().cast_mut()),
-            app().start.get(),
-            dest,
-            ctrl,
-            shift,
-        );
-        setnum(
-            o,
-            c"angle".as_ptr().cast_mut(),
-            remainder(
-                num(o, c"angle".as_ptr().cast_mut()) + angle,
-                2.0f64 * 3.141592653589793f64,
-            ),
-        );
-        return true;
-    }
-    if grip == GRIP_SITE_REFERENCE && !get(o, c"refPoint".as_ptr().cast_mut()).is_null() {
-        setpt(o, c"refPoint".as_ptr().cast_mut(), dest);
-        return true;
-    }
-    if grip == GRIP_SITE_GATE {
-        let radius = gate_radius(PlanRef::from_raw(app().prefs.get()), tool_zoom());
-        return relocate_gate(PlanEdit::from_raw(o), app().start.get(), dest, radius).is_some();
-    }
-    if grip == GRIP_SITE_RADIUS
-        && !get(o, c"c".as_ptr().cast_mut()).is_null()
-        && !get(o, c"r".as_ptr().cast_mut()).is_null()
-    {
-        setnum(
-            o,
-            c"r".as_ptr().cast_mut(),
-            clamp(
-                round(dist(dest, pt(o, c"c".as_ptr().cast_mut()))),
-                6.0f64,
-                1000000.0f64,
-            ),
-        );
-        return true;
-    }
-    if !get(o, c"type".as_ptr().cast_mut()).is_null()
-        && !find_id(get(plan(), c"stairs".as_ptr().cast_mut()), id(o)).is_null()
-    {
-        return drag_stair(o, grip, dest, ctrl, shift);
-    }
-    if grip == GRIP_SWING || grip == GRIP_JAMB_A || grip == GRIP_JAMB_B {
-        let w: *mut Json = host(plan(), o);
-        if w.is_null() {
-            return false;
-        }
-        if grip != GRIP_SWING {
-            let Some((offset, width)) = (unsafe {
-                resized_jamb(
-                    PlanRef::from_raw(plan()),
-                    PlanRef::from_raw(o),
-                    PlanRef::from_raw(w),
-                    grip,
-                    dest,
-                )
-            }) else {
-                return false;
-            };
-            let mut opening = unsafe { PlanEdit::from_raw(o) };
-            opening.set_number(c"offset", offset);
-            opening.set_number(c"width", width);
-            return true;
-        }
-        let swing = unsafe {
-            DoorSwing::read(
-                OpeningRules::new(
-                    PlanRef::from_raw(scene_library().data),
-                    PlanRef::from_raw(plan()),
-                ),
-                PlanRef::from_raw(o),
-                PlanRef::from_raw(w),
-            )
+    let drag = ShapeDrag {
+        handle: grip,
+        start: app().start.get(),
+        dest,
+        ctrl,
+        shift,
+        zoom: tool_zoom(),
+    };
+    let change = unsafe {
+        drag.prepare(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(app().prefs.get()),
+            PlanRef::from_raw(o),
+        )
+    };
+    change.is_some_and(|change| change.apply(unsafe { PlanEdit::from_raw(o) }))
+}
+
+#[test]
+fn shape_drag_is_detached_from_both_input_trees() {
+    let change = {
+        let prefs = json::Owned::from_bytes(br#"{"angleStep":45}"#).unwrap();
+        let drawing = json::Owned::from_bytes(
+            br#"{"objects":[{"x":100,"y":100,"catalogId":"a","width":40,"depth":30}]}"#,
+        )
+        .unwrap();
+        let row = drawing.view().field(c"objects").at(0);
+        let drag = ShapeDrag {
+            handle: GRIP_CORNER + 2,
+            start: v(120., 115.),
+            dest: v(130., 135.),
+            ctrl: false,
+            shift: false,
+            zoom: 2.,
         };
-        return swing.is_some_and(|s| s.drag(unsafe { PlanEdit::from_raw(o) }, dest));
-    }
-    if get(o, c"catalogId".as_ptr().cast_mut()).is_null()
-        || get(o, c"x".as_ptr().cast_mut()).is_null()
-    {
-        return false;
-    }
-    if grip == GRIP_ROTATE {
-        let dir: V = sub(dest, xy(o));
-        if length(dir) < 1e-08f64 {
-            return false;
-        }
-        let angle: f64 = atan2(dir.y, dir.x)
-            + (if (device_connectable(o) as i32) != 0 {
-                (3.141592653589793f64 / 2.0f64)
-            } else {
-                ((-3.141592653589793f64) / 2.0f64)
-            });
-        setnum(
-            o,
-            c"rotation".as_ptr().cast_mut(),
-            snap_rotation(angle, ctrl, shift),
-        );
-        return true;
-    }
-    if grip < GRIP_CORNER || grip >= GRIP_END {
-        return false;
-    }
-    let mut signs: [[i32; 2]; 8] = [
-        [-1i32, -1i32],
-        [1, -1i32],
-        [1, 1],
-        [-1i32, 1],
-        [0, -1i32],
-        [1, 0],
-        [0, 1],
-        [-1i32, 0],
-    ];
-    let sx: i32 = *((&raw mut signs as *mut [i32; 2]).offset((grip - GRIP_CORNER) as isize)
-        as *mut i32)
-        .offset(0isize);
-    let sy: i32 = *((&raw mut signs as *mut [i32; 2]).offset((grip - GRIP_CORNER) as isize)
-        as *mut i32)
-        .offset(1isize);
-    let u: V = rotate(v(1.0f64, 0.0f64), num(o, c"rotation".as_ptr().cast_mut()));
-    let d: V = perp(u);
-    let mut w: f64 = num(o, c"width".as_ptr().cast_mut());
-    let mut h: f64 = num(o, c"depth".as_ptr().cast_mut());
-    let fixed: V = sub(
-        xy(o),
-        add(
-            mul(u, (sx as f64) * w * 0.5f64),
-            mul(d, (sy as f64) * h * 0.5f64),
-        ),
-    );
-    let delta: V = sub(dest, fixed);
-    let options: *mut Json = get(settings(plan()), c"cabinets".as_ptr().cast_mut());
-    let stepped: bool = grip >= GRIP_EDGE
-        && !cabinet_type(o).is_null()
-        && (flag(options, c"useResizeIncrement".as_ptr().cast_mut()) as i32) != 0;
-    let step: f64 = if (stepped as i32) != 0 {
-        clamp(
-            number(options, c"resizeIncrement".as_ptr().cast_mut(), 3.0f64),
-            0.0625f64,
-            120.0f64,
-        )
-    } else {
-        1.0f64
+        let change = drag
+            .prepare(PlanRef::empty(), drawing.view(), prefs.view(), row)
+            .unwrap();
+        assert_eq!(row.num(c"width"), 40.);
+        change
     };
-    let min_width: f64 = if (stepped as i32) != 0 {
-        fmax(
-            step,
-            clamp(
-                number(options, c"minWidth".as_ptr().cast_mut(), 9.0f64),
-                0.0625f64,
-                120.0f64,
-            ),
-        )
-    } else {
-        1.0f64
-    };
-    if sx != 0 {
-        w = clamp(
-            floor(((sx as f64) * dot(delta, u)) / step + 0.5f64) * step,
-            min_width,
-            100000.0f64,
-        );
-    }
-    if sy != 0 {
-        h = clamp(
-            floor(((sy as f64) * dot(delta, d)) / step + 0.5f64) * step,
-            step,
-            100000.0f64,
-        );
-    }
-    setnum(o, c"width".as_ptr().cast_mut(), w);
-    setnum(o, c"depth".as_ptr().cast_mut(), h);
-    setxy(
-        o,
-        add(
-            fixed,
-            add(
-                mul(u, (sx as f64) * w * 0.5f64),
-                mul(d, (sy as f64) * h * 0.5f64),
-            ),
-        ),
-    );
-    return true;
+    let mut draft = json::Owned::empty_object();
+    assert!(change.apply(draft.edit()));
+    let row = draft.view();
+    assert_eq!((row.num(c"width"), row.num(c"depth")), (50., 50.));
+    assert_eq!((row.xy().x, row.xy().y), (105., 110.));
 }
 
 #[cfg(test)]

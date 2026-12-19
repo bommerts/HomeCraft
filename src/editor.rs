@@ -3158,16 +3158,7 @@ pub unsafe extern "C" fn finish_line(a: V, b: V) {
                     {
                         changed(true);
                     }
-                } else if selection_count() == 1
-                    && (drag_shape(
-                        app().sel.get(),
-                        app().handle.get(),
-                        b,
-                        app().drag_ctrl.get(),
-                        app().drag_shift.get(),
-                    ) as i32)
-                        != 0
-                {
+                } else if selection_count() == 1 && drag_selected_shape(b) {
                     changed(true);
                 }
             } else if (copying as i32) != 0 && app().copy_mode.get() != 0 {

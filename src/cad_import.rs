@@ -214,7 +214,7 @@ pub(crate) fn import_extent(plan: PlanRef<'_>, row: PlanRef<'_>) -> Bounds {
 }
 
 /// Turn or scale a placed drawing whose corners are at `q`.
-fn resize_placed(
+pub(crate) fn resize_placed(
     o: &mut PlanEdit<'_>,
     q: [V; 4],
     grip: i32,
