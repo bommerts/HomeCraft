@@ -12697,9 +12697,9 @@ unsafe fn pending_wall(d: *mut Draw, a: V, b: V, chord: bool) {
     if dist(a, b) < 0.5f64 {
         return;
     }
-    let width: f64 = drawing_width(app().tool.get(), app().variant.get());
+    let width: f64 = WallTool::current().width(PlanRef::from_raw(plan()));
     let n: V = mul(perp(unit(sub(b, a))), width / 2.0f64);
-    if (chord as i32) != 0 || drawing_kind(app().tool.get(), app().variant.get()) == DIVIDER {
+    if (chord as i32) != 0 || WallTool::current().kind() == DIVIDER {
         dashed(d, a, b, PALETTE.get().line);
     } else {
         let band = [add(a, n), add(b, n), sub(b, n), sub(a, n)];
@@ -12726,7 +12726,7 @@ unsafe fn bending_wall(d: *mut Draw) {
         unsafe { pending_wall(d, a, b, false) };
         return;
     };
-    let width = unsafe { drawing_width(app().tool.get(), app().variant.get()) };
+    let width = WallTool::current().width(unsafe { PlanRef::from_raw(plan()) });
     unsafe {
         preview_wall_band(d, &arc.band(width));
         arc_readout(d, arc.center, a, arc.sweep, width);
@@ -14746,8 +14746,12 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 );
             }
         } else if app().variant.get() == DRAW_RAILING {
-            let mut rail = railing_draft();
             let drawing = PlanRef::from_raw(plan());
+            let mut rail = railing_draft(
+                drawing,
+                app().level.get(),
+                WallTool::read(HALF_WALL, DRAW_RAILING),
+            );
             rail.edit().set_text(c"kind", c"railing");
             rail.edit().set_text(
                 c"levelId",

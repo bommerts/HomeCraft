@@ -1166,66 +1166,119 @@ pub unsafe extern "C" fn well_guards(
     }
 }
 
-/// # Safety
-/// Read the active editor's current drawing defaults on its owner thread.
-pub(crate) unsafe fn railing_draft() -> json::Owned {
-    // Copy the preset before preparing any editable fields.
-    let style = unsafe { wall_preset(HALF_WALL, DRAW_RAILING).as_ref() }.map(|p| p.style);
-    let drawing = unsafe { PlanRef::from_raw(plan()) };
-    let name = style
-        .as_ref()
-        .map(|s| fixed_cstr(s))
+fn railing_style_override(preset: Option<&WallPreset>) -> Option<&CStr> {
+    preset
+        .map(|p| fixed_cstr(&p.style))
         .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn railing_draft(drawing: PlanRef<'_>, level: i32, tool: WallTool) -> json::Owned {
+    let name = railing_style_override(tool.preset.as_ref())
         .unwrap_or_else(|| rail_style(drawing.settings().field(c"stairs")));
     let mut draft = json::Owned::empty_object();
-    draft.edit().set_number(c"height", unsafe {
-        drawing_height(HALF_WALL, DRAW_RAILING)
-    });
-    draft.edit().set_number(c"thickness", unsafe {
-        drawing_width(HALF_WALL, DRAW_RAILING)
-    });
+    draft
+        .edit()
+        .set_number(c"height", tool.height(drawing, level));
+    draft.edit().set_number(c"thickness", tool.width(drawing));
     draft.edit().set_text(c"railStyle", name);
     draft
 }
 
 /// # Safety
-/// The editor thread owns the presets. The caller owns the result.
+/// The editor thread owns a readable plan. The caller owns the result.
 #[no_mangle]
 pub unsafe extern "C" fn railing_options() -> *mut Json {
-    unsafe { railing_draft() }.into_raw()
+    if !editor_available() {
+        return null_mut();
+    }
+    railing_draft(
+        unsafe { PlanRef::from_raw(plan()) },
+        app().level.get(),
+        WallTool::read(HALF_WALL, DRAW_RAILING),
+    )
+    .into_raw()
 }
 
+/// # Safety
+/// The active editor must remain installed through the modal command.
 #[no_mangle]
 pub unsafe extern "C" fn edit_railing_preset(reset: bool) {
-    let preset: *mut WallPreset = wall_preset(HALF_WALL, DRAW_RAILING);
+    let tool = WallTool::read(HALF_WALL, DRAW_RAILING);
+    let (Some(mut next), Some(edit)) = (tool.preset, WallPresetEdit::begin(tool)) else {
+        return;
+    };
+    let _guard = EditorGuard::enter();
     if reset {
-        (*preset) = WallPreset::default();
+        next = WallPreset::default();
     } else {
-        let o: *mut Json = railing_options();
-        let mut f: [Setting; 3] = [Setting { page: wide_ptr!("New railing"), path: c"railStyle".as_ptr().cast_mut(), label: wide_ptr!("Style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"balusters=Balusters|open=Open|middle=Middle rail|solid=Solid|glass=Glass|cable=Cable".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("New railing"), path: c"height".as_ptr().cast_mut(), label: wide_ptr!("Height"), type_: POSITIVE, initial: 36.0f64, min: 24.0f64, max: 72.0f64, ..Default::default() }, Setting { page: wide_ptr!("New railing"), path: c"thickness".as_ptr().cast_mut(), label: wide_ptr!("Thickness"), type_: POSITIVE, initial: 3.5f64, min: 1.5f64, max: 8.0f64, ..Default::default() }];
-        let mut ui: Inspector = Inspector {
-            title: wide_ptr!("New Railings"),
-            target: o,
-            fields: &raw mut f as *mut Setting,
-            count: ((size_of::<[Setting; 3]>() / size_of::<Setting>()) as i32),
-            ..Default::default()
-        };
-        if inspect_settings(&raw mut ui) {
-            (*preset).width = num(o, c"thickness".as_ptr().cast_mut());
-            (*preset).height = num(o, c"height".as_ptr().cast_mut());
-            snprintf(
-                &raw mut (*preset).style as *mut i8,
-                size_of::<[i8; 32]>(),
-                c"%s".as_ptr().cast_mut(),
-                text(o, c"railStyle".as_ptr().cast_mut()),
-            );
+        let mut draft = railing_draft(
+            unsafe { PlanRef::from_raw(plan()) },
+            app().level.get(),
+            tool,
+        );
+        let page = wide_str!("New railing");
+        let mut fields = InspectorFields::default();
+        fields
+            .add(page, c"railStyle", wide_str!("Style"), CHOICE)
+            .options(
+            c"balusters=Balusters|open=Open|middle=Middle rail|solid=Solid|glass=Glass|cable=Cable",
+        );
+        fields
+            .add(page, c"height", wide_str!("Height"), POSITIVE)
+            .range(36., 24., 72.);
+        fields
+            .add(page, c"thickness", wide_str!("Thickness"), POSITIVE)
+            .range(3.5, 1.5, 8.);
+        if !unsafe { fields.edit(wide_str!("New Railings"), &mut draft) } {
+            return;
         }
-        drop(o);
+        next.width = draft.view().num(c"thickness");
+        next.height = draft.view().num(c"height");
+        next.style = fixed_text(draft.view().text(c"railStyle"));
     }
-    update_ui();
-    redraw();
+    if edit.commit(next) {
+        unsafe {
+            update_ui();
+            redraw();
+        }
+    }
 }
 
+fn railing_parameters(
+    drawing: PlanRef<'_>,
+    level: i32,
+    deck: bool,
+    tool: Option<WallTool>,
+) -> (json::Owned, f64) {
+    let stairs = drawing.settings().field(c"stairs");
+    let width = tool.map_or(3.5, |t| t.width(drawing));
+    let height = tool.map_or_else(
+        || {
+            if deck {
+                36.
+            } else {
+                stairs.number(c"railHeight", 36.)
+            }
+        },
+        |t| t.height(drawing, level),
+    );
+    let mut options = json::Owned::empty_object();
+    options.edit().set_number(c"height", height);
+    if deck {
+        options.edit().ensure_object(c"deckRail");
+    } else {
+        let preset = tool.and_then(|t| t.preset);
+        let style = railing_style_override(preset.as_ref())
+            .or_else(|| Some(stairs.text(c"railStyle")).filter(|s| !s.is_empty()))
+            .unwrap_or(c"balusters");
+        options.edit().set_text(c"railStyle", style);
+    }
+    (options, width)
+}
+
+/// # Safety
+/// The editor thread has exclusive access to p. The level must be
+/// readable on entry and may be part of that drawing.
 #[no_mangle]
 pub unsafe extern "C" fn draw_railing(
     p: *mut Json,
@@ -1234,70 +1287,44 @@ pub unsafe extern "C" fn draw_railing(
     b: V,
     deck: bool,
 ) -> *mut Json {
-    let s: *mut Json = get(settings(p), c"stairs".as_ptr().cast_mut());
-    let opts: *mut Json = node(OBJECT);
-    setnum(
-        opts,
-        c"height".as_ptr().cast_mut(),
-        number(s, c"railHeight".as_ptr().cast_mut(), 36.0f64),
-    );
-    setstr(
-        opts,
-        c"railStyle".as_ptr().cast_mut(),
-        if (*text(s, c"railStyle".as_ptr().cast_mut()) as i32) != 0 {
-            text(s, c"railStyle".as_ptr().cast_mut())
-        } else {
-            c"balusters".as_ptr().cast_mut()
-        },
-    );
-    if deck {
-        unset(opts, c"railStyle".as_ptr().cast_mut());
-        setnum(opts, c"height".as_ptr().cast_mut(), 36.0f64);
-        ensure(opts, c"deckRail".as_ptr().cast_mut(), OBJECT);
+    if !editor_available() || p.is_null() || level.is_null() {
+        return null_mut();
     }
-    let drawing: bool = p == plan()
-        && app().variant.get()
-            == (if (deck as i32) != 0 {
-                DECK_RAIL
-            } else {
-                DRAW_RAILING
-            });
-    if drawing {
-        setnum(
-            opts,
-            c"height".as_ptr().cast_mut(),
-            drawing_height(app().tool.get(), app().variant.get()),
-        );
-    }
-    if (drawing as i32) != 0 && !deck {
-        let preset: *mut WallPreset = wall_preset(app().tool.get(), app().variant.get());
-        if !preset.is_null() && (*(&raw mut (*preset).style as *mut i8) as i32) != 0 {
-            setstr(
-                opts,
-                c"railStyle".as_ptr().cast_mut(),
-                &raw mut (*preset).style as *mut i8,
-            );
-        }
-    }
-    let o: *mut Json = wall_with(
-        p,
-        id(level),
-        a,
-        b,
-        if (drawing as i32) != 0 {
-            drawing_width(app().tool.get(), app().variant.get())
-        } else {
-            3.5f64
-        },
-        if (deck as i32) != 0 {
-            c"deck-railing".as_ptr().cast_mut()
-        } else {
-            c"railing".as_ptr().cast_mut()
-        },
-        opts,
+    let variant = if deck { DECK_RAIL } else { DRAW_RAILING };
+    let tool = (p == unsafe { plan() } && app().variant.get() == variant).then(WallTool::current);
+    let level_id = unsafe { PlanRef::from_raw(level) }.id().to_owned();
+    let (mut options, width) = railing_parameters(
+        unsafe { PlanRef::from_raw(p) },
+        app().level.get(),
+        deck,
+        tool,
     );
-    drop(opts);
-    return o;
+    let kind = if deck { c"deck-railing" } else { c"railing" };
+    // The strings and options are independent of the plan being modified.
+    unsafe {
+        wall_with(
+            p,
+            level_id.as_ptr().cast_mut(),
+            a,
+            b,
+            width,
+            kind.as_ptr().cast_mut(),
+            options.as_mut_ptr(),
+        )
+    }
+}
+
+#[test]
+fn rail_style_requires_a_terminator_inside_its_slot() {
+    let mut preset = WallPreset {
+        style: [65; 32],
+        ..WallPreset::default()
+    };
+    assert!(railing_style_override(Some(&preset)).is_none());
+    preset.style = fixed_text(c"cable");
+    assert_eq!(railing_style_override(Some(&preset)), Some(c"cable"));
+    preset.style = [0; 32];
+    assert!(railing_style_override(Some(&preset)).is_none());
 }
 
 #[no_mangle]

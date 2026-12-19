@@ -980,128 +980,209 @@ unsafe fn pony_defaults(p: *mut Json, wall: *mut Json, height: f64, glass: bool)
     return out;
 }
 
+fn wall_preset_index(tool: i32, variant: i32) -> Option<usize> {
+    match variant {
+        PONY_WALL | CURVE_PONY => Some(5),
+        GLASS_WALL => Some(6),
+        GLASS_PONY => Some(7),
+        SLAB_FOOTING => Some(8),
+        DECK_RAIL => Some(9),
+        DRAW_RAILING => Some(10),
+        0 | CURVE_EXT..=CURVE_HALF => match tool {
+            ROOM => Some(0),
+            EXTERIOR..=FOUNDATION => Some((tool - EXTERIOR) as usize),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn preset_slot(editor: &App, tool: i32, variant: i32) -> Option<&std::cell::Cell<WallPreset>> {
+    editor
+        .wall_preset
+        .as_array_of_cells()
+        .get(wall_preset_index(tool, variant)?)
+}
+
+/// # Safety
+/// Native callers may access the returned slot only on the editor thread.
+/// Do not keep a reference into the slot across callbacks or editor calls.
 #[no_mangle]
-pub unsafe extern "C" fn wall_preset(mut tool: i32, variant: i32) -> *mut WallPreset {
-    if variant == PONY_WALL || variant == CURVE_PONY {
-        return (app().wall_preset.as_ptr().cast::<WallPreset>()).offset(5isize);
+pub unsafe extern "C" fn wall_preset(tool: i32, variant: i32) -> *mut WallPreset {
+    if !editor_available() {
+        return null_mut();
     }
-    if variant == GLASS_WALL {
-        return (app().wall_preset.as_ptr().cast::<WallPreset>()).offset(6isize);
+    preset_slot(&app(), tool, variant).map_or(null_mut(), std::cell::Cell::as_ptr)
+}
+
+/// A tool reads one copy of its settings for both preview and placement.
+#[derive(Clone, Copy)]
+pub(crate) struct WallTool {
+    tool: i32,
+    variant: i32,
+    pub(crate) preset: Option<WallPreset>,
+}
+
+impl WallTool {
+    pub(crate) fn read(tool: i32, variant: i32) -> Self {
+        Self {
+            tool,
+            variant,
+            preset: if editor_available() {
+                preset_slot(&app(), tool, variant).map(std::cell::Cell::get)
+            } else {
+                None
+            },
+        }
     }
-    if variant == GLASS_PONY {
-        return (app().wall_preset.as_ptr().cast::<WallPreset>()).offset(7isize);
+
+    pub(crate) fn current() -> Self {
+        if !editor_available() {
+            return Self::read(0, 0);
+        }
+        Self::read(app().tool.get(), app().variant.get())
     }
-    if variant == SLAB_FOOTING {
-        return (app().wall_preset.as_ptr().cast::<WallPreset>()).offset(8isize);
+
+    pub(crate) fn kind(self) -> i32 {
+        match self.preset.map(|p| p.kind) {
+            Some(kind) if kind != 0 => kind,
+            _ if self.tool == ROOM => EXTERIOR,
+            _ => self.tool,
+        }
     }
-    if variant == DECK_RAIL {
-        return (app().wall_preset.as_ptr().cast::<WallPreset>()).offset(9isize);
+
+    pub(crate) fn height(self, drawing: PlanRef<'_>, level: i32) -> f64 {
+        if let Some(p) = self.preset.filter(|p| p.height > 0.) {
+            return p.height;
+        }
+        match self.variant {
+            SLAB_FOOTING => drawing.field(c"foundation").number(c"slabEdgeDepth", 20.),
+            DECK_RAIL => 36.,
+            DRAW_RAILING => drawing
+                .settings()
+                .field(c"stairs")
+                .number(c"railHeight", 36.),
+            _ if self.kind() == HALF_WALL => 36.,
+            _ => drawing.field(c"levels").at(level).number(c"height", 96.),
+        }
     }
-    if variant == DRAW_RAILING {
-        return (app().wall_preset.as_ptr().cast::<WallPreset>()).offset(10isize);
+
+    pub(crate) fn width(self, drawing: PlanRef<'_>) -> f64 {
+        let foundation = drawing.field(c"foundation");
+        match (self.preset, self.variant, self.kind()) {
+            (Some(p), _, _) if p.width > 0. => p.width,
+            (_, DECK_RAIL | DRAW_RAILING, _) => 3.5,
+            (_, SLAB_FOOTING, _) => foundation.number(c"footingWidth", 16.),
+            (_, _, DIVIDER) => 0.1,
+            (_, _, HALF_WALL) => 4.5,
+            (_, _, FOUNDATION) => foundation.number(c"wallThickness", 8.),
+            (_, GLASS_WALL | GLASS_PONY, _) => {
+                let width = wall_width(drawing.field(c"wallTypes").find_id(c"glass-wall"));
+                if width > 0. {
+                    width
+                } else {
+                    0.5
+                }
+            }
+            (_, _, INTERIOR) => drawing.settings().number(c"interiorWallThickness", 4.5),
+            _ => drawing.settings().number(c"exteriorWallThickness", 6.),
+        }
     }
-    if variant != 0 && (variant < CURVE_EXT || variant > CURVE_HALF) {
-        return null_mut::<WallPreset>();
+}
+
+pub(crate) struct WallPresetEdit {
+    drawing: DrawingMark,
+    active: (i32, i32),
+    tool: WallTool,
+}
+
+impl WallPresetEdit {
+    pub(crate) fn begin(tool: WallTool) -> Option<Self> {
+        let drawing = DrawingMark::capture()?;
+        Some(Self {
+            drawing,
+            active: (app().tool.get(), app().variant.get()),
+            tool,
+        })
     }
-    if tool == ROOM {
-        tool = EXTERIOR;
+
+    /// A nested command can change the tool, drawing or just the preset.
+    /// Compare the original copy before writing to the live slot.
+    pub(crate) fn commit(self, next: WallPreset) -> bool {
+        if !self.drawing.current() || self.active != (app().tool.get(), app().variant.get()) {
+            return false;
+        }
+        let editor = app();
+        let Some(slot) = preset_slot(&editor, self.tool.tool, self.tool.variant) else {
+            return false;
+        };
+        if Some(slot.get()) != self.tool.preset {
+            return false;
+        }
+        slot.set(next);
+        true
     }
-    return (if tool >= EXTERIOR && tool <= FOUNDATION {
-        (app().wall_preset.as_ptr().cast::<WallPreset>()).offset((tool - EXTERIOR) as isize)
-    } else {
-        null_mut::<WallPreset>()
-    });
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn drawing_kind(tool: i32, variant: i32) -> i32 {
-    let preset: *mut WallPreset = wall_preset(tool, variant);
-    return if !preset.is_null() && (*preset).kind != 0 {
-        (*preset).kind
-    } else {
-        (if tool == ROOM { EXTERIOR } else { tool })
-    };
+pub extern "C" fn drawing_kind(tool: i32, variant: i32) -> i32 {
+    WallTool::read(tool, variant).kind()
 }
 
+/// # Safety
+/// The active drawing, if present, must be readable during this call.
 #[no_mangle]
 pub unsafe extern "C" fn drawing_height(tool: i32, variant: i32) -> f64 {
-    let preset: *mut WallPreset = wall_preset(tool, variant);
-    if !preset.is_null() && (*preset).height > 0.0f64 {
-        return (*preset).height;
+    if !editor_available() {
+        return 0.;
     }
-    if variant == SLAB_FOOTING {
-        return number(
-            get(plan(), c"foundation".as_ptr().cast_mut()),
-            c"slabEdgeDepth".as_ptr().cast_mut(),
-            20.0f64,
-        );
-    }
-    if variant == DECK_RAIL {
-        return 36.0f64;
-    }
-    if variant == DRAW_RAILING {
-        return number(
-            get(settings(plan()), c"stairs".as_ptr().cast_mut()),
-            c"railHeight".as_ptr().cast_mut(),
-            36.0f64,
-        );
-    }
-    if drawing_kind(tool, variant) == HALF_WALL {
-        return 36.0f64;
-    }
-    return number(floor_data(), c"height".as_ptr().cast_mut(), 96.0f64);
+    WallTool::read(tool, variant).height(unsafe { PlanRef::from_raw(plan()) }, app().level.get())
 }
 
+/// # Safety
+/// The active drawing, if present, must be readable during this call.
 #[no_mangle]
-pub unsafe extern "C" fn drawing_width(mut tool: i32, variant: i32) -> f64 {
-    let preset: *mut WallPreset = wall_preset(tool, variant);
-    if !preset.is_null() && (*preset).width > 0.0f64 {
-        return (*preset).width;
+pub unsafe extern "C" fn drawing_width(tool: i32, variant: i32) -> f64 {
+    if !editor_available() {
+        return 0.;
     }
-    tool = drawing_kind(tool, variant);
-    if variant == DECK_RAIL || variant == DRAW_RAILING {
-        return 3.5f64;
+    WallTool::read(tool, variant).width(unsafe { PlanRef::from_raw(plan()) })
+}
+
+#[test]
+fn wall_tools_validate_indices_and_keep_their_own_defaults() {
+    for value in [i32::MIN, EXTERIOR - 1, ROOM + 1, i32::MAX] {
+        assert_eq!(wall_preset_index(value, 0), None);
+        assert_eq!(wall_preset_index(EXTERIOR, value), None);
     }
-    if variant == SLAB_FOOTING {
-        return number(
-            get(plan(), c"foundation".as_ptr().cast_mut()),
-            c"footingWidth".as_ptr().cast_mut(),
-            16.0f64,
-        );
-    }
-    if tool == DIVIDER {
-        return 0.1f64;
-    }
-    if tool == HALF_WALL {
-        return 4.5f64;
-    }
-    if tool == FOUNDATION {
-        return number(
-            get(plan(), c"foundation".as_ptr().cast_mut()),
-            c"wallThickness".as_ptr().cast_mut(),
-            8.0f64,
-        );
-    }
-    if variant == GLASS_WALL || variant == GLASS_PONY {
-        let glass: f64 = type_width(find_id(
-            get(plan(), c"wallTypes".as_ptr().cast_mut()),
-            c"glass-wall".as_ptr().cast_mut(),
-        ));
-        return if glass > 0.0f64 { glass } else { 0.5f64 };
-    }
-    return if tool == INTERIOR {
-        number(
-            settings(plan()),
-            c"interiorWallThickness".as_ptr().cast_mut(),
-            4.5f64,
-        )
-    } else {
-        number(
-            settings(plan()),
-            c"exteriorWallThickness".as_ptr().cast_mut(),
-            6.0f64,
-        )
-    };
+    assert_eq!(
+        wall_preset_index(ROOM, 0),
+        wall_preset_index(EXTERIOR, CURVE_EXT)
+    );
+    assert_eq!(wall_preset_index(FOUNDATION, CURVE_FOUND), Some(4));
+    assert_eq!(wall_preset_index(EXTERIOR, CURVE_PONY), Some(5));
+    let drawing = json::Owned::empty_object();
+    with_test_editor(|| {
+        let editor = app();
+        let slot = preset_slot(&editor, ROOM, 0).unwrap();
+        let original = slot.replace(WallPreset {
+            width: 7.,
+            height: 109.,
+            ..WallPreset::default()
+        });
+        let snapshot = WallTool::read(EXTERIOR, CURVE_EXT);
+        slot.set(WallPreset {
+            kind: DIVIDER,
+            ..WallPreset::default()
+        });
+        let room = WallTool::read(ROOM, 0);
+        slot.set(original);
+        assert_eq!(snapshot.width(drawing.view()), 7.);
+        assert_eq!(snapshot.height(drawing.view(), i32::MAX), 109.);
+        assert_eq!(room.kind(), DIVIDER);
+        assert_eq!(room.width(drawing.view()), 0.1);
+        assert_eq!(room.height(drawing.view(), -1), 96.);
+    });
 }
 
 unsafe fn wall_attributes(
@@ -1114,14 +1195,16 @@ unsafe fn wall_attributes(
     let s: *mut Json = settings(p);
     let types: *mut Json = get(p, c"wallTypes".as_ptr().cast_mut());
     let glass: bool = variant == GLASS_WALL || variant == GLASS_PONY;
-    (*width) = drawing_width(tool, variant);
-    let height: f64 = drawing_height(tool, variant);
-    let preset: *mut WallPreset = wall_preset(tool, variant);
-    tool = drawing_kind(tool, variant);
+    let selected = WallTool::read(tool, variant);
+    let drawing = PlanRef::from_raw(p);
+    (*width) = selected.width(drawing);
+    let height = selected.height(drawing, app().level.get());
+    let preset = selected.preset.unwrap_or_default();
+    tool = selected.kind();
     let interior: bool = tool == INTERIOR;
     (*kind) = c"wall".as_ptr().cast_mut();
     let attrs: *mut Json = node(OBJECT);
-    if !preset.is_null() && (*preset).height > 0.0f64 {
+    if preset.height > 0. {
         setnum(attrs, c"height".as_ptr().cast_mut(), height);
     }
     if variant == SLAB_FOOTING {
@@ -1162,7 +1245,7 @@ unsafe fn wall_attributes(
         };
         let mut type_: *mut Json = find_id(types, type_id);
         if !type_.is_null() {
-            if !preset.is_null() && (*preset).width > 0.0f64 {
+            if preset.width > 0. {
                 let fit: *mut Json = sized_wall_type(p, type_, *width);
                 if !fit.is_null() {
                     type_ = fit;
@@ -1170,7 +1253,7 @@ unsafe fn wall_attributes(
                 }
             }
             setstr(attrs, c"typeId".as_ptr().cast_mut(), id(type_));
-            if !glass && (preset.is_null() || (*preset).width == 0.0) {
+            if !glass && preset.width == 0. {
                 setstr(
                     attrs,
                     c"typeAuto".as_ptr().cast_mut(),
@@ -5309,218 +5392,204 @@ unsafe fn edit_wall_types() {
     }
 }
 
-unsafe fn edit_new_wall(reset: bool) {
-    let tool: i32 = app().tool.get();
-    let variant: i32 = app().variant.get();
-    if variant == DRAW_RAILING {
-        edit_railing_preset(reset);
-        return;
-    }
-    let preset: *mut WallPreset = wall_preset(tool, variant);
-    if preset.is_null() {
-        return;
-    }
-    if reset {
-        (*preset) = WallPreset::default();
-    } else {
-        let data: *mut Json = node(OBJECT);
-        let slab: bool = variant == SLAB_FOOTING;
-        let kind: bool = (tool == EXTERIOR || tool == INTERIOR || tool == ROOM)
-            && (variant == 0 || variant == CURVE_INT || variant == CURVE_EXT);
-        let pony: bool = variant == PONY_WALL || variant == CURVE_PONY || variant == GLASS_PONY;
-        let width: f64 = drawing_width(tool, variant);
-        let height: f64 = drawing_height(tool, variant);
-        let current: i32 = drawing_kind(tool, variant);
-        setnum(data, c"width".as_ptr().cast_mut(), width);
-        setnum(data, c"height".as_ptr().cast_mut(), height);
-        setstr(
-            data,
-            c"kind".as_ptr().cast_mut(),
-            if current == DIVIDER {
-                c"divider".as_ptr().cast_mut()
-            } else {
-                (if current == HALF_WALL {
-                    c"railing".as_ptr().cast_mut()
-                } else {
-                    (if current == FOUNDATION {
-                        c"foundation".as_ptr().cast_mut()
-                    } else {
-                        c"wall".as_ptr().cast_mut()
-                    })
-                })
+struct NewWall {
+    current: i32,
+    width: f64,
+    height: f64,
+    can_change_kind: bool,
+    interior: bool,
+    draft: json::Owned,
+    fields: InspectorFields,
+    title: &'static [u16],
+}
+
+impl NewWall {
+    fn prepare(tool: WallTool, width: f64, height: f64, info: Option<&CStr>) -> Self {
+        let current = tool.kind();
+        let slab = tool.variant == SLAB_FOOTING;
+        let can_change_kind = matches!(tool.tool, EXTERIOR | INTERIOR | ROOM)
+            && matches!(tool.variant, 0 | CURVE_INT | CURVE_EXT);
+        let mut draft = json::Owned::empty_object();
+        draft.edit().set_number(c"width", width);
+        draft.edit().set_number(c"height", height);
+        draft.edit().set_text(
+            c"kind",
+            match current {
+                DIVIDER => c"divider",
+                HALF_WALL => c"railing",
+                FOUNDATION => c"foundation",
+                _ => c"wall",
             },
         );
-        let split: *mut Json = (if (pony as i32) != 0 {
-            pony_defaults(plan(), null_mut::<Json>(), height, variant == GLASS_PONY)
+        let page = wide_str!("New wall");
+        let mut fields = InspectorFields::default();
+        fields
+            .add(
+                page,
+                c"width",
+                if slab {
+                    wide_str!("Width")
+                } else {
+                    wide_str!("Thickness")
+                },
+                POSITIVE,
+            )
+            .range(0., 0.01, 1200.);
+        fields
+            .add(
+                page,
+                c"height",
+                if slab {
+                    wide_str!("Depth")
+                } else {
+                    wide_str!("Height")
+                },
+                POSITIVE,
+            )
+            .range(0., 1., 12000.);
+        fields.add(page, c"defaults", wide_str!("Use plan defaults"), CHECK_BOX);
+        if can_change_kind {
+            fields
+                .add(page, c"kind", wide_str!("Kind"), CHOICE)
+                .options(c"wall=Wall|divider=Room divider|railing=Half wall|foundation=Foundation");
+        } else if let Some(info) = info {
+            fields
+                .add(page, c"info", wide_str!("Lower wall"), READ_FIELD)
+                .options(info);
+        }
+        let title: &'static [u16] = if slab {
+            wide_str!("New Slab Footings")
+        } else if info.is_some() {
+            wide_str!("New Pony Walls")
         } else {
-            null_mut::<Json>()
-        });
-        let mut info: [i8; 512] = [0; 512];
-        let mut size: [i8; 64] = [0; 64];
-        plan_length(
-            &raw mut size as *mut i8,
-            num(split, c"height".as_ptr().cast_mut()),
-            plan(),
-        );
-        let lower: *mut Json = find_id(
-            get(plan(), c"wallTypes".as_ptr().cast_mut()),
-            text(split, c"lowerTypeId".as_ptr().cast_mut()),
-        );
-        snprintf(
-            &raw mut info as *mut i8,
-            size_of::<[i8; 512]>(),
-            c"%s below %s".as_ptr().cast_mut(),
-            text(lower, c"name".as_ptr().cast_mut()),
-            &raw mut size as *mut i8,
-        );
-        let mut f: [Setting; 4] = [
-            Setting {
-                page: wide_ptr!("New wall"),
-                path: c"width".as_ptr().cast_mut(),
-                label: if (slab as i32) != 0 {
-                    wide_ptr!("Width")
-                } else {
-                    wide_ptr!("Thickness")
-                },
-                type_: POSITIVE,
-                initial: 0.0f64,
-                min: 0.01f64,
-                max: 1200.0f64,
-                ..Default::default()
-            },
-            Setting {
-                page: wide_ptr!("New wall"),
-                path: c"height".as_ptr().cast_mut(),
-                label: if (slab as i32) != 0 {
-                    wide_ptr!("Depth")
-                } else {
-                    wide_ptr!("Height")
-                },
-                type_: POSITIVE,
-                initial: 0.0f64,
-                min: 1.0f64,
-                max: 12000.0f64,
-                ..Default::default()
-            },
-            Setting {
-                page: wide_ptr!("New wall"),
-                path: c"defaults".as_ptr().cast_mut(),
-                label: wide_ptr!("Use plan defaults"),
-                type_: CHECK_BOX,
-                ..Default::default()
-            },
-            Setting {
-                page: wide_ptr!("New wall"),
-                path: if (kind as i32) != 0 {
-                    c"kind".as_ptr().cast_mut()
-                } else {
-                    c"info".as_ptr().cast_mut()
-                },
-                label: if (kind as i32) != 0 {
-                    wide_ptr!("Kind")
-                } else {
-                    wide_ptr!("Lower wall")
-                },
-                type_: if (kind as i32) != 0 {
-                    CHOICE
-                } else {
-                    READ_FIELD
-                },
-                initial: 0.0f64,
-                min: 0.0f64,
-                max: 0.0f64,
-                options: if (kind as i32) != 0 {
-                    c"wall=Wall|divider=Room divider|railing=Half wall|foundation=Foundation"
-                        .as_ptr()
-                        .cast_mut()
-                } else {
-                    (&raw mut info as *mut i8)
-                },
-                ..Default::default()
-            },
-        ];
-        let mut ui: Inspector = Inspector {
-            title: if (slab as i32) != 0 {
-                wide_ptr!("New Slab Footings")
-            } else {
-                (if (pony as i32) != 0 {
-                    wide_ptr!("New Pony Walls")
-                } else {
-                    wide_ptr!("New Walls")
-                })
-            },
-            target: data,
-            fields: &raw mut f as *mut Setting,
-            count: (if (kind as i32) != 0 || (pony as i32) != 0 {
-                ((size_of::<[Setting; 4]>() / size_of::<Setting>()) as i32)
-            } else {
-                (((size_of::<[Setting; 4]>() / size_of::<Setting>()) as i32) - 1)
-            }),
-            ..Default::default()
+            wide_str!("New Walls")
         };
-        let ok: bool = inspect_settings(&raw mut ui);
-        if ok {
-            let next: i32 = if !kind {
-                current
-            } else {
-                (if (is(
-                    data,
-                    c"kind".as_ptr().cast_mut(),
-                    c"divider".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                {
-                    DIVIDER
-                } else {
-                    (if (is(
-                        data,
-                        c"kind".as_ptr().cast_mut(),
-                        c"railing".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    {
-                        HALF_WALL
-                    } else {
-                        (if (is(
-                            data,
-                            c"kind".as_ptr().cast_mut(),
-                            c"foundation".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                        {
-                            FOUNDATION
-                        } else {
-                            (if tool == INTERIOR { INTERIOR } else { EXTERIOR })
-                        })
-                    })
-                })
+        Self {
+            current,
+            width,
+            height,
+            can_change_kind,
+            interior: tool.tool == INTERIOR,
+            draft,
+            fields,
+            title,
+        }
+    }
+
+    fn finish(&self, mut preset: WallPreset) -> WallPreset {
+        let values = self.draft.view();
+        if values.flag(c"defaults") {
+            return WallPreset::default();
+        }
+        if self.can_change_kind {
+            let kind = match values.text(c"kind").to_bytes() {
+                b"divider" => DIVIDER,
+                b"railing" => HALF_WALL,
+                b"foundation" => FOUNDATION,
+                _ if self.interior => INTERIOR,
+                _ => EXTERIOR,
             };
-            if next != current {
-                (*preset) = WallPreset {
-                    kind: next,
-                    ..Default::default()
+            if kind != self.current {
+                preset = WallPreset {
+                    kind,
+                    ..WallPreset::default()
                 };
             }
-            if flag(data, c"defaults".as_ptr().cast_mut()) {
-                (*preset) = WallPreset::default();
-            } else {
-                if fabs(width - num(data, c"width".as_ptr().cast_mut())) > 0.0001f64 {
-                    (*preset).width = num(data, c"width".as_ptr().cast_mut());
-                }
-                if fabs(height - num(data, c"height".as_ptr().cast_mut())) > 0.0001f64 {
-                    (*preset).height = num(data, c"height".as_ptr().cast_mut());
-                }
-            }
         }
-        drop(split);
-        drop(data);
-        if !ok {
+        if (self.width - values.num(c"width")).abs() > 0.0001 {
+            preset.width = values.num(c"width");
+        }
+        if (self.height - values.num(c"height")).abs() > 0.0001 {
+            preset.height = values.num(c"height");
+        }
+        preset
+    }
+}
+
+/// # Safety
+/// The editor thread must have exclusive use of its drawing until dispatch.
+unsafe fn edit_new_wall(reset: bool) {
+    if !on_editor_thread() {
+        return;
+    }
+    let tool = WallTool::current();
+    if tool.variant == DRAW_RAILING {
+        unsafe { edit_railing_preset(reset) };
+        return;
+    }
+    let (Some(original), Some(edit)) = (tool.preset, WallPresetEdit::begin(tool)) else {
+        return;
+    };
+    let _guard = EditorGuard::enter();
+    let next = if reset {
+        WallPreset::default()
+    } else {
+        let (width, height) = {
+            let drawing = unsafe { PlanRef::from_raw(plan()) };
+            (tool.width(drawing), tool.height(drawing, app().level.get()))
+        };
+        let info = if matches!(tool.variant, PONY_WALL | CURVE_PONY | GLASS_PONY) {
+            // Construct defaults before opening the window. Only owned text
+            // and the draft survive the message loop.
+            let Some(split) = (unsafe {
+                json::Owned::take_root(pony_defaults(
+                    plan(),
+                    null_mut(),
+                    height,
+                    tool.variant == GLASS_PONY,
+                ))
+            }) else {
+                return;
+            };
+            let drawing = unsafe { PlanRef::from_raw(plan()) };
+            let size =
+                CString::new(plan_length_text(drawing, split.view().num(c"height")).as_bytes())
+                    .unwrap_or_default();
+            let lower = drawing
+                .field(c"wallTypes")
+                .find_id(split.view().text(c"lowerTypeId"));
+            Some(bounded_label(
+                &[lower.text(c"name"), c" below ", &size],
+                511,
+            ))
+        } else {
+            None
+        };
+        let mut form = NewWall::prepare(tool, width, height, info.as_deref());
+        if !unsafe { form.fields.edit(form.title, &mut form.draft) } {
             return;
         }
+        form.finish(original)
+    };
+    if edit.commit(next) {
+        unsafe {
+            dock_refresh(true);
+            update_ui();
+            redraw();
+        }
     }
-    dock_refresh(true);
-    update_ui();
-    redraw();
+}
+
+#[test]
+fn new_wall_kind_resets_only_the_unchanged_dimensions() {
+    let saved = WallPreset {
+        width: 12.,
+        height: 102.,
+        ..WallPreset::default()
+    };
+    let tool = WallTool {
+        tool: INTERIOR,
+        variant: CURVE_INT,
+        preset: Some(saved),
+    };
+    let mut form = NewWall::prepare(tool, saved.width, saved.height, None);
+    assert!(form.finish(saved) == saved);
+    form.draft.edit().set_text(c"kind", c"railing");
+    form.draft.edit().set_number(c"height", 42.);
+    let next = form.finish(saved);
+    assert_eq!((next.kind, next.width, next.height), (HALF_WALL, 0., 42.));
+    form.draft.edit().set_flag(c"defaults", true);
+    assert!(form.finish(saved) == WallPreset::default());
 }
 
 #[no_mangle]

@@ -3505,12 +3505,39 @@ static void choose_property(const char *name, const wchar_t *value) {
     combo_select(GetParent(input), 77, pos);
     key_event(input, VK_RETURN, false, false, false);
 }
+static int new_wall_thickness(HWND h) {
+    inspector_page(h, L"New wall");
+    inspector_change(h, 0, L"12 in");
+    return IDOK;
+}
+static int concurrent_wall_settings(HWND h) {
+    new_wall_thickness(h);
+    wall_preset(ROOM, 0)->width = 9;
+    return IDOK;
+}
+static int new_railing_height(HWND h) {
+    inspector_page(h, L"New railing");
+    inspector_change(h, 1, L"44 in");
+    return IDOK;
+}
+static int concurrent_railing_settings(HWND h) {
+    new_railing_height(h);
+    wall_preset(HALF_WALL, DRAW_RAILING)->height = 40;
+    return IDOK;
+}
 static void drawing_commands(void) {
     command(NEW_PLAN);
     command(SELECT_TOOL);
     panel(P_PROPERTIES);
     int rev = app.doc.current;
     command(EXTERIOR);
+    expect_inspector(L"New Walls", concurrent_wall_settings);
+    command(NEW_WALL_OPTIONS);
+    CHECK(drawing_width(EXTERIOR, 0) == 9);
+    expect_inspector(L"New Walls", new_wall_thickness);
+    command(NEW_WALL_OPTIONS);
+    CHECK(drawing_width(EXTERIOR, 0) == 12);
+    command(RESET_WALL_OPTIONS);
     type_property("prop:width", L"8 1/2 in");
     CHECK(drawing_width(EXTERIOR, 0) == 8.5);
     type_property("prop:height", L"102 in");
@@ -3518,6 +3545,13 @@ static void drawing_commands(void) {
     command(RESET_WALL_OPTIONS);
     CHECK(!wall_preset(EXTERIOR, 0)->width);
     command(DRAW_RAILING);
+    expect_inspector(L"New Railings", concurrent_railing_settings);
+    command(NEW_WALL_OPTIONS);
+    CHECK(drawing_height(HALF_WALL, DRAW_RAILING) == 40);
+    expect_inspector(L"New Railings", new_railing_height);
+    command(NEW_WALL_OPTIONS);
+    CHECK(drawing_height(HALF_WALL, DRAW_RAILING) == 44);
+    command(RESET_WALL_OPTIONS);
     type_property("prop:height", L"3' 6\"");
     CHECK(drawing_height(HALF_WALL, DRAW_RAILING) == 42);
     command(RESET_WALL_OPTIONS);

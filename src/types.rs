@@ -722,7 +722,7 @@ pub const CAM_ISO_NEXT: i32 = 5543;
 pub const CAM_LOWER: i32 = 5544;
 pub const LIBRARY_ITEM: i32 = 6000;
 #[repr(C)]
-#[derive(Copy, Clone, Default)]
+#[derive(Copy, Clone, Default, PartialEq)]
 pub struct WallPreset {
     pub width: f64,
     pub height: f64,

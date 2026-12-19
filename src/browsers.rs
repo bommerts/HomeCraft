@@ -4652,7 +4652,7 @@ unsafe fn placement_command() -> i32 {
     {
         return NEW_ROOF_OPTIONS;
     }
-    if !wall_preset(app().tool.get(), app().variant.get()).is_null() {
+    if WallTool::current().preset.is_some() {
         return NEW_WALL_OPTIONS;
     }
     return 0;
@@ -4727,7 +4727,7 @@ unsafe fn next_placement(b: *mut Browser) {
                 let rail: bool = app().variant.get() == DRAW_RAILING;
                 let foundation: bool =
                     app().tool.get() == FOUNDATION || app().variant.get() == SLAB_FOOTING;
-                let preset: *mut WallPreset = wall_preset(app().tool.get(), app().variant.get());
+                let preset = WallTool::current().preset;
                 command_row(
                     b,
                     g,
@@ -4740,10 +4740,7 @@ unsafe fn next_placement(b: *mut Browser) {
                     null_mut::<i8>(),
                 );
                 if (rail as i32) != 0
-                    || (!preset.is_null()
-                        && ((*preset).width != 0.0
-                            || (*preset).height != 0.0
-                            || (*preset).kind != 0))
+                    || preset.is_some_and(|p| p.width != 0. || p.height != 0. || p.kind != 0)
                 {
                     command_row(
                         b,

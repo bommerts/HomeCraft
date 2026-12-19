@@ -2755,7 +2755,7 @@ pub unsafe extern "C" fn snap_position(
         )
     } else {
         (if (wall as i32) != 0 {
-            fmax(1.0f64, drawing_width(app().tool.get(), app().variant.get()))
+            fmax(1.0f64, WallTool::current().width(PlanRef::from_raw(plan())))
         } else {
             0.0f64
         })
@@ -4371,7 +4371,7 @@ unsafe fn chain_end(mut end: V, exact: bool) {
     let continuous: bool = (app().chain.get() as i32) != 0 || (app().chain_next.get() as i32) != 0;
     let mut a: V = app().start.get();
     let rooms: i32 = app().faces.get().n;
-    let width: f64 = drawing_width(app().tool.get(), app().variant.get());
+    let width: f64 = WallTool::current().width(PlanRef::from_raw(plan()));
     app().clear_typed();
     if !app().chain_placed.get() {
         a = trim_wall_end(end, a, width);
@@ -4394,11 +4394,7 @@ unsafe fn chain_end(mut end: V, exact: bool) {
     if !app().chain_placed.get() {
         app().chain_start.set(a);
     }
-    if !wall_covered(
-        a,
-        end,
-        drawing_kind(app().tool.get(), app().variant.get()) == DIVIDER,
-    ) {
+    if !wall_covered(a, end, WallTool::current().kind() == DIVIDER) {
         select_one(null_mut::<Json>());
         finish_line(a, end);
         if chain_tool() {
@@ -4451,7 +4447,7 @@ unsafe fn wall_release(pixel: V, keys: u64, right: bool) {
         if chain_tool() {
             chain_end(app().end.get(), false);
         } else if dist(app().start.get(), app().end.get())
-            >= minimum_wall_length(drawing_width(app().tool.get(), app().variant.get()))
+            >= minimum_wall_length(WallTool::current().width(PlanRef::from_raw(plan())))
         {
             select_one(null_mut::<Json>());
             finish_line(app().start.get(), app().end.get());
