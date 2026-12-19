@@ -1588,28 +1588,12 @@ pub unsafe extern "C" fn edit_command(command: i32) {
                     setstr(p, c"activeLayerSet".as_ptr().cast_mut(), id(set));
                     select_one(null_mut::<Json>());
                 } else if command >= WALL_TYPES && command < LAYER_SETS {
-                    {
-                        let mut i: i32 = 0;
-                        while i < selection_count() {
-                            if !get(selected_at(i), c"thickness".as_ptr().cast_mut()).is_null() {
-                                {
-                                    let place = &raw mut ok;
-                                    *place = ((*place as i32)
-                                        & (apply_wall_type(
-                                            p,
-                                            selected_at(i),
-                                            at(
-                                                get(p, c"wallTypes".as_ptr().cast_mut()),
-                                                command - WALL_TYPES,
-                                            ),
-                                        ) as i32))
-                                        != 0;
-                                    *place
-                                };
-                            }
-                            i += 1;
-                        }
-                    }
+                    ok &= assign_wall_type(
+                        PlanRef::from_raw(scene_library().data),
+                        PlanEdit::from_raw(p),
+                        command - WALL_TYPES,
+                        (0..selection_count()).map(|i| selected_at(i)),
+                    );
                 } else if command >= ROOM_TYPES && command < WALL_TYPES {
                     let types: *mut Json = room_types();
                     let type_: *mut Json = at(types, command - ROOM_TYPES);

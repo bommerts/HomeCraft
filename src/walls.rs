@@ -298,529 +298,559 @@ pub unsafe extern "C" fn has_wall_layers(p: *mut Json, wall: *mut Json) -> bool 
     })
 }
 
-unsafe fn clean_types(types: *mut Json) {
-    {
-        let mut i: i32 = count(types) - 1;
-        'cycle1: while i >= 0 {
-            {
-                let t: *mut Json = at(types, i);
-                if (*t).kind != OBJECT {
-                    remove_at(types, i);
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
+fn clean_types(mut types: PlanEdit<'_>) {
+    for i in (0..types.view().count()).rev() {
+        let original = types.view().at(i);
+        if original.kind() != OBJECT {
+            types.remove(i);
+            continue;
+        }
+        if original.id().is_empty() || types.view().id_index(original.id()) != Some(i) {
+            let mut next = i64::from(i) + 1;
+            loop {
+                let key = CString::new(format!("wt-{next}")).expect("decimal index");
+                if types.view().find_id(&key).is_null() {
+                    types.at(i).set_text(c"id", &key);
+                    break;
                 }
-                if (*id(t)) == 0 || find_id(types, id(t)) != t {
-                    let mut name: [i8; 64] = [0; 64];
-                    let mut k: i32 = i;
-                    loop {
-                        snprintf(
-                            &raw mut name as *mut i8,
-                            size_of::<[i8; 64]>(),
-                            c"wt-%d".as_ptr().cast_mut(),
-                            {
-                                k += 1;
-                                k
-                            },
-                        );
-                        if find_id(types, &raw mut name as *mut i8).is_null() {
-                            break;
-                        }
-                    }
-                    setstr(t, c"id".as_ptr().cast_mut(), &raw mut name as *mut i8);
-                }
-                if !is(
-                    t,
-                    c"use".as_ptr().cast_mut(),
-                    c"interior".as_ptr().cast_mut(),
-                ) && !is(
-                    t,
-                    c"use".as_ptr().cast_mut(),
-                    c"exterior".as_ptr().cast_mut(),
-                ) && !is(
-                    t,
-                    c"use".as_ptr().cast_mut(),
-                    c"foundation".as_ptr().cast_mut(),
-                ) && !is(
-                    t,
-                    c"use".as_ptr().cast_mut(),
-                    c"railing".as_ptr().cast_mut(),
-                ) && !is(t, c"use".as_ptr().cast_mut(), c"other".as_ptr().cast_mut())
-                {
-                    unset(t, c"use".as_ptr().cast_mut());
-                }
-                if (*text(t, c"name".as_ptr().cast_mut())) == 0 {
-                    setstr(
-                        t,
-                        c"name".as_ptr().cast_mut(),
-                        c"Wall Type".as_ptr().cast_mut(),
-                    );
-                }
-                let mut layers: *mut Json = get(t, c"layers".as_ptr().cast_mut());
-                if layers.is_null() || (*layers).kind != ARRAY {
-                    layers = put(t, c"layers".as_ptr().cast_mut(), node(ARRAY));
-                }
-                {
-                    let mut j: i32 = count(layers) - 1;
-                    while j >= 0 {
-                        if (*at(layers, j)).kind != OBJECT {
-                            remove_at(layers, j);
-                        }
-                        j -= 1;
-                    }
-                }
-                if count(layers) == 0 {
-                    let l: *mut Json = push(layers, node(OBJECT));
-                    setnum(l, c"thickness".as_ptr().cast_mut(), 4.5f64);
-                    setstr(l, c"name".as_ptr().cast_mut(), c"Wall".as_ptr().cast_mut());
-                }
-                {
-                    let mut j: i32 = 0;
-                    while j < count(layers) {
-                        {
-                            let l: *mut Json = at(layers, j);
-                            if (*text(l, c"name".as_ptr().cast_mut())) == 0 {
-                                setstr(
-                                    l,
-                                    c"name".as_ptr().cast_mut(),
-                                    c"Layer".as_ptr().cast_mut(),
-                                );
-                            }
-                            if (*text(l, c"material".as_ptr().cast_mut())) == 0 {
-                                setstr(
-                                    l,
-                                    c"material".as_ptr().cast_mut(),
-                                    c"default".as_ptr().cast_mut(),
-                                );
-                            }
-                            if (number(l, c"thickness".as_ptr().cast_mut(), -1i32 as f64) < 0.0f64)
-                            {
-                                setnum(l, c"thickness".as_ptr().cast_mut(), 0.5f64);
-                            }
-                            if !is(
-                                l,
-                                c"role".as_ptr().cast_mut(),
-                                c"cladding".as_ptr().cast_mut(),
-                            ) && !is(
-                                l,
-                                c"role".as_ptr().cast_mut(),
-                                c"framing".as_ptr().cast_mut(),
-                            ) && !is(l, c"role".as_ptr().cast_mut(), c"air".as_ptr().cast_mut())
-                            {
-                                setstr(
-                                    l,
-                                    c"role".as_ptr().cast_mut(),
-                                    c"standard".as_ptr().cast_mut(),
-                                );
-                            }
-                            if !is(
-                                l,
-                                c"role".as_ptr().cast_mut(),
-                                c"framing".as_ptr().cast_mut(),
-                            ) {
-                                unset(l, c"stud".as_ptr().cast_mut());
-                                unset(l, c"spacing".as_ptr().cast_mut());
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                let index: f64 = num(t, c"main".as_ptr().cast_mut());
-                if (get(t, c"main".as_ptr().cast_mut()).is_null()
-                    || index < 0.0f64
-                    || index >= (count(layers) as f64)
-                    || floor(index) != index)
-                {
-                    setnum(t, c"main".as_ptr().cast_mut(), 0.0f64);
-                }
+                next += 1;
             }
-            i -= 1;
         }
-    }
-}
-
-unsafe fn indoor(p: *mut Json, faces: *mut Faces, i: i32) -> bool {
-    if i < 0 || i >= (*faces).n {
-        return false;
-    }
-    let k: *mut i8 = room_kind(scene_library(), p, (*(*faces).room.offset(i as isize)).tag);
-    return !(strcmp(k, c"exterior".as_ptr().cast_mut()) == 0)
-        && !(strcmp(k, c"porch".as_ptr().cast_mut()) == 0);
-}
-
-unsafe fn wall_position(p: *mut Json, w: *mut Json, faces: *mut Faces, interior: *mut bool) -> i32 {
-    let mut longest: f64 = 0.0f64;
-    let mut sign: i32 = 0;
-    let mut found: bool = false;
-    (*interior) = true;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < (*faces).edges {
-            {
-                let e: Stretch = *(*faces).edge.offset(i as isize);
-                if e.wall != w {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                found = true;
-                let left: bool = indoor(p, faces, e.left);
-                let right: bool = indoor(p, faces, e.right);
-                if (left as i32) != 0 && (right as i32) != 0 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                (*interior) = false;
-                let len: f64 = dist(e.a, e.b);
-                if (left as i32) != (right as i32) && len > longest + 1e-09f64 {
-                    longest = len;
-                    sign = if (left as i32) != 0 { (-1i32) } else { 1 };
-                }
+        let mut row = types.at(i);
+        if !matches!(
+            row.view().text(c"use").to_bytes(),
+            b"interior" | b"exterior" | b"foundation" | b"railing" | b"other"
+        ) {
+            row.unset(c"use");
+        }
+        if row.view().text(c"name").is_empty() {
+            row.set_text(c"name", c"Wall Type");
+        }
+        if row.view().field(c"layers").kind() != ARRAY {
+            row.replace(c"layers", json::Owned::empty_array());
+        }
+        let mut layers = row.field(c"layers");
+        layers.retain_rows(|layer| layer.kind() == OBJECT);
+        if layers.view().count() == 0 {
+            let mut first = json::Owned::empty_object();
+            first.edit().set_number(c"thickness", 4.5);
+            first.edit().set_text(c"name", c"Wall");
+            layers.append_owned(first);
+        }
+        let count = layers.view().count();
+        for j in 0..count {
+            let mut layer = layers.at(j);
+            if layer.view().text(c"name").is_empty() {
+                layer.set_text(c"name", c"Layer");
             }
-            i += 1;
+            if layer.view().text(c"material").is_empty() {
+                layer.set_text(c"material", c"default");
+            }
+            if layer.view().number(c"thickness", -1.) < 0. {
+                layer.set_number(c"thickness", 0.5);
+            }
+            if !matches!(
+                layer.view().text(c"role").to_bytes(),
+                b"cladding" | b"framing" | b"air"
+            ) {
+                layer.set_text(c"role", c"standard");
+            }
+            if !layer.view().is(c"role", c"framing") {
+                layer.unset(c"stud");
+                layer.unset(c"spacing");
+            }
+        }
+        let main = row.view().num(c"main");
+        if !row.view().has(c"main")
+            || !(0. ..f64::from(count)).contains(&main)
+            || main.floor() != main
+        {
+            row.set_number(c"main", 0.);
         }
     }
-    if !found {
-        let middle: V = mul(
-            add(
-                pt(w, c"a".as_ptr().cast_mut()),
-                pt(w, c"b".as_ptr().cast_mut()),
-            ),
-            0.5f64,
-        );
-        let side: V = mul(
-            perp(unit(vec(w))),
-            num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64 + 3.0f64,
-        );
-        let left: bool = indoor(p, faces, room_at(faces, add(middle, side)));
-        let right: bool = indoor(p, faces, room_at(faces, sub(middle, side)));
-        (*interior) = (left as i32) != 0 && (right as i32) != 0;
-        if (left as i32) != (right as i32) {
-            sign = if (left as i32) != 0 { (-1i32) } else { 1 };
-        }
-    }
-    return sign;
 }
 
-unsafe fn orient_layers(w: *mut Json, side: i32, interior: bool, fresh: bool) {
-    if side != 0 {
-        let name: *mut i8 = if side > 0 {
-            c"left".as_ptr().cast_mut()
-        } else {
-            c"right".as_ptr().cast_mut()
+#[test]
+fn wall_type_cleanup_repairs_duplicates_without_conflicting_with_later_ids() {
+    let mut list = json::Owned::from_bytes(br#"[{"id":"t"},0,{"id":"t","layers":[null,{"role":"framing","stud":3},{"thickness":-1,"role":"other","stud":4}],"main":1.5},{"id":"wt-3"}]"#).unwrap();
+    clean_types(list.edit());
+    let rows = list.view();
+    assert_eq!(rows.count(), 3);
+    assert_eq!(rows.at(0).id(), c"t");
+    assert_eq!(rows.at(1).id(), c"wt-4");
+    assert_eq!(rows.at(2).id(), c"wt-3");
+    assert_eq!(rows.at(1).num(c"main"), 0.);
+    let layers = rows.at(1).field(c"layers");
+    assert_eq!(layers.count(), 2);
+    assert_eq!(layers.at(0).num(c"stud"), 3.);
+    assert!(!layers.at(1).has(c"stud"));
+    assert_eq!(wall_width(rows.at(1)), 1.);
+    assert_eq!(wall_width(rows.at(2)), 4.5);
+}
+
+#[derive(Clone, Copy)]
+struct WallPosition {
+    side: i32,
+    interior: bool,
+    longest: f64,
+}
+
+impl WallPosition {
+    fn new() -> Self {
+        Self {
+            side: 0,
+            interior: true,
+            longest: 0.,
+        }
+    }
+
+    fn include(&mut self, left: bool, right: bool, length: f64) {
+        self.interior &= left && right;
+        if left != right && length > self.longest + 1e-9 {
+            self.longest = length;
+            self.side = if left { -1 } else { 1 };
+        }
+    }
+
+    fn orient(self, mut wall: PlanEdit<'_>, fresh: bool) {
+        if self.side != 0 {
+            let name = if self.side > 0 { c"left" } else { c"right" };
+            if fresh || !wall.view().is(c"extSide", name) {
+                if self.side < 0 {
+                    wall.set_flag(c"reverseLayers", true);
+                } else {
+                    wall.unset(c"reverseLayers");
+                }
+                wall.set_text(c"extSide", name);
+            }
+        } else if self.interior {
+            wall.unset(c"extSide");
+        }
+    }
+}
+
+/// A detected floor is independent of the drawing's wall type slots.
+/// The graph holds opaque identities. Only the drawing resolves their data.
+struct WallSides<'a> {
+    faces: FaceView<'a>,
+    indoor: Vec<bool>,
+    positions: std::collections::HashMap<*mut Json, WallPosition>,
+}
+
+impl<'a> WallSides<'a> {
+    fn new(library: PlanRef<'_>, plan: PlanRef<'_>, faces: FaceView<'a>) -> Self {
+        let tags = plan.field(c"roomTags");
+        let profiles = RoomProfiles::new(library, library, plan);
+        let indoor = faces
+            .rooms()
+            .iter()
+            .map(|room| {
+                let kind = profiles.kind(tags.resolve_child(room.tag));
+                kind != c"exterior" && kind != c"porch"
+            })
+            .collect();
+        let mut result = Self {
+            faces,
+            indoor,
+            positions: std::collections::HashMap::new(),
         };
-        if (fresh as i32) != 0 || !is(w, c"extSide".as_ptr().cast_mut(), name) {
-            if side < 0 {
-                setbool(w, c"reverseLayers".as_ptr().cast_mut(), true);
-            } else {
-                unset(w, c"reverseLayers".as_ptr().cast_mut());
-            }
-            setstr(w, c"extSide".as_ptr().cast_mut(), name);
+        for edge in faces.edges() {
+            let left = result.is_indoor(edge.left);
+            let right = result.is_indoor(edge.right);
+            result
+                .positions
+                .entry(edge.wall)
+                .or_insert_with(WallPosition::new)
+                .include(left, right, dist(edge.a, edge.b));
         }
-    } else if interior {
-        unset(w, c"extSide".as_ptr().cast_mut());
+        result
+    }
+
+    fn is_indoor(&self, index: i32) -> bool {
+        usize::try_from(index)
+            .ok()
+            .and_then(|i| self.indoor.get(i))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn at(&self, wall: PlanRef<'_>) -> WallPosition {
+        if let Some(position) = self.positions.get(&wall.as_ptr().cast_mut()) {
+            return *position;
+        }
+        let middle = mul(add(wall.point(c"a"), wall.point(c"b")), 0.5);
+        let side = mul(
+            perp(unit(wall.direction())),
+            wall.num(c"thickness") * 0.5 + 3.,
+        );
+        let left = self.is_indoor(self.faces.room_at(add(middle, side)));
+        let right = self.is_indoor(self.faces.room_at(sub(middle, side)));
+        let mut position = WallPosition::new();
+        position.include(left, right, 1.);
+        position
     }
 }
 
+/// # Safety
+/// The native graph must be null or live for this call. Read the plan
+/// and library before editing w, which can be a child of the plan.
 #[no_mangle]
 pub unsafe extern "C" fn orient_wall_layers(p: *mut Json, w: *mut Json, faces: *mut Faces) {
-    let mut interior: bool = false;
-    let side: i32 = wall_position(p, w, faces, &raw mut interior);
-    orient_layers(w, side, interior, true);
+    if w.is_null() || (!editor_available() && !rendering_copy()) {
+        return;
+    }
+    let position = unsafe {
+        WallSides::new(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            FaceView::from_raw(faces),
+        )
+        .at(PlanRef::from_raw(w))
+    };
+    position.orient(unsafe { PlanEdit::from_raw(w) }, true);
 }
 
 fn valid_alignment(o: PlanRef<'_>) -> bool {
-    return (o.is(c"align", c"exterior") as i32) != 0
-        || (o.is(c"align", c"interior") as i32) != 0
-        || (o.is(c"align", c"center") as i32) != 0
-        || (o.is(c"align", c"main-inside") as i32) != 0
-        || (o.is(c"align", c"main-outside") as i32) != 0;
+    matches!(
+        o.text(c"align").to_bytes(),
+        b"exterior" | b"interior" | b"center" | b"main-inside" | b"main-outside"
+    )
 }
 
-unsafe fn normalize_wall(
-    p: *mut Json,
-    w: *mut Json,
-    f: *mut Faces,
-    outer: *mut Json,
-    inner: *mut Json,
+struct WallDefaults {
+    outer: i32,
+    inner: i32,
+    outside: f64,
+    inside: f64,
     by_location: bool,
-) {
-    let types: *mut Json = get(p, c"wallTypes".as_ptr().cast_mut());
-    let mut type_: *mut Json = find_id(types, text(w, c"typeId".as_ptr().cast_mut()));
-    let layered: bool = layered_wall(PlanRef::from_raw(w));
-    if !layered {
-        unset(w, c"pony".as_ptr().cast_mut());
-        if !get(w, c"typeAuto".as_ptr().cast_mut()).is_null()
-            || type_.is_null()
-            || (is(
-                w,
-                c"kind".as_ptr().cast_mut(),
-                c"divider".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            || (is(
-                w,
-                c"kind".as_ptr().cast_mut(),
-                c"slab-footing".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            || (is(
-                w,
-                c"kind".as_ptr().cast_mut(),
-                c"railing".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            || (is(
-                w,
-                c"kind".as_ptr().cast_mut(),
-                c"deck-railing".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-        {
-            unset(w, c"typeId".as_ptr().cast_mut());
-            unset(w, c"typeAuto".as_ptr().cast_mut());
-            unset(w, c"extSide".as_ptr().cast_mut());
-            return;
+}
+
+impl WallDefaults {
+    fn resolve(mut drawing: PlanEdit<'_>, by_location: bool) -> Option<Self> {
+        let outer = default_wall(drawing.reborrow(), false)?;
+        let inner = default_wall(drawing.reborrow(), true)?;
+        let types = drawing.view().field(c"wallTypes");
+        let outside = wall_width(types.at(outer));
+        let inside = wall_width(types.at(inner));
+        let mut settings = drawing.field(c"settings");
+        if outside > 0.001 {
+            settings.set_number(c"exteriorWallThickness", outside);
         }
-    }
-    let mut interior: bool = false;
-    let side: i32 = wall_position(p, w, f, &raw mut interior);
-    let preferred: *mut Json = if (interior as i32) != 0 { inner } else { outer };
-    let width: f64 = num(w, c"thickness".as_ptr().cast_mut());
-    if (layered as i32) != 0
-        && ((type_.is_null() && !get(w, c"typeId".as_ptr().cast_mut()).is_null())
-            || (by_location as i32) != 0)
-    {
-        setstr(
-            w,
-            c"typeAuto".as_ptr().cast_mut(),
-            c"position".as_ptr().cast_mut(),
-        );
-    }
-    if type_.is_null() && get(w, c"typeAuto".as_ptr().cast_mut()).is_null() {
-        if fabs(width - type_width(inner)) <= 0.001f64
-            && fabs(type_width(outer) - type_width(inner)) > 0.001f64
-        {
-            setstr(
-                w,
-                c"typeAuto".as_ptr().cast_mut(),
-                c"interior".as_ptr().cast_mut(),
-            );
-        } else if fabs(width - type_width(outer)) <= 0.001f64
-            || fabs(width - type_width(preferred)) <= 0.001f64
-        {
-            setstr(
-                w,
-                c"typeAuto".as_ptr().cast_mut(),
-                c"position".as_ptr().cast_mut(),
-            );
+        if inside > 0.001 {
+            settings.set_number(c"interiorWallThickness", inside);
         }
+        Some(Self {
+            outer,
+            inner,
+            outside,
+            inside,
+            by_location,
+        })
     }
-    let mut fresh: bool = type_.is_null();
-    if !get(w, c"typeAuto".as_ptr().cast_mut()).is_null() {
-        let want: *mut Json = if (is(
-            w,
-            c"typeAuto".as_ptr().cast_mut(),
-            c"interior".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            inner
-        } else {
-            (if (is(
-                w,
-                c"typeAuto".as_ptr().cast_mut(),
-                c"exterior".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
+
+    fn pick(
+        &self,
+        types: PlanRef<'_>,
+        mut row: PlanEdit<'_>,
+        interior: bool,
+    ) -> Option<(i32, bool)> {
+        let original = types.id_index(row.view().text(c"typeId"));
+        let layered = layered_wall(row.view());
+        if !layered {
+            row.unset(c"pony");
+            if row.view().has(c"typeAuto")
+                || original.is_none()
+                || matches!(
+                    row.view().text(c"kind").to_bytes(),
+                    b"divider" | b"slab-footing" | b"railing" | b"deck-railing"
+                )
             {
-                outer
-            } else {
-                preferred
-            })
+                row.unset(c"typeId");
+                row.unset(c"typeAuto");
+                row.unset(c"extSide");
+                return None;
+            }
+        }
+        let width = row.view().num(c"thickness");
+        let preferred = if interior { self.inner } else { self.outer };
+        if layered && ((original.is_none() && row.view().has(c"typeId")) || self.by_location) {
+            row.set_text(c"typeAuto", c"position");
+        }
+        if original.is_none() && !row.view().has(c"typeAuto") {
+            if (width - self.inside).abs() <= 0.001 && (self.outside - self.inside).abs() > 0.001 {
+                row.set_text(c"typeAuto", c"interior");
+            } else if (width - self.outside).abs() <= 0.001
+                || (interior && (width - self.inside).abs() <= 0.001)
+            {
+                row.set_text(c"typeAuto", c"position");
+            }
+        }
+        let auto = row.view().has(c"typeAuto");
+        let chosen = if auto {
+            match row.view().text(c"typeAuto").to_bytes() {
+                b"interior" => self.inner,
+                b"exterior" => self.outer,
+                _ => preferred,
+            }
+        } else {
+            original.unwrap_or(preferred)
         };
-        if want != type_ {
-            type_ = want;
-            fresh = true;
-        }
+        let resize = (!auto || original == Some(chosen))
+            && (width - wall_width(types.at(chosen))).abs() > 0.001;
+        Some((chosen, resize))
     }
-    if type_.is_null() {
-        type_ = preferred;
-    }
-    if !type_.is_null()
-        && (!fresh || get(w, c"typeAuto".as_ptr().cast_mut()).is_null())
-        && fabs(width - type_width(type_)) > 0.001f64
-    {
-        let sized: *mut Json = sized_wall_type(p, type_, width);
-        if sized.is_null() {
+
+    fn fix_wall(&self, mut drawing: PlanEdit<'_>, index: i32, position: WallPosition) {
+        let (mut walls, types) = drawing.field_with(c"walls", c"wallTypes");
+        let width = walls.view().at(index).num(c"thickness");
+        let Some((mut target, resize)) = self.pick(types, walls.at(index), position.interior)
+        else {
             return;
+        };
+        if resize {
+            let Some(new) = resize_wall_type(drawing.reborrow(), target, width) else {
+                return;
+            };
+            target = new;
         }
-        type_ = sized;
-        unset(w, c"typeAuto".as_ptr().cast_mut());
+        let (mut walls, types) = drawing.field_with(c"walls", c"wallTypes");
+        let mut row = walls.at(index);
+        if resize {
+            row.unset(c"typeAuto");
+        }
+        let selected = types.at(target);
+        if !row.view().is(c"typeId", selected.id()) {
+            row.set_text(c"typeId", selected.id());
+        }
+        let thickness = wall_width(selected);
+        if thickness > 0. && (thickness - width).abs() > 0.001 {
+            row.set_number(c"thickness", thickness);
+        }
+        position.orient(row.reborrow(), false);
+        normalize_pony(row, types, selected.id());
     }
-    if !type_.is_null() {
-        if !is(w, c"typeId".as_ptr().cast_mut(), id(type_)) {
-            setstr(w, c"typeId".as_ptr().cast_mut(), id(type_));
-        }
-        let target: f64 = type_width(type_);
-        if target > 0.0f64 && fabs(target - width) > 0.001f64 {
-            setnum(w, c"thickness".as_ptr().cast_mut(), target);
+}
+
+fn normalize_pony(mut wall: PlanEdit<'_>, types: PlanRef<'_>, default: &CStr) {
+    if !wall.view().has(c"pony") {
+        return;
+    }
+    if wall.view().field(c"pony").kind() != OBJECT {
+        wall.unset(c"pony");
+        return;
+    }
+    let max_height = fmax(1., wall.view().num(c"height") - 1.);
+    let mut pony = wall.field(c"pony");
+    if types.find_id(pony.view().text(c"lowerTypeId")).is_null() {
+        pony.set_text(c"lowerTypeId", default);
+    }
+    let height = pony.view().number(c"height", 36.);
+    pony.set_number(c"height", clamp(height, 1., max_height));
+    if pony.view().is(c"align", c"main") {
+        pony.set_text(c"align", c"main-inside");
+    }
+    if !pony.view().flag(c"cap") {
+        pony.unset(c"cap");
+    }
+    if !valid_alignment(pony.view()) {
+        pony.unset(c"align");
+    }
+}
+
+fn restore_wall_types(library: PlanRef<'_>, mut drawing: PlanEdit<'_>, supplied: bool) {
+    let builtin = library
+        .field(c"templates")
+        .find_id(c"blank")
+        .field(c"plan")
+        .field(c"wallTypes");
+    if supplied {
+        clean_types(drawing.field(c"wallTypes"));
+    }
+    if (!supplied || drawing.view().field(c"wallTypes").count() == 0) && builtin.count() != 0 {
+        if let Some(copy) = builtin.duplicate() {
+            drawing.replace(c"wallTypes", copy);
         }
     }
-    orient_layers(w, side, interior, false);
-    let pony: *mut Json = get(w, c"pony".as_ptr().cast_mut());
-    if !pony.is_null() && (*pony).kind != OBJECT {
-        unset(w, c"pony".as_ptr().cast_mut());
-    } else if !pony.is_null() {
-        if find_id(types, text(pony, c"lowerTypeId".as_ptr().cast_mut())).is_null() {
-            setstr(pony, c"lowerTypeId".as_ptr().cast_mut(), id(type_));
-        }
-        setnum(
-            pony,
-            c"height".as_ptr().cast_mut(),
-            clamp(
-                number(pony, c"height".as_ptr().cast_mut(), 36.0f64),
-                1.0f64,
-                fmax(1.0f64, num(w, c"height".as_ptr().cast_mut()) - 1.0f64),
-            ),
-        );
-        if is(
-            pony,
-            c"align".as_ptr().cast_mut(),
-            c"main".as_ptr().cast_mut(),
-        ) {
-            setstr(
-                pony,
-                c"align".as_ptr().cast_mut(),
-                c"main-inside".as_ptr().cast_mut(),
-            );
-        }
-        if !flag(pony, c"cap".as_ptr().cast_mut()) {
-            unset(pony, c"cap".as_ptr().cast_mut());
-        }
-        if !valid_alignment(PlanRef::from_raw(pony)) {
-            unset(pony, c"align".as_ptr().cast_mut());
+    let mut types = drawing.field(c"wallTypes");
+    if types.view().count() != 0 && types.view().find_id(c"glass-wall").is_null() {
+        if let Some(glass) = builtin.find_id(c"glass-wall").copy_as_item() {
+            types.append_owned(glass);
         }
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn normalize_wall_types(p: *mut Json, loading: bool, legacy: bool) {
-    let mut types: *mut Json = get(p, c"wallTypes".as_ptr().cast_mut());
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let s: *mut Json = settings(p);
-    {
-        let mut j: i32 = 0;
-        while j < count(walls) {
-            normalize_curve(PlanEdit::from_raw(walls).at(j));
-            j += 1;
-        }
-    }
-    let supplied: bool = !types.is_null() && (*types).kind == ARRAY;
-    if (loading as i32) != 0 && !supplied {
-        types = null_mut::<Json>();
-        {
-            let mut i: i32 = 0;
-            while i < count(walls) {
-                {
-                    let w: *mut Json = at(walls, i);
-                    if layered_wall(PlanRef::from_raw(w)) {
-                        unset(w, c"typeId".as_ptr().cast_mut());
-                        unset(w, c"typeAuto".as_ptr().cast_mut());
-                    }
-                }
-                i += 1;
-            }
+pub(crate) fn repair_wall_types(
+    library: PlanRef<'_>,
+    mut drawing: PlanEdit<'_>,
+    loading: bool,
+    legacy: bool,
+) {
+    let supplied = drawing.view().field(c"wallTypes").kind() == ARRAY;
+    let mut walls = drawing.field(c"walls");
+    for index in 0..walls.view().count() {
+        let mut wall = walls.at(index);
+        normalize_curve(wall.reborrow());
+        if loading && !supplied && layered_wall(wall.view()) {
+            wall.unset(c"typeId");
+            wall.unset(c"typeAuto");
         }
     }
     if loading {
-        let builtin: *mut Json = get(
-            get(
-                find_id(
-                    get(scene_library().data, c"templates".as_ptr().cast_mut()),
-                    c"blank".as_ptr().cast_mut(),
-                ),
-                c"plan".as_ptr().cast_mut(),
-            ),
-            c"wallTypes".as_ptr().cast_mut(),
-        );
-        if supplied {
-            clean_types(types);
-        }
-        if (!supplied || count(types) == 0) && count(builtin) != 0 {
-            types = put(p, c"wallTypes".as_ptr().cast_mut(), copy(builtin));
-        }
-        let glass: *mut Json = find_id(builtin, c"glass-wall".as_ptr().cast_mut());
-        if !glass.is_null()
-            && count(types) != 0
-            && find_id(types, c"glass-wall".as_ptr().cast_mut()).is_null()
-        {
-            push(types, copy(glass));
-        }
+        restore_wall_types(library, drawing.reborrow(), supplied);
     }
-    if types.is_null() || (*types).kind != ARRAY || count(types) == 0 {
+    if drawing.view().field(c"wallTypes").kind() != ARRAY {
         return;
     }
-    let mut drawing = PlanEdit::from_raw(p);
-    let Some(outer) = default_wall(drawing.reborrow(), false) else {
+    let Some(defaults) = WallDefaults::resolve(drawing.reborrow(), loading && !legacy && !supplied)
+    else {
         return;
     };
-    let Some(inner) = default_wall(drawing.reborrow(), true) else {
-        return;
-    };
-    let outer = drawing.field(c"wallTypes").at(outer).as_mut_ptr();
-    let inner = drawing.field(c"wallTypes").at(inner).as_mut_ptr();
-    if type_width(outer) > 0.001f64 {
-        setnum(
-            s,
-            c"exteriorWallThickness".as_ptr().cast_mut(),
-            type_width(outer),
-        );
-    }
-    if type_width(inner) > 0.001f64 {
-        setnum(
-            s,
-            c"interiorWallThickness".as_ptr().cast_mut(),
-            type_width(inner),
-        );
-    }
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    {
-        let mut k: i32 = 0;
-        while k < count(levels) {
-            {
-                let level: *mut i8 = id(at(levels, k));
-                let mut f: Faces = detect(p, level);
-                if !f.limited {
-                    {
-                        let mut i: i32 = 0;
-                        while i < count(walls) {
-                            {
-                                let w: *mut Json = at(walls, i);
-                                if is(w, c"levelId".as_ptr().cast_mut(), level) {
-                                    normalize_wall(
-                                        p,
-                                        w,
-                                        &raw mut f,
-                                        outer,
-                                        inner,
-                                        (loading as i32) != 0 && !legacy && !supplied,
-                                    );
-                                }
-                            }
-                            i += 1;
-                        }
-                    }
-                }
-                free_faces(&raw mut f);
+    for floor in 0..drawing.view().field(c"levels").count() {
+        let level = drawing.view().field(c"levels").at(floor).id().to_owned();
+        let (graph, _) = detect_rooms(drawing.view(), &level);
+        if graph.limited() {
+            continue;
+        }
+        let positions = WallSides::new(library, drawing.view(), FaceView::detected(&graph));
+        for index in 0..drawing.view().field(c"walls").count() {
+            let wall = drawing.view().field(c"walls").at(index);
+            if wall.is(c"levelId", &level) {
+                let position = positions.at(wall);
+                defaults.fix_wall(drawing.reborrow(), index, position);
             }
-            k += 1;
         }
     }
+}
+
+/// # Safety
+/// The editable drawing must be separate from the live scene library.
+#[no_mangle]
+pub unsafe extern "C" fn normalize_wall_types(p: *mut Json, loading: bool, legacy: bool) {
+    if !editor_available() && !rendering_copy() {
+        return;
+    }
+    unsafe {
+        repair_wall_types(
+            PlanRef::from_raw(scene_library().data),
+            PlanEdit::from_raw(p),
+            loading,
+            legacy,
+        )
+    }
+}
+
+struct WallTypeChoice {
+    id: CString,
+    width: f64,
+}
+
+impl WallTypeChoice {
+    fn new(definition: PlanRef<'_>) -> Option<Self> {
+        let width = wall_width(definition);
+        (width > 0. && width <= 1000.).then(|| Self {
+            id: definition.id().to_owned(),
+            width,
+        })
+    }
+
+    fn apply(&self, mut wall: PlanEdit<'_>) -> bool {
+        if !wall.view().has(c"a")
+            || !wall.view().has(c"thickness")
+            || wall.view().is(c"kind", c"divider")
+        {
+            return false;
+        }
+        wall.set_number(c"thickness", self.width);
+        wall.set_text(c"typeId", &self.id);
+        wall.unset(c"typeAuto");
+        true
+    }
+}
+
+fn wall_orientation(library: PlanRef<'_>, drawing: PlanRef<'_>, wall: PlanRef<'_>) -> WallPosition {
+    let (graph, _) = detect_rooms(drawing, wall.text(c"levelId"));
+    WallSides::new(library, drawing, FaceView::detected(&graph)).at(wall)
+}
+
+pub(crate) fn assign_wall_type(
+    library: PlanRef<'_>,
+    mut drawing: PlanEdit<'_>,
+    target: i32,
+    selection: impl Iterator<Item = *mut Json>,
+) -> bool {
+    let Some(choice) = WallTypeChoice::new(drawing.view().field(c"wallTypes").at(target)) else {
+        return false;
+    };
+    let mut ok = true;
+    for identity in selection {
+        let Some((group, index, item)) = stored_entity(drawing.view(), identity) else {
+            continue;
+        };
+        if !item.has(c"thickness") {
+            continue;
+        }
+        if group != c"walls" || !choice.apply(drawing.field(c"walls").at(index)) {
+            ok = false;
+            continue;
+        }
+        let position = wall_orientation(
+            library,
+            drawing.view(),
+            drawing.view().field(c"walls").at(index),
+        );
+        position.orient(drawing.field(c"walls").at(index), true);
+    }
+    ok
+}
+
+/// # Safety
+/// The supplied nodes must be readable. The caller must also have
+/// exclusive access to w, which may be a child of p.
+#[no_mangle]
+pub unsafe extern "C" fn apply_wall_type(p: *mut Json, w: *mut Json, type_: *mut Json) -> bool {
+    if !editor_available() && !rendering_copy() {
+        return false;
+    }
+    let Some(choice) = WallTypeChoice::new(unsafe { PlanRef::from_raw(type_) }) else {
+        return false;
+    };
+    if !choice.apply(unsafe { PlanEdit::from_raw(w) }) {
+        return false;
+    }
+    // Reborrow the plan only after applying the new thickness, then release
+    // the detected floor before editing the wall again.
+    let position = unsafe {
+        wall_orientation(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(w),
+        )
+    };
+    position.orient(unsafe { PlanEdit::from_raw(w) }, true);
+    true
+}
+
+#[test]
+fn applying_types_ignores_removed_walls_and_checks_the_target_index() {
+    let mut plan = json::Owned::from_bytes(br#"{"walls":[{"a":{},"b":{"x":100},"thickness":7},{"a":{},"thickness":3}],"wallTypes":[{"id":"t","layers":[{"thickness":8}]}]}"#).unwrap();
+    let walls = plan.view().field(c"walls");
+    let first = walls.at(0).as_ptr().cast_mut();
+    let removed = walls.at(1).as_ptr().cast_mut();
+    plan.edit().field(c"walls").remove(1);
+    assert!(!assign_wall_type(
+        PlanRef::empty(),
+        plan.edit(),
+        -1,
+        [first].into_iter()
+    ));
+    assert_eq!(plan.view().field(c"walls").at(0).num(c"thickness"), 7.);
+    assert!(assign_wall_type(
+        PlanRef::empty(),
+        plan.edit(),
+        0,
+        [removed, first].into_iter()
+    ));
+    assert_eq!(plan.view().field(c"walls").at(0).num(c"thickness"), 8.);
 }
 
 fn main_face(type_: PlanRef<'_>, inside_layer: bool) -> f64 {

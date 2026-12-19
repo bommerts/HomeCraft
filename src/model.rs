@@ -609,7 +609,12 @@ unsafe fn migrate(p: *mut Json) -> bool {
     }
     let s = settings(p);
     remove_duplicate_walls(p);
-    normalize_wall_types(p, true, old);
+    repair_wall_types(
+        PlanRef::from_raw(scene_library().data),
+        PlanEdit::from_raw(p),
+        true,
+        old,
+    );
     normalize_openings(p, true);
     prune_roof_links(p);
     normalize_decks(p, true);
@@ -725,6 +730,26 @@ pub(crate) fn stored_location(
     }
     find(plan, &[c"livingAreaLabels", c"sunShadows"])
         .or_else(|| find(terrain, &[c"points", c"lines", c"modifiers", c"breaks"]))
+}
+
+/// Recover a view through live storage. The candidate itself may have
+/// been removed, or may identify one of the terrain's nested rows.
+pub(crate) fn stored_entity(
+    plan: PlanRef<'_>,
+    candidate: *mut Json,
+) -> Option<(&'static CStr, i32, PlanRef<'_>)> {
+    let (group, index) = stored_location(plan, candidate)?;
+    let row = if index < 0 {
+        plan.field(group)
+    } else if matches!(
+        group.to_bytes(),
+        b"points" | b"lines" | b"modifiers" | b"breaks"
+    ) {
+        plan.field(c"terrain").field(group).at(index)
+    } else {
+        plan.field(group).at(index)
+    };
+    (row.as_ptr().cast_mut() == candidate).then_some((group, index, row))
 }
 
 /// # Safety
@@ -1872,7 +1897,12 @@ pub unsafe extern "C" fn commit_action(d: *mut Document, label: *mut i8) -> bool
     (*d).schedule_cache = null_mut::<Json>();
     restack((*d).plan);
     remove_duplicate_walls((*d).plan);
-    normalize_wall_types((*d).plan, false, false);
+    repair_wall_types(
+        PlanRef::from_raw(scene_library().data),
+        PlanEdit::from_raw((*d).plan),
+        false,
+        false,
+    );
     normalize_openings((*d).plan, false);
     prune_roof_links((*d).plan);
     normalize_decks((*d).plan, false);
@@ -4795,36 +4825,6 @@ fn resizing_wall_layers_checks_indices_and_reuses_a_match_even_at_capacity() {
     assert_eq!(resize_wall_type(plan.edit(), 0, 7.), Some(1));
     assert_eq!(resize_wall_type(plan.edit(), 0, 8.), None);
     assert_eq!(plan.view().field(c"wallTypes").count(), MAX_WALL_TYPES);
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn apply_wall_type(p: *mut Json, w: *mut Json, type_: *mut Json) -> bool {
-    if w.is_null()
-        || get(w, c"a".as_ptr().cast_mut()).is_null()
-        || get(w, c"thickness".as_ptr().cast_mut()).is_null()
-        || type_.is_null()
-        || (is(
-            w,
-            c"kind".as_ptr().cast_mut(),
-            c"divider".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        return false;
-    }
-    let width = wall_width(PlanRef::from_raw(type_));
-    if !(width > 0.0 && width <= 1000.0) {
-        return false;
-    }
-    let type_id = PlanRef::from_raw(type_).id().to_owned();
-    let mut wall = PlanEdit::from_raw(w);
-    wall.set_number(c"thickness", width);
-    wall.set_text(c"typeId", &type_id);
-    wall.unset(c"typeAuto");
-    let mut faces: Faces = detect(p, text(w, c"levelId".as_ptr().cast_mut()));
-    orient_wall_layers(p, w, &raw mut faces);
-    free_faces(&raw mut faces);
-    return true;
 }
 
 #[cfg(test)]
