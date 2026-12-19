@@ -1,219 +1,137 @@
 use crate::*;
-#[no_mangle]
-pub unsafe extern "C" fn group_layer(mut group: *mut i8, o: *mut Json) -> *mut i8 {
-    if strcmp(group, c"cadImports".as_ptr().cast_mut()) == 0 {
-        return c"cad-import".as_ptr().cast_mut();
+use std::ffi::CStr;
+
+/// The fallback is a catalog name, a saved item property, a static layer
+/// name, or part of the group name. Each is borrowed for this lookup.
+pub(crate) fn group_layer_name<'a>(
+    lib: PlanRef<'a>,
+    drawing: PlanRef<'a>,
+    group: &'a CStr,
+    o: PlanRef<'a>,
+) -> &'a CStr {
+    match group.to_bytes() {
+        b"cadImports" => return c"cad-import",
+        b"framingLines" => return framing_layer_for(o),
+        b"walls" if o.is(c"kind", c"slab-footing") => return c"foundation",
+        b"walls" if o.is(c"kind", c"deck-railing") => return c"decks",
+        _ => {}
     }
-    if strcmp(group, c"framingLines".as_ptr().cast_mut()) == 0 {
-        return framing_layer_for(PlanRef::from_raw(o)).as_ptr().cast_mut();
+    if o.has(c"section") && o.has(c"position") {
+        return c"section-markers";
     }
-    if strcmp(group, c"walls".as_ptr().cast_mut()) == 0 {
-        if is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"slab-footing".as_ptr().cast_mut(),
-        ) {
-            return c"foundation".as_ptr().cast_mut();
+    if o.has(c"dxfLayer") && o.text(c"layer").is_empty() {
+        return c"cad-import";
+    }
+    if !o.is_null() {
+        if group == c"dimensions" {
+            return dimension_layer(drawing, o);
         }
-        if is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"deck-railing".as_ptr().cast_mut(),
-        ) {
-            return c"decks".as_ptr().cast_mut();
+        if group == c"annotations" {
+            return annotation_layer(lib, o);
         }
     }
-    if !get(o, c"section".as_ptr().cast_mut()).is_null()
-        && !get(o, c"position".as_ptr().cast_mut()).is_null()
-    {
-        return c"section-markers".as_ptr().cast_mut();
-    }
-    if !get(o, c"dxfLayer".as_ptr().cast_mut()).is_null()
-        && (*text(o, c"layer".as_ptr().cast_mut())) == 0
-    {
-        return c"cad-import".as_ptr().cast_mut();
-    }
-    if !o.is_null() && strcmp(group, c"dimensions".as_ptr().cast_mut()) == 0 {
-        return dim_layer(plan(), o);
-    }
-    if !o.is_null() && strcmp(group, c"annotations".as_ptr().cast_mut()) == 0 {
-        return note_layer(o);
-    }
-    if strncmp(group, c"terrain.".as_ptr().cast_mut(), 8usize) == 0 {
-        {
-            let place = &raw mut group;
-            *place = (*place).offset(8isize);
-            *place
-        };
-    }
-    if strcmp(group, c"objects".as_ptr().cast_mut()) == 0 {
-        let layer: *mut i8 = text(definition(scene_library(), o), c"layer".as_ptr().cast_mut());
-        return if (*layer as i32) != 0 {
-            layer
-        } else {
-            c"objects".as_ptr().cast_mut()
-        };
-    }
-    if strcmp(group, c"openings".as_ptr().cast_mut()) == 0 {
-        return if (is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"window".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            c"windows".as_ptr().cast_mut()
-        } else {
-            c"doors".as_ptr().cast_mut()
-        };
-    }
-    if strcmp(group, c"mepRuns".as_ptr().cast_mut()) == 0 {
-        return if !strstr(
-            text(o, c"kind".as_ptr().cast_mut()),
-            c"duct".as_ptr().cast_mut(),
-        )
-        .is_null()
-        {
-            c"hvac".as_ptr().cast_mut()
-        } else {
-            c"plumbing".as_ptr().cast_mut()
-        };
-    }
-    if strcmp(group, c"annotations".as_ptr().cast_mut()) == 0
-        || strcmp(group, c"cadShapes".as_ptr().cast_mut()) == 0
-        || strcmp(group, c"dimensions".as_ptr().cast_mut()) == 0
-        || strcmp(group, c"cadBlocks".as_ptr().cast_mut()) == 0
-    {
-        if (*text(o, c"layer".as_ptr().cast_mut())) != 0 {
-            return text(o, c"layer".as_ptr().cast_mut());
-        }
-        return if strcmp(group, c"annotations".as_ptr().cast_mut()) == 0 {
-            c"text".as_ptr().cast_mut()
-        } else {
-            (if strcmp(group, c"dimensions".as_ptr().cast_mut()) == 0 {
-                c"dimensions".as_ptr().cast_mut()
+    let group = group
+        .to_bytes_with_nul()
+        .strip_prefix(b"terrain.")
+        .and_then(|s| CStr::from_bytes_with_nul(s).ok())
+        .unwrap_or(group);
+    match group.to_bytes() {
+        b"objects" => {
+            let layer = catalog_definition(lib, o).text(c"layer");
+            if layer.is_empty() {
+                c"objects"
             } else {
-                (if (flag(o, c"construction".as_ptr().cast_mut()) as i32) != 0 {
-                    c"cad-construction".as_ptr().cast_mut()
-                } else {
-                    c"cad".as_ptr().cast_mut()
-                })
-            })
-        };
-    }
-    const layers: &[[*mut i8; 2]; 29] = &[
-        [
-            c"roomTags".as_ptr().cast_mut(),
-            c"room-labels".as_ptr().cast_mut(),
-        ],
-        [
-            c"livingAreaLabels".as_ptr().cast_mut(),
-            c"living-area".as_ptr().cast_mut(),
-        ],
-        [
-            c"planSchedules".as_ptr().cast_mut(),
-            c"schedules".as_ptr().cast_mut(),
-        ],
-        [
-            c"countertops".as_ptr().cast_mut(),
-            c"cabinets".as_ptr().cast_mut(),
-        ],
-        [
-            c"backsplashes".as_ptr().cast_mut(),
-            c"cabinets".as_ptr().cast_mut(),
-        ],
-        [
-            c"roofPlanes".as_ptr().cast_mut(),
-            c"roof".as_ptr().cast_mut(),
-        ],
-        [c"dormers".as_ptr().cast_mut(), c"roof".as_ptr().cast_mut()],
-        [
-            c"skylights".as_ptr().cast_mut(),
-            c"roof".as_ptr().cast_mut(),
-        ],
-        [
-            c"gableLines".as_ptr().cast_mut(),
-            c"roof-gable-lines".as_ptr().cast_mut(),
-        ],
-        [c"paved".as_ptr().cast_mut(), c"site".as_ptr().cast_mut()],
-        [c"fences".as_ptr().cast_mut(), c"site".as_ptr().cast_mut()],
-        [
-            c"propertyLines".as_ptr().cast_mut(),
-            c"site".as_ptr().cast_mut(),
-        ],
-        [
-            c"terrainWalls".as_ptr().cast_mut(),
-            c"site".as_ptr().cast_mut(),
-        ],
-        [
-            c"terrain".as_ptr().cast_mut(),
-            c"terrain".as_ptr().cast_mut(),
-        ],
-        [
-            c"points".as_ptr().cast_mut(),
-            c"terrain".as_ptr().cast_mut(),
-        ],
-        [c"lines".as_ptr().cast_mut(), c"terrain".as_ptr().cast_mut()],
-        [
-            c"breaks".as_ptr().cast_mut(),
-            c"terrain".as_ptr().cast_mut(),
-        ],
-        [
-            c"modifiers".as_ptr().cast_mut(),
-            c"terrain".as_ptr().cast_mut(),
-        ],
-        [
-            c"wires".as_ptr().cast_mut(),
-            c"electrical-wiring".as_ptr().cast_mut(),
-        ],
-        [
-            c"walkPaths".as_ptr().cast_mut(),
-            c"walk-paths".as_ptr().cast_mut(),
-        ],
-        [
-            c"sunAngles".as_ptr().cast_mut(),
-            c"sun-angles".as_ptr().cast_mut(),
-        ],
-        [
-            c"sunShadows".as_ptr().cast_mut(),
-            c"sun-angles".as_ptr().cast_mut(),
-        ],
-        [
-            c"framingMembers".as_ptr().cast_mut(),
-            c"framing".as_ptr().cast_mut(),
-        ],
-        [
-            c"wallRegions".as_ptr().cast_mut(),
-            c"wall-regions".as_ptr().cast_mut(),
-        ],
-        [
-            c"moldingPolylines".as_ptr().cast_mut(),
-            c"moldings".as_ptr().cast_mut(),
-        ],
-        [
-            c"cornerTrims".as_ptr().cast_mut(),
-            c"corner-trim".as_ptr().cast_mut(),
-        ],
-        [
-            c"ceilingPlanes".as_ptr().cast_mut(),
-            c"ceiling-planes".as_ptr().cast_mut(),
-        ],
-        [
-            c"piers".as_ptr().cast_mut(),
-            c"footings".as_ptr().cast_mut(),
-        ],
-        [c"slabs".as_ptr().cast_mut(), c"slabs".as_ptr().cast_mut()],
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[[*mut i8; 2]; 29]>() / size_of::<[*mut i8; 2]>()) as i32)) {
-            if strcmp(group, layers[i as usize][0]) == 0 {
-                return layers[i as usize][1];
+                layer
             }
-            i += 1;
         }
+        b"openings" => {
+            if o.is(c"kind", c"window") {
+                c"windows"
+            } else {
+                c"doors"
+            }
+        }
+        b"mepRuns" => {
+            if o.text(c"kind").to_bytes().windows(4).any(|s| s == b"duct") {
+                c"hvac"
+            } else {
+                c"plumbing"
+            }
+        }
+        b"annotations" | b"dimensions" | b"cadShapes" | b"cadBlocks" => {
+            let name = o.text(c"layer");
+            if !name.is_empty() {
+                name
+            } else if group == c"annotations" {
+                c"text"
+            } else if group == c"dimensions" {
+                c"dimensions"
+            } else if o.flag(c"construction") {
+                c"cad-construction"
+            } else {
+                c"cad"
+            }
+        }
+        b"roomTags" => c"room-labels",
+        b"livingAreaLabels" => c"living-area",
+        b"planSchedules" => c"schedules",
+        b"countertops" | b"backsplashes" => c"cabinets",
+        b"roofPlanes" | b"dormers" | b"skylights" => c"roof",
+        b"gableLines" => c"roof-gable-lines",
+        b"paved" | b"fences" | b"propertyLines" | b"terrainWalls" => c"site",
+        b"terrain" | b"points" | b"lines" | b"breaks" | b"modifiers" => c"terrain",
+        b"wires" => c"electrical-wiring",
+        b"walkPaths" => c"walk-paths",
+        b"sunAngles" | b"sunShadows" => c"sun-angles",
+        b"framingMembers" => c"framing",
+        b"wallRegions" => c"wall-regions",
+        b"moldingPolylines" => c"moldings",
+        b"cornerTrims" => c"corner-trim",
+        b"ceilingPlanes" => c"ceiling-planes",
+        b"piers" => c"footings",
+        b"slabs" => c"slabs",
+        _ => group,
     }
-    return group;
+}
+
+pub(crate) fn group_locked(
+    lib: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    group: &CStr,
+    item: PlanRef<'_>,
+) -> bool {
+    let locks = drawing.field(c"layerLocks");
+    if item.is_null() || locks.count() == 0 {
+        return false;
+    }
+    let fallback = group_layer_name(lib, drawing, group, item);
+    let name = assigned_layer(drawing, group, item, Some(fallback)).unwrap_or(fallback);
+    !name.is_empty() && locks.flag(name)
+}
+
+/// # Safety
+/// The group is terminated and the item is readable. Any source tree or
+/// string that supplies the returned name must outlive use of the name.
+#[no_mangle]
+pub unsafe extern "C" fn group_layer(group: *mut i8, o: *mut Json) -> *mut i8 {
+    if group.is_null() {
+        return c"".as_ptr().cast_mut();
+    }
+    let lib = if rendering_copy() || editor_available() {
+        scene_library().data
+    } else {
+        null_mut()
+    };
+    unsafe {
+        group_layer_name(
+            PlanRef::from_raw(lib),
+            PlanRef::from_raw(plan()),
+            CStr::from_ptr(group),
+            PlanRef::from_raw(o),
+        )
+    }
+    .as_ptr()
+    .cast_mut()
 }
 
 #[no_mangle]
@@ -224,19 +142,77 @@ pub unsafe extern "C" fn default_layer(o: *mut Json) -> *mut i8 {
     return group_layer(entity_group(plan(), o), o);
 }
 
+/// # Safety
+/// Any non-null name is terminated. The drawing stays readable.
 #[no_mangle]
 pub unsafe extern "C" fn layer_locked(key: *mut i8) -> bool {
-    return !key.is_null()
-        && (*key as i32) != 0
-        && (flag(get(plan(), c"layerLocks".as_ptr().cast_mut()), key) as i32) != 0;
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn item_locked(o: *mut Json) -> bool {
-    if o.is_null() || count(get(plan(), c"layerLocks".as_ptr().cast_mut())) == 0 {
+    if key.is_null() {
         return false;
     }
-    return layer_locked(object_layer(plan(), o, default_layer(o)));
+    let key = unsafe { CStr::from_ptr(key) };
+    !key.is_empty()
+        && unsafe { PlanRef::from_raw(plan()) }
+            .field(c"layerLocks")
+            .flag(key)
+}
+
+/// # Safety
+/// Called with a live item or null on the editor thread. The drawing,
+/// preview and catalog remain readable throughout the lookup.
+#[no_mangle]
+pub unsafe extern "C" fn item_locked(o: *mut Json) -> bool {
+    if !editor_available() || o.is_null() {
+        return false;
+    }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    if drawing.field(c"layerLocks").count() == 0 {
+        return false;
+    }
+    let item = unsafe { PlanRef::from_raw(o) };
+    let group = unsafe { CStr::from_ptr(entity_group(plan(), o)) };
+    if o == app().preview_member.get() {
+        let layer = assigned_layer(drawing, group, item, Some(c"framing")).unwrap_or(c"framing");
+        return drawing.field(c"layerLocks").flag(layer);
+    }
+    group_locked(
+        unsafe { PlanRef::from_raw(scene_library().data) },
+        drawing,
+        group,
+        item,
+    )
+}
+
+#[cfg(test)]
+mod group_tests {
+    use super::*;
+
+    #[test]
+    fn terrain_and_named_layer_fallbacks_borrow_the_right_source() {
+        let empty = PlanRef::empty();
+        let lib = json::Owned::from_bytes(br#"{"items":{"lamp":{"layer":"lights"}}}"#).unwrap();
+        let item =
+            json::Owned::from_bytes(br#"{"id":"abc","catalogId":"lamp","kind":"window"}"#).unwrap();
+        let drawing=json::Owned::from_bytes(br#"{"layerLocks":{"windows":true,"lights":true,"override":true},"objectLayers":{"wall:abc":"override"}}"#).unwrap();
+        let layer = |g: &'static CStr| group_layer_name(lib.view(), drawing.view(), g, item.view());
+        assert_eq!(layer(c"terrain.fences"), c"site");
+        assert_eq!(layer(c"terrain.test"), c"test");
+        assert_eq!(layer(c"objects"), c"lights");
+        assert_eq!(layer(c"openings"), c"windows");
+        assert_eq!(layer(c"annotations"), c"text");
+        assert_eq!(
+            group_layer_name(empty, empty, c"dimensions", empty),
+            c"dimensions"
+        );
+        for g in [c"objects", c"openings", c"walls"] {
+            assert!(group_locked(lib.view(), drawing.view(), g, item.view()));
+        }
+        assert!(!group_locked(
+            lib.view(),
+            drawing.view(),
+            c"roofPlanes",
+            item.view()
+        ));
+    }
 }
 
 #[no_mangle]
