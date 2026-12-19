@@ -5371,8 +5371,12 @@ static void test_power_and_switches(void) {
     CHECK(!circuit_targets(p, sw[2], &peers));
     free(peers);
     CHECK(flip_switch(p, sw[1]) && light_state(p, b, NULL));
-    V q[25];
+    V q[26];
+    q[25] = v(935, 413);
+    CHECK(!wire_curve(p, wire, NULL, false));
+    wire_points(v(0, 0), v(20, 30), .2, NULL);
     CHECK(wire_curve(p, wire, q, false) == 25);
+    CHECK(q[25].x == 935 && q[25].y == 413);
     CHECK(wire_length(p, wire) > dist(device_anchor(sw[0]), xy(a)));
     V mid = mul(add(device_anchor(sw[0]), xy(a)), .5);
     CHECK(wire_bend(p, wire, mid));
@@ -5390,6 +5394,9 @@ static void test_power_and_switches(void) {
     Json *bad = create(p, "wires", id(l));
     setstr(bad, "from", id(sw[2]));
     setstr(bad, "to", "deleted");
+    q[0] = v(233, 831);
+    CHECK(!wire_curve(p, bad, q, true) && q[0].x == 233 && q[0].y == 831);
+    CHECK(!wire_bend(p, bad, v(198, 255)) && !get(bad, "bow"));
     normalize_electrical(p, false);
     CHECK(count(get(p, "wires")) == 4 && get(sw[0], "elecWall"));
     Json *rows = electrical_schedule(p, NULL);

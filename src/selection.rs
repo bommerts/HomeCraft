@@ -3498,10 +3498,15 @@ pub unsafe extern "C" fn plan_grips() -> PlanGrips {
         && !get(o, c"to".as_ptr().cast_mut()).is_null()
         && strcmp(entity_group(plan(), o), c"wires".as_ptr().cast_mut()) == 0
     {
-        let mut q: [V; 25] = [V::default(); 25];
-        if !item_locked(o) && wire_curve(plan(), o, &raw mut q as *mut V, false) == 25 {
-            g.center = q[12];
-            add_grip(&raw mut g, GRIP_MOVE, g.center);
+        if !item_locked(o) {
+            if let Some(shape) = WireShape::read(
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(plan()),
+                PlanRef::from_raw(o),
+            ) {
+                g.center = shape.midpoint();
+                add_grip(&mut g, GRIP_MOVE, g.center);
+            }
         }
     } else if !get(o, c"type".as_ptr().cast_mut()).is_null()
         && find_id(get(plan(), c"stairs".as_ptr().cast_mut()), id(o)) == o

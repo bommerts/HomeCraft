@@ -6200,149 +6200,109 @@ pub unsafe extern "C" fn draw_run_example(dc: *mut c_void, r: tagRECT, runs: *mu
 }
 
 unsafe fn connection_plan(d: *mut Draw, o: *mut Json) {
-    let mut q: [V; 25] = [V::default(); 25];
-    let n: i32 = wire_curve(plan(), o, &raw mut q as *mut V, true);
-    if n < 2 {
+    // SAFETY: take a snapshot of geometry, appearance and text before
+    // handing any point data to the display or export path.
+    let (lib, plan, item) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(o),
+        )
+    };
+    let Some(shape) = WireShape::read(lib, plan, item) else {
         return;
-    }
-    let cfg: *mut Json = get(settings(plan()), c"electrical".as_ptr().cast_mut());
-    let ink: u32 = rgb(color(
-        text(cfg, c"lineColor".as_ptr().cast_mut()),
-        3815218u32,
-    ));
-    if !(*d).writer.is_null() {
-        write_dxf_path(
-            (*d).writer,
-            vertex_prefix(&q, n),
-            false,
-            ink,
-            4294967295u32,
-            1.0f64,
-            if (is(
-                cfg,
-                c"lineStyle".as_ptr().cast_mut(),
-                c"solid".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                0
-            } else {
-                (if (is(
-                    cfg,
-                    c"lineStyle".as_ptr().cast_mut(),
-                    c"dotted".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                {
-                    2
-                } else {
-                    1
-                })
-            },
-        );
-    } else if (*d).dc.is_null()
-        || ((*d).selected as i32) != 0
-        || ((*d).measuring as i32) != 0
-        || (is(
-            cfg,
-            c"lineStyle".as_ptr().cast_mut(),
-            c"solid".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        path(d, vertex_prefix(&q, n), false, ink, 4294967295u32, 1);
+    };
+    let prefs = plan.settings().field(c"electrical");
+    let ink = rgb(parse_color(prefs.text(c"lineColor").to_bytes(), true).unwrap_or(3815218));
+    let style = match prefs.text(c"lineStyle").to_bytes() {
+        b"solid" => 0,
+        b"dotted" => 2,
+        _ => 1,
+    };
+    let label = if prefs.option(c"showLabels", true) {
+        item.text(c"label").to_owned()
     } else {
-        let pen: *mut c_void = CreatePen(
-            if (is(
-                cfg,
-                c"lineStyle".as_ptr().cast_mut(),
-                c"dotted".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                2
-            } else {
-                1
-            },
-            1,
-            display_color(d, ink),
-        );
-        let old: *mut c_void = SelectObject((*d).dc, pen);
-        let mut pts: [tagPOINT; 25] = [tagPOINT::default(); 25];
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                pts[i as usize] = pixel(q[i as usize]);
-                i += 1;
+        Default::default()
+    };
+    let q = shape.trimmed();
+    let dc = (*d).dc;
+    if !(*d).writer.is_null() {
+        write_dxf_path((*d).writer, q, false, ink, u32::MAX, 1., style);
+    } else if dc.is_null() || (*d).selected || (*d).measuring || style == 0 {
+        path(d, q, false, ink, u32::MAX, 1);
+    } else if let Some(pen) = Pen::dashed(style == 2, display_color(d, ink)) {
+        // SAFETY: draw owns this DC throughout the stroke.
+        if let Some(mut stroke) = unsafe { pen.select(dc) } {
+            stroke.transparent();
+            let mut points = [tagPOINT::default(); 25];
+            for (dst, &point) in points.iter_mut().zip(q) {
+                *dst = pixel(point);
             }
+            stroke.line(&points[..q.len()]);
         }
-        let bk: i32 = SetBkMode((*d).dc, 1);
-        Polyline((*d).dc, &raw mut pts as *mut tagPOINT, n);
-        SetBkMode((*d).dc, bk);
-        SelectObject((*d).dc, old);
-        DeleteObject(pen);
     }
-    if !(*d).dc.is_null()
-        && (option(cfg, c"showLabels".as_ptr().cast_mut(), true) as i32) != 0
-        && (*text(o, c"label".as_ptr().cast_mut()) as i32) != 0
-        && wire_curve(plan(), o, &raw mut q as *mut V, false) == 25
-    {
+    if !dc.is_null() && !label.is_empty() {
         caption(
             d,
-            q[12],
-            text(o, c"label".as_ptr().cast_mut()),
-            clamp(4.5f64 * tool_zoom(), 9.0f64, 128.0f64) as i32,
+            shape.midpoint(),
+            label.as_ptr().cast_mut(),
+            clamp(4.5 * tool_zoom(), 9., 128.) as i32,
             ink,
         );
     }
 }
 
 unsafe fn circuit_overlay(d: *mut Draw) {
-    let mut targets: *mut *mut Json = null_mut::<*mut Json>();
-    let n: i32 = circuit_targets(plan(), app().sel.get(), &raw mut targets);
-    let wire: bool = !get(app().sel.get(), c"from".as_ptr().cast_mut()).is_null()
-        && !get(app().sel.get(), c"to".as_ptr().cast_mut()).is_null();
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < n {
-            {
-                let o: *mut Json = *targets.offset(i as isize);
-                if !object_visible(plan(), o, default_layer(o), false) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let pos: V = device_anchor(o);
-                let radius: f64 = wire_radius(o) + 2.5f64 / fmax(tool_zoom(), 0.05f64);
-                if wire {
-                    disk_plan(d, pos, radius, PALETTE.get().line, 4294967295u32, 2);
-                } else {
-                    let a: tagPOINT = pixel(sub(pos, v(radius, radius)));
-                    let b: tagPOINT = pixel(add(pos, v(radius, radius)));
-                    let pen: *mut c_void = CreatePen(
-                        1,
-                        1,
-                        display_color(
-                            d,
-                            ((((217u8 as i32) | (((119u8 as u16) as i32) << 8)) as u32)
-                                | ((6u8 as u32) << 16)),
-                        ),
-                    );
-                    let old: *mut c_void = SelectObject((*d).dc, pen);
-                    let brush: *mut c_void = SelectObject((*d).dc, GetStockObject(5));
-                    let bk: i32 = SetBkMode((*d).dc, 1);
-                    Ellipse((*d).dc, a.x, a.y, b.x, b.y);
-                    SetBkMode((*d).dc, bk);
-                    SelectObject((*d).dc, brush);
-                    SelectObject((*d).dc, old);
-                    DeleteObject(pen);
-                }
-            }
-            i += 1;
-        }
+    // SAFETY: resolve the selected identity in the current document.
+    // No device pointers or light-set borrows survive the lookup.
+    let (lib, plan) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+        )
+    };
+    let selected = app().sel.get();
+    let mut item = plan.field(c"objects").resolve_child(selected);
+    if item.is_null() {
+        item = plan.field(c"wires").resolve_child(selected);
     }
-    free(targets as *mut c_void);
+    let wire = !item.field(c"from").is_null() && !item.field(c"to").is_null();
+    let targets: Vec<_> = related_devices(lib, plan, item)
+        .into_iter()
+        .filter_map(|item| {
+            let p = item.as_ptr().cast_mut();
+            // SAFETY: visibility is a read-only query on this plan child.
+            unsafe { object_visible(plan.as_ptr().cast_mut(), p, default_layer(p), false) }.then(
+                || {
+                    (
+                        connection_anchor(lib, item),
+                        symbol_radius(lib, item) + 2.5 / fmax(tool_zoom(), 0.05),
+                    )
+                },
+            )
+        })
+        .collect();
+    if wire {
+        for (pos, radius) in targets {
+            disk_plan(d, pos, radius, PALETTE.get().line, u32::MAX, 2);
+        }
+        return;
+    }
+    if targets.is_empty() {
+        return;
+    }
+    let Some(pen) = Pen::dashed(false, display_color(d, 0x0677d9)) else {
+        return;
+    };
+    // SAFETY: restore the transparent background and previous pen when done.
+    let Some(mut stroke) = (unsafe { pen.select((*d).dc) }) else {
+        return;
+    };
+    stroke.transparent();
+    for (pos, radius) in targets {
+        let diagonal = v(radius, radius);
+        stroke.ellipse(pixel(sub(pos, diagonal)), pixel(add(pos, diagonal)), None);
+    }
 }
 
 unsafe fn beam_plan(d: *mut Draw, o: *mut Json, preview: bool) {
@@ -16165,61 +16125,47 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         );
     }
     if (app().tool.get() == WIRE || app().drag.get() == DRAG_CONNECTION) && !app().printing.get() {
-        let to: *mut Json = wire_target(app().mouse.get());
-        let source: *mut Json = if ((app().wire_star.get() as i32) != 0
-            || (keydown(16) as i32) != 0)
-            && !app().wire_first.get().is_null()
-        {
-            app().wire_first.get()
+        let to = wire_target(app().mouse.get());
+        let first = app().wire_first.get();
+        let source = if (app().wire_star.get() || keydown(16)) && !first.is_null() {
+            first
         } else {
             app().wire.get()
         };
+        let lib = PlanRef::from_raw(scene_library().data);
+        let drawing = PlanRef::from_raw(plan());
+        let objects = drawing.field(c"objects");
+        let symbol = |identity| {
+            let item = objects.resolve_child(identity);
+            (!item.is_null()).then(|| {
+                (
+                    connection_anchor(lib, item),
+                    symbol_radius(lib, item) + 2. / tool_zoom(),
+                )
+            })
+        };
+        let target = symbol(to);
+        let from = symbol(source);
+        let bow = drawing
+            .settings()
+            .field(c"electrical")
+            .number(c"curvature", 0.2);
         let mut overlay = d.clone();
         overlay.selected = false;
         overlay.dash = 0;
-        if !to.is_null() && to != source {
-            disk_plan(
-                &raw mut overlay,
-                device_anchor(to),
-                wire_radius(to) + 2.0f64 / tool_zoom(),
-                PALETTE.get().secondary,
-                4294967295u32,
-                2,
-            );
+        if let Some((pos, r)) = target.filter(|_| to != source) {
+            disk_plan(&mut overlay, pos, r, PALETTE.get().secondary, u32::MAX, 2);
         }
-        if !source.is_null() {
-            let a: V = device_anchor(source);
-            let b: V = if !to.is_null() {
-                device_anchor(to)
-            } else {
-                app().mouse.get()
-            };
-            let mut q: [V; 25] = [V::default(); 25];
-            disk_plan(
-                &raw mut overlay,
-                a,
-                wire_radius(source) + 2.0f64 / tool_zoom(),
-                PALETTE.get().line,
-                4294967295u32,
-                2,
-            );
-            wire_points(
-                a,
-                b,
-                number(
-                    get(settings(plan()), c"electrical".as_ptr().cast_mut()),
-                    c"curvature".as_ptr().cast_mut(),
-                    0.2f64,
-                ),
-                &raw mut q as *mut V,
-            );
+        if let Some((a, r)) = from {
+            let b = target.map_or_else(|| app().mouse.get(), |(p, _)| p);
+            disk_plan(&mut overlay, a, r, PALETTE.get().line, u32::MAX, 2);
             overlay.dash = 4;
             path(
-                &raw mut overlay,
-                &q,
+                &mut overlay,
+                &wire_path(a, b, bow),
                 false,
                 PALETTE.get().line,
-                4294967295u32,
+                u32::MAX,
                 1,
             );
         }

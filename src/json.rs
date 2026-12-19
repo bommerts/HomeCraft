@@ -663,6 +663,17 @@ impl<'a> PlanEdit<'a> {
         }
     }
 
+    /// Like the native ensure operation, create missing and null fields
+    /// without overwriting a field of the wrong type.
+    pub(crate) fn ensure_object(&mut self, name: &CStr) -> PlanEdit<'_> {
+        match self.view().field(name).kind() {
+            NIL => self.replace_object(name),
+            OBJECT => (),
+            _ => return PlanEdit::missing(),
+        }
+        self.field(name)
+    }
+
     pub(crate) fn default_object(&mut self, name: &CStr) {
         if self.view().field(name).is_null() {
             self.replace_object(name);

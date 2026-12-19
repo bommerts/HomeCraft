@@ -7,21 +7,37 @@ unsafe fn devices() -> *mut Json {
     return get(scene_library().data, c"items".as_ptr().cast_mut());
 }
 
+/// # Safety
+/// The device and active catalog must be readable. The result is borrowed.
 #[no_mangle]
 pub unsafe extern "C" fn device_meta(o: *mut Json) -> *mut Json {
-    return get(
-        definition(scene_library(), o),
-        c"electrical".as_ptr().cast_mut(),
-    );
+    unsafe {
+        catalog_definition(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(o),
+        )
+    }
+    .field(c"electrical")
+    .as_ptr()
+    .cast_mut()
 }
 
+fn connectable(lib: PlanRef<'_>, item: PlanRef<'_>) -> bool {
+    !item.is(c"catalogId", c"el-added-light")
+        && (!catalog_definition(lib, item).field(c"electrical").is_null()
+            || provides_light(lib, item))
+}
+
+/// # Safety
+/// The device and active catalog must be readable.
 #[no_mangle]
 pub unsafe extern "C" fn device_connectable(o: *mut Json) -> bool {
-    return !is(
-        o,
-        c"catalogId".as_ptr().cast_mut(),
-        c"el-added-light".as_ptr().cast_mut(),
-    ) && (!device_meta(o).is_null() || (has_lights(o) as i32) != 0);
+    unsafe {
+        connectable(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(o),
+        )
+    }
 }
 
 #[no_mangle]
@@ -339,29 +355,28 @@ fn front(o: PlanRef<'_>) -> V {
     return rotate(v(0.0f64, 1.0f64), o.num(c"rotation"));
 }
 
-unsafe fn back(o: *mut Json) -> V {
-    return sub(
-        xy(o),
-        mul(
-            front(PlanRef::from_raw(o)),
-            num(o, c"depth".as_ptr().cast_mut()) * 0.5f64,
-        ),
-    );
+fn device_back(o: PlanRef<'_>) -> V {
+    sub(o.xy(), mul(front(o), o.num(c"depth") * 0.5))
 }
 
+pub(crate) fn connection_anchor(lib: PlanRef<'_>, item: PlanRef<'_>) -> V {
+    if catalog_definition(lib, item).is(c"mount", c"wall") {
+        add(device_back(item), mul(front(item), 5.8))
+    } else {
+        item.xy()
+    }
+}
+
+/// # Safety
+/// The device and active catalog are readable for the lookup.
 #[no_mangle]
 pub unsafe extern "C" fn device_anchor(o: *mut Json) -> V {
-    return if (is(
-        definition(scene_library(), o),
-        c"mount".as_ptr().cast_mut(),
-        c"wall".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-    {
-        add(back(o), mul(front(PlanRef::from_raw(o)), 5.8f64))
-    } else {
-        xy(o)
-    };
+    unsafe {
+        connection_anchor(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(o),
+        )
+    }
 }
 
 fn wall_device_host(w: PlanRef<'_>) -> bool {
@@ -383,7 +398,10 @@ struct Socket {
 }
 unsafe fn on_face(o: *mut Json, w: *mut Json, thickness: f64, tolerance: f64) -> Socket {
     let u: V = unit(vec(w));
-    let delta: V = sub(back(o), pt(w, c"a".as_ptr().cast_mut()));
+    let delta: V = sub(
+        device_back(PlanRef::from_raw(o)),
+        pt(w, c"a".as_ptr().cast_mut()),
+    );
     let d: f64 = cross(u, delta);
     let side: f64 = (if (if fabs(d) > 1e-06f64 {
         d
@@ -532,7 +550,7 @@ unsafe fn follow(p: *mut Json, o: *mut Json, migration: bool) -> bool {
         } else if (same_b as i32) != 0 && !same_a {
             placed.x += len - old_len;
         } else if !same_a && fabs(len - old_len) >= 0.01f64 {
-            placed.x = dot(sub(back(o), a), unit(vec(w)));
+            placed.x = dot(sub(device_back(PlanRef::from_raw(o)), a), unit(vec(w)));
         }
         if placed.x >= (-0.5f64) && placed.x <= len + 0.5f64 {
             attach_device(o, w, placed.side, placed.x);
@@ -1154,55 +1172,103 @@ pub unsafe extern "C" fn connect_wire(p: *mut Json, a: *mut Json, b: *mut Json) 
     return w;
 }
 
-unsafe fn endpoints(p: *mut Json, o: *mut Json, a: *mut *mut Json, b: *mut *mut Json) -> bool {
-    let items: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    (*a) = find_id(items, text(o, c"from".as_ptr().cast_mut()));
-    (*b) = find_id(items, text(o, c"to".as_ptr().cast_mut()));
-    return !(*a).is_null() && !(*b).is_null();
+/// Resolve the two endpoints independently so an incomplete wire can
+/// still report its surviving device in the connection inspector.
+fn endpoints<'a>(plan: PlanRef<'a>, wire: PlanRef<'_>) -> [PlanRef<'a>; 2] {
+    let objects = plan.field(c"objects");
+    [c"from", c"to"].map(|key| objects.find_id(wire.text(key)))
 }
 
+pub(crate) fn symbol_radius(lib: PlanRef<'_>, item: PlanRef<'_>) -> f64 {
+    let spec = catalog_definition(lib, item);
+    if spec.is(c"mount", c"wall") {
+        4.4
+    } else if spec.field(c"electrical").is(c"kind", c"fan") {
+        5.4
+    } else {
+        clamp(fmin(item.num(c"width"), item.num(c"depth")) * 0.5, 3., 10.) + 0.8
+    }
+}
+
+/// # Safety
+/// The device and active catalog are readable for the lookup.
 #[no_mangle]
 pub unsafe extern "C" fn wire_radius(o: *mut Json) -> f64 {
-    let it: *mut Json = definition(scene_library(), o);
-    return if (is(
-        it,
-        c"mount".as_ptr().cast_mut(),
-        c"wall".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-    {
-        4.4f64
-    } else {
-        (if (is(
-            get(it, c"electrical".as_ptr().cast_mut()),
-            c"kind".as_ptr().cast_mut(),
-            c"fan".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            5.4f64
-        } else {
-            (clamp(
-                fmin(
-                    num(o, c"width".as_ptr().cast_mut()),
-                    num(o, c"depth".as_ptr().cast_mut()),
-                ) * 0.5f64,
-                3.0f64,
-                10.0f64,
-            ) + 0.8f64)
+    unsafe {
+        symbol_radius(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(o),
+        )
+    }
+}
+
+fn wire_anchors(lib: PlanRef<'_>, plan: PlanRef<'_>, wire: PlanRef<'_>) -> Option<[V; 2]> {
+    let pair = endpoints(plan, wire);
+    if pair.iter().any(|item| item.is_null()) {
+        return None;
+    }
+    Some(pair.map(|item| connection_anchor(lib, item)))
+}
+
+pub(crate) struct WireShape {
+    samples: [V; 25],
+    radii: [f64; 2],
+    ends: [V; 2],
+}
+
+impl WireShape {
+    pub(crate) fn read(lib: PlanRef<'_>, plan: PlanRef<'_>, wire: PlanRef<'_>) -> Option<Self> {
+        let pair = endpoints(plan, wire);
+        if pair.iter().any(|item| item.is_null()) {
+            return None;
+        }
+        let [a, b] = pair.map(|item| connection_anchor(lib, item));
+        let default = plan
+            .settings()
+            .field(c"electrical")
+            .number(c"curvature", 0.2);
+        Some(Self {
+            samples: wire_path(a, b, wire.number(c"bow", default)),
+            ends: [a, b],
+            radii: pair.map(|item| symbol_radius(lib, item)),
         })
-    };
+    }
+
+    pub(crate) fn midpoint(&self) -> V {
+        self.samples[12]
+    }
+
+    pub(crate) fn length(&self) -> f64 {
+        self.samples
+            .windows(2)
+            .fold(0., |total, pair| total + dist(pair[1], pair[0]))
+    }
+
+    pub(crate) fn trimmed(&self) -> &[V] {
+        &self.samples[visible_samples(&self.samples, self.ends, self.radii)]
+    }
+
+    fn output(mut self, trim: bool) -> ([V; 25], usize) {
+        if !trim {
+            return (self.samples, 25);
+        }
+        let range = visible_samples(&self.samples, self.ends, self.radii);
+        let len = range.len();
+        // The ABI copies all 25 initialized samples even for short wires.
+        self.samples.copy_within(range, 0);
+        (self.samples, len)
+    }
 }
 
 fn curve_axis(a: V, b: V) -> V {
-    return perp(if a.x < b.x || (a.x == b.x && a.y <= b.y) {
+    perp(if a.x < b.x || (a.x == b.x && a.y <= b.y) {
         sub(b, a)
     } else {
         sub(a, b)
-    });
+    })
 }
 
-fn wire_path(a: V, b: V, bow: f64) -> [V; 25] {
+pub(crate) fn wire_path(a: V, b: V, bow: f64) -> [V; 25] {
     let axis = mul(curve_axis(a, b), clamp(bow, -1.0, 1.0));
     let delta = sub(b, a);
     std::array::from_fn(|i| {
@@ -1211,93 +1277,102 @@ fn wire_path(a: V, b: V, bow: f64) -> [V; 25] {
     })
 }
 
-fn trim_path(q: &mut [V; 25], a: V, b: V, ra: f64, rb: f64) -> usize {
+fn visible_samples(q: &[V; 25], [a, b]: [V; 2], radii: [f64; 2]) -> std::ops::Range<usize> {
     let mut first = 0;
     let mut last = q.len() - 1;
-    while first < q.len() - 1 && dist(q[first], a) < ra {
+    while first < q.len() - 1 && dist(q[first], a) < radii[0] {
         first += 1;
     }
-    while last > 0 && dist(q[last], b) < rb {
+    while last > 0 && dist(q[last], b) < radii[1] {
         last -= 1;
     }
     if first >= last {
-        return q.len();
+        0..q.len()
+    } else {
+        first..last + 1
     }
-    q.copy_within(first..=last, 0);
-    last - first + 1
 }
 
+/// # Safety
+/// A non-null output must hold 25 writable points.
 #[no_mangle]
 pub unsafe extern "C" fn wire_points(a: V, b: V, bow: f64, q: *mut V) {
-    // SAFETY: the caller provides space for all 25 samples.
-    q.cast::<[V; 25]>().write(wire_path(a, b, bow));
-}
-
-unsafe fn sample_wire(p: *mut Json, o: *mut Json, trim: bool) -> Option<([V; 25], usize)> {
-    let (mut from, mut to) = (null_mut(), null_mut());
-    if !endpoints(p, o, &raw mut from, &raw mut to) {
-        return None;
+    if !q.is_null() {
+        // SAFETY: the destination has exactly the native array shape.
+        unsafe { q.cast::<[V; 25]>().write(wire_path(a, b, bow)) };
     }
-    let default = PlanRef::from_raw(p)
-        .settings()
-        .field(c"electrical")
-        .number(c"curvature", 0.2);
-    let bow = PlanRef::from_raw(o).number(c"bow", default);
-    let a = device_anchor(from);
-    let b = device_anchor(to);
-    let mut points = wire_path(a, b, bow);
-    let n = if trim {
-        trim_path(&mut points, a, b, wire_radius(from), wire_radius(to))
-    } else {
-        points.len()
-    };
-    Some((points, n))
 }
 
+/// # Safety
+/// The plan, catalog and wire must be readable. Any non-null output has
+/// space for the 25 samples required by the native contract.
 #[no_mangle]
 pub unsafe extern "C" fn wire_curve(p: *mut Json, o: *mut Json, q: *mut V, trim: bool) -> i32 {
-    let Some((points, n)) = sample_wire(p, o, trim) else {
+    if q.is_null() {
         return 0;
+    }
+    // SAFETY: all scene and tree borrows finish before touching the output.
+    let shape = unsafe {
+        WireShape::read(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(o),
+        )
     };
-    // SAFETY: as for wire_points, the output holds all 25 samples.
-    q.cast::<[V; 25]>().write(points);
+    let Some(shape) = shape else { return 0 };
+    let (points, n) = shape.output(trim);
+    unsafe { q.cast::<[V; 25]>().write(points) };
     n as i32
 }
 
+/// # Safety
+/// The drawing, wire and active catalog must be readable.
 #[no_mangle]
 pub unsafe extern "C" fn wire_length(p: *mut Json, o: *mut Json) -> f64 {
-    let Some((points, _)) = sample_wire(p, o, false) else {
-        return 0.0;
+    let shape = unsafe {
+        WireShape::read(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(o),
+        )
     };
-    points
-        .windows(2)
-        .fold(0.0, |length, pair| length + dist(pair[1], pair[0]))
+    shape.map_or(0., |shape| shape.length())
 }
 
+fn wire_curvature([a, b]: [V; 2], q: V) -> Option<f64> {
+    let axis = curve_axis(a, b);
+    let d = dot(axis, axis);
+    if d < 1e-6 {
+        return None;
+    }
+    Some(clamp(
+        round((1000. * dot(sub(q, mul(add(a, b), 0.5)), axis)) / d) * 0.001,
+        -1.,
+        1.,
+    ))
+}
+
+/// # Safety
+/// The plan and catalog must be readable and the caller must have
+/// exclusive access to the wire during the final edit.
 #[no_mangle]
 pub unsafe extern "C" fn wire_bend(p: *mut Json, o: *mut Json, q: V) -> bool {
-    let mut from: *mut Json = null_mut::<Json>();
-    let mut to: *mut Json = null_mut::<Json>();
-    if !endpoints(p, o, &raw mut from, &raw mut to) {
+    if o.is_null() {
         return false;
     }
-    let a: V = device_anchor(from);
-    let b: V = device_anchor(to);
-    let axis: V = curve_axis(a, b);
-    let d: f64 = dot(axis, axis);
-    if d < 1e-06f64 {
+    let anchors = unsafe {
+        wire_anchors(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(o),
+        )
+    };
+    let Some(bow) = anchors.and_then(|ends| wire_curvature(ends, q)) else {
         return false;
-    }
-    setnum(
-        o,
-        c"bow".as_ptr().cast_mut(),
-        clamp(
-            round((1000.0f64 * dot(sub(q, mul(add(a, b), 0.5f64)), axis)) / d) * 0.001f64,
-            -1i32 as f64,
-            1.0f64,
-        ),
-    );
-    return true;
+    };
+    // SAFETY: no drawing or endpoint borrows survive this write.
+    unsafe { PlanEdit::from_raw(o) }.set_number(c"bow", bow);
+    true
 }
 
 #[no_mangle]
@@ -1577,33 +1652,33 @@ impl Circuit {
     }
 }
 
-// Keep the pointers into the editor separate from the connectivity calculation.
-unsafe fn circuit(
-    p: *mut Json,
-    level: *mut i8,
+fn circuit<'a>(
+    lib: PlanRef<'_>,
+    plan: PlanRef<'a>,
+    level: Option<&CStr>,
     key: Option<&CStr>,
-) -> (Circuit, Vec<*mut Json>, Option<usize>) {
-    let items = get(p, c"objects".as_ptr().cast_mut());
+) -> (Circuit, Vec<PlanRef<'a>>, Option<usize>) {
     let mut objects = Vec::new();
     let mut switches = Vec::new();
-    for i in 0..count(items) {
-        let o = at(items, i);
-        if !level.is_null() && !is(o, c"levelId".as_ptr().cast_mut(), level) {
-            continue;
-        }
-        let meta = PlanRef::from_raw(device_meta(o));
-        let switch = meta.is(c"kind", c"switch");
-        if (!switch && !meta.flag(c"load") && !has_lights(o))
-            || PlanRef::from_raw(o).is(c"catalogId", c"el-added-light")
+    for item in plan.field(c"objects").children() {
+        if level.is_some_and(|id| !item.is(c"levelId", id))
+            || item.is(c"catalogId", c"el-added-light")
         {
             continue;
         }
-        objects.push(o);
+        let meta = catalog_definition(lib, item).field(c"electrical");
+        let switch = meta.is(c"kind", c"switch");
+        if !switch && !meta.flag(c"load") && !provides_light(lib, item) {
+            continue;
+        }
+        objects.push(item);
         switches.push(switch);
     }
-    let index = DeviceIndex::new(objects.iter().map(|&o| PlanRef::from_raw(o).id()), false);
-    let wires = PlanRef::from_raw(p).field(c"wires");
-    let edges = wires.children().filter_map(|w| index.endpoints(w));
+    let index = DeviceIndex::new(objects.iter().map(|item| item.id()), false);
+    let edges = plan
+        .field(c"wires")
+        .children()
+        .filter_map(|w| index.endpoints(w));
     (
         Circuit::build(switches, edges),
         objects,
@@ -1611,93 +1686,191 @@ unsafe fn circuit(
     )
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn switch_labels(p: *mut Json, level: *mut i8) -> *mut Json {
-    let (c, objects, _) = circuit(p, level, None);
-    let positions: Vec<_> = objects.iter().map(|&o| xy(o)).collect();
-    let out = node(OBJECT);
+pub(crate) fn labels_for_switches(
+    lib: PlanRef<'_>,
+    plan: PlanRef<'_>,
+    level: Option<&CStr>,
+) -> json::Owned {
+    let (c, objects, _) = circuit(lib, plan, level, None);
+    let positions: Vec<_> = objects.iter().map(|item| item.xy()).collect();
+    let mut out = json::Owned::empty_object();
     for (i, auto) in c.ways(&positions).into_iter().enumerate() {
         if !c.switches[i] {
             continue;
         }
-        let o = objects[i];
-        let meta = PlanRef::from_raw(device_meta(o));
-        let obj = PlanRef::from_raw(o);
+        let obj = objects[i];
+        let meta = catalog_definition(lib, obj).field(c"electrical");
         let ways = auto
             .filter(|_| obj.field(c"props").option(c"autoType", true))
             .unwrap_or_else(|| meta.number(c"ways", 1.) as i32);
         let code = match ways {
-            3 => "S3",
-            4 => "S4",
-            _ => "S",
+            3 => c"S3",
+            4 => c"S4",
+            _ => c"S",
         };
-        let mut label = [0u8; 16];
-        label[..code.len()].copy_from_slice(code.as_bytes());
-        let suffix = meta.text(c"mod").to_bytes();
-        let n = suffix.len().min(15 - code.len());
-        label[code.len()..code.len() + n].copy_from_slice(&suffix[..n]);
-        setstr(out, id(o), label.as_mut_ptr().cast());
+        let label = bounded_label(&[code, meta.text(c"mod")], 15);
+        out.edit().set_text(obj.id(), &label);
     }
     out
 }
 
-unsafe fn related_devices(p: *mut Json, o: *mut Json) -> Vec<*mut Json> {
-    if o.is_null() || count(get(p, c"wires".as_ptr().cast_mut())) == 0 {
+/// # Safety
+/// The plan and active catalog are readable. Level is null or a terminated
+/// string. The resulting object belongs to the caller.
+#[no_mangle]
+pub unsafe extern "C" fn switch_labels(p: *mut Json, level: *mut i8) -> *mut Json {
+    // SAFETY: the output contains copies of all strings and keys.
+    unsafe {
+        labels_for_switches(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            (!level.is_null()).then(|| CStr::from_ptr(level)),
+        )
+    }
+    .into_raw()
+}
+
+pub(crate) fn related_devices<'a>(
+    lib: PlanRef<'_>,
+    plan: PlanRef<'a>,
+    item: PlanRef<'_>,
+) -> Vec<PlanRef<'a>> {
+    let wires = plan.field(c"wires");
+    if item.is_null() || wires.count() == 0 {
         return Vec::new();
     }
-    let view = PlanRef::from_raw(o);
-    if !view.field(c"from").is_null()
-        && !view.field(c"to").is_null()
-        && CStr::from_ptr(entity_group(p, o)) == c"wires"
+    if !item.field(c"from").is_null()
+        && !item.field(c"to").is_null()
+        && wires.child_index(item.as_ptr().cast_mut()).is_some()
     {
-        let (mut a, mut b) = (null_mut(), null_mut());
-        return if endpoints(p, o, &mut a, &mut b) {
-            vec![a, b]
-        } else {
-            Vec::new()
-        };
+        let pair = endpoints(plan, item);
+        if pair.iter().any(|item| item.is_null()) {
+            return Vec::new();
+        }
+        return pair.to_vec();
     }
-    if !device_connectable(o) {
+    if !connectable(lib, item) {
         return Vec::new();
     }
-    let (c, objects, k) = circuit(p, text(o, c"levelId".as_ptr().cast_mut()), Some(view.id()));
-    let Some(k) = k else {
-        return Vec::new();
-    };
+    let (c, objects, k) = circuit(lib, plan, Some(item.text(c"levelId")), Some(item.id()));
+    let Some(k) = k else { return Vec::new() };
     c.targets(k).map(|i| objects[i]).collect()
 }
 
+/// # Safety
+/// The drawing, item and catalog are readable. Targets has one writable
+/// pointer. The caller frees the array but never its borrowed devices.
 #[no_mangle]
 pub unsafe extern "C" fn circuit_targets(
     p: *mut Json,
     o: *mut Json,
     targets: *mut *mut *mut Json,
 ) -> i32 {
-    let items = related_devices(p, o);
-    if items.is_empty() {
-        targets.write(null_mut());
+    if targets.is_null() {
         return 0;
     }
-    // SAFETY: callers free this result through the CRT. The new allocation
-    // has room for exactly the initialized pointer slots being copied.
-    let data = resize(null_mut(), size_of_val(items.as_slice())).cast::<*mut Json>();
-    data.copy_from_nonoverlapping(items.as_ptr(), items.len());
-    targets.write(data);
+    // SAFETY: copy identities, leaving device ownership with the drawing.
+    let items: Vec<_> = unsafe {
+        related_devices(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(o),
+        )
+    }
+    .into_iter()
+    .map(|item| item.as_ptr().cast_mut())
+    .collect();
+    // SAFETY: the count comes from the plan's i32-sized collection
+    // or a pair of endpoints. Native code releases the array via free.
+    unsafe {
+        targets.write(null_mut());
+        if items.is_empty() {
+            return 0;
+        }
+        let data = resize(null_mut(), size_of_val(items.as_slice())).cast::<*mut Json>();
+        if data.is_null() {
+            return 0;
+        }
+        data.copy_from_nonoverlapping(items.as_ptr(), items.len());
+        targets.write(data);
+    }
     items.len() as i32
 }
 
+struct SwitchChange {
+    lights: Vec<i32>,
+    set: Option<i32>,
+    on: bool,
+}
+
+impl SwitchChange {
+    fn new(lib: PlanRef<'_>, plan: PlanRef<'_>, item: PlanRef<'_>) -> Option<Self> {
+        if !catalog_definition(lib, item)
+            .field(c"electrical")
+            .is(c"kind", c"switch")
+        {
+            return None;
+        }
+        let peers: std::collections::HashSet<_> = related_devices(lib, plan, item)
+            .into_iter()
+            .filter(|&target| provides_light(lib, target))
+            .map(PlanRef::as_ptr)
+            .collect();
+        if peers.is_empty() {
+            return None;
+        }
+        let set = current_light_set(plan);
+        let mut lights = Vec::with_capacity(peers.len());
+        let mut on = false;
+        for (index, light) in plan.field(c"objects").children().enumerate() {
+            if peers.contains(&light.as_ptr()) {
+                on |= !LightState::read(set, light).on;
+                lights.push(index as i32);
+            }
+        }
+        let set = plan
+            .field(c"lightSets")
+            .child_index(set.as_ptr().cast_mut());
+        Some(Self { lights, set, on })
+    }
+
+    fn apply(self, mut plan: PlanEdit<'_>) {
+        if let Some(index) = self.set {
+            let (mut sets, objects) = plan.field_with(c"lightSets", c"objects");
+            for i in self.lights {
+                change_light(
+                    sets.at(index),
+                    Some(objects.at(i).id()),
+                    i32::from(self.on),
+                    -1.,
+                );
+            }
+        } else {
+            let mut objects = plan.field(c"objects");
+            for i in self.lights {
+                change_light(objects.at(i), None, i32::from(self.on), -1.);
+            }
+        }
+    }
+}
+
+/// # Safety
+/// The caller owns the editable drawing. The item and active catalog
+/// must be readable for the initial query.
 #[no_mangle]
 pub unsafe extern "C" fn flip_switch(p: *mut Json, o: *mut Json) -> bool {
-    if !PlanRef::from_raw(device_meta(o)).is(c"kind", c"switch") {
-        return false;
-    }
-    let mut targets = related_devices(p, o);
-    targets.retain(|&item| has_lights(item));
-    let enabled = targets.iter().any(|&item| light_state(p, item, null_mut()));
-    for &item in &targets {
-        set_light_state(p, item, i32::from(!enabled), -1.);
-    }
-    !targets.is_empty()
+    let change = unsafe {
+        SwitchChange::new(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(o),
+        )
+    };
+    let Some(change) = change else { return false };
+    // SAFETY: only indices remain. No callbacks occur between planning
+    // and applying this edit.
+    change.apply(unsafe { PlanEdit::from_raw(p) });
+    true
 }
 
 fn schedule_device_kind(o: PlanRef<'_>) -> i32 {
@@ -1963,7 +2136,7 @@ unsafe fn convert_outlet(p: *mut Json, o: *mut Json, gfci: bool) -> bool {
     if it.is_null() || (is(o, c"catalogId".as_ptr().cast_mut(), id(it)) as i32) != 0 {
         return false;
     }
-    let ref_: V = back(o);
+    let ref_: V = device_back(PlanRef::from_raw(o));
     let center: f64 =
         num(o, c"elevation".as_ptr().cast_mut()) + num(o, c"height".as_ptr().cast_mut()) * 0.5f64;
     setstr(o, c"catalogId".as_ptr().cast_mut(), id(it));
@@ -2095,7 +2268,11 @@ unsafe fn describe_circuit(
             _ => b" (Single-pole)",
         },
     );
-    let list = related_devices(p, o);
+    let list = related_devices(
+        PlanRef::from_raw(scene_library().data),
+        PlanRef::from_raw(p),
+        PlanRef::from_raw(o),
+    );
     if list.is_empty() {
         append_label(targets, b"None");
     } else {
@@ -2106,7 +2283,12 @@ unsafe fn describe_circuit(
             append_label(targets, b", ");
         }
         let mut name = [0i8; 64];
-        let label = device_name(item, labels, name.as_mut_ptr(), name.len() as i32);
+        let label = device_name(
+            item.as_ptr().cast_mut(),
+            labels,
+            name.as_mut_ptr(),
+            name.len() as i32,
+        );
         append_label(targets, CStr::from_ptr(label).to_bytes());
     }
     if list.len() > 6 {
@@ -2128,10 +2310,9 @@ pub unsafe extern "C" fn electrical_specification(o: *mut Json) -> bool {
         && strcmp(entity_group(p, o), c"wires".as_ptr().cast_mut()) == 0
     {
         let draft: *mut Json = copy(o);
-        let mut a: *mut Json = null_mut::<Json>();
-        let mut b: *mut Json = null_mut::<Json>();
         let labels: *mut Json = switch_labels(p, text(o, c"levelId".as_ptr().cast_mut()));
-        endpoints(p, o, &raw mut a, &raw mut b);
+        let [a, b] = endpoints(PlanRef::from_raw(p), PlanRef::from_raw(o))
+            .map(|item| item.as_ptr().cast_mut());
         let mut from: [i8; 64] = [0; 64];
         let mut to: [i8; 64] = [0; 64];
         let mut length0: [i8; 64] = [0; 64];
@@ -2856,14 +3037,58 @@ mod circuit_tests {
     }
 
     #[test]
+    fn switch_targets_are_resolved_before_editing_light_sets_or_devices() {
+        let lib = json::Owned::from_bytes(
+            br#"{"items":{
+          "switch":{"electrical":{"kind":"switch","mod":"D"}},
+          "lamp":{"lights":[{}]}}}"#,
+        )
+        .unwrap();
+        let mut plan = json::Owned::from_bytes(
+            br#"{"objects":[
+          {"id":"a","catalogId":"switch","levelId":"L","x":0},
+          {"id":"b","catalogId":"lamp","levelId":"L","x":24,"props":{"on":false}},
+          {"id":"c","catalogId":"lamp","levelId":"U","x":10}
+        ],"wires":[{"from":"a","to":"b"},{"from":"a","to":"c"}],
+        "settings":{"electrical":{"lightSet":"set"}},"lightSets":[{"id":"set"}]}"#,
+        )
+        .unwrap();
+        let edit = |plan: PlanRef<'_>| {
+            SwitchChange::new(lib.view(), plan, plan.field(c"objects").at(0)).unwrap()
+        };
+        let labels = labels_for_switches(lib.view(), plan.view(), Some(c"L"));
+        assert_eq!(labels.view().text(c"a"), c"SD");
+        let original = plan.view().field(c"objects").stamp(0);
+        edit(plan.view()).apply(plan.edit());
+        assert!(current_light_set(plan.view()).field(c"on").flag(c"b"));
+        assert!(current_light_set(plan.view())
+            .field(c"on")
+            .field(c"c")
+            .is_null());
+        assert_eq!(original, plan.view().field(c"objects").stamp(0));
+        edit(plan.view()).apply(plan.edit());
+        assert!(!current_light_set(plan.view()).field(c"on").flag(c"b"));
+        plan.edit().unset(c"lightSets");
+        edit(plan.view()).apply(plan.edit());
+        let lights = plan.view().field(c"objects");
+        assert!(lights.at(1).field(c"props").flag(c"on"));
+        assert!(lights.at(2).field(c"props").is_null());
+    }
+
+    #[test]
     fn wire_trimming_keeps_endpoints_when_symbols_overlap() {
         let (a, b) = (v(0.0, 0.0), v(24.0, 0.0));
-        let mut line = wire_path(a, b, 0.0);
-        assert_eq!(trim_path(&mut line, a, b, 2.0, 3.0), 20);
+        let shape = WireShape {
+            samples: wire_path(a, b, 0.),
+            radii: [2., 3.],
+            ends: [a, b],
+        };
+        let line = shape.trimmed();
+        assert_eq!(line.len(), 20);
         assert_eq!((line[0].x, line[19].x), (2.0, 21.0));
         let mut curve = wire_path(a, b, 2.0);
         assert_eq!(curve[12].y, 24.0);
-        assert_eq!(trim_path(&mut curve, a, b, 100.0, 100.0), 25);
+        assert_eq!(visible_samples(&curve, [a, b], [100., 100.]), 0..25);
         assert_eq!((curve[0].x, curve[24].x), (0.0, 24.0));
     }
 

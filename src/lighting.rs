@@ -1,100 +1,125 @@
 use crate::gl::{self, fixed::*};
 use crate::*;
-unsafe fn active_set(p: *mut Json) -> *mut Json {
-    return find_id(
-        get(p, c"lightSets".as_ptr().cast_mut()),
-        text(
-            get(settings(p), c"electrical".as_ptr().cast_mut()),
-            c"lightSet".as_ptr().cast_mut(),
-        ),
-    );
+pub(crate) fn current_light_set(plan: PlanRef<'_>) -> PlanRef<'_> {
+    plan.field(c"lightSets")
+        .find_id(plan.settings().field(c"electrical").text(c"lightSet"))
 }
 
+unsafe fn active_set(p: *mut Json) -> *mut Json {
+    // SAFETY: the caller keeps the document live.
+    current_light_set(unsafe { PlanRef::from_raw(p) })
+        .as_ptr()
+        .cast_mut()
+}
+
+pub(crate) fn provides_light(lib: PlanRef<'_>, item: PlanRef<'_>) -> bool {
+    catalog_definition(lib, item).field(c"lights").count() > 0
+        || item.field(c"props").field(c"lightSources").count() > 0
+}
+
+/// # Safety
+/// The item and active catalog are readable.
 #[no_mangle]
 pub unsafe extern "C" fn has_lights(o: *mut Json) -> bool {
-    return count(get(
-        definition(scene_library(), o),
-        c"lights".as_ptr().cast_mut(),
-    )) > 0
-        || count(get(
-            get(o, c"props".as_ptr().cast_mut()),
-            c"lightSources".as_ptr().cast_mut(),
-        )) > 0;
+    unsafe {
+        provides_light(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(o),
+        )
+    }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LightState {
+    pub(crate) on: bool,
+    pub(crate) brightness: f64,
+}
+
+impl LightState {
+    pub(crate) fn read(set: PlanRef<'_>, item: PlanRef<'_>) -> Self {
+        let (on, percent) = if set.is_null() {
+            let props = item.field(c"props");
+            let id = item.text(c"catalogId");
+            let fire = id == c"fx-wood-stove"
+                || id
+                    .to_bytes()
+                    .windows(b"fx-fireplace-".len())
+                    .any(|s| s == b"fx-fireplace-");
+            (
+                (!fire || props.option(c"fire", true)) && props.option(c"on", true),
+                props.number(c"brightness", 100.),
+            )
+        } else {
+            (
+                set.field(c"on").flag(item.id()),
+                set.field(c"brightness").number(item.id(), 100.),
+            )
+        };
+        Self {
+            on,
+            brightness: clamp(percent, 0., 1000.) * 0.01,
+        }
+    }
+}
+
+/// # Safety
+/// The drawing and item are readable. Optional brightness has one
+/// writable double and is independent of both trees.
 #[no_mangle]
 pub unsafe extern "C" fn light_state(p: *mut Json, o: *mut Json, brightness: *mut f64) -> bool {
-    let set: *mut Json = active_set(p);
-    let props: *mut Json = get(o, c"props".as_ptr().cast_mut());
-    if !brightness.is_null() {
-        (*brightness) = clamp(
-            if !set.is_null() {
-                number(get(set, c"brightness".as_ptr().cast_mut()), id(o), 100.0f64)
-            } else {
-                number(props, c"brightness".as_ptr().cast_mut(), 100.0f64)
-            },
-            0.0f64,
-            1000.0f64,
-        ) * 0.01f64;
-    }
-    if !set.is_null() {
-        return flag(get(set, c"on".as_ptr().cast_mut()), id(o));
-    }
-    if (is(
-        o,
-        c"catalogId".as_ptr().cast_mut(),
-        c"fx-wood-stove".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || !strstr(
-            text(o, c"catalogId".as_ptr().cast_mut()),
-            c"fx-fireplace-".as_ptr().cast_mut(),
+    // SAFETY: copy both scalar values before writing to the caller.
+    let state = unsafe {
+        LightState::read(
+            current_light_set(PlanRef::from_raw(p)),
+            PlanRef::from_raw(o),
         )
-        .is_null()
-    {
-        return (option(props, c"fire".as_ptr().cast_mut(), true) as i32) != 0
-            && (option(props, c"on".as_ptr().cast_mut(), true) as i32) != 0;
+    };
+    if !brightness.is_null() {
+        unsafe { brightness.write(state.brightness) };
     }
-    return option(props, c"on".as_ptr().cast_mut(), true);
+    state.on
 }
 
+pub(crate) fn change_light(
+    mut owner: PlanEdit<'_>,
+    key: Option<&std::ffi::CStr>,
+    on: i32,
+    percent: f64,
+) {
+    let value = round(clamp(percent, 0., 1000.));
+    if let Some(key) = key {
+        if on >= 0 {
+            owner.ensure_object(c"on").set_flag(key, on != 0);
+        }
+        if percent >= 0. {
+            owner.ensure_object(c"brightness").set_number(key, value);
+        }
+    } else {
+        let mut props = owner.ensure_object(c"props");
+        if on >= 0 {
+            props.set_flag(c"on", on != 0);
+        }
+        if percent >= 0. {
+            props.set_number(c"brightness", value);
+        }
+    }
+}
+
+/// # Safety
+/// The drawing and device are live. The caller can edit the active
+/// light set or, if none is selected, the device itself.
 #[no_mangle]
 pub unsafe extern "C" fn set_light_state(p: *mut Json, o: *mut Json, on: i32, percent: f64) {
-    let set: *mut Json = active_set(p);
-    let props: *mut Json = if !set.is_null() {
-        null_mut::<Json>()
+    // SAFETY: the device may be a detached inspector draft. Do not create
+    // overlapping mutable views of the drawing and one of its children.
+    let set = unsafe { current_light_set(PlanRef::from_raw(p)) }
+        .as_ptr()
+        .cast_mut();
+    if set.is_null() {
+        change_light(unsafe { PlanEdit::from_raw(o) }, None, on, percent);
     } else {
-        ensure(o, c"props".as_ptr().cast_mut(), OBJECT)
-    };
-    if on >= 0 {
-        setbool(
-            if !set.is_null() {
-                ensure(set, c"on".as_ptr().cast_mut(), OBJECT)
-            } else {
-                props
-            },
-            if !set.is_null() {
-                id(o)
-            } else {
-                c"on".as_ptr().cast_mut()
-            },
-            on != 0,
-        );
-    }
-    if percent >= 0.0f64 {
-        setnum(
-            if !set.is_null() {
-                ensure(set, c"brightness".as_ptr().cast_mut(), OBJECT)
-            } else {
-                props
-            },
-            if !set.is_null() {
-                id(o)
-            } else {
-                c"brightness".as_ptr().cast_mut()
-            },
-            round(clamp(percent, 0.0f64, 1000.0f64)),
-        );
+        let key = unsafe { PlanRef::from_raw(o) }.id().to_owned();
+        change_light(unsafe { PlanEdit::from_raw(set) }, Some(&key), on, percent);
     }
 }
 
