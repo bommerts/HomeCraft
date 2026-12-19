@@ -1701,7 +1701,7 @@ fn ensure_room_row(
 /// # Safety
 /// The graph owns a writable array of n rooms. The supplied edit is
 /// exclusive. No FaceView or tag reference can overlap the write.
-unsafe fn bind_room(
+pub(crate) unsafe fn bind_room(
     faces: *mut Faces,
     index: i32,
     level: &CStr,
@@ -3625,7 +3625,7 @@ fn apply_room_label(mut tag: PlanEdit, mut draft: PlanEdit, profile: PlanRef, de
     }
 }
 
-struct RoomTarget {
+pub(crate) struct RoomTarget {
     drawing: DrawingMark,
     view: ViewMark,
     index: i32,
@@ -3635,6 +3635,25 @@ struct RoomTarget {
 }
 
 impl RoomTarget {
+    pub(crate) fn capture(drawing: PlanRef, faces: FaceView, index: i32) -> Option<Self> {
+        let mark = DrawingMark::capture()?;
+        if !mark.matches(drawing) {
+            return None;
+        }
+        let room = faces.room(index)?;
+        if !room.tag.is_null() && drawing.field(c"roomTags").child_index(room.tag).is_none() {
+            return None;
+        }
+        Some(Self {
+            drawing: mark,
+            view: ViewMark::capture(),
+            index,
+            tag: room.tag,
+            center: room.label,
+            stamp: Self::stamp(drawing),
+        })
+    }
+
     fn stamp(drawing: PlanRef) -> u64 {
         [
             c"levels",
@@ -3651,7 +3670,7 @@ impl RoomTarget {
     /// # Safety
     /// The active drawing and its current room graph can be read on this
     /// thread. Do not use a saved address to locate an earlier graph.
-    unsafe fn current(&self) -> bool {
+    pub(crate) unsafe fn current(&self) -> bool {
         if !self.drawing.current() || !self.view.current() {
             return false;
         }
@@ -3861,25 +3880,11 @@ impl RoomInspector {
         index: i32,
         level_number: i32,
     ) -> Option<Self> {
-        let mark = DrawingMark::capture()?;
         let drawing = lookup.plan;
-        if !mark.matches(drawing) {
-            return None;
-        }
+        let target = RoomTarget::capture(drawing, faces, index)?;
         let library = lookup.library;
         let room = faces.room(index)?;
         let tag = drawing.field(c"roomTags").resolve_child(room.tag);
-        if !room.tag.is_null() && tag.is_null() {
-            return None;
-        }
-        let target = RoomTarget {
-            drawing: mark,
-            view: ViewMark::capture(),
-            index,
-            tag: room.tag,
-            center: room.label,
-            stamp: RoomTarget::stamp(drawing),
-        };
         let levels = drawing.field(c"levels");
         let level = levels.at(level_number);
         if level.is_null() {

@@ -8675,6 +8675,17 @@ static int convert_chair_rail(HWND h) {
     inspector_change(h, 1, L"35 in");
     return IDOK;
 }
+static int add_door_during_conversion(HWND h) {
+    inspector_page(h, L"Convert Molding");
+    inspector_change(h, 1, L"12 in");
+    Json *door = create(plan(), "openings", NULL);
+    setstr(door, "wallId", id(at(get(plan(), "walls"), 0)));
+    setstr(door, "kind", "door");
+    setnum(door, "offset", 72);
+    setnum(door, "width", 32);
+    setnum(door, "height", 80);
+    return IDOK;
+}
 static int convert_blank(HWND h) {
     inspector_page(h, L"Convert Molding");
     inspector_choose(h, 0, L"Blank molding");
@@ -8704,6 +8715,16 @@ static void convert_trim_commands(void) {
     expect_inspector(L"Make Room Molding", NULL);
     command(MOLD_ROOM_PATH);
     CHECK(before == json_stamp(0, plan()) && app.doc.current == step);
+    int openings = count(get(plan(), "openings"));
+    bool had_openings = get(plan(), "openings") != NULL;
+    expect_inspector(L"Make Room Molding", add_door_during_conversion);
+    command(MOLD_ROOM_PATH);
+    CHECK(count(get(plan(), "openings")) == openings + 1 && !count(get(plan(), "moldingPolylines")));
+    CHECK(app.doc.current == step && count(get(tag, "moldingList")) == 3);
+    remove_at(get(plan(), "openings"), openings);
+    if (!had_openings)
+        unset(plan(), "openings");
+    CHECK(before == json_stamp(0, plan()));
     expect_inspector(L"Make Room Molding", convert_chair_rail);
     command(MOLD_ROOM_PATH);
     Json *line = at(get(plan(), "moldingPolylines"), 0), *item = at(get(line, "items"), 0);

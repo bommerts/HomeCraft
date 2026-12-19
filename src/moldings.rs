@@ -1629,25 +1629,6 @@ pub unsafe extern "C" fn molding_totals(
     rows.into_raw()
 }
 
-unsafe fn make_path(
-    p: *mut Json,
-    l: *mut Json,
-    q: *mut Json,
-    closed: bool,
-    height: f64,
-    item: *mut Json,
-) -> *mut Json {
-    let o: *mut Json = create(p, c"moldingPolylines".as_ptr().cast_mut(), id(l));
-    setnum(o, c"height".as_ptr().cast_mut(), height);
-    put(o, c"pts".as_ptr().cast_mut(), q);
-    setbool(o, c"closed".as_ptr().cast_mut(), closed);
-    let items: *mut Json = ensure(o, c"items".as_ptr().cast_mut(), ARRAY);
-    if !item.is_null() {
-        push(items, copy(item));
-    }
-    return o;
-}
-
 unsafe fn tag_of(p: *mut Json, l: *mut Json, r: *mut Room) -> *mut Json {
     if (*r).tag.is_null() && p == plan() && l == floor_data() {
         {
@@ -1667,6 +1648,146 @@ unsafe fn tag_of(p: *mut Json, l: *mut Json, r: *mut Room) -> *mut Json {
     return (*r).tag;
 }
 
+const PATHS: &CStr = c"moldingPolylines";
+
+fn add_path(
+    mut drawing: PlanEdit,
+    level: &CStr,
+    points: json::Owned,
+    closed: bool,
+    height: f64,
+    item: Option<json::Owned>,
+    flip: bool,
+) -> Option<i32> {
+    let index = drawing.view().field(PATHS).count();
+    let mut path = drawing.append_entity(PATHS, Some(level));
+    if path.view().is_null() {
+        return None;
+    }
+    path.set_number(c"height", height);
+    path.replace(c"pts", points);
+    path.set_flag(c"closed", closed);
+    let mut list = path.require_array(c"items");
+    if let Some(item) = item {
+        list.append_owned(item);
+    }
+    if flip {
+        path.set_flag(c"flip", true);
+    }
+    Some(index)
+}
+
+/// Room conversion may create many separate paths. Resolve all fragments
+/// before changing the drawing or removing the course from the room.
+struct RoomPaths {
+    paths: json::Owned,
+    remaining: Option<json::Owned>,
+    level: CString,
+}
+
+impl RoomPaths {
+    fn prepare(
+        source: MoldingSource,
+        level: PlanRef,
+        graph: FaceView,
+        index: i32,
+        height: f64,
+        choice: i32,
+    ) -> Option<Self> {
+        let drawing = source.drawing;
+        let room = graph.room(index)?;
+        let tag = drawing.field(c"roomTags").resolve_child(room.tag);
+        let paths = drawing.field(PATHS);
+        if level.is_null()
+            || !height.is_finite()
+            || (!paths.is_null() && paths.kind() != ARRAY)
+            || (!room.tag.is_null() && tag.is_null())
+        {
+            return None;
+        }
+        let mut list = source.room(tag);
+        let floor = TrimFloor::new(source.library, drawing, level.id(), graph, false);
+        if graph.boundary_edges(index).iter().any(|&half| {
+            graph.directed(half).is_none() || floor.edges[half as usize / 2].wall.is_null()
+        }) {
+            return None;
+        }
+        let z = floor_adjustment(tag) + height;
+        let (bottom, top, item) = if choice < 0 {
+            (z, z + 1., None)
+        } else {
+            let tags = drawing.field(c"roomTags");
+            if !tags.is_null() && tags.kind() != ARRAY {
+                return None;
+            }
+            let section = source.section(
+                list.view().at(choice),
+                floor.placement(index, level.num(c"height")),
+            )?;
+            let mut item = list.edit().take_slot(choice)?;
+            item.edit().set_number(c"vOffset", 0.);
+            (section.bottom, section.top, Some(item))
+        };
+        let parts = floor.room_runs(index, bottom, top).paths();
+        if parts.is_empty()
+            || (paths.count() as usize).checked_add(parts.len())? > i32::MAX as usize / 2
+        {
+            return None;
+        }
+        let mut draft = json::Owned::empty_object();
+        for (points, closed) in parts {
+            let q = owned_ring(points);
+            let flip = closed && ring_signed_area(q.view()) < 0.;
+            let copy = match item.as_ref() {
+                Some(v) => Some(v.view().duplicate()?),
+                None => None,
+            };
+            add_path(draft.edit(), level.id(), q, closed, z, copy, flip)?;
+        }
+        let mut paths = json::Owned::empty_array();
+        if !draft.edit().field(PATHS).swap_contents(&mut paths) {
+            return None;
+        }
+        Some(Self {
+            paths,
+            remaining: item.map(|_| list),
+            level: level.id().to_owned(),
+        })
+    }
+
+    /// # Safety
+    /// The detection data and drawing are exclusively writable and are
+    /// the same ones supplied to prepare. No graph borrow may overlap.
+    unsafe fn apply(
+        self,
+        mut drawing: PlanEdit,
+        faces: *mut Faces,
+        index: i32,
+    ) -> Option<std::ops::Range<i32>> {
+        let target = if self.remaining.is_some() {
+            Some(unsafe { bind_room(faces, index, &self.level, &mut drawing) }?)
+        } else {
+            None
+        };
+        let mut paths = drawing.require_array(PATHS);
+        let first = paths.view().count();
+        paths.append_rows(self.paths);
+        let end = paths.view().count();
+        if first == end {
+            return None;
+        }
+        if let (Some(row), Some(list)) = (target, self.remaining) {
+            let mut tag = drawing.field(c"roomTags").into_at(row);
+            tag.replace(c"moldingList", list);
+            tag.unset(c"moldings");
+        }
+        Some(first..end)
+    }
+}
+
+/// # Safety
+/// The caller owns exclusive drawing and graph access. The optional
+/// level must refer to this drawing. Returned paths belong to the drawing.
 #[no_mangle]
 pub unsafe extern "C" fn molding_room_path(
     p: *mut Json,
@@ -1676,62 +1797,31 @@ pub unsafe extern "C" fn molding_room_path(
     height: f64,
     choice: i32,
 ) -> *mut Json {
-    if index < 0 || index >= (*faces).n {
-        return null_mut::<Json>();
-    }
-    let room: *mut Room = (*faces).room.offset(index as isize);
-    let drawing = PlanRef::from_raw(p);
-    let mut list = room_trim(
-        PlanRef::from_raw(scene_library().data),
-        drawing,
-        drawing.field(c"roomTags").resolve_child((*room).tag),
-    );
-    let item = list.edit().at(choice).as_mut_ptr();
-    let mut s: Scene = Scene {
-        lib: scene_library(),
-        plan: p,
-        level: l,
-        faces: faces,
-        room: index,
-        ..Default::default()
+    let (library, drawing, faces_view) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            FaceView::from_raw(faces),
+        )
     };
-    let z: f64 = room_floor_offset((*room).tag) + height;
-    let floor = TrimFloor::from_scene(&s, false);
-    let r = if item.is_null() && choice < 0 {
-        floor.room_runs(index, z, z + 1.)
-    } else {
-        let source = MoldingSource::new(floor.library, drawing);
-        let Some(x) = source.section(
-            list.view().at(choice),
-            floor.placement(index, PlanRef::from_raw(l).num(c"height")),
-        ) else {
-            return null_mut();
-        };
-        floor.room_runs(index, x.bottom, x.top)
+    let level = drawing.field(c"levels").resolve_child(l);
+    let Some(batch) = RoomPaths::prepare(
+        MoldingSource::new(library, drawing),
+        level,
+        faces_view,
+        index,
+        height,
+        choice,
+    ) else {
+        return null_mut();
     };
-    if !item.is_null() {
-        list.edit().at(choice).set_number(c"vOffset", 0.);
-    }
-    let mut result: *mut Json = null_mut();
-    for (points, closed) in r.paths() {
-        let q = owned_ring(points);
-        let flip = closed && ring_signed_area(q.view()) < 0.;
-        let line = make_path(p, l, q.into_raw(), closed, z, item);
-        if flip {
-            setbool(line, c"flip".as_ptr().cast_mut(), true);
-        }
-        if result.is_null() {
-            result = line;
-        }
-    }
-    if !item.is_null() && !result.is_null() {
-        let tag: *mut Json = tag_of(p, l, room);
-        list.edit().take_slot(choice);
-        let mut tag = PlanEdit::from_raw(tag);
-        tag.replace(c"moldingList", list);
-        tag.unset(c"moldings");
-    }
-    return result;
+    // SAFETY: all views of the graph and drawing ended above. No messages
+    // or callbacks occur between preparing and installing these paths.
+    let mut drawing = unsafe { PlanEdit::from_raw(p) };
+    let Some(added) = (unsafe { batch.apply(drawing.reborrow(), faces, index) }) else {
+        return null_mut();
+    };
+    drawing.field(PATHS).at(added.start).as_mut_ptr()
 }
 
 fn profile_kind(pr: PlanRef) -> i32 {
@@ -3509,12 +3599,32 @@ unsafe fn selected_room() -> i32 {
     };
 }
 
+fn can_edit_trim(library: PlanRef, drawing: PlanRef, faces: FaceView, index: i32) -> bool {
+    let Some(room) = faces.room(index) else {
+        return false;
+    };
+    let tag = drawing.field(c"roomTags").resolve_child(room.tag);
+    let locks = drawing.field(c"layerLocks");
+    (room.tag.is_null() || !tag.is_null())
+        && !locks.flag(c"rooms")
+        && !locks.flag(c"moldings")
+        && !group_locked(library, drawing, c"roomTags", tag)
+}
+
+/// # Safety
+/// The editor's room graph, drawing and library stay readable.
 unsafe fn can_trim(index: i32) -> bool {
-    return (index >= 0
-        && index < app().faces.get().n
-        && !layer_locked(c"rooms".as_ptr().cast_mut())
-        && !layer_locked(c"moldings".as_ptr().cast_mut())
-        && !item_locked((*app().faces.get().room.offset(index as isize)).tag));
+    if !editor_available() {
+        return false;
+    }
+    unsafe {
+        can_edit_trim(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            FaceView::from_raw(app().faces.as_ptr()),
+            index,
+        )
+    }
 }
 
 #[no_mangle]
@@ -4450,226 +4560,292 @@ pub unsafe extern "C" fn trim_specification(o: *mut Json) -> bool {
     return true;
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
 struct MoldingChoice {
-    pub options: *mut Json,
-    pub current: *mut Json,
+    options: InspectorChoices,
+    current: std::cell::Cell<i32>,
 }
-unsafe extern "C" fn conversion_height(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
-    let d: *mut MoldingChoice = context as *mut MoldingChoice;
-    if get(edits, c"source".as_ptr().cast_mut()).is_null() {
-        return;
+
+impl MoldingChoice {
+    fn select(&self, mut changes: PlanEdit) -> bool {
+        if !changes.view().has(c"source") {
+            return false;
+        }
+        let id = changes.view().text(c"source");
+        let Some(Some((choice, height))) = self.options.find(id, |row| {
+            if row.is_null() {
+                return None;
+            }
+            Some((
+                row.number(c"source", -1.) as i32,
+                row.has(c"height").then(|| row.num(c"height")),
+            ))
+        }) else {
+            return false;
+        };
+        if self.current.replace(choice) == choice {
+            return false;
+        }
+        if let Some(height) = height {
+            changes.set_number(c"height", height);
+            return true;
+        }
+        false
     }
-    let option0: *mut Json = find_id((*d).options, text(edits, c"source".as_ptr().cast_mut()));
-    if option0.is_null() || option0 == (*d).current {
+}
+
+unsafe extern "C" fn conversion_height(h: *mut c_void, edits: *mut Json, token: *mut c_void) {
+    let Some(state) = InspectorContext::<MoldingChoice>::lookup(token) else {
         return;
+    };
+    let Some(ui) = InspectorUpdate::for_edit(h, edits, token) else {
+        return;
+    };
+    if ui.edit(|changes| state.select(changes)) == Some(true) {
+        ui.refresh(c"height");
     }
-    (*d).current = option0;
-    if !get(option0, c"height".as_ptr().cast_mut()).is_null() {
-        setnum(
-            edits,
-            c"height".as_ptr().cast_mut(),
-            num(option0, c"height".as_ptr().cast_mut()),
-        );
-        refresh_inspector_field(h, c"height".as_ptr().cast_mut());
+}
+
+fn trim_obstacles(drawing: PlanRef) -> u64 {
+    [
+        c"openings",
+        c"objects",
+        PATHS,
+        c"layerLocks",
+        c"objectLayers",
+    ]
+    .into_iter()
+    .fold(0, |seed, key| drawing.field(key).stamp(seed))
+}
+
+struct ConversionDialog {
+    target: RoomTarget,
+    obstacles: u64,
+    choices: std::rc::Rc<MoldingChoice>,
+    draft: json::Owned,
+}
+
+impl ConversionDialog {
+    fn prepare(source: MoldingSource, level: PlanRef, faces: FaceView, index: i32) -> Option<Self> {
+        let target = RoomTarget::capture(source.drawing, faces, index)?;
+        let floor = TrimFloor::new(source.library, source.drawing, level.id(), faces, false);
+        let course = Course::room(&floor, index, level.num(c"height"));
+        let tag = course.owner();
+        let mut rows = json::Owned::empty_array();
+        let list = source.room(tag);
+        for (i, item) in list.view().children().enumerate() {
+            let Some(x) = source.section(item, course.placement()) else {
+                continue;
+            };
+            if course.runs(&x).pieces.is_empty() {
+                continue;
+            }
+            let kind = MoldingKind::named(item.text(c"type")).label();
+            let name = source.profile(item.text(c"profile")).text(c"label");
+            let label = bounded_label(&[kind, c" - ", name], 255);
+            let key = CString::new(i.to_string()).expect("course index");
+            let mut option = named_choice(&key, &label);
+            option
+                .edit()
+                .set_number(c"height", x.z - floor_adjustment(tag));
+            option.edit().set_number(c"source", i as f64);
+            rows.edit().append_owned(option);
+        }
+        rows.edit()
+            .append_owned(named_choice(c"blank", c"Blank molding"));
+        let first = rows.view().at(0);
+        let mut draft = json::Owned::empty_object();
+        draft.edit().set_text(c"source", first.id());
+        draft.edit().set_number(c"height", first.num(c"height"));
+        let current = std::cell::Cell::new(first.number(c"source", -1.) as i32);
+        let choices = std::rc::Rc::new(MoldingChoice {
+            options: InspectorChoices::new(rows),
+            current,
+        });
+        Some(Self {
+            target,
+            obstacles: trim_obstacles(source.drawing),
+            choices,
+            draft,
+        })
+    }
+
+    /// # Safety
+    /// Run on the editor thread with an active drawing. No drawing view
+    /// is retained while the inspector or one of its callbacks runs.
+    unsafe fn edit(mut self) -> Option<(i32, f64)> {
+        let mut fields = InspectorFields::default();
+        let page = wide_str!("Convert Molding");
+        fields
+            .add(page, c"source", wide_str!("Convert molding"), CHOICE)
+            .shared_items(&self.choices.options);
+        fields
+            .add(
+                page,
+                c"height",
+                wide_str!("Height above room floor"),
+                DISTANCE,
+            )
+            .range(0., -600., 1200.);
+        let token = InspectorContext::register(self.choices.clone())?;
+        let ui = Inspector {
+            context: token.token(),
+            on_edit: Some(conversion_height),
+            ..Default::default()
+        };
+        if !unsafe {
+            fields.edit_using(wide_str!("Make Room Molding Polyline"), &mut self.draft, ui)
+        } || !unsafe { self.target.current() }
+            || self.obstacles != trim_obstacles(unsafe { PlanRef::from_raw(plan()) })
+        {
+            return None;
+        }
+        let chosen = self
+            .choices
+            .options
+            .find(self.draft.view().text(c"source"), |row| {
+                (!row.is_null()).then(|| row.number(c"source", -1.) as i32)
+            })??;
+        Some((chosen, self.draft.view().num(c"height")))
     }
 }
 
 unsafe fn convert_room(idx: i32) {
-    if !can_trim(idx) {
+    if !unsafe { can_trim(idx) } {
         notice(wide_ptr!(
             "Select an unlocked room and check the Rooms and Moldings layers."
         ));
         return;
     }
-    let p: *mut Json = plan();
-    let tag: *mut Json = (*app().faces.get().room.offset(idx as isize)).tag;
-    let list: *mut Json = room_moldings(scene_library(), p, tag);
-    let rows: *mut Json = node(ARRAY);
-    let mut s: Scene = Scene {
-        lib: scene_library(),
-        plan: p,
-        level: floor_data(),
-        faces: app().faces.as_ptr(),
-        room: idx,
-        ..Default::default()
-    };
-    let floor = TrimFloor::from_scene(&s, false);
-    let source = MoldingSource::new(floor.library, floor.drawing);
-    let placement = floor.placement(idx, PlanRef::from_raw(s.level).num(c"height"));
-    for (i, entry) in PlanRef::from_raw(list).children().enumerate() {
-        let i = i as i32;
-        let Some(x) = source.section(entry, placement) else {
-            continue;
-        };
-        if floor.room_runs(idx, x.bottom, x.top).pieces.is_empty() {
-            continue;
-        }
-        let item = entry.as_ptr().cast_mut();
-        let mut key: [i8; 32] = [0; 32];
-        let mut label: [i8; 256] = [0; 256];
-        snprintf(
-            &raw mut key as *mut i8,
-            size_of::<[i8; 32]>(),
-            c"%d".as_ptr().cast_mut(),
-            i,
-        );
-        snprintf(
-            &raw mut label as *mut i8,
-            size_of::<[i8; 256]>(),
-            c"%s - %s".as_ptr().cast_mut(),
-            MoldingKind::named(PlanRef::from_raw(item).text(c"type"))
-                .label()
-                .as_ptr()
-                .cast_mut(),
-            source
-                .profile(entry.text(c"profile"))
-                .text(c"label")
-                .as_ptr()
-                .cast_mut(),
-        );
-        let row: *mut Json = list_row(rows, &raw mut label as *mut i8, null_mut::<i8>());
-        setstr(row, c"id".as_ptr().cast_mut(), &raw mut key as *mut i8);
-        setnum(
-            row,
-            c"height".as_ptr().cast_mut(),
-            x.z - room_floor_offset(tag),
-        );
-        setnum(row, c"source".as_ptr().cast_mut(), i as f64);
-    }
-    setstr(
-        list_row(rows, c"Blank molding".as_ptr().cast_mut(), null_mut::<i8>()),
-        c"id".as_ptr().cast_mut(),
-        c"blank".as_ptr().cast_mut(),
-    );
-    let opt: *mut Json = node(OBJECT);
-    setstr(opt, c"source".as_ptr().cast_mut(), id(at(rows, 0)));
-    setnum(
-        opt,
-        c"height".as_ptr().cast_mut(),
-        num(at(rows, 0), c"height".as_ptr().cast_mut()),
-    );
-    let mut ctx: MoldingChoice = MoldingChoice {
-        options: rows,
-        current: at(rows, 0),
-    };
-    let mut fields: [Setting; 2] = [
-        Setting {
-            page: wide_ptr!("Convert Molding"),
-            path: c"source".as_ptr().cast_mut(),
-            label: wide_ptr!("Convert molding"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: rows,
-        },
-        Setting {
-            page: wide_ptr!("Convert Molding"),
-            path: c"height".as_ptr().cast_mut(),
-            label: wide_ptr!("Height above room floor"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -600i32 as f64,
-            max: 1200.0f64,
-            ..Default::default()
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Make Room Molding Polyline"),
-        target: opt,
-        fields: &raw mut fields as *mut Setting,
-        count: ((size_of::<[Setting; 2]>() / size_of::<Setting>()) as i32),
-        context: &raw mut ctx as *mut c_void,
-        on_edit: Some(conversion_height),
-        ..Default::default()
-    };
-    if inspect_settings(&raw mut ui) {
-        let start: i32 = count(get(p, c"moldingPolylines".as_ptr().cast_mut()));
-        let choice: *mut Json = find_id(rows, text(opt, c"source".as_ptr().cast_mut()));
-        let item: i32 = number(choice, c"source".as_ptr().cast_mut(), -1i32 as f64) as i32;
-        let path: *mut Json = molding_room_path(
-            p,
-            floor_data(),
-            app().faces.as_ptr(),
+    let dialog = unsafe {
+        ConversionDialog::prepare(
+            MoldingSource::new(
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(plan()),
+            ),
+            PlanRef::from_raw(floor_data()),
+            FaceView::from_raw(app().faces.as_ptr()),
             idx,
-            num(opt, c"height".as_ptr().cast_mut()),
-            item,
-        );
-        if !path.is_null() {
-            select_one(path);
-            let paths: *mut Json = get(p, c"moldingPolylines".as_ptr().cast_mut());
-            {
-                let mut j: i32 = start + 1;
-                while j < count(paths) {
-                    toggle_selection(at(paths, j));
-                    j += 1;
-                }
-            }
-            changed(true);
+        )
+    };
+    let Some((choice, height)) = dialog.and_then(|d| unsafe { d.edit() }) else {
+        return;
+    };
+    if !unsafe { can_trim(idx) } {
+        return;
+    }
+    let faces = app().faces.as_ptr();
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let level = drawing.view().field(c"levels").at(app().level.get());
+    let data = unsafe { PlanRef::from_raw(scene_library().data) };
+    let batch = RoomPaths::prepare(
+        MoldingSource::new(data, drawing.view()),
+        level,
+        unsafe { FaceView::from_raw(faces) },
+        idx,
+        height,
+        choice,
+    );
+    let Some(added) =
+        batch.and_then(|batch| unsafe { batch.apply(drawing.reborrow(), faces, idx) })
+    else {
+        notice(wide_ptr!("No visible molding runs at this height."));
+        return;
+    };
+    let mut paths = drawing.field(PATHS);
+    for (i, row) in added.enumerate() {
+        let path = paths.at(row).as_mut_ptr();
+        if i == 0 {
+            unsafe { select_one(path) };
         } else {
-            notice(wide_ptr!("No visible molding runs at this height."));
+            unsafe { toggle_selection(path) };
         }
     }
-    drop(opt);
-    drop(rows);
-    drop(list);
+    unsafe { changed(true) };
 }
 
-unsafe fn line_profile() -> *mut Json {
-    let mut name: *mut i8 = text(app().tool_options.get(), c"profile".as_ptr().cast_mut());
-    if (*name) == 0 {
-        name = c"board-1x4".as_ptr().cast_mut();
+fn draw_path(
+    mut drawing: PlanEdit,
+    library: PlanRef,
+    options: PlanRef,
+    level_slot: i32,
+    a: V,
+    b: V,
+    closed: bool,
+) -> Option<i32> {
+    if drawing.view().field(c"layerLocks").flag(c"moldings") {
+        return None;
     }
-    let pr: *mut Json = profile_by_id(scene_library(), name);
-    let profile = PlanRef::from_raw(pr);
-    MoldingKind::named(profile.text(c"kind"))
-        .item(profile, profile.num(c"size"), 0.)
-        .into_raw()
+    let level = drawing.view().field(c"levels").at(level_slot);
+    if level.is_null() || ![a.x, a.y, b.x, b.y].iter().all(|x| x.is_finite()) {
+        return None;
+    }
+    let level = level.id().to_owned();
+    let points = if closed {
+        if (a.x - b.x).abs() < 1. || (a.y - b.y).abs() < 1. {
+            return None;
+        }
+        let (x0, x1) = (fmin(a.x, b.x), fmax(a.x, b.x));
+        let (y0, y1) = (fmin(a.y, b.y), fmax(a.y, b.y));
+        owned_ring([v(x0, y0), v(x1, y0), v(x1, y1), v(x0, y1)])
+    } else {
+        if dist(a, b) < 1. {
+            return None;
+        }
+        owned_ring([a, b])
+    };
+    let name = options.text(c"profile");
+    let profile = MoldingSource::new(library, drawing.view()).profile(if name.is_empty() {
+        c"board-1x4"
+    } else {
+        name
+    });
+    let item = MoldingKind::named(profile.text(c"kind")).item(profile, profile.num(c"size"), 0.);
+    add_path(
+        drawing.reborrow(),
+        &level,
+        points,
+        closed,
+        0.,
+        Some(item),
+        false,
+    )
 }
 
-unsafe fn create_molding(q: *mut Json, closed: bool) {
-    let item: *mut Json = line_profile();
-    let o: *mut Json = make_path(plan(), floor_data(), copy(q), closed, 0.0f64, item);
-    drop(item);
-    select_one(o);
-    changed(true);
-}
-
+/// # Safety
+/// The editor owns an editable drawing and independent tool options.
 #[no_mangle]
 pub unsafe extern "C" fn molding_draw(a: V, b: V) -> bool {
-    let closed: bool = app().variant.get() == MOLD_PATH;
-    if !closed && app().variant.get() != MOLD_LINE {
+    if !editor_available() {
         return false;
     }
-    if ((layer_locked(c"moldings".as_ptr().cast_mut()) as i32) != 0
-        || (if (closed as i32) != 0 {
-            ((fabs(a.x - b.x) < 1.0f64 || fabs(a.y - b.y) < 1.0f64) as i32)
-        } else {
-            ((dist(a, b) < 1.0f64) as i32)
-        }) != 0)
-    {
-        return true;
+    let closed = match app().variant.get() {
+        MOLD_PATH => true,
+        MOLD_LINE => false,
+        _ => return false,
+    };
+    let (mut drawing, library, options) = unsafe {
+        (
+            PlanEdit::from_raw(plan()),
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(app().tool_options.get()),
+        )
+    };
+    if let Some(index) = draw_path(
+        drawing.reborrow(),
+        library,
+        options,
+        app().level.get(),
+        a,
+        b,
+        closed,
+    ) {
+        let path = drawing.field(PATHS).at(index).as_mut_ptr();
+        unsafe {
+            select_one(path);
+            changed(true);
+        }
     }
-    let q: *mut Json = node(ARRAY);
-    if closed {
-        let x0: f64 = fmin(a.x, b.x);
-        let y0: f64 = fmin(a.y, b.y);
-        let x1: f64 = fmax(a.x, b.x);
-        let y1: f64 = fmax(a.y, b.y);
-        push(q, point(v(x0, y0)));
-        push(q, point(v(x1, y0)));
-        push(q, point(v(x1, y1)));
-        push(q, point(v(x0, y1)));
-    } else {
-        push(q, point(a));
-        push(q, point(b));
-    }
-    create_molding(q, closed);
-    drop(q);
-    return true;
+    true
 }
 
 unsafe fn change_profile(
@@ -5009,6 +5185,61 @@ mod tests {
         let other = json::Owned::empty_object();
         let stale = make(other.view());
         assert!(stale.room_runs(0, 0., 4.).pieces.is_empty());
+        let level = json::Owned::from_bytes(br#"{"id":"L","height":96}"#).unwrap();
+        assert!(RoomPaths::prepare(
+            MoldingSource::new(PlanRef::empty(), other.view()),
+            level.view(),
+            FaceView::detected(&faces),
+            0,
+            12.,
+            -1
+        )
+        .is_none());
+        let built = RoomPaths::prepare(
+            MoldingSource::new(PlanRef::empty(), original.view()),
+            level.view(),
+            FaceView::detected(&faces),
+            0,
+            12.,
+            -1,
+        )
+        .unwrap();
+        assert_eq!(built.paths.view().count(), 1);
+        assert!(built.paths.view().at(0).flag(c"closed"));
+        assert!(original.view().field(PATHS).is_null());
+    }
+
+    #[test]
+    fn drawing_a_path_checks_storage_locks_and_finite_coordinates() {
+        let mut plan =
+            json::Owned::from_bytes(br#"{"levels":[{"id":"L"}],"moldingPolylines":"bad"}"#)
+                .unwrap();
+        let draw = |plan: &mut json::Owned, q: V| {
+            draw_path(
+                plan.edit(),
+                PlanRef::empty(),
+                PlanRef::empty(),
+                0,
+                v(0., 0.),
+                q,
+                true,
+            )
+        };
+        let before = plan.view().stamp(0);
+        assert!(draw(&mut plan, v(4., 4.)).is_none());
+        assert_eq!(plan.view().stamp(0), before);
+        plan.edit().unset(PATHS);
+        plan.edit().replace_object(c"layerLocks");
+        plan.edit().field(c"layerLocks").set_flag(c"moldings", true);
+        assert!(draw(&mut plan, v(4., 4.)).is_none());
+        plan.edit().unset(c"layerLocks");
+        assert!(draw(&mut plan, v(f64::NAN, 4.)).is_none());
+        assert!(draw(&mut plan, v(4., 0.5)).is_none());
+        assert_eq!(draw(&mut plan, v(4., 4.)), Some(0));
+        let path = plan.view().field(PATHS).at(0);
+        assert_eq!(path.field(c"pts").count(), 4);
+        assert!(path.flag(c"closed"));
+        assert_eq!(path.field(c"items").count(), 1);
     }
 
     #[test]
