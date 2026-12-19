@@ -448,6 +448,27 @@ impl SessionContext {
         (self.0.device.dc.as_ptr(), self.0.rc.as_ptr())
     }
 
+    /// Hold exclusive drawing access while creating, binding or dropping
+    /// XR framebuffer names. Never let a new or offscreen context inherit
+    /// names that belonged to an old session.
+    pub(crate) fn frame(&self) -> Option<Frame> {
+        // The last XR owner can also drop during thread-local teardown.
+        let context = ACTIVE
+            .try_with(|active| active.try_borrow().ok()?.clone())
+            .ok()??;
+        if !Rc::ptr_eq(&context, &self.0) {
+            return None;
+        }
+        let access = Access::begin(Activity::Drawing)?;
+        if !context.bind() {
+            return None;
+        }
+        Some(Frame {
+            context,
+            _access: access,
+        })
+    }
+
     pub(crate) fn bind(&self) -> bool {
         let Some(access) = Access::begin(Activity::Switching) else {
             return false;

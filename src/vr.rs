@@ -1,6 +1,7 @@
 use crate::gl::{self, fixed::*};
 use crate::*;
 use std::mem::transmute;
+use std::rc::Rc;
 fn turn(p: V3, yaw: f64) -> V3 {
     let c: f64 = cos(yaw);
     let s: f64 = sin(yaw);
@@ -163,17 +164,198 @@ function_table!(Runtime, "xr", {
     LocateSpace: unsafe extern "C" fn(*mut c_void, *mut c_void, i64, *mut XrSpaceLocation) -> i32,
 });
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+/// Swapchains are children of the OpenXR session. A pair of eyes is
+/// published only after both image lists and GL targets are ready.
 struct Eye {
-    pub chain: *mut c_void,
-    pub images: [XrSwapchainImageOpenGLKHR; 16],
-    pub count: u32,
-    pub buffer: u32,
-    pub depth: u32,
-    pub width: i32,
-    pub height: i32,
+    chain: std::ptr::NonNull<c_void>,
+    images: Box<[u32]>,
+    target: EyeTarget,
+    width: i32,
+    height: i32,
 }
+
+/// These names belong to one WGL context. The session and this owner
+/// keep the same context pinned even across nested driver callbacks.
+struct EyeTarget {
+    context: Rc<gl::SessionContext>,
+    gl: Graphics,
+    buffer: u32,
+    depth: u32,
+}
+
+impl EyeTarget {
+    /// # Safety
+    /// The entry points must belong to the given context and remain
+    /// loaded until its targets are dropped. This owner is thread bound.
+    unsafe fn create(
+        context: Rc<gl::SessionContext>,
+        gl: Graphics,
+        width: i32,
+        height: i32,
+    ) -> Option<Self> {
+        let mut target = Self {
+            context,
+            gl,
+            buffer: 0,
+            depth: 0,
+        };
+        // End the frame before the target on failure. Its destructor can
+        // then reacquire the context to clean up even a single GL name.
+        let _frame = target.context.frame()?;
+        unsafe {
+            (gl.GenFramebuffers)(1, &raw mut target.buffer);
+            (gl.GenRenderbuffers)(1, &raw mut target.depth);
+        }
+        if target.buffer == 0 || target.depth == 0 {
+            return None;
+        }
+        // SAFETY: the frame excludes other paint operations. Both names
+        // came from the matching driver and dimensions are bounded.
+        unsafe {
+            (gl.BindRenderbuffer)(RB as u32, target.depth);
+            (gl.RenderbufferStorage)(RB as u32, DEPTH24 as u32, width, height);
+            (gl.BindRenderbuffer)(RB as u32, 0);
+            (gl.BindFramebuffer)(FB as u32, target.buffer);
+            (gl.FramebufferRenderbuffer)(FB as u32, DEPTH as u32, RB as u32, target.depth);
+            (gl.BindFramebuffer)(FB as u32, 0);
+        }
+        Some(target)
+    }
+}
+
+impl Drop for EyeTarget {
+    fn drop(&mut self) {
+        // If the driver no longer accepts this context, its destructor
+        // will release its private GL names. Never use a different one.
+        let Some(_frame) = self.context.frame() else {
+            return;
+        };
+        // SAFETY: the target cannot be dropped while a framebuffer
+        // binding borrows it. Each nonzero name is owned exactly once.
+        unsafe {
+            if self.buffer != 0 {
+                (self.gl.DeleteFramebuffers)(1, &raw mut self.buffer);
+            }
+            if self.depth != 0 {
+                (self.gl.DeleteRenderbuffers)(1, &raw mut self.depth);
+            }
+        }
+    }
+}
+
+/// Only a successful, non-timeout wait permits an image release.
+/// The runtime keeps an unready image until its session is destroyed.
+struct WaitedImage<'a> {
+    eye: &'a Eye,
+    runtime: &'a Runtime,
+    index: u32,
+    pending: bool,
+}
+
+impl<'a> WaitedImage<'a> {
+    /// # Safety
+    /// The leased viewer has begun a frame. The runtime and swapchain
+    /// must belong to its live session for the entire borrow.
+    unsafe fn acquire(runtime: &'a Runtime, eye: &'a Eye) -> Option<Self> {
+        let mut acquire = XrSwapchainImageAcquireInfo {
+            type_: XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO,
+            ..Default::default()
+        };
+        let mut index = 0;
+        let acquired = unsafe {
+            (runtime.AcquireSwapchainImage)(eye.chain.as_ptr(), &raw mut acquire, &raw mut index)
+        };
+        if acquired < 0 {
+            return None;
+        }
+        let mut wait = XrSwapchainImageWaitInfo {
+            type_: XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO,
+            timeout: i64::MAX,
+            next: null_mut(),
+        };
+        let status = unsafe { (runtime.WaitSwapchainImage)(eye.chain.as_ptr(), &raw mut wait) };
+        const XR_TIMEOUT_EXPIRED: i32 = 1;
+        if status < 0 || status == XR_TIMEOUT_EXPIRED {
+            return None;
+        }
+        let image = Self {
+            eye,
+            runtime,
+            index,
+            pending: true,
+        };
+        // Session loss pending also completes a wait. Return the image
+        // before ending the session, even if no rendering can take place.
+        if status != 0 || acquired != 0 {
+            return None;
+        }
+        Some(image)
+    }
+
+    fn release(&mut self) -> bool {
+        if !std::mem::take(&mut self.pending) {
+            return false;
+        }
+        let mut info = XrSwapchainImageReleaseInfo {
+            type_: XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO,
+            ..Default::default()
+        };
+        // SAFETY: the wait succeeded, the eye still belongs to the leased
+        // viewer and no attachment can coexist with this mutable borrow.
+        unsafe { (self.runtime.ReleaseSwapchainImage)(self.eye.chain.as_ptr(), &raw mut info) >= 0 }
+    }
+
+    fn bind(&self) -> Option<BoundEye<'_>> {
+        if !self.pending {
+            return None;
+        }
+        let &texture = self.eye.images.get(self.index as usize)?;
+        if texture == 0 {
+            return None;
+        }
+        let target = &self.eye.target;
+        let frame = target.context.frame()?;
+        let gl = target.gl;
+        // SAFETY: a live frame pins the owning context. The checked
+        // texture belongs to the waited image until BoundEye is dropped.
+        unsafe {
+            (gl.BindFramebuffer)(FB as u32, target.buffer);
+            (gl.FramebufferTexture2D)(FB as u32, COLOR0 as u32, 3553, texture, 0);
+        }
+        let binding = BoundEye { frame, image: self };
+        // SAFETY: the attachment is still current and pins its context.
+        if unsafe { (gl.CheckFramebufferStatus)(FB as u32) } != COMPLETE as u32 {
+            return None;
+        }
+        Some(binding)
+    }
+}
+
+impl Drop for WaitedImage<'_> {
+    fn drop(&mut self) {
+        if self.pending {
+            self.release();
+        }
+    }
+}
+
+struct BoundEye<'a> {
+    frame: gl::Frame,
+    image: &'a WaitedImage<'a>,
+}
+
+impl Drop for BoundEye<'_> {
+    fn drop(&mut self) {
+        let gl = self.image.eye.target.gl;
+        // SAFETY: the frame excludes a context change through the final
+        // detach. The image cannot be released before these calls finish.
+        unsafe {
+            (gl.FramebufferTexture2D)(FB as u32, COLOR0 as u32, 3553, 0, 0);
+            (gl.BindFramebuffer)(FB as u32, 0);
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Default)]
 struct Hand {
@@ -200,8 +382,8 @@ struct Viewer {
     pub select: *mut c_void,
     pub squeeze: *mut c_void,
     gl: Option<Graphics>,
-    context: Option<gl::SessionContext>,
-    pub eyes: [Eye; 2],
+    context: Option<Rc<gl::SessionContext>>,
+    eyes: Option<[Eye; 2]>,
     pub hands: [Hand; 2],
     pub origin: HeadOrigin,
     pub lift: f64,
@@ -479,7 +661,7 @@ unsafe fn graphics(vr: &mut Viewer, resolve: Resolve) -> bool {
     };
     let (major, minor) = context.version();
     let (dc, rc) = context.handles();
-    vr.context = Some(context);
+    vr.context = Some(Rc::new(context));
     if ((u64::from(major) << 48) | (u64::from(minor) << 32)) < req.minApiVersionSupported {
         return false;
     }
@@ -528,96 +710,113 @@ unsafe fn graphics(vr: &mut Viewer, resolve: Resolve) -> bool {
     return true;
 }
 
-unsafe fn init_eyes(vr: &mut Viewer) -> bool {
-    let mut views: [XrViewConfigurationView; 2] = [
-        XrViewConfigurationView {
-            type_: XR_TYPE_VIEW_CONFIGURATION_VIEW,
-            ..Default::default()
-        },
-        XrViewConfigurationView {
-            type_: XR_TYPE_VIEW_CONFIGURATION_VIEW,
-            ..Default::default()
-        },
-    ];
-    let mut count: u32 = 0u32;
-    if ((vr.runtime().EnumerateViewConfigurationViews)(
-        vr.instance,
-        vr.system,
-        XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
-        2u32,
-        &raw mut count,
-        &raw mut views as *mut XrViewConfigurationView,
-    ) < 0
-        || count != 2u32)
-    {
-        return false;
-    }
-    let mut formats: [i64; 128] = [0; 128];
-    if ((vr.runtime().EnumerateSwapchainFormats)(
-        vr.session,
-        (((size_of::<[i64; 128]>() / size_of::<i64>()) as i32) as u32),
-        &raw mut count,
-        &raw mut formats as *mut i64,
-    ) < 0
-        || count > (((size_of::<[i64; 128]>() / size_of::<i64>()) as i32) as u32))
-    {
-        return false;
-    }
-    let formats = &formats[..count as usize];
-    let format = if formats.contains(&(SRGB8_ALPHA8 as i64)) {
-        SRGB8_ALPHA8 as i64
-    } else if formats.contains(&32856) {
-        32856
-    } else {
-        return false;
-    };
+/// # Safety
+/// The runtime has a live session and the supplied graphics procedures
+/// belong to its pinned WGL context. No other frame is active.
+unsafe fn init_eyes(vr: &Viewer) -> Option<[Eye; 2]> {
     let xr = vr.runtime();
-    let gl = vr.graphics();
-    for (eye, view) in vr.eyes.iter_mut().zip(views) {
-        eye.width = view.recommendedImageRectWidth.clamp(1, 4096) as i32;
-        eye.height = view.recommendedImageRectHeight.clamp(1, 4096) as i32;
-        let mut info = XrSwapchainCreateInfo {
-            type_: XR_TYPE_SWAPCHAIN_CREATE_INFO,
-            next: null_mut(),
-            createFlags: 0,
-            usageFlags: 1,
-            format,
-            sampleCount: 1,
-            width: eye.width as u32,
-            height: eye.height as u32,
-            faceCount: 1,
-            arraySize: 1,
-            mipCount: 1,
-        };
-        if (xr.CreateSwapchain)(vr.session, &raw mut info, &raw mut eye.chain) < 0 {
-            return false;
-        }
-        for image in &mut eye.images {
-            image.type_ = XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_KHR;
-        }
-        if (xr.EnumerateSwapchainImages)(
-            eye.chain,
-            eye.images.len() as u32,
-            &raw mut eye.count,
-            eye.images.as_mut_ptr().cast(),
-        ) < 0
-            || !(1..=eye.images.len()).contains(&(eye.count as usize))
-        {
-            return false;
-        }
-        (gl.GenFramebuffers)(1, &raw mut eye.buffer);
-        (gl.GenRenderbuffers)(1, &raw mut eye.depth);
-        if eye.depth == 0 || eye.buffer == 0 {
-            return false;
-        }
-        (gl.BindRenderbuffer)(RB as u32, eye.depth);
-        (gl.RenderbufferStorage)(RB as u32, DEPTH24 as u32, eye.width, eye.height);
-        (gl.BindRenderbuffer)(RB as u32, 0);
-        (gl.BindFramebuffer)(FB as u32, eye.buffer);
-        (gl.FramebufferRenderbuffer)(FB as u32, DEPTH as u32, RB as u32, eye.depth);
-        (gl.BindFramebuffer)(FB as u32, 0);
+    let mut views = [XrViewConfigurationView {
+        type_: XR_TYPE_VIEW_CONFIGURATION_VIEW,
+        ..Default::default()
+    }; 2];
+    let mut count = 0;
+    if unsafe {
+        (xr.EnumerateViewConfigurationViews)(
+            vr.instance,
+            vr.system,
+            XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
+            views.len() as u32,
+            &raw mut count,
+            views.as_mut_ptr(),
+        )
+    } < 0
+        || count as usize != views.len()
+    {
+        return None;
     }
-    true
+    let mut formats = [0i64; 128];
+    if unsafe {
+        (xr.EnumerateSwapchainFormats)(
+            vr.session,
+            formats.len() as u32,
+            &raw mut count,
+            formats.as_mut_ptr(),
+        )
+    } < 0
+    {
+        return None;
+    }
+    let formats = formats.get(..count as usize)?;
+    let format = [i64::from(SRGB8_ALPHA8), 32856]
+        .into_iter()
+        .find(|format| formats.contains(format))?;
+    let [left, right] = views;
+    // SAFETY: both eyes are set up under the same viewer lease. If the
+    // second fails, the first target drops before session destruction.
+    unsafe {
+        Some([
+            create_eye(vr, left, format)?,
+            create_eye(vr, right, format)?,
+        ])
+    }
+}
+
+/// # Safety
+/// Called only by init_eyes with the runtime's view and selected format.
+unsafe fn create_eye(vr: &Viewer, view: XrViewConfigurationView, format: i64) -> Option<Eye> {
+    let context = vr.context.as_ref()?.clone();
+    let xr = vr.runtime();
+    let width = view.recommendedImageRectWidth.clamp(1, 4096) as i32;
+    let height = view.recommendedImageRectHeight.clamp(1, 4096) as i32;
+    let mut info = XrSwapchainCreateInfo {
+        type_: XR_TYPE_SWAPCHAIN_CREATE_INFO,
+        next: null_mut(),
+        createFlags: 0,
+        usageFlags: 1,
+        format,
+        sampleCount: 1,
+        width: width as u32,
+        height: height as u32,
+        faceCount: 1,
+        arraySize: 1,
+        mipCount: 1,
+    };
+    let mut chain = null_mut();
+    if unsafe { (xr.CreateSwapchain)(vr.session, &raw mut info, &raw mut chain) } < 0 {
+        return None;
+    }
+    let chain = std::ptr::NonNull::new(chain)?;
+    let mut images = [XrSwapchainImageOpenGLKHR {
+        type_: XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_KHR,
+        ..Default::default()
+    }; 16];
+    let mut count = 0;
+    // SAFETY: OpenXR dispatches the base headers according to their GL
+    // type tags. The writable capacity is the length of the actual array.
+    if unsafe {
+        (xr.EnumerateSwapchainImages)(
+            chain.as_ptr(),
+            images.len() as u32,
+            &raw mut count,
+            images.as_mut_ptr().cast(),
+        )
+    } < 0
+    {
+        return None;
+    }
+    let images = images.get(..count as usize)?;
+    if images.is_empty() {
+        return None;
+    }
+    let images = images.iter().map(|image| image.image).collect();
+    let target = unsafe { EyeTarget::create(context, vr.graphics(), width, height) }?;
+    Some(Eye {
+        chain,
+        images,
+        target,
+        width,
+        height,
+    })
 }
 
 const HAND_PATH: [*mut i8; 2] = [
@@ -969,77 +1168,49 @@ fn marker(vr: &Viewer) {
     });
 }
 
+fn eye_view(origin: HeadOrigin, view: &XrView, width: i32, height: i32) -> HeadView {
+    let mut head = transform(origin, view.pose);
+    head.left = tan(f64::from(view.fov.angleLeft));
+    head.right = tan(f64::from(view.fov.angleRight));
+    head.top = tan(f64::from(view.fov.angleUp));
+    head.down = tan(f64::from(view.fov.angleDown));
+    head.width = width;
+    head.height = height;
+    head
+}
+
+/// # Safety
+/// The caller holds an active stereo frame, the viewer lease and the
+/// drawing on the editor thread. The runtime cannot unload during a draw.
 unsafe fn submit_eye(
     vr: &Viewer,
     eye: &Eye,
     view: &XrView,
-    projection: &mut XrCompositionLayerProjectionView,
-) -> bool {
-    let mut image: u32 = 0;
-    let mut acquire: XrSwapchainImageAcquireInfo = XrSwapchainImageAcquireInfo {
-        type_: XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO,
-        ..Default::default()
-    };
-    let mut wait: XrSwapchainImageWaitInfo = XrSwapchainImageWaitInfo {
-        type_: XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO,
-        next: null_mut::<c_void>(),
-        timeout: 9223372036854775807i64,
-    };
-    let mut release: XrSwapchainImageReleaseInfo = XrSwapchainImageReleaseInfo {
-        type_: XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO,
-        ..Default::default()
-    };
-    if (vr.runtime().AcquireSwapchainImage)(eye.chain, &raw mut acquire, &raw mut image) < 0
-        || (vr.runtime().WaitSwapchainImage)(eye.chain, &raw mut wait) != 0
+) -> Option<XrCompositionLayerProjectionView> {
+    let xr = vr.xr.as_ref()?;
+    let mut image = unsafe { WaitedImage::acquire(xr, eye) }?;
     {
-        return false;
-    }
-    // A nested callback may run any time after acquisition. Pin the
-    // context through framebuffer detachment and return each waited image.
-    let Some(frame) = gl::Frame::begin() else {
-        (vr.runtime().ReleaseSwapchainImage)(eye.chain, &raw mut release);
-        return false;
-    };
-    (vr.graphics().BindFramebuffer)(FB as u32, eye.buffer);
-    if image < eye.count {
-        (vr.graphics().FramebufferTexture2D)(
-            FB as u32,
-            COLOR0 as u32,
-            3553u32,
-            eye.images[image as usize].image,
-            0,
-        );
-    }
-    let ok: bool = (image < eye.count
-        && (vr.graphics().CheckFramebufferStatus)(FB as u32) == (COMPLETE as u32));
-    if ok {
-        let mut head: HeadView = transform(vr.origin, view.pose);
-        head.left = tan(view.fov.angleLeft as f64);
-        head.right = tan(view.fov.angleRight as f64);
-        head.top = tan(view.fov.angleUp as f64);
-        head.down = tan(view.fov.angleDown as f64);
-        head.width = eye.width;
-        head.height = eye.height;
-        draw_view(&frame, Some(head));
+        let bound = image.bind()?;
+        let head = eye_view(vr.origin, view, eye.width, eye.height);
+        unsafe { draw_view(&bound.frame, Some(head)) };
         marker(vr);
         glFlush();
-        *projection = XrCompositionLayerProjectionView {
-            type_: XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW,
-            next: null_mut::<c_void>(),
-            pose: view.pose,
-            fov: view.fov,
-            ..Default::default()
-        };
-        projection.subImage.swapchain = eye.chain;
-        projection.subImage.imageRect.extent = XrExtent2Di {
-            width: eye.width,
-            height: eye.height,
-        };
     }
-    (vr.graphics().FramebufferTexture2D)(FB as u32, COLOR0 as u32, 3553u32, 0u32, 0);
-    (vr.graphics().BindFramebuffer)(FB as u32, 0u32);
-    return ((vr.runtime().ReleaseSwapchainImage)(eye.chain, &raw mut release) >= 0
-        && (ok as i32) != 0);
+    if !image.release() {
+        return None;
+    }
+    let mut out = XrCompositionLayerProjectionView {
+        type_: XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW,
+        pose: view.pose,
+        fov: view.fov,
+        ..Default::default()
+    };
+    out.subImage.swapchain = eye.chain.as_ptr();
+    out.subImage.imageRect.extent = XrExtent2Di {
+        width: eye.width,
+        height: eye.height,
+    };
+    Some(out)
 }
 
 fn cancel_gestures(vr: &mut Viewer) {
@@ -1051,102 +1222,166 @@ fn cancel_gestures(vr: &mut Viewer) {
     }
 }
 
-unsafe fn stereo_frame(vr: &mut Viewer) -> bool {
-    let mut state: XrFrameState = XrFrameState {
-        type_: XR_TYPE_FRAME_STATE,
-        ..Default::default()
-    };
-    let mut wait: XrFrameWaitInfo = XrFrameWaitInfo {
-        type_: XR_TYPE_FRAME_WAIT_INFO,
-        ..Default::default()
-    };
-    let mut begin: XrFrameBeginInfo = XrFrameBeginInfo {
-        type_: XR_TYPE_FRAME_BEGIN_INFO,
-        ..Default::default()
-    };
-    if (vr.runtime().WaitFrame)(vr.session, &raw mut wait, &raw mut state) < 0
-        || (vr.runtime().BeginFrame)(vr.session, &raw mut begin) < 0
-    {
-        return false;
+/// A begun frame owns the viewer until the runtime has received its
+/// matching end. An interrupted draw submits no partial projection.
+struct StereoFrame<'a> {
+    viewer: &'a mut Viewer,
+    state: XrFrameState,
+    open: bool,
+}
+
+type StereoPair = [XrCompositionLayerProjectionView; 2];
+
+impl<'a> StereoFrame<'a> {
+    /// # Safety
+    /// The session is running under a ViewerLease. Its instance, world
+    /// and runtime cannot be destroyed before the frame ends.
+    unsafe fn begin(viewer: &'a mut Viewer) -> Option<Self> {
+        let xr = viewer.runtime();
+        let mut state = XrFrameState {
+            type_: XR_TYPE_FRAME_STATE,
+            ..Default::default()
+        };
+        let mut wait = XrFrameWaitInfo {
+            type_: XR_TYPE_FRAME_WAIT_INFO,
+            ..Default::default()
+        };
+        let mut begin = XrFrameBeginInfo {
+            type_: XR_TYPE_FRAME_BEGIN_INFO,
+            ..Default::default()
+        };
+        if unsafe { (xr.WaitFrame)(viewer.session, &raw mut wait, &raw mut state) } < 0 {
+            return None;
+        }
+        if unsafe { (xr.BeginFrame)(viewer.session, &raw mut begin) } < 0 {
+            return None;
+        }
+        Some(Self {
+            viewer,
+            state,
+            open: true,
+        })
     }
-    let mut projection: [XrCompositionLayerProjectionView; 2] =
-        [XrCompositionLayerProjectionView::default(); 2];
-    let mut submitted = false;
-    let mut ok: bool = true;
-    if state.shouldRender != 0 {
-        let mut views: [XrView; 2] = [
-            XrView {
-                type_: XR_TYPE_VIEW,
-                ..Default::default()
-            },
-            XrView {
-                type_: XR_TYPE_VIEW,
-                ..Default::default()
-            },
-        ];
-        let mut count: u32 = 0u32;
-        let mut tracking: XrViewState = XrViewState {
+
+    fn locate(&self) -> Result<Option<[XrView; 2]>, ()> {
+        if self.state.shouldRender == 0 || STOP_PENDING.get() {
+            return Ok(None);
+        }
+        let mut views = [XrView {
+            type_: XR_TYPE_VIEW,
+            ..Default::default()
+        }; 2];
+        let mut count = 0;
+        let mut tracking = XrViewState {
             type_: XR_TYPE_VIEW_STATE,
             ..Default::default()
         };
-        let mut info: XrViewLocateInfo = XrViewLocateInfo {
+        let mut info = XrViewLocateInfo {
             type_: XR_TYPE_VIEW_LOCATE_INFO,
-            next: null_mut::<c_void>(),
+            next: null_mut(),
             viewConfigurationType: XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
-            displayTime: state.predictedDisplayTime,
-            space: vr.world,
+            displayTime: self.state.predictedDisplayTime,
+            space: self.viewer.world,
         };
-        ok = ((vr.runtime().LocateViews)(
-            vr.session,
-            &raw mut info,
-            &raw mut tracking,
-            2u32,
-            &raw mut count,
-            &raw mut views as *mut XrView,
-        ) >= 0
-            && count == 2u32);
-        if (ok as i32) != 0 && (tracking.viewStateFlags & 3u64) == 3u64 {
-            let head: V3 = times(
-                plus(
-                    location(views[0].pose.position),
-                    location(views[1].pose.position),
-                ),
-                0.5f64,
-            );
-            poll_hands(vr, state.predictedDisplayTime, head);
-            ok = vr
-                .eyes
-                .iter()
-                .zip(&views)
-                .zip(&mut projection)
-                .all(|((eye, view), output)| submit_eye(vr, eye, view, output));
-            if ok {
-                submitted = true;
-            }
+        // SAFETY: the frame pins the session and world. View storage
+        // is initialized and the supplied capacity matches the array.
+        let result = unsafe {
+            (self.viewer.runtime().LocateViews)(
+                self.viewer.session,
+                &raw mut info,
+                &raw mut tracking,
+                views.len() as u32,
+                &raw mut count,
+                views.as_mut_ptr(),
+            )
+        };
+        if result < 0 || count as usize != views.len() {
+            return Err(());
+        }
+        Ok((tracking.viewStateFlags & 3 == 3).then_some(views))
+    }
+
+    /// # Safety
+    /// The application drawing and hand navigation are available on
+    /// this thread for the duration of this frame.
+    unsafe fn draw(&mut self) -> Result<Option<StereoPair>, ()> {
+        let Some([left, right]) = self.locate()? else {
+            return Ok(None);
+        };
+        let head = times(
+            plus(location(left.pose.position), location(right.pose.position)),
+            0.5,
+        );
+        unsafe { poll_hands(self.viewer, self.state.predictedDisplayTime, head) };
+        let [a, b] = self.viewer.eyes.as_ref().ok_or(())?;
+        if STOP_PENDING.get() {
+            return Ok(None);
+        }
+        let first = unsafe { submit_eye(self.viewer, a, &left) }.ok_or(())?;
+        if STOP_PENDING.get() {
+            return Ok(None);
+        }
+        let second = unsafe { submit_eye(self.viewer, b, &right) }.ok_or(())?;
+        Ok((!STOP_PENDING.get()).then_some([first, second]))
+    }
+
+    fn end(&mut self, mut projection: Option<StereoPair>) -> bool {
+        if !std::mem::take(&mut self.open) {
+            return false;
+        }
+        let submitted = projection.is_some();
+        if !submitted {
+            cancel_gestures(self.viewer);
+        }
+        let mut layer = XrCompositionLayerProjection {
+            type_: XR_TYPE_COMPOSITION_LAYER_PROJECTION,
+            next: null_mut(),
+            layerFlags: 0,
+            space: self.viewer.world,
+            viewCount: 2,
+            views: projection
+                .as_mut()
+                .map_or(null_mut(), |pair| pair.as_mut_ptr()),
+        };
+        let mut layers = [(&raw mut layer).cast::<XrCompositionLayerBaseHeader>()];
+        let mut end = XrFrameEndInfo {
+            type_: XR_TYPE_FRAME_END_INFO,
+            next: null_mut(),
+            displayTime: self.state.predictedDisplayTime,
+            environmentBlendMode: XR_ENVIRONMENT_BLEND_MODE_OPAQUE,
+            layerCount: u32::from(submitted),
+            layers: if submitted {
+                layers.as_mut_ptr()
+            } else {
+                null_mut()
+            },
+        };
+        // SAFETY: a complete pair, its layer and the pointer table all
+        // remain local until EndFrame returns. An omitted layer has no pointers.
+        unsafe { (self.viewer.runtime().EndFrame)(self.viewer.session, &raw mut end) >= 0 }
+    }
+}
+
+impl Drop for StereoFrame<'_> {
+    fn drop(&mut self) {
+        if self.open {
+            self.end(None);
         }
     }
-    if !submitted {
-        cancel_gestures(vr);
-    }
-    let mut layer: XrCompositionLayerProjection = XrCompositionLayerProjection {
-        type_: XR_TYPE_COMPOSITION_LAYER_PROJECTION,
-        next: null_mut::<c_void>(),
-        layerFlags: 0u64,
-        space: vr.world,
-        viewCount: 2u32,
-        views: &raw mut projection as *mut XrCompositionLayerProjectionView,
+}
+
+/// # Safety
+/// Run synchronously under a viewer lease on the editor thread. The
+/// scene, current drawing and OpenXR session are available to render.
+unsafe fn stereo_frame(viewer: &mut Viewer) -> bool {
+    let Some(mut frame) = (unsafe { StereoFrame::begin(viewer) }) else {
+        return false;
     };
-    let mut layers: [*mut XrCompositionLayerBaseHeader; 1] =
-        [&raw mut layer as *mut XrCompositionLayerBaseHeader];
-    let mut end: XrFrameEndInfo = XrFrameEndInfo {
-        type_: XR_TYPE_FRAME_END_INFO,
-        next: null_mut::<c_void>(),
-        displayTime: state.predictedDisplayTime,
-        environmentBlendMode: XR_ENVIRONMENT_BLEND_MODE_OPAQUE,
-        layerCount: u32::from(submitted),
-        layers: &raw mut layers as *mut *mut XrCompositionLayerBaseHeader,
+    let Ok(projection) = (unsafe { frame.draw() }) else {
+        // Drop submits the empty frame before the caller closes the session.
+        return false;
     };
-    return ((vr.runtime().EndFrame)(vr.session, &raw mut end) >= 0 && (ok as i32) != 0);
+    frame.end(projection)
 }
 
 #[no_mangle]
@@ -1177,18 +1412,9 @@ unsafe fn stop_session(vr: &mut Viewer) -> bool {
     if vr.running != 0 {
         (vr.runtime().RequestExitSession)(vr.session);
     }
-    if vr.context.as_ref().is_some_and(gl::SessionContext::bind) {
-        if let Some(gl) = vr.gl {
-            for eye in &mut vr.eyes {
-                if eye.buffer != 0 {
-                    (gl.DeleteFramebuffers)(1, &raw mut eye.buffer);
-                }
-                if eye.depth != 0 {
-                    (gl.DeleteRenderbuffers)(1, &raw mut eye.depth);
-                }
-            }
-        }
-    }
+    // Drop framebuffer owners while the driver and session are live.
+    // DestroySession then releases both swapchains and their images.
+    std::mem::drop(vr.eyes.take());
     if !vr.session.is_null() {
         (vr.runtime().DestroySession)(vr.session);
     }
@@ -1273,7 +1499,7 @@ pub unsafe extern "C" fn vr_tick() {
     if vr.session.is_null() {
         return;
     }
-    let mut ok = vr.context.as_ref().is_some_and(gl::SessionContext::bind);
+    let mut ok = vr.context.as_deref().is_some_and(gl::SessionContext::bind);
     'cycle1: while ok {
         let mut data: XrEventDataBuffer = XrEventDataBuffer {
             type_: XR_TYPE_EVENT_DATA_BUFFER,
@@ -1323,7 +1549,7 @@ pub unsafe extern "C" fn vr_tick() {
     if (ok as i32) != 0 && vr.running != 0 {
         ok = stereo_frame(vr);
     }
-    if !ok {
+    if !ok && !STOP_PENDING.get() {
         stop_session(vr);
         notice(wide_ptr!(
             "The headset stopped displaying the model. Check its connection and OpenXR settings."
@@ -1364,7 +1590,11 @@ unsafe fn connect_session(
         error = wide_ptr!("Start an OpenXR runtime with OpenGL support to use a VR headset.");
     } else if (vr.runtime().GetSystem)(vr.instance, &raw mut info, &raw mut vr.system) < 0 {
         error = wide_ptr!("No VR headset is available. Connect and start your headset.");
-    } else if !resolve.is_some_and(|resolve| graphics(vr, resolve)) || !init_eyes(vr) {
+    } else if !resolve.is_some_and(|resolve| graphics(vr, resolve)) {
+        error = wide_ptr!("The headset could not use this Windows OpenGL graphics driver.");
+    } else if let Some(eyes) = init_eyes(vr) {
+        vr.eyes = Some(eyes);
+    } else {
         error = wide_ptr!("The headset could not use this Windows OpenGL graphics driver.");
     }
     if !error.is_null() {

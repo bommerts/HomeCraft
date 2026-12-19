@@ -1,6 +1,12 @@
 /* Exercise OpenXR with a scripted runtime and the actual offscreen OpenGL
    renderer. Only the driver-owned framebuffer objects are simulated. */
 enum { XR_W = 160, XR_H = 112 };
+enum {
+    XR_BAD_FORMAT_COUNT = 9, XR_EMPTY_IMAGES, XR_LONG_LIST, XR_NO_DEPTH, XR_EMPTY_CHAIN,
+    XR_SHORT_VIEWS, XR_NO_ACQUIRE, XR_NO_WAIT, XR_WAIT_TIMEOUT, XR_LOSS_ON_WAIT,
+    XR_BAD_INDEX, XR_NO_TEXTURE, XR_INCOMPLETE, XR_RIGHT_EYE_FAIL, XR_RELEASE_FAIL,
+    XR_STOP_IN_DRAW, XR_STOP_IN_END, XR_END_FAIL
+};
 #define XR_HANDLE(type, value) ((type)(uintptr_t)(value))
 #define XR_DISPLAY XR_HANDLE(XrInstance, 10)
 #define XR_VIEWER XR_HANDLE(XrSession, 11)
@@ -10,7 +16,8 @@ typedef struct {
     int fail, live, session, chain_count, profile_count, actions, requested_exit;
     int stage, next_state, frame, phase, completed, acquired, released, omitted;
     bool trigger, squeeze, lost, paused, no_pose;
-    unsigned allocated, deleted, framebuffer;
+    unsigned allocated, deleted, framebuffer, texture, removed;
+    int waited, attached, detached, nested;
     V3 centers[2], right;
     uint64_t image[2];
 } XrScript;
@@ -52,6 +59,8 @@ static XrResult WINAPI mock_CreateSession(XrInstance instance, const XrSessionCr
 }
 static XrResult WINAPI mock_DestroySession(XrSession session) {
     CHECK(session == XR_VIEWER && xr.session == 1 && xr.allocated == xr.deleted && !xr.framebuffer);
+    CHECK(!xr.phase && !xr.texture && xr.attached == xr.detached);
+    CHECK(xr.waited == xr.released);
     xr.session--;
     return 0;
 }
@@ -88,7 +97,7 @@ static XrResult WINAPI mock_EnumerateSwapchainFormats(XrSession session, uint32_
     CHECK(session == XR_VIEWER && cap >= 2);
     formats[0] = GL_RGBA8;
     formats[1] = 0x8c43;
-    *n = xr.fail == 5 ? 0 : xr.fail == 8 ? 1 : 2;
+    *n = xr.fail == 5 ? 0 : xr.fail == 8 ? 1 : xr.fail == XR_BAD_FORMAT_COUNT ? cap + 1 : 2;
     return 0;
 }
 static XrResult WINAPI mock_CreateSwapchain(XrSession session, const XrSwapchainCreateInfo *info,
@@ -100,6 +109,10 @@ static XrResult WINAPI mock_CreateSwapchain(XrSession session, const XrSwapchain
     CHECK(info->arraySize == 1 && info->faceCount == 1 && info->mipCount == 1);
     if (xr.fail == 6 && xr.chain_count == 1)
         return -1;
+    if (xr.fail == XR_EMPTY_CHAIN && xr.chain_count == 1) {
+        *out = NULL;
+        return 0;
+    }
     *out = XR_HANDLE(XrSwapchain, 30 + xr.chain_count++);
     return 0;
 }
@@ -108,10 +121,10 @@ static XrResult WINAPI mock_EnumerateSwapchainImages(XrSwapchain chain, uint32_t
     int eye = (int)(uintptr_t)chain - 30;
     CHECK(eye >= 0 && eye < 2 && cap >= 3);
     XrSwapchainImageOpenGLKHR *list = (XrSwapchainImageOpenGLKHR *)images;
-    *n = 3;
+    *n = eye && xr.fail == XR_LONG_LIST ? cap + 1 : eye && xr.fail == XR_EMPTY_IMAGES ? 0 : 3;
     for (int i = 0; i < 3; i++) {
         CHECK(list[i].type == XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_KHR);
-        list[i].image = (uint32_t)(100 + eye * 10 + i);
+        list[i].image = xr.fail == XR_NO_TEXTURE ? 0 : (uint32_t)(100 + eye * 10 + i);
     }
     return 0;
 }
@@ -119,18 +132,28 @@ static XrResult WINAPI mock_AcquireSwapchainImage(XrSwapchain chain, const XrSwa
                                                   uint32_t *index) {
     CHECK(xr.phase == 2 && chain == XR_HANDLE(XrSwapchain, 30 + xr.acquired % 2));
     CHECK(info->type == XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO && xr.acquired == xr.released);
-    *index = (uint32_t)xr.frame % 3;
+    if (xr.fail == XR_NO_ACQUIRE)
+        return -1;
+    *index = xr.fail == XR_BAD_INDEX ? UINT32_MAX : (uint32_t)xr.frame % 3;
     xr.acquired++;
     return 0;
 }
 static XrResult WINAPI mock_WaitSwapchainImage(XrSwapchain chain, const XrSwapchainImageWaitInfo *info) {
     CHECK(chain && info->timeout == INT64_MAX && xr.acquired == xr.released + 1);
-    return 0;
+    if (xr.fail == XR_NO_WAIT || xr.fail == XR_WAIT_TIMEOUT)
+        return xr.fail == XR_NO_WAIT ? -1 : 1;
+    xr.waited++;
+    return xr.fail == XR_LOSS_ON_WAIT ? 3 : 0;
 }
 static XrResult WINAPI mock_ReleaseSwapchainImage(XrSwapchain chain, const XrSwapchainImageReleaseInfo *info) {
     int i = xr.released % 2;
     CHECK(chain == XR_HANDLE(XrSwapchain, 30 + i) && xr.acquired == xr.released + 1 && !xr.framebuffer);
-    CHECK(info->type == XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO);
+    CHECK(info->type == XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO && !xr.texture);
+    CHECK(xr.released + 1 == xr.waited);
+    if (xr.fail >= XR_LOSS_ON_WAIT && xr.fail <= XR_RELEASE_FAIL) {
+        xr.released++;
+        return xr.fail == XR_RELEASE_FAIL ? -1 : 0;
+    }
     GLdouble m[16];
     glGetDoublev(GL_MODELVIEW_MATRIX, m);
     xr.centers[i] =
@@ -175,7 +198,7 @@ static XrResult WINAPI mock_BeginFrame(XrSession session, const XrFrameBeginInfo
 static XrResult WINAPI mock_EndFrame(XrSession session, const XrFrameEndInfo *info) {
     CHECK(session == XR_VIEWER && xr.phase == 2 && info->displayTime == xr.frame);
     CHECK(info->environmentBlendMode == XR_ENVIRONMENT_BLEND_MODE_OPAQUE);
-    if (xr.paused || xr.lost) {
+    if (xr.paused || xr.lost || (xr.fail >= XR_SHORT_VIEWS && xr.fail <= XR_STOP_IN_DRAW)) {
         CHECK(!info->layerCount);
         xr.omitted++;
     } else {
@@ -192,13 +215,19 @@ static XrResult WINAPI mock_EndFrame(XrSession session, const XrFrameEndInfo *in
         xr.completed++;
         CHECK(xr.released == xr.completed * 2);
     }
+    if (xr.fail == XR_STOP_IN_END) {
+        CHECK(vr_stop() && vr_active() && xr.live && xr.session);
+        vr_tick();
+        CHECK(xr.phase == 2 && xr.frame == 1);
+        xr.nested++;
+    }
     xr.phase = 0;
-    return 0;
+    return xr.fail == XR_END_FAIL ? -1 : 0;
 }
 static XrResult WINAPI mock_LocateViews(XrSession session, const XrViewLocateInfo *info, XrViewState *state,
                                         uint32_t cap, uint32_t *n, XrView *views) {
     CHECK(session == XR_VIEWER && info->space == XR_STAGE && info->displayTime == xr.frame && cap >= 2);
-    *n = 2;
+    *n = xr.fail == XR_SHORT_VIEWS ? 1 : 2;
     state->viewStateFlags = xr.lost ? 1 : 3;
     for (int i = 0; i < 2; i++) {
         CHECK(views[i].type == XR_TYPE_VIEW);
@@ -297,10 +326,16 @@ static XrResult WINAPI mock_runtime(XrInstance instance, const char *name, PFN_x
 }
 static void APIENTRY mock_Generate(GLsizei n, GLuint *out) {
     CHECK(n == 1);
+    if (xr.fail == XR_NO_DEPTH && xr.allocated == 3) {
+        *out = 0;
+        return;
+    }
     *out = ++xr.allocated;
 }
 static void APIENTRY mock_Delete(GLsizei n, const GLuint *names) {
     CHECK(n == 1 && names[0] && names[0] <= xr.allocated);
+    CHECK(xr.session && !xr.framebuffer && !xr.texture && !(xr.removed & (1u << names[0])));
+    xr.removed |= 1u << names[0];
     xr.deleted++;
 }
 static void APIENTRY mock_BindFramebuffer(GLenum target, GLuint name) {
@@ -315,6 +350,12 @@ static void APIENTRY mock_FramebufferTexture2D(GLenum target, GLenum color, GLen
     CHECK(target == 0x8d40 && color == 0x8ce0 && texture == GL_TEXTURE_2D && level == 0);
     CHECK(xr.framebuffer == 1 || xr.framebuffer == 3);
     CHECK(!name || name == (GLuint)(100 + 10 * (xr.released % 2) + xr.frame % 3));
+    CHECK(!!name != !!xr.texture);
+    xr.texture = name;
+    if (name)
+        xr.attached++;
+    else
+        xr.detached++;
 }
 static void APIENTRY mock_RenderbufferStorage(GLenum target, GLenum format, GLsizei w, GLsizei h) {
     CHECK(target == 0x8d41 && format == 0x81a6 && w == XR_W && h == XR_H);
@@ -323,7 +364,16 @@ static void APIENTRY mock_FramebufferRenderbuffer(GLenum target, GLenum depth, G
     CHECK(target == 0x8d40 && depth == 0x8d00 && rb == 0x8d41 && name == xr.framebuffer + 1);
 }
 static GLenum APIENTRY mock_CheckFramebufferStatus(GLenum target) {
-    CHECK(target == 0x8d40 && xr.framebuffer);
+    CHECK(target == 0x8d40 && xr.framebuffer && xr.texture);
+    if (xr.fail == XR_STOP_IN_DRAW) {
+        CHECK(vr_stop() && vr_active() && xr.phase == 2);
+        vr_tick();
+        release_gl();
+        CHECK(xr.session && xr.texture && !xr.deleted && wglGetCurrentContext());
+        xr.nested++;
+    }
+    if (xr.fail == XR_INCOMPLETE || (xr.fail == XR_RIGHT_EYE_FAIL && xr.framebuffer == 3))
+        return 0;
     return 0x8cd5;
 }
 static PROC WINAPI mock_gl(LPCSTR name) {
@@ -380,6 +430,28 @@ static void test_stereo(void) {
         CHECK(!vr_active() && !xr.live && !xr.session && xr.allocated == xr.deleted);
         if (i == 6)
             CHECK(xr.deleted == 2);
+    }
+    for (int fail = XR_BAD_FORMAT_COUNT; fail <= XR_EMPTY_CHAIN; ++fail) {
+        xr = (XrScript){.fail = fail};
+        CHECK(vr_connect(mock_runtime, mock_gl) != NULL);
+        CHECK(!vr_active() && !xr.live && !xr.session && xr.allocated == xr.deleted);
+        CHECK(xr.deleted == (fail == XR_BAD_FORMAT_COUNT ? 0u : fail == XR_NO_DEPTH ? 3u : 2u));
+    }
+    for (int fail = XR_SHORT_VIEWS; fail <= XR_END_FAIL; ++fail) {
+        xr = (XrScript){.fail = fail, .next_state = XR_SESSION_STATE_READY};
+        app.rebuild = true;
+        CHECK(!vr_connect(mock_runtime, mock_gl) && vr_active());
+        bool nested = fail == XR_STOP_IN_DRAW || fail == XR_STOP_IN_END;
+        expect_headset_notice = !nested;
+        vr_tick();
+        CHECK(!expect_headset_notice && !vr_active() && !xr.live && !xr.session && !xr.phase);
+        CHECK(xr.requested_exit == 1 && xr.deleted == 4 && xr.nested == nested);
+        CHECK(xr.completed + xr.omitted == 1 && xr.completed == (fail >= XR_STOP_IN_END));
+        CHECK(xr.released == xr.waited && xr.attached == xr.detached);
+        bool both = fail == XR_RIGHT_EYE_FAIL || fail >= XR_STOP_IN_END;
+        CHECK(xr.acquired == (fail <= XR_NO_ACQUIRE ? 0 : both ? 2 : 1));
+        CHECK(xr.waited == (fail == XR_NO_WAIT || fail == XR_WAIT_TIMEOUT ? 0 : xr.acquired));
+        CHECK(xr.attached == (fail <= XR_NO_TEXTURE ? 0 : xr.acquired));
     }
     for (int k = 0; k < 3; k++) {
         xr = (XrScript){.fail = k ? k + 6 : 0};

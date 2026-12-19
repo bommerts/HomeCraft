@@ -380,7 +380,13 @@ void status(void) {
 void set_tool(int t) {
     activate_tool(t);
 }
+static bool expect_headset_notice;
 void notice(const wchar_t *s) {
+    if (expect_headset_notice) {
+        CHECK(!wcscmp(s, L"The headset stopped displaying the model. Check its connection and OpenXR settings."));
+        expect_headset_notice = false;
+        return;
+    }
     if (spec_result(false))
         return;
     fwprintf(stderr, L"Unexpected UI notice %ls\n", s);
