@@ -1560,14 +1560,8 @@ fn level_rows(src: Source<'_>, key: &CStr, limited: &mut bool) -> ScheduleTree {
         return tree;
     }
     let notes = key == c"note-schedule";
-    // SAFETY: the plan is live, and we own the new numbers.
-    let numbers = unsafe {
-        ScheduleTree::from_raw(if notes {
-            note_numbers(src.plan.raw())
-        } else {
-            null_mut()
-        })
-    };
+    let numbers = notes.then(|| annotation_numbers(src.plan.view()));
+    let numbers = numbers.as_ref().map_or(PlanRef::empty(), |map| map.view());
     let mut rows = tree.edit();
     let mut floors = 0;
     for l in src.plan.field(c"levels").children() {
@@ -1580,7 +1574,7 @@ fn level_rows(src: Source<'_>, key: &CStr, limited: &mut bool) -> ScheduleTree {
         let mut faces = src.faces(l);
         match key.to_bytes() {
             b"note-schedule" => {
-                notes_for_level(src, l, &faces, &mut rows, numbers.item().view());
+                notes_for_level(src, l, &faces, &mut rows, numbers);
             }
             b"furniture-schedule" => furniture_rows(src, l, &faces, &mut rows),
             b"wall-schedule" => wall_rows(src, l, &faces, &mut rows),

@@ -2448,63 +2448,27 @@ unsafe fn dimension(d: *mut Draw, a: V, b: V, offset: f64) {
     );
 }
 
+/// # Safety
+/// The draw pass must be live and the head name a terminated string.
 unsafe fn line_head(
     d: *mut Draw,
     tip: V,
     previous: V,
-    type_: *mut i8,
+    kind: *mut i8,
     scale: f64,
     ink: u32,
     weight: i32,
 ) {
-    if (*type_) == 0
-        || strcmp(type_, c"none".as_ptr().cast_mut()) == 0
-        || dist(tip, previous) < 1e-08f64
-    {
+    if kind.is_null() {
         return;
     }
-    let delta: V = mul(unit(sub(previous, tip)), scale);
-    if strcmp(type_, c"dot".as_ptr().cast_mut()) == 0 {
-        let mut dot0: [V; 16] = [V::default(); 16];
-        {
-            let mut j: i32 = 0;
-            while j < 16 {
-                dot0[j as usize] = add(
-                    tip,
-                    rotate(
-                        mul(delta, 0.22f64),
-                        ((j as f64) * 3.141592653589793f64) / 8.0f64,
-                    ),
-                );
-                j += 1;
-            }
-        }
-        path(d, &dot0, true, ink, ink, 1);
-        return;
-    }
-    if strcmp(type_, c"tick".as_ptr().cast_mut()) == 0
-        || strcmp(type_, c"slash".as_ptr().cast_mut()) == 0
-    {
-        let axis: V = rotate(mul(delta, 0.52f64), 3.141592653589793f64 / 4.0f64);
-        segment(d, sub(tip, axis), add(tip, axis), ink, weight);
-        return;
-    }
-    let mut arrow: [V; 3] = [
-        add(tip, rotate(delta, 0.34f64)),
+    let mut canvas = unsafe { PlanCanvas::bind(&mut *d) };
+    canvas.head(
         tip,
-        add(tip, rotate(delta, -0.34f64)),
-    ];
-    let open: bool = strcmp(type_, c"open".as_ptr().cast_mut()) == 0;
-    path(
-        d,
-        &arrow,
-        !open,
+        previous,
+        unsafe { CStr::from_ptr(kind) },
+        scale,
         ink,
-        if (open as i32) != 0 {
-            4294967295u32
-        } else {
-            ink
-        },
         weight,
     );
 }
@@ -3267,296 +3231,10 @@ unsafe fn draw_block(d: *mut Draw, b: *mut Json) {
     }
 }
 
+/// # Safety
+/// The editor thread owns the pass and all its drawing targets.
 unsafe fn disk_plan(d: *mut Draw, c: V, radius: f64, ink: u32, fill: u32, width: i32) {
-    if !(*d).writer.is_null() {
-        dxf_circle(
-            (*d).writer,
-            c,
-            radius,
-            0.0f64,
-            2.0f64 * 3.141592653589793f64,
-            ink,
-            fill,
-            width as f64,
-            (*d).dash,
-        );
-        return;
-    }
-    let mut q: [V; 40] = [V::default(); 40];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[V; 40]>() / size_of::<V>()) as i32)) {
-            q[i as usize] = add(
-                c,
-                rotate(
-                    v(radius, 0.0f64),
-                    ((((i * 2) as f64) * 3.141592653589793f64)
-                        / (((size_of::<[V; 40]>() / size_of::<V>()) as i32) as f64)),
-                ),
-            );
-            i += 1;
-        }
-    }
-    path(d, &q, true, ink, fill, width);
-}
-
-unsafe fn cloud_plan(d: *mut Draw, o: *mut Json, ink: u32) {
-    let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-    if count(pts) < 2 {
-        return;
-    }
-    let sign: f64 = (if polygon_signed_area(pts) > 0.0f64 {
-        (-1i32)
-    } else {
-        1
-    }) as f64;
-    let step: f64 = fmax(2.0f64, number(o, c"arc".as_ptr().cast_mut(), 15.0f64));
-    let mut budget: i32 = 8192;
-    let weight: i32 = clamp(
-        number(o, c"weight".as_ptr().cast_mut(), 1.0f64),
-        1.0f64,
-        24.0f64,
-    ) as i32;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(pts) {
-            {
-                let p: V = xy(at(pts, i));
-                let q: V = xy(at(pts, (i + 1) % count(pts)));
-                if dist(p, q) < 0.05f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if budget <= 0 {
-                    segment(d, p, q, ink, weight);
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let n: i32 = clamp(round(dist(p, q) / step), 1.0f64, budget as f64) as i32;
-                budget -= n;
-                let chord: V = mul(sub(q, p), 1.0f64 / (n as f64));
-                let normal: V = mul(perp(unit(chord)), sign);
-                {
-                    let mut k: i32 = 0;
-                    'cycle2: while k < n {
-                        {
-                            let a: V = add(p, mul(chord, k as f64));
-                            let b: V = add(a, chord);
-                            let mid: V =
-                                add(mul(add(a, b), 0.5f64), mul(normal, length(chord) * 0.32f64));
-                            let mut c: V = V::default();
-                            let mut sweep: f64 = 0.0;
-                            if !arc_geometry(a, mid, b, &raw mut c, &raw mut sweep) {
-                                {
-                                    k += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let mut curve: [V; 9] = [V::default(); 9];
-                            {
-                                let mut j: i32 = 0;
-                                while j < 9 {
-                                    curve[j as usize] =
-                                        add(c, rotate(sub(a, c), (sweep * (j as f64)) / 8.0f64));
-                                    j += 1;
-                                }
-                            }
-                            path(d, &curve, false, ink, 4294967295u32, weight);
-                        }
-                        k += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    if (*text(o, c"tag".as_ptr().cast_mut())) != 0 {
-        let label: *mut i8 = expand_text(
-            plan(),
-            text(o, c"levelId".as_ptr().cast_mut()),
-            text(o, c"tag".as_ptr().cast_mut()),
-        );
-        caption(
-            d,
-            add(xy(at(pts, 0)), v(0.0f64, -step)),
-            label,
-            px(clamp(step * 0.6f64 * tool_zoom(), 5.0f64, 200.0f64)),
-            ink,
-        );
-        free(label as *mut c_void);
-    }
-}
-
-unsafe fn north_plan(d: *mut Draw, o: *mut Json, ink: u32) {
-    let r: f64 = clamp(
-        number(o, c"size".as_ptr().cast_mut(), 48.0f64) * 0.5f64,
-        1.0f64,
-        1200.0f64,
-    );
-    let angle: f64 = (number(
-        o,
-        c"_north".as_ptr().cast_mut(),
-        num(settings(plan()), c"northAngle".as_ptr().cast_mut()),
-    ) * 3.141592653589793f64)
-        / 180.0f64;
-    let c: V = pt(o, c"at".as_ptr().cast_mut());
-    let n: V = rotate(v(0.0f64, -r), angle);
-    let e: V = perp(n);
-    let white: u32 =
-        ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32) | ((255u8 as u32) << 16));
-    let rose: bool = is(
-        o,
-        c"style".as_ptr().cast_mut(),
-        c"compass".as_ptr().cast_mut(),
-    );
-    if !is(
-        o,
-        c"style".as_ptr().cast_mut(),
-        c"simple".as_ptr().cast_mut(),
-    ) {
-        disk_plan(d, c, r * 0.72f64, ink, 4294967295u32, 1);
-    }
-    if rose {
-        let mut names: [*mut i8; 4] = [
-            c"N".as_ptr().cast_mut(),
-            c"E".as_ptr().cast_mut(),
-            c"S".as_ptr().cast_mut(),
-            c"W".as_ptr().cast_mut(),
-        ];
-        {
-            let mut i: i32 = 0;
-            while i < 4 {
-                {
-                    let axis: V = rotate(n, ((i as f64) * 3.141592653589793f64) / 2.0f64);
-                    let side: V = mul(perp(axis), 0.16f64);
-                    let mut left: [V; 3] = [c, add(c, mul(axis, 0.95f64)), sub(c, side)];
-                    let mut right: [V; 3] = [c, left[1], add(c, side)];
-                    path(d, &left, true, ink, if i != 0 { white } else { ink }, 1);
-                    path(d, &right, true, ink, if i != 0 { ink } else { white }, 1);
-                    caption(
-                        d,
-                        add(c, mul(axis, 1.22f64)),
-                        names[i as usize],
-                        px(clamp(
-                            r * tool_zoom() * (if i != 0 { 0.29f64 } else { 0.42f64 }),
-                            4.0f64,
-                            300.0f64,
-                        )),
-                        ink,
-                    );
-                }
-                i += 1;
-            }
-        }
-    } else {
-        let tip: V = add(c, n);
-        let bottom: V = sub(c, n);
-        segment(d, bottom, tip, ink, 1);
-        let mut triangle: [V; 4] = [tip, sub(c, mul(e, 0.26f64)), c, add(c, mul(e, 0.26f64))];
-        path(d, &triangle, true, ink, ink, 1);
-        caption(
-            d,
-            add(c, mul(n, 1.3f64)),
-            c"N".as_ptr().cast_mut(),
-            px(clamp(r * 0.42f64 * tool_zoom(), 4.0f64, 300.0f64)),
-            ink,
-        );
-    }
-}
-
-unsafe fn marker_plan(d: *mut Draw, o: *mut Json, ink: u32, size: f64) {
-    let c: V = pt(o, c"at".as_ptr().cast_mut());
-    let r: f64 = size / 2.0f64;
-    let white: u32 =
-        ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32) | ((255u8 as u32) << 16));
-    if is(
-        o,
-        c"style".as_ptr().cast_mut(),
-        c"level".as_ptr().cast_mut(),
-    ) {
-        let len: f64 = number(o, c"length".as_ptr().cast_mut(), size * 4.0f64);
-        let mut tri: [V; 3] = [c, add(c, v(-r, -size)), add(c, v(r, -size))];
-        path(d, &tri, true, ink, ink, 1);
-        segment(
-            d,
-            sub(c, v(len * 0.5f64, 0.0f64)),
-            add(c, v(len * 0.5f64, 0.0f64)),
-            ink,
-            1,
-        );
-    } else {
-        if !is(
-            o,
-            c"style".as_ptr().cast_mut(),
-            c"point".as_ptr().cast_mut(),
-        ) {
-            disk_plan(d, c, r, ink, white, 1);
-        }
-        if is(
-            o,
-            c"style".as_ptr().cast_mut(),
-            c"target".as_ptr().cast_mut(),
-        ) {
-            disk_plan(d, c, r * 0.42f64, ink, 4294967295u32, 1);
-        }
-        if is(
-            o,
-            c"style".as_ptr().cast_mut(),
-            c"boring".as_ptr().cast_mut(),
-        ) {
-            {
-                let mut side: i32 = 0;
-                while side < 2 {
-                    {
-                        let mut wedge: [V; 14] = [V::default(); 14];
-                        wedge[0] = c;
-                        {
-                            let mut i: i32 = 0;
-                            while i <= 12 {
-                                wedge[(i + 1) as usize] = add(
-                                    c,
-                                    rotate(
-                                        v(r, 0.0f64),
-                                        (side as f64) * 3.141592653589793f64
-                                            + ((i as f64) * 3.141592653589793f64) / 24.0f64,
-                                    ),
-                                );
-                                i += 1;
-                            }
-                        }
-                        path(d, &wedge, true, ink, ink, 1);
-                    }
-                    side += 1;
-                }
-            }
-        }
-        let mut axis: V = v(1.4f64 * r, 0.0f64);
-        {
-            let mut j: i32 = 0;
-            while j < 2 {
-                segment(d, sub(c, axis), add(c, axis), ink, 1);
-                {
-                    j += 1;
-                    axis = perp(axis)
-                };
-            }
-        }
-    }
-    let font: i32 = px(clamp(size * 0.48f64 * tool_zoom(), 5.0f64, 220.0f64));
-    let upper: *mut i8 = note_text(plan(), o);
-    let lower: *mut i8 = expand_text(
-        plan(),
-        text(o, c"levelId".as_ptr().cast_mut()),
-        text(o, c"lower".as_ptr().cast_mut()),
-    );
-    caption(d, add(c, v(0.0f64, (-size) * 1.4f64)), upper, font, ink);
-    caption(d, add(c, v(0.0f64, size)), lower, font, ink);
-    free(upper as *mut c_void);
-    free(lower as *mut c_void);
+    unsafe { PlanCanvas::bind(&mut *d) }.disk(c, radius, ink, fill, width);
 }
 
 fn outline_exit(center: V, target: V, points: &[V]) -> V {
@@ -3582,448 +3260,483 @@ fn outline_exit(center: V, target: V, points: &[V]) -> V {
     }
 }
 
-unsafe fn callout_plan(d: *mut Draw, o: *mut Json, nums: *mut Json, ink: u32, size: f64) {
-    let note: bool = is(o, c"kind".as_ptr().cast_mut(), c"note".as_ptr().cast_mut());
-    let def: *mut Json = find_id(note_types(plan()), text(o, c"type".as_ptr().cast_mut()));
-    let kind: *mut i8 = if (note as i32) != 0 {
-        (if !def.is_null() {
-            text(def, c"shape".as_ptr().cast_mut())
-        } else {
-            c"hexagon".as_ptr().cast_mut()
-        })
-    } else {
-        text(o, c"shape".as_ptr().cast_mut())
-    };
-    let mut number0: [i8; 64] = [0; 64];
-    let mut sheet: [i8; 64] = [0; 64];
-    let up: *mut i8 = note_text(plan(), o);
-    let lo: *mut i8 = expand_text(
-        plan(),
-        text(o, c"levelId".as_ptr().cast_mut()),
-        text(o, c"lower".as_ptr().cast_mut()),
-    );
-    let mut upper: *mut i8 = up;
-    let mut lower: *mut i8 = lo;
-    if note {
-        snprintf(
-            &raw mut number0 as *mut i8,
-            size_of::<[i8; 64]>(),
-            c"%.0f".as_ptr().cast_mut(),
-            num(nums, id(o)),
-        );
-        upper = &raw mut number0 as *mut i8;
-        lower = c"".as_ptr().cast_mut();
-    } else if (*text(o, c"linkPage".as_ptr().cast_mut())) != 0 {
-        let pages: *mut Json = property(plan(), c"layout.sheets".as_ptr().cast_mut());
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < count(pages) {
-                if is(o, c"linkPage".as_ptr().cast_mut(), id(at(pages, i))) {
-                    snprintf(
-                        &raw mut sheet as *mut i8,
-                        size_of::<[i8; 64]>(),
-                        c"%d".as_ptr().cast_mut(),
-                        i + 1,
-                    );
-                    lower = &raw mut sheet as *mut i8;
-                    break 'cycle1;
-                }
-                i += 1;
-            }
-        }
-    }
-    let len1: i32 = MultiByteToWideChar(65001u32, 0u32, upper, -1i32, null_mut::<u16>(), 0);
-    let len2: i32 = MultiByteToWideChar(65001u32, 0u32, lower, -1i32, null_mut::<u16>(), 0);
-    let mut w: f64 =
-        size * (0.5f64 + 0.3f64 * fmax(1.0f64, fmax(len1 as f64, len2 as f64) - 1.0f64));
-    let h: f64 = size * (if (*lower as i32) != 0 { 1.5f64 } else { 0.9f64 });
-    let center: V = pt(o, c"at".as_ptr().cast_mut());
-    let tip: V = pt(o, c"tip".as_ptr().cast_mut());
-    let mut q: [V; 40] = [V::default(); 40];
-    let mut n: i32 = 0;
-    if strcmp(kind, c"box".as_ptr().cast_mut()) == 0 {
-        footprint(center, 0.0f64, w * 2.0f64, h * 2.0f64, &raw mut q as *mut V);
-        n = 4;
-    } else if strcmp(kind, c"hexagon".as_ptr().cast_mut()) == 0 {
-        let mut hex: [V; 6] = [
-            V {
-                x: (-w) - h * 0.6f64,
-                y: 0.0f64,
-            },
-            V { x: -w, y: -h },
-            V { x: w, y: -h },
-            V {
-                x: w + h * 0.6f64,
-                y: 0.0f64,
-            },
-            V { x: w, y: h },
-            V { x: -w, y: h },
-        ];
-        {
-            let mut i: i32 = 0;
-            while i < 6 {
-                q[{
-                    let old = n;
-                    n += 1;
-                    old
-                } as usize] = add(center, hex[i as usize]);
-                i += 1;
-            }
-        }
-    } else if strcmp(kind, c"bubble".as_ptr().cast_mut()) == 0 {
-        let r: f64 = 0.9f64 * fmin(w, h);
-        {
-            let mut j: i32 = 0;
-            while j < 4 {
-                {
-                    let v0: V = v(
-                        ((if j == 0 || j == 3 { 1 } else { (-1i32) }) as f64) * (w - r),
-                        (((if j < 2 { 1 } else { (-1i32) }) as f64) * (h - r)),
-                    );
-                    {
-                        let mut k: i32 = 0;
-                        while k <= 6 {
-                            q[{
-                                let old = n;
-                                n += 1;
-                                old
-                            } as usize] = add(
-                                center,
-                                add(
-                                    v0,
-                                    rotate(
-                                        v(r, 0.0f64),
-                                        ((j as f64) + (k as f64) / 6.0f64)
-                                            * 3.141592653589793f64
-                                            * 0.5f64,
-                                    ),
-                                ),
-                            );
-                            k += 1;
-                        }
-                    }
-                }
-                j += 1;
-            }
-        }
-    } else {
-        w = fmax(w, h) * 1.02f64;
-        {
-            let mut i: i32 = 0;
-            while i < 40 {
-                q[{
-                    let old = n;
-                    n += 1;
-                    old
-                } as usize] = add(
-                    center,
-                    rotate(v(w, 0.0f64), ((i as f64) * 3.141592653589793f64) / 20.0f64),
-                );
-                i += 1;
-            }
-        }
-    }
-    if !get(o, c"hat".as_ptr().cast_mut()).is_null() {
-        let hat: f64 = num(o, c"hat".as_ptr().cast_mut());
-        let mut tri: [V; 3] = [
-            outline_exit(
-                center,
-                add(center, rotate(v(1.0f64, 0.0f64), hat - 0.62f64)),
-                &q[..n as usize],
-            ),
-            add(center, rotate(v(fmax(w, h) * 1.75f64, 0.0f64), hat)),
-            outline_exit(
-                center,
-                add(center, rotate(v(1.0f64, 0.0f64), hat + 0.62f64)),
-                &q[..n as usize],
-            ),
-        ];
-        path(d, &tri, true, ink, ink, 1);
-    }
-    path(
-        d,
-        vertex_prefix(&q, n),
-        true,
-        ink,
-        ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32) | ((255u8 as u32) << 16)),
-        1,
-    );
-    let font: i32 = px(clamp(size * tool_zoom(), 3.0f64, 512.0f64));
-    if (*lower) != 0 {
-        segment(
-            d,
-            sub(center, v(w, 0.0f64)),
-            add(center, v(w, 0.0f64)),
-            ink,
-            1,
-        );
-        caption(
-            d,
-            add(center, v(0.0f64, (-size) * 0.7f64)),
-            upper,
-            font,
-            ink,
-        );
-        caption(d, add(center, v(0.0f64, size * 0.7f64)), lower, font, ink);
-    } else {
-        caption(d, center, upper, font, ink);
-    }
-    if !get(o, c"tip".as_ptr().cast_mut()).is_null()
-        && dist(center, tip) > 1.0f64
-        && !inside(tip, &raw mut q as *mut V, n)
-    {
-        let start: V = outline_exit(center, tip, &q[..n as usize]);
-        segment(d, start, tip, ink, 1);
-        line_head(
-            d,
-            tip,
-            start,
-            if (*text(o, c"arrow".as_ptr().cast_mut()) as i32) != 0 {
-                text(o, c"arrow".as_ptr().cast_mut())
-            } else {
-                c"arrow".as_ptr().cast_mut()
-            },
-            size * 1.3f64,
-            ink,
-            1,
-        );
-    }
-    free(up as *mut c_void);
-    free(lo as *mut c_void);
+struct Annotation<'a> {
+    lib: PlanRef<'a>,
+    drawing: PlanRef<'a>,
+    item: PlanRef<'a>,
+    numbers: PlanRef<'a>,
+    ink: u32,
+    size: f64,
 }
 
-unsafe fn note_table(d: *mut Draw, o: *mut Json, nums: *mut Json, ink: u32, size: f64) {
-    let rows: *mut Json = note_rows(plan(), o, nums);
-    let mut longest: f64 = 12.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < count(rows) {
-            longest = fmax(
-                longest,
-                strlen(text(at(rows, i), c"text".as_ptr().cast_mut())) as f64,
+impl<'a> Annotation<'a> {
+    fn new(
+        lib: PlanRef<'a>,
+        drawing: PlanRef<'a>,
+        item: PlanRef<'a>,
+        numbers: PlanRef<'a>,
+    ) -> Self {
+        let ink = rgb(parse_color(item.text(c"color").to_bytes(), true).unwrap_or(0x22211e));
+        Self {
+            lib,
+            drawing,
+            item,
+            numbers,
+            ink,
+            size: clamp(item.number(c"size", 6.), 0.1, 10000.),
+        }
+    }
+    fn label(&self) -> CString {
+        note_content(self.lib, self.drawing, self.item)
+    }
+    fn field(&self, key: &CStr, default: &'static CStr) -> &'a CStr {
+        let text = self.item.text(key);
+        if text.is_empty() {
+            default
+        } else {
+            text
+        }
+    }
+    fn expand(&self, key: &CStr, default: &'static CStr) -> CString {
+        expanded_text(
+            self.drawing,
+            self.item.text(c"levelId"),
+            self.field(key, default),
+        )
+    }
+    fn weight(&self) -> i32 {
+        clamp(self.item.number(c"weight", 1.), 1., 24.) as i32
+    }
+    fn font(&self) -> i32 {
+        px(clamp(self.size * tool_zoom(), 3., 512.))
+    }
+
+    fn cloud(&self, canvas: &mut PlanCanvas<'_>) {
+        let pts = self.item.field(c"pts");
+        let n = pts.count();
+        if n < 2 {
+            return;
+        }
+        let sign = if ring_signed_area(pts) > 0. { -1. } else { 1. };
+        let step = fmax(2., self.item.number(c"arc", 15.));
+        let mut budget = 8192;
+        let weight = self.weight();
+        for i in 0..n {
+            let (p, q) = (pts.at(i).xy(), pts.at((i + 1) % n).xy());
+            let len = dist(p, q);
+            if len < 0.05 {
+                continue;
+            }
+            if budget <= 0 {
+                canvas.line(p, q, self.ink, weight);
+                continue;
+            }
+            let count = clamp(round(len / step), 1., f64::from(budget)) as i32;
+            if count == 0 {
+                continue;
+            }
+            budget -= count;
+            let chord = mul(sub(q, p), 1. / f64::from(count));
+            let normal = mul(perp(unit(chord)), sign);
+            for k in 0..count {
+                let a = add(p, mul(chord, f64::from(k)));
+                let b = add(a, chord);
+                let mid = add(mul(add(a, b), 0.5), mul(normal, length(chord) * 0.32));
+                let Some((center, sweep)) = arc_through(a, mid, b) else {
+                    continue;
+                };
+                let curve: [V; 9] = std::array::from_fn(|j| {
+                    add(center, rotate(sub(a, center), sweep * j as f64 / 8.))
+                });
+                canvas.polyline(&curve, self.ink, weight);
+            }
+        }
+        if !self.item.text(c"tag").is_empty() {
+            let font = px(clamp(step * 0.6 * tool_zoom(), 5., 200.));
+            canvas.label(
+                add(pts.at(0).xy(), v(0., -step)),
+                &self.expand(c"tag", c""),
+                font,
+                self.ink,
             );
-            i += 1;
         }
     }
-    let numw: f64 = 4.0f64 * size;
-    let textw: f64 = (0.6f64 * fmin(longest, 56.0f64) + 1.2f64) * size;
-    let w: f64 = numw + textw;
-    let a: V = pt(o, c"at".as_ptr().cast_mut());
-    let right: V = add(a, v(w, 0.0f64));
-    let font: i32 = px(clamp(size * tool_zoom(), 3.0f64, 512.0f64));
-    let title: *mut i8 = expand_text(
-        plan(),
-        text(o, c"levelId".as_ptr().cast_mut()),
-        if (*text(o, c"title".as_ptr().cast_mut()) as i32) != 0 {
-            text(o, c"title".as_ptr().cast_mut())
-        } else {
-            c"Notes".as_ptr().cast_mut()
-        },
-    );
-    caption(d, add(a, v(w * 0.5f64, size * 1.2f64)), title, font, ink);
-    free(title as *mut c_void);
-    segment(d, a, right, ink, 1);
-    let mut y: f64 = 2.4f64 * size;
-    segment(d, add(a, v(0.0f64, y)), add(right, v(0.0f64, y)), ink, 1);
-    caption(
-        d,
-        add(a, v(numw * 0.5f64, y + size)),
-        c"No.".as_ptr().cast_mut(),
-        font,
-        ink,
-    );
-    caption(
-        d,
-        add(a, v(numw + textw * 0.5f64, y + size)),
-        c"Description".as_ptr().cast_mut(),
-        font,
-        ink,
-    );
-    y += 2.0f64 * size;
-    segment(d, add(a, v(0.0f64, y)), add(right, v(0.0f64, y)), ink, 1);
-    let draft: *mut Json = node(OBJECT);
-    setbool(draft, c"rich".as_ptr().cast_mut(), true);
-    setnum(draft, c"size".as_ptr().cast_mut(), size);
-    setnum(draft, c"width".as_ptr().cast_mut(), textw - size * 1.2f64);
-    setstr(
-        draft,
-        c"color".as_ptr().cast_mut(),
-        if (*text(o, c"color".as_ptr().cast_mut()) as i32) != 0 {
-            text(o, c"color".as_ptr().cast_mut())
-        } else {
-            c"#22211e".as_ptr().cast_mut()
-        },
-    );
-    {
-        let mut i: i32 = 0;
-        while i < count(rows) {
-            {
-                let r: *mut Json = at(rows, i);
-                let mut number0: [i8; 64] = [0; 64];
-                snprintf(
-                    &raw mut number0 as *mut i8,
-                    size_of::<[i8; 64]>(),
-                    c"%.0f".as_ptr().cast_mut(),
-                    num(r, c"num".as_ptr().cast_mut()),
-                );
-                setpt(
-                    draft,
-                    c"at".as_ptr().cast_mut(),
-                    add(a, v(numw + size * 0.6f64, y + size * 0.4f64)),
-                );
-                setstr(
-                    draft,
-                    c"text".as_ptr().cast_mut(),
-                    text(r, c"text".as_ptr().cast_mut()),
-                );
-                let mut box_: NoteBox = note_box(plan(), draft);
-                let height: f64 = box_.height + 0.8f64 * size;
-                free_note_box(&raw mut box_);
-                caption(
-                    d,
-                    add(a, v(numw * 0.5f64, y + height * 0.5f64)),
-                    &raw mut number0 as *mut i8,
-                    font,
-                    ink,
-                );
-                text_note(d, draft);
-                y += height;
-                segment(d, add(a, v(0.0f64, y)), add(right, v(0.0f64, y)), ink, 1);
-            }
-            i += 1;
-        }
-    }
-    segment(
-        d,
-        add(a, v(numw, 2.4f64 * size)),
-        add(a, v(numw, y)),
-        ink,
-        1,
-    );
-    segment(d, a, add(a, v(0.0f64, y)), ink, 1);
-    segment(d, right, add(right, v(0.0f64, y)), ink, 1);
-    drop(draft);
-    drop(rows);
-}
 
-unsafe fn annotation_plan(d: *mut Draw, o: *mut Json, nums: *mut Json) {
-    let ink: u32 = rgb(color(text(o, c"color".as_ptr().cast_mut()), 2236702u32));
-    let size: f64 = clamp(
-        number(o, c"size".as_ptr().cast_mut(), 6.0f64),
-        0.1f64,
-        10000.0f64,
-    );
-    if is(o, c"kind".as_ptr().cast_mut(), c"text".as_ptr().cast_mut()) {
-        text_note(d, o);
-    } else if is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"marker".as_ptr().cast_mut(),
-    ) {
-        marker_plan(d, o, ink, size);
-    } else if is(o, c"kind".as_ptr().cast_mut(), c"north".as_ptr().cast_mut()) {
-        north_plan(d, o, ink);
-    } else if is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"note-schedule".as_ptr().cast_mut(),
-    ) {
-        note_table(d, o, nums, ink, size);
-    } else if (is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"callout".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (is(o, c"kind".as_ptr().cast_mut(), c"note".as_ptr().cast_mut()) as i32) != 0
-    {
-        callout_plan(d, o, nums, ink, size);
-    } else if is(o, c"kind".as_ptr().cast_mut(), c"cloud".as_ptr().cast_mut()) {
-        cloud_plan(d, o, ink);
-    } else if is(o, c"kind".as_ptr().cast_mut(), c"label".as_ptr().cast_mut()) {
-        let a: V = pt(o, c"at".as_ptr().cast_mut());
-        let tip: V = label_tip(plan(), o);
-        let label: *mut i8 = note_text(plan(), o);
-        if dist(a, tip) > size {
-            let q: V = add(a, mul(unit(sub(tip, a)), size * 0.7f64));
-            segment(d, q, tip, ink, 1);
-            line_head(
-                d,
+    fn north(&self, canvas: &mut PlanCanvas<'_>) {
+        use std::f64::consts::PI;
+        let r = clamp(self.item.number(c"size", 48.) * 0.5, 1., 1200.);
+        let angle = self
+            .item
+            .number(c"_north", self.drawing.settings().num(c"northAngle"))
+            * PI
+            / 180.;
+        let c = self.item.point(c"at");
+        let n = rotate(v(0., -r), angle);
+        let ink = self.ink;
+        let white = 0xffffff;
+        if !self.item.is(c"style", c"simple") {
+            canvas.disk(c, r * 0.72, ink, u32::MAX, 1);
+        }
+        if self.item.is(c"style", c"compass") {
+            for (i, name) in [c"N", c"E", c"S", c"W"].into_iter().enumerate() {
+                let axis = rotate(n, i as f64 * PI / 2.);
+                let side = mul(perp(axis), 0.16);
+                let tip = add(c, mul(axis, 0.95));
+                canvas.polygon(
+                    &[c, tip, sub(c, side)],
+                    ink,
+                    if i != 0 { white } else { ink },
+                );
+                canvas.polygon(
+                    &[c, tip, add(c, side)],
+                    ink,
+                    if i != 0 { ink } else { white },
+                );
+                let font = px(clamp(
+                    r * tool_zoom() * if i != 0 { 0.29 } else { 0.42 },
+                    4.,
+                    300.,
+                ));
+                canvas.label(add(c, mul(axis, 1.22)), name, font, ink);
+            }
+        } else {
+            let tip = add(c, n);
+            let e = perp(n);
+            canvas.line(sub(c, n), tip, ink, 1);
+            canvas.polygon(
+                &[tip, sub(c, mul(e, 0.26)), c, add(c, mul(e, 0.26))],
+                ink,
+                ink,
+            );
+            canvas.label(
+                add(c, mul(n, 1.3)),
+                c"N",
+                px(clamp(r * 0.42 * tool_zoom(), 4., 300.)),
+                ink,
+            );
+        }
+    }
+
+    fn marker(&self, canvas: &mut PlanCanvas<'_>) {
+        use std::f64::consts::PI;
+        let (c, size, ink) = (self.item.point(c"at"), self.size, self.ink);
+        let r = size / 2.;
+        let style = self.item.text(c"style");
+        if style == c"level" {
+            let half = v(self.item.number(c"length", size * 4.) * 0.5, 0.);
+            canvas.polygon(&[c, add(c, v(-r, -size)), add(c, v(r, -size))], ink, ink);
+            canvas.line(sub(c, half), add(c, half), ink, 1);
+        } else {
+            if style != c"point" {
+                canvas.disk(c, r, ink, 0xffffff, 1);
+            }
+            if style == c"target" {
+                canvas.disk(c, r * 0.42, ink, u32::MAX, 1);
+            }
+            if style == c"boring" {
+                for side in [0., PI] {
+                    let mut wedge = [c; 14];
+                    for (i, point) in wedge[1..].iter_mut().enumerate() {
+                        *point = add(c, rotate(v(r, 0.), side + i as f64 * PI / 24.));
+                    }
+                    canvas.polygon(&wedge, ink, ink);
+                }
+            }
+            let axis = v(1.4 * r, 0.);
+            for axis in [axis, perp(axis)] {
+                canvas.line(sub(c, axis), add(c, axis), ink, 1);
+            }
+        }
+        let font = px(clamp(size * 0.48 * tool_zoom(), 5., 220.));
+        canvas.label(add(c, v(0., -size * 1.4)), &self.label(), font, ink);
+        canvas.label(add(c, v(0., size)), &self.expand(c"lower", c""), font, ink);
+    }
+
+    fn titles(&self) -> (&'a CStr, CString, CString) {
+        if self.item.is(c"kind", c"note") {
+            let def = note_choices_for(self.lib, self.drawing).find_id(self.item.text(c"type"));
+            let kind = if def.is_null() {
+                c"hexagon"
+            } else {
+                def.text(c"shape")
+            };
+            return (
+                kind,
+                note_number(self.numbers.num(self.item.id())),
+                CString::default(),
+            );
+        }
+        let link = self.item.text(c"linkPage");
+        let index = if link.is_empty() {
+            None
+        } else {
+            self.drawing
+                .property(c"layout.sheets")
+                .children()
+                .position(|x| x.id() == link)
+        };
+        let lower = match index {
+            Some(i) => CString::new((i + 1).to_string()).unwrap_or_default(),
+            None => self.expand(c"lower", c""),
+        };
+        (self.item.text(c"shape"), self.label(), lower)
+    }
+
+    fn callout(&self, canvas: &mut PlanCanvas<'_>) {
+        let (size, ink) = (self.size, self.ink);
+        let (kind, upper, lower) = self.titles();
+        let len = windows_units(&upper)
+            .count()
+            .max(windows_units(&lower).count());
+        let w = size * (0.5 + 0.3 * len.max(1) as f64);
+        let h = size * if lower.is_empty() { 0.9 } else { 1.5 };
+        let center = self.item.point(c"at");
+        let tip = self.item.point(c"tip");
+        let (w, outline) = callout_outline(kind, center, w, h);
+        if !self.item.field(c"hat").is_null() {
+            let hat = self.item.num(c"hat");
+            let exit =
+                |angle| outline_exit(center, add(center, rotate(v(1., 0.), angle)), &outline);
+            let point = add(center, rotate(v(fmax(w, h) * 1.75, 0.), hat));
+            canvas.polygon(&[exit(hat - 0.62), point, exit(hat + 0.62)], ink, ink);
+        }
+        canvas.polygon(&outline, ink, 0xffffff);
+        let font = self.font();
+        if lower.is_empty() {
+            canvas.label(center, &upper, font, ink);
+        } else {
+            canvas.line(sub(center, v(w, 0.)), add(center, v(w, 0.)), ink, 1);
+            canvas.label(add(center, v(0., -size * 0.7)), &upper, font, ink);
+            canvas.label(add(center, v(0., size * 0.7)), &lower, font, ink);
+        }
+        if !self.item.field(c"tip").is_null()
+            && dist(center, tip) > 1.
+            && !geometry::contains(&outline, tip)
+        {
+            let start = outline_exit(center, tip, &outline);
+            canvas.line(start, tip, ink, 1);
+            canvas.head(
                 tip,
-                q,
-                if (*text(o, c"arrow".as_ptr().cast_mut()) as i32) != 0 {
-                    text(o, c"arrow".as_ptr().cast_mut())
-                } else {
-                    c"arrow".as_ptr().cast_mut()
-                },
-                size,
+                start,
+                self.field(c"arrow", c"arrow"),
+                size * 1.3,
                 ink,
                 1,
             );
         }
-        caption(
-            d,
-            a,
-            label,
-            px(clamp(size * tool_zoom(), 3.0f64, 512.0f64)),
+    }
+
+    fn table(&self, canvas: &mut PlanCanvas<'_>) {
+        let (size, ink) = (self.size, self.ink);
+        let rows = annotation_rows(self.drawing, self.item, self.numbers);
+        let longest = rows
+            .view()
+            .children()
+            .map(|r| r.text(c"text").to_bytes().len())
+            .max()
+            .unwrap_or(0)
+            .clamp(12, 56);
+        let number_width = 4. * size;
+        let text_width = (0.6 * longest as f64 + 1.2) * size;
+        let width = number_width + text_width;
+        let a = self.item.point(c"at");
+        let right = add(a, v(width, 0.));
+        let font = self.font();
+        let title = self.expand(c"title", c"Notes");
+        canvas.label(add(a, v(width * 0.5, size * 1.2)), &title, font, ink);
+        canvas.line(a, right, ink, 1);
+        let mut y = 2.4 * size;
+        let rule = |c: &mut PlanCanvas<'_>, offset| {
+            c.line(add(a, v(0., offset)), add(right, v(0., offset)), ink, 1)
+        };
+        rule(canvas, y);
+        canvas.label(add(a, v(number_width * 0.5, y + size)), c"No.", font, ink);
+        canvas.label(
+            add(a, v(number_width + text_width * 0.5, y + size)),
+            c"Description",
+            font,
             ink,
         );
-        free(label as *mut c_void);
-    } else if is(o, c"kind".as_ptr().cast_mut(), c"arrow".as_ptr().cast_mut()) {
-        let mut draft: *mut Json = null_mut::<Json>();
-        if flag(o, c"curved".as_ptr().cast_mut()) {
-            draft = copy(o);
-            setstr(
-                draft,
-                c"kind".as_ptr().cast_mut(),
-                c"spline".as_ptr().cast_mut(),
-            );
-        }
-        let g = cad_polyline(
-            PlanRef::from_raw(if !draft.is_null() { draft } else { o }),
-            96,
-        );
-        drop(draft);
-        let weight: i32 = clamp(
-            number(o, c"weight".as_ptr().cast_mut(), 1.0f64),
-            1.0f64,
-            24.0f64,
-        ) as i32;
-        path(d, &g.points, false, ink, 4294967295u32, weight);
-        if g.points.len() >= 2 {
-            line_head(
-                d,
-                g.points[0],
-                g.points[1],
-                if (*text(o, c"head".as_ptr().cast_mut()) as i32) != 0 {
-                    text(o, c"head".as_ptr().cast_mut())
-                } else {
-                    c"arrow".as_ptr().cast_mut()
-                },
-                size,
+        y += 2. * size;
+        rule(canvas, y);
+        let mut draft = json::Owned::empty_object();
+        let mut cell = draft.edit();
+        cell.set_flag(c"rich", true);
+        cell.set_number(c"size", size);
+        cell.set_number(c"width", text_width - size * 1.2);
+        cell.set_text(c"color", self.field(c"color", c"#22211e"));
+        for row in rows.view().children() {
+            cell.set_point(c"at", add(a, v(number_width + size * 0.6, y + size * 0.4)));
+            cell.set_text(c"text", row.text(c"text"));
+            let layout = NoteLayout::new(self.lib, self.drawing, cell.view());
+            let height = layout.height + 0.8 * size;
+            canvas.label(
+                add(a, v(number_width * 0.5, y + height * 0.5)),
+                &note_number(row.num(c"num")),
+                font,
                 ink,
-                weight,
             );
-            line_head(
-                d,
-                g.points[g.points.len() - 1],
-                g.points[g.points.len() - 2],
-                text(o, c"tail".as_ptr().cast_mut()),
-                size,
-                ink,
-                weight,
-            );
+            draw_note(canvas, cell.view(), &layout);
+            y += height;
+            rule(canvas, y);
         }
-    } else if !get(o, c"at".as_ptr().cast_mut()).is_null() {
-        caption(
-            d,
-            pt(o, c"at".as_ptr().cast_mut()),
-            text(o, c"text".as_ptr().cast_mut()),
-            px(clamp(size * tool_zoom(), 3.0f64, 512.0f64)),
+        canvas.line(
+            add(a, v(number_width, 2.4 * size)),
+            add(a, v(number_width, y)),
             ink,
+            1,
         );
+        canvas.line(a, add(a, v(0., y)), ink, 1);
+        canvas.line(right, add(right, v(0., y)), ink, 1);
+    }
+
+    fn linked_label(&self, canvas: &mut PlanCanvas<'_>, faces: Option<FaceView<'_>>) {
+        let a = self.item.point(c"at");
+        let tip = linked_tip(self.drawing, self.item, faces);
+        if dist(a, tip) > self.size {
+            let start = add(a, mul(unit(sub(tip, a)), self.size * 0.7));
+            canvas.line(start, tip, self.ink, 1);
+            canvas.head(
+                tip,
+                start,
+                self.field(c"arrow", c"arrow"),
+                self.size,
+                self.ink,
+                1,
+            );
+        }
+        canvas.label(a, &self.label(), self.font(), self.ink);
+    }
+
+    fn arrow(&self, canvas: &mut PlanCanvas<'_>) {
+        let mut draft = if self.item.flag(c"curved") {
+            self.item.duplicate()
+        } else {
+            None
+        };
+        if let Some(copy) = &mut draft {
+            copy.edit().set_text(c"kind", c"spline");
+        }
+        let line = cad_polyline(draft.as_ref().map_or(self.item, |o| o.view()), 96);
+        let weight = self.weight();
+        canvas.polyline(&line.points, self.ink, weight);
+        if let [tip, next, ..] = line.points.as_slice() {
+            canvas.head(
+                *tip,
+                *next,
+                self.field(c"head", c"arrow"),
+                self.size,
+                self.ink,
+                weight,
+            );
+        }
+        if let [.., previous, end] = line.points.as_slice() {
+            canvas.head(
+                *end,
+                *previous,
+                self.item.text(c"tail"),
+                self.size,
+                self.ink,
+                weight,
+            );
+        }
+    }
+
+    fn draw(&self, canvas: &mut PlanCanvas<'_>, faces: Option<FaceView<'_>>) -> bool {
+        match self.item.text(c"kind").to_bytes() {
+            b"text" => draw_note(
+                canvas,
+                self.item,
+                &NoteLayout::new(self.lib, self.drawing, self.item),
+            ),
+            b"marker" => self.marker(canvas),
+            b"north" => self.north(canvas),
+            b"note-schedule" => self.table(canvas),
+            b"callout" | b"note" => self.callout(canvas),
+            b"cloud" => self.cloud(canvas),
+            b"label" => self.linked_label(canvas, faces),
+            b"arrow" => self.arrow(canvas),
+            _ if !self.item.field(c"at").is_null() => canvas.label(
+                self.item.point(c"at"),
+                self.item.text(c"text"),
+                self.font(),
+                self.ink,
+            ),
+            _ => return false,
+        }
+        true
+    }
+}
+
+fn note_number(value: f64) -> CString {
+    let mut text = format!("{value:.0}");
+    text.truncate(63);
+    CString::new(text).unwrap_or_default()
+}
+
+fn callout_outline(kind: &CStr, center: V, w: f64, h: f64) -> (f64, Vec<V>) {
+    use std::f64::consts::PI;
+    match kind.to_bytes() {
+        b"box" => (w, footprint_points(center, 0., w * 2., h * 2.).to_vec()),
+        b"hexagon" => {
+            let sides = [
+                v(-w - h * 0.6, 0.),
+                v(-w, -h),
+                v(w, -h),
+                v(w + h * 0.6, 0.),
+                v(w, h),
+                v(-w, h),
+            ];
+            (w, sides.map(|p| add(center, p)).to_vec())
+        }
+        b"bubble" => {
+            let r = 0.9 * fmin(w, h);
+            let mut q = Vec::with_capacity(28);
+            for j in 0..4 {
+                let corner = v(
+                    if j == 0 || j == 3 { w - r } else { -(w - r) },
+                    if j < 2 { h - r } else { -(h - r) },
+                );
+                for k in 0..=6 {
+                    let angle = (f64::from(j) + f64::from(k) / 6.) * PI * 0.5;
+                    q.push(add(center, add(corner, rotate(v(r, 0.), angle))));
+                }
+            }
+            (w, q)
+        }
+        _ => {
+            let radius = fmax(w, h) * 1.02;
+            (
+                radius,
+                (0..40)
+                    .map(|i| add(center, rotate(v(radius, 0.), f64::from(i) * PI / 20.)))
+                    .collect(),
+            )
+        }
+    }
+}
+
+/// # Safety
+/// The editor lends the current drawing and its face cache unchanged.
+/// The item is readable, and all drawing outputs are independent of it.
+unsafe fn annotation_plan(d: *mut Draw, o: *mut Json, numbers: PlanRef<'_>) {
+    let (lib, drawing, item) = unsafe {
+        (
+            PlanRef::from_raw(app().lib.get().data),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(o),
+        )
+    };
+    let annotation = Annotation::new(lib, drawing, item, numbers);
+    let faces = if item.is(c"kind", c"label") {
+        Some(unsafe { FaceView::from_raw(app().faces.as_ptr()) })
     } else {
-        shape(d, o);
+        None
+    };
+    let mut canvas = unsafe { PlanCanvas::bind(&mut *d) };
+    if !annotation.draw(&mut canvas, faces) {
+        // Older records without an anchor store a CAD shape.
+        unsafe { shape(d, o) }
     }
 }
 
@@ -4079,8 +3792,7 @@ mod canvas {
             !self.0.dc.is_null()
         }
         pub(super) fn polygon(&mut self, points: &[V], ink: u32, fill: u32) {
-            // SAFETY: the pass is live and consumes the slice synchronously.
-            unsafe { path(self.0, points, true, ink, fill, 1) }
+            self.closed(points, ink, fill, 1);
         }
         pub(super) fn line(&mut self, a: V, b: V, ink: u32, width: i32) {
             // SAFETY: the two endpoints are copied into this pass.
@@ -4104,6 +3816,34 @@ mod canvas {
             // SAFETY: the draw pass consumes this borrowed path synchronously.
             unsafe { path(self.0, points, false, ink, u32::MAX, width) }
         }
+
+        pub(super) fn disk(&mut self, c: V, radius: f64, ink: u32, fill: u32, width: i32) {
+            use std::f64::consts::PI;
+            if !self.0.writer.is_null() {
+                // SAFETY: the active writer is owned by the pass.
+                unsafe {
+                    dxf_circle(
+                        self.0.writer,
+                        c,
+                        radius,
+                        0.,
+                        2. * PI,
+                        ink,
+                        fill,
+                        f64::from(width),
+                        self.0.dash,
+                    );
+                }
+                return;
+            }
+            let points: [V; 40] =
+                std::array::from_fn(|i| add(c, rotate(v(radius, 0.), (i * 2) as f64 * PI / 40.)));
+            self.closed(&points, ink, fill, width);
+        }
+        fn closed(&mut self, points: &[V], ink: u32, fill: u32, width: i32) {
+            // SAFETY: points are consumed during this pass.
+            unsafe { path(self.0, points, true, ink, fill, width) }
+        }
         pub(super) fn head(
             &mut self,
             tip: V,
@@ -4113,17 +3853,34 @@ mod canvas {
             ink: u32,
             weight: i32,
         ) {
-            // SAFETY: the arrow renderer only reads this terminated name.
-            unsafe {
-                line_head(
-                    self.0,
-                    tip,
-                    previous,
-                    kind.as_ptr().cast_mut(),
-                    scale,
-                    ink,
-                    weight,
-                )
+            use std::f64::consts::PI;
+            if kind.is_empty() || kind == c"none" || dist(tip, previous) < 1e-8 {
+                return;
+            }
+            let delta = mul(unit(sub(previous, tip)), scale);
+            match kind.to_bytes() {
+                b"dot" => {
+                    let dot: [V; 16] = std::array::from_fn(|i| {
+                        add(tip, rotate(mul(delta, 0.22), i as f64 * PI / 8.))
+                    });
+                    self.polygon(&dot, ink, ink);
+                }
+                b"tick" | b"slash" => {
+                    let axis = rotate(mul(delta, 0.52), PI / 4.);
+                    self.line(sub(tip, axis), add(tip, axis), ink, weight);
+                }
+                _ => {
+                    let arrow = [
+                        add(tip, rotate(delta, 0.34)),
+                        tip,
+                        add(tip, rotate(delta, -0.34)),
+                    ];
+                    if kind == c"open" {
+                        self.polyline(&arrow, ink, weight);
+                    } else {
+                        self.closed(&arrow, ink, ink, weight);
+                    }
+                }
             }
         }
         fn ink(&self, color: u32) -> u32 {
@@ -6118,7 +5875,7 @@ unsafe fn draw_import(d: *mut Draw, o: *mut Json, remaining: *mut i32) -> bool {
 }
 
 unsafe fn linework(d: *mut Draw) {
-    let nums: *mut Json = note_numbers(plan());
+    let nums = annotation_numbers(PlanRef::from_raw(plan()));
     let mut remaining: i32 = IMPORT_DRAW_LIMIT;
     let imports: *mut Json = get(plan(), c"cadImports".as_ptr().cast_mut());
     {
@@ -6336,7 +6093,12 @@ unsafe fn linework(d: *mut Draw) {
                                         c"cad-import".as_ptr().cast_mut()
                                     } else {
                                         (if k == 8 {
-                                            note_layer(o)
+                                            annotation_layer(
+                                                PlanRef::from_raw(app().lib.get().data),
+                                                PlanRef::from_raw(o),
+                                            )
+                                            .as_ptr()
+                                            .cast_mut()
                                         } else {
                                             (if k == 7 {
                                                 dim_layer(plan(), o)
@@ -6396,7 +6158,7 @@ unsafe fn linework(d: *mut Draw) {
                                     annotation_plan(
                                         d,
                                         if !preview.is_null() { preview } else { o },
-                                        nums,
+                                        nums.view(),
                                     );
                                 } else {
                                     shape(d, if !preview.is_null() { preview } else { o });
@@ -6411,7 +6173,6 @@ unsafe fn linework(d: *mut Draw) {
             k += 1;
         }
     }
-    drop(nums);
 }
 
 struct ContourLabels {
@@ -13680,15 +13441,12 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         || app().variant.get() == NOTE_LIST)
         && app().edit_mode.get() == 0
     {
-        let draft: *mut Json = note_preview();
-        if !draft.is_null() {
-            let numbers: *mut Json = node(OBJECT);
-            setnum(numbers, id(draft), 1.0f64);
+        if let Some(mut draft) = json::Owned::take_root(note_preview()) {
+            let mut numbers = json::Owned::empty_object();
+            numbers.edit().set_number(draft.view().id(), 1.);
             d.selected = true;
-            annotation_plan(&raw mut d, draft, numbers);
+            annotation_plan(&raw mut d, draft.as_mut_ptr(), numbers.view());
             d.selected = false;
-            drop(numbers);
-            drop(draft);
         }
     }
     if (cad_picking() as i32) != 0
@@ -14771,7 +14529,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 drop(draft);
             } else if selection_count() == 1 && (movable_note(app().sel.get()) as i32) != 0 {
                 let draft: *mut Json = copy(app().sel.get());
-                let nums: *mut Json = note_numbers(plan());
+                let nums = annotation_numbers(PlanRef::from_raw(plan()));
                 if move_note(
                     draft,
                     app().handle.get(),
@@ -14781,10 +14539,9 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     true,
                 ) {
                     d.selected = true;
-                    annotation_plan(&raw mut d, draft, nums);
+                    annotation_plan(&raw mut d, draft, nums.view());
                     d.selected = false;
                 }
-                drop(nums);
                 drop(draft);
             } else if stair_selected {
                 let draft: *mut Json = copy(app().sel.get());
@@ -15693,6 +15450,43 @@ mod path_tests {
         let curve = flex_curve(v(0., 0.), v(10000., 0.), 5., 1.).unwrap();
         assert_eq!(curve.len(), 2049);
         assert!(flex_curve(v(0., 0.), v(500., 0.), 4., 0.1).is_none());
+    }
+
+    #[test]
+    fn callout_frames_keep_outline_vertices_and_linked_sheet_text() {
+        let drawing = json::Owned::from_bytes(
+            br#"{"layout":{"sheets":[{"id":"sheet1"},{"id":"sheet2"}]},
+            "call":{"text":"Entry","lower":"Default","linkPage":"sheet2","shape":"bubble"}}"#,
+        )
+        .unwrap();
+        let p = drawing.view();
+        let a = Annotation::new(PlanRef::empty(), p, p.field(c"call"), PlanRef::empty());
+        let (style, upper, lower) = a.titles();
+        assert_eq!(
+            (style, upper.as_c_str(), lower.as_c_str()),
+            (c"bubble", c"Entry", c"2")
+        );
+        let center = v(10., 20.);
+        for (kind, vertices) in [(c"box", 4), (c"hexagon", 6), (style, 28), (c"circle", 40)] {
+            let (_, outline) = callout_outline(kind, center, 6., 5.);
+            assert_eq!(outline.len(), vertices);
+            assert!(geometry::contains(&outline, center));
+            let exit = outline_exit(center, v(100., 20.), &outline);
+            assert!(exit.x >= 16. && exit.x <= 19.01 && (exit.y - 20.).abs() < 1e-7);
+        }
+    }
+
+    #[test]
+    fn drawing_samples_preserve_first_ink_and_most_frequent_weight() {
+        let mut sample = json::Owned::empty_object();
+        sample_stroke(sample.edit(), 1, 0x563412, u32::MAX, 4);
+        sample_stroke(sample.edit(), 2, 0, 0x0f0000, 8);
+        assert_eq!(sample.view().num(c"weight"), 4.);
+        sample_stroke(sample.edit(), 2, 0, 0, 8);
+        assert_eq!(sample.view().num(c"weight"), 8.);
+        assert_eq!(sample.view().text(c"color"), c"#123456");
+        assert_eq!(sample.view().text(c"fill"), c"#00000f");
+        assert_eq!(sample.view().text(c"lineStyle"), c"Dashed");
     }
 
     #[test]
