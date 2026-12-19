@@ -1456,212 +1456,179 @@ pub unsafe extern "C" fn solar_specification(o: *mut Json) -> bool {
     return true;
 }
 
+fn sun_angle_choices(angles: PlanRef<'_>) -> json::Owned {
+    let mut list = json::Owned::empty_array();
+    for (index, angle) in angles.children().enumerate() {
+        let t = angle.num(c"minutes") as i32;
+        let mut label = format!("{}. ", index + 1).into_bytes();
+        label.extend_from_slice(angle.text(c"date").to_bytes());
+        label.extend_from_slice(format!(" {:02}:{:02}", t / 60, t % 60).as_bytes());
+        label.truncate(127);
+        let Ok(label) = std::ffi::CString::new(label) else {
+            continue;
+        };
+        let mut row = json::Owned::empty_object();
+        row.edit().set_text(c"id", angle.id());
+        row.edit().set_text(c"name", &label);
+        list.edit().append_owned(row);
+    }
+    list
+}
+
+/// # Safety
+/// Called on the editor thread with the live drawing and catalog.
 unsafe fn sunlight_dialog() {
-    let mut options = active_render_settings();
-    let opts = options.as_mut_ptr();
-    let draft: *mut Json = node(OBJECT);
-    let list: *mut Json = node(ARRAY);
-    let angles: *mut Json = get(plan(), c"sunAngles".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(angles) {
-            {
-                let a: *mut Json = at(angles, i);
-                let row: *mut Json = push(list, node(OBJECT));
-                let t: i32 = num(a, c"minutes".as_ptr().cast_mut()) as i32;
-                let mut name: [i8; 128] = [0; 128];
-                snprintf(
-                    &raw mut name as *mut i8,
-                    size_of::<[i8; 128]>(),
-                    c"%d. %s %02d:%02d".as_ptr().cast_mut(),
-                    i + 1,
-                    text(a, c"date".as_ptr().cast_mut()),
-                    t / 60,
-                    t % 60,
-                );
-                setstr(row, c"id".as_ptr().cast_mut(), id(a));
-                setstr(row, c"name".as_ptr().cast_mut(), &raw mut name as *mut i8);
-            }
-            i += 1;
+    let mut options = unsafe { active_render_settings() };
+    let list = sun_angle_choices(unsafe { PlanRef::from_raw(plan()) }.field(c"sunAngles"));
+    let has_angles = list.view().count() > 0;
+    if has_angles && options.view().text(c"sunAngleId").is_empty() {
+        options
+            .edit()
+            .set_text(c"sunAngleId", list.view().at(0).id());
+    }
+    let mut fields = InspectorFields::default();
+    fields
+        .add(
+            wide_str!("Light"),
+            c"sunlight",
+            wide_str!("Sunlight"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Light"),
+            c"sunSource",
+            wide_str!("Source"),
+            CHOICE,
+        )
+        .options(if has_angles {
+            c"generic=General|angle=Sun Angle arrow"
+        } else {
+            c"generic=General"
+        });
+    fields
+        .add(
+            wide_str!("Light"),
+            c"sunMode",
+            wide_str!("General sunlight"),
+            CHOICE,
+        )
+        .options(c"time=Date and time|fixed=Fixed direction");
+    fields.add(
+        wide_str!("Light"),
+        c"sunFollowsCamera",
+        wide_str!("Follow camera"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Light"),
+            c"sunDirection",
+            wide_str!("Direction (degrees)"),
+            REAL_VALUE,
+        )
+        .range(45., -360., 360.);
+    fields
+        .add(
+            wide_str!("Light"),
+            c"sunTilt",
+            wide_str!("Tilt (negative shines down)"),
+            REAL_VALUE,
+        )
+        .range(-45., -90., 90.);
+    fields
+        .add(
+            wide_str!("Light"),
+            c"sunIntensity",
+            wide_str!("Intensity"),
+            REAL_VALUE,
+        )
+        .range(1., 0., 4.);
+    fields.add(
+        wide_str!("Light"),
+        c"sunColor",
+        wide_str!("Sunlight color"),
+        HEX_COLOR,
+    );
+    fields
+        .add(
+            wide_str!("Light"),
+            c"shadows",
+            wide_str!("Cast shadows"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Sky"),
+            c"shadowIntensity",
+            wide_str!("Shadow intensity"),
+            REAL_VALUE,
+        )
+        .range(0.55f64, 0., 1.);
+    fields
+        .add(
+            wide_str!("Sky"),
+            c"moonAzimuth",
+            wide_str!("Moon azimuth (-1 for auto)"),
+            REAL_VALUE,
+        )
+        .range(-1., -1., 360.);
+    fields
+        .add(
+            wide_str!("Sky"),
+            c"moonElevation",
+            wide_str!("Moon elevation"),
+            REAL_VALUE,
+        )
+        .range(38., 1., 90.);
+    fields
+        .add(
+            wide_str!("Sky"),
+            c"nightLights",
+            wide_str!("Interior lights after sunset"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Sky"),
+            c"clouds",
+            wide_str!("Cloud coverage"),
+            REAL_VALUE,
+        )
+        .range(0.25f64, 0., 1.);
+    fields
+        .add(
+            wide_str!("Sky"),
+            c"_resetSun",
+            wide_str!("General sunlight"),
+            ACTION_FIELD,
+        )
+        .options(c"Reset to Defaults");
+    if has_angles {
+        fields
+            .add(
+                wide_str!("Sun Angle"),
+                c"sunAngleId",
+                wide_str!("Sun Angle arrow"),
+                CHOICE,
+            )
+            .items(list);
+    }
+    if let Some(draft) = unsafe {
+        edit_render_settings(
+            wide_str!("Adjust Sunlight"),
+            &mut fields,
+            &mut options,
+            None,
+        )
+    } {
+        unsafe {
+            change_render_settings(draft);
         }
     }
-    if count(list) != 0 && (*text(opts, c"sunAngleId".as_ptr().cast_mut())) == 0 {
-        setstr(opts, c"sunAngleId".as_ptr().cast_mut(), id(at(list, 0)));
-    }
-    let mut fields: [Setting; 16] = [
-        Setting {
-            page: wide_ptr!("Light"),
-            path: c"sunlight".as_ptr().cast_mut(),
-            label: wide_ptr!("Sunlight"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Light"),
-            path: c"sunSource".as_ptr().cast_mut(),
-            label: wide_ptr!("Source"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: if count(list) != 0 {
-                c"generic=General|angle=Sun Angle arrow".as_ptr().cast_mut()
-            } else {
-                c"generic=General".as_ptr().cast_mut()
-            },
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Light"),
-            path: c"sunMode".as_ptr().cast_mut(),
-            label: wide_ptr!("General sunlight"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"time=Date and time|fixed=Fixed direction"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Light"),
-            path: c"sunFollowsCamera".as_ptr().cast_mut(),
-            label: wide_ptr!("Follow camera"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Light"),
-            path: c"sunDirection".as_ptr().cast_mut(),
-            label: wide_ptr!("Direction (degrees)"),
-            type_: REAL_VALUE,
-            initial: 45.0f64,
-            min: -360i32 as f64,
-            max: 360.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Light"),
-            path: c"sunTilt".as_ptr().cast_mut(),
-            label: wide_ptr!("Tilt (negative shines down)"),
-            type_: REAL_VALUE,
-            initial: -45i32 as f64,
-            min: -90i32 as f64,
-            max: 90.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Light"),
-            path: c"sunIntensity".as_ptr().cast_mut(),
-            label: wide_ptr!("Intensity"),
-            type_: REAL_VALUE,
-            initial: 1.0f64,
-            min: 0.0f64,
-            max: 4.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Light"),
-            path: c"sunColor".as_ptr().cast_mut(),
-            label: wide_ptr!("Sunlight color"),
-            type_: HEX_COLOR,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Light"),
-            path: c"shadows".as_ptr().cast_mut(),
-            label: wide_ptr!("Cast shadows"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Sky"),
-            path: c"shadowIntensity".as_ptr().cast_mut(),
-            label: wide_ptr!("Shadow intensity"),
-            type_: REAL_VALUE,
-            initial: 0.55f64,
-            min: 0.0f64,
-            max: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Sky"),
-            path: c"moonAzimuth".as_ptr().cast_mut(),
-            label: wide_ptr!("Moon azimuth (-1 for auto)"),
-            type_: REAL_VALUE,
-            initial: -1i32 as f64,
-            min: -1i32 as f64,
-            max: 360.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Sky"),
-            path: c"moonElevation".as_ptr().cast_mut(),
-            label: wide_ptr!("Moon elevation"),
-            type_: REAL_VALUE,
-            initial: 38.0f64,
-            min: 1.0f64,
-            max: 90.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Sky"),
-            path: c"nightLights".as_ptr().cast_mut(),
-            label: wide_ptr!("Interior lights after sunset"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Sky"),
-            path: c"clouds".as_ptr().cast_mut(),
-            label: wide_ptr!("Cloud coverage"),
-            type_: REAL_VALUE,
-            initial: 0.25f64,
-            min: 0.0f64,
-            max: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Sky"),
-            path: c"_resetSun".as_ptr().cast_mut(),
-            label: wide_ptr!("General sunlight"),
-            type_: ACTION_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"Reset to Defaults".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Sun Angle"),
-            path: c"sunAngleId".as_ptr().cast_mut(),
-            label: wide_ptr!("Sun Angle arrow"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: list,
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Adjust Sunlight"),
-        target: draft,
-        fields: &raw mut fields as *mut Setting,
-        count: (((size_of::<[Setting; 16]>() / size_of::<Setting>()) as i32)
-            - (if count(list) != 0 { 0 } else { 1 })),
-        defaults: opts,
-        ..Default::default()
-    };
-    if inspect_render(&raw mut ui) {
-        render_change(draft);
-    }
-    drop(list);
-    drop(draft);
 }
 
 #[no_mangle]

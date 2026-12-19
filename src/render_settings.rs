@@ -1386,1238 +1386,1186 @@ mod backdrop_tests {
     }
 }
 
-unsafe fn prepare_render_edit(patch: *mut Json, defaults: *mut Json) {
+fn prepare_render_edit(
+    mut patch: PlanEdit<'_>,
+    defaults: PlanRef<'_>,
+    images: PlanRef<'_>,
+    library: PlanRef<'_>,
+) {
+    for (key, from) in [(c"_reverseX", c"sliceXFrom"), (c"_reverseY", c"sliceYFrom")] {
+        if patch.view().has(key) {
+            patch.set_number(from, if patch.view().flag(key) { -1. } else { 1. });
+            patch.unset(key);
+        }
+    }
+    if patch.view().is(c"sunSource", c"angle") && patch.view().text(c"sunAngleId").is_empty() {
+        patch.set_text(c"sunAngleId", defaults.text(c"sunAngleId"));
+    }
+    if patch.view().is(c"backdrop", c"image")
+        && patch.view().text(c"backdropImage").is_empty()
+        && defaults.text(c"backdropImage").is_empty()
+        && !images.at(0).is_null()
     {
-        let mut i: i32 = 0;
-        while i < 2 {
-            {
-                let key: *mut i8 = if i != 0 {
-                    c"_reverseY".as_ptr().cast_mut()
-                } else {
-                    c"_reverseX".as_ptr().cast_mut()
-                };
-                if !get(patch, key).is_null() {
-                    setnum(
-                        patch,
-                        if i != 0 {
-                            c"sliceYFrom".as_ptr().cast_mut()
-                        } else {
-                            c"sliceXFrom".as_ptr().cast_mut()
-                        },
-                        (if (flag(patch, key) as i32) != 0 {
-                            (-1i32)
-                        } else {
-                            1
-                        }) as f64,
-                    );
-                    unset(patch, key);
-                }
-            }
-            i += 1;
+        patch.set_text(c"backdropImage", images.at(0).id());
+    }
+    if !patch.view().text(c"backdropImage").is_empty() {
+        let image = images.find_id(patch.view().text(c"backdropImage"));
+        if !patch.view().has(c"backdrop") {
+            patch.set_text(c"backdrop", c"image");
+        }
+        if !patch.view().has(c"backdropSpherical") {
+            patch.set_flag(c"backdropSpherical", image.flag(c"spherical"));
         }
     }
-    if (is(
-        patch,
-        c"sunSource".as_ptr().cast_mut(),
-        c"angle".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        && (*text(patch, c"sunAngleId".as_ptr().cast_mut())) == 0
-    {
-        setstr(
-            patch,
-            c"sunAngleId".as_ptr().cast_mut(),
-            text(defaults, c"sunAngleId".as_ptr().cast_mut()),
-        );
+    if patch.view().flag(c"_timeColor") {
+        patch.set_text(c"backgroundColor", c"");
     }
-    if (is(
-        patch,
-        c"backdrop".as_ptr().cast_mut(),
-        c"image".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        && (*text(patch, c"backdropImage".as_ptr().cast_mut())) == 0
-        && (*text(defaults, c"backdropImage".as_ptr().cast_mut())) == 0
-    {
-        let asset: *mut Json = at(get(plan(), c"renderBackdrops".as_ptr().cast_mut()), 0);
-        if !asset.is_null() {
-            setstr(patch, c"backdropImage".as_ptr().cast_mut(), id(asset));
-        }
-    }
-    if (*text(patch, c"backdropImage".as_ptr().cast_mut())) != 0 {
-        let image: *mut Json = find_id(
-            get(plan(), c"renderBackdrops".as_ptr().cast_mut()),
-            text(patch, c"backdropImage".as_ptr().cast_mut()),
-        );
-        if get(patch, c"backdrop".as_ptr().cast_mut()).is_null() {
-            setstr(
-                patch,
-                c"backdrop".as_ptr().cast_mut(),
-                c"image".as_ptr().cast_mut(),
-            );
-        }
-        if get(patch, c"backdropSpherical".as_ptr().cast_mut()).is_null() {
-            setbool(
-                patch,
-                c"backdropSpherical".as_ptr().cast_mut(),
-                flag(image, c"spherical".as_ptr().cast_mut()),
-            );
-        }
-    }
-    if flag(patch, c"_timeColor".as_ptr().cast_mut()) {
-        setstr(
-            patch,
-            c"backgroundColor".as_ptr().cast_mut(),
-            c"".as_ptr().cast_mut(),
-        );
-    }
-    unset(patch, c"_timeColor".as_ptr().cast_mut());
-    render_sanitize(patch);
+    patch.unset(c"_timeColor");
+    sanitize_render(patch, library);
 }
 
-const panel_fields: &[[*mut i8; 15]; 10] = &[
-    {
-        let mut values = [null_mut::<i8>(); 15];
-        values[0] = c"opaqueGlass".as_ptr().cast_mut();
-        values[1] = c"interiorAmbient".as_ptr().cast_mut();
-        values[2] = c"daytimeAmbient".as_ptr().cast_mut();
-        values[3] = c"nighttimeAmbient".as_ptr().cast_mut();
-        values[4] = c"handDrawnOnTop".as_ptr().cast_mut();
-        values[5] = c"exposure".as_ptr().cast_mut();
-        values[6] = c"toneMapping".as_ptr().cast_mut();
-        values[7] = c"ao".as_ptr().cast_mut();
-        values[8] = c"aoIntensity".as_ptr().cast_mut();
-        values[9] = c"bloom".as_ptr().cast_mut();
-        values[10] = c"bloomStrength".as_ptr().cast_mut();
-        values
-    },
-    {
-        let mut values = [null_mut::<i8>(); 15];
-        values[0] = c"opaqueGlass".as_ptr().cast_mut();
-        values[1] = c"shadowIntensity".as_ptr().cast_mut();
-        values[2] = c"shadingContrast".as_ptr().cast_mut();
-        values[3] = c"lineWidth".as_ptr().cast_mut();
-        values
-    },
-    {
-        let mut values = [null_mut::<i8>(); 15];
-        values[0] = c"autoExposure".as_ptr().cast_mut();
-        values[1] = c"exposure".as_ptr().cast_mut();
-        values[2] = c"toneMapping".as_ptr().cast_mut();
-        values[3] = c"ptBounces".as_ptr().cast_mut();
-        values[4] = c"ptTransBounces".as_ptr().cast_mut();
-        values[5] = c"ptMaxSamples".as_ptr().cast_mut();
-        values[6] = c"ptDenoise".as_ptr().cast_mut();
-        values[7] = c"ptEnvironment".as_ptr().cast_mut();
-        values[8] = c"ptNightEnvironment".as_ptr().cast_mut();
-        values[9] = c"ptOnlyBackdrop".as_ptr().cast_mut();
-        values[10] = c"hue".as_ptr().cast_mut();
-        values[11] = c"saturation".as_ptr().cast_mut();
-        values[12] = c"brightness".as_ptr().cast_mut();
-        values
-    },
-    {
-        let mut values = [null_mut::<i8>(); 15];
-        values[0] = c"clayColor".as_ptr().cast_mut();
-        values[1] = c"clayUseMaterial".as_ptr().cast_mut();
-        values[2] = c"opaqueGlass".as_ptr().cast_mut();
-        values[3] = c"aoIntensity".as_ptr().cast_mut();
-        values[4] = c"exposure".as_ptr().cast_mut();
-        values[5] = c"toneMapping".as_ptr().cast_mut();
-        values[6] = c"handDrawnOnTop".as_ptr().cast_mut();
-        values
-    },
-    {
-        let mut values = [null_mut::<i8>(); 15];
-        values[0] = c"glassColor".as_ptr().cast_mut();
-        values[1] = c"glassOpacity".as_ptr().cast_mut();
-        values[2] = c"lineWidth".as_ptr().cast_mut();
-        values
-    },
-    {
-        let mut values = [null_mut::<i8>(); 15];
-        values[0] = c"opaqueGlass".as_ptr().cast_mut();
-        values[1] = c"warmColor".as_ptr().cast_mut();
-        values[2] = c"coolColor".as_ptr().cast_mut();
-        values[3] = c"warmBlend".as_ptr().cast_mut();
-        values[4] = c"coolBlend".as_ptr().cast_mut();
-        values[5] = c"shadowIntensity".as_ptr().cast_mut();
-        values[6] = c"lineWidth".as_ptr().cast_mut();
-        values
-    },
-    {
-        let mut values = [null_mut::<i8>(); 15];
-        values[0] = c"opaqueGlass".as_ptr().cast_mut();
-        values[1] = c"watercolorBleed".as_ptr().cast_mut();
-        values[2] = c"watercolorGrain".as_ptr().cast_mut();
-        values[3] = c"watercolorEdges".as_ptr().cast_mut();
-        values[4] = c"handDrawnOnTop".as_ptr().cast_mut();
-        values
-    },
-    {
-        let mut values = [null_mut::<i8>(); 15];
-        values[0] = c"opaqueGlass".as_ptr().cast_mut();
-        values[1] = c"hdColor".as_ptr().cast_mut();
-        values[2] = c"hdThickness".as_ptr().cast_mut();
-        values[3] = c"hdExtend".as_ptr().cast_mut();
-        values[4] = c"hdAmplitude".as_ptr().cast_mut();
-        values[5] = c"hdFrequency".as_ptr().cast_mut();
-        values
-    },
-    {
-        let mut values = [null_mut::<i8>(); 15];
-        values[0] = c"opaqueGlass".as_ptr().cast_mut();
-        values[1] = c"duoLight".as_ptr().cast_mut();
-        values[2] = c"duoDark".as_ptr().cast_mut();
-        values[3] = c"duoDesaturation".as_ptr().cast_mut();
-        values[4] = c"duoTone".as_ptr().cast_mut();
-        values[5] = c"handDrawnOnTop".as_ptr().cast_mut();
-        values
-    },
-    {
-        let mut values = [null_mut::<i8>(); 15];
-        values[0] = c"sunIntensity".as_ptr().cast_mut();
-        values[1] = c"sunColor".as_ptr().cast_mut();
-        values[2] = c"sunFollowsCamera".as_ptr().cast_mut();
-        values[3] = c"sunMode".as_ptr().cast_mut();
-        values[4] = c"sunTilt".as_ptr().cast_mut();
-        values[5] = c"sunDirection".as_ptr().cast_mut();
-        values
-    },
+const PANEL_FIELDS: [&[&std::ffi::CStr]; 10] = [
+    &[
+        c"opaqueGlass",
+        c"interiorAmbient",
+        c"daytimeAmbient",
+        c"nighttimeAmbient",
+        c"handDrawnOnTop",
+        c"exposure",
+        c"toneMapping",
+        c"ao",
+        c"aoIntensity",
+        c"bloom",
+        c"bloomStrength",
+    ],
+    &[
+        c"opaqueGlass",
+        c"shadowIntensity",
+        c"shadingContrast",
+        c"lineWidth",
+    ],
+    &[
+        c"autoExposure",
+        c"exposure",
+        c"toneMapping",
+        c"ptBounces",
+        c"ptTransBounces",
+        c"ptMaxSamples",
+        c"ptDenoise",
+        c"ptEnvironment",
+        c"ptNightEnvironment",
+        c"ptOnlyBackdrop",
+        c"hue",
+        c"saturation",
+        c"brightness",
+    ],
+    &[
+        c"clayColor",
+        c"clayUseMaterial",
+        c"opaqueGlass",
+        c"aoIntensity",
+        c"exposure",
+        c"toneMapping",
+        c"handDrawnOnTop",
+    ],
+    &[c"glassColor", c"glassOpacity", c"lineWidth"],
+    &[
+        c"opaqueGlass",
+        c"warmColor",
+        c"coolColor",
+        c"warmBlend",
+        c"coolBlend",
+        c"shadowIntensity",
+        c"lineWidth",
+    ],
+    &[
+        c"opaqueGlass",
+        c"watercolorBleed",
+        c"watercolorGrain",
+        c"watercolorEdges",
+        c"handDrawnOnTop",
+    ],
+    &[
+        c"opaqueGlass",
+        c"hdColor",
+        c"hdThickness",
+        c"hdExtend",
+        c"hdAmplitude",
+        c"hdFrequency",
+    ],
+    &[
+        c"opaqueGlass",
+        c"duoLight",
+        c"duoDark",
+        c"duoDesaturation",
+        c"duoTone",
+        c"handDrawnOnTop",
+    ],
+    &[
+        c"sunIntensity",
+        c"sunColor",
+        c"sunFollowsCamera",
+        c"sunMode",
+        c"sunTilt",
+        c"sunDirection",
+    ],
 ];
-unsafe fn copy_panel(h: *mut c_void, dest: *mut Json, source: *mut Json, panel: i32) {
-    let Some(keys) = panel_fields.get(panel as usize) else {
-        return;
-    };
-    for &key in keys {
-        if key.is_null() {
-            break;
-        }
-        let value = get(source, key);
-        if !value.is_null() {
-            put(dest, key, copy(value));
-            if !h.is_null() {
-                refresh_inspector_field(h, key);
+
+fn copy_panel(
+    mut dest: PlanEdit<'_>,
+    source: PlanRef<'_>,
+    panel: i32,
+) -> Vec<&'static std::ffi::CStr> {
+    let mut copied = Vec::new();
+    if let Some(&keys) = PANEL_FIELDS.get(panel as usize) {
+        for &key in keys {
+            if source.has(key) {
+                dest.copy_value(key, source.field(key));
+                copied.push(key);
             }
         }
     }
+    copied
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
 struct RenderEdit {
-    pub defaults: *mut Json,
-    pub last: *mut Json,
+    defaults: json::Owned,
+    last: RefCell<json::Owned>,
+    preview: RenderPreview,
+    refreshing: std::cell::Cell<bool>,
 }
-unsafe fn adjust_render_fields(h: *mut c_void, changes: *mut Json, edit: *mut RenderEdit) {
-    let last: *mut Json = (*edit).last;
-    if (flag(changes, c"_resetStyle".as_ptr().cast_mut()) as i32) != 0
-        || (flag(changes, c"_resetSun".as_ptr().cast_mut()) as i32) != 0
-    {
-        let base: *mut Json = copy(property(
-            scene_library().data,
-            c"render.settings".as_ptr().cast_mut(),
-        ));
-        merge_fields(base, get(plan(), c"rendering".as_ptr().cast_mut()));
-        let mode: *mut i8 = text(
-            if !get(changes, c"technique".as_ptr().cast_mut()).is_null() {
-                changes
-            } else {
-                last
-            },
-            c"technique".as_ptr().cast_mut(),
-        );
-        let panel: i32 = (if (flag(changes, c"_resetSun".as_ptr().cast_mut()) as i32) != 0 {
-            ((size_of::<[*mut i8; 9]>() / size_of::<*mut i8>()) as i32)
+
+struct RenderAdjustment {
+    patch: json::Owned,
+    refresh: Vec<&'static std::ffi::CStr>,
+    restored: bool,
+}
+
+/// Finish all document reads and release all edits before refreshing
+/// controls. A synchronous refresh can dispatch another dialog message.
+fn adjust_render_fields(
+    mut changes: PlanEdit<'_>,
+    mut last: PlanEdit<'_>,
+    defaults: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    library: PlanRef<'_>,
+) -> RenderAdjustment {
+    let mut refresh = Vec::new();
+    let restored = changes.view().flag(c"_resetStyle") || changes.view().flag(c"_resetSun");
+    let images = drawing.field(c"renderBackdrops");
+    if restored {
+        let mut base = library
+            .property(c"render.settings")
+            .duplicate()
+            .unwrap_or_else(json::Owned::empty_object);
+        base.edit().merge_from(drawing.field(c"rendering"));
+        let mode = if changes.view().has(c"technique") {
+            changes.view()
         } else {
-            mode_index(std::ffi::CStr::from_ptr(mode))
-        });
-        copy_panel(h, changes, base, panel);
-        drop(base);
-        SetDlgItemTextW(
-            h,
-            13,
-            wide_ptr!("Restored plan defaults. Choose OK to keep these changes."),
-        );
+            last.view()
+        };
+        let panel = if changes.view().flag(c"_resetSun") {
+            MODES.len() as i32
+        } else {
+            mode_index(mode.text(c"technique"))
+        };
+        refresh = copy_panel(changes.reborrow(), base.view(), panel);
     } else {
-        if !get(changes, c"exposure".as_ptr().cast_mut()).is_null()
-            && num(changes, c"exposure".as_ptr().cast_mut())
-                != num(last, c"exposure".as_ptr().cast_mut())
-        {
-            setbool(changes, c"autoExposure".as_ptr().cast_mut(), false);
-            refresh_inspector_field(h, c"autoExposure".as_ptr().cast_mut());
+        let adjusted = |view: PlanRef<'_>, key: &std::ffi::CStr| {
+            view.has(key) && view.num(key) != last.view().num(key)
+        };
+        if adjusted(changes.view(), c"exposure") {
+            changes.set_flag(c"autoExposure", false);
+            refresh.push(c"autoExposure");
         }
-        if (!get(changes, c"sunTilt".as_ptr().cast_mut()).is_null()
-            && num(changes, c"sunTilt".as_ptr().cast_mut())
-                != num(last, c"sunTilt".as_ptr().cast_mut()))
-            || (!get(changes, c"sunDirection".as_ptr().cast_mut()).is_null()
-                && num(changes, c"sunDirection".as_ptr().cast_mut())
-                    != num(last, c"sunDirection".as_ptr().cast_mut()))
-        {
-            setstr(
-                changes,
-                c"sunMode".as_ptr().cast_mut(),
-                c"fixed".as_ptr().cast_mut(),
-            );
-            setstr(
-                changes,
-                c"sunSource".as_ptr().cast_mut(),
-                c"generic".as_ptr().cast_mut(),
-            );
-            setbool(changes, c"sunFollowsCamera".as_ptr().cast_mut(), false);
-            refresh_inspector_field(h, c"sunMode".as_ptr().cast_mut());
-            refresh_inspector_field(h, c"sunSource".as_ptr().cast_mut());
-            refresh_inspector_field(h, c"sunFollowsCamera".as_ptr().cast_mut());
+        if adjusted(changes.view(), c"sunTilt") || adjusted(changes.view(), c"sunDirection") {
+            changes.set_text(c"sunMode", c"fixed");
+            changes.set_text(c"sunSource", c"generic");
+            changes.set_flag(c"sunFollowsCamera", false);
+            refresh.extend([c"sunMode", c"sunSource", c"sunFollowsCamera"]);
         }
-        if !get(changes, c"sunAngleId".as_ptr().cast_mut()).is_null()
-            && !is(
-                last,
-                c"sunAngleId".as_ptr().cast_mut(),
-                text(changes, c"sunAngleId".as_ptr().cast_mut()),
-            )
-        {
-            setstr(
-                changes,
-                c"sunSource".as_ptr().cast_mut(),
-                c"angle".as_ptr().cast_mut(),
-            );
-            refresh_inspector_field(h, c"sunSource".as_ptr().cast_mut());
+        let selected = |view: PlanRef<'_>, key: &std::ffi::CStr| {
+            view.has(key) && !last.view().is(key, view.text(key))
+        };
+        if selected(changes.view(), c"sunAngleId") {
+            changes.set_text(c"sunSource", c"angle");
+            refresh.push(c"sunSource");
         }
-        if !get(changes, c"backdropImage".as_ptr().cast_mut()).is_null()
-            && !is(
-                last,
-                c"backdropImage".as_ptr().cast_mut(),
-                text(changes, c"backdropImage".as_ptr().cast_mut()),
-            )
-        {
-            let asset: *mut Json = find_id(
-                get(plan(), c"renderBackdrops".as_ptr().cast_mut()),
-                text(changes, c"backdropImage".as_ptr().cast_mut()),
-            );
-            setstr(
-                changes,
-                c"backdrop".as_ptr().cast_mut(),
-                c"image".as_ptr().cast_mut(),
-            );
-            setbool(
-                changes,
-                c"backdropSpherical".as_ptr().cast_mut(),
-                flag(asset, c"spherical".as_ptr().cast_mut()),
-            );
-            refresh_inspector_field(h, c"backdrop".as_ptr().cast_mut());
-            refresh_inspector_field(h, c"backdropSpherical".as_ptr().cast_mut());
+        if selected(changes.view(), c"backdropImage") {
+            let asset = images.find_id(changes.view().text(c"backdropImage"));
+            changes.set_text(c"backdrop", c"image");
+            changes.set_flag(c"backdropSpherical", asset.flag(c"spherical"));
+            refresh.extend([c"backdrop", c"backdropSpherical"]);
         }
     }
-    merge_fields(last, changes);
+    last.merge_from(changes.view());
+    let mut patch = json::Owned::empty_object();
+    for value in changes.view().children() {
+        if let Some(key) = value.key() {
+            patch.edit().copy_property(key, value);
+        }
+    }
+    prepare_render_edit(patch.edit(), defaults, images, library);
+    RenderAdjustment {
+        patch,
+        refresh,
+        restored,
+    }
 }
 
 unsafe extern "C" fn preview_render_edit(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
-    let edit: *mut RenderEdit = context as *mut RenderEdit;
-    adjust_render_fields(h, changes, edit);
-    let patch: *mut Json = node(OBJECT);
-    {
-        let mut i: i32 = 0;
-        while i < count(changes) {
-            {
-                let field0: *mut Json = at(changes, i);
-                assign_property(patch, (*field0).key, copy(field0));
-            }
-            i += 1;
-        }
-    }
-    prepare_render_edit(patch, (*edit).defaults);
-    if json_stamp(0u64, app().render_preview.get()) == json_stamp(0u64, patch) {
-        drop(patch);
+    let Some(edit) = InspectorContext::<RenderEdit>::lookup(context) else {
+        return;
+    };
+    let Some(form) = InspectorUpdate::for_edit(h, changes, context) else {
+        return;
+    };
+    if !edit.preview.current() || edit.refreshing.get() {
         return;
     }
-    drop(app().render_preview.get());
-    app().render_preview.set(patch);
-    app().rebuild.set(true);
-    redraw();
+    let _guard = TemporaryCell::new(&edit.refreshing, true);
+    let Some(update) = form.edit(|changes| {
+        // SAFETY: this is the registered modal inspector on the editor
+        // thread. No window messages are sent during this calculation.
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        let library = unsafe { PlanRef::from_raw(scene_library().data) };
+        adjust_render_fields(
+            changes,
+            edit.last.borrow_mut().edit(),
+            edit.defaults.view(),
+            drawing,
+            library,
+        )
+    }) else {
+        return;
+    };
+    for key in update.refresh {
+        if !edit.preview.current() || !form.active() {
+            return;
+        }
+        form.refresh(key);
+    }
+    if update.restored && edit.preview.current() && form.active() {
+        // SAFETY: the inspector still owns this window and the text is static.
+        unsafe {
+            SetDlgItemTextW(
+                h,
+                13,
+                wide_ptr!("Restored plan defaults. Choose OK to keep these changes."),
+            );
+        }
+    }
+    if form.active() && edit.preview.update(update.patch) {
+        app().rebuild.set(true);
+        unsafe {
+            redraw();
+        }
+    }
 }
 
+/// # Safety
+/// Supply a valid synchronous inspector descriptor. Lend its independent
+/// target for editing and keep descriptor strings, choices and defaults
+/// live for this call. The caller's callback and context are preserved.
 #[no_mangle]
 pub unsafe extern "C" fn inspect_render(ui: *mut Inspector) -> bool {
-    let before: *mut Json = app().render_preview.get();
-    app().render_preview.set(null_mut::<Json>());
-    let mut edit: RenderEdit = RenderEdit {
-        defaults: (*ui).defaults,
-        last: copy((*ui).defaults),
-    };
-    (*ui).on_edit = Some(preview_render_edit);
-    (*ui).context = &raw mut edit as *mut c_void;
-    let ok: bool = inspect_settings(ui);
-    drop(edit.last);
-    (*ui).on_edit = None;
-    (*ui).context = null_mut::<c_void>();
-    drop(app().render_preview.get());
-    app().render_preview.set(before);
-    app().rebuild.set(true);
-    redraw();
-    if ok {
-        prepare_render_edit((*ui).target, (*ui).defaults);
+    if !on_editor_thread() || ui.is_null() {
+        return false;
     }
-    return ok;
+    // SAFETY: use a private descriptor. No callback gets the address of
+    // the caller's descriptor or an address into this stack frame.
+    let mut ui = unsafe { ui.read() };
+    if ui.target.is_null() {
+        return false;
+    }
+    let defaults = unsafe { PlanRef::from_raw(ui.defaults) }
+        .duplicate()
+        .unwrap_or_else(json::Owned::empty_object);
+    let last = defaults.view().duplicate().expect("owned defaults");
+    let view = ViewMark::capture();
+    let drawing = DrawingMark::capture();
+    let accepted = {
+        let edit = Rc::new(RenderEdit {
+            defaults,
+            last: RefCell::new(last),
+            refreshing: std::cell::Cell::new(false),
+            preview: unsafe { RenderPreview::begin() },
+        });
+        let Some(binding) = InspectorContext::register(Rc::clone(&edit)) else {
+            return false;
+        };
+        ui.on_edit = Some(preview_render_edit);
+        ui.context = binding.token();
+        // SAFETY: binding, descriptor and target live until the inspector
+        // is closed. Reentry must still resolve this particular ticket.
+        let ok = unsafe { inspect_settings(&mut ui) } && edit.preview.current();
+        if ok {
+            let images = unsafe { PlanRef::from_raw(plan()) }.field(c"renderBackdrops");
+            let library = unsafe { PlanRef::from_raw(scene_library().data) };
+            prepare_render_edit(
+                unsafe { PlanEdit::from_raw(ui.target) },
+                edit.defaults.view(),
+                images,
+                library,
+            );
+        }
+        ok
+    };
+    // The previous preview must be restored before the redraw.
+    app().rebuild.set(true);
+    unsafe {
+        redraw();
+    }
+    accepted && view.current() && drawing == DrawingMark::capture()
 }
 
-unsafe fn render_dialog(cmd: i32) {
-    let mut defaults = active_render_settings();
-    let r = defaults.as_mut_ptr();
-    let patch: *mut Json = node(OBJECT);
-    let choices: *mut Json = property(scene_library().data, c"render.modes".as_ptr().cast_mut());
-    let images: *mut Json = get(plan(), c"renderBackdrops".as_ptr().cast_mut());
-    let defs: *mut Json = copy(property(
-        scene_library().data,
-        c"render.techniques".as_ptr().cast_mut(),
-    ));
-    merge_fields(defs, get(r, c"techniques".as_ptr().cast_mut()));
-    put(r, c"techniques".as_ptr().cast_mut(), defs);
-    setbool(
-        r,
-        c"_reverseX".as_ptr().cast_mut(),
-        num(r, c"sliceXFrom".as_ptr().cast_mut()) < 0.0f64,
-    );
-    setbool(
-        r,
-        c"_reverseY".as_ptr().cast_mut(),
-        num(r, c"sliceYFrom".as_ptr().cast_mut()) < 0.0f64,
-    );
-    let mut fields: [Setting; 82] = [
-        Setting {
-            page: wide_ptr!("Technique"),
-            path: c"technique".as_ptr().cast_mut(),
-            label: wide_ptr!("Style"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: choices,
-        },
-        Setting {
-            page: wide_ptr!("Technique"),
-            path: c"shadows".as_ptr().cast_mut(),
-            label: wide_ptr!("Cast shadows"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Technique"),
-            path: c"reflections".as_ptr().cast_mut(),
-            label: wide_ptr!("Reflections"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Technique"),
-            path: c"opaqueGlass".as_ptr().cast_mut(),
-            label: wide_ptr!("Opaque glass"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Technique"),
-            path: c"hideFacingWalls".as_ptr().cast_mut(),
-            label: wide_ptr!("Hide facing walls"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Technique"),
-            path: c"shadingContrast".as_ptr().cast_mut(),
-            label: wide_ptr!("Shading contrast"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Technique"),
-            path: c"lineWidth".as_ptr().cast_mut(),
-            label: wide_ptr!("Line width (pixels)"),
-            type_: REAL_VALUE,
-            initial: 1.25f64,
-            min: 0.5f64,
-            max: 6.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Technique"),
-            path: c"handDrawnOnTop".as_ptr().cast_mut(),
-            label: wide_ptr!("Overlay hand drawn edges"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Technique"),
-            path: c"_resetStyle".as_ptr().cast_mut(),
-            label: wide_ptr!("Selected style"),
-            type_: ACTION_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"Reset to Defaults".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Lighting"),
-            path: c"exposure".as_ptr().cast_mut(),
-            label: wide_ptr!("Exposure"),
-            type_: REAL_VALUE,
-            initial: 1.05f64,
-            min: 0.05f64,
-            max: 8.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Lighting"),
-            path: c"autoExposure".as_ptr().cast_mut(),
-            label: wide_ptr!("Automatic exposure"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Lighting"),
-            path: c"toneMapping".as_ptr().cast_mut(),
-            label: wide_ptr!("Tone mapping"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"aces=ACES|agx=AgX|hable=Hable|neutral=Neutral"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Lighting"),
-            path: c"interiorAmbient".as_ptr().cast_mut(),
-            label: wide_ptr!("Interior ambient"),
-            type_: REAL_VALUE,
-            initial: 1.0f64,
-            min: 0.0f64,
-            max: 3.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Lighting"),
-            path: c"daytimeAmbient".as_ptr().cast_mut(),
-            label: wide_ptr!("Daylight ambient"),
-            type_: REAL_VALUE,
-            initial: 1.0f64,
-            min: 0.0f64,
-            max: 3.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Lighting"),
-            path: c"nighttimeAmbient".as_ptr().cast_mut(),
-            label: wide_ptr!("Night ambient"),
-            type_: REAL_VALUE,
-            initial: 1.0f64,
-            min: 0.0f64,
-            max: 3.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Lighting"),
-            path: c"shadowIntensity".as_ptr().cast_mut(),
-            label: wide_ptr!("Shadow strength"),
-            type_: REAL_VALUE,
-            initial: 0.55f64,
-            min: 0.0f64,
-            max: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Effects"),
-            path: c"ao".as_ptr().cast_mut(),
-            label: wide_ptr!("Ambient occlusion"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Effects"),
-            path: c"aoIntensity".as_ptr().cast_mut(),
-            label: wide_ptr!("Occlusion strength"),
-            type_: REAL_VALUE,
-            initial: 1.0f64,
-            min: 0.0f64,
-            max: 2.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Effects"),
-            path: c"bloom".as_ptr().cast_mut(),
-            label: wide_ptr!("Bloom"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Effects"),
-            path: c"bloomStrength".as_ptr().cast_mut(),
-            label: wide_ptr!("Bloom strength"),
-            type_: REAL_VALUE,
-            initial: 0.35f64,
-            min: 0.0f64,
-            max: 3.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Effects"),
-            path: c"hue".as_ptr().cast_mut(),
-            label: wide_ptr!("Hue (degrees)"),
-            type_: REAL_VALUE,
-            initial: 0.0f64,
-            min: -180i32 as f64,
-            max: 180.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Effects"),
-            path: c"saturation".as_ptr().cast_mut(),
-            label: wide_ptr!("Saturation"),
-            type_: REAL_VALUE,
-            initial: 1.0f64,
-            min: 0.0f64,
-            max: 2.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Effects"),
-            path: c"brightness".as_ptr().cast_mut(),
-            label: wide_ptr!("Brightness"),
-            type_: REAL_VALUE,
-            initial: 1.0f64,
-            min: 0.0f64,
-            max: 2.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Backdrop"),
-            path: c"backdrop".as_ptr().cast_mut(),
-            label: wide_ptr!("Background"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"sky=Generated sky|color=Solid color|image=Imported picture"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Backdrop"),
-            path: c"backgroundColor".as_ptr().cast_mut(),
-            label: wide_ptr!("Solid color"),
-            type_: HEX_COLOR,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Backdrop"),
-            path: c"backdropImage".as_ptr().cast_mut(),
-            label: wide_ptr!("Picture"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: images,
-        },
-        Setting {
-            page: wide_ptr!("Backdrop"),
-            path: c"backdropSpherical".as_ptr().cast_mut(),
-            label: wide_ptr!("Wrap around the camera"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Backdrop"),
-            path: c"backdropRotation".as_ptr().cast_mut(),
-            label: wide_ptr!("Rotation (degrees)"),
-            type_: REAL_VALUE,
-            initial: 0.0f64,
-            min: -360i32 as f64,
-            max: 360.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Backdrop"),
-            path: c"clouds".as_ptr().cast_mut(),
-            label: wide_ptr!("Cloud cover"),
-            type_: REAL_VALUE,
-            initial: 0.25f64,
-            min: 0.0f64,
-            max: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Backdrop"),
-            path: c"_timeColor".as_ptr().cast_mut(),
-            label: wide_ptr!("Match solid color to time of day"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Backdrop"),
-            path: c"_remove".as_ptr().cast_mut(),
-            label: wide_ptr!("Remove chosen picture from plan"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Depth of Field"),
-            path: c"dof".as_ptr().cast_mut(),
-            label: wide_ptr!("Depth of field"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Depth of Field"),
-            path: c"fStop".as_ptr().cast_mut(),
-            label: wide_ptr!("Lens f-stop"),
-            type_: REAL_VALUE,
-            initial: 4.0f64,
-            min: 0.5f64,
-            max: 64.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Depth of Field"),
-            path: c"focusDistance".as_ptr().cast_mut(),
-            label: wide_ptr!("Focus distance (0 for auto)"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 100000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Depth Cue"),
-            path: c"depthCue".as_ptr().cast_mut(),
-            label: wide_ptr!("Fade distant objects"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Depth Cue"),
-            path: c"depthStart".as_ptr().cast_mut(),
-            label: wide_ptr!("Start distance"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 100000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Depth Cue"),
-            path: c"depthEnd".as_ptr().cast_mut(),
-            label: wide_ptr!("End distance"),
-            type_: DISTANCE,
-            initial: 480.0f64,
-            min: 0.0f64,
-            max: 100000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Depth Cue"),
-            path: c"depthOpacity".as_ptr().cast_mut(),
-            label: wide_ptr!("Fade strength"),
-            type_: REAL_VALUE,
-            initial: 0.6f64,
-            min: 0.0f64,
-            max: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Depth Cue"),
-            path: c"depthColor".as_ptr().cast_mut(),
-            label: wide_ptr!("Fade color"),
-            type_: HEX_COLOR,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Cross Section"),
-            path: c"sliceX".as_ptr().cast_mut(),
-            label: wide_ptr!("Cut from the left"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Cross Section"),
-            path: c"sliceXPos".as_ptr().cast_mut(),
-            label: wide_ptr!("Horizontal distance"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 1000000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Cross Section"),
-            path: c"_reverseX".as_ptr().cast_mut(),
-            label: wide_ptr!("Measure from right"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Cross Section"),
-            path: c"sliceY".as_ptr().cast_mut(),
-            label: wide_ptr!("Cut from the back"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Cross Section"),
-            path: c"sliceYPos".as_ptr().cast_mut(),
-            label: wide_ptr!("Depth"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 1000000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Cross Section"),
-            path: c"_reverseY".as_ptr().cast_mut(),
-            label: wide_ptr!("Measure from front"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Cross Section"),
-            path: c"sliceZ".as_ptr().cast_mut(),
-            label: wide_ptr!("Cut down from top"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Cross Section"),
-            path: c"sliceZPos".as_ptr().cast_mut(),
-            label: wide_ptr!("Vertical distance"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 1000000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Materials"),
-            path: c"glassColor".as_ptr().cast_mut(),
-            label: wide_ptr!("Glass house color"),
-            type_: HEX_COLOR,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Materials"),
-            path: c"glassOpacity".as_ptr().cast_mut(),
-            label: wide_ptr!("Glass house opacity"),
-            type_: REAL_VALUE,
-            initial: 0.22f64,
-            min: 0.0f64,
-            max: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Materials"),
-            path: c"clayColor".as_ptr().cast_mut(),
-            label: wide_ptr!("Clay color"),
-            type_: HEX_COLOR,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Materials"),
-            path: c"clayUseMaterial".as_ptr().cast_mut(),
-            label: wide_ptr!("Tint clay with materials"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Illustration"),
-            path: c"warmColor".as_ptr().cast_mut(),
-            label: wide_ptr!("Warm color"),
-            type_: HEX_COLOR,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Illustration"),
-            path: c"warmBlend".as_ptr().cast_mut(),
-            label: wide_ptr!("Warm blend"),
-            type_: REAL_VALUE,
-            initial: 0.3f64,
-            min: 0.0f64,
-            max: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Illustration"),
-            path: c"coolColor".as_ptr().cast_mut(),
-            label: wide_ptr!("Cool color"),
-            type_: HEX_COLOR,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Illustration"),
-            path: c"coolBlend".as_ptr().cast_mut(),
-            label: wide_ptr!("Cool blend"),
-            type_: REAL_VALUE,
-            initial: 0.35f64,
-            min: 0.0f64,
-            max: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Illustration"),
-            path: c"watercolorEdges".as_ptr().cast_mut(),
-            label: wide_ptr!("Watercolor edges"),
-            type_: REAL_VALUE,
-            initial: 1.0f64,
-            min: 0.0f64,
-            max: 3.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Illustration"),
-            path: c"watercolorGrain".as_ptr().cast_mut(),
-            label: wide_ptr!("Paper grain"),
-            type_: REAL_VALUE,
-            initial: 1.0f64,
-            min: 0.0f64,
-            max: 3.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Illustration"),
-            path: c"watercolorBleed".as_ptr().cast_mut(),
-            label: wide_ptr!("Color bleed"),
-            type_: REAL_VALUE,
-            initial: 1.0f64,
-            min: 0.0f64,
-            max: 3.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Hand Drawn"),
-            path: c"hdColor".as_ptr().cast_mut(),
-            label: wide_ptr!("Ink color"),
-            type_: HEX_COLOR,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Hand Drawn"),
-            path: c"hdThickness".as_ptr().cast_mut(),
-            label: wide_ptr!("Thickness (pixels)"),
-            type_: REAL_VALUE,
-            initial: 1.5f64,
-            min: 0.5f64,
-            max: 6.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Hand Drawn"),
-            path: c"hdExtend".as_ptr().cast_mut(),
-            label: wide_ptr!("Overrun (pixels)"),
-            type_: REAL_VALUE,
-            initial: 3.0f64,
-            min: 0.0f64,
-            max: 48.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Hand Drawn"),
-            path: c"hdAmplitude".as_ptr().cast_mut(),
-            label: wide_ptr!("Wobble amplitude"),
-            type_: REAL_VALUE,
-            initial: 0.6f64,
-            min: 0.0f64,
-            max: 6.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Hand Drawn"),
-            path: c"hdFrequency".as_ptr().cast_mut(),
-            label: wide_ptr!("Wobble frequency"),
-            type_: REAL_VALUE,
-            initial: 1.0f64,
-            min: 0.0f64,
-            max: 6.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Duotone"),
-            path: c"duoLight".as_ptr().cast_mut(),
-            label: wide_ptr!("Light color"),
-            type_: HEX_COLOR,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Duotone"),
-            path: c"duoDark".as_ptr().cast_mut(),
-            label: wide_ptr!("Dark color"),
-            type_: HEX_COLOR,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Duotone"),
-            path: c"duoDesaturation".as_ptr().cast_mut(),
-            label: wide_ptr!("Desaturation"),
-            type_: REAL_VALUE,
-            initial: 1.0f64,
-            min: 0.0f64,
-            max: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Duotone"),
-            path: c"duoTone".as_ptr().cast_mut(),
-            label: wide_ptr!("Tone balance"),
-            type_: REAL_VALUE,
-            initial: 0.6f64,
-            min: 0.0f64,
-            max: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Ray Tracing"),
-            path: c"ptBounces".as_ptr().cast_mut(),
-            label: wide_ptr!("Diffuse bounces"),
-            type_: INTEGER,
-            initial: 6.0f64,
-            min: 1.0f64,
-            max: 20.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Ray Tracing"),
-            path: c"ptTransBounces".as_ptr().cast_mut(),
-            label: wide_ptr!("Transmission bounces"),
-            type_: INTEGER,
-            initial: 8.0f64,
-            min: 1.0f64,
-            max: 30.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Ray Tracing"),
-            path: c"ptMaxSamples".as_ptr().cast_mut(),
-            label: wide_ptr!("Sample limit"),
-            type_: INTEGER,
-            initial: 500.0f64,
-            min: 1.0f64,
-            max: 100000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Ray Tracing"),
-            path: c"ptEnvironment".as_ptr().cast_mut(),
-            label: wide_ptr!("Day environment"),
-            type_: REAL_VALUE,
-            initial: 1.0f64,
-            min: 0.0f64,
-            max: 10.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Ray Tracing"),
-            path: c"ptNightEnvironment".as_ptr().cast_mut(),
-            label: wide_ptr!("Night environment"),
-            type_: REAL_VALUE,
-            initial: 1.0f64,
-            min: 0.0f64,
-            max: 10.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Ray Tracing"),
-            path: c"ptOnlyBackdrop".as_ptr().cast_mut(),
-            label: wide_ptr!("Use backdrop for environment"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Ray Tracing"),
-            path: c"ptDenoise".as_ptr().cast_mut(),
-            label: wide_ptr!("Denoise ray traced images"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Default Techniques"),
-            path: c"techniques.camera".as_ptr().cast_mut(),
-            label: wide_ptr!("Camera"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: choices,
-        },
-        Setting {
-            page: wide_ptr!("Default Techniques"),
-            path: c"techniques.overview".as_ptr().cast_mut(),
-            label: wide_ptr!("Overview"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: choices,
-        },
-        Setting {
-            page: wide_ptr!("Default Techniques"),
-            path: c"techniques.elevation".as_ptr().cast_mut(),
-            label: wide_ptr!("Elevation"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: choices,
-        },
-        Setting {
-            page: wide_ptr!("Default Techniques"),
-            path: c"techniques.cameraAlt".as_ptr().cast_mut(),
-            label: wide_ptr!("Alternate camera"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: choices,
-        },
-        Setting {
-            page: wide_ptr!("Default Techniques"),
-            path: c"techniques.overviewAlt".as_ptr().cast_mut(),
-            label: wide_ptr!("Alternate overview"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: choices,
-        },
-        Setting {
-            page: wide_ptr!("Default Techniques"),
-            path: c"techniques.elevationAlt".as_ptr().cast_mut(),
-            label: wide_ptr!("Alternate elevation"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: choices,
-        },
-        Setting {
-            page: wide_ptr!("Default Techniques"),
-            path: c"_defaults".as_ptr().cast_mut(),
-            label: wide_ptr!("Use all settings as plan defaults"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Default Techniques"),
-            path: c"_styleDefault".as_ptr().cast_mut(),
-            label: wide_ptr!("Use current style settings as defaults"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Rendering Technique Options"),
-        target: patch,
-        fields: &raw mut fields as *mut Setting,
-        count: ((size_of::<[Setting; 82]>() / size_of::<Setting>()) as i32),
-        initial_page: if cmd == R_DEPTH {
-            wide_ptr!("Depth Cue")
-        } else {
-            (if cmd == R_SLICE {
-                wide_ptr!("Cross Section")
-            } else {
-                (if cmd == R_BACKDROP {
-                    wide_ptr!("Backdrop")
-                } else {
-                    wide_ptr!("Technique")
-                })
-            })
-        },
-        defaults: r,
+/// # Safety
+/// Run the modal rendering form on the editor thread.
+pub(crate) unsafe fn edit_render_settings(
+    title: &[u16],
+    fields: &mut InspectorFields,
+    defaults: &mut json::Owned,
+    initial: Option<&'static [u16]>,
+) -> Option<json::Owned> {
+    let mut draft = json::Owned::empty_object();
+    let options = Inspector {
+        defaults: defaults.as_mut_ptr(),
+        initial_page: initial
+            .filter(|page| page.last() == Some(&0))
+            .map_or(null_mut(), |p| p.as_ptr().cast_mut()),
         ..Default::default()
     };
-    if inspect_render(&raw mut ui) {
-        let mut edited: bool = false;
-        let asset: *mut Json = find_id(
-            images,
-            text(
-                if !get(patch, c"backdropImage".as_ptr().cast_mut()).is_null() {
-                    patch
-                } else {
-                    r
-                },
-                c"backdropImage".as_ptr().cast_mut(),
-            ),
-        );
-        if (flag(patch, c"_remove".as_ptr().cast_mut()) as i32) != 0 && !asset.is_null() {
-            let key = PlanRef::from_raw(asset).id().to_owned();
-            clear_image_use(PlanEdit::from_raw(r), &key);
-            clear_image_use(PlanEdit::from_raw(patch), &key);
-            edited = remove_backdrop(plan(), key.as_ptr().cast_mut());
-            setstr(
-                patch,
-                c"backdropImage".as_ptr().cast_mut(),
-                c"".as_ptr().cast_mut(),
-            );
-            if is(
-                patch,
-                c"backdrop".as_ptr().cast_mut(),
-                c"image".as_ptr().cast_mut(),
-            ) {
-                setstr(
-                    patch,
-                    c"backdrop".as_ptr().cast_mut(),
-                    c"sky".as_ptr().cast_mut(),
-                );
+    // SAFETY: the field table, initial page, defaults and detached target
+    // all outlive the modal call.
+    let ok = fields.with_descriptor(title, draft.as_mut_ptr(), options, |ui| unsafe {
+        inspect_render(ui)
+    });
+    ok.then_some(draft)
+}
+
+#[test]
+fn render_adjustments_keep_pending_edits_and_nested_technique_fields() {
+    let mut changes=json::Owned::from_bytes(br#"{"exposure":1.5,"sunDirection":30,"sunAngleId":"sun1","backdropImage":"photo","_reverseX":true,"techniques.camera":"lines"}"#).unwrap();
+    let drawing =
+        json::Owned::from_bytes(br#"{"renderBackdrops":[{"id":"photo","spherical":true}]}"#)
+            .unwrap();
+    let mut last = json::Owned::empty_object();
+    let update = adjust_render_fields(
+        changes.edit(),
+        last.edit(),
+        PlanRef::empty(),
+        drawing.view(),
+        PlanRef::empty(),
+    );
+    let patch = update.patch.view();
+    assert!(patch.is(c"sunSource", c"angle") && patch.is(c"sunMode", c"fixed"));
+    assert!(patch.is(c"backdrop", c"image") && patch.flag(c"backdropSpherical"));
+    assert!(patch.has(c"autoExposure") && !patch.flag(c"autoExposure"));
+    assert!(patch.property(c"techniques.camera").as_text() == c"lines");
+    assert_eq!(patch.num(c"sliceXFrom"), -1.);
+    assert!(!patch.has(c"_reverseX") && last.view().flag(c"_reverseX"));
+    let again = adjust_render_fields(
+        changes.edit(),
+        last.edit(),
+        PlanRef::empty(),
+        drawing.view(),
+        PlanRef::empty(),
+    );
+    assert!(again.refresh.is_empty());
+}
+
+#[test]
+fn render_reset_restores_only_the_requested_panel() {
+    let drawing = json::Owned::from_bytes(
+        br#"{"rendering":{"sunIntensity":1.4,"lineWidth":3.5,"exposure":0.5}}"#,
+    )
+    .unwrap();
+    let library = json::Owned::from_bytes(
+        br#"{"render":{"settings":{"lineWidth":2,"sunMode":"fixed","sunIntensity":1.1}}}"#,
+    )
+    .unwrap();
+    let mut changes = json::Owned::from_bytes(br#"{"_resetSun":true,"exposure":3}"#).unwrap();
+    let mut last = json::Owned::empty_object();
+    let update = adjust_render_fields(
+        changes.edit(),
+        last.edit(),
+        PlanRef::empty(),
+        drawing.view(),
+        library.view(),
+    );
+    assert!(update.restored && update.refresh.contains(&c"sunMode"));
+    assert_eq!(changes.view().num(c"sunIntensity"), 1.4);
+    assert_eq!(changes.view().num(c"exposure"), 3.);
+    assert!(!changes.view().has(c"lineWidth"));
+}
+
+fn render_backdrop_choices(images: PlanRef<'_>) -> Option<json::Owned> {
+    if images.is_null() {
+        return None;
+    }
+    // The combo needs the metadata. Keep the potentially large encoded
+    // image data in the drawing and keep all row labels alive locally.
+    let mut choices = json::Owned::empty_object();
+    let mut rows = json::Owned::empty_array();
+    for image in images.children() {
+        let mut row = json::Owned::empty_object();
+        for field in image.children() {
+            if let Some(key) = field.key().filter(|&key| key != c"src") {
+                row.edit().copy_value(key, field);
             }
-        } else if !asset.is_null()
-            && !get(patch, c"backdropSpherical".as_ptr().cast_mut()).is_null()
-            && (flag(patch, c"backdropSpherical".as_ptr().cast_mut()) as i32)
-                != (flag(asset, c"spherical".as_ptr().cast_mut()) as i32)
-        {
-            setbool(
-                asset,
-                c"spherical".as_ptr().cast_mut(),
-                flag(patch, c"backdropSpherical".as_ptr().cast_mut()),
-            );
-            edited = true;
         }
-        unset(patch, c"_remove".as_ptr().cast_mut());
-        if (flag(patch, c"_styleDefault".as_ptr().cast_mut()) as i32) != 0
-            && !flag(patch, c"_defaults".as_ptr().cast_mut())
+        rows.edit().append_owned(row);
+    }
+    choices.edit().replace(c"renderBackdrops", rows);
+    choices.view().field(c"renderBackdrops").duplicate()
+}
+
+fn render_form(
+    mut defaults: PlanEdit<'_>,
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+) -> InspectorFields {
+    let choices = InspectorChoices::new(
+        library
+            .property(c"render.modes")
+            .duplicate()
+            .unwrap_or_else(json::Owned::empty_array),
+    );
+    let images = render_backdrop_choices(drawing.field(c"renderBackdrops"));
+    let mut modes = library
+        .property(c"render.techniques")
+        .duplicate()
+        .unwrap_or_else(json::Owned::empty_object);
+    modes
+        .edit()
+        .merge_from(defaults.view().field(c"techniques"));
+    defaults.replace(c"techniques", modes);
+    defaults.set_flag(c"_reverseX", defaults.view().num(c"sliceXFrom") < 0.);
+    defaults.set_flag(c"_reverseY", defaults.view().num(c"sliceYFrom") < 0.);
+    let mut fields = InspectorFields::default();
+    fields
+        .add(
+            wide_str!("Technique"),
+            c"technique",
+            wide_str!("Style"),
+            CHOICE,
+        )
+        .shared_items(&choices);
+    fields.add(
+        wide_str!("Technique"),
+        c"shadows",
+        wide_str!("Cast shadows"),
+        CHECK_BOX,
+    );
+    fields.add(
+        wide_str!("Technique"),
+        c"reflections",
+        wide_str!("Reflections"),
+        CHECK_BOX,
+    );
+    fields.add(
+        wide_str!("Technique"),
+        c"opaqueGlass",
+        wide_str!("Opaque glass"),
+        CHECK_BOX,
+    );
+    fields.add(
+        wide_str!("Technique"),
+        c"hideFacingWalls",
+        wide_str!("Hide facing walls"),
+        CHECK_BOX,
+    );
+    fields.add(
+        wide_str!("Technique"),
+        c"shadingContrast",
+        wide_str!("Shading contrast"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Technique"),
+            c"lineWidth",
+            wide_str!("Line width (pixels)"),
+            REAL_VALUE,
+        )
+        .range(1.25f64, 0.5f64, 6.);
+    fields.add(
+        wide_str!("Technique"),
+        c"handDrawnOnTop",
+        wide_str!("Overlay hand drawn edges"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Technique"),
+            c"_resetStyle",
+            wide_str!("Selected style"),
+            ACTION_FIELD,
+        )
+        .options(c"Reset to Defaults");
+    fields
+        .add(
+            wide_str!("Lighting"),
+            c"exposure",
+            wide_str!("Exposure"),
+            REAL_VALUE,
+        )
+        .range(1.05f64, 0.05f64, 8.);
+    fields.add(
+        wide_str!("Lighting"),
+        c"autoExposure",
+        wide_str!("Automatic exposure"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Lighting"),
+            c"toneMapping",
+            wide_str!("Tone mapping"),
+            CHOICE,
+        )
+        .options(c"aces=ACES|agx=AgX|hable=Hable|neutral=Neutral");
+    fields
+        .add(
+            wide_str!("Lighting"),
+            c"interiorAmbient",
+            wide_str!("Interior ambient"),
+            REAL_VALUE,
+        )
+        .range(1., 0., 3.);
+    fields
+        .add(
+            wide_str!("Lighting"),
+            c"daytimeAmbient",
+            wide_str!("Daylight ambient"),
+            REAL_VALUE,
+        )
+        .range(1., 0., 3.);
+    fields
+        .add(
+            wide_str!("Lighting"),
+            c"nighttimeAmbient",
+            wide_str!("Night ambient"),
+            REAL_VALUE,
+        )
+        .range(1., 0., 3.);
+    fields
+        .add(
+            wide_str!("Lighting"),
+            c"shadowIntensity",
+            wide_str!("Shadow strength"),
+            REAL_VALUE,
+        )
+        .range(0.55f64, 0., 1.);
+    fields.add(
+        wide_str!("Effects"),
+        c"ao",
+        wide_str!("Ambient occlusion"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Effects"),
+            c"aoIntensity",
+            wide_str!("Occlusion strength"),
+            REAL_VALUE,
+        )
+        .range(1., 0., 2.);
+    fields.add(
+        wide_str!("Effects"),
+        c"bloom",
+        wide_str!("Bloom"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Effects"),
+            c"bloomStrength",
+            wide_str!("Bloom strength"),
+            REAL_VALUE,
+        )
+        .range(0.35f64, 0., 3.);
+    fields
+        .add(
+            wide_str!("Effects"),
+            c"hue",
+            wide_str!("Hue (degrees)"),
+            REAL_VALUE,
+        )
+        .range(0., -180., 180.);
+    fields
+        .add(
+            wide_str!("Effects"),
+            c"saturation",
+            wide_str!("Saturation"),
+            REAL_VALUE,
+        )
+        .range(1., 0., 2.);
+    fields
+        .add(
+            wide_str!("Effects"),
+            c"brightness",
+            wide_str!("Brightness"),
+            REAL_VALUE,
+        )
+        .range(1., 0., 2.);
+    fields
+        .add(
+            wide_str!("Backdrop"),
+            c"backdrop",
+            wide_str!("Background"),
+            CHOICE,
+        )
+        .options(c"sky=Generated sky|color=Solid color|image=Imported picture");
+    fields.add(
+        wide_str!("Backdrop"),
+        c"backgroundColor",
+        wide_str!("Solid color"),
+        HEX_COLOR,
+    );
+    {
+        let image_field = fields.add(
+            wide_str!("Backdrop"),
+            c"backdropImage",
+            wide_str!("Picture"),
+            CHOICE,
+        );
+        if let Some(items) = images {
+            image_field.items(items);
+        }
+    }
+    fields.add(
+        wide_str!("Backdrop"),
+        c"backdropSpherical",
+        wide_str!("Wrap around the camera"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Backdrop"),
+            c"backdropRotation",
+            wide_str!("Rotation (degrees)"),
+            REAL_VALUE,
+        )
+        .range(0., -360., 360.);
+    fields
+        .add(
+            wide_str!("Backdrop"),
+            c"clouds",
+            wide_str!("Cloud cover"),
+            REAL_VALUE,
+        )
+        .range(0.25f64, 0., 1.);
+    fields.add(
+        wide_str!("Backdrop"),
+        c"_timeColor",
+        wide_str!("Match solid color to time of day"),
+        CHECK_BOX,
+    );
+    fields.add(
+        wide_str!("Backdrop"),
+        c"_remove",
+        wide_str!("Remove chosen picture from plan"),
+        CHECK_BOX,
+    );
+    fields.add(
+        wide_str!("Depth of Field"),
+        c"dof",
+        wide_str!("Depth of field"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Depth of Field"),
+            c"fStop",
+            wide_str!("Lens f-stop"),
+            REAL_VALUE,
+        )
+        .range(4., 0.5f64, 64.);
+    fields
+        .add(
+            wide_str!("Depth of Field"),
+            c"focusDistance",
+            wide_str!("Focus distance (0 for auto)"),
+            DISTANCE,
+        )
+        .range(0., 0., 100000.);
+    fields.add(
+        wide_str!("Depth Cue"),
+        c"depthCue",
+        wide_str!("Fade distant objects"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Depth Cue"),
+            c"depthStart",
+            wide_str!("Start distance"),
+            DISTANCE,
+        )
+        .range(0., 0., 100000.);
+    fields
+        .add(
+            wide_str!("Depth Cue"),
+            c"depthEnd",
+            wide_str!("End distance"),
+            DISTANCE,
+        )
+        .range(480., 0., 100000.);
+    fields
+        .add(
+            wide_str!("Depth Cue"),
+            c"depthOpacity",
+            wide_str!("Fade strength"),
+            REAL_VALUE,
+        )
+        .range(0.6f64, 0., 1.);
+    fields.add(
+        wide_str!("Depth Cue"),
+        c"depthColor",
+        wide_str!("Fade color"),
+        HEX_COLOR,
+    );
+    fields.add(
+        wide_str!("Cross Section"),
+        c"sliceX",
+        wide_str!("Cut from the left"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Cross Section"),
+            c"sliceXPos",
+            wide_str!("Horizontal distance"),
+            DISTANCE,
+        )
+        .range(0., 0., 1000000.);
+    fields.add(
+        wide_str!("Cross Section"),
+        c"_reverseX",
+        wide_str!("Measure from right"),
+        CHECK_BOX,
+    );
+    fields.add(
+        wide_str!("Cross Section"),
+        c"sliceY",
+        wide_str!("Cut from the back"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Cross Section"),
+            c"sliceYPos",
+            wide_str!("Depth"),
+            DISTANCE,
+        )
+        .range(0., 0., 1000000.);
+    fields.add(
+        wide_str!("Cross Section"),
+        c"_reverseY",
+        wide_str!("Measure from front"),
+        CHECK_BOX,
+    );
+    fields.add(
+        wide_str!("Cross Section"),
+        c"sliceZ",
+        wide_str!("Cut down from top"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Cross Section"),
+            c"sliceZPos",
+            wide_str!("Vertical distance"),
+            DISTANCE,
+        )
+        .range(0., 0., 1000000.);
+    fields.add(
+        wide_str!("Materials"),
+        c"glassColor",
+        wide_str!("Glass house color"),
+        HEX_COLOR,
+    );
+    fields
+        .add(
+            wide_str!("Materials"),
+            c"glassOpacity",
+            wide_str!("Glass house opacity"),
+            REAL_VALUE,
+        )
+        .range(0.22f64, 0., 1.);
+    fields.add(
+        wide_str!("Materials"),
+        c"clayColor",
+        wide_str!("Clay color"),
+        HEX_COLOR,
+    );
+    fields.add(
+        wide_str!("Materials"),
+        c"clayUseMaterial",
+        wide_str!("Tint clay with materials"),
+        CHECK_BOX,
+    );
+    fields.add(
+        wide_str!("Illustration"),
+        c"warmColor",
+        wide_str!("Warm color"),
+        HEX_COLOR,
+    );
+    fields
+        .add(
+            wide_str!("Illustration"),
+            c"warmBlend",
+            wide_str!("Warm blend"),
+            REAL_VALUE,
+        )
+        .range(0.3f64, 0., 1.);
+    fields.add(
+        wide_str!("Illustration"),
+        c"coolColor",
+        wide_str!("Cool color"),
+        HEX_COLOR,
+    );
+    fields
+        .add(
+            wide_str!("Illustration"),
+            c"coolBlend",
+            wide_str!("Cool blend"),
+            REAL_VALUE,
+        )
+        .range(0.35f64, 0., 1.);
+    fields
+        .add(
+            wide_str!("Illustration"),
+            c"watercolorEdges",
+            wide_str!("Watercolor edges"),
+            REAL_VALUE,
+        )
+        .range(1., 0., 3.);
+    fields
+        .add(
+            wide_str!("Illustration"),
+            c"watercolorGrain",
+            wide_str!("Paper grain"),
+            REAL_VALUE,
+        )
+        .range(1., 0., 3.);
+    fields
+        .add(
+            wide_str!("Illustration"),
+            c"watercolorBleed",
+            wide_str!("Color bleed"),
+            REAL_VALUE,
+        )
+        .range(1., 0., 3.);
+    fields.add(
+        wide_str!("Hand Drawn"),
+        c"hdColor",
+        wide_str!("Ink color"),
+        HEX_COLOR,
+    );
+    fields
+        .add(
+            wide_str!("Hand Drawn"),
+            c"hdThickness",
+            wide_str!("Thickness (pixels)"),
+            REAL_VALUE,
+        )
+        .range(1.5f64, 0.5f64, 6.);
+    fields
+        .add(
+            wide_str!("Hand Drawn"),
+            c"hdExtend",
+            wide_str!("Overrun (pixels)"),
+            REAL_VALUE,
+        )
+        .range(3., 0., 48.);
+    fields
+        .add(
+            wide_str!("Hand Drawn"),
+            c"hdAmplitude",
+            wide_str!("Wobble amplitude"),
+            REAL_VALUE,
+        )
+        .range(0.6f64, 0., 6.);
+    fields
+        .add(
+            wide_str!("Hand Drawn"),
+            c"hdFrequency",
+            wide_str!("Wobble frequency"),
+            REAL_VALUE,
+        )
+        .range(1., 0., 6.);
+    fields.add(
+        wide_str!("Duotone"),
+        c"duoLight",
+        wide_str!("Light color"),
+        HEX_COLOR,
+    );
+    fields.add(
+        wide_str!("Duotone"),
+        c"duoDark",
+        wide_str!("Dark color"),
+        HEX_COLOR,
+    );
+    fields
+        .add(
+            wide_str!("Duotone"),
+            c"duoDesaturation",
+            wide_str!("Desaturation"),
+            REAL_VALUE,
+        )
+        .range(1., 0., 1.);
+    fields
+        .add(
+            wide_str!("Duotone"),
+            c"duoTone",
+            wide_str!("Tone balance"),
+            REAL_VALUE,
+        )
+        .range(0.6f64, 0., 1.);
+    fields
+        .add(
+            wide_str!("Ray Tracing"),
+            c"ptBounces",
+            wide_str!("Diffuse bounces"),
+            INTEGER,
+        )
+        .range(6., 1., 20.);
+    fields
+        .add(
+            wide_str!("Ray Tracing"),
+            c"ptTransBounces",
+            wide_str!("Transmission bounces"),
+            INTEGER,
+        )
+        .range(8., 1., 30.);
+    fields
+        .add(
+            wide_str!("Ray Tracing"),
+            c"ptMaxSamples",
+            wide_str!("Sample limit"),
+            INTEGER,
+        )
+        .range(500., 1., 100000.);
+    fields
+        .add(
+            wide_str!("Ray Tracing"),
+            c"ptEnvironment",
+            wide_str!("Day environment"),
+            REAL_VALUE,
+        )
+        .range(1., 0., 10.);
+    fields
+        .add(
+            wide_str!("Ray Tracing"),
+            c"ptNightEnvironment",
+            wide_str!("Night environment"),
+            REAL_VALUE,
+        )
+        .range(1., 0., 10.);
+    fields.add(
+        wide_str!("Ray Tracing"),
+        c"ptOnlyBackdrop",
+        wide_str!("Use backdrop for environment"),
+        CHECK_BOX,
+    );
+    fields.add(
+        wide_str!("Ray Tracing"),
+        c"ptDenoise",
+        wide_str!("Denoise ray traced images"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Default Techniques"),
+            c"techniques.camera",
+            wide_str!("Camera"),
+            CHOICE,
+        )
+        .shared_items(&choices);
+    fields
+        .add(
+            wide_str!("Default Techniques"),
+            c"techniques.overview",
+            wide_str!("Overview"),
+            CHOICE,
+        )
+        .shared_items(&choices);
+    fields
+        .add(
+            wide_str!("Default Techniques"),
+            c"techniques.elevation",
+            wide_str!("Elevation"),
+            CHOICE,
+        )
+        .shared_items(&choices);
+    fields
+        .add(
+            wide_str!("Default Techniques"),
+            c"techniques.cameraAlt",
+            wide_str!("Alternate camera"),
+            CHOICE,
+        )
+        .shared_items(&choices);
+    fields
+        .add(
+            wide_str!("Default Techniques"),
+            c"techniques.overviewAlt",
+            wide_str!("Alternate overview"),
+            CHOICE,
+        )
+        .shared_items(&choices);
+    fields
+        .add(
+            wide_str!("Default Techniques"),
+            c"techniques.elevationAlt",
+            wide_str!("Alternate elevation"),
+            CHOICE,
+        )
+        .shared_items(&choices);
+    fields.add(
+        wide_str!("Default Techniques"),
+        c"_defaults",
+        wide_str!("Use all settings as plan defaults"),
+        CHECK_BOX,
+    );
+    fields.add(
+        wide_str!("Default Techniques"),
+        c"_styleDefault",
+        wide_str!("Use current style settings as defaults"),
+        CHECK_BOX,
+    );
+    fields
+}
+
+#[derive(Default)]
+struct RenderEffects {
+    edited: bool,
+    clear_image: bool,
+}
+
+fn apply_render_form(
+    mut drawing: PlanEdit<'_>,
+    tabs: PlanEdit<'_>,
+    mut defaults: PlanEdit<'_>,
+    mut patch: PlanEdit<'_>,
+    library: PlanRef<'_>,
+) -> RenderEffects {
+    let mut effects = RenderEffects::default();
+    let source = if patch.view().has(c"backdropImage") {
+        patch.view()
+    } else {
+        defaults.view()
+    };
+    let images = drawing.view().field(c"renderBackdrops");
+    if let Some(index) = images.id_index(source.text(c"backdropImage")) {
+        let asset = images.at(index);
+        if patch.view().flag(c"_remove") {
+            let key = asset.id().to_owned();
+            clear_image_use(defaults.reborrow(), &key);
+            clear_image_use(patch.reborrow(), &key);
+            if discard_backdrop(drawing.reborrow(), &key) {
+                clear_view_images(tabs, &key);
+                effects.clear_image = true;
+                effects.edited = true;
+            }
+            patch.set_text(c"backdropImage", c"");
+            if patch.view().is(c"backdrop", c"image") {
+                patch.set_text(c"backdrop", c"sky");
+            }
+        } else if patch.view().has(c"backdropSpherical")
+            && patch.view().flag(c"backdropSpherical") != asset.flag(c"spherical")
         {
-            let look: *mut Json = copy(r);
-            merge_fields(look, patch);
+            drawing
+                .field(c"renderBackdrops")
+                .at(index)
+                .set_flag(c"spherical", patch.view().flag(c"backdropSpherical"));
+            effects.edited = true;
+        }
+    }
+    patch.unset(c"_remove");
+    if patch.view().flag(c"_styleDefault") && !patch.view().flag(c"_defaults") {
+        if let Some(mut look) = defaults.view().duplicate() {
+            look.edit().merge_from(patch.view());
             copy_panel(
-                null_mut::<c_void>(),
-                ensure(plan(), c"rendering".as_ptr().cast_mut(), OBJECT),
-                look,
-                mode_index(PlanRef::from_raw(look).text(c"technique")),
+                drawing.ensure_object(c"rendering"),
+                look.view(),
+                mode_index(look.view().text(c"technique")),
             );
-            drop(look);
-            edited = true;
+            effects.edited = true;
         }
-        unset(patch, c"_styleDefault".as_ptr().cast_mut());
-        if flag(patch, c"_defaults".as_ptr().cast_mut()) {
-            unset(patch, c"_defaults".as_ptr().cast_mut());
-            unset(r, c"_reverseX".as_ptr().cast_mut());
-            unset(r, c"_reverseY".as_ptr().cast_mut());
-            merge_fields(r, patch);
-            render_sanitize(r);
-            merge_fields(ensure(plan(), c"rendering".as_ptr().cast_mut(), OBJECT), r);
-            edited = true;
-        }
-        if edited {
+    }
+    patch.unset(c"_styleDefault");
+    if patch.view().flag(c"_defaults") {
+        patch.unset(c"_defaults");
+        defaults.unset(c"_reverseX");
+        defaults.unset(c"_reverseY");
+        defaults.merge_from(patch.view());
+        sanitize_render(defaults.reborrow(), library);
+        drawing
+            .ensure_object(c"rendering")
+            .merge_from(defaults.view());
+        effects.edited = true;
+    }
+    effects
+}
+
+/// # Safety
+/// Run on the active editor thread. All modal inputs are detached and
+/// no plan, tab or catalog borrow survives a synchronous notification.
+unsafe fn render_dialog(cmd: i32) {
+    let Some(mark) = DrawingMark::capture() else {
+        return;
+    };
+    let view = ViewMark::capture();
+    let mut defaults = unsafe { active_render_settings() };
+    let mut fields = render_form(
+        defaults.edit(),
+        unsafe { PlanRef::from_raw(scene_library().data) },
+        unsafe { PlanRef::from_raw(plan()) },
+    );
+    let page: &[u16] = match cmd {
+        R_DEPTH => wide_str!("Depth Cue"),
+        R_SLICE => wide_str!("Cross Section"),
+        R_BACKDROP => wide_str!("Backdrop"),
+        _ => wide_str!("Technique"),
+    };
+    let Some(mut patch) = (unsafe {
+        edit_render_settings(
+            wide_str!("Rendering Technique Options"),
+            &mut fields,
+            &mut defaults,
+            Some(page),
+        )
+    }) else {
+        return;
+    };
+    if !mark.current() || !view.current() {
+        return;
+    }
+    // SAFETY: reacquire the original drawing and independent tab roots
+    // after the modal dialog. Finish editing before notifying the window.
+    let effects = apply_render_form(
+        unsafe { PlanEdit::from_raw(plan()) },
+        unsafe { PlanEdit::from_raw(app().render_tabs.get()) },
+        defaults.edit(),
+        patch.edit(),
+        unsafe { PlanRef::from_raw(scene_library().data) },
+    );
+    if effects.clear_image {
+        clear_backdrop();
+    }
+    if effects.edited && mark.current() && view.current() {
+        unsafe {
             changed(true);
         }
-        render_change(patch);
     }
-    drop(patch);
+    if mark.same_drawing() && view.current() {
+        unsafe {
+            change_render_settings(patch);
+        }
+    }
 }
 
 const TOGGLES: [(i32, &std::ffi::CStr); 8] = [

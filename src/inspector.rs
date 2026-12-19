@@ -4360,6 +4360,20 @@ impl InspectorFields {
         target: *mut Json,
         options: Inspector,
     ) -> bool {
+        // SAFETY: the target, descriptors and borrowed options live for
+        // the entire synchronous visit or modal inspector.
+        self.with_descriptor(title, target, options, |ui| unsafe { inspect_settings(ui) })
+    }
+
+    /// Assemble the native table only for the duration of a synchronous
+    /// visitor. The Rust fields own every choice list and string.
+    pub(crate) fn with_descriptor(
+        &mut self,
+        title: &[u16],
+        target: *mut Json,
+        options: Inspector,
+        visit: impl FnOnce(&mut Inspector) -> bool,
+    ) -> bool {
         let mut title = chooser_caption(title);
         let mut fields: Vec<_> = self.0.iter_mut().map(InspectorField::descriptor).collect();
         let Ok(count) = i32::try_from(fields.len()) else {
@@ -4372,9 +4386,7 @@ impl InspectorFields {
             count,
             ..options
         };
-        // SAFETY: the target and descriptor storage are independent and
-        // remain live throughout the modal call or synchronous batch visit.
-        unsafe { inspect_settings(&mut ui) }
+        visit(&mut ui)
     }
 }
 

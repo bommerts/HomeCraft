@@ -14526,6 +14526,20 @@ static void replace_backdrop_view(void) {
     CHECK(slot && app.view == ORBIT_VIEW && view_command(VIEW_CLOSE));
     CHECK(view_open(ORBIT_VIEW, NULL, true) && view_active() == slot && app.view == ORBIT_VIEW);
 }
+static int change_depth_tab(HWND h) {
+    depth_options(h);
+    CHECK(flag(app.render_preview, "depthCue"));
+    replace_backdrop_view();
+    inspector_change(h, 3, L"0.71");
+    CHECK(!app.render_preview);
+    return IDOK;
+}
+static int change_depth_floor(HWND h) {
+    depth_options(h);
+    CHECK(flag(app.render_preview, "depthCue"));
+    change_export_floor();
+    return IDOK;
+}
 static void sky_commands(const wchar_t *dir) {
     command(NEW_PLAN);
     command(SELECT_TOOL);
@@ -14545,6 +14559,13 @@ static void sky_commands(const wchar_t *dir) {
     CHECK(menu_checked(R_DENOISE) != denoise);
     command(SHADED);
     CHECK(!menu_enabled(R_DENOISE));
+    expect_inspector(L"Rendering Technique Options", change_depth_tab);
+    command(R_DEPTH);
+    CHECK(!app.render_preview && !menu_checked(R_DEPTH));
+    expect_inspector(L"Rendering Technique Options", change_depth_floor);
+    command(R_DEPTH);
+    CHECK(!app.render_preview && !menu_checked(R_DEPTH) && app.level == 1);
+    app.level = 0;
     expect_inspector(L"Rendering Technique Options", depth_options);
     command(R_DEPTH);
     Json *o = render_options(plan(), app.lens);
