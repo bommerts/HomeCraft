@@ -21887,6 +21887,22 @@ static int map_import_rows(HWND h) {
     SendMessageW(h, WM_COMMAND, IDOK, 0);
     return IDOK;
 }
+static int cancel_import_rows(HWND h) {
+    HWND list = GetDlgItem(h, 13);
+    CHECK(ListView_GetItemCount(list) == 3);
+    CHECK(Header_GetItemCount(ListView_GetHeader(list)) == 4);
+    SendMessageW(h, WM_COMMAND, 12, 0);
+    CHECK(!ListView_GetCheckState(list, 0) && IsWindowEnabled(GetDlgItem(h, IDOK)));
+    SendMessageW(h, WM_COMMAND, IDCANCEL, 0);
+    return IDCANCEL;
+}
+static int stale_import_rows(HWND h) {
+    SendMessageW(h, WM_COMMAND, 11, 0);
+    CHECK(IsWindowEnabled(GetDlgItem(h, IDOK)));
+    app.doc.revision++;
+    SendMessageW(h, WM_COMMAND, IDOK, 0);
+    return IDOK;
+}
 static int edit_import_scale(HWND h) {
     inspector_page(h, L"Drawing");
     inspector_change(h, 0, L"Survey");
@@ -21974,6 +21990,13 @@ static void test_cad_imports(void) {
     Json *map = get(options, "layerMap");
     CHECK(is(map, "Walls", "walls") && is(map, "ELEV", "cad:ELEV") && is(map, "XX", "cad:XX"));
     CHECK(is(get(options, "convert"), "ELEV", "elevation") && count(get(options, "hidden")) == 1);
+    uint64_t layer_stamp = json_stamp(0, options);
+    dialog_test = cancel_import_rows;
+    CHECK(!edit_import_layers(NULL, get(file, "layers"), get(file, "shapes"), options, CAD_MAP_PLACED));
+    CHECK(!dialog_test && json_stamp(0, options) == layer_stamp);
+    dialog_test = stale_import_rows;
+    CHECK(!edit_import_layers(NULL, get(file, "layers"), get(file, "shapes"), options, CAD_MAP_NEW));
+    CHECK(!dialog_test && json_stamp(0, options) == layer_stamp);
     Json *o = place_import(p, file, level_id(), v(100, 70), map);
     CHECK(o && count(get(p, "cadImports")) == 1);
     put(o, "hidden", copy(get(options, "hidden")));

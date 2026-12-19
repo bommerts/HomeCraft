@@ -513,10 +513,13 @@ fn created_layers<'a>(p: PlanRef<'a>) -> Vec<&'a CStr> {
 /// `p` must be null or a live plan. The caller owns the result.
 #[no_mangle]
 pub unsafe extern "C" fn import_layers(p: *mut Json) -> *mut Json {
-    let result = node(ARRAY);
-    // SAFETY: the plan does not change during the call, and the new list is
-    // separate from it.
-    let (p, mut rows) = unsafe { (PlanRef::from_raw(p), PlanEdit::from_raw(result)) };
+    // SAFETY: the drawing stays unchanged while its layer keys are read.
+    imported_layer_rows(unsafe { PlanRef::from_raw(p) }).into_raw()
+}
+
+pub(crate) fn imported_layer_rows(p: PlanRef<'_>) -> json::Owned {
+    let mut result = json::Owned::empty_array();
+    let mut rows = result.edit();
     for key in created_layers(p) {
         let mut row = rows.append_object();
         row.set_text(c"id", key);
@@ -927,17 +930,106 @@ fn walk_import(
     true
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct ImportLayers {
-    pub layout: DialogLayout,
-    pub layers: *mut Json,
-    pub shapes: *mut Json,
-    pub draft: *mut Json,
-    pub targets: *mut Json,
-    pub mode: i32,
-    pub updating: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CadMapping {
+    Placed,
+    New,
+    Walls,
 }
+
+impl CadMapping {
+    fn fields(self) -> &'static [&'static CStr] {
+        match self {
+            Self::Placed => &[c"hidden", c"layerMap"],
+            Self::New => &[c"hidden", c"layerMap", c"convert"],
+            Self::Walls => &[c"hidden"],
+        }
+    }
+
+    fn widths(self, client: i32) -> [i32; 5] {
+        let width = client.saturating_sub(4).max(320);
+        let conversion = if self == Self::New { width / 5 } else { 0 };
+        let plan = if self == Self::Walls {
+            0
+        } else {
+            (width - conversion) / 3
+        };
+        [
+            width - width / 8 - width / 7 - conversion - plan,
+            width / 8,
+            width / 7,
+            plan,
+            conversion,
+        ]
+    }
+}
+
+struct LayerSource {
+    name: CString,
+    color: CString,
+    count: i32,
+}
+
+/// Keep no references to the source drawing while a nested window is open.
+/// Counts are computed once. The geometry may contain millions of points.
+#[derive(Clone)]
+pub(crate) struct CadLayers {
+    rows: std::rc::Rc<[LayerSource]>,
+    too_many: bool,
+}
+
+impl CadLayers {
+    pub(crate) fn read(layers: PlanRef<'_>, shapes: PlanRef<'_>) -> Self {
+        let n = layers.count();
+        if !(1..=IMPORT_LAYER_LIMIT).contains(&n) {
+            return Self {
+                rows: Default::default(),
+                too_many: n > IMPORT_LAYER_LIMIT,
+            };
+        }
+        let counts = layer_counts(shapes, n);
+        let rows = layers
+            .children()
+            .zip(counts)
+            .map(|(row, count)| LayerSource {
+                name: row.text(c"name").to_owned(),
+                color: row.text(c"color").to_owned(),
+                count: if row.has(c"count") {
+                    clamp(row.num(c"count"), 0., 10000000.) as i32
+                } else {
+                    count
+                },
+            })
+            .collect();
+        Self {
+            rows,
+            too_many: false,
+        }
+    }
+
+    pub(crate) fn form(&self, mode: CadMapping, options: PlanRef<'_>) -> LayerForm {
+        let mut draft = json::Owned::empty_object();
+        for key in mode.fields() {
+            draft.edit().copy_field(options, key);
+        }
+        LayerForm {
+            layers: self.clone(),
+            draft,
+            mode,
+            targets: Vec::new(),
+            layout: DialogLayout::default(),
+        }
+    }
+}
+
+pub(crate) struct LayerForm {
+    layers: CadLayers,
+    draft: json::Owned,
+    mode: CadMapping,
+    targets: Vec<Target>,
+    layout: DialogLayout,
+}
+
 /// A plan layer that imported layers can be mapped to.
 struct Target {
     id: CString,
@@ -969,32 +1061,13 @@ fn mapping_targets(built: PlanRef<'_>, custom: PlanRef<'_>, extra: PlanRef<'_>) 
     targets
 }
 
-/// The mapping targets of the open plan.
-unsafe fn plan_targets() -> Vec<Target> {
-    let extra: *mut Json = import_layers(plan());
-    // SAFETY: the catalog, plan and new list stay unchanged while they are read,
-    // and no view is used after the list is released.
-    let targets = mapping_targets(
-        PlanRef::from_raw(scene_library().data).field(c"layers"),
-        PlanRef::from_raw(plan()).field(c"userLayers"),
-        PlanRef::from_raw(extra),
-    );
-    drop(extra);
-    targets
-}
-
-/// The same targets as JSON rows for the dialog. The caller owns the result.
-unsafe fn target_rows() -> *mut Json {
-    let items: *mut Json = node(ARRAY);
-    let targets = plan_targets();
-    // SAFETY: nothing else refers to the new list yet.
-    let mut rows = PlanEdit::from_raw(items);
-    for target in &targets {
-        let mut row = rows.append_object();
-        row.set_text(c"name", &target.name);
-        row.set_text(c"id", &target.id);
-    }
-    items
+fn plan_targets(lib: PlanRef<'_>, plan: PlanRef<'_>) -> Vec<Target> {
+    let extra = imported_layer_rows(plan);
+    mapping_targets(
+        lib.field(c"layers"),
+        plan.field(c"userLayers"),
+        extra.view(),
+    )
 }
 
 /// Map one imported layer to a plan layer. The default needs no entry.
@@ -1010,17 +1083,6 @@ fn map_layer(o: &mut PlanEdit<'_>, name: &CStr, key: &CStr) {
         o.replace_object(c"layerMap");
     }
     o.field(c"layerMap").set_text(name, key);
-}
-
-unsafe fn map_one(o: *mut Json, name: *mut i8, key: *mut i8) {
-    // SAFETY: callers pass a live draft and terminated text from outside it.
-    unsafe {
-        map_layer(
-            &mut PlanEdit::from_raw(o),
-            CStr::from_ptr(name),
-            CStr::from_ptr(key),
-        )
-    }
 }
 
 /// The target with the same name as an imported layer, ignoring case and space
@@ -1056,217 +1118,59 @@ fn matching_layer(targets: &[Target], name: &CStr) -> CString {
 /// live, unchanged during the call and not part of `o`'s layer map.
 #[no_mangle]
 pub unsafe extern "C" fn map_cad_layers(o: *mut Json, layers: *mut Json, key: *mut i8) {
-    // SAFETY: the caller keeps `key` and `layers` separate from what is edited.
-    let (key, layers, mut o) = unsafe {
-        (
-            (!key.is_null()).then(|| CStr::from_ptr(key)),
-            PlanRef::from_raw(layers),
-            PlanEdit::from_raw(o),
-        )
-    };
-    let targets = if key.is_some() {
+    // Resolve names and copy the mapping key before taking an exclusive
+    // loan of the destination. The destination may itself be in the plan.
+    let key = (!key.is_null()).then(|| unsafe { CStr::from_ptr(key) }.to_owned());
+    let targets = if key.is_none() && (editor_available() || rendering_copy()) {
+        unsafe {
+            plan_targets(
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(plan()),
+            )
+        }
+    } else {
         Vec::new()
-    } else {
-        plan_targets()
     };
-    o.unset(c"layerMap");
-    for l in layers.children() {
-        let name = l.text(c"name");
-        match key {
-            Some(key) => map_layer(&mut o, name, key),
-            None => map_layer(&mut o, name, &matching_layer(&targets, name)),
-        }
-    }
-}
-
-const convert_titles: &[*mut u16; 3] = &[
-    wide_ptr!("CAD objects"),
-    wide_ptr!("Terrain perimeter"),
-    wide_ptr!("Elevation data"),
-];
-const CONVERT_KEYS: [*mut i8; 3] = [
-    c"".as_ptr().cast_mut(),
-    c"perimeter".as_ptr().cast_mut(),
-    c"elevation".as_ptr().cast_mut(),
-];
-/// What to convert a layer to, as an index in `CONVERT_KEYS`.
-unsafe fn conversion(opts: *mut Json, name: *mut i8) -> i32 {
-    // SAFETY: callers pass a live draft and terminated text.
-    let (opts, name) = unsafe { (PlanRef::from_raw(opts), CStr::from_ptr(name)) };
-    match opts.field(c"convert").text(name).to_bytes() {
-        b"perimeter" => 1,
-        b"elevation" => 2,
-        _ => 0,
-    }
-}
-
-unsafe fn layer_columns(h: *mut c_void, state: *mut ImportLayers) {
-    let mut r: tagRECT = tagRECT::default();
-    let l: *mut c_void = GetDlgItem(h, 13);
-    GetClientRect(l, &raw mut r);
-    let width: i32 = fmax(320.0f64, (r.right - 4) as f64) as i32;
-    let extra: i32 = if (*state).mode == CAD_MAP_NEW {
-        (width / 5)
-    } else {
-        0
-    };
-    if (*state).mode != CAD_MAP_WALLS {
-        (SendMessageW(
-            l,
-            (4096 + 30) as u32,
-            3u64,
-            ((((((((((width - extra) / 3) as u64) & 65535u64) as u16) as u32)
-                | ((((0u64 & 65535u64) as u16) as u32) << 16)) as i32) as u32) as i64),
-        ) as i32);
-    }
-    if extra != 0 {
-        (SendMessageW(
-            l,
-            (4096 + 30) as u32,
-            4u64,
-            ((((((((extra as u64) & 65535u64) as u16) as u32)
-                | ((((0u64 & 65535u64) as u16) as u32) << 16)) as i32) as u32) as i64),
-        ) as i32);
-    }
-    (SendMessageW(
-        l,
-        (4096 + 30) as u32,
-        0u64,
-        (((((((((width
-            - width / 8
-            - width / 7
-            - extra
-            - (if (*state).mode != CAD_MAP_WALLS {
-                ((width - extra) / 3)
-            } else {
-                0
-            })) as u64)
-            & 65535u64) as u16) as u32)
-            | ((((0u64 & 65535u64) as u16) as u32) << 16)) as i32) as u32) as i64),
-    ) as i32);
-    (SendMessageW(
-        l,
-        (4096 + 30) as u32,
-        1u64,
-        (((((((((width / 8) as u64) & 65535u64) as u16) as u32)
-            | ((((0u64 & 65535u64) as u16) as u32) << 16)) as i32) as u32) as i64),
-    ) as i32);
-    (SendMessageW(
-        l,
-        (4096 + 30) as u32,
-        2u64,
-        (((((((((width / 7) as u64) & 65535u64) as u16) as u32)
-            | ((((0u64 & 65535u64) as u16) as u32) << 16)) as i32) as u32) as i64),
-    ) as i32);
-}
-
-unsafe fn layer_controls(h: *mut c_void, s: *mut ImportLayers) {
-    let l: *mut c_void = GetDlgItem(h, 13);
-    let i: i32 = (SendMessageW(
-        l,
-        (4096 + 12) as u32,
-        -1i32 as u64,
-        (((((((2u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-            as i32) as u32) as i64),
-    ) as i32);
-    let mut count0: i32 = 0;
-    {
-        let mut k: i32 = 0;
-        while k < count((*s).layers) {
-            if ((SendMessageW(l, (4096 + 44) as u32, k as u64, 61440i64) as u32) >> 12) - 1u32 != 0
-            {
-                count0 += 1;
-            }
-            k += 1;
-        }
-    }
-    let mut label: [u16; 96] = [0; 96];
-    swprintf(
-        &raw mut label as *mut u16,
-        (((size_of::<[u16; 96]>() / size_of::<u16>()) as i32) as usize),
-        wide_ptr!("%d of %d layers checked"),
-        count0,
-        count((*s).layers),
+    let names: Vec<_> = unsafe { PlanRef::from_raw(layers) }
+        .children()
+        .map(|l| l.text(c"name").to_owned())
+        .collect();
+    // SAFETY: no views into the destination remain.
+    map_all(
+        unsafe { PlanEdit::from_raw(o) },
+        names.iter().map(CString::as_c_str),
+        key.as_deref(),
+        &targets,
     );
-    SetDlgItemTextW(h, 22, &raw mut label as *mut u16);
-    EnableWindow(GetDlgItem(h, 16), (i >= 0) as i32);
-    EnableWindow(GetDlgItem(h, 21), (i >= 0) as i32);
-    if (*s).mode != CAD_MAP_PLACED {
-        EnableWindow(GetDlgItem(h, 1), (count0 > 0) as i32);
-    }
-    if i < 0 || (*s).mode == CAD_MAP_WALLS {
-        return;
-    }
-    let name: *mut i8 = text(at((*s).layers, i), c"name".as_ptr().cast_mut());
-    // SAFETY: the draft and name stay unchanged while this key is in use.
-    let key: *mut i8 = mapped_layer(PlanRef::from_raw((*s).draft), CStr::from_ptr(name))
-        .as_ptr()
-        .cast_mut();
-    let mut n: i32 = 0;
-    {
-        let mut j: i32 = 0;
-        'cycle2: while j < count((*s).targets) {
-            if is(at((*s).targets, j), c"id".as_ptr().cast_mut(), key) {
-                n = j;
-                break 'cycle2;
-            }
-            j += 1;
-        }
-    }
-    ((SendMessageW(GetDlgItem(h, 15), 334u32, n as u64, 0i64) as u32) as i32);
-    ((SendMessageW(
-        GetDlgItem(h, 20),
-        334u32,
-        conversion((*s).draft, name) as u64,
-        0i64,
-    ) as u32) as i32);
 }
 
-unsafe fn layer_cells(h: *mut c_void, s: *mut ImportLayers) {
-    let l: *mut c_void = GetDlgItem(h, 13);
-    (*s).updating = true;
-    {
-        let mut i: i32 = 0;
-        while i < count((*s).layers) {
-            {
-                let name: *mut i8 = text(at((*s).layers, i), c"name".as_ptr().cast_mut());
-                // SAFETY: the draft and name stay unchanged while this key is in use.
-                let key: *mut i8 =
-                    mapped_layer(PlanRef::from_raw((*s).draft), CStr::from_ptr(name))
-                        .as_ptr()
-                        .cast_mut();
-                let target: *mut Json = find_id((*s).targets, key);
-                let mut value: [u16; 512] = [0; 512];
-                wide_source(
-                    &mut value,
-                    if !target.is_null() {
-                        text(target, c"name".as_ptr().cast_mut())
-                    } else {
-                        (if strncmp(key, c"cad:".as_ptr().cast_mut(), 4usize) == 0 {
-                            key.offset(4isize)
-                        } else {
-                            key
-                        })
-                    },
-                );
-                {
-                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                    _macro_lvi.iSubItem = 3;
-                    _macro_lvi.pszText = &raw mut value as *mut u16;
-                    SendMessageW(l, (4096 + 116) as u32, i as u64, &raw mut _macro_lvi as i64);
-                }
-                if (*s).mode == CAD_MAP_NEW {
-                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                    _macro_lvi.iSubItem = 4;
-                    _macro_lvi.pszText = convert_titles[conversion((*s).draft, name) as usize];
-                    SendMessageW(l, (4096 + 116) as u32, i as u64, &raw mut _macro_lvi as i64);
-                }
-            }
-            i += 1;
+fn map_all<'a>(
+    mut draft: PlanEdit<'_>,
+    names: impl Iterator<Item = &'a CStr>,
+    key: Option<&CStr>,
+    targets: &[Target],
+) {
+    draft.unset(c"layerMap");
+    for name in names {
+        match key {
+            Some(key) => map_layer(&mut draft, name, key),
+            None => map_layer(&mut draft, name, &matching_layer(targets, name)),
         }
     }
-    (*s).updating = false;
-    layer_controls(h, s);
+}
+
+const CONVERSIONS: [(&CStr, &[u16]); 3] = [
+    (c"", wide_str!("CAD objects")),
+    (c"perimeter", wide_str!("Terrain perimeter")),
+    (c"elevation", wide_str!("Elevation data")),
+];
+
+fn conversion(options: PlanRef<'_>, name: &CStr) -> usize {
+    let selected = options.field(c"convert").text(name);
+    CONVERSIONS
+        .iter()
+        .position(|(key, _)| *key == selected)
+        .unwrap_or(0)
 }
 
 /// How many shapes each of `n` layers holds.
@@ -1281,205 +1185,181 @@ fn layer_counts(shapes: PlanRef<'_>, n: i32) -> Vec<i32> {
     counts
 }
 
-unsafe fn fill_layer_list(h: *mut c_void, s: *mut ImportLayers) {
-    let list: *mut c_void = GetDlgItem(h, 13);
-    (*s).updating = true;
-    (SendMessageW(
-        list,
-        (4096 + 54) as u32,
-        0u64,
-        (((32 | 16384) | 65536) | 4) as i64,
-    ) as u32);
-    let mut titles: [*mut u16; 5] = [
-        wide_ptr!("DXF layer"),
-        wide_ptr!("Entities"),
-        wide_ptr!("Color"),
-        wide_ptr!("Plan layer"),
-        wide_ptr!("Convert to"),
-    ];
-    let nc: i32 = if (*s).mode == CAD_MAP_NEW {
-        5
-    } else {
-        (if (*s).mode == CAD_MAP_WALLS { 3 } else { 4 })
-    };
-    {
-        let mut i: i32 = 0;
-        while i < nc {
-            {
-                let mut col: tagLVCOLUMNW = tagLVCOLUMNW {
-                    mask: ((4 | 2) | 1) as u32,
-                    fmt: if i == 1 { 1 } else { 0 },
-                    cx: 75,
-                    pszText: titles[i as usize],
-                    ..Default::default()
-                };
-                (SendMessageW(list, (4096 + 97) as u32, i as u64, &raw mut col as i64) as i32);
-            }
-            i += 1;
-        }
-    }
-    if (*s).mode == CAD_MAP_WALLS {
-        SetWindowTextW(h, wide_ptr!("CAD to Walls"));
-        SetDlgItemTextW(
-            h,
-            10,
-            wide_ptr!("Check the layers that contain wall lines."),
-        );
-        {
-            let mut i: i32 = 14;
-            while i <= 18 {
-                ShowWindow(GetDlgItem(h, i), 0);
-                i += 1;
-            }
-        }
-    } else if (*s).mode == CAD_MAP_NEW {
-        SetWindowTextW(h, wide_ptr!("Import CAD Layers"));
-        SetDlgItemTextW(
-            h,
-            10,
-            wide_ptr!("Check layers to import. Select rows to map or convert them."),
-        );
-    }
-    if (*s).mode != CAD_MAP_NEW {
-        {
-            let mut i: i32 = 19;
-            while i <= 21 {
-                ShowWindow(GetDlgItem(h, i), 0);
-                i += 1;
+impl LayerForm {
+    fn columns(&self, list: ReportList<'_>) {
+        let Some(width) = list.client_width() else {
+            return;
+        };
+        for (index, pixels) in self.mode.widths(width).into_iter().enumerate() {
+            if pixels > 0 {
+                list.column_width(index, pixels);
             }
         }
     }
-    // SAFETY: the dialog's layers and shapes stay unchanged while it is open.
-    let counts = layer_counts(PlanRef::from_raw((*s).shapes), count((*s).layers));
-    let mut value: [u16; 512] = [0; 512];
-    {
-        let mut i: i32 = 0;
-        while i < count((*s).layers) {
-            {
-                let source: *mut Json = at((*s).layers, i);
-                let name: *mut i8 = text(source, c"name".as_ptr().cast_mut());
-                wide_source(&mut value, name);
-                let mut row: tagLVITEMW = tagLVITEMW {
-                    mask: 1u32,
-                    iItem: i,
-                    pszText: &raw mut value as *mut u16,
-                    ..Default::default()
-                };
-                (SendMessageW(list, (4096 + 77) as u32, 0u64, &raw mut row as i64) as i32);
-                {
-                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                    _macro_lvi.stateMask = 61440u32;
-                    _macro_lvi.state = (((if !cad_layer_hidden((*s).draft, name) {
-                        2
-                    } else {
-                        1
-                    }) << 12) as u32);
-                    SendMessageW(
-                        list,
-                        (4096 + 43) as u32,
-                        i as u64,
-                        &raw mut _macro_lvi as i64,
-                    );
-                }
-                swprintf(
-                    &raw mut value as *mut u16,
-                    (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize),
-                    wide_ptr!("%d"),
-                    if !get(source, c"count".as_ptr().cast_mut()).is_null() {
-                        (clamp(
-                            num(source, c"count".as_ptr().cast_mut()),
-                            0.0f64,
-                            10000000.0f64,
-                        ) as i32)
-                    } else {
-                        counts[i as usize]
-                    },
-                );
-                {
-                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                    _macro_lvi.iSubItem = 1;
-                    _macro_lvi.pszText = &raw mut value as *mut u16;
-                    SendMessageW(
-                        list,
-                        (4096 + 116) as u32,
-                        i as u64,
-                        &raw mut _macro_lvi as i64,
-                    );
-                }
-                write_wide(&mut value, PlanRef::from_raw(source).text(c"color"));
-                {
-                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                    _macro_lvi.iSubItem = 2;
-                    _macro_lvi.pszText = &raw mut value as *mut u16;
-                    SendMessageW(
-                        list,
-                        (4096 + 116) as u32,
-                        i as u64,
-                        &raw mut _macro_lvi as i64,
-                    );
-                }
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count((*s).targets) {
-            {
-                write_wide(
-                    &mut value,
-                    PlanRef::from_raw(at((*s).targets, i)).text(c"name"),
-                );
-                ((SendMessageW(
-                    GetDlgItem(h, 15),
-                    323u32,
-                    0u64,
-                    (&raw mut value as *mut u16) as i64,
-                ) as u32) as i32);
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut u16; 3]>() / size_of::<*mut u16>()) as i32)) {
-            ((SendMessageW(
-                GetDlgItem(h, 20),
-                323u32,
-                0u64,
-                convert_titles[i as usize] as i64,
-            ) as u32) as i32);
-            i += 1;
-        }
-    }
-    {
-        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-        _macro_lvi.stateMask = (2 | 1) as u32;
-        _macro_lvi.state = (2 | 1) as u32;
-        SendMessageW(list, (4096 + 43) as u32, 0u64, &raw mut _macro_lvi as i64);
-    }
-    layer_columns(h, s);
-    (*s).updating = false;
-    if (*s).mode != CAD_MAP_WALLS {
-        layer_cells(h, s);
-    } else {
-        layer_controls(h, s);
-    }
-}
 
-unsafe extern "C" fn layer_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let mut s: *mut ImportLayers = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut ImportLayers);
-    if msg == 272u32 {
-        s = lp as *mut ImportLayers;
-        SetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            lp,
-        );
-        static anchors: [DialogAnchor; 15] = [
+    fn controls(&self, window: DialogWindow<'_>, list: ReportList<'_>) {
+        let rows = &self.layers.rows;
+        let checked = (0..rows.len())
+            .filter(|&i| list.row_checked(i as i32))
+            .count();
+        let text = format!("{checked} of {} layers checked", rows.len());
+        let wide: Vec<_> = text.encode_utf16().chain([0]).collect();
+        window.child_text(22, &wide);
+        let selected = list.selected().and_then(|i| rows.get(i as usize));
+        window.enable_child(16, selected.is_some());
+        window.enable_child(21, selected.is_some());
+        if self.mode != CadMapping::Placed {
+            window.enable_child(1, checked > 0);
+        }
+        let Some(row) = selected.filter(|_| self.mode != CadMapping::Walls) else {
+            return;
+        };
+        let mapped = mapped_layer(self.draft.view(), &row.name);
+        let target = self
+            .targets
+            .iter()
+            .position(|t| t.id.as_c_str() == mapped)
+            .unwrap_or(0);
+        window.select_combo(15, target as i32);
+        window.select_combo(20, conversion(self.draft.view(), &row.name) as i32);
+    }
+
+    fn cells(&self, window: DialogWindow<'_>, list: ReportList<'_>) {
+        if self.mode != CadMapping::Walls {
+            for (i, row) in self.layers.rows.iter().enumerate() {
+                let mapped = mapped_layer(self.draft.view(), &row.name);
+                let name = self
+                    .targets
+                    .iter()
+                    .find(|t| t.id.as_c_str() == mapped)
+                    .map(|t| t.name.as_c_str())
+                    .unwrap_or_else(|| after(mapped, b"cad:").unwrap_or(mapped));
+                let mut wide = [0; 512];
+                write_wide(&mut wide, name);
+                list.set_cell(i as i32, 3, &wide);
+                if self.mode == CadMapping::New {
+                    let index = conversion(self.draft.view(), &row.name);
+                    list.set_cell(i as i32, 4, CONVERSIONS[index].1);
+                }
+            }
+        }
+        self.controls(window, list);
+    }
+
+    fn fill(&self, window: DialogWindow<'_>, list: ReportList<'_>) -> Option<()> {
+        list.configure_checks(false);
+        let name = wide_str!("DXF layer");
+        let count = wide_str!("Entities");
+        let color = wide_str!("Color");
+        let mapped = wide_str!("Plan layer");
+        let ok = match self.mode {
+            CadMapping::Walls => {
+                window.title(wide_str!("CAD to Walls"));
+                window.child_text(10, wide_str!("Check the layers that contain wall lines."));
+                for id in 14..=18 {
+                    window.hide_child(id);
+                }
+                list.fixed_columns([name, count, color], [75; 3], &[1])
+            }
+            CadMapping::New => {
+                window.title(wide_str!("Import CAD Layers"));
+                window.child_text(
+                    10,
+                    wide_str!("Check layers to import. Select rows to map or convert them."),
+                );
+                list.fixed_columns(
+                    [name, count, color, mapped, wide_str!("Convert to")],
+                    [75; 5],
+                    &[1],
+                )
+            }
+            CadMapping::Placed => list.fixed_columns([name, count, color, mapped], [75; 4], &[1]),
+        };
+        if !ok {
+            return None;
+        }
+        if self.mode != CadMapping::New {
+            for id in 19..=21 {
+                window.hide_child(id);
+            }
+        }
+        for (index, row) in self.layers.rows.iter().enumerate() {
+            let mut name = [0; 512];
+            let mut color = [0; 512];
+            write_wide(&mut name, &row.name);
+            write_wide(&mut color, &row.color);
+            let count: Vec<_> = row.count.to_string().encode_utf16().chain([0]).collect();
+            let i = list.insert([&name, &count, &color], 0)?;
+            if i as usize != index {
+                return None;
+            }
+            list.check_row(i, !layer_hidden(self.draft.view(), &row.name));
+        }
+        let labels: Vec<_> = self
+            .targets
+            .iter()
+            .map(|target| {
+                let mut wide = [0; 512];
+                write_wide(&mut wide, &target.name);
+                wide[..=wide_content(&wide).len()].to_vec()
+            })
+            .collect();
+        window.combo(15, labels.iter().map(Vec::as_slice), -1)?;
+        window.combo(20, CONVERSIONS.iter().map(|(_, title)| *title), -1)?;
+        list.focus_row(0);
+        self.columns(list);
+        self.cells(window, list);
+        list.live().then_some(())
+    }
+
+    fn change(&mut self, cmd: i32, window: DialogWindow<'_>, list: ReportList<'_>) {
+        let key = window
+            .combo_index(15)
+            .and_then(|i| self.targets.get(i as usize))
+            .map(|t| t.id.as_c_str());
+        let convert = window
+            .combo_index(20)
+            .and_then(|i| CONVERSIONS.get(i as usize));
+        let rows = &self.layers.rows;
+        let mut draft = self.draft.edit();
+        if cmd == 17 || cmd == 18 {
+            if cmd == 17 && key.is_none() {
+                return;
+            }
+            let fixed = if cmd == 17 { key } else { None };
+            map_all(
+                draft,
+                rows.iter().map(|row| row.name.as_c_str()),
+                fixed,
+                &self.targets,
+            );
+        } else {
+            for index in list.selections() {
+                let Some(row) = rows.get(index as usize) else {
+                    break;
+                };
+                if cmd == 16 {
+                    if let Some(target) = key.filter(|k| !k.is_empty()) {
+                        map_layer(&mut draft, &row.name, target);
+                    }
+                } else if let Some((value, _)) = convert {
+                    if value.is_empty() {
+                        draft.field(c"convert").unset(&row.name);
+                    } else {
+                        draft.ensure_object(c"convert").set_text(&row.name, value);
+                        list.check_row(index, true);
+                    }
+                }
+            }
+        }
+        self.cells(window, list);
+    }
+
+    /// # Safety
+    /// Only the layer dialog supplies these messages and notification payloads.
+    /// The form dispatcher prevents recursive access during control updates.
+    unsafe fn message(&mut self, window: DialogWindow<'_>, msg: u32, wp: u64, lp: i64) -> i64 {
+        static ANCHORS: [DialogAnchor; 15] = [
             DialogAnchor {
                 id: 10,
                 flags: GROW_X,
@@ -1541,152 +1421,111 @@ unsafe extern "C" fn layer_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
                 flags: MOVE_X | MOVE_Y,
             },
         ];
-        (*s).layout = dialog_layout(h, &anchors);
-        fill_layer_list(h, s);
-        return 1i64;
-    }
-    if s.is_null() {
-        return 0i64;
-    }
-    if resize_dialog(h, (*s).layout, msg, wp, lp) {
-        if msg == 5u32 {
-            layer_columns(h, s);
-        }
-        return 1i64;
-    }
-    if (*s).updating {
-        return 0i64;
-    }
-    if msg == 78u32 {
-        let n: *mut tagNMHDR = lp as *mut tagNMHDR;
-        if (*n).idFrom == 13u64
-            && (*n).code == (-101i32 as u32)
-            && ((*(lp as *mut tagNMLISTVIEW)).uChanged & 8u32) != 0
-        {
-            layer_controls(h, s);
-        }
-        return 0i64;
-    }
-    if msg != 273u32 {
-        return 0i64;
-    }
-    let cmd: i32 = ((wp & 65535u64) as u16) as i32;
-    let list: *mut c_void = GetDlgItem(h, 13);
-    if cmd == 1 || cmd == 2 {
-        if cmd == 1 {
-            if IsWindowEnabled(GetDlgItem(h, 1)) == 0 {
-                return 1i64;
+
+        let Some(list) = (unsafe { ReportList::attach(window, 13) }) else {
+            if msg == 272 {
+                window.end(false);
             }
-            let hidden: *mut Json = node(ARRAY);
-            {
-                let mut i: i32 = 0;
-                while i < count((*s).layers) {
-                    if ((SendMessageW(list, (4096 + 44) as u32, i as u64, 61440i64) as u32) >> 12)
-                        - 1u32
-                        == 0
-                    {
-                        push(
-                            hidden,
-                            string_value(text(at((*s).layers, i), c"name".as_ptr().cast_mut())),
-                        );
-                    }
-                    i += 1;
+            return 0;
+        };
+        if msg == 272 {
+            self.layout = unsafe { dialog_layout(window.handle, &ANCHORS) };
+            if self.fill(window, list).is_none() {
+                window.end(false);
+            }
+            return 1;
+        }
+        if unsafe { resize_dialog(window.handle, self.layout, msg, wp, lp) } {
+            if msg == 5 {
+                self.columns(list);
+            }
+            return 1;
+        }
+        if msg == 78 {
+            // SAFETY: use the original WM_NOTIFY payload only for its sender.
+            if matches!(unsafe { list.event(wp, lp) }, Some(ReportEvent::Changed)) {
+                self.controls(window, list);
+            }
+            return 0;
+        }
+        if msg != 273 || !list.live() {
+            return 0;
+        }
+        let cmd = (wp & 0xffff) as i32;
+        match cmd {
+            1 => {
+                if !window.child_enabled(1) {
+                    return 1;
                 }
+                let hidden = self
+                    .layers
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !list.row_checked(*i as i32))
+                    .map(|(_, row)| row.name.as_c_str());
+                self.draft.edit().set_strings(c"hidden", hidden);
+                window.end(list.live());
             }
-            put((*s).draft, c"hidden".as_ptr().cast_mut(), hidden);
-        }
-        EndDialog(h, cmd as i64);
-    } else if cmd == 11 || cmd == 12 {
-        (*s).updating = true;
-        {
-            let mut i: i32 = 0;
-            while i < count((*s).layers) {
-                {
-                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                    _macro_lvi.stateMask = 61440u32;
-                    _macro_lvi.state = (((if cmd == 11 { 2 } else { 1 }) << 12) as u32);
-                    SendMessageW(
-                        list,
-                        (4096 + 43) as u32,
-                        i as u64,
-                        &raw mut _macro_lvi as i64,
-                    );
+            2 => window.end(false),
+            11 | 12 => {
+                for i in 0..self.layers.rows.len() {
+                    list.check_row(i as i32, cmd == 11);
                 }
-                i += 1;
+                self.controls(window, list);
             }
+            16..=18 if self.mode != CadMapping::Walls => self.change(cmd, window, list),
+            21 if self.mode == CadMapping::New => self.change(cmd, window, list),
+            _ => return 0,
         }
-        (*s).updating = false;
-        layer_controls(h, s);
-    } else if cmd == 16 || cmd == 17 || cmd == 18 || cmd == 21 {
-        let plan_index: i32 = (SendMessageW(GetDlgItem(h, 15), 327u32, 0u64, 0i64) as u32) as i32;
-        let cv: i32 = (SendMessageW(GetDlgItem(h, 20), 327u32, 0u64, 0i64) as u32) as i32;
-        let key: *mut i8 = id(at((*s).targets, plan_index));
-        if cmd == 17 || cmd == 18 {
-            map_cad_layers(
-                (*s).draft,
-                (*s).layers,
-                if cmd == 17 { key } else { null_mut::<i8>() },
-            );
-        } else {
-            {
-                let mut i: i32 = (SendMessageW(
-                    list,
-                    (4096 + 12) as u32,
-                    -1i32 as u64,
-                    (((((((2u64 & 65535u64) as u16) as u32)
-                        | ((((0u64 & 65535u64) as u16) as u32) << 16))
-                        as i32) as u32) as i64),
-                ) as i32);
-                while i >= 0 {
-                    {
-                        let name: *mut i8 = text(at((*s).layers, i), c"name".as_ptr().cast_mut());
-                        if cmd == 16 && (*key as i32) != 0 {
-                            map_one((*s).draft, name, key);
-                        }
-                        if (cmd == 21
-                            && cv >= 0
-                            && cv < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32))
-                        {
-                            if cv != 0 {
-                                setstr(
-                                    ensure((*s).draft, c"convert".as_ptr().cast_mut(), OBJECT),
-                                    name,
-                                    CONVERT_KEYS[cv as usize],
-                                );
-                                {
-                                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                                    _macro_lvi.stateMask = 61440u32;
-                                    _macro_lvi.state = (((if true { 2 } else { 1 }) << 12) as u32);
-                                    SendMessageW(
-                                        list,
-                                        (4096 + 43) as u32,
-                                        i as u64,
-                                        &raw mut _macro_lvi as i64,
-                                    );
-                                }
-                            } else {
-                                unset(get((*s).draft, c"convert".as_ptr().cast_mut()), name);
-                            }
-                        }
-                    }
-                    i = (SendMessageW(
-                        list,
-                        (4096 + 12) as u32,
-                        i as u64,
-                        (((((((2u64 & 65535u64) as u16) as u32)
-                            | ((((0u64 & 65535u64) as u16) as u32) << 16))
-                            as i32) as u32) as i64),
-                    ) as i32);
-                }
-            }
-        }
-        layer_cells(h, s);
-    } else {
-        return 0i64;
+        1
     }
-    return 1i64;
+
+    /// # Safety
+    /// The owner is null or a live window on the editor thread. No view
+    /// into the editor or enclosing inspector is held during the modal loop.
+    pub(crate) unsafe fn run(mut self, owner: *mut c_void) -> Option<Self> {
+        if !editor_available() {
+            return None;
+        }
+        if self.layers.too_many {
+            unsafe { notice(wide_ptr!("This drawing exceeds the 4,096 layer limit.")) };
+            return None;
+        }
+        if self.layers.rows.is_empty() {
+            return None;
+        }
+        let mark = DrawingMark::capture();
+        if self.mode != CadMapping::Walls {
+            self.targets = unsafe {
+                plan_targets(
+                    PlanRef::from_raw(scene_library().data),
+                    PlanRef::from_raw(plan()),
+                )
+            };
+        }
+        // SAFETY: resource 218 has the checked report, combos and the
+        // controls described by the static layout in message.
+        let (result, state) = unsafe { run_form(owner, 218, self, Self::message) };
+        (result == 1 && mark == DrawingMark::capture()).then_some(state)
+    }
+
+    pub(crate) fn apply(&self, mut options: PlanEdit<'_>) {
+        for name in self.mode.fields() {
+            let value = self.draft.view().field(name);
+            if value.count() == 0 {
+                options.unset(name);
+            } else {
+                options.copy_value(name, value);
+            }
+        }
+    }
 }
 
+/// # Safety
+/// The owner is null or an editor window. Layers and shapes are readable
+/// during setup. The caller owns a detached options object which stays live
+/// and exclusively available for the final write after the modal loop.
 #[no_mangle]
 pub unsafe extern "C" fn edit_import_layers(
     owner: *mut c_void,
@@ -1695,59 +1534,25 @@ pub unsafe extern "C" fn edit_import_layers(
     options: *mut Json,
     mode: i32,
 ) -> bool {
-    if count(layers) == 0 {
+    if !editor_available() || options.is_null() {
         return false;
     }
-    if count(layers) > IMPORT_LAYER_LIMIT {
-        notice(wide_ptr!("This drawing exceeds the 4,096 layer limit."));
-        return false;
-    }
-    let draft: *mut Json = copy(options);
-    let mut s: ImportLayers = ImportLayers {
-        layers: layers,
-        shapes: shapes,
-        draft: draft,
-        targets: target_rows(),
-        mode: mode,
-        ..Default::default()
+    let mode = match mode {
+        CAD_MAP_NEW => CadMapping::New,
+        CAD_MAP_PLACED => CadMapping::Placed,
+        CAD_MAP_WALLS => CadMapping::Walls,
+        _ => return false,
     };
-    let ok: bool = native_dialog(
-        app().instance.get(),
-        (218u16 as u64) as *mut u16,
-        owner,
-        layer_dialog,
-        &raw mut s as i64,
-    ) == 1i64;
-    if ok {
-        let mut fields: [*mut i8; 3] = [
-            c"hidden".as_ptr().cast_mut(),
-            c"layerMap".as_ptr().cast_mut(),
-            c"convert".as_ptr().cast_mut(),
-        ];
-        {
-            let mut i: i32 = 0;
-            while i
-                < (if mode == CAD_MAP_NEW {
-                    3
-                } else {
-                    (if mode == CAD_MAP_PLACED { 2 } else { 1 })
-                })
-            {
-                {
-                    let v0: *mut Json = get(draft, fields[i as usize]);
-                    if count(v0) != 0 {
-                        put(options, fields[i as usize], copy(v0));
-                    } else {
-                        unset(options, fields[i as usize]);
-                    }
-                }
-                i += 1;
-            }
-        }
-    }
-    drop(s.targets);
-    drop(draft);
-    return ok;
+    // SAFETY: no borrow of the host's inputs enters the form.
+    let form = unsafe {
+        CadLayers::read(PlanRef::from_raw(layers), PlanRef::from_raw(shapes))
+            .form(mode, PlanRef::from_raw(options))
+    };
+    let Some(fields) = (unsafe { form.run(owner) }) else {
+        return false;
+    };
+    fields.apply(unsafe { PlanEdit::from_raw(options) });
+    true
 }
 
 unsafe extern "C" fn drawing_options(h: *mut c_void, changes: *mut Json, ctx: *mut c_void) {
@@ -2129,6 +1934,53 @@ mod tests {
         repair_imports(&mut p.edit(), false);
         assert!(p.view().field(c"cadImports").is_null());
         assert!(p.view().field(c"cadData").is_null());
+    }
+
+    #[test]
+    fn layer_form_owns_names_counts_and_only_its_editable_fields() {
+        let table = {
+            let rows = Doc::new(r##"[{"name":"A","count":3,"color":"#ff0000"},{"name":"B"}]"##);
+            let shapes = Doc::new(r#"[{"l":0},{"l":1},{"l":1}]"#);
+            CadLayers::read(rows.view(), shapes.view())
+        };
+        assert_eq!(table.rows[0].count, 3);
+        assert_eq!(table.rows[0].color.as_c_str(), c"#ff0000");
+        assert_eq!(table.rows[1].count, 2);
+        assert_eq!(table.rows[1].name.as_c_str(), c"B");
+        for mode in [CadMapping::Walls, CadMapping::Placed, CadMapping::New] {
+            let mut options = Doc::new(
+                r#"{"scale":2,"layerMap":{"A":"walls"},"convert":{"A":"elevation"},"hidden":["B"]}"#,
+            );
+            let mut form = table.form(mode, options.view());
+            form.draft.edit().unset(c"hidden");
+            form.draft.edit().unset(c"layerMap");
+            form.draft.edit().unset(c"convert");
+            form.apply(options.edit());
+            let saved = options.view();
+            assert_eq!(saved.num(c"scale"), 2.);
+            assert!(!saved.has(c"hidden"));
+            assert_eq!(saved.has(c"layerMap"), mode == CadMapping::Walls);
+            assert_eq!(saved.has(c"convert"), mode != CadMapping::New);
+            for width in [0, 328, 719, 1234, i32::MAX] {
+                let sizes = mode.widths(width);
+                assert_eq!(sizes.iter().sum::<i32>(), (width - 4).max(320));
+                assert_eq!(sizes[3] == 0, mode == CadMapping::Walls);
+                assert_eq!(sizes[4] != 0, mode == CadMapping::New);
+            }
+        }
+    }
+
+    #[test]
+    fn layer_limit_is_checked_before_allocating_form_rows() {
+        let mut rows = json::Owned::empty_array();
+        for _ in 0..IMPORT_LAYER_LIMIT {
+            rows.edit().append_object();
+        }
+        let exact = CadLayers::read(rows.view(), PlanRef::empty());
+        assert_eq!(exact.rows.len(), IMPORT_LAYER_LIMIT as usize);
+        rows.edit().append_object();
+        let over = CadLayers::read(rows.view(), PlanRef::empty());
+        assert!(over.too_many && over.rows.is_empty());
     }
 
     #[test]

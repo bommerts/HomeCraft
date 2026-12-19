@@ -1877,6 +1877,24 @@ impl ReportList<'_> {
         (added >= 0 && self.live()).then_some(added)
     }
 
+    pub(crate) fn client_width(self) -> Option<i32> {
+        if !self.live() {
+            return None;
+        }
+        let mut rect = tagRECT::default();
+        // SAFETY: this live child writes only the local rectangle.
+        (unsafe { GetClientRect(self.grid, &mut rect) } != 0 && self.live())
+            .then(|| rect.right.saturating_sub(rect.left))
+    }
+
+    pub(crate) fn column_width(self, index: usize, pixels: i32) {
+        if self.live() {
+            let width = pixels.clamp(0, i32::from(u16::MAX));
+            // SAFETY: LVM_SETCOLUMNWIDTH uses two scalar values.
+            unsafe { SendMessageW(self.grid, 4096 + 30, index as u64, i64::from(width)) };
+        }
+    }
+
     pub(crate) fn row_checked(self, row: i32) -> bool {
         self.state(row, 0xf000) >> 12 == 2
     }
@@ -1973,6 +1991,13 @@ impl DialogWindow<'_> {
         }
         self.is_live().then_some(())
     }
+    pub(crate) fn select_combo(self, id: i32, index: i32) {
+        if let Some(combo) = self.combo_handle(id) {
+            // SAFETY: CB_SETCURSEL only copies the numeric row index.
+            unsafe { SendMessageW(combo, 334, index as u64, 0) };
+        }
+    }
+
     pub(crate) fn combo_index(self, id: i32) -> Option<i32> {
         let combo = self.combo_handle(id)?;
         // SAFETY: CB_GETCURSEL returns a numeric index, or -1.
@@ -2068,6 +2093,18 @@ impl DialogWindow<'_> {
             return None;
         }
         buf.get(..usize::try_from(len).ok()?)
+    }
+
+    pub(crate) fn hide_child(self, id: i32) {
+        if !self.is_live() {
+            return;
+        }
+        // SAFETY: the child belongs to this registered dialog. ShowWindow
+        // may synchronously close it, so do not retain the child handle.
+        let child = unsafe { GetDlgItem(self.handle, id) };
+        if !child.is_null() {
+            unsafe { ShowWindow(child, 0) };
+        }
     }
 
     pub(crate) fn child_enabled(self, id: i32) -> bool {
