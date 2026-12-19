@@ -4590,6 +4590,22 @@ static int profile_tile(HWND h, const wchar_t *group, const wchar_t *profile) {
     child_click(list, row, true);
     return IDOK;
 }
+static int stale_profile_tile(HWND h) {
+    setnum(settings(plan()), "profileRevision", 1);
+    changed(true);
+    return profile_tile(h, L"Boards", L"1x4 Board 3 1/2\"");
+}
+static int invalid_profile_tile(HWND h) {
+    HWND list = GetDlgItem(h, 10);
+    int row = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+    CHECK(row >= 0);
+    LVITEMW item = {.mask = LVIF_PARAM, .iItem = row, .lParam = (LPARAM)1 << 34};
+    CHECK(ListView_SetItem(list, &item));
+    ListView_SetItemState(list, row, 0, LVIS_SELECTED);
+    ListView_SetItemState(list, row, LVIS_SELECTED, LVIS_SELECTED);
+    CHECK(!IsWindowEnabled(GetDlgItem(h, IDOK)));
+    return IDCANCEL;
+}
 static int chair_tile(HWND h) {
     return profile_tile(h, L"Chair Rails", L"Chair Rail 3\"");
 }
@@ -4762,6 +4778,13 @@ static void trim_commands(void) {
     CHECK(!get(app.faces.room[0].tag, "moldingList"));
     command(UNDO);
     CHECK(count(get(app.faces.room[0].tag, "moldingList")) == 2);
+    expect_step((DialogStep){225, L"Molding Profiles", NULL, invalid_profile_tile});
+    command(MOLD_PATH);
+    CHECK(app.variant != MOLD_PATH);
+    expect_step((DialogStep){225, L"Molding Profiles", NULL, stale_profile_tile});
+    command(MOLD_PATH);
+    CHECK(app.variant != MOLD_PATH && num(settings(plan()), "profileRevision") == 1);
+    command(UNDO);
     expect_step((DialogStep){225, L"Molding Profiles", NULL, board_tile});
     command(MOLD_PATH);
     CHECK(app.tool == RECT_TOOL && app.variant == MOLD_PATH && is(app.tool_options, "profile", "board-1x4"));

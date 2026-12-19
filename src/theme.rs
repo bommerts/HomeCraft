@@ -1794,6 +1794,22 @@ impl<'a> ReportList<'a> {
 pub(crate) struct ReportImages(std::ptr::NonNull<c_void>);
 
 impl ReportImages {
+    pub(crate) fn icons(side: i32, capacity: i32) -> Option<Self> {
+        if !(1..=1024).contains(&side)
+            || !(1..=4096).contains(&capacity)
+            || i64::from(side) * i64::from(side) * i64::from(capacity) > 16_777_216
+        {
+            return None;
+        }
+        // SAFETY: allocate an independent 24-bit image list with no mask.
+        std::ptr::NonNull::new(unsafe { ImageList_Create(side, side, 24, capacity, 1) }).map(Self)
+    }
+
+    pub(crate) fn push_icon(&mut self, bitmap: OwnedBitmap) -> i32 {
+        // SAFETY: the source has been deselected. The list copies its pixels.
+        unsafe { ImageList_Add(self.0.as_ptr(), bitmap.handle(), null_mut()) }
+    }
+
     pub(crate) fn masked(side: i32, capacity: i32) -> Option<Self> {
         if !(1..=112).contains(&side) || !(0..=4096).contains(&capacity) {
             return None;
@@ -1824,13 +1840,39 @@ impl ReportList<'_> {
     /// Use on a newly created list, with the standard LVM_SETIMAGELIST
     /// implementation and no subclass that can block the transfer.
     pub(crate) unsafe fn take_images(self, images: ReportImages) -> bool {
+        unsafe { self.transfer_images(images, 1) }
+    }
+
+    /// # Safety
+    /// Use on a new, standard icon view that owns its normal image list.
+    pub(crate) unsafe fn take_icons(self, images: ReportImages, side: u16) -> bool {
+        if !self.live() || side == 0 || side > 1024 {
+            return false;
+        }
+        // SAFETY: double buffering and label tips use a scalar style mask.
+        unsafe {
+            SendMessageW(self.grid, 4096 + 54, 0, 65536 | 16384);
+        }
+        if !unsafe { self.transfer_images(images, 0) } {
+            return false;
+        }
+        let n = i64::from(side);
+        let spacing = (n * 17 / 10) | ((n * 16 / 10) << 16);
+        // SAFETY: both dimensions fit the packed icon spacing fields.
+        unsafe {
+            SendMessageW(self.grid, 4096 + 53, 0, spacing);
+        }
+        self.live()
+    }
+
+    unsafe fn transfer_images(self, images: ReportImages, slot: u64) -> bool {
         if !self.live() {
             return false;
         }
         // SAFETY: a list without LVS_SHAREIMAGELISTS destroys the images
         // when it is destroyed. Do not take over an existing list.
         if unsafe { GetWindowLongPtrW(self.grid, -16) } & 0x40 != 0
-            || unsafe { SendMessageW(self.grid, 4096 + 2, 1, 0) } != 0
+            || unsafe { SendMessageW(self.grid, 4096 + 2, slot, 0) } != 0
             || !self.live()
         {
             return false;
@@ -1840,7 +1882,7 @@ impl ReportList<'_> {
         // SAFETY: ownership passes at entry. Even a synchronous close can
         // dispose of the list before this message returns.
         unsafe {
-            SendMessageW(self.grid, 4096 + 3, 1, raw as i64);
+            SendMessageW(self.grid, 4096 + 3, slot, raw as i64);
         }
         self.live()
     }

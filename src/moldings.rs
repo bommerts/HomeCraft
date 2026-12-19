@@ -1933,189 +1933,130 @@ unsafe fn profile_rows(none: bool) -> *mut Json {
     return out;
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct ProfilePicker {
-    pub layout: DialogLayout,
-    pub profiles: *mut Json,
-    pub choice: *mut Json,
-    pub grid: *mut c_void,
-    pub filling: bool,
-}
-thread_local! {static LAST_PROFILE:std::cell::Cell<[i8;128]>=const {std::cell::Cell::new([0;128])};}
-unsafe fn trim_section(item: *mut Json, covering: bool) -> Section {
-    let item = PlanRef::from_raw(item);
-    if !covering {
-        return MoldingSource::new(
-            PlanRef::from_raw(scene_library().data),
-            PlanRef::from_raw(plan()),
-        )
-        .section(item, Placement::Path(0.))
-        .unwrap_or_default();
-    }
-    let y = band(
-        item,
-        0.,
-        fmax(12., PlanRef::from_raw(floor_data()).number(c"height", 96.)),
-    );
-    if y.hi <= y.lo || !(y.hi + y.lo).is_finite() {
-        return Section::default();
-    }
-    Section::covering(y, clamp(item.number(c"thickness", 0.375), 0.01, 120.))
+#[derive(Clone, Copy)]
+struct ProfileView<'a> {
+    source: MoldingSource<'a>,
+    height: f64,
+    covering: bool,
 }
 
-unsafe fn profile_shape(
-    dc: *mut c_void,
-    mut r: tagRECT,
-    list: *mut Json,
-    index: i32,
-    item: *mut Json,
-    covering: bool,
-) {
-    theme_fill(dc, &raw mut r, ui_colors().field);
-    if item.is_null() {
-        return;
-    }
-    let selected0: Section = trim_section(item, covering);
-    if selected0.outline.len() < 3 {
-        return;
-    }
-    let state: i32 = SaveDC(dc);
-    IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
-    let mut b: Bounds = Bounds::default();
-    let n: i32 = count(list);
-    let crown: bool = is(
-        item,
-        c"type".as_ptr().cast_mut(),
-        c"crown".as_ptr().cast_mut(),
-    );
-    {
-        let mut pass: i32 = 0;
-        while pass < 2 {
-            {
-                let mut origin: V = v(0.0f64, 0.0f64);
-                let mut scale: f64 = 1.0f64;
-                if pass != 0 {
-                    let margin: f64 = fmax(
-                        4.0f64,
-                        fmin((r.right - r.left) as f64, (r.bottom - r.top) as f64) * 0.09f64,
-                    );
-                    let sw: f64 = (((r.right - r.left) as f64) - 2.0f64 * margin)
-                        / fmax(0.01f64, b.hi.x - b.lo.x);
-                    let sh: f64 = (((r.bottom - r.top) as f64) - 2.0f64 * margin)
-                        / fmax(0.01f64, b.hi.y - b.lo.y);
-                    scale = fmax(0.01f64, fmin(sw, sh));
-                    origin = v(
-                        (((r.left + r.right) as f64) - scale * (b.lo.x + b.hi.x)) * 0.5f64,
-                        (((r.top + r.bottom) as f64) + scale * (b.lo.y + b.hi.y)) * 0.5f64,
-                    );
-                    SelectObject(dc, GetStockObject(19));
-                    SelectObject(dc, GetStockObject(18));
-                    SetDCPenColor(dc, ui_colors().border);
-                    let x: i32 = round(clamp(origin.x, -1000000.0f64, 1000000.0f64)) as i32;
-                    MoveToEx(dc, x, r.top, null_mut::<tagPOINT>());
-                    LineTo(dc, x, r.bottom);
-                }
-                {
-                    let mut i: i32 = 0;
-                    'cycle2: while i <= n {
-                        {
-                            let active: bool = i == n;
-                            let m: *mut Json = if (active as i32) != 0 {
-                                item
-                            } else {
-                                at(list, i)
-                            };
-                            if !active
-                                && (i == index
-                                    || (!covering
-                                        && (is(
-                                            m,
-                                            c"type".as_ptr().cast_mut(),
-                                            c"crown".as_ptr().cast_mut(),
-                                        ) as i32)
-                                            != (crown as i32)))
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let mut s: Section = if (active as i32) != 0 {
-                                selected0.clone()
-                            } else {
-                                trim_section(m, covering)
-                            };
-                            if s.outline.len() < 3 {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if !covering
-                                && !active
-                                && (s.bottom > selected0.top + 6.0f64
-                                    || s.top < selected0.bottom - 6.0f64)
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if pass == 0 {
-                                {
-                                    let mut j: i32 = 0;
-                                    while j < s.outline.len() as i32 {
-                                        include(&raw mut b, s.outline[j as usize]);
-                                        j += 1;
-                                    }
-                                }
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let mut q: [tagPOINT; 64] = [tagPOINT::default(); 64];
-                            {
-                                let mut j: i32 = 0;
-                                while j < s.outline.len() as i32 {
-                                    {
-                                        q[j as usize].x =
-                                            round(origin.x + scale * s.outline[j as usize].x)
-                                                as i32;
-                                        q[j as usize].y =
-                                            round(origin.y - scale * s.outline[j as usize].y)
-                                                as i32;
-                                    }
-                                    j += 1;
-                                }
-                            }
-                            SetDCPenColor(
-                                dc,
-                                if (active as i32) != 0 {
-                                    ui_colors().accent
-                                } else {
-                                    ui_colors().muted
-                                },
-                            );
-                            SetDCBrushColor(
-                                dc,
-                                if (active as i32) != 0 {
-                                    ui_colors().pressed
-                                } else {
-                                    ui_colors().raised
-                                },
-                            );
-                            Polygon(dc, &raw mut q as *mut tagPOINT, s.outline.len() as i32);
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            pass += 1;
+impl<'a> ProfileView<'a> {
+    fn new(library: PlanRef<'a>, drawing: PlanRef<'a>, level: PlanRef, covering: bool) -> Self {
+        Self {
+            source: MoldingSource::new(library, drawing),
+            height: fmax(12., level.number(c"height", 96.)),
+            covering,
         }
     }
-    RestoreDC(dc, state);
+
+    fn section(self, item: PlanRef) -> Section {
+        if !self.covering {
+            return self
+                .source
+                .section(item, Placement::Path(0.))
+                .unwrap_or_default();
+        }
+        let y = band(item, 0., self.height);
+        if y.hi <= y.lo || !(y.hi + y.lo).is_finite() {
+            return Section::default();
+        }
+        Section::covering(y, clamp(item.number(c"thickness", 0.375), 0.01, 120.))
+    }
+
+    fn paint(self, dc: &mut SavedDc, r: tagRECT, list: PlanRef, index: i32, item: PlanRef) {
+        let colors = ui_colors();
+        dc.fill(r, colors.field);
+        if item.is_null() {
+            return;
+        }
+        let selected = self.section(item);
+        if selected.outline.len() < 3 || !dc.clip(r) {
+            return;
+        }
+        let crown = item.is(c"type", c"crown");
+        // Keep the selected profile on top. Visit surrounding sections in
+        // their original order without storing an unbounded set of outlines.
+        let surrounding = || {
+            (0..list.count()).filter_map(|i| {
+                let other = list.at(i);
+                if i == index || (!self.covering && other.is(c"type", c"crown") != crown) {
+                    return None;
+                }
+                let section = self.section(other);
+                if section.outline.len() < 3
+                    || (!self.covering
+                        && (section.bottom > selected.top + 6.
+                            || section.top < selected.bottom - 6.))
+                {
+                    return None;
+                }
+                Some(section)
+            })
+        };
+        let mut b = Bounds::default();
+        for s in surrounding() {
+            for &p in &s.outline {
+                grow(&mut b, p);
+            }
+        }
+        for &p in &selected.outline {
+            grow(&mut b, p);
+        }
+        let width = f64::from(r.right) - f64::from(r.left);
+        let height = f64::from(r.bottom) - f64::from(r.top);
+        let margin = fmax(4., fmin(width, height) * 0.09);
+        let sw = (width - 2. * margin) / fmax(0.01, b.hi.x - b.lo.x);
+        let sh = (height - 2. * margin) / fmax(0.01, b.hi.y - b.lo.y);
+        let scale = fmax(0.01, fmin(sw, sh));
+        let origin = v(
+            (f64::from(r.left) + f64::from(r.right) - scale * (b.lo.x + b.hi.x)) * 0.5,
+            (f64::from(r.top) + f64::from(r.bottom) + scale * (b.lo.y + b.hi.y)) * 0.5,
+        );
+        let x = round(clamp(origin.x, -1_000_000., 1_000_000.)) as i32;
+        dc.line(
+            tagPOINT { x, y: r.top },
+            tagPOINT { x, y: r.bottom },
+            colors.border,
+        );
+        let mut points = Vec::new();
+        let mut draw = |s: &Section, pen, fill| {
+            points.clear();
+            points.extend(s.outline.iter().map(|p| tagPOINT {
+                x: round(origin.x + scale * p.x) as i32,
+                y: round(origin.y - scale * p.y) as i32,
+            }));
+            dc.polygon(&points, pen, fill);
+        };
+        for s in surrounding() {
+            draw(&s, colors.muted, colors.raised);
+        }
+        draw(&selected, colors.accent, colors.pressed);
+    }
+}
+
+/// # Safety
+/// Supplied drawing context belongs to this thread for the duration of the
+/// preview. The editor roots remain stable during these synchronous GDI calls.
+unsafe fn profile_shape(
+    dc: *mut c_void,
+    r: tagRECT,
+    list: PlanRef,
+    index: i32,
+    item: PlanRef,
+    covering: bool,
+) {
+    let Some(mut dc) = (unsafe { SavedDc::save(dc) }) else {
+        return;
+    };
+    let view = unsafe {
+        ProfileView::new(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(floor_data()),
+            covering,
+        )
+    };
+    view.paint(&mut dc, r, list, index, item);
 }
 
 unsafe fn trim_length(out: *mut u16, x: f64) {
@@ -2124,234 +2065,142 @@ unsafe fn trim_length(out: *mut u16, x: f64) {
     wide(out, 96, &raw mut value as *mut i8);
 }
 
-unsafe fn select_profile(h: *mut c_void, d: *mut ProfilePicker) {
-    let row: i32 = (SendMessageW(
-        (*d).grid,
-        (4096 + 12) as u32,
-        -1i32 as u64,
-        (((((((2u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-            as i32) as u32) as i64),
-    ) as i32);
-    let mut item: tagLVITEMW = tagLVITEMW {
-        mask: 4u32,
-        iItem: row,
-        ..Default::default()
-    };
-    (*d).choice = (if row >= 0
-        && (SendMessageW((*d).grid, (4096 + 75) as u32, 0u64, &raw mut item as i64) as i32) != 0
-    {
-        at((*d).profiles, item.lParam as i32)
-    } else {
-        null_mut::<Json>()
-    });
-    EnableWindow(
-        GetDlgItem(h, 1),
-        (((*d).choice != (null_mut::<c_void>() as *mut Json)) as i32),
-    );
-    let mut message: [u16; 520] = [
-        83u16, 101, 108, 101, 99, 116, 32, 97, 32, 112, 114, 111, 102, 105, 108, 101, 46, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    if !(*d).choice.is_null() {
-        let mut height: [u16; 96] = [0; 96];
-        let mut width: [u16; 96] = [0; 96];
-        let mut name: [u16; 256] = [0; 256];
-        trim_length(
-            &raw mut height as *mut u16,
-            num((*d).choice, c"size".as_ptr().cast_mut()),
-        );
-        trim_length(
-            &raw mut width as *mut u16,
-            num((*d).choice, c"depth".as_ptr().cast_mut()),
-        );
-        write_wide(&mut name, PlanRef::from_raw((*d).choice).text(c"label"));
-        swprintf(
-            &raw mut message as *mut u16,
-            (((size_of::<[u16; 520]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("%ls\r\n%ls high, %ls deep"),
-            &raw mut name as *mut u16,
-            &raw mut height as *mut u16,
-            &raw mut width as *mut u16,
-        );
-    }
-    SetDlgItemTextW(h, 12, &raw mut message as *mut u16);
+struct ProfilePicker {
+    layout: DialogLayout,
+    profiles: json::Owned,
+    folders: Vec<CString>,
+    tips: Vec<Vec<u16>>,
+    choice: Option<i32>,
 }
 
-unsafe fn profile_folder(h: *mut c_void, d: *mut ProfilePicker) {
-    let folders: *mut c_void = GetDlgItem(h, 11);
-    let list: *mut c_void = (*d).grid;
-    let group: i32 = (SendMessageW(folders, 392u32, 0u64, 0i64) as u32) as i32;
-    let first: *mut Json = (if group > 0 {
-        at(
-            (*d).profiles,
-            ((SendMessageW(folders, 409u32, group as u64, 0i64) as u64) as i64) as i32,
-        )
-    } else {
-        null_mut::<Json>()
-    });
-    (*d).filling = true;
-    SendMessageW(list, 11u32, 0u64, 0i64);
-    (SendMessageW(list, (4096 + 9) as u32, 0u64, 0i64) as i32);
-    let mut current: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count((*d).profiles) {
-            {
-                let pr: *mut Json = at((*d).profiles, i);
-                if !first.is_null()
-                    && !is(
-                        pr,
-                        c"folder".as_ptr().cast_mut(),
-                        text(first, c"folder".as_ptr().cast_mut()),
-                    )
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut name: [u16; 256] = [0; 256];
-                write_wide(&mut name, PlanRef::from_raw(pr).text(c"label"));
-                let mut item: tagLVITEMW = tagLVITEMW {
-                    mask: ((1 | 2) | 4) as u32,
-                    iItem: SendMessageW(list, (4096 + 4) as u32, 0u64, 0i64) as i32,
-                    pszText: &raw mut name as *mut u16,
-                    iImage: i,
-                    lParam: i as i64,
-                    ..Default::default()
-                };
-                let pos: i32 =
-                    SendMessageW(list, (4096 + 77) as u32, 0u64, &raw mut item as i64) as i32;
-                if pr == (*d).choice && pos >= 0 {
-                    current = pos;
-                }
+thread_local! {
+    static LAST_PROFILE: std::cell::RefCell<Option<CString>> = const { std::cell::RefCell::new(None) };
+}
+
+impl ProfilePicker {
+    fn new(library: PlanRef, drawing: PlanRef, key: Option<CString>) -> Option<Self> {
+        let profiles = library.field(c"trim").field(c"profiles").duplicate()?;
+        let key = key.or_else(|| LAST_PROFILE.with(|last| last.borrow().clone()));
+        let choice = key.and_then(|s| profiles.view().id_index(&s));
+        let mut folders = Vec::new();
+        let mut tips = Vec::new();
+        for i in 0..profiles.view().count() {
+            let row = profiles.view().at(i);
+            let folder = row.text(c"folder");
+            if !folders.iter().any(|s: &CString| s.as_c_str() == folder) {
+                folders.push(folder.to_owned());
             }
-            i += 1;
+            let h = plan_length_text(drawing, row.num(c"size"));
+            let w = plan_length_text(drawing, row.num(c"depth"));
+            let mut name = [0u16; 256];
+            write_wide(&mut name, row.text(c"label"));
+            let mut tip = wide_content(&name).to_vec();
+            tip.extend(format!("\r\n{h} high, {w} deep").encode_utf16().chain([0]));
+            tips.push(tip);
         }
+        Some(Self {
+            layout: DialogLayout::default(),
+            profiles,
+            folders,
+            tips,
+            choice,
+        })
     }
-    {
-        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-        _macro_lvi.stateMask = (2 | 1) as u32;
-        _macro_lvi.state = (2 | 1) as u32;
-        SendMessageW(
-            list,
-            (4096 + 43) as u32,
-            current as u64,
-            &raw mut _macro_lvi as i64,
-        );
-    }
-    (SendMessageW(
-        list,
-        (4096 + 19) as u32,
-        current as u64,
-        (((((((0u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-            as i32) as u32) as i64),
-    ) as i32);
-    SendMessageW(list, 11u32, 1u64, 0i64);
-    (*d).filling = false;
-    select_profile(h, d);
-    InvalidateRect(list, null_mut::<tagRECT>(), 1);
-}
 
-unsafe fn profile_tiles(h: *mut c_void, d: *mut ProfilePicker) {
-    let folders: *mut c_void = GetDlgItem(h, 11);
-    let list: *mut c_void = (*d).grid;
-    let dc: *mut c_void = GetDC(h);
-    let back: *mut c_void = CreateCompatibleDC(dc);
-    let size: i32 = MulDiv(72, GetDeviceCaps(dc, 90), 96);
-    let bitmap: *mut c_void = CreateCompatibleBitmap(dc, size, size);
-    let old: *mut c_void = SelectObject(back, bitmap);
-    let images: *mut c_void = ImageList_Create(size, size, 24u32, count((*d).profiles), 1);
-    ((SendMessageW(folders, 384u32, 0u64, wide_ptr!("All profiles") as i64) as u32) as i32);
-    let mut current: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < count((*d).profiles) {
-            {
-                let pr: *mut Json = at((*d).profiles, i);
-                let mut folder: [u16; 128] = [0; 128];
-                write_wide(&mut folder, PlanRef::from_raw(pr).text(c"folder"));
-                let mut pos: i32 = (SendMessageW(
-                    folders,
-                    418u32,
-                    -1i32 as u64,
-                    (&raw mut folder as *mut u16) as i64,
-                ) as u32) as i32;
-                if pos < 0 {
-                    pos = (SendMessageW(folders, 384u32, 0u64, (&raw mut folder as *mut u16) as i64)
-                        as u32) as i32;
-                    ((SendMessageW(folders, 410u32, pos as u64, i as i64) as u32) as i32);
-                }
-                if pr == (*d).choice {
-                    current = pos;
-                }
-                let profile = PlanRef::from_raw(pr);
-                let mut m = MoldingKind::named(profile.text(c"kind")).item(
-                    profile,
-                    profile.num(c"size"),
-                    0.,
-                );
-                profile_shape(
-                    back,
-                    tagRECT {
-                        left: 0,
-                        top: 0,
-                        right: size,
-                        bottom: size,
-                    },
-                    null_mut::<Json>(),
-                    -1i32,
-                    m.as_mut_ptr(),
-                    false,
-                );
-                if !images.is_null() {
-                    ImageList_Add(images, bitmap, null_mut::<c_void>());
-                }
+    fn select(&mut self, window: DialogWindow, list: ReportList) {
+        self.choice = list
+            .selected()
+            .and_then(|row| list.tag(row))
+            .and_then(|tag| i32::try_from(tag).ok())
+            .filter(|&i| (0..self.profiles.view().count()).contains(&i));
+        window.enable_child(1, self.choice.is_some());
+        let tip = self
+            .choice
+            .and_then(|i| self.tips.get(i as usize))
+            .map(Vec::as_slice)
+            .unwrap_or(wide_str!("Select a profile."));
+        window.child_text(12, tip);
+    }
+
+    fn show_folder(
+        &mut self,
+        window: DialogWindow,
+        list: ReportList,
+        groups: TextList,
+    ) -> Option<()> {
+        let folder = groups
+            .selected(1, self.folders.len() + 1)?
+            .checked_sub(1)
+            .and_then(|n| self.folders.get(n));
+        let redraw = list.refill()?;
+        let mut current = 0;
+        let mut row = 0;
+        for i in 0..self.profiles.view().count() {
+            let pr = self.profiles.view().at(i);
+            if folder.is_some_and(|f| !pr.is(c"folder", f)) {
+                continue;
             }
-            i += 1;
+            let mut name = [0u16; 256];
+            write_wide(&mut name, pr.text(c"label"));
+            let pos = list.insert_icon(row, &name, i, i.into())?;
+            if self.choice == Some(i) {
+                current = pos;
+            }
+            row += 1;
         }
+        list.select(current);
+        std::mem::drop(redraw);
+        self.select(window, list);
+        Some(())
     }
-    SelectObject(back, old);
-    DeleteObject(bitmap);
-    DeleteDC(back);
-    ReleaseDC(h, dc);
-    (SendMessageW(list, (4096 + 54) as u32, 0u64, (65536 | 16384) as i64) as u32);
-    (SendMessageW(list, (4096 + 3) as u32, 0u64, images as i64) as *mut c_void);
-    (SendMessageW(
-        list,
-        (4096 + 53) as u32,
-        0u64,
-        (((((((((size * 17) / 10) as u64) & 65535u64) as u16) as u32)
-            | (((((((size * 16) / 10) as u64) & 65535u64) as u16) as u32) << 16)) as i32)
-            as i64),
-    ) as u32);
-    ((SendMessageW(folders, 390u32, current as u64, 0i64) as u32) as i32);
-    profile_folder(h, d);
-}
 
-unsafe extern "C" fn profile_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let mut d: *mut ProfilePicker = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut ProfilePicker);
-    if msg == 272u32 {
-        static anchors: [DialogAnchor; 5] = [
+    // Keep the client DC and every bitmap private until drawing is finished.
+    // No dialog messages are sent while borrowing the drawing for the tiles.
+    unsafe fn icons(&self, window: DialogWindow) -> Option<(ReportImages, u16)> {
+        if !window.is_live() {
+            return None;
+        }
+        let dc = unsafe { ClientDc::acquire(window.handle) }?;
+        let size = unsafe { MulDiv(72, GetDeviceCaps(dc.raw(), 90), 96) };
+        let count = self.profiles.view().count();
+        let mut images = ReportImages::icons(size, count)?;
+        let r = tagRECT {
+            left: 0,
+            top: 0,
+            right: size,
+            bottom: size,
+        };
+        let view = unsafe {
+            ProfileView::new(
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(plan()),
+                PlanRef::from_raw(floor_data()),
+                false,
+            )
+        };
+        for i in 0..count {
+            let profile = self.profiles.view().at(i);
+            let m =
+                MoldingKind::named(profile.text(c"kind")).item(profile, profile.num(c"size"), 0.);
+            let tile = unsafe { MemorySurface::compatible(dc.raw(), size, size) }?;
+            {
+                let mut canvas = unsafe { SavedDc::save(tile.dc()) }?;
+                view.paint(&mut canvas, r, PlanRef::empty(), -1, m.view());
+            }
+            if images.push_icon(tile.finish()) != i {
+                return None;
+            }
+        }
+        Some((images, size as u16))
+    }
+
+    unsafe fn init(
+        &mut self,
+        window: DialogWindow,
+        list: ReportList,
+        groups: TextList,
+    ) -> Option<()> {
+        static ANCHORS: [DialogAnchor; 5] = [
             DialogAnchor {
                 id: 10,
                 flags: GROW_X | GROW_Y,
@@ -2373,84 +2222,109 @@ unsafe extern "C" fn profile_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) 
                 flags: MOVE_X | MOVE_Y,
             },
         ];
-        d = lp as *mut ProfilePicker;
-        SetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            lp,
-        );
-        (*d).grid = GetDlgItem(h, 10);
-        (*d).filling = true;
-        (*d).layout = dialog_layout(h, &anchors);
-        profile_tiles(h, d);
-        SetFocus((*d).grid);
-        return 0i64;
-    }
-    if d.is_null() {
-        return 0i64;
-    }
-    if resize_dialog(h, (*d).layout, msg, wp, lp) {
-        return 1i64;
-    }
-    if msg == 78u32 && wp == 10u64 && !(*d).filling {
-        let header: *mut tagNMHDR = lp as *mut tagNMHDR;
-        if (*header).code == (-101i32 as u32) {
-            select_profile(h, d);
+        self.layout = unsafe { dialog_layout(window.handle, &ANCHORS) };
+        if let Some((images, side)) = unsafe { self.icons(window) } {
+            // SAFETY: resource 225 has a new icon view with no shared images.
+            unsafe {
+                list.take_icons(images, side);
+            }
         }
-        if (*header).code == (-3i32 as u32)
-            && (*(header as *mut tagNMITEMACTIVATE)).iItem >= 0
-            && !(*d).choice.is_null()
-        {
-            EndDialog(h, 1i64);
-        }
+        let current = self.choice.and_then(|i| {
+            let row = self.profiles.view().at(i);
+            self.folders
+                .iter()
+                .position(|s| row.is(c"folder", s))
+                .map(|i| i + 1)
+        });
+        let names: Vec<_> = self
+            .folders
+            .iter()
+            .map(|s| {
+                let mut name = [0u16; 128];
+                write_wide(&mut name, s);
+                name
+            })
+            .collect();
+        groups.refill(
+            std::iter::once(&wide_str!("All profiles")[..]).chain(names.iter().map(|s| &s[..])),
+            1,
+            current,
+        )?;
+        self.show_folder(window, list, groups)?;
+        list.focus();
+        Some(())
     }
-    if msg == 273u32 {
-        if (((wp & 65535u64) as u16) as i32) == 11 && ((((wp >> 16) & 65535u64) as u16) as i32) == 1
-        {
-            profile_folder(h, d);
-            return 1i64;
-        }
-        if (((wp & 65535u64) as u16) as i32) == 2
-            || ((((wp & 65535u64) as u16) as i32) == 1 && !(*d).choice.is_null())
-        {
-            EndDialog(h, (((((wp & 65535u64) as u16) as i32) == 1) as i32) as i64);
-            return 1i64;
-        }
-    }
-    return 0i64;
-}
 
-unsafe fn pick_profile(owner: *mut c_void, key: *mut i8) -> *mut Json {
-    let mut last_profile = LAST_PROFILE.get();
-    let mut d: ProfilePicker = ProfilePicker {
-        profiles: get(trim_data(scene_library()), c"profiles".as_ptr().cast_mut()),
-        choice: profile_by_id(
-            scene_library(),
-            if !key.is_null() {
-                key
-            } else {
-                last_profile.as_mut_ptr()
+    unsafe fn message(&mut self, window: DialogWindow, msg: u32, wp: u64, lp: i64) -> i64 {
+        if unsafe { resize_dialog(window.handle, self.layout, msg, wp, lp) } {
+            return 1;
+        }
+        if !matches!(msg, 272 | 273 | 78) {
+            return 0;
+        }
+        // SAFETY: resource 225 supplies both standard controls.
+        let (Some(list), Some(groups)) = (unsafe { ReportList::attach(window, 10) }, unsafe {
+            TextList::attach(window, 11)
+        }) else {
+            if msg == 272 {
+                window.end(false);
+            }
+            return 0;
+        };
+        match msg {
+            272 => {
+                if unsafe { self.init(window, list, groups) }.is_none() {
+                    window.end(false);
+                }
+            }
+            78 => match unsafe { list.event(wp, lp) } {
+                Some(ReportEvent::Changed) => self.select(window, list),
+                Some(ReportEvent::Click {
+                    row, twice: true, ..
+                }) if row >= 0 && self.choice.is_some() => window.end(true),
+                _ => {}
             },
-        ),
-        ..Default::default()
-    };
-    if native_dialog(
-        app().instance.get(),
-        (225u16 as u64) as *mut u16,
-        owner,
-        profile_dialog,
-        &raw mut d as i64,
-    ) != 1i64
-        || d.choice.is_null()
-    {
-        return null_mut::<Json>();
+            273 => match (wp as u16, (wp >> 16) as u16) {
+                (11, 1) => {
+                    let _ = self.show_folder(window, list, groups);
+                    return 1;
+                }
+                (1, _) if self.choice.is_some() => {
+                    window.end(true);
+                    return 1;
+                }
+                (2, _) => {
+                    window.end(false);
+                    return 1;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        0
     }
-    LAST_PROFILE.set(fixed_text(PlanRef::from_raw(d.choice).text(c"id")));
-    return d.choice;
 }
 
-unsafe fn choose_profile() -> *mut Json {
-    return pick_profile(app().main.get(), null_mut::<i8>());
+/// # Safety
+/// The modal owner is live on the editor thread. The picker and its result
+/// own their data, including the initial key, throughout nested messages.
+unsafe fn pick_profile(owner: *mut c_void, key: Option<CString>) -> Option<json::Owned> {
+    let mark = DrawingMark::capture()?;
+    let view = ViewMark::capture();
+    let picker = unsafe {
+        ProfilePicker::new(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            key,
+        )
+    }?;
+    let (ok, mut picker) = unsafe { run_form(owner, 225, picker, ProfilePicker::message) };
+    if ok != 1 || !mark.current() || !view.current() {
+        return None;
+    }
+    let choice = picker.profiles.edit().take_slot(picker.choice?)?;
+    LAST_PROFILE.with(|last| last.replace(Some(choice.view().id().to_owned())));
+    Some(choice)
 }
 
 #[no_mangle]
@@ -2749,7 +2623,14 @@ unsafe extern "C" fn preview_trim(
     context: *mut c_void,
 ) {
     let d: *mut TrimEditor = (*(context as *mut TrimItem)).editor;
-    profile_shape(dc, r, (*d).items, (*d).index, item, (*d).covering);
+    profile_shape(
+        dc,
+        r,
+        PlanRef::from_raw((*d).items),
+        (*d).index,
+        PlanRef::from_raw(item),
+        (*d).covering,
+    );
 }
 
 unsafe extern "C" fn adjust_trim(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
@@ -2768,25 +2649,19 @@ unsafe extern "C" fn adjust_trim(h: *mut c_void, edits: *mut Json, context: *mut
     }
     if flag(edits, c"_library".as_ptr().cast_mut()) {
         unset(edits, c"_library".as_ptr().cast_mut());
-        let pr: *mut Json = pick_profile(
-            h,
-            text(
-                if !get(edits, c"profile".as_ptr().cast_mut()).is_null() {
-                    edits
-                } else {
-                    (*t).item
-                },
-                c"profile".as_ptr().cast_mut(),
-            ),
-        );
-        if !pr.is_null() {
-            setstr(edits, c"profile".as_ptr().cast_mut(), id(pr));
-            setnum(edits, c"width".as_ptr().cast_mut(), 0.0f64);
-            setnum(
-                edits,
-                c"height".as_ptr().cast_mut(),
-                num(pr, c"size".as_ptr().cast_mut()),
-            );
+        let draft = PlanRef::from_raw(edits);
+        let key = if draft.has(c"profile") {
+            draft
+        } else {
+            PlanRef::from_raw((*t).item)
+        }
+        .text(c"profile")
+        .to_owned();
+        if let Some(pr) = pick_profile(h, Some(key)) {
+            let mut output = PlanEdit::from_raw(edits);
+            output.set_text(c"profile", pr.view().id());
+            output.set_number(c"width", 0.);
+            output.set_number(c"height", pr.view().num(c"size"));
             refresh_inspector_field(h, c"profile".as_ptr().cast_mut());
             refresh_inspector_field(h, c"height".as_ptr().cast_mut());
             refresh_inspector_field(h, c"width".as_ptr().cast_mut());
@@ -3102,7 +2977,13 @@ unsafe fn trim_update(d: *mut TrimEditor) {
         let mut width: [u16; 96] = [0; 96];
         let mut offset: [u16; 96] = [0; 96];
         let mut base: [u16; 96] = [0; 96];
-        let mut section0: Section = trim_section(item, (*d).covering);
+        let section0 = ProfileView::new(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(floor_data()),
+            (*d).covering,
+        )
+        .section(PlanRef::from_raw(item));
         let mut depth: f64 = 0.0f64;
         {
             let mut i: i32 = 0;
@@ -3305,19 +3186,17 @@ unsafe fn trim_action(d: *mut TrimEditor, cmd: i32) {
         if (*d).covering {
             course = choose_covering(h);
         } else {
-            let pr: *mut Json = pick_profile(h, null_mut::<i8>());
-            if !pr.is_null() {
-                let kind: i32 = profile_kind(PlanRef::from_raw(pr));
-                let offset: f64 = if kind == 1 && !(*d).path {
-                    number(
-                        get(settings(plan()), c"moldings".as_ptr().cast_mut()),
-                        c"chairRailHeight".as_ptr().cast_mut(),
-                        34.0f64,
-                    )
+            if let Some(pr) = pick_profile(h, None) {
+                let profile = pr.view();
+                let kind = profile_kind(profile);
+                let offset = if kind == 1 && !(*d).path {
+                    PlanRef::from_raw(plan())
+                        .settings()
+                        .field(c"moldings")
+                        .number(c"chairRailHeight", 34.)
                 } else {
-                    0.0f64
+                    0.
                 };
-                let profile = PlanRef::from_raw(pr);
                 course = MoldingKind::named(profile.text(c"kind"))
                     .item(profile, profile.num(c"size"), offset)
                     .into_raw();
@@ -3344,17 +3223,14 @@ unsafe fn trim_action(d: *mut TrimEditor, cmd: i32) {
             drop(item);
             (*(*list).child.offset(k as isize)) = next;
         } else {
-            let pr: *mut Json = pick_profile(h, text(item, c"profile".as_ptr().cast_mut()));
-            if pr.is_null() {
+            let key = PlanRef::from_raw(item).text(c"profile").to_owned();
+            let Some(pr) = pick_profile(h, Some(key)) else {
                 return;
-            }
-            setstr(item, c"profile".as_ptr().cast_mut(), id(pr));
-            setnum(
-                item,
-                c"height".as_ptr().cast_mut(),
-                num(pr, c"size".as_ptr().cast_mut()),
-            );
-            unset(item, c"width".as_ptr().cast_mut());
+            };
+            let mut output = PlanEdit::from_raw(item);
+            output.set_text(c"profile", pr.view().id());
+            output.set_number(c"height", pr.view().num(c"size"));
+            output.unset(c"width");
         }
     } else if cmd == 16 {
         remove_at(list, k);
@@ -3471,9 +3347,9 @@ unsafe extern "C" fn trim_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
         profile_shape(
             (*item).hDC,
             (*item).rcItem,
-            (*d).items,
+            PlanRef::from_raw((*d).items),
             (*d).index,
-            at((*d).items, (*d).index),
+            PlanRef::from_raw((*d).items).at((*d).index),
             (*d).covering,
         );
         return 1i64;
@@ -5313,23 +5189,15 @@ pub unsafe extern "C" fn molding_command(cmd: i32) -> bool {
         }
         start_variant(SELECT_TOOL, cmd, null_mut::<Json>());
     } else if cmd == MOLD_REPLACE || cmd == MOLD_LINE || cmd == MOLD_PATH {
-        let pr: *mut Json = choose_profile();
-        if !pr.is_null() {
-            let options: *mut Json = node(OBJECT);
-            setstr(options, c"profile".as_ptr().cast_mut(), id(pr));
-            if cmd == MOLD_PATH {
-                start_variant(RECT_TOOL, cmd, options);
-            } else {
-                start_variant(
-                    if cmd == MOLD_LINE {
-                        LINE_TOOL
-                    } else {
-                        SELECT_TOOL
-                    },
-                    cmd,
-                    options,
-                );
-            }
+        if let Some(pr) = pick_profile(app().main.get(), None) {
+            let mut options = json::Owned::empty_object();
+            options.edit().set_text(c"profile", pr.view().id());
+            let tool = match cmd {
+                MOLD_PATH => RECT_TOOL,
+                MOLD_LINE => LINE_TOOL,
+                _ => SELECT_TOOL,
+            };
+            start_variant(tool, cmd, options.into_raw());
         }
     }
     return true;
