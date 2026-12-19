@@ -2734,13 +2734,142 @@ unsafe fn find_dialog() {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn movable_note(o: *mut Json) -> bool {
-    return !o.is_null()
-        && !get(o, c"at".as_ptr().cast_mut()).is_null()
-        && strcmp(entity_group(plan(), o), c"annotations".as_ptr().cast_mut()) == 0;
+pub(crate) fn movable_annotation(drawing: PlanRef<'_>, identity: *mut Json) -> Option<i32> {
+    let notes = drawing.field(c"annotations");
+    let index = notes.child_index(identity)?;
+    (!notes.at(index).field(c"at").is_null()).then_some(index)
 }
 
+/// # Safety
+/// The editor's current drawing must be readable. The candidate is
+/// compared with member addresses before reading any of its fields.
+#[no_mangle]
+pub unsafe extern "C" fn movable_note(o: *mut Json) -> bool {
+    on_editor_thread() && movable_annotation(unsafe { PlanRef::from_raw(plan()) }, o).is_some()
+}
+
+pub(crate) fn leader_points(leaders: PlanRef<'_>) -> impl Iterator<Item = V> + '_ {
+    leaders
+        .children()
+        .flat_map(|leader| leader.field(c"pts").children())
+        .map(|pt| pt.xy())
+}
+
+fn move_leader_point(mut leaders: PlanEdit<'_>, mut index: i32, end: V) -> bool {
+    if index < 0 {
+        return false;
+    }
+    for i in 0..leaders.view().count() {
+        let mut points = leaders.at(i).into_field(c"pts");
+        let n = points.view().count();
+        if index < n {
+            let mut pt = points.at(index);
+            if pt.view().kind() != OBJECT {
+                return false;
+            }
+            pt.set_xy(end);
+            return true;
+        }
+        index -= n;
+    }
+    false
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum NoteMove {
+    Moved,
+    North(f64),
+}
+
+fn drag_note(mut item: PlanEdit<'_>, grip: i32, start: V, end: V, shift: bool) -> Option<NoteMove> {
+    let note = item.view();
+    if note.field(c"at").is_null() {
+        return None;
+    }
+    match grip {
+        GRIP_ROTATE if note.is(c"kind", c"north") => {
+            let d = sub(end, note.point(c"at"));
+            if length(d) < 0.01 {
+                return None;
+            }
+            let step = if shift { 15. } else { 1. };
+            let angle = atan2(d.x, -d.y) * 180. / std::f64::consts::PI;
+            return Some(NoteMove::North(fmod(
+                360. + floor(angle / step + 0.5) * step,
+                360.,
+            )));
+        }
+        GRIP_NOTE_WIDTH => {
+            let delta = dot(sub(end, start), rotate(v(1., 0.), note.num(c"angle")));
+            let width =
+                note.num(c"width") + delta * if note.is(c"align", c"center") { 2. } else { 1. };
+            let size = clamp(floor(width + 0.5), fmax(1., note.num(c"size") * 2.), 12000.);
+            item.set_number(c"width", size);
+        }
+        GRIP_NOTE_TIP => item.set_point(c"tip", end),
+        code if code >= LEADER_GRIP => {
+            if !move_leader_point(item.field(c"leaders"), code - LEADER_GRIP, end) {
+                return None;
+            }
+        }
+        0 | GRIP_MOVE => {
+            let mut delta = sub(end, start);
+            if !note.field(c"tip").is_null() || note.field(c"leaders").count() != 0 {
+                delta = v(round(delta.x), round(delta.y));
+            }
+            let next = add(note.point(c"at"), delta);
+            item.set_point(c"at", next);
+        }
+        _ => return None,
+    }
+    Some(NoteMove::Moved)
+}
+
+pub(crate) fn drag_annotation(
+    mut drawing: PlanEdit<'_>,
+    identity: *mut Json,
+    grip: i32,
+    start: V,
+    end: V,
+    shift: bool,
+) -> bool {
+    let Some(index) = movable_annotation(drawing.view(), identity) else {
+        return false;
+    };
+    let Some(effect) = drag_note(
+        drawing.field(c"annotations").at(index),
+        grip,
+        start,
+        end,
+        shift,
+    ) else {
+        return false;
+    };
+    if let NoteMove::North(angle) = effect {
+        drawing.field(c"settings").set_number(c"northAngle", angle);
+    }
+    true
+}
+
+pub(crate) fn note_drag_preview(
+    drawing: PlanRef<'_>,
+    identity: *mut Json,
+    grip: i32,
+    start: V,
+    end: V,
+    shift: bool,
+) -> Option<json::Owned> {
+    let index = movable_annotation(drawing, identity)?;
+    let mut draft = drawing.field(c"annotations").at(index).duplicate()?;
+    if let NoteMove::North(angle) = drag_note(draft.edit(), grip, start, end, shift)? {
+        draft.edit().set_number(c"_north", angle);
+    }
+    Some(draft)
+}
+
+/// # Safety
+/// The native caller lends an exclusively editable annotation or draft.
+/// Real compass moves require the active drawing on its editor thread.
 #[no_mangle]
 pub unsafe extern "C" fn move_note(
     o: *mut Json,
@@ -2750,87 +2879,21 @@ pub unsafe extern "C" fn move_note(
     shift: bool,
     preview: bool,
 ) -> bool {
-    if get(o, c"at".as_ptr().cast_mut()).is_null() {
+    let Some(effect) = drag_note(unsafe { PlanEdit::from_raw(o) }, grip, start, end, shift) else {
         return false;
-    }
-    if grip == GRIP_ROTATE
-        && (is(o, c"kind".as_ptr().cast_mut(), c"north".as_ptr().cast_mut()) as i32) != 0
-    {
-        let d: V = sub(end, pt(o, c"at".as_ptr().cast_mut()));
-        if length(d) < 0.01f64 {
+    };
+    if let NoteMove::North(angle) = effect {
+        if preview {
+            unsafe { PlanEdit::from_raw(o) }.set_number(c"_north", angle);
+        } else if on_editor_thread() {
+            unsafe { PlanEdit::from_raw(plan()) }
+                .field(c"settings")
+                .set_number(c"northAngle", angle);
+        } else {
             return false;
         }
-        let step: f64 = (if (shift as i32) != 0 { 15 } else { 1 }) as f64;
-        let angle: f64 = (atan2(d.x, -d.y) * 180.0f64) / 3.141592653589793f64;
-        let degrees: f64 = fmod(360.0f64 + floor(angle / step + 0.5f64) * step, 360.0f64);
-        if preview {
-            setnum(o, c"_north".as_ptr().cast_mut(), degrees);
-        } else {
-            setnum(settings(plan()), c"northAngle".as_ptr().cast_mut(), degrees);
-        }
-    } else if grip == GRIP_NOTE_WIDTH {
-        let delta: f64 = dot(
-            sub(end, start),
-            rotate(v(1.0f64, 0.0f64), num(o, c"angle".as_ptr().cast_mut())),
-        );
-        let width: f64 = num(o, c"width".as_ptr().cast_mut())
-            + delta
-                * ((if (is(
-                    o,
-                    c"align".as_ptr().cast_mut(),
-                    c"center".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                {
-                    2
-                } else {
-                    1
-                }) as f64);
-        setnum(
-            o,
-            c"width".as_ptr().cast_mut(),
-            clamp(
-                floor(width + 0.5f64),
-                fmax(1.0f64, num(o, c"size".as_ptr().cast_mut()) * 2.0f64),
-                12000.0f64,
-            ),
-        );
-    } else if grip == GRIP_NOTE_TIP {
-        setpt(o, c"tip".as_ptr().cast_mut(), end);
-    } else if grip >= LEADER_GRIP {
-        let mut k: i32 = grip - LEADER_GRIP;
-        let leaders: *mut Json = get(o, c"leaders".as_ptr().cast_mut());
-        {
-            let mut i: i32 = 0;
-            while i < count(leaders) {
-                {
-                    let pts: *mut Json = get(at(leaders, i), c"pts".as_ptr().cast_mut());
-                    if k < count(pts) {
-                        setxy(at(pts, k), end);
-                        return true;
-                    }
-                    k -= count(pts);
-                }
-                i += 1;
-            }
-        }
-        return false;
-    } else if grip == 0 || grip == GRIP_MOVE {
-        let mut d: V = sub(end, start);
-        if !get(o, c"tip".as_ptr().cast_mut()).is_null()
-            || count(get(o, c"leaders".as_ptr().cast_mut())) != 0
-        {
-            d = v(round(d.x), round(d.y));
-        }
-        setpt(
-            o,
-            c"at".as_ptr().cast_mut(),
-            add(pt(o, c"at".as_ptr().cast_mut()), d),
-        );
-    } else {
-        return false;
     }
-    return true;
+    true
 }
 
 #[derive(Clone, Copy)]
@@ -3487,6 +3550,59 @@ pub unsafe extern "C" fn note_command(cmd: i32) -> bool {
 #[cfg(test)]
 mod inline_tests {
     use super::*;
+
+    #[test]
+    fn note_drag_preview_keeps_the_compass_and_drawing_independent() {
+        let mut plan=json::Owned::from_bytes(br#"{"settings":{"northAngle":10},"annotations":[{"kind":"north","at":{"x":1,"y":2}}]}"#).unwrap();
+        let target = plan.view().field(c"annotations").at(0).as_ptr().cast_mut();
+        let at = v(1., 2.);
+        let end = v(2., 2.);
+        assert!(note_drag_preview(plan.view(), target, GRIP_ROTATE, at, at, false).is_none());
+        let draft = note_drag_preview(plan.view(), target, GRIP_ROTATE, at, end, true).unwrap();
+        assert_eq!(draft.view().num(c"_north"), 90.);
+        assert_eq!(plan.view().settings().num(c"northAngle"), 10.);
+        assert!(drag_annotation(
+            plan.edit(),
+            target,
+            GRIP_ROTATE,
+            at,
+            end,
+            true
+        ));
+        assert_eq!(plan.view().settings().num(c"northAngle"), 90.);
+        assert!(plan
+            .view()
+            .field(c"annotations")
+            .at(0)
+            .field(c"_north")
+            .is_null());
+        plan.edit().field(c"annotations").remove(0);
+        assert!(!drag_annotation(
+            plan.edit(),
+            target,
+            GRIP_MOVE,
+            at,
+            end,
+            false
+        ));
+    }
+
+    #[test]
+    fn leader_grips_use_the_same_flattened_order_as_drawing() {
+        let mut plan=json::Owned::from_bytes(br#"{"annotations":[{"kind":"text","at":{},"leaders":[{"pts":[{"x":1}]},{},{"pts":[{"x":4},{"x":5}]}]}]}"#).unwrap();
+        let target = plan.view().field(c"annotations").at(0).as_ptr().cast_mut();
+        let drag = |plan: &mut json::Owned, grip| {
+            drag_annotation(plan.edit(), target, grip, v(0., 0.), v(20., 30.), false)
+        };
+        assert!(drag(&mut plan, LEADER_GRIP + 1));
+        let before = plan.view().stamp(0);
+        assert!(!drag(&mut plan, LEADER_GRIP + 3));
+        assert!(!drag(&mut plan, i32::MAX));
+        assert_eq!(plan.view().stamp(0), before);
+        let rows = plan.view().field(c"annotations").at(0).field(c"leaders");
+        let xs: Vec<_> = leader_points(rows).map(|p| p.x).collect();
+        assert_eq!(xs, [1., 20., 5.]);
+    }
 
     #[test]
     fn new_styles_bound_utf8_names_and_skip_colliding_numbers() {

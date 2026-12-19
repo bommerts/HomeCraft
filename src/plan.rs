@@ -14527,22 +14527,23 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     d.selected = false;
                 }
                 drop(draft);
-            } else if selection_count() == 1 && (movable_note(app().sel.get()) as i32) != 0 {
-                let draft: *mut Json = copy(app().sel.get());
-                let nums = annotation_numbers(PlanRef::from_raw(plan()));
-                if move_note(
-                    draft,
+            } else if selection_count() == 1
+                && movable_annotation(PlanRef::from_raw(plan()), app().sel.get()).is_some()
+            {
+                let drawing = PlanRef::from_raw(plan());
+                if let Some(mut draft) = note_drag_preview(
+                    drawing,
+                    app().sel.get(),
                     app().handle.get(),
                     a,
                     b,
                     app().drag_shift.get(),
-                    true,
                 ) {
+                    let nums = annotation_numbers(drawing);
                     d.selected = true;
-                    annotation_plan(&raw mut d, draft, nums.view());
+                    annotation_plan(&raw mut d, draft.as_mut_ptr(), nums.view());
                     d.selected = false;
                 }
-                drop(draft);
             } else if stair_selected {
                 let draft: *mut Json = copy(app().sel.get());
                 if app().handle.get() > GRIP_MOVE && app().handle.get() < GRIP_END {

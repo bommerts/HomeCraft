@@ -3088,15 +3088,15 @@ pub unsafe extern "C" fn finish_line(a: V, b: V) {
                 }
             } else if !copying
                 && selection_count() == 1
-                && (movable_note(app().sel.get()) as i32) != 0
+                && movable_annotation(PlanRef::from_raw(plan()), app().sel.get()).is_some()
             {
-                if move_note(
+                if drag_annotation(
+                    PlanEdit::from_raw(plan()),
                     app().sel.get(),
                     app().handle.get(),
                     a,
                     b,
                     app().drag_shift.get(),
-                    false,
                 ) {
                     changed(true);
                 }
