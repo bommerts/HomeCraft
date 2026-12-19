@@ -3415,10 +3415,9 @@ unsafe fn selected_landscape(p: *mut Json, rows: *mut Json, scope: *mut Json) {
                         continue 'cycle2;
                     }
                 }
-                let ring: *mut Json = site_polygon(o);
-                let area: f64 = polygon_area(PlanRef::from_raw(ring));
-                let sf: f64 = area / 144.0f64;
-                drop(ring);
+                let ring = paving_points(PlanRef::from_raw(o));
+                let area = outline_area(&ring).abs();
+                let sf = area / 144.;
                 if terrain {
                     let mut within: bool = count(get(t, c"perimeter".as_ptr().cast_mut())) < 3;
                     {
@@ -3581,7 +3580,7 @@ unsafe fn selected_landscape(p: *mut Json, rows: *mut Json, scope: *mut Json) {
                         c"curb-6".as_ptr().cast_mut(),
                         c"Concrete curb, 6\" (installed)".as_ptr().cast_mut(),
                         c"lf".as_ptr().cast_mut(),
-                        (2.0f64 * site_run_length(o)) / 12.0f64,
+                        (2.0f64 * site_distance(PlanRef::from_raw(o))) / 12.0f64,
                     );
                     rate(curb, 22.0f64);
                     cost_ref(curb, o);
@@ -3727,7 +3726,7 @@ unsafe fn selected_landscape(p: *mut Json, rows: *mut Json, scope: *mut Json) {
                         continue 'cycle6;
                     }
                 }
-                let run: f64 = site_run_length(o);
+                let run: f64 = site_distance(PlanRef::from_raw(o));
                 let mut r: *mut Json = null_mut::<Json>();
                 if is(o, c"kind".as_ptr().cast_mut(), c"curb".as_ptr().cast_mut()) {
                     r = quantity(

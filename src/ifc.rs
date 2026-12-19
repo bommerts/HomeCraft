@@ -4222,12 +4222,10 @@ fn trunk_mesh(radius: f64, height: f64) -> Tessellation {
 }
 
 unsafe fn paving_solid(w: *mut Writer, o: *mut Json, field: *mut TerrainField, grade: f64) -> i32 {
-    let ring: *mut Json = site_polygon(o);
-    let mut q: Vec<V> = Vec::new();
-    if (3..=MAX_POINTS).contains(&count(ring)) {
-        q = ring_points(ring);
+    let mut q = paving_points(PlanRef::from_raw(o));
+    if !(3..=MAX_POINTS as usize).contains(&q.len()) {
+        return 0;
     }
-    drop(ring);
     q.dedup_by(|p, last| dist(*last, *p) <= 0.0001f64);
     if q.len() > 2 && dist(q[0], q[q.len() - 1]) < 0.0001f64 {
         q.pop();
@@ -4378,52 +4376,42 @@ unsafe fn export_site(w: *mut Writer, field: *mut TerrainField) {
                     break 'cycle2;
                 }
                 let o: *mut Json = at(fences, i);
-                let closed: bool = flag(o, c"closed".as_ptr().cast_mut());
-                let path: *mut Json = site_path(o, closed);
-                let n: i32 = count(path);
-                let mut solids: Refs = Refs::new();
-                let h: f64 = number(o, c"height".as_ptr().cast_mut(), 72.0f64);
-                let thick: f64 = if (is(
-                    o,
-                    c"style".as_ptr().cast_mut(),
-                    c"chain-link".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                    || (is(
-                        o,
-                        c"style".as_ptr().cast_mut(),
-                        c"wrought-iron".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                {
-                    1.0f64
+                let fence = PlanRef::from_raw(o);
+                let closed = fence.flag(c"closed");
+                let path = path_points(fence, closed);
+                let mut solids = Refs::new();
+                let h = fence.number(c"height", 72.);
+                let thick = if matches!(
+                    fence.text(c"style").to_bytes(),
+                    b"chain-link" | b"wrought-iron"
+                ) {
+                    1.
                 } else {
-                    1.5f64
+                    1.5
                 };
-                {
-                    let mut k: i32 = 0;
-                    while (k < (if (closed as i32) != 0 { n } else { (n - 1) }) && !(*w).failed) {
-                        {
-                            let a: V = xy(at(path, k));
-                            let b: V = xy(at(path, (k + 1) % n));
-                            let panel: i32 = rail_solid(
-                                w,
-                                a,
-                                b,
-                                site_height(field, a, grade),
-                                site_height(field, b, grade),
-                                h,
-                                thick,
-                                IS_FENCE,
-                            );
-                            if panel != 0 {
-                                solids.push(panel);
-                            }
-                        }
-                        k += 1;
+                let edges = if closed {
+                    path.len()
+                } else {
+                    path.len().saturating_sub(1)
+                };
+                for (&a, &b) in path.iter().zip(path.iter().cycle().skip(1)).take(edges) {
+                    if (*w).failed {
+                        break;
+                    }
+                    let panel = rail_solid(
+                        w,
+                        a,
+                        b,
+                        site_height(field, a, grade),
+                        site_height(field, b, grade),
+                        h,
+                        thick,
+                        IS_FENCE,
+                    );
+                    if panel != 0 {
+                        solids.push(panel);
                     }
                 }
-                drop(path);
                 if solids.is_empty() {
                     {
                         i += 1;

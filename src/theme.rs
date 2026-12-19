@@ -353,17 +353,15 @@ pub unsafe extern "C" fn marquee_match(r: Bounds, mut b: Bounds, mode: *mut i8) 
     return b.lo.x >= r.lo.x && b.lo.y >= r.lo.y && b.hi.x <= r.hi.x && b.hi.y <= r.hi.y;
 }
 
+pub(crate) fn grip_radius(preferences: PlanRef<'_>) -> i32 {
+    clamp(round(preferences.number(c"handleSize", 4.)), 1., 12.) as i32
+}
+
+/// # Safety
+/// The editor preferences are readable on this thread.
 #[no_mangle]
 pub unsafe extern "C" fn handle_radius() -> i32 {
-    return clamp(
-        round(number(
-            app().prefs.get(),
-            c"handleSize".as_ptr().cast_mut(),
-            4.0f64,
-        )),
-        1.0f64,
-        12.0f64,
-    ) as i32;
+    grip_radius(unsafe { PlanRef::from_raw(app().prefs.get()) })
 }
 
 #[no_mangle]

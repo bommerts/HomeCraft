@@ -13744,7 +13744,7 @@ unsafe fn draw_grips(d: *mut Draw, g: *mut PlanGrips, size: f64) {
                 let p: V = (if i < (*g).n {
                     (*g).at[i as usize]
                 } else {
-                    gate_position((*g).fence, i - (*g).n)
+                    gate_point(PlanRef::from_raw((*g).fence), i - (*g).n)
                 });
                 let mut q: [V; 16] = [V::default(); 16];
                 let code: i32 = (if i < (*g).n {
@@ -15338,20 +15338,20 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 }
                 drop(draft);
             } else if app().handle.get() == GRIP_SITE_GATE {
-                let draft: *mut Json = copy(app().sel.get());
-                let index: i32 = gate_hit(draft, a);
-                if index >= 0 && (drag_gate(draft, a, b) as i32) != 0 {
-                    d.selected = true;
-                    fence_plan(&raw mut d, draft);
-                    d.selected = false;
-                    dashed(
-                        &raw mut d,
-                        b,
-                        gate_position(draft, index),
-                        PALETTE.get().line,
-                    );
+                let radius = gate_radius(PlanRef::from_raw(app().prefs.get()), tool_zoom());
+                if let Some(mut draft) = PlanRef::from_raw(app().sel.get()).duplicate() {
+                    if let Some(index) = relocate_gate(draft.edit(), a, b, radius) {
+                        d.selected = true;
+                        fence_plan(&raw mut d, draft.as_mut_ptr());
+                        d.selected = false;
+                        dashed(
+                            &raw mut d,
+                            b,
+                            gate_point(draft.view(), index),
+                            PALETTE.get().line,
+                        );
+                    }
                 }
-                drop(draft);
             } else if app().handle.get() == GRIP_SITE_REFERENCE {
                 dashed(&raw mut d, a, b, PALETTE.get().line);
                 elevation_mark(

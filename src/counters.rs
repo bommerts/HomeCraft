@@ -1081,22 +1081,12 @@ fn counter_cell(m: &Unit<'_>) -> CounterCell {
 
 /// None when the outlines are too complex to combine.
 fn join_rings(rings: &[Vec<V>]) -> Option<Vec<Vec<V>>> {
-    let raw = node(ARRAY);
-    // SAFETY: `raw` owns every ring. The union only reads it and returns a
-    // separate tree, which is released after its points are copied.
-    unsafe {
-        for ring in rings {
-            push(raw, loop_of(ring));
-        }
-        let joined = shape_boolean(raw, null_mut(), SHAPE_UNION);
-        drop(raw);
-        if joined.is_null() {
-            return None;
-        }
-        let result = nodes(joined).map(|ring| outline_points(ring)).collect();
-        drop(joined);
-        Some(result)
+    let mut all = json::Owned::empty_array();
+    for ring in rings {
+        all.edit().append_owned(owned_ring(ring.iter().copied()));
     }
+    let joined = combine_shapes(all.view(), PlanRef::empty(), SHAPE_UNION)?;
+    Some(joined.view().children().map(outline_points).collect())
 }
 
 unsafe fn grouped_top(r: &mut Run<'_>) {
@@ -1626,7 +1616,7 @@ pub unsafe extern "C" fn custom_counter_spec(o: *mut Json) -> bool {
                     ..Default::default()
                 },
             ]);
-            let outline = outline_points(get(o, key(c"pts")));
+            let outline = outline_points(PlanRef::from_raw(o).field(c"pts"));
             if (1..=2048).contains(&outline.len()) {
                 waterfall = waterfall_flags(get(o, key(c"waterfall")), outline.len() as i32);
                 for (i, (a, b)) in ring_sides(&outline).enumerate() {

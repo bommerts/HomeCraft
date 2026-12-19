@@ -345,9 +345,7 @@ fn bound_gates(fence: &mut PlanEdit<'_>) {
         return;
     }
     let route = fence.view().field(c"pts");
-    let total = terrain::path_length(route.count() as usize, fence.view().flag(c"closed"), |i| {
-        route.at(i as i32).xy()
-    });
+    let total = SitePath::Saved(route).length(fence.view().flag(c"closed"));
     let mut gates = fence.field(c"gates");
     gates.retain_edits(|mut gate| {
         if gate.view().kind() != OBJECT || total < 12. {
@@ -603,62 +601,70 @@ pub unsafe extern "C" fn site_is_path(o: *mut Json) -> bool {
         .is_some_and(|(group, _)| site_path_group(group))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn site_offset(path: *mut Json, width: f64, closed: bool) -> *mut Json {
-    let result: *mut Json = node(ARRAY);
-    let n: i32 = count(path);
-    if n < 2 {
-        return result;
+pub(crate) fn offset_path(path: &[V], width: f64, closed: bool) -> Vec<V> {
+    if path.len() < 2 {
+        return Vec::new();
     }
-    {
-        let mut i: i32 = 0;
-        while i < count(path) {
-            {
-                let p: V = xy(at(path, i));
-                let a: V = xy(at(path, ((i + n) - 1) % n));
-                let b: V = xy(at(path, (i + 1) % n));
-                let mut n1: V = perp(unit(sub(p, a)));
-                let mut n2: V = perp(unit(sub(b, p)));
-                if i == 0 && !closed {
-                    n1 = n2;
-                }
-                if i == n - 1 && !closed {
-                    n2 = n1;
-                }
-                let normal: V = add(n1, n2);
-                let denom: f64 = dot(normal, n2);
-                if denom < 0.125f64 {
-                    push(result, point(add(p, mul(n1, width))));
-                    push(result, point(add(p, mul(n2, width))));
-                } else {
-                    push(result, point(add(p, mul(normal, width / denom))));
-                }
+    let mut result = Vec::with_capacity(path.len());
+    let n = path.len();
+    for (i, &p) in path.iter().enumerate() {
+        let a = path[(i + n - 1) % n];
+        let b = path[(i + 1) % n];
+        let mut n1 = perp(unit(sub(p, a)));
+        let mut n2 = perp(unit(sub(b, p)));
+        if !closed {
+            if i == 0 {
+                n1 = n2;
             }
-            i += 1;
+            if i == n - 1 {
+                n2 = n1;
+            }
+        }
+        let normal = add(n1, n2);
+        let denom = dot(normal, n2);
+        if denom < 0.125 {
+            result.push(add(p, mul(n1, width)));
+            result.push(add(p, mul(n2, width)));
+        } else {
+            result.push(add(p, mul(normal, width / denom)));
         }
     }
-    return result;
+    result
 }
 
+/// # Safety
+/// The path is readable. The caller owns the resulting point array.
+#[no_mangle]
+pub unsafe extern "C" fn site_offset(path: *mut Json, width: f64, closed: bool) -> *mut Json {
+    let points = outline_points(unsafe { PlanRef::from_raw(path) });
+    owned_ring(offset_path(&points, width, closed)).into_raw()
+}
+
+/// Widen the center line, reversing the second edge to close the polygon.
+pub(crate) fn paving_points(object: PlanRef<'_>) -> Vec<V> {
+    if !object.is(c"shape", c"line") {
+        return path_points(object, true);
+    }
+    let line = path_points(object, false);
+    let r = object.num(c"width") * 0.5;
+    let mut ring = offset_path(&line, r, false);
+    ring.extend(offset_path(&line, -r, false).into_iter().rev());
+    ring
+}
+
+pub(crate) fn paving_polygon(object: PlanRef<'_>) -> json::Owned {
+    if object.is(c"shape", c"line") {
+        owned_ring(paving_points(object))
+    } else {
+        terrain_path(object, true)
+    }
+}
+
+/// # Safety
+/// The supplied object is readable. The caller owns the resulting ring.
 #[no_mangle]
 pub unsafe extern "C" fn site_polygon(o: *mut Json) -> *mut Json {
-    if !is(o, c"shape".as_ptr().cast_mut(), c"line".as_ptr().cast_mut()) {
-        return site_path(o, true);
-    }
-    let line: *mut Json = site_path(o, false);
-    let r: f64 = num(o, c"width".as_ptr().cast_mut()) * 0.5f64;
-    let ring: *mut Json = site_offset(line, r, false);
-    let other: *mut Json = site_offset(line, -r, false);
-    {
-        let mut i: i32 = count(other) - 1;
-        while i >= 0 {
-            push(ring, copy(at(other, i)));
-            i -= 1;
-        }
-    }
-    drop(line);
-    drop(other);
-    return ring;
+    paving_polygon(unsafe { PlanRef::from_raw(o) }).into_raw()
 }
 
 fn curved_shape(cmd: i32) -> bool {
@@ -846,15 +852,19 @@ pub unsafe extern "C" fn site_surface(p: *mut Json, o: *mut Json) -> *mut i8 {
     };
 }
 
+pub(crate) fn site_distance(item: PlanRef<'_>) -> f64 {
+    if item.flag(c"spline") {
+        SitePath::Points(&path_points(item, false)).length(false)
+    } else {
+        SitePath::Saved(item.field(c"pts")).length(false)
+    }
+}
+
+/// # Safety
+/// The supplied item is readable during the measurement.
 #[no_mangle]
 pub unsafe extern "C" fn site_run_length(o: *mut Json) -> f64 {
-    if !flag(o, c"spline".as_ptr().cast_mut()) {
-        return site_path_length(get(o, c"pts".as_ptr().cast_mut()), false);
-    }
-    let line: *mut Json = site_path(o, false);
-    let result: f64 = site_path_length(line, false);
-    drop(line);
-    return result;
+    site_distance(unsafe { PlanRef::from_raw(o) })
 }
 
 unsafe fn join_section(p: *mut Json, o: *mut Json) -> *mut Json {
@@ -972,29 +982,29 @@ unsafe fn join_section(p: *mut Json, o: *mut Json) -> *mut Json {
     return o;
 }
 
-fn paved_kind(cmd: i32) -> *mut i8 {
+fn paved_kind(cmd: i32) -> &'static CStr {
     if cmd == DRIVE || cmd == SITE_DRIVE_CURVE || cmd == SITE_DRIVE_LINE {
-        return c"driveway".as_ptr().cast_mut();
+        return c"driveway";
     }
     if cmd == SIDEWALK || cmd == SITE_WALK_CURVE || cmd == SITE_WALK_LINE {
-        return c"sidewalk".as_ptr().cast_mut();
+        return c"sidewalk";
     }
     if cmd == SITE_PATH {
-        return c"path".as_ptr().cast_mut();
+        return c"path";
     }
     if cmd >= SITE_BED && cmd <= SITE_BED_KIDNEY {
-        return c"garden-bed".as_ptr().cast_mut();
+        return c"garden-bed";
     }
     if cmd == SITE_GRASS || cmd == SITE_GRASS_ROUND {
-        return c"grass".as_ptr().cast_mut();
+        return c"grass";
     }
     if cmd >= SITE_POND && cmd <= SITE_POND_KIDNEY {
-        return c"pond".as_ptr().cast_mut();
+        return c"pond";
     }
     if cmd == SITE_STEP || cmd == SITE_STEP_ROUND {
-        return c"stepping".as_ptr().cast_mut();
+        return c"stepping";
     }
-    return c"patio".as_ptr().cast_mut();
+    return c"patio";
 }
 
 fn path_tool(cmd: i32) -> bool {
@@ -1118,7 +1128,7 @@ unsafe fn new_site_options(cmd: i32, reset: bool) {
         return;
     }
     let fence: bool = cmd == SITE_FENCE;
-    let kind: *mut i8 = paved_kind(cmd);
+    let kind = paved_kind(cmd).as_ptr().cast_mut();
     let custom: *mut i8 = (if (fence as i32) != 0 {
         null_mut::<i8>()
     } else {
@@ -1503,7 +1513,7 @@ pub unsafe extern "C" fn site_create(p: *mut Json, cmd: i32, pts: *mut Json) -> 
         );
     } else {
         o = create(p, c"paved".as_ptr().cast_mut(), null_mut::<i8>());
-        let kind: *mut i8 = paved_kind(cmd);
+        let kind = paved_kind(cmd).as_ptr().cast_mut();
         let type_: *mut Json = get(
             property(scene_library().data, c"site.paved".as_ptr().cast_mut()),
             kind,
@@ -1781,40 +1791,44 @@ pub unsafe extern "C" fn site_key(key: i32) -> bool {
     return true;
 }
 
+fn preview_outline(
+    plan: PlanRef<'_>,
+    library: PlanRef<'_>,
+    pts: PlanRef<'_>,
+    cmd: i32,
+) -> json::Owned {
+    let mut shape = json::Owned::empty_object();
+    let mut object = shape.edit();
+    object.copy_value(c"pts", pts);
+    object.set_flag(c"spline", site_spline(cmd));
+    if path_tool(cmd) {
+        let cfg = site_preferences(plan, library.field(c"site"));
+        let key = match paved_kind(cmd).to_bytes() {
+            b"driveway" => c"drivewayWidth",
+            b"sidewalk" => c"sidewalkWidth",
+            _ => c"pathWidth",
+        };
+        object.set_number(c"width", cfg.view().num(key));
+        object.set_text(c"shape", c"line");
+        paving_polygon(object.view())
+    } else {
+        terrain_path(object.view(), site_shape_tool(cmd))
+    }
+}
+
+/// # Safety
+/// Called on the editor thread with a readable list of points. The
+/// returned preview belongs to the caller.
 #[no_mangle]
 pub unsafe extern "C" fn site_preview(pts: *mut Json) -> *mut Json {
-    let cmd: i32 = app().variant.get();
-    let o: *mut Json = node(OBJECT);
-    let mut result: *mut Json = null_mut::<Json>();
-    put(o, c"pts".as_ptr().cast_mut(), copy(pts));
-    setbool(o, c"spline".as_ptr().cast_mut(), site_spline(cmd));
-    if path_tool(cmd) {
-        let cfg: *mut Json = site_prefs(plan());
-        let kind: *mut i8 = paved_kind(cmd);
-        setnum(
-            o,
-            c"width".as_ptr().cast_mut(),
-            num(
-                cfg,
-                if strcmp(kind, c"driveway".as_ptr().cast_mut()) == 0 {
-                    c"drivewayWidth".as_ptr().cast_mut()
-                } else {
-                    (if strcmp(kind, c"sidewalk".as_ptr().cast_mut()) == 0 {
-                        c"sidewalkWidth".as_ptr().cast_mut()
-                    } else {
-                        c"pathWidth".as_ptr().cast_mut()
-                    })
-                },
-            ),
-        );
-        setstr(o, c"shape".as_ptr().cast_mut(), c"line".as_ptr().cast_mut());
-        result = site_polygon(o);
-        drop(cfg);
-    } else {
-        result = site_path(o, site_shape_tool(cmd));
-    }
-    drop(o);
-    return result;
+    let (drawing, library, points) = unsafe {
+        (
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(pts),
+        )
+    };
+    preview_outline(drawing, library, points, app().variant.get()).into_raw()
 }
 
 #[no_mangle]
@@ -2387,90 +2401,84 @@ pub unsafe extern "C" fn terrain_settings() -> bool {
     return ok;
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn gate_position(fence: *mut Json, i: i32) -> V {
-    return site_path_at(
-        get(fence, c"pts".as_ptr().cast_mut()),
-        flag(fence, c"closed".as_ptr().cast_mut()),
-        num(
-            at(get(fence, c"gates".as_ptr().cast_mut()), i),
-            c"s".as_ptr().cast_mut(),
-        ),
-        null_mut::<V>(),
-    );
+pub(crate) fn gate_point(fence: PlanRef<'_>, index: i32) -> V {
+    let distance = fence.field(c"gates").at(index).num(c"s");
+    SitePath::Saved(fence.field(c"pts"))
+        .at(fence.flag(c"closed"), distance)
+        .0
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn gate_hit(fence: *mut Json, q: V) -> i32 {
-    let gates: *mut Json = get(fence, c"gates".as_ptr().cast_mut());
-    let mut index: i32 = -1i32;
-    let mut best: f64 = ((handle_radius() as f64) + 3.5f64) / fmax(0.002f64, tool_zoom());
-    {
-        let mut i: i32 = 0;
-        while i < count(gates) {
-            {
-                let distance: f64 = dist(q, gate_position(fence, i));
-                if distance <= best {
-                    best = distance;
-                    index = i;
-                }
-            }
-            i += 1;
+pub(crate) fn nearest_gate(fence: PlanRef<'_>, q: V, mut best: f64) -> Option<i32> {
+    let mut hit = None;
+    for i in 0..fence.field(c"gates").count() {
+        let distance = dist(q, gate_point(fence, i));
+        if distance <= best {
+            best = distance;
+            hit = Some(i);
         }
     }
-    return index;
+    hit
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn drag_gate(fence: *mut Json, start: V, end: V) -> bool {
-    let gates: *mut Json = get(fence, c"gates".as_ptr().cast_mut());
-    let pts: *mut Json = get(fence, c"pts".as_ptr().cast_mut());
-    let index: i32 = gate_hit(fence, start);
-    if index < 0 {
-        return false;
-    }
-    let closed: bool = flag(fence, c"closed".as_ptr().cast_mut());
-    let gate: *mut Json = at(gates, index);
-    let mut s: f64 = 0.0;
-    let initial: f64 = num(gate, c"s".as_ptr().cast_mut());
-    let r: f64 = num(gate, c"width".as_ptr().cast_mut()) / 2.0f64;
-    let mut lo: f64 = r;
-    let mut hi: f64 = site_path_length(pts, closed) - r;
-    site_project(
-        pts,
-        closed,
-        end,
-        &raw mut s,
-        null_mut::<V>(),
-        null_mut::<i32>(),
-    );
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(gates) {
-            {
-                if i == index {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let other: *mut Json = at(gates, i);
-                let x: f64 = num(other, c"s".as_ptr().cast_mut());
-                let gap: f64 = r + num(other, c"width".as_ptr().cast_mut()) / 2.0f64;
-                if x < initial {
-                    lo = fmax(lo, x + gap);
-                } else {
-                    hi = fmin(hi, x - gap);
-                }
-            }
-            i += 1;
+pub(crate) fn relocate_gate(mut item: PlanEdit<'_>, start: V, end: V, radius: f64) -> Option<i32> {
+    let fence = item.view();
+    let index = nearest_gate(fence, start, radius)?;
+    let gates = fence.field(c"gates");
+    let route = SitePath::Saved(fence.field(c"pts"));
+    let closed = fence.flag(c"closed");
+    let gate = gates.at(index);
+    let initial = gate.num(c"s");
+    let r = gate.num(c"width") * 0.5;
+    let mut lo = r;
+    let mut hi = route.length(closed) - r;
+    let station = route.project(closed, end, true).along;
+    for (i, other) in gates.children().enumerate() {
+        if i == index as usize {
+            continue;
+        }
+        let x = other.num(c"s");
+        let gap = r + other.num(c"width") * 0.5;
+        if x < initial {
+            lo = fmax(lo, x + gap);
+        } else {
+            hi = fmin(hi, x - gap);
         }
     }
     if hi < lo {
-        return false;
+        return None;
     }
-    setnum(gate, c"s".as_ptr().cast_mut(), clamp(round(s), lo, hi));
-    return true;
+    item.field(c"gates")
+        .at(index)
+        .set_number(c"s", clamp(round(station), lo, hi));
+    Some(index)
+}
+
+pub(crate) fn gate_radius(prefs: PlanRef<'_>, zoom: f64) -> f64 {
+    let pixels = grip_radius(prefs);
+    (f64::from(pixels) + 3.5) / fmax(0.002, zoom)
+}
+
+/// # Safety
+/// The supplied fence is readable during the lookup.
+#[no_mangle]
+pub unsafe extern "C" fn gate_position(fence: *mut Json, i: i32) -> V {
+    gate_point(unsafe { PlanRef::from_raw(fence) }, i)
+}
+
+/// # Safety
+/// A readable fence and live editor preferences on the editor thread.
+#[no_mangle]
+pub unsafe extern "C" fn gate_hit(fence: *mut Json, q: V) -> i32 {
+    let radius = gate_radius(unsafe { PlanRef::from_raw(app().prefs.get()) }, tool_zoom());
+    nearest_gate(unsafe { PlanRef::from_raw(fence) }, q, radius).unwrap_or(-1)
+}
+
+/// # Safety
+/// An editable fence and live editor preferences on the editor thread.
+#[no_mangle]
+pub unsafe extern "C" fn drag_gate(fence: *mut Json, start: V, end: V) -> bool {
+    let radius = gate_radius(unsafe { PlanRef::from_raw(app().prefs.get()) }, tool_zoom());
+    relocate_gate(unsafe { PlanEdit::from_raw(fence) }, start, end, radius).is_some()
 }
 
 const FENCE_GATE_LIMIT: i32 = 250;
@@ -2546,41 +2554,24 @@ unsafe fn next_gate(span: GateSpan) -> *mut Json {
     return gate;
 }
 
-unsafe fn valid_gates(fence: *mut Json) -> bool {
-    let total: f64 = site_path_length(
-        get(fence, c"pts".as_ptr().cast_mut()),
-        flag(fence, c"closed".as_ptr().cast_mut()),
-    );
-    let gates: *mut Json = get(fence, c"gates".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(gates) {
-            {
-                let gate: *mut Json = at(gates, i);
-                let s: f64 = num(gate, c"s".as_ptr().cast_mut());
-                let r: f64 = num(gate, c"width".as_ptr().cast_mut()) * 0.5f64;
-                if r < 6.0f64 || s < r - 1e-06f64 || s + r > total + 1e-06f64 {
-                    return false;
-                }
-                {
-                    let mut j: i32 = 0;
-                    while j < i {
-                        {
-                            let other: *mut Json = at(gates, j);
-                            if fabs(num(other, c"s".as_ptr().cast_mut()) - s)
-                                < (r + 0.5f64 * num(other, c"width".as_ptr().cast_mut())) - 1e-06f64
-                            {
-                                return false;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
+fn valid_gates(fence: PlanRef<'_>) -> bool {
+    let total = SitePath::Saved(fence.field(c"pts")).length(fence.flag(c"closed"));
+    let gates = fence.field(c"gates");
+    for (i, gate) in gates.children().enumerate() {
+        let s = gate.num(c"s");
+        let r = gate.num(c"width") * 0.5;
+        if r < 6. || s < r - 1e-6 || s + r > total + 1e-6 {
+            return false;
+        }
+        if gates
+            .children()
+            .take(i)
+            .any(|other| (other.num(c"s") - s).abs() < r + other.num(c"width") * 0.5 - 1e-6)
+        {
+            return false;
         }
     }
-    return true;
+    true
 }
 
 unsafe fn fence_style(o: *mut Json) -> *mut Json {
@@ -2813,7 +2804,7 @@ unsafe extern "C" fn fence_edited(h: *mut c_void, changes: *mut Json, context: *
             layout.n,
         );
     }
-    if !valid_gates(preview) {
+    if !valid_gates(PlanRef::from_raw(preview)) {
         strcpy(
             &raw mut (*e).gates as *mut i8,
             c"Check gate positions".as_ptr().cast_mut(),
@@ -3275,7 +3266,7 @@ unsafe fn edit_fence(o: *mut Json) {
         {
             break 'cycle1;
         }
-        if !valid_gates(draft) {
+        if !valid_gates(PlanRef::from_raw(draft)) {
             notice(wide_ptr!(
                 "Keep each gate on the fence and leave space between gates."
             ));
@@ -4128,6 +4119,53 @@ pub unsafe extern "C" fn site_specification(o: *mut Json) -> bool {
 #[cfg(test)]
 mod site_tests {
     use super::*;
+
+    #[test]
+    fn moving_a_gate_stops_before_the_next_gate_and_at_path_ends() {
+        let mut fence = json::Owned::from_bytes(
+            br#"{
+            "pts":[{"x":0,"y":0},{"x":120,"y":0}],
+            "gates":[{"s":20,"width":20},{"s":80,"width":40}]
+        }"#,
+        )
+        .unwrap();
+        assert!(valid_gates(fence.view()));
+        assert_eq!(
+            relocate_gate(fence.edit(), v(20., 2.), v(180., 8.), 3.),
+            Some(0)
+        );
+        assert_eq!(gate_point(fence.view(), 0).x, 50.);
+        assert_eq!(
+            relocate_gate(fence.edit(), v(80., 0.), v(200., 0.), 1.),
+            Some(1)
+        );
+        assert_eq!(gate_point(fence.view(), 1).x, 100.);
+        assert_eq!(
+            relocate_gate(fence.edit(), v(50., 0.), v(-20., -5.), 1.),
+            Some(0)
+        );
+        assert_eq!(gate_point(fence.view(), 0).x, 10.);
+        assert!(valid_gates(fence.view()));
+        let stamp = fence.view().stamp(0);
+        assert_eq!(
+            relocate_gate(fence.edit(), v(40., 0.), v(51., 0.), 1.),
+            None
+        );
+        assert_eq!(fence.view().stamp(0), stamp);
+    }
+
+    #[test]
+    fn narrow_return_corners_and_empty_paths_have_checked_offsets() {
+        assert!(offset_path(&[], 4., true).is_empty());
+        assert!(offset_path(&[v(0., 0.)], 4., false).is_empty());
+        let q = offset_path(&[v(0., 0.), v(20., 0.), v(0., 0.)], 4., false);
+        assert_eq!(q.len(), 4);
+        assert_eq!(q[1].x, 20.);
+        assert_eq!(q[1].y, -q[2].y);
+        let p = json::Owned::from_bytes(br#"{"shape":"line","width":8,"pts":[{"x":0},{"x":20}]}"#)
+            .unwrap();
+        assert_eq!(outline_area(&paving_points(p.view())).abs(), 160.);
+    }
 
     #[test]
     fn closed_routes_keep_original_points_and_bound_coordinates() {

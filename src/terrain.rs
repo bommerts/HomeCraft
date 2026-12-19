@@ -65,59 +65,21 @@ fn bounds_of(points: &[V]) -> Bounds {
     b
 }
 
-fn within(p: V, ring: &[V]) -> bool {
-    // SAFETY: `inside` only reads the points of the borrowed slice.
-    unsafe { inside(p, ring.as_ptr().cast_mut(), ring.len() as i32) }
+fn ring_label(ring: &[V]) -> V {
+    crate::geometry::label_point(ring, outline_area(ring))
 }
 
-fn label_point(ring: &[V]) -> V {
-    let points = ring.as_ptr().cast_mut();
-    let n = ring.len() as i32;
-    // SAFETY: both functions only read the points of the borrowed slice.
-    unsafe { polygon_label(points, n, ring_area(points, n)) }
+pub(crate) fn outline_points(ring: PlanRef<'_>) -> Vec<V> {
+    ring.children().map(PlanRef::xy).collect()
 }
 
-/// # Safety
-/// `ring` must be null or a live JSON node.
-pub(crate) unsafe fn outline_points(ring: *mut Json) -> Vec<V> {
-    (0..count(ring)).map(|i| xy(at(ring, i))).collect()
-}
-
-/// # Safety
-/// `rings` must be null or a live JSON node.
-unsafe fn outlines(rings: *mut Json) -> Vec<Vec<V>> {
-    (0..count(rings))
-        .map(|i| outline_points(at(rings, i)))
-        .collect()
-}
-
-/// # Safety
-/// The caller must release the returned node or give it to a tree.
-unsafe fn outline_json(points: &[V]) -> *mut Json {
-    let ring = node(ARRAY);
-    for &p in points {
-        push(ring, point(p));
-    }
-    ring
+fn outlines(rings: PlanRef<'_>) -> Vec<Vec<V>> {
+    rings.children().map(outline_points).collect()
 }
 
 /// `in_outline` for points that have already been read from the plan.
 fn in_ring(ring: &[V], q: V) -> bool {
-    let n = ring.len();
-    if !(3..=OUTLINE_LIMIT).contains(&n) {
-        return false;
-    }
-    let mut hit = false;
-    for (i, &a) in ring.iter().enumerate() {
-        let b = ring[(i + 1) % n];
-        if dist(q, nearest(q, a, b)) < 0.01 {
-            return true;
-        }
-        if (a.y > q.y) != (b.y > q.y) && a.x + ((q.y - a.y) * (b.x - a.x)) / (b.y - a.y) > q.x {
-            hit = !hit;
-        }
-    }
-    hit
+    (3..=OUTLINE_LIMIT).contains(&ring.len()) && touches_ring(ring.iter().copied(), q)
 }
 
 pub(crate) fn first_site_floor(plan: PlanRef<'_>) -> PlanRef<'_> {
@@ -135,29 +97,36 @@ pub unsafe extern "C" fn site_floor(p: *mut Json) -> *mut Json {
         .cast_mut()
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn site_building_bounds(p: *mut Json) -> Bounds {
+fn building_bounds(plan: PlanRef<'_>, homes: &[Vec<V>]) -> Bounds {
     let mut b = NO_BOUNDS;
-    let homes = site_footprints(p);
-    for i in 0..count(homes) {
-        let ring = at(homes, i);
-        for j in 0..count(ring) {
-            extend(&mut b, xy(at(ring, j)));
-        }
+    for &p in homes.iter().flatten() {
+        extend(&mut b, p);
     }
-    drop(homes);
-    if b.valid {
-        return b;
-    }
-    let walls = get(p, key(c"walls"));
-    for i in 0..count(walls) {
-        let w = at(walls, i);
-        if is(w, key(c"levelId"), id(site_floor(p))) {
-            extend(&mut b, pt(w, key(c"a")));
-            extend(&mut b, pt(w, key(c"b")));
+    if !b.valid {
+        let floor = first_site_floor(plan);
+        for wall in plan
+            .field(c"walls")
+            .children()
+            .filter(|w| w.is(c"levelId", floor.id()))
+        {
+            extend(&mut b, wall.point(c"a"));
+            extend(&mut b, wall.point(c"b"));
         }
     }
     b
+}
+
+/// # Safety
+/// The drawing and scene catalog are readable for this query.
+#[no_mangle]
+pub unsafe extern "C" fn site_building_bounds(p: *mut Json) -> Bounds {
+    let (library, plan) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+        )
+    };
+    building_bounds(plan, &building_footprints(library, plan))
 }
 
 /// Enlarge small sites to a useful size and align them to whole feet.
@@ -197,69 +166,94 @@ fn align_perimeter(b: Bounds) -> Bounds {
     }
 }
 
-unsafe fn auto_perimeter(p: *mut Json, mut b: Bounds) -> Bounds {
+fn auto_perimeter(plan: PlanRef<'_>, mut b: Bounds) -> Bounds {
     if b.valid {
-        b.lo = sub(b.lo, v(300.0, 300.0));
-        b.hi = add(b.hi, v(300.0, 300.0));
+        b.lo = sub(b.lo, v(300., 300.));
+        b.hi = add(b.hi, v(300., 300.));
     }
     for set in [c"paved", c"fences", c"propertyLines", c"terrainWalls"] {
-        let all = get(p, key(set));
-        for i in 0..count(all) {
-            let item = at(all, i);
-            let pts = get(item, key(c"pts"));
-            let m = 60.0
-                + if is(item, key(c"shape"), key(c"line")) {
-                    num(item, key(c"width")) * 0.5
+        for item in plan.field(set).children() {
+            let margin = 60.
+                + if item.is(c"shape", c"line") {
+                    item.num(c"width") * 0.5
                 } else {
-                    0.0
+                    0.
                 };
-            for j in 0..count(pts) {
-                let q = xy(at(pts, j));
-                extend(&mut b, sub(q, v(m, m)));
-                extend(&mut b, add(q, v(m, m)));
+            let delta = v(margin, margin);
+            for point in item.field(c"pts").children() {
+                extend(&mut b, sub(point.xy(), delta));
+                extend(&mut b, add(point.xy(), delta));
             }
         }
     }
     align_perimeter(b)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn site_bounds(p: *mut Json) -> Bounds {
-    if flag(get(p, key(c"terrain")), key(c"cleared")) {
+fn perimeter_bounds(plan: PlanRef<'_>, building: impl FnOnce() -> Bounds) -> Bounds {
+    let terrain = plan.field(c"terrain");
+    if terrain.kind() != OBJECT {
         return NO_BOUNDS;
     }
-    site_perimeter_bounds(p)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn site_perimeter_bounds(p: *mut Json) -> Bounds {
-    let terrain = get(p, key(c"terrain"));
-    if terrain.is_null() || (*terrain).kind != OBJECT {
-        return NO_BOUNDS;
-    }
-    let a = get(terrain, key(c"perimeter"));
-    if count(a) < 3 {
-        return auto_perimeter(p, site_building_bounds(p));
+    let outline = terrain.field(c"perimeter");
+    if outline.count() < 3 {
+        return auto_perimeter(plan, building());
     }
     let mut b = NO_BOUNDS;
-    for i in 0..count(a) {
-        extend(&mut b, xy(at(a, i)));
+    for p in outline.children() {
+        extend(&mut b, p.xy());
     }
     b
 }
 
-unsafe fn box_ring(b: Bounds) -> *mut Json {
-    outline_json(&[b.lo, v(b.hi.x, b.lo.y), b.hi, v(b.lo.x, b.hi.y)])
+pub(crate) fn site_extent(
+    library: PlanRef<'_>,
+    plan: PlanRef<'_>,
+    include_cleared: bool,
+) -> Bounds {
+    if !include_cleared && plan.field(c"terrain").flag(c"cleared") {
+        return NO_BOUNDS;
+    }
+    perimeter_bounds(plan, || {
+        building_bounds(plan, &building_footprints(library, plan))
+    })
 }
 
+/// # Safety
+/// The drawing and scene catalog are readable during the query.
 #[no_mangle]
-pub unsafe extern "C" fn fit_terrain(p: *mut Json) -> bool {
-    let t = get(p, key(c"terrain"));
-    let per = get(t, key(c"perimeter"));
-    if count(per) < 3 {
+pub unsafe extern "C" fn site_bounds(p: *mut Json) -> Bounds {
+    unsafe {
+        site_extent(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            false,
+        )
+    }
+}
+
+/// # Safety
+/// The drawing and scene catalog are readable during the query.
+#[no_mangle]
+pub unsafe extern "C" fn site_perimeter_bounds(p: *mut Json) -> Bounds {
+    unsafe {
+        site_extent(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            true,
+        )
+    }
+}
+
+fn box_ring(b: Bounds) -> json::Owned {
+    owned_ring([b.lo, v(b.hi.x, b.lo.y), b.hi, v(b.lo.x, b.hi.y)])
+}
+
+fn fit_boundary(library: PlanRef<'_>, mut plan: PlanEdit<'_>) -> bool {
+    let per = plan.view().field(c"terrain").field(c"perimeter");
+    if per.count() < 3 {
         return false;
     }
-    let b = site_building_bounds(p);
+    let b = building_bounds(plan.view(), &building_footprints(library, plan.view()));
     if !b.valid {
         return false;
     }
@@ -268,13 +262,26 @@ pub unsafe extern "C" fn fit_terrain(p: *mut Json) -> bool {
         .into_iter()
         .any(|corner| !in_ring(&perimeter, corner) && ring_distance(&perimeter, corner) > 0.0001);
     if outside {
-        let mut grown = auto_perimeter(null_mut(), b);
-        for &q in &perimeter {
+        let mut grown = auto_perimeter(PlanRef::empty(), b);
+        for q in perimeter {
             extend(&mut grown, q);
         }
-        put(t, key(c"perimeter"), box_ring(grown));
+        plan.field(c"terrain")
+            .replace(c"perimeter", box_ring(grown));
     }
     outside
+}
+
+/// # Safety
+/// The plan is editable and separate from the scene catalog.
+#[no_mangle]
+pub unsafe extern "C" fn fit_terrain(p: *mut Json) -> bool {
+    unsafe {
+        fit_boundary(
+            PlanRef::from_raw(scene_library().data),
+            PlanEdit::from_raw(p),
+        )
+    }
 }
 
 fn basis(d: V) -> f64 {
@@ -492,40 +499,52 @@ fn round_corners(mut a: Vec<V>, closed: bool) -> Vec<V> {
     a
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn site_path(o: *mut Json, closed: bool) -> *mut Json {
-    let src = get(o, key(c"pts"));
-    if src.is_null() || (*src).kind != ARRAY {
-        return node(ARRAY);
-    }
-    if !flag(o, key(c"spline")) || count(src) < 3 {
-        return copy(src);
-    }
-    let path = round_corners(outline_points(src), closed);
-    if closed {
-        return outline_json(&path);
-    }
-    // An open path keeps its end nodes, with everything stored in them.
-    let a = node(ARRAY);
-    push(a, copy(at(src, 0)));
-    for &p in &path[1..path.len() - 1] {
-        push(a, point(p));
-    }
-    push(a, copy(at(src, count(src) - 1)));
-    a
-}
-
-/// The points of `site_path`, without building a JSON copy.
-unsafe fn path_points(o: *mut Json, closed: bool) -> Vec<V> {
-    let src = get(o, key(c"pts"));
-    if src.is_null() || (*src).kind != ARRAY {
+/// Smooth an outline without constructing a second JSON tree.
+pub(crate) fn path_points(object: PlanRef<'_>, closed: bool) -> Vec<V> {
+    let src = object.field(c"pts");
+    if src.kind() != ARRAY {
         return Vec::new();
     }
     let points = outline_points(src);
-    if !flag(o, key(c"spline")) || points.len() < 3 {
-        return points;
+    if object.flag(c"spline") && points.len() >= 3 {
+        round_corners(points, closed)
+    } else {
+        points
     }
-    round_corners(points, closed)
+}
+
+/// A stored path also preserves all attributes on the original end nodes.
+pub(crate) fn terrain_path(object: PlanRef<'_>, closed: bool) -> json::Owned {
+    let src = object.field(c"pts");
+    if src.kind() != ARRAY {
+        return json::Owned::empty_array();
+    }
+    if !object.flag(c"spline") || src.count() < 3 {
+        return src.duplicate().unwrap_or_else(json::Owned::empty_array);
+    }
+    let line = path_points(object, closed);
+    if closed {
+        return owned_ring(line);
+    }
+    let mut path = json::Owned::empty_array();
+    let mut rows = path.edit();
+    if let Some(start) = src.at(0).duplicate() {
+        rows.append_owned(start);
+    }
+    for &p in &line[1..line.len() - 1] {
+        rows.append_owned(owned_point(p));
+    }
+    if let Some(end) = src.at(src.count() - 1).duplicate() {
+        rows.append_owned(end);
+    }
+    path
+}
+
+/// # Safety
+/// The source is readable and the caller owns the resulting path.
+#[no_mangle]
+pub unsafe extern "C" fn site_path(o: *mut Json, closed: bool) -> *mut Json {
+    terrain_path(unsafe { PlanRef::from_raw(o) }, closed).into_raw()
 }
 
 // These walk a path of `n` points through a lookup, so plan nodes can be
@@ -556,12 +575,11 @@ pub(crate) fn path_at(n: usize, closed: bool, mut s: f64, point_at: impl Fn(usiz
     (start, v(1.0, 0.0))
 }
 
-struct Projection {
-    distance: f64,
-    /// Distance along the path, or zero unless it was measured.
-    along: f64,
-    on: V,
-    segment: Option<usize>,
+pub(crate) struct PathProjection {
+    pub(crate) distance: f64,
+    pub(crate) along: f64,
+    pub(crate) on: V,
+    pub(crate) segment: Option<usize>,
 }
 
 fn project(
@@ -570,9 +588,9 @@ fn project(
     p: V,
     measure: bool,
     point_at: impl Fn(usize) -> V,
-) -> Projection {
+) -> PathProjection {
     let mut a = if n != 0 { point_at(0) } else { ORIGIN };
-    let mut found = Projection {
+    let mut found = PathProjection {
         distance: f64::INFINITY,
         along: 0.0,
         on: a,
@@ -610,20 +628,59 @@ fn ring_distance(ring: &[V], p: V) -> f64 {
     project(ring.len(), true, p, false, |i| ring[i]).distance
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn site_path_length(pts: *mut Json, closed: bool) -> f64 {
-    path_length(count(pts) as usize, closed, |i| xy(at(pts, i as i32)))
+/// Borrow points either from a drawing or from a computed path.
+/// Length, interpolation and projection all use the same closure rule.
+#[derive(Clone, Copy)]
+pub(crate) enum SitePath<'a> {
+    Saved(PlanRef<'a>),
+    Points(&'a [V]),
 }
 
+impl SitePath<'_> {
+    fn len(self) -> usize {
+        match self {
+            Self::Saved(pts) => pts.count() as usize,
+            Self::Points(pts) => pts.len(),
+        }
+    }
+    fn point(self, i: usize) -> V {
+        match self {
+            Self::Saved(pts) => pts.at(i as i32).xy(),
+            Self::Points(pts) => pts[i],
+        }
+    }
+    pub(crate) fn length(self, closed: bool) -> f64 {
+        path_length(self.len(), closed, |i| self.point(i))
+    }
+    pub(crate) fn at(self, closed: bool, s: f64) -> (V, V) {
+        path_at(self.len(), closed, s, |i| self.point(i))
+    }
+    pub(crate) fn project(self, closed: bool, p: V, measure: bool) -> PathProjection {
+        project(self.len(), closed, p, measure, |i| self.point(i))
+    }
+}
+
+/// # Safety
+/// The supplied points are null or readable during this call.
+#[no_mangle]
+pub unsafe extern "C" fn site_path_length(pts: *mut Json, closed: bool) -> f64 {
+    SitePath::Saved(unsafe { PlanRef::from_raw(pts) }).length(closed)
+}
+
+/// # Safety
+/// Points are readable and a non-null direction is writable.
 #[no_mangle]
 pub unsafe extern "C" fn site_path_at(pts: *mut Json, closed: bool, s: f64, dir: *mut V) -> V {
-    let (p, u) = path_at(count(pts) as usize, closed, s, |i| xy(at(pts, i as i32)));
+    let (p, u) = SitePath::Saved(unsafe { PlanRef::from_raw(pts) }).at(closed, s);
     if !dir.is_null() {
-        *dir = u;
+        unsafe { dir.write(u) }
     }
     p
 }
 
+/// # Safety
+/// The points are readable and each optional output is writable for its
+/// type. Finish reading the path before touching the outputs.
 #[no_mangle]
 pub unsafe extern "C" fn site_project(
     pts: *mut Json,
@@ -633,17 +690,15 @@ pub unsafe extern "C" fn site_project(
     on: *mut V,
     seg: *mut i32,
 ) -> f64 {
-    let found = project(count(pts) as usize, closed, p, !s.is_null(), |i| {
-        xy(at(pts, i as i32))
-    });
+    let found = SitePath::Saved(unsafe { PlanRef::from_raw(pts) }).project(closed, p, !s.is_null());
     if !s.is_null() {
-        *s = found.along;
+        unsafe { s.write(found.along) }
     }
     if !on.is_null() {
-        *on = found.on;
+        unsafe { on.write(found.on) }
     }
     if !seg.is_null() {
-        *seg = found.segment.map_or(-1, |i| i as i32);
+        unsafe { seg.write(found.segment.map_or(-1, |i| i as i32)) }
     }
     found.distance
 }
@@ -985,13 +1040,13 @@ impl LineSampler {
 
 /// Survey samples are capped separately for smooth and linear interpolation.
 /// Subsample the entire survey when either budget is exceeded.
-unsafe fn collect_samples(t: *mut Json, max: usize) -> Vec<Sample> {
-    let points = get(t, key(c"points"));
-    let lines = get(t, key(c"lines"));
-    let total = count(points) as usize;
+fn collect_samples(t: PlanRef<'_>, max: usize) -> Vec<Sample> {
+    let points = t.field(c"points");
+    let lines = t.field(c"lines");
+    let total = points.count() as usize;
     let mut point_limit = max;
-    if count(lines) != 0 {
-        point_limit -= (max / 4).min((count(lines) as usize * 2).max(8));
+    if lines.count() != 0 {
+        point_limit -= (max / 4).min((lines.count() as usize * 2).max(8));
     }
     let used = total.min(point_limit);
     let mut samples = Vec::with_capacity(used);
@@ -1001,9 +1056,9 @@ unsafe fn collect_samples(t: *mut Json, max: usize) -> Vec<Sample> {
         } else {
             round(((total as f64 - 1.0) * i as f64) / (used - 1) as f64) as usize
         };
-        let obj = at(points, index as i32);
-        let p = pt(obj, key(c"p"));
-        let z = num(obj, key(c"z"));
+        let obj = points.at(index as i32);
+        let p = obj.point(c"p");
+        let z = obj.num(c"z");
         if fabs(p.x) <= COORDINATE_LIMIT
             && fabs(p.y) <= COORDINATE_LIMIT
             && fabs(z) <= COORDINATE_LIMIT
@@ -1012,28 +1067,26 @@ unsafe fn collect_samples(t: *mut Json, max: usize) -> Vec<Sample> {
         }
     }
     let room = max - samples.len();
-    if room != 0 && count(lines) != 0 {
+    if room != 0 && lines.count() != 0 {
         // Read each line twice. Holding every smoothed line could take far
         // more memory than the samples do.
         let mut length = 0.0;
-        for i in 0..count(lines) {
-            let o = at(lines, i);
-            let closed = flag(o, key(c"closed"));
+        for o in lines.children() {
+            let closed = o.flag(c"closed");
             let line = path_points(o, closed);
             length += path_length(line.len(), closed, |i| line[i]);
         }
         let mut sampler = LineSampler {
             sample: Vec::new(),
-            cap: 2 * max + 2 * count(lines) as usize + 16,
+            cap: 2 * max + 2 * lines.count() as usize + 16,
             spacing: fmax(24.0, length / fmax(8.0, room as f64)),
         };
-        for i in 0..count(lines) {
+        for o in lines.children() {
             if sampler.sample.len() >= sampler.cap {
                 break;
             }
-            let o = at(lines, i);
-            let closed = flag(o, key(c"closed"));
-            sampler.trace(&path_points(o, closed), closed, num(o, key(c"z")));
+            let closed = o.flag(c"closed");
+            sampler.trace(&path_points(o, closed), closed, o.num(c"z"));
         }
         let m = sampler.sample.len();
         let kept = room.min(m);
@@ -1444,17 +1497,15 @@ fn break_field(
     }
 }
 
-unsafe fn break_lines(p: *mut Json, t: *mut Json) -> Vec<Vec<V>> {
+fn break_lines(p: PlanRef<'_>, t: PlanRef<'_>) -> Vec<Vec<V>> {
     let mut breaks = Vec::new();
     let sets = [
-        (get(t, key(c"breaks")), false),
-        (get(p, key(c"terrainWalls")), true),
+        (t.field(c"breaks"), false),
+        (p.field(c"terrainWalls"), true),
     ];
     for (set, walls) in sets {
-        for i in 0..count(set) {
-            let o = at(set, i);
-            if (!walls || is(o, key(c"kind"), key(c"retaining"))) && count(get(o, key(c"pts"))) >= 2
-            {
+        for o in set.children() {
+            if (!walls || o.is(c"kind", c"retaining")) && o.field(c"pts").count() >= 2 {
                 breaks.push(path_points(o, false));
             }
         }
@@ -1462,7 +1513,7 @@ unsafe fn break_lines(p: *mut Json, t: *mut Json) -> Vec<Vec<V>> {
     breaks
 }
 
-unsafe fn survey_grid(grid: &TerrainGrid, p: *mut Json, t: *mut Json) -> Vec<f64> {
+fn survey_grid(grid: &TerrainGrid, p: PlanRef<'_>, t: PlanRef<'_>) -> Vec<f64> {
     let samples = collect_samples(t, MAX_SAMPLES);
     let mut surface = Surface::new();
     for s in &samples {
@@ -1472,7 +1523,7 @@ unsafe fn survey_grid(grid: &TerrainGrid, p: *mut Json, t: *mut Json) -> Vec<f64
     let mut heights: Vec<f64> = (0..grid.nodes())
         .map(|i| surface.value(grid.point(i)))
         .collect();
-    let smoothing = CStr::from_ptr(text(t, key(c"smoothing")));
+    let smoothing = t.text(c"smoothing");
     let fraction = match smoothing.to_bytes() {
         b"linear" => 1.0,
         b"low" => 0.8,
@@ -1486,14 +1537,13 @@ unsafe fn survey_grid(grid: &TerrainGrid, p: *mut Json, t: *mut Json) -> Vec<f64
     }
     let breaks = break_lines(p, t);
     break_field(grid, &mut heights, &breaks, &samples, &dense, fraction);
-    let lines = get(t, key(c"lines"));
-    for i in 0..count(lines) {
-        let l = at(lines, i);
-        if !flag(l, key(c"closed")) {
+    let lines = t.field(c"lines");
+    for l in lines.children() {
+        if !l.flag(c"closed") {
             continue;
         }
         let ring = path_points(l, true);
-        let z = num(l, key(c"z"));
+        let z = l.num(c"z");
         for (j, height) in heights.iter_mut().enumerate() {
             if in_ring(&ring, grid.point(j)) {
                 *height = z;
@@ -1503,12 +1553,12 @@ unsafe fn survey_grid(grid: &TerrainGrid, p: *mut Json, t: *mut Json) -> Vec<f64
     heights
 }
 
-unsafe fn modifier_ring(o: *mut Json) -> Vec<V> {
-    let r = num(o, key(c"r"));
-    if get(o, key(c"c")).is_null() || r <= 0.0 {
+fn modifier_ring(o: PlanRef<'_>) -> Vec<V> {
+    let r = o.num(c"r");
+    if o.field(c"c").is_null() || r <= 0.0 {
         return path_points(o, true);
     }
-    let center = pt(o, key(c"c"));
+    let center = o.point(c"c");
     (0..48)
         .map(|i| {
             let angle = (2.0 * 3.141592653589793 * i as f64) / 48.0;
@@ -1517,13 +1567,13 @@ unsafe fn modifier_ring(o: *mut Json) -> Vec<V> {
         .collect()
 }
 
-unsafe fn modifier(grid: &TerrainGrid, heights: &mut [f64], o: *mut Json) {
-    let kind = CStr::from_ptr(text(o, key(c"kind"))).to_bytes();
+fn modifier(grid: &TerrainGrid, heights: &mut [f64], o: PlanRef<'_>) {
+    let kind = o.text(c"kind").to_bytes();
     let flat = kind == b"flat";
     let hill = matches!(kind, b"hill" | b"valley");
-    let radius = num(o, key(c"r"));
-    let circular = !get(o, key(c"c")).is_null() && radius > 0.0;
-    let mut center = pt(o, key(c"c"));
+    let radius = o.num(c"r");
+    let circular = !o.field(c"c").is_null() && radius > 0.0;
+    let mut center = o.point(c"c");
     let ring = modifier_ring(o);
     if ring.len() < 3 {
         return;
@@ -1531,13 +1581,13 @@ unsafe fn modifier(grid: &TerrainGrid, heights: &mut [f64], o: *mut Json) {
     let b = bounds_of(&ring);
     let mut depth = radius;
     if !circular {
-        center = label_point(&ring);
+        center = ring_label(&ring);
         depth = ring_distance(&ring, center);
         let cell = mul(sub(b.hi, b.lo), 1.0 / 14.0);
         for i in 0..=14 {
             for j in 0..=14 {
                 let pos = add(b.lo, v(i as f64 * cell.x, j as f64 * cell.y));
-                if within(pos, &ring) {
+                if contains(&ring, pos) {
                     depth = fmax(depth, ring_distance(&ring, pos));
                 }
             }
@@ -1574,13 +1624,13 @@ unsafe fn modifier(grid: &TerrainGrid, heights: &mut [f64], o: *mut Json) {
     } else {
         grid.value(heights, center)
     };
-    let level = number(o, key(c"elevation"), average);
+    let level = o.number(c"elevation", average);
     let sign = if matches!(kind, b"valley" | b"lowered") {
         -1.0
     } else {
         1.0
     };
-    let change = fabs(num(o, key(c"height"))) * sign;
+    let change = fabs(o.num(c"height")) * sign;
     let band = fmin(depth, fmax(18.0, depth * 0.35));
     for (height, d) in heights.iter_mut().zip(inner) {
         if d > 0.0 {
@@ -1642,40 +1692,36 @@ fn grade_line(
     (ds, profile)
 }
 
-unsafe fn grade_path(
-    grid: &TerrainGrid,
-    heights: &mut [f64],
-    o: *mut Json,
-) -> Option<Box<TerrainBand>> {
+fn grade_path(grid: &TerrainGrid, heights: &mut [f64], o: PlanRef<'_>) -> Option<Box<TerrainBand>> {
     let points = path_points(o, false);
     let len = line_length(&points);
     if len < 1.0 {
         return None;
     }
-    let width = num(o, key(c"width"));
-    let shoulders = if flag(o, key(c"curb")) { 0.0 } else { 6.0 };
+    let width = o.num(c"width");
+    let shoulders = if o.flag(c"curb") { 0.0 } else { 6.0 };
     let half = (width + shoulders) * 0.5;
     let margin = clamp(width * 0.3, 18.0, 60.0);
     let (ds, z) = grade_line(grid, heights, &points, len, half, margin);
     Some(Box::new(TerrainBand {
         next: None,
-        id: CStr::from_ptr(id(o)).to_owned(),
+        id: o.id().to_owned(),
         points,
         ds,
         z,
     }))
 }
 
-unsafe fn building_pad(
+fn building_pad(
     f: &mut TerrainField,
     grid: &TerrainGrid,
     heights: &mut [f64],
     perimeter: &[V],
-    t: *mut Json,
+    t: PlanRef<'_>,
     homes: &[Vec<V>],
 ) {
     let mut total = 0.0;
-    let mut samples = 0;
+    let mut samples = 0usize;
     for pts in homes {
         for (i, &a) in pts.iter().enumerate() {
             let b = pts[(i + 1) % pts.len()];
@@ -1689,21 +1735,21 @@ unsafe fn building_pad(
     }
     f.reference = mul(add(f.box_.lo, f.box_.hi), 0.5);
     if samples == 0 && perimeter.len() >= 3 {
-        f.reference = label_point(perimeter);
+        f.reference = ring_label(perimeter);
     }
     f.datum = if samples != 0 {
         total / samples as f64
     } else {
         grid.value(heights, f.reference)
     };
-    let mode = CStr::from_ptr(text(t, key(c"elevationMode"))).to_bytes();
-    if mode == b"reference" && !get(get(t, key(c"refPoint")), key(c"x")).is_null() {
-        f.reference = pt(t, key(c"refPoint"));
+    let mode = t.text(c"elevationMode").to_bytes();
+    if mode == b"reference" && !t.field(c"refPoint").field(c"x").is_null() {
+        f.reference = t.point(c"refPoint");
         f.datum = grid.value(heights, f.reference);
     } else if mode == b"contour0" {
         f.datum = 0.0;
     } else if mode == b"pad" {
-        f.datum = number(t, key(c"datum"), f.datum);
+        f.datum = t.number(c"datum", f.datum);
     } else if samples != 0 {
         let mut best = f64::INFINITY;
         for &q in homes.iter().flatten() {
@@ -1714,10 +1760,10 @@ unsafe fn building_pad(
             }
         }
     }
-    if !option(t, key(c"pad"), true) || homes.is_empty() {
+    if !t.option(c"pad", true) || homes.is_empty() {
         return;
     }
-    let margin = number(t, key(c"padMargin"), 60.0);
+    let margin = t.number(c"padMargin", 60.0);
     for (i, height) in heights.iter_mut().enumerate() {
         let q = grid.point(i);
         let mut d = f64::INFINITY;
@@ -1733,55 +1779,66 @@ unsafe fn building_pad(
 }
 
 /// The perimeter with the house, ponds and drawn holes cut out of it.
-unsafe fn terrain_rings(
-    perimeter: *mut Json,
-    p: *mut Json,
-    t: *mut Json,
-    homes: *mut Json,
-) -> *mut Json {
-    let outer = node(ARRAY);
-    let holes = node(ARRAY);
-    push(outer, copy(perimeter));
-    if option(t, key(c"clipBuilding"), true) {
-        for i in 0..count(homes) {
-            push(holes, copy(at(homes, i)));
+fn terrain_rings(
+    perimeter: PlanRef<'_>,
+    plan: PlanRef<'_>,
+    t: PlanRef<'_>,
+    homes: &[Vec<V>],
+) -> json::Owned {
+    let mut outer = json::Owned::empty_array();
+    if let Some(ring) = perimeter.duplicate() {
+        outer.edit().append_owned(ring);
+    }
+    let mut holes = json::Owned::empty_array();
+    if t.option(c"clipBuilding", true) {
+        for home in homes {
+            holes.edit().append_owned(owned_ring(home.iter().copied()));
         }
     }
-    let mods = get(t, key(c"modifiers"));
-    for i in 0..count(mods) {
-        if is(at(mods, i), key(c"kind"), key(c"hole")) {
-            push(holes, outline_json(&modifier_ring(at(mods, i))));
-        }
+    for m in t
+        .field(c"modifiers")
+        .children()
+        .filter(|m| m.is(c"kind", c"hole"))
+    {
+        holes.edit().append_owned(owned_ring(modifier_ring(m)));
     }
-    let paved = get(p, key(c"paved"));
-    for i in 0..count(paved) {
-        if is(at(paved, i), key(c"kind"), key(c"pond")) {
-            push(holes, outline_json(&path_points(at(paved, i), true)));
-        }
+    for pond in plan
+        .field(c"paved")
+        .children()
+        .filter(|o| o.is(c"kind", c"pond"))
+    {
+        holes
+            .edit()
+            .append_owned(owned_ring(path_points(pond, true)));
     }
-    let mut result = if count(holes) != 0 {
-        shape_boolean(outer, holes, SHAPE_DIFFERENCE)
-    } else {
-        null_mut()
-    };
-    if result.is_null() {
-        result = copy(outer);
+    if holes.view().count() == 0 {
+        return outer;
     }
-    drop(outer);
-    drop(holes);
-    result
+    combine_shapes(outer.view(), holes.view(), SHAPE_DIFFERENCE).unwrap_or(outer)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn terrain_compute(p: *mut Json) -> *mut TerrainField {
-    let t = get(p, key(c"terrain"));
-    let b = site_bounds(p);
+/// The survey keeps its Rust owners until the native handoff.
+struct GroundModel {
+    header: TerrainField,
+    heights: Vec<f64>,
+    perimeter: json::Owned,
+    rings: json::Owned,
+    bands: Option<Box<TerrainBand>>,
+}
+
+fn compute_ground(library: PlanRef<'_>, p: PlanRef<'_>) -> Option<GroundModel> {
+    let t = p.field(c"terrain");
+    if t.kind() != OBJECT || t.flag(c"cleared") {
+        return None;
+    }
+    let footprints = building_footprints(library, p);
+    let b = perimeter_bounds(p, || building_bounds(p, &footprints));
     let size = sub(b.hi, b.lo);
     if !b.valid || size.x < 1.0 || size.y < 1.0 || !(size.x + size.y).is_finite() {
-        return null_mut();
+        return None;
     }
-    let target = match CStr::from_ptr(text(t, key(c"quality"))).to_bytes() {
-        b"custom" => clamp(number(t, key(c"triangles"), 32000.0) * 0.5, 100.0, 62000.0),
+    let target = match t.text(c"quality").to_bytes() {
+        b"custom" => clamp(t.number(c"triangles", 32000.) * 0.5, 100.0, 62000.0),
         b"low" => 6000.0,
         b"high" => 36000.0,
         _ => 16000.0,
@@ -1800,18 +1857,22 @@ pub unsafe extern "C" fn terrain_compute(p: *mut Json) -> *mut TerrainField {
         nx,
         ny,
     };
-    let mut grade = number(
-        settings(p),
-        key(c"grade"),
-        number(get(p, key(c"foundation")), key(c"grade"), -12.0),
-    );
-    if is(t, key(c"elevationMode"), key(c"reference"))
-        || is(t, key(c"elevationMode"), key(c"contour0"))
-    {
-        grade = number(t, key(c"surfaceAt"), grade);
+    let mut grade = p
+        .settings()
+        .number(c"grade", p.field(c"foundation").number(c"grade", -12.));
+    if matches!(
+        t.text(c"elevationMode").to_bytes(),
+        b"reference" | b"contour0"
+    ) {
+        grade = t.number(c"surfaceAt", grade);
     }
-    let per = get(t, key(c"perimeter"));
-    let mut f = Box::new(TerrainField {
+    let per = t.field(c"perimeter");
+    let boundary = if per.count() >= 3 {
+        per.duplicate()?
+    } else {
+        box_ring(b)
+    };
+    let mut f = TerrainField {
         box_: Bounds {
             lo: grid.lo,
             hi: add(b.hi, margin),
@@ -1829,37 +1890,27 @@ pub unsafe extern "C" fn terrain_compute(p: *mut Json) -> *mut TerrainField {
         rings: null_mut(),
         reference: ORIGIN,
         refs: 1,
-        perimeter: if count(per) >= 3 {
-            copy(per)
-        } else {
-            box_ring(b)
-        },
+        perimeter: null_mut(),
         contours: null_mut(),
         bands: null_mut(),
         band_samples: 0,
-    });
-    let perimeter = outline_points(f.perimeter);
-
+    };
+    let perimeter = outline_points(boundary.view());
     let mut heights = survey_grid(&grid, p, t);
     // Level areas go last so that hills cannot disturb them.
-    let mods = get(t, key(c"modifiers"));
+    let mods = t.field(c"modifiers");
     for flat in [false, true] {
-        for i in 0..count(mods) {
-            let m = at(mods, i);
-            if !is(m, key(c"kind"), key(c"hole")) && is(m, key(c"kind"), key(c"flat")) == flat {
+        for m in mods.children() {
+            if !m.is(c"kind", c"hole") && m.is(c"kind", c"flat") == flat {
                 modifier(&grid, &mut heights, m);
             }
         }
     }
-    let homes = site_footprints(p);
-    let footprints = outlines(homes);
     building_pad(&mut f, &grid, &mut heights, &perimeter, t, &footprints);
-    let paved = get(p, key(c"paved"));
-    let mut bands: Option<Box<TerrainBand>> = None;
-    for i in 0..count(paved) {
-        let o = at(paved, i);
-        if !is(o, key(c"shape"), key(c"line"))
-            || !(is(o, key(c"kind"), key(c"driveway")) || is(o, key(c"kind"), key(c"sidewalk")))
+    let mut bands = None;
+    for o in p.field(c"paved").children() {
+        if !o.is(c"shape", c"line")
+            || !matches!(o.text(c"kind").to_bytes(), b"driveway" | b"sidewalk")
         {
             continue;
         }
@@ -1872,8 +1923,7 @@ pub unsafe extern "C" fn terrain_compute(p: *mut Json) -> *mut TerrainField {
             }
         }
     }
-    f.rings = terrain_rings(f.perimeter, p, t, homes);
-    drop(homes);
+    let rings = terrain_rings(boundary.view(), p, t, &footprints);
 
     let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
     for (i, height) in heights.iter_mut().enumerate() {
@@ -1890,10 +1940,36 @@ pub unsafe extern "C" fn terrain_compute(p: *mut Json) -> *mut TerrainField {
         f.low = low;
         f.high = high;
     }
-    // `terrain_free` takes these boxes back.
-    f.z = Box::into_raw(heights.into_boxed_slice()).cast();
-    f.bands = bands.map_or(null_mut(), Box::into_raw).cast();
-    Box::into_raw(f)
+    Some(GroundModel {
+        header: f,
+        perimeter: boundary,
+        heights,
+        rings,
+        bands,
+    })
+}
+
+/// # Safety
+/// The drawing and scene catalog are readable. The caller releases
+/// the returned field on this thread with terrain_free.
+#[no_mangle]
+pub unsafe extern "C" fn terrain_compute(p: *mut Json) -> *mut TerrainField {
+    let (library, plan) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+        )
+    };
+    let Some(model) = compute_ground(library, plan) else {
+        return null_mut();
+    };
+    Box::into_raw(Box::new(TerrainField {
+        z: Box::into_raw(model.heights.into_boxed_slice()).cast(),
+        rings: model.rings.into_raw(),
+        perimeter: model.perimeter.into_raw(),
+        bands: model.bands.map_or(null_mut(), Box::into_raw).cast(),
+        ..model.header
+    }))
 }
 
 /// Where an outline edge crosses the two sides of a strip.
@@ -2013,7 +2089,7 @@ unsafe fn visit_triangles(field: *mut TerrainField, rings: *mut Json, emit: impl
         return;
     }
     let grid = (!field.is_null()).then(|| TerrainGrid::of(field));
-    scan_triangles(grid.as_ref(), &outlines(rings), emit);
+    scan_triangles(grid.as_ref(), &outlines(PlanRef::from_raw(rings)), emit);
 }
 
 #[no_mangle]
@@ -2098,7 +2174,7 @@ pub unsafe extern "C" fn terrain_skirt(s: *mut Scene) {
     let bottom = ((*f).low + (*f).grade) - (*f).datum - 0.6 - depth;
     let spacing = fmin((*f).dx, (*f).dy);
     for i in 0..count((*f).rings) {
-        let r = outline_points(at((*f).rings, i));
+        let r = outline_points(PlanRef::from_raw((*f).rings).at(i));
         for (j, &a) in r.iter().enumerate() {
             let b = r[(j + 1) % r.len()];
             let steps = clamp(ceil(dist(a, b) / spacing), 1.0, 512.0) as i32;
@@ -2224,6 +2300,38 @@ mod tests {
         assert_eq!(path_length(4, true, |i| path[i]), 40.0);
         let (p, dir) = path_at(4, true, 35.0, |i| path[i]);
         assert_eq!((p.x, p.y, dir.x, dir.y), (0.0, 5.0, 0.0, -1.0));
+    }
+
+    #[test]
+    fn site_path_keeps_endpoint_metadata_and_smooths_only_coordinates() {
+        let shape = json::Owned::from_bytes(
+            br#"{"spline":true,"pts":[
+            {"x":1,"y":2,"id":"A","z":9},
+            {"x":7,"y":3,"id":"M"},
+            {"x":7,"y":9,"id":"B","z":7}
+        ]}"#,
+        )
+        .unwrap();
+        let path = terrain_path(shape.view(), false);
+        let points = path_points(shape.view(), false);
+        std::mem::drop(shape);
+        let saved = path.view();
+        assert_eq!(points.len(), 24);
+        assert_eq!(saved.at(0).id(), c"A");
+        assert_eq!(saved.at(0).num(c"z"), 9.);
+        assert_eq!(saved.at(23).id(), c"B");
+        assert_eq!(saved.at(23).num(c"z"), 7.);
+        assert!(saved.children().skip(1).take(22).all(|p| p.id().is_empty()));
+        assert_eq!(
+            SitePath::Saved(saved).length(false),
+            SitePath::Points(&points).length(false)
+        );
+        let a = SitePath::Saved(saved).project(false, v(8., 6.), true);
+        let b = SitePath::Points(&points).project(false, v(8., 6.), true);
+        assert_eq!(
+            (a.segment, a.along, a.on.x, a.on.y),
+            (b.segment, b.along, b.on.x, b.on.y)
+        );
     }
 
     #[test]

@@ -3641,7 +3641,14 @@ pub unsafe extern "C" fn grip_hit(g: *mut PlanGrips, q: V) -> i32 {
             i += 1;
         }
     }
-    if !(*g).fence.is_null() && gate_hit((*g).fence, q) >= 0 {
+    if !(*g).fence.is_null()
+        && nearest_gate(
+            PlanRef::from_raw((*g).fence),
+            q,
+            gate_radius(PlanRef::from_raw(app().prefs.get()), tool_zoom()),
+        )
+        .is_some()
+    {
         return GRIP_SITE_GATE;
     }
     let mut best: f64 = (handle_radius() as f64) + 3.5f64;
@@ -3893,7 +3900,8 @@ pub unsafe extern "C" fn drag_shape(
         return true;
     }
     if grip == GRIP_SITE_GATE {
-        return drag_gate(o, app().start.get(), dest);
+        let radius = gate_radius(PlanRef::from_raw(app().prefs.get()), tool_zoom());
+        return relocate_gate(PlanEdit::from_raw(o), app().start.get(), dest, radius).is_some();
     }
     if grip == GRIP_SITE_RADIUS
         && !get(o, c"c".as_ptr().cast_mut()).is_null()
