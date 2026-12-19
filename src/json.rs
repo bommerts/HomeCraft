@@ -401,7 +401,7 @@ impl<'a> Node<'a> {
 
 /// A read-only part of a plan. Missing fields propagate as empty views.
 /// Neither keys nor values expose writable pointers to the calculation.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct PlanRef<'a>(Option<Node<'a>>);
 
 impl<'a> PlanRef<'a> {

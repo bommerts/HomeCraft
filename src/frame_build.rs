@@ -130,11 +130,10 @@ pub(crate) fn has_wall_frame(p: PlanRef<'_>, w: PlanRef<'_>) -> bool {
     !main.is_null() && !structural_fill(main)
 }
 
-#[repr(C)]
 #[derive(Copy, Clone, Default)]
-struct Strip {
-    pub w: *mut Json,
-    pub level: *mut Json,
+struct Strip<'a> {
+    wall: PlanRef<'a>,
+    level: PlanRef<'a>,
     pub a: V,
     pub u: V,
     pub n: V,
@@ -144,9 +143,14 @@ struct Strip {
     pub base: f64,
     pub exterior: bool,
     pub size: FramingStock,
-    pub top: Profiles,
+    top: &'a [Rise],
 }
-fn wall_strip(plan: PlanRef<'_>, level: PlanRef<'_>, wall: PlanRef<'_>, exterior: bool) -> Strip {
+fn wall_strip<'a>(
+    plan: PlanRef<'_>,
+    level: PlanRef<'a>,
+    wall: PlanRef<'a>,
+    exterior: bool,
+) -> Strip<'a> {
     let settings = plan.settings();
     let definition = plan.field(c"wallTypes").find_id(wall.text(c"typeId"));
     let layers = definition.field(c"layers");
@@ -205,8 +209,8 @@ fn wall_strip(plan: PlanRef<'_>, level: PlanRef<'_>, wall: PlanRef<'_>, exterior
         )
     };
     Strip {
-        w: wall.as_ptr().cast_mut(),
-        level: level.as_ptr().cast_mut(),
+        wall,
+        level,
         a: wall.point(c"a"),
         u: axis,
         n: perp(axis),
@@ -238,10 +242,9 @@ struct Joint {
     pub stem: f64,
     pub type_: i32,
 }
-/// Classifies the wall end at `x` on `all[mine]`. Unsafe only because a strip
-/// points at its wall, which must stay live for the call.
-unsafe fn joint_at(all: &[Strip], mine: usize, x: f64, sign: i32) -> Joint {
-    let own: Strip = all[mine];
+/// The axis and wall ID break ties at shared ends, so neighboring
+/// panels agree on which wall continues through a corner.
+fn joint_at(all: &[Strip<'_>], own: Strip<'_>, x: f64, sign: i32) -> Joint {
     let p: V = add(own.a, mul(own.u, x));
     let mut stem: f64 = 0.0f64;
     let mut longest: f64 = x;
@@ -250,83 +253,79 @@ unsafe fn joint_at(all: &[Strip], mine: usize, x: f64, sign: i32) -> Joint {
     let mut through: bool = true;
     // At most 32 arms are remembered, as before.
     let mut arms: Vec<V> = Vec::with_capacity(32);
-    for (j, &other) in all.iter().enumerate() {
+    for &other in all {
+        if other.wall.same_node(own.wall) {
+            continue;
+        }
+        let delta: V = sub(p, other.a);
+        let along0: f64 = dot(delta, other.u);
+        if fabs(dot(delta, other.n)) > 0.05f64
+            || along0 < (-0.05f64)
+            || along0 > other.length + 0.05f64
         {
-            {
-                if j == mine {
-                    continue;
-                }
-                let delta: V = sub(p, other.a);
-                let along0: f64 = dot(delta, other.u);
-                if fabs(dot(delta, other.n)) > 0.05f64
-                    || along0 < (-0.05f64)
-                    || along0 > other.length + 0.05f64
-                {
-                    continue;
-                }
-                if fabs(dot(own.u, other.u)) > 0.998f64 {
-                    let dir: V = (if along0 < other.length / 2.0f64 {
-                        other.u
-                    } else {
-                        mul(other.u, -1i32 as f64)
-                    });
-                    if (dot(own.u, dir) * (sign as f64) < (-0.998f64)) {
-                        continuation = true;
-                    }
-                    continue;
-                }
-                stem = fmax(stem, other.size.depth() * 0.5f64);
-                let outward: V = (if along0 < other.length * 0.5f64 {
-                    other.u
-                } else {
-                    mul(other.u, -1i32 as f64)
-                });
-                if through && arms.iter().any(|&arm| dot(outward, arm) < -0.998f64) {
-                    through = false;
-                }
-                if arms.len() < 32 {
-                    arms.push(outward);
-                }
-                let dx: f64 = fabs(other.u.x) - fabs(own.u.x);
-                if (along0 > 0.05f64 && along0 < other.length - 0.05f64)
-                    || dx > 1e-06f64
-                    || (fabs(dx) < 1e-06f64 && strcmp(id(own.w), id(other.w)) > 0)
-                {
-                    through = false;
-                }
-                let den: f64 = dot(other.n, own.u);
-                if fabs(den) < 1e-08f64 {
-                    continue;
-                }
-                let center: f64 = dot(
-                    sub(
-                        strip_at(other, 0.0f64, 0.0f64),
-                        strip_at(own, 0.0f64, 0.0f64),
-                    ),
-                    other.n,
-                ) / den;
-                let reach: f64 = (other.size.depth() * 0.5f64) / fabs(den);
-                let a: f64 = center - (sign as f64) * reach;
-                let b: f64 = center + (sign as f64) * reach;
-                if ((sign as f64) * (x - a) > 0.0f64
-                    && fabs(x - a) < (own.size.depth() + other.size.depth()) * 4.0f64)
-                {
-                    longest = if sign == 1 {
-                        fmin(a, longest)
-                    } else {
-                        fmax(a, longest)
-                    };
-                }
-                if ((sign as f64) * (b - x) > 0.0f64
-                    && fabs(x - b) < (own.size.depth() + other.size.depth()) * 4.0f64)
-                {
-                    nearest = if sign == 1 {
-                        fmax(b, nearest)
-                    } else {
-                        fmin(b, nearest)
-                    };
-                }
+            continue;
+        }
+        if fabs(dot(own.u, other.u)) > 0.998f64 {
+            let dir: V = (if along0 < other.length / 2.0f64 {
+                other.u
+            } else {
+                mul(other.u, -1i32 as f64)
+            });
+            if (dot(own.u, dir) * (sign as f64) < (-0.998f64)) {
+                continuation = true;
             }
+            continue;
+        }
+        stem = fmax(stem, other.size.depth() * 0.5f64);
+        let outward: V = (if along0 < other.length * 0.5f64 {
+            other.u
+        } else {
+            mul(other.u, -1i32 as f64)
+        });
+        if through && arms.iter().any(|&arm| dot(outward, arm) < -0.998f64) {
+            through = false;
+        }
+        if arms.len() < 32 {
+            arms.push(outward);
+        }
+        let dx: f64 = fabs(other.u.x) - fabs(own.u.x);
+        if (along0 > 0.05f64 && along0 < other.length - 0.05f64)
+            || dx > 1e-06f64
+            || (fabs(dx) < 1e-06f64 && own.wall.id() > other.wall.id())
+        {
+            through = false;
+        }
+        let den: f64 = dot(other.n, own.u);
+        if fabs(den) < 1e-08f64 {
+            continue;
+        }
+        let center: f64 = dot(
+            sub(
+                strip_at(other, 0.0f64, 0.0f64),
+                strip_at(own, 0.0f64, 0.0f64),
+            ),
+            other.n,
+        ) / den;
+        let reach: f64 = (other.size.depth() * 0.5f64) / fabs(den);
+        let a: f64 = center - (sign as f64) * reach;
+        let b: f64 = center + (sign as f64) * reach;
+        if ((sign as f64) * (x - a) > 0.0f64
+            && fabs(x - a) < (own.size.depth() + other.size.depth()) * 4.0f64)
+        {
+            longest = if sign == 1 {
+                fmin(a, longest)
+            } else {
+                fmax(a, longest)
+            };
+        }
+        if ((sign as f64) * (b - x) > 0.0f64
+            && fabs(x - b) < (own.size.depth() + other.size.depth()) * 4.0f64)
+        {
+            nearest = if sign == 1 {
+                fmax(b, nearest)
+            } else {
+                fmin(b, nearest)
+            };
         }
     }
     if continuation {
@@ -350,10 +349,9 @@ unsafe fn joint_at(all: &[Strip], mine: usize, x: f64, sign: i32) -> Joint {
     };
 }
 
-#[repr(C)]
 #[derive(Copy, Clone)]
 struct Rough {
-    pub o: *mut Json,
+    header: FramingStock,
     pub a: f64,
     pub b: f64,
     pub lo: f64,
@@ -365,8 +363,7 @@ struct Rough {
     pub door: bool,
 }
 
-unsafe fn rough_frame(source: *mut Json, base: f64) -> Rough {
-    let o = PlanRef::from_raw(source);
+fn rough_frame(plan: PlanRef<'_>, o: PlanRef<'_>, base: f64) -> Rough {
     let door: bool = ((o.is(c"kind", c"door") as i32) != 0
         || ((o.is(c"kind", c"opening") as i32) != 0 && o.num(c"sill") < 1.0f64));
     let side: f64 = clamp(
@@ -383,7 +380,11 @@ unsafe fn rough_frame(source: *mut Json, base: f64) -> Rough {
     let a: f64 = o.num(c"offset") - width * 0.5f64 - side;
     let b: f64 = o.num(c"offset") + width * 0.5f64 + side;
     return Rough {
-        o: source,
+        header: if o.text(c"headerSize").is_empty() {
+            FramingStock::header(plan, width)
+        } else {
+            FramingStock::named(o.text(c"headerSize"))
+        },
         a: a,
         b: b,
         lo: a - 1.5f64 * (jacks as f64),
@@ -404,11 +405,10 @@ unsafe fn rough_frame(source: *mut Json, base: f64) -> Rough {
     };
 }
 
-/// Working state for one wall panel. The stud list is owned here; the rough
-/// openings are borrowed from the caller. Only the strip's plan
-/// pointers cross the unsafe boundary.
+/// The panel borrows its wall, profile and openings during generation.
+/// Its stud list is local to this one segment.
 struct PanelFrame<'r> {
-    strip: Strip,
+    strip: Strip<'r>,
     start: f64,
     end: f64,
     bottom: f64,
@@ -446,25 +446,25 @@ enum Occupied {
     Near,
     Full,
 }
-unsafe fn strip_top(st: Strip, x: f64) -> f64 {
+fn strip_top(st: Strip, x: f64) -> f64 {
     let q: f64 = clamp(x, 0.0f64, st.length);
-    return st.base + top_at(st.w, st.top, q, q);
+    return st.base + wall_profile_height(st.wall, st.top, q, q);
 }
 
-unsafe fn plate_low(pf: &PanelFrame, x: f64) -> f64 {
+fn plate_low(pf: &PanelFrame, x: f64) -> f64 {
     let st: Strip = pf.strip;
     let slope: f64 = strip_top(st, x + 0.5f64) - strip_top(st, x - 0.5f64);
     return strip_top(st, x) - pf.top_depth * hypot(1.0f64, slope);
 }
 
-unsafe fn stud_top(pf: &PanelFrame, x: f64) -> f64 {
+fn stud_top(pf: &PanelFrame, x: f64) -> f64 {
     return fmin(plate_low(pf, x - 0.75f64), plate_low(pf, x + 0.75f64));
 }
 
-unsafe fn vertical_stud(
+fn vertical_stud(
     f: &mut FrameDraft,
     pf: &mut PanelFrame,
-    role: *mut i8,
+    role: &'static std::ffi::CStr,
     x: f64,
     z0: f64,
     z1: f64,
@@ -485,18 +485,28 @@ unsafe fn vertical_stud(
         }
     }
     let pos: V = strip_at(st, x, 0.0f64);
-    let mut m: Timber = board(st.level, st.w, FRAME_WALL, role, st.size, pos, pos, z0, z1);
+    let mut m: Timber = board(
+        st.level.as_ptr().cast_mut(),
+        st.wall.as_ptr().cast_mut(),
+        FRAME_WALL,
+        role.as_ptr().cast_mut(),
+        st.size,
+        pos,
+        pos,
+        z0,
+        z1,
+    );
     m.axis = here3(st.n, 0.0f64);
     m.width = 1.5f64;
     m.plumb = false;
-    m.precut = num(st.w, c"height".as_ptr().cast_mut());
+    m.precut = st.wall.num(c"height");
     f.add(m);
 }
 
-unsafe fn horizontal_plate(
+fn horizontal_plate(
     f: &mut FrameDraft,
     pf: &PanelFrame,
-    role: *mut i8,
+    role: &'static std::ffi::CStr,
     a: f64,
     b: f64,
     top: f64,
@@ -509,10 +519,10 @@ unsafe fn horizontal_plate(
     let x: V = strip_at(st, a, 0.0f64);
     let y: V = strip_at(st, b, 0.0f64);
     let mut m: Timber = board(
-        st.level,
-        st.w,
+        st.level.as_ptr().cast_mut(),
+        st.wall.as_ptr().cast_mut(),
         FRAME_WALL,
-        role,
+        role.as_ptr().cast_mut(),
         st.size,
         x,
         y,
@@ -524,134 +534,96 @@ unsafe fn horizontal_plate(
     f.add(m);
 }
 
-unsafe fn end_pack(f: &mut FrameDraft, pf: &mut PanelFrame, joint: Joint, sign: i32, s: *mut Json) {
+fn end_pack(
+    f: &mut FrameDraft,
+    pf: &mut PanelFrame,
+    joint: Joint,
+    sign: i32,
+    settings: PlanRef<'_>,
+) {
     if joint.type_ == INLINE_END {
         return;
     }
-    let mut n: i32 = 1;
-    let mut start: f64 = 0.75f64;
-    if joint.type_ == LONG_END
-        && !is(
-            s,
-            c"wallCorners".as_ptr().cast_mut(),
-            c"reduced".as_ptr().cast_mut(),
-        )
-    {
-        n = 2;
+    let mut count = 1;
+    let mut start = 0.75;
+    if joint.type_ == LONG_END && !settings.is(c"wallCorners", c"reduced") {
+        count = 2
     }
     if joint.type_ == TEE_END {
-        if is(
-            s,
-            c"wallIntersections".as_ptr().cast_mut(),
-            c"reduced".as_ptr().cast_mut(),
-        ) {
+        if settings.is(c"wallIntersections", c"reduced") {
             return;
         }
         start += joint.stem;
     }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let x: f64 = joint.x + (sign as f64) * (start + (i as f64) * 1.5f64);
-                let (bottom, top) = (pf.bottom, stud_top(pf, x));
-                vertical_stud(
-                    f,
-                    pf,
-                    if joint.type_ == BUTT_END {
-                        c"end-stud".as_ptr().cast_mut()
-                    } else {
-                        c"corner-stud".as_ptr().cast_mut()
-                    },
-                    x,
-                    bottom,
-                    top,
-                    true,
-                );
-            }
-            i += 1;
-        }
+    let role = if joint.type_ == BUTT_END {
+        c"end-stud"
+    } else {
+        c"corner-stud"
+    };
+    for i in 0..count {
+        let x = joint.x + sign as f64 * (start + i as f64 * 1.5);
+        let (bottom, top) = (pf.bottom, stud_top(pf, x));
+        vertical_stud(f, pf, role, x, bottom, top, true);
     }
 }
 
-unsafe fn opening_frame(f: &mut FrameDraft, pf: &mut PanelFrame, r: Rough, p: *mut Json) {
-    let st: Strip = pf.strip;
-    let bottom: f64 = pf.bottom;
-    let limit: f64 = fmin(stud_top(pf, r.lo), stud_top(pf, r.hi));
-    let head: f64 = fmin(limit, r.head);
-    let opening = PlanRef::from_raw(r.o);
-    let specified = opening.text(c"headerSize");
-    let stock = if specified.is_empty() {
-        FramingStock::header(PlanRef::from_raw(p), opening.num(c"width"))
-    } else {
-        FramingStock::named(specified)
-    };
+fn opening_frame(f: &mut FrameDraft, pf: &mut PanelFrame, r: Rough, settings: PlanRef<'_>) {
+    let st = pf.strip;
+    let bottom = pf.bottom;
+    let limit = fmin(stud_top(pf, r.lo), stud_top(pf, r.hi));
+    let head = fmin(limit, r.head);
+    let stock = r.header;
     let room: f64 = limit - head;
     let depth: f64 = if room <= stock.depth() + 1.5f64 {
         room
     } else {
         stock.depth()
     };
-    let plies: i32 = clamp(
-        round(number(
-            settings(p),
-            c"headerPlies".as_ptr().cast_mut(),
-            2.0f64,
-        )),
-        1.0f64,
-        fmin(4.0f64, floor(st.size.depth() / 1.5f64 + 1e-05f64)),
+    let plies = clamp(
+        round(settings.number(c"headerPlies", 2.)),
+        1.,
+        fmin(4., floor(st.size.depth() / 1.5 + 1e-5)),
     ) as i32;
-    if depth >= 0.5f64 {
-        {
-            let mut j: i32 = 0;
-            while j < plies {
-                {
-                    let off: f64 = if plies == 1 {
-                        0.0f64
-                    } else {
-                        ((st.size.depth() - 1.5f64)
-                            * ((j as f64) / ((plies as f64) - 1.0f64) - 0.5f64))
-                    };
-                    let mut m: Timber = board(
-                        st.level,
-                        st.w,
-                        FRAME_WALL,
-                        c"header".as_ptr().cast_mut(),
-                        stock,
-                        strip_at(st, r.lo, off),
-                        strip_at(st, r.hi, off),
-                        head + depth * 0.5f64,
-                        head + depth * 0.5f64,
-                    );
-                    m.width = 1.5f64;
-                    m.depth = depth;
-                    m.plies = plies;
-                    if j == 0 {
-                        snprintf(
-                            &raw mut m.label as *mut i8,
-                            size_of::<[i8; 80]>(),
-                            c"%d-%s HDR".as_ptr().cast_mut(),
-                            plies,
-                            stock.name().as_ptr().cast_mut(),
-                        );
-                    }
-                    f.add(m);
-                }
-                j += 1;
+    if depth >= 0.5 {
+        for j in 0..plies {
+            let offset = if plies == 1 {
+                0.
+            } else {
+                (st.size.depth() - 1.5) * (j as f64 / (plies as f64 - 1.) - 0.5)
+            };
+            let z = head + depth * 0.5;
+            let mut m = board(
+                st.level.as_ptr().cast_mut(),
+                st.wall.as_ptr().cast_mut(),
+                FRAME_WALL,
+                c"header".as_ptr().cast_mut(),
+                stock,
+                strip_at(st, r.lo, offset),
+                strip_at(st, r.hi, offset),
+                z,
+                z,
+            );
+            m.width = 1.5;
+            m.depth = depth;
+            m.plies = plies;
+            if j == 0 {
+                let label = bounded_label(
+                    &[
+                        &units::decimal_key(plies as f64),
+                        c"-",
+                        stock.name(),
+                        c" HDR",
+                    ],
+                    79,
+                );
+                copy_label(&mut m.label, &label);
             }
+            f.add(m);
         }
     }
     let sill: bool = !r.door && r.sill - bottom > 1.5f64;
     if sill {
-        horizontal_plate(
-            f,
-            pf,
-            c"rough-sill".as_ptr().cast_mut(),
-            r.a,
-            r.b,
-            r.sill,
-            1.5f64,
-        );
+        horizontal_plate(f, pf, c"rough-sill", r.a, r.b, r.sill, 1.5f64);
     }
     let x0: f64 =
         pf.start + fmax(1.0f64, ceil(((r.lo - pf.start) + 0.74f64) / st.spacing)) * st.spacing;
@@ -665,30 +637,14 @@ unsafe fn opening_frame(f: &mut FrameDraft, pf: &mut PanelFrame, r: Rough, p: *m
                 }
                 let top: f64 = stud_top(pf, x);
                 if top - head - depth >= 1.5f64 {
-                    vertical_stud(
-                        f,
-                        pf,
-                        c"cripple".as_ptr().cast_mut(),
-                        x,
-                        head + depth,
-                        top,
-                        false,
-                    );
+                    vertical_stud(f, pf, c"cripple", x, head + depth, top, false);
                 }
                 if ((sill as i32) != 0
                     && x > r.a + 2.24f64
                     && x < r.b - 2.24f64
                     && r.sill - bottom >= 3.0f64)
                 {
-                    vertical_stud(
-                        f,
-                        pf,
-                        c"cripple".as_ptr().cast_mut(),
-                        x,
-                        bottom,
-                        r.sill - 1.5f64,
-                        false,
-                    );
+                    vertical_stud(f, pf, c"cripple", x, bottom, r.sill - 1.5f64, false);
                 }
             }
             x += st.spacing;
@@ -698,7 +654,7 @@ unsafe fn opening_frame(f: &mut FrameDraft, pf: &mut PanelFrame, r: Rough, p: *m
         vertical_stud(
             f,
             pf,
-            c"cripple".as_ptr().cast_mut(),
+            c"cripple",
             r.a + 0.75f64,
             bottom,
             r.sill - 1.5f64,
@@ -708,7 +664,7 @@ unsafe fn opening_frame(f: &mut FrameDraft, pf: &mut PanelFrame, r: Rough, p: *m
             vertical_stud(
                 f,
                 pf,
-                c"cripple".as_ptr().cast_mut(),
+                c"cripple",
                 r.b - 0.75f64,
                 bottom,
                 r.sill - 1.5f64,
@@ -742,27 +698,9 @@ fn plate_breaks(start: f64, end: f64, length: f64, rises: &[Rise]) -> Vec<f64> {
     breaks
 }
 
-/// Borrows a profile list built by the scene code.
-///
-/// # Safety
-/// `items` must be null or point to `n` live rises that stay unchanged while
-/// the slice is used.
-unsafe fn profile_rises<'a>(top: Profiles) -> &'a [Rise] {
-    match usize::try_from(top.n) {
-        Ok(n) if n > 0 && !top.items.is_null() => {
-            // SAFETY: guaranteed by the caller, see above.
-            unsafe { core::slice::from_raw_parts(top.items, n) }
-        }
-        _ => &[],
-    }
-}
-
-unsafe fn top_plates(f: &mut FrameDraft, pf: &PanelFrame, count0: i32) {
-    let st: Strip = pf.strip;
-    // SAFETY: the strip's profile comes from `build_wall_profiles`, which
-    // stays alive until `frame_walls` has finished every panel.
-    let rises = unsafe { profile_rises(st.top) };
-    let breaks = plate_breaks(pf.start, pf.end, st.length, rises);
+fn top_plates(f: &mut FrameDraft, pf: &PanelFrame, count0: i32) {
+    let st = pf.strip;
+    let breaks = plate_breaks(pf.start, pf.end, st.length, st.top);
     let n = breaks.len();
     {
         let mut j: usize = 1;
@@ -770,17 +708,27 @@ unsafe fn top_plates(f: &mut FrameDraft, pf: &PanelFrame, count0: i32) {
             {
                 let x: f64 = breaks[j - 1];
                 let mut y: f64 = breaks[j];
-                let za: f64 =
-                    st.base + top_at(st.w, st.top, clamp(x, 0.0f64, st.length), (x + y) * 0.5f64);
-                let mut zb: f64 =
-                    st.base + top_at(st.w, st.top, clamp(y, 0.0f64, st.length), (x + y) * 0.5f64);
+                let za: f64 = st.base
+                    + wall_profile_height(
+                        st.wall,
+                        st.top,
+                        clamp(x, 0.0f64, st.length),
+                        (x + y) * 0.5f64,
+                    );
+                let mut zb: f64 = st.base
+                    + wall_profile_height(
+                        st.wall,
+                        st.top,
+                        clamp(y, 0.0f64, st.length),
+                        (x + y) * 0.5f64,
+                    );
                 'cycle3: while j + 1 < n {
                     let next: f64 = breaks[j + 1];
                     let mid: f64 = (y + next) * 0.5f64;
-                    let join: f64 =
-                        st.base + top_at(st.w, st.top, clamp(y, 0.0f64, st.length), mid);
-                    let z: f64 =
-                        st.base + top_at(st.w, st.top, clamp(next, 0.0f64, st.length), mid);
+                    let join: f64 = st.base
+                        + wall_profile_height(st.wall, st.top, clamp(y, 0.0f64, st.length), mid);
+                    let z: f64 = st.base
+                        + wall_profile_height(st.wall, st.top, clamp(next, 0.0f64, st.length), mid);
                     if fabs(join - zb) > 0.001f64
                         || fabs((za + ((z - za) * (y - x)) / (next - x)) - zb) > 0.001f64
                     {
@@ -797,8 +745,8 @@ unsafe fn top_plates(f: &mut FrameDraft, pf: &PanelFrame, count0: i32) {
                         {
                             let delta: f64 = ((k as f64) + 0.5f64) * 1.5f64 * fmin(5.0f64, secant);
                             let mut m: Timber = board(
-                                st.level,
-                                st.w,
+                                st.level.as_ptr().cast_mut(),
+                                st.wall.as_ptr().cast_mut(),
                                 FRAME_WALL,
                                 c"top-plate".as_ptr().cast_mut(),
                                 st.size,
@@ -820,29 +768,20 @@ unsafe fn top_plates(f: &mut FrameDraft, pf: &PanelFrame, count0: i32) {
     }
 }
 
-unsafe fn frame_strip(
+fn frame_strip(
     f: &mut FrameDraft,
-    st: Strip,
-    p: *mut Json,
+    st: Strip<'_>,
+    s: PlanRef<'_>,
     start: Joint,
     end: Joint,
     rough: &[Rough],
 ) {
-    let openings: i32 = rough.len() as i32;
-    if (end.x - start.x < 3.0f64 || (f.limited as i32) != 0) {
+    let openings = rough.len();
+    if end.x - start.x < 3. || f.limited {
         return;
     }
-    let s: *mut Json = settings(p);
-    let nt: i32 = clamp(
-        number(s, c"topPlates".as_ptr().cast_mut(), 2.0f64),
-        1.0f64,
-        3.0f64,
-    ) as i32;
-    let nb: i32 = clamp(
-        number(s, c"bottomPlates".as_ptr().cast_mut(), 1.0f64),
-        1.0f64,
-        2.0f64,
-    ) as i32;
+    let nt = clamp(s.number(c"topPlates", 2.), 1., 3.) as i32;
+    let nb = clamp(s.number(c"bottomPlates", 1.), 1., 2.) as i32;
     // Same 32..=16384 stud limit as the old fixed buffer.
     let cap: usize = clamp(
         ceil((end.x - start.x) / st.spacing) + 32.0f64 + (openings as f64) * 16.0f64,
@@ -874,11 +813,7 @@ unsafe fn frame_strip(
                     vertical_stud(
                         f,
                         &mut pf,
-                        if pass != 0 {
-                            c"king".as_ptr().cast_mut()
-                        } else {
-                            c"jack".as_ptr().cast_mut()
-                        },
+                        if pass != 0 { c"king" } else { c"jack" },
                         x,
                         bottom,
                         top,
@@ -906,45 +841,34 @@ unsafe fn frame_strip(
                 }
                 if !pf.opening_covers(x, 2.25f64) {
                     let (bottom, top) = (pf.bottom, stud_top(&pf, x));
-                    vertical_stud(
-                        f,
-                        &mut pf,
-                        c"stud".as_ptr().cast_mut(),
-                        x,
-                        bottom,
-                        top,
-                        true,
-                    );
+                    vertical_stud(f, &mut pf, c"stud", x, bottom, top, true);
                 }
             }
             x += st.spacing;
         }
     }
     for &r in rough {
-        opening_frame(f, &mut pf, r, p);
+        opening_frame(f, &mut pf, r, s);
     }
-    if flag(
-        s,
-        if (st.exterior as i32) != 0 {
-            c"wallBlockingExt".as_ptr().cast_mut()
-        } else {
-            c"wallBlockingInt".as_ptr().cast_mut()
-        },
-    ) {
+    if s.flag(if st.exterior {
+        c"wallBlockingExt"
+    } else {
+        c"wallBlockingInt"
+    }) {
         let n = sort_offsets(&mut pf.taken);
-        for i in 1..n {
-            let a: f64 = pf.taken[i - 1] + 0.75f64;
-            let b: f64 = pf.taken[i] - 0.75f64;
+        for (i, pair) in pf.taken[..n].windows(2).enumerate() {
+            let a = pair[0] + 0.75;
+            let b = pair[1] - 0.75;
             if b - a >= 1.0f64 && !pf.opening_covers((a + b) * 0.5f64, 1.5f64) {
                 horizontal_plate(
                     f,
                     &pf,
-                    c"blocking".as_ptr().cast_mut(),
+                    c"blocking",
                     a,
                     b,
                     st.base
-                        + wall_top(st.w, clamp(start.x, 0.0f64, st.length)) * 0.5f64
-                        + (if (i % 2) != 0 { 0.0f64 } else { 1.5f64 }),
+                        + wall_height_at(st.wall, clamp(start.x, 0.0f64, st.length)) * 0.5f64
+                        + if i % 2 == 0 { 0. } else { 1. },
                     1.5f64,
                 );
             }
@@ -959,7 +883,7 @@ unsafe fn frame_strip(
             horizontal_plate(
                 f,
                 &pf,
-                c"bottom-plate".as_ptr().cast_mut(),
+                c"bottom-plate",
                 cursor,
                 right,
                 st.base + 1.5f64 * (j as f64),
@@ -973,173 +897,84 @@ unsafe fn frame_strip(
     top_plates(f, &pf, nt);
 }
 
-unsafe fn frame_walls(
+fn wall_panels(
     f: &mut FrameDraft,
-    p: *mut Json,
-    l: *mut Json,
-    faces: *mut Faces,
-    index: i32,
+    plan: PlanRef<'_>,
+    level: PlanRef<'_>,
+    edges: &[Stretch],
+    profiles: &WallRises,
 ) {
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let ops: *mut Json = get(p, c"openings".as_ptr().cast_mut());
-    let mut all: Vec<Strip> = Vec::with_capacity(count(walls).max(0) as usize);
-    let profiles: Profiles = build_wall_profiles(scene_library(), p, index, faces);
+    let walls = plan.field(c"walls");
+    let openings = plan.field(c"openings");
+    let settings = plan.settings();
+    let mut strips = Vec::with_capacity(walls.count() as usize);
+    for wall in walls
+        .children()
+        .filter(|w| w.is(c"levelId", level.id()) && has_wall_frame(plan, *w))
     {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(walls) {
-            {
-                let w: *mut Json = at(walls, i);
-                if !is(w, c"levelId".as_ptr().cast_mut(), id(l)) || !framed_wall(p, w) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut outer: bool = (*text(w, c"extSide".as_ptr().cast_mut()) as i32) != 0;
-                {
-                    let mut j: i32 = 0;
-                    while j < (*faces).edges && !outer {
-                        {
-                            let e: Stretch = *(*faces).edge.offset(j as isize);
-                            if e.wall == w {
-                                outer = (((e.left < 0) as i32) != ((e.right < 0) as i32));
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                let mut st: Strip = wall_strip(
-                    PlanRef::from_raw(p),
-                    PlanRef::from_raw(l),
-                    PlanRef::from_raw(w),
-                    outer,
-                );
-                st.top = wall_profile(profiles, w);
-                all.push(st);
-            }
-            i += 1;
-        }
+        let outer = !wall.text(c"extSide").is_empty()
+            || edges
+                .iter()
+                .any(|e| e.wall == wall.as_ptr().cast_mut() && (e.left < 0) != (e.right < 0));
+        let mut strip = wall_strip(plan, level, wall, outer);
+        strip.top = profiles.for_wall(wall);
+        strips.push(strip);
     }
-    // Reused for every wall and segment; each holds at most one entry per
-    // wall end or opening, as the old fixed buffers did.
-    let mut breaks: Vec<f64> = Vec::with_capacity(2 * count(walls).max(0) as usize + 2);
-    let mut rough: Vec<Rough> = Vec::with_capacity(count(ops).max(0) as usize + 1);
-    {
-        let mut i: usize = 0;
-        while i < all.len() && !f.limited {
+    // Reuse both lists. Each end and opening contributes at most one entry.
+    let mut breaks = Vec::new();
+    let mut rough = Vec::new();
+    for &strip in &strips {
+        if f.limited {
+            break;
+        }
+        breaks.clear();
+        breaks.extend([0., strip.length]);
+        for branch in walls.children() {
+            if branch.same_node(strip.wall)
+                || !branch.is(c"levelId", level.id())
+                || dot(unit(branch.direction()), strip.u).abs() >= 0.998
             {
-                let st: Strip = all[i];
-                breaks.clear();
-                breaks.push(0.0f64);
-                breaks.push(st.length);
-                {
-                    let mut j: i32 = 0;
-                    'cycle4: while j < count(walls) {
-                        {
-                            let branch: *mut Json = at(walls, j);
-                            if branch == st.w
-                                || !is(branch, c"levelId".as_ptr().cast_mut(), id(l))
-                                || fabs(dot(unit(vec(branch)), st.u)) >= 0.998f64
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle4;
-                                }
-                            }
-                            {
-                                let mut k: i32 = 0;
-                                while k < 2 {
-                                    {
-                                        let delta: V = sub(
-                                            pt(
-                                                branch,
-                                                if k != 0 {
-                                                    c"b".as_ptr().cast_mut()
-                                                } else {
-                                                    c"a".as_ptr().cast_mut()
-                                                },
-                                            ),
-                                            st.a,
-                                        );
-                                        let x: f64 = dot(delta, st.u);
-                                        if x > 0.01f64
-                                            && x < st.length - 0.01f64
-                                            && fabs(dot(delta, st.n)) < 0.05f64
-                                        {
-                                            breaks.push(x);
-                                        }
-                                    }
-                                    k += 1;
-                                }
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                sort_offsets_vec(&mut breaks);
-                for j in 1..breaks.len() {
-                    {
-                        let (lo, hi) = (breaks[j - 1], breaks[j]);
-                        let start: Joint = joint_at(&all, i, lo, 1);
-                        let end: Joint = joint_at(&all, i, hi, -1i32);
-                        rough.clear();
-                        {
-                            let mut k: i32 = 0;
-                            while k < count(ops) {
-                                {
-                                    let o: *mut Json = at(ops, k);
-                                    if ((is(o, c"wallId".as_ptr().cast_mut(), id(st.w)) as i32)
-                                        != 0
-                                        && num(o, c"offset".as_ptr().cast_mut()) >= lo
-                                        && num(o, c"offset".as_ptr().cast_mut()) < hi)
-                                    {
-                                        rough.push(rough_frame(o, st.base));
-                                    }
-                                }
-                                k += 1;
-                            }
-                        }
-                        rough.sort_by(|a, b| by_offset(a.a, b.a));
-                        let mut segment: Strip = st;
-                        let pos: V = add(st.a, mul(st.u, 0.5f64 * (lo + hi)));
-                        {
-                            let mut k: i32 = 0;
-                            'cycle8: while k < (*faces).edges {
-                                {
-                                    let e: Stretch = *(*faces).edge.offset(k as isize);
-                                    if e.wall != st.w || dist(pos, closest(pos, e.a, e.b)) > 0.01f64
-                                    {
-                                        {
-                                            k += 1;
-                                            continue 'cycle8;
-                                        }
-                                    }
-                                    let exterior: bool =
-                                        (((e.left < 0) as i32) != ((e.right < 0) as i32));
-                                    if (exterior as i32) != (st.exterior as i32)
-                                        && (e.left >= 0 || e.right >= 0)
-                                    {
-                                        segment = wall_strip(
-                                            PlanRef::from_raw(p),
-                                            PlanRef::from_raw(l),
-                                            PlanRef::from_raw(st.w),
-                                            exterior,
-                                        );
-                                        segment.top = st.top;
-                                    }
-                                    break 'cycle8;
-                                }
-                                k += 1;
-                            }
-                        }
-                        frame_strip(f, segment, p, start, end, &rough);
-                    }
+                continue;
+            }
+            for key in [c"a", c"b"] {
+                let delta = sub(branch.point(key), strip.a);
+                let x = dot(delta, strip.u);
+                if x > 0.01 && x < strip.length - 0.01 && dot(delta, strip.n).abs() < 0.05 {
+                    breaks.push(x)
                 }
             }
-            i += 1;
+        }
+        sort_offsets_vec(&mut breaks);
+        for ends in breaks.windows(2) {
+            let (lo, hi) = (ends[0], ends[1]);
+            let start = joint_at(&strips, strip, lo, 1);
+            let end = joint_at(&strips, strip, hi, -1);
+            rough.clear();
+            for o in openings
+                .children()
+                .filter(|o| o.is(c"wallId", strip.wall.id()))
+            {
+                let offset = o.num(c"offset");
+                if offset >= lo && offset < hi {
+                    rough.push(rough_frame(plan, o, strip.base))
+                }
+            }
+            rough.sort_by(|a, b| by_offset(a.a, b.a));
+            let mut segment = strip;
+            let pos = add(strip.a, mul(strip.u, 0.5 * (lo + hi)));
+            if let Some(edge) = edges.iter().find(|e| {
+                e.wall == strip.wall.as_ptr().cast_mut()
+                    && dist(pos, closest(pos, e.a, e.b)) <= 0.01
+            }) {
+                let outside = (edge.left < 0) != (edge.right < 0);
+                if outside != strip.exterior && (edge.left >= 0 || edge.right >= 0) {
+                    segment = wall_strip(plan, level, strip.wall, outside);
+                    segment.top = strip.top;
+                }
+            }
+            frame_strip(f, segment, settings, start, end, &rough);
         }
     }
-    free(profiles.items as *mut c_void);
 }
 
 #[repr(C)]
@@ -3973,7 +3808,17 @@ pub(crate) unsafe fn generate_auto_frame(
     mask: u32,
 ) {
     if (mask & (FRAME_WALL as u32)) != 0 {
-        frame_walls(f, p, l, faces, index);
+        // SAFETY: generation holds a stable plan, library and detection
+        // graph for this floor. Generated members refer only to plan rows.
+        let (plan, level, graph) = unsafe {
+            (
+                PlanRef::from_raw(p),
+                PlanRef::from_raw(l),
+                FaceView::from_raw(faces),
+            )
+        };
+        let profiles = unsafe { WallRises::build(scene_library(), plan, index, faces) };
+        wall_panels(f, plan, level, graph.edges(), &profiles);
     }
     if (mask & (FRAME_FLOOR as u32)) != 0 {
         platform_frame(f, p, l, faces, index, false);
@@ -4763,17 +4608,23 @@ mod tests {
     }
 
     #[test]
-    fn profile_rises_handles_empty_lists() {
-        // SAFETY: a null list is always accepted.
-        assert!(unsafe { profile_rises(Profiles::default()) }.is_empty());
-        let mut items = [Rise::default(); 2];
-        let top = Profiles {
-            items: items.as_mut_ptr(),
-            n: 2,
-            capacity: 2,
-        };
-        // SAFETY: `items` outlives the slice and holds `n` rises.
-        assert_eq!(unsafe { profile_rises(top) }.len(), 2);
+    fn a_strip_borrows_only_the_rises_for_its_wall() {
+        let model=json::Owned::from_bytes(br#"{"levels":[{"elevation":8}],"walls":[{"a":{"x":0,"y":0},"b":{"x":140,"y":0},"height":96,"heightB":110,"thickness":6}]}"#).unwrap();
+        let plan = model.view();
+        let wall = plan.field(c"walls").at(0);
+        let mut strip = wall_strip(plan, plan.field(c"levels").at(0), wall, false);
+        assert!(strip.top.is_empty());
+        assert_eq!(strip_top(strip, 20.), 106.);
+        let rises = [Rise {
+            a: 5.,
+            b: 60.,
+            start: 117.,
+            end: 117.,
+            ..Rise::default()
+        }];
+        strip.top = &rises;
+        assert_eq!(strip_top(strip, 20.), 125.);
+        assert_eq!(strip_top(strip, 200.), 118.);
     }
 
     fn panel(rough: &[Rough], cap: usize) -> PanelFrame<'_> {
@@ -4802,7 +4653,7 @@ mod tests {
     #[test]
     fn opening_covers_uses_padding() {
         let r = Rough {
-            o: null_mut(),
+            header: FramingStock::default(),
             a: 10.0,
             b: 20.0,
             lo: 10.0,

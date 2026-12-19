@@ -360,92 +360,67 @@ fn opening_order(a: PlanRef<'_>, b: PlanRef<'_>) -> std::cmp::Ordering {
         .then_with(|| compare_measure(start(a), start(b)))
 }
 
-unsafe fn wall_span(
-    world: *mut WalkWorld,
-    wall: *mut Json,
-    profile: Profiles,
+fn wall_span(
+    world: &mut WalkWorld,
+    wall: PlanRef<'_>,
+    profile: &[Rise],
     base: f64,
     start: f64,
     end: f64,
-    gap: *mut Json,
+    gap: PlanRef<'_>,
 ) {
-    if end - start < 0.001f64 {
+    if end - start < 0.001 {
         return;
     }
-    let mid: f64 = (start + end) * 0.5f64;
-    let mut top: f64 = fmax(
-        top_at(wall, profile, start, mid),
-        top_at(wall, profile, end, mid),
-    );
-    {
-        let mut i: i32 = 0;
-        while i < profile.n {
-            {
-                let r: Rise = *profile.items.offset(i as isize);
-                if r.a >= start && r.a < end {
-                    top = fmax(top, top_at(wall, profile, r.a, r.a + 0.0001f64));
-                }
-                if r.b <= end && r.b > start {
-                    top = fmax(top, top_at(wall, profile, r.b, r.b - 0.0001f64));
-                }
-            }
-            i += 1;
+    let height = |x, region| wall_profile_height(wall, profile, x, region);
+    let mid = (start + end) * 0.5;
+    let mut top = fmax(height(start, mid), height(end, mid));
+    for r in profile {
+        if r.a >= start && r.a < end {
+            top = fmax(top, height(r.a, r.a + 0.0001))
+        }
+        if r.b <= end && r.b > start {
+            top = fmax(top, height(r.b, r.b - 0.0001))
         }
     }
     top += base;
-    let a: V = along(wall, start);
-    let b: V = along(wall, end);
-    let width: f64 = num(wall, c"thickness".as_ptr().cast_mut());
-    if gap.is_null()
-        || (is(
-            gap,
-            c"kind".as_ptr().cast_mut(),
-            c"window".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        (*world).block(a, b, width, base, top);
+    let (a, b) = (wall.along(start), wall.along(end));
+    let width = wall.num(c"thickness");
+    if gap.is_null() || gap.is(c"kind", c"window") {
+        world.block(a, b, width, base, top);
     } else {
-        let sill: f64 = base + num(gap, c"sill".as_ptr().cast_mut());
-        (*world).block(a, b, width, base, fmin(sill, top));
-        (*world).block(
-            a,
-            b,
-            width,
-            fmax(base, sill + num(gap, c"height".as_ptr().cast_mut())),
-            top,
-        );
+        let sill = base + gap.num(c"sill");
+        world.block(a, b, width, base, fmin(sill, top));
+        world.block(a, b, width, fmax(base, sill + gap.num(c"height")), top);
     }
 }
 
-unsafe fn wall_blocks(
-    world: *mut WalkWorld,
-    wall: *mut Json,
-    profile: Profiles,
+fn wall_blocks(
+    world: &mut WalkWorld,
+    wall: PlanRef<'_>,
+    profile: &[Rise],
     base: f64,
-    slots: &[*mut Json],
+    slots: &[PlanRef<'_>],
 ) {
-    let view = PlanRef::from_raw(wall);
-    if view.is(c"kind", c"divider") || view.is(c"kind", c"slab-footing") {
+    if matches!(wall.text(c"kind").to_bytes(), b"divider" | b"slab-footing") {
         return;
     }
-    let first = slots.partition_point(|&o| PlanRef::from_raw(o).text(c"wallId") < view.id());
-    let len = length(view.direction());
+    let first = slots.partition_point(|o| o.text(c"wallId") < wall.id());
+    let len = length(wall.direction());
     let mut start = 0.;
     for &gap in &slots[first..] {
-        let opening = PlanRef::from_raw(gap);
-        if !opening.is(c"wallId", view.id()) {
+        if !gap.is(c"wallId", wall.id()) {
             break;
         }
-        let mid = opening.num(c"offset");
-        let half = opening.num(c"width") * 0.5;
+        let mid = gap.num(c"offset");
+        let half = gap.num(c"width") * 0.5;
         let a = clamp(mid - half, start, len);
         let b = clamp(mid + half, a, len);
-        wall_span(world, wall, profile, base, start, a, null_mut());
+        wall_span(world, wall, profile, base, start, a, PlanRef::empty());
         wall_span(world, wall, profile, base, a, b, gap);
         start = b;
     }
-    wall_span(world, wall, profile, base, start, len, null_mut());
+    wall_span(world, wall, profile, base, start, len, PlanRef::empty());
 }
 
 unsafe fn object_blocks(w: *mut WalkWorld, level: *mut Json) {
@@ -551,100 +526,92 @@ unsafe fn object_blocks(w: *mut WalkWorld, level: *mut Json) {
     }
 }
 
-unsafe fn level_blocks(w: *mut WalkWorld, index: i32, slots: &[*mut Json], rail: *mut RailList) {
-    let p: *mut Json = (*w).p;
-    let level: *mut Json = at(get(p, c"levels".as_ptr().cast_mut()), index);
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let beams: *mut Json = get(p, c"beams".as_ptr().cast_mut());
-    let base: f64 = num(level, c"elevation".as_ptr().cast_mut());
-    let mut faces: Faces = detect(p, id(level));
-    let prof: Profiles = build_wall_profiles(scene_library(), p, index, &raw mut faces);
+/// # Safety
+/// The drawing and scene library are fixed during obstacle collection.
+/// Rail and deck buffers belong to their respective native builders.
+unsafe fn level_blocks(
+    world: &mut WalkWorld,
+    plan: PlanRef<'_>,
+    index: i32,
+    slots: &[PlanRef<'_>],
+    rail: &mut RailList,
+) {
+    let p = plan.as_ptr().cast_mut();
+    let level = plan.field(c"levels").at(index);
+    let base = level.num(c"elevation");
+    let lib = scene_library();
+    let library = unsafe { PlanRef::from_raw(lib.data) };
+    let mut detected = DetectedFaces::new(plan, level.id());
+    let faces = detected.as_ptr_for_read();
+    // SAFETY: the native calls borrow the fixed arrays of this detection
+    // pass synchronously. The graph owns their storage through the last deck.
+    let profiles = unsafe { WallRises::build(lib, plan, index, faces) };
+    for wall in plan
+        .field(c"walls")
+        .children()
+        .filter(|w| w.is(c"levelId", level.id()))
     {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(walls) {
-            {
-                let wall: *mut Json = at(walls, i);
-                if !is(wall, c"levelId".as_ptr().cast_mut(), id(level)) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if is(
-                    wall,
-                    c"kind".as_ptr().cast_mut(),
-                    c"railing".as_ptr().cast_mut(),
-                ) {
-                    railing_runs(p, wall, rail);
-                    rails(w, rail);
-                } else if is(
-                    wall,
-                    c"kind".as_ptr().cast_mut(),
-                    c"deck-railing".as_ptr().cast_mut(),
-                ) {
-                    let mut d: Deck = deck_railing(p, wall, &raw mut faces);
-                    deck_patches(w, &raw mut d);
-                } else {
-                    wall_blocks(w, wall, wall_profile(prof, wall), base, slots);
-                }
-            }
-            i += 1;
+        match wall.text(c"kind").to_bytes() {
+            b"railing" => unsafe {
+                railing_runs(p, wall.as_ptr().cast_mut(), rail);
+                rails(world, rail);
+            },
+            b"deck-railing" => unsafe {
+                let mut deck = deck_railing(p, wall.as_ptr().cast_mut(), faces);
+                deck_patches(world, &mut deck);
+            },
+            _ => wall_blocks(world, wall, profiles.for_wall(wall), base, slots),
         }
     }
-    free(prof.items as *mut c_void);
-    if index > 0 && count(get(p, c"stairs".as_ptr().cast_mut())) != 0 {
-        well_guards(p, index, &raw mut faces, rail);
-        rails(w, rail);
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(beams) {
-            {
-                let o: *mut Json = at(beams, i);
-                if !is(o, c"levelId".as_ptr().cast_mut(), id(level)) {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let top: f64 = base + beam_top(scene_library(), p, level, &raw mut faces, o);
-                (*w).block(
-                    pt(o, c"a".as_ptr().cast_mut()),
-                    pt(o, c"b".as_ptr().cast_mut()),
-                    num(o, c"width".as_ptr().cast_mut()),
-                    top - num(o, c"depth".as_ptr().cast_mut()),
-                    top,
-                );
-            }
-            i += 1;
+    if index > 0 && plan.field(c"stairs").count() != 0 {
+        unsafe {
+            well_guards(p, index, faces, rail);
+            rails(world, rail)
         }
     }
-    object_blocks(w, level);
-    let decks: *mut Json = get(p, c"decks".as_ptr().cast_mut());
+    for beam in plan
+        .field(c"beams")
+        .children()
+        .filter(|b| b.is(c"levelId", level.id()))
     {
-        let mut i: i32 = -count(decks);
-        'cycle3: while i < faces.n {
-            {
-                let o: *mut Json = (if i < 0 {
-                    at(decks, (-i) - 1)
-                } else {
-                    (*faces.room.offset(i as isize)).tag
-                });
-                if !is(o, c"levelId".as_ptr().cast_mut(), id(level))
-                    || (i >= 0 && !is_platform(p, o))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                let mut d: Deck = walking_deck(p, o, &raw mut faces, i);
-                deck_patches(w, &raw mut d);
-            }
-            i += 1;
+        let top = base
+            + unsafe {
+                beam_top(
+                    lib,
+                    p,
+                    level.as_ptr().cast_mut(),
+                    faces,
+                    beam.as_ptr().cast_mut(),
+                )
+            };
+        world.block(
+            beam.point(c"a"),
+            beam.point(c"b"),
+            beam.num(c"width"),
+            top - beam.num(c"depth"),
+            top,
+        );
+    }
+    unsafe { object_blocks(world, level.as_ptr().cast_mut()) }
+    let decks = plan.field(c"decks");
+    let free = (0..decks.count()).rev().map(|i| (-1 - i, decks.at(i)));
+    let tags = plan.field(c"roomTags");
+    let rooms = detected
+        .rooms()
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (i as i32, tags.resolve_child(r.tag)));
+    for (i, owner) in free.chain(rooms) {
+        if !owner.is(c"levelId", level.id())
+            || (i >= 0 && room_platform_kind(library, plan, owner).is_none())
+        {
+            continue;
+        }
+        unsafe {
+            let mut deck = walking_deck(p, owner.as_ptr().cast_mut(), faces, i);
+            deck_patches(world, &mut deck);
         }
     }
-    free_faces(&raw mut faces);
 }
 
 unsafe fn boundary_blocks(w: *mut WalkWorld) {
@@ -743,15 +710,12 @@ pub unsafe extern "C" fn walk_world(p: *mut Json, site: *mut WalkSite) -> *mut W
         ..WalkWorld::default()
     }));
     let mut runs: RailList = RailList::default();
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let ops: *mut Json = get(p, c"openings".as_ptr().cast_mut());
-    let stairs: *mut Json = get(p, c"stairs".as_ptr().cast_mut());
-    let mut slots: Vec<_> = (0..count(ops)).map(|i| at(ops, i)).collect();
-    crt_sort(&mut slots, |&a, &b| {
-        opening_order(PlanRef::from_raw(a), PlanRef::from_raw(b))
-    });
-    for i in 0..count(levels) {
-        level_blocks(w, i, &slots, &raw mut runs);
+    let drawing = unsafe { PlanRef::from_raw(p) };
+    let stairs = drawing.field(c"stairs").as_ptr().cast_mut();
+    let mut slots: Vec<_> = drawing.field(c"openings").children().collect();
+    crt_sort(&mut slots, |&a, &b| opening_order(a, b));
+    for i in 0..drawing.field(c"levels").count() {
+        unsafe { level_blocks(&mut *w, drawing, i, &slots, &mut runs) }
     }
     std::mem::drop(slots);
     {
@@ -1037,4 +1001,27 @@ mod walking_tests {
         assert_eq!(w.surface_at(v(-0.2, 2.), 0., true), 20.);
         assert_eq!(w.surface_at(v(-0.2, 2.), 0., false), f64::NEG_INFINITY);
     }
+}
+
+#[test]
+fn profiles_and_openings_define_walkthrough_barriers() {
+    let model=json::Owned::from_bytes(br#"{"wall":{"id":"w","a":{"x":0,"y":0},"b":{"x":180,"y":0},"thickness":6,"height":96},"openings":[{"wallId":"a","offset":12,"width":20},{"wallId":"w","kind":"door","offset":40,"width":32,"height":84},{"wallId":"w","kind":"window","offset":124,"width":24,"height":48,"sill":24},{"wallId":"z","offset":154,"width":20}]}"#).unwrap();
+    let slots: Vec<_> = model.view().field(c"openings").children().collect();
+    let rises = [Rise {
+        a: 60.,
+        b: 90.,
+        start: 108.,
+        end: 128.,
+        ..Rise::default()
+    }];
+    let mut world = WalkWorld::default();
+    wall_blocks(&mut world, model.view().field(c"wall"), &rises, 8., &slots);
+    world.index_barriers();
+    assert_eq!(world.blocks.len(), 5);
+    let hit = |x, z| blocked(&world, v(x, -12.), v(x, 12.), z, z + 1., 0., true);
+    assert!(!hit(40., 64.));
+    assert!(hit(40., 98.));
+    assert!(hit(124., 64.));
+    assert!(hit(75., 128.));
+    assert!(!hit(158., 128.));
 }

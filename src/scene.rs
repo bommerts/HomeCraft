@@ -1407,13 +1407,17 @@ fn profile_top(own: f64, rises: &[Rise], x: f64, region: f64) -> f64 {
     }
 }
 
+pub(crate) fn wall_profile_height(wall: PlanRef<'_>, rises: &[Rise], x: f64, region: f64) -> f64 {
+    profile_top(wall_height_at(wall, x), rises, x, region)
+}
+
 /// # Safety
 /// `w` must be a live wall and `profile` must meet the [`rise_slice`]
 /// contract.
 #[no_mangle]
 pub unsafe extern "C" fn top_at(w: *mut Json, profile: Profiles, x: f64, region: f64) -> f64 {
     // SAFETY: guaranteed by the caller.
-    profile_top(wall_top(w, x), unsafe { rise_slice(profile) }, x, region)
+    unsafe { wall_profile_height(PlanRef::from_raw(w), rise_slice(profile), x, region) }
 }
 
 unsafe fn profiled_wall(
@@ -5327,6 +5331,69 @@ pub unsafe extern "C" fn measure_rooms(
     crt_copy(&measures)
 }
 
+/// Sorted wall profiles own their storage. The wall addresses in Rise
+/// serve as identifiers only. No interior pointers survive a reallocation.
+#[derive(Default)]
+pub(crate) struct WallRises(Vec<Rise>);
+
+impl WallRises {
+    pub(crate) fn for_wall(&self, wall: PlanRef<'_>) -> &[Rise] {
+        &self.0[wall_run(&self.0, wall.as_ptr().cast_mut())]
+    }
+
+    /// # Safety
+    /// The library and detection graph must be readable, including links
+    /// from detected rooms back into this level of the drawing.
+    pub(crate) unsafe fn build(lib: Library, plan: PlanRef<'_>, index: i32, f: *mut Faces) -> Self {
+        let mut values = Vec::new();
+        let p = plan.as_ptr().cast_mut();
+        let mut scene = Scene {
+            lib,
+            plan: p,
+            ..Scene::default()
+        };
+        let levels = plan.field(c"levels");
+        let level = levels.at(index);
+        let next = levels.at(index.saturating_add(1));
+        let mut upper = None;
+        let rooms = unsafe { face_rooms(f) };
+        for (i, room) in rooms.iter().enumerate() {
+            let tag = unsafe { PlanRef::from_raw(room.tag) };
+            if !matches!(
+                tag.field(c"ceiling").text(c"type").to_bytes(),
+                b"cathedral" | b"vaulted"
+            ) {
+                continue;
+            }
+            if upper.is_none() && !next.is_null() {
+                upper = Some(DetectedFaces::new(plan, next.id()));
+            }
+            // SAFETY: the two floors and all room slices live for this
+            // synchronous calculation. Scene receives only the rise buffer.
+            unsafe {
+                ceiling_model(
+                    &raw mut scene,
+                    level.as_ptr().cast_mut(),
+                    f,
+                    i as i32,
+                    upper.as_ref().map_or(&[][..], |found| found.rooms()),
+                    next.as_ptr().cast_mut(),
+                    null_mut(),
+                    Some(&mut values),
+                    false,
+                    None,
+                )
+            };
+        }
+        unsafe { roof_profiles(p, index, f, &mut values) };
+        values.sort_by(rise_order);
+        Self(values)
+    }
+}
+
+/// # Safety
+/// The plan, library and detected rooms must remain readable for the call.
+/// The returned array has C ownership and is released with free.
 #[no_mangle]
 pub unsafe extern "C" fn build_wall_profiles(
     lib: Library,
@@ -5334,60 +5401,7 @@ pub unsafe extern "C" fn build_wall_profiles(
     index: i32,
     f: *mut Faces,
 ) -> Profiles {
-    let mut values: Vec<Rise> = Vec::new();
-    let mut scene: Scene = Scene {
-        lib: lib,
-        plan: p,
-        ..Default::default()
-    };
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let l: *mut Json = at(levels, index);
-    let next: *mut Json = at(levels, index + 1);
-    let mut upper: Option<DetectedFaces> = None;
-    let rooms = face_rooms(f);
-    {
-        let mut i: usize = 0;
-        'cycle1: while i < rooms.len() {
-            {
-                let c: *mut Json = get(rooms[i].tag, c"ceiling".as_ptr().cast_mut());
-                if !is(
-                    c,
-                    c"type".as_ptr().cast_mut(),
-                    c"cathedral".as_ptr().cast_mut(),
-                ) && !is(
-                    c,
-                    c"type".as_ptr().cast_mut(),
-                    c"vaulted".as_ptr().cast_mut(),
-                ) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if upper.is_none() && !next.is_null() {
-                    upper = Some(DetectedFaces::new(
-                        PlanRef::from_raw(p),
-                        PlanRef::from_raw(next).id(),
-                    ));
-                }
-                ceiling_model(
-                    &raw mut scene,
-                    l,
-                    f,
-                    i as i32,
-                    upper.as_ref().map_or(&[][..], |found| found.rooms()),
-                    next,
-                    null_mut::<Json>(),
-                    Some(&mut values),
-                    false,
-                    None,
-                );
-            }
-            i += 1;
-        }
-    }
-    roof_profiles(p, index, f, &mut values);
-    values.sort_by(rise_order);
+    let WallRises(values) = unsafe { WallRises::build(lib, PlanRef::from_raw(p), index, f) };
     // Keep the growth steps of the old list: 64 items, then doubling.
     let capacity = if values.is_empty() {
         0
