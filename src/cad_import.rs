@@ -1041,6 +1041,29 @@ pub(crate) struct CadLayers {
 }
 
 impl CadLayers {
+    /// Only paths without a hatch can become wall lines. A drawing's
+    /// ordinary layer counts may include arcs, labels and other objects.
+    pub(crate) fn wall_paths(layers: PlanRef<'_>, counts: &[i32]) -> Self {
+        let rows = layers
+            .children()
+            .zip(counts)
+            .filter(|(_, count)| **count > 0)
+            .map(|(layer, &count)| LayerSource {
+                name: layer.text(c"name").to_owned(),
+                color: layer.text(c"color").to_owned(),
+                count,
+            })
+            .collect();
+        Self {
+            rows,
+            too_many: false,
+        }
+    }
+
+    pub(crate) fn names(&self) -> impl Iterator<Item = &CStr> {
+        self.rows.iter().map(|row| row.name.as_c_str())
+    }
+
     pub(crate) fn read(layers: PlanRef<'_>, shapes: PlanRef<'_>) -> Self {
         let n = layers.count();
         if !(1..=IMPORT_LAYER_LIMIT).contains(&n) {

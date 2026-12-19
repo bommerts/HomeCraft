@@ -1229,7 +1229,20 @@ impl SavedDc {
     }
 
     /// Center each explicit line. Keep labels literal and truncate long lines.
-    pub(crate) fn window_caption(&mut self, mut bounds: tagRECT, text: &[u16]) {
+    pub(crate) fn window_caption(&mut self, bounds: tagRECT, text: &[u16]) {
+        self.draw_window_text(bounds, text, 32768)
+    }
+
+    pub(crate) fn wrapped_caption(&mut self, bounds: tagRECT, text: &[u16]) {
+        self.draw_window_text(bounds, text, 16)
+    }
+
+    pub(crate) fn gray_text(&self) -> u32 {
+        // SAFETY: COLOR_GRAYTEXT has no other inputs or borrowed handles.
+        unsafe { GetSysColor(17) }
+    }
+
+    fn draw_window_text(&mut self, mut bounds: tagRECT, text: &[u16], layout: u32) {
         let text = wide_content(text);
         let Ok(length) = i32::try_from(text.len()) else {
             return;
@@ -1247,7 +1260,7 @@ impl SavedDc {
                 text.as_ptr().cast_mut(),
                 length,
                 &mut bounds,
-                1 | 2048 | 32768,
+                1 | 2048 | layout,
             );
         }
     }

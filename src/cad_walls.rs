@@ -5,9 +5,11 @@
 //! remaining unsafe code reads the live plan, or is part of the C ABI and
 //! Win32 boundary.
 use crate::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::ffi::CStr;
+use std::ffi::CString;
+use std::rc::Rc;
 
 const MAX_SEGMENTS: usize = 16384;
 const MAX_TRACES: usize = 4096;
@@ -587,22 +589,6 @@ pub unsafe extern "C" fn trace_cad_walls(
     walls.len() as i32
 }
 
-/// Frees an editable tree built for a conversion.
-struct OwnedTree(*mut Json);
-
-impl OwnedTree {
-    fn new(kind: i32) -> Self {
-        Self(node(kind))
-    }
-}
-
-impl Drop for OwnedTree {
-    fn drop(&mut self) {
-        // SAFETY: this value owns the whole tree, and null is accepted.
-        unsafe { crate::drop(self.0) };
-    }
-}
-
 /// Lines collected for tracing. Collection stops at the first one over a limit.
 #[derive(Default)]
 struct Segments {
@@ -675,31 +661,49 @@ fn collect_path(
     include.get(layer) != Some(&true) || segments.add_path(points, closed)
 }
 
-/// # Safety
-/// `o` must be null or belong to the current plan.
-unsafe fn traceable(o: *mut Json) -> bool {
-    let item = PlanRef::from_raw(o);
-    here(o)
+fn on_level(row: PlanRef, drawing: PlanRef) -> bool {
+    row.is(
+        c"levelId",
+        drawing.field(c"levels").at(app().level.get()).id(),
+    )
+}
+
+fn traceable(item: PlanRef, drawing: PlanRef) -> bool {
+    !item.is_null()
+        && on_level(item, drawing)
         && [c"line", c"polyline", c"rect", c"polygon"]
             .iter()
             .any(|kind| item.is(c"kind", kind))
-        && item.field(c"hatchSpacing").is_null()
+        && !item.has(c"hatchSpacing")
         && item.field(c"pts").count() >= 2
-        && CStr::from_ptr(entity_group(plan(), o)) == c"cadShapes"
 }
 
-/// # Safety
-/// The current plan must stay unchanged during the call.
-unsafe fn selected_segments() -> Segments {
+/// A selected address is only an identity. Recover the row from the
+/// current plan before reading it, including after an undo or deletion.
+fn selected_paths(drawing: PlanRef<'_>) -> impl Iterator<Item = PlanRef<'_>> {
+    let rows = drawing.field(c"cadShapes");
+    (0..selection_count())
+        .map(move |i| rows.resolve_child(selected_at(i)))
+        .filter(move |row| traceable(*row, drawing))
+}
+
+fn selected_segments(drawing: PlanRef) -> Segments {
     let mut segments = Segments::default();
-    for i in 0..selection_count() {
-        let o = selected_at(i);
-        if !traceable(o) {
+    for row in selected_paths(drawing) {
+        let mut points = row.field(c"pts").children().map(PlanRef::xy);
+        let Some(first) = points.next() else {
             continue;
+        };
+        let mut last = first;
+        let mut count = 1;
+        for point in points {
+            if !segments.add(last, point) {
+                return segments;
+            }
+            last = point;
+            count += 1;
         }
-        let item = PlanRef::from_raw(o);
-        let points: Vec<V> = item.field(c"pts").children().map(PlanRef::xy).collect();
-        if !segments.add_path(&points, item.flag(c"closed")) {
+        if count >= 3 && row.flag(c"closed") && !segments.add(last, first) {
             break;
         }
     }
@@ -756,113 +760,50 @@ fn layer_paths(layers: PlanRef, shapes: PlanRef) -> Vec<i32> {
     counts
 }
 
-/// A drawing on the current floor, or the selected CAD objects when `imported`
-/// is null. The drawing belongs to the plan.
-struct LineSource {
-    imported: *mut Json,
-    layers: OwnedTree,
-    options: OwnedTree,
-    segments: Segments,
+/// The options and source line segments survive nested dialogs. The
+/// drawing itself stays in the plan and is recovered by identity on use.
+struct WallLayers {
+    rows: CadLayers,
+    options: json::Owned,
 }
 
-impl LineSource {
-    /// A source with nothing collected yet.
-    fn empty() -> Self {
-        Self {
-            imported: null_mut(),
-            layers: OwnedTree(null_mut()),
-            options: OwnedTree(null_mut()),
-            segments: Segments::default(),
+impl WallLayers {
+    fn read(drawing: PlanRef, imported: PlanRef) -> Option<Self> {
+        let data = imported_source(drawing, imported);
+        let layers = data.field(c"layers");
+        if layers.count() > IMPORT_LAYER_LIMIT {
+            return None;
         }
+        let counts = layer_paths(layers, data.field(c"shapes"));
+        let rows = CadLayers::wall_paths(layers, &counts);
+        let prefer = rows
+            .names()
+            .any(|name| wall_layer(name) && !layer_hidden(imported, name));
+        let mut options = json::Owned::empty_object();
+        let mut list = options.edit();
+        let mut hidden = list.ensure_array(c"hidden");
+        for name in rows.names() {
+            if layer_hidden(imported, name) || (prefer && !wall_layer(name)) {
+                hidden.append_owned(json::Owned::text(name));
+            }
+        }
+        Some(Self { rows, options })
     }
 
-    /// # Safety
-    /// `imported` must be null or a drawing in the current plan. It must outlive
-    /// every use of this source.
-    unsafe fn new(imported: *mut Json) -> Self {
-        let mut source = Self::empty();
-        if !imported.is_null() {
-            source.imported = imported;
-            source.layers = OwnedTree::new(ARRAY);
-            source.options = OwnedTree::new(OBJECT);
-            if !source.list_layers() {
-                source.segments.too_many = true;
-                return source;
+    fn hide_converted(&self, mut placed: PlanEdit) {
+        placed.ensure_array(c"hidden");
+        for name in self.rows.names() {
+            if !layer_hidden(self.options.view(), name) && !layer_hidden(placed.view(), name) {
+                placed
+                    .field(c"hidden")
+                    .append_owned(json::Owned::text(name));
             }
         }
-        source.collect();
-        source
     }
+}
 
-    /// Start with the visible layers, or only those named as walls if any.
-    /// Returns false when the drawing has too many.
-    ///
-    /// # Safety
-    /// The drawing must still belong to the current plan.
-    unsafe fn list_layers(&mut self) -> bool {
-        let data = cad_source_data(plan(), self.imported);
-        let layers = get(data, c"layers".as_ptr().cast_mut());
-        if count(layers) > IMPORT_LAYER_LIMIT {
-            return false;
-        }
-        let counts = layer_paths(
-            PlanRef::from_raw(layers),
-            PlanRef::from_raw(data).field(c"shapes"),
-        );
-        let mut prefer = false;
-        for (i, &n) in (0..).zip(&counts) {
-            if n == 0 {
-                continue;
-            }
-            let l = push(self.layers.0, copy(at(layers, i)));
-            setnum(l, c"count".as_ptr().cast_mut(), f64::from(n));
-            let name = PlanRef::from_raw(l).text(c"name");
-            if wall_layer(name) && !cad_layer_hidden(self.imported, name.as_ptr().cast_mut()) {
-                prefer = true;
-            }
-        }
-        let hidden = put(self.options.0, c"hidden".as_ptr().cast_mut(), node(ARRAY));
-        for layer in PlanRef::from_raw(self.layers.0).children() {
-            let name = layer.text(c"name");
-            let text = name.as_ptr().cast_mut();
-            if cad_layer_hidden(self.imported, text) || (prefer && !wall_layer(name)) {
-                push(hidden, string_value(text));
-            }
-        }
-        true
-    }
-
-    /// # Safety
-    /// The drawing must still belong to the current plan.
-    unsafe fn collect(&mut self) {
-        self.segments = if self.imported.is_null() {
-            selected_segments()
-        } else {
-            imported_segments(
-                PlanRef::from_raw(plan()),
-                PlanRef::from_raw(self.imported),
-                PlanRef::from_raw(self.options.0),
-            )
-        };
-    }
-
-    /// Hide the layers that were converted.
-    ///
-    /// # Safety
-    /// The drawing must still belong to the current plan, with no borrow of it
-    /// in use.
-    unsafe fn hide_layers(&self) {
-        if self.imported.is_null() {
-            return;
-        }
-        let hidden = ensure(self.imported, c"hidden".as_ptr().cast_mut(), ARRAY);
-        for layer in PlanRef::from_raw(self.layers.0).children() {
-            let name = layer.text(c"name").as_ptr().cast_mut();
-            if !cad_layer_hidden(self.options.0, name) && !cad_layer_hidden(self.imported, name) {
-                push(hidden, string_value(name));
-            }
-        }
-    }
+fn import_visible(drawing: PlanRef, placed: PlanRef) -> bool {
+    !placed.is_null() && on_level(placed, drawing) && !imported_source(drawing, placed).is_null()
 }
 
 /// Use the regular wall command so intersections split at crossings and
@@ -921,46 +862,197 @@ pub unsafe extern "C" fn walls_from_cad(
         shortest: min_length,
         gap,
     };
-    let drawing = here(app().sel.get()) && !cad_source_data(plan(), app().sel.get()).is_null();
-    let source = LineSource::new(if drawing { app().sel.get() } else { null_mut() });
-    add_traces(source.segments.trace(&options).as_deref())
+    if !on_editor_thread() {
+        return 0;
+    }
+    // SAFETY: collect all input without holding a row across any edits.
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let row = drawing.field(c"cadImports").resolve_child(app().sel.get());
+    let segments = if import_visible(drawing, row) {
+        let Some(settings) = WallLayers::read(drawing, row) else {
+            return -1;
+        };
+        imported_segments(drawing, row, settings.options.view())
+    } else {
+        selected_segments(drawing)
+    };
+    unsafe { add_traces(segments.trace(&options).as_deref()) }
 }
 
-/// The state behind the conversion dialog. Its callbacks borrow it only
-/// between calls that can run a message loop.
+struct TraceSources {
+    selected: Vec<DrawingRow>,
+    imports: Vec<(CString, DrawingRow)>,
+}
+
+impl TraceSources {
+    fn read(drawing: PlanRef) -> Option<(Self, json::Owned, CString)> {
+        let selected_rows = selected_paths(drawing)
+            .filter_map(|row| DrawingRow::capture(drawing, c"cadShapes", row.as_ptr().cast_mut()))
+            .collect::<Vec<_>>();
+        let mut imports = Vec::new();
+        let mut rows = json::Owned::empty_array();
+        let mut add = |id: &CStr, name: &CStr| {
+            let mut item = json::Owned::empty_object();
+            item.edit().set_text(c"id", id);
+            item.edit().set_text(c"name", name);
+            rows.edit().append_owned(item);
+        };
+        let mut initial = None;
+        if !selected_rows.is_empty() {
+            add(c"_selection", c"Selected CAD objects");
+            initial = Some(c"_selection".to_owned());
+        }
+        for row in drawing
+            .field(c"cadImports")
+            .children()
+            .filter(|row| import_visible(drawing, *row))
+        {
+            let raw = row.as_ptr().cast_mut();
+            let target = DrawingRow::capture(drawing, c"cadImports", raw)?;
+            imports.push((row.id().to_owned(), target));
+            add(row.id(), row.text(c"name"));
+            if initial.is_none() || selected(raw) {
+                initial = Some(row.id().to_owned());
+            }
+        }
+        Some((
+            Self {
+                selected: selected_rows,
+                imports,
+            },
+            rows,
+            initial?,
+        ))
+    }
+
+    fn selection_current(&self, plan: PlanRef) -> bool {
+        let mut current = selected_paths(plan);
+        let rows = plan.field(c"cadShapes");
+        self.selected.iter().all(|record| {
+            let Some(index) = record.locate(plan) else {
+                return false;
+            };
+            current
+                .next()
+                .is_some_and(|row| row.same_node(rows.at(index)))
+        }) && current.next().is_none()
+    }
+
+    fn source(&self, plan: PlanRef, key: &CStr) -> Option<LineSource> {
+        let mut source = LineSource {
+            key: key.to_owned(),
+            placement: None,
+            layers: None,
+            segments: Rc::default(),
+            cache: None,
+        };
+        if key == c"_selection" && !self.selected.is_empty() {
+            if !self.selection_current(plan) {
+                return None;
+            }
+            source.segments = Rc::new(selected_segments(plan));
+        } else {
+            let &(_, row) = self.imports.iter().find(|(id, _)| id.as_c_str() == key)?;
+            let imported = plan.field(c"cadImports").at(row.locate(plan)?);
+            if !import_visible(plan, imported) {
+                return None;
+            }
+            source.placement = Some((row, imported_source(plan, imported).stamp(0)));
+            source.layers = WallLayers::read(plan, imported);
+            source.rebuild(plan, imported);
+        }
+        Some(source)
+    }
+}
+
+type Traces = Option<Rc<[WallTrace]>>;
+
+struct LineSource {
+    key: CString,
+    placement: Option<(DrawingRow, u64)>,
+    layers: Option<WallLayers>,
+    segments: Rc<Segments>,
+    cache: Option<(u64, Traces)>,
+}
+
+impl LineSource {
+    fn locate(&self, plan: PlanRef) -> Option<i32> {
+        let (target, stamp) = self.placement?;
+        let index = target.locate(plan)?;
+        let row = plan.field(c"cadImports").at(index);
+        (imported_source(plan, row).stamp(0) == stamp).then_some(index)
+    }
+
+    fn rebuild(&mut self, plan: PlanRef, row: PlanRef) {
+        self.segments = Rc::new(match &self.layers {
+            Some(layers) => imported_segments(plan, row, layers.options.view()),
+            None => Segments {
+                too_many: true,
+                ..Default::default()
+            },
+        });
+        self.cache = None;
+    }
+
+    fn compute(&mut self, options: PlanRef) -> Traces {
+        let stamp = options.stamp(0);
+        if let Some((key, result)) = &self.cache {
+            if *key == stamp {
+                return result.clone();
+            }
+        }
+        let result = self.segments.trace(&trace_options(options)).map(Rc::from);
+        self.cache = Some((stamp, result.clone()));
+        result
+    }
+}
+
 struct Conversion {
-    draft: *mut Json,
-    source: LineSource,
-    /// `None` when the source or the result is too large.
-    walls: Option<Vec<WallTrace>>,
-    /// The options behind `walls`, or zero when they are out of date.
-    stamp: u64,
+    mark: DrawingMark,
+    view: ViewMark,
+    initial: json::Owned,
+    choices: TraceSources,
+    source: RefCell<LineSource>,
+    busy: Cell<bool>,
 }
 
 impl Conversion {
-    /// # Safety
-    /// `key` must be terminated text, and the current plan must be unchanged
-    /// since the source was read.
-    unsafe fn configure_source(&mut self, key: *mut i8) {
-        let o = find_id(get(plan(), c"cadImports".as_ptr().cast_mut()), key);
-        let unread = o.is_null() && self.source.segments.lines.is_empty();
-        if (o != self.source.imported || unread) && (o.is_null() || here(o)) {
-            self.source = LineSource::new(o);
-            self.stamp = 0;
-        }
+    fn current(&self) -> bool {
+        self.mark.current() && self.view.current()
     }
 
-    /// # Safety
-    /// `opts` must be a live tree, with the plan as for `configure_source`.
-    unsafe fn compute(&mut self, opts: *mut Json) {
-        self.configure_source(text(opts, c"source".as_ptr().cast_mut()));
-        let stamp = json_stamp(0, opts);
-        if stamp != 0 && self.stamp == stamp {
+    fn configure(&self, plan: PlanRef, key: &CStr) -> Option<()> {
+        if !self.mark.matches(plan) {
+            return None;
+        }
+        let mut source = self.source.try_borrow_mut().ok()?;
+        if source.key.as_c_str() != key {
+            *source = self.choices.source(plan, key)?;
+        }
+        Some(())
+    }
+
+    fn layer_form(&self) -> Option<LayerForm> {
+        let source = self.source.try_borrow().ok()?;
+        let layers = source.layers.as_ref()?;
+        Some(layers.rows.form(CadMapping::Walls, layers.options.view()))
+    }
+
+    fn update_layers(&self, plan: PlanRef, key: &CStr, form: LayerForm) {
+        let Ok(mut source) = self.source.try_borrow_mut() else {
+            return;
+        };
+        if source.key.as_c_str() != key {
             return;
         }
-        self.stamp = stamp;
-        let options = trace_options(PlanRef::from_raw(opts));
-        self.walls = self.source.segments.trace(&options);
+        let Some(index) = source.locate(plan) else {
+            return;
+        };
+        let Some(layers) = &mut source.layers else {
+            return;
+        };
+        form.apply(layers.options.edit());
+        source.rebuild(plan, plan.field(c"cadImports").at(index));
     }
 }
 
@@ -982,53 +1074,67 @@ fn trace_options(opts: PlanRef) -> TraceOptions {
     }
 }
 
-/// # Safety
-/// `ctx` must be the `Conversion` paired with this callback.
-unsafe extern "C" fn trace_controls(h: *mut c_void, changes: *mut Json, ctx: *mut c_void) {
-    let c = ctx.cast::<Conversion>();
-    let draft = (*c).draft;
-    let source = c"source".as_ptr().cast_mut();
-    let key = if get(changes, source).is_null() {
-        text(draft, source)
-    } else {
-        text(changes, source)
+/// The inspector checks the edit window and ticket before any changes.
+/// Opening the layer dialog can repaint the preview on this same thread.
+extern "C" fn trace_controls(h: *mut c_void, changes: *mut Json, ctx: *mut c_void) {
+    let Some(state) = InspectorContext::<Conversion>::lookup(ctx) else {
+        return;
     };
-    let (imported, layers, options) = {
-        // SAFETY: the dialog runs on this thread and nothing else has a borrow.
-        let c = &mut *c;
-        c.configure_source(key);
-        let s = &c.source;
-        (s.imported, s.layers.0, s.options.0)
+    let Some(ui) = InspectorUpdate::for_edit(h, changes, ctx) else {
+        return;
     };
-    // The layer dialog runs a message loop, which can repaint the preview from
-    // the same context. Borrow the conversion again only after it returns.
-    if flag(changes, c"_layers".as_ptr().cast_mut())
-        && !imported.is_null()
-        && edit_import_layers(h, layers, null_mut(), options, CAD_MAP_WALLS)
-    {
-        let c = &mut *c;
-        c.source.collect();
-        c.stamp = 0;
-    }
-    let mut page = [0u16; 64];
-    GetDlgItemTextW(h, 12, page.as_mut_ptr(), page.len() as i32);
-    if !page.starts_with(&utf16::<7>("Source")) {
+    if !state.current() || state.busy.get() {
         return;
     }
-    let changed_mode = !get(changes, c"mode".as_ptr().cast_mut()).is_null();
-    let pairs = !centerlines(PlanRef::from_raw(if changed_mode {
-        changes
-    } else {
-        draft
-    }));
-    let source = &(*c).source;
-    let layered = count(source.layers.0) > 0;
-    let drawing = !source.imported.is_null();
-    EnableWindow(GetDlgItem(h, 301), i32::from(layered));
-    EnableWindow(GetDlgItem(h, 303), i32::from(!pairs));
-    EnableWindow(GetDlgItem(h, 304), i32::from(pairs));
-    EnableWindow(GetDlgItem(h, 305), i32::from(pairs));
-    EnableWindow(GetDlgItem(h, 307), i32::from(drawing));
+    let _dispatch = TemporaryCell::new(&state.busy, true);
+    let Some(draft) = ui.draft(state.initial.view()) else {
+        return;
+    };
+    let options = draft.view();
+    let key = options.text(c"source");
+    let layers = ui
+        .edit(|edit| edit.view().flag(c"_layers"))
+        .unwrap_or(false);
+    // SAFETY: the drawing belongs to this editor. Only owned linework
+    // and layer choices escape the short read before running the child.
+    if state
+        .configure(unsafe { PlanRef::from_raw(plan()) }, key)
+        .is_none()
+    {
+        return;
+    }
+    if layers && ui.active() && state.current() {
+        if let Some(form) = state.layer_form() {
+            // SAFETY: the parent inspector and its registration are active.
+            if let Some(form) = unsafe { form.run(h) } {
+                if state.current() && ui.active() {
+                    // SAFETY: reacquire the drawing after modal callbacks.
+                    state.update_layers(unsafe { PlanRef::from_raw(plan()) }, key, form);
+                }
+            }
+        }
+    }
+    if !ui.on_page(wide_str!("Source")) || !state.current() {
+        return;
+    }
+    let (layered, drawing) = {
+        let Ok(source) = state.source.try_borrow() else {
+            return;
+        };
+        (
+            source
+                .layers
+                .as_ref()
+                .is_some_and(|layers| layers.rows.names().next().is_some()),
+            source.placement.is_some(),
+        )
+    };
+    let pairs = !centerlines(options);
+    ui.enable_input(c"_layers", layered);
+    ui.enable_input(c"thickness", !pairs);
+    ui.enable_input(c"min", pairs);
+    ui.enable_input(c"max", pairs);
+    ui.enable_input(c"hide", drawing);
 }
 
 fn preview_tip(pos: V, offset: V, zoom: f64) -> tagPOINT {
@@ -1050,93 +1156,122 @@ fn trace_caption(n: Option<usize>, centerlines: bool, total: &str) -> String {
     }
 }
 
-/// # Safety
-/// `ctx` must be the `Conversion` paired with this callback, and `dc` a device
-/// context.
-unsafe extern "C" fn trace_preview(
-    dc: *mut c_void,
+fn paint_traces(
+    canvas: &mut SavedDc,
     mut rect: tagRECT,
-    draft: *mut Json,
-    ctx: *mut c_void,
+    lines: &[WallTrace],
+    walls: &[WallTrace],
+    caption: &[u16],
 ) {
-    // SAFETY: painting runs on the dialog's thread, and nothing below sends a
-    // message that could reach the other callback.
-    let c = &mut *ctx.cast::<Conversion>();
-    c.compute(draft);
-    FillRect(dc, &mut rect, GetSysColorBrush(5));
-    SetBkMode(dc, 1);
-    SetTextColor(dc, GetSysColor(8));
-    let mut tm = tagTEXTMETRICW::default();
-    GetTextMetricsW(dc, &mut tm);
+    canvas.clear_window(rect);
     let mut message = rect;
-    rect.bottom -= 3 * (tm.tmHeight + 3);
+    rect.bottom = rect
+        .bottom
+        .saturating_sub(canvas.text_height().saturating_add(3).saturating_mul(3));
     message.top = rect.bottom;
-    let lines = &c.source.segments.lines;
-    let walls = c.walls.as_deref().unwrap_or_default();
-    let mut size = [0i8; 64];
-    let total = walls.iter().map(|w| dist(w.a, w.b)).sum();
-    plan_length(size.as_mut_ptr(), total, plan());
-    let caption = trace_caption(
-        c.walls.as_ref().map(Vec::len),
-        centerlines(PlanRef::from_raw(draft)),
-        &CStr::from_ptr(size.as_ptr()).to_string_lossy(),
-    );
-    let mut caption: Vec<u16> = caption.encode_utf16().chain([0]).collect();
-    DrawTextW(dc, caption.as_mut_ptr(), -1, &mut message, (1 | 2048) | 16);
+    canvas.wrapped_caption(message, caption);
     let mut b = Bounds::default();
     for w in lines {
-        include(&mut b, w.a);
-        include(&mut b, w.b);
+        grow(&mut b, w.a);
+        grow(&mut b, w.b);
     }
-    if !b.valid || rect.right - rect.left < 30 || rect.bottom - rect.top < 30 {
+    let width = rect.right.saturating_sub(rect.left);
+    let height = rect.bottom.saturating_sub(rect.top);
+    if !b.valid || width < 30 || height < 30 || !canvas.clip(rect) {
         return;
     }
-    let save = SaveDC(dc);
-    IntersectClipRect(dc, rect.left, rect.top, rect.right, rect.bottom);
     let size = sub(b.hi, b.lo);
-    let zoom = (f64::from(rect.right - rect.left - 28) / size.x.max(1.0))
-        .min(f64::from(rect.bottom - rect.top - 28) / size.y.max(1.0));
+    let zoom =
+        (f64::from(width - 28) / size.x.max(1.)).min(f64::from(height - 28) / size.y.max(1.));
     let offset = sub(
         v(
-            f64::from(rect.right + rect.left) * 0.5,
-            f64::from(rect.bottom + rect.top) * 0.5,
+            (f64::from(rect.right) + f64::from(rect.left)) * 0.5,
+            (f64::from(rect.bottom) + f64::from(rect.top)) * 0.5,
         ),
         mul(add(b.hi, b.lo), zoom * 0.5),
     );
-    SelectObject(dc, GetStockObject(19));
-    SetDCPenColor(dc, GetSysColor(17));
+    let gray = canvas.gray_text();
     for w in lines {
-        let a = preview_tip(w.a, offset, zoom);
-        let end = preview_tip(w.b, offset, zoom);
-        MoveToEx(dc, a.x, a.y, null_mut());
-        LineTo(dc, end.x, end.y);
+        canvas.line(
+            preview_tip(w.a, offset, zoom),
+            preview_tip(w.b, offset, zoom),
+            gray,
+        );
     }
-    SelectObject(dc, GetStockObject(18));
-    SetDCPenColor(dc, u32::from_le_bytes([47, 125, 225, 0]));
-    SetDCBrushColor(dc, u32::from_le_bytes([162, 197, 242, 0]));
     for w in walls {
         let side = mul(perp(unit(sub(w.b, w.a))), w.thickness * 0.5);
-        let mut q = [
+        let q = [
             add(w.a, side),
             add(w.b, side),
             sub(w.b, side),
             sub(w.a, side),
         ]
         .map(|p| preview_tip(p, offset, zoom));
-        Polygon(dc, q.as_mut_ptr(), q.len() as i32);
-    }
-    if save != 0 {
-        RestoreDC(dc, save);
+        canvas.polygon(
+            &q,
+            u32::from_le_bytes([47, 125, 225, 0]),
+            u32::from_le_bytes([162, 197, 242, 0]),
+        );
     }
 }
 
+/// # Safety
+/// The inspector supplies a live preview DC and a read-only draft. Its
+/// opaque ticket is checked before accessing any dialog state.
+unsafe extern "C" fn trace_preview(
+    dc: *mut c_void,
+    rect: tagRECT,
+    draft: *mut Json,
+    ctx: *mut c_void,
+) {
+    let Some(state) = InspectorContext::<Conversion>::lookup(ctx) else {
+        return;
+    };
+    if !state.current() {
+        return;
+    }
+    // SAFETY: read the draft and live drawing synchronously. Neither
+    // the drawing nor a borrow of the source cache crosses GDI calls.
+    let (drawing, options) = unsafe { (PlanRef::from_raw(plan()), PlanRef::from_raw(draft)) };
+    if state.configure(drawing, options.text(c"source")).is_none() {
+        return;
+    }
+    let (segments, traces) = {
+        let Ok(mut source) = state.source.try_borrow_mut() else {
+            return;
+        };
+        (source.segments.clone(), source.compute(options))
+    };
+    let walls = traces.as_deref().unwrap_or_default();
+    let total = walls.iter().map(|wall| dist(wall.a, wall.b)).sum();
+    let caption = trace_caption(
+        traces.as_ref().map(|walls| walls.len()),
+        centerlines(options),
+        &plan_length_text(drawing, total),
+    );
+    let caption: Vec<u16> = caption.encode_utf16().chain([0]).collect();
+    // SAFETY: the inspector retains the DC until we return. SaveDC
+    // also protects early returns when clipping or drawing fails.
+    let Some(mut canvas) = (unsafe { SavedDc::save(dc) }) else {
+        return;
+    };
+    paint_traces(&mut canvas, rect, &segments.lines, walls, &caption);
+}
+
+/// # Safety
+/// The editor's current drawing must be readable during this query.
 #[no_mangle]
 pub unsafe extern "C" fn cad_walls_available() -> bool {
-    let items = get(plan(), c"cadImports".as_ptr().cast_mut());
-    (0..count(items)).any(|i| {
-        let o = at(items, i);
-        here(o) && !cad_source_data(plan(), o).is_null()
-    }) || (0..selection_count()).any(|i| traceable(selected_at(i)))
+    if !on_editor_thread() {
+        return false;
+    }
+    // SAFETY: no UI calls or drawing changes during this scan.
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    drawing
+        .field(c"cadImports")
+        .children()
+        .any(|row| import_visible(drawing, row))
+        || selected_paths(drawing).next().is_some()
 }
 
 /// Dialog choices kept for the next conversion in this session.
@@ -1162,251 +1297,233 @@ thread_local! {
     };
 }
 
+fn conversion_controls(sources: json::Owned) -> InspectorFields {
+    let mut fields = InspectorFields::default();
+    fields
+        .add(wide_str!("Source"), c"source", wide_str!("Drawing"), CHOICE)
+        .items(sources);
+    fields
+        .add(
+            wide_str!("Source"),
+            c"_layers",
+            wide_str!("Layers with wall lines"),
+            ACTION_FIELD,
+        )
+        .options(c"Select Layers...");
+    fields
+        .add(wide_str!("Source"), c"mode", wide_str!("Lines are"), CHOICE)
+        .options(c"pairs=Wall faces (double lines)|centerlines=Centerlines (single lines)");
+    fields
+        .add(
+            wide_str!("Source"),
+            c"thickness",
+            wide_str!("Centerline wall thickness"),
+            POSITIVE,
+        )
+        .range(6., 0.5f64, 48.);
+    fields
+        .add(
+            wide_str!("Source"),
+            c"min",
+            wide_str!("Thinnest wall"),
+            POSITIVE,
+        )
+        .range(2., 0.5f64, 48.);
+    fields
+        .add(
+            wide_str!("Source"),
+            c"max",
+            wide_str!("Thickest wall"),
+            POSITIVE,
+        )
+        .range(16., 1., 60.);
+    fields
+        .add(
+            wide_str!("Source"),
+            c"gap",
+            wide_str!("Close gaps up to"),
+            DISTANCE,
+        )
+        .range(0., 0., 1200.);
+    fields.add(
+        wide_str!("Source"),
+        c"hide",
+        wide_str!("Hide converted drawing layers"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Options"),
+            c"join",
+            wide_str!("Join tolerance"),
+            DISTANCE,
+        )
+        .range(1., 0., 120.);
+    fields
+        .add(
+            wide_str!("Options"),
+            c"length",
+            wide_str!("Minimum wall length"),
+            POSITIVE,
+        )
+        .range(6., 1., 120000.);
+    fields
+        .add(
+            wide_str!("Options"),
+            c"_note",
+            wide_str!("Door and window gaps"),
+            READ_FIELD,
+        )
+        .options(c"Set the gap to zero to keep openings.");
+    fields
+        .add(
+            wide_str!("Options"),
+            c"_limit",
+            wide_str!("Limits"),
+            READ_FIELD,
+        )
+        .options(c"16,384 segments and 4,096 walls per conversion.");
+    fields
+}
+
+impl LastChoices {
+    fn draft(self, initial: &CStr, drawing: PlanRef) -> json::Owned {
+        let mut draft = json::Owned::empty_object();
+        let mut row = draft.edit();
+        row.set_text(c"source", initial);
+        row.set_text(
+            c"mode",
+            if self.single {
+                c"centerlines"
+            } else {
+                c"pairs"
+            },
+        );
+        row.set_number(
+            c"thickness",
+            clamp(
+                drawing.settings().number(c"exteriorWallThickness", 6.),
+                0.5,
+                48.,
+            ),
+        );
+        row.set_number(c"min", self.minimum);
+        row.set_number(c"max", self.maximum);
+        row.set_number(c"join", 1.);
+        row.set_number(c"length", 6.);
+        row.set_number(c"gap", self.gap);
+        row.set_flag(c"hide", self.hide);
+        draft
+    }
+    fn read(options: PlanRef) -> Self {
+        Self {
+            single: centerlines(options),
+            minimum: options.num(c"min"),
+            maximum: options.num(c"max"),
+            gap: options.num(c"gap"),
+            hide: options.flag(c"hide"),
+        }
+    }
+}
+
+/// # Safety
+/// Called by the editor with no outstanding references into the live
+/// drawing. The command may open nested windows or roll back a change.
 #[no_mangle]
 pub unsafe extern "C" fn convert_cad_walls() -> bool {
-    let mut last = LAST.get();
-    let items = get(plan(), c"cadImports".as_ptr().cast_mut());
-    // Both trees outlive the dialog which borrows them.
-    let sources_tree = OwnedTree::new(ARRAY);
-    let sources = sources_tree.0;
-    let mut initial: *mut i8 = null_mut();
-    let add_source = |key: *mut i8, name: *mut i8| {
-        let entry = push(sources, node(OBJECT));
-        setstr(entry, c"id".as_ptr().cast_mut(), key);
-        setstr(entry, c"name".as_ptr().cast_mut(), name);
-        id(entry)
-    };
-    if (0..selection_count()).any(|i| traceable(selected_at(i))) {
-        initial = add_source(
-            c"_selection".as_ptr().cast_mut(),
-            c"Selected CAD objects".as_ptr().cast_mut(),
-        );
-    }
-    for i in 0..count(items) {
-        let o = at(items, i);
-        if !here(o) || cad_source_data(plan(), o).is_null() {
-            continue;
-        }
-        add_source(id(o), text(o, c"name".as_ptr().cast_mut()));
-        if initial.is_null() || selected(o) {
-            initial = id(o);
-        }
-    }
-    if initial.is_null() {
-        notice(wide_ptr!(
-            "Import a drawing on this floor or select CAD lines and polylines to convert."
-        ));
+    let Some(mark) = DrawingMark::capture() else {
         return false;
-    }
-    let draft_tree = OwnedTree::new(OBJECT);
-    let draft = draft_tree.0;
-    setstr(draft, c"source".as_ptr().cast_mut(), initial);
-    setstr(
-        draft,
-        c"mode".as_ptr().cast_mut(),
-        if (last.single as i32) != 0 {
-            c"centerlines".as_ptr().cast_mut()
-        } else {
-            c"pairs".as_ptr().cast_mut()
-        },
-    );
-    setnum(
-        draft,
-        c"thickness".as_ptr().cast_mut(),
-        clamp(
-            number(
-                settings(plan()),
-                c"exteriorWallThickness".as_ptr().cast_mut(),
-                6.0f64,
-            ),
-            0.5f64,
-            48.0f64,
-        ),
-    );
-    setnum(draft, c"min".as_ptr().cast_mut(), last.minimum);
-    setnum(draft, c"max".as_ptr().cast_mut(), last.maximum);
-    setnum(draft, c"join".as_ptr().cast_mut(), 1.0f64);
-    setnum(draft, c"length".as_ptr().cast_mut(), 6.0f64);
-    setnum(draft, c"gap".as_ptr().cast_mut(), last.gap);
-    setbool(draft, c"hide".as_ptr().cast_mut(), last.hide);
-    let mut fields: [Setting; 12] = [
-        Setting {
-            page: wide_ptr!("Source"),
-            path: c"source".as_ptr().cast_mut(),
-            label: wide_ptr!("Drawing"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: sources,
-        },
-        Setting {
-            page: wide_ptr!("Source"),
-            path: c"_layers".as_ptr().cast_mut(),
-            label: wide_ptr!("Layers with wall lines"),
-            type_: ACTION_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"Select Layers...".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Source"),
-            path: c"mode".as_ptr().cast_mut(),
-            label: wide_ptr!("Lines are"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"pairs=Wall faces (double lines)|centerlines=Centerlines (single lines)"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Source"),
-            path: c"thickness".as_ptr().cast_mut(),
-            label: wide_ptr!("Centerline wall thickness"),
-            type_: POSITIVE,
-            initial: 6.0f64,
-            min: 0.5f64,
-            max: 48.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Source"),
-            path: c"min".as_ptr().cast_mut(),
-            label: wide_ptr!("Thinnest wall"),
-            type_: POSITIVE,
-            initial: 2.0f64,
-            min: 0.5f64,
-            max: 48.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Source"),
-            path: c"max".as_ptr().cast_mut(),
-            label: wide_ptr!("Thickest wall"),
-            type_: POSITIVE,
-            initial: 16.0f64,
-            min: 1.0f64,
-            max: 60.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Source"),
-            path: c"gap".as_ptr().cast_mut(),
-            label: wide_ptr!("Close gaps up to"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 1200.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Source"),
-            path: c"hide".as_ptr().cast_mut(),
-            label: wide_ptr!("Hide converted drawing layers"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Options"),
-            path: c"join".as_ptr().cast_mut(),
-            label: wide_ptr!("Join tolerance"),
-            type_: DISTANCE,
-            initial: 1.0f64,
-            min: 0.0f64,
-            max: 120.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Options"),
-            path: c"length".as_ptr().cast_mut(),
-            label: wide_ptr!("Minimum wall length"),
-            type_: POSITIVE,
-            initial: 6.0f64,
-            min: 1.0f64,
-            max: 120000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Options"),
-            path: c"_note".as_ptr().cast_mut(),
-            label: wide_ptr!("Door and window gaps"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"Set the gap to zero to keep openings.".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Options"),
-            path: c"_limit".as_ptr().cast_mut(),
-            label: wide_ptr!("Limits"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"16,384 segments and 4,096 walls per conversion."
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-    ];
-    let mut c = Conversion {
-        draft,
-        source: LineSource::empty(),
-        walls: Some(Vec::new()),
-        stamp: 0,
     };
-    c.configure_source(initial);
-    let context = &raw mut c;
-    let mut ui = Inspector {
-        title: wide_ptr!("Convert CAD to Walls"),
-        target: draft,
-        fields: fields.as_mut_ptr(),
-        count: fields.len() as i32,
+    // SAFETY: gather only owned choices, linework and identities before
+    // dispatching messages. No reference into a CAD file stays live.
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some((choices, sources, key)) = TraceSources::read(drawing) else {
+        unsafe {
+            notice(wide_ptr!(
+                "Import a drawing on this floor or select CAD lines and polylines to convert."
+            ))
+        };
+        return false;
+    };
+    let Some(source) = choices.source(drawing, &key) else {
+        return false;
+    };
+    let initial = LAST.get().draft(&key, drawing);
+    let Some(mut draft) = initial.view().duplicate() else {
+        return false;
+    };
+    let state = Rc::new(Conversion {
+        mark,
+        view: ViewMark::capture(),
+        initial,
+        choices,
+        source: RefCell::new(source),
+        busy: Cell::new(false),
+    });
+    let Some(registration) = InspectorContext::register(state.clone()) else {
+        return false;
+    };
+    let ui = Inspector {
         owner: app().main.get(),
-        context: context.cast(),
+        context: registration.token(),
         on_edit: Some(trace_controls),
         diagram: Some(trace_preview),
         ..Default::default()
     };
-    if !inspect_settings(&mut ui) {
+    let mut fields = conversion_controls(sources);
+    // SAFETY: fields, draft and registration outlive both callbacks.
+    let accepted = unsafe { fields.edit_using(wide_str!("Convert CAD to Walls"), &mut draft, ui) };
+    std::mem::drop(registration);
+    if !accepted || !state.current() {
         return false;
     }
-    // SAFETY: the dialog has closed, so its callbacks no longer use this.
-    let c = &mut *context;
-    let options = PlanRef::from_raw(draft);
-    last.single = centerlines(options);
-    last.minimum = options.num(c"min");
-    last.maximum = options.num(c"max");
-    last.gap = options.num(c"gap");
-    last.hide = options.flag(c"hide");
-    LAST.set(last);
-    c.compute(draft);
-    let added = add_traces(c.walls.as_deref());
-    if added > 0 {
-        if last.hide {
-            c.source.hide_layers();
+    let options = draft.view();
+    // SAFETY: reacquire only after confirming the document, view and floor.
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    if state.configure(drawing, options.text(c"source")).is_none() {
+        return false;
+    }
+    let Ok(state) = Rc::try_unwrap(state) else {
+        return false;
+    };
+    let mut source = state.source.into_inner();
+    if source.placement.is_some() {
+        if source.locate(drawing).is_none() {
+            return false;
         }
-        select_one(null_mut());
-    } else if added < 0 {
-        notice(wide_ptr!(
-            "This conversion is too large. Select fewer layers or lines."
-        ));
-    } else if c.walls.as_ref().is_some_and(|walls| !walls.is_empty()) {
-        notice(wide_ptr!(
-            "The selected lines are already covered by walls."
-        ));
+    } else if !state.choices.selection_current(drawing) {
+        return false;
+    }
+    let last = LastChoices::read(options);
+    LAST.set(last);
+    let walls = source.compute(options);
+    // SAFETY: only the detached traces are used while changing the plan.
+    let added = unsafe { add_traces(walls.as_deref()) };
+    if added > 0 {
+        if !mark.current() || !state.view.current() {
+            return true;
+        }
+        if last.hide {
+            if let Some(layers) = &source.layers {
+                // SAFETY: resolve the placement again and end the shared
+                // read before applying its selected layers, without callbacks.
+                if let Some(index) = source.locate(unsafe { PlanRef::from_raw(plan()) }) {
+                    let drawing = unsafe { PlanEdit::from_raw(plan()) };
+                    layers.hide_converted(drawing.into_field(c"cadImports").into_at(index));
+                }
+            }
+        }
+        unsafe { select_one(null_mut()) };
     } else {
-        notice(wide_ptr!(
-            "No walls found. Check the drawing, layers, line type and thickness range."
-        ));
+        let message = if added < 0 {
+            wide_ptr!("This conversion is too large. Select fewer layers or lines.")
+        } else if walls.as_ref().is_some_and(|walls| !walls.is_empty()) {
+            wide_ptr!("The selected lines are already covered by walls.")
+        } else {
+            wide_ptr!("No walls found. Check the drawing, layers, line type and thickness range.")
+        };
+        // SAFETY: the message is static and no plan references remain.
+        unsafe { notice(message) };
     }
     added > 0
 }

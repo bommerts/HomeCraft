@@ -22304,6 +22304,17 @@ static int check_trace_layers(HWND h) {
     SendMessageW(h, WM_COMMAND, IDOK, 0);
     return IDOK;
 }
+static int stale_wall_conversion(HWND h) {
+    inspector_page(h, L"Source");
+    app.doc.revision++;
+    return IDOK;
+}
+static int moved_wall_source(HWND h) {
+    inspector_page(h, L"Source");
+    Json *drawing = at(get(plan(), "cadImports"), 0);
+    setnum(drawing, "x", num(drawing, "x") + 12);
+    return IDOK;
+}
 static int check_trace_dialog(HWND h) {
     inspector_page(h, L"Source");
     CHECK(IsWindowEnabled(GetDlgItem(h, 301)) && IsWindowEnabled(GetDlgItem(h, 304)) &&
@@ -22385,6 +22396,13 @@ static void test_trace_faces(void) {
     CHECK(commit(&app.doc));
     select_one(NULL);
     expected_dialog = 207;
+    dialog_test = stale_wall_conversion;
+    CHECK(!convert_cad_walls() && !dialog_test && !count(get(p, "walls")));
+    double original_x = num(imp, "x");
+    dialog_test = moved_wall_source;
+    CHECK(!convert_cad_walls() && !dialog_test && !count(get(p, "walls")));
+    CLOSE_TO(num(imp, "x"), original_x + 12);
+    setnum(imp, "x", original_x);
     dialog_test = check_trace_dialog;
     edit_command(CAD_WALLS);
     CHECK(!dialog_test && count(get(p, "walls")) == 4 && cad_layer_hidden(imp, "A-WALL") &&
