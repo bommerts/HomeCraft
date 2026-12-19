@@ -787,7 +787,7 @@ pub unsafe extern "C" fn import_picture(
     };
     let extension = wcsrchr(path, 46);
     let decoded = if !extension.is_null() && _wcsicmp(extension, wide_ptr!(".svg")) == 0 {
-        svg_pixels(factory.ptr(), path, limit)
+        svg_pixels(factory.lend(), crate::files::wide_units(path), limit)
     } else {
         let mut decoder = null_mut();
         if ((*(*factory.ptr()).lpVtbl).CreateDecoderFromFilename)(

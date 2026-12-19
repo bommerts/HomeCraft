@@ -56,261 +56,551 @@ static iid_reader: _GUID = _GUID {
     Data3: 16533u16,
     Data4: [182u8, 61u8, 105u8, 254u8, 75u8, 13u8, 144u8, 48u8],
 };
-unsafe fn svg_length(s: *mut u16) -> f64 {
-    let mut end: *mut u16 = null_mut::<u16>();
-    let x: f64 = wcstod(s, &raw mut end);
-    if (end == s || !(x > 0.0f64) || !(fpclassify(2, 1, -1i32, -2i32, 0, x as f64) <= 0)) {
-        return 0.0f64;
+const MAX_SVG_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ELEMENTS: usize = 50_000;
+const MAX_ATTRIBUTES: usize = 300_000;
+
+// Only the numeric prefix is interpreted. Leave the unconsumed units
+// (including a non-ASCII suffix) in the caller's original slice.
+fn svg_number(units: &[u16]) -> Option<(f64, &[u16])> {
+    let prefix: Vec<_> = units
+        .iter()
+        .copied()
+        .take_while(|&u| u < 128)
+        .map(|u| u as u8)
+        .collect();
+    let text = std::ffi::CString::new(prefix).ok()?;
+    let (number, rest) = crate::units::numeric_prefix(&text)?;
+    let consumed = text.as_bytes().len().checked_sub(rest.len())?;
+    number
+        .is_finite()
+        .then_some((number, units.get(consumed..)?))
+}
+
+fn matches_ascii(units: &[u16], expected: &[u8]) -> bool {
+    units.len() == expected.len()
+        && units
+            .iter()
+            .zip(expected)
+            .all(|(&u, b)| u8::try_from(u).is_ok_and(|c| c.eq_ignore_ascii_case(b)))
+}
+
+fn svg_length(units: &[u16]) -> f64 {
+    let Some((x, mut suffix)) = svg_number(units) else {
+        return 0.;
+    };
+    if x <= 0. {
+        return 0.;
     }
-    while iswctype(*end, 8u16) != 0 {
-        end = end.add(1);
+    while let [9..=13 | 32, tail @ ..] = suffix {
+        suffix = tail;
     }
-    if (*end) == 0 || _wcsicmp(end, wide_ptr!("px")) == 0 {
+    if suffix.is_empty() || matches_ascii(suffix, b"px") {
         return x;
     }
-    if _wcsicmp(end, wide_ptr!("in")) == 0 {
-        return x * 96.0f64;
+    for (unit, scale) in [
+        (b"in", 96.),
+        (b"cm", 96. / 2.54),
+        (b"mm", 96. / 25.4),
+        (b"pt", 96. / 72.),
+        (b"pc", 16.),
+    ] {
+        if matches_ascii(suffix, unit) {
+            return x * scale;
+        }
     }
-    if _wcsicmp(end, wide_ptr!("cm")) == 0 {
-        return x * (96.0f64 / 2.54f64);
-    }
-    if _wcsicmp(end, wide_ptr!("mm")) == 0 {
-        return x * (96.0f64 / 25.4f64);
-    }
-    if _wcsicmp(end, wide_ptr!("pt")) == 0 {
-        return x * (96.0f64 / 72.0f64);
-    }
-    if _wcsicmp(end, wide_ptr!("pc")) == 0 {
-        return x * 16.0f64;
-    }
-    return 0.0f64;
+    0.
 }
 
-unsafe fn svg_box(mut s: *mut u16) -> V {
-    let mut values: [f64; 4] = [0.0; 4];
-    {
-        let mut i: i32 = 0;
-        while i < 4 {
-            {
-                {
-                    let place = &raw mut s;
-                    *place = (*place).offset(wcsspn(s, wide_ptr!(" \t\r\n,")) as isize);
-                    *place
-                };
-                let mut end: *mut u16 = null_mut::<u16>();
-                values[i as usize] = wcstod(s, &raw mut end);
-                if (end == s
-                    || !(fpclassify(2, 1, -1i32, -2i32, 0, values[i as usize] as f64) <= 0)
-                    || fabs(values[i as usize]) > 1000000000.0f64)
-                {
-                    return v(0.0f64, 0.0f64);
-                }
-                s = end;
-            }
-            i += 1;
+fn svg_box(mut units: &[u16]) -> Option<V> {
+    let mut values = [0.; 4];
+    for value in &mut values {
+        while let [9 | 10 | 13 | 32 | 44, tail @ ..] = units {
+            units = tail;
+        }
+        (*value, units) = svg_number(units)?;
+        if value.abs() > 1e9 {
+            return None;
         }
     }
-    return if values[2] > 0.0f64 && values[3] > 0.0f64 {
-        v(values[2], values[3])
-    } else {
-        v(0.0f64, 0.0f64)
-    };
+    (values[2] > 0. && values[3] > 0.).then_some(v(values[2], values[3]))
 }
 
-/* Read the outer drawing size before allocating any bitmap. Do not
-resolve external files, process DTDs, or load active content. */
+#[derive(Copy, Clone)]
+enum SvgAttribute {
+    Link,
+    Width,
+    Height,
+    ViewBox,
+    Other,
+}
 
-unsafe fn svg_viewport(src: *mut IStream, size: *mut D2D_SIZE_F) -> bool {
-    let mut reader: *mut IXmlReader = null_mut::<IXmlReader>();
-    if (CreateXmlReader(
-        &raw const iid_reader,
-        &raw mut reader as *mut *mut c_void,
-        null_mut::<IMalloc>(),
-    ) < 0)
-    {
-        return false;
+impl SvgAttribute {
+    fn classify(name: &[u16], root: bool) -> Self {
+        if matches_ascii(name, b"href") {
+            Self::Link
+        } else if !root {
+            Self::Other
+        } else if name.iter().copied().eq("width".encode_utf16()) {
+            Self::Width
+        } else if name.iter().copied().eq("height".encode_utf16()) {
+            Self::Height
+        } else if name.iter().copied().eq("viewBox".encode_utf16()) {
+            Self::ViewBox
+        } else {
+            Self::Other
+        }
     }
-    let mut valid: bool = (((*(*reader).lpVtbl).SetProperty)(
-        reader,
-        XmlReaderProperty_DtdProcessing as u32,
-        DtdProcessing_Prohibit as i64,
-    ) >= 0
-        && ((*(*reader).lpVtbl).SetProperty)(
-            reader,
-            XmlReaderProperty_MaxElementDepth as u32,
-            64i64,
-        ) >= 0
-        && ((*(*reader).lpVtbl).SetProperty)(reader, XmlReaderProperty_XmlResolver as u32, 0i64)
-            >= 0
-        && ((*(*reader).lpVtbl).SetInput)(reader, src as *mut IUnknown) >= 0);
-    let mut type_: i32 = 0;
-    let mut hr: i32 = 0;
-    let mut w: f64 = 0.0f64;
-    let mut h: f64 = 0.0f64;
-    let mut box_: V = V::default();
-    let mut elements: i32 = 0;
-    let mut attrs: i32 = 0;
-    'cycle1: while ((valid as i32) != 0 && {
-        let value = ((*(*reader).lpVtbl).Read)(reader, &raw mut type_);
-        hr = value;
-        value
-    } == 0)
-    {
-        if type_ == XmlNodeType_ProcessingInstruction || type_ == XmlNodeType_DocumentType {
-            valid = false;
-            break 'cycle1;
-        }
-        if type_ != XmlNodeType_Element {
-            {
-                continue 'cycle1;
-            }
-        }
-        let mut name: *mut u16 = null_mut::<u16>();
-        let mut value: *mut u16 = null_mut::<u16>();
-        if {
-            elements += 1;
-            elements
-        } > 50000
-            || ((*(*reader).lpVtbl).GetLocalName)(reader, &raw mut name, null_mut::<u32>()) < 0
-            || (elements == 1 && wcscmp(name, wide_ptr!("svg")) != 0)
-            || _wcsicmp(name, wide_ptr!("script")) == 0
-            || _wcsicmp(name, wide_ptr!("foreignObject")) == 0
+}
+
+#[derive(Default)]
+struct Viewport {
+    width: f64,
+    height: f64,
+    bounds: Option<V>,
+    elements: usize,
+    attributes: usize,
+}
+
+impl Viewport {
+    fn element(&mut self, name: &[u16]) -> Option<()> {
+        if self.elements >= MAX_ELEMENTS
+            || (self.elements == 0 && !name.iter().copied().eq("svg".encode_utf16()))
+            || matches_ascii(name, b"script")
+            || matches_ascii(name, b"foreignObject")
         {
-            valid = false;
-            break 'cycle1;
+            return None;
         }
-        hr = ((*(*reader).lpVtbl).MoveToFirstAttribute)(reader);
-        'cycle2: while hr == 0 {
-            if {
-                attrs += 1;
-                attrs
-            } > 300000
-                || ((*(*reader).lpVtbl).GetLocalName)(reader, &raw mut name, null_mut::<u32>()) < 0
-                || ((*(*reader).lpVtbl).GetValue)(reader, &raw mut value, null_mut::<u32>()) < 0
-            {
-                valid = false;
-                break 'cycle2;
-            }
-            if _wcsicmp(name, wide_ptr!("href")) == 0
-                && (*value.offset(wcsspn(value, wide_ptr!(" \t\r\n")) as isize) as i32) != 35
-            {
-                valid = false;
-                break 'cycle2;
-            }
-            if elements == 1 {
-                if wcscmp(name, wide_ptr!("width")) == 0 {
-                    w = svg_length(value);
-                } else if wcscmp(name, wide_ptr!("height")) == 0 {
-                    h = svg_length(value);
-                } else if wcscmp(name, wide_ptr!("viewBox")) == 0 {
-                    box_ = svg_box(value);
+        self.elements += 1;
+        Some(())
+    }
+
+    fn attribute(&mut self, kind: SvgAttribute, value: &[u16]) -> Option<()> {
+        if self.attributes >= MAX_ATTRIBUTES {
+            return None;
+        }
+        self.attributes += 1;
+        match kind {
+            SvgAttribute::Link => {
+                if value
+                    .iter()
+                    .copied()
+                    .find(|u| !matches!(u, 9 | 10 | 13 | 32))
+                    != Some(35)
+                {
+                    return None;
                 }
             }
-            hr = ((*(*reader).lpVtbl).MoveToNextAttribute)(reader);
+            SvgAttribute::Width => self.width = svg_length(value),
+            SvgAttribute::Height => self.height = svg_length(value),
+            SvgAttribute::ViewBox => self.bounds = svg_box(value),
+            SvgAttribute::Other => {}
         }
-        if hr < 0 || ((*(*reader).lpVtbl).MoveToElement)(reader) < 0 {
-            valid = false;
+        Some(())
+    }
+
+    fn finish(self) -> Option<D2D_SIZE_F> {
+        if self.elements == 0 {
+            return None;
         }
-    }
-    ((*(*reader).lpVtbl).Release)(reader);
-    if !valid || hr != 1 || elements == 0 {
-        return false;
-    }
-    if box_.x > 0.0f64 && box_.y > 0.0f64 {
-        if w == 0.0 {
-            w = if h != 0.0 {
-                ((h * box_.x) / box_.y)
-            } else {
-                box_.x
-            };
+        let (mut w, mut h) = (self.width, self.height);
+        if let Some(bounds) = self.bounds {
+            if w == 0. {
+                w = if h != 0. {
+                    h * bounds.x / bounds.y
+                } else {
+                    bounds.x
+                };
+            }
+            if h == 0. {
+                h = w * bounds.y / bounds.x;
+            }
         }
-        if h == 0.0 {
-            h = (w * box_.y) / box_.x;
+        if w == 0. {
+            w = 300.;
         }
+        if h == 0. {
+            h = 150.;
+        }
+        if !(0.001..=10_000_000.).contains(&w) || !(0.001..=10_000_000.).contains(&h) {
+            return None;
+        }
+        Some(D2D_SIZE_F {
+            width: w as f32,
+            height: h as f32,
+        })
     }
-    if w == 0.0 {
-        w = 300.0f64;
-    }
-    if h == 0.0 {
-        h = 150.0f64;
-    }
-    if (!(fpclassify(2, 1, -1i32, -2i32, 0, (w + h) as f64) <= 0)
-        || fmax(w, h) > 10000000.0f64
-        || fmin(w, h) < 0.001f64)
-    {
-        return false;
-    }
-    (*size).width = w as f32;
-    (*size).height = h as f32;
-    return (((*(*src).lpVtbl).Seek)(
-        src,
-        zeroed::<_LARGE_INTEGER>(),
-        STREAM_SEEK_SET as u32,
-        null_mut::<_ULARGE_INTEGER>(),
-    ) >= 0);
 }
 
-unsafe fn draw_vector(
-    bitmap: *mut IWICBitmap,
-    src: *mut IStream,
-    size: D2D_SIZE_F,
-    w: i32,
-    h: i32,
-    shift: f32,
-) -> bool {
-    let mut factory: *mut SvgFactory = null_mut::<SvgFactory>();
-    let mut t: *mut SvgTarget = null_mut::<SvgTarget>();
-    let mut target: *mut IUnknown = null_mut::<IUnknown>();
-    let mut doc: *mut IUnknown = null_mut::<IUnknown>();
-    let mut p: D2D1_RENDER_TARGET_PROPERTIES = D2D1_RENDER_TARGET_PROPERTIES::default();
-    p.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    p.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
-    p.dpiX = {
-        let value = 96.0f32;
-        p.dpiY = value;
-        value
-    };
-    let mut ok: bool = (D2D1CreateFactory(
-        D2D1_FACTORY_TYPE_SINGLE_THREADED,
-        &raw const iid_factory,
-        null_mut::<D2D1_FACTORY_OPTIONS>(),
-        &raw mut factory as *mut *mut c_void,
-    ) >= 0
-        && ((*(*factory).methods).create_wic)(factory, bitmap, &raw mut p, &raw mut target) >= 0
-        && ((*(*target).lpVtbl).QueryInterface)(
-            target,
-            &raw const iid_context,
-            &raw mut t as *mut *mut c_void,
-        ) >= 0
-        && ((*(*t).methods).create_svg)(t, src, size, &raw mut doc) >= 0);
-    if ok {
-        let mut transform: D2D_MATRIX_3X2_F = zeroed::<D2D_MATRIX_3X2_F>();
-        transform.anon.second._11 = (w as f32) / size.width;
-        transform.anon.second._22 = (h as f32) / size.height;
-        transform.anon.second._31 = {
-            let value = shift;
-            transform.anon.second._32 = value;
-            value
+// The reader owns its current name and attribute storage. Every operation
+// requires a new mutable borrow, so no slice can survive a cursor change.
+struct SvgReader<'a> {
+    reader: Com<IXmlReader>,
+    _stream: &'a mut Com<IStream>,
+}
+
+enum XmlText {
+    Name,
+    Value,
+}
+
+impl<'a> SvgReader<'a> {
+    fn open(stream: &'a mut Com<IStream>) -> Option<Self> {
+        let mut raw = null_mut::<IXmlReader>();
+        // SAFETY: XmlLite returns a reference to exactly the requested
+        // interface. The stream owner keeps the COM apartment live.
+        if unsafe { CreateXmlReader(&raw const iid_reader, (&raw mut raw).cast(), null_mut()) } < 0
+        {
+            return None;
+        }
+        let reader = unsafe { Com::from_raw(raw) }?;
+        for (key, value) in [
+            (
+                XmlReaderProperty_DtdProcessing,
+                DtdProcessing_Prohibit as i64,
+            ),
+            (XmlReaderProperty_MaxElementDepth, 64),
+            (XmlReaderProperty_XmlResolver, 0),
+        ] {
+            // SAFETY: scalars and a null resolver only. Set all restrictions
+            // before attaching the stream or reading any input.
+            if unsafe { ((*(*raw).lpVtbl).SetProperty)(raw, key as u32, value) } < 0 {
+                return None;
+            }
+        }
+        // SAFETY: IStream has the IUnknown prefix. It outlives the reader.
+        if unsafe { ((*(*raw).lpVtbl).SetInput)(raw, stream.ptr().cast()) } < 0 {
+            return None;
+        }
+        Some(Self {
+            reader,
+            _stream: stream,
+        })
+    }
+
+    fn text(&mut self, what: XmlText) -> Option<&[u16]> {
+        let r = self.reader.ptr();
+        let mut units = null_mut();
+        let mut length = 0;
+        // SAFETY: the reader is parked on an element or attribute and
+        // returns its own immutable buffer plus a count in UTF-16 units.
+        let status = unsafe {
+            let get = match what {
+                XmlText::Name => (*(*r).lpVtbl).GetLocalName,
+                XmlText::Value => (*(*r).lpVtbl).GetValue,
+            };
+            get(r, &mut units, &mut length)
         };
-        ((*(*t).methods).begin)(t);
-        ((*(*t).methods).clear)(t, null_mut::<_D3DCOLORVALUE>());
-        ((*(*t).methods).transform)(t, &raw mut transform);
-        ((*(*t).methods).draw_svg)(t, doc);
-        ok = ((*(*t).methods).end)(t, null_mut::<u64>(), null_mut::<u64>()) >= 0;
+        if status < 0 || length as usize > MAX_SVG_BYTES {
+            return None;
+        }
+        if length == 0 {
+            return Some(&[]);
+        }
+        if units.is_null() {
+            return None;
+        }
+        // SAFETY: the exclusive borrow prevents any new reader operation
+        // until the last use of this bounded slice.
+        Some(unsafe { std::slice::from_raw_parts(units, length as usize) })
     }
-    if !doc.is_null() {
-        ((*(*doc).lpVtbl).Release)(doc);
+
+    fn scan(mut self) -> Option<D2D_SIZE_F> {
+        let mut viewport = Viewport::default();
+        let r = self.reader.ptr();
+        loop {
+            let mut kind = 0;
+            // SAFETY: XmlLite writes just one XmlNodeType into a local.
+            match unsafe { ((*(*r).lpVtbl).Read)(r, &mut kind) } {
+                0 => {}
+                1 => return viewport.finish(),
+                _ => return None,
+            }
+            if kind == XmlNodeType_ProcessingInstruction || kind == XmlNodeType_DocumentType {
+                return None;
+            }
+            if kind != XmlNodeType_Element {
+                continue;
+            }
+            viewport.element(self.text(XmlText::Name)?)?;
+            // SAFETY: each cursor movement follows the end of the previous
+            // name or value borrow. S_FALSE terminates an attribute list.
+            let mut status = unsafe { ((*(*r).lpVtbl).MoveToFirstAttribute)(r) };
+            while status == 0 {
+                let key = SvgAttribute::classify(self.text(XmlText::Name)?, viewport.elements == 1);
+                viewport.attribute(key, self.text(XmlText::Value)?)?;
+                status = unsafe { ((*(*r).lpVtbl).MoveToNextAttribute)(r) };
+            }
+            if status != 1 || unsafe { ((*(*r).lpVtbl).MoveToElement)(r) } < 0 {
+                return None;
+            }
+        }
     }
-    if !t.is_null() {
-        ((*(*(t as *mut IUnknown)).lpVtbl).Release)(t as *mut IUnknown);
+}
+
+fn svg_viewport(stream: &mut Com<IStream>) -> Option<D2D_SIZE_F> {
+    let viewport = SvgReader::open(stream)?.scan()?;
+    rewind(stream)?;
+    Some(viewport)
+}
+
+#[cfg(test)]
+mod viewport_tests {
+    use super::*;
+    fn wide(value: &str) -> Vec<u16> {
+        value.encode_utf16().collect()
     }
-    if !target.is_null() {
-        ((*(*target).lpVtbl).Release)(target);
+
+    #[test]
+    fn viewport_dimensions_cover_units_exponents_and_missing_lengths() {
+        for size in [
+            "96", "96 PX", "1in", "2.54Cm", "25.4mm", "72pt", "6pc", "9.6e+1",
+        ] {
+            assert!((svg_length(&wide(size)) - 96.).abs() < 1e-9, "{size}");
+        }
+        for size in [
+            "",
+            "-1",
+            "0",
+            "NaN",
+            "inf",
+            "13%",
+            "6rem",
+            "10px ",
+            "42\u{00a0}",
+            "1e+800px",
+        ] {
+            assert_eq!(svg_length(&wide(size)), 0., "{size}");
+        }
+        let mut v = Viewport::default();
+        assert!(Viewport::default().finish().is_none());
+        v.element(&wide("svg")).unwrap();
+        v.attribute(SvgAttribute::Height, &wide("12px")).unwrap();
+        v.attribute(SvgAttribute::ViewBox, &wide("-4,5e0, 60, 24"))
+            .unwrap();
+        let size = v.finish().unwrap();
+        assert_eq!((size.width, size.height), (30., 12.));
+        for dimensions in [
+            "",
+            "0 0 4",
+            "0 0 -1 2",
+            "0 0 10 0",
+            "0 NaN 1 1",
+            "1.1e9 0 4 4",
+        ] {
+            assert!(svg_box(&wide(dimensions)).is_none());
+        }
     }
-    if !factory.is_null() {
-        ((*(*(factory as *mut IUnknown)).lpVtbl).Release)(factory as *mut IUnknown);
+
+    #[test]
+    fn viewport_restricts_elements_and_only_allows_local_references() {
+        let mut view = Viewport::default();
+        assert!(view.element(&wide("SVG")).is_none());
+        view.element(&wide("svg")).unwrap();
+        for name in ["ScRiPt", "foreignOBJECT"] {
+            assert!(view.element(&wide(name)).is_none());
+        }
+        let link = SvgAttribute::classify(&wide("HREF"), false);
+        view.attribute(link, &wide(" \t\r\n#id")).unwrap();
+        for reference in [
+            "",
+            "  ",
+            "f.svg#id",
+            "file:///file.svg",
+            "\nhttps://example.org/icon",
+        ] {
+            assert!(view.attribute(link, &wide(reference)).is_none());
+        }
+        view.attributes = MAX_ATTRIBUTES;
+        assert!(view.attribute(SvgAttribute::Other, &[]).is_none());
+        view.elements = MAX_ELEMENTS;
+        assert!(view.element(&wide("g")).is_none());
+        view.width = 10_000_001.;
+        assert!(view.finish().is_none());
     }
-    return ok;
+}
+
+// A bitmap owns its WIC reference and borrows the factory's apartment.
+// The same dimensions govern target creation, drawing and every read.
+struct VectorBitmap<'a> {
+    bitmap: Com<IWICBitmap>,
+    _factory: ComRef<'a, IWICImagingFactory>,
+    width: i32,
+    height: i32,
+}
+
+fn tile_stride(width: i32, height: i32, rect: WICRect, pixels: usize) -> Option<u32> {
+    if rect.X < 0
+        || rect.Y < 0
+        || rect.Width <= 0
+        || rect.Height <= 0
+        || rect.X.checked_add(rect.Width)? > width
+        || rect.Y.checked_add(rect.Height)? > height
+        || (rect.Width as usize).checked_mul(rect.Height as usize)? != pixels
+    {
+        return None;
+    }
+    u32::try_from(rect.Width).ok()?.checked_mul(4)
+}
+
+impl<'a> VectorBitmap<'a> {
+    fn new(factory: ComRef<'a, IWICImagingFactory>, width: i32, height: i32) -> Option<Self> {
+        // A picture is at most 4096 square. The largest 1024-icon sheet
+        // is 24 by 43 cells of 192 pixels each.
+        if !(1..=4608).contains(&width) || !(1..=8256).contains(&height) {
+            return None;
+        }
+        let f = factory.ptr();
+        let mut bitmap = null_mut();
+        // SAFETY: the factory and its apartment outlive this bitmap. The
+        // output is a new owned reference in premultiplied BGRA format.
+        let status = unsafe {
+            ((*(*f).lpVtbl).CreateBitmap)(
+                f,
+                width as u32,
+                height as u32,
+                &raw const GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapCacheOnLoad,
+                &mut bitmap,
+            )
+        };
+        if status < 0 {
+            return None;
+        }
+        let bitmap = unsafe { Com::from_raw(bitmap) }?;
+        Some(Self {
+            bitmap,
+            _factory: factory,
+            width,
+            height,
+        })
+    }
+
+    fn copy(&self, mut rect: WICRect, pixels: &mut [u32]) -> Option<()> {
+        let stride = tile_stride(self.width, self.height, rect, pixels.len())?;
+        let bytes = u32::try_from(std::mem::size_of_val(pixels)).ok()?;
+        let bitmap = self.bitmap.ptr();
+        // SAFETY: the checked, in-bounds rectangle exactly fills the
+        // exclusive output slice. WIC finishes copying before returning.
+        let status = unsafe {
+            ((*(*bitmap).lpVtbl).CopyPixels)(
+                bitmap,
+                &mut rect,
+                stride,
+                bytes,
+                pixels.as_mut_ptr().cast(),
+            )
+        };
+        (status >= 0).then_some(())
+    }
+
+    fn render(&mut self, src: &mut Com<IStream>, size: D2D_SIZE_F, shift: f32) -> Option<()> {
+        if !size.width.is_finite()
+            || size.width <= 0.
+            || !size.height.is_finite()
+            || size.height <= 0.
+            || !shift.is_finite()
+        {
+            return None;
+        }
+        let mut props = D2D1_RENDER_TARGET_PROPERTIES {
+            dpiX: 96.,
+            dpiY: 96.,
+            ..Default::default()
+        };
+        props.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        props.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+        let mut factory = null_mut::<SvgFactory>();
+        // SAFETY: iid_factory identifies ID2D1Factory. The local vtable
+        // declaration includes its CreateWicBitmapRenderTarget slot.
+        if unsafe {
+            D2D1CreateFactory(
+                D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                &raw const iid_factory,
+                null_mut(),
+                (&raw mut factory).cast(),
+            )
+        } < 0
+        {
+            return None;
+        }
+        let factory = unsafe { Com::from_raw(factory) }?;
+        let f = factory.ptr();
+        let mut target = null_mut();
+        // SAFETY: the owned PBGRA bitmap, factory and properties stay live.
+        if unsafe { ((*(*f).methods).create_wic)(f, self.bitmap.ptr(), &mut props, &mut target) }
+            < 0
+        {
+            return None;
+        }
+        let target = unsafe { Com::from_raw(target) }?;
+        let p = target.ptr();
+        let mut context = null_mut::<SvgTarget>();
+        // SAFETY: QueryInterface supplies the ID2D1DeviceContext5 vtable
+        // with the SVG slots. Keep this reference separate from target.
+        if unsafe {
+            ((*(*p).lpVtbl).QueryInterface)(p, &raw const iid_context, (&raw mut context).cast())
+        } < 0
+        {
+            return None;
+        }
+        let context = unsafe { Com::from_raw(context) }?;
+        let ctx = context.ptr();
+        let mut doc = null_mut();
+        // SAFETY: the stream remains borrowed through rendering. A
+        // successful call transfers a document reference to this scope.
+        if unsafe { ((*(*ctx).methods).create_svg)(ctx, src.ptr(), size, &mut doc) } < 0 {
+            return None;
+        }
+        let doc = unsafe { Com::from_raw(doc) }?;
+        let mut transform = D2D_MATRIX_3X2_F {
+            anon: D2D_MATRIX_3X2_FPart0 {
+                m: [
+                    [self.width as f32 / size.width, 0.],
+                    [0., self.height as f32 / size.height],
+                    [shift, shift],
+                ],
+            },
+        };
+        // SAFETY: this scope exclusively owns the context, target and
+        // document. No fallible Rust work can interrupt BeginDraw/EndDraw.
+        let status = unsafe {
+            ((*(*ctx).methods).begin)(ctx);
+            ((*(*ctx).methods).clear)(ctx, null_mut());
+            ((*(*ctx).methods).transform)(ctx, &mut transform);
+            ((*(*ctx).methods).draw_svg)(ctx, doc.ptr());
+            ((*(*ctx).methods).end)(ctx, null_mut(), null_mut())
+        };
+        (status >= 0).then_some(())
+    }
+}
+
+#[test]
+fn svg_readback_requires_an_exact_slice_and_an_in_bounds_rectangle() {
+    let tile = WICRect {
+        X: 8,
+        Y: 12,
+        Width: 4,
+        Height: 8,
+    };
+    assert_eq!(tile_stride(12, 20, tile, 32), Some(16));
+    for invalid in [
+        WICRect { X: -1, ..tile },
+        WICRect { Width: -1, ..tile },
+        WICRect { Y: 13, ..tile },
+        WICRect {
+            X: i32::MAX,
+            ..tile
+        },
+        WICRect {
+            Height: i32::MAX,
+            ..tile
+        },
+    ] {
+        assert!(tile_stride(12, 20, invalid, 32).is_none());
+    }
+    assert!(tile_stride(12, 20, tile, 31).is_none());
+    assert!(tile_stride(12, 20, tile, 33).is_none());
 }
 
 /// # Safety
@@ -325,7 +615,13 @@ pub unsafe extern "C" fn svg_picture(
     width: *mut i32,
     height: *mut i32,
 ) -> bool {
-    let Some(image) = (unsafe { svg_pixels(factory, path, limit) }) else {
+    // SAFETY: borrow both inputs for this call, without transferring
+    // the caller's reference to the imaging factory.
+    let Some(factory) = (unsafe { ComRef::from_raw(factory) }) else {
+        return false;
+    };
+    let path = unsafe { crate::files::wide_units(path) };
+    let Some(image) = svg_pixels(factory, path, limit) else {
         return false;
     };
     unsafe { image.write_native(pixels, width, height) }
@@ -362,59 +658,50 @@ fn svg_colors_preserve_transparent_and_opaque_pixels() {
     );
 }
 
-/// # Safety
-/// The caller keeps the imaging factory and terminated path alive.
-pub(crate) unsafe fn svg_pixels(
-    factory: *mut IWICImagingFactory,
-    path: *mut u16,
+pub(crate) fn svg_pixels(
+    factory: ComRef<'_, IWICImagingFactory>,
+    path: &[u16],
     limit: i32,
 ) -> Option<DecodedPicture> {
-    if factory.is_null() || path.is_null() || !(1..=4096).contains(&limit) {
+    if path.is_empty() || path.len() >= 32768 || path.contains(&0) || !(1..=4096).contains(&limit) {
         return None;
     }
+    let mut name = path.to_vec();
+    name.push(0);
     let mut src = null_mut();
-    if SHCreateStreamOnFileEx(path, 32, 0, 0, null_mut(), &mut src) < 0 {
+    // SAFETY: the path is terminated and the shell returns a read-only
+    // stream. Deny writers until inspection and drawing are both complete.
+    if unsafe { SHCreateStreamOnFileEx(name.as_mut_ptr(), 32, 0, 0, null_mut(), &mut src) } < 0 {
         return None;
     }
-    let src = Com::from_raw(src)?;
-    let mut stat = zeroed::<tagSTATSTG>();
-    let mut size = D2D_SIZE_F::default();
-    if ((*(*src.ptr()).lpVtbl).Stat)(src.ptr(), &mut stat, STATFLAG_NONAME as u32) < 0
-        || !(1..=8 * 1024 * 1024).contains(&stat.cbSize.QuadPart)
-        || !svg_viewport(src.ptr(), &mut size)
-    {
+    let mut src = unsafe { Com::from_raw(src) }?;
+    let p = src.ptr();
+    let mut stat = std::mem::MaybeUninit::<tagSTATSTG>::uninit();
+    // SAFETY: Stat fills STATSTG on success. NONAME requests no allocated
+    // string. Only the file-size field of this output is read.
+    if unsafe { ((*(*p).lpVtbl).Stat)(p, stat.as_mut_ptr(), STATFLAG_NONAME as u32) } < 0 {
         return None;
     }
+    let bytes = unsafe { (*stat.as_ptr()).cbSize.QuadPart };
+    if !(1..=MAX_SVG_BYTES as u64).contains(&bytes) {
+        return None;
+    }
+    let size = svg_viewport(&mut src)?;
     let scale = (f64::from(limit) / f64::from(size.width.max(size.height))).min(1.);
     let w = (f64::from(size.width) * scale).round().max(1.) as i32;
     let h = (f64::from(size.height) * scale).round().max(1.) as i32;
     let mut image = DecodedPicture::blank(w, h)?;
-    let mut bitmap = null_mut();
-    if ((*(*factory).lpVtbl).CreateBitmap)(
-        factory,
-        w as u32,
-        h as u32,
-        &raw const GUID_WICPixelFormat32bppPBGRA,
-        WICBitmapCacheOnLoad,
-        &mut bitmap,
-    ) < 0
-    {
-        return None;
-    }
-    let bitmap = Com::from_raw(bitmap)?;
-    if !draw_vector(bitmap.ptr(), src.ptr(), size, w, h, 0.) {
-        return None;
-    }
-    if ((*(*bitmap.ptr()).lpVtbl).CopyPixels)(
-        bitmap.ptr(),
-        null_mut(),
-        (w * 4) as u32,
-        (w * h * 4) as u32,
-        image.pixels.as_mut_ptr().cast(),
-    ) < 0
-    {
-        return None;
-    }
+    let mut target = VectorBitmap::new(factory, w, h)?;
+    target.render(&mut src, size, 0.)?;
+    target.copy(
+        WICRect {
+            X: 0,
+            Y: 0,
+            Width: w,
+            Height: h,
+        },
+        &mut image.pixels,
+    )?;
     unpremultiply(image.colors());
     Some(image)
 }
@@ -710,99 +997,67 @@ pub(crate) fn icon_pixel_count(n: i32, px: i32) -> Option<usize> {
 }
 
 /// # Safety
-/// The editor thread must have a live module instance for the icon resources.
+/// The handle is the editor's live resource module, or null to use the
+/// executable. Windows retains the resource only while the module lives.
+unsafe fn icon_resource(module: *mut c_void) -> Option<Vec<u8>> {
+    // SAFETY: the two low integer pointers denote resource IDs. These
+    // handles belong to the same live module and require no manual free.
+    let res = unsafe { FindResourceW(module, 103usize as *mut u16, 10usize as *mut u16) };
+    if res.is_null() {
+        return None;
+    }
+    let len = unsafe { SizeofResource(module, res) } as usize;
+    if !(1..=MAX_ICON_BYTES).contains(&len) {
+        return None;
+    }
+    let loaded = unsafe { LoadResource(module, res) };
+    if loaded.is_null() {
+        return None;
+    }
+    let data = unsafe { LockResource(loaded) }.cast::<u8>();
+    if data.is_null() {
+        return None;
+    }
+    // SAFETY: SizeofResource bounds this exact locked resource. Copy it
+    // before any COM or drawing calls can dispatch nested window messages.
+    Some(unsafe { std::slice::from_raw_parts(data, len) }.to_vec())
+}
+
+/// # Safety
+/// The editor thread must have a live module instance for icon resources.
 pub(crate) unsafe fn render_icon_sheet(n: i32, px: i32, dark: bool) -> Option<Vec<u32>> {
+    if !on_editor_thread() {
+        return None;
+    }
     let len = icon_pixel_count(n, px)?;
+    let mut markup = unsafe { icon_resource(app().instance.get()) }?;
     let mut pixels = Vec::<u32>::new();
     pixels.try_reserve_exact(len).ok()?;
     pixels.resize(len, 0);
-    let res: *mut c_void = FindResourceW(
-        app().instance.get(),
-        (103u16 as u64) as *mut u16,
-        (10u16 as u64) as *mut u16,
-    );
-    let resource: *mut c_void = if !res.is_null() {
-        LoadResource(app().instance.get(), res)
-    } else {
-        null_mut::<c_void>()
-    };
-    if resource.is_null() {
-        return None;
-    }
-    let data: *mut u8 = LockResource(resource) as *mut u8;
-    let bytes: usize = SizeofResource(app().instance.get(), res) as usize;
-    if data.is_null() || bytes == 0 {
-        return None;
-    }
-    const columns: i32 = 24;
-    let rows: i32 = ((n + columns) - 1) / columns;
-    let w: i32 = columns * 2 * px;
-    let h: i32 = rows * 2 * px;
-    if bytes > MAX_ICON_BYTES {
-        return None;
-    }
-    // SAFETY: the caller keeps this module loaded. LockResource supplies
-    // at least the checked number of immutable bytes from SizeofResource.
-    let mut markup = unsafe { std::slice::from_raw_parts(data, bytes) }.to_vec();
-    let _apartment = ComApartment::single_threaded();
-    // SAFETY: an empty shell memory stream transfers one reference, held
-    // until the bitmap and Direct2D target have finished using it.
+    const COLUMNS: i32 = 24;
+    let rows = (n + COLUMNS - 1) / COLUMNS;
+    let _apartment = ComApartment::try_single_threaded()?;
+    // SAFETY: the memory stream transfers one reference on this thread.
+    // All COM owners are dropped before the apartment guard.
     let mut src = unsafe { Com::from_raw(SHCreateMemStream(null_mut(), 0)) }?;
     icon_markup(&mut markup, dark, |bytes| write_icon(&mut src, bytes))?;
     rewind(&mut src)?;
     let factory = unsafe { imaging_factory() }?;
-    let mut bitmap = null_mut::<IWICBitmap>();
-    let size: D2D_SIZE_F = D2D_SIZE_F {
-        width: (columns as f32) * 40.0f32,
-        height: (rows as f32) * 40.0f32,
+    let size = D2D_SIZE_F {
+        width: COLUMNS as f32 * 40.,
+        height: rows as f32 * 40.,
     };
-    let factory_ptr = factory.ptr();
-    // SAFETY: validated icon dimensions and a separate bitmap output slot.
-    if unsafe {
-        ((*(*factory_ptr).lpVtbl).CreateBitmap)(
-            factory_ptr,
-            w as u32,
-            h as u32,
-            &raw const GUID_WICPixelFormat32bppPBGRA,
-            WICBitmapCacheOnLoad,
-            &mut bitmap,
-        )
-    } < 0
-    {
-        return None;
-    }
-    let target = unsafe { Com::from_raw(bitmap) }?;
-    if !unsafe {
-        draw_vector(
-            target.ptr(),
-            src.ptr(),
-            size,
-            w,
-            h,
-            if px & 1 != 0 { -0.5 } else { 0. },
-        )
-    } {
-        return None;
-    }
+    let mut bitmap = VectorBitmap::new(factory.lend(), COLUMNS * 2 * px, rows * 2 * px)?;
+    bitmap.render(&mut src, size, if px & 1 != 0 { -0.5 } else { 0. })?;
     for (i, icon) in pixels.chunks_exact_mut((px * px) as usize).enumerate() {
         let i = i as i32;
-        let mut region = WICRect {
-            X: (i % columns) * 2 * px + px / 2,
-            Y: (i / columns) * 2 * px + px / 2,
+        let region = WICRect {
+            X: (i % COLUMNS) * 2 * px + px / 2,
+            Y: (i / COLUMNS) * 2 * px + px / 2,
             Width: px,
             Height: px,
         };
-        // WIC writes one checked rectangle into its own contiguous tile.
-        if ((*(*bitmap).lpVtbl).CopyPixels)(
-            bitmap,
-            &mut region,
-            (px * 4) as u32,
-            std::mem::size_of_val(icon) as u32,
-            icon.as_mut_ptr().cast(),
-        ) < 0
-        {
-            return None;
-        }
+        bitmap.copy(region, icon)?;
     }
     Some(pixels)
 }

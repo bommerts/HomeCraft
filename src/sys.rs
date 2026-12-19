@@ -3457,6 +3457,37 @@ impl<T> Com<T> {
     }
 }
 
+/// A borrowed interface. It holds no extra reference and cannot cross
+/// threads or outlive the owner that keeps its apartment initialized.
+pub(crate) struct ComRef<'a, T> {
+    ptr: std::ptr::NonNull<T>,
+    owner: std::marker::PhantomData<&'a Com<T>>,
+}
+
+impl<T> Com<T> {
+    pub(crate) fn lend(&self) -> ComRef<'_, T> {
+        ComRef {
+            ptr: self.0,
+            owner: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<'a, T> ComRef<'a, T> {
+    /// # Safety
+    /// p must be null or a reference to the indicated COM interface in
+    /// this apartment. Its owner must keep both alive throughout 'a.
+    pub(crate) unsafe fn from_raw(p: *mut T) -> Option<Self> {
+        Some(Self {
+            ptr: std::ptr::NonNull::new(p)?,
+            owner: std::marker::PhantomData,
+        })
+    }
+    pub(crate) fn ptr(&self) -> *mut T {
+        self.ptr.as_ptr()
+    }
+}
+
 impl<T> Drop for Com<T> {
     fn drop(&mut self) {
         let object = self.ptr().cast::<IUnknown>();
@@ -3480,10 +3511,16 @@ impl ComApartment {
     /// A caller in a pre-existing STA can still use Media Foundation.
     /// Only uninitialize an apartment when this call acquired a reference.
     pub(crate) fn multithreaded() -> Option<Self> {
+        Self::initialize(COINIT_MULTITHREADED as u32)
+    }
+    pub(crate) fn try_single_threaded() -> Option<Self> {
+        Self::initialize(COINIT_APARTMENTTHREADED as u32)
+    }
+    fn initialize(mode: u32) -> Option<Self> {
         const RPC_E_CHANGED_MODE: i32 = 0x80010106_u32 as i32;
         // SAFETY: the reserved parameter is null and the owner cannot move
         // to another thread between initialization and cleanup.
-        let status = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED as u32) };
+        let status = unsafe { CoInitializeEx(std::ptr::null_mut(), mode) };
         if status < 0 && status != RPC_E_CHANGED_MODE {
             return None;
         }
