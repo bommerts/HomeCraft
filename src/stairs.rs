@@ -1053,7 +1053,7 @@ pub unsafe extern "C" fn through_floor(p: *mut Json, o: *mut Json, index: i32) -
     through_floor_for(PlanRef::from_raw(p), PlanRef::from_raw(o), index)
 }
 
-fn through_floor_for(p: PlanRef<'_>, o: PlanRef<'_>, index: i32) -> bool {
+pub(crate) fn through_floor_for(p: PlanRef<'_>, o: PlanRef<'_>, index: i32) -> bool {
     let levels = p.field(c"levels");
     let upper = levels.at(index);
     let lower = levels.at(index.saturating_sub(1));

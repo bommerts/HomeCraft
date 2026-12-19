@@ -6,16 +6,6 @@ const SPAN_LIMIT: usize = 256;
 /* Most runs one list holds. */
 const RUN_LIMIT: i32 = 8192;
 
-/// # Safety
-/// `p` must be null or point to `n` live values that stay unchanged for `'a`.
-unsafe fn borrowed<'a, T>(p: *const T, n: i32) -> &'a [T] {
-    if p.is_null() || n <= 0 {
-        &[]
-    } else {
-        std::slice::from_raw_parts(p, n as usize)
-    }
-}
-
 fn rail_style(owner: PlanRef<'_>) -> &CStr {
     [
         owner.text(c"railStyle"),
@@ -27,12 +17,14 @@ fn rail_style(owner: PlanRef<'_>) -> &CStr {
     .unwrap_or(c"balusters")
 }
 
+/// # Safety
+/// The owner must be null or readable for this calculation.
 #[no_mangle]
 pub unsafe extern "C" fn rail_post_width(o: *mut Json) -> f64 {
     post_width(PlanRef::from_raw(o))
 }
 
-fn post_width(o: PlanRef<'_>) -> f64 {
+pub(crate) fn post_width(o: PlanRef<'_>) -> f64 {
     let base = if o.is(c"kind", c"railing") {
         clamp(o.number(c"thickness", 3.5), 2.5, 5.5)
     } else if o.is(c"type", c"spiral") {
@@ -143,53 +135,41 @@ impl Doors {
         }
     }
 }
-unsafe extern "C" fn spiral_exits(ctx: *mut c_void, t: *mut Tread) {
-    // SAFETY: `passages` lends its doors, and the layout lends the tread.
-    let (doors, t) = (&mut *(ctx as *mut Doors), &*t);
-    if t.landing {
-        doors.add_exits(borrowed(t.points, t.count), t.top);
-    }
-}
-
-unsafe fn passages(p: *mut Json, o: *mut Json) -> Vec<Arrival> {
-    let stair = PlanRef::from_raw(o);
+fn passages(plan: PlanRef<'_>, stair: PlanRef<'_>) -> Vec<Arrival> {
     let spiral = stair.is(c"type", c"spiral");
     let mut d = Doors {
         e: Vec::new(),
         center: stair.xy(),
-        size: spiral_well_half(o),
+        size: spiral_radius(stair),
         rotation: stair.num(c"rotation"),
     };
-    let visitor: Option<TreadVisitor> = if spiral { Some(spiral_exits) } else { None };
-    let l = stair_layout(p, o, visitor, (&raw mut d).cast());
+    let layout = visit_stair(plan, stair, |t| {
+        if spiral && t.landing {
+            d.add_exits(t.points, t.top);
+        }
+    });
     if !spiral {
         d.e.push(Arrival {
-            a: l.top[0],
-            b: l.top[1],
-            height: l.base + l.rise,
+            a: layout.top[0],
+            b: layout.top[1],
+            height: layout.base + layout.rise,
         });
     }
     d.e.push(Arrival {
-        a: l.bottom[0],
-        b: l.bottom[1],
-        height: l.base,
+        a: layout.bottom[0],
+        b: layout.bottom[1],
+        height: layout.base,
     });
     d.e
 }
 
-/* Arrivals of every stair in the plan. Guards open for all of them, railings
-only for stairs that ask for it. */
-unsafe fn plan_arrivals(p: *mut Json, guards: bool) -> Vec<Arrival> {
-    let stairs = get(p, c"stairs".as_ptr().cast_mut());
-    let mut all = Vec::new();
-    for i in 0..count(stairs) {
-        let o = at(stairs, i);
-        let stair = PlanRef::from_raw(o);
-        if !stair.is(c"type", c"landing") && (guards || stair.option(c"railOpenings", true)) {
-            all.extend(passages(p, o));
-        }
-    }
-    all
+/// Guards open for every stair. Railings open only where requested.
+fn plan_arrivals(plan: PlanRef<'_>, guards: bool) -> Vec<Arrival> {
+    plan.field(c"stairs")
+        .children()
+        .filter(|s| !s.is(c"type", c"landing") && (guards || s.option(c"railOpenings", true)))
+        .flat_map(|s| passages(plan, s))
+        .collect()
 }
 
 /* Parts of ab at height z that the arrivals open. */
@@ -218,9 +198,8 @@ fn railing_gaps(doors: &[Arrival], w: PlanRef<'_>, z: f64, cap: usize) -> Vec<Ra
     gaps
 }
 
-unsafe fn plan_gaps(p: *mut Json, w: *mut Json, cap: usize) -> Vec<Range1> {
-    let wall = PlanRef::from_raw(w);
-    let levels = PlanRef::from_raw(p).field(c"levels");
+pub(crate) fn plan_gaps(p: PlanRef<'_>, wall: PlanRef<'_>, cap: usize) -> Vec<Range1> {
+    let levels = p.field(c"levels");
     let level = levels.find_id(wall.text(c"levelId"));
     if level.is_null() || length(wall.direction()) < 6.0 {
         return Vec::new();
@@ -229,12 +208,15 @@ unsafe fn plan_gaps(p: *mut Json, w: *mut Json, cap: usize) -> Vec<Range1> {
     railing_gaps(&doors, wall, level.num(c"elevation"), cap)
 }
 
+/// # Safety
+/// The two inputs are readable. The output is null or has room for cap spans
+/// and does not overlap either input.
 #[no_mangle]
 pub unsafe extern "C" fn rail_gaps(p: *mut Json, w: *mut Json, out: *mut Range1, cap: i32) -> i32 {
     if out.is_null() || cap <= 0 {
         return 0;
     }
-    let gaps = plan_gaps(p, w, cap as usize);
+    let gaps = unsafe { plan_gaps(PlanRef::from_raw(p), PlanRef::from_raw(w), cap as usize) };
     // SAFETY: the caller's array holds `cap` spans and there are no more here.
     std::ptr::copy_nonoverlapping(gaps.as_ptr(), out, gaps.len());
     gaps.len() as i32
@@ -242,7 +224,12 @@ pub unsafe extern "C" fn rail_gaps(p: *mut Json, w: *mut Json, out: *mut Range1,
 
 /* Drop a newel that an earlier run of the same owner already has, then count
 the posts and pickets. `runs` are the runs listed so far. */
-fn finish_run(runs: &[RailRun], mut r: RailRun, owner: PlanRef<'_>, style: &CStr) -> RailRun {
+fn finish_run<'a>(
+    runs: impl Iterator<Item = &'a RailRun>,
+    mut r: RailRun,
+    owner: PlanRef<'_>,
+    style: &CStr,
+) -> RailRun {
     let len = dist(r.a, r.b);
     let spacing = owner.number(c"newelSpacing", 72.0);
     let pitch = clamp(owner.number(c"balusterSpacing", 4.0), 1.0, 72.0);
@@ -253,8 +240,6 @@ fn finish_run(runs: &[RailRun], mut r: RailRun, owner: PlanRef<'_>, style: &CStr
     if r.start || r.end {
         let meets = |q: V, z: f64| dist(q, r.a) < 0.01 && fabs(z - r.za) < 0.01;
         let shared = runs
-            .iter()
-            .rev()
             .take_while(|t| t.owner == r.owner)
             .any(|t| (t.end && meets(t.b, t.zb)) || (t.start && meets(t.a, t.za)));
         r.start &= !shared;
@@ -276,26 +261,155 @@ fn finish_run(runs: &[RailRun], mut r: RailRun, owner: PlanRef<'_>, style: &CStr
     r
 }
 
+/// A rail borrows its owner and finish. Keep these separate from the ABI
+/// fields so no safe caller needs to follow pointers copied out of a run.
+#[derive(Clone, Copy)]
+pub(crate) struct RailPiece<'a> {
+    pub(crate) owner: PlanRef<'a>,
+    pub(crate) style: &'a CStr,
+    geometry: RailRun,
+}
+
+impl RailPiece<'_> {
+    pub(crate) fn run(self) -> RailRun {
+        RailRun {
+            owner: self.owner.as_ptr().cast_mut(),
+            style: self.style.as_ptr().cast_mut(),
+            ..self.geometry
+        }
+    }
+}
+
+/// The prefix belongs to a native caller appending to an existing list.
+/// Only its joint coordinates and opaque owner identities are used.
+#[derive(Default)]
+pub(crate) struct Rails<'a> {
+    previous: &'a [RailRun],
+    pieces: Vec<RailPiece<'a>>,
+}
+
+impl<'a> Rails<'a> {
+    pub(crate) fn pieces(&self) -> &[RailPiece<'a>] {
+        &self.pieces
+    }
+    pub(crate) fn add(
+        &mut self,
+        mut run: RailRun,
+        owner: PlanRef<'a>,
+        style: Option<&'a CStr>,
+    ) -> Option<&mut RailRun> {
+        if dist(run.a, run.b) < 0.05
+            || self.previous.len() + self.pieces.len() >= RUN_LIMIT as usize
+        {
+            return None;
+        }
+        let style = style.unwrap_or_else(|| rail_style(owner));
+        run.owner = owner.as_ptr().cast_mut();
+        run.style = style.as_ptr().cast_mut();
+        let earlier = self
+            .pieces
+            .iter()
+            .rev()
+            .map(|r| &r.geometry)
+            .chain(self.previous.iter().rev());
+        let geometry = finish_run(earlier, run, owner, style);
+        self.pieces.push(RailPiece {
+            owner,
+            style,
+            geometry,
+        });
+        self.pieces.last_mut().map(|r| &mut r.geometry)
+    }
+
+    pub(crate) fn clip_at(&mut self, z: f64, above: bool) {
+        self.pieces.retain_mut(|piece| {
+            let r = &mut piece.geometry;
+            if r.step > 0.001 && r.za < z && r.zb > z {
+                let cut = add(r.a, mul(sub(r.b, r.a), (z - r.za) / (r.zb - r.za)));
+                if above {
+                    r.a = cut;
+                    r.start = false;
+                } else {
+                    r.b = cut;
+                    r.end = false;
+                }
+                true
+            } else {
+                (r.za >= z) == above
+            }
+        });
+    }
+}
+
+impl RailList {
+    /// # Safety
+    /// Nonempty lists must own a live CRT buffer of at least cap runs.
+    /// The first n must be initialized and immutable during the borrow.
+    unsafe fn prefix(&self) -> Option<&[RailRun]> {
+        if !(0..=RUN_LIMIT).contains(&self.n)
+            || self.cap < self.n
+            || self.cap > 0 && self.runs.is_null()
+        {
+            return None;
+        }
+        if self.n == 0 {
+            return Some(&[]);
+        }
+        // SAFETY: the checked initialized length is bounded by RUN_LIMIT.
+        Some(unsafe { std::slice::from_raw_parts(self.runs, self.n as usize) })
+    }
+
+    /// # Safety
+    /// The list must be exclusively editable with a valid prefix as above.
+    /// All sources lent to the builder must outlive native use of the result.
+    unsafe fn append(list: *mut Self, build: impl for<'a> FnOnce(&mut Rails<'a>)) {
+        let Some(list) = (unsafe { list.as_mut() }) else {
+            return;
+        };
+        if list.n >= RUN_LIMIT {
+            return;
+        }
+        let mut rails = Rails::default();
+        let Some(previous) = (unsafe { list.prefix() }) else {
+            return;
+        };
+        rails.previous = previous;
+        build(&mut rails);
+        if rails.pieces.is_empty() {
+            return;
+        }
+        let runs: Vec<_> = rails.pieces.into_iter().map(RailPiece::run).collect();
+        let start = list.n as usize;
+        let end = start + runs.len();
+        let mut cap = list.cap as usize;
+        if cap < end {
+            while cap < end {
+                cap = if cap == 0 { 16 } else { cap * 2 };
+            }
+            // SAFETY: each growth starts below the limit. The prefix borrow
+            // ends before reallocating. Only the numeric geometry and plan
+            // references in the new pieces survive the resize.
+            list.runs = unsafe { resize(list.runs.cast(), cap * size_of::<RailRun>()) }.cast();
+            list.cap = cap as i32;
+        }
+        // SAFETY: runs owns a disjoint, initialized slice. The CRT list
+        // now has space for all the new slots in [start, end).
+        unsafe { std::ptr::copy_nonoverlapping(runs.as_ptr(), list.runs.add(start), runs.len()) };
+        list.n = end as i32;
+    }
+}
+
+/// # Safety
+/// The editable list is null or initialized as required by RailList::append.
+/// The owner and optional terminated style must outlive all uses of the run.
 #[no_mangle]
-pub unsafe extern "C" fn rail_add(list: *mut RailList, mut r: RailRun) {
-    let list = &mut *list;
-    if dist(r.a, r.b) < 0.05 || list.n >= RUN_LIMIT {
-        return;
+pub unsafe extern "C" fn rail_add(list: *mut RailList, r: RailRun) {
+    unsafe {
+        RailList::append(list, |rails| {
+            let style = (!r.style.is_null()).then(|| CStr::from_ptr(r.style));
+            rails.add(r, PlanRef::from_raw(r.owner), style);
+        })
     }
-    let owner = PlanRef::from_raw(r.owner);
-    if r.style.is_null() {
-        r.style = rail_style(owner).as_ptr().cast_mut();
-    }
-    let style = CStr::from_ptr(r.style);
-    let r = finish_run(borrowed(list.runs, list.n), r, owner, style);
-    if list.n == list.cap {
-        // Callers release the array with `free`, so it grows in CRT memory.
-        list.cap = if list.cap != 0 { list.cap * 2 } else { 16 };
-        let bytes = size_of::<RailRun>() * list.cap as usize;
-        list.runs = resize(list.runs.cast(), bytes).cast();
-    }
-    list.runs.add(list.n as usize).write(r);
-    list.n += 1;
 }
 
 /* A rail of the flight below, with how far its owner moves it off the edge. */
@@ -304,37 +418,33 @@ struct LowerRail {
     offset: f64,
 }
 
-unsafe fn rails_below(p: *mut Json, index: i32, openings: bool) -> Vec<LowerRail> {
-    let stairs = get(p, c"stairs".as_ptr().cast_mut());
-    let lower = PlanRef::from_raw(p).field(c"levels").at(index - 1);
+fn rails_below(plan: PlanRef<'_>, index: i32, openings: bool) -> Vec<LowerRail> {
+    let lower = plan.field(c"levels").at(index.saturating_sub(1));
     if lower.is_null() {
         return Vec::new();
     }
-    let mut rails = RailList::default();
-    for i in 0..count(stairs) {
-        let s = at(stairs, i);
-        let stair = PlanRef::from_raw(s);
+    let mut rails = Rails::default();
+    for stair in plan.field(c"stairs").children() {
         if stair.is(c"type", c"landing") {
             continue;
         }
         let below = if openings {
-            through_floor(p, s, index)
+            through_floor_for(plan, stair, index)
         } else {
             stair.is(c"levelId", lower.id())
         };
         if below {
-            stair_rails(p, s, &raw mut rails);
+            rails.stair(plan, stair);
         }
     }
-    let below = borrowed(rails.runs, rails.n)
+    rails
+        .pieces()
         .iter()
-        .map(|&run| LowerRail {
-            run,
-            offset: PlanRef::from_raw(run.owner).num(c"railOffset"),
+        .map(|r| LowerRail {
+            run: r.run(),
+            offset: r.owner.num(c"railOffset"),
         })
-        .collect();
-    free(rails.runs.cast());
-    below
+        .collect()
 }
 
 fn rail_top_at(r: &RailRun, q: V) -> f64 {
@@ -436,41 +546,49 @@ fn rail_stretches(cuts: &[f64], gaps: &[Range1], len: f64) -> Vec<Range1> {
     out
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn railing_runs(p: *mut Json, w: *mut Json, out: *mut RailList) {
-    let wall = PlanRef::from_raw(w);
-    let levels = PlanRef::from_raw(p).field(c"levels");
-    let walls = PlanRef::from_raw(p).field(c"walls");
-    let level = levels.find_id(wall.text(c"levelId"));
-    let mut lower = Vec::new();
-    for i in 0..levels.count() {
-        if level.same_node(levels.at(i)) {
-            lower.extend(rails_below(p, i, false));
+impl<'a> Rails<'a> {
+    pub(crate) fn wall(&mut self, p: PlanRef<'a>, wall: PlanRef<'a>) {
+        let levels = p.field(c"levels");
+        let walls = p.field(c"walls");
+        let level = levels.find_id(wall.text(c"levelId"));
+        let mut lower = Vec::new();
+        for i in 0..levels.count() {
+            if level.same_node(levels.at(i)) {
+                lower.extend(rails_below(p, i, false));
+            }
+        }
+        let z = level.num(c"elevation");
+        let gaps = plan_gaps(p, wall, SPAN_LIMIT);
+        let cuts = rail_breaks(walls, wall, level.id());
+        for part in rail_stretches(&cuts, &gaps, length(wall.direction())) {
+            let run = RailRun {
+                a: wall.along(part.lo),
+                b: wall.along(part.hi),
+                za: z,
+                zb: z,
+                height: wall.number(c"height", 36.0),
+                start: true,
+                end: true,
+                ..Default::default()
+            };
+            if let Some(run) = self.add(run, wall, None) {
+                run.start = run.start && owns_newel(walls, wall, run.a);
+                run.end = run.end && owns_newel(walls, wall, run.b);
+                follow_flight(run, &lower, wall.num(c"thickness") * 0.5 + 1.75);
+            }
         }
     }
-    let z = level.num(c"elevation");
-    let gaps = plan_gaps(p, w, SPAN_LIMIT);
-    let cuts = rail_breaks(walls, wall, level.id());
-    for part in rail_stretches(&cuts, &gaps, length(wall.direction())) {
-        let run = RailRun {
-            a: wall.along(part.lo),
-            b: wall.along(part.hi),
-            za: z,
-            zb: z,
-            height: wall.number(c"height", 36.0),
-            owner: w,
-            start: true,
-            end: true,
-            ..Default::default()
-        };
-        let prev = (*out).n;
-        rail_add(out, run);
-        if prev < (*out).n {
-            let run = &mut *(*out).runs.add(prev as usize);
-            run.start = run.start && owns_newel(walls, wall, run.a);
-            run.end = run.end && owns_newel(walls, wall, run.b);
-            follow_flight(run, &lower, wall.num(c"thickness") * 0.5 + 1.75);
-        }
+}
+
+/// # Safety
+/// The plan and wall outlive the result. The output is null or an
+/// editable CRT list as required by RailList::append.
+#[no_mangle]
+pub unsafe extern "C" fn railing_runs(p: *mut Json, w: *mut Json, out: *mut RailList) {
+    unsafe {
+        RailList::append(out, |rails| {
+            rails.wall(PlanRef::from_raw(p), PlanRef::from_raw(w))
+        })
     }
 }
 
@@ -603,7 +721,8 @@ struct SideWalk {
 }
 impl SideWalk {
     /* The edges to rail once this tread is known. */
-    fn sections(&mut self, o: PlanRef<'_>, t: &Tread, q: &[V]) -> Vec<Section> {
+    fn sections(&mut self, o: PlanRef<'_>, t: StairStep<'_>) -> Vec<Section> {
+        let q = t.points;
         let outer = usize::from(o.is(c"turn", c"left"));
         if t.landing {
             return self.landing_sections(o, t.top, q, outer);
@@ -636,7 +755,10 @@ impl SideWalk {
             let Some((&pivot, rim)) = q.split_first() else {
                 return Vec::new();
             };
-            let step = t.step / f64::from(t.count - 2);
+            if rim.len() < 2 {
+                return Vec::new();
+            }
+            let step = t.step / (rim.len() - 1) as f64;
             return rim
                 .windows(2)
                 .enumerate()
@@ -737,65 +859,55 @@ impl SideWalk {
     }
 }
 
-struct StairSides {
-    p: *mut Json,
-    o: *mut Json,
-    out: *mut RailList,
-    walk: SideWalk,
-}
-unsafe extern "C" fn stair_sides(ctx: *mut c_void, t: *mut Tread) {
-    // SAFETY: `stair_rails` lends its state, and the layout lends the tread.
-    let (st, t) = (&mut *(ctx as *mut StairSides), &*t);
-    let o = PlanRef::from_raw(st.o);
-    let walls = PlanRef::from_raw(st.p).field(c"walls");
-    for section in st.walk.sections(o, t, borrowed(t.points, t.count)) {
-        for mut run in section.rails(o, walls, || plan_arrivals(st.p, true)) {
-            run.owner = st.o;
-            rail_add(st.out, run);
-        }
+impl<'a> Rails<'a> {
+    pub(crate) fn stair(&mut self, plan: PlanRef<'a>, stair: PlanRef<'a>) {
+        let mut walk = SideWalk::default();
+        let walls = plan.field(c"walls");
+        visit_stair(plan, stair, |step| {
+            for section in walk.sections(stair, step) {
+                for run in section.rails(stair, walls, || plan_arrivals(plan, true)) {
+                    self.add(run, stair, None);
+                }
+            }
+        });
     }
 }
 
+/// # Safety
+/// The drawing, including the stair, is readable for the lifetime of the
+/// result. Supply a null or editable CRT list as required by RailList::append.
 #[no_mangle]
 pub unsafe extern "C" fn stair_rails(p: *mut Json, o: *mut Json, out: *mut RailList) {
-    let mut sides = StairSides {
-        p,
-        o,
-        out,
-        walk: SideWalk::default(),
-    };
-    stair_layout(p, o, Some(stair_sides), (&raw mut sides).cast());
-}
-
-unsafe fn floor_there(p: *mut Json, f: *mut Faces, test: V) -> bool {
-    let i = usize::try_from(room_at(f, test)).ok();
-    let room = i.and_then(|i| borrowed((*f).room, (*f).n).get(i));
-    room.is_some_and(|r| CStr::from_ptr(room_kind(scene_library(), p, r.tag)) != c"open-below")
+    unsafe {
+        RailList::append(out, |rails| {
+            rails.stair(PlanRef::from_raw(p), PlanRef::from_raw(o))
+        })
+    }
 }
 
 /* Index of the stair with the most outline inside the ring, or the nearest
 one when none is. `within` tells whether a point lies in the ring. */
-fn guard_owner(sources: PlanRef<'_>, corner: V, within: impl Fn(V) -> bool) -> Option<i32> {
+fn guard_owner(sources: &[WellSource], corner: V, within: impl Fn(V) -> bool) -> Option<i32> {
     let mut owner = None;
     let mut best = 0.0;
     let mut area = 0.0;
     let mut nearest = f64::INFINITY;
     let mut previous = -1;
-    for item in sources.children() {
-        let k = item.num(c"index") as i32;
+    for item in sources {
+        let k = item.index;
         if previous != k {
             area = 0.0;
         }
         previous = k;
-        let d = dist(corner, item.xy());
+        let d = dist(corner, item.point);
         if best == 0.0 && d < nearest {
             nearest = d;
             owner = Some(k);
         }
-        if !within(item.xy()) {
+        if !within(item.point) {
             continue;
         }
-        area += item.num(c"area");
+        area += item.area;
         if area > best {
             best = area;
             owner = Some(k);
@@ -921,7 +1033,7 @@ fn well_sides(q: &[V], inner: Option<&[V]>, sign: f64) -> Vec<WellSide> {
         let normal = mul(perp(axis), sign);
         let corner = |i: usize| {
             inner
-                .map(|ring| ring[i])
+                .and_then(|ring| ring.get(i).copied())
                 .filter(|&c| dist(c, q[i]) < 6.0)
                 .unwrap_or_else(|| add(q[i], mul(normal, 1.75)))
         };
@@ -947,6 +1059,78 @@ fn open_spans(cuts: &[Range1], len: f64) -> impl Iterator<Item = Range1> + '_ {
     starts.zip(ends).map(|(lo, hi)| Range1 { lo, hi })
 }
 
+impl<'a> Rails<'a> {
+    pub(crate) fn guards(
+        &mut self,
+        lib: PlanRef<'_>,
+        plan: PlanRef<'a>,
+        index: i32,
+        faces: Option<FaceView<'_>>,
+    ) {
+        let mut sources = Vec::new();
+        let Some(open) = floor_stair_cuts(plan, index, Some(&mut sources)) else {
+            return;
+        };
+        if open.view().count() == 0 {
+            return;
+        }
+        let level = plan.field(c"levels").at(index);
+        let z = level.num(c"elevation");
+        let lower = rails_below(plan, index, true);
+        let doors = plan_arrivals(plan, true);
+        let walls = plan.field(c"walls");
+        let stairs = plan.field(c"stairs");
+        let tags = plan.field(c"roomTags");
+        let profiles = RoomProfiles::new(lib, lib, plan);
+        let floor_at = |q: V| {
+            let Some(f) = faces else {
+                return true;
+            };
+            f.room(f.room_at(q))
+                .is_some_and(|r| profiles.kind(tags.resolve_child(r.tag)) != c"open-below")
+        };
+        let floor = faces.map(|_| &floor_at as &dyn Fn(V) -> bool);
+        for outline in open.view().children() {
+            if !(3..=4096).contains(&outline.count()) {
+                continue;
+            }
+            let q = outline_points(outline);
+            let Some(k) = guard_owner(&sources, q[0], |p| inside_ring(outline, p)) else {
+                continue;
+            };
+            let stair = stairs.at(k);
+            if stair.is_null() {
+                continue;
+            }
+            let clockwise = ring_signed_area(outline) < 0.;
+            let mut inner = vec![V::default(); q.len()];
+            let inner = offset_outline(&q, 1.75, &mut inner).then_some(inner.as_slice());
+            let first = self.pieces.len();
+            for side in well_sides(&q, inner, if clockwise { -1. } else { 1. }) {
+                let (a, b) = (side.a, side.b);
+                let mut cuts = wall_covers(walls, level.id(), a, b, None);
+                let room = SPAN_LIMIT - cuts.len();
+                cuts.extend(arrival_cuts(&doors, a, b, z, 1., 0.5).take(room));
+                merge_spans(&mut cuts);
+                for span in open_spans(&cuts, dist(a, b)) {
+                    for r in side.guards(stair, &lower, floor, span, z) {
+                        self.add(r, stair, None);
+                    }
+                }
+            }
+            // A closed guard needs only one post where the ends meet.
+            if let [head, .., tail] = &mut self.pieces[first..] {
+                if head.geometry.start && dist(head.geometry.a, tail.geometry.b) < 0.01 {
+                    tail.geometry.end = false;
+                }
+            }
+        }
+    }
+}
+
+/// # Safety
+/// The plan outlives its guards. Faces must be null or a live graph from
+/// detect. The editable output follows the contract of RailList::append.
 #[no_mangle]
 pub unsafe extern "C" fn well_guards(
     p: *mut Json,
@@ -954,67 +1138,17 @@ pub unsafe extern "C" fn well_guards(
     floor0: *mut Faces,
     out: *mut RailList,
 ) {
-    let level = PlanRef::from_raw(p).field(c"levels").at(index);
-    let walls = PlanRef::from_raw(p).field(c"walls");
-    let stairs = get(p, c"stairs".as_ptr().cast_mut());
-    let sources = node(ARRAY);
-    let open = stair_outlines(p, index, sources);
-    let z = level.num(c"elevation");
-    let (mut lower, mut doors) = (Vec::new(), Vec::new());
-    if count(open) != 0 {
-        lower = rails_below(p, index, true);
-        doors = plan_arrivals(p, true);
+    unsafe {
+        RailList::append(out, |rails| {
+            let faces = (!floor0.is_null()).then(|| FaceView::from_raw(floor0));
+            rails.guards(
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(p),
+                index,
+                faces,
+            );
+        })
     }
-    let floor_at = |q: V| unsafe { floor_there(p, floor0, q) };
-    let floor: Option<&dyn Fn(V) -> bool> = if floor0.is_null() {
-        None
-    } else {
-        Some(&floor_at)
-    };
-    for i in 0..count(open) {
-        let ring = at(open, i);
-        let outline = PlanRef::from_raw(ring);
-        let m = outline.count();
-        if !(3..=4096).contains(&m) {
-            continue;
-        }
-        let mut q: Vec<V> = (0..m).map(|j| outline.at(j).xy()).collect();
-        let within = |spot: V| unsafe { in_outline(ring, spot) };
-        let owner = guard_owner(PlanRef::from_raw(sources), q[0], within);
-        let o = owner.map_or(null_mut(), |k| at(stairs, k));
-        if o.is_null() {
-            continue;
-        }
-        let clockwise = polygon_signed_area(ring) < 0.0;
-        let mut inner = vec![V::default(); q.len()];
-        let inset = offset_ring(q.as_mut_ptr(), m, 1.75, inner.as_mut_ptr());
-        let inner = inset.then_some(inner.as_slice());
-        let first = (*out).n;
-        for side in well_sides(&q, inner, if clockwise { -1.0 } else { 1.0 }) {
-            let (a, b) = (side.a, side.b);
-            let mut cuts = wall_covers(walls, level.id(), a, b, None);
-            let room = SPAN_LIMIT - cuts.len();
-            cuts.extend(arrival_cuts(&doors, a, b, z, 1.0, 0.5).take(room));
-            merge_spans(&mut cuts);
-            for span in open_spans(&cuts, dist(a, b)) {
-                for mut r in side.guards(PlanRef::from_raw(o), &lower, floor, span, z) {
-                    r.owner = o;
-                    rail_add(out, r);
-                }
-            }
-        }
-        // A guard all the way round needs one newel where it closes.
-        if (*out).n > first + 1 {
-            let runs = std::slice::from_raw_parts_mut((*out).runs, (*out).n as usize);
-            if let [head, .., tail] = &mut runs[first as usize..] {
-                if head.start && dist(head.a, tail.b) < 0.01 {
-                    tail.end = false;
-                }
-            }
-        }
-    }
-    drop(sources);
-    drop(open);
 }
 
 #[no_mangle]
@@ -1269,11 +1403,12 @@ struct RoomShape {
     label: V,
     area: f64,
 }
-unsafe fn room_shapes(f: &Faces) -> Vec<RoomShape> {
-    borrowed(f.room, f.n)
+fn room_shapes(f: FaceView<'_>) -> Vec<RoomShape> {
+    f.rooms()
         .iter()
-        .map(|r| RoomShape {
-            points: borrowed(r.p, r.n).to_vec(),
+        .enumerate()
+        .map(|(i, r)| RoomShape {
+            points: f.corners(i as i32).to_vec(),
             label: r.label,
             area: r.area,
         })
@@ -1347,7 +1482,7 @@ unsafe fn outline_stairwell(
     let wall_count = count(walls);
     let level_name = PlanRef::from_raw(level).id().to_owned();
     // The last arrival is the bottom of the stair, which is below this floor.
-    let mut doors = passages(p, o);
+    let mut doors = passages(PlanRef::from_raw(p), PlanRef::from_raw(o));
     doors.pop();
     if !layout.reaches_above {
         doors.clear();
@@ -1386,11 +1521,11 @@ unsafe fn outline_stairwell(
         }
     }
     let mut after = detect(p, id(level));
-    let rooms = room_shapes(&after);
+    let rooms = room_shapes(FaceView::from_raw(&after));
     let target = largest_room(&rooms, |r| within_ring(&q, r.label) && r.area < area * 1.5);
     if let Some(target) = target {
-        let old_rooms = room_shapes(&before);
-        let faces = &raw mut before;
+        let faces = FaceView::from_raw(&before);
+        let old_rooms = room_shapes(faces);
         let (chosen, moves) = well_tags(
             PlanRef::from_raw(tags),
             &level_name,
@@ -1398,7 +1533,7 @@ unsafe fn outline_stairwell(
             area,
             &old_rooms,
             &rooms,
-            |spot| unsafe { room_at(faces, spot) },
+            |spot| faces.room_at(spot),
         );
         for (i, spot) in moves {
             PlanEdit::from_raw(tags).at(i).set_point(c"at", spot);
@@ -1697,7 +1832,8 @@ impl StairSnap<'_> {
         }
     }
 
-    fn piece(&mut self, t: &Tread, points: &[V]) {
+    fn piece(&mut self, t: StairStep<'_>) {
+        let points = t.points;
         if t.flight == 0 {
             for (&a, &b) in points.iter().zip(points.iter().cycle().skip(1)) {
                 self.edge(a, b);
@@ -1715,12 +1851,6 @@ impl StairSnap<'_> {
             self.edge(t.back[0], t.back[1]);
         }
     }
-}
-
-unsafe extern "C" fn align_piece(ctx: *mut c_void, t: *mut Tread) {
-    // SAFETY: `align_stair_walls` lends its state, and the layout the tread.
-    let (s, t) = (&mut *(ctx as *mut StairSnap), &*t);
-    s.piece(t, borrowed(t.points, t.count));
 }
 
 unsafe fn align_stair_walls(o: *mut Json) {
@@ -1744,7 +1874,7 @@ unsafe fn align_stair_walls(o: *mut Json) {
         both: !stair.is(c"type", c"straight") && !stair.is(c"type", c"ramp"),
         spiral: stair.is(c"type", c"spiral"),
     };
-    stair_layout(plan(), o, Some(align_piece), (&raw mut snap0).cast());
+    visit_stair(PlanRef::from_raw(plan()), stair, |t| snap0.piece(t));
     let moves = snap0.axis.into_iter().zip(snap0.best);
     let q = moves
         .filter(|(_, d)| d.is_finite())
@@ -4424,6 +4554,60 @@ mod tests {
     }
 
     #[test]
+    fn invalid_native_lengths_are_rejected_before_building() {
+        for (n, cap) in [
+            (-1, 1),
+            (0, -1),
+            (2, 1),
+            (1, 1),
+            (0, 1),
+            (i32::MAX, i32::MAX),
+        ] {
+            let mut list = RailList {
+                n,
+                cap,
+                runs: null_mut(),
+            };
+            let mut called = false;
+            // No live buffer is supplied. Inconsistent headers must be
+            // rejected before dereferencing or attempting to resize it.
+            unsafe { RailList::append(&mut list, |_| called = true) };
+            assert!(!called);
+            assert_eq!((list.n, list.cap), (n, cap));
+            assert!(list.runs.is_null());
+        }
+    }
+
+    #[test]
+    fn clipping_preserves_style_and_drops_the_post_at_the_cut() {
+        let stair = json::Owned::from_bytes(br#"{"railStyle":"glass"}"#).unwrap();
+        for above in [true, false] {
+            let mut rails = Rails::default();
+            rails.add(
+                RailRun {
+                    a: v(10., 0.),
+                    b: v(20., 0.),
+                    za: 0.,
+                    zb: 10.,
+                    step: 1.,
+                    start: true,
+                    end: true,
+                    ..Default::default()
+                },
+                stair.view(),
+                None,
+            );
+            rails.clip_at(4., above);
+            let piece = rails.pieces()[0];
+            let run = piece.run();
+            assert_eq!(piece.style, c"glass");
+            assert!(piece.owner.same_node(stair.view()));
+            assert_eq!((run.start, run.end), (!above, above));
+            assert_eq!(if above { run.a.x } else { run.b.x }, 14.);
+        }
+    }
+
+    #[test]
     fn rail_list_shares_newels_and_stops_at_its_limit() {
         let owner = Plan::new(r#"{"newelSpacing":40,"balusterSpacing":5}"#);
         let mut list = RailList::default();
@@ -4443,7 +4627,7 @@ mod tests {
             for _ in 0..RUN_LIMIT {
                 rail_add(&raw mut list, run(200.0, 210.0));
             }
-            let runs = borrowed(list.runs, list.n);
+            let runs = list.prefix().unwrap();
             assert_eq!(runs.len(), RUN_LIMIT as usize);
             assert_eq!(
                 (runs[0].start, runs[0].posts, runs[0].pickets),
@@ -4538,13 +4722,20 @@ mod tests {
 
     #[test]
     fn guard_belongs_to_the_largest_stair_inside() {
-        let sources = Plan::new(
-            r#"[{"index":0,"x":1,"y":1,"area":5},{"index":1,"x":9,"y":9,"area":4},
-                {"index":1,"x":8,"y":8,"area":4},{"index":2,"x":99,"y":9,"area":50}]"#,
-        );
-        let corner = v(0.0, 0.0);
-        assert_eq!(guard_owner(sources.view(), corner, |q| q.x < 10.0), Some(1));
-        assert_eq!(guard_owner(sources.view(), corner, |_| false), Some(0));
+        let sources = [
+            (0, 1., 1., 5.),
+            (1, 9., 9., 4.),
+            (1, 8., 8., 4.),
+            (2, 99., 9., 50.),
+        ]
+        .map(|(index, x, y, area)| WellSource {
+            index,
+            point: v(x, y),
+            area,
+        });
+        let corner = v(0., 0.);
+        assert_eq!(guard_owner(&sources, corner, |q| q.x < 10.), Some(1));
+        assert_eq!(guard_owner(&sources, corner, |_| false), Some(0));
     }
 
     #[test]

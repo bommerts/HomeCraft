@@ -828,126 +828,155 @@ unsafe fn room_lines(
     }
 }
 
-unsafe fn rail_cost(rows: *mut Json, list: *mut RailList, level: bool) {
-    let mut posts: i32 = 0;
-    let mut pickets: i32 = 0;
-    let mut hand: f64 = 0.0f64;
-    {
-        let mut j: i32 = 0;
-        'cycle1: while j < (*list).n {
-            {
-                let r: RailRun = *(*list).runs.offset(j as isize);
-                let run0: f64 = dist(r.a, r.b);
-                if level {
-                    const NAMES: [*mut i8; 6] = [
-                        c"balusters".as_ptr().cast_mut(),
-                        c"open".as_ptr().cast_mut(),
-                        c"middle".as_ptr().cast_mut(),
-                        c"solid".as_ptr().cast_mut(),
-                        c"glass".as_ptr().cast_mut(),
-                        c"cable".as_ptr().cast_mut(),
-                    ];
-                    static COSTS: [f64; 6] =
-                        [55.0f64, 30.0f64, 36.0f64, 40.0f64, 180.0f64, 95.0f64];
-                    let mut k: i32 = 0;
-                    {
-                        let mut i: i32 = 0;
-                        while (i < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
-                            if strcmp(NAMES[i as usize], r.style) == 0 {
-                                k = i;
-                            }
-                            i += 1;
-                        }
-                    }
-                    let mut code: [i8; 64] = [0; 64];
-                    let mut label: [i8; 80] = [0; 80];
-                    snprintf(
-                        &raw mut code as *mut i8,
-                        size_of::<[i8; 64]>(),
-                        c"railing-%s".as_ptr().cast_mut(),
-                        NAMES[k as usize],
-                    );
-                    snprintf(
-                        &raw mut label as *mut i8,
-                        size_of::<[i8; 80]>(),
-                        c"Railing, %s".as_ptr().cast_mut(),
-                        NAMES[k as usize],
-                    );
-                    rate(
-                        quantity(
-                            rows,
-                            c"Interior Trim".as_ptr().cast_mut(),
-                            &raw mut code as *mut i8,
-                            &raw mut label as *mut i8,
-                            c"lf".as_ptr().cast_mut(),
-                            run0 / 12.0f64,
-                        ),
-                        COSTS[k as usize],
-                    );
-                    {
-                        j += 1;
-                        continue 'cycle1;
-                    }
-                }
-                posts += (r.start as i32) + (r.end as i32) + r.posts;
-                pickets += r.pickets;
-                hand += hypot(run0, r.zb - r.za) / 12.0f64;
-            }
-            j += 1;
-        }
-    }
-    rate(
-        quantity(
-            rows,
-            c"Interior Trim".as_ptr().cast_mut(),
-            c"stair-newel".as_ptr().cast_mut(),
-            c"Newel post".as_ptr().cast_mut(),
-            c"ea".as_ptr().cast_mut(),
-            posts as f64,
-        ),
-        135.0f64,
-    );
-    rate(
-        quantity(
-            rows,
-            c"Interior Trim".as_ptr().cast_mut(),
-            c"stair-baluster".as_ptr().cast_mut(),
-            c"Baluster".as_ptr().cast_mut(),
-            c"ea".as_ptr().cast_mut(),
-            pickets as f64,
-        ),
-        9.0f64,
-    );
-    rate(
-        quantity(
-            rows,
-            c"Interior Trim".as_ptr().cast_mut(),
-            c"stair-handrail".as_ptr().cast_mut(),
-            c"Handrail".as_ptr().cast_mut(),
-            c"lf".as_ptr().cast_mut(),
-            hand,
-        ),
-        14.0f64,
-    );
-    free((*list).runs as *mut c_void);
+fn priced_quantity<'a>(
+    rows: &'a mut PlanEdit<'_>,
+    category: &CStr,
+    code: &CStr,
+    label: &CStr,
+    unit: &CStr,
+    qty: f64,
+    price: f64,
+) -> Option<PlanEdit<'a>> {
+    let mut row = add_quantity(rows, category, code, label, unit, qty)?;
+    row.set_number(c"unitCost", price);
+    Some(row)
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct StringerCost {
-    pub runs: i32,
-    pub length: f64,
+fn rail_cost(rows: &mut PlanEdit<'_>, rails: &Rails<'_>, level: bool) {
+    let mut posts = 0i64;
+    let mut pickets = 0i64;
+    let mut hand = 0.;
+    let trim = c"Interior Trim";
+    for piece in rails.pieces() {
+        let r = piece.run();
+        let len = dist(r.a, r.b);
+        if level {
+            let (style, cost) = match piece.style.to_bytes() {
+                b"open" => (c"open", 30.),
+                b"middle" => (c"middle", 36.),
+                b"solid" => (c"solid", 40.),
+                b"glass" => (c"glass", 180.),
+                b"cable" => (c"cable", 95.),
+                _ => (c"balusters", 55.),
+            };
+            let code = bounded_label(&[c"railing-", style], 63);
+            let label = bounded_label(&[c"Railing, ", style], 79);
+            priced_quantity(rows, trim, &code, &label, c"lf", len / 12., cost);
+        } else {
+            posts += i64::from(r.start) + i64::from(r.end) + i64::from(r.posts);
+            pickets += i64::from(r.pickets);
+            hand += hypot(len, r.zb - r.za) / 12.;
+        }
+    }
+    priced_quantity(
+        rows,
+        trim,
+        c"stair-newel",
+        c"Newel post",
+        c"ea",
+        posts as f64,
+        135.,
+    );
+    priced_quantity(
+        rows,
+        trim,
+        c"stair-baluster",
+        c"Baluster",
+        c"ea",
+        pickets as f64,
+        9.,
+    );
+    priced_quantity(rows, trim, c"stair-handrail", c"Handrail", c"lf", hand, 14.);
 }
-unsafe extern "C" fn count_stringers(ctx: *mut c_void, t: *mut Tread) {
-    if (*t).flight == 0 {
-        return;
+
+fn stair_cost(rows: &mut PlanEdit<'_>, plan: PlanRef<'_>, stair: PlanRef<'_>) {
+    let (mut runs, mut length) = (0, 0.);
+    let layout = visit_stair(plan, stair, |step| {
+        if step.flight == 0 {
+            return;
+        }
+        if step.first_step {
+            runs += 1;
+            length += 12.;
+        }
+        length += hypot(dist(step.front[0], step.back[0]), step.step);
+    });
+    let mut rails = Rails::default();
+    rails.stair(plan, stair);
+    rail_cost(rows, &rails, false);
+    if layout.risers > 0 {
+        let center = stair.is(c"stringers", c"center");
+        let n = if center {
+            1
+        } else if stair.num(c"width") > 30. {
+            3
+        } else {
+            2
+        };
+        if let Some(mut row) = priced_quantity(
+            rows,
+            c"Framing",
+            c"stair-stringer-2x12",
+            c"Stair stringer, 2x12",
+            c"ea",
+            f64::from(n * runs),
+            38.,
+        ) {
+            let feet = row.view().num(c"length") + length * f64::from(n) / 12.;
+            row.set_number(c"length", feet);
+            let note = CString::new(format!("{feet:.1} lf total")).unwrap_or_default();
+            row.set_text(c"notes", &bounded_label(&[&note], 79));
+        }
+        if !center && !stair.is(c"stringers", c"open") {
+            priced_quantity(
+                rows,
+                c"Interior Trim",
+                c"stair-skirt",
+                c"Stair skirt board",
+                c"lf",
+                length / 6.,
+                6.,
+            );
+        }
+        if !stair.flag(c"openRisers") {
+            priced_quantity(
+                rows,
+                c"Interior Trim",
+                c"stair-riser",
+                c"Primed stair riser",
+                c"ea",
+                f64::from(layout.risers),
+                14.,
+            );
+        }
+        priced_quantity(
+            rows,
+            c"Interior Trim",
+            c"stair-tread-oak",
+            c"Oak stair tread",
+            c"ea",
+            f64::from(layout.treads),
+            48.,
+        );
     }
-    let cost: *mut StringerCost = ctx as *mut StringerCost;
-    if (*t).first_step {
-        (*cost).runs += 1;
-        (*cost).length += 12.0f64;
-    }
-    (*cost).length += hypot(dist((*t).front[0], (*t).back[0]), (*t).step);
+    priced_quantity(
+        rows,
+        c"Framing",
+        c"stair-landing-framing",
+        c"Stair landing framing",
+        c"sf",
+        layout.landing_area / 144.,
+        9.,
+    );
+    priced_quantity(
+        rows,
+        c"Framing",
+        c"ramp",
+        c"Ramp",
+        c"sf",
+        layout.ramp_area / 144.,
+        16.,
+    );
 }
 
 fn batt_value(stud: &CStr) -> Option<&'static CStr> {
@@ -4430,129 +4459,10 @@ unsafe fn other_lines(p: *mut Json, rows: *mut Json, level: *mut i8) {
                                         break 'cases4;
                                     }
                                     2 => {
-                                        let mut cost: StringerCost = StringerCost::default();
-                                        let layout: StairLayout = stair_layout(
-                                            p,
-                                            o,
-                                            Some(count_stringers),
-                                            &raw mut cost as *mut c_void,
-                                        );
-                                        let mut list: RailList = RailList::default();
-                                        stair_rails(p, o, &raw mut list);
-                                        rail_cost(rows, &raw mut list, false);
-                                        if layout.risers > 0 {
-                                            let n: i32 = if (is(
-                                                o,
-                                                c"stringers".as_ptr().cast_mut(),
-                                                c"center".as_ptr().cast_mut(),
-                                            )
-                                                as i32)
-                                                != 0
-                                            {
-                                                1
-                                            } else {
-                                                (if num(o, c"width".as_ptr().cast_mut()) > 30.0f64 {
-                                                    3
-                                                } else {
-                                                    2
-                                                })
-                                            };
-                                            let r: *mut Json = quantity(
-                                                rows,
-                                                c"Framing".as_ptr().cast_mut(),
-                                                c"stair-stringer-2x12".as_ptr().cast_mut(),
-                                                c"Stair stringer, 2x12".as_ptr().cast_mut(),
-                                                c"ea".as_ptr().cast_mut(),
-                                                (n * cost.runs) as f64,
-                                            );
-                                            if !r.is_null() {
-                                                rate(r, 38.0f64);
-                                                setnum(
-                                                    r,
-                                                    c"length".as_ptr().cast_mut(),
-                                                    num(r, c"length".as_ptr().cast_mut())
-                                                        + (cost.length * (n as f64)) / 12.0f64,
-                                                );
-                                                let mut note: [i8; 80] = [0; 80];
-                                                snprintf(
-                                                    &raw mut note as *mut i8,
-                                                    size_of::<[i8; 80]>(),
-                                                    c"%.1f lf total".as_ptr().cast_mut(),
-                                                    num(r, c"length".as_ptr().cast_mut()),
-                                                );
-                                                setstr(
-                                                    r,
-                                                    c"notes".as_ptr().cast_mut(),
-                                                    &raw mut note as *mut i8,
-                                                );
-                                            }
-                                            if !is(
-                                                o,
-                                                c"stringers".as_ptr().cast_mut(),
-                                                c"center".as_ptr().cast_mut(),
-                                            ) && !is(
-                                                o,
-                                                c"stringers".as_ptr().cast_mut(),
-                                                c"open".as_ptr().cast_mut(),
-                                            ) {
-                                                rate(
-                                                    quantity(
-                                                        rows,
-                                                        c"Interior Trim".as_ptr().cast_mut(),
-                                                        c"stair-skirt".as_ptr().cast_mut(),
-                                                        c"Stair skirt board".as_ptr().cast_mut(),
-                                                        c"lf".as_ptr().cast_mut(),
-                                                        cost.length / 6.0f64,
-                                                    ),
-                                                    6.0f64,
-                                                );
-                                            }
-                                            if !flag(o, c"openRisers".as_ptr().cast_mut()) {
-                                                rate(
-                                                    quantity(
-                                                        rows,
-                                                        c"Interior Trim".as_ptr().cast_mut(),
-                                                        c"stair-riser".as_ptr().cast_mut(),
-                                                        c"Primed stair riser".as_ptr().cast_mut(),
-                                                        c"ea".as_ptr().cast_mut(),
-                                                        layout.risers as f64,
-                                                    ),
-                                                    14.0f64,
-                                                );
-                                            }
-                                            rate(
-                                                quantity(
-                                                    rows,
-                                                    c"Interior Trim".as_ptr().cast_mut(),
-                                                    c"stair-tread-oak".as_ptr().cast_mut(),
-                                                    c"Oak stair tread".as_ptr().cast_mut(),
-                                                    c"ea".as_ptr().cast_mut(),
-                                                    layout.treads as f64,
-                                                ),
-                                                48.0f64,
-                                            );
-                                        }
-                                        rate(
-                                            quantity(
-                                                rows,
-                                                c"Framing".as_ptr().cast_mut(),
-                                                c"stair-landing-framing".as_ptr().cast_mut(),
-                                                c"Stair landing framing".as_ptr().cast_mut(),
-                                                c"sf".as_ptr().cast_mut(),
-                                                layout.landing_area / 144.0f64,
-                                            ),
-                                            9.0f64,
-                                        );
-                                        rate(
-                                            quantity(
-                                                rows,
-                                                c"Framing".as_ptr().cast_mut(),
-                                                c"ramp".as_ptr().cast_mut(),
-                                                c"Ramp".as_ptr().cast_mut(),
-                                                c"sf".as_ptr().cast_mut(),
-                                                layout.ramp_area / 144.0f64,
-                                            ),
-                                            16.0f64,
+                                        stair_cost(
+                                            &mut PlanEdit::from_raw(rows),
+                                            PlanRef::from_raw(p),
+                                            PlanRef::from_raw(o),
                                         );
                                         break 'cases4;
                                     }
@@ -6642,9 +6552,9 @@ unsafe fn calculate(
                             ) {
                                 deck_cost(p, rows, deck_railing(p, w, &raw mut faces));
                             } else if PlanRef::from_raw(w).is(c"kind", c"railing") {
-                                let mut list = RailList::default();
-                                railing_runs(p, w, &raw mut list);
-                                rail_cost(rows, &raw mut list, true);
+                                let mut rails = Rails::default();
+                                rails.wall(PlanRef::from_raw(p), PlanRef::from_raw(w));
+                                rail_cost(&mut PlanEdit::from_raw(rows), &rails, true);
                             } else {
                                 // SAFETY: the detected graph and wall belong to
                                 // this floor. The report is edited separately.
@@ -6681,9 +6591,14 @@ unsafe fn calculate(
                     }
                 }
                 if scope.is_null() {
-                    let mut list: RailList = RailList::default();
-                    well_guards(p, i, &raw mut faces, &raw mut list);
-                    rail_cost(rows, &raw mut list, true);
+                    let mut rails = Rails::default();
+                    rails.guards(
+                        PlanRef::from_raw(scene_library().data),
+                        PlanRef::from_raw(p),
+                        i,
+                        Some(FaceView::from_raw(&faces)),
+                    );
+                    rail_cost(&mut PlanEdit::from_raw(rows), &rails, true);
                 }
                 corner_costs(p, at(levels, i), &raw mut faces, rows, scope);
                 free_faces(&raw mut faces);
