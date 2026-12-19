@@ -5040,7 +5040,14 @@ static int duplicate_header_size(HWND h) {
     inspector_change(h, 0, L"36 in");
     return IDOK;
 }
+static HWND active_header_table;
 static int wider_header_size(HWND h) {
+    CHECK(IsWindow(active_header_table) && !GetWindowLongPtrW(active_header_table, DWLP_USER));
+    HWND grid = GetDlgItem(active_header_table, 10);
+    CHECK(ListView_GetItemCount(grid) == 5);
+    /* Reenter the parent while the last row's inspector owns a draft. */
+    SendMessageW(active_header_table, WM_COMMAND, 15, 0);
+    CHECK(ListView_GetItemCount(grid) == 5 && IsWindow(h));
     CHECK(!GetDlgItem(h, 301));
     inspector_choose(h, 0, L"2x8");
     return IDOK;
@@ -5049,12 +5056,24 @@ static int header_rules(HWND h) {
     HWND list = GetDlgItem(h, 10);
     CHECK(ListView_GetItemCount(list) == 4 && grid_row(h, L"Header", L"2x6") == 0);
     CHECK(grid_row(h, L"Openings", L"1") == 0);
+    LVITEMW previous = {.mask = LVIF_PARAM, .iItem = 0}, current = previous;
+    CHECK(ListView_GetItem(list, &previous) && previous.lParam);
     dialog_press(h, 12);
+    CHECK(ListView_GetItem(list, &current) && current.lParam != previous.lParam);
+    CHECK(ListView_SetItem(list, &previous));
+    SendMessageW(h, WM_COMMAND, 14, 0);
+    CHECK(ListView_GetItemCount(list) == 5);
+    CHECK(ListView_SetItem(list, &current));
+    NMITEMACTIVATE stale = {.hdr = {list, 10, NM_DBLCLK}, .iItem = 0, .lParam = previous.lParam};
+    SendMessageW(h, WM_NOTIFY, 10, (LPARAM)&stale);
+    CHECK(IsWindow(h) && ListView_GetItemCount(list) == 5);
     CHECK(ListView_GetItemCount(list) == 5 && grid_row(h, L"Header", L"2x10") == 0);
     CHECK(grid_row(h, L"Openings", L"1") == 0);
     ListView_SetItemState(list, 4, LVIS_FOCUSED | LVIS_SELECTED, LVIS_FOCUSED | LVIS_SELECTED);
     CHECK(!IsWindowEnabled(GetDlgItem(h, 14)));
+    active_header_table = h;
     child_click(list, 4, true);
+    active_header_table = NULL;
     CHECK(grid_row(h, L"Opening width", L"Wider openings") == 4);
     return IDOK;
 }

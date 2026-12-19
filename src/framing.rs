@@ -1,7 +1,22 @@
 use crate::*;
+use std::{cell::RefCell, ffi::CStr, rc::Rc};
+
+const STOCK_NAMES: [&CStr; 10] = [
+    c"2x3",
+    c"2x4",
+    c"2x6",
+    c"2x8",
+    c"2x10",
+    c"2x12",
+    c"I-9.5",
+    c"I-11.875",
+    c"I-14",
+    c"I-16",
+];
+
 const sizes: &[Lumber; 10] = &[
     Lumber {
-        size: c"2x3".as_ptr().cast_mut(),
+        size: STOCK_NAMES[0].as_ptr().cast_mut(),
         depth: 2.5f64,
         width: 1.5f64,
         floor_span: 0.0f64,
@@ -9,7 +24,7 @@ const sizes: &[Lumber; 10] = &[
         nominal: 3,
     },
     Lumber {
-        size: c"2x4".as_ptr().cast_mut(),
+        size: STOCK_NAMES[1].as_ptr().cast_mut(),
         depth: 3.5f64,
         width: 1.5f64,
         floor_span: 0.0f64,
@@ -17,7 +32,7 @@ const sizes: &[Lumber; 10] = &[
         nominal: 4,
     },
     Lumber {
-        size: c"2x6".as_ptr().cast_mut(),
+        size: STOCK_NAMES[2].as_ptr().cast_mut(),
         depth: 5.5f64,
         width: 1.5f64,
         floor_span: 129.0f64,
@@ -25,7 +40,7 @@ const sizes: &[Lumber; 10] = &[
         nominal: 6,
     },
     Lumber {
-        size: c"2x8".as_ptr().cast_mut(),
+        size: STOCK_NAMES[3].as_ptr().cast_mut(),
         depth: 7.25f64,
         width: 1.5f64,
         floor_span: 170.0f64,
@@ -33,7 +48,7 @@ const sizes: &[Lumber; 10] = &[
         nominal: 8,
     },
     Lumber {
-        size: c"2x10".as_ptr().cast_mut(),
+        size: STOCK_NAMES[4].as_ptr().cast_mut(),
         depth: 9.25f64,
         width: 1.5f64,
         floor_span: 216.0f64,
@@ -41,7 +56,7 @@ const sizes: &[Lumber; 10] = &[
         nominal: 10,
     },
     Lumber {
-        size: c"2x12".as_ptr().cast_mut(),
+        size: STOCK_NAMES[5].as_ptr().cast_mut(),
         depth: 11.25f64,
         width: 1.5f64,
         floor_span: 263.0f64,
@@ -49,7 +64,7 @@ const sizes: &[Lumber; 10] = &[
         nominal: 12,
     },
     Lumber {
-        size: c"I-9.5".as_ptr().cast_mut(),
+        size: STOCK_NAMES[6].as_ptr().cast_mut(),
         depth: 9.5f64,
         width: 2.5f64,
         floor_span: 192.0f64,
@@ -57,7 +72,7 @@ const sizes: &[Lumber; 10] = &[
         nominal: 0,
     },
     Lumber {
-        size: c"I-11.875".as_ptr().cast_mut(),
+        size: STOCK_NAMES[7].as_ptr().cast_mut(),
         depth: 11.875f64,
         width: 2.5f64,
         floor_span: 234.0f64,
@@ -65,7 +80,7 @@ const sizes: &[Lumber; 10] = &[
         nominal: 0,
     },
     Lumber {
-        size: c"I-14".as_ptr().cast_mut(),
+        size: STOCK_NAMES[8].as_ptr().cast_mut(),
         depth: 14.0f64,
         width: 2.5f64,
         floor_span: 264.0f64,
@@ -73,7 +88,7 @@ const sizes: &[Lumber; 10] = &[
         nominal: 0,
     },
     Lumber {
-        size: c"I-16".as_ptr().cast_mut(),
+        size: STOCK_NAMES[9].as_ptr().cast_mut(),
         depth: 16.0f64,
         width: 2.5f64,
         floor_span: 288.0f64,
@@ -81,38 +96,50 @@ const sizes: &[Lumber; 10] = &[
         nominal: 0,
     },
 ];
-#[no_mangle]
-pub unsafe extern "C" fn lumber(name: *mut i8) -> *mut Lumber {
-    if !name.is_null() {
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[Lumber; 10]>() / size_of::<Lumber>()) as i32)) {
-                if strcmp(name, sizes[i as usize].size) == 0 {
-                    return std::ptr::from_ref(&sizes[i as usize]).cast_mut();
-                }
-                i += 1;
-            }
-        }
-    }
-    return std::ptr::from_ref(&sizes[1]).cast_mut();
+fn stock_index(name: &CStr) -> Option<usize> {
+    STOCK_NAMES.iter().position(|&s| s == name)
 }
 
+fn stock_named(name: &CStr) -> &'static Lumber {
+    &sizes[stock_index(name).unwrap_or(1)]
+}
+
+fn beam_label(depth: f64) -> &'static CStr {
+    if depth == 11.875 {
+        c"11 7/8\" I-joist"
+    } else if depth == 9.5 {
+        c"9 1/2\" I-joist"
+    } else if depth == 14.0 {
+        c"14\" I-joist"
+    } else {
+        c"16\" I-joist"
+    }
+}
+
+/// # Safety
+/// A non-null name must be terminated. Treat the returned stock as read-only.
+#[no_mangle]
+pub unsafe extern "C" fn lumber(name: *mut i8) -> *mut Lumber {
+    let name = if name.is_null() {
+        c""
+    } else {
+        CStr::from_ptr(name)
+    };
+    std::ptr::from_ref(stock_named(name)).cast_mut()
+}
+
+/// # Safety
+/// The stock and its name must be readable. The returned label is borrowed.
 #[no_mangle]
 pub unsafe extern "C" fn stock_label(stock: *mut Lumber) -> *mut i8 {
-    if (*stock).nominal != 0 {
-        return (*stock).size;
-    }
-    if (*stock).depth == 11.875f64 {
-        return c"11 7/8\" I-joist".as_ptr().cast_mut();
-    }
-    if (*stock).depth == 9.5f64 {
-        return c"9 1/2\" I-joist".as_ptr().cast_mut();
-    }
-    return if (*stock).depth == 14.0f64 {
-        c"14\" I-joist".as_ptr().cast_mut()
-    } else {
-        c"16\" I-joist".as_ptr().cast_mut()
+    let Some(stock) = stock.as_ref() else {
+        return c"".as_ptr().cast_mut();
     };
+    if stock.nominal != 0 {
+        stock.size
+    } else {
+        beam_label(stock.depth).as_ptr().cast_mut()
+    }
 }
 
 #[no_mangle]
@@ -194,62 +221,37 @@ pub unsafe extern "C" fn joist_stock(p: *mut Json, level: *mut Json, ceiling: bo
     return automatic_joist(level);
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn header_stock(p: *mut Json, width: f64) -> *mut Lumber {
-    let table: *mut Json = get(settings(p), c"headerTable".as_ptr().cast_mut());
-    let mut best: *mut Json = null_mut::<Json>();
-    let mut largest: *mut Json = null_mut::<Json>();
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(table) {
-            {
-                let r: *mut Json = at(table, i);
-                if (*text(r, c"size".as_ptr().cast_mut())) == 0
-                    || num(r, c"upTo".as_ptr().cast_mut()) <= 0.0f64
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if largest.is_null()
-                    || num(r, c"upTo".as_ptr().cast_mut())
-                        > num(largest, c"upTo".as_ptr().cast_mut())
-                {
-                    largest = r;
-                }
-                if num(r, c"upTo".as_ptr().cast_mut()) >= width - 1e-06f64
-                    && (best.is_null()
-                        || num(r, c"upTo".as_ptr().cast_mut())
-                            < num(best, c"upTo".as_ptr().cast_mut()))
-                {
-                    best = r;
-                }
-            }
-            i += 1;
+fn header_stock_index(table: PlanRef<'_>, width: f64) -> usize {
+    let mut best = None;
+    let mut largest = None;
+    for row in table.children() {
+        let size = row.text(c"size");
+        let limit = row.num(c"upTo");
+        if size.is_empty() || limit <= 0.0 {
+            continue;
+        }
+        if largest.is_none_or(|(v, _)| limit > v) {
+            largest = Some((limit, size))
+        }
+        if limit >= width - 1e-6 && best.is_none_or(|(v, _)| limit < v) {
+            best = Some((limit, size))
         }
     }
-    if best.is_null() {
-        best = largest;
+    if let Some((_, name)) = best.or(largest) {
+        return stock_index(name).unwrap_or(5);
     }
-    if !best.is_null() {
-        let stock: *mut Lumber = lumber(text(best, c"size".as_ptr().cast_mut()));
-        return if (is(best, c"size".as_ptr().cast_mut(), (*stock).size) as i32) != 0 {
-            stock
-        } else {
-            lumber(c"2x12".as_ptr().cast_mut())
-        };
-    }
-    let index = if width <= 36.000001 {
-        2
-    } else if width <= 48.000001 {
-        3
-    } else if width <= 72.000001 {
-        4
-    } else {
-        5
-    };
-    std::ptr::from_ref(&sizes[index]).cast_mut()
+    DEFAULT_HEADERS
+        .iter()
+        .find(|&&(up_to, _)| width <= up_to + 1e-6)
+        .map_or(5, |&(_, i)| i)
+}
+
+/// # Safety
+/// The plan must be readable. The result belongs to the read-only stock table.
+#[no_mangle]
+pub unsafe extern "C" fn header_stock(p: *mut Json, width: f64) -> *mut Lumber {
+    let table = PlanRef::from_raw(p).settings().field(c"headerTable");
+    std::ptr::from_ref(&sizes[header_stock_index(table, width)]).cast_mut()
 }
 
 #[no_mangle]
@@ -1961,17 +1963,12 @@ unsafe extern "C" fn edit_framing(h: *mut c_void, changes: *mut Json, context: *
         ),
     );
     if flag(changes, c"_headers".as_ptr().cast_mut()) {
-        let mut table: *mut Json = get(changes, c"headerTable".as_ptr().cast_mut());
-        table = header_table(
-            h,
-            if !table.is_null() {
-                table
-            } else {
-                get(s, c"headerTable".as_ptr().cast_mut())
-            },
-        );
-        if !table.is_null() {
-            put(changes, c"headerTable".as_ptr().cast_mut(), table);
+        let mut initial = get(changes, c"headerTable".as_ptr().cast_mut());
+        if initial.is_null() {
+            initial = get(s, c"headerTable".as_ptr().cast_mut());
+        }
+        if let Some(table) = header_table(h, initial) {
+            PlanEdit::from_raw(changes).replace(c"headerTable", table);
         }
     }
     if flag(changes, c"_editLevel".as_ptr().cast_mut()) {
@@ -2899,501 +2896,595 @@ unsafe fn level_framing() {
     }
 }
 
-unsafe fn default_headers() -> *mut Json {
-    let rows: *mut Json = node(ARRAY);
-    let mut limits: [i32; 4] = [36, 48, 72, 9999];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[i32; 4]>() / size_of::<i32>()) as i32)) {
-            {
-                let r: *mut Json = push(rows, node(OBJECT));
-                setnum(r, c"upTo".as_ptr().cast_mut(), limits[i as usize] as f64);
-                setstr(r, c"size".as_ptr().cast_mut(), sizes[(i + 2) as usize].size);
-            }
-            i += 1;
+const HEADER_ROWS: usize = 512;
+const DEFAULT_HEADERS: [(f64, usize); 4] = [(36., 2), (48., 3), (72., 4), (9999., 5)];
+
+fn header_row(width: f64, stock: usize) -> json::Owned {
+    let mut row = json::Owned::empty_object();
+    row.edit().set_number(c"upTo", width);
+    row.edit().set_text(c"size", STOCK_NAMES[stock]);
+    row
+}
+
+fn default_headers() -> Vec<json::Owned> {
+    DEFAULT_HEADERS
+        .into_iter()
+        .map(|(width, i)| header_row(width, i))
+        .collect()
+}
+
+/// The upper limit is inclusive, within the same tolerance used for framing.
+/// The last row also handles openings beyond its nominal limit.
+fn header_index(rows: &[json::Owned], width: f64) -> Option<usize> {
+    let last = rows.len().checked_sub(1)?;
+    Some(
+        rows.partition_point(|r| r.view().num(c"upTo") < width - 1e-6)
+            .min(last),
+    )
+}
+
+fn insert_limit(rows: &mut Vec<json::Owned>, row: json::Owned) -> usize {
+    let width = row.view().num(c"upTo");
+    let index = rows.partition_point(|r| r.view().num(c"upTo") <= width);
+    rows.insert(index, row);
+    index
+}
+
+struct HeaderTable {
+    rows: Vec<json::Owned>,
+    widths: Vec<f64>,
+    manual: usize,
+}
+
+impl HeaderTable {
+    fn new(initial: PlanRef<'_>, openings: PlanRef<'_>) -> Option<Self> {
+        if initial.count() > HEADER_ROWS as i32 {
+            return None;
         }
-    }
-    return rows;
-}
-
-const HEADER_ROWS: i32 = 512;
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct HeaderEdit {
-    pub table: *mut Json,
-    pub h: *mut c_void,
-    pub grid: *mut c_void,
-    pub layout: DialogLayout,
-    pub loading: bool,
-}
-unsafe fn header_columns(grid: *mut c_void) {
-    let titles: [&[u16]; 3] = [
-        wide_str!("Opening width"),
-        wide_str!("Header"),
-        wide_str!("Openings"),
-    ];
-    let widths: [i32; 3] = [47, 31, 22];
-    list_columns(grid, titles, widths);
-}
-
-unsafe fn header_select(d: *mut HeaderEdit) {
-    let k: i32 = (SendMessageW(
-        (*d).grid,
-        (4096 + 12) as u32,
-        -1i32 as u64,
-        (((((((2u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-            as i32) as u32) as i64),
-    ) as i32);
-    EnableWindow(
-        GetDlgItem((*d).h, 12),
-        ((count((*d).table) < HEADER_ROWS) as i32),
-    );
-    EnableWindow(GetDlgItem((*d).h, 13), (k >= 0) as i32);
-    EnableWindow(
-        GetDlgItem((*d).h, 14),
-        ((k >= 0 && k + 1 < count((*d).table)) as i32),
-    );
-}
-
-unsafe fn header_fill(d: *mut HeaderEdit, focus: i32) {
-    (*d).loading = true;
-    let grid: *mut c_void = (*d).grid;
-    SendMessageW(grid, 11u32, 0u64, 0i64);
-    (SendMessageW(grid, (4096 + 9) as u32, 0u64, 0i64) as i32);
-    let mut totals: [i32; 512] = [0; 512];
-    let mut manual: i32 = 0;
-    let openings: *mut Json = get(plan(), c"openings".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(openings) {
-            {
-                let o: *mut Json = at(openings, i);
-                if (*text(o, c"headerSize".as_ptr().cast_mut())) != 0 {
-                    manual += 1;
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let w: f64 = num(o, c"width".as_ptr().cast_mut());
-                let mut lo: i32 = 0;
-                let mut hi: i32 = count((*d).table) - 1;
-                while lo < hi {
-                    let mid: i32 = (lo + hi) / 2;
-                    if num(at((*d).table, mid), c"upTo".as_ptr().cast_mut()) >= w - 1e-06f64 {
-                        hi = mid;
-                    } else {
-                        lo = mid + 1;
-                    }
-                }
-                totals[lo as usize] += 1;
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count((*d).table) {
-            {
-                let row: *mut Json = at((*d).table, i);
-                let mut span: [u16; 128] = [0; 128];
-                let mut size: [u16; 96] = [0; 96];
-                let mut qty: [u16; 32] = [0; 32];
-                if i + 1 == count((*d).table) {
-                    wcscpy(
-                        &raw mut span as *mut u16,
-                        if i != 0 {
-                            wide_ptr!("Wider openings")
-                        } else {
-                            wide_ptr!("All openings")
-                        },
-                    );
+        let mut rows = Vec::new();
+        if initial.kind() == ARRAY {
+            for item in initial.children() {
+                let mut row = if item.kind() == OBJECT {
+                    item.duplicate()?
                 } else {
-                    let mut width: [i8; 64] = [0; 64];
-                    let mut formatted: [u16; 64] = [0; 64];
-                    plan_length(
-                        &raw mut width as *mut i8,
-                        num(row, c"upTo".as_ptr().cast_mut()),
-                        plan(),
-                    );
-                    write_wide(&mut formatted, fixed_cstr(&width));
-                    swprintf(
-                        &raw mut span as *mut u16,
-                        (((size_of::<[u16; 128]>() / size_of::<u16>()) as i32) as usize),
-                        wide_ptr!("Up to %ls"),
-                        &raw mut formatted as *mut u16,
-                    );
+                    json::Owned::empty_object()
+                };
+                row.edit()
+                    .set_number(c"upTo", clamp(item.number(c"upTo", 9999.), 1., 9999.));
+                if stock_index(item.text(c"size")).is_none() {
+                    row.edit().set_text(c"size", c"2x12");
                 }
-                wide_source(
-                    &mut size,
-                    stock_label(lumber(text(row, c"size".as_ptr().cast_mut()))),
-                );
-                swprintf(
-                    &raw mut qty as *mut u16,
-                    (((size_of::<[u16; 32]>() / size_of::<u16>()) as i32) as usize),
-                    wide_ptr!("%d"),
-                    totals[i as usize],
-                );
-                let cells: [&[u16]; 3] = [&span, &size, &qty];
-                insert_report_row(grid, cells);
+                insert_limit(&mut rows, row);
             }
-            i += 1;
+        }
+        if let Some(last) = rows.last_mut() {
+            last.edit().set_number(c"upTo", 9999.);
+        } else {
+            rows = default_headers()
+        }
+        let mut widths = Vec::new();
+        let mut manual = 0;
+        for opening in openings.children() {
+            if opening.text(c"headerSize").is_empty() {
+                widths.push(opening.num(c"width"));
+            } else {
+                manual += 1
+            }
+        }
+        Some(Self {
+            rows,
+            widths,
+            manual,
+        })
+    }
+
+    fn into_plan(self) -> json::Owned {
+        let mut out = json::Owned::empty_array();
+        for row in self.rows {
+            out.edit().append_owned(row);
+        }
+        out
+    }
+
+    fn counts(&self) -> Vec<usize> {
+        let mut totals = vec![0; self.rows.len()];
+        for &width in &self.widths {
+            if let Some(i) = header_index(&self.rows, width) {
+                totals[i] += 1;
+            }
+        }
+        totals
+    }
+
+    fn draft(&self, current: Option<usize>) -> Option<json::Owned> {
+        if let Some(i) = current {
+            return self.rows.get(i)?.view().duplicate();
+        }
+        if self.rows.len() >= HEADER_ROWS {
+            return None;
+        }
+        let previous = self
+            .rows
+            .iter()
+            .rev()
+            .nth(1)
+            .map_or(0., |r| r.view().num(c"upTo"));
+        Some(header_row(clamp(previous + 24., 1., 9998.), 4))
+    }
+
+    fn conflict(&self, current: Option<usize>, width: f64) -> bool {
+        self.rows
+            .iter()
+            .enumerate()
+            .any(|(i, row)| Some(i) != current && (row.view().num(c"upTo") - width).abs() <= 1e-6)
+    }
+
+    fn erase(&mut self, index: usize) -> bool {
+        if index >= self.rows.len().saturating_sub(1) {
+            return false;
+        }
+        self.rows.remove(index);
+        true
+    }
+}
+
+struct HeaderEdit {
+    table: HeaderTable,
+    grid: *mut c_void,
+    layout: DialogLayout,
+    generation: u32,
+}
+
+impl HeaderEdit {
+    fn valid_selection(&self, tag: i64) -> Option<usize> {
+        control_index(tag, self.generation, self.table.rows.len())
+    }
+
+    /// # Safety
+    /// The dialog owns a live list view. Use the generation as well as
+    /// the index, since a refresh can reuse a row's former position.
+    unsafe fn selected(&self, window: DialogWindow<'_>) -> Option<usize> {
+        if !window.is_live() || self.grid.is_null() {
+            return None;
+        }
+        let position = SendMessageW(self.grid, 4096 + 12, u64::MAX, 2) as i32;
+        if !window.is_live() || position < 0 {
+            return None;
+        }
+        let tag = list_item_tag(self.grid, position)?;
+        self.valid_selection(tag)
+    }
+
+    unsafe fn enable_actions(&self, window: DialogWindow<'_>) {
+        let current = self.selected(window);
+        let n = self.table.rows.len();
+        for (cmd, enabled) in [
+            (12, n < HEADER_ROWS),
+            (13, current.is_some()),
+            (14, current.is_some_and(|i| i + 1 < n)),
+        ] {
+            if !window.is_live() {
+                return;
+            }
+            EnableWindow(GetDlgItem(window.handle, cmd), i32::from(enabled));
         }
     }
-    let mut info: [u16; 192] = [0; 192];
-    swprintf(
-        &raw mut info as *mut u16,
-        (((size_of::<[u16; 192]>() / size_of::<u16>()) as i32) as usize),
-        wide_ptr!("%d openings use this table. %d have a custom size."),
-        count(openings) - manual,
-        manual,
-    );
-    SetDlgItemTextW((*d).h, 16, &raw mut info as *mut u16);
-    {
-        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-        _macro_lvi.stateMask = (2 | 1) as u32;
-        _macro_lvi.state = (2 | 1) as u32;
-        SendMessageW(
-            grid,
-            (4096 + 43) as u32,
-            focus as u64,
-            &raw mut _macro_lvi as i64,
+
+    unsafe fn columns(&self) {
+        list_columns(
+            self.grid,
+            [
+                wide_str!("Opening width"),
+                wide_str!("Header"),
+                wide_str!("Openings"),
+            ],
+            [47, 31, 22],
         );
     }
-    (SendMessageW(grid, (4096 + 67) as u32, 0u64, focus as i64) as i32);
-    (SendMessageW(
-        grid,
-        (4096 + 19) as u32,
-        focus as u64,
-        (((((((0u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-            as i32) as u32) as i64),
-    ) as i32);
-    SendMessageW(grid, 11u32, 1u64, 0i64);
-    InvalidateRect(grid, null_mut::<tagRECT>(), 1);
-    (*d).loading = false;
-    header_select(d);
-}
 
-unsafe fn insert_limit(rows: *mut Json, row: *mut Json) -> i32 {
-    let mut k: i32 = count(rows);
-    push(rows, row);
-    while k > 0
-        && num(at(rows, k - 1), c"upTo".as_ptr().cast_mut()) > num(row, c"upTo".as_ptr().cast_mut())
-    {
-        (*(*rows).child.offset(k as isize)) = *(*rows).child.offset((k - 1) as isize);
-        k -= 1;
+    fn labels(&self, plan: PlanRef<'_>) -> Vec<[Vec<u16>; 3]> {
+        let totals = self.table.counts();
+        self.table
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let span = if i + 1 == self.table.rows.len() {
+                    if i == 0 {
+                        "All openings".to_owned()
+                    } else {
+                        "Wider openings".to_owned()
+                    }
+                } else {
+                    format!("Up to {}", plan_length_text(plan, row.view().num(c"upTo")))
+                };
+                let stock = stock_index(row.view().text(c"size")).unwrap_or(1);
+                let label = if stock < 6 {
+                    STOCK_NAMES[stock]
+                } else {
+                    beam_label(sizes[stock].depth)
+                };
+                [
+                    span.encode_utf16().chain([0]).collect(),
+                    windows_units(label).chain([0]).collect(),
+                    totals[i].to_string().encode_utf16().chain([0]).collect(),
+                ]
+            })
+            .collect()
     }
-    (*(*rows).child.offset(k as isize)) = row;
-    return k;
-}
 
-unsafe fn header_action(d: *mut HeaderEdit, cmd: i32) {
-    let rows: *mut Json = (*d).table;
-    let mut k: i32 = (SendMessageW(
-        (*d).grid,
-        (4096 + 12) as u32,
-        -1i32 as u64,
-        (((((((2u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-            as i32) as u32) as i64),
-    ) as i32);
-    if cmd == 15 {
-        drop(rows);
-        (*d).table = default_headers();
-        header_fill(d, 0);
-        return;
-    }
-    if cmd == 14 {
-        if k < 0 || k + 1 >= count(rows) {
-            return;
-        }
-        remove_at(rows, k);
-        header_fill(d, k);
-        return;
-    }
-    let add: bool = cmd == 12;
-    let wide_row: bool = !add && k == count(rows) - 1;
-    if ((if (add as i32) != 0 {
-        ((count(rows) >= HEADER_ROWS) as i32)
-    } else {
-        ((cmd != 13 || k < 0) as i32)
-    }) != 0)
-    {
-        return;
-    }
-    let mut row: *mut Json = if (add as i32) != 0 {
-        node(OBJECT)
-    } else {
-        copy(at(rows, k))
-    };
-    if add {
-        setnum(
-            row,
-            c"upTo".as_ptr().cast_mut(),
-            clamp(
-                num(at(rows, count(rows) - 2), c"upTo".as_ptr().cast_mut()) + 24.0f64,
-                1.0f64,
-                9998.0f64,
+    /// # Safety
+    /// Run only on the registered dialog thread. No plan references are
+    /// retained across list messages, which can close the window.
+    unsafe fn fill(&mut self, window: DialogWindow<'_>, focus: usize) {
+        let grid = self.grid;
+        let cells = self.labels(PlanRef::from_raw(plan()));
+        let mut info = [0u16; 192];
+        append_wide(
+            &mut info,
+            &format!(
+                "{} openings use this table. {} have a custom size.",
+                self.table.widths.len(),
+                self.table.manual
             ),
         );
-        setstr(
-            row,
-            c"size".as_ptr().cast_mut(),
-            c"2x10".as_ptr().cast_mut(),
-        );
-    }
-    let mut f: [Setting; 2] = [
-        Setting {
-            page: wide_ptr!("Header"),
-            path: c"upTo".as_ptr().cast_mut(),
-            label: wide_ptr!("Opening width up to"),
-            type_: POSITIVE,
-            initial: 96.0f64,
-            min: 1.0f64,
-            max: 9998.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Header"),
-            path: c"size".as_ptr().cast_mut(),
-            label: if (wide_row as i32) != 0 {
-                wide_ptr!("Wider openings")
-            } else {
-                wide_ptr!("Header size")
-            },
-            type_: CHOICE,
-            initial: 4.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"2x3|2x4|2x6|2x8|2x10|2x12|I-9.5|I-11.875|I-14|I-16"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Header Specification"),
-        target: row,
-        fields: (&raw mut f as *mut Setting).offset((wide_row as i32) as isize),
-        count: (((size_of::<[Setting; 2]>() / size_of::<Setting>()) as i32) - (wide_row as i32)),
-        owner: (*d).h,
-        ..Default::default()
-    };
-    'cycle1: while inspect_settings(&raw mut ui) {
-        let mut conflict: bool = false;
-        {
-            let mut i: i32 = 0;
-            while i < count(rows) {
-                if (((add as i32) != 0 || i != k)
-                    && fabs(
-                        num(at(rows, i), c"upTo".as_ptr().cast_mut())
-                            - num(row, c"upTo".as_ptr().cast_mut()),
-                    ) <= 1e-06f64)
-                {
-                    conflict = true;
-                }
-                i += 1;
+        let Some(next) = self.generation.checked_add(1) else {
+            EndDialog(window.handle, 0);
+            return;
+        };
+        self.generation = next;
+        SendMessageW(grid, 11, 0, 0);
+        if !window.is_live() {
+            return;
+        }
+        SendMessageW(grid, 4096 + 9, 0, 0);
+        for (i, [span, label, qty]) in cells.iter().enumerate() {
+            if !window.is_live() {
+                return;
             }
+            let Some(tag) = control_tag(self.generation, i) else {
+                break;
+            };
+            insert_tagged_row(grid, [span, label, qty], tag);
         }
-        if conflict {
-            native_prompt(
-                (*d).h,
-                wide_ptr!("This width is already in the table. Choose a different width."),
-                wide_ptr!("Header Sizes"),
-                (0 | 64) as u32,
-            );
-            {
-                continue 'cycle1;
-            }
+        if !window.is_live() {
+            return;
         }
-        if !add {
-            remove_at(rows, k);
+        SetDlgItemTextW(window.handle, 16, info.as_mut_ptr());
+        if !window.is_live() {
+            return;
         }
-        k = insert_limit(rows, row);
-        row = null_mut::<Json>();
-        header_fill(d, k);
-        break 'cycle1;
+        let mut selection = tagLVITEMW {
+            stateMask: 3,
+            state: 3,
+            ..Default::default()
+        };
+        SendMessageW(grid, 4096 + 43, focus as u64, &raw mut selection as i64);
+        if !window.is_live() {
+            return;
+        }
+        SendMessageW(grid, 4096 + 67, 0, focus as i64);
+        if !window.is_live() {
+            return;
+        }
+        SendMessageW(grid, 4096 + 19, focus as u64, 0);
+        if !window.is_live() {
+            return;
+        }
+        SendMessageW(grid, 11, 1, 0);
+        if window.is_live() {
+            InvalidateRect(grid, null_mut(), 1);
+            self.enable_actions(window);
+        }
     }
-    drop(row);
-}
 
-unsafe extern "C" fn header_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let mut d: *mut HeaderEdit = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut HeaderEdit);
-    if msg == 272u32 {
-        static anchors: [DialogAnchor; 8] = [
-            DialogAnchor {
-                id: 10,
-                flags: GROW_X | GROW_Y,
+    unsafe fn action(&mut self, window: DialogWindow<'_>, cmd: i32) {
+        if cmd == 15 {
+            self.table.rows = default_headers();
+            self.fill(window, 0);
+            return;
+        }
+        let current = if cmd == 12 {
+            None
+        } else {
+            let Some(i) = self.selected(window) else {
+                return;
+            };
+            Some(i)
+        };
+        if !window.is_live() {
+            return;
+        }
+        if cmd == 14 {
+            if let Some(i) = current.filter(|&i| self.table.erase(i)) {
+                self.fill(window, i);
+            }
+            return;
+        }
+        let Some(mut row) = self.table.draft(current) else {
+            return;
+        };
+        let wide_row = current.is_some_and(|i| i + 1 == self.table.rows.len());
+        let mut settings = [
+            Setting {
+                page: wide_ptr!("Header"),
+                path: c"upTo".as_ptr().cast_mut(),
+                label: wide_ptr!("Opening width up to"),
+                type_: POSITIVE,
+                initial: 96.,
+                min: 1.,
+                max: 9998.,
+                ..Setting::EMPTY
             },
-            DialogAnchor {
-                id: 12,
-                flags: MOVE_X,
-            },
-            DialogAnchor {
-                id: 13,
-                flags: MOVE_X,
-            },
-            DialogAnchor {
-                id: 14,
-                flags: MOVE_X,
-            },
-            DialogAnchor {
-                id: 15,
-                flags: MOVE_X,
-            },
-            DialogAnchor {
-                id: 16,
-                flags: GROW_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 1,
-                flags: MOVE_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 2,
-                flags: MOVE_X | MOVE_Y,
+            Setting {
+                page: wide_ptr!("Header"),
+                path: c"size".as_ptr().cast_mut(),
+                label: if wide_row {
+                    wide_ptr!("Wider openings")
+                } else {
+                    wide_ptr!("Header size")
+                },
+                type_: CHOICE,
+                initial: 4.,
+                options: c"2x3|2x4|2x6|2x8|2x10|2x12|I-9.5|I-11.875|I-14|I-16"
+                    .as_ptr()
+                    .cast_mut(),
+                ..Setting::EMPTY
             },
         ];
-        d = lp as *mut HeaderEdit;
-        SetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            lp,
-        );
-        (*d).h = h;
-        (*d).grid = GetDlgItem(h, 10);
-        (*d).layout = dialog_layout(h, &anchors);
-        (SendMessageW(
-            (*d).grid,
-            (4096 + 54) as u32,
-            0u64,
-            (((1 | 32) | 65536) | 16384) as i64,
-        ) as u32);
-        header_columns((*d).grid);
-        header_fill(d, 0);
-        SetFocus((*d).grid);
-        return 0i64;
-    }
-    if d.is_null() {
-        return 0i64;
-    }
-    if resize_dialog(h, (*d).layout, msg, wp, lp) {
-        if msg == 5u32 {
-            header_columns((*d).grid);
-        }
-        return 1i64;
-    }
-    if msg == 78u32 && wp == 10u64 && !(*d).loading {
-        let event: *mut tagNMHDR = lp as *mut tagNMHDR;
-        if (*event).code == (-101i32 as u32) {
-            header_select(d);
-        }
-        if (*event).code == (-3i32 as u32) && (*(lp as *mut tagNMITEMACTIVATE)).iItem >= 0 {
-            header_action(d, 13);
-        }
-        if (*event).code == (-155i32 as u32) {
-            let key: u16 = (*(event as *mut tagLVKEYDOWN)).wVKey;
-            if (key as i32) == 113 {
-                header_action(d, 13);
+        let fields = &mut settings[usize::from(wide_row)..];
+        let mut form = Inspector {
+            title: wide_ptr!("Header Specification"),
+            target: row.as_mut_ptr(),
+            fields: fields.as_mut_ptr(),
+            count: fields.len() as i32,
+            owner: window.handle,
+            ..Default::default()
+        };
+        // Only the detached draft is exposed to the nested inspector.
+        while window.is_live() && inspect_settings(&mut form) {
+            if !window.is_live() {
+                return;
             }
-            if (key as i32) == 45 {
-                header_action(d, 12);
+            if self.table.conflict(current, row.view().num(c"upTo")) {
+                native_prompt(
+                    window.handle,
+                    wide_ptr!("This width is already in the table. Choose a different width."),
+                    wide_ptr!("Header Sizes"),
+                    64,
+                );
+                continue;
             }
-            if (key as i32) == 46 {
-                header_action(d, 14);
+            if let Some(i) = current {
+                self.table.rows.remove(i);
             }
+            let i = insert_limit(&mut self.table.rows, row);
+            self.fill(window, i);
+            break;
         }
-        return 0i64;
     }
-    if msg != 273u32 {
-        return 0i64;
+
+    /// # Safety
+    /// Dispatch only from the registered resource. For WM_NOTIFY, Windows
+    /// lends the originating list's payload for this message.
+    unsafe fn message(&mut self, window: DialogWindow<'_>, msg: u32, wp: u64, lp: i64) -> i64 {
+        let h = window.handle;
+        if msg == 272 {
+            static ANCHORS: [DialogAnchor; 8] = [
+                DialogAnchor {
+                    id: 10,
+                    flags: GROW_X | GROW_Y,
+                },
+                DialogAnchor {
+                    id: 12,
+                    flags: MOVE_X,
+                },
+                DialogAnchor {
+                    id: 13,
+                    flags: MOVE_X,
+                },
+                DialogAnchor {
+                    id: 14,
+                    flags: MOVE_X,
+                },
+                DialogAnchor {
+                    id: 15,
+                    flags: MOVE_X,
+                },
+                DialogAnchor {
+                    id: 16,
+                    flags: GROW_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 1,
+                    flags: MOVE_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 2,
+                    flags: MOVE_X | MOVE_Y,
+                },
+            ];
+            self.grid = GetDlgItem(h, 10);
+            if self.grid.is_null() {
+                EndDialog(h, 0);
+                return 0;
+            }
+            self.layout = dialog_layout(h, &ANCHORS);
+            if !window.is_live() {
+                return 0;
+            }
+            SendMessageW(self.grid, 4096 + 54, 0, 1 | 32 | 65536 | 16384);
+            if window.is_live() {
+                self.columns()
+            }
+            if window.is_live() {
+                self.fill(window, 0)
+            }
+            if window.is_live() {
+                SetFocus(self.grid);
+            }
+            return 0;
+        }
+        if self.grid.is_null() {
+            return 0;
+        }
+        if resize_dialog(h, self.layout, msg, wp, lp) {
+            if msg == 5 && window.is_live() {
+                self.columns()
+            }
+            return 1;
+        }
+        if msg == 78 && wp == 10 && lp != 0 {
+            let note = lp as *const tagNMHDR;
+            if (*note).hwndFrom != self.grid || (*note).idFrom != 10 {
+                return 0;
+            }
+            match (*note).code as i32 {
+                -101 => self.enable_actions(window),
+                -3 => {
+                    // Copy the event values before querying a control which may dispatch again.
+                    let click = lp as *const tagNMITEMACTIVATE;
+                    let index = (*click).iItem as usize;
+                    let tag = (*click).lParam;
+                    if index < self.table.rows.len()
+                        && (tag == 0 || self.valid_selection(tag) == Some(index))
+                        && self.selected(window) == Some(index)
+                        && window.is_live()
+                    {
+                        self.action(window, 13);
+                    }
+                }
+                -155 => match (*(lp as *const tagLVKEYDOWN)).wVKey {
+                    113 => self.action(window, 13),
+                    45 => self.action(window, 12),
+                    46 => self.action(window, 14),
+                    _ => {}
+                },
+                _ => {}
+            }
+            return 0;
+        }
+        if msg != 273 {
+            return 0;
+        }
+        match wp as u16 as i32 {
+            1 => {
+                EndDialog(h, 1);
+            }
+            2 => {
+                EndDialog(h, 0);
+            }
+            cmd @ 12..=15 => self.action(window, cmd),
+            _ => return 0,
+        }
+        1
     }
-    let cmd: i32 = ((wp & 65535u64) as u16) as i32;
-    if cmd == 1 || cmd == 2 {
-        EndDialog(h, ((cmd == 1) as i32) as i64);
-    } else if cmd >= 12 && cmd <= 15 {
-        header_action(d, cmd);
-    } else {
-        return 0i64;
-    }
-    return 1i64;
 }
 
-unsafe fn header_table(h: *mut c_void, initial: *mut Json) -> *mut Json {
-    if count(initial) > HEADER_ROWS {
+unsafe fn header_table(owner: *mut c_void, initial: *mut Json) -> Option<json::Owned> {
+    let _guard = EditorGuard::enter();
+    let instance = app().doc.get().instance;
+    let source = plan();
+    let Some(table) = HeaderTable::new(
+        PlanRef::from_raw(initial),
+        PlanRef::from_raw(source).field(c"openings"),
+    ) else {
         native_prompt(
-            h,
+            owner,
             wide_ptr!("This table has too many width limits to edit."),
             wide_ptr!("Header Sizes"),
-            (0 | 64) as u32,
+            64,
         );
-        return null_mut::<Json>();
-    }
-    let mut d: HeaderEdit = HeaderEdit::default();
-    if count(initial) == 0 || (*initial).kind != ARRAY {
-        d.table = default_headers();
-    } else {
-        d.table = node(ARRAY);
-        {
-            let mut i: i32 = 0;
-            while i < count(initial) {
-                {
-                    let item: *mut Json = at(initial, i);
-                    let r: *mut Json = if (*item).kind == OBJECT {
-                        copy(item)
-                    } else {
-                        node(OBJECT)
-                    };
-                    setnum(
-                        r,
-                        c"upTo".as_ptr().cast_mut(),
-                        clamp(
-                            number(item, c"upTo".as_ptr().cast_mut(), 9999.0f64),
-                            1.0f64,
-                            9999.0f64,
-                        ),
-                    );
-                    if !is(
-                        r,
-                        c"size".as_ptr().cast_mut(),
-                        (*lumber(text(r, c"size".as_ptr().cast_mut()))).size,
-                    ) {
-                        setstr(r, c"size".as_ptr().cast_mut(), c"2x12".as_ptr().cast_mut());
-                    }
-                    insert_limit(d.table, r);
-                }
-                i += 1;
-            }
+        return None;
+    };
+    let state = Rc::new(RefCell::new(HeaderEdit {
+        table,
+        grid: null_mut(),
+        layout: DialogLayout::default(),
+        generation: 0,
+    }));
+    let callback = state.clone();
+    // The registration pins this private draft. A nested row editor may
+    // pump commands for its parent. Ignore them until the edit completes.
+    let accepted = run_dialog(owner, 228, move |window, msg, wp, lp| {
+        if !window.is_live() {
+            return 0;
         }
-        setnum(
-            at(d.table, count(d.table) - 1),
-            c"upTo".as_ptr().cast_mut(),
-            9999.0f64,
-        );
+        let Ok(mut state) = callback.try_borrow_mut() else {
+            return i64::from(msg == 273);
+        };
+        state.message(window, msg, wp, lp)
+    });
+    if accepted != 1 || app().doc.get().instance != instance || plan() != source {
+        return None;
     }
-    if native_dialog(
-        app().instance.get(),
-        (228u16 as u64) as *mut u16,
-        h,
-        header_dialog,
-        &raw mut d as i64,
-    ) == 1i64
-    {
-        return d.table;
-    }
-    drop(d.table);
-    return null_mut::<Json>();
+    Some(Rc::try_unwrap(state).ok()?.into_inner().table.into_plan())
 }
 
 unsafe fn edit_headers() {
-    let s: *mut Json = settings(plan());
-    let table: *mut Json =
-        header_table(app().main.get(), get(s, c"headerTable".as_ptr().cast_mut()));
-    if !table.is_null() {
-        put(s, c"headerTable".as_ptr().cast_mut(), table);
+    let current = PlanRef::from_raw(plan()).settings().field(c"headerTable");
+    let stamp = current.stamp(0);
+    let Some(table) = header_table(app().main.get(), current.as_ptr().cast_mut()) else {
+        return;
+    };
+    let mut live = PlanEdit::from_raw(settings(plan()));
+    if live.view().field(c"headerTable").stamp(0) == stamp {
+        live.replace(c"headerTable", table);
         changed(true);
+    }
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+
+    #[test]
+    fn headers_sort_preserve_custom_fields_and_count_openings_once() {
+        let rows = json::Owned::from_bytes(
+            br#"[{"size":"bad","upTo":70,"label":"kept"},{"size":"I-9.5","upTo":36}]"#,
+        )
+        .unwrap();
+        let ops=json::Owned::from_bytes(br#"[{"width":36},{"width":36.0000009},{"width":36.01},{"width":72,"headerSize":"2x6"},{"width":10001}]"#).unwrap();
+        let mut table = HeaderTable::new(rows.view(), ops.view()).unwrap();
+        assert_eq!(table.manual, 1);
+        assert_eq!(table.counts(), [2, 2]);
+        assert_eq!(table.rows[0].view().text(c"size"), c"I-9.5");
+        assert_eq!(table.rows[1].view().text(c"size"), c"2x12");
+        assert_eq!(table.rows[1].view().num(c"upTo"), 9999.);
+        assert!(table.conflict(None, 36.0000005));
+        assert!(!table.conflict(Some(0), 36.));
+        assert!(!table.erase(1));
+        assert!(!table.erase(usize::MAX));
+        assert!(table.erase(0));
+        let out = table.into_plan();
+        assert_eq!(out.view().at(0).text(c"label"), c"kept");
+        assert_eq!(rows.view().at(0).num(c"upTo"), 70.);
+    }
+
+    #[test]
+    fn missing_limits_and_delayed_header_notifications_are_rejected() {
+        let mut source = json::Owned::empty_array();
+        for i in 0..HEADER_ROWS {
+            source.edit().append_owned(header_row(i as f64 + 1., 3));
+        }
+        let table = HeaderTable::new(source.view(), PlanRef::empty()).unwrap();
+        assert!(table.draft(None).is_none());
+        assert!(table.draft(Some(HEADER_ROWS)).is_none());
+        source.edit().append_owned(header_row(1000., 2));
+        assert!(HeaderTable::new(source.view(), PlanRef::empty()).is_none());
+        let state = HeaderEdit {
+            table,
+            grid: null_mut(),
+            layout: DialogLayout::default(),
+            generation: 2,
+        };
+        assert_eq!(state.valid_selection(control_tag(2, 0).unwrap()), Some(0));
+        assert_eq!(state.valid_selection(control_tag(1, 0).unwrap()), None);
+        assert_eq!(
+            state.valid_selection(control_tag(2, HEADER_ROWS).unwrap()),
+            None
+        );
+        assert_eq!(state.valid_selection(0), None);
     }
 }
 
