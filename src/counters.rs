@@ -1049,7 +1049,7 @@ unsafe fn record_top(r: &mut Run<'_>, mut t: Counter, first_cell: usize) {
         }
     }
     if count(t.holes) > 0 {
-        t.area = sheet_area(t.outline, t.holes);
+        t.area = cut_area(PlanRef::from_raw(t.outline), PlanRef::from_raw(t.holes));
     }
     t.area = fmax(0.0, t.area);
     let edges = get(t.owner, key(c"waterfall"));

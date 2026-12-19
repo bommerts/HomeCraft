@@ -2000,7 +2000,7 @@ pub unsafe extern "C" fn slab_volume(p: *mut Json, slab: *mut Json) -> f64 {
     let t: f64 = number(slab, c"thickness".as_ptr().cast_mut(), 4.0f64);
     let depth: f64 = num(f, c"depth".as_ptr().cast_mut()) - t;
     let holes: *mut Json = slab_cuts(p, slab);
-    let mut volume: f64 = t * sheet_area(pts, holes);
+    let mut volume: f64 = t * cut_area(PlanRef::from_raw(pts), PlanRef::from_raw(holes));
     drop(holes);
     if depth <= 0.0f64 || num(f, c"width".as_ptr().cast_mut()) <= 0.0f64 {
         return volume;

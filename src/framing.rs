@@ -1291,7 +1291,7 @@ impl<'a> FrameParts<'a> {
             }
             for l in levels.children() {
                 if level.is_none_or(|wanted| wanted == l.id()) {
-                    unsafe { generate_manual_frame(&mut f, p, l.as_ptr().cast_mut()) }
+                    unsafe { generate_manual_frame(&mut f, library, plan, l) }
                 }
             }
         }

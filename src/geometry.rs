@@ -2750,6 +2750,22 @@ fn touches_ring(points: impl Iterator<Item = V>, q: V) -> bool {
     hit
 }
 
+/// Bound outline complexity and output size for callers on both sides
+/// of the native interface. The direction can be any nonzero vector.
+pub(crate) fn ring_intervals(
+    ring: PlanRef<'_>,
+    origin: V,
+    dir: V,
+    lo: f64,
+    hi: f64,
+    cap: usize,
+) -> Vec<Range1> {
+    if !(3..=8192).contains(&ring.count()) || hi <= lo || cap == 0 {
+        return Vec::new();
+    }
+    line_spans(ring_points(ring), origin, unit(dir), Range1 { lo, hi }, cap)
+}
+
 /// # Safety
 /// The ring must be null or readable for the duration of the call.
 #[no_mangle]
@@ -2813,6 +2829,8 @@ pub(crate) fn line_spans(
     out
 }
 
+/// # Safety
+/// The ring is readable and the output holds cap writable ranges.
 #[no_mangle]
 pub unsafe extern "C" fn ring_spans(
     ring: *mut Json,
@@ -2823,12 +2841,20 @@ pub unsafe extern "C" fn ring_spans(
     out: *mut Range1,
     cap: i32,
 ) -> i32 {
-    let ring = PlanRef::from_raw(ring);
-    if !(3..=8192).contains(&ring.count()) || hi <= lo || cap < 1 || out.is_null() {
+    if cap < 1 || out.is_null() {
         return 0;
     }
-    let limit = Range1 { lo, hi };
-    let spans = line_spans(ring_points(ring), origin, unit(dir), limit, cap as usize);
+    let spans = ring_intervals(
+        unsafe { PlanRef::from_raw(ring) },
+        origin,
+        dir,
+        lo,
+        hi,
+        cap as usize,
+    );
+    if spans.is_empty() {
+        return 0;
+    }
     for (slot, &span) in output(out, cap).iter_mut().zip(&spans) {
         slot.write(span);
     }

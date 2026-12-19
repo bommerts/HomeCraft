@@ -1372,7 +1372,8 @@ unsafe fn foundation_cost(
                         let loop_: *mut Json = at(loops, i);
                         let piece: *mut Json = monolithic_slab(p, loop_);
                         let holes: *mut Json = slab_cuts(p, piece);
-                        let area: f64 = sheet_area(loop_, holes);
+                        let area: f64 =
+                            cut_area(PlanRef::from_raw(loop_), PlanRef::from_raw(holes));
                         drop(holes);
                         slab_area += area;
                         volume += fmax(0.0f64, slab_volume(p, piece) - t * area);
@@ -4610,10 +4611,11 @@ unsafe fn other_lines(p: *mut Json, rows: *mut Json, level: *mut i8) {
                                     }
                                     1 => {
                                         let pitch: f64 = num(o, c"pitch".as_ptr().cast_mut());
-                                        let sq: f64 = ((roof_footprint_area(o)
-                                            * hypot(1.0f64, pitch / 12.0f64))
-                                            / 14400.0f64)
-                                            * 1.1f64;
+                                        let sq: f64 =
+                                            ((plane_footprint_area(PlanRef::from_raw(o))
+                                                * hypot(1.0f64, pitch / 12.0f64))
+                                                / 14400.0f64)
+                                                * 1.1f64;
                                         if pitch < 2.0f64 {
                                             low += sq;
                                             {

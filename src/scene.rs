@@ -1159,26 +1159,6 @@ unsafe fn wall_rise(all: &mut Vec<Rise>, wall: *mut Json, a: f64, b: f64, za: f6
     add_profile(all, wall, a, b, za, zb, 0);
 }
 
-/// Intersects a JSON outline with the line through `origin` along `dir`.
-/// Keeps at most `cap` spans.
-///
-/// # Safety
-/// `ring` must be null or a live JSON array of points.
-unsafe fn outline_spans(
-    ring: *mut Json,
-    origin: V,
-    dir: V,
-    lo: f64,
-    hi: f64,
-    cap: usize,
-) -> Vec<Range1> {
-    if !(3..=8192).contains(&count(ring)) || hi <= lo {
-        return Vec::new();
-    }
-    let limit = Range1 { lo, hi };
-    line_spans(ring_vec(ring).into_iter(), origin, unit(dir), limit, cap)
-}
-
 unsafe fn roof_profiles(p: *mut Json, index: i32, f: *mut Faces, rises: &mut Vec<Rise>) {
     let planes: *mut Json = get(p, c"roofPlanes".as_ptr().cast_mut());
     let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
@@ -1298,7 +1278,14 @@ unsafe fn roof_profiles(p: *mut Json, index: i32, f: *mut Faces, rises: &mut Vec
                                     {
                                         let origin: V = add(a, mul(normal, side as f64));
                                         let ring = get(r, c"outline".as_ptr().cast_mut());
-                                        for span in outline_spans(ring, origin, u, lo, hi, 256) {
+                                        for span in ring_intervals(
+                                            PlanRef::from_raw(ring),
+                                            origin,
+                                            u,
+                                            lo,
+                                            hi,
+                                            256,
+                                        ) {
                                             let (x, y) = (span.lo, span.hi);
                                             let base: f64 =
                                                 num(level, c"elevation".as_ptr().cast_mut())
@@ -2524,6 +2511,59 @@ fn sweep_rings(
     area
 }
 
+/// Collect only rings overlapping this sheet. The sweep's ring numbers
+/// are source indices, including slots that are empty or outside the sheet.
+fn sweep_outline(
+    q: &[V],
+    holes: PlanRef<'_>,
+    envelope_holes: Option<i32>,
+    emit: &mut dyn FnMut(Strip<'_>),
+) -> f64 {
+    const CUT_LIMIT: usize = 2048;
+    let count = holes.count() as usize;
+    if (envelope_holes.is_none() && count == 0)
+        || !(3..=CUT_LIMIT).contains(&q.len())
+        || count > CUT_LIMIT
+    {
+        return -1.;
+    }
+    let mut available = CUT_LIMIT - q.len();
+    for ring in holes.children() {
+        let Some(left) = available.checked_sub(ring.count() as usize) else {
+            return -1.;
+        };
+        available = left;
+    }
+    let mut bounds = Bounds::default();
+    for &point in q {
+        grow(&mut bounds, point)
+    }
+    let mut kept = Vec::new();
+    for (index, ring) in holes.children().enumerate() {
+        if ring.count() < 3 {
+            continue;
+        }
+        let points = ring_vec(ring);
+        let mut b = Bounds::default();
+        for &point in &points {
+            grow(&mut b, point)
+        }
+        if !b.valid
+            || b.hi.x <= bounds.lo.x
+            || b.hi.y <= bounds.lo.y
+            || b.lo.x >= bounds.hi.x
+            || b.lo.y >= bounds.hi.y
+        {
+            continue;
+        }
+        kept.push((index as i32 + 1, points));
+    }
+    let mut rings = Vec::with_capacity(1 + kept.len());
+    rings.push((0, q));
+    rings.extend(kept.iter().map(|(i, p)| (*i, p.as_slice())));
+    sweep_rings(&rings, q.len(), envelope_holes, count + 1, emit)
+}
+
 /// Cuts holes out of a sheet, or fills it under an envelope, and emits the
 /// strips. Returns the cut area, or -1 when the caller should fall back to
 /// a plain slab.
@@ -2542,87 +2582,33 @@ unsafe fn sweep_sheet(
     mut field0: Option<&mut Envelope<'_>>,
 ) -> f64 {
     let under: u32 = under_material(s, roof, rgb);
-    const CUT_LIMIT: i32 = 2048;
-    let n = q.len();
-    let hole_count = count(holes);
-    if (field0.is_none() && hole_count == 0)
-        || n < 3
-        || n > CUT_LIMIT as usize
-        || hole_count > CUT_LIMIT
-    {
-        return -1i32 as f64;
-    }
-    let mut box_: Bounds = Bounds::default();
-    for &p in q {
-        grow(&mut box_, p);
-    }
-    let mut capacity: i32 = n as i32;
-    for i in 0..hole_count {
-        capacity += count(at(holes, i));
-        if capacity > CUT_LIMIT {
-            return -1i32 as f64;
-        }
-    }
-    let mut hole_rings: Vec<(i32, Vec<V>)> = Vec::new();
-    for i in 1..=hole_count {
-        let ring: *mut Json = at(holes, i - 1);
-        let len = count(ring);
-        if len < 3 {
-            continue;
-        }
-        let mut pts: Vec<V> = Vec::with_capacity(len as usize);
-        let mut b: Bounds = Bounds::default();
-        for j in 0..len {
-            let p = xy(at(ring, j));
-            grow(&mut b, p);
-            pts.push(p);
-        }
-        if !b.valid
-            || b.hi.x <= box_.lo.x
-            || b.hi.y <= box_.lo.y
-            || b.lo.x >= box_.hi.x
-            || b.lo.y >= box_.hi.y
-        {
-            continue;
-        }
-        hole_rings.push((i, pts));
-    }
-    let mut rings: Vec<(i32, &[V])> = Vec::with_capacity(1 + hole_rings.len());
-    rings.push((0, q));
-    rings.extend(hole_rings.iter().map(|(i, p)| (*i, p.as_slice())));
     let envelope_holes = field0.as_deref().map(|env| env.holes);
-    let state_len = 1 + hole_count as usize;
-    sweep_rings(
-        &rings,
-        n,
-        envelope_holes,
-        state_len,
-        &mut |strip| match strip {
-            Strip::Envelope {
-                state,
-                left,
-                right,
-                y0,
-                y1,
-            } => {
-                if let Some(env) = field0.as_deref_mut() {
-                    // SAFETY: the caller guarantees the scene and walls are live.
-                    unsafe { envelope_strip(s, env, state, left, right, y0, y1, depth, rgb) }
-                }
+    let holes = unsafe { PlanRef::from_raw(holes) };
+    sweep_outline(q, holes, envelope_holes, &mut |strip| match strip {
+        Strip::Envelope {
+            state,
+            left,
+            right,
+            y0,
+            y1,
+        } => {
+            if let Some(env) = field0.as_deref_mut() {
+                // SAFETY: the caller guarantees the scene and walls are live.
+                unsafe { envelope_strip(s, env, state, left, right, y0, y1, depth, rgb) }
             }
-            Strip::Fill {
-                left,
-                right,
-                y0,
-                y1,
-            } => {
-                if !s.is_null() {
-                    // SAFETY: `s` is non-null here and live by the contract.
-                    unsafe { emit_strip(s, top, depth, roof, rgb, under, left, right, y0, y1) }
-                }
+        }
+        Strip::Fill {
+            left,
+            right,
+            y0,
+            y1,
+        } => {
+            if !s.is_null() {
+                // SAFETY: `s` is non-null here and live by the contract.
+                unsafe { emit_strip(s, top, depth, roof, rgb, under, left, right, y0, y1) }
             }
-        },
-    )
+        }
+    })
 }
 
 /// # Safety
@@ -2661,66 +2647,44 @@ unsafe fn surface(
     (*s).section_solid = previous;
 }
 
-/// Reads the points of a JSON ring into an owned buffer.
-///
-/// # Safety
-/// `ring` must be null or a live JSON array of points.
-unsafe fn ring_vec(ring: *mut Json) -> Vec<V> {
-    let n = count(ring);
-    let mut q = Vec::with_capacity(usize::try_from(n).unwrap_or(0));
-    for i in 0..n {
-        q.push(xy(at(ring, i)));
+fn ring_vec(ring: PlanRef<'_>) -> Vec<V> {
+    ring.children().map(PlanRef::xy).collect()
+}
+
+pub(crate) fn cut_area(ring: PlanRef<'_>, cuts: PlanRef<'_>) -> f64 {
+    if !(3..=8192).contains(&ring.count()) {
+        return 0.;
     }
-    q
+    let points = ring_vec(ring);
+    let cut = sweep_outline(&points, cuts, None, &mut |_| {});
+    if cut < 0. {
+        outline_area(&points).abs()
+    } else {
+        cut
+    }
 }
 
 /// # Safety
-/// `ring` and `cuts` must be null or live JSON arrays.
+/// Both nodes are null or readable during the calculation.
 #[no_mangle]
 pub unsafe extern "C" fn sheet_area(ring: *mut Json, cuts: *mut Json) -> f64 {
-    let n: i32 = count(ring);
-    if n < 3 || n > 8192 {
-        return 0.0f64;
+    unsafe { cut_area(PlanRef::from_raw(ring), PlanRef::from_raw(cuts)) }
+}
+
+pub(crate) fn plane_footprint_area(plane: PlanRef<'_>) -> f64 {
+    let points = ring_vec(plane.field(c"outline"));
+    let cut = sweep_outline(&points, plane_openings(plane), None, &mut |_| {});
+    if cut >= 0. {
+        return cut;
     }
-    let q = ring_vec(ring);
-    let mut value: f64 = cut_sheet(
-        null_mut::<Scene>(),
-        &q,
-        0.0f64,
-        0.0f64,
-        null_mut::<Json>(),
-        0u32,
-        cuts,
-    );
-    if value < 0.0f64 {
-        value = fabs(outline_area(&q));
-    }
-    value
+    outline_area(&points).abs()
 }
 
 /// # Safety
-/// `r` must be null or a live roof plane.
+/// The plane is null or readable during the calculation.
 #[no_mangle]
 pub unsafe extern "C" fn roof_footprint_area(r: *mut Json) -> f64 {
-    let q = ring_vec(get(r, c"outline".as_ptr().cast_mut()));
-    let cut: f64 = cut_sheet(
-        null_mut::<Scene>(),
-        &q,
-        0.0f64,
-        0.0f64,
-        null_mut::<Json>(),
-        0u32,
-        roof_openings(r),
-    );
-    if cut >= 0.0f64 {
-        return cut;
-    }
-    let n = q.len();
-    let mut area: f64 = 0.0f64;
-    for i in 0..n {
-        area += cross(q[i], q[(i + 1) % n]);
-    }
-    fabs(area) * 0.5f64
+    plane_footprint_area(unsafe { PlanRef::from_raw(r) })
 }
 
 #[repr(C)]
@@ -4093,7 +4057,7 @@ unsafe fn extras(s: *mut Scene, l: *mut Json, f: *mut Faces) {
                             }
                             if k == 0 {
                                 let pts: *mut Json = get(o, c"outline".as_ptr().cast_mut());
-                                let q = ring_vec(pts);
+                                let q = ring_vec(PlanRef::from_raw(pts));
                                 let rgb: u32 = finish(
                                     s,
                                     o,
@@ -5081,7 +5045,7 @@ unsafe fn ceiling_model(
                             continue 'cycle2;
                         }
                     }
-                    let q = ring_vec(outline0);
+                    let q = ring_vec(PlanRef::from_raw(outline0));
                     if rings_overlap((*room).label, ring, &q) {
                         add_zone(
                             &mut e,
@@ -5428,7 +5392,7 @@ unsafe fn slab_model(s: *mut Scene, o: *mut Json, base: f64, added_cuts: *mut Js
         12000.0f64,
     );
     let z: f64 = base + num(o, c"top".as_ptr().cast_mut());
-    let q = ring_vec(pts);
+    let q = ring_vec(PlanRef::from_raw(pts));
     let mut outer: Vec<V> = vec![V::default(); q.len()];
     let mut inner: Vec<V> = vec![V::default(); q.len()];
     let mut taper: Vec<V> = vec![V::default(); q.len()];
@@ -5972,7 +5936,7 @@ unsafe fn dormer_body(s: *mut Scene, r: *mut Json, o: *mut Json, data: *mut Json
     let half: f64 = fmax(12.0f64, number(o, c"width".as_ptr().cast_mut(), 66.0f64)) * 0.5f64;
     let ww: f64 = num(data, c"windowWidth".as_ptr().cast_mut()) * 0.5f64;
     let wh: f64 = num(data, c"windowHeight".as_ptr().cast_mut());
-    let f = ring_vec(front);
+    let f = ring_vec(PlanRef::from_raw(front));
     let side: [V; 4] = [
         V {
             x: 0.0f64,
@@ -6654,8 +6618,8 @@ unsafe fn roof_trim(s: *mut Scene, level: *mut Json) {
                                         continue 'cycle4;
                                     }
                                 }
-                                let spans = outline_spans(
-                                    get(other, c"outline".as_ptr().cast_mut()),
+                                let spans = ring_intervals(
+                                    PlanRef::from_raw(other).field(c"outline"),
                                     e.a,
                                     axis,
                                     0.0f64,
@@ -7377,7 +7341,7 @@ pub unsafe extern "C" fn solid_loop(
     if n < 3 || n > 8192 || hi <= lo {
         return;
     }
-    let q = ring_vec(pts);
+    let q = ring_vec(PlanRef::from_raw(pts));
     surface(s, &q, hi, hi - lo, null_mut::<Json>(), rgb, holes);
 }
 

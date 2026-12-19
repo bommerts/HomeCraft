@@ -4029,7 +4029,7 @@ unsafe fn roof_readings(e: *mut RoofEdit, h: *mut c_void) {
     );
     format_area(
         &raw mut (*e).surface as *mut i8,
-        roof_footprint_area(o) * sec,
+        plane_footprint_area(PlanRef::from_raw(o)) * sec,
         u,
     );
     format_area(&raw mut (*e).eaves as *mut i8, over, u);
