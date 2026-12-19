@@ -1099,7 +1099,7 @@ fn canvas_aspect() -> f64 {
     };
 }
 
-fn orthographic(view: i32, lens: PlanRef<'_>) -> bool {
+pub(crate) fn orthographic(view: i32, lens: PlanRef<'_>) -> bool {
     matches!(view, FRONT_VIEW | SIDE_VIEW | ISO_VIEW)
         || (matches!(view, FLOOR_VIEW | FRAME_VIEW) && lens.is(c"kind", c"orthographic"))
 }
@@ -3005,16 +3005,22 @@ pub unsafe extern "C" fn apply_camera(camera: *mut Json) -> bool {
 /// readable through the initial copy. Tool and view changes may reenter.
 #[no_mangle]
 pub unsafe extern "C" fn open_camera(cam: *mut Json) -> bool {
+    let Some(camera) = unsafe { PlanRef::from_raw(cam) }.duplicate() else {
+        return false;
+    };
+    unsafe { open_lens(camera) }
+}
+
+/// # Safety
+/// The editor owns the destination view, drawing and GL resources.
+/// The lens belongs to this call even when a nested window closes a tab.
+pub(crate) unsafe fn open_lens(mut snapshot: json::Owned) -> bool {
     let Some(mark) = DrawingMark::capture() else {
         return false;
     };
-    let cam = unsafe { PlanRef::from_raw(cam) };
-    if !usable_camera(cam) {
+    if !usable_camera(snapshot.view()) {
         return false;
     }
-    let Some(mut snapshot) = cam.duplicate() else {
-        return false;
-    };
     let kind = view_for_camera(snapshot.view());
     let old_level = app().level.get();
     unsafe { set_tool(SELECT_TOOL) };

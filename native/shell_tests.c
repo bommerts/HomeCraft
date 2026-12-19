@@ -10573,6 +10573,14 @@ static int name_framing_overview(HWND h) {
     inspector_change(h, 0, L"Frame from SW");
     return IDOK;
 }
+static int replace_saved_cameras(HWND h) {
+    CHECK(SendDlgItemMessageW(h, 11, LB_GETCOUNT, 0, 0) > 0);
+    Json *cameras = get(plan(), "cameras");
+    CHECK(count(cameras) > 0);
+    /* A new list with identical contents is still a different owner. */
+    put(plan(), "cameras", copy(cameras));
+    return 1;
+}
 static void framing_view_commands(void) {
     command(NEW_PLAN);
     expect_prompt(L"Build Framing", L"No framing", IDYES);
@@ -10609,6 +10617,9 @@ static void framing_view_commands(void) {
           is(current_camera(), "kind", "orthographic"));
     command(VIEW_CLOSE_ALL);
     select_one(NULL);
+    expect_step((DialogStep){206, L"Saved Cameras", NULL, replace_saved_cameras});
+    command(CAM_OPEN);
+    CHECK(view_count() == 1 && app.view == PLAN_VIEW);
     expect_choice(L"Saved Cameras", L"Frame from SW");
     command(CAM_OPEN);
     CHECK(view_count() == 2 && app.view == FRAME_VIEW && orthographic_view() &&

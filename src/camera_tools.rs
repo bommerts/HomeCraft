@@ -1001,8 +1001,10 @@ unsafe fn publish_camera(index: i32) {
         .field(c"cameras")
         .resolve_child(identity);
     if !selected.is_null() && selected.id() == key.as_c_str() {
-        unsafe {
-            open_camera(selected.as_ptr().cast_mut());
+        if let Some(camera) = selected.duplicate() {
+            unsafe {
+                open_lens(camera);
+            }
         }
     }
 }
@@ -1032,131 +1034,127 @@ pub unsafe extern "C" fn camera_draw(a: V, b: V) -> bool {
     true
 }
 
+/// Snapshot everything needed from the camera before editing its drawing.
+/// The source may be one of its children or a separate live lens.
+struct OrbitPath {
+    level: std::ffi::CString,
+    center: V,
+    start: f64,
+    radius: f64,
+    eye: f64,
+    focus: f64,
+    speed: f64,
+    fov: f64,
+}
+
+impl OrbitPath {
+    fn read(drawing: PlanRef<'_>, camera: PlanRef<'_>) -> Option<Self> {
+        if !camera.is(c"kind", c"perspective") {
+            return None;
+        }
+        let mut level = drawing.field(c"levels").find_id(camera.text(c"levelId"));
+        if level.is_null() {
+            level = first_site_floor(drawing);
+        }
+        if level.is_null() {
+            return None;
+        }
+        let center = camera_plan_point(camera, c"target");
+        let delta = sub(camera_plan_point(camera, c"position"), center);
+        let radius = length(delta).max(24.);
+        let base = level.num(c"elevation");
+        let speed = drawing
+            .settings()
+            .field(c"cameraDefaults")
+            .number(c"pathSpeed", 36.)
+            .max(2. * std::f64::consts::PI * radius / 30.);
+        let height = |key: &std::ffi::CStr| camera.field(key).num(c"y") - base;
+        Some(Self {
+            level: level.id().to_owned(),
+            center,
+            start: atan2(delta.y, delta.x),
+            radius,
+            eye: height(c"position"),
+            focus: height(c"target"),
+            speed,
+            fov: camera.number(c"fov", 55.),
+        })
+    }
+
+    fn points(&self) -> [V; 24] {
+        std::array::from_fn(|i| {
+            let angle = self.start + i as f64 * std::f64::consts::PI / 12.;
+            let q = add(self.center, rotate(v(self.radius, 0.), angle));
+            v((q.x * 100.).round() / 100., (q.y * 100.).round() / 100.)
+        })
+    }
+
+    fn next_name(paths: PlanRef<'_>) -> std::ffi::CString {
+        let used: std::collections::HashSet<_> =
+            paths.children().map(|row| row.text(c"name")).collect();
+        for i in 1..=used.len() + 1 {
+            let name = std::ffi::CString::new(format!("Orbital Path {i}")).expect("numbered path");
+            if !used.contains(name.as_c_str()) {
+                return name;
+            }
+        }
+        unreachable!("more unique names than existing paths")
+    }
+
+    fn append(self, mut drawing: PlanEdit<'_>) -> Option<i32> {
+        let paths = drawing.view().field(c"walkPaths");
+        let index = paths.count();
+        let name = Self::next_name(paths);
+        let hundredth = |n: f64| (n * 100. + 0.5).floor() / 100.;
+        let mut path = drawing.append_entity(c"walkPaths", Some(&self.level));
+        if path.view().is_null() {
+            return None;
+        }
+        path.replace(c"points", owned_ring(self.points()));
+        path.set_text(c"name", &name);
+        path.set_number(c"eyeHeight", hundredth(self.eye));
+        path.set_number(c"speed", hundredth(self.speed));
+        path.set_number(c"fov", self.fov);
+        path.set_flag(c"closed", true);
+        path.set_point(c"focus", self.center);
+        path.set_number(c"focusHeight", hundredth(self.focus));
+        Some(index)
+    }
+}
+
+/// # Safety
+/// Supply a writable drawing and a readable camera. The result is
+/// borrowed from the drawing until its path is removed.
 #[no_mangle]
 pub unsafe extern "C" fn orbital_path(p: *mut Json, cam: *mut Json) -> *mut Json {
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let mut l: *mut Json = find_id(levels, text(cam, c"levelId".as_ptr().cast_mut()));
-    if l.is_null() {
-        l = site_floor(p);
-    }
-    if l.is_null()
-        || !is(
-            cam,
-            c"kind".as_ptr().cast_mut(),
-            c"perspective".as_ptr().cast_mut(),
-        )
-    {
-        return null_mut::<Json>();
-    }
-    let center: V = camera_xz(cam, c"target".as_ptr().cast_mut());
-    let delta: V = sub(camera_xz(cam, c"position".as_ptr().cast_mut()), center);
-    let radius: f64 = fmax(length(delta), 24.0f64);
-    let base: f64 = num(l, c"elevation".as_ptr().cast_mut());
-    let start: f64 = atan2(delta.y, delta.x);
-    let path0: *mut Json = create(p, c"walkPaths".as_ptr().cast_mut(), id(l));
-    let points: *mut Json = put(path0, c"points".as_ptr().cast_mut(), node(ARRAY));
-    let mut name: [i8; 80] = [0; 80];
-    let paths: *mut Json = get(p, c"walkPaths".as_ptr().cast_mut());
-    {
-        let mut n: i32 = 1;
-        'cycle1: while n <= count(paths) {
-            {
-                snprintf(
-                    &raw mut name as *mut i8,
-                    size_of::<[i8; 80]>(),
-                    c"Orbital Path %d".as_ptr().cast_mut(),
-                    n,
-                );
-                let mut used: bool = false;
-                {
-                    let mut i: i32 = 0;
-                    'cycle2: while i < count(paths) {
-                        if is(
-                            at(paths, i),
-                            c"name".as_ptr().cast_mut(),
-                            &raw mut name as *mut i8,
-                        ) {
-                            used = true;
-                            break 'cycle2;
-                        }
-                        i += 1;
-                    }
-                }
-                if !used {
-                    break 'cycle1;
-                }
-            }
-            n += 1;
-        }
-    }
-    setstr(path0, c"name".as_ptr().cast_mut(), &raw mut name as *mut i8);
-    {
-        let mut i: i32 = 0;
-        while i < 24 {
-            {
-                let q: V = add(
-                    center,
-                    rotate(
-                        v(radius, 0.0f64),
-                        start + ((i as f64) * 3.141592653589793f64) / 12.0f64,
-                    ),
-                );
-                push(
-                    points,
-                    point(v(
-                        round(q.x * 100.0f64) / 100.0f64,
-                        round(q.y * 100.0f64) / 100.0f64,
-                    )),
-                );
-            }
-            i += 1;
-        }
-    }
-    let speed: f64 = fmax(
-        number(
-            camera_defaults(p),
-            c"pathSpeed".as_ptr().cast_mut(),
-            36.0f64,
-        ),
-        (2.0f64 * 3.141592653589793f64 * radius) / 30.0f64,
+    let Some(orbit) = OrbitPath::read(unsafe { PlanRef::from_raw(p) }, unsafe {
+        PlanRef::from_raw(cam)
+    }) else {
+        return null_mut();
+    };
+    let mut drawing = unsafe { PlanEdit::from_raw(p) };
+    let Some(index) = orbit.append(drawing.reborrow()) else {
+        return null_mut();
+    };
+    drawing.field(c"walkPaths").at(index).as_mut_ptr()
+}
+
+#[test]
+fn orbit_snapshots_the_camera_and_fills_the_first_name_gap() {
+    let mut drawing=json::Owned::from_bytes(br#"{"levels":[{"kind":"floor","id":"ground","elevation":50}],"cameras":[{"kind":"perspective","target":{"x":2,"z":3,"y":44},"position":{"x":3,"y":80,"z":3}}],"walkPaths":[{"name":"Orbital Path 1"},{"name":"Orbital Path 3"}]}"#).unwrap();
+    let orbit = OrbitPath::read(drawing.view(), drawing.view().field(c"cameras").at(0)).unwrap();
+    drawing.edit().unset(c"cameras");
+    assert_eq!(orbit.append(drawing.edit()), Some(2));
+    let path = drawing.view().field(c"walkPaths").at(2);
+    assert!(path.is(c"name", c"Orbital Path 2") && path.is(c"levelId", c"ground"));
+    assert_eq!(
+        (path.num(c"eyeHeight"), path.num(c"focusHeight")),
+        (30., -6.)
     );
-    setnum(
-        path0,
-        c"eyeHeight".as_ptr().cast_mut(),
-        floor(
-            (num(
-                get(cam, c"position".as_ptr().cast_mut()),
-                c"y".as_ptr().cast_mut(),
-            ) - base)
-                * 100.0f64
-                + 0.5f64,
-        ) / 100.0f64,
-    );
-    setnum(
-        path0,
-        c"speed".as_ptr().cast_mut(),
-        floor(speed * 100.0f64 + 0.5f64) / 100.0f64,
-    );
-    setnum(
-        path0,
-        c"fov".as_ptr().cast_mut(),
-        number(cam, c"fov".as_ptr().cast_mut(), 55.0f64),
-    );
-    setbool(path0, c"closed".as_ptr().cast_mut(), true);
-    setpt(path0, c"focus".as_ptr().cast_mut(), center);
-    setnum(
-        path0,
-        c"focusHeight".as_ptr().cast_mut(),
-        floor(
-            (num(
-                get(cam, c"target".as_ptr().cast_mut()),
-                c"y".as_ptr().cast_mut(),
-            ) - base)
-                * 100.0f64
-                + 0.5f64,
-        ) / 100.0f64,
-    );
-    return path0;
+    let points = path.field(c"points");
+    assert_eq!(points.count(), 24);
+    assert_eq!((points.at(0).xy().x, points.at(0).xy().y), (26., 3.));
+    assert_eq!((points.at(6).xy().x, points.at(6).xy().y), (2., 27.));
 }
 
 /// # Safety
@@ -1224,500 +1222,580 @@ unsafe fn save_view(new_view: bool) {
     }
 }
 
+/// # Safety
+/// The editor owns the active camera, drawing and view resources.
 #[no_mangle]
 pub unsafe extern "C" fn fit_active() {
-    if !get(app().lens.get(), c"section".as_ptr().cast_mut()).is_null() {
-        setbool(app().lens.get(), c"fit".as_ptr().cast_mut(), true);
-        apply_camera(app().lens.get());
-    } else if !current_camera().is_null() {
-        apply_camera(current_camera());
-    } else if app().view.get() == WALK_VIEW {
-        frame_view();
-    } else {
-        fit_overview();
-        nav_reset();
-    }
-    app().rebuild.set(true);
-    redraw();
-}
-
-unsafe fn pick_camera() -> *mut Json {
-    let cams: *mut Json = get(plan(), c"cameras".as_ptr().cast_mut());
-    if count(cams) == 0 {
-        notice(wide_ptr!(
-            "Place a camera on the plan or save a 3D view first."
-        ));
-        return null_mut::<Json>();
-    }
-    let rows: *mut Json = node(ARRAY);
-    {
-        let mut i: i32 = 0;
-        while i < count(cams) {
-            list_row(
-                rows,
-                text(at(cams, i), c"name".as_ptr().cast_mut()),
-                camera_type_name(at(cams, i)),
-            );
-            i += 1;
-        }
-    }
-    let k: i32 = ChoicePrompt::read(
-        wide_str!("Saved Cameras"),
-        PlanRef::from_raw(rows),
-        0,
-        wide_str!("Open View"),
-    )
-    .show(null_mut::<c_void>());
-    drop(rows);
-    return at(cams, k);
-}
-
-unsafe fn orbit_selection() -> *mut Json {
-    return (if selection_count() == 1
-        && (is(
-            app().sel.get(),
-            c"kind".as_ptr().cast_mut(),
-            c"perspective".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        && find_id(
-            get(plan(), c"cameras".as_ptr().cast_mut()),
-            id(app().sel.get()),
-        ) == app().sel.get()
-    {
-        app().sel.get()
-    } else {
-        null_mut::<Json>()
-    });
-}
-
-unsafe fn orbit_view() -> bool {
-    return app().view.get() > PLAN_VIEW
-        && !orthographic_view()
-        && !walker_view()
-        && !walk_playing()
-        && !vr_active();
-}
-
-unsafe fn create_orbit() {
-    let selected = unsafe { orbit_selection() };
-    let path0 = if selected.is_null() {
-        if !unsafe { orbit_view() } {
-            return;
-        }
-        let mut camera = unsafe { captured_camera() };
-        unsafe { orbital_path(plan(), camera.as_mut_ptr()) }
-    } else {
-        unsafe { orbital_path(plan(), selected) }
-    };
-    if path0.is_null() {
+    if !editor_available() {
         return;
     }
-    show_view(PLAN_VIEW);
-    let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(levels) {
-            if i != app().level.get()
-                && (is(path0, c"levelId".as_ptr().cast_mut(), id(at(levels, i))) as i32) != 0
-            {
-                change_floor(i);
-                break 'cycle1;
-            }
-            i += 1;
+    let lens = unsafe { PlanRef::from_raw(app().lens.get()) };
+    let saved = saved_lens(unsafe { PlanRef::from_raw(plan()) }, lens);
+    let fit = if lens.has(c"section") {
+        let mut current = unsafe { PlanEdit::from_raw(app().lens.get()) };
+        current.set_flag(c"fit", true);
+        current.view().duplicate()
+    } else {
+        saved.duplicate()
+    };
+    if let Some(fit) = fit {
+        unsafe {
+            use_lens(fit);
+        }
+    } else if app().view.get() == WALK_VIEW {
+        unsafe {
+            frame_view();
+        }
+    } else {
+        unsafe {
+            fit_overview();
+            nav_reset();
         }
     }
-    set_tool(SELECT_TOOL);
-    select_one(path0);
-    changed(true);
-}
-
-unsafe fn enable_camera(menu: *mut c_void, cmd: i32, enabled: bool) {
-    EnableMenuItem(
-        menu,
-        cmd as u32,
-        (0 | (if (enabled as i32) != 0 { 0 } else { 1 })) as u32,
-    );
-    if cmd == CAM_EDIT
-        || cmd == CAM_SAVE
-        || cmd == CAM_RESET
-        || cmd == NAV_HIDE
-        || cmd == NAV_SPIN
-        || (cmd >= NAV_ORBIT && cmd <= NAV_FOCUS)
-    {
-        SendMessageW(
-            app().camera_bar.get(),
-            (1024 + 1) as u32,
-            cmd as u64,
-            enabled as i64,
-        );
+    app().rebuild.set(true);
+    unsafe {
+        redraw();
     }
 }
 
+/// # Safety
+/// Resolve the result only in the original drawing and camera list.
+/// No borrow into the drawing may be carried through the modal chooser.
+unsafe fn pick_camera() -> Option<i32> {
+    let mark = DrawingMark::capture()?;
+    let view = ViewMark::capture();
+    let cameras = unsafe { PlanRef::from_raw(plan()) }.field(c"cameras");
+    if cameras.count() == 0 {
+        unsafe {
+            notice(wide_ptr!(
+                "Place a camera on the plan or save a 3D view first."
+            ));
+        }
+        return None;
+    }
+    let list = cameras.as_ptr();
+    let stamp = cameras.stamp(0);
+    let choices = cameras
+        .children()
+        .enumerate()
+        .map(|(i, camera)| {
+            ListChoice::new(camera.text(c"name"), camera_name(camera), i as i32, true)
+        })
+        .collect();
+    let prompt = ChoicePrompt::new(
+        wide_str!("Saved Cameras"),
+        choices,
+        0,
+        wide_str!("Open View"),
+    );
+    let index = unsafe { prompt.show(null_mut()) };
+    if index < 0 || !mark.current() || !view.current() {
+        return None;
+    }
+    let cameras = unsafe { PlanRef::from_raw(plan()) }.field(c"cameras");
+    (cameras.as_ptr() == list && cameras.stamp(0) == stamp && !cameras.at(index).is_null())
+        .then_some(index)
+}
+
+fn orbit_selection(drawing: PlanRef<'_>, selection: *mut Json, count: usize) -> PlanRef<'_> {
+    if count != 1 {
+        return PlanRef::empty();
+    }
+    let cameras = drawing.field(c"cameras");
+    let camera = cameras.resolve_child(selection);
+    if camera.is(c"kind", c"perspective") && cameras.find_id(camera.id()).same_node(camera) {
+        camera
+    } else {
+        PlanRef::empty()
+    }
+}
+
+fn orbit_view(view: i32, lens: PlanRef<'_>) -> bool {
+    view > PLAN_VIEW
+        && !orthographic(view, lens)
+        && !walker_view()
+        && !walk_playing()
+        && !vr_active()
+}
+
+/// # Safety
+/// Change tools on the editor thread, then publish the complete path
+/// only if those callbacks left the original drawing and floor in place.
+unsafe fn create_orbit() {
+    let Some(mut mark) = DrawingMark::capture() else {
+        return;
+    };
+    let editor = app();
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let selected = orbit_selection(drawing, editor.sel.get(), editor.selection_len());
+    let orbit = if selected.is_null() {
+        if !orbit_view(editor.view.get(), unsafe {
+            PlanRef::from_raw(editor.lens.get())
+        }) {
+            return;
+        }
+        let camera = unsafe { captured_camera() };
+        OrbitPath::read(drawing, camera.view())
+    } else {
+        OrbitPath::read(drawing, selected)
+    };
+    let Some(orbit) = orbit else {
+        return;
+    };
+    unsafe {
+        show_view(PLAN_VIEW);
+    }
+    if !mark.current() || editor.view.get() != PLAN_VIEW {
+        return;
+    }
+    let levels = unsafe { PlanRef::from_raw(plan()) }.field(c"levels");
+    let Some(index) = levels.id_index(&orbit.level) else {
+        return;
+    };
+    if index != editor.level.get() {
+        mark = mark.on_floor(index);
+        unsafe {
+            change_floor(index);
+        }
+        if !mark.current() {
+            return;
+        }
+    }
+    unsafe {
+        set_tool(SELECT_TOOL);
+    }
+    if !mark.current() || editor.view.get() != PLAN_VIEW {
+        return;
+    }
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    if drawing.view().field(c"levels").at(index).id() != orbit.level.as_c_str() {
+        return;
+    }
+    let Some(row) = orbit.append(drawing.reborrow()) else {
+        return;
+    };
+    let path = drawing.field(c"walkPaths").at(row).as_mut_ptr();
+    unsafe {
+        select_one(path);
+        changed(true);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CameraButton {
+    command: i32,
+    enabled: bool,
+    checked: Option<bool>,
+    menu: bool,
+    bar: bool,
+}
+
+impl CameraButton {
+    fn control(command: i32, enabled: bool) -> Self {
+        let bar = matches!(
+            command,
+            CAM_EDIT | CAM_SAVE | CAM_RESET | NAV_HIDE | NAV_SPIN | NAV_ORBIT..=NAV_FOCUS
+        );
+        Self {
+            command,
+            enabled,
+            checked: None,
+            menu: true,
+            bar,
+        }
+    }
+
+    fn toolbar(command: i32, enabled: bool, checked: Option<bool>) -> Self {
+        Self {
+            command,
+            enabled,
+            checked,
+            menu: false,
+            bar: true,
+        }
+    }
+
+    /// # Safety
+    /// The menu and toolbar must be live editor handles. Only scalar
+    /// command IDs and flags cross into the toolbar procedure.
+    unsafe fn apply(self, menu: *mut c_void, bar: *mut c_void) {
+        let cmd = self.command;
+        if self.menu {
+            unsafe {
+                EnableMenuItem(menu, cmd as u32, u32::from(!self.enabled));
+            }
+        }
+        if self.bar && !bar.is_null() && bar == app().camera_bar.get() {
+            unsafe {
+                SendMessageW(bar, 1024 + 1, cmd as u64, i64::from(self.enabled));
+            }
+        }
+        if let Some(on) = self.checked {
+            if self.menu {
+                unsafe {
+                    CheckMenuItem(menu, cmd as u32, if on { 8 } else { 0 });
+                }
+            }
+            if !bar.is_null() && bar == app().camera_bar.get() {
+                unsafe {
+                    SendMessageW(bar, 1024 + 2, cmd as u64, i64::from(on));
+                }
+            }
+        }
+    }
+}
+
+fn camera_buttons(
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    lens: PlanRef<'_>,
+    panel: *mut Json,
+) -> Vec<CameraButton> {
+    let editor = app();
+    let view = editor.view.get();
+    let selected = editor.sel.get();
+    let active = view > PLAN_VIEW && !walk_playing() && !vr_active();
+    let camera = saved_lens(drawing, lens);
+    let saved = active && !camera.is_null();
+    let nav = active && !walker_view();
+    let perspective = nav && !orthographic(view, lens);
+    let orbit = nav && !lens.has(c"section") && !matches!(view, FRONT_VIEW | SIDE_VIEW);
+    let iso = active && lens.is(c"view", c"isometric");
+    let floor = active
+        && lens.is(c"view", c"floor-overview")
+        && (!saved || !group_locked(library, drawing, c"cameras", camera));
+    let has_camera = !orbit_selection(drawing, selected, editor.selection_len()).is_null();
+    let paths = drawing.field(c"walkPaths");
+    let picked = paths.resolve_child(selected);
+    let path = if !picked.has(c"points") {
+        paths.resolve_child(panel)
+    } else {
+        picked
+    };
+    let editable = paths.count() > 0 && !group_locked(library, drawing, c"walkPaths", path);
+    let frame = editor.picked_frame.get();
+    let key = path.field(c"points").at(frame).field(c"key");
+    let can_delete = editable && (picked.is_null() || frame < 0 || key.count() > 0);
+    let mut buttons = vec![
+        CameraButton::toolbar(CAM_ISO_PREV, iso, None),
+        CameraButton::toolbar(CAM_ISO_NEXT, iso, None),
+        CameraButton::toolbar(
+            CAM_LOWER,
+            floor,
+            Some(lens.option(c"showLowerFloors", true)),
+        ),
+    ];
+    buttons.extend(
+        [
+            (CAM_RESET, saved),
+            (CAM_POSITION, saved),
+            (CAM_SAVE, active),
+            (CAM_EDIT, active),
+            (EXIT_CAMERA, view > PLAN_VIEW && !vr_active()),
+            (CAM_PATH, has_camera || perspective),
+            (WALK_FILE, paths.count() > 0),
+            (WALK_KEY_ADD, editable),
+            (WALK_KEY_DELETE, can_delete),
+            (NAV_HIDE, perspective),
+        ]
+        .into_iter()
+        .map(|(command, enabled)| CameraButton::control(command, enabled)),
+    );
+    let mouse = if editor.click_nav.get() != 0 {
+        editor.click_nav.get()
+    } else {
+        editor.mouse_nav.get()
+    };
+    let keyboard = editor.key_nav.get();
+    for command in NAV_ORBIT..=NAV_SPIN {
+        let enabled = match command {
+            NAV_PAN | NAV_CENTER | NAV_FOCUS | NAV_SELECTION | KEY_PAN => nav,
+            NAV_ORBIT | KEY_ORBIT | NAV_SPIN | NAV_IN..=NAV_ORBIT_RIGHT => orbit,
+            _ => perspective,
+        };
+        let mut button = CameraButton::control(command, enabled);
+        if command <= KEY_TILT {
+            button.checked = Some(enabled && (command == keyboard || command == mouse));
+        }
+        buttons.push(button);
+    }
+    buttons
+}
+
+/// # Safety
+/// Called for the editor's current menu. Snapshot all drawing-derived
+/// choices before sending any synchronous toolbar messages.
 #[no_mangle]
 pub unsafe extern "C" fn camera_checks(menu: *mut c_void) {
-    let active: bool = app().view.get() > PLAN_VIEW && !walk_playing() && !vr_active();
-    let saved: bool = (active as i32) != 0 && !current_camera().is_null();
-    let nav: bool = (active as i32) != 0 && !walker_view();
-    let perspective: bool = (nav as i32) != 0 && !orthographic_view();
-    let orbit: bool = (nav as i32) != 0
-        && get(app().lens.get(), c"section".as_ptr().cast_mut()).is_null()
-        && app().view.get() != FRONT_VIEW
-        && app().view.get() != SIDE_VIEW;
-    let iso: bool = (active as i32) != 0
-        && (is(
-            app().lens.get(),
-            c"view".as_ptr().cast_mut(),
-            c"isometric".as_ptr().cast_mut(),
-        ) as i32)
-            != 0;
-    let floor0: bool = (active as i32) != 0
-        && (is(
-            app().lens.get(),
-            c"view".as_ptr().cast_mut(),
-            c"floor-overview".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        && (!saved || !item_locked(current_camera()));
-    SendMessageW(
-        app().camera_bar.get(),
-        (1024 + 1) as u32,
-        CAM_ISO_PREV as u64,
-        iso as i64,
+    if !editor_available() {
+        return;
+    }
+    let panel = unsafe { walk_panel_path() };
+    let buttons = camera_buttons(
+        unsafe { PlanRef::from_raw(scene_library().data) },
+        unsafe { PlanRef::from_raw(plan()) },
+        unsafe { PlanRef::from_raw(app().lens.get()) },
+        panel,
     );
-    SendMessageW(
-        app().camera_bar.get(),
-        (1024 + 1) as u32,
-        CAM_ISO_NEXT as u64,
-        iso as i64,
-    );
-    SendMessageW(
-        app().camera_bar.get(),
-        (1024 + 1) as u32,
-        CAM_LOWER as u64,
-        floor0 as i64,
-    );
-    SendMessageW(
-        app().camera_bar.get(),
-        (1024 + 2) as u32,
-        CAM_LOWER as u64,
-        option(
-            app().lens.get(),
-            c"showLowerFloors".as_ptr().cast_mut(),
-            true,
-        ) as i64,
-    );
-    enable_camera(menu, CAM_RESET, saved);
-    enable_camera(menu, CAM_POSITION, saved);
-    enable_camera(menu, CAM_SAVE, active);
-    enable_camera(menu, CAM_EDIT, active);
-    enable_camera(
-        menu,
-        EXIT_CAMERA,
-        app().view.get() > PLAN_VIEW && !vr_active(),
-    );
-    enable_camera(
-        menu,
-        CAM_PATH,
-        !orbit_selection().is_null() || (orbit_view() as i32) != 0,
-    );
-    let paths: *mut Json = get(plan(), c"walkPaths".as_ptr().cast_mut());
-    let selected_path: *mut Json = if !get(app().sel.get(), c"points".as_ptr().cast_mut()).is_null()
-    {
-        find_id(paths, id(app().sel.get()))
-    } else {
-        null_mut::<Json>()
-    };
-    let path0: *mut Json = if !selected_path.is_null() {
-        selected_path
-    } else {
-        walk_panel_path()
-    };
-    let editable: bool = count(paths) > 0 && (path0.is_null() || !item_locked(path0));
-    let picked: bool = !app().sel.get().is_null()
-        && selected_path == app().sel.get()
-        && app().picked_frame.get() >= 0;
-    enable_camera(menu, WALK_FILE, count(paths) > 0);
-    enable_camera(menu, WALK_KEY_ADD, editable);
-    enable_camera(
-        menu,
-        WALK_KEY_DELETE,
-        (editable as i32) != 0
-            && (!picked
-                || count(get(
-                    at(
-                        get(path0, c"points".as_ptr().cast_mut()),
-                        app().picked_frame.get(),
-                    ),
-                    c"key".as_ptr().cast_mut(),
-                )) > 0),
-    );
-    enable_camera(menu, NAV_HIDE, perspective);
-    {
-        let mut cmd: i32 = NAV_ORBIT;
-        while cmd <= NAV_SPIN {
-            {
-                let mut enabled: bool = perspective;
-                if cmd == NAV_PAN
-                    || cmd == NAV_CENTER
-                    || cmd == NAV_FOCUS
-                    || cmd == NAV_SELECTION
-                    || cmd == KEY_PAN
-                {
-                    enabled = nav;
-                } else if cmd == NAV_ORBIT
-                    || cmd == KEY_ORBIT
-                    || cmd == NAV_SPIN
-                    || (cmd >= NAV_IN && cmd <= NAV_ORBIT_RIGHT)
-                {
-                    enabled = orbit;
-                }
-                enable_camera(menu, cmd, enabled);
-                if cmd <= KEY_TILT {
-                    let on: bool = (enabled as i32) != 0
-                        && (cmd == app().key_nav.get()
-                            || cmd
-                                == (if app().click_nav.get() != 0 {
-                                    app().click_nav.get()
-                                } else {
-                                    app().mouse_nav.get()
-                                }));
-                    CheckMenuItem(
-                        menu,
-                        cmd as u32,
-                        (if (on as i32) != 0 { 8 } else { 0 }) as u32,
-                    );
-                    SendMessageW(
-                        app().camera_bar.get(),
-                        (1024 + 2) as u32,
-                        cmd as u64,
-                        on as i64,
-                    );
-                }
-            }
-            cmd += 1;
+    let bar = app().camera_bar.get();
+    for button in buttons {
+        unsafe {
+            button.apply(menu, bar);
         }
     }
 }
 
+fn reset_lens(saved: PlanRef<'_>, lens: PlanRef<'_>, position_only: bool) -> Option<json::Owned> {
+    let mut draft = saved.duplicate()?;
+    if position_only {
+        for name in [
+            c"shadows",
+            c"backdrop",
+            c"backdropColor",
+            c"hideFacing",
+            c"sunlight",
+            c"poche",
+            c"showLowerFloors",
+        ] {
+            if let Some(value) = lens.field(name).duplicate() {
+                draft.edit().replace(name, value);
+            }
+        }
+    }
+    Some(draft)
+}
+
+/// # Safety
+/// Both the active lens and drawing must belong to this editor.
+unsafe fn toggle_camera_floors() {
+    if app().view.get() != FLOOR_VIEW || walk_playing() || vr_active() {
+        return;
+    }
+    let lens = unsafe { PlanRef::from_raw(app().lens.get()) };
+    if !lens.is(c"view", c"floor-overview") {
+        return;
+    }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let saved = saved_lens(drawing, lens);
+    if group_locked(
+        unsafe { PlanRef::from_raw(scene_library().data) },
+        drawing,
+        c"cameras",
+        saved,
+    ) {
+        return;
+    }
+    let index = drawing
+        .field(c"cameras")
+        .child_index(saved.as_ptr().cast_mut());
+    let lower = !lens.option(c"showLowerFloors", true);
+    unsafe { PlanEdit::from_raw(app().lens.get()) }.set_flag(c"showLowerFloors", lower);
+    app().rebuild.set(true);
+    if let Some(index) = index {
+        let mut camera = unsafe { PlanEdit::from_raw(plan()) }
+            .into_field(c"cameras")
+            .into_at(index);
+        if lower {
+            camera.unset(c"showLowerFloors");
+        } else {
+            camera.set_flag(c"showLowerFloors", false);
+        }
+        unsafe {
+            changed(true);
+        }
+    } else {
+        unsafe {
+            update_ui();
+            redraw();
+        }
+    }
+}
+
+/// # Safety
+/// Run on the editor thread with its current drawing and library.
+/// Copy active lens data before switching tools or entering dialogs.
 #[no_mangle]
 pub unsafe extern "C" fn camera_command(cmd: i32) -> bool {
-    if cmd >= CAM_PLACE && cmd <= CAM_WALL {
-        start_variant(LINE_TOOL, cmd, null_mut::<Json>());
-        return true;
+    if !editor_available() {
+        return false;
     }
-    if cmd == FRONT_VIEW || cmd == SIDE_VIEW || cmd == CAM_LEFT || cmd == CAM_BACK || cmd == CAM_ALL
-    {
-        let k: i32 = if cmd == CAM_LEFT {
-            3
-        } else {
-            (if cmd == CAM_BACK {
-                2
-            } else {
-                (if cmd == SIDE_VIEW { 1 } else { 0 })
-            })
-        };
-        if count(get(plan(), c"walls".as_ptr().cast_mut())) == 0 {
-            if cmd == FRONT_VIEW || cmd == SIDE_VIEW {
-                return false;
-            }
-            notice(wide_ptr!("Draw walls before creating exterior elevations."));
-            return true;
-        }
-        let lib = PlanRef::from_raw(scene_library().data);
-        let mut drawing = PlanEdit::from_raw(plan());
-        let aspect = view_aspect();
-        if let Some(index) = elevation(lib, drawing.reborrow(), k, aspect) {
-            if cmd == CAM_ALL {
-                for side in 1..=3 {
-                    elevation(lib, drawing.reborrow(), side, aspect);
-                }
-            }
-            publish_camera(index);
-        }
-        return true;
-    }
-    'cases2: {
-        match cmd {
-            ISO_VIEW | CAM_ISO_PREV | CAM_ISO_NEXT => {
-                if cmd == ISO_VIEW
-                    || (app().view.get() == ISO_VIEW
-                        && (is(
-                            app().lens.get(),
-                            c"view".as_ptr().cast_mut(),
-                            c"isometric".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                        && !walk_playing()
-                        && !vr_active())
-                {
-                    view_isometric(if cmd == CAM_ISO_PREV { (-1i32) } else { 1 });
-                }
-            }
-            CAM_LOWER => {
-                if app().view.get() != FLOOR_VIEW
-                    || !is(
-                        app().lens.get(),
-                        c"view".as_ptr().cast_mut(),
-                        c"floor-overview".as_ptr().cast_mut(),
-                    )
-                    || (walk_playing() as i32) != 0
-                    || (vr_active() as i32) != 0
-                {
-                    break 'cases2;
-                }
-                let c: *mut Json = current_camera();
-                if !c.is_null() && (item_locked(c) as i32) != 0 {
-                    break 'cases2;
-                }
-                let lower: bool = !option(
-                    app().lens.get(),
-                    c"showLowerFloors".as_ptr().cast_mut(),
-                    true,
-                );
-                setbool(
-                    app().lens.get(),
-                    c"showLowerFloors".as_ptr().cast_mut(),
-                    lower,
-                );
-                app().rebuild.set(true);
-                if !c.is_null() {
-                    if lower {
-                        unset(c, c"showLowerFloors".as_ptr().cast_mut());
-                    } else {
-                        setbool(c, c"showLowerFloors".as_ptr().cast_mut(), false);
-                    }
-                    changed(true);
-                } else {
-                    update_ui();
-                    redraw();
-                }
-                break 'cases2;
-            }
-            CAM_DEFAULTS => {
-                camera_default_page(null_mut::<u16>());
-            }
-            CAM_PATH => {
-                create_orbit();
-            }
-            CAM_OPEN => {
-                let c: *mut Json =
-                    if !get(app().sel.get(), c"position".as_ptr().cast_mut()).is_null() {
-                        app().sel.get()
-                    } else {
-                        pick_camera()
-                    };
-                if !c.is_null() && !open_camera(c) {
-                    notice(wide_ptr!("The camera has no valid viewing direction."));
-                }
-                break 'cases2;
-            }
-            CAM_ORTHO | CAM_ORTHO_FLOOR => {
-                open_overview(
-                    if cmd == CAM_ORTHO {
-                        ISO_VIEW
-                    } else {
-                        FLOOR_VIEW
-                    },
-                    true,
-                );
-            }
-            CAM_RESET | CAM_POSITION => {
-                let c: *mut Json = current_camera();
-                if c.is_null() {
-                    notice(wide_ptr!("Open a saved camera first."));
-                } else {
-                    let draft: *mut Json = copy(c);
-                    if cmd == CAM_POSITION {
-                        let mut fields: [*mut i8; 7] = [
-                            c"shadows".as_ptr().cast_mut(),
-                            c"backdrop".as_ptr().cast_mut(),
-                            c"backdropColor".as_ptr().cast_mut(),
-                            c"hideFacing".as_ptr().cast_mut(),
-                            c"sunlight".as_ptr().cast_mut(),
-                            c"poche".as_ptr().cast_mut(),
-                            c"showLowerFloors".as_ptr().cast_mut(),
-                        ];
-                        {
-                            let mut i: i32 = 0;
-                            while (i < ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32))
-                            {
-                                {
-                                    let value: *mut Json =
-                                        get(app().lens.get(), fields[i as usize]);
-                                    if !value.is_null() {
-                                        put(draft, fields[i as usize], copy(value));
-                                    }
-                                }
-                                i += 1;
-                            }
-                        }
-                    }
-                    let level: i32 = app().level.get();
-                    if apply_camera(draft) {
-                        if app().level.get() != level {
-                            select_one(null_mut::<Json>());
-                            refresh();
-                        }
-                        update_ui();
-                        redraw();
-                    }
-                    drop(draft);
-                }
-                break 'cases2;
-            }
-            CAM_EDIT => {
-                if app().view.get() == PLAN_VIEW {
-                    if !camera_specification(app().sel.get()) {
-                        notice(wide_ptr!("Open a 3D view or select a camera first."));
-                    }
-                    break 'cases2;
-                }
-                if !current_camera().is_null() {
-                    camera_specification(current_camera());
-                    break 'cases2;
-                }
-                let mark = DrawingMark::capture();
-                let view = ViewMark::capture();
-                let mut draft = unsafe { PlanRef::from_raw(app().lens.get()) }
-                    .duplicate()
-                    .unwrap_or_else(json::Owned::empty_object);
-                unsafe { CapturedView::capture() }.write_to(draft.edit());
-                let render = unsafe { camera_form_lighting(draft.view()) };
-                let Some(update) = (unsafe { camera_dialog(draft, render) }) else {
-                    break 'cases2;
-                };
-                if mark != DrawingMark::capture() || !view.current() {
-                    break 'cases2;
+    match cmd {
+        CAM_PLACE..=CAM_WALL => unsafe {
+            start_variant(LINE_TOOL, cmd, null_mut());
+        },
+        FRONT_VIEW | SIDE_VIEW | CAM_LEFT | CAM_BACK | CAM_ALL => {
+            let side = match cmd {
+                CAM_LEFT => 3,
+                CAM_BACK => 2,
+                SIDE_VIEW => 1,
+                _ => 0,
+            };
+            if unsafe { PlanRef::from_raw(plan()) }.field(c"walls").count() == 0 {
+                if matches!(cmd, FRONT_VIEW | SIDE_VIEW) {
+                    return false;
                 }
                 unsafe {
-                    apply_camera_lighting(update.camera.view().id(), update.changes.view());
+                    notice(wide_ptr!("Draw walls before creating exterior elevations."));
                 }
-                if unsafe { use_lens(update.camera) } {
-                    app().camera_moved.set(true);
+                return true;
+            }
+            let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+            let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+            let aspect = view_aspect();
+            if let Some(index) = elevation(lib, drawing.reborrow(), side, aspect) {
+                if cmd == CAM_ALL {
+                    for other in 1..=3 {
+                        elevation(lib, drawing.reborrow(), other, aspect);
+                    }
+                }
+                unsafe {
+                    publish_camera(index);
+                }
+            }
+        }
+        ISO_VIEW | CAM_ISO_PREV | CAM_ISO_NEXT => {
+            if cmd == ISO_VIEW
+                || (app().view.get() == ISO_VIEW
+                    && unsafe { PlanRef::from_raw(app().lens.get()) }.is(c"view", c"isometric")
+                    && !walk_playing()
+                    && !vr_active())
+            {
+                unsafe {
+                    view_isometric(if cmd == CAM_ISO_PREV { -1 } else { 1 });
+                }
+            }
+        }
+        CAM_LOWER => unsafe { toggle_camera_floors() },
+        CAM_DEFAULTS => unsafe {
+            camera_default_page(null_mut());
+        },
+        CAM_PATH => unsafe { create_orbit() },
+        CAM_OPEN => {
+            let cameras = unsafe { PlanRef::from_raw(plan()) }.field(c"cameras");
+            let selected = cameras.resolve_child(app().sel.get());
+            let camera = if selected.has(c"position") {
+                selected.duplicate()
+            } else if let Some(index) = unsafe { pick_camera() } {
+                unsafe { PlanRef::from_raw(plan()) }
+                    .field(c"cameras")
+                    .at(index)
+                    .duplicate()
+            } else {
+                None
+            };
+            if let Some(camera) = camera {
+                if !unsafe { open_lens(camera) } {
+                    unsafe {
+                        notice(wide_ptr!("The camera has no valid viewing direction."));
+                    }
+                }
+            }
+        }
+        CAM_ORTHO | CAM_ORTHO_FLOOR => unsafe {
+            open_overview(
+                if cmd == CAM_ORTHO {
+                    ISO_VIEW
+                } else {
+                    FLOOR_VIEW
+                },
+                true,
+            );
+        },
+        CAM_RESET | CAM_POSITION => {
+            let drawing = unsafe { PlanRef::from_raw(plan()) };
+            let lens = unsafe { PlanRef::from_raw(app().lens.get()) };
+            let Some(draft) = reset_lens(saved_lens(drawing, lens), lens, cmd == CAM_POSITION)
+            else {
+                unsafe {
+                    notice(wide_ptr!("Open a saved camera first."));
+                }
+                return true;
+            };
+            let level = app().level.get();
+            if unsafe { use_lens(draft) } {
+                if app().level.get() != level {
+                    unsafe {
+                        select_one(null_mut());
+                        refresh();
+                    }
+                }
+                unsafe {
                     update_ui();
                     redraw();
                 }
-                break 'cases2;
             }
-            CAM_SAVE | SAVE_CAMERA => {
-                save_view(cmd == SAVE_CAMERA);
+        }
+        CAM_EDIT => {
+            if app().view.get() == PLAN_VIEW {
+                if !unsafe { camera_specification(app().sel.get()) } {
+                    unsafe {
+                        notice(wide_ptr!("Open a 3D view or select a camera first."));
+                    }
+                }
+                return true;
             }
-            CAM_BAR => {
-                setbool(
-                    app().prefs.get(),
-                    c"cameraBar".as_ptr().cast_mut(),
-                    !option(app().prefs.get(), c"cameraBar".as_ptr().cast_mut(), true),
-                );
+            let current = unsafe { current_camera() };
+            if !current.is_null() {
+                unsafe {
+                    camera_specification(current);
+                }
+                return true;
+            }
+            let Some(mark) = DrawingMark::capture() else {
+                return true;
+            };
+            let view = ViewMark::capture();
+            let mut draft = unsafe { PlanRef::from_raw(app().lens.get()) }
+                .duplicate()
+                .unwrap_or_else(json::Owned::empty_object);
+            unsafe { CapturedView::capture() }.write_to(draft.edit());
+            let render = unsafe { camera_form_lighting(draft.view()) };
+            let Some(update) = (unsafe { camera_dialog(draft, render) }) else {
+                return true;
+            };
+            if !mark.current() || !view.current() {
+                return true;
+            }
+            unsafe {
+                apply_camera_lighting(update.camera.view().id(), update.changes.view());
+            }
+            if mark.same_drawing() && view.current() && unsafe { use_lens(update.camera) } {
+                app().camera_moved.set(true);
+                unsafe {
+                    update_ui();
+                    redraw();
+                }
+            }
+        }
+        CAM_SAVE | SAVE_CAMERA => unsafe { save_view(cmd == SAVE_CAMERA) },
+        CAM_BAR => {
+            let mut prefs = unsafe { PlanEdit::from_raw(app().prefs.get()) };
+            prefs.set_flag(c"cameraBar", !prefs.view().option(c"cameraBar", true));
+            unsafe {
                 preferences_save();
                 update_ui();
                 arrange_windows();
                 redraw();
             }
-            _ => {
-                return false;
-            }
         }
+        _ => return false,
     }
-    return true;
+    true
+}
+
+#[test]
+fn position_reset_copies_only_the_seven_live_display_settings() {
+    let mut saved =
+        json::Owned::from_bytes(br##"{"id":"c","fov":33,"backdrop":"sky","poche":true}"##).unwrap();
+    let mut lens = json::Owned::from_bytes(
+        br##"{"id":"c","fov":60,"backdrop":"color","shadows":false,"sunlight":true}"##,
+    )
+    .unwrap();
+    let position = reset_lens(saved.view(), lens.view(), true).unwrap();
+    let reset = reset_lens(saved.view(), lens.view(), false).unwrap();
+    lens.edit().unset(c"backdrop");
+    saved.edit().unset(c"poche");
+    assert!(position.view().is(c"backdrop", c"color") && position.view().flag(c"poche"));
+    assert_eq!(position.view().num(c"fov"), 33.);
+    assert!(reset.view().is(c"backdrop", c"sky") && !reset.view().has(c"sunlight"));
 }
