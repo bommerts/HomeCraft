@@ -371,30 +371,6 @@ pub(crate) fn room_use<'a>(library: PlanRef<'a>, plan: PlanRef<'a>, tag: PlanRef
     RoomProfiles::new(library, library, plan).function(tag)
 }
 
-unsafe fn profile(lib: Library, p: *mut Json, key: *mut i8) -> *mut Json {
-    let types: *mut Json = get(lib.data, c"rooms".as_ptr().cast_mut());
-    let base: *mut Json = find_id(
-        types,
-        if (*key as i32) != 0 {
-            key
-        } else {
-            c"unspecified".as_ptr().cast_mut()
-        },
-    );
-    if !base.is_null() {
-        return base;
-    }
-    let from: *mut i8 = text(
-        get(get(p, c"roomTypeEdits".as_ptr().cast_mut()), key),
-        c"from".as_ptr().cast_mut(),
-    );
-    return (if (*from as i32) != 0 {
-        find_id(types, from)
-    } else {
-        null_mut::<Json>()
-    });
-}
-
 #[no_mangle]
 pub unsafe extern "C" fn room_function(lib: Library, p: *mut Json, tag: *mut Json) -> *mut i8 {
     native(RoomProfiles::from_raw(lib, p).function(PlanRef::from_raw(tag)))
@@ -737,30 +713,18 @@ fn compare_types(x: PlanRef<'_>, y: PlanRef<'_>) -> Ordering {
     }
 }
 
-unsafe fn resolved_type(
-    rows: *mut Json,
-    key: *mut i8,
-    base: *mut Json,
-    edit: *mut Json,
-    custom: bool,
-) {
-    let changes = PlanRef::from_raw(edit);
+fn resolved_type(rows: &mut PlanEdit, key: &CStr, base: PlanRef, changes: PlanRef, custom: bool) {
     if changes.flag(c"deleted") {
         return;
     }
-    let row = if base.is_null() {
-        node(OBJECT)
-    } else {
-        copy(base)
-    };
-    let mut r = PlanEdit::from_raw(push(rows, row));
+    let mut row = base.duplicate().unwrap_or_else(json::Owned::empty_object);
+    let mut r = row.edit();
     if custom {
         r.set_flag(c"builtin", false);
         r.set_flag(c"custom", true);
         r.set_number(c"order", 500.0);
     }
-    merge_fields(r.as_mut_ptr(), edit);
-    let key = CStr::from_ptr(key);
+    r.merge_from(changes);
     r.set_text(c"id", key);
     if r.view().text(c"label").is_empty() {
         r.set_text(c"label", key);
@@ -787,33 +751,64 @@ unsafe fn resolved_type(
             interior || function.as_c_str() == c"open-below",
         );
     }
+    rows.append_owned(row);
 }
 
-unsafe fn plan_room_types(p: *mut Json) -> *mut Json {
-    let result = node(ARRAY);
-    let types = get(scene_library().data, native(c"rooms"));
-    let edits = get(p, native(c"roomTypeEdits"));
-    for i in 0..count(types) {
-        let t = at(types, i);
-        resolved_type(result, id(t), t, get(edits, id(t)), false);
+fn available_room_types(library: PlanRef, drawing: PlanRef) -> json::Owned {
+    let mut result = json::Owned::empty_array();
+    let mut rows = result.edit();
+    let profiles = RoomProfiles::new(library, library, drawing);
+    for base in profiles.types.children() {
+        resolved_type(
+            &mut rows,
+            base.id(),
+            base,
+            profiles.edits.field(base.id()),
+            false,
+        );
     }
-    for i in 0..count(edits) {
-        let o = at(edits, i);
-        if o.is_null() || (*o).kind != OBJECT || (*o).key.is_null() {
+    for item in profiles
+        .edits
+        .children()
+        .filter(|item| item.kind() == OBJECT)
+    {
+        let Some(key) = item.key() else {
             continue;
-        }
-        let key = (*o).key;
-        if find_id(types, key).is_null() {
-            resolved_type(result, key, profile(scene_library(), p, key), o, true);
+        };
+        if profiles.types.find_id(key).is_null() {
+            resolved_type(
+                &mut rows,
+                key,
+                profiles.find(profiles.types, key),
+                item,
+                true,
+            );
         }
     }
-    PlanEdit::from_raw(result).sort_rows(compare_types);
+    rows.sort_rows(compare_types);
     result
 }
 
+/// # Safety
+/// The scene library and model must be readable until the list is copied.
+unsafe fn plan_room_types(p: *mut Json) -> *mut Json {
+    let (library, drawing) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+        )
+    };
+    available_room_types(library, drawing).into_raw()
+}
+
+/// # Safety
+/// Called with a live editor drawing and library. C owns the returned list.
 #[no_mangle]
 pub unsafe extern "C" fn room_types() -> *mut Json {
-    return plan_room_types(plan());
+    if !editor_available() {
+        return null_mut();
+    }
+    unsafe { plan_room_types(plan()) }
 }
 
 fn reset_type_moldings(tag: &mut PlanEdit<'_>) {
@@ -821,88 +816,140 @@ fn reset_type_moldings(tag: &mut PlanEdit<'_>) {
     tag.unset(c"moldings");
 }
 
-unsafe fn sync_type(p: *mut Json, tag: *mut Json, key: &CStr) {
-    let profiles = RoomProfiles::from_raw(scene_library(), p);
-    let type_ = profiles.find(profiles.types, key);
-    let edit = profiles.edits.field(key);
-    let unspecified = key == c"unspecified";
-    if type_.is_null() && edit.is_null() && !unspecified {
-        return;
-    }
-    let mut materials = PlanEdit::from_raw(get(p, native(c"materials")));
-    let prior = get(tag, native(c"typeApplied"));
-    let same = PlanRef::from_raw(prior).is(c"type", key);
-    if (prior.is_null() && unspecified) || (same && type_.flag(c"foreign")) {
-        return;
-    }
-    let mut applied = PlanEdit::from_raw(if same { prior } else { node(OBJECT) });
-    if !same {
-        applied.set_text(c"type", key);
-    }
-    for slot in [c"floor", c"ceiling"] {
-        let Some(name) = material_key(PlanRef::from_raw(tag).id(), slot) else {
-            continue;
-        };
-        let current = materials.view().text(&name).to_owned();
-        let previous = PlanRef::from_raw(prior).text(slot).to_owned();
-        if (same || !materials.view().field(&name).is_null()) && current != previous {
-            continue;
+impl<'a> RoomProfiles<'a> {
+    fn with_edits(library: PlanRef<'a>, edits: PlanRef<'a>) -> Self {
+        let types = library.field(c"rooms");
+        Self {
+            types,
+            functions: types,
+            edits,
         }
-        let edited = !edit.field(slot).is_null();
-        let want = if type_.flag(c"foreign") && !edited && !unspecified {
-            current.as_c_str()
-        } else if edited {
-            edit.text(slot)
+    }
+
+    /// Apply a new default only where the previous one has not been
+    /// overridden. Read the old assignments before writing the new ones.
+    fn sync_type(self, room: &mut PlanEdit, mut materials: PlanEdit, key: &CStr) {
+        let base = self.find(self.types, key);
+        let edit = self.edits.field(key);
+        let unspecified = key == c"unspecified";
+        if base.is_null() && edit.is_null() && !unspecified {
+            return;
+        }
+        let prior = room.view().field(c"typeApplied");
+        let same = prior.is(c"type", key);
+        if (prior.is_null() && unspecified) || (same && base.flag(c"foreign")) {
+            return;
+        }
+        let before = !prior.is_null();
+        let mut next = if same {
+            prior.duplicate().unwrap_or_else(json::Owned::empty_object)
         } else {
-            type_.text(slot)
+            json::Owned::empty_object()
         };
-        if same && previous.as_c_str() == want {
-            continue;
+        if !same {
+            next.edit().set_text(c"type", key);
         }
-        if want.is_empty() || current.as_c_str() != want {
-            set_material(&mut materials, &name, want);
+        let mut changed = !same;
+        for slot in [c"floor", c"ceiling"] {
+            let Some(name) = material_key(room.view().id(), slot) else {
+                continue;
+            };
+            let current = materials.view().text(&name);
+            let previous = prior.text(slot);
+            if (same || materials.view().has(&name)) && current != previous {
+                continue;
+            }
+            let want = if edit.has(slot) {
+                edit.text(slot)
+            } else if base.flag(c"foreign") && !unspecified {
+                current
+            } else {
+                base.text(slot)
+            };
+            if same && previous == want {
+                continue;
+            }
+            let update = want.is_empty() || current != want;
+            let want = want.to_owned();
+            if update {
+                set_material(&mut materials, &name, &want);
+            }
+            set_material(&mut next.edit(), slot, &want);
+            changed = true;
         }
-        set_material(&mut applied, slot, want);
+        if !same && before {
+            reset_type_moldings(room);
+        }
+        if changed {
+            if same {
+                room.field(c"typeApplied").replace_contents(next);
+            } else {
+                room.replace(c"typeApplied", next);
+            }
+        }
     }
-    if !same {
-        if !prior.is_null() {
-            reset_type_moldings(&mut PlanEdit::from_raw(tag));
+
+    fn assign(self, mut room: PlanEdit, materials: PlanEdit, key: &CStr) {
+        if room.view().is_null() || key.is_empty() {
+            return;
         }
-        put(tag, native(c"typeApplied"), applied.as_mut_ptr());
+        let standard = self.type_name(room.view().text(c"type"));
+        if room.view().text(c"name").is_empty()
+            || room.view().is(c"name", c"Room")
+            || room.view().is(c"name", standard)
+        {
+            room.unset(c"name");
+        }
+        if !room.view().is(c"type", key) {
+            reset_type_moldings(&mut room);
+        }
+        room.set_text(c"type", key);
+        self.sync_type(&mut room, materials, key);
+        if key != c"unspecified" {
+            let mut options = room.field(c"labelOptions");
+            if !options.view().option(c"show", true) {
+                options.unset(c"show");
+            }
+            if options.view().count() == 0 {
+                room.unset(c"labelOptions");
+            }
+        }
     }
 }
 
+fn synchronize_room(library: PlanRef, mut drawing: PlanEdit, identity: *mut Json, key: &CStr) {
+    let Some(index) = drawing.view().field(c"roomTags").child_index(identity) else {
+        return;
+    };
+    let Some([mut rooms, materials, edits]) =
+        drawing.split_fields([c"roomTags", c"materials", c"roomTypeEdits"])
+    else {
+        return;
+    };
+    RoomProfiles::with_edits(library, edits.view()).sync_type(&mut rooms.at(index), materials, key);
+}
+
+/// # Safety
+/// The caller lends a writable room tag, separate from the plan's
+/// materials and type definitions. A terminated key may be inside the tag.
 #[no_mangle]
 pub unsafe extern "C" fn assign_room_type(tag: *mut Json, key: *mut i8) {
-    if tag.is_null() || (*key) == 0 {
+    if !editor_available() || tag.is_null() || key.is_null() {
         return;
     }
-    let p = plan();
-    // The key may come from the tag that is about to change.
-    let key = CStr::from_ptr(key).to_owned();
-    let mut room = PlanEdit::from_raw(tag);
-    let standard = RoomProfiles::from_raw(scene_library(), p).type_name(room.view().text(c"type"));
-    let automatic = room.view().text(c"name").is_empty()
-        || room.view().is(c"name", c"Room")
-        || room.view().is(c"name", standard);
-    if automatic {
-        room.unset(c"name");
-    }
-    if !room.view().is(c"type", &key) {
-        reset_type_moldings(&mut room);
-    }
-    room.set_text(c"type", &key);
-    sync_type(p, tag, &key);
-    let mut room = PlanEdit::from_raw(tag);
-    if key.as_c_str() != c"unspecified" {
-        let mut options = room.field(c"labelOptions");
-        if !options.view().option(c"show", true) {
-            options.unset(c"show");
-        }
-        if options.view().count() == 0 {
-            room.unset(c"labelOptions");
-        }
-    }
+    // SAFETY: copy the key before any edits, then take disjoint views
+    // of the room, material map and type definitions.
+    let key = unsafe { CStr::from_ptr(key) }.to_owned();
+    let (library, drawing) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+        )
+    };
+    let profiles = RoomProfiles::new(library, library, drawing);
+    let materials = drawing.field(c"materials").as_ptr().cast_mut();
+    let (room, materials) = unsafe { (PlanEdit::from_raw(tag), PlanEdit::from_raw(materials)) };
+    profiles.assign(room, materials, &key);
 }
 
 fn numeric_room_option(o: &mut PlanEdit<'_>, key: &CStr, lo: f64, hi: f64) {
@@ -1057,9 +1104,20 @@ fn normalize_ceiling_planes(p: &mut PlanEdit<'_>) {
     }
 }
 
+/// # Safety
+/// The document is exclusively editable and the scene library is readable.
 #[no_mangle]
 pub unsafe extern "C" fn normalize_room_tags(p: *mut Json) {
-    let mut plan = PlanEdit::from_raw(p);
+    let (library, drawing) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanEdit::from_raw(p),
+        )
+    };
+    normalize_rooms(library, drawing);
+}
+
+fn normalize_rooms(library: PlanRef, mut plan: PlanEdit) {
     normalize_ceiling_planes(&mut plan);
     keep_kind(&mut plan, OBJECT, &[c"roomTypeEdits"]);
     let mut edits = plan.field(c"roomTypeEdits");
@@ -1072,19 +1130,26 @@ pub unsafe extern "C" fn normalize_room_tags(p: *mut Json) {
             e.unset(c"fn");
         }
     }
-    let tags = get(p, native(c"roomTags"));
-    for i in 0..count(tags) {
-        let tag = at(tags, i);
-        let mut room = PlanEdit::from_raw(tag);
+    let Some([mut tags, mut materials, edits]) =
+        plan.split_fields([c"roomTags", c"materials", c"roomTypeEdits"])
+    else {
+        return;
+    };
+    let profiles = RoomProfiles::with_edits(library, edits.view());
+    for i in 0..tags.view().count() {
+        let mut room = tags.at(i);
         clean_room_options(&mut room);
-        let mut key = room.view().text(c"type").to_owned();
-        let edits = PlanRef::from_raw(p).field(c"roomTypeEdits");
-        if !key.is_empty() && edits.field(&key).flag(c"deleted") {
+        let key = room.view().text(c"type");
+        if !key.is_empty() && profiles.edits.field(key).flag(c"deleted") {
             room.unset(c"type");
-            key = CString::default();
         }
-        if !room.view().id().is_empty() && !scene_library().data.is_null() {
-            sync_type(p, tag, if key.is_empty() { c"unspecified" } else { &key });
+        if !room.view().id().is_empty() && !library.is_null() {
+            let key = room.view().text(c"type").to_owned();
+            profiles.sync_type(
+                &mut room,
+                materials.reborrow(),
+                if key.is_empty() { c"unspecified" } else { &key },
+            );
         }
     }
 }
@@ -4161,7 +4226,12 @@ unsafe fn edit_room_types(
                                 }
                                 unset(tag, c"type".as_ptr().cast_mut());
                                 reset_type_moldings(&mut PlanEdit::from_raw(tag));
-                                sync_type(p, tag, c"unspecified");
+                                synchronize_room(
+                                    PlanRef::from_raw(scene_library().data),
+                                    PlanEdit::from_raw(p),
+                                    tag,
+                                    c"unspecified",
+                                );
                             }
                             k += 1;
                         }
@@ -4336,7 +4406,13 @@ unsafe fn edit_room_types(
                                 || ((fixed as i32) != 0
                                     && (*text(tag, c"type".as_ptr().cast_mut())) == 0)
                             {
-                                sync_type(p, tag, CStr::from_ptr(key));
+                                let key = CStr::from_ptr(key).to_owned();
+                                synchronize_room(
+                                    PlanRef::from_raw(scene_library().data),
+                                    PlanEdit::from_raw(p),
+                                    tag,
+                                    &key,
+                                );
                             }
                         }
                         k += 1;
