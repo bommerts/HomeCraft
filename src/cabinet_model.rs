@@ -1252,12 +1252,20 @@ pub unsafe extern "C" fn cabinet_model(s: *mut Scene, o: *mut Json, base: f64) {
 }
 
 unsafe fn floor_base(s: *mut Scene, pt0: V) -> f64 {
-    let mut z: f64 = 0.0f64;
-    if !(*s).faces.is_null() {
-        (*s).room = room_at((*s).faces, pt0);
-        ceiling_at((*s).lib, (*s).plan, (*s).level, (*s).faces, pt0, &raw mut z);
+    let drawing = PlanRef::from_raw((*s).plan);
+    let level = PlanRef::from_raw((*s).level);
+    let base = level.num(c"elevation");
+    if (*s).faces.is_null() {
+        return base;
     }
-    return num((*s).level, c"elevation".as_ptr().cast_mut()) + z;
+    let faces = FaceView::from_raw((*s).faces);
+    let index = faces.room_at(pt0);
+    (*s).room = index;
+    let Some(room) = faces.room(index) else {
+        return base;
+    };
+    let tag = drawing.field(c"roomTags").resolve_child(room.tag);
+    base + room_base_offset(PlanRef::from_raw(scene_library().data), drawing, level, tag)
 }
 
 #[repr(C)]

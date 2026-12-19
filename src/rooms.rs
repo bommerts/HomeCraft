@@ -2691,9 +2691,13 @@ pub(crate) fn plane_outline(plane: PlanRef<'_>) -> [V; 4] {
 
 #[no_mangle]
 pub unsafe extern "C" fn ceiling_corners(plane: *mut Json, q: *mut V) {
-    // The caller provides space for four corners.
-    q.cast::<[V; 4]>()
-        .write(plane_outline(PlanRef::from_raw(plane)));
+    if !q.is_null() {
+        // SAFETY: the native caller supplies four writable points.
+        let points = plane_outline(unsafe { PlanRef::from_raw(plane) });
+        unsafe {
+            q.cast::<[V; 4]>().write(points);
+        }
+    }
 }
 
 unsafe fn rooms_under_plane(plane: *mut Json, apply: bool) -> i32 {

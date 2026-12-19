@@ -91,25 +91,18 @@ pub unsafe extern "C" fn beam_top(
     faces: *mut Faces,
     o: *mut Json,
 ) -> f64 {
-    if !get(o, c"top".as_ptr().cast_mut()).is_null()
-        && (*get(o, c"top".as_ptr().cast_mut())).kind == NUMBER
-    {
-        return num(o, c"top".as_ptr().cast_mut());
+    let beam = PlanRef::from_raw(o);
+    if beam.field(c"top").kind() == NUMBER {
+        return beam.num(c"top");
     }
-    return ceiling_at(
-        lib,
-        p,
-        level,
-        faces,
-        mul(
-            add(
-                pt(o, c"a".as_ptr().cast_mut()),
-                pt(o, c"b".as_ptr().cast_mut()),
-            ),
-            0.5f64,
-        ),
-        null_mut::<f64>(),
-    );
+    let mid = mul(add(beam.point(c"a"), beam.point(c"b")), 0.5);
+    room_heights(
+        SurfaceLookup::read(lib, p),
+        PlanRef::from_raw(level),
+        FaceView::from_raw(faces),
+        mid,
+    )
+    .ceiling
 }
 
 #[no_mangle]
@@ -173,9 +166,13 @@ unsafe fn fit_structure(p: *mut Json, level: *mut Json, f: *mut Faces, o: *mut J
         }
         return;
     }
-    let mut bottom: f64 = 0.0f64;
-    let ceiling: f64 = ceiling_at(scene_library(), p, level, f, xy(o), &raw mut bottom);
-    fit_size(o, ceiling - bottom);
+    let heights = room_heights(
+        SurfaceLookup::active(p),
+        PlanRef::from_raw(level),
+        FaceView::from_raw(f),
+        PlanRef::from_raw(o).xy(),
+    );
+    fit_size(o, heights.clearance());
     unset(props, c"autoFit".as_ptr().cast_mut());
     setbool(props, c"fitCeiling".as_ptr().cast_mut(), true);
     fit = put(props, c"fitted".as_ptr().cast_mut(), node(ARRAY));
@@ -655,14 +652,13 @@ unsafe fn resize_beam(draft: *mut Json, previous: *mut Json) {
         setnum(
             draft,
             c"top".as_ptr().cast_mut(),
-            ceiling_at(
-                scene_library(),
-                plan(),
-                floor_data(),
-                app().faces.as_ptr(),
+            room_heights(
+                SurfaceLookup::active(plan()),
+                PlanRef::from_raw(floor_data()),
+                FaceView::from_raw(app().faces.as_ptr()),
                 mid,
-                null_mut::<f64>(),
-            ),
+            )
+            .ceiling,
         );
     }
 }
@@ -1036,16 +1032,13 @@ fn manually_sized(old: PlanRef<'_>, now: PlanRef<'_>) -> bool {
 unsafe extern "C" fn structure_edited(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
     let e: *mut StructureEdit = context as *mut StructureEdit;
     let t: *mut Json = inspector_draft((*e).initial, changes);
-    let mut bottom: f64 = 0.0f64;
-    let mut ceiling: f64 = ceiling_at(
-        scene_library(),
-        plan(),
-        floor_data(),
-        app().faces.as_ptr(),
-        xy(t),
-        &raw mut bottom,
-    );
-    ceiling -= bottom;
+    let ceiling = room_heights(
+        SurfaceLookup::active(plan()),
+        PlanRef::from_raw(floor_data()),
+        FaceView::from_raw(app().faces.as_ptr()),
+        PlanRef::from_raw(t).xy(),
+    )
+    .clearance();
     plan_length(&raw mut (*e).ceiling as *mut i8, ceiling, plan());
     refresh_inspector_field(h, c"_ceiling".as_ptr().cast_mut());
     if flag(t, c"fit".as_ptr().cast_mut()) {

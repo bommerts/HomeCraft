@@ -950,44 +950,66 @@ fn band(c: PlanRef<'_>, floor_z: f64, ceiling: f64) -> Range1 {
     return Range1 { lo: a, hi: b };
 }
 
-/* A crown must fit below both ends of a sloped top. Joist layout
-separately uses the height at the start of each wall stretch. */
-
-#[no_mangle]
-pub unsafe extern "C" fn room_low_ceiling(f: *mut Faces, index: i32, fallback: f64) -> f64 {
-    let r: Room = *(*f).room.offset(index as isize);
-    let top: f64 = num(
-        get(r.tag, c"ceiling".as_ptr().cast_mut()),
-        c"height".as_ptr().cast_mut(),
-    );
-    if top > 12.0f64 {
+/// Crown molding and ceiling lights must clear both ends of a sloped wall.
+/// Framing separately uses the height at the start of each stretch.
+fn lowest_top<'a>(
+    faces: FaceView<'_>,
+    index: i32,
+    fallback: f64,
+    tag: PlanRef<'_>,
+    resolve: impl Fn(*mut Json) -> PlanRef<'a>,
+) -> f64 {
+    let top = tag.field(c"ceiling").num(c"height");
+    if top > 12. {
         return top;
     }
-    let mut height: f64 = f64::INFINITY;
-    {
-        let mut i: i32 = 0;
-        while !r.edges.is_null() && i < r.n {
-            {
-                let e: Stretch = *(*f)
-                    .edge
-                    .offset(((*r.edges.offset(i as isize)) / 2) as isize);
-                let w: *mut Json = e.wall;
-                height = fmin(
-                    height,
-                    fmin(
-                        wall_top(w, dist(pt(w, c"a".as_ptr().cast_mut()), e.a)),
-                        wall_top(w, dist(pt(w, c"a".as_ptr().cast_mut()), e.b)),
-                    ),
-                );
-            }
-            i += 1;
+    let mut height = f64::INFINITY;
+    for edge in faces.boundary(index) {
+        let wall = resolve(edge.wall);
+        if wall.is_null() {
+            continue;
         }
+        let origin = wall.point(c"a");
+        let first = wall_height_at(wall, dist(origin, edge.a));
+        let last = wall_height_at(wall, dist(origin, edge.b));
+        height = fmin(height, fmin(first, last));
     }
-    return (if (fpclassify(2, 1, -1i32, -2i32, 0, height as f64) <= 0) {
+    if height.is_finite() {
         height
     } else {
         fallback
-    });
+    }
+}
+
+pub(crate) fn low_ceiling(
+    drawing: PlanRef<'_>,
+    faces: FaceView<'_>,
+    index: i32,
+    fallback: f64,
+) -> f64 {
+    let walls = drawing.field(c"walls");
+    let Some(room) = faces.room(index) else {
+        return fallback;
+    };
+    let tag = drawing.field(c"roomTags").resolve_child(room.tag);
+    lowest_top(faces, index, fallback, tag, |id| walls.resolve_child(id))
+}
+
+/// # Safety
+/// The detection graph and referenced tags and walls must stay live.
+#[no_mangle]
+pub unsafe extern "C" fn room_low_ceiling(f: *mut Faces, index: i32, fallback: f64) -> f64 {
+    let faces = unsafe { FaceView::from_raw(f) };
+    let Some(room) = faces.room(index) else {
+        return fallback;
+    };
+    lowest_top(
+        faces,
+        index,
+        fallback,
+        unsafe { PlanRef::from_raw(room.tag) },
+        |id| unsafe { PlanRef::from_raw(id) },
+    )
 }
 
 unsafe fn section(s: *mut Scene, o: *mut Json, pl: *mut Json) -> Section {
@@ -1004,7 +1026,9 @@ unsafe fn section(s: *mut Scene, o: *mut Json, pl: *mut Json) -> Section {
     let tag: *mut Json = (if !pl.is_null() {
         null_mut::<Json>()
     } else {
-        (*(*(*s).faces).room.offset((*s).room as isize)).tag
+        FaceView::from_raw((*s).faces)
+            .room((*s).room)
+            .map_or(null_mut(), |r| r.tag)
     });
     let cover: *mut Json = get(tag, c"wallCoverings".as_ptr().cast_mut());
     let floor_z: f64 = if !pl.is_null() {
@@ -1015,10 +1039,11 @@ unsafe fn section(s: *mut Scene, o: *mut Json, pl: *mut Json) -> Section {
     let ceiling: f64 = if !pl.is_null() {
         floor_z
     } else {
-        room_low_ceiling(
-            (*s).faces,
+        low_ceiling(
+            PlanRef::from_raw((*s).plan),
+            FaceView::from_raw((*s).faces),
             (*s).room,
-            num((*s).level, c"height".as_ptr().cast_mut()),
+            PlanRef::from_raw((*s).level).num(c"height"),
         )
     };
     let crown: bool = is(o, c"type".as_ptr().cast_mut(), c"crown".as_ptr().cast_mut());
@@ -1342,7 +1367,9 @@ unsafe fn run_with_edges(
         let owner: *mut Json = if !pl.is_null() {
             pl
         } else {
-            (*(*(*s).faces).room.offset((*s).room as isize)).tag
+            FaceView::from_raw((*s).faces)
+                .room((*s).room)
+                .map_or(null_mut(), |r| r.tag)
         };
         let mut key: [i8; 48] = [
             109i8, 111, 108, 100, 105, 110, 103, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -1400,9 +1427,13 @@ pub unsafe extern "C" fn molding_model(s: *mut Scene) {
     });
     {
         let mut i: i32 = 0;
-        while ((show as i32) != 0 && i < (*f).n) {
+        let faces = FaceView::from_raw(f);
+        while show {
             {
-                let tag: *mut Json = (*(*f).room.offset(i as isize)).tag;
+                let Some(room) = faces.room(i) else {
+                    break;
+                };
+                let tag = room.tag;
                 (*s).room = i;
                 let cover: *mut Json = get(tag, c"wallCoverings".as_ptr().cast_mut());
                 let fz: f64 = room_floor_offset(tag);
@@ -1414,10 +1445,11 @@ pub unsafe extern "C" fn molding_model(s: *mut Scene) {
                             let y: Range1 = band(
                                 PlanRef::from_raw(c),
                                 fz,
-                                room_low_ceiling(
-                                    f,
+                                low_ceiling(
+                                    PlanRef::from_raw((*s).plan),
+                                    FaceView::from_raw(f),
                                     i,
-                                    num((*s).level, c"height".as_ptr().cast_mut()),
+                                    PlanRef::from_raw((*s).level).num(c"height"),
                                 ),
                             );
                             if y.hi - y.lo <= 0.05f64 {

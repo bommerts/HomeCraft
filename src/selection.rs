@@ -245,14 +245,8 @@ pub unsafe extern "C" fn item_bounds(o: *mut Json) -> Bounds {
         && !get(o, c"depth".as_ptr().cast_mut()).is_null()
         && !get(o, c"a".as_ptr().cast_mut()).is_null()
     {
-        let mut q: [V; 4] = [V::default(); 4];
-        ceiling_corners(o, &raw mut q as *mut V);
-        {
-            let mut k: i32 = 0;
-            while k < 4 {
-                include(&raw mut b, q[k as usize]);
-                k += 1;
-            }
+        for corner in plane_outline(PlanRef::from_raw(o)) {
+            include(&mut b, corner);
         }
     }
     if !get(o, c"at".as_ptr().cast_mut()).is_null()

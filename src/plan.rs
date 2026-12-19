@@ -7758,7 +7758,7 @@ unsafe fn ceiling_grid(d: *mut Draw, r: *mut Room, spec: *mut Json, tray: bool) 
                 }
             }
         } else if !tray {
-            let mut axis: V = rise_axis(r, spec, app().faces.as_ptr(), false);
+            let mut axis: V = ceiling_axis(room_corners(&*r), PlanRef::from_raw(spec));
             let spacing: f64 = clamp(
                 number(spec, c"cofferSpacing".as_ptr().cast_mut(), 48.0f64),
                 4.0f64,
@@ -7881,8 +7881,7 @@ unsafe fn ceiling_source(r: *mut Room) -> *mut i8 {
                         continue 'cycle1;
                     }
                 }
-                let mut q: [V; 4] = [V::default(); 4];
-                ceiling_corners(o, &raw mut q as *mut V);
+                let mut q = plane_outline(PlanRef::from_raw(o));
                 if overlaps_room(r, &raw mut q as *mut V, 4) {
                     return c"VAULTED CLG (CLG PLANES)".as_ptr().cast_mut();
                 }
@@ -8152,8 +8151,7 @@ unsafe fn ceiling_lines(d: *mut Draw) {
                     }
                 }
                 owner(d, o);
-                let mut q: [V; 4] = [V::default(); 4];
-                ceiling_corners(o, &raw mut q as *mut V);
+                let mut q = plane_outline(PlanRef::from_raw(o));
                 let c: u32 = ((((103u8 as i32) | (((98u8 as u16) as i32) << 8)) as u32)
                     | ((143u8 as u32) << 16));
                 draw_ceiling_slope(

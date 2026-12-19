@@ -365,7 +365,7 @@ unsafe fn room_ring<'a>(room: *const Room) -> &'a [V] {
 /// The wall stretch behind one room side. The low bit of `side` holds the
 /// walking direction, the rest is the stretch index.
 fn side_stretch(edges: &[Stretch], side: i32) -> Option<Stretch> {
-    edges.get(usize::try_from(side / 2).ok()?).copied()
+    edges.get(usize::try_from(side).ok()? / 2).copied()
 }
 
 /// An array returned by a native helper, freed when it goes out of scope.
@@ -4403,66 +4403,78 @@ pub unsafe extern "C" fn span_axis(room: *mut Room, axis: V, lo: *mut f64, hi: *
     (*lo, *hi) = axis_span(room_ring(room), axis);
 }
 
-unsafe fn ceiling_axis(room: *mut Room, c: *mut Json) -> V {
-    let mut axis: V = longest_side(room_ring(room));
-    if fabs(axis.x) < fabs(axis.y) - 1e-09f64 {
+pub(crate) fn ceiling_axis(corners: &[V], spec: PlanRef<'_>) -> V {
+    let mut axis = longest_side(corners);
+    if fabs(axis.x) < fabs(axis.y) - 1e-9 {
         axis = perp(axis);
     }
-    let size: V = room_dimensions(room);
-    if (is(
-        c,
-        c"direction".as_ptr().cast_mut(),
-        c"y".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (!is(
-            c,
-            c"direction".as_ptr().cast_mut(),
-            c"x".as_ptr().cast_mut(),
-        ) && size.y > size.x + 1e-06f64)
-    {
+    let size = ring_dimensions(corners);
+    if spec.is(c"direction", c"y") || (!spec.is(c"direction", c"x") && size.y > size.x + 1e-6) {
         axis = perp(axis);
     }
     axis = perp(axis);
-    return (if axis.x + axis.y < 0.0f64 {
-        mul(axis, -1i32 as f64)
+    if axis.x + axis.y < 0. {
+        mul(axis, -1.)
     } else {
         axis
-    });
+    }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn rise_axis(r: *mut Room, c: *mut Json, f: *mut Faces, vault: bool) -> V {
-    let axis: V = ceiling_axis(r, c);
+fn slope_axis<'a>(
+    corners: &[V],
+    spec: PlanRef<'_>,
+    vault: bool,
+    boundary: impl Iterator<Item = &'a Stretch>,
+    thickness: impl Fn(*mut Json) -> f64,
+) -> V {
+    let axis = ceiling_axis(corners, spec);
     if !vault {
         return axis;
     }
-    let mut low: f64 = 0.0f64;
-    let mut high: f64 = 0.0f64;
-    let (lo, hi) = axis_span(room_ring(r), axis);
-    let edges = face_edges(f);
-    for &side in view((*r).edges, (*r).n) {
-        let Some(e) = side_stretch(edges, side) else {
-            continue;
-        };
-        if e.left >= 0 && e.right >= 0 {
+    let (lo, hi) = axis_span(corners, axis);
+    let (mut low, mut high) = (0., 0.);
+    for edge in boundary {
+        if edge.left >= 0 && edge.right >= 0 {
             continue;
         }
-        let a: f64 = dot(e.a, axis);
-        let b: f64 = dot(e.b, axis);
-        let tolerance: f64 = num(e.wall, c"thickness".as_ptr().cast_mut()) * 0.5f64 + 2.0f64;
+        let a = dot(edge.a, axis);
+        let b = dot(edge.b, axis);
+        let tolerance = thickness(edge.wall) * 0.5 + 2.;
         if fabs(a - lo) <= tolerance && fabs(b - lo) <= tolerance {
-            low += dist(e.a, e.b);
+            low += dist(edge.a, edge.b);
         }
         if fabs(a - hi) <= tolerance && fabs(b - hi) <= tolerance {
-            high += dist(e.a, e.b);
+            high += dist(edge.a, edge.b);
         }
     }
-    return if ((high > low + 0.01f64) as i32) != (flag(c, c"flip".as_ptr().cast_mut()) as i32) {
-        mul(axis, -1i32 as f64)
+    if (high > low + 0.01) != spec.flag(c"flip") {
+        mul(axis, -1.)
     } else {
         axis
+    }
+}
+
+/// # Safety
+/// The room comes from the live graph. Its corner and edge arrays
+/// and the referenced walls remain readable for this calculation.
+#[no_mangle]
+pub unsafe extern "C" fn rise_axis(r: *mut Room, c: *mut Json, f: *mut Faces, vault: bool) -> V {
+    let Some(room) = (unsafe { r.as_ref() }) else {
+        return v(0., 1.);
     };
+    let faces = unsafe { FaceView::from_raw(f) };
+    let corners = unsafe { room_corners(room) };
+    let sides = unsafe { view(room.edges, room.n) };
+    let boundary = sides
+        .iter()
+        .filter_map(|&k| faces.edges().get(usize::try_from(k).ok()? / 2));
+    slope_axis(
+        corners,
+        unsafe { PlanRef::from_raw(c) },
+        vault,
+        boundary,
+        |wall| unsafe { PlanRef::from_raw(wall) }.num(c"thickness"),
+    )
 }
 
 /* Local vertical coordinates are measured from the level datum. A room can
@@ -4513,22 +4525,136 @@ pub unsafe extern "C" fn room_offset(
     }
 }
 
-/// The corners of a ceiling plane, then the same outline grown by a foot.
-/// An outline too thin to offset is returned unchanged.
-///
-/// # Safety
-/// `plane` must be a live ceiling plane.
-unsafe fn ceiling_reach(plane: *mut Json) -> ([V; 4], [V; 4]) {
-    let mut q = [V::default(); 4];
-    // SAFETY: the buffer holds the four corners the helper writes.
-    unsafe { ceiling_corners(plane, q.as_mut_ptr()) };
+/// The ceiling plane includes a foot of overlap for the adjoining walls.
+fn ceiling_reach(plane: PlanRef<'_>) -> ([V; 4], [V; 4]) {
+    let q = plane_outline(plane);
     let mut grown = [V::default(); 4];
-    if !offset_outline(&q, -12.0, &mut grown) {
+    if !offset_outline(&q, -12., &mut grown) {
         grown = q;
     }
     (q, grown)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct RoomHeights {
+    pub(crate) floor: f64,
+    pub(crate) ceiling: f64,
+}
+
+impl RoomHeights {
+    pub(crate) fn clearance(self) -> f64 {
+        self.ceiling - self.floor
+    }
+}
+
+fn upper_limit(lookup: SurfaceLookup<'_>, level: PlanRef<'_>, pos: V) -> f64 {
+    let plan = lookup.plan;
+    let levels = plan.field(c"levels");
+    let Some(index) = levels.child_index(level.as_ptr().cast_mut()) else {
+        return f64::INFINITY;
+    };
+    let above = levels.at(index + 1);
+    if above.is_null() {
+        return f64::INFINITY;
+    }
+    let upper = DetectedFaces::new(plan, above.id());
+    let Some(room) = upper.room_at(pos).and_then(|i| upper.rooms().get(i)) else {
+        return f64::INFINITY;
+    };
+    let tag = plan.field(c"roomTags").resolve_child(room.tag);
+    let functions = if lookup.library.is_null() {
+        lookup.loaded
+    } else {
+        lookup.library
+    };
+    if RoomProfiles::new(lookup.library, functions, plan).kind(tag) == c"open-below" {
+        return f64::INFINITY;
+    }
+    above.num(c"elevation") - level.num(c"elevation") - above.num(c"floorThickness")
+        + floor_adjustment(tag)
+}
+
+fn roof_limit(plan: PlanRef<'_>, level: PlanRef<'_>, pos: V, follow: bool) -> f64 {
+    let mut roof = f64::INFINITY;
+    for plane in plan.field(c"roofPlanes").children() {
+        if plane.is(c"levelId", level.id())
+            && !plane.has(c"dormerId")
+            && !plane.has(c"returnOf")
+            && inside_ring(plane.field(c"outline"), pos)
+        {
+            roof = fmin(
+                roof,
+                roof_elevation(plane, pos) - plane.num(c"thickness") - level.num(c"elevation"),
+            );
+        }
+    }
+    if follow {
+        for plane in plan
+            .field(c"ceilingPlanes")
+            .children()
+            .filter(|o| o.is(c"levelId", level.id()))
+        {
+            let (q, grown) = ceiling_reach(plane);
+            if contains(&grown, pos) {
+                let rise =
+                    dot(sub(pos, q[0]), unit(plane.point(c"up"))) * plane.num(c"pitch") / 12.;
+                roof = fmin(roof, plane.num(c"height") + rise);
+            }
+        }
+    }
+    roof
+}
+
+pub(crate) fn room_heights(
+    lookup: SurfaceLookup<'_>,
+    level: PlanRef<'_>,
+    faces: FaceView<'_>,
+    pos: V,
+) -> RoomHeights {
+    let plan = lookup.plan;
+    let i = faces.room_at(pos);
+    let Some(room) = faces.room(i) else {
+        return RoomHeights {
+            floor: 0.,
+            ceiling: level.number(c"height", 96.),
+        };
+    };
+    let tag = plan.field(c"roomTags").resolve_child(room.tag);
+    let floor = room_base_offset(lookup.loaded, plan, level, tag);
+    let spec = tag.field(c"ceiling");
+    let cathedral = spec.is(c"type", c"cathedral");
+    let vault = spec.is(c"type", c"vaulted");
+    let mut z = ceiling_for_room(plan, faces, i, level.num(c"height"));
+    let cap = upper_limit(lookup, level, pos);
+    if cathedral || vault {
+        let follow = cathedral && spec.option(c"followRoof", true);
+        let roof = roof_limit(plan, level, pos, follow);
+        if follow && roof.is_finite() {
+            z = roof;
+        } else {
+            let corners = faces.corners(i);
+            let walls = plan.field(c"walls");
+            let axis = slope_axis(corners, spec, vault, faces.boundary(i), |id| {
+                walls.resolve_child(id).num(c"thickness")
+            });
+            let (lo, hi) = axis_span(corners, axis);
+            let x = dot(pos, axis);
+            let run = if cathedral {
+                fmin(x - lo, hi - x)
+            } else {
+                x - lo
+            };
+            z += run * clamp(spec.number(c"pitch", 6.), 0., 120.) / 12.;
+        }
+        z = fmin(z, roof);
+    }
+    let ceiling = fmin(z, cap) - fmax(0., spec.number(c"finish", 0.5) - 0.5);
+    RoomHeights { floor, ceiling }
+}
+
+/// # Safety
+/// The plan, library, level and detected graph are readable. A non-null
+/// floor points to writable storage for a single height.
 #[no_mangle]
 pub unsafe extern "C" fn ceiling_at(
     lib: Library,
@@ -4538,130 +4664,16 @@ pub unsafe extern "C" fn ceiling_at(
     pos: V,
     floor: *mut f64,
 ) -> f64 {
-    let i: i32 = room_at(faces, pos);
+    let heights = room_heights(
+        unsafe { SurfaceLookup::read(lib, p) },
+        unsafe { PlanRef::from_raw(level) },
+        unsafe { FaceView::from_raw(faces) },
+        pos,
+    );
     if !floor.is_null() {
-        (*floor) = room_offset(p, level, faces, pos);
+        unsafe { floor.write(heights.floor) };
     }
-    if i < 0 {
-        return number(level, c"height".as_ptr().cast_mut(), 96.0f64);
-    }
-    let r: *mut Room = (&raw const face_rooms(faces)[i as usize]).cast_mut();
-    let c: *mut Json = get((*r).tag, c"ceiling".as_ptr().cast_mut());
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let cathedral: bool = is(
-        c,
-        c"type".as_ptr().cast_mut(),
-        c"cathedral".as_ptr().cast_mut(),
-    );
-    let vault: bool = is(
-        c,
-        c"type".as_ptr().cast_mut(),
-        c"vaulted".as_ptr().cast_mut(),
-    );
-    let mut z: f64 = ceiling_base(faces, i, num(level, c"height".as_ptr().cast_mut()));
-    let base: f64 = num(level, c"elevation".as_ptr().cast_mut());
-    let mut cap: f64 = f64::INFINITY;
-    {
-        let mut k: i32 = 0;
-        'cycle1: while k < count(levels) {
-            if at(levels, k) == level && k + 1 < count(levels) {
-                let above: *mut Json = at(levels, k + 1);
-                let upper = DetectedFaces::new(PlanRef::from_raw(p), PlanRef::from_raw(above).id());
-                let found = upper.room_at(pos).map(|j| upper.rooms()[j].tag);
-                if let Some(tag) = found.filter(|&tag| {
-                    !(strcmp(room_kind(lib, p, tag), c"open-below".as_ptr().cast_mut()) == 0)
-                }) {
-                    cap = (num(above, c"elevation".as_ptr().cast_mut())
-                        - base
-                        - num(above, c"floorThickness".as_ptr().cast_mut()))
-                        + room_floor_offset(tag);
-                }
-                break 'cycle1;
-            }
-            k += 1;
-        }
-    }
-    if (cathedral as i32) != 0 || (vault as i32) != 0 {
-        let follow: bool = (cathedral as i32) != 0
-            && (option(c, c"followRoof".as_ptr().cast_mut(), true) as i32) != 0;
-        let mut roof: f64 = f64::INFINITY;
-        let planes: *mut Json = get(p, c"roofPlanes".as_ptr().cast_mut());
-        {
-            let mut j: i32 = 0;
-            'cycle2: while j < count(planes) {
-                {
-                    let o: *mut Json = at(planes, j);
-                    if !is(o, c"levelId".as_ptr().cast_mut(), id(level))
-                        || !get(o, c"dormerId".as_ptr().cast_mut()).is_null()
-                        || !get(o, c"returnOf".as_ptr().cast_mut()).is_null()
-                        || !in_outline(get(o, c"outline".as_ptr().cast_mut()), pos)
-                    {
-                        {
-                            j += 1;
-                            continue 'cycle2;
-                        }
-                    }
-                    roof = fmin(
-                        roof,
-                        roof_z(o, pos) - num(o, c"thickness".as_ptr().cast_mut()) - base,
-                    );
-                }
-                j += 1;
-            }
-        }
-        if follow {
-            let a: *mut Json = get(p, c"ceilingPlanes".as_ptr().cast_mut());
-            {
-                let mut j: i32 = 0;
-                'cycle3: while j < count(a) {
-                    {
-                        let o: *mut Json = at(a, j);
-                        if !is(o, c"levelId".as_ptr().cast_mut(), id(level)) {
-                            {
-                                j += 1;
-                                continue 'cycle3;
-                            }
-                        }
-                        let (q, grown) = ceiling_reach(o);
-                        if contains(&grown, pos) {
-                            roof = fmin(
-                                roof,
-                                num(o, c"height".as_ptr().cast_mut())
-                                    + (dot(sub(pos, q[0]), unit(pt(o, c"up".as_ptr().cast_mut())))
-                                        * num(o, c"pitch".as_ptr().cast_mut()))
-                                        / 12.0f64,
-                            );
-                        }
-                    }
-                    j += 1;
-                }
-            }
-        }
-        if (!follow || !roof.is_finite()) {
-            let axis: V = rise_axis(r, c, faces, vault);
-            let (lo, hi) = axis_span(room_ring(r), axis);
-            let x: f64 = dot(pos, axis);
-            let run: f64 = if (cathedral as i32) != 0 {
-                fmin(x - lo, hi - x)
-            } else {
-                (x - lo)
-            };
-            z +=
-                (run * clamp(
-                    number(c, c"pitch".as_ptr().cast_mut(), 6.0f64),
-                    0.0f64,
-                    120.0f64,
-                )) / 12.0f64;
-        } else {
-            z = roof;
-        }
-        z = fmin(z, roof);
-    }
-    return fmin(z, cap)
-        - fmax(
-            0.0f64,
-            number(c, c"finish".as_ptr().cast_mut(), 0.5f64) - 0.5f64,
-        );
+    heights.ceiling
 }
 
 /// Copies a ring into a new JSON array that the caller owns.
@@ -4746,7 +4758,7 @@ unsafe fn coffer_beams(
     let cap = usize::try_from((*room).n * 2 + 8).unwrap_or(8);
     let mut a: Vec<V> = vec![V::default(); cap];
     let mut b: Vec<V> = vec![V::default(); cap];
-    let mut axis: V = ceiling_axis(room, c);
+    let mut axis: V = ceiling_axis(room_ring(room), PlanRef::from_raw(c));
     let mut grid: f64 = 0.0f64;
     let spacing: f64 = clamp(
         number(c, c"cofferSpacing".as_ptr().cast_mut(), 48.0f64),
@@ -5211,7 +5223,7 @@ unsafe fn ceiling_model(
                                 continue 'cycle4;
                             }
                         }
-                        let (q, grown) = ceiling_reach(o);
+                        let (q, grown) = ceiling_reach(PlanRef::from_raw(o));
                         if !rings_overlap((*room).label, ring, &q) {
                             {
                                 i += 1;
@@ -7594,6 +7606,17 @@ mod geometry_tests {
         assert_eq!(ring_prefix(&q, 9).len(), 4);
         assert!(side_stretch(&[], 0).is_none());
         assert!(side_stretch(&[], -8).is_none());
+        assert!(side_stretch(
+            &[Stretch {
+                a: V::default(),
+                b: v(1., 0.),
+                wall: null_mut(),
+                left: -1,
+                right: -1
+            }],
+            -1
+        )
+        .is_none());
     }
 
     #[test]
