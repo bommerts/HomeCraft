@@ -421,7 +421,14 @@ unsafe fn measure_model(p: *mut SpecPreview) -> bool {
         include(&raw mut (*p).flat, (*p).ground.hi);
     }
     if !(*p).flat.valid {
-        (*p).flat = bounds(model, level_id());
+        let floor = PlanRef::from_raw(plan())
+            .field(c"levels")
+            .at(app().level.get());
+        (*p).flat = drawing_extent(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(model),
+            Some(floor.id()),
+        );
     }
     if !(*p).flat.valid {
         (*p).flat = selection_bounds();

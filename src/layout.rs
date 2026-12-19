@@ -596,7 +596,7 @@ impl PlanFacts {
             first_level: drawing.field(c"levels").at(0).id().to_owned(),
             layer_set: drawing.text(c"activeLayerSet").to_owned(),
             overview: if wanted {
-                bounds(p, null_mut())
+                drawing_extent(PlanRef::from_raw(scene_library().data), drawing, None)
             } else {
                 Bounds::default()
             },
@@ -2593,7 +2593,14 @@ unsafe fn send_3d(
     let mut automatic = OwnedTree(null_mut());
     if source.is_null() && one_of(options, c"view", &[c"front", c"rear"]) {
         let rear = options.is(c"view", c"rear");
-        automatic = overview_pose(bounds(plan(), null_mut()), rear);
+        automatic = overview_pose(
+            drawing_extent(
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(plan()),
+                None,
+            ),
+            rear,
+        );
         automatic.edit().set_text(c"name", perspective_title(rear));
         source = automatic.raw();
     }
@@ -2886,7 +2893,14 @@ unsafe fn default_3d(layout: *mut Json) -> bool {
             sheet_view(layout, s, LY_3D, camera, null_mut())
         } else {
             let rear = i == 1;
-            let pose = overview_pose(bounds(plan(), null_mut()), rear);
+            let pose = overview_pose(
+                drawing_extent(
+                    PlanRef::from_raw(scene_library().data),
+                    PlanRef::from_raw(plan()),
+                    None,
+                ),
+                rear,
+            );
             let o = sheet_view(layout, s, LY_3D, pose.raw(), null_mut());
             PlanEdit::from_raw(o).set_text(c"title", perspective_title(rear));
             o

@@ -4808,7 +4808,11 @@ unsafe extern "C" fn framing_example(
     // SAFETY: the local preview exclusively owns its model. Painting is
     // synchronous and restores the editor's drawing before returning.
     unsafe {
-        pv.flat = bounds(pv.plan, preview.level.as_ptr().cast_mut());
+        pv.flat = drawing_extent(
+            PlanRef::from_raw(scene_library().data),
+            preview.model.view(),
+            Some(&preview.level),
+        );
         include(&raw mut pv.flat, line.point(c"a"));
         include(&raw mut pv.flat, line.point(c"b"));
         preview_paint(&raw mut pv, dc, r);

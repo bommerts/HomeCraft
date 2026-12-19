@@ -393,23 +393,34 @@ pub unsafe extern "C" fn camera_edit_fields(cam: *mut Json, edits: *mut Json) ->
             || fabs(length(vec(s)) - width) > 0.0001f64
             || dist(current, mid) > 0.0001f64
         {
-            reshape_section(
-                cam,
+            let extent = PlanRef::from_raw(cam).option(c"fit", true).then(|| {
+                model_extent(
+                    PlanRef::from_raw(scene_library().data),
+                    PlanRef::from_raw(plan()),
+                )
+            });
+            let axis = mul(
+                perp(d),
+                if num(s, c"look".as_ptr().cast_mut()) == -1. {
+                    1.
+                } else {
+                    -1.
+                },
+            );
+            move_section(
+                PlanEdit::from_raw(cam),
                 mid,
-                mul(
-                    perp(d),
-                    (if num(s, c"look".as_ptr().cast_mut()) == (-1i32 as f64) {
-                        1
-                    } else {
-                        (-1i32)
-                    }) as f64,
-                ),
-                fmax(1.0f64, width),
+                axis,
+                fmax(1., width),
                 view_aspect(),
-                false,
+                extent,
             );
         } else if option(cam, c"fit".as_ptr().cast_mut(), true) {
-            fit_section(plan(), cam, view_aspect());
+            let extent = model_extent(
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(plan()),
+            );
+            fit_section_view(PlanEdit::from_raw(cam), extent, view_aspect());
         }
     } else {
         let l: *mut Json = find_id(

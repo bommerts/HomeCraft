@@ -200,9 +200,12 @@ pub unsafe extern "C" fn import_outline(p: *mut Json, o: *mut Json, q: *mut V) -
 /// `p` and `o` must be null or live trees that do not change during the call.
 #[no_mangle]
 pub unsafe extern "C" fn imported_bounds(p: *mut Json, o: *mut Json) -> Bounds {
+    unsafe { import_extent(PlanRef::from_raw(p), PlanRef::from_raw(o)) }
+}
+
+pub(crate) fn import_extent(plan: PlanRef<'_>, row: PlanRef<'_>) -> Bounds {
     let mut b = Bounds::default();
-    // SAFETY: both trees stay unchanged while they are read.
-    let corners = unsafe { outline(PlanRef::from_raw(p), PlanRef::from_raw(o)) };
+    let corners = outline(plan, row);
     for corner in corners.into_iter().flatten() {
         grow(&mut b, corner);
     }

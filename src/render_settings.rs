@@ -2740,9 +2740,14 @@ unsafe extern "C" fn slider_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
 }
 
 unsafe fn slide_view() {
-    let mut lo: f64 = 0.0;
-    let mut hi: f64 = 0.0;
-    let b: Bounds = model_box(plan(), &raw mut lo, &raw mut hi);
+    let ModelExtent {
+        bounds: b,
+        low: lo,
+        high: hi,
+    } = model_extent(
+        PlanRef::from_raw(scene_library().data),
+        PlanRef::from_raw(plan()),
+    );
     let mut s: Sliders = Sliders {
         size: [
             fmax(1.0f64, b.hi.x - b.lo.x),

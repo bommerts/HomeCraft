@@ -198,8 +198,10 @@ pub unsafe extern "C" fn item_bounds(o: *mut Json) -> Bounds {
             PlanRef::from_raw(o),
         );
     }
-    if !get(o, c"src".as_ptr().cast_mut()).is_null() && !cad_source_data(plan(), o).is_null() {
-        return imported_bounds(plan(), o);
+    let drawing = PlanRef::from_raw(plan());
+    let row = PlanRef::from_raw(o);
+    if row.has(c"src") && !imported_source(drawing, row).is_null() {
+        return import_extent(drawing, row);
     }
     if (is(o, c"kind".as_ptr().cast_mut(), c"text".as_ptr().cast_mut()) as i32) != 0
         && !get(o, c"at".as_ptr().cast_mut()).is_null()

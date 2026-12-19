@@ -123,31 +123,21 @@ fn slider_cuts(sliders: PlanRef, b: Bounds, top: f64, cuts: &mut Cuts) {
     }
 }
 
-unsafe fn read_section_cuts(p: *mut Json, camera: *mut Json) -> Cuts {
-    let ys = get(
-        get(camera, c"section".as_ptr().cast_mut()),
-        c"clipY".as_ptr().cast_mut(),
-    );
-    let height = |i| at(ys, i).as_ref().map_or(0.0, |y| y.number);
-    let heights = (count(ys) == 2).then(|| [height(0), height(1)]);
+fn read_section_cuts(plan: PlanRef<'_>, camera: PlanRef<'_>) -> Cuts {
+    let ys = camera.field(c"section").field(c"clipY");
+    let heights = (ys.count() == 2).then(|| [ys.at(0).scalar_number(), ys.at(1).scalar_number()]);
     let mut cuts = Cuts::default();
-    section_cuts(
-        PlanRef::from_raw(p),
-        PlanRef::from_raw(camera),
-        heights,
-        &mut cuts,
-    );
+    section_cuts(plan, camera, heights, &mut cuts);
     cuts
 }
 
-pub(crate) unsafe fn read_camera_cuts(p: *mut Json, camera: *mut Json) -> Cuts {
-    let mut cuts = read_section_cuts(p, camera);
-    let sliders = get(camera, c"_slices".as_ptr().cast_mut());
+pub(crate) fn read_camera_cuts(lib: PlanRef<'_>, plan: PlanRef<'_>, camera: PlanRef<'_>) -> Cuts {
+    let mut cuts = read_section_cuts(plan, camera);
+    let sliders = camera.field(c"_slices");
     if !sliders.is_null() {
-        let mut top = 0.0;
-        let b = model_box(p, null_mut(), &mut top);
-        if b.valid {
-            slider_cuts(PlanRef::from_raw(sliders), b, top, &mut cuts);
+        let size = model_extent(lib, plan);
+        if size.bounds.valid {
+            slider_cuts(sliders, size.bounds, size.high, &mut cuts);
         }
     }
     cuts
@@ -172,7 +162,10 @@ pub unsafe extern "C" fn section_planes(
     camera: *mut Json,
     planes: *mut CutPlane,
 ) -> i32 {
-    store_cuts(&read_section_cuts(p, camera), planes)
+    store_cuts(
+        &read_section_cuts(PlanRef::from_raw(p), PlanRef::from_raw(camera)),
+        planes,
+    )
 }
 
 fn side_of(p: CutPlane, q: V3) -> f64 {
@@ -754,7 +747,11 @@ fn earth_strips(
 unsafe fn cut_earth(s: &mut Section) {
     let p: *mut Json = (*s.source).plan;
     let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let b: Bounds = model_box(p, null_mut(), null_mut());
+    let b = model_extent(
+        PlanRef::from_raw(scene_library().data),
+        PlanRef::from_raw(p),
+    )
+    .bounds;
     if !b.valid {
         return;
     }
@@ -934,7 +931,14 @@ pub unsafe extern "C" fn camera_cuts(
     camera: *mut Json,
     planes: *mut CutPlane,
 ) -> i32 {
-    store_cuts(&read_camera_cuts(p, camera), planes)
+    store_cuts(
+        &read_camera_cuts(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(camera),
+        ),
+        planes,
+    )
 }
 
 #[no_mangle]
@@ -1019,7 +1023,11 @@ pub unsafe extern "C" fn slice_model(
         view.ceilings = false;
         view.omit_roofs = true;
     }
-    let cuts = read_camera_cuts((*s).plan, camera);
+    let cuts = read_camera_cuts(
+        PlanRef::from_raw(scene_library().data),
+        PlanRef::from_raw((*s).plan),
+        PlanRef::from_raw(camera),
+    );
     if cuts.len == 0 {
         draw(&raw mut view);
         (*s).turning_plants = view.turning_plants;

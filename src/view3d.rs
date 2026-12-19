@@ -1307,7 +1307,11 @@ pub unsafe extern "C" fn frame_view() {
     if app().view.get() != WALK_VIEW {
         fit_overview();
     } else {
-        let b: Bounds = model_box(plan(), null_mut::<f64>(), null_mut::<f64>());
+        let b = model_extent(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+        )
+        .bounds;
         app().target.set(mul(add(b.lo, b.hi), 0.5f64));
         app()
             .distance
@@ -2503,7 +2507,11 @@ pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
         });
         let source = PlanRef::from_raw(plan());
         if layer_visible(source, c"room-labels-3d", true) {
-            let cuts = read_camera_cuts(plan(), lens);
+            let cuts = read_camera_cuts(
+                PlanRef::from_raw(scene_library().data),
+                source,
+                camera.view(),
+            );
             build_room_cards(
                 PlanRef::from_raw(scene_library().data),
                 source,
@@ -2843,9 +2851,13 @@ pub unsafe extern "C" fn apply_camera(camera: *mut Json) -> bool {
     if !get(lens, c"section".as_ptr().cast_mut()).is_null()
         && (option(lens, c"fit".as_ptr().cast_mut(), true) as i32) != 0
     {
-        fit_section(
-            plan(),
-            lens,
+        let extent = model_extent(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+        );
+        fit_section_view(
+            PlanEdit::from_raw(lens),
+            extent,
             if app().height.get() > 0 {
                 ((app().width.get() as f64) / (app().height.get() as f64))
             } else {

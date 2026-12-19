@@ -239,203 +239,184 @@ pub unsafe extern "C" fn camera_look(p: *mut Json, cam: *mut Json) {
     }
 }
 
+/// Plan bounds and vertical limits travel together, so a caller cannot
+/// accidentally pair the outline of one drawing with another's heights.
+#[derive(Clone, Copy)]
+pub(crate) struct ModelExtent {
+    pub(crate) bounds: Bounds,
+    pub(crate) low: f64,
+    pub(crate) high: f64,
+}
+
+pub(crate) fn model_extent(lib: PlanRef<'_>, drawing: PlanRef<'_>) -> ModelExtent {
+    let mut bounds = Bounds::default();
+    let mut low = site_grade(drawing) - 30.;
+    let mut high = 0.;
+    let levels = drawing.field(c"levels");
+    for level in levels.children() {
+        low = fmin(low, level.num(c"elevation") - level.num(c"floorThickness"));
+        high = fmax(high, level.num(c"elevation") + level.num(c"height"));
+    }
+    for wall in drawing.field(c"walls").children() {
+        let level = levels.find_id(wall.text(c"levelId"));
+        let d = mul(perp(unit(wall.direction())), wall.num(c"thickness") * 0.5);
+        for a in [wall.point(c"a"), wall.point(c"b")] {
+            grow(&mut bounds, add(a, d));
+            grow(&mut bounds, sub(a, d));
+        }
+        high = fmax(
+            high,
+            level.num(c"elevation") + fmax(wall.num(c"height"), wall.num(c"heightB")),
+        );
+    }
+    for roof in drawing.field(c"roofPlanes").children() {
+        for q in roof.field(c"outline").children().map(PlanRef::xy) {
+            grow(&mut bounds, q);
+            high = fmax(high, roof_elevation(roof, q));
+        }
+    }
+    if !bounds.valid {
+        bounds = drawing_extent(lib, drawing, None);
+    }
+    ModelExtent { bounds, low, high }
+}
+
+/// # Safety
+/// The drawing and scene library are readable. A non-null output points to
+/// one writable double. All drawing reads finish before either output.
 #[no_mangle]
 pub unsafe extern "C" fn model_box(p: *mut Json, lo: *mut f64, hi: *mut f64) -> Bounds {
-    let mut box_: Bounds = Bounds::default();
-    let mut z0: f64 = grade_height(p) - 30.0f64;
-    let mut z1: f64 = 0.0f64;
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let roofs: *mut Json = get(p, c"roofPlanes".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(levels) {
-            {
-                let l: *mut Json = at(levels, i);
-                z0 = fmin(
-                    z0,
-                    num(l, c"elevation".as_ptr().cast_mut())
-                        - num(l, c"floorThickness".as_ptr().cast_mut()),
-                );
-                z1 = fmax(
-                    z1,
-                    num(l, c"elevation".as_ptr().cast_mut())
-                        + num(l, c"height".as_ptr().cast_mut()),
-                );
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(walls) {
-            {
-                let w: *mut Json = at(walls, i);
-                let l: *mut Json = find_id(levels, text(w, c"levelId".as_ptr().cast_mut()));
-                let t: f64 = num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64;
-                let d: V = mul(perp(unit(vec(w))), t);
-                {
-                    let mut k: i32 = 0;
-                    while k < 2 {
-                        {
-                            let a: V = pt(
-                                w,
-                                if k != 0 {
-                                    c"b".as_ptr().cast_mut()
-                                } else {
-                                    c"a".as_ptr().cast_mut()
-                                },
-                            );
-                            include(&raw mut box_, add(a, d));
-                            include(&raw mut box_, sub(a, d));
-                        }
-                        k += 1;
-                    }
-                }
-                z1 = fmax(
-                    z1,
-                    num(l, c"elevation".as_ptr().cast_mut())
-                        + fmax(
-                            num(w, c"height".as_ptr().cast_mut()),
-                            num(w, c"heightB".as_ptr().cast_mut()),
-                        ),
-                );
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(roofs) {
-            {
-                let r: *mut Json = at(roofs, i);
-                let ring: *mut Json = get(r, c"outline".as_ptr().cast_mut());
-                {
-                    let mut k: i32 = 0;
-                    while k < count(ring) {
-                        {
-                            let q: V = xy(at(ring, k));
-                            include(&raw mut box_, q);
-                            z1 = fmax(z1, roof_z(r, q));
-                        }
-                        k += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    if !box_.valid {
-        box_ = bounds(p, null_mut::<i8>());
-    }
+    let result = unsafe {
+        model_extent(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+        )
+    };
     if !lo.is_null() {
-        (*lo) = z0;
+        unsafe {
+            lo.write(result.low);
+        }
     }
     if !hi.is_null() {
-        (*hi) = z1;
-    }
-    return box_;
-}
-
-unsafe fn section_plane(cam: *mut Json) {
-    let sec: *mut Json = get(cam, c"section".as_ptr().cast_mut());
-    let d: V = mul(
-        perp(unit(vec(sec))),
-        (if num(sec, c"look".as_ptr().cast_mut()) == (-1i32 as f64) {
-            (-1i32)
-        } else {
-            1
-        }) as f64,
-    );
-    let clip: *mut Json = put(cam, c"clip".as_ptr().cast_mut(), node(OBJECT));
-    camera_point(clip, c"normal".as_ptr().cast_mut(), d, 0.0f64);
-    setnum(
-        clip,
-        c"constant".as_ptr().cast_mut(),
-        -dot(pt(sec, c"a".as_ptr().cast_mut()), d),
-    );
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn fit_section(p: *mut Json, cam: *mut Json, aspect: f64) {
-    let s: *mut Json = get(cam, c"section".as_ptr().cast_mut());
-    let clip: *mut Json = get(s, c"clipY".as_ptr().cast_mut());
-    if s.is_null() {
-        return;
-    }
-    let a: V = pt(s, c"a".as_ptr().cast_mut());
-    let u: V = unit(vec(s));
-    let d: V = mul(
-        perp(u),
-        (if num(s, c"look".as_ptr().cast_mut()) == (-1i32 as f64) {
-            (-1i32)
-        } else {
-            1
-        }) as f64,
-    );
-    let mut lo: f64 = 0.0;
-    let mut hi: f64 = 0.0;
-    let mut t0: f64 = 10000000000.0f64;
-    let mut t1: f64 = -10000000000.0f64;
-    let box_: Bounds = model_box(p, &raw mut lo, &raw mut hi);
-    let wall: bool = is(
-        cam,
-        c"view".as_ptr().cast_mut(),
-        c"wall-elevation".as_ptr().cast_mut(),
-    );
-    {
-        let mut i: i32 = 0;
-        while i < 4 {
-            {
-                let q: V = v(
-                    if (i & 1) != 0 { box_.lo.x } else { box_.hi.x },
-                    if (i & 2) != 0 { box_.lo.y } else { box_.hi.y },
-                );
-                let t: f64 = dot(sub(q, a), u);
-                t0 = fmin(t, t0);
-                t1 = fmax(t, t1);
-            }
-            i += 1;
+        unsafe {
+            hi.write(result.high);
         }
     }
-    if (wall as i32) != 0 || (flag(s, c"clipSides".as_ptr().cast_mut()) as i32) != 0 {
-        t0 = 0.0f64;
-        t1 = length(vec(s));
-    }
-    if count(clip) == 2 {
-        lo = (*at(clip, 0)).number;
-        hi = (*at(clip, 1)).number;
-    }
-    let h: f64 = fmax(24.0f64, hi - lo);
-    let w: f64 = fmax(24.0f64, t1 - t0);
-    let height: f64 =
-        fmax(h, w / fmax(aspect, 0.1f64)) * (if (wall as i32) != 0 { 1.08f64 } else { 1.12f64 });
-    let y: f64 = if count(clip) == 2 {
-        ((lo + hi) * 0.5f64)
-    } else {
-        ((lo - (height - h) * 0.3f64) + height * 0.5f64)
-    };
-    let base: V = add(a, mul(u, (t0 + t1) / 2.0f64));
-    camera_point(
-        cam,
-        c"position".as_ptr().cast_mut(),
-        sub(base, mul(d, 24.0f64)),
-        y,
-    );
-    camera_point(
-        cam,
-        c"target".as_ptr().cast_mut(),
-        add(base, mul(d, 100.0f64)),
-        y,
-    );
-    setnum(cam, c"fov".as_ptr().cast_mut(), height);
-    setbool(cam, c"fit".as_ptr().cast_mut(), true);
-    section_plane(cam);
+    result.bounds
 }
 
-/* A manually framed section keeps its local pan and zoom when its cut
-line moves. Apply the same rigid motion to the eye and the target. */
+fn section_direction(section: PlanRef<'_>) -> V {
+    mul(
+        perp(unit(section.direction())),
+        if section.num(c"look") == -1. { -1. } else { 1. },
+    )
+}
 
+fn section_plane(mut camera: PlanEdit<'_>) {
+    let section = camera.view().field(c"section");
+    let direction = section_direction(section);
+    let constant = -dot(section.point(c"a"), direction);
+    camera.replace_object(c"clip");
+    let mut clip = camera.field(c"clip");
+    set_camera_point(&mut clip, c"normal", direction, 0.);
+    clip.set_number(c"constant", constant);
+}
+
+pub(crate) fn fit_section_view(mut camera: PlanEdit<'_>, extent: ModelExtent, aspect: f64) {
+    let section = camera.view().field(c"section");
+    if section.is_null() {
+        return;
+    }
+    let clip = section.field(c"clipY");
+    let a = section.point(c"a");
+    let u = unit(section.direction());
+    let d = section_direction(section);
+    let wall = camera.view().is(c"view", c"wall-elevation");
+    let b = extent.bounds;
+    let (mut start, mut end) = (1e10, -1e10);
+    if wall || section.flag(c"clipSides") {
+        start = 0.;
+        end = length(section.direction());
+    } else {
+        for q in [b.hi, v(b.lo.x, b.hi.y), v(b.hi.x, b.lo.y), b.lo] {
+            let t = dot(sub(q, a), u);
+            start = fmin(start, t);
+            end = fmax(end, t);
+        }
+    }
+    let (lo, hi) = if clip.count() == 2 {
+        (clip.at(0).scalar_number(), clip.at(1).scalar_number())
+    } else {
+        (extent.low, extent.high)
+    };
+    let h = fmax(24., hi - lo);
+    let w = fmax(24., end - start);
+    let height = fmax(h, w / fmax(aspect, 0.1)) * if wall { 1.08 } else { 1.12 };
+    let y = if clip.count() == 2 {
+        (lo + hi) * 0.5
+    } else {
+        lo - (height - h) * 0.3 + height * 0.5
+    };
+    let base = add(a, mul(u, (start + end) / 2.));
+    set_camera_point(&mut camera, c"position", sub(base, mul(d, 24.)), y);
+    set_camera_point(&mut camera, c"target", add(base, mul(d, 100.)), y);
+    camera.set_number(c"fov", height);
+    camera.set_flag(c"fit", true);
+    section_plane(camera);
+}
+
+/// # Safety
+/// The drawing, camera and current library are readable. The camera can
+/// belong to the drawing and must be editable after the size calculation.
+#[no_mangle]
+pub unsafe extern "C" fn fit_section(p: *mut Json, cam: *mut Json, aspect: f64) {
+    if !unsafe { PlanRef::from_raw(cam) }.has(c"section") {
+        return;
+    }
+    let extent = unsafe {
+        model_extent(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+        )
+    };
+    fit_section_view(unsafe { PlanEdit::from_raw(cam) }, extent, aspect);
+}
+
+/// A manual section keeps its local pan and zoom as the cut line moves.
+pub(crate) fn move_section(
+    mut camera: PlanEdit<'_>,
+    mid: V,
+    axis: V,
+    width: f64,
+    aspect: f64,
+    extent: Option<ModelExtent>,
+) {
+    let mut section = camera.field(c"section");
+    let old = mul(
+        add(section.view().point(c"a"), section.view().point(c"b")),
+        0.5,
+    );
+    let before = unit(section.view().direction());
+    let half = mul(unit(axis), width * 0.5);
+    let turn = atan2(cross(before, axis), dot(before, axis));
+    section.set_point(c"a", sub(mid, half));
+    section.set_point(c"b", add(mid, half));
+    camera.unset(c"auto");
+    if let Some(size) = extent.filter(|_| camera.view().option(c"fit", true)) {
+        fit_section_view(camera, size, aspect);
+        return;
+    }
+    for field in [c"position", c"target"] {
+        let p = camera_plan_point(camera.view(), field);
+        let y = camera.view().field(field).num(c"y");
+        set_camera_point(&mut camera, field, add(mid, rotate(sub(p, old), turn)), y);
+    }
+    section_plane(camera);
+}
+
+/// # Safety
+/// The active drawing and scene library are readable, the camera editable
+/// once its optional size calculation finishes.
 #[no_mangle]
 pub unsafe extern "C" fn reshape_section(
     cam: *mut Json,
@@ -445,41 +426,21 @@ pub unsafe extern "C" fn reshape_section(
     aspect: f64,
     preview: bool,
 ) {
-    let s: *mut Json = get(cam, c"section".as_ptr().cast_mut());
-    let old: V = mul(
-        add(
-            pt(s, c"a".as_ptr().cast_mut()),
-            pt(s, c"b".as_ptr().cast_mut()),
-        ),
-        0.5f64,
+    let extent =
+        (!preview && unsafe { PlanRef::from_raw(cam) }.option(c"fit", true)).then(|| unsafe {
+            model_extent(
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(plan()),
+            )
+        });
+    move_section(
+        unsafe { PlanEdit::from_raw(cam) },
+        mid,
+        axis,
+        width,
+        aspect,
+        extent,
     );
-    let before: V = unit(vec(s));
-    let half: V = mul(unit(axis), width * 0.5f64);
-    let turn: f64 = atan2(cross(before, axis), dot(before, axis));
-    setpt(s, c"a".as_ptr().cast_mut(), sub(mid, half));
-    setpt(s, c"b".as_ptr().cast_mut(), add(mid, half));
-    unset(cam, c"auto".as_ptr().cast_mut());
-    if (option(cam, c"fit".as_ptr().cast_mut(), true) as i32) != 0 && !preview {
-        fit_section(plan(), cam, aspect);
-        return;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < 2 {
-            {
-                let field0: *mut i8 = if i != 0 {
-                    c"target".as_ptr().cast_mut()
-                } else {
-                    c"position".as_ptr().cast_mut()
-                };
-                let p: V = camera_xz(cam, field0);
-                let y: f64 = num(get(cam, field0), c"y".as_ptr().cast_mut());
-                camera_point(cam, field0, add(mid, rotate(sub(p, old), turn)), y);
-            }
-            i += 1;
-        }
-    }
-    section_plane(cam);
 }
 
 fn same_line(a: V, b: V, c: V) -> bool {
@@ -976,7 +937,11 @@ unsafe fn make_camera(
             return null_mut::<Json>();
         }
     } else {
-        let box_: Bounds = model_box(p, null_mut::<f64>(), null_mut::<f64>());
+        let box_: Bounds = model_extent(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+        )
+        .bounds;
         if cmd == CAM_BACK_CLIP {
             let axis: V = mul(perp(unit(sub(b, a))), -1i32 as f64);
             let mut half: f64 = 120.0f64;
@@ -1054,7 +1019,11 @@ unsafe fn make_camera(
     }
     camera_look(p, cam);
     unique_camera(p, cam, c"Wall Elevation".as_ptr().cast_mut());
-    fit_section(p, cam, aspect);
+    let extent = model_extent(
+        PlanRef::from_raw(scene_library().data),
+        PlanRef::from_raw(p),
+    );
+    fit_section_view(PlanEdit::from_raw(cam), extent, aspect);
     return cam;
 }
 
@@ -1200,7 +1169,11 @@ pub unsafe extern "C" fn auto_elevation(p: *mut Json, side: i32, aspect: f64) ->
     if side < 0 || side >= 4 || count(get(p, c"walls".as_ptr().cast_mut())) == 0 {
         return null_mut::<Json>();
     }
-    let box_: Bounds = model_box(p, null_mut::<f64>(), null_mut::<f64>());
+    let box_: Bounds = model_extent(
+        PlanRef::from_raw(scene_library().data),
+        PlanRef::from_raw(p),
+    )
+    .bounds;
     let center: V = mul(add(box_.lo, box_.hi), 0.5f64);
     let u: V = rotate(
         v(1.0f64, 0.0f64),
@@ -1269,7 +1242,11 @@ pub unsafe extern "C" fn auto_elevation(p: *mut Json, side: i32, aspect: f64) ->
     if s.is_null() {
         camera_look(p, cam);
     }
-    fit_section(p, cam, aspect);
+    let extent = model_extent(
+        PlanRef::from_raw(scene_library().data),
+        PlanRef::from_raw(p),
+    );
+    fit_section_view(PlanEdit::from_raw(cam), extent, aspect);
     return cam;
 }
 
@@ -1641,7 +1618,7 @@ pub unsafe extern "C" fn normalize_cameras(p: *mut Json, loading: bool) {
                     {
                         unset(s, c"clipY".as_ptr().cast_mut());
                     }
-                    section_plane(c);
+                    section_plane(PlanEdit::from_raw(c));
                 } else if !s.is_null() {
                     unset(c, c"section".as_ptr().cast_mut());
                 }
@@ -1869,8 +1846,14 @@ pub unsafe extern "C" fn camera_drag(
         } else {
             return false;
         }
-        reshape_section(
-            o,
+        let extent = (!preview && PlanRef::from_raw(o).option(c"fit", true)).then(|| {
+            model_extent(
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(plan()),
+            )
+        });
+        move_section(
+            PlanEdit::from_raw(o),
             mul(add(first, last), 0.5f64),
             sub(last, first),
             dist(first, last),
@@ -1879,7 +1862,7 @@ pub unsafe extern "C" fn camera_drag(
             } else {
                 1.5f64
             },
-            preview,
+            extent,
         );
         return true;
     }
@@ -1940,4 +1923,57 @@ pub unsafe extern "C" fn camera_drag(
     camera_point(o, c"position".as_ptr().cast_mut(), a, y0);
     camera_point(o, c"target".as_ptr().cast_mut(), b, y1);
     return true;
+}
+
+#[cfg(test)]
+mod extent_tests {
+    use super::*;
+
+    #[test]
+    fn model_height_accounts_for_both_wall_ends_and_the_floor_assembly() {
+        let drawing=json::Owned::from_bytes(br#"{"levels":[{"id":"floor","elevation":-36,"floorThickness":16,"height":96}],"walls":[{"a":{"x":-10,"y":12},"b":{"x":30,"y":12},"levelId":"floor","thickness":8,"height":96,"heightB":144}]}"#).unwrap();
+        let extent = model_extent(PlanRef::empty(), drawing.view());
+        assert_eq!(extent.low, fmin(site_grade(drawing.view()) - 30., -52.));
+        assert_eq!(extent.high, 108.);
+        assert_eq!(extent.bounds.lo.x, -10.);
+        assert_eq!(extent.bounds.lo.y, 8.);
+        assert_eq!(extent.bounds.hi.y, 16.);
+        assert_eq!(extent.bounds.hi.x, 30.);
+    }
+
+    #[test]
+    fn fitting_uses_an_independent_extent_even_for_an_embedded_camera() {
+        let mut plan=json::Owned::from_bytes(br#"{"cameras":[{"view":"wall-elevation","section":{"a":{"x":0,"y":0},"b":{"x":100,"y":0},"clipY":[12,92]}}],"cadShapes":[{"pts":[{"x":0,"y":0},{"x":400,"y":200}],"kind":"line"}]}"#).unwrap();
+        let size = model_extent(PlanRef::empty(), plan.view());
+        assert_eq!(size.bounds.hi.x, 400.);
+        let mut camera = plan.edit().into_field(c"cameras").into_at(0);
+        fit_section_view(camera.reborrow(), size, 2.);
+        assert_eq!(camera.view().field(c"target").num(c"y"), 52.);
+        assert_eq!(camera.view().field(c"position").num(c"y"), 52.);
+        assert_eq!(camera.view().num(c"fov"), 80. * 1.08);
+        camera.set_flag(c"fit", false);
+        move_section(
+            camera.reborrow(),
+            v(15., 70.),
+            v(0., 1.),
+            100.,
+            2.,
+            Some(size),
+        );
+        assert_eq!(camera.view().num(c"fov"), 80. * 1.08);
+        assert!(dist(camera_plan_point(camera.view(), c"position"), v(39., 70.)) < 1e-9);
+        assert!(dist(camera_plan_point(camera.view(), c"target"), v(-85., 70.)) < 1e-9);
+        assert_eq!(camera.view().field(c"clip").num(c"constant"), 15.);
+    }
+
+    #[test]
+    fn bounds_filter_floors_and_respect_the_framing_plan_floor() {
+        let p=json::Owned::from_bytes(br#"{"objects":[{"levelId":"one","x":10,"y":3,"width":4,"depth":2},{"levelId":"two","x":30,"y":2,"width":8,"depth":4}],"framingMembers":[{"levelId":"two","planLevelId":"one","role":"beam","g":[-12,20,-4,-12,20,24,0,0]}]}"#).unwrap();
+        let floor = |level| drawing_extent(PlanRef::empty(), p.view(), level);
+        assert_eq!(floor(Some(c"one")).hi.x, 12.);
+        assert_eq!(floor(Some(c"one")).lo.x, -12.);
+        assert_eq!(floor(Some(c"two")).lo.x, 26.);
+        assert_eq!(floor(None).hi.x, 34.);
+        assert!(!floor(Some(c"missing")).valid);
+    }
 }

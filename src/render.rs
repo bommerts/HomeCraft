@@ -2068,7 +2068,11 @@ unsafe fn draw_sequence(job: &mut Job) -> bool {
     let ortho = camera.is(c"kind", c"orthographic");
     let fov = camera.num(c"fov");
     if command == ORBIT_FILE && job.view == WALK_VIEW {
-        let b: Bounds = bounds(job.model.as_mut_ptr(), null_mut());
+        let b: Bounds = drawing_extent(
+            PlanRef::from_raw(scene_library().data),
+            job.model.view(),
+            None,
+        );
         let center = mul(add(b.lo, b.hi), 0.5);
         let size = fmax(180.0, dist(b.lo, b.hi));
         target = V3 {

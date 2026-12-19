@@ -1168,9 +1168,14 @@ pub unsafe extern "C" fn schedule_bounds(p: *mut Json, o: *mut Json) -> Bounds {
 
 #[no_mangle]
 pub unsafe extern "C" fn drawing_bounds(p: *mut Json, level: *mut i8) -> Bounds {
-    let mut b = bounds(p, level);
+    let floor = (!level.is_null()).then(|| CStr::from_ptr(level));
+    let mut b = drawing_extent(
+        PlanRef::from_raw(scene_library().data),
+        PlanRef::from_raw(p),
+        floor,
+    );
     for o in PlanItem::from_raw(p).item(c"planSchedules").items() {
-        if !level.is_null() && !o.is(c"levelId", CStr::from_ptr(level)) {
+        if floor.is_some_and(|id| !o.is(c"levelId", id)) {
             continue;
         }
         let placed = schedule_bounds(p, o.raw());

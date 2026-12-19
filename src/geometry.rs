@@ -423,129 +423,130 @@ fn grow_box(b: &mut Bounds, other: Bounds) {
     }
 }
 
-unsafe fn grow_item(b: &mut Bounds, plan: *mut Json, level: *mut i8, group: &CStr, x: *mut Json) {
-    let group = group.to_bytes();
-    if group == b"framingMembers" {
-        let item = unsafe { PlanRef::from_raw(x) };
+fn grow_item(
+    bounds: &mut Bounds,
+    lib: PlanRef<'_>,
+    plan: PlanRef<'_>,
+    level: Option<&CStr>,
+    group: &CStr,
+    item: PlanRef<'_>,
+) {
+    if group == c"framingMembers" {
         let mut floor = item.text(c"planLevelId");
         if floor.is_empty() {
-            floor = item.text(c"levelId")
+            floor = item.text(c"levelId");
         }
-        if level.is_null() || unsafe { CStr::from_ptr(level) } == floor {
-            if let Some((start, end)) = member_ends(item) {
-                grow(b, start);
-                grow(b, end);
+        if level.is_none_or(|key| key == floor) {
+            if let Some((a, b)) = member_ends(item) {
+                grow(bounds, a);
+                grow(bounds, b);
             }
         }
         return;
     }
-    if !level.is_null()
-        && !get(x, key(c"levelId")).is_null()
-        && !is(x, key(c"levelId"), level)
-        && !is(x, key(c"kind"), key(c"north"))
-    {
-        return;
-    }
-    match group {
-        b"dimensions" => {
-            return grow_box(
-                b,
-                DimensionLayout::new(
-                    PlanRef::from_raw(scene_library().data),
-                    PlanRef::from_raw(plan),
-                    PlanRef::from_raw(x),
-                )
-                .bounds(),
-            )
+    if let Some(key) = level {
+        if item.has(c"levelId") && !item.is(c"levelId", key) && !item.is(c"kind", c"north") {
+            return;
         }
-        b"cadImports" => return grow_box(b, imported_bounds(plan, x)),
-        b"cadBlocks" => return grow_box(b, cad_block_bounds(plan, x)),
-        b"cadShapes" => return include_cad(b, x),
+    }
+    match group.to_bytes() {
+        b"dimensions" => return grow_box(bounds, DimensionLayout::new(lib, plan, item).bounds()),
+        b"cadImports" => return grow_box(bounds, import_extent(plan, item)),
+        b"cadBlocks" => return grow_box(bounds, block_extent(lib, plan, item)),
+        b"cadShapes" => return include_shape(bounds, item),
         b"piers" => {
-            for &point in PierOutline::read(PlanRef::from_raw(x)).points() {
-                grow(b, point);
+            for &p in PierOutline::read(item).points() {
+                grow(bounds, p);
             }
             return;
         }
         b"ceilingPlanes" => {
-            for point in plane_outline(PlanRef::from_raw(x)) {
-                grow(b, point);
+            for p in plane_outline(item) {
+                grow(bounds, p);
             }
             return;
         }
         _ => {}
     }
-    if !get(x, key(c"a")).is_null() {
-        let ends = [pt(x, key(c"a")), pt(x, key(c"b"))];
+    if item.has(c"a") {
+        let ends = [item.point(c"a"), item.point(c"b")];
         for p in ends {
-            grow(b, p);
+            grow(bounds, p);
         }
-        if !get(x, key(c"offset")).is_null() {
-            let d = mul(perp(unit(vec(x))), num(x, key(c"offset")));
+        if item.has(c"offset") {
+            let d = mul(perp(unit(item.direction())), item.num(c"offset"));
             for p in ends {
-                grow(b, add(p, d));
+                grow(bounds, add(p, d));
             }
         }
     }
-    if !get(x, key(c"at")).is_null() {
-        grow(b, pt(x, key(c"at")));
+    if item.has(c"at") {
+        grow(bounds, item.point(c"at"));
     }
-    if !get(x, key(c"x")).is_null() {
-        if group == b"stairs" {
-            let layout = stair_layout(plan, x, None, null_mut());
-            grow(b, layout.box_.lo);
-            grow(b, layout.box_.hi);
+    if item.has(c"x") {
+        if group == c"stairs" {
+            let layout = stair_profile(plan, item);
+            grow(bounds, layout.box_.lo);
+            grow(bounds, layout.box_.hi);
             return;
         }
-        let mut corners = [v(0.0, 0.0); 4];
-        footprint(
-            xy(x),
-            num(x, key(c"rotation")),
-            num(x, key(c"width")),
-            num(x, key(c"depth")),
-            corners.as_mut_ptr(),
-        );
-        for p in corners {
-            grow(b, p);
+        for p in footprint_points(
+            item.xy(),
+            item.num(c"rotation"),
+            item.num(c"width"),
+            item.num(c"depth"),
+        ) {
+            grow(bounds, p);
         }
     }
-    let mut pts = get(x, key(c"pts"));
-    if pts.is_null() {
-        pts = get(x, key(c"outline"));
-    }
-    if count(pts) > 0 {
-        let r = if is(x, key(c"shape"), key(c"line")) {
-            num(x, key(c"width")) / 2.0
+    let points = if item.has(c"pts") {
+        item.field(c"pts")
+    } else {
+        item.field(c"outline")
+    };
+    if points.count() > 0 {
+        let radius = if item.is(c"shape", c"line") {
+            item.num(c"width") / 2.
         } else {
-            fmax(
-                num(x, key(c"r")),
-                fmax(num(x, key(c"rx")), num(x, key(c"ry"))),
-            )
+            fmax(item.num(c"r"), fmax(item.num(c"rx"), item.num(c"ry")))
         };
-        for q in ring_points(PlanRef::from_raw(pts)) {
-            grow(b, sub(q, v(r, r)));
-            grow(b, add(q, v(r, r)));
+        for q in ring_points(points) {
+            grow(bounds, sub(q, v(radius, radius)));
+            grow(bounds, add(q, v(radius, radius)));
         }
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn bounds(plan: *mut Json, level: *mut i8) -> Bounds {
-    let mut b = EMPTY;
-    let terrain = get(plan, key(c"terrain"));
+pub(crate) fn drawing_extent(lib: PlanRef<'_>, plan: PlanRef<'_>, level: Option<&CStr>) -> Bounds {
+    let mut bounds = EMPTY;
+    let terrain = plan.field(c"terrain");
     if !terrain.is_null()
-        && !flag(terrain, key(c"cleared"))
-        && (level.is_null() || strcmp(level, id(site_floor(plan))) == 0)
+        && !terrain.flag(c"cleared")
+        && level.is_none_or(|name| name == first_site_floor(plan).id())
     {
-        b = site_bounds(plan);
+        bounds = site_extent(lib, plan, false);
     }
     for group in BOUNDED {
-        let list = get(plan, key(group));
-        for i in 0..count(list) {
-            grow_item(&mut b, plan, level, group, at(list, i));
+        for item in plan.field(group).children() {
+            grow_item(&mut bounds, lib, plan, level, group, item);
         }
     }
-    b
+    bounds
+}
+
+/// # Safety
+/// The plan and scene library must stay readable during the calculation.
+/// A non-null level is a terminated floor identifier.
+#[no_mangle]
+pub unsafe extern "C" fn bounds(plan: *mut Json, level: *mut i8) -> Bounds {
+    let floor = (!level.is_null()).then(|| unsafe { CStr::from_ptr(level) });
+    unsafe {
+        drawing_extent(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan),
+            floor,
+        )
+    }
 }
 
 /* Intersect two offset wall faces. Limit the spike at nearly parallel joins. */
