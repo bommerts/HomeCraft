@@ -1398,6 +1398,61 @@ impl<'a> ReportList<'a> {
 }
 
 impl DialogWindow<'_> {
+    pub(crate) fn checked(self, id: i32) -> bool {
+        if !self.is_live() {
+            return false;
+        }
+        // SAFETY: BM_GETCHECK only queries the button's state.
+        let state = unsafe { IsDlgButtonChecked(self.handle, id) };
+        state == 1 && self.is_live()
+    }
+    pub(crate) fn check(self, id: i32, value: bool) {
+        if self.is_live() {
+            // SAFETY: BM_SETCHECK takes a scalar state.
+            unsafe {
+                CheckDlgButton(self.handle, id, u32::from(value));
+            }
+        }
+    }
+    pub(crate) fn set_integer(self, id: i32, value: u32) {
+        if self.is_live() {
+            // SAFETY: Windows formats the unsigned value synchronously.
+            unsafe {
+                SetDlgItemInt(self.handle, id, value, 0);
+            }
+        }
+    }
+    pub(crate) fn integer(self, id: i32) -> Option<u32> {
+        if !self.is_live() {
+            return None;
+        }
+        let mut ok = 0;
+        // SAFETY: the local flag remains live until the synchronous return.
+        let value = unsafe { GetDlgItemInt(self.handle, id, &mut ok, 0) };
+        (ok != 0 && self.is_live()).then_some(value)
+    }
+    pub(crate) fn edit_limit(self, id: i32, len: u16) {
+        if self.is_live() {
+            // SAFETY: EM_SETLIMITTEXT carries the limit as an integer.
+            unsafe {
+                SendDlgItemMessageW(self.handle, id, 197, u64::from(len), 0);
+            }
+        }
+    }
+    pub(crate) fn read_child<'a>(self, id: i32, buf: &'a mut [u16]) -> Option<&'a [u16]> {
+        if !self.is_live() || buf.is_empty() {
+            return None;
+        }
+        let size = i32::try_from(buf.len()).ok()?;
+        // SAFETY: the size includes space for the terminator. The child
+        // copies its text to our buffer before returning.
+        let len = unsafe { GetDlgItemTextW(self.handle, id, buf.as_mut_ptr(), size) };
+        if !self.is_live() {
+            return None;
+        }
+        buf.get(..usize::try_from(len).ok()?)
+    }
+
     pub(crate) fn enable_child(self, id: i32, on: bool) {
         if !self.is_live() {
             return;

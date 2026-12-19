@@ -128,6 +128,118 @@ pub unsafe extern "C" fn set_light_state(p: *mut Json, o: *mut Json, on: i32, pe
     }
 }
 
+fn active_index(plan: PlanRef<'_>) -> Option<i32> {
+    let sets = plan.field(c"lightSets");
+    let id = plan.settings().field(c"electrical").text(c"lightSet");
+    (0..sets.count()).find(|&i| sets.at(i).is(c"id", id))
+}
+
+fn select_set(mut plan: PlanEdit<'_>, index: Option<i32>) {
+    let id = index.map(|i| plan.view().field(c"lightSets").at(i).id().to_owned());
+    let mut settings = plan.field(c"settings");
+    let mut cfg = settings.ensure_object(c"electrical");
+    if let Some(id) = id {
+        cfg.set_text(c"lightSet", &id)
+    } else {
+        cfg.unset(c"lightSet")
+    }
+}
+
+fn update_light(mut plan: PlanEdit<'_>, index: i32, on: Option<bool>, percent: Option<f64>) {
+    let item = plan.view().field(c"objects").at(index);
+    if item.is_null() {
+        return;
+    }
+    let on = on.map_or(-1, i32::from);
+    let percent = percent.unwrap_or(-1.);
+    if let Some(set) = active_index(plan.view()) {
+        let key = item.id().to_owned();
+        change_light(plan.field(c"lightSets").at(set), Some(&key), on, percent);
+    } else {
+        change_light(plan.field(c"objects").at(index), None, on, percent)
+    }
+}
+
+// The source can be a set in the very list being extended. Finish the
+// entire copy, including the name, before changing the destination.
+struct NewSet {
+    name: CString,
+    on: json::Owned,
+    brightness: json::Owned,
+}
+
+impl NewSet {
+    fn blank(name: &CStr) -> Self {
+        Self {
+            name: if name.is_empty() { c"Light Set" } else { name }.to_owned(),
+            on: json::Owned::empty_object(),
+            brightness: json::Owned::empty_object(),
+        }
+    }
+
+    fn copy(
+        lib: PlanRef<'_>,
+        plan: PlanRef<'_>,
+        name: &CStr,
+        from: PlanRef<'_>,
+        selection: bool,
+    ) -> Self {
+        let current = current_light_set(plan);
+        let mut draft = Self::blank(name);
+        for item in plan
+            .field(c"objects")
+            .children()
+            .filter(|&item| provides_light(lib, item))
+        {
+            let state = if from.is_null() {
+                LightState::read(current, item)
+            } else {
+                LightState {
+                    on: from.field(c"on").flag(item.id()),
+                    brightness: from.field(c"brightness").number(item.id(), 100.) * 0.01,
+                }
+            };
+            let enabled = if selection {
+                selected(item.as_ptr().cast_mut())
+            } else {
+                state.on
+            };
+            if enabled {
+                draft.on.edit().set_flag(item.id(), true)
+            }
+            if fabs(state.brightness - 1.) > 1e-6 {
+                draft
+                    .brightness
+                    .edit()
+                    .set_number(item.id(), round(state.brightness * 100.));
+            }
+        }
+        draft
+    }
+
+    fn insert(self, mut plan: PlanEdit<'_>) -> Option<i32> {
+        let n = plan.view().field(c"lightSets").count();
+        if n >= 128 {
+            return None;
+        }
+        let mut set = json::Owned::empty_object();
+        let mut row = set.edit();
+        row.set_text(c"id", &entity_name(b'l'));
+        row.set_text(c"name", &self.name);
+        row.replace(c"on", self.on);
+        row.replace(c"brightness", self.brightness);
+        plan.default_array(c"lightSets");
+        if !plan.field(c"lightSets").append_owned(set) {
+            return None;
+        }
+        select_set(plan, Some(n));
+        Some(n)
+    }
+}
+
+/// # Safety
+/// The plan is editable, the catalog and source are readable, and the
+/// optional name is terminated. The returned row is owned by the plan.
 #[no_mangle]
 pub unsafe extern "C" fn create_light_set(
     p: *mut Json,
@@ -135,65 +247,29 @@ pub unsafe extern "C" fn create_light_set(
     from: *mut Json,
     selection: bool,
 ) -> *mut Json {
-    if count(get(p, c"lightSets".as_ptr().cast_mut())) >= 128 {
-        return null_mut::<Json>();
+    let drawing = unsafe { PlanRef::from_raw(p) };
+    if drawing.field(c"lightSets").count() >= 128 {
+        return null_mut();
     }
-    let set: *mut Json = create(p, c"lightSets".as_ptr().cast_mut(), null_mut::<i8>());
-    let items: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    setstr(
-        set,
-        c"name".as_ptr().cast_mut(),
-        if !name.is_null() && (*name as i32) != 0 {
-            name
-        } else {
-            c"Light Set".as_ptr().cast_mut()
-        },
-    );
-    let on: *mut Json = ensure(set, c"on".as_ptr().cast_mut(), OBJECT);
-    let brightness: *mut Json = ensure(set, c"brightness".as_ptr().cast_mut(), OBJECT);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(items) {
-            {
-                let o: *mut Json = at(items, i);
-                if !has_lights(o) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut value: f64 = 1.0f64;
-                let mut enabled: bool = (if !from.is_null() {
-                    (flag(get(from, c"on".as_ptr().cast_mut()), id(o)) as i32)
-                } else {
-                    (light_state(p, o, &raw mut value) as i32)
-                }) != 0;
-                if !from.is_null() {
-                    value = number(
-                        get(from, c"brightness".as_ptr().cast_mut()),
-                        id(o),
-                        100.0f64,
-                    ) * 0.01f64;
-                }
-                if selection {
-                    enabled = selected(o);
-                }
-                if enabled {
-                    setbool(on, id(o), true);
-                }
-                if fabs(value - 1.0f64) > 1e-06f64 {
-                    setnum(brightness, id(o), round(value * 100.0f64));
-                }
-            }
-            i += 1;
-        }
-    }
-    setstr(
-        ensure(settings(p), c"electrical".as_ptr().cast_mut(), OBJECT),
-        c"lightSet".as_ptr().cast_mut(),
-        id(set),
-    );
-    return set;
+    let name = if name.is_null() {
+        c""
+    } else {
+        unsafe { CStr::from_ptr(name) }
+    };
+    let draft = unsafe {
+        NewSet::copy(
+            PlanRef::from_raw(scene_library().data),
+            drawing,
+            name,
+            PlanRef::from_raw(from),
+            selection,
+        )
+    };
+    let mut plan = unsafe { PlanEdit::from_raw(p) };
+    let Some(index) = draft.insert(plan.reborrow()) else {
+        return null_mut();
+    };
+    plan.field(c"lightSets").at(index).as_mut_ptr()
 }
 
 fn source_total(list: PlanRef<'_>) -> f64 {
@@ -1883,17 +1959,12 @@ impl FixtureChange {
             return;
         }
         if let Some((on, percent)) = self.state {
-            let active = current_light_set(plan.view());
-            if let Some(set) = plan
-                .view()
-                .field(c"lightSets")
-                .child_index(active.as_ptr().cast_mut())
-            {
-                let key = item.id().to_owned();
-                change_light(plan.field(c"lightSets").at(set), Some(&key), on, percent);
-            } else {
-                change_light(plan.field(c"objects").at(index), None, on, percent);
-            }
+            update_light(
+                plan.reborrow(),
+                index,
+                (on >= 0).then_some(on != 0),
+                (percent >= 0.).then_some(percent),
+            );
         }
         self.apply_sources(plan.field(c"objects").at(index));
     }
@@ -2311,427 +2382,397 @@ unsafe fn inspect_light(owner: *mut c_void, o: *mut Json) -> bool {
     true
 }
 
-unsafe fn set_name(p: *mut Json, base: *mut i8, out: *mut i8, cap: i32) {
-    let sets: *mut Json = get(p, c"lightSets".as_ptr().cast_mut());
-    {
-        let mut suffix: i32 = 1;
-        while suffix <= count(sets) + 1 {
-            {
-                if suffix == 1 {
-                    snprintf(out, cap as usize, c"%s".as_ptr().cast_mut(), base);
+fn unique_set_name(sets: PlanRef<'_>, base: &CStr, capacity: usize) -> CString {
+    let mut name = bounded_label(&[base], capacity.saturating_sub(1));
+    let truncated = bounded_label(&[base], capacity.saturating_sub(16));
+    for suffix in 2..=sets.count().saturating_add(1) {
+        if !sets.children().any(|s| s.is(c"name", &name)) {
+            break;
+        }
+        let n = CString::new(format!(" {suffix}")).unwrap_or_default();
+        name = bounded_label(&[&truncated, &n], capacity.saturating_sub(1));
+    }
+    name
+}
+
+fn trimmed_name(value: &CStr) -> CString {
+    let visible = |b: &u8| !matches!(*b, b' ' | b'\n' | b'\t' | b'\r');
+    let bytes = value.to_bytes();
+    let start = bytes.iter().position(visible).unwrap_or(bytes.len());
+    let end = bytes.iter().rposition(visible).map_or(start, |i| i + 1);
+    CString::new(&bytes[start..end]).unwrap_or_default()
+}
+
+extern "C" fn selection_set_fields(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
+    let Some(ui) = InspectorUpdate::for_edit(h, edits, context) else {
+        return;
+    };
+    let Some(existing) = ui.edit(|changes| {
+        let set = changes.view().field(c"set");
+        !set.is_null() && set.as_text() != c"new"
+    }) else {
+        return;
+    };
+    ui.enable(c"name", !existing);
+    ui.enable(c"off", existing)
+}
+
+fn set_selection_fields(sets: PlanRef<'_>) -> InspectorFields {
+    let mut choices = json::Owned::empty_array();
+    let mut rows = choices.edit();
+    let mut new = rows.append_object();
+    new.set_text(c"label", c"New light set");
+    new.set_text(c"id", c"new");
+    for set in sets.children() {
+        let mut row = rows.append_object();
+        row.set_text(c"label", set.text(c"name"));
+        row.set_text(c"id", set.id());
+    }
+    let mut fields = InspectorFields::default();
+    let page = wide_str!("Selection");
+    fields
+        .add(page, c"set", wide_str!("Light set"), CHOICE)
+        .items(choices);
+    fields.add(page, c"name", wide_str!("New set name"), LABEL);
+    fields.add(
+        page,
+        c"off",
+        wide_str!("Turn off in existing set"),
+        CHECK_BOX,
+    );
+    fields
+}
+
+fn unlocked_light(lib: PlanRef<'_>, plan: PlanRef<'_>, item: PlanRef<'_>) -> bool {
+    if !provides_light(lib, item) {
+        return false;
+    }
+    let locks = plan.field(c"layerLocks");
+    if locks.count() == 0 {
+        return true;
+    }
+    let layer = catalog_definition(lib, item).text(c"layer");
+    let fallback = if layer.is_empty() { c"objects" } else { layer };
+    let layer = assigned_layer(plan, c"objects", item, Some(fallback)).unwrap_or(fallback);
+    !locks.flag(layer)
+}
+
+#[derive(PartialEq, Eq)]
+struct LightTarget {
+    index: i32,
+    id: CString,
+    stamp: u64,
+}
+
+impl LightTarget {
+    fn capture(index: i32, item: PlanRef<'_>) -> Self {
+        Self {
+            index,
+            id: item.id().to_owned(),
+            stamp: item.stamp(0),
+        }
+    }
+    fn matches(&self, objects: PlanRef<'_>) -> bool {
+        let row = objects.at(self.index);
+        !row.is_null() && row.id() == self.id.as_c_str() && row.stamp(0) == self.stamp
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct LightSelection {
+    drawing: DrawingMark,
+    sets: u64,
+    targets: Vec<LightTarget>,
+}
+
+fn set_stamp(plan: PlanRef<'_>) -> u64 {
+    let h = plan.field(c"lightSets").stamp(0);
+    plan.settings()
+        .field(c"electrical")
+        .field(c"lightSet")
+        .stamp(h)
+}
+
+impl LightSelection {
+    fn read(lib: PlanRef<'_>, plan: PlanRef<'_>, floor: bool) -> Option<Self> {
+        let drawing = DrawingMark::capture()?;
+        if !drawing.matches(plan) {
+            return None;
+        }
+        let level = plan.field(c"levels").at(app().level.get()).id();
+        let objects = plan.field(c"objects");
+        let targets = (0..objects.count())
+            .filter_map(|index| {
+                let item = objects.at(index);
+                let include = if floor {
+                    item.is(c"levelId", level)
                 } else {
-                    format_utf8!(
-                        out,
-                        (cap as usize),
-                        c"%.*s %d".as_ptr().cast_mut(),
-                        (cap - 16),
-                        base,
-                        suffix
-                    );
-                }
-                let mut found: bool = false;
-                {
-                    let mut i: i32 = 0;
-                    'cycle2: while i < count(sets) {
-                        if is(at(sets, i), c"name".as_ptr().cast_mut(), out) {
-                            found = true;
-                            break 'cycle2;
-                        }
-                        i += 1;
-                    }
-                }
-                if !found {
-                    return;
-                }
+                    selected(item.as_ptr().cast_mut())
+                };
+                (include && unlocked_light(lib, plan, item))
+                    .then(|| LightTarget::capture(index, item))
+            })
+            .collect();
+        Some(Self {
+            drawing,
+            sets: set_stamp(plan),
+            targets,
+        })
+    }
+
+    fn current(&self, lib: PlanRef<'_>, plan: PlanRef<'_>) -> bool {
+        self.drawing.current() && Self::read(lib, plan, false).as_ref() == Some(self)
+    }
+
+    fn write_set(&self, mut plan: PlanEdit<'_>, draft: PlanRef<'_>, fallback: &CStr) -> Option<()> {
+        let sets = plan.view().field(c"lightSets");
+        let existing = (0..sets.count()).find(|&i| sets.at(i).is(c"id", draft.text(c"set")));
+        let on = existing.is_none() || !draft.flag(c"off");
+        let i = if let Some(i) = existing {
+            i
+        } else {
+            let name = trimmed_name(draft.text(c"name"));
+            NewSet::blank(if name.is_empty() { fallback } else { &name }).insert(plan.reborrow())?
+        };
+        // Preserve the selection order of newly created keys. The editor
+        // gives us identities only, resolved against this drawing.
+        let objects = plan.view().field(c"objects");
+        let by_identity = self
+            .targets
+            .iter()
+            .map(|t| (objects.at(t.index).as_ptr().cast_mut(), &t.id))
+            .collect::<std::collections::HashMap<_, _>>();
+        let mut sets = plan.field(c"lightSets");
+        let mut set = sets.at(i);
+        let mut states = set.ensure_object(c"on");
+        for row in 0..selection_count() {
+            if let Some(key) = by_identity.get(&selected_at(row)) {
+                states.set_flag(key, on)
             }
-            suffix += 1;
         }
+        select_set(plan, Some(i));
+        Some(())
     }
-}
 
-unsafe fn use_set(p: *mut Json, set: *mut Json) {
-    let cfg: *mut Json = ensure(settings(p), c"electrical".as_ptr().cast_mut(), OBJECT);
-    if !set.is_null() {
-        setstr(cfg, c"lightSet".as_ptr().cast_mut(), id(set));
-    } else {
-        unset(cfg, c"lightSet".as_ptr().cast_mut());
-    }
-}
-
-unsafe fn blank_set(p: *mut Json, name: *mut i8) -> *mut Json {
-    if count(get(p, c"lightSets".as_ptr().cast_mut())) >= 128 {
-        return null_mut::<Json>();
-    }
-    let set: *mut Json = create(p, c"lightSets".as_ptr().cast_mut(), null_mut::<i8>());
-    setstr(set, c"name".as_ptr().cast_mut(), name);
-    put(set, c"on".as_ptr().cast_mut(), node(OBJECT));
-    put(set, c"brightness".as_ptr().cast_mut(), node(OBJECT));
-    use_set(p, set);
-    return set;
-}
-
-unsafe extern "C" fn selection_set_fields(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
-    context;
-    let existing: bool = !get(edits, c"set".as_ptr().cast_mut()).is_null()
-        && !is(
-            edits,
-            c"set".as_ptr().cast_mut(),
-            c"new".as_ptr().cast_mut(),
-        );
-    enable_inspector_field(h, c"name".as_ptr().cast_mut(), !existing);
-    enable_inspector_field(h, c"off".as_ptr().cast_mut(), existing);
-}
-
-unsafe fn set_from_selection() {
-    let p: *mut Json = plan();
-    let sets: *mut Json = get(p, c"lightSets".as_ptr().cast_mut());
-    let draft: *mut Json = node(OBJECT);
-    let choices: *mut Json = node(ARRAY);
-    let mut r: *mut Json = list_row(
-        choices,
-        c"New light set".as_ptr().cast_mut(),
-        null_mut::<i8>(),
-    );
-    setstr(r, c"id".as_ptr().cast_mut(), c"new".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(sets) {
-            {
-                let set: *mut Json = at(sets, i);
-                r = list_row(
-                    choices,
-                    text(set, c"name".as_ptr().cast_mut()),
-                    null_mut::<i8>(),
-                );
-                setstr(r, c"id".as_ptr().cast_mut(), id(set));
+    fn apply(&self, mut plan: PlanEdit<'_>, on: bool, percent: Option<f64>) -> bool {
+        let mut modified = false;
+        for target in &self.targets {
+            let item = plan.view().field(c"objects").at(target.index);
+            let current = LightState::read(current_light_set(plan.view()), item);
+            if percent.is_some() || current.on != on {
+                update_light(plan.reborrow(), target.index, Some(on), percent);
+                modified = true;
             }
-            i += 1;
         }
+        modified
     }
-    let mut name: [i8; 256] = [0; 256];
-    let mut base: [i8; 48] = [0; 48];
-    snprintf(
-        &raw mut base as *mut i8,
-        size_of::<[i8; 48]>(),
-        c"Light Set %d".as_ptr().cast_mut(),
-        count(sets) + 1,
-    );
-    set_name(
-        p,
-        &raw mut base as *mut i8,
-        &raw mut name as *mut i8,
-        ((size_of::<[i8; 256]>() / size_of::<i8>()) as i32),
-    );
-    setstr(draft, c"name".as_ptr().cast_mut(), &raw mut name as *mut i8);
-    setstr(
-        draft,
-        c"set".as_ptr().cast_mut(),
-        c"new".as_ptr().cast_mut(),
-    );
-    let mut f: [Setting; 3] = [
-        Setting {
-            page: wide_ptr!("Selection"),
-            path: c"set".as_ptr().cast_mut(),
-            label: wide_ptr!("Light set"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: choices,
-        },
-        Setting {
-            page: wide_ptr!("Selection"),
-            path: c"name".as_ptr().cast_mut(),
-            label: wide_ptr!("New set name"),
-            type_: LABEL,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Selection"),
-            path: c"off".as_ptr().cast_mut(),
-            label: wide_ptr!("Turn off in existing set"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Light Set from Selection"),
-        target: draft,
-        fields: &raw mut f as *mut Setting,
-        count: ((size_of::<[Setting; 3]>() / size_of::<Setting>()) as i32),
+}
+
+/// # Safety
+/// Called on the editor thread with live preferences and a loaded plan.
+unsafe fn set_from_selection(selected: LightSelection) {
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let sets = drawing.field(c"lightSets");
+    let base =
+        CString::new(format!("Light Set {}", sets.count().saturating_add(1))).unwrap_or_default();
+    let name = unique_set_name(sets, &base, 256);
+    let mut draft = json::Owned::empty_object();
+    draft.edit().set_text(c"name", &name);
+    draft.edit().set_text(c"set", c"new");
+    let mut fields = set_selection_fields(sets);
+    let options = Inspector {
         on_edit: Some(selection_set_fields),
         ..Default::default()
     };
-    if inspect_settings(&raw mut ui) {
-        let mut set: *mut Json = find_id(sets, text(draft, c"set".as_ptr().cast_mut()));
-        let off: bool = !set.is_null() && (flag(draft, c"off".as_ptr().cast_mut()) as i32) != 0;
-        if set.is_null() {
-            set = blank_set(
-                p,
-                if (*trim_field(draft, c"name".as_ptr().cast_mut()) as i32) != 0 {
-                    text(draft, c"name".as_ptr().cast_mut())
-                } else {
-                    (&raw mut name as *mut i8)
-                },
-            );
-        }
-        if !set.is_null() {
-            let on: *mut Json = ensure(set, c"on".as_ptr().cast_mut(), OBJECT);
-            {
-                let mut i: i32 = 0;
-                while i < selection_count() {
-                    {
-                        let o: *mut Json = selected_at(i);
-                        if (has_lights(o) as i32) != 0 && !item_locked(o) {
-                            setbool(on, id(o), !off);
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            use_set(p, set);
-            changed(true);
-        } else {
+    if !unsafe { fields.edit_using(wide_str!("Light Set from Selection"), &mut draft, options) } {
+        return;
+    }
+    // SAFETY: reacquire both trees after the modal call. The old selection
+    // owns only keys and indices, never the previous drawing's storage.
+    let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+    let current = unsafe { PlanEdit::from_raw(plan()) };
+    if !selected.current(lib, current.view()) {
+        return;
+    }
+    if selected.write_set(current, draft.view(), &name).is_some() {
+        unsafe { changed(true) }
+    } else {
+        unsafe {
             notice(wide_ptr!(
                 "Remove an unused light set to make room for a new one."
-            ));
+            ))
         }
     }
-    drop(choices);
-    drop(draft);
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
+fn brightness_value(text: &[u16]) -> Option<u32> {
+    if text.is_empty() {
+        return None;
+    }
+    text.iter().try_fold(0u32, |n, &ch| {
+        let digit = u32::from(ch).checked_sub(u32::from(b'0'))?;
+        let next = n * 10 + digit;
+        (digit < 10 && next <= 1000).then_some(next)
+    })
+}
+
 struct Brightness {
-    pub percent: i32,
-    pub fixtures: i32,
-    pub on: bool,
-}
-unsafe extern "C" fn brightness_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let mut b: *mut Brightness = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut Brightness);
-    if msg == 272u32 {
-        b = lp as *mut Brightness;
-        SetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            lp,
-        );
-        let mut label: [u16; 128] = [0; 128];
-        swprintf(
-            &raw mut label as *mut u16,
-            (((size_of::<[u16; 128]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("&On (%d fixture%ls)"),
-            (*b).fixtures,
-            if (*b).fixtures == 1 {
-                wide_ptr!("")
-            } else {
-                wide_ptr!("s")
-            },
-        );
-        SetDlgItemTextW(h, 12, &raw mut label as *mut u16);
-        CheckDlgButton(h, 12, (if ((*b).on as i32) != 0 { 1 } else { 0 }) as u32);
-        SendDlgItemMessageW(
-            h,
-            10,
-            (1024 + 6) as u32,
-            1u64,
-            ((((((0u64 & 65535u64) as u16) as u32) | ((((40u64 & 65535u64) as u16) as u32) << 16))
-                as i32) as i64),
-        );
-        SendDlgItemMessageW(h, 10, (1024 + 20) as u32, 5u64, 0i64);
-        SendDlgItemMessageW(h, 10, (1024 + 21) as u32, 0u64, 5i64);
-        SendDlgItemMessageW(h, 11, 197u32, 4u64, 0i64);
-        SetDlgItemInt(h, 11, (*b).percent as u32, 0);
-        return 1i64;
-    }
-    if b.is_null() {
-        return 0i64;
-    }
-    if msg == 276u32 && (lp as *mut c_void) == GetDlgItem(h, 10) {
-        SetDlgItemInt(
-            h,
-            11,
-            (SendDlgItemMessageW(h, 10, 1024u32, 0u64, 0i64) as u32) * 5u32,
-            0,
-        );
-        return 1i64;
-    }
-    if msg != 273u32 {
-        return 0i64;
-    }
-    if (((wp & 65535u64) as u16) as i32) == 11 && ((((wp >> 16) & 65535u64) as u16) as i32) == 768 {
-        let mut value: [u16; 16] = [0; 16];
-        let n: i32 = (GetDlgItemTextW(
-            h,
-            11,
-            &raw mut value as *mut u16,
-            ((size_of::<[u16; 16]>() / size_of::<u16>()) as i32),
-        ) as i32);
-        let mut ok: i32 = 0;
-        let pct: u32 = GetDlgItemInt(h, 11, &raw mut ok, 0);
-        let valid: bool = (ok != 0
-            && n > 0
-            && (n as usize) == wcsspn(&raw mut value as *mut u16, wide_ptr!("0123456789"))
-            && pct <= 1000u32);
-        if valid {
-            (*b).percent = pct as i32;
-            SendDlgItemMessageW(
-                h,
-                10,
-                (1024 + 5) as u32,
-                1u64,
-                (if pct >= 200u32 {
-                    40u32
-                } else {
-                    ((pct + 2u32) / 5u32)
-                }) as i64,
-            );
-        }
-        EnableWindow(GetDlgItem(h, 1), valid as i32);
-        return 1i64;
-    }
-    if (((wp & 65535u64) as u16) as i32) == 1 {
-        if IsWindowEnabled(GetDlgItem(h, 1)) != 0 {
-            (*b).on = IsDlgButtonChecked(h, 12) == 1u32;
-            EndDialog(h, 1i64);
-        }
-        return 1i64;
-    }
-    if (((wp & 65535u64) as u16) as i32) != 2 {
-        return 0i64;
-    }
-    EndDialog(h, 2i64);
-    return 1i64;
+    initial: LightState,
+    fixtures: usize,
+    result: Cell<Option<LightState>>,
 }
 
-unsafe fn brightness_dialog(h: *mut c_void, value: *mut f64, on: *mut bool, fixtures: i32) -> bool {
-    let mut b: Brightness = Brightness {
-        percent: round((*value) * 100.0f64) as i32,
-        fixtures: fixtures,
-        on: *on,
+impl Brightness {
+    fn read(window: DialogWindow<'_>) -> Option<u32> {
+        let mut buf = [0u16; 16];
+        brightness_value(window.read_child(11, &mut buf)?)
+    }
+    fn message(&self, window: DialogWindow<'_>, msg: u32, wp: u64, lp: i64) -> i64 {
+        if !window.is_live() {
+            return 0;
+        }
+        let h = window.handle;
+        let cmd = (wp & 65535) as i32;
+        match msg {
+            272 => {
+                let plural = if self.fixtures == 1 { "" } else { "s" };
+                let label: Vec<u16> = format!("&On ({} fixture{plural})\0", self.fixtures)
+                    .encode_utf16()
+                    .collect();
+                window.child_text(12, &label);
+                window.check(12, self.initial.on);
+                // SAFETY: the range, tick interval and page size messages
+                // for trackbar 10 use only integer parameters.
+                for (code, w, l) in [(6, 1, 40 << 16), (20, 5, 0), (21, 0, 5)] {
+                    if window.is_live() {
+                        unsafe {
+                            SendDlgItemMessageW(h, 10, 1024 + code, w, l);
+                        }
+                    }
+                }
+                window.edit_limit(11, 4);
+                window.set_integer(11, round(self.initial.brightness * 100.) as u32);
+            }
+            276 if lp != 0 && lp as *mut c_void == unsafe { GetDlgItem(h, 10) } => {
+                // SAFETY: TBM_GETPOS returns an integer in trackbar units.
+                let pos = unsafe { SendDlgItemMessageW(h, 10, 1024, 0, 0) }.clamp(0, 40);
+                window.set_integer(11, pos as u32 * 5)
+            }
+            273 if cmd == 11 && (wp >> 16) & 65535 == 768 => {
+                let value = Self::read(window);
+                if let Some(pct) = value.filter(|_| window.is_live()) {
+                    let tick = ((pct + 2) / 5).min(40);
+                    // SAFETY: TBM_SETPOS takes a redraw flag and a tick.
+                    unsafe {
+                        SendDlgItemMessageW(h, 10, 1024 + 5, 1, i64::from(tick));
+                    }
+                }
+                window.enable_child(1, value.is_some())
+            }
+            273 if cmd == 1 => {
+                if let Some(percent) = Self::read(window) {
+                    let on = window.checked(12);
+                    if window.is_live() {
+                        self.result.set(Some(LightState {
+                            on,
+                            brightness: f64::from(percent) * 0.01,
+                        }));
+                        window.end(true);
+                    }
+                }
+            }
+            273 if cmd == 2 => window.end(false),
+            _ => return 0,
+        }
+        1
+    }
+}
+
+/// # Safety
+/// Owner is a live window on the current editor thread.
+unsafe fn brightness_dialog(
+    owner: *mut c_void,
+    initial: LightState,
+    fixtures: usize,
+) -> Option<LightState> {
+    let edit = Rc::new(Brightness {
+        initial,
+        fixtures,
+        result: Cell::new(None),
+    });
+    let callback = edit.clone();
+    // SAFETY: this registered dialog owns its values through nested messages.
+    let result = unsafe {
+        run_dialog(owner, 237, move |window, msg, wp, lp| {
+            callback.message(window, msg, wp, lp)
+        })
     };
-    if native_dialog(
-        app().instance.get(),
-        (237u16 as u64) as *mut u16,
-        if !h.is_null() { h } else { app().main.get() },
-        brightness_proc,
-        &raw mut b as i64,
-    ) != 1i64
-    {
-        return false;
-    }
-    (*value) = (b.percent as f64) * 0.01f64;
-    (*on) = b.on;
-    return true;
-}
-
-unsafe fn lighting_options(owner: *mut c_void) -> bool {
-    let draft: *mut Json = if !light_prefs().is_null() {
-        copy(light_prefs())
+    if result == 1 {
+        edit.result.get()
     } else {
-        node(OBJECT)
-    };
-    setstr(
-        draft,
-        c"mode".as_ptr().cast_mut(),
-        if app().lights_mode.get() == 0 {
-            c"auto".as_ptr().cast_mut()
-        } else {
-            (if app().lights_mode.get() > 0 {
-                c"on".as_ptr().cast_mut()
-            } else {
-                c"off".as_ptr().cast_mut()
-            })
+        None
+    }
+}
+
+/// # Safety
+/// Owner is the active light table. The result is a private draft. The
+/// caller revalidates the preferences before installing it.
+unsafe fn lighting_options(
+    owner: *mut c_void,
+    mut draft: json::Owned,
+    mode: i32,
+) -> Option<(i32, json::Owned)> {
+    draft.edit().set_text(
+        c"mode",
+        match mode {
+            0 => c"auto",
+            1.. => c"on",
+            _ => c"off",
         },
     );
-    let mut f: [Setting; 4] = [
-        Setting {
-            page: wide_ptr!("3D lighting"),
-            path: c"mode".as_ptr().cast_mut(),
-            label: wide_ptr!("Interior lights"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"auto=Automatic|on=On|off=Off".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("3D lighting"),
-            path: c"autoOn".as_ptr().cast_mut(),
-            label: wide_ptr!("Turn on in walk view and at night"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("3D lighting"),
-            path: c"brightness".as_ptr().cast_mut(),
-            label: wide_ptr!("Brightness multiplier"),
-            type_: REAL_VALUE,
-            initial: 1.0f64,
-            min: 0.0f64,
-            max: 10.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("3D lighting"),
-            path: c"maxLights".as_ptr().cast_mut(),
-            label: wide_ptr!("Automatic light limit"),
-            type_: INTEGER,
-            initial: 12.0f64,
-            min: 0.0f64,
-            max: 64.0f64,
-            ..Default::default()
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Interior Lighting"),
-        target: draft,
-        fields: &raw mut f as *mut Setting,
-        count: ((size_of::<[Setting; 4]>() / size_of::<Setting>()) as i32),
-        owner: owner,
+    let page = wide_str!("3D lighting");
+    let mut fields = InspectorFields::default();
+    fields
+        .add(page, c"mode", wide_str!("Interior lights"), CHOICE)
+        .options(c"auto=Automatic|on=On|off=Off");
+    fields
+        .add(
+            page,
+            c"autoOn",
+            wide_str!("Turn on in walk view and at night"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            page,
+            c"brightness",
+            wide_str!("Brightness multiplier"),
+            REAL_VALUE,
+        )
+        .range(1., 0., 10.);
+    fields
+        .add(
+            page,
+            c"maxLights",
+            wide_str!("Automatic light limit"),
+            INTEGER,
+        )
+        .range(12., 0., 64.);
+    let options = Inspector {
+        owner,
         ..Default::default()
     };
-    let ok: bool = inspect_settings(&raw mut ui);
-    if ok {
-        app().lights_mode.set(
-            if (is(
-                draft,
-                c"mode".as_ptr().cast_mut(),
-                c"auto".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                0
-            } else {
-                (if (is(
-                    draft,
-                    c"mode".as_ptr().cast_mut(),
-                    c"on".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                {
-                    1
-                } else {
-                    (-1i32)
-                })
-            },
-        );
-        unset(draft, c"mode".as_ptr().cast_mut());
-        put(
-            app().prefs.get(),
-            c"lighting".as_ptr().cast_mut(),
-            copy(draft),
-        );
+    if !unsafe { fields.edit_using(wide_str!("Interior Lighting"), &mut draft, options) } {
+        return None;
     }
-    drop(draft);
-    return ok;
+    let mode = match draft.view().text(c"mode").to_bytes() {
+        b"auto" => 0,
+        b"on" => 1,
+        _ => -1,
+    };
+    draft.edit().unset(c"mode");
+    Some((mode, draft))
 }
 
 #[repr(C)]
@@ -3336,117 +3377,133 @@ unsafe fn fill_lights(h: *mut c_void, e: *mut LightEdit, initial: bool) {
     (*e).updating = false;
 }
 
-unsafe fn light_set_edit(h: *mut c_void, cmd: i32) -> bool {
-    let p: *mut Json = plan();
-    let sets: *mut Json = get(p, c"lightSets".as_ptr().cast_mut());
-    let set: *mut Json = active_set(p);
-    if cmd == 10 {
-        let i: i32 = (SendMessageW(GetDlgItem(h, 10), 327u32, 0u64, 0i64) as u32) as i32;
-        if i < 0 || i > count(sets) || set == at(sets, i - 1) {
-            return false;
-        }
-        use_set(p, at(sets, i - 1));
-        return true;
-    }
-    if cmd == 11 || cmd == 12 {
-        let mut base: [i8; 512] = [
-            76i8, 105, 103, 104, 116, 32, 83, 101, 116, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        ];
-        let mut name: [i8; 544] = [0; 544];
-        if cmd == 12 {
-            snprintf(
-                &raw mut base as *mut i8,
-                size_of::<[i8; 512]>(),
-                c"%s copy".as_ptr().cast_mut(),
-                if !set.is_null() {
-                    text(set, c"name".as_ptr().cast_mut())
+enum SetChange {
+    Select(Option<i32>),
+    Add(NewSet),
+    Rename(i32, CString),
+    Delete(i32),
+}
+
+impl SetChange {
+    fn read(lib: PlanRef<'_>, plan: PlanRef<'_>, cmd: i32, selection: Option<i32>) -> Option<Self> {
+        let sets = plan.field(c"lightSets");
+        let current = active_index(plan);
+        match cmd {
+            10 => {
+                let index = selection.filter(|i| (0..=sets.count()).contains(i))?;
+                let next = (index != 0).then_some(index - 1);
+                (next != current).then_some(Self::Select(next))
+            }
+            11 | 12 if sets.count() < 128 => {
+                let set = current_light_set(plan);
+                let base = if cmd == 11 {
+                    c"Light Set".to_owned()
                 } else {
-                    c"Default Set".as_ptr().cast_mut()
-                },
-            );
+                    let name = if set.is_null() {
+                        c"Default Set"
+                    } else {
+                        set.text(c"name")
+                    };
+                    bounded_label(&[name, c" copy"], 511)
+                };
+                let name = unique_set_name(sets, &base, 544);
+                let fresh = if cmd == 11 {
+                    NewSet::blank(&name)
+                } else {
+                    NewSet::copy(lib, plan, &name, set, false)
+                };
+                Some(Self::Add(fresh))
+            }
+            13 => Some(Self::Rename(
+                current?,
+                sets.at(current?).text(c"name").to_owned(),
+            )),
+            14 => Some(Self::Delete(current?)),
+            _ => None,
         }
-        set_name(
-            p,
-            &raw mut base as *mut i8,
-            &raw mut name as *mut i8,
-            ((size_of::<[i8; 544]>() / size_of::<i8>()) as i32),
-        );
-        return ((if cmd == 11 {
-            blank_set(p, &raw mut name as *mut i8)
-        } else {
-            create_light_set(p, &raw mut name as *mut i8, set, false)
-        }) != (null_mut::<c_void>() as *mut Json));
     }
-    if cmd == 13 && !set.is_null() {
-        let draft: *mut Json = node(OBJECT);
-        setstr(
-            draft,
-            c"name".as_ptr().cast_mut(),
-            text(set, c"name".as_ptr().cast_mut()),
+
+    /// # Safety
+    /// The owner is a live Adjust Lights dialog on this thread.
+    unsafe fn prompt(self, owner: *mut c_void) -> Option<Self> {
+        let Self::Rename(index, old) = self else {
+            return Some(self);
+        };
+        let mut draft = json::Owned::empty_object();
+        draft.edit().set_text(c"name", &old);
+        let mut fields = InspectorFields::default();
+        fields.add(
+            wide_str!("Light set"),
+            c"name",
+            wide_str!("Set name"),
+            LABEL,
         );
-        let mut f: Setting = Setting {
-            page: wide_ptr!("Light set"),
-            path: c"name".as_ptr().cast_mut(),
-            label: wide_ptr!("Set name"),
-            type_: LABEL,
+        let options = Inspector {
+            owner,
             ..Default::default()
         };
-        let mut ui: Inspector = Inspector {
-            title: wide_ptr!("Rename Light Set"),
-            target: draft,
-            fields: &raw mut f,
-            count: 1,
-            owner: h,
-            ..Default::default()
-        };
-        let ok: bool = (inspect_settings(&raw mut ui) as i32) != 0
-            && (*trim_field(draft, c"name".as_ptr().cast_mut()) as i32) != 0
-            && !is(
-                set,
-                c"name".as_ptr().cast_mut(),
-                text(draft, c"name".as_ptr().cast_mut()),
-            );
-        if ok {
-            setstr(
-                set,
-                c"name".as_ptr().cast_mut(),
-                text(draft, c"name".as_ptr().cast_mut()),
-            );
+        if !unsafe { fields.edit_using(wide_str!("Rename Light Set"), &mut draft, options) } {
+            return None;
         }
-        drop(draft);
-        return ok;
+        let new = trimmed_name(draft.view().text(c"name"));
+        (!new.is_empty() && old != new).then_some(Self::Rename(index, new))
     }
-    if cmd == 14 && !set.is_null() {
-        {
-            let mut i: i32 = 0;
-            while i < count(sets) {
-                if at(sets, i) == set {
-                    use_set(p, null_mut::<Json>());
-                    remove_at(sets, i);
-                    return true;
-                }
-                i += 1;
+
+    fn apply(self, mut plan: PlanEdit<'_>) -> bool {
+        match self {
+            Self::Select(index) => select_set(plan, index),
+            Self::Add(set) => return set.insert(plan).is_some(),
+            Self::Rename(index, name) => {
+                plan.field(c"lightSets").at(index).set_text(c"name", &name)
+            }
+            Self::Delete(index) => {
+                select_set(plan.reborrow(), None);
+                plan.field(c"lightSets").remove(index)
             }
         }
+        true
     }
-    return false;
+}
+
+unsafe fn light_set_edit(h: *mut c_void, cmd: i32) -> bool {
+    let Some(mark) = DrawingMark::capture() else {
+        return false;
+    };
+    let selection = (cmd == 10).then(|| unsafe { SendDlgItemMessageW(h, 10, 327, 0, 0) } as i32);
+    let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let stamp = set_stamp(drawing);
+    let Some(edit) = SetChange::read(lib, drawing, cmd, selection) else {
+        return false;
+    };
+    let Some(edit) = (unsafe { edit.prompt(h) }) else {
+        return false;
+    };
+    let current = unsafe { PlanEdit::from_raw(plan()) };
+    mark.matches(current.view()) && set_stamp(current.view()) == stamp && edit.apply(current)
+}
+
+unsafe fn light_preferences(owner: *mut c_void) -> bool {
+    let previous = app().prefs.get();
+    let lighting = unsafe { PlanRef::from_raw(previous) }.field(c"lighting");
+    let stamp = lighting.stamp(0);
+    let draft = lighting
+        .duplicate()
+        .unwrap_or_else(json::Owned::empty_object);
+    let mode = app().lights_mode.get();
+    let Some((new, settings)) = (unsafe { lighting_options(owner, draft, mode) }) else {
+        return false;
+    };
+    if previous != app().prefs.get() || mode != app().lights_mode.get() {
+        return false;
+    }
+    let mut prefs = unsafe { PlanEdit::from_raw(app().prefs.get()) };
+    if prefs.view().field(c"lighting").stamp(0) != stamp {
+        return false;
+    }
+    app().lights_mode.set(new);
+    prefs.replace(c"lighting", settings);
+    true
 }
 
 unsafe fn show_sources(o: *mut Json, show: bool) {
@@ -3773,15 +3830,22 @@ unsafe fn selected_lights(h: *mut c_void, e: *mut LightEdit, cmd: i32, mut index
     let mut power: f64 = 0.0f64;
     let mut on: bool = light_state(p, o, &raw mut power);
     let mut show: bool = false;
-    if cmd == 24
-        && !brightness_dialog(
-            h,
-            &raw mut power,
-            &raw mut on,
-            (SendMessageW(list, (4096 + 50) as u32, 0u64, 0i64) as u32) as i32,
-        )
-    {
-        return false;
+    if cmd == 24 {
+        let count = unsafe { SendMessageW(list, 4096 + 50, 0, 0) };
+        let Some(state) = (unsafe {
+            brightness_dialog(
+                h,
+                LightState {
+                    on,
+                    brightness: power,
+                },
+                count as usize,
+            )
+        }) else {
+            return false;
+        };
+        on = state.on;
+        power = state.brightness;
     }
     if cmd == 25 {
         {
@@ -4129,7 +4193,7 @@ unsafe extern "C" fn adjust_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
         return 0i64;
     }
     let ok: bool = ((if cmd == 15 {
-        (lighting_options(h) as i32)
+        (light_preferences(h) as i32)
     } else {
         (if cmd >= 10 && cmd <= 14 {
             (light_set_edit(h, cmd) as i32)
@@ -4185,98 +4249,59 @@ pub unsafe extern "C" fn lighting_command(cmd: i32) -> bool {
     {
         return false;
     }
-    let p: *mut Json = plan();
-    let objects: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    let mut first: *mut Json = null_mut::<Json>();
-    let mut fixtures: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(objects) {
-            {
-                let o: *mut Json = at(objects, i);
-                if !has_lights(o)
-                    || (item_locked(o) as i32) != 0
-                    || (if (each as i32) != 0 {
-                        (is(o, c"levelId".as_ptr().cast_mut(), level_id()) as i32)
-                    } else {
-                        (selected(o) as i32)
-                    }) == 0
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if first.is_null() {
-                    first = o;
-                }
-                fixtures += 1;
-            }
-            i += 1;
-        }
-    }
-    if first.is_null() {
-        notice(if (each as i32) != 0 {
-            wide_ptr!("No unlocked lights on this floor.")
-        } else {
-            wide_ptr!("Select one or more unlocked lights.")
-        });
+    let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some(selection) = LightSelection::read(lib, drawing, each) else {
         return true;
-    }
+    };
+    let Some(first) = selection.targets.first() else {
+        unsafe {
+            notice(if each {
+                wide_ptr!("No unlocked lights on this floor.")
+            } else {
+                wide_ptr!("Select one or more unlocked lights.")
+            })
+        };
+        return true;
+    };
     if cmd == EL_LIGHT_SET {
-        set_from_selection();
+        unsafe { set_from_selection(selection) };
         return true;
     }
-    let mut power: f64 = -1i32 as f64;
-    let mut on: bool = cmd == EL_ON || cmd == EL_SELECTION_ON;
-    if cmd == EL_BRIGHTNESS {
-        on = light_state(p, first, &raw mut power);
-        if !brightness_dialog(null_mut::<c_void>(), &raw mut power, &raw mut on, fixtures) {
+    let (on, percent) = if cmd == EL_BRIGHTNESS {
+        let initial = LightState::read(
+            current_light_set(drawing),
+            drawing.field(c"objects").at(first.index),
+        );
+        let Some(state) =
+            (unsafe { brightness_dialog(app().main.get(), initial, selection.targets.len()) })
+        else {
             return true;
-        }
+        };
+        (state.on, Some(state.brightness * 100.))
+    } else {
+        (cmd == EL_ON || cmd == EL_SELECTION_ON, None)
+    };
+    // SAFETY: discard the old borrows and revalidate the entire selection
+    // before changing even the first light after a nested dialog.
+    let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+    let current = unsafe { PlanEdit::from_raw(plan()) };
+    if cmd == EL_BRIGHTNESS && !selection.current(lib, current.view()) {
+        return true;
     }
-    let mut modified: bool = false;
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(objects) {
-            {
-                let o: *mut Json = at(objects, i);
-                if !has_lights(o)
-                    || (item_locked(o) as i32) != 0
-                    || (if (each as i32) != 0 {
-                        (is(o, c"levelId".as_ptr().cast_mut(), level_id()) as i32)
-                    } else {
-                        (selected(o) as i32)
-                    }) == 0
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                if (power < 0.0f64 && (light_state(p, o, null_mut::<f64>()) as i32) == (on as i32))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                set_light_state(p, o, on as i32, power * 100.0f64);
-                modified = true;
-            }
-            i += 1;
-        }
-    }
-    if (on as i32) != 0 && cmd != EL_BRIGHTNESS && !interior_lights(p, app().view.get()) {
+    let modified = selection.apply(current, on, percent);
+    if on && cmd != EL_BRIGHTNESS && !unsafe { interior_lights(plan(), app().view.get()) } {
         app().lights_mode.set(1);
         app().rebuild.set(true);
-        redraw();
-        update_ui();
+        unsafe {
+            redraw();
+            update_ui();
+        }
     }
-    if modified {
-        changed(true);
+    if modified && selection.drawing.current() {
+        unsafe { changed(true) }
     }
-    return true;
+    true
 }
 
 #[cfg(test)]
@@ -4349,4 +4374,70 @@ mod source_table_tests {
         assert!(changes.view().field(c"color").is_null());
         assert!(changes.view().field(c"_temperature").is_null());
     }
+}
+
+#[test]
+fn copied_set_owns_its_name_and_brightness_and_respects_the_limit() {
+    let lib = json::Owned::from_bytes(br#"{"items":{"lamp":{"lights":[{}]}}}"#).unwrap();
+    let mut plan = json::Owned::from_bytes(
+        br#"{"settings":{"electrical":{"lightSet":"a"}},
+      "objects":[{"id":"L","catalogId":"lamp"},{"id":"x","catalogId":"table"}],
+      "lightSets":[{"id":"a","name":"Desk","on":{"L":true,"x":true},"brightness":{"L":42}},
+        {"id":"b","name":"Desk copy"}]}"#,
+    )
+    .unwrap();
+    let duplicate = SetChange::read(lib.view(), plan.view(), 12, None).unwrap();
+    assert!(duplicate.apply(plan.edit()));
+    let set = current_light_set(plan.view());
+    assert_eq!(set.text(c"name"), c"Desk copy 2");
+    assert_eq!(set.field(c"on").count(), 1);
+    assert_eq!(set.field(c"brightness").num(c"L"), 42.);
+    update_light(plan.edit(), 0, Some(false), Some(51.));
+    let sets = plan.view().field(c"lightSets");
+    assert!(sets.at(0).field(c"on").flag(c"L"));
+    assert!(!sets.at(2).field(c"on").flag(c"L"));
+    assert_eq!(sets.at(0).field(c"brightness").num(c"L"), 42.);
+    assert_eq!(sets.at(2).field(c"brightness").num(c"L"), 51.);
+    for _ in 3..128 {
+        assert!(NewSet::blank(c"name").insert(plan.edit()).is_some())
+    }
+    let before = plan.view().stamp(0);
+    assert!(NewSet::blank(c"one too many").insert(plan.edit()).is_none());
+    assert_eq!(plan.view().stamp(0), before);
+}
+
+#[test]
+fn fixture_selection_checks_locks_and_rejects_replaced_or_changed_rows() {
+    let lib = json::Owned::from_bytes(br#"{"items":{"lamp":{"lights":[{}],"layer":"lighting"}}}"#)
+        .unwrap();
+    let mut plan = json::Owned::from_bytes(
+        br#"{"layerLocks":{"lighting":true},"objects":[
+        {"catalogId":"lamp","id":"a"},{"catalogId":"lamp","id":"b"}]}"#,
+    )
+    .unwrap();
+    let items = plan.view().field(c"objects");
+    assert!(!unlocked_light(lib.view(), plan.view(), items.at(0)));
+    let target = LightTarget::capture(0, items.at(0));
+    assert!(target.matches(items));
+    plan.edit().unset(c"layerLocks");
+    assert!(unlocked_light(
+        lib.view(),
+        plan.view(),
+        plan.view().field(c"objects").at(0)
+    ));
+    plan.edit().field(c"objects").at(0).set_number(c"width", 2.);
+    assert!(!target.matches(plan.view().field(c"objects")));
+    plan.edit().field(c"objects").remove(0);
+    assert!(!target.matches(plan.view().field(c"objects")));
+}
+
+#[test]
+fn brightness_requires_a_whole_percentage_in_range() {
+    let parse = |s: &str| brightness_value(&s.encode_utf16().collect::<Vec<_>>());
+    for bad in ["", "-1", " 4", "1.0", "1001", "9x", "999999999999999999"] {
+        assert_eq!(parse(bad), None);
+    }
+    assert_eq!(parse("0000"), Some(0));
+    assert_eq!(parse("067"), Some(67));
+    assert_eq!(parse("1000"), Some(1000));
 }
