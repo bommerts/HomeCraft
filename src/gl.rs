@@ -161,6 +161,17 @@ struct Device {
     _surface: Option<Rc<RefCell<MemorySurface>>>,
 }
 
+impl Device {
+    fn bitmap(surface: Rc<RefCell<MemorySurface>>) -> Option<Self> {
+        let dc = NonNull::new(surface.try_borrow().ok()?.dc())?;
+        Some(Self {
+            dc,
+            window: None,
+            _surface: Some(surface),
+        })
+    }
+}
+
 impl Drop for Device {
     fn drop(&mut self) {
         if let Some(window) = self.window {
@@ -805,12 +816,7 @@ impl CameraTarget {
     fn begin(&self) -> Option<Frame> {
         {
             let access = Access::begin(Activity::Switching)?;
-            let dc = NonNull::new(self.surface.borrow().dc())?;
-            let device = Device {
-                dc,
-                window: None,
-                _surface: Some(self.surface.clone()),
-            };
+            let device = Device::bitmap(self.surface.clone())?;
             if !initialize(device, true, &access) {
                 return None;
             }
@@ -1385,12 +1391,39 @@ pub(crate) fn upload_bgra(
     }
 }
 
+/// The application creates and destroys WGL contexts on one editor
+/// thread. Independent test editors must not run competing bitmap
+/// contexts in the process-wide Windows software driver.
+#[cfg(test)]
+fn with_bitmap_editor(side: i32, run: impl FnOnce()) {
+    static DRIVER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _driver = DRIVER.lock().unwrap_or_else(|err| err.into_inner());
+    with_test_editor(|| {
+        let surface = Rc::new(RefCell::new(MemorySurface::dib(side, side).unwrap()));
+        let device = Device::bitmap(surface.clone()).unwrap();
+        {
+            let access = Access::begin(Activity::Switching).unwrap();
+            assert!(initialize(device, true, &access));
+        }
+        struct Release;
+        impl Drop for Release {
+            fn drop(&mut self) {
+                release_gl();
+            }
+        }
+        let release = Release;
+        assert_eq!(Binding::capture().dc, surface.borrow().dc());
+        run();
+        std::mem::drop(release);
+        assert!(active().is_none());
+        assert!(wglGetCurrentContext().is_null());
+        assert_eq!(Rc::strong_count(&surface), 1);
+    });
+}
+
 #[test]
 fn overlays_restore_the_incoming_view_and_reject_nested_draws() {
-    with_test_editor(|| {
-        let surface = MemorySurface::dib(32, 32).unwrap();
-        // SAFETY: this test keeps the private bitmap DC alive until release.
-        assert!(unsafe { init_gl(surface.dc(), true) });
+    with_bitmap_editor(32, || {
         let frame = Frame::begin().unwrap();
         glMatrixMode(5888);
         glTranslated(4., 9., 3.);
@@ -1434,10 +1467,7 @@ fn overlays_restore_the_incoming_view_and_reject_nested_draws() {
 
 #[test]
 fn a_full_projection_stack_cannot_pop_the_callers_matrix() {
-    with_test_editor(|| {
-        let surface = MemorySurface::dib(12, 12).unwrap();
-        // SAFETY: the bitmap outlives the context.
-        assert!(unsafe { init_gl(surface.dc(), true) });
+    with_bitmap_editor(12, || {
         glMatrixMode(5889);
         let mut pushed = 0;
         while Stack::Projection.space() {
@@ -1471,10 +1501,7 @@ fn a_full_projection_stack_cannot_pop_the_callers_matrix() {
 
 #[test]
 fn only_successful_uploads_transfer_texture_ownership_to_the_scene() {
-    with_test_editor(|| {
-        let surface = MemorySurface::dib(32, 32).unwrap();
-        // SAFETY: our bitmap DC stays live until release_gl.
-        assert!(unsafe { init_gl(surface.dc(), true) });
+    with_bitmap_editor(32, || {
         {
             let frame = Frame::begin().unwrap();
             let mut data = [0xff123456; 4];
@@ -1579,12 +1606,8 @@ fn frame_and_transfer_reentry_is_rejected_and_unwind_restores_access() {
 
 #[test]
 fn bitmap_context_stays_current_through_nested_release_and_failed_camera() {
-    with_test_editor(|| {
-        let surface = MemorySurface::dib(32, 32).unwrap();
-        // SAFETY: this test owns the DC until the final release_gl.
-        assert!(unsafe { init_gl(surface.dc(), true) });
+    with_bitmap_editor(32, || {
         let screen = Binding::capture();
-        assert_eq!(screen.dc, surface.dc());
         assert!(!screen.rc.is_null());
         let texture = new_texture();
         assert_ne!(texture, 0);
