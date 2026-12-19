@@ -814,6 +814,21 @@ impl<'a> FrameMember<'a> {
         Self::decode(plan, item).filter(Self::valid)
     }
 
+    fn follow(&mut self, library: PlanRef<'_>, plan: PlanRef<'_>) {
+        if self.parent.is_null() {
+            if let Some(name) = follow_member(
+                library,
+                plan,
+                self.level,
+                &mut self.geometry,
+                self.role,
+                self.item.text(c"follow"),
+            ) {
+                self.role = name;
+            }
+        }
+    }
+
     // Legacy callers borrow the strings and rows only until the next
     // drawing change. Keep native fields out of the calculations above.
     pub(crate) fn native(&self) -> Timber {
@@ -883,7 +898,7 @@ pub(crate) struct MemberRecord {
 }
 
 impl MemberRecord {
-    fn read(
+    pub(crate) fn read(
         m: &Timber,
         level: PlanRef<'_>,
         parent: PlanRef<'_>,
@@ -1259,8 +1274,10 @@ impl<'a> FrameParts<'a> {
                 // SAFETY: generated owners are null or live rows of plan.
                 live_in_plan(plan, m.group, unsafe { PlanRef::from_raw(m.parent) })
             });
+            // SAFETY: generation holds the active scene's catalog.
+            let library = unsafe { PlanRef::from_raw(scene_library().data) };
             for item in plan.field(c"framingMembers").children() {
-                let Some(member) = FrameMember::read(plan, item) else {
+                let Some(mut member) = FrameMember::read(plan, item) else {
                     continue;
                 };
                 let group = member.geometry.group;
@@ -1269,12 +1286,8 @@ impl<'a> FrameParts<'a> {
                 {
                     continue;
                 }
-                let mut m = member.native();
-                if member.parent.is_null() {
-                    // SAFETY: only the local copy is adjusted for the drawing.
-                    unsafe { drawn_timber(p, &raw mut m, item.as_ptr().cast_mut()) }
-                }
-                f.add(m);
+                member.follow(library, plan);
+                f.add(member.native());
             }
             for l in levels.children() {
                 if level.is_none_or(|wanted| wanted == l.id()) {
@@ -2033,119 +2046,160 @@ pub unsafe extern "C" fn frame_overlay(enable: bool) {
     PREVIOUS.set(Some((doc.instance, previous)));
 }
 
-unsafe fn show_framing_layer() {
-    let over: *mut Json = visibility(plan(), false);
-    setbool(over, c"framing".as_ptr().cast_mut(), true);
-    setbool(over, c"framing-lines".as_ptr().cast_mut(), true);
+pub(crate) fn framing_line_name(command: i32) -> Option<&'static CStr> {
+    match command {
+        FRAME_BLOCK => Some(c"blocking"),
+        FRAME_BEARING => Some(c"bearing-line"),
+        FRAME_DIRECTION => Some(c"joist-direction"),
+        FRAME_TRUSS => Some(c"roof-truss"),
+        FRAME_FLOOR_TRUSS => Some(c"floor-truss"),
+        FRAME_GIRDER => Some(c"girder-truss"),
+        FRAME_REF => Some(c"reference-marker"),
+        _ => None,
+    }
 }
 
 #[no_mangle]
 pub extern "C" fn frame_line_kind(cmd: i32) -> *mut i8 {
-    'cases1: {
-        match cmd {
-            FRAME_BLOCK => {
-                return c"blocking".as_ptr().cast_mut();
-            }
-            FRAME_BEARING => {
-                return c"bearing-line".as_ptr().cast_mut();
-            }
-            FRAME_DIRECTION => {
-                return c"joist-direction".as_ptr().cast_mut();
-            }
-            FRAME_TRUSS => {
-                return c"roof-truss".as_ptr().cast_mut();
-            }
-            FRAME_FLOOR_TRUSS => {
-                return c"floor-truss".as_ptr().cast_mut();
-            }
-            FRAME_GIRDER => {
-                return c"girder-truss".as_ptr().cast_mut();
-            }
-            FRAME_REF => {
-                return c"reference-marker".as_ptr().cast_mut();
-            }
-            _ => {
-                return null_mut::<i8>();
-            }
-        }
+    framing_line_name(cmd).map_or(null_mut(), |kind| kind.as_ptr().cast_mut())
+}
+
+pub(crate) fn framing_layer_for(line: PlanRef<'_>) -> &'static CStr {
+    if matches!(
+        line.text(c"kind").to_bytes(),
+        b"bearing-line" | b"joist-direction" | b"reference-marker"
+    ) {
+        c"framing-lines"
+    } else {
+        c"framing"
     }
 }
 
+/// # Safety
+/// The line is null or readable. The layer name has static storage.
 #[no_mangle]
 pub unsafe extern "C" fn framing_line_layer(line: *mut Json) -> *mut i8 {
-    let line = PlanRef::from_raw(line);
-
-    return if (line.is(c"kind", c"bearing-line") as i32) != 0
-        || (line.is(c"kind", c"joist-direction") as i32) != 0
-        || (line.is(c"kind", c"reference-marker") as i32) != 0
-    {
-        c"framing-lines".as_ptr().cast_mut()
-    } else {
-        c"framing".as_ptr().cast_mut()
-    };
+    framing_layer_for(unsafe { PlanRef::from_raw(line) })
+        .as_ptr()
+        .cast_mut()
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn frame_draw(a: V, b: V) -> bool {
-    let kind: i32 = app().variant.get();
-    if kind < FRAME_JOIST || kind > FRAME_REF {
+fn add_framing(
+    mut plan: PlanEdit<'_>,
+    library: PlanRef<'_>,
+    floor: i32,
+    kind: i32,
+    a: V,
+    b: V,
+) -> bool {
+    let level = plan.view().field(c"levels").at(floor);
+    if level.is_null() {
         return false;
     }
-    if kind != FRAME_REF && dist(a, b) < 6.0f64 {
-        return true;
-    }
-    let p: *mut Json = plan();
-    let name: *mut i8 = frame_line_kind(kind);
-    if !name.is_null() {
-        let mut line: *mut Json = null_mut::<Json>();
-        let lines: *mut Json = get(p, c"framingLines".as_ptr().cast_mut());
-        if kind == FRAME_REF {
-            {
-                let mut i: i32 = 0;
-                'cycle1: while i < count(lines) {
-                    if (is(at(lines, i), c"kind".as_ptr().cast_mut(), name) as i32) != 0
-                        && (is(at(lines, i), c"levelId".as_ptr().cast_mut(), level_id()) as i32)
-                            != 0
-                    {
-                        line = at(lines, i);
-                        break 'cycle1;
-                    }
-                    i += 1;
-                }
-            }
-        }
-        if line.is_null() {
-            line = create(p, c"framingLines".as_ptr().cast_mut(), level_id());
-        }
-        setstr(line, c"kind".as_ptr().cast_mut(), name);
-        setpt(line, c"a".as_ptr().cast_mut(), a);
-        setpt(line, c"b".as_ptr().cast_mut(), b);
-        if kind == FRAME_GIRDER {
-            setnum(line, c"plies".as_ptr().cast_mut(), 2.0f64);
-        }
-        setbool(
-            visibility(p, false),
-            c"framing-lines".as_ptr().cast_mut(),
-            true,
-        );
-    } else if draw_member(p, floor_data(), kind, a, b).is_null() {
-        notice(if kind == FRAME_BEAM || kind == FRAME_RAFTER {
-            wide_ptr!("Draw the member within a roof plane.")
+    if let Some(name) = framing_line_name(kind) {
+        let id = level.id().to_owned();
+        let existing = if kind == FRAME_REF {
+            plan.view()
+                .field(c"framingLines")
+                .children()
+                .position(|o| o.is(c"kind", name) && o.is(c"levelId", &id))
         } else {
-            wide_ptr!("The plan cannot store another framing member.")
-        });
-        return true;
+            None
+        };
+        if !matches!(plan.view().field(c"framingLines").kind(), NIL | ARRAY) {
+            return false;
+        }
+        let mut rows = plan.require_array(c"framingLines");
+        let mut line = if let Some(index) = existing {
+            rows.at(index as i32)
+        } else {
+            let mut row = rows.append_object();
+            row.set_text(c"id", &entity_name(b'f'));
+            row.set_text(c"levelId", &id);
+            row
+        };
+        line.set_text(c"kind", name);
+        line.set_point(c"a", a);
+        line.set_point(c"b", b);
+        if kind == FRAME_GIRDER {
+            line.set_number(c"plies", 2.)
+        }
+    } else {
+        let Some(member) = DrawnMember::new(library, plan.view(), level, kind, a, b) else {
+            return false;
+        };
+        if member.append(plan.reborrow()).is_none() {
+            return false;
+        }
     }
-    if kind != FRAME_REF && kind != FRAME_DIRECTION && kind != FRAME_BEARING {
-        show_framing_layer();
+    let current = plan.view().text(c"activeLayerSet");
+    let index = plan
+        .view()
+        .field(c"layerSets")
+        .children()
+        .position(|set| set.is(c"id", current));
+    if let Some(index) = index {
+        let mut layers = plan
+            .into_field(c"layerSets")
+            .into_at(index as i32)
+            .into_field(c"overrides");
+        // For a line the overrides are created in line-first order.
+        if framing_line_name(kind).is_some() {
+            layers.set_flag(c"framing-lines", true)
+        }
+        if !matches!(kind, FRAME_REF | FRAME_DIRECTION | FRAME_BEARING) {
+            layers.set_flag(c"framing", true);
+            layers.set_flag(c"framing-lines", true);
+        }
     }
-    changed(true);
-    return true;
+    true
 }
 
+/// # Safety
+/// The editor has an active editable drawing on this thread.
+#[no_mangle]
+pub unsafe extern "C" fn frame_draw(a: V, b: V) -> bool {
+    if !on_editor_thread() {
+        return false;
+    }
+    let kind = app().variant.get();
+    if !(FRAME_JOIST..=FRAME_REF).contains(&kind) {
+        return false;
+    }
+    if kind != FRAME_REF && dist(a, b) < 6. {
+        return true;
+    }
+    // SAFETY: the editor exclusively owns the drawing during insertion.
+    // All borrows end before the notification or error prompt can reenter.
+    let added = unsafe {
+        add_framing(
+            PlanEdit::from_raw(plan()),
+            PlanRef::from_raw(scene_library().data),
+            app().level.get(),
+            kind,
+            a,
+            b,
+        )
+    };
+    if added {
+        unsafe { changed(true) }
+    } else {
+        unsafe {
+            notice(if kind == FRAME_BEAM || kind == FRAME_RAFTER {
+                wide_ptr!("Draw the member within a roof plane.")
+            } else {
+                wide_ptr!("The plan cannot store another framing member.")
+            })
+        }
+    }
+    true
+}
+
+/// # Safety
+/// The same editor requirements apply as for frame_draw.
 #[no_mangle]
 pub unsafe extern "C" fn frame_click(pos: V) -> bool {
-    return app().variant.get() == FRAME_REF && (frame_draw(pos, pos) as i32) != 0;
+    on_editor_thread() && app().variant.get() == FRAME_REF && unsafe { frame_draw(pos, pos) }
 }
 
 /* Turning off auto rebuild captures the current model for every owner.
@@ -5749,4 +5803,54 @@ fn automatic_and_unrecognized_stock_are_distinct() {
             name
         );
     }
+}
+
+#[test]
+fn framing_reference_updates_only_the_marker_on_its_floor() {
+    let mut model=json::Owned::from_bytes(br#"{"levels":[{"id":"a"},{"id":"b"}],"activeLayerSet":"one","layerSets":[{"id":"one","overrides":{}},{"id":"two","overrides":{}}]}"#).unwrap();
+    for (i, x) in [(0, 2.), (1, 3.), (0, 4.)] {
+        assert!(add_framing(
+            model.edit(),
+            PlanRef::empty(),
+            i,
+            FRAME_REF,
+            v(x, 1.),
+            v(x, 1.)
+        ));
+    }
+    let rows = model.view().field(c"framingLines");
+    assert_eq!(rows.count(), 2);
+    assert_eq!(rows.at(0).point(c"a").x, 4.);
+    assert_eq!(rows.at(1).point(c"a").x, 3.);
+    let layers = view_layers(model.view(), false);
+    assert!(layers.flag(c"framing-lines"));
+    assert!(!layers.flag(c"framing"));
+    let before = model.view().stamp(0);
+    assert!(!add_framing(
+        model.edit(),
+        PlanRef::empty(),
+        1,
+        FRAME_BEAM,
+        v(12., 8.),
+        v(52., 30.)
+    ));
+    assert_eq!(before, model.view().stamp(0));
+    assert!(add_framing(
+        model.edit(),
+        PlanRef::empty(),
+        1,
+        FRAME_GENERAL,
+        v(12., 8.),
+        v(52., 30.)
+    ));
+    assert!(view_layers(model.view(), false).flag(c"framing"));
+    assert_eq!(
+        model
+            .view()
+            .field(c"layerSets")
+            .at(1)
+            .field(c"overrides")
+            .count(),
+        0
+    );
 }

@@ -9800,31 +9800,38 @@ unsafe fn framing_arrow(d: *mut Draw, a: V, b: V, text0: &std::ffi::CStr, group:
     );
 }
 
-unsafe fn frame_line_plan(d: *mut Draw, line: *mut Json, labels: bool) {
-    let a: V = pt(line, c"a".as_ptr().cast_mut());
-    let b: V = pt(line, c"b".as_ptr().cast_mut());
-    let mut ink: u32 = rgb(3108767u32);
-    if is(
-        line,
-        c"kind".as_ptr().cast_mut(),
-        c"reference-marker".as_ptr().cast_mut(),
-    ) {
-        let mut q: [V; 18] = [V::default(); 18];
-        let radius: f64 = fmax(5.0f64, 4.0f64 / tool_zoom());
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[V; 18]>() / size_of::<V>()) as i32)) {
-                q[i as usize] = add(
-                    a,
-                    rotate(
-                        v(radius, 0.0f64),
-                        ((((i * 2) as f64) * 3.141592653589793f64)
-                            / (((size_of::<[V; 18]>() / size_of::<V>()) as i32) as f64)),
-                    ),
-                );
-                i += 1;
-            }
+enum FrameSymbol {
+    Reference,
+    Direction(std::ffi::CString),
+    Line(&'static std::ffi::CStr),
+}
+
+impl FrameSymbol {
+    fn read(kind: &std::ffi::CStr, line: PlanRef<'_>, defaults: JoistDefaults) -> Self {
+        match kind.to_bytes() {
+            b"reference-marker" => Self::Reference,
+            b"joist-direction" => Self::Direction(defaults.label(line)),
+            b"bearing-line" => Self::Line(c"BEARING LINE"),
+            b"floor-truss" => Self::Line(c"FLOOR TRUSS"),
+            b"roof-truss" => Self::Line(c"ROOF TRUSS"),
+            b"girder-truss" => Self::Line(c"GIRDER TRUSS"),
+            _ => Self::Line(c"BLOCKING"),
         }
+    }
+}
+
+/// # Safety
+/// The plan canvas and palette are live for the synchronous drawing calls.
+unsafe fn frame_line_plan(d: *mut Draw, symbol: FrameSymbol, a: V, b: V, labels: bool) {
+    let mut ink = rgb(3108767);
+    if matches!(symbol, FrameSymbol::Reference) {
+        let radius = fmax(5., 4. / tool_zoom());
+        let q: [V; 18] = std::array::from_fn(|i| {
+            add(
+                a,
+                rotate(v(radius, 0.), (i * 2) as f64 * std::f64::consts::PI / 18.),
+            )
+        });
         path(d, &q, true, ink, rgb(15068660u32), 1);
         segment(
             d,
@@ -9858,61 +9865,19 @@ unsafe fn frame_line_plan(d: *mut Draw, line: *mut Json, labels: bool) {
     if dist(a, b) < 0.5f64 {
         return;
     }
-    if is(
-        line,
-        c"kind".as_ptr().cast_mut(),
-        c"joist-direction".as_ptr().cast_mut(),
-    ) {
-        let label = JoistDefaults::read(PlanRef::from_raw(plan()), app().level.get())
-            .label(PlanRef::from_raw(line));
-        framing_arrow(d, a, b, if labels { &label } else { c"" }, FRAME_FLOOR, ink);
-        return;
-    }
-    let bearing: bool = is(
-        line,
-        c"kind".as_ptr().cast_mut(),
-        c"bearing-line".as_ptr().cast_mut(),
-    );
-    if !bearing {
-        ink = rgb(7226144u32);
+    let title = match symbol {
+        FrameSymbol::Direction(label) => {
+            framing_arrow(d, a, b, if labels { &label } else { c"" }, FRAME_FLOOR, ink);
+            return;
+        }
+        FrameSymbol::Reference => return,
+        FrameSymbol::Line(title) => title,
+    };
+    if title != c"BEARING LINE" {
+        ink = rgb(7226144)
     }
     dashed(d, a, b, ink);
     if labels {
-        let title: *mut i8 = if (bearing as i32) != 0 {
-            c"BEARING LINE".as_ptr().cast_mut()
-        } else {
-            (if (is(
-                line,
-                c"kind".as_ptr().cast_mut(),
-                c"floor-truss".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                c"FLOOR TRUSS".as_ptr().cast_mut()
-            } else {
-                (if (is(
-                    line,
-                    c"kind".as_ptr().cast_mut(),
-                    c"roof-truss".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                {
-                    c"ROOF TRUSS".as_ptr().cast_mut()
-                } else {
-                    (if (is(
-                        line,
-                        c"kind".as_ptr().cast_mut(),
-                        c"girder-truss".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    {
-                        c"GIRDER TRUSS".as_ptr().cast_mut()
-                    } else {
-                        c"BLOCKING".as_ptr().cast_mut()
-                    })
-                })
-            })
-        };
         let angle: f64 = upright_angle(sub(b, a));
         let size: i32 = px(clamp(5.0f64 * tool_zoom(), 10.0f64, 32.0f64));
         rotated_caption(
@@ -9921,7 +9886,7 @@ unsafe fn frame_line_plan(d: *mut Draw, line: *mut Json, labels: bool) {
                 mul(add(a, b), 0.5f64),
                 rotate(v(0.0f64, (-size as f64) / tool_zoom()), angle),
             ),
-            title,
+            title.as_ptr().cast_mut(),
             size,
             ink,
             angle,
@@ -9998,7 +9963,6 @@ unsafe fn member_label(d: *mut Draw, member: BuiltMember<'_>) {
 
 unsafe fn framing_plan(d: *mut Draw) {
     let p: *mut Json = plan();
-    let lines: *mut Json = get(p, c"framingLines".as_ptr().cast_mut());
     let labels: bool = visible(p, c"framing-labels".as_ptr().cast_mut(), false);
     if (visible(p, c"framing".as_ptr().cast_mut(), false) as i32) != 0
         || (labels as i32) != 0
@@ -10129,26 +10093,20 @@ unsafe fn framing_plan(d: *mut Draw) {
             }
         }
     }
-    {
-        let mut j: i32 = 0;
-        'cycle6: while j < count(lines) {
-            {
-                let line: *mut Json = at(lines, j);
-                if !here(line) || !object_visible(p, line, framing_line_layer(line), false) {
-                    {
-                        j += 1;
-                        continue 'cycle6;
-                    }
-                }
-                owner(d, line);
-                frame_line_plan(
-                    d,
-                    line,
-                    (labels as i32) != 0 || !visible(p, c"framing".as_ptr().cast_mut(), false),
-                );
-            }
-            j += 1;
+    let plan = PlanRef::from_raw(p);
+    let floor = app().level.get();
+    let level = plan.field(c"levels").at(floor);
+    let defaults = JoistDefaults::read(plan, floor);
+    let show = labels || !layer_visible(plan, c"framing", false);
+    for line in plan.field(c"framingLines").children() {
+        if !line.is(c"levelId", level.id())
+            || !item_visible(plan, c"framingLines", line, framing_layer_for(line), false)
+        {
+            continue;
         }
+        let symbol = FrameSymbol::read(line.text(c"kind"), line, defaults);
+        owner(d, line.as_ptr().cast_mut());
+        frame_line_plan(d, symbol, line.point(c"a"), line.point(c"b"), show);
     }
     owner(d, null_mut::<Json>());
 }
@@ -15153,21 +15111,10 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         && app().drag.get() == 0
         && app().edit_mode.get() == 0
     {
-        let marker: *mut Json = node(OBJECT);
-        setstr(
-            marker,
-            c"kind".as_ptr().cast_mut(),
-            c"reference-marker".as_ptr().cast_mut(),
-        );
-        setpt(
-            marker,
-            c"a".as_ptr().cast_mut(),
-            snap_position(app().mouse.get(), false, keydown(17), keydown(83), false),
-        );
+        let point = snap_position(app().mouse.get(), false, keydown(17), keydown(83), false);
         d.selected = true;
-        frame_line_plan(&raw mut d, marker, true);
+        frame_line_plan(&raw mut d, FrameSymbol::Reference, point, point, true);
         d.selected = false;
-        drop(marker);
     } else if app().variant.get() == WALL_REGION
         && app().edit_mode.get() == 0
         && !app().chorded.get()
@@ -15860,34 +15807,25 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 segment(&raw mut d, a, b, PALETTE.get().line, 1);
             }
         } else if frame_tool() {
-            let kind: *mut i8 = frame_line_kind(app().variant.get());
-            if !kind.is_null() {
-                let line: *mut Json = node(OBJECT);
-                setstr(line, c"kind".as_ptr().cast_mut(), kind);
-                setpt(line, c"a".as_ptr().cast_mut(), a);
-                setpt(line, c"b".as_ptr().cast_mut(), b);
+            if let Some(kind) = framing_line_name(app().variant.get()) {
+                let defaults = JoistDefaults::read(PlanRef::from_raw(plan()), app().level.get());
+                let symbol = FrameSymbol::read(kind, PlanRef::empty(), defaults);
                 d.selected = true;
-                frame_line_plan(&raw mut d, line, true);
+                frame_line_plan(&raw mut d, symbol, a, b, true);
                 d.selected = false;
-                drop(line);
             } else if dist(a, b) > 0.01f64 {
-                let width: f64 = if app().variant.get() == FRAME_BEAM {
-                    (1.5f64
-                        * number(
-                            settings(plan()),
-                            c"roofBeamPlies".as_ptr().cast_mut(),
-                            2.0f64,
-                        ))
+                let width = if app().variant.get() == FRAME_BEAM {
+                    1.5 * PlanRef::from_raw(plan())
+                        .settings()
+                        .number(c"roofBeamPlies", 2.)
                 } else {
-                    1.5f64
+                    1.5
                 };
-                let mut q: [V; 4] = [V::default(); 4];
-                footprint(
-                    mul(add(a, b), 0.5f64),
+                let q = footprint_points(
+                    mul(add(a, b), 0.5),
                     atan2(b.y - a.y, b.x - a.x),
                     dist(a, b),
                     width,
-                    &raw mut q as *mut V,
                 );
                 path(
                     &raw mut d,

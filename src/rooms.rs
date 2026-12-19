@@ -91,10 +91,10 @@ impl<'a> FaceView<'a> {
     fn stretches(self, boundary: &'a [i32]) -> impl Iterator<Item = &'a Stretch> {
         boundary
             .iter()
-            .filter_map(move |&k| self.edges.get(usize::try_from(k / 2).ok()?))
+            .filter_map(move |&k| self.edges.get(usize::try_from(k).ok()? / 2))
     }
 
-    fn boundary(self, index: i32) -> impl Iterator<Item = &'a Stretch> {
+    pub(crate) fn boundary(self, index: i32) -> impl Iterator<Item = &'a Stretch> {
         self.stretches(self.boundary_edges(index))
     }
 }
@@ -1098,7 +1098,15 @@ pub(crate) fn detected_ceiling(
     index: i32,
     fallback: f64,
 ) -> f64 {
-    let faces = FaceView::detected(graph);
+    ceiling_for_room(plan, FaceView::detected(graph), index, fallback)
+}
+
+pub(crate) fn ceiling_for_room(
+    plan: PlanRef<'_>,
+    faces: FaceView<'_>,
+    index: i32,
+    fallback: f64,
+) -> f64 {
     let Some(room) = faces.room(index) else {
         return fallback;
     };

@@ -5,7 +5,7 @@ pub unsafe extern "C" fn group_layer(mut group: *mut i8, o: *mut Json) -> *mut i
         return c"cad-import".as_ptr().cast_mut();
     }
     if strcmp(group, c"framingLines".as_ptr().cast_mut()) == 0 {
-        return framing_line_layer(o);
+        return framing_layer_for(PlanRef::from_raw(o)).as_ptr().cast_mut();
     }
     if strcmp(group, c"walls".as_ptr().cast_mut()) == 0 {
         if is(
