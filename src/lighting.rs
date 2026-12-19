@@ -2350,39 +2350,6 @@ pub unsafe extern "C" fn append_light_fields(
 /// # Safety
 /// The active editor owns the live drawing and the modal parent window.
 /// The item is used as an identity only and is resolved after inspection.
-unsafe fn inspect_light(owner: *mut c_void, o: *mut Json) -> bool {
-    let drawing = unsafe { PlanRef::from_raw(plan()) };
-    let Some(target) = DrawingRow::capture(drawing, c"objects", o) else {
-        return false;
-    };
-    let item = drawing.field(c"objects").resolve_child(o);
-    let mut fields = InspectorFields::default();
-    let lib = unsafe { PlanRef::from_raw(scene_library().data) };
-    let Some(page) = LightPage::add(&mut fields, lib, drawing, item, app().lights_mode.get())
-    else {
-        return false;
-    };
-    let mut draft = json::Owned::empty_object();
-    if !unsafe {
-        LightPage::show(
-            Some(page),
-            owner,
-            wide_str!("Light Data"),
-            fields,
-            &mut draft,
-            None,
-        )
-    } {
-        return false;
-    }
-    let current = unsafe { PlanEdit::from_raw(plan()) };
-    let Some(index) = target.locate(current.view()) else {
-        return false;
-    };
-    FixtureChange::read(draft.view()).apply(current, index);
-    true
-}
-
 fn unique_set_name(sets: PlanRef<'_>, base: &CStr, capacity: usize) -> CString {
     let mut name = bounded_label(&[base], capacity.saturating_sub(1));
     let truncated = bounded_label(&[base], capacity.saturating_sub(16));
@@ -2776,606 +2743,649 @@ unsafe fn lighting_options(
     Some((mode, draft))
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
 struct LightRow {
-    pub o: *mut Json,
-    pub before: *mut Json,
-    pub name: *mut i8,
-    pub room: *mut i8,
-    pub level: i32,
-    pub show: i32,
-}
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct LightEdit {
-    pub sets: *mut Json,
-    pub active: *mut Json,
-    pub preferences: *mut Json,
-    pub mode: i32,
-    pub n: i32,
-    pub updating: bool,
-    pub dirty: bool,
-    pub prefs_changed: bool,
-    pub rows: *mut LightRow,
-    pub edit: *mut c_void,
-    pub row: i32,
-    pub col: i32,
-    pub initial: i32,
-    pub maximum: i32,
-    pub layout: DialogLayout,
+    target: LightTarget,
+    before: Option<json::Owned>,
+    name: CString,
+    room: CString,
+    floor: CString,
+    level: i32,
 }
 
-// Back up just the editable fields. Rendering can use the live values without a second plan.
-
-unsafe fn start_lights(e: *mut LightEdit) {
-    let p: *mut Json = plan();
-    let items: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    (*e).sets = copy(get(p, c"lightSets".as_ptr().cast_mut()));
-    (*e).preferences = copy(light_prefs());
-    (*e).active = copy(get(
-        get(settings(p), c"electrical".as_ptr().cast_mut()),
-        c"lightSet".as_ptr().cast_mut(),
-    ));
-    (*e).mode = app().lights_mode.get();
-    {
-        let mut i: i32 = 0;
-        while i < count(items) {
-            if has_lights(at(items, i)) {
-                (*e).n += 1;
+fn light_rows(lib: PlanRef<'_>, plan: PlanRef<'_>) -> Vec<LightRow> {
+    let items = plan.field(c"objects");
+    let mut rows: Vec<_> = (0..items.count())
+        .filter_map(|index| {
+            let item = items.at(index);
+            if !provides_light(lib, item) {
+                return None;
             }
-            i += 1;
-        }
-    }
-    (*e).rows = (resize(
-        null_mut::<c_void>(),
-        (((*e).n as usize) * size_of::<LightRow>()),
-    ) as *mut LightRow);
-    let mut k: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(items) {
+            let name = [
+                item.text(c"label"),
+                catalog_definition(lib, item).text(c"name"),
+            ]
+            .into_iter()
+            .find(|name| !name.is_empty())
+            .unwrap_or(c"Light");
+            Some(LightRow {
+                target: LightTarget::capture(index, item),
+                before: item.field(c"props").duplicate(),
+                name: name.to_owned(),
+                room: c"Outside".to_owned(),
+                floor: CString::default(),
+                level: -1,
+            })
+        })
+        .collect();
+    let profiles = RoomProfiles::new(lib, lib, plan);
+    let tags = plan.field(c"roomTags");
+    for (i, level) in plan.field(c"levels").children().enumerate() {
+        let mut rooms = None;
+        for row in &mut rows {
+            let item = items.at(row.target.index);
+            if row.level >= 0 || !item.is(c"levelId", level.id()) {
+                continue;
+            }
+            let rooms = rooms.get_or_insert_with(|| DetectedFaces::new(plan, level.id()));
+            if let Some(room) = rooms
+                .room_at(item.xy())
+                .and_then(|index| rooms.rooms().get(index))
             {
-                let o: *mut Json = at(items, i);
-                if !has_lights(o) {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let mut name: *mut i8 = text(o, c"label".as_ptr().cast_mut());
-                if (*name) == 0 {
-                    name = text(definition(scene_library(), o), c"name".as_ptr().cast_mut());
-                }
-                (*(*e).rows.offset({
-                    let old = k;
-                    k += 1;
-                    old
-                } as isize)) = LightRow {
-                    o: o,
-                    before: copy(get(o, c"props".as_ptr().cast_mut())),
-                    name: if (*name as i32) != 0 {
-                        name
-                    } else {
-                        c"Light".as_ptr().cast_mut()
-                    },
-                    room: c"Outside".as_ptr().cast_mut(),
-                    level: -1i32,
-                    show: 0,
-                };
+                row.room = profiles.room_name(tags.resolve_child(room.tag)).to_owned()
             }
-            i += 1;
+            row.floor = level.text(c"name").to_owned();
+            row.level = i as i32;
         }
     }
-    {
-        let mut i: i32 = 0;
-        while i < count(levels) {
-            {
-                let l: *mut Json = at(levels, i);
-                let mut ready: bool = false;
-                let mut f: Faces = Faces::default();
-                {
-                    let mut j: i32 = 0;
-                    'cycle4: while j < (*e).n {
-                        {
-                            let r: *mut LightRow = (*e).rows.offset(j as isize);
-                            if (*r).level >= 0 || !is((*r).o, c"levelId".as_ptr().cast_mut(), id(l))
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle4;
-                                }
-                            }
-                            if !ready {
-                                f = detect(p, id(l));
-                                ready = true;
-                            }
-                            let room: i32 = room_at(&raw mut f, xy((*r).o));
-                            if room >= 0 {
-                                (*r).room = room_name(
-                                    scene_library(),
-                                    p,
-                                    (*f.room.offset(room as isize)).tag,
-                                );
-                            }
-                            (*r).level = i;
-                        }
-                        j += 1;
-                    }
-                }
-                free_faces(&raw mut f);
-            }
-            i += 1;
+    crt_sort(&mut rows, |a, b| {
+        a.level
+            .cmp(&b.level)
+            .then_with(|| compare_names(&a.room, &b.room))
+            .then_with(|| compare_names(&a.name, &b.name))
+            .then_with(|| a.target.id.cmp(&b.target.id))
+    });
+    rows
+}
+
+#[derive(Clone, Copy)]
+struct LightCell {
+    state: LightState,
+    sources: i32,
+    lumens: u32,
+    shown: bool,
+}
+
+struct LightLine {
+    data: LightCell,
+    selected: bool,
+    labels: [Vec<u16>; 9],
+}
+
+fn light_text(value: &CStr) -> Vec<u16> {
+    let mut buf = [0; 512];
+    write_wide(&mut buf, value);
+    buf[..=wide_content(&buf).len()].to_vec()
+}
+
+fn light_label(label: &str) -> Vec<u16> {
+    label.encode_utf16().chain([0]).collect()
+}
+
+impl LightLine {
+    fn read(lib: PlanRef<'_>, set: PlanRef<'_>, row: &LightRow, item: PlanRef<'_>) -> Self {
+        let sources = fixture_sources(lib, item);
+        let list = sources.view();
+        let state = LightState::read(set, item);
+        let count = list.count();
+        let first = list.at(0);
+        let temp = first.num(c"kelvin");
+        let color = first.text(c"color");
+        let mut positions = 0;
+        let mut spots = 0;
+        let mut mixed = false;
+        for src in list.children() {
+            positions += i32::from(src.flag(c"showPosition"));
+            spots += i32::from(src.is(c"type", c"spot"));
+            mixed |= src.num(c"kelvin") != temp || src.text(c"color") != color;
         }
-    }
-    if (*e).n > 1 {
-        // SAFETY: the editor owns n initialized rows, with live labels and objects.
-        let rows = std::slice::from_raw_parts_mut((*e).rows, (*e).n as usize);
-        crt_sort(rows, |a, b| {
-            a.level
-                .cmp(&b.level)
-                .then_with(|| _stricmp(a.room, b.room).cmp(&0))
-                .then_with(|| _stricmp(a.name, b.name).cmp(&0))
-                .then_with(|| PlanRef::from_raw(a.o).id().cmp(PlanRef::from_raw(b.o).id()))
-        });
+        let kind = if spots == 0 {
+            "Point"
+        } else if spots == count {
+            "Spot"
+        } else {
+            "Point, spot"
+        };
+        let position = if positions == 0 {
+            "Off"
+        } else if positions == count {
+            "On"
+        } else {
+            "Mixed"
+        };
+        let color = if mixed {
+            light_label("Mixed")
+        } else if temp >= 1000. {
+            light_label(&format!("{temp:.0} K"))
+        } else {
+            light_text(color)
+        };
+        let lumens = source_total(list).round_ties_even() as u32;
+        Self {
+            data: LightCell {
+                state,
+                sources: count,
+                lumens,
+                shown: positions > 0 && positions == count,
+            },
+            selected: selected(item.as_ptr().cast_mut()),
+            labels: [
+                light_text(&row.name),
+                light_label(&count.to_string()),
+                light_text(&row.room),
+                light_text(&row.floor),
+                light_label(kind),
+                light_label(&format!("{lumens} lm")),
+                color,
+                light_label(&format!("{:.0}%", state.brightness * 100.)),
+                light_label(position),
+            ],
+        }
     }
 }
 
-unsafe fn restore_light_field(o: *mut Json, key: *mut i8, before: *mut Json, undo: bool) {
-    if !undo {
-        drop(before);
-    } else if !before.is_null() {
-        put(o, key, before);
+struct LightView {
+    lines: Vec<LightLine>,
+    sets: Vec<Vec<u16>>,
+    active: Option<i32>,
+    limit: u32,
+}
+
+impl LightView {
+    fn status(&self) -> Vec<u16> {
+        let lit = self.lines.iter().filter(|line| line.data.state.on).count();
+        let sources = self
+            .lines
+            .iter()
+            .map(|line| i64::from(line.data.sources))
+            .sum::<i64>();
+        light_label(&format!(
+            "{} fixtures, {sources} sources, {lit} on",
+            self.lines.len()
+        ))
+    }
+}
+
+fn restore_field(mut owner: PlanEdit<'_>, key: &CStr, before: Option<json::Owned>) {
+    if let Some(value) = before {
+        owner.replace(key, value)
     } else {
-        unset(o, key);
+        owner.unset(key)
     }
 }
 
-unsafe fn finish_lights(e: *mut LightEdit, ok: bool) {
-    let p: *mut Json = plan();
-    {
-        let mut i: i32 = 0;
-        while i < (*e).n {
-            restore_light_field(
-                (*(*e).rows.offset(i as isize)).o,
-                c"props".as_ptr().cast_mut(),
-                (*(*e).rows.offset(i as isize)).before,
-                !ok && ((*e).dirty as i32) != 0,
-            );
-            i += 1;
-        }
+fn show_positions(library: PlanRef<'_>, mut item: PlanEdit<'_>, show: bool) {
+    let mut sources = fixture_sources(library, item.view());
+    for i in 0..sources.view().count() {
+        sources.edit().at(i).set_flag(c"showPosition", show)
     }
-    free((*e).rows as *mut c_void);
-    restore_light_field(
-        p,
-        c"lightSets".as_ptr().cast_mut(),
-        (*e).sets,
-        !ok && ((*e).dirty as i32) != 0,
-    );
-    restore_light_field(
-        get(settings(p), c"electrical".as_ptr().cast_mut()),
-        c"lightSet".as_ptr().cast_mut(),
-        (*e).active,
-        !ok && ((*e).dirty as i32) != 0,
-    );
-    restore_light_field(
-        app().prefs.get(),
-        c"lighting".as_ptr().cast_mut(),
-        (*e).preferences,
-        !ok && ((*e).prefs_changed as i32) != 0,
-    );
-    if !ok {
-        app().lights_mode.set((*e).mode);
-    }
-    if (ok as i32) != 0 && ((*e).prefs_changed as i32) != 0 {
-        preferences_save();
-    }
-    if (ok as i32) != 0 && ((*e).dirty as i32) != 0 {
-        changed(true);
-    }
-    if ((*e).prefs_changed as i32) != 0 || ((*e).dirty as i32) != 0 {
-        app().rebuild.set(true);
-        redraw();
-        update_ui();
-    }
+    let mut props = item.ensure_object(c"props");
+    props.replace(c"lightSources", sources);
+    props.unset(c"lumens");
+    props.unset(c"kelvin");
 }
 
-unsafe fn changed_lights(e: *mut LightEdit, prefs: bool) {
-    if prefs {
-        (*e).prefs_changed = true;
-    } else {
-        (*e).dirty = true;
-    }
-    app().rebuild.set(true);
-    redraw();
-}
-
-unsafe fn light_on(h: *mut c_void, o: *mut Json, on: bool) {
-    let p: *mut Json = plan();
-    if IsDlgButtonChecked(h, 17) != 1u32 {
-        set_light_state(p, o, on as i32, -1i32 as f64);
+fn switch_light(mut plan: PlanEdit<'_>, index: i32, on: bool, all: bool) {
+    if !all {
+        update_light(plan, index, Some(on), None);
         return;
     }
-    setbool(
-        ensure(o, c"props".as_ptr().cast_mut(), OBJECT),
-        c"on".as_ptr().cast_mut(),
-        on,
-    );
-    let sets: *mut Json = get(p, c"lightSets".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(sets) {
-            setbool(
-                ensure(at(sets, i), c"on".as_ptr().cast_mut(), OBJECT),
-                id(o),
-                on,
-            );
-            i += 1;
-        }
+    let id = plan.view().field(c"objects").at(index).id().to_owned();
+    plan.field(c"objects")
+        .at(index)
+        .ensure_object(c"props")
+        .set_flag(c"on", on);
+    let mut sets = plan.field(c"lightSets");
+    for i in 0..sets.view().count() {
+        sets.at(i).ensure_object(c"on").set_flag(&id, on)
     }
 }
 
-unsafe fn light_buttons(h: *mut c_void, e: *mut LightEdit) {
-    let list: *mut c_void = GetDlgItem(h, 20);
-    let n: u32 = SendMessageW(list, (4096 + 50) as u32, 0u64, 0i64) as u32;
-    EnableWindow(GetDlgItem(h, 23), (n == 1u32) as i32);
-    EnableWindow(GetDlgItem(h, 24), (n > 0u32) as i32);
-    EnableWindow(GetDlgItem(h, 25), (n > 0u32) as i32);
-    let mut shown: bool = n > 0u32;
-    {
-        let mut i: i32 = -1i32;
-        'cycle1: while ({
-            let value = (SendMessageW(
-                list,
-                (4096 + 12) as u32,
-                i as u64,
-                (((((((2u64 & 65535u64) as u16) as u32)
-                    | ((((0u64 & 65535u64) as u16) as u32) << 16)) as i32) as u32)
-                    as i64),
-            ) as i32);
-            i = value;
-            value
-        } >= 0)
-        {
-            if (i < (*e).n && (*(*e).rows.offset(i as isize)).show != 1) {
-                shown = false;
-                break 'cycle1;
-            }
-        }
-    }
-    SetDlgItemTextW(
-        h,
-        25,
-        if (shown as i32) != 0 {
-            wide_ptr!("Hide position")
-        } else {
-            wide_ptr!("Show position")
-        },
-    );
+enum LightOperation {
+    Set(SetChange),
+    Reset,
+    Switch(Vec<usize>, bool, bool),
+    Power(Vec<usize>, LightState, bool),
+    Positions(Vec<usize>, bool),
+    Fixture(usize, FixtureChange, bool),
+    Level(usize, f64),
+    Color(usize, f64),
+    Output(usize, f64),
+    Options(i32, json::Owned),
+    Limit(u32),
 }
 
-const light_hint: &[u16; 97] = &[
-    67u16, 108, 105, 99, 107, 32, 105, 110, 116, 101, 110, 115, 105, 116, 121, 44, 32, 99, 111,
-    108, 111, 114, 44, 32, 98, 114, 105, 103, 104, 116, 110, 101, 115, 115, 32, 111, 114, 32, 112,
-    111, 115, 105, 116, 105, 111, 110, 32, 116, 111, 32, 101, 100, 105, 116, 46, 32, 68, 111, 117,
-    98, 108, 101, 45, 99, 108, 105, 99, 107, 32, 97, 32, 110, 97, 109, 101, 32, 116, 111, 32, 97,
-    100, 106, 117, 115, 116, 32, 105, 116, 115, 32, 108, 105, 103, 104, 116, 46, 0,
-];
-unsafe fn fill_lights(h: *mut c_void, e: *mut LightEdit, initial: bool) {
-    (*e).updating = true;
-    let p: *mut Json = plan();
-    let sets: *mut Json = get(p, c"lightSets".as_ptr().cast_mut());
-    let set: *mut Json = active_set(p);
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let list: *mut c_void = GetDlgItem(h, 20);
-    let combo: *mut c_void = GetDlgItem(h, 10);
-    let mut value: [u16; 512] = [0; 512];
-    ((SendMessageW(combo, 331u32, 0u64, 0i64) as u32) as i32);
-    ((SendMessageW(
-        combo,
-        323u32,
-        0u64,
-        wide_ptr!("Automatic (default set)") as i64,
-    ) as u32) as i32);
-    let mut active: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < count(sets) {
-            {
-                let s: *mut Json = at(sets, i);
-                write_wide(&mut value, PlanRef::from_raw(s).text(c"name"));
-                ((SendMessageW(combo, 323u32, 0u64, (&raw mut value as *mut u16) as i64) as u32)
-                    as i32);
-                if s == set {
-                    active = i + 1;
+// Back up only what Adjust Lights can change. Rendering continues to
+// use the live plan. Each successful edit updates the expected stamps.
+struct LightEdit {
+    drawing: DrawingMark,
+    rows: Vec<LightRow>,
+    sets: Option<json::Owned>,
+    active: Option<json::Owned>,
+    had_electrical: bool,
+    expected_sets: u64,
+    preferences: Option<json::Owned>,
+    prefs_root: *const Json,
+    expected_prefs: u64,
+    mode: i32,
+    expected_mode: i32,
+    dirty: bool,
+    prefs_changed: bool,
+}
+
+impl LightEdit {
+    fn read(
+        drawing: DrawingMark,
+        lib: PlanRef<'_>,
+        plan: PlanRef<'_>,
+        prefs: PlanRef<'_>,
+        mode: i32,
+    ) -> Self {
+        let electrical = plan.settings().field(c"electrical");
+        let lighting = prefs.field(c"lighting");
+        Self {
+            drawing,
+            rows: light_rows(lib, plan),
+            sets: plan.field(c"lightSets").duplicate(),
+            active: electrical.field(c"lightSet").duplicate(),
+            had_electrical: !electrical.is_null(),
+            expected_sets: set_stamp(plan),
+            preferences: lighting.duplicate(),
+            prefs_root: prefs.as_ptr(),
+            expected_prefs: lighting.stamp(0),
+            mode,
+            expected_mode: mode,
+            dirty: false,
+            prefs_changed: false,
+        }
+    }
+    fn valid_plan(&self, plan: PlanRef<'_>) -> bool {
+        let objects = plan.field(c"objects");
+        self.drawing.matches(plan)
+            && self.expected_sets == set_stamp(plan)
+            && self.rows.iter().all(|r| r.target.matches(objects))
+    }
+    fn valid_prefs(&self, prefs: PlanRef<'_>, mode: i32) -> bool {
+        prefs.as_ptr() == self.prefs_root
+            && mode == self.expected_mode
+            && self.expected_prefs == prefs.field(c"lighting").stamp(0)
+    }
+
+    fn snapshot(&self, lib: PlanRef<'_>, plan: PlanRef<'_>, prefs: PlanRef<'_>) -> LightView {
+        let set = current_light_set(plan);
+        let objects = plan.field(c"objects");
+        let lines = self
+            .rows
+            .iter()
+            .map(|r| LightLine::read(lib, set, r, objects.at(r.target.index)))
+            .collect();
+        LightView {
+            lines,
+            sets: plan
+                .field(c"lightSets")
+                .children()
+                .map(|s| light_text(s.text(c"name")))
+                .collect(),
+            active: active_index(plan),
+            limit: clamp(prefs.field(c"lighting").number(c"maxLights", 12.), 0., 64.) as u32,
+        }
+    }
+
+    fn apply(
+        &mut self,
+        lib: PlanRef<'_>,
+        mut plan: PlanEdit<'_>,
+        mut prefs: PlanEdit<'_>,
+        mode: i32,
+        op: LightOperation,
+    ) -> Option<()> {
+        if !self.valid_plan(plan.view()) || !self.valid_prefs(prefs.view(), mode) {
+            return None;
+        }
+        let index = |row: usize| self.rows.get(row).map(|r| r.target.index);
+        let indices = |rows: Vec<usize>| rows.into_iter().map(index).collect::<Option<Vec<_>>>();
+        let preference = matches!(op, LightOperation::Options(..) | LightOperation::Limit(_));
+        match op {
+            LightOperation::Set(change) => {
+                if !change.apply(plan.reborrow()) {
+                    return None;
                 }
             }
-            i += 1;
-        }
-    }
-    ((SendMessageW(combo, 334u32, active as u64, 0i64) as u32) as i32);
-    {
-        let mut i: i32 = 11;
-        while i <= 14 {
-            EnableWindow(
-                GetDlgItem(h, i),
-                (if i < 13 {
-                    ((count(sets) < 128) as i32)
+            LightOperation::Reset => {
+                if let Some(set) = active_index(plan.view()) {
+                    plan.field(c"lightSets")
+                        .at(set)
+                        .replace_object(c"brightness");
                 } else {
-                    ((set != (null_mut::<c_void>() as *mut Json)) as i32)
-                }),
-            );
-            i += 1;
-        }
-    }
-    EnableWindow(
-        GetDlgItem(h, 16),
-        ((set == (null_mut::<c_void>() as *mut Json)) as i32),
-    );
-    SetDlgItemInt(
-        h,
-        16,
-        clamp(
-            number(light_prefs(), c"maxLights".as_ptr().cast_mut(), 12.0f64),
-            0.0f64,
-            64.0f64,
-        ) as u32,
-        0,
-    );
-    EnableWindow(GetDlgItem(h, 18), ((*e).n > 0) as i32);
-    EnableWindow(GetDlgItem(h, 21), ((*e).n > 0) as i32);
-    EnableWindow(GetDlgItem(h, 22), ((*e).n > 0) as i32);
-    SetDlgItemTextW(
-        h,
-        26,
-        if (*e).n != 0 {
-            (light_hint.as_ptr().cast_mut())
-        } else {
-            wide_ptr!("Place lights with the Electrical tools to adjust them here.")
-        },
-    );
-    let shown: bool = IsWindowVisible(list) != 0;
-    if shown {
-        SendMessageW(list, 11u32, 0u64, 0i64);
-    }
-    let mut sources: i32 = 0;
-    let mut lit: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < (*e).n {
-            {
-                let r: *mut LightRow = (*e).rows.offset(i as isize);
-                let o: *mut Json = (*r).o;
-                let src: *mut Json = light_sources(o);
-                let s: *mut Json = at(src, 0);
-                let mut percent: f64 = 0.0f64;
-                let on: bool = light_state(p, o, &raw mut percent);
-                lit += on as i32;
-                sources += count(src);
-                if initial {
-                    wide_source(&mut value, (*r).name);
-                    let mut entry: tagLVITEMW = tagLVITEMW {
-                        mask: 1u32,
-                        iItem: i,
-                        pszText: &raw mut value as *mut u16,
-                        ..Default::default()
-                    };
-                    (SendMessageW(list, (4096 + 77) as u32, 0u64, &raw mut entry as i64) as i32);
-                    wide_source(&mut value, (*r).room);
-                    {
-                        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                        _macro_lvi.iSubItem = 2;
-                        _macro_lvi.pszText = &raw mut value as *mut u16;
-                        SendMessageW(
-                            list,
-                            (4096 + 116) as u32,
-                            i as u64,
-                            &raw mut _macro_lvi as i64,
-                        );
-                    }
-                    write_wide(
-                        &mut value,
-                        PlanRef::from_raw(at(levels, (*r).level)).text(c"name"),
-                    );
-                    {
-                        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                        _macro_lvi.iSubItem = 3;
-                        _macro_lvi.pszText = &raw mut value as *mut u16;
-                        SendMessageW(
-                            list,
-                            (4096 + 116) as u32,
-                            i as u64,
-                            &raw mut _macro_lvi as i64,
-                        );
-                    }
-                    if selected(o) {
-                        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                        _macro_lvi.stateMask = 2u32;
-                        _macro_lvi.state = 2u32;
-                        SendMessageW(
-                            list,
-                            (4096 + 43) as u32,
-                            i as u64,
-                            &raw mut _macro_lvi as i64,
-                        );
+                    let mut items = plan.field(c"objects");
+                    for r in &self.rows {
+                        items
+                            .at(r.target.index)
+                            .field(c"props")
+                            .unset(c"brightness")
                     }
                 }
-                {
-                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                    _macro_lvi.stateMask = 61440u32;
-                    _macro_lvi.state = (((if (on as i32) != 0 { 2 } else { 1 }) << 12) as u32);
-                    SendMessageW(
-                        list,
-                        (4096 + 43) as u32,
-                        i as u64,
-                        &raw mut _macro_lvi as i64,
-                    );
+            }
+            LightOperation::Switch(rows, on, all) => {
+                for i in indices(rows)? {
+                    switch_light(plan.reborrow(), i, on, all)
                 }
-                swprintf(
-                    &raw mut value as *mut u16,
-                    (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize),
-                    wide_ptr!("%d"),
-                    count(src),
-                );
-                {
-                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                    _macro_lvi.iSubItem = 1;
-                    _macro_lvi.pszText = &raw mut value as *mut u16;
-                    SendMessageW(
-                        list,
-                        (4096 + 116) as u32,
-                        i as u64,
-                        &raw mut _macro_lvi as i64,
-                    );
+            }
+            LightOperation::Power(rows, state, all) => {
+                for i in indices(rows)? {
+                    switch_light(plan.reborrow(), i, state.on, all);
+                    update_light(plan.reborrow(), i, None, Some(state.brightness * 100.));
                 }
-                let mut pos: i32 = 0;
-                let mut spot: i32 = 0;
-                let mut mixed: bool = false;
-                {
-                    let mut j: i32 = 0;
-                    while j < count(src) {
-                        {
-                            let q: *mut Json = at(src, j);
-                            pos += flag(q, c"showPosition".as_ptr().cast_mut()) as i32;
-                            spot += is(q, c"type".as_ptr().cast_mut(), c"spot".as_ptr().cast_mut())
-                                as i32;
-                            {
-                                let place = &raw mut mixed;
-                                *place = ((*place as i32)
-                                    | ((num(q, c"kelvin".as_ptr().cast_mut())
-                                        != num(s, c"kelvin".as_ptr().cast_mut())
-                                        || !(strcmp(
-                                            text(q, c"color".as_ptr().cast_mut()),
-                                            text(s, c"color".as_ptr().cast_mut()),
-                                        ) == 0)) as i32))
-                                    != 0;
-                                *place
-                            };
-                        }
-                        j += 1;
-                    }
+            }
+            LightOperation::Positions(rows, show) => {
+                for i in indices(rows)? {
+                    show_positions(lib, plan.field(c"objects").at(i), show)
                 }
-                (*r).show = if pos == 0 {
-                    0
-                } else {
-                    (if pos == count(src) { 1 } else { 2 })
+            }
+            LightOperation::Fixture(row, change, all) => {
+                let i = index(row)?;
+                let state = |p: PlanRef<'_>| {
+                    LightState::read(current_light_set(p), p.field(c"objects").at(i)).on
                 };
-                {
-                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                    _macro_lvi.iSubItem = 4;
-                    _macro_lvi.pszText = if spot == 0 {
-                        wide_ptr!("Point")
-                    } else {
-                        (if spot == count(src) {
-                            wide_ptr!("Spot")
-                        } else {
-                            wide_ptr!("Point, spot")
-                        })
-                    };
-                    SendMessageW(
-                        list,
-                        (4096 + 116) as u32,
-                        i as u64,
-                        &raw mut _macro_lvi as i64,
-                    );
+                let before = state(plan.view());
+                change.apply(plan.reborrow(), i);
+                let after = state(plan.view());
+                if after != before {
+                    switch_light(plan.reborrow(), i, after, all)
                 }
-                swprintf(
-                    &raw mut value as *mut u16,
-                    (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize),
-                    wide_ptr!("%.0f lm"),
-                    source_total(PlanRef::from_raw(src)),
-                );
-                {
-                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                    _macro_lvi.iSubItem = 5;
-                    _macro_lvi.pszText = &raw mut value as *mut u16;
-                    SendMessageW(
-                        list,
-                        (4096 + 116) as u32,
-                        i as u64,
-                        &raw mut _macro_lvi as i64,
-                    );
-                }
-                if mixed {
-                    wcscpy(&raw mut value as *mut u16, wide_ptr!("Mixed"));
-                } else if num(s, c"kelvin".as_ptr().cast_mut()) >= 1000.0f64 {
-                    swprintf(
-                        &raw mut value as *mut u16,
-                        (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize),
-                        wide_ptr!("%.0f K"),
-                        num(s, c"kelvin".as_ptr().cast_mut()),
-                    );
-                } else {
-                    write_wide(&mut value, PlanRef::from_raw(s).text(c"color"));
-                }
-                {
-                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                    _macro_lvi.iSubItem = 6;
-                    _macro_lvi.pszText = &raw mut value as *mut u16;
-                    SendMessageW(
-                        list,
-                        (4096 + 116) as u32,
-                        i as u64,
-                        &raw mut _macro_lvi as i64,
-                    );
-                }
-                swprintf(
-                    &raw mut value as *mut u16,
-                    (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize),
-                    wide_ptr!("%.0f%%"),
-                    percent * 100.0f64,
-                );
-                {
-                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                    _macro_lvi.iSubItem = 7;
-                    _macro_lvi.pszText = &raw mut value as *mut u16;
-                    SendMessageW(
-                        list,
-                        (4096 + 116) as u32,
-                        i as u64,
-                        &raw mut _macro_lvi as i64,
-                    );
-                }
-                {
-                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                    _macro_lvi.iSubItem = 8;
-                    _macro_lvi.pszText = if pos == 0 {
-                        wide_ptr!("Off")
-                    } else {
-                        (if pos == count(src) {
-                            wide_ptr!("On")
-                        } else {
-                            wide_ptr!("Mixed")
-                        })
-                    };
-                    SendMessageW(
-                        list,
-                        (4096 + 116) as u32,
-                        i as u64,
-                        &raw mut _macro_lvi as i64,
-                    );
-                }
-                drop(src);
             }
-            i += 1;
+            LightOperation::Output(row, lumens) => {
+                adjust_fixture(plan.field(c"objects").at(index(row)?), lumens, -1.)
+            }
+            LightOperation::Color(row, temp) => {
+                adjust_fixture(plan.field(c"objects").at(index(row)?), -1., temp)
+            }
+            LightOperation::Level(row, percent) => {
+                update_light(plan.reborrow(), index(row)?, None, Some(percent))
+            }
+            LightOperation::Options(mode, settings) => {
+                self.expected_mode = mode;
+                prefs.replace(c"lighting", settings)
+            }
+            LightOperation::Limit(limit) => {
+                let value = f64::from(limit);
+                if limit > 64
+                    || active_index(plan.view()).is_some()
+                    || prefs.view().field(c"lighting").number(c"maxLights", 12.) == value
+                {
+                    return None;
+                }
+                prefs
+                    .ensure_object(c"lighting")
+                    .set_number(c"maxLights", value)
+            }
+        }
+        if preference {
+            self.prefs_changed = true;
+            self.expected_prefs = prefs.view().field(c"lighting").stamp(0)
+        } else {
+            self.dirty = true;
+            self.expected_sets = set_stamp(plan.view());
+            let objects = plan.view().field(c"objects");
+            for r in &mut self.rows {
+                r.target.stamp = objects.at(r.target.index).stamp(0);
+            }
+        }
+        Some(())
+    }
+
+    fn restore_plan(&mut self, mut plan: PlanEdit<'_>) {
+        if !self.dirty || !self.drawing.matches(plan.view()) {
+            return;
+        }
+        // If an unrelated callback replaced a row without recording an undo
+        // step, do not overwrite it with the old object's properties.
+        for row in &mut self.rows {
+            if row.target.matches(plan.view().field(c"objects")) {
+                restore_field(
+                    plan.field(c"objects").at(row.target.index),
+                    c"props",
+                    row.before.take(),
+                );
+            }
+        }
+        if self.expected_sets == set_stamp(plan.view()) {
+            restore_field(plan.reborrow(), c"lightSets", self.sets.take());
+            let mut settings = plan.field(c"settings");
+            restore_field(
+                settings.field(c"electrical"),
+                c"lightSet",
+                self.active.take(),
+            );
+            if !self.had_electrical && settings.view().field(c"electrical").count() == 0 {
+                settings.unset(c"electrical")
+            }
         }
     }
-    if shown {
-        SendMessageW(list, 11u32, 1u64, 0i64);
+    fn restore_prefs(&mut self, prefs: PlanEdit<'_>, mode: i32) -> i32 {
+        if self.prefs_changed && self.valid_prefs(prefs.view(), mode) {
+            restore_field(prefs, c"lighting", self.preferences.take());
+            self.mode
+        } else {
+            mode
+        }
     }
-    InvalidateRect(list, null_mut::<tagRECT>(), 1);
-    swprintf(
-        &raw mut value as *mut u16,
-        (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize),
-        wide_ptr!("%d fixtures, %d sources, %d on"),
-        (*e).n,
-        sources,
-        lit,
-    );
-    SetDlgItemTextW(h, 19, &raw mut value as *mut u16);
-    light_buttons(h, e);
-    (*e).updating = false;
+}
+
+const LIGHT_HINT:&[u16]=wide_str!("Click intensity, color, brightness or position to edit. Double-click a name to adjust its light.");
+
+fn cell_number(text: &[u16], max: u32) -> Option<f64> {
+    if text.is_empty() || text.len() >= 40 || text.contains(&0) {
+        return None;
+    }
+    let mut value = [0u16; 40];
+    value[..text.len()].copy_from_slice(text);
+    let mut end = null_mut();
+    // SAFETY: preserve the CRT's decimal and exponent rules. A fixed
+    // local buffer includes a terminator and the end pointer is only
+    // compared with addresses inside it, never dereferenced.
+    let n = unsafe { wcstod(value.as_mut_ptr(), &mut end) };
+    let used = value.iter().position(|u| std::ptr::eq(u, end))?;
+    (used > 0
+        && text.get(used..)?.iter().all(|&c| c == 32 || c == 9)
+        && (0.0..=f64::from(max)).contains(&n))
+    .then_some(n)
+}
+
+fn next_cell(row: i32, col: i32, key: i32, back: bool) -> Option<(i32, i32)> {
+    let step = if back { -1 } else { 1 };
+    let (row, col) = match key {
+        9 => match col + step {
+            4 => (row.checked_sub(1)?, 7),
+            8 => (row.checked_add(1)?, 5),
+            next => (row, next),
+        },
+        13 => (row.checked_add(step)?, col),
+        _ => return None,
+    };
+    (row >= 0 && (5..=7).contains(&col)).then_some((row, col))
+}
+
+struct CellEditor {
+    input: ReportInput,
+    row: i32,
+    target: usize,
+    column: i32,
+    initial: i32,
+    maximum: u32,
+}
+
+impl CellEditor {
+    fn open(
+        list: ReportList<'_>,
+        row: i32,
+        column: i32,
+        target: usize,
+        line: &LightLine,
+    ) -> Option<Self> {
+        if !(5..=7).contains(&column) {
+            return None;
+        }
+        list.focus_row(row);
+        let input = list.input(row, column, column == 6)?;
+        let data = line.data;
+        let (initial, maximum) = if column == 6 {
+            let value = &line.labels[6];
+            let mut found = None;
+            for option in STOCK_TEMPERATURES.to_bytes().split(|&b| b == b'|').skip(1) {
+                let num = option.split(|&b| b == b'=').next()?;
+                let kelvin = std::str::from_utf8(num).ok()?.parse::<i32>().ok()?;
+                let label = light_label(&format!("{kelvin} K"));
+                let i = input.choice(&label, i64::from(kelvin), false)?;
+                if value == &label {
+                    found = Some(i)
+                }
+            }
+            let active = match found {
+                Some(i) => i,
+                None => input.choice(value, 0, true)?,
+            };
+            input.pick(active);
+            (active, 0)
+        } else {
+            let (value, maximum) = if column == 5 {
+                (
+                    data.lumens,
+                    u32::try_from(data.sources).ok()?.checked_mul(100000)?,
+                )
+            } else {
+                (
+                    (data.state.brightness * 100.).round_ties_even() as u32,
+                    1000,
+                )
+            };
+            input.number(value);
+            (value as i32, maximum)
+        };
+        if !input.live() {
+            return None;
+        }
+        Some(Self {
+            input,
+            row,
+            target,
+            column,
+            initial,
+            maximum,
+        })
+    }
+    fn change(&self) -> Result<Option<LightOperation>, ()> {
+        if self.column == 6 {
+            let Some((index, temp)) = self.input.selection() else {
+                return Ok(None);
+            };
+            return Ok((index != self.initial && (1000..=12000).contains(&temp))
+                .then_some(LightOperation::Color(self.target, temp as f64)));
+        }
+        let text = self.input.text().ok_or(())?;
+        let n = cell_number(&text, self.maximum).ok_or(())?;
+        Ok(if round(n) == f64::from(self.initial) {
+            None
+        } else if self.column == 5 {
+            Some(LightOperation::Output(self.target, round(n)))
+        } else {
+            Some(LightOperation::Level(self.target, n))
+        })
+    }
+}
+
+impl LightView {
+    fn index(&self, list: ReportList<'_>, row: i32) -> Option<usize> {
+        let index = control_index(list.tag(row)?, 1, self.lines.len())?;
+        // Rows are sorted once before insertion. Reject foreign or moved
+        // tags, including notifications from a row that no longer exists.
+        (index == usize::try_from(row).ok()?).then_some(index)
+    }
+
+    fn selected(&self, list: ReportList<'_>) -> Vec<usize> {
+        list.selections()
+            .take(self.lines.len())
+            .filter_map(|i| self.index(list, i))
+            .collect()
+    }
+
+    fn buttons(&self, window: DialogWindow<'_>, list: ReportList<'_>) {
+        let selected = self.selected(list);
+        let shown = !selected.is_empty() && selected.iter().all(|&i| self.lines[i].data.shown);
+        window.enable_child(23, selected.len() == 1);
+        window.enable_child(24, !selected.is_empty());
+        window.enable_child(25, !selected.is_empty());
+        window.child_text(
+            25,
+            if shown {
+                wide_str!("Hide position")
+            } else {
+                wide_str!("Show position")
+            },
+        );
+    }
+
+    fn fill(&self, window: DialogWindow<'_>, list: ReportList<'_>, initial: bool) -> Option<()> {
+        let labels = std::iter::once(wide_str!("Automatic (default set)") as &[u16])
+            .chain(self.sets.iter().map(Vec::as_slice));
+        window.combo(10, labels, self.active.map_or(0, |i| i + 1))?;
+        for id in 11..=14 {
+            window.enable_child(
+                id,
+                if id < 13 {
+                    self.sets.len() < 128
+                } else {
+                    self.active.is_some()
+                },
+            );
+        }
+        window.enable_child(16, self.active.is_none());
+        window.set_integer(16, self.limit);
+        for id in [18, 21, 22] {
+            window.enable_child(id, !self.lines.is_empty())
+        }
+        window.child_text(
+            26,
+            if self.lines.is_empty() {
+                wide_str!("Place lights with the Electrical tools to adjust them here.")
+            } else {
+                LIGHT_HINT
+            },
+        );
+        {
+            let _drawing = list.pause_drawing();
+            for (i, line) in self.lines.iter().enumerate() {
+                let row = i32::try_from(i).ok()?;
+                let values = line.labels.each_ref().map(Vec::as_slice);
+                if initial {
+                    if list.insert(values, control_tag(1, i)?)? != row {
+                        return None;
+                    }
+                    if line.selected {
+                        list.mark(row)
+                    }
+                } else {
+                    self.index(list, row)?;
+                    for col in [1, 4, 5, 6, 7, 8] {
+                        list.set_cell(row, col, values[col as usize])
+                    }
+                }
+                list.check_row(row, line.data.state.on);
+            }
+        }
+        window.child_text(19, &self.status());
+        self.buttons(window, list);
+        Some(())
+    }
 }
 
 enum SetChange {
@@ -3466,760 +3476,577 @@ impl SetChange {
     }
 }
 
-unsafe fn light_set_edit(h: *mut c_void, cmd: i32) -> bool {
-    let Some(mark) = DrawingMark::capture() else {
-        return false;
-    };
-    let selection = (cmd == 10).then(|| unsafe { SendDlgItemMessageW(h, 10, 327, 0, 0) } as i32);
-    let lib = unsafe { PlanRef::from_raw(scene_library().data) };
-    let drawing = unsafe { PlanRef::from_raw(plan()) };
-    let stamp = set_stamp(drawing);
-    let Some(edit) = SetChange::read(lib, drawing, cmd, selection) else {
-        return false;
-    };
-    let Some(edit) = (unsafe { edit.prompt(h) }) else {
-        return false;
-    };
-    let current = unsafe { PlanEdit::from_raw(plan()) };
-    mark.matches(current.view()) && set_stamp(current.view()) == stamp && edit.apply(current)
+struct LightTable {
+    changes: RefCell<LightEdit>,
+    view: RefCell<Option<Rc<LightView>>>,
+    layout: Cell<DialogLayout>,
+    editing: RefCell<Option<Rc<CellEditor>>>,
+    dispatching: Cell<bool>,
 }
 
-unsafe fn light_preferences(owner: *mut c_void) -> bool {
-    let previous = app().prefs.get();
-    let lighting = unsafe { PlanRef::from_raw(previous) }.field(c"lighting");
-    let stamp = lighting.stamp(0);
-    let draft = lighting
-        .duplicate()
-        .unwrap_or_else(json::Owned::empty_object);
-    let mode = app().lights_mode.get();
-    let Some((new, settings)) = (unsafe { lighting_options(owner, draft, mode) }) else {
-        return false;
-    };
-    if previous != app().prefs.get() || mode != app().lights_mode.get() {
-        return false;
+impl LightTable {
+    fn displayed(&self) -> Option<Rc<LightView>> {
+        self.view.borrow().clone()
     }
-    let mut prefs = unsafe { PlanEdit::from_raw(app().prefs.get()) };
-    if prefs.view().field(c"lighting").stamp(0) != stamp {
-        return false;
-    }
-    app().lights_mode.set(new);
-    prefs.replace(c"lighting", settings);
-    true
-}
 
-unsafe fn show_sources(o: *mut Json, show: bool) {
-    let props: *mut Json = ensure(o, c"props".as_ptr().cast_mut(), OBJECT);
-    let sources: *mut Json = light_sources(o);
-    {
-        let mut j: i32 = 0;
-        while j < count(sources) {
-            setbool(at(sources, j), c"showPosition".as_ptr().cast_mut(), show);
-            j += 1;
+    /// # Safety
+    /// Called on the editor thread with the current drawing, library and
+    /// preferences live. The snapshot owns all text before controls update.
+    unsafe fn refresh(&self, window: DialogWindow<'_>, list: ReportList<'_>, initial: bool) {
+        if !list.live() {
+            return;
         }
-    }
-    put(props, c"lightSources".as_ptr().cast_mut(), sources);
-    unset(props, c"lumens".as_ptr().cast_mut());
-    unset(props, c"kelvin".as_ptr().cast_mut());
-}
-
-unsafe fn finish_output(h: *mut c_void, e: *mut LightEdit, key: i32) {
-    let edit: *mut c_void = (*e).edit;
-    if edit.is_null() {
-        return;
-    }
-    (*e).edit = null_mut::<c_void>();
-    let mut row: i32 = (*e).row;
-    let mut col: i32 = (*e).col;
-    let apply: bool = key != 27;
-    let mut valid: bool = true;
-    let mut modified: bool = false;
-    let o: *mut Json = (*(*e).rows.offset(row as isize)).o;
-    if (apply as i32) != 0 && col == 6 {
-        let i: i32 = (SendMessageW(edit, 327u32, 0u64, 0i64) as u32) as i32;
-        if i >= 0 && i != (*e).initial {
-            let temp: i64 = (SendMessageW(edit, 336u32, i as u64, 0i64) as u64) as i64;
-            if temp >= 1000i64 && temp <= 12000i64 {
-                set_light_power(o, -1i32 as f64, temp as f64);
-                modified = true;
+        let view = {
+            let state = self.changes.borrow();
+            let (drawing, prefs, lib) = unsafe {
+                (
+                    PlanRef::from_raw(plan()),
+                    PlanRef::from_raw(app().prefs.get()),
+                    PlanRef::from_raw(scene_library().data),
+                )
+            };
+            if !state.valid_plan(drawing) || !state.valid_prefs(prefs, app().lights_mode.get()) {
+                return;
             }
-        }
-    } else if apply {
-        let mut buf: [u16; 40] = [0; 40];
-        let mut end: *mut u16 = null_mut::<u16>();
-        GetWindowTextW(
-            edit,
-            &raw mut buf as *mut u16,
-            ((size_of::<[u16; 40]>() / size_of::<u16>()) as i32),
-        );
-        let value: f64 = wcstod(&raw mut buf as *mut u16, &raw mut end);
-        valid = (end != (&raw mut buf as *mut u16)
-            && (*end.offset(wcsspn(end, wide_ptr!(" \t")) as isize)) == 0
-            && fpclassify(2, 1, -1i32, -2i32, 0, value as f64) <= 0
-            && value >= 0.0f64
-            && value <= ((*e).maximum as f64));
-        if (valid as i32) != 0 && round(value) != ((*e).initial as f64) {
-            if col == 5 {
-                set_light_power(o, round(value), -1i32 as f64);
-            } else {
-                set_light_state(plan(), o, -1i32, value);
-            }
-            modified = true;
-        }
-    }
-    DestroyWindow(edit);
-    if modified {
-        changed_lights(e, false);
-        fill_lights(h, e, false);
-    }
-    SetDlgItemTextW(
-        h,
-        26,
-        if !valid {
-            wide_ptr!("Invalid number. The original value was kept.")
-        } else {
-            (light_hint.as_ptr().cast_mut())
-        },
-    );
-    if key == 0 {
-        return;
-    }
-    let list: *mut c_void = GetDlgItem(h, 20);
-    SetFocus(list);
-    if !apply || !valid {
-        return;
-    }
-    let direction: i32 = if (keydown(16) as i32) != 0 {
-        (-1i32)
-    } else {
-        1
-    };
-    if key == 9 {
-        col += direction;
-        if col < 5 {
-            col = 7;
-            row -= 1;
-        }
-        if col > 7 {
-            col = 5;
-            row += 1;
-        }
-    } else if key == 13 {
-        row += direction;
-    }
-    if row >= 0 && row < (*e).n {
-        edit_output(h, e, row, col);
-    }
-}
-
-unsafe extern "C" fn light_keys(
-    edit: *mut c_void,
-    msg: u32,
-    wp: u64,
-    lp: i64,
-    sid: u64,
-    data: u64,
-) -> i64 {
-    let e: *mut LightEdit = data as *mut LightEdit;
-    if msg == 130u32 {
-        RemoveWindowSubclass(edit, light_keys, sid);
-    }
-    if (*e).edit == edit && (wp == 27u64 || wp == 13u64 || wp == 9u64) {
-        if msg == 135u32 {
-            return 4i64;
-        }
-        if msg == 256u32 {
-            if (*e).col == 6
-                && wp != 9u64
-                && ((SendMessageW(edit, 343u32, 0u64, 0i64) as u32) as i32) != 0
-            {
-                return DefSubclassProc(edit, msg, wp, lp);
-            }
-            finish_output(GetParent(edit), e, wp as i32);
-            return 0i64;
-        }
-    }
-    return DefSubclassProc(edit, msg, wp, lp);
-}
-
-unsafe fn edit_output(h: *mut c_void, e: *mut LightEdit, row: i32, col: i32) -> bool {
-    finish_output(h, e, 0);
-    if row < 0 || row >= (*e).n || col < 5 || col > 8 {
-        return false;
-    }
-    let r: *mut LightRow = (*e).rows.offset(row as isize);
-    if col == 8 {
-        show_sources((*r).o, (*r).show != 1);
-        changed_lights(e, false);
-        fill_lights(h, e, false);
-        return true;
-    }
-    let list: *mut c_void = GetDlgItem(h, 20);
-    if (SendMessageW(list, (4096 + 44) as u32, row as u64, 2i64) as u32) == 0 {
-        {
-            let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-            _macro_lvi.stateMask = 2u32;
-            _macro_lvi.state = 0u32;
-            SendMessageW(
-                list,
-                (4096 + 43) as u32,
-                -1i32 as u64,
-                &raw mut _macro_lvi as i64,
-            );
-        }
-        {
-            let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-            _macro_lvi.stateMask = (2 | 1) as u32;
-            _macro_lvi.state = (2 | 1) as u32;
-            SendMessageW(
-                list,
-                (4096 + 43) as u32,
-                row as u64,
-                &raw mut _macro_lvi as i64,
-            );
-        }
-    }
-    let edit: *mut c_void = report_editor(list, row, col, col == 6);
-    if edit.is_null() {
-        return false;
-    }
-    let mut value: [u16; 256] = [0; 256];
-    {
-        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-        _macro_lvi.iSubItem = col;
-        _macro_lvi.cchTextMax = ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32);
-        _macro_lvi.pszText = &raw mut value as *mut u16;
-        SendMessageW(
-            list,
-            (4096 + 115) as u32,
-            row as u64,
-            &raw mut _macro_lvi as i64,
-        );
-    }
-    value[(((size_of::<[u16; 256]>() / size_of::<u16>()) as i32) - 1) as usize] = 0u16;
-    if col == 6 {
-        let mut temps: Setting = Setting { options: c"other=Other|2200=2200 K (candle)|2700=2700 K (warm white)|3000=3000 K (soft white)|3500=3500 K (neutral white)|4000=4000 K (cool white)|5000=5000 K (daylight)|6500=6500 K (cool daylight)".as_ptr().cast_mut(), ..Default::default() };
-        let mut title: [u16; 256] = [0; 256];
-        let mut raw: [i8; 32] = [0; 32];
-        let mut active: i32 = -1i32;
-        {
-            let mut i: i32 = 1;
-            while Choices::for_setting(&temps).write(i, &mut raw, &mut title) {
-                {
-                    let kelvin: i32 = atoi(&raw mut raw as *mut i8);
-                    swprintf(
-                        &raw mut title as *mut u16,
-                        (((size_of::<[u16; 256]>() / size_of::<u16>()) as i32) as usize),
-                        wide_ptr!("%d K"),
-                        kelvin,
-                    );
-                    let index: i32 =
-                        (SendMessageW(edit, 323u32, 0u64, (&raw mut title as *mut u16) as i64)
-                            as u32) as i32;
-                    ((SendMessageW(edit, 337u32, index as u64, kelvin as i64) as u32) as i32);
-                    if wcscmp(&raw mut value as *mut u16, &raw mut title as *mut u16) == 0 {
-                        active = index;
-                    }
-                }
-                i += 1;
-            }
-        }
-        if active < 0 {
-            active = (SendMessageW(edit, 330u32, 0u64, (&raw mut value as *mut u16) as i64) as u32)
-                as i32;
-            ((SendMessageW(edit, 337u32, active as u64, 0i64) as u32) as i32);
-        }
-        ((SendMessageW(edit, 334u32, active as u64, 0i64) as u32) as i32);
-        (*e).initial = active;
-    } else {
-        let sources: *mut Json = if col == 5 {
-            light_sources((*r).o)
-        } else {
-            null_mut::<Json>()
+            Rc::new(state.snapshot(lib, drawing, prefs))
         };
-        (*e).maximum = if col == 5 {
-            (count(sources) * 100000)
-        } else {
-            1000
-        };
-        drop(sources);
-        (*e).initial = wcstol(&raw mut value as *mut u16, null_mut::<*mut u16>(), 10);
-        SetDlgItemInt(h, 32, (*e).initial as u32, 0);
-        SendMessageW(edit, 197u32, 16u64, 0i64);
-        SendMessageW(edit, 177u32, 0u64, -1i32 as i64);
+        *self.view.borrow_mut() = Some(view.clone());
+        if view.fill(window, list, initial).is_none() {
+            window.end(false)
+        }
     }
-    if SetWindowSubclass(edit, light_keys, 1u64, e as u64) == 0 {
-        DestroyWindow(edit);
-        return false;
-    }
-    (*e).edit = edit;
-    (*e).row = row;
-    (*e).col = col;
-    SetWindowPos(
-        edit,
-        null_mut::<c_void>(),
-        0,
-        0,
-        0,
-        0,
-        (((2 | 1) | 64) | 16) as u32,
-    );
-    SetFocus(edit);
-    return true;
-}
 
-unsafe fn selected_lights(h: *mut c_void, e: *mut LightEdit, cmd: i32, mut index: i32) -> bool {
-    let list: *mut c_void = GetDlgItem(h, 20);
-    let p: *mut Json = plan();
-    let set: *mut Json = active_set(p);
-    if cmd == 18 {
-        if !set.is_null() {
-            put(set, c"brightness".as_ptr().cast_mut(), node(OBJECT));
-        } else {
-            {
-                let mut i: i32 = 0;
-                while i < (*e).n {
-                    unset(
-                        get(
-                            (*(*e).rows.offset(i as isize)).o,
-                            c"props".as_ptr().cast_mut(),
-                        ),
-                        c"brightness".as_ptr().cast_mut(),
-                    );
-                    i += 1;
-                }
-            }
-        }
-        return true;
-    }
-    if cmd == 21 || cmd == 22 {
-        {
-            let mut i: i32 = 0;
-            while i < (*e).n {
-                light_on(h, (*(*e).rows.offset(i as isize)).o, cmd == 21);
-                i += 1;
-            }
-        }
-        return true;
-    }
-    if index < 0 {
-        index = (SendMessageW(
-            list,
-            (4096 + 12) as u32,
-            -1i32 as u64,
-            (((((((2u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-                as i32) as u32) as i64),
-        ) as i32);
-    }
-    if index < 0 || index >= (*e).n {
-        return false;
-    }
-    let mut o: *mut Json = (*(*e).rows.offset(index as isize)).o;
-    if cmd == 23 {
-        let on: bool = light_state(p, o, null_mut::<f64>());
-        if !inspect_light(h, o) {
+    /// # Safety
+    /// Called from this dialog with exclusive access to the editor until
+    /// redraw. Do not retain plan views through redraw or any window call.
+    unsafe fn change(
+        &self,
+        window: DialogWindow<'_>,
+        list: ReportList<'_>,
+        op: LightOperation,
+    ) -> bool {
+        if !list.live() {
             return false;
         }
-        let current: bool = light_state(p, o, null_mut::<f64>());
-        if (current as i32) != (on as i32) {
-            light_on(h, o, current);
+        let refresh = !matches!(op, LightOperation::Limit(_));
+        {
+            let mut state = self.changes.borrow_mut();
+            let (drawing, prefs, lib) = unsafe {
+                (
+                    PlanEdit::from_raw(plan()),
+                    PlanEdit::from_raw(app().prefs.get()),
+                    PlanRef::from_raw(scene_library().data),
+                )
+            };
+            if state
+                .apply(lib, drawing, prefs, app().lights_mode.get(), op)
+                .is_none()
+            {
+                return false;
+            }
+            app().lights_mode.set(state.expected_mode);
         }
-        return true;
+        app().rebuild.set(true);
+        unsafe {
+            redraw();
+        }
+        if refresh {
+            unsafe { self.refresh(window, list, false) }
+        }
+        true
     }
-    if cmd != 24 && cmd != 25 {
-        return false;
-    }
-    let mut power: f64 = 0.0f64;
-    let mut on: bool = light_state(p, o, &raw mut power);
-    let mut show: bool = false;
-    if cmd == 24 {
-        let count = unsafe { SendMessageW(list, 4096 + 50, 0, 0) };
-        let Some(state) = (unsafe {
-            brightness_dialog(
-                h,
-                LightState {
-                    on,
-                    brightness: power,
-                },
-                count as usize,
-            )
-        }) else {
+
+    /// # Safety
+    /// Called only during a registered report message on the editor thread.
+    unsafe fn begin(
+        &self,
+        window: DialogWindow<'_>,
+        list: ReportList<'_>,
+        row: i32,
+        col: i32,
+    ) -> bool {
+        if !(5..=8).contains(&col) {
+            return false;
+        }
+        let Some(view) = self.displayed() else {
             return false;
         };
-        on = state.on;
-        power = state.brightness;
-    }
-    if cmd == 25 {
-        {
-            let mut i: i32 = -1i32;
-            'cycle3: while ({
-                let value = (SendMessageW(
+        let Some(target) = view.index(list, row) else {
+            return false;
+        };
+        let line = &view.lines[target];
+        if col == 8 {
+            return unsafe {
+                self.change(
+                    window,
                     list,
-                    (4096 + 12) as u32,
-                    i as u64,
-                    (((((((2u64 & 65535u64) as u16) as u32)
-                        | ((((0u64 & 65535u64) as u16) as u32) << 16))
-                        as i32) as u32) as i64),
-                ) as i32);
-                i = value;
-                value
-            } >= 0)
-            {
-                if (i < (*e).n && (*(*e).rows.offset(i as isize)).show != 1) {
-                    show = true;
-                    break 'cycle3;
-                }
-            }
+                    LightOperation::Positions(vec![target], !line.data.shown),
+                )
+            };
         }
+        let Some(edit) = CellEditor::open(list, row, col, target, line) else {
+            return false;
+        };
+        let edit = Rc::new(edit);
+        *self.editing.borrow_mut() = Some(edit.clone());
+        edit.input.show();
+        true
     }
-    {
-        let mut i: i32 = -1i32;
-        'cycle4: while ({
-            let value = (SendMessageW(
-                list,
-                (4096 + 12) as u32,
-                i as u64,
-                (((((((2u64 & 65535u64) as u16) as u32)
-                    | ((((0u64 & 65535u64) as u16) as u32) << 16)) as i32) as u32)
-                    as i64),
-            ) as i32);
-            i = value;
-            value
-        } >= 0)
-        {
-            if i >= (*e).n {
-                {
-                    continue 'cycle4;
-                }
-            }
-            o = (*(*e).rows.offset(i as isize)).o;
-            if cmd == 24 {
-                light_on(h, o, on);
-                set_light_state(p, o, -1i32, power * 100.0f64);
-            } else {
-                show_sources(o, show);
-            }
-        }
-    }
-    return true;
-}
 
-unsafe extern "C" fn adjust_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let mut e: *mut LightEdit = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut LightEdit);
-    if msg == 272u32 {
-        e = lp as *mut LightEdit;
-        SetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            lp,
-        );
-        static anchors: [DialogAnchor; 12] = [
-            DialogAnchor {
-                id: 15,
-                flags: MOVE_X,
-            },
-            DialogAnchor {
-                id: 19,
-                flags: GROW_X,
-            },
-            DialogAnchor {
-                id: 20,
-                flags: GROW_X | GROW_Y,
-            },
-            DialogAnchor {
-                id: 21,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 22,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 23,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 24,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 25,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 9,
-                flags: MOVE_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 1,
-                flags: MOVE_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 2,
-                flags: MOVE_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 26,
-                flags: MOVE_Y | GROW_X,
-            },
-        ];
-        (*e).layout = dialog_layout(h, &anchors);
-        let list: *mut c_void = GetDlgItem(h, 20);
-        (SendMessageW(
-            list,
-            (4096 + 54) as u32,
-            0u64,
-            ((((32 | 4) | 65536) | 16384) | 1) as i64,
-        ) as u32);
-        #[repr(C)]
-        #[derive(Copy, Clone)]
-        struct LightingRecord1507 {
-            pub title: *mut u16,
-            pub width: i32,
-        }
-        const COLS: [LightingRecord1507; 9] = [
-            LightingRecord1507 {
-                title: wide_ptr!("On / Name"),
-                width: 130,
-            },
-            LightingRecord1507 {
-                title: wide_ptr!("Count"),
-                width: 40,
-            },
-            LightingRecord1507 {
-                title: wide_ptr!("Room"),
-                width: 84,
-            },
-            LightingRecord1507 {
-                title: wide_ptr!("Floor"),
-                width: 65,
-            },
-            LightingRecord1507 {
-                title: wide_ptr!("Type"),
-                width: 57,
-            },
-            LightingRecord1507 {
-                title: wide_ptr!("Intensity"),
-                width: 54,
-            },
-            LightingRecord1507 {
-                title: wide_ptr!("Color"),
-                width: 49,
-            },
-            LightingRecord1507 {
-                title: wide_ptr!("Brightness"),
-                width: 58,
-            },
-            LightingRecord1507 {
-                title: wide_ptr!("Position"),
-                width: 49,
-            },
-        ];
-        {
-            let mut i: i32 = 0;
-            while (i
-                < ((size_of::<[LightingRecord1507; 9]>() / size_of::<LightingRecord1507>()) as i32))
-            {
-                {
-                    let mut r: tagRECT = tagRECT {
-                        left: 0,
-                        top: 0,
-                        right: COLS[i as usize].width,
-                        bottom: 0,
-                    };
-                    MapDialogRect(h, &raw mut r);
-                    let mut c: tagLVCOLUMNW = tagLVCOLUMNW {
-                        mask: ((4 | 2) | 1) as u32,
-                        fmt: if i == 1 || i == 5 || i == 7 { 1 } else { 0 },
-                        cx: r.right,
-                        pszText: COLS[i as usize].title,
-                        ..Default::default()
-                    };
-                    (SendMessageW(list, (4096 + 97) as u32, i as u64, &raw mut c as i64) as i32);
-                }
-                i += 1;
-            }
-        }
-        SendDlgItemMessageW(h, 16, 197u32, 2u64, 0i64);
-        fill_lights(h, e, true);
-        return 1i64;
-    }
-    if e.is_null() {
-        return 0i64;
-    }
-    if msg == 273u32 && (((wp & 65535u64) as u16) as i32) == 32 {
-        if !(*e).edit.is_null()
-            && (*e).edit == (lp as *mut c_void)
-            && (((((wp >> 16) & 65535u64) as u16) as i32) == 512
-                || ((((wp >> 16) & 65535u64) as u16) as i32) == 4
-                || ((((wp >> 16) & 65535u64) as u16) as i32) == 9)
-        {
-            PostMessageW(h, (32768 + 54) as u32, 0u64, lp);
-        }
-        return 1i64;
-    }
-    if msg == ((32768 + 54) as u32) {
-        if !(*e).edit.is_null() && (*e).edit == (lp as *mut c_void) {
-            finish_output(h, e, 0);
-        }
-        return 1i64;
-    }
-    if msg == 273u32 && (((wp & 65535u64) as u16) as i32) == 9 {
-        native_prompt(h, wide_ptr!("Each fixture has its own intensity and color. The selected light set controls whether each fixture is on and how bright it appears. In Automatic mode, the closest lights that are on in the default set are used up to the maximum. Choose a named set for specific lights."), wide_ptr!("Help for Adjust Lights"),  (0 | 64) as u32 );
-        return 1i64;
-    }
-    if msg == 5u32 && !(*e).edit.is_null() {
-        finish_output(h, e, 0);
-    }
-    if resize_dialog(h, (*e).layout, msg, wp, lp) {
-        return 1i64;
-    }
-    if (*e).updating {
-        return 0i64;
-    }
-    let mut cmd: i32 = ((wp & 65535u64) as u16) as i32;
-    let mut index: i32 = -1i32;
-    if msg == 78u32 {
-        let n: *mut tagNMHDR = lp as *mut tagNMHDR;
-        if (*n).idFrom != 20u64 {
-            return 0i64;
-        }
-        if (*n).code == (-2i32 as u32) || (*n).code == (-3i32 as u32) {
-            let cell: *mut tagNMITEMACTIVATE = lp as *mut tagNMITEMACTIVATE;
-            if (*n).code == (-2i32 as u32) {
-                return edit_output(h, e, (*cell).iItem, (*cell).iSubItem) as i64;
-            }
-            if (*cell).iSubItem >= 5 {
-                return 1i64;
-            }
-        }
-        if (*n).code == (-180i32 as u32) || (*n).code == (-108i32 as u32) {
-            finish_output(h, e, 0);
-        }
-        if (*n).code == (-155i32 as u32) && ((*(lp as *mut tagLVKEYDOWN)).wVKey as i32) == 113 {
-            return (edit_output(
-                h,
-                e,
-                (SendMessageW(
-                    (*n).hwndFrom,
-                    (4096 + 12) as u32,
-                    -1i32 as u64,
-                    (((((((1u64 & 65535u64) as u16) as u32)
-                        | ((((0u64 & 65535u64) as u16) as u32) << 16))
-                        as i32) as u32) as i64),
-                ) as i32),
-                5,
-            ) as i64);
-        }
-        if (*n).code == (-101i32 as u32) {
-            let lv: *mut tagNMLISTVIEW = lp as *mut tagNMLISTVIEW;
-            if (*lv).iItem < 0 || (*lv).iItem >= (*e).n {
-                return 0i64;
-            }
-            if (((*lv).uNewState ^ (*lv).uOldState) & 61440u32) == 0 {
-                if (((*lv).uNewState ^ (*lv).uOldState) & 2u32) != 0 {
-                    light_buttons(h, e);
-                }
-                return 0i64;
-            }
-            light_on(
-                h,
-                (*(*e).rows.offset((*lv).iItem as isize)).o,
-                ((SendMessageW(
-                    (*n).hwndFrom,
-                    (4096 + 44) as u32,
-                    (*lv).iItem as u64,
-                    61440i64,
-                ) as u32)
-                    >> 12)
-                    - 1u32
-                    != 0u32,
-            );
-            changed_lights(e, false);
-            fill_lights(h, e, false);
-            return 1i64;
-        }
-        if (*n).code != (-3i32 as u32) {
-            return 0i64;
-        }
-        index = (*(lp as *mut tagNMITEMACTIVATE)).iItem;
-        if index < 0 {
-            return 0i64;
-        }
-        cmd = 23;
-    } else if msg != 273u32 {
-        return 0i64;
-    }
-    if !(*e).edit.is_null() {
-        finish_output(h, e, if cmd == 2 { 27 } else { 0 });
-    }
-    if cmd == 1 || cmd == 2 {
-        EndDialog(h, cmd as i64);
-        return 1i64;
-    }
-    if cmd == 16 {
-        if ((((wp >> 16) & 65535u64) as u16) as i32) != 768
-            && ((((wp >> 16) & 65535u64) as u16) as i32) != 512
-        {
-            return 0i64;
-        }
-        let mut ok: i32 = 0;
-        let value: u32 = GetDlgItemInt(h, 16, &raw mut ok, 0);
-        if ((((wp >> 16) & 65535u64) as u16) as i32) == 512 && (ok == 0 || value > 64u32) {
-            SetDlgItemInt(
-                h,
-                16,
-                (if ok != 0 { 64 } else { light_limit(plan()) }) as u32,
-                0,
-            );
-            return 1i64;
-        }
-        if (ok != 0
-            && value <= 64u32
-            && active_set(plan()).is_null()
-            && (value as f64) != number(light_prefs(), c"maxLights".as_ptr().cast_mut(), 12.0f64))
-        {
-            setnum(
-                ensure(app().prefs.get(), c"lighting".as_ptr().cast_mut(), OBJECT),
-                c"maxLights".as_ptr().cast_mut(),
-                value as f64,
-            );
-            changed_lights(e, true);
-        }
-        return 1i64;
-    }
-    if cmd == 10 && ((((wp >> 16) & 65535u64) as u16) as i32) != 1 {
-        return 0i64;
-    }
-    let ok: bool = ((if cmd == 15 {
-        (light_preferences(h) as i32)
-    } else {
-        (if cmd >= 10 && cmd <= 14 {
-            (light_set_edit(h, cmd) as i32)
+    /// # Safety
+    /// Invoked by the active light table, with a live editor thread.
+    unsafe fn finish(&self, window: DialogWindow<'_>, list: ReportList<'_>, key: i32) {
+        let Some(edit) = self.editing.borrow_mut().take() else {
+            return;
+        };
+        let next = next_cell(edit.row, edit.column, key, keydown(16));
+        let result = if key == 27 || !edit.input.live() {
+            Ok(None)
         } else {
-            (selected_lights(h, e, cmd, index) as i32)
-        })
-    }) != 0);
-    if ok {
-        changed_lights(e, cmd == 15);
-        fill_lights(h, e, false);
+            edit.change()
+        };
+        // Detach before destruction. Focus and close events may reenter.
+        std::mem::drop(edit);
+        let valid = result.is_ok();
+        if let Ok(Some(change)) = result {
+            unsafe {
+                self.change(window, list, change);
+            }
+        }
+        window.child_text(
+            26,
+            if valid {
+                LIGHT_HINT
+            } else {
+                wide_str!("Invalid number. The original value was kept.")
+            },
+        );
+        if key == 0 {
+            return;
+        }
+        list.focus();
+        if let Some((row, col)) = next.filter(|_| valid) {
+            unsafe {
+                self.begin(window, list, row, col);
+            }
+        }
     }
-    return ok as i64;
+
+    /// # Safety
+    /// The owner is live and an edit is being dispatched on the editor
+    /// thread. Only owned drafts enter the nested dialogs.
+    unsafe fn action(
+        &self,
+        window: DialogWindow<'_>,
+        list: ReportList<'_>,
+        cmd: i32,
+        clicked: Option<i32>,
+    ) -> Option<LightOperation> {
+        let view = self.displayed()?;
+        if cmd == 15 {
+            let mode = app().lights_mode.get();
+            let draft = unsafe { PlanRef::from_raw(app().prefs.get()) }
+                .field(c"lighting")
+                .duplicate()
+                .unwrap_or_else(json::Owned::empty_object);
+            let (mode, lighting) = unsafe { lighting_options(window.handle, draft, mode) }?;
+            return Some(LightOperation::Options(mode, lighting));
+        }
+        if (10..=14).contains(&cmd) {
+            let selected = if cmd == 10 {
+                Some(window.combo_index(10)?)
+            } else {
+                None
+            };
+            let edit = unsafe {
+                SetChange::read(
+                    PlanRef::from_raw(scene_library().data),
+                    PlanRef::from_raw(plan()),
+                    cmd,
+                    selected,
+                )
+            }?;
+            return unsafe { edit.prompt(window.handle) }.map(LightOperation::Set);
+        }
+        if cmd == 18 {
+            return Some(LightOperation::Reset);
+        }
+        let all = window.checked(17);
+        if cmd == 21 || cmd == 22 {
+            return Some(LightOperation::Switch(
+                (0..view.lines.len()).collect(),
+                cmd == 21,
+                all,
+            ));
+        }
+        if !(23..=25).contains(&cmd) {
+            return None;
+        }
+        let rows = if let Some(i) = clicked {
+            vec![view.index(list, i)?]
+        } else {
+            view.selected(list)
+        };
+        let row = *rows.first()?;
+        if !window.is_live() {
+            return None;
+        }
+        match cmd {
+            23 => {
+                let mut fields = InspectorFields::default();
+                let page = {
+                    let state = self.changes.borrow();
+                    let (drawing, lib) = unsafe {
+                        (
+                            PlanRef::from_raw(plan()),
+                            PlanRef::from_raw(scene_library().data),
+                        )
+                    };
+                    if !state.valid_plan(drawing) {
+                        return None;
+                    }
+                    let item = drawing
+                        .field(c"objects")
+                        .at(state.rows.get(row)?.target.index);
+                    LightPage::add(&mut fields, lib, drawing, item, app().lights_mode.get())?
+                };
+                let mut draft = json::Owned::empty_object();
+                if !unsafe {
+                    LightPage::show(
+                        Some(page),
+                        window.handle,
+                        wide_str!("Light Data"),
+                        fields,
+                        &mut draft,
+                        None,
+                    )
+                } {
+                    return None;
+                }
+                Some(LightOperation::Fixture(
+                    row,
+                    FixtureChange::read(draft.view()),
+                    all,
+                ))
+            }
+            24 => {
+                let initial = view.lines[row].data.state;
+                let value = unsafe { brightness_dialog(window.handle, initial, rows.len()) }?;
+                Some(LightOperation::Power(rows, value, all))
+            }
+            25 => {
+                let show = rows.iter().any(|&i| !view.lines[i].data.shown);
+                Some(LightOperation::Positions(rows, show))
+            }
+            _ => None,
+        }
+    }
+
+    /// # Safety
+    /// Original Windows arguments delivered to the Adjust Lights resource.
+    unsafe fn message(&self, window: DialogWindow<'_>, msg: u32, wp: u64, lp: i64) -> i64 {
+        if !window.is_live() {
+            return 0;
+        }
+        let mut cmd = (wp & 65535) as i32;
+        let code = ((wp >> 16) & 65535) as i32;
+        if msg == 273 && cmd == 32 {
+            let editor = self.editing.borrow().clone();
+            if let Some(active) = editor {
+                active.input.on_command(code, lp)
+            }
+            return 1;
+        }
+        if self.dispatching.get() {
+            return i64::from(msg == 273);
+        }
+        let _busy = TemporaryCell::new(&self.dispatching, true);
+        let Some(list) = (unsafe { ReportList::attach(window, 20) }) else {
+            if msg == 272 {
+                window.end(false)
+            }
+            return 0;
+        };
+        if msg == 272 {
+            static ANCHORS: [DialogAnchor; 12] = [
+                DialogAnchor {
+                    id: 15,
+                    flags: MOVE_X,
+                },
+                DialogAnchor {
+                    id: 19,
+                    flags: GROW_X,
+                },
+                DialogAnchor {
+                    id: 20,
+                    flags: GROW_X | GROW_Y,
+                },
+                DialogAnchor {
+                    id: 21,
+                    flags: MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 22,
+                    flags: MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 23,
+                    flags: MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 24,
+                    flags: MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 25,
+                    flags: MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 9,
+                    flags: MOVE_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 1,
+                    flags: MOVE_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 2,
+                    flags: MOVE_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 26,
+                    flags: MOVE_Y | GROW_X,
+                },
+            ];
+
+            self.layout
+                .set(unsafe { dialog_layout(window.handle, &ANCHORS) });
+            if !list.checked_columns(
+                [
+                    wide_str!("On / Name"),
+                    wide_str!("Count"),
+                    wide_str!("Room"),
+                    wide_str!("Floor"),
+                    wide_str!("Type"),
+                    wide_str!("Intensity"),
+                    wide_str!("Color"),
+                    wide_str!("Brightness"),
+                    wide_str!("Position"),
+                ],
+                [130, 40, 84, 65, 57, 54, 49, 58, 49],
+                &[1, 5, 7],
+            ) {
+                window.end(false);
+                return 1;
+            }
+            window.edit_limit(16, 2);
+            unsafe { self.refresh(window, list, true) }
+            return 1;
+        }
+        if msg == REPORT_FINISH || msg == 32768 + 54 {
+            // Keep the native synchronous handle request for callers of
+            // the original interface. Posted messages use only tickets.
+            let matches = self.editing.borrow().as_ref().is_some_and(|e| {
+                if msg == REPORT_FINISH {
+                    e.input.ticket() == lp
+                } else {
+                    wp == 0 && e.input.is_control(lp)
+                }
+            });
+            if matches {
+                unsafe { self.finish(window, list, wp as i32) }
+            }
+            return 1;
+        }
+        if msg == 273 && cmd == 9 {
+            unsafe {
+                native_prompt(window.handle,wide_ptr!("Each fixture has its own intensity and color. The selected light set controls whether each fixture is on and how bright it appears. In Automatic mode, the closest lights that are on in the default set are used up to the maximum. Choose a named set for specific lights."),wide_ptr!("Help for Adjust Lights"),64);
+            }
+            return 1;
+        }
+        if msg == 5 {
+            unsafe { self.finish(window, list, 0) }
+        }
+        if !window.is_live() {
+            return 0;
+        }
+        if unsafe { resize_dialog(window.handle, self.layout.get(), msg, wp, lp) } {
+            return 1;
+        }
+        let mut clicked = None;
+        if msg == 78 {
+            let Some(view) = self.displayed() else {
+                return 0;
+            };
+            match unsafe { list.event(wp, lp) } {
+                Some(ReportEvent::Click {
+                    row,
+                    column,
+                    twice: false,
+                }) => {
+                    unsafe {
+                        self.finish(window, list, 0);
+                    }
+                    return i64::from(unsafe { self.begin(window, list, row, column) });
+                }
+                Some(ReportEvent::Click {
+                    row,
+                    column,
+                    twice: true,
+                }) => {
+                    if column >= 5 {
+                        return 1;
+                    }
+                    clicked = Some(row);
+                    cmd = 23;
+                }
+                Some(ReportEvent::EndEdit) => {
+                    unsafe {
+                        self.finish(window, list, 0);
+                    }
+                    return 0;
+                }
+                Some(ReportEvent::Key(113)) => {
+                    unsafe {
+                        self.finish(window, list, 0);
+                    }
+                    return i64::from(
+                        list.focused()
+                            .is_some_and(|i| unsafe { self.begin(window, list, i, 5) }),
+                    );
+                }
+                Some(ReportEvent::Changed) => {
+                    // SAFETY: the sender and LVN_ITEMCHANGED code were checked.
+                    let Some((row, selection, on)) = (unsafe { list.state_change(lp) }) else {
+                        return 0;
+                    };
+                    let Some(target) = view.index(list, row) else {
+                        return 0;
+                    };
+                    if let Some(on) = on {
+                        let op = LightOperation::Switch(vec![target], on, window.checked(17));
+                        return i64::from(unsafe { self.change(window, list, op) });
+                    }
+                    if selection {
+                        view.buttons(window, list)
+                    }
+                    return 0;
+                }
+                _ => return 0,
+            }
+        } else if msg != 273 {
+            return 0;
+        }
+        unsafe { self.finish(window, list, if cmd == 2 { 27 } else { 0 }) }
+        if !window.is_live() {
+            return 0;
+        }
+        if cmd == 1 || cmd == 2 {
+            window.end(cmd == 1);
+            return 1;
+        }
+        if cmd == 16 {
+            if code != 768 && code != 512 {
+                return 0;
+            }
+            let value = window.integer(16);
+            let value = match value {
+                Some(n) if n <= 64 => n,
+                Some(_) if code == 512 => {
+                    window.set_integer(16, 64);
+                    64
+                }
+                None if code == 512 => {
+                    let current = unsafe { light_limit(plan()) };
+                    window.set_integer(16, current as u32);
+                    return 1;
+                }
+                _ => return 1,
+            };
+            unsafe {
+                self.change(window, list, LightOperation::Limit(value));
+            }
+            return 1;
+        }
+        if cmd == 10 && code != 1 {
+            return 0;
+        }
+        let Some(op) = (unsafe { self.action(window, list, cmd, clicked) }) else {
+            return 0;
+        };
+        i64::from(unsafe { self.change(window, list, op) })
+    }
 }
 
+/// # Safety
+/// The caller owns the editor thread and its active document.
 unsafe fn adjust() {
-    let mut e: LightEdit = LightEdit::default();
-    start_lights(&raw mut e);
-    let result: i64 = native_dialog(
-        app().instance.get(),
-        (214u16 as u64) as *mut u16,
-        app().main.get(),
-        adjust_dialog,
-        &raw mut e as i64,
-    );
-    finish_lights(&raw mut e, result == 1i64);
+    let Some(mark) = DrawingMark::capture() else {
+        return;
+    };
+    let changes = unsafe {
+        LightEdit::read(
+            mark,
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(app().prefs.get()),
+            app().lights_mode.get(),
+        )
+    };
+    let table = Rc::new(LightTable {
+        changes: RefCell::new(changes),
+        view: RefCell::new(None),
+        layout: Cell::default(),
+        editing: RefCell::new(None),
+        dispatching: Cell::new(false),
+    });
+    let callback = table.clone();
+    // SAFETY: the registration pins the table through all nested callbacks.
+    let accepted = unsafe {
+        run_dialog(app().main.get(), 214, move |window, msg, wp, lp| {
+            callback.message(window, msg, wp, lp)
+        })
+    } == 1;
+    let Ok(table) = Rc::try_unwrap(table) else {
+        return;
+    };
+    std::mem::drop(table.editing.into_inner());
+    let mut state = table.changes.into_inner();
+    if !state.dirty && !state.prefs_changed {
+        return;
+    }
+    let accepted = {
+        // SAFETY: after the dialog, reacquire both roots on the editor
+        // thread. Neither a saved row nor a previous address is followed.
+        let (drawing, prefs) = unsafe {
+            (
+                PlanEdit::from_raw(plan()),
+                PlanEdit::from_raw(app().prefs.get()),
+            )
+        };
+        let mode = app().lights_mode.get();
+        let valid = state.valid_plan(drawing.view()) && state.valid_prefs(prefs.view(), mode);
+        if !accepted || !valid {
+            state.restore_plan(drawing);
+            app().lights_mode.set(state.restore_prefs(prefs, mode));
+        }
+        accepted && valid
+    };
+    if accepted && state.prefs_changed {
+        unsafe {
+            preferences_save();
+        }
+    }
+    if accepted && state.dirty && mark.current() {
+        unsafe {
+            changed(true);
+        }
+    }
+    app().rebuild.set(true);
+    unsafe {
+        redraw();
+        update_ui();
+    }
 }
 
 #[no_mangle]
@@ -4441,4 +4268,118 @@ fn brightness_requires_a_whole_percentage_in_range() {
     assert_eq!(parse("0000"), Some(0));
     assert_eq!(parse("067"), Some(67));
     assert_eq!(parse("1000"), Some(1000));
+}
+
+#[test]
+fn grid_keeps_inline_values_in_range_and_moves_through_columns() {
+    let parse = |s: &str| cell_number(&s.encode_utf16().collect::<Vec<_>>(), 1000);
+    assert_eq!(parse(" 7e1\t"), Some(70.));
+    assert_eq!(parse("1000"), Some(1000.));
+    for s in [
+        "", " ", "-1", "1001", "7x", "1\0bad", "NaN", "Inf", "1e9999",
+    ] {
+        assert!(parse(s).is_none());
+    }
+    assert_eq!(next_cell(4, 7, 9, false), Some((5, 5)));
+    assert_eq!(next_cell(4, 5, 9, true), Some((3, 7)));
+    assert_eq!(next_cell(0, 5, 9, true), None);
+    assert_eq!(next_cell(2, 6, 13, true), Some((1, 6)));
+    assert_eq!(next_cell(i32::MAX, 7, 9, false), None);
+    assert_eq!(next_cell(0, 5, 27, false), None);
+}
+
+#[test]
+fn cancelled_light_preview_restores_only_rows_it_still_owns() {
+    with_test_editor(|| {
+        let lib =
+            json::Owned::from_bytes(br#"{"items":{"lamp":{"lights":[{"lumens":500}]}}}"#).unwrap();
+        let mut plan = json::Owned::from_bytes(
+            br#"{"settings":{},"objects":[
+          {"id":"A","catalogId":"lamp","label":"Desk","props":{"on":true}},
+          {"id":"B","catalogId":"lamp","label":"Hall"}]}"#,
+        )
+        .unwrap();
+        let mut prefs = json::Owned::empty_object();
+        let doc = Document {
+            plan: plan.as_mut_ptr(),
+            ..app().doc.get()
+        };
+        let editor = app();
+        let _restore = TemporaryCell::new(&editor.doc, doc);
+        let mark = DrawingMark::capture().unwrap();
+        let mut state = LightEdit::read(mark, lib.view(), plan.view(), prefs.view(), 0);
+        let expected = plan.view().field(c"objects").at(0).stamp(0);
+        let switch = LightOperation::Switch(vec![0, 1], false, false);
+        assert!(state
+            .apply(lib.view(), plan.edit(), prefs.edit(), 0, switch)
+            .is_some());
+        let current = plan.view().stamp(0);
+        let bad = LightOperation::Switch(vec![0, 3], true, false);
+        assert!(state
+            .apply(lib.view(), plan.edit(), prefs.edit(), 0, bad)
+            .is_none());
+        assert_eq!(plan.view().stamp(0), current);
+        let mut other = json::Owned::empty_object();
+        other.edit().set_text(c"id", c"C");
+        other.edit().set_text(c"label", c"Replacement");
+        let stamp = other.view().stamp(0);
+        plan.edit().field(c"objects").exchange(1, other).unwrap();
+        assert!(!state.valid_plan(plan.view()));
+        state.restore_plan(plan.edit());
+        assert_eq!(plan.view().field(c"objects").at(0).stamp(0), expected);
+        assert_eq!(plan.view().field(c"objects").at(1).stamp(0), stamp);
+    })
+}
+
+#[test]
+fn changed_document_or_preferences_invalidates_late_lighting_results() {
+    with_test_editor(|| {
+        let mut plan = json::Owned::from_bytes(br#"{"settings":{},"objects":[]}"#).unwrap();
+        let mut prefs = json::Owned::empty_object();
+        let doc = Document {
+            plan: plan.as_mut_ptr(),
+            ..app().doc.get()
+        };
+        let editor = app();
+        let _restore = TemporaryCell::new(&editor.doc, doc);
+        let lib = PlanRef::empty();
+        let mut state = LightEdit::read(
+            DrawingMark::capture().unwrap(),
+            lib,
+            plan.view(),
+            prefs.view(),
+            0,
+        );
+        let blank = LightOperation::Set(SetChange::Add(NewSet::blank(c"new")));
+        let before = plan.view().stamp(0);
+        state
+            .apply(lib, plan.edit(), prefs.edit(), 0, blank)
+            .unwrap();
+        let edited = plan.view().stamp(0);
+        assert_ne!(edited, before);
+        app().doc.set(Document {
+            instance: doc.instance + 1,
+            ..doc
+        });
+        state.restore_plan(plan.edit());
+        assert_eq!(plan.view().stamp(0), edited);
+        assert!(state
+            .apply(lib, plan.edit(), prefs.edit(), 0, LightOperation::Reset)
+            .is_none());
+        app().doc.set(doc);
+        state.restore_plan(plan.edit());
+        assert_eq!(plan.view().stamp(0), before);
+        let mut edit = LightEdit::read(
+            DrawingMark::capture().unwrap(),
+            lib,
+            plan.view(),
+            prefs.view(),
+            0,
+        );
+        edit.apply(lib, plan.edit(), prefs.edit(), 0, LightOperation::Limit(20))
+            .unwrap();
+        prefs.edit().field(c"lighting").set_number(c"maxLights", 7.);
+        assert_eq!(edit.restore_prefs(prefs.edit(), 0), 0);
+        assert_eq!(prefs.view().field(c"lighting").num(c"maxLights"), 7.);
+    })
 }

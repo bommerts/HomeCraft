@@ -1543,6 +1543,63 @@ impl<'a> ReportList<'a> {
 }
 
 impl DialogWindow<'_> {
+    fn combo_handle(self, id: i32) -> Option<*mut c_void> {
+        if !self.is_live() {
+            return None;
+        }
+        let combo = unsafe { GetDlgItem(self.handle, id) };
+        if combo.is_null() {
+            return None;
+        }
+        let mut class = [0u16; 32];
+        // SAFETY: read a class name into a local buffer. Owner-drawn combo
+        // boxes without CBS_HASSTRINGS retain item data instead of copying.
+        let n = unsafe { GetClassNameW(combo, class.as_mut_ptr(), class.len() as i32) };
+        let style = unsafe { GetWindowLongPtrW(combo, -16) };
+        if n <= 0
+            || wide_content(&class) != wide_content(wide_str!("ComboBox"))
+            || (style & (16 | 32) != 0 && style & 512 == 0)
+        {
+            return None;
+        }
+        Some(combo)
+    }
+    pub(crate) fn combo<'a>(
+        self,
+        id: i32,
+        labels: impl IntoIterator<Item = &'a [u16]>,
+        selected: i32,
+    ) -> Option<()> {
+        let combo = self.combo_handle(id)?;
+        // SAFETY: the string combo copies each label during CB_ADDSTRING.
+        // Reset and selection can synchronously notify the owner.
+        unsafe {
+            SendMessageW(combo, 331, 0, 0);
+        }
+        for (index, label) in labels.into_iter().enumerate() {
+            if !label.contains(&0) || self.combo_handle(id)? != combo {
+                return None;
+            }
+            let i = unsafe { SendMessageW(combo, 323, 0, label.as_ptr() as i64) };
+            if usize::try_from(i).ok()? != index {
+                return None;
+            }
+        }
+        if self.combo_handle(id)? != combo {
+            return None;
+        }
+        unsafe {
+            SendMessageW(combo, 334, selected as u64, 0);
+        }
+        self.is_live().then_some(())
+    }
+    pub(crate) fn combo_index(self, id: i32) -> Option<i32> {
+        let combo = self.combo_handle(id)?;
+        // SAFETY: CB_GETCURSEL returns a numeric index, or -1.
+        let index = unsafe { SendMessageW(combo, 327, 0, 0) } as i32;
+        (index >= 0 && self.is_live()).then_some(index)
+    }
+
     pub(crate) fn checked(self, id: i32) -> bool {
         if !self.is_live() {
             return false;
@@ -1944,7 +2001,7 @@ fn list_labels_require_terminators_and_columns_share_rounding() {
 
 /// A report cell edit is identified by a non-reused number. Focus loss
 /// posts that number so an old message cannot finish a replacement editor.
-pub(crate) const REPORT_FINISH: u32 = 32768 + 54;
+pub(crate) const REPORT_FINISH: u32 = 32768 + 429;
 
 struct InputBinding {
     owner: *mut c_void,
@@ -2029,6 +2086,9 @@ impl ReportInput {
     }
     pub(crate) fn live(&self) -> bool {
         self.state.live().is_some()
+    }
+    pub(crate) fn is_control(&self, identity: i64) -> bool {
+        self.state.live() == Some(identity as *mut c_void)
     }
     pub(crate) fn on_command(&self, notification: i32, lp: i64) {
         if matches!(notification, 512 | 4 | 9) && self.state.live() == Some(lp as *mut c_void) {

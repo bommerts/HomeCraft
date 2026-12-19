@@ -10689,6 +10689,35 @@ static int cancel_light_grid(HWND h) {
 static int adjust_light_grid(HWND h) {
     return change_light_grid(h, true);
 }
+static int stale_light_grid(HWND h) {
+    HWND list = GetDlgItem(h, 20);
+    HWND old = light_cell(h, 0, 5);
+    CHECK(SetWindowTextW(old, L"111"));
+    SendMessageW(h, WM_COMMAND, MAKEWPARAM(32, EN_KILLFOCUS), (LPARAM)old);
+    MSG late = {0};
+    CHECK(PeekMessageW(&late, h, WM_APP + 429, WM_APP + 429, PM_REMOVE));
+    SendMessageW(old, WM_KEYDOWN, VK_ESCAPE, 0);
+    HWND edit = light_cell(h, 1, 5);
+    CHECK(SetWindowTextW(edit, L"222"));
+    DispatchMessageW(&late);
+    CHECK(GetDlgItem(h, 32) == edit);
+    check_control_text(h, 32, L"222");
+    CHECK(DestroyWindow(edit));
+    edit = light_cell(h, 0, 5);
+    CHECK(SetWindowTextW(edit, L"333"));
+    app.doc.instance++;
+    dialog_press(h, IDOK);
+    CHECK(!GetDlgItem(h, 32));
+    CHECK(ListView_GetItemCount(list) == 2);
+    return IDOK;
+}
+static int stale_brightness(HWND h) {
+    CHECK(SetDlgItemTextW(h, 11, L"55"));
+    app.doc.instance++;
+    dialog_press(h, IDOK);
+    return IDOK;
+}
+
 static void light_table_commands(void) {
     command(NEW_PLAN);
     Json *prefs = app.prefs;
@@ -10707,6 +10736,17 @@ static void light_table_commands(void) {
     select_one(a);
     uint64_t original = json_stamp(0, p), initial = json_stamp(0, app.prefs);
     int step = app.doc.current;
+    unsigned instance = app.doc.instance;
+    expect_step((DialogStep){214, L"Adjust Lights", NULL, stale_light_grid});
+    command(EL_ADJUST);
+    CHECK(app.doc.instance == instance + 1 && app.doc.current == step);
+    app.doc.instance = instance;
+    CHECK(json_stamp(0, p) == original && json_stamp(0, app.prefs) == initial);
+    expect_step((DialogStep){237, L"Adjust Brightness", NULL, stale_brightness});
+    command(EL_BRIGHTNESS);
+    CHECK(app.doc.instance == instance + 1 && app.doc.current == step);
+    app.doc.instance = instance;
+    CHECK(json_stamp(0, p) == original);
     expect_step((DialogStep){214, L"Adjust Lights", NULL, cancel_light_grid});
     command(EL_ADJUST);
     CHECK(json_stamp(0, p) == original && json_stamp(0, app.prefs) == initial && !app.lights_mode &&
