@@ -1726,12 +1726,8 @@ unsafe fn preferences() {
     }
 }
 
-const units_options: &[i8; 71] = &[
-    102i8, 116, 45, 105, 110, 61, 70, 101, 101, 116, 32, 97, 110, 100, 32, 105, 110, 99, 104, 101,
-    115, 124, 105, 110, 61, 73, 110, 99, 104, 101, 115, 124, 109, 109, 61, 77, 105, 108, 108, 105,
-    109, 101, 116, 101, 114, 115, 124, 99, 109, 61, 67, 101, 110, 116, 105, 109, 101, 116, 101,
-    114, 115, 124, 109, 61, 77, 101, 116, 101, 114, 115, 0,
-];
+const DISPLAY_UNITS: &CStr =
+    c"ft-in=Feet and inches|in=Inches|mm=Millimeters|cm=Centimeters|m=Meters";
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::rc::Rc;
@@ -1742,7 +1738,7 @@ struct DeviceField {
     slot: CString,
     path: CString,
     label: [u16; 128],
-    items: json::Owned,
+    items: InspectorChoices,
 }
 
 struct DeviceChoices {
@@ -1781,7 +1777,7 @@ impl DeviceChoices {
                     slot: slot.into(),
                     path: bounded_label(&[c"electrical.library.", slot], 95),
                     label,
-                    items,
+                    items: InspectorChoices::new(items),
                 }
             })
             .collect();
@@ -1795,28 +1791,23 @@ impl DeviceChoices {
         }
     }
 
-    // The boxed field storage, terminated labels and item lists never
-    // move or change while the inspector borrows its Setting records.
-    fn append_fields(&self, out: &mut Vec<Setting>) {
-        out.extend(self.fields.iter().map(|field| Setting {
-            page: if field.slot.as_bytes().starts_with(b"light") {
-                wide_ptr!("Light fixtures")
+    fn append_fields(&self, fields: &mut InspectorFields) {
+        for field in &self.fields {
+            let page: &[u16] = if field.slot.as_bytes().starts_with(b"light") {
+                wide_str!("Light fixtures")
             } else {
-                wide_ptr!("Outlets and switches")
-            },
-            label: field.label.as_ptr().cast_mut(),
-            path: field.path.as_ptr().cast_mut(),
-            type_: CHOICE,
-            items: field.items.as_ptr().cast_mut(),
-            ..Default::default()
-        }));
-        out.push(Setting {
-            page: wide_ptr!("Light fixtures"),
-            path: c"_resetElectrical".as_ptr().cast_mut(),
-            label: wide_ptr!("Reset all device defaults"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        });
+                wide_str!("Outlets and switches")
+            };
+            fields
+                .add(page, &field.path, &field.label, CHOICE)
+                .shared_items(&field.items);
+        }
+        fields.add(
+            wide_str!("Light fixtures"),
+            c"_resetElectrical",
+            wide_str!("Reset all device defaults"),
+            CHECK_BOX,
+        );
     }
 
     fn draft(
@@ -2462,31 +2453,34 @@ unsafe fn choose_device(
     table.finish(unsafe { PlanRef::from_raw(scene_library().data) })
 }
 
-unsafe fn device_table_edit(h: *mut c_void, changes: *mut Json, choices: &DeviceChoices) {
-    // SAFETY: the inspector owns its change set until this edit returns.
-    // Borrow it once for the initial snapshot, and only again on acceptance.
-    let Ok(mut working) = choices.working.try_borrow_mut() else {
-        return;
-    };
-    let trial = unsafe {
-        let changes = PlanRef::from_raw(changes);
-        if !changes.flag(c"_devices") {
-            return;
+/// # Safety
+/// The registered inspector is on the UI thread. Its host owns any nested
+/// device picker. No changes or device table borrow crosses that dispatch.
+unsafe fn edit_default_devices(h: *mut c_void, update: &InspectorUpdate, choices: &DeviceChoices) {
+    let trial = update.edit(|changes| {
+        if !changes.view().flag(c"_devices") {
+            return None;
         }
-        choices.draft(
-            working.view(),
-            changes,
-            PlanRef::from_raw(scene_library().data),
-        )
-    };
-    let Some(trial) = trial else {
+        let current = choices.working.try_borrow().ok()?;
+        choices.draft(current.view(), changes.view(), unsafe {
+            PlanRef::from_raw(scene_library().data)
+        })
+    });
+    let Some(Some(trial)) = trial else {
         return;
     };
     let Some(edited) = (unsafe { choose_device(h, trial, None) }) else {
         return;
     };
-    choices.publish(edited.view(), unsafe { PlanEdit::from_raw(changes) });
-    *working = edited;
+    let Ok(mut working) = choices.working.try_borrow_mut() else {
+        return;
+    };
+    if update
+        .edit(|changes| choices.publish(edited.view(), changes))
+        .is_some()
+    {
+        *working = edited;
+    }
 }
 
 struct SiteDefaults {
@@ -2542,349 +2536,1443 @@ impl SiteDefaults {
     }
 }
 
+#[derive(Clone, Copy)]
+struct DisplayExample {
+    metric: bool,
+    units: i32,
+    fraction: i32,
+    decimals: i32,
+}
+
+fn display_integer(value: &CStr) -> i32 {
+    value
+        .to_str()
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+}
+
+impl DisplayExample {
+    fn read(drawing: PlanRef<'_>) -> Self {
+        let (fraction, decimals) = display_precision(drawing);
+        Self {
+            metric: uses_metric(drawing),
+            units: plan_units(drawing),
+            fraction,
+            decimals,
+        }
+    }
+
+    fn reset(self, mut changes: PlanEdit<'_>) -> bool {
+        if !changes.view().flag(c"_defaultDisplay") {
+            return false;
+        }
+        changes.set_text(
+            c"unitDisplay.units",
+            if self.metric { c"mm" } else { c"ft-in" },
+        );
+        changes.set_text(c"_fraction", c"8");
+        changes.set_text(c"_decimalPlaces", c"auto");
+        true
+    }
+
+    fn units(self, changes: PlanRef<'_>) -> i32 {
+        (FEET..=METERS)
+            .find(|&u| changes.is(c"unitDisplay.units", unit_name(u)))
+            .unwrap_or(self.units)
+    }
+
+    fn render(self, changes: PlanRef<'_>, units: i32) -> CString {
+        let fraction = if changes.has(c"_fraction") {
+            display_integer(changes.text(c"_fraction"))
+        } else {
+            self.fraction
+        };
+        let decimals = if !changes.has(c"_decimalPlaces") {
+            self.decimals
+        } else if changes.is(c"_decimalPlaces", c"auto") {
+            -1
+        } else {
+            display_integer(changes.text(c"_decimalPlaces"))
+        };
+        let long = measurement_text(150.5, units, fraction, decimals);
+        let short = measurement_text(4.5, units, fraction, decimals);
+        CString::new(format!("{long}, {short}")).unwrap_or_default()
+    }
+
+    fn preview(self, update: &InspectorUpdate) {
+        if update.edit(|changes| self.reset(changes)) == Some(true) {
+            for key in [c"unitDisplay.units", c"_fraction", c"_decimalPlaces"] {
+                update.refresh(key);
+            }
+        }
+        let Some(units) = update.edit(|changes| self.units(changes.view())) else {
+            return;
+        };
+        update.enable(c"_fraction", units < MM);
+        update.enable(c"_decimalPlaces", units >= MM);
+        update.edit(|mut changes| {
+            let example = self.render(changes.view(), units);
+            changes.set_text(c"_example", &example);
+        });
+        update.refresh(c"_example");
+    }
+}
+
 struct PlanDefaultsEdit {
     site: RefCell<SiteDefaults>,
     devices: DeviceChoices,
+    display: DisplayExample,
+    dispatching: std::cell::Cell<bool>,
 }
 
+/// # Safety
+/// The inspector invokes this callback synchronously on its owner thread.
+/// A stale window or a retired context is ignored before reading editor data.
 unsafe extern "C" fn plan_format_edit(h: *mut c_void, changes: *mut Json, ctx: *mut c_void) {
-    // SAFETY: inspect_settings pins this context until the last callback
-    // returns. The inspector and the catalog are separate trees.
-    let state = unsafe { &*ctx.cast::<PlanDefaultsEdit>() };
-    let (height, refresh) = unsafe {
-        state.site.borrow_mut().update(
-            PlanEdit::from_raw(changes),
-            PlanRef::from_raw(scene_library().data).field(c"site"),
-        )
+    let Some(state) = InspectorContext::<PlanDefaultsEdit>::lookup(ctx) else {
+        return;
+    };
+    let Some(update) = InspectorUpdate::for_edit(h, changes, ctx) else {
+        return;
+    };
+    if state.dispatching.get() {
+        return;
+    }
+    let _dispatch = TemporaryCell::new(&state.dispatching, true);
+    let Some((height, refresh)) = update.edit(|changes| {
+        let library = unsafe { PlanRef::from_raw(scene_library().data) };
+        state
+            .site
+            .borrow_mut()
+            .update(changes, library.field(c"site"))
+    }) else {
+        return;
     };
     if let Some(height) = height {
         inspector_number_default(h, c"site.fenceHeight", height, None);
     }
     for path in refresh {
-        refresh_inspector_field(h, path.as_ptr().cast_mut());
+        update.refresh(&path);
     }
-    device_table_edit(h, changes, &state.devices);
-    if flag(changes, c"_defaultDisplay".as_ptr().cast_mut()) {
-        setstr(
-            changes,
-            c"unitDisplay.units".as_ptr().cast_mut(),
-            if (metric_plan(plan()) as i32) != 0 {
-                c"mm".as_ptr().cast_mut()
-            } else {
-                c"ft-in".as_ptr().cast_mut()
-            },
-        );
-        setstr(
-            changes,
-            c"_fraction".as_ptr().cast_mut(),
-            c"8".as_ptr().cast_mut(),
-        );
-        setstr(
-            changes,
-            c"_decimalPlaces".as_ptr().cast_mut(),
-            c"auto".as_ptr().cast_mut(),
-        );
-        refresh_inspector_field(h, c"unitDisplay.units".as_ptr().cast_mut());
-        refresh_inspector_field(h, c"_fraction".as_ptr().cast_mut());
-        refresh_inspector_field(h, c"_decimalPlaces".as_ptr().cast_mut());
+    unsafe { edit_default_devices(h, &update, &state.devices) };
+    state.display.preview(&update);
+}
+
+fn accept_format(mut settings: PlanEdit<'_>) {
+    let fraction = settings.view().field(c"_fraction");
+    let fraction = (!fraction.is_null()).then(|| display_integer(fraction.as_text()));
+    let places = settings.view().field(c"_decimalPlaces");
+    let places = (!places.is_null()).then(|| places.as_text().to_owned());
+    let mut display = settings.ensure_object(c"unitDisplay");
+    if let Some(fraction) = fraction {
+        display.set_number(c"fraction", f64::from(fraction));
     }
-    let mut u: i32 = units(plan());
-    {
-        let mut i: i32 = FEET;
-        while i <= METERS {
-            if is(
-                changes,
-                c"unitDisplay.units".as_ptr().cast_mut(),
-                unit_name(i).as_ptr().cast_mut(),
-            ) {
-                u = i;
-            }
-            i += 1;
+    if let Some(places) = places {
+        if places.as_c_str() == c"auto" {
+            display.set_null(c"decimals");
+        } else {
+            display.set_number(c"decimals", f64::from(display_integer(&places)));
         }
     }
-    enable_inspector_field(h, c"_fraction".as_ptr().cast_mut(), u < MM);
-    enable_inspector_field(h, c"_decimalPlaces".as_ptr().cast_mut(), u >= MM);
-    let fraction: i32 = if !get(changes, c"_fraction".as_ptr().cast_mut()).is_null() {
-        atoi(text(changes, c"_fraction".as_ptr().cast_mut()))
-    } else {
-        plan_fraction(plan())
+    for key in [c"_example", c"_fraction", c"_decimalPlaces"] {
+        settings.unset(key);
+    }
+}
+
+#[test]
+fn display_edits_keep_preview_values_out_of_the_saved_settings() {
+    let mut draft = json::Owned::from_bytes(
+        br#"{"_defaultDisplay":true,"_fraction":"4","_decimalPlaces":"3","_example":"before"}"#,
+    )
+    .unwrap();
+    let metric = DisplayExample {
+        metric: true,
+        units: FEET,
+        fraction: 16,
+        decimals: 2,
     };
-    let places: i32 = if get(changes, c"_decimalPlaces".as_ptr().cast_mut()).is_null() {
-        plan_decimals(plan())
-    } else {
-        (if (is(
-            changes,
-            c"_decimalPlaces".as_ptr().cast_mut(),
-            c"auto".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            (-1i32)
+    assert!(metric.reset(draft.edit()));
+    assert_eq!(metric.units(draft.view()), MM);
+    assert!(!metric.render(draft.view(), MM).is_empty());
+    accept_format(draft.edit());
+    assert_eq!(
+        draft
+            .view()
+            .property(c"unitDisplay.fraction")
+            .scalar_number(),
+        8.
+    );
+    assert_eq!(draft.view().property(c"unitDisplay.decimals").kind(), NIL);
+    assert!(!draft.view().has(c"_example"));
+    assert!(!draft.view().has(c"_decimalPlaces"));
+}
+
+const PLANT_KEYS: [&CStr; 4] = [
+    c"plantGrowthYears",
+    c"plantSeason",
+    c"plantRender",
+    c"plantZone",
+];
+const WALL_KEYS: [(&CStr, &CStr); 2] = [
+    (c"exteriorWallThickness", c"exteriorWallType"),
+    (c"interiorWallThickness", c"interiorWallType"),
+];
+
+fn default_choices(
+    drawing: PlanRef<'_>,
+    devices: &DeviceChoices,
+    has_saved: bool,
+    height: f64,
+    catalog: PlanRef<'_>,
+    library: PlanRef<'_>,
+) -> InspectorFields {
+    let metric = uses_metric(drawing);
+    let dormer = drawing.settings().field(c"roofDormerDefaults");
+    let dp = default_dormer_pitch(dormer);
+    let mansard = dormer.is(c"type", c"mansard");
+    let types = drawing
+        .field(c"wallTypes")
+        .duplicate()
+        .map(InspectorChoices::new);
+    let terrain_materials = InspectorChoices::new(material_choices(library, catalog, drawing));
+    let paving = library
+        .field(c"site")
+        .field(c"materials")
+        .duplicate()
+        .map(InspectorChoices::new);
+    let mut fields = InspectorFields::default();
+    fields
+        .add(
+            wide_str!("Plan"),
+            c"_system",
+            wide_str!("Plan units"),
+            READ_FIELD,
+        )
+        .options(if metric { c"Metric" } else { c"U.S. units" });
+    fields
+        .add(
+            wide_str!("Plan"),
+            c"unitDisplay.units",
+            wide_str!("Display units"),
+            CHOICE,
+        )
+        .options(DISPLAY_UNITS);
+    fields
+        .add(
+            wide_str!("Plan"),
+            c"_fraction",
+            wide_str!("Smallest fraction"),
+            CHOICE,
+        )
+        .options(c"2=1/2 inch|4=1/4 inch|8=1/8 inch|16=1/16 inch|32=1/32 inch");
+    fields
+        .add(
+            wide_str!("Plan"),
+            c"_decimalPlaces",
+            wide_str!("Decimal places"),
+            CHOICE,
+        )
+        .options(c"auto=Automatic|0=0|1=1|2=2|3=3|4=4");
+    fields.add(
+        wide_str!("Plan"),
+        c"_example",
+        wide_str!("Example"),
+        READ_FIELD,
+    );
+    fields
+        .add(
+            wide_str!("Plan"),
+            c"_defaultDisplay",
+            wide_str!("Display format"),
+            ACTION_FIELD,
+        )
+        .options(c"Use plan units");
+    fields
+        .add(
+            wide_str!("Plan"),
+            c"ceilingHeight",
+            wide_str!("Ceiling height"),
+            POSITIVE,
+        )
+        .range(109.125, 1., 12000.);
+    fields
+        .add(
+            wide_str!("Plan"),
+            c"floorThickness",
+            wide_str!("Floor structure"),
+            POSITIVE,
+        )
+        .range(12.625, 0.01, 1200.);
+    let field = fields.add(
+        wide_str!("Walls"),
+        c"exteriorWallType",
+        wide_str!("Exterior wall type"),
+        CHOICE,
+    );
+    if let Some(items) = &types {
+        field.shared_items(items);
+    }
+    let field = fields.add(
+        wide_str!("Walls"),
+        c"interiorWallType",
+        wide_str!("Interior wall type"),
+        CHOICE,
+    );
+    if let Some(items) = &types {
+        field.shared_items(items);
+    }
+    fields
+        .add(
+            wide_str!("Walls"),
+            c"exteriorWallThickness",
+            wide_str!("Exterior wall thickness"),
+            POSITIVE,
+        )
+        .range(7.1875, 0.01, 1200.);
+    fields
+        .add(
+            wide_str!("Walls"),
+            c"interiorWallThickness",
+            wide_str!("Interior wall thickness"),
+            POSITIVE,
+        )
+        .range(4.5, 0.01, 1200.);
+    fields
+        .add(
+            wide_str!("Walls"),
+            c"autoMergeCollinearWalls",
+            wide_str!("Merge straight walls"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    let field = fields
+        .add(
+            wide_str!("Pony walls"),
+            c"ponyDefaults.lowerTypeId",
+            wide_str!("Lower wall type"),
+            CHOICE,
+        )
+        .options(c"stone-8");
+    if let Some(items) = &types {
+        field.shared_items(items);
+    }
+    fields
+        .add(
+            wide_str!("Pony walls"),
+            c"ponyDefaults.height",
+            wide_str!("Split above floor"),
+            POSITIVE,
+        )
+        .range(36., 1., 10000.);
+    fields.add(wide_str!("Pony walls"),c"ponyDefaults.align",wide_str!("Alignment"),CHOICE).options(c"main-inside=Main layer inside|main-outside=Main layer outside|interior=Interior|exterior=Exterior|center=Center");
+    fields
+        .add(
+            wide_str!("Pony walls"),
+            c"ponyDefaults.cap",
+            wide_str!("Cap lower section"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Doors and windows"),
+            c"openingDefaults.door-interior.width",
+            wide_str!("Interior door width"),
+            POSITIVE,
+        )
+        .range(32., 0.1, 1200.);
+    fields
+        .add(
+            wide_str!("Doors and windows"),
+            c"openingDefaults.door-interior.height",
+            wide_str!("Interior door height"),
+            POSITIVE,
+        )
+        .range(80., 0.1, 1200.);
+    fields
+        .add(
+            wide_str!("Doors and windows"),
+            c"openingDefaults.door-exterior.width",
+            wide_str!("Exterior door width"),
+            POSITIVE,
+        )
+        .range(36., 0.1, 1200.);
+    fields
+        .add(
+            wide_str!("Doors and windows"),
+            c"openingDefaults.door-exterior.height",
+            wide_str!("Exterior door height"),
+            POSITIVE,
+        )
+        .range(80., 0.1, 1200.);
+    fields
+        .add(
+            wide_str!("Doors and windows"),
+            c"openingDefaults.window.width",
+            wide_str!("Window width"),
+            POSITIVE,
+        )
+        .range(36., 0.1, 1200.);
+    fields
+        .add(
+            wide_str!("Doors and windows"),
+            c"openingDefaults.window.height",
+            wide_str!("Window height"),
+            POSITIVE,
+        )
+        .range(48., 0.1, 1200.);
+    fields
+        .add(
+            wide_str!("Doors and windows"),
+            c"openingDefaults.window.sill",
+            wide_str!("Window sill"),
+            DISTANCE,
+        )
+        .range(32., 0., 1200.);
+    fields
+        .add(
+            wide_str!("Schedule labels"),
+            c"scheduleLabels.door.format",
+            wide_str!("Door labels"),
+            CHOICE,
+        )
+        .options(c"both=Callout and label|label=Label only|callout=Callout only");
+    fields
+        .add(
+            wide_str!("Schedule labels"),
+            c"scheduleLabels.door.prefix",
+            wide_str!("Door prefix"),
+            LABEL,
+        )
+        .options(c"D");
+    fields
+        .add(
+            wide_str!("Schedule labels"),
+            c"scheduleLabels.door.start",
+            wide_str!("First door number"),
+            INTEGER,
+        )
+        .range(1., 0., 999999.);
+    fields
+        .add(
+            wide_str!("Schedule labels"),
+            c"scheduleLabels.window.format",
+            wide_str!("Window labels"),
+            CHOICE,
+        )
+        .options(c"both=Callout and label|label=Label only|callout=Callout only");
+    fields
+        .add(
+            wide_str!("Schedule labels"),
+            c"scheduleLabels.window.prefix",
+            wide_str!("Window prefix"),
+            LABEL,
+        )
+        .options(c"W");
+    fields
+        .add(
+            wide_str!("Schedule labels"),
+            c"scheduleLabels.window.start",
+            wide_str!("First window number"),
+            INTEGER,
+        )
+        .range(1., 0., 999999.);
+    fields
+        .add(
+            wide_str!("Room labels"),
+            c"roomLabels.name",
+            wide_str!("Name"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Room labels"),
+            c"roomLabels.dims",
+            wide_str!("Dimensions"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Room labels"),
+            c"roomLabels.area",
+            wide_str!("Area"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Room labels"),
+            c"roomLabels.areaKind",
+            wide_str!("Measure to"),
+            CHOICE,
+        )
+        .options(c"interior=Interior|standard=Standard");
+    fields
+        .add(
+            wide_str!("Room labels"),
+            c"roomLabels.size",
+            wide_str!("Text height"),
+            POSITIVE,
+        )
+        .range(9., 0.1, 120.);
+    fields.add(
+        wide_str!("Room labels"),
+        c"roomLabels.uppercase",
+        wide_str!("Uppercase names"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Room labels"),
+            c"roomLabels.unspecified",
+            wide_str!("Unnamed rooms"),
+            CHOICE,
+        )
+        .options(c"none=Hide|size=Show size only");
+    fields
+        .add(
+            wide_str!("Roof"),
+            c"roofPitch",
+            wide_str!("Pitch"),
+            ROOF_PITCH,
+        )
+        .range(6., 0., 120.);
+    fields.add(
+        wide_str!("Roof"),
+        c"roofPitchDegrees",
+        wide_str!("Pitch in degrees"),
+        CHECK_BOX,
+    );
+    fields.add(
+        wide_str!("Roof"),
+        c"autoRoof",
+        wide_str!("Auto rebuild roofs"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Roof"),
+            c"eaveOverhang",
+            wide_str!("Eave overhang"),
+            DISTANCE,
+        )
+        .range(18., 0., 1200.);
+    fields
+        .add(
+            wide_str!("Roof"),
+            c"gableOverhang",
+            wide_str!("Gable overhang"),
+            DISTANCE,
+        )
+        .range(12., 0., 1200.);
+    fields
+        .add(
+            wide_str!("Roof"),
+            c"roofThickness",
+            wide_str!("Thickness"),
+            POSITIVE,
+        )
+        .range(8.75, 0.01, 1200.);
+    fields
+        .add(
+            wide_str!("Roof"),
+            c"rafterDepth",
+            wide_str!("Rafter depth"),
+            POSITIVE,
+        )
+        .range(7.25, 0.01, 1200.);
+    fields
+        .add(
+            wide_str!("Roof"),
+            c"roofFraming",
+            wide_str!("Framing"),
+            CHOICE,
+        )
+        .options(c"rafters=Rafters|trusses=Trusses");
+    fields
+        .add(
+            wide_str!("Roof"),
+            c"fasciaHeight",
+            wide_str!("Fascia height"),
+            DISTANCE,
+        )
+        .range(7.25, 0., 120.);
+    fields
+        .add(wide_str!("Roof"), c"soffit", wide_str!("Soffit"), CHOICE)
+        .options(c"boxed=Boxed|sloped=Sloped|open=Open");
+    fields
+        .add(
+            wide_str!("Roof"),
+            c"gutters",
+            wide_str!("Gutters"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Dormer"),
+            c"roofDormerDefaults.type",
+            wide_str!("Roof style"),
+            CHOICE,
+        )
+        .options(c"gable=Gable|hip=Hip|shed=Shed|gambrel=Gambrel|mansard=Mansard|barrel=Barrel");
+    fields
+        .add(
+            wide_str!("Dormer"),
+            c"roofDormerDefaults.width",
+            wide_str!("Width"),
+            POSITIVE,
+        )
+        .range(66., 24., 360.);
+    fields
+        .add(
+            wide_str!("Dormer"),
+            c"roofDormerDefaults.wallHeight",
+            wide_str!("Wall height"),
+            POSITIVE,
+        )
+        .range(48., 18., 144.);
+    fields
+        .add(
+            wide_str!("Dormer"),
+            c"roofDormerDefaults.pitch",
+            wide_str!("Pitch"),
+            ROOF_PITCH,
+        )
+        .range(dp, 0.5, 24.);
+    fields
+        .add(
+            wide_str!("Dormer"),
+            c"roofDormerDefaults.upperPitch",
+            wide_str!("Upper pitch"),
+            ROOF_PITCH,
+        )
+        .range(if mansard { 4. } else { 5. }, 0.5, 24.);
+    fields
+        .add(
+            wide_str!("Dormer"),
+            c"roofDormerDefaults.inFromEave",
+            wide_str!("In from eave"),
+            POSITIVE,
+        )
+        .range(if mansard { 14. } else { 18. }, 2., 120.);
+    fields
+        .add(
+            wide_str!("Dormer"),
+            c"roofDormerDefaults.overhang",
+            wide_str!("Overhang"),
+            DISTANCE,
+        )
+        .range(6., 0., 36.);
+    fields
+        .add(
+            wide_str!("Dormer"),
+            c"roofDormerDefaults.windowWidth",
+            wide_str!("Window width"),
+            DISTANCE,
+        )
+        .range(36., 0., 240.);
+    fields
+        .add(
+            wide_str!("Dormer"),
+            c"roofDormerDefaults.windowHeight",
+            wide_str!("Window height"),
+            DISTANCE,
+        )
+        .range(30., 0., 120.);
+    fields
+        .add(
+            wide_str!("Dimensions"),
+            c"dimStyle.textSize",
+            wide_str!("Text height"),
+            POSITIVE,
+        )
+        .range(6., 0.1, 120.);
+    fields
+        .add(
+            wide_str!("Dimensions"),
+            c"dimStyle.arrow",
+            wide_str!("End marks"),
+            CHOICE,
+        )
+        .options(c"tick=Tick|arrow=Arrow|dot=Dot|none=None");
+    fields
+        .add(
+            wide_str!("Dimensions"),
+            c"dimStyle.arrowSize",
+            wide_str!("End mark size (0 = auto)"),
+            DISTANCE,
+        )
+        .range(0., 0., 120.);
+    fields
+        .add(
+            wide_str!("Dimensions"),
+            c"dimStyle.extGap",
+            wide_str!("Extension gap"),
+            DISTANCE,
+        )
+        .range(3., 0., 1200.);
+    fields
+        .add(
+            wide_str!("Dimensions"),
+            c"dimStyle.extOver",
+            wide_str!("Extension beyond line"),
+            DISTANCE,
+        )
+        .range(3., 0., 1200.);
+    fields
+        .add(
+            wide_str!("Dimensions"),
+            c"dimStyle.firstOffset",
+            wide_str!("First line offset"),
+            POSITIVE,
+        )
+        .range(40., 1., 1200.);
+    fields
+        .add(
+            wide_str!("Dimensions"),
+            c"dimStyle.separation",
+            wide_str!("Line separation"),
+            POSITIVE,
+        )
+        .range(20., 1., 1200.);
+    fields
+        .add(
+            wide_str!("Dimensions"),
+            c"dimStyle.color",
+            wide_str!("Line color (#RRGGBB)"),
+            HEX_COLOR,
+        )
+        .options(c"#22211e");
+    fields
+        .add(
+            wide_str!("Dimensions"),
+            c"dimStyle.weight",
+            wide_str!("Weight"),
+            REAL_VALUE,
+        )
+        .range(0.75, 0.01, 20.);
+    fields
+        .add(
+            wide_str!("Electrical"),
+            c"electrical.useDefaultHeights",
+            wide_str!("Use default heights"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Electrical"),
+            c"electrical.outletHeight",
+            wide_str!("Outlet height"),
+            DISTANCE,
+        )
+        .range(14., 2., 120.);
+    fields
+        .add(
+            wide_str!("Electrical"),
+            c"electrical.switchHeight",
+            wide_str!("Switch height"),
+            DISTANCE,
+        )
+        .range(48., 2., 120.);
+    fields
+        .add(
+            wide_str!("Electrical"),
+            c"electrical.aboveCabinet",
+            wide_str!("Above cabinet"),
+            DISTANCE,
+        )
+        .range(6., 0., 60.);
+    fields
+        .add(
+            wide_str!("Electrical"),
+            c"electrical.cabinetSide",
+            wide_str!("Cabinet side"),
+            DISTANCE,
+        )
+        .range(32., 2., 96.);
+    fields
+        .add(
+            wide_str!("Electrical"),
+            c"electrical.garageHeight",
+            wide_str!("Garage outlet"),
+            DISTANCE,
+        )
+        .range(48., 2., 120.);
+    fields
+        .add(
+            wide_str!("Electrical"),
+            c"electrical.autoSwitches",
+            wide_str!("Automatic switches"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Electrical"),
+            c"electrical.showLabels",
+            wide_str!("Show labels"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Electrical"),
+            c"_devices",
+            wide_str!("Default library objects"),
+            ACTION_FIELD,
+        )
+        .options(c"Choose and Edit...");
+    devices.append_fields(&mut fields);
+    fields
+        .add(
+            wide_str!("Wiring"),
+            c"electrical.curvature",
+            wide_str!("Curvature"),
+            REAL_VALUE,
+        )
+        .range(0.2, 0., 1.);
+    fields
+        .add(
+            wide_str!("Wiring"),
+            c"electrical.lineStyle",
+            wide_str!("Line style"),
+            CHOICE,
+        )
+        .options(c"dashed=Dashed|dotted=Dotted|solid=Solid");
+    fields
+        .add(
+            wide_str!("Wiring"),
+            c"electrical.lineColor",
+            wide_str!("Wire color (#RRGGBB)"),
+            HEX_COLOR,
+        )
+        .options(c"#3a3732");
+    fields
+        .add(
+            wide_str!("Framing"),
+            c"studSpacing",
+            wide_str!("Stud spacing"),
+            POSITIVE,
+        )
+        .range(16., 8., 48.);
+    fields
+        .add(
+            wide_str!("Framing"),
+            c"joistSpacing",
+            wide_str!("Joist spacing"),
+            POSITIVE,
+        )
+        .range(16., 8., 48.);
+    fields
+        .add(
+            wide_str!("Framing"),
+            c"rafterSpacing",
+            wide_str!("Rafter spacing"),
+            POSITIVE,
+        )
+        .range(24., 8., 48.);
+    fields
+        .add(
+            wide_str!("Framing"),
+            c"topPlates",
+            wide_str!("Top plates"),
+            INTEGER,
+        )
+        .range(2., 1., 3.);
+    fields
+        .add(
+            wide_str!("Framing"),
+            c"bottomPlates",
+            wide_str!("Bottom plates"),
+            INTEGER,
+        )
+        .range(1., 1., 2.);
+    fields
+        .add(
+            wide_str!("Framing"),
+            c"headerPlies",
+            wide_str!("Header plies"),
+            INTEGER,
+        )
+        .range(2., 1., 4.);
+    fields
+        .add(
+            wide_str!("Framing"),
+            c"rimJoists",
+            wide_str!("Rim joists"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Framing"),
+            c"midspanBlocking",
+            wide_str!("Midspan blocking"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Framing"),
+            c"collarTies",
+            wide_str!("Collar ties"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Site"),
+            c"latitude",
+            wide_str!("Latitude"),
+            REAL_VALUE,
+        )
+        .range(39.1, -90., 90.);
+    fields
+        .add(
+            wide_str!("Site"),
+            c"longitude",
+            wide_str!("Longitude"),
+            REAL_VALUE,
+        )
+        .range(-94.6, -180., 180.);
+    fields
+        .add(
+            wide_str!("Site"),
+            c"northAngle",
+            wide_str!("North angle (degrees)"),
+            REAL_VALUE,
+        )
+        .range(0., -360., 360.);
+    fields
+        .add(
+            wide_str!("Terrain"),
+            c"site.terrainMaterial",
+            wide_str!("Surface material"),
+            CHOICE,
+        )
+        .shared_items(&terrain_materials);
+    fields
+        .add(
+            wide_str!("Terrain"),
+            c"site.skirtMaterial",
+            wide_str!("Skirt material"),
+            CHOICE,
+        )
+        .shared_items(&terrain_materials);
+    fields
+        .add(
+            wide_str!("Terrain"),
+            c"site.skirt",
+            wide_str!("Skirt thickness"),
+            POSITIVE,
+        )
+        .range(24., 1., 360.);
+    fields
+        .add(
+            wide_str!("Terrain"),
+            c"site.pad",
+            wide_str!("Flatten building pad"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Terrain"),
+            c"site.padMargin",
+            wide_str!("Pad margin"),
+            DISTANCE,
+        )
+        .range(60., 0., 600.);
+    fields
+        .add(
+            wide_str!("Terrain"),
+            c"site.terrainWallHeight",
+            wide_str!("Terrain wall height"),
+            POSITIVE,
+        )
+        .range(60., 1., 12000.);
+    fields
+        .add(
+            wide_str!("Terrain"),
+            c"site.curbHeight",
+            wide_str!("Terrain curb height"),
+            POSITIVE,
+        )
+        .range(6., 1., 12000.);
+    fields
+        .add(
+            wide_str!("Terrain"),
+            c"_resetSite",
+            wide_str!("Terrain and site defaults"),
+            ACTION_FIELD,
+        )
+        .options(c"Reset all");
+    fields
+        .add(
+            wide_str!("Terrain modifiers"),
+            c"site.hillHeight",
+            wide_str!("Hill height"),
+            POSITIVE,
+        )
+        .range(48., 1., 12000.);
+    fields
+        .add(
+            wide_str!("Terrain modifiers"),
+            c"site.valleyDepth",
+            wide_str!("Valley depth"),
+            POSITIVE,
+        )
+        .range(48., 1., 12000.);
+    fields
+        .add(
+            wide_str!("Terrain modifiers"),
+            c"site.raisedHeight",
+            wide_str!("Raised region height"),
+            POSITIVE,
+        )
+        .range(24., 1., 12000.);
+    fields
+        .add(
+            wide_str!("Terrain modifiers"),
+            c"site.loweredDepth",
+            wide_str!("Lowered region depth"),
+            POSITIVE,
+        )
+        .range(24., 1., 12000.);
+    fields
+        .add(
+            wide_str!("Driveways"),
+            c"site.drivewayWidth",
+            wide_str!("Width"),
+            POSITIVE,
+        )
+        .range(144., 24., 600.);
+    let field = fields.add(
+        wide_str!("Driveways"),
+        c"site.drivewayMaterial",
+        wide_str!("Material"),
+        CHOICE,
+    );
+    if let Some(items) = &paving {
+        field.shared_items(items);
+    }
+    fields
+        .add(
+            wide_str!("Driveways"),
+            c"site.drivewayThickness",
+            wide_str!("Thickness"),
+            POSITIVE,
+        )
+        .range(4., 1., 24.);
+    fields.add(
+        wide_str!("Driveways"),
+        c"site.drivewayCurb",
+        wide_str!("Curbs"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Sidewalks"),
+            c"site.sidewalkWidth",
+            wide_str!("Width"),
+            POSITIVE,
+        )
+        .range(48., 12., 240.);
+    let field = fields.add(
+        wide_str!("Sidewalks"),
+        c"site.sidewalkMaterial",
+        wide_str!("Material"),
+        CHOICE,
+    );
+    if let Some(items) = &paving {
+        field.shared_items(items);
+    }
+    fields
+        .add(
+            wide_str!("Sidewalks"),
+            c"site.sidewalkThickness",
+            wide_str!("Thickness"),
+            POSITIVE,
+        )
+        .range(4., 1., 12.);
+    fields
+        .add(
+            wide_str!("Sidewalks"),
+            c"site.pathWidth",
+            wide_str!("Garden path width"),
+            POSITIVE,
+        )
+        .range(36., 12., 240.);
+    fields
+        .add(
+            wide_str!("Sidewalks"),
+            c"site.pavingThickness",
+            wide_str!("Garden path thickness"),
+            POSITIVE,
+        )
+        .range(4., 1., 12.);
+    fields
+        .add(
+            wide_str!("Fencing"),
+            c"site.fenceStyle",
+            wide_str!("Style"),
+            CHOICE,
+        )
+        .options(fixed_cstr(&fence_styles));
+    fields
+        .add(
+            wide_str!("Fencing"),
+            c"site.fenceHeight",
+            wide_str!("Height"),
+            POSITIVE,
+        )
+        .range(height, 12., 144.);
+    fields
+        .add(
+            wide_str!("Fencing"),
+            c"site.postSpacing",
+            wide_str!("Maximum post spacing"),
+            POSITIVE,
+        )
+        .range(96., 24., 192.);
+    fields
+        .add(
+            wide_str!("Plants"),
+            c"plantGrowthYears",
+            wide_str!("Age of new plants"),
+            INTEGER,
+        )
+        .range(5., 0., 20.);
+    fields
+        .add(
+            wide_str!("Plants"),
+            c"plantSeason",
+            wide_str!("Season shown"),
+            CHOICE,
+        )
+        .options(c"growing=Growing season|spring=Spring|summer=Summer|fall=Fall|winter=Winter");
+    fields
+        .add(
+            wide_str!("Plants"),
+            c"plantRender",
+            wide_str!("Place new plants as"),
+            CHOICE,
+        )
+        .options(c"3d=3D plant|image=Plant image");
+    fields
+        .add(
+            wide_str!("Plants"),
+            c"plantZone",
+            wide_str!("Hardiness zone (0 for none)"),
+            INTEGER,
+        )
+        .range(0., 0., 13.);
+    fields
+        .add(
+            wide_str!("Reset Settings"),
+            c"_restore",
+            wide_str!("Apply when I click OK"),
+            CHOICE,
+        )
+        .options(if has_saved {
+            c"keep=Keep my edits|mine=Reset to My Defaults|factory=Reset to factory defaults"
         } else {
-            atoi(text(changes, c"_decimalPlaces".as_ptr().cast_mut()))
+            c"keep=Keep my edits|factory=Reset to factory defaults"
+        });
+    fields
+        .add(
+            wide_str!("Reset Settings"),
+            c"_scope",
+            wide_str!("Reset applies to"),
+            READ_FIELD,
+        )
+        .options(c"This plan's default settings.");
+    let current = drawing.settings().field(c"cadDefaults").text(c"layer");
+    append_cad_defaults(&mut fields, cad_layers(library, drawing, current));
+    fields
+}
+
+fn plant_defaults(drawing: PlanRef<'_>, site: json::Owned, display: DisplayExample) -> json::Owned {
+    let mut values = json::Owned::empty_object();
+    let mut defaults = values.edit();
+    defaults.replace(c"site", site);
+    for key in PLANT_KEYS {
+        defaults.copy_field(drawing, key);
+    }
+    defaults.set_text(c"_fraction", &decimal_key(f64::from(display.fraction)));
+    let decimals = decimal_key(f64::from(display.decimals));
+    defaults.set_text(
+        c"_decimalPlaces",
+        if display.decimals < 0 {
+            c"auto"
+        } else {
+            &decimals
+        },
+    );
+    values
+}
+
+fn save_plant_defaults(mut drawing: PlanEdit<'_>) {
+    for key in PLANT_KEYS {
+        let value = drawing.view().settings().field(key);
+        if value.is_null() {
+            continue;
+        }
+        if key == c"plantZone" {
+            reset_plant_search();
+        }
+        if key == c"plantSeason" && value.as_text() == c"growing"
+            || key == c"plantRender" && value.as_text() == c"3d"
+            || key == c"plantZone" && drawing.view().settings().num(key) == 0.
+        {
+            drawing.unset(key);
+        } else if let Some(next) = value.duplicate() {
+            drawing.replace(key, next);
+        }
+        drawing.field(c"settings").unset(key);
+    }
+}
+
+/// Preserve the original width if the plan has no slot for a resized type.
+fn save_wall_defaults(mut drawing: PlanEdit<'_>, before: [f64; 2]) -> usize {
+    let mut rejected = 0;
+    for ((thickness, key), old) in WALL_KEYS.into_iter().zip(before) {
+        let settings = drawing.view().settings();
+        let width = settings.num(thickness);
+        if (width - old).abs() <= 0.001 {
+            continue;
+        }
+        let current = drawing
+            .view()
+            .field(c"wallTypes")
+            .id_index(settings.text(key));
+        if let Some(index) = current.and_then(|i| resize_wall_type(drawing.reborrow(), i, width)) {
+            let (mut settings, types) = drawing.field_with(c"settings", c"wallTypes");
+            settings.set_text(key, types.at(index).id());
+        } else {
+            drawing.field(c"settings").set_number(thickness, old);
+            rejected += 1;
+        }
+    }
+    rejected
+}
+
+fn defaults_stamp(drawing: PlanRef<'_>, templates: PlanRef<'_>) -> u64 {
+    [
+        c"settings",
+        c"units",
+        c"wallTypes",
+        c"userLayers",
+        c"customMaterials",
+    ]
+    .into_iter()
+    .chain(PLANT_KEYS)
+    .fold(
+        templates.field(template_units(drawing)).stamp(0),
+        |stamp, key| drawing.field(key).stamp(stamp),
+    )
+}
+
+/// This inspector only assigns properties. Reuse existing groups and
+/// untouched values, including arrays shared with native settings tools.
+fn write_setting_values(mut current: PlanEdit<'_>, draft: PlanRef<'_>) {
+    for value in draft.children() {
+        let Some(key) = value.key() else {
+            continue;
+        };
+        let prior = current.view().field(key);
+        if value.kind() == OBJECT && prior.kind() == OBJECT {
+            write_setting_values(current.field(key), value);
+        } else if !same_data(prior, value) {
+            current.copy_value(key, value);
+        }
+    }
+}
+
+#[test]
+fn publishing_plan_settings_reuses_groups_and_untouched_values() {
+    let mut live =
+        json::Owned::from_bytes(br#"{"electrical":{"number":1,"items":[1,2]}}"#).unwrap();
+    let mut draft = live.view().duplicate().unwrap();
+    let group = live.view().field(c"electrical");
+    let items = group.field(c"items").as_ptr();
+    let id = group.as_ptr();
+    draft.edit().field(c"electrical").set_number(c"number", 2.);
+    draft.edit().set_flag(c"changed", true);
+    write_setting_values(live.edit(), draft.view());
+    let group = live.view().field(c"electrical");
+    assert_eq!(group.as_ptr(), id);
+    assert_eq!(group.field(c"items").as_ptr(), items);
+    assert_eq!(group.num(c"number"), 2.);
+    assert!(live.view().flag(c"changed"));
+}
+
+struct DefaultForm {
+    draft: json::Owned,
+    defaults: json::Owned,
+    fields: InspectorFields,
+    state: Rc<PlanDefaultsEdit>,
+    stamp: u64,
+    widths: [f64; 2],
+    pitch: (f64, f64),
+}
+
+impl DefaultForm {
+    fn prepare(
+        drawing: PlanRef<'_>,
+        templates: PlanRef<'_>,
+        catalog: PlanRef<'_>,
+        library: PlanRef<'_>,
+    ) -> Option<Self> {
+        let settings = drawing.settings();
+        let draft = settings.duplicate()?;
+        let stamp = defaults_stamp(drawing, templates);
+        let widths = WALL_KEYS.map(|(key, _)| settings.num(key));
+        let dormer = settings.field(c"roofDormerDefaults");
+        let slope = default_dormer_pitch(dormer);
+        let pitch = (slope, dormer.number(c"pitch", slope));
+        let site = site_preferences(drawing, library.field(c"site"));
+        let fence = library
+            .field(c"site")
+            .field(c"styles")
+            .field(site.view().text(c"fenceStyle"));
+        let site_values = SiteDefaults::new(site.view(), fence);
+        let devices = DeviceChoices::new(library, settings.field(c"electrical"));
+        let fields = default_choices(
+            drawing,
+            &devices,
+            templates.has(template_units(drawing)),
+            site_values.height,
+            catalog,
+            library,
+        );
+        let display = DisplayExample::read(drawing);
+        let defaults = plant_defaults(drawing, site, display);
+        let state = Rc::new(PlanDefaultsEdit {
+            site: RefCell::new(site_values),
+            devices,
+            display,
+            dispatching: std::cell::Cell::new(false),
+        });
+        Some(Self {
+            draft,
+            defaults,
+            fields,
+            state,
+            stamp,
+            widths,
+            pitch,
         })
-    };
-    let mut long0: [i8; 64] = [0; 64];
-    let mut short0: [i8; 64] = [0; 64];
-    let mut example: [i8; 160] = [0; 160];
-    format_measurement(&raw mut long0 as *mut i8, 150.5f64, u, fraction, places);
-    format_measurement(&raw mut short0 as *mut i8, 4.5f64, u, fraction, places);
-    snprintf(
-        &raw mut example as *mut i8,
-        size_of::<[i8; 160]>(),
-        c"%s, %s".as_ptr().cast_mut(),
-        &raw mut long0 as *mut i8,
-        &raw mut short0 as *mut i8,
-    );
-    setstr(
-        changes,
-        c"_example".as_ptr().cast_mut(),
-        &raw mut example as *mut i8,
-    );
-    refresh_inspector_field(h, c"_example".as_ptr().cast_mut());
+    }
+
+    /// # Safety
+    /// Run on the active editor thread. The form owns the target and every
+    /// choice list. The token expires when this dispatch returns.
+    unsafe fn show(&mut self, page: Option<&[u16]>) -> bool {
+        let Some(context) = InspectorContext::register(self.state.clone()) else {
+            return false;
+        };
+        let mut page = page.map(|text| {
+            wide_content(text)
+                .iter()
+                .copied()
+                .chain([0])
+                .collect::<Vec<_>>()
+        });
+        let options = Inspector {
+            initial_page: page.as_mut().map_or(null_mut(), Vec::as_mut_ptr),
+            defaults: self.defaults.as_mut_ptr(),
+            context: context.token(),
+            on_edit: Some(plan_format_edit),
+            ..Inspector::default()
+        };
+        unsafe {
+            self.fields
+                .edit_using(wide_str!("Default Settings"), &mut self.draft, options)
+        }
+    }
+
+    fn apply(
+        self,
+        mut drawing: PlanEdit<'_>,
+        templates: PlanRef<'_>,
+        prefs: PlanRef<'_>,
+        library: PlanRef<'_>,
+    ) -> Option<usize> {
+        if defaults_stamp(drawing.view(), templates) != self.stamp {
+            return None;
+        }
+        write_setting_values(drawing.field(c"settings"), self.draft.view());
+        save_plant_defaults(drawing.reborrow());
+        accept_format(drawing.field(c"settings"));
+        normalize_display(&mut drawing, prefs);
+        self.state.devices.save(drawing.field(c"settings"), library);
+        adjust_dormer_pitch(
+            drawing.field(c"settings").field(c"roofDormerDefaults"),
+            self.pitch.0,
+            self.pitch.1,
+        );
+        let rejected = save_wall_defaults(drawing.reborrow(), self.widths);
+        let restore = drawing.view().settings().text(c"_restore");
+        if matches!(restore.to_bytes(), b"mine" | b"factory") {
+            let mine = restore == c"mine";
+            restore_settings(drawing.reborrow(), library, templates, mine);
+        }
+        let mut settings = drawing.field(c"settings");
+        settings.unset(c"_restore");
+        if settings.view().has(c"roomLabels") {
+            settings.field(c"roomLabels").set_number(c"rev", 2.);
+        }
+        Some(rejected)
+    }
 }
 
-unsafe fn accept_format(s: *mut Json) {
-    let display: *mut Json = ensure(s, c"unitDisplay".as_ptr().cast_mut(), OBJECT);
-    if !get(s, c"_fraction".as_ptr().cast_mut()).is_null() {
-        setnum(
-            display,
-            c"fraction".as_ptr().cast_mut(),
-            atoi(text(s, c"_fraction".as_ptr().cast_mut())) as f64,
-        );
-    }
-    if is(
-        s,
-        c"_decimalPlaces".as_ptr().cast_mut(),
-        c"auto".as_ptr().cast_mut(),
-    ) {
-        put(display, c"decimals".as_ptr().cast_mut(), node(NIL));
-    } else if !get(s, c"_decimalPlaces".as_ptr().cast_mut()).is_null() {
-        setnum(
-            display,
-            c"decimals".as_ptr().cast_mut(),
-            atoi(text(s, c"_decimalPlaces".as_ptr().cast_mut())) as f64,
-        );
-    }
-    unset(s, c"_example".as_ptr().cast_mut());
-    unset(s, c"_fraction".as_ptr().cast_mut());
-    unset(s, c"_decimalPlaces".as_ptr().cast_mut());
-    normalize_plan_units(plan());
-}
-
+/// # Safety
+/// The editor owns the current drawing, library and profiles. A non-null
+/// page is a readable terminated string until the dialog opens.
 #[no_mangle]
 pub unsafe extern "C" fn plan_defaults(page: *mut u16) {
-    let types: *mut Json = get(plan(), c"wallTypes".as_ptr().cast_mut());
-    let s: *mut Json = settings(plan());
-    let dm: *mut Json = get(s, c"roofDormerDefaults".as_ptr().cast_mut());
-    let dp: f64 = dormer_pitch(dm);
-    let old_pitch: f64 = number(dm, c"pitch".as_ptr().cast_mut(), dp);
-    let mut thicknesses: [*mut i8; 2] = [
-        c"exteriorWallThickness".as_ptr().cast_mut(),
-        c"interiorWallThickness".as_ptr().cast_mut(),
-    ];
-    let mut defaults: [*mut i8; 2] = [
-        c"exteriorWallType".as_ptr().cast_mut(),
-        c"interiorWallType".as_ptr().cast_mut(),
-    ];
-    let mut before: [f64; 2] = [num(s, thicknesses[0]), num(s, thicknesses[1])];
-    let terrain_materials: *mut Json = material_list();
-    let paving: *mut Json = property(scene_library().data, c"site.materials".as_ptr().cast_mut());
-    let site: *mut Json = site_prefs(plan());
-    let fence: *mut Json = get(
-        property(scene_library().data, c"site.styles".as_ptr().cast_mut()),
-        text(site, c"fenceStyle".as_ptr().cast_mut()),
-    );
-    let mut f: [Setting; 120] = [Setting { page: wide_ptr!("Plan"), path: c"_system".as_ptr().cast_mut(), label: wide_ptr!("Plan units"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:  if  (metric_plan(plan()) as i32) != 0  { c"Metric".as_ptr().cast_mut() } else { c"U.S. units".as_ptr().cast_mut() } , ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"unitDisplay.units".as_ptr().cast_mut(), label: wide_ptr!("Display units"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   units_options.as_ptr().cast_mut() , ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"_fraction".as_ptr().cast_mut(), label: wide_ptr!("Smallest fraction"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"2=1/2 inch|4=1/4 inch|8=1/8 inch|16=1/16 inch|32=1/32 inch".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"_decimalPlaces".as_ptr().cast_mut(), label: wide_ptr!("Decimal places"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Automatic|0=0|1=1|2=2|3=3|4=4".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"_example".as_ptr().cast_mut(), label: wide_ptr!("Example"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"_defaultDisplay".as_ptr().cast_mut(), label: wide_ptr!("Display format"), type_: ACTION_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Use plan units".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"ceilingHeight".as_ptr().cast_mut(), label: wide_ptr!("Ceiling height"), type_: POSITIVE, initial: 109.125f64, min: 1.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"floorThickness".as_ptr().cast_mut(), label: wide_ptr!("Floor structure"), type_: POSITIVE, initial: 12.625f64, min: 0.01f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Walls"), path: c"exteriorWallType".as_ptr().cast_mut(), label: wide_ptr!("Exterior wall type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: types }, Setting { page: wide_ptr!("Walls"), path: c"interiorWallType".as_ptr().cast_mut(), label: wide_ptr!("Interior wall type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: types }, Setting { page: wide_ptr!("Walls"), path: c"exteriorWallThickness".as_ptr().cast_mut(), label: wide_ptr!("Exterior wall thickness"), type_: POSITIVE, initial: 7.1875f64, min: 0.01f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Walls"), path: c"interiorWallThickness".as_ptr().cast_mut(), label: wide_ptr!("Interior wall thickness"), type_: POSITIVE, initial: 4.5f64, min: 0.01f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Walls"), path: c"autoMergeCollinearWalls".as_ptr().cast_mut(), label: wide_ptr!("Merge straight walls"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pony walls"), path: c"ponyDefaults.lowerTypeId".as_ptr().cast_mut(), label: wide_ptr!("Lower wall type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"stone-8".as_ptr().cast_mut(), items: types }, Setting { page: wide_ptr!("Pony walls"), path: c"ponyDefaults.height".as_ptr().cast_mut(), label: wide_ptr!("Split above floor"), type_: POSITIVE, initial: 36.0f64, min: 1.0f64, max: 10000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pony walls"), path: c"ponyDefaults.align".as_ptr().cast_mut(), label: wide_ptr!("Alignment"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"main-inside=Main layer inside|main-outside=Main layer outside|interior=Interior|exterior=Exterior|center=Center".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Pony walls"), path: c"ponyDefaults.cap".as_ptr().cast_mut(), label: wide_ptr!("Cap lower section"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Doors and windows"), path: c"openingDefaults.door-interior.width".as_ptr().cast_mut(), label: wide_ptr!("Interior door width"), type_: POSITIVE, initial: 32.0f64, min: 0.1f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Doors and windows"), path: c"openingDefaults.door-interior.height".as_ptr().cast_mut(), label: wide_ptr!("Interior door height"), type_: POSITIVE, initial: 80.0f64, min: 0.1f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Doors and windows"), path: c"openingDefaults.door-exterior.width".as_ptr().cast_mut(), label: wide_ptr!("Exterior door width"), type_: POSITIVE, initial: 36.0f64, min: 0.1f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Doors and windows"), path: c"openingDefaults.door-exterior.height".as_ptr().cast_mut(), label: wide_ptr!("Exterior door height"), type_: POSITIVE, initial: 80.0f64, min: 0.1f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Doors and windows"), path: c"openingDefaults.window.width".as_ptr().cast_mut(), label: wide_ptr!("Window width"), type_: POSITIVE, initial: 36.0f64, min: 0.1f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Doors and windows"), path: c"openingDefaults.window.height".as_ptr().cast_mut(), label: wide_ptr!("Window height"), type_: POSITIVE, initial: 48.0f64, min: 0.1f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Doors and windows"), path: c"openingDefaults.window.sill".as_ptr().cast_mut(), label: wide_ptr!("Window sill"), type_: DISTANCE, initial: 32.0f64, min: 0.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Schedule labels"), path: c"scheduleLabels.door.format".as_ptr().cast_mut(), label: wide_ptr!("Door labels"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"both=Callout and label|label=Label only|callout=Callout only".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Schedule labels"), path: c"scheduleLabels.door.prefix".as_ptr().cast_mut(), label: wide_ptr!("Door prefix"), type_: LABEL, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"D".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Schedule labels"), path: c"scheduleLabels.door.start".as_ptr().cast_mut(), label: wide_ptr!("First door number"), type_: INTEGER, initial: 1.0f64, min: 0.0f64, max: 999999.0f64, ..Default::default() }, Setting { page: wide_ptr!("Schedule labels"), path: c"scheduleLabels.window.format".as_ptr().cast_mut(), label: wide_ptr!("Window labels"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"both=Callout and label|label=Label only|callout=Callout only".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Schedule labels"), path: c"scheduleLabels.window.prefix".as_ptr().cast_mut(), label: wide_ptr!("Window prefix"), type_: LABEL, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"W".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Schedule labels"), path: c"scheduleLabels.window.start".as_ptr().cast_mut(), label: wide_ptr!("First window number"), type_: INTEGER, initial: 1.0f64, min: 0.0f64, max: 999999.0f64, ..Default::default() }, Setting { page: wide_ptr!("Room labels"), path: c"roomLabels.name".as_ptr().cast_mut(), label: wide_ptr!("Name"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Room labels"), path: c"roomLabels.dims".as_ptr().cast_mut(), label: wide_ptr!("Dimensions"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Room labels"), path: c"roomLabels.area".as_ptr().cast_mut(), label: wide_ptr!("Area"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Room labels"), path: c"roomLabels.areaKind".as_ptr().cast_mut(), label: wide_ptr!("Measure to"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"interior=Interior|standard=Standard".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Room labels"), path: c"roomLabels.size".as_ptr().cast_mut(), label: wide_ptr!("Text height"), type_: POSITIVE, initial: 9.0f64, min: 0.1f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Room labels"), path: c"roomLabels.uppercase".as_ptr().cast_mut(), label: wide_ptr!("Uppercase names"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Room labels"), path: c"roomLabels.unspecified".as_ptr().cast_mut(), label: wide_ptr!("Unnamed rooms"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"none=Hide|size=Show size only".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roofPitch".as_ptr().cast_mut(), label: wide_ptr!("Pitch"), type_: ROOF_PITCH, initial: 6.0f64, min: 0.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roofPitchDegrees".as_ptr().cast_mut(), label: wide_ptr!("Pitch in degrees"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"autoRoof".as_ptr().cast_mut(), label: wide_ptr!("Auto rebuild roofs"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"eaveOverhang".as_ptr().cast_mut(), label: wide_ptr!("Eave overhang"), type_: DISTANCE, initial: 18.0f64, min: 0.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"gableOverhang".as_ptr().cast_mut(), label: wide_ptr!("Gable overhang"), type_: DISTANCE, initial: 12.0f64, min: 0.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roofThickness".as_ptr().cast_mut(), label: wide_ptr!("Thickness"), type_: POSITIVE, initial: 8.75f64, min: 0.01f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"rafterDepth".as_ptr().cast_mut(), label: wide_ptr!("Rafter depth"), type_: POSITIVE, initial: 7.25f64, min: 0.01f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roofFraming".as_ptr().cast_mut(), label: wide_ptr!("Framing"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"rafters=Rafters|trusses=Trusses".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"fasciaHeight".as_ptr().cast_mut(), label: wide_ptr!("Fascia height"), type_: DISTANCE, initial: 7.25f64, min: 0.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"soffit".as_ptr().cast_mut(), label: wide_ptr!("Soffit"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"boxed=Boxed|sloped=Sloped|open=Open".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"gutters".as_ptr().cast_mut(), label: wide_ptr!("Gutters"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dormer"), path: c"roofDormerDefaults.type".as_ptr().cast_mut(), label: wide_ptr!("Roof style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"gable=Gable|hip=Hip|shed=Shed|gambrel=Gambrel|mansard=Mansard|barrel=Barrel".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Dormer"), path: c"roofDormerDefaults.width".as_ptr().cast_mut(), label: wide_ptr!("Width"), type_: POSITIVE, initial: 66.0f64, min: 24.0f64, max: 360.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dormer"), path: c"roofDormerDefaults.wallHeight".as_ptr().cast_mut(), label: wide_ptr!("Wall height"), type_: POSITIVE, initial: 48.0f64, min: 18.0f64, max: 144.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dormer"), path: c"roofDormerDefaults.pitch".as_ptr().cast_mut(), label: wide_ptr!("Pitch"), type_: ROOF_PITCH, initial: dp, min: 0.5f64, max: 24.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dormer"), path: c"roofDormerDefaults.upperPitch".as_ptr().cast_mut(), label: wide_ptr!("Upper pitch"), type_: ROOF_PITCH, initial:  (if  (is(dm, c"type".as_ptr().cast_mut(), c"mansard".as_ptr().cast_mut()) as i32) != 0  { 4 } else { 5 }) as f64 , min: 0.5f64, max: 24.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dormer"), path: c"roofDormerDefaults.inFromEave".as_ptr().cast_mut(), label: wide_ptr!("In from eave"), type_: POSITIVE, initial:  (if  (is(dm, c"type".as_ptr().cast_mut(), c"mansard".as_ptr().cast_mut()) as i32) != 0  { 14 } else { 18 }) as f64 , min: 2.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dormer"), path: c"roofDormerDefaults.overhang".as_ptr().cast_mut(), label: wide_ptr!("Overhang"), type_: DISTANCE, initial: 6.0f64, min: 0.0f64, max: 36.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dormer"), path: c"roofDormerDefaults.windowWidth".as_ptr().cast_mut(), label: wide_ptr!("Window width"), type_: DISTANCE, initial: 36.0f64, min: 0.0f64, max: 240.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dormer"), path: c"roofDormerDefaults.windowHeight".as_ptr().cast_mut(), label: wide_ptr!("Window height"), type_: DISTANCE, initial: 30.0f64, min: 0.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dimensions"), path: c"dimStyle.textSize".as_ptr().cast_mut(), label: wide_ptr!("Text height"), type_: POSITIVE, initial: 6.0f64, min: 0.1f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dimensions"), path: c"dimStyle.arrow".as_ptr().cast_mut(), label: wide_ptr!("End marks"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"tick=Tick|arrow=Arrow|dot=Dot|none=None".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Dimensions"), path: c"dimStyle.arrowSize".as_ptr().cast_mut(), label: wide_ptr!("End mark size (0 = auto)"), type_: DISTANCE, initial: 0.0f64, min: 0.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dimensions"), path: c"dimStyle.extGap".as_ptr().cast_mut(), label: wide_ptr!("Extension gap"), type_: DISTANCE, initial: 3.0f64, min: 0.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dimensions"), path: c"dimStyle.extOver".as_ptr().cast_mut(), label: wide_ptr!("Extension beyond line"), type_: DISTANCE, initial: 3.0f64, min: 0.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dimensions"), path: c"dimStyle.firstOffset".as_ptr().cast_mut(), label: wide_ptr!("First line offset"), type_: POSITIVE, initial: 40.0f64, min: 1.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dimensions"), path: c"dimStyle.separation".as_ptr().cast_mut(), label: wide_ptr!("Line separation"), type_: POSITIVE, initial: 20.0f64, min: 1.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dimensions"), path: c"dimStyle.color".as_ptr().cast_mut(), label: wide_ptr!("Line color (#RRGGBB)"), type_: HEX_COLOR, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"#22211e".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Dimensions"), path: c"dimStyle.weight".as_ptr().cast_mut(), label: wide_ptr!("Weight"), type_: REAL_VALUE, initial: 0.75f64, min: 0.01f64, max: 20.0f64, ..Default::default() }, Setting { page: wide_ptr!("Electrical"), path: c"electrical.useDefaultHeights".as_ptr().cast_mut(), label: wide_ptr!("Use default heights"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Electrical"), path: c"electrical.outletHeight".as_ptr().cast_mut(), label: wide_ptr!("Outlet height"), type_: DISTANCE, initial: 14.0f64, min: 2.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Electrical"), path: c"electrical.switchHeight".as_ptr().cast_mut(), label: wide_ptr!("Switch height"), type_: DISTANCE, initial: 48.0f64, min: 2.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Electrical"), path: c"electrical.aboveCabinet".as_ptr().cast_mut(), label: wide_ptr!("Above cabinet"), type_: DISTANCE, initial: 6.0f64, min: 0.0f64, max: 60.0f64, ..Default::default() }, Setting { page: wide_ptr!("Electrical"), path: c"electrical.cabinetSide".as_ptr().cast_mut(), label: wide_ptr!("Cabinet side"), type_: DISTANCE, initial: 32.0f64, min: 2.0f64, max: 96.0f64, ..Default::default() }, Setting { page: wide_ptr!("Electrical"), path: c"electrical.garageHeight".as_ptr().cast_mut(), label: wide_ptr!("Garage outlet"), type_: DISTANCE, initial: 48.0f64, min: 2.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Electrical"), path: c"electrical.autoSwitches".as_ptr().cast_mut(), label: wide_ptr!("Automatic switches"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Electrical"), path: c"electrical.showLabels".as_ptr().cast_mut(), label: wide_ptr!("Show labels"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Electrical"), path: c"_devices".as_ptr().cast_mut(), label: wide_ptr!("Default library objects"), type_: ACTION_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Choose and Edit...".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Wiring"), path: c"electrical.curvature".as_ptr().cast_mut(), label: wide_ptr!("Curvature"), type_: REAL_VALUE, initial: 0.2f64, min: 0.0f64, max: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Wiring"), path: c"electrical.lineStyle".as_ptr().cast_mut(), label: wide_ptr!("Line style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"dashed=Dashed|dotted=Dotted|solid=Solid".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Wiring"), path: c"electrical.lineColor".as_ptr().cast_mut(), label: wide_ptr!("Wire color (#RRGGBB)"), type_: HEX_COLOR, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"#3a3732".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"studSpacing".as_ptr().cast_mut(), label: wide_ptr!("Stud spacing"), type_: POSITIVE, initial: 16.0f64, min: 8.0f64, max: 48.0f64, ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"joistSpacing".as_ptr().cast_mut(), label: wide_ptr!("Joist spacing"), type_: POSITIVE, initial: 16.0f64, min: 8.0f64, max: 48.0f64, ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"rafterSpacing".as_ptr().cast_mut(), label: wide_ptr!("Rafter spacing"), type_: POSITIVE, initial: 24.0f64, min: 8.0f64, max: 48.0f64, ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"topPlates".as_ptr().cast_mut(), label: wide_ptr!("Top plates"), type_: INTEGER, initial: 2.0f64, min: 1.0f64, max: 3.0f64, ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"bottomPlates".as_ptr().cast_mut(), label: wide_ptr!("Bottom plates"), type_: INTEGER, initial: 1.0f64, min: 1.0f64, max: 2.0f64, ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"headerPlies".as_ptr().cast_mut(), label: wide_ptr!("Header plies"), type_: INTEGER, initial: 2.0f64, min: 1.0f64, max: 4.0f64, ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"rimJoists".as_ptr().cast_mut(), label: wide_ptr!("Rim joists"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"midspanBlocking".as_ptr().cast_mut(), label: wide_ptr!("Midspan blocking"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"collarTies".as_ptr().cast_mut(), label: wide_ptr!("Collar ties"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Site"), path: c"latitude".as_ptr().cast_mut(), label: wide_ptr!("Latitude"), type_: REAL_VALUE, initial: 39.1f64, min:   -90i32  as f64 , max: 90.0f64, ..Default::default() }, Setting { page: wide_ptr!("Site"), path: c"longitude".as_ptr().cast_mut(), label: wide_ptr!("Longitude"), type_: REAL_VALUE, initial:  -94.6f64 , min:   -180i32  as f64 , max: 180.0f64, ..Default::default() }, Setting { page: wide_ptr!("Site"), path: c"northAngle".as_ptr().cast_mut(), label: wide_ptr!("North angle (degrees)"), type_: REAL_VALUE, initial: 0.0f64, min:   -360i32  as f64 , max: 360.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"site.terrainMaterial".as_ptr().cast_mut(), label: wide_ptr!("Surface material"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: terrain_materials }, Setting { page: wide_ptr!("Terrain"), path: c"site.skirtMaterial".as_ptr().cast_mut(), label: wide_ptr!("Skirt material"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: terrain_materials }, Setting { page: wide_ptr!("Terrain"), path: c"site.skirt".as_ptr().cast_mut(), label: wide_ptr!("Skirt thickness"), type_: POSITIVE, initial: 24.0f64, min: 1.0f64, max: 360.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"site.pad".as_ptr().cast_mut(), label: wide_ptr!("Flatten building pad"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"site.padMargin".as_ptr().cast_mut(), label: wide_ptr!("Pad margin"), type_: DISTANCE, initial: 60.0f64, min: 0.0f64, max: 600.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"site.terrainWallHeight".as_ptr().cast_mut(), label: wide_ptr!("Terrain wall height"), type_: POSITIVE, initial: 60.0f64, min: 1.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"site.curbHeight".as_ptr().cast_mut(), label: wide_ptr!("Terrain curb height"), type_: POSITIVE, initial: 6.0f64, min: 1.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"_resetSite".as_ptr().cast_mut(), label: wide_ptr!("Terrain and site defaults"), type_: ACTION_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Reset all".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Terrain modifiers"), path: c"site.hillHeight".as_ptr().cast_mut(), label: wide_ptr!("Hill height"), type_: POSITIVE, initial: 48.0f64, min: 1.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain modifiers"), path: c"site.valleyDepth".as_ptr().cast_mut(), label: wide_ptr!("Valley depth"), type_: POSITIVE, initial: 48.0f64, min: 1.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain modifiers"), path: c"site.raisedHeight".as_ptr().cast_mut(), label: wide_ptr!("Raised region height"), type_: POSITIVE, initial: 24.0f64, min: 1.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain modifiers"), path: c"site.loweredDepth".as_ptr().cast_mut(), label: wide_ptr!("Lowered region depth"), type_: POSITIVE, initial: 24.0f64, min: 1.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Driveways"), path: c"site.drivewayWidth".as_ptr().cast_mut(), label: wide_ptr!("Width"), type_: POSITIVE, initial: 144.0f64, min: 24.0f64, max: 600.0f64, ..Default::default() }, Setting { page: wide_ptr!("Driveways"), path: c"site.drivewayMaterial".as_ptr().cast_mut(), label: wide_ptr!("Material"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: paving }, Setting { page: wide_ptr!("Driveways"), path: c"site.drivewayThickness".as_ptr().cast_mut(), label: wide_ptr!("Thickness"), type_: POSITIVE, initial: 4.0f64, min: 1.0f64, max: 24.0f64, ..Default::default() }, Setting { page: wide_ptr!("Driveways"), path: c"site.drivewayCurb".as_ptr().cast_mut(), label: wide_ptr!("Curbs"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Sidewalks"), path: c"site.sidewalkWidth".as_ptr().cast_mut(), label: wide_ptr!("Width"), type_: POSITIVE, initial: 48.0f64, min: 12.0f64, max: 240.0f64, ..Default::default() }, Setting { page: wide_ptr!("Sidewalks"), path: c"site.sidewalkMaterial".as_ptr().cast_mut(), label: wide_ptr!("Material"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: paving }, Setting { page: wide_ptr!("Sidewalks"), path: c"site.sidewalkThickness".as_ptr().cast_mut(), label: wide_ptr!("Thickness"), type_: POSITIVE, initial: 4.0f64, min: 1.0f64, max: 12.0f64, ..Default::default() }, Setting { page: wide_ptr!("Sidewalks"), path: c"site.pathWidth".as_ptr().cast_mut(), label: wide_ptr!("Garden path width"), type_: POSITIVE, initial: 36.0f64, min: 12.0f64, max: 240.0f64, ..Default::default() }, Setting { page: wide_ptr!("Sidewalks"), path: c"site.pavingThickness".as_ptr().cast_mut(), label: wide_ptr!("Garden path thickness"), type_: POSITIVE, initial: 4.0f64, min: 1.0f64, max: 12.0f64, ..Default::default() }, Setting { page: wide_ptr!("Fencing"), path: c"site.fenceStyle".as_ptr().cast_mut(), label: wide_ptr!("Style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   fence_styles.as_ptr().cast_mut() , ..Default::default() }, Setting { page: wide_ptr!("Fencing"), path: c"site.fenceHeight".as_ptr().cast_mut(), label: wide_ptr!("Height"), type_: POSITIVE, initial: number(fence, c"height".as_ptr().cast_mut(), 72.0f64), min: 12.0f64, max: 144.0f64, ..Default::default() }, Setting { page: wide_ptr!("Fencing"), path: c"site.postSpacing".as_ptr().cast_mut(), label: wide_ptr!("Maximum post spacing"), type_: POSITIVE, initial: 96.0f64, min: 24.0f64, max: 192.0f64, ..Default::default() }, Setting { page: wide_ptr!("Plants"), path: c"plantGrowthYears".as_ptr().cast_mut(), label: wide_ptr!("Age of new plants"), type_: INTEGER, initial: 5.0f64, min: 0.0f64, max: 20.0f64, ..Default::default() }, Setting { page: wide_ptr!("Plants"), path: c"plantSeason".as_ptr().cast_mut(), label: wide_ptr!("Season shown"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"growing=Growing season|spring=Spring|summer=Summer|fall=Fall|winter=Winter".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Plants"), path: c"plantRender".as_ptr().cast_mut(), label: wide_ptr!("Place new plants as"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"3d=3D plant|image=Plant image".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Plants"), path: c"plantZone".as_ptr().cast_mut(), label: wide_ptr!("Hardiness zone (0 for none)"), type_: INTEGER, initial: 0.0f64, min: 0.0f64, max: 13.0f64, ..Default::default() }, Setting { page: wide_ptr!("Reset Settings"), path: c"_restore".as_ptr().cast_mut(), label: wide_ptr!("Apply when I click OK"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:  if ! get( app().templates.get(),  if  (metric_plan(plan()) as i32) != 0  { c"metric".as_ptr().cast_mut() } else { c"imperial".as_ptr().cast_mut() } ) .is_null() { c"keep=Keep my edits|mine=Reset to My Defaults|factory=Reset to factory defaults".as_ptr().cast_mut() } else { c"keep=Keep my edits|factory=Reset to factory defaults".as_ptr().cast_mut() } , ..Default::default() }, Setting { page: wide_ptr!("Reset Settings"), path: c"_scope".as_ptr().cast_mut(), label: wide_ptr!("Reset applies to"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"This plan's default settings.".as_ptr().cast_mut(), ..Default::default() }];
-    let devices = DeviceChoices::new(
-        PlanRef::from_raw(scene_library().data),
-        PlanRef::from_raw(s).field(c"electrical"),
-    );
-    let prefix = f
-        .iter()
-        .position(|field| {
-            !field.page.is_null() && wide_units(field.page) == wide_content(wide_str!("Wiring"))
-        })
-        .unwrap_or(f.len());
-    let mut combined = Vec::with_capacity(f.len() + devices.fields.len() + 13);
-    combined.extend_from_slice(&f[..prefix]);
-    devices.append_fields(&mut combined);
-    combined.extend_from_slice(&f[prefix..]);
-    let layers = json::Owned::take_root(cad_layer_choices(
-        PlanRef::from_raw(s)
-            .field(c"cadDefaults")
-            .text(c"layer")
-            .as_ptr()
-            .cast_mut(),
-    ));
-    combined.extend(cad_defaults(
-        layers.as_ref().map_or(PlanRef::empty(), json::Owned::view),
-    ));
-    let mut plant_keys: [*mut i8; 4] = [
-        c"plantGrowthYears".as_ptr().cast_mut(),
-        c"plantSeason".as_ptr().cast_mut(),
-        c"plantRender".as_ptr().cast_mut(),
-        c"plantZone".as_ptr().cast_mut(),
-    ];
-    let plant_values: *mut Json = node(OBJECT);
-    put(plant_values, c"site".as_ptr().cast_mut(), site);
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let v0: *mut Json = get(plan(), plant_keys[i as usize]);
-                if !v0.is_null() {
-                    put(plant_values, plant_keys[i as usize], copy(v0));
-                }
-            }
-            i += 1;
-        }
-    }
-    let mut precision: [i8; 32] = [0; 32];
-    snprintf(
-        &raw mut precision as *mut i8,
-        size_of::<[i8; 32]>(),
-        c"%d".as_ptr().cast_mut(),
-        plan_fraction(plan()),
-    );
-    setstr(
-        plant_values,
-        c"_fraction".as_ptr().cast_mut(),
-        &raw mut precision as *mut i8,
-    );
-    snprintf(
-        &raw mut precision as *mut i8,
-        size_of::<[i8; 32]>(),
-        c"%d".as_ptr().cast_mut(),
-        plan_decimals(plan()),
-    );
-    setstr(
-        plant_values,
-        c"_decimalPlaces".as_ptr().cast_mut(),
-        (if plan_decimals(plan()) < 0 {
-            c"auto".as_ptr().cast_mut()
-        } else {
-            (&raw mut precision as *mut i8)
-        }),
-    );
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Default Settings"),
-        target: s,
-        fields: combined.as_mut_ptr(),
-        count: combined.len() as i32,
-        owner: null_mut::<c_void>(),
-        initial_page: page,
-        defaults: plant_values,
-        ..Default::default()
+    let Some(mark) = DrawingMark::capture() else {
+        return;
     };
-    let mut state: PlanDefaultsEdit = PlanDefaultsEdit {
-        site: RefCell::new(SiteDefaults::new(
-            PlanRef::from_raw(site),
-            PlanRef::from_raw(fence),
-        )),
-        devices,
-    };
-    ui.context = &raw mut state as *mut c_void;
-    ui.on_edit = Some(plan_format_edit);
-    if inspect_settings(&raw mut ui) {
-        {
-            let mut i: i32 = 0;
-            'cycle4: while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-                {
-                    let key: *mut i8 = plant_keys[i as usize];
-                    let value: *mut Json = get(s, key);
-                    if value.is_null() {
-                        {
-                            i += 1;
-                            continue 'cycle4;
-                        }
-                    }
-                    if strcmp(key, c"plantZone".as_ptr().cast_mut()) == 0 {
-                        reset_plant_search();
-                    }
-                    if (strcmp(key, c"plantSeason".as_ptr().cast_mut()) == 0
-                        && strcmp(str(value), c"growing".as_ptr().cast_mut()) == 0)
-                        || (strcmp(key, c"plantRender".as_ptr().cast_mut()) == 0
-                            && strcmp(str(value), c"3d".as_ptr().cast_mut()) == 0)
-                        || (strcmp(key, c"plantZone".as_ptr().cast_mut()) == 0
-                            && num(s, key) == 0.0)
-                    {
-                        unset(plan(), key);
-                    } else {
-                        put(plan(), key, copy(value));
-                    }
-                    unset(s, key);
-                }
-                i += 1;
-            }
-        }
-        accept_format(s);
-        state.devices.save(
-            PlanEdit::from_raw(s),
+    let _guard = EditorGuard::enter();
+    let Some(mut form) = (unsafe {
+        DefaultForm::prepare(
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(app().templates.get()),
+            PlanRef::from_raw(app().catalog.get()),
             PlanRef::from_raw(scene_library().data),
-        );
-        update_dormer_pitch(
-            get(s, c"roofDormerDefaults".as_ptr().cast_mut()),
-            dp,
-            old_pitch,
-        );
-        {
-            let mut i: i32 = 0;
-            'cycle5: while i < 2 {
-                {
-                    let width: f64 = num(s, thicknesses[i as usize]);
-                    if (fabs(width - before[i as usize]) <= 0.001f64) {
-                        {
-                            i += 1;
-                            continue 'cycle5;
-                        }
-                    }
-                    let type_: *mut Json = sized_wall_type(
-                        plan(),
-                        find_id(types, text(s, defaults[i as usize])),
-                        width,
-                    );
-                    if !type_.is_null() {
-                        setstr(s, defaults[i as usize], id(type_));
-                    } else {
-                        notice(wide_ptr!("Choose an existing wall type. The plan has reached the limit for automatically sized types."));
-                        setnum(s, thicknesses[i as usize], before[i as usize]);
-                    }
-                }
-                i += 1;
-            }
-        }
-        if (is(
-            s,
-            c"_restore".as_ptr().cast_mut(),
-            c"mine".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            || (is(
-                s,
-                c"_restore".as_ptr().cast_mut(),
-                c"factory".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-        {
-            reset_plan_settings(
-                plan(),
-                is(
-                    s,
-                    c"_restore".as_ptr().cast_mut(),
-                    c"mine".as_ptr().cast_mut(),
-                ),
-            );
-        }
-        unset(s, c"_restore".as_ptr().cast_mut());
-        let labels: *mut Json = get(settings(plan()), c"roomLabels".as_ptr().cast_mut());
-        if !labels.is_null() {
-            setnum(labels, c"rev".as_ptr().cast_mut(), 2.0f64);
-        }
-        changed(true);
+        )
+    }) else {
+        return;
+    };
+    let page = (!page.is_null()).then(|| unsafe { wide_units(page) }.to_vec());
+    if !unsafe { form.show(page.as_deref()) } || !mark.current() {
+        return;
     }
-    drop(plant_values);
-    drop(terrain_materials);
+    // No editor or window call occurs during publication. All trees are
+    // reacquired after the modal loop and before inspecting their contents.
+    let Some(rejected) = (unsafe {
+        form.apply(
+            PlanEdit::from_raw(plan()),
+            PlanRef::from_raw(app().templates.get()),
+            PlanRef::from_raw(app().prefs.get()),
+            PlanRef::from_raw(scene_library().data),
+        )
+    }) else {
+        return;
+    };
+    unsafe { changed(true) };
+    for _ in 0..rejected {
+        unsafe {
+            notice(wide_ptr!("Choose an existing wall type. The plan has reached the limit for automatically sized types."))
+        };
+    }
 }
 
 unsafe fn information_row(rows: *mut Json, label: *mut i8, value: *mut i8) {
@@ -3388,30 +4476,20 @@ mod device_tests {
 
     #[test]
     fn inspector_options_own_their_names_and_keep_stable_storage() {
-        let mut out = Vec::new();
-        let choices = {
+        let mut fields = InspectorFields::default();
+        {
             let data = library();
             let choices = DeviceChoices::new(data.view(), PlanRef::empty());
-            choices.append_fields(&mut out);
-            choices
-        };
-        assert_eq!(out.len(), 3);
-        assert_eq!(out[2].type_, CHECK_BOX);
-        for (field, setting) in choices.fields.iter().zip(&out) {
-            assert_eq!(setting.label.cast_const(), field.label.as_ptr());
-            assert_eq!(setting.path.cast_const(), field.path.as_ptr());
-            assert_eq!(setting.items.cast_const(), field.items.as_ptr());
+            choices.append_fields(&mut fields);
         }
-        assert_eq!(choices.fields[0].items.view().count(), 2);
-        assert_eq!(choices.fields[1].items.view().count(), 1);
-        assert_eq!(
-            choices.fields[0].path.as_c_str(),
-            c"electrical.library.lightCeiling"
-        );
-        assert_eq!(
-            wide_content(&choices.fields[0].label),
-            wide_content(wide_str!("Ceiling"))
-        );
+        let (key, label, kind, count) = fields.entry(0).unwrap();
+        assert_eq!(key, c"electrical.library.lightCeiling");
+        assert_eq!(wide_content(label), wide_content(wide_str!("Ceiling")));
+        assert_eq!(kind, CHOICE);
+        assert_eq!(count, 2);
+        assert_eq!(fields.entry(1).unwrap().3, 1);
+        assert_eq!(fields.entry(2).unwrap().2, CHECK_BOX);
+        assert!(fields.entry(3).is_none());
     }
 
     #[test]

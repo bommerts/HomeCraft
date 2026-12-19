@@ -2904,7 +2904,7 @@ fn wall_end_height(w: PlanRef<'_>, end: bool) -> f64 {
     }
 }
 
-fn same_data(a: PlanRef<'_>, b: PlanRef<'_>) -> bool {
+pub(crate) fn same_data(a: PlanRef<'_>, b: PlanRef<'_>) -> bool {
     if a.same_node(b) {
         return true;
     }

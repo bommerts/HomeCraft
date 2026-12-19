@@ -12,7 +12,7 @@ fn wants_metric(prefs: PlanRef<'_>) -> bool {
         || (!prefs.is(c"newPlanUnits", c"imperial") && metric_unit(prefs.text(c"units")))
 }
 
-fn normalize_display(plan: &mut PlanEdit<'_>, prefs: PlanRef<'_>) {
+pub(crate) fn normalize_display(plan: &mut PlanEdit<'_>, prefs: PlanRef<'_>) {
     let display = plan.view().settings().field(c"unitDisplay");
     let shown = display.text(c"units");
     let metric = match plan.view().text(c"units").to_bytes() {
@@ -589,7 +589,7 @@ pub unsafe extern "C" fn apply_defaults(p: *mut Json, defaults: *mut Json) {
     }
 }
 
-fn restore_settings(
+pub(crate) fn restore_settings(
     mut plan: PlanEdit<'_>,
     library: PlanRef<'_>,
     profile: PlanRef<'_>,

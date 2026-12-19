@@ -285,7 +285,7 @@ pub unsafe extern "C" fn site_last_elevation(z: f64) {
     }
 }
 
-fn site_preferences(plan: PlanRef<'_>, site: PlanRef<'_>) -> json::Owned {
+pub(crate) fn site_preferences(plan: PlanRef<'_>, site: PlanRef<'_>) -> json::Owned {
     let mut result = site
         .field(c"defaults")
         .duplicate()

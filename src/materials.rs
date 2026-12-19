@@ -3828,58 +3828,62 @@ unsafe fn save_to_catalog(m: *mut Json, all: bool) {
     drop(values);
 }
 
-unsafe fn materials_for(p: *mut Json) -> *mut Json {
-    let out: *mut Json = node(ARRAY);
-    let mut sources: [*mut Json; 3] = [
-        get(p, c"customMaterials".as_ptr().cast_mut()),
-        get(app().catalog.get(), c"customMaterials".as_ptr().cast_mut()),
-        get(scene_library().data, c"materials".as_ptr().cast_mut()),
-    ];
+pub(crate) fn material_choices(
+    library: PlanRef<'_>,
+    catalog: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+) -> json::Owned {
+    let mut rows = json::Owned::empty_array();
+    let local = drawing.field(c"customMaterials");
+    let overrides: std::collections::HashSet<_> = local.children().map(PlanRef::id).collect();
+    for (index, (list, label)) in [
+        (local, Some(c"Plan materials")),
+        (catalog.field(c"customMaterials"), Some(c"User catalog")),
+        (library.field(c"materials"), None),
+    ]
+    .into_iter()
+    .enumerate()
     {
-        let mut k: i32 = 0;
-        while (k < ((size_of::<[*mut Json; 3]>() / size_of::<*mut Json>()) as i32)) {
-            {
-                let mut i: i32 = 0;
-                'cycle2: while (i < count(sources[k as usize])) {
-                    {
-                        let o: *mut Json = at(sources[k as usize], i);
-                        if k != 0 && !find_id(sources[0], id(o)).is_null() {
-                            {
-                                i += 1;
-                                continue 'cycle2;
-                            }
-                        }
-                        let r: *mut Json = list_row(
-                            out,
-                            text(o, c"name".as_ptr().cast_mut()),
-                            if k == 0 {
-                                c"Plan materials".as_ptr().cast_mut()
-                            } else {
-                                (if k == 1 {
-                                    c"User catalog".as_ptr().cast_mut()
-                                } else {
-                                    text(o, c"category".as_ptr().cast_mut())
-                                })
-                            },
-                        );
-                        setstr(r, c"id".as_ptr().cast_mut(), id(o));
-                    }
-                    i += 1;
-                }
+        for item in list.children() {
+            if index > 0 && overrides.contains(item.id()) {
+                continue;
             }
-            k += 1;
+            let mut row = json::Owned::empty_object();
+            row.edit().set_text(c"label", item.text(c"name"));
+            row.edit()
+                .set_text(c"hint", label.unwrap_or_else(|| item.text(c"category")));
+            row.edit().set_text(c"id", item.id());
+            rows.edit().append_owned(row);
         }
     }
-    return out;
+    rows
 }
 
+/// # Safety
+/// The current editor owns readable plan and catalog roots for the call.
+/// The caller owns the returned choices.
 #[no_mangle]
 pub unsafe extern "C" fn material_list() -> *mut Json {
-    return materials_for(plan());
+    if !editor_available() {
+        return null_mut();
+    }
+    unsafe {
+        material_choices(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(app().catalog.get()),
+            PlanRef::from_raw(plan()),
+        )
+    }
+    .into_raw()
 }
 
 unsafe fn choose_replacement(h: *mut c_void, p: *mut Json, m: *mut Json) -> i32 {
-    let rows: *mut Json = materials_for(p);
+    let mut choices = material_choices(
+        PlanRef::from_raw(scene_library().data),
+        PlanRef::from_raw(app().catalog.get()),
+        PlanRef::from_raw(p),
+    );
+    let rows = choices.as_mut_ptr();
     setstr(
         list_row(
             rows,
@@ -3906,7 +3910,6 @@ unsafe fn choose_replacement(h: *mut c_void, p: *mut Json, m: *mut Json) -> i32 
             replace_material(p, id(m), to)
         };
     }
-    drop(rows);
     return n;
 }
 

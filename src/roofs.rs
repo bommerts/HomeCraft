@@ -5822,38 +5822,39 @@ unsafe fn manual_plane(a: V, b: V, q: V) -> *mut Json {
     return r;
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dormer_pitch(o: *mut Json) -> f64 {
-    let o = PlanRef::from_raw(o);
-
-    return (if (o.is(c"type", c"shed") as i32) != 0 {
-        3
-    } else {
-        (if (o.is(c"type", c"gambrel") as i32) != 0 {
-            16
-        } else {
-            (if (o.is(c"type", c"mansard") as i32) != 0 {
-                20
-            } else {
-                (if (o.is(c"type", c"barrel") as i32) != 0 {
-                    12
-                } else {
-                    8
-                })
-            })
-        })
-    }) as f64;
+pub(crate) fn default_dormer_pitch(o: PlanRef<'_>) -> f64 {
+    match o.text(c"type").to_bytes() {
+        b"shed" => 3.,
+        b"gambrel" => 16.,
+        b"mansard" => 20.,
+        b"barrel" => 12.,
+        _ => 8.,
+    }
 }
 
+pub(crate) fn adjust_dormer_pitch(mut o: PlanEdit<'_>, old_default: f64, old_pitch: f64) {
+    let pitch = default_dormer_pitch(o.view());
+    if !o.view().is_null()
+        && old_pitch == old_default
+        && pitch != old_default
+        && o.view().number(c"pitch", old_pitch) == old_pitch
+    {
+        o.set_number(c"pitch", pitch);
+    }
+}
+
+/// # Safety
+/// A non-null dormer must be readable during this call.
+#[no_mangle]
+pub unsafe extern "C" fn dormer_pitch(o: *mut Json) -> f64 {
+    default_dormer_pitch(unsafe { PlanRef::from_raw(o) })
+}
+
+/// # Safety
+/// A non-null dormer must be exclusively editable during this call.
 #[no_mangle]
 pub unsafe extern "C" fn update_dormer_pitch(o: *mut Json, old_default: f64, old_pitch: f64) {
-    if !o.is_null()
-        && old_pitch == old_default
-        && dormer_pitch(o) != old_default
-        && number(o, c"pitch".as_ptr().cast_mut(), old_pitch) == old_pitch
-    {
-        setnum(o, c"pitch".as_ptr().cast_mut(), dormer_pitch(o));
-    }
+    adjust_dormer_pitch(unsafe { PlanEdit::from_raw(o) }, old_default, old_pitch);
 }
 
 #[no_mangle]

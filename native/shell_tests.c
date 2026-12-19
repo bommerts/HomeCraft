@@ -5756,6 +5756,25 @@ static int reset_all_devices(HWND h) {
     inspector_check(h, 5, true);
     return IDOK;
 }
+static HWND active_plan_defaults;
+static int close_plan_defaults(HWND h) {
+    CHECK(h != active_plan_defaults && DestroyWindow(active_plan_defaults));
+    return IDOK;
+}
+static int interrupted_plan_defaults(HWND h) {
+    inspector_page(h, L"Electrical");
+    active_plan_defaults = h;
+    dialog_press(h, 308);
+    CHECK(!IsWindow(h));
+    active_plan_defaults = NULL;
+    return IDCANCEL;
+}
+static int supersede_plan_defaults(HWND h) {
+    inspector_page(h, L"Plan");
+    inspector_change(h, 6, L"10 ft");
+    setnum(settings(plan()), "ceilingHeight", 117.25);
+    return IDOK;
+}
 static void device_commands(void) {
     command(NEW_PLAN);
     command(SELECT_TOOL);
@@ -5764,6 +5783,20 @@ static void device_commands(void) {
     Json *p = plan(), *cfg = property(p, "settings.electrical");
     uint64_t stamp = json_stamp(0, p);
     int step = app.doc.current;
+    Json *prior_height = copy(get(settings(p), "ceilingHeight"));
+    expect_inspector(L"Default Settings", supersede_plan_defaults);
+    command(ELECTRICAL_DEFAULTS);
+    CHECK(num(settings(p), "ceilingHeight") == 117.25 && app.doc.current == step);
+    if (prior_height)
+        put(settings(p), "ceilingHeight", prior_height);
+    else
+        unset(settings(p), "ceilingHeight");
+    CHECK(json_stamp(0, p) == stamp);
+    expect_inspector(L"Default Settings", interrupted_plan_defaults);
+    expect_step((DialogStep){230, L"Default Library Objects", NULL, close_plan_defaults});
+    command(ELECTRICAL_DEFAULTS);
+    check_ui_idle();
+    CHECK(app.doc.current == step && json_stamp(0, p) == stamp);
     for (int j = 0; j < 2; j++) {
         expect_inspector(L"Default Settings", j ? edit_devices : cancel_devices);
         expect_step((DialogStep){230, L"Default Library Objects", NULL, device_table});

@@ -4300,6 +4300,16 @@ impl InspectorField {
 }
 
 impl InspectorFields {
+    #[cfg(test)]
+    pub(crate) fn entry(&self, index: usize) -> Option<(&CStr, &[u16], i32, i32)> {
+        let field = self.0.get(index)?;
+        let count = field
+            .choices
+            .as_ref()
+            .map_or(0, |list| list.0.borrow().view().count());
+        Some((&field.key, &field.label, field.kind, count))
+    }
+
     pub(crate) fn add(
         &mut self,
         page: &[u16],

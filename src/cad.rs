@@ -1217,196 +1217,190 @@ const STROKE_STYLES: &std::ffi::CStr =
     c"solid=Solid|dashed=Dashed|dotted=Dotted|center=Centerline|hidden=Hidden";
 const ARROW_STYLES: &std::ffi::CStr =
     c"none=None|arrow=Filled arrow|open=Open arrow|dot=Dot|tick=Tick";
-#[no_mangle]
-pub unsafe extern "C" fn cad_layer_choices(current: *mut i8) -> *mut Json {
-    let rows: *mut Json = node(ARRAY);
-    let built: *mut Json = get(scene_library().data, c"layers".as_ptr().cast_mut());
-    let custom: *mut Json = get(plan(), c"userLayers".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(built) {
-            {
-                let entry: *mut Json = at(built, i);
-                if (is(
-                    entry,
-                    c"group".as_ptr().cast_mut(),
-                    c"Annotation".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                    || strncmp(id(entry), c"cad".as_ptr().cast_mut(), 3usize) == 0
-                    || strcmp(id(entry), current) == 0
-                {
-                    setstr(
-                        list_row(
-                            rows,
-                            text(entry, c"name".as_ptr().cast_mut()),
-                            null_mut::<i8>(),
-                        ),
-                        c"id".as_ptr().cast_mut(),
-                        id(entry),
-                    );
-                }
-            }
-            i += 1;
+pub(crate) fn cad_layers(
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    current: &std::ffi::CStr,
+) -> json::Owned {
+    let mut rows = json::Owned::empty_array();
+    for entry in library.field(c"layers").children() {
+        if entry.is(c"group", c"Annotation")
+            || entry.id().to_bytes().starts_with(b"cad")
+            || entry.id() == current
+        {
+            rows.edit()
+                .append_owned(named_choice(entry.id(), entry.text(c"name")));
         }
     }
-    {
-        let mut i: i32 = 0;
-        while i < count(custom) {
-            {
-                let entry: *mut Json = at(custom, i);
-                let mut key: [i8; 512] = [0; 512];
-                snprintf(
-                    &raw mut key as *mut i8,
-                    size_of::<[i8; 512]>(),
-                    c"user:%s".as_ptr().cast_mut(),
-                    id(entry),
-                );
-                setstr(
-                    list_row(
-                        rows,
-                        text(entry, c"name".as_ptr().cast_mut()),
-                        null_mut::<i8>(),
-                    ),
-                    c"id".as_ptr().cast_mut(),
-                    &raw mut key as *mut i8,
-                );
-            }
-            i += 1;
-        }
+    for entry in drawing.field(c"userLayers").children() {
+        let id = bounded_label(&[c"user:", entry.id()], 511);
+        rows.edit()
+            .append_owned(named_choice(&id, entry.text(c"name")));
     }
-    if (*current as i32) != 0 && find_id(rows, current).is_null() {
-        setstr(
-            list_row(rows, current, null_mut::<i8>()),
-            c"id".as_ptr().cast_mut(),
-            current,
-        );
+    if !current.is_empty() && rows.view().find_id(current).is_null() {
+        rows.edit().append_owned(named_choice(current, current));
     }
-    return rows;
+    rows
 }
 
-pub(crate) fn cad_defaults(layers: PlanRef<'_>) -> [Setting; 12] {
+/// # Safety
+/// The active plan and library must be readable. A non-null current
+/// identifier is terminated. Ownership of the list goes to the caller.
+#[no_mangle]
+pub unsafe extern "C" fn cad_layer_choices(current: *mut i8) -> *mut Json {
+    if !editor_available() {
+        return null_mut();
+    }
+    let name = if current.is_null() {
+        c""
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(current) }
+    };
+    unsafe {
+        cad_layers(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            name,
+        )
+    }
+    .into_raw()
+}
+
+struct CadDefault {
+    page: &'static [u16],
+    path: &'static std::ffi::CStr,
+    label: &'static [u16],
+    kind: i32,
+    values: [f64; 3],
+    options: Option<&'static std::ffi::CStr>,
+}
+
+fn cad_defaults() -> [CadDefault; 12] {
+    let page: &[u16] = wide_str!("CAD");
+    let arrows: &[u16] = wide_str!("CAD arrows");
+    let editing: &[u16] = wide_str!("CAD editing");
+    let field = |page, path, label: &'static [u16], kind, values, options| CadDefault {
+        page,
+        path,
+        label,
+        kind,
+        values,
+        options,
+    };
     [
-        Setting {
-            page: wide_ptr!("CAD"),
-            path: c"cadDefaults.layer".as_ptr().cast_mut(),
-            label: wide_ptr!("Layer"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"cad".as_ptr().cast_mut(),
-            items: layers.as_ptr().cast_mut(),
-        },
-        Setting {
-            page: wide_ptr!("CAD"),
-            path: c"cadDefaults.color".as_ptr().cast_mut(),
-            label: wide_ptr!("Line color"),
-            type_: HEX_COLOR,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"#2b2a26".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("CAD"),
-            path: c"cadDefaults.weight".as_ptr().cast_mut(),
-            label: wide_ptr!("Line weight"),
-            type_: REAL_VALUE,
-            initial: 1.0f64,
-            min: 0.25f64,
-            max: 24.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("CAD"),
-            path: c"cadDefaults.dash".as_ptr().cast_mut(),
-            label: wide_ptr!("Line style"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: STROKE_STYLES.as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("CAD"),
-            path: c"cadDefaults.fill".as_ptr().cast_mut(),
-            label: wide_ptr!("Fill color (blank for none)"),
-            type_: HEX_COLOR,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("CAD"),
-            path: c"cadDefaults.constructionInfinite".as_ptr().cast_mut(),
-            label: wide_ptr!("Infinite construction lines"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("CAD arrows"),
-            path: c"cadDefaults.arrowStart".as_ptr().cast_mut(),
-            label: wide_ptr!("Start arrowhead"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: ARROW_STYLES.as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("CAD arrows"),
-            path: c"cadDefaults.arrowEnd".as_ptr().cast_mut(),
-            label: wide_ptr!("End arrowhead"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: ARROW_STYLES.as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("CAD arrows"),
-            path: c"cadDefaults.arrowSize".as_ptr().cast_mut(),
-            label: wide_ptr!("Arrow size"),
-            type_: POSITIVE,
-            initial: 9.0f64,
-            min: 1.0f64,
-            max: 96.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("CAD editing"),
-            path: c"cadDefaults.filletRadius".as_ptr().cast_mut(),
-            label: wide_ptr!("Fillet radius"),
-            type_: DISTANCE,
-            initial: 12.0f64,
-            min: 0.0f64,
-            max: 12000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("CAD editing"),
-            path: c"cadDefaults.chamfer".as_ptr().cast_mut(),
-            label: wide_ptr!("Chamfer distance"),
-            type_: DISTANCE,
-            initial: 6.0f64,
-            min: 0.0f64,
-            max: 12000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("CAD editing"),
-            path: c"cadDefaults.offset".as_ptr().cast_mut(),
-            label: wide_ptr!("Offset distance"),
-            type_: POSITIVE,
-            initial: 12.0f64,
-            min: 0.1f64,
-            max: 12000.0f64,
-            ..Default::default()
-        },
+        field(
+            page,
+            c"cadDefaults.layer",
+            wide_str!("Layer"),
+            CHOICE,
+            [0.; 3],
+            Some(c"cad"),
+        ),
+        field(
+            page,
+            c"cadDefaults.color",
+            wide_str!("Line color"),
+            HEX_COLOR,
+            [0.; 3],
+            Some(c"#2b2a26"),
+        ),
+        field(
+            page,
+            c"cadDefaults.weight",
+            wide_str!("Line weight"),
+            REAL_VALUE,
+            [1., 0.25, 24.],
+            None,
+        ),
+        field(
+            page,
+            c"cadDefaults.dash",
+            wide_str!("Line style"),
+            CHOICE,
+            [0.; 3],
+            Some(STROKE_STYLES),
+        ),
+        field(
+            page,
+            c"cadDefaults.fill",
+            wide_str!("Fill color (blank for none)"),
+            HEX_COLOR,
+            [0.; 3],
+            None,
+        ),
+        field(
+            page,
+            c"cadDefaults.constructionInfinite",
+            wide_str!("Infinite construction lines"),
+            CHECK_BOX,
+            [0.; 3],
+            None,
+        ),
+        field(
+            arrows,
+            c"cadDefaults.arrowStart",
+            wide_str!("Start arrowhead"),
+            CHOICE,
+            [0.; 3],
+            Some(ARROW_STYLES),
+        ),
+        field(
+            arrows,
+            c"cadDefaults.arrowEnd",
+            wide_str!("End arrowhead"),
+            CHOICE,
+            [0.; 3],
+            Some(ARROW_STYLES),
+        ),
+        field(
+            arrows,
+            c"cadDefaults.arrowSize",
+            wide_str!("Arrow size"),
+            POSITIVE,
+            [9., 1., 96.],
+            None,
+        ),
+        field(
+            editing,
+            c"cadDefaults.filletRadius",
+            wide_str!("Fillet radius"),
+            DISTANCE,
+            [12., 0., 12000.],
+            None,
+        ),
+        field(
+            editing,
+            c"cadDefaults.chamfer",
+            wide_str!("Chamfer distance"),
+            DISTANCE,
+            [6., 0., 12000.],
+            None,
+        ),
+        field(
+            editing,
+            c"cadDefaults.offset",
+            wide_str!("Offset distance"),
+            POSITIVE,
+            [12., 0.1, 12000.],
+            None,
+        ),
     ]
+}
+
+pub(crate) fn append_cad_defaults(fields: &mut InspectorFields, layers: json::Owned) {
+    let layers = InspectorChoices::new(layers);
+    for entry in cad_defaults() {
+        let [initial, min, max] = entry.values;
+        let field = fields
+            .add(entry.page, entry.path, entry.label, entry.kind)
+            .range(initial, min, max);
+        if let Some(options) = entry.options {
+            field.options(options);
+        }
+        if entry.path == c"cadDefaults.layer" {
+            field.shared_items(&layers);
+        }
+    }
 }
 
 /// # Safety
@@ -1417,11 +1411,28 @@ pub unsafe extern "C" fn cad_default_fields(out: *mut Setting, layers: *mut Json
     if out.is_null() {
         return 0;
     }
-    let fields = cad_defaults(unsafe { PlanRef::from_raw(layers) });
-    // SAFETY: one copy to the caller's separate twelve-setting buffer.
-    unsafe {
-        out.copy_from_nonoverlapping(fields.as_ptr(), fields.len());
-    }
+    let fields = cad_defaults().map(|entry| {
+        let [initial, min, max] = entry.values;
+        Setting {
+            page: entry.page.as_ptr().cast_mut(),
+            path: entry.path.as_ptr().cast_mut(),
+            label: entry.label.as_ptr().cast_mut(),
+            type_: entry.kind,
+            initial,
+            min,
+            max,
+            options: entry
+                .options
+                .map_or(null_mut(), |text| text.as_ptr().cast_mut()),
+            items: if entry.path == c"cadDefaults.layer" {
+                layers
+            } else {
+                null_mut()
+            },
+        }
+    });
+    // One transfer to the caller's twelve slots. The strings are static.
+    unsafe { out.copy_from_nonoverlapping(fields.as_ptr(), fields.len()) };
     fields.len() as i32
 }
 
