@@ -583,29 +583,17 @@ unsafe fn clear_dimension() {
     status();
 }
 
-unsafe fn tape_text(a: V, b: V, out: *mut i8) {
-    let d: V = sub(b, a);
-    let fmt: *mut Json = property(settings(plan()), c"dimStyle.fmt".as_ptr().cast_mut());
-    let mut all: [i8; 64] = [0; 64];
-    let mut x: [i8; 64] = [0; 64];
-    let mut y: [i8; 64] = [0; 64];
-    dim_number(plan(), fmt, length(d), &raw mut all as *mut i8);
-    dim_number(plan(), fmt, fabs(d.x), &raw mut x as *mut i8);
-    dim_number(plan(), fmt, fabs(d.y), &raw mut y as *mut i8);
-    snprintf(
-        out,
-        320usize,
-        c"Distance %s   \xce\x94X %s   \xce\x94Y %s   Angle %.1f\xc2\xb0"
-            .as_ptr()
-            .cast_mut(),
-        &raw mut all as *mut i8,
-        &raw mut x as *mut i8,
-        &raw mut y as *mut i8,
-        fmod(
-            360.0f64 + (atan2(-d.y, d.x) * 180.0f64) / 3.141592653589793f64,
-            360.0f64,
-        ),
-    );
+fn tape_text(plan: PlanRef<'_>, a: V, b: V) -> std::ffi::CString {
+    let d = sub(b, a);
+    let fmt = plan.settings().property(c"dimStyle.fmt");
+    let all = dimension_text(plan, fmt, length(d));
+    let x = dimension_text(plan, fmt, fabs(d.x));
+    let y = dimension_text(plan, fmt, fabs(d.y));
+    let angle = fmod(360. + atan2(-d.y, d.x) * 180. / std::f64::consts::PI, 360.);
+    std::ffi::CString::new(format!(
+        "Distance {all}   ΔX {x}   ΔY {y}   Angle {angle:.1}°"
+    ))
+    .unwrap_or_default()
 }
 
 #[no_mangle]
@@ -639,8 +627,8 @@ pub unsafe extern "C" fn dim_hint() -> *mut u16 {
     }
     if app().variant.get() == DIM_TAPE {
         if (first as i32) != 0 || app().drag.get() == 1 {
-            let mut buf: [i8; 320] = [0; 320];
-            tape_text(
+            let buf = tape_text(
+                PlanRef::from_raw(plan()),
                 if (first as i32) != 0 {
                     pt(o, c"a".as_ptr().cast_mut())
                 } else {
@@ -655,9 +643,8 @@ pub unsafe extern "C" fn dim_hint() -> *mut u16 {
                         app().mouse.get()
                     })
                 },
-                &raw mut buf as *mut i8,
             );
-            write_wide(&mut msg, fixed_cstr(&buf));
+            write_wide(&mut msg, &buf);
             return BUFFER.with(|buffer| {
                 buffer.set(msg);
                 buffer.as_ptr().cast()
@@ -896,9 +883,8 @@ pub unsafe extern "C" fn dim_draw(a: V, b: V) -> bool {
         return true;
     }
     if cmd == DIM_TAPE {
-        let mut buf: [i8; 320] = [0; 320];
-        tape_text(a, b, &raw mut buf as *mut i8);
-        setstr(o, c"last".as_ptr().cast_mut(), &raw mut buf as *mut i8);
+        let buf = tape_text(PlanRef::from_raw(plan()), a, b);
+        PlanEdit::from_raw(o).set_text(c"last", &buf);
         clear_dimension();
         return true;
     }

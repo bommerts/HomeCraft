@@ -610,28 +610,17 @@ unsafe fn dim_inspect(d: *mut Json) -> bool {
     }
     if !d.is_null() {
         let mut l: DimLayout = dim_layout(p, d);
-        let mut measurement: [i8; 64] = [0; 64];
-        if l.angular {
-            snprintf(
-                &raw mut measurement as *mut i8,
-                size_of::<[i8; 64]>(),
-                c"%.3f\xc2\xb0".as_ptr().cast_mut(),
-                l.total,
-            );
+        let measurement = if l.angular {
+            std::ffi::CString::new(format!("{:.3}°", l.total)).unwrap_or_default()
         } else {
-            dim_number(
-                p,
-                get(l.style, c"fmt".as_ptr().cast_mut()),
+            dimension_value(
+                PlanRef::from_raw(p),
+                PlanRef::from_raw(l.style).field(c"fmt"),
                 l.total,
-                &raw mut measurement as *mut i8,
-            );
-        }
-        free_dim_layout(&raw mut l);
-        setstr(
-            draft,
-            c"_measure".as_ptr().cast_mut(),
-            &raw mut measurement as *mut i8,
-        );
+            )
+        };
+        free_dim_layout(&mut l);
+        PlanEdit::from_raw(draft).set_text(c"_measure", &measurement);
         fields[{
             let old = n;
             n += 1;
@@ -964,43 +953,25 @@ unsafe fn choose_extension(l: *mut DimLayout, segment: bool) -> i32 {
                     nearest = distance;
                     best = k;
                 }
-                let mut x: [i8; 64] = [0; 64];
-                let mut y: [i8; 64] = [0; 64];
-                let mut label: [i8; 180] = [0; 180];
-                let mut detail: [i8; 160] = [0; 160];
-                dim_number(
-                    plan(),
-                    get((*l).style, c"fmt".as_ptr().cast_mut()),
-                    (*f).p.x,
-                    &raw mut x as *mut i8,
-                );
-                dim_number(
-                    plan(),
-                    get((*l).style, c"fmt".as_ptr().cast_mut()),
-                    (*f).p.y,
-                    &raw mut y as *mut i8,
-                );
+                let drawing = PlanRef::from_raw(plan());
+                let fmt = PlanRef::from_raw((*l).style).field(c"fmt");
+                let x = dimension_value(drawing, fmt, (*f).p.x);
+                let y = dimension_value(drawing, fmt, (*f).p.y);
+                let mut label = [0i8; 180];
+                let mut detail = [0i8; 160];
                 if segment {
-                    let mut length0: [i8; 64] = [0; 64];
-                    dim_number(
-                        plan(),
-                        get((*l).style, c"fmt".as_ptr().cast_mut()),
-                        dist(
-                            if ((*l).running as i32) != 0 {
-                                (*(*l).feet.offset(0isize)).foot
-                            } else {
-                                (*f).foot
-                            },
-                            (*f.offset(1isize)).foot,
-                        ),
-                        &raw mut length0 as *mut i8,
-                    );
+                    let from = if (*l).running {
+                        (*(*l).feet).foot
+                    } else {
+                        (*f).foot
+                    };
+                    let length0 = dimension_value(drawing, fmt, dist(from, (*f.add(1)).foot));
                     snprintf(
                         &raw mut label as *mut i8,
                         size_of::<[i8; 180]>(),
                         c"Segment %d   %s".as_ptr().cast_mut(),
                         k + 1,
-                        &raw mut length0 as *mut i8,
+                        length0.as_ptr(),
                     );
                 } else {
                     snprintf(
@@ -1019,8 +990,8 @@ unsafe fn choose_extension(l: *mut DimLayout, segment: bool) -> i32 {
                     &raw mut detail as *mut i8,
                     size_of::<[i8; 160]>(),
                     c"X %s   Y %s".as_ptr().cast_mut(),
-                    &raw mut x as *mut i8,
-                    &raw mut y as *mut i8,
+                    x.as_ptr(),
+                    y.as_ptr(),
                 );
                 list_row(rows, &raw mut label as *mut i8, &raw mut detail as *mut i8);
             }

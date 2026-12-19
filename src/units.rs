@@ -347,7 +347,7 @@ fn decimals_setting(value: f64) -> i32 {
 ///
 /// # Safety
 /// `out` must be writable for 64 bytes, the size every caller declares.
-unsafe fn write_label(out: *mut i8, label: &str) {
+pub(crate) unsafe fn write_label(out: *mut i8, label: &str) {
     const CAPACITY: usize = 64;
     debug_assert!(label.len() < CAPACITY);
     let n = label.len().min(CAPACITY - 1);
@@ -378,6 +378,11 @@ fn display_fraction(display: PlanRef<'_>) -> i32 {
 
 fn display_decimals(display: PlanRef<'_>) -> i32 {
     decimals_setting(display.number(c"decimals", -1.0))
+}
+
+pub(crate) fn display_precision(plan: PlanRef<'_>) -> (i32, i32) {
+    let display = display_settings(plan);
+    (display_fraction(display), display_decimals(display))
 }
 
 pub(crate) fn plan_units(plan: PlanRef<'_>) -> i32 {

@@ -275,257 +275,198 @@ pub unsafe extern "C" fn dim_defaults(p: *mut Json) -> *mut Json {
     return s;
 }
 
-unsafe fn format_unit(p: *mut Json, f: *mut Json) -> *mut i8 {
-    return if (*text(f, c"units".as_ptr().cast_mut())) == 0
-        || (is(
-            f,
-            c"units".as_ptr().cast_mut(),
-            c"default".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        unit_name(units(p)).as_ptr().cast_mut()
-    } else {
-        text(f, c"units".as_ptr().cast_mut())
-    };
+/// A resolved dimension format. Explicit feet are decimal. The plan's
+/// feet-and-inches setting uses fractions, even when the units are hidden.
+struct DimensionFormat {
+    unit: DimensionUnit,
+    plan_default: bool,
+    decimals: i32,
+    fraction: i32,
+    indicators: bool,
+    trailing: bool,
+    leading: bool,
+    inches_below: Option<f64>,
 }
 
-unsafe fn fraction_steps(p: *mut Json, f: *mut Json) -> i32 {
-    let mut x: f64 = num(f, c"fraction".as_ptr().cast_mut());
-    if x <= 0.0f64 {
-        x = plan_fraction(p) as f64;
+#[derive(Clone, Copy, PartialEq)]
+enum DimensionUnit {
+    FeetInches,
+    Inches,
+    Feet,
+    Millimeters,
+    Centimeters,
+    Meters,
+}
+
+impl DimensionUnit {
+    fn decimal(self) -> Option<(f64, &'static str)> {
+        match self {
+            Self::Feet => Some((1. / 12., "'")),
+            Self::Millimeters => Some((25.4, " mm")),
+            Self::Centimeters => Some((2.54, " cm")),
+            Self::Meters => Some((0.0254, " m")),
+            Self::FeetInches | Self::Inches => None,
+        }
     }
-    return clamp(round(x), 1.0f64, 256.0f64) as i32;
 }
-
-unsafe fn format_factor(u: *mut i8) -> f64 {
-    return if strcmp(u, c"ft".as_ptr().cast_mut()) == 0 {
-        (1.0f64 / 12.0f64)
-    } else {
-        (if strcmp(u, c"mm".as_ptr().cast_mut()) == 0 {
-            25.4f64
+impl DimensionFormat {
+    fn resolve(plan: PlanRef<'_>, fmt: PlanRef<'_>) -> Self {
+        let specified = fmt.text(c"units");
+        let plan_default = specified.is_empty() || specified == c"default";
+        let unit = if plan_default {
+            unit_name(plan_units(plan))
         } else {
-            (if strcmp(u, c"cm".as_ptr().cast_mut()) == 0 {
-                2.54f64
+            specified
+        };
+        let unit = match unit.to_bytes() {
+            b"ft-in" => DimensionUnit::FeetInches,
+            b"ft" => DimensionUnit::Feet,
+            b"mm" => DimensionUnit::Millimeters,
+            b"cm" => DimensionUnit::Centimeters,
+            b"m" => DimensionUnit::Meters,
+            _ => DimensionUnit::Inches,
+        };
+        let (plan_fraction, plan_decimals) = display_precision(plan);
+        let decimals = if !plan_default {
+            clamp(round(fmt.num(c"decimals")), 0., 8.) as i32
+        } else if plan_decimals >= 0 {
+            plan_decimals
+        } else {
+            match unit {
+                DimensionUnit::Millimeters => 0,
+                DimensionUnit::Centimeters => 1,
+                _ => 3,
+            }
+        };
+        let f = fmt.num(c"fraction");
+        let fraction = if f > 0. {
+            clamp(round(f), 1., 256.) as i32
+        } else {
+            plan_fraction
+        };
+        Self {
+            unit,
+            plan_default,
+            decimals,
+            fraction,
+            indicators: fmt.option(c"indicators", true),
+            trailing: fmt.option(c"trailingZeros", true),
+            leading: fmt.flag(c"leadingZeros"),
+            inches_below: fmt
+                .flag(c"asInches")
+                .then(|| fmt.number(c"asInchesBelow", 12.)),
+        }
+    }
+    fn step(&self) -> f64 {
+        match self.unit.decimal() {
+            None => 1. / f64::from(self.fraction),
+            Some((factor, _)) => 1. / (factor * pow(10., f64::from(self.decimals))),
+        }
+    }
+    fn text(&self, plan: PlanRef<'_>, value: f64) -> String {
+        if !value.is_finite() || value.abs() > 100_000_000. {
+            return "?".to_owned();
+        }
+        let mut result = String::new();
+        if value < -1e-9 {
+            result.push('-');
+        }
+        let x = value.abs();
+        if let Some((factor, suffix)) = self.unit.decimal() {
+            if self.plan_default {
+                return plan_length_text(plan, value).into_owned();
+            }
+            let scale = pow(10., f64::from(self.decimals));
+            let rounded = round(x * factor * scale) / scale;
+            let places = self.decimals as usize;
+            let digits = format!("{rounded:.places$}");
+            if places != 0 && !self.trailing {
+                result.push_str(digits.trim_end_matches('0').trim_end_matches('.'));
             } else {
-                (if strcmp(u, c"m".as_ptr().cast_mut()) == 0 {
-                    0.0254f64
-                } else {
-                    0.0f64
-                })
-            })
-        })
-    };
+                result.push_str(&digits);
+            }
+            if self.indicators {
+                result.push_str(suffix);
+            }
+            return result;
+        }
+        let steps = i64::from(self.fraction);
+        let ticks = round(x * f64::from(self.fraction)) as i64;
+        let mut whole = ticks / steps;
+        let numerator = ticks % steps;
+        let feet = whole / 12;
+        if self.unit == DimensionUnit::FeetInches
+            && (feet != 0 || self.leading)
+            && !self.inches_below.is_some_and(|limit| x <= limit + 1e-9)
+        {
+            whole -= 12 * feet;
+            result.push_str(&feet.to_string());
+            if self.indicators {
+                result.push('\'');
+            }
+            if whole == 0 && numerator == 0 && !self.trailing {
+                return result;
+            }
+            result.push('-');
+        }
+        if whole != 0 || numerator == 0 {
+            result.push_str(&whole.to_string());
+        }
+        if numerator != 0 {
+            let (mut divisor, mut remainder) = (steps, numerator);
+            while remainder != 0 {
+                (divisor, remainder) = (remainder, divisor % remainder);
+            }
+            if whole != 0 {
+                result.push(' ');
+            }
+            result.push_str(&format!("{}/{}", numerator / divisor, steps / divisor));
+        }
+        if self.indicators {
+            result.push('"');
+        }
+        result
+    }
 }
 
+pub(crate) fn dimension_text(plan: PlanRef<'_>, fmt: PlanRef<'_>, value: f64) -> String {
+    DimensionFormat::resolve(plan, fmt).text(plan, value)
+}
+
+pub(crate) fn dimension_value(
+    plan: PlanRef<'_>,
+    fmt: PlanRef<'_>,
+    value: f64,
+) -> std::ffi::CString {
+    std::ffi::CString::new(dimension_text(plan, fmt, value)).unwrap_or_default()
+}
+
+/// # Safety
+/// The optional drawing and format trees must be readable for this call.
 #[no_mangle]
 pub unsafe extern "C" fn dim_step(p: *mut Json, fmt: *mut Json) -> f64 {
-    let u: *mut i8 = format_unit(p, fmt);
-    let factor: f64 = format_factor(u);
-    if factor == 0.0 {
-        return 1.0f64 / (fraction_steps(p, fmt) as f64);
-    }
-    if (*text(fmt, c"units".as_ptr().cast_mut())) == 0
-        || (is(
-            fmt,
-            c"units".as_ptr().cast_mut(),
-            c"default".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        let mut places: i32 = plan_decimals(p);
-        if places < 0 {
-            places = if units(p) == MM {
-                0
-            } else {
-                (if units(p) == CM { 1 } else { 3 })
-            };
-        }
-        return 1.0f64 / (factor * pow(10.0f64, places as f64));
-    }
-    return 1.0f64
-        / (factor
-            * pow(
-                10.0f64,
-                clamp(
-                    round(num(fmt, c"decimals".as_ptr().cast_mut())),
-                    0.0f64,
-                    8.0f64,
-                ),
-            ));
+    DimensionFormat::resolve(unsafe { PlanRef::from_raw(p) }, unsafe {
+        PlanRef::from_raw(fmt)
+    })
+    .step()
 }
 
+/// # Safety
+/// The input trees must be readable. A non-null output accepts the
+/// documented 64-byte buffer. Complete the label before writing to it.
 #[no_mangle]
 pub unsafe extern "C" fn dim_number(p: *mut Json, fmt: *mut Json, value: f64, out: *mut i8) {
-    if (!(fpclassify(2, 1, -1i32, -2i32, 0, value as f64) <= 0) || fabs(value) > 100000000.0f64) {
-        strcpy(out, c"?".as_ptr().cast_mut());
+    if out.is_null() {
         return;
     }
-    let u: *mut i8 = format_unit(p, fmt);
-    let sign: *mut i8 = if value < (-1e-09f64) {
-        c"-".as_ptr().cast_mut()
-    } else {
-        c"".as_ptr().cast_mut()
-    };
-    let x: f64 = fabs(value);
-    let factor: f64 = format_factor(u);
-    let indicators: bool = option(fmt, c"indicators".as_ptr().cast_mut(), true);
-    let trailing: bool = option(fmt, c"trailingZeros".as_ptr().cast_mut(), true);
-    if factor > 0.0f64 {
-        if (*text(fmt, c"units".as_ptr().cast_mut())) == 0
-            || (is(
-                fmt,
-                c"units".as_ptr().cast_mut(),
-                c"default".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-        {
-            plan_length(out, value, p);
-            return;
-        }
-        let places: i32 = clamp(
-            round(num(fmt, c"decimals".as_ptr().cast_mut())),
-            0.0f64,
-            8.0f64,
-        ) as i32;
-        let mut digits: [i8; 40] = [0; 40];
-        let scale: f64 = pow(10.0f64, places as f64);
-        snprintf(
-            &raw mut digits as *mut i8,
-            size_of::<[i8; 40]>(),
-            c"%.*f".as_ptr().cast_mut(),
-            places,
-            round(x * factor * scale) / scale,
-        );
-        if places != 0 && !trailing {
-            let mut q: *mut i8 = (&raw mut digits as *mut i8)
-                .offset(strlen(&raw mut digits as *mut i8) as isize)
-                .offset(-1isize);
-            while q > (&raw mut digits as *mut i8) && (*q as i32) == 48 {
-                (*{
-                    let place = &raw mut q;
-                    let old = *place;
-                    *place = (*place).sub(1);
-                    old
-                }) = 0 as i8;
-            }
-            if (*q as i32) == 46 {
-                (*q) = 0 as i8;
-            }
-        }
-        snprintf(
-            out,
-            64usize,
-            c"%s%s%s%s".as_ptr().cast_mut(),
-            sign,
-            &raw mut digits as *mut i8,
-            if (indicators as i32) != 0 && !(strcmp(u, c"ft".as_ptr().cast_mut()) == 0) {
-                c" ".as_ptr().cast_mut()
-            } else {
-                c"".as_ptr().cast_mut()
-            },
-            if !indicators {
-                c"".as_ptr().cast_mut()
-            } else {
-                (if strcmp(u, c"ft".as_ptr().cast_mut()) == 0 {
-                    c"'".as_ptr().cast_mut()
-                } else {
-                    u
-                })
-            },
-        );
-        return;
-    }
-    let f: i32 = fraction_steps(p, fmt);
-    let n: i64 = llround(x * (f as f64));
-    let mut whole: i32 = (n / (f as i64)) as i32;
-    let r: i32 = (n % (f as i64)) as i32;
-    let feet: i32 = whole / 12;
-    let showfeet: bool = (strcmp(u, c"ft-in".as_ptr().cast_mut()) == 0
-        && (feet != 0 || (flag(fmt, c"leadingZeros".as_ptr().cast_mut()) as i32) != 0)
-        && !((flag(fmt, c"asInches".as_ptr().cast_mut()) as i32) != 0
-            && x <= number(fmt, c"asInchesBelow".as_ptr().cast_mut(), 12.0f64) + 1e-09f64));
-    if showfeet {
-        whole -= 12 * feet;
-    }
-    let mut g: i32 = f;
-    let mut t: i32 = r;
-    while t != 0 {
-        let tmp: i32 = g % t;
-        g = t;
-        t = tmp;
-    }
-    let mut a: [i8; 24] = [
-        0i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    let mut b: [i8; 24] = [
-        0i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    let mut c: [i8; 16] = [0i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    if showfeet {
-        if whole == 0 && r == 0 && !trailing {
-            snprintf(
-                out,
-                64usize,
-                c"%s%d%s".as_ptr().cast_mut(),
-                sign,
-                feet,
-                if (indicators as i32) != 0 {
-                    c"'".as_ptr().cast_mut()
-                } else {
-                    c"".as_ptr().cast_mut()
-                },
-            );
-            return;
-        }
-        snprintf(
-            &raw mut a as *mut i8,
-            size_of::<[i8; 24]>(),
-            c"%d%s-".as_ptr().cast_mut(),
-            feet,
-            if (indicators as i32) != 0 {
-                c"'".as_ptr().cast_mut()
-            } else {
-                c"".as_ptr().cast_mut()
-            },
-        );
-    }
-    if whole != 0 || r == 0 {
-        snprintf(
-            &raw mut b as *mut i8,
-            size_of::<[i8; 24]>(),
-            c"%d%s".as_ptr().cast_mut(),
-            whole,
-            if r != 0 {
-                c" ".as_ptr().cast_mut()
-            } else {
-                c"".as_ptr().cast_mut()
-            },
-        );
-    }
-    if r != 0 {
-        snprintf(
-            &raw mut c as *mut i8,
-            size_of::<[i8; 16]>(),
-            c"%d/%d".as_ptr().cast_mut(),
-            r / g,
-            f / g,
-        );
-    }
-    snprintf(
-        out,
-        64usize,
-        c"%s%s%s%s%s".as_ptr().cast_mut(),
-        sign,
-        &raw mut a as *mut i8,
-        &raw mut b as *mut i8,
-        &raw mut c as *mut i8,
-        if (indicators as i32) != 0 {
-            c"\"".as_ptr().cast_mut()
-        } else {
-            c"".as_ptr().cast_mut()
-        },
+    let result = dimension_text(
+        unsafe { PlanRef::from_raw(p) },
+        unsafe { PlanRef::from_raw(fmt) },
+        value,
     );
+    unsafe {
+        crate::units::write_label(out, &result);
+    }
 }
 
 fn upright(angle: f64) -> f64 {
@@ -653,7 +594,11 @@ unsafe fn dim_label(
             angle,
         );
     } else {
-        dim_number(p, fmt, (*t).value, &raw mut val as *mut i8);
+        val = fixed_text(&dimension_value(
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(fmt),
+            (*t).value,
+        ));
     }
     let rounded: bool =
         !(*l).angular && !(*t).secondary && fabs((*t).value - (*t).raw) >= 0.0001f64;
@@ -1075,7 +1020,8 @@ pub unsafe extern "C" fn dim_layout(p: *mut Json, d: *mut Json) -> DimLayout {
         c"textPos".as_ptr().cast_mut(),
         c"centered".as_ptr().cast_mut(),
     );
-    let step: f64 = dim_step(p, get(s, c"fmt".as_ptr().cast_mut()));
+    let step =
+        DimensionFormat::resolve(PlanRef::from_raw(p), PlanRef::from_raw(s).field(c"fmt")).step();
     let size: f64 = l.size;
     let mut last: f64 = 0.0f64;
     let mut lo: f64 = 0.0f64;
@@ -1346,6 +1292,60 @@ pub unsafe extern "C" fn dim_bounds(p: *mut Json, d: *mut Json) -> Bounds {
 #[cfg(test)]
 mod point_tests {
     use super::*;
+    #[test]
+    fn dimension_fractions_keep_the_original_feet_and_zero_rules() {
+        let mut fmt =
+            json::Owned::from_bytes(br#"{"units":"ft-in","fraction":16,"leadingZeros":true}"#)
+                .unwrap();
+        let plan = PlanRef::empty();
+        assert_eq!(dimension_text(plan, fmt.view(), 0.375), "0'-3/8\"");
+        assert_eq!(dimension_text(plan, fmt.view(), -12.0), "-1'-0\"");
+        fmt.edit().set_flag(c"trailingZeros", false);
+        assert_eq!(dimension_text(plan, fmt.view(), -12.0), "-1'");
+        fmt.edit().set_flag(c"asInches", true);
+        assert_eq!(dimension_text(plan, fmt.view(), 12.0), "12\"");
+        assert_eq!(dimension_text(plan, fmt.view(), 12.03125), "1'-1/16\"");
+        fmt.edit().set_flag(c"indicators", false);
+        assert_eq!(dimension_text(plan, fmt.view(), 15.5), "1-3 1/2");
+    }
+
+    #[test]
+    fn dimension_units_round_before_trimming_or_appending_indicators() {
+        let plan =
+            json::Owned::from_bytes(br#"{"settings":{"unitDisplay":{"units":"cm","decimals":2}}}"#)
+                .unwrap();
+        let mut fmt =
+            json::Owned::from_bytes(br#"{"units":"ft","decimals":1,"trailingZeros":false}"#)
+                .unwrap();
+        assert_eq!(dimension_text(plan.view(), fmt.view(), 30.), "2.5'");
+        assert_eq!(dimension_text(plan.view(), fmt.view(), 120.), "10'");
+        fmt.edit().set_text(c"units", c"mm");
+        assert_eq!(dimension_text(plan.view(), fmt.view(), 1.), "25.4 mm");
+        fmt.edit().set_text(c"units", c"default");
+        assert_eq!(
+            dimension_text(plan.view(), fmt.view(), 1.),
+            plan_length_text(plan.view(), 1.)
+        );
+        assert_eq!(
+            DimensionFormat::resolve(plan.view(), fmt.view()).step(),
+            1. / (2.54 * 100.)
+        );
+        for value in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1e8 + 1.,
+            -1e8 - 1.,
+        ] {
+            assert_eq!(dimension_text(plan.view(), fmt.view(), value), "?");
+        }
+        for unit in [c"mm", c"ft-in", c"in", c"m", c"cm", c"ft"] {
+            fmt.edit().set_text(c"units", unit);
+            fmt.edit().set_number(c"decimals", 8.);
+            assert!(dimension_text(plan.view(), fmt.view(), -1e8).len() < 64);
+        }
+    }
+
     #[test]
     fn inserting_a_middle_point_keeps_the_last_anchor_and_extension_together() {
         let mut d = json::Owned::from_bytes(

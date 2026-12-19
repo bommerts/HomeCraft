@@ -3217,7 +3217,6 @@ unsafe extern "C" {
     pub safe fn iswctype(a0: u16, a1: u16) -> i32;
     pub fn isxdigit(a0: i32) -> i32;
     pub fn ldexp(a0: f64, a1: i32) -> f64;
-    pub fn llround(a0: f64) -> i64;
     pub fn localtime(a0: *mut i64) -> *mut tm;
     pub fn lstrlenW(a0: *mut u16) -> i32;
     pub fn malloc(a0: usize) -> *mut c_void;

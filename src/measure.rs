@@ -377,12 +377,12 @@ pub unsafe extern "C" fn clearances(
     {
         let mut j: i32 = 0;
         while j < n {
-            dim_number(
-                p,
-                get(s, c"fmt".as_ptr().cast_mut()),
-                (*out.offset(j as isize)).value,
-                &raw mut (*out.offset(j as isize)).label as *mut i8,
-            );
+            let g = &mut *out.add(j as usize);
+            g.label = fixed_text(&dimension_value(
+                PlanRef::from_raw(p),
+                PlanRef::from_raw(s).field(c"fmt"),
+                g.value,
+            ));
             j += 1;
         }
     }
@@ -539,12 +539,11 @@ unsafe fn create_measure(at0: V, dir: V, current: f64, resize_wall: bool) -> boo
         return false;
     }
     finish_measure(false, false);
-    let mut value: [i8; 64] = [0; 64];
-    dim_number(
-        plan(),
-        property(settings(plan()), c"dimStyle.fmt".as_ptr().cast_mut()),
+    let drawing = PlanRef::from_raw(plan());
+    let value = dimension_value(
+        drawing,
+        drawing.settings().property(c"dimStyle.fmt"),
         current,
-        &raw mut value as *mut i8,
     );
     let mut edit = DistanceEdit {
         field: null_mut::<c_void>(),
@@ -557,7 +556,7 @@ unsafe fn create_measure(at0: V, dir: V, current: f64, resize_wall: bool) -> boo
         resize: resize_wall,
         ..Default::default()
     };
-    write_wide(&mut edit.initial, fixed_cstr(&value));
+    write_wide(&mut edit.initial, &value);
     let h: *mut c_void = CreateWindowExW(
         512u32,
         wide_ptr!("EDIT"),
