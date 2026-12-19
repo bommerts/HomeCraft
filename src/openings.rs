@@ -1191,76 +1191,50 @@ pub unsafe extern "C" fn opening_details(o: *mut Json) -> *mut Json {
     .into_raw()
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn opening_parts(o: *mut Json) -> *mut Json {
-    let a: *mut Json = property(o, c"mulled.components".as_ptr().cast_mut());
-    if a.is_null() || (*a).kind != ARRAY || count(a) < 2 || count(a) > 200 {
-        return null_mut::<Json>();
+/// Derive the independent openings used by drawing, schedules and explosion.
+/// All components must be valid before the list is handed to a caller.
+pub(crate) fn joined_openings(item: PlanRef<'_>) -> Option<json::Owned> {
+    let components = item.property(c"mulled.components");
+    if components.kind() != ARRAY || !(2..=200).contains(&components.count()) {
+        return None;
     }
-    let parts: *mut Json = node(ARRAY);
-    {
-        let mut i: i32 = 0;
-        while i < count(a) {
-            {
-                let c: *mut Json = at(a, i);
-                if c.is_null()
-                    || (*c).kind != OBJECT
-                    || num(c, c"width".as_ptr().cast_mut()) <= 0.0f64
-                    || num(c, c"height".as_ptr().cast_mut()) <= 0.0f64
-                {
-                    drop(parts);
-                    return null_mut::<Json>();
-                }
-                let part: *mut Json = push(parts, copy(c));
-                let mut key: [i8; 1024] = [0; 1024];
-                snprintf(
-                    &raw mut key as *mut i8,
-                    size_of::<[i8; 1024]>(),
-                    c"%s:c%d".as_ptr().cast_mut(),
-                    id(o),
-                    i,
-                );
-                setstr(part, c"id".as_ptr().cast_mut(), &raw mut key as *mut i8);
-                setstr(
-                    part,
-                    c"wallId".as_ptr().cast_mut(),
-                    text(o, c"wallId".as_ptr().cast_mut()),
-                );
-                setnum(
-                    part,
-                    c"offset".as_ptr().cast_mut(),
-                    (num(o, c"offset".as_ptr().cast_mut())
-                        - 0.5f64 * num(o, c"width".as_ptr().cast_mut()))
-                        + num(c, c"x".as_ptr().cast_mut())
-                        + 0.5f64 * num(c, c"width".as_ptr().cast_mut()),
-                );
-                unset(part, c"x".as_ptr().cast_mut());
-                unset(part, c"mulled".as_ptr().cast_mut());
-                if !get(o, c"showOpen2d".as_ptr().cast_mut()).is_null() {
-                    setbool(
-                        part,
-                        c"showOpen2d".as_ptr().cast_mut(),
-                        flag(o, c"showOpen2d".as_ptr().cast_mut()),
-                    );
-                }
-                if !get(o, c"showOpen3d".as_ptr().cast_mut()).is_null() {
-                    setbool(
-                        part,
-                        c"showOpen3d".as_ptr().cast_mut(),
-                        flag(o, c"showOpen3d".as_ptr().cast_mut()),
-                    );
-                }
-                if i != 0 {
-                    setbool(part, c"mullL".as_ptr().cast_mut(), true);
-                }
-                if i + 1 < count(a) {
-                    setbool(part, c"mullR".as_ptr().cast_mut(), true);
-                }
+    let mut parts = json::Owned::empty_array();
+    let left = item.num(c"offset") - 0.5 * item.num(c"width");
+    for (index, c) in components.children().enumerate() {
+        if c.kind() != OBJECT || c.num(c"width") <= 0. || c.num(c"height") <= 0. {
+            return None;
+        }
+        let mut draft = c.duplicate()?;
+        let mut part = draft.edit();
+        let suffix = std::ffi::CString::new(format!(":c{index}")).ok()?;
+        part.set_text(c"id", &bounded_label(&[item.id(), &suffix], 1023));
+        part.set_text(c"wallId", item.text(c"wallId"));
+        part.set_number(c"offset", left + c.num(c"x") + 0.5 * c.num(c"width"));
+        part.unset(c"x");
+        part.unset(c"mulled");
+        for key in [c"showOpen2d", c"showOpen3d"] {
+            if item.has(key) {
+                part.set_flag(key, item.flag(key));
             }
-            i += 1;
+        }
+        if index != 0 {
+            part.set_flag(c"mullL", true);
+        }
+        if index + 1 < components.count() as usize {
+            part.set_flag(c"mullR", true);
+        }
+        if !parts.edit().append_owned(draft) {
+            return None;
         }
     }
-    return parts;
+    Some(parts)
+}
+
+/// # Safety
+/// The opening must be null or readable. The caller owns the resulting list.
+#[no_mangle]
+pub unsafe extern "C" fn opening_parts(o: *mut Json) -> *mut Json {
+    joined_openings(unsafe { PlanRef::from_raw(o) }).map_or(null_mut(), json::Owned::into_raw)
 }
 
 unsafe fn mull_draft(apply: bool) -> *mut Json {
@@ -1484,10 +1458,10 @@ pub unsafe extern "C" fn explode_selected() -> bool {
     if o.is_null() || find_id(ops, id(o)) != o || (item_locked(o) as i32) != 0 {
         return false;
     }
-    let parts: *mut Json = opening_parts(o);
-    if parts.is_null() {
+    let Some(mut parts_owner) = joined_openings(PlanRef::from_raw(o)) else {
         return false;
-    }
+    };
+    let parts = parts_owner.as_mut_ptr();
     let layer: *mut i8 = object_layer(plan(), o, null_mut::<i8>());
     select_one(null_mut::<Json>());
     {
@@ -1527,7 +1501,6 @@ pub unsafe extern "C" fn explode_selected() -> bool {
             k += 1;
         }
     }
-    drop(parts);
     return true;
 }
 
@@ -1703,6 +1676,44 @@ mod facing_tests {
             false
         ));
         assert!(!plan.view().field(c"openings").at(0).flag(c"showOpen2d"));
+    }
+
+    #[test]
+    fn projected_sections_have_a_bounded_endpoint_and_one_style_per_span() {
+        let item = json::Owned::from_bytes(br#"{"width":92}"#).unwrap();
+        let mut details = json::Owned::from_bytes(
+            br#"{"family":"bow","bowSections":2000,"baySides":"awning","bayCenter":"casement"}"#,
+        )
+        .unwrap();
+        let profile = BayProfile::read(item.view(), details.view()).unwrap();
+        assert_eq!(profile.sections(), 12);
+        assert_eq!(profile.stations().len(), 13);
+        assert_eq!(profile.stations()[12].x, 46.);
+        assert_eq!(bay_section_style(details.view(), 11, 12), c"window-awning");
+        details.edit().set_number(c"bowSections", -1.);
+        let profile = BayProfile::read(item.view(), details.view()).unwrap();
+        assert_eq!(profile.sections(), 2);
+        assert_eq!(bay_section_style(details.view(), 0, 2), c"window-casement");
+    }
+
+    #[test]
+    fn expanding_a_joined_window_is_all_or_nothing() {
+        let mut unit=json::Owned::from_bytes(br#"{"id":"u","offset":100,"width":60,"wallId":"w","showOpen2d":false,"mulled":{"components":[{"x":1,"width":20,"height":40,"showOpen2d":true},{"x":24,"width":36,"height":40}]}}"#).unwrap();
+        let before = unit.view().stamp(0);
+        let out = joined_openings(unit.view()).unwrap();
+        let first = out.view().at(0);
+        assert!(first.is(c"id", c"u:c0") && first.is(c"wallId", c"w"));
+        assert_eq!(first.num(c"offset"), 81.);
+        assert!(!first.has(c"x") && !first.flag(c"showOpen2d") && first.flag(c"mullR"));
+        assert!(out.view().at(1).flag(c"mullL"));
+        assert_eq!(unit.view().stamp(0), before);
+        unit.edit()
+            .field(c"mulled")
+            .field(c"components")
+            .at(1)
+            .set_number(c"width", 0.);
+        assert!(joined_openings(unit.view()).is_none());
+        assert_eq!(out.view().at(1).num(c"width"), 36.);
     }
 
     #[test]
@@ -2610,120 +2621,117 @@ pub unsafe extern "C" fn swing_drag(o: *mut Json, w: *mut Json, pos: V) -> bool 
     swing.is_some_and(|s| s.drag(unsafe { PlanEdit::from_raw(o) }, pos))
 }
 
-/* The same stations are used for the glass, corner posts, roof and schedule. */
-
-#[no_mangle]
-pub unsafe extern "C" fn bay_profile(o: *mut Json, r: *mut Json, points: *mut V) -> i32 {
-    let w: f64 = num(o, c"width".as_ptr().cast_mut());
-    let mut d: f64 = clamp(
-        number(r, c"bayDepth".as_ptr().cast_mut(), 16.0f64),
-        4.0f64,
-        48.0f64,
-    );
-    let bow: bool = is(r, c"family".as_ptr().cast_mut(), c"bow".as_ptr().cast_mut());
-    if !bow && !choice_listed(c"bay|box|garden", PlanRef::from_raw(r).text(c"family")) {
-        return 0;
-    }
-    let n: i32 = if (bow as i32) != 0 {
-        (clamp(
-            round(number(r, c"bowSections".as_ptr().cast_mut(), 5.0f64)),
-            2.0f64,
-            12.0f64,
-        ) as i32)
-    } else {
-        3
-    };
-    if ((bow as i32) != 0 && w <= 4.0f64) {
-        {
-            let mut i: i32 = 0;
-            while i <= n {
-                (*points.offset(i as isize)) = v(w * ((i as f64) / (n as f64) - 0.5f64), 0.0f64);
-                i += 1;
-            }
-        }
-    } else if bow {
-        let rise: f64 = clamp(d, 0.25f64, w * 0.5f64 - 1.0f64);
-        let rad: f64 = (w * w) / (8.0f64 * rise) + rise * 0.5f64;
-        let start: f64 = atan2(rad - rise, (-w) * 0.5f64);
-        let end: f64 = 3.141592653589793f64 - start;
-        {
-            let mut i: i32 = 0;
-            while i <= n {
-                {
-                    let a: f64 = start + ((end - start) * (i as f64)) / (n as f64);
-                    (*points.offset(i as isize)) = v(rad * cos(a), (rise - rad) + rad * sin(a));
-                }
-                i += 1;
-            }
-        }
-    } else {
-        let angle: f64 = ((if (is(
-            r,
-            c"family".as_ptr().cast_mut(),
-            c"garden".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            90.0f64
-        } else {
-            clamp(num(r, c"bayAngle".as_ptr().cast_mut()), 15.0f64, 90.0f64)
-        }) * 3.141592653589793f64)
-            / 180.0f64;
-        let mut run: f64 = if angle >= 3.141592653589793f64 * 0.5f64 - 1e-06f64 {
-            0.0f64
-        } else {
-            (d / tan(angle))
-        };
-        let limit: f64 = fmax(0.0f64, (w - 12.0f64) * 0.5f64);
-        if run > limit {
-            run = limit;
-            d = run * tan(angle);
-        }
-        (*points.offset(1isize)) = v(run - w * 0.5f64, d);
-        (*points.offset(2isize)) = v(w * 0.5f64 - run, d);
-    }
-    (*points.offset(0isize)) = v((-w) * 0.5f64, 0.0f64);
-    (*points.offset(n as isize)) = v(w * 0.5f64, 0.0f64);
-    return n;
+/// An opening has at most twelve projected sections. The last station
+/// closes the final section and belongs to both plan and model views.
+pub(crate) struct BayProfile {
+    stations: [V; 13],
+    sections: usize,
 }
 
+impl BayProfile {
+    pub(crate) fn read(item: PlanRef<'_>, details: PlanRef<'_>) -> Option<Self> {
+        let family = details.text(c"family");
+        let bow = family == c"bow";
+        if !bow && !choice_listed(c"bay|box|garden", family) {
+            return None;
+        }
+        let width = item.num(c"width");
+        let mut depth = clamp(details.number(c"bayDepth", 16.), 4., 48.);
+        let sections = if bow {
+            clamp(round(details.number(c"bowSections", 5.)), 2., 12.) as usize
+        } else {
+            3
+        };
+        let mut stations = [V::default(); 13];
+        if bow && width <= 4. {
+            for (i, p) in stations[..=sections].iter_mut().enumerate() {
+                *p = v(width * (i as f64 / sections as f64 - 0.5), 0.);
+            }
+        } else if bow {
+            let rise = clamp(depth, 0.25, width * 0.5 - 1.);
+            let radius = width * width / (8. * rise) + rise * 0.5;
+            let start = atan2(radius - rise, -width * 0.5);
+            let end = std::f64::consts::PI - start;
+            for (i, p) in stations[..=sections].iter_mut().enumerate() {
+                let angle = start + (end - start) * i as f64 / sections as f64;
+                *p = v(radius * cos(angle), (rise - radius) + radius * sin(angle));
+            }
+        } else {
+            let degrees = if family == c"garden" {
+                90.
+            } else {
+                clamp(details.num(c"bayAngle"), 15., 90.)
+            };
+            let angle = degrees * std::f64::consts::PI / 180.;
+            let mut run = if angle >= std::f64::consts::FRAC_PI_2 - 1e-6 {
+                0.
+            } else {
+                depth / tan(angle)
+            };
+            let limit = fmax(0., (width - 12.) * 0.5);
+            if run > limit {
+                run = limit;
+                depth = run * tan(angle);
+            }
+            stations[1] = v(run - width * 0.5, depth);
+            stations[2] = v(width * 0.5 - run, depth);
+        }
+        stations[0] = v(-width * 0.5, 0.);
+        stations[sections] = v(width * 0.5, 0.);
+        Some(Self { stations, sections })
+    }
+
+    pub(crate) fn sections(&self) -> i32 {
+        self.sections as i32
+    }
+    pub(crate) fn stations(&self) -> &[V] {
+        &self.stations[..=self.sections]
+    }
+}
+
+pub(crate) fn bay_section_style(details: PlanRef<'_>, i: i32, n: i32) -> &'static CStr {
+    if details.is(c"family", c"garden") {
+        return c"window-fixed";
+    }
+    let key = if n >= 3 && (i == 0 || i == n - 1) {
+        c"baySides"
+    } else {
+        c"bayCenter"
+    };
+    match details.text(key).to_bytes() {
+        b"casement" => c"window-casement",
+        b"double-hung" => c"double-hung",
+        b"single-hung" => c"window-single-hung",
+        b"awning" => c"window-awning",
+        _ => c"window-fixed",
+    }
+}
+
+/// # Safety
+/// The opening and details are readable. Supply storage for 13 points.
+/// Only the section count plus one points are written on success.
+#[no_mangle]
+pub unsafe extern "C" fn bay_profile(o: *mut Json, r: *mut Json, points: *mut V) -> i32 {
+    if points.is_null() {
+        return 0;
+    }
+    let Some(profile) = (unsafe { BayProfile::read(PlanRef::from_raw(o), PlanRef::from_raw(r)) })
+    else {
+        return 0;
+    };
+    let source = profile.stations();
+    // SAFETY: the profile contains at most 13 stations on the local stack.
+    unsafe { points.copy_from_nonoverlapping(source.as_ptr(), source.len()) };
+    profile.sections()
+}
+
+/// # Safety
+/// The detail tree must be null or readable. Returns static text.
 #[no_mangle]
 pub unsafe extern "C" fn bay_style(r: *mut Json, i: i32, n: i32) -> *mut i8 {
-    let type_: *mut i8 = if (is(
-        r,
-        c"family".as_ptr().cast_mut(),
-        c"garden".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-    {
-        c"fixed".as_ptr().cast_mut()
-    } else {
-        text(
-            r,
-            if n >= 3 && (i == 0 || i == n - 1) {
-                c"baySides".as_ptr().cast_mut()
-            } else {
-                c"bayCenter".as_ptr().cast_mut()
-            },
-        )
-    };
-    return if strcmp(type_, c"casement".as_ptr().cast_mut()) == 0 {
-        c"window-casement".as_ptr().cast_mut()
-    } else {
-        (if strcmp(type_, c"double-hung".as_ptr().cast_mut()) == 0 {
-            c"double-hung".as_ptr().cast_mut()
-        } else {
-            (if strcmp(type_, c"single-hung".as_ptr().cast_mut()) == 0 {
-                c"window-single-hung".as_ptr().cast_mut()
-            } else {
-                (if strcmp(type_, c"awning".as_ptr().cast_mut()) == 0 {
-                    c"window-awning".as_ptr().cast_mut()
-                } else {
-                    c"window-fixed".as_ptr().cast_mut()
-                })
-            })
-        })
-    };
+    bay_section_style(unsafe { PlanRef::from_raw(r) }, i, n)
+        .as_ptr()
+        .cast_mut()
 }
 
 pub(crate) fn opening_space(p: PlanRef<'_>, w: PlanRef<'_>, o: PlanRef<'_>, side: i32) -> f64 {
@@ -2757,8 +2765,289 @@ pub unsafe extern "C" fn room_beside(p: *mut Json, w: *mut Json, o: *mut Json, s
     }
 }
 
-/* All distances are measured from the same wall centerline for both views. */
+/// All panel distances use the same wall centerline in plan and 3D.
+/// The ABI reserves eight slots. The widest supported combination has
+/// three double-hung windows and produces six moving leaves.
+#[derive(Default)]
+pub(crate) struct OpeningPanels {
+    leaves: [Leaf; 8],
+    count: usize,
+}
 
+impl OpeningPanels {
+    pub(crate) fn as_slice(&self) -> &[Leaf] {
+        &self.leaves[..self.count]
+    }
+
+    pub(crate) fn read(
+        plan: PlanRef<'_>,
+        style: PlanRef<'_>,
+        wall: PlanRef<'_>,
+        item: PlanRef<'_>,
+        r: PlanRef<'_>,
+        exterior: i32,
+        three: bool,
+    ) -> Self {
+        let mut panels = Self::default();
+        let family = style.text(c"family");
+        let door = item.is(c"kind", c"door");
+        let casement = family == c"casement";
+        let slider = family == c"sliding";
+        let win_slide = family == c"win-sliding";
+        let bypass = family == c"bypass";
+        let barn = family == c"barn";
+        let pocket = family == c"pocket";
+        let fold = family == c"bifold";
+        let garage = family == c"garage";
+        let shower = family == c"shower";
+        let entry = family == c"entry";
+        let swing = choice_listed(c"hinged|double|entry|shower", family);
+        let sash = choice_listed(c"single-hung|double-hung", family);
+        if !(swing
+            || fold
+            || garage
+            || pocket
+            || slider
+            || bypass
+            || win_slide
+            || sash
+            || barn
+            || casement
+            || family == c"fixed-door"
+            || choice_listed(c"awning|hopper", family))
+        {
+            return panels;
+        }
+        let open = r.flag(if three { c"showOpen3d" } else { c"showOpen2d" });
+        let pair = r.flag(c"pair");
+        let at_b = item.flag(c"hingeAtB");
+        let width = item.num(c"width");
+        let height = item.num(c"height");
+        let center = item.num(c"offset");
+        let half = wall.num(c"thickness") * 0.5;
+        let frame = if !door {
+            r.number(c"frameWidth", 1.5)
+        } else if slider {
+            1.5
+        } else if shower {
+            1.
+        } else {
+            0.75
+        };
+        let jamb = clamp(frame, 0.01, fmin(width, height) * 0.24);
+        let side = if item.flag(c"swingRight") { -1. } else { 1. };
+        let pct = if open {
+            clamp(r.num(c"openPct") * 0.01, 0., 1.)
+        } else {
+            0.
+        };
+        let angle = if open {
+            clamp(
+                r.num(c"openAngle"),
+                0.,
+                if casement || pair { 90. } else { 180. },
+            ) * std::f64::consts::PI
+                / 180.
+        } else {
+            0.
+        };
+        let clear = width - 2. * jamb;
+        if clear <= 0. || height <= 0. {
+            return panels;
+        }
+        let first = center - clear * 0.5;
+        let axis = unit(wall.direction());
+        let normal = perp(axis);
+        let cells = if sash {
+            1 + usize::from(width > 54.) + usize::from(width > 96.)
+        } else {
+            clamp(style.number(c"panels", 1.), 1., 3.) as usize
+        };
+        let n = if fold {
+            clamp(r.num(c"bifoldPanels"), 2., 4.) as usize
+        } else if sash {
+            2 * cells
+        } else if pair {
+            2
+        } else {
+            cells
+        };
+        if n == 0 || n > panels.leaves.len() || cells == 0 {
+            return panels;
+        }
+        panels.count = n;
+        let entry_width = if clear >= 52. {
+            fmin(36., clear - 25.)
+        } else {
+            clear
+        };
+        let mut high = height - jamb;
+        if entry && height >= 92. {
+            high = fmin(80., high - 10.);
+        }
+        if (sash || casement || family == c"awning" || entry) && r.num(c"rise") > 0. {
+            high = fmin(high, fmax(jamb, r.num(c"spring") - 1.));
+        }
+        let exterior = f64::from(exterior);
+        for (i, leaf) in panels.leaves[..n].iter_mut().enumerate() {
+            leaf.low = if door { r.num(c"undercut") } else { jamb };
+            leaf.high = high;
+            leaf.glass = !door
+                || slider
+                || shower
+                || style.is(c"design", c"full-lite")
+                || style.is(c"design", c"glass-slab");
+            let mut span = clear / n as f64;
+            let mut x = first + span * i as f64;
+            let mut z = 0.;
+            let mut right = if n == 1 { at_b } else { i * 2 >= n };
+            if fold {
+                right = if n == 4 { i >= 2 } else { at_b };
+                let sign = if right { -1. } else { 1. };
+                let seg = fmax(0.01, span - 0.1);
+                let alpha = if !three && open && angle < std::f64::consts::PI / 18. {
+                    std::f64::consts::PI / 6.
+                } else {
+                    fmin(85. * std::f64::consts::PI / 180., angle)
+                };
+                let forward = sign * seg * cos(alpha);
+                let out = side * seg * sin(alpha);
+                x = if right { first + clear } else { first } + (i % 2) as f64 * forward;
+                z = side * (half - 1.25) + (i % 2) as f64 * out;
+                leaf.a = add(wall.along(x), mul(normal, z));
+                leaf.b = add(
+                    add(leaf.a, mul(axis, forward)),
+                    mul(normal, if i % 2 != 0 { -out } else { out }),
+                );
+                leaf.closed = leaf.b;
+                leaf.high = fmax(0., high - 1.25);
+                continue;
+            }
+            if casement || sash {
+                let cell = if sash { i / 2 } else { i };
+                let mull = fmin(if sash { 2. } else { 1.75 }, clear * 0.15);
+                span = (clear - mull * (cells - 1) as f64) / cells as f64;
+                x = first + cell as f64 * (span + mull);
+                z = exterior * clamp(half - 2.5, 0., half);
+            }
+            if swing || casement {
+                if entry {
+                    span = entry_width;
+                    x = center - span * 0.5;
+                }
+                if pair && r.flag(c"swingFromCenter") {
+                    right = !right;
+                }
+                z = if casement {
+                    z + exterior * 0.9
+                } else {
+                    side * if shower {
+                        0.19
+                    } else {
+                        fmax(0., half - if entry { 0.5 } else { 0. })
+                    }
+                };
+                let sign = if casement { exterior } else { side };
+                let mut sweep = angle;
+                let pair_swing = r.text(c"pairSwing");
+                if pair && pair_swing != c"both" && !pair_swing.is_empty() {
+                    let left = (i == 1) == (side > 0.);
+                    if left != (pair_swing == c"left") {
+                        sweep = 0.;
+                    }
+                }
+                if casement && cells == 3 && i == 1 {
+                    sweep = 0.;
+                }
+                leaf.sweep = sign * if right { -1. } else { 1. } * sweep;
+                leaf.a = add(
+                    wall.along(x + if right { span } else { 0. }),
+                    mul(normal, z),
+                );
+                leaf.closed = add(
+                    wall.along(x + if right { 0. } else { span }),
+                    mul(normal, z),
+                );
+                leaf.b = add(leaf.a, rotate(sub(leaf.closed, leaf.a), leaf.sweep));
+                continue;
+            }
+
+            if pocket {
+                let sign = if right { 1 } else { -1 };
+                x += f64::from(sign)
+                    * fmin(
+                        span * pct,
+                        fmax(0., opening_space(plan, wall, item, sign) - 1.),
+                    );
+            } else if slider || win_slide || bypass {
+                let overlap = fmin(if slider { 1.75 } else { 1.5 }, span * 0.45);
+                span = (clear + overlap * (n - 1) as f64) / n as f64;
+                x = first + i as f64 * (span - overlap);
+                let active = usize::from(slider && (n == 3 || at_b));
+                let moving = if win_slide { i != 1 } else { i == active };
+                if win_slide && n == 3 {
+                    let edge = clear * 0.25 + overlap * 0.5;
+                    x = first
+                        + match i {
+                            0 => 0.,
+                            1 => edge - overlap,
+                            _ => clear - edge,
+                        };
+                    span = if i == 1 { clear * 0.5 + overlap } else { edge };
+                }
+                if moving {
+                    x += if i != 0 { -1. } else { 1. } * pct * (span - overlap);
+                }
+                z = if moving { -exterior } else { exterior } * if slider { 1. } else { 0.85 };
+            } else if barn {
+                let (lo, _) = wall_stretch_at(plan, wall, center);
+                span = width + 4.;
+                x = center - span * 0.5 + if at_b { 1. } else { -1. } * pct * span;
+                z = side * ((half + 3.6) - r.num(c"thickness") * 0.5);
+                leaf.low = 0.75;
+                leaf.high = fmax(
+                    24.,
+                    fmin(
+                        height + 2.,
+                        wall_height_at(wall, lo) - item.num(c"sill") - 9.,
+                    ),
+                );
+            } else if sash {
+                let mid = jamb + (high - jamb) * clamp(r.num(c"bottomSash"), 20., 80.) * 0.01;
+                let lift = pct * fmax(0., fmin(high - mid, mid - jamb - 2. * r.num(c"sashWidth")));
+                leaf.low = if i % 2 != 0 { mid - 0.6 } else { jamb + lift };
+                leaf.high = if i % 2 != 0 {
+                    high
+                } else {
+                    fmin(high, mid + 0.6 + lift)
+                };
+                z += exterior * if i % 2 != 0 { 0.85 } else { -0.85 };
+            } else if garage {
+                leaf.low = high * pct;
+                z = -exterior * (half + 1.);
+            }
+            leaf.a = add(wall.along(x), mul(normal, z));
+            leaf.b = add(leaf.a, mul(axis, span));
+            leaf.closed = leaf.b;
+        }
+        panels
+    }
+
+    /// # Safety
+    /// Supply null or room for eight leaves as specified by the native ABI.
+    unsafe fn write(&self, out: *mut Leaf) -> i32 {
+        if out.is_null() {
+            return 0;
+        }
+        let source = self.as_slice();
+        // SAFETY: only the active prefix of our fixed-size record is copied.
+        unsafe { out.copy_from_nonoverlapping(source.as_ptr(), source.len()) };
+        source.len() as i32
+    }
+}
+
+/// # Safety
+/// The input nodes must be null or readable. Supply room for eight leaves.
 #[no_mangle]
 pub unsafe extern "C" fn opening_panels(
     p: *mut Json,
@@ -2770,415 +3059,23 @@ pub unsafe extern "C" fn opening_panels(
     three: bool,
     leaves: *mut Leaf,
 ) -> i32 {
-    let family: *mut i8 = text(def, c"family".as_ptr().cast_mut());
-    let door: bool = is(o, c"kind".as_ptr().cast_mut(), c"door".as_ptr().cast_mut());
-    let casement: bool = strcmp(family, c"casement".as_ptr().cast_mut()) == 0;
-    let slider: bool = strcmp(family, c"sliding".as_ptr().cast_mut()) == 0;
-    let win_slide: bool = strcmp(family, c"win-sliding".as_ptr().cast_mut()) == 0;
-    let bypass: bool = strcmp(family, c"bypass".as_ptr().cast_mut()) == 0;
-    let barn: bool = strcmp(family, c"barn".as_ptr().cast_mut()) == 0;
-    let pocket: bool = strcmp(family, c"pocket".as_ptr().cast_mut()) == 0;
-    let fold: bool = strcmp(family, c"bifold".as_ptr().cast_mut()) == 0;
-    let garage: bool = strcmp(family, c"garage".as_ptr().cast_mut()) == 0;
-    let shower: bool = strcmp(family, c"shower".as_ptr().cast_mut()) == 0;
-    let entry: bool = strcmp(family, c"entry".as_ptr().cast_mut()) == 0;
-    let fixed: bool = strcmp(family, c"fixed-door".as_ptr().cast_mut()) == 0;
-    let swing: bool = choice_listed(c"hinged|double|entry|shower", CStr::from_ptr(family));
-    let sash: bool = choice_listed(c"single-hung|double-hung", CStr::from_ptr(family));
-    if !swing
-        && !fold
-        && !garage
-        && !pocket
-        && !slider
-        && !bypass
-        && !win_slide
-        && !sash
-        && !barn
-        && !casement
-        && !fixed
-        && !choice_listed(c"awning|hopper", CStr::from_ptr(family))
-    {
-        return 0;
-    }
-    let open: bool = flag(
-        r,
-        if (three as i32) != 0 {
-            c"showOpen3d".as_ptr().cast_mut()
-        } else {
-            c"showOpen2d".as_ptr().cast_mut()
-        },
-    );
-    let pair: bool = flag(r, c"pair".as_ptr().cast_mut());
-    let at_b: bool = flag(o, c"hingeAtB".as_ptr().cast_mut());
-    let width: f64 = num(o, c"width".as_ptr().cast_mut());
-    let height: f64 = num(o, c"height".as_ptr().cast_mut());
-    let center: f64 = num(o, c"offset".as_ptr().cast_mut());
-    let half: f64 = num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64;
-    let jamb: f64 = clamp(
-        if (door as i32) != 0 {
-            (if (slider as i32) != 0 {
-                1.5f64
-            } else {
-                (if (shower as i32) != 0 {
-                    1.0f64
-                } else {
-                    0.75f64
-                })
-            })
-        } else {
-            number(r, c"frameWidth".as_ptr().cast_mut(), 1.5f64)
-        },
-        0.01f64,
-        fmin(width, height) * 0.24f64,
-    );
-    let side: f64 = (if (flag(o, c"swingRight".as_ptr().cast_mut()) as i32) != 0 {
-        (-1i32)
-    } else {
-        1
-    }) as f64;
-    let pct: f64 = if (open as i32) != 0 {
-        clamp(
-            num(r, c"openPct".as_ptr().cast_mut()) * 0.01f64,
-            0.0f64,
-            1.0f64,
+    let panels = unsafe {
+        OpeningPanels::read(
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(def),
+            PlanRef::from_raw(w),
+            PlanRef::from_raw(o),
+            PlanRef::from_raw(r),
+            exterior,
+            three,
         )
-    } else {
-        0.0f64
     };
-    let angle: f64 = if (open as i32) != 0 {
-        ((clamp(
-            num(r, c"openAngle".as_ptr().cast_mut()),
-            0.0f64,
-            (if (casement as i32) != 0 || (pair as i32) != 0 {
-                90
-            } else {
-                180
-            }) as f64,
-        ) * 3.141592653589793f64)
-            / 180.0f64)
-    } else {
-        0.0f64
-    };
-    let clear: f64 = width - 2.0f64 * jamb;
-    let first: f64 = center - clear * 0.5f64;
-    let u: V = unit(vec(w));
-    let normal: V = perp(u);
-    let mut cells: i32 = clamp(
-        number(def, c"panels".as_ptr().cast_mut(), 1.0f64),
-        1.0f64,
-        3.0f64,
-    ) as i32;
-    if sash {
-        cells = if width > 96.0f64 {
-            3
-        } else {
-            (if width > 54.0f64 { 2 } else { 1 })
-        };
-    }
-    let n: i32 = if (fold as i32) != 0 {
-        (clamp(num(r, c"bifoldPanels".as_ptr().cast_mut()), 2.0f64, 4.0f64) as i32)
-    } else {
-        (if (sash as i32) != 0 {
-            (2 * cells)
-        } else {
-            (if (pair as i32) != 0 { 2 } else { cells })
-        })
-    };
-    if clear <= 0.0f64 || height <= 0.0f64 {
-        return 0;
-    }
-    let entry_width: f64 = if clear >= 52.0f64 {
-        fmin(36.0f64, clear - 25.0f64)
-    } else {
-        clear
-    };
-    let mut high: f64 = height - jamb;
-    if (entry as i32) != 0 && height >= 92.0f64 {
-        high = fmin(80.0f64, high - 10.0f64);
-    }
-    if ((sash as i32) != 0
-        || (casement as i32) != 0
-        || strcmp(family, c"awning".as_ptr().cast_mut()) == 0
-        || (entry as i32) != 0)
-        && num(r, c"rise".as_ptr().cast_mut()) > 0.0f64
-    {
-        high = fmin(
-            high,
-            fmax(jamb, num(r, c"spring".as_ptr().cast_mut()) - 1.0f64),
-        );
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < n {
-            {
-                let mut leaf: Leaf = Leaf {
-                    low: if (door as i32) != 0 {
-                        num(r, c"undercut".as_ptr().cast_mut())
-                    } else {
-                        jamb
-                    },
-                    high: high,
-                    glass: !door
-                        || (slider as i32) != 0
-                        || (shower as i32) != 0
-                        || (is(
-                            def,
-                            c"design".as_ptr().cast_mut(),
-                            c"full-lite".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                        || (is(
-                            def,
-                            c"design".as_ptr().cast_mut(),
-                            c"glass-slab".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0,
-                    ..Default::default()
-                };
-                let mut span: f64 = clear / (n as f64);
-                let mut x: f64 = first + span * (i as f64);
-                let mut z: f64 = 0.0f64;
-                let mut right: bool = (if n == 1 {
-                    (at_b as i32)
-                } else {
-                    ((i * 2 >= n) as i32)
-                }) != 0;
-                if fold {
-                    right = (if n == 4 {
-                        ((i >= 2) as i32)
-                    } else {
-                        (at_b as i32)
-                    }) != 0;
-                    let sign: f64 = (if (right as i32) != 0 { (-1i32) } else { 1 }) as f64;
-                    let seg: f64 = fmax(0.01f64, span - 0.1f64);
-                    let alpha: f64 = (if (!three
-                        && (open as i32) != 0
-                        && angle < 3.141592653589793f64 / 18.0f64)
-                    {
-                        (3.141592653589793f64 / 6.0f64)
-                    } else {
-                        fmin((85.0f64 * 3.141592653589793f64) / 180.0f64, angle)
-                    });
-                    let along0: f64 = sign * seg * cos(alpha);
-                    let out: f64 = side * seg * sin(alpha);
-                    x = (if (right as i32) != 0 {
-                        (first + clear)
-                    } else {
-                        first
-                    }) + ((i % 2) as f64) * along0;
-                    z = side * (half - 1.25f64) + ((i % 2) as f64) * out;
-                    leaf.a = add(along(w, x), mul(normal, z));
-                    leaf.b = add(
-                        add(leaf.a, mul(u, along0)),
-                        mul(normal, if (i % 2) != 0 { (-out) } else { out }),
-                    );
-                    leaf.closed = leaf.b;
-                    leaf.high = fmax(0.0f64, high - 1.25f64);
-                    (*leaves.offset(i as isize)) = leaf;
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if (casement as i32) != 0 || (sash as i32) != 0 {
-                    let cell: i32 = if (sash as i32) != 0 { (i / 2) } else { i };
-                    let mull: f64 = fmin(
-                        if (sash as i32) != 0 { 2.0f64 } else { 1.75f64 },
-                        clear * 0.15f64,
-                    );
-                    span = (clear - mull * ((cells - 1) as f64)) / (cells as f64);
-                    x = first + (cell as f64) * (span + mull);
-                    z = (exterior as f64) * clamp(half - 2.5f64, 0.0f64, half);
-                }
-                if (swing as i32) != 0 || (casement as i32) != 0 {
-                    if entry {
-                        span = entry_width;
-                        x = center - span * 0.5f64;
-                    }
-                    if (pair as i32) != 0
-                        && (flag(r, c"swingFromCenter".as_ptr().cast_mut()) as i32) != 0
-                    {
-                        right = !right;
-                    }
-                    z = if (casement as i32) != 0 {
-                        (z + (exterior as f64) * 0.9f64)
-                    } else {
-                        (side
-                            * (if (shower as i32) != 0 {
-                                0.19f64
-                            } else {
-                                fmax(
-                                    0.0f64,
-                                    half - (if (entry as i32) != 0 { 0.5f64 } else { 0.0f64 }),
-                                )
-                            }))
-                    };
-                    let sign: f64 = if (casement as i32) != 0 {
-                        (exterior as f64)
-                    } else {
-                        side
-                    };
-                    let mut a: f64 = angle;
-                    if (pair as i32) != 0
-                        && !is(
-                            r,
-                            c"pairSwing".as_ptr().cast_mut(),
-                            c"both".as_ptr().cast_mut(),
-                        )
-                        && (*text(r, c"pairSwing".as_ptr().cast_mut()) as i32) != 0
-                    {
-                        let left: bool = ((i == 1) as i32) == ((side > 0.0f64) as i32);
-                        if (left as i32)
-                            != (is(
-                                r,
-                                c"pairSwing".as_ptr().cast_mut(),
-                                c"left".as_ptr().cast_mut(),
-                            ) as i32)
-                        {
-                            a = 0.0f64;
-                        }
-                    }
-                    if (casement as i32) != 0 && cells == 3 && i == 1 {
-                        a = 0.0f64;
-                    }
-                    leaf.sweep =
-                        sign * ((if (right as i32) != 0 { (-1i32) } else { 1 }) as f64) * a;
-                    leaf.a = add(
-                        along(w, x + (if (right as i32) != 0 { span } else { 0.0f64 })),
-                        mul(normal, z),
-                    );
-                    leaf.closed = add(
-                        along(w, x + (if (right as i32) != 0 { 0.0f64 } else { span })),
-                        mul(normal, z),
-                    );
-                    leaf.b = add(leaf.a, rotate(sub(leaf.closed, leaf.a), leaf.sweep));
-                    (*leaves.offset(i as isize)) = leaf;
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if pocket {
-                    let sign: i32 = if (right as i32) != 0 { 1 } else { (-1i32) };
-                    x += (sign as f64)
-                        * fmin(
-                            span * pct,
-                            fmax(
-                                0.0f64,
-                                opening_space(
-                                    PlanRef::from_raw(p),
-                                    PlanRef::from_raw(w),
-                                    PlanRef::from_raw(o),
-                                    sign,
-                                ) - 1.0f64,
-                            ),
-                        );
-                } else if (slider as i32) != 0 || (win_slide as i32) != 0 || (bypass as i32) != 0 {
-                    let overlap: f64 = fmin(
-                        if (slider as i32) != 0 {
-                            1.75f64
-                        } else {
-                            1.5f64
-                        },
-                        span * 0.45f64,
-                    );
-                    span = (clear + overlap * ((n - 1) as f64)) / (n as f64);
-                    x = first + (i as f64) * (span - overlap);
-                    let active: i32 = if (slider as i32) != 0 {
-                        (if n == 3 || (at_b as i32) != 0 { 1 } else { 0 })
-                    } else {
-                        0
-                    };
-                    let moving: bool = (if (win_slide as i32) != 0 {
-                        ((i != 1) as i32)
-                    } else {
-                        ((i == active) as i32)
-                    }) != 0;
-                    if (win_slide as i32) != 0 && n == 3 {
-                        let edge: f64 = clear * 0.25f64 + overlap * 0.5f64;
-                        x = first
-                            + (if i == 0 {
-                                0.0f64
-                            } else {
-                                (if i == 1 {
-                                    (edge - overlap)
-                                } else {
-                                    (clear - edge)
-                                })
-                            });
-                        span = if i == 1 {
-                            (clear * 0.5f64 + overlap)
-                        } else {
-                            edge
-                        };
-                    }
-                    if moving {
-                        x += ((if i != 0 { (-1i32) } else { 1 }) as f64) * pct * (span - overlap);
-                    }
-                    z = (((if (moving as i32) != 0 { (-1i32) } else { 1 }) * exterior) as f64)
-                        * (if (slider as i32) != 0 {
-                            1.0f64
-                        } else {
-                            0.85f64
-                        });
-                } else if barn {
-                    let (lo, hi) =
-                        wall_stretch_at(PlanRef::from_raw(p), PlanRef::from_raw(w), center);
-                    span = width + 4.0f64;
-                    x = (center - span * 0.5f64)
-                        + ((if (at_b as i32) != 0 { 1 } else { (-1i32) }) as f64) * pct * span;
-                    z = side
-                        * ((half + 3.6f64) - num(r, c"thickness".as_ptr().cast_mut()) * 0.5f64);
-                    leaf.low = 0.75f64;
-                    leaf.high = fmax(
-                        24.0f64,
-                        fmin(
-                            height + 2.0f64,
-                            wall_top(w, lo) - num(o, c"sill".as_ptr().cast_mut()) - 9.0f64,
-                        ),
-                    );
-                } else if sash {
-                    let mid: f64 = jamb
-                        + (high - jamb)
-                            * clamp(num(r, c"bottomSash".as_ptr().cast_mut()), 20.0f64, 80.0f64)
-                            * 0.01f64;
-                    let lift: f64 = pct
-                        * fmax(
-                            0.0f64,
-                            fmin(
-                                high - mid,
-                                mid - jamb - 2.0f64 * num(r, c"sashWidth".as_ptr().cast_mut()),
-                            ),
-                        );
-                    leaf.low = if (i % 2) != 0 {
-                        (mid - 0.6f64)
-                    } else {
-                        (jamb + lift)
-                    };
-                    leaf.high = if (i % 2) != 0 {
-                        high
-                    } else {
-                        fmin(high, mid + 0.6f64 + lift)
-                    };
-                    z += (exterior as f64) * (if (i % 2) != 0 { 0.85f64 } else { (-0.85f64) });
-                } else if garage {
-                    leaf.low = high * pct;
-                    z = (-exterior as f64) * (half + 1.0f64);
-                }
-                leaf.a = add(along(w, x), mul(normal, z));
-                leaf.b = {
-                    let value = add(leaf.a, mul(u, span));
-                    leaf.closed = value;
-                    value
-                };
-                (*leaves.offset(i as isize)) = leaf;
-            }
-            i += 1;
-        }
-    }
-    return n;
+    unsafe { panels.write(leaves) }
 }
 
+/// # Safety
+/// The supplied style, wall, opening and current editor plan and faces are
+/// readable. Supply room for eight leaves.
 #[no_mangle]
 pub unsafe extern "C" fn opening_leaves(
     def: *mut Json,
@@ -3187,15 +3084,22 @@ pub unsafe extern "C" fn opening_leaves(
     three: bool,
     leaves: *mut Leaf,
 ) -> i32 {
-    let details = resolved_opening(
-        PlanRef::from_raw(plan()).settings(),
-        PlanRef::from_raw(def),
-        PlanRef::from_raw(o),
-    );
-    let r = details.view().as_ptr().cast_mut();
-    let side = read_opening_sides(scene_library(), plan(), app().faces.as_ptr(), w, o).direction;
-    let n: i32 = opening_panels(plan(), def, w, o, r, side, three, leaves);
-    return n;
+    if !editor_available() || leaves.is_null() {
+        return 0;
+    }
+    let (drawing, style, wall, item) = unsafe {
+        (
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(def),
+            PlanRef::from_raw(w),
+            PlanRef::from_raw(o),
+        )
+    };
+    let details = resolved_opening(drawing.settings(), style, item);
+    let side = unsafe { read_opening_sides(scene_library(), plan(), app().faces.as_ptr(), w, o) }
+        .direction;
+    let panels = OpeningPanels::read(drawing, style, wall, item, details.view(), side, three);
+    unsafe { panels.write(leaves) }
 }
 
 /// # Safety

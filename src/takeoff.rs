@@ -606,16 +606,10 @@ unsafe fn opening_part(rows: *mut Json, w: *mut Json, o: *mut Json, f: *mut Face
 
 #[no_mangle]
 pub unsafe extern "C" fn opening_costs(rows: *mut Json, w: *mut Json, o: *mut Json, f: *mut Faces) {
-    let parts: *mut Json = opening_parts(o);
-    if !parts.is_null() {
-        {
-            let mut i: i32 = 0;
-            while i < count(parts) {
-                opening_part(rows, w, at(parts, i), f);
-                i += 1;
-            }
+    if let Some(parts) = joined_openings(PlanRef::from_raw(o)) {
+        for part in parts.view().children() {
+            opening_part(rows, w, part.as_ptr().cast_mut(), f);
         }
-        drop(parts);
     } else {
         opening_part(rows, w, o, f);
     }

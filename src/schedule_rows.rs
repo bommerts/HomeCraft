@@ -656,34 +656,50 @@ pub unsafe extern "C" fn opening_size(p: *mut Json, o: *mut Json, size: *mut i8)
     }
 }
 
-/// The separate window units of a bay, or null when it is listed as one.
-#[no_mangle]
-pub unsafe extern "C" fn bay_components(o: *mut Json) -> *mut Json {
-    let spec = PlanRef::from_raw(definition(scene_library(), o));
-    let bay = [c"bow", c"bay", c"box"];
-    if !bay.iter().any(|family| spec.is(c"family", family)) {
-        return null_mut();
+/// Generate separate units only for projecting windows with a split label.
+pub(crate) fn projected_windows(
+    spec: PlanRef<'_>,
+    item: PlanRef<'_>,
+    details: PlanRef<'_>,
+) -> Option<json::Owned> {
+    if !matches!(spec.text(c"family").to_bytes(), b"bow" | b"bay" | b"box")
+        || details.is(c"bayLabel", c"single")
+    {
+        return None;
     }
-    let details = ScheduleTree::from_raw(opening_details(o));
-    if details.item().is(c"bayLabel", c"single") {
-        return null_mut();
-    }
-    // A bow has at most 12 sections, so every station fits.
-    let mut points = [V::default(); 13];
-    let n = bay_profile(o, details.item().raw(), points.as_mut_ptr());
-    let styles: Vec<&CStr> = (0..n)
-        .map(|i| borrowed(bay_style(details.item().raw(), i, n)))
-        .collect();
-    let mut parts = ScheduleTree::array();
+    let profile = BayProfile::read(item, details)?;
+    let n = profile.sections();
+    let styles: Vec<_> = (0..n).map(|i| bay_section_style(details, i, n)).collect();
+    let mut parts = json::Owned::empty_array();
     bay_parts(
-        PlanRef::from_raw(o),
-        details.item().view(),
+        item,
+        details,
         spec.text(c"label"),
-        &points,
+        profile.stations(),
         &styles,
         &mut parts.edit(),
     );
-    parts.into_raw()
+    Some(parts)
+}
+
+fn project_window(src: Source<'_>, o: PlanItem<'_>) -> Option<json::Owned> {
+    let spec = src.definition(o).view();
+    if !matches!(spec.text(c"family").to_bytes(), b"bow" | b"bay" | b"box") {
+        return None;
+    }
+    let details = resolved_opening(src.plan.view().settings(), spec, o.view());
+    projected_windows(spec, o.view(), details.view())
+}
+
+/// # Safety
+/// The opening and active drawing are readable. The caller owns any list.
+#[no_mangle]
+pub unsafe extern "C" fn bay_components(o: *mut Json) -> *mut Json {
+    if !editor_available() {
+        return null_mut();
+    }
+    unsafe { project_window(Source::new(plan()), PlanItem::from_raw(o)) }
+        .map_or(null_mut(), json::Owned::into_raw)
 }
 
 /// Add one window for each style, between consecutive stations.
@@ -788,16 +804,14 @@ fn single_name(o: PlanRef<'_>, r: PlanRef<'_>, spec: PlanRef<'_>) -> CString {
 }
 
 fn opening_name(src: Source<'_>, o: PlanItem<'_>, r: PlanRef<'_>, spec: PlanRef<'_>) -> CString {
-    // SAFETY: the opening is live. We own the returned list, which may be null.
-    let parts = unsafe { ScheduleTree::from_raw(opening_parts(o.raw())) };
-    let parts = parts.item();
-    if parts.is_null() {
+    let Some(parts) = joined_openings(o.view()) else {
         return single_name(o.view(), r, spec);
-    }
+    };
     mulled_name(
         parts
-            .items()
-            .map(|part| src.definition(part).text(c"label")),
+            .view()
+            .children()
+            .map(|part| catalog_definition(src.catalog, part).text(c"label")),
     )
 }
 
@@ -991,13 +1005,12 @@ fn opening_rows(src: Source<'_>, window: bool, sum: bool, limited: &mut bool) ->
                 continue;
             }
             let faces = faces.get_or_insert_with(|| src.faces(level));
-            // SAFETY: the opening is live. We own the parts, which may be null.
-            let parts = unsafe { ScheduleTree::from_raw(bay_components(o.raw())) };
-            if parts.item().count() == 0 {
+            if let Some(parts) = project_window(src, o).filter(|p| p.view().count() != 0) {
+                for part in parts.view().children() {
+                    group.row(w, PlanItem(part), faces, &mut rows);
+                }
+            } else {
                 group.row(w, o, faces, &mut rows);
-            }
-            for part in parts.item().items() {
-                group.row(w, part, faces, &mut rows);
             }
         }
         if faces.is_some_and(|f| f.limited()) || rows.view().count() >= ROW_LIMIT {

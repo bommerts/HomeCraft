@@ -1713,17 +1713,13 @@ unsafe fn swing_mark(d: *mut Draw, hinge: V, closed: V, sweep: f64, hidden: bool
     (*d).dash = save;
 }
 
-unsafe fn bay_plan(d: *mut Draw, r: *mut Json, points: *mut V, n: i32, center: V, axis: V, out: V) {
-    let saved: i32 = (*d).dash;
-    let garden: bool = is(
-        r,
-        c"family".as_ptr().cast_mut(),
-        c"garden".as_ptr().cast_mut(),
-    );
+unsafe fn bay_plan(d: *mut Draw, r: PlanRef<'_>, profile: &BayProfile, center: V, axis: V, out: V) {
+    let n = profile.sections();
+    let saved = (*d).dash;
+    let garden = r.is(c"family", c"garden");
     let mut edge: [V; 13] = [V::default(); 13];
     let mut roof: [V; 13] = [V::default(); 13];
-    // SAFETY: the caller supplies n + 1 profile points, read only here.
-    for (i, p) in raw_slice(points, n + 1).iter().enumerate() {
+    for (i, p) in profile.stations().iter().enumerate() {
         edge[i] = add(center, add(mul(axis, p.x), mul(out, p.y)));
     }
     let sign: f64 = ((if cross(axis, out) < 0.0f64 {
@@ -1739,7 +1735,7 @@ unsafe fn bay_plan(d: *mut Draw, r: *mut Json, points: *mut V, n: i32, center: V
                 let b: V = edge[(i + 1) as usize];
                 let u: V = unit(sub(b, a));
                 let normal: V = mul(perp(u), sign);
-                let style: *mut i8 = bay_style(r, i, n);
+                let style = bay_section_style(r, i, n);
                 panel_mark(
                     d,
                     a,
@@ -1771,8 +1767,7 @@ unsafe fn bay_plan(d: *mut Draw, r: *mut Json, points: *mut V, n: i32, center: V
                 }
                 let first: V = add(a, mul(u, 2.0f64));
                 let end: V = sub(b, mul(u, 2.0f64));
-                let hung: bool = strcmp(style, c"double-hung".as_ptr().cast_mut()) == 0
-                    || strcmp(style, c"window-single-hung".as_ptr().cast_mut()) == 0;
+                let hung: bool = style == c"double-hung" || style == c"window-single-hung";
                 {
                     let mut k: i32 = 0;
                     while (k < (if (hung as i32) != 0 { 2 } else { 1 })) {
@@ -1797,19 +1792,16 @@ unsafe fn bay_plan(d: *mut Draw, r: *mut Json, points: *mut V, n: i32, center: V
                         k += 1;
                     }
                 }
-                if strcmp(style, c"window-casement".as_ptr().cast_mut()) == 0
-                    && (flag(r, c"showOpen2d".as_ptr().cast_mut()) as i32) != 0
-                {
+                if style == c"window-casement" && r.flag(c"showOpen2d") {
                     let right: bool = i + 1 == n;
                     let from: f64 = if i != 0 { 1.75f64 } else { 0.5f64 };
                     let to: f64 = if (right as i32) != 0 { 0.5f64 } else { 1.75f64 };
                     let start: V = add(a, mul(u, from));
                     let finish: V = sub(b, mul(u, to));
-                    let sweep: f64 =
-                        ((clamp(num(r, c"openAngle".as_ptr().cast_mut()), 5.0f64, 90.0f64)
-                            * 3.141592653589793f64)
-                            / 180.0f64)
-                            * sign;
+                    let sweep: f64 = ((clamp(r.num(c"openAngle"), 5.0f64, 90.0f64)
+                        * 3.141592653589793f64)
+                        / 180.0f64)
+                        * sign;
                     swing_mark(
                         d,
                         if (right as i32) != 0 { finish } else { start },
@@ -1854,31 +1846,22 @@ unsafe fn bay_plan(d: *mut Draw, r: *mut Json, points: *mut V, n: i32, center: V
 }
 
 unsafe fn opening_plan(d: *mut Draw, o: *mut Json, w: *mut Json, def: *mut Json) {
-    let parts: *mut Json = opening_parts(o);
-    if !parts.is_null() {
-        {
-            let mut i: i32 = 0;
-            while i < count(parts) {
-                {
-                    let sub0: *mut Json = at(parts, i);
-                    opening_plan(d, sub0, w, definition(scene_library(), sub0));
-                    if i != 0 {
-                        let x: f64 = num(sub0, c"offset".as_ptr().cast_mut())
-                            - num(sub0, c"width".as_ptr().cast_mut()) * 0.5f64;
-                        panel_mark(
-                            d,
-                            along(w, x - 2.0f64),
-                            along(w, x),
-                            num(w, c"thickness".as_ptr().cast_mut()),
-                            ((((206u8 as i32) | (((202u8 as u16) as i32) << 8)) as u32)
-                                | ((194u8 as u32) << 16)),
-                        );
-                    }
-                }
-                i += 1;
+    if let Some(parts) = joined_openings(PlanRef::from_raw(o)) {
+        for (i, part) in parts.view().children().enumerate() {
+            let sub = part.as_ptr().cast_mut();
+            opening_plan(d, sub, w, definition(scene_library(), sub));
+            if i != 0 {
+                let x = part.num(c"offset") - part.num(c"width") * 0.5;
+                let wall = PlanRef::from_raw(w);
+                panel_mark(
+                    d,
+                    wall.along(x - 2.),
+                    wall.along(x),
+                    wall.num(c"thickness"),
+                    0xc2cace,
+                );
             }
         }
-        drop(parts);
         return;
     }
     let details = OpeningRules::new(
@@ -1906,8 +1889,7 @@ unsafe fn opening_plan(d: *mut Draw, o: *mut Json, w: *mut Json, def: *mut Json)
     let out: V = mul(perp(axis), side as f64);
     let a: V = along(w, off - width * 0.5f64);
     let b: V = along(w, off + width * 0.5f64);
-    let mut points0: [V; 13] = [V::default(); 13];
-    let stations: i32 = bay_profile(o, r, &raw mut points0 as *mut V);
+    let profile = BayProfile::read(PlanRef::from_raw(o), details.view());
     let saved: i32 = (*d).dash;
     let white: u32 =
         ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32) | ((255u8 as u32) << 16));
@@ -2010,12 +1992,11 @@ unsafe fn opening_plan(d: *mut Draw, o: *mut Json, w: *mut Json, def: *mut Json)
             k += 1;
         }
     }
-    if stations != 0 {
+    if let Some(profile) = profile {
         bay_plan(
             d,
-            r,
-            &raw mut points0 as *mut V,
-            stations,
+            details.view(),
+            &profile,
             add(center, mul(out, half)),
             axis,
             out,
@@ -2052,17 +2033,17 @@ unsafe fn opening_plan(d: *mut Draw, o: *mut Json, w: *mut Json, def: *mut Json)
         );
         (*d).dash = saved;
     } else {
-        let mut leaves: [Leaf; 8] = [Leaf::default(); 8];
-        let n: i32 = opening_panels(
-            plan(),
-            def,
-            w,
-            o,
-            r,
+        let panels = OpeningPanels::read(
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(def),
+            PlanRef::from_raw(w),
+            PlanRef::from_raw(o),
+            details.view(),
             side,
             false,
-            &raw mut leaves as *mut Leaf,
         );
+        let leaves = panels.as_slice();
+        let n = leaves.len() as i32;
         if strcmp(f, c"entry".as_ptr().cast_mut()) == 0 && n == 1 && width - 1.5f64 >= 52.0f64 {
             let delta: f64 = (width - 1.5f64 - dist(leaves[0].a, leaves[0].b)) * 0.5f64;
             {
@@ -10607,50 +10588,28 @@ unsafe fn opening_labels(d: *mut Draw, p: *mut Json, ops: *mut Json) {
                     away
                 };
                 let half: f64 = num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64;
-                let parts: *mut Json = (if (projects as i32) != 0 {
-                    bay_components(o)
-                } else {
-                    null_mut::<Json>()
-                });
-                if count(parts) != 0 {
-                    let n: V = mul(normal, exterior as f64);
-                    {
-                        let mut j: i32 = 0;
-                        while j < count(parts) {
-                            {
-                                let part: *mut Json = at(parts, j);
-                                let a: V = pt(part, c"a".as_ptr().cast_mut());
-                                let b: V = pt(part, c"b".as_ptr().cast_mut());
-                                let mid: V = mul(add(a, b), 0.5f64);
-                                let u: V = unit(sub(b, a));
-                                let dir: V = add(mul(axis, u.x), mul(n, u.y));
-                                let out: V = mul(perp(dir), exterior as f64);
-                                let center: V = add(c, add(mul(axis, mid.x), mul(n, half + mid.y)));
-                                if label {
-                                    opening_code(
-                                        d,
-                                        PlanRef::from_raw(part),
-                                        add(center, mul(out, 9.0f64)),
-                                        dir,
-                                        5.0f64,
-                                    );
-                                }
-                                if callout {
-                                    opening_callout(
-                                        d,
-                                        part,
-                                        add(
-                                            center,
-                                            mul(
-                                                out,
-                                                (if (label as i32) != 0 { 21 } else { 9 }) as f64,
-                                            ),
-                                        ),
-                                        marks,
-                                    );
-                                }
-                            }
-                            j += 1;
+                let parts_owner =
+                    projected_windows(PlanRef::from_raw(spec), PlanRef::from_raw(o), resolved);
+                if let Some(parts) = parts_owner.filter(|parts| parts.view().count() != 0) {
+                    let n = mul(normal, exterior as f64);
+                    for part in parts.view().children() {
+                        let a = part.point(c"a");
+                        let b = part.point(c"b");
+                        let mid = mul(add(a, b), 0.5);
+                        let u = unit(sub(b, a));
+                        let dir = add(mul(axis, u.x), mul(n, u.y));
+                        let out = mul(perp(dir), exterior as f64);
+                        let center = add(c, add(mul(axis, mid.x), mul(n, half + mid.y)));
+                        if label {
+                            opening_code(d, part, add(center, mul(out, 9.)), dir, 5.);
+                        }
+                        if callout {
+                            opening_callout(
+                                d,
+                                part.as_ptr().cast_mut(),
+                                add(center, mul(out, if label { 21. } else { 9. })),
+                                marks,
+                            );
                         }
                     }
                 } else {
@@ -10685,7 +10644,6 @@ unsafe fn opening_labels(d: *mut Draw, p: *mut Json, ops: *mut Json) {
                         opening_callout(d, o, add(c, mul(normal, off)), marks);
                     }
                 }
-                drop(parts);
             }
             i += 1;
         }

@@ -2280,17 +2280,17 @@ unsafe fn doors(b: *mut OpeningBuild, e: Elevation, inner: *mut V, n: i32) {
         garage_panel(b, e);
         return;
     }
-    let mut leaves: [Leaf; 8] = [Leaf::default(); 8];
-    let count0: i32 = opening_panels(
-        (*(*b).scene).plan,
-        (*b).style,
-        (*b).wall,
-        (*b).opening,
-        r,
+    let panels = OpeningPanels::read(
+        PlanRef::from_raw((*(*b).scene).plan),
+        PlanRef::from_raw((*b).style),
+        PlanRef::from_raw((*b).wall),
+        PlanRef::from_raw((*b).opening),
+        PlanRef::from_raw(r),
         (*b).exterior,
         true,
-        &raw mut leaves as *mut Leaf,
     );
+    let leaves = panels.as_slice();
+    let count0 = leaves.len() as i32;
     let half: f64 = clamp(num(r, c"thickness".as_ptr().cast_mut()), 0.25f64, 4.0f64) * 0.5f64;
     let clear: f64 = (*b).width - 1.5f64;
     if count0 == 0 || clear < 0.1f64 {
@@ -2576,17 +2576,17 @@ unsafe fn window_panes(b: *mut OpeningBuild, e: Elevation, inner: *mut V, n: i32
         c"hopper".as_ptr().cast_mut(),
     );
     let arched: bool = num(r, c"rise".as_ptr().cast_mut()) > 0.0f64;
-    let mut leaves: [Leaf; 8] = [Leaf::default(); 8];
-    let cells: i32 = opening_panels(
-        (*(*b).scene).plan,
-        (*b).style,
-        (*b).wall,
-        (*b).opening,
-        r,
+    let panels = OpeningPanels::read(
+        PlanRef::from_raw((*(*b).scene).plan),
+        PlanRef::from_raw((*b).style),
+        PlanRef::from_raw((*b).wall),
+        PlanRef::from_raw((*b).opening),
+        PlanRef::from_raw(r),
         (*b).exterior,
         true,
-        &raw mut leaves as *mut Leaf,
     );
+    let leaves = panels.as_slice();
+    let cells = leaves.len() as i32;
     if cells == 0 {
         glazed_panel(b, e, inner, n, 0, 0.7f64, 1.5f64, (*b).frame);
         return;
@@ -2812,9 +2812,8 @@ unsafe fn projecting_section(
         (*b).frame,
         true,
     );
-    let style: *mut i8 = bay_style(r, index, count0);
-    let hung: bool = strcmp(style, c"double-hung".as_ptr().cast_mut()) == 0
-        || strcmp(style, c"window-single-hung".as_ptr().cast_mut()) == 0;
+    let style = bay_section_style(PlanRef::from_raw(r), index, count0);
+    let hung: bool = style == c"double-hung" || style == c"window-single-hung";
     let left: f64 = inner[0].x;
     let low: f64 = inner[0].y;
     let end: f64 = inner[2].x;
@@ -2859,9 +2858,7 @@ unsafe fn projecting_section(
             -1i32,
             (*b).frame,
         );
-    } else if strcmp(style, c"window-awning".as_ptr().cast_mut()) == 0
-        || strcmp(style, c"window-casement".as_ptr().cast_mut()) == 0
-    {
+    } else if style == c"window-awning" || style == c"window-casement" {
         let angle: f64 = if (flag(r, c"showOpen3d".as_ptr().cast_mut()) as i32) != 0 {
             ((clamp(num(r, c"openAngle".as_ptr().cast_mut()), 0.0f64, 90.0f64)
                 * 3.141592653589793f64)
@@ -2869,7 +2866,7 @@ unsafe fn projecting_section(
         } else {
             0.0f64
         };
-        let panel: Elevation = if strcmp(style, c"window-awning".as_ptr().cast_mut()) == 0 {
+        let panel: Elevation = if style == c"window-awning" {
             tilt_plane(e, high, 0.9f64, -angle)
         } else {
             turn_pane(
@@ -2916,7 +2913,9 @@ unsafe fn projecting_section(
     }
 }
 
-unsafe fn projecting_window(b: *mut OpeningBuild, e: Elevation, points: *mut V, n: i32) {
+unsafe fn projecting_window(b: *mut OpeningBuild, e: Elevation, profile: &BayProfile) {
+    let points = profile.stations();
+    let n = profile.sections();
     let h: f64 = (*b).height;
     let depth: f64 = (*b).depth;
     let mut max0: f64 = 0.0f64;
@@ -2933,37 +2932,19 @@ unsafe fn projecting_window(b: *mut OpeningBuild, e: Elevation, points: *mut V, 
     };
     let mut footprint0: [V; 16] = [V::default(); 16];
     let mut roof: [V; 16] = [V::default(); 16];
-    {
-        let mut i: i32 = 0;
-        while i <= n {
-            {
-                max0 = fmax(max0, (*points.offset(i as isize)).y);
-                footprint0[i as usize] = v(
-                    (*points.offset(i as isize)).x,
-                    (*points.offset(i as isize)).y + depth,
-                );
-                if i == 0 {
-                    roof[i as usize] = v((*points.offset(i as isize)).x - 3.0f64, depth);
-                } else if i == n {
-                    roof[i as usize] = v((*points.offset(i as isize)).x + 3.0f64, depth);
-                } else {
-                    let n0: V = perp(unit(sub(
-                        *points.offset(i as isize),
-                        *points.offset((i - 1) as isize),
-                    )));
-                    let n1: V = perp(unit(sub(
-                        *points.offset((i + 1) as isize),
-                        *points.offset(i as isize),
-                    )));
-                    let u: V = unit(add(n0, n1));
-                    roof[i as usize] = add(
-                        footprint0[i as usize],
-                        mul(u, 3.25f64 / fmax(0.4f64, dot(u, n0))),
-                    );
-                }
-            }
-            i += 1;
-        }
+    for (i, &point) in points.iter().enumerate() {
+        max0 = fmax(max0, point.y);
+        footprint0[i] = v(point.x, point.y + depth);
+        roof[i] = if i == 0 {
+            v(point.x - 3., depth)
+        } else if i + 1 == points.len() {
+            v(point.x + 3., depth)
+        } else {
+            let n0 = perp(unit(sub(point, points[i - 1])));
+            let n1 = perp(unit(sub(points[i + 1], point)));
+            let u = unit(add(n0, n1));
+            add(footprint0[i], mul(u, 3.25 / fmax(0.4, dot(u, n0))))
+        };
     }
     footprint0[(n + 1) as usize] = v((*b).width * 0.5f64, -depth);
     footprint0[(n + 2) as usize] = v((-(*b).width) * 0.5f64, -depth);
@@ -3472,7 +3453,7 @@ unsafe fn coverings(b: *mut OpeningBuild, e: Elevation) {
     }
 }
 
-unsafe fn unit_model(s: *mut Scene, o: *mut Json, w: *mut Json, sill: f64, parts: *mut Json) {
+unsafe fn unit_model(s: *mut Scene, o: *mut Json, w: *mut Json, sill: f64, parts: PlanRef<'_>) {
     let base: f64 = sill - num(o, c"sill".as_ptr().cast_mut());
     let th: f64 = num(w, c"thickness".as_ptr().cast_mut());
     let mut part_scene: Scene = *s;
@@ -3486,9 +3467,9 @@ unsafe fn unit_model(s: *mut Scene, o: *mut Json, w: *mut Json, sill: f64, parts
     );
     {
         let mut i: i32 = 0;
-        while i < count(parts) {
+        while i < parts.count() {
             {
-                let part: *mut Json = at(parts, i);
+                let part: *mut Json = parts.at(i).as_ptr().cast_mut();
                 let center: f64 = num(part, c"offset".as_ptr().cast_mut());
                 let half: f64 = num(part, c"width".as_ptr().cast_mut()) * 0.5f64;
                 let a: V = along(w, center - half);
@@ -3532,10 +3513,8 @@ pub unsafe extern "C" fn opening_model(s: *mut Scene, o: *mut Json, w: *mut Json
     {
         return;
     }
-    let parts: *mut Json = opening_parts(o);
-    if !parts.is_null() {
-        unit_model(s, o, w, sill, parts);
-        drop(parts);
+    if let Some(parts) = joined_openings(PlanRef::from_raw(o)) {
+        unit_model(s, o, w, sill, parts.view());
         return;
     }
     let def: *mut Json = definition((*s).lib, o);
@@ -3575,7 +3554,6 @@ pub unsafe extern "C" fn opening_model(s: *mut Scene, o: *mut Json, w: *mut Json
     );
     let mut outline: [V; 64] = [V::default(); 64];
     let mut inner: [V; 64] = [V::default(); 64];
-    let mut profile: [V; 13] = [V::default(); 13];
     let n: i32 = opening_outline(
         text(def, c"shape".as_ptr().cast_mut()),
         text(r, c"arch".as_ptr().cast_mut()),
@@ -3584,7 +3562,7 @@ pub unsafe extern "C" fn opening_model(s: *mut Scene, o: *mut Json, w: *mut Json
         num(r, c"rise".as_ptr().cast_mut()),
         &raw mut outline as *mut V,
     );
-    let count0: i32 = bay_profile(o, r, &raw mut profile as *mut V);
+    let profile = BayProfile::read(PlanRef::from_raw(o), details.view());
     let jamb: f64 = if (b.window as i32) != 0 {
         number(r, c"frameWidth".as_ptr().cast_mut(), 1.5f64)
     } else {
@@ -3619,8 +3597,8 @@ pub unsafe extern "C" fn opening_model(s: *mut Scene, o: *mut Json, w: *mut Json
         &raw mut inner as *mut V,
         clamp(jamb, 0.01f64, fmin(b.width, b.height) * 0.24f64),
     );
-    if count0 != 0 {
-        projecting_window(&raw mut b, e, &raw mut profile as *mut V, count0);
+    if let Some(profile) = profile {
+        projecting_window(&mut b, e, &profile);
     } else if b.door {
         doors(&raw mut b, e, &raw mut inner as *mut V, n);
     } else if (b.window as i32) != 0

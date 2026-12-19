@@ -12618,7 +12618,10 @@ static void test_opening_panels(void) {
     Json *bay = add_opening(w, 120, WINDOW_TOOL, BAY_WINDOW, NULL);
     Json *r = opening_details(bay);
     V q[13];
+    q[4] = v(-121, 167);
     CHECK(bay_profile(bay, r, q) == 3);
+    CHECK(q[4].x == -121 && q[4].y == 167);
+    CHECK(bay_profile(bay, r, NULL) == 0);
     CLOSE_TO(q[1].y, 16);
     CLOSE_TO(q[1].x, -20);
     setnum(r, "bayDepth", 44);
@@ -12631,6 +12634,10 @@ static void test_opening_panels(void) {
     CLOSE_TO(q[2].y, 44);
     setstr(r, "family", "bow");
     setnum(r, "bayDepth", 16);
+    setnum(r, "bowSections", 9999);
+    CHECK(bay_profile(bay, r, q) == 12);
+    CLOSE_TO(q[12].x, 36);
+    CLOSE_TO(q[12].y, 0);
     setnum(r, "bowSections", 6);
     CHECK(bay_profile(bay, r, q) == 6);
     CLOSE_TO(q[3].y, 16);
@@ -12650,8 +12657,12 @@ static void test_opening_panels(void) {
     Json *door = add_opening(w, 180, DOOR, 0, find_id(styles, "door-pocket"));
     CLOSE_TO(room_beside(p, w, door, -1), 8);
     Leaf leaves[8];
+    leaves[1].low = -231;
+    leaves[7].high = 678;
+    CHECK(opening_leaves(definition(app.lib, door), w, door, true, NULL) == 0);
     setnum(door, "openPct", 100);
     CHECK(opening_leaves(definition(app.lib, door), w, door, true, leaves) == 1);
+    CHECK(leaves[1].low == -231 && leaves[7].high == 678);
     CLOSE_TO(leaves[0].a.x, 180 - 15.25 - 7);
     Json *fold = add_opening(w, 290, DOOR, 0, find_id(styles, "door-bifold-2"));
     setnum(fold, "width", 54);
@@ -12674,6 +12685,7 @@ static void test_opening_panels(void) {
     select_one(win);
     CHECK(opening_command(OPEN_3D));
     CHECK(opening_leaves(definition(app.lib, win), w, win, true, leaves) == 2 && leaves[0].low > low);
+    CHECK(leaves[7].high == 678);
     test_drawing();
     select_one(NULL);
     release_doc(&app.doc);
