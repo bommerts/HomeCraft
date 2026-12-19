@@ -575,53 +575,70 @@ pub unsafe extern "C" fn route_heights(p: *mut Json, walk: *mut Json, r: *mut Ro
     }
 }
 
+/// # Safety
+/// The drawing, camera path, library and survey cache are readable on
+/// the current scene thread. All output heights are independent values.
 unsafe fn walk_heights(p: *mut Json, walk: *mut Json, points: &[V]) -> Vec<f64> {
-    if points.len() < 2 || !get(walk, c"focus".as_ptr().cast_mut()).is_null() {
+    let (drawing, walk) = unsafe { (PlanRef::from_raw(p), PlanRef::from_raw(walk)) };
+    if points.len() < 2 || !walk.field(c"focus").is_null() {
         return Vec::new();
     }
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let base: *mut Json = find_id(levels, text(walk, c"levelId".as_ptr().cast_mut()));
-    let decks: *mut Json = get(p, c"decks".as_ptr().cast_mut());
-    if base.is_null() || count(levels) > 256 {
+    let levels = drawing.field(c"levels");
+    let base = levels.find_id(walk.text(c"levelId"));
+    if base.is_null() || levels.count() > 256 {
         return Vec::new();
     }
-    let drawing = unsafe { PlanRef::from_raw(p) };
+    let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+    let site = unsafe { WalkSite::capture(drawing) };
+    sample_route(lib, drawing, base, points, site.as_ref())
+}
+
+fn sample_route(
+    lib: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    base: PlanRef<'_>,
+    points: &[V],
+    site: Option<&WalkSite>,
+) -> Vec<f64> {
+    let levels = drawing.field(c"levels");
+    let decks = drawing.field(c"decks");
+    let tags = drawing.field(c"roomTags");
     let stair_rows = drawing.field(c"stairs");
     let boxes: Vec<_> = stair_rows
         .children()
         .map(|s| stair_profile(drawing, s).box_)
         .collect();
-    let mut rooms: Vec<Faces> = (0..count(levels))
-        .map(|i| detect(p, id(at(levels, i))))
+    let rooms: Vec<_> = levels
+        .children()
+        .map(|l| DetectedFaces::new(drawing, l.id()))
         .collect();
-    let mut platforms: Vec<Deck> = Vec::new();
-    for (i, faces) in rooms.iter_mut().enumerate() {
-        let level: *mut Json = at(levels, i as i32);
-        // Drawn decks come first, as negative numbers, then platform rooms.
-        for j in -count(decks)..faces.n {
+    let mut platforms = Vec::new();
+    for (level, detected) in levels.children().zip(&rooms) {
+        let graph = FaceView::detected(detected);
+        // Drawn decks are checked in reverse order, followed by platform rooms.
+        let drawn = (0..decks.count()).rev().map(|i| (-1, decks.at(i)));
+        let found = graph
+            .rooms()
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (i as i32, tags.resolve_child(r.tag)));
+        for (j, owner) in drawn.chain(found) {
             if platforms.len() >= 1024 {
                 break;
             }
-            let o: *mut Json = if j < 0 {
-                at(decks, -1 - j)
-            } else {
-                (*faces.room.offset(j as isize)).tag
-            };
-            if !is(o, c"levelId".as_ptr().cast_mut(), id(level)) || (j >= 0 && !is_platform(p, o)) {
+            if !owner.is(c"levelId", level.id())
+                || j >= 0 && room_platform_kind(lib, drawing, owner).is_none()
+            {
                 continue;
             }
-            let mut deck: Deck = walking_deck(p, o, faces, j);
-            if deck.n != 0 {
+            let deck = deck_shape(lib, drawing, owner, Some(graph), j, true);
+            if !deck.outline.is_empty() {
                 platforms.push(deck);
-            } else {
-                free_deck(&raw mut deck);
             }
         }
     }
-    let plan = unsafe { PlanRef::from_raw(p) };
-    let grade = finished_grade(plan);
-    let site = unsafe { WalkSite::capture(plan) };
-    let mut feet: f64 = num(base, c"elevation".as_ptr().cast_mut());
+    let grade = finished_grade(drawing);
+    let mut feet = base.num(c"elevation");
     let mut heights: Vec<f64> = Vec::with_capacity(points.len());
     for (k, &q) in points.iter().enumerate() {
         let limit = feet + STEP_LIMIT;
@@ -635,31 +652,22 @@ unsafe fn walk_heights(p: *mut Json, walk: *mut Json, points: &[V]) -> Vec<f64> 
         });
         let mut surface = highest(treads, feet - STEP_LIMIT, limit);
         if surface.is_none() {
-            let floors = rooms.iter_mut().enumerate().filter_map(|(i, faces)| {
-                let room = room_at(faces, q);
-                if room < 0 {
-                    return None;
-                }
-                let tag: *mut Json = (*faces.room.offset(room as isize)).tag;
-                if is_platform(p, tag)
-                    || is(
-                        tag,
-                        c"type".as_ptr().cast_mut(),
-                        c"open-below".as_ptr().cast_mut(),
-                    )
+            let floors = rooms.iter().enumerate().filter_map(|(i, faces)| {
+                let room = faces.rooms().get(faces.room_at(q)?)?;
+                let tag = tags.resolve_child(room.tag);
+                if room_platform_kind(lib, drawing, tag).is_some() || tag.is(c"type", c"open-below")
                 {
                     return None;
                 }
-                let level: *mut Json = at(levels, i as i32);
-                Some(num(level, c"elevation".as_ptr().cast_mut()) + room_offset(p, level, faces, q))
+                let level = levels.at(i as i32);
+                Some(level.num(c"elevation") + room_base_offset(lib, drawing, level, tag))
             });
-            let decks = platforms.iter_mut().map(|deck| deck_at(deck, q));
+            let decks = platforms.iter().map(|deck| deck.height_at(q));
             surface = highest(floors.chain(decks), f64::NEG_INFINITY, limit);
         }
         if surface.is_none() {
             let reach = if k != 0 { limit } else { f64::INFINITY };
             surface = site
-                .as_ref()
                 .map(|site| site.height(q, reach))
                 .filter(|h| h.is_finite());
         }
@@ -668,12 +676,6 @@ unsafe fn walk_heights(p: *mut Json, walk: *mut Json, points: &[V]) -> Vec<f64> 
         }
         feet = surface.unwrap_or(feet);
         heights.push(feet);
-    }
-    for faces in &mut rooms {
-        free_faces(faces);
-    }
-    for deck in &mut platforms {
-        free_deck(deck);
     }
     heights
 }

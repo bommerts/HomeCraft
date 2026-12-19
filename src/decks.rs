@@ -5,34 +5,6 @@ const MAX_CORNERS: i32 = 1024;
 const MAX_PARTS: usize = 32768;
 const MAX_ROWS: i32 = 32768;
 
-/// Borrow an array described by a pointer and a count. Null or empty is fine.
-///
-/// # Safety
-/// Otherwise `p` must hold `n` initialized items, unchanged during `'a`.
-unsafe fn borrowed<'a, T>(p: *const T, n: i32) -> &'a [T] {
-    if p.is_null() || n <= 0 {
-        &[]
-    } else {
-        // SAFETY: guaranteed by the caller.
-        unsafe { std::slice::from_raw_parts(p, n as usize) }
-    }
-}
-
-/// Copy a finished list to CRT memory, which `free_deck` releases.
-fn export<T: Copy>(items: &[T]) -> *mut T {
-    const { assert!(align_of::<T>() <= 16) };
-    if items.is_empty() {
-        return null_mut();
-    }
-    // SAFETY: `resize` returns a new block of this size or ends the process.
-    // CRT blocks are aligned to 16 bytes.
-    unsafe {
-        let out = resize(null_mut(), size_of_val(items)).cast::<T>();
-        core::ptr::copy_nonoverlapping(items.as_ptr(), out, items.len());
-        out
-    }
-}
-
 /// One stretch of wall between two junctions, with the rooms beside it.
 #[derive(Clone, Copy)]
 struct Side<'a> {
@@ -43,62 +15,31 @@ struct Side<'a> {
     right: i32,
 }
 
-/// Rooms and wall stretches found on one level.
+/// Geometry belongs to the detection pass. Resolve wall and room identities
+/// in the plan instead of dereferencing addresses stored in the graph.
 #[derive(Clone, Copy)]
-struct FaceRef<'a> {
-    rooms: &'a [Room],
-    edges: &'a [Stretch],
+struct DeckFaces<'p, 'g> {
+    plan: PlanRef<'p>,
+    graph: FaceView<'g>,
 }
 
-impl<'a> FaceRef<'a> {
-    /// # Safety
-    /// `f` must be null or come from `detect`. Its arrays and the plan it was
-    /// detected from must stay live and unchanged during `'a`.
-    unsafe fn from_raw(f: *const Faces) -> Self {
-        if f.is_null() {
-            return Self {
-                rooms: &[],
-                edges: &[],
-            };
-        }
-        // SAFETY: guaranteed by the caller.
-        unsafe {
-            Self {
-                rooms: borrowed((*f).room, (*f).n),
-                edges: borrowed((*f).edge, (*f).edges),
-            }
-        }
-    }
-
-    /// Stretch indices around a room, doubled. Odd ones run from b to a.
-    fn boundary(self, room: usize) -> &'a [i32] {
-        let room = &self.rooms[room];
-        // SAFETY: `from_raw` covers the arrays of every room.
-        unsafe { borrowed(room.edges, room.n) }
-    }
-
-    fn side(self, index: usize) -> Side<'a> {
-        let s = &self.edges[index];
+impl<'p, 'g> DeckFaces<'p, 'g> {
+    fn side(self, edge: &Stretch) -> Side<'p> {
         Side {
-            a: s.a,
-            b: s.b,
-            // SAFETY: `from_raw` covers the walls of every stretch.
-            wall: unsafe { PlanRef::from_raw(s.wall) },
-            left: s.left,
-            right: s.right,
+            a: edge.a,
+            b: edge.b,
+            wall: self.plan.field(c"walls").resolve_child(edge.wall),
+            left: edge.left,
+            right: edge.right,
         }
     }
-
-    fn sides(self) -> impl Iterator<Item = Side<'a>> {
-        (0..self.edges.len()).map(move |i| self.side(i))
+    fn sides(&self) -> impl Iterator<Item = Side<'p>> + '_ {
+        self.graph.edges().iter().map(move |edge| self.side(edge))
     }
-
-    fn has_deck_railing(self, room: usize) -> bool {
-        self.boundary(room).iter().any(|&k| {
-            self.side((k / 2) as usize)
-                .wall
-                .is(c"kind", c"deck-railing")
-        })
+    fn has_deck_railing(self, room: i32) -> bool {
+        self.graph
+            .boundary(room)
+            .any(|edge| self.side(edge).wall.is(c"kind", c"deck-railing"))
     }
 }
 
@@ -123,6 +64,9 @@ fn corners(border: &[Edge]) -> Vec<V> {
 /// released through another copy.
 #[no_mangle]
 pub unsafe extern "C" fn free_deck(d: *mut Deck) {
+    if d.is_null() {
+        return;
+    }
     free((*d).outline as *mut c_void);
     free((*d).parts as *mut c_void);
     free((*d).rails.runs as *mut c_void);
@@ -294,15 +238,16 @@ fn inset(border: &[Edge], open: f64, house: f64) -> Vec<Edge> {
     move_border(border, &offsets, false)
 }
 
-fn platform_border(faces: FaceRef<'_>, room: usize) -> Vec<Edge> {
-    let boundary = faces.boundary(room);
+fn platform_border(faces: DeckFaces<'_, '_>, room: i32) -> Vec<Edge> {
+    let boundary = faces.graph.boundary_edges(room);
     if !(3..=MAX_CORNERS as usize).contains(&boundary.len()) {
         return Vec::new();
     }
-    let (border, offsets): (Vec<Edge>, Vec<f64>) = boundary
+    let Some((border, offsets)) = boundary
         .iter()
         .map(|&k| {
-            let side = faces.side((k / 2) as usize);
+            let (stretch, p, _) = faces.graph.directed(k)?;
+            let side = faces.side(stretch);
             let w = side.wall;
             let fixed = supporting(w);
             let steps =
@@ -314,13 +259,17 @@ fn platform_border(faces: FaceRef<'_>, room: usize) -> Vec<Edge> {
                 half * w.num(c"thickness")
             };
             let edge = Edge {
-                p: if k & 1 != 0 { side.b } else { side.a },
+                p,
                 fixed,
                 steps: steps.then(|| (w.point(c"a"), w.point(c"b"))),
             };
-            (edge, offset)
+            Some((edge, offset))
         })
-        .unzip();
+        .collect::<Option<Vec<_>>>()
+        .map(|items| items.into_iter().unzip::<_, _, Vec<_>, Vec<_>>())
+    else {
+        return Vec::new();
+    };
     move_border(&border, &offsets, true)
 }
 
@@ -479,13 +428,16 @@ pub unsafe extern "C" fn normalize_decks(p: *mut Json, loading: bool) {
         let mut f: Faces = detect(p, id(l));
         for j in 0..f.n {
             // This borrow ends before the room tag below is edited.
-            let faces = FaceRef::from_raw(&raw const f);
+            let faces = DeckFaces {
+                plan: PlanRef::from_raw(p),
+                graph: FaceView::from_raw(&f),
+            };
             let Room {
                 area, label, tag, ..
-            } = faces.rooms[j as usize];
+            } = faces.graph.rooms()[j as usize];
             let mut t: *mut Json = tag;
             let kind = PlanRef::from_raw(t).text(c"type");
-            if (!kind.is_empty() && kind != c"unspecified") || !faces.has_deck_railing(j as usize) {
+            if (!kind.is_empty() && kind != c"unspecified") || !faces.has_deck_railing(j) {
                 continue;
             }
             if t.is_null() {
@@ -579,21 +531,26 @@ pub unsafe extern "C" fn line_intervals(
     out: *mut Range1,
     capacity: i32,
 ) -> i32 {
-    if !(3..=8192).contains(&n) || capacity < 1 {
+    if !(3..=8192).contains(&n) || capacity < 1 || q.is_null() || out.is_null() {
         return 0;
     }
-    let mut used = 0;
-    // SAFETY: the caller provides both arrays. Every crossing is found before
-    // the first span is written, and writes stop at the given capacity.
-    unsafe {
-        scan_intervals(borrowed(q, n), u, axis, t, |span| {
-            if used < capacity {
-                out.add(used as usize).write(span);
-                used += 1;
+    let mut spans = Vec::new();
+    // SAFETY: read only the bounded input first. The two native arrays
+    // may overlap, so finish collecting before writing any output.
+    scan_intervals(
+        unsafe { std::slice::from_raw_parts(q, n as usize) },
+        u,
+        axis,
+        t,
+        |span| {
+            if spans.len() < capacity as usize {
+                spans.push(span);
             }
-        });
-    }
-    used
+        },
+    );
+    // SAFETY: at most capacity elements, from disjoint initialized storage.
+    unsafe { std::ptr::copy_nonoverlapping(spans.as_ptr(), out, spans.len()) };
+    spans.len() as i32
 }
 
 /// Boards run along the longest house side, or the longest side of all.
@@ -629,57 +586,64 @@ fn baluster_style<'a>(cfg: PlanRef<'a>, key: &CStr) -> &'a CStr {
     }
 }
 
-/// A rail waits here until the layout ends, since `rail_add` reads its owner.
-struct PendingRail {
-    run: RailRun,
-    /// Posts and columns set from the bay instead of the rail's own spacing.
-    supports: Option<(i32, i32)>,
+/// One platform or railing, borrowing only plan data. All variable-length
+/// geometry is owned here, independent of the temporary room graph.
+pub(crate) struct DeckLayout<'a> {
+    pub(crate) deck: Deck,
+    pub(crate) owner: PlanRef<'a>,
+    pub(crate) cfg: PlanRef<'a>,
+    pub(crate) level: PlanRef<'a>,
+    pub(crate) slot: &'static CStr,
+    pub(crate) material: &'a CStr,
+    pub(crate) joist_size: &'a CStr,
+    pub(crate) beam_size: &'a CStr,
+    pub(crate) outline: Vec<V>,
+    pub(crate) parts: Vec<DeckPart>,
+    pub(crate) rails: Rails<'a>,
 }
 
-/// A platform during layout. Parts and rails stay in Rust buffers, and safe
-/// methods store the pointers in `deck` without following them.
-struct Builder<'a> {
-    deck: Deck,
-    cfg: PlanRef<'a>,
-    parts: Vec<DeckPart>,
-    rails: Vec<PendingRail>,
-}
-
-impl<'a> Builder<'a> {
-    fn new(deck: Deck, cfg: PlanRef<'a>) -> Self {
+impl<'a> DeckLayout<'a> {
+    fn new(owner: PlanRef<'a>, cfg: PlanRef<'a>, level: PlanRef<'a>) -> Self {
         Self {
-            deck,
+            deck: Deck::default(),
+            owner,
             cfg,
+            level,
+            slot: c"",
+            material: c"",
+            joist_size: c"",
+            beam_size: c"",
+            outline: Vec::new(),
             parts: Vec::new(),
-            rails: Vec::new(),
+            rails: Rails::default(),
         }
     }
-
-    /// Hand the layout to the caller, who releases it with `free_deck`.
-    ///
-    /// # Safety
-    /// The owner and style of each rail must still be live.
-    unsafe fn finish(self) -> Deck {
-        let mut deck = self.deck;
-        deck.parts = export(&self.parts);
-        deck.used = self.parts.len() as i32;
-        deck.cap = deck.used;
-        for rail in self.rails {
-            let before = deck.rails.n;
-            // SAFETY: the rail is live, and `rail_add` grows its own list. It
-            // leaves out rails which are too short or past its limit.
-            unsafe {
-                rail_add(&raw mut deck.rails, rail.run);
-                if let Some((posts, columns)) = rail.supports {
-                    if deck.rails.n > before {
-                        let run = deck.rails.runs.add(before as usize);
-                        (*run).posts = posts;
-                        (*run).columns = columns;
-                    }
-                }
-            }
+    pub(crate) fn height_at(&self, pos: V) -> f64 {
+        if self.outline.is_empty() {
+            return f64::NEG_INFINITY;
         }
-        deck
+        height_at(&self.outline, self.deck.top, &self.parts, pos)
+    }
+
+    /// Only a native caller needs a second copy in CRT storage.
+    fn into_native(self) -> Deck {
+        let mut d = self.deck;
+        d.owner = self.owner.as_ptr().cast_mut();
+        d.cfg = self.cfg.as_ptr().cast_mut();
+        d.level = self.level.as_ptr().cast_mut();
+        if !self.slot.is_empty() {
+            d.surface_slot = self.slot.as_ptr().cast_mut();
+            d.material = self.material.as_ptr().cast_mut();
+            d.joist_size = self.joist_size.as_ptr().cast_mut();
+            d.beam_size = self.beam_size.as_ptr().cast_mut();
+        }
+        d.outline = json::crt_copy(&self.outline);
+        d.n = self.outline.len() as i32;
+        d.parts = json::crt_copy(&self.parts);
+        d.used = self.parts.len() as i32;
+        d.cap = d.used;
+        d.rails = self.rails.into_native();
+        d
     }
 
     fn add_part(&mut self, type_: i32, q: [V; 4], z: f64, depth: f64, length: f64, slope: f64) {
@@ -1057,15 +1021,11 @@ impl<'a> Builder<'a> {
         );
     }
 
-    fn rail(&mut self, run: RailRun, supports: Option<(i32, i32)>) {
-        self.rails.push(PendingRail { run, supports });
-    }
-
     /// Rails down both sides of the steps between `a` and `b`. `landing`
-    /// supplies their owner, height and style, with the platform height in
+    /// supplies the rail height, with the platform height in
     /// `za`. Its `start` and `end` say whether the rails from `a` and from `b`
     /// need a newel at the top.
-    fn stair_rails_to_grade(&mut self, a: V, b: V, out: V, landing: RailRun) {
+    fn stair_rails_to_grade(&mut self, a: V, b: V, out: V, landing: RailRun, style: &'a CStr) {
         let rise = landing.za - self.deck.grade;
         if rise <= 3.0 * 7.75 || dist(a, b) < 18.0 {
             return;
@@ -1082,7 +1042,7 @@ impl<'a> Builder<'a> {
                 end: true,
                 ..landing
             };
-            self.rail(rail, None);
+            self.rails.add(rail, self.owner, Some(style));
         }
     }
 
@@ -1116,12 +1076,11 @@ impl<'a> Builder<'a> {
         let cfg = self.cfg;
         let (top, grade) = (self.deck.top, self.deck.grade);
         let rails = (!room && cfg.option(c"railing", true)).then(|| inset(border, 2.25, 2.25));
+        let style = baluster_style(cfg, c"railingStyle");
         let template = RailRun {
             za: top,
             zb: top,
             height: cfg.number(c"railingHeight", 36.0),
-            owner: self.deck.owner,
-            style: baluster_style(cfg, c"railingStyle").as_ptr().cast_mut(),
             ..Default::default()
         };
         let skirt = cfg.option(c"skirt", self.deck.porch) && !self.deck.slab && top - grade > 4.0;
@@ -1149,7 +1108,13 @@ impl<'a> Builder<'a> {
                 self.deck_steps(from, to, out);
                 if rails.is_some() {
                     let offset = mul(out, -2.25);
-                    self.stair_rails_to_grade(add(from, offset), add(to, offset), out, template);
+                    self.stair_rails_to_grade(
+                        add(from, offset),
+                        add(to, offset),
+                        out,
+                        template,
+                        style,
+                    );
                 }
             }
             let parts = if open {
@@ -1175,7 +1140,7 @@ impl<'a> Builder<'a> {
                             end: true,
                             ..template
                         };
-                        self.rail(run, None);
+                        self.rails.add(run, self.owner, Some(style));
                     }
                 }
                 if skirt {
@@ -1211,92 +1176,68 @@ impl<'a> Builder<'a> {
         });
     }
 
-    /// Elevated decks can cover part of the house. Remove posts and footings
-    /// inside a lower room from both the rendered geometry and the takeoff.
-    ///
-    /// # Safety
-    /// `p` must be the live plan which owns the deck's level.
-    unsafe fn clear_lower_rooms(&mut self, p: *mut Json) {
-        let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-        for i in 0..count(levels) {
-            let l: *mut Json = at(levels, i);
+    /// Drop supports that would stand in a room on a lower floor.
+    fn clear_lower_rooms(&mut self, plan: PlanRef<'_>) {
+        for level in plan.field(c"levels").children() {
             let counts = &self.deck.counts;
-            if l == self.deck.level
+            if level.same_node(self.level)
                 || (counts[DK_FOOT as usize] == 0 && counts[DK_POST as usize] == 0)
             {
                 break;
             }
-            if !PlanRef::from_raw(l).is(c"kind", c"floor") {
+            if !level.is(c"kind", c"floor") {
                 continue;
             }
-            let mut below: Faces = detect(p, id(l));
-            self.clear_supports(|center| room_at(&raw mut below, center) >= 0);
-            free_faces(&raw mut below);
+            let graph = DetectedFaces::new(plan, level.id());
+            let below = FaceView::detected(&graph);
+            self.clear_supports(|center| below.room_at(center) >= 0);
         }
     }
 }
 
-/// Height of finished grade for a plan.
-///
-/// # Safety
-/// `p` must be null or a live plan.
-unsafe fn plan_grade(p: *mut Json) -> f64 {
-    number(settings(p), c"grade".as_ptr().cast_mut(), grade_height(p))
-}
-
-unsafe fn make_deck(
-    p: *mut Json,
-    mut o: *mut Json,
-    faces: *mut Faces,
-    room: i32,
+pub(crate) fn deck_shape<'a>(
+    lib: PlanRef<'a>,
+    plan: PlanRef<'a>,
+    object: PlanRef<'a>,
+    faces: Option<FaceView<'_>>,
+    index: i32,
     walking: bool,
-) -> Deck {
-    let faces = FaceRef::from_raw(faces);
-    let room = usize::try_from(room)
-        .ok()
-        .filter(|&room| room < faces.rooms.len());
+) -> DeckLayout<'a> {
+    let room = faces.and_then(|graph| graph.room(index).map(|r| (graph, r)));
     let platform = room.is_some();
-    if let Some(room) = room {
-        o = faces.rooms[room].tag;
-    }
-    let mut d: Deck = Deck {
-        owner: o,
-        cfg: if platform {
-            get(o, c"deck".as_ptr().cast_mut())
-        } else {
-            o
-        },
-        level: find_id(
-            get(p, c"levels".as_ptr().cast_mut()),
-            text(o, c"levelId".as_ptr().cast_mut()),
-        ),
-        ..Default::default()
+    let owner = room.map_or(object, |(_, r)| {
+        plan.field(c"roomTags").resolve_child(r.tag)
+    });
+    let cfg = if platform {
+        owner.field(c"deck")
+    } else {
+        owner
     };
-    if o.is_null() || d.level.is_null() || (platform && !is_platform(p, o)) {
-        return d;
+    let level = plan.field(c"levels").find_id(owner.text(c"levelId"));
+    let mut builder = DeckLayout::new(owner, cfg, level);
+    if owner.is_null()
+        || level.is_null()
+        || platform && room_platform_kind(lib, plan, owner).is_none()
+    {
+        return builder;
     }
-    let owner = PlanRef::from_raw(o);
     let border = match room {
-        Some(room) => platform_border(faces, room),
-        None => legacy_border(PlanRef::from_raw(p), owner),
+        Some((graph, _)) => platform_border(DeckFaces { plan, graph }, index),
+        None => legacy_border(plan, owner),
     };
     let outline = corners(&border);
-    if outline.len() < 3 || outline_area(&outline) < 1.0 {
-        return d;
+    if outline.len() < 3 || outline_area(&outline) < 1. {
+        return builder;
     }
+    let mut d = Deck::default();
     d.porch = if platform {
-        room_use(
-            PlanRef::from_raw(scene_library().data),
-            PlanRef::from_raw(p),
-            owner,
-        ) != c"deck"
+        room_use(lib, plan, owner) != c"deck"
     } else {
         owner.is(c"kind", c"porch")
     };
     d.patio = !platform && owner.is(c"kind", c"patio");
-    d.grade = plan_grade(p);
-    let cfg = PlanRef::from_raw(d.cfg);
-    let base = PlanRef::from_raw(d.level).num(c"elevation");
+    d.grade = finished_grade(plan);
+    let base = level.num(c"elevation");
     let height = if d.patio {
         d.grade - base
     } else if d.porch {
@@ -1312,21 +1253,27 @@ unsafe fn make_deck(
     } else {
         c"decking"
     };
-    d.surface_slot = slot.as_ptr().cast_mut();
-    d.material = surface_override(p, o, d.surface_slot);
-    if *d.material == 0 && !platform {
-        d.material = text(o, c"material".as_ptr().cast_mut());
+    builder.slot = slot;
+    let surfaces = SurfaceLookup {
+        plan,
+        library: lib,
+        loaded: lib,
+    };
+    let mut material = surfaces.override_for(owner, slot);
+    if material.is_empty() && !platform {
+        material = owner.text(c"material");
     }
-    if *d.material == 0 {
-        d.material = if !platform {
-            deck_base_material(o)
+    if material.is_empty() {
+        material = if !platform {
+            default_surface(owner.text(c"kind"))
         } else if d.porch {
-            c"concrete-broom".as_ptr().cast_mut()
+            c"concrete-broom"
         } else {
-            c"decking-cedar".as_ptr().cast_mut()
+            c"decking-cedar"
         };
     }
-    d.slab = d.patio || (platform && d.porch && masonry(CStr::from_ptr(d.material)));
+    builder.material = material;
+    d.slab = d.patio || (platform && d.porch && masonry(material));
     d.thickness = if d.patio {
         fmax(1.0, owner.number(c"thickness", 4.0))
     } else if d.slab {
@@ -1346,10 +1293,10 @@ unsafe fn make_deck(
     let lumber = |key: &CStr, fallback: &'static CStr| {
         let size = cfg.text(key);
         let size = if size.is_empty() { fallback } else { size };
-        (size.as_ptr().cast_mut(), joist_depth(size))
+        (size, joist_depth(size))
     };
-    (d.joist_size, d.joist_depth) = lumber(c"joistSize", c"2x8");
-    (d.beam_size, d.beam_depth) = lumber(c"beamSize", c"2x10");
+    (builder.joist_size, d.joist_depth) = lumber(c"joistSize", c"2x8");
+    (builder.beam_size, d.beam_depth) = lumber(c"beamSize", c"2x10");
     d.plies = clamp(round(cfg.number(c"beamPlies", 2.0)), 1.0, 4.0) as i32;
     d.post_width = if cfg.is(c"postSize", c"4x4") {
         3.5
@@ -1365,9 +1312,8 @@ unsafe fn make_deck(
     if d.beam_top - d.beam_depth < d.grade + 4.0 {
         d.beam_top = d.joist_top;
     }
-    d.n = outline.len() as i32;
-    d.outline = export(&outline);
-    let mut builder = Builder::new(d, cfg);
+    builder.outline = outline;
+    builder.deck = d;
     if !d.patio {
         let overhang = clamp(cfg.number(c"overhang", 1.5), 0.0, 12.0);
         let frame = inset(&border, overhang, 0.0);
@@ -1376,12 +1322,12 @@ unsafe fn make_deck(
             builder.lay_boards(&border, extent(&frame, d.u), spacing);
             builder.platform_frame(&frame);
             if platform {
-                builder.clear_lower_rooms(p);
+                builder.clear_lower_rooms(plan);
             }
         }
         builder.platform_edges(&border, &frame, platform);
     }
-    builder.finish()
+    builder
 }
 
 /// Lay out a deck object, or the platform in a room when `faces` has one at
@@ -1397,7 +1343,18 @@ pub unsafe extern "C" fn deck_layout(
     faces: *mut Faces,
     room: i32,
 ) -> Deck {
-    make_deck(p, o, faces, room, false)
+    // SAFETY: the caller supplies the drawing and optional detection pass.
+    unsafe {
+        deck_shape(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(o),
+            (!faces.is_null()).then(|| FaceView::from_raw(faces)),
+            room,
+            false,
+        )
+    }
+    .into_native()
 }
 
 /// As `deck_layout`, without the planks and supports.
@@ -1411,7 +1368,18 @@ pub unsafe extern "C" fn walking_deck(
     faces: *mut Faces,
     room: i32,
 ) -> Deck {
-    make_deck(p, o, faces, room, true)
+    // SAFETY: the caller supplies the drawing and optional detection pass.
+    unsafe {
+        deck_shape(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(o),
+            (!faces.is_null()).then(|| FaceView::from_raw(faces)),
+            room,
+            true,
+        )
+    }
+    .into_native()
 }
 
 /// The walking height at a point, or negative infinity off the platform.
@@ -1430,56 +1398,89 @@ fn height_at(outline: &[V], top: f64, parts: &[DeckPart], pos: V) -> f64 {
     step.map_or(f64::NEG_INFINITY, |part| part.z)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn deck_at(d: *mut Deck, pos: V) -> f64 {
-    let d = &*d;
-    if d.n == 0 {
-        return f64::NEG_INFINITY;
+impl Deck {
+    /// # Safety
+    /// The outline is null or initialized through n and borrowed through self.
+    unsafe fn perimeter(&self) -> &[V] {
+        if self.outline.is_null() || !(1..=MAX_CORNERS * 2).contains(&self.n) {
+            return &[];
+        }
+        // SAFETY: jogs can add at most one corner per side.
+        unsafe { std::slice::from_raw_parts(self.outline, self.n as usize) }
     }
-    let outline = borrowed(d.outline, d.n);
-    height_at(outline, d.top, borrowed(d.parts, d.used), pos)
 }
 
+/// # Safety
+/// A non-null deck is a live native layout with its original arrays.
 #[no_mangle]
-pub unsafe extern "C" fn deck_surface(p: *mut Json, level: *mut Json, pos: V, last: f64) -> f64 {
-    let decks: *mut Json = get(p, c"decks".as_ptr().cast_mut());
-    let tags: *mut Json = get(p, c"roomTags".as_ptr().cast_mut());
-    let on_level = |o: *mut Json| is(o, c"levelId".as_ptr().cast_mut(), id(level));
-    let platform = (0..count(tags))
-        .map(|i| at(tags, i))
-        .any(|tag| on_level(tag) && is_platform(p, tag));
-    let mut own: Faces = Faces::default();
-    let mut f: *mut Faces = &raw mut own;
-    if platform {
-        if plan() == p && floor_data() == level && app().faces.get().n != 0 {
-            f = app().faces.as_ptr();
-        } else {
-            own = detect(p, id(level));
-        }
+pub unsafe extern "C" fn deck_at(d: *mut Deck, pos: V) -> f64 {
+    let Some(deck) = (unsafe { d.as_ref() }) else {
+        return f64::NEG_INFINITY;
+    };
+    let outline = unsafe { deck.perimeter() };
+    if outline.is_empty() || !(0..=MAX_PARTS as i32).contains(&deck.used) || deck.used > deck.cap {
+        return f64::NEG_INFINITY;
     }
+    let parts = if deck.used == 0 || deck.parts.is_null() {
+        &[][..]
+    } else {
+        // SAFETY: only the initialized prefix of the live parts array.
+        unsafe { std::slice::from_raw_parts(deck.parts, deck.used as usize) }
+    };
+    height_at(outline, deck.top, parts, pos)
+}
+
+pub(crate) fn platform_at(
+    lib: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    level: PlanRef<'_>,
+    cached: Option<FaceView<'_>>,
+    pos: V,
+    last: f64,
+) -> f64 {
+    let decks = drawing.field(c"decks");
+    let tags = drawing.field(c"roomTags");
+    let on_level = |o: PlanRef<'_>| o.is(c"levelId", level.id());
+    let on_platform =
+        |tag: PlanRef<'_>| on_level(tag) && room_platform_kind(lib, drawing, tag).is_some();
+    let platform = tags.children().any(on_platform);
+    let detected = (platform && cached.is_none()).then(|| DetectedFaces::new(drawing, level.id()));
+    let faces = cached.or_else(|| detected.as_ref().map(FaceView::detected));
     let mut best = f64::NEG_INFINITY;
-    let mut step_on = |o: *mut Json, room: i32| {
-        let mut d: Deck = make_deck(p, o, f, room, true);
-        let z = deck_at(&raw mut d, pos);
+    let mut step_on = |object: PlanRef<'_>, index: i32| {
+        let deck = deck_shape(lib, drawing, object, faces, index, true);
+        let z = deck.height_at(pos);
         if fabs(z - last) < fabs(best - last) {
             best = z;
         }
-        free_deck(&raw mut d);
     };
-    for i in (0..count(decks)).rev() {
-        let o = at(decks, i);
-        if on_level(o) {
-            step_on(o, -1);
+    for i in (0..decks.count()).rev() {
+        let deck = decks.at(i);
+        if on_level(deck) {
+            step_on(deck, -1);
         }
     }
-    for j in 0..(*f).n {
-        let tag = (*(*f).room.add(j as usize)).tag;
-        if on_level(tag) && is_platform(p, tag) {
-            step_on(tag, j);
+    if let Some(graph) = faces.filter(|_| platform) {
+        for (index, r) in graph.rooms().iter().enumerate() {
+            let tag = tags.resolve_child(r.tag);
+            if on_platform(tag) {
+                step_on(tag, index as i32);
+            }
         }
     }
-    free_faces(&raw mut own);
     best
+}
+
+/// # Safety
+/// The plan, level and active scene must be readable on this thread.
+#[no_mangle]
+pub unsafe extern "C" fn deck_surface(p: *mut Json, level: *mut Json, pos: V, last: f64) -> f64 {
+    let (drawing, floor) = unsafe { (PlanRef::from_raw(p), PlanRef::from_raw(level)) };
+    unsafe {
+        with_level_cache(drawing, floor, |lib, cache| {
+            platform_at(lib, drawing, floor, cache, pos, last)
+        })
+    }
 }
 
 /// The longest open side, preferring one that faces away from the house.
@@ -1687,7 +1688,7 @@ pub unsafe extern "C" fn add_deck_room(
         .unzip();
     let border = move_border(&raw, &offsets, true);
     let height = options.number(c"height", if porch { -1.0 } else { -7.5 });
-    let above = (floor.num(c"elevation") + height) - plan_grade(p);
+    let above = (floor.num(c"elevation") + height) - finished_grade(PlanRef::from_raw(p));
     let automatic = porch || options.is(c"edges", c"auto");
     let mode = if options.is(c"edges", c"open") {
         c"open"
@@ -1735,10 +1736,13 @@ pub unsafe extern "C" fn add_deck_room(
     let mut f: Faces = detect(p, id(level));
     let mut target: Option<Room> = None;
     if ok {
-        let faces = FaceRef::from_raw(&raw const f);
-        for (j, room) in faces.rooms.iter().enumerate() {
+        let faces = DeckFaces {
+            plan: PlanRef::from_raw(p),
+            graph: FaceView::from_raw(&f),
+        };
+        for (j, room) in faces.graph.rooms().iter().enumerate() {
             if contains(&outline, room.label)
-                && faces.has_deck_railing(j)
+                && faces.has_deck_railing(j as i32)
                 && !(room.area < 144.0)
                 && target.map_or(true, |best| best.area < room.area)
             {
@@ -1806,9 +1810,9 @@ struct Bay<'a> {
     style: &'a CStr,
 }
 
-/// # Safety
-/// `p` must be the live plan that `faces` was detected from.
-unsafe fn bay_context<'a>(p: *mut Json, faces: FaceRef<'_>, e: Side<'a>, base: f64) -> Bay<'a> {
+fn bay_context<'a>(lib: PlanRef<'_>, faces: DeckFaces<'_, '_>, e: Side<'a>, base: f64) -> Bay<'a> {
+    let plan = faces.plan;
+    let profiles = RoomProfiles::new(lib, lib, plan);
     let cfg = e.wall.field(c"deckRail");
     let gate = cfg.is(c"edge", c"gate");
     let steps = cfg.is(c"edge", c"steps");
@@ -1816,19 +1820,16 @@ unsafe fn bay_context<'a>(p: *mut Json, faces: FaceRef<'_>, e: Side<'a>, base: f
     let mut inward = 0;
     let mut top = f64::NEG_INFINITY;
     for (k, side) in [(e.left, 1), (e.right, -1)] {
-        let room = usize::try_from(k).ok().and_then(|k| faces.rooms.get(k));
-        let Some(&Room { tag, .. }) = room else {
+        let Some(room) = faces.graph.room(k) else {
             continue;
         };
-        // SAFETY: the tag belongs to this plan, and a kind is terminated text.
-        unsafe {
-            porch |= CStr::from_ptr(room_kind(scene_library(), p, tag)) == c"porch";
-            if is_platform(p, tag) {
-                let height = base + platform_height(p, tag);
-                if height > top {
-                    inward = side;
-                    top = height;
-                }
+        let tag = plan.field(c"roomTags").resolve_child(room.tag);
+        porch |= profiles.kind(tag) == c"porch";
+        if let Some(kind) = room_platform_kind(lib, plan, tag) {
+            let height = base + deck_elevation(tag, kind);
+            if height > top {
+                inward = side;
+                top = height;
             }
         }
     }
@@ -1851,12 +1852,9 @@ unsafe fn bay_context<'a>(p: *mut Json, faces: FaceRef<'_>, e: Side<'a>, base: f
 
 /// Bays that meet at a corner share one post. A bay with posts up to the beam
 /// takes it first, then the earliest stretch.
-///
-/// # Safety
-/// As `bay_context`.
-unsafe fn owns_corner(
-    p: *mut Json,
-    faces: FaceRef<'_>,
+fn owns_corner(
+    lib: PlanRef<'_>,
+    faces: DeckFaces<'_, '_>,
     index: Option<usize>,
     pos: V,
     overhead: bool,
@@ -1870,8 +1868,7 @@ unsafe fn owns_corner(
         {
             continue;
         }
-        // SAFETY: passed on from the caller.
-        let b = unsafe { bay_context(p, faces, e, base) };
+        let b = bay_context(lib, faces, e, base);
         let stair_rail = b.steps && b.inward != 0 && b.top - grade > 3.0 * 7.75;
         if !b.guard && !b.gate && !b.overhead && !stair_rail {
             continue;
@@ -1889,7 +1886,7 @@ unsafe fn owns_corner(
 
 /// At a house, the rail starts at the wall face. A terminal post sits
 /// just inside the rail. Shared posts stay centered on their junction.
-fn railing_end(faces: FaceRef<'_>, e: Side<'_>, last: bool, size: f64) -> V {
+fn railing_end(faces: DeckFaces<'_, '_>, e: Side<'_>, last: bool, size: f64) -> V {
     let (q, far) = if last { (e.b, e.a) } else { (e.a, e.b) };
     let axis = unit(sub(far, q));
     let mut trim = 0.0;
@@ -1916,24 +1913,21 @@ fn railing_end(faces: FaceRef<'_>, e: Side<'_>, last: bool, size: f64) -> V {
     add(q, mul(axis, fmin(trim, dist(e.a, e.b) * 0.4)))
 }
 
-impl Builder<'_> {
-    /// # Safety
-    /// As `bay_context`. The deck's owner is the railing wall, and its level
-    /// must belong to the same plan.
-    unsafe fn railing_bay(
+impl<'a> DeckLayout<'a> {
+    fn railing_bay(
         &mut self,
-        p: *mut Json,
-        faces: FaceRef<'_>,
-        e: Side<'_>,
+        lib: PlanRef<'_>,
+        faces: DeckFaces<'a, '_>,
+        e: Side<'a>,
         index: Option<usize>,
     ) {
         if dist(e.a, e.b) < 1.0 {
             return;
         }
-        let level = PlanRef::from_raw(self.deck.level);
+        let level = self.level;
         let base = level.num(c"elevation");
         let h = e.wall.number(c"height", 36.0);
-        let b = bay_context(p, faces, e, base);
+        let b = bay_context(lib, faces, e, base);
         let u = unit(sub(e.b, e.a));
         let size = if b.overhead { 5.5 } else { 3.5 };
         let a = railing_end(faces, e, false, size);
@@ -1941,8 +1935,8 @@ impl Builder<'_> {
         let len = dist(a, end);
         let count0 = clamp(ceil(len / b.spacing - 1e-09), 1.0, 2048.0) as i32;
         let grade = self.deck.grade;
-        let first = owns_corner(p, faces, index, e.a, b.overhead, base, grade);
-        let last = owns_corner(p, faces, index, e.b, b.overhead, base, grade);
+        let first = owns_corner(lib, faces, index, e.a, b.overhead, base, grade);
+        let last = owns_corner(lib, faces, index, e.b, b.overhead, base, grade);
         self.deck.top = b.top;
         if b.overhead {
             let top = base + level.num(c"height");
@@ -1962,8 +1956,6 @@ impl Builder<'_> {
             za: b.top,
             zb: b.top,
             height: h,
-            owner: self.deck.owner,
-            style: b.style.as_ptr().cast_mut(),
             start: !b.overhead && first,
             end: !b.overhead && last,
             ..Default::default()
@@ -1974,7 +1966,9 @@ impl Builder<'_> {
             } else {
                 (count0 - 1, 0)
             };
-            self.rail(run, Some(supports));
+            if let Some(rail) = self.rails.add(run, self.owner, Some(b.style)) {
+                (rail.posts, rail.columns) = supports;
+            }
         } else if b.gate {
             for (needed, at) in [(run.start, a), (run.end, end)] {
                 if needed {
@@ -1990,7 +1984,7 @@ impl Builder<'_> {
             }
         } else if b.steps && b.inward != 0 {
             let out = mul(perp(unit(sub(end, a))), -b.inward as f64);
-            self.stair_rails_to_grade(a, end, out, run);
+            self.stair_rails_to_grade(a, end, out, run, b.style);
         }
     }
 }
@@ -2031,25 +2025,36 @@ pub unsafe extern "C" fn gate_leaves(gate: *mut DeckPart, hinge: *mut V, latch: 
 /// As `deck_layout`.
 #[no_mangle]
 pub unsafe extern "C" fn deck_railing(p: *mut Json, w: *mut Json, f: *mut Faces) -> Deck {
-    let d: Deck = Deck {
-        owner: w,
-        level: find_id(
-            get(p, c"levels".as_ptr().cast_mut()),
-            text(w, c"levelId".as_ptr().cast_mut()),
-        ),
-        grade: plan_grade(p),
-        ..Default::default()
-    };
-    let wall = PlanRef::from_raw(w);
-    if w.is_null() || f.is_null() || !wall.is(c"kind", c"deck-railing") {
-        return d;
+    // SAFETY: all inputs belong to the same drawing and the graph is
+    // borrowed only while building the output.
+    unsafe {
+        deck_rails(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(w),
+            (!f.is_null()).then(|| FaceView::from_raw(f)),
+        )
     }
-    let faces = FaceRef::from_raw(f);
-    let mut builder = Builder::new(d, PlanRef::from_raw(null_mut()));
+    .into_native()
+}
+
+pub(crate) fn deck_rails<'a>(
+    lib: PlanRef<'_>,
+    plan: PlanRef<'a>,
+    wall: PlanRef<'a>,
+    graph: Option<FaceView<'_>>,
+) -> DeckLayout<'a> {
+    let level = plan.field(c"levels").find_id(wall.text(c"levelId"));
+    let mut builder = DeckLayout::new(wall, PlanRef::empty(), level);
+    builder.deck.grade = finished_grade(plan);
+    let Some(graph) = graph.filter(|_| wall.is(c"kind", c"deck-railing")) else {
+        return builder;
+    };
+    let faces = DeckFaces { plan, graph };
     let mut found = false;
     for (i, e) in faces.sides().enumerate() {
         if e.wall.same_node(wall) {
-            builder.railing_bay(p, faces, e, Some(i));
+            builder.railing_bay(lib, faces, e, Some(i));
             found = true;
         }
     }
@@ -2061,9 +2066,9 @@ pub unsafe extern "C" fn deck_railing(p: *mut Json, w: *mut Json, f: *mut Faces)
             left: -1,
             right: -1,
         };
-        builder.railing_bay(p, faces, e, None);
+        builder.railing_bay(lib, faces, e, None);
     }
-    builder.finish()
+    builder
 }
 
 unsafe fn platform_auto(
@@ -2300,7 +2305,7 @@ pub unsafe extern "C" fn platform_settings(
     if !room {
         let mut area: [i8; 64] = [0; 64];
         let mut length0: [i8; 64] = [0; 64];
-        let outline = borrowed((*deck).outline, (*deck).n);
+        let outline = (*deck).perimeter();
         let sides = outline.iter().zip(outline.iter().cycle().skip(1));
         let perimeter = sides.fold(0.0, |sum, (&a, &b)| sum + dist(a, b));
         format_area(
@@ -2855,12 +2860,16 @@ pub unsafe extern "C" fn deck_specification(o: *mut Json) -> bool {
         .is_null()
         {
             let base = num(floor_data(), c"elevation".as_ptr().cast_mut());
-            let faces = FaceRef::from_raw(app().faces.as_ptr().cast_const());
+            let faces = DeckFaces {
+                plan: PlanRef::from_raw(plan()),
+                graph: FaceView::from_raw(app().faces.as_ptr()),
+            };
+            let lib = PlanRef::from_raw(scene_library().data);
             let object = PlanRef::from_raw(o);
             inferred = faces
                 .sides()
                 .filter(|side| side.wall.same_node(object))
-                .any(|side| bay_context(plan(), faces, side, base).overhead);
+                .any(|side| bay_context(lib, faces, side, base).overhead);
             if inferred {
                 setbool(
                     ensure(t, c"deckRail".as_ptr().cast_mut(), OBJECT),
@@ -3554,9 +3563,55 @@ mod tests {
     }
 
     #[test]
+    fn loose_deck_keeps_its_profile_and_supports_without_native_arrays() {
+        let drawing = json::Owned::from_bytes(
+            br#"{"levels":[{"id":"main","elevation":24}],
+            "decks":[{"id":"d","kind":"deck","levelId":"main","height":-3,"railingStyle":"cable",
+            "pts":[{"x":0,"y":0},{"x":144,"y":0},{"x":144,"y":120},{"x":0,"y":120}]}]}"#,
+        )
+        .unwrap();
+        let plan = drawing.view();
+        let owner = plan.field(c"decks").at(0);
+        let deck = deck_shape(PlanRef::empty(), plan, owner, None, -1, false);
+        assert_eq!(deck.height_at(v(70., 50.)), 21.);
+        assert!(!deck.height_at(v(-20., -20.)).is_finite());
+        assert!(!deck.parts.is_empty());
+        assert_eq!(deck.rails.pieces().len(), 4);
+        assert!(deck
+            .rails
+            .pieces()
+            .iter()
+            .all(|p| p.style == c"cable" && p.owner.same_node(owner)));
+        assert!(
+            deck.deck.outline.is_null()
+                && deck.deck.parts.is_null()
+                && deck.deck.rails.runs.is_null()
+        );
+    }
+
+    #[test]
+    fn native_layout_rejects_invalid_sizes_before_reading_parts() {
+        let mut q = [v(0., 0.), v(10., 0.), v(0., 10.)];
+        let mut deck = Deck {
+            n: 3,
+            outline: q.as_mut_ptr(),
+            used: 1,
+            cap: 0,
+            ..Deck::default()
+        };
+        // Only the outline is supplied. Invalid lengths must never be read.
+        unsafe {
+            assert_eq!(deck_at(&mut deck, v(1., 1.)), f64::NEG_INFINITY);
+            deck.used = 0;
+            assert_eq!(deck_at(&mut deck, v(1., 1.)), 0.);
+            deck.n = i32::MAX;
+            assert_eq!(deck_at(&mut deck, v(1., 1.)), f64::NEG_INFINITY);
+        }
+    }
+
+    #[test]
     fn layout_stops_at_the_part_limit_and_drops_covered_supports() {
-        // SAFETY: an empty view is always valid.
-        let mut b = Builder::new(Deck::default(), unsafe { PlanRef::from_raw(null_mut()) });
+        let mut b = DeckLayout::new(PlanRef::empty(), PlanRef::empty(), PlanRef::empty());
         for i in 0..3 {
             b.pier(DK_POST, v(i as f64 * 50., 0.), v(1., 0.), 4., 0., 10.);
         }
@@ -3572,7 +3627,7 @@ mod tests {
         assert_eq!(b.deck.counts[DK_PLANK as usize] as usize, MAX_PARTS - 2);
         // SAFETY: there are no rails, and the deck is released once.
         unsafe {
-            let mut deck = b.finish();
+            let mut deck = b.into_native();
             assert_eq!(deck.used as usize, MAX_PARTS);
             assert_eq!((*deck.parts).type_, DK_POST);
             free_deck(&raw mut deck);

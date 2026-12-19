@@ -231,20 +231,6 @@ pub unsafe extern "C" fn camera_bump(w: *mut WalkWorld, from: V, to: V, eye: f64
     unsafe { w.as_ref() }.is_some_and(|world| world.bump(from, to, eye))
 }
 
-unsafe fn patch(w: *mut WalkWorld, q: *mut V, n: i32, z: f64, origin: V, slope: V, deck: bool) {
-    if n < 3 || q.is_null() {
-        return;
-    }
-    // SAFETY: callers supply the n initialized points of a tread or deck.
-    (*w).patch(
-        std::slice::from_raw_parts(q, n as usize),
-        z,
-        origin,
-        slope,
-        deck,
-    );
-}
-
 fn stair_patch(world: &mut WalkWorld, t: StairStep<'_>) {
     let mut z = t.top;
     let mut slope = V::default();
@@ -260,86 +246,46 @@ fn stair_patch(world: &mut WalkWorld, t: StairStep<'_>) {
     world.patch(t.points, z, t.front[0], slope, false);
 }
 
-unsafe fn rails(w: *mut WalkWorld, list: *mut RailList) {
-    {
-        let mut i: i32 = 0;
-        while i < (*list).n {
-            {
-                let r: RailRun = *(*list).runs.offset(i as isize);
-                let n: i32 = (if fabs(r.za - r.zb) < 0.001f64 {
-                    1
-                } else {
-                    (clamp(ceil(dist(r.a, r.b) / 12.0f64), 1.0f64, 2048.0f64) as i32)
-                });
-                let d: V = mul(sub(r.b, r.a), 1.0f64 / (n as f64));
-                let dz: f64 = (r.zb - r.za) / (n as f64);
-                {
-                    let mut j: i32 = 0;
-                    while j < n {
-                        {
-                            let z: f64 = r.za + (j as f64) * dz;
-                            (*w).block(
-                                add(r.a, mul(d, j as f64)),
-                                add(r.a, mul(d, (j + 1) as f64)),
-                                if (r.guard as i32) != 0 {
-                                    3.5f64
-                                } else {
-                                    3.0f64
-                                },
-                                fmin(z, z + dz) - 2.0f64,
-                                fmax(z, z + dz) + r.height,
-                            );
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
+fn rail_blocks(world: &mut WalkWorld, rails: &Rails<'_>) {
+    for piece in rails.pieces() {
+        let r = piece.run();
+        let n = if fabs(r.za - r.zb) < 0.001 {
+            1
+        } else {
+            clamp(ceil(dist(r.a, r.b) / 12.), 1., 2048.) as i32
+        };
+        let d = mul(sub(r.b, r.a), 1. / f64::from(n));
+        let dz = (r.zb - r.za) / f64::from(n);
+        for j in 0..n {
+            let z = r.za + f64::from(j) * dz;
+            world.block(
+                add(r.a, mul(d, f64::from(j))),
+                add(r.a, mul(d, f64::from(j + 1))),
+                if r.guard { 3.5 } else { 3. },
+                fmin(z, z + dz) - 2.,
+                fmax(z, z + dz) + r.height,
+            );
         }
     }
-    (*list).n = 0;
 }
 
-unsafe fn deck_patches(w: *mut WalkWorld, d: *mut Deck) {
-    patch(
-        w,
-        (*d).outline,
-        (*d).n,
-        (*d).top,
-        v(0.0f64, 0.0f64),
-        v(0.0f64, 0.0f64),
-        true,
-    );
-    {
-        let mut i: i32 = 0;
-        while i < (*d).used {
-            {
-                let p: *mut DeckPart = (*d).parts.offset(i as isize);
-                if (*p).type_ == DK_STEP || (*p).type_ == DK_STEP_BLOCK || (*p).type_ == DK_PAD {
-                    patch(
-                        w,
-                        &raw mut (*p).q as *mut V,
-                        4,
-                        (*p).z,
-                        v(0.0f64, 0.0f64),
-                        v(0.0f64, 0.0f64),
-                        true,
-                    );
-                } else if (*p).type_ == DK_COLUMN {
-                    (*w).block(
-                        mul(add((*p).q[0], (*p).q[3]), 0.5f64),
-                        mul(add((*p).q[1], (*p).q[2]), 0.5f64),
-                        dist((*p).q[0], (*p).q[3]),
-                        (*p).z - (*p).depth,
-                        (*p).z,
-                    );
-                }
-            }
-            i += 1;
+fn deck_patches(world: &mut WalkWorld, layout: &DeckLayout<'_>) {
+    let origin = V::default();
+    world.patch(&layout.outline, layout.deck.top, origin, origin, true);
+    for p in &layout.parts {
+        match p.type_ {
+            DK_STEP | DK_STEP_BLOCK | DK_PAD => world.patch(&p.q, p.z, origin, origin, true),
+            DK_COLUMN => world.block(
+                mul(add(p.q[0], p.q[3]), 0.5),
+                mul(add(p.q[1], p.q[2]), 0.5),
+                dist(p.q[0], p.q[3]),
+                p.z - p.depth,
+                p.z,
+            ),
+            _ => {}
         }
     }
-    rails(w, &raw mut (*d).rails);
-    free_deck(d);
+    rail_blocks(world, &layout.rails);
 }
 
 fn opening_order(a: PlanRef<'_>, b: PlanRef<'_>) -> std::cmp::Ordering {
@@ -453,40 +399,38 @@ unsafe fn level_blocks(
     plan: PlanRef<'_>,
     index: i32,
     slots: &[PlanRef<'_>],
-    rail: &mut RailList,
 ) {
-    let p = plan.as_ptr().cast_mut();
     let level = plan.field(c"levels").at(index);
     let base = level.num(c"elevation");
     let lib = scene_library();
     let library = unsafe { PlanRef::from_raw(lib.data) };
     let mut detected = DetectedFaces::new(plan, level.id());
     let faces = detected.as_ptr_for_read();
-    // SAFETY: the native calls borrow the fixed arrays of this detection
-    // pass synchronously. The graph owns their storage through the last deck.
+    // SAFETY: WallRises reads these room buffers synchronously.
     let profiles = unsafe { WallRises::build(lib, plan, index, faces) };
+    let graph = FaceView::detected(&detected);
     for wall in plan
         .field(c"walls")
         .children()
         .filter(|w| w.is(c"levelId", level.id()))
     {
         match wall.text(c"kind").to_bytes() {
-            b"railing" => unsafe {
-                railing_runs(p, wall.as_ptr().cast_mut(), rail);
-                rails(world, rail);
-            },
-            b"deck-railing" => unsafe {
-                let mut deck = deck_railing(p, wall.as_ptr().cast_mut(), faces);
-                deck_patches(world, &mut deck);
-            },
+            b"railing" => {
+                let mut rails = Rails::default();
+                rails.wall(plan, wall);
+                rail_blocks(world, &rails);
+            }
+            b"deck-railing" => {
+                let deck = deck_rails(library, plan, wall, Some(graph));
+                deck_patches(world, &deck);
+            }
             _ => wall_blocks(world, wall, profiles.for_wall(wall), base, slots),
         }
     }
     if index > 0 && plan.field(c"stairs").count() != 0 {
-        unsafe {
-            well_guards(p, index, faces, rail);
-            rails(world, rail)
-        }
+        let mut rails = Rails::default();
+        rails.guards(library, plan, index, Some(graph));
+        rail_blocks(world, &rails);
     }
     for beam in plan
         .field(c"beams")
@@ -497,7 +441,7 @@ unsafe fn level_blocks(
             + unsafe {
                 beam_top(
                     lib,
-                    p,
+                    plan.as_ptr().cast_mut(),
                     level.as_ptr().cast_mut(),
                     faces,
                     beam.as_ptr().cast_mut(),
@@ -544,10 +488,8 @@ unsafe fn level_blocks(
         {
             continue;
         }
-        unsafe {
-            let mut deck = walking_deck(p, owner.as_ptr().cast_mut(), faces, i);
-            deck_patches(world, &mut deck);
-        }
+        let deck = deck_shape(library, plan, owner, Some(graph), i, true);
+        deck_patches(world, &deck);
     }
 }
 
@@ -594,7 +536,6 @@ impl WalkWorld {
     /// Build on the thread owning this drawing, its room graph, catalog
     /// and terrain cache. Native geometry visitors must not modify them.
     pub(crate) unsafe fn build(drawing: PlanRef<'_>, site: Option<WalkSite>) -> Self {
-        let p = drawing.as_ptr().cast_mut();
         let library = unsafe { PlanRef::from_raw(scene_library().data) };
         let mut world = Self {
             grade: finished_grade(drawing),
@@ -604,21 +545,17 @@ impl WalkWorld {
             site,
             ..Self::default()
         };
-        let mut runs = RailList::default();
         let mut slots: Vec<_> = drawing.field(c"openings").children().collect();
         crt_sort(&mut slots, |&a, &b| opening_order(a, b));
         for index in 0..drawing.field(c"levels").count() {
-            unsafe { level_blocks(&mut world, drawing, index, &slots, &mut runs) };
+            unsafe { level_blocks(&mut world, drawing, index, &slots) };
         }
         for stair in drawing.field(c"stairs").children() {
-            let object = stair.as_ptr().cast_mut();
             visit_stair(drawing, stair, |step| stair_patch(&mut world, step));
-            unsafe {
-                stair_rails(p, object, &mut runs);
-                rails(&mut world, &mut runs);
-            }
+            let mut rails = Rails::default();
+            rails.stair(drawing, stair);
+            rail_blocks(&mut world, &rails);
         }
-        unsafe { free(runs.runs.cast()) };
         for c in drawing_chimneys(library, library, drawing) {
             let q = c.outline();
             for (&a, &b) in q.iter().zip(q.iter().cycle().skip(1)) {

@@ -321,6 +321,21 @@ impl<'a> Rails<'a> {
         self.pieces.last_mut().map(|r| &mut r.geometry)
     }
 
+    /// Export only the new runs. Their owner and style still belong to the
+    /// drawing, and the receiving C caller owns the CRT array.
+    pub(crate) fn into_native(self) -> RailList {
+        if self.pieces.is_empty() {
+            return RailList::default();
+        }
+        let runs: Vec<_> = self.pieces.into_iter().map(RailPiece::run).collect();
+        let capacity = runs.len().next_power_of_two().max(16);
+        RailList {
+            runs: json::crt_copy_with_capacity(&runs, capacity),
+            n: runs.len() as i32,
+            cap: capacity as i32,
+        }
+    }
+
     pub(crate) fn clip_at(&mut self, z: f64, above: bool) {
         self.pieces.retain_mut(|piece| {
             let r = &mut piece.geometry;

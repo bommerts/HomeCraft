@@ -1163,23 +1163,41 @@ impl WalkLevel {
 }
 
 /// # Safety
-/// Both nodes and the active face graph remain readable until capture
-/// returns. Worker renders use their own detected faces and library.
-unsafe fn level_snapshot(plan: PlanRef<'_>, level: PlanRef<'_>) -> WalkLevel {
-    let library = unsafe { PlanRef::from_raw(scene_library().data) };
-    let graph;
-    let faces = if !rendering_copy()
+/// The caller owns this editor or render scene. No callback may replace
+/// the loaded catalog, active drawing or face cache during the visit.
+pub(crate) unsafe fn with_level_cache<R>(
+    drawing: PlanRef<'_>,
+    level: PlanRef<'_>,
+    read: impl for<'g> FnOnce(PlanRef<'g>, Option<FaceView<'g>>) -> R,
+) -> R {
+    let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+    let cache = if !rendering_copy()
         && editor_available()
-        && app().doc.get().plan == plan.as_ptr().cast_mut()
-        && plan.field(c"levels").at(app().level.get()).same_node(level)
+        && app().doc.get().plan == drawing.as_ptr().cast_mut()
+        && drawing
+            .field(c"levels")
+            .at(app().level.get())
+            .same_node(level)
         && app().faces.get().n != 0
     {
-        unsafe { FaceView::from_raw(app().faces.as_ptr()) }
+        Some(unsafe { FaceView::from_raw(app().faces.as_ptr()) })
     } else {
-        graph = DetectedFaces::new(plan, level.id());
-        FaceView::detected(&graph)
+        None
     };
-    WalkLevel::new(library, plan, level, faces)
+    read(lib, cache)
+}
+
+fn level_snapshot(
+    library: PlanRef<'_>,
+    plan: PlanRef<'_>,
+    level: PlanRef<'_>,
+    cache: Option<FaceView<'_>>,
+) -> WalkLevel {
+    if let Some(faces) = cache {
+        return WalkLevel::new(library, plan, level, faces);
+    }
+    let graph = DetectedFaces::new(plan, level.id());
+    WalkLevel::new(library, plan, level, FaceView::detected(&graph))
 }
 
 /// # Safety
@@ -1194,7 +1212,12 @@ pub unsafe extern "C" fn walk_level_base(
     if !editor_available() && !rendering_copy() {
         return f64::NEG_INFINITY;
     }
-    let surface = unsafe { level_snapshot(PlanRef::from_raw(p), PlanRef::from_raw(level)) };
+    let (drawing, floor) = unsafe { (PlanRef::from_raw(p), PlanRef::from_raw(level)) };
+    let surface = unsafe {
+        with_level_cache(drawing, floor, |lib, cache| {
+            level_snapshot(lib, drawing, floor, cache)
+        })
+    };
     surface.base(unsafe { site.as_ref() }, pos)
 }
 
@@ -1208,11 +1231,24 @@ pub unsafe extern "C" fn walk_base_at(p: *mut Json, level: *mut Json, pos: V) ->
     }
     let (plan, floor) = unsafe { (PlanRef::from_raw(p), PlanRef::from_raw(level)) };
     let base = floor.num(c"elevation");
-    let deck = unsafe { deck_surface(p, level, pos, base) };
-    if deck.is_finite() {
-        return deck;
+    enum Ground {
+        Platform(f64),
+        Level(WalkLevel),
     }
-    let level = unsafe { level_snapshot(plan, floor) };
+    let surface = unsafe {
+        with_level_cache(plan, floor, |lib, cache| {
+            let z = platform_at(lib, plan, floor, cache, pos, base);
+            if z.is_finite() {
+                Ground::Platform(z)
+            } else {
+                Ground::Level(level_snapshot(lib, plan, floor, cache))
+            }
+        })
+    };
+    let level = match surface {
+        Ground::Level(level) => level,
+        Ground::Platform(z) => return z,
+    };
     let site = if level.ground {
         unsafe { WalkSite::capture(plan) }
     } else {
