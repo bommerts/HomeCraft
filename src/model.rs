@@ -662,7 +662,11 @@ unsafe fn migrate(p: *mut Json) -> bool {
         PlanEdit::from_raw(p),
         true,
     );
-    normalize_render(p, true);
+    repair_render_settings(
+        PlanRef::from_raw(scene_library().data),
+        PlanEdit::from_raw(p),
+        true,
+    );
     site_normalize(p, true);
     normalize_living_labels(&mut PlanEdit::from_raw(p));
     settle_regions(PlanEdit::from_raw(p));
@@ -1962,7 +1966,11 @@ pub unsafe extern "C" fn commit_action(d: *mut Document, label: *mut i8) -> bool
         PlanEdit::from_raw((*d).plan),
         false,
     );
-    normalize_render((*d).plan, false);
+    repair_render_settings(
+        PlanRef::from_raw(catalog),
+        PlanEdit::from_raw((*d).plan),
+        false,
+    );
     site_normalize((*d).plan, false);
     terrain_commit(d);
     normalize_living_labels(&mut PlanEdit::from_raw((*d).plan));

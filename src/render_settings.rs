@@ -2,16 +2,16 @@ use crate::*;
 static COMMANDS: [i32; 9] = [
     SHADED, LINE_MODE, R_PBR, CLAY, R_GLASS, R_TECH, R_WATER, R_HAND, R_DUO,
 ];
-const MODES: [*mut i8; 9] = [
-    c"standard".as_ptr().cast_mut(),
-    c"lines".as_ptr().cast_mut(),
-    c"pbr".as_ptr().cast_mut(),
-    c"clay".as_ptr().cast_mut(),
-    c"glass".as_ptr().cast_mut(),
-    c"technical".as_ptr().cast_mut(),
-    c"watercolor".as_ptr().cast_mut(),
-    c"handdrawn".as_ptr().cast_mut(),
-    c"duotone".as_ptr().cast_mut(),
+const MODES: [&std::ffi::CStr; 9] = [
+    c"standard",
+    c"lines",
+    c"pbr",
+    c"clay",
+    c"glass",
+    c"technical",
+    c"watercolor",
+    c"handdrawn",
+    c"duotone",
 ];
 const TAB_NAMES: [&std::ffi::CStr; 8] = [
     c"plan",
@@ -49,588 +49,320 @@ unsafe fn slot_name() -> std::borrow::Cow<'static, std::ffi::CStr> {
     })
 }
 
-unsafe fn mode_index(key: *mut i8) -> i32 {
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 9]>() / size_of::<*mut i8>()) as i32)) {
-            if strcmp(key, MODES[i as usize]) == 0 {
-                return i;
-            }
-            i += 1;
-        }
-    }
-    return -1i32;
+fn mode_index(key: &std::ffi::CStr) -> i32 {
+    MODES
+        .iter()
+        .position(|&mode| mode == key)
+        .map_or(-1, |i| i as i32)
 }
 
+fn mode_command(options: PlanRef<'_>) -> i32 {
+    COMMANDS
+        .get(mode_index(options.text(c"technique")) as usize)
+        .copied()
+        .unwrap_or(SHADED)
+}
+
+/// # Safety
+/// Supply a readable settings tree or null for the default mode.
 #[no_mangle]
 pub unsafe extern "C" fn render_mode(o: *mut Json) -> i32 {
-    let i: i32 = mode_index(text(o, c"technique".as_ptr().cast_mut()));
-    return (if i < 0 { SHADED } else { COMMANDS[i as usize] });
+    mode_command(unsafe { PlanRef::from_raw(o) })
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct RenderSettingsRecord33 {
-    pub key: *mut i8,
-    pub lo: f64,
-    pub hi: f64,
-}
-const RANGES: [RenderSettingsRecord33; 40] = [
-    RenderSettingsRecord33 {
-        key: c"clouds".as_ptr().cast_mut(),
-        lo: 0.0f64,
-        hi: 1.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"exposure".as_ptr().cast_mut(),
-        lo: 0.05f64,
-        hi: 8.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"aoIntensity".as_ptr().cast_mut(),
-        lo: 0.0f64,
-        hi: 2.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"bloomStrength".as_ptr().cast_mut(),
-        lo: 0.0f64,
-        hi: 3.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"fStop".as_ptr().cast_mut(),
-        lo: 0.5f64,
-        hi: 64.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"focusDistance".as_ptr().cast_mut(),
-        lo: 0.0f64,
-        hi: 100000.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"interiorAmbient".as_ptr().cast_mut(),
-        lo: 0.0f64,
-        hi: 3.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"daytimeAmbient".as_ptr().cast_mut(),
-        lo: 0.0f64,
-        hi: 3.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"nighttimeAmbient".as_ptr().cast_mut(),
-        lo: 0.0f64,
-        hi: 3.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"shadowIntensity".as_ptr().cast_mut(),
-        lo: 0.0f64,
-        hi: 1.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"lineWidth".as_ptr().cast_mut(),
-        lo: 0.5f64,
-        hi: 6.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"glassOpacity".as_ptr().cast_mut(),
-        lo: 0.0f64,
-        hi: 1.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"warmBlend".as_ptr().cast_mut(),
-        lo: 0.0f64,
-        hi: 1.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"coolBlend".as_ptr().cast_mut(),
-        lo: 0.0f64,
-        hi: 1.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"watercolorEdges".as_ptr().cast_mut(),
-        lo: 0.0f64,
-        hi: 3.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"watercolorGrain".as_ptr().cast_mut(),
-        lo: 0.0f64,
-        hi: 3.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"watercolorBleed".as_ptr().cast_mut(),
-        lo: 0.0f64,
-        hi: 3.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"hdThickness".as_ptr().cast_mut(),
-        lo: 0.5f64,
-        hi: 6.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"hdExtend".as_ptr().cast_mut(),
-        lo: 0.0f64,
-        hi: 48.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"hdAmplitude".as_ptr().cast_mut(),
-        lo: 0.0f64,
-        hi: 6.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"hdFrequency".as_ptr().cast_mut(),
-        lo: 0.0f64,
-        hi: 6.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"duoDesaturation".as_ptr().cast_mut(),
-        lo: 0.0f64,
-        hi: 1.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"duoTone".as_ptr().cast_mut(),
-        lo: 0.0f64,
-        hi: 1.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"ptBounces".as_ptr().cast_mut(),
-        lo: 1.0f64,
-        hi: 20.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"ptTransBounces".as_ptr().cast_mut(),
-        lo: 1.0f64,
-        hi: 30.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"ptMaxSamples".as_ptr().cast_mut(),
-        lo: 1.0f64,
-        hi: 100000.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"ptEnvironment".as_ptr().cast_mut(),
-        lo: 0.0f64,
-        hi: 10.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"ptNightEnvironment".as_ptr().cast_mut(),
-        lo: 0.0f64,
-        hi: 10.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"hue".as_ptr().cast_mut(),
-        lo: -180i32 as f64,
-        hi: 180.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"saturation".as_ptr().cast_mut(),
-        lo: 0.0f64,
-        hi: 2.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"brightness".as_ptr().cast_mut(),
-        lo: 0.0f64,
-        hi: 2.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"depthStart".as_ptr().cast_mut(),
-        lo: 0.0f64,
-        hi: 100000.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"depthEnd".as_ptr().cast_mut(),
-        lo: 0.0f64,
-        hi: 100000.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"depthOpacity".as_ptr().cast_mut(),
-        lo: 0.0f64,
-        hi: 1.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"sliceXPos".as_ptr().cast_mut(),
-        lo: 0.0f64,
-        hi: 1000000.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"sliceYPos".as_ptr().cast_mut(),
-        lo: 0.0f64,
-        hi: 1000000.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"sliceZPos".as_ptr().cast_mut(),
-        lo: 0.0f64,
-        hi: 1000000.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"sunIntensity".as_ptr().cast_mut(),
-        lo: 0.0f64,
-        hi: 4.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"sunTilt".as_ptr().cast_mut(),
-        lo: -90i32 as f64,
-        hi: 90.0f64,
-    },
-    RenderSettingsRecord33 {
-        key: c"moonElevation".as_ptr().cast_mut(),
-        lo: 1.0f64,
-        hi: 90.0f64,
-    },
+const RANGES: [(&std::ffi::CStr, f64, f64); 40] = [
+    (c"clouds", 0.0, 1.0),
+    (c"exposure", 0.05, 8.0),
+    (c"aoIntensity", 0.0, 2.0),
+    (c"bloomStrength", 0.0, 3.0),
+    (c"fStop", 0.5, 64.0),
+    (c"focusDistance", 0.0, 100000.0),
+    (c"interiorAmbient", 0.0, 3.0),
+    (c"daytimeAmbient", 0.0, 3.0),
+    (c"nighttimeAmbient", 0.0, 3.0),
+    (c"shadowIntensity", 0.0, 1.0),
+    (c"lineWidth", 0.5, 6.0),
+    (c"glassOpacity", 0.0, 1.0),
+    (c"warmBlend", 0.0, 1.0),
+    (c"coolBlend", 0.0, 1.0),
+    (c"watercolorEdges", 0.0, 3.0),
+    (c"watercolorGrain", 0.0, 3.0),
+    (c"watercolorBleed", 0.0, 3.0),
+    (c"hdThickness", 0.5, 6.0),
+    (c"hdExtend", 0.0, 48.0),
+    (c"hdAmplitude", 0.0, 6.0),
+    (c"hdFrequency", 0.0, 6.0),
+    (c"duoDesaturation", 0.0, 1.0),
+    (c"duoTone", 0.0, 1.0),
+    (c"ptBounces", 1.0, 20.0),
+    (c"ptTransBounces", 1.0, 30.0),
+    (c"ptMaxSamples", 1.0, 100000.0),
+    (c"ptEnvironment", 0.0, 10.0),
+    (c"ptNightEnvironment", 0.0, 10.0),
+    (c"hue", -180., 180.0),
+    (c"saturation", 0.0, 2.0),
+    (c"brightness", 0.0, 2.0),
+    (c"depthStart", 0.0, 100000.0),
+    (c"depthEnd", 0.0, 100000.0),
+    (c"depthOpacity", 0.0, 1.0),
+    (c"sliceXPos", 0.0, 1000000.0),
+    (c"sliceYPos", 0.0, 1000000.0),
+    (c"sliceZPos", 0.0, 1000000.0),
+    (c"sunIntensity", 0.0, 4.0),
+    (c"sunTilt", -90., 90.0),
+    (c"moonElevation", 1.0, 90.0),
 ];
 #[no_mangle]
 pub extern "C" fn degrees360(value: f64) -> f64 {
     return fmod(360.0f64 + fmod(value, 360.0f64), 360.0f64);
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn render_sanitize(o: *mut Json) {
-    if o.is_null() || (*o).kind != OBJECT {
+fn sanitize_render(mut settings: PlanEdit<'_>, library: PlanRef<'_>) {
+    if settings.view().kind() != OBJECT {
         return;
     }
-    let defaults: *mut Json =
-        property(scene_library().data, c"render.settings".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(defaults) {
-            {
-                let d: *mut Json = at(defaults, i);
-                let q: *mut Json = get(o, (*d).key);
-                if q.is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if ((*q).kind != (*d).kind
-                    || ((*q).kind == NUMBER
-                        && !(fpclassify(2, 1, -1i32, -2i32, 0, (*q).number as f64) <= 0))
-                    || ((*d).kind == STRING
-                        && (*str(d).offset(0isize) as i32) == 35
-                        && !valid_color(str(q))))
-                {
-                    put(o, (*d).key, copy(d));
-                }
-            }
-            i += 1;
+    let defaults = library.property(c"render.settings");
+    for default in defaults.children() {
+        let Some(key) = default.key() else {
+            continue;
+        };
+        let value = settings.view().field(key);
+        if value.is_null() {
+            continue;
+        }
+        if value.kind() != default.kind()
+            || (value.kind() == NUMBER && !value.scalar_number().is_finite())
+            || (default.as_text().to_bytes().starts_with(b"#")
+                && parse_color(value.as_text().to_bytes(), false).is_none())
+        {
+            settings.copy_value(key, default);
         }
     }
-    if !get(o, c"technique".as_ptr().cast_mut()).is_null()
-        && mode_index(text(o, c"technique".as_ptr().cast_mut())) < 0
-    {
-        setstr(
-            o,
-            c"technique".as_ptr().cast_mut(),
-            c"standard".as_ptr().cast_mut(),
-        );
+    if settings.view().has(c"technique") && mode_index(settings.view().text(c"technique")) < 0 {
+        settings.set_text(c"technique", c"standard");
     }
-    if !get(o, c"backgroundColor".as_ptr().cast_mut()).is_null()
-        && !valid_color(text(o, c"backgroundColor".as_ptr().cast_mut()))
+    if settings.view().has(c"backgroundColor")
+        && parse_color(settings.view().text(c"backgroundColor").to_bytes(), false).is_none()
     {
-        setstr(
-            o,
-            c"backgroundColor".as_ptr().cast_mut(),
-            c"".as_ptr().cast_mut(),
-        );
+        settings.set_text(c"backgroundColor", c"");
     }
-    if !get(o, c"toneMapping".as_ptr().cast_mut()).is_null()
-        && !is(
-            o,
-            c"toneMapping".as_ptr().cast_mut(),
-            c"aces".as_ptr().cast_mut(),
-        )
-        && !is(
-            o,
-            c"toneMapping".as_ptr().cast_mut(),
-            c"hable".as_ptr().cast_mut(),
-        )
-        && !is(
-            o,
-            c"toneMapping".as_ptr().cast_mut(),
-            c"neutral".as_ptr().cast_mut(),
-        )
-        && !is(
-            o,
-            c"toneMapping".as_ptr().cast_mut(),
-            c"agx".as_ptr().cast_mut(),
+    if settings.view().has(c"toneMapping")
+        && !matches!(
+            settings.view().text(c"toneMapping").to_bytes(),
+            b"aces" | b"hable" | b"neutral" | b"agx"
         )
     {
-        setstr(
-            o,
-            c"toneMapping".as_ptr().cast_mut(),
-            c"aces".as_ptr().cast_mut(),
-        );
+        settings.set_text(c"toneMapping", c"aces");
     }
-    if get(o, c"backdrop".as_ptr().cast_mut()).is_null()
-        && !get(o, c"sky".as_ptr().cast_mut()).is_null()
-    {
-        setstr(
-            o,
-            c"backdrop".as_ptr().cast_mut(),
-            if (flag(o, c"sky".as_ptr().cast_mut()) as i32) != 0 {
-                c"sky".as_ptr().cast_mut()
+    if !settings.view().has(c"backdrop") && settings.view().has(c"sky") {
+        settings.set_text(
+            c"backdrop",
+            if settings.view().flag(c"sky") {
+                c"sky"
             } else {
-                c"color".as_ptr().cast_mut()
+                c"color"
             },
         );
     }
-    if !get(o, c"backdrop".as_ptr().cast_mut()).is_null() {
-        if !is(
-            o,
-            c"backdrop".as_ptr().cast_mut(),
-            c"image".as_ptr().cast_mut(),
-        ) && !is(
-            o,
-            c"backdrop".as_ptr().cast_mut(),
-            c"color".as_ptr().cast_mut(),
-        ) && !is(
-            o,
-            c"backdrop".as_ptr().cast_mut(),
-            c"sky".as_ptr().cast_mut(),
+    if settings.view().has(c"backdrop") {
+        if !matches!(
+            settings.view().text(c"backdrop").to_bytes(),
+            b"image" | b"color" | b"sky"
         ) {
-            setstr(
-                o,
-                c"backdrop".as_ptr().cast_mut(),
-                c"sky".as_ptr().cast_mut(),
+            settings.set_text(c"backdrop", c"sky");
+        }
+        settings.set_flag(c"sky", settings.view().is(c"backdrop", c"sky"));
+    }
+    for (key, min, max) in RANGES {
+        let mut field = settings.field(key);
+        if field.view().kind() != NUMBER {
+            continue;
+        }
+        let value = clamp(field.view().scalar_number(), min, max);
+        let integral = matches!(
+            key.to_bytes(),
+            b"ptBounces" | b"ptTransBounces" | b"ptMaxSamples"
+        );
+        field.update_scalar(if integral { value.round() } else { value });
+    }
+    if settings.view().has(c"depthEnd")
+        && settings.view().num(c"depthEnd") < settings.view().num(c"depthStart")
+    {
+        settings.set_number(c"depthEnd", settings.view().num(c"depthStart"));
+    }
+    if settings.view().has(c"sunMode") && !settings.view().is(c"sunMode", c"fixed") {
+        settings.set_text(c"sunMode", c"time");
+    }
+    if settings.view().has(c"sunSource") && !settings.view().is(c"sunSource", c"angle") {
+        settings.set_text(c"sunSource", c"generic");
+    }
+    if settings.view().has(c"sunDirection") {
+        settings.set_number(
+            c"sunDirection",
+            degrees360(settings.view().num(c"sunDirection") + 180.) - 180.,
+        );
+    }
+    if settings.view().has(c"moonAzimuth") {
+        let angle = settings.view().num(c"moonAzimuth");
+        settings.set_number(
+            c"moonAzimuth",
+            if angle < 0. { -1. } else { degrees360(angle) },
+        );
+    }
+    if settings.view().has(c"backdropRotation") {
+        settings.set_number(
+            c"backdropRotation",
+            degrees360(settings.view().num(c"backdropRotation")),
+        );
+    }
+    for key in [c"sliceXFrom", c"sliceYFrom"] {
+        if settings.view().has(key) {
+            settings.set_number(
+                key,
+                if settings.view().num(key) < 0. {
+                    -1.
+                } else {
+                    1.
+                },
             );
         }
-        setbool(
-            o,
-            c"sky".as_ptr().cast_mut(),
-            is(
-                o,
-                c"backdrop".as_ptr().cast_mut(),
-                c"sky".as_ptr().cast_mut(),
-            ),
-        );
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle2: while (i
-            < ((size_of::<[RenderSettingsRecord33; 40]>() / size_of::<RenderSettingsRecord33>())
-                as i32))
-        {
-            {
-                let q: *mut Json = get(o, RANGES[i as usize].key);
-                if q.is_null() || (*q).kind != NUMBER {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let mut x: f64 = clamp((*q).number, RANGES[i as usize].lo, RANGES[i as usize].hi);
-                if strcmp((*q).key, c"ptBounces".as_ptr().cast_mut()) == 0
-                    || strcmp((*q).key, c"ptTransBounces".as_ptr().cast_mut()) == 0
-                    || strcmp((*q).key, c"ptMaxSamples".as_ptr().cast_mut()) == 0
-                {
-                    x = round(x);
-                }
-                update_number(q, x);
-            }
-            i += 1;
-        }
-    }
-    if !get(o, c"depthEnd".as_ptr().cast_mut()).is_null()
-        && num(o, c"depthEnd".as_ptr().cast_mut()) < num(o, c"depthStart".as_ptr().cast_mut())
-    {
-        setnum(
-            o,
-            c"depthEnd".as_ptr().cast_mut(),
-            num(o, c"depthStart".as_ptr().cast_mut()),
-        );
-    }
-    if !get(o, c"sunMode".as_ptr().cast_mut()).is_null()
-        && !is(
-            o,
-            c"sunMode".as_ptr().cast_mut(),
-            c"fixed".as_ptr().cast_mut(),
-        )
-    {
-        setstr(
-            o,
-            c"sunMode".as_ptr().cast_mut(),
-            c"time".as_ptr().cast_mut(),
-        );
-    }
-    if !get(o, c"sunSource".as_ptr().cast_mut()).is_null()
-        && !is(
-            o,
-            c"sunSource".as_ptr().cast_mut(),
-            c"angle".as_ptr().cast_mut(),
-        )
-    {
-        setstr(
-            o,
-            c"sunSource".as_ptr().cast_mut(),
-            c"generic".as_ptr().cast_mut(),
-        );
-    }
-    if !get(o, c"sunDirection".as_ptr().cast_mut()).is_null() {
-        setnum(
-            o,
-            c"sunDirection".as_ptr().cast_mut(),
-            degrees360(num(o, c"sunDirection".as_ptr().cast_mut()) + 180.0f64) - 180.0f64,
-        );
-    }
-    if !get(o, c"moonAzimuth".as_ptr().cast_mut()).is_null() {
-        setnum(
-            o,
-            c"moonAzimuth".as_ptr().cast_mut(),
-            (if num(o, c"moonAzimuth".as_ptr().cast_mut()) < 0.0f64 {
-                (-1i32 as f64)
-            } else {
-                degrees360(num(o, c"moonAzimuth".as_ptr().cast_mut()))
-            }),
-        );
-    }
-    if !get(o, c"backdropRotation".as_ptr().cast_mut()).is_null() {
-        setnum(
-            o,
-            c"backdropRotation".as_ptr().cast_mut(),
-            degrees360(num(o, c"backdropRotation".as_ptr().cast_mut())),
-        );
-    }
-    if !get(o, c"sliceXFrom".as_ptr().cast_mut()).is_null() {
-        setnum(
-            o,
-            c"sliceXFrom".as_ptr().cast_mut(),
-            ((if num(o, c"sliceXFrom".as_ptr().cast_mut()) < 0.0f64 {
-                (-1i32)
-            } else {
-                1
-            }) as f64),
-        );
-    }
-    if !get(o, c"sliceYFrom".as_ptr().cast_mut()).is_null() {
-        setnum(
-            o,
-            c"sliceYFrom".as_ptr().cast_mut(),
-            ((if num(o, c"sliceYFrom".as_ptr().cast_mut()) < 0.0f64 {
-                (-1i32)
-            } else {
-                1
-            }) as f64),
-        );
     }
 }
 
-unsafe fn known_options(o: *mut Json, defaults: bool) {
-    let schema: *mut Json = property(scene_library().data, c"render.settings".as_ptr().cast_mut());
-    if count(schema) != 0 {
-        {
-            let mut i: i32 = count(o) - 1;
-            'cycle1: while i >= 0 {
-                {
-                    let key: *mut i8 = (*at(o, i)).key;
-                    if (defaults as i32) != 0 && strcmp(key, c"techniques".as_ptr().cast_mut()) == 0
-                    {
-                        {
-                            i -= 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    if get(schema, key).is_null()
-                        || (!defaults && strcmp(key, c"nightLights".as_ptr().cast_mut()) == 0)
-                    {
-                        remove_at(o, i);
-                    }
-                }
-                i -= 1;
-            }
-        }
-    }
-    let techniques: *mut Json = get(o, c"techniques".as_ptr().cast_mut());
-    if !techniques.is_null() && (*techniques).kind != OBJECT {
-        unset(o, c"techniques".as_ptr().cast_mut());
-    } else if !techniques.is_null() {
-        let types: *mut Json = property(
-            scene_library().data,
-            c"render.techniques".as_ptr().cast_mut(),
-        );
-        {
-            let mut i: i32 = count(techniques) - 1;
-            while i >= 0 {
-                {
-                    let t: *mut Json = at(techniques, i);
-                    if mode_index(str(t)) < 0
-                        || (count(types) != 0 && get(types, (*t).key).is_null())
-                    {
-                        remove_at(techniques, i);
-                    }
-                }
-                i -= 1;
-            }
-        }
-    }
-    render_sanitize(o);
-}
-
+/// # Safety
+/// The caller lends a writable settings object separate from the
+/// editor's catalog or the render worker's frozen catalog.
 #[no_mangle]
-pub unsafe extern "C" fn normalize_render(p: *mut Json, loading: bool) {
-    let mut r: *mut Json = get(p, c"rendering".as_ptr().cast_mut());
-    let views: *mut Json = get(p, c"renderViews".as_ptr().cast_mut());
-    let cameras: *mut Json = get(p, c"cameras".as_ptr().cast_mut());
-    let assets: *mut Json = get(p, c"renderBackdrops".as_ptr().cast_mut());
-    if !r.is_null() && (*r).kind != OBJECT {
-        unset(p, c"rendering".as_ptr().cast_mut());
-        r = null_mut::<Json>();
+pub unsafe extern "C" fn render_sanitize(o: *mut Json) {
+    if o.is_null() {
+        return;
+    }
+    let library = if editor_available() || rendering_copy() {
+        unsafe { PlanRef::from_raw(scene_library().data) }
+    } else {
+        PlanRef::empty()
+    };
+    sanitize_render(unsafe { PlanEdit::from_raw(o) }, library);
+}
+
+fn known_options(mut settings: PlanEdit<'_>, library: PlanRef<'_>, defaults: bool) {
+    let schema = library.property(c"render.settings");
+    if schema.count() != 0 {
+        settings.retain_fields(|key| {
+            (defaults && key == c"techniques")
+                || (schema.has(key) && (defaults || key != c"nightLights"))
+        });
+    }
+    if settings.view().has(c"techniques") && settings.view().field(c"techniques").kind() != OBJECT {
+        settings.unset(c"techniques");
+    } else {
+        let types = library.property(c"render.techniques");
+        let mut techniques = settings.field(c"techniques");
+        for index in (0..techniques.view().count()).rev() {
+            let value = techniques.view().at(index);
+            if mode_index(value.as_text()) < 0
+                || (types.count() != 0 && !value.key().is_some_and(|key| types.has(key)))
+            {
+                techniques.remove(index);
+            }
+        }
+    }
+    sanitize_render(settings, library);
+}
+
+/// A saved camera has its own rendering options. Keep the overrides
+/// attached to surviving cameras when repairing a loaded plan or an edit.
+pub(crate) fn repair_render_settings(
+    library: PlanRef<'_>,
+    mut drawing: PlanEdit<'_>,
+    loading: bool,
+) {
+    if drawing.view().has(c"rendering") && drawing.view().field(c"rendering").kind() != OBJECT {
+        drawing.unset(c"rendering");
     }
     if loading {
-        known_options(r, true);
-        if !get(r, c"technique".as_ptr().cast_mut()).is_null()
-            && get(r, c"techniques".as_ptr().cast_mut()).is_null()
-        {
-            let t: *mut Json = ensure(r, c"techniques".as_ptr().cast_mut(), OBJECT);
-            setstr(
-                t,
-                c"camera".as_ptr().cast_mut(),
-                text(r, c"technique".as_ptr().cast_mut()),
-            );
-            setstr(
-                t,
-                c"overview".as_ptr().cast_mut(),
-                text(r, c"technique".as_ptr().cast_mut()),
-            );
-            setstr(
-                t,
-                c"elevation".as_ptr().cast_mut(),
-                text(r, c"technique".as_ptr().cast_mut()),
-            );
+        let mut settings = drawing.field(c"rendering");
+        known_options(settings.reborrow(), library, true);
+        if settings.view().has(c"technique") && !settings.view().has(c"techniques") {
+            let mode = settings.view().text(c"technique").to_owned();
+            let mut types = settings.ensure_object(c"techniques");
+            for kind in [c"camera", c"overview", c"elevation"] {
+                types.set_text(kind, &mode);
+            }
         }
-        if !assets.is_null() && (*assets).kind != ARRAY {
-            unset(p, c"renderBackdrops".as_ptr().cast_mut());
+        if drawing.view().has(c"renderBackdrops")
+            && drawing.view().field(c"renderBackdrops").kind() != ARRAY
+        {
+            drawing.unset(c"renderBackdrops");
         } else {
-            {
-                let mut i: i32 = count(assets) - 1;
-                while i >= 0 {
-                    {
-                        let b: *mut Json = at(assets, i);
-                        if (*id(b)) == 0 || (*text(b, c"src".as_ptr().cast_mut())) == 0 {
-                            remove_at(assets, i);
-                        }
-                    }
-                    i -= 1;
-                }
-            }
+            drawing
+                .field(c"renderBackdrops")
+                .retain_rows(|b| !b.id().is_empty() && !b.text(c"src").is_empty());
         }
     }
-    if !views.is_null() && (*views).kind != OBJECT {
-        unset(p, c"renderViews".as_ptr().cast_mut());
+    if drawing.view().has(c"renderViews") && drawing.view().field(c"renderViews").kind() != OBJECT {
+        drawing.unset(c"renderViews");
+        return;
+    }
+    let (mut views, cameras) = drawing.field_with(c"renderViews", c"cameras");
+    for index in (0..views.view().count()).rev() {
+        let item = views.view().at(index);
+        if item.kind() != OBJECT || !item.key().is_some_and(|id| cameras.id_index(id).is_some()) {
+            views.remove(index);
+        } else if loading {
+            known_options(views.at(index), library, false);
+        }
+    }
+}
+
+/// # Safety
+/// Supply an exclusively writable plan. Its rendering settings are
+/// independent from the read-only embedded catalog.
+#[no_mangle]
+pub unsafe extern "C" fn normalize_render(p: *mut Json, loading: bool) {
+    let library = if loading && (editor_available() || rendering_copy()) {
+        unsafe { PlanRef::from_raw(scene_library().data) }
     } else {
-        {
-            let mut i: i32 = count(views) - 1;
-            while i >= 0 {
-                {
-                    let v0: *mut Json = at(views, i);
-                    if (*v0).kind != OBJECT || find_id(cameras, (*v0).key).is_null() {
-                        remove_at(views, i);
-                    } else if loading {
-                        known_options(v0, false);
-                    }
-                }
-                i -= 1;
-            }
-        }
-    }
+        PlanRef::empty()
+    };
+    repair_render_settings(library, unsafe { PlanEdit::from_raw(p) }, loading);
+}
+
+#[test]
+fn rendering_repair_preserves_camera_overrides_and_filters_only_on_load() {
+    let library=json::Owned::from_bytes(br##"{"render":{"settings":{"technique":"standard","sunColor":"#abcdef","exposure":1,"nightLights":true},"techniques":{"camera":"standard"}}}"##).unwrap();
+    let mut plan=json::Owned::from_bytes(br#"{"cameras":[{"id":"view"}],"renderViews":{"view":{"sunColor":"bad","nightLights":false,"rogue":1},"old":{"technique":"lines"}},"rendering":{"technique":"clay","exposure":42,"nightLights":false},"renderBackdrops":[{},{"id":"ok","src":"data"}]}"#).unwrap();
+    repair_render_settings(library.view(), plan.edit(), false);
+    let views = plan.view().field(c"renderViews");
+    assert!(!views.has(c"old"));
+    assert!(views.field(c"view").has(c"rogue"));
+    assert_eq!(plan.view().field(c"renderBackdrops").count(), 2);
+    repair_render_settings(library.view(), plan.edit(), true);
+    let view = plan.view().field(c"renderViews").field(c"view");
+    assert_eq!(view.count(), 1);
+    assert_eq!(view.text(c"sunColor"), c"#abcdef");
+    let render = plan.view().field(c"rendering");
+    assert_eq!(render.num(c"exposure"), 8.);
+    assert!(render.field(c"techniques").is(c"camera", c"clay"));
+    assert!(!render.flag(c"nightLights"));
+    assert_eq!(plan.view().field(c"renderBackdrops").count(), 1);
+}
+
+#[test]
+fn rendering_options_wrap_angles_and_reject_bad_color_and_mode_names() {
+    let mut fields=json::Owned::from_bytes(br##"{"sunDirection":540,"moonAzimuth":-30,"backdropRotation":-1,"backgroundColor":"#fff","technique":"none","toneMapping":"invalid","depthStart":50,"depthEnd":20,"ptBounces":3.5,"sky":false,"sliceYFrom":0}"##).unwrap();
+    sanitize_render(fields.edit(), PlanRef::empty());
+    let v = fields.view();
+    assert_eq!(v.num(c"sunDirection"), -180.);
+    assert_eq!(v.num(c"moonAzimuth"), -1.);
+    assert_eq!(v.num(c"backdropRotation"), 359.);
+    assert!(v.text(c"backgroundColor").is_empty());
+    assert_eq!(mode_command(v), SHADED);
+    assert!(v.is(c"toneMapping", c"aces"));
+    assert_eq!(v.num(c"depthEnd"), 50.);
+    assert_eq!(v.num(c"ptBounces"), 4.);
+    assert!(v.is(c"backdrop", c"color"));
+    assert_eq!(v.num(c"sliceYFrom"), 1.);
 }
 
 #[no_mangle]
@@ -727,7 +459,7 @@ pub unsafe extern "C" fn render_options(p: *mut Json, camera: *mut Json) -> *mut
         get(r, c"techniques".as_ptr().cast_mut()),
         render_class(PlanRef::from_raw(camera)),
     );
-    if mode_index(t) >= 0 {
+    if mode_index(std::ffi::CStr::from_ptr(t)) >= 0 {
         setstr(o, c"technique".as_ptr().cast_mut(), t);
     } else if !get(r, c"techniques".as_ptr().cast_mut()).is_null() {
         setstr(
@@ -817,7 +549,11 @@ pub unsafe extern "C" fn render_change(patch: *mut Json) {
     let p: *mut Json = plan();
     let saved: *mut Json = current_camera();
     let mut target: *mut Json = null_mut::<Json>();
-    known_options(patch, true);
+    known_options(
+        PlanEdit::from_raw(patch),
+        PlanRef::from_raw(scene_library().data),
+        true,
+    );
     let mut edit: bool = false;
     {
         let mut i: i32 = 0;
@@ -1537,7 +1273,7 @@ unsafe fn adjust_render_fields(h: *mut c_void, changes: *mut Json, edit: *mut Re
         let panel: i32 = (if (flag(changes, c"_resetSun".as_ptr().cast_mut()) as i32) != 0 {
             ((size_of::<[*mut i8; 9]>() / size_of::<*mut i8>()) as i32)
         } else {
-            mode_index(mode)
+            mode_index(std::ffi::CStr::from_ptr(mode))
         });
         copy_panel(h, changes, base, panel);
         drop(base);
@@ -2503,7 +2239,7 @@ unsafe fn render_dialog(cmd: i32) {
                 null_mut::<c_void>(),
                 ensure(plan(), c"rendering".as_ptr().cast_mut(), OBJECT),
                 look,
-                mode_index(text(look, c"technique".as_ptr().cast_mut())),
+                mode_index(PlanRef::from_raw(look).text(c"technique")),
             );
             drop(look);
             edited = true;
@@ -3482,7 +3218,7 @@ pub unsafe extern "C" fn render_command(cmd: i32) -> bool {
         let mut i: i32 = 0;
         while (i < ((size_of::<[i32; 9]>() / size_of::<i32>()) as i32)) {
             if COMMANDS[i as usize] == cmd {
-                setstr(patch, c"technique".as_ptr().cast_mut(), MODES[i as usize]);
+                PlanEdit::from_raw(patch).set_text(c"technique", MODES[i as usize]);
             }
             i += 1;
         }
@@ -3499,7 +3235,7 @@ pub unsafe extern "C" fn render_command(cmd: i32) -> bool {
         );
     }
     if cmd == R_NEXT || cmd == R_PREV {
-        let mut i: i32 = mode_index(text(o, c"technique".as_ptr().cast_mut()));
+        let mut i: i32 = mode_index(PlanRef::from_raw(o).text(c"technique"));
         loop {
             {
                 i = ((i
@@ -3511,7 +3247,7 @@ pub unsafe extern "C" fn render_command(cmd: i32) -> bool {
                 break;
             }
         }
-        setstr(patch, c"technique".as_ptr().cast_mut(), MODES[i as usize]);
+        PlanEdit::from_raw(patch).set_text(c"technique", MODES[i as usize]);
     }
     {
         let mut i: i32 = 0;
