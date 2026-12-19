@@ -931,37 +931,6 @@ pub unsafe extern "C" fn visit_placement(cmd: i32, fields: *mut Json, changes: *
     unsafe { PropertySource::Placement(cmd).native_visit(fields, changes) }
 }
 
-unsafe fn lookup(p: *mut Json, group: *mut i8, index: i32, o: *mut Json) -> *mut Json {
-    if (*group) == 0 {
-        return null_mut::<Json>();
-    }
-    if strcmp(group, c"terrain".as_ptr().cast_mut()) == 0
-        || strcmp(group, c"foundation".as_ptr().cast_mut()) == 0
-    {
-        return get(p, group);
-    }
-    let mut list: *mut Json = get(p, group);
-    if list.is_null() {
-        list = get(get(p, c"terrain".as_ptr().cast_mut()), group);
-    }
-    let same: *mut Json = at(list, index);
-    if !same.is_null() && (is(same, c"id".as_ptr().cast_mut(), id(o)) as i32) != 0 {
-        return same;
-    }
-    if (automatic_room(o) as i32) != 0 && find_id(list, id(o)).is_null() {
-        let k: i32 = room_at(app().faces.as_ptr(), pt(o, c"at".as_ptr().cast_mut()));
-        if (k < 0 || !(*app().faces.get().room.offset(k as isize)).tag.is_null()) {
-            return null_mut::<Json>();
-        }
-        return {
-            let value = push(list, copy(o));
-            (*app().faces.get().room.offset(k as isize)).tag = value;
-            value
-        };
-    }
-    return find_id(list, id(o));
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SourceRow {
     Stored,
@@ -1107,167 +1076,197 @@ fn legal(field: PlanRef<'_>, change: PlanRef<'_>) -> bool {
     }
 }
 
-// A copy prevents rejected changes from leaving partial edits, even for tools
-// that move attached walls, regenerate a roof, or edit several nested objects.
+/// A private trial resolves stored rows by ID, preferring their original
+/// slots. Temporary markers and generated members carry independent data.
+struct TrialTarget {
+    group: &'static CStr,
+    index: i32,
+    id: CString,
+    curve: CString,
+    detached: Option<json::Owned>,
+}
 
-unsafe fn visit_selection(
-    fields: *mut Json,
-    changes: *mut Json,
-    retained: *mut *mut Json,
-) -> *mut Json {
-    if !editor_available() || visiting_specs() {
-        return null_mut();
+impl TrialTarget {
+    fn capture(item: PropertyItem<'_>) -> Option<Self> {
+        let detached = match item.source {
+            SourceRow::Stored => None,
+            SourceRow::TemporaryRoom | SourceRow::FramingPreview => Some(item.row.duplicate()?),
+        };
+        let curve = if item.group == c"walls" {
+            item.row.field(c"curve").id()
+        } else {
+            c""
+        };
+        Some(Self {
+            group: item.group,
+            index: item.index,
+            id: item.row.id().to_owned(),
+            curve: curve.to_owned(),
+            detached,
+        })
     }
-    let n = selection_count();
-    if n == 0 {
-        return null_mut();
+
+    fn lookup<'a>(&self, drawing: PlanRef<'a>) -> PlanRef<'a> {
+        if matches!(self.group.to_bytes(), b"terrain" | b"foundation") {
+            return drawing.field(self.group);
+        }
+        let mut list = drawing.field(self.group);
+        if list.is_null() {
+            list = drawing.field(c"terrain").field(self.group);
+        }
+        let prior = list.at(self.index);
+        if prior.is(c"id", &self.id) {
+            prior
+        } else {
+            list.find_id(&self.id)
+        }
     }
-    let Some(mode) = VisitMode::from_fields(PlanRef::from_raw(fields), PlanRef::from_raw(changes))
-    else {
-        return null_mut();
+
+    /// # Safety
+    /// The exclusive model belongs to the innermost trial. The editor
+    /// owns its graph and has suspended the original selection stores.
+    unsafe fn resolve(&mut self, mut model: PlanEdit<'_>, collecting: bool) -> Option<*mut Json> {
+        if let Some(detached) = self.detached.take() {
+            if self.group == c"framingMembers" {
+                if collecting {
+                    // The trial takes ownership. No writes to the original
+                    // preview can result from displaying its properties.
+                    if !app().preview_member.get().is_null() {
+                        return None;
+                    }
+                    let member = detached.into_raw();
+                    app().preview_member.set(member);
+                    return Some(member);
+                }
+                // SAFETY: the source is an independent member snapshot.
+                self.index = unsafe { retain_trial_member(&mut model, detached.view()) }?;
+                let row = model.view().field(self.group).at(self.index);
+                self.id = row.id().to_owned();
+                return (!row.is_null()).then_some(row.as_ptr().cast_mut());
+            }
+            if self.lookup(model.view()).is_null() {
+                // SAFETY: no views into the graph or model are live, and
+                // the new tag is owned by this trial until publication.
+                self.index = unsafe {
+                    bind_trial_room(&mut *app().faces.as_ptr(), &mut model, detached.view())
+                }?;
+            }
+        }
+        let row = self.lookup(model.view());
+        (!row.is_null()).then_some(row.as_ptr().cast_mut())
+    }
+}
+
+struct SelectionTrial {
+    model: json::Owned,
+    targets: Vec<TrialTarget>,
+    mode: VisitMode,
+}
+
+impl SelectionTrial {
+    fn replacements(&self) -> Vec<*mut Json> {
+        self.targets
+            .iter()
+            .map(|target| target.lookup(self.model.view()).as_ptr().cast_mut())
+            .collect()
+    }
+}
+
+/// # Safety
+/// A trial requires the editor thread and exclusive access to editor
+/// state. Its commands may change only the private drawing and selection.
+unsafe fn visit_selection(mode: VisitMode) -> Option<SelectionTrial> {
+    if !editor_available() || visiting_specs() || selection_count() == 0 {
+        return None;
+    }
+    let editor = app();
+    // Resolve every identity through its current owner before suspending
+    // the editor. No reference into the original plan survives this block.
+    let (mut model, mut targets) = unsafe {
+        let original = PlanRef::from_raw(plan());
+        let targets = selected_items(original, &editor)?
+            .into_iter()
+            .map(TrialTarget::capture)
+            .collect::<Option<Vec<_>>>()?;
+        (original.duplicate()?, targets)
     };
-    let _busy = EditorGuard::enter();
-    let original = plan();
-    let Some(mut owned_trial) = PlanRef::from_raw(original).duplicate() else {
-        return null_mut();
-    };
-    let trial = owned_trial.as_mut_ptr();
-    // SAFETY: the guard keeps the original resources suspended until the
-    // private copy and its temporary editor caches are no longer in use.
-    let saved = TrialDrawing::install(owned_trial.edit());
+    let first_group = targets.first()?.group;
     let mut curves = std::collections::HashSet::new();
-    app().faces.set(detect(trial, level_id()));
-    app().view.set(PLAN_VIEW);
-    reset_wiring();
     let pass = Rc::new(Visit {
         mode,
         materials: Some(MaterialLists::default()),
         ..Default::default()
     });
-    // The editor snapshot also restores the original drawing on early exit.
-    let Some(registration) = Registration::enter(&pass) else {
-        return null_mut();
-    };
-    let collecting = pass.mode.collecting();
-    let first_group: *mut i8 =
-        if saved.original().sel.get() == saved.original().preview_member.get() {
-            c"framingMembers".as_ptr().cast_mut()
-        } else {
-            entity_group(original, saved.original().sel.get())
-        };
     {
-        let mut i: i32 = 0;
-        'cycle1: while i < n && !pass.failed.get() {
-            {
-                let before: *mut Json = if i != 0 {
-                    saved.original().selection_at(i)
-                } else {
-                    saved.original().sel.get()
-                };
-                let mut index: i32 = -1i32;
-                let live: bool = before == saved.original().preview_member.get();
-                let group: *mut i8 = if (live as i32) != 0 {
-                    c"framingMembers".as_ptr().cast_mut()
-                } else {
-                    entity_position(original, before, &raw mut index)
-                };
-                if collecting
-                    && i != 0
-                    && (pass.mode.no_fields() || !(strcmp(group, first_group) == 0))
-                {
-                    pass.mode.clear_fields();
-                    break 'cycle1;
-                }
-                let curve: *mut i8 = if strcmp(group, c"walls".as_ptr().cast_mut()) == 0 {
-                    id(get(before, c"curve".as_ptr().cast_mut()))
-                } else {
-                    c"".as_ptr().cast_mut()
-                };
-                if *curve != 0 && !curves.insert(std::ffi::CStr::from_ptr(curve).to_owned()) {
-                    i += 1;
-                    continue 'cycle1;
-                }
-                let mut o: *mut Json = null_mut::<Json>();
-                if (live as i32) != 0 && !collecting {
-                    let mut m: Timber = Timber::default();
-                    o = null_mut::<Json>();
-                    if (read_timber(trial, before, &raw mut m) as i32) != 0 && !m.parent.is_null() {
-                        m.source = null_mut::<Json>();
-                        o = retain_timber(trial, &raw mut m);
+        // SAFETY: the drawing is detached and the guard drops all trial
+        // resources before the drawing is returned, including on failure.
+        let mut trial = unsafe { TrialDrawing::install(model.edit()) };
+        editor.faces.set(unsafe { detect(plan(), level_id()) });
+        editor.view.set(PLAN_VIEW);
+        reset_wiring();
+        let _registration = Registration::enter(&pass)?;
+        let collecting = pass.mode.collecting();
+        for (i, target) in targets.iter_mut().enumerate() {
+            if collecting && i != 0 && (pass.mode.no_fields() || target.group != first_group) {
+                pass.mode.clear_fields();
+                break;
+            }
+            if !target.curve.is_empty() && !curves.insert(target.curve.clone()) {
+                continue;
+            }
+            // SAFETY: the model edit ends before dispatching any property
+            // code. The resulting identity is resolved again after edits.
+            let item = unsafe { target.resolve(trial.edit(), collecting) }?;
+            unsafe { select_one(item) };
+            pass.first.set(i == 0);
+            pass.visited.set(false);
+            pass.applied.set(false);
+            if let Some(layer) = pass.mode.layer() {
+                // SAFETY: layer names are visit-owned and no item may be
+                // removed during these synchronous map updates.
+                unsafe {
+                    if !target.curve.is_empty() {
+                        select_curve(item);
                     }
-                    if !retained.is_null() {
-                        (*retained) = o;
+                    for index in 0..selection_count() {
+                        assign_layer(selected_at(index), layer.as_ptr().cast_mut());
                     }
-                } else {
-                    o = if (live as i32) != 0 {
-                        before
-                    } else {
-                        lookup(trial, group, index, before)
-                    };
-                }
-                if o.is_null() {
-                    pass.failed.set(true);
-                    break 'cycle1;
-                }
-                select_one(o);
-                pass.first.set(i == 0);
-                pass.visited.set(false);
-                pass.applied.set(false);
-                if let Some(layer) = pass.mode.layer() {
-                    if (*curve) != 0 {
-                        select_curve(o);
-                    }
-                    {
-                        let mut j: i32 = 0;
-                        while j < selection_count() {
-                            assign_layer(selected_at(j), layer.as_ptr().cast_mut());
-                            j += 1;
-                        }
-                    }
-                    select_one(o);
-                }
-                if pass.mode.needs_inspector() {
-                    single_properties(SPEC);
-                    if collecting && !pass.visited.get() {
-                        pass.mode.clear_fields();
-                    }
-                    if !collecting && (!pass.visited.get() || !pass.applied.get()) {
-                        pass.failed.set(true);
-                    }
+                    select_one(item);
                 }
             }
-            i += 1;
+            if pass.mode.needs_inspector() {
+                // SAFETY: the visit intercepts inspector commands before
+                // opening a modal window. No model borrows span dispatch.
+                unsafe { single_properties(SPEC) };
+                if pass.failed.get() {
+                    return None;
+                }
+                if collecting && !pass.visited.get() {
+                    pass.mode.clear_fields();
+                }
+                if !collecting && (!pass.visited.get() || !pass.applied.get()) {
+                    return None;
+                }
+            }
         }
     }
-    std::mem::drop(registration);
-    std::mem::drop(saved);
-    if pass.failed.get() {
-        return null_mut();
-    }
-    let Ok(pass) = Rc::try_unwrap(pass) else {
-        return null_mut();
-    };
-    if let Some(table) = pass.mode.into_table() {
-        if !PlanEdit::from_raw(fields).replace_contents(table) {
-            return null_mut();
-        }
-    }
-    owned_trial.into_raw()
+    let pass = Rc::try_unwrap(pass).ok()?;
+    Some(SelectionTrial {
+        model,
+        targets,
+        mode: pass.mode,
+    })
 }
 
 /// # Safety
 /// The editor owns the current drawing and selection for the entire pass.
 pub(crate) unsafe fn selected_fields() -> json::Owned {
-    let mut fields = json::Owned::empty_object();
-    if selection_count() == 0 || visiting_specs() {
-        return fields;
-    }
-    // SAFETY: this new table is independent of the private trial drawing.
-    let trial = unsafe { visit_selection(fields.as_mut_ptr(), null_mut(), null_mut()) };
-    if trial.is_null() {
+    // SAFETY: publication is delayed until the original editor is back.
+    let Some(mut fields) = (unsafe { visit_selection(VisitMode::default()) })
+        .and_then(|trial| trial.mode.into_table())
+    else {
         return json::Owned::empty_object();
-    }
-    unsafe { drop(trial) };
+    };
     // SAFETY: the trial has restored the original drawing, including the
     // two temporary stores. No window calls occur while the views are live.
     let (drawing, library) = unsafe {
@@ -1323,7 +1322,9 @@ pub unsafe extern "C" fn spec_model(fields: *mut Json, changes: *mut Json) -> *m
         }
     }
     let result: *mut Json = if count(edits) != 0 {
-        visit_selection(fields, edits, null_mut::<*mut Json>())
+        property_changes(PlanRef::from_raw(fields), PlanRef::from_raw(edits))
+            .and_then(|edits| visit_selection(VisitMode::Apply(edits)))
+            .map_or(null_mut(), |trial| trial.model.into_raw())
     } else {
         copy(plan())
     };
@@ -1468,11 +1469,13 @@ unsafe fn apply_edits(fields: *mut Json, changes: *mut Json) -> bool {
     if (foundation as i32) != 0 && !foundation_switch_allowed(plan(), changes) {
         return false;
     }
-    let mut retained: *mut Json = null_mut::<Json>();
-    let trial: *mut Json = visit_selection(fields, changes, &raw mut retained);
-    if trial.is_null() {
+    let Some(edits) = property_changes(PlanRef::from_raw(fields), PlanRef::from_raw(changes))
+    else {
         return false;
-    }
+    };
+    let Some(result) = visit_selection(VisitMode::Apply(edits)) else {
+        return false;
+    };
     if roof_lock {
         snprintf(
             &raw mut (*app().roof_preset.as_ptr()).lock as *mut i8,
@@ -1484,17 +1487,8 @@ unsafe fn apply_edits(fields: *mut Json, changes: *mut Json) -> bool {
     let old: *mut Json = plan();
     // Selecting the first replacement clears the rest of the old selection.
     // Resolve every item against the trial plan before changing any selection.
-    let mut replacements = Vec::with_capacity(selection_count() as usize);
-    for i in 0..selection_count() {
-        let before = selected_at(i);
-        let mut index = 0;
-        let group = entity_position(old, before, &raw mut index);
-        replacements.push(if before == app().preview_member.get() {
-            retained
-        } else {
-            lookup(trial, group, index, before)
-        });
-    }
+    let replacements = result.replacements();
+    let trial = result.model.into_raw();
     if let Some((&first, others)) = replacements.split_first() {
         select_one(first);
         for &item in others {
@@ -1884,4 +1878,31 @@ fn layer_field_only_reads_items_from_known_selection_owners() {
     assert!(row.flag(c"mixed"));
     assert_eq!(row.field(c"items").at(0).id(), c"");
     assert_eq!(row.field(c"items").at(1).id(), c"user:red");
+}
+
+#[test]
+fn trial_targets_follow_moved_rows_without_using_a_removed_slot() {
+    let drawing = json::Owned::from_bytes(
+        br#"{"walls":[{"id":"a"},{"id":"b"}],"terrain":{"points":[{"id":"p"}]}}"#,
+    )
+    .unwrap();
+    let mut model = drawing.view().duplicate().unwrap();
+    let capture = |row: PlanRef<'_>| {
+        let item = PropertyItem::resolve(
+            drawing.view(),
+            PlanRef::empty(),
+            PlanRef::empty(),
+            row.as_ptr().cast_mut(),
+        )
+        .unwrap();
+        TrialTarget::capture(item).unwrap()
+    };
+    let wall = capture(drawing.view().field(c"walls").at(1));
+    let point = capture(drawing.view().field(c"terrain").field(c"points").at(0));
+    std::mem::drop(drawing);
+    assert_eq!(point.lookup(model.view()).id(), c"p");
+    model.edit().field(c"walls").remove(0);
+    assert_eq!(wall.lookup(model.view()).id(), c"b");
+    model.edit().field(c"walls").at(0).set_text(c"id", c"new");
+    assert!(wall.lookup(model.view()).is_null());
 }

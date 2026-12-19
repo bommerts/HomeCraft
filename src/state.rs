@@ -430,15 +430,15 @@ impl Drop for EditorSnapshot {
 #[must_use]
 pub(crate) struct TrialDrawing<'a> {
     saved: EditorSnapshot,
-    _model: PlanEdit<'a>,
+    model: PlanEdit<'a>,
 }
 
 impl<'a> TrialDrawing<'a> {
     /// # Safety
     /// Run on the editor thread with a detached model and keep the original
     /// drawing and its resources alive. Nested bindings must unwind in order.
-    /// Only trial-owned caches and an owned detect result may be left in
-    /// the editor. A borrowed graph must be removed before this guard drops.
+    /// Leave only trial-owned caches, temporary room and member roots, and
+    /// an owned detect result. Remove borrowed graphs before the guard drops.
     pub(crate) unsafe fn install(mut model: PlanEdit<'a>) -> Self {
         let saved = unsafe { EditorSnapshot::save() };
         let editor = app();
@@ -449,10 +449,20 @@ impl<'a> TrialDrawing<'a> {
             doc
         });
         editor.faces.set(Faces::default());
-        Self {
-            saved,
-            _model: model,
-        }
+        // The saved editor remains the owner of both temporary stores.
+        // A trial may clear or replace its own without touching either one.
+        editor.room_refs.set(null_mut());
+        editor.preview_member.set(null_mut());
+        editor.picked_owner.set(null_mut());
+        unsafe { select_one(null_mut()) };
+        Self { saved, model }
+    }
+
+    /// # Safety
+    /// This must be the active, innermost trial. No editor callbacks or
+    /// other model access may overlap this short, exclusive edit.
+    pub(crate) unsafe fn edit(&mut self) -> PlanEdit<'_> {
+        self.model.reborrow()
     }
 
     pub(crate) fn original(&self) -> &App {
@@ -472,6 +482,8 @@ impl Drop for TrialDrawing<'_> {
         // The saved editor is restored immediately after this cleanup.
         unsafe {
             free_faces(editor.faces.as_ptr());
+            drop(editor.room_refs.take());
+            drop(editor.preview_member.take());
             terrain_forget(editor.doc.as_ptr());
             drop(cache);
         }
@@ -562,6 +574,51 @@ mod tests {
         assert_eq!(app().doc.get().terrain_cache, original.terrain_cache);
         assert_eq!(app().doc.get().schedule_cache, original.schedule_cache);
         assert!(!editor_busy());
+    }
+
+    #[test]
+    fn failed_nested_preview_restores_every_temporary_selection_owner() {
+        let editor = app();
+        let mut model = json::Owned::empty_object();
+        let mut rooms = json::Owned::empty_object();
+        let mut frame = json::Owned::empty_object();
+        // SAFETY: only this test uses its thread's editor. The outer stores
+        // outlive all snapshots, and each trial receives separate roots.
+        unsafe {
+            let _reset = EditorSnapshot::save();
+            editor.room_refs.set(rooms.as_mut_ptr());
+            editor.preview_member.set(frame.as_mut_ptr());
+            editor.picked_owner.set(frame.as_mut_ptr());
+            select_one(frame.as_mut_ptr());
+            {
+                let _first = TrialDrawing::install(model.edit());
+                assert!(editor.room_refs.get().is_null() && editor.preview_member.get().is_null());
+                assert!(editor.picked_owner.get().is_null() && selected_at(0).is_null());
+                let temp = json::Owned::empty_object().into_raw();
+                editor.room_refs.set(temp);
+                let old = json::Owned::text(c"frame").into_raw();
+                editor.preview_member.set(old);
+                select_one(old);
+                let stopped = std::panic::catch_unwind(|| {
+                    let mut inner = json::Owned::empty_object();
+                    let _second = TrialDrawing::install(inner.edit());
+                    assert!(app().preview_member.get().is_null());
+                    app()
+                        .preview_member
+                        .set(json::Owned::text(c"different").into_raw());
+                    app().room_refs.set(json::Owned::empty_object().into_raw());
+                    panic!("stop");
+                });
+                assert_eq!(stopped.unwrap_err().downcast_ref::<&str>(), Some(&"stop"));
+                assert_eq!(editor.room_refs.get(), temp);
+                assert_eq!(editor.preview_member.get(), old);
+                assert_eq!(PlanRef::from_raw(selected_at(0)).as_text(), c"frame");
+            }
+            assert_eq!(editor.room_refs.get(), rooms.as_mut_ptr());
+            assert_eq!(editor.preview_member.get(), frame.as_mut_ptr());
+            assert_eq!(editor.picked_owner.get(), frame.as_mut_ptr());
+            assert_eq!(selected_at(0), frame.as_mut_ptr());
+        }
     }
 
     #[test]

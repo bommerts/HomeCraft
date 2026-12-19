@@ -1705,6 +1705,46 @@ fn ensure_room_row(
 }
 
 /// # Safety
+/// The graph owns a writable array of n rooms. No other room views or
+/// native writes may overlap the returned borrow.
+unsafe fn writable_room(graph: &mut Faces, index: i32) -> Option<&mut Room> {
+    let index = usize::try_from(index).ok()?;
+    if graph.room.is_null() || index >= usize::try_from(graph.n).ok()? {
+        return None;
+    }
+    // SAFETY: the checked slot is exclusively borrowed from this graph.
+    Some(unsafe { &mut *graph.room.add(index) })
+}
+
+/// # Safety
+/// The graph belongs to the current private drawing. The caller grants
+/// exclusive access to both, with no other views of the graph's rooms.
+pub(crate) unsafe fn bind_trial_room(
+    graph: &mut Faces,
+    drawing: &mut PlanEdit<'_>,
+    temporary: PlanRef<'_>,
+) -> Option<i32> {
+    if temporary.is_null() {
+        return None;
+    }
+    // SAFETY: finish reading the contours before taking the writable slot.
+    let index = unsafe { FaceView::from_raw(graph) }.room_at(temporary.point(c"at"));
+    let room = unsafe { writable_room(graph, index) }?;
+    if !room.tag.is_null() {
+        return None;
+    }
+    // Use the original marker coordinates, even when they differ from
+    // the detected room's suggested label position.
+    let mut tags = drawing.field(c"roomTags");
+    let slot = tags.view().count();
+    if !tags.append_owned(temporary.duplicate()?) {
+        return None;
+    }
+    room.tag = tags.at(slot).as_mut_ptr();
+    Some(slot)
+}
+
+/// # Safety
 /// The graph owns a writable array of n rooms. The supplied edit is
 /// exclusive. No FaceView or tag reference can overlap the write.
 pub(crate) unsafe fn bind_room(
@@ -1713,15 +1753,8 @@ pub(crate) unsafe fn bind_room(
     level: &CStr,
     drawing: &mut PlanEdit,
 ) -> Option<i32> {
-    if faces.is_null() || index < 0 {
-        return None;
-    }
-    let graph = unsafe { &mut *faces };
-    if graph.room.is_null() || index >= graph.n {
-        return None;
-    }
-    // SAFETY: the index was checked against the live allocation.
-    let room = unsafe { &mut *graph.room.add(index as usize) };
+    // SAFETY: the caller owns the entire graph and supplied room array.
+    let room = unsafe { writable_room(faces.as_mut()?, index) }?;
     let active = std::ptr::eq(faces, app().faces.as_ptr())
         && drawing.view().field(c"levels").at(app().level.get()).id() == level;
     let temporary = if active && room.tag.is_null() {
@@ -6224,6 +6257,39 @@ mod tests {
 
     fn rectangle() -> Vec<V> {
         vec![v(0.0, 0.0), v(120.0, 0.0), v(120.0, 96.0), v(0.0, 96.0)]
+    }
+
+    #[test]
+    fn trial_room_keeps_the_original_marker_and_cannot_replace_a_bound_tag() {
+        let mut outline = rectangle();
+        let mut edges = [0, 2, 4, 6];
+        let mut place = room(&mut outline, &mut edges);
+        let mut graph = Faces {
+            room: &mut place,
+            n: 1,
+            ..Faces::default()
+        };
+        let source = json::Owned::from_bytes(br#"{"id":"original","at":{"x":30,"y":27}}"#).unwrap();
+        let mut plan = json::Owned::from_bytes(br#"{"roomTags":[]}"#).unwrap();
+        // SAFETY: all the room and contour storage is held locally. Only
+        // these calls have writable access to it and to the drawing.
+        unsafe {
+            assert!(writable_room(&mut graph, -1).is_none());
+            assert!(writable_room(&mut graph, 1).is_none());
+            assert_eq!(
+                bind_trial_room(&mut graph, &mut plan.edit(), source.view()),
+                Some(0)
+            );
+            assert_eq!(
+                bind_trial_room(&mut graph, &mut plan.edit(), source.view()),
+                None
+            );
+        }
+        let stored = plan.view().field(c"roomTags").at(0);
+        assert!(stored.same_value(source.view()));
+        assert!(!stored.same_node(source.view()));
+        assert_eq!(stored.as_ptr(), place.tag);
+        assert_eq!(plan.view().field(c"roomTags").count(), 1);
     }
 
     #[test]

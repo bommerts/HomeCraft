@@ -1055,7 +1055,6 @@ unsafe fn paint_preview(view: SpecPreview, dc: *mut c_void, r: tagRECT) -> bool 
     // SAFETY: the trial guard suspends the live editor and releases any
     // caches allocated by a camera or plan fallback before restoring it.
     let _trial = unsafe { TrialDrawing::install(PlanEdit::from_raw(view.plan)) };
-    select_one(null_mut());
     let editor = app();
     editor.printing.set(true);
     editor.width.set(w);

@@ -1704,6 +1704,19 @@ impl RetainMember {
 }
 
 /// # Safety
+/// Generation must have the current editor's live catalog and scene
+/// context. The preview is an independent copy outside the trial drawing.
+pub(crate) unsafe fn retain_trial_member(
+    plan: &mut PlanEdit<'_>,
+    preview: PlanRef<'_>,
+) -> Option<i32> {
+    let request = RetainMember::new(&FrameMember::read(plan.view(), preview)?);
+    // SAFETY: the request owns its role and resolves its parent through
+    // the same drawing before generating the assembly.
+    unsafe { request.resolve(plan) }
+}
+
+/// # Safety
 /// The timber and its optional role are readable. The drawing is editable
 /// in the active scene context and existing source links stay caller-owned.
 #[no_mangle]
