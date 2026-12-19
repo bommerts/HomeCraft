@@ -852,7 +852,8 @@ struct InspectorState {
     updating: Cell<bool>,
     quiet: Cell<bool>,
     pitch_degrees: Cell<bool>,
-    preview: RefCell<SpecPreview>,
+    preview: RefCell<ModelPreview>,
+    painting: Cell<bool>,
     samples: RefCell<Rc<Samples>>,
     pane: Cell<*mut c_void>,
     last: Cell<V>,
@@ -901,6 +902,7 @@ impl InspectorState {
             quiet: Cell::new(false),
             pitch_degrees: Cell::new(false),
             preview: RefCell::default(),
+            painting: Cell::new(false),
             samples: RefCell::default(),
             pane: Cell::default(),
             last: Cell::default(),
@@ -955,10 +957,18 @@ impl InspectorState {
     /// field. Allow dependent controls to refresh, but never collect a
     /// partially updated page or edit a model while its preview is drawing.
     fn enter(&self) -> Option<TemporaryCell<'_, bool>> {
-        if self.closed.get() || self.dispatching.get() || self.preview.try_borrow().is_err() {
+        if self.closed.get()
+            || self.dispatching.get()
+            || self.painting.get()
+            || self.preview.try_borrow().is_err()
+        {
             return None;
         }
         Some(TemporaryCell::new(&self.dispatching, true))
+    }
+
+    fn preview_view(&self) -> SpecPreview {
+        self.preview.borrow().view
     }
 
     fn visible(&self, slot: i32) -> Option<Setting> {
@@ -1182,9 +1192,6 @@ pub(crate) fn inspector_number_default(
 impl Drop for InspectorState {
     fn drop(&mut self) {
         self.close();
-        // SAFETY: the last owner is on the original thread. The preview
-        // holds the only remaining ownership of its two temporary trees.
-        unsafe { preview_dispose(self.preview.get_mut()) };
     }
 }
 
@@ -1454,22 +1461,22 @@ mod choice_tests {
     }
 }
 
-unsafe fn field_length(data: *mut u16, cap: i32, number0: f64) {
-    let mut buf: [i8; 64] = [0; 64];
-    let fraction: i32 = if NUMBER_FORMAT.get().fraction != 0 {
-        NUMBER_FORMAT.get().fraction
+fn field_length(buffer: &mut [u16], value: f64, drawing: PlanRef) {
+    let format = NUMBER_FORMAT.get();
+    let (fraction, places) = display_precision(drawing);
+    let unit = if format.units < 0 {
+        plan_units(drawing)
     } else {
-        plan_fraction(plan())
+        format.units
     };
-    let decimals: i32 = plan_decimals(plan());
-    format_measurement(
-        &raw mut buf as *mut i8,
-        number0,
-        field_units(),
-        fraction,
-        decimals,
-    );
-    wide(data, cap, &raw mut buf as *mut i8);
+    let fraction = if format.fraction != 0 {
+        format.fraction
+    } else {
+        fraction
+    };
+    let text = measurement_text(value, unit, fraction, places);
+    let label = CString::new(text.as_bytes()).unwrap_or_default();
+    write_wide(buffer, &label);
 }
 
 unsafe fn fill_control(input: *mut c_void, state: &InspectorState, slot: i32, f: Setting) {
@@ -1618,11 +1625,7 @@ unsafe fn fill_control(input: *mut c_void, state: &InspectorState, slot: i32, f:
             );
             write_wide(&mut data, fixed_cstr(&length0));
         } else if f.type_ == DISTANCE || f.type_ == POSITIVE {
-            field_length(
-                &raw mut data as *mut u16,
-                ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-                number0,
-            );
+            field_length(&mut data, number0, PlanRef::from_raw(plan()));
         } else if f.type_ == ROOF_PITCH && (state.pitch_degrees.get() as i32) != 0 {
             let degrees: f64 = (atan(number0 / 12.0f64) * 180.0f64) / 3.141592653589793f64;
             if NUMBER_FORMAT.get().dms {
@@ -2417,7 +2420,18 @@ fn is_flat(preview: &SpecPreview, material: bool) -> bool {
 fn flat_preview(s: &InspectorState) -> bool {
     s.preview
         .try_borrow()
-        .is_ok_and(|v| is_flat(&v, s.options.material))
+        .is_ok_and(|v| is_flat(&v.view, s.options.material))
+}
+
+fn section_page(page: &[u16]) -> bool {
+    let pages: [&[u16]; 3] = [
+        wide_str!("Structure"),
+        wide_str!("Ceiling"),
+        wide_str!("Tray and coffers"),
+    ];
+    pages
+        .iter()
+        .any(|name| wide_content(name) == wide_content(page))
 }
 
 unsafe fn page_preview(h: *mut c_void, s: &InspectorState) {
@@ -2425,157 +2439,164 @@ unsafe fn page_preview(h: *mut c_void, s: &InspectorState) {
         InvalidateRect(s.pane.get(), null_mut::<tagRECT>(), 0);
         return;
     }
-    if !s.preview.borrow().room.valid || s.page.get() < 0 {
+    if !s.preview_view().room.valid || s.page.get() < 0 {
         return;
     }
-    let Some(field) = s.visible(0) else { return };
-    let page = field.page;
-    let section: bool = wcscmp(page, wide_ptr!("Structure")) == 0
-        || wcscmp(page, wide_ptr!("Ceiling")) == 0
-        || wcscmp(page, wide_ptr!("Tray and coffers")) == 0;
-    if (section as i32) != ((s.preview.borrow().technique == 4) as i32) {
-        s.preview.borrow_mut().technique = if (section as i32) != 0 {
+    let Some(field) = s.visible(0) else {
+        return;
+    };
+    // SAFETY: this page name belongs to the active inspector. The
+    // navigation caption can have a continuation number appended.
+    let section = section_page(unsafe { wide_units(field.page) });
+    if (section as i32) != ((s.preview_view().technique == 4) as i32) {
+        s.preview.borrow_mut().view.technique = if (section as i32) != 0 {
             4
         } else {
             LAST_TECHNIQUE.get()
         };
-        preview_reset(&mut *s.preview.borrow_mut());
+        s.preview.borrow_mut().reset();
         SendDlgItemMessageW(
             h,
             PREVIEW_MODE,
             334u32,
-            s.preview.borrow().technique as u64,
+            s.preview_view().technique as u64,
             0i64,
         );
     }
     SetTimer(h, PREVIEW_TIMER as u64, 1u32, None);
 }
 
+fn room_toggle(key: &CStr, tag: PlanRef) -> Option<bool> {
+    let ceiling = tag.field(c"ceiling");
+    Some(match key.to_bytes() {
+        b"_resetCeilingFinish" => !ceiling.has(c"finish"),
+        b"_resetFinish" => !tag.field(c"structure").has(c"floorFinish"),
+        b"followHeight" => !ceiling.has(c"height"),
+        b"_flat" => !matches!(
+            ceiling.text(c"type").to_bytes(),
+            b"vaulted" | b"cathedral" | b"none"
+        ),
+        b"ceiling.followRoof" => ceiling.option(c"followRoof", true),
+        _ => return None,
+    })
+}
+
+fn section_length(key: &CStr, d: RoomSection) -> Option<f64> {
+    Some(match key.to_bytes() {
+        b"_rough" => d.ceiling - d.floor + d.floor_finish,
+        b"_finished" => d.ceiling - d.floor - d.finish,
+        b"_ceilingElevation" => d.base + d.ceiling,
+        b"_floorElevation" => d.base + d.floor,
+        b"structure.floorOffset" => d.floor,
+        b"structure.floorFinish" => d.floor_finish,
+        b"ceiling.height" => d.ceiling,
+        b"ceiling.finish" => d.finish,
+        _ => return None,
+    })
+}
+
+fn set_room_heights(mut edits: PlanEdit, ceiling: PlanRef, d: RoomSection) {
+    let keys = [c"_rough", c"_finished", c"_ceilingElevation"];
+    if keys.iter().any(|key| edits.view().has(key)) {
+        edits.set_number(c"ceiling.height", ceiling.number(c"height", d.ceiling));
+        for key in keys {
+            edits.unset(key);
+        }
+    }
+    if edits.view().has(c"_floorElevation") {
+        edits.set_number(c"structure.floorOffset", d.floor);
+        edits.unset(c"_floorElevation");
+    }
+}
+
+/// # Safety
+/// Inspector fields and controls belong to this live dispatch. Copy the
+/// room first, then release all borrows before sending Windows messages.
 unsafe fn refresh_room_fields(h: *mut c_void, s: &InspectorState) {
-    let d: RoomSection = s.preview.borrow().room;
+    let d = s.preview_view().room;
     if !d.valid
         || !s.options.mixed.is_null()
-        || get(s.schema(), c"_rough".as_ptr().cast_mut()).is_null()
+        || !unsafe { PlanRef::from_raw(s.schema()) }.has(c"_rough")
     {
         return;
     }
-    let edits: *mut Json = s.changes();
-    let t: *mut Json = find_id(
-        get(s.preview.borrow().plan, c"roomTags".as_ptr().cast_mut()),
-        id(app().sel.get()),
-    );
-    let c: *mut Json = get(t, c"ceiling".as_ptr().cast_mut());
-    if !get(edits, c"_rough".as_ptr().cast_mut()).is_null()
-        || !get(edits, c"_finished".as_ptr().cast_mut()).is_null()
-        || !get(edits, c"_ceilingElevation".as_ptr().cast_mut()).is_null()
-    {
-        setnum(
-            edits,
-            c"ceiling.height".as_ptr().cast_mut(),
-            number(c, c"height".as_ptr().cast_mut(), d.ceiling),
-        );
-        unset(edits, c"_rough".as_ptr().cast_mut());
-        unset(edits, c"_finished".as_ptr().cast_mut());
-        unset(edits, c"_ceilingElevation".as_ptr().cast_mut());
-    }
-    if !get(edits, c"_floorElevation".as_ptr().cast_mut()).is_null() {
-        setnum(edits, c"structure.floorOffset".as_ptr().cast_mut(), d.floor);
-        unset(edits, c"_floorElevation".as_ptr().cast_mut());
-    }
+    let room = {
+        let (drawing, temporary) = unsafe {
+            (
+                PlanRef::from_raw(plan()),
+                PlanRef::from_raw(app().room_refs.get()),
+            )
+        };
+        let key = app().sel.get();
+        let row = drawing.field(c"roomTags").resolve_child(key);
+        let row = if row.is_null() {
+            temporary.field(c"roomTags").resolve_child(key)
+        } else {
+            row
+        };
+        s.preview.borrow().room(row.id())
+    };
+    let tag = room.as_ref().map_or(PlanRef::empty(), json::Owned::view);
+    let ceiling = tag.field(c"ceiling");
+    set_room_heights(s.changes.borrow_mut().edit(), ceiling, d);
     let _updating = TemporaryCell::new(&s.updating, true);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < s.n.get() {
-            {
-                let Some(f) = s.visible(i) else { return };
-                let key: *mut i8 = f.path;
-                let field0: *mut c_void = GetDlgItem(h, FIELD_ID + i);
-                if f.type_ == CHECK_BOX {
-                    let mut state: bool = false;
-                    if strcmp(key, c"_resetCeilingFinish".as_ptr().cast_mut()) == 0 {
-                        state = get(c, c"finish".as_ptr().cast_mut()).is_null();
-                    } else if strcmp(key, c"_resetFinish".as_ptr().cast_mut()) == 0 {
-                        state = property(t, c"structure.floorFinish".as_ptr().cast_mut()).is_null();
-                    } else if strcmp(key, c"followHeight".as_ptr().cast_mut()) == 0 {
-                        state = get(c, c"height".as_ptr().cast_mut()).is_null();
-                    } else if strcmp(key, c"_flat".as_ptr().cast_mut()) == 0 {
-                        state =
-                            !is(
-                                c,
-                                c"type".as_ptr().cast_mut(),
-                                c"vaulted".as_ptr().cast_mut(),
-                            ) && !is(
-                                c,
-                                c"type".as_ptr().cast_mut(),
-                                c"cathedral".as_ptr().cast_mut(),
-                            ) && !is(c, c"type".as_ptr().cast_mut(), c"none".as_ptr().cast_mut());
-                    } else if strcmp(key, c"ceiling.followRoof".as_ptr().cast_mut()) == 0 {
-                        state = option(c, c"followRoof".as_ptr().cast_mut(), true);
-                    } else {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
+    for i in 0..s.n.get() {
+        if s.closed.get() {
+            return;
+        }
+        let Some(f) = s.visible(i) else {
+            return;
+        };
+        let Some(original) = s.original.get(i as usize) else {
+            return;
+        };
+        let field = unsafe { GetDlgItem(h, FIELD_ID + i) };
+        if field.is_null() || f.path.is_null() {
+            continue;
+        }
+        // SAFETY: the registered inspector owns this field path.
+        let key = unsafe { CStr::from_ptr(f.path) };
+        if f.type_ == CHECK_BOX {
+            let Some(state) = room_toggle(key, tag) else {
+                continue;
+            };
+            original.set(i32::from(state));
+            unsafe {
+                SendMessageW(field, 241, u64::from(state), 0);
+            }
+        } else if key == c"ceiling.type" {
+            let shape = match ceiling.text(c"type") {
+                t if t.is_empty() => c"flat",
+                t => t,
+            };
+            let choices = unsafe { Choices::for_setting(&f) };
+            let mut value = [0; 32];
+            let mut title = [0; 256];
+            let mut j = 0;
+            while choices.write(j, &mut value, &mut title) {
+                if fixed_cstr(&value) == shape {
+                    original.set(j);
+                    unsafe {
+                        SendMessageW(field, 334, j as u64, 0);
                     }
-                    s.original[i as usize].set(if (state as i32) != 0 { 1 } else { 0 });
-                    SendMessageW(field0, 241u32, s.original[i as usize].get() as u64, 0i64);
-                } else if strcmp(key, c"ceiling.type".as_ptr().cast_mut()) == 0 {
-                    let mut option0: [i8; 32] = [0; 32];
-                    let mut title: [u16; 256] = [0; 256];
-                    {
-                        let mut j: i32 = 0;
-                        'cycle2: while Choices::for_setting(&f).write(j, &mut option0, &mut title) {
-                            if strcmp(
-                                &raw mut option0 as *mut i8,
-                                if (*text(c, c"type".as_ptr().cast_mut()) as i32) != 0 {
-                                    text(c, c"type".as_ptr().cast_mut())
-                                } else {
-                                    c"flat".as_ptr().cast_mut()
-                                },
-                            ) == 0
-                            {
-                                s.original[i as usize].set(j);
-                                SendMessageW(field0, 334u32, j as u64, 0i64);
-                                break 'cycle2;
-                            }
-                            j += 1;
-                        }
-                    }
-                } else if (f.type_ == DISTANCE || f.type_ == POSITIVE) && GetFocus() != field0 {
-                    let mut v0: f64 = 0.0;
-                    if strcmp(key, c"_rough".as_ptr().cast_mut()) == 0 {
-                        v0 = (d.ceiling - d.floor) + d.floor_finish;
-                    } else if strcmp(key, c"_finished".as_ptr().cast_mut()) == 0 {
-                        v0 = d.ceiling - d.floor - d.finish;
-                    } else if strcmp(key, c"_ceilingElevation".as_ptr().cast_mut()) == 0 {
-                        v0 = d.base + d.ceiling;
-                    } else if strcmp(key, c"_floorElevation".as_ptr().cast_mut()) == 0 {
-                        v0 = d.base + d.floor;
-                    } else if strcmp(key, c"structure.floorOffset".as_ptr().cast_mut()) == 0 {
-                        v0 = d.floor;
-                    } else if strcmp(key, c"structure.floorFinish".as_ptr().cast_mut()) == 0 {
-                        v0 = d.floor_finish;
-                    } else if strcmp(key, c"ceiling.height".as_ptr().cast_mut()) == 0 {
-                        v0 = d.ceiling;
-                    } else if strcmp(key, c"ceiling.finish".as_ptr().cast_mut()) == 0 {
-                        v0 = d.finish;
-                    } else {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    let mut buf: [u16; 64] = [0; 64];
-                    field_length(
-                        &raw mut buf as *mut u16,
-                        ((size_of::<[u16; 64]>() / size_of::<u16>()) as i32),
-                        v0,
-                    );
-                    SetWindowTextW(field0, &raw mut buf as *mut u16);
-                    SendMessageW(field0, 185u32, 0u64, 0i64);
+                    break;
+                }
+                j += 1;
+            }
+        } else if matches!(f.type_, DISTANCE | POSITIVE) && unsafe { GetFocus() } != field {
+            let Some(value) = section_length(key, d) else {
+                continue;
+            };
+            let mut label = [0u16; 64];
+            field_length(&mut label, value, unsafe { PlanRef::from_raw(plan()) });
+            unsafe {
+                SetWindowTextW(field, label.as_mut_ptr());
+            }
+            if !s.closed.get() {
+                unsafe {
+                    SendMessageW(field, 185, 0, 0);
                 }
             }
-            i += 1;
         }
     }
 }
@@ -2593,16 +2614,24 @@ unsafe fn update_preview(h: *mut c_void, s: &InspectorState) {
         InvalidateRect(s.pane.get(), null_mut::<tagRECT>(), 0);
         return;
     }
-    let draft: *mut Json = spec_model(s.schema(), s.changes());
-    if draft.is_null() {
+    // SAFETY: spec_model releases a fresh trial root to the caller.
+    let Some(draft) = (unsafe { json::Owned::take_root(spec_model(s.schema(), s.changes())) })
+    else {
+        return;
+    };
+    if s.closed.get() {
         return;
     }
-    preview_model(&mut *s.preview.borrow_mut(), draft);
+    let frame = unsafe { ModelPreview::selected(draft, s.preview_view()) };
+    if s.closed.get() {
+        return;
+    }
+    s.preview.replace(frame);
     refresh_room_fields(h, s);
     EnableWindow(GetDlgItem(h, PREVIEW_ORBIT), !flat_preview(s) as i32);
     EnableWindow(
         GetDlgItem(h, PREVIEW_WEIGHT),
-        ((flat_preview(s) as i32) != 0 && s.preview.borrow().technique != 4) as i32,
+        ((flat_preview(s) as i32) != 0 && s.preview_view().technique != 4) as i32,
     );
     InvalidateRect(s.pane.get(), null_mut::<tagRECT>(), 0);
 }
@@ -2632,12 +2661,16 @@ unsafe extern "C" fn pane_proc(
         return DefSubclassProc(h, msg, wp, lp);
     };
     let s = &*session;
-    // Paint can synchronously call another dialog or change the sample.
-    // A nested paint does not acquire, reset or release the active preview.
-    let Ok(mut preview) = s.preview.try_borrow_mut() else {
+    // Keep the scene alive with a local frame. Do not hold an inspector
+    // borrow while drawing, sending notifications or releasing capture.
+    if s.painting.get() {
+        return DefSubclassProc(h, msg, wp, lp);
+    }
+    let _painting = TemporaryCell::new(&s.painting, true);
+    let Ok(mut frame) = s.preview.try_borrow().map(|frame| frame.clone()) else {
         return DefSubclassProc(h, msg, wp, lp);
     };
-    let p = &mut *preview;
+    let mut p = frame.view;
     if msg == 20u32 {
         return 1i64;
     }
@@ -2692,9 +2725,9 @@ unsafe extern "C" fn pane_proc(
                     .map_or(s.options.image, |i| i.as_ptr().cast_mut());
             }
             // The sample owner and its map borrow survive a nested paint.
-            drawn = paint_material_sample(p, back, r, map, PlanRef::from_raw(image));
+            drawn = paint_material_sample(&p, back, r, map, PlanRef::from_raw(image));
         } else {
-            drawn = preview_paint(p, back, r);
+            drawn = frame.paint(back, r);
         }
         if s.closed.get() || s.pane.get() != h {
             return 0;
@@ -2728,6 +2761,9 @@ unsafe extern "C" fn pane_proc(
     }
     if msg == 513u32 {
         SetFocus(h);
+        if s.closed.get() || s.pane.get() != h {
+            return 0;
+        }
         SetCapture(h);
         s.last.set(v(
             (((((lp as u64) & 65535u64) as u16) as i16) as i32) as f64,
@@ -2740,7 +2776,7 @@ unsafe extern "C" fn pane_proc(
         return 0i64;
     }
     if msg == 515u32 {
-        preview_reset(p);
+        s.preview.borrow_mut().reset();
         InvalidateRect(h, null_mut::<tagRECT>(), 0);
         return 0i64;
     }
@@ -2754,7 +2790,10 @@ unsafe extern "C" fn pane_proc(
             0.1f64,
             30.0f64,
         );
-        InvalidateRect(h, null_mut::<tagRECT>(), 0);
+        if !s.closed.get() && s.pane.get() == h {
+            s.preview.borrow_mut().view = p;
+            InvalidateRect(h, null_mut(), 0);
+        }
         return 0i64;
     }
     if (msg == 512u32 && GetCapture() == h) || msg == 256u32 {
@@ -2768,7 +2807,8 @@ unsafe extern "C" fn pane_proc(
             s.last.set(at0);
         } else {
             if wp == 36u64 {
-                preview_reset(p);
+                frame.reset();
+                p = frame.view;
             } else if wp == 107u64 || wp == 187u64 {
                 p.scale = fmin(30.0f64, p.scale * 1.15f64);
             } else if wp == 109u64 || wp == 189u64 {
@@ -2781,7 +2821,7 @@ unsafe extern "C" fn pane_proc(
                 (15 * (((wp == 40u64) as i32) - ((wp == 38u64) as i32))) as f64,
             );
         }
-        if (is_flat(p, s.options.material) as i32) != 0
+        if is_flat(&p, s.options.material)
             || ((s.options.material as i32) != 0
                 && IsDlgButtonChecked(GetParent(h), PREVIEW_ORBIT) == 0)
         {
@@ -2790,7 +2830,10 @@ unsafe extern "C" fn pane_proc(
             p.yaw -= delta.x * 0.012f64;
             p.pitch = clamp(p.pitch + delta.y * 0.012f64, -1.55f64, 1.55f64);
         }
-        InvalidateRect(h, null_mut::<tagRECT>(), 0);
+        if !s.closed.get() && s.pane.get() == h {
+            s.preview.borrow_mut().view = p;
+            InvalidateRect(h, null_mut(), 0);
+        }
         return 0i64;
     }
     return DefSubclassProc(h, msg, wp, lp);
@@ -2895,7 +2938,7 @@ unsafe fn preview_controls(
                 i += 1;
             }
         }
-        s.preview.borrow_mut().technique = (clamp(
+        s.preview.borrow_mut().view.technique = (clamp(
             num(
                 get(app().prefs.get(), c"materials".as_ptr().cast_mut()),
                 c"previewShape".as_ptr().cast_mut(),
@@ -2903,11 +2946,11 @@ unsafe fn preview_controls(
             0.0f64,
             ((((size_of::<[*mut u16; 6]>() / size_of::<*mut u16>()) as i32) - 1) as f64),
         ) as i32);
-        s.preview.borrow_mut().weights = flag(
+        s.preview.borrow_mut().view.weights = flag(
             get(app().prefs.get(), c"materials".as_ptr().cast_mut()),
             c"previewVector".as_ptr().cast_mut(),
         );
-        preview_reset(&mut *s.preview.borrow_mut());
+        s.preview.borrow_mut().reset();
     } else {
         {
             let mut i: i32 = 0;
@@ -2916,7 +2959,7 @@ unsafe fn preview_controls(
                 i += 1;
             }
         }
-        s.preview.borrow_mut().technique = if (is(
+        s.preview.borrow_mut().view.technique = if (is(
             app().prefs.get(),
             c"dialogPreview".as_ptr().cast_mut(),
             c"vector".as_ptr().cast_mut(),
@@ -2928,7 +2971,7 @@ unsafe fn preview_controls(
             LAST_TECHNIQUE.get()
         };
     }
-    SendMessageW(combo, 334u32, s.preview.borrow().technique as u64, 0i64);
+    SendMessageW(combo, 334u32, s.preview_view().technique as u64, 0i64);
     preview_control(
         h,
         PREVIEW_FIT,
@@ -2999,7 +3042,7 @@ unsafe fn preview_controls(
         CheckDlgButton(
             h,
             PREVIEW_WEIGHT,
-            (if (s.preview.borrow().weights as i32) != 0 {
+            (if (s.preview_view().weights as i32) != 0 {
                 1
             } else {
                 0
@@ -3009,7 +3052,7 @@ unsafe fn preview_controls(
         EnableWindow(GetDlgItem(h, PREVIEW_WEIGHT), !flat_preview(s) as i32);
     }
     update_preview(h, s);
-    if s.preview.borrow().room.valid {
+    if s.preview_view().room.valid {
         SendMessageW(combo, 323u32, 0u64, wide_ptr!("Room Section") as i64);
         page_preview(h, s);
     }
@@ -3424,16 +3467,16 @@ unsafe fn setup_columns(h: *mut c_void, s: &InspectorState) {
 unsafe fn preview_command(h: *mut c_void, s: &InspectorState, ctrl: i32, event: i32) -> bool {
     if !s.pane.get().is_null() && ctrl >= PREVIEW_MODE && ctrl <= PREVIEW_WEIGHT {
         if ctrl == PREVIEW_MODE && event == 1 {
-            let old: i32 = s.preview.borrow().technique;
-            s.preview.borrow_mut().technique =
+            let old: i32 = s.preview_view().technique;
+            s.preview.borrow_mut().view.technique =
                 SendDlgItemMessageW(h, ctrl, 327u32, 0u64, 0i64) as i32;
             if (s.options.material as i32) != 0
-                || ((old == 4) as i32) != ((s.preview.borrow().technique == 4) as i32)
+                || ((old == 4) as i32) != ((s.preview_view().technique == 4) as i32)
             {
-                preview_reset(&mut *s.preview.borrow_mut());
+                s.preview.borrow_mut().reset();
             }
-            if !s.options.material && s.preview.borrow().technique < 3 {
-                LAST_TECHNIQUE.set(s.preview.borrow().technique);
+            if !s.options.material && s.preview_view().technique < 3 {
+                LAST_TECHNIQUE.set(s.preview_view().technique);
             }
             EnableWindow(GetDlgItem(h, PREVIEW_ORBIT), !flat_preview(s) as i32);
             EnableWindow(
@@ -3441,27 +3484,27 @@ unsafe fn preview_command(h: *mut c_void, s: &InspectorState, ctrl: i32, event: 
                 if (s.options.material as i32) != 0 {
                     (!flat_preview(s) as i32)
                 } else {
-                    (((flat_preview(s) as i32) != 0 && s.preview.borrow().technique != 4) as i32)
+                    (((flat_preview(s) as i32) != 0 && s.preview_view().technique != 4) as i32)
                 },
             );
         }
         if ctrl == PREVIEW_FIT {
-            preview_reset(&mut *s.preview.borrow_mut());
+            s.preview.borrow_mut().reset();
         }
-        s.preview.borrow_mut().monochrome = IsDlgButtonChecked(h, PREVIEW_COLOR) == 0;
-        s.preview.borrow_mut().weights = IsDlgButtonChecked(h, PREVIEW_WEIGHT) != 0u32;
+        s.preview.borrow_mut().view.monochrome = IsDlgButtonChecked(h, PREVIEW_COLOR) == 0;
+        s.preview.borrow_mut().view.weights = IsDlgButtonChecked(h, PREVIEW_WEIGHT) != 0u32;
         if (s.options.material as i32) != 0 && !app().prefs.get().is_null() {
             let prefs: *mut Json =
                 ensure(app().prefs.get(), c"materials".as_ptr().cast_mut(), OBJECT);
             setnum(
                 prefs,
                 c"previewShape".as_ptr().cast_mut(),
-                s.preview.borrow().technique as f64,
+                s.preview_view().technique as f64,
             );
             setbool(
                 prefs,
                 c"previewVector".as_ptr().cast_mut(),
-                s.preview.borrow().weights,
+                s.preview_view().weights,
             );
         }
         InvalidateRect(s.pane.get(), null_mut::<tagRECT>(), 0);
@@ -3847,7 +3890,7 @@ unsafe fn settings_proc(
             || event == 1
             || event == 0
             || (event == 512
-                && ((s.preview.borrow().room.valid as i32) != 0
+                && ((s.preview_view().room.valid as i32) != 0
                     || (s.options.material as i32) != 0))))
     {
         SetTimer(h, PREVIEW_TIMER as u64, 170u32, None);
@@ -4086,8 +4129,43 @@ mod inspector_session_tests {
             assert!(s.visible(i32::MAX).is_none());
         }
         assert!(s.enter().is_some());
+        {
+            let _drawing = TemporaryCell::new(&s.painting, true);
+            assert!(s.enter().is_none());
+        }
+        assert!(s.enter().is_some());
         let _drawing = s.preview.borrow_mut();
         assert!(s.enter().is_none());
+    }
+
+    #[test]
+    fn section_preview_resolves_heights_using_the_actual_room_and_page() {
+        let page = wide_content(wide_str!("Ceiling"));
+        assert!(section_page(page));
+        assert!(!section_page(&page_title(page, 2)));
+        let room =
+            json::Owned::from_bytes(br#"{"ceiling":{"height":96,"type":"cathedral"}}"#).unwrap();
+        let mut edits = json::Owned::from_bytes(
+            br#"{"_floorElevation":100,"_rough":90,"_finished":88,"_ceilingElevation":190}"#,
+        )
+        .unwrap();
+        let d = RoomSection {
+            base: 100.,
+            floor: 2.,
+            floor_finish: 0.75,
+            ceiling: 90.,
+            finish: 0.5,
+            ..RoomSection::default()
+        };
+        set_room_heights(edits.edit(), room.view().field(c"ceiling"), d);
+        assert_eq!(edits.view().count(), 2);
+        assert_eq!(edits.view().num(c"structure.floorOffset"), 2.);
+        assert_eq!(edits.view().num(c"ceiling.height"), 96.);
+        assert_eq!(room_toggle(c"_flat", room.view()), Some(false));
+        assert_eq!(section_length(c"_rough", d), Some(88.75));
+        assert_eq!(section_length(c"_finished", d), Some(87.5));
+        assert_eq!(section_length(c"_ceilingElevation", d), Some(190.));
+        assert_eq!(section_length(c"_floorElevation", d), Some(102.));
     }
 
     #[test]
