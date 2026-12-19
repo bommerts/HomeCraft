@@ -673,24 +673,39 @@ impl CaptionSource<'_> {
     }
 }
 
+pub(crate) fn room_caption_text(
+    lib: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    tag: PlanRef<'_>,
+    room: &Room,
+    corners: &[V],
+    three: bool,
+) -> CaptionText {
+    CaptionSource {
+        tag,
+        profiles: RoomProfiles::new(lib, lib, drawing),
+        defaults: drawing.settings().field(c"roomLabels"),
+        labels: three || item_visible(drawing, c"roomTags", tag, c"room-labels", false),
+        dimensions: three || item_visible(drawing, c"roomTags", tag, c"room-dims", false),
+        units: plan_units(drawing),
+    }
+    .build(room, corners)
+}
+
 /// # Safety
-/// The tag belongs to the active plan. The library, plan and tag remain
-/// unchanged during the calculation. The result is independent of all three.
+/// The supplied room tag, active library and plan remain readable during
+/// this calculation. The result borrows none of those trees.
 pub(crate) unsafe fn caption_text(r: &Room, corners: &[V], three: bool) -> CaptionText {
-    // SAFETY: these plan lookups borrow no data past this call.
-    let source = unsafe {
-        let p = plan();
-        let data = PlanRef::from_raw(p);
-        CaptionSource {
-            tag: PlanRef::from_raw(r.tag),
-            profiles: RoomProfiles::from_raw(scene_library(), p),
-            defaults: data.settings().field(c"roomLabels"),
-            labels: three || object_visible(p, r.tag, native(c"room-labels"), false),
-            dimensions: three || object_visible(p, r.tag, native(c"room-dims"), false),
-            units: plan_units(data),
-        }
-    };
-    source.build(r, corners)
+    unsafe {
+        room_caption_text(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(r.tag),
+            r,
+            corners,
+            three,
+        )
+    }
 }
 
 /// # Safety

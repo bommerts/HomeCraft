@@ -914,6 +914,202 @@ impl Drop for MemorySurface {
     }
 }
 
+/// All selections in a drawing borrow the same private surface. It cannot
+/// be finished, mapped, or used by another drawing until the guard ends.
+pub(crate) struct SurfaceDrawing<'a> {
+    saved: SavedDc,
+    _surface: &'a mut MemorySurface,
+}
+
+impl MemorySurface {
+    pub(crate) fn drawing(&mut self) -> Option<SurfaceDrawing<'_>> {
+        // SAFETY: the exclusive borrow keeps this DC alive on this thread.
+        let saved = unsafe { SavedDc::save(self.dc()) }?;
+        Some(SurfaceDrawing {
+            saved,
+            _surface: self,
+        })
+    }
+}
+
+impl MemoryDc {
+    pub(crate) fn measure(&mut self, font: &UiFont, text: &[u16]) -> Option<tagSIZE> {
+        // SAFETY: both owners outlive the temporary font selection.
+        unsafe { font.select(self.raw()) }?.measure(text)
+    }
+}
+
+impl SurfaceDrawing<'_> {
+    fn dc(&self) -> *mut c_void {
+        self.saved.handle.as_ptr()
+    }
+
+    /// # Safety
+    /// Lend a live UI font or null until the end of this drawing.
+    pub(crate) unsafe fn use_font(&mut self, font: *mut c_void) {
+        if !font.is_null() {
+            // SAFETY: the owner outlives this drawing. RestoreDC deselects it.
+            unsafe {
+                SelectObject(self.dc(), font);
+            }
+        }
+    }
+
+    pub(crate) fn text<'a>(&'a mut self, font: &'a UiFont) -> Option<TextRun<'a>> {
+        // SAFETY: the run borrows both owners and restores the nested state.
+        unsafe { font.select(self.dc()) }
+    }
+
+    pub(crate) fn pen<'a>(&'a mut self, pen: &'a Pen) -> Option<Stroke<'a>> {
+        // SAFETY: this stroke cannot outlive either the pen or the drawing.
+        unsafe { pen.select(self.dc()) }
+    }
+
+    pub(crate) fn transparent(&mut self) {
+        // SAFETY: only a scalar setting on the borrowed DC.
+        unsafe {
+            SetBkMode(self.dc(), 1);
+        }
+    }
+
+    pub(crate) fn centered(&mut self, rect: tagRECT, ink: u32, text: &[u16]) {
+        draw_centered(&self.saved, rect, ink, text, false);
+    }
+
+    pub(crate) fn frame(&mut self, mut bounds: tagRECT, color: u32) {
+        let dc = self.dc();
+        // SAFETY: the stock brush is process-owned. GDI borrows only the
+        // rectangle for the duration of this call.
+        unsafe {
+            SetDCBrushColor(dc, color);
+            FrameRect(dc, &mut bounds, GetStockObject(18));
+        }
+    }
+
+    pub(crate) fn fill(&mut self, mut bounds: tagRECT, color: u32) {
+        let dc = self.dc();
+        // SAFETY: as above, with no retained reference to bounds.
+        unsafe {
+            SetDCBrushColor(dc, color);
+            FillRect(dc, &mut bounds, GetStockObject(18));
+        }
+    }
+
+    fn ink(&mut self, pen: u32, brush: u32) {
+        let dc = self.dc();
+        // SAFETY: stock DC pen and brush have process lifetime. All colors
+        // and selections are restored when this drawing ends.
+        unsafe {
+            SelectObject(dc, GetStockObject(18));
+            SelectObject(dc, GetStockObject(19));
+            SetDCPenColor(dc, pen);
+            SetDCBrushColor(dc, brush);
+        }
+    }
+
+    pub(crate) fn ellipse(&mut self, b: tagRECT, pen: u32, brush: u32) {
+        self.ink(pen, brush);
+        // SAFETY: only rectangle coordinates on the saved DC.
+        unsafe {
+            Ellipse(self.dc(), b.left, b.top, b.right, b.bottom);
+        }
+    }
+
+    pub(crate) fn rectangle(&mut self, b: tagRECT, pen: u32, brush: u32) {
+        self.ink(pen, brush);
+        // SAFETY: only rectangle coordinates on the saved DC.
+        unsafe {
+            Rectangle(self.dc(), b.left, b.top, b.right, b.bottom);
+        }
+    }
+
+    pub(crate) fn line(&mut self, a: tagPOINT, b: tagPOINT, pen: u32) {
+        let dc = self.dc();
+        // SAFETY: the stock pen outlives the drawing. No previous position
+        // is requested from MoveToEx.
+        unsafe {
+            SelectObject(dc, GetStockObject(19));
+            SetDCPenColor(dc, pen);
+            MoveToEx(dc, a.x, a.y, null_mut());
+            LineTo(dc, b.x, b.y);
+        }
+    }
+}
+
+impl Stroke<'_> {
+    pub(crate) fn rounded(&self, b: tagRECT, diameter: i32, fill: u32) -> bool {
+        self.with_brush(Some(fill), |dc| {
+            // SAFETY: the pen and brush are selected on the borrowed DC.
+            unsafe { RoundRect(dc, b.left, b.top, b.right, b.bottom, diameter, diameter) != 0 }
+        })
+    }
+}
+
+impl TextRun<'_> {
+    pub(crate) fn centered_label(&self, bounds: tagRECT, ink: u32, text: &[u16]) {
+        draw_centered(&self.saved, bounds, ink, text, true);
+    }
+}
+
+fn draw_centered(state: &SavedDc, mut bounds: tagRECT, ink: u32, text: &[u16], ellipsis: bool) {
+    let Ok(count) = i32::try_from(text.len()) else {
+        return;
+    };
+    if count == 0 {
+        return;
+    }
+    let flags = 32 | 1 | 4 | 2048 | if ellipsis { 32768 } else { 0 };
+    let dc = state.handle.as_ptr();
+    // SAFETY: a single centered line, with no accelerator parsing or
+    // DT_MODIFYSTRING. DrawTextW reads exactly count units synchronously.
+    unsafe {
+        SetTextColor(dc, ink);
+        DrawTextW(dc, text.as_ptr().cast_mut(), count, &mut bounds, flags);
+    }
+}
+
+#[test]
+fn surface_drawing_restores_stock_objects_and_text_state() {
+    let mut surface = MemorySurface::dib(80, 40).unwrap();
+    let dc = surface.dc();
+    // SAFETY: the private surface owns this live DC for the test.
+    let set = || unsafe {
+        (
+            SelectObject(dc, GetStockObject(7)),
+            SelectObject(dc, GetStockObject(0)),
+            SelectObject(dc, GetStockObject(13)),
+            SetTextColor(dc, 0x0000ff),
+            SetBkMode(dc, 2),
+        )
+    };
+    set();
+    let before = set();
+    {
+        let mut paint = surface.drawing().unwrap();
+        let bounds = tagRECT {
+            left: 0,
+            top: 0,
+            right: 80,
+            bottom: 40,
+        };
+        paint.transparent();
+        paint.ellipse(bounds, 0x220011, 0x999999);
+        paint.frame(bounds, 0x113355);
+        let font = UiFont::new(-13, 0, 400, false, false, 4).unwrap();
+        let text: Vec<_> = "Room".encode_utf16().collect();
+        paint
+            .text(&font)
+            .unwrap()
+            .centered_label(bounds, 0x333333, &text);
+        paint.centered(bounds, 0x339900, &text);
+    }
+    assert_eq!(before, set());
+    let mut bitmap = surface.finish();
+    // SAFETY: the DC has been released and no other GDI user exists.
+    let pixels = unsafe { bitmap.pixels_mut().unwrap() };
+    assert!(pixels.iter().any(|&p| p != 0));
+}
+
 #[test]
 fn bitmap_dimensions_include_top_down_images_and_reject_overflow() {
     assert_eq!(dib_pixels(37, -21), Some(777));

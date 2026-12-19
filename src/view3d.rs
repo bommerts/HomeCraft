@@ -1319,10 +1319,8 @@ pub unsafe extern "C" fn frame_view() {
         ));
         app().focus_length.set(100.0f64);
         app().yaw.set(0.0f64);
-        if app().faces.get().n != 0 {
-            app()
-                .target
-                .set((*app().faces.get().room.offset(0isize)).label);
+        if let Some(first) = FaceView::from_raw(app().faces.as_ptr()).rooms().first() {
+            app().target.set(first.label);
         }
         app()
             .walk_base
@@ -1339,11 +1337,33 @@ pub unsafe extern "C" fn frame_view() {
 const MAP_WIDTH: i32 = 300;
 const MAP_HEIGHT: i32 = 220;
 const MAP_INSET: i32 = 14;
-struct WalkMap {
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MapRequest {
+    drawing: DrawingMark,
+    generation: u64,
     width: i32,
     height: i32,
-    level: i32,
     dpi: i32,
+}
+
+impl MapRequest {
+    fn capture(width: i32, height: i32) -> Option<Self> {
+        Some(Self {
+            drawing: DrawingMark::capture()?,
+            generation: MAP_GENERATION.get(),
+            width,
+            height,
+            dpi: ui_dpi(),
+        })
+    }
+    fn current(self) -> bool {
+        Self::capture(self.width, self.height) == Some(self)
+    }
+}
+
+struct WalkMap {
+    request: MapRequest,
     center: V,
     pixels: Vec<u32>,
 }
@@ -1351,101 +1371,136 @@ struct WalkMap {
 thread_local! {
     // A draw keeps its snapshot across invalidation, never a borrowed TLS slot.
     static FLOOR_MAP: std::cell::RefCell<Option<std::rc::Rc<WalkMap>>> = const { std::cell::RefCell::new(None) };
+    static MAP_GENERATION:std::cell::Cell<u64>=const{std::cell::Cell::new(0)};
 }
 
 #[no_mangle]
 pub extern "C" fn invalidate_walk_map() {
+    MAP_GENERATION.set(MAP_GENERATION.get().wrapping_add(1));
     FLOOR_MAP.set(None);
 }
 
-unsafe fn map_image(w: i32, h: i32) -> Option<WalkMap> {
-    let surface = MemorySurface::dib(w, h)?;
-    let dc = surface.dc();
-    let state = PlanOutput::begin(
-        app().level.get(),
-        null_mut::<Json>(),
-        app().target.get(),
-        (ui_dpi() as f64) / 192.0f64,
-        w,
-        h,
-    );
-    render_plan(dc);
-    std::mem::drop(state);
-    let mut frame: tagRECT = tagRECT {
-        left: 0,
-        top: 0,
-        right: w,
-        bottom: h,
-    };
-    SetDCBrushColor(dc, ui_colors().border);
-    FrameRect(dc, &raw mut frame, GetStockObject(18));
-    let mut label: tagRECT = tagRECT {
-        left: 1,
-        top: 1,
-        right: ui_px(74),
-        bottom: ui_px(19),
-    };
-    SetDCBrushColor(dc, ui_colors().chrome);
-    FillRect(dc, &raw mut label, GetStockObject(18));
-    SetTextColor(dc, ui_colors().muted);
-    if !app().font.get().is_null() {
-        SelectObject(dc, app().font.get());
+fn overlay_rect(left: i32, top: i32, right: i32, bottom: i32) -> tagRECT {
+    tagRECT {
+        left,
+        top,
+        right,
+        bottom,
     }
-    DrawTextW(
-        dc,
-        wide_ptr!("Floor Plan"),
-        -1i32,
-        &raw mut label,
-        (((32 | 1) | 4) | 2048) as u32,
-    );
+}
+
+/// # Safety
+/// Run on the editor thread with a live drawing, font and plan renderer.
+/// No native operation may retain the private surface or its DC.
+unsafe fn map_image(request: MapRequest) -> Option<WalkMap> {
+    let (w, h) = (request.width, request.height);
+    let center = app().target.get();
+    let mut surface = MemorySurface::dib(w, h)?;
+    // SAFETY: PlanOutput pins editor dispatch and restores the original
+    // plan state before the label is drawn or any pixels are read.
+    unsafe {
+        let _state = PlanOutput::begin(
+            app().level.get(),
+            null_mut(),
+            center,
+            request.dpi as f64 / 192.,
+            w,
+            h,
+        );
+        render_plan(surface.dc());
+    }
+    if !request.current() {
+        return None;
+    }
+    {
+        let mut canvas = surface.drawing()?;
+        let colors = ui_colors();
+        canvas.frame(overlay_rect(0, 0, w, h), colors.border);
+        let label = overlay_rect(1, 1, ui_px(74), ui_px(19));
+        canvas.fill(label, colors.chrome);
+        // SAFETY: the editor owns the font through this synchronous draw.
+        unsafe {
+            canvas.use_font(app().font.get());
+        }
+        let name: Vec<_> = "Floor Plan".encode_utf16().collect();
+        canvas.centered(label, colors.muted, &name);
+    }
     let mut bitmap = surface.finish();
     // SAFETY: the drawing DC has been released, and GDI has no other user.
-    let image = unsafe { bitmap.pixels_mut()? };
-    let pixels = image
+    let pixels = unsafe { bitmap.pixels_mut()? }
         .iter()
         .map(|&c| swap_red_blue(c) | 0xff000000)
         .collect();
-    Some(WalkMap {
-        level: app().level.get(),
-        dpi: ui_dpi(),
-        width: w,
-        height: h,
-        center: app().target.get(),
+    request.current().then_some(WalkMap {
+        request,
+        center,
         pixels,
     })
 }
 
+#[test]
+fn walk_map_rejects_an_invalidated_frame_or_a_different_drawing_on_the_same_floor() {
+    with_test_editor(|| {
+        let mut drawing = json::Owned::empty_object();
+        let editor = app();
+        let doc = Document {
+            plan: drawing.as_mut_ptr(),
+            ..editor.doc.get()
+        };
+        let _restore = TemporaryCell::new(&editor.doc, doc);
+        let request = MapRequest::capture(300, 220).unwrap();
+        assert!(request.current());
+        invalidate_walk_map();
+        assert!(!request.current());
+        let next = MapRequest::capture(300, 220).unwrap();
+        editor.doc.set(Document {
+            instance: doc.instance.wrapping_add(1),
+            ..doc
+        });
+        assert!(!next.current());
+        editor.doc.set(Document {
+            revision: doc.revision.wrapping_add(1),
+            ..doc
+        });
+        assert!(!next.current());
+        editor.doc.set(doc);
+        assert!(next.current());
+    });
+}
+
+/// # Safety
+/// The editor drawing must stay live while creating the plan image.
 unsafe fn minimap() {
-    let inset: i32 = ui_px(MAP_INSET);
-    let factor: f64 = (ui_dpi() as f64) / 96.0f64;
-    let w: i32 = fmin(
-        ui_px(MAP_WIDTH) as f64,
-        (app().width.get() / 2 - inset - ui_px(6)) as f64,
-    ) as i32;
-    let h: i32 = fmin(
-        ui_px(MAP_HEIGHT) as f64,
-        (app().height.get() / 2 - inset - ui_px(6)) as f64,
-    ) as i32;
+    let inset = ui_px(MAP_INSET);
+    let factor = ui_dpi() as f64 / 96.;
+    let w = ui_px(MAP_WIDTH).min(app().width.get() / 2 - inset - ui_px(6));
+    let h = ui_px(MAP_HEIGHT).min(app().height.get() / 2 - inset - ui_px(6));
     let mut map = None;
     let mut delta = V::default();
     if !app().tiled.get() && w >= ui_px(110) && h >= ui_px(80) {
-        map = FLOOR_MAP.with_borrow(Clone::clone);
-        if let Some(old) = &map {
-            delta = mul(sub(app().target.get(), old.center), 0.5 * factor);
-        }
-        if map.as_ref().is_none_or(|old| {
-            old.dpi != ui_dpi()
-                || old.level != app().level.get()
-                || old.width != w
-                || old.height != h
-                || delta.x.abs() > f64::from(w) * 0.3
-                || delta.y.abs() > f64::from(h) * 0.3
-        }) {
-            map = map_image(w, h).map(std::rc::Rc::new);
-            FLOOR_MAP.set(map.clone());
-            delta = V::default();
+        if let Some(request) = MapRequest::capture(w, h) {
+            map = FLOOR_MAP.with_borrow(Clone::clone);
+            if let Some(old) = &map {
+                delta = mul(sub(app().target.get(), old.center), 0.5 * factor);
+            }
+            if map.as_ref().is_none_or(|old| {
+                old.request != request
+                    || delta.x.abs() > w as f64 * 0.3
+                    || delta.y.abs() > h as f64 * 0.3
+            }) {
+                // SAFETY: the site remains stable through this plan render.
+                map = unsafe { map_image(request) }.map(std::rc::Rc::new);
+                if request.current() {
+                    FLOOR_MAP.set(map.clone());
+                }
+                delta = V::default();
+            }
         }
     }
+    draw_minimap(map.as_deref(), delta, inset, factor);
+}
+
+fn draw_minimap(map: Option<&WalkMap>, delta: V, inset: i32, factor: f64) {
     if map.is_none() && !walker_locked() {
         return;
     }
@@ -1461,6 +1516,7 @@ unsafe fn minimap() {
         glDisable(2912);
         glPolygonMode(1032, 6914);
         if let Some(map) = map {
+            let (w, h) = (map.request.width, map.request.height);
             glEnable(3089u32);
             glScissor(inset, inset, w, h);
             glRasterPos2i(inset, height - inset);
@@ -1573,52 +1629,29 @@ pub struct RoomCard {
 // measuring DC is destroyed before the font owners even on an early exit.
 struct CardPainter {
     measure: MemoryDc,
-    title: DrawingObject,
-    detail: DrawingObject,
-    pen: DrawingObject,
+    title: UiFont,
+    detail: UiFont,
+    pen: Pen,
 }
 
 impl CardPainter {
     fn new() -> Option<Self> {
         Some(Self {
             measure: MemoryDc::screen()?,
-            title: DrawingObject::ui_font(-60, 600, false, false, 4)?,
-            detail: DrawingObject::ui_font(-38, 400, false, false, 4)?,
-            pen: DrawingObject::solid_pen(2, 0xafb4b7)?,
+            title: UiFont::new(-60, 0, 600, false, false, 4)?,
+            detail: UiFont::new(-38, 0, 400, false, false, 4)?,
+            pen: Pen::solid(2, 0xafb4b7)?,
         })
-    }
-
-    fn font(&self, index: usize) -> &DrawingObject {
-        if index == 0 {
-            &self.title
-        } else {
-            &self.detail
-        }
     }
 
     fn dimensions(&mut self, text: &[Vec<u16>]) -> Option<(i32, i32, usize)> {
         if !(1..=12).contains(&text.len()) {
             return None;
         }
-        let dc = self.measure.raw();
         let mut width = 0;
-        // SAFETY: our DC and both fonts are private. Each slice includes
-        // one final zero. All extents use the preceding UTF-16 units only.
-        let saved = unsafe { SavedDc::save(dc) }?;
         for (i, line) in text.iter().enumerate() {
-            let n = i32::try_from(line.len().checked_sub(1)?).ok()?;
-            let mut size = tagSIZE::default();
-            unsafe {
-                if SelectObject(dc, self.font(i).raw()).is_null()
-                    || GetTextExtentPoint32W(dc, line.as_ptr().cast_mut(), n, &raw mut size) == 0
-                {
-                    return None;
-                }
-            }
-            width = width.max(size.cx);
-        }
-        if !saved.restore() {
-            return None;
+            let font = if i == 0 { &self.title } else { &self.detail };
+            width = width.max(self.measure.measure(font, line)?.cx);
         }
         let w = width.saturating_add(44).clamp(64, 1024);
         let h = 101 + (text.len() as i32 - 1) * 48;
@@ -1626,53 +1659,38 @@ impl CardPainter {
         Some((w, h, cost))
     }
 
-    fn paint(&self, text: &mut [Vec<u16>], w: i32, h: i32) -> Option<OwnedBitmap> {
-        let surface = MemorySurface::dib(w, -h)?;
-        let dc = surface.dc();
-        // SAFETY: the surface is private and deselects all objects on
-        // destruction. Each DrawText call receives the slice length and
-        // the flags never request in-place modification of the text.
-        unsafe {
-            if SelectObject(dc, self.pen.raw()).is_null()
-                || SelectObject(dc, GetStockObject(0)).is_null()
-                || RoundRect(dc, 1, 1, w - 1, h - 1, 28, 28) == 0
+    fn paint(&self, text: &[Vec<u16>], w: i32, h: i32) -> Option<OwnedBitmap> {
+        let mut surface = MemorySurface::dib(w, -h)?;
+        {
+            let mut canvas = surface.drawing()?;
+            if !canvas
+                .pen(&self.pen)?
+                .rounded(overlay_rect(1, 1, w - 1, h - 1), 28, 0xffffff)
             {
                 return None;
             }
-            SetBkMode(dc, 1);
-            for (i, line) in text.iter_mut().enumerate() {
-                let n = i32::try_from(line.len().checked_sub(1)?).ok()?;
-                if SelectObject(dc, self.font(i).raw()).is_null() {
-                    return None;
-                }
-                SetTextColor(dc, if i == 0 { 0x24292b } else { 0x46545b });
-                let top = if i == 0 { 17 } else { 83 + (i as i32 - 1) * 48 };
-                let mut bounds = tagRECT {
-                    left: 17,
-                    top,
-                    right: w - 17,
-                    bottom: top + if i == 0 { 66 } else { 48 },
+            canvas.transparent();
+            for (i, line) in text.iter().enumerate() {
+                let (top, height, ink, font) = if i == 0 {
+                    (17, 66, 0x24292b, &self.title)
+                } else {
+                    (83 + (i as i32 - 1) * 48, 48, 0x46545b, &self.detail)
                 };
-                DrawTextW(
-                    dc,
-                    line.as_mut_ptr(),
-                    n,
-                    &raw mut bounds,
-                    2048 | 32768 | 1 | 32 | 4,
-                );
+                let bounds = overlay_rect(17, top, w - 17, top + height);
+                canvas.text(font)?.centered_label(bounds, ink, line);
             }
         }
         Some(surface.finish())
     }
 
     fn texture(&mut self, lines: &CaptionText, budget: &mut usize) -> Option<(u32, V)> {
-        let mut text: Vec<Vec<u16>> = lines
+        let text: Vec<Vec<u16>> = lines
             .lines()
-            .map(|line| windows_units(line.text).chain([0]).collect())
+            .map(|line| windows_units(line.text).collect())
             .collect();
         let (w, h, cost) = self.dimensions(&text)?;
         let remaining = budget.checked_sub(cost)?;
-        let mut bitmap = self.paint(&mut text, w, h)?;
+        let mut bitmap = self.paint(&text, w, h)?;
         // SAFETY: the private DC has been dropped. Only this bitmap owns
         // the mapping, and OpenGL copies the slice before returning.
         let pixels = unsafe { bitmap.pixels_mut() }?;
@@ -1707,23 +1725,23 @@ fn card_levels(
         })
 }
 
-unsafe fn build_room_cards(lens: *mut Json, headset: bool) {
-    if !app().preview_hosts.get().is_null() || (!headset && app().view.get() == FRAME_VIEW) {
-        return;
-    }
-    // SAFETY: the active frame pins this plan and camera until it finishes
-    // building the display list. Detection borrows the level ID only during
-    // the call and owns the resulting rings, even on budget exhaustion.
-    let p = unsafe { plan() };
-    if !unsafe { visible(p, c"room-labels-3d".as_ptr().cast_mut(), true) } {
+fn build_room_cards(
+    lib: PlanRef<'_>,
+    source: PlanRef<'_>,
+    camera: PlanRef<'_>,
+    cuts: Cuts,
+    headset: bool,
+) {
+    if !app().preview_hosts.get().is_null()
+        || (!headset && app().view.get() == FRAME_VIEW)
+        || !layer_visible(source, c"room-labels-3d", true)
+    {
         return;
     }
     let Some(mut painter) = CardPainter::new() else {
         return;
     };
-    let cuts = unsafe { read_camera_cuts(p, lens) };
-    let camera = unsafe { PlanRef::from_raw(lens) };
-    let source = unsafe { PlanRef::from_raw(p) };
+    let tags = source.field(c"roomTags");
     let levels = source.field(c"levels");
     let order = card_levels(
         levels.count(),
@@ -1739,14 +1757,15 @@ unsafe fn build_room_cards(lens: *mut Json, headset: bool) {
         let elevation = level.num(c"elevation");
         let faces = DetectedFaces::new(source, level.id());
         for (index, room) in faces.rooms().iter().enumerate() {
-            let lines = unsafe { caption_text(room, faces.corners(index), true) };
+            let tag = tags.resolve_child(room.tag);
+            let lines = room_caption_text(lib, source, tag, room, faces.corners(index), true);
             if !lines.has_name() {
                 continue;
             }
             let center = V3 {
                 x: lines.anchor.x,
                 z: lines.anchor.y,
-                y: elevation + floor_adjustment(unsafe { PlanRef::from_raw(room.tag) }) + 60.,
+                y: elevation + floor_adjustment(tag) + 60.,
             };
             if cuts
                 .as_slice()
@@ -1762,7 +1781,7 @@ unsafe fn build_room_cards(lens: *mut Json, headset: bool) {
                 center,
                 half,
                 texture,
-                tag: room.tag,
+                tag: tag.as_ptr().cast_mut(),
                 floor,
                 ..Default::default()
             });
@@ -1771,7 +1790,7 @@ unsafe fn build_room_cards(lens: *mut Json, headset: bool) {
             }
         }
     }
-    gl::set_cards(cards);
+    gl::set_cards(source, cards);
 }
 
 #[test]
@@ -1790,15 +1809,14 @@ fn room_cards_visit_active_floor_first_and_obey_camera_limits() {
 #[test]
 fn room_card_painter_keeps_a_private_surface_and_bounded_texture_size() {
     let mut painter = CardPainter::new().unwrap();
-    let mut text = vec![vec![b'W' as u16, 0]; 13];
+    let mut text = vec![vec![b'W' as u16]; 13];
     assert!(painter.dimensions(&text).is_none());
     assert!(painter.dimensions(&[]).is_none());
     text.pop();
     text[0] = vec![b'W' as u16; 1023];
-    text[0].push(0);
     let (w, h, cost) = painter.dimensions(&text).unwrap();
     assert_eq!((w, h, cost), (1024, 629, 4194304));
-    let mut bitmap = painter.paint(&mut text, w, h).unwrap();
+    let mut bitmap = painter.paint(&text, w, h).unwrap();
     std::mem::drop(painter);
     // SAFETY: paint returned an owned, deselected bitmap.
     let pixels = unsafe { bitmap.pixels_mut() }.unwrap();
@@ -1877,16 +1895,21 @@ fn draw_room_cards(walk: bool) {
     });
 }
 
+/// # Safety
+/// The active drawing and library must remain readable on the editor thread.
+/// A successful hit borrows a room tag from the current drawing.
 #[no_mangle]
 pub unsafe extern "C" fn room_card_hit(x: i32, y: i32) -> *mut Json {
-    if !on_editor_thread()
-        || app().rebuild.get()
-        || !visible(plan(), c"room-labels-3d".as_ptr().cast_mut(), true)
-    {
+    if !on_editor_thread() || app().rebuild.get() {
         return null_mut();
     }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    if !layer_visible(drawing, c"room-labels-3d", true) {
+        return null_mut();
+    }
+    let lib = unsafe { PlanRef::from_raw(scene_library().data) };
     for index in 0..gl::card_count() {
-        let Some(card) = gl::card(index) else {
+        let Some((card, owner)) = gl::card_target(index) else {
             continue;
         };
         let b = card.screen;
@@ -1905,14 +1928,14 @@ pub unsafe extern "C" fn room_card_hit(x: i32, y: i32) -> *mut Json {
                 continue;
             }
         }
-        // A cached card can point at a room from an earlier document.
-        // Resolve its identity against the live plan before reading the tag.
-        let tags = PlanRef::from_raw(plan()).field(c"roomTags");
-        if let Some(i) = tags.child_index(card.tag) {
-            let live = tags.at(i).as_ptr().cast_mut();
-            if !item_locked(live) {
-                return live;
-            }
+        // The address in the ABI record can be reused after an undo or
+        // document change. Resolve the original row in the live drawing.
+        let Some(i) = owner.locate(drawing) else {
+            continue;
+        };
+        let live = drawing.field(c"roomTags").at(i);
+        if live.as_ptr().cast_mut() == card.tag && !group_locked(lib, drawing, c"roomTags", live) {
+            return live.as_ptr().cast_mut();
         }
     }
     null_mut()
@@ -1964,158 +1987,145 @@ pub(crate) fn overlay_image(pixels: &mut [u32], w: i32, h: i32, left: i32, botto
     });
 }
 
-fn compass_heading(degrees: f64) -> *mut u16 {
-    const NAMES: [*mut u16; 16] = [
-        wide_ptr!("N"),
-        wide_ptr!("NNE"),
-        wide_ptr!("NE"),
-        wide_ptr!("ENE"),
-        wide_ptr!("E"),
-        wide_ptr!("ESE"),
-        wide_ptr!("SE"),
-        wide_ptr!("SSE"),
-        wide_ptr!("S"),
-        wide_ptr!("SSW"),
-        wide_ptr!("SW"),
-        wide_ptr!("WSW"),
-        wide_ptr!("W"),
-        wide_ptr!("WNW"),
-        wide_ptr!("NW"),
-        wide_ptr!("NNW"),
+fn compass_heading(degrees: f64) -> &'static str {
+    const NAMES: [&str; 16] = [
+        "N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW",
+        "NW", "NNW",
     ];
-    return NAMES[((round(degrees360(degrees) / 22.5f64) as i32)
-        % ((size_of::<[*mut u16; 16]>() / size_of::<*mut u16>()) as i32))
-        as usize];
+    NAMES[round(degrees360(degrees) / 22.5) as usize % NAMES.len()]
 }
 
-unsafe fn sky_indicator(options: *mut Json) {
-    let moon: bool = app().mouse_nav.get() == MOON_MOVE;
-    if ((!moon && app().mouse_nav.get() != SUN_MOVE)
-        || (app().printing.get() as i32) != 0
-        || (recording_active() as i32) != 0
+fn sky_title(moon: bool, angle: V, north: f64) -> String {
+    let body = if moon { "Moon" } else { "Sun" };
+    format!(
+        "{} {:.0}° {}",
+        body,
+        angle.y,
+        compass_heading(angle.x - north)
+    )
+}
+
+fn paint_sky_indicator(
+    canvas: &mut SurfaceDrawing<'_>,
+    angle: V,
+    north: f64,
+    moon: bool,
+    w: i32,
+    h: i32,
+) {
+    let az = angle.x * std::f64::consts::PI / 180.;
+    let radius = ui_px(4) as f64 + ui_px(34) as f64 * (1. - clamp(angle.y, 0., 90.) / 90.);
+    let x = w / 2 + round(sin(az) * radius) as i32;
+    let y = ui_px(44) - round(cos(az) * radius) as i32;
+    let colors = ui_colors();
+    let ring = |left, top, right, bottom| {
+        overlay_rect(
+            w / 2 - ui_px(left),
+            ui_px(top),
+            w / 2 + ui_px(right),
+            ui_px(bottom),
+        )
+    };
+    canvas.ellipse(ring(39, 5, 40, 84), colors.border, colors.raised);
+    canvas.ellipse(ring(19, 25, 20, 64), colors.muted, colors.field);
+    canvas.rectangle(ring(8, 38, 9, 51), colors.text, colors.field);
+    canvas.line(
+        tagPOINT {
+            x: w / 2 - ui_px(5),
+            y: ui_px(49),
+        },
+        tagPOINT {
+            x: w / 2 + ui_px(6),
+            y: ui_px(49),
+        },
+        colors.accent,
+    );
+    canvas.transparent();
+    let heading: Vec<_> = compass_heading(-north).encode_utf16().collect();
+    canvas.centered(
+        overlay_rect(0, ui_px(7), w, ui_px(25)),
+        colors.text,
+        &heading,
+    );
+    let (outline, fill) = if moon {
+        (0x9c5838, 0xfad3bd)
+    } else {
+        (0x0f5bb4, 0x39c2fa)
+    };
+    canvas.ellipse(
+        overlay_rect(x - ui_px(6), y - ui_px(6), x + ui_px(7), y + ui_px(7)),
+        outline,
+        fill,
+    );
+    if moon {
+        canvas.ellipse(
+            overlay_rect(x - ui_px(1), y - ui_px(7), x + ui_px(9), y + ui_px(3)),
+            colors.raised,
+            colors.raised,
+        );
+    }
+    let label = overlay_rect(0, h - ui_px(24), w, h);
+    let title: Vec<_> = sky_title(moon, angle, north).encode_utf16().collect();
+    canvas.fill(label, colors.raised);
+    canvas.frame(label, colors.border);
+    canvas.centered(label, colors.text, &title);
+}
+
+/// # Safety
+/// Keep the editor font live until this synchronous overlay is drawn.
+unsafe fn sky_indicator(drawing: PlanRef<'_>, options: PlanEdit<'_>) {
+    let command = app().mouse_nav.get();
+    if !matches!(command, SUN_MOVE | MOON_MOVE)
+        || app().printing.get()
+        || recording_active()
         || app().width.get() < ui_px(160)
-        || app().height.get() < ui_px(156))
+        || app().height.get() < ui_px(156)
     {
         return;
     }
-    let W: i32 = ui_px(124);
-    let H: i32 = ui_px(116);
-    if let Some(surface) = MemorySurface::dib(W, H) {
-        let dc = surface.dc();
-        let angle: V = sky_angles(options, app().mouse_nav.get());
-        let north: f64 = num(settings(plan()), c"northAngle".as_ptr().cast_mut());
-        let az: f64 = (angle.x * 3.141592653589793f64) / 180.0f64;
-        let radius: f64 = (ui_px(4) as f64)
-            + (ui_px(34) as f64) * (1.0f64 - clamp(angle.y, 0.0f64, 90.0f64) / 90.0f64);
-        let x: i32 = W / 2 + (round(sin(az) * radius) as i32);
-        let y: i32 = ui_px(44) - (round(cos(az) * radius) as i32);
-        SelectObject(dc, GetStockObject(18));
-        SelectObject(dc, GetStockObject(19));
-        SetDCPenColor(dc, ui_colors().border);
-        SetDCBrushColor(dc, ui_colors().raised);
-        Ellipse(
-            dc,
-            W / 2 - ui_px(39),
-            ui_px(5),
-            W / 2 + ui_px(40),
-            ui_px(84),
-        );
-        SetDCPenColor(dc, ui_colors().muted);
-        SetDCBrushColor(dc, ui_colors().field);
-        Ellipse(
-            dc,
-            W / 2 - ui_px(19),
-            ui_px(25),
-            W / 2 + ui_px(20),
-            ui_px(64),
-        );
-        SetDCPenColor(dc, ui_colors().text);
-        Rectangle(dc, W / 2 - ui_px(8), ui_px(38), W / 2 + ui_px(9), ui_px(51));
-        SetDCPenColor(dc, ui_colors().accent);
-        MoveToEx(dc, W / 2 - ui_px(5), ui_px(49), null_mut::<tagPOINT>());
-        LineTo(dc, W / 2 + ui_px(6), ui_px(49));
-        if !app().font.get().is_null() {
-            SelectObject(dc, app().font.get());
-        }
-        SetTextColor(dc, ui_colors().text);
-        SetBkMode(dc, 1);
-        let mut top: tagRECT = tagRECT {
-            left: 0,
-            top: ui_px(7),
-            right: W,
-            bottom: ui_px(25),
+    let (w, h) = (ui_px(124), ui_px(116));
+    let Some(mut surface) = MemorySurface::dib(w, h) else {
+        return;
+    };
+    let angle = sky_control(drawing, options, command, app().yaw.get());
+    let north = drawing.settings().num(c"northAngle");
+    {
+        let Some(mut canvas) = surface.drawing() else {
+            return;
         };
-        let mut label: tagRECT = tagRECT {
-            left: 0,
-            top: H - ui_px(24),
-            right: W,
-            bottom: H,
-        };
-        DrawTextW(
-            dc,
-            compass_heading(-north),
-            -1i32,
-            &raw mut top,
-            ((32 | 1) | 4) as u32,
-        );
-        SetDCPenColor(
-            dc,
-            (if (moon as i32) != 0 {
-                ((((56u8 as i32) | (((88u8 as u16) as i32) << 8)) as u32) | ((156u8 as u32) << 16))
-            } else {
-                ((((180u8 as i32) | (((91u8 as u16) as i32) << 8)) as u32) | ((15u8 as u32) << 16))
-            }),
-        );
-        SetDCBrushColor(
-            dc,
-            (if (moon as i32) != 0 {
-                ((((189u8 as i32) | (((211u8 as u16) as i32) << 8)) as u32)
-                    | ((250u8 as u32) << 16))
-            } else {
-                ((((250u8 as i32) | (((194u8 as u16) as i32) << 8)) as u32) | ((57u8 as u32) << 16))
-            }),
-        );
-        Ellipse(dc, x - ui_px(6), y - ui_px(6), x + ui_px(7), y + ui_px(7));
-        if moon {
-            SetDCPenColor(dc, ui_colors().raised);
-            SetDCBrushColor(dc, ui_colors().raised);
-            Ellipse(dc, x - ui_px(1), y - ui_px(7), x + ui_px(9), y + ui_px(3));
+        // SAFETY: the editor lends its font only until the drawing ends.
+        unsafe {
+            canvas.use_font(app().font.get());
         }
-        let mut title: [u16; 64] = [0; 64];
-        swprintf(
-            &raw mut title as *mut u16,
-            (((size_of::<[u16; 64]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("%ls %.0f° %ls"),
-            if (moon as i32) != 0 {
-                wide_ptr!("Moon")
-            } else {
-                wide_ptr!("Sun")
-            },
-            angle.y,
-            compass_heading(angle.x - north),
-        );
-        theme_fill(dc, &raw mut label, ui_colors().raised);
-        SetDCBrushColor(dc, ui_colors().border);
-        FrameRect(dc, &raw mut label, GetStockObject(18));
-        DrawTextW(
-            dc,
-            &raw mut title as *mut u16,
-            -1i32,
-            &raw mut label,
-            ((32 | 1) | 4) as u32,
-        );
-        let mut bitmap = surface.finish();
-        // SAFETY: all GDI drawing is complete and the DC has been released.
-        if let Some(pixels) = unsafe { bitmap.pixels_mut() } {
-            overlay_image(
-                pixels,
-                W,
-                H,
-                app().width.get() - W - ui_px(12),
-                app().height.get() - H - ui_px(12),
-            );
-        }
+        paint_sky_indicator(&mut canvas, angle, north, command == MOON_MOVE, w, h);
     }
+    let mut bitmap = surface.finish();
+    // SAFETY: all drawing is complete. Only this owner can access the DIB.
+    if let Some(pixels) = unsafe { bitmap.pixels_mut() } {
+        overlay_image(
+            pixels,
+            w,
+            h,
+            app().width.get() - w - ui_px(12),
+            app().height.get() - h - ui_px(12),
+        );
+    }
+}
+
+#[test]
+fn overlay_bearings_wrap_at_north_and_track_the_plan_angle() {
+    for (degrees, expected) in [
+        (0., "N"),
+        (-90., "W"),
+        (11.25, "NNE"),
+        (348.75, "N"),
+        (720., "N"),
+        (-225., "SE"),
+    ] {
+        assert_eq!(compass_heading(degrees), expected);
+    }
+    assert_eq!(sky_title(true, v(180., 47.2), 90.), "Moon 47° E");
+    assert_eq!(sky_title(false, v(180., 15.9), 0.), "Sun 16° S");
 }
 
 fn coordinate_axes(preferences: PlanRef<'_>) {
@@ -2188,6 +2198,18 @@ pub unsafe extern "C" fn render_head(head: *mut HeadView) {
     }
 }
 
+// A built sky owns a reference to its backdrop even when later render
+// passes fail. No shallow copy of the native Sky owns that reference.
+struct FrameSky(Sky);
+impl Drop for FrameSky {
+    fn drop(&mut self) {
+        // SAFETY: this owner is initialized once by sky_build on a fresh Sky.
+        unsafe {
+            sky_free(&mut self.0);
+        }
+    }
+}
+
 pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
     let walk = head.is_some() || app().view.get() == WALK_VIEW;
     let ortho = head.is_none() && orthographic_view();
@@ -2201,7 +2223,8 @@ pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
     if gl::headset_changed(head.is_some()) {
         app().rebuild.set(true);
     }
-    let lens: *mut Json = node(OBJECT);
+    let mut camera = json::Owned::empty_object();
+    let lens = camera.as_mut_ptr();
     if head.is_none() {
         capture_camera(lens);
     }
@@ -2213,6 +2236,11 @@ pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
             app().lens.get()
         },
     );
+    // SAFETY: render_options allocates an independent, editable copy.
+    let Some(mut settings) = (unsafe { json::Owned::take_root(options) }) else {
+        return;
+    };
+    let options = settings.as_mut_ptr();
     if head.is_none() {
         display_slices(options, lens);
     }
@@ -2228,7 +2256,6 @@ pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
         app().rebuild.set(true);
         app().mode.set(mode);
     }
-    let mut sky: Sky = Sky::default();
     let forward: V3 = if let Some(head) = head {
         head.forward
     } else {
@@ -2238,7 +2265,9 @@ pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
             z: (-cos(app().yaw.get())) * cos(app().pitch.get()),
         }
     };
-    sky_build(&raw mut sky, plan(), options, lens, forward, head.is_none());
+    let mut backdrop = FrameSky(Sky::default());
+    let sky = &mut backdrop.0;
+    sky_build(sky, plan(), options, lens, forward, head.is_none());
     let aspect: f64 = (width as f64) / (height as f64);
     let far_clip: f64 = fmax(1600.0f64, app().distance.get() * 4.0f64);
     glViewport(0, 0, width, height);
@@ -2472,7 +2501,17 @@ pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
         book.upload_images(|name, w, h, pixels| {
             gl::upload_bgra(gl::TextureUpload::Reserved(name), w, h, pixels);
         });
-        build_room_cards(lens, head.is_some());
+        let source = PlanRef::from_raw(plan());
+        if layer_visible(source, c"room-labels-3d", true) {
+            let cuts = read_camera_cuts(plan(), lens);
+            build_room_cards(
+                PlanRef::from_raw(scene_library().data),
+                source,
+                camera.view(),
+                cuts,
+                head.is_some(),
+            );
+        }
         glBindTexture(3553, 0);
 
         app().rebuild.set(false);
@@ -2498,7 +2537,7 @@ pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
     let traced: bool =
         (trace as i32) != 0 && (preview_trace(options, lens, GetTickCount64()) as i32) != 0;
     if head.is_none() && !xray && !traced {
-        render_effects(options, lens, &raw mut sky, rebuilt);
+        render_effects(options, lens, sky, rebuilt);
     }
     if app().pane_list.get() != 0 && !traced {
         glCallList(app().pane_list.get());
@@ -2518,11 +2557,11 @@ pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
         glCallList(app().outline_list.get());
     }
     if head.is_none() {
-        sky_indicator(options);
+        sky_indicator(PlanRef::from_raw(plan()), settings.edit());
     }
-    sky_free(&raw mut sky);
-    drop(lens);
-    drop(options);
+    std::mem::drop(backdrop);
+    std::mem::drop(camera);
+    std::mem::drop(settings);
     if head.is_some() {
         return;
     }

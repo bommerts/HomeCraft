@@ -10951,6 +10951,17 @@ static void test_room_card_visibility(Json *tag) {
     glFinish();
     CHECK(glGetError() == GL_NO_ERROR && app.card_count == 1);
     CHECK(room_card_hit(240, 180) == tag && !room_card_hit(0, 0));
+    /* Keep the address fixed while changing the document, revision or tag. */
+    app.doc.instance++;
+    CHECK(!room_card_hit(240, 180));
+    app.doc.instance--;
+    app.doc.revision++;
+    CHECK(!room_card_hit(240, 180));
+    app.doc.revision--;
+    setbool(tag, "_pendingLabelEdit", true);
+    CHECK(!room_card_hit(240, 180));
+    unset(tag, "_pendingLabelEdit");
+    CHECK(room_card_hit(240, 180) == tag);
     uint32_t *after = resize(NULL, 480 * 360 * 4);
     glReadPixels(0, 0, 480, 360, GL_RGBA, GL_UNSIGNED_BYTE, after);
     int altered = 0;

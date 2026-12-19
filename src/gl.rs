@@ -177,6 +177,8 @@ impl Drop for Device {
 struct Scene {
     textures: Vec<u32>,
     cards: Vec<RoomCard>,
+    // Keep editor identity out of the C layout and local to this GL context.
+    card_owners: Vec<Option<DrawingRow>>,
     headset: bool,
     mirrors: Option<Rc<crate::effects::MirrorBook>>,
 }
@@ -877,7 +879,7 @@ pub(crate) fn new_texture() -> u32 {
         .unwrap_or(0)
 }
 
-pub(crate) fn set_cards(mut cards: Vec<RoomCard>) {
+pub(crate) fn set_cards(source: PlanRef<'_>, mut cards: Vec<RoomCard>) {
     let Some(context) = active() else { return };
     cards.truncate(512);
     app().room_cards.set(if cards.is_empty() {
@@ -886,7 +888,21 @@ pub(crate) fn set_cards(mut cards: Vec<RoomCard>) {
         cards.as_mut_ptr()
     });
     app().card_count.set(cards.len() as i32);
-    context.scene.borrow_mut().cards = cards;
+    let mut scene = context.scene.borrow_mut();
+    scene.card_owners = cards
+        .iter()
+        .map(|card| DrawingRow::capture(source, c"roomTags", card.tag))
+        .collect();
+    scene.cards = cards;
+}
+
+pub(crate) fn card_target(index: usize) -> Option<(RoomCard, DrawingRow)> {
+    let context = active()?;
+    let scene = context.scene.borrow();
+    Some((
+        *scene.cards.get(index)?,
+        scene.card_owners.get(index).copied().flatten()?,
+    ))
 }
 
 pub(crate) fn card_count() -> usize {
