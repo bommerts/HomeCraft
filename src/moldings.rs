@@ -5182,7 +5182,7 @@ unsafe fn choose_replacement(
 /// # Safety
 /// Run with editor-thread access to the drawing, tools and status control.
 #[no_mangle]
-pub unsafe extern "C" fn molding_click(mut pos: V) -> bool {
+pub unsafe extern "C" fn molding_click(pos: V) -> bool {
     if !editor_available() {
         return false;
     }
@@ -5191,21 +5191,33 @@ pub unsafe extern "C" fn molding_click(mut pos: V) -> bool {
             status();
             return true;
         }
-        let mut last: *mut Json = null_mut::<Json>();
-        if place_corner_trims(
-            plan(),
-            floor_data(),
-            app().faces.as_ptr(),
+        let (mut drawing, graph) = unsafe {
+            (
+                PlanEdit::from_raw(plan()),
+                FaceView::from_raw(app().faces.as_ptr()),
+            )
+        };
+        let placed = place_trims(
+            drawing.reborrow(),
+            app().level.get(),
+            graph,
             app().variant.get() == TRIM_QUOIN,
-            &raw mut pos,
-            &raw mut last,
-        ) > 0
-        {
-            select_one(last);
-            changed(true);
-        } else if !last.is_null() {
-            select_one(last);
-            redraw();
+            Some(pos),
+        );
+        if let Some(index) = placed.last {
+            let owner = drawing.field(c"cornerTrims").at(index).as_mut_ptr();
+            unsafe {
+                select_one(owner);
+            }
+            if placed.count > 0 {
+                unsafe {
+                    changed(true);
+                }
+            } else {
+                unsafe {
+                    redraw();
+                }
+            }
         } else {
             notice(wide_ptr!("Click near the intersection of two walls."));
         }
@@ -5260,7 +5272,7 @@ pub unsafe extern "C" fn molding_click(mut pos: V) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn molding_command(cmd: i32) -> bool {
-    if cmd < TRIM_BOARDS || cmd > MOLD_COVERINGS {
+    if !editor_available() || cmd < TRIM_BOARDS || cmd > MOLD_COVERINGS {
         return false;
     }
     if cmd == MOLD_DEFAULTS {
@@ -5283,15 +5295,14 @@ pub unsafe extern "C" fn molding_command(cmd: i32) -> bool {
         if layer_locked(c"corner-trim".as_ptr().cast_mut()) {
             return true;
         }
-        if place_corner_trims(
-            plan(),
-            floor_data(),
-            app().faces.as_ptr(),
+        let placed = place_trims(
+            PlanEdit::from_raw(plan()),
+            app().level.get(),
+            FaceView::from_raw(app().faces.as_ptr()),
             cmd == TRIM_QUOINS,
-            null_mut::<V>(),
-            null_mut::<*mut Json>(),
-        ) != 0
-        {
+            None,
+        );
+        if placed.count > 0 {
             changed(true);
         } else {
             notice(wide_ptr!("No untrimmed exterior corners found."));

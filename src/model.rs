@@ -647,7 +647,11 @@ unsafe fn migrate(p: *mut Json) -> bool {
     );
     normalize_cad(p);
     normalize_imports(p, true);
-    normalize_trim(p, true);
+    repair_trim(
+        PlanRef::from_raw(scene_library().data),
+        PlanEdit::from_raw(p),
+        true,
+    );
     repair_electrical(
         PlanRef::from_raw(scene_library().data),
         PlanEdit::from_raw(p),
@@ -1923,7 +1927,7 @@ pub unsafe extern "C" fn commit_action(d: *mut Document, label: *mut i8) -> bool
     );
     normalize_cad((*d).plan);
     normalize_imports((*d).plan, false);
-    normalize_trim((*d).plan, false);
+    repair_trim(PlanRef::empty(), PlanEdit::from_raw((*d).plan), false);
     repair_electrical(
         PlanRef::from_raw(scene_library().data),
         PlanEdit::from_raw((*d).plan),

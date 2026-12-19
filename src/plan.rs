@@ -9364,24 +9364,19 @@ unsafe fn molding_plan(d: *mut Draw) {
     }
     let (drawing, level) = unsafe { (PlanRef::from_raw(plan()), PlanRef::from_raw(floor_data())) };
     let group = c"cornerTrims";
+    if drawing.field(group).count() == 0 {
+        return;
+    }
+    let graph = CornerGraph::new(drawing, unsafe { FaceView::from_raw(app().faces.as_ptr()) });
     for trim in drawing.field(group).children() {
         if !trim.is(c"levelId", level.id())
             || !item_visible(drawing, group, trim, c"corner-trim", false)
         {
             continue;
         }
-        let mut points = [V::default(); 6];
-        // SAFETY: the corner helper fills exactly six vertices on success.
-        if !unsafe {
-            corner_outline(
-                drawing.as_ptr().cast_mut(),
-                trim.as_ptr().cast_mut(),
-                app().faces.as_ptr(),
-                points.as_mut_ptr(),
-            )
-        } {
+        let Some(points) = graph.outline(drawing, trim) else {
             continue;
-        }
+        };
         let fill = if trim.is(c"kind", c"quoin") {
             0xadbdc3
         } else {
@@ -12767,8 +12762,12 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         paint_overlay(&raw mut d);
     }
     if (app().corner_hover.get() as i32) != 0 && app().drag.get() == 0 {
-        let mut q: [V; 6] = [V::default(); 6];
-        if corner_preview(app().mouse.get(), &raw mut q as *mut V) {
+        if let Some(q) = preview_corner(
+            PlanRef::from_raw(plan()),
+            FaceView::from_raw(app().faces.as_ptr()),
+            app().variant.get() == TRIM_QUOIN,
+            app().mouse.get(),
+        ) {
             d.dash = 1;
             path(&raw mut d, &q, true, PALETTE.get().line, 4294967295u32, 1);
             d.dash = 0;

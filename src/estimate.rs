@@ -6437,7 +6437,13 @@ unsafe fn calculate(
                     );
                     rail_cost(&mut PlanEdit::from_raw(rows), &rails, true);
                 }
-                corner_costs(p, at(levels, i), &raw mut faces, rows, scope);
+                corner_quantities(
+                    PlanRef::from_raw(p),
+                    PlanRef::from_raw(levels).at(i),
+                    FaceView::from_raw(&faces),
+                    PlanEdit::from_raw(rows),
+                    PlanRef::from_raw(scope),
+                );
                 free_faces(&raw mut faces);
             }
             i += 1;
