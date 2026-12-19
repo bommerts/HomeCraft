@@ -17420,6 +17420,13 @@ static int edit_terrain_panel(HWND h) {
     inspector_change(h, 8, L"3");
     return IDOK;
 }
+static int stale_terrain_panel(HWND h) {
+    inspector_page(h, L"Contours");
+    inspector_change(h, 8, L"6");
+    setstr(get(plan(), "terrain"), "description", "Updated while open");
+    return IDOK;
+}
+
 static void test_terrain_rebuild(void) {
     Json *p = empty_plan();
     Json *t = put(p, "terrain",
@@ -17483,6 +17490,10 @@ static void test_terrain_rebuild(void) {
     f = terrain_field(p);
     CLOSE_TO(f->datum, 37.2);
     terrain_free(f);
+    expected_dialog = 207;
+    dialog_test = stale_terrain_panel;
+    CHECK(!terrain_settings() && !dialog_test);
+    CHECK(is(t, "description", "Updated while open") && num(t, "contourSmoothing") == 3);
     setbool(t, "autoRebuild", true);
     CHECK(commit(&app.doc));
     frame_box(p, floor_data(), 600, 240);

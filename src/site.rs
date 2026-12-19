@@ -1,5 +1,5 @@
 use crate::*;
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 /// An opaque pointer in the native document. Only this module creates
 /// or releases the underlying Rust cache.
 #[repr(C)]
@@ -339,9 +339,21 @@ unsafe fn initial_terrain(p: *mut Json) -> *mut Json {
 /// terrain remains a child of that drawing.
 #[no_mangle]
 pub unsafe extern "C" fn terrain_edit() -> *mut Json {
-    let mut drawing = PlanEdit::from_raw(plan());
+    if !editor_available() {
+        return null_mut();
+    }
+    let (mut drawing, site) = unsafe {
+        (
+            PlanEdit::from_raw(plan()),
+            PlanRef::from_raw(scene_library().data).field(c"site"),
+        )
+    };
+    prepare_terrain(&mut drawing, site);
+    drawing.field(c"terrain").as_mut_ptr()
+}
+
+fn prepare_terrain(drawing: &mut PlanEdit<'_>, site: PlanRef<'_>) {
     if drawing.view().field(c"terrain").kind() != OBJECT {
-        let site = PlanRef::from_raw(scene_library().data).field(c"site");
         let initial = terrain_defaults(drawing.view(), site);
         drawing.replace(c"terrain", initial);
     }
@@ -352,7 +364,6 @@ pub unsafe extern "C" fn terrain_edit() -> *mut Json {
         }
     }
     terrain.set_flag(c"cleared", false);
-    terrain.as_mut_ptr()
 }
 
 fn bound_value(item: &mut PlanEdit<'_>, key: &CStr, default: f64, lo: f64, hi: f64) {
@@ -2092,373 +2103,647 @@ pub static fence_styles: [i8; 133] = [
     116, 32, 105, 114, 111, 110, 124, 104, 111, 114, 105, 122, 111, 110, 116, 97, 108, 61, 72, 111,
     114, 105, 122, 111, 110, 116, 97, 108, 32, 115, 108, 97, 116, 0,
 ];
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct GroundMeasure {
-    pub f: *mut TerrainField,
-    pub depth: f64,
-    pub volume: f64,
-    pub follow: bool,
-    pub triangles: i32,
-}
-unsafe extern "C" fn ground_measure(data: *mut c_void, a: V, b: V, c: V) {
-    let m: *mut GroundMeasure = data as *mut GroundMeasure;
-    let area: f64 = fabs(cross(sub(b, a), sub(c, a))) * 0.5f64;
-    let mean: f64 =
-        (terrain_value((*m).f, a) + terrain_value((*m).f, b) + terrain_value((*m).f, c)) / 3.0f64;
-    (*m).volume += area
-        * ((*m).depth
-            + (if ((*m).follow as i32) != 0 {
-                0.0f64
-            } else {
-                (mean - (*(*m).f).low)
-            }));
-    (*m).triangles += 1;
-}
-
-unsafe fn describe_terrain(draft: *mut Json, t: *mut Json, f: *mut TerrainField) {
-    let state: *mut i8 = if (flag(t, c"cleared".as_ptr().cast_mut()) as i32) != 0 {
+fn describe_terrain(
+    mut draft: PlanEdit<'_>,
+    plan: PlanRef<'_>,
+    field: Option<TerrainView<'_>>,
+    outdated: bool,
+) {
+    let terrain = plan.field(c"terrain");
+    let status = if terrain.flag(c"cleared") {
         c"Cleared. Use Build Terrain to restore the surface."
-            .as_ptr()
-            .cast_mut()
+    } else if field.is_none() {
+        c"No surface"
+    } else if outdated {
+        c"Changed. Use Build Terrain to update the surface."
+    } else if terrain.option(c"autoRebuild", true) {
+        c"Up to date"
     } else {
-        (if f.is_null() {
-            c"No surface".as_ptr().cast_mut()
-        } else {
-            (if (terrain_outdated(app().doc.as_ptr()) as i32) != 0 {
-                c"Changed. Use Build Terrain to update the surface."
-                    .as_ptr()
-                    .cast_mut()
-            } else {
-                (if (option(t, c"autoRebuild".as_ptr().cast_mut(), true) as i32) != 0 {
-                    c"Up to date".as_ptr().cast_mut()
-                } else {
-                    c"Up to date. Manual rebuild is on.".as_ptr().cast_mut()
-                })
-            })
-        })
+        c"Up to date. Manual rebuild is on."
     };
-    setstr(draft, c"_status".as_ptr().cast_mut(), state);
-    let u: i32 = units(plan());
-    let mut lo: [i8; 64] = [0; 64];
-    let mut hi: [i8; 64] = [0; 64];
-    let mut s: [i8; 200] = [0; 200];
-    if !f.is_null() {
-        plan_length(&raw mut lo as *mut i8, (*f).low, plan());
-        plan_length(&raw mut hi as *mut i8, (*f).high, plan());
-        snprintf(
-            &raw mut s as *mut i8,
-            size_of::<[i8; 200]>(),
-            c"%s to %s".as_ptr().cast_mut(),
-            &raw mut lo as *mut i8,
-            &raw mut hi as *mut i8,
+    draft.set_text(c"_status", status);
+    let metric = plan_units(plan) >= MM;
+    // The labels include only formatted numbers, units and fixed punctuation.
+    let mut label = |name: &CStr, value: &str| {
+        draft.set_text(
+            name,
+            &CString::new(value).expect("measurement contains no NUL"),
         );
-        setstr(draft, c"_range".as_ptr().cast_mut(), &raw mut s as *mut i8);
-        let mut m: GroundMeasure = GroundMeasure {
-            f: f,
-            depth: number(t, c"skirt".as_ptr().cast_mut(), 24.0f64),
-            follow: is(
-                t,
-                c"skirtMode".as_ptr().cast_mut(),
-                c"follow".as_ptr().cast_mut(),
-            ),
-            ..Default::default()
+    };
+    if let Some(field) = field {
+        let length = |x| plan_length_text(plan, x);
+        label(
+            c"_range",
+            &format!("{} to {}", length(field.low), length(field.high)),
+        );
+        let depth = terrain.number(c"skirt", 24.);
+        let follow = terrain.is(c"skirtMode", c"follow");
+        let (mut volume, mut count) = (0., 0);
+        surface_triangles(Some(field.grid), field.rings, |a, b, c| {
+            let area = fabs(cross(sub(b, a), sub(c, a))) * 0.5;
+            let mean = (field.value(a) + field.value(b) + field.value(c)) / 3.;
+            volume += area * (depth + if follow { 0. } else { mean - field.low });
+            count += 1;
+        });
+        label(c"_triangles", &count.to_string());
+        label(c"_size", &length(field.grid.dx));
+        let volume = if metric {
+            format!("{:.1} m\u{b3}", volume * 0.0254 * 0.0254 * 0.0254)
+        } else {
+            format!("{:.1} cu yd", volume / 46656.)
         };
-        terrain_triangles(
-            f,
-            (*f).rings,
-            Some(ground_measure),
-            &raw mut m as *mut c_void,
-        );
-        snprintf(
-            &raw mut s as *mut i8,
-            size_of::<[i8; 200]>(),
-            c"%d".as_ptr().cast_mut(),
-            m.triangles,
-        );
-        setstr(
-            draft,
-            c"_triangles".as_ptr().cast_mut(),
-            &raw mut s as *mut i8,
-        );
-        plan_length(&raw mut lo as *mut i8, (*f).dx, plan());
-        setstr(draft, c"_size".as_ptr().cast_mut(), &raw mut lo as *mut i8);
-        snprintf(
-            &raw mut s as *mut i8,
-            size_of::<[i8; 200]>(),
-            if u >= MM {
-                c"%.1f m\xc2\xb3".as_ptr().cast_mut()
-            } else {
-                c"%.1f cu yd".as_ptr().cast_mut()
-            },
-            if u >= MM {
-                (m.volume * 0.0254f64 * 0.0254f64 * 0.0254f64)
-            } else {
-                (m.volume / 46656.0f64)
-            },
-        );
-        setstr(draft, c"_volume".as_ptr().cast_mut(), &raw mut s as *mut i8);
-        plan_length(&raw mut lo as *mut i8, (*f).datum, plan());
-        setstr(draft, c"_datum".as_ptr().cast_mut(), &raw mut lo as *mut i8);
+        label(c"_volume", &volume);
+        label(c"_datum", &length(field.datum));
     }
-    let per: *mut Json = if count(get(t, c"perimeter".as_ptr().cast_mut())) >= 3 {
-        get(t, c"perimeter".as_ptr().cast_mut())
+    let perimeter = terrain.field(c"perimeter");
+    let ring = if perimeter.count() >= 3 {
+        Some(perimeter)
     } else {
-        (if !f.is_null() {
-            (*f).perimeter
-        } else {
-            null_mut::<Json>()
-        })
+        field.map(|g| g.perimeter)
     };
-    if !per.is_null() {
-        plan_length(&raw mut lo as *mut i8, site_path_length(per, true), plan());
-        setstr(
-            draft,
-            c"_length".as_ptr().cast_mut(),
-            &raw mut lo as *mut i8,
-        );
-        format_area(&raw mut lo as *mut i8, fabs(polygon_signed_area(per)), u);
-        setstr(draft, c"_area".as_ptr().cast_mut(), &raw mut lo as *mut i8);
-        setnum(draft, c"_edges".as_ptr().cast_mut(), count(per) as f64);
-        let mut outside: i32 = 0;
-        let mut groups: [*mut i8; 4] = [
-            c"paved".as_ptr().cast_mut(),
-            c"propertyLines".as_ptr().cast_mut(),
-            c"fences".as_ptr().cast_mut(),
-            c"terrainWalls".as_ptr().cast_mut(),
-        ];
-        {
-            let mut k: i32 = 0;
-            while (k < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-                {
-                    let list: *mut Json = get(plan(), groups[k as usize]);
-                    {
-                        let mut i: i32 = 0;
-                        while i < count(list) {
-                            {
-                                let a: *mut Json = get(at(list, i), c"pts".as_ptr().cast_mut());
-                                {
-                                    let mut j: i32 = 0;
-                                    'cycle3: while j < count(a) {
-                                        if !in_outline(per, xy(at(a, j)))
-                                            && site_project(
-                                                per,
-                                                true,
-                                                xy(at(a, j)),
-                                                null_mut::<f64>(),
-                                                null_mut::<V>(),
-                                                null_mut::<i32>(),
-                                            ) > 0.0001f64
-                                        {
-                                            outside += 1;
-                                            break 'cycle3;
-                                        }
-                                        j += 1;
-                                    }
-                                }
-                            }
-                            i += 1;
-                        }
-                    }
+    if let Some(ring) = ring {
+        let path = SitePath::Saved(ring);
+        label(c"_length", &plan_length_text(plan, path.length(true)));
+        label(c"_area", &area_text(fabs(ring_signed_area(ring)), metric));
+        draft.set_number(c"_edges", ring.count() as f64);
+        let mut outside = 0usize;
+        for group in [c"paved", c"propertyLines", c"fences", c"terrainWalls"] {
+            for item in plan.field(group).children() {
+                if item.field(c"pts").children().map(PlanRef::xy).any(|p| {
+                    !inside_ring(ring, p) && path.project(true, p, false).distance > 0.0001
+                }) {
+                    outside += 1;
                 }
-                k += 1;
             }
         }
-        setnum(draft, c"_outside".as_ptr().cast_mut(), outside as f64);
+        draft.set_number(c"_outside", outside as f64);
     }
-    setnum(
-        draft,
-        c"_points".as_ptr().cast_mut(),
-        count(get(t, c"points".as_ptr().cast_mut())) as f64,
-    );
-    setnum(
-        draft,
-        c"_lines".as_ptr().cast_mut(),
-        count(get(t, c"lines".as_ptr().cast_mut())) as f64,
-    );
-    setnum(
-        draft,
-        c"_breaks".as_ptr().cast_mut(),
-        count(get(t, c"breaks".as_ptr().cast_mut())) as f64,
-    );
-    setnum(
-        draft,
-        c"_mods".as_ptr().cast_mut(),
-        count(get(t, c"modifiers".as_ptr().cast_mut())) as f64,
-    );
+    for (label, key) in [
+        (c"_points", c"points"),
+        (c"_lines", c"lines"),
+        (c"_breaks", c"breaks"),
+        (c"_mods", c"modifiers"),
+    ] {
+        draft.set_number(label, terrain.field(key).count() as f64);
+    }
 }
 
+/// Only owned labels and settings enter the dialog. Saved positions and
+/// measurements are values, independent of the drawing and survey cache.
+struct TerrainForm {
+    draft: json::Owned,
+    fields: InspectorFields,
+    grade: f64,
+    reference: V,
+    elevation: f64,
+    stamp: u64,
+    cleared: bool,
+}
+
+impl TerrainForm {
+    fn new(
+        library: PlanRef<'_>,
+        plan: PlanRef<'_>,
+        field: Option<TerrainView<'_>>,
+        outdated: bool,
+    ) -> Self {
+        let site = library.field(c"site");
+        let terrain = plan.field(c"terrain");
+        let mut draft = terrain_defaults(plan, site);
+        if terrain.kind() == OBJECT {
+            for value in terrain.children() {
+                if !matches!(value.kind(), ARRAY | OBJECT | NIL) {
+                    if let Some(key) = value.key() {
+                        draft.edit().copy_value(key, value);
+                    }
+                }
+            }
+        }
+        let grade = plan
+            .settings()
+            .number(c"grade", plan.field(c"foundation").number(c"grade", -12.));
+        draft.edit().set_number(c"grade", grade);
+        describe_terrain(draft.edit(), plan, field, outdated);
+        let saved = terrain.field(c"refPoint");
+        let reference = if saved.is_null() {
+            field.map_or(V::default(), |g| g.reference)
+        } else {
+            saved.xy()
+        };
+        let elevation = field.map_or(grade, |g| g.site_height(reference));
+        let z = field.map_or(0., |g| g.datum);
+        let metric = plan_units(plan) >= MM;
+        let automatic = terrain.field(c"perimeter").count() < 3;
+        let mats = site.field(c"materials");
+        let mut fields = InspectorFields::default();
+        fields
+            .add(
+                wide_str!("Terrain"),
+                c"grade",
+                wide_str!("Finished grade"),
+                DISTANCE,
+            )
+            .range(-12., -120000., 120000.);
+        fields.add(wide_str!("Terrain"),c"elevationMode",wide_str!("Elevation reference"),CHOICE).options(c"auto=Automatic|reference=Reference point|contour0=Zero contour|pad=Building pad elevation");
+        fields
+            .add(
+                wide_str!("Terrain"),
+                c"datum",
+                wide_str!("Building pad elevation"),
+                DISTANCE,
+            )
+            .range(z, -10000000., 10000000.);
+        fields
+            .add(
+                wide_str!("Terrain"),
+                c"surfaceAt",
+                wide_str!("Reference height"),
+                DISTANCE,
+            )
+            .range(grade, -10000000., 10000000.);
+        fields
+            .add(
+                wide_str!("Terrain"),
+                c"pad",
+                wide_str!("Flatten under building"),
+                CHECK_BOX,
+            )
+            .initial(1.);
+        fields
+            .add(
+                wide_str!("Terrain"),
+                c"padMargin",
+                wide_str!("Pad margin"),
+                DISTANCE,
+            )
+            .range(60., 0., 100000.);
+        fields
+            .add(
+                wide_str!("Terrain"),
+                c"clipBuilding",
+                wide_str!("Cut around buildings"),
+                CHECK_BOX,
+            )
+            .initial(1.);
+        fields
+            .add(
+                wide_str!("Terrain"),
+                c"automaticBounds",
+                wide_str!("Automatic perimeter"),
+                CHECK_BOX,
+            )
+            .initial(f64::from(automatic));
+        fields
+            .add(
+                wide_str!("Terrain"),
+                c"autoRebuild",
+                wide_str!("Auto rebuild terrain"),
+                CHECK_BOX,
+            )
+            .initial(1.);
+        fields.add(
+            wide_str!("Reference"),
+            c"_status",
+            wide_str!("Status"),
+            READ_FIELD,
+        );
+        fields.add(
+            wide_str!("Reference"),
+            c"_range",
+            wide_str!("Elevation range"),
+            READ_FIELD,
+        );
+        fields.add(
+            wide_str!("Reference"),
+            c"_datum",
+            wide_str!("Current pad elevation"),
+            READ_FIELD,
+        );
+        fields
+            .add(
+                wide_str!("Reference"),
+                c"_x",
+                wide_str!("Reference X"),
+                DISTANCE,
+            )
+            .range(reference.x, -10000000., 10000000.);
+        fields
+            .add(
+                wide_str!("Reference"),
+                c"_y",
+                wide_str!("Reference Y"),
+                DISTANCE,
+            )
+            .range(reference.y, -10000000., 10000000.);
+        fields.add(
+            wide_str!("Reference"),
+            c"_outside",
+            wide_str!("Items outside perimeter"),
+            READ_FIELD,
+        );
+        fields.add(
+            wide_str!("Reference"),
+            c"_fit",
+            wide_str!("Fit perimeter to building"),
+            CHECK_BOX,
+        );
+        fields.add(
+            wide_str!("Reference"),
+            c"_rebuild",
+            wide_str!("Rebuild on OK"),
+            CHECK_BOX,
+        );
+        fields
+            .add(
+                wide_str!("Surface"),
+                c"quality",
+                wide_str!("Mesh quality"),
+                CHOICE,
+            )
+            .options(c"low=Low|medium=Medium|high=High|custom=Custom");
+        fields
+            .add(
+                wide_str!("Surface"),
+                c"triangles",
+                wide_str!("Custom triangle target"),
+                INTEGER,
+            )
+            .range(32000., 200., 124000.);
+        fields
+            .add(
+                wide_str!("Surface"),
+                c"smoothing",
+                wide_str!("Surface smoothing"),
+                CHOICE,
+            )
+            .options(c"linear=Linear|low=Low|medium=Medium|high=High");
+        let choice = fields.add(
+            wide_str!("Surface"),
+            c"material",
+            wide_str!("Material"),
+            CHOICE,
+        );
+        if let Some(items) = mats.duplicate() {
+            choice.items(items);
+        }
+        let choice = fields.add(
+            wide_str!("Surface"),
+            c"skirtMaterial",
+            wide_str!("Skirt material"),
+            CHOICE,
+        );
+        if let Some(items) = mats.duplicate() {
+            choice.items(items);
+        }
+        fields
+            .add(
+                wide_str!("Surface"),
+                c"skirt",
+                wide_str!("Skirt depth"),
+                DISTANCE,
+            )
+            .range(24., 0., 1000000.);
+        fields
+            .add(
+                wide_str!("Surface"),
+                c"skirtMode",
+                wide_str!("Skirt bottom"),
+                CHOICE,
+            )
+            .options(c"flat=Flat|follow=Follow terrain");
+        fields
+            .add(
+                wide_str!("Contours"),
+                c"showContours",
+                wide_str!("Show contours"),
+                CHECK_BOX,
+            )
+            .initial(1.);
+        fields
+            .add(
+                wide_str!("Contours"),
+                c"contourInterval",
+                wide_str!("Contour interval"),
+                POSITIVE,
+            )
+            .range(if metric { 250. / 25.4 } else { 12. }, 0.1f64, 1000000.);
+        fields
+            .add(
+                wide_str!("Contours"),
+                c"primaryEvery",
+                wide_str!("Primary every"),
+                INTEGER,
+            )
+            .range(if metric { 4. } else { 5. }, 1., 1000.);
+        fields
+            .add(
+                wide_str!("Contours"),
+                c"contourOffset",
+                wide_str!("Contour offset"),
+                DISTANCE,
+            )
+            .range(0., -10000000., 10000000.);
+        fields
+            .add(
+                wide_str!("Contours"),
+                c"labelContours",
+                wide_str!("Label contours"),
+                CHECK_BOX,
+            )
+            .initial(1.);
+        fields.add(
+            wide_str!("Contours"),
+            c"labelSecondary",
+            wide_str!("Label secondary"),
+            CHECK_BOX,
+        );
+        fields.add(
+            wide_str!("Contours"),
+            c"highlightNegative",
+            wide_str!("Highlight negative"),
+            CHECK_BOX,
+        );
+        fields
+            .add(
+                wide_str!("Contours"),
+                c"labelUnits",
+                wide_str!("Label units"),
+                CHOICE,
+            )
+            .options(c"auto=Plan units|ft=Decimal feet|in=Feet and inches|m=Meters|mm=Millimeters");
+        fields
+            .add(
+                wide_str!("Contours"),
+                c"contourSmoothing",
+                wide_str!("Smoothing passes"),
+                INTEGER,
+            )
+            .range(1., 0., 6.);
+        fields.add(
+            wide_str!("Plan"),
+            c"lineColor",
+            wide_str!("Perimeter color"),
+            HEX_COLOR,
+        );
+        fields
+            .add(
+                wide_str!("Plan"),
+                c"lineWeight",
+                wide_str!("Line weight"),
+                INTEGER,
+            )
+            .range(2., 1., 12.);
+        fields
+            .add(
+                wide_str!("Plan"),
+                c"linePattern",
+                wide_str!("Line pattern"),
+                CHOICE,
+            )
+            .initial(2.)
+            .options(c"solid=Solid|dashed=Dashed|dash-dot=Dash-dot");
+        fields
+            .add(
+                wide_str!("Plan"),
+                c"fill",
+                wide_str!("Fill terrain"),
+                CHECK_BOX,
+            )
+            .initial(1.);
+        fields.add(
+            wide_str!("Plan"),
+            c"fillColor",
+            wide_str!("Fill color"),
+            HEX_COLOR,
+        );
+        fields.add(
+            wide_str!("Plan"),
+            c"showLabel",
+            wide_str!("Show label"),
+            CHECK_BOX,
+        );
+        fields.add(wide_str!("Plan"), c"labelText", wide_str!("Label"), LABEL);
+        fields.add(
+            wide_str!("Plan"),
+            c"description",
+            wide_str!("Description"),
+            LABEL,
+        );
+        fields.add(wide_str!("Plan"), c"comments", wide_str!("Comments"), LABEL);
+        fields.add(
+            wide_str!("Measurements"),
+            c"_length",
+            wide_str!("Perimeter"),
+            READ_FIELD,
+        );
+        fields.add(
+            wide_str!("Measurements"),
+            c"_area",
+            wide_str!("Area"),
+            READ_FIELD,
+        );
+        fields.add(
+            wide_str!("Measurements"),
+            c"_volume",
+            wide_str!("Volume"),
+            READ_FIELD,
+        );
+        fields.add(
+            wide_str!("Measurements"),
+            c"_edges",
+            wide_str!("Perimeter edges"),
+            READ_FIELD,
+        );
+        fields.add(
+            wide_str!("Measurements"),
+            c"_triangles",
+            wide_str!("Surface triangles"),
+            READ_FIELD,
+        );
+        fields.add(
+            wide_str!("Measurements"),
+            c"_size",
+            wide_str!("Triangle size"),
+            READ_FIELD,
+        );
+        fields.add(
+            wide_str!("Elevation data"),
+            c"_points",
+            wide_str!("Elevation points"),
+            READ_FIELD,
+        );
+        fields.add(
+            wide_str!("Elevation data"),
+            c"_lines",
+            wide_str!("Lines and regions"),
+            READ_FIELD,
+        );
+        fields.add(
+            wide_str!("Elevation data"),
+            c"_breaks",
+            wide_str!("Terrain breaks"),
+            READ_FIELD,
+        );
+        fields.add(
+            wide_str!("Elevation data"),
+            c"_mods",
+            wide_str!("Modifiers and holes"),
+            READ_FIELD,
+        );
+        fields.add(
+            wide_str!("Elevation data"),
+            c"_defaultContours",
+            wide_str!("Reset contour spacing"),
+            CHECK_BOX,
+        );
+        fields.add(
+            wide_str!("Elevation data"),
+            c"_remove",
+            wide_str!("Remove elevation data"),
+            CHECK_BOX,
+        );
+        Self {
+            draft,
+            fields,
+            grade,
+            reference,
+            elevation,
+            stamp: plan.stamp(0),
+            cleared: terrain.flag(c"cleared"),
+        }
+    }
+
+    fn apply(mut self, library: PlanRef<'_>, mut plan: PlanEdit<'_>) -> Option<bool> {
+        if self.stamp != plan.view().stamp(0) {
+            return None;
+        }
+        let manual = self.draft.view().num(c"grade");
+        if fabs(manual - self.grade) > 0.0001 {
+            plan.field(c"settings").set_number(c"grade", manual);
+            let mut foundation = plan.field(c"foundation");
+            foundation.set_flag(c"gradeAuto", false);
+            foundation.set_number(c"grade", manual);
+        }
+        prepare_terrain(&mut plan, library.field(c"site"));
+        for (key, slot) in [
+            (c"material", c"terrain:surface"),
+            (c"skirtMaterial", c"terrain:skirt"),
+        ] {
+            if !plan
+                .view()
+                .field(c"terrain")
+                .is(key, self.draft.view().text(key))
+            {
+                plan.field(c"materials").unset(slot);
+            }
+        }
+        let draft = self.draft.view();
+        if !draft.field(c"_x").is_null() || !draft.field(c"_y").is_null() {
+            let point = v(
+                draft.number(c"_x", self.reference.x),
+                draft.number(c"_y", self.reference.y),
+            );
+            plan.field(c"terrain").set_point(c"refPoint", point);
+            if !draft.is(c"elevationMode", c"reference") && draft.field(c"surfaceAt").is_null() {
+                self.draft
+                    .edit()
+                    .set_number(c"surfaceAt", round(self.elevation * 100.) / 100.);
+            }
+            self.draft.edit().set_text(c"elevationMode", c"reference");
+        }
+        let draft = self.draft.view();
+        if !draft.field(c"automaticBounds").is_null() {
+            if draft.flag(c"automaticBounds") {
+                plan.field(c"terrain")
+                    .replace(c"perimeter", json::Owned::empty_array());
+            } else if plan.view().field(c"terrain").field(c"perimeter").count() < 3 {
+                let bounds = site_extent(library, plan.view(), false);
+                plan.field(c"terrain")
+                    .replace(c"perimeter", box_ring(bounds));
+            }
+        }
+        let mut terrain = plan.field(c"terrain");
+        for item in draft.children() {
+            let Some(key) = item.key() else { continue };
+            if !key.to_bytes().starts_with(b"_")
+                && !matches!(item.kind(), ARRAY | OBJECT)
+                && !matches!(key.to_bytes(), b"automaticBounds" | b"grade" | b"cleared")
+            {
+                terrain.copy_value(key, item);
+            }
+        }
+        if draft.flag(c"_defaultContours") {
+            terrain.set_null(c"contourInterval");
+            terrain.set_null(c"primaryEvery");
+            terrain.unset(c"customContours");
+        } else if terrain.view().num(c"contourInterval") == 12.
+            && terrain.view().number(c"primaryEvery", 5.) == 5.
+        {
+            terrain.set_flag(c"customContours", true);
+        }
+        if draft.flag(c"_remove") {
+            for group in [c"points", c"lines", c"breaks", c"modifiers"] {
+                terrain.replace(group, json::Owned::empty_array());
+            }
+        }
+        let fit = draft.flag(c"_fit");
+        let rebuild = fit || draft.flag(c"_rebuild");
+        if !rebuild && self.cleared {
+            terrain.set_flag(c"cleared", true);
+        }
+        if fit {
+            fit_boundary(library, plan);
+        }
+        Some(rebuild)
+    }
+}
+
+/// # Safety
+/// Run on the editor thread with an editable plan. Dialog callbacks may
+/// change or replace the drawing, so no borrowed rows cross the modal call.
 #[no_mangle]
 pub unsafe extern "C" fn terrain_settings() -> bool {
-    let mut t: *mut Json = get(plan(), c"terrain".as_ptr().cast_mut());
-    let draft: *mut Json = initial_terrain(plan());
-    if !t.is_null() && (*t).kind == OBJECT {
-        {
-            let mut i: i32 = 0;
-            while i < count(t) {
-                {
-                    let item: *mut Json = at(t, i);
-                    if (*item).kind != ARRAY && (*item).kind != OBJECT && (*item).kind != NIL {
-                        put(draft, (*item).key, copy(item));
-                    }
-                }
-                i += 1;
-            }
-        }
-    }
-    let grade: f64 = number(
-        settings(plan()),
-        c"grade".as_ptr().cast_mut(),
-        number(
-            get(plan(), c"foundation".as_ptr().cast_mut()),
-            c"grade".as_ptr().cast_mut(),
-            -12i32 as f64,
-        ),
-    );
-    setnum(draft, c"grade".as_ptr().cast_mut(), grade);
-    let metric: bool = units(plan()) >= MM;
-    let cleared: bool = flag(t, c"cleared".as_ptr().cast_mut());
-    let held = acquire_terrain(PlanRef::from_raw(plan()));
-    describe_terrain(
-        draft,
-        t,
-        held.as_ref().map_or(null_mut(), TerrainOwner::as_ptr),
-    );
-    let field = held.as_ref().map(TerrainOwner::view);
-    let saved = PlanRef::from_raw(t).field(c"refPoint");
-    let ref_ = if !saved.is_null() {
-        saved.xy()
-    } else {
-        field.map_or(V::default(), |f| f.reference)
+    let Some(mark) = DrawingMark::capture() else {
+        return false;
     };
-    let z = field.map_or(0., |g| g.datum);
-    let here = field.map_or(grade, |g| g.site_height(ref_));
-    let mats: *mut Json = property(scene_library().data, c"site.materials".as_ptr().cast_mut());
-    let mut fields: [Setting; 54] = [Setting { page: wide_ptr!("Terrain"), path: c"grade".as_ptr().cast_mut(), label: wide_ptr!("Finished grade"), type_: DISTANCE, initial:   -12i32  as f64 , min:   -120000i32  as f64 , max: 120000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"elevationMode".as_ptr().cast_mut(), label: wide_ptr!("Elevation reference"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Automatic|reference=Reference point|contour0=Zero contour|pad=Building pad elevation".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"datum".as_ptr().cast_mut(), label: wide_ptr!("Building pad elevation"), type_: DISTANCE, initial: z, min:  -10000000.0f64 , max: 10000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"surfaceAt".as_ptr().cast_mut(), label: wide_ptr!("Reference height"), type_: DISTANCE, initial: num(draft, c"grade".as_ptr().cast_mut()), min:  -10000000.0f64 , max: 10000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"pad".as_ptr().cast_mut(), label: wide_ptr!("Flatten under building"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"padMargin".as_ptr().cast_mut(), label: wide_ptr!("Pad margin"), type_: DISTANCE, initial: 60.0f64, min: 0.0f64, max: 100000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"clipBuilding".as_ptr().cast_mut(), label: wide_ptr!("Cut around buildings"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"automaticBounds".as_ptr().cast_mut(), label: wide_ptr!("Automatic perimeter"), type_: CHECK_BOX, initial: (((count(get(t, c"perimeter".as_ptr().cast_mut())) < 3) as i32) as f64), ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"autoRebuild".as_ptr().cast_mut(), label: wide_ptr!("Auto rebuild terrain"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Reference"), path: c"_status".as_ptr().cast_mut(), label: wide_ptr!("Status"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Reference"), path: c"_range".as_ptr().cast_mut(), label: wide_ptr!("Elevation range"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Reference"), path: c"_datum".as_ptr().cast_mut(), label: wide_ptr!("Current pad elevation"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Reference"), path: c"_x".as_ptr().cast_mut(), label: wide_ptr!("Reference X"), type_: DISTANCE, initial:  ref_ .x, min:  -10000000.0f64 , max: 10000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Reference"), path: c"_y".as_ptr().cast_mut(), label: wide_ptr!("Reference Y"), type_: DISTANCE, initial:  ref_ .y, min:  -10000000.0f64 , max: 10000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Reference"), path: c"_outside".as_ptr().cast_mut(), label: wide_ptr!("Items outside perimeter"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Reference"), path: c"_fit".as_ptr().cast_mut(), label: wide_ptr!("Fit perimeter to building"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Reference"), path: c"_rebuild".as_ptr().cast_mut(), label: wide_ptr!("Rebuild on OK"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Surface"), path: c"quality".as_ptr().cast_mut(), label: wide_ptr!("Mesh quality"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"low=Low|medium=Medium|high=High|custom=Custom".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Surface"), path: c"triangles".as_ptr().cast_mut(), label: wide_ptr!("Custom triangle target"), type_: INTEGER, initial: 32000.0f64, min: 200.0f64, max: 124000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Surface"), path: c"smoothing".as_ptr().cast_mut(), label: wide_ptr!("Surface smoothing"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"linear=Linear|low=Low|medium=Medium|high=High".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Surface"), path: c"material".as_ptr().cast_mut(), label: wide_ptr!("Material"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("Surface"), path: c"skirtMaterial".as_ptr().cast_mut(), label: wide_ptr!("Skirt material"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("Surface"), path: c"skirt".as_ptr().cast_mut(), label: wide_ptr!("Skirt depth"), type_: DISTANCE, initial: 24.0f64, min: 0.0f64, max: 1000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Surface"), path: c"skirtMode".as_ptr().cast_mut(), label: wide_ptr!("Skirt bottom"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"flat=Flat|follow=Follow terrain".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Contours"), path: c"showContours".as_ptr().cast_mut(), label: wide_ptr!("Show contours"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Contours"), path: c"contourInterval".as_ptr().cast_mut(), label: wide_ptr!("Contour interval"), type_: POSITIVE, initial:  if  (metric as i32) != 0  { (250.0f64 / 25.4f64) } else { 12.0f64 } , min: 0.1f64, max: 1000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Contours"), path: c"primaryEvery".as_ptr().cast_mut(), label: wide_ptr!("Primary every"), type_: INTEGER, initial:  (if  (metric as i32) != 0  { 4 } else { 5 }) as f64 , min: 1.0f64, max: 1000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Contours"), path: c"contourOffset".as_ptr().cast_mut(), label: wide_ptr!("Contour offset"), type_: DISTANCE, initial: 0.0f64, min:  -10000000.0f64 , max: 10000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Contours"), path: c"labelContours".as_ptr().cast_mut(), label: wide_ptr!("Label contours"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Contours"), path: c"labelSecondary".as_ptr().cast_mut(), label: wide_ptr!("Label secondary"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Contours"), path: c"highlightNegative".as_ptr().cast_mut(), label: wide_ptr!("Highlight negative"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Contours"), path: c"labelUnits".as_ptr().cast_mut(), label: wide_ptr!("Label units"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Plan units|ft=Decimal feet|in=Feet and inches|m=Meters|mm=Millimeters".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Contours"), path: c"contourSmoothing".as_ptr().cast_mut(), label: wide_ptr!("Smoothing passes"), type_: INTEGER, initial: 1.0f64, min: 0.0f64, max: 6.0f64, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"lineColor".as_ptr().cast_mut(), label: wide_ptr!("Perimeter color"), type_: HEX_COLOR, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"lineWeight".as_ptr().cast_mut(), label: wide_ptr!("Line weight"), type_: INTEGER, initial: 2.0f64, min: 1.0f64, max: 12.0f64, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"linePattern".as_ptr().cast_mut(), label: wide_ptr!("Line pattern"), type_: CHOICE, initial: 2.0f64, min: 0.0f64, max: 0.0f64, options: c"solid=Solid|dashed=Dashed|dash-dot=Dash-dot".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"fill".as_ptr().cast_mut(), label: wide_ptr!("Fill terrain"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"fillColor".as_ptr().cast_mut(), label: wide_ptr!("Fill color"), type_: HEX_COLOR, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"showLabel".as_ptr().cast_mut(), label: wide_ptr!("Show label"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"labelText".as_ptr().cast_mut(), label: wide_ptr!("Label"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"description".as_ptr().cast_mut(), label: wide_ptr!("Description"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"comments".as_ptr().cast_mut(), label: wide_ptr!("Comments"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Measurements"), path: c"_length".as_ptr().cast_mut(), label: wide_ptr!("Perimeter"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Measurements"), path: c"_area".as_ptr().cast_mut(), label: wide_ptr!("Area"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Measurements"), path: c"_volume".as_ptr().cast_mut(), label: wide_ptr!("Volume"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Measurements"), path: c"_edges".as_ptr().cast_mut(), label: wide_ptr!("Perimeter edges"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Measurements"), path: c"_triangles".as_ptr().cast_mut(), label: wide_ptr!("Surface triangles"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Measurements"), path: c"_size".as_ptr().cast_mut(), label: wide_ptr!("Triangle size"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Elevation data"), path: c"_points".as_ptr().cast_mut(), label: wide_ptr!("Elevation points"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Elevation data"), path: c"_lines".as_ptr().cast_mut(), label: wide_ptr!("Lines and regions"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Elevation data"), path: c"_breaks".as_ptr().cast_mut(), label: wide_ptr!("Terrain breaks"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Elevation data"), path: c"_mods".as_ptr().cast_mut(), label: wide_ptr!("Modifiers and holes"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Elevation data"), path: c"_defaultContours".as_ptr().cast_mut(), label: wide_ptr!("Reset contour spacing"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Elevation data"), path: c"_remove".as_ptr().cast_mut(), label: wide_ptr!("Remove elevation data"), type_: CHECK_BOX, ..Default::default() }];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Terrain Specification"),
-        target: draft,
-        fields: &raw mut fields as *mut Setting,
-        count: ((size_of::<[Setting; 54]>() / size_of::<Setting>()) as i32),
-        ..Default::default()
+    let mut form = {
+        let (drawing, library) = unsafe {
+            (
+                PlanRef::from_raw(plan()),
+                PlanRef::from_raw(scene_library().data),
+            )
+        };
+        let field = unsafe { acquire_terrain(drawing) };
+        let outdated = unsafe { terrain_outdated(app().doc.as_ptr()) };
+        TerrainForm::new(
+            library,
+            drawing,
+            field.as_ref().map(TerrainOwner::view),
+            outdated,
+        )
     };
-    let ok: bool = inspect_settings(&raw mut ui);
-    if ok {
-        if fabs(num(draft, c"grade".as_ptr().cast_mut()) - grade) > 0.0001f64 {
-            let foundation: *mut Json = get(plan(), c"foundation".as_ptr().cast_mut());
-            let manual: f64 = num(draft, c"grade".as_ptr().cast_mut());
-            setnum(settings(plan()), c"grade".as_ptr().cast_mut(), manual);
-            setbool(foundation, c"gradeAuto".as_ptr().cast_mut(), false);
-            setnum(foundation, c"grade".as_ptr().cast_mut(), manual);
-        }
-        t = terrain_edit();
-        if !is(
-            t,
-            c"material".as_ptr().cast_mut(),
-            text(draft, c"material".as_ptr().cast_mut()),
-        ) {
-            unset(
-                get(plan(), c"materials".as_ptr().cast_mut()),
-                c"terrain:surface".as_ptr().cast_mut(),
-            );
-        }
-        if !is(
-            t,
-            c"skirtMaterial".as_ptr().cast_mut(),
-            text(draft, c"skirtMaterial".as_ptr().cast_mut()),
-        ) {
-            unset(
-                get(plan(), c"materials".as_ptr().cast_mut()),
-                c"terrain:skirt".as_ptr().cast_mut(),
-            );
-        }
-        if !get(draft, c"_x".as_ptr().cast_mut()).is_null()
-            || !get(draft, c"_y".as_ptr().cast_mut()).is_null()
-        {
-            setpt(
-                t,
-                c"refPoint".as_ptr().cast_mut(),
-                v(
-                    number(draft, c"_x".as_ptr().cast_mut(), ref_.x),
-                    number(draft, c"_y".as_ptr().cast_mut(), ref_.y),
-                ),
-            );
-            if !is(
-                draft,
-                c"elevationMode".as_ptr().cast_mut(),
-                c"reference".as_ptr().cast_mut(),
-            ) && get(draft, c"surfaceAt".as_ptr().cast_mut()).is_null()
-            {
-                setnum(
-                    draft,
-                    c"surfaceAt".as_ptr().cast_mut(),
-                    round(here * 100.0f64) / 100.0f64,
-                );
-            }
-            setstr(
-                draft,
-                c"elevationMode".as_ptr().cast_mut(),
-                c"reference".as_ptr().cast_mut(),
-            );
-        }
-        if !get(draft, c"automaticBounds".as_ptr().cast_mut()).is_null() {
-            if flag(draft, c"automaticBounds".as_ptr().cast_mut()) {
-                put(t, c"perimeter".as_ptr().cast_mut(), node(ARRAY));
-            } else if count(get(t, c"perimeter".as_ptr().cast_mut())) < 3 {
-                let b: Bounds = site_bounds(plan());
-                let a: *mut Json = put(t, c"perimeter".as_ptr().cast_mut(), node(ARRAY));
-                push(a, point(b.lo));
-                push(a, point(v(b.hi.x, b.lo.y)));
-                push(a, point(b.hi));
-                push(a, point(v(b.lo.x, b.hi.y)));
-            }
-        }
-        {
-            let mut i: i32 = 0;
-            while i < count(draft) {
-                {
-                    let item: *mut Json = at(draft, i);
-                    if (*(*item).key.offset(0isize) as i32) != 95
-                        && (*item).kind != ARRAY
-                        && (*item).kind != OBJECT
-                        && !(strcmp((*item).key, c"automaticBounds".as_ptr().cast_mut()) == 0)
-                        && !(strcmp((*item).key, c"grade".as_ptr().cast_mut()) == 0)
-                        && !(strcmp((*item).key, c"cleared".as_ptr().cast_mut()) == 0)
-                    {
-                        put(t, (*item).key, copy(item));
-                    }
-                }
-                i += 1;
-            }
-        }
-        if flag(draft, c"_defaultContours".as_ptr().cast_mut()) {
-            put(t, c"contourInterval".as_ptr().cast_mut(), node(NIL));
-            put(t, c"primaryEvery".as_ptr().cast_mut(), node(NIL));
-            unset(t, c"customContours".as_ptr().cast_mut());
-        } else if num(t, c"contourInterval".as_ptr().cast_mut()) == 12.0f64
-            && number(t, c"primaryEvery".as_ptr().cast_mut(), 5.0f64) == 5.0f64
-        {
-            setbool(t, c"customContours".as_ptr().cast_mut(), true);
-        }
-        if flag(draft, c"_remove".as_ptr().cast_mut()) {
-            put(t, c"points".as_ptr().cast_mut(), node(ARRAY));
-            put(t, c"lines".as_ptr().cast_mut(), node(ARRAY));
-            put(t, c"breaks".as_ptr().cast_mut(), node(ARRAY));
-            put(t, c"modifiers".as_ptr().cast_mut(), node(ARRAY));
-        }
-        if flag(draft, c"_fit".as_ptr().cast_mut()) {
-            fit_terrain(plan());
-        }
-        if (flag(draft, c"_rebuild".as_ptr().cast_mut()) as i32) != 0
-            || (flag(draft, c"_fit".as_ptr().cast_mut()) as i32) != 0
-        {
-            terrain_rebuild(app().doc.as_ptr());
-        } else if cleared {
-            setbool(t, c"cleared".as_ptr().cast_mut(), true);
-        }
+    if !unsafe {
+        form.fields
+            .edit(wide_str!("Terrain Specification"), &mut form.draft)
+    } || !mark.current()
+    {
+        return false;
     }
-    drop(draft);
-    return ok;
+    // SAFETY: the modal call has ended. Reacquire after validating the
+    // document identity and revision. apply also checks uncommitted edits.
+    let (drawing, library) = unsafe {
+        (
+            PlanEdit::from_raw(plan()),
+            PlanRef::from_raw(scene_library().data),
+        )
+    };
+    let Some(rebuild) = form.apply(library, drawing) else {
+        return false;
+    };
+    if rebuild {
+        unsafe { terrain_rebuild(app().doc.as_ptr()) };
+    }
+    true
 }
 
 pub(crate) fn gate_point(fence: PlanRef<'_>, index: i32) -> V {
@@ -4179,6 +4464,54 @@ pub unsafe extern "C" fn site_specification(o: *mut Json) -> bool {
 #[cfg(test)]
 mod site_tests {
     use super::*;
+
+    #[test]
+    fn terrain_form_keeps_cleared_state_and_does_not_save_measurements() {
+        let mut drawing=json::Owned::from_bytes(br#"{
+            "foundation":{"gradeAuto":true},"settings":{"grade":-8},
+            "materials":{"terrain:surface":"old","terrain:skirt":"keep"},
+            "terrain":{"cleared":true,"material":"soil","skirtMaterial":"stone",
+                "perimeter":[{"x":0,"y":0},{"x":144,"y":0},{"x":0,"y":144}]},
+            "fences":[{"pts":[{"x":0,"y":0},{"x":1,"y":0}]},{"pts":[{"x":200,"y":1},{"x":-10,"y":0}]}]
+        }"#).unwrap();
+        let mut form = TerrainForm::new(PlanRef::empty(), drawing.view(), None, false);
+        assert_eq!(form.draft.view().num(c"_outside"), 1.);
+        assert_eq!(form.draft.view().num(c"_edges"), 3.);
+        assert!(form
+            .draft
+            .view()
+            .text(c"_status")
+            .to_bytes()
+            .starts_with(b"Cleared"));
+        form.draft.edit().set_number(c"grade", 6.);
+        form.draft.edit().set_text(c"material", c"grass");
+        assert_eq!(form.apply(PlanRef::empty(), drawing.edit()), Some(false));
+        let plan = drawing.view();
+        assert_eq!(plan.settings().num(c"grade"), 6.);
+        assert!(!plan.field(c"foundation").flag(c"gradeAuto"));
+        let terrain = plan.field(c"terrain");
+        assert!(terrain.flag(c"cleared"));
+        assert!(terrain.field(c"_status").is_null());
+        assert!(terrain.field(c"_outside").is_null());
+        assert!(plan.field(c"materials").field(c"terrain:surface").is_null());
+        assert!(plan.field(c"materials").is(c"terrain:skirt", c"keep"));
+    }
+
+    #[test]
+    fn terrain_form_rejects_an_edit_without_an_undo_checkpoint() {
+        let mut drawing = json::Owned::from_bytes(br#"{"terrain":{"points":[{"z":7}]}}"#).unwrap();
+        let mut form = TerrainForm::new(PlanRef::empty(), drawing.view(), None, false);
+        form.draft.edit().set_flag(c"_remove", true);
+        drawing
+            .edit()
+            .field(c"terrain")
+            .field(c"points")
+            .at(0)
+            .set_number(c"z", 8.);
+        let changed = drawing.view().stamp(0);
+        assert_eq!(form.apply(PlanRef::empty(), drawing.edit()), None);
+        assert_eq!(drawing.view().stamp(0), changed);
+    }
 
     #[test]
     fn readers_keep_their_survey_across_freeze_rebuild_and_close() {

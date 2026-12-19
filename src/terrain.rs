@@ -237,11 +237,11 @@ pub unsafe extern "C" fn site_perimeter_bounds(p: *mut Json) -> Bounds {
     }
 }
 
-fn box_ring(b: Bounds) -> json::Owned {
+pub(crate) fn box_ring(b: Bounds) -> json::Owned {
     owned_ring([b.lo, v(b.hi.x, b.lo.y), b.hi, v(b.lo.x, b.hi.y)])
 }
 
-fn fit_boundary(library: PlanRef<'_>, mut plan: PlanEdit<'_>) -> bool {
+pub(crate) fn fit_boundary(library: PlanRef<'_>, mut plan: PlanEdit<'_>) -> bool {
     let per = plan.view().field(c"terrain").field(c"perimeter");
     if per.count() < 3 {
         return false;
