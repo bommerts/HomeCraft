@@ -3433,17 +3433,22 @@ pub unsafe extern "C" fn finish_line(a: V, b: V) {
             .to_owned();
         insert_dimensions(unsafe { PlanEdit::from_raw(p) }, &level, rows);
     } else if t == STAIR {
-        let draft: *mut Json = stair_draft(
+        let Some(draft) = editor_stair_draft(
             a,
             b,
-            (app().drag_ctrl.get() as i32) != 0 || (keydown(17) as i32) != 0,
+            app().drag_ctrl.get() || keydown(17),
             app().press_alt.get(),
-        );
-        if draft.is_null() {
+        ) else {
             return;
-        }
-        merge_fields(create(p, c"stairs".as_ptr().cast_mut(), l), draft);
-        drop(draft);
+        };
+        let floor = PlanRef::from_raw(p)
+            .field(c"levels")
+            .at(app().level.get())
+            .id()
+            .to_owned();
+        PlanEdit::from_raw(p)
+            .append_entity(c"stairs", Some(&floor))
+            .merge(draft);
     } else if t == BEAM {
         if dist(a, b) < 6.0f64 {
             return;

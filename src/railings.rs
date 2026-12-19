@@ -1672,8 +1672,8 @@ fn flight_angle(d: V) -> f64 {
     remainder(atan2(d.y, d.x) + PI / 2.0, 2.0 * PI)
 }
 
-unsafe fn set_stair_position(o: *mut Json, q: V) {
-    PlanEdit::from_raw(o).set_xy(v(
+fn set_stair_position(o: &mut PlanEdit<'_>, q: V) {
+    o.set_xy(v(
         round(q.x * 1000.0) / 1000.0,
         round(q.y * 1000.0) / 1000.0,
     ));
@@ -1728,22 +1728,20 @@ fn nearest_corner(faces: &[NearbyFace], left: bool) -> Option<(NearbyFace, Nearb
     corner
 }
 
-unsafe fn align_corner(o: *mut Json, q: V) -> bool {
-    let stair = PlanRef::from_raw(o);
-    let left = stair.is(c"turn", c"left");
-    let range = fmax(24.0, stair.num(c"width"));
-    let walls = PlanRef::from_raw(plan()).field(c"walls");
-    let faces = nearby_faces(walls, CStr::from_ptr(level_id()), q, range);
+fn align_corner(drawing: PlanRef<'_>, level: &CStr, o: &mut PlanEdit<'_>, q: V) -> bool {
+    let left = o.view().is(c"turn", c"left");
+    let range = fmax(24., o.view().num(c"width"));
+    let faces = nearby_faces(drawing.field(c"walls"), level, q, range);
     let Some((side, ahead)) = nearest_corner(&faces, left) else {
         return false;
     };
     let corner = add(q, add(mul(side.toward, side.d), mul(ahead.toward, ahead.d)));
     let rotation = flight_angle(ahead.toward);
-    PlanEdit::from_raw(o).set_xy(v(0.0, 0.0));
-    PlanEdit::from_raw(o).set_number(c"rotation", 0.0);
-    let box_ = stair_layout(plan(), o, None, null_mut()).box_;
-    PlanEdit::from_raw(o).set_number(c"rotation", rotation);
-    let near = v(if left { box_.hi.x } else { box_.lo.x }, box_.lo.y);
+    o.set_xy(v(0., 0.));
+    o.set_number(c"rotation", 0.);
+    let bounds = stair_profile(drawing, o.view()).box_;
+    o.set_number(c"rotation", rotation);
+    let near = v(if left { bounds.hi.x } else { bounds.lo.x }, bounds.lo.y);
     set_stair_position(o, sub(corner, rotate(near, rotation)));
     true
 }
@@ -1800,20 +1798,16 @@ fn landing_spot(stairs: PlanRef<'_>, level: &CStr, width: f64, q: V) -> Option<L
     spot
 }
 
-unsafe fn follow_landing(o: *mut Json, q: V) -> bool {
-    let all = get(plan(), c"stairs".as_ptr().cast_mut());
-    let width = PlanRef::from_raw(o).num(c"width");
-    let level = CStr::from_ptr(level_id());
-    let Some(spot) = landing_spot(PlanRef::from_raw(all), level, width, q) else {
+fn follow_landing(drawing: PlanRef<'_>, level: &CStr, o: &mut PlanEdit<'_>, q: V) -> bool {
+    let all = drawing.field(c"stairs");
+    let Some(spot) = landing_spot(all, level, o.view().num(c"width"), q) else {
         return false;
     };
-    let landing = at(all, spot.index);
-    PlanEdit::from_raw(o).set_number(c"rotation", flight_angle(spot.inward));
-    let rise = stair_layout(plan(), landing, None, null_mut()).rise;
-    PlanEdit::from_raw(o).set_number(c"rise", rise);
-    let l = stair_layout(plan(), o, None, null_mut());
-    PlanEdit::from_raw(o).unset(c"rise");
-    let run = f64::from(l.treads) * l.tread;
+    o.set_number(c"rotation", flight_angle(spot.inward));
+    o.set_number(c"rise", stair_profile(drawing, all.at(spot.index)).rise);
+    let layout = stair_profile(drawing, o.view());
+    o.unset(c"rise");
+    let run = f64::from(layout.treads) * layout.tread;
     set_stair_position(o, sub(spot.top, mul(spot.inward, run)));
     true
 }
@@ -1897,28 +1891,28 @@ impl StairSnap<'_> {
     }
 }
 
-unsafe fn align_stair_walls(o: *mut Json) {
-    let walls = PlanRef::from_raw(plan()).field(c"walls");
+fn align_stair_walls(drawing: PlanRef<'_>, level: &CStr, o: &mut PlanEdit<'_>, zoom: f64) {
+    let walls = drawing.field(c"walls");
     if walls.count() == 0 {
         return;
     }
-    let stair = PlanRef::from_raw(o);
+    let stair = o.view();
     let angle = stair.num(c"rotation");
-    let layout = stair_layout(plan(), o, None, null_mut());
+    let layout = stair_profile(drawing, stair);
     let mut snap0 = StairSnap {
         walls,
-        level: CStr::from_ptr(level_id()),
+        level,
         bottom: layout.bottom,
         top: layout.top,
         axis: [rotate(v(1.0, 0.0), angle), rotate(v(0.0, -1.0), angle)],
         center: mul(add(layout.box_.lo, layout.box_.hi), 0.5),
         start: [V::default(); 2],
         best: [f64::INFINITY; 2],
-        reach: clamp(14.0 / fmax(tool_zoom(), 0.01), 2.0, 18.0),
+        reach: clamp(14.0 / fmax(zoom, 0.01), 2.0, 18.0),
         both: !stair.is(c"type", c"straight") && !stair.is(c"type", c"ramp"),
         spiral: stair.is(c"type", c"spiral"),
     };
-    visit_stair(PlanRef::from_raw(plan()), stair, |t| snap0.piece(t));
+    visit_stair(drawing, stair, |t| snap0.piece(t));
     let moves = snap0.axis.into_iter().zip(snap0.best);
     let q = moves
         .filter(|(_, d)| d.is_finite())
@@ -1926,307 +1920,300 @@ unsafe fn align_stair_walls(o: *mut Json) {
     set_stair_position(o, q);
 }
 
-fn stair_index() -> i32 {
-    return if app().variant.get() == STAIR_KIND {
-        8
-    } else {
-        app().stair_kind.get()
+fn rotate_preset(preset: &mut StairPreset, kind: i32, follow: bool, back: bool) -> bool {
+    let Some(angle) = preset
+        .rotation
+        .get_mut(if follow { 8 } else { kind as usize })
+    else {
+        return false;
     };
+    let turn = std::f64::consts::FRAC_PI_2;
+    *angle = remainder(
+        *angle + if back { -turn } else { turn },
+        std::f64::consts::TAU,
+    );
+    true
 }
 
+/// # Safety
+/// The editor is ready to redraw the current stair preview.
 #[no_mangle]
 pub unsafe extern "C" fn rotate_stair_tool(back: bool) -> bool {
-    if app().tool.get() != STAIR || app().drag.get() != 0 || app().view.get() != PLAN_VIEW {
+    if !editor_available() {
         return false;
     }
-    let a: *mut f64 = (&raw mut (*app().stair_preset.as_ptr()).rotation as *mut f64)
-        .offset(stair_index() as isize);
-    (*a) = remainder(
-        (*a) + (if (back as i32) != 0 {
-            ((-3.141592653589793f64) / 2.0f64)
-        } else {
-            (3.141592653589793f64 / 2.0f64)
-        }),
-        2.0f64 * 3.141592653589793f64,
-    );
-    redraw();
-    return true;
+    let editor = app();
+    if editor.tool.get() != STAIR || editor.drag.get() != 0 || editor.view.get() != PLAN_VIEW {
+        return false;
+    }
+    let mut preset = editor.stair_preset.get();
+    if !rotate_preset(
+        &mut preset,
+        editor.stair_kind.get(),
+        editor.variant.get() == STAIR_KIND,
+        back,
+    ) {
+        return false;
+    }
+    editor.stair_preset.set(preset);
+    unsafe {
+        redraw();
+    }
+    true
 }
 
-unsafe fn active_stair_kind() -> i32 {
-    return if app().stair_kind.get() == 1
-        && (flag(
-            get(app().prefs.get(), c"stairs.newShaped".as_ptr().cast_mut()),
-            c"winders".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
+fn stair_kind(tool: i32, shape: PlanRef<'_>) -> i32 {
+    if tool == 1 && shape.flag(c"winders") {
         3
     } else {
-        app().stair_kind.get()
-    };
-}
-
-unsafe fn stair_template(k: i32, shape: *mut Json) -> *mut Json {
-    let preset: *mut StairPreset = app().stair_preset.as_ptr();
-    let o: *mut Json = stair_seed(plan(), floor_data(), k);
-    if o.is_null() {
-        return null_mut::<Json>();
+        tool
     }
-    if (*preset).width[k as usize] > 0.0f64 {
-        setnum(o, c"width".as_ptr().cast_mut(), (*preset).width[k as usize]);
+}
+fn stair_template(
+    drawing: PlanRef<'_>,
+    level: PlanRef<'_>,
+    preset: &StairPreset,
+    k: i32,
+    shape: PlanRef<'_>,
+) -> Option<json::Owned> {
+    let width = *preset.width.get(usize::try_from(k).ok()?)?;
+    let mut draft = stair_seed_draft(drawing, level, k)?;
+    let mut o = draft.edit();
+    if width > 0. {
+        o.set_number(c"width", width);
     }
     if k == 7 {
-        setnum(
-            o,
-            c"length".as_ptr().cast_mut(),
-            num(o, c"width".as_ptr().cast_mut()),
-        );
+        o.set_number(c"length", o.view().num(c"width"));
     }
-    if k < 6 && k != 4 && (*preset).tread > 0.0f64 {
-        setnum(o, c"tread".as_ptr().cast_mut(), (*preset).tread);
+    if k < 6 && k != 4 && preset.tread > 0. {
+        o.set_number(c"tread", preset.tread);
     }
-    if (*(&raw mut (*preset).style as *mut i8)) != 0 {
-        setstr(
-            o,
-            c"railStyle".as_ptr().cast_mut(),
-            &raw mut (*preset).style as *mut i8,
-        );
+    let style = fixed_cstr(&preset.style);
+    if !style.is_empty() {
+        o.set_text(c"railStyle", style);
     }
-    if (k >= 1
-        && k <= 3
-        && (is(
-            shape,
-            c"turn".as_ptr().cast_mut(),
-            c"left".as_ptr().cast_mut(),
-        ) as i32)
-            != 0)
-    {
-        setstr(o, c"turn".as_ptr().cast_mut(), c"left".as_ptr().cast_mut());
+    if (1..=3).contains(&k) && shape.is(c"turn", c"left") {
+        o.set_text(c"turn", c"left");
     }
     if k == 2 {
-        setnum(
-            o,
-            c"gap".as_ptr().cast_mut(),
-            clamp(
-                number(shape, c"gap".as_ptr().cast_mut(), 4.0f64),
-                0.0f64,
-                120.0f64,
-            ),
-        );
-        if flag(shape, c"splitLanding".as_ptr().cast_mut()) {
-            setbool(o, c"splitLanding".as_ptr().cast_mut(), true);
+        o.set_number(c"gap", clamp(shape.number(c"gap", 4.), 0., 120.));
+        if shape.flag(c"splitLanding") {
+            o.set_flag(c"splitLanding", true);
         }
     }
-    if k != 7 && k != 4 && (*(&raw mut (*preset).rails as *mut i8) as i32) != 0 {
-        setbool(
-            o,
-            c"railLeft".as_ptr().cast_mut(),
-            !(strcmp(
-                &raw mut (*preset).rails as *mut i8,
-                c"none".as_ptr().cast_mut(),
-            ) == 0)
-                && !(strcmp(
-                    &raw mut (*preset).rails as *mut i8,
-                    c"right".as_ptr().cast_mut(),
-                ) == 0),
-        );
-        setbool(
-            o,
-            c"railRight".as_ptr().cast_mut(),
-            !(strcmp(
-                &raw mut (*preset).rails as *mut i8,
-                c"none".as_ptr().cast_mut(),
-            ) == 0)
-                && !(strcmp(
-                    &raw mut (*preset).rails as *mut i8,
-                    c"left".as_ptr().cast_mut(),
-                ) == 0),
-        );
+    let rails = fixed_cstr(&preset.rails);
+    if k != 7 && k != 4 && !rails.is_empty() {
+        o.set_flag(c"railLeft", rails != c"none" && rails != c"right");
+        o.set_flag(c"railRight", rails != c"none" && rails != c"left");
     }
-    return o;
+    Some(draft)
 }
 
-unsafe fn stair_sample() -> *mut Json {
-    return stair_template(
-        active_stair_kind(),
-        get(app().prefs.get(), c"stairs.newShaped".as_ptr().cast_mut()),
-    );
+struct StairPlacement {
+    tool: i32,
+    preset: StairPreset,
+    follow: bool,
+    down: bool,
+    zoom: f64,
 }
 
+impl StairPlacement {
+    fn draft(
+        &self,
+        drawing: PlanRef<'_>,
+        level: PlanRef<'_>,
+        shape: PlanRef<'_>,
+        a: V,
+        b: V,
+        freehand: bool,
+    ) -> Option<json::Owned> {
+        let k = stair_kind(self.tool, shape);
+        let mut draft = stair_template(drawing, level, &self.preset, k, shape)?;
+        let mut o = draft.edit();
+        let mut angle =
+            *self
+                .preset
+                .rotation
+                .get(if self.follow { 8 } else { self.tool as usize })?;
+        let distance = dist(a, b);
+        let dragged = distance >= 12.;
+        let run = !self.follow && matches!(k, 0 | 6);
+        let descending = run && self.down;
+        if dragged && (run || (1..=5).contains(&k)) {
+            angle = flight_angle(if descending { sub(a, b) } else { sub(b, a) });
+        }
+        o.set_number(c"rotation", angle);
+        let right = rotate(v(1., 0.), angle);
+        let forward = rotate(v(0., -1.), angle);
+        let mut origin = if (1..=5).contains(&k) { a } else { b };
+        if k == 7 && dragged {
+            o.set_number(
+                c"width",
+                clamp(round(fabs(dot(sub(b, a), right))), 12., 240.),
+            );
+            o.set_number(
+                c"length",
+                clamp(round(fabs(dot(sub(b, a), forward))), 12., 1200.),
+            );
+            origin = mul(add(a, b), 0.5);
+        } else if k == 5 {
+            let r = o.view().num(c"innerRadius")
+                + clamp(
+                    o.view().number(c"walkline", 12.),
+                    1.,
+                    o.view().num(c"width"),
+                );
+            origin = add(
+                origin,
+                mul(right, if o.view().is(c"turn", c"left") { -r } else { r }),
+            );
+        } else if run && dragged && !descending {
+            origin = a;
+        }
+        set_stair_position(&mut o, origin);
+        if descending {
+            o.set_flag(c"down", true);
+        }
+        if run && dragged {
+            if k == 6 {
+                o.set_number(c"length", clamp(round(distance), 12., 1200.));
+            } else {
+                let (key, value) = fitted_stair(drawing, o.view(), round(distance), true);
+                o.set_number(key, value);
+            }
+        }
+        if descending {
+            let layout = stair_profile(drawing, o.view());
+            let run = if k == 6 {
+                layout.tread
+            } else {
+                layout.tread * f64::from(layout.treads)
+            };
+            set_stair_position(&mut o, sub(if dragged { a } else { b }, mul(forward, run)));
+        }
+        if !freehand
+            && k != 7
+            && !(self.follow && follow_landing(drawing, level.id(), &mut o, b))
+            && !(!dragged && (1..=3).contains(&k) && align_corner(drawing, level.id(), &mut o, a))
+        {
+            align_stair_walls(drawing, level.id(), &mut o, self.zoom);
+        }
+        Some(draft)
+    }
+}
+
+/// # Safety
+/// The editor lends the drawing and preferences for the synchronous
+/// placement calculation. The returned preview is independent of both.
+pub(crate) unsafe fn editor_stair_draft(
+    a: V,
+    b: V,
+    freehand: bool,
+    down: bool,
+) -> Option<json::Owned> {
+    if !editor_available() {
+        return None;
+    }
+    let editor = app();
+    let options = StairPlacement {
+        tool: editor.stair_kind.get(),
+        preset: editor.stair_preset.get(),
+        follow: editor.variant.get() == STAIR_KIND,
+        down: down || editor.stair_down.get(),
+        zoom: tool_zoom(),
+    };
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let shape = unsafe { PlanRef::from_raw(editor.prefs.get()) }.field(c"stairs.newShaped");
+    options.draft(
+        drawing,
+        drawing.field(c"levels").at(editor.level.get()),
+        shape,
+        a,
+        b,
+        freehand,
+    )
+}
+
+/// # Safety
+/// Called with a live drawing on the editor thread. The caller takes
+/// ownership of the detached stair, if any.
 #[no_mangle]
 pub unsafe extern "C" fn stair_draft(a: V, b: V, freehand: bool, down: bool) -> *mut Json {
-    let k: i32 = active_stair_kind();
-    let o: *mut Json = stair_sample();
-    if o.is_null() {
-        return null_mut::<Json>();
-    }
-    let mut angle: f64 = app().stair_preset.get().rotation[stair_index() as usize];
-    let dragged: bool = dist(a, b) >= 12.0f64;
-    let follow: bool = app().variant.get() == STAIR_KIND;
-    let run: bool = !follow && (k == 0 || k == 6);
-    let descending: bool =
-        (run as i32) != 0 && ((down as i32) != 0 || (app().stair_down.get() as i32) != 0);
-    if ((dragged as i32) != 0 && ((run as i32) != 0 || (k >= 1 && k <= 5))) {
-        angle = flight_angle(if (descending as i32) != 0 {
-            sub(a, b)
-        } else {
-            sub(b, a)
-        });
-    }
-    setnum(o, c"rotation".as_ptr().cast_mut(), angle);
-    let right: V = rotate(v(1.0f64, 0.0f64), angle);
-    let forward: V = rotate(v(0.0f64, -1i32 as f64), angle);
-    let mut origin: V = if k >= 1 && k <= 5 { a } else { b };
-    if k == 7 && (dragged as i32) != 0 {
-        setnum(
-            o,
-            c"width".as_ptr().cast_mut(),
-            clamp(round(fabs(dot(sub(b, a), right))), 12.0f64, 240.0f64),
-        );
-        setnum(
-            o,
-            c"length".as_ptr().cast_mut(),
-            clamp(round(fabs(dot(sub(b, a), forward))), 12.0f64, 1200.0f64),
-        );
-        origin = mul(add(a, b), 0.5f64);
-    } else if k == 5 {
-        let r: f64 = num(o, c"innerRadius".as_ptr().cast_mut())
-            + clamp(
-                number(o, c"walkline".as_ptr().cast_mut(), 12.0f64),
-                1.0f64,
-                num(o, c"width".as_ptr().cast_mut()),
-            );
-        origin = add(
-            origin,
-            mul(
-                right,
-                if (is(o, c"turn".as_ptr().cast_mut(), c"left".as_ptr().cast_mut()) as i32) != 0 {
-                    (-r)
-                } else {
-                    r
-                },
-            ),
-        );
-    } else if (run as i32) != 0 && (dragged as i32) != 0 && !descending {
-        origin = a;
-    }
-    set_stair_position(o, origin);
-    if descending {
-        setbool(o, c"down".as_ptr().cast_mut(), true);
-    }
-    if (run as i32) != 0 && (dragged as i32) != 0 {
-        if k == 6 {
-            setnum(
-                o,
-                c"length".as_ptr().cast_mut(),
-                clamp(round(dist(a, b)), 12.0f64, 1200.0f64),
-            );
-        } else {
-            fit_stair_run(plan(), o, round(dist(a, b)), true);
-        }
-    }
-    if descending {
-        let l: StairLayout = stair_layout(plan(), o, None, null_mut::<c_void>());
-        set_stair_position(
-            o,
-            sub(
-                if (dragged as i32) != 0 { a } else { b },
-                mul(
-                    forward,
-                    if k == 6 {
-                        l.tread
-                    } else {
-                        (l.tread * (l.treads as f64))
-                    },
-                ),
-            ),
-        );
-    }
-    if (freehand as i32) != 0 || k == 7 {
-        return o;
-    }
-    if (follow as i32) != 0 && (follow_landing(o, b) as i32) != 0 {
-        return o;
-    }
-    if (!dragged && k >= 1 && k <= 3 && (align_corner(o, a) as i32) != 0) {
-        return o;
-    }
-    align_stair_walls(o);
-    return o;
+    unsafe { editor_stair_draft(a, b, freehand, down) }.map_or(null_mut(), json::Owned::into_raw)
 }
 
-unsafe fn describe_stair(o: *mut Json, l: StairLayout, summary: *mut i8) {
-    let mut rise: [i8; 64] = [0; 64];
-    let mut tread: [i8; 64] = [0; 64];
-    let mut width: [i8; 64] = [0; 64];
-    plan_length(
-        &raw mut rise as *mut i8,
-        if l.risers != 0 { l.riser } else { l.rise },
-        plan(),
+pub(crate) fn describe_stair(
+    drawing: PlanRef<'_>,
+    stair: PlanRef<'_>,
+    layout: StairLayout,
+) -> CString {
+    let rise = plan_length_text(
+        drawing,
+        if layout.risers != 0 {
+            layout.riser
+        } else {
+            layout.rise
+        },
     );
-    plan_length(&raw mut tread as *mut i8, l.tread, plan());
-    plan_length(
-        &raw mut width as *mut i8,
-        num(o, c"width".as_ptr().cast_mut()),
-        plan(),
-    );
-    if l.risers != 0 {
-        snprintf(
-            summary,
-            256usize,
-            c"%s%d risers at %s, tread %s%s".as_ptr().cast_mut(),
-            if (l.down as i32) != 0 {
-                c"Down, ".as_ptr().cast_mut()
-            } else {
-                c"".as_ptr().cast_mut()
-            },
-            l.risers,
-            &raw mut rise as *mut i8,
-            &raw mut tread as *mut i8,
-            if (l.high_riser as i32) != 0 {
-                c" (high risers)".as_ptr().cast_mut()
-            } else {
-                (if (l.short_tread as i32) != 0 {
-                    c" (short treads)".as_ptr().cast_mut()
-                } else {
-                    c"".as_ptr().cast_mut()
-                })
-            },
-        );
-    } else if is(o, c"type".as_ptr().cast_mut(), c"ramp".as_ptr().cast_mut()) {
-        snprintf(
-            summary,
-            256usize,
-            c"%sRise %s, run %s (1 in %.1f)".as_ptr().cast_mut(),
-            if (l.down as i32) != 0 {
-                c"Down, ".as_ptr().cast_mut()
-            } else {
-                c"".as_ptr().cast_mut()
-            },
-            &raw mut rise as *mut i8,
-            &raw mut tread as *mut i8,
-            l.tread / fmax(l.rise, 0.001f64),
-        );
+    let tread = plan_length_text(drawing, layout.tread);
+    let down = if layout.down { "Down, " } else { "" };
+    let text = if layout.risers != 0 {
+        let warning = if layout.high_riser {
+            " (high risers)"
+        } else if layout.short_tread {
+            " (short treads)"
+        } else {
+            ""
+        };
+        format!(
+            "{down}{} risers at {rise}, tread {tread}{warning}",
+            layout.risers
+        )
+    } else if stair.is(c"type", c"ramp") {
+        let slope = layout.tread / fmax(layout.rise, 0.001);
+        format!("{down}Rise {rise}, run {tread} (1 in {slope:.1})")
     } else {
-        snprintf(
-            summary,
-            256usize,
-            c"%s x %s, height %s".as_ptr().cast_mut(),
-            &raw mut width as *mut i8,
-            &raw mut tread as *mut i8,
-            &raw mut rise as *mut i8,
-        );
-    }
+        let width = plan_length_text(drawing, stair.num(c"width"));
+        format!("{width} x {tread}, height {rise}")
+    };
+    let value = CString::new(text).unwrap_or_default();
+    bounded_label(&[&value], 255)
 }
 
+/// # Safety
+/// The editor lends a readable stair and the caller provides the
+/// 256-byte result buffer declared in the native header.
 #[no_mangle]
 pub unsafe extern "C" fn stair_summary(o: *mut Json, summary: *mut i8) {
-    describe_stair(
-        o,
-        stair_layout(plan(), o, None, null_mut::<c_void>()),
-        summary,
-    );
+    if summary.is_null() || !editor_available() {
+        return;
+    }
+    let (drawing, stair) = unsafe { (PlanRef::from_raw(plan()), PlanRef::from_raw(o)) };
+    let label = describe_stair(drawing, stair, stair_profile(drawing, stair));
+    // SAFETY: the independent label includes its terminator and is at
+    // most 256 bytes long. The output need not be initialized.
+    unsafe {
+        std::ptr::copy_nonoverlapping(label.as_ptr(), summary, label.as_bytes_with_nul().len());
+    }
+}
+
+#[test]
+fn stair_tool_checks_preset_slots_and_keeps_the_landing_rotation_separate() {
+    let mut preset = StairPreset::default();
+    for k in [-1, i32::MAX, i32::MIN, 9] {
+        assert!(!rotate_preset(&mut preset, k, false, true));
+        assert!(stair_template(
+            PlanRef::empty(),
+            PlanRef::empty(),
+            &preset,
+            k,
+            PlanRef::empty()
+        )
+        .is_none());
+    }
+    assert!(rotate_preset(&mut preset, 3, true, false));
+    assert_eq!(preset.rotation[3], 0.);
+    assert_eq!(preset.rotation[8], std::f64::consts::FRAC_PI_2);
 }
 
 unsafe extern "C" fn stair_diagram(
@@ -2345,10 +2332,9 @@ unsafe extern "C" fn stair_diagram(
     let state: i32 = SaveDC(dc);
     SetBkMode(dc, 1);
     SetTextColor(dc, ui_colors().text);
-    let mut buf: [i8; 256] = [0; 256];
-    let mut line: [u16; 256] = [0; 256];
-    describe_stair(draft, layout, &raw mut buf as *mut i8);
-    write_wide(&mut line, fixed_cstr(&buf));
+    let label = describe_stair(PlanRef::from_raw(plan()), PlanRef::from_raw(draft), layout);
+    let mut line = [0u16; 256];
+    write_wide(&mut line, &label);
     let mut text0: tagRECT = r;
     InflateRect(&raw mut text0, -8i32, -8i32);
     let h: i32 = DrawTextW(
@@ -2391,7 +2377,14 @@ unsafe fn stair_options_for(
     } else {
         tool
     };
-    let o: *mut Json = stair_template(k, shape);
+    let o = stair_template(
+        PlanRef::from_raw(plan()),
+        PlanRef::from_raw(floor_data()),
+        &app().stair_preset.get(),
+        k,
+        PlanRef::from_raw(shape),
+    )
+    .map_or(null_mut(), json::Owned::into_raw);
     if o.is_null() {
         return false;
     }
@@ -2620,8 +2613,15 @@ unsafe fn stair_options_for(
             if k != 4
                 && num(o, c"width".as_ptr().cast_mut()) != num(before, c"width".as_ptr().cast_mut())
             {
-                (*preset).width[active_stair_kind() as usize] =
-                    num(o, c"width".as_ptr().cast_mut());
+                let index = stair_kind(
+                    app().stair_kind.get(),
+                    PlanRef::from_raw(app().prefs.get()).field(c"stairs.newShaped"),
+                );
+                let mut current = app().stair_preset.get();
+                if let Some(width) = current.width.get_mut(index as usize) {
+                    *width = PlanRef::from_raw(o).num(c"width");
+                    app().stair_preset.set(current);
+                }
             }
             if k != 4
                 && k < 6
@@ -4457,7 +4457,8 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
                 sub(add(l.top[0], l.top[1]), add(after.top[0], after.top[1])),
                 0.5f64,
             );
-            set_stair_position(t, add(xy(t), delta));
+            let position = add(PlanRef::from_raw(t).xy(), delta);
+            set_stair_position(&mut PlanEdit::from_raw(t), position);
         }
         unset(t, c"_reverse".as_ptr().cast_mut());
         unset(t, c"_shape".as_ptr().cast_mut());

@@ -4928,17 +4928,19 @@ unsafe fn next_placement(b: *mut Browser) {
                 );
             }
             NEW_STAIR_OPTIONS => {
-                let st: *mut Json = stair_draft(app().mouse.get(), app().mouse.get(), true, false);
-                let mut summary: [i8; 256] = [0; 256];
-                stair_summary(st, &raw mut summary as *mut i8);
-                info_row(
-                    b,
-                    g,
-                    c"st-info".as_ptr().cast_mut(),
-                    c"From this floor".as_ptr().cast_mut(),
-                    &raw mut summary as *mut i8,
-                );
-                drop(st);
+                let point = app().mouse.get();
+                if let Some(stair) = editor_stair_draft(point, point, true, false) {
+                    let drawing = PlanRef::from_raw(plan());
+                    let label =
+                        describe_stair(drawing, stair.view(), stair_profile(drawing, stair.view()));
+                    info_row(
+                        b,
+                        g,
+                        c"st-info".as_ptr().cast_mut(),
+                        c"From this floor".as_ptr().cast_mut(),
+                        label.as_ptr().cast_mut(),
+                    );
+                }
                 if app().stair_kind.get() == 1 || app().stair_kind.get() == 2 {
                     command_row(
                         b,

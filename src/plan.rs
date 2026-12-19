@@ -12443,43 +12443,41 @@ unsafe fn bending_wall(d: *mut Draw) {
     }
 }
 
-unsafe fn stair_dimensions(d: *mut Draw, o: *mut Json) {
-    let l: StairLayout = stair_layout(plan(), o, None, null_mut::<c_void>());
-    let r: f64 = num(o, c"rotation".as_ptr().cast_mut());
-    let lo: V = l.local.lo;
-    let hi: V = l.local.hi;
-    let corner: V = add(xy(o), rotate(hi, r));
-    PlanCanvas::bind(&mut *d).dimension(
-        PlanRef::from_raw(plan()),
-        add(xy(o), rotate(v(lo.x, hi.y), r)),
-        corner,
-        16.0f64 / tool_zoom(),
-    );
-    PlanCanvas::bind(&mut *d).dimension(
-        PlanRef::from_raw(plan()),
-        corner,
-        add(xy(o), rotate(v(hi.x, lo.y), r)),
-        16.0f64 / tool_zoom(),
-    );
-    let grip: V = add(xy(o), rotate(v((lo.x + hi.x) / 2.0f64, hi.y + 24.0f64), r));
-    let mut label: [i8; 256] = [0; 256];
-    stair_summary(o, &raw mut label as *mut i8);
-    caption(
-        d,
-        v(
-            (l.box_.lo.x + l.box_.hi.x) * 0.5f64,
-            fmax(
-                l.box_.hi.y + 38.0f64 / tool_zoom(),
-                grip.y + 22.0f64 / tool_zoom(),
-            ),
-        ),
-        &raw mut label as *mut i8,
-        11,
-        (if (l.short_tread as i32) != 0 || (l.high_riser as i32) != 0 {
-            ((((194u8 as i32) | (((65u8 as u16) as i32) << 8)) as u32) | ((45u8 as u32) << 16))
-        } else {
-            PALETTE.get().line
-        }),
+fn stair_label(
+    canvas: &mut PlanCanvas<'_>,
+    drawing: PlanRef<'_>,
+    stair: PlanRef<'_>,
+    layout: StairLayout,
+    y: f64,
+) {
+    let ink = if layout.short_tread || layout.high_riser {
+        0x2d41c2
+    } else {
+        PALETTE.get().line
+    };
+    let center = v((layout.box_.lo.x + layout.box_.hi.x) * 0.5, y);
+    canvas.label(center, &describe_stair(drawing, stair, layout), 11, ink);
+}
+fn stair_dimensions(
+    canvas: &mut PlanCanvas<'_>,
+    drawing: PlanRef<'_>,
+    stair: PlanRef<'_>,
+    layout: StairLayout,
+) {
+    let zoom = tool_zoom();
+    let point = |local| add(stair.xy(), rotate(local, stair.num(c"rotation")));
+    let lo = layout.local.lo;
+    let hi = layout.local.hi;
+    let corner = point(hi);
+    canvas.dimension(drawing, point(v(lo.x, hi.y)), corner, 16. / zoom);
+    canvas.dimension(drawing, corner, point(v(hi.x, lo.y)), 16. / zoom);
+    let grip = point(v((lo.x + hi.x) / 2., hi.y + 24.));
+    stair_label(
+        canvas,
+        drawing,
+        stair,
+        layout,
+        fmax(layout.box_.hi.y + 38. / zoom, grip.y + 22. / zoom),
     );
 }
 
@@ -13559,7 +13557,12 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             .find_id(selected_item.id())
             .same_node(selected_item);
     if !app().printing.get() && app().drag.get() == 0 && stair_selected {
-        stair_dimensions(&mut d, selected_item.as_ptr().cast_mut());
+        stair_dimensions(
+            &mut PlanCanvas::bind(&mut d),
+            drawing,
+            selected_item,
+            stair_profile(drawing, selected_item),
+        );
     }
     if !app().printing.get() && app().drag.get() == 0 {
         let walls = PlanRef::from_raw(plan()).field(c"walls");
@@ -13788,51 +13791,38 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         } else {
             a
         };
-        let o: *mut Json = stair_draft(
-            a,
-            b,
-            (if app().drag.get() != 0 {
-                (app().drag_ctrl.get() as i32)
-            } else {
-                (keydown(17) as i32)
-            }) != 0,
-            app().drag.get() != 0 && (app().press_alt.get() as i32) != 0,
-        );
-        if !o.is_null() {
-            let mut l: StairLayout = stair_layout(plan(), o, None, null_mut::<c_void>());
+        let dragging = app().drag.get() != 0;
+        let freehand = if dragging {
+            app().drag_ctrl.get()
+        } else {
+            keydown(17)
+        };
+        if let Some(draft) = editor_stair_draft(a, b, freehand, dragging && app().press_alt.get()) {
+            let stair = draft.view();
+            let layout = stair_profile(drawing, stair);
             d.selected = true;
-            stair_plan(&raw mut d, o, false);
+            draw_stair_layout(&mut PlanCanvas::bind(&mut d), drawing, stair, false, layout);
             d.selected = false;
-            let mut label: [i8; 256] = [0; 256];
-            stair_summary(o, &raw mut label as *mut i8);
-            caption(
-                &raw mut d,
-                v(
-                    (l.box_.lo.x + l.box_.hi.x) * 0.5f64,
-                    l.box_.hi.y + 32.0f64 / tool_zoom(),
-                ),
-                &raw mut label as *mut i8,
-                11,
-                (if (l.short_tread as i32) != 0 || (l.high_riser as i32) != 0 {
-                    ((((194u8 as i32) | (((65u8 as u16) as i32) << 8)) as u32)
-                        | ((45u8 as u32) << 16))
-                } else {
-                    PALETTE.get().line
-                }),
+            let mut canvas = PlanCanvas::bind(&mut d);
+            stair_label(
+                &mut canvas,
+                drawing,
+                stair,
+                layout,
+                layout.box_.hi.y + 32. / tool_zoom(),
             );
-            if app().drag.get() != 0
-                && dist(a, b) >= 12.0f64
+            if dragging
+                && dist(a, b) >= 12.
                 && app().variant.get() != STAIR_KIND
-                && (app().stair_kind.get() == 0 || app().stair_kind.get() == 6)
+                && matches!(app().stair_kind.get(), 0 | 6)
             {
-                PlanCanvas::bind(&mut d).dimension(
+                canvas.dimension(
                     drawing,
-                    mul(add(l.bottom[0], l.bottom[1]), 0.5f64),
-                    mul(add(l.top[0], l.top[1]), 0.5f64),
-                    num(o, c"width".as_ptr().cast_mut()) * 0.5f64 + 10.0f64 / tool_zoom(),
+                    mul(add(layout.bottom[0], layout.bottom[1]), 0.5),
+                    mul(add(layout.top[0], layout.top[1]), 0.5),
+                    stair.num(c"width") * 0.5 + 10. / tool_zoom(),
                 );
             }
-            drop(o);
         }
     } else if app().drag.get() == 1 || (app().chain.get() as i32) != 0 {
         let a: V = app().start.get();
@@ -13926,9 +13916,16 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                         draft.edit().set_xy(add(selected_item.xy(), sub(b, a)));
                     }
                     d.selected = true;
-                    stair_plan(&mut d, draft.as_mut_ptr(), false);
+                    let layout = stair_profile(drawing, draft.view());
+                    draw_stair_layout(
+                        &mut PlanCanvas::bind(&mut d),
+                        drawing,
+                        draft.view(),
+                        false,
+                        layout,
+                    );
                     d.selected = false;
-                    stair_dimensions(&mut d, draft.as_mut_ptr());
+                    stair_dimensions(&mut PlanCanvas::bind(&mut d), drawing, draft.view(), layout);
                 }
             } else if selected_item.has(c"src")
                 && !imported_source(drawing, selected_item).is_null()
