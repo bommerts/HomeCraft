@@ -962,50 +962,120 @@ unsafe fn lookup(p: *mut Json, group: *mut i8, index: i32, o: *mut Json) -> *mut
     return find_id(list, id(o));
 }
 
-unsafe fn layer_field(fields: *mut Json) {
-    let key: *mut i8 = object_layer(plan(), app().sel.get(), default_layer(app().sel.get()));
-    let mut mixed: bool = false;
-    {
-        let mut i: i32 = 0;
-        while i < selection_count() {
-            {
-                let o: *mut Json = selected_at(i);
-                let group: *mut i8 = if o == app().preview_member.get() {
-                    c"framingMembers".as_ptr().cast_mut()
-                } else {
-                    entity_group(plan(), o)
-                };
-                if (*id(o)) == 0 || (*entity_type(group)) == 0 {
-                    return;
-                }
-                if !(strcmp(key, object_layer(plan(), o, group_layer(group, o))) == 0) {
-                    mixed = true;
-                }
-            }
-            i += 1;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SourceRow {
+    Stored,
+    TemporaryRoom,
+    FramingPreview,
+}
+
+#[derive(Clone, Copy)]
+struct PropertyItem<'a> {
+    source: SourceRow,
+    row: PlanRef<'a>,
+    group: &'static CStr,
+    index: i32,
+}
+
+impl<'a> PropertyItem<'a> {
+    /// Resolve the address through a current owner. Never inspect a retired
+    /// selection address, even to read an ID or test which tool produced it.
+    fn resolve(
+        drawing: PlanRef<'a>,
+        temporary: PlanRef<'a>,
+        preview: PlanRef<'a>,
+        selected: *mut Json,
+    ) -> Option<Self> {
+        if selected.is_null() {
+            return None;
         }
+        if preview.as_ptr() == selected {
+            return Some(Self {
+                source: SourceRow::FramingPreview,
+                row: preview,
+                group: c"framingMembers",
+                index: -1,
+            });
+        }
+        if let Some((group, index, row)) = stored_entity(drawing, selected) {
+            return Some(Self {
+                source: SourceRow::Stored,
+                row,
+                group,
+                index,
+            });
+        }
+        let row = temporary.field(c"roomTags").resolve_child(selected);
+        (!row.is_null()).then_some(Self {
+            source: SourceRow::TemporaryRoom,
+            row,
+            group: c"roomTags",
+            index: -1,
+        })
     }
-    let m: *mut Json = put(fields, c"$layer".as_ptr().cast_mut(), node(OBJECT));
-    setstr(m, c"page".as_ptr().cast_mut(), c"Layer".as_ptr().cast_mut());
-    setstr(
-        m,
-        c"label".as_ptr().cast_mut(),
-        c"Display layer".as_ptr().cast_mut(),
-    );
-    setnum(m, c"type".as_ptr().cast_mut(), CHOICE as f64);
-    setbool(m, c"mixed".as_ptr().cast_mut(), mixed);
-    setstr(m, c"value".as_ptr().cast_mut(), key);
-    let items: *mut Json = put(m, c"items".as_ptr().cast_mut(), node(ARRAY));
-    setstr(
-        list_row(
-            items,
-            c"Use default layer".as_ptr().cast_mut(),
-            null_mut::<i8>(),
-        ),
-        c"id".as_ptr().cast_mut(),
-        c"".as_ptr().cast_mut(),
-    );
-    layer_choices(items, false);
+
+    fn layer(self, library: PlanRef<'a>, drawing: PlanRef<'a>) -> Option<&'a CStr> {
+        if self.row.id().is_empty() || type_for_group(self.group).is_empty() {
+            return None;
+        }
+        if self.source == SourceRow::FramingPreview {
+            return Some(c"framing");
+        }
+        let fallback = group_layer_name(library, drawing, self.group, self.row);
+        Some(assigned_layer(drawing, self.group, self.row, Some(fallback)).unwrap_or(fallback))
+    }
+}
+
+fn layer_field(
+    mut fields: PlanEdit<'_>,
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    selection: &[PropertyItem<'_>],
+) {
+    let Some((first, others)) = selection.split_first() else {
+        return;
+    };
+    let Some(layer) = first.layer(library, drawing) else {
+        return;
+    };
+    let mut mixed = false;
+    for item in others {
+        let Some(other) = item.layer(library, drawing) else {
+            return;
+        };
+        mixed |= layer != other;
+    }
+    fields.replace_object(c"$layer");
+    let mut row = fields.field(c"$layer");
+    row.set_text(c"page", c"Layer");
+    row.set_text(c"label", c"Display layer");
+    row.set_number(c"type", f64::from(CHOICE));
+    row.set_flag(c"mixed", mixed);
+    row.set_text(c"value", layer);
+    let mut items = row.ensure_array(c"items");
+    let mut clear = items.append_object();
+    clear.set_text(c"label", c"Use default layer");
+    clear.set_text(c"id", c"");
+    append_layer_choices(items, library, drawing, false);
+}
+
+/// # Safety
+/// The drawing, temporary room references and preview must be the editor's
+/// live, independent roots and stay readable throughout this borrow.
+unsafe fn selected_items<'a>(
+    drawing: PlanRef<'a>,
+    editor: &'a App,
+) -> Option<Vec<PropertyItem<'a>>> {
+    // SAFETY: the caller keeps these roots live until selection reads end.
+    let (temporary, preview) = unsafe {
+        (
+            PlanRef::from_raw(editor.room_refs.get()),
+            PlanRef::from_raw(editor.preview_member.get()),
+        )
+    };
+    (0..editor.selection_len())
+        .map(|i| PropertyItem::resolve(drawing, temporary, preview, editor.selection_at(i as i32)))
+        .collect()
 }
 
 fn legal(field: PlanRef<'_>, change: PlanRef<'_>) -> bool {
@@ -1185,23 +1255,43 @@ unsafe fn visit_selection(
     owned_trial.into_raw()
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn selection_fields() -> *mut Json {
-    let fields: *mut Json = node(OBJECT);
-    if selection_count() == 0 {
+/// # Safety
+/// The editor owns the current drawing and selection for the entire pass.
+pub(crate) unsafe fn selected_fields() -> json::Owned {
+    let mut fields = json::Owned::empty_object();
+    if selection_count() == 0 || visiting_specs() {
         return fields;
     }
-    let trial: *mut Json = visit_selection(fields, null_mut::<Json>(), null_mut::<*mut Json>());
+    // SAFETY: this new table is independent of the private trial drawing.
+    let trial = unsafe { visit_selection(fields.as_mut_ptr(), null_mut(), null_mut()) };
     if trial.is_null() {
-        drop(fields);
-        return node(OBJECT);
+        return json::Owned::empty_object();
     }
-    drop(trial);
-    if selection_count() > 1 {
-        unset(fields, c"_retainAssembly".as_ptr().cast_mut());
+    unsafe { drop(trial) };
+    // SAFETY: the trial has restored the original drawing, including the
+    // two temporary stores. No window calls occur while the views are live.
+    let (drawing, library) = unsafe {
+        (
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(scene_library().data),
+        )
+    };
+    let editor = app();
+    let Some(items) = (unsafe { selected_items(drawing, &editor) }) else {
+        return json::Owned::empty_object();
+    };
+    if items.len() > 1 {
+        fields.edit().unset(c"_retainAssembly");
     }
-    layer_field(fields);
-    return fields;
+    layer_field(fields.edit(), library, drawing, &items);
+    fields
+}
+
+/// # Safety
+/// Inspect the active editor on its owning thread. The caller owns the result.
+#[no_mangle]
+pub unsafe extern "C" fn selection_fields() -> *mut Json {
+    unsafe { selected_fields() }.into_raw()
 }
 
 #[no_mangle]
@@ -1766,4 +1856,32 @@ fn property_visit_uses_a_private_table_and_rejects_a_mismatched_second_field() {
     }
     assert!(pass.failed.get());
     assert_eq!(source.view().count(), 0);
+}
+
+#[test]
+fn layer_field_only_reads_items_from_known_selection_owners() {
+    let drawing = json::Owned::from_bytes(br#"{"walls":[{"id":"a"},{"id":"b"}],"objectLayers":{"wall:b":"user:red"},"userLayers":[{"id":"red","name":"Red"}]}"#).unwrap();
+    let temp = json::Owned::from_bytes(br#"{"roomTags":[{"id":"temporary"}]}"#).unwrap();
+    let preview = json::Owned::from_bytes(br#"{"id":"beam"}"#).unwrap();
+    let lookup =
+        |identity| PropertyItem::resolve(drawing.view(), temp.view(), preview.view(), identity);
+    assert!(lookup(std::ptr::dangling_mut()).is_none());
+    assert!(lookup(null_mut()).is_none());
+    let room = lookup(temp.view().field(c"roomTags").at(0).as_ptr().cast_mut()).unwrap();
+    assert_eq!(room.group, c"roomTags");
+    assert!(room.source == SourceRow::TemporaryRoom);
+    let timber = lookup(preview.view().as_ptr().cast_mut()).unwrap();
+    assert_eq!(
+        timber.layer(PlanRef::empty(), drawing.view()),
+        Some(c"framing")
+    );
+    let selection =
+        [0, 1].map(|i| lookup(drawing.view().field(c"walls").at(i).as_ptr().cast_mut()).unwrap());
+    assert_eq!(selection[1].index, 1);
+    let mut fields = json::Owned::empty_object();
+    layer_field(fields.edit(), PlanRef::empty(), drawing.view(), &selection);
+    let row = fields.view().field(c"$layer");
+    assert!(row.flag(c"mixed"));
+    assert_eq!(row.field(c"items").at(0).id(), c"");
+    assert_eq!(row.field(c"items").at(1).id(), c"user:red");
 }

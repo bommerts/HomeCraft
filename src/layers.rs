@@ -468,92 +468,75 @@ pub unsafe extern "C" fn remove_layer(mut key: *mut i8) -> bool {
     return false;
 }
 
-unsafe fn layer_name(key: *mut i8, len: usize, item: *mut Json, custom: bool) {
-    snprintf(
-        key,
-        len,
-        c"%s%s".as_ptr().cast_mut(),
-        if (custom as i32) != 0 {
-            c"user:".as_ptr().cast_mut()
-        } else {
-            c"".as_ptr().cast_mut()
-        },
-        id(item),
-    );
+fn layer_name(item: PlanRef<'_>, custom: bool, capacity: usize) -> std::ffi::CString {
+    let prefix = if custom { c"user:" } else { c"" };
+    bounded_label(&[prefix, item.id()], capacity.saturating_sub(1))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn layer_choices(items: *mut Json, grouped: bool) {
-    let created: *mut Json = import_layers(plan());
-    let mut groups: [*mut Json; 3] = [
-        get(scene_library().data, c"layers".as_ptr().cast_mut()),
-        get(plan(), c"userLayers".as_ptr().cast_mut()),
-        created,
-    ];
+/// Preserve catalog, user, then imported layer order. The destination is
+/// independent of the sources and may already contain a default option.
+pub(crate) fn append_layer_choices(
+    mut items: PlanEdit<'_>,
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    grouped: bool,
+) {
+    let imported = imported_layer_rows(drawing);
+    for (index, group) in [
+        library.field(c"layers"),
+        drawing.field(c"userLayers"),
+        imported.view(),
+    ]
+    .into_iter()
+    .enumerate()
     {
-        let mut k: i32 = 0;
-        while (k < ((size_of::<[*mut Json; 3]>() / size_of::<*mut Json>()) as i32)) {
-            {
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while (j < count(groups[k as usize])) {
-                        {
-                            let o: *mut Json = at(groups[k as usize], j);
-                            if (is(o, c"id".as_ptr().cast_mut(), c"overlay".as_ptr().cast_mut())
-                                as i32)
-                                != 0
-                                && k == 0
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let mut key: [i8; 512] = [0; 512];
-                            let mut label: [i8; 1024] = [0; 1024];
-                            layer_name(&raw mut key as *mut i8, size_of::<[i8; 512]>(), o, k == 1);
-                            snprintf(
-                                &raw mut label as *mut i8,
-                                size_of::<[i8; 1024]>(),
-                                c"%s  /  %s".as_ptr().cast_mut(),
-                                if k == 1 {
-                                    c"User Defined".as_ptr().cast_mut()
-                                } else {
-                                    text(o, c"group".as_ptr().cast_mut())
-                                },
-                                text(o, c"name".as_ptr().cast_mut()),
-                            );
-                            let hint: *mut i8 = (if (grouped as i32) != 0 {
-                                (if (visible(plan(), &raw mut key as *mut i8, false) as i32) != 0 {
-                                    c"Visible in the active plan view".as_ptr().cast_mut()
-                                } else {
-                                    c"Hidden in the active plan view".as_ptr().cast_mut()
-                                })
-                            } else {
-                                null_mut::<i8>()
-                            });
-                            setstr(
-                                list_row(
-                                    items,
-                                    if (grouped as i32) != 0 {
-                                        (&raw mut label as *mut i8)
-                                    } else {
-                                        text(o, c"name".as_ptr().cast_mut())
-                                    },
-                                    hint,
-                                ),
-                                c"id".as_ptr().cast_mut(),
-                                &raw mut key as *mut i8,
-                            );
-                        }
-                        j += 1;
-                    }
-                }
+        let custom = index == 1;
+        for item in group.children() {
+            if index == 0 && item.is(c"id", c"overlay") {
+                continue;
             }
-            k += 1;
+            let key = layer_name(item, custom, 512);
+            let mut row = items.append_object();
+            let name = item.text(c"name");
+            if grouped {
+                let section = if custom {
+                    c"User Defined"
+                } else {
+                    item.text(c"group")
+                };
+                row.set_text(c"label", &bounded_label(&[section, c"  /  ", name], 1023));
+                row.set_text(
+                    c"hint",
+                    if layer_visible(drawing, &key, false) {
+                        c"Visible in the active plan view"
+                    } else {
+                        c"Hidden in the active plan view"
+                    },
+                );
+            } else {
+                row.set_text(c"label", name);
+            }
+            row.set_text(c"id", &key);
         }
     }
-    drop(created);
+}
+
+/// # Safety
+/// Supply an exclusive list independent of the editor's plan and catalog.
+#[no_mangle]
+pub unsafe extern "C" fn layer_choices(items: *mut Json, grouped: bool) {
+    if !editor_available() || items.is_null() {
+        return;
+    }
+    // SAFETY: synchronous read of both live roots. Only the output changes.
+    unsafe {
+        append_layer_choices(
+            PlanEdit::from_raw(items),
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            grouped,
+        )
+    }
 }
 
 unsafe fn valid_layer_name(entry: *mut Json) -> *mut i8 {
@@ -633,8 +616,7 @@ unsafe fn new_layer(paint: bool) {
                 c"visible3d".as_ptr().cast_mut(),
                 option(values, c"visible3d".as_ptr().cast_mut(), true),
             );
-            let mut key: [i8; 256] = [0; 256];
-            layer_name(&raw mut key as *mut i8, size_of::<[i8; 256]>(), entry, true);
+            let mut key = fixed_text::<256>(&layer_name(PlanRef::from_raw(entry), true, 256));
             if !paint && (option(values, c"assign".as_ptr().cast_mut(), true) as i32) != 0 {
                 {
                     let mut j: i32 = 0;
@@ -797,7 +779,12 @@ unsafe fn layer_props(mode: i32) {
             c"".as_ptr().cast_mut(),
         );
     }
-    layer_choices(rows, true);
+    append_layer_choices(
+        PlanEdit::from_raw(rows),
+        PlanRef::from_raw(scene_library().data),
+        PlanRef::from_raw(plan()),
+        true,
+    );
     let mut current: i32 = 0;
     let mut active: *mut i8 = if !app().sel.get().is_null() {
         object_layer(plan(), app().sel.get(), default_layer(app().sel.get()))
@@ -808,12 +795,7 @@ unsafe fn layer_props(mode: i32) {
     if mode == LAYER_PAINT {
         let custom: *mut Json = at(get(plan(), c"userLayers".as_ptr().cast_mut()), 0);
         if !custom.is_null() {
-            layer_name(
-                &raw mut first as *mut i8,
-                size_of::<[i8; 512]>(),
-                custom,
-                true,
-            );
+            first = fixed_text(&layer_name(PlanRef::from_raw(custom), true, 512));
         }
         active = if (*(app().picked_layer.as_ptr().cast::<i8>()) as i32) != 0
             && !find_id(rows, app().picked_layer.as_ptr().cast::<i8>()).is_null()
@@ -2775,13 +2757,11 @@ unsafe fn layer_grid_data(h: *mut c_void, p: *mut LayerPanel, query: &[u16]) {
                     'cycle2: while i < count(items) {
                         {
                             let o: *mut Json = at(items, i);
-                            let mut key: [i8; 512] = [0; 512];
-                            layer_name(
-                                &raw mut key as *mut i8,
-                                size_of::<[i8; 512]>(),
-                                o,
+                            let mut key = fixed_text::<512>(&layer_name(
+                                PlanRef::from_raw(o),
                                 pass == 1,
-                            );
+                                512,
+                            ));
                             let name: *mut i8 = text(o, c"name".as_ptr().cast_mut());
                             let group: *mut i8 = if pass == 1 {
                                 c"User Defined".as_ptr().cast_mut()
@@ -4048,4 +4028,27 @@ pub unsafe extern "C" fn layer_panel_key(h: *mut c_void, m: *mut tagMSG) -> bool
         DispatchMessageW(m);
     }
     return true;
+}
+
+#[test]
+fn layer_picker_owns_names_preserves_prefixes_and_orders_sources() {
+    let library = json::Owned::from_bytes(br#"{"layers":[{"id":"walls","name":"Walls","group":"Plan"},{"id":"overlay","name":"Overlay"}]}"#).unwrap();
+    let drawing = json::Owned::from_bytes(br#"{"userLayers":[{"id":"red","name":"Red","visible":false}],"cadImports":[{"layerMap":{"a":"cad:Blue","b":"cad:Blue","c":"walls"}}]}"#).unwrap();
+    let mut rows = json::Owned::from_bytes(br#"[{"id":"first"}]"#).unwrap();
+    let mut plain = json::Owned::empty_array();
+    append_layer_choices(rows.edit(), library.view(), drawing.view(), true);
+    append_layer_choices(plain.edit(), library.view(), drawing.view(), false);
+    std::mem::drop((library, drawing));
+    let list = rows.view();
+    assert_eq!(list.count(), 4);
+    assert_eq!(list.at(0).id(), c"first");
+    assert_eq!(list.at(1).text(c"label"), c"Plan  /  Walls");
+    assert_eq!(list.at(2).id(), c"user:red");
+    assert_eq!(list.at(2).text(c"label"), c"User Defined  /  Red");
+    assert_eq!(list.at(2).text(c"hint"), c"Hidden in the active plan view");
+    assert_eq!(list.at(3).text(c"label"), c"Imported CAD  /  Blue");
+    assert_eq!(plain.view().at(2).text(c"label"), c"Blue");
+    assert!(!plain.view().at(2).has(c"hint"));
+    assert_eq!(layer_name(list.at(3), true, 0).as_c_str(), c"");
+    assert_eq!(layer_name(list.at(3), true, 8).as_c_str(), c"user:ca");
 }

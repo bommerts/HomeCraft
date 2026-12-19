@@ -5316,7 +5316,12 @@ unsafe fn property_rows(b: *mut Browser) {
             c"".as_ptr().cast_mut(),
             c"Use default layer".as_ptr().cast_mut(),
         );
-        layer_choices(choices, false);
+        append_layer_choices(
+            PlanEdit::from_raw(choices),
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            false,
+        );
         property_field_rows(b);
         command_row(
             b,
