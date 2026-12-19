@@ -1,6 +1,127 @@
 use crate::*;
 use std::ffi::{CStr, CString};
 
+/// Identity of the drawing and floor that opened a modal tool. A reused
+/// address alone cannot authorize a write after another document is loaded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DrawingMark {
+    root: *mut Json,
+    instance: u32,
+    revision: u64,
+    level: i32,
+}
+
+impl DrawingMark {
+    pub(crate) fn capture() -> Option<Self> {
+        if !on_editor_thread() {
+            return None;
+        }
+        let editor = app();
+        let doc = editor.doc.get();
+        (!doc.plan.is_null()).then_some(Self {
+            root: doc.plan,
+            instance: doc.instance,
+            revision: doc.revision,
+            level: editor.level.get(),
+        })
+    }
+    pub(crate) fn current(self) -> bool {
+        Self::capture() == Some(self)
+    }
+    pub(crate) fn same_drawing(self) -> bool {
+        Self::capture().is_some_and(|now| {
+            self.root == now.root && self.instance == now.instance && self.level == now.level
+        })
+    }
+    pub(crate) fn matches(self, plan: PlanRef<'_>) -> bool {
+        self.root == plan.as_ptr().cast_mut() && self.current()
+    }
+}
+
+/// Compare the original row by identity only. Recover it from the live
+/// drawing, then check for changes that did not advance undo history.
+#[derive(Clone, Copy)]
+pub(crate) struct DrawingRow {
+    mark: DrawingMark,
+    group: &'static CStr,
+    identity: *mut Json,
+    stamp: u64,
+}
+
+impl DrawingRow {
+    pub(crate) fn capture(
+        plan: PlanRef<'_>,
+        group: &'static CStr,
+        identity: *mut Json,
+    ) -> Option<Self> {
+        let mark = DrawingMark::capture()?;
+        if !mark.matches(plan) {
+            return None;
+        }
+        let item = plan.field(group).resolve_child(identity);
+        (!item.is_null()).then(|| Self {
+            mark,
+            group,
+            identity,
+            stamp: item.stamp(0),
+        })
+    }
+
+    pub(crate) fn locate(self, plan: PlanRef<'_>) -> Option<i32> {
+        if !self.mark.matches(plan) {
+            return None;
+        }
+        let rows = plan.field(self.group);
+        let index = rows.child_index(self.identity)?;
+        (rows.at(index).stamp(0) == self.stamp).then_some(index)
+    }
+}
+
+#[test]
+fn edits_reject_changed_removed_or_replaced_drawing_rows() {
+    with_test_editor(|| {
+        let mut drawing =
+            json::Owned::from_bytes(br#"{"objects":[{"id":"one"},{"id":"two"}]}"#).unwrap();
+        let editor = app();
+        let doc = Document {
+            plan: drawing.as_mut_ptr(),
+            ..editor.doc.get()
+        };
+        let _restore = TemporaryCell::new(&editor.doc, doc);
+        let identity = drawing.view().field(c"objects").at(0).as_ptr().cast_mut();
+        let row = DrawingRow::capture(drawing.view(), c"objects", identity).unwrap();
+        drawing.edit().field(c"objects").swap_slots(0, 1);
+        assert_eq!(row.locate(drawing.view()), Some(1));
+        for other in [
+            Document {
+                instance: doc.instance + 1,
+                ..doc
+            },
+            Document {
+                revision: doc.revision + 1,
+                ..doc
+            },
+        ] {
+            editor.doc.set(other);
+            assert_eq!(row.locate(drawing.view()), None);
+        }
+        editor.doc.set(doc);
+        {
+            let _other = TemporaryCell::new(&editor.level, editor.level.get() + 1);
+            assert_eq!(row.locate(drawing.view()), None);
+        }
+        drawing
+            .edit()
+            .field(c"objects")
+            .at(1)
+            .set_number(c"depth", 3.);
+        assert_eq!(row.locate(drawing.view()), None);
+        let updated = DrawingRow::capture(drawing.view(), c"objects", identity).unwrap();
+        drawing.edit().field(c"objects").remove(1);
+        assert_eq!(updated.locate(drawing.view()), None);
+    });
+}
+
 const SLOT_KEYS: [&CStr; 8] = [
     c"value0", c"value1", c"value2", c"value3", c"value4", c"value5", c"value6", c"value7",
 ];

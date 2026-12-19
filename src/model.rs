@@ -883,6 +883,12 @@ fn remove_bindings(plan: &mut PlanEdit<'_>, layers: Vec<i32>, materials: Vec<i32
     }
 }
 
+pub(crate) fn clear_row_layer(plan: &mut PlanEdit<'_>, collection: &CStr, index: i32) {
+    let drawing = plan.view();
+    let rows = bound_layers(drawing, drawing.field(collection).at(index), collection);
+    remove_bindings(plan, rows, Vec::new());
+}
+
 /// Clear the layer and paint overrides for a stored collection row.
 /// Native transient labels go through clear_entity_bindings instead.
 pub(crate) fn clear_row_bindings(plan: &mut PlanEdit<'_>, collection: &CStr, index: i32) {

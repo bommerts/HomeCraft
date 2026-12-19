@@ -1217,9 +1217,9 @@ impl SourceEdit {
     }
 }
 
-/// # Safety
-/// Called synchronously with the inspector's private changes tree.
-unsafe extern "C" fn source_changed(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
+// The two native addresses are identity checks only. Obtain the editable
+// tree from the registered inspector, never from the callback argument.
+extern "C" fn source_changed(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
     let Some(state) = InspectorContext::<Cell<SourceEdit>>::lookup(context) else {
         return;
     };
@@ -1227,8 +1227,9 @@ unsafe extern "C" fn source_changed(h: *mut c_void, edits: *mut Json, context: *
         return;
     };
     let mut edit = state.get();
-    // SAFETY: the dispatcher excludes another edit during this callback.
-    let (spot, refresh) = edit.update(unsafe { PlanEdit::from_raw(edits) });
+    let Some((spot, refresh)) = ui.edit(|changes| edit.update(changes)) else {
+        return;
+    };
     state.set(edit);
     // Release the edits borrow before any window message.
     for name in refresh.into_iter().flatten() {
@@ -1808,107 +1809,327 @@ unsafe fn edit_sources(owner: *mut c_void, rows: SourceRows) -> Option<json::Own
     Rc::try_unwrap(table).ok()?.rows.into_inner().finish()
 }
 
-// The child table edits only the inspector's pending values. An empty list
-// means that the user chose the original catalog lights.
+/// The source list is optional. An explicitly empty list restores the
+/// original catalog sources, which differs from leaving the list alone.
+pub(crate) struct FixtureChange {
+    sources: Option<json::Owned>,
+    power: Option<(f64, f64)>,
+    state: Option<(i32, f64)>,
+}
 
+impl FixtureChange {
+    pub(crate) fn read(values: PlanRef<'_>) -> Self {
+        let sources = values.field(c"_fixtureSources");
+        let on = values.field(c"_fixtureOn");
+        let state = (!on.is_null() || !values.field(c"_fixturePercent").is_null()).then(|| {
+            (
+                if on.is_null() {
+                    -1
+                } else {
+                    i32::from(values.flag(c"_fixtureOn"))
+                },
+                values.number(c"_fixturePercent", -1.),
+            )
+        });
+        let power = (!values.field(c"_fixtureLumens").is_null()
+            || !values.field(c"_fixtureTemp").is_null())
+        .then(|| {
+            (
+                values.number(c"_fixtureLumens", -1.),
+                values.number(c"_fixtureTemp", -1.),
+            )
+        });
+        Self {
+            sources: if sources.kind() == ARRAY {
+                sources.duplicate()
+            } else {
+                None
+            },
+            power,
+            state,
+        }
+    }
+    pub(crate) fn consume(mut values: PlanEdit<'_>) -> Self {
+        let change = Self::read(values.view());
+        for key in [
+            c"_fixtureOn",
+            c"_fixturePercent",
+            c"_fixtureLumens",
+            c"_fixtureTemp",
+            c"_fixtureSources",
+        ] {
+            values.unset(key);
+        }
+        change
+    }
+    pub(crate) fn apply_sources(self, mut item: PlanEdit<'_>) {
+        if let Some(rows) = self.sources {
+            let mut props = item.ensure_object(c"props");
+            if rows.view().count() > 0 {
+                props.replace(c"lightSources", rows);
+            } else {
+                props.unset(c"lightSources");
+            }
+            props.unset(c"lumens");
+            props.unset(c"kelvin");
+        }
+        if let Some((lumens, temp)) = self.power {
+            adjust_fixture(item, lumens, temp)
+        }
+    }
+    pub(crate) fn apply(self, mut plan: PlanEdit<'_>, index: i32) {
+        let item = plan.view().field(c"objects").at(index);
+        if item.is_null() {
+            return;
+        }
+        if let Some((on, percent)) = self.state {
+            let active = current_light_set(plan.view());
+            if let Some(set) = plan
+                .view()
+                .field(c"lightSets")
+                .child_index(active.as_ptr().cast_mut())
+            {
+                let key = item.id().to_owned();
+                change_light(plan.field(c"lightSets").at(set), Some(&key), on, percent);
+            } else {
+                change_light(plan.field(c"objects").at(index), None, on, percent);
+            }
+        }
+        self.apply_sources(plan.field(c"objects").at(index));
+    }
+}
+
+/// # Safety
+/// Values are readable and the fixture is editable after the snapshot.
 #[no_mangle]
 pub unsafe extern "C" fn apply_source_data(o: *mut Json, values: *mut Json) {
-    let sources: *mut Json = get(values, c"_fixtureSources".as_ptr().cast_mut());
-    if !sources.is_null() && (*sources).kind == ARRAY {
-        let props: *mut Json = ensure(o, c"props".as_ptr().cast_mut(), OBJECT);
-        if count(sources) != 0 {
-            put(props, c"lightSources".as_ptr().cast_mut(), copy(sources));
-        } else {
-            unset(props, c"lightSources".as_ptr().cast_mut());
-        }
-        unset(props, c"lumens".as_ptr().cast_mut());
-        unset(props, c"kelvin".as_ptr().cast_mut());
-    }
-    if !get(values, c"_fixtureLumens".as_ptr().cast_mut()).is_null()
-        || !get(values, c"_fixtureTemp".as_ptr().cast_mut()).is_null()
-    {
-        set_light_power(
-            o,
-            number(values, c"_fixtureLumens".as_ptr().cast_mut(), -1i32 as f64),
-            number(values, c"_fixtureTemp".as_ptr().cast_mut(), -1i32 as f64),
-        );
-    }
+    let change = FixtureChange::read(unsafe { PlanRef::from_raw(values) });
+    change.apply_sources(unsafe { PlanEdit::from_raw(o) });
 }
 
+/// # Safety
+/// The editor has exclusive access to the active drawing, fixture and
+/// separate values tree. The fixture may be a detached native draft.
 #[no_mangle]
 pub unsafe extern "C" fn apply_light_fields(o: *mut Json, values: *mut Json) {
-    if !get(values, c"_fixtureOn".as_ptr().cast_mut()).is_null()
-        || !get(values, c"_fixturePercent".as_ptr().cast_mut()).is_null()
-    {
-        set_light_state(
-            plan(),
-            o,
-            if !get(values, c"_fixtureOn".as_ptr().cast_mut()).is_null() {
-                (flag(values, c"_fixtureOn".as_ptr().cast_mut()) as i32)
-            } else {
-                (-1i32)
-            },
-            number(values, c"_fixturePercent".as_ptr().cast_mut(), -1i32 as f64),
-        );
+    if !on_editor_thread() || o.is_null() {
+        return;
     }
-    apply_source_data(o, values);
-    let mut keys: [*mut i8; 5] = [
-        c"_fixtureOn".as_ptr().cast_mut(),
-        c"_fixturePercent".as_ptr().cast_mut(),
-        c"_fixtureLumens".as_ptr().cast_mut(),
-        c"_fixtureTemp".as_ptr().cast_mut(),
-        c"_fixtureSources".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-            unset(values, keys[i as usize]);
-            i += 1;
+    let change = FixtureChange::consume(unsafe { PlanEdit::from_raw(values) });
+    if let Some((on, percent)) = change.state {
+        unsafe { set_light_state(plan(), o, on, percent) }
+    }
+    change.apply_sources(unsafe { PlanEdit::from_raw(o) });
+}
+
+struct LampField<'a> {
+    key: &'static CStr,
+    label: &'static [u16],
+    kind: i32,
+    range: [f64; 3],
+    options: Option<&'a CStr>,
+}
+
+fn lamp_fields<'a>(
+    lib: PlanRef<'_>,
+    plan: PlanRef<'a>,
+    item: PlanRef<'_>,
+    mode: i32,
+) -> [LampField<'a>; 8] {
+    let set = current_light_set(plan);
+    let state = LightState::read(set, item);
+    let sources = fixture_sources(lib, item);
+    let total = source_total(sources.view());
+    let capacity = f64::from(sources.view().count()) * 100000.;
+    let temp = sources.view().at(0).number(c"kelvin", 2700.);
+    let active = if set.is_null() {
+        c"Default"
+    } else {
+        set.text(c"name")
+    };
+    let mode = if mode > 0 {
+        c"On"
+    } else if mode < 0 {
+        c"Off"
+    } else {
+        c"Automatic"
+    };
+    [
+        LampField {
+            key: c"_fixtureOn",
+            label: wide_str!("Fixture on"),
+            kind: CHECK_BOX,
+            range: [f64::from(u8::from(state.on)), 0., 0.],
+            options: None,
+        },
+        LampField {
+            key: c"_fixturePercent",
+            label: wide_str!("Brightness (%)"),
+            kind: REAL_VALUE,
+            range: [round(state.brightness * 100.), 0., 1000.],
+            options: None,
+        },
+        LampField {
+            key: c"_fixtureLumens",
+            label: wide_str!("Fixture lumens"),
+            kind: REAL_VALUE,
+            range: [total, 0., capacity],
+            options: None,
+        },
+        LampField {
+            key: c"_fixtureTemp",
+            label: wide_str!("Set all temperatures (K)"),
+            kind: REAL_VALUE,
+            range: [temp, 1000., 12000.],
+            options: None,
+        },
+        LampField {
+            key: c"_editLights",
+            label: wide_str!("Light sources"),
+            kind: ACTION_FIELD,
+            range: [0.; 3],
+            options: Some(c"Edit Light Sources..."),
+        },
+        LampField {
+            key: c"_fixtureOutput",
+            label: wide_str!("Total output"),
+            kind: READ_FIELD,
+            range: [0.; 3],
+            options: Some(c""),
+        },
+        LampField {
+            key: c"_fixtureSet",
+            label: wide_str!("Active light set"),
+            kind: READ_FIELD,
+            range: [0.; 3],
+            options: Some(active),
+        },
+        LampField {
+            key: c"_fixtureMode",
+            label: wide_str!("Interior lights in 3D"),
+            kind: READ_FIELD,
+            range: [0.; 3],
+            options: Some(mode),
+        },
+    ]
+}
+
+pub(crate) struct LightPage(json::Owned);
+impl LightPage {
+    pub(crate) fn add(
+        fields: &mut InspectorFields,
+        lib: PlanRef<'_>,
+        plan: PlanRef<'_>,
+        item: PlanRef<'_>,
+        mode: i32,
+    ) -> Option<Self> {
+        if !provides_light(lib, item) {
+            return None;
         }
+        let source = item.duplicate()?;
+        for field in lamp_fields(lib, plan, item, mode) {
+            let [initial, min, max] = field.range;
+            let setting = fields
+                .add(wide_str!("Light Data"), field.key, field.label, field.kind)
+                .range(initial, min, max);
+            if let Some(label) = field.options {
+                setting.options(label);
+            }
+        }
+        Some(Self(source))
+    }
+
+    /// # Safety
+    /// Supply a live owner window or null, valid inspector fields and
+    /// independent drafts. Only the modal inspector can access these trees.
+    pub(crate) unsafe fn show(
+        page: Option<Self>,
+        owner: *mut c_void,
+        title: &[u16],
+        mut fields: InspectorFields,
+        draft: &mut json::Owned,
+        defaults: Option<&mut json::Owned>,
+    ) -> bool {
+        let mut ui = Inspector {
+            owner,
+            defaults: defaults.map_or(null_mut(), json::Owned::as_mut_ptr),
+            ..Default::default()
+        };
+        let context;
+        if let Some(page) = page {
+            let Some(registered) = InspectorContext::register(Rc::new(page)) else {
+                return false;
+            };
+            context = registered;
+            ui.context = context.token();
+            ui.on_edit = Some(update_light_page);
+        }
+        unsafe { fields.edit_using(title, draft, ui) }
     }
 }
 
-unsafe extern "C" fn light_panel_change(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
-    let panel: *mut LightPanel = context as *mut LightPanel;
-    let preview: *mut Json = copy((*panel).item);
-    let mut paths: [*mut i8; 6] = [
-        c"width".as_ptr().cast_mut(),
-        c"depth".as_ptr().cast_mut(),
-        c"height".as_ptr().cast_mut(),
-        c"rotation".as_ptr().cast_mut(),
-        c"mirrored".as_ptr().cast_mut(),
-        c"catalogId".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
-            if !get(edits, paths[i as usize]).is_null() {
-                put(
-                    preview,
-                    paths[i as usize],
-                    copy(get(edits, paths[i as usize])),
-                );
-            }
-            i += 1;
+fn preview_source(mut item: PlanEdit<'_>, changes: PlanRef<'_>) {
+    for key in [
+        c"width",
+        c"depth",
+        c"height",
+        c"rotation",
+        c"mirrored",
+        c"catalogId",
+    ] {
+        if let Some(value) = changes.field(key).duplicate() {
+            item.replace(key, value)
         }
     }
-    apply_source_data(preview, edits);
-    if flag(edits, c"_editLights".as_ptr().cast_mut()) {
+    FixtureChange::read(changes).apply_sources(item);
+}
+
+fn enabled_output(list: PlanRef<'_>, power: f64) -> CString {
+    let (mut enabled, mut count) = (0., 0);
+    for source in list.children().filter(|source| source.option(c"on", true)) {
+        enabled += source.num(c"lumens");
+        count += 1;
+    }
+    CString::new(format!(
+        "{:.0} lm ({} of {} sources enabled)",
+        enabled * power * 0.01,
+        count,
+        list.count()
+    ))
+    .unwrap()
+}
+
+/// # Safety
+/// The active editor catalog is readable between callbacks. The preview
+/// is a private copy and no tree borrow crosses the source dialog.
+unsafe fn light_output(
+    ui: &InspectorUpdate,
+    h: *mut c_void,
+    mut preview: json::Owned,
+) -> Option<CString> {
+    let request = ui.edit(|changes| {
+        preview_source(preview.edit(), changes.view());
+        changes.view().flag(c"_editLights")
+    })?;
+    if request {
         let rows = SourceRows::new(
-            PlanRef::from_raw(scene_library().data),
-            PlanRef::from_raw(preview),
-        );
-        if let Some(new_list) = rows.and_then(|rows| edit_sources(h, rows)) {
-            put(
-                edits,
-                c"_fixtureSources".as_ptr().cast_mut(),
-                new_list.into_raw(),
+            unsafe { PlanRef::from_raw(scene_library().data) },
+            preview.view(),
+        )?;
+        if let Some(rows) = unsafe { edit_sources(h, rows) } {
+            // Reacquire changes after the dialog. If its parent closed in
+            // the meantime, the accepted list is simply dropped.
+            ui.edit(|mut changes| {
+                changes.replace(c"_fixtureSources", rows);
+                changes.unset(c"_fixtureLumens");
+                changes.unset(c"_fixtureTemp");
+                FixtureChange::read(changes.view()).apply_sources(preview.edit());
+            })?;
+            let new = fixture_sources(
+                unsafe { PlanRef::from_raw(scene_library().data) },
+                preview.view(),
             );
-            unset(edits, c"_fixtureLumens".as_ptr().cast_mut());
-            unset(edits, c"_fixtureTemp".as_ptr().cast_mut());
-            apply_source_data(preview, edits);
-            let list: *mut Json = light_sources(preview);
-            let sources = PlanRef::from_raw(list);
+            let sources = new.view();
             inspector_number_default(
                 h,
                 c"_fixtureLumens",
@@ -1921,52 +2142,74 @@ unsafe extern "C" fn light_panel_change(h: *mut c_void, edits: *mut Json, contex
                 sources.at(0).number(c"kelvin", 2700.),
                 None,
             );
-            drop(list);
-            refresh_inspector_field(h, c"_fixtureLumens".as_ptr().cast_mut());
-            refresh_inspector_field(h, c"_fixtureTemp".as_ptr().cast_mut());
+            ui.refresh(c"_fixtureLumens");
+            ui.refresh(c"_fixtureTemp");
         }
     }
-    let list: *mut Json = light_sources(preview);
-    let mut enabled: f64 = 0.0f64;
-    let mut lit: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < count(list) {
-            if option(at(list, i), c"on".as_ptr().cast_mut(), true) {
-                enabled += num(at(list, i), c"lumens".as_ptr().cast_mut());
-                lit += 1;
-            }
-            i += 1;
-        }
+    if !ui.active() {
+        return None;
     }
-    let power: f64 = if (option(
-        edits,
-        c"_fixtureOn".as_ptr().cast_mut(),
-        inspector_initial(h, c"_fixtureOn").unwrap_or(1.) != 0.,
-    ) as i32)
-        != 0
-    {
-        number(
-            edits,
-            c"_fixturePercent".as_ptr().cast_mut(),
-            inspector_initial(h, c"_fixturePercent").unwrap_or(100.),
-        )
-    } else {
-        0.0f64
-    };
-    snprintf(
-        &raw mut (*panel).output as *mut i8,
-        size_of::<[i8; 128]>(),
-        c"%.0f lm (%d of %d sources enabled)".as_ptr().cast_mut(),
-        enabled * power * 0.01f64,
-        lit,
-        count(list),
+    let list = fixture_sources(
+        unsafe { PlanRef::from_raw(scene_library().data) },
+        preview.view(),
     );
-    refresh_inspector_field(h, c"_fixtureOutput".as_ptr().cast_mut());
-    drop(list);
-    drop(preview);
+    let on = inspector_initial(h, c"_fixtureOn").unwrap_or(1.) != 0.;
+    let power = inspector_initial(h, c"_fixturePercent").unwrap_or(100.);
+    ui.edit(|changes| {
+        let edits = changes.view();
+        enabled_output(
+            list.view(),
+            if edits.option(c"_fixtureOn", on) {
+                edits.number(c"_fixturePercent", power)
+            } else {
+                0.
+            },
+        )
+    })
 }
 
+/// # Safety
+/// The editor catalog remains available while this callback runs.
+unsafe extern "C" fn update_light_page(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
+    let Some(page) = InspectorContext::<LightPage>::lookup(context) else {
+        return;
+    };
+    let Some(ui) = InspectorUpdate::for_edit(h, edits, context) else {
+        return;
+    };
+    let Some(preview) = page.0.view().duplicate() else {
+        return;
+    };
+    if let Some(text) = unsafe { light_output(&ui, h, preview) } {
+        ui.readout(c"_fixtureOutput", &text);
+    }
+}
+
+/// # Safety
+/// A native caller retains its panel and original object for the entire
+/// modal call. The Rust editors use registered LightPage values instead.
+unsafe extern "C" fn native_light_page(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
+    let Some(ui) = InspectorUpdate::for_edit(h, edits, context) else {
+        return;
+    };
+    let panel = context.cast::<LightPanel>();
+    if panel.is_null() {
+        return;
+    }
+    let Some(preview) = unsafe { PlanRef::from_raw((*panel).item) }.duplicate() else {
+        return;
+    };
+    if let Some(text) = unsafe { light_output(&ui, h, preview) } {
+        // SAFETY: write the fixed native output before notifying controls.
+        copy_label(unsafe { &mut (*panel).output }, &text);
+        ui.refresh(c"_fixtureOutput");
+    }
+}
+
+/// # Safety
+/// The native inspector owns a writable descriptor array with room for
+/// eight additional fields and a separate writable panel. It retains both
+/// buffers, the source object and active set name through inspection.
 #[no_mangle]
 pub unsafe extern "C" fn append_light_fields(
     ui: *mut Inspector,
@@ -1974,152 +2217,98 @@ pub unsafe extern "C" fn append_light_fields(
     panel: *mut LightPanel,
     o: *mut Json,
 ) {
-    let mut power: f64 = 1.0f64;
-    let on: bool = light_state(plan(), o, &raw mut power);
-    let set: *mut Json = active_set(plan());
-    let list: *mut Json = light_sources(o);
-    let lumens: f64 = source_total(PlanRef::from_raw(list));
-    let temp: f64 = number(at(list, 0), c"kelvin".as_ptr().cast_mut(), 2700.0f64);
-    let capacity: i32 = count(list) * 100000;
-    drop(list);
-    (*panel) = LightPanel {
-        item: o,
-        fields: fields.offset((*ui).count as isize),
-        ..Default::default()
+    if !on_editor_thread() || fields.is_null() || panel.is_null() {
+        return;
+    }
+    let Some(ui) = (unsafe { ui.as_mut() }) else {
+        return;
     };
-    let mut f: [Setting; 8] = [
-        Setting {
-            page: wide_ptr!("Light Data"),
-            path: c"_fixtureOn".as_ptr().cast_mut(),
-            label: wide_ptr!("Fixture on"),
-            type_: CHECK_BOX,
-            initial: on as i32 as f64,
+    let Ok(start) = usize::try_from(ui.count) else {
+        return;
+    };
+    let Some(total) = ui.count.checked_add(8) else {
+        return;
+    };
+    let specs = unsafe {
+        lamp_fields(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(o),
+            app().lights_mode.get(),
+        )
+    };
+    // SAFETY: the caller reserves the complete tail. The descriptors and
+    // panel are written as full records without reading uninitialized slots.
+    let dest = unsafe { fields.add(start).cast::<[Setting; 8]>() };
+    unsafe {
+        panel.write(LightPanel {
+            item: o,
+            fields: dest.cast(),
             ..Default::default()
-        },
+        })
+    }
+    let descriptors = specs.map(|field| {
+        let [initial, min, max] = field.range;
         Setting {
             page: wide_ptr!("Light Data"),
-            path: c"_fixturePercent".as_ptr().cast_mut(),
-            label: wide_ptr!("Brightness (%)"),
-            type_: REAL_VALUE,
-            initial: round(power * 100.0f64),
-            min: 0.0f64,
-            max: 1000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Light Data"),
-            path: c"_fixtureLumens".as_ptr().cast_mut(),
-            label: wide_ptr!("Fixture lumens"),
-            type_: REAL_VALUE,
-            initial: lumens,
-            min: 0.0f64,
-            max: capacity as f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Light Data"),
-            path: c"_fixtureTemp".as_ptr().cast_mut(),
-            label: wide_ptr!("Set all temperatures (K)"),
-            type_: REAL_VALUE,
-            initial: temp,
-            min: 1000.0f64,
-            max: 12000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Light Data"),
-            path: c"_editLights".as_ptr().cast_mut(),
-            label: wide_ptr!("Light sources"),
-            type_: ACTION_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"Edit Light Sources...".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Light Data"),
-            path: c"_fixtureOutput".as_ptr().cast_mut(),
-            label: wide_ptr!("Total output"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut (*panel).output as *mut i8,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Light Data"),
-            path: c"_fixtureSet".as_ptr().cast_mut(),
-            label: wide_ptr!("Active light set"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: if !set.is_null() {
-                text(set, c"name".as_ptr().cast_mut())
+            path: field.key.as_ptr().cast_mut(),
+            label: field.label.as_ptr().cast_mut(),
+            type_: field.kind,
+            initial,
+            min,
+            max,
+            options: if field.key == c"_fixtureOutput" {
+                unsafe { &raw mut (*panel).output }.cast()
             } else {
-                c"Default".as_ptr().cast_mut()
+                field
+                    .options
+                    .map_or(null_mut(), |text| text.as_ptr().cast_mut())
             },
             ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Light Data"),
-            path: c"_fixtureMode".as_ptr().cast_mut(),
-            label: wide_ptr!("Interior lights in 3D"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: if app().lights_mode.get() > 0 {
-                c"On".as_ptr().cast_mut()
-            } else {
-                (if app().lights_mode.get() < 0 {
-                    c"Off".as_ptr().cast_mut()
-                } else {
-                    c"Automatic".as_ptr().cast_mut()
-                })
-            },
-            ..Default::default()
-        },
-    ];
-    memcpy(
-        (*panel).fields as *mut c_void,
-        (&raw mut f as *mut Setting) as *mut c_void,
-        size_of::<[Setting; 8]>(),
-    );
-    (*ui).count += ((size_of::<[Setting; 8]>() / size_of::<Setting>()) as i32);
-    (*ui).context = panel as *mut c_void;
-    (*ui).on_edit = Some(light_panel_change);
+        }
+    });
+    unsafe {
+        dest.write(descriptors);
+    }
+    ui.count = total;
+    ui.context = panel.cast();
+    ui.on_edit = Some(native_light_page);
 }
 
+/// # Safety
+/// The active editor owns the live drawing and the modal parent window.
+/// The item is used as an identity only and is resolved after inspection.
 unsafe fn inspect_light(owner: *mut c_void, o: *mut Json) -> bool {
-    if o.is_null() || !has_lights(o) {
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some(target) = DrawingRow::capture(drawing, c"objects", o) else {
+        return false;
+    };
+    let item = drawing.field(c"objects").resolve_child(o);
+    let mut fields = InspectorFields::default();
+    let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+    let Some(page) = LightPage::add(&mut fields, lib, drawing, item, app().lights_mode.get())
+    else {
+        return false;
+    };
+    let mut draft = json::Owned::empty_object();
+    if !unsafe {
+        LightPage::show(
+            Some(page),
+            owner,
+            wide_str!("Light Data"),
+            fields,
+            &mut draft,
+            None,
+        )
+    } {
         return false;
     }
-    let draft: *mut Json = node(OBJECT);
-    let mut fields: [Setting; 8] = [Setting::default(); 8];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Light Data"),
-        target: draft,
-        fields: &raw mut fields as *mut Setting,
-        count: 0,
-        owner: owner,
-        ..Default::default()
+    let current = unsafe { PlanEdit::from_raw(plan()) };
+    let Some(index) = target.locate(current.view()) else {
+        return false;
     };
-    let mut panel: LightPanel = LightPanel::default();
-    append_light_fields(
-        &raw mut ui,
-        &raw mut fields as *mut Setting,
-        &raw mut panel,
-        o,
-    );
-    let ok: bool = inspect_settings(&raw mut ui);
-    if ok {
-        apply_light_fields(o, draft);
-    }
-    drop(draft);
-    return ok;
+    FixtureChange::read(draft.view()).apply(current, index);
+    true
 }
 
 unsafe fn set_name(p: *mut Json, base: *mut i8, out: *mut i8, cap: i32) {

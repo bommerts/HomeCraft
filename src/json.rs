@@ -567,6 +567,26 @@ impl<'a> PlanEdit<'a> {
         unsafe { PlanEdit::from_raw(child) }
     }
 
+    /// Split disjoint children into independent edits. Missing fields are
+    /// inert. Reject duplicates before handing out any child edit.
+    pub(crate) fn split_fields<const N: usize>(
+        &mut self,
+        names: [&CStr; N],
+    ) -> Option<[PlanEdit<'_>; N]> {
+        let roots = names.map(|key| raw(self.view().field(key).0));
+        for (i, root) in roots.iter().enumerate() {
+            if !root.is_null() && roots[..i].contains(root) {
+                return None;
+            }
+        }
+        // Each non-null root owns a distinct subtree. All edits borrow
+        // this same parent, so it cannot be changed while any are in use.
+        Some(roots.map(|root| PlanEdit {
+            root,
+            lifetime: PhantomData,
+        }))
+    }
+
     /// Borrow two separate fields for an edit that depends on a sibling.
     pub(crate) fn field_with(&mut self, name: &CStr, other: &CStr) -> (PlanEdit<'_>, PlanRef<'_>) {
         let target = raw(self.view().field(name).0);

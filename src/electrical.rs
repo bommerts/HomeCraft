@@ -288,42 +288,76 @@ pub unsafe extern "C" fn electrical_set_default(
         );
         return true;
     }
-    let object = PlanRef::from_raw(o);
-    if object.is(c"catalogId", c"el-added-light") {
-        return false;
-    }
-    let item = catalog_definition(PlanRef::from_raw(scene_library().data), object);
-    let Some(key) = device_role(item, exterior) else {
-        return false;
-    };
-    let props = object.field(c"props");
-    let clear = props.is_null();
-    let Some(selection) = DeviceDefault::new(key, item, props) else {
+    let Some(choice) = DeviceChoice::read(
+        PlanRef::from_raw(scene_library().data),
+        PlanRef::from_raw(o),
+        exterior,
+    ) else {
         return false;
     };
-    let mut cfg = PlanEdit::from_raw(ensure(
-        settings(p),
-        c"electrical".as_ptr().cast_mut(),
-        OBJECT,
-    ));
-    if clear {
-        cfg.field(c"libraryProps").unset(key);
-    }
-    selection.apply(cfg)
+    choice.store(
+        PlanEdit::from_raw(p)
+            .field(c"settings")
+            .ensure_object(c"electrical"),
+    )
 }
 
-unsafe fn exterior_device(o: *mut Json) -> bool {
-    let index: i32 = room_at(app().faces.as_ptr(), device_anchor(o));
-    if index < 0 {
-        return true;
+struct DeviceChoice {
+    key: &'static CStr,
+    clear: bool,
+    selection: DeviceDefault,
+}
+
+impl DeviceChoice {
+    fn read(lib: PlanRef<'_>, item: PlanRef<'_>, outside: bool) -> Option<Self> {
+        if item.is(c"catalogId", c"el-added-light") {
+            return None;
+        }
+        let def = catalog_definition(lib, item);
+        let key = device_role(def, outside)?;
+        let props = item.field(c"props");
+        Some(Self {
+            key,
+            clear: props.is_null(),
+            selection: DeviceDefault::new(key, def, props)?,
+        })
     }
-    let kind: *mut i8 = room_kind(
-        scene_library(),
-        plan(),
-        (*app().faces.get().room.offset(index as isize)).tag,
-    );
-    return strcmp(kind, c"exterior".as_ptr().cast_mut()) == 0
-        || strcmp(kind, c"porch".as_ptr().cast_mut()) == 0;
+
+    fn store(self, mut cfg: PlanEdit<'_>) -> bool {
+        if self.clear {
+            cfg.field(c"libraryProps").unset(self.key)
+        }
+        self.selection.apply(cfg)
+    }
+}
+
+fn outside_device(
+    lib: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    faces: FaceView<'_>,
+    item: PlanRef<'_>,
+) -> bool {
+    let Some(room) = faces.room(faces.room_at(connection_anchor(lib, item))) else {
+        return true;
+    };
+    let tag = drawing.field(c"roomTags").resolve_child(room.tag);
+    matches!(
+        RoomProfiles::new(lib, lib, drawing).kind(tag).to_bytes(),
+        b"exterior" | b"porch"
+    )
+}
+
+/// # Safety
+/// The current faces, catalog and drawing stay live through the lookup.
+unsafe fn exterior_device(o: *mut Json) -> bool {
+    unsafe {
+        outside_device(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            FaceView::from_raw(app().faces.as_ptr()),
+            PlanRef::from_raw(o),
+        )
+    }
 }
 
 #[no_mangle]
@@ -969,33 +1003,34 @@ pub unsafe extern "C" fn paste_light_states(p: *mut Json, clip: *mut Json, ids: 
     }
 }
 
-unsafe fn compact_connections(p: *mut Json, wires: *mut Json, keep: &[bool], removed: bool) {
-    if keep.is_empty() || keep.len() != count(wires) as usize {
+fn compact_connections(mut drawing: PlanEdit<'_>, keep: &[bool], removed: bool) {
+    let wires = drawing.view().field(c"wires");
+    if keep.is_empty() || wires.kind() != ARRAY || keep.len() != wires.count() as usize {
         return;
     }
-    let clear = removed || count(get(p, c"objectLayers".as_ptr().cast_mut())) != 0;
+    let active = editor_available() && drawing.view().as_ptr() == plan();
+    let clear = removed || drawing.view().field(c"objectLayers").count() != 0;
     for (i, &retain) in keep.iter().enumerate() {
         if retain {
             continue;
         }
-        let wire = at(wires, i as i32);
-        if clear && !PlanRef::from_raw(wire).id().is_empty() {
+        let wire = drawing.view().field(c"wires").at(i as i32);
+        let identity = wire.as_ptr().cast_mut();
+        if clear && !wire.id().is_empty() {
             if removed {
-                clear_entity_bindings(p, wire);
+                clear_row_bindings(&mut drawing, c"wires", i as i32)
             } else {
-                clear_layer(p, wire);
+                clear_row_layer(&mut drawing, c"wires", i as i32)
             }
         }
-    }
-    for (i, &retain) in keep.iter().enumerate() {
-        if !retain && p == plan() {
-            let wire = at(wires, i as i32);
-            if selected(wire) {
-                toggle_selection(wire);
-            }
+        if active && app().contains_item(identity) {
+            let editor = app();
+            editor.context_selection.set(false);
+            editor.dim_extensions.set(false);
+            editor.toggle_item(identity);
         }
     }
-    PlanEdit::from_raw(wires).retain_slots(keep);
+    drawing.field(c"wires").retain_slots(keep);
 }
 
 fn unique_wires(
@@ -1019,28 +1054,79 @@ fn unique_wires(
     pairs
 }
 
-unsafe fn clean_connections(p: *mut Json, index: &DeviceIndex<'_>) {
-    let wires = get(p, c"wires".as_ptr().cast_mut());
-    let items = PlanRef::from_raw(p).field(c"objects");
-    let mut keep = vec![false; count(wires) as usize];
-    for (a, _, i) in unique_wires(PlanRef::from_raw(wires), items, index) {
+fn clean_connections(
+    mut wires: PlanEdit<'_>,
+    items: PlanRef<'_>,
+    index: &DeviceIndex<'_>,
+) -> Vec<bool> {
+    let mut keep = vec![false; wires.view().count() as usize];
+    for (a, _, i) in unique_wires(wires.view(), items, index) {
         keep[i] = true;
-        let wire = at(wires, i as i32);
-        if PlanRef::from_raw(wire).id().is_empty() {
-            assign_entity_id(wire, c"wires".as_ptr().cast_mut());
+        let mut edit = wires.at(i as i32);
+        if edit.view().id().is_empty() {
+            edit.set_text(c"id", &entity_name(b'w'));
         }
-        let mut edit = PlanEdit::from_raw(wire);
         let level = items.at(a as i32).text(c"levelId");
         if !edit.view().is(c"levelId", level) {
-            edit.set_text(c"levelId", level);
+            edit.set_text(c"levelId", level)
         }
         if !edit.view().field(c"bow").is_null() {
-            edit.set_number(c"bow", clamp(edit.view().num(c"bow"), -1., 1.));
+            edit.set_number(c"bow", clamp(edit.view().num(c"bow"), -1., 1.))
         }
     }
-    compact_connections(p, wires, &keep, false);
+    keep
 }
 
+fn clean_light_sets(mut sets: PlanEdit<'_>, index: &DeviceIndex<'_>) {
+    for i in (0..sets.view().count()).rev() {
+        let mut set = sets.at(i);
+        if set.view().id().is_empty() {
+            sets.remove(i);
+            continue;
+        }
+        if set.view().text(c"name").is_empty() {
+            set.set_text(c"name", c"Light Set")
+        }
+        for (key, kind) in [(c"on", J_BOOL), (c"brightness", NUMBER)] {
+            if set.view().field(key).kind() != OBJECT {
+                set.replace_object(key)
+            }
+            let mut list = set.field(key);
+            for j in (0..list.view().count()).rev() {
+                let entry = list.view().at(j);
+                if entry.kind() != kind || entry.key().and_then(|key| index.find(key)).is_none() {
+                    list.remove(j);
+                }
+            }
+        }
+    }
+}
+
+fn normalize_circuits(mut plan: PlanEdit<'_>) {
+    let Some([wires, sets, objects]) = plan.split_fields([c"wires", c"lightSets", c"objects"])
+    else {
+        return;
+    };
+    let items = objects.view();
+    let index = DeviceIndex::new(items.children().map(PlanRef::id), true);
+    let keep = clean_connections(wires, items, &index);
+    clean_light_sets(sets, &index);
+    compact_connections(plan.reborrow(), &keep, false);
+    let active = plan
+        .view()
+        .settings()
+        .field(c"electrical")
+        .text(c"lightSet");
+    if !active.is_empty() && plan.view().field(c"lightSets").find_id(active).is_null() {
+        plan.field(c"settings")
+            .field(c"electrical")
+            .unset(c"lightSet");
+    }
+}
+
+/// # Safety
+/// The drawing is exclusively editable, with the current catalog and
+/// editor selection available while importing device attachments.
 #[no_mangle]
 pub unsafe extern "C" fn normalize_electrical(p: *mut Json, migration: bool) {
     if migration {
@@ -1075,69 +1161,7 @@ pub unsafe extern "C" fn normalize_electrical(p: *mut Json, migration: bool) {
     if count(wires) == 0 && count(sets) == 0 && (*text(cfg, c"lightSet".as_ptr().cast_mut())) == 0 {
         return;
     }
-    let index = DeviceIndex::new(PlanRef::from_raw(items).children().map(PlanRef::id), true);
-    clean_connections(p, &index);
-    {
-        let mut i: i32 = count(sets) - 1;
-        'cycle2: while i >= 0 {
-            {
-                let set: *mut Json = at(sets, i);
-                if (*id(set)) == 0 {
-                    remove_at(sets, i);
-                    {
-                        i -= 1;
-                        continue 'cycle2;
-                    }
-                }
-                if (*text(set, c"name".as_ptr().cast_mut())) == 0 {
-                    setstr(
-                        set,
-                        c"name".as_ptr().cast_mut(),
-                        c"Light Set".as_ptr().cast_mut(),
-                    );
-                }
-                {
-                    let mut j: i32 = 0;
-                    while j < 2 {
-                        {
-                            let field0: *mut i8 = if j != 0 {
-                                c"brightness".as_ptr().cast_mut()
-                            } else {
-                                c"on".as_ptr().cast_mut()
-                            };
-                            let mut list: *mut Json = get(set, field0);
-                            if list.is_null() || (*list).kind != OBJECT {
-                                list = put(set, field0, node(OBJECT));
-                            }
-                            {
-                                let mut k: i32 = count(list) - 1;
-                                while k >= 0 {
-                                    {
-                                        let key: *mut i8 = (*at(list, k)).key;
-                                        if key.is_null()
-                                            || (*at(list, k)).kind
-                                                != (if j != 0 { NUMBER } else { J_BOOL })
-                                            || index.find(CStr::from_ptr(key)).is_none()
-                                        {
-                                            remove_at(list, k);
-                                        }
-                                    }
-                                    k -= 1;
-                                }
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i -= 1;
-        }
-    }
-    if (*text(cfg, c"lightSet".as_ptr().cast_mut()) as i32) != 0
-        && find_id(sets, text(cfg, c"lightSet".as_ptr().cast_mut())).is_null()
-    {
-        unset(cfg, c"lightSet".as_ptr().cast_mut());
-    }
+    normalize_circuits(unsafe { PlanEdit::from_raw(p) });
 }
 
 #[no_mangle]
@@ -1429,18 +1453,16 @@ pub unsafe extern "C" fn wire_target(q: V) -> *mut Json {
     return target;
 }
 
+/// # Safety
+/// The current plan stays readable. The item is used for identity only.
 unsafe fn live_device(o: *mut Json) -> bool {
-    let objects: *mut Json = get(plan(), c"objects".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(objects) {
-            if at(objects, i) == o {
-                return here(o);
-            }
-            i += 1;
-        }
-    }
-    return false;
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let item = drawing.field(c"objects").resolve_child(o);
+    !item.is_null()
+        && item.is(
+            c"levelId",
+            drawing.field(c"levels").at(app().level.get()).id(),
+        )
 }
 
 unsafe fn next_wire(target: *mut Json, mut star: bool, keep: bool) {
@@ -2011,63 +2033,154 @@ pub unsafe extern "C" fn electrical_schedule(p: *mut Json, level: *mut i8) -> *m
     .into_raw()
 }
 
-unsafe fn unlocked_connection(p: *mut Json, wire: *mut Json) -> bool {
-    return count(get(p, c"layerLocks".as_ptr().cast_mut())) == 0
-        || !layer_locked(object_layer(
-            p,
-            wire,
-            c"electrical-wiring".as_ptr().cast_mut(),
-        ));
+fn unlocked_connection(plan: PlanRef<'_>, wire: PlanRef<'_>) -> bool {
+    let locks = plan.field(c"layerLocks");
+    if locks.count() == 0 {
+        return true;
+    }
+    let layer = assigned_layer(plan, c"wires", wire, Some(c"electrical-wiring"))
+        .unwrap_or(c"electrical-wiring");
+    !locks.flag(layer)
 }
 
-unsafe fn connection_matches(wire: *mut Json, o: *mut Json, level: *mut i8) -> bool {
-    return (if !o.is_null() {
-        (((is(wire, c"from".as_ptr().cast_mut(), id(o)) as i32) != 0
-            || (is(wire, c"to".as_ptr().cast_mut(), id(o)) as i32) != 0) as i32)
-    } else {
-        (is(wire, c"levelId".as_ptr().cast_mut(), level) as i32)
-    }) != 0;
+fn wire_has_device(wire: PlanRef<'_>, id: &CStr) -> bool {
+    wire.is(c"from", id) || wire.is(c"to", id)
 }
 
+/// # Safety
+/// The current drawing remains readable on the editor thread.
 #[no_mangle]
 pub unsafe extern "C" fn wiring_available() -> bool {
-    let p: *mut Json = plan();
-    let wires: *mut Json = get(p, c"wires".as_ptr().cast_mut());
-    let level: *mut i8 = level_id();
-    {
-        let mut i: i32 = 0;
-        while i < count(wires) {
-            {
-                let w: *mut Json = at(wires, i);
-                if ((connection_matches(w, null_mut::<Json>(), level) as i32) != 0
-                    && (unlocked_connection(p, w) as i32) != 0)
-                {
-                    return true;
-                }
-            }
-            i += 1;
-        }
+    if !on_editor_thread() {
+        return false;
     }
-    return false;
+    let plan = unsafe { PlanRef::from_raw(plan()) };
+    let floor = plan.field(c"levels").at(app().level.get());
+    plan.field(c"wires")
+        .children()
+        .any(|wire| wire.is(c"levelId", floor.id()) && unlocked_connection(plan, wire))
 }
 
-unsafe fn remove_connections(p: *mut Json, o: *mut Json, level: *mut i8) -> i32 {
-    let wires: *mut Json = get(p, c"wires".as_ptr().cast_mut());
-    let total: i32 = count(wires);
-    if total == 0 {
-        return 0;
+fn disconnect_device(drawing: PlanEdit<'_>, index: i32) {
+    let plan = drawing.view();
+    let item = plan.field(c"objects").at(index);
+    if item.is_null() {
+        return;
     }
-    let keep: Vec<_> = (0..total)
-        .map(|i| {
-            let w = at(wires, i);
-            !connection_matches(w, o, level) || !unlocked_connection(p, w)
-        })
+    let keep: Vec<_> = plan
+        .field(c"wires")
+        .children()
+        .map(|wire| !wire_has_device(wire, item.id()) || !unlocked_connection(plan, wire))
         .collect();
-    let removed = keep.iter().filter(|&&k| !k).count();
-    if removed != 0 {
-        compact_connections(p, wires, &keep, true);
+    if keep.contains(&false) {
+        compact_connections(drawing, &keep, true)
     }
-    removed as i32
+}
+
+#[derive(PartialEq, Eq)]
+struct WiringDeletion {
+    floor: std::ffi::CString,
+    name: [u16; 256],
+    wires: u64,
+    keep: Vec<bool>,
+    available: usize,
+    locked: usize,
+}
+
+impl WiringDeletion {
+    fn read(plan: PlanRef<'_>, level: i32) -> Option<Self> {
+        let floor = plan.field(c"levels").at(level);
+        if floor.is_null() {
+            return None;
+        }
+        let wires = plan.field(c"wires");
+        let mut locked = 0;
+        let mut available = 0;
+        let keep = wires
+            .children()
+            .map(|wire| {
+                if !wire.is(c"levelId", floor.id()) {
+                    return true;
+                }
+                if unlocked_connection(plan, wire) {
+                    available += 1;
+                    false
+                } else {
+                    locked += 1;
+                    true
+                }
+            })
+            .collect();
+        if available == 0 {
+            return None;
+        }
+        let mut name = [0; 256];
+        write_wide(&mut name, floor.text(c"name"));
+        Some(Self {
+            floor: floor.id().to_owned(),
+            name,
+            wires: wires.stamp(0),
+            keep,
+            available,
+            locked,
+        })
+    }
+    fn prompt(&self) -> [u16; 512] {
+        let mut message = [0; 512];
+        let suffix = if self.available == 1 { "" } else { "s" };
+        let name = if self.name[0] == 0 {
+            String::from("this floor")
+        } else {
+            String::from_utf16_lossy(wide_content(&self.name))
+        };
+        let locked = if self.locked > 0 {
+            " Connections on locked layers will be kept."
+        } else {
+            ""
+        };
+        append_wide(
+            &mut message,
+            &format!(
+                "Delete {} electrical connection{suffix} on {name}?{locked}",
+                self.available
+            ),
+        );
+        message
+    }
+}
+
+/// # Safety
+/// The editor owns the main window and active plan. The native question
+/// pumps messages, including possible document or floor changes.
+unsafe fn delete_floor_wiring() {
+    let Some(mark) = DrawingMark::capture() else {
+        return;
+    };
+    let level = app().level.get();
+    let Some(request) = WiringDeletion::read(unsafe { PlanRef::from_raw(plan()) }, level) else {
+        return;
+    };
+    let mut text = request.prompt();
+    // SAFETY: only a local, terminated question is lent to Windows.
+    if unsafe {
+        native_prompt(
+            app().main.get(),
+            text.as_mut_ptr(),
+            wide_ptr!("Delete Wiring"),
+            4 | 256 | 32,
+        )
+    } != 6
+        || !mark.current()
+    {
+        return;
+    }
+    let current = unsafe { PlanEdit::from_raw(plan()) };
+    if WiringDeletion::read(current.view(), level).as_ref() != Some(&request) {
+        return;
+    }
+    unsafe { reset_wiring() };
+    compact_connections(current, &request.keep, true);
+    unsafe { changed(true) };
 }
 
 unsafe fn convert_outlet(p: *mut Json, o: *mut Json, gfci: bool) -> bool {
@@ -2140,22 +2253,6 @@ unsafe fn convert_outlet(p: *mut Json, o: *mut Json, gfci: bool) -> bool {
     return true;
 }
 
-unsafe fn device_name(o: *mut Json, labels: *mut Json, out: *mut i8, cap: i32) -> *mut i8 {
-    if (*text(o, c"label".as_ptr().cast_mut())) != 0 {
-        return text(o, c"label".as_ptr().cast_mut());
-    }
-    if (*text(labels, id(o))) != 0 {
-        snprintf(
-            out,
-            cap as usize,
-            c"Switch (%s)".as_ptr().cast_mut(),
-            text(labels, id(o)),
-        );
-        return out;
-    }
-    return text(definition(scene_library(), o), c"name".as_ptr().cast_mut());
-}
-
 // Keep the dialog's fixed byte limits, including the final zero.
 fn append_label(buffer: &mut [i8], part: &[u8]) {
     let Some(terminator) = buffer.iter().position(|&b| b == 0) else {
@@ -2190,495 +2287,372 @@ fn schedule_hint(row: PlanRef<'_>, levels: PlanRef<'_>) -> [u8; 640] {
     buf.map(|b| b as u8)
 }
 
-unsafe fn describe_circuit(
-    o: *mut Json,
-    targets: &mut [i8; 512],
-    connections: &mut [i8; 32],
-    type_: &mut [i8; 96],
-) {
-    let p = plan();
-    let labels = switch_labels(p, text(o, c"levelId".as_ptr().cast_mut()));
-    let key = PlanRef::from_raw(o).id();
-    let n = PlanRef::from_raw(p)
-        .field(c"wires")
-        .children()
-        .filter(|w| w.is(c"from", key) || w.is(c"to", key))
-        .count();
-    append_label(connections, n.to_string().as_bytes());
-    let code = PlanRef::from_raw(labels).field(key).as_text().to_bytes();
-    append_label(type_, code);
-    append_label(
-        type_,
-        match code.get(1) {
-            Some(b'3') => b" (3-way)",
-            Some(b'4') => b" (4-way)",
-            _ => b" (Single-pole)",
-        },
-    );
-    let list = related_devices(
-        PlanRef::from_raw(scene_library().data),
-        PlanRef::from_raw(p),
-        PlanRef::from_raw(o),
-    );
-    if list.is_empty() {
-        append_label(targets, b"None");
-    } else {
-        append_label(targets, format!("{}: ", list.len()).as_bytes());
+fn device_name(lib: PlanRef<'_>, item: PlanRef<'_>, labels: PlanRef<'_>) -> CString {
+    let label = item.text(c"label");
+    if !label.is_empty() {
+        return label.to_owned();
     }
-    for (i, &item) in list.iter().take(6).enumerate() {
-        if i > 0 {
-            append_label(targets, b", ");
-        }
-        let mut name = [0i8; 64];
-        let label = device_name(
-            item.as_ptr().cast_mut(),
-            labels,
-            name.as_mut_ptr(),
-            name.len() as i32,
-        );
-        append_label(targets, CStr::from_ptr(label).to_bytes());
+    let code = labels.text(item.id());
+    if !code.is_empty() {
+        return bounded_label(&[c"Switch (", code, c")"], 63);
     }
-    if list.len() > 6 {
-        append_label(targets, format!(" and {} more", list.len() - 6).as_bytes());
-    }
-    drop(labels);
+    catalog_definition(lib, item).text(c"name").to_owned()
 }
 
+struct CircuitDescription {
+    targets: [i8; 512],
+    connections: CString,
+    kind: [i8; 96],
+}
+
+impl CircuitDescription {
+    fn read(lib: PlanRef<'_>, plan: PlanRef<'_>, item: PlanRef<'_>) -> Self {
+        let labels = labels_for_switches(lib, plan, Some(item.text(c"levelId")));
+        let n = plan
+            .field(c"wires")
+            .children()
+            .filter(|&wire| wire_has_device(wire, item.id()))
+            .count();
+        let connections = CString::new(n.to_string()).unwrap();
+        let code = labels.view().text(item.id()).to_bytes();
+        let mut kind = [0; 96];
+        append_label(&mut kind, code);
+        append_label(
+            &mut kind,
+            match code.get(1) {
+                Some(b'3') => b" (3-way)",
+                Some(b'4') => b" (4-way)",
+                _ => b" (Single-pole)",
+            },
+        );
+        let list = related_devices(lib, plan, item);
+        let mut targets = [0; 512];
+        if list.is_empty() {
+            append_label(&mut targets, b"None")
+        } else {
+            append_label(&mut targets, format!("{}: ", list.len()).as_bytes())
+        }
+        for (i, &peer) in list.iter().take(6).enumerate() {
+            if i != 0 {
+                append_label(&mut targets, b", ")
+            }
+            let name = device_name(lib, peer, labels.view());
+            append_label(&mut targets, name.to_bytes());
+        }
+        if list.len() > 6 {
+            append_label(
+                &mut targets,
+                format!(" and {} more", list.len() - 6).as_bytes(),
+            )
+        }
+        Self {
+            targets,
+            connections,
+            kind,
+        }
+    }
+}
+
+fn connection_fields(lib: PlanRef<'_>, plan: PlanRef<'_>, wire: PlanRef<'_>) -> InspectorFields {
+    let mut fields = InspectorFields::default();
+    let page = wide_str!("Connection");
+    let labels = labels_for_switches(lib, plan, Some(wire.text(c"levelId")));
+    let [a, b] = wire_endpoints(plan, wire).map(|item| device_name(lib, item, labels.view()));
+    let length = WireShape::read(lib, plan, wire).map_or(0., |shape| shape.length());
+    let value = CString::new(plan_length_text(plan, length).as_bytes()).unwrap_or_default();
+    let settings = plan.settings().field(c"electrical");
+    fields
+        .add(page, c"_from", wide_str!("From"), READ_FIELD)
+        .options(&a);
+    fields
+        .add(page, c"_to", wide_str!("To"), READ_FIELD)
+        .options(&b);
+    fields
+        .add(page, c"_length", wide_str!("Length in plan"), READ_FIELD)
+        .options(&value);
+    fields.add(page, c"label", wide_str!("Label"), LABEL);
+    fields
+        .add(page, c"_shown", wide_str!("Label display"), READ_FIELD)
+        .options(if settings.option(c"showLabels", true) {
+            c"At the midpoint"
+        } else {
+            c"Hidden in Electrical Defaults"
+        });
+    fields
+        .add(page, c"bow", wide_str!("Curvature (-1 to 1)"), REAL_VALUE)
+        .range(settings.number(c"curvature", 0.2), -1., 1.);
+    fields.add(
+        page,
+        c"reset",
+        wide_str!("Use default curvature"),
+        CHECK_BOX,
+    );
+    fields
+}
+
+fn device_fields(
+    lib: PlanRef<'_>,
+    plan: PlanRef<'_>,
+    item: PlanRef<'_>,
+    center: f64,
+) -> Option<InspectorFields> {
+    let spec = catalog_definition(lib, item);
+    let meta = spec.field(c"electrical");
+    if meta.is_null() {
+        return None;
+    }
+    let mut fields = InspectorFields::default();
+    let device = wide_str!("Device");
+    fields
+        .add(device, c"_device", wide_str!("Device"), READ_FIELD)
+        .options(meta.text(c"description"));
+    let mount = match meta.text(c"mount").to_bytes() {
+        b"wall" => c"Wall",
+        b"ceiling" => c"Ceiling",
+        _ => c"Floor",
+    };
+    fields
+        .add(device, c"_mount", wide_str!("Mounted on"), READ_FIELD)
+        .options(mount);
+    fields.add(device, c"label", wide_str!("Label"), LABEL);
+    fields
+        .add(device, c"center", wide_str!("Height to center"), DISTANCE)
+        .range(center, -1200., 2400.);
+    fields
+        .add(device, c"rotation", wide_str!("Rotation"), DEGREES)
+        .range(0., -360., 360.);
+    for (key, label) in [
+        (c"width", wide_str!("Width").as_slice()),
+        (c"depth", wide_str!("Depth")),
+        (c"height", wide_str!("Height")),
+    ] {
+        fields
+            .add(device, key, label, POSITIVE)
+            .range(spec.num(key), 0.01, 600.);
+    }
+    let switch = meta.is(c"kind", c"switch");
+    let connected = connectable(lib, item);
+    if !switch && !connected {
+        return Some(fields);
+    }
+    let info = CircuitDescription::read(lib, plan, item);
+    let tab = wide_str!("Connection");
+    if switch {
+        fields
+            .add(tab, c"_type", wide_str!("Switch type"), READ_FIELD)
+            .options(fixed_cstr(&info.kind));
+        fields
+            .add(tab, c"_loads", wide_str!("Controls"), READ_FIELD)
+            .options(fixed_cstr(&info.targets));
+        fields
+            .add(
+                tab,
+                c"props.autoType",
+                wide_str!("Automatic switch type"),
+                CHECK_BOX,
+            )
+            .initial(1.);
+        fields.add(
+            tab,
+            c"toggle",
+            wide_str!("Toggle connected lights"),
+            CHECK_BOX,
+        );
+    }
+    if connected {
+        if !switch && (meta.flag(c"load") || provides_light(lib, item)) {
+            fields
+                .add(tab, c"_switches", wide_str!("Switched by"), READ_FIELD)
+                .options(fixed_cstr(&info.targets));
+        }
+        fields
+            .add(tab, c"_links", wide_str!("Connections"), READ_FIELD)
+            .options(&info.connections);
+        fields.add(
+            tab,
+            c"wire",
+            wide_str!("Start wiring from device"),
+            CHECK_BOX,
+        );
+        let remove: &[u16] = if plan.field(c"layerLocks").count() != 0 {
+            wide_str!("Remove unlocked connections")
+        } else {
+            wide_str!("Remove connections")
+        };
+        fields.add(tab, c"remove", remove, CHECK_BOX);
+        fields.add(tab, c"saveDefault", wide_str!("Set as default"), CHECK_BOX);
+    }
+    Some(fields)
+}
+
+fn apply_connection(mut wire: PlanEdit<'_>, mut draft: json::Owned) {
+    let reset = draft.view().flag(c"reset");
+    draft.edit().unset(c"reset");
+    wire.merge_from(draft.view());
+    if reset {
+        wire.unset(c"bow")
+    }
+}
+
+fn apply_device(
+    lib: PlanRef<'_>,
+    mut drawing: PlanEdit<'_>,
+    index: i32,
+    draft: PlanRef<'_>,
+    light: bool,
+    faces: FaceView<'_>,
+) {
+    let mut item = drawing.field(c"objects").into_at(index);
+    item.set_number(
+        c"elevation",
+        draft.num(c"center") - draft.num(c"height") * 0.5,
+    );
+    for key in [
+        c"label",
+        c"width",
+        c"height",
+        c"depth",
+        c"rotation",
+        c"props",
+    ] {
+        item.copy_field(draft, key);
+    }
+    if draft.flag(c"toggle") {
+        let view = drawing.view();
+        if let Some(change) = SwitchChange::new(lib, view, view.field(c"objects").at(index)) {
+            change.apply(drawing.reborrow());
+        }
+    }
+    if draft.flag(c"remove") {
+        disconnect_device(drawing.reborrow(), index)
+    }
+    if light {
+        FixtureChange::read(draft).apply(drawing.reborrow(), index)
+    }
+    if draft.flag(c"saveDefault") {
+        let view = drawing.view();
+        let item = view.field(c"objects").at(index);
+        let outside = outside_device(lib, view, faces, item);
+        if let Some(default) = DeviceChoice::read(lib, item, outside) {
+            default.store(drawing.field(c"settings").ensure_object(c"electrical"));
+        }
+    }
+}
+
+/// # Safety
+/// Only the editor thread may activate a tool. Both an edit notification
+/// and a tool change may run another command before returning.
+unsafe fn start_wiring(mark: DrawingMark, id: &CStr) {
+    if visiting_specs() || !mark.same_drawing() {
+        return;
+    }
+    let plan_now = unsafe { PlanRef::from_raw(plan()) };
+    if plan_now.field(c"layerLocks").flag(c"electrical-wiring") {
+        return;
+    }
+    let item = plan_now.field(c"objects").find_id(id);
+    if item.is_null()
+        || !item.is(
+            c"levelId",
+            plan_now.field(c"levels").at(app().level.get()).id(),
+        )
+    {
+        return;
+    }
+    let Some(target) = DrawingRow::capture(plan_now, c"objects", item.as_ptr().cast_mut()) else {
+        return;
+    };
+    unsafe { set_tool(WIRE) };
+    let current = unsafe { PlanRef::from_raw(plan()) };
+    let Some(i) = target.locate(current) else {
+        return;
+    };
+    if current.field(c"layerLocks").flag(c"electrical-wiring") || app().tool.get() != WIRE {
+        return;
+    }
+    let start = current.field(c"objects").at(i).as_ptr().cast_mut();
+    app().wire_first.set(start);
+    app().wire.set(start);
+    unsafe { select_one(start) }
+}
+
+/// # Safety
+/// The editor thread owns the active document, catalog and face graph.
+/// No tree borrow is held over inspection. The argument is an identity
+/// and may have disappeared before this command runs.
 #[no_mangle]
 pub unsafe extern "C" fn electrical_specification(o: *mut Json) -> bool {
+    let Some(mark) = DrawingMark::capture() else {
+        return false;
+    };
     if o.is_null() {
         return false;
     }
-    let p: *mut Json = plan();
-    let m: *mut Json = device_meta(o);
-    let it: *mut Json = definition(scene_library(), o);
-    if !get(o, c"from".as_ptr().cast_mut()).is_null()
-        && !get(o, c"to".as_ptr().cast_mut()).is_null()
-        && strcmp(entity_group(p, o), c"wires".as_ptr().cast_mut()) == 0
-    {
-        let draft: *mut Json = copy(o);
-        let labels: *mut Json = switch_labels(p, text(o, c"levelId".as_ptr().cast_mut()));
-        let [a, b] = wire_endpoints(PlanRef::from_raw(p), PlanRef::from_raw(o))
-            .map(|item| item.as_ptr().cast_mut());
-        let mut from: [i8; 64] = [0; 64];
-        let mut to: [i8; 64] = [0; 64];
-        let mut length0: [i8; 64] = [0; 64];
-        plan_length(&raw mut length0 as *mut i8, wire_length(p, o), p);
-        let mut f: [Setting; 7] = [
-            Setting {
-                page: wide_ptr!("Connection"),
-                path: c"_from".as_ptr().cast_mut(),
-                label: wide_ptr!("From"),
-                type_: READ_FIELD,
-                initial: 0.0f64,
-                min: 0.0f64,
-                max: 0.0f64,
-                options: device_name(
-                    a,
-                    labels,
-                    &raw mut from as *mut i8,
-                    ((size_of::<[i8; 64]>() / size_of::<i8>()) as i32),
-                ),
-                ..Default::default()
-            },
-            Setting {
-                page: wide_ptr!("Connection"),
-                path: c"_to".as_ptr().cast_mut(),
-                label: wide_ptr!("To"),
-                type_: READ_FIELD,
-                initial: 0.0f64,
-                min: 0.0f64,
-                max: 0.0f64,
-                options: device_name(
-                    b,
-                    labels,
-                    &raw mut to as *mut i8,
-                    ((size_of::<[i8; 64]>() / size_of::<i8>()) as i32),
-                ),
-                ..Default::default()
-            },
-            Setting {
-                page: wide_ptr!("Connection"),
-                path: c"_length".as_ptr().cast_mut(),
-                label: wide_ptr!("Length in plan"),
-                type_: READ_FIELD,
-                initial: 0.0f64,
-                min: 0.0f64,
-                max: 0.0f64,
-                options: &raw mut length0 as *mut i8,
-                ..Default::default()
-            },
-            Setting {
-                page: wide_ptr!("Connection"),
-                path: c"label".as_ptr().cast_mut(),
-                label: wide_ptr!("Label"),
-                type_: LABEL,
-                ..Default::default()
-            },
-            Setting {
-                page: wide_ptr!("Connection"),
-                path: c"_shown".as_ptr().cast_mut(),
-                label: wide_ptr!("Label display"),
-                type_: READ_FIELD,
-                initial: 0.0f64,
-                min: 0.0f64,
-                max: 0.0f64,
-                options: if (option(electrical(p), c"showLabels".as_ptr().cast_mut(), true) as i32)
-                    != 0
-                {
-                    c"At the midpoint".as_ptr().cast_mut()
-                } else {
-                    c"Hidden in Electrical Defaults".as_ptr().cast_mut()
-                },
-                ..Default::default()
-            },
-            Setting {
-                page: wide_ptr!("Connection"),
-                path: c"bow".as_ptr().cast_mut(),
-                label: wide_ptr!("Curvature (-1 to 1)"),
-                type_: REAL_VALUE,
-                initial: number(electrical(p), c"curvature".as_ptr().cast_mut(), 0.2f64),
-                min: -1i32 as f64,
-                max: 1.0f64,
-                ..Default::default()
-            },
-            Setting {
-                page: wide_ptr!("Connection"),
-                path: c"reset".as_ptr().cast_mut(),
-                label: wide_ptr!("Use default curvature"),
-                type_: CHECK_BOX,
-                ..Default::default()
-            },
-        ];
-        let mut ui: Inspector = Inspector {
-            title: wide_ptr!("Electrical Connection"),
-            target: draft,
-            fields: &raw mut f as *mut Setting,
-            count: ((size_of::<[Setting; 7]>() / size_of::<Setting>()) as i32),
-            ..Default::default()
-        };
-        if inspect_settings(&raw mut ui) {
-            let reset: bool = flag(draft, c"reset".as_ptr().cast_mut());
-            unset(draft, c"reset".as_ptr().cast_mut());
-            merge_fields(o, draft);
-            if reset {
-                unset(o, c"bow".as_ptr().cast_mut());
-            }
-            changed(true);
+    let (lib, drawing) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+        )
+    };
+    if let Some(target) = DrawingRow::capture(drawing, c"wires", o) {
+        let wire = drawing.field(c"wires").resolve_child(o);
+        if wire.field(c"from").is_null() || wire.field(c"to").is_null() {
+            return false;
         }
-        drop(labels);
-        drop(draft);
+        let Some(mut draft) = wire.duplicate() else {
+            return false;
+        };
+        let mut fields = connection_fields(lib, drawing, wire);
+        if unsafe { fields.edit(wide_str!("Electrical Connection"), &mut draft) } {
+            let mut current = unsafe { PlanEdit::from_raw(plan()) };
+            let Some(index) = target.locate(current.view()) else {
+                return true;
+            };
+            apply_connection(current.field(c"wires").at(index), draft);
+            unsafe { changed(true) };
+        }
         return true;
     }
-    if m.is_null() {
+    let Some(target) = DrawingRow::capture(drawing, c"objects", o) else {
         return false;
-    }
-    let draft: *mut Json = copy(o);
-    let center: f64 =
-        num(o, c"elevation".as_ptr().cast_mut()) + num(o, c"height".as_ptr().cast_mut()) * 0.5f64;
-    setnum(draft, c"center".as_ptr().cast_mut(), center);
-    let sw: bool = is(
-        m,
-        c"kind".as_ptr().cast_mut(),
-        c"switch".as_ptr().cast_mut(),
-    );
-    let light: bool = has_lights(o);
-    let mut targets: [i8; 512] = [0; 512];
-    let mut connections: [i8; 32] = [0; 32];
-    let mut type_: [i8; 96] = [0; 96];
-    describe_circuit(o, &mut targets, &mut connections, &mut type_);
-    let mut f: [Setting; 32] = {
-        let mut values = [Setting::default(); 32];
-        values[0] = Setting {
-            page: wide_ptr!("Device"),
-            path: c"_device".as_ptr().cast_mut(),
-            label: wide_ptr!("Device"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: text(m, c"description".as_ptr().cast_mut()),
-            ..Default::default()
-        };
-        values[1] = Setting {
-            page: wide_ptr!("Device"),
-            path: c"_mount".as_ptr().cast_mut(),
-            label: wide_ptr!("Mounted on"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: if (is(m, c"mount".as_ptr().cast_mut(), c"wall".as_ptr().cast_mut()) as i32)
-                != 0
-            {
-                c"Wall".as_ptr().cast_mut()
-            } else {
-                (if (is(
-                    m,
-                    c"mount".as_ptr().cast_mut(),
-                    c"ceiling".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                {
-                    c"Ceiling".as_ptr().cast_mut()
-                } else {
-                    c"Floor".as_ptr().cast_mut()
-                })
-            },
-            ..Default::default()
-        };
-        values[2] = Setting {
-            page: wide_ptr!("Device"),
-            path: c"label".as_ptr().cast_mut(),
-            label: wide_ptr!("Label"),
-            type_: LABEL,
-            ..Default::default()
-        };
-        values[3] = Setting {
-            page: wide_ptr!("Device"),
-            path: c"center".as_ptr().cast_mut(),
-            label: wide_ptr!("Height to center"),
-            type_: DISTANCE,
-            initial: center,
-            min: -1200i32 as f64,
-            max: 2400.0f64,
-            ..Default::default()
-        };
-        values[4] = Setting {
-            page: wide_ptr!("Device"),
-            path: c"rotation".as_ptr().cast_mut(),
-            label: wide_ptr!("Rotation"),
-            type_: DEGREES,
-            initial: 0.0f64,
-            min: -360i32 as f64,
-            max: 360.0f64,
-            ..Default::default()
-        };
-        values[5] = Setting {
-            page: wide_ptr!("Device"),
-            path: c"width".as_ptr().cast_mut(),
-            label: wide_ptr!("Width"),
-            type_: POSITIVE,
-            initial: num(it, c"width".as_ptr().cast_mut()),
-            min: 0.01f64,
-            max: 600.0f64,
-            ..Default::default()
-        };
-        values[6] = Setting {
-            page: wide_ptr!("Device"),
-            path: c"depth".as_ptr().cast_mut(),
-            label: wide_ptr!("Depth"),
-            type_: POSITIVE,
-            initial: num(it, c"depth".as_ptr().cast_mut()),
-            min: 0.01f64,
-            max: 600.0f64,
-            ..Default::default()
-        };
-        values[7] = Setting {
-            page: wide_ptr!("Device"),
-            path: c"height".as_ptr().cast_mut(),
-            label: wide_ptr!("Height"),
-            type_: POSITIVE,
-            initial: num(it, c"height".as_ptr().cast_mut()),
-            min: 0.01f64,
-            max: 600.0f64,
-            ..Default::default()
-        };
-        values
     };
-    let mut n: i32 = 8;
-    if sw {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Connection"),
-            path: c"_type".as_ptr().cast_mut(),
-            label: wide_ptr!("Switch type"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut type_ as *mut i8,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Connection"),
-            path: c"_loads".as_ptr().cast_mut(),
-            label: wide_ptr!("Controls"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut targets as *mut i8,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Connection"),
-            path: c"props.autoType".as_ptr().cast_mut(),
-            label: wide_ptr!("Automatic switch type"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Connection"),
-            path: c"toggle".as_ptr().cast_mut(),
-            label: wide_ptr!("Toggle connected lights"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-    }
-    if device_connectable(o) {
-        if !sw && ((flag(m, c"load".as_ptr().cast_mut()) as i32) != 0 || (light as i32) != 0) {
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Connection"),
-                path: c"_switches".as_ptr().cast_mut(),
-                label: wide_ptr!("Switched by"),
-                type_: READ_FIELD,
-                initial: 0.0f64,
-                min: 0.0f64,
-                max: 0.0f64,
-                options: &raw mut targets as *mut i8,
-                ..Default::default()
-            };
-        }
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Connection"),
-            path: c"_links".as_ptr().cast_mut(),
-            label: wide_ptr!("Connections"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut connections as *mut i8,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Connection"),
-            path: c"wire".as_ptr().cast_mut(),
-            label: wide_ptr!("Start wiring from device"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Connection"),
-            path: c"remove".as_ptr().cast_mut(),
-            label: if count(get(p, c"layerLocks".as_ptr().cast_mut())) != 0 {
-                wide_ptr!("Remove unlocked connections")
-            } else {
-                wide_ptr!("Remove connections")
-            },
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Connection"),
-            path: c"saveDefault".as_ptr().cast_mut(),
-            label: wide_ptr!("Set as default"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-    }
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Electrical Specification"),
-        target: draft,
-        fields: &raw mut f as *mut Setting,
-        count: n,
-        ..Default::default()
+    let item = drawing.field(c"objects").resolve_child(o);
+    let center = item.num(c"elevation") + item.num(c"height") * 0.5;
+    let Some(mut fields) = device_fields(lib, drawing, item, center) else {
+        return false;
     };
-    let mut panel: LightPanel = LightPanel::default();
-    if light {
-        append_light_fields(&raw mut ui, &raw mut f as *mut Setting, &raw mut panel, o);
-    }
-    if inspect_settings(&raw mut ui) {
-        setnum(
-            o,
-            c"elevation".as_ptr().cast_mut(),
-            num(draft, c"center".as_ptr().cast_mut())
-                - num(draft, c"height".as_ptr().cast_mut()) * 0.5f64,
-        );
-        let mut fields: [*mut i8; 6] = [
-            c"label".as_ptr().cast_mut(),
-            c"width".as_ptr().cast_mut(),
-            c"height".as_ptr().cast_mut(),
-            c"depth".as_ptr().cast_mut(),
-            c"rotation".as_ptr().cast_mut(),
-            c"props".as_ptr().cast_mut(),
-        ];
-        {
-            let mut j: i32 = 0;
-            while (j < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
-                if !get(draft, fields[j as usize]).is_null() {
-                    put(o, fields[j as usize], copy(get(draft, fields[j as usize])));
-                }
-                j += 1;
-            }
-        }
-        if flag(draft, c"toggle".as_ptr().cast_mut()) {
-            flip_switch(p, o);
-        }
-        if flag(draft, c"remove".as_ptr().cast_mut()) {
-            remove_connections(p, o, null_mut::<i8>());
-        }
-        if light {
-            apply_light_fields(o, draft);
-        }
-        if flag(draft, c"saveDefault".as_ptr().cast_mut()) {
-            electrical_set_default(p, o, exterior_device(o));
-        }
-        changed(true);
-        if (flag(draft, c"wire".as_ptr().cast_mut()) as i32) != 0
-            && !visiting_specs()
-            && !layer_locked(c"electrical-wiring".as_ptr().cast_mut())
-        {
-            let start: *mut Json = find_id(get(plan(), c"objects".as_ptr().cast_mut()), id(draft));
-            if !start.is_null() && (live_device(start) as i32) != 0 {
-                set_tool(WIRE);
-                app().wire_first.set({
-                    let value = start;
-                    app().wire.set(value);
-                    value
-                });
-                select_one(start);
-            }
+    let Some(mut draft) = item.duplicate() else {
+        return false;
+    };
+    draft.edit().set_number(c"center", center);
+    let page = LightPage::add(&mut fields, lib, drawing, item, app().lights_mode.get());
+    let light = page.is_some();
+    let accepted = unsafe {
+        LightPage::show(
+            page,
+            null_mut(),
+            wide_str!("Electrical Specification"),
+            fields,
+            &mut draft,
+            None,
+        )
+    };
+    if accepted {
+        // SAFETY: re-resolve the active trees and the selection only
+        // after the nested message loop has finished.
+        let current = unsafe { PlanEdit::from_raw(plan()) };
+        let Some(index) = target.locate(current.view()) else {
+            return true;
+        };
+        let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+        let faces = unsafe { FaceView::from_raw(app().faces.as_ptr()) };
+        apply_device(lib, current, index, draft.view(), light, faces);
+        unsafe { changed(true) };
+        if draft.view().flag(c"wire") {
+            unsafe { start_wiring(mark, draft.view().id()) }
         }
     }
-    drop(draft);
-    return true;
+    true
 }
 
 fn device_tool(cmd: i32) -> bool {
@@ -2820,69 +2794,7 @@ pub unsafe extern "C" fn electrical_command(cmd: i32) -> bool {
         return true;
     }
     if cmd == EL_DELETE {
-        let wires: *mut Json = get(p, c"wires".as_ptr().cast_mut());
-        let mut available: i32 = 0;
-        let mut locked: i32 = 0;
-        let floor: *mut i8 = level_id();
-        {
-            let mut i: i32 = 0;
-            'cycle2: while i < count(wires) {
-                {
-                    let w: *mut Json = at(wires, i);
-                    if !connection_matches(w, null_mut::<Json>(), floor) {
-                        {
-                            i += 1;
-                            continue 'cycle2;
-                        }
-                    }
-                    if unlocked_connection(p, w) {
-                        available += 1;
-                    } else {
-                        locked += 1;
-                    }
-                }
-                i += 1;
-            }
-        }
-        if available == 0 {
-            return true;
-        }
-        let mut name: [u16; 256] = [0; 256];
-        let mut message: [u16; 512] = [0; 512];
-        write_wide(&mut name, PlanRef::from_raw(floor_data()).text(c"name"));
-        swprintf(
-            &raw mut message as *mut u16,
-            (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("Delete %d electrical connection%ls on %ls?%ls"),
-            available,
-            if available == 1 {
-                wide_ptr!("")
-            } else {
-                wide_ptr!("s")
-            },
-            if (*(&raw mut name as *mut u16) as i32) != 0 {
-                (&raw mut name as *mut u16)
-            } else {
-                wide_ptr!("this floor")
-            },
-            if locked != 0 {
-                wide_ptr!(" Connections on locked layers will be kept.")
-            } else {
-                wide_ptr!("")
-            },
-        );
-        if native_prompt(
-            app().main.get(),
-            &raw mut message as *mut u16,
-            wide_ptr!("Delete Wiring"),
-            ((4 | 256) | 32) as u32,
-        ) == 6
-        {
-            reset_wiring();
-            if remove_connections(p, null_mut::<Json>(), floor) != 0 {
-                changed(true);
-            }
-        }
+        delete_floor_wiring();
         return true;
     }
     if cmd == EL_SCHEDULE {
@@ -2966,21 +2878,17 @@ mod circuit_tests {
             "wires":[{"id":"wire1","from":"a","to":"b"},{"from":"b","to":"a"},
                      {"from":"a","to":"a"},{"from":"a","to":"c"},{"from":"a","to":"missing"}]
         }"#;
-        // SAFETY: all views borrow this private tree until the explicit drop.
-        unsafe {
-            let p = parse(src.as_ptr().cast_mut().cast(), src.len());
-            let items = PlanRef::from_raw(p).field(c"objects");
-            let index = DeviceIndex::new(items.children().map(PlanRef::id), true);
-            assert_eq!(
-                unique_wires(PlanRef::from_raw(p).field(c"wires"), items, &index),
-                [(0, 1, 0)]
-            );
-            clean_connections(p, &index);
-            let wires = PlanRef::from_raw(p).field(c"wires");
-            assert_eq!(wires.count(), 1);
-            assert!(wires.at(0).is(c"from", c"a"));
-            drop(p);
-        }
+        let mut drawing = json::Owned::from_bytes(src).unwrap();
+        let items = drawing.view().field(c"objects");
+        let index = DeviceIndex::new(items.children().map(PlanRef::id), true);
+        assert_eq!(
+            unique_wires(drawing.view().field(c"wires"), items, &index),
+            [(0, 1, 0)]
+        );
+        normalize_circuits(drawing.edit());
+        let wires = drawing.view().field(c"wires");
+        assert_eq!(wires.count(), 1);
+        assert!(wires.at(0).is(c"from", c"a"));
     }
 
     #[test]
@@ -3061,6 +2969,56 @@ mod circuit_tests {
         assert_eq!(curve[12].y, 24.0);
         assert_eq!(visible_samples(&curve, [a, b], [100., 100.]), 0..25);
         assert_eq!((curve[0].x, curve[24].x), (0.0, 24.0));
+    }
+
+    #[test]
+    fn wiring_removal_rechecks_locks_and_preserves_other_floors() {
+        let mut p=json::Owned::from_bytes(br#"{
+            "levels":[{"id":"low","name":"Main"},{"id":"high"}],
+            "wires":[{"id":"a","levelId":"low"},{"id":"b","levelId":"low"},{"id":"c","levelId":"high"}],
+            "layerLocks":{"locked":true},"objectLayers":{"wires:b":"locked"}
+        }"#).unwrap();
+        let original = WiringDeletion::read(p.view(), 0).unwrap();
+        assert_eq!((original.available, original.locked), (1, 1));
+        assert_eq!(
+            String::from_utf16_lossy(wide_content(&original.prompt())),
+            "Delete 1 electrical connection on Main? Connections on locked layers will be kept."
+        );
+        p.edit().field(c"wires").at(0).set_number(c"bow", 0.2);
+        assert!(WiringDeletion::read(p.view(), 0).as_ref() != Some(&original));
+        p.edit().field(c"layerLocks").set_flag(c"locked", false);
+        assert_eq!(WiringDeletion::read(p.view(), 0).unwrap().available, 2);
+        p.edit().field(c"layerLocks").set_flag(c"locked", true);
+        let current = WiringDeletion::read(p.view(), 0).unwrap();
+        compact_connections(p.edit(), &current.keep, true);
+        let wires = p.view().field(c"wires");
+        assert_eq!(wires.count(), 2);
+        assert_eq!(wires.at(0).id(), c"b");
+        assert_eq!(wires.at(1).id(), c"c");
+        assert!(WiringDeletion::read(p.view(), 0).is_none());
+    }
+
+    #[test]
+    fn normalized_sets_drop_unknown_devices_and_keep_valid_overrides() {
+        let mut p=json::Owned::from_bytes(br#"{
+            "settings":{"electrical":{"lightSet":"old"}},
+            "objects":[{"id":"lamp"}],
+            "lightSets":[{"id":"new","on":{"lamp":false,"other":true},"brightness":{"lamp":36,"other":20}},{"name":"missing"}]
+        }"#).unwrap();
+        normalize_circuits(p.edit());
+        let sets = p.view().field(c"lightSets");
+        assert_eq!(sets.count(), 1);
+        assert_eq!(sets.at(0).text(c"name"), c"Light Set");
+        assert_eq!(sets.at(0).field(c"on").count(), 1);
+        assert!(!sets.at(0).field(c"on").option(c"lamp", true));
+        assert_eq!(sets.at(0).field(c"brightness").num(c"lamp"), 36.);
+        assert!(sets.at(0).field(c"brightness").field(c"other").is_null());
+        assert!(p
+            .view()
+            .settings()
+            .field(c"electrical")
+            .field(c"lightSet")
+            .is_null());
     }
 
     #[test]

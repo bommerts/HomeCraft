@@ -847,6 +847,7 @@ struct InspectorState {
     validation: *const Inspector,
     fields: RefCell<Vec<Setting>>,
     fixed_paths: Vec<CString>,
+    readouts: RefCell<std::collections::HashMap<CString, CString>>,
     changes: RefCell<json::Owned>,
     schema: Option<json::Owned>,
     page: Cell<i32>,
@@ -893,6 +894,7 @@ impl InspectorState {
             closed: Cell::new(false),
             dispatching: Cell::new(false),
             fixed_paths,
+            readouts: RefCell::default(),
             fields: RefCell::new(fields),
             changes: RefCell::new(json::Owned::empty_object()),
             page: Cell::new(-1),
@@ -1004,7 +1006,28 @@ pub(crate) struct InspectorUpdate(Rc<InspectorState>);
 impl InspectorUpdate {
     pub(crate) fn for_edit(h: *mut c_void, edits: *mut Json, context: *mut c_void) -> Option<Self> {
         let state = InspectorState::for_host(h)?;
-        (state.options.context == context && state.changes() == edits).then_some(Self(state))
+        if state.options.context != context || state.changes.try_borrow().ok()?.as_ptr() != edits {
+            return None;
+        }
+        Some(Self(state))
+    }
+    /// The inspector owns this tree until the last in-flight update
+    /// finishes. No plan data or changes borrow crosses a window message.
+    pub(crate) fn edit<R>(&self, apply: impl FnOnce(PlanEdit<'_>) -> R) -> Option<R> {
+        if !self.active() {
+            return None;
+        }
+        let mut changes = self.0.changes.try_borrow_mut().ok()?;
+        Some(apply(changes.edit()))
+    }
+    pub(crate) fn readout(&self, key: &CStr, text: &CStr) {
+        if self.active() && self.0.fixed_paths.iter().any(|name| name.as_c_str() == key) {
+            self.0
+                .readouts
+                .borrow_mut()
+                .insert(key.to_owned(), text.to_owned());
+            self.refresh(key);
+        }
     }
     pub(crate) fn active(&self) -> bool {
         !self.0.closed.get() && !self.0.host.get().is_null()
@@ -1437,7 +1460,16 @@ unsafe fn fill_control(input: *mut c_void, state: &InspectorState, slot: i32, f:
         if mixed {
             wcscpy(&raw mut data as *mut u16, wide_ptr!("No Change"));
         } else if f.type_ == READ_FIELD {
-            if f.options.is_null() && !value.is_null() && (*value).kind == NUMBER {
+            // SAFETY: the current field has a terminated path. Copy only
+            // the value before the control can send a nested notification.
+            let readout = state
+                .readouts
+                .borrow()
+                .get(unsafe { CStr::from_ptr(f.path) })
+                .cloned();
+            if let Some(text) = readout {
+                write_wide(&mut data, &text);
+            } else if f.options.is_null() && !value.is_null() && (*value).kind == NUMBER {
                 swprintf(
                     &raw mut data as *mut u16,
                     (((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32) as usize),

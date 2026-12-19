@@ -930,7 +930,7 @@ pub unsafe extern "C" fn spec_model(fields: *mut Json, changes: *mut Json) -> *m
             id(app().sel.get()),
         );
         if !item.is_null() {
-            apply_source_data(item, changes);
+            FixtureChange::read(PlanRef::from_raw(changes)).apply_sources(PlanEdit::from_raw(item));
         }
     }
     if !result.is_null()
