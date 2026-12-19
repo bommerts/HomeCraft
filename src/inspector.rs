@@ -1040,6 +1040,49 @@ impl InspectorUpdate {
         }
     }
 
+    pub(crate) fn on_page(&self, title: &[u16]) -> bool {
+        self.active() && wide_content(&self.0.active_page.borrow()) == wide_content(title)
+    }
+
+    pub(crate) fn hint(&self, text: &[u16]) {
+        if self.active() && text.contains(&0) {
+            // SAFETY: the registered inspector copies this terminated
+            // message synchronously into its status label.
+            unsafe {
+                SetDlgItemTextW(self.0.host.get(), 13, text.as_ptr().cast_mut());
+            }
+        }
+    }
+
+    /// Enable just the input widget. Labels on this page stay readable
+    /// even when a different preset disables its dimension controls.
+    pub(crate) fn enable_input(&self, key: &CStr, on: bool) {
+        if !self.active() {
+            return;
+        }
+        let s = &self.0;
+        let Some(index) = s.fixed_paths.iter().position(|path| path.as_c_str() == key) else {
+            return;
+        };
+        let Some(slot) = i32::try_from(index)
+            .ok()
+            .and_then(|i| i.checked_sub(s.page.get()))
+        else {
+            return;
+        };
+        if s.visible(slot).is_none() {
+            return;
+        }
+        // SAFETY: the slot is on this inspector's current page. No form
+        // or changes borrow survives the synchronous EnableWindow call.
+        let input = unsafe { GetDlgItem(s.host.get(), FIELD_ID + slot) };
+        if !input.is_null() && self.active() {
+            unsafe {
+                EnableWindow(input, i32::from(on));
+            }
+        }
+    }
+
     pub(crate) fn readout(&self, key: &CStr, text: &CStr) {
         if self.active() && self.0.fixed_paths.iter().any(|name| name.as_c_str() == key) {
             self.0

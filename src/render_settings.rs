@@ -1646,14 +1646,9 @@ unsafe extern "C" fn preview_render_edit(h: *mut c_void, changes: *mut Json, con
         form.refresh(key);
     }
     if update.restored && edit.preview.current() && form.active() {
-        // SAFETY: the inspector still owns this window and the text is static.
-        unsafe {
-            SetDlgItemTextW(
-                h,
-                13,
-                wide_ptr!("Restored plan defaults. Choose OK to keep these changes."),
-            );
-        }
+        form.hint(wide_str!(
+            "Restored plan defaults. Choose OK to keep these changes."
+        ));
     }
     if form.active() && edit.preview.update(update.patch) {
         app().rebuild.set(true);
@@ -2993,377 +2988,555 @@ fn section_input_accepts_plan_units_and_rejects_invalid_distances() {
     }
 }
 
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+struct PictureSize {
+    width: i32,
+    height: i32,
+}
+
+impl PictureSize {
+    fn from_view(settings: PlanRef<'_>, width: i32, height: i32) -> Option<Self> {
+        if width < 1 || height < 1 {
+            return None;
+        }
+        let (w, h) = (f64::from(width), f64::from(height));
+        let (w, h) = match settings.text(c"size").to_bytes() {
+            b"view" => (w, h),
+            b"double" => (w * 2., h * 2.),
+            b"view4" => (w * 4., h * 4.),
+            b"square" => (2048., 2048.),
+            b"hd" => (1920., 1080.),
+            b"qhd" => (2560., 1440.),
+            b"4k" => (3840., 2160.),
+            b"pixels" => (settings.num(c"w"), settings.num(c"h")),
+            b"inches" => {
+                let dpi = settings.number(c"dpi", 300.);
+                if !(36.0..=1200.).contains(&dpi) {
+                    return None;
+                }
+                (
+                    (settings.num(c"inW") * dpi).round(),
+                    (settings.num(c"inH") * dpi).round(),
+                )
+            }
+            _ => return None,
+        };
+        let side = |v: f64| ((16.0..=8192.0).contains(&v) && v == v.round()).then_some(v as i32);
+        let (width, height) = (side(w)?, side(h)?);
+        (width.checked_mul(height)? <= 16_777_216).then_some(Self { width, height })
+    }
+
+    fn apply(mut settings: PlanEdit<'_>, width: i32, height: i32) -> Option<Self> {
+        let size = Self::from_view(settings.view(), width, height)?;
+        settings.set_number(c"width", f64::from(size.width));
+        settings.set_number(c"height", f64::from(size.height));
+        Some(size)
+    }
+}
+
+/// # Safety
+/// The settings pointer is null or a writable JSON object for this call.
 #[no_mangle]
 pub unsafe extern "C" fn picture_size(o: *mut Json, width: i32, height: i32) -> bool {
-    let mut w: f64 = width as f64;
-    let mut h: f64 = height as f64;
-    if o.is_null() || width < 1 || height < 1 {
-        return false;
-    }
-    if is(
-        o,
-        c"size".as_ptr().cast_mut(),
-        c"square".as_ptr().cast_mut(),
-    ) {
-        w = {
-            let value = 2048.0f64;
-            h = value;
-            value
-        };
-    } else if (is(o, c"size".as_ptr().cast_mut(), c"view4".as_ptr().cast_mut()) as i32) != 0
-        || (is(
-            o,
-            c"size".as_ptr().cast_mut(),
-            c"double".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        let factor: f64 =
-            (if (is(o, c"size".as_ptr().cast_mut(), c"view4".as_ptr().cast_mut()) as i32) != 0 {
-                4
-            } else {
-                2
-            }) as f64;
-        w *= factor;
-        h *= factor;
-    } else if is(o, c"size".as_ptr().cast_mut(), c"hd".as_ptr().cast_mut()) {
-        w = 1920.0f64;
-        h = 1080.0f64;
-    } else if is(o, c"size".as_ptr().cast_mut(), c"qhd".as_ptr().cast_mut()) {
-        w = 2560.0f64;
-        h = 1440.0f64;
-    } else if is(o, c"size".as_ptr().cast_mut(), c"4k".as_ptr().cast_mut()) {
-        w = 3840.0f64;
-        h = 2160.0f64;
-    } else if is(
-        o,
-        c"size".as_ptr().cast_mut(),
-        c"pixels".as_ptr().cast_mut(),
-    ) {
-        w = num(o, c"w".as_ptr().cast_mut());
-        h = num(o, c"h".as_ptr().cast_mut());
-    } else if is(
-        o,
-        c"size".as_ptr().cast_mut(),
-        c"inches".as_ptr().cast_mut(),
-    ) {
-        let dpi: f64 = number(o, c"dpi".as_ptr().cast_mut(), 300.0f64);
-        if dpi < 36.0f64 || dpi > 1200.0f64 {
-            return false;
-        }
-        w = round(num(o, c"inW".as_ptr().cast_mut()) * dpi);
-        h = round(num(o, c"inH".as_ptr().cast_mut()) * dpi);
-    } else if !is(o, c"size".as_ptr().cast_mut(), c"view".as_ptr().cast_mut()) {
-        return false;
-    }
-    if !(w >= 16.0f64 && h >= 16.0f64 && w <= 8192.0f64 && h <= 8192.0f64)
-        || w != round(w)
-        || h != round(h)
-        || w * h > 16777216.0f64
-    {
-        return false;
-    }
-    setnum(o, c"width".as_ptr().cast_mut(), w);
-    setnum(o, c"height".as_ptr().cast_mut(), h);
-    return true;
+    PictureSize::apply(unsafe { PlanEdit::from_raw(o) }, width, height).is_some()
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
+const PICTURE_DIMS: [&std::ffi::CStr; 4] = [c"w", c"h", c"inW", c"inH"];
+
+fn picture_defaults(
+    mut settings: PlanEdit<'_>,
+    render: PlanRef<'_>,
+    width: i32,
+    height: i32,
+    samples: i32,
+) -> Option<f64> {
+    if width < 1 || height < 1 {
+        return None;
+    }
+    let aspect = f64::from(width) / f64::from(height);
+    settings.set_text(c"size", c"view");
+    settings.set_text(c"format", c"png");
+    settings.set_number(c"quality", 92.);
+    settings.set_number(c"dpi", 300.);
+    settings.set_flag(c"lock", true);
+    settings.set_number(c"w", clamp(f64::from(width) * 2., 16., 8192.));
+    settings.set_number(c"h", clamp(f64::from(height) * 2., 16., 8192.));
+    settings.set_number(c"inW", 10.);
+    settings.set_number(c"inH", clamp((1000. / aspect).round() / 100., 0.5, 200.));
+    settings.set_number(c"samples", render.num(c"ptMaxSamples").max(64.));
+    settings.set_number(c"bounces", render.num(c"ptBounces"));
+    settings.set_flag(c"current", samples > 0);
+    Some(aspect)
+}
+
 struct PictureForm {
-    pub aspect: f64,
-    pub previous: [f64; 4],
-    pub options: *mut Json,
-    pub samples: i32,
-}
-unsafe extern "C" fn picture_edit(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
-    let form: *mut PictureForm = context as *mut PictureForm;
-    let o: *mut Json = (*form).options;
-    let mut page: [u16; 64] = [0; 64];
-    GetDlgItemTextW(
-        h,
-        12,
-        &raw mut page as *mut u16,
-        ((size_of::<[u16; 64]>() / size_of::<u16>()) as i32),
-    );
-    let size: *mut i8 = text(
-        if !get(edits, c"size".as_ptr().cast_mut()).is_null() {
-            edits
-        } else {
-            o
-        },
-        c"size".as_ptr().cast_mut(),
-    );
-    let view: bool = strcmp(size, c"view".as_ptr().cast_mut()) == 0;
-    let pixels: bool = strcmp(size, c"pixels".as_ptr().cast_mut()) == 0;
-    let inches: bool = strcmp(size, c"inches".as_ptr().cast_mut()) == 0;
-    if wcscmp(&raw mut page as *mut u16, wide_ptr!("Physically Based")) == 0 {
-        let use_: bool = (view as i32) != 0 && (*form).samples > 0;
-        EnableWindow(GetDlgItem(h, 300), use_ as i32);
-        let retrace: bool = !use_
-            || !option(
-                edits,
-                c"current".as_ptr().cast_mut(),
-                flag(o, c"current".as_ptr().cast_mut()),
-            );
-        EnableWindow(GetDlgItem(h, 301), retrace as i32);
-        EnableWindow(GetDlgItem(h, 302), retrace as i32);
-        return;
-    }
-    if wcscmp(&raw mut page as *mut u16, wide_ptr!("Picture")) != 0 {
-        return;
-    }
-    EnableWindow(
-        GetDlgItem(h, 301),
-        !is(
-            if !get(edits, c"format".as_ptr().cast_mut()).is_null() {
-                edits
-            } else {
-                o
-            },
-            c"format".as_ptr().cast_mut(),
-            c"png".as_ptr().cast_mut(),
-        ) as i32,
-    );
-    {
-        let mut i: i32 = 3;
-        while i < 8 {
-            EnableWindow(
-                GetDlgItem(h, 300 + i),
-                (if i < 5 {
-                    (pixels as i32)
-                } else {
-                    (inches as i32)
-                }),
-            );
-            i += 1;
-        }
-    }
-    EnableWindow(
-        GetDlgItem(h, 308),
-        ((pixels as i32) != 0 || (inches as i32) != 0) as i32,
-    );
-    let mut keys: [*mut i8; 4] = [
-        c"w".as_ptr().cast_mut(),
-        c"h".as_ptr().cast_mut(),
-        c"inW".as_ptr().cast_mut(),
-        c"inH".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < 4 {
-            {
-                let v0: f64 = number(edits, keys[i as usize], num(o, keys[i as usize]));
-                if v0 == (*form).previous[i as usize] {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                (*form).previous[i as usize] = v0;
-                if (!option(
-                    edits,
-                    c"lock".as_ptr().cast_mut(),
-                    flag(o, c"lock".as_ptr().cast_mut()),
-                ) || (if i < 2 {
-                    (pixels as i32)
-                } else {
-                    (inches as i32)
-                }) == 0)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let j: i32 = i ^ 1;
-                let mut next: f64 = if (i % 2) != 0 {
-                    (v0 * (*form).aspect)
-                } else {
-                    (v0 / (*form).aspect)
-                };
-                next = if i < 2 {
-                    clamp(round(next), 16.0f64, 8192.0f64)
-                } else {
-                    clamp(round(next * 100.0f64) / 100.0f64, 0.5f64, 200.0f64)
-                };
-                (*form).previous[j as usize] = next;
-                setnum(edits, keys[j as usize], next);
-                let mut value: [u16; 48] = [0; 48];
-                swprintf(
-                    &raw mut value as *mut u16,
-                    (((size_of::<[u16; 48]>() / size_of::<u16>()) as i32) as usize),
-                    wide_ptr!("%.10g"),
-                    next,
-                );
-                SetDlgItemTextW(h, 303 + j, &raw mut value as *mut u16);
-                SendDlgItemMessageW(h, 303 + j, 185u32, 0u64, 0i64);
-            }
-            i += 1;
-        }
-    }
-    let draft: *mut Json = copy(o);
-    merge_fields(draft, edits);
-    let mut summary: [u16; 96] = [0; 96];
-    if picture_size(draft, app().width.get(), app().height.get()) {
-        swprintf(
-            &raw mut summary as *mut u16,
-            (((size_of::<[u16; 96]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("Output size   %.0f x %.0f pixels"),
-            num(draft, c"width".as_ptr().cast_mut()),
-            num(draft, c"height".as_ptr().cast_mut()),
-        );
-    } else {
-        wcscpy(
-            &raw mut summary as *mut u16,
-            wide_ptr!("Use 16 to 8192 pixels per side and up to 16 megapixels."),
-        );
-    }
-    SetDlgItemTextW(h, 13, &raw mut summary as *mut u16);
-    drop(draft);
+    aspect: f64,
+    previous: std::cell::Cell<[f64; 4]>,
+    options: RefCell<json::Owned>,
+    samples: i32,
+    refreshing: std::cell::Cell<bool>,
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn picture_options(o: *mut Json, traced: bool) -> bool {
-    if app().width.get() < 1 || app().height.get() < 1 {
+struct PictureUpdate {
+    quality: bool,
+    pixels: bool,
+    inches: bool,
+    changed: Vec<&'static std::ffi::CStr>,
+    size: Option<PictureSize>,
+}
+
+impl PictureForm {
+    fn adjust(&self, mut edits: PlanEdit<'_>, width: i32, height: i32) -> PictureUpdate {
+        let options = self.options.borrow();
+        let base = options.view();
+        let choice = |key: &std::ffi::CStr| {
+            if edits.view().has(key) {
+                edits.view().text(key)
+            } else {
+                base.text(key)
+            }
+        };
+        let pixels = choice(c"size") == c"pixels";
+        let inches = choice(c"size") == c"inches";
+        let quality = choice(c"format") != c"png";
+        let lock = edits.view().option(c"lock", base.flag(c"lock"));
+        let mut previous = self.previous.get();
+        let mut changed = Vec::new();
+        for (i, key) in PICTURE_DIMS.into_iter().enumerate() {
+            let value = edits.view().number(key, base.num(key));
+            if value == previous[i] {
+                continue;
+            }
+            previous[i] = value;
+            if !lock || !(if i < 2 { pixels } else { inches }) {
+                continue;
+            }
+            let scaled = if i % 2 == 1 {
+                value * self.aspect
+            } else {
+                value / self.aspect
+            };
+            let next = if i < 2 {
+                clamp(scaled.round(), 16., 8192.)
+            } else {
+                clamp((scaled * 100.).round() / 100., 0.5, 200.)
+            };
+            // Dims are the two adjacent width and height pairs.
+            let other = i ^ 1;
+            previous[other] = next;
+            edits.set_number(PICTURE_DIMS[other], next);
+            changed.push(PICTURE_DIMS[other]);
+        }
+        self.previous.set(previous);
+        let size = edited_draft(base, edits.view())
+            .and_then(|draft| PictureSize::from_view(draft.view(), width, height));
+        PictureUpdate {
+            quality,
+            pixels,
+            inches,
+            changed,
+            size,
+        }
+    }
+    fn tracing(&self, changes: PlanRef<'_>) -> (bool, bool) {
+        let options = self.options.borrow();
+        let base = options.view();
+        let current = if changes.has(c"size") { changes } else { base };
+        let live = current.is(c"size", c"view") && self.samples > 0;
+        (
+            live,
+            !live || !changes.option(c"current", base.flag(c"current")),
+        )
+    }
+}
+
+unsafe extern "C" fn picture_edit(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
+    let Some(form) = InspectorContext::<PictureForm>::lookup(context) else {
+        return;
+    };
+    let Some(ui) = InspectorUpdate::for_edit(h, edits, context) else {
+        return;
+    };
+    if form.refreshing.get() {
+        return;
+    }
+    let _guard = TemporaryCell::new(&form.refreshing, true);
+    if ui.on_page(wide_str!("Physically Based")) {
+        let Some((live, trace)) = ui.edit(|changes| form.tracing(changes.view())) else {
+            return;
+        };
+        ui.enable_input(c"current", live);
+        ui.enable_input(c"samples", trace);
+        ui.enable_input(c"bounces", trace);
+    } else if ui.on_page(wide_str!("Picture")) {
+        let Some(update) =
+            ui.edit(|changes| form.adjust(changes, app().width.get(), app().height.get()))
+        else {
+            return;
+        };
+        ui.enable_input(c"quality", update.quality);
+        for key in [c"w", c"h"] {
+            ui.enable_input(key, update.pixels);
+        }
+        for key in [c"inW", c"inH", c"dpi"] {
+            ui.enable_input(key, update.inches);
+        }
+        ui.enable_input(c"lock", update.pixels || update.inches);
+        for key in update.changed {
+            ui.refresh(key);
+        }
+        if let Some(size) = update.size {
+            let mut summary = [0; 96];
+            append_wide(
+                &mut summary,
+                &format!("Output size   {} x {} pixels", size.width, size.height),
+            );
+            ui.hint(&summary);
+        } else {
+            ui.hint(wide_str!(
+                "Use 16 to 8192 pixels per side and up to 16 megapixels."
+            ));
+        }
+    }
+}
+
+fn picture_fields(traced: bool, live_samples: i32) -> InspectorFields {
+    let mut fields = InspectorFields::default();
+    fields
+        .add(
+            wide_str!("Picture"),
+            c"format",
+            wide_str!("File format"),
+            CHOICE,
+        )
+        .options(c"png=PNG|jpg=JPEG|webp=WebP");
+    fields
+        .add(
+            wide_str!("Picture"),
+            c"quality",
+            wide_str!("Quality (%)"),
+            INTEGER,
+        )
+        .range(92., 10., 100.);
+    fields.add(wide_str!("Picture"),c"size",wide_str!("Image size"),CHOICE).options(c"view=Current view|double=Double view size|view4=Current view 4x|square=Square 2048 x 2048|hd=HD 1920 x 1080|qhd=QHD 2560 x 1440|4k=4K UHD 3840 x 2160|pixels=Custom pixels|inches=Custom inches");
+    fields
+        .add(
+            wide_str!("Picture"),
+            c"w",
+            wide_str!("Width (pixels)"),
+            INTEGER,
+        )
+        .range(1280., 16., 8192.);
+    fields
+        .add(
+            wide_str!("Picture"),
+            c"h",
+            wide_str!("Height (pixels)"),
+            INTEGER,
+        )
+        .range(720., 16., 8192.);
+    fields
+        .add(
+            wide_str!("Picture"),
+            c"inW",
+            wide_str!("Width (inches)"),
+            REAL_VALUE,
+        )
+        .range(10., 0.5f64, 200.);
+    fields
+        .add(
+            wide_str!("Picture"),
+            c"inH",
+            wide_str!("Height (inches)"),
+            REAL_VALUE,
+        )
+        .range(7., 0.5f64, 200.);
+    fields
+        .add(
+            wide_str!("Picture"),
+            c"dpi",
+            wide_str!("Resolution (DPI)"),
+            INTEGER,
+        )
+        .range(300., 36., 1200.);
+    fields
+        .add(
+            wide_str!("Picture"),
+            c"lock",
+            wide_str!("Lock aspect ratio"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    if traced {
+        let mut current = [0; 100];
+        append_wide(
+            &mut current,
+            &format!("Use current preview ({live_samples} samples)"),
+        );
+        fields.add(
+            wide_str!("Physically Based"),
+            c"current",
+            &current,
+            CHECK_BOX,
+        );
+        fields
+            .add(
+                wide_str!("Physically Based"),
+                c"samples",
+                wide_str!("Ray tracing samples"),
+                INTEGER,
+            )
+            .range(64., 1., 100000.);
+        fields
+            .add(
+                wide_str!("Physically Based"),
+                c"bounces",
+                wide_str!("Light bounces"),
+                INTEGER,
+            )
+            .range(6., 1., 20.);
+    }
+    fields
+}
+
+/// # Safety
+/// Called on the editor thread with a live view and rendering resources.
+unsafe fn choose_picture_settings(settings: &mut json::Owned, traced: bool) -> bool {
+    let (width, height) = (app().width.get(), app().height.get());
+    if width < 1 || height < 1 {
         return false;
     }
-    let aspect: f64 = (app().width.get() as f64) / (app().height.get() as f64);
-    let options = active_render_settings();
-    let live_samples: i32 = if (traced as i32) != 0 {
-        trace_samples()
+    let drawing = DrawingMark::capture();
+    let view = ViewMark::capture();
+    let render = unsafe { active_render_settings() };
+    let samples = if traced {
+        unsafe { trace_samples() }
     } else {
         0
     };
-    setstr(o, c"size".as_ptr().cast_mut(), c"view".as_ptr().cast_mut());
-    setstr(o, c"format".as_ptr().cast_mut(), c"png".as_ptr().cast_mut());
-    setnum(o, c"quality".as_ptr().cast_mut(), 92.0f64);
-    setnum(o, c"dpi".as_ptr().cast_mut(), 300.0f64);
-    setbool(o, c"lock".as_ptr().cast_mut(), true);
-    setnum(
-        o,
-        c"w".as_ptr().cast_mut(),
-        clamp((app().width.get() as f64) * 2.0f64, 16.0f64, 8192.0f64),
-    );
-    setnum(
-        o,
-        c"h".as_ptr().cast_mut(),
-        clamp((app().height.get() as f64) * 2.0f64, 16.0f64, 8192.0f64),
-    );
-    setnum(o, c"inW".as_ptr().cast_mut(), 10.0f64);
-    setnum(
-        o,
-        c"inH".as_ptr().cast_mut(),
-        clamp(round(1000.0f64 / aspect) / 100.0f64, 0.5f64, 200.0f64),
-    );
-    setnum(
-        o,
-        c"samples".as_ptr().cast_mut(),
-        fmax(64.0f64, options.view().num(c"ptMaxSamples")),
-    );
-    setnum(
-        o,
-        c"bounces".as_ptr().cast_mut(),
-        options.view().num(c"ptBounces"),
-    );
-    setbool(o, c"current".as_ptr().cast_mut(), live_samples > 0);
-    let mut current: [u16; 100] = [0; 100];
-    swprintf(
-        &raw mut current as *mut u16,
-        (((size_of::<[u16; 100]>() / size_of::<u16>()) as i32) as usize),
-        wide_ptr!("Use current preview (%d samples)"),
-        live_samples,
-    );
-    let mut fields: [Setting; 12] = [Setting { page: wide_ptr!("Picture"), path: c"format".as_ptr().cast_mut(), label: wide_ptr!("File format"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"png=PNG|jpg=JPEG|webp=WebP".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Picture"), path: c"quality".as_ptr().cast_mut(), label: wide_ptr!("Quality (%)"), type_: INTEGER, initial: 92.0f64, min: 10.0f64, max: 100.0f64, ..Default::default() }, Setting { page: wide_ptr!("Picture"), path: c"size".as_ptr().cast_mut(), label: wide_ptr!("Image size"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"view=Current view|double=Double view size|view4=Current view 4x|square=Square 2048 x 2048|hd=HD 1920 x 1080|qhd=QHD 2560 x 1440|4k=4K UHD 3840 x 2160|pixels=Custom pixels|inches=Custom inches".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Picture"), path: c"w".as_ptr().cast_mut(), label: wide_ptr!("Width (pixels)"), type_: INTEGER, initial: 1280.0f64, min: 16.0f64, max: 8192.0f64, ..Default::default() }, Setting { page: wide_ptr!("Picture"), path: c"h".as_ptr().cast_mut(), label: wide_ptr!("Height (pixels)"), type_: INTEGER, initial: 720.0f64, min: 16.0f64, max: 8192.0f64, ..Default::default() }, Setting { page: wide_ptr!("Picture"), path: c"inW".as_ptr().cast_mut(), label: wide_ptr!("Width (inches)"), type_: REAL_VALUE, initial: 10.0f64, min: 0.5f64, max: 200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Picture"), path: c"inH".as_ptr().cast_mut(), label: wide_ptr!("Height (inches)"), type_: REAL_VALUE, initial: 7.0f64, min: 0.5f64, max: 200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Picture"), path: c"dpi".as_ptr().cast_mut(), label: wide_ptr!("Resolution (DPI)"), type_: INTEGER, initial: 300.0f64, min: 36.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Picture"), path: c"lock".as_ptr().cast_mut(), label: wide_ptr!("Lock aspect ratio"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Physically Based"), path: c"current".as_ptr().cast_mut(), label:   &raw mut current  as *mut u16 , type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Physically Based"), path: c"samples".as_ptr().cast_mut(), label: wide_ptr!("Ray tracing samples"), type_: INTEGER, initial: 64.0f64, min: 1.0f64, max: 100000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Physically Based"), path: c"bounces".as_ptr().cast_mut(), label: wide_ptr!("Light bounces"), type_: INTEGER, initial: 6.0f64, min: 1.0f64, max: 20.0f64, ..Default::default() }];
-    let mut form: PictureForm = PictureForm {
-        aspect: aspect,
-        previous: [
-            num(o, c"w".as_ptr().cast_mut()),
-            num(o, c"h".as_ptr().cast_mut()),
-            num(o, c"inW".as_ptr().cast_mut()),
-            num(o, c"inH".as_ptr().cast_mut()),
-        ],
-        options: o,
-        samples: live_samples,
+    let Some(aspect) = picture_defaults(settings.edit(), render.view(), width, height, samples)
+    else {
+        return false;
     };
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Export Picture"),
-        target: o,
-        fields: &raw mut fields as *mut Setting,
-        count: (if (traced as i32) != 0 {
-            ((size_of::<[Setting; 12]>() / size_of::<Setting>()) as i32)
-        } else {
-            9
-        }),
-        context: &raw mut form as *mut c_void,
-        on_edit: Some(picture_edit),
-        ..Default::default()
+    let previous = PICTURE_DIMS.map(|key| settings.view().num(key));
+    let form = Rc::new(PictureForm {
+        aspect,
+        previous: std::cell::Cell::new(previous),
+        samples,
+        options: RefCell::new(settings.view().duplicate().expect("owned settings")),
+        refreshing: std::cell::Cell::new(false),
+    });
+    let Some(ticket) = InspectorContext::register(Rc::clone(&form)) else {
+        return false;
     };
-    while inspect_settings(&raw mut ui) {
-        if picture_size(o, app().width.get(), app().height.get()) {
+    let mut fields = picture_fields(traced, samples);
+    while view.current() && DrawingMark::capture() == drawing {
+        let ui = Inspector {
+            context: ticket.token(),
+            on_edit: Some(picture_edit),
+            ..Default::default()
+        };
+        // SAFETY: the detached options, ticket and fields remain live
+        // until the inspector has closed and released all callbacks.
+        if !unsafe { fields.edit_using(wide_str!("Export Picture"), settings, ui) }
+            || !view.current()
+            || DrawingMark::capture() != drawing
+        {
+            return false;
+        }
+        if PictureSize::apply(settings.edit(), app().width.get(), app().height.get()).is_some() {
             return true;
         }
-        notice(wide_ptr!(
-            "Choose a size from 16 to 8192 pixels per side and up to 16 megapixels."
-        ));
+        // Keep the accepted fields as the initial state for a retry.
+        form.options
+            .replace(settings.view().duplicate().expect("owned settings"));
+        unsafe {
+            notice(wide_ptr!(
+                "Choose a size from 16 to 8192 pixels per side and up to 16 megapixels."
+            ));
+        }
     }
-    return false;
+    false
 }
 
+/// # Safety
+/// On the editor thread, lend a writable options root through the
+/// synchronous modal call. The dialog edits an independent draft.
 #[no_mangle]
-pub unsafe extern "C" fn export_picture(path: *mut u16, o: *mut Json, traced: bool) -> bool {
-    if !picture_size(o, app().width.get(), app().height.get()) {
+pub unsafe extern "C" fn picture_options(o: *mut Json, traced: bool) -> bool {
+    if !on_editor_thread() || app().width.get() < 1 || app().height.get() < 1 {
         return false;
     }
-    if !traced {
-        return capture_picture(
-            path,
-            num(o, c"width".as_ptr().cast_mut()) as i32,
-            num(o, c"height".as_ptr().cast_mut()) as i32,
-            o,
-        );
-    }
-    if (is(o, c"size".as_ptr().cast_mut(), c"view".as_ptr().cast_mut()) as i32) != 0
-        && (flag(o, c"current".as_ptr().cast_mut()) as i32) != 0
-    {
-        return save_live_preview(path, o);
-    }
-    return render_media(path, R_EXPORT, o, null_mut::<Json>());
+    let Some(mut draft) = unsafe { PlanRef::from_raw(o) }.duplicate() else {
+        return false;
+    };
+    let accepted = unsafe { choose_picture_settings(&mut draft, traced) };
+    // Preserve the native result, including the initialized defaults on
+    // cancellation. Only the caller owns the original root.
+    unsafe { PlanEdit::from_raw(o) }.replace_contents(draft) && accepted
 }
 
+/// # Safety
+/// The editor and graphics resources must remain live on this thread.
+/// Keep all paths and settings local through any native rendering work.
+unsafe fn write_picture(
+    path: &DrawingPath,
+    mut options: json::Owned,
+    size: PictureSize,
+    traced: bool,
+) -> bool {
+    if !traced {
+        unsafe { capture_picture(path.as_ptr(), size.width, size.height, options.as_mut_ptr()) }
+    } else if options.view().is(c"size", c"view") && options.view().flag(c"current") {
+        unsafe { save_live_preview(path.as_ptr(), options.as_mut_ptr()) }
+    } else {
+        unsafe { render_media(path.as_ptr(), R_EXPORT, options.as_mut_ptr(), null_mut()) }
+    }
+}
+
+/// # Safety
+/// On the editor thread supply a terminated path and writable options.
+/// Only the initial copy and size update borrow native input.
+#[no_mangle]
+pub unsafe extern "C" fn export_picture(path: *mut u16, o: *mut Json, traced: bool) -> bool {
+    if !on_editor_thread() {
+        return false;
+    }
+    let Some(path) = (unsafe { DrawingPath::from_native(path) }) else {
+        return false;
+    };
+    let mut settings = unsafe { PlanEdit::from_raw(o) };
+    let Some(size) = PictureSize::apply(settings.reborrow(), app().width.get(), app().height.get())
+    else {
+        return false;
+    };
+    let Some(options) = settings.into_view().duplicate() else {
+        return false;
+    };
+    unsafe { write_picture(&path, options, size, traced) }
+}
+
+/// # Safety
+/// Run on the editor's window thread. View changes and both dialogs can
+/// dispatch other commands before returning.
 unsafe fn export_dialog() {
-    if app().view.get() == PLAN_VIEW {
-        show_view(ORBIT_VIEW);
-    }
-    if app().view.get() == PLAN_VIEW {
+    let Some(mark) = DrawingMark::capture() else {
         return;
+    };
+    if app().view.get() == PLAN_VIEW {
+        unsafe {
+            show_view(ORBIT_VIEW);
+        }
+        if app().view.get() == PLAN_VIEW || !mark.current() {
+            return;
+        }
     }
-    let settings0 = active_render_settings();
-    let o: *mut Json = node(OBJECT);
-    let traced = mode_command(settings0.view()) == R_PBR
-        && !orthographic_view()
+    let view = ViewMark::capture();
+    let render = unsafe { active_render_settings() };
+    let traced = mode_command(render.view()) == R_PBR
+        && !unsafe { orthographic_view() }
         && !study_running()
         && !walk_playing()
         && !app().mep_xray.get()
         && !recording_active();
-    if picture_options(o, traced) {
-        let title = PlanRef::from_raw(app().lens.get()).text(c"name");
-        let title = if title.is_empty() { c"3D View" } else { title };
-        let request = PictureRequest::new(
-            &DrawingPath::current(&app()),
-            PlanRef::from_raw(o),
-            Some(title),
-            c"",
-        );
-        if let Some(path) = request.and_then(|request| request.choose()) {
-            if !export_picture(path.as_ptr(), o, traced) {
-                notice(wide_ptr!(
-                    "Could not save the picture. Check the file location and image size."
-                ));
-            }
+    let mut options = json::Owned::empty_object();
+    if !unsafe { choose_picture_settings(&mut options, traced) }
+        || !mark.current()
+        || !view.current()
+    {
+        return;
+    }
+    let title = unsafe { PlanRef::from_raw(app().lens.get()) }.text(c"name");
+    let title = if title.is_empty() { c"3D View" } else { title };
+    let Some(request) = PictureRequest::new(
+        &DrawingPath::current(&app()),
+        options.view(),
+        Some(title),
+        c"",
+    ) else {
+        return;
+    };
+    let Some(path) = (unsafe { request.choose() }) else {
+        return;
+    };
+    if !mark.current() || !view.current() {
+        return;
+    }
+    let ok = PictureSize::apply(options.edit(), app().width.get(), app().height.get())
+        .is_some_and(|size| unsafe { write_picture(&path, options, size, traced) });
+    if !ok {
+        unsafe {
+            notice(wide_ptr!(
+                "Could not save the picture. Check the file location and image size."
+            ));
         }
     }
-    drop(o);
+}
+
+#[test]
+fn custom_pictures_check_each_side_and_the_total_before_recording_dimensions() {
+    let mut draft =
+        json::Owned::from_bytes(br#"{"size":"pixels","width":32,"height":18}"#).unwrap();
+    for (w, h) in [
+        (15., 1024.),
+        (32.5, 400.),
+        (8193., 16.),
+        (8192., 2049.),
+        (4097., 4096.),
+    ] {
+        draft.edit().set_number(c"w", w);
+        draft.edit().set_number(c"h", h);
+        let stamp = draft.view().stamp(0);
+        assert!(PictureSize::apply(draft.edit(), 1280, 720).is_none());
+        assert_eq!(draft.view().stamp(0), stamp);
+    }
+    draft.edit().set_text(c"size", c"view4");
+    assert_eq!(
+        PictureSize::apply(draft.edit(), 2048, 512),
+        Some(PictureSize {
+            width: 8192,
+            height: 2048
+        })
+    );
+    assert!(PictureSize::apply(draft.edit(), i32::MAX, i32::MAX).is_none());
+}
+
+#[test]
+fn picture_aspect_updates_do_not_follow_disabled_dimensions() {
+    let mut initial = json::Owned::empty_object();
+    let aspect = picture_defaults(initial.edit(), PlanRef::empty(), 800, 600, 7).unwrap();
+    let previous = PICTURE_DIMS.map(|key| initial.view().num(key));
+    let form = PictureForm {
+        aspect,
+        previous: std::cell::Cell::new(previous),
+        samples: 7,
+        options: RefCell::new(initial),
+        refreshing: std::cell::Cell::new(false),
+    };
+    assert_eq!(form.tracing(PlanRef::empty()), (true, false));
+    let mut edits =
+        json::Owned::from_bytes(br#"{"size":"inches","inW":4,"dpi":60,"w":400}"#).unwrap();
+    let info = form.adjust(edits.edit(), 800, 600);
+    assert_eq!(
+        info.size,
+        Some(PictureSize {
+            width: 240,
+            height: 180
+        })
+    );
+    assert_eq!(info.changed, [c"inH"]);
+    assert_eq!(form.tracing(edits.view()), (false, true));
+    edits.edit().set_flag(c"lock", false);
+    edits.edit().set_number(c"inH", 6.);
+    let info = form.adjust(edits.edit(), 800, 600);
+    assert!(info.changed.is_empty());
+    assert_eq!(
+        info.size,
+        Some(PictureSize {
+            width: 240,
+            height: 360
+        })
+    );
 }
 
 /// # Safety

@@ -11795,6 +11795,12 @@ static void picture_commands(const wchar_t *dir) {
     swprintf(path, COUNT(path), L"%ls\\Camera.png", dir);
     expect_inspector(L"Export Picture", size_export_view);
     expect_file(true, L"png", path);
+    before_file_answer = change_export_floor;
+    command(IMAGE_3D);
+    CHECK(!before_file_answer && app.level == 1 && GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES);
+    app.level = 0;
+    expect_inspector(L"Export Picture", size_export_view);
+    expect_file(true, L"png", path);
     command(IMAGE_3D);
     CHECK(app.view == ORBIT_VIEW && !app.printing);
     Json *pic = node(OBJECT);
