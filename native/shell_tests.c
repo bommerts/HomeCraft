@@ -12834,6 +12834,18 @@ static void template_library_commands(const wchar_t *dir) {
     CHECK(!dirty(&app.doc));
     check_ui_idle();
 }
+static int adjust_course_while_choosing(HWND h) {
+    CHECK(SendDlgItemMessageW(h, 11, LB_GETCOUNT, 0, 0) == 5);
+    Json *courses = get(app.faces.room[0].tag, "moldingList");
+    setnum(at(courses, 3), "vOffset", 41);
+    return 5;
+}
+static int erase_path_while_choosing(HWND h) {
+    CHECK(SendDlgItemMessageW(h, 11, LB_GETCOUNT, 0, 0) == 2);
+    select_one(NULL);
+    remove_at(get(plan(), "moldingPolylines"), 0);
+    return 2;
+}
 static void replace_trim_commands(void) {
     command(NEW_PLAN);
     command(SELECT_TOOL);
@@ -12876,6 +12888,13 @@ static void replace_trim_commands(void) {
     canvas_click(72, 90, 0);
     CHECK(app.doc.current == step + 1);
     held_key(VK_SHIFT, true);
+    expect_step((DialogStep){206, L"Replace Moldings", NULL, adjust_course_while_choosing});
+    canvas_click(72, 90, MK_SHIFT);
+    check_ui_idle();
+    rows = get(app.faces.room[0].tag, "moldingList");
+    CHECK(is(at(rows, 3), "profile", "chair-rail") && num(at(rows, 3), "vOffset") == 41);
+    CHECK(app.doc.current == step + 1);
+    setnum(at(rows, 3), "vOffset", 36);
     expect_choice(L"Replace Moldings", L"Chair Rail");
     canvas_click(72, 90, MK_SHIFT);
     held_key(VK_SHIFT, false);
@@ -12918,6 +12937,15 @@ static void replace_trim_commands(void) {
     CHECK(is(at(get(app.faces.room[0].tag, "moldingList"), 3), "profile", "chair-colonial"));
     CHECK(!molding_hit((PaintHit){.room = -1, .level = floor_data(), .molding = 1}));
     CHECK(!molding_hit((PaintHit){.owner = path, .molding = 0}));
+    CHECK(!molding_hit((PaintHit){.owner = floor_data(), .level = floor_data(), .molding = 1}));
+    CHECK(!molding_hit((PaintHit){.owner = path, .level = path, .molding = 1}));
+    step = app.doc.current;
+    held_key(VK_SHIFT, true);
+    expect_step((DialogStep){206, L"Replace Moldings", NULL, erase_path_while_choosing});
+    canvas_click(68, 20, MK_SHIFT);
+    held_key(VK_SHIFT, false);
+    check_ui_idle();
+    CHECK(!count(get(plan(), "moldingPolylines")) && app.doc.current == step);
     expect_prompt(L"Open Architect", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();

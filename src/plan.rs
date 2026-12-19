@@ -9280,145 +9280,115 @@ unsafe fn kitchen_plan(d: *mut Draw) {
     free_kitchen(&raw mut k);
 }
 
-unsafe fn molding_paths(d: *mut Draw, include_locked: bool) {
-    let p: *mut Json = plan();
-    let lines: *mut Json = get(p, c"moldingPolylines".as_ptr().cast_mut());
+fn draw_molding_path(canvas: &mut PlanCanvas<'_>, line: PlanRef, depth: f64) {
+    let fill = blend_color(PALETTE.get().background, 0x588ab0, 0.28);
+    for MoldingEdge {
+        a,
+        b,
+        normal,
+        hidden,
+    } in molding_edges(line)
     {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(lines) {
-            {
-                let o: *mut Json = at(lines, i);
-                let q: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-                let skip: *mut Json = get(o, c"skip".as_ptr().cast_mut());
-                if !here(o) || !object_visible(p, o, c"moldings".as_ptr().cast_mut(), false) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let n: i32 = count(q);
-                let mut depth: f64 = molding_depth(o);
-                let hidden: *mut bool = if count(skip) != 0 {
-                    edge_flags(skip, n)
-                } else {
-                    null_mut::<bool>()
-                };
-                if ((((flag(o, c"closed".as_ptr().cast_mut()) as i32) != 0
-                    && polygon_signed_area(q) < 0.0f64) as i32)
-                    != (flag(o, c"flip".as_ptr().cast_mut()) as i32))
-                {
-                    depth = -depth;
-                }
-                if include_locked {
-                    (*d).owner = o;
-                } else {
-                    owner(d, o);
-                }
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while (j < n
-                        - (if (flag(o, c"closed".as_ptr().cast_mut()) as i32) != 0 {
-                            0
-                        } else {
-                            1
-                        }))
-                    {
-                        {
-                            let a: V = xy(at(q, j));
-                            let b: V = xy(at(q, (j + 1) % n));
-                            if !hidden.is_null() && (*hidden.offset(j as isize) as i32) != 0 {
-                                if (*d).selected {
-                                    dashed(d, a, b, PALETTE.get().line);
-                                }
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let off: V = mul(perp(unit(sub(b, a))), depth);
-                            let mut band: [V; 4] = [a, b, add(b, off), add(a, off)];
-                            path(
-                                d,
-                                &band,
-                                true,
-                                4294967295u32,
-                                blend_color(
-                                    PALETTE.get().background,
-                                    ((((176u8 as i32) | (((138u8 as u16) as i32) << 8)) as u32)
-                                        | ((88u8 as u32) << 16)),
-                                    0.28f64,
-                                ),
-                                1,
-                            );
-                            segment(
-                                d,
-                                a,
-                                b,
-                                ((((107u8 as i32) | (((79u8 as u16) as i32) << 8)) as u32)
-                                    | ((46u8 as u32) << 16)),
-                                2,
-                            );
-                        }
-                        j += 1;
-                    }
-                }
-                free(hidden as *mut c_void);
+        if hidden {
+            if canvas.selected() {
+                canvas.dash(a, b, PALETTE.get().line);
             }
-            i += 1;
+            continue;
         }
+        let offset = mul(normal, depth);
+        canvas.path(
+            &[a, b, add(b, offset), add(a, offset)],
+            true,
+            u32::MAX,
+            fill,
+            1,
+        );
+        canvas.line(a, b, 0x2e4f6b, 2);
     }
 }
 
+/// # Safety
+/// The drawing pass and the active drawing stay live, including any hit
+/// owner retained for selection. Output storage is separate from the plan.
+unsafe fn molding_paths(d: &mut Draw, include_locked: bool) {
+    let (drawing, library, level) = unsafe {
+        (
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(floor_data()),
+        )
+    };
+    let group = c"moldingPolylines";
+    for line in drawing.field(group).children() {
+        if !line.is(c"levelId", level.id())
+            || !item_visible(drawing, group, line, c"moldings", false)
+        {
+            continue;
+        }
+        let depth = trim_depth(library, drawing, line);
+        let mut canvas = if include_locked {
+            // The replacement tool reports locked hits instead of skipping
+            // them. This is a local hit test with no drawing destination.
+            d.owner = line.as_ptr().cast_mut();
+            unsafe { PlanCanvas::bind(d) }
+        } else {
+            unsafe { PlanCanvas::for_owner(d, line, None) }
+        };
+        draw_molding_path(&mut canvas, line, depth);
+    }
+}
+
+/// # Safety
+/// The editor owns its active drawing. The returned item borrows it.
 #[no_mangle]
 pub unsafe extern "C" fn pick_molding(pos: V) -> *mut Json {
-    let mut d: Draw = Draw {
+    if !editor_available() {
+        return null_mut();
+    }
+    let mut d = Draw {
         test: pos,
         ..Default::default()
     };
-    molding_paths(&raw mut d, true);
-    return d.hit;
+    unsafe {
+        molding_paths(&mut d, true);
+    }
+    d.hit
 }
 
+/// # Safety
+/// The pass, its drawing and active detection graph are live and stable.
 unsafe fn molding_plan(d: *mut Draw) {
-    let p: *mut Json = plan();
-    let trim: *mut Json = get(p, c"cornerTrims".as_ptr().cast_mut());
-    molding_paths(d, false);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(trim) {
-            {
-                let o: *mut Json = at(trim, i);
-                let mut q: [V; 6] = [V::default(); 6];
-                if !here(o)
-                    || !object_visible(p, o, c"corner-trim".as_ptr().cast_mut(), false)
-                    || !corner_outline(p, o, app().faces.as_ptr(), &raw mut q as *mut V)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                owner(d, o);
-                path(
-                    d,
-                    &q,
-                    true,
-                    ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
-                        | ((38u8 as u32) << 16)),
-                    (if (is(o, c"kind".as_ptr().cast_mut(), c"quoin".as_ptr().cast_mut()) as i32)
-                        != 0
-                    {
-                        ((((195u8 as i32) | (((189u8 as u16) as i32) << 8)) as u32)
-                            | ((173u8 as u32) << 16))
-                    } else {
-                        ((((248u8 as i32) | (((246u8 as u16) as i32) << 8)) as u32)
-                            | ((238u8 as u32) << 16))
-                    }),
-                    1,
-                );
-            }
-            i += 1;
+    let draw = unsafe { &mut *d };
+    unsafe {
+        molding_paths(draw, false);
+    }
+    let (drawing, level) = unsafe { (PlanRef::from_raw(plan()), PlanRef::from_raw(floor_data())) };
+    let group = c"cornerTrims";
+    for trim in drawing.field(group).children() {
+        if !trim.is(c"levelId", level.id())
+            || !item_visible(drawing, group, trim, c"corner-trim", false)
+        {
+            continue;
         }
+        let mut points = [V::default(); 6];
+        // SAFETY: the corner helper fills exactly six vertices on success.
+        if !unsafe {
+            corner_outline(
+                drawing.as_ptr().cast_mut(),
+                trim.as_ptr().cast_mut(),
+                app().faces.as_ptr(),
+                points.as_mut_ptr(),
+            )
+        } {
+            continue;
+        }
+        let fill = if trim.is(c"kind", c"quoin") {
+            0xadbdc3
+        } else {
+            0xeef6f8
+        };
+        let mut canvas = unsafe { PlanCanvas::for_owner(draw, trim, None) };
+        canvas.path(&points, true, 0x262a2b, fill, 1);
     }
 }
 

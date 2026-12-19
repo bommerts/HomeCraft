@@ -58,27 +58,50 @@ impl Runs {
     }
 
     fn custom(path: PlanRef<'_>) -> Self {
-        let outline = path.field(c"pts");
-        let closed = path.flag(c"closed");
-        let side = if (closed && ring_signed_area(outline) < 0.) != path.flag(c"flip") {
-            -1.
-        } else {
-            1.
-        };
-        let n = outline.count();
-        let skip = path.field(c"skip");
-        let hidden = (skip.count() > 0).then(|| edge_mask(skip, n));
         let mut runs = Self::default();
-        for i in 0..n - i32::from(!closed) {
-            if hidden.as_ref().and_then(|flags| flags.get(i as usize)) == Some(&true) {
-                continue;
-            }
-            let a = outline.at(i).xy();
-            let b = outline.at((i + 1) % n).xy();
-            runs.push(a, b, mul(perp(unit(sub(b, a))), side));
+        for edge in molding_edges(path).filter(|edge| !edge.hidden) {
+            runs.push(edge.a, edge.b, edge.normal);
         }
         runs
     }
+}
+
+pub(crate) struct MoldingEdge {
+    pub a: V,
+    pub b: V,
+    pub normal: V,
+    pub hidden: bool,
+}
+
+/// Plan display, picking and the 3D sweep share the winding, closing edge
+/// and skip rules. Open paths never acquire an extra closing segment.
+pub(crate) fn molding_edges(path: PlanRef<'_>) -> impl Iterator<Item = MoldingEdge> + '_ {
+    let outline = path.field(c"pts");
+    let closed = path.flag(c"closed");
+    let side = if (closed && ring_signed_area(outline) < 0.) != path.flag(c"flip") {
+        -1.
+    } else {
+        1.
+    };
+    let n = outline.count();
+    let skip = path.field(c"skip");
+    let hidden = (skip.count() > 0).then(|| edge_mask(skip, n));
+    (0..n - i32::from(!closed)).map(move |i| {
+        let a = outline.at(i).xy();
+        let b = outline.at((i + 1) % n).xy();
+        let normal = mul(perp(unit(sub(b, a))), side);
+        let hidden = hidden.as_ref().and_then(|flags| flags.get(i as usize)) == Some(&true);
+        MoldingEdge {
+            a,
+            b,
+            normal,
+            hidden,
+        }
+    })
+}
+
+pub(crate) fn trim_depth(library: PlanRef, drawing: PlanRef, path: PlanRef) -> f64 {
+    MoldingSource::new(library, drawing).depth(path)
 }
 
 #[derive(Clone, Default)]
@@ -1629,25 +1652,6 @@ pub unsafe extern "C" fn molding_totals(
     rows.into_raw()
 }
 
-unsafe fn tag_of(p: *mut Json, l: *mut Json, r: *mut Room) -> *mut Json {
-    if (*r).tag.is_null() && p == plan() && l == floor_data() {
-        {
-            let mut i: i32 = 0;
-            while i < app().faces.get().n {
-                if r == app().faces.get().room.offset(i as isize) {
-                    return stored_room(i);
-                }
-                i += 1;
-            }
-        }
-    }
-    if (*r).tag.is_null() {
-        (*r).tag = create(p, c"roomTags".as_ptr().cast_mut(), id(l));
-        setpt((*r).tag, c"at".as_ptr().cast_mut(), (*r).label);
-    }
-    return (*r).tag;
-}
-
 const PATHS: &CStr = c"moldingPolylines";
 
 fn add_path(
@@ -2999,49 +3003,6 @@ unsafe fn trim_options(d: *mut TrimEditor, item: *mut Json) -> bool {
         }
     }
     return ok;
-}
-
-unsafe fn item_rows(rows: *mut Json, list: *mut Json) {
-    {
-        let mut i: i32 = 0;
-        while i < count(list) {
-            {
-                let item: *mut Json = at(list, i);
-                let pr: *mut Json =
-                    profile_by_id(scene_library(), text(item, c"profile".as_ptr().cast_mut()));
-                let mut hint: [i8; 220] = [0; 220];
-                let mut height: [i8; 64] = [0; 64];
-                let mut offset: [i8; 64] = [0; 64];
-                plan_length(
-                    &raw mut height as *mut i8,
-                    num(item, c"height".as_ptr().cast_mut()),
-                    plan(),
-                );
-                plan_length(
-                    &raw mut offset as *mut i8,
-                    num(item, c"vOffset".as_ptr().cast_mut()),
-                    plan(),
-                );
-                snprintf(
-                    &raw mut hint as *mut i8,
-                    size_of::<[i8; 220]>(),
-                    c"%s, height %s, offset %s".as_ptr().cast_mut(),
-                    MoldingKind::named(PlanRef::from_raw(item).text(c"type"))
-                        .label()
-                        .as_ptr()
-                        .cast_mut(),
-                    &raw mut height as *mut i8,
-                    &raw mut offset as *mut i8,
-                );
-                list_row(
-                    rows,
-                    text(pr, c"label".as_ptr().cast_mut()),
-                    &raw mut hint as *mut i8,
-                );
-            }
-            i += 1;
-        }
-    }
 }
 
 unsafe fn trim_columns(d: *mut TrimEditor) {
@@ -4848,90 +4809,383 @@ pub unsafe extern "C" fn molding_draw(a: V, b: V) -> bool {
     true
 }
 
-unsafe fn change_profile(
-    level: *mut Json,
-    room: *mut Room,
-    mut o: *mut Json,
-    index: i32,
-    pr: *mut Json,
-    all: bool,
-) -> bool {
-    if o.is_null() && !room.is_null() {
-        o = (*room).tag;
-    }
-    if (layer_locked(c"moldings".as_ptr().cast_mut()) as i32) != 0
-        || (item_locked(o) as i32) != 0
-        || ((o.is_null() || get(o, c"pts".as_ptr().cast_mut()).is_null())
-            && (layer_locked(c"rooms".as_ptr().cast_mut()) as i32) != 0)
-    {
-        return false;
-    }
-    let draft: *mut Json = if !o.is_null() {
-        null_mut::<Json>()
-    } else {
-        node(OBJECT)
-    };
-    let ok: bool =
-        replace_moldings(plan(), if !o.is_null() { o } else { draft }, index, pr, all) > 0;
-    if (ok as i32) != 0 && !draft.is_null() && !room.is_null() {
-        o = tag_of(plan(), level, room);
-        put(
-            o,
-            c"moldingList".as_ptr().cast_mut(),
-            copy(get(draft, c"moldingList".as_ptr().cast_mut())),
-        );
-    }
-    drop(draft);
-    if !ok || o.is_null() {
-        return false;
-    }
-    select_one(o);
-    changed(true);
-    return true;
+#[derive(Clone, Copy)]
+enum TrimPlace {
+    Row { group: &'static CStr, index: i32 },
+    EmptyRoom { center: V, active: Option<i32> },
 }
 
+impl TrimPlace {
+    fn room(drawing: PlanRef, room: &Room, active: Option<i32>) -> Option<Self> {
+        if room.tag.is_null() {
+            Some(Self::EmptyRoom {
+                center: room.label,
+                active,
+            })
+        } else {
+            Some(Self::Row {
+                group: c"roomTags",
+                index: drawing.field(c"roomTags").child_index(room.tag)?,
+            })
+        }
+    }
+
+    fn item(self, drawing: PlanRef) -> PlanRef {
+        match self {
+            Self::Row { group, index } => drawing.field(group).at(index),
+            Self::EmptyRoom { .. } => PlanRef::empty(),
+        }
+    }
+
+    fn group(self) -> &'static CStr {
+        match self {
+            Self::Row { group, .. } => group,
+            Self::EmptyRoom { .. } => c"roomTags",
+        }
+    }
+
+    fn path(self) -> bool {
+        self.group() == PATHS
+    }
+
+    fn editable(self, source: MoldingSource, visible: bool) -> bool {
+        let locks = source.drawing.field(c"layerLocks");
+        if locks.flag(c"moldings") || (!self.path() && locks.flag(c"rooms")) {
+            return false;
+        }
+        let item = self.item(source.drawing);
+        if matches!(self, Self::Row { .. }) && item.is_null() {
+            return false;
+        }
+        if visible
+            && !item_visible(
+                source.drawing,
+                self.group(),
+                item,
+                if self.path() { c"moldings" } else { c"rooms" },
+                false,
+            )
+        {
+            return false;
+        }
+        !group_locked(source.library, source.drawing, self.group(), item)
+    }
+
+    fn hit(drawing: PlanRef, level: PlanRef, hit: PaintHit) -> Option<Self> {
+        if !hit.owner.is_null() {
+            for group in [PATHS, c"roomTags"] {
+                let rows = drawing.field(group);
+                if let Some(index) = rows.child_index(hit.owner) {
+                    return rows
+                        .at(index)
+                        .is(c"levelId", level.id())
+                        .then_some(Self::Row { group, index });
+                }
+            }
+            return None;
+        }
+        let index = usize::try_from(hit.room).ok()?;
+        let graph = DetectedFaces::new(drawing, level.id());
+        Self::room(drawing, graph.rooms().get(index)?, None)
+    }
+
+    fn replacement(
+        self,
+        source: MoldingSource,
+        profile: PlanRef,
+        index: i32,
+        all: bool,
+        visible: bool,
+    ) -> Option<ProfileChange> {
+        if !self.editable(source, visible) {
+            return None;
+        }
+        let empty;
+        let owner = match self {
+            Self::EmptyRoom { .. } => {
+                empty = json::Owned::empty_object();
+                empty.view()
+            }
+            Self::Row { .. } => self.item(source.drawing),
+        };
+        let (key, items, _) = replace_profiles(source, owner, index, profile, all)?;
+        Some(ProfileChange {
+            target: self,
+            key,
+            items,
+        })
+    }
+}
+
+struct ProfileChange {
+    target: TrimPlace,
+    key: &'static CStr,
+    items: json::Owned,
+}
+impl ProfileChange {
+    /// # Safety
+    /// The editor owns the same drawing and room graph used to prepare
+    /// this change, without any intervening message dispatch.
+    unsafe fn install(self, level: &CStr) -> bool {
+        let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+        let mut target = match self.target {
+            TrimPlace::Row { group, index } => drawing.field(group).into_at(index),
+            TrimPlace::EmptyRoom {
+                active: Some(index),
+                ..
+            } => {
+                let Some(slot) =
+                    (unsafe { bind_room(app().faces.as_ptr(), index, level, &mut drawing) })
+                else {
+                    return false;
+                };
+                drawing.field(c"roomTags").into_at(slot)
+            }
+            TrimPlace::EmptyRoom {
+                center,
+                active: None,
+            } => {
+                let mut room = drawing.append_entity(c"roomTags", Some(level));
+                room.set_point(c"at", center);
+                room
+            }
+        };
+        if target.view().is_null() {
+            return false;
+        }
+        target.replace(self.key, self.items);
+        target.unset(c"moldings");
+        let owner = target.as_mut_ptr();
+        unsafe {
+            select_one(owner);
+            changed(true);
+        }
+        true
+    }
+}
+
+fn replacement_prompt(
+    source: MoldingSource,
+    place: TrimPlace,
+    profile: PlanRef,
+    selected: i32,
+) -> Option<ChoicePrompt> {
+    let item = place.item(source.drawing);
+    let owned;
+    let list = if place.path() {
+        item.field(c"items")
+    } else {
+        owned = source.room(item);
+        owned.view()
+    };
+    if list.count() == 0 {
+        return None;
+    }
+    let kind = MoldingKind::named(profile.text(c"kind"));
+    let mut entries = vec![ListChoice::new(
+        c"All profiles of the same type",
+        kind.label(),
+        0,
+        true,
+    )];
+    for (i, item) in list.children().enumerate() {
+        let label = source.profile(item.text(c"profile")).text(c"label");
+        let [height, offset] = [c"height", c"vOffset"].map(|key| {
+            CString::new(plan_length_text(source.drawing, item.num(key)).as_bytes())
+                .unwrap_or_default()
+        });
+        let hint = bounded_label(
+            &[
+                MoldingKind::named(item.text(c"type")).label(),
+                c", height ",
+                &height,
+                c", offset ",
+                &offset,
+            ],
+            219,
+        );
+        entries.push(ListChoice::new(label, &hint, (i + 1) as i32, true));
+    }
+    Some(ChoicePrompt::new(
+        wide_str!("Replace Moldings"),
+        entries,
+        selected,
+        wide_str!("Replace"),
+    ))
+}
+
+enum ReplaceTarget {
+    Path(DrawingRow, ViewMark),
+    Room(RoomTarget, i32),
+}
+
+impl ReplaceTarget {
+    fn capture(drawing: PlanRef, faces: FaceView, place: TrimPlace, room: i32) -> Option<Self> {
+        Some(if place.path() {
+            Self::Path(
+                DrawingRow::capture(drawing, PATHS, place.item(drawing).as_ptr().cast_mut())?,
+                ViewMark::capture(),
+            )
+        } else {
+            Self::Room(RoomTarget::capture(drawing, faces, room)?, room)
+        })
+    }
+
+    /// # Safety
+    /// Re-read live room data only on the owning editor thread after
+    /// dispatch has completed. No address from the old graph is followed.
+    unsafe fn resolve(self, drawing: PlanRef) -> Option<TrimPlace> {
+        match self {
+            Self::Path(row, view) if view.current() => Some(TrimPlace::Row {
+                group: PATHS,
+                index: row.locate(drawing)?,
+            }),
+            Self::Room(target, index) if unsafe { target.current() } => {
+                let graph = unsafe { FaceView::from_raw(app().faces.as_ptr()) };
+                TrimPlace::room(drawing, graph.room(index)?, Some(index))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// # Safety
+/// The editor owns the active drawing and scene configuration. Hit
+/// identities are compared against live rows before any dereference.
 #[no_mangle]
 pub unsafe extern "C" fn molding_hit(hit: PaintHit) -> bool {
-    if hit.molding < 1 || hit.level.is_null() {
+    if !editor_available() || hit.molding < 1 {
         return false;
     }
-    let pr: *mut Json = profile_by_id(
-        scene_library(),
-        text(app().tool_options.get(), c"profile".as_ptr().cast_mut()),
-    );
-    if pr.is_null() {
+    let (drawing, library, options) = unsafe {
+        (
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(app().tool_options.get()),
+        )
+    };
+    let source = MoldingSource::new(library, drawing);
+    let level = drawing.field(c"levels").resolve_child(hit.level);
+    let profile = source.profile(options.text(c"profile"));
+    if level.is_null() || profile.is_null() {
         return false;
     }
-    if !hit.owner.is_null() {
-        return change_profile(
-            hit.level,
-            null_mut::<Room>(),
-            hit.owner,
-            hit.molding - 1,
-            pr,
-            false,
-        );
-    }
-    if hit.room < 0 {
+    let Some(place) = TrimPlace::hit(drawing, level, hit) else {
         return false;
-    }
-    let mut f: Faces = detect(plan(), id(hit.level));
-    let ok: bool = (hit.room < f.n
-        && (change_profile(
-            hit.level,
-            f.room.offset(hit.room as isize),
-            null_mut::<Json>(),
-            hit.molding - 1,
-            pr,
-            false,
-        ) as i32)
-            != 0);
-    free_faces(&raw mut f);
-    return ok;
+    };
+    let Some(change) = place.replacement(source, profile, hit.molding - 1, false, false) else {
+        return false;
+    };
+    let level = level.id().to_owned();
+    unsafe { change.install(&level) }
 }
 
+struct ReplaceChoice {
+    target: ReplaceTarget,
+    profile: CString,
+    prompt: ChoicePrompt,
+}
+
+enum Replacement {
+    Ready(ProfileChange, CString),
+    Choose(ReplaceChoice),
+}
+
+fn replacement_at(
+    source: MoldingSource,
+    faces: FaceView,
+    level: PlanRef,
+    profile: PlanRef,
+    line: *mut Json,
+    pos: V,
+    choose: bool,
+) -> Result<Replacement, &'static [u16]> {
+    let no_hit: &[u16] = wide_str!("Click inside a room or on a molding path.");
+    if profile.is_null() || level.is_null() {
+        return Err(no_hit);
+    }
+    let room = if line.is_null() {
+        faces.room_at(pos)
+    } else {
+        -1
+    };
+    let place = if line.is_null() {
+        TrimPlace::room(source.drawing, faces.room(room).ok_or(no_hit)?, Some(room))
+            .ok_or(no_hit)?
+    } else {
+        let index = source
+            .drawing
+            .field(PATHS)
+            .child_index(line)
+            .ok_or(no_hit)?;
+        TrimPlace::Row {
+            group: PATHS,
+            index,
+        }
+    };
+    if !place.editable(source, true) {
+        return Err(wide_str!("Choose a visible, unlocked room or molding."));
+    }
+    let selected =
+        i32::from(place.path() && place.item(source.drawing).field(c"items").count() == 1);
+    if choose {
+        let target = ReplaceTarget::capture(source.drawing, faces, place, room).ok_or(no_hit)?;
+        let prompt = replacement_prompt(source, place, profile, selected)
+            .ok_or(wide_str!("This room or path has no moldings.").as_slice())?;
+        return Ok(Replacement::Choose(ReplaceChoice {
+            target,
+            profile: profile.id().to_owned(),
+            prompt,
+        }));
+    }
+    let change = place
+        .replacement(source, profile, selected - 1, selected == 0, true)
+        .ok_or(NO_MATCH)?;
+    Ok(Replacement::Ready(change, level.id().to_owned()))
+}
+
+const NO_MATCH: &[u16] =
+    wide_str!("No matching moldings need replacement. Shift-click to choose a profile.");
+
+/// # Safety
+/// Called on the active editor thread. The prompt holds copied choices,
+/// never a live room, item, level or profile borrow.
+unsafe fn choose_replacement(
+    choice: ReplaceChoice,
+) -> Result<Option<(ProfileChange, CString)>, &'static [u16]> {
+    let selected = unsafe { choice.prompt.show(null_mut()) };
+    if selected < 0 || !editor_available() || app().variant.get() != MOLD_REPLACE {
+        return Ok(None);
+    }
+    let (drawing, library, options, level) = unsafe {
+        (
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(app().tool_options.get()),
+            PlanRef::from_raw(floor_data()),
+        )
+    };
+    let Some(place) = (unsafe { choice.target.resolve(drawing) }) else {
+        return Ok(None);
+    };
+    if !options.is(c"profile", &choice.profile) || level.is_null() {
+        return Ok(None);
+    }
+    let source = MoldingSource::new(library, drawing);
+    let profile = source.profile(&choice.profile);
+    let change = place
+        .replacement(source, profile, selected - 1, selected == 0, true)
+        .ok_or(NO_MATCH)?;
+    Ok(Some((change, level.id().to_owned())))
+}
+
+/// # Safety
+/// Run with editor-thread access to the drawing, tools and status control.
 #[no_mangle]
 pub unsafe extern "C" fn molding_click(mut pos: V) -> bool {
+    if !editor_available() {
+        return false;
+    }
     if corner_tool() {
         if layer_locked(c"corner-trim".as_ptr().cast_mut()) {
             status();
@@ -4960,99 +5214,48 @@ pub unsafe extern "C" fn molding_click(mut pos: V) -> bool {
     if app().variant.get() != MOLD_REPLACE {
         return false;
     }
-    let pr: *mut Json = profile_by_id(
-        scene_library(),
-        text(app().tool_options.get(), c"profile".as_ptr().cast_mut()),
-    );
-    let mut o: *mut Json = pick_molding(pos);
-    let path: bool = (o != (null_mut::<c_void>() as *mut Json));
-    let r: i32 = if (path as i32) != 0 {
-        (-1i32)
-    } else {
-        room_at(app().faces.as_ptr(), pos)
-    };
-    if pr.is_null() || (!path && r < 0) {
-        if !app().status.get().is_null() {
-            SetWindowTextW(
-                app().status.get(),
-                wide_ptr!("Click inside a room or on a molding path."),
-            );
-        }
-        return true;
-    }
-    let room: *mut Room = (if (path as i32) != 0 {
-        null_mut::<Room>()
-    } else {
-        app().faces.get().room.offset(r as isize)
-    });
-    if !room.is_null() {
-        o = (*room).tag;
-    }
-    if (!room.is_null()
-        && (!object_visible(plan(), o, c"rooms".as_ptr().cast_mut(), false)
-            || (layer_locked(c"rooms".as_ptr().cast_mut()) as i32) != 0))
-        || (item_locked(o) as i32) != 0
-        || (layer_locked(c"moldings".as_ptr().cast_mut()) as i32) != 0
-    {
-        if !app().status.get().is_null() {
-            SetWindowTextW(
-                app().status.get(),
-                wide_ptr!("Choose a visible, unlocked room or molding."),
-            );
-        }
-        return true;
-    }
-    let mut k: i32 = if (path as i32) != 0 && count(get(o, c"items".as_ptr().cast_mut())) == 1 {
-        1
-    } else {
-        0
-    };
-    if keydown(16) {
-        let list: *mut Json = if (path as i32) != 0 {
-            copy(get(o, c"items".as_ptr().cast_mut()))
-        } else {
-            room_moldings(scene_library(), plan(), o)
-        };
-        if count(list) == 0 {
-            drop(list);
-            if !app().status.get().is_null() {
-                SetWindowTextW(
-                    app().status.get(),
-                    wide_ptr!("This room or path has no moldings."),
-                );
-            }
-            return true;
-        }
-        let rows: *mut Json = node(ARRAY);
-        list_row(
-            rows,
-            c"All profiles of the same type".as_ptr().cast_mut(),
-            MoldingKind::named(PlanRef::from_raw(pr).text(c"kind"))
-                .label()
-                .as_ptr()
-                .cast_mut(),
+    let choose = unsafe { keydown(16) };
+    let line = unsafe { pick_molding(pos) };
+    let next = unsafe {
+        let source = MoldingSource::new(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
         );
-        item_rows(rows, list);
-        k = ChoicePrompt::read(
-            wide_str!("Replace Moldings"),
-            PlanRef::from_raw(rows),
-            k,
-            wide_str!("Replace"),
+        let profile = source.profile(PlanRef::from_raw(app().tool_options.get()).text(c"profile"));
+        replacement_at(
+            source,
+            FaceView::from_raw(app().faces.as_ptr()),
+            PlanRef::from_raw(floor_data()),
+            profile,
+            line,
+            pos,
+            choose,
         )
-        .show(null_mut::<c_void>());
-        drop(list);
-        drop(rows);
+    };
+    let choice = next.and_then(|request| match request {
+        Replacement::Ready(change, level) => Ok(Some((change, level))),
+        Replacement::Choose(prompt) => unsafe { choose_replacement(prompt) },
+    });
+    let message = match choice {
+        Ok(Some((change, level))) => {
+            if unsafe { change.install(&level) } {
+                None
+            } else {
+                Some(NO_MATCH)
+            }
+        }
+        Ok(_) => None,
+        Err(message) => Some(message),
+    };
+    if let Some(message) = message {
+        let status = app().status.get();
+        if !status.is_null() {
+            unsafe {
+                SetWindowTextW(status, message.as_ptr().cast_mut());
+            }
+        }
     }
-    if k >= 0
-        && !change_profile(floor_data(), room, o, k - 1, pr, k == 0)
-        && !app().status.get().is_null()
-    {
-        SetWindowTextW(
-            app().status.get(),
-            wide_ptr!("No matching moldings need replacement. Shift-click to choose a profile."),
-        );
-    }
-    return true;
+    true
 }
 
 #[no_mangle]
