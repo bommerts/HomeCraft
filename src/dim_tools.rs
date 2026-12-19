@@ -532,7 +532,7 @@ fn hint(
     start: V,
     end: V,
     mouse: V,
-) -> Option<Vec<u16>> {
+) -> Option<[u16; 384]> {
     let first = !opts.field(c"a").is_null();
     let msg: &[u16] = match cmd {
         DIM_POINTS if !opts.field(c"b").is_null() => {
@@ -546,7 +546,7 @@ fn hint(
         DIM_ANGLE if first => wide_str!("Pick the second side of the angle."),
         DIM_ANGLE => wide_str!("Pick the first side of the angle."),
         DIM_TAPE if first || dragging || !opts.text(c"last").is_empty() => {
-            let mut msg = vec![0; 384];
+            let mut msg = [0; 384];
             if first || dragging {
                 let a = if first { opts.point(c"a") } else { start };
                 let b = if dragging {
@@ -572,20 +572,21 @@ fn hint(
         }
         _ => return None,
     };
-    Some(msg.to_vec())
+    let mut text = [0u16; 384];
+    let n = msg.len().min(text.len() - 1);
+    text[..n].copy_from_slice(&msg[..n]);
+    Some(text)
 }
 
 /// # Safety
-/// The active plan and tool settings are readable. The status bar
-/// borrows the returned message until the next hint on this thread.
-#[no_mangle]
-pub unsafe extern "C" fn dim_hint() -> *mut u16 {
-    thread_local! {static BUFFER:std::cell::Cell<[u16;384]>=const{std::cell::Cell::new([0;384])};}
+/// Read the active plan and tool settings on the editor thread. Return
+/// the text by value so a nested status update cannot replace it.
+pub unsafe fn current_dimension_hint() -> Option<[u16; 384]> {
     if !on_editor_thread() {
-        return null_mut();
+        return None;
     }
     let editor = app();
-    let Some(text) = hint(
+    hint(
         editor.variant.get(),
         unsafe { PlanRef::from_raw(plan()) },
         unsafe { PlanRef::from_raw(editor.tool_options.get()) },
@@ -593,12 +594,18 @@ pub unsafe extern "C" fn dim_hint() -> *mut u16 {
         editor.start.get(),
         editor.end.get(),
         editor.mouse.get(),
-    ) else {
+    )
+}
+
+/// # Safety
+/// The native status bar borrows the returned message until the next
+/// hint on the editor thread.
+#[no_mangle]
+pub unsafe extern "C" fn dim_hint() -> *mut u16 {
+    thread_local! {static BUFFER:std::cell::Cell<[u16;384]>=const{std::cell::Cell::new([0;384])};}
+    let Some(msg) = (unsafe { current_dimension_hint() }) else {
         return null_mut();
     };
-    let mut msg = [0u16; 384];
-    let n = text.len().min(msg.len() - 1);
-    msg[..n].copy_from_slice(&text[..n]);
     BUFFER.with(|buffer| {
         buffer.set(msg);
         buffer.as_ptr().cast()
@@ -797,135 +804,283 @@ pub unsafe extern "C" fn dim_key(key: i32) -> bool {
     true
 }
 
-unsafe fn removable_dimension(p: *mut Json, o: *mut Json, level: *mut i8, automatic: bool) -> bool {
-    if !is(o, c"levelId".as_ptr().cast_mut(), level)
-        || ((automatic as i32) != 0 && !flag(o, c"auto".as_ptr().cast_mut()))
-    {
+fn removable_dimension(p: PlanRef<'_>, item: PlanRef<'_>, level: &CStr, automatic: bool) -> bool {
+    if !item.is(c"levelId", level) || (automatic && !item.flag(c"auto")) {
         return false;
     }
-    let layer: *mut i8 = object_layer(p, o, dim_layer(p, o));
-    return !flag(get(p, c"layerLocks".as_ptr().cast_mut()), layer)
-        && ((automatic as i32) != 0 || (visible(p, layer, false) as i32) != 0);
+    let fallback = dimension_layer(p, item);
+    let layer = assigned_layer(p, c"dimensions", item, Some(fallback)).unwrap_or(fallback);
+    !p.field(c"layerLocks").flag(layer) && (automatic || layer_visible(p, layer, false))
 }
 
+fn removable_rows<'a>(
+    p: PlanRef<'a>,
+    level: &'a CStr,
+    automatic: bool,
+) -> impl Iterator<Item = (i32, PlanRef<'a>)> + 'a {
+    p.field(c"dimensions")
+        .children()
+        .enumerate()
+        .filter_map(move |(i, item)| {
+            removable_dimension(p, item, level, automatic).then_some((i as i32, item))
+        })
+}
+
+fn remove_rows(mut p: PlanEdit<'_>, indices: impl DoubleEndedIterator<Item = i32>) -> i32 {
+    let mut n = 0;
+    for index in indices.rev() {
+        clear_row_layer(&mut p, c"dimensions", index);
+        p.field(c"dimensions").remove(index);
+        n += 1;
+    }
+    n
+}
+
+/// A deletion confirmation applies to the specific visible rows that
+/// opened it. A new floor, edit or visibility change cancels that request.
+#[derive(PartialEq, Eq)]
+struct PendingDeletion {
+    mark: DrawingMark,
+    rows: Vec<(i32, *const Json, u64)>,
+}
+
+impl PendingDeletion {
+    fn capture(p: PlanRef<'_>, automatic: bool) -> Option<Self> {
+        let mark = DrawingMark::capture()?;
+        if !mark.matches(p) {
+            return None;
+        }
+        let level = p.field(c"levels").at(app().level.get()).id();
+        let rows: Vec<_> = removable_rows(p, level, automatic)
+            .map(|(index, row)| (index, row.as_ptr(), row.stamp(0)))
+            .collect();
+        (!rows.is_empty()).then_some(Self { mark, rows })
+    }
+
+    fn apply(self, plan: PlanEdit<'_>, automatic: bool) -> bool {
+        if Self::capture(plan.view(), automatic).as_ref() != Some(&self) {
+            return false;
+        }
+        remove_rows(plan, self.rows.into_iter().map(|(i, _, _)| i)) != 0
+    }
+}
+
+/// # Safety
+/// The active drawing must remain readable on its editor thread.
 #[no_mangle]
 pub unsafe extern "C" fn can_remove_dimensions(automatic: bool) -> bool {
-    let p: *mut Json = plan();
-    let list: *mut Json = get(p, c"dimensions".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(list) {
-            if removable_dimension(p, at(list, i), level_id(), automatic) {
-                return true;
-            }
-            i += 1;
-        }
+    if !on_editor_thread() {
+        return false;
     }
-    return false;
+    let p = unsafe { PlanRef::from_raw(plan()) };
+    let level = p.field(c"levels").at(app().level.get()).id();
+    removable_rows(p, level, automatic).next().is_some()
 }
 
+/// # Safety
+/// The drawing is editable and the terminated level name may point
+/// into it. Resolve all matching indices before releasing any rows.
 #[no_mangle]
 pub unsafe extern "C" fn remove_dimensions(p: *mut Json, level: *mut i8, automatic: bool) -> i32 {
-    let list: *mut Json = get(p, c"dimensions".as_ptr().cast_mut());
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = count(list) - 1;
-        'cycle1: while i >= 0 {
-            {
-                let o: *mut Json = at(list, i);
-                if !removable_dimension(p, o, level, automatic) {
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
-                }
-                clear_layer(p, o);
-                remove_at(list, i);
-                n += 1;
-            }
-            i -= 1;
+    if level.is_null() {
+        return 0;
+    }
+    let indices: Vec<_> =
+        unsafe { removable_rows(PlanRef::from_raw(p), CStr::from_ptr(level), automatic) }
+            .map(|(i, _)| i)
+            .collect();
+    remove_rows(unsafe { PlanEdit::from_raw(p) }, indices.into_iter())
+}
+
+unsafe fn selected_rooms() -> Option<json::Owned> {
+    let faces = unsafe { FaceView::from_raw(app().faces.as_ptr()) };
+    let tags = unsafe { PlanRef::from_raw(plan()) }.field(c"roomTags");
+    let mut locations = json::Owned::empty_array();
+    let add = |locations: &mut json::Owned, r: &Room| {
+        let mut point = owned_point(r.label);
+        point
+            .edit()
+            .set_text(c"room", tags.resolve_child(r.tag).id());
+        locations.edit().append_owned(point);
+    };
+    for (i, r) in faces.rooms().iter().enumerate() {
+        if unsafe { room_selected(i as i32) } {
+            add(&mut locations, r);
         }
     }
-    return n;
+    if locations.view().count() == 0 {
+        let i = faces.room_at(app().mouse.get());
+        add(&mut locations, faces.room(i)?);
+    }
+    Some(locations)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dim_command(cmd: i32) -> bool {
+    if !on_editor_thread() {
+        return false;
+    }
     if dim_tool(cmd) {
-        start_variant(DIMENSION, cmd, node(OBJECT));
-    } else if cmd == DIM_AUTO_INSIDE || cmd == DIM_AUTO_ROOM {
-        let mut where_: *mut Json = null_mut::<Json>();
-        if cmd == DIM_AUTO_ROOM {
-            where_ = node(ARRAY);
-            {
-                let mut i: i32 = 0;
-                while i < app().faces.get().n {
-                    {
-                        let r: *mut Room = app().faces.get().room.offset(i as isize);
-                        if room_selected(i) {
-                            setstr(
-                                push(where_, point((*r).label)),
-                                c"room".as_ptr().cast_mut(),
-                                id((*r).tag),
-                            );
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            if count(where_) == 0 {
-                let i: i32 = room_at(app().faces.as_ptr(), app().mouse.get());
-                if i < 0 {
-                    drop(where_);
-                    notice(wide_ptr!("Select a room or point inside one first."));
-                    return true;
-                }
-                let r: *mut Room = app().faces.get().room.offset(i as isize);
-                setstr(
-                    push(where_, point((*r).label)),
-                    c"room".as_ptr().cast_mut(),
-                    id((*r).tag),
-                );
-            }
-        }
-        let n: i32 = auto_dimensions(plan(), level_id(), true, where_);
-        drop(where_);
-        if n >= 0 {
-            select_one(null_mut::<Json>());
-            changed(true);
+        unsafe { start_variant(DIMENSION, cmd, json::Owned::empty_object().into_raw()) };
+    } else if matches!(cmd, DIM_AUTO_INSIDE | DIM_AUTO_ROOM) {
+        let mut locations = if cmd == DIM_AUTO_ROOM {
+            let Some(rooms) = (unsafe { selected_rooms() }) else {
+                unsafe { notice(wide_ptr!("Select a room or point inside one first.")) };
+                return true;
+            };
+            Some(rooms)
         } else {
-            notice(wide_ptr!(
-                "This floor is too complex for automatic dimensions."
-            ));
+            None
+        };
+        let target = locations
+            .as_mut()
+            .map_or(null_mut(), json::Owned::as_mut_ptr);
+        let n = unsafe { auto_dimensions(plan(), level_id(), true, target) };
+        if n >= 0 {
+            unsafe {
+                select_one(null_mut());
+                changed(true);
+            }
+        } else {
+            unsafe {
+                notice(wide_ptr!(
+                    "This floor is too complex for automatic dimensions."
+                ))
+            };
         }
-    } else if cmd == DIM_DELETE_AUTO || cmd == DIM_DELETE_SHOWN {
-        if !can_remove_dimensions(cmd == DIM_DELETE_AUTO) {
+    } else if matches!(cmd, DIM_DELETE_AUTO | DIM_DELETE_SHOWN) {
+        let automatic = cmd == DIM_DELETE_AUTO;
+        let Some(pending) =
+            PendingDeletion::capture(unsafe { PlanRef::from_raw(plan()) }, automatic)
+        else {
+            return true;
+        };
+        if !automatic
+            && unsafe {
+                native_prompt(app().main.get(),
+            wide_ptr!("Delete the visible dimensions on this floor? Dimensions on hidden or locked layers will be kept."),
+            wide_ptr!("Delete Dimensions"),1|48)
+            } != 1
+        {
             return true;
         }
-        if   cmd == DIM_DELETE_SHOWN  &&  native_prompt( app().main.get(), wide_ptr!("Delete the visible dimensions on this floor? Dimensions on hidden or locked layers will be kept."), wide_ptr!("Delete Dimensions"),  (1 | 48) as u32 ) != 1   {
-return true;
-}
-        select_one(null_mut::<Json>());
-        if remove_dimensions(plan(), level_id(), cmd == DIM_DELETE_AUTO) != 0 {
-            changed(true);
+        if pending.apply(unsafe { PlanEdit::from_raw(plan()) }, automatic) {
+            unsafe {
+                select_one(null_mut());
+                changed(true);
+            }
         } else {
-            update_ui();
+            unsafe { update_ui() };
         }
     } else if cmd == DIM_TEMP {
-        setbool(
-            app().prefs.get(),
-            c"temporaryDimensions".as_ptr().cast_mut(),
-            !option(
-                app().prefs.get(),
-                c"temporaryDimensions".as_ptr().cast_mut(),
-                true,
-            ),
-        );
-        preferences_save();
-        update_ui();
-        redraw();
+        let mut prefs = unsafe { PlanEdit::from_raw(app().prefs.get()) };
+        let enabled = !prefs.view().option(c"temporaryDimensions", true);
+        prefs.set_flag(c"temporaryDimensions", enabled);
+        unsafe {
+            preferences_save();
+            update_ui();
+            redraw();
+        }
     } else {
-        return dim_edit_command(cmd);
+        return unsafe { dim_edit_command(cmd) };
     }
-    return true;
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_or_changed_rows_invalidate_a_delete_confirmation() {
+        with_test_editor(|| {
+            let mut drawing=json::Owned::from_bytes(br#"{
+                "levels":[{"id":"L"}],
+                "dimensions":[{"id":"first","levelId":"L"},{"id":"second","levelId":"L","auto":true},
+                    {"id":"elsewhere","levelId":"other"}],"layerLocks":{}
+            }"#).unwrap();
+            let editor = app();
+            let doc = Document {
+                plan: drawing.as_mut_ptr(),
+                ..editor.doc.get()
+            };
+            let _restore = TemporaryCell::new(&editor.doc, doc);
+            let _floor = TemporaryCell::new(&editor.level, 0);
+            let pending = PendingDeletion::capture(drawing.view(), false).unwrap();
+            drawing
+                .edit()
+                .field(c"dimensions")
+                .at(0)
+                .set_number(c"offset", 13.);
+            assert!(!pending.apply(drawing.edit(), false));
+            let pending = PendingDeletion::capture(drawing.view(), false).unwrap();
+            drawing
+                .edit()
+                .field(c"layerLocks")
+                .set_flag(c"dimensions-auto", true);
+            assert!(!pending.apply(drawing.edit(), false));
+            assert!(PendingDeletion::capture(drawing.view(), true).is_none());
+            let pending = PendingDeletion::capture(drawing.view(), false).unwrap();
+            drawing.edit().append_entity(c"dimensions", Some(c"L"));
+            assert!(!pending.apply(drawing.edit(), false));
+            assert_eq!(drawing.view().field(c"dimensions").count(), 4);
+            let pending = PendingDeletion::capture(drawing.view(), false).unwrap();
+            assert!(pending.apply(drawing.edit(), false));
+            let kept = drawing.view().field(c"dimensions");
+            assert_eq!(kept.count(), 2);
+            assert_eq!(kept.at(0).id(), c"second");
+            assert_eq!(kept.at(1).id(), c"elsewhere");
+        });
+    }
+
+    #[test]
+    fn stored_picks_keep_the_reference_taken_before_ctrl_changed() {
+        let graph = DetectedFaces::new(PlanRef::empty(), c"floor");
+        let mut options = json::Owned::from_bytes(
+            br#"{
+            "a":{"x":1,"y":2,"anchor":{"k":"open","o":"door"}},
+            "b":{"x":51,"y":2},"c":{"x":25,"y":26}
+        }"#,
+        )
+        .unwrap();
+        let absent = PlanRef::empty();
+        let tool = DimensionTool {
+            lib: absent,
+            drawing: absent,
+            level: c"floor",
+            options: options.view(),
+            prefs: absent,
+            faces: FaceView::detected(&graph),
+            zoom: 1.,
+            snapping: false,
+        };
+        let line = tool.pair(v(5., 30.)).unwrap();
+        let angle = tool.angle(v(40., 75.)).unwrap();
+        assert!(tool
+            .saved_pick(v(3., 5.), c"a")
+            .view()
+            .field(c"anchor")
+            .is_null());
+        options.edit().unset(c"a");
+        for row in [line, angle] {
+            assert_eq!(row.view().field(c"anchors").at(0).text(c"o"), c"door");
+            assert_eq!(row.view().point(c"a").x, 1.);
+        }
+    }
+
+    #[test]
+    fn entity_insertions_keep_the_original_collection_on_invalid_input() {
+        let mut plan = json::Owned::from_bytes(br#"{"dimensions":{"old":3}}"#).unwrap();
+        let before = plan.view().stamp(0);
+        assert!(insert_dimensions(plan.edit(), c"L", vec![json::Owned::empty_object()]).is_empty());
+        assert_eq!(plan.view().stamp(0), before);
+        plan.edit().unset(c"dimensions");
+        let rows = (0..3).map(|_| json::Owned::empty_object()).collect();
+        assert_eq!(insert_dimensions(plan.edit(), c"L", rows), 0..3);
+        let list = plan.view().field(c"dimensions");
+        assert!(list
+            .children()
+            .all(|r| !r.id().is_empty() && r.is(c"levelId", c"L")));
+        assert_ne!(list.at(0).id(), list.at(1).id());
+    }
 }

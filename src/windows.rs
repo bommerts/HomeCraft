@@ -963,11 +963,13 @@ pub unsafe extern "C" fn status() {
             })
         };
     }
-    if app().view.get() == PLAN_VIEW && (dim_tool(app().variant.get()) as i32) != 0 {
-        let detail: *mut u16 = dim_hint();
-        if !detail.is_null() {
-            hint = detail;
-        }
+    let dimension_hint = if app().view.get() == PLAN_VIEW && dim_tool(app().variant.get()) {
+        unsafe { current_dimension_hint() }
+    } else {
+        None
+    };
+    if let Some(detail) = dimension_hint.as_ref() {
+        hint = detail.as_ptr().cast_mut();
     }
     if app().view.get() == PLAN_VIEW
         && app().tool.get() == SELECT_TOOL

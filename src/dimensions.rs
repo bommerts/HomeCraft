@@ -244,23 +244,29 @@ pub unsafe extern "C" fn dim_remove(d: *mut Json, index: i32) -> bool {
     remove_dimension_position(&mut PlanEdit::from_raw(d), index)
 }
 
+pub(crate) fn dimension_layer<'a>(drawing: PlanRef<'a>, dim: PlanRef<'a>) -> &'a std::ffi::CStr {
+    let layer = dim.text(c"layer");
+    if !layer.is_empty() {
+        return layer;
+    }
+    if dim.flag(c"auto") {
+        return c"dimensions-auto";
+    }
+    let fallback = drawing.settings().field(c"dimStyle").text(c"layer");
+    if fallback.is_empty() {
+        c"dimensions"
+    } else {
+        fallback
+    }
+}
+
+/// # Safety
+/// Both inputs stay readable until the caller has finished with the name.
 #[no_mangle]
 pub unsafe extern "C" fn dim_layer(p: *mut Json, d: *mut Json) -> *mut i8 {
-    if (*text(d, c"layer".as_ptr().cast_mut())) != 0 {
-        return text(d, c"layer".as_ptr().cast_mut());
-    }
-    if flag(d, c"auto".as_ptr().cast_mut()) {
-        return c"dimensions-auto".as_ptr().cast_mut();
-    }
-    let layer: *mut i8 = text(
-        get(settings(p), c"dimStyle".as_ptr().cast_mut()),
-        c"layer".as_ptr().cast_mut(),
-    );
-    return if (*layer as i32) != 0 {
-        layer
-    } else {
-        c"dimensions".as_ptr().cast_mut()
-    };
+    unsafe { dimension_layer(PlanRef::from_raw(p), PlanRef::from_raw(d)) }
+        .as_ptr()
+        .cast_mut()
 }
 
 pub(crate) fn dimension_defaults(lib: PlanRef<'_>, plan: PlanRef<'_>) -> json::Owned {
