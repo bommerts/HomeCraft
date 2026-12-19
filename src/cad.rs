@@ -1285,9 +1285,8 @@ pub unsafe extern "C" fn cad_layer_choices(current: *mut i8) -> *mut Json {
     return rows;
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn cad_default_fields(out: *mut Setting, layers: *mut Json) -> i32 {
-    let mut f: [Setting; 12] = [
+pub(crate) fn cad_defaults(layers: PlanRef<'_>) -> [Setting; 12] {
+    [
         Setting {
             page: wide_ptr!("CAD"),
             path: c"cadDefaults.layer".as_ptr().cast_mut(),
@@ -1297,7 +1296,7 @@ pub unsafe extern "C" fn cad_default_fields(out: *mut Setting, layers: *mut Json
             min: 0.0f64,
             max: 0.0f64,
             options: c"cad".as_ptr().cast_mut(),
-            items: layers,
+            items: layers.as_ptr().cast_mut(),
         },
         Setting {
             page: wide_ptr!("CAD"),
@@ -1407,13 +1406,23 @@ pub unsafe extern "C" fn cad_default_fields(out: *mut Setting, layers: *mut Json
             max: 12000.0f64,
             ..Default::default()
         },
-    ];
-    memcpy(
-        out as *mut c_void,
-        (&raw mut f as *mut Setting) as *mut c_void,
-        size_of::<[Setting; 12]>(),
-    );
-    return ((size_of::<[Setting; 12]>() / size_of::<Setting>()) as i32);
+    ]
+}
+
+/// # Safety
+/// Provide space for twelve settings and keep the layer list readable
+/// while the caller uses the returned field descriptors.
+#[no_mangle]
+pub unsafe extern "C" fn cad_default_fields(out: *mut Setting, layers: *mut Json) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let fields = cad_defaults(unsafe { PlanRef::from_raw(layers) });
+    // SAFETY: one copy to the caller's separate twelve-setting buffer.
+    unsafe {
+        out.copy_from_nonoverlapping(fields.as_ptr(), fields.len());
+    }
+    fields.len() as i32
 }
 
 fn cad_heading(d: V) -> f64 {

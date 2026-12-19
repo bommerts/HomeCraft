@@ -695,6 +695,14 @@ impl<'a> PlanEdit<'a> {
         unsafe { unset(self.root, name.as_ptr().cast_mut()) }
     }
 
+    pub(crate) fn merge_from(&mut self, source: PlanRef<'_>) {
+        if source.kind() == OBJECT && self.view().kind() == OBJECT {
+            if let Some(fields) = source.duplicate() {
+                self.merge(fields);
+            }
+        }
+    }
+
     fn merge(&mut self, mut source: Owned) {
         for index in 0..source.node().slots().len() {
             let Some(item) = source.take_child(index) else {

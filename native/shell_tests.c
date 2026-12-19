@@ -5424,13 +5424,32 @@ static void light_commands(void) {
     command(NEW_PLAN);
     check_ui_idle();
 }
+static HWND active_device_table;
 static int choose_track(HWND h) {
     CHECK(!child_shown(GetDlgItem(h, 12)));
+    HWND parent = active_device_table, parent_grid = GetDlgItem(parent, 10);
+    int row = ListView_GetNextItem(parent_grid, -1, LVNI_SELECTED);
+    LVITEMW before = {.mask = LVIF_PARAM, .iItem = row}, after = before;
+    CHECK(row >= 0 && ListView_GetItem(parent_grid, &before));
+    // A second command must not reset the parent while the picker is open.
+    SendMessageW(parent, WM_COMMAND, 14, (LPARAM)GetDlgItem(parent, 14));
+    CHECK(ListView_GetItem(parent_grid, &after) && after.lParam == before.lParam);
+    HWND grid = GetDlgItem(h, 10);
+    LVITEMW old = {.mask = LVIF_PARAM, .iItem = 0}, current = old;
+    CHECK(ListView_GetItem(grid, &old));
     CHECK(SetDlgItemTextW(h, 11, L"not a lighting device qqq"));
     CHECK(!IsWindowEnabled(GetDlgItem(h, IDOK)) && !ListView_GetItemCount(GetDlgItem(h, 10)));
     CHECK(SetDlgItemTextW(h, 11, L"track"));
     CHECK(IsWindowEnabled(GetDlgItem(h, IDOK)) &&
           grid_row(h, L"Library object", L"Track Light (3 heads)") == 0);
+    CHECK(ListView_GetItem(grid, &current) && current.lParam != old.lParam);
+    CHECK(ListView_SetItem(grid, &old));
+    NMLISTVIEW changed = {.hdr = {grid, 10, LVN_ITEMCHANGED}, .iItem = 0, .uNewState = LVIS_SELECTED};
+    SendMessageW(h, WM_NOTIFY, 10, (LPARAM)&changed);
+    CHECK(!IsWindowEnabled(GetDlgItem(h, IDOK)));
+    CHECK(ListView_SetItem(grid, &current));
+    SendMessageW(h, WM_NOTIFY, 10, (LPARAM)&changed);
+    CHECK(IsWindowEnabled(GetDlgItem(h, IDOK)));
     paint_control(h, 15);
     return IDOK;
 }
@@ -5458,7 +5477,9 @@ static int device_table(HWND h) {
     grid_click(h, row, L"Tool");
     dialog_press(h, 14);
     CHECK(grid_row(h, L"Library object", L"Flush Mount Light") == row);
+    active_device_table = h;
     child_click(grid, row, true);
+    active_device_table = NULL;
     CHECK(grid_row(h, L"Library object", L"Track Light (3 heads)") == row);
     paint_control(h, 15);
     dialog_press(h, 13);

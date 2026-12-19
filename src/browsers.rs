@@ -853,15 +853,11 @@ fn row_tag(generation: u32, index: usize) -> Option<i64> {
     if index >= PANEL_ROWS {
         return None;
     }
-    Some((i64::from(generation) << 32) | (index as i64 + 1))
+    control_tag(generation, index)
 }
 
 fn row_index(tag: i64, generation: u32, len: usize) -> Option<usize> {
-    if (tag as u64 >> 32) as u32 != generation {
-        return None;
-    }
-    let index = (tag as u32 as usize).checked_sub(1)?;
-    (index < len.min(PANEL_ROWS)).then_some(index)
+    control_index(tag, generation, len.min(PANEL_ROWS))
 }
 
 #[derive(Clone, Copy)]
@@ -7734,17 +7730,9 @@ unsafe fn catalog_picture(item: *mut Json, source: AssetSource, size: i32) -> Op
 }
 
 unsafe fn catalog_row(c: &CatalogPane, index: i32) -> RowSnapshot {
-    let mut item = tagLVITEMW {
-        mask: 4,
-        iItem: index,
-        ..Default::default()
-    };
-    // SAFETY: LVM_GETITEMW writes the numeric lParam to a local item.
-    // Acquire an owning reference only after validating its generation.
-    if index < 0 || unsafe { SendMessageW(c.list, 4096 + 75, 0, &raw mut item as i64) } == 0 {
-        return RowSnapshot::default();
-    }
-    c.snapshot(item.lParam)
+    // SAFETY: the pane owns the list. Resolve the result only after the
+    // synchronous message returns and its generation can be checked.
+    unsafe { list_item_tag(c.list, index) }.map_or_else(RowSnapshot::default, |tag| c.snapshot(tag))
 }
 
 unsafe fn catalog_image(b: *mut Browser, index: i32, render: bool) -> i32 {

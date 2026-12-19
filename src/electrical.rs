@@ -53,246 +53,194 @@ pub unsafe extern "C" fn device_defaults(p: *mut Json, o: *mut Json, key: *mut i
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn device_fits_slot(it: *mut Json, slot: *mut i8) -> bool {
-    if it.is_null()
-        || (*slot) == 0
-        || (is(
-            it,
-            c"id".as_ptr().cast_mut(),
-            c"el-added-light".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
+use std::ffi::{CStr, CString};
+
+pub(crate) fn compatible_device(item: PlanRef<'_>, slot: &CStr) -> bool {
+    if item.is_null() || slot.is_empty() || item.is(c"id", c"el-added-light") {
         return false;
     }
-    let m: *mut Json = get(it, c"electrical".as_ptr().cast_mut());
-    let wall: bool = is(
-        it,
-        c"mount".as_ptr().cast_mut(),
-        c"wall".as_ptr().cast_mut(),
-    );
-    let ceiling: bool = is(
-        it,
-        c"mount".as_ptr().cast_mut(),
-        c"ceiling".as_ptr().cast_mut(),
-    );
-    if strncmp(slot, c"light".as_ptr().cast_mut(), 5usize) == 0 {
-        if count(get(it, c"lights".as_ptr().cast_mut())) == 0
-            || (m.is_null()
-                && _strnicmp(
-                    text(it, c"category".as_ptr().cast_mut()),
-                    c"lighting".as_ptr().cast_mut(),
-                    8usize,
-                ) != 0)
+    let meta = item.field(c"electrical");
+    let wall = item.is(c"mount", c"wall");
+    let ceiling = item.is(c"mount", c"ceiling");
+    let slot = slot.to_bytes();
+    if slot.starts_with(b"light") {
+        let lighting = item
+            .text(c"category")
+            .to_bytes()
+            .get(..8)
+            .is_some_and(|name| name.eq_ignore_ascii_case(b"lighting"));
+        if item.field(c"lights").count() == 0 || (meta.is_null() && !lighting) {
+            return false;
+        }
+        return match slot {
+            b"lightCeiling" | b"lightSink" => ceiling,
+            b"lightWall" | b"lightExterior" => wall,
+            b"lightPath" => !wall && !ceiling,
+            _ => false,
+        };
+    }
+    if slot.starts_with(b"switch") {
+        return meta.is(c"kind", c"switch")
+            || (wall
+                && meta.is(c"kind", c"device")
+                && matches!(item.id().to_bytes(), b"el-thermostat" | b"el-doorbell"));
+    }
+    if slot == b"outletFloor" {
+        return meta.is(c"kind", c"outlet") && item.is(c"mount", c"floor");
+    }
+    slot.starts_with(b"outlet")
+        && wall
+        && matches!(meta.text(c"kind").to_bytes(), b"outlet" | b"jack")
+}
+
+/// # Safety
+/// Supply a readable item and a terminated slot key, or null.
+#[no_mangle]
+pub unsafe extern "C" fn device_fits_slot(item: *mut Json, slot: *mut i8) -> bool {
+    !slot.is_null() && unsafe { compatible_device(PlanRef::from_raw(item), CStr::from_ptr(slot)) }
+}
+
+/// Copy the allowed properties before changing any part of a configuration.
+/// Native callers may have supplied the old `libraryProps` entry as input.
+pub(crate) struct DeviceDefault {
+    slot: CString,
+    id: CString,
+    props: Option<json::Owned>,
+}
+
+impl DeviceDefault {
+    pub(crate) fn new(slot: &CStr, item: PlanRef<'_>, props: PlanRef<'_>) -> Option<Self> {
+        if !compatible_device(item, slot) {
+            return None;
+        }
+        let props = if props.is_null() {
+            None
+        } else {
+            let mut saved = json::Owned::empty_object();
+            for name in [
+                c"lumens",
+                c"kelvin",
+                c"autoType",
+                c"lightSources",
+                c"brightness",
+            ] {
+                saved.edit().copy_field(props, name);
+            }
+            Some(saved)
+        };
+        Some(Self {
+            slot: slot.into(),
+            id: item.id().into(),
+            props,
+        })
+    }
+
+    pub(crate) fn apply(self, mut cfg: PlanEdit<'_>) -> bool {
+        if cfg.view().kind() != OBJECT {
+            return false;
+        }
+        let fields = [c"library", c"libraryProps"];
+        if !fields
+            .iter()
+            .all(|key| matches!(cfg.view().field(key).kind(), NIL | OBJECT))
         {
             return false;
         }
-        if strcmp(slot, c"lightCeiling".as_ptr().cast_mut()) == 0
-            || strcmp(slot, c"lightSink".as_ptr().cast_mut()) == 0
-        {
-            return ceiling;
+        for key in fields {
+            if cfg.view().field(key).kind() == NIL {
+                cfg.replace_object(key);
+            }
         }
-        if strcmp(slot, c"lightWall".as_ptr().cast_mut()) == 0
-            || strcmp(slot, c"lightExterior".as_ptr().cast_mut()) == 0
-        {
-            return wall;
+        let mut library = cfg.field(c"library");
+        let changed = !library.view().is(&self.slot, &self.id);
+        library.set_text(&self.slot, &self.id);
+        let mut properties = cfg.field(c"libraryProps");
+        match self.props {
+            Some(saved) if saved.view().count() > 0 => properties.replace(&self.slot, saved),
+            Some(_) => properties.unset(&self.slot),
+            None if changed => properties.unset(&self.slot),
+            None => {}
         }
-        return strcmp(slot, c"lightPath".as_ptr().cast_mut()) == 0 && !wall && !ceiling;
+        true
     }
-    if strncmp(slot, c"switch".as_ptr().cast_mut(), 6usize) == 0 {
-        return (is(
-            m,
-            c"kind".as_ptr().cast_mut(),
-            c"switch".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            || ((wall as i32) != 0
-                && (is(
-                    m,
-                    c"kind".as_ptr().cast_mut(),
-                    c"device".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                && ((is(
-                    it,
-                    c"id".as_ptr().cast_mut(),
-                    c"el-thermostat".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                    || (is(
-                        it,
-                        c"id".as_ptr().cast_mut(),
-                        c"el-doorbell".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0));
-    }
-    if strcmp(slot, c"outletFloor".as_ptr().cast_mut()) == 0 {
-        return (is(
-            m,
-            c"kind".as_ptr().cast_mut(),
-            c"outlet".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            && (is(
-                it,
-                c"mount".as_ptr().cast_mut(),
-                c"floor".as_ptr().cast_mut(),
-            ) as i32)
-                != 0;
-    }
-    return strncmp(slot, c"outlet".as_ptr().cast_mut(), 6usize) == 0
-        && (wall as i32) != 0
-        && ((is(
-            m,
-            c"kind".as_ptr().cast_mut(),
-            c"outlet".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            || (is(m, c"kind".as_ptr().cast_mut(), c"jack".as_ptr().cast_mut()) as i32) != 0);
 }
 
+/// # Safety
+/// The configuration must be editable. The key is terminated, and the
+/// item and optional properties must be readable until copied.
 #[no_mangle]
 pub unsafe extern "C" fn select_device_default(
     cfg: *mut Json,
     key: *mut i8,
-    it: *mut Json,
+    item: *mut Json,
     props: *mut Json,
 ) -> bool {
-    if cfg.is_null() || !device_fits_slot(it, key) {
+    if cfg.is_null() || key.is_null() {
         return false;
     }
-    let library: *mut Json = ensure(cfg, c"library".as_ptr().cast_mut(), OBJECT);
-    let properties: *mut Json = ensure(cfg, c"libraryProps".as_ptr().cast_mut(), OBJECT);
-    if library.is_null() || properties.is_null() {
-        return false;
-    }
-    let different: bool = !is(library, key, id(it));
-    setstr(library, key, id(it));
-    if !props.is_null() {
-        let saved: *mut Json = node(OBJECT);
-        let mut names: [*mut i8; 5] = [
-            c"lumens".as_ptr().cast_mut(),
-            c"kelvin".as_ptr().cast_mut(),
-            c"autoType".as_ptr().cast_mut(),
-            c"lightSources".as_ptr().cast_mut(),
-            c"brightness".as_ptr().cast_mut(),
-        ];
-        {
-            let mut j: i32 = 0;
-            while (j < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-                {
-                    let name: *mut i8 = names[j as usize];
-                    if !get(props, name).is_null() {
-                        put(saved, name, copy(get(props, name)));
-                    }
-                }
-                j += 1;
-            }
-        }
-        if count(saved) != 0 {
-            put(properties, key, saved);
-        } else {
-            drop(saved);
-            unset(properties, key);
-        }
-    } else if different {
-        unset(properties, key);
-    }
-    return true;
+    // SAFETY: the snapshot releases all input borrows before the edit.
+    let choice = unsafe {
+        DeviceDefault::new(
+            CStr::from_ptr(key),
+            PlanRef::from_raw(item),
+            PlanRef::from_raw(props),
+        )
+    };
+    choice.is_some_and(|selection| selection.apply(unsafe { PlanEdit::from_raw(cfg) }))
 }
 
+fn device_role(item: PlanRef<'_>, exterior: bool) -> Option<&'static CStr> {
+    let meta = item.field(c"electrical");
+    if item.is_null() || item.is(c"id", c"el-added-light") {
+        return None;
+    }
+    match meta.text(c"kind").to_bytes() {
+        b"switch" => Some(if exterior {
+            c"switchExterior"
+        } else {
+            c"switch"
+        }),
+        b"outlet" | b"jack" => {
+            if item.is(c"mount", c"floor") {
+                return Some(c"outletFloor");
+            }
+            if !item.is(c"mount", c"wall") {
+                return None;
+            }
+            if !meta.field(c"circuit").is_null() {
+                return Some(c"outlet220");
+            }
+            if exterior {
+                return Some(c"outletExterior");
+            }
+            let id = item.id().to_bytes();
+            let gfci = id.windows(4).any(|p| p == b"gfci") || id.windows(3).any(|p| p == b"gfi");
+            Some(if gfci { c"outletGfci" } else { c"outlet110" })
+        }
+        _ => {
+            let key = match item.text(c"mount").to_bytes() {
+                b"ceiling" => c"lightCeiling",
+                b"wall" if exterior => c"lightExterior",
+                b"wall" => c"lightWall",
+                _ => c"lightPath",
+            };
+            compatible_device(item, key).then_some(key)
+        }
+    }
+}
+
+/// # Safety
+/// On the editor thread supply a readable object or null. A non-null
+/// result is a constant slot name and must never be written or freed.
 #[no_mangle]
 pub unsafe extern "C" fn device_slot(o: *mut Json, exterior: bool) -> *mut i8 {
-    let m: *mut Json = device_meta(o);
-    let it: *mut Json = definition(scene_library(), o);
-    if it.is_null()
-        || (is(
-            o,
-            c"catalogId".as_ptr().cast_mut(),
-            c"el-added-light".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        return null_mut::<i8>();
+    let object = unsafe { PlanRef::from_raw(o) };
+    if object.is(c"catalogId", c"el-added-light") {
+        return null_mut();
     }
-    if is(
-        m,
-        c"kind".as_ptr().cast_mut(),
-        c"switch".as_ptr().cast_mut(),
-    ) {
-        return if (exterior as i32) != 0 {
-            c"switchExterior".as_ptr().cast_mut()
-        } else {
-            c"switch".as_ptr().cast_mut()
-        };
-    }
-    if (is(
-        m,
-        c"kind".as_ptr().cast_mut(),
-        c"outlet".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (is(m, c"kind".as_ptr().cast_mut(), c"jack".as_ptr().cast_mut()) as i32) != 0
-    {
-        if is(
-            it,
-            c"mount".as_ptr().cast_mut(),
-            c"floor".as_ptr().cast_mut(),
-        ) {
-            return c"outletFloor".as_ptr().cast_mut();
-        }
-        if !is(
-            it,
-            c"mount".as_ptr().cast_mut(),
-            c"wall".as_ptr().cast_mut(),
-        ) {
-            return null_mut::<i8>();
-        }
-        if !get(m, c"circuit".as_ptr().cast_mut()).is_null() {
-            return c"outlet220".as_ptr().cast_mut();
-        }
-        if exterior {
-            return c"outletExterior".as_ptr().cast_mut();
-        }
-        return if !strstr(id(it), c"gfci".as_ptr().cast_mut()).is_null()
-            || !strstr(id(it), c"gfi".as_ptr().cast_mut()).is_null()
-        {
-            c"outletGfci".as_ptr().cast_mut()
-        } else {
-            c"outlet110".as_ptr().cast_mut()
-        };
-    }
-    let key: *mut i8 = if (is(
-        it,
-        c"mount".as_ptr().cast_mut(),
-        c"ceiling".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-    {
-        c"lightCeiling".as_ptr().cast_mut()
-    } else {
-        (if (is(
-            it,
-            c"mount".as_ptr().cast_mut(),
-            c"wall".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            (if (exterior as i32) != 0 {
-                c"lightExterior".as_ptr().cast_mut()
-            } else {
-                c"lightWall".as_ptr().cast_mut()
-            })
-        } else {
-            c"lightPath".as_ptr().cast_mut()
-        })
-    };
-    return (if (device_fits_slot(it, key) as i32) != 0 {
-        key
-    } else {
-        null_mut::<i8>()
-    });
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    device_role(catalog_definition(library, object), exterior)
+        .map_or(null_mut(), |key| key.as_ptr().cast_mut())
 }
 
 #[no_mangle]
@@ -324,20 +272,28 @@ pub unsafe extern "C" fn electrical_set_default(
         );
         return true;
     }
-    let key: *mut i8 = device_slot(o, exterior);
-    if key.is_null() {
+    let object = PlanRef::from_raw(o);
+    if object.is(c"catalogId", c"el-added-light") {
         return false;
     }
-    let cfg: *mut Json = ensure(settings(p), c"electrical".as_ptr().cast_mut(), OBJECT);
-    if get(o, c"props".as_ptr().cast_mut()).is_null() {
-        unset(get(cfg, c"libraryProps".as_ptr().cast_mut()), key);
+    let item = catalog_definition(PlanRef::from_raw(scene_library().data), object);
+    let Some(key) = device_role(item, exterior) else {
+        return false;
+    };
+    let props = object.field(c"props");
+    let clear = props.is_null();
+    let Some(selection) = DeviceDefault::new(key, item, props) else {
+        return false;
+    };
+    let mut cfg = PlanEdit::from_raw(ensure(
+        settings(p),
+        c"electrical".as_ptr().cast_mut(),
+        OBJECT,
+    ));
+    if clear {
+        cfg.field(c"libraryProps").unset(key);
     }
-    return select_device_default(
-        cfg,
-        key,
-        definition(scene_library(), o),
-        get(o, c"props".as_ptr().cast_mut()),
-    );
+    selection.apply(cfg)
 }
 
 unsafe fn exterior_device(o: *mut Json) -> bool {
@@ -809,8 +765,6 @@ unsafe fn migrate_electrical(p: *mut Json) {
         put(p, c"lightSets".as_ptr().cast_mut(), node(ARRAY));
     }
 }
-
-use std::ffi::CStr;
 
 struct DeviceIndex<'a>(Vec<(&'a CStr, usize)>);
 

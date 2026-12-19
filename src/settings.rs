@@ -1784,894 +1784,856 @@ const units_options: &[i8; 71] = &[
     109, 101, 116, 101, 114, 115, 124, 99, 109, 61, 67, 101, 110, 116, 105, 109, 101, 116, 101,
     114, 115, 124, 109, 61, 77, 101, 116, 101, 114, 115, 0,
 ];
-const ELECTRICAL_SLOTS: i32 = 16;
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct DeviceChoices {
-    pub paths: [[i8; 96]; 16],
-    pub labels: [[u16; 128]; 16],
-    pub lists: [*mut Json; 16],
-    pub working: *mut Json,
-}
-impl Default for DeviceChoices {
-    fn default() -> Self {
-        Self {
-            paths: [[0; 96]; 16],
-            labels: [[0; 128]; 16],
-            lists: [null_mut(); 16],
-            working: null_mut(),
-        }
-    }
+use std::cell::RefCell;
+use std::ffi::{CStr, CString};
+use std::rc::Rc;
+
+const ELECTRICAL_SLOTS: usize = 16;
+
+struct DeviceField {
+    slot: CString,
+    path: CString,
+    label: [u16; 128],
+    items: json::Owned,
 }
 
-unsafe fn device_fields(out: *mut Setting, choices: *mut DeviceChoices, cfg: *mut Json) -> i32 {
-    let slots: *mut Json = property(
-        scene_library().data,
-        c"electrical.slots".as_ptr().cast_mut(),
-    );
-    let items: *mut Json = get(scene_library().data, c"items".as_ptr().cast_mut());
-    let mut n: i32 = 0;
-    (*choices).working = if !cfg.is_null() {
-        copy(cfg)
-    } else {
-        copy(property(
-            scene_library().data,
-            c"electrical.defaults".as_ptr().cast_mut(),
-        ))
-    };
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(slots) {
-            {
-                if i >= ELECTRICAL_SLOTS {
-                    break 'cycle1;
-                }
-                let slot: *mut i8 = str(at(at(slots, i), 0));
-                let name: *mut i8 = str(at(at(slots, i), 1));
-                let list: *mut Json = {
-                    let value = node(ARRAY);
-                    (*choices).lists[i as usize] = value;
-                    value
-                };
+struct DeviceChoices {
+    fields: Box<[DeviceField]>,
+    working: RefCell<json::Owned>,
+}
+
+fn device_in<'a>(library: PlanRef<'a>, key: &CStr) -> PlanRef<'a> {
+    library.field(c"items").field(key)
+}
+
+impl DeviceChoices {
+    fn new(library: PlanRef<'_>, cfg: PlanRef<'_>) -> Self {
+        let electrical = library.field(c"electrical");
+        let fields = electrical
+            .field(c"slots")
+            .children()
+            .take(ELECTRICAL_SLOTS)
+            .map(|entry| {
+                let slot = entry.at(0).as_text();
+                let mut label = [0; 128];
+                write_wide(&mut label, entry.at(1).as_text());
+                let mut items = json::Owned::empty_array();
+                for item in library
+                    .field(c"items")
+                    .children()
+                    .filter(|item| compatible_device(*item, slot))
                 {
-                    let mut j: i32 = 0;
-                    while j < count(items) {
-                        {
-                            let it: *mut Json = at(items, j);
-                            if device_fits_slot(it, slot) {
-                                setstr(
-                                    list_row(
-                                        list,
-                                        text(it, c"name".as_ptr().cast_mut()),
-                                        text(it, c"category".as_ptr().cast_mut()),
-                                    ),
-                                    c"id".as_ptr().cast_mut(),
-                                    id(it),
-                                );
-                            }
-                        }
-                        j += 1;
+                    let mut list = items.edit();
+                    let mut row = list.append_object();
+                    row.set_text(c"label", item.text(c"name"));
+                    row.set_text(c"hint", item.text(c"category"));
+                    row.set_text(c"id", item.id());
+                }
+                DeviceField {
+                    slot: slot.into(),
+                    path: bounded_label(&[c"electrical.library.", slot], 95),
+                    label,
+                    items,
+                }
+            })
+            .collect();
+        let working = cfg
+            .duplicate()
+            .or_else(|| electrical.field(c"defaults").duplicate())
+            .unwrap_or_else(json::Owned::empty_object);
+        Self {
+            fields,
+            working: RefCell::new(working),
+        }
+    }
+
+    // The boxed field storage, terminated labels and item lists never
+    // move or change while the inspector borrows its Setting records.
+    fn append_fields(&self, out: &mut Vec<Setting>) {
+        out.extend(self.fields.iter().map(|field| Setting {
+            page: if field.slot.as_bytes().starts_with(b"light") {
+                wide_ptr!("Light fixtures")
+            } else {
+                wide_ptr!("Outlets and switches")
+            },
+            label: field.label.as_ptr().cast_mut(),
+            path: field.path.as_ptr().cast_mut(),
+            type_: CHOICE,
+            items: field.items.as_ptr().cast_mut(),
+            ..Default::default()
+        }));
+        out.push(Setting {
+            page: wide_ptr!("Light fixtures"),
+            path: c"_resetElectrical".as_ptr().cast_mut(),
+            label: wide_ptr!("Reset all device defaults"),
+            type_: CHECK_BOX,
+            ..Default::default()
+        });
+    }
+
+    fn draft(
+        &self,
+        current: PlanRef<'_>,
+        changes: PlanRef<'_>,
+        library: PlanRef<'_>,
+    ) -> Option<json::Owned> {
+        let mut trial = current.duplicate()?;
+        for field in &self.fields {
+            let value = changes.field(&field.path);
+            if value.is_null() {
+                continue;
+            }
+            let item = device_in(library, value.as_text());
+            if let Some(selection) = DeviceDefault::new(&field.slot, item, PlanRef::empty()) {
+                selection.apply(trial.edit());
+            }
+        }
+        Some(trial)
+    }
+
+    fn publish(&self, trial: PlanRef<'_>, mut changes: PlanEdit<'_>) {
+        for field in &self.fields {
+            let id = trial.field(c"library").text(&field.slot);
+            if !id.is_empty() {
+                changes.set_text(&field.path, id);
+            }
+        }
+        changes.set_flag(c"_resetElectrical", false);
+    }
+
+    fn save(&self, mut settings: PlanEdit<'_>, library: PlanRef<'_>) {
+        let reset = settings.view().flag(c"_resetElectrical");
+        let mut cfg = settings.field(c"electrical");
+        if reset {
+            let defaults = library.field(c"electrical").field(c"defaults");
+            for key in [
+                c"useDefaultHeights",
+                c"outletHeight",
+                c"switchHeight",
+                c"aboveCabinet",
+                c"cabinetSide",
+                c"garageHeight",
+                c"autoSwitches",
+                c"library",
+                c"libraryProps",
+            ] {
+                cfg.copy_field(defaults, key);
+            }
+        } else {
+            let current = self.working.borrow();
+            let working = current.view();
+            if let Some(mut props) = working.field(c"libraryProps").duplicate() {
+                for entry in cfg.view().field(c"library").children() {
+                    let Some(slot) = entry.key() else {
+                        continue;
+                    };
+                    if !working.field(c"library").is(slot, entry.as_text()) {
+                        props.edit().unset(slot);
                     }
                 }
-                snprintf(
-                    (&raw mut (*choices).paths as *mut [i8; 96]).offset(i as isize) as *mut i8,
-                    size_of::<[i8; 96]>(),
-                    c"electrical.library.%s".as_ptr().cast_mut(),
-                    slot,
-                );
-                wide(
-                    (&raw mut (*choices).labels as *mut [u16; 128]).offset(i as isize) as *mut u16,
-                    ((size_of::<[u16; 128]>() / size_of::<u16>()) as i32),
-                    name,
-                );
-                (*out.offset({
-                    let old = n;
-                    n += 1;
-                    old
-                } as isize)) = Setting {
-                    page: if strncmp(slot, c"light".as_ptr().cast_mut(), 5usize) == 0 {
-                        wide_ptr!("Light fixtures")
-                    } else {
-                        wide_ptr!("Outlets and switches")
-                    },
-                    path: (&raw mut (*choices).paths as *mut [i8; 96]).offset(i as isize)
-                        as *mut i8,
-                    label: (&raw mut (*choices).labels as *mut [u16; 128]).offset(i as isize)
-                        as *mut u16,
-                    type_: CHOICE,
-                    initial: 0.0f64,
-                    min: 0.0f64,
-                    max: 0.0f64,
-                    options: null_mut::<i8>(),
-                    items: list,
-                };
+                cfg.replace(c"libraryProps", props);
             }
-            i += 1;
         }
+        settings.unset(c"_resetElectrical");
     }
-    (*out.offset({
-        let old = n;
-        n += 1;
-        old
-    } as isize)) = Setting {
-        page: wide_ptr!("Light fixtures"),
-        path: c"_resetElectrical".as_ptr().cast_mut(),
-        label: wide_ptr!("Reset all device defaults"),
-        type_: CHECK_BOX,
-        ..Default::default()
+}
+
+fn editable_device(item: PlanRef<'_>) -> bool {
+    item.field(c"electrical").is(c"kind", c"switch") || item.field(c"lights").count() > 0
+}
+
+fn device_draft(item: PlanRef<'_>, properties: PlanRef<'_>) -> json::Owned {
+    let mut draft = json::Owned::empty_object();
+    let mut target = draft.edit();
+    target.set_text(c"catalogId", item.id());
+    for key in [c"width", c"depth", c"height", c"elevation"] {
+        target.set_number(key, item.num(key));
+    }
+    target.replace_object(c"props");
+    let mut props = target.field(c"props");
+    props.merge_from(item.field(c"defaultProps"));
+    props.merge_from(properties);
+    draft
+}
+
+unsafe fn edit_device_default(owner: *mut c_void, cfg: &mut json::Owned, slot: &CStr) {
+    // Read all library data into the draft before dispatching another dialog.
+    let id = cfg.view().field(c"library").text(slot).to_owned();
+    let (switch, name, mut draft) = {
+        let item = device_in(unsafe { PlanRef::from_raw(scene_library().data) }, &id);
+        if !compatible_device(item, slot) || !editable_device(item) {
+            return;
+        }
+        (
+            item.field(c"electrical").is(c"kind", c"switch"),
+            item.text(c"name").to_owned(),
+            device_draft(item, cfg.view().field(c"libraryProps").field(slot)),
+        )
     };
-    return n;
-}
-
-unsafe fn free_device_choices(choices: *mut DeviceChoices) {
-    drop((*choices).working);
-    {
-        let mut i: i32 = 0;
-        while i < ELECTRICAL_SLOTS {
-            drop((*choices).lists[i as usize]);
-            i += 1;
-        }
-    }
-}
-
-fn editable_device(it: PlanRef<'_>) -> bool {
-    return (it.field(c"electrical").is(c"kind", c"switch") as i32) != 0
-        || it.field(c"lights").count() > 0;
-}
-
-unsafe fn edit_device_default(owner: *mut c_void, cfg: *mut Json, slot: *mut i8) {
-    let it: *mut Json = get(
-        get(scene_library().data, c"items".as_ptr().cast_mut()),
-        text(get(cfg, c"library".as_ptr().cast_mut()), slot),
-    );
-    if !device_fits_slot(it, slot) || !editable_device(PlanRef::from_raw(it)) {
-        return;
-    }
-    let draft: *mut Json = node(OBJECT);
-    setstr(draft, c"catalogId".as_ptr().cast_mut(), id(it));
-    let mut dims: [*mut i8; 4] = [
-        c"width".as_ptr().cast_mut(),
-        c"depth".as_ptr().cast_mut(),
-        c"height".as_ptr().cast_mut(),
-        c"elevation".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-            setnum(draft, dims[i as usize], num(it, dims[i as usize]));
-            i += 1;
-        }
-    }
-    let props: *mut Json = ensure(draft, c"props".as_ptr().cast_mut(), OBJECT);
-    merge_fields(props, get(it, c"defaultProps".as_ptr().cast_mut()));
-    merge_fields(
-        props,
-        get(get(cfg, c"libraryProps".as_ptr().cast_mut()), slot),
-    );
-    let mut f: [Setting; 2] = [
-        Setting {
-            page: wide_ptr!("Default device"),
-            path: c"_item".as_ptr().cast_mut(),
-            label: wide_ptr!("Library object"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: text(it, c"name".as_ptr().cast_mut()),
+    let ok = if switch {
+        let mut fields = [
+            Setting {
+                page: wide_ptr!("Default device"),
+                path: c"_item".as_ptr().cast_mut(),
+                label: wide_ptr!("Library object"),
+                type_: READ_FIELD,
+                options: name.as_ptr().cast_mut(),
+                ..Default::default()
+            },
+            Setting {
+                page: wide_ptr!("Default device"),
+                path: c"autoType".as_ptr().cast_mut(),
+                label: wide_ptr!("Automatic switch type"),
+                type_: CHECK_BOX,
+                initial: 1.,
+                ..Default::default()
+            },
+        ];
+        let mut ui = Inspector {
+            title: wide_ptr!("Electrical Device Defaults"),
+            target: draft.edit().field(c"props").as_mut_ptr(),
+            fields: fields.as_mut_ptr(),
+            count: fields.len() as i32,
+            owner,
             ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Default device"),
-            path: c"autoType".as_ptr().cast_mut(),
-            label: wide_ptr!("Automatic switch type"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Electrical Device Defaults"),
-        target: props,
-        fields: &raw mut f as *mut Setting,
-        count: ((size_of::<[Setting; 2]>() / size_of::<Setting>()) as i32),
-        owner: owner,
-        ..Default::default()
-    };
-    let sw: bool = is(
-        get(it, c"electrical".as_ptr().cast_mut()),
-        c"kind".as_ptr().cast_mut(),
-        c"switch".as_ptr().cast_mut(),
-    );
-    if (if (sw as i32) != 0 {
-        (inspect_settings(&raw mut ui) as i32)
+        };
+        // SAFETY: the draft owns the editable target and all labels live
+        // until the modal inspector has released the field array.
+        unsafe { inspect_settings(&raw mut ui) }
     } else {
-        (light_device_defaults(owner, draft) as i32)
-    }) != 0
-    {
-        select_device_default(cfg, slot, it, props);
+        // SAFETY: light editing has exclusive access to the local draft.
+        unsafe { light_device_defaults(owner, draft.as_mut_ptr()) }
+    };
+    if ok {
+        let item = device_in(unsafe { PlanRef::from_raw(scene_library().data) }, &id);
+        if let Some(selection) = DeviceDefault::new(slot, item, draft.view().field(c"props")) {
+            selection.apply(cfg.edit());
+        }
     }
-    drop(draft);
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct DeviceTable {
-    pub h: *mut c_void,
-    pub grid: *mut c_void,
-    pub cfg: *mut Json,
-    pub selected: *mut Json,
-    pub slot: *mut i8,
-    pub rows: *mut *mut Json,
-    pub n: i32,
-    pub busy: bool,
-    pub preview: SpecPreview,
-    pub layout: DialogLayout,
+struct DeviceRow {
+    key: CString,
+    id: Option<CString>,
+    group: CString,
+    name: CString,
 }
-unsafe fn device_columns(d: *mut DeviceTable) {
-    let names: [&[u16]; 2] = [
-        if !(*d).slot.is_null() {
+
+impl DeviceRow {
+    fn from_item(key: &CStr, group: &CStr, item: PlanRef<'_>) -> Self {
+        Self {
+            key: key.into(),
+            id: (!item.is_null()).then(|| item.id().to_owned()),
+            group: group.into(),
+            name: if item.is_null() {
+                c"Unavailable".into()
+            } else {
+                item.text(c"name").into()
+            },
+        }
+    }
+}
+
+fn device_rows(
+    library: PlanRef<'_>,
+    config: PlanRef<'_>,
+    slot: Option<&CStr>,
+    query: &[u16],
+    unit: i32,
+) -> Vec<DeviceRow> {
+    let Some(slot) = slot else {
+        let objects = config.field(c"library");
+        return library
+            .field(c"electrical")
+            .field(c"slots")
+            .children()
+            .map(|entry| {
+                let key = entry.at(0).as_text();
+                let item = device_in(library, objects.text(key));
+                DeviceRow::from_item(key, entry.at(1).as_text(), item)
+            })
+            .collect();
+    };
+    let source = AssetSource::Object;
+    let mut choices: Vec<_> = library
+        .field(c"items")
+        .children()
+        .filter(|&item| compatible_device(item, slot))
+        .filter(|&item| {
+            wide_content(query).is_empty()
+                || source
+                    .path(item)
+                    .is_some_and(|path| catalog_matches(item, source, &path, query, unit))
+        })
+        .map(|item| DeviceRow::from_item(slot, item.text(c"category"), item))
+        .collect();
+    crt_sort(&mut choices, |x, y| {
+        compare_names(&x.group, &y.group).then_with(|| compare_names(&x.name, &y.name))
+    });
+    choices
+}
+
+#[derive(Default)]
+struct DevicePreview(SpecPreview);
+
+impl Drop for DevicePreview {
+    fn drop(&mut self) {
+        // SAFETY: each dialog exclusively owns its independent preview.
+        unsafe {
+            preview_dispose(&mut self.0);
+        }
+    }
+}
+
+struct DeviceTable {
+    config: json::Owned,
+    slot: Option<CString>,
+    selected: Option<CString>,
+    rows: Vec<DeviceRow>,
+    generation: u32,
+    preview: DevicePreview,
+    layout: DialogLayout,
+}
+
+impl DeviceTable {
+    fn new(config: json::Owned, slot: Option<&CStr>) -> Self {
+        let selected = slot.map(|key| config.view().field(c"library").text(key).to_owned());
+        Self {
+            config,
+            slot: slot.map(CStr::to_owned),
+            selected,
+            rows: Vec::new(),
+            generation: 0,
+            preview: DevicePreview::default(),
+            layout: DialogLayout::default(),
+        }
+    }
+
+    fn refresh(
+        &mut self,
+        library: PlanRef<'_>,
+        query: &[u16],
+        unit: i32,
+        focus: usize,
+    ) -> Option<usize> {
+        self.generation = self.generation.wrapping_add(1);
+        self.rows = device_rows(
+            library,
+            self.config.view(),
+            self.slot.as_deref(),
+            query,
+            unit,
+        );
+        if self.rows.is_empty() {
+            return None;
+        }
+        if self.slot.is_some() && self.selected.is_some() {
+            if let Some(index) = self.rows.iter().position(|row| row.id == self.selected) {
+                return Some(index);
+            }
+        }
+        Some(if focus < self.rows.len() { focus } else { 0 })
+    }
+
+    fn row_for(&self, tag: i64) -> Option<usize> {
+        control_index(tag, self.generation, self.rows.len())
+    }
+
+    fn reset(&mut self, key: &CStr, library: PlanRef<'_>) {
+        let default = library
+            .field(c"electrical")
+            .field(c"defaults")
+            .field(c"library")
+            .text(key);
+        let mut cfg = self.config.edit();
+        if cfg.view().field(c"library").kind() == NIL {
+            cfg.replace_object(c"library");
+        }
+        cfg.field(c"library").set_text(key, default);
+        cfg.field(c"libraryProps").unset(key);
+    }
+
+    fn finish(mut self, library: PlanRef<'_>) -> Option<json::Owned> {
+        if let Some(slot) = self.slot {
+            let item = device_in(library, self.selected.as_deref()?);
+            let selected = DeviceDefault::new(&slot, item, PlanRef::empty())?;
+            if !selected.apply(self.config.edit()) {
+                return None;
+            }
+        }
+        Some(self.config)
+    }
+
+    unsafe fn columns(&self, grid: *mut c_void) {
+        let title: &[u16] = if self.slot.is_some() {
             wide_str!("Category")
         } else {
             wide_str!("Tool")
-        },
-        wide_str!("Library object"),
-    ];
-    let weights: [i32; 2] = [4, 6];
-    list_columns((*d).grid, names, weights);
-}
-
-unsafe fn slot_item(d: *mut DeviceTable, i: i32) -> *mut Json {
-    if i < 0 || i >= (*d).n {
-        return null_mut::<Json>();
-    }
-    return if !(*d).slot.is_null() {
-        (*(*d).rows.offset(i as isize))
-    } else {
-        get(
-            get(scene_library().data, c"items".as_ptr().cast_mut()),
-            text(
-                get((*d).cfg, c"library".as_ptr().cast_mut()),
-                str(at(*(*d).rows.offset(i as isize), 0)),
-            ),
-        )
-    };
-}
-
-unsafe fn device_selection(d: *mut DeviceTable) {
-    let i: i32 = (SendMessageW(
-        (*d).grid,
-        (4096 + 12) as u32,
-        -1i32 as u64,
-        (((((((2u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-            as i32) as u32) as i64),
-    ) as i32);
-    let it: *mut Json = {
-        let value = slot_item(d, i);
-        (*d).selected = value;
-        value
-    };
-    EnableWindow(GetDlgItem((*d).h, 12), (i >= 0) as i32);
-    EnableWindow(
-        GetDlgItem((*d).h, 13),
-        editable_device(PlanRef::from_raw(it)) as i32,
-    );
-    EnableWindow(GetDlgItem((*d).h, 14), (i >= 0) as i32);
-    EnableWindow(
-        GetDlgItem((*d).h, 1),
-        (((*d).slot.is_null() || it != (null_mut::<c_void>() as *mut Json)) as i32),
-    );
-    preview_dispose(&raw mut (*d).preview);
-    let mut name: [u16; 256] = [
-        0u16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    let mut info: [u16; 512] = [
-        0u16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0,
-    ];
-    if !it.is_null() {
-        write_wide(&mut name, PlanRef::from_raw(it).text(c"name"));
-        write_wide(
-            &mut info,
-            PlanRef::from_raw(get(it, c"electrical".as_ptr().cast_mut())).text(c"description"),
-        );
-        preview_asset(&raw mut (*d).preview, it, LIB_OBJECT);
-    } else if (*d).n == 0 {
-        wcscpy(
-            &raw mut info as *mut u16,
-            wide_ptr!("No compatible objects match. Try another search."),
-        );
-    }
-    SetDlgItemTextW((*d).h, 16, &raw mut name as *mut u16);
-    SetDlgItemTextW((*d).h, 17, &raw mut info as *mut u16);
-    InvalidateRect(GetDlgItem((*d).h, 15), null_mut::<tagRECT>(), 0);
-}
-
-unsafe fn device_fill(d: *mut DeviceTable, mut focus: i32) {
-    let grid: *mut c_void = (*d).grid;
-    (*d).busy = true;
-    (*d).n = 0;
-    SendMessageW(grid, 11u32, 0u64, 0i64);
-    (SendMessageW(grid, (4096 + 9) as u32, 0u64, 0i64) as i32);
-    if !(*d).slot.is_null() {
-        let items: *mut Json = get(scene_library().data, c"items".as_ptr().cast_mut());
-        let mut query: [u16; 256] = [0; 256];
-        GetDlgItemTextW(
-            (*d).h,
-            11,
-            &raw mut query as *mut u16,
-            ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-        );
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < count(items) {
-                {
-                    let it: *mut Json = at(items, i);
-                    if !device_fits_slot(it, (*d).slot) {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    let item = PlanRef::from_raw(it);
-                    let source = AssetSource::Object;
-                    if query[0] == 0
-                        || source.path(item).is_some_and(|path| {
-                            catalog_matches(
-                                item,
-                                source,
-                                &path,
-                                &query,
-                                plan_units(PlanRef::from_raw(plan())),
-                            )
-                        })
-                    {
-                        (*(*d).rows.offset({
-                            let old = (*d).n;
-                            (*d).n += 1;
-                            old
-                        } as isize)) = it;
-                    }
-                }
-                i += 1;
-            }
-        }
-        if (*d).n > 1 {
-            // SAFETY: the picker owns n initialized pointers until the next refresh.
-            let items = std::slice::from_raw_parts_mut((*d).rows, (*d).n as usize);
-            crt_sort(items, |&x, &y| {
-                let (a, b) = (PlanRef::from_raw(x), PlanRef::from_raw(y));
-                compare_names(a.text(c"category"), b.text(c"category"))
-                    .then_with(|| compare_names(a.text(c"name"), b.text(c"name")))
-            });
-        }
-    } else {
-        let slots: *mut Json = property(
-            scene_library().data,
-            c"electrical.slots".as_ptr().cast_mut(),
-        );
-        {
-            let mut i: i32 = 0;
-            while i < count(slots) {
-                (*(*d).rows.offset({
-                    let old = (*d).n;
-                    (*d).n += 1;
-                    old
-                } as isize)) = at(slots, i);
-                i += 1;
-            }
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < (*d).n {
-            {
-                let it: *mut Json = slot_item(d, i);
-                let mut group: [u16; 256] = [0; 256];
-                let mut name: [u16; 256] = [0; 256];
-                wide_source(
-                    &mut group,
-                    if !(*d).slot.is_null() {
-                        text(it, c"category".as_ptr().cast_mut())
-                    } else {
-                        str(at(*(*d).rows.offset(i as isize), 1))
-                    },
-                );
-                wide_source(
-                    &mut name,
-                    if !it.is_null() {
-                        text(it, c"name".as_ptr().cast_mut())
-                    } else {
-                        c"Unavailable".as_ptr().cast_mut()
-                    },
-                );
-                let cells: [&[u16]; 2] = [&group, &name];
-                insert_report_row(grid, cells);
-                if !(*d).slot.is_null() && (*d).selected == it {
-                    focus = i;
-                }
-            }
-            i += 1;
-        }
-    }
-    if (*d).n != 0 {
-        if focus < 0 || focus >= (*d).n {
-            focus = 0;
-        }
-        {
-            let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-            _macro_lvi.stateMask = (2 | 1) as u32;
-            _macro_lvi.state = (2 | 1) as u32;
-            SendMessageW(
-                grid,
-                (4096 + 43) as u32,
-                focus as u64,
-                &raw mut _macro_lvi as i64,
-            );
-        }
-        (SendMessageW(grid, (4096 + 67) as u32, 0u64, focus as i64) as i32);
-        (SendMessageW(
-            grid,
-            (4096 + 19) as u32,
-            focus as u64,
-            (((((((0u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-                as i32) as u32) as i64),
-        ) as i32);
-    }
-    SendMessageW(grid, 11u32, 1u64, 0i64);
-    InvalidateRect(grid, null_mut::<tagRECT>(), 1);
-    (*d).busy = false;
-    device_selection(d);
-}
-
-unsafe fn device_action(d: *mut DeviceTable, cmd: i32, i: i32) {
-    if i < 0 || i >= (*d).n {
-        return;
-    }
-    if !(*d).slot.is_null() {
-        if cmd == 12 && !(*d).selected.is_null() {
-            EndDialog((*d).h, 1i64);
-        }
-        return;
-    }
-    let key: *mut i8 = str(at(*(*d).rows.offset(i as isize), 0));
-    if cmd == 12 {
-        choose_device((*d).h, (*d).cfg, key);
-    } else if cmd == 13 {
-        edit_device_default((*d).h, (*d).cfg, key);
-    } else if cmd == 14 {
-        let defaults: *mut Json = property(
-            scene_library().data,
-            c"electrical.defaults.library".as_ptr().cast_mut(),
-        );
-        setstr(
-            ensure((*d).cfg, c"library".as_ptr().cast_mut(), OBJECT),
-            key,
-            text(defaults, key),
-        );
-        unset(get((*d).cfg, c"libraryProps".as_ptr().cast_mut()), key);
-    } else {
-        return;
-    }
-    device_fill(d, i);
-    SetFocus((*d).grid);
-}
-
-unsafe extern "C" fn device_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let mut d: *mut DeviceTable = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut DeviceTable);
-    if msg == 272u32 {
-        static anchors: [DialogAnchor; 11] = [
-            DialogAnchor {
-                id: 10,
-                flags: GROW_X | GROW_Y,
-            },
-            DialogAnchor {
-                id: 11,
-                flags: GROW_X,
-            },
-            DialogAnchor {
-                id: 12,
-                flags: MOVE_X,
-            },
-            DialogAnchor {
-                id: 13,
-                flags: MOVE_X,
-            },
-            DialogAnchor {
-                id: 14,
-                flags: MOVE_X,
-            },
-            DialogAnchor {
-                id: 15,
-                flags: MOVE_X,
-            },
-            DialogAnchor {
-                id: 16,
-                flags: MOVE_X,
-            },
-            DialogAnchor {
-                id: 17,
-                flags: GROW_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 18,
-                flags: GROW_X,
-            },
-            DialogAnchor {
-                id: 1,
-                flags: MOVE_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 2,
-                flags: MOVE_X | MOVE_Y,
-            },
-        ];
-        d = lp as *mut DeviceTable;
-        SetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            lp,
-        );
-        (*d).h = h;
-        (*d).grid = GetDlgItem(h, 10);
-        (*d).layout = dialog_layout(h, &anchors);
-        if !(*d).slot.is_null() {
-            SetWindowTextW(h, wide_ptr!("Choose a Library Object"));
-            {
-                let mut i: i32 = 12;
-                while i <= 14 {
-                    ShowWindow(GetDlgItem(h, i), 0);
-                    i += 1;
-                }
-            }
-            ShowWindow(GetDlgItem(h, 18), 0);
-            SendDlgItemMessageW(h, 11, 197u32, 255u64, 0i64);
-            SendDlgItemMessageW(
-                h,
-                11,
-                (5376 + 1) as u32,
-                1u64,
-                wide_ptr!("Search compatible library objects") as i64,
-            );
-        } else {
-            ShowWindow(GetDlgItem(h, 11), 0);
-        }
-        (SendMessageW(
-            (*d).grid,
-            (4096 + 54) as u32,
-            0u64,
-            (((1 | 32) | 65536) | 16384) as i64,
-        ) as u32);
-        device_columns(d);
-        device_fill(d, 0);
-        SetFocus(if !(*d).slot.is_null() {
-            GetDlgItem(h, 11)
-        } else {
-            (*d).grid
-        });
-        return 0i64;
-    }
-    if d.is_null() {
-        return 0i64;
-    }
-    if resize_dialog(h, (*d).layout, msg, wp, lp) {
-        if msg == 5u32 {
-            device_columns(d);
-        }
-        return 1i64;
-    }
-    if msg == 43u32 && wp == 15u64 {
-        let di: *mut tagDRAWITEMSTRUCT = lp as *mut tagDRAWITEMSTRUCT;
-        if (*d).preview.plan.is_null()
-            || !preview_paint(&raw mut (*d).preview, (*di).hDC, (*di).rcItem)
-        {
-            FillRect((*di).hDC, &raw mut (*di).rcItem, GetSysColorBrush(5));
-        }
-        return 1i64;
-    }
-    if (*d).busy {
-        return 0i64;
-    }
-    if msg == 78u32 && wp == 10u64 {
-        let note: *mut tagNMHDR = lp as *mut tagNMHDR;
-        if (*note).code == (-101i32 as u32) {
-            let lv: *mut tagNMLISTVIEW = lp as *mut tagNMLISTVIEW;
-            if (((*lv).uNewState ^ (*lv).uOldState) & 2u32) != 0 {
-                device_selection(d);
-            }
-        }
-        if (*note).code == (-3i32 as u32) {
-            device_action(d, 12, (*(lp as *mut tagNMITEMACTIVATE)).iItem);
-        }
-        if (*note).code == (-155i32 as u32) {
-            let key: u16 = (*(lp as *mut tagLVKEYDOWN)).wVKey;
-            if (key as i32) == 113 {
-                device_action(
-                    d,
-                    13,
-                    (SendMessageW(
-                        (*d).grid,
-                        (4096 + 12) as u32,
-                        -1i32 as u64,
-                        (((((((2u64 & 65535u64) as u16) as u32)
-                            | ((((0u64 & 65535u64) as u16) as u32) << 16))
-                            as i32) as u32) as i64),
-                    ) as i32),
-                );
-            }
-        }
-        return 0i64;
-    }
-    if msg != 273u32 {
-        return 0i64;
-    }
-    let cmd: i32 = ((wp & 65535u64) as u16) as i32;
-    if cmd == 2 {
-        EndDialog(h, 0i64);
-    } else if cmd == 1 {
-        if (*d).slot.is_null() || !(*d).selected.is_null() {
-            EndDialog(h, 1i64);
-        }
-    } else if cmd == 11 && ((((wp >> 16) & 65535u64) as u16) as i32) == 768 && !(*d).slot.is_null()
-    {
-        device_fill(d, 0);
-    } else if cmd >= 12 && cmd <= 14 {
-        device_action(
-            d,
-            cmd,
-            (SendMessageW(
-                (*d).grid,
-                (4096 + 12) as u32,
-                -1i32 as u64,
-                (((((((2u64 & 65535u64) as u16) as u32)
-                    | ((((0u64 & 65535u64) as u16) as u32) << 16)) as i32) as u32)
-                    as i64),
-            ) as i32),
-        );
-    } else {
-        return 0i64;
-    }
-    return 1i64;
-}
-
-unsafe fn choose_device(owner: *mut c_void, cfg: *mut Json, slot: *mut i8) -> bool {
-    let items: *mut Json = get(scene_library().data, c"items".as_ptr().cast_mut());
-    let mut d: DeviceTable = DeviceTable {
-        cfg: cfg,
-        slot: slot,
-        ..Default::default()
-    };
-    if !slot.is_null() {
-        d.selected = get(items, text(get(cfg, c"library".as_ptr().cast_mut()), slot));
-    }
-    let n: i32 = count(if !slot.is_null() {
-        items
-    } else {
-        property(
-            scene_library().data,
-            c"electrical.slots".as_ptr().cast_mut(),
-        )
-    });
-    d.rows = (resize(
-        null_mut::<c_void>(),
-        (((n + 1) as usize) * size_of::<*mut Json>()),
-    ) as *mut *mut Json);
-    let ok: bool = native_dialog(
-        app().instance.get(),
-        (230u16 as u64) as *mut u16,
-        owner,
-        device_dialog,
-        &raw mut d as i64,
-    ) == 1i64;
-    if (ok as i32) != 0 && !slot.is_null() && !d.selected.is_null() {
-        select_device_default(cfg, slot, d.selected, null_mut::<Json>());
-    }
-    preview_dispose(&raw mut d.preview);
-    free(d.rows as *mut c_void);
-    return ok;
-}
-
-unsafe fn device_table_edit(h: *mut c_void, changes: *mut Json, d: *mut DeviceChoices) {
-    if !flag(changes, c"_devices".as_ptr().cast_mut()) {
-        return;
-    }
-    let trial: *mut Json = copy((*d).working);
-    let items: *mut Json = get(scene_library().data, c"items".as_ptr().cast_mut());
-    let slots: *mut Json = property(
-        scene_library().data,
-        c"electrical.slots".as_ptr().cast_mut(),
-    );
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(slots) {
-            {
-                if i >= ELECTRICAL_SLOTS {
-                    break 'cycle1;
-                }
-                let value: *mut Json = get(
-                    changes,
-                    (&raw mut (*d).paths as *mut [i8; 96]).offset(i as isize) as *mut i8,
-                );
-                if !value.is_null() {
-                    select_device_default(
-                        trial,
-                        str(at(at(slots, i), 0)),
-                        get(items, str(value)),
-                        null_mut::<Json>(),
-                    );
-                }
-            }
-            i += 1;
-        }
-    }
-    if !choose_device(h, trial, null_mut::<i8>()) {
-        drop(trial);
-        return;
-    }
-    drop((*d).working);
-    (*d).working = trial;
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(slots) {
-            {
-                if i >= ELECTRICAL_SLOTS {
-                    break 'cycle2;
-                }
-                let key: *mut i8 = str(at(at(slots, i), 0));
-                let choice: *mut i8 = text(get(trial, c"library".as_ptr().cast_mut()), key);
-                if (*choice) != 0 {
-                    setstr(
-                        changes,
-                        (&raw mut (*d).paths as *mut [i8; 96]).offset(i as isize) as *mut i8,
-                        choice,
-                    );
-                }
-            }
-            i += 1;
-        }
-    }
-    setbool(changes, c"_resetElectrical".as_ptr().cast_mut(), false);
-}
-
-unsafe fn save_device_choices(s: *mut Json, choices: *mut DeviceChoices) {
-    let cfg: *mut Json = get(s, c"electrical".as_ptr().cast_mut());
-    if flag(s, c"_resetElectrical".as_ptr().cast_mut()) {
-        let defaults: *mut Json = property(
-            scene_library().data,
-            c"electrical.defaults".as_ptr().cast_mut(),
-        );
-        let mut names: [*mut i8; 9] = [
-            c"useDefaultHeights".as_ptr().cast_mut(),
-            c"outletHeight".as_ptr().cast_mut(),
-            c"switchHeight".as_ptr().cast_mut(),
-            c"aboveCabinet".as_ptr().cast_mut(),
-            c"cabinetSide".as_ptr().cast_mut(),
-            c"garageHeight".as_ptr().cast_mut(),
-            c"autoSwitches".as_ptr().cast_mut(),
-            c"library".as_ptr().cast_mut(),
-            c"libraryProps".as_ptr().cast_mut(),
-        ];
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[*mut i8; 9]>() / size_of::<*mut i8>()) as i32)) {
-                put(
-                    cfg,
-                    names[i as usize],
-                    copy(get(defaults, names[i as usize])),
-                );
-                i += 1;
-            }
-        }
-    } else {
-        let lib: *mut Json = get(cfg, c"library".as_ptr().cast_mut());
-        let props: *mut Json = get((*choices).working, c"libraryProps".as_ptr().cast_mut());
-        {
-            let mut i: i32 = 0;
-            while i < count(lib) {
-                {
-                    let slot: *mut i8 = (*at(lib, i)).key;
-                    if !is(
-                        get((*choices).working, c"library".as_ptr().cast_mut()),
-                        slot,
-                        text(lib, slot),
-                    ) {
-                        unset(props, slot);
-                    }
-                }
-                i += 1;
-            }
-        }
-        if !props.is_null() {
-            put(cfg, c"libraryProps".as_ptr().cast_mut(), copy(props));
-        }
-    }
-    unset(s, c"_resetElectrical".as_ptr().cast_mut());
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct PlanDefaultsEdit {
-    pub fence: *mut Json,
-    pub height: f64,
-    pub last_height: f64,
-    pub devices: *mut DeviceChoices,
-}
-unsafe fn site_defaults_edit(h: *mut c_void, changes: *mut Json, state: *mut PlanDefaultsEdit) {
-    let base: *mut Json = property(scene_library().data, c"site.defaults".as_ptr().cast_mut());
-    if flag(changes, c"_resetSite".as_ptr().cast_mut()) {
-        {
-            let mut i: i32 = 0;
-            while i < count(base) {
-                {
-                    let item: *mut Json = at(base, i);
-                    let mut path: [i8; 80] = [0; 80];
-                    snprintf(
-                        &raw mut path as *mut i8,
-                        size_of::<[i8; 80]>(),
-                        c"site.%s".as_ptr().cast_mut(),
-                        (*item).key,
-                    );
-                    put(changes, &raw mut path as *mut i8, copy(item));
-                    refresh_inspector_field(h, &raw mut path as *mut i8);
-                }
-                i += 1;
-            }
-        }
-    }
-    let style: *mut i8 = text(changes, c"site.fenceStyle".as_ptr().cast_mut());
-    let next: *mut Json = get(
-        property(scene_library().data, c"site.styles".as_ptr().cast_mut()),
-        style,
-    );
-    let mut height: *mut Json = get(changes, c"site.fenceHeight".as_ptr().cast_mut());
-    if !next.is_null() && next != (*state).fence {
-        (*state).fence = next;
-        (*state).height = PlanRef::from_raw(next).num(c"height");
-        inspector_number_default(h, c"site.fenceHeight", (*state).height, None);
-        if height.is_null() || (*height).kind != NUMBER || (*height).number == (*state).last_height
-        {
-            height = put(changes, c"site.fenceHeight".as_ptr().cast_mut(), node(NIL));
-            refresh_inspector_field(h, c"site.fenceHeight".as_ptr().cast_mut());
-        }
-    }
-    if !height.is_null() {
-        (*state).last_height = if (*height).kind == NUMBER {
-            (*height).number
-        } else {
-            (*state).height
         };
+        unsafe {
+            list_columns(grid, [title, wide_str!("Library object")], [4, 6]);
+        }
     }
+
+    unsafe fn current(&self, grid: *mut c_void, position: Option<i32>) -> Option<usize> {
+        // SAFETY: resolve only numeric tags from this list. Invalid and
+        // delayed notifications do not address the new row collection.
+        unsafe {
+            let index =
+                position.unwrap_or_else(|| SendMessageW(grid, 4096 + 12, u64::MAX, 2) as i32);
+            self.row_for(list_item_tag(grid, index)?)
+        }
+    }
+
+    unsafe fn update_selection(&mut self, window: DialogWindow<'_>, grid: *mut c_void) {
+        let h = window.handle;
+        let index = unsafe { self.current(grid, None) };
+        if !window.is_live() {
+            return;
+        }
+        self.selected = index.and_then(|i| self.rows.get(i)?.id.clone());
+        self.preview = DevicePreview::default();
+        let mut name = [0; 256];
+        let mut info = [0; 512];
+        let mut editable = false;
+        // SAFETY: re-resolve the owned id and copy the strings before
+        // notifying any controls. The preview gets its own scene.
+        if let Some(id) = &self.selected {
+            let item = device_in(unsafe { PlanRef::from_raw(scene_library().data) }, id);
+            if item.is_null() {
+                self.selected = None;
+            } else {
+                editable = editable_device(item);
+                write_wide(&mut name, item.text(c"name"));
+                write_wide(&mut info, item.field(c"electrical").text(c"description"));
+                unsafe {
+                    preview_asset(&mut self.preview.0, item.as_ptr().cast_mut(), LIB_OBJECT);
+                }
+            }
+        } else if self.rows.is_empty() {
+            write_wide(
+                &mut info,
+                c"No compatible objects match. Try another search.",
+            );
+        }
+        // SAFETY: the registered dialog pins the callback and the strings
+        // are copied synchronously from local buffers.
+        unsafe {
+            for (control, enabled) in [
+                (12, index.is_some()),
+                (13, editable),
+                (14, index.is_some()),
+                (1, self.slot.is_none() || self.selected.is_some()),
+            ] {
+                if !window.is_live() {
+                    return;
+                }
+                EnableWindow(GetDlgItem(h, control), i32::from(enabled));
+            }
+            if !window.is_live() {
+                return;
+            }
+            SetDlgItemTextW(h, 16, name.as_mut_ptr());
+            SetDlgItemTextW(h, 17, info.as_mut_ptr());
+            InvalidateRect(GetDlgItem(h, 15), null_mut(), 0);
+        }
+    }
+
+    unsafe fn fill(&mut self, window: DialogWindow<'_>, grid: *mut c_void, focus: usize) {
+        let mut query = [0; 256];
+        if self.slot.is_some() {
+            unsafe {
+                GetDlgItemTextW(window.handle, 11, query.as_mut_ptr(), query.len() as i32);
+            }
+        }
+        // SAFETY: no native catalog node escapes the construction of these
+        // rows. The dialog's exclusive borrow rejects nested edits.
+        let focus = unsafe {
+            self.refresh(
+                PlanRef::from_raw(scene_library().data),
+                &query,
+                plan_units(PlanRef::from_raw(plan())),
+                focus,
+            )
+        };
+        if !window.is_live() {
+            return;
+        }
+        unsafe {
+            SendMessageW(grid, 11, 0, 0);
+            SendMessageW(grid, 4096 + 9, 0, 0);
+            let mut position = None;
+            for (i, row) in self.rows.iter().enumerate() {
+                if !window.is_live() {
+                    return;
+                }
+                let Some(tag) = control_tag(self.generation, i) else {
+                    break;
+                };
+                let mut group = [0; 256];
+                let mut name = [0; 256];
+                write_wide(&mut group, &row.group);
+                write_wide(&mut name, &row.name);
+                let shown = insert_tagged_row(grid, [&group[..], &name[..]], tag);
+                if shown < 0 {
+                    break;
+                }
+                if focus == Some(i) {
+                    position = Some(shown);
+                }
+            }
+            if let Some(i) = position {
+                let mut selected = tagLVITEMW {
+                    stateMask: 3,
+                    state: 3,
+                    ..Default::default()
+                };
+                SendMessageW(grid, 4096 + 43, i as u64, &raw mut selected as i64);
+                SendMessageW(grid, 4096 + 67, 0, i64::from(i));
+                SendMessageW(grid, 4096 + 19, i as u64, 0);
+            }
+            SendMessageW(grid, 11, 1, 0);
+            InvalidateRect(grid, null_mut(), 1);
+            if window.is_live() {
+                self.update_selection(window, grid);
+            }
+        }
+    }
+
+    unsafe fn action(
+        &mut self,
+        window: DialogWindow<'_>,
+        grid: *mut c_void,
+        cmd: i32,
+        position: Option<i32>,
+    ) {
+        let Some(i) = (unsafe { self.current(grid, position) }) else {
+            return;
+        };
+        let Some(row) = self.rows.get(i) else {
+            return;
+        };
+        if !window.is_live() {
+            return;
+        }
+        let h = window.handle;
+        if self.slot.is_some() {
+            if cmd == 12 && row.id.is_some() {
+                self.selected.clone_from(&row.id);
+                unsafe {
+                    EndDialog(h, 1);
+                }
+            }
+            return;
+        }
+        let key = row.key.clone();
+        // SAFETY: a second dialog takes its own private draft. It never
+        // receives a row pointer or a borrow of this dialog's state.
+        unsafe {
+            match cmd {
+                12 => {
+                    let Some(trial) = self.config.view().duplicate() else {
+                        return;
+                    };
+                    if let Some(chosen) = choose_device(h, trial, Some(&key)) {
+                        self.config = chosen;
+                    }
+                }
+                13 => edit_device_default(h, &mut self.config, &key),
+                14 => self.reset(&key, PlanRef::from_raw(scene_library().data)),
+                _ => return,
+            }
+            if window.is_live() {
+                self.fill(window, grid, i);
+            }
+            if window.is_live() {
+                SetFocus(grid);
+            }
+        }
+    }
+}
+
+static DEVICE_ANCHORS: [DialogAnchor; 11] = [
+    DialogAnchor {
+        id: 10,
+        flags: GROW_X | GROW_Y,
+    },
+    DialogAnchor {
+        id: 11,
+        flags: GROW_X,
+    },
+    DialogAnchor {
+        id: 12,
+        flags: MOVE_X,
+    },
+    DialogAnchor {
+        id: 13,
+        flags: MOVE_X,
+    },
+    DialogAnchor {
+        id: 14,
+        flags: MOVE_X,
+    },
+    DialogAnchor {
+        id: 15,
+        flags: MOVE_X,
+    },
+    DialogAnchor {
+        id: 16,
+        flags: MOVE_X,
+    },
+    DialogAnchor {
+        id: 17,
+        flags: GROW_X | MOVE_Y,
+    },
+    DialogAnchor {
+        id: 18,
+        flags: GROW_X,
+    },
+    DialogAnchor {
+        id: 1,
+        flags: MOVE_X | MOVE_Y,
+    },
+    DialogAnchor {
+        id: 2,
+        flags: MOVE_X | MOVE_Y,
+    },
+];
+
+unsafe fn device_message(
+    d: &mut DeviceTable,
+    window: DialogWindow<'_>,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+) -> i64 {
+    let h = window.handle;
+    // SAFETY: the ticket is bound to this dialog. All control handles
+    // belong to this instance, and no callback can borrow d again.
+    unsafe {
+        let grid = GetDlgItem(h, 10);
+        if msg == 272 {
+            d.layout = dialog_layout(h, &DEVICE_ANCHORS);
+            let picker = d.slot.is_some();
+            if picker {
+                SetWindowTextW(h, wide_ptr!("Choose a Library Object"));
+                for i in [12, 13, 14, 18] {
+                    ShowWindow(GetDlgItem(h, i), 0);
+                }
+                SendDlgItemMessageW(h, 11, 197, 255, 0);
+                SendDlgItemMessageW(
+                    h,
+                    11,
+                    5376 + 1,
+                    1,
+                    wide_ptr!("Search compatible library objects") as i64,
+                );
+            } else {
+                ShowWindow(GetDlgItem(h, 11), 0);
+            }
+            SendMessageW(grid, 4096 + 54, 0, 1 | 32 | 65536 | 16384);
+            d.columns(grid);
+            d.fill(window, grid, 0);
+            if window.is_live() {
+                SetFocus(if picker { GetDlgItem(h, 11) } else { grid });
+            }
+            return 0;
+        }
+        if resize_dialog(h, d.layout, msg, wp, lp) {
+            if msg == 5 && window.is_live() {
+                d.columns(grid);
+            }
+            return 1;
+        }
+        if msg == 43 && wp == 15 && lp != 0 {
+            // WM_DRAWITEM lends a DRAWITEMSTRUCT for this message only.
+            let draw = lp as *const tagDRAWITEMSTRUCT;
+            let (dc, mut area) = ((*draw).hDC, (*draw).rcItem);
+            if d.preview.0.plan.is_null() || !preview_paint(&mut d.preview.0, dc, area) {
+                FillRect(dc, &raw mut area, GetSysColorBrush(5));
+            }
+            return 1;
+        }
+        if msg == 78 && wp == 10 && lp != 0 {
+            // The notification header selects the exact Win32 payload.
+            let note = lp as *const tagNMHDR;
+            if (*note).hwndFrom != grid {
+                return 0;
+            }
+            match (*note).code as i32 {
+                -101 => {
+                    let change = lp as *const tagNMLISTVIEW;
+                    if ((*change).uNewState ^ (*change).uOldState) & 2 != 0 {
+                        d.update_selection(window, grid);
+                    }
+                }
+                -3 => d.action(
+                    window,
+                    grid,
+                    12,
+                    Some((*(lp as *const tagNMITEMACTIVATE)).iItem),
+                ),
+                -155 if (*(lp as *const tagLVKEYDOWN)).wVKey == 113 => {
+                    d.action(window, grid, 13, None)
+                }
+                _ => {}
+            }
+            return 0;
+        }
+        if msg != 273 {
+            return 0;
+        }
+        match wp as u16 as i32 {
+            2 => {
+                EndDialog(h, 0);
+            }
+            1 => {
+                if d.slot.is_none()
+                    || (d.selected.is_some()
+                        && d.current(grid, None)
+                            .and_then(|i| d.rows.get(i))
+                            .is_some_and(|row| row.id == d.selected))
+                {
+                    EndDialog(h, 1);
+                }
+            }
+            11 if (wp >> 16) as u16 == 768 && d.slot.is_some() => d.fill(window, grid, 0),
+            cmd @ 12..=14 => d.action(window, grid, cmd, None),
+            _ => return 0,
+        }
+        1
+    }
+}
+
+unsafe fn choose_device(
+    owner: *mut c_void,
+    config: json::Owned,
+    slot: Option<&CStr>,
+) -> Option<json::Owned> {
+    let table = Rc::new(RefCell::new(DeviceTable::new(config, slot)));
+    let callback = table.clone();
+    // SAFETY: the editor thread owns the modal dialog and its complete
+    // state. Reject notifications from old windows or nested dispatch.
+    let ok = unsafe {
+        run_dialog(owner, 230, move |window, msg, wp, lp| {
+            if !window.is_live() {
+                return 0;
+            }
+            let Ok(mut d) = callback.try_borrow_mut() else {
+                return i64::from(msg == 273);
+            };
+            device_message(&mut d, window, msg, wp, lp)
+        })
+    };
+    if ok != 1 {
+        return None;
+    }
+    let table = Rc::try_unwrap(table).ok()?.into_inner();
+    table.finish(unsafe { PlanRef::from_raw(scene_library().data) })
+}
+
+unsafe fn device_table_edit(h: *mut c_void, changes: *mut Json, choices: &DeviceChoices) {
+    // SAFETY: the inspector owns its change set until this edit returns.
+    // Borrow it once for the initial snapshot, and only again on acceptance.
+    let Ok(mut working) = choices.working.try_borrow_mut() else {
+        return;
+    };
+    let trial = unsafe {
+        let changes = PlanRef::from_raw(changes);
+        if !changes.flag(c"_devices") {
+            return;
+        }
+        choices.draft(
+            working.view(),
+            changes,
+            PlanRef::from_raw(scene_library().data),
+        )
+    };
+    let Some(trial) = trial else {
+        return;
+    };
+    let Some(edited) = (unsafe { choose_device(h, trial, None) }) else {
+        return;
+    };
+    choices.publish(edited.view(), unsafe { PlanEdit::from_raw(changes) });
+    *working = edited;
+}
+
+struct SiteDefaults {
+    fence: Option<CString>,
+    height: f64,
+    last_height: f64,
+}
+
+impl SiteDefaults {
+    fn new(site: PlanRef<'_>, style: PlanRef<'_>) -> Self {
+        let height = style.number(c"height", 72.);
+        Self {
+            fence: style.key().map(CStr::to_owned),
+            height,
+            last_height: site.number(c"fenceHeight", height),
+        }
+    }
+
+    // Finish every edit before refreshing controls. A refresh can replace
+    // any field in the change set or start another inspector callback.
+    fn update(
+        &mut self,
+        mut changes: PlanEdit<'_>,
+        site: PlanRef<'_>,
+    ) -> (Option<f64>, Vec<CString>) {
+        let mut refresh = Vec::new();
+        if changes.view().flag(c"_resetSite") {
+            for item in site.field(c"defaults").children() {
+                let Some(key) = item.key() else { continue };
+                let path = bounded_label(&[c"site.", key], 79);
+                changes.copy_value(&path, item);
+                refresh.push(path);
+            }
+        }
+        let mut default = None;
+        let style = changes.view().text(c"site.fenceStyle");
+        let next = site.field(c"styles").field(style);
+        if !next.is_null() && Some(style) != self.fence.as_deref() {
+            self.fence = Some(style.into());
+            self.height = next.num(c"height");
+            default = Some(self.height);
+            let value = changes.view().field(c"site.fenceHeight");
+            if value.kind() != NUMBER || value.scalar_number() == self.last_height {
+                changes.set_null(c"site.fenceHeight");
+                refresh.push(c"site.fenceHeight".into());
+            }
+        }
+        let height = changes.view().field(c"site.fenceHeight");
+        if !height.is_null() {
+            self.last_height = height.as_number(self.height);
+        }
+        (default, refresh)
+    }
+}
+
+struct PlanDefaultsEdit {
+    site: RefCell<SiteDefaults>,
+    devices: DeviceChoices,
 }
 
 unsafe extern "C" fn plan_format_edit(h: *mut c_void, changes: *mut Json, ctx: *mut c_void) {
-    site_defaults_edit(h, changes, ctx as *mut PlanDefaultsEdit);
-    device_table_edit(h, changes, (*(ctx as *mut PlanDefaultsEdit)).devices);
+    // SAFETY: inspect_settings pins this context until the last callback
+    // returns. The inspector and the catalog are separate trees.
+    let state = unsafe { &*ctx.cast::<PlanDefaultsEdit>() };
+    let (height, refresh) = unsafe {
+        state.site.borrow_mut().update(
+            PlanEdit::from_raw(changes),
+            PlanRef::from_raw(scene_library().data).field(c"site"),
+        )
+    };
+    if let Some(height) = height {
+        inspector_number_default(h, c"site.fenceHeight", height, None);
+    }
+    for path in refresh {
+        refresh_inspector_field(h, path.as_ptr().cast_mut());
+    }
+    device_table_edit(h, changes, &state.devices);
     if flag(changes, c"_defaultDisplay".as_ptr().cast_mut()) {
         setstr(
             changes,
@@ -2804,42 +2766,30 @@ pub unsafe extern "C" fn plan_defaults(page: *mut u16) {
         text(site, c"fenceStyle".as_ptr().cast_mut()),
     );
     let mut f: [Setting; 120] = [Setting { page: wide_ptr!("Plan"), path: c"_system".as_ptr().cast_mut(), label: wide_ptr!("Plan units"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:  if  (metric_plan(plan()) as i32) != 0  { c"Metric".as_ptr().cast_mut() } else { c"U.S. units".as_ptr().cast_mut() } , ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"unitDisplay.units".as_ptr().cast_mut(), label: wide_ptr!("Display units"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   units_options.as_ptr().cast_mut() , ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"_fraction".as_ptr().cast_mut(), label: wide_ptr!("Smallest fraction"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"2=1/2 inch|4=1/4 inch|8=1/8 inch|16=1/16 inch|32=1/32 inch".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"_decimalPlaces".as_ptr().cast_mut(), label: wide_ptr!("Decimal places"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Automatic|0=0|1=1|2=2|3=3|4=4".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"_example".as_ptr().cast_mut(), label: wide_ptr!("Example"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"_defaultDisplay".as_ptr().cast_mut(), label: wide_ptr!("Display format"), type_: ACTION_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Use plan units".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"ceilingHeight".as_ptr().cast_mut(), label: wide_ptr!("Ceiling height"), type_: POSITIVE, initial: 109.125f64, min: 1.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"floorThickness".as_ptr().cast_mut(), label: wide_ptr!("Floor structure"), type_: POSITIVE, initial: 12.625f64, min: 0.01f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Walls"), path: c"exteriorWallType".as_ptr().cast_mut(), label: wide_ptr!("Exterior wall type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: types }, Setting { page: wide_ptr!("Walls"), path: c"interiorWallType".as_ptr().cast_mut(), label: wide_ptr!("Interior wall type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: types }, Setting { page: wide_ptr!("Walls"), path: c"exteriorWallThickness".as_ptr().cast_mut(), label: wide_ptr!("Exterior wall thickness"), type_: POSITIVE, initial: 7.1875f64, min: 0.01f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Walls"), path: c"interiorWallThickness".as_ptr().cast_mut(), label: wide_ptr!("Interior wall thickness"), type_: POSITIVE, initial: 4.5f64, min: 0.01f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Walls"), path: c"autoMergeCollinearWalls".as_ptr().cast_mut(), label: wide_ptr!("Merge straight walls"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pony walls"), path: c"ponyDefaults.lowerTypeId".as_ptr().cast_mut(), label: wide_ptr!("Lower wall type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"stone-8".as_ptr().cast_mut(), items: types }, Setting { page: wide_ptr!("Pony walls"), path: c"ponyDefaults.height".as_ptr().cast_mut(), label: wide_ptr!("Split above floor"), type_: POSITIVE, initial: 36.0f64, min: 1.0f64, max: 10000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pony walls"), path: c"ponyDefaults.align".as_ptr().cast_mut(), label: wide_ptr!("Alignment"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"main-inside=Main layer inside|main-outside=Main layer outside|interior=Interior|exterior=Exterior|center=Center".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Pony walls"), path: c"ponyDefaults.cap".as_ptr().cast_mut(), label: wide_ptr!("Cap lower section"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Doors and windows"), path: c"openingDefaults.door-interior.width".as_ptr().cast_mut(), label: wide_ptr!("Interior door width"), type_: POSITIVE, initial: 32.0f64, min: 0.1f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Doors and windows"), path: c"openingDefaults.door-interior.height".as_ptr().cast_mut(), label: wide_ptr!("Interior door height"), type_: POSITIVE, initial: 80.0f64, min: 0.1f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Doors and windows"), path: c"openingDefaults.door-exterior.width".as_ptr().cast_mut(), label: wide_ptr!("Exterior door width"), type_: POSITIVE, initial: 36.0f64, min: 0.1f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Doors and windows"), path: c"openingDefaults.door-exterior.height".as_ptr().cast_mut(), label: wide_ptr!("Exterior door height"), type_: POSITIVE, initial: 80.0f64, min: 0.1f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Doors and windows"), path: c"openingDefaults.window.width".as_ptr().cast_mut(), label: wide_ptr!("Window width"), type_: POSITIVE, initial: 36.0f64, min: 0.1f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Doors and windows"), path: c"openingDefaults.window.height".as_ptr().cast_mut(), label: wide_ptr!("Window height"), type_: POSITIVE, initial: 48.0f64, min: 0.1f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Doors and windows"), path: c"openingDefaults.window.sill".as_ptr().cast_mut(), label: wide_ptr!("Window sill"), type_: DISTANCE, initial: 32.0f64, min: 0.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Schedule labels"), path: c"scheduleLabels.door.format".as_ptr().cast_mut(), label: wide_ptr!("Door labels"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"both=Callout and label|label=Label only|callout=Callout only".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Schedule labels"), path: c"scheduleLabels.door.prefix".as_ptr().cast_mut(), label: wide_ptr!("Door prefix"), type_: LABEL, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"D".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Schedule labels"), path: c"scheduleLabels.door.start".as_ptr().cast_mut(), label: wide_ptr!("First door number"), type_: INTEGER, initial: 1.0f64, min: 0.0f64, max: 999999.0f64, ..Default::default() }, Setting { page: wide_ptr!("Schedule labels"), path: c"scheduleLabels.window.format".as_ptr().cast_mut(), label: wide_ptr!("Window labels"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"both=Callout and label|label=Label only|callout=Callout only".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Schedule labels"), path: c"scheduleLabels.window.prefix".as_ptr().cast_mut(), label: wide_ptr!("Window prefix"), type_: LABEL, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"W".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Schedule labels"), path: c"scheduleLabels.window.start".as_ptr().cast_mut(), label: wide_ptr!("First window number"), type_: INTEGER, initial: 1.0f64, min: 0.0f64, max: 999999.0f64, ..Default::default() }, Setting { page: wide_ptr!("Room labels"), path: c"roomLabels.name".as_ptr().cast_mut(), label: wide_ptr!("Name"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Room labels"), path: c"roomLabels.dims".as_ptr().cast_mut(), label: wide_ptr!("Dimensions"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Room labels"), path: c"roomLabels.area".as_ptr().cast_mut(), label: wide_ptr!("Area"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Room labels"), path: c"roomLabels.areaKind".as_ptr().cast_mut(), label: wide_ptr!("Measure to"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"interior=Interior|standard=Standard".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Room labels"), path: c"roomLabels.size".as_ptr().cast_mut(), label: wide_ptr!("Text height"), type_: POSITIVE, initial: 9.0f64, min: 0.1f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Room labels"), path: c"roomLabels.uppercase".as_ptr().cast_mut(), label: wide_ptr!("Uppercase names"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Room labels"), path: c"roomLabels.unspecified".as_ptr().cast_mut(), label: wide_ptr!("Unnamed rooms"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"none=Hide|size=Show size only".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roofPitch".as_ptr().cast_mut(), label: wide_ptr!("Pitch"), type_: ROOF_PITCH, initial: 6.0f64, min: 0.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roofPitchDegrees".as_ptr().cast_mut(), label: wide_ptr!("Pitch in degrees"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"autoRoof".as_ptr().cast_mut(), label: wide_ptr!("Auto rebuild roofs"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"eaveOverhang".as_ptr().cast_mut(), label: wide_ptr!("Eave overhang"), type_: DISTANCE, initial: 18.0f64, min: 0.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"gableOverhang".as_ptr().cast_mut(), label: wide_ptr!("Gable overhang"), type_: DISTANCE, initial: 12.0f64, min: 0.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roofThickness".as_ptr().cast_mut(), label: wide_ptr!("Thickness"), type_: POSITIVE, initial: 8.75f64, min: 0.01f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"rafterDepth".as_ptr().cast_mut(), label: wide_ptr!("Rafter depth"), type_: POSITIVE, initial: 7.25f64, min: 0.01f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roofFraming".as_ptr().cast_mut(), label: wide_ptr!("Framing"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"rafters=Rafters|trusses=Trusses".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"fasciaHeight".as_ptr().cast_mut(), label: wide_ptr!("Fascia height"), type_: DISTANCE, initial: 7.25f64, min: 0.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"soffit".as_ptr().cast_mut(), label: wide_ptr!("Soffit"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"boxed=Boxed|sloped=Sloped|open=Open".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"gutters".as_ptr().cast_mut(), label: wide_ptr!("Gutters"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dormer"), path: c"roofDormerDefaults.type".as_ptr().cast_mut(), label: wide_ptr!("Roof style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"gable=Gable|hip=Hip|shed=Shed|gambrel=Gambrel|mansard=Mansard|barrel=Barrel".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Dormer"), path: c"roofDormerDefaults.width".as_ptr().cast_mut(), label: wide_ptr!("Width"), type_: POSITIVE, initial: 66.0f64, min: 24.0f64, max: 360.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dormer"), path: c"roofDormerDefaults.wallHeight".as_ptr().cast_mut(), label: wide_ptr!("Wall height"), type_: POSITIVE, initial: 48.0f64, min: 18.0f64, max: 144.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dormer"), path: c"roofDormerDefaults.pitch".as_ptr().cast_mut(), label: wide_ptr!("Pitch"), type_: ROOF_PITCH, initial: dp, min: 0.5f64, max: 24.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dormer"), path: c"roofDormerDefaults.upperPitch".as_ptr().cast_mut(), label: wide_ptr!("Upper pitch"), type_: ROOF_PITCH, initial:  (if  (is(dm, c"type".as_ptr().cast_mut(), c"mansard".as_ptr().cast_mut()) as i32) != 0  { 4 } else { 5 }) as f64 , min: 0.5f64, max: 24.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dormer"), path: c"roofDormerDefaults.inFromEave".as_ptr().cast_mut(), label: wide_ptr!("In from eave"), type_: POSITIVE, initial:  (if  (is(dm, c"type".as_ptr().cast_mut(), c"mansard".as_ptr().cast_mut()) as i32) != 0  { 14 } else { 18 }) as f64 , min: 2.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dormer"), path: c"roofDormerDefaults.overhang".as_ptr().cast_mut(), label: wide_ptr!("Overhang"), type_: DISTANCE, initial: 6.0f64, min: 0.0f64, max: 36.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dormer"), path: c"roofDormerDefaults.windowWidth".as_ptr().cast_mut(), label: wide_ptr!("Window width"), type_: DISTANCE, initial: 36.0f64, min: 0.0f64, max: 240.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dormer"), path: c"roofDormerDefaults.windowHeight".as_ptr().cast_mut(), label: wide_ptr!("Window height"), type_: DISTANCE, initial: 30.0f64, min: 0.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dimensions"), path: c"dimStyle.textSize".as_ptr().cast_mut(), label: wide_ptr!("Text height"), type_: POSITIVE, initial: 6.0f64, min: 0.1f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dimensions"), path: c"dimStyle.arrow".as_ptr().cast_mut(), label: wide_ptr!("End marks"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"tick=Tick|arrow=Arrow|dot=Dot|none=None".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Dimensions"), path: c"dimStyle.arrowSize".as_ptr().cast_mut(), label: wide_ptr!("End mark size (0 = auto)"), type_: DISTANCE, initial: 0.0f64, min: 0.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dimensions"), path: c"dimStyle.extGap".as_ptr().cast_mut(), label: wide_ptr!("Extension gap"), type_: DISTANCE, initial: 3.0f64, min: 0.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dimensions"), path: c"dimStyle.extOver".as_ptr().cast_mut(), label: wide_ptr!("Extension beyond line"), type_: DISTANCE, initial: 3.0f64, min: 0.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dimensions"), path: c"dimStyle.firstOffset".as_ptr().cast_mut(), label: wide_ptr!("First line offset"), type_: POSITIVE, initial: 40.0f64, min: 1.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dimensions"), path: c"dimStyle.separation".as_ptr().cast_mut(), label: wide_ptr!("Line separation"), type_: POSITIVE, initial: 20.0f64, min: 1.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dimensions"), path: c"dimStyle.color".as_ptr().cast_mut(), label: wide_ptr!("Line color (#RRGGBB)"), type_: HEX_COLOR, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"#22211e".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Dimensions"), path: c"dimStyle.weight".as_ptr().cast_mut(), label: wide_ptr!("Weight"), type_: REAL_VALUE, initial: 0.75f64, min: 0.01f64, max: 20.0f64, ..Default::default() }, Setting { page: wide_ptr!("Electrical"), path: c"electrical.useDefaultHeights".as_ptr().cast_mut(), label: wide_ptr!("Use default heights"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Electrical"), path: c"electrical.outletHeight".as_ptr().cast_mut(), label: wide_ptr!("Outlet height"), type_: DISTANCE, initial: 14.0f64, min: 2.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Electrical"), path: c"electrical.switchHeight".as_ptr().cast_mut(), label: wide_ptr!("Switch height"), type_: DISTANCE, initial: 48.0f64, min: 2.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Electrical"), path: c"electrical.aboveCabinet".as_ptr().cast_mut(), label: wide_ptr!("Above cabinet"), type_: DISTANCE, initial: 6.0f64, min: 0.0f64, max: 60.0f64, ..Default::default() }, Setting { page: wide_ptr!("Electrical"), path: c"electrical.cabinetSide".as_ptr().cast_mut(), label: wide_ptr!("Cabinet side"), type_: DISTANCE, initial: 32.0f64, min: 2.0f64, max: 96.0f64, ..Default::default() }, Setting { page: wide_ptr!("Electrical"), path: c"electrical.garageHeight".as_ptr().cast_mut(), label: wide_ptr!("Garage outlet"), type_: DISTANCE, initial: 48.0f64, min: 2.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Electrical"), path: c"electrical.autoSwitches".as_ptr().cast_mut(), label: wide_ptr!("Automatic switches"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Electrical"), path: c"electrical.showLabels".as_ptr().cast_mut(), label: wide_ptr!("Show labels"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Electrical"), path: c"_devices".as_ptr().cast_mut(), label: wide_ptr!("Default library objects"), type_: ACTION_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Choose and Edit...".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Wiring"), path: c"electrical.curvature".as_ptr().cast_mut(), label: wide_ptr!("Curvature"), type_: REAL_VALUE, initial: 0.2f64, min: 0.0f64, max: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Wiring"), path: c"electrical.lineStyle".as_ptr().cast_mut(), label: wide_ptr!("Line style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"dashed=Dashed|dotted=Dotted|solid=Solid".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Wiring"), path: c"electrical.lineColor".as_ptr().cast_mut(), label: wide_ptr!("Wire color (#RRGGBB)"), type_: HEX_COLOR, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"#3a3732".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"studSpacing".as_ptr().cast_mut(), label: wide_ptr!("Stud spacing"), type_: POSITIVE, initial: 16.0f64, min: 8.0f64, max: 48.0f64, ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"joistSpacing".as_ptr().cast_mut(), label: wide_ptr!("Joist spacing"), type_: POSITIVE, initial: 16.0f64, min: 8.0f64, max: 48.0f64, ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"rafterSpacing".as_ptr().cast_mut(), label: wide_ptr!("Rafter spacing"), type_: POSITIVE, initial: 24.0f64, min: 8.0f64, max: 48.0f64, ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"topPlates".as_ptr().cast_mut(), label: wide_ptr!("Top plates"), type_: INTEGER, initial: 2.0f64, min: 1.0f64, max: 3.0f64, ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"bottomPlates".as_ptr().cast_mut(), label: wide_ptr!("Bottom plates"), type_: INTEGER, initial: 1.0f64, min: 1.0f64, max: 2.0f64, ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"headerPlies".as_ptr().cast_mut(), label: wide_ptr!("Header plies"), type_: INTEGER, initial: 2.0f64, min: 1.0f64, max: 4.0f64, ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"rimJoists".as_ptr().cast_mut(), label: wide_ptr!("Rim joists"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"midspanBlocking".as_ptr().cast_mut(), label: wide_ptr!("Midspan blocking"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"collarTies".as_ptr().cast_mut(), label: wide_ptr!("Collar ties"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Site"), path: c"latitude".as_ptr().cast_mut(), label: wide_ptr!("Latitude"), type_: REAL_VALUE, initial: 39.1f64, min:   -90i32  as f64 , max: 90.0f64, ..Default::default() }, Setting { page: wide_ptr!("Site"), path: c"longitude".as_ptr().cast_mut(), label: wide_ptr!("Longitude"), type_: REAL_VALUE, initial:  -94.6f64 , min:   -180i32  as f64 , max: 180.0f64, ..Default::default() }, Setting { page: wide_ptr!("Site"), path: c"northAngle".as_ptr().cast_mut(), label: wide_ptr!("North angle (degrees)"), type_: REAL_VALUE, initial: 0.0f64, min:   -360i32  as f64 , max: 360.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"site.terrainMaterial".as_ptr().cast_mut(), label: wide_ptr!("Surface material"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: terrain_materials }, Setting { page: wide_ptr!("Terrain"), path: c"site.skirtMaterial".as_ptr().cast_mut(), label: wide_ptr!("Skirt material"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: terrain_materials }, Setting { page: wide_ptr!("Terrain"), path: c"site.skirt".as_ptr().cast_mut(), label: wide_ptr!("Skirt thickness"), type_: POSITIVE, initial: 24.0f64, min: 1.0f64, max: 360.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"site.pad".as_ptr().cast_mut(), label: wide_ptr!("Flatten building pad"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"site.padMargin".as_ptr().cast_mut(), label: wide_ptr!("Pad margin"), type_: DISTANCE, initial: 60.0f64, min: 0.0f64, max: 600.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"site.terrainWallHeight".as_ptr().cast_mut(), label: wide_ptr!("Terrain wall height"), type_: POSITIVE, initial: 60.0f64, min: 1.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"site.curbHeight".as_ptr().cast_mut(), label: wide_ptr!("Terrain curb height"), type_: POSITIVE, initial: 6.0f64, min: 1.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"_resetSite".as_ptr().cast_mut(), label: wide_ptr!("Terrain and site defaults"), type_: ACTION_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Reset all".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Terrain modifiers"), path: c"site.hillHeight".as_ptr().cast_mut(), label: wide_ptr!("Hill height"), type_: POSITIVE, initial: 48.0f64, min: 1.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain modifiers"), path: c"site.valleyDepth".as_ptr().cast_mut(), label: wide_ptr!("Valley depth"), type_: POSITIVE, initial: 48.0f64, min: 1.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain modifiers"), path: c"site.raisedHeight".as_ptr().cast_mut(), label: wide_ptr!("Raised region height"), type_: POSITIVE, initial: 24.0f64, min: 1.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain modifiers"), path: c"site.loweredDepth".as_ptr().cast_mut(), label: wide_ptr!("Lowered region depth"), type_: POSITIVE, initial: 24.0f64, min: 1.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Driveways"), path: c"site.drivewayWidth".as_ptr().cast_mut(), label: wide_ptr!("Width"), type_: POSITIVE, initial: 144.0f64, min: 24.0f64, max: 600.0f64, ..Default::default() }, Setting { page: wide_ptr!("Driveways"), path: c"site.drivewayMaterial".as_ptr().cast_mut(), label: wide_ptr!("Material"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: paving }, Setting { page: wide_ptr!("Driveways"), path: c"site.drivewayThickness".as_ptr().cast_mut(), label: wide_ptr!("Thickness"), type_: POSITIVE, initial: 4.0f64, min: 1.0f64, max: 24.0f64, ..Default::default() }, Setting { page: wide_ptr!("Driveways"), path: c"site.drivewayCurb".as_ptr().cast_mut(), label: wide_ptr!("Curbs"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Sidewalks"), path: c"site.sidewalkWidth".as_ptr().cast_mut(), label: wide_ptr!("Width"), type_: POSITIVE, initial: 48.0f64, min: 12.0f64, max: 240.0f64, ..Default::default() }, Setting { page: wide_ptr!("Sidewalks"), path: c"site.sidewalkMaterial".as_ptr().cast_mut(), label: wide_ptr!("Material"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: paving }, Setting { page: wide_ptr!("Sidewalks"), path: c"site.sidewalkThickness".as_ptr().cast_mut(), label: wide_ptr!("Thickness"), type_: POSITIVE, initial: 4.0f64, min: 1.0f64, max: 12.0f64, ..Default::default() }, Setting { page: wide_ptr!("Sidewalks"), path: c"site.pathWidth".as_ptr().cast_mut(), label: wide_ptr!("Garden path width"), type_: POSITIVE, initial: 36.0f64, min: 12.0f64, max: 240.0f64, ..Default::default() }, Setting { page: wide_ptr!("Sidewalks"), path: c"site.pavingThickness".as_ptr().cast_mut(), label: wide_ptr!("Garden path thickness"), type_: POSITIVE, initial: 4.0f64, min: 1.0f64, max: 12.0f64, ..Default::default() }, Setting { page: wide_ptr!("Fencing"), path: c"site.fenceStyle".as_ptr().cast_mut(), label: wide_ptr!("Style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   fence_styles.as_ptr().cast_mut() , ..Default::default() }, Setting { page: wide_ptr!("Fencing"), path: c"site.fenceHeight".as_ptr().cast_mut(), label: wide_ptr!("Height"), type_: POSITIVE, initial: number(fence, c"height".as_ptr().cast_mut(), 72.0f64), min: 12.0f64, max: 144.0f64, ..Default::default() }, Setting { page: wide_ptr!("Fencing"), path: c"site.postSpacing".as_ptr().cast_mut(), label: wide_ptr!("Maximum post spacing"), type_: POSITIVE, initial: 96.0f64, min: 24.0f64, max: 192.0f64, ..Default::default() }, Setting { page: wide_ptr!("Plants"), path: c"plantGrowthYears".as_ptr().cast_mut(), label: wide_ptr!("Age of new plants"), type_: INTEGER, initial: 5.0f64, min: 0.0f64, max: 20.0f64, ..Default::default() }, Setting { page: wide_ptr!("Plants"), path: c"plantSeason".as_ptr().cast_mut(), label: wide_ptr!("Season shown"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"growing=Growing season|spring=Spring|summer=Summer|fall=Fall|winter=Winter".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Plants"), path: c"plantRender".as_ptr().cast_mut(), label: wide_ptr!("Place new plants as"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"3d=3D plant|image=Plant image".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Plants"), path: c"plantZone".as_ptr().cast_mut(), label: wide_ptr!("Hardiness zone (0 for none)"), type_: INTEGER, initial: 0.0f64, min: 0.0f64, max: 13.0f64, ..Default::default() }, Setting { page: wide_ptr!("Reset Settings"), path: c"_restore".as_ptr().cast_mut(), label: wide_ptr!("Apply when I click OK"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:  if ! get( app().templates.get(),  if  (metric_plan(plan()) as i32) != 0  { c"metric".as_ptr().cast_mut() } else { c"imperial".as_ptr().cast_mut() } ) .is_null() { c"keep=Keep my edits|mine=Reset to My Defaults|factory=Reset to factory defaults".as_ptr().cast_mut() } else { c"keep=Keep my edits|factory=Reset to factory defaults".as_ptr().cast_mut() } , ..Default::default() }, Setting { page: wide_ptr!("Reset Settings"), path: c"_scope".as_ptr().cast_mut(), label: wide_ptr!("Reset applies to"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"This plan's default settings.".as_ptr().cast_mut(), ..Default::default() }];
-    let mut devices0: DeviceChoices = DeviceChoices::default();
-    let mut combined: [Setting; 150] = [Setting::default(); 150];
-    let mut prefix: i32 = 0;
-    while (prefix < ((size_of::<[Setting; 120]>() / size_of::<Setting>()) as i32)
-        && wcscmp(f[prefix as usize].page, wide_ptr!("Wiring")) != 0)
-    {
-        prefix += 1;
-    }
-    memcpy(
-        (&raw mut combined as *mut Setting) as *mut c_void,
-        (&raw mut f as *mut Setting) as *mut c_void,
-        ((prefix as usize) * size_of::<Setting>()),
+    let devices = DeviceChoices::new(
+        PlanRef::from_raw(scene_library().data),
+        PlanRef::from_raw(s).field(c"electrical"),
     );
-    let mut extra: i32 = device_fields(
-        (&raw mut combined as *mut Setting).offset(prefix as isize),
-        &raw mut devices0,
-        get(s, c"electrical".as_ptr().cast_mut()),
-    );
-    memcpy(
-        (&raw mut combined as *mut Setting)
-            .offset(prefix as isize)
-            .offset(extra as isize) as *mut c_void,
-        (&raw mut f as *mut Setting).offset(prefix as isize) as *mut c_void,
-        (((((size_of::<[Setting; 120]>() / size_of::<Setting>()) as i32) - prefix) as usize)
-            * size_of::<Setting>()),
-    );
-    let layers: *mut Json = cad_layer_choices(text(
-        get(s, c"cadDefaults".as_ptr().cast_mut()),
-        c"layer".as_ptr().cast_mut(),
+    let prefix = f
+        .iter()
+        .position(|field| {
+            !field.page.is_null() && wide_units(field.page) == wide_content(wide_str!("Wiring"))
+        })
+        .unwrap_or(f.len());
+    let mut combined = Vec::with_capacity(f.len() + devices.fields.len() + 13);
+    combined.extend_from_slice(&f[..prefix]);
+    devices.append_fields(&mut combined);
+    combined.extend_from_slice(&f[prefix..]);
+    let layers = json::Owned::take_root(cad_layer_choices(
+        PlanRef::from_raw(s)
+            .field(c"cadDefaults")
+            .text(c"layer")
+            .as_ptr()
+            .cast_mut(),
     ));
-    extra += cad_default_fields(
-        (&raw mut combined as *mut Setting)
-            .offset((((size_of::<[Setting; 120]>() / size_of::<Setting>()) as i32) as isize))
-            .offset(extra as isize),
-        layers,
-    );
+    combined.extend(cad_defaults(
+        layers.as_ref().map_or(PlanRef::empty(), json::Owned::view),
+    ));
     let mut plant_keys: [*mut i8; 4] = [
         c"plantGrowthYears".as_ptr().cast_mut(),
         c"plantSeason".as_ptr().cast_mut(),
@@ -2890,22 +2840,19 @@ pub unsafe extern "C" fn plan_defaults(page: *mut u16) {
     let mut ui: Inspector = Inspector {
         title: wide_ptr!("Default Settings"),
         target: s,
-        fields: &raw mut combined as *mut Setting,
-        count: (((size_of::<[Setting; 120]>() / size_of::<Setting>()) as i32) + extra),
+        fields: combined.as_mut_ptr(),
+        count: combined.len() as i32,
         owner: null_mut::<c_void>(),
         initial_page: page,
         defaults: plant_values,
         ..Default::default()
     };
     let mut state: PlanDefaultsEdit = PlanDefaultsEdit {
-        fence: fence,
-        height: PlanRef::from_raw(fence).number(c"height", 72.),
-        last_height: number(
-            site,
-            c"fenceHeight".as_ptr().cast_mut(),
-            number(fence, c"height".as_ptr().cast_mut(), 72.0f64),
-        ),
-        devices: &raw mut devices0,
+        site: RefCell::new(SiteDefaults::new(
+            PlanRef::from_raw(site),
+            PlanRef::from_raw(fence),
+        )),
+        devices,
     };
     ui.context = &raw mut state as *mut c_void;
     ui.on_edit = Some(plan_format_edit);
@@ -2942,7 +2889,10 @@ pub unsafe extern "C" fn plan_defaults(page: *mut u16) {
             }
         }
         accept_format(s);
-        save_device_choices(s, &raw mut devices0);
+        state.devices.save(
+            PlanEdit::from_raw(s),
+            PlanRef::from_raw(scene_library().data),
+        );
         update_dormer_pitch(
             get(s, c"roofDormerDefaults".as_ptr().cast_mut()),
             dp,
@@ -3005,8 +2955,6 @@ pub unsafe extern "C" fn plan_defaults(page: *mut u16) {
     }
     drop(plant_values);
     drop(terrain_materials);
-    drop(layers);
-    free_device_choices(&raw mut devices0);
 }
 
 unsafe fn information_row(rows: *mut Json, label: *mut i8, value: *mut i8) {
@@ -3344,4 +3292,150 @@ fn recent_preferences_are_compacted_without_changing_valid_order() {
     prefs.edit().set_strings(c"recentFiles", [long.as_c_str()]);
     normalize_recent(prefs.edit());
     assert_eq!(prefs.view().field(c"recentFiles").count(), 0);
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+
+    fn tree(input: &[u8]) -> json::Owned {
+        json::Owned::from_bytes(input).unwrap()
+    }
+
+    fn library() -> json::Owned {
+        tree(br#"{
+            "items":{
+                "b":{"id":"b","name":"Bright","category":"Lighting/Ceiling","mount":"ceiling","lights":[{}]},
+                "a":{"id":"a","name":"Amber","category":"Lighting/Ceiling","mount":"ceiling","lights":[{}]},
+                "s":{"id":"s","name":"Switch","electrical":{"kind":"switch"},"mount":"wall"}
+            },
+            "electrical":{
+                "slots":[["lightCeiling","Ceiling"],["switch","Switch"]],
+                "defaults":{"library":{"lightCeiling":"a","switch":"s"},"libraryProps":{}}
+            }
+        }"#)
+    }
+
+    #[test]
+    fn inspector_options_own_their_names_and_keep_stable_storage() {
+        let mut out = Vec::new();
+        let choices = {
+            let data = library();
+            let choices = DeviceChoices::new(data.view(), PlanRef::empty());
+            choices.append_fields(&mut out);
+            choices
+        };
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[2].type_, CHECK_BOX);
+        for (field, setting) in choices.fields.iter().zip(&out) {
+            assert_eq!(setting.label.cast_const(), field.label.as_ptr());
+            assert_eq!(setting.path.cast_const(), field.path.as_ptr());
+            assert_eq!(setting.items.cast_const(), field.items.as_ptr());
+        }
+        assert_eq!(choices.fields[0].items.view().count(), 2);
+        assert_eq!(choices.fields[1].items.view().count(), 1);
+        assert_eq!(
+            choices.fields[0].path.as_c_str(),
+            c"electrical.library.lightCeiling"
+        );
+        assert_eq!(
+            wide_content(&choices.fields[0].label),
+            wide_content(wide_str!("Ceiling"))
+        );
+    }
+
+    #[test]
+    fn draft_rejects_other_roles_and_commits_only_on_acceptance() {
+        let data = library();
+        let choices = DeviceChoices::new(data.view(), PlanRef::empty());
+        let mut changes = tree(br#"{"electrical.library.lightCeiling":"b","electrical.library.switch":"a","_resetElectrical":true}"#);
+        let draft = choices
+            .draft(choices.working.borrow().view(), changes.view(), data.view())
+            .unwrap();
+        assert!(draft.view().field(c"library").is(c"lightCeiling", c"b"));
+        assert!(draft.view().field(c"library").is(c"switch", c"s"));
+        assert!(choices
+            .working
+            .borrow()
+            .view()
+            .field(c"library")
+            .is(c"lightCeiling", c"a"));
+        choices.publish(draft.view(), changes.edit());
+        assert!(!changes.view().flag(c"_resetElectrical"));
+        assert!(changes.view().is(c"electrical.library.switch", c"s"));
+        let mut reset = tree(br#"{"electrical":{"library":{"lightCeiling":"b"},"curvature":0.25},"_resetElectrical":true}"#);
+        choices.save(reset.edit(), data.view());
+        let saved = reset.view().field(c"electrical");
+        assert!(saved.field(c"library").is(c"lightCeiling", c"a"));
+        assert_eq!(saved.num(c"curvature"), 0.25);
+        assert!(reset.view().field(c"_resetElectrical").is_null());
+    }
+
+    #[test]
+    fn a_refreshed_device_list_rejects_old_tags_and_removed_items() {
+        let data = library();
+        let cfg = tree(br#"{"library":{"lightCeiling":"b"}}"#);
+        let mut table = DeviceTable::new(cfg, Some(c"lightCeiling"));
+        assert_eq!(table.refresh(data.view(), &[], FEET, 99), Some(1));
+        let tag = control_tag(table.generation, 1).unwrap();
+        assert_eq!(table.row_for(tag), Some(1));
+        assert_eq!(table.refresh(data.view(), &[], FEET, usize::MAX), Some(1));
+        assert_eq!(table.row_for(tag), None);
+        assert_eq!(
+            table.row_for(control_tag(table.generation, 2).unwrap()),
+            None
+        );
+        assert!(table.finish(PlanRef::empty()).is_none());
+        assert!(control_tag(0, i32::MAX as usize).is_none());
+    }
+
+    #[test]
+    fn device_properties_are_filtered_and_follow_the_same_fixture_only() {
+        let data = library();
+        let mut cfg = json::Owned::empty_object();
+        let item = device_in(data.view(), c"a");
+        let key = c"lightCeiling";
+        let props =
+            tree(br#"{"lumens":1234,"lightSources":[{"kelvin":2700}],"name":"Room label"}"#);
+        let saved = DeviceDefault::new(key, item, props.view()).unwrap();
+        std::mem::drop(props);
+        assert!(saved.apply(cfg.edit()));
+        assert!(DeviceDefault::new(key, item, PlanRef::empty())
+            .unwrap()
+            .apply(cfg.edit()));
+        let p = cfg.view().field(c"libraryProps").field(key);
+        assert_eq!(p.count(), 2);
+        assert_eq!(p.num(c"lumens"), 1234.);
+        assert_eq!(p.field(c"lightSources").at(0).num(c"kelvin"), 2700.);
+        let change =
+            DeviceDefault::new(key, device_in(data.view(), c"b"), PlanRef::empty()).unwrap();
+        assert!(change.apply(cfg.edit()));
+        assert!(cfg.view().field(c"libraryProps").field(key).is_null());
+        let mut invalid = tree(br#"{"libraryProps":7}"#);
+        assert!(!DeviceDefault::new(key, item, PlanRef::empty())
+            .unwrap()
+            .apply(invalid.edit()));
+        assert!(invalid.view().field(c"library").is_null());
+    }
+
+    #[test]
+    fn fence_changes_copy_defaults_and_keep_custom_heights() {
+        let site = tree(br#"{"styles":{"picket":{"height":36},"privacy":{"height":72}},"defaults":{"fenceStyle":"picket","fenceHeight":36}}"#);
+        let mut state = SiteDefaults::new(PlanRef::empty(), PlanRef::empty());
+        let mut changes = tree(br#"{"site.fenceStyle":"picket","site.fenceHeight":72}"#);
+        let (default, refresh) = state.update(changes.edit(), site.view());
+        assert_eq!(default, Some(36.));
+        assert_eq!(refresh, [c"site.fenceHeight".to_owned()]);
+        assert_eq!(changes.view().field(c"site.fenceHeight").kind(), NIL);
+        let mut custom = tree(br#"{"site.fenceStyle":"privacy","site.fenceHeight":48}"#);
+        let (default, refresh) = state.update(custom.edit(), site.view());
+        assert_eq!(default, Some(72.));
+        assert!(refresh.is_empty());
+        assert_eq!(custom.view().num(c"site.fenceHeight"), 48.);
+        custom.edit().set_flag(c"_resetSite", true);
+        let (default, refresh) = state.update(custom.edit(), site.view());
+        assert_eq!(default, Some(36.));
+        assert_eq!(refresh.len(), 2);
+        assert_eq!(custom.view().num(c"site.fenceHeight"), 36.);
+    }
 }

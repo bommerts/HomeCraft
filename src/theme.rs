@@ -1346,18 +1346,42 @@ pub(crate) extern "system" fn compare_list_tags(a: i64, b: i64, _context: i64) -
     a.cmp(&b) as i32
 }
 
+// A refreshed control can receive delayed notifications from the previous
+// population. The low 32 bits encode index + 1. A zero tag never selects a row.
+pub(crate) fn control_tag(generation: u32, index: usize) -> Option<i64> {
+    if index >= i32::MAX as usize {
+        return None;
+    }
+    Some((i64::from(generation) << 32) | (index as i64 + 1))
+}
+
+pub(crate) fn control_index(tag: i64, generation: u32, len: usize) -> Option<usize> {
+    if (tag as u64 >> 32) as u32 != generation {
+        return None;
+    }
+    let index = (tag as u32 as usize).checked_sub(1)?;
+    (index < len.min(i32::MAX as usize)).then_some(index)
+}
+
 /// # Safety
-/// Supply a live list view with numeric tags created by list_tags.
-pub(crate) unsafe fn list_row_number(list: *mut c_void, index: i32, len: usize) -> Option<usize> {
+/// The handle must identify a live list view on its owning thread.
+pub(crate) unsafe fn list_item_tag(list: *mut c_void, index: i32) -> Option<i64> {
     let mut item = tagLVITEMW {
         mask: 4,
         iItem: index,
         ..Default::default()
     };
+    // SAFETY: the stack item is live through the synchronous LVM_GETITEMW.
     if index < 0 || unsafe { SendMessageW(list, 4096 + 75, 0, &raw mut item as i64) } == 0 {
         return None;
     }
-    list_tag_index(item.lParam, len)
+    Some(item.lParam)
+}
+
+/// # Safety
+/// Supply a live list view with numeric tags created by list_tags.
+pub(crate) unsafe fn list_row_number(list: *mut c_void, index: i32, len: usize) -> Option<usize> {
+    list_tag_index(unsafe { list_item_tag(list, index)? }, len)
 }
 
 /// # Safety
