@@ -1,4 +1,5 @@
 use crate::*;
+use std::ffi::{CStr, CString};
 pub(crate) fn transform_block(b: PlanRef<'_>, p: V) -> V {
     let scaled = v(p.x * b.number(c"sx", 1.0), p.y * b.number(c"sy", 1.0));
     add(b.point(c"at"), rotate(scaled, b.num(c"angle")))
@@ -12,279 +13,277 @@ pub unsafe extern "C" fn block_point(b: *mut Json, p: V) -> V {
     transform_block(unsafe { PlanRef::from_raw(b) }, p)
 }
 
-unsafe fn map_path(b: *mut Json, pts: *mut Json) {
-    {
-        let mut i: i32 = 0;
-        while i < count(pts) {
-            setxy(at(pts, i), block_point(b, xy(at(pts, i))));
-            i += 1;
-        }
+fn map_path(block: PlanRef<'_>, mut points: PlanEdit<'_>) {
+    for i in 0..points.view().count() {
+        let mut p = points.at(i);
+        let q = transform_block(block, p.view().xy());
+        p.set_xy(q);
     }
 }
 
-unsafe fn scaled_ellipse(out: *mut Json, s: *mut Json, x: f64, y: f64, angle: f64) {
-    let rx: f64 = num(s, c"rx".as_ptr().cast_mut());
-    let ry: f64 = num(s, c"ry".as_ptr().cast_mut());
-    let rot: f64 = num(s, c"rot".as_ptr().cast_mut());
-    if fabs(fabs(x) - fabs(y)) < 1e-09f64 || fabs(sin(rot)) < 1e-10f64 {
-        setnum(out, c"rx".as_ptr().cast_mut(), rx * fabs(x));
-        setnum(out, c"ry".as_ptr().cast_mut(), ry * fabs(y));
-        setnum(
-            out,
-            c"rot".as_ptr().cast_mut(),
-            angle + (if x * y < 0.0f64 { (-rot) } else { rot }),
-        );
+fn scaled_ellipse(mut out: PlanEdit<'_>, source: PlanRef<'_>, x: f64, y: f64, angle: f64) {
+    let rx = source.num(c"rx");
+    let ry = source.num(c"ry");
+    let rot = source.num(c"rot");
+    if fabs(fabs(x) - fabs(y)) < 1e-9 || fabs(sin(rot)) < 1e-10 {
+        out.set_number(c"rx", rx * fabs(x));
+        out.set_number(c"ry", ry * fabs(y));
+        out.set_number(c"rot", angle + if x * y < 0. { -rot } else { rot });
         return;
     }
-    let c: f64 = cos(rot);
-    let d: f64 = sin(rot);
-    let a: f64 = x * c * rx;
-    let b: f64 = (-x) * d * ry;
-    let g: f64 = y * d * rx;
-    let h: f64 = y * c * ry;
-    let xx: f64 = a * a + b * b;
-    let yy: f64 = g * g + h * h;
-    let xy0: f64 = a * g + b * h;
-    let large: f64 = sqrt(0.5f64 * (xx + yy + hypot(xx - yy, 2.0f64 * xy0)));
-    if (!(fpclassify(2, 1, -1i32, -2i32, 0, large as f64) <= 0) || large < 1e-12f64) {
+    let c = cos(rot);
+    let d = sin(rot);
+    let (a, b) = (x * c * rx, -x * d * ry);
+    let (g, h) = (y * d * rx, y * c * ry);
+    let (xx, yy, xy) = (a * a + b * b, g * g + h * h, a * g + b * h);
+    let large = sqrt(0.5 * (xx + yy + hypot(xx - yy, 2. * xy)));
+    if !large.is_finite() || large < 1e-12 {
         return;
     }
-    setnum(out, c"rx".as_ptr().cast_mut(), large);
-    setnum(
-        out,
-        c"ry".as_ptr().cast_mut(),
-        fabs(x * y * rx * ry) / large,
-    );
-    setnum(
-        out,
-        c"rot".as_ptr().cast_mut(),
-        angle + 0.5f64 * atan2(2.0f64 * xy0, xx - yy),
-    );
+    out.set_number(c"rx", large);
+    out.set_number(c"ry", fabs(x * y * rx * ry) / large);
+    out.set_number(c"rot", angle + 0.5 * atan2(2. * xy, xx - yy));
 }
 
+fn stretched(block: PlanRef<'_>) -> bool {
+    fabs(fabs(block.number(c"sx", 1.)) - fabs(block.number(c"sy", 1.))) > 1e-6
+}
+
+pub(crate) fn stretched_part(block: PlanRef<'_>, source: PlanRef<'_>) -> bool {
+    (source.is(c"kind", c"arc") || (source.is(c"kind", c"ellipse") && source.flag(c"oval")))
+        && stretched(block)
+}
+
+/// # Safety
+/// The block and source are readable or null for the query.
 #[no_mangle]
 pub unsafe extern "C" fn stretched_curve(b: *mut Json, s: *mut Json) -> bool {
-    let b = PlanRef::from_raw(b);
-    let s = PlanRef::from_raw(s);
-
-    return ((s.is(c"kind", c"arc") as i32) != 0
-        || ((s.is(c"kind", c"ellipse") as i32) != 0 && (s.flag(c"oval") as i32) != 0))
-        && fabs(fabs(b.number(c"sx", 1.0f64)) - fabs(b.number(c"sy", 1.0f64))) > 1e-06f64;
+    unsafe { stretched_part(PlanRef::from_raw(b), PlanRef::from_raw(s)) }
 }
 
-unsafe fn stretch_curve(out: *mut Json, b: *mut Json, s: *mut Json) {
-    let curve = cad_polyline(PlanRef::from_raw(s), 192);
-    let pts = put(out, c"pts".as_ptr().cast_mut(), node(ARRAY));
-    let block = PlanRef::from_raw(b);
-    for p in curve.points {
-        push(pts, point(transform_block(block, p)));
-    }
-    setstr(
-        out,
-        c"kind".as_ptr().cast_mut(),
-        c"polyline".as_ptr().cast_mut(),
-    );
-    if curve.closed {
-        setbool(out, c"closed".as_ptr().cast_mut(), true);
-    }
-    let mut keys: [*mut i8; 4] = [
-        c"rx".as_ptr().cast_mut(),
-        c"ry".as_ptr().cast_mut(),
-        c"rot".as_ptr().cast_mut(),
-        c"oval".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-            unset(out, keys[i as usize]);
-            i += 1;
+pub(crate) fn placed_shape(block: PlanRef<'_>, source: PlanRef<'_>) -> Option<json::Owned> {
+    let mut placed = source.duplicate()?;
+    let mut out = placed.edit();
+    out.set_text(c"levelId", block.text(c"levelId"));
+    let x = block.number(c"sx", 1.);
+    let y = block.number(c"sy", 1.);
+    let angle = block.num(c"angle");
+    if stretched_part(block, source) {
+        let curve = cad_polyline(source, 192);
+        out.replace(
+            c"pts",
+            owned_ring(curve.points.into_iter().map(|p| transform_block(block, p))),
+        );
+        out.set_text(c"kind", c"polyline");
+        if curve.closed {
+            out.set_flag(c"closed", true);
+        }
+        for key in [c"rx", c"ry", c"rot", c"oval"] {
+            out.unset(key);
+        }
+    } else {
+        map_path(block, out.field(c"pts"));
+        if source.is(c"kind", c"circle") {
+            let r = source.num(c"r");
+            if stretched(block) {
+                out.set_text(c"kind", c"ellipse");
+                out.set_number(c"rx", r * fabs(x));
+                out.set_number(c"ry", r * fabs(y));
+                out.set_number(c"rot", angle);
+                out.unset(c"r");
+            } else {
+                out.set_number(c"r", r * fabs(x));
+            }
+        } else if source.is(c"kind", c"ellipse") {
+            scaled_ellipse(out, source, x, y, angle);
         }
     }
+    Some(placed)
 }
 
+fn placed_text(block: PlanRef<'_>, source: PlanRef<'_>) -> Option<json::Owned> {
+    let mut placed = source.duplicate()?;
+    let mut out = placed.edit();
+    out.set_text(c"levelId", block.text(c"levelId"));
+    out.set_point(c"at", transform_block(block, source.point(c"at")));
+    let scale = sqrt(fabs(block.number(c"sx", 1.) * block.number(c"sy", 1.)));
+    out.set_number(c"size", source.number(c"size", 8.) * scale);
+    if source.has(c"width") {
+        out.set_number(c"width", source.num(c"width") * scale);
+    }
+    out.set_number(c"angle", source.num(c"angle") + block.num(c"angle"));
+    let mut leaders = out.field(c"leaders");
+    for i in 0..leaders.view().count() {
+        map_path(block, leaders.at(i).field(c"pts"));
+    }
+    Some(placed)
+}
+
+/// # Safety
+/// Both input trees are readable or null. The caller owns the result.
 #[no_mangle]
 pub unsafe extern "C" fn cad_place_shape(b: *mut Json, s: *mut Json) -> *mut Json {
-    let out: *mut Json = copy(s);
-    setstr(
-        out,
-        c"levelId".as_ptr().cast_mut(),
-        text(b, c"levelId".as_ptr().cast_mut()),
-    );
-    map_path(b, get(out, c"pts".as_ptr().cast_mut()));
-    let x: f64 = number(b, c"sx".as_ptr().cast_mut(), 1.0f64);
-    let y: f64 = number(b, c"sy".as_ptr().cast_mut(), 1.0f64);
-    let ang: f64 = num(b, c"angle".as_ptr().cast_mut());
-    if is(
-        s,
-        c"kind".as_ptr().cast_mut(),
-        c"circle".as_ptr().cast_mut(),
-    ) {
-        if fabs(fabs(x) - fabs(y)) > 1e-06f64 {
-            setstr(
-                out,
-                c"kind".as_ptr().cast_mut(),
-                c"ellipse".as_ptr().cast_mut(),
-            );
-            setnum(
-                out,
-                c"rx".as_ptr().cast_mut(),
-                num(s, c"r".as_ptr().cast_mut()) * fabs(x),
-            );
-            setnum(
-                out,
-                c"ry".as_ptr().cast_mut(),
-                num(s, c"r".as_ptr().cast_mut()) * fabs(y),
-            );
-            setnum(out, c"rot".as_ptr().cast_mut(), ang);
-            unset(out, c"r".as_ptr().cast_mut());
-        } else {
-            setnum(
-                out,
-                c"r".as_ptr().cast_mut(),
-                num(s, c"r".as_ptr().cast_mut()) * fabs(x),
-            );
-        }
-    } else if stretched_curve(b, s) {
-        stretch_curve(out, b, s);
-    } else if is(
-        s,
-        c"kind".as_ptr().cast_mut(),
-        c"ellipse".as_ptr().cast_mut(),
-    ) {
-        scaled_ellipse(out, s, x, y, ang);
-    }
-    return out;
+    unsafe { placed_shape(PlanRef::from_raw(b), PlanRef::from_raw(s)) }
+        .map_or(null_mut(), json::Owned::into_raw)
 }
 
+/// # Safety
+/// Both input trees are readable or null. The caller owns the result.
 #[no_mangle]
 pub unsafe extern "C" fn cad_place_text(b: *mut Json, s: *mut Json) -> *mut Json {
-    let out: *mut Json = copy(s);
-    setstr(
-        out,
-        c"levelId".as_ptr().cast_mut(),
-        text(b, c"levelId".as_ptr().cast_mut()),
-    );
-    setpt(
-        out,
-        c"at".as_ptr().cast_mut(),
-        block_point(b, pt(s, c"at".as_ptr().cast_mut())),
-    );
-    let k: f64 = sqrt(fabs(
-        number(b, c"sx".as_ptr().cast_mut(), 1.0f64) * number(b, c"sy".as_ptr().cast_mut(), 1.0f64),
-    ));
-    setnum(
-        out,
-        c"size".as_ptr().cast_mut(),
-        number(s, c"size".as_ptr().cast_mut(), 8.0f64) * k,
-    );
-    if !get(s, c"width".as_ptr().cast_mut()).is_null() {
-        setnum(
-            out,
-            c"width".as_ptr().cast_mut(),
-            num(s, c"width".as_ptr().cast_mut()) * k,
-        );
-    }
-    setnum(
-        out,
-        c"angle".as_ptr().cast_mut(),
-        num(s, c"angle".as_ptr().cast_mut()) + num(b, c"angle".as_ptr().cast_mut()),
-    );
-    let leaders: *mut Json = get(out, c"leaders".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(leaders) {
-            map_path(b, get(at(leaders, i), c"pts".as_ptr().cast_mut()));
-            i += 1;
-        }
-    }
-    return out;
+    unsafe { placed_text(PlanRef::from_raw(b), PlanRef::from_raw(s)) }
+        .map_or(null_mut(), json::Owned::into_raw)
 }
 
+fn definition<'a>(drawing: PlanRef<'a>, block: PlanRef<'_>) -> PlanRef<'a> {
+    drawing.field(c"cadBlockDefs").find_id(block.text(c"def"))
+}
+
+fn block_member(def: PlanRef<'_>, block: PlanRef<'_>, index: i32) -> Option<json::Owned> {
+    if index < 0 {
+        return None;
+    }
+    let shapes = def.field(c"shapes");
+    if index < shapes.count() {
+        placed_shape(block, shapes.at(index))
+    } else {
+        placed_text(block, def.field(c"texts").at(index - shapes.count()))
+    }
+}
+
+/// Shapes precede text. Materialize only the current member when painting
+/// or measuring a large reusable block.
+pub(crate) fn block_members<'a>(
+    drawing: PlanRef<'a>,
+    block: PlanRef<'a>,
+) -> impl Iterator<Item = json::Owned> + 'a {
+    let def = definition(drawing, block);
+    let shapes = def
+        .field(c"shapes")
+        .children()
+        .filter_map(move |s| placed_shape(block, s));
+    let texts = def
+        .field(c"texts")
+        .children()
+        .filter_map(move |s| placed_text(block, s));
+    shapes.chain(texts)
+}
+
+/// # Safety
+/// The definition and block remain readable. The result, if present,
+/// is a detached member owned by the caller.
 #[no_mangle]
 pub unsafe extern "C" fn placed_member(def: *mut Json, b: *mut Json, index: i32) -> *mut Json {
-    let shapes: *mut Json = get(def, c"shapes".as_ptr().cast_mut());
-    let s: *mut Json = at(shapes, index);
-    if !s.is_null() {
-        return cad_place_shape(b, s);
-    }
-    let t: *mut Json = at(
-        get(def, c"texts".as_ptr().cast_mut()),
-        index - count(shapes),
-    );
-    return if !t.is_null() {
-        cad_place_text(b, t)
-    } else {
-        null_mut::<Json>()
-    };
+    unsafe { block_member(PlanRef::from_raw(def), PlanRef::from_raw(b), index) }
+        .map_or(null_mut(), json::Owned::into_raw)
 }
 
+/// # Safety
+/// The drawing and block remain readable. The caller owns the result.
 #[no_mangle]
 pub unsafe extern "C" fn cad_block_members(p: *mut Json, b: *mut Json) -> *mut Json {
-    let def: *mut Json = find_id(
-        get(p, c"cadBlockDefs".as_ptr().cast_mut()),
-        text(b, c"def".as_ptr().cast_mut()),
-    );
-    let members: *mut Json = node(ARRAY);
-    let shapes: *mut Json = get(def, c"shapes".as_ptr().cast_mut());
-    let texts: *mut Json = get(def, c"texts".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(shapes) {
-            push(members, cad_place_shape(b, at(shapes, i)));
-            i += 1;
-        }
+    let mut all = json::Owned::empty_array();
+    let members = unsafe { block_members(PlanRef::from_raw(p), PlanRef::from_raw(b)) };
+    for member in members {
+        all.edit().append_owned(member);
     }
-    {
-        let mut i: i32 = 0;
-        while i < count(texts) {
-            push(members, cad_place_text(b, at(texts, i)));
-            i += 1;
-        }
-    }
-    return members;
+    all.into_raw()
 }
 
-unsafe fn member_bounds(box_: *mut Bounds, p: *mut Json, o: *mut Json) {
-    if is(o, c"kind".as_ptr().cast_mut(), c"text".as_ptr().cast_mut()) {
-        let layout = NoteLayout::new(
-            PlanRef::from_raw(scene_library().data),
-            PlanRef::from_raw(p),
-            PlanRef::from_raw(o),
-        );
-        for corner in layout.corners() {
-            grow(&mut *box_, corner);
+fn member_bounds(bounds: &mut Bounds, lib: PlanRef<'_>, drawing: PlanRef<'_>, item: PlanRef<'_>) {
+    if item.is(c"kind", c"text") {
+        for corner in NoteLayout::new(lib, drawing, item).corners() {
+            grow(bounds, corner);
         }
-        return;
+    } else {
+        include_shape(bounds, item);
     }
-    include_cad(box_, o);
 }
 
+pub(crate) fn block_extent(lib: PlanRef<'_>, drawing: PlanRef<'_>, block: PlanRef<'_>) -> Bounds {
+    let mut bounds = Bounds::default();
+    for member in block_members(drawing, block) {
+        member_bounds(&mut bounds, lib, drawing, member.view());
+    }
+    bounds
+}
+
+/// # Safety
+/// The library, drawing and block are readable for the calculation.
 #[no_mangle]
 pub unsafe extern "C" fn cad_block_bounds(p: *mut Json, b: *mut Json) -> Bounds {
-    let mut bounds0: Bounds = Bounds::default();
-    let def: *mut Json = find_id(
-        get(p, c"cadBlockDefs".as_ptr().cast_mut()),
-        text(b, c"def".as_ptr().cast_mut()),
-    );
-    let mut item: *mut Json = null_mut::<Json>();
-    {
-        let mut i: i32 = 0;
-        while ({
-            let value = placed_member(def, b, i);
-            item = value;
-            value
-        } != (null_mut::<c_void>() as *mut Json))
-        {
-            {
-                member_bounds(&raw mut bounds0, p, item);
-                drop(item);
-            }
-            i += 1;
-        }
+    unsafe {
+        block_extent(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(b),
+        )
     }
-    return bounds0;
 }
 
+fn definition_bounds(lib: PlanRef<'_>, drawing: PlanRef<'_>, def: PlanRef<'_>) -> Bounds {
+    let mut bounds = Bounds::default();
+    for group in [c"shapes", c"texts"] {
+        for item in def.field(group).children() {
+            member_bounds(&mut bounds, lib, drawing, item);
+        }
+    }
+    bounds
+}
+
+pub(crate) fn block_outline(
+    lib: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    block: PlanRef<'_>,
+) -> Option<[V; 4]> {
+    let b = definition_bounds(lib, drawing, definition(drawing, block));
+    b.valid.then(|| {
+        [b.lo, v(b.hi.x, b.lo.y), b.hi, v(b.lo.x, b.hi.y)].map(|q| transform_block(block, q))
+    })
+}
+
+/// # Safety
+/// The active drawing, library and block are readable. A non-null output
+/// must have space for exactly four V values.
+#[no_mangle]
+pub unsafe extern "C" fn cad_block_outline(b: *mut Json, q: *mut V) -> bool {
+    if q.is_null() {
+        return false;
+    }
+    let corners = unsafe {
+        block_outline(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(b),
+        )
+    };
+    let Some(corners) = corners else {
+        return false;
+    };
+    // SAFETY: the four slots are initialized together after all reads.
+    unsafe {
+        q.cast::<[V; 4]>().write(corners);
+    }
+    true
+}
+
+fn insert_block(mut drawing: PlanEdit<'_>, key: &CStr, level: &CStr, q: V) -> Option<i32> {
+    if key.is_empty() {
+        return None;
+    }
+    let index = drawing.view().field(c"cadBlocks").count();
+    let mut row = drawing.append_entity(c"cadBlocks", Some(level));
+    if row.view().is_null() {
+        return None;
+    }
+    row.set_text(c"def", key);
+    row.set_point(c"at", q);
+    Some(index)
+}
+
+/// # Safety
+/// The definition and terminated floor name are readable before the
+/// drawing is edited. They may belong to the drawing.
 #[no_mangle]
 pub unsafe extern "C" fn cad_insert(
     p: *mut Json,
@@ -292,293 +291,242 @@ pub unsafe extern "C" fn cad_insert(
     level: *mut i8,
     q: V,
 ) -> *mut Json {
-    if def.is_null() || (*id(def)) == 0 || level.is_null() {
-        return null_mut::<Json>();
+    if level.is_null() {
+        return null_mut();
     }
-    let b: *mut Json = create(p, c"cadBlocks".as_ptr().cast_mut(), level);
-    setstr(b, c"def".as_ptr().cast_mut(), id(def));
-    setpt(b, c"at".as_ptr().cast_mut(), q);
-    return b;
+    let key = unsafe { PlanRef::from_raw(def) }.id().to_owned();
+    let floor = unsafe { CStr::from_ptr(level) }.to_owned();
+    let mut drawing = unsafe { PlanEdit::from_raw(p) };
+    let Some(i) = insert_block(drawing.reborrow(), &key, &floor, q) else {
+        return null_mut();
+    };
+    drawing.field(c"cadBlocks").at(i).as_mut_ptr()
 }
 
-unsafe fn block_name(p: *mut Json, def: *mut Json) {
-    let defs: *mut Json = get(p, c"cadBlockDefs".as_ptr().cast_mut());
-    let mut buf: [i8; 80] = [0; 80];
-    let mut number0: i32 = 1;
-    'cycle1: loop {
-        snprintf(
-            &raw mut buf as *mut i8,
-            size_of::<[i8; 80]>(),
-            c"Block %d".as_ptr().cast_mut(),
-            {
-                let old = number0;
-                number0 += 1;
-                old
-            },
-        );
-        let mut used: bool = false;
-        {
-            let mut i: i32 = 0;
-            'cycle2: while i < count(defs) {
-                if is(
-                    at(defs, i),
-                    c"name".as_ptr().cast_mut(),
-                    &raw mut buf as *mut i8,
-                ) {
-                    used = true;
-                    break 'cycle2;
-                }
-                i += 1;
-            }
-        }
-        if !used {
-            break 'cycle1;
+fn block_name(defs: PlanRef<'_>) -> CString {
+    let names: std::collections::HashSet<_> =
+        defs.children().map(|row| row.text(c"name")).collect();
+    for index in 1..=names.len() + 1 {
+        let name = CString::new(format!("Block {index}")).unwrap();
+        if !names.contains(name.as_c_str()) {
+            return name;
         }
     }
-    setstr(def, c"name".as_ptr().cast_mut(), &raw mut buf as *mut i8);
+    unreachable!("more block names than definitions")
 }
 
+fn allows_rows(drawing: PlanRef<'_>, key: &CStr) -> bool {
+    !drawing.has(key) || drawing.field(key).kind() == ARRAY
+}
+
+fn combine_block(
+    lib: PlanRef<'_>,
+    mut drawing: PlanEdit<'_>,
+    floor: i32,
+    selection: impl Iterator<Item = *mut Json>,
+) -> Option<i32> {
+    let plan = drawing.view();
+    let level = plan.field(c"levels").at(floor);
+    if level.is_null() || !allows_rows(plan, c"cadBlocks") || !allows_rows(plan, c"cadBlockDefs") {
+        return None;
+    }
+    let mut bounds = Bounds::default();
+    let mut sources = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for identity in selection {
+        let (group, index) = stored_location(plan, identity)?;
+        let item = plan.field(group).at(index);
+        let shape = group == c"cadShapes" && plan.field(group).find_id(item.id()).same_node(item);
+        let text = group == c"annotations" && item.is(c"kind", c"text");
+        if (!shape && !text) || !item.is(c"levelId", level.id()) || !seen.insert(identity) {
+            return None;
+        }
+        member_bounds(&mut bounds, lib, plan, item);
+        sources.push((group, index));
+    }
+    if sources.len() < 2 || !bounds.valid {
+        return None;
+    }
+    let center = mul(add(bounds.lo, bounds.hi), 0.5);
+    let mut frame = json::Owned::empty_object();
+    frame.edit().set_point(c"at", mul(center, -1.));
+    let mut shapes = json::Owned::empty_array();
+    let mut texts = json::Owned::empty_array();
+    for &(group, index) in sources.iter().rev() {
+        let item = plan.field(group).at(index);
+        let (mut part, out) = if item.is(c"kind", c"text") {
+            (placed_text(frame.view(), item)?, &mut texts)
+        } else {
+            (placed_shape(frame.view(), item)?, &mut shapes)
+        };
+        if let Some(layer) = assigned_layer(plan, group, item, None) {
+            part.edit().set_text(c"layer", layer);
+        }
+        out.edit().append_owned(part);
+    }
+    let floor = level.id().to_owned();
+    let name = block_name(plan.field(c"cadBlockDefs"));
+    let mut def = drawing.append_entity(c"cadBlockDefs", None);
+    def.replace(c"shapes", shapes);
+    def.replace(c"texts", texts);
+    def.set_text(c"name", &name);
+    let id = def.view().id().to_owned();
+    // Erase highest slots first so a shift cannot change the next target.
+    sources.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+    for (group, index) in sources {
+        erase_row(lib, &mut drawing, group, index);
+    }
+    insert_block(drawing, &id, &floor, center)
+}
+
+/// # Safety
+/// The active drawing is exclusively editable on this thread and the
+/// catalog is readable. The returned block belongs to the drawing.
 #[no_mangle]
 pub unsafe extern "C" fn cad_make_block() -> *mut Json {
-    let n: i32 = selection_count();
-    if n < 2 {
-        return null_mut::<Json>();
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+    let selection = (0..selection_count()).map(|i| selected_at(i));
+    let Some(i) = combine_block(lib, drawing.reborrow(), app().level.get(), selection) else {
+        return null_mut();
+    };
+    let row = drawing.field(c"cadBlocks").at(i).as_mut_ptr();
+    // SAFETY: the old selection is replaced before any notifications.
+    unsafe {
+        select_one(row);
     }
-    let mut box_: Bounds = Bounds::default();
-    let p: *mut Json = plan();
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let o: *mut Json = selected_at(i);
-                if !here(o)
-                    || (!cad_selected(o)
-                        && (!is(o, c"kind".as_ptr().cast_mut(), c"text".as_ptr().cast_mut())
-                            || !(strcmp(entity_group(p, o), c"annotations".as_ptr().cast_mut())
-                                == 0)))
-                {
-                    return null_mut::<Json>();
-                }
-                member_bounds(&raw mut box_, p, o);
-            }
-            i += 1;
-        }
-    }
-    if !box_.valid {
-        return null_mut::<Json>();
-    }
-    let center: V = mul(add(box_.lo, box_.hi), 0.5f64);
-    let def: *mut Json = create(p, c"cadBlockDefs".as_ptr().cast_mut(), null_mut::<i8>());
-    let shapes: *mut Json = put(def, c"shapes".as_ptr().cast_mut(), node(ARRAY));
-    let texts: *mut Json = put(def, c"texts".as_ptr().cast_mut(), node(ARRAY));
-    block_name(p, def);
-    let frame: *mut Json = node(OBJECT);
-    setpt(frame, c"at".as_ptr().cast_mut(), mul(center, -1i32 as f64));
-    {
-        let mut i: i32 = n - 1;
-        while i >= 0 {
-            {
-                let o: *mut Json = selected_at(i);
-                let child: *mut Json = if (is(
-                    o,
-                    c"kind".as_ptr().cast_mut(),
-                    c"text".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                {
-                    push(texts, cad_place_text(frame, o))
-                } else {
-                    push(shapes, cad_place_shape(frame, o))
-                };
-                let layer: *mut i8 = object_layer(p, o, null_mut::<i8>());
-                if !layer.is_null() {
-                    setstr(child, c"layer".as_ptr().cast_mut(), layer);
-                }
-            }
-            i -= 1;
-        }
-    }
-    drop(frame);
-    {
-        let mut i: i32 = n - 1;
-        while i >= 0 {
-            erase(p, selected_at(i));
-            i -= 1;
-        }
-    }
-    let b: *mut Json = cad_insert(p, def, level_id(), center);
-    select_one(b);
-    return b;
+    row
 }
 
-unsafe fn explode_parts(b: *mut Json) -> bool {
-    if b.is_null()
-        || get(b, c"def".as_ptr().cast_mut()).is_null()
-        || !(strcmp(entity_group(plan(), b), c"cadBlocks".as_ptr().cast_mut()) == 0)
-    {
-        return false;
-    }
-    let members: *mut Json = cad_block_members(plan(), b);
-    if count(members) == 0 || count(members) > 4096 {
-        drop(members);
-        return false;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(members) {
-            {
-                let src: *mut Json = at(members, i);
-                let o: *mut Json = create(
-                    plan(),
-                    if (is(
-                        src,
-                        c"kind".as_ptr().cast_mut(),
-                        c"text".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    {
-                        c"annotations".as_ptr().cast_mut()
-                    } else {
-                        c"cadShapes".as_ptr().cast_mut()
-                    },
-                    text(b, c"levelId".as_ptr().cast_mut()),
-                );
-                {
-                    let mut k: i32 = 0;
-                    while k < count(src) {
-                        {
-                            let val: *mut Json = at(src, k);
-                            if !(strcmp((*val).key, c"id".as_ptr().cast_mut()) == 0)
-                                && !(strcmp((*val).key, c"levelId".as_ptr().cast_mut()) == 0)
-                            {
-                                put(o, (*val).key, copy(val));
-                            }
-                        }
-                        k += 1;
-                    }
-                }
-                toggle_selection(o);
-            }
-            i += 1;
-        }
-    }
-    drop(members);
-    erase(plan(), b);
-    return true;
+struct BlockExpansion {
+    remove: Vec<i32>,
+    parts: Vec<json::Owned>,
 }
 
+enum ExpansionError {
+    Invalid,
+    Stretched,
+}
+
+impl BlockExpansion {
+    fn prepare(
+        lib: PlanRef<'_>,
+        plan: PlanRef<'_>,
+        selection: impl Iterator<Item = *mut Json>,
+        interactive: bool,
+    ) -> Result<Self, ExpansionError> {
+        use ExpansionError::*;
+        let rows = plan.field(c"cadBlocks");
+        let mut parts = Vec::new();
+        let mut remove = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for identity in selection {
+            let i = rows.child_index(identity).ok_or(Invalid)?;
+            let row = rows.at(i);
+            if !seen.insert(i)
+                || !row.has(c"def")
+                || (interactive && group_locked(lib, plan, c"cadBlocks", row))
+            {
+                return Err(Invalid);
+            }
+            let def = definition(plan, row);
+            let count =
+                def.field(c"shapes").count() as usize + def.field(c"texts").count() as usize;
+            if count == 0 || count > 4096 - parts.len() {
+                return Err(Invalid);
+            }
+            if interactive && stretched(row) {
+                return Err(Stretched);
+            }
+            let end = parts.len() + count;
+            for part in block_members(plan, row) {
+                if part.view().kind() != OBJECT || !allows_rows(plan, Self::collection(part.view()))
+                {
+                    return Err(Invalid);
+                }
+                parts.push(part);
+            }
+            if parts.len() != end {
+                return Err(Invalid);
+            }
+            remove.push(i);
+        }
+        if remove.is_empty() {
+            return Err(Invalid);
+        }
+        remove.sort_unstable_by(|a, b| b.cmp(a));
+        Ok(Self { remove, parts })
+    }
+
+    fn collection(item: PlanRef<'_>) -> &'static CStr {
+        if item.is(c"kind", c"text") {
+            c"annotations"
+        } else {
+            c"cadShapes"
+        }
+    }
+
+    fn apply(self, lib: PlanRef<'_>, mut drawing: PlanEdit<'_>) -> Vec<*mut Json> {
+        let mut added = Vec::with_capacity(self.parts.len());
+        for mut item in self.parts {
+            let key = Self::collection(item.view());
+            let mut row = drawing.append_entity(key, Some(item.view().text(c"levelId")));
+            item.edit().unset(c"id");
+            item.edit().unset(c"levelId");
+            row.merge(item);
+            added.push(row.as_mut_ptr());
+        }
+        for i in self.remove {
+            erase_row(lib, &mut drawing, c"cadBlocks", i);
+        }
+        added
+    }
+}
+
+/// # Safety
+/// Called on the editor thread. The current drawing is editable and the
+/// library is stable until all replacements have been selected.
+unsafe fn expand_blocks(
+    selection: impl Iterator<Item = *mut Json>,
+    interactive: bool,
+) -> Result<(), ExpansionError> {
+    let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let changes = BlockExpansion::prepare(lib, drawing.view(), selection, interactive)?;
+    let added = changes.apply(lib, drawing);
+    // SAFETY: selection updates only write editor cells. All new rows are
+    // live and no dispatch occurs until the entire selection is installed.
+    unsafe {
+        select_one(null_mut());
+        for row in added {
+            toggle_selection(row);
+        }
+    }
+    Ok(())
+}
+
+/// # Safety
+/// The active editor owns an editable drawing. The argument is compared
+/// by identity only, so removed blocks are safe to reject.
 #[no_mangle]
 pub unsafe extern "C" fn cad_explode(b: *mut Json) -> bool {
-    if b.is_null()
-        || get(b, c"def".as_ptr().cast_mut()).is_null()
-        || !(strcmp(entity_group(plan(), b), c"cadBlocks".as_ptr().cast_mut()) == 0)
-    {
-        return false;
-    }
-    select_one(null_mut::<Json>());
-    return explode_parts(b);
+    unsafe { expand_blocks(std::iter::once(b), false) }.is_ok()
 }
 
 unsafe fn explode_selection() -> bool {
-    let n: i32 = selection_count();
-    let mut total: i32 = 0;
-    if n == 0 {
-        return false;
+    let selection = (0..selection_count()).map(|i| selected_at(i));
+    match unsafe { expand_blocks(selection, true) } {
+        Err(ExpansionError::Invalid) => return false,
+        Err(ExpansionError::Stretched) => unsafe {
+            notice(wide_ptr!(
+                "Restore the original size of a stretched CAD block before exploding it."
+            ));
+        },
+        Ok(()) => unsafe {
+            changed(true);
+        },
     }
-    let mut blocks: [*mut Json; 4096] = [null_mut::<Json>(); 4096];
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let b: *mut Json = selected_at(i);
-                let def: *mut Json = find_id(
-                    get(plan(), c"cadBlockDefs".as_ptr().cast_mut()),
-                    text(b, c"def".as_ptr().cast_mut()),
-                );
-                let parts: i32 = count(get(def, c"shapes".as_ptr().cast_mut()))
-                    + count(get(def, c"texts".as_ptr().cast_mut()));
-                if def.is_null()
-                    || parts == 0
-                    || (item_locked(b) as i32) != 0
-                    || !(strcmp(entity_group(plan(), b), c"cadBlocks".as_ptr().cast_mut()) == 0)
-                    || parts > 4096 - total
-                {
-                    return false;
-                }
-                if fabs(
-                    fabs(number(b, c"sx".as_ptr().cast_mut(), 1.0f64))
-                        - fabs(number(b, c"sy".as_ptr().cast_mut(), 1.0f64)),
-                ) > 1e-06f64
-                {
-                    notice(wide_ptr!(
-                        "Restore the original size of a stretched CAD block before exploding it."
-                    ));
-                    return true;
-                }
-                blocks[i as usize] = b;
-                total += parts;
-            }
-            i += 1;
-        }
-    }
-    select_one(null_mut::<Json>());
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            if !explode_parts(blocks[i as usize]) {
-                changed(false);
-                return true;
-            }
-            i += 1;
-        }
-    }
-    changed(true);
-    return true;
-}
-
-unsafe fn definition_bounds(def: *mut Json) -> Bounds {
-    let mut local: Bounds = Bounds::default();
-    {
-        let mut i: i32 = 0;
-        while i < 2 {
-            {
-                let list: *mut Json = get(
-                    def,
-                    if i != 0 {
-                        c"texts".as_ptr().cast_mut()
-                    } else {
-                        c"shapes".as_ptr().cast_mut()
-                    },
-                );
-                {
-                    let mut k: i32 = 0;
-                    while k < count(list) {
-                        member_bounds(&raw mut local, plan(), at(list, k));
-                        k += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    return local;
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn cad_block_outline(b: *mut Json, q: *mut V) -> bool {
-    let def: *mut Json = find_id(
-        get(plan(), c"cadBlockDefs".as_ptr().cast_mut()),
-        text(b, c"def".as_ptr().cast_mut()),
-    );
-    let local: Bounds = definition_bounds(def);
-    if !local.valid {
-        return false;
-    }
-    (*q.offset(0isize)) = block_point(b, local.lo);
-    (*q.offset(1isize)) = block_point(b, v(local.hi.x, local.lo.y));
-    (*q.offset(2isize)) = block_point(b, local.hi);
-    (*q.offset(3isize)) = block_point(b, v(local.lo.x, local.hi.y));
-    return true;
+    true
 }
 
 #[repr(C)]
@@ -699,7 +647,11 @@ pub unsafe extern "C" fn cad_block_spec(o: *mut Json) -> bool {
     let draft: *mut Json = copy(o);
     let layer: *mut i8 = object_layer(plan(), o, default_layer(o));
     let layers: *mut Json = cad_layer_choices(layer);
-    let local: Bounds = definition_bounds(def);
+    let local = definition_bounds(
+        PlanRef::from_raw(scene_library().data),
+        PlanRef::from_raw(plan()),
+        PlanRef::from_raw(def),
+    );
     let w: f64 = local.hi.x - local.lo.x;
     let h: f64 = local.hi.y - local.lo.y;
     let sx: f64 = number(o, c"sx".as_ptr().cast_mut(), 1.0f64);
@@ -1124,4 +1076,99 @@ pub unsafe extern "C" fn cad_block_command(cmd: i32) -> bool {
         return false;
     }
     return true;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn drawing() -> json::Owned {
+        json::Owned::from_bytes(br#"{"levels":[{"id":"floor"}],"cadBlocks":[{"id":"a","levelId":"floor","def":"d","at":{"x":1,"y":2}},{"id":"b","levelId":"floor","def":"d","at":{"x":11,"y":12}}],"cadBlockDefs":[{"id":"d","name":"Block 1","shapes":[{"kind":"line","pts":[{"x":2,"y":1},{"x":5,"y":1}]}],"texts":[{"kind":"text","text":"Test","at":{"x":7,"y":2}}]}]}"#).unwrap()
+    }
+
+    #[test]
+    fn checked_members_are_detached_and_invalid_indexes_have_no_result() {
+        let mut plan = drawing();
+        let block = plan.view().field(c"cadBlocks").at(0);
+        let def = definition(plan.view(), block);
+        for i in [i32::MIN, -1, 2, i32::MAX] {
+            assert!(block_member(def, block, i).is_none());
+        }
+        let first = block_member(def, block, 0).unwrap();
+        let second = block_member(def, block, 1).unwrap();
+        plan.edit().unset(c"cadBlockDefs");
+        plan.edit().unset(c"cadBlocks");
+        assert_eq!(first.view().field(c"pts").at(1).num(c"x"), 6.);
+        assert_eq!(second.view().point(c"at").y, 4.);
+    }
+
+    #[test]
+    fn expansion_rejects_stale_duplicate_stretched_and_oversized_selections() {
+        let mut drawing = drawing();
+        let blocks = drawing.view().field(c"cadBlocks");
+        let a = blocks.at(0).as_ptr().cast_mut();
+        let b = blocks.at(1).as_ptr().cast_mut();
+        let check = |p: PlanRef<'_>, ids: [*mut Json; 2]| {
+            BlockExpansion::prepare(PlanRef::empty(), p, ids.into_iter(), true)
+        };
+        assert!(check(drawing.view(), [a, a]).is_err());
+        drawing
+            .edit()
+            .field(c"cadBlocks")
+            .at(1)
+            .set_number(c"sx", 3.);
+        assert!(matches!(
+            check(drawing.view(), [a, b]),
+            Err(ExpansionError::Stretched)
+        ));
+        drawing.edit().field(c"cadBlocks").at(1).unset(c"sx");
+        let mut def = drawing.edit().into_field(c"cadBlockDefs").into_at(0);
+        let mut shapes = def.field(c"shapes");
+        for _ in 0..2047 {
+            shapes.append_owned(json::Owned::empty_object());
+        }
+        let stamp = drawing.view().stamp(0);
+        assert!(check(drawing.view(), [a, b]).is_err());
+        assert_eq!(drawing.view().stamp(0), stamp);
+        drawing.edit().field(c"cadBlocks").remove(1);
+        assert!(check(drawing.view(), [a, b]).is_err());
+    }
+
+    #[test]
+    fn selected_parts_are_replaced_in_original_order_and_keep_floor_and_layers() {
+        let mut drawing = drawing();
+        let rows = drawing.view().field(c"cadBlocks");
+        let ids = [1, 0].map(|i| rows.at(i).as_ptr().cast_mut());
+        let parts =
+            BlockExpansion::prepare(PlanRef::empty(), drawing.view(), ids.into_iter(), true)
+                .ok()
+                .unwrap();
+        let added = parts.apply(PlanRef::empty(), drawing.edit());
+        assert_eq!(added.len(), 4);
+        assert_eq!(drawing.view().field(c"cadBlocks").count(), 0);
+        let shapes = drawing.view().field(c"cadShapes");
+        assert_eq!(shapes.at(0).field(c"pts").at(0).num(c"x"), 13.);
+        assert_eq!(shapes.at(1).field(c"pts").at(0).num(c"x"), 3.);
+        assert_eq!(shapes.at(0).text(c"levelId"), c"floor");
+        let key =
+            std::ffi::CString::new(format!("cadShapes:{}", shapes.at(1).id().to_string_lossy()))
+                .unwrap();
+        drawing
+            .edit()
+            .ensure_object(c"objectLayers")
+            .set_text(&key, c"user:details");
+        let index = combine_block(
+            PlanRef::empty(),
+            drawing.edit(),
+            0,
+            [added[0], added[2]].into_iter(),
+        )
+        .unwrap();
+        assert_eq!(index, 0);
+        assert_eq!(drawing.view().field(c"cadShapes").count(), 0);
+        let def = drawing.view().field(c"cadBlockDefs").at(1);
+        assert_eq!(def.text(c"name"), c"Block 2");
+        assert_eq!(def.field(c"shapes").at(0).text(c"layer"), c"user:details");
+        assert_eq!(drawing.view().field(c"annotations").count(), 2);
+    }
 }

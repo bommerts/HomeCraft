@@ -3134,40 +3134,28 @@ fn draw_note(canvas: &mut PlanCanvas<'_>, note: PlanRef<'_>, b: &NoteLayout<'_>)
     }
 }
 
+/// # Safety
+/// The editor thread lends a live drawing target, block, catalog and
+/// drawing for this pass. Shape and text rendering borrow each member.
 unsafe fn draw_block(d: *mut Draw, b: *mut Json) {
-    let def: *mut Json = find_id(
-        get(plan(), c"cadBlockDefs".as_ptr().cast_mut()),
-        text(b, c"def".as_ptr().cast_mut()),
-    );
-    let mut item: *mut Json = null_mut::<Json>();
-    {
-        let mut k: i32 = 0;
-        while ({
-            let value = placed_member(def, b, k);
-            item = value;
-            value
-        } != (null_mut::<c_void>() as *mut Json))
-        {
-            {
-                if is(
-                    item,
-                    c"kind".as_ptr().cast_mut(),
-                    c"text".as_ptr().cast_mut(),
-                ) {
-                    text_note(d, item);
-                } else {
-                    shape(d, item);
-                }
-                drop(item);
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let block = unsafe { PlanRef::from_raw(b) };
+    for mut member in block_members(drawing, block) {
+        if member.view().is(c"kind", c"text") {
+            unsafe {
+                text_note(d, member.as_mut_ptr());
             }
-            k += 1;
+        } else {
+            unsafe {
+                shape(d, member.as_mut_ptr());
+            }
         }
     }
-    let mut q: [V; 4] = [V::default(); 4];
-    if !(*d).dc.is_null()
-        && ((*d).selected as i32) != 0
-        && (cad_block_outline(b, &raw mut q as *mut V) as i32) != 0
-    {
+    if unsafe { !(*d).dc.is_null() && (*d).selected } {
+        let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+        let Some(q) = block_outline(lib, drawing, block) else {
+            return;
+        };
         let was: bool = (*d).selected;
         (*d).selected = false;
         (*d).dash = 1;

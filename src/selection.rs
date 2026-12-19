@@ -192,7 +192,11 @@ pub unsafe extern "C" fn item_bounds(o: *mut Json) -> Bounds {
     }
     if !get(o, c"def".as_ptr().cast_mut()).is_null() && !get(o, c"at".as_ptr().cast_mut()).is_null()
     {
-        return cad_block_bounds(plan(), o);
+        return block_extent(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(o),
+        );
     }
     if !get(o, c"src".as_ptr().cast_mut()).is_null() && !cad_source_data(plan(), o).is_null() {
         return imported_bounds(plan(), o);
@@ -3213,8 +3217,11 @@ pub unsafe extern "C" fn plan_grips() -> PlanGrips {
     {
         g.center = pt(o, c"at".as_ptr().cast_mut());
         add_grip(&raw mut g, GRIP_MOVE, g.center);
-        let mut q: [V; 4] = [V::default(); 4];
-        if cad_block_outline(o, &raw mut q as *mut V) {
+        if let Some(q) = block_outline(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(o),
+        ) {
             let edge: V = mul(add(q[0], q[1]), 0.5f64);
             let outward: V = rotate(
                 v(

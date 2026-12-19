@@ -2339,17 +2339,12 @@ unsafe fn snap_drawing(s: &mut Snap, drawing: bool) {
                                             continue 'cycle6;
                                         }
                                     }
-                                    if stretched_curve(b, part) {
-                                        snap_stretched(
-                                            s,
-                                            PlanRef::from_raw(b),
-                                            PlanRef::from_raw(part),
-                                            drawing,
-                                        );
-                                    } else {
-                                        let o: *mut Json = cad_place_shape(b, part);
-                                        snap_cad(s, PlanRef::from_raw(o), drawing, pass > 0);
-                                        drop(o);
+                                    let block = PlanRef::from_raw(b);
+                                    let source = PlanRef::from_raw(part);
+                                    if stretched_part(block, source) {
+                                        snap_stretched(s, block, source, drawing);
+                                    } else if let Some(shape) = placed_shape(block, source) {
+                                        snap_cad(s, shape.view(), drawing, pass > 0);
                                     }
                                 }
                                 j += 1;
@@ -2363,7 +2358,10 @@ unsafe fn snap_drawing(s: &mut Snap, drawing: bool) {
                     while j < count(texts) {
                         snap_candidate(
                             s,
-                            block_point(b, pt(at(texts, j), c"at".as_ptr().cast_mut())),
+                            transform_block(
+                                PlanRef::from_raw(b),
+                                PlanRef::from_raw(texts).at(j).point(c"at"),
+                            ),
                             1,
                             false,
                         );
