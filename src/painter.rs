@@ -31,39 +31,32 @@ pub unsafe extern "C" fn paint_current() -> *mut Json {
     };
 }
 
+fn activate_material(mut state: PlanEdit<'_>, material: Option<&CStr>) {
+    let Some(key) = material else {
+        state.set_null(c"material");
+        return;
+    };
+    state.set_text(c"material", key);
+    let mut recent = state.require_array(c"recent");
+    let mut remaining = 11;
+    recent.retain_rows(|row| {
+        if row.as_text() == key || remaining == 0 {
+            return false;
+        }
+        remaining -= 1;
+        true
+    });
+    recent.insert_owned(0, json::Owned::text(key));
+}
+
+/// # Safety
+/// The material must be null or a live catalog entry on the editor thread.
 #[no_mangle]
 pub unsafe extern "C" fn paint_activate(mat: *mut Json) {
-    let state: *mut Json = painter();
-    if !mat.is_null() {
-        setstr(state, c"material".as_ptr().cast_mut(), id(mat));
-        let mut recent: *mut Json = ensure(state, c"recent".as_ptr().cast_mut(), ARRAY);
-        if recent.is_null() {
-            recent = put(state, c"recent".as_ptr().cast_mut(), node(ARRAY));
-        }
-        {
-            let mut j: i32 = count(recent) - 1;
-            while j >= 0 {
-                if strcmp(str(at(recent, j)), id(mat)) == 0 {
-                    remove_at(recent, j);
-                }
-                j -= 1;
-            }
-        }
-        while count(recent) >= 12 {
-            remove_at(recent, count(recent) - 1);
-        }
-        let first: *mut Json = push(recent, string_value(id(mat)));
-        if !first.is_null() {
-            memmove(
-                (*recent).child.offset(1isize) as *mut c_void,
-                (*recent).child as *mut c_void,
-                (((count(recent) - 1) as usize) * size_of::<*mut Json>()),
-            );
-            (*(*recent).child.offset(0isize)) = first;
-        }
-    } else {
-        put(state, c"material".as_ptr().cast_mut(), node(NIL));
-    }
+    // Read the key before changing preferences. Neither tree is borrowed
+    // when saving preferences or changing tools can dispatch messages.
+    let key = (!mat.is_null()).then(|| PlanRef::from_raw(mat).id().to_owned());
+    activate_material(PlanEdit::from_raw(painter()), key.as_deref());
     preferences_save();
     set_tool(PAINT_TOOL);
 }
@@ -1922,6 +1915,41 @@ pub unsafe extern "C" fn painter_command(cmd: i32) -> bool {
 #[cfg(test)]
 mod paint_tests {
     use super::*;
+
+    #[test]
+    fn paint_history_keeps_the_newest_twelve_and_restores_after_clear() {
+        let mut state =
+            json::Owned::from_bytes(br#"{"recent":["one","two","one","three"]}"#).unwrap();
+        activate_material(state.edit(), Some(c"one"));
+        let names: Vec<_> = state
+            .view()
+            .field(c"recent")
+            .children()
+            .map(PlanRef::as_text)
+            .collect();
+        assert_eq!(names, [c"one", c"two", c"three"]);
+        for i in 0..15 {
+            activate_material(state.edit(), Some(&CString::new(i.to_string()).unwrap()));
+        }
+        assert!(state.view().is(c"material", c"14"));
+        activate_material(state.edit(), None);
+        let recent = state.view().field(c"recent");
+        assert_eq!(state.view().field(c"material").kind(), NIL);
+        assert_eq!(recent.count(), 12);
+        assert_eq!(recent.at(0).as_text(), c"14");
+        assert_eq!(recent.at(11).as_text(), c"3");
+    }
+
+    #[test]
+    fn paint_history_repairs_a_non_list_but_keeps_other_options() {
+        let mut state = json::Owned::from_bytes(br#"{"recent":2,"blend":true}"#).unwrap();
+        activate_material(state.edit(), Some(c"paint-white"));
+        assert!(state.view().flag(c"blend"));
+        assert_eq!(
+            state.view().field(c"recent").at(0).as_text(),
+            c"paint-white"
+        );
+    }
 
     fn node(n: usize) -> *mut Json {
         // Only compared, never read.
