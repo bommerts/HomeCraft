@@ -924,7 +924,12 @@ pub(crate) unsafe fn place_editor_camera(
     Some(index)
 }
 
-fn walk_frame(walk: PlanRef<'_>, level: PlanRef<'_>, eye: V3, target: V3) -> json::Owned {
+pub(crate) fn walk_frame(
+    walk: PlanRef<'_>,
+    level: PlanRef<'_>,
+    eye: V3,
+    target: V3,
+) -> json::Owned {
     let mut frame = json::Owned::empty_object();
     let mut cam = frame.edit();
     cam.set_text(c"view", c"camera");

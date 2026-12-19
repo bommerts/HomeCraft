@@ -2030,11 +2030,10 @@ unsafe fn draw_sequence(job: &mut Job) -> bool {
     let walk = command == WALK_FILE;
     let movie = walk || command == ORBIT_FILE;
     let mut route = if walk {
-        let Some(path) = job.walk.as_mut() else {
+        let Some(path) = job.walk.as_ref() else {
             return false;
         };
-        let Some(route) = Playback::prepare(job.model.as_mut_ptr(), path.as_mut_ptr(), 1., false)
-        else {
+        let Some(route) = Playback::prepare(job.model.view(), path.view(), 1., false) else {
             return false;
         };
         Some(route)

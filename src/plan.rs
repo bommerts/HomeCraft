@@ -3551,6 +3551,19 @@ mod canvas {
             unsafe { path(self.0, points, false, ink, u32::MAX, width) }
         }
 
+        pub(super) fn unselected_disk(
+            &mut self,
+            c: V,
+            radius: f64,
+            ink: u32,
+            fill: u32,
+            width: i32,
+        ) {
+            let previous = std::mem::replace(&mut self.0.selected, false);
+            self.disk(c, radius, ink, fill, width);
+            self.0.selected = previous;
+        }
+
         pub(super) fn disk(&mut self, c: V, radius: f64, ink: u32, fill: u32, width: i32) {
             use std::f64::consts::PI;
             let dash = self.0.dash;
@@ -9778,7 +9791,13 @@ unsafe fn camera_plan(d: *mut Draw) {
                     }
                 }
                 owner(d, w);
-                draw_walk(d, w, false);
+                draw_walk(
+                    &mut PlanCanvas::bind(&mut *d),
+                    PlanRef::from_raw(plan()),
+                    PlanRef::from_raw(w),
+                    false,
+                    PlanRef::from_raw(app().tool_options.get()),
+                );
             }
             i += 1;
         }
@@ -11942,305 +11961,207 @@ pub unsafe extern "C" fn nearest_wall(pos: V, mut tolerance: f64, skip: *mut Jso
     hit
 }
 
-unsafe fn walk_arrow(d: *mut Draw, route: *mut Route, at0: f64, end: bool, scale: f64, color: u32) {
-    let mut tangent: V = V::default();
-    let p: V = route_position(route, at0, &raw mut tangent);
-    let back: V = sub(
-        p,
-        mul(
-            tangent,
-            (if (end as i32) != 0 { 9.0f64 } else { 4.5f64 }) * scale,
-        ),
-    );
-    let half: V = mul(
-        perp(tangent),
-        (if (end as i32) != 0 { 4.0f64 } else { 4.5f64 }) * scale,
-    );
-    let mut head: [V; 3] = [add(back, half), p, sub(back, half)];
-    path(
-        d,
-        &head,
-        end,
-        color,
-        if (end as i32) != 0 {
-            color
-        } else {
-            4294967295u32
-        },
-        1,
-    );
+fn walk_arrow(
+    canvas: &mut PlanCanvas<'_>,
+    route: &WalkTrack,
+    at: f64,
+    end: bool,
+    scale: f64,
+    ink: u32,
+) {
+    let (p, tangent) = route.position(at);
+    let back = sub(p, mul(tangent, if end { 9. } else { 4.5 } * scale));
+    let half = mul(perp(tangent), if end { 4. } else { 4.5 } * scale);
+    let head = [add(back, half), p, sub(back, half)];
+    canvas.path(&head, end, ink, if end { ink } else { u32::MAX }, 1);
 }
 
-unsafe fn key_marker(d: *mut Draw, r: *mut Route, index: i32, scale: f64, color: u32) {
-    let k: *mut Key = (*r).keys.offset(index as isize);
-    let mut u: V = V::default();
-    let c: V = xy((*k).point);
-    route_position(r, fmin((*k).distance + 0.5f64, (*r).length), &raw mut u);
-    u = mul(
+fn key_marker(
+    canvas: &mut PlanCanvas<'_>,
+    track: &WalkTrack,
+    point: V,
+    index: i32,
+    scale: f64,
+    ink: u32,
+) {
+    let Some(key) = track.key(index) else {
+        return;
+    };
+    let (_, tangent) = track.position((key.distance + 0.5).min(track.length()));
+    let u = mul(
         rotate(
-            u,
-            ((-(*k).value[HEADING as usize]) * 3.141592653589793f64) / 180.0f64,
+            tangent,
+            -key.value[HEADING as usize] * std::f64::consts::PI / 180.,
         ),
         scale,
     );
-    let n: V = perp(u);
-    let back: V = sub(c, mul(u, 11.0f64));
-    let end: V = add(c, mul(u, 5.0f64));
-    let mut body: [V; 4] = [
-        sub(back, mul(n, 5.0f64)),
-        sub(c, mul(n, 5.0f64)),
-        add(c, mul(n, 5.0f64)),
-        add(back, mul(n, 5.0f64)),
+    let n = perp(u);
+    let back = sub(point, mul(u, 11.));
+    let end = add(point, mul(u, 5.));
+    let body = [
+        sub(back, mul(n, 5.)),
+        sub(point, mul(n, 5.)),
+        add(point, mul(n, 5.)),
+        add(back, mul(n, 5.)),
     ];
-    let mut lens: [V; 4] = [
-        sub(c, mul(n, 2.0f64)),
-        sub(end, mul(n, 4.5f64)),
-        add(end, mul(n, 4.5f64)),
-        add(c, mul(n, 2.0f64)),
+    let lens = [
+        sub(point, mul(n, 2.)),
+        sub(end, mul(n, 4.5)),
+        add(end, mul(n, 4.5)),
+        add(point, mul(n, 2.)),
     ];
-    path(
-        d,
-        &body,
-        true,
-        color,
-        ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32) | ((255u8 as u32) << 16)),
-        1,
-    );
-    path(d, &lens, true, color, color, 1);
-    let mut label: [i8; 20] = [0; 20];
-    snprintf(
-        &raw mut label as *mut i8,
-        size_of::<[i8; 20]>(),
-        c"%d".as_ptr().cast_mut(),
-        index + 1,
-    );
-    styled_caption(
-        d,
-        sub(c, mul(u, 5.5f64)),
-        &raw mut label as *mut i8,
-        px(clamp(6.0f64 * scale * tool_zoom(), 7.0f64, 26.0f64)),
-        color,
-        0.0f64,
+    canvas.path(&body, true, ink, 0xffffff, 1);
+    canvas.path(&lens, true, ink, ink, 1);
+    let label = CString::new((index + 1).to_string()).expect("point number");
+    canvas.caption(
+        sub(point, mul(u, 5.5)),
+        &label,
+        px(clamp(6. * scale * tool_zoom(), 7., 26.)),
+        ink,
+        0.,
         true,
         false,
         false,
+        6,
     );
 }
 
-unsafe fn draw_walk(d: *mut Draw, walk: *mut Json, draft: bool) {
-    if !here(walk) {
+fn draw_walk(
+    canvas: &mut PlanCanvas<'_>,
+    drawing: PlanRef<'_>,
+    walk: PlanRef<'_>,
+    draft: bool,
+    tool: PlanRef<'_>,
+) {
+    let editor = app();
+    let level = drawing.field(c"levels").at(editor.level.get()).id();
+    let points = walk.field(c"points");
+    if !walk.is(c"levelId", level) || !(1..=4096).contains(&points.count()) {
         return;
     }
-    let pts: *mut Json = get(walk, c"points".as_ptr().cast_mut());
-    if count(pts) == 0 || count(pts) > 4096 {
-        return;
-    }
-    let mut r: Route = Route::default();
-    let show: bool = path_curve(walk, &raw mut r);
-    let scale: f64 = camera_scale();
-    let px0: f64 = 1.0f64 / fmax(0.02f64, tool_zoom());
-    let ink: u32 = (if (draft as i32) != 0 {
-        PALETTE.get().line
-    } else {
-        ((((40u8 as i32) | (((119u8 as u16) as i32) << 8)) as u32) | ((155u8 as u32) << 16))
-    });
-    if show {
-        let dash: i32 = (*d).dash;
+    let route = WalkTrack::build(walk);
+    let scale = camera_scale();
+    let pixel = 1. / tool_zoom().max(0.02);
+    let ink = if draft { PALETTE.get().line } else { 0x9b7728 };
+    if let Some(track) = &route {
         if draft {
-            (*d).dash = 4;
+            canvas.with_dash(4, |canvas| canvas.polyline(track.points(), ink, 2));
+        } else {
+            canvas.polyline(track.points(), ink, 2);
         }
-        path(d, raw_slice(r.pts, r.n), false, ink, 4294967295u32, 2);
-        (*d).dash = dash;
-        if !(*d).dc.is_null() {
-            let spacing: f64 = fmax(48.0f64, 60.0f64 * scale);
-            {
-                let mut s: f64 = spacing;
-                while s < r.length - 0.4f64 * spacing {
-                    walk_arrow(d, &raw mut r, s, false, scale, ink);
-                    s += spacing;
-                }
+        if canvas.on_dc() {
+            let spacing = (60. * scale).max(48.);
+            let mut at = spacing;
+            while at < track.length() - 0.4 * spacing {
+                walk_arrow(canvas, track, at, false, scale, ink);
+                at += spacing;
             }
-            if !r.closed {
-                walk_arrow(d, &raw mut r, r.length, true, scale, ink);
+            if !track.closed() {
+                walk_arrow(canvas, track, track.length(), true, scale, ink);
             }
         }
     } else {
-        {
-            let mut i: i32 = 1;
-            while i < count(pts) {
-                segment(d, xy(at(pts, i - 1)), xy(at(pts, i)), ink, 2);
-                i += 1;
+        for i in 1..points.count() {
+            canvas.line(points.at(i - 1).xy(), points.at(i).xy(), ink, 2);
+        }
+    }
+    let details = canvas.on_dc() && canvas.selected() && !editor.printing.get() && !draft;
+    for (i, point) in points.children().enumerate() {
+        let c = point.xy();
+        if i == 0 {
+            canvas.disk(c, 3.5 * scale, 0xffffff, ink, 1);
+        } else {
+            canvas.disk(c, 1.8 * scale, ink, 0xffffff, 1);
+        }
+        if details && i != 0 && !point.has(c"key") {
+            let label = CString::new((i + 1).to_string()).expect("walk stop");
+            canvas.caption(
+                add(c, v(10. * pixel, -10. * pixel)),
+                &label,
+                10,
+                PALETTE.get().line,
+                0.,
+                false,
+                false,
+                true,
+                6,
+            );
+        }
+    }
+    if let Some(track) = route.as_ref().filter(|_| !walk.has(c"focus")) {
+        for i in 0..track.control_count() as i32 {
+            let Some(row) = track.control(i) else {
+                continue;
+            };
+            let point = points.at(row);
+            if point.field(c"key").count() != 0 {
+                key_marker(canvas, track, point.xy(), i, scale, ink);
             }
         }
     }
-    let details: bool =
-        !(*d).dc.is_null() && ((*d).selected as i32) != 0 && !app().printing.get() && !draft;
-    {
-        let mut i: i32 = 0;
-        while i < count(pts) {
-            {
-                let c: V = xy(at(pts, i));
-                disk_plan(
-                    d,
-                    c,
-                    (if i != 0 { 1.8f64 } else { 3.5f64 }) * scale,
-                    (if i != 0 {
-                        ink
-                    } else {
-                        ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
-                            | ((255u8 as u32) << 16))
-                    }),
-                    (if i != 0 {
-                        ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
-                            | ((255u8 as u32) << 16))
-                    } else {
-                        ink
-                    }),
-                    1,
-                );
-                if (details as i32) != 0
-                    && i != 0
-                    && get(at(pts, i), c"key".as_ptr().cast_mut()).is_null()
-                {
-                    let mut label: [i8; 24] = [0; 24];
-                    snprintf(
-                        &raw mut label as *mut i8,
-                        size_of::<[i8; 24]>(),
-                        c"%d".as_ptr().cast_mut(),
-                        i + 1,
-                    );
-                    styled_caption(
-                        d,
-                        add(c, v(10.0f64 * px0, (-10i32 as f64) * px0)),
-                        &raw mut label as *mut i8,
-                        10,
-                        PALETTE.get().line,
-                        0.0f64,
-                        false,
-                        false,
-                        true,
-                    );
-                }
-            }
-            i += 1;
-        }
-    }
-    if (show as i32) != 0 && get(walk, c"focus".as_ptr().cast_mut()).is_null() {
-        {
-            let mut i: i32 = 0;
-            while i < r.controls {
-                if count(get(
-                    (*r.keys.offset(i as isize)).point,
-                    c"key".as_ptr().cast_mut(),
-                )) != 0
-                {
-                    key_marker(d, &raw mut r, i, scale, ink);
-                }
-                i += 1;
-            }
-        }
-    }
-    let start: V = xy(at(pts, 0));
-    if !(*d).dc.is_null() && !draft {
-        styled_caption(
-            d,
-            sub(start, v(0.0f64, 9.0f64 * scale)),
-            text(walk, c"name".as_ptr().cast_mut()),
-            px(clamp(6.0f64 * scale * tool_zoom(), 9.0f64, 24.0f64)),
+    let start = points.at(0).xy();
+    if canvas.on_dc() && !draft {
+        canvas.caption(
+            sub(start, v(0., 9. * scale)),
+            walk.text(c"name"),
+            px(clamp(6. * scale * tool_zoom(), 9., 24.)),
             ink,
-            0.0f64,
+            0.,
             false,
             false,
             true,
+            6,
         );
     }
-    if (details as i32) != 0 && (show as i32) != 0 {
-        let mut length0: [i8; 64] = [0; 64];
-        let mut label: [i8; 160] = [0; 160];
-        plan_length(&raw mut length0 as *mut i8, r.length, plan());
-        snprintf(
-            &raw mut label as *mut i8,
-            size_of::<[i8; 160]>(),
-            c"%s    %.1f s".as_ptr().cast_mut(),
-            &raw mut length0 as *mut i8,
-            r.duration,
-        );
-        styled_caption(
-            d,
-            add(start, v(0.0f64, 15.0f64 * px0)),
-            &raw mut label as *mut i8,
-            11,
-            PALETTE.get().line,
-            0.0f64,
-            true,
-            false,
-            true,
-        );
-        let mut hover: V = V::default();
-        if walk == app().sel.get()
-            && (is(
-                app().tool_options.get(),
-                c"id".as_ptr().cast_mut(),
-                id(walk),
-            ) as i32)
-                != 0
-            && (walk_key_preview(&raw mut r, &raw mut hover) as i32) != 0
-        {
-            (*d).selected = false;
-            disk_plan(
-                d,
-                hover,
-                5.0f64 * px0,
-                ((((224u8 as i32) | (((85u8 as u16) as i32) << 8)) as u32) | ((47u8 as u32) << 16)),
-                ((((248u8 as i32) | (((213u8 as u16) as i32) << 8)) as u32)
-                    | ((203u8 as u32) << 16)),
-                2,
-            );
-            (*d).selected = true;
-        }
-        if walk == app().sel.get() && !at(pts, app().picked_frame.get()).is_null() {
-            (*d).selected = false;
-            disk_plan(
-                d,
-                xy(at(pts, app().picked_frame.get())),
-                8.0f64 * px0,
-                ((((255u8 as i32) | (((140u8 as u16) as i32) << 8)) as u32) | ((0u8 as u32) << 16)),
-                4294967295u32,
-                2,
-            );
-            (*d).selected = true;
-        }
-    }
-    release_route(&raw mut r);
-}
-
-unsafe fn draft_walk(d: *mut Draw) {
-    let walk: *mut Json = app().draft_path.get();
-    let pts: *mut Json = get(walk, c"points".as_ptr().cast_mut());
-    let n: i32 = count(pts);
-    if n < 1 || n >= 4096 || dist(xy(at(pts, n - 1)), app().end.get()) <= 1.0f64 {
-        draw_walk(d, walk, true);
+    let Some(track) = route.filter(|_| details) else {
+        return;
+    };
+    let label = CString::new(format!(
+        "{}    {:.1} s",
+        plan_length_text(drawing, track.length()),
+        track.duration()
+    ))
+    .expect("walk measurement");
+    canvas.caption(
+        add(start, v(0., 15. * pixel)),
+        &label,
+        11,
+        PALETTE.get().line,
+        0.,
+        true,
+        false,
+        true,
+        6,
+    );
+    if walk.as_ptr() != editor.sel.get() {
         return;
     }
-    let mut placed: Route = Route::default();
-    if path_curve(walk, &raw mut placed) {
-        path(
-            d,
-            raw_slice(placed.pts, placed.n),
-            false,
-            ((((40u8 as i32) | (((119u8 as u16) as i32) << 8)) as u32) | ((155u8 as u32) << 16)),
-            4294967295u32,
-            1,
-        );
+    if editor.variant.get() == WALK_KEY_ADD && tool.is(c"id", walk.id()) {
+        if let Some(hover) = track.hover(editor.mouse.get(), key_tolerance()) {
+            canvas.unselected_disk(hover, 5. * pixel, 0x2f55e0, 0xcbd5f8, 2);
+        }
     }
-    release_route(&raw mut placed);
-    let draft: *mut Json = copy(walk);
-    push(
-        get(draft, c"points".as_ptr().cast_mut()),
-        point(app().end.get()),
-    );
-    draw_walk(d, draft, true);
-    drop(draft);
+    let picked = points.at(editor.picked_frame.get());
+    if !picked.is_null() {
+        canvas.unselected_disk(picked.xy(), 8. * pixel, 0x008cff, u32::MAX, 2);
+    }
+}
+
+fn draft_walk(canvas: &mut PlanCanvas<'_>, drawing: PlanRef<'_>, walk: PlanRef<'_>, end: V) {
+    let points = walk.field(c"points");
+    let count = points.count();
+    if !(1..4096).contains(&count) || dist(points.at(count - 1).xy(), end) <= 1. {
+        draw_walk(canvas, drawing, walk, true, PlanRef::empty());
+        return;
+    }
+    if let Some(placed) = WalkTrack::build(walk) {
+        canvas.polyline(placed.points(), 0x9b7728, 1);
+    }
+    let Some(mut draft) = walk.duplicate() else {
+        return;
+    };
+    draft.edit().field(c"points").append_owned(owned_point(end));
+    draw_walk(canvas, drawing, draft.view(), true, PlanRef::empty());
 }
 
 unsafe fn plan_axes(d: *mut Draw, base: V) {
@@ -13558,7 +13479,12 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         }
     }
     if !app().draft_path.get().is_null() {
-        draft_walk(&raw mut d);
+        draft_walk(
+            &mut PlanCanvas::bind(&mut d),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(app().draft_path.get()),
+            app().end.get(),
+        );
     }
     let grip: f64 = ((2 * PALETTE.get().handle_size + 1) as f64) / tool_zoom();
     let drawing = PlanRef::from_raw(plan());
@@ -14410,16 +14336,24 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 && !get(app().sel.get(), c"speed".as_ptr().cast_mut()).is_null()
                 && !get(app().sel.get(), c"points".as_ptr().cast_mut()).is_null()
             {
-                let draft: *mut Json = copy(app().sel.get());
-                if app().handle.get() < 100 {
-                    translate_body(draft, sub(b, a));
+                let selected = PlanRef::from_raw(plan())
+                    .field(c"walkPaths")
+                    .resolve_child(app().sel.get());
+                if let Some(mut draft) = selected.duplicate() {
+                    let handle = app().handle.get();
+                    if handle < 100 {
+                        translate_body(draft.as_mut_ptr(), sub(b, a));
+                    }
+                    if handle < 100 || edit_ring_vertex(draft.as_mut_ptr(), handle, b) {
+                        draw_walk(
+                            &mut PlanCanvas::bind(&mut d),
+                            PlanRef::from_raw(plan()),
+                            draft.view(),
+                            true,
+                            PlanRef::empty(),
+                        );
+                    }
                 }
-                if (app().handle.get() < 100
-                    || (edit_ring_vertex(draft, app().handle.get(), b) as i32) != 0)
-                {
-                    draw_walk(&raw mut d, draft, true);
-                }
-                drop(draft);
             } else if !ring.is_empty() {
                 preview_ring(&mut ring, app().handle.get(), a, b);
                 path(

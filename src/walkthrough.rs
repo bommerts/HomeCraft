@@ -466,22 +466,22 @@ impl<'a> Course<'a> {
         frame.default_number(c"speed", (a.speed * 100.0 + 0.5).floor() / 100.0);
     }
 
-    /// The key whose stop is closest in time. A closing key is the first one.
-    fn nearest_key(self, time: f64) -> i32 {
+    /// Index of the nearest stop, including the synthesized closing stop.
+    fn nearest_stop(self, time: f64) -> usize {
         let mut nearest = 0;
         let mut distance = f64::INFINITY;
         for (i, key) in self.keys.iter().enumerate() {
             let delta = (clamp(time, key.arrival, key.departure) - time).abs();
             if delta < distance {
                 distance = delta;
-                nearest = if key.point.is_null() { 0 } else { i as i32 };
+                nearest = i;
             }
         }
         nearest
     }
 
     /// The time of the next or previous stop, or of that end of the path.
-    fn adjacent_key(self, time: f64, previous: bool, framed: impl Fn(&Key) -> bool) -> f64 {
+    fn adjacent_key(self, time: f64, previous: bool, framed: impl Fn(usize, &Key) -> bool) -> f64 {
         let mut dest = if previous { 0.0 } else { self.duration };
         for (i, key) in self.keys.iter().enumerate() {
             let end = i == 0 || i + 1 == self.keys.len();
@@ -490,7 +490,7 @@ impl<'a> Course<'a> {
             } else {
                 key.arrival > time + 0.001 && key.arrival < dest
             };
-            if closer && (end || framed(key)) {
+            if closer && (end || framed(i, key)) {
                 dest = key.arrival;
             }
         }
@@ -595,7 +595,11 @@ pub unsafe extern "C" fn route_heights(p: *mut Json, walk: *mut Json, r: *mut Ro
     if r.is_null() || (*r).n < 2 || !(*r).feet.is_null() {
         return;
     }
-    let heights = walk_heights(p, walk, route_slice((*r).pts, (*r).n));
+    let heights = walk_heights(
+        PlanRef::from_raw(p),
+        PlanRef::from_raw(walk),
+        route_slice((*r).pts, (*r).n),
+    );
     if !heights.is_empty() {
         (*r).feet = crt_copy(&heights);
     }
@@ -604,8 +608,7 @@ pub unsafe extern "C" fn route_heights(p: *mut Json, walk: *mut Json, r: *mut Ro
 /// # Safety
 /// The drawing, camera path, library and survey cache are readable on
 /// the current scene thread. All output heights are independent values.
-unsafe fn walk_heights(p: *mut Json, walk: *mut Json, points: &[V]) -> Vec<f64> {
-    let (drawing, walk) = unsafe { (PlanRef::from_raw(p), PlanRef::from_raw(walk)) };
+unsafe fn walk_heights(drawing: PlanRef<'_>, walk: PlanRef<'_>, points: &[V]) -> Vec<f64> {
     if points.len() < 2 || !walk.field(c"focus").is_null() {
         return Vec::new();
     }
@@ -756,7 +759,7 @@ pub unsafe extern "C" fn route_seek(
     });
 }
 
-fn key_tolerance() -> f64 {
+pub(crate) fn key_tolerance() -> f64 {
     return 12.0f64 / fmax(0.01f64, tool_zoom());
 }
 
@@ -772,111 +775,200 @@ pub unsafe extern "C" fn walk_key_preview(r: *mut Route, hit: *mut V) -> bool {
     nearest.gap <= key_tolerance()
 }
 
-/// The index of a node in its own list.
-unsafe fn slot_of(list: *mut Json, item: *mut Json) -> Option<i32> {
-    (0..count(list)).find(|&i| at(list, i) == item)
+/// A computed route is independent of any root or row address. Control
+/// indices refer to the original points before close duplicates were
+/// skipped. Only the C adapter ever fills a native key's point field.
+pub(crate) struct WalkTrack {
+    points: Vec<V>,
+    along: Vec<f64>,
+    keys: Vec<Key>,
+    controls: Vec<i32>,
+    length: f64,
+    duration: f64,
+    closed: bool,
 }
 
-/// Add, or erase, the key frame nearest to a position. Returns the index of
-/// its point, or -1. The course must have been traced from this path.
-unsafe fn place_key(
+impl WalkTrack {
+    pub(crate) fn build(walk: PlanRef<'_>) -> Option<Self> {
+        let mut trace = Trace::default();
+        trace.build(walk).then(|| Self::from_trace(trace))
+    }
+    fn from_trace(trace: Trace<'_>) -> Self {
+        Self {
+            points: trace.points,
+            along: trace.along,
+            keys: trace.keys,
+            controls: trace.controls.iter().map(|c| c.index).collect(),
+            length: trace.length,
+            duration: trace.duration,
+            closed: trace.closed,
+        }
+    }
+    fn course(&self) -> Course<'_> {
+        Course {
+            points: &self.points,
+            along: &self.along,
+            feet: &[],
+            keys: &self.keys,
+            length: self.length,
+            duration: self.duration,
+            closed: self.closed,
+        }
+    }
+    pub(crate) fn points(&self) -> &[V] {
+        &self.points
+    }
+    pub(crate) fn length(&self) -> f64 {
+        self.length
+    }
+    pub(crate) fn duration(&self) -> f64 {
+        self.duration
+    }
+    pub(crate) fn closed(&self) -> bool {
+        self.closed
+    }
+    pub(crate) fn position(&self, d: f64) -> (V, V) {
+        self.course().position(d)
+    }
+    pub(crate) fn hover(&self, pos: V, tolerance: f64) -> Option<V> {
+        self.course()
+            .nearest(pos)
+            .filter(|hit| hit.gap <= tolerance)
+            .map(|hit| hit.point)
+    }
+    pub(crate) fn control_count(&self) -> usize {
+        self.controls.len()
+    }
+    pub(crate) fn control(&self, index: i32) -> Option<i32> {
+        self.controls.get(usize::try_from(index).ok()?).copied()
+    }
+    pub(crate) fn key(&self, index: i32) -> Option<Key> {
+        self.keys.get(usize::try_from(index).ok()?).copied()
+    }
+    pub(crate) fn nearest_key(&self, time: f64) -> i32 {
+        let index = self.course().nearest_stop(time);
+        if index < self.controls.len() {
+            index as i32
+        } else {
+            0
+        }
+    }
+    pub(crate) fn adjacent(&self, walk: PlanRef<'_>, time: f64, previous: bool) -> f64 {
+        let points = walk.field(c"points");
+        self.course().adjacent_key(time, previous, |i, _| {
+            self.controls
+                .get(i)
+                .is_some_and(|&p| points.at(p).field(c"key").count() != 0)
+        })
+    }
+
+    fn place_key(
+        &self,
+        mut points: PlanEdit<'_>,
+        pos: V,
+        erase: bool,
+        values: Option<json::Owned>,
+        tolerance: f64,
+    ) -> Option<i32> {
+        let course = self.course();
+        let hit = course.nearest(pos).filter(|hit| !(hit.gap > tolerance))?;
+        let mut best = if erase { tolerance } else { 6.00001 };
+        let mut found = None;
+        for (&index, key) in self.controls.iter().zip(&self.keys) {
+            let point = points.view().at(index);
+            let gap = if erase {
+                dist(point.xy(), pos)
+            } else {
+                (key.distance - hit.along).abs()
+            };
+            if gap <= best && (!erase || point.has(c"key")) {
+                best = gap;
+                found = Some(index);
+            }
+        }
+        let index = if let Some(index) = found {
+            index
+        } else {
+            if erase || points.view().count() >= 4096 {
+                return None;
+            }
+            let index = self
+                .keys
+                .iter()
+                .position(|key| !(key.distance < hit.along))
+                .and_then(|i| self.controls.get(i).copied())
+                .unwrap_or(points.view().count());
+            let round = |x: f64| (x * 1000. + 0.5).floor() / 1000.;
+            if !points.insert_owned(
+                index,
+                owned_point(v(round(hit.point.x), round(hit.point.y))),
+            ) {
+                return None;
+            }
+            index
+        };
+        let mut point = points.at(index);
+        if point.view().is_null() {
+            return None;
+        }
+        if erase {
+            point.unset(c"key");
+        } else {
+            if point.view().field(c"key").kind() != OBJECT {
+                point.replace_object(c"key");
+            }
+            let mut key = point.field(c"key");
+            course.fill_frame(&mut key, hit.along);
+            if let Some(values) = values {
+                key.merge(values);
+            }
+        }
+        Some(index)
+    }
+}
+
+fn edit_walk_key(
+    mut walk: PlanEdit<'_>,
+    pos: V,
+    erase: bool,
+    values: Option<json::Owned>,
+    tolerance: f64,
+) -> Option<i32> {
+    let route = WalkTrack::build(walk.view())?;
+    route.place_key(walk.field(c"points"), pos, erase, values, tolerance)
+}
+
+/// # Safety
+/// The editor must lend a writable path. Supplied key values are copied
+/// first, since they may be owned by a point that moves or is edited.
+#[no_mangle]
+pub unsafe extern "C" fn walk_key_at(
     walk: *mut Json,
-    course: Course<'_>,
     pos: V,
     erase: bool,
     values: *mut Json,
     tolerance: f64,
 ) -> i32 {
-    let Some(hit) = course.nearest(pos).filter(|hit| !(hit.gap > tolerance)) else {
-        return -1;
-    };
-    let pts: *mut Json = get(walk, c"points".as_ptr().cast_mut());
-    let mut best = if erase { tolerance } else { 6.00001 };
-    let mut found: *mut Json = null_mut();
-    for key in course.keys.iter().filter(|key| !key.point.is_null()) {
-        let gap = if erase {
-            dist(xy(key.point), pos)
-        } else {
-            (key.distance - hit.along).abs()
-        };
-        if gap <= best && (!erase || !get(key.point, c"key".as_ptr().cast_mut()).is_null()) {
-            best = gap;
-            found = key.point;
-        }
-    }
-    let index = if !found.is_null() {
-        slot_of(pts, found)
-    } else if erase || count(pts) >= 4096 {
+    let values = if erase {
         None
     } else {
-        let next = course.keys.iter().find(|key| !(key.distance < hit.along));
-        let index = next
-            .filter(|key| !key.point.is_null())
-            .and_then(|key| slot_of(pts, key.point))
-            .unwrap_or(count(pts));
-        let round = |x: f64| (x * 1000.0 + 0.5).floor() / 1000.0;
-        if push(pts, point(v(round(hit.point.x), round(hit.point.y)))).is_null() {
-            return -1;
-        }
-        // SAFETY: the list owns `n` initialized slots, and none are borrowed.
-        let slots = core::slice::from_raw_parts_mut((*pts).child, count(pts) as usize);
-        slots[index as usize..].rotate_right(1);
-        Some(index)
+        unsafe { PlanRef::from_raw(values) }.duplicate()
     };
-    let Some(index) = index else {
-        return -1;
-    };
-    let q: *mut Json = at(pts, index);
-    if erase {
-        unset(q, c"key".as_ptr().cast_mut());
-        return index;
-    }
-    let mut key: *mut Json = ensure(q, c"key".as_ptr().cast_mut(), OBJECT);
-    if key.is_null() {
-        key = put(q, c"key".as_ptr().cast_mut(), node(OBJECT));
-    }
-    course.fill_frame(&mut PlanEdit::from_raw(key), hit.along);
-    if count(values) != 0 {
-        merge_fields(key, values);
-    }
-    index
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn walk_key_at(
-    walk: *mut Json,
-    pos: V,
-    erase0: bool,
-    values: *mut Json,
-    tolerance: f64,
-) -> i32 {
-    let mut r: Route = Route::default();
-    let index = if path_curve(walk, &raw mut r) {
-        place_key(
-            walk,
-            Course::from_raw(&raw const r),
-            pos,
-            erase0,
-            values,
-            tolerance,
-        )
-    } else {
-        -1
-    };
-    release_route(&raw mut r);
-    index
+    edit_walk_key(
+        unsafe { PlanEdit::from_raw(walk) },
+        pos,
+        erase,
+        values,
+        tolerance,
+    )
+    .unwrap_or(-1)
 }
 
 // A running path retains only numeric samples and camera settings. The
 // control points in the drawing can disappear while a timer is pending.
 pub(crate) struct Playback {
-    points: Vec<V>,
-    along: Vec<f64>,
+    track: WalkTrack,
     feet: Vec<f64>,
-    keys: Vec<Key>,
-    length: f64,
-    duration: f64,
-    closed: bool,
     shot: Shot,
     heading: Heading,
     elapsed: f64,
@@ -890,55 +982,53 @@ impl Playback {
     /// Supply a live plan and walkthrough for the synchronous height query.
     /// No references or pointers into either tree survive the return.
     pub(crate) unsafe fn prepare(
-        plan: *mut Json,
-        walk: *mut Json,
+        plan: PlanRef<'_>,
+        path: PlanRef<'_>,
         speed: f64,
         repeating: bool,
     ) -> Option<Self> {
-        let path = PlanRef::from_raw(walk);
-        let mut trace = Trace::default();
-        if !trace.build(path) {
-            return None;
-        }
-        let shot = Shot::read(PlanRef::from_raw(plan), path);
-        let feet = walk_heights(plan, walk, &trace.points);
-        Some(Self::new(trace, feet, shot, speed, repeating))
-    }
-
-    pub(crate) fn duration(&self) -> f64 {
-        self.duration
-    }
-    pub(crate) fn closed(&self) -> bool {
-        self.closed
-    }
-
-    fn new(trace: Trace<'_>, feet: Vec<f64>, shot: Shot, speed: f64, repeating: bool) -> Self {
-        // Trace::build leaves the legacy key.point fields null. Only the
-        // path_curve ABI adapter attaches pointers to editable control points.
-        Self {
-            points: trace.points,
-            along: trace.along,
-            keys: trace.keys,
+        let track = WalkTrack::build(path)?;
+        let shot = Shot::read(plan, path);
+        let feet = unsafe { walk_heights(plan, path, track.points()) };
+        Some(Self {
+            track,
             feet,
-            length: trace.length,
-            duration: trace.duration,
-            closed: trace.closed,
             shot,
             heading: Heading::default(),
             elapsed: 0.,
             speed: clamp(speed, 0.1, 16.),
             now: 0,
             repeating,
-        }
+        })
+    }
+
+    pub(crate) fn track(&self) -> &WalkTrack {
+        &self.track
+    }
+    pub(crate) fn duration(&self) -> f64 {
+        self.track.duration()
+    }
+    pub(crate) fn closed(&self) -> bool {
+        self.track.closed()
+    }
+
+    pub(crate) fn frame(&self, drawing: PlanRef<'_>, walk: PlanRef<'_>, time: f64) -> json::Owned {
+        let course = Course {
+            feet: &self.feet,
+            ..self.track.course()
+        };
+        let (eye, target) = course.seek(&self.shot, &mut Heading::default(), time, 30);
+        let level = drawing.field(c"levels").find_id(walk.text(c"levelId"));
+        walk_frame(walk, level, eye, target)
     }
 
     fn advance(&mut self, now: u64) -> (V3, V3, bool) {
         let dt = now.saturating_sub(self.now) as f64 * 0.001;
         self.now = now;
         self.elapsed += dt * self.speed;
-        let end = self.elapsed >= self.duration;
+        let end = self.elapsed >= self.track.duration;
         if end && self.repeating {
-            self.elapsed %= self.duration;
+            self.elapsed %= self.track.duration;
         }
         let (eye, target) = self.at_time(self.elapsed, dt);
         (eye, target, end && !self.repeating)
@@ -946,13 +1036,8 @@ impl Playback {
 
     pub(crate) fn at_time(&mut self, time: f64, dt: f64) -> (V3, V3) {
         let course = Course {
-            points: &self.points,
-            along: &self.along,
             feet: &self.feet,
-            keys: &self.keys,
-            length: self.length,
-            duration: self.duration,
-            closed: self.closed,
+            ..self.track.course()
         };
         course.pose(&self.shot, &mut self.heading, time, dt)
     }
@@ -1020,7 +1105,12 @@ pub unsafe extern "C" fn walk_play(walk: *mut Json, loop_: bool, speed: f64) -> 
     if STARTING.get() {
         return false;
     }
-    let Some(mut play) = Playback::prepare(plan(), walk, speed, loop_) else {
+    let Some(mut play) = Playback::prepare(
+        PlanRef::from_raw(plan()),
+        PlanRef::from_raw(walk),
+        speed,
+        loop_,
+    ) else {
         return false;
     };
     let path = PlanRef::from_raw(walk);
@@ -1203,12 +1293,18 @@ unsafe fn edit_key_values(
 
 #[no_mangle]
 pub unsafe extern "C" fn nearest_walk_key(r: *mut Route, time: f64) -> i32 {
-    Course::from_raw(r).nearest_key(time)
+    let course = unsafe { Course::from_raw(r) };
+    let index = course.nearest_stop(time);
+    if course.keys.get(index).is_none_or(|k| k.point.is_null()) {
+        0
+    } else {
+        index as i32
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn adjacent_walk_key(r: *mut Route, time: f64, previous: bool) -> f64 {
-    Course::from_raw(r).adjacent_key(time, previous, |key| {
+    Course::from_raw(r).adjacent_key(time, previous, |_, key| {
         // SAFETY: a route is used only while the path it was traced from lives.
         unsafe { PlanRef::from_raw(key.point) }
             .field(c"key")
@@ -1530,29 +1626,52 @@ pub unsafe extern "C" fn walk_specification(o: *mut Json) -> bool {
     return true;
 }
 
+/// # Safety
+/// Called with the live editor drawing and tool on the editor thread.
 #[no_mangle]
 pub unsafe extern "C" fn walk_key_click(q: V) -> bool {
-    if app().variant.get() != WALK_KEY_ADD && app().variant.get() != WALK_KEY_DELETE {
+    if !editor_available() {
         return false;
     }
-    let walk: *mut Json = find_id(
-        get(plan(), c"walkPaths".as_ptr().cast_mut()),
-        id(app().tool_options.get()),
-    );
-    let eligible: bool =
-        !walk.is_null() && app().sel.get() == walk && selection_count() == 1 && !item_locked(walk);
-    let remove: bool = app().variant.get() == WALK_KEY_DELETE;
-    let index: i32 = (if (eligible as i32) != 0 {
-        walk_key_at(walk, q, remove, null_mut::<Json>(), key_tolerance())
-    } else {
-        (-1i32)
-    });
-    if index >= 0 {
-        app().picked_frame.set(index);
-        changed(true);
+    let editor = app();
+    if !matches!(editor.variant.get(), WALK_KEY_ADD | WALK_KEY_DELETE) {
+        return false;
     }
-    set_tool(SELECT_TOOL);
-    return index >= 0 || (remove as i32) != 0;
+    let remove = editor.variant.get() == WALK_KEY_DELETE;
+    let mark = DrawingMark::capture();
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let paths = drawing.field(c"walkPaths");
+    let key = unsafe { PlanRef::from_raw(editor.tool_options.get()) }.id();
+    let index = paths.id_index(key).and_then(|i| {
+        let walk = paths.at(i);
+        if walk.as_ptr() != editor.sel.get()
+            || editor.selection_len() != 1
+            || group_locked(
+                unsafe { PlanRef::from_raw(scene_library().data) },
+                drawing,
+                c"walkPaths",
+                walk,
+            )
+        {
+            return None;
+        }
+        let target = unsafe { PlanEdit::from_raw(plan()) }
+            .into_field(c"walkPaths")
+            .into_at(i);
+        edit_walk_key(target, q, remove, None, key_tolerance())
+    });
+    if let Some(index) = index {
+        editor.picked_frame.set(index);
+        unsafe {
+            changed(true);
+        }
+    }
+    if mark.is_some_and(DrawingMark::same_drawing) {
+        unsafe {
+            set_tool(SELECT_TOOL);
+        }
+    }
+    index.is_some() || remove
 }
 
 #[no_mangle]
@@ -1940,7 +2059,13 @@ mod tests {
                 let mut native = Route::default();
                 assert!(path_curve(path.0, &mut native));
                 route_heights(plan.0, path.0, &mut native);
-                let playback = Playback::prepare(plan.0, path.0, 1., false).unwrap();
+                let playback = Playback::prepare(
+                    PlanRef::from_raw(plan.0),
+                    PlanRef::from_raw(path.0),
+                    1.,
+                    false,
+                )
+                .unwrap();
                 close(playback.duration(), native.duration);
                 assert_eq!(playback.closed(), native.closed);
                 for i in 0..=60 {
@@ -1974,6 +2099,54 @@ mod tests {
                 close(x, y);
             }
         }
+    }
+
+    #[test]
+    fn owned_route_keeps_original_point_indices_after_smoothing() {
+        let mut walk=json::Owned::from_bytes(br#"{"points":[{"x":0},{"x":0.25},{"x":24,"key":{"pause":3}},{"x":48,"y":16},{"x":0}],"closed":true}"#).unwrap();
+        let route = WalkTrack::build(walk.view()).unwrap();
+        assert_eq!(route.controls, [0, 2, 3]);
+        assert!(route.keys.iter().all(|key| key.point.is_null()));
+        assert_eq!(route.nearest_key(route.duration()), 0);
+        assert_eq!(route.control(-1), None);
+        assert_eq!(route.control(3), None);
+        assert_eq!(
+            route.adjacent(walk.view(), 0., false),
+            route.key(1).unwrap().arrival
+        );
+        assert_eq!(
+            edit_walk_key(walk.edit(), v(24., 0.), true, None, 1.),
+            Some(2)
+        );
+        assert!(!walk.view().field(c"points").at(2).has(c"key"));
+        walk.edit().unset(c"points");
+        assert_eq!(route.nearest_key(route.key(1).unwrap().arrival + 1.), 1);
+        assert!(route.position(3.).0.x.is_finite());
+    }
+
+    #[test]
+    fn a_key_can_copy_its_settings_from_the_same_path() {
+        let mut walk =
+            json::Owned::from_bytes(br#"{"points":[{"x":0,"key":{"pause":2}},{"x":96}]}"#).unwrap();
+        let values = walk
+            .view()
+            .field(c"points")
+            .at(0)
+            .field(c"key")
+            .as_ptr()
+            .cast_mut();
+        // SAFETY: values is a live child until the input snapshot is taken.
+        assert_eq!(
+            unsafe { walk_key_at(walk.as_mut_ptr(), v(50., 0.), false, values, 1.) },
+            1
+        );
+        let points = walk.view().field(c"points");
+        assert_eq!(points.count(), 3);
+        assert_eq!(points.at(1).field(c"key").num(c"pause"), 2.);
+        assert_ne!(
+            points.at(0).field(c"key").as_ptr(),
+            points.at(1).field(c"key").as_ptr()
+        );
     }
 
     #[test]
