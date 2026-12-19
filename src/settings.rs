@@ -2,171 +2,179 @@ use crate::*;
 /* Preferences and templates belong to this Windows account. The saved plan
 never contains recent paths, custom hotkeys or machine preferences. */
 
-unsafe fn read_local(path: *mut u16, limit: u32) -> *mut Json {
-    let mut info: _WIN32_FILE_ATTRIBUTE_DATA = _WIN32_FILE_ATTRIBUTE_DATA::default();
-    if ((*path as i32) != 0
-        && GetFileAttributesExW(path, GetFileExInfoStandard, &raw mut info as *mut c_void) != 0
-        && info.nFileSizeHigh == 0
-        && info.nFileSizeLow <= limit)
-    {
-        let j: *mut Json = read_plan(path);
-        if !j.is_null() && (*j).kind == OBJECT {
-            return j;
+/// Storage sizes and names are part of the desktop profile format.
+/// An empty path keeps changes for this session only.
+#[derive(Copy, Clone)]
+pub(crate) enum ProfileFile {
+    Settings,
+    Materials,
+    Templates,
+}
+
+impl ProfileFile {
+    pub(crate) const fn limit(self) -> usize {
+        match self {
+            Self::Settings => 1024 * 1024,
+            Self::Materials => 16 * 1024 * 1024,
+            Self::Templates => 32 * 1024 * 1024,
         }
-        drop(j);
     }
-    return node(OBJECT);
+
+    fn location(self, dir: &[u16]) -> [u16; 1024] {
+        let mut path = [0; 1024];
+        // Preserve the native initialization limit, including its headroom.
+        if dir.is_empty() || dir.len() >= path.len() - 45 || dir.contains(&0) {
+            return path;
+        }
+        let suffix = match self {
+            Self::Settings => r"\OpenArchitect-settings.json",
+            Self::Materials => r"\OpenArchitect-materials.json",
+            Self::Templates => r"\OpenArchitect-templates.json",
+        };
+        if !write_units(&mut path, dir) || !append_wide(&mut path, suffix) {
+            return [0; 1024];
+        }
+        path
+    }
+
+    fn path(self) -> [u16; 1024] {
+        match self {
+            Self::Settings => app().preferences_path.get(),
+            Self::Materials => app().catalog_path.get(),
+            Self::Templates => app().templates_path.get(),
+        }
+    }
+
+    fn load(self) -> json::Owned {
+        let path = self.path();
+        read_bounded_json(wide_content(&path), self.limit())
+            .filter(|data| data.view().kind() == OBJECT)
+            .unwrap_or_else(json::Owned::empty_object)
+    }
+
+    pub(crate) fn save(self, data: PlanRef<'_>) -> bool {
+        if !editor_available() {
+            return false;
+        }
+        let path = self.path();
+        save_json(wide_content(&path), data, self.limit())
+    }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn save_bounded_json(path: *mut u16, data: *mut Json, limit: usize) -> bool {
-    let bytes: *mut i8 = encode(data);
-    let ok: bool = (!bytes.is_null()
-        && strlen(bytes) <= limit
-        && ((*path) == 0 || (save_bytes(path, bytes) as i32) != 0));
-    free(bytes as *mut c_void);
-    return ok;
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn catalog_save() -> bool {
-    unsafe { save_catalog_tree(app().catalog.get()) }
+/// Validate the complete encoded tree before opening a staged output.
+/// A temporary profile has no file, but still obeys the same byte limit.
+pub(crate) fn save_json(path: &[u16], data: PlanRef<'_>, limit: usize) -> bool {
+    let Some(bytes) = data.encode_bounded(limit) else {
+        return false;
+    };
+    if path.is_empty() {
+        return true;
+    }
+    let Some(path) = DrawingPath::new(path) else {
+        return false;
+    };
+    StagedFile::create(&path).is_some_and(|file| file.write_all(bytes.as_bytes()))
 }
 
 /// # Safety
-/// On the editor thread, lend the complete catalog until saving finishes.
-pub(crate) unsafe fn save_catalog_tree(catalog: *mut Json) -> bool {
-    return save_bounded_json(
-        app().catalog_path.as_ptr().cast::<u16>(),
-        catalog,
-        (16u32 * 1024u32 * 1024u32) as usize,
-    );
+/// Lend a terminated path and a readable, unchanged tree for this call.
+#[no_mangle]
+pub unsafe extern "C" fn save_bounded_json(path: *mut u16, data: *mut Json, limit: usize) -> bool {
+    if path.is_null() {
+        return false;
+    }
+    unsafe { save_json(wide_units(path), PlanRef::from_raw(data), limit) }
+}
+
+/// # Safety
+/// The editor must own a live, readable catalog on its UI thread.
+#[no_mangle]
+pub unsafe extern "C" fn catalog_save() -> bool {
+    editor_available()
+        && ProfileFile::Materials.save(unsafe { PlanRef::from_raw(app().catalog.get()) })
 }
 
 thread_local! {
     static IN_PREFERENCES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static RESET_OPTIONS: std::cell::Cell<[bool;5]> = const { std::cell::Cell::new([false;5]) };
 }
+
+/// # Safety
+/// The editor must own a live, readable preferences tree on its UI thread.
 #[no_mangle]
 pub unsafe extern "C" fn preferences_save() -> bool {
-    if IN_PREFERENCES.get() {
-        return true;
-    }
-    return save_bounded_json(
-        app().preferences_path.as_ptr().cast::<u16>(),
-        app().prefs.get(),
-        (1024 * 1024) as usize,
-    );
+    editor_available()
+        && (IN_PREFERENCES.get()
+            || ProfileFile::Settings.save(unsafe { PlanRef::from_raw(app().prefs.get()) }))
 }
 
+/// # Safety
+/// A non-null directory must be terminated. The editor owns all three
+/// existing trees exclusively, including the right to release them.
 #[no_mangle]
 pub unsafe extern "C" fn preferences_init(dir: *mut u16) {
-    app().preferences_path.as_array_of_cells()[0].set({
-        let value = {
-            let value = 0u16;
-            app().catalog_path.as_array_of_cells()[0].set(value);
-            value
-        };
-        app().templates_path.as_array_of_cells()[0].set(value);
-        value
-    });
-    if (!dir.is_null()
-        && (*dir as i32) != 0
-        && wcslen(dir) < ((((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32) - 45) as usize))
-    {
-        swprintf(
-            app().preferences_path.as_ptr().cast::<u16>(),
-            (((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("%ls\\OpenArchitect-settings.json"),
-            dir,
-        );
-        swprintf(
-            app().catalog_path.as_ptr().cast::<u16>(),
-            (((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("%ls\\OpenArchitect-materials.json"),
-            dir,
-        );
-        swprintf(
-            app().templates_path.as_ptr().cast::<u16>(),
-            (((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("%ls\\OpenArchitect-templates.json"),
-            dir,
-        );
+    if !editor_available() || IN_PREFERENCES.get() || template_preferences_active() {
+        return;
     }
-    drop(app().prefs.get());
-    drop(app().templates.get());
-    drop(app().catalog.get());
-    app().catalog.set(read_local(
-        app().catalog_path.as_ptr().cast::<u16>(),
-        16u32 * 1024u32 * 1024u32,
-    ));
-    normalize_materials(app().catalog.get());
-    app().prefs.set(read_local(
-        app().preferences_path.as_ptr().cast::<u16>(),
-        (1024 * 1024) as u32,
-    ));
-    app().templates.set(read_local(
-        app().templates_path.as_ptr().cast::<u16>(),
-        32u32 * 1024u32 * 1024u32,
-    ));
-    normalize_recent(PlanEdit::from_raw(app().prefs.get()));
-    if ensure(app().templates.get(), c"items".as_ptr().cast_mut(), ARRAY).is_null() {
-        put(
-            app().templates.get(),
-            c"items".as_ptr().cast_mut(),
-            node(ARRAY),
-        );
+    // Copy the directory before replacing any of the editor's path buffers.
+    let (prefs_path, catalog_path, templates_path) = {
+        let dir = unsafe { wide_units(dir) };
+        (
+            ProfileFile::Settings.location(dir),
+            ProfileFile::Materials.location(dir),
+            ProfileFile::Templates.location(dir),
+        )
+    };
+    app().preferences_path.set(prefs_path);
+    app().catalog_path.set(catalog_path);
+    app().templates_path.set(templates_path);
+    let mut catalog = ProfileFile::Materials.load();
+    let mut prefs = ProfileFile::Settings.load();
+    let mut templates = ProfileFile::Templates.load();
+    normalize_finishes(catalog.edit());
+    normalize_recent(prefs.edit());
+    templates.edit().require_array(c"items");
+    // SAFETY: the editor acquires each complete replacement exactly once.
+    // No reference into the previous profile is used during migration.
+    unsafe {
+        drop(app().catalog.replace(catalog.into_raw()));
+        drop(app().prefs.replace(prefs.into_raw()));
+        drop(app().templates.replace(templates.into_raw()));
+        migrate_templates();
     }
-    migrate_templates();
 }
 
-unsafe fn display_preferences() {
-    app().grid.set(option(
-        app().prefs.get(),
-        c"showGrid".as_ptr().cast_mut(),
-        true,
-    ));
-    app().side.set(option(
-        app().prefs.get(),
-        c"showSidebar".as_ptr().cast_mut(),
-        true,
-    ));
-    app().crosshairs.set(option(
-        app().prefs.get(),
-        c"crosshairs".as_ptr().cast_mut(),
-        true,
-    ));
-    app().thin_lines.set(!option(
-        app().prefs.get(),
-        c"showLineWeights".as_ptr().cast_mut(),
-        true,
-    ));
+fn display_preferences(prefs: PlanRef<'_>) {
+    app().grid.set(prefs.option(c"showGrid", true));
+    app().side.set(prefs.option(c"showSidebar", true));
+    app().crosshairs.set(prefs.option(c"crosshairs", true));
     app()
-        .monochrome
-        .set(flag(app().prefs.get(), c"monochrome".as_ptr().cast_mut()));
-    app()
-        .ghost
-        .set(flag(app().prefs.get(), c"showBelow".as_ptr().cast_mut()));
-    app()
-        .above
-        .set(flag(app().prefs.get(), c"showAbove".as_ptr().cast_mut()));
+        .thin_lines
+        .set(!prefs.option(c"showLineWeights", true));
+    app().monochrome.set(prefs.flag(c"monochrome"));
+    app().ghost.set(prefs.flag(c"showBelow"));
+    app().above.set(prefs.flag(c"showAbove"));
 }
 
+fn undo_capacity(prefs: PlanRef<'_>) -> i32 {
+    if prefs.option(c"undoEnabled", true) {
+        clamp(prefs.number(c"maxUndos", 50.), 1., 100.) as i32
+    } else {
+        0
+    }
+}
+
+/// # Safety
+/// The editor owns a valid profile and exclusive undo history.
 #[no_mangle]
 pub unsafe extern "C" fn preferences_apply() {
-    display_preferences();
-    history_limit(
-        app().doc.as_ptr(),
-        if (option(app().prefs.get(), c"undoEnabled".as_ptr().cast_mut(), true) as i32) != 0 {
-            (clamp(
-                number(app().prefs.get(), c"maxUndos".as_ptr().cast_mut(), 50.0f64),
-                1.0f64,
-                100.0f64,
-            ) as i32)
-        } else {
-            0
-        },
-    );
+    if !editor_available() {
+        return;
+    }
+    let prefs = unsafe { PlanRef::from_raw(app().prefs.get()) };
+    display_preferences(prefs);
+    let limit = undo_capacity(prefs);
+    unsafe { history_limit(app().doc.as_ptr(), limit) };
 }
 
 const RECENT_LIMIT: usize = 10;
@@ -731,7 +739,7 @@ unsafe extern "C" fn preview_preferences(h: *mut c_void, changes: *mut Json, dat
         theme_update();
         theme_apply(h);
     }
-    display_preferences();
+    display_preferences(unsafe { PlanRef::from_raw(app().prefs.get()) });
     app().rebuild.set(true);
     arrange_windows();
     update_ui();
@@ -3282,6 +3290,51 @@ mod device_tests {
 
     fn tree(input: &[u8]) -> json::Owned {
         json::Owned::from_bytes(input).unwrap()
+    }
+
+    #[test]
+    fn profile_paths_keep_utf16_and_leave_insufficient_space_empty() {
+        for (kind, name) in [
+            (ProfileFile::Settings, "settings"),
+            (ProfileFile::Materials, "materials"),
+            (ProfileFile::Templates, "templates"),
+        ] {
+            let dir = r"C:\Home\設計".encode_utf16().collect::<Vec<_>>();
+            let expected = format!(r"C:\Home\設計\OpenArchitect-{name}.json")
+                .encode_utf16()
+                .collect::<Vec<_>>();
+            assert_eq!(wide_content(&kind.location(&dir)), expected);
+            assert!(wide_content(&kind.location(&[])).is_empty());
+            assert!(wide_content(&kind.location(&[1, 0, 3])).is_empty());
+            assert!(wide_content(&kind.location(&[77; 979])).is_empty());
+            assert!(!wide_content(&kind.location(&[77; 978])).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_profile_writer_counts_escaped_bytes_and_preserves_original_number_spelling() {
+        let input = br#"{"amount":3.2500,"quote":"a\"b"}"#;
+        let value = tree(input);
+        let out = value.view().encode_bounded(input.len()).unwrap();
+        assert_eq!(out.as_bytes(), input);
+        for size in [0, 1, input.len() - 1] {
+            assert!(value.view().encode_bounded(size).is_none());
+            assert!(!save_json(&[], value.view(), size));
+        }
+        assert!(save_json(&[], value.view(), input.len()));
+        assert!(PlanRef::empty().encode_bounded(usize::MAX).is_none());
+    }
+
+    #[test]
+    fn undo_limits_keep_the_same_defaults_and_disable_setting() {
+        for (data, cap) in [
+            (r#"{}"#, 50),
+            (r#"{"maxUndos":0}"#, 1),
+            (r#"{"maxUndos":1000}"#, 100),
+            (r#"{"undoEnabled":false}"#, 0),
+        ] {
+            assert_eq!(undo_capacity(tree(data.as_bytes()).view()), cap);
+        }
     }
 
     fn library() -> json::Owned {

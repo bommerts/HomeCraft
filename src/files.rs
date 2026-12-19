@@ -772,6 +772,17 @@ impl<'a> StagedFile<'a> {
         self.output.stream
     }
 
+    pub(crate) fn write_all(self, bytes: &[u8]) -> bool {
+        // SAFETY: this guard owns the live stream until finish below.
+        let written = unsafe {
+            NativeOutput::with(self.stream(), |out| {
+                out.bytes(bytes);
+                out.ok()
+            })
+        };
+        self.finish(written == Some(true))
+    }
+
     pub(crate) fn finish(mut self, written: bool) -> bool {
         // SAFETY: end_output consumes the stream and clears the record.
         unsafe { end_output(&mut self.output, written) }
@@ -904,11 +915,18 @@ pub unsafe extern "C" fn end_output(out: *mut FileOutput, written: bool) -> bool
     ok
 }
 
+/// # Safety
+/// Lend a terminated path and a terminated byte string until the write returns.
 #[no_mangle]
 pub unsafe extern "C" fn save_bytes(path: *mut u16, text: *mut i8) -> bool {
-    let mut out = FileOutput::default();
-    let stream = begin_output(&mut out, path);
-    !stream.is_null() && end_output(&mut out, fputs(text, stream) >= 0)
+    if text.is_null() {
+        return false;
+    }
+    let Some(path) = (unsafe { DrawingPath::from_native(path) }) else {
+        return false;
+    };
+    let bytes = unsafe { CStr::from_ptr(text) }.to_bytes();
+    StagedFile::create(&path).is_some_and(|file| file.write_all(bytes))
 }
 
 fn quoted_cell(data: &[u8]) -> Vec<u8> {

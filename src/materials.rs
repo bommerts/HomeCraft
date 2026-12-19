@@ -137,7 +137,7 @@ fn sanitize_material(mut entry: PlanEdit<'_>) {
     clean_pair(&mut pattern, c"offset", -100000., 100000.);
 }
 
-fn normalize_finishes(mut plan: PlanEdit<'_>) {
+pub(crate) fn normalize_finishes(mut plan: PlanEdit<'_>) {
     let list = plan.view().field(c"customMaterials");
     if list.is_null() {
         return;
@@ -4725,10 +4725,10 @@ unsafe fn manager_proc(h: *mut c_void, e: &mut FinishManager, msg: u32, wp: u64,
     return 1i64;
 }
 
-unsafe fn commit_catalog(mut next: json::Owned) -> bool {
+unsafe fn commit_catalog(next: json::Owned) -> bool {
     // Do not publish the replacement until storage has accepted it.
     // On failure the previous catalog is still current and next drops.
-    if !save_catalog_tree(next.as_mut_ptr()) {
+    if !ProfileFile::Materials.save(next.view()) {
         return false;
     }
     let old = app().catalog.replace(next.into_raw());

@@ -102,18 +102,29 @@ pub unsafe extern "C" fn sync_plan_display() {
     }
 }
 
+fn uses_metric(plan: PlanRef<'_>) -> bool {
+    plan.is(c"units", c"metric") || (!plan.is(c"units", c"imperial") && plan_units(plan) >= MM)
+}
+
+fn template_units(plan: PlanRef<'_>) -> &'static CStr {
+    if uses_metric(plan) {
+        c"metric"
+    } else {
+        c"imperial"
+    }
+}
+
+/// # Safety
+/// The plan is null or a readable tree for this call.
 #[no_mangle]
 pub unsafe extern "C" fn metric_plan(p: *mut Json) -> bool {
-    let view = PlanRef::from_raw(p);
-    view.is(c"units", c"metric") || (!view.is(c"units", c"imperial") && units(p) >= MM)
+    uses_metric(unsafe { PlanRef::from_raw(p) })
 }
 
 unsafe fn system_of(p: *mut Json) -> *mut i8 {
-    return if (metric_plan(p) as i32) != 0 {
-        c"metric".as_ptr().cast_mut()
-    } else {
-        c"imperial".as_ptr().cast_mut()
-    };
+    template_units(unsafe { PlanRef::from_raw(p) })
+        .as_ptr()
+        .cast_mut()
 }
 
 fn default_key(metric: bool) -> *mut i8 {
@@ -695,78 +706,137 @@ pub unsafe extern "C" fn reset_plan_settings(p: *mut Json, mine: bool) -> bool {
     return true;
 }
 
-thread_local! {
-    // None means no transaction. A null pointer is a valid original library.
-    static ORIGINAL: std::cell::Cell<Option<*mut Json>>=const { std::cell::Cell::new(None) };
+/// Until the first accepted edit the editor still owns its original tree.
+/// Afterwards the transaction holds that tree, including an originally
+/// absent library. Subsequent edits replace only the preview.
+enum TemplateTransaction {
+    Unchanged,
+    Preview(Option<json::Owned>),
 }
+thread_local! {
+    static TRANSACTION:std::cell::RefCell<Option<TemplateTransaction>>=const{std::cell::RefCell::new(None)};
+}
+
+pub(crate) fn template_preferences_active() -> bool {
+    TRANSACTION.with_borrow(Option::is_some)
+}
+
 #[no_mangle]
-pub unsafe extern "C" fn template_preferences_begin() {
-    if ORIGINAL.get().is_none() {
-        ORIGINAL.set(Some(app().templates.get()));
+pub extern "C" fn template_preferences_begin() {
+    if editor_available() {
+        TRANSACTION.with_borrow_mut(|current| {
+            current.get_or_insert(TemplateTransaction::Unchanged);
+        });
     }
 }
 
-unsafe fn store_templates(data: *mut Json) -> bool {
-    if !save_bounded_json(
-        if ORIGINAL.get().is_some() {
-            wide_ptr!("")
-        } else {
-            (app().templates_path.as_ptr().cast::<u16>())
-        },
-        data,
-        (32u32 * 1024u32 * 1024u32) as usize,
-    ) {
-        drop(data);
+/// # Safety
+/// On the editor thread the templates field owns its current tree.
+/// All reads from the previous library must finish before replacement.
+unsafe fn store_templates(next: json::Owned) -> bool {
+    let preview = template_preferences_active();
+    let stored = if preview {
+        save_json(&[], next.view(), ProfileFile::Templates.limit())
+    } else {
+        ProfileFile::Templates.save(next.view())
+    };
+    if !stored {
         return false;
     }
-    if Some(app().templates.get()) != ORIGINAL.get() {
-        drop(app().templates.get());
+    let old = unsafe { json::Owned::take_root(app().templates.replace(next.into_raw())) };
+    if preview {
+        TRANSACTION.with_borrow_mut(|current| {
+            if matches!(current, Some(TemplateTransaction::Unchanged)) {
+                *current = Some(TemplateTransaction::Preview(old));
+            }
+        });
     }
-    app().templates.set(data);
-    return true;
+    true
 }
 
+/// # Safety
+/// On the editor thread the templates field still owns the active preview.
+/// The host must not replace that field while a transaction is in progress.
 #[no_mangle]
 pub unsafe extern "C" fn template_preferences_end(accept: bool) -> bool {
-    let Some(before) = ORIGINAL.take() else {
+    if !editor_available() {
+        return false;
+    }
+    let Some(TemplateTransaction::Preview(before)) = TRANSACTION.take() else {
         return true;
     };
-    if before == app().templates.get() {
+    if accept && ProfileFile::Templates.save(unsafe { PlanRef::from_raw(app().templates.get()) }) {
         return true;
     }
-    if (accept as i32) != 0
-        && (save_bounded_json(
-            app().templates_path.as_ptr().cast::<u16>(),
-            app().templates.get(),
-            (32u32 * 1024u32 * 1024u32) as usize,
-        ) as i32)
-            != 0
-    {
-        drop(before);
-        return true;
+    let restored = before.map_or(null_mut(), json::Owned::into_raw);
+    unsafe { drop(app().templates.replace(restored)) };
+    !accept
+}
+
+fn timestamp() -> std::ffi::CString {
+    let mut t = _SYSTEMTIME::default();
+    // SAFETY: Windows fills this record synchronously with UTC time.
+    unsafe { GetSystemTime(&raw mut t) };
+    std::ffi::CString::new(format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
+    ))
+    .expect("timestamp contains only ASCII digits and punctuation")
+}
+
+/// Replace the chosen slot without changing its ID. New entries reuse
+/// the first unused number, preserving the order of the other templates.
+fn put_template(
+    mut data: PlanEdit<'_>,
+    sample: json::Owned,
+    units: &CStr,
+    name: &CStr,
+    description: &CStr,
+    replace: Option<i32>,
+    created: &CStr,
+) -> bool {
+    if name.is_empty() || name.to_bytes().len() > 1023 || description.to_bytes().len() > 4095 {
+        return false;
     }
-    drop(app().templates.get());
-    app().templates.set(before);
-    return !accept;
+    let mut items = data.require_array(c"items");
+    let list = items.view();
+    let id = if let Some(index) = replace {
+        let existing = list.at(index);
+        if existing.is_null() {
+            return false;
+        }
+        existing.id().to_owned()
+    } else {
+        if list.count() >= 32 {
+            return false;
+        }
+        let Some(id) = (1..=32)
+            .map(|i| std::ffi::CString::new(format!("user:{i}")).unwrap())
+            .find(|id| list.find_id(id).is_null())
+        else {
+            return false;
+        };
+        id
+    };
+    let mut entry = json::Owned::empty_object();
+    let mut row = entry.edit();
+    row.set_text(c"created", created);
+    row.set_text(c"id", &id);
+    row.set_text(c"units", units);
+    row.set_text(c"name", name);
+    row.set_text(c"description", description);
+    row.replace(c"plan", sample);
+    if let Some(index) = replace {
+        items.exchange(index, entry).is_some()
+    } else {
+        items.append_owned(entry)
+    }
 }
 
-unsafe fn timestamp(iso: *mut i8) {
-    let mut t: _SYSTEMTIME = _SYSTEMTIME::default();
-    GetSystemTime(&raw mut t);
-    snprintf(
-        iso,
-        32usize,
-        c"%04u-%02u-%02uT%02u:%02u:%02u.%03uZ".as_ptr().cast_mut(),
-        t.wYear as i32,
-        t.wMonth as i32,
-        t.wDay as i32,
-        t.wHour as i32,
-        t.wMinute as i32,
-        t.wSecond as i32,
-        t.wMilliseconds as i32,
-    );
-}
-
+/// # Safety
+/// The editor owns the current template library. The input plan and
+/// terminated strings must be live until their contents have been copied.
+/// A replacement is an identity only, never a pointer to follow.
 unsafe fn store_entry(
     p: *mut Json,
     name: *mut i8,
@@ -774,80 +844,44 @@ unsafe fn store_entry(
     defaults_only: bool,
     replace: *mut Json,
 ) -> bool {
-    if p.is_null()
-        || (*name) == 0
-        || strlen(name) > 1023usize
-        || strlen(description) > 4095usize
-        || (replace.is_null()
-            && count(get(app().templates.get(), c"items".as_ptr().cast_mut())) >= 32)
-    {
+    if !editor_available() || p.is_null() || name.is_null() || description.is_null() {
         return false;
     }
-    let sample: *mut Json = template_copy(p, defaults_only);
-    if sample.is_null() {
-        return false;
-    }
-    let data: *mut Json = copy(app().templates.get());
-    let items: *mut Json = ensure(data, c"items".as_ptr().cast_mut(), ARRAY);
-    let t: *mut Json = node(OBJECT);
-    let mut iso: [i8; 32] = [0; 32];
-    let mut key: [i8; 64] = [0; 64];
-    timestamp(&raw mut iso as *mut i8);
-    let mut i: i32 = 1;
-    loop {
-        {
-            snprintf(
-                &raw mut key as *mut i8,
-                size_of::<[i8; 64]>(),
-                c"user:%d".as_ptr().cast_mut(),
-                {
-                    let old = i;
-                    i += 1;
-                    old
-                },
-            );
-        }
-        if find_id(items, &raw mut key as *mut i8).is_null() {
-            break;
-        }
-    }
-    setstr(t, c"created".as_ptr().cast_mut(), &raw mut iso as *mut i8);
-    setstr(
-        t,
-        c"id".as_ptr().cast_mut(),
-        if !replace.is_null() {
-            id(replace)
-        } else {
-            (&raw mut key as *mut i8)
-        },
-    );
-    setstr(t, c"units".as_ptr().cast_mut(), system_of(p));
-    setstr(t, c"name".as_ptr().cast_mut(), name);
-    setstr(t, c"description".as_ptr().cast_mut(), description);
-    put(t, c"plan".as_ptr().cast_mut(), sample);
-    let previous: *mut Json = if !replace.is_null() {
-        find_id(items, id(replace))
+    let profile = unsafe { PlanRef::from_raw(app().templates.get()) };
+    let items = profile.field(c"items");
+    let index = if replace.is_null() {
+        None
     } else {
-        null_mut::<Json>()
+        let Some(index) = items.child_index(replace) else {
+            return false;
+        };
+        Some(index)
     };
-    if !previous.is_null() {
-        {
-            let mut k: i32 = 0;
-            'cycle2: while k < count(items) {
-                if at(items, k) == previous {
-                    (*(*items).child.offset(k as isize)) = t;
-                    drop(previous);
-                    break 'cycle2;
-                }
-                k += 1;
-            }
-        }
-    } else {
-        push(items, t);
+    let Some(mut data) = profile.duplicate() else {
+        return false;
+    };
+    let Some(sample) = (unsafe { json::Owned::take_root(template_copy(p, defaults_only)) }) else {
+        return false;
+    };
+    let units = template_units(unsafe { PlanRef::from_raw(p) });
+    let (name, description) = unsafe { (CStr::from_ptr(name), CStr::from_ptr(description)) };
+    if !put_template(
+        data.edit(),
+        sample,
+        units,
+        name,
+        description,
+        index,
+        &timestamp(),
+    ) {
+        return false;
     }
-    return store_templates(data);
+    unsafe { store_templates(data) }
 }
 
+/// # Safety
+/// Supply a readable plan and terminated labels. The editor exclusively
+/// owns the template library and replaces it on success.
 #[no_mangle]
 pub unsafe extern "C" fn template_insert(
     p: *mut Json,
@@ -855,7 +889,7 @@ pub unsafe extern "C" fn template_insert(
     description: *mut i8,
     defaults_only: bool,
 ) -> bool {
-    return store_entry(p, name, description, defaults_only, null_mut::<Json>());
+    unsafe { store_entry(p, name, description, defaults_only, null_mut()) }
 }
 
 #[no_mangle]
@@ -1256,23 +1290,32 @@ pub unsafe extern "C" fn default_plan() -> *mut Json {
     );
 }
 
+fn write_defaults(mut target: PlanEdit<'_>, source: PlanRef<'_>, saved: &CStr) {
+    let key = template_units(source);
+    let mut value = json::Owned::empty_object();
+    let mut defaults = value.edit();
+    defaults.copy_field(source, c"settings");
+    defaults.set_text(c"units", key);
+    if source.field(c"wallTypes").count() != 0 {
+        defaults.copy_field(source, c"wallTypes");
+    }
+    defaults.set_text(c"saved", saved);
+    target.replace(key, value);
+}
+
+/// # Safety
+/// Lend a live drawing on the editor thread. The current template
+/// library must be exclusively available for replacement.
 #[no_mangle]
 pub unsafe extern "C" fn save_defaults(p: *mut Json) -> bool {
-    let next: *mut Json = copy(app().templates.get());
-    let d: *mut Json = put(next, system_of(p), node(OBJECT));
-    put(d, c"settings".as_ptr().cast_mut(), copy(settings(p)));
-    setstr(d, c"units".as_ptr().cast_mut(), system_of(p));
-    if count(get(p, c"wallTypes".as_ptr().cast_mut())) != 0 {
-        put(
-            d,
-            c"wallTypes".as_ptr().cast_mut(),
-            copy(get(p, c"wallTypes".as_ptr().cast_mut())),
-        );
+    if !editor_available() || p.is_null() {
+        return false;
     }
-    let mut iso: [i8; 32] = [0; 32];
-    timestamp(&raw mut iso as *mut i8);
-    setstr(d, c"saved".as_ptr().cast_mut(), &raw mut iso as *mut i8);
-    return store_templates(next);
+    let Some(mut next) = (unsafe { PlanRef::from_raw(app().templates.get()) }).duplicate() else {
+        return false;
+    };
+    write_defaults(next.edit(), unsafe { PlanRef::from_raw(p) }, &timestamp());
+    unsafe { store_templates(next) }
 }
 
 unsafe fn template_error() {
@@ -1463,9 +1506,11 @@ unsafe fn edit_template(owner: *mut c_void, t: *mut Json, open_new: *mut bool) -
             if !prior.is_null() && prior != t {
                 notice(wide_ptr!("A template already uses that name."));
             } else {
-                let data: *mut Json = copy(app().templates.get());
-                let entry: *mut Json = find_id(get(data, c"items".as_ptr().cast_mut()), id(t));
-                setstr(entry, c"name".as_ptr().cast_mut(), &raw mut name as *mut i8);
+                let mut data = PlanRef::from_raw(app().templates.get())
+                    .duplicate()
+                    .unwrap_or_else(json::Owned::empty_object);
+                let entry = find_id(get(data.as_mut_ptr(), c"items".as_ptr().cast_mut()), id(t));
+                setstr(entry, c"name".as_ptr().cast_mut(), name.as_mut_ptr());
                 setstr(
                     entry,
                     c"description".as_ptr().cast_mut(),
@@ -1901,17 +1946,13 @@ pub unsafe extern "C" fn template_file(t: *mut Json, defaults: bool) -> *mut Jso
         c"description".as_ptr().cast_mut(),
         text(t, c"description".as_ptr().cast_mut()),
     );
-    let mut iso: [i8; 32] = [0; 32];
-    timestamp(&raw mut iso as *mut i8);
-    setstr(
-        info,
-        c"created".as_ptr().cast_mut(),
-        if (*text(t, c"created".as_ptr().cast_mut()) as i32) != 0 {
-            text(t, c"created".as_ptr().cast_mut())
-        } else {
-            (&raw mut iso as *mut i8)
-        },
-    );
+    let created = PlanRef::from_raw(t).text(c"created");
+    let value = if created.is_empty() {
+        timestamp()
+    } else {
+        created.to_owned()
+    };
+    PlanEdit::from_raw(info).set_text(c"created", &value);
     return p;
 }
 
@@ -2560,15 +2601,11 @@ unsafe fn forget_defaults(h: *mut c_void, metric: bool) {
     {
         return;
     }
-    let next: *mut Json = copy(app().templates.get());
-    unset(
-        next,
-        if (metric as i32) != 0 {
-            c"metric".as_ptr().cast_mut()
-        } else {
-            c"imperial".as_ptr().cast_mut()
-        },
-    );
+    let Some(mut next) = PlanRef::from_raw(app().templates.get()).duplicate() else {
+        return;
+    };
+    next.edit()
+        .unset(if metric { c"metric" } else { c"imperial" });
     if !store_templates(next) {
         template_error();
     }
@@ -3215,17 +3252,16 @@ unsafe extern "C" fn template_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
         {
             let key: *mut i8 = default_key(metric_plan(get(t, c"plan".as_ptr().cast_mut())));
             let current: bool = is(app().prefs.get(), key, id(t));
-            let data: *mut Json = copy(app().templates.get());
-            let items: *mut Json = get(data, c"items".as_ptr().cast_mut());
+            let mut data = PlanRef::from_raw(app().templates.get())
+                .duplicate()
+                .unwrap_or_else(json::Owned::empty_object);
+            let id = PlanRef::from_raw(t).id();
+            let mut items = data.edit().into_field(c"items");
+            if let Some(index) = items
+                .view()
+                .child_index(items.view().find_id(id).as_ptr().cast_mut())
             {
-                let mut i: i32 = 0;
-                'cycle2: while i < count(items) {
-                    if is(at(items, i), c"id".as_ptr().cast_mut(), id(t)) {
-                        remove_at(items, i);
-                        break 'cycle2;
-                    }
-                    i += 1;
-                }
+                items.take_slot(index);
             }
             if !store_templates(data) {
                 template_error();
@@ -3318,5 +3354,100 @@ pub unsafe extern "C" fn template_command(cmd: i32) {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod storage_tests {
+    use super::*;
+    fn profile(value: &[u8]) -> json::Owned {
+        json::Owned::from_bytes(value).unwrap()
+    }
+
+    #[test]
+    fn template_edits_preserve_slots_reject_stale_replacements_and_reuse_ids() {
+        let mut data = profile(br#"{"items":[{"id":"user:2"},{"id":"user:4"}]}"#);
+        let add = |data: &mut json::Owned, slot, name: &CStr| {
+            put_template(
+                data.edit(),
+                json::Owned::empty_object(),
+                c"metric",
+                name,
+                c"Description",
+                slot,
+                c"date",
+            )
+        };
+        let before = data.view().stamp(0);
+        assert!(!add(&mut data, Some(-1), c"Negative"));
+        assert!(!add(&mut data, Some(2), c"Missing"));
+        assert!(!add(&mut data, None, c""));
+        assert_eq!(data.view().stamp(0), before);
+        assert!(add(&mut data, Some(0), c"Replacement"));
+        assert!(add(&mut data, None, c"Next"));
+        let items = data.view().field(c"items");
+        assert_eq!(items.at(0).id(), c"user:2");
+        assert_eq!(items.at(1).id(), c"user:4");
+        assert_eq!(items.at(2).id(), c"user:1");
+        assert_eq!(items.at(0).text(c"name"), c"Replacement");
+        for _ in 3..32 {
+            assert!(add(&mut data, None, c"New"));
+        }
+        assert!(!add(&mut data, None, c"Full"));
+        assert!(add(&mut data, Some(31), c"Last"));
+        assert_eq!(data.view().field(c"items").at(31).id(), c"user:32");
+    }
+
+    #[test]
+    fn failed_save_and_cancel_restore_the_original_after_nested_previews() {
+        let path = app().templates_path.get();
+        let original = profile(br#"{"items":[]}"#).into_raw();
+        let old = app().templates.replace(original);
+        // A reserved Windows device name always fails staging.
+        let mut invalid = [0u16; 1024];
+        assert!(append_wide(&mut invalid, "NUL.json"));
+        app().templates_path.set(invalid);
+        for accept in [false, true] {
+            template_preferences_begin();
+            // SAFETY: this test thread owns the isolated template field
+            // and passes fresh detached roots for both preview updates.
+            unsafe {
+                assert!(store_templates(profile(br#"{"items":[1]}"#)));
+                template_preferences_begin();
+                preferences_init(null_mut());
+                assert!(store_templates(profile(br#"{"items":[2]}"#)));
+                assert_ne!(app().templates.get(), original);
+                assert_eq!(template_preferences_end(accept), !accept);
+                assert_eq!(app().templates.get(), original);
+                assert!(!template_preferences_active());
+            }
+        }
+        app().templates_path.set(path);
+        unsafe { drop(app().templates.replace(old)) };
+    }
+
+    #[test]
+    fn template_transaction_can_restore_an_absent_library() {
+        let old = app().templates.replace(null_mut());
+        template_preferences_begin();
+        // SAFETY: this test owns the only live template tree.
+        unsafe {
+            assert!(store_templates(json::Owned::empty_object()));
+            assert!(template_preferences_end(false));
+        }
+        assert!(app().templates.replace(old).is_null());
+    }
+
+    #[test]
+    fn defaults_are_independent_and_keep_the_other_unit_system() {
+        let mut data = profile(br#"{"imperial":{"saved":"original"}}"#);
+        let mut source =
+            profile(br#"{"settings":{"unitDisplay":{"units":"mm"}},"wallTypes":[{"id":"one"}]}"#);
+        write_defaults(data.edit(), source.view(), c"today");
+        source.edit().unset(c"wallTypes");
+        let saved = data.view().field(c"metric");
+        assert_eq!(saved.text(c"units"), c"metric");
+        assert_eq!(saved.field(c"wallTypes").at(0).id(), c"one");
+        assert_eq!(data.view().field(c"imperial").text(c"saved"), c"original");
     }
 }

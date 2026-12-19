@@ -1757,6 +1757,7 @@ pub unsafe extern "C" fn parse(s: Text, len: usize) -> Tree {
 struct Writer {
     out: CrtVec<u8>,
     values: usize,
+    limit: usize,
 }
 
 impl Writer {
@@ -1764,17 +1765,18 @@ impl Writer {
         Self {
             out: CrtVec::new(),
             values: 0,
+            limit: BYTE_LIMIT,
         }
     }
 
     #[cold]
     fn grow(&mut self, n: usize) -> Option<()> {
-        if n > BYTE_LIMIT - self.out.len {
+        if n > self.limit - self.out.len {
             return None;
         }
         let need = self.out.len + n + 1;
         self.out
-            .reallocate((need + need / 2 + 16).min(BYTE_LIMIT + 1));
+            .reallocate((need + need / 2 + 16).min(self.limit + 1));
         Some(())
     }
 
@@ -1944,6 +1946,27 @@ impl Writer {
             J_BOOL => self.append(b"false"),
             _ => self.append(b"null"),
         }
+    }
+}
+
+/// The encoded allocation remains owned through the entire synchronous write.
+pub(crate) struct Encoded(CrtVec<u8>);
+impl Encoded {
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        // SAFETY: successful serialization emits at least one byte.
+        // All bytes up to len have been initialized, within BYTE_LIMIT.
+        unsafe { slice::from_raw_parts(self.0.ptr, self.0.len) }
+    }
+}
+
+impl PlanRef<'_> {
+    pub(crate) fn encode_bounded(self, limit: usize) -> Option<Encoded> {
+        let mut writer = Writer {
+            limit: limit.min(BYTE_LIMIT),
+            ..Writer::new()
+        };
+        writer.emit(self.0, None, 0)?;
+        Some(Encoded(writer.out))
     }
 }
 
