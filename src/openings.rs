@@ -3,84 +3,49 @@ use std::ffi::CStr;
 /* The document stores a mulled unit as one cut in the wall. Material keys
 continue to address each of its components independently. */
 
-unsafe fn move_finish(materials: *mut Json, from: *mut i8, to: *mut i8) {
-    let start: usize = strlen(from);
-    let pending: *mut Json = node(OBJECT);
-    {
-        let mut i: i32 = count(materials) - 1;
-        'cycle1: while i >= 0 {
-            {
-                let v0: *mut Json = at(materials, i);
-                if (*v0).key.is_null()
-                    || strncmp((*v0).key, from, start) != 0
-                    || (*(*v0).key.offset(start as isize) as i32) != 58
-                {
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
-                }
-                let size: usize = strlen(to) + strlen((*v0).key.offset(start as isize)) + 1usize;
-                let key: *mut i8 = (resize(null_mut::<c_void>(), size) as *mut i8);
-                snprintf(
-                    key,
-                    size,
-                    c"%s%s".as_ptr().cast_mut(),
-                    to,
-                    (*v0).key.offset(start as isize),
-                );
-                put(pending, key, copy(v0));
-                free(key as *mut c_void);
-                remove_at(materials, i);
-            }
-            i -= 1;
-        }
+fn move_finish(mut materials: PlanEdit<'_>, from: &CStr, to: &CStr) {
+    let mut pending = json::Owned::empty_object();
+    for i in (0..materials.view().count()).rev() {
+        let value = materials.view().at(i);
+        let Some(suffix) = value
+            .key()
+            .and_then(|key| key.to_bytes().strip_prefix(from.to_bytes()))
+            .filter(|s| s.starts_with(b":"))
+        else {
+            continue;
+        };
+        let key = std::ffi::CString::new([to.to_bytes(), suffix].concat())
+            .expect("parts of terminated names");
+        pending.edit().copy_value(&key, value);
+        materials.remove(i);
     }
-    merge_fields(materials, pending);
-    drop(pending);
+    materials.merge(pending);
 }
 
-unsafe fn layout_unit(o: *mut Json) {
-    let a: *mut Json = property(o, c"mulled.components".as_ptr().cast_mut());
-    let mut x: f64 = 0.0f64;
-    let mut lo: f64 = 100000000.0f64;
-    let mut hi: f64 = 0.0f64;
-    let mut doors: bool = false;
-    {
-        let mut i: i32 = 0;
-        while i < count(a) {
-            {
-                let c: *mut Json = at(a, i);
-                setnum(c, c"x".as_ptr().cast_mut(), x);
-                x += num(c, c"width".as_ptr().cast_mut()) + 2.0f64;
-                lo = fmin(lo, num(c, c"sill".as_ptr().cast_mut()));
-                hi = fmax(
-                    hi,
-                    num(c, c"sill".as_ptr().cast_mut()) + num(c, c"height".as_ptr().cast_mut()),
-                );
-                {
-                    let place = &raw mut doors;
-                    *place = ((*place as i32)
-                        | (is(c, c"kind".as_ptr().cast_mut(), c"door".as_ptr().cast_mut()) as i32))
-                        != 0;
-                    *place
-                };
-            }
-            i += 1;
-        }
+fn layout_unit(mut unit: PlanEdit<'_>) {
+    let mut parts = unit.field(c"mulled").into_field(c"components");
+    let mut x = 0.;
+    let mut lo = 100_000_000.;
+    let mut hi = 0.;
+    let mut doors = false;
+    for index in 0..parts.view().count() {
+        let mut part = parts.at(index);
+        part.set_number(c"x", x);
+        let row = part.view();
+        x += row.num(c"width") + 2.;
+        lo = fmin(lo, row.num(c"sill"));
+        hi = fmax(hi, row.num(c"sill") + row.num(c"height"));
+        doors |= row.is(c"kind", c"door");
     }
-    setnum(o, c"width".as_ptr().cast_mut(), x - 2.0f64);
-    setnum(o, c"height".as_ptr().cast_mut(), hi - lo);
-    setnum(o, c"sill".as_ptr().cast_mut(), lo);
-    setstr(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        if (doors as i32) != 0 {
-            c"door".as_ptr().cast_mut()
-        } else {
-            c"window".as_ptr().cast_mut()
-        },
-    );
+    unit.set_number(c"width", x - 2.);
+    unit.set_number(c"height", hi - lo);
+    unit.set_number(c"sill", lo);
+    unit.set_text(c"kind", if doors { c"door" } else { c"window" });
+}
+
+fn component_id(owner: &CStr, index: usize) -> std::ffi::CString {
+    let suffix = std::ffi::CString::new(format!(":c{index}")).expect("decimal index");
+    bounded_label(&[owner, &suffix], 1023)
 }
 
 #[derive(Copy, Clone)]
@@ -782,7 +747,7 @@ pub unsafe extern "C" fn normalize_openings(p: *mut Json, loading: bool) {
                         }
                     }
                     if count(parts) >= 2 {
-                        layout_unit(o);
+                        layout_unit(PlanEdit::from_raw(o));
                         {
                             i += 1;
                             continue 'cycle3;
@@ -1206,8 +1171,7 @@ pub(crate) fn joined_openings(item: PlanRef<'_>) -> Option<json::Owned> {
         }
         let mut draft = c.duplicate()?;
         let mut part = draft.edit();
-        let suffix = std::ffi::CString::new(format!(":c{index}")).ok()?;
-        part.set_text(c"id", &bounded_label(&[item.id(), &suffix], 1023));
+        part.set_text(c"id", &component_id(item.id(), index));
         part.set_text(c"wallId", item.text(c"wallId"));
         part.set_number(c"offset", left + c.num(c"x") + 0.5 * c.num(c"width"));
         part.unset(c"x");
@@ -1237,271 +1201,272 @@ pub unsafe extern "C" fn opening_parts(o: *mut Json) -> *mut Json {
     joined_openings(unsafe { PlanRef::from_raw(o) }).map_or(null_mut(), json::Owned::into_raw)
 }
 
-unsafe fn mull_draft(apply: bool) -> *mut Json {
-    let n: i32 = selection_count();
-    if n < 2 || n > 200 {
-        return null_mut::<Json>();
-    }
-    let ops: *mut Json = get(plan(), c"openings".as_ptr().cast_mut());
-    let w: *mut Json = host(plan(), app().sel.get());
-    let mut list: [*mut Json; 200] = [null_mut::<Json>(); 200];
-    if w.is_null() {
-        return null_mut::<Json>();
-    }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let o: *mut Json = {
-                    let value = selected_at(i);
-                    list[i as usize] = value;
-                    value
-                };
-                if !is(o, c"wallId".as_ptr().cast_mut(), id(w))
-                    || !get(o, c"mulled".as_ptr().cast_mut()).is_null()
-                    || (is(
-                        o,
-                        c"kind".as_ptr().cast_mut(),
-                        c"opening".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    || find_id(ops, id(o)) != o
-                    || (item_locked(o) as i32) != 0
-                    || strlen(id(o)) > 900usize
-                {
-                    return null_mut::<Json>();
-                }
-            }
-            i += 1;
-        }
-    }
-    crt_sort(&mut list[..n as usize], |&a, &b| {
-        compare_measure(
-            PlanRef::from_raw(a).num(c"offset"),
-            PlanRef::from_raw(b).num(c"offset"),
-        )
-    });
-    {
-        let mut i: i32 = 1;
-        while i < n {
-            {
-                let gap: f64 = num(list[i as usize], c"offset".as_ptr().cast_mut())
-                    - num(list[(i - 1) as usize], c"offset".as_ptr().cast_mut())
-                    - 0.5f64
-                        * (num(list[i as usize], c"width".as_ptr().cast_mut())
-                            + num(list[(i - 1) as usize], c"width".as_ptr().cast_mut()));
-                if gap > 24.000001f64 || gap < (-0.001f64) {
-                    return null_mut::<Json>();
-                }
-            }
-            i += 1;
-        }
-    }
-    let first: *mut Json = list[0];
-    let last: *mut Json = list[(n - 1) as usize];
-    let start: f64 = num(first, c"offset".as_ptr().cast_mut())
-        - num(first, c"width".as_ptr().cast_mut()) * 0.5f64;
-    let end: f64 =
-        num(last, c"offset".as_ptr().cast_mut()) + num(last, c"width".as_ptr().cast_mut()) * 0.5f64;
-    let mut center: f64 = (start + end) * 0.5f64;
-    let (lo, hi) = opening_range(PlanRef::from_raw(plan()), PlanRef::from_raw(w), center);
-    if num(first, c"offset".as_ptr().cast_mut()) < lo
-        || num(last, c"offset".as_ptr().cast_mut()) > hi
-    {
-        return null_mut::<Json>();
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(ops) {
-            {
-                let o: *mut Json = at(ops, i);
-                if (!selected(o)
-                    && (is(o, c"wallId".as_ptr().cast_mut(), id(w)) as i32) != 0
-                    && num(o, c"offset".as_ptr().cast_mut()) > start
-                    && num(o, c"offset".as_ptr().cast_mut()) < end)
-                {
-                    return null_mut::<Json>();
-                }
-            }
-            i += 1;
-        }
-    }
-    let unit0: *mut Json = node(OBJECT);
-    let components: *mut Json = put(
-        put(unit0, c"mulled".as_ptr().cast_mut(), node(OBJECT)),
-        c"components".as_ptr().cast_mut(),
-        node(ARRAY),
-    );
-    setstr(unit0, c"id".as_ptr().cast_mut(), id(first));
-    setstr(unit0, c"wallId".as_ptr().cast_mut(), id(w));
-    setstr(
-        unit0,
-        c"style".as_ptr().cast_mut(),
-        text(first, c"style".as_ptr().cast_mut()),
-    );
-    setnum(unit0, c"offset".as_ptr().cast_mut(), center);
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let part: *mut Json = push(components, copy(list[i as usize]));
-                let mut skip: [*mut i8; 6] = [
-                    c"id".as_ptr().cast_mut(),
-                    c"wallId".as_ptr().cast_mut(),
-                    c"offset".as_ptr().cast_mut(),
-                    c"mulled".as_ptr().cast_mut(),
-                    c"mullL".as_ptr().cast_mut(),
-                    c"mullR".as_ptr().cast_mut(),
-                ];
-                {
-                    let mut k: i32 = 0;
-                    while (k < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
-                        unset(part, skip[k as usize]);
-                        k += 1;
-                    }
-                }
-                if (*text(part, c"style".as_ptr().cast_mut())) == 0 {
-                    setstr(
-                        part,
-                        c"style".as_ptr().cast_mut(),
-                        if (is(
-                            part,
-                            c"kind".as_ptr().cast_mut(),
-                            c"door".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                        {
-                            c"hinged".as_ptr().cast_mut()
-                        } else {
-                            c"double-hung".as_ptr().cast_mut()
-                        },
-                    );
-                }
-            }
-            i += 1;
-        }
-    }
-    layout_unit(unit0);
-    if num(unit0, c"width".as_ptr().cast_mut()) > (hi - lo) + 0.01f64 {
-        drop(unit0);
-        return null_mut::<Json>();
-    }
-    center = clamp(
-        center,
-        lo + num(unit0, c"width".as_ptr().cast_mut()) * 0.5f64,
-        hi - num(unit0, c"width".as_ptr().cast_mut()) * 0.5f64,
-    );
-    setnum(unit0, c"offset".as_ptr().cast_mut(), center);
-    if !apply {
-        return unit0;
-    }
-    let mats: *mut Json = get(plan(), c"materials".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let mut key: [i8; 1024] = [0; 1024];
-                snprintf(
-                    &raw mut key as *mut i8,
-                    size_of::<[i8; 1024]>(),
-                    c"%s:c%d".as_ptr().cast_mut(),
-                    id(first),
-                    i,
-                );
-                move_finish(mats, id(list[i as usize]), &raw mut key as *mut i8);
-            }
-            i += 1;
-        }
-    }
-    select_one(null_mut::<Json>());
-    {
-        let mut i: i32 = 1;
-        while i < n {
-            erase(plan(), list[i as usize]);
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle8: while i < count(ops) {
-            if at(ops, i) == first {
-                (*(*ops).child.offset(i as isize)) = unit0;
-                drop(first);
-                break 'cycle8;
-            }
-            i += 1;
-        }
-    }
-    select_one(unit0);
-    return unit0;
+/// Selected positions are resolved once against the current list. The
+/// resulting draft remains independent while the old rows are removed.
+struct MulledUnit {
+    unit: json::Owned,
+    rows: Vec<i32>,
 }
 
+impl MulledUnit {
+    fn prepare(lib: PlanRef<'_>, drawing: PlanRef<'_>, picked: &[*mut Json]) -> Option<Self> {
+        if !(2..=200).contains(&picked.len()) {
+            return None;
+        }
+        let openings = drawing.field(c"openings");
+        if openings.kind() != ARRAY {
+            return None;
+        }
+        let first = openings.resolve_child(picked[0]);
+        let wall = drawing.field(c"walls").find_id(first.text(c"wallId"));
+        if wall.is_null() {
+            return None;
+        }
+        let mut rows = Vec::with_capacity(picked.len());
+        for &pointer in picked {
+            let index = openings.child_index(pointer)?;
+            let row = openings.at(index);
+            if !row.is(c"wallId", wall.id())
+                || row.has(c"mulled")
+                || row.is(c"kind", c"opening")
+                || !openings.find_id(row.id()).same_node(row)
+                || group_locked(lib, drawing, c"openings", row)
+                || row.id().count_bytes() > 900
+                || rows.contains(&index)
+            {
+                return None;
+            }
+            rows.push(index);
+        }
+        crt_sort(&mut rows, |&a, &b| {
+            compare_measure(openings.at(a).num(c"offset"), openings.at(b).num(c"offset"))
+        });
+        for pair in rows.windows(2) {
+            let a = openings.at(pair[0]);
+            let b = openings.at(pair[1]);
+            let gap =
+                b.num(c"offset") - a.num(c"offset") - 0.5 * (b.num(c"width") + a.num(c"width"));
+            if !(-0.001..=24.000001).contains(&gap) {
+                return None;
+            }
+        }
+        let first = openings.at(*rows.first()?);
+        let last = openings.at(*rows.last()?);
+        let start = first.num(c"offset") - first.num(c"width") * 0.5;
+        let end = last.num(c"offset") + last.num(c"width") * 0.5;
+        let center = (start + end) * 0.5;
+        let (lo, hi) = opening_range(drawing, wall, center);
+        if first.num(c"offset") < lo || last.num(c"offset") > hi {
+            return None;
+        }
+        if openings.children().enumerate().any(|(i, row)| {
+            row.is(c"wallId", wall.id())
+                && row.num(c"offset") > start
+                && row.num(c"offset") < end
+                && !rows.contains(&(i as i32))
+        }) {
+            return None;
+        }
+        let mut unit = json::Owned::empty_object();
+        let mut edit = unit.edit();
+        edit.replace_object(c"mulled");
+        edit.set_text(c"id", first.id());
+        edit.set_text(c"wallId", wall.id());
+        edit.set_text(c"style", first.text(c"style"));
+        edit.set_number(c"offset", center);
+        let mut components = json::Owned::empty_array();
+        for &index in &rows {
+            let mut child = openings.at(index).duplicate()?;
+            let mut part = child.edit();
+            for key in [c"id", c"wallId", c"offset", c"mulled", c"mullL", c"mullR"] {
+                part.unset(key);
+            }
+            if part.view().text(c"style").is_empty() {
+                let door = part.view().is(c"kind", c"door");
+                part.set_text(c"style", if door { c"hinged" } else { c"double-hung" });
+            }
+            if !components.edit().append_owned(child) {
+                return None;
+            }
+        }
+        edit.field(c"mulled").replace(c"components", components);
+        layout_unit(edit.reborrow());
+        let width = edit.view().num(c"width");
+        if width > hi - lo + 0.01 {
+            return None;
+        }
+        edit.set_number(c"offset", clamp(center, lo + width * 0.5, hi - width * 0.5));
+        Some(Self { unit, rows })
+    }
+
+    fn install(self, lib: PlanRef<'_>, mut drawing: PlanEdit<'_>) -> Option<i32> {
+        let (&first, remove) = self.rows.split_first()?;
+        let (mut materials, openings) = drawing.field_with(c"materials", c"openings");
+        for (i, &index) in self.rows.iter().enumerate() {
+            move_finish(
+                materials.reborrow(),
+                openings.at(index).id(),
+                &component_id(self.unit.view().id(), i),
+            );
+        }
+        // Remove in descending order so earlier indices remain valid.
+        let mut remove = remove.to_vec();
+        remove.sort_unstable_by(|a, b| b.cmp(a));
+        let mut slot = first;
+        for index in remove {
+            erase_row(lib, &mut drawing, c"openings", index);
+            if index < first {
+                slot -= 1;
+            }
+        }
+        drawing.field(c"openings").exchange(slot, self.unit)?;
+        Some(slot)
+    }
+}
+
+fn picked_openings() -> Vec<*mut Json> {
+    let n = selection_count();
+    if !(2..=200).contains(&n) {
+        return Vec::new();
+    }
+    (0..n).map(|index| selected_at(index)).collect()
+}
+
+/// # Safety
+/// The session owns a readable plan and library. Retired selections are ignored.
 #[no_mangle]
 pub unsafe extern "C" fn can_mull() -> bool {
-    let candidate: *mut Json = mull_draft(false);
-    if candidate.is_null() {
+    if !editor_available() {
         return false;
     }
-    drop(candidate);
-    return true;
+    let picked = picked_openings();
+    unsafe {
+        MulledUnit::prepare(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            &picked,
+        )
+    }
+    .is_some()
 }
 
+/// # Safety
+/// Run on the editor thread with exclusive access to the drawing. The
+/// result belongs to its opening list and expires on removal or reload.
 #[no_mangle]
 pub unsafe extern "C" fn mull_selected() -> *mut Json {
-    return mull_draft(true);
+    if !editor_available() {
+        return null_mut();
+    }
+    let picked = picked_openings();
+    let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let Some(draft) = MulledUnit::prepare(lib, drawing.view(), &picked) else {
+        return null_mut();
+    };
+    // SAFETY: clear the selection before any selected node can be released.
+    // No callbacks run while the validated rows are being replaced.
+    unsafe { select_one(null_mut()) };
+    let Some(slot) = draft.install(lib, drawing.reborrow()) else {
+        return null_mut();
+    };
+    let row = drawing.field(c"openings").at(slot).as_mut_ptr();
+    unsafe { select_one(row) };
+    row
 }
 
+struct SeparatedUnit {
+    index: i32,
+    parts: json::Owned,
+    layer: Option<std::ffi::CString>,
+}
+
+impl SeparatedUnit {
+    fn prepare(lib: PlanRef<'_>, drawing: PlanRef<'_>, picked: *mut Json) -> Option<Self> {
+        let openings = drawing.field(c"openings");
+        if openings.kind() != ARRAY {
+            return None;
+        }
+        let index = openings.child_index(picked)?;
+        let unit = openings.at(index);
+        if !openings.find_id(unit.id()).same_node(unit)
+            || group_locked(lib, drawing, c"openings", unit)
+        {
+            return None;
+        }
+        let parts = joined_openings(unit)?;
+        // Validate room for the complete append before changing the first
+        // material binding. Native JSON lists stop growing at this limit.
+        if openings.count().checked_add(parts.view().count())? > i32::MAX / 2 {
+            return None;
+        }
+        Some(Self {
+            index,
+            parts,
+            layer: assigned_layer(drawing, c"openings", unit, None).map(CStr::to_owned),
+        })
+    }
+
+    fn install(self, lib: PlanRef<'_>, mut drawing: PlanEdit<'_>) -> std::ops::Range<i32> {
+        let rows = drawing.view().field(c"openings");
+        let start = rows.count();
+        let original = rows.at(self.index).id().to_owned();
+        for (i, part) in self.parts.view().children().enumerate() {
+            let mut fresh = drawing.append_entity(c"openings", None);
+            if i == 0 {
+                fresh.set_text(c"id", &original);
+            }
+            let name = fresh.view().id().to_owned();
+            move_finish(drawing.field(c"materials"), part.id(), &name);
+            let index = start + i as i32;
+            let mut row = drawing.field(c"openings").into_at(index);
+            for field in part.children() {
+                if let Some(key) = field.key() {
+                    if !matches!(key.to_bytes(), b"id" | b"mullL" | b"mullR") {
+                        row.copy_value(key, field);
+                    }
+                }
+            }
+            if i != 0 {
+                if let Some(layer) = self.layer.as_deref() {
+                    let normal = group_layer_name(
+                        lib,
+                        drawing.view(),
+                        c"openings",
+                        drawing.view().field(c"openings").at(index),
+                    );
+                    let assigned = (layer != normal).then_some(layer);
+                    set_row_layer(&mut drawing, c"openings", index, assigned);
+                }
+            }
+        }
+        // The first component inherits the original ID and its layer.
+        drawing.field(c"openings").remove(self.index);
+        start - 1..start - 1 + self.parts.view().count()
+    }
+}
+
+/// # Safety
+/// The editor owns the active drawing exclusively during the command.
 #[no_mangle]
 pub unsafe extern "C" fn explode_selected() -> bool {
-    let o: *mut Json = app().sel.get();
-    let ops: *mut Json = get(plan(), c"openings".as_ptr().cast_mut());
-    if o.is_null() || find_id(ops, id(o)) != o || (item_locked(o) as i32) != 0 {
+    if !editor_available() {
         return false;
     }
-    let Some(mut parts_owner) = joined_openings(PlanRef::from_raw(o)) else {
+    let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let Some(unit) = SeparatedUnit::prepare(lib, drawing.view(), app().sel.get()) else {
         return false;
     };
-    let parts = parts_owner.as_mut_ptr();
-    let layer: *mut i8 = object_layer(plan(), o, null_mut::<i8>());
-    select_one(null_mut::<Json>());
-    {
-        let mut i: i32 = 0;
-        while i < count(parts) {
-            {
-                let part: *mut Json = at(parts, i);
-                let fresh: *mut Json =
-                    create(plan(), c"openings".as_ptr().cast_mut(), null_mut::<i8>());
-                if i == 0 {
-                    setstr(fresh, c"id".as_ptr().cast_mut(), id(o));
-                }
-                move_finish(
-                    get(plan(), c"materials".as_ptr().cast_mut()),
-                    id(part),
-                    id(fresh),
-                );
-                unset(part, c"id".as_ptr().cast_mut());
-                unset(part, c"mullL".as_ptr().cast_mut());
-                unset(part, c"mullR".as_ptr().cast_mut());
-                merge_fields(fresh, part);
-                if i != 0 && !layer.is_null() {
-                    assign_layer(fresh, layer);
-                }
-                toggle_selection(fresh);
-            }
-            i += 1;
-        }
+    // SAFETY: install never pumps messages. Rebuild the selection only
+    // from rows in the completed list after the old unit has been removed.
+    unsafe { select_one(null_mut()) };
+    let slots = unit.install(lib, drawing.reborrow());
+    let mut rows = drawing.field(c"openings");
+    for index in slots {
+        unsafe { toggle_selection(rows.at(index).as_mut_ptr()) };
     }
-    {
-        let mut k: i32 = 0;
-        'cycle2: while k < count(ops) {
-            if at(ops, k) == o {
-                remove_at(ops, k);
-                break 'cycle2;
-            }
-            k += 1;
-        }
-    }
-    return true;
+    true
 }
 
 /* The higher ranked side is inside. Equal room kinds leave the wall
@@ -1676,6 +1641,48 @@ mod facing_tests {
             false
         ));
         assert!(!plan.view().field(c"openings").at(0).flag(c"showOpen2d"));
+    }
+
+    #[test]
+    fn joining_validates_identities_and_moves_only_exact_finish_keys() {
+        let mut drawing=json::Owned::from_bytes(br#"{"walls":[{"id":"w","a":{"x":0,"y":0},"b":{"x":500,"y":0},"thickness":6}],"openings":[{"id":"b","wallId":"w","kind":"window","width":30,"height":48,"offset":117},{"id":"a","wallId":"w","kind":"door","width":32,"height":80,"offset":80}],"materials":{"a:hinge":"black","aa:hinge":"keep","b:frame":"white"},"objectLayers":{"opening:a":"user:join"}}"#).unwrap();
+        let lib = PlanRef::empty();
+        let rows = drawing.view().field(c"openings");
+        let a = rows.at(1).as_ptr().cast_mut();
+        let b = rows.at(0).as_ptr().cast_mut();
+        let copy = rows.at(0).duplicate().unwrap();
+        let foreign = copy.view().as_ptr().cast_mut();
+        assert!(MulledUnit::prepare(lib, drawing.view(), &[a, a]).is_none());
+        assert!(MulledUnit::prepare(lib, drawing.view(), &[a, foreign]).is_none());
+        assert!(SeparatedUnit::prepare(lib, drawing.view(), foreign).is_none());
+        let draft = MulledUnit::prepare(lib, drawing.view(), &[b, a]).unwrap();
+        let slot = draft.install(lib, drawing.edit()).unwrap();
+        assert_eq!(slot, 0);
+        let unit = drawing.view().field(c"openings").at(slot);
+        let mats = drawing.view().field(c"materials");
+        assert!(unit.is(c"id", c"a") && unit.is(c"kind", c"door"));
+        assert!(
+            mats.is(c"a:c0:hinge", c"black")
+                && mats.is(c"a:c1:frame", c"white")
+                && mats.is(c"aa:hinge", c"keep")
+        );
+        let split = SeparatedUnit::prepare(lib, drawing.view(), unit.as_ptr().cast_mut()).unwrap();
+        assert_eq!(split.install(lib, drawing.edit()), 0..2);
+        let rows = drawing.view().field(c"openings");
+        assert_eq!(rows.count(), 2);
+        let second = rows.at(1);
+        assert_ne!(second.id(), c"b");
+        let finish = bounded_label(&[second.id(), c":frame"], 1023);
+        let mats = drawing.view().field(c"materials");
+        assert!(
+            mats.is(&finish, c"white")
+                && mats.is(c"a:hinge", c"black")
+                && mats.is(c"aa:hinge", c"keep")
+        );
+        assert_eq!(
+            assigned_layer(drawing.view(), c"openings", second, None),
+            Some(c"user:join")
+        );
     }
 
     #[test]
@@ -3680,7 +3687,7 @@ pub unsafe extern "C" fn opening_specification(o: *mut Json) -> bool {
         } else if n > 0 {
             apply = configure_opening(at(parts, n - 1), w, -2i32);
             if apply {
-                layout_unit(draft);
+                layout_unit(PlanEdit::from_raw(draft));
             }
         }
     } else {

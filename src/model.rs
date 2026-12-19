@@ -994,6 +994,30 @@ fn layer_key(group: &CStr, item: PlanRef<'_>) -> Option<CString> {
     ))
 }
 
+fn write_layer(plan: &mut PlanEdit<'_>, rows: Vec<i32>, key: &CStr, value: Option<&CStr>) {
+    remove_bindings(plan, rows, Vec::new());
+    if let Some(name) = value.filter(|name| !name.is_empty()) {
+        plan.ensure_object(c"objectLayers").set_text(key, name);
+    }
+}
+
+/// Set the override for a checked row without retaining the item while the
+/// drawing's layer map grows or releases the previous binding.
+pub(crate) fn set_row_layer(
+    plan: &mut PlanEdit<'_>,
+    group: &CStr,
+    index: i32,
+    value: Option<&CStr>,
+) {
+    let drawing = plan.view();
+    let item = drawing.field(group).at(index);
+    let Some(key) = layer_key(group, item) else {
+        return;
+    };
+    let rows = bound_layers(drawing, item, group);
+    write_layer(plan, rows, &key, value);
+}
+
 /// # Safety
 /// The plan must be editable. The item and optional terminated layer
 /// name must remain readable through the initial lookup.
@@ -1015,13 +1039,7 @@ pub unsafe extern "C" fn set_object_layer(p: *mut Json, o: *mut Json, layer: *mu
     };
     let rows = bound_layers(unsafe { PlanRef::from_raw(p) }, item, group);
     let mut plan = unsafe { PlanEdit::from_raw(p) };
-    remove_bindings(&mut plan, rows, Vec::new());
-    if let Some(value) = value.filter(|name| !name.is_empty()) {
-        if plan.view().field(c"objectLayers").kind() == NIL {
-            plan.replace_object(c"objectLayers");
-        }
-        plan.field(c"objectLayers").set_text(&key, &value);
-    }
+    write_layer(&mut plan, rows, &key, value.as_deref());
 }
 
 /// # Safety
