@@ -1808,125 +1808,333 @@ use std::{
     rc::Rc,
 };
 
-#[derive(Default)]
-struct Study {
-    clock: Option<RefCell<json::Owned>>,
-    first: Cell<f64>,
-    last: Cell<f64>,
-    speed: Cell<f64>,
-    position: Cell<f64>,
-    year: Cell<bool>,
-    loop_: Cell<bool>,
-    playing: Cell<bool>,
-    filling: Cell<bool>,
-    previous: Cell<u64>,
-    bar: Cell<*mut c_void>,
-    minutes: Cell<i32>,
-    date: Cell<[i8; 16]>,
+/// The calendar pickers retain the starting date and wall time as the
+/// slider moves. Changing period always starts from those values.
+#[derive(Clone, Copy)]
+struct StudyClock {
+    date: (i32, i32, i32),
+    minutes: i32,
+    first: f64,
+    last: f64,
+    position: f64,
+    year: bool,
+    speed: f64,
+    repeat: bool,
+    previous: u64,
 }
 
-impl Study {
-    fn calendar(&self) -> Option<(i32, i32, i32)> {
-        parse_day(fixed_cstr(&self.date.get()).to_bytes())
-    }
-
-    fn from_sun(sun: PlanRef<'_>) -> Option<Self> {
+impl StudyClock {
+    fn start(sun: PlanRef<'_>) -> Option<Self> {
         Some(Self {
-            clock: Some(RefCell::new(sun.duplicate()?)),
-            minutes: Cell::new(clamp(sun.num(c"minutes"), 0., 1439.) as i32),
-            date: Cell::new(fixed_text(sun.text(c"date"))),
-            ..Default::default()
+            date: calendar(sun)?,
+            minutes: clamp(sun.num(c"minutes"), 0., 1439.) as i32,
+            first: 0.,
+            last: 1439.,
+            position: 0.,
+            year: false,
+            speed: 60.,
+            repeat: true,
+            previous: 0,
         })
     }
 
-    fn sun(&self) -> *mut Json {
-        self.clock
-            .as_ref()
-            .map_or(null_mut(), |clock| clock.borrow_mut().as_mut_ptr())
+    fn period(&mut self, mut clock: PlanEdit<'_>, site: PlanRef<'_>, year: bool, use_date: bool) {
+        let (y, m, d) = self.date;
+        date_value(clock.reborrow(), y, m, d);
+        clock.set_number(c"minutes", f64::from(self.minutes));
+        self.first = 0.;
+        self.last = 1439.;
+        self.year = year;
+        if year {
+            self.last = julian(y + 1, 1, 1) - julian(y, 1, 1) - 1.;
+        } else {
+            let day = day_at(site, clock.view());
+            if day.polar == 0 {
+                self.first = clamp(((day.rise - 20.) / 5.).floor() * 5., 0., 1438.);
+                self.last = clamp(((day.set + 20.) / 5.).ceil() * 5., self.first + 1., 1439.);
+            }
+        }
+        self.position = if year && use_date {
+            julian(y, m, d) - julian(y, 1, 1)
+        } else {
+            self.first
+        };
+    }
+
+    fn advance(&mut self, now: u64, printing: bool) -> Tick {
+        let elapsed = now.saturating_sub(self.previous) as f64 * 0.001;
+        self.previous = now;
+        if printing {
+            return Tick::Wait;
+        }
+        let mut t = self.position + elapsed * self.speed;
+        if !t.is_finite() {
+            return Tick::End;
+        }
+        if t > self.last {
+            if self.repeat {
+                t = self.first + (t - self.first) % (self.last - self.first).max(1.);
+            } else {
+                self.position = self.last;
+                return Tick::End;
+            }
+        }
+        self.position = t;
+        Tick::Show
+    }
+
+    fn step(self) -> i32 {
+        (if self.year {
+            self.position.floor()
+        } else {
+            self.position.round()
+        }) as i32
+    }
+
+    fn publish(self, mut clock: PlanEdit<'_>) {
+        if self.year {
+            year_day(clock, self.step());
+        } else {
+            clock.set_number(c"minutes", f64::from(self.step()));
+        }
+    }
+
+    fn pick(&mut self, control: u64, time: _SYSTEMTIME) -> bool {
+        if control == 11 && !self.year {
+            let date = (
+                i32::from(time.wYear),
+                i32::from(time.wMonth),
+                i32::from(time.wDay),
+            );
+            let (y, m, d) = date;
+            if !(1..=9999).contains(&y)
+                || !(1..=12).contains(&m)
+                || d < 1
+                || f64::from(d) > julian(y, m + 1, 1) - julian(y, m, 1)
+            {
+                return false;
+            }
+            self.date = date;
+        } else if control == 12 && self.year && time.wHour < 24 && time.wMinute < 60 {
+            self.minutes = i32::from(time.wHour) * 60 + i32::from(time.wMinute);
+        } else {
+            return false;
+        }
+        true
+    }
+}
+
+#[derive(PartialEq, Debug)]
+enum Tick {
+    Wait,
+    Show,
+    End,
+}
+
+fn hour_text(minutes: i32, metric: bool) -> String {
+    let hour = minutes / 60;
+    let minute = minutes % 60;
+    if metric {
+        return format!("{hour:02}:{minute:02}");
+    }
+    let period = if hour >= 12 { "PM" } else { "AM" };
+    let hour = if hour % 12 != 0 { hour % 12 } else { 12 };
+    format!("{hour}:{minute:02} {period}")
+}
+
+fn study_caption(drawing: PlanRef<'_>, clock: PlanRef<'_>) -> Vec<u16> {
+    let minutes = clock.num(c"minutes") as i32;
+    let when = hour_text(minutes, plan_units(drawing) >= MM);
+    let a = solar_position(drawing.settings(), clock);
+    let light = if a.y > -1. {
+        format!("Sun {:.0}°  Azimuth {:.0}°", a.y, a.x)
+    } else {
+        "Sun below the horizon".to_owned()
+    };
+    let mut label: Vec<_> = windows_units(clock.text(c"date")).take(10).collect();
+    label.extend(format!("   {when}    {light}").encode_utf16());
+    let mut place = [0; 128];
+    write_wide(&mut place, clock.text(c"city"));
+    if place[0] != 0 {
+        label.extend_from_slice(&[32; 4]);
+        label.extend_from_slice(wide_content(&place));
+    }
+    label.push(0);
+    label
+}
+
+struct StudyTimer(*mut c_void);
+
+impl StudyTimer {
+    /// # Safety
+    /// The editor owns the main window and reserves timer 6 for this study.
+    unsafe fn start() -> Option<Self> {
+        let main = app().main.get();
+        if !main.is_null() && unsafe { SetTimer(main, 6, 40, None) } == 0 {
+            return None;
+        }
+        Some(Self(main))
+    }
+}
+
+impl Drop for StudyTimer {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: the timer is released on the same thread, before the
+            // next study can claim this timer number.
+            unsafe {
+                KillTimer(self.0, 6);
+            }
+        }
+    }
+}
+
+struct Study {
+    clock: RefCell<json::Owned>,
+    timing: Cell<StudyClock>,
+    timer: Cell<Option<StudyTimer>>,
+    bar: std::cell::OnceCell<ModelessDialog>,
+    dispatching: Cell<bool>,
+    arranging: Cell<bool>,
+}
+
+impl Study {
+    fn from_sun(sun: PlanRef<'_>) -> Option<Self> {
+        let timing = StudyClock::start(sun)?;
+        let mut clock = sun.duplicate()?;
+        clock.edit().set_flag(c"auto", true);
+        Some(Self {
+            clock: RefCell::new(clock),
+            timing: Cell::new(timing),
+            timer: Cell::default(),
+            bar: std::cell::OnceCell::new(),
+            dispatching: Cell::new(false),
+            arranging: Cell::new(false),
+        })
+    }
+
+    fn current(&self) -> bool {
+        STUDY.with_borrow(|active| active.as_deref().is_some_and(|s| std::ptr::eq(self, s)))
+    }
+    fn window(&self) -> Option<DialogWindow<'_>> {
+        self.bar.get()?.window()
+    }
+    fn playing(&self) -> bool {
+        let timer = self.timer.take();
+        let playing = timer.is_some();
+        self.timer.set(timer);
+        playing
+    }
+    fn pause(&self) {
+        self.timer.set(None);
+    }
+    /// # Safety
+    /// Only start a timer for the active study on the editor thread.
+    unsafe fn play(&self, now: u64) -> bool {
+        if !self.current() {
+            return false;
+        }
+        if self.playing() {
+            return true;
+        }
+        let Some(timer) = (unsafe { StudyTimer::start() }) else {
+            return false;
+        };
+        let mut timing = self.timing.get();
+        if timing.position >= timing.last && !timing.repeat {
+            timing.position = timing.first;
+        }
+        timing.previous = now;
+        self.timing.set(timing);
+        self.timer.set(Some(timer));
+        true
+    }
+    fn snapshot(&self) -> Option<json::Owned> {
+        self.clock.try_borrow().ok()?.view().duplicate()
+    }
+
+    fn set_minutes(&self, minutes: i32) -> bool {
+        let Ok(mut owner) = self.clock.try_borrow_mut() else {
+            return false;
+        };
+        owner.edit().set_number(c"minutes", f64::from(minutes));
+        true
+    }
+    fn set_period(&self, site: PlanRef<'_>, year: bool, use_date: bool) {
+        let mut time = self.timing.get();
+        time.period(self.clock.borrow_mut().edit(), site, year, use_date);
+        self.timing.set(time);
+    }
+    fn caption(&self, drawing: PlanRef<'_>) -> Vec<u16> {
+        let mut clock = self.clock.borrow_mut();
+        self.timing.get().publish(clock.edit());
+        study_caption(drawing, clock.view())
     }
 }
 
 thread_local! {
-    // A callback keeps the old clock alive even if it dismisses the study.
-    static STUDY:RefCell<Rc<Study>>=RefCell::default();
+    static STUDY:RefCell<Option<Rc<Study>>>=const{RefCell::new(None)};
 }
 
-fn active_study() -> Rc<Study> {
-    STUDY.with_borrow(Rc::clone)
+fn active_study() -> Option<Rc<Study>> {
+    STUDY.with_borrow(Clone::clone)
 }
 
 pub(crate) fn study_sun(drawing: PlanRef<'_>, options: PlanRef<'_>, forward: V3) -> Sunlight {
     let study = active_study();
-    let clock = study
-        .clock
-        .as_ref()
-        .and_then(|clock| clock.try_borrow().ok());
+    let clock = study.as_ref().and_then(|s| s.clock.try_borrow().ok());
     let preview = clock
         .as_ref()
         .map_or(PlanRef::empty(), |owner| owner.view());
     sunlight(drawing, options, forward, preview)
 }
 
-struct SuspendedStudy(Rc<Study>);
-
-impl Drop for SuspendedStudy {
-    fn drop(&mut self) {
-        STUDY.set(Rc::clone(&self.0));
-    }
-}
-
-static DAY_SPEED: [i32; 5] = [15, 30, 60, 120, 240];
-static YEAR_SPEED: [i32; 4] = [7, 15, 30, 61];
-const DAY_NAMES: [*mut u16; 5] = [
-    wide_ptr!("15 min / second"),
-    wide_ptr!("30 min / second"),
-    wide_ptr!("1 hour / second"),
-    wide_ptr!("2 hours / second"),
-    wide_ptr!("4 hours / second"),
-];
-const YEAR_NAMES: [*mut u16; 4] = [
-    wide_ptr!("1 week / second"),
-    wide_ptr!("2 weeks / second"),
-    wide_ptr!("1 month / second"),
-    wide_ptr!("2 months / second"),
-];
 #[no_mangle]
 pub extern "C" fn study_running() -> bool {
-    active_study().clock.is_some()
+    STUDY.with_borrow(Option::is_some)
 }
 
+/// Native read-only borrow, valid on the editor thread until the next
+/// study command, tick or window message. Rust callers use scoped views.
 #[no_mangle]
 pub extern "C" fn study_time() -> *mut Json {
-    let study = active_study();
-    return study.sun();
+    active_study()
+        .and_then(|s| {
+            s.clock
+                .try_borrow()
+                .ok()
+                .map(|owner| owner.view().as_ptr().cast_mut())
+        })
+        .unwrap_or(null_mut())
 }
 
-// Wrap the strip onto additional rows in a narrow view, allowing the clock
-// and the time slider to take any remaining space on their rows.
-
-#[no_mangle]
-pub unsafe extern "C" fn solar_arrange(view: tagRECT) -> i32 {
-    let study = active_study();
-    let h: *mut c_void = study.bar.get();
-    if h.is_null() {
-        return 0;
+const DAY_SPEED: [(i32, &[u16]); 5] = [
+    (15, wide_str!("15 min / second")),
+    (30, wide_str!("30 min / second")),
+    (60, wide_str!("1 hour / second")),
+    (120, wide_str!("2 hours / second")),
+    (240, wide_str!("4 hours / second")),
+];
+const YEAR_SPEED: [(i32, &[u16]); 4] = [
+    (7, wide_str!("1 week / second")),
+    (15, wide_str!("2 weeks / second")),
+    (30, wide_str!("1 month / second")),
+    (61, wide_str!("2 months / second")),
+];
+fn speeds(year: bool) -> &'static [(i32, &'static [u16])] {
+    if year {
+        &YEAR_SPEED
+    } else {
+        &DAY_SPEED
     }
-    let mut scale: tagRECT = tagRECT {
-        left: 0,
-        top: 0,
-        right: 400,
-        bottom: 400,
-    };
-    MapDialogRect(h, &raw mut scale);
-    let width: i32 = fmax(1.0f64, (view.right - view.left) as f64) as i32;
-    let span: i32 = MulDiv(width, 400, scale.right);
-    let mut id0: [i32; 10] = [
+}
+
+/// Wrap the controls in dialog units. The status label and slider
+/// absorb the remaining width on their respective rows.
+fn study_layout(span: i32, year: bool) -> ([(i32, tagRECT); 10], i32) {
+    let ids = [
         10,
-        if (study.year.get() as i32) != 0 {
-            12
-        } else {
-            11
-        },
+        if year { 12 } else { 11 },
         13,
         14,
         15,
@@ -1936,314 +2144,248 @@ pub unsafe extern "C" fn solar_arrange(view: tagRECT) -> i32 {
         19,
         2,
     ];
-    let mut size: [i32; 10] = [94, 87, 93, 39, 128, 70, 40, 68, 77, 40];
-    let mut y: i32 = 3;
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[i32; 10]>() / size_of::<i32>()) as i32)) {
-            let start: i32 = i;
-            let mut used: i32 = 4;
-            let mut flex: i32 = -1i32;
-            loop {
-                {
-                    if i == 4 || i == 5 {
-                        flex = i;
-                    }
-                    used += size[{
-                        let old = i;
-                        i += 1;
-                        old
-                    } as usize]
-                        + 3;
-                }
-                if !(i < ((size_of::<[i32; 10]>() / size_of::<i32>()) as i32)
-                    && i != 5
-                    && used + size[i as usize] + 3 <= span)
-                {
-                    break;
-                }
+    let widths = [94, 87, 93, 39, 128, 70, 40, 68, 77, 40];
+    let mut controls = ids.map(|id| (id, tagRECT::default()));
+    let mut y = 3;
+    let mut i = 0;
+    let span = span.max(1);
+    while i < widths.len() {
+        let start = i;
+        let mut used = 4;
+        let mut flex = None;
+        loop {
+            if i == 4 || i == 5 {
+                flex = Some(i);
             }
-            let mut left: i32 = 4;
-            {
-                let mut j: i32 = start;
-                while j < i {
-                    {
-                        let w: i32 = fmax(
-                            1.0f64,
-                            fmin(
-                                (span - left - 3) as f64,
-                                (size[j as usize] + (if j == flex { (span - used) } else { 0 }))
-                                    as f64,
-                            ),
-                        ) as i32;
-                        let mut r: tagRECT = tagRECT {
-                            left: left,
-                            top: y,
-                            right: left + w,
-                            bottom: y + (if j == 0 || j == 2 { 120 } else { 17 }),
-                        };
-                        MapDialogRect(h, &raw mut r);
-                        MoveWindow(
-                            GetDlgItem(h, id0[j as usize]),
-                            r.left,
-                            r.top,
-                            r.right - r.left,
-                            r.bottom - r.top,
-                            1,
-                        );
-                        left += w + 3;
-                    }
-                    j += 1;
-                }
+            used += widths[i] + 3;
+            i += 1;
+            if i == widths.len() || i == 5 || used + widths[i] + 3 > span {
+                break;
             }
-            y += 20;
         }
-    }
-    let height: i32 = MulDiv(y, scale.bottom, 400);
-    MoveWindow(h, view.left, view.bottom - height, width, height, 1);
-    return clamp(
-        height as f64,
-        0.0f64,
-        fmax(0.0f64, (view.bottom - view.top - 1) as f64),
-    ) as i32;
-}
-
-unsafe fn study_close() {
-    let study = active_study();
-    if study.sun().is_null() {
-        return;
-    }
-    if !app().main.get().is_null() {
-        KillTimer(app().main.get(), 6u64);
-    }
-    let bar: *mut c_void = study.bar.get();
-    let focus: bool = !bar.is_null() && (GetFocus() == bar || IsChild(bar, GetFocus()) != 0);
-    STUDY.take();
-    if !bar.is_null() {
-        DestroyWindow(bar);
-        if focus {
-            SetFocus(if app().view.get() == PLAN_VIEW {
-                app().canvas.get()
-            } else {
-                app().gl.get()
-            });
+        let mut left = 4;
+        for j in start..i {
+            let w = (widths[j] + if flex == Some(j) { span - used } else { 0 })
+                .min(span - left - 3)
+                .max(1);
+            controls[j].1 = tagRECT {
+                left,
+                top: y,
+                right: left + w,
+                bottom: y + if j == 0 || j == 2 { 120 } else { 17 },
+            };
+            left += w + 3;
         }
-        arrange_windows();
+        y += 20;
     }
+    (controls, y)
 }
 
+/// # Safety
+/// Called on the editor thread during layout of the live main window.
 #[no_mangle]
-pub unsafe extern "C" fn solar_stop() -> bool {
-    let study = active_study();
-    if study.sun().is_null() {
-        return false;
-    }
-    study_close();
-    update_ui();
-    redraw();
-    return true;
-}
-
-unsafe fn show_time() {
-    let study = active_study();
-    if study.year.get() {
-        solar_year_day(study.sun(), study.position.get() as i32);
-    } else {
-        setnum(
-            study.sun(),
-            c"minutes".as_ptr().cast_mut(),
-            round(study.position.get()),
-        );
-    }
-    let minutes: i32 = num(study.sun(), c"minutes".as_ptr().cast_mut()) as i32;
-    let a: V = solar_at(settings(plan()), study.sun());
-    let mut when: [u16; 32] = [0; 32];
-    let mut label: [u16; 320] = [0; 320];
-    let mut place: [u16; 128] = [0; 128];
-    let mut sun: [u16; 64] = [0; 64];
-    hour_label(minutes, &raw mut when as *mut u16);
-    write_wide(&mut place, PlanRef::from_raw(study.sun()).text(c"city"));
-    if a.y > (-1i32 as f64) {
-        swprintf(
-            &raw mut sun as *mut u16,
-            (((size_of::<[u16; 64]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("Sun %.0f°  Azimuth %.0f°"),
-            a.y,
-            a.x,
-        );
-    } else {
-        wcscpy(&raw mut sun as *mut u16, wide_ptr!("Sun below the horizon"));
-    }
-    swprintf(
-        &raw mut label as *mut u16,
-        (((size_of::<[u16; 320]>() / size_of::<u16>()) as i32) as usize),
-        wide_ptr!("%hs   %ls    %ls%ls%ls"),
-        text(study.sun(), c"date".as_ptr().cast_mut()),
-        &raw mut when as *mut u16,
-        &raw mut sun as *mut u16,
-        if (*(&raw mut place as *mut u16) as i32) != 0 {
-            wide_ptr!("    ")
-        } else {
-            wide_ptr!("")
-        },
-        &raw mut place as *mut u16,
-    );
-    let h: *mut c_void = study.bar.get();
-    if !h.is_null() {
-        SetDlgItemTextW(h, 15, &raw mut label as *mut u16);
-        SetDlgItemTextW(
-            h,
-            17,
-            if (study.playing.get() as i32) != 0 {
-                wide_ptr!("Pause")
-            } else {
-                wide_ptr!("Play")
-            },
-        );
-        SendDlgItemMessageW(
-            h,
-            16,
-            (1024 + 5) as u32,
-            1u64,
-            (if (study.year.get() as i32) != 0 {
-                floor(study.position.get())
-            } else {
-                round(study.position.get())
-            }) as i64,
-        );
-    } else if !app().status.get().is_null() {
-        SetWindowTextW(app().status.get(), &raw mut label as *mut u16);
-    }
-    redraw();
-}
-
-unsafe fn pause_study() {
-    let study = active_study();
-    if !app().main.get().is_null() {
-        KillTimer(app().main.get(), 6u64);
-    }
-    study.playing.set(false);
-}
-
-unsafe fn play_study(now: u64) -> bool {
-    let study = active_study();
-    if !app().main.get().is_null() && SetTimer(app().main.get(), 6u64, 40u32, None) == 0 {
-        return false;
-    }
-    if study.position.get() >= study.last.get() && !study.loop_.get() {
-        study.position.set(study.first.get());
-    }
-    study.playing.set(true);
-    study.previous.set(now);
-    return true;
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn solar_tick(now: u64) {
-    let study = active_study();
-    if study.sun().is_null() || !study.playing.get() {
-        return;
-    }
-    let elapsed: f64 = if now > study.previous.get() {
-        (((now - study.previous.get()) as f64) * 0.001f64)
-    } else {
-        0.0f64
+pub unsafe extern "C" fn solar_arrange(view: tagRECT) -> i32 {
+    let Some(study) = active_study() else {
+        return 0;
     };
-    study.previous.set(now);
-    if app().printing.get() {
-        return;
+    let Some(window) = study.window() else {
+        return 0;
+    };
+    if study.arranging.get() {
+        return 0;
     }
-    let mut t: f64 = study.position.get() + elapsed * study.speed.get();
-    if t > study.last.get() {
-        if study.loop_.get() {
-            t = study.first.get()
-                + fmod(
-                    t - study.first.get(),
-                    fmax(1.0f64, study.last.get() - study.first.get()),
+    let _layout = TemporaryCell::new(&study.arranging, true);
+    let h = window.handle;
+    let mut scale = tagRECT {
+        left: 0,
+        top: 0,
+        right: 400,
+        bottom: 400,
+    };
+    if unsafe { MapDialogRect(h, &mut scale) } == 0 || scale.right <= 0 {
+        return 0;
+    }
+    let width = view.right.saturating_sub(view.left).max(1);
+    let span = unsafe { MulDiv(width, 400, scale.right) };
+    let (controls, y) = study_layout(span, study.timing.get().year);
+    for (id, mut r) in controls {
+        if !window.is_live() {
+            return 0;
+        }
+        if unsafe { MapDialogRect(h, &mut r) } == 0 {
+            continue;
+        }
+        let child = unsafe { GetDlgItem(h, id) };
+        if !child.is_null() {
+            // SAFETY: a synchronous resize may close the parent, so check
+            // the original binding again before using it.
+            unsafe {
+                MoveWindow(
+                    child,
+                    r.left,
+                    r.top,
+                    r.right.saturating_sub(r.left),
+                    r.bottom.saturating_sub(r.top),
+                    1,
                 );
-        } else if !study.bar.get().is_null() {
-            pause_study();
-            t = study.last.get();
-        } else {
-            solar_stop();
+            }
+        }
+    }
+    if !window.is_live() {
+        return 0;
+    }
+    let height = unsafe { MulDiv(y, scale.bottom, 400) }.max(0);
+    unsafe {
+        MoveWindow(
+            h,
+            view.left,
+            view.bottom.saturating_sub(height),
+            width,
+            height,
+            1,
+        );
+    }
+    if !window.is_live() {
+        return 0;
+    }
+    height.min(
+        view.bottom
+            .saturating_sub(view.top)
+            .saturating_sub(1)
+            .max(0),
+    )
+}
+
+impl Study {
+    /// Detach before calling Windows. A callback is free to start a new
+    /// study, which must keep its window and timer after this one closes.
+    fn detach(&self) -> bool {
+        if !self.current() {
+            return false;
+        }
+        self.pause();
+        let _old = STUDY.take();
+        true
+    }
+    /// # Safety
+    /// Editor windows must be available to restore focus and layout.
+    unsafe fn close(&self) {
+        if !self.detach() {
             return;
         }
-    }
-    study.position.set(t);
-    show_time();
-}
-
-unsafe fn study_range(year: bool, use_date: bool) {
-    let study = active_study();
-    let Some((y, m, d)) = study.calendar() else {
-        return;
-    };
-    setstr(
-        study.sun(),
-        c"date".as_ptr().cast_mut(),
-        study.date.get().as_mut_ptr(),
-    );
-    setnum(
-        study.sun(),
-        c"minutes".as_ptr().cast_mut(),
-        study.minutes.get() as f64,
-    );
-    study.first.set(0.0f64);
-    study.last.set(1439.0f64);
-    study.year.set(year);
-    if year {
-        study
-            .last
-            .set(julian(y + 1, 1, 1) - julian(y, 1, 1) - 1.0f64);
-    } else {
-        let day: SolarDay = solar_day(settings(plan()), study.sun());
-        if day.polar == 0 {
-            study.first.set(clamp(
-                floor((day.rise - 20.0f64) / 5.0f64) * 5.0f64,
-                0.0f64,
-                1438.0f64,
-            ));
-            study.last.set(clamp(
-                ceil((day.set + 20.0f64) / 5.0f64) * 5.0f64,
-                study.first.get() + 1.0f64,
-                1439.0f64,
-            ));
+        if let Some(window) = self.window() {
+            let focus = unsafe { GetFocus() };
+            let restore = focus == window.handle || unsafe { IsChild(window.handle, focus) } != 0;
+            if let Some(bar) = self.bar.get() {
+                bar.close();
+            }
+            if restore && !study_running() {
+                let target = if app().view.get() == PLAN_VIEW {
+                    app().canvas.get()
+                } else {
+                    app().gl.get()
+                };
+                unsafe {
+                    SetFocus(target);
+                }
+            }
+            unsafe {
+                arrange_windows();
+            }
         }
     }
-    study
-        .position
-        .set(if (year as i32) != 0 && (use_date as i32) != 0 {
-            (julian(y, m, d) - julian(y, 1, 1))
-        } else {
-            study.first.get()
-        });
-    if !study.bar.get().is_null() {
-        SendDlgItemMessageW(
-            study.bar.get(),
-            16,
-            (1024 + 6) as u32,
-            1u64,
-            ((((((((study.first.get() as i32) as u64) & 65535u64) as u16) as u32)
-                | ((((((study.last.get() as i32) as u64) & 65535u64) as u16) as u32) << 16))
-                as i32) as i64),
-        );
-        SendDlgItemMessageW(
-            study.bar.get(),
-            16,
-            (1024 + 20) as u32,
-            (if (year as i32) != 0 { 30 } else { 60 }) as u64,
-            0i64,
-        );
-        SendDlgItemMessageW(
-            study.bar.get(),
-            16,
-            (1024 + 21) as u32,
-            0u64,
-            (if (year as i32) != 0 { 7 } else { 30 }) as i64,
-        );
+    /// # Safety
+    /// Only the live editor study can update the status and redraw.
+    unsafe fn show(&self) {
+        if !self.current() {
+            return;
+        }
+        let _busy = TemporaryCell::new(&self.dispatching, true);
+        let mut caption = self.caption(unsafe { PlanRef::from_raw(plan()) });
+        if let Some(window) = self.window() {
+            window.child_text(15, &caption);
+            window.child_text(
+                17,
+                if self.playing() {
+                    wide_str!("Pause")
+                } else {
+                    wide_str!("Play")
+                },
+            );
+            if let Some(slider) = Self::slider(window) {
+                slider.set(self.timing.get().step());
+            }
+        } else if !app().status.get().is_null() {
+            unsafe {
+                SetWindowTextW(app().status.get(), caption.as_mut_ptr());
+            }
+        }
+        if self.current() {
+            unsafe {
+                redraw();
+            }
+        }
+    }
+    fn slider(window: DialogWindow<'_>) -> Option<DialogSlider<'_>> {
+        // SAFETY: study dialog resource 234 declares a trackbar at ID 16.
+        unsafe { DialogSlider::attach(window, 16) }
+    }
+    fn adjust_slider(&self, window: DialogWindow<'_>) {
+        let t = self.timing.get();
+        if let Some(slider) = Self::slider(window) {
+            slider.range(t.first as i16, t.last as i16, if t.year { 30 } else { 60 });
+            slider.page_size(if t.year { 7 } else { 30 });
+        }
     }
 }
 
+/// # Safety
+/// Stop playback on the editor thread while its windows are live.
+#[no_mangle]
+pub unsafe extern "C" fn solar_stop() -> bool {
+    let Some(study) = active_study() else {
+        return false;
+    };
+    unsafe {
+        study.close();
+        update_ui();
+        redraw();
+    }
+    true
+}
+
+/// # Safety
+/// Called by the editor timer. Control notifications may close the study.
+#[no_mangle]
+pub unsafe extern "C" fn solar_tick(now: u64) {
+    let Some(study) = active_study() else {
+        return;
+    };
+    if study.dispatching.get() || !study.playing() {
+        return;
+    }
+    let mut timing = study.timing.get();
+    let tick = timing.advance(now, app().printing.get());
+    study.timing.set(timing);
+    match tick {
+        Tick::Wait => return,
+        Tick::End if study.window().is_none() => {
+            unsafe {
+                solar_stop();
+            }
+            return;
+        }
+        Tick::End => study.pause(),
+        Tick::Show => {}
+    }
+    unsafe {
+        study.show();
+    }
+}
+
+/// # Safety
+/// The editor owns the main window and its timer. The source clock must
+/// be readable until copied. It can belong to a study being replaced.
 #[no_mangle]
 pub unsafe extern "C" fn solar_begin(
     sun: *mut Json,
@@ -2252,273 +2394,380 @@ pub unsafe extern "C" fn solar_begin(
     loop_: bool,
     now: u64,
 ) -> bool {
-    if (calendar(PlanRef::from_raw(sun)).is_none()
-        || !(fpclassify(2, 1, -1i32, -2i32, 0, speed as f64) <= 0)
-        || speed <= 0.0f64)
-    {
+    if !speed.is_finite() || speed <= 0. {
         return false;
     }
-    let Some(next) = Study::from_sun(PlanRef::from_raw(sun)) else {
+    let Some(mark) = DrawingMark::capture() else {
         return false;
     };
-    solar_stop();
-    next.speed.set(speed);
-    next.loop_.set(loop_);
-    setbool(next.sun(), c"auto".as_ptr().cast_mut(), true);
-    STUDY.set(Rc::new(next));
-    study_range(year, false);
-    if !play_study(now) {
-        study_close();
+    let Some(next) = Study::from_sun(unsafe { PlanRef::from_raw(sun) }) else {
+        return false;
+    };
+    unsafe {
+        solar_stop();
+    }
+    if !mark.current() || study_running() {
         return false;
     }
-    update_ui();
-    show_time();
-    return true;
+    let next = Rc::new(next);
+    let mut t = next.timing.get();
+    t.speed = speed;
+    t.repeat = loop_;
+    next.timing.set(t);
+    next.set_period(unsafe { PlanRef::from_raw(plan()) }.settings(), year, false);
+    STUDY.set(Some(next.clone()));
+    if !unsafe { next.play(now) } {
+        unsafe {
+            next.close();
+        }
+        return false;
+    }
+    unsafe {
+        update_ui();
+        next.show();
+    }
+    next.current()
 }
 
-unsafe fn switch_period(h: *mut c_void, year: bool) {
-    let study = active_study();
-    study.filling.set(true);
-    let speed: *mut c_void = GetDlgItem(h, 13);
-    ((SendMessageW(speed, 331u32, 0u64, 0i64) as u32) as i32);
-    if year {
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[*mut u16; 4]>() / size_of::<*mut u16>()) as i32)) {
-                ((SendMessageW(speed, 323u32, 0u64, YEAR_NAMES[i as usize] as i64) as u32) as i32);
-                i += 1;
-            }
-        }
-    } else {
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[*mut u16; 5]>() / size_of::<*mut u16>()) as i32)) {
-                ((SendMessageW(speed, 323u32, 0u64, DAY_NAMES[i as usize] as i64) as u32) as i32);
-                i += 1;
-            }
-        }
+/// Resource 234 contains two date/time picker controls. Only pass a
+/// SYSTEMTIME or a format string to that class, and only synchronously.
+fn study_picker(window: DialogWindow<'_>, id: i32) -> Option<*mut c_void> {
+    if !window.is_live() || !matches!(id, 11 | 12) {
+        return None;
     }
-    ((SendMessageW(speed, 334u32, 2u64, 0i64) as u32) as i32);
-    study.speed.set(
-        (if (year as i32) != 0 {
-            YEAR_SPEED[2]
-        } else {
-            DAY_SPEED[2]
-        }) as f64,
-    );
-    ShowWindow(GetDlgItem(h, 11), if (year as i32) != 0 { 0 } else { 5 });
-    ShowWindow(GetDlgItem(h, 12), if (year as i32) != 0 { 5 } else { 0 });
-    study_range(year, true);
-    study.filling.set(false);
-    show_time();
+    let child = unsafe { GetDlgItem(window.handle, id) };
+    if child.is_null() {
+        return None;
+    }
+    let mut name = [0; 32];
+    let n = unsafe { GetClassNameW(child, name.as_mut_ptr(), name.len() as i32) };
+    (n > 0 && wide_content(&name) == wide_content(wide_str!("SysDateTimePick32"))).then_some(child)
 }
 
-unsafe fn keep_study_time() {
-    let study = active_study();
-    pause_study();
-    let sun: *mut Json = get(settings(plan()), c"sun".as_ptr().cast_mut());
-    setstr(
-        sun,
-        c"date".as_ptr().cast_mut(),
-        text(study.sun(), c"date".as_ptr().cast_mut()),
-    );
-    setnum(
-        sun,
-        c"minutes".as_ptr().cast_mut(),
-        num(study.sun(), c"minutes".as_ptr().cast_mut()),
-    );
-    setbool(sun, c"auto".as_ptr().cast_mut(), true);
-    changed(true);
-    if study_running() {
-        show_time();
+fn configure_picker(window: DialogWindow<'_>, id: i32, format: &[u16], time: _SYSTEMTIME) -> bool {
+    let Some(picker) = study_picker(window, id) else {
+        return false;
+    };
+    if !format.contains(&0) {
+        return false;
     }
+    // SAFETY: the picker consumes the terminated format and SYSTEMTIME
+    // during these calls. The first message can trigger nested layout.
+    unsafe {
+        SendMessageW(picker, 4096 + 50, 0, format.as_ptr() as i64);
+    }
+    if study_picker(window, id) != Some(picker) {
+        return false;
+    }
+    unsafe {
+        SendMessageW(picker, 4096 + 2, 0, std::ptr::from_ref(&time) as i64);
+    }
+    window.is_live()
 }
 
-unsafe extern "C" fn study_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let study = active_study();
-    lp;
-    if msg == 272u32 {
-        study.bar.set(h);
-        study.filling.set(true);
-        SetWindowLongPtrW(h, -12i32, SUN_STUDY as i64);
-        let mode: *mut c_void = GetDlgItem(h, 10);
-        ((SendMessageW(mode, 323u32, 0u64, wide_ptr!("Sunrise to sunset") as i64) as u32) as i32);
-        ((SendMessageW(mode, 323u32, 0u64, wide_ptr!("Year") as i64) as u32) as i32);
-        ((SendMessageW(mode, 334u32, 0u64, 0i64) as u32) as i32);
-        let mut t: _SYSTEMTIME = _SYSTEMTIME::default();
-        if let Some((y, m, d)) = study.calendar() {
-            t.wYear = y as u16;
-            t.wMonth = m as u16;
-            t.wDay = d as u16;
-        } else {
-            GetLocalTime(&raw mut t);
-        }
-        t.wHour = (study.minutes.get() / 60) as u16;
-        t.wMinute = (study.minutes.get() % 60) as u16;
-        SendDlgItemMessageW(
-            h,
-            11,
-            (4096 + 50) as u32,
-            0u64,
-            wide_ptr!("yyyy-MM-dd") as i64,
-        );
-        SendDlgItemMessageW(
-            h,
-            12,
-            (4096 + 50) as u32,
-            0u64,
-            (if units(plan()) >= MM {
-                wide_ptr!("HH:mm")
-            } else {
-                wide_ptr!("h:mm tt")
-            }) as i64,
-        );
-        SendDlgItemMessageW(h, 11, (4096 + 2) as u32, 0u64, &raw mut t as i64);
-        SendDlgItemMessageW(h, 12, (4096 + 2) as u32, 0u64, &raw mut t as i64);
-        CheckDlgButton(
-            h,
-            14,
-            (if (study.loop_.get() as i32) != 0 {
-                1
-            } else {
-                0
-            }) as u32,
-        );
-        switch_period(h, false);
-        return 0i64;
+/// # Safety
+/// For a WM_NOTIFY from a standard picker, lp must point to the
+/// notification Windows supplied for the duration of this message.
+unsafe fn picker_change(window: DialogWindow<'_>, wp: u64, lp: i64) -> Option<_SYSTEMTIME> {
+    let picker = study_picker(window, i32::try_from(wp).ok()?)?;
+    let header = unsafe { (lp as *const tagNMHDR).as_ref() }?;
+    if header.hwndFrom != picker || header.idFrom != wp || header.code != (-759i32 as u32) {
+        return None;
     }
-    if msg == 130u32 && h == study.bar.get() {
-        if !app().main.get().is_null() {
-            KillTimer(app().main.get(), 6u64);
-        }
-        STUDY.take();
-        return 0i64;
-    }
-    if (study.filling.get() as i32) != 0 || study.bar.get() != h || study.sun().is_null() {
-        return 0i64;
-    }
-    if msg == 276u32 && (lp as *mut c_void) == GetDlgItem(h, 16) {
-        pause_study();
-        study.position.set(clamp(
-            SendDlgItemMessageW(h, 16, 1024u32, 0u64, 0i64) as f64,
-            study.first.get(),
-            study.last.get(),
-        ));
-        show_time();
-        return 1i64;
-    }
-    if msg == 78u32 && lp != 0 && (*(lp as *mut tagNMHDR)).code == (-759i32 as u32) {
-        let e: *mut tagNMDATETIMECHANGE = lp as *mut tagNMDATETIMECHANGE;
-        if (*e).dwFlags != 0u32 {
-            return 0i64;
-        }
-        if wp == 11u64 && !study.year.get() {
-            let time = (*e).st;
-            let date = format!("{:04}-{:02}-{:02}", time.wYear, time.wMonth, time.wDay);
-            let mut bytes = [0i8; 16];
-            for (slot, byte) in bytes[..15].iter_mut().zip(date.bytes()) {
-                *slot = byte as i8;
-            }
-            study.date.set(bytes);
-            study_range(false, false);
-        } else if wp == 12u64 && (study.year.get() as i32) != 0 {
-            study
-                .minutes
-                .set(((*e).st.wHour as i32) * 60 + ((*e).st.wMinute as i32));
-            setnum(
-                study.sun(),
-                c"minutes".as_ptr().cast_mut(),
-                study.minutes.get() as f64,
-            );
-        }
-        show_time();
-        return 1i64;
-    }
-    if msg == 16u32 || (msg == 273u32 && (((wp & 65535u64) as u16) as i32) == 2) {
-        solar_stop();
-        return 1i64;
-    }
-    if msg != 273u32 {
-        return 0i64;
-    }
-    let cmd: i32 = ((wp & 65535u64) as u16) as i32;
-    let event: i32 = (((wp >> 16) & 65535u64) as u16) as i32;
-    if cmd == 10 && event == 1 {
-        switch_period(
-            h,
-            ((SendMessageW(GetDlgItem(h, 10), 327u32, 0u64, 0i64) as u32) as i32) == 1,
-        );
-        arrange_windows();
-    } else if cmd == 13 && event == 1 {
-        let i: i32 = (SendMessageW(GetDlgItem(h, 13), 327u32, 0u64, 0i64) as u32) as i32;
-        if (i >= 0
-            && i < (if (study.year.get() as i32) != 0 {
-                ((size_of::<[i32; 4]>() / size_of::<i32>()) as i32)
-            } else {
-                ((size_of::<[i32; 5]>() / size_of::<i32>()) as i32)
-            }))
+    // SAFETY: only DTN_DATETIMECHANGE from the matching control includes
+    // this payload. Copy the value before any further message can run.
+    let change = unsafe { (lp as *const tagNMDATETIMECHANGE).read() };
+    (change.dwFlags == 0).then_some(change.st)
+}
+
+impl Study {
+    /// # Safety
+    /// Called with the live drawing and this study's bound control strip.
+    unsafe fn switch_period(&self, window: DialogWindow<'_>, year: bool) {
+        let choices = speeds(year);
+        if window
+            .combo(13, choices.iter().map(|&(_, label)| label), 2)
+            .is_none()
         {
-            study.speed.set(
-                (if (study.year.get() as i32) != 0 {
-                    YEAR_SPEED[i as usize]
+            return;
+        }
+        let mut t = self.timing.get();
+        t.speed = f64::from(choices[2].0);
+        self.timing.set(t);
+        for (id, visible) in [(11, !year), (12, year)] {
+            if let Some(control) = study_picker(window, id) {
+                unsafe {
+                    ShowWindow(control, if visible { 5 } else { 0 });
+                }
+            }
+        }
+        if !window.is_live() || !self.current() {
+            return;
+        }
+        self.set_period(unsafe { PlanRef::from_raw(plan()) }.settings(), year, true);
+        self.adjust_slider(window);
+        unsafe {
+            self.show();
+        }
+    }
+    /// # Safety
+    /// Only during initialization of a live study window.
+    unsafe fn initialize(&self, window: DialogWindow<'_>) {
+        unsafe {
+            SetWindowLongPtrW(window.handle, -12, i64::from(SUN_STUDY));
+        }
+        if window
+            .combo(
+                10,
+                [
+                    wide_str!("Sunrise to sunset").as_slice(),
+                    wide_str!("Year").as_slice(),
+                ],
+                0,
+            )
+            .is_none()
+        {
+            return;
+        }
+        let t = self.timing.get();
+        let (y, m, d) = t.date;
+        let time = _SYSTEMTIME {
+            wYear: y as u16,
+            wMonth: m as u16,
+            wDay: d as u16,
+            wHour: (t.minutes / 60) as u16,
+            wMinute: (t.minutes % 60) as u16,
+            ..Default::default()
+        };
+        let metric = plan_units(unsafe { PlanRef::from_raw(plan()) }) >= MM;
+        if !configure_picker(window, 11, wide_str!("yyyy-MM-dd"), time)
+            || !configure_picker(
+                window,
+                12,
+                if metric {
+                    wide_str!("HH:mm")
                 } else {
-                    DAY_SPEED[i as usize]
-                }) as f64,
-            );
+                    wide_str!("h:mm tt")
+                },
+                time,
+            )
+        {
+            return;
         }
-    } else if cmd == 14 && event == 0 {
-        study.loop_.set(IsDlgButtonChecked(h, 14) == 1u32);
-    } else if cmd == 17 && event == 0 {
-        if study.playing.get() {
-            pause_study();
-        } else if !play_study(GetTickCount64()) {
-            notice(wide_ptr!("Could not resume the sun study."));
+        window.check(14, t.repeat);
+        unsafe {
+            self.switch_period(window, false);
         }
-        show_time();
-    } else if cmd == 18 && event == 0 {
-        keep_study_time();
-    } else if cmd == 19 && event == 0 {
-        export_study();
-    } else {
-        return 0i64;
     }
-    return 1i64;
+
+    /// # Safety
+    /// Apply to the active drawing. Release the clock and drawing borrows
+    /// before committing, since the commit can open another window.
+    unsafe fn keep_time(&self) {
+        if !self.current() {
+            return;
+        }
+        self.pause();
+        {
+            let held = self.clock.borrow();
+            let clock = held.view();
+            let mut sun = unsafe { PlanEdit::from_raw(plan()) }
+                .into_field(c"settings")
+                .into_field(c"sun");
+            sun.set_text(c"date", clock.text(c"date"));
+            sun.set_number(c"minutes", clock.num(c"minutes"));
+            sun.set_flag(c"auto", true);
+        }
+        unsafe {
+            changed(true);
+            self.show();
+        }
+    }
+
+    /// # Safety
+    /// The registered modeless dialog supplies the message and data.
+    unsafe fn message(&self, window: DialogWindow<'_>, msg: u32, wp: u64, lp: i64) -> i64 {
+        if msg == 130 {
+            self.detach();
+            return 0;
+        }
+        if !self.current() || !window.is_live() {
+            return 0;
+        }
+        let cmd = (wp & 0xffff) as i32;
+        let event = ((wp >> 16) & 0xffff) as i32;
+        if msg == 16 || (msg == 273 && cmd == 2) {
+            unsafe {
+                solar_stop();
+            }
+            return 1;
+        }
+        if self.dispatching.get() {
+            return 0;
+        }
+        let _dispatch = TemporaryCell::new(&self.dispatching, true);
+        match msg {
+            272 => {
+                unsafe {
+                    self.initialize(window);
+                }
+                return 0;
+            }
+            276 => {
+                let Some(position) =
+                    Self::slider(window).and_then(|slider| slider.position_from(lp))
+                else {
+                    return 0;
+                };
+                self.pause();
+                let mut t = self.timing.get();
+                t.position = clamp(f64::from(position), t.first, t.last);
+                self.timing.set(t);
+                unsafe {
+                    self.show();
+                }
+            }
+            78 => {
+                let Some(time) = (unsafe { picker_change(window, wp, lp) }) else {
+                    return 0;
+                };
+                let mut t = self.timing.get();
+                if !t.pick(wp, time) {
+                    return 0;
+                }
+                self.timing.set(t);
+                if t.year {
+                    self.set_minutes(t.minutes);
+                } else {
+                    self.set_period(
+                        unsafe { PlanRef::from_raw(plan()) }.settings(),
+                        false,
+                        false,
+                    );
+                    self.adjust_slider(window);
+                }
+                unsafe {
+                    self.show();
+                }
+            }
+            273 => match (cmd, event) {
+                (10, 1) => {
+                    let Some(selected) = window.combo_index(10) else {
+                        return 0;
+                    };
+                    unsafe {
+                        self.switch_period(window, selected == 1);
+                    }
+                    if self.current() {
+                        unsafe {
+                            arrange_windows();
+                        }
+                    }
+                }
+                (13, 1) => {
+                    let mut t = self.timing.get();
+                    let speed = window
+                        .combo_index(13)
+                        .and_then(|i| speeds(t.year).get(i as usize));
+                    if let Some(&(value, _)) = speed {
+                        t.speed = f64::from(value);
+                        self.timing.set(t);
+                    }
+                }
+                (14, 0) => {
+                    let mut t = self.timing.get();
+                    t.repeat = window.checked(14);
+                    self.timing.set(t);
+                }
+                (17, 0) => {
+                    if self.playing() {
+                        self.pause();
+                    } else if !unsafe { self.play(GetTickCount64()) } && self.current() {
+                        unsafe {
+                            notice(wide_ptr!("Could not resume the sun study."));
+                        }
+                    }
+                    unsafe {
+                        self.show();
+                    }
+                }
+                (18, 0) => unsafe { self.keep_time() },
+                (19, 0) => unsafe { export_study() },
+                _ => return 0,
+            },
+            _ => return 0,
+        }
+        1
+    }
 }
 
+/// # Safety
+/// Requires the live main window and the active editor drawing.
 unsafe fn study_dialog() {
-    if solar_stop() {
+    if unsafe { solar_stop() } {
         return;
     }
+    let Some(mark) = DrawingMark::capture() else {
+        return;
+    };
     if app().view.get() == PLAN_VIEW {
-        show_view(ORBIT_VIEW);
+        unsafe {
+            show_view(ORBIT_VIEW);
+        }
     }
+    if !mark.current() || study_running() {
+        return;
+    }
+    let source = unsafe { PlanRef::from_raw(plan()) }
+        .settings()
+        .field(c"sun")
+        .as_ptr()
+        .cast_mut();
     if app().view.get() == PLAN_VIEW
-        || !solar_begin(
-            get(settings(plan()), c"sun".as_ptr().cast_mut()),
-            false,
-            60.0f64,
-            true,
-            GetTickCount64(),
-        )
+        || !unsafe { solar_begin(source, false, 60., true, GetTickCount64()) }
     {
-        notice(wide_ptr!("Could not start the sun study."));
+        if !study_running() && mark.current() {
+            unsafe {
+                notice(wide_ptr!("Could not start the sun study."));
+            }
+        }
         return;
     }
-    let h: *mut c_void = CreateDialogParamW(
-        app().instance.get(),
-        (234u16 as u64) as *mut u16,
-        app().main.get(),
-        study_proc,
-        0i64,
-    );
-    if h.is_null() {
-        solar_stop();
-        notice(wide_ptr!("Could not open the sun study controls."));
+    let Some(study) = active_study() else {
+        return;
+    };
+    let weak = Rc::downgrade(&study);
+    let dialog = ModelessDialog::new(234, move |window, msg, wp, lp| {
+        let Some(target) = weak.upgrade() else {
+            return 0;
+        };
+        // SAFETY: only the registered window can dispatch here.
+        unsafe { target.message(window, msg, wp, lp) }
+    });
+    let opened = dialog.is_some_and(|bar| study.bar.set(bar).is_ok())
+        && study
+            .bar
+            .get()
+            .is_some_and(|bar| unsafe { bar.open(app().main.get()) });
+    if !study.current() {
         return;
     }
-    arrange_windows();
-    ShowWindow(h, 4);
-    update_ui();
+    if !opened {
+        unsafe {
+            solar_stop();
+            notice(wide_ptr!("Could not open the sun study controls."));
+        }
+        return;
+    }
+    unsafe {
+        arrange_windows();
+    }
+    if let Some(window) = study.window() {
+        unsafe {
+            ShowWindow(window.handle, 4);
+            update_ui();
+        }
+    }
 }
 
 unsafe fn hourly_path(
@@ -2810,31 +3059,15 @@ unsafe fn sheet_header(s: *mut ShadowSheet, sun: *mut Json) -> bool {
     return true;
 }
 
-unsafe fn hour_label(time: i32, out: *mut u16) {
-    let hour: i32 = time / 60;
-    if units(plan()) >= MM {
-        swprintf(out, 32usize, wide_ptr!("%02d:%02d"), hour, time % 60);
-    } else {
-        swprintf(
-            out,
-            32usize,
-            wide_ptr!("%d:%02d %ls"),
-            if (hour % 12) != 0 { (hour % 12) } else { 12 },
-            time % 60,
-            if hour >= 12 {
-                wide_ptr!("PM")
-            } else {
-                wide_ptr!("AM")
-            },
-        );
-    }
-}
-
 unsafe fn sheet_frame(s: *mut ShadowSheet) -> bool {
-    let study = active_study();
+    let Some(study) = active_study() else {
+        return false;
+    };
     let i: i32 = (*s).done;
     let time: i32 = (*s).times[i as usize];
-    setnum(study.sun(), c"minutes".as_ptr().cast_mut(), time as f64);
+    if !study.set_minutes(time) {
+        return false;
+    }
     if !(*s).files[0].is_null() {
         return save_frame(s);
     }
@@ -2852,7 +3085,10 @@ unsafe fn sheet_frame(s: *mut ShadowSheet) -> bool {
     FrameRect((*s).dc, &raw mut r, (*s).border);
     if (*s).labels {
         let mut label: [u16; 32] = [0; 32];
-        hour_label(time, &raw mut label as *mut u16);
+        append_wide(
+            &mut label,
+            &hour_text(time, plan_units(PlanRef::from_raw(plan())) >= MM),
+        );
         let previous: *mut c_void = SelectObject((*s).dc, (*s).label);
         let mut size: tagSIZE = tagSIZE::default();
         GetTextExtentPoint32W(
@@ -2920,7 +3156,13 @@ unsafe extern "C" fn sheet_progress(h: *mut c_void, msg: u32, wp: u64, lp: i64) 
     if msg == 275u32 && wp == 1u64 && (*s).done < (*s).count {
         let mut label: [u16; 32] = [0; 32];
         let mut title: [u16; 96] = [0; 96];
-        hour_label((*s).times[(*s).done as usize], &raw mut label as *mut u16);
+        append_wide(
+            &mut label,
+            &hour_text(
+                (*s).times[(*s).done as usize],
+                plan_units(PlanRef::from_raw(plan())) >= MM,
+            ),
+        );
         swprintf(
             &raw mut title as *mut u16,
             (((size_of::<[u16; 96]>() / size_of::<u16>()) as i32) as usize),
@@ -2956,8 +3198,7 @@ unsafe fn render_study(
     labels: bool,
     separate: bool,
 ) -> bool {
-    let study = active_study();
-    if (!study.sun().is_null()
+    if (study_running()
         || path.is_null()
         || (*path) == 0
         || calendar(PlanRef::from_raw(sun)).is_none()
@@ -3000,8 +3241,8 @@ unsafe fn render_study(
     let Some(next) = Study::from_sun(PlanRef::from_raw(sun)) else {
         return false;
     };
-    setbool(next.sun(), c"auto".as_ptr().cast_mut(), true);
-    STUDY.set(Rc::new(next));
+    let next = Rc::new(next);
+    STUDY.set(Some(next.clone()));
     let mut ok: bool = sheet_header(&raw mut s, sun);
     if (ok as i32) != 0 && !app().main.get().is_null() {
         ok = native_dialog(
@@ -3044,7 +3285,9 @@ unsafe fn render_study(
     if !s.border.is_null() {
         DeleteObject(s.border);
     }
-    solar_stop();
+    if next.current() {
+        solar_stop();
+    }
     return (ok as i32) != 0 || (s.cancelled as i32) != 0;
 }
 
@@ -3245,24 +3488,47 @@ unsafe fn save_study_images(current: *mut Json) {
     drop(sun);
 }
 
+/// # Safety
+/// Export on the editor thread. A save dialog can replace the drawing,
+/// close the control strip or start playback with a new clock.
 unsafe fn export_study() {
-    let study = active_study();
-    if study.bar.get().is_null() {
-        solar_stop();
-        save_study_images(null_mut::<Json>());
+    let Some(mark) = DrawingMark::capture() else {
+        return;
+    };
+    let Some(study) = active_study().filter(|s| s.window().is_some()) else {
+        unsafe {
+            solar_stop();
+        }
+        if mark.current() && !study_running() {
+            unsafe {
+                save_study_images(null_mut());
+            }
+        }
+        return;
+    };
+    let Some(mut clock) = study.snapshot() else {
+        return;
+    };
+    let resume = study.playing();
+    if !study.detach() {
         return;
     }
-    let resume: bool = study.playing.get();
-    pause_study();
-    {
-        let held = SuspendedStudy(STUDY.take());
-        save_study_images(held.0.sun());
+    unsafe {
+        save_study_images(clock.as_mut_ptr());
     }
+    if !mark.current() || study_running() || study.window().is_none() {
+        return;
+    }
+    STUDY.set(Some(study.clone()));
     if resume {
-        play_study(GetTickCount64());
+        unsafe {
+            study.play(GetTickCount64());
+        }
     }
-    show_time();
-    update_ui();
+    unsafe {
+        study.show();
+        update_ui();
+    }
 }
 
 #[no_mangle]
@@ -3597,6 +3863,97 @@ pub unsafe extern "C" fn solar_command(cmd: i32) -> bool {
 #[cfg(test)]
 mod calendar_tests {
     use super::*;
+    #[test]
+    fn study_clock_keeps_typed_picker_state_and_handles_leap_years() {
+        let original = json::Owned::from_bytes(br#"{"date":"2024-02-29","minutes":801}"#).unwrap();
+        let study = Study::from_sun(original.view()).unwrap();
+        study.set_period(PlanRef::empty(), true, true);
+        let mut timing = study.timing.get();
+        assert_eq!(
+            (timing.first, timing.position, timing.last),
+            (0., 59., 365.)
+        );
+        assert!(!timing.pick(
+            12,
+            _SYSTEMTIME {
+                wHour: 24,
+                ..Default::default()
+            }
+        ));
+        assert!(!timing.pick(11, _SYSTEMTIME::default()));
+        assert_eq!(timing.minutes, 801);
+        timing.repeat = false;
+        timing.speed = 7.;
+        timing.previous = 100;
+        assert_eq!(timing.advance(600_000, true), Tick::Wait);
+        assert_eq!(timing.advance(600_000, false), Tick::Show);
+        assert_eq!(timing.position, 59.);
+        assert_eq!(timing.advance(700_000, false), Tick::End);
+        assert_eq!(timing.position, 365.);
+        study.timing.set(timing);
+        study.caption(PlanRef::empty());
+        let mut snapshot = study.snapshot().unwrap();
+        assert!(snapshot.view().is(c"date", c"2024-12-31"));
+        snapshot.edit().set_number(c"minutes", 5.);
+        assert_eq!(study.snapshot().unwrap().view().num(c"minutes"), 801.);
+        assert!(original.view().is(c"date", c"2024-02-29"));
+        assert!(!original.view().has(c"auto"));
+        timing.year = false;
+        assert!(!timing.pick(
+            11,
+            _SYSTEMTIME {
+                wYear: 2025,
+                wMonth: 2,
+                wDay: 29,
+                ..Default::default()
+            }
+        ));
+        assert_eq!(timing.date, (2024, 2, 29));
+    }
+
+    #[test]
+    fn closing_an_old_study_cannot_detach_its_replacement() {
+        let sun = json::Owned::from_bytes(br#"{"date":"2024-02-29","minutes":801}"#).unwrap();
+        let old = Rc::new(Study::from_sun(sun.view()).unwrap());
+        let new = Rc::new(Study::from_sun(sun.view()).unwrap());
+        STUDY.set(Some(old.clone()));
+        assert!(old.detach());
+        STUDY.set(Some(new.clone()));
+        assert!(!old.detach());
+        assert!(new.current());
+        {
+            let _edit = new.clock.borrow_mut();
+            assert!(study_time().is_null());
+            assert!(new.snapshot().is_none());
+        }
+        assert!(!study_time().is_null());
+        assert!(
+            std::thread::spawn(|| study_time().is_null() && !study_running())
+                .join()
+                .unwrap()
+        );
+        assert!(new.detach());
+        assert!(study_time().is_null());
+    }
+
+    #[test]
+    fn study_strip_wraps_and_time_uses_the_drawing_units() {
+        let (controls, short) = study_layout(800, false);
+        let (narrow, tall) = study_layout(240, true);
+        assert!(tall > short);
+        assert_eq!((controls[1].0, narrow[1].0), (11, 12));
+        assert_eq!((controls[0].1.top, controls[5].1.top), (3, 23));
+        for span in [1, 5, 400, 1000, i32::MAX] {
+            assert!(study_layout(span, false)
+                .0
+                .iter()
+                .all(|(_, r)| r.right > r.left && r.bottom > r.top));
+        }
+        assert_eq!(hour_text(0, false), "12:00 AM");
+        assert_eq!(hour_text(720, false), "12:00 PM");
+        assert_eq!(hour_text(1439, true), "23:59");
+    }
+
     #[test]
     fn dates_are_complete_and_include_only_real_days() {
         assert_eq!(parse_day(b"2000-02-29"), Some((2000, 2, 29)));

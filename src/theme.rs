@@ -1096,7 +1096,7 @@ mod dialogs {
     impl Drop for Registration {
         fn drop(&mut self) {
             self.0.binding.set(Binding::Closed);
-            STACK.with_borrow_mut(|stack| stack.retain(|d| !Rc::ptr_eq(d, &self.0)));
+            let _ = STACK.try_with(|stack| stack.borrow_mut().retain(|d| !Rc::ptr_eq(d, &self.0)));
         }
     }
 
@@ -1165,6 +1165,119 @@ mod dialogs {
                 0
             }
         }
+    }
+
+    /// A modeless control strip lives beyond CreateDialogParamW. Keep the
+    /// registration with its owner and pin the callback during dispatch.
+    /// Capture a Weak handle when the owner also needs to reach this window.
+    pub(crate) struct ModelessDialog {
+        registration: Registration,
+        closing: Cell<bool>,
+    }
+
+    impl ModelessDialog {
+        pub(crate) fn new(
+            resource: u16,
+            handler: impl Fn(DialogWindow<'_>, u32, u64, i64) -> i64 + 'static,
+        ) -> Option<Self> {
+            if !on_editor_thread() {
+                return None;
+            }
+            Some(Self {
+                registration: Registration::register(
+                    Handler::Owned(Box::new(handler)),
+                    0,
+                    i32::from(resource),
+                )?,
+                closing: Cell::new(false),
+            })
+        }
+
+        /// # Safety
+        /// Use a live editor owner and the resource expected by the handler.
+        /// The resource and callback must support modeless dispatch.
+        pub(crate) unsafe fn open(&self, owner: *mut c_void) -> bool {
+            let d = &self.registration.0;
+            if d.binding.get() != Binding::Pending {
+                return false;
+            }
+            // SAFETY: only the single-use ticket crosses into Windows.
+            let h = unsafe {
+                CreateDialogParamW(
+                    app().instance.get(),
+                    d.resource as usize as *mut u16,
+                    owner,
+                    route_modeless,
+                    d.ticket,
+                )
+            };
+            if h.is_null() {
+                d.binding.set(Binding::Closed);
+                return false;
+            }
+            self.window().is_some_and(|w| w.handle == h)
+        }
+
+        pub(crate) fn window(&self) -> Option<DialogWindow<'_>> {
+            let binding = &self.registration.0.binding;
+            let Binding::Open(handle) = binding.get() else {
+                return None;
+            };
+            Some(DialogWindow { handle, binding })
+        }
+
+        pub(crate) fn close(&self) {
+            let Some(window) = self.window() else {
+                return;
+            };
+            if self.closing.replace(true) {
+                return;
+            }
+            // SAFETY: only the creating thread can hold the registration.
+            // WM_NCDESTROY retires this binding before its callback runs.
+            unsafe {
+                DestroyWindow(window.handle);
+            }
+            self.closing.set(false);
+        }
+    }
+
+    impl Drop for ModelessDialog {
+        fn drop(&mut self) {
+            // At thread exit the window manager retires this thread's
+            // windows. Never dispatch back into a destroyed TLS registry.
+            if STACK.try_with(|_| ()).is_ok() {
+                self.close();
+            }
+        }
+    }
+
+    unsafe extern "C" fn route_modeless(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
+        let Some(d) = lookup(h, msg, lp) else {
+            return 0;
+        };
+        // SAFETY: Windows supplies the message. No registry borrow crosses
+        // the call. Child strips keep their resource layout and positioning.
+        unsafe { d.dispatch(h, msg, wp, if msg == 272 { d.arg } else { lp }) }
+    }
+
+    #[test]
+    fn modeless_window_loses_its_binding_before_a_handle_can_be_reused() {
+        with_test_editor(|| {
+            let h = std::ptr::dangling_mut::<u8>().cast();
+            let first = ModelessDialog::new(234, |_, _, _, _| 0).unwrap();
+            assert!(first.window().is_none());
+            let held = lookup(h, 272, first.registration.0.ticket).unwrap();
+            let old = first.window().unwrap();
+            assert!(old.is_live());
+            lookup(h, 130, 0).unwrap();
+            let second = ModelessDialog::new(234, |_, _, _, _| 0).unwrap();
+            lookup(h, 272, second.registration.0.ticket).unwrap();
+            assert!(second.window().unwrap().is_live());
+            assert!(!old.is_live());
+            assert!(first.window().is_none() && held.binding.get() == Binding::Closed);
+            lookup(h, 130, 0).unwrap();
+        });
     }
 
     /// # Safety
@@ -1323,7 +1436,7 @@ mod dialogs {
     }
 }
 pub use dialogs::native_dialog;
-pub(crate) use dialogs::{run_dialog, run_form, DialogWindow};
+pub(crate) use dialogs::{run_dialog, run_form, DialogWindow, ModelessDialog};
 
 // List views use a writable pointer type for both read and write messages.
 // Insert and set messages only read the string until SendMessageW returns.
@@ -2102,6 +2215,15 @@ impl<'a> DialogSlider<'a> {
             // SAFETY: TBM_SETTICFREQ takes a scalar frequency.
             unsafe {
                 SendMessageW(self.bar, 1024 + 20, u64::from(ticks), 0);
+            }
+        }
+    }
+
+    pub(crate) fn page_size(self, step: u16) {
+        if self.live() {
+            // SAFETY: TBM_SETPAGESIZE receives a scalar step in LPARAM.
+            unsafe {
+                SendMessageW(self.bar, 1024 + 21, 0, i64::from(step));
             }
         }
     }
