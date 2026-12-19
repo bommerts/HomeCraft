@@ -1473,11 +1473,11 @@ unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
                                 if (*replacement) != 0 {
                                     setstr(a, key, replacement);
                                 } else {
-                                    dim_set_option(
-                                        o,
-                                        c"anchors".as_ptr().cast_mut(),
+                                    set_dimension_option(
+                                        &mut PlanEdit::from_raw(o),
+                                        c"anchors",
                                         j,
-                                        null_mut::<Json>(),
+                                        None,
                                     );
                                 }
                             }

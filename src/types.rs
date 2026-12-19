@@ -2409,12 +2409,15 @@ pub unsafe fn count(j: *mut Json) -> i32 {
     }
 }
 
+/// # Safety
+/// A non-null tree must be readable. The returned child belongs to the
+/// tree and is invalidated by any edit that removes or replaces it.
 #[inline]
 pub unsafe fn at(j: *mut Json, index: i32) -> *mut Json {
-    if index < 0 || index >= count(j) {
-        return null_mut();
-    }
-    *(*j).child.add(index as usize)
+    unsafe { PlanRef::from_raw(j) }
+        .at(index)
+        .as_ptr()
+        .cast_mut()
 }
 
 #[inline]

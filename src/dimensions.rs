@@ -60,55 +60,71 @@ pub unsafe extern "C" fn dim_set_point(d: *mut Json, i: i32, p: V) {
     set_position(&mut PlanEdit::from_raw(d), i, p)
 }
 
-unsafe fn slots(d: *mut Json, key: *mut i8, n: i32) -> *mut Json {
-    let mut a: *mut Json = ensure(d, key, ARRAY);
-    if a.is_null() {
-        a = put(d, key, node(ARRAY));
+/// The first and last slots follow the endpoints. A new middle point goes
+/// just before the last slot in every parallel array.
+fn fit_slots<'a>(d: &'a mut PlanEdit<'_>, key: &std::ffi::CStr, n: i32) -> Option<PlanEdit<'a>> {
+    if !(2..=DIM_MAX_POINTS).contains(&n) || d.view().kind() != OBJECT {
+        return None;
     }
-    while count(a) < n {
-        push(a, node(NIL));
+    let mut list = d.require_array(key);
+    while list.view().count() < n {
+        if !list.append_owned(json::Owned::nil()) {
+            return None;
+        }
     }
-    while count(a) > n {
-        remove_at(a, count(a) - 1);
+    while list.view().count() > n {
+        list.remove(list.view().count() - 1);
     }
-    return a;
+    Some(list)
 }
 
+pub(crate) fn set_dimension_option(
+    d: &mut PlanEdit<'_>,
+    key: &std::ffi::CStr,
+    index: i32,
+    value: Option<json::Owned>,
+) {
+    let count = point_count(d.view());
+    let clearing = value.is_none();
+    if !(0..count).contains(&index) || (clearing && d.view().field(key).is_null()) {
+        return;
+    }
+    let Some(mut list) = fit_slots(d, key, count) else {
+        return;
+    };
+    list.exchange(index, value.unwrap_or_else(json::Owned::nil));
+    if clearing && !list.view().children().any(|v| v.kind() == OBJECT) {
+        d.unset(key);
+    }
+}
+
+/// # Safety
+/// The caller lends a writable dimension and a terminated option name.
+/// A non-null value is a detached tree, consumed even on invalid input.
 #[no_mangle]
 pub unsafe extern "C" fn dim_set_option(d: *mut Json, key: *mut i8, i: i32, owned: *mut Json) {
-    let n: i32 = dim_count(d);
-    if i < 0 || i >= n || n > DIM_MAX_POINTS {
-        drop(owned);
+    let value = unsafe { json::Owned::take_root(owned) };
+    if key.is_null() {
         return;
     }
-    if owned.is_null() && get(d, key).is_null() {
-        return;
-    }
-    let a: *mut Json = slots(d, key, n);
-    drop(at(a, i));
-    (*(*a).child.offset(i as isize)) = if !owned.is_null() { owned } else { node(NIL) };
-    if owned.is_null() {
-        {
-            let mut k: i32 = 0;
-            while k < count(a) {
-                if (*at(a, k)).kind == OBJECT {
-                    return;
-                }
-                k += 1;
-            }
-        }
-        unset(d, key);
-    }
+    // SAFETY: copy the key before replacing a field which may own the name.
+    let key = unsafe { std::ffi::CStr::from_ptr(key) }.to_owned();
+    set_dimension_option(&mut unsafe { PlanEdit::from_raw(d) }, &key, i, value);
 }
 
+pub(crate) fn dimension_extension<'a>(d: &'a mut PlanEdit<'_>, i: i32) -> PlanEdit<'a> {
+    if d.view().field(c"exts").at(i).kind() != OBJECT {
+        set_dimension_option(d, c"exts", i, Some(json::Owned::empty_object()));
+    }
+    d.field(c"exts").into_at(i)
+}
+
+/// # Safety
+/// Supply an editable dimension. The returned extension is borrowed from
+/// it and is invalid after a replacement or removal.
 #[no_mangle]
 pub unsafe extern "C" fn dim_extension(d: *mut Json, i: i32) -> *mut Json {
-    let mut e: *mut Json = at(get(d, c"exts".as_ptr().cast_mut()), i);
-    if e.is_null() || (*e).kind != OBJECT {
-        dim_set_option(d, c"exts".as_ptr().cast_mut(), i, node(OBJECT));
-        e = at(get(d, c"exts".as_ptr().cast_mut()), i);
-    }
-    return e;
+    dimension_extension(&mut unsafe { PlanEdit::from_raw(d) }, i).as_mut_ptr()
 }
 
 pub(crate) fn dimension_axis(d: PlanRef<'_>) -> V {
@@ -149,44 +165,45 @@ pub unsafe extern "C" fn dim_fix_axis(d: *mut Json) {
     fix_axis(&mut PlanEdit::from_raw(d))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dim_insert(d: *mut Json, q: V, anchor: *mut Json) -> i32 {
-    let n: i32 = dim_count(d);
+pub(crate) fn insert_dimension_point(
+    d: &mut PlanEdit<'_>,
+    q: V,
+    mut anchor: Option<json::Owned>,
+) -> Option<i32> {
+    let n = point_count(d.view());
     if n >= DIM_MAX_POINTS
-        || (is(
-            d,
-            c"kind".as_ptr().cast_mut(),
-            c"angular".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
+        || d.view().kind() != OBJECT
+        || d.view().is(c"kind", c"angular")
+        || !matches!(d.view().field(c"mid").kind(), NIL | ARRAY)
     {
-        return -1i32;
+        return None;
     }
-    dim_fix_axis(d);
-    let mut keys: [*mut i8; 2] = [c"anchors".as_ptr().cast_mut(), c"exts".as_ptr().cast_mut()];
-    {
-        let mut k: i32 = 0;
-        'cycle1: while k < 2 {
-            {
-                if get(d, keys[k as usize]).is_null() && (k != 0 || anchor.is_null()) {
-                    {
-                        k += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let a: *mut Json = slots(d, keys[k as usize], n);
-                push(a, at(a, n - 1));
-                (*(*a).child.offset((n - 1) as isize)) = if k == 0 && !anchor.is_null() {
-                    copy(anchor)
-                } else {
-                    node(NIL)
-                };
-            }
-            k += 1;
+    fix_axis(d);
+    for key in [c"anchors", c"exts"] {
+        let value = if key == c"anchors" {
+            anchor.take()
+        } else {
+            None
+        };
+        if value.is_none() && d.view().field(key).is_null() {
+            continue;
+        }
+        let mut list = fit_slots(d, key, n)?;
+        if !list.insert_owned(n - 1, value.unwrap_or_else(json::Owned::nil)) {
+            return None;
         }
     }
-    push(ensure(d, c"mid".as_ptr().cast_mut(), ARRAY), point(q));
-    return n - 1;
+    d.require_array(c"mid").append_object().set_xy(q);
+    Some(n - 1)
+}
+
+/// # Safety
+/// The dimension is exclusively editable. The optional anchor is borrowed
+/// only long enough to make a detached copy, even if it belongs to d.
+#[no_mangle]
+pub unsafe extern "C" fn dim_insert(d: *mut Json, q: V, anchor: *mut Json) -> i32 {
+    let value = unsafe { PlanRef::from_raw(anchor) }.duplicate();
+    insert_dimension_point(&mut unsafe { PlanEdit::from_raw(d) }, q, value).unwrap_or(-1)
 }
 
 fn remove_position(d: &mut PlanEdit<'_>, index: i32) -> bool {
@@ -1329,6 +1346,59 @@ pub unsafe extern "C" fn dim_bounds(p: *mut Json, d: *mut Json) -> Bounds {
 #[cfg(test)]
 mod point_tests {
     use super::*;
+    #[test]
+    fn inserting_a_middle_point_keeps_the_last_anchor_and_extension_together() {
+        let mut d = json::Owned::from_bytes(
+            br#"{"a":{"x":0,"y":0},"b":{"x":20,"y":0},
+            "anchors":[{"id":"left"},{"id":"right"}],"exts":[null,{"center":true}]}"#,
+        )
+        .unwrap();
+        let last = d.view().field(c"anchors").at(1).as_ptr();
+        let anchor = json::Owned::from_bytes(br#"{"id":"middle"}"#);
+        assert_eq!(
+            insert_dimension_point(&mut d.edit(), v(10., 0.), anchor),
+            Some(1)
+        );
+        assert_eq!(point_count(d.view()), 3);
+        assert_eq!(d.view().field(c"anchors").at(1).id(), c"middle");
+        assert_eq!(d.view().field(c"anchors").at(2).as_ptr(), last);
+        assert_eq!(d.view().field(c"exts").at(1).kind(), NIL);
+        assert!(d.view().field(c"exts").at(2).flag(c"center"));
+        assert!(remove_position(&mut d.edit(), 1));
+        assert_eq!(d.view().field(c"anchors").at(1).as_ptr(), last);
+        assert!(d.view().field(c"exts").at(1).flag(c"center"));
+        set_dimension_option(&mut d.edit(), c"exts", 1, None);
+        assert!(d.view().field(c"exts").is_null());
+    }
+
+    #[test]
+    fn invalid_indices_and_angular_edits_leave_the_drawing_unchanged() {
+        let mut d =
+            json::Owned::from_bytes(br#"{"kind":"angular","anchors":[{},null,{}]}"#).unwrap();
+        let before = d.view().stamp(0);
+        assert_eq!(
+            insert_dimension_point(&mut d.edit(), v(1., 2.), Some(json::Owned::empty_object())),
+            None
+        );
+        for i in [-1, 3, i32::MAX] {
+            set_dimension_option(
+                &mut d.edit(),
+                c"anchors",
+                i,
+                Some(json::Owned::empty_object()),
+            );
+        }
+        assert_eq!(d.view().stamp(0), before);
+        let mut bad = json::Owned::from_bytes(br#"{"mid":{},"exts":true}"#).unwrap();
+        assert_eq!(
+            insert_dimension_point(&mut bad.edit(), v(1., 2.), None),
+            None
+        );
+        dimension_extension(&mut bad.edit(), 0).set_flag(c"center", true);
+        assert_eq!(bad.view().field(c"exts").count(), 2);
+        assert!(bad.view().field(c"exts").at(0).flag(c"center"));
+    }
+
     #[test]
     fn removing_the_first_point_preserves_the_dimension_line_and_slots() {
         let source=br#"{"a":{"x":20,"y":5,"custom":1},"b":{"x":0,"y":5},"offset":3,"mid":[{"x":10,"y":6}],"anchors":[null,{"k":"wpt"},null],"exts":[{},null,null]}"#;

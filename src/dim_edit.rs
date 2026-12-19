@@ -1223,19 +1223,19 @@ unsafe fn extension_dialog(d: *mut Json, i: i32, s: *mut Json) -> bool {
             }
         } else if add0 {
             unset(params, c"seg".as_ptr().cast_mut());
-            let index: i32 = dim_insert(d, q, null_mut::<Json>());
+            let index = insert_dimension_point(&mut PlanEdit::from_raw(d), q, None).unwrap_or(-1);
             if index < 0 {
                 notice(wide_ptr!("The dimension has reached its extension limit."));
                 ok = false;
             } else {
-                dim_set_option(
-                    d,
-                    c"exts".as_ptr().cast_mut(),
+                set_dimension_option(
+                    &mut PlanEdit::from_raw(d),
+                    c"exts",
                     index,
                     if count(params) != 0 {
-                        copy(params)
+                        PlanRef::from_raw(params).duplicate()
                     } else {
-                        null_mut::<Json>()
+                        None
                     },
                 );
             }
@@ -1251,16 +1251,16 @@ unsafe fn extension_dialog(d: *mut Json, i: i32, s: *mut Json) -> bool {
                     );
                 }
                 dim_set_point(d, i, q);
-                dim_set_option(d, c"anchors".as_ptr().cast_mut(), i, null_mut::<Json>());
+                set_dimension_option(&mut PlanEdit::from_raw(d), c"anchors", i, None);
             }
-            dim_set_option(
-                d,
-                c"exts".as_ptr().cast_mut(),
+            set_dimension_option(
+                &mut PlanEdit::from_raw(d),
+                c"exts",
                 i,
                 if count(params) != 0 {
-                    copy(params)
+                    PlanRef::from_raw(params).duplicate()
                 } else {
-                    null_mut::<Json>()
+                    None
                 },
             );
         }
@@ -1755,7 +1755,9 @@ unsafe fn extend_dimension(d: *mut Json, low: bool, dest: V) -> bool {
                         continue 'cycle1;
                     }
                 }
-                let index: i32 = dim_insert(d, h.p, h.anchor);
+                let anchor = PlanRef::from_raw(h.anchor).duplicate();
+                let index =
+                    insert_dimension_point(&mut PlanEdit::from_raw(d), h.p, anchor).unwrap_or(-1);
                 if index < 0 {
                     break 'cycle1;
                 }
@@ -1767,7 +1769,8 @@ unsafe fn extend_dimension(d: *mut Json, low: bool, dest: V) -> bool {
                     ) as i32)
                         != 0
                 {
-                    setbool(dim_extension(d, index), c"center".as_ptr().cast_mut(), true);
+                    dimension_extension(&mut PlanEdit::from_raw(d), index)
+                        .set_flag(c"center", true);
                 }
             }
             i += 1;
@@ -1899,7 +1902,7 @@ unsafe fn adjust_label(d: *mut Json, handle: i32, delta: V, dest: V) -> bool {
                     unset(ext, c"seg".as_ptr().cast_mut());
                 }
                 if count(ext) == 0 {
-                    dim_set_option(d, c"exts".as_ptr().cast_mut(), i, null_mut::<Json>());
+                    set_dimension_option(&mut PlanEdit::from_raw(d), c"exts", i, None);
                 }
                 ok = true;
                 break 'cycle1;
@@ -1978,9 +1981,9 @@ pub unsafe extern "C" fn dim_drag(
             );
         }
         if insert {
-            let index: i32 = dim_insert(d, q, a);
-            drop(a);
-            if index < 0 {
+            // SAFETY: the snap query returned this detached optional anchor.
+            let anchor = json::Owned::take_root(a);
+            if insert_dimension_point(&mut PlanEdit::from_raw(d), q, anchor).is_none() {
                 return false;
             }
         } else {
@@ -2010,7 +2013,12 @@ pub unsafe extern "C" fn dim_drag(
                         num(d, c"offset".as_ptr().cast_mut()) - dot(mv, perp(u)),
                     );
                 }
-                dim_set_option(d, c"anchors".as_ptr().cast_mut(), i, a);
+                set_dimension_option(
+                    &mut PlanEdit::from_raw(d),
+                    c"anchors",
+                    i,
+                    json::Owned::take_root(a),
+                );
             }
         }
     } else if angular {

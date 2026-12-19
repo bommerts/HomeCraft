@@ -277,13 +277,28 @@ unsafe fn make_angle(c: V, a: V, b: V, ac: *mut Json, aa: *mut Json, ab: *mut Js
     setpt(d, c"c".as_ptr().cast_mut(), c);
     setnum(d, c"offset".as_ptr().cast_mut(), dist(b, c));
     if !aa.is_null() {
-        dim_set_option(d, c"anchors".as_ptr().cast_mut(), 0, copy(aa));
+        set_dimension_option(
+            &mut PlanEdit::from_raw(d),
+            c"anchors",
+            0,
+            PlanRef::from_raw(aa).duplicate(),
+        );
     }
     if !ab.is_null() {
-        dim_set_option(d, c"anchors".as_ptr().cast_mut(), 1, copy(ab));
+        set_dimension_option(
+            &mut PlanEdit::from_raw(d),
+            c"anchors",
+            1,
+            PlanRef::from_raw(ab).duplicate(),
+        );
     }
     if !ac.is_null() {
-        dim_set_option(d, c"anchors".as_ptr().cast_mut(), 2, copy(ac));
+        set_dimension_option(
+            &mut PlanEdit::from_raw(d),
+            c"anchors",
+            2,
+            PlanRef::from_raw(ac).duplicate(),
+        );
     }
     return d;
 }

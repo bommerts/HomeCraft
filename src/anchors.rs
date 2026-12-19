@@ -731,11 +731,11 @@ pub unsafe extern "C" fn normalize_dimensions(p: *mut Json, migration: bool) {
                                     );
                                 }
                             } else if !dim_remove(d, j) {
-                                dim_set_option(
-                                    d,
-                                    c"anchors".as_ptr().cast_mut(),
+                                set_dimension_option(
+                                    &mut PlanEdit::from_raw(d),
+                                    c"anchors",
                                     j,
-                                    null_mut::<Json>(),
+                                    None,
                                 );
                             }
                         }
@@ -1053,19 +1053,15 @@ pub unsafe extern "C" fn dim_from_hits(
     }
     for (i, hit) in hits.iter().enumerate() {
         if !hit.anchor.is_null() {
-            dim_set_option(
-                d,
-                c"anchors".as_ptr().cast_mut(),
+            set_dimension_option(
+                &mut dimension,
+                c"anchors",
                 i as i32,
-                copy(hit.anchor),
+                PlanRef::from_raw(hit.anchor).duplicate(),
             );
         }
         if centers && hit.center {
-            setbool(
-                dim_extension(d, i as i32),
-                c"center".as_ptr().cast_mut(),
-                true,
-            );
+            dimension_extension(&mut dimension, i as i32).set_flag(c"center", true);
         }
     }
     return d;

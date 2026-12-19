@@ -85,31 +85,6 @@ fn binding_key(parts: &[&[u8]]) -> Option<CString> {
     (!key.is_empty() && key.len() < KEY_BYTES).then(|| c_text(key))
 }
 
-/// Borrow a node's children. Null and empty nodes have none.
-///
-/// # Safety
-/// `j` must be null or a valid node. Nothing may add, remove or reorder its
-/// children while the slice is in use.
-unsafe fn child_slice<'a>(j: *mut Json) -> &'a [*mut Json] {
-    if count(j) <= 0 || (*j).child.is_null() {
-        &[]
-    } else {
-        std::slice::from_raw_parts((*j).child, (*j).n as usize)
-    }
-}
-
-/// Borrow a node's children for reordering.
-///
-/// # Safety
-/// As `child_slice`, and nothing else may read the child array meanwhile.
-unsafe fn child_slice_mut<'a>(j: *mut Json) -> &'a mut [*mut Json] {
-    if count(j) <= 0 || (*j).child.is_null() {
-        &mut []
-    } else {
-        std::slice::from_raw_parts_mut((*j).child, (*j).n as usize)
-    }
-}
-
 /// Copy a finished scratch list into a CRT block that the caller frees.
 fn own_slice<T: Copy>(items: &[T]) -> *mut T {
     const { assert!(align_of::<T>() <= 16) };
@@ -122,33 +97,24 @@ fn own_slice<T: Copy>(items: &[T]) -> *mut T {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn isolate_entities(p: *mut Json, ids: *mut Json) {
+fn keep_entities(mut plan: PlanEdit<'_>, ids: PlanRef<'_>) {
     for &group in &COLLECTIONS {
         if [c"levels", c"cadBlockDefs", c"layerSets", c"textures"].contains(&group) {
             continue;
         }
-        let list: *mut Json = get(p, group.as_ptr().cast_mut());
-        if list.is_null() {
-            continue;
-        }
-        let entities = child_slice_mut(list);
-        let mut kept = 0;
-        for i in 0..entities.len() {
-            let o = entities[i];
-            if !get(ids, id(o)).is_null()
-                || (group == c"openings" && flag(ids, text(o, c"wallId".as_ptr().cast_mut())))
-                || (group == c"roofPlanes"
-                    && !get(ids, text(o, c"dormerId".as_ptr().cast_mut())).is_null())
-            {
-                entities[kept] = o;
-                kept += 1;
-            } else {
-                drop(o);
-            }
-        }
-        (*list).n = kept as i32;
+        plan.field(group).retain_rows(|o| {
+            !ids.field(o.id()).is_null()
+                || (group == c"openings" && ids.flag(o.text(c"wallId")))
+                || (group == c"roofPlanes" && !ids.field(o.text(c"dormerId")).is_null())
+        });
     }
+}
+
+/// # Safety
+/// Supply an editable plan and a separate, readable ID map.
+#[no_mangle]
+pub unsafe extern "C" fn isolate_entities(p: *mut Json, ids: *mut Json) {
+    unsafe { keep_entities(PlanEdit::from_raw(p), PlanRef::from_raw(ids)) };
 }
 
 #[no_mangle]
@@ -682,19 +648,19 @@ pub unsafe extern "C" fn entity_position(
     {
         return c"foundation".as_ptr().cast_mut();
     }
-    let find = |owner: *mut Json, groups: &[&'static CStr]| {
+    let find = |owner: PlanRef<'_>, groups: &[&'static CStr]| {
         groups.iter().find_map(|group| {
-            let list = child_slice(get(owner, group.as_ptr().cast_mut()));
-            let found = list.iter().position(|&o| o == item)?;
-            Some((group.as_ptr().cast_mut(), found as i32))
+            let found = owner.field(group).child_index(item)?;
+            Some((group.as_ptr().cast_mut(), found))
         })
     };
+    let p = PlanRef::from_raw(p);
     if let Some((group, found)) = find(p, &COLLECTIONS) {
         (*index) = found;
         return group;
     }
-    let t: *mut Json = get(p, c"terrain".as_ptr().cast_mut());
-    if t == item {
+    let t = p.field(c"terrain");
+    if std::ptr::eq(t.as_ptr(), item) {
         return c"terrain".as_ptr().cast_mut();
     }
     if let Some((group, found)) = find(p, &[c"livingAreaLabels", c"sunShadows"])
@@ -1375,8 +1341,8 @@ unsafe fn capture_fields(doc: &mut Document, plan: EncodedPlan) -> (Snapshot, Hi
     let p = doc.plan;
     let mut model = FieldCapture::new(field_list(&doc.history[doc.current as usize].data));
     let mut view = FieldCapture::new(field_list(&doc.display));
-    for (&field, text) in child_slice(p).iter().zip(plan.fields()) {
-        let key = c_bytes((*field).key);
+    for (field, text) in PlanRef::from_raw(p).children().zip(plan.fields()) {
+        let key = field.key().unwrap_or(c"").to_bytes();
         let list = if display_field(key) {
             &mut view
         } else {
@@ -1386,7 +1352,7 @@ unsafe fn capture_fields(doc: &mut Document, plan: EncodedPlan) -> (Snapshot, Hi
         if let Some(stored) = list.retain(text) {
             doc.bytes += size_of::<HistoryField>() + text.len();
             if !sheet_field(key) {
-                (*stored).drawing_stamp = json_stamp(0, field);
+                (*stored).drawing_stamp = field.stamp(0);
             }
         }
     }
@@ -1429,17 +1395,17 @@ pub unsafe extern "C" fn release_doc(d: *mut Document) {
     std::ptr::write_bytes(d, 0, 1);
 }
 
-unsafe fn room_stamp(p: *mut Json) -> u64 {
-    let tags = child_slice(get(p, c"roomTags".as_ptr().cast_mut()));
-    if tags.is_empty() {
+fn room_stamp(plan: PlanRef<'_>) -> u64 {
+    let tags = plan.field(c"roomTags");
+    if tags.count() == 0 {
         return 0;
     }
-    let walls = json_stamp(0, get(p, c"walls".as_ptr().cast_mut()));
-    tags.iter().fold(walls, |stamp, &tag| {
-        [c"id", c"levelId", c"at"].iter().fold(stamp, |stamp, key| {
-            json_stamp(stamp, get(tag, key.as_ptr().cast_mut()))
+    tags.children()
+        .fold(plan.field(c"walls").stamp(0), |stamp, tag| {
+            [c"id", c"levelId", c"at"]
+                .iter()
+                .fold(stamp, |stamp, key| tag.field(key).stamp(stamp))
         })
-    })
 }
 
 unsafe fn center_room_tags(p: *mut Json) {
@@ -1482,7 +1448,7 @@ fn roof_setting(key: &[u8]) -> bool {
         )
 }
 
-unsafe fn roof_stamp(p: *mut Json) -> u64 {
+fn roof_stamp(p: PlanRef<'_>) -> u64 {
     // An automatic roof also depends on the rooms and walls below it.
     const SETS: [&CStr; 8] = [
         c"roofPlanes",
@@ -1494,17 +1460,21 @@ unsafe fn roof_stamp(p: *mut Json) -> u64 {
         c"roomTags",
         c"roomTypeEdits",
     ];
-    let s: *mut Json = settings(p);
-    let automatic = flag(s, c"autoRoof".as_ptr().cast_mut());
-    let sets = &SETS[..if automatic { SETS.len() } else { 3 }];
-    let stamp = sets.iter().fold(
-        json_stamp(0, get(s, c"autoRoof".as_ptr().cast_mut())),
-        |stamp, set| json_stamp(stamp, get(p, set.as_ptr().cast_mut())),
-    );
-    child_slice(s)
+    let settings = p.settings();
+    let sets = &SETS[..if settings.flag(c"autoRoof") {
+        SETS.len()
+    } else {
+        3
+    }];
+    let stamp = sets
         .iter()
-        .filter(|&&field| roof_setting(c_bytes((*field).key)))
-        .fold(stamp, |stamp, &field| json_stamp(stamp, field))
+        .fold(settings.field(c"autoRoof").stamp(0), |stamp, set| {
+            p.field(set).stamp(stamp)
+        });
+    settings
+        .children()
+        .filter(|field| field.key().is_some_and(|key| roof_setting(key.to_bytes())))
+        .fold(stamp, |stamp, field| field.stamp(stamp))
 }
 
 /// Give the document a plan, which it then owns, and refresh what depends on it.
@@ -1515,8 +1485,8 @@ unsafe fn roof_stamp(p: *mut Json) -> u64 {
 unsafe fn install_plan(d: *mut Document, p: *mut Json) {
     (*d).plan = p;
     terrain_reset(d);
-    (*d).room_stamp = room_stamp(p);
-    (*d).roof_stamp = roof_stamp(p);
+    (*d).room_stamp = room_stamp(PlanRef::from_raw(p));
+    (*d).roof_stamp = roof_stamp(PlanRef::from_raw(p));
     (*d).shadow_stamp = shadow_revision(p);
 }
 
@@ -1689,9 +1659,9 @@ pub unsafe extern "C" fn commit_action(d: *mut Document, label: *mut i8) -> bool
     normalize_openings((*d).plan, false);
     prune_roof_links((*d).plan);
     normalize_decks((*d).plan, false);
-    if room_stamp((*d).plan) != (*d).room_stamp {
+    if room_stamp(PlanRef::from_raw((*d).plan)) != (*d).room_stamp {
         center_room_tags((*d).plan);
-        (*d).room_stamp = room_stamp((*d).plan);
+        (*d).room_stamp = room_stamp(PlanRef::from_raw((*d).plan));
     }
     normalize_room_tags((*d).plan);
     normalize_cabinets((*d).plan);
@@ -1704,14 +1674,15 @@ pub unsafe extern "C" fn commit_action(d: *mut Document, label: *mut i8) -> bool
     normalize_mep((*d).plan, false);
     if !sync_foundation((*d).plan, false) {
         (*d).edit_error = wide_ptr!("The foundation could not be rebuilt. Check the first-floor walls. The previous plan was restored.");
-    } else if roof_stamp((*d).plan) != (*d).roof_stamp && !roof_update((*d).plan) {
+    } else if roof_stamp(PlanRef::from_raw((*d).plan)) != (*d).roof_stamp && !roof_update((*d).plan)
+    {
         (*d).edit_error = wide_ptr!("The roof could not be rebuilt. Check the roof outlines and openings. The previous plan was restored.");
     }
     if !(*d).edit_error.is_null() {
         travel(d, 0);
         return false;
     }
-    (*d).roof_stamp = roof_stamp((*d).plan);
+    (*d).roof_stamp = roof_stamp(PlanRef::from_raw((*d).plan));
     normalize_structure((*d).plan, false);
     normalize_stairs((*d).plan, false);
     normalize_frames((*d).plan, false);
@@ -2310,7 +2281,7 @@ pub unsafe extern "C" fn turn_opening(p: *mut Json, o: *mut Json) {
     if count(parts) == 0 {
         return;
     }
-    child_slice_mut(parts).reverse();
+    PlanEdit::from_raw(parts).reverse_rows();
     let mat: *mut Json = get(p, c"materials".as_ptr().cast_mut());
     let writes: *mut Json = node(OBJECT);
     let n: usize = strlen(id(o));
@@ -2439,41 +2410,34 @@ unsafe fn transfer(p: *mut Json, from: *mut Json, to: *mut Json, origin: V, axis
     if from == to {
         return;
     }
-    let planes: *mut Json = get(p, c"roofPlanes".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(planes) {
-            {
-                let r: *mut Json = at(planes, i);
-                let clips: *mut Json = get(r, c"clipWalls".as_ptr().cast_mut());
-                if is(r, c"returnOf".as_ptr().cast_mut(), id(from)) {
-                    setstr(r, c"returnOf".as_ptr().cast_mut(), id(to));
+    let from_id = PlanRef::from_raw(from).id();
+    let to_id = PlanRef::from_raw(to).id();
+    retarget_roofs(
+        PlanEdit::from_raw(get(p, c"roofPlanes".as_ptr().cast_mut())),
+        from_id,
+        to_id,
+    );
+}
+
+fn retarget_roofs(mut planes: PlanEdit<'_>, from: &CStr, to: &CStr) {
+    for i in 0..planes.view().count() {
+        let mut plane = planes.at(i);
+        if plane.view().is(c"returnOf", from) {
+            plane.set_text(c"returnOf", to);
+        }
+        let mut clips = plane.field(c"clipWalls");
+        let mut seen = false;
+        // Keep the last reference in its original relative position.
+        for j in (0..clips.view().count()).rev() {
+            let id = clips.view().at(j).as_text();
+            if id == from || id == to {
+                if seen {
+                    clips.remove(j);
+                } else if id == from {
+                    clips.exchange(j, json::Owned::text(to));
                 }
-                let mut seen: bool = false;
-                {
-                    let mut j: i32 = count(clips) - 1;
-                    'cycle4: while j >= 0 {
-                        {
-                            let s: *mut i8 = str(at(clips, j));
-                            if !(strcmp(s, id(from)) == 0) && !(strcmp(s, id(to)) == 0) {
-                                {
-                                    j -= 1;
-                                    continue 'cycle4;
-                                }
-                            }
-                            if seen {
-                                remove_at(clips, j);
-                            } else if strcmp(s, id(from)) == 0 {
-                                drop(*(*clips).child.offset(j as isize));
-                                (*(*clips).child.offset(j as isize)) = string_value(id(to));
-                            }
-                            seen = true;
-                        }
-                        j -= 1;
-                    }
-                }
+                seen = true;
             }
-            i += 1;
         }
     }
 }
@@ -2596,26 +2560,22 @@ fn wall_end_height(w: PlanRef<'_>, end: bool) -> f64 {
     }
 }
 
-unsafe fn same_data(a: *mut Json, b: *mut Json) -> bool {
-    if a == b {
+fn same_data(a: PlanRef<'_>, b: PlanRef<'_>) -> bool {
+    if a.same_node(b) {
         return true;
     }
-    let (Some(x), Some(y)) = (a.as_ref(), b.as_ref()) else {
-        return false;
-    };
-    if x.kind != y.kind || x.n != y.n {
+    if a.is_null() || b.is_null() || a.kind() != b.kind() || a.count() != b.count() {
         return false;
     }
-    match x.kind {
-        STRING => c_bytes(x.value) == c_bytes(y.value),
-        NUMBER | J_BOOL => x.number == y.number,
-        OBJECT => child_slice(a)
-            .iter()
-            .all(|&field| same_data(field, get(b, (*field).key))),
-        _ => child_slice(a)
-            .iter()
-            .zip(child_slice(b))
-            .all(|(&x, &y)| same_data(x, y)),
+    match a.kind() {
+        STRING => a.as_text() == b.as_text(),
+        NUMBER | J_BOOL => a.scalar_number() == b.scalar_number(),
+        OBJECT => a.children().all(|field| {
+            field
+                .key()
+                .is_some_and(|key| same_data(field, b.field(key)))
+        }),
+        _ => a.children().zip(b.children()).all(|(x, y)| same_data(x, y)),
     }
 }
 
@@ -2755,17 +2715,10 @@ unsafe fn remove_duplicate_walls(p: *mut Json) {
         }
     }
     if duplicate.contains(&true) {
-        let list = child_slice_mut(walls);
-        let mut kept = 0;
-        for (i, &gone) in duplicate.iter().enumerate() {
-            if gone {
-                drop(list[i]);
-            } else {
-                list[kept] = list[i];
-                kept += 1;
-            }
+        for value in &mut duplicate {
+            *value = !*value;
         }
-        (*walls).n = kept as i32;
+        PlanEdit::from_raw(walls).retain_slots(&duplicate);
     }
 }
 
@@ -2899,7 +2852,12 @@ unsafe fn wall_compatible(p: *mut Json, a: *mut Json, b: *mut Json) -> bool {
         while i < count(a) {
             {
                 let entry: *mut Json = at(a, i);
-                if merge_field(c_bytes((*entry).key)) && !same_data(entry, get(b, (*entry).key)) {
+                if merge_field(c_bytes((*entry).key))
+                    && !same_data(
+                        PlanRef::from_raw(entry),
+                        PlanRef::from_raw(get(b, (*entry).key)),
+                    )
+                {
                     return false;
                 }
             }
@@ -4049,7 +4007,7 @@ pub unsafe extern "C" fn add_level(p: *mut Json, from: *mut Json, basement: bool
     );
     if basement {
         // The new level was added last. Basements go first.
-        child_slice_mut(levels).rotate_right(1);
+        PlanEdit::from_raw(levels).move_slot(count(levels) - 1, 0);
         let foundation: *mut Json = get(p, c"foundation".as_ptr().cast_mut());
         setstr(
             foundation,
@@ -4105,29 +4063,36 @@ pub unsafe extern "C" fn edge_flags(indices: *mut Json, n: i32) -> *mut bool {
         return null_mut::<bool>();
     }
     let mut flags = vec![false; n as usize];
-    if !indices.is_null() && (*indices).kind == ARRAY {
-        let numbers = child_slice(indices)
-            .iter()
-            .filter(|&&value| (*value).kind == NUMBER)
-            .map(|&value| (*value).number);
+    let indices = unsafe { PlanRef::from_raw(indices) };
+    if indices.kind() == ARRAY {
+        let numbers = indices
+            .children()
+            .filter(|value| value.kind() == NUMBER)
+            .map(PlanRef::scalar_number);
         mark_edges(&mut flags, numbers);
     }
     own_slice(&flags)
 }
 
+/// # Safety
+/// Supply a null or exclusively editable outline.
 #[no_mangle]
 pub unsafe extern "C" fn normalize_outline(pts: *mut Json) -> bool {
-    if pts.is_null() || (*pts).kind != ARRAY || !(3..=2048).contains(&count(pts)) {
+    normalize_ring(unsafe { PlanEdit::from_raw(pts) })
+}
+
+pub(crate) fn normalize_ring(mut pts: PlanEdit<'_>) -> bool {
+    if pts.view().kind() != ARRAY || !(3..=2048).contains(&pts.view().count()) {
         return false;
     }
-    let mut q: Vec<V> = child_slice(pts).iter().map(|&point| xy(point)).collect();
+    let mut q: Vec<_> = pts.view().children().map(PlanRef::xy).collect();
     let reverse = outline_area(&q) < 0.0;
     if reverse {
         q.reverse();
     }
     let ok = simple_outline(&q);
     if reverse && ok {
-        child_slice_mut(pts).reverse();
+        pts.reverse_rows();
     }
     ok
 }
@@ -4210,7 +4175,12 @@ pub unsafe extern "C" fn exchange_levels(p: *mut Json, first: i32, second: i32) 
     if !can_exchange_levels(p, first, second) {
         return false;
     }
-    child_slice_mut(get(p, c"levels".as_ptr().cast_mut())).swap(first as usize, second as usize);
+    if !PlanEdit::from_raw(p)
+        .field(c"levels")
+        .swap_slots(first, second)
+    {
+        return false;
+    }
     renumber(p);
     true
 }
@@ -4241,7 +4211,7 @@ pub unsafe extern "C" fn new_floor(
     }
     if !current.is_null() {
         // The new level was added last. Move it into place.
-        child_slice_mut(a)[index as usize..].rotate_right(1);
+        PlanEdit::from_raw(a).move_slot(count(a) - 1, index);
     }
     if (*text(options, c"name".as_ptr().cast_mut())) != 0 {
         setstr(
@@ -4279,18 +4249,17 @@ pub unsafe extern "C" fn insert_level(p: *mut Json, index: i32) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn can_delete_level(p: *mut Json, l: *mut Json) -> bool {
-    let levels = child_slice(get(p, c"levels".as_ptr().cast_mut()));
-    if l.is_null() || levels.len() < 2 || !levels.contains(&l) {
+    let levels = unsafe { PlanRef::from_raw(p) }.field(c"levels");
+    let Some(index) = levels.child_index(l) else {
         return false;
-    }
-    let floor = |level: *mut Json| {
-        is(
-            level,
-            c"kind".as_ptr().cast_mut(),
-            c"floor".as_ptr().cast_mut(),
-        )
     };
-    !floor(l) || levels.iter().filter(|&&level| floor(level)).count() > 1
+    levels.count() >= 2
+        && (!levels.at(index).is(c"kind", c"floor")
+            || levels
+                .children()
+                .filter(|level| level.is(c"kind", c"floor"))
+                .nth(1)
+                .is_some())
 }
 
 #[no_mangle]
@@ -4375,18 +4344,15 @@ fn wall_type_root(name: &[u8]) -> &[u8] {
     }
 }
 
-unsafe fn wall_type_named(types: *mut Json, want: &CStr) -> bool {
-    child_slice(types).iter().any(|&t| {
-        _stricmp(
-            text(t, c"name".as_ptr().cast_mut()),
-            want.as_ptr().cast_mut(),
-        ) == 0
-    })
+fn wall_type_named(types: PlanRef<'_>, want: &CStr) -> bool {
+    types
+        .children()
+        .any(|t| compare_names(t.text(c"name"), want).is_eq())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn sized_wall_type(p: *mut Json, type_: *mut Json, width: f64) -> *mut Json {
-    let now: f64 = type_width(type_);
+    let now = wall_width(PlanRef::from_raw(type_));
     if (type_.is_null()
         || !(fpclassify(2, 1, -1i32, -2i32, 0, width as f64) <= 0)
         || width <= 0.0f64
@@ -4427,11 +4393,10 @@ pub unsafe extern "C" fn sized_wall_type(p: *mut Json, type_: *mut Json, width: 
                         text(candidate, c"use".as_ptr().cast_mut()),
                     ) as i32)
                         != 0
-                    && (same_data(
-                        get(t, c"layers".as_ptr().cast_mut()),
-                        get(candidate, c"layers".as_ptr().cast_mut()),
-                    ) as i32)
-                        != 0
+                    && same_data(
+                        PlanRef::from_raw(t).field(c"layers"),
+                        PlanRef::from_raw(candidate).field(c"layers"),
+                    )
                 {
                     drop(candidate);
                     return t;
@@ -4444,13 +4409,15 @@ pub unsafe extern "C" fn sized_wall_type(p: *mut Json, type_: *mut Json, width: 
         drop(candidate);
         return null_mut::<Json>();
     }
-    let mut measure: [i8; 64] = [0; 64];
-    plan_length(&raw mut measure as *mut i8, type_width(candidate), p);
+    let measure = plan_length_text(
+        PlanRef::from_raw(p),
+        wall_width(PlanRef::from_raw(candidate)),
+    );
     let root = wall_type_root(c_bytes(text(type_, c"name".as_ptr().cast_mut())));
-    let base_title = [root, b" (", c_bytes(measure.as_ptr()), b")"].concat();
+    let base_title = [root, b" (", measure.as_bytes(), b")"].concat();
     let mut title = c_text(base_title.as_slice());
     let mut k = 2;
-    while wall_type_named(types, &title) {
+    while wall_type_named(PlanRef::from_raw(types), &title) {
         title = c_text([base_title.as_slice(), format!(" {k}").as_bytes()].concat());
         k += 1;
     }
@@ -4476,30 +4443,15 @@ pub unsafe extern "C" fn apply_wall_type(p: *mut Json, w: *mut Json, type_: *mut
     {
         return false;
     }
-    let layers: *mut Json = get(type_, c"layers".as_ptr().cast_mut());
-    let mut width: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < count(layers) {
-            width += num(at(layers, i), c"thickness".as_ptr().cast_mut());
-            i += 1;
-        }
-    }
-    if width <= 0.0f64 || width > 1000.0f64 {
+    let width = wall_width(PlanRef::from_raw(type_));
+    if !(width > 0.0 && width <= 1000.0) {
         return false;
     }
-    setnum(w, c"thickness".as_ptr().cast_mut(), width);
-    setstr(w, c"typeId".as_ptr().cast_mut(), id(type_));
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(w) {
-            if strcmp((*at(w, i)).key, c"typeAuto".as_ptr().cast_mut()) == 0 {
-                remove_at(w, i);
-                break 'cycle2;
-            }
-            i += 1;
-        }
-    }
+    let type_id = PlanRef::from_raw(type_).id().to_owned();
+    let mut wall = PlanEdit::from_raw(w);
+    wall.set_number(c"thickness", width);
+    wall.set_text(c"typeId", &type_id);
+    wall.unset(c"typeAuto");
     let mut faces: Faces = detect(p, text(w, c"levelId".as_ptr().cast_mut()));
     orient_wall_layers(p, w, &raw mut faces);
     free_faces(&raw mut faces);

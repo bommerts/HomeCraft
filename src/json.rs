@@ -564,6 +564,13 @@ impl<'a> PlanEdit<'a> {
         unsafe { PlanEdit::from_raw(child) }
     }
 
+    /// Consume this borrow to lend one nested row for the same lifetime.
+    pub(crate) fn into_at(self, index: i32) -> PlanEdit<'a> {
+        let child = raw(self.view().at(index).0);
+        // SAFETY: self is consumed and the parent stays exclusively borrowed.
+        unsafe { PlanEdit::from_raw(child) }
+    }
+
     pub(crate) fn replace(&mut self, name: &CStr, value: Owned) {
         // SAFETY: put copies the key and consumes the independent value even on failure.
         unsafe {
@@ -731,9 +738,50 @@ impl<'a> PlanEdit<'a> {
         true
     }
 
+    pub(crate) fn require_array(&mut self, name: &CStr) -> PlanEdit<'_> {
+        if self.view().field(name).kind() != ARRAY {
+            self.replace(name, Owned::empty_array());
+        }
+        self.field(name)
+    }
+
     pub(crate) fn append_object(&mut self) -> PlanEdit<'_> {
         // SAFETY: push takes ownership. The returned child borrows the list.
         unsafe { PlanEdit::from_raw(push(self.root, node(OBJECT))) }
+    }
+
+    pub(crate) fn reverse_rows(&mut self) {
+        self.array_slots().reverse();
+    }
+
+    /// Decide what to keep before changing slots. A predicate sees only
+    /// live children and cannot observe a partially compacted list.
+    pub(crate) fn retain_rows(&mut self, mut keep: impl FnMut(PlanRef<'_>) -> bool) {
+        let decisions: Vec<_> = self.view().children().map(&mut keep).collect();
+        if decisions.contains(&false) {
+            self.retain_slots(&decisions);
+        }
+    }
+
+    /// Preserve the display order within each group, including ties.
+    pub(crate) fn stable_order_by<K: Ord>(&mut self, key: impl Fn(PlanRef<'_>) -> K) {
+        // SAFETY: the array owns each child. Its order can change but no
+        // child is replaced or released while the key is being computed.
+        self.array_slots()
+            .sort_by_key(|&child| key(unsafe { PlanRef::from_raw(child) }));
+    }
+
+    /// Remove an array element without releasing the detached subtree.
+    pub(crate) fn take_slot(&mut self, index: i32) -> Option<Owned> {
+        let at = usize::try_from(index).ok()?;
+        let slots = self.array_slots();
+        let old = NonNull::new(*slots.get(at)?)?;
+        slots[at..].rotate_left(1);
+        *slots.last_mut()? = null_mut();
+        // SAFETY: array_slots confirmed the root is an exclusive array
+        // with at least one child. Its last slot is now empty.
+        unsafe { (*self.root).n -= 1 };
+        Some(Owned(old))
     }
 
     /// Compact an array in one pass without cloning the retained children.
@@ -837,6 +885,10 @@ impl Owned {
             return None;
         }
         read(bytes)
+    }
+
+    pub(crate) fn nil() -> Self {
+        Self::new(NIL)
     }
 
     pub(crate) fn empty_array() -> Self {
@@ -1749,6 +1801,13 @@ mod tests {
             .insert_owned(0, Owned::number(0.0)));
         assert!(!rows.edit().move_slot(33, 33));
         assert!(!rows.edit().swap_slots(33, 33));
+        assert!(rows.edit().take_slot(-1).is_none());
+        assert!(rows.edit().take_slot(33).is_none());
+        let detached = rows.edit().take_slot(32).unwrap();
+        assert_eq!(detached.as_ptr(), original);
+        assert_eq!(rows.view().count(), 32);
+        std::mem::drop(rows);
+        assert_eq!(detached.view().as_text(), c"A");
     }
 
     // The CRT remains the reference for number text, but only in these tests.

@@ -508,83 +508,48 @@ unsafe fn sync_object(p: *mut Json, o: *mut Json, migration: bool) {
     }
 }
 
-unsafe fn floor_covering(o: *mut Json) -> bool {
-    return strncmp(
-        text(o, c"catalogId".as_ptr().cast_mut()),
-        c"furn-rug-".as_ptr().cast_mut(),
-        9usize,
-    ) == 0
-        || (is(
-            item_of(o),
-            c"category".as_ptr().cast_mut(),
-            c"Decor/Rugs".as_ptr().cast_mut(),
-        ) as i32)
-            != 0;
+fn rugs_first(mut objects: PlanEdit<'_>, library: PlanRef<'_>) {
+    let items = library.field(c"items");
+    let covering = |row: PlanRef<'_>| {
+        let id = row.text(c"catalogId");
+        id.to_bytes().starts_with(b"furn-rug-") || items.field(id).is(c"category", c"Decor/Rugs")
+    };
+    let mut furniture = false;
+    let unordered = objects.view().children().any(|o| {
+        if covering(o) {
+            return furniture;
+        }
+        furniture = true;
+        false
+    });
+    if unordered {
+        objects.stable_order_by(|o| !covering(o));
+    }
 }
 
-unsafe fn rugs_first(objects: *mut Json) {
-    let mut rugs: i32 = 0;
-    let mut ordered: bool = true;
-    {
-        let mut i: i32 = 0;
-        while i < count(objects) {
-            {
-                if floor_covering(at(objects, i)) {
-                    if i != rugs {
-                        ordered = false;
-                    }
-                    rugs += 1;
-                }
-            }
-            i += 1;
+fn order_hosts(mut objects: PlanEdit<'_>) {
+    for i in (0..objects.view().count()).rev() {
+        let rows = objects.view();
+        let host = rows.at(i).field(c"host").id();
+        if host.is_empty() {
+            continue;
+        }
+        let position = (i + 1..rows.count()).find(|&j| rows.at(j).is(c"id", host));
+        if let Some(j) = position {
+            objects.move_slot(i, j);
         }
     }
-    if ordered {
-        return;
-    }
-    let items: *mut *mut Json = (resize(
-        null_mut::<c_void>(),
-        (size_of::<*mut Json>() * (count(objects) as usize)),
-    ) as *mut *mut Json);
-    let mut start: i32 = 0;
-    let mut end: i32 = rugs;
-    {
-        let mut i: i32 = 0;
-        while i < count(objects) {
-            {
-                let o: *mut Json = at(objects, i);
-                (*items.offset(
-                    (if (floor_covering(o) as i32) != 0 {
-                        {
-                            let old = start;
-                            start += 1;
-                            old
-                        }
-                    } else {
-                        {
-                            let old = end;
-                            end += 1;
-                            old
-                        }
-                    }) as isize,
-                )) = o;
-            }
-            i += 1;
-        }
-    }
-    memcpy(
-        (*objects).child as *mut c_void,
-        items as *mut c_void,
-        (size_of::<*mut Json>() * (count(objects) as usize)),
-    );
-    free(items as *mut c_void);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn normalize_fixtures(p: *mut Json, migration: bool) {
     attach_treatments(p, migration);
     let objects: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    rugs_first(objects);
+    // SAFETY: the scene catalog and the editable fixture list are disjoint.
+    rugs_first(
+        PlanEdit::from_raw(objects),
+        PlanRef::from_raw(scene_library().data),
+    );
     let mut specials: bool = false;
     {
         let mut i: i32 = 0;
@@ -666,37 +631,24 @@ pub unsafe extern "C" fn normalize_fixtures(p: *mut Json, migration: bool) {
             i += 1;
         }
     }
-    {
-        let mut i: i32 = count(objects) - 1;
-        'cycle4: while i >= 0 {
-            {
-                let o: *mut Json = at(objects, i);
-                let h: *mut Json = get(o, c"host".as_ptr().cast_mut());
-                if (*id(h)) == 0 {
-                    {
-                        i -= 1;
-                        continue 'cycle4;
-                    }
-                }
-                {
-                    let mut j: i32 = i + 1;
-                    'cycle5: while j < count(objects) {
-                        if is(at(objects, j), c"id".as_ptr().cast_mut(), id(h)) {
-                            memmove(
-                                (*objects).child.offset(i as isize) as *mut c_void,
-                                (*objects).child.offset(i as isize).offset(1isize) as *mut c_void,
-                                (((j - i) as usize) * size_of::<*mut Json>()),
-                            );
-                            (*(*objects).child.offset(j as isize)) = o;
-                            break 'cycle5;
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i -= 1;
-        }
-    }
+    order_hosts(PlanEdit::from_raw(objects));
+}
+
+#[test]
+fn floor_coverings_keep_their_order_and_children_follow_hosts() {
+    let mut items = json::Owned::from_bytes(
+        br#"[
+        {"id":"trim","host":{"id":"case"}},{"id":"first","catalogId":"woven"},
+        {"id":"case"},{"id":"second","catalogId":"furn-rug-white"},{"id":"other"}]"#,
+    )
+    .unwrap();
+    let lib = json::Owned::from_bytes(br#"{"items":{"woven":{"category":"Decor/Rugs"}}}"#).unwrap();
+    rugs_first(items.edit(), lib.view());
+    order_hosts(items.edit());
+    assert_eq!(
+        items.view().children().map(|i| i.id()).collect::<Vec<_>>(),
+        [c"first", c"second", c"case", c"trim", c"other"]
+    );
 }
 
 #[no_mangle]
