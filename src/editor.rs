@@ -3109,9 +3109,28 @@ pub unsafe extern "C" fn finish_line(a: V, b: V) {
                 }
             } else if !copying
                 && selection_count() == 1
-                && (cad_selected(app().sel.get()) as i32) != 0
+                && with_selected(|row| selected_cad(PlanRef::from_raw(p), app().level.get(), row))
             {
-                if cad_drag_shape(app().sel.get(), app().handle.get(), a, b) {
+                let mut drawing = PlanEdit::from_raw(p);
+                let Some(index) = drawing
+                    .view()
+                    .field(c"cadShapes")
+                    .child_index(app().sel.get())
+                else {
+                    return;
+                };
+                let drag = ShapeDrag {
+                    start: a,
+                    ..ShapeDrag::active(b)
+                };
+                let edit = CadDrag::new(
+                    PlanRef::from_raw(scene_library().data),
+                    drawing.view(),
+                    PlanRef::from_raw(app().prefs.get()),
+                    drawing.view().field(c"cadShapes").at(index),
+                    drag,
+                );
+                if edit.apply(drawing.field(c"cadShapes").at(index)) {
                     changed(true);
                 }
             } else if app().handle.get() > GRIP_MOVE && app().handle.get() < GRIP_END {

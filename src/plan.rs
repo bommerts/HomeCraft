@@ -14247,67 +14247,33 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     d.selected = false;
                 }
             } else if cad_item {
-                let draft: *mut Json = copy(app().sel.get());
-                if cad_drag_shape(draft, app().handle.get(), a, b) {
-                    d.selected = true;
-                    shape(&raw mut d, draft);
-                    d.selected = false;
-                    let pts: *mut Json = get(draft, c"pts".as_ptr().cast_mut());
-                    if option(
-                        app().prefs.get(),
-                        c"temporaryDimensions".as_ptr().cast_mut(),
-                        true,
-                    ) {
-                        if is(
-                            draft,
-                            c"kind".as_ptr().cast_mut(),
-                            c"line".as_ptr().cast_mut(),
-                        ) {
-                            dimension(
-                                &raw mut d,
-                                xy(at(pts, 0)),
-                                xy(at(pts, 1)),
-                                (-18i32 as f64) / tool_zoom(),
-                            );
-                        } else if (flag(draft, c"box".as_ptr().cast_mut()) as i32) != 0
-                            || (flag(draft, c"rect".as_ptr().cast_mut()) as i32) != 0
-                        {
-                            dimension(
-                                &raw mut d,
-                                xy(at(pts, 0)),
-                                xy(at(pts, 1)),
-                                (-18i32 as f64) / tool_zoom(),
-                            );
-                            dimension(
-                                &raw mut d,
-                                xy(at(pts, 1)),
-                                xy(at(pts, 2)),
-                                (-18i32 as f64) / tool_zoom(),
-                            );
-                        } else if app().handle.get() >= GRIP_EDGE && app().handle.get() < GRIP_END {
-                            let c: V = xy(at(pts, 0));
-                            let u: V = if app().handle.get() == GRIP_EDGE {
-                                v(
-                                    number(
-                                        draft,
-                                        c"rx".as_ptr().cast_mut(),
-                                        num(draft, c"r".as_ptr().cast_mut()),
-                                    ),
-                                    0.0f64,
-                                )
-                            } else {
-                                v(0.0f64, num(draft, c"ry".as_ptr().cast_mut()))
-                            };
-                            dimension(
-                                &raw mut d,
-                                c,
-                                add(c, rotate(u, num(draft, c"rot".as_ptr().cast_mut()))),
-                                0.0f64,
-                            );
+                if let Some(mut draft) = selected_item.duplicate() {
+                    let change = CadDrag::new(library, drawing, prefs, selected_item, drag);
+                    if change.apply(draft.edit()) {
+                        d.selected = true;
+                        shape(&mut d, draft.as_mut_ptr());
+                        d.selected = false;
+                        if prefs.option(c"temporaryDimensions", true) {
+                            let row = draft.view();
+                            let points = row.field(c"pts");
+                            let c = points.at(0).xy();
+                            let offset = -18. / tool_zoom();
+                            if row.is(c"kind", c"line") {
+                                dimension(&mut d, c, points.at(1).xy(), offset);
+                            } else if row.flag(c"box") || row.flag(c"rect") {
+                                dimension(&mut d, c, points.at(1).xy(), offset);
+                                dimension(&mut d, points.at(1).xy(), points.at(2).xy(), offset);
+                            } else if (GRIP_EDGE..GRIP_END).contains(&drag.handle) {
+                                let axis = if drag.handle == GRIP_EDGE {
+                                    v(row.number(c"rx", row.num(c"r")), 0.)
+                                } else {
+                                    v(0., row.num(c"ry"))
+                                };
+                                dimension(&mut d, c, add(c, rotate(axis, row.num(c"rot"))), 0.);
+                            }
                         }
                     }
                 }
-                drop(draft);
             } else if app().handle.get() == GRIP_SITE_GATE {
                 let radius = gate_radius(PlanRef::from_raw(app().prefs.get()), tool_zoom());
                 if let Some(mut draft) = PlanRef::from_raw(app().sel.get()).duplicate() {

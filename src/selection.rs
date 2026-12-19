@@ -1904,15 +1904,20 @@ struct VertexEdit {
     dest: V,
 }
 
+/// Vertex handles use even codes for points and odd codes for edges.
+/// Reject invalid or stale indices before an editor operation starts.
+pub(crate) fn vertex_handle(handle: i32, count: i32) -> Option<(i32, bool)> {
+    let code = handle.checked_sub(100).filter(|&n| n >= 0)?;
+    let index = code / 2;
+    (index < count).then_some((index, code % 2 == 1))
+}
+
 impl VertexEdit {
     fn decode(handle: i32, dest: V, count: i32) -> Option<Self> {
-        let code = handle.checked_sub(100).filter(|&n| n >= 0)?;
-        let index = code / 2;
-        (index < count && (dest.x + dest.y).is_finite()).then_some(Self {
-            index,
-            split: code % 2 == 1,
-            dest,
-        })
+        let (index, split) = vertex_handle(handle, count)?;
+        (dest.x + dest.y)
+            .is_finite()
+            .then_some(Self { index, split, dest })
     }
 
     fn draft(self, info: PathSpec, points: PlanRef<'_>, arc: bool) -> Option<json::Owned> {

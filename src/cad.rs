@@ -532,181 +532,212 @@ fn cad_round(p: V) -> V {
     );
 }
 
-/* Drag the real outline in previews and on release. A box retains its local axes. */
+/// Resolve editor settings and any catalog links before borrowing the
+/// affected vertices for an edit. Previews use the same operation on a copy.
+pub(crate) struct CadDrag {
+    drag: ShapeDrag,
+    movement: ItemTransform,
+    rotation: RotationSnap,
+    grid: Option<f64>,
+}
 
-#[no_mangle]
-pub unsafe extern "C" fn cad_drag_shape(o: *mut Json, handle: i32, start: V, end: V) -> bool {
-    let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-    let n: i32 = count(pts);
-    if (n == 0 || !(fpclassify(2, 1, -1i32, -2i32, 0, (end.x + end.y) as f64) <= 0)) {
-        return false;
+impl CadDrag {
+    pub(crate) fn new(
+        library: PlanRef<'_>,
+        drawing: PlanRef<'_>,
+        prefs: PlanRef<'_>,
+        row: PlanRef<'_>,
+        drag: ShapeDrag,
+    ) -> Self {
+        let grid = (!drag.ctrl && prefs.option(c"gridSnaps", true)).then(|| {
+            let default = if plan_units(drawing) >= MM {
+                10. / 25.4
+            } else {
+                1.
+            };
+            clamp(prefs.number(c"grid", default), 0.001, 12000.)
+        });
+        Self {
+            drag,
+            movement: ItemTransform::resolve(library, drawing, row),
+            rotation: RotationSnap::new(prefs, drag.ctrl, drag.shift),
+            grid,
+        }
     }
-    let a: V = xy(at(pts, 0));
-    if handle == 0 || handle == GRIP_MOVE {
-        translate_body(o, sub(end, start));
-        return true;
-    }
-    if (is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"circle".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        && handle == GRIP_EDGE
-    {
-        setnum(
-            o,
-            c"r".as_ptr().cast_mut(),
-            clamp(
-                round(1000.0f64 * dist(a, end)) * 0.001f64,
-                0.5f64,
-                1000000.0f64,
-            ),
-        );
-        return true;
-    }
-    if is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"ellipse".as_ptr().cast_mut(),
-    ) {
-        if handle == GRIP_ROTATE {
-            let delta: f64 =
-                grip_angle(a, start, end, app().drag_ctrl.get(), app().drag_shift.get());
-            setnum(
-                o,
-                c"rot".as_ptr().cast_mut(),
-                remainder(
-                    num(o, c"rot".as_ptr().cast_mut()) + delta,
-                    2.0f64 * 3.141592653589793f64,
-                ),
+
+    pub(crate) fn apply(self, mut row: PlanEdit<'_>) -> bool {
+        let ShapeDrag {
+            handle,
+            start,
+            dest: end,
+            ..
+        } = self.drag;
+        let shape = row.view();
+        let points = shape.field(c"pts");
+        let count = points.count();
+        if count <= 0 || !(end.x + end.y).is_finite() {
+            return false;
+        }
+        let a = points.at(0).xy();
+        if handle == 0 || handle == GRIP_MOVE {
+            self.movement.apply(
+                row,
+                Transform {
+                    delta: sub(end, start),
+                    ..Default::default()
+                },
             );
             return true;
         }
-        if handle != GRIP_EDGE && handle != GRIP_EDGE + 1 {
-            return false;
+        if shape.is(c"kind", c"circle") && handle == GRIP_EDGE {
+            row.set_number(c"r", clamp(round(1000. * dist(a, end)) * 0.001, 0.5, 1e6));
+            return true;
         }
-        let vertical: bool = handle == GRIP_EDGE + 1;
-        let u: V = rotate(
-            v(1.0f64, 0.0f64),
-            num(o, c"rot".as_ptr().cast_mut())
-                + (if (vertical as i32) != 0 {
-                    (3.141592653589793f64 * 0.5f64)
-                } else {
-                    0.0f64
-                }),
-        );
-        let size: f64 = round(fabs(dot(u, sub(end, a))) * 1000.0f64) * 0.001f64;
-        setnum(
-            o,
-            if (vertical as i32) != 0 {
-                c"ry".as_ptr().cast_mut()
+        if shape.is(c"kind", c"ellipse") {
+            let angle = shape.num(c"rot");
+            if handle == GRIP_ROTATE {
+                let delta = self.rotation.delta(a, start, end);
+                row.set_number(c"rot", remainder(angle + delta, std::f64::consts::TAU));
+                return true;
+            }
+            let (key, offset) = if handle == GRIP_EDGE {
+                (c"rx", 0.)
+            } else if handle == GRIP_EDGE + 1 {
+                (c"ry", std::f64::consts::FRAC_PI_2)
             } else {
-                c"rx".as_ptr().cast_mut()
-            },
-            clamp(size, 0.5f64, 1000000.0f64),
-        );
-        return true;
-    }
-    if handle < 100 {
-        return false;
-    }
-    let index: i32 = (handle - 100) / 2;
-    if index >= n {
-        return false;
-    }
-    let dest: V = cad_round(end);
-    let p: V = xy(at(pts, index));
-    let next: i32 = (index + 1) % n;
-    let prev: i32 = ((index + n) - 1) % n;
-    if (handle % 2) != 0 {
-        if !is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"polyline".as_ptr().cast_mut(),
-        ) || (next == 0 && !flag(o, c"closed".as_ptr().cast_mut()))
-        {
+                return false;
+            };
+            let direction = rotate(v(1., 0.), angle + offset);
+            let size = round(fabs(dot(direction, sub(end, a))) * 1000.) * 0.001;
+            row.set_number(key, clamp(size, 0.5, 1e6));
+            return true;
+        }
+
+        let Some((index, midpoint)) = vertex_handle(handle, count) else {
             return false;
-        }
-        let b: V = xy(at(pts, next));
-        if dist(p, b) < 1e-07f64 {
-            return false;
-        }
-        let normal: V = perp(unit(sub(b, p)));
-        let mut move_: f64 = dot(sub(end, start), normal);
-        if !app().drag_ctrl.get()
-            && (option(app().prefs.get(), c"gridSnaps".as_ptr().cast_mut(), true) as i32) != 0
-        {
-            let grid: f64 = clamp(
-                number(
-                    app().prefs.get(),
-                    c"grid".as_ptr().cast_mut(),
-                    if units(plan()) >= MM {
-                        (10.0f64 / 25.4f64)
-                    } else {
-                        1.0f64
-                    },
-                ),
-                0.001f64,
-                12000.0f64,
-            );
-            move_ = round(move_ / grid) * grid;
-        }
-        let delta: V = mul(normal, move_);
-        let q: V = cad_round(add(p, delta));
-        let r: V = cad_round(add(b, delta));
-        if (n > 2
-            && (((index != 0 || (flag(o, c"closed".as_ptr().cast_mut()) as i32) != 0)
-                && dist(q, xy(at(pts, prev))) < 0.05f64)
-                || ((next + 1 < n || (flag(o, c"closed".as_ptr().cast_mut()) as i32) != 0)
-                    && dist(r, xy(at(pts, (next + 1) % n))) < 0.05f64)))
-        {
-            return false;
-        }
-        setxy(at(pts, index), q);
-        setxy(at(pts, next), r);
-    } else if n == 4
-        && (flag(o, c"box".as_ptr().cast_mut()) as i32) != 0
-        && (flag(o, c"closed".as_ptr().cast_mut()) as i32) != 0
-    {
-        let opposite: V = xy(at(pts, (index + 2) % 4));
-        let d: V = sub(dest, opposite);
-        let ux: V = unit(sub(xy(at(pts, next)), opposite));
-        let uy: V = perp(ux);
-        if fabs(dot(d, ux)) < 0.05f64 || fabs(dot(d, uy)) < 0.05f64 {
-            return false;
-        }
-        setxy(at(pts, index), dest);
-        setxy(at(pts, next), cad_round(add(opposite, mul(ux, dot(ux, d)))));
-        setxy(at(pts, prev), cad_round(add(opposite, mul(uy, dot(uy, d)))));
-    } else {
-        if (n > 1
-            && (((index != 0 || (flag(o, c"closed".as_ptr().cast_mut()) as i32) != 0)
-                && dist(dest, xy(at(pts, prev))) < 0.05f64)
-                || ((next != 0 || (flag(o, c"closed".as_ptr().cast_mut()) as i32) != 0)
-                    && dist(dest, xy(at(pts, next))) < 0.05f64)))
-        {
-            return false;
-        }
-        if is(o, c"kind".as_ptr().cast_mut(), c"arc".as_ptr().cast_mut()) {
-            let mut center: V = V::default();
-            let mut sweep: f64 = 0.0;
-            if n != 3
-                || !arc_geometry(
-                    if index == 0 { dest } else { a },
-                    if index == 1 { dest } else { xy(at(pts, 1)) },
-                    if index == 2 { dest } else { xy(at(pts, 2)) },
-                    &raw mut center,
-                    &raw mut sweep,
-                )
+        };
+        let point = |index| points.at(index).xy();
+        let next = (index + 1) % count;
+        let prev = if index == 0 { count - 1 } else { index - 1 };
+        let p = point(index);
+        let closed = shape.flag(c"closed");
+        let dest = cad_round(end);
+        if midpoint {
+            if !shape.is(c"kind", c"polyline") || (next == 0 && !closed) {
+                return false;
+            }
+            let b = point(next);
+            if dist(p, b) < 1e-7 {
+                return false;
+            }
+            let normal = perp(unit(sub(b, p)));
+            let mut offset = dot(sub(end, start), normal);
+            if let Some(grid) = self.grid {
+                offset = round(offset / grid) * grid;
+            }
+            let delta = mul(normal, offset);
+            let q = cad_round(add(p, delta));
+            let r = cad_round(add(b, delta));
+            if count > 2
+                && (((index != 0 || closed) && dist(q, point(prev)) < 0.05)
+                    || ((next + 1 < count || closed) && dist(r, point((next + 1) % count)) < 0.05))
             {
                 return false;
             }
+            let mut points = row.field(c"pts");
+            points.at(index).set_xy(q);
+            points.at(next).set_xy(r);
+        } else if count == 4 && shape.flag(c"box") && closed {
+            // A box retains its local axes, including after rotation.
+            let opposite = point((index + 2) % 4);
+            let d = sub(dest, opposite);
+            let ux = unit(sub(point(next), opposite));
+            let uy = perp(ux);
+            if fabs(dot(d, ux)) < 0.05 || fabs(dot(d, uy)) < 0.05 {
+                return false;
+            }
+            let mut points = row.field(c"pts");
+            points.at(index).set_xy(dest);
+            points
+                .at(next)
+                .set_xy(cad_round(add(opposite, mul(ux, dot(ux, d)))));
+            points
+                .at(prev)
+                .set_xy(cad_round(add(opposite, mul(uy, dot(uy, d)))));
+        } else {
+            if count > 1
+                && (((index != 0 || closed) && dist(dest, point(prev)) < 0.05)
+                    || ((next != 0 || closed) && dist(dest, point(next)) < 0.05))
+            {
+                return false;
+            }
+            if shape.is(c"kind", c"arc") {
+                if count != 3 {
+                    return false;
+                }
+                let [a, b, c] = [0, 1, 2].map(|i| if index == i { dest } else { point(i) });
+                if arc_through(a, b, c).is_none() {
+                    return false;
+                }
+            }
+            row.field(c"pts").at(index).set_xy(dest);
+            row.unset(c"rect");
         }
-        setxy(at(pts, index), dest);
-        unset(o, c"rect".as_ptr().cast_mut());
+        true
     }
-    return true;
+}
+
+/// # Safety
+/// Supply a writable CAD item or detached copy. The active catalog and
+/// drawing remain readable during preparation. No references are retained.
+#[no_mangle]
+pub unsafe extern "C" fn cad_drag_shape(o: *mut Json, handle: i32, start: V, end: V) -> bool {
+    if o.is_null() || !editor_available() {
+        return false;
+    }
+    let drag = ShapeDrag {
+        handle,
+        start,
+        ..ShapeDrag::active(end)
+    };
+    let edit = unsafe {
+        CadDrag::new(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(app().prefs.get()),
+            PlanRef::from_raw(o),
+            drag,
+        )
+    };
+    edit.apply(unsafe { PlanEdit::from_raw(o) })
+}
+
+#[test]
+fn rejected_cad_changes_leave_original_points_and_flags_intact() {
+    let mut row = json::Owned::from_bytes(
+        br#"{"kind":"arc","pts":[{"x":0,"y":0},{"x":5,"y":10},{"x":10,"y":0}],"rect":true}"#,
+    )
+    .unwrap();
+    for handle in [i32::MIN, -1, 99, 102, 103, 106, i32::MAX] {
+        let drag = ShapeDrag {
+            handle,
+            start: v(5., 10.),
+            dest: v(5., 0.),
+            ctrl: false,
+            shift: false,
+            zoom: 1.,
+        };
+        let op = CadDrag::new(
+            PlanRef::empty(),
+            PlanRef::empty(),
+            PlanRef::empty(),
+            row.view(),
+            drag,
+        );
+        assert!(!op.apply(row.edit()));
+        assert_eq!(row.view().field(c"pts").at(1).xy().y, 10.);
+        assert!(row.view().flag(c"rect"));
+    }
 }
 
 unsafe fn use_defaults(p: *mut Json, o: *mut Json) {

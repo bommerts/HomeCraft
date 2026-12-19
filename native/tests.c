@@ -18909,6 +18909,9 @@ static void test_cad_property_edits(void) {
     o = cad_box(CAD_BOX, v(200, 100), v(300, 160));
     select_one(o);
     Json *preview = copy(o);
+    CHECK(!cad_drag_shape(preview, INT_MIN, v(250, 100), v(280, 80)));
+    CHECK(!cad_drag_shape(preview, INT_MAX, v(250, 100), v(280, 80)));
+    CHECK(!cad_drag_shape(preview, 101, v(250, 100), v(280, NAN)));
     CHECK(cad_drag_shape(preview, 101, v(250, 100), v(280, 80)));
     CLOSE_TO(cad_area(o), 6000);
     gesture_drag(250, 100, 280, 80, 0);
