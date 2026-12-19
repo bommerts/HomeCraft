@@ -1918,477 +1918,275 @@ fn stock_feet(inches: f64) -> f64 {
     return clamp(ceil(inches / 24.0f64) * 2.0f64, 8.0f64, 20.0f64);
 }
 
-unsafe fn deck_cost(p: *mut Json, rows: *mut Json, mut d: Deck) {
-    let mut code: [i8; 256] = [0; 256];
-    let mut label: [i8; 512] = [0; 512];
-    let mat: *mut i8 = if !d.material.is_null() {
-        d.material
-    } else {
-        c"".as_ptr().cast_mut()
-    };
-    let name: *mut i8 = value(
-        material_def(scene_library(), p, mat),
-        c"name".as_ptr().cast_mut(),
-        mat,
-    );
+fn deck_cost(
+    lib: PlanRef<'_>,
+    plan: PlanRef<'_>,
+    rows: &mut PlanEdit<'_>,
+    layout: &DeckLayout<'_>,
+) {
+    let d = &layout.deck;
+    let framing = c"Framing";
+    let foundation = c"Foundation";
+    let mat = layout.material;
+    let name = material_named(lib, plan, mat).text(c"name");
+    let name = if name.is_empty() { mat } else { name };
+    let count = |kind: i32| f64::from(d.counts[kind as usize]);
+    let feet = |kind: i32| ceil(d.lengths[kind as usize] / 12.);
     if d.slab {
-        let area: f64 = fabs(ring_area(d.outline, d.n));
+        let area = outline_area(&layout.outline).abs();
+        let yards = ceil((area * d.thickness * 10.) / 46656.) / 10.;
         if d.patio {
-            if strncmp(mat, c"concrete".as_ptr().cast_mut(), 8usize) == 0 {
-                rate(
-                    quantity(
-                        rows,
-                        c"Foundation".as_ptr().cast_mut(),
-                        c"concrete-patio".as_ptr().cast_mut(),
-                        c"Concrete, patio slab".as_ptr().cast_mut(),
-                        c"cy".as_ptr().cast_mut(),
-                        ceil((area * d.thickness * 10.0f64) / 46656.0f64) / 10.0f64,
-                    ),
-                    150.0f64,
+            if mat.to_bytes().starts_with(b"concrete") {
+                priced_quantity(
+                    rows,
+                    foundation,
+                    c"concrete-patio",
+                    c"Concrete, patio slab",
+                    c"cy",
+                    yards,
+                    150.,
                 );
             } else {
-                snprintf(
-                    &raw mut code as *mut i8,
-                    size_of::<[i8; 256]>(),
-                    c"paving-%s".as_ptr().cast_mut(),
-                    mat,
-                );
-                snprintf(
-                    &raw mut label as *mut i8,
-                    size_of::<[i8; 512]>(),
-                    c"%s paving".as_ptr().cast_mut(),
-                    name,
-                );
-                rate(
-                    quantity(
-                        rows,
-                        c"Foundation".as_ptr().cast_mut(),
-                        &raw mut code as *mut i8,
-                        &raw mut label as *mut i8,
-                        c"sf".as_ptr().cast_mut(),
-                        ceil((area / 144.0f64) * 1.05f64),
-                    ),
-                    if !strstr(mat, c"flagstone".as_ptr().cast_mut()).is_null() {
-                        9.5f64
-                    } else {
-                        5.5f64
-                    },
+                let code = bounded_label(&[c"paving-", mat], 255);
+                let label = bounded_label(&[name, c" paving"], 511);
+                let price = if mat.to_bytes().windows(9).any(|s| s == b"flagstone") {
+                    9.5
+                } else {
+                    5.5
+                };
+                priced_quantity(
+                    rows,
+                    foundation,
+                    &code,
+                    &label,
+                    c"sf",
+                    ceil((area / 144.) * 1.05),
+                    price,
                 );
             }
-            rate(
-                quantity(
-                    rows,
-                    c"Foundation".as_ptr().cast_mut(),
-                    c"gravel-base".as_ptr().cast_mut(),
-                    c"Gravel base under patio (4 in)".as_ptr().cast_mut(),
-                    c"cy".as_ptr().cast_mut(),
-                    ceil((area * 40.0f64) / 46656.0f64) / 10.0f64,
-                ),
-                48.0f64,
+            priced_quantity(
+                rows,
+                foundation,
+                c"gravel-base",
+                c"Gravel base under patio (4 in)",
+                c"cy",
+                ceil((area * 40.) / 46656.) / 10.,
+                48.,
             );
         } else {
-            rate(
-                quantity(
-                    rows,
-                    c"Foundation".as_ptr().cast_mut(),
-                    c"concrete-porch".as_ptr().cast_mut(),
-                    c"Concrete, porch slab and fill".as_ptr().cast_mut(),
-                    c"cy".as_ptr().cast_mut(),
-                    ceil((area * d.thickness * 10.0f64) / 46656.0f64) / 10.0f64,
-                ),
-                150.0f64,
+            priced_quantity(
+                rows,
+                foundation,
+                c"concrete-porch",
+                c"Concrete, porch slab and fill",
+                c"cy",
+                yards,
+                150.,
             );
-            rate(
-                quantity(
-                    rows,
-                    c"Foundation".as_ptr().cast_mut(),
-                    c"concrete-steps".as_ptr().cast_mut(),
-                    c"Concrete steps".as_ptr().cast_mut(),
-                    c"ea".as_ptr().cast_mut(),
-                    d.counts[DK_STEP_BLOCK as usize] as f64,
-                ),
-                95.0f64,
+            priced_quantity(
+                rows,
+                foundation,
+                c"concrete-steps",
+                c"Concrete steps",
+                c"ea",
+                count(DK_STEP_BLOCK),
+                95.,
             );
         }
-    } else if d.n >= 3 {
-        snprintf(
-            &raw mut code as *mut i8,
-            size_of::<[i8; 256]>(),
-            c"decking-%s".as_ptr().cast_mut(),
-            mat,
-        );
-        snprintf(
-            &raw mut label as *mut i8,
-            size_of::<[i8; 512]>(),
-            c"Decking, %s 5/4 x %.0f".as_ptr().cast_mut(),
-            name,
-            floor(number(d.cfg, c"boardWidth".as_ptr().cast_mut(), 5.5f64) + 1.0f64),
-        );
-        let boards: *mut Json = quantity(
-            rows,
-            c"Framing".as_ptr().cast_mut(),
-            &raw mut code as *mut i8,
-            &raw mut label as *mut i8,
-            c"lf".as_ptr().cast_mut(),
-            ceil((d.plank_length * 1.1f64 + d.lengths[DK_STEP as usize]) / 12.0f64),
-        );
-        if !boards.is_null() {
-            setstr(
-                boards,
-                c"notes".as_ptr().cast_mut(),
-                c"Includes 10% waste".as_ptr().cast_mut(),
-            );
+    } else if layout.outline.len() >= 3 {
+        let code = bounded_label(&[c"decking-", mat], 255);
+        let width = floor(layout.cfg.number(c"boardWidth", 5.5) + 1.);
+        let size = CString::new(format!(" 5/4 x {width:.0}")).unwrap_or_default();
+        let label = bounded_label(&[c"Decking, ", name, &size], 511);
+        let qty = ceil((d.plank_length * 1.1 + d.lengths[DK_STEP as usize]) / 12.);
+        if let Some(mut boards) = add_quantity(rows, framing, &code, &label, c"lf", qty) {
+            boards.set_text(c"notes", c"Includes 10% waste");
+            boards.set_number(c"unitCost", 3.6);
         }
-        rate(boards, 3.6f64);
-        let stock: *mut i8 = if d.post_width < 4.0f64 {
-            c"4x4".as_ptr().cast_mut()
-        } else {
-            c"6x6".as_ptr().cast_mut()
-        };
-        {
-            let mut i: i32 = 0;
-            while i < d.used {
-                {
-                    let t: DeckPart = *d.parts.offset(i as isize);
-                    if t.type_ == DK_JOIST {
-                        let ft: f64 = stock_feet(t.length);
-                        snprintf(
-                            &raw mut code as *mut i8,
-                            size_of::<[i8; 256]>(),
-                            c"joist-pt-%s-%.0f".as_ptr().cast_mut(),
-                            d.joist_size,
-                            ft,
-                        );
-                        snprintf(
-                            &raw mut label as *mut i8,
-                            size_of::<[i8; 512]>(),
-                            c"Joist, %s treated, %.0f ft".as_ptr().cast_mut(),
-                            d.joist_size,
-                            ft,
-                        );
-                        rate(
-                            quantity(
-                                rows,
-                                c"Framing".as_ptr().cast_mut(),
-                                &raw mut code as *mut i8,
-                                &raw mut label as *mut i8,
-                                c"ea".as_ptr().cast_mut(),
-                                1.0f64,
-                            ),
-                            ((ft * d.joist_depth) / 7.25f64) * 1.9f64,
-                        );
-                    } else if t.type_ == DK_POST {
-                        let ft: f64 = stock_feet(t.depth + 12.0f64);
-                        snprintf(
-                            &raw mut code as *mut i8,
-                            size_of::<[i8; 256]>(),
-                            c"post-pt-%s-%.0f".as_ptr().cast_mut(),
-                            stock,
-                            ft,
-                        );
-                        snprintf(
-                            &raw mut label as *mut i8,
-                            size_of::<[i8; 512]>(),
-                            c"Post, %s treated, %.0f ft".as_ptr().cast_mut(),
-                            stock,
-                            ft,
-                        );
-                        rate(
-                            quantity(
-                                rows,
-                                c"Framing".as_ptr().cast_mut(),
-                                &raw mut code as *mut i8,
-                                &raw mut label as *mut i8,
-                                c"ea".as_ptr().cast_mut(),
-                                1.0f64,
-                            ),
-                            ft * (if d.post_width < 4.0f64 {
-                                2.2f64
-                            } else {
-                                4.5f64
-                            }),
-                        );
-                    }
+        let stock = if d.post_width < 4. { c"4x4" } else { c"6x6" };
+        let joist = layout.joist_size;
+        for part in &layout.parts {
+            let (prefix, title, size, ft, price) = match part.type_ {
+                DK_JOIST => {
+                    let ft = stock_feet(part.length);
+                    (
+                        c"joist-pt-",
+                        c"Joist, ",
+                        joist,
+                        ft,
+                        (ft * d.joist_depth / 7.25) * 1.9,
+                    )
                 }
-                i += 1;
-            }
-        }
-        snprintf(
-            &raw mut code as *mut i8,
-            size_of::<[i8; 256]>(),
-            c"post-base-%s".as_ptr().cast_mut(),
-            stock,
-        );
-        snprintf(
-            &raw mut label as *mut i8,
-            size_of::<[i8; 512]>(),
-            c"Post base, %s".as_ptr().cast_mut(),
-            stock,
-        );
-        rate(
-            quantity(
-                rows,
-                c"Hardware".as_ptr().cast_mut(),
-                &raw mut code as *mut i8,
-                &raw mut label as *mut i8,
-                c"ea".as_ptr().cast_mut(),
-                d.counts[DK_POST as usize] as f64,
-            ),
-            ((if d.post_width < 4.0f64 { 14 } else { 22 }) as f64),
-        );
-        snprintf(
-            &raw mut code as *mut i8,
-            size_of::<[i8; 256]>(),
-            c"joist-hanger-%s".as_ptr().cast_mut(),
-            d.joist_size,
-        );
-        snprintf(
-            &raw mut label as *mut i8,
-            size_of::<[i8; 512]>(),
-            c"Joist hanger, %s".as_ptr().cast_mut(),
-            d.joist_size,
-        );
-        rate(
-            quantity(
-                rows,
-                c"Hardware".as_ptr().cast_mut(),
-                &raw mut code as *mut i8,
-                &raw mut label as *mut i8,
-                c"ea".as_ptr().cast_mut(),
-                (2 * d.counts[DK_JOIST as usize]) as f64,
-            ),
-            1.6f64,
-        );
-        {
-            let mut i: i32 = 0;
-            while i < 2 {
-                {
-                    snprintf(
-                        &raw mut code as *mut i8,
-                        size_of::<[i8; 256]>(),
-                        c"%s-pt-%s".as_ptr().cast_mut(),
-                        if i != 0 {
-                            c"ledger".as_ptr().cast_mut()
-                        } else {
-                            c"rim".as_ptr().cast_mut()
-                        },
-                        d.joist_size,
-                    );
-                    snprintf(
-                        &raw mut label as *mut i8,
-                        size_of::<[i8; 512]>(),
-                        c"%s, %s treated".as_ptr().cast_mut(),
-                        if i != 0 {
-                            c"Ledger".as_ptr().cast_mut()
-                        } else {
-                            c"Rim joist".as_ptr().cast_mut()
-                        },
-                        d.joist_size,
-                    );
-                    rate(
-                        quantity(
-                            rows,
-                            c"Framing".as_ptr().cast_mut(),
-                            &raw mut code as *mut i8,
-                            &raw mut label as *mut i8,
-                            c"lf".as_ptr().cast_mut(),
-                            ceil(
-                                d.lengths[(if i != 0 { DK_LEDGER } else { DK_RIM }) as usize]
-                                    / 12.0f64,
-                            ),
-                        ),
-                        2.1f64,
-                    );
+                DK_POST => {
+                    let ft = stock_feet(part.depth + 12.);
+                    (
+                        c"post-pt-",
+                        c"Post, ",
+                        stock,
+                        ft,
+                        ft * if d.post_width < 4. { 2.2 } else { 4.5 },
+                    )
                 }
-                i += 1;
-            }
+                _ => continue,
+            };
+            let ft = CString::new(format!("{ft:.0}")).unwrap_or_default();
+            let code = bounded_label(&[prefix, size, c"-", &ft], 255);
+            let label = bounded_label(&[title, size, c" treated, ", &ft, c" ft"], 511);
+            priced_quantity(rows, framing, &code, &label, c"ea", 1., price);
         }
-        rate(
-            quantity(
-                rows,
-                c"Hardware".as_ptr().cast_mut(),
-                c"ledger-lag".as_ptr().cast_mut(),
-                c"Ledger lag screws 1/2 x 4 in".as_ptr().cast_mut(),
-                c"ea".as_ptr().cast_mut(),
-                2.0f64 * ceil(d.lengths[DK_LEDGER as usize] / 16.0f64),
-            ),
-            1.2f64,
-        );
-        snprintf(
-            &raw mut code as *mut i8,
-            size_of::<[i8; 256]>(),
-            c"beam-pt-%d-%s".as_ptr().cast_mut(),
-            d.plies,
-            d.beam_size,
-        );
-        snprintf(
-            &raw mut label as *mut i8,
-            size_of::<[i8; 512]>(),
-            c"Beam, %d-ply %s treated".as_ptr().cast_mut(),
-            d.plies,
-            d.beam_size,
-        );
-        rate(
-            quantity(
-                rows,
-                c"Framing".as_ptr().cast_mut(),
-                &raw mut code as *mut i8,
-                &raw mut label as *mut i8,
-                c"lf".as_ptr().cast_mut(),
-                ceil(d.lengths[DK_BEAM as usize] / 12.0f64),
-            ),
-            (3.25f64 * (d.plies as f64) * d.beam_depth) / 9.25f64,
-        );
-        let pads: *mut Json = quantity(
+        let code = bounded_label(&[c"post-base-", stock], 255);
+        let label = bounded_label(&[c"Post base, ", stock], 511);
+        priced_quantity(
             rows,
-            c"Foundation".as_ptr().cast_mut(),
-            c"footing-deck".as_ptr().cast_mut(),
-            c"Deck footing, 16 in diameter x 42 in".as_ptr().cast_mut(),
-            c"ea".as_ptr().cast_mut(),
-            d.counts[DK_FOOT as usize] as f64,
+            c"Hardware",
+            &code,
+            &label,
+            c"ea",
+            count(DK_POST),
+            if d.post_width < 4. { 14. } else { 22. },
         );
-        if !pads.is_null() {
-            snprintf(
-                &raw mut label as *mut i8,
-                size_of::<[i8; 512]>(),
-                c"%.1f cy of concrete".as_ptr().cast_mut(),
-                ceil(
-                    ((3.141592653589793f64
-                        * 64.0f64
-                        * 42.0f64
-                        * num(pads, c"qty".as_ptr().cast_mut()))
-                        / 46656.0f64)
-                        * 10.0f64,
-                ) / 10.0f64,
-            );
-            setstr(
-                pads,
-                c"notes".as_ptr().cast_mut(),
-                &raw mut label as *mut i8,
-            );
+        let code = bounded_label(&[c"joist-hanger-", joist], 255);
+        let label = bounded_label(&[c"Joist hanger, ", joist], 511);
+        priced_quantity(
+            rows,
+            c"Hardware",
+            &code,
+            &label,
+            c"ea",
+            2. * count(DK_JOIST),
+            1.6,
+        );
+        for (kind, prefix, title) in [
+            (DK_RIM, c"rim-pt-", c"Rim joist, "),
+            (DK_LEDGER, c"ledger-pt-", c"Ledger, "),
+        ] {
+            let code = bounded_label(&[prefix, joist], 255);
+            let label = bounded_label(&[title, joist, c" treated"], 511);
+            priced_quantity(rows, framing, &code, &label, c"lf", feet(kind), 2.1);
         }
-        rate(pads, 12.0f64);
-        rate(
-            quantity(
-                rows,
-                c"Framing".as_ptr().cast_mut(),
-                c"stringer-pt-2x12".as_ptr().cast_mut(),
-                c"Stair stringer, 2x12 treated".as_ptr().cast_mut(),
-                c"ea".as_ptr().cast_mut(),
-                d.counts[DK_STRINGER as usize] as f64,
-            ),
-            28.0f64,
+        priced_quantity(
+            rows,
+            c"Hardware",
+            c"ledger-lag",
+            c"Ledger lag screws 1/2 x 4 in",
+            c"ea",
+            2. * ceil(d.lengths[DK_LEDGER as usize] / 16.),
+            1.2,
         );
-        rate(
-            quantity(
-                rows,
-                c"Foundation".as_ptr().cast_mut(),
-                c"landing-pad".as_ptr().cast_mut(),
-                c"Concrete landing pad".as_ptr().cast_mut(),
-                c"ea".as_ptr().cast_mut(),
-                d.counts[DK_PAD as usize] as f64,
-            ),
-            140.0f64,
+        let plies = CString::new(d.plies.to_string()).unwrap_or_default();
+        let code = bounded_label(&[c"beam-pt-", &plies, c"-", layout.beam_size], 255);
+        let label = bounded_label(
+            &[c"Beam, ", &plies, c"-ply ", layout.beam_size, c" treated"],
+            511,
         );
-        rate(
-            quantity(
-                rows,
-                c"Framing".as_ptr().cast_mut(),
-                c"deck-skirt".as_ptr().cast_mut(),
-                c"Skirt boards".as_ptr().cast_mut(),
-                c"lf".as_ptr().cast_mut(),
-                ceil(d.lengths[DK_SKIRT as usize] / 12.0f64),
-            ),
-            6.0f64,
+        priced_quantity(
+            rows,
+            framing,
+            &code,
+            &label,
+            c"lf",
+            feet(DK_BEAM),
+            3.25 * f64::from(d.plies) * d.beam_depth / 9.25,
+        );
+        if let Some(mut pads) = add_quantity(
+            rows,
+            foundation,
+            c"footing-deck",
+            c"Deck footing, 16 in diameter x 42 in",
+            c"ea",
+            count(DK_FOOT),
+        ) {
+            let yards =
+                ceil((std::f64::consts::PI * 64. * 42. * pads.view().num(c"qty") / 46656.) * 10.)
+                    / 10.;
+            let note = CString::new(format!("{yards:.1} cy of concrete")).unwrap_or_default();
+            pads.set_text(c"notes", &note);
+            pads.set_number(c"unitCost", 12.);
+        }
+        priced_quantity(
+            rows,
+            framing,
+            c"stringer-pt-2x12",
+            c"Stair stringer, 2x12 treated",
+            c"ea",
+            count(DK_STRINGER),
+            28.,
+        );
+        priced_quantity(
+            rows,
+            foundation,
+            c"landing-pad",
+            c"Concrete landing pad",
+            c"ea",
+            count(DK_PAD),
+            140.,
+        );
+        priced_quantity(
+            rows,
+            framing,
+            c"deck-skirt",
+            c"Skirt boards",
+            c"lf",
+            feet(DK_SKIRT),
+            6.,
         );
     }
-    rate(
-        quantity(
-            rows,
-            c"Framing".as_ptr().cast_mut(),
-            c"deck-gate".as_ptr().cast_mut(),
-            c"Deck gate with hardware".as_ptr().cast_mut(),
-            c"ea".as_ptr().cast_mut(),
-            d.counts[DK_GATE as usize] as f64,
-        ),
-        180.0f64,
+    priced_quantity(
+        rows,
+        framing,
+        c"deck-gate",
+        c"Deck gate with hardware",
+        c"ea",
+        count(DK_GATE),
+        180.,
     );
-    rate(
-        quantity(
-            rows,
-            c"Framing".as_ptr().cast_mut(),
-            c"porch-beam".as_ptr().cast_mut(),
-            c"Porch beam, 3-ply 2x10 wrapped".as_ptr().cast_mut(),
-            c"lf".as_ptr().cast_mut(),
-            ceil(d.lengths[DK_LINTEL as usize] / 12.0f64),
-        ),
-        14.0f64,
+    priced_quantity(
+        rows,
+        framing,
+        c"porch-beam",
+        c"Porch beam, 3-ply 2x10 wrapped",
+        c"lf",
+        feet(DK_LINTEL),
+        14.,
     );
     if d.counts[DK_LINTEL as usize] != 0 {
-        rate(
-            quantity(
-                rows,
-                c"Framing".as_ptr().cast_mut(),
-                c"porch-post".as_ptr().cast_mut(),
-                c"Porch post, 6x6 wrapped".as_ptr().cast_mut(),
-                c"ea".as_ptr().cast_mut(),
-                d.counts[DK_COLUMN as usize] as f64,
-            ),
-            85.0f64,
+        priced_quantity(
+            rows,
+            framing,
+            c"porch-post",
+            c"Porch post, 6x6 wrapped",
+            c"ea",
+            count(DK_COLUMN),
+            85.,
         );
     }
-    if d.rails.n != 0 && d.counts[DK_GATE as usize] == 0 {
-        let mut len: f64 = 0.0f64;
-        {
-            let mut i: i32 = 0;
-            while i < d.rails.n {
-                if ((*d.rails.runs.offset(i as isize)).step <= 0.001f64) {
-                    len += dist(
-                        (*d.rails.runs.offset(i as isize)).a,
-                        (*d.rails.runs.offset(i as isize)).b,
-                    );
-                }
-                i += 1;
-            }
-        }
-        let style: *mut i8 = (*d.rails.runs.offset(0isize)).style;
-        snprintf(
-            &raw mut code as *mut i8,
-            size_of::<[i8; 256]>(),
-            c"railing-%s".as_ptr().cast_mut(),
-            style,
-        );
-        snprintf(
-            &raw mut label as *mut i8,
-            size_of::<[i8; 512]>(),
-            c"Deck railing, %s".as_ptr().cast_mut(),
-            style,
-        );
-        rate(
-            quantity(
-                rows,
-                c"Framing".as_ptr().cast_mut(),
-                &raw mut code as *mut i8,
-                &raw mut label as *mut i8,
-                c"lf".as_ptr().cast_mut(),
-                ceil(len / 12.0f64),
-            ),
-            (if strcmp(style, c"glass".as_ptr().cast_mut()) == 0 {
-                120
-            } else {
-                (if strcmp(style, c"cable".as_ptr().cast_mut()) == 0 {
-                    85
-                } else {
-                    (if strcmp(style, c"metal".as_ptr().cast_mut()) == 0 {
-                        60
-                    } else {
-                        42
-                    })
-                })
-            }) as f64,
+    let rails = layout.rails.pieces();
+    if let Some(first) = rails.first().filter(|_| d.counts[DK_GATE as usize] == 0) {
+        let length: f64 = rails
+            .iter()
+            .map(|r| r.run())
+            .filter(|r| r.step <= 0.001)
+            .map(|r| dist(r.a, r.b))
+            .sum();
+        let style = first.style;
+        let code = bounded_label(&[c"railing-", style], 255);
+        let label = bounded_label(&[c"Deck railing, ", style], 511);
+        let price = match style.to_bytes() {
+            b"glass" => 120.,
+            b"cable" => 85.,
+            b"metal" => 60.,
+            _ => 42.,
+        };
+        priced_quantity(
+            rows,
+            framing,
+            &code,
+            &label,
+            c"lf",
+            ceil(length / 12.),
+            price,
         );
     }
-    free_deck(&raw mut d);
 }
 
 unsafe fn cost_code(out: *mut i8, cap: usize, key: *mut i8) {
@@ -4535,11 +4333,19 @@ unsafe fn other_lines(p: *mut Json, rows: *mut Json, level: *mut i8) {
                                         );
                                     }
                                     5 => {
-                                        deck_cost(
-                                            p,
-                                            rows,
-                                            deck_layout(p, o, null_mut::<Faces>(), -1i32),
+                                        let (lib, plan) = (
+                                            PlanRef::from_raw(scene_library().data),
+                                            PlanRef::from_raw(p),
                                         );
+                                        let deck = deck_shape(
+                                            lib,
+                                            plan,
+                                            PlanRef::from_raw(o),
+                                            None,
+                                            -1,
+                                            false,
+                                        );
+                                        deck_cost(lib, plan, &mut PlanEdit::from_raw(rows), &deck);
                                     }
                                     6 => {
                                         let (plan, piece) =
@@ -6490,7 +6296,19 @@ unsafe fn calculate(
                     }
                     if platform {
                         if scope.is_null() || (perimeter as i32) != 0 {
-                            deck_cost(p, rows, deck_layout(p, r.tag, &raw mut faces, j));
+                            let (lib, plan) = (
+                                PlanRef::from_raw(scene_library().data),
+                                PlanRef::from_raw(p),
+                            );
+                            let deck = deck_shape(
+                                lib,
+                                plan,
+                                PlanRef::empty(),
+                                Some(FaceView::from_raw(&faces)),
+                                j,
+                                false,
+                            );
+                            deck_cost(lib, plan, &mut PlanEdit::from_raw(rows), &deck);
                         }
                     } else {
                         if !details.is_null() {
@@ -6550,7 +6368,17 @@ unsafe fn calculate(
                                 c"kind".as_ptr().cast_mut(),
                                 c"deck-railing".as_ptr().cast_mut(),
                             ) {
-                                deck_cost(p, rows, deck_railing(p, w, &raw mut faces));
+                                let (lib, plan) = (
+                                    PlanRef::from_raw(scene_library().data),
+                                    PlanRef::from_raw(p),
+                                );
+                                let deck = deck_rails(
+                                    lib,
+                                    plan,
+                                    PlanRef::from_raw(w),
+                                    Some(FaceView::from_raw(&faces)),
+                                );
+                                deck_cost(lib, plan, &mut PlanEdit::from_raw(rows), &deck);
                             } else if PlanRef::from_raw(w).is(c"kind", c"railing") {
                                 let mut rails = Rails::default();
                                 rails.wall(PlanRef::from_raw(p), PlanRef::from_raw(w));
@@ -7806,6 +7634,24 @@ mod amount_tests {
         assert!(!code_prefix(c"brickwork", c"brick"));
         assert!(code_prefix(c"Brick:finish", c"brick"));
         assert!(code_prefix(c"Brick:finish", c"brick:"));
+    }
+
+    #[test]
+    fn patio_uses_the_same_gravel_base_under_concrete_and_paving() {
+        let mut owner=json::Owned::from_bytes(br#"{"levelId":"f","kind":"patio","pts":[{"x":0,"y":0},{"x":120,"y":0},{"x":120,"y":120},{"x":0,"y":120}]}"#).unwrap();
+        let plan = json::Owned::from_bytes(br#"{"levels":[{"id":"f"}]}"#).unwrap();
+        for (material, code, rate) in [
+            (c"concrete-broom", c"concrete-patio", 150.),
+            (c"flat-flagstone", c"paving-flat-flagstone", 9.5),
+        ] {
+            owner.edit().set_text(c"material", material);
+            let layout = deck_shape(PlanRef::empty(), plan.view(), owner.view(), None, -1, false);
+            let mut rows = json::Owned::empty_object();
+            deck_cost(PlanRef::empty(), plan.view(), &mut rows.edit(), &layout);
+            assert_eq!(rows.view().field(code).num(c"unitCost"), rate);
+            assert_eq!(rows.view().field(c"gravel-base").num(c"qty"), 1.3);
+            assert_eq!(rows.view().count(), 2);
+        }
     }
 
     #[test]
