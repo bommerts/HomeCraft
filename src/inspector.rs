@@ -4281,7 +4281,7 @@ impl InspectorChoices {
         items.edit().append_owned(named_choice(id, label))
     }
 
-    fn root(&self) -> *mut Json {
+    pub(crate) fn root(&self) -> *mut Json {
         self.0.borrow_mut().as_mut_ptr()
     }
 }
@@ -4343,6 +4343,17 @@ impl InspectorField {
 }
 
 impl InspectorFields {
+    pub(crate) fn surface_slots(&mut self, choices: &InspectorChoices) -> Vec<CString> {
+        self.0
+            .iter_mut()
+            .filter_map(|field| {
+                let slot = finish_slot(field.kind, &field.key)?.to_owned();
+                field.shared_items(choices);
+                Some(slot)
+            })
+            .collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn entry(&self, index: usize) -> Option<(&CStr, &[u16], i32, i32)> {
         let field = self.0.get(index)?;

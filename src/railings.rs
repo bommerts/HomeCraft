@@ -3002,89 +3002,189 @@ const rail_finishes: &[Setting; 5] = &[
         ..Setting::EMPTY
     },
 ];
-unsafe fn railing_dialog(o: *mut Json) {
-    let mut f: [Setting; 12] = [Setting { page: wide_ptr!("General"), path: c"height".as_ptr().cast_mut(), label: wide_ptr!("Height"), type_: POSITIVE, initial: 36.0f64, min: 1.0f64, max: 300.0f64, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"thickness".as_ptr().cast_mut(), label: wide_ptr!("Width"), type_: POSITIVE, initial: 3.5f64, min: 0.5f64, max: 48.0f64, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"railStyle".as_ptr().cast_mut(), label: wide_ptr!("Railing style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"balusters=Balusters|open=Open|middle=Middle rail|solid=Solid|glass=Glass|cable=Cable".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"newelSpacing".as_ptr().cast_mut(), label: wide_ptr!("Post spacing (0 for ends)"), type_: DISTANCE, initial: 72.0f64, min: 0.0f64, max: 480.0f64, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"balusterSpacing".as_ptr().cast_mut(), label: wide_ptr!("Baluster spacing"), type_: POSITIVE, initial: 4.0f64, min: 1.0f64, max: 72.0f64, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"noRoomDef".as_ptr().cast_mut(), label: wide_ptr!("Ignore for room detection"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"label".as_ptr().cast_mut(), label: wide_ptr!("Label"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Posts and Rails"), path: c"newels".as_ptr().cast_mut(), label: wide_ptr!("Newel posts"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Posts and Rails"), path: c"newelWidth".as_ptr().cast_mut(), label: wide_ptr!("Newel width"), type_: POSITIVE, initial: rail_post_width(o), min: 1.0f64, max: 12.0f64, ..Default::default() }, Setting { page: wide_ptr!("Posts and Rails"), path: c"balusterWidth".as_ptr().cast_mut(), label: wide_ptr!("Baluster width"), type_: POSITIVE, initial: 1.25f64, min: 0.5f64, max: 6.0f64, ..Default::default() }, Setting { page: wide_ptr!("Posts and Rails"), path: c"handrailWidth".as_ptr().cast_mut(), label: wide_ptr!("Handrail width"), type_: POSITIVE, initial: 2.5f64, min: 1.0f64, max: 8.0f64, ..Default::default() }, Setting { page: wide_ptr!("Posts and Rails"), path: c"handrailHeight".as_ptr().cast_mut(), label: wide_ptr!("Handrail height"), type_: POSITIVE, initial: 1.75f64, min: 0.75f64, max: 8.0f64, ..Default::default() }];
-    let t: *mut Json = copy(o);
-    setstr(
-        t,
-        c"railStyle".as_ptr().cast_mut(),
-        rail_style(PlanRef::from_raw(o)).as_ptr().cast_mut(),
+fn railing_materials(fields: &mut InspectorFields) {
+    fields.add(
+        wide_str!("Materials"),
+        c"_finish.rail",
+        wide_str!("Handrail"),
+        CHOICE,
     );
-    let mut fields: [Setting; 18] = [Setting::default(); 18];
-    memcpy(
-        (&raw mut fields as *mut Setting) as *mut c_void,
-        (&raw mut f as *mut Setting) as *mut c_void,
-        size_of::<[Setting; 12]>(),
+    fields.add(
+        wide_str!("Materials"),
+        c"_finish.baluster",
+        wide_str!("Balusters or cables"),
+        CHOICE,
     );
-    let mut n: i32 = ((size_of::<[Setting; 12]>() / size_of::<Setting>()) as i32);
-    let mut gaps: [Range1; 256] = [Range1::default(); 256];
-    let total: i32 = rail_gaps(
-        plan(),
-        o,
-        &raw mut gaps as *mut Range1,
-        ((size_of::<[Range1; 256]>() / size_of::<Range1>()) as i32),
+    fields.add(
+        wide_str!("Materials"),
+        c"_finish.newel",
+        wide_str!("Newel posts"),
+        CHOICE,
     );
-    let mut info: [i8; 512] = [0; 512];
-    if total != 0 {
-        {
-            let mut j: i32 = 0;
-            'cycle1: while j < total {
-                {
-                    let used: usize = strlen(&raw mut info as *mut i8);
-                    if used + 70usize > size_of::<[i8; 512]>() {
-                        strcat(&raw mut info as *mut i8, c", ...".as_ptr().cast_mut());
-                        break 'cycle1;
-                    }
-                    let mut length0: [i8; 64] = [0; 64];
-                    plan_length(
-                        &raw mut length0 as *mut i8,
-                        gaps[j as usize].hi - gaps[j as usize].lo,
-                        plan(),
-                    );
-                    snprintf(
-                        (&raw mut info as *mut i8).offset(used as isize),
-                        size_of::<[i8; 512]>() - used,
-                        c"%s%s".as_ptr().cast_mut(),
-                        if j != 0 {
-                            c", ".as_ptr().cast_mut()
-                        } else {
-                            c"".as_ptr().cast_mut()
-                        },
-                        &raw mut length0 as *mut i8,
-                    );
-                }
-                j += 1;
+    fields.add(
+        wide_str!("Materials"),
+        c"_finish.panel",
+        wide_str!("Panels or half-wall"),
+        CHOICE,
+    );
+    fields.add(
+        wide_str!("Materials"),
+        c"_clear",
+        wide_str!("Restore original materials"),
+        CHECK_BOX,
+    );
+}
+
+fn railing_fields(drawing: PlanRef<'_>, o: PlanRef<'_>) -> InspectorFields {
+    let mut fields = InspectorFields::default();
+    fields
+        .add(
+            wide_str!("General"),
+            c"height",
+            wide_str!("Height"),
+            POSITIVE,
+        )
+        .range(36., 1., 300.);
+    fields
+        .add(
+            wide_str!("General"),
+            c"thickness",
+            wide_str!("Width"),
+            POSITIVE,
+        )
+        .range(3.5, 0.5, 48.);
+    fields
+        .add(
+            wide_str!("General"),
+            c"railStyle",
+            wide_str!("Railing style"),
+            CHOICE,
+        )
+        .options(
+            c"balusters=Balusters|open=Open|middle=Middle rail|solid=Solid|glass=Glass|cable=Cable",
+        );
+    fields
+        .add(
+            wide_str!("General"),
+            c"newelSpacing",
+            wide_str!("Post spacing (0 for ends)"),
+            DISTANCE,
+        )
+        .range(72., 0., 480.);
+    fields
+        .add(
+            wide_str!("General"),
+            c"balusterSpacing",
+            wide_str!("Baluster spacing"),
+            POSITIVE,
+        )
+        .range(4., 1., 72.);
+    fields.add(
+        wide_str!("General"),
+        c"noRoomDef",
+        wide_str!("Ignore for room detection"),
+        CHECK_BOX,
+    );
+    fields.add(wide_str!("General"), c"label", wide_str!("Label"), LABEL);
+    fields
+        .add(
+            wide_str!("Posts and Rails"),
+            c"newels",
+            wide_str!("Newel posts"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Posts and Rails"),
+            c"newelWidth",
+            wide_str!("Newel width"),
+            POSITIVE,
+        )
+        .range(post_width(o), 1., 12.);
+    fields
+        .add(
+            wide_str!("Posts and Rails"),
+            c"balusterWidth",
+            wide_str!("Baluster width"),
+            POSITIVE,
+        )
+        .range(1.25, 0.5, 6.);
+    fields
+        .add(
+            wide_str!("Posts and Rails"),
+            c"handrailWidth",
+            wide_str!("Handrail width"),
+            POSITIVE,
+        )
+        .range(2.5, 1., 8.);
+    fields
+        .add(
+            wide_str!("Posts and Rails"),
+            c"handrailHeight",
+            wide_str!("Handrail height"),
+            POSITIVE,
+        )
+        .range(1.75, 0.75, 8.);
+    let gaps = plan_gaps(drawing, o, SPAN_LIMIT);
+    if !gaps.is_empty() {
+        let mut text = String::new();
+        for gap in gaps {
+            if text.len() + 70 > 512 {
+                text.push_str(", ...");
+                break;
             }
+            if !text.is_empty() {
+                text.push_str(", ")
+            }
+            text.push_str(&plan_length_text(drawing, gap.hi - gap.lo));
         }
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Posts and Rails"),
-            path: c"_railGaps".as_ptr().cast_mut(),
-            label: wide_ptr!("Stair openings"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut info as *mut i8,
-            ..Default::default()
-        };
+        let info = CString::new(text).unwrap_or_default();
+        fields
+            .add(
+                wide_str!("Posts and Rails"),
+                c"_railGaps",
+                wide_str!("Stair openings"),
+                READ_FIELD,
+            )
+            .options(&info);
     }
-    fields[n as usize..][..rail_finishes.len()].copy_from_slice(rail_finishes);
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Railing Specification"),
-        target: t,
-        fields: &raw mut fields as *mut Setting,
-        count: (n + ((size_of::<[Setting; 5]>() / size_of::<Setting>()) as i32)),
-        ..Default::default()
+    railing_materials(&mut fields);
+    fields
+}
+
+/// # Safety
+/// Called on the editor thread with a live plan. Resolve the wall again
+/// after the modal loop, which can change or close its tab.
+unsafe fn railing_dialog(identity: *mut Json) {
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some(row) = DrawingRow::capture(drawing, c"walls", identity) else {
+        return;
     };
-    if inspect_finishes(&raw mut ui, o) {
-        merge_fields(o, t);
+    let wall = drawing.field(c"walls").resolve_child(identity);
+    let Some(mut draft) = wall.duplicate() else {
+        return;
+    };
+    draft.edit().set_text(c"railStyle", rail_style(wall));
+    let mut fields = railing_fields(drawing, wall);
+    if !unsafe {
+        edit_surface_fields(
+            &mut fields,
+            wide_str!("Railing Specification"),
+            &mut draft,
+            wall,
+        )
+    } {
+        return;
+    }
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let Some(index) = row.locate(drawing.view()) else {
+        return;
+    };
+    drawing.field(c"walls").at(index).merge(draft);
+    unsafe {
         changed(true);
     }
-    drop(t);
 }
 
 #[no_mangle]

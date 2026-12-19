@@ -2843,74 +2843,188 @@ pub unsafe extern "C" fn convert_deck_room(p: *mut Json, o: *mut Json) -> *mut J
     return tag;
 }
 
+fn deck_railing_fields() -> InspectorFields {
+    let mut fields = InspectorFields::default();
+    fields
+        .add(
+            wide_str!("Edge"),
+            c"deckRail.edge",
+            wide_str!("Edge type"),
+            CHOICE,
+        )
+        .options(c"railing=Railing|open=Open edge|gate=Gate|steps=Steps to grade");
+    fields.add(wide_str!("Edge"),c"deckRail.style",wide_str!("Railing style"),CHOICE).options(c"balusters=Wood balusters|metal=Metal balusters|cable=Cable|glass=Glass|horizontal=Horizontal boards");
+    fields
+        .add(
+            wide_str!("Edge"),
+            c"height",
+            wide_str!("Railing height"),
+            POSITIVE,
+        )
+        .range(36., 12., 120.);
+    fields
+        .add(
+            wide_str!("Edge"),
+            c"thickness",
+            wide_str!("Thickness"),
+            POSITIVE,
+        )
+        .range(3.5, 1., 24.);
+    fields
+        .add(
+            wide_str!("Edge"),
+            c"deckRail.postSpacing",
+            wide_str!("Maximum post spacing"),
+            POSITIVE,
+        )
+        .range(72., 24., 1200.);
+    fields.add(
+        wide_str!("Edge"),
+        c"deckRail.postToBeam",
+        wide_str!("Posts up to beam"),
+        CHECK_BOX,
+    );
+    fields.add(
+        wide_str!("Edge"),
+        c"autoPosts",
+        wide_str!("Follow porch for posts"),
+        CHECK_BOX,
+    );
+    fields.add(wide_str!("Edge"), c"label", wide_str!("Label"), LABEL);
+    fields.add(
+        wide_str!("Materials"),
+        c"_finish.railing",
+        wide_str!("Railing"),
+        CHOICE,
+    );
+    fields.add(
+        wide_str!("Materials"),
+        c"_finish.balusters",
+        wide_str!("Balusters"),
+        CHOICE,
+    );
+    fields.add(
+        wide_str!("Materials"),
+        c"_finish.posts",
+        wide_str!("Posts"),
+        CHOICE,
+    );
+    fields.add(
+        wide_str!("Materials"),
+        c"_finish.beam",
+        wide_str!("Beam"),
+        CHOICE,
+    );
+    fields.add(
+        wide_str!("Materials"),
+        c"_clear",
+        wide_str!("Restore original materials"),
+        CHECK_BOX,
+    );
+    fields
+}
+
+fn apply_deck_railing(mut wall: PlanEdit<'_>, mut draft: json::Owned, inferred: bool) {
+    if draft.view().flag(c"autoPosts")
+        || inferred && draft.view().field(c"deckRail").flag(c"postToBeam")
+    {
+        draft.edit().field(c"deckRail").unset(c"postToBeam");
+        wall.field(c"deckRail").unset(c"postToBeam");
+    }
+    draft.edit().unset(c"autoPosts");
+    wall.merge(draft);
+}
+
+/// # Safety
+/// The editor owns the plan and detected faces. Use the graph only to
+/// prepare the draft, then validate the wall before committing the edit.
+unsafe fn edit_deck_railing(identity: *mut Json) {
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some(row) = DrawingRow::capture(drawing, c"walls", identity) else {
+        return;
+    };
+    let wall = drawing.field(c"walls").resolve_child(identity);
+    let Some(mut draft) = wall.duplicate() else {
+        return;
+    };
+    let inferred = if wall.field(c"deckRail").has(c"postToBeam") {
+        false
+    } else {
+        let base = unsafe { PlanRef::from_raw(floor_data()) }.num(c"elevation");
+        let faces = DeckFaces {
+            plan: drawing,
+            graph: unsafe { FaceView::from_raw(app().faces.as_ptr()) },
+        };
+        let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+        let overhead = faces
+            .sides()
+            .filter(|side| side.wall.same_node(wall))
+            .any(|side| bay_context(lib, faces, side, base).overhead);
+        overhead
+    };
+    if inferred {
+        draft
+            .edit()
+            .ensure_object(c"deckRail")
+            .set_flag(c"postToBeam", true)
+    }
+    let mut fields = deck_railing_fields();
+    if !unsafe {
+        edit_surface_fields(
+            &mut fields,
+            wide_str!("Deck Railing Specification"),
+            &mut draft,
+            wall,
+        )
+    } {
+        return;
+    }
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let Some(index) = row.locate(drawing.view()) else {
+        return;
+    };
+    apply_deck_railing(drawing.field(c"walls").at(index), draft, inferred);
+    unsafe {
+        changed(true);
+    }
+}
+
+#[test]
+fn deck_posts_can_follow_the_porch_or_keep_an_explicit_setting() {
+    for (inferred, auto, want, expected) in [
+        (true, false, true, None),
+        (true, false, false, Some(false)),
+        (false, true, false, None),
+        (false, false, true, Some(true)),
+    ] {
+        let mut wall =
+            json::Owned::from_bytes(br#"{"deckRail":{"postToBeam":true,"edge":"gate"}}"#).unwrap();
+        let mut draft = json::Owned::empty_object();
+        draft
+            .edit()
+            .ensure_object(c"deckRail")
+            .set_flag(c"postToBeam", want);
+        draft.edit().set_flag(c"autoPosts", auto);
+        apply_deck_railing(wall.edit(), draft, inferred);
+        let rail = wall.view().field(c"deckRail");
+        assert_eq!(
+            rail.has(c"postToBeam").then(|| rail.flag(c"postToBeam")),
+            expected
+        );
+        assert!(rail.is(c"edge", c"gate"));
+        assert!(!wall.view().has(c"autoPosts"));
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn deck_specification(o: *mut Json) -> bool {
-    if o.is_null() {
+    if !editor_available() || o.is_null() {
         return false;
     }
-    if is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"deck-railing".as_ptr().cast_mut(),
-    ) {
-        let mut fields: [Setting; 13] = [Setting { page: wide_ptr!("Edge"), path: c"deckRail.edge".as_ptr().cast_mut(), label: wide_ptr!("Edge type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"railing=Railing|open=Open edge|gate=Gate|steps=Steps to grade".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Edge"), path: c"deckRail.style".as_ptr().cast_mut(), label: wide_ptr!("Railing style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"balusters=Wood balusters|metal=Metal balusters|cable=Cable|glass=Glass|horizontal=Horizontal boards".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Edge"), path: c"height".as_ptr().cast_mut(), label: wide_ptr!("Railing height"), type_: POSITIVE, initial: 36.0f64, min: 12.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Edge"), path: c"thickness".as_ptr().cast_mut(), label: wide_ptr!("Thickness"), type_: POSITIVE, initial: 3.5f64, min: 1.0f64, max: 24.0f64, ..Default::default() }, Setting { page: wide_ptr!("Edge"), path: c"deckRail.postSpacing".as_ptr().cast_mut(), label: wide_ptr!("Maximum post spacing"), type_: POSITIVE, initial: 72.0f64, min: 24.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Edge"), path: c"deckRail.postToBeam".as_ptr().cast_mut(), label: wide_ptr!("Posts up to beam"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Edge"), path: c"autoPosts".as_ptr().cast_mut(), label: wide_ptr!("Follow porch for posts"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Edge"), path: c"label".as_ptr().cast_mut(), label: wide_ptr!("Label"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Materials"), path: c"_finish.railing".as_ptr().cast_mut(), label: wide_ptr!("Railing"), type_: CHOICE, ..Default::default() }, Setting { page: wide_ptr!("Materials"), path: c"_finish.balusters".as_ptr().cast_mut(), label: wide_ptr!("Balusters"), type_: CHOICE, ..Default::default() }, Setting { page: wide_ptr!("Materials"), path: c"_finish.posts".as_ptr().cast_mut(), label: wide_ptr!("Posts"), type_: CHOICE, ..Default::default() }, Setting { page: wide_ptr!("Materials"), path: c"_finish.beam".as_ptr().cast_mut(), label: wide_ptr!("Beam"), type_: CHOICE, ..Default::default() }, Setting { page: wide_ptr!("Materials"), path: c"_clear".as_ptr().cast_mut(), label: wide_ptr!("Restore original materials"), type_: CHECK_BOX, ..Default::default() }];
-        let t: *mut Json = copy(o);
-        let mut inferred: bool = false;
-        if get(
-            get(o, c"deckRail".as_ptr().cast_mut()),
-            c"postToBeam".as_ptr().cast_mut(),
-        )
-        .is_null()
-        {
-            let base = num(floor_data(), c"elevation".as_ptr().cast_mut());
-            let faces = DeckFaces {
-                plan: PlanRef::from_raw(plan()),
-                graph: FaceView::from_raw(app().faces.as_ptr()),
-            };
-            let lib = PlanRef::from_raw(scene_library().data);
-            let object = PlanRef::from_raw(o);
-            inferred = faces
-                .sides()
-                .filter(|side| side.wall.same_node(object))
-                .any(|side| bay_context(lib, faces, side, base).overhead);
-            if inferred {
-                setbool(
-                    ensure(t, c"deckRail".as_ptr().cast_mut(), OBJECT),
-                    c"postToBeam".as_ptr().cast_mut(),
-                    true,
-                );
-            }
+    if unsafe { PlanRef::from_raw(o) }.is(c"kind", c"deck-railing") {
+        unsafe {
+            edit_deck_railing(o);
         }
-        let mut ui: Inspector = Inspector {
-            title: wide_ptr!("Deck Railing Specification"),
-            target: t,
-            fields: &raw mut fields as *mut Setting,
-            count: ((size_of::<[Setting; 13]>() / size_of::<Setting>()) as i32),
-            ..Default::default()
-        };
-        if inspect_finishes(&raw mut ui, o) {
-            if (flag(t, c"autoPosts".as_ptr().cast_mut()) as i32) != 0
-                || ((inferred as i32) != 0
-                    && (flag(
-                        get(t, c"deckRail".as_ptr().cast_mut()),
-                        c"postToBeam".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0)
-            {
-                unset(
-                    get(t, c"deckRail".as_ptr().cast_mut()),
-                    c"postToBeam".as_ptr().cast_mut(),
-                );
-                unset(
-                    get(o, c"deckRail".as_ptr().cast_mut()),
-                    c"postToBeam".as_ptr().cast_mut(),
-                );
-            }
-            unset(t, c"autoPosts".as_ptr().cast_mut());
-            merge_fields(o, t);
-            changed(true);
-        }
-        drop(t);
         return true;
     }
     if find_id(get(plan(), c"decks".as_ptr().cast_mut()), id(o)) != o {

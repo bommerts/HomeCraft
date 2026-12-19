@@ -1,5 +1,6 @@
 use crate::*;
 use std::cell::{Cell, RefCell};
+use std::ffi::{CStr, CString};
 use std::rc::Rc;
 
 // A visitor borrows the caller's JSON trees for a synchronous inspector pass.
@@ -10,6 +11,7 @@ struct Visit {
     changes: *mut Json,
     materials: Option<RefCell<json::Owned>>,
     picker: RefCell<Option<InspectorChoices>>,
+    surface_picker: RefCell<Option<InspectorChoices>>,
     first: Cell<bool>,
     visited: Cell<bool>,
     applied: Cell<bool>,
@@ -101,85 +103,247 @@ pub unsafe extern "C" fn release_finish_choices(list: *mut Json) {
     }
 }
 
-// Share finish controls across dialogs and the properties panel. Keep the
-// plan's surface overrides separate from the editable object and its defaults.
+pub(crate) fn finish_slot(kind: i32, path: &CStr) -> Option<&CStr> {
+    if kind != CHOICE {
+        return None;
+    }
+    CStr::from_bytes_with_nul(path.to_bytes_with_nul().strip_prefix(b"_finish.")?).ok()
+}
 
+pub(crate) fn surface_choices(
+    library: PlanRef<'_>,
+    catalog: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+) -> InspectorChoices {
+    let prepare = || {
+        let mut items = material_choices(library, catalog, drawing);
+        items
+            .edit()
+            .append_owned(named_choice(c"", c"Use default material"));
+        InspectorChoices::new(items)
+    };
+    if let Some(pass) = current_visit() {
+        return pass
+            .surface_picker
+            .borrow_mut()
+            .get_or_insert_with(prepare)
+            .clone();
+    }
+    prepare()
+}
+
+/// Take the original selections and a document identity into the dialog.
+/// No finish or owner address is followed after the nested message loop.
+struct SurfaceEdit {
+    before: json::Owned,
+    id: CString,
+    document: DrawingMark,
+    view: ViewMark,
+    row: Option<DrawingRow>,
+    materials: u64,
+}
+
+impl SurfaceEdit {
+    fn prepare(
+        lookup: SurfaceLookup<'_>,
+        owner: PlanRef<'_>,
+        slots: &[CString],
+        mut draft: PlanEdit<'_>,
+    ) -> Option<Self> {
+        let document = DrawingMark::capture()?;
+        if !document.matches(lookup.plan) {
+            return None;
+        }
+        let row = entity_location(lookup.plan, owner).and_then(|(group, _)| {
+            DrawingRow::capture(lookup.plan, group, owner.as_ptr().cast_mut())
+        });
+        let mut before = json::Owned::empty_object();
+        for slot in slots {
+            before
+                .edit()
+                .set_text(slot, lookup.override_for(owner, slot));
+        }
+        draft.replace(c"_finish", before.view().duplicate()?);
+        Some(Self {
+            before,
+            id: owner.id().to_owned(),
+            document,
+            view: ViewMark::capture(),
+            row,
+            materials: lookup.plan.field(c"materials").stamp(0),
+        })
+    }
+
+    fn changes(&self, draft: PlanRef<'_>) -> Vec<(CString, CString)> {
+        let clear = draft.flag(c"_clear");
+        let finish = draft.field(c"_finish");
+        self.before
+            .view()
+            .children()
+            .filter_map(|prior| {
+                let slot = prior.key()?;
+                let selected = finish.field(slot);
+                if selected.is_null() {
+                    return None;
+                }
+                let name = if clear { c"" } else { selected.as_text() };
+                (prior.as_text() != name).then(|| (slot.to_owned(), name.to_owned()))
+            })
+            .collect()
+    }
+
+    /// # Safety
+    /// The draft is independent of the editor. Any failed install uses
+    /// the normal undo path after releasing all borrows of the drawing.
+    unsafe fn finish(self, accepted: bool, mut draft: PlanEdit<'_>) -> bool {
+        let changes = self.changes(draft.view());
+        draft.unset(c"_finish");
+        draft.unset(c"_clear");
+        if !accepted || !self.view.current() || !self.document.current() {
+            return false;
+        }
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        if self.row.is_some_and(|row| row.locate(drawing).is_none())
+            || drawing.field(c"materials").stamp(0) != self.materials
+        {
+            return false;
+        }
+        if changes.is_empty() {
+            return true;
+        }
+        let library = unsafe { PlanRef::from_raw(scene_library().data) };
+        let catalog = unsafe { PlanRef::from_raw(app().catalog.get()) };
+        let ok = {
+            let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+            changes.iter().all(|(slot, name)| {
+                apply_surface_choice(drawing.reborrow(), library, catalog, &self.id, slot, name)
+            })
+        };
+        if !ok {
+            unsafe {
+                changed(false);
+            }
+        }
+        ok
+    }
+}
+
+/// # Safety
+/// The editor lends the current document and catalog. The caller owns
+/// the independent draft throughout the synchronous inspector.
+pub(crate) unsafe fn edit_surface_fields(
+    fields: &mut InspectorFields,
+    title: &[u16],
+    draft: &mut json::Owned,
+    owner: PlanRef<'_>,
+) -> bool {
+    let lookup = unsafe { SurfaceLookup::active(plan()) };
+    let choices = surface_choices(
+        lookup.library,
+        unsafe { PlanRef::from_raw(app().catalog.get()) },
+        lookup.plan,
+    );
+    let slots = fields.surface_slots(&choices);
+    let Some(edit) = SurfaceEdit::prepare(lookup, owner, &slots, draft.edit()) else {
+        return false;
+    };
+    let ok = unsafe { fields.edit(title, draft) };
+    unsafe { edit.finish(ok, draft.edit()) }
+}
+
+/// # Safety
+/// The caller lends a complete descriptor and its terminated labels.
+/// Its detached target must remain writable through the modal call. The
+/// surface owner is read only before the inspector opens.
 #[no_mangle]
 pub unsafe extern "C" fn inspect_finishes(ui: *mut Inspector, owner: *mut Json) -> bool {
-    let mut dialog: Inspector = *ui;
-    let fields: *mut Setting = (resize(
-        null_mut::<c_void>(),
-        (((*ui).count as usize) * size_of::<Setting>()),
-    ) as *mut Setting);
-    memcpy(
-        fields as *mut c_void,
-        (*ui).fields as *mut c_void,
-        (((*ui).count as usize) * size_of::<Setting>()),
-    );
-    dialog.fields = fields;
-    let mats: *mut Json = finish_choices(
-        c"Use default material".as_ptr().cast_mut(),
-        c"".as_ptr().cast_mut(),
-    );
-    let draft: *mut Json = (*ui).target;
-    let finish: *mut Json = put(draft, c"_finish".as_ptr().cast_mut(), node(OBJECT));
+    if !editor_available() || ui.is_null() {
+        return false;
+    }
+    let mut dialog = unsafe { ui.read() };
+    if dialog.fields.is_null()
+        || dialog.target.is_null()
+        || dialog.count <= 0
+        || dialog.count.checked_add(MAX_TEXTURE_FIELDS).is_none()
     {
-        let mut i: i32 = 0;
-        'cycle1: while i < (*ui).count {
-            {
-                let f: *mut Setting = fields.offset(i as isize);
-                if (*f).type_ != CHOICE
-                    || strncmp((*f).path, c"_finish.".as_ptr().cast_mut(), 8usize) != 0
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                (*f).items = mats;
-                let slot: *mut i8 = (*f).path.offset(8isize);
-                setstr(finish, slot, surface_override(plan(), owner, slot));
-            }
-            i += 1;
+        return false;
+    }
+    // SAFETY: the ABI lends count initialized fields. Copy before adding
+    // choices so the caller's descriptors never point into this dialog.
+    let mut fields =
+        unsafe { std::slice::from_raw_parts(dialog.fields, dialog.count as usize) }.to_vec();
+    let lookup = unsafe { SurfaceLookup::active(plan()) };
+    let choices = surface_choices(
+        lookup.library,
+        unsafe { PlanRef::from_raw(app().catalog.get()) },
+        lookup.plan,
+    );
+    let mut slots = Vec::new();
+    for field in &mut fields {
+        if field.path.is_null() {
+            return false;
+        }
+        let key = unsafe { CStr::from_ptr(field.path) };
+        if let Some(slot) = finish_slot(field.type_, key) {
+            field.items = choices.root();
+            slots.push(slot.to_owned());
         }
     }
-    let mut ok: bool = inspect_settings(&raw mut dialog);
-    if ok {
-        {
-            let mut i: i32 = 0;
-            'cycle2: while i < count(finish) {
-                {
-                    let it: *mut Json = at(finish, i);
-                    let name: *mut i8 = if (flag(draft, c"_clear".as_ptr().cast_mut()) as i32) != 0
-                    {
-                        c"".as_ptr().cast_mut()
-                    } else {
-                        str(it)
-                    };
-                    if strcmp(name, surface_override(plan(), owner, (*it).key)) == 0 {
-                        {
-                            i += 1;
-                            continue 'cycle2;
-                        }
-                    }
-                    if ((*name as i32) != 0
-                        && !catalog_install(plan(), catalog_material(plan(), name)))
-                        || !assign_surface(plan(), owner, (*it).key, name)
-                    {
-                        ok = false;
-                        changed(false);
-                        break 'cycle2;
-                    }
-                }
-                i += 1;
-            }
-        }
-    }
-    unset(draft, c"_finish".as_ptr().cast_mut());
-    unset(draft, c"_clear".as_ptr().cast_mut());
-    release_finish_choices(mats);
-    free(fields as *mut c_void);
-    return ok;
+    let draft = dialog.target;
+    let Some(edit) = SurfaceEdit::prepare(
+        lookup,
+        unsafe { PlanRef::from_raw(owner) },
+        &slots,
+        unsafe { PlanEdit::from_raw(draft) },
+    ) else {
+        return false;
+    };
+    dialog.fields = fields.as_mut_ptr();
+    let ok = unsafe { inspect_settings(&mut dialog) };
+    unsafe { edit.finish(ok, PlanEdit::from_raw(draft)) }
+}
+
+#[test]
+fn surface_choices_compare_only_slots_from_the_active_form() {
+    with_test_editor(|| {
+        let plan =
+            json::Owned::from_bytes(br#"{"walls":[{"id":"w"}],"materials":{"w:posts":"oak"}}"#)
+                .unwrap();
+        let editor = app();
+        let _doc = TemporaryCell::new(
+            &editor.doc,
+            Document {
+                plan: plan.view().as_ptr().cast_mut(),
+                ..app().doc.get()
+            },
+        );
+        let owner = plan.view().field(c"walls").at(0);
+        let book = SurfaceLookup {
+            plan: plan.view(),
+            library: PlanRef::empty(),
+            loaded: PlanRef::empty(),
+        };
+        let mut draft = json::Owned::empty_object();
+        let edit = SurfaceEdit::prepare(
+            book,
+            owner,
+            &[c"posts".to_owned(), c"beam".to_owned()],
+            draft.edit(),
+        )
+        .unwrap();
+        assert!(edit.changes(draft.view()).is_empty());
+        draft.edit().field(c"_finish").set_text(c"beam", c"pine");
+        draft.edit().field(c"_finish").set_text(c"other", c"ash");
+        assert_eq!(
+            edit.changes(draft.view()),
+            [(c"beam".to_owned(), c"pine".to_owned())]
+        );
+        draft.edit().set_flag(c"_clear", true);
+        assert_eq!(
+            edit.changes(draft.view()),
+            [(c"posts".to_owned(), c"".to_owned())]
+        );
+    });
 }
 
 #[no_mangle]
