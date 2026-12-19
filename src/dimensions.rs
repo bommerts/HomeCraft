@@ -45,7 +45,7 @@ pub(crate) fn dimension_point(d: PlanRef<'_>, i: i32) -> V {
     }
 }
 
-fn set_position(d: &mut PlanEdit<'_>, i: i32, p: V) {
+pub(crate) fn set_dimension_position(d: &mut PlanEdit<'_>, i: i32, p: V) {
     if !(0..dimension_count(d.view())).contains(&i) {
         return;
     }
@@ -57,7 +57,7 @@ fn set_position(d: &mut PlanEdit<'_>, i: i32, p: V) {
 
 #[no_mangle]
 pub unsafe extern "C" fn dim_set_point(d: *mut Json, i: i32, p: V) {
-    set_position(&mut PlanEdit::from_raw(d), i, p)
+    set_dimension_position(&mut PlanEdit::from_raw(d), i, p)
 }
 
 /// The first and last slots follow the endpoints. A new middle point goes
@@ -141,7 +141,7 @@ pub unsafe extern "C" fn dim_axis(d: *mut Json) -> V {
     dimension_axis(PlanRef::from_raw(d))
 }
 
-fn fix_axis(d: &mut PlanEdit<'_>) {
+pub(crate) fn fix_dimension_axis(d: &mut PlanEdit<'_>) {
     let kind = d.view().field(c"kind");
     if !kind.is_null() && kind.as_text() != c"aligned" {
         return;
@@ -162,7 +162,7 @@ fn fix_axis(d: &mut PlanEdit<'_>) {
 
 #[no_mangle]
 pub unsafe extern "C" fn dim_fix_axis(d: *mut Json) {
-    fix_axis(&mut PlanEdit::from_raw(d))
+    fix_dimension_axis(&mut PlanEdit::from_raw(d))
 }
 
 pub(crate) fn insert_dimension_point(
@@ -178,7 +178,7 @@ pub(crate) fn insert_dimension_point(
     {
         return None;
     }
-    fix_axis(d);
+    fix_dimension_axis(d);
     for key in [c"anchors", c"exts"] {
         let value = if key == c"anchors" {
             anchor.take()
@@ -206,12 +206,12 @@ pub unsafe extern "C" fn dim_insert(d: *mut Json, q: V, anchor: *mut Json) -> i3
     insert_dimension_point(&mut unsafe { PlanEdit::from_raw(d) }, q, value).unwrap_or(-1)
 }
 
-fn remove_position(d: &mut PlanEdit<'_>, index: i32) -> bool {
+pub(crate) fn remove_dimension_position(d: &mut PlanEdit<'_>, index: i32) -> bool {
     let n = dimension_count(d.view());
     if n <= 2 || !(0..n).contains(&index) || d.view().is(c"kind", c"angular") {
         return false;
     }
-    fix_axis(d);
+    fix_dimension_axis(d);
     let normal = perp(dimension_axis(d.view()));
     let prev = d.view().point(c"a");
     let middle = (index - 1).clamp(0, n - 3);
@@ -241,7 +241,7 @@ fn remove_position(d: &mut PlanEdit<'_>, index: i32) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn dim_remove(d: *mut Json, index: i32) -> bool {
-    remove_position(&mut PlanEdit::from_raw(d), index)
+    remove_dimension_position(&mut PlanEdit::from_raw(d), index)
 }
 
 #[no_mangle]
@@ -1245,7 +1245,7 @@ mod point_tests {
         assert_eq!(d.view().field(c"anchors").at(2).as_ptr(), last);
         assert_eq!(d.view().field(c"exts").at(1).kind(), NIL);
         assert!(d.view().field(c"exts").at(2).flag(c"center"));
-        assert!(remove_position(&mut d.edit(), 1));
+        assert!(remove_dimension_position(&mut d.edit(), 1));
         assert_eq!(d.view().field(c"anchors").at(1).as_ptr(), last);
         assert!(d.view().field(c"exts").at(1).flag(c"center"));
         set_dimension_option(&mut d.edit(), c"exts", 1, None);

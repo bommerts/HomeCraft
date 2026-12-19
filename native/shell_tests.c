@@ -6826,6 +6826,47 @@ static int dimension_remove(HWND h) {
     inspector_choose(h, 1, L"Remove this extension");
     return IDOK;
 }
+static int changed_extension_target(HWND h) {
+    inspector_choose(h, 1, L"Remove this extension");
+    CHECK(!IsWindowEnabled(GetDlgItem(h, 302)));
+    inspector_choose(h, 1, L"Change this extension");
+    CHECK(IsWindowEnabled(GetDlgItem(h, 302)));
+    inspector_change(h, 2, L"40 in");
+    setnum(app.sel, "offset", -75);
+    return IDOK;
+}
+static int changed_segment_target(HWND h) {
+    inspector_change(h, 0, L"Stale prefix");
+    setnum(app.sel, "offset", -90);
+    return IDOK;
+}
+static void dimension_state_commands(void) {
+    command(NEW_PLAN);
+    command(SELECT_TOOL);
+    Json *d = create(plan(), "dimensions", level_id());
+    setpt(d, "a", v(120, 240));
+    setpt(d, "b", v(360, 240));
+    setstr(d, "kind", "horizontal");
+    setnum(d, "offset", -60);
+    setbool(d, "auto", true);
+    changed(true);
+    select_one(d);
+    int step = app.doc.current;
+    command(DIM_EXTENSIONS);
+    expect_choice(L"Select Extension", L"Extension 1");
+    expect_inspector(L"Edit Extension Lines", changed_extension_target);
+    command(SPEC);
+    CHECK(app.doc.current == step && app.sel == d && num(d, "offset") == -75);
+    CHECK(dim_point(d, 0).x == 120 && !get(d, "exts") && flag(d, "auto"));
+    command(DIM_EXTENSIONS);
+    expect_inspector(L"Additional Dimension Text", changed_segment_target);
+    command(DIM_TEXT);
+    CHECK(app.doc.current == step && app.sel == d && num(d, "offset") == -90);
+    CHECK(!get(d, "exts") && flag(d, "auto"));
+    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    command(NEW_PLAN);
+    check_ui_idle();
+}
 static void dimension_commands(void) {
     command(NEW_PLAN);
     command(SELECT_TOOL);
@@ -15282,6 +15323,7 @@ int main(int argc, char **argv) {
     RUN_TEST(block_commands());
     RUN_TEST(coordinate_commands());
     RUN_TEST(conversion_commands());
+    RUN_TEST(dimension_state_commands());
     RUN_TEST(dimension_commands());
     RUN_TEST(layer_paint_commands());
     RUN_TEST(terrain_tool_commands());

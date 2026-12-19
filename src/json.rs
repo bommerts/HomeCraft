@@ -700,6 +700,23 @@ impl<'a> PlanEdit<'a> {
         }
     }
 
+    /// Publish a detached draft without changing the address or name
+    /// that the parent uses for this node. Existing children are released.
+    pub(crate) fn replace_contents(&mut self, mut draft: Owned) -> bool {
+        // SAFETY: the edit exclusively borrows the destination. The draft
+        // owns a disjoint tree, so neither node can contain the other.
+        let Some(target) = (unsafe { self.root.as_mut() }) else {
+            return false;
+        };
+        let next = unsafe { draft.0.as_mut() };
+        if target.cap < 0 || next.cap < 0 {
+            return false;
+        }
+        std::mem::swap(&mut target.key, &mut next.key);
+        std::mem::swap(target, next);
+        true
+    }
+
     pub(crate) fn update_scalar(&mut self, value: f64) {
         // SAFETY: this borrow owns the slot. The edit also clears the old
         // serialized spelling, and ignores nodes that are not numbers.
@@ -2382,6 +2399,28 @@ mod tests {
             assert!(push(a, null_mut()).is_null());
             assert_eq!(object.node().slots().len(), 0);
         }
+    }
+
+    #[test]
+    fn publishing_a_draft_preserves_the_parent_slot_and_its_key() {
+        let mut root = read(br#"{"old":{"a":1},"copy":{"b":2}}"#).unwrap();
+        let original = root.view().field(c"old");
+        let identity = original.as_ptr();
+        let key = original.0.unwrap().item().key;
+        let mut draft = root.view().field(c"copy").duplicate().unwrap();
+        draft.edit().set_number(c"b", 3.);
+        assert!(root.edit().field(c"old").replace_contents(draft));
+        let published = root.view().field(c"old");
+        assert_eq!(published.as_ptr(), identity);
+        assert_eq!(published.0.unwrap().item().key, key);
+        assert!(published.field(c"a").is_null());
+        assert_eq!(published.num(c"b"), 3.);
+        assert_eq!(root.view().field(c"copy").num(c"b"), 2.);
+        assert!(!root
+            .edit()
+            .field(c"absent")
+            .replace_contents(Owned::empty_object()));
+        assert_eq!(root.view().count(), 2);
     }
 
     #[test]

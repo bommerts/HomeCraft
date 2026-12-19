@@ -1,10 +1,16 @@
 use crate::*;
+use std::ffi::CString;
+use std::rc::Rc;
+
+fn detach_auto(mut dim: PlanEdit<'_>) {
+    for key in [c"auto", c"autoRoom", c"autoAt", c"autoKind"] {
+        dim.unset(key);
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn dim_detach_auto(d: *mut Json) {
-    unset(d, c"auto".as_ptr().cast_mut());
-    unset(d, c"autoRoom".as_ptr().cast_mut());
-    unset(d, c"autoAt".as_ptr().cast_mut());
-    unset(d, c"autoKind".as_ptr().cast_mut());
+    detach_auto(unsafe { PlanEdit::from_raw(d) });
 }
 
 const appearance: &[Setting; 22] = &[
@@ -928,519 +934,531 @@ unsafe fn dim_inspect(d: *mut Json) -> bool {
     return true;
 }
 
-unsafe fn choose_extension(l: *mut DimLayout, segment: bool) -> i32 {
-    let rows: *mut Json = node(ARRAY);
-    let mut best: i32 = 0;
-    let mut nearest: f64 = 1e+20f64;
-    {
-        let mut k: i32 = 0;
-        while (k
-            < (if (segment as i32) != 0 {
-                ((*l).n - 1)
-            } else {
-                (*l).n
-            }))
-        {
-            {
-                let f: *mut DimFoot = (*l).feet.offset(k as isize);
-                let pos: V = if (segment as i32) != 0 {
-                    mul(add((*f).foot, (*f.offset(1isize)).foot), 0.5f64)
-                } else {
-                    (*f).foot
-                };
-                let distance: f64 = dist(app().mouse.get(), pos);
-                if distance < nearest {
-                    nearest = distance;
-                    best = k;
-                }
-                let drawing = PlanRef::from_raw(plan());
-                let fmt = PlanRef::from_raw((*l).style).field(c"fmt");
-                let x = dimension_value(drawing, fmt, (*f).p.x);
-                let y = dimension_value(drawing, fmt, (*f).p.y);
-                let mut label = [0i8; 180];
-                let mut detail = [0i8; 160];
-                if segment {
-                    let from = if (*l).running {
-                        (*(*l).feet).foot
-                    } else {
-                        (*f).foot
-                    };
-                    let length0 = dimension_value(drawing, fmt, dist(from, (*f.add(1)).foot));
-                    snprintf(
-                        &raw mut label as *mut i8,
-                        size_of::<[i8; 180]>(),
-                        c"Segment %d   %s".as_ptr().cast_mut(),
-                        k + 1,
-                        length0.as_ptr(),
-                    );
-                } else {
-                    snprintf(
-                        &raw mut label as *mut i8,
-                        size_of::<[i8; 180]>(),
-                        c"Extension %d%s".as_ptr().cast_mut(),
-                        k + 1,
-                        if ((*f).center as i32) != 0 {
-                            c"   Centerline".as_ptr().cast_mut()
-                        } else {
-                            c"".as_ptr().cast_mut()
-                        },
-                    );
-                }
-                snprintf(
-                    &raw mut detail as *mut i8,
-                    size_of::<[i8; 160]>(),
-                    c"X %s   Y %s".as_ptr().cast_mut(),
-                    x.as_ptr(),
-                    y.as_ptr(),
-                );
-                list_row(rows, &raw mut label as *mut i8, &raw mut detail as *mut i8);
-            }
-            k += 1;
-        }
-    }
-    let i: i32 = (if count(rows) > 1 {
-        ChoicePrompt::read(
-            if (segment as i32) != 0 {
-                wide_str!("Select Segment")
-            } else {
-                wide_str!("Select Extension")
-            },
-            PlanRef::from_raw(rows),
-            best,
-            wide_str!("Edit"),
-        )
-        .show(null_mut::<c_void>())
-    } else {
-        (if count(rows) != 0 { 0 } else { (-1i32) })
-    });
-    drop(rows);
-    return (if i < 0 {
-        (-1i32)
-    } else {
-        (*(*l).feet.offset(
-            (i + (if (segment as i32) != 0 && ((*l).running as i32) != 0 {
-                1
-            } else {
-                0
-            })) as isize,
-        ))
-        .index
-    });
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Detail {
+    Extension,
+    Centerline,
+    Text,
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct ExtensionEdit {
-    pub ui: *mut Inspector,
-    pub dimension: *mut Json,
-    pub index: i32,
-}
-unsafe extern "C" fn extension_changed(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
-    let state: *mut ExtensionEdit = context as *mut ExtensionEdit;
-    let d: *mut Json = (*state).dimension;
-    let n: i32 = dim_count(d);
-    let remove: bool = is(
-        edits,
-        c"action".as_ptr().cast_mut(),
-        c"remove".as_ptr().cast_mut(),
-    );
-    let add0: bool = is(
-        edits,
-        c"action".as_ptr().cast_mut(),
-        c"add".as_ptr().cast_mut(),
-    );
-    let lengths: bool = !remove && !flag(edits, c"defaults".as_ptr().cast_mut());
-    enable_inspector_field(h, c"x".as_ptr().cast_mut(), !remove);
-    enable_inspector_field(h, c"y".as_ptr().cast_mut(), !remove);
-    enable_inspector_field(h, c"center".as_ptr().cast_mut(), !remove);
-    enable_inspector_field(h, c"defaults".as_ptr().cast_mut(), !remove);
-    enable_inspector_field(h, c"gap".as_ptr().cast_mut(), lengths);
-    enable_inspector_field(h, c"over".as_ptr().cast_mut(), lengths);
-    (*(*state).ui).validation_error = null_mut::<u16>();
-    if remove {
-        if n <= 2 {
-            (*(*state).ui).validation_error =
-                wide_ptr!("A dimension needs at least two extensions.");
-        }
-        return;
-    }
-    if (add0 as i32) != 0 && n >= DIM_MAX_POINTS {
-        (*(*state).ui).validation_error =
-            wide_ptr!("The dimension has reached its extension limit.");
-        return;
-    }
-    let p: V = dim_point(d, (*state).index);
-    let q: V = v(
-        number(edits, c"x".as_ptr().cast_mut(), p.x),
-        number(edits, c"y".as_ptr().cast_mut(), p.y),
-    );
-    let u: V = dim_axis(d);
-    if (add0 as i32) != 0 || fabs(dot(sub(p, q), u)) >= 0.001f64 {
-        {
-            let mut k: i32 = 0;
-            'cycle1: while k < n {
-                if (((add0 as i32) != 0 || k != (*state).index)
-                    && fabs(dot(sub(q, dim_point(d, k)), u)) < 0.001f64)
-                {
-                    (*(*state).ui).validation_error = wide_ptr!(
-                        "An extension already measures that position. Choose another point."
-                    );
-                    break 'cycle1;
-                }
-                k += 1;
-            }
-        }
-    }
+enum DimensionChoice {
+    Direct(i32),
+    List(ChoicePrompt),
 }
 
-unsafe fn extension_dialog(d: *mut Json, i: i32, s: *mut Json) -> bool {
-    let x: *mut Json = at(get(d, c"exts".as_ptr().cast_mut()), i);
-    let anchor: *mut Json = at(get(d, c"anchors".as_ptr().cast_mut()), i);
-    let params: *mut Json = if !x.is_null() && (*x).kind == OBJECT {
-        copy(x)
-    } else {
-        node(OBJECT)
-    };
-    setxy(params, dim_point(d, i));
-    setstr(
-        params,
-        c"action".as_ptr().cast_mut(),
-        c"edit".as_ptr().cast_mut(),
-    );
-    let description: *mut i8 = if anchor.is_null() || (*anchor).kind == NIL {
-        c"Free point".as_ptr().cast_mut()
-    } else {
-        (if (is(
-            anchor,
-            c"k".as_ptr().cast_mut(),
-            c"wend".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            c"Wall end".as_ptr().cast_mut()
+fn dimension_choice(
+    layout: &DimensionLayout,
+    drawing: PlanRef<'_>,
+    segment: bool,
+    mouse: V,
+) -> Option<DimensionChoice> {
+    let count = layout.feet.len().checked_sub(usize::from(segment))?;
+    if count == 0 {
+        return None;
+    }
+    let shift = usize::from(segment && layout.running);
+    if count == 1 {
+        return Some(DimensionChoice::Direct(layout.feet.get(shift)?.index));
+    }
+    let fmt = layout.style().field(c"fmt");
+    let mut rows = Vec::with_capacity(count);
+    let mut best = 0;
+    let mut nearest = 1e20;
+    for (k, f) in layout.feet.iter().take(count).enumerate() {
+        let (pos, label) = if segment {
+            let next = layout.feet.get(k + 1)?.foot;
+            let from = if layout.running {
+                layout.feet[0].foot
+            } else {
+                f.foot
+            };
+            let length = dimension_text(drawing, fmt, dist(from, next));
+            (
+                mul(add(f.foot, next), 0.5),
+                format!("Segment {}   {length}", k + 1),
+            )
         } else {
-            (if (is(anchor, c"k".as_ptr().cast_mut(), c"wpt".as_ptr().cast_mut()) as i32) != 0 {
-                c"Wall surface".as_ptr().cast_mut()
-            } else {
-                (if (is(
-                    anchor,
-                    c"k".as_ptr().cast_mut(),
-                    c"open".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                {
-                    c"Door or window".as_ptr().cast_mut()
-                } else {
-                    (if (is(anchor, c"k".as_ptr().cast_mut(), c"obj".as_ptr().cast_mut()) as i32)
-                        != 0
-                    {
-                        c"Object".as_ptr().cast_mut()
-                    } else {
-                        c"CAD".as_ptr().cast_mut()
-                    })
-                })
-            })
+            let center = if f.center { "   Centerline" } else { "" };
+            (f.foot, format!("Extension {}{center}", k + 1))
+        };
+        let distance = dist(mouse, pos);
+        if distance < nearest {
+            best = k as i32;
+            nearest = distance;
+        }
+        let x = dimension_text(drawing, fmt, f.p.x);
+        let y = dimension_text(drawing, fmt, f.p.y);
+        let hint = CString::new(format!("X {x}   Y {y}")).ok()?;
+        rows.push(ListChoice::new(
+            &CString::new(label).ok()?,
+            &hint,
+            layout.feet.get(k + shift)?.index,
+            true,
+        ));
+    }
+    let title: &[u16] = if segment {
+        wide_str!("Select Segment")
+    } else {
+        wide_str!("Select Extension")
+    };
+    Some(DimensionChoice::List(ChoicePrompt::new(
+        title,
+        rows,
+        best,
+        wide_str!("Edit"),
+    )))
+}
+
+const TOO_FEW: &[u16] = wide_str!("A dimension needs at least two extensions.");
+const TOO_MANY: &[u16] = wide_str!("The dimension has reached its extension limit.");
+const DUPLICATE_POSITION: &[u16] =
+    wide_str!("An extension already measures that position. Choose another point.");
+
+struct ExtensionEdit {
+    points: Vec<V>,
+    axis: V,
+    index: usize,
+}
+
+impl ExtensionEdit {
+    fn new(d: PlanRef<'_>, index: i32) -> Option<Self> {
+        let count = dimension_count(d);
+        if !(2..=DIM_MAX_POINTS).contains(&count) || !(0..count).contains(&index) {
+            return None;
+        }
+        Some(Self {
+            points: (0..count).map(|i| dimension_point(d, i)).collect(),
+            axis: dimension_axis(d),
+            index: index as usize,
         })
+    }
+    fn validate(&self, edits: PlanRef<'_>) -> Option<&'static [u16]> {
+        if edits.is(c"action", c"remove") {
+            return (self.points.len() <= 2).then_some(TOO_FEW);
+        }
+        let add = edits.is(c"action", c"add");
+        if add && self.points.len() >= DIM_MAX_POINTS as usize {
+            return Some(TOO_MANY);
+        }
+        let p = self.points[self.index];
+        let q = v(edits.number(c"x", p.x), edits.number(c"y", p.y));
+        if add || dot(sub(p, q), self.axis).abs() >= 0.001 {
+            for (k, &point) in self.points.iter().enumerate() {
+                if (add || k != self.index) && dot(sub(q, point), self.axis).abs() < 0.001 {
+                    return Some(DUPLICATE_POSITION);
+                }
+            }
+        }
+        None
+    }
+}
+
+extern "C" fn extension_changed(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
+    let Some(state) = InspectorContext::<ExtensionEdit>::lookup(context) else {
+        return;
     };
-    let mut f: [Setting; 8] = [Setting { page: wide_ptr!("Extension"), path: c"info".as_ptr().cast_mut(), label: wide_ptr!("Attached to"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: description, ..Default::default() }, Setting { page: wide_ptr!("Extension"), path: c"action".as_ptr().cast_mut(), label: wide_ptr!("Action"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"edit=Change this extension|add=Add at coordinates|remove=Remove this extension|detach=Detach from object".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Extension"), path: c"x".as_ptr().cast_mut(), label: wide_ptr!("X position"), type_: DISTANCE, ..Default::default() }, Setting { page: wide_ptr!("Extension"), path: c"y".as_ptr().cast_mut(), label: wide_ptr!("Y position"), type_: DISTANCE, ..Default::default() }, Setting { page: wide_ptr!("Extension"), path: c"center".as_ptr().cast_mut(), label: wide_ptr!("Centerline"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Extension"), path: c"gap".as_ptr().cast_mut(), label: wide_ptr!("Gap at object"), type_: DISTANCE, initial: number(s, c"extGap".as_ptr().cast_mut(), 3.0f64), min: 0.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Extension"), path: c"over".as_ptr().cast_mut(), label: wide_ptr!("Beyond line"), type_: DISTANCE, initial: number(s, c"extOver".as_ptr().cast_mut(), 3.0f64), min: 0.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Extension"), path: c"defaults".as_ptr().cast_mut(), label: wide_ptr!("Use default lengths"), type_: CHECK_BOX, ..Default::default() }];
-    let mut state: ExtensionEdit = ExtensionEdit {
-        ui: null_mut::<Inspector>(),
-        dimension: d,
-        index: i,
+    let Some(ui) = InspectorUpdate::for_edit(h, edits, context) else {
+        return;
     };
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Edit Extension Lines"),
-        target: params,
-        fields: &raw mut f as *mut Setting,
-        count: ((size_of::<[Setting; 8]>() / size_of::<Setting>()) as i32),
-        context: &raw mut state as *mut c_void,
+    let Some((remove, lengths, error)) = ui.edit(|changes| {
+        let input = changes.view();
+        let remove = input.is(c"action", c"remove");
+        (
+            remove,
+            !remove && !input.flag(c"defaults"),
+            state.validate(input),
+        )
+    }) else {
+        return;
+    };
+    ui.validation(error);
+    for field in [c"x", c"y", c"center", c"defaults"] {
+        ui.enable(field, !remove);
+    }
+    for field in [c"gap", c"over"] {
+        ui.enable(field, lengths);
+    }
+}
+
+fn option_draft(current: PlanRef<'_>) -> json::Owned {
+    if current.kind() == OBJECT {
+        if let Some(copy) = current.duplicate() {
+            return copy;
+        }
+    }
+    json::Owned::empty_object()
+}
+
+fn apply_extension(
+    mut dim: PlanEdit<'_>,
+    i: i32,
+    mut params: json::Owned,
+) -> Result<(), &'static [u16]> {
+    let input = params.view();
+    if input.is(c"action", c"remove") {
+        return remove_dimension_position(&mut dim, i)
+            .then_some(())
+            .ok_or(TOO_FEW);
+    }
+    let q = input.xy();
+    let add = input.is(c"action", c"add");
+    let detach = input.is(c"action", c"detach");
+    if input.flag(c"defaults") {
+        params.edit().unset(c"gap");
+        params.edit().unset(c"over");
+    }
+    if !params.view().flag(c"center") {
+        params.edit().unset(c"center");
+    }
+    for key in [c"defaults", c"action", c"x", c"y"] {
+        params.edit().unset(key);
+    }
+    let index = if add {
+        params.edit().unset(c"seg");
+        insert_dimension_point(&mut dim, q, None).ok_or(TOO_MANY)?
+    } else {
+        if detach || dist(q, dimension_point(dim.view(), i)) > 0.001 {
+            fix_dimension_axis(&mut dim);
+            if i == 0 {
+                let offset = dot(
+                    sub(dim.view().point(c"a"), q),
+                    perp(dimension_axis(dim.view())),
+                );
+                dim.set_number(c"offset", dim.view().num(c"offset") + offset);
+            }
+            set_dimension_position(&mut dim, i, q);
+            set_dimension_option(&mut dim, c"anchors", i, None);
+        }
+        i
+    };
+    let value = (params.view().count() != 0).then_some(params);
+    set_dimension_option(&mut dim, c"exts", index, value);
+    Ok(())
+}
+
+unsafe fn extension_dialog(dim: &mut json::Owned, i: i32, s: PlanRef<'_>) -> bool {
+    let d = dim.view();
+    let Some(state) = ExtensionEdit::new(d, i) else {
+        return false;
+    };
+    let mut params = option_draft(d.field(c"exts").at(i));
+    params.edit().set_xy(dimension_point(d, i));
+    params.edit().set_text(c"action", c"edit");
+    let anchor = d.field(c"anchors").at(i);
+    let description = if anchor.is_null() || anchor.kind() == NIL {
+        c"Free point"
+    } else {
+        match anchor.text(c"k").to_bytes() {
+            b"wend" => c"Wall end",
+            b"wpt" => c"Wall surface",
+            b"open" => c"Door or window",
+            b"obj" => c"Object",
+            _ => c"CAD",
+        }
+    };
+    let mut fields = InspectorFields::default();
+    fields
+        .add(
+            wide_str!("Extension"),
+            c"info",
+            wide_str!("Attached to"),
+            READ_FIELD,
+        )
+        .options(description);
+    fields.add(wide_str!("Extension"),c"action",wide_str!("Action"),CHOICE).options(c"edit=Change this extension|add=Add at coordinates|remove=Remove this extension|detach=Detach from object");
+    fields.add(
+        wide_str!("Extension"),
+        c"x",
+        wide_str!("X position"),
+        DISTANCE,
+    );
+    fields.add(
+        wide_str!("Extension"),
+        c"y",
+        wide_str!("Y position"),
+        DISTANCE,
+    );
+    fields.add(
+        wide_str!("Extension"),
+        c"center",
+        wide_str!("Centerline"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Extension"),
+            c"gap",
+            wide_str!("Gap at object"),
+            DISTANCE,
+        )
+        .range(s.number(c"extGap", 3.), 0., 1200.);
+    fields
+        .add(
+            wide_str!("Extension"),
+            c"over",
+            wide_str!("Beyond line"),
+            DISTANCE,
+        )
+        .range(s.number(c"extOver", 3.), 0., 1200.);
+    fields.add(
+        wide_str!("Extension"),
+        c"defaults",
+        wide_str!("Use default lengths"),
+        CHECK_BOX,
+    );
+    let Some(ticket) = InspectorContext::register(Rc::new(state)) else {
+        return false;
+    };
+    let options = Inspector {
+        context: ticket.token(),
         on_edit: Some(extension_changed),
         ..Default::default()
     };
-    state.ui = &raw mut ui;
-    let mut ok: bool = inspect_settings(&raw mut ui);
-    if ok {
-        let q: V = xy(params);
-        let remove: bool = is(
-            params,
-            c"action".as_ptr().cast_mut(),
-            c"remove".as_ptr().cast_mut(),
-        );
-        let add0: bool = is(
-            params,
-            c"action".as_ptr().cast_mut(),
-            c"add".as_ptr().cast_mut(),
-        );
-        let detach: bool = is(
-            params,
-            c"action".as_ptr().cast_mut(),
-            c"detach".as_ptr().cast_mut(),
-        );
-        if flag(params, c"defaults".as_ptr().cast_mut()) {
-            unset(params, c"gap".as_ptr().cast_mut());
-            unset(params, c"over".as_ptr().cast_mut());
-        }
-        if !flag(params, c"center".as_ptr().cast_mut()) {
-            unset(params, c"center".as_ptr().cast_mut());
-        }
-        unset(params, c"defaults".as_ptr().cast_mut());
-        unset(params, c"action".as_ptr().cast_mut());
-        unset(params, c"x".as_ptr().cast_mut());
-        unset(params, c"y".as_ptr().cast_mut());
-        if remove {
-            ok = dim_remove(d, i);
-            if !ok {
-                notice(wide_ptr!("A dimension needs at least two extensions."));
-            }
-        } else if add0 {
-            unset(params, c"seg".as_ptr().cast_mut());
-            let index = insert_dimension_point(&mut PlanEdit::from_raw(d), q, None).unwrap_or(-1);
-            if index < 0 {
-                notice(wide_ptr!("The dimension has reached its extension limit."));
-                ok = false;
-            } else {
-                set_dimension_option(
-                    &mut PlanEdit::from_raw(d),
-                    c"exts",
-                    index,
-                    if count(params) != 0 {
-                        PlanRef::from_raw(params).duplicate()
-                    } else {
-                        None
-                    },
-                );
-            }
-        } else {
-            if (detach as i32) != 0 || dist(q, dim_point(d, i)) > 0.001f64 {
-                dim_fix_axis(d);
-                let offset: f64 = dot(sub(pt(d, c"a".as_ptr().cast_mut()), q), perp(dim_axis(d)));
-                if i == 0 {
-                    setnum(
-                        d,
-                        c"offset".as_ptr().cast_mut(),
-                        num(d, c"offset".as_ptr().cast_mut()) + offset,
-                    );
-                }
-                dim_set_point(d, i, q);
-                set_dimension_option(&mut PlanEdit::from_raw(d), c"anchors", i, None);
-            }
-            set_dimension_option(
-                &mut PlanEdit::from_raw(d),
-                c"exts",
-                i,
-                if count(params) != 0 {
-                    PlanRef::from_raw(params).duplicate()
-                } else {
-                    None
-                },
-            );
+    // SAFETY: both drafts are private. Only copied positions are available
+    // through the ticket, which expires when the modal editor returns.
+    let accepted =
+        unsafe { fields.edit_using(wide_str!("Edit Extension Lines"), &mut params, options) };
+    std::mem::drop(ticket);
+    if !accepted {
+        return false;
+    }
+    match apply_extension(dim.edit(), i, params) {
+        Ok(()) => true,
+        Err(message) => {
+            unsafe { notice(message.as_ptr().cast_mut()) };
+            false
         }
     }
-    drop(params);
-    return ok;
 }
 
-unsafe extern "C" fn segment_changed(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
-    context;
-    let reset: bool = flag(edits, c"reset".as_ptr().cast_mut());
-    enable_inspector_field(h, c"dx".as_ptr().cast_mut(), !reset);
-    enable_inspector_field(h, c"dy".as_ptr().cast_mut(), !reset);
-    enable_inspector_field(h, c"angle".as_ptr().cast_mut(), !reset);
-}
-
-unsafe fn segment_dialog(d: *mut Json, i: i32, l: *mut DimLayout) -> bool {
-    let x: *mut Json = get(
-        at(get(d, c"exts".as_ptr().cast_mut()), i),
-        c"seg".as_ptr().cast_mut(),
-    );
-    let params: *mut Json = if !x.is_null() && (*x).kind == OBJECT {
-        copy(x)
-    } else {
-        node(OBJECT)
+extern "C" fn segment_changed(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
+    let Some(ui) = InspectorUpdate::for_edit(h, edits, context) else {
+        return;
     };
-    let mut f: [Setting; 8] = [
-        Setting {
-            page: wide_ptr!("Text"),
-            path: c"lead".as_ptr().cast_mut(),
-            label: wide_ptr!("Before measurement"),
-            type_: LABEL,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Text"),
-            path: c"trail".as_ptr().cast_mut(),
-            label: wide_ptr!("After measurement"),
-            type_: LABEL,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Text"),
-            path: c"suppress".as_ptr().cast_mut(),
-            label: wide_ptr!("Hide measured number"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Text"),
-            path: c"blank".as_ptr().cast_mut(),
-            label: wide_ptr!("Hide entire label"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Text"),
-            path: c"dx".as_ptr().cast_mut(),
-            label: wide_ptr!("Horizontal offset"),
-            type_: DISTANCE,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Text"),
-            path: c"dy".as_ptr().cast_mut(),
-            label: wide_ptr!("Vertical offset"),
-            type_: DISTANCE,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Text"),
-            path: c"angle".as_ptr().cast_mut(),
-            label: wide_ptr!("Angle in degrees"),
-            type_: DEGREES,
-            initial: (*l).angle,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Text"),
-            path: c"reset".as_ptr().cast_mut(),
-            label: wide_ptr!("Reset label position"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Additional Dimension Text"),
-        target: params,
-        fields: &raw mut f as *mut Setting,
-        count: ((size_of::<[Setting; 8]>() / size_of::<Setting>()) as i32),
+    let Some(enabled) = ui.edit(|changes| !changes.view().flag(c"reset")) else {
+        return;
+    };
+    for key in [c"dx", c"dy", c"angle"] {
+        ui.enable(key, enabled);
+    }
+}
+
+fn apply_segment(mut dim: PlanEdit<'_>, i: i32, mut params: json::Owned) {
+    if params.view().flag(c"reset") {
+        for key in [c"dx", c"dy", c"angle"] {
+            params.edit().unset(key);
+        }
+    }
+    params.edit().unset(c"reset");
+    for key in [c"lead", c"trail"] {
+        let text = trimmed_name(params.view().text(key));
+        if text.is_empty() {
+            params.edit().unset(key);
+        } else {
+            params.edit().set_text(key, &text);
+        }
+    }
+    for key in [c"suppress", c"blank"] {
+        if !params.view().flag(key) {
+            params.edit().unset(key);
+        }
+    }
+    if params.view().count() != 0 {
+        dimension_extension(&mut dim, i).replace(c"seg", params);
+    } else {
+        dim.field(c"exts").at(i).unset(c"seg");
+    }
+}
+
+unsafe fn segment_dialog(dim: &mut json::Owned, i: i32, angle: f64) -> bool {
+    let mut params = option_draft(dim.view().field(c"exts").at(i).field(c"seg"));
+    let mut fields = InspectorFields::default();
+    fields.add(
+        wide_str!("Text"),
+        c"lead",
+        wide_str!("Before measurement"),
+        LABEL,
+    );
+    fields.add(
+        wide_str!("Text"),
+        c"trail",
+        wide_str!("After measurement"),
+        LABEL,
+    );
+    fields.add(
+        wide_str!("Text"),
+        c"suppress",
+        wide_str!("Hide measured number"),
+        CHECK_BOX,
+    );
+    fields.add(
+        wide_str!("Text"),
+        c"blank",
+        wide_str!("Hide entire label"),
+        CHECK_BOX,
+    );
+    fields.add(
+        wide_str!("Text"),
+        c"dx",
+        wide_str!("Horizontal offset"),
+        DISTANCE,
+    );
+    fields.add(
+        wide_str!("Text"),
+        c"dy",
+        wide_str!("Vertical offset"),
+        DISTANCE,
+    );
+    fields
+        .add(
+            wide_str!("Text"),
+            c"angle",
+            wide_str!("Angle in degrees"),
+            DEGREES,
+        )
+        .initial(angle);
+    fields.add(
+        wide_str!("Text"),
+        c"reset",
+        wide_str!("Reset label position"),
+        CHECK_BOX,
+    );
+    let options = Inspector {
         on_edit: Some(segment_changed),
         ..Default::default()
     };
-    let ok: bool = inspect_settings(&raw mut ui);
-    if ok {
-        if flag(params, c"reset".as_ptr().cast_mut()) {
-            unset(params, c"dx".as_ptr().cast_mut());
-            unset(params, c"dy".as_ptr().cast_mut());
-            unset(params, c"angle".as_ptr().cast_mut());
-        }
-        unset(params, c"reset".as_ptr().cast_mut());
-        let mut strings: [*mut i8; 2] = [c"lead".as_ptr().cast_mut(), c"trail".as_ptr().cast_mut()];
-        {
-            let mut k: i32 = 0;
-            while (k < ((size_of::<[*mut i8; 2]>() / size_of::<*mut i8>()) as i32)) {
-                if (*trim_field(params, strings[k as usize])) == 0 {
-                    unset(params, strings[k as usize]);
-                }
-                k += 1;
-            }
-        }
-        if !flag(params, c"suppress".as_ptr().cast_mut()) {
-            unset(params, c"suppress".as_ptr().cast_mut());
-        }
-        if !flag(params, c"blank".as_ptr().cast_mut()) {
-            unset(params, c"blank".as_ptr().cast_mut());
-        }
-        if count(params) != 0 {
-            put(
-                dim_extension(d, i),
-                c"seg".as_ptr().cast_mut(),
-                copy(params),
-            );
-        } else {
-            unset(
-                at(get(d, c"exts".as_ptr().cast_mut()), i),
-                c"seg".as_ptr().cast_mut(),
-            );
-        }
+    // SAFETY: the editor owns the only mutable borrow of this detached label.
+    if !unsafe { fields.edit_using(wide_str!("Additional Dimension Text"), &mut params, options) } {
+        return false;
     }
-    drop(params);
-    return ok;
+    apply_segment(dim.edit(), i, params);
+    true
+}
+
+fn detail_index(
+    row: DrawingRow,
+    drawing: PlanRef<'_>,
+    style: u64,
+    selection: *mut Json,
+) -> Option<i32> {
+    let i = row.locate(drawing)?;
+    (drawing.field(c"dimensions").at(i).as_ptr().cast_mut() == selection
+        && drawing.settings().field(c"dimStyle").stamp(0) == style)
+        .then_some(i)
+}
+
+/// Neither a chooser nor a property editor may keep a live drawing borrow.
+/// Each one can dispatch nested commands that move, delete or replace the row.
+unsafe fn dimension_detail(row: DrawingRow, mode: Detail) -> Option<()> {
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let original = drawing.field(c"dimensions").at(row.locate(drawing)?);
+    let mut draft = original.duplicate()?;
+    let style = drawing.settings().field(c"dimStyle").stamp(0);
+    let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+    let layout = DimensionLayout::new(lib, drawing, draft.view());
+    let choice = dimension_choice(&layout, drawing, mode == Detail::Text, app().mouse.get())?;
+    let index = match choice {
+        DimensionChoice::Direct(i) => i,
+        DimensionChoice::List(prompt) => unsafe { prompt.show(null_mut()) },
+    };
+    if !(0..dimension_count(draft.view())).contains(&index) {
+        return None;
+    }
+    detail_index(
+        row,
+        unsafe { PlanRef::from_raw(plan()) },
+        style,
+        app().sel.get(),
+    )?;
+    let accepted = match mode {
+        Detail::Extension => unsafe { extension_dialog(&mut draft, index, layout.style()) },
+        Detail::Text => unsafe { segment_dialog(&mut draft, index, layout.angle) },
+        Detail::Centerline => {
+            let mut edit = draft.edit();
+            let mut entry = dimension_extension(&mut edit, index);
+            if entry.view().flag(c"center") {
+                entry.unset(c"center");
+            } else {
+                entry.set_flag(c"center", true);
+            }
+            true
+        }
+    };
+    if !accepted {
+        return None;
+    }
+    detach_auto(draft.edit());
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let current = detail_index(row, drawing.view(), style, app().sel.get())?;
+    if drawing
+        .field(c"dimensions")
+        .at(current)
+        .replace_contents(draft)
+    {
+        unsafe { changed(true) };
+    }
+    Some(())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dim_specification(d: *mut Json) -> bool {
-    if d.is_null() || !(strcmp(entity_group(plan(), d), c"dimensions".as_ptr().cast_mut()) == 0) {
+    if !on_editor_thread() {
         return false;
     }
-    if (app().dim_extensions.get() as i32) != 0
-        && d == app().sel.get()
-        && !is(
-            d,
-            c"kind".as_ptr().cast_mut(),
-            c"angular".as_ptr().cast_mut(),
-        )
-    {
-        let mut l: DimLayout = dim_layout(plan(), d);
-        let index: i32 = choose_extension(&raw mut l, false);
-        let ok: bool = index >= 0 && (extension_dialog(d, index, l.style) as i32) != 0;
-        free_dim_layout(&raw mut l);
-        if ok {
-            dim_detach_auto(d);
-            changed(true);
-        }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some(row) = DrawingRow::capture(drawing, c"dimensions", d) else {
+        return false;
+    };
+    let dim = drawing.field(c"dimensions").resolve_child(d);
+    if app().dim_extensions.get() && app().sel.get() == d && !dim.is(c"kind", c"angular") {
+        unsafe { dimension_detail(row, Detail::Extension) };
         return true;
     }
-    return dim_inspect(d);
+    unsafe { dim_inspect(d) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dim_edit_command(cmd: i32) -> bool {
-    if cmd == DIM_DEFAULTS {
-        return dim_inspect(null_mut::<Json>());
-    }
-    if cmd != DIM_EXTENSIONS && cmd != DIM_MARK && cmd != DIM_TEXT {
+    if !on_editor_thread() {
         return false;
     }
-    let d: *mut Json = app().sel.get();
-    if d.is_null()
-        || !(strcmp(entity_group(plan(), d), c"dimensions".as_ptr().cast_mut()) == 0)
-        || (is(
-            d,
-            c"kind".as_ptr().cast_mut(),
-            c"angular".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        notice(wide_ptr!("Select a linear dimension first."));
-        return true;
+    if cmd == DIM_DEFAULTS {
+        return unsafe { dim_inspect(null_mut()) };
     }
+    if !matches!(cmd, DIM_EXTENSIONS | DIM_MARK | DIM_TEXT) {
+        return false;
+    }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let d = app().sel.get();
+    let row = DrawingRow::capture(drawing, c"dimensions", d).filter(|_| {
+        !drawing
+            .field(c"dimensions")
+            .resolve_child(d)
+            .is(c"kind", c"angular")
+    });
+    let Some(row) = row else {
+        unsafe { notice(wide_ptr!("Select a linear dimension first.")) };
+        return true;
+    };
     if cmd == DIM_EXTENSIONS {
         app().dim_extensions.set(!app().dim_extensions.get());
-        update_ui();
-        redraw();
-        return true;
-    }
-    let mut l: DimLayout = dim_layout(plan(), d);
-    let i: i32 = choose_extension(&raw mut l, cmd == DIM_TEXT);
-    let mut ok: bool = false;
-    if i >= 0 {
-        if cmd == DIM_MARK {
-            let e: *mut Json = dim_extension(d, i);
-            if flag(e, c"center".as_ptr().cast_mut()) {
-                unset(e, c"center".as_ptr().cast_mut());
-            } else {
-                setbool(e, c"center".as_ptr().cast_mut(), true);
-            }
-            ok = true;
-        } else {
-            ok = segment_dialog(d, i, &raw mut l);
+        unsafe {
+            update_ui();
+            redraw();
         }
+    } else {
+        unsafe {
+            dimension_detail(
+                row,
+                if cmd == DIM_TEXT {
+                    Detail::Text
+                } else {
+                    Detail::Centerline
+                },
+            )
+        };
     }
-    free_dim_layout(&raw mut l);
-    if ok {
-        dim_detach_auto(d);
-        changed(true);
-    }
-    return true;
+    true
 }
 
 /// The native visitor may edit the plan or release the original
@@ -2018,4 +2036,71 @@ pub unsafe extern "C" fn dim_drag(
     }
     dim_detach_auto(d);
     return true;
+}
+
+#[cfg(test)]
+mod detail_tests {
+    use super::*;
+
+    fn linear() -> json::Owned {
+        json::Owned::from_bytes(br#"{"a":{"x":0,"y":4},"b":{"x":10,"y":4},"kind":"horizontal"}"#)
+            .unwrap()
+    }
+
+    #[test]
+    fn extension_validation_uses_copied_points_after_removal() {
+        let dim = linear();
+        assert!(ExtensionEdit::new(dim.view(), -1).is_none());
+        assert!(ExtensionEdit::new(dim.view(), 2).is_none());
+        let state = ExtensionEdit::new(dim.view(), 0).unwrap();
+        std::mem::drop(dim);
+        let mut edits = json::Owned::empty_object();
+        edits.edit().set_text(c"action", c"remove");
+        assert_eq!(state.validate(edits.view()), Some(TOO_FEW));
+        edits.edit().set_text(c"action", c"add");
+        assert_eq!(state.validate(edits.view()), Some(DUPLICATE_POSITION));
+        edits.edit().set_number(c"x", 10.);
+        edits.edit().set_number(c"y", 90.);
+        assert_eq!(state.validate(edits.view()), Some(DUPLICATE_POSITION));
+        edits.edit().set_number(c"x", 5.);
+        assert_eq!(state.validate(edits.view()), None);
+    }
+
+    #[test]
+    fn inserted_extension_keeps_the_original_label_on_its_segment() {
+        let mut dim = linear();
+        let params = json::Owned::from_bytes(
+            br#"{"lead":"  width  ","blank":false,"dx":5,"angle":1,"reset":true}"#,
+        )
+        .unwrap();
+        apply_segment(dim.edit(), 0, params);
+        let mut addition = dim.view().field(c"exts").at(0).duplicate().unwrap();
+        addition.edit().set_text(c"action", c"add");
+        addition.edit().set_xy(v(5., 3.));
+        addition.edit().set_flag(c"center", true);
+        apply_extension(dim.edit(), 0, addition).unwrap();
+        let entries = dim.view().field(c"exts");
+        assert_eq!(entries.count(), 3);
+        let original = entries.at(0).field(c"seg");
+        assert_eq!(original.count(), 1);
+        assert!(original.is(c"lead", c"width"));
+        assert_eq!(entries.at(1).count(), 1);
+        assert!(entries.at(1).flag(c"center"));
+        assert_eq!(dimension_point(dim.view(), 1).x, 5.);
+    }
+
+    #[test]
+    fn running_text_belongs_to_the_far_endpoint() {
+        let mut dim = linear();
+        dim.edit().set_flag(c"running", true);
+        let drawing = PlanRef::empty();
+        let layout = DimensionLayout::new(PlanRef::empty(), drawing, dim.view());
+        assert!(matches!(
+            dimension_choice(&layout, drawing, true, V::default()),
+            Some(DimensionChoice::Direct(1))
+        ));
+        assert!(
+            dimension_choice(&DimensionLayout::default(), drawing, true, V::default()).is_none()
+        );
+    }
 }
