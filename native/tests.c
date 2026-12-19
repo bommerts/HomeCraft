@@ -12463,7 +12463,14 @@ static void test_curve_handles(void) {
     Json *p = plan(), *walls = get(p, "walls"), *w = at(walls, 0);
     CHECK(commit(&app.doc));
     CurveChain c;
+    CHECK(!curve_chain(p, w, NULL));
     CHECK(curve_chain(p, w, &c) && c.count == 24);
+    V arc[361], center;
+    arc[25] = v(85, 95);
+    CHECK(arc_points(v(0, 0), v(240, 0), v(120, 120), 7.5, arc, &center) == 24);
+    CHECK(arc[25].x == 85 && arc[25].y == 95);
+    CHECK(arc_points(v(0, 0), v(240, 0), v(120, 120), 7.5, NULL, &center) == 0);
+    CHECK(arc_points(v(0, 0), v(240, 0), v(120, 120), 7.5, arc, NULL) == 0);
     CLOSE_TO(fabs(c.sweep), PI);
     PlanGrips g = plan_grips();
     CHECK(grip_hit(&g, v(0, 0)) == GRIP_CURVE_A && grip_hit(&g, v(240, 0)) == GRIP_CURVE_B);

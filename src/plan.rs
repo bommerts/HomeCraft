@@ -12673,74 +12673,24 @@ unsafe fn arc_readout(d: *mut Draw, center: V, first: V, sweep: f64, width: f64)
 // Limit the translucent fill to the band. Content under the wall, including
 // doors, grid lines and intersections, stays visible during a drag.
 
-unsafe fn preview_wall_band(d: *mut Draw, band: *mut V, n: i32) {
-    let mut pixels: [tagPOINT; 722] = [tagPOINT::default(); 722];
-    if (n < 3 || n > ((size_of::<[tagPOINT; 722]>() / size_of::<tagPOINT>()) as i32)) {
+/// # Safety
+/// The plan canvas and its DC remain valid on this thread during drawing.
+unsafe fn preview_wall_band(d: *mut Draw, band: &[V]) {
+    if !(3..=722).contains(&band.len()) {
         return;
     }
-    // SAFETY: the caller supplies n band points; n fits the table, checked above.
-    for (slot, &p) in pixels.iter_mut().zip(raw_slice(band, n)) {
-        *slot = pixel(p);
-    }
-    let mut filled: bool = false;
-    let mask: *mut c_void = CreatePolygonRgn(&raw mut pixels as *mut tagPOINT, n, 1);
-    let state: i32 = if !mask.is_null() { SaveDC((*d).dc) } else { 0 };
-    if state != 0 {
-        let mut r: tagRECT = tagRECT::default();
-        if ExtSelectClipRgn((*d).dc, mask, 1) > 1 && GetClipBox((*d).dc, &raw mut r) > 1 {
-            let color0: *mut c_void = CreateCompatibleDC((*d).dc);
-            let dot0: *mut c_void = CreateCompatibleBitmap((*d).dc, 1, 1);
-            let old: *mut c_void = if !color0.is_null() && !dot0.is_null() {
-                SelectObject(color0, dot0)
-            } else {
-                null_mut::<c_void>()
-            };
-            if !old.is_null() {
-                SetPixelV(color0, 0, 0, PALETTE.get().line);
-                filled = AlphaBlend(
-                    (*d).dc,
-                    r.left,
-                    r.top,
-                    r.right - r.left,
-                    r.bottom - r.top,
-                    color0,
-                    0,
-                    0,
-                    1,
-                    1,
-                    _BLENDFUNCTION {
-                        BlendOp: 0u8,
-                        BlendFlags: 0u8,
-                        SourceConstantAlpha: 89u8,
-                        AlphaFormat: 0u8,
-                    },
-                ) != 0;
-                SelectObject(color0, old);
-            }
-            if !dot0.is_null() {
-                DeleteObject(dot0);
-            }
-            if !color0.is_null() {
-                DeleteDC(color0);
-            }
-        }
-        RestoreDC((*d).dc, state);
-    }
-    if !mask.is_null() {
-        DeleteObject(mask);
-    }
-    path(
-        d,
-        raw_slice(band, n),
-        true,
-        PALETTE.get().line,
-        if (filled as i32) != 0 {
-            4294967295u32
-        } else {
-            blend_color(PALETTE.get().background, PALETTE.get().line, 0.35f64)
-        },
-        1,
-    );
+    let line = PALETTE.get().line;
+    let pixels: Vec<_> = band.iter().copied().map(pixel).collect();
+    // SAFETY: the drawing keeps its DC alive. Restore the caller's clip
+    // before stroking the outline, including on an allocation failure.
+    let filled = unsafe { SavedDc::save((*d).dc) }
+        .is_some_and(|mut state| state.blend_polygon(&pixels, line, 89));
+    let fill = if filled {
+        u32::MAX
+    } else {
+        blend_color(PALETTE.get().background, line, 0.35)
+    };
+    unsafe { path(d, band, true, line, fill, 1) };
 }
 
 unsafe fn pending_wall(d: *mut Draw, a: V, b: V, chord: bool) {
@@ -12752,12 +12702,8 @@ unsafe fn pending_wall(d: *mut Draw, a: V, b: V, chord: bool) {
     if (chord as i32) != 0 || drawing_kind(app().tool.get(), app().variant.get()) == DIVIDER {
         dashed(d, a, b, PALETTE.get().line);
     } else {
-        let mut band: [V; 4] = [add(a, n), add(b, n), sub(b, n), sub(a, n)];
-        preview_wall_band(
-            d,
-            &raw mut band as *mut V,
-            ((size_of::<[V; 4]>() / size_of::<V>()) as i32),
-        );
+        let band = [add(a, n), add(b, n), sub(b, n), sub(a, n)];
+        preview_wall_band(d, &band);
     }
     if dist(a, b) >= 1.0f64 {
         dimension(
@@ -12769,42 +12715,22 @@ unsafe fn pending_wall(d: *mut Draw, a: V, b: V, chord: bool) {
     }
 }
 
+/// # Safety
+/// Draw on the active plan canvas on its owning thread.
 unsafe fn bending_wall(d: *mut Draw) {
-    let a: V = app().bend_a.get();
-    let b: V = app().bend_b.get();
-    let mut pts: [V; 361] = [V::default(); 361];
-    let mut center: V = V::default();
-    let n: i32 = arc_points(
-        a,
-        b,
-        app().mouse.get(),
-        2.0f64,
-        &raw mut pts as *mut V,
-        &raw mut center,
-    );
-    let mut sweep: f64 = 0.0;
-    if n == 0
-        || dist(a, center) > 100000.0f64
-        || !arc_geometry(a, app().mouse.get(), b, &raw mut center, &raw mut sweep)
-    {
-        pending_wall(d, a, b, false);
+    let a = app().bend_a.get();
+    let b = app().bend_b.get();
+    let Some(arc) =
+        WallArc::through(a, b, app().mouse.get(), 2.).filter(|arc| dist(a, arc.center) <= 100_000.)
+    else {
+        unsafe { pending_wall(d, a, b, false) };
         return;
+    };
+    let width = unsafe { drawing_width(app().tool.get(), app().variant.get()) };
+    unsafe {
+        preview_wall_band(d, &arc.band(width));
+        arc_readout(d, arc.center, a, arc.sweep, width);
     }
-    let width: f64 = drawing_width(app().tool.get(), app().variant.get());
-    let mut band: [V; 722] = [V::default(); 722];
-    {
-        let mut i: i32 = 0;
-        while i <= n {
-            {
-                let half: V = mul(unit(sub(pts[i as usize], center)), width / 2.0f64);
-                band[i as usize] = add(pts[i as usize], half);
-                band[((2 * n + 1) - i) as usize] = sub(pts[i as usize], half);
-            }
-            i += 1;
-        }
-    }
-    preview_wall_band(d, &raw mut band as *mut V, 2 * (n + 1));
-    arc_readout(d, center, a, sweep, width);
 }
 
 unsafe fn stair_dimensions(d: *mut Draw, o: *mut Json) {
@@ -14024,18 +13950,16 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
     if (stair_selected as i32) != 0 && !app().printing.get() && app().drag.get() == 0 {
         stair_dimensions(&raw mut d, app().sel.get());
     }
-    if !app().printing.get()
-        && app().drag.get() == 0
-        && !get(app().sel.get(), c"curve".as_ptr().cast_mut()).is_null()
-    {
-        let mut curve: CurveChain = CurveChain::default();
-        if curve_chain(plan(), app().sel.get(), &raw mut curve) {
+    if !app().printing.get() && app().drag.get() == 0 {
+        let walls = PlanRef::from_raw(plan()).field(c"walls");
+        let wall = walls.resolve_child(app().sel.get());
+        if let Some(curve) = WallChain::read(walls, wall) {
             arc_readout(
-                &raw mut d,
+                &mut d,
                 curve.center,
                 curve.points[0],
                 curve.sweep,
-                num(app().sel.get(), c"thickness".as_ptr().cast_mut()),
+                wall.num(c"thickness"),
             );
         }
     }

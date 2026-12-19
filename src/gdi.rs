@@ -991,6 +991,74 @@ impl SurfaceDrawing<'_> {
 }
 
 impl SavedDc {
+    /// Intersect a drawing's saved clip with a polygon and blend one
+    /// compatible color pixel across it. The caller restores the clip by
+    /// dropping the saved level before drawing any outline.
+    pub(crate) fn blend_polygon(&mut self, points: &[tagPOINT], color: u32, opacity: u8) -> bool {
+        let Ok(n) = i32::try_from(points.len()) else {
+            return false;
+        };
+        if n < 3 {
+            return false;
+        }
+        let dc = self.handle.as_ptr();
+        // SAFETY: GDI reads exactly the supplied points and copies them
+        // into a new region. The saved DC stays on its owning thread.
+        let Some(region) =
+            NonNull::new(unsafe { CreatePolygonRgn(points.as_ptr().cast_mut(), n, 1) })
+                .map(DrawingObject)
+        else {
+            return false;
+        };
+        let mut clip = tagRECT::default();
+        // SAFETY: the clip is copied by GDI, and the rectangle is writable.
+        if unsafe { ExtSelectClipRgn(dc, region.raw(), 1) } <= 1
+            || unsafe { GetClipBox(dc, &mut clip) } <= 1
+        {
+            return false;
+        }
+        let (Some(width), Some(height)) = (
+            clip.right.checked_sub(clip.left),
+            clip.bottom.checked_sub(clip.top),
+        ) else {
+            return false;
+        };
+        if width <= 0 || height <= 0 {
+            return false;
+        }
+        // SAFETY: the saved destination outlives this independent bitmap.
+        // MemorySurface owns both the selection and its compatible DC.
+        let Some(source) = (unsafe { MemorySurface::compatible(dc, 1, 1) }) else {
+            return false;
+        };
+        if unsafe { SetPixelV(source.dc(), 0, 0, color) } == 0 {
+            return false;
+        }
+        let mode = _BLENDFUNCTION {
+            BlendOp: 0,
+            BlendFlags: 0,
+            SourceConstantAlpha: opacity,
+            AlphaFormat: 0,
+        };
+        // SAFETY: the single pixel was initialized and the target rectangle
+        // came from this DC's current clip. Both DCs are live and distinct.
+        unsafe {
+            AlphaBlend(
+                dc,
+                clip.left,
+                clip.top,
+                width,
+                height,
+                source.dc(),
+                0,
+                0,
+                1,
+                1,
+                mode,
+            ) != 0
+        }
+    }
+
     fn dc(&self) -> *mut c_void {
         self.handle.as_ptr()
     }
@@ -1129,6 +1197,35 @@ fn draw_centered(state: &SavedDc, mut bounds: tagRECT, ink: u32, text: &[u16], e
     unsafe {
         SetTextColor(dc, ink);
         DrawTextW(dc, text.as_ptr().cast_mut(), count, &mut bounds, flags);
+    }
+}
+
+#[test]
+fn translucent_polygon_restores_the_clip_on_success_and_empty_intersection() {
+    let surface = MemorySurface::dib(50, 30).unwrap();
+    let dc = surface.dc();
+    let clip = || {
+        let mut rect = tagRECT::default();
+        // SAFETY: surface is live and the output is local to this call.
+        let kind = unsafe { GetClipBox(dc, &mut rect) };
+        (kind, rect.left, rect.top, rect.right, rect.bottom)
+    };
+    let original = clip();
+    for (x, painted) in [(4, true), (52, false), (7, true)] {
+        {
+            // SAFETY: the saved state is dropped before the surface.
+            let mut state = unsafe { SavedDc::save(dc) }.unwrap();
+            let vertices = [
+                tagPOINT { x, y: 2 },
+                tagPOINT { x: x + 10, y: 2 },
+                tagPOINT { x: x + 10, y: 12 },
+                tagPOINT { x, y: 12 },
+            ];
+            assert!(!state.blend_polygon(&vertices[..2], 0x332211, 89));
+            assert_eq!(state.blend_polygon(&vertices, 0x332211, 89), painted);
+            assert_ne!(clip(), original);
+        }
+        assert_eq!(clip(), original);
     }
 }
 

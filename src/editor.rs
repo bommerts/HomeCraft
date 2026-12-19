@@ -5744,18 +5744,15 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
             return;
         }
         if special == GRIP_CURVE_A || special == GRIP_CURVE_B {
-            let mut c: CurveChain = CurveChain::default();
-            if !curve_chain(plan(), app().sel.get(), &raw mut c) {
+            let walls = PlanRef::from_raw(plan()).field(c"walls");
+            let wall = walls.resolve_child(app().sel.get());
+            let Some((row, code)) =
+                WallChain::read(walls, wall).and_then(|chain| chain.end(special == GRIP_CURVE_B))
+            else {
                 return;
-            }
-            let last: bool = special == GRIP_CURVE_B;
-            let part: i32 = if (last as i32) != 0 { (c.count - 1) } else { 0 };
-            select_one(c.parts[part as usize]);
-            special = if (last as i32) != (c.reverse[part as usize] as i32) {
-                2
-            } else {
-                1
             };
+            select_one(walls.at(row).as_ptr().cast_mut());
+            special = code;
         }
         if special == 0 && (keys & ((4 | 8) as u64)) != 0 {
             app().marquee.set(if (keys & 8u64) != 0 { 2 } else { 1 });

@@ -117,184 +117,183 @@ unsafe fn wall_default(p: *mut Json, interior: bool) -> *mut Json {
     return base;
 }
 
-unsafe fn normalize_curve(w: *mut Json) {
-    let c: *mut Json = get(w, c"curve".as_ptr().cast_mut());
-    if c.is_null() {
+fn normalize_curve(mut wall: PlanEdit<'_>) {
+    let item = wall.view();
+    let curve = item.field(c"curve");
+    if curve.is_null() {
         return;
     }
-    let center: V = v(
-        number(c, c"cx".as_ptr().cast_mut(), f32::NAN as f64),
-        number(c, c"cy".as_ptr().cast_mut(), f32::NAN as f64),
-    );
-    let radius: f64 = num(c, c"r".as_ptr().cast_mut());
-    if ((*id(c)) == 0
-        || radius <= 0.0f64
-        || !(fpclassify(2, 1, -1i32, -2i32, 0, (center.x + center.y) as f64) <= 0)
-        || fabs(dist(pt(w, c"a".as_ptr().cast_mut()), center) - radius) >= 0.75f64
-        || fabs(dist(pt(w, c"b".as_ptr().cast_mut()), center) - radius) >= 0.75f64)
+    let center = v(curve.number(c"cx", f64::NAN), curve.number(c"cy", f64::NAN));
+    let radius = curve.num(c"r");
+    if curve.id().is_empty()
+        || radius <= 0.
+        || !(center.x + center.y).is_finite()
+        || fabs(dist(item.point(c"a"), center) - radius) >= 0.75
+        || fabs(dist(item.point(c"b"), center) - radius) >= 0.75
     {
-        unset(w, c"curve".as_ptr().cast_mut());
-    } else if !get(c, c"facet".as_ptr().cast_mut()).is_null()
-        && num(c, c"facet".as_ptr().cast_mut()) <= 0.0f64
-    {
-        unset(c, c"facet".as_ptr().cast_mut());
+        wall.unset(c"curve");
+    } else if curve.has(c"facet") && curve.num(c"facet") <= 0. {
+        wall.field(c"curve").unset(c"facet");
     }
 }
 
-/* A saved plan may store facets in either direction and in any order. */
+const MAX_CURVE_SEGMENTS: usize = 360;
 
+#[derive(Clone, Copy)]
+pub(crate) struct CurveSegment {
+    pub(crate) row: i32,
+    pub(crate) reverse: bool,
+}
+
+/// Saved facets can appear in any order and either direction. The positions
+/// here are valid for this version of the wall list. No wall pointer is kept.
+#[derive(Default)]
+pub(crate) struct WallChain {
+    pub(crate) center: V,
+    pub(crate) sweep: f64,
+    radius: f64,
+    pub(crate) points: Vec<V>,
+    pub(crate) parts: Vec<CurveSegment>,
+}
+
+impl WallChain {
+    /// Preserve the native partial result for a disconnected curve, but
+    /// only expose completed walks to the editor.
+    fn trace(walls: PlanRef<'_>, wall: PlanRef<'_>) -> (Self, bool) {
+        let curve = wall.field(c"curve");
+        if curve.id().is_empty() {
+            return (Self::default(), false);
+        }
+        let pieces: Vec<_> = walls
+            .children()
+            .enumerate()
+            .filter(|(_, other)| {
+                other.is(c"levelId", wall.text(c"levelId"))
+                    && other.field(c"curve").is(c"id", curve.id())
+            })
+            .take(MAX_CURVE_SEGMENTS + 1)
+            .map(|(row, other)| (row as i32, [other.point(c"a"), other.point(c"b")]))
+            .collect();
+        let n = pieces.len();
+        if !(1..=MAX_CURVE_SEGMENTS).contains(&n) {
+            return (Self::default(), false);
+        }
+        let touches = |q: V, ends: &[V; 2]| ends.iter().any(|&p| dist(q, p) < 0.01);
+        let mut cursor = pieces[0].1[0];
+        'start: for (row, ends) in &pieces {
+            for &q in ends {
+                if !pieces
+                    .iter()
+                    .any(|(other, points)| row != other && touches(q, points))
+                {
+                    cursor = q;
+                    break 'start;
+                }
+            }
+        }
+        let center = v(curve.num(c"cx"), curve.num(c"cy"));
+        let mut result = Self {
+            center,
+            radius: curve.num(c"r"),
+            sweep: 0.,
+            points: Vec::with_capacity(n + 1),
+            parts: Vec::with_capacity(n),
+        };
+        result.points.push(cursor);
+        let mut used = [false; MAX_CURVE_SEGMENTS];
+        for _ in 0..n {
+            let Some((i, &(row, ends))) = pieces
+                .iter()
+                .enumerate()
+                .find(|(i, (_, ends))| !used[*i] && touches(cursor, ends))
+            else {
+                return (result, false);
+            };
+            used[i] = true;
+            let reverse = dist(cursor, ends[1]) < 0.01;
+            let next = ends[usize::from(!reverse)];
+            let x = sub(cursor, center);
+            let y = sub(next, center);
+            result.sweep += atan2(cross(x, y), dot(x, y));
+            result.parts.push(CurveSegment { row, reverse });
+            result.points.push(next);
+            cursor = next;
+        }
+        (result, true)
+    }
+
+    pub(crate) fn read(walls: PlanRef<'_>, wall: PlanRef<'_>) -> Option<Self> {
+        let (chain, complete) = Self::trace(walls, wall);
+        complete.then_some(chain)
+    }
+
+    pub(crate) fn end(&self, last: bool) -> Option<(i32, i32)> {
+        let part = if last {
+            self.parts.last()
+        } else {
+            self.parts.first()
+        }?;
+        Some((part.row, if last != part.reverse { 2 } else { 1 }))
+    }
+}
+
+/// # Safety
+/// Supply readable trees and room for one native result. Returned wall
+/// addresses borrow the drawing and expire on removal or reload.
 #[no_mangle]
 pub unsafe extern "C" fn curve_chain(p: *mut Json, w: *mut Json, chain: *mut CurveChain) -> bool {
-    (*chain) = CurveChain::default();
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let curve: *mut Json = get(w, c"curve".as_ptr().cast_mut());
-    if (*id(curve)) == 0 {
+    if chain.is_null() {
         return false;
     }
-    let mut parts: [*mut Json; 360] = [null_mut::<Json>(); 360];
-    let mut used: [bool; 360] = [false; 360];
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < count(walls) {
-            {
-                let o: *mut Json = at(walls, i);
-                if (is(
-                    o,
-                    c"levelId".as_ptr().cast_mut(),
-                    text(w, c"levelId".as_ptr().cast_mut()),
-                ) as i32)
-                    != 0
-                    && (is(
-                        get(o, c"curve".as_ptr().cast_mut()),
-                        c"id".as_ptr().cast_mut(),
-                        id(curve),
-                    ) as i32)
-                        != 0
-                {
-                    if (n >= ((size_of::<[*mut Json; 360]>() / size_of::<*mut Json>()) as i32)) {
-                        return false;
-                    }
-                    parts[{
-                        let old = n;
-                        n += 1;
-                        old
-                    } as usize] = o;
-                }
-            }
-            i += 1;
-        }
+    let (walls, wall) = unsafe { (PlanRef::from_raw(p).field(c"walls"), PlanRef::from_raw(w)) };
+    let (path, complete) = WallChain::trace(walls, wall);
+    let mut out = CurveChain {
+        center: path.center,
+        radius: path.radius,
+        sweep: path.sweep,
+        ..Default::default()
+    };
+    if complete {
+        out.count = path.parts.len() as i32;
     }
-    if n == 0 {
-        return false;
+    for (i, part) in path.parts.iter().enumerate() {
+        out.parts[i] = walls.at(part.row).as_ptr().cast_mut();
+        out.reverse[i] = part.reverse;
     }
-    let mut start: V = pt(parts[0], c"a".as_ptr().cast_mut());
-    let mut found: bool = false;
-    {
-        let mut i: i32 = 0;
-        while i < n && !found {
-            {
-                {
-                    let mut k: i32 = 0;
-                    'cycle3: while k < 2 {
-                        {
-                            let q: V = pt(
-                                parts[i as usize],
-                                if k != 0 {
-                                    c"b".as_ptr().cast_mut()
-                                } else {
-                                    c"a".as_ptr().cast_mut()
-                                },
-                            );
-                            let mut joint: bool = false;
-                            {
-                                let mut j: i32 = 0;
-                                while j < n && !joint {
-                                    if (j != i
-                                        && (dist(
-                                            q,
-                                            pt(parts[j as usize], c"a".as_ptr().cast_mut()),
-                                        ) < 0.01f64
-                                            || dist(
-                                                q,
-                                                pt(parts[j as usize], c"b".as_ptr().cast_mut()),
-                                            ) < 0.01f64))
-                                    {
-                                        joint = true;
-                                    }
-                                    j += 1;
-                                }
-                            }
-                            if !joint {
-                                start = q;
-                                found = true;
-                                break 'cycle3;
-                            }
-                        }
-                        k += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
+    out.points[..path.points.len()].copy_from_slice(&path.points);
+    // SAFETY: the input was read before the caller's output is initialized.
+    unsafe { chain.write(out) };
+    complete
+}
+
+#[test]
+fn curve_chain_validates_count_connections_and_endpoint_direction() {
+    let mut walls=json::Owned::from_bytes(br#"[{"levelId":"f","curve":{"id":"c","r":10},"a":{"x":10},"b":{"y":10}},{"levelId":"f","curve":{"id":"c","r":10},"a":{"x":-10},"b":{"y":10}}]"#).unwrap();
+    let trace = |walls: &json::Owned| WallChain::read(walls.view(), walls.view().at(0));
+    let chain = trace(&walls).unwrap();
+    assert_eq!(chain.end(false), Some((0, 1)));
+    assert_eq!(chain.end(true), Some((1, 1)));
+    assert!((chain.sweep - std::f64::consts::PI).abs() < 1e-8);
+    walls.edit().at(1).set_point(c"b", v(35., 35.));
+    assert!(trace(&walls).is_none());
+    for _ in 2..=MAX_CURVE_SEGMENTS {
+        let next = walls.view().at(0).duplicate().unwrap();
+        assert!(walls.edit().append_owned(next));
     }
-    let mut cursor: V = start;
-    (*chain).center = v(
-        num(curve, c"cx".as_ptr().cast_mut()),
-        num(curve, c"cy".as_ptr().cast_mut()),
-    );
-    (*chain).radius = num(curve, c"r".as_ptr().cast_mut());
-    (*chain).points[0] = start;
-    {
-        let mut k: i32 = 0;
-        while k < n {
-            {
-                let mut index: i32 = -1i32;
-                {
-                    let mut i: i32 = 0;
-                    'cycle6: while i < n {
-                        if (!used[i as usize]
-                            && (dist(cursor, pt(parts[i as usize], c"a".as_ptr().cast_mut()))
-                                < 0.01f64
-                                || dist(cursor, pt(parts[i as usize], c"b".as_ptr().cast_mut()))
-                                    < 0.01f64))
-                        {
-                            index = i;
-                            break 'cycle6;
-                        }
-                        i += 1;
-                    }
-                }
-                if index < 0 {
-                    return false;
-                }
-                used[index as usize] = true;
-                let part: *mut Json = parts[index as usize];
-                (*chain).parts[k as usize] = part;
-                (*chain).reverse[k as usize] =
-                    dist(cursor, pt(part, c"b".as_ptr().cast_mut())) < 0.01f64;
-                let next: V = pt(
-                    part,
-                    if ((*chain).reverse[k as usize] as i32) != 0 {
-                        c"a".as_ptr().cast_mut()
-                    } else {
-                        c"b".as_ptr().cast_mut()
-                    },
-                );
-                let x: V = sub(cursor, (*chain).center);
-                let y: V = sub(next, (*chain).center);
-                (*chain).sweep += atan2(cross(x, y), dot(x, y));
-                (*chain).points[(k + 1) as usize] = {
-                    let value = next;
-                    cursor = value;
-                    value
-                };
-            }
-            k += 1;
-        }
-    }
-    (*chain).count = n;
-    return true;
+    assert!(trace(&walls).is_none());
+}
+
+#[test]
+fn curve_sampling_keeps_endpoints_and_rejects_an_invalid_radius() {
+    let a = v(0., 0.);
+    let b = v(240., 0.);
+    let arc = WallArc::through(a, b, v(120., 120.), 0.5).unwrap();
+    assert_eq!(arc.points.len(), 361);
+    assert_eq!(arc.band(5.).len(), 722);
+    assert_eq!(arc.points.last().unwrap().x, 240.);
+    assert!(WallArc::through(a, b, v(80., 0.), 3.).is_none());
+    assert!(WallArc::through(a, b, v(80., f64::INFINITY), 3.).is_none());
+    assert!(WallArc::through(a, b, v(120., 120.), f64::NAN).is_none());
 }
 
 fn layered_wall(wall: PlanRef<'_>) -> bool {
@@ -747,7 +746,7 @@ pub unsafe extern "C" fn normalize_wall_types(p: *mut Json, loading: bool, legac
     {
         let mut j: i32 = 0;
         while j < count(walls) {
-            normalize_curve(at(walls, j));
+            normalize_curve(PlanEdit::from_raw(walls).at(j));
             j += 1;
         }
     }
@@ -1318,6 +1317,64 @@ pub unsafe extern "C" fn draw_wall(a: V, b: V, tool: i32, variant: i32) -> *mut 
     return w;
 }
 
+pub(crate) struct WallArc {
+    pub(crate) center: V,
+    pub(crate) sweep: f64,
+    pub(crate) points: Vec<V>,
+}
+
+impl WallArc {
+    fn measure(a: V, b: V, through: V) -> Option<(V, f64)> {
+        if dist(a, b) < 1. || fabs(cross(unit(sub(b, a)), sub(through, a))) < 0.5 {
+            return None;
+        }
+        let (center, sweep) = arc_through(a, through, b)?;
+        (center.x.is_finite() && center.y.is_finite() && sweep.is_finite())
+            .then_some((center, sweep))
+    }
+
+    fn sample(a: V, b: V, center: V, sweep: f64, facet: f64) -> Option<Self> {
+        let u = sub(a, center);
+        if !facet.is_finite() || length(u) > 10_000_000. {
+            return None;
+        }
+        let degrees = fabs(sweep) * 180. / std::f64::consts::PI;
+        let count = ceil(degrees / clamp(facet, 0.5, 180.) - 1e-9) as usize;
+        let mut n = count.clamp(1, MAX_CURVE_SEGMENTS);
+        while n > 1 && 2. * length(u) * sin(fabs(sweep) * 0.5 / n as f64) < 1.002 {
+            n -= 1;
+        }
+        let mut points = Vec::with_capacity(n + 1);
+        points.push(a);
+        for i in 1..n {
+            points.push(rounded(add(center, rotate(u, sweep * i as f64 / n as f64))));
+        }
+        points.push(b);
+        Some(Self {
+            center,
+            sweep,
+            points,
+        })
+    }
+
+    pub(crate) fn through(a: V, b: V, through: V, facet: f64) -> Option<Self> {
+        let (center, sweep) = Self::measure(a, b, through)?;
+        Self::sample(a, b, center, sweep, facet)
+    }
+
+    pub(crate) fn band(&self, width: f64) -> Vec<V> {
+        let half = |p: V| mul(unit(sub(p, self.center)), width / 2.);
+        self.points
+            .iter()
+            .map(|&p| add(p, half(p)))
+            .chain(self.points.iter().rev().map(|&p| sub(p, half(p))))
+            .collect()
+    }
+}
+
+/// # Safety
+/// The native record provides 361 points and one writable center.
+/// A valid center is returned even if the resulting radius is too large.
 #[no_mangle]
 pub unsafe extern "C" fn arc_points(
     a: V,
@@ -1327,154 +1384,123 @@ pub unsafe extern "C" fn arc_points(
     points: *mut V,
     center: *mut V,
 ) -> i32 {
-    let mut sweep: f64 = 0.0;
-    if dist(a, b) < 1.0f64
-        || fabs(cross(unit(sub(b, a)), sub(through, a))) < 0.5f64
-        || !arc_geometry(a, through, b, center, &raw mut sweep)
-    {
+    if points.is_null() || center.is_null() {
         return 0;
     }
-    let u: V = sub(a, *center);
-    if length(u) > 10000000.0f64 {
+    let Some((c, sweep)) = WallArc::measure(a, b, through) else {
         return 0;
-    }
-    let mut n: i32 = clamp(
-        ceil(
-            (fabs(sweep) * 180.0f64) / 3.141592653589793f64 / clamp(facet, 0.5f64, 180.0f64)
-                - 1e-09f64,
-        ),
-        1.0f64,
-        360.0f64,
-    ) as i32;
-    while (n > 1 && 2.0f64 * length(u) * sin((fabs(sweep) * 0.5f64) / (n as f64)) < 1.002f64) {
-        n -= 1;
-    }
-    (*points.offset(0isize)) = a;
-    (*points.offset(n as isize)) = b;
-    {
-        let mut i: i32 = 1;
-        while i < n {
-            (*points.offset(i as isize)) =
-                rounded(add(*center, rotate(u, (sweep * (i as f64)) / (n as f64))));
-            i += 1;
-        }
-    }
-    return n;
+    };
+    unsafe { center.write(c) };
+    let Some(arc) = WallArc::sample(a, b, c, sweep, facet) else {
+        return 0;
+    };
+    // SAFETY: at most 360 segments and their shared endpoint.
+    unsafe { points.copy_from_nonoverlapping(arc.points.as_ptr(), arc.points.len()) };
+    (arc.points.len() - 1) as i32
 }
 
+/// # Safety
+/// Run on the editor thread with a live wall list. Selection stores
+/// borrowed identities until the next edit or drawing change.
 #[no_mangle]
 pub unsafe extern "C" fn select_curve(w: *mut Json) {
-    let curve: *mut Json = get(w, c"curve".as_ptr().cast_mut());
-    let walls: *mut Json = get(plan(), c"walls".as_ptr().cast_mut());
-    if (*id(curve)) == 0 {
+    if !editor_available() {
         return;
     }
-    select_one(w);
-    {
-        let mut i: i32 = 0;
-        while i < count(walls) {
-            {
-                let other: *mut Json = at(walls, i);
-                if w != other
-                    && (here(other) as i32) != 0
-                    && (is(
-                        get(other, c"curve".as_ptr().cast_mut()),
-                        c"id".as_ptr().cast_mut(),
-                        id(curve),
-                    ) as i32)
-                        != 0
-                {
-                    toggle_selection(other);
-                }
-            }
-            i += 1;
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let walls = drawing.field(c"walls");
+    let wall = walls.resolve_child(w);
+    let curve = wall.field(c"curve").id();
+    if curve.is_empty() {
+        return;
+    }
+    let level = drawing.field(c"levels").at(app().level.get()).id();
+    // SAFETY: selection changes do not dispatch or edit any wall.
+    unsafe { select_one(w) };
+    for row in walls.children() {
+        if !row.same_node(wall) && row.is(c"levelId", level) && row.field(c"curve").is(c"id", curve)
+        {
+            unsafe { toggle_selection(row.as_ptr().cast_mut()) };
         }
     }
 }
 
+/// # Safety
+/// The editor has exclusive access to the drawing throughout insertion.
 #[no_mangle]
 pub unsafe extern "C" fn build_curve(a: V, b: V, through: V, facet: f64, variant: i32) -> bool {
-    let mut q: [V; 361] = [V::default(); 361];
-    let mut center: V = V::default();
-    let n: i32 = arc_points(a, b, through, facet, &raw mut q as *mut V, &raw mut center);
-    let tool: i32 = if variant == CURVE_INT {
-        INTERIOR
-    } else {
-        (if variant == CURVE_FOUND {
-            FOUNDATION
-        } else {
-            (if variant == CURVE_HALF {
-                HALF_WALL
-            } else {
-                EXTERIOR
-            })
-        })
+    if !editor_available() {
+        return false;
+    }
+    let tool = match variant {
+        CURVE_INT => INTERIOR,
+        CURVE_FOUND => FOUNDATION,
+        CURVE_HALF => HALF_WALL,
+        _ => EXTERIOR,
     };
-    if n == 0 || dist(a, center) > 100000.0f64 {
-        let straight: *mut Json = draw_wall(a, b, tool, variant);
+    let Some(arc) =
+        WallArc::through(a, b, through, facet).filter(|arc| dist(a, arc.center) <= 100_000.)
+    else {
+        let straight = unsafe { draw_wall(a, b, tool, variant) };
         if !straight.is_null() {
-            select_one(straight);
+            unsafe { select_one(straight) };
         }
-        return (straight != (null_mut::<c_void>() as *mut Json));
-    }
-    let mut width: f64 = 0.0;
-    let mut kind: *mut i8 = null_mut::<i8>();
-    let attrs: *mut Json = wall_attributes(tool, variant, &raw mut width, &raw mut kind);
-    let curve: *mut Json = put(attrs, c"curve".as_ptr().cast_mut(), node(OBJECT));
+        return !straight.is_null();
+    };
+    let mut width = 0.;
+    let mut kind = null_mut();
+    // SAFETY: the attributes are newly allocated and kind points to static text.
+    let Some(mut attrs) =
+        (unsafe { json::Owned::take_root(wall_attributes(tool, variant, &mut width, &mut kind)) })
+    else {
+        return false;
+    };
     static SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let mut key: [i8; 80] = [0; 80];
-    snprintf(
-        &raw mut key as *mut i8,
-        size_of::<[i8; 80]>(),
-        c"curve-%llu-%u".as_ptr().cast_mut(),
-        GetTickCount64(),
-        SERIAL
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            .wrapping_add(1),
-    );
-    setstr(curve, c"id".as_ptr().cast_mut(), &raw mut key as *mut i8);
-    setnum(curve, c"cx".as_ptr().cast_mut(), center.x);
-    setnum(curve, c"cy".as_ptr().cast_mut(), center.y);
-    setnum(curve, c"r".as_ptr().cast_mut(), dist(a, center));
-    setnum(curve, c"facet".as_ptr().cast_mut(), facet);
-    let mut ok: bool = true;
-    let mut first: *mut Json = null_mut::<Json>();
+    let ticks = GetTickCount64();
+    let serial = SERIAL
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        .wrapping_add(1);
+    let key = CString::new(format!("curve-{ticks}-{serial}")).expect("decimal values");
     {
-        let mut i: i32 = 0;
-        'cycle1: while i < n {
-            {
-                let w: *mut Json = wall_with(
-                    plan(),
-                    level_id(),
-                    q[i as usize],
-                    q[(i + 1) as usize],
-                    width,
-                    kind,
-                    attrs,
-                );
-                if w.is_null() {
-                    ok = false;
-                    break 'cycle1;
-                }
-                if first.is_null()
-                    && (is(
-                        get(w, c"curve".as_ptr().cast_mut()),
-                        c"id".as_ptr().cast_mut(),
-                        &raw mut key as *mut i8,
-                    ) as i32)
-                        != 0
-                {
-                    first = w;
-                }
-            }
-            i += 1;
+        attrs.edit().replace_object(c"curve");
+        let mut curve = attrs.edit().into_field(c"curve");
+        curve.set_text(c"id", &key);
+        curve.set_number(c"cx", arc.center.x);
+        curve.set_number(c"cy", arc.center.y);
+        curve.set_number(c"r", dist(a, arc.center));
+        curve.set_number(c"facet", facet);
+    }
+    let mut first: *mut Json = null_mut();
+    for pair in arc.points.windows(2) {
+        // SAFETY: the insertion copies the borrowed attributes, and returns
+        // a wall owned by the active plan or null for an invalid segment.
+        let w = unsafe {
+            wall_with(
+                plan(),
+                level_id(),
+                pair[0],
+                pair[1],
+                width,
+                kind,
+                attrs.as_mut_ptr(),
+            )
+        };
+        if w.is_null() {
+            return false;
+        }
+        if first.is_null()
+            && unsafe { PlanRef::from_raw(w) }
+                .field(c"curve")
+                .is(c"id", &key)
+        {
+            first = w;
         }
     }
-    drop(attrs);
-    if (ok as i32) != 0 && !first.is_null() {
-        select_curve(first);
+    if first.is_null() {
+        return false;
     }
-    return (ok as i32) != 0 && !first.is_null();
+    unsafe { select_curve(first) };
+    true
 }
 
 #[no_mangle]
