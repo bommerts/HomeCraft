@@ -898,10 +898,52 @@ const CHANGE_BYTES: usize = 3 * size_of::<usize>();
 /// Total bytes of replacement text one search may queue.
 const SEARCH_BUDGET: usize = 32 * 1024 * 1024;
 
+// Paths are relative to a plan (or the two arrays in a macro rename).
+// No pointers into the read pass survive a replacement.
+#[derive(Clone, Copy)]
+struct TextPath {
+    group: i32,
+    row: i32,
+    extension: Option<i32>,
+    key: &'static CStr,
+}
+
 struct TextChange {
-    o: *mut Json,
-    key: *mut i8,
-    text0: CString,
+    path: TextPath,
+    value: CString,
+}
+
+impl TextChange {
+    fn apply(self, mut list: PlanEdit<'_>) {
+        let mut row = list.at(self.path.row);
+        if let Some(index) = self.path.extension {
+            row.field(c"exts")
+                .at(index)
+                .field(c"seg")
+                .set_text(self.path.key, &self.value);
+        } else {
+            row.set_text(self.path.key, &self.value);
+        }
+    }
+}
+
+pub(crate) const VISIBLE_TEXT_FIELDS: usize = 200;
+
+/// The owner is the selectable entity, including when the matched value
+/// is inside a dimension segment. All borrows end before opening a dialog.
+pub(crate) struct TextHit<'a> {
+    pub(crate) item: PlanRef<'a>,
+    pub(crate) group: &'a CStr,
+    pub(crate) field: &'static CStr,
+    pub(crate) value: &'a CStr,
+    pub(crate) occurrences: i32,
+}
+
+#[derive(Default)]
+pub(crate) struct TextResults<'a> {
+    pub(crate) fields: i32,
+    pub(crate) matches: i32,
+    pub(crate) visible: Vec<TextHit<'a>>,
 }
 
 struct NoteSearch {
@@ -914,9 +956,6 @@ struct NoteSearch {
     budget: usize,
     found: i32,
     failed: bool,
-    results: *mut PlanTextResults,
-    owner: *mut Json,
-    group: *mut i8,
 }
 
 impl NoteSearch {
@@ -931,18 +970,103 @@ impl NoteSearch {
             budget: SEARCH_BUDGET,
             found: 0,
             failed: false,
-            results: null_mut(),
-            owner: null_mut(),
-            group: null_mut(),
         }
+    }
+
+    fn read(params: PlanRef<'_>, replace: bool) -> Option<Self> {
+        let query = wide_note(params.text(c"find"));
+        if query.is_empty() {
+            return None;
+        }
+        let replacement = params.text(c"repl");
+        let mut f = Self::new(query, wide_note(replacement));
+        f.match_case = params.flag(c"matchCase");
+        f.whole = params.flag(c"whole");
+        f.replace = replace;
+        f.failed = replace && f.replacement.is_empty() && !replacement.is_empty();
+        Some(f)
+    }
+
+    fn field(&mut self, original: &CStr, path: TextPath) -> i32 {
+        if original.is_empty() || self.failed {
+            return 0;
+        }
+        let src = wide_note(original);
+        if src.is_empty() && self.replace {
+            self.failed = true;
+            return 0;
+        }
+        let scan = scan_field(
+            &src,
+            self.query.len(),
+            self.replace.then_some(&self.replacement),
+            self.whole,
+            NOTE_MAX_TEXT as usize,
+            &mut |rest| {
+                if self.match_case {
+                    find_units(rest, &self.query)
+                } else {
+                    find_ignore_case(rest, &self.query)
+                }
+            },
+            &word,
+        );
+        self.found = self.found.saturating_add(scan.hits);
+        self.failed |= scan.failed;
+        if let Some(out) = scan.text {
+            let change = String::from_utf16(&out)
+                .ok()
+                .and_then(|s| CString::new(s).ok());
+            if let Some(value) =
+                change.filter(|v| v.as_bytes_with_nul().len() + CHANGE_BYTES <= self.budget)
+            {
+                self.budget -= value.as_bytes_with_nul().len() + CHANGE_BYTES;
+                self.items.push(TextChange { path, value });
+            } else {
+                self.failed = true;
+            }
+        }
+        scan.hits
+    }
+
+    fn finish(self, mut drawing: PlanEdit<'_>) -> i32 {
+        if self.failed {
+            return -1;
+        }
+        for change in self.items {
+            let group = change.path.group;
+            change.apply(drawing.at(group));
+        }
+        self.found
     }
 }
 
-unsafe fn word(mut c: u16) -> bool {
-    let mut type_: u16 = (0u16);
-    return (((c as i32) == (95u16 as i32))
-        || ((GetStringTypeW((1u32), (&raw mut c), 1, (&raw mut type_)) != 0)
-            && (((type_ as i32) & (256 | 4)) != 0)));
+fn word(mut c: u16) -> bool {
+    let mut flags = 0;
+    // SAFETY: the input and output each hold a single UTF-16 unit.
+    c == 95 || unsafe { GetStringTypeW(1, &mut c, 1, &mut flags) != 0 && flags & (256 | 4) != 0 }
+}
+
+fn find_ignore_case(haystack: &[u16], query: &[u16]) -> Option<usize> {
+    if query.is_empty() || query.len() > haystack.len() {
+        return None;
+    }
+    let n = i32::try_from(haystack.len()).ok()?;
+    let m = i32::try_from(query.len()).ok()?;
+    // SAFETY: ordinal search borrows the two buffers for the given counts.
+    let i = unsafe {
+        FindStringOrdinal(
+            0x400000,
+            haystack.as_ptr().cast_mut(),
+            n,
+            query.as_ptr().cast_mut(),
+            m,
+            1,
+        )
+    };
+    usize::try_from(i)
+        .ok()
+        .filter(|&i| i <= haystack.len() - query.len())
 }
 
 /// First place `query` occurs in `src`, comparing UTF-16 units exactly.
@@ -987,10 +1111,13 @@ fn scan_field(
     let mut out: Option<Vec<u16>> = None;
     let mut pos = 0;
     let mut taken = 0;
-    while pos + query_len <= n {
+    while query_len > 0 && query_len <= n - pos {
         let Some(k) = find(&src[pos..]) else {
             break;
         };
+        if k > n - pos - query_len {
+            break;
+        }
         pos += k;
         let after = src.get(pos + query_len).copied().unwrap_or(0);
         if whole && ((pos != 0 && word(src[pos - 1])) || word(after)) {
@@ -1022,98 +1149,6 @@ fn scan_field(
     scan
 }
 
-unsafe fn replace_field(f: &mut NoteSearch, o: *mut Json, key: *mut i8) -> bool {
-    let original: *mut i8 = text(o, key);
-    if *original == 0 || f.failed {
-        return false;
-    }
-    let src = wide_note(CStr::from_ptr(original));
-    if src.is_empty() && f.replace {
-        f.failed = true;
-        return false;
-    }
-    let scan = {
-        let query = f.query.as_slice();
-        let match_case = f.match_case;
-        let mut find = |rest: &[u16]| {
-            if match_case {
-                return find_units(rest, query);
-            }
-            // SAFETY: both pointers cover the lengths passed and are only read.
-            let k = unsafe {
-                FindStringOrdinal(
-                    (4194304u32),
-                    rest.as_ptr().cast_mut(),
-                    rest.len() as i32,
-                    query.as_ptr().cast_mut(),
-                    query.len() as i32,
-                    1,
-                )
-            };
-            usize::try_from(k).ok()
-        };
-        scan_field(
-            &src,
-            query.len(),
-            f.replace.then_some(f.replacement.as_slice()),
-            f.whole,
-            NOTE_MAX_TEXT as usize,
-            &mut find,
-            &|c| unsafe { word(c) },
-        )
-    };
-    f.found += scan.hits;
-    f.failed |= scan.failed;
-    if let Some(out) = scan.text {
-        // Unpaired surrogates cannot be stored as UTF-8, so they fail the change.
-        let value = String::from_utf16(&out)
-            .ok()
-            .and_then(|s| CString::new(s).ok());
-        match value {
-            Some(value) if f.budget >= value.as_bytes_with_nul().len() + CHANGE_BYTES => {
-                f.budget -= value.as_bytes_with_nul().len() + CHANGE_BYTES;
-                f.items.push(TextChange {
-                    o,
-                    key,
-                    text0: value,
-                });
-            }
-            _ => f.failed = true,
-        }
-    }
-    let hit = scan.hits > 0;
-    if hit && !f.results.is_null() {
-        // SAFETY: find_plan_text receives a valid results block from its caller.
-        let results = &mut *f.results;
-        let index = results.fields;
-        results.fields += 1;
-        let entry = usize::try_from(index)
-            .ok()
-            .and_then(|i| results.entries.get_mut(i));
-        if let Some(entry) = entry {
-            *entry = PlanTextMatch {
-                item: f.owner,
-                group: f.group,
-                field: key,
-                value: original,
-                occurrences: scan.hits,
-            };
-        }
-    }
-    hit
-}
-
-/// Apply the queued changes, unless anything failed. Returns the match count, or -1.
-unsafe fn finish_replacements(f: NoteSearch) -> i32 {
-    if f.failed {
-        return -1;
-    }
-    for change in &f.items {
-        setstr(change.o, change.key, change.text0.as_ptr().cast_mut());
-    }
-    f.found
-}
-
 /// The `%name%` form a macro takes inside text.
 pub(crate) fn macro_reference(name: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(name.len() + 2);
@@ -1126,6 +1161,70 @@ pub(crate) fn macro_reference(name: &[u8]) -> Vec<u8> {
 /// Fields of an annotation that may hold macro references.
 const MACRO_FIELDS: [&CStr; 4] = [c"text", c"lower", c"tag", c"title"];
 
+/// Check every new value and the shared budget before changing either
+/// list. A failed rename leaves the drawing and custom macros untouched.
+pub(crate) fn rename_references(
+    mut annotations: PlanEdit<'_>,
+    mut macros: PlanEdit<'_>,
+    old: &CStr,
+    new: &CStr,
+) -> bool {
+    let (old, new) = (old.to_bytes(), new.to_bytes());
+    if !valid_macro_name(old) || !valid_macro_name(new) {
+        return false;
+    }
+    if old == new {
+        return true;
+    }
+    let from = macro_reference(old);
+    let to = macro_reference(new);
+    let mut search = NoteSearch::new(
+        from.iter().copied().map(u16::from).collect(),
+        to.into_iter().map(u16::from).collect(),
+    );
+    search.match_case = true;
+    search.replace = true;
+    for (group, (list, keys)) in [
+        (annotations.view(), MACRO_FIELDS.as_slice()),
+        (macros.view(), [c"value"].as_slice()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (row, item) in list.children().enumerate() {
+            for &key in keys {
+                let original = item.text(key);
+                if contains_bytes(original.to_bytes(), &from) {
+                    search.field(
+                        original,
+                        TextPath {
+                            group: group as i32,
+                            row: row as i32,
+                            extension: None,
+                            key,
+                        },
+                    );
+                    if search.failed {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    for change in search.items {
+        let annotation = change.path.group == 0;
+        change.apply(if annotation {
+            annotations.reborrow()
+        } else {
+            macros.reborrow()
+        });
+    }
+    true
+}
+
+/// # Safety
+/// Supply two disjoint editable lists and null or terminated names.
+/// Copy both names first, as they can be owned by one of the lists.
 #[no_mangle]
 pub unsafe extern "C" fn rename_macro(
     annotations: *mut Json,
@@ -1133,41 +1232,24 @@ pub unsafe extern "C" fn rename_macro(
     old_name: *mut i8,
     new_name: *mut i8,
 ) -> bool {
-    if (!valid_macro(old_name) || !valid_macro(new_name)) {
+    if old_name.is_null() || new_name.is_null() || (!annotations.is_null() && annotations == macros)
+    {
         return false;
     }
-    let (old, new) = (
-        CStr::from_ptr(old_name).to_bytes(),
-        CStr::from_ptr(new_name).to_bytes(),
-    );
-    if old == new {
-        return true;
+    let (old, new) = unsafe {
+        (
+            CStr::from_ptr(old_name).to_owned(),
+            CStr::from_ptr(new_name).to_owned(),
+        )
+    };
+    unsafe {
+        rename_references(
+            PlanEdit::from_raw(annotations),
+            PlanEdit::from_raw(macros),
+            &old,
+            &new,
+        )
     }
-    // Valid macro names are ASCII, so each byte is one UTF-16 unit.
-    let from = macro_reference(old);
-    let to = macro_reference(new);
-    let mut f = NoteSearch::new(
-        from.iter().map(|&c| u16::from(c)).collect(),
-        to.iter().map(|&c| u16::from(c)).collect(),
-    );
-    f.match_case = true;
-    f.replace = true;
-    for i in 0..count(annotations) {
-        let o: *mut Json = at(annotations, i);
-        for key in MACRO_FIELDS {
-            let key: *mut i8 = key.as_ptr().cast_mut();
-            if contains_bytes(CStr::from_ptr(text(o, key)).to_bytes(), &from) {
-                replace_field(&mut f, o, key);
-            }
-        }
-    }
-    let value: *mut i8 = c"value".as_ptr().cast_mut();
-    for i in 0..count(macros) {
-        if contains_bytes(CStr::from_ptr(text(at(macros, i), value)).to_bytes(), &from) {
-            replace_field(&mut f, at(macros, i), value);
-        }
-    }
-    return (finish_replacements(f) >= 0);
 }
 
 /// Plan collections whose names and labels are never searched.
@@ -1206,111 +1288,189 @@ const NAME_FIELDS: [&CStr; 9] = [
     c"comment",
 ];
 
-unsafe fn scan_plan_text(
-    p: *mut Json,
-    params: *mut Json,
-    level: *mut i8,
-    replace: bool,
-    select_hits: bool,
-    results: *mut PlanTextResults,
-) -> i32 {
-    let query = PlanRef::from_raw(params);
-    let find = query.text(c"find");
-    if find.is_empty() {
-        return 0;
-    }
-    let repl = query.text(c"repl");
-    let mut f = NoteSearch::new(wide_note(find), wide_note(repl));
-    f.match_case = flag(params, c"matchCase".as_ptr().cast_mut());
-    f.whole = flag(params, c"whole".as_ptr().cast_mut());
-    f.replace = replace;
-    f.results = results;
-    if f.query.is_empty() {
-        return 0;
-    }
-    if replace && f.replacement.is_empty() && !repl.is_empty() {
-        return -1;
-    }
-    if select_hits {
-        select_one(null_mut::<Json>());
-    }
-    let names: bool = flag(params, c"names".as_ptr().cast_mut());
-    let kind: *mut i8 = c"kind".as_ptr().cast_mut();
-    let level_key: *mut i8 = c"levelId".as_ptr().cast_mut();
-    'groups: for index in 0..count(p) {
-        let list: *mut Json = at(p, index);
-        if (*list).kind != ARRAY || (*list).key.is_null() {
-            continue;
+impl NoteSearch {
+    fn scan<'a>(
+        &mut self,
+        drawing: PlanRef<'a>,
+        names: bool,
+        level: Option<&CStr>,
+        mut visit: impl FnMut(TextHit<'a>),
+        mut select: impl FnMut(&'a CStr, PlanRef<'a>, bool),
+    ) {
+        if self.failed {
+            return;
         }
-        let group: *mut i8 = (*list).key;
-        let group_name = CStr::from_ptr(group).to_bytes();
-        let dims: bool = group_name == b"dimensions";
-        let notes: bool = group_name == b"annotations";
-        if !dims && !notes && (!names || !searched_object_group(group_name)) {
-            continue;
-        }
-        let drawn: bool = select_hits && entity_collection(group) && group_name != b"cadBlockDefs";
-        f.group = group;
-        for i in 0..count(list) {
-            let o: *mut Json = at(list, i);
-            if o.is_null() || (*o).kind != OBJECT || (!notes && !dims && *id(o) == 0) {
+        for (group_index, list) in drawing.children().enumerate() {
+            let Some(group) = list.key().filter(|_| list.kind() == ARRAY) else {
+                continue;
+            };
+            let dims = group == c"dimensions";
+            let notes = group == c"annotations";
+            if !dims && !notes && (!names || !searched_object_group(group.to_bytes())) {
                 continue;
             }
-            let global: bool =
-                *text(o, level_key) == 0 || is(o, kind, c"north".as_ptr().cast_mut());
-            if !level.is_null() && !global && !is(o, level_key, level) {
-                continue;
+            for (row, item) in list.children().enumerate() {
+                if item.kind() != OBJECT || (!notes && !dims && item.id().is_empty()) {
+                    continue;
+                }
+                let global = item.text(c"levelId").is_empty() || item.is(c"kind", c"north");
+                if !global && level.is_some_and(|id| !item.is(c"levelId", id)) {
+                    continue;
+                }
+                let mut hit = false;
+                let mut check = |node: PlanRef<'a>, key: &'static CStr, extension: Option<i32>| {
+                    let value = node.text(key);
+                    let path = TextPath {
+                        group: group_index as i32,
+                        row: row as i32,
+                        extension,
+                        key,
+                    };
+                    let occurrences = self.field(value, path);
+                    if occurrences > 0 {
+                        visit(TextHit {
+                            item,
+                            group,
+                            field: key,
+                            value,
+                            occurrences,
+                        });
+                        hit = true;
+                    }
+                };
+                if names {
+                    for key in NAME_FIELDS {
+                        check(item, key, None);
+                    }
+                } else if notes {
+                    check(item, c"text", None);
+                    if item.is(c"kind", c"note-schedule") {
+                        check(item, c"title", None);
+                    }
+                }
+                if dims {
+                    check(item, c"textOverride", None);
+                    for (index, ext) in item.field(c"exts").children().enumerate() {
+                        let segment = ext.field(c"seg");
+                        check(segment, c"lead", Some(index as i32));
+                        check(segment, c"trail", Some(index as i32));
+                    }
+                } else if notes {
+                    match item.text(c"kind").to_bytes() {
+                        b"callout" | b"marker" => check(item, c"lower", None),
+                        b"cloud" => check(item, c"tag", None),
+                        _ => {}
+                    }
+                }
+                if hit {
+                    select(group, item, global);
+                }
+                if self.failed {
+                    return;
+                }
             }
-            f.owner = o;
-            let mut hit: bool = false;
-            if names {
-                for field in NAME_FIELDS {
-                    hit |= replace_field(&mut f, o, field.as_ptr().cast_mut());
+        }
+    }
+}
+
+pub(crate) fn text_matches<'a>(
+    drawing: PlanRef<'a>,
+    params: PlanRef<'_>,
+    level: Option<&CStr>,
+) -> TextResults<'a> {
+    let mut results = TextResults::default();
+    if let Some(mut search) = NoteSearch::read(params, false) {
+        search.scan(
+            drawing,
+            params.flag(c"names"),
+            level,
+            |hit| {
+                results.fields = results.fields.saturating_add(1);
+                if results.visible.len() < VISIBLE_TEXT_FIELDS {
+                    results.visible.push(hit);
                 }
-            } else if notes {
-                hit = replace_field(&mut f, o, c"text".as_ptr().cast_mut());
-                if is(o, kind, c"note-schedule".as_ptr().cast_mut()) {
-                    hit |= replace_field(&mut f, o, c"title".as_ptr().cast_mut());
-                }
+            },
+            |_, _, _| {},
+        );
+        results.matches = search.found;
+    }
+    results
+}
+
+pub(crate) fn selectable_text(group: &CStr) -> bool {
+    group != c"cadBlockDefs" && is_entity_collection(group)
+}
+
+/// An owned query may outlive the controls that supplied it. The selected
+/// floor and replacement text are copied before opening an exclusive edit.
+pub(crate) struct TextQuery {
+    search: NoteSearch,
+    names: bool,
+    level: Option<CString>,
+}
+impl TextQuery {
+    pub(crate) fn read(params: PlanRef<'_>, level: Option<&CStr>, replace: bool) -> Option<Self> {
+        let search = NoteSearch::read(params, replace)?;
+        Some(Self {
+            search,
+            names: params.flag(c"names"),
+            level: level.map(CStr::to_owned),
+        })
+    }
+
+    fn collect<'a>(
+        &mut self,
+        drawing: PlanRef<'a>,
+        select: impl FnMut(&'a CStr, PlanRef<'a>, bool),
+    ) {
+        self.search
+            .scan(drawing, self.names, self.level.as_deref(), |_| {}, select);
+    }
+
+    /// # Safety
+    /// The plan must remain readable, or exclusive for replacement.
+    /// Selection is only for the active editor's live drawing. No editor
+    /// callback or message dispatch takes place during the scan.
+    pub(crate) unsafe fn run(mut self, p: *mut Json, select: bool) -> i32 {
+        if self.search.failed {
+            return -1;
+        }
+        let select = select && editor_available() && !rendering_copy() && p == plan();
+        if select {
+            unsafe { select_one(null_mut()) };
+        }
+        let drawing = unsafe { PlanRef::from_raw(p) };
+        self.collect(drawing, |group, item, global| {
+            if !select || !selectable_text(group) || app().others_count.get() >= 4095 {
+                return;
             }
-            if dims {
-                hit |= replace_field(&mut f, o, c"textOverride".as_ptr().cast_mut());
-                let exts: *mut Json = get(o, c"exts".as_ptr().cast_mut());
-                for j in 0..count(exts) {
-                    let seg: *mut Json = get(at(exts, j), c"seg".as_ptr().cast_mut());
-                    hit |= replace_field(&mut f, seg, c"lead".as_ptr().cast_mut());
-                    hit |= replace_field(&mut f, seg, c"trail".as_ptr().cast_mut());
+            let o = item.as_ptr().cast_mut();
+            // SAFETY: these are current rows. Selection stores their
+            // identities without modifying the drawing or invoking the UI.
+            unsafe {
+                if (!global && !here(o)) || item_locked(o) {
+                    return;
                 }
-            } else if notes {
-                if is(o, kind, c"callout".as_ptr().cast_mut())
-                    || is(o, kind, c"marker".as_ptr().cast_mut())
-                {
-                    hit |= replace_field(&mut f, o, c"lower".as_ptr().cast_mut());
-                } else if is(o, kind, c"cloud".as_ptr().cast_mut()) {
-                    hit |= replace_field(&mut f, o, c"tag".as_ptr().cast_mut());
-                }
-            }
-            if hit
-                && drawn
-                && (global || here(o))
-                && app().others_count.get()
-                    < ((size_of::<[*mut Json; 4095]>() / size_of::<*mut Json>()) as i32)
-                && !item_locked(o)
-            {
-                if (app().sel.get()).is_null() {
+                if app().sel.get().is_null() {
                     select_one(o);
                 } else {
                     app().add_secondary(o);
                 }
             }
-            if f.failed {
-                break 'groups;
-            }
+        });
+        if !self.search.replace {
+            return self.search.found;
         }
+        // SAFETY: the scan has ended. Only index paths and owned text
+        // survive, and replacing a string never renumbers an array.
+        self.search.finish(unsafe { PlanEdit::from_raw(p) })
     }
-    return finish_replacements(f);
 }
 
+/// # Safety
+/// Inputs are readable trees and a null or terminated level. A non-null
+/// output must be writable and disjoint. Returned fields borrow the plan
+/// until it is edited or destroyed.
 #[no_mangle]
 pub unsafe extern "C" fn find_plan_text(
     p: *mut Json,
@@ -1318,10 +1478,34 @@ pub unsafe extern "C" fn find_plan_text(
     level: *mut i8,
     results: *mut PlanTextResults,
 ) -> i32 {
-    (*results).fields = 0;
-    return scan_plan_text(p, params, level, false, false, results);
+    let level = (!level.is_null()).then(|| unsafe { CStr::from_ptr(level) });
+    let hits = unsafe { text_matches(PlanRef::from_raw(p), PlanRef::from_raw(params), level) };
+    if !results.is_null() {
+        let mut out = PlanTextResults {
+            fields: hits.fields,
+            ..Default::default()
+        };
+        for (slot, hit) in out.entries.iter_mut().zip(hits.visible) {
+            *slot = PlanTextMatch {
+                item: hit.item.as_ptr().cast_mut(),
+                group: hit.group.as_ptr().cast_mut(),
+                field: hit.field.as_ptr().cast_mut(),
+                value: hit.value.as_ptr().cast_mut(),
+                occurrences: hit.occurrences,
+            };
+        }
+        // SAFETY: callers may supply uninitialized output storage.
+        unsafe {
+            results.write(out);
+        }
+    }
+    hits.matches
 }
 
+/// # Safety
+/// The plan is readable and exclusively editable for replacements.
+/// The options and optional level name must be readable at entry.
+/// Selecting hits requires the active editor and its current plan.
 #[no_mangle]
 pub unsafe extern "C" fn replace_text(
     p: *mut Json,
@@ -1330,14 +1514,9 @@ pub unsafe extern "C" fn replace_text(
     replace: bool,
     select_hits: bool,
 ) -> i32 {
-    return scan_plan_text(
-        p,
-        params,
-        level,
-        replace,
-        select_hits,
-        null_mut::<PlanTextResults>(),
-    );
+    let level = (!level.is_null()).then(|| unsafe { CStr::from_ptr(level) });
+    let query = TextQuery::read(unsafe { PlanRef::from_raw(params) }, level, replace);
+    query.map_or(0, |q| unsafe { q.run(p, select_hits) })
 }
 
 /// A detached annotation can be previewed or installed. No references to
@@ -1931,6 +2110,99 @@ mod tests {
     fn wrapping_keeps_surrogate_pairs_whole() {
         assert_eq!(wrapped("ab\u{1F600}cd", 3, 99), ["ab", "\u{1F600}c", "d"]);
         assert_eq!(wrapped("\u{1F600}x", 1, 99), ["\u{1F600}", "x"]);
+    }
+
+    #[test]
+    fn scan_tracks_nested_segments_and_keeps_the_dimension_as_owner() {
+        let mut p=json::Owned::from_bytes(br#"{"dimensions":[{"id":"D","textOverride":"L1","exts":[{"seg":{"lead":"L1 L1","trail":"L1"}},{"seg":{"trail":"L1"}}]}],"levels":[{"id":"a","name":"L1"}]}"#).unwrap();
+        let query =
+            json::Owned::from_bytes(br#"{"find":"L1","repl":"First","names":true}"#).unwrap();
+        let hits = text_matches(p.view(), query.view(), None);
+        assert_eq!((hits.matches, hits.fields), (5, 4));
+        assert!(hits
+            .visible
+            .iter()
+            .all(|hit| hit.item.id() == c"D" && hit.group == c"dimensions"));
+        assert_eq!(hits.visible[1].field, c"lead");
+        assert_eq!(hits.visible[1].occurrences, 2);
+        let mut q = TextQuery::read(query.view(), None, true).unwrap();
+        q.collect(p.view(), |_, _, _| {});
+        assert_eq!(q.search.finish(p.edit()), 5);
+        let ext = p.view().field(c"dimensions").at(0).field(c"exts");
+        assert_eq!(ext.at(0).field(c"seg").text(c"lead"), c"First First");
+        assert_eq!(ext.at(1).field(c"seg").text(c"trail"), c"First");
+        assert_eq!(p.view().field(c"levels").at(0).text(c"name"), c"L1");
+    }
+
+    #[test]
+    fn last_replacement_over_budget_cancels_all_queued_edits() {
+        let mut p =
+            json::Owned::from_bytes(br#"{"annotations":[{"text":"old"},{"text":"old"}]}"#).unwrap();
+        let query = json::Owned::from_bytes(br#"{"find":"old","repl":"new"}"#).unwrap();
+        let mut q = TextQuery::read(query.view(), None, true).unwrap();
+        q.search.budget = CHANGE_BYTES + 4;
+        let stamp = p.view().stamp(0);
+        q.collect(p.view(), |_, _, _| {});
+        assert_eq!(q.search.items.len(), 1);
+        assert_eq!(q.search.finish(p.edit()), -1);
+        assert_eq!(stamp, p.view().stamp(0));
+    }
+
+    #[test]
+    fn visible_limit_does_not_truncate_matches_or_replacements() {
+        let mut p = json::Owned::empty_object();
+        for _ in 0..211 {
+            p.edit()
+                .require_array(c"annotations")
+                .append_object()
+                .set_text(c"text", c"Test test");
+        }
+        let query = json::Owned::from_bytes(br#"{"find":"test","repl":"Unit"}"#).unwrap();
+        let hits = text_matches(p.view(), query.view(), None);
+        assert_eq!(
+            (hits.fields, hits.matches, hits.visible.len()),
+            (211, 422, 200)
+        );
+        let mut q = TextQuery::read(query.view(), None, true).unwrap();
+        q.collect(p.view(), |_, _, _| {});
+        assert_eq!(q.search.finish(p.edit()), 422);
+        assert!(p
+            .view()
+            .field(c"annotations")
+            .children()
+            .all(|n| n.text(c"text") == c"Unit Unit"));
+    }
+
+    #[test]
+    fn rename_is_atomic_across_custom_macros_and_note_fields() {
+        let mut notes =
+            json::Owned::from_bytes(br#"[{"tag":"%old%","text":"%OLD% %old%"}]"#).unwrap();
+        let mut macros = json::Owned::from_bytes(br#"[{"value":"%old%"}]"#).unwrap();
+        let long =
+            CString::new(format!("{}%old%", "x".repeat(NOTE_MAX_TEXT as usize - 5))).unwrap();
+        macros.edit().at(0).set_text(c"value", &long);
+        let before = notes.view().stamp(0);
+        assert!(!rename_references(
+            notes.edit(),
+            macros.edit(),
+            c"old",
+            c"longer"
+        ));
+        assert_eq!(notes.view().stamp(0), before);
+        assert_eq!(macros.view().at(0).text(c"value"), long.as_c_str());
+        assert!(rename_references(
+            notes.edit(),
+            macros.edit(),
+            c"old",
+            c"new"
+        ));
+        assert_eq!(notes.view().at(0).text(c"text"), c"%OLD% %new%");
+        assert!(macros
+            .view()
+            .at(0)
+            .text(c"value")
+            .to_bytes()
+            .ends_with(b"%new%"));
     }
 
     #[test]

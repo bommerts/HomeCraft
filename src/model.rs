@@ -622,10 +622,15 @@ unsafe fn migrate(p: *mut Json) -> bool {
     return true;
 }
 
+pub(crate) fn is_entity_collection(group: &CStr) -> bool {
+    COLLECTIONS.contains(&group)
+}
+
+/// # Safety
+/// The group is null or a terminated string.
 #[no_mangle]
 pub unsafe extern "C" fn entity_collection(group: *mut i8) -> bool {
-    let group = c_bytes(group);
-    COLLECTIONS.iter().any(|name| name.to_bytes() == group)
+    !group.is_null() && is_entity_collection(unsafe { CStr::from_ptr(group) })
 }
 
 #[no_mangle]
