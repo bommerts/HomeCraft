@@ -283,7 +283,7 @@ fn scale_of(o: PlanRef<'_>) -> usize {
     scale_position(o).unwrap_or(DEFAULT_SCALE)
 }
 
-fn divisor_of(o: PlanRef<'_>) -> f64 {
+pub(crate) fn divisor_of(o: PlanRef<'_>) -> f64 {
     SCALES[scale_of(o)].1
 }
 
@@ -2158,7 +2158,7 @@ pub unsafe extern "C" fn refit_box(o: *mut Json) {
     let item = PlanRef::from_raw(o);
     if item.is(c"kind", c"elevation") {
         let size = span(item);
-        let drawn = plot_extent(o);
+        let drawn = unsafe { sheet_view_extent(PlanRef::from_raw(o)) };
         fit_elevation(&mut PlanEdit::from_raw(o), drawn, size, metric_plan());
     } else if item.is(c"kind", c"plan") {
         let drawn = sheet_plan_extent(o);
@@ -2464,7 +2464,7 @@ pub unsafe extern "C" fn sheet_view(
             link_sheet_camera(o, source);
             item.set_text(c"title", camera.text(c"name"));
         }
-        let drawn = plot_extent(o);
+        let drawn = unsafe { sheet_view_extent(PlanRef::from_raw(o)) };
         fit_elevation(&mut PlanEdit::from_raw(o), drawn, size, metric_plan());
     } else {
         item.set_text(c"style", c"image");
@@ -2563,7 +2563,7 @@ unsafe fn send_elevation(
     let factor = 1.0 / divisor_of(item.view());
     let mut size = dim;
     if source.is_null() {
-        let drawn = plot_extent(o);
+        let drawn = unsafe { sheet_view_extent(PlanRef::from_raw(o)) };
         if drawn.valid {
             size = add(mul(extent(drawn), factor), v(0.6, 0.6));
         }
@@ -2786,7 +2786,7 @@ pub unsafe extern "C" fn sheet_elevations(
     let mut most = v(0.0, 0.0);
     for side in [c"front", c"back", c"left", c"right"] {
         let o = sheet_view(layout, s, LY_ELEVATION, null_mut(), key(side));
-        let drawn = plot_extent(o);
+        let drawn = unsafe { sheet_view_extent(PlanRef::from_raw(o)) };
         if !drawn.valid {
             while count(items) > before {
                 remove_at(items, count(items) - 1);

@@ -126,121 +126,174 @@ pub extern "C" fn dispose_plots() {
     *plot_cache() = PlotCache::default();
 }
 
-unsafe fn linked_camera(o: *mut Json) -> *mut Json {
-    let saved: *mut Json = (if (*text(o, c"cameraId".as_ptr().cast_mut()) as i32) != 0 {
-        find_id(
-            get(plan(), c"cameras".as_ptr().cast_mut()),
-            text(o, c"cameraId".as_ptr().cast_mut()),
-        )
-    } else {
-        null_mut::<Json>()
-    });
-    return if !saved.is_null() {
-        saved
-    } else {
-        get(o, c"pose".as_ptr().cast_mut())
-    };
+/// Resolve a saved view through its owner. A deleted camera falls back
+/// to the pose recorded on the sheet, as in older drawing files.
+fn linked_camera<'a>(drawing: PlanRef<'a>, item: PlanRef<'a>) -> PlanRef<'a> {
+    let id = item.text(c"cameraId");
+    if !id.is_empty() {
+        let saved = drawing.field(c"cameras").find_id(id);
+        if !saved.is_null() {
+            return saved;
+        }
+    }
+    item.field(c"pose")
 }
 
-unsafe fn vector_at(camera: *mut Json, key: *mut i8) -> V3 {
-    let p: *mut Json = get(camera, key);
-    return V3 {
-        x: num(p, c"x".as_ptr().cast_mut()),
-        y: num(p, c"y".as_ptr().cast_mut()),
-        z: num(p, c"z".as_ptr().cast_mut()),
-    };
+fn plot_stamp(item: PlanRef<'_>, camera: PlanRef<'_>) -> u64 {
+    let fields = [
+        c"id",
+        c"kind",
+        c"side",
+        c"cameraId",
+        c"pose",
+        c"scale",
+        c"w",
+        c"h",
+        c"style",
+        c"cx",
+        c"cy",
+    ];
+    let stamp = fields
+        .into_iter()
+        .fold(0, |s, key| item.field(key).stamp(s));
+    camera.stamp(stamp)
 }
 
 fn minus3(a: V3, b: V3) -> V3 {
-    return plus(a, times(b, -1i32 as f64));
+    plus(a, times(b, -1.))
 }
 
-unsafe fn orientation(o: *mut Json, c: *mut PlotCamera) -> bool {
-    let cam: *mut Json = linked_camera(o);
-    if cam.is_null()
-        && ((is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"view3d".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            || (*text(o, c"cameraId".as_ptr().cast_mut()) as i32) != 0)
-    {
-        return false;
-    }
-    let mut forward: V3 = V3 {
-        x: 0.0f64,
-        y: 0.0f64,
-        z: -1i32 as f64,
+fn aspect(item: PlanRef<'_>) -> f64 {
+    clamp(item.num(c"w") / fmax(0.05, item.num(c"h")), 0.01, 100.)
+}
+
+fn orientation(drawing: PlanRef<'_>, item: PlanRef<'_>, cam: PlanRef<'_>) -> Option<PlotCamera> {
+    let mut c = PlotCamera::default();
+    let forward = if cam.is_null() {
+        if item.is(c"kind", c"view3d") || !item.text(c"cameraId").is_empty() {
+            return None;
+        }
+        match item.text(c"side").to_bytes() {
+            b"back" => V3 {
+                x: 0.,
+                y: 0.,
+                z: 1.,
+            },
+            b"left" => V3 {
+                x: 1.,
+                y: 0.,
+                z: 0.,
+            },
+            b"right" => V3 {
+                x: -1.,
+                y: 0.,
+                z: 0.,
+            },
+            _ => V3 {
+                x: 0.,
+                y: 0.,
+                z: -1.,
+            },
+        }
+    } else {
+        let pos = vector3(cam.field(c"position"));
+        let target = vector3(cam.field(c"target"));
+        let direction = normalized(minus3(target, pos));
+        let len = dot3(direction, direction);
+        if !len.is_finite() || len < 0.5 {
+            return None;
+        }
+        if cam.is(c"kind", c"perspective") && !item.is(c"kind", c"elevation") {
+            c.perspective = true;
+            c.eye = pos;
+            c.focal =
+                1. / tan((clamp(cam.number(c"fov", 55.), 1., 175.) * std::f64::consts::PI) / 360.);
+            c.aspect = aspect(item);
+        }
+        direction
     };
-    if !cam.is_null() {
-        let pos: V3 = vector_at(cam, c"position".as_ptr().cast_mut());
-        let target: V3 = vector_at(cam, c"target".as_ptr().cast_mut());
-        forward = normalized(minus3(target, pos));
-        if dot3(forward, forward) < 0.5f64 {
-            return false;
-        }
-        if (is(
-            cam,
-            c"kind".as_ptr().cast_mut(),
-            c"perspective".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            && !is(
-                o,
-                c"kind".as_ptr().cast_mut(),
-                c"elevation".as_ptr().cast_mut(),
-            )
-        {
-            (*c).perspective = true;
-            (*c).eye = pos;
-            (*c).focal = 1.0f64
-                / tan((clamp(
-                    number(cam, c"fov".as_ptr().cast_mut(), 55.0f64),
-                    1.0f64,
-                    175.0f64,
-                ) * 3.141592653589793f64)
-                    / 360.0f64);
-            (*c).aspect = clamp(
-                num(o, c"w".as_ptr().cast_mut()) / fmax(0.05f64, num(o, c"h".as_ptr().cast_mut())),
-                0.01f64,
-                100.0f64,
-            );
-        }
-    } else if is(o, c"side".as_ptr().cast_mut(), c"back".as_ptr().cast_mut()) {
-        forward.z = 1.0f64;
-    } else if is(o, c"side".as_ptr().cast_mut(), c"left".as_ptr().cast_mut()) {
-        forward = V3 {
-            x: 1.0f64,
-            y: 0.0f64,
-            z: 0.0f64,
-        };
-    } else if is(o, c"side".as_ptr().cast_mut(), c"right".as_ptr().cast_mut()) {
-        forward = V3 {
-            x: -1i32 as f64,
-            y: 0.0f64,
-            z: 0.0f64,
-        };
-    }
-    let vertical: V3 = if fabs(forward.y) > 0.999f64 {
+    let vertical = if forward.y.abs() > 0.999 {
         V3 {
-            x: 0.0f64,
-            y: 0.0f64,
-            z: -1i32 as f64,
+            x: 0.,
+            y: 0.,
+            z: -1.,
         }
     } else {
         V3 {
-            x: 0.0f64,
-            y: 1.0f64,
-            z: 0.0f64,
+            x: 0.,
+            y: 1.,
+            z: 0.,
         }
     };
-    (*c).forward = forward;
-    (*c).right = normalized(normal3(forward, vertical));
-    (*c).up = normal3((*c).right, forward);
-    (*c).grade = grade_height(plan());
-    (*c).horizontal = !(*c).perspective && fabs(forward.y) < 0.001f64;
-    return true;
+    c.forward = forward;
+    c.right = normalized(normal3(forward, vertical));
+    c.up = normal3(c.right, forward);
+    c.grade = site_grade(drawing);
+    c.horizontal = !c.perspective && forward.y.abs() < 0.001;
+    Some(c)
+}
+
+struct LineView {
+    camera: PlotCamera,
+    pose: Option<json::Owned>,
+    aspect: f64,
+    fixed: Option<Bounds>,
+}
+
+impl LineView {
+    fn read(drawing: PlanRef<'_>, item: PlanRef<'_>, cam: PlanRef<'_>) -> Option<Self> {
+        let camera = orientation(drawing, item, cam)?;
+        let fixed = if camera.perspective {
+            Some(Bounds {
+                lo: v(-1., -1.),
+                hi: v(1., 1.),
+                valid: true,
+            })
+        } else if item.is(c"kind", c"elevation") {
+            let center = v(item.num(c"cx"), item.num(c"cy"));
+            let half = mul(
+                v(fmax(0.05, item.num(c"w")), fmax(0.05, item.num(c"h"))),
+                divisor_of(item) * 0.5,
+            );
+            Some(Bounds {
+                lo: sub(center, half),
+                hi: add(center, half),
+                valid: true,
+            })
+        } else {
+            None
+        };
+        let pose = if cam.is_null() {
+            None
+        } else {
+            Some(cam.duplicate()?)
+        };
+        Some(Self {
+            camera,
+            pose,
+            aspect: aspect(item),
+            fixed,
+        })
+    }
+
+    fn window(&self, extent: Bounds) -> Bounds {
+        if let Some(fixed) = self.fixed {
+            return fixed;
+        }
+        let size = sub(extent.hi, extent.lo);
+        let center = mul(add(extent.lo, extent.hi), 0.5);
+        let half = fmax(1., fmax(size.x / self.aspect, size.y) * 0.54);
+        let radius = v(half * self.aspect, half);
+        Bounds {
+            lo: sub(center, radius),
+            hi: add(center, radius),
+            valid: true,
+        }
+    }
+
+    fn pose(&self) -> PlanRef<'_> {
+        self.pose.as_ref().map_or_else(PlanRef::empty, |p| p.view())
+    }
 }
 
 fn project(c: &PlotCamera, q: V3) -> Projected {
@@ -404,8 +457,11 @@ fn add_edge(p: &mut Projection, mut a: Projected, mut b: Projected, normal: V3, 
 }
 
 unsafe extern "C" fn project_face(arg: *mut c_void, a: V3, b: V3, c: V3, rgb: u32) {
-    // SAFETY: project_scene lends this projection to the synchronous drawing callback.
-    project_triangle(&mut *arg.cast::<Projection>(), [a, b, c], rgb);
+    // SAFETY: LineView::project lends the projection only to these
+    // synchronous, non-reentrant callbacks.
+    if let Some(p) = unsafe { arg.cast::<Projection>().as_mut() } {
+        project_triangle(p, [a, b, c], rgb);
+    }
 }
 
 fn project_triangle(p: &mut Projection, src: [V3; 3], rgb: u32) {
@@ -465,54 +521,89 @@ fn project_triangle(p: &mut Projection, src: [V3; 3], rgb: u32) {
     }
 }
 
-unsafe fn project_scene(p: *mut Projection, o: *mut Json) {
-    let cam: *mut Json = linked_camera(o);
-    let mut s: Scene = Scene {
-        lib: scene_library(),
-        plan: plan(),
-        triangle: Triangle::new(project_face),
-        user: p as *mut c_void,
-        framing: is(
-            cam,
-            c"view".as_ptr().cast_mut(),
-            c"framing".as_ptr().cast_mut(),
-        ),
-        ceilings: flag(cam, c"showCeilings".as_ptr().cast_mut()),
-        glass: Triangle::new(project_face),
-        skip_terrain: true,
-        ..Default::default()
-    };
-    if !cam.is_null() {
-        s.camera = camera_xz(cam, c"position".as_ptr().cast_mut());
-        s.camera_known = true;
-    }
-    let mut book = SceneBook::default();
-    if !(*p).bounds_only && !get(cam, c"section".as_ptr().cast_mut()).is_null() {
-        s.book = book.as_mut_ptr();
-    }
-    if !cam.is_null() {
-        let cam = PlanRef::from_raw(cam);
-        let options = render_settings_for(PlanRef::from_raw(plan()), cam);
-        let Some(mut pose) = cam.duplicate() else {
-            return;
+impl LineView {
+    /// # Safety
+    /// The editor owns its current drawing and library. Keep both
+    /// unchanged during this synchronous scene traversal.
+    unsafe fn project(&self, projection: &mut Projection) -> bool {
+        let cam = self.pose();
+        let mut book = SceneBook::default();
+        let mut scene = Scene {
+            lib: scene_library(),
+            plan: plan(),
+            triangle: Triangle::new(project_face),
+            glass: Triangle::new(project_face),
+            user: std::ptr::from_mut(projection).cast(),
+            framing: cam.is(c"view", c"framing"),
+            ceilings: cam.flag(c"showCeilings"),
+            skip_terrain: true,
+            ..Default::default()
         };
-        apply_render_slices(options.view(), pose.edit());
-        build_view(&raw mut s, pose.as_mut_ptr());
-    } else {
-        build_view(&raw mut s, null_mut::<Json>());
+        if !cam.is_null() {
+            scene.camera = camera_plan_point(cam, c"position");
+            scene.camera_known = true;
+        }
+        if !projection.bounds_only && cam.has(c"section") {
+            scene.book = book.as_mut_ptr();
+        }
+        let mut pose = if cam.is_null() {
+            None
+        } else {
+            // SAFETY: take a fresh copy for each traversal. The section
+            // builder can attach transient limits to this pose.
+            let options = unsafe { render_settings_for(PlanRef::from_raw(scene.plan), cam) };
+            let Some(mut pose) = cam.duplicate() else {
+                return false;
+            };
+            apply_render_slices(options.view(), pose.edit());
+            Some(pose)
+        };
+        let camera = pose.as_mut().map_or(null_mut(), json::Owned::as_mut_ptr);
+        // SAFETY: projection and book are exclusively lent to this call.
+        // Neither callback is retained. Both callbacks only project faces
+        // and never dispatch a window message or enter the scene again.
+        unsafe { build_view(&mut scene, camera) };
+        !projection.limited
+    }
+
+    /// # Safety
+    /// Keep the current editor scene unchanged throughout the traversal.
+    unsafe fn extent(&self) -> Bounds {
+        let mut p = Projection {
+            bounds_only: true,
+            camera: self.camera,
+            ..Default::default()
+        };
+        if unsafe { self.project(&mut p) } {
+            p.box_
+        } else {
+            Bounds::default()
+        }
     }
 }
 
+/// # Safety
+/// The current drawing and scene resources are readable on this thread.
+pub(crate) unsafe fn sheet_view_extent(item: PlanRef<'_>) -> Bounds {
+    if !on_editor_thread() {
+        return Bounds::default();
+    }
+    let _guard = EditorGuard::enter();
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some(view) = LineView::read(drawing, item, linked_camera(drawing, item)) else {
+        return Bounds::default();
+    };
+    unsafe { view.extent() }
+}
+
+/// # Safety
+/// Supply a readable sheet item in a live editor scene, or null.
 #[no_mangle]
 pub unsafe extern "C" fn plot_extent(o: *mut Json) -> Bounds {
-    let mut p: Projection = Projection {
-        bounds_only: true,
-        ..Default::default()
-    };
-    if orientation(o, &raw mut p.camera) {
-        project_scene(&raw mut p, o);
+    if !on_editor_thread() || o.is_null() {
+        return Bounds::default();
     }
-    return p.box_;
+    unsafe { sheet_view_extent(PlanRef::from_raw(o)) }
 }
 
 fn clip_axis(val: f64, delta: f64, lo: f64, hi: f64, start: &mut f64, end: &mut f64) -> bool {
@@ -747,75 +838,32 @@ fn edge_facing(point: &Projected, edge: &Edge, cam: &PlotCamera) -> f64 {
     );
 }
 
-unsafe fn calculate_plot(plot: &mut Plot, o: *mut Json) -> bool {
-    let mut p: Projection = Projection::default();
-    if !orientation(o, &raw mut p.camera) {
-        return false;
-    }
-    let extent: Bounds = plot_extent(o);
+/// # Safety
+/// Keep the editor's scene and source document alive during both passes.
+unsafe fn calculate_plot(plot: &mut Plot, view: LineView) -> bool {
+    let extent = unsafe { view.extent() };
     if !extent.valid {
         return false;
     }
-    if p.camera.perspective {
-        p.view = Bounds {
-            lo: V {
-                x: -1i32 as f64,
-                y: -1i32 as f64,
-            },
-            hi: V {
-                x: 1.0f64,
-                y: 1.0f64,
-            },
-            valid: true,
-        };
-    } else if is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"elevation".as_ptr().cast_mut(),
-    ) {
-        let s: f64 = scales[scale_index(o) as usize].divisor;
-        let center: V = v(
-            num(o, c"cx".as_ptr().cast_mut()),
-            num(o, c"cy".as_ptr().cast_mut()),
-        );
-        let half: V = mul(
-            v(
-                fmax(0.05f64, num(o, c"w".as_ptr().cast_mut())),
-                fmax(0.05f64, num(o, c"h".as_ptr().cast_mut())),
-            ),
-            s * 0.5f64,
-        );
-        p.view = Bounds {
-            lo: sub(center, half),
-            hi: add(center, half),
-            valid: true,
-        };
-    } else {
-        let size: V = sub(extent.hi, extent.lo);
-        let center: V = mul(add(extent.lo, extent.hi), 0.5f64);
-        let aspect: f64 = clamp(
-            num(o, c"w".as_ptr().cast_mut()) / fmax(0.05f64, num(o, c"h".as_ptr().cast_mut())),
-            0.01f64,
-            100.0f64,
-        );
-        let half: f64 = fmax(1.0f64, fmax(size.x / aspect, size.y) * 0.54f64);
-        p.view = Bounds {
-            lo: sub(center, v(half * aspect, half)),
-            hi: add(center, v(half * aspect, half)),
-            valid: true,
-        };
-    }
+    let mut p = Projection {
+        camera: view.camera,
+        view: view.window(extent),
+        ..Default::default()
+    };
     plot.ext = p.view;
-    let size: V = sub(p.view.hi, p.view.lo);
-    p.pixel = fmax(
-        fmax(size.x, size.y) / 2400.0f64,
-        sqrt((size.x * size.y) / 4000000.0f64),
-    );
-    if (!(fpclassify(2, 1, -1i32, -2i32, 0, p.pixel as f64) <= 0) || p.pixel < 1e-10f64) {
+    let size = sub(p.view.hi, p.view.lo);
+    if !size.x.is_finite() || !size.y.is_finite() || size.x <= 0. || size.y <= 0. {
         return false;
     }
-    p.width = clamp(ceil(size.x / p.pixel), 1.0f64, 2400.0f64) as i32;
-    p.height = clamp(ceil(size.y / p.pixel), 1.0f64, 2400.0f64) as i32;
+    p.pixel = fmax(
+        fmax(size.x, size.y) / 2400.,
+        sqrt((size.x * size.y) / 4000000.),
+    );
+    if !p.pixel.is_finite() || p.pixel < 1e-10 {
+        return false;
+    }
+    p.width = clamp(ceil(size.x / p.pixel), 1., 2400.) as i32;
+    p.height = clamp(ceil(size.y / p.pixel), 1., 2400.) as i32;
     let Some(size) = (p.width as usize).checked_mul(p.height as usize) else {
         return false;
     };
@@ -824,9 +872,15 @@ unsafe fn calculate_plot(plot: &mut Plot, o: *mut Json) -> bool {
     }
     p.z.resize(size, f32::MIN);
     p.surface.resize(size, 0);
-    project_scene(&raw mut p, o);
-    plot.valid = !p.limited;
-    if plot.valid {
+    if !unsafe { view.project(&mut p) } {
+        return false;
+    }
+    finish_projection(plot, p, extent)
+}
+
+fn finish_projection(plot: &mut Plot, mut p: Projection, extent: Bounds) -> bool {
+    plot.valid = true;
+    {
         crt_sort(&mut p.edges, edge_order);
         let mut i = 0;
         while i < p.edges.len() && plot.valid {
@@ -867,7 +921,9 @@ unsafe fn calculate_plot(plot: &mut Plot, o: *mut Json) -> bool {
 }
 
 unsafe fn render_live(plot: &mut Plot, o: *mut Json) -> bool {
-    let cam: *mut Json = linked_camera(o);
+    let cam = linked_camera(PlanRef::from_raw(plan()), PlanRef::from_raw(o))
+        .as_ptr()
+        .cast_mut();
     if cam.is_null() {
         return false;
     }
@@ -942,29 +998,12 @@ unsafe fn render_live(plot: &mut Plot, o: *mut Json) -> bool {
     return ok;
 }
 
-unsafe fn plot_stamp(o: *mut Json) -> u64 {
-    let mut keys: [*mut i8; 11] = [
-        c"id".as_ptr().cast_mut(),
-        c"kind".as_ptr().cast_mut(),
-        c"side".as_ptr().cast_mut(),
-        c"cameraId".as_ptr().cast_mut(),
-        c"pose".as_ptr().cast_mut(),
-        c"scale".as_ptr().cast_mut(),
-        c"w".as_ptr().cast_mut(),
-        c"h".as_ptr().cast_mut(),
-        c"style".as_ptr().cast_mut(),
-        c"cx".as_ptr().cast_mut(),
-        c"cy".as_ptr().cast_mut(),
-    ];
-    let mut h: u64 = 0u64;
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 11]>() / size_of::<*mut i8>()) as i32)) {
-            h = json_stamp(h, get(o, keys[i as usize]));
-            i += 1;
-        }
-    }
-    return json_stamp(h, linked_camera(o));
+/// # Safety
+/// Read a live plot item and the current drawing without dispatching.
+unsafe fn current_plot_stamp(o: *mut Json) -> u64 {
+    let item = unsafe { PlanRef::from_raw(o) };
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    plot_stamp(item, linked_camera(drawing, item))
 }
 
 fn find_plot(stamp: u64) -> Option<Arc<Plot>> {
@@ -985,14 +1024,14 @@ pub unsafe extern "C" fn plot_stale(o: *mut Json) -> bool {
     ) {
         return false;
     }
-    match find_plot(plot_stamp(o)) {
+    match find_plot(current_plot_stamp(o)) {
         Some(p) => p.revision != drawing_revision(app().doc.as_ptr()),
         None => *text(o, c"imageId".as_ptr().cast_mut()) != 0,
     }
 }
 
 unsafe fn cached_plot(o: *mut Json, output: bool) -> Option<Arc<Plot>> {
-    let stamp = plot_stamp(o);
+    let stamp = current_plot_stamp(o);
     let revision = drawing_revision(app().doc.as_ptr());
     let view = PlanRef::from_raw(o);
     let camera = view.is(c"kind", c"view3d");
@@ -1012,7 +1051,9 @@ unsafe fn cached_plot(o: *mut Json, output: bool) -> Option<Arc<Plot>> {
     let ok = if live {
         render_live(&mut next, o)
     } else {
-        calculate_plot(&mut next, o)
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        let input = LineView::read(drawing, view, linked_camera(drawing, view))?;
+        unsafe { calculate_plot(&mut next, input) }
     };
     ok.then(|| plot_cache().store(next))
 }
@@ -1031,7 +1072,7 @@ pub unsafe extern "C" fn refresh_plot(o: *mut Json) -> bool {
         return false;
     }
     let address = plan() as usize;
-    let stamp = plot_stamp(o);
+    let stamp = current_plot_stamp(o);
     {
         let mut cache = plot_cache();
         if let Some(i) = cache.slot(address, stamp) {
@@ -1235,6 +1276,30 @@ pub unsafe extern "C" fn update_plots(layout: *mut Json, cmd: i32) -> bool {
 #[cfg(test)]
 mod plot_tests {
     use super::*;
+    #[test]
+    fn plot_inputs_resolve_saved_cameras_and_keep_an_independent_pose() {
+        let mut drawing = json::Owned::from_bytes(
+            br#"{"cameras":[{"id":"front","position":{"z":11},"target":{"z":3}}]}"#,
+        )
+        .unwrap();
+        let mut sheet=json::Owned::from_bytes(br#"{"kind":"view3d","cameraId":"front","pose":{"position":{"z":12},"target":{"z":1}}}"#).unwrap();
+        let request = {
+            let plan = drawing.view();
+            let item = sheet.view();
+            LineView::read(plan, item, linked_camera(plan, item)).unwrap()
+        };
+        drawing.edit().unset(c"cameras");
+        assert_eq!(request.pose().field(c"position").num(c"z"), 11.);
+        assert_eq!(
+            linked_camera(drawing.view(), sheet.view())
+                .field(c"position")
+                .num(c"z"),
+            12.
+        );
+        sheet.edit().unset(c"pose");
+        assert!(LineView::read(drawing.view(), sheet.view(), PlanRef::empty()).is_none());
+    }
+
     #[test]
     fn cache_keeps_active_draws_alive_across_replacement_and_eviction() {
         let mut cache = PlotCache::default();

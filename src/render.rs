@@ -46,7 +46,7 @@ fn tint(a: V3, b: V3) -> V3 {
     }
 }
 
-fn vector3(j: PlanRef<'_>) -> V3 {
+pub(crate) fn vector3(j: PlanRef<'_>) -> V3 {
     V3 {
         x: j.num(c"x"),
         y: j.num(c"y"),
