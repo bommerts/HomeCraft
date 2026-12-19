@@ -1093,6 +1093,35 @@ impl InspectorUpdate {
         }
     }
 
+    /// Choice labels can follow another field. Keep the values in static
+    /// storage so a nested refresh cannot invalidate an older descriptor.
+    pub(crate) fn choice_labels(&self, key: &CStr, labels: &'static CStr) {
+        if !self.active() {
+            return;
+        }
+        let Some(index) = self
+            .0
+            .fixed_paths
+            .iter()
+            .position(|path| path.as_c_str() == key)
+        else {
+            return;
+        };
+        {
+            let Ok(mut fields) = self.0.fields.try_borrow_mut() else {
+                return;
+            };
+            let Some(field) = fields.get_mut(index) else {
+                return;
+            };
+            if field.type_ != CHOICE || !field.items.is_null() {
+                return;
+            }
+            field.options = labels.as_ptr().cast_mut();
+        }
+        self.refresh(key);
+    }
+
     pub(crate) fn readout(&self, key: &CStr, text: &CStr) {
         if self.active() && self.0.fixed_paths.iter().any(|name| name.as_c_str() == key) {
             self.0
@@ -4289,6 +4318,24 @@ impl InspectorChoices {
             return true;
         }
         items.edit().append_owned(named_choice(id, label))
+    }
+
+    pub(crate) fn find<R>(&self, id: &CStr, read: impl FnOnce(PlanRef<'_>) -> R) -> Option<R> {
+        let items = self.0.try_borrow().ok()?;
+        Some(read(items.view().find_id(id)))
+    }
+
+    /// Keep the list root that the modal inspector knows. No old item
+    /// view can be live during the swap.
+    pub(crate) fn replace_entries(&self, items: json::Owned) -> bool {
+        let Ok(mut rows) = self.0.try_borrow_mut() else {
+            return false;
+        };
+        if items.view().kind() != ARRAY {
+            return false;
+        }
+        let ok = rows.edit().replace_contents(items);
+        ok
     }
 
     pub(crate) fn root(&self) -> *mut Json {

@@ -382,7 +382,7 @@ fn automatic_frame(plan: PlanRef<'_>, group: i32) -> bool {
         .option(group_name(group), true)
 }
 
-fn retained_frame(plan: PlanRef<'_>, group: i32, parent: PlanRef<'_>) -> bool {
+pub(crate) fn retained_frame(plan: PlanRef<'_>, group: i32, parent: PlanRef<'_>) -> bool {
     if parent.is_null() {
         return false;
     }

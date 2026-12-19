@@ -1,7 +1,9 @@
 use crate::*;
 use std::{
+    cell::Cell,
     cmp::Ordering,
     ffi::{CStr, CString},
+    rc::Rc,
 };
 
 /// Borrow a native array. Null and empty arrays become empty slices.
@@ -381,10 +383,6 @@ pub unsafe extern "C" fn room_kind(lib: Library, p: *mut Json, tag: *mut Json) -
     native(RoomProfiles::from_raw(lib, p).kind(PlanRef::from_raw(tag)))
 }
 
-unsafe fn type_name(lib: Library, p: *mut Json, key: *mut i8) -> *mut i8 {
-    native(RoomProfiles::from_raw(lib, p).type_name(CStr::from_ptr(key)))
-}
-
 #[no_mangle]
 pub unsafe extern "C" fn room_name(lib: Library, p: *mut Json, tag: *mut Json) -> *mut i8 {
     native(RoomProfiles::from_raw(lib, p).room_name(PlanRef::from_raw(tag)))
@@ -423,20 +421,6 @@ fn part_shown(
 ) -> bool {
     let standard = defaults.option(part, true);
     options.option(part, type_.field(c"labelParts").option(part, standard))
-}
-
-unsafe fn show_part(
-    options: *mut Json,
-    type_: *mut Json,
-    defaults: *mut Json,
-    part: *mut i8,
-) -> bool {
-    part_shown(
-        PlanRef::from_raw(options),
-        PlanRef::from_raw(type_),
-        PlanRef::from_raw(defaults),
-        CStr::from_ptr(part),
-    )
 }
 
 /// Terminate each line of a caption in place. Returns where the first ten
@@ -3292,55 +3276,36 @@ fn room_dimensions_edit(
     true
 }
 
-unsafe fn room_finish_edit(temp: *mut Json, tag: *mut Json) -> bool {
-    let old: *mut i8 = if (*text(tag, c"type".as_ptr().cast_mut()) as i32) != 0 {
-        text(tag, c"type".as_ptr().cast_mut())
-    } else {
-        c"unspecified".as_ptr().cast_mut()
-    };
-    if !is(temp, c"type".as_ptr().cast_mut(), old)
-        || (is(
-            temp,
-            c"_roomMoldings".as_ptr().cast_mut(),
-            c"default".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        reset_type_moldings(&mut PlanEdit::from_raw(temp));
+/// # Safety
+/// The caller owns the complete room draft and is on the editor thread.
+/// Nested editors only receive lists from that detached draft.
+unsafe fn room_finish_edit(draft: &mut json::Owned, old: &CStr, target: &RoomTarget) -> bool {
+    if !draft.view().is(c"type", old) || draft.view().is(c"_roomMoldings", c"default") {
+        reset_type_moldings(&mut draft.edit());
     }
-    if is(
-        temp,
-        c"_roomMoldings".as_ptr().cast_mut(),
-        c"edit".as_ptr().cast_mut(),
-    ) {
-        let items: *mut Json = room_moldings(scene_library(), plan(), temp);
-        if !edit_molding_list(items, false) {
-            drop(items);
+    if draft.view().is(c"_roomMoldings", c"edit") {
+        // SAFETY: room_moldings creates a separate list for the caller.
+        let Some(mut items) = (unsafe {
+            json::Owned::take_root(room_moldings(scene_library(), plan(), draft.as_mut_ptr()))
+        }) else {
+            return false;
+        };
+        if !unsafe { edit_molding_list(items.as_mut_ptr(), false) } || !unsafe { target.current() }
+        {
             return false;
         }
-        put(temp, c"moldingList".as_ptr().cast_mut(), items);
-        unset(temp, c"moldings".as_ptr().cast_mut());
+        draft.edit().replace(c"moldingList", items);
+        draft.edit().unset(c"moldings");
     }
-    if is(
-        temp,
-        c"_roomCovers".as_ptr().cast_mut(),
-        c"edit".as_ptr().cast_mut(),
-    ) {
-        let mut items: *mut Json = get(temp, c"wallCoverings".as_ptr().cast_mut());
-        if items.is_null() || (*items).kind != ARRAY {
-            items = put(temp, c"wallCoverings".as_ptr().cast_mut(), node(ARRAY));
-        }
-        if !edit_molding_list(items, true) {
+    if draft.view().is(c"_roomCovers", c"edit") {
+        let list = draft.edit().require_array(c"wallCoverings").as_mut_ptr();
+        if !unsafe { edit_molding_list(list, true) } || !unsafe { target.current() } {
             return false;
         }
-    } else if is(
-        temp,
-        c"_roomCovers".as_ptr().cast_mut(),
-        c"none".as_ptr().cast_mut(),
-    ) {
-        unset(temp, c"wallCoverings".as_ptr().cast_mut());
+    } else if draft.view().is(c"_roomCovers", c"none") {
+        draft.edit().unset(c"wallCoverings");
     }
-    return true;
+    true
 }
 
 fn apply_room_label(mut tag: PlanEdit, mut draft: PlanEdit, profile: PlanRef, defaults: PlanRef) {
@@ -3377,644 +3342,1123 @@ fn apply_room_label(mut tag: PlanEdit, mut draft: PlanEdit, profile: PlanRef, de
     }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct RoomOptions {
-    pub types: *mut Json,
-    pub model: *mut Json,
-    pub temp: *mut Json,
-    pub full_height: bool,
-    pub living: [i8; 160],
-    pub conditioned: [i8; 160],
-    pub platform: PlatformEdit,
+struct RoomTarget {
+    drawing: DrawingMark,
+    view: ViewMark,
+    index: i32,
+    tag: *mut Json,
+    center: V,
+    stamp: u64,
 }
-impl Default for RoomOptions {
-    fn default() -> Self {
-        Self {
-            types: null_mut(),
-            model: null_mut(),
-            temp: null_mut(),
-            full_height: false,
-            living: [0; 160],
-            conditioned: [0; 160],
-            platform: Default::default(),
+
+impl RoomTarget {
+    fn stamp(drawing: PlanRef) -> u64 {
+        [
+            c"levels",
+            c"walls",
+            c"roomTags",
+            c"materials",
+            c"roomTypeEdits",
+            c"settings",
+        ]
+        .into_iter()
+        .fold(0, |seed, key| drawing.field(key).stamp(seed))
+    }
+
+    /// # Safety
+    /// The active drawing and its current room graph can be read on this
+    /// thread. Do not use a saved address to locate an earlier graph.
+    unsafe fn current(&self) -> bool {
+        if !self.drawing.current() || !self.view.current() {
+            return false;
         }
+        let (drawing, faces) = unsafe {
+            (
+                PlanRef::from_raw(plan()),
+                FaceView::from_raw(app().faces.as_ptr()),
+            )
+        };
+        let Some(room) = faces.room(self.index) else {
+            return false;
+        };
+        room.tag == self.tag
+            && room.label.x == self.center.x
+            && room.label.y == self.center.y
+            && (room.tag.is_null() || drawing.field(c"roomTags").child_index(room.tag).is_some())
+            && Self::stamp(drawing) == self.stamp
     }
 }
 
-unsafe fn area_choices(o: *mut RoomOptions, t: *mut Json) {
-    snprintf(
-        &raw mut (*o).living as *mut i8,
-        size_of::<[i8; 160]>(),
-        c"default=Room type default (%s)|yes=Include in living area|no=Exclude from living area"
-            .as_ptr()
-            .cast_mut(),
-        if ((*o).full_height as i32) != 0 && (flag(t, c"living".as_ptr().cast_mut()) as i32) != 0 {
-            c"included".as_ptr().cast_mut()
-        } else {
-            c"excluded".as_ptr().cast_mut()
-        },
-    );
-    snprintf(
-        &raw mut (*o).conditioned as *mut i8,
-        size_of::<[i8; 160]>(),
-        c"default=Room type default (%s)|yes=Conditioned|no=Unconditioned"
-            .as_ptr()
-            .cast_mut(),
-        if (flag(t, c"conditioned".as_ptr().cast_mut()) as i32) != 0 {
-            c"conditioned".as_ptr().cast_mut()
-        } else {
-            c"unconditioned".as_ptr().cast_mut()
-        },
-    );
-}
-
-unsafe fn area_rule(t: *mut Json, key: *mut i8) -> *mut i8 {
-    return if get(t, key).is_null() {
-        c"default".as_ptr().cast_mut()
+fn area_choices(full_height: bool, kind: PlanRef) -> (&'static CStr, &'static CStr) {
+    let living = if full_height && kind.flag(c"living") {
+        c"default=Room type default (included)|yes=Include in living area|no=Exclude from living area"
     } else {
-        (if (flag(t, key) as i32) != 0 {
-            c"yes".as_ptr().cast_mut()
-        } else {
-            c"no".as_ptr().cast_mut()
-        })
+        c"default=Room type default (excluded)|yes=Include in living area|no=Exclude from living area"
     };
+    let conditioned = if kind.flag(c"conditioned") {
+        c"default=Room type default (conditioned)|yes=Conditioned|no=Unconditioned"
+    } else {
+        c"default=Room type default (unconditioned)|yes=Conditioned|no=Unconditioned"
+    };
+    (living, conditioned)
 }
 
-unsafe fn apply_area_rule(temp: *mut Json, tag: *mut Json, rule: *mut i8, key: *mut i8) {
-    if is(temp, rule, c"default".as_ptr().cast_mut()) {
-        unset(temp, key);
-        unset(tag, key);
-    } else if !get(temp, rule).is_null() {
-        setbool(temp, key, is(temp, rule, c"yes".as_ptr().cast_mut()));
+fn area_rule(tag: PlanRef, key: &CStr) -> &'static CStr {
+    if !tag.has(key) {
+        c"default"
+    } else if tag.flag(key) {
+        c"yes"
+    } else {
+        c"no"
     }
-    unset(temp, rule);
 }
 
-unsafe extern "C" fn room_options(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
-    let o: *mut RoomOptions = context as *mut RoomOptions;
-    platform_changed(h, edits, &raw mut (*o).platform as *mut c_void);
-    let mut type_: *mut i8 = text(
-        if !get(edits, c"type".as_ptr().cast_mut()).is_null() {
-            edits
-        } else {
-            (*o).temp
-        },
-        c"type".as_ptr().cast_mut(),
-    );
-    let manage: bool = flag(edits, c"_types".as_ptr().cast_mut());
-    if manage {
-        unset(edits, c"_types".as_ptr().cast_mut());
-        if (*o).model.is_null() {
-            (*o).model = node(OBJECT);
-            let keys: [*mut i8; 6] = [
-                c"settings".as_ptr().cast_mut(),
-                c"roomTypeEdits".as_ptr().cast_mut(),
-                c"roomTags".as_ptr().cast_mut(),
-                c"materials".as_ptr().cast_mut(),
-                c"customMaterials".as_ptr().cast_mut(),
-                c"textures".as_ptr().cast_mut(),
-            ];
-            {
-                let mut i: i32 = 0;
-                while (i < 6) {
-                    if !get(plan(), keys[i as usize]).is_null() {
-                        put(
-                            (*o).model,
-                            keys[i as usize],
-                            copy(get(plan(), keys[i as usize])),
-                        );
-                    }
-                    i += 1;
-                }
+fn apply_area_rule(draft: &mut PlanEdit, tag: &mut PlanEdit, rule: &CStr, key: &CStr) {
+    if draft.view().is(rule, c"default") {
+        draft.unset(key);
+        tag.unset(key);
+    } else if draft.view().has(rule) {
+        draft.set_flag(key, draft.view().is(rule, c"yes"));
+    }
+    draft.unset(rule);
+}
+
+fn room_type_draft(drawing: PlanRef) -> json::Owned {
+    let mut result = json::Owned::empty_object();
+    for key in [
+        c"settings",
+        c"roomTypeEdits",
+        c"roomTags",
+        c"materials",
+        c"customMaterials",
+        c"textures",
+    ] {
+        result.edit().copy_field(drawing, key);
+    }
+    result
+}
+
+fn adopt_room_types(drawing: &mut PlanEdit, model: PlanRef) {
+    for key in [
+        c"roomTypeEdits",
+        c"materials",
+        c"customMaterials",
+        c"textures",
+    ] {
+        let value = model.field(key);
+        if drawing.view().field(key).stamp(0) != value.stamp(0) {
+            if value.is_null() {
+                drawing.unset(key);
+            } else {
+                drawing.copy_value(key, value);
             }
         }
-        let mut choice: [i8; 512] = [0; 512];
-        type_editor(h, (*o).model, type_, &raw mut choice as *mut i8);
-        let fresh: *mut Json = plan_room_types((*o).model);
-        let old: Json = *(*o).types;
-        (*(*o).types) = *fresh;
-        (*fresh) = old;
-        drop(fresh);
-        if (*(&raw mut choice as *mut i8) as i32) != 0 || find_id((*o).types, type_).is_null() {
-            setstr(
-                edits,
-                c"type".as_ptr().cast_mut(),
-                if (*(&raw mut choice as *mut i8) as i32) != 0 {
-                    (&raw mut choice as *mut i8)
-                } else {
-                    c"unspecified".as_ptr().cast_mut()
-                },
-            );
-            type_ = text(edits, c"type".as_ptr().cast_mut());
-        }
-        refresh_inspector_field(h, c"type".as_ptr().cast_mut());
     }
-    if (manage as i32) != 0 || !get(edits, c"type".as_ptr().cast_mut()).is_null() {
-        area_choices(o, find_id((*o).types, type_));
-        refresh_inspector_field(h, c"_living".as_ptr().cast_mut());
-        refresh_inspector_field(h, c"_conditioned".as_ptr().cast_mut());
+    let mut tags = drawing.field(c"roomTags");
+    let next = model.field(c"roomTags");
+    for i in 0..next.count().min(tags.view().count()) {
+        let mut tag = tags.at(i);
+        let row = next.at(i);
+        if !row.is(c"id", tag.view().id()) || row.stamp(0) == tag.view().stamp(0) {
+            continue;
+        }
+        for key in [c"type", c"moldingList", c"moldings", c"typeApplied"] {
+            if row.has(key) {
+                tag.copy_field(row, key);
+            } else {
+                tag.unset(key);
+            }
+        }
     }
 }
 
-unsafe fn adopt_room_types(draft: *mut Json) {
-    if draft.is_null() {
+struct RoomOptions {
+    target: RoomTarget,
+    types: InspectorChoices,
+    initial: CString,
+    full_height: bool,
+    model: Cell<Option<json::Owned>>,
+    managing: Cell<bool>,
+    platform: Option<PlatformForm>,
+}
+
+/// The inspector owns the edit tree. Extract only the name and action
+/// before opening another dialog, then look up the editor again.
+unsafe extern "C" fn room_options(h: *mut c_void, changes: *mut Json, token: *mut c_void) {
+    let Some(state) = InspectorContext::<RoomOptions>::lookup(token) else {
+        return;
+    };
+    let Some(ui) = InspectorUpdate::for_edit(h, changes, token) else {
+        return;
+    };
+    if state.managing.get() {
         return;
     }
-    let keys: [*mut i8; 4] = [
-        c"roomTypeEdits".as_ptr().cast_mut(),
-        c"materials".as_ptr().cast_mut(),
-        c"customMaterials".as_ptr().cast_mut(),
-        c"textures".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        'cycle1: while (i < 4) {
-            {
-                let key: *mut i8 = keys[i as usize];
-                let value: *mut Json = get(draft, key);
-                if json_stamp(0u64, value) == json_stamp(0u64, get(plan(), key)) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if !value.is_null() {
-                    put(plan(), key, copy(value));
-                } else {
-                    unset(plan(), key);
-                }
-            }
-            i += 1;
-        }
+    if let Some(platform) = state.platform.as_ref() {
+        platform.update(&ui);
     }
-    let live: *mut Json = get(plan(), c"roomTags".as_ptr().cast_mut());
-    let tags: *mut Json = get(draft, c"roomTags".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(tags) {
-            {
-                let dst: *mut Json = at(live, i);
-                let src: *mut Json = at(tags, i);
-                if !dst.is_null()
-                    && (is(src, c"id".as_ptr().cast_mut(), id(dst)) as i32) != 0
-                    && json_stamp(0u64, dst) != json_stamp(0u64, src)
-                {
-                    let keys0: [*mut i8; 4] = [
-                        c"type".as_ptr().cast_mut(),
-                        c"moldingList".as_ptr().cast_mut(),
-                        c"moldings".as_ptr().cast_mut(),
-                        c"typeApplied".as_ptr().cast_mut(),
-                    ];
-                    {
-                        let mut k: i32 = 0;
-                        while (k < 4) {
-                            {
-                                let key: *mut i8 = keys0[k as usize];
-                                if !get(src, key).is_null() {
-                                    put(dst, key, copy(get(src, key)));
-                                } else {
-                                    unset(dst, key);
-                                }
-                            }
-                            k += 1;
-                        }
-                    }
-                }
-            }
-            i += 1;
+    let Some((mut kind, manage, changed)) = ui.edit(|mut edits| {
+        let changed = edits.view().has(c"type");
+        let kind = if changed {
+            edits.view().text(c"type").to_owned()
+        } else {
+            state.initial.clone()
+        };
+        let manage = edits.view().flag(c"_types");
+        if manage {
+            edits.unset(c"_types");
+        }
+        (kind, manage, changed)
+    }) else {
+        return;
+    };
+    if manage {
+        let _guard = TemporaryCell::new(&state.managing, true);
+        if !unsafe { state.target.current() } {
+            return;
+        }
+        let mut model = state
+            .model
+            .take()
+            .unwrap_or_else(|| room_type_draft(unsafe { PlanRef::from_raw(plan()) }));
+        let mut choice = [0; 512];
+        // SAFETY: the nested editor borrows only private, stable storage.
+        // No reference to either the inspector or active drawing is lent.
+        unsafe {
+            type_editor(h, model.as_mut_ptr(), native(&kind), choice.as_mut_ptr());
+        }
+        if !ui.active() || !unsafe { state.target.current() } {
+            return;
+        }
+        let library = unsafe { PlanRef::from_raw(scene_library().data) };
+        let fresh = available_room_types(library, model.view());
+        let choice = fixed_cstr(&choice);
+        let replace = !choice.is_empty() || fresh.view().find_id(&kind).is_null();
+        state.model.set(Some(model));
+        if !state.types.replace_entries(fresh) {
+            return;
+        }
+        if replace {
+            kind = if choice.is_empty() {
+                c"unspecified".to_owned()
+            } else {
+                choice.to_owned()
+            };
+            ui.edit(|mut changes| changes.set_text(c"type", &kind));
+        }
+        ui.refresh(c"type");
+    }
+    if manage || changed {
+        if let Some((living, conditioned)) = state
+            .types
+            .find(&kind, |row| area_choices(state.full_height, row))
+        {
+            ui.choice_labels(c"_living", living);
+            ui.choice_labels(c"_conditioned", conditioned);
         }
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn room_specification(mut tag: *mut Json, mut index: i32) -> bool {
-    if !tag.is_null() && find_id(get(plan(), c"ceilingPlanes".as_ptr().cast_mut()), id(tag)) == tag
-    {
-        if plane_settings(tag) {
-            changed(true);
+struct RoomInspector {
+    state: Rc<RoomOptions>,
+    draft: json::Owned,
+    defaults: json::Owned,
+    fields: InspectorFields,
+    old_type: CString,
+    height: f64,
+    elevation: f64,
+    floor_finish: f64,
+}
+
+impl RoomInspector {
+    fn prepare(
+        lookup: SurfaceLookup,
+        catalog: PlanRef,
+        faces: FaceView,
+        index: i32,
+        level_number: i32,
+    ) -> Option<Self> {
+        let mark = DrawingMark::capture()?;
+        let drawing = lookup.plan;
+        if !mark.matches(drawing) {
+            return None;
         }
-        return true;
-    }
-    if index < 0 {
-        index = room_index(tag);
-    }
-    if automatic_room(tag) {
-        tag = null_mut::<Json>();
-    }
-    if (index < 0
-        || index >= app().faces.get().n
-        || (!tag.is_null() && (*app().faces.get().room.offset(index as isize)).tag != tag))
-    {
-        return false;
-    }
-    let room: *mut Room = app().faces.get().room.offset(index as isize);
-    if tag.is_null() {
-        tag = (*room).tag;
-    }
-    let temp: *mut Json = if !tag.is_null() {
-        copy(tag)
-    } else {
-        node(OBJECT)
-    };
-    let types: *mut Json = room_types();
-    if get(temp, c"type".as_ptr().cast_mut()).is_null() {
-        setstr(
-            temp,
-            c"type".as_ptr().cast_mut(),
-            c"unspecified".as_ptr().cast_mut(),
-        );
-    }
-    let h: f64 = ceiling_base(
-        app().faces.as_ptr(),
-        index,
-        num(floor_data(), c"height".as_ptr().cast_mut()),
-    );
-    let elev: f64 = num(floor_data(), c"elevation".as_ptr().cast_mut());
-    let off: f64 = room_floor_offset(tag);
-    let floor_finish: f64 = number(
-        get(tag, c"structure".as_ptr().cast_mut()),
-        c"floorFinish".as_ptr().cast_mut(),
-        0.75f64,
-    );
-    let ceil0: *mut Json = get(tag, c"ceiling".as_ptr().cast_mut());
-    let defaults: *mut Json = node(OBJECT);
-    let mats = room_finishes(
-        SurfaceLookup::active(plan()),
-        PlanRef::from_raw(app().catalog.get()),
-        FaceView::from_raw(app().faces.as_ptr()),
-        index,
-        PlanEdit::from_raw(defaults),
-    )
-    .into_raw();
-    let label_type: *mut Json = get(
-        get(plan(), c"roomTypeEdits".as_ptr().cast_mut()),
-        text(temp, c"type".as_ptr().cast_mut()),
-    );
-    let label_defaults: *mut Json = get(settings(plan()), c"roomLabels".as_ptr().cast_mut());
-    let mut area: [i8; 64] = [0; 64];
-    let mut perimeter: [i8; 64] = [0; 64];
-    let mut size: [i8; 160] = [0; 160];
-    let mut above: [i8; 64] = [
-        78i8, 111, 110, 101, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0,
-    ];
-    let mut below: [i8; 64] = [
-        78i8, 111, 110, 101, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0,
-    ];
-    let corners = room_corners(&*room);
-    let length0 = ring_perimeter(corners);
-    let unit = plan_units(PlanRef::from_raw(plan()));
-    copy_label(&mut area, &area_label((*room).area, unit));
-    copy_label(&mut size, &size_label(ring_dimensions(corners), unit));
-    plan_length(&raw mut perimeter as *mut i8, length0, plan());
-    let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-    if app().level.get() > 0 {
-        plan_length(
-            &raw mut below as *mut i8,
-            num(
-                at(levels, app().level.get() - 1),
-                c"elevation".as_ptr().cast_mut(),
-            ),
-            plan(),
-        );
-    }
-    if app().level.get() + 1 < count(levels) {
-        plan_length(
-            &raw mut above as *mut i8,
-            num(
-                at(levels, app().level.get() + 1),
-                c"elevation".as_ptr().cast_mut(),
-            ),
-            plan(),
-        );
-    }
-    let mut options: RoomOptions = RoomOptions {
-        types: types,
-        temp: temp,
-        full_height: room_wall_height(
-            app().faces.as_ptr(),
+        let library = lookup.library;
+        let room = faces.room(index)?;
+        let tag = drawing.field(c"roomTags").resolve_child(room.tag);
+        if !room.tag.is_null() && tag.is_null() {
+            return None;
+        }
+        let target = RoomTarget {
+            drawing: mark,
+            view: ViewMark::capture(),
             index,
-            num(floor_data(), c"height".as_ptr().cast_mut()),
-        ) >= 48.0f64,
-        ..Default::default()
-    };
-    area_choices(
-        &raw mut options,
-        find_id(types, text(temp, c"type".as_ptr().cast_mut())),
-    );
-    setstr(
-        defaults,
-        c"_living".as_ptr().cast_mut(),
-        area_rule(tag, c"livingArea".as_ptr().cast_mut()),
-    );
-    setstr(
-        defaults,
-        c"_conditioned".as_ptr().cast_mut(),
-        area_rule(tag, c"conditioned".as_ptr().cast_mut()),
-    );
-    let mut fields: [Setting; 62] = [Setting { page: wide_ptr!("Room"), path: c"type".as_ptr().cast_mut(), label: wide_ptr!("Room type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: types }, Setting { page: wide_ptr!("Room"), path: c"name".as_ptr().cast_mut(), label: wide_ptr!("Name (blank uses type)"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Room"), path: c"_living".as_ptr().cast_mut(), label: wide_ptr!("Living area"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut  options .living  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Room"), path: c"_conditioned".as_ptr().cast_mut(), label: wide_ptr!("Conditioned space"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut  options .conditioned  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Room"), path: c"roofOver".as_ptr().cast_mut(), label: wide_ptr!("Roof over this room"), type_: CHECK_BOX, initial:  (!(strcmp(room_kind( scene_library(), plan(), tag), c"exterior".as_ptr().cast_mut()) == 0) as i32) as f64 , ..Default::default() }, Setting { page: wide_ptr!("Room"), path: c"_size".as_ptr().cast_mut(), label: wide_ptr!("Interior dimensions"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut size  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Room"), path: c"_area".as_ptr().cast_mut(), label: wide_ptr!("Interior area"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut area  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Room"), path: c"_perimeter".as_ptr().cast_mut(), label: wide_ptr!("Perimeter"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut perimeter  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Room"), path: c"_types".as_ptr().cast_mut(), label: wide_ptr!("Room types"), type_: ACTION_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Define Room Types...".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"_above".as_ptr().cast_mut(), label: wide_ptr!("Floor above"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut above  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"_ceilingElevation".as_ptr().cast_mut(), label: wide_ptr!("Ceiling elevation"), type_: DISTANCE, initial:  elev + h , min:  elev + 24.0f64 , max:  elev + 600.0f64 , ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"_floorElevation".as_ptr().cast_mut(), label: wide_ptr!("Floor elevation"), type_: DISTANCE, initial:  elev + off , min:  elev - 120.0f64 , max:  elev + 120.0f64 , ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"_below".as_ptr().cast_mut(), label: wide_ptr!("Floor below"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut below  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"_rough".as_ptr().cast_mut(), label: wide_ptr!("Rough ceiling (R)"), type_: DISTANCE, initial:  (h - off) + floor_finish , min: 24.0f64, max: 600.0f64, ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"_finished".as_ptr().cast_mut(), label: wide_ptr!("Finished ceiling (F)"), type_: DISTANCE, initial:   h - number(ceil0, c"finish".as_ptr().cast_mut(), 0.5f64)  - off , min: 24.0f64, max: 600.0f64, ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"structure.floorOffset".as_ptr().cast_mut(), label: wide_ptr!("Relative floor height"), type_: DISTANCE, initial: off, min:   -120i32  as f64 , max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"structure.floorFinish".as_ptr().cast_mut(), label: wide_ptr!("Floor finish thickness"), type_: DISTANCE, initial: 0.75f64, min: 0.0f64, max: 12.0f64, ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"_resetFinish".as_ptr().cast_mut(), label: wide_ptr!("Use default finish thickness"), type_: CHECK_BOX, initial:  ( get(get(tag, c"structure".as_ptr().cast_mut()), c"floorFinish".as_ptr().cast_mut()) .is_null() as i32) as f64 , ..Default::default() }, Setting { page: wide_ptr!("Materials"), path: c"_floorMaterial".as_ptr().cast_mut(), label: wide_ptr!("Floor"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("Materials"), path: c"_wallMaterial".as_ptr().cast_mut(), label: wide_ptr!("Walls facing this room"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("Materials"), path: c"_ceilingMaterial".as_ptr().cast_mut(), label: wide_ptr!("Ceiling"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("Materials"), path: c"_fillMode".as_ptr().cast_mut(), label: wide_ptr!("Plan fill"), type_: CHOICE, initial:  (if  get(tag, c"fill".as_ptr().cast_mut()) .is_null() { 0 } else { (if  ( *text(tag, c"fill".as_ptr().cast_mut())  as i32) != 0  { 2 } else { 1 }) }) as f64 , min: 0.0f64, max: 0.0f64, options: c"auto=Room type default|none=No fill|color=Solid color".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Materials"), path: c"fill".as_ptr().cast_mut(), label: wide_ptr!("Fill color (#RRGGBB)"), type_: HEX_COLOR, ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.type".as_ptr().cast_mut(), label: wide_ptr!("Type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"flat=Flat|vaulted=Vaulted (shed)|cathedral=Cathedral|tray=Tray|coffered=Coffered|none=No ceiling".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.height".as_ptr().cast_mut(), label: wide_ptr!("Height above level"), type_: POSITIVE, initial: h, min: 24.0f64, max: 600.0f64, ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.finish".as_ptr().cast_mut(), label: wide_ptr!("Finish thickness"), type_: DISTANCE, initial: 0.5f64, min: 0.0f64, max: 48.0f64, ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"_resetCeilingFinish".as_ptr().cast_mut(), label: wide_ptr!("Use default ceiling finish"), type_: CHECK_BOX, initial:  ( get(ceil0, c"finish".as_ptr().cast_mut()) .is_null() as i32) as f64 , ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.adjustWalls".as_ptr().cast_mut(), label: wide_ptr!("Move walls with ceiling"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.pitch".as_ptr().cast_mut(), label: wide_ptr!("Pitch"), type_: ROOF_PITCH, initial: 6.0f64, min: 0.0f64, max: 24.0f64, ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.direction".as_ptr().cast_mut(), label: wide_ptr!("Ridge or low side"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Automatic|x=Horizontal|y=Vertical".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.flip".as_ptr().cast_mut(), label: wide_ptr!("Reverse slope"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.followRoof".as_ptr().cast_mut(), label: wide_ptr!("Follow roof above"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"followHeight".as_ptr().cast_mut(), label: wide_ptr!("Height from walls"), type_: CHECK_BOX, initial:  ( get(ceil0, c"height".as_ptr().cast_mut()) .is_null() as i32) as f64 , ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"_flat".as_ptr().cast_mut(), label: wide_ptr!("Flat ceiling over this room"), type_: CHECK_BOX, initial:  (( !is(ceil0, c"type".as_ptr().cast_mut(), c"vaulted".as_ptr().cast_mut()) && !is(ceil0, c"type".as_ptr().cast_mut(), c"cathedral".as_ptr().cast_mut())  && !is(ceil0, c"type".as_ptr().cast_mut(), c"none".as_ptr().cast_mut())) as i32) as f64 , ..Default::default() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.trayInset".as_ptr().cast_mut(), label: wide_ptr!("Tray inset"), type_: POSITIVE, initial: 18.0f64, min: 1.0f64, max: 240.0f64, ..Default::default() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.trayRise".as_ptr().cast_mut(), label: wide_ptr!("Tray rise"), type_: POSITIVE, initial: 12.0f64, min: 1.0f64, max: 72.0f64, ..Default::default() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.traySides".as_ptr().cast_mut(), label: wide_ptr!("Tray sides"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"vertical=Vertical|sloped=Sloped".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.trayRecess".as_ptr().cast_mut(), label: wide_ptr!("Raise center"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.trayCrown".as_ptr().cast_mut(), label: wide_ptr!("Crown molding"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.cofferSpacing".as_ptr().cast_mut(), label: wide_ptr!("Coffer spacing"), type_: POSITIVE, initial: 48.0f64, min: 12.0f64, max: 240.0f64, ..Default::default() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.beamWidth".as_ptr().cast_mut(), label: wide_ptr!("Beam width"), type_: POSITIVE, initial: 6.0f64, min: 1.0f64, max: 24.0f64, ..Default::default() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.beamDepth".as_ptr().cast_mut(), label: wide_ptr!("Beam depth"), type_: POSITIVE, initial: 6.0f64, min: 1.0f64, max: 36.0f64, ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"_retainFloor".as_ptr().cast_mut(), label: wide_ptr!("Retain floor framing"), type_: CHECK_BOX, initial:  frame_retained(plan(), FRAME_FLOOR, floor_data()) as i32 as f64 , ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"_retainCeiling".as_ptr().cast_mut(), label: wide_ptr!("Retain ceiling framing"), type_: CHECK_BOX, initial:  frame_retained(plan(), FRAME_CEILING, floor_data()) as i32 as f64 , ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"_scope".as_ptr().cast_mut(), label: wide_ptr!("Applies to"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"The entire platform on this floor".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Moldings"), path: c"_roomMoldings".as_ptr().cast_mut(), label: wide_ptr!("Moldings"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"keep=No change|default=Use room type defaults|edit=Edit individual moldings...".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Moldings"), path: c"_roomCovers".as_ptr().cast_mut(), label: wide_ptr!("Wall coverings"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"keep=No change|none=None|edit=Edit wall coverings...".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelOptions.show".as_ptr().cast_mut(), label: wide_ptr!("Show label"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelOptions.name".as_ptr().cast_mut(), label: wide_ptr!("Show name"), type_: CHECK_BOX, initial: (show_part(null_mut::<Json>(), label_type, label_defaults, c"name".as_ptr().cast_mut()) as i32 as f64), ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelOptions.dims".as_ptr().cast_mut(), label: wide_ptr!("Show dimensions"), type_: CHECK_BOX, initial: (show_part(null_mut::<Json>(), label_type, label_defaults, c"dims".as_ptr().cast_mut()) as i32 as f64), ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelOptions.area".as_ptr().cast_mut(), label: wide_ptr!("Show area"), type_: CHECK_BOX, initial: (show_part(null_mut::<Json>(), label_type, label_defaults, c"area".as_ptr().cast_mut()) as i32 as f64), ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.text".as_ptr().cast_mut(), label: wide_ptr!("Custom label"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.size".as_ptr().cast_mut(), label: wide_ptr!("Name text height"), type_: POSITIVE, initial: number(get(settings(plan()), c"roomLabels".as_ptr().cast_mut()), c"size".as_ptr().cast_mut(), 9.0f64), min: 0.1f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.angle".as_ptr().cast_mut(), label: wide_ptr!("Clockwise angle"), type_: REAL_VALUE, initial: 0.0f64, min:   -360i32  as f64 , max: 360.0f64, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.absolute".as_ptr().cast_mut(), label: wide_ptr!("Absolute position"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.x".as_ptr().cast_mut(), label: wide_ptr!("Horizontal position"), type_: DISTANCE, initial: 0.0f64, min:  -10000000.0f64 , max: 10000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.y".as_ptr().cast_mut(), label: wide_ptr!("Vertical position"), type_: DISTANCE, initial: 0.0f64, min:  -10000000.0f64 , max: 10000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.border".as_ptr().cast_mut(), label: wide_ptr!("Display border"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.fill".as_ptr().cast_mut(), label: wide_ptr!("Background (#RRGGBB)"), type_: HEX_COLOR, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"_labelParts".as_ptr().cast_mut(), label: wide_ptr!("Use default label content"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"_labelSize".as_ptr().cast_mut(), label: wide_ptr!("Use default text height"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"_labelPosition".as_ptr().cast_mut(), label: wide_ptr!("Center label automatically"), type_: CHECK_BOX, ..Default::default() }];
-    let mut combined: [Setting; 94] = [Setting::default(); 94];
-    memcpy(
-        (&raw mut combined as *mut Setting) as *mut c_void,
-        (&raw mut fields as *mut Setting) as *mut c_void,
-        size_of::<[Setting; 62]>(),
-    );
-    let mut n: i32 = 62;
-    if is_platform(plan(), tag) {
-        let mut d: Deck = if (visiting_specs() as i32) != 0 {
-            walking_deck(plan(), tag, app().faces.as_ptr(), index)
-        } else {
-            deck_layout(plan(), tag, app().faces.as_ptr(), index)
+            tag: room.tag,
+            center: room.label,
+            stamp: RoomTarget::stamp(drawing),
         };
-        n += platform_settings(
-            (&raw mut combined as *mut Setting).offset(n as isize),
-            (94 - n),
-            &raw mut options.platform,
-            defaults,
-            &raw mut d,
-        );
-        free_deck(&raw mut d);
-    }
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Room Specification"),
-        target: temp,
-        fields: &raw mut combined as *mut Setting,
-        count: n,
-        owner: null_mut::<c_void>(),
-        initial_page: null_mut::<u16>(),
-        defaults: defaults,
-        context: &raw mut options as *mut c_void,
-        on_edit: Some(room_options),
-        ..Default::default()
-    };
-    if (inspect_settings(&raw mut ui) as i32) != 0 && (room_finish_edit(temp, tag) as i32) != 0 {
-        adopt_room_types(options.model);
-        let mut ok = room_dimensions_edit(
-            PlanEdit::from_raw(temp),
-            PlanRef::from_raw(tag),
-            (*room).label,
-            h,
-            elev,
-        );
-        let retain: [*mut i8; 2] = [
-            c"_retainFloor".as_ptr().cast_mut(),
-            c"_retainCeiling".as_ptr().cast_mut(),
-        ];
-        {
-            let mut i: i32 = 0;
-            while (i < 2) {
-                {
-                    let group: i32 = if i != 0 { FRAME_CEILING } else { FRAME_FLOOR };
-                    if !get(temp, retain[i as usize]).is_null()
-                        && (flag(temp, retain[i as usize]) as i32)
-                            != (frame_retained(plan(), group, floor_data()) as i32)
-                    {
-                        {
-                            let place = &raw mut ok;
-                            *place = ((*place as i32)
-                                & (retain_frame(
-                                    plan(),
-                                    group,
-                                    floor_data(),
-                                    flag(temp, retain[i as usize]),
-                                ) as i32))
-                                != 0;
-                            *place
-                        };
-                    }
-                    unset(temp, retain[i as usize]);
-                }
-                i += 1;
-            }
+        let levels = drawing.field(c"levels");
+        let level = levels.at(level_number);
+        if level.is_null() {
+            return None;
         }
-        let next: *mut Json = get(temp, c"ceiling".as_ptr().cast_mut());
-        let adjust: bool = !get(next, c"height".as_ptr().cast_mut()).is_null()
-            && (num(next, c"height".as_ptr().cast_mut())
-                != num(ceil0, c"height".as_ptr().cast_mut())
-                || (!option(ceil0, c"adjustWalls".as_ptr().cast_mut(), true)
-                    && (option(next, c"adjustWalls".as_ptr().cast_mut(), true) as i32) != 0)
-                || ((is(
-                    ceil0,
-                    c"type".as_ptr().cast_mut(),
-                    c"none".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                    && !is(
-                        next,
-                        c"type".as_ptr().cast_mut(),
-                        c"none".as_ptr().cast_mut(),
-                    )));
-        let reset: bool = flag(temp, c"followHeight".as_ptr().cast_mut());
-        unset(temp, c"followHeight".as_ptr().cast_mut());
-        let t: *mut Json = ensure_tag(room, level_id());
-        apply_area_rule(
-            temp,
-            t,
-            c"_living".as_ptr().cast_mut(),
-            c"livingArea".as_ptr().cast_mut(),
-        );
-        apply_area_rule(
-            temp,
-            t,
-            c"_conditioned".as_ptr().cast_mut(),
-            c"conditioned".as_ptr().cast_mut(),
-        );
-        if flag(temp, c"_resetCeilingFinish".as_ptr().cast_mut()) {
-            unset(
-                get(t, c"ceiling".as_ptr().cast_mut()),
-                c"finish".as_ptr().cast_mut(),
-            );
+        let mut draft = tag.duplicate().unwrap_or_else(json::Owned::empty_object);
+        if !draft.view().has(c"type") {
+            draft.edit().set_text(c"type", c"unspecified");
         }
-        unset(temp, c"_resetCeilingFinish".as_ptr().cast_mut());
-        finish_platform_settings(
-            &raw mut options.platform,
-            get(t, c"deck".as_ptr().cast_mut()),
-            temp,
-        );
-        let different: bool = !is(
-            temp,
-            c"type".as_ptr().cast_mut(),
-            if (*text(t, c"type".as_ptr().cast_mut()) as i32) != 0 {
-                text(t, c"type".as_ptr().cast_mut())
+        let initial = draft.view().text(c"type").to_owned();
+        let old_type = if tag.text(c"type").is_empty() {
+            c"unspecified".to_owned()
+        } else {
+            tag.text(c"type").to_owned()
+        };
+        let profiles = RoomProfiles::new(library, library, drawing);
+        let h = ceiling_for_room(drawing, faces, index, level.num(c"height"));
+        let elev = level.num(c"elevation");
+        let off = floor_adjustment(tag);
+        let floor_finish = tag.field(c"structure").number(c"floorFinish", 0.75);
+        let ceil0 = tag.field(c"ceiling");
+        let mut defaults = json::Owned::empty_object();
+        let mats = InspectorChoices::new(room_finishes(
+            lookup,
+            catalog,
+            faces,
+            index,
+            defaults.edit(),
+        ));
+        let label_type = profiles.edits.field(&initial);
+        let label_defaults = drawing.settings().field(c"roomLabels");
+        let corners = faces.corners(index);
+        let unit = plan_units(drawing);
+        let area = area_label(room.area, unit);
+        let size = size_label(ring_dimensions(corners), unit);
+        let length = |x| CString::new(plan_length_text(drawing, x).as_bytes()).unwrap_or_default();
+        let perimeter = length(ring_perimeter(corners));
+        let neighbor = |index: i32| {
+            if (0..levels.count()).contains(&index) {
+                length(levels.at(index).num(c"elevation"))
             } else {
-                c"unspecified".as_ptr().cast_mut()
-            },
-        );
-        if different {
-            if (is(
-                temp,
-                c"name".as_ptr().cast_mut(),
-                text(t, c"name".as_ptr().cast_mut()),
-            ) as i32)
-                != 0
-                && ((is(t, c"name".as_ptr().cast_mut(), c"Room".as_ptr().cast_mut()) as i32) != 0
-                    || (is(
-                        t,
-                        c"name".as_ptr().cast_mut(),
-                        type_name(
-                            scene_library(),
-                            plan(),
-                            text(t, c"type".as_ptr().cast_mut()),
-                        ),
-                    ) as i32)
-                        != 0)
-            {
-                unset(temp, c"name".as_ptr().cast_mut());
+                c"None".to_owned()
             }
-            if !is(
-                temp,
-                c"type".as_ptr().cast_mut(),
-                c"unspecified".as_ptr().cast_mut(),
-            ) && (option(
-                get(temp, c"labelOptions".as_ptr().cast_mut()),
-                c"show".as_ptr().cast_mut(),
-                true,
-            ) as i32)
-                == (option(
-                    get(t, c"labelOptions".as_ptr().cast_mut()),
-                    c"show".as_ptr().cast_mut(),
-                    true,
-                ) as i32)
-            {
-                unset(
-                    get(temp, c"labelOptions".as_ptr().cast_mut()),
-                    c"show".as_ptr().cast_mut(),
-                );
-            }
-            assign_room_type(t, text(temp, c"type".as_ptr().cast_mut()));
-        }
-        if (is(
-            temp,
-            c"_roomMoldings".as_ptr().cast_mut(),
-            c"default".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            || (is(
-                temp,
-                c"_roomMoldings".as_ptr().cast_mut(),
-                c"edit".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-        {
-            reset_type_moldings(&mut PlanEdit::from_raw(t));
-        }
-        if (is(
-            temp,
-            c"_roomCovers".as_ptr().cast_mut(),
-            c"none".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            || ((is(
-                temp,
-                c"_roomCovers".as_ptr().cast_mut(),
-                c"edit".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-                && count(get(temp, c"wallCoverings".as_ptr().cast_mut())) == 0)
-        {
-            unset(t, c"wallCoverings".as_ptr().cast_mut());
-            unset(temp, c"wallCoverings".as_ptr().cast_mut());
-        }
-        unset(temp, c"_roomMoldings".as_ptr().cast_mut());
-        unset(temp, c"_roomCovers".as_ptr().cast_mut());
-        let drawing = PlanRef::from_raw(plan());
-        let profile = drawing
-            .field(c"roomTypeEdits")
-            .field(PlanRef::from_raw(temp).text(c"type"));
-        apply_room_label(
-            PlanEdit::from_raw(t),
-            PlanEdit::from_raw(temp),
-            profile,
-            drawing.settings().field(c"roomLabels"),
+        };
+        let above = neighbor(level_number.saturating_add(1));
+        let below = neighbor(level_number.saturating_sub(1));
+        let walls = drawing.field(c"walls");
+        let full_height = height_along_boundary(faces, index, level.num(c"height"), |wall| {
+            walls.resolve_child(wall)
+        }) >= 48.;
+        let rows = available_room_types(library, drawing);
+        let (living, conditioned) = area_choices(full_height, rows.view().find_id(&initial));
+        let types = InspectorChoices::new(rows);
+        defaults
+            .edit()
+            .set_text(c"_living", area_rule(tag, c"livingArea"));
+        defaults
+            .edit()
+            .set_text(c"_conditioned", area_rule(tag, c"conditioned"));
+        let mut fields = InspectorFields::default();
+        fields
+            .add(wide_str!("Room"), c"type", wide_str!("Room type"), CHOICE)
+            .shared_items(&types);
+        fields.add(
+            wide_str!("Room"),
+            c"name",
+            wide_str!("Name (blank uses type)"),
+            LABEL,
         );
-        if is(
-            temp,
-            c"_fillMode".as_ptr().cast_mut(),
-            c"auto".as_ptr().cast_mut(),
-        ) {
-            unset(t, c"fill".as_ptr().cast_mut());
-            unset(temp, c"fill".as_ptr().cast_mut());
-        } else if is(
-            temp,
-            c"_fillMode".as_ptr().cast_mut(),
-            c"none".as_ptr().cast_mut(),
-        ) {
-            setstr(temp, c"fill".as_ptr().cast_mut(), c"".as_ptr().cast_mut());
-        } else if (is(
-            temp,
-            c"_fillMode".as_ptr().cast_mut(),
-            c"color".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            && (*text(temp, c"fill".as_ptr().cast_mut())) == 0
+        fields
+            .add(
+                wide_str!("Room"),
+                c"_living",
+                wide_str!("Living area"),
+                CHOICE,
+            )
+            .options(living);
+        fields
+            .add(
+                wide_str!("Room"),
+                c"_conditioned",
+                wide_str!("Conditioned space"),
+                CHOICE,
+            )
+            .options(conditioned);
+        fields
+            .add(
+                wide_str!("Room"),
+                c"roofOver",
+                wide_str!("Roof over this room"),
+                CHECK_BOX,
+            )
+            .initial(f64::from(profiles.kind(tag) != c"exterior"));
+        fields
+            .add(
+                wide_str!("Room"),
+                c"_size",
+                wide_str!("Interior dimensions"),
+                READ_FIELD,
+            )
+            .options(&size);
+        fields
+            .add(
+                wide_str!("Room"),
+                c"_area",
+                wide_str!("Interior area"),
+                READ_FIELD,
+            )
+            .options(&area);
+        fields
+            .add(
+                wide_str!("Room"),
+                c"_perimeter",
+                wide_str!("Perimeter"),
+                READ_FIELD,
+            )
+            .options(&perimeter);
+        fields
+            .add(
+                wide_str!("Room"),
+                c"_types",
+                wide_str!("Room types"),
+                ACTION_FIELD,
+            )
+            .options(c"Define Room Types...");
+        fields
+            .add(
+                wide_str!("Structure"),
+                c"_above",
+                wide_str!("Floor above"),
+                READ_FIELD,
+            )
+            .options(&above);
+        fields
+            .add(
+                wide_str!("Structure"),
+                c"_ceilingElevation",
+                wide_str!("Ceiling elevation"),
+                DISTANCE,
+            )
+            .range(elev + h, elev + 24., elev + 600.);
+        fields
+            .add(
+                wide_str!("Structure"),
+                c"_floorElevation",
+                wide_str!("Floor elevation"),
+                DISTANCE,
+            )
+            .range(elev + off, elev - 120., elev + 120.);
+        fields
+            .add(
+                wide_str!("Structure"),
+                c"_below",
+                wide_str!("Floor below"),
+                READ_FIELD,
+            )
+            .options(&below);
+        fields
+            .add(
+                wide_str!("Structure"),
+                c"_rough",
+                wide_str!("Rough ceiling (R)"),
+                DISTANCE,
+            )
+            .range((h - off) + floor_finish, 24., 600.);
+        fields
+            .add(
+                wide_str!("Structure"),
+                c"_finished",
+                wide_str!("Finished ceiling (F)"),
+                DISTANCE,
+            )
+            .range(h - ceil0.number(c"finish", 0.5) - off, 24., 600.);
+        fields
+            .add(
+                wide_str!("Structure"),
+                c"structure.floorOffset",
+                wide_str!("Relative floor height"),
+                DISTANCE,
+            )
+            .range(off, -120., 120.);
+        fields
+            .add(
+                wide_str!("Structure"),
+                c"structure.floorFinish",
+                wide_str!("Floor finish thickness"),
+                DISTANCE,
+            )
+            .range(0.75f64, 0., 12.);
+        fields
+            .add(
+                wide_str!("Structure"),
+                c"_resetFinish",
+                wide_str!("Use default finish thickness"),
+                CHECK_BOX,
+            )
+            .initial(f64::from(!tag.field(c"structure").has(c"floorFinish")));
+        fields
+            .add(
+                wide_str!("Materials"),
+                c"_floorMaterial",
+                wide_str!("Floor"),
+                CHOICE,
+            )
+            .shared_items(&mats);
+        fields
+            .add(
+                wide_str!("Materials"),
+                c"_wallMaterial",
+                wide_str!("Walls facing this room"),
+                CHOICE,
+            )
+            .shared_items(&mats);
+        fields
+            .add(
+                wide_str!("Materials"),
+                c"_ceilingMaterial",
+                wide_str!("Ceiling"),
+                CHOICE,
+            )
+            .shared_items(&mats);
+        fields
+            .add(
+                wide_str!("Materials"),
+                c"_fillMode",
+                wide_str!("Plan fill"),
+                CHOICE,
+            )
+            .initial(if !tag.has(c"fill") {
+                0.
+            } else if tag.text(c"fill").is_empty() {
+                1.
+            } else {
+                2.
+            })
+            .options(c"auto=Room type default|none=No fill|color=Solid color");
+        fields.add(
+            wide_str!("Materials"),
+            c"fill",
+            wide_str!("Fill color (#RRGGBB)"),
+            HEX_COLOR,
+        );
+        fields.add(wide_str!("Ceiling"),c"ceiling.type",wide_str!("Type"),CHOICE).options(c"flat=Flat|vaulted=Vaulted (shed)|cathedral=Cathedral|tray=Tray|coffered=Coffered|none=No ceiling");
+        fields
+            .add(
+                wide_str!("Ceiling"),
+                c"ceiling.height",
+                wide_str!("Height above level"),
+                POSITIVE,
+            )
+            .range(h, 24., 600.);
+        fields
+            .add(
+                wide_str!("Ceiling"),
+                c"ceiling.finish",
+                wide_str!("Finish thickness"),
+                DISTANCE,
+            )
+            .range(0.5f64, 0., 48.);
+        fields
+            .add(
+                wide_str!("Ceiling"),
+                c"_resetCeilingFinish",
+                wide_str!("Use default ceiling finish"),
+                CHECK_BOX,
+            )
+            .initial(f64::from(!ceil0.has(c"finish")));
+        fields
+            .add(
+                wide_str!("Ceiling"),
+                c"ceiling.adjustWalls",
+                wide_str!("Move walls with ceiling"),
+                CHECK_BOX,
+            )
+            .initial(1.);
+        fields
+            .add(
+                wide_str!("Ceiling"),
+                c"ceiling.pitch",
+                wide_str!("Pitch"),
+                ROOF_PITCH,
+            )
+            .range(6., 0., 24.);
+        fields
+            .add(
+                wide_str!("Ceiling"),
+                c"ceiling.direction",
+                wide_str!("Ridge or low side"),
+                CHOICE,
+            )
+            .options(c"auto=Automatic|x=Horizontal|y=Vertical");
+        fields.add(
+            wide_str!("Ceiling"),
+            c"ceiling.flip",
+            wide_str!("Reverse slope"),
+            CHECK_BOX,
+        );
+        fields
+            .add(
+                wide_str!("Ceiling"),
+                c"ceiling.followRoof",
+                wide_str!("Follow roof above"),
+                CHECK_BOX,
+            )
+            .initial(1.);
+        fields
+            .add(
+                wide_str!("Ceiling"),
+                c"followHeight",
+                wide_str!("Height from walls"),
+                CHECK_BOX,
+            )
+            .initial(f64::from(!ceil0.has(c"height")));
+        fields
+            .add(
+                wide_str!("Ceiling"),
+                c"_flat",
+                wide_str!("Flat ceiling over this room"),
+                CHECK_BOX,
+            )
+            .initial(f64::from(!choice_listed(
+                c"vaulted|cathedral|none",
+                ceil0.text(c"type"),
+            )));
+        fields
+            .add(
+                wide_str!("Tray and coffers"),
+                c"ceiling.trayInset",
+                wide_str!("Tray inset"),
+                POSITIVE,
+            )
+            .range(18., 1., 240.);
+        fields
+            .add(
+                wide_str!("Tray and coffers"),
+                c"ceiling.trayRise",
+                wide_str!("Tray rise"),
+                POSITIVE,
+            )
+            .range(12., 1., 72.);
+        fields
+            .add(
+                wide_str!("Tray and coffers"),
+                c"ceiling.traySides",
+                wide_str!("Tray sides"),
+                CHOICE,
+            )
+            .options(c"vertical=Vertical|sloped=Sloped");
+        fields
+            .add(
+                wide_str!("Tray and coffers"),
+                c"ceiling.trayRecess",
+                wide_str!("Raise center"),
+                CHECK_BOX,
+            )
+            .initial(1.);
+        fields.add(
+            wide_str!("Tray and coffers"),
+            c"ceiling.trayCrown",
+            wide_str!("Crown molding"),
+            CHECK_BOX,
+        );
+        fields
+            .add(
+                wide_str!("Tray and coffers"),
+                c"ceiling.cofferSpacing",
+                wide_str!("Coffer spacing"),
+                POSITIVE,
+            )
+            .range(48., 12., 240.);
+        fields
+            .add(
+                wide_str!("Tray and coffers"),
+                c"ceiling.beamWidth",
+                wide_str!("Beam width"),
+                POSITIVE,
+            )
+            .range(6., 1., 24.);
+        fields
+            .add(
+                wide_str!("Tray and coffers"),
+                c"ceiling.beamDepth",
+                wide_str!("Beam depth"),
+                POSITIVE,
+            )
+            .range(6., 1., 36.);
+        fields
+            .add(
+                wide_str!("Framing"),
+                c"_retainFloor",
+                wide_str!("Retain floor framing"),
+                CHECK_BOX,
+            )
+            .initial(f64::from(retained_frame(drawing, FRAME_FLOOR, level)));
+        fields
+            .add(
+                wide_str!("Framing"),
+                c"_retainCeiling",
+                wide_str!("Retain ceiling framing"),
+                CHECK_BOX,
+            )
+            .initial(f64::from(retained_frame(drawing, FRAME_CEILING, level)));
+        fields
+            .add(
+                wide_str!("Framing"),
+                c"_scope",
+                wide_str!("Applies to"),
+                READ_FIELD,
+            )
+            .options(c"The entire platform on this floor");
+        fields
+            .add(
+                wide_str!("Moldings"),
+                c"_roomMoldings",
+                wide_str!("Moldings"),
+                CHOICE,
+            )
+            .options(
+                c"keep=No change|default=Use room type defaults|edit=Edit individual moldings...",
+            );
+        fields
+            .add(
+                wide_str!("Moldings"),
+                c"_roomCovers",
+                wide_str!("Wall coverings"),
+                CHOICE,
+            )
+            .options(c"keep=No change|none=None|edit=Edit wall coverings...");
+        fields
+            .add(
+                wide_str!("Label"),
+                c"labelOptions.show",
+                wide_str!("Show label"),
+                CHECK_BOX,
+            )
+            .initial(1.);
+        fields
+            .add(
+                wide_str!("Label"),
+                c"labelOptions.name",
+                wide_str!("Show name"),
+                CHECK_BOX,
+            )
+            .initial(f64::from(part_shown(
+                PlanRef::empty(),
+                label_type,
+                label_defaults,
+                c"name",
+            )));
+        fields
+            .add(
+                wide_str!("Label"),
+                c"labelOptions.dims",
+                wide_str!("Show dimensions"),
+                CHECK_BOX,
+            )
+            .initial(f64::from(part_shown(
+                PlanRef::empty(),
+                label_type,
+                label_defaults,
+                c"dims",
+            )));
+        fields
+            .add(
+                wide_str!("Label"),
+                c"labelOptions.area",
+                wide_str!("Show area"),
+                CHECK_BOX,
+            )
+            .initial(f64::from(part_shown(
+                PlanRef::empty(),
+                label_type,
+                label_defaults,
+                c"area",
+            )));
+        fields.add(
+            wide_str!("Label"),
+            c"labelSpec.text",
+            wide_str!("Custom label"),
+            LABEL,
+        );
+        fields
+            .add(
+                wide_str!("Label"),
+                c"labelSpec.size",
+                wide_str!("Name text height"),
+                POSITIVE,
+            )
+            .range(label_defaults.number(c"size", 9.), 0.1f64, 120.);
+        fields
+            .add(
+                wide_str!("Label"),
+                c"labelSpec.angle",
+                wide_str!("Clockwise angle"),
+                REAL_VALUE,
+            )
+            .range(0., -360., 360.);
+        fields.add(
+            wide_str!("Label"),
+            c"labelSpec.absolute",
+            wide_str!("Absolute position"),
+            CHECK_BOX,
+        );
+        fields
+            .add(
+                wide_str!("Label"),
+                c"labelSpec.x",
+                wide_str!("Horizontal position"),
+                DISTANCE,
+            )
+            .range(0., -10000000., 10000000.);
+        fields
+            .add(
+                wide_str!("Label"),
+                c"labelSpec.y",
+                wide_str!("Vertical position"),
+                DISTANCE,
+            )
+            .range(0., -10000000., 10000000.);
+        fields.add(
+            wide_str!("Label"),
+            c"labelSpec.border",
+            wide_str!("Display border"),
+            CHECK_BOX,
+        );
+        fields.add(
+            wide_str!("Label"),
+            c"labelSpec.fill",
+            wide_str!("Background (#RRGGBB)"),
+            HEX_COLOR,
+        );
+        fields.add(
+            wide_str!("Label"),
+            c"_labelParts",
+            wide_str!("Use default label content"),
+            CHECK_BOX,
+        );
+        fields.add(
+            wide_str!("Label"),
+            c"_labelSize",
+            wide_str!("Use default text height"),
+            CHECK_BOX,
+        );
+        fields.add(
+            wide_str!("Label"),
+            c"_labelPosition",
+            wide_str!("Center label automatically"),
+            CHECK_BOX,
+        );
+        let platform = room_platform_kind(library, drawing, tag).map(|_| {
+            let shape = deck_shape(library, drawing, tag, Some(faces), index, visiting_specs());
+            PlatformForm::add(drawing, &shape, defaults.edit(), &mut fields)
+        });
+        let state = Rc::new(RoomOptions {
+            target,
+            types,
+            initial,
+            full_height,
+            model: Cell::new(None),
+            managing: Cell::new(false),
+            platform,
+        });
+        Some(Self {
+            state,
+            draft,
+            defaults,
+            fields,
+            old_type,
+            height: h,
+            elevation: elev,
+            floor_finish,
+        })
+    }
+
+    /// # Safety
+    /// The current thread owns the editor. Reacquire live drawing and
+    /// face data only after all modal work and validity checks finish.
+    unsafe fn show(mut self) {
+        let Some(callback) = InspectorContext::register(self.state.clone()) else {
+            return;
+        };
+        let options = Inspector {
+            defaults: self.defaults.as_mut_ptr(),
+            context: callback.token(),
+            on_edit: Some(room_options),
+            ..Default::default()
+        };
+        let accepted = unsafe {
+            self.fields
+                .edit_using(wide_str!("Room Specification"), &mut self.draft, options)
+        };
+        let target = &self.state.target;
+        if !accepted
+            || !unsafe { target.current() }
+            || !unsafe { room_finish_edit(&mut self.draft, &self.old_type, target) }
         {
-            setstr(
-                temp,
-                c"fill".as_ptr().cast_mut(),
-                c"#FBFAF7".as_ptr().cast_mut(),
-            );
+            return;
         }
-        unset(temp, c"_fillMode".as_ptr().cast_mut());
-        if flag(temp, c"_resetFinish".as_ptr().cast_mut()) {
-            unset(
-                get(t, c"structure".as_ptr().cast_mut()),
-                c"floorFinish".as_ptr().cast_mut(),
-            );
-        } else if !get(temp, c"_resetFinish".as_ptr().cast_mut()).is_null()
-            && property(temp, c"structure.floorFinish".as_ptr().cast_mut()).is_null()
-        {
-            setnum(
-                ensure(temp, c"structure".as_ptr().cast_mut(), OBJECT),
-                c"floorFinish".as_ptr().cast_mut(),
-                floor_finish,
-            );
+        let index = target.index;
+        let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+        if let Some(model) = self.state.model.take() {
+            adopt_room_types(&mut drawing, model.view());
         }
-        unset(temp, c"_resetFinish".as_ptr().cast_mut());
-        ok = ok
-            && room_paint_changes(
+        let original = drawing.view().field(c"roomTags").resolve_child(target.tag);
+        let mut ok = room_dimensions_edit(
+            self.draft.edit(),
+            original,
+            target.center,
+            self.height,
+            self.elevation,
+        );
+        for (key, group) in [
+            (c"_retainFloor", FRAME_FLOOR),
+            (c"_retainCeiling", FRAME_CEILING),
+        ] {
+            let level = drawing.view().field(c"levels").at(app().level.get());
+            if self.draft.view().has(key) {
+                let keep = self.draft.view().flag(key);
+                if keep != retained_frame(drawing.view(), group, level) {
+                    let identity = level.as_ptr();
+                    // SAFETY: retain_assembly resolves the floor by identity
+                    // and finishes generation during this exclusive edit.
+                    ok &= unsafe { retain_assembly(&mut drawing, group, identity, keep) };
+                }
+            }
+            self.draft.edit().unset(key);
+        }
+        // SAFETY: materialize a temporary selection only after acceptance.
+        // This updates the editor graph, so read it again afterwards.
+        let identity = unsafe { stored_room(index) };
+        let (library, catalog, mut drawing, faces) = unsafe {
+            (
                 PlanRef::from_raw(scene_library().data),
                 PlanRef::from_raw(app().catalog.get()),
                 PlanEdit::from_raw(plan()),
                 FaceView::from_raw(app().faces.as_ptr()),
-                index,
-                PlanEdit::from_raw(temp),
-            );
-        unset(temp, c"typeApplied".as_ptr().cast_mut());
-        unset(temp, c"id".as_ptr().cast_mut());
-        unset(temp, c"levelId".as_ptr().cast_mut());
-        merge_fields(t, temp);
-        if (flag(t, c"roofOver".as_ptr().cast_mut()) as i32)
-            == (!(strcmp(
-                room_kind(scene_library(), plan(), t),
-                c"exterior".as_ptr().cast_mut(),
-            ) == 0) as i32)
-        {
-            unset(t, c"roofOver".as_ptr().cast_mut());
+            )
+        };
+        let Some(slot) = drawing.view().field(c"roomTags").child_index(identity) else {
+            unsafe { changed(false) };
+            return;
+        };
+        let next = RoomChanges {
+            library,
+            catalog,
+            index,
+            slot,
+            faces,
+            floor_finish: self.floor_finish,
+            platform: self.state.platform.as_ref(),
+        };
+        let result = next.apply(&mut drawing, self.draft.edit(), ok);
+        ok = result.is_some();
+        if let Some(Some((kind, height))) = result {
+            // SAFETY: the kind is owned by this call, even if the
+            // ceiling editor replaces the saved tag or its fields.
+            ok = unsafe { set_room_ceiling(app().faces.as_ptr(), index, native(&kind), height) };
         }
-        let ceiling: *mut Json = get(t, c"ceiling".as_ptr().cast_mut());
-        if reset {
-            unset(ceiling, c"height".as_ptr().cast_mut());
-        } else if (ok as i32) != 0 && (adjust as i32) != 0 {
-            ok = set_room_ceiling(
-                app().faces.as_ptr(),
-                index,
-                text(ceiling, c"type".as_ptr().cast_mut()),
-                num(ceiling, c"height".as_ptr().cast_mut()),
-            );
+        if !target.drawing.current() || !target.view.current() {
+            return;
         }
-        select_one(t);
-        changed(ok);
+        let live = unsafe { PlanRef::from_raw(plan()) };
+        if live.field(c"roomTags").child_index(identity).is_none() {
+            return;
+        }
+        unsafe {
+            select_one(identity);
+            changed(ok);
+        }
     }
-    drop(options.model);
-    drop(defaults);
-    drop(mats);
-    drop(types);
-    drop(temp);
-    return true;
+}
+
+struct RoomChanges<'a> {
+    library: PlanRef<'a>,
+    catalog: PlanRef<'a>,
+    faces: FaceView<'a>,
+    index: i32,
+    slot: i32,
+    floor_finish: f64,
+    platform: Option<&'a PlatformForm>,
+}
+
+impl RoomChanges<'_> {
+    fn apply(
+        &self,
+        drawing: &mut PlanEdit,
+        mut draft: PlanEdit,
+        ready: bool,
+    ) -> Option<Option<(CString, f64)>> {
+        let Some([mut tags, materials, edits, settings]) =
+            drawing.split_fields([c"roomTags", c"materials", c"roomTypeEdits", c"settings"])
+        else {
+            return None;
+        };
+        let mut tag = tags.at(self.slot);
+        let profiles = RoomProfiles::with_edits(self.library, edits.view());
+        let old = tag.view().field(c"ceiling");
+        let next = draft.view().field(c"ceiling");
+        let adjust = next.has(c"height")
+            && (next.num(c"height") != old.num(c"height")
+                || (!old.option(c"adjustWalls", true) && next.option(c"adjustWalls", true))
+                || (old.is(c"type", c"none") && !next.is(c"type", c"none")));
+        let reset = draft.view().flag(c"followHeight");
+        draft.unset(c"followHeight");
+        apply_area_rule(&mut draft, &mut tag, c"_living", c"livingArea");
+        apply_area_rule(&mut draft, &mut tag, c"_conditioned", c"conditioned");
+        if draft.view().flag(c"_resetCeilingFinish") {
+            tag.field(c"ceiling").unset(c"finish");
+        }
+        draft.unset(c"_resetCeilingFinish");
+        if let Some(platform) = self.platform {
+            platform.finish(tag.field(c"deck"), draft.reborrow());
+        }
+        let previous = tag.view().text(c"type");
+        if !draft.view().is(
+            c"type",
+            if previous.is_empty() {
+                c"unspecified"
+            } else {
+                previous
+            },
+        ) {
+            if draft.view().is(c"name", tag.view().text(c"name"))
+                && (tag.view().is(c"name", c"Room")
+                    || tag.view().is(c"name", profiles.type_name(previous)))
+            {
+                draft.unset(c"name");
+            }
+            if !draft.view().is(c"type", c"unspecified")
+                && draft.view().field(c"labelOptions").option(c"show", true)
+                    == tag.view().field(c"labelOptions").option(c"show", true)
+            {
+                draft.field(c"labelOptions").unset(c"show");
+            }
+            profiles.assign(tag.reborrow(), materials, draft.view().text(c"type"));
+        }
+        if draft.view().is(c"_roomMoldings", c"default")
+            || draft.view().is(c"_roomMoldings", c"edit")
+        {
+            reset_type_moldings(&mut tag);
+        }
+        if draft.view().is(c"_roomCovers", c"none")
+            || (draft.view().is(c"_roomCovers", c"edit")
+                && draft.view().field(c"wallCoverings").count() == 0)
+        {
+            tag.unset(c"wallCoverings");
+            draft.unset(c"wallCoverings");
+        }
+        draft.unset(c"_roomMoldings");
+        draft.unset(c"_roomCovers");
+        let profile = edits.view().field(draft.view().text(c"type"));
+        apply_room_label(
+            tag.reborrow(),
+            draft.reborrow(),
+            profile,
+            settings.view().field(c"roomLabels"),
+        );
+        if draft.view().is(c"_fillMode", c"auto") {
+            tag.unset(c"fill");
+            draft.unset(c"fill");
+        } else if draft.view().is(c"_fillMode", c"none") {
+            draft.set_text(c"fill", c"");
+        } else if draft.view().is(c"_fillMode", c"color") && draft.view().text(c"fill").is_empty() {
+            draft.set_text(c"fill", c"#FBFAF7");
+        }
+        draft.unset(c"_fillMode");
+        if draft.view().flag(c"_resetFinish") {
+            tag.field(c"structure").unset(c"floorFinish");
+        } else if draft.view().has(c"_resetFinish")
+            && !draft.view().field(c"structure").has(c"floorFinish")
+        {
+            draft
+                .ensure_object(c"structure")
+                .set_number(c"floorFinish", self.floor_finish);
+        }
+        draft.unset(c"_resetFinish");
+        if !ready
+            || !room_paint_changes(
+                self.library,
+                self.catalog,
+                drawing.reborrow(),
+                self.faces,
+                self.index,
+                draft.reborrow(),
+            )
+        {
+            return None;
+        }
+        for key in [c"typeApplied", c"id", c"levelId"] {
+            draft.unset(key);
+        }
+        let (mut tags, edits) = drawing.field_with(c"roomTags", c"roomTypeEdits");
+        let mut tag = tags.at(self.slot);
+        tag.merge_from(draft.view());
+        let profiles = RoomProfiles::with_edits(self.library, edits);
+        if tag.view().flag(c"roofOver") == (profiles.kind(tag.view()) != c"exterior") {
+            tag.unset(c"roofOver");
+        }
+        let mut ceiling = tag.field(c"ceiling");
+        if reset {
+            ceiling.unset(c"height");
+        }
+        Some((!reset && adjust).then(|| {
+            (
+                ceiling.view().text(c"type").to_owned(),
+                ceiling.view().num(c"height"),
+            )
+        }))
+    }
+}
+
+/// # Safety
+/// The editor owns its active scene and graph on this thread. A supplied
+/// address is only used as an identity and need not be a current tag.
+#[no_mangle]
+pub unsafe extern "C" fn room_specification(tag: *mut Json, mut index: i32) -> bool {
+    if !on_editor_thread() {
+        return false;
+    }
+    let lookup = unsafe { SurfaceLookup::active(plan()) };
+    if lookup
+        .plan
+        .field(c"ceilingPlanes")
+        .child_index(tag)
+        .is_some()
+    {
+        if unsafe { plane_settings(tag) } {
+            unsafe { changed(true) };
+        }
+        return true;
+    }
+    let faces = unsafe { FaceView::from_raw(app().faces.as_ptr()) };
+    let temporary = unsafe { PlanRef::from_raw(app().room_refs.get()) }
+        .field(c"roomTags")
+        .resolve_child(tag);
+    if index < 0 {
+        index = if tag.is_null() {
+            faces.room_at(app().mouse.get())
+        } else if !temporary.is_null() {
+            faces.room_at(temporary.point(c"at"))
+        } else {
+            faces
+                .rooms()
+                .iter()
+                .position(|room| room.tag == tag)
+                .map_or(-1, |i| i as i32)
+        };
+    }
+    let Some(room) = faces.room(index) else {
+        return false;
+    };
+    if !tag.is_null() && temporary.is_null() && room.tag != tag {
+        return false;
+    }
+    let catalog = unsafe { PlanRef::from_raw(app().catalog.get()) };
+    let Some(form) = RoomInspector::prepare(lookup, catalog, faces, index, app().level.get())
+    else {
+        return false;
+    };
+    let _guard = EditorGuard::enter();
+    unsafe { form.show() };
+    true
 }
 
 unsafe fn change_label_parts(dst: *mut Json, values: *mut Json) {

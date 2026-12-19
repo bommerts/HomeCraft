@@ -4356,6 +4356,12 @@ static int reset_room_section(HWND h) {
     check_dimension(h, 5, 113.5);
     return IDOK;
 }
+static int change_saved_room_during_edit(HWND h) {
+    inspector_page(h, L"Room");
+    inspector_change(h, 1, L"Earlier name");
+    setstr(at(get(plan(), "roomTags"), 0), "name", "Newer name");
+    return IDOK;
+}
 static void room_commands(void) {
     command(NEW_PLAN);
     room_box(0, 0, 210, 178);
@@ -4373,6 +4379,11 @@ static void room_commands(void) {
     CHECK(num(get(room, "ceiling"), "height") == 98 && num(get(room, "ceiling"), "finish") == .75 &&
           is(get(room, "ceiling"), "type", "tray"));
     select_one(room);
+    expect_inspector(L"Room Specification", change_saved_room_during_edit);
+    command(SPEC);
+    check_ui_idle();
+    CHECK(app.doc.current == step + 1 && is(room, "name", "Newer name"));
+    setstr(room, "name", "Studio");
     expect_inspector(L"Room Specification", reset_room_section);
     command(SPEC);
     CHECK(num(get(room, "structure"), "floorOffset") == 1 && !property(room, "ceiling.finish") &&
