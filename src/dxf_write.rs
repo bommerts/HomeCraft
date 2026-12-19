@@ -1283,295 +1283,407 @@ pub unsafe extern "C" fn dxf_finish(w: *mut DxfWriter, out: *mut c_void) -> bool
     unsafe { Box::from_raw(w).finish(out) }
 }
 
+/// # Safety
+/// The UI thread owns the current drawing and the destination stream.
+/// Options can be a subtree of the drawing, so snapshot them before
+/// entering temporary floor views.
 #[no_mangle]
 pub unsafe extern "C" fn dxf_write(out: *mut c_void, options: *mut Json) -> bool {
-    let Some(mut writer) = DxfWriter::new(PlanRef::from_raw(options)) else {
+    let options = unsafe { PlanRef::from_raw(options) }
+        .duplicate()
+        .unwrap_or_else(json::Owned::empty_object);
+    unsafe { write_floors(out, options.view()) }
+}
+
+/// # Safety
+/// The output must be writable, the drawing live on the UI thread and
+/// options independent of the drawing during these temporary views.
+unsafe fn write_floors(out: *mut c_void, options: PlanRef<'_>) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    let Some(mut writer) = DxfWriter::new(options) else {
         return false;
     };
-    let all = PlanRef::from_raw(options).flag(c"all");
-    let levels = get(plan(), c"levels".as_ptr().cast_mut());
-    for i in 0..count(levels) {
-        if !all && i != app().level.get() {
-            continue;
-        }
-        if all {
-            writer.prefix = if writer.centerlines {
-                format!("Floor_{}_", i + 1)
+    let all = options.flag(c"all");
+    let level = app().level.get();
+    let levels = unsafe { PlanRef::from_raw(plan()) }.field(c"levels");
+    let floors: Vec<_> = levels
+        .children()
+        .enumerate()
+        .filter_map(|(index, row)| {
+            if !all && index as i32 != level {
+                return None;
+            }
+            let prefix = if !all {
+                String::new()
+            } else if writer.centerlines() {
+                format!("Floor_{}_", index + 1)
             } else {
-                let name = PlanRef::from_raw(levels).at(i).text(c"name");
-                format!("{} - ", limited_name(name, 480))
+                format!("{} - ", limited_name(row.text(c"name"), 480))
             };
+            Some((index as i32, prefix))
+        })
+        .collect();
+    for (index, prefix) in floors {
+        writer.prefix = prefix;
+        if all {
+            writer.select_layer(c"0");
         }
-        writer.select_layer(c"0");
-        if !dxf_floor_plan(writer.as_mut(), i, options) {
+        if !unsafe { draw_dxf_floor(&mut writer, index, options) } {
             return false;
         }
     }
-    writer.finish(out)
+    unsafe { writer.finish(out) }
 }
 
+/// # Safety
+/// Export the active drawing on the editor thread using detached settings.
+unsafe fn write_drawing(path: &DrawingPath, options: PlanRef<'_>) -> bool {
+    let Some(out) = StagedFile::create(path) else {
+        return false;
+    };
+    let written = unsafe { write_floors(out.stream(), options) };
+    out.finish(written)
+}
+
+/// # Safety
+/// Supply a terminated path and null or readable options on the editor thread.
 #[no_mangle]
 pub unsafe extern "C" fn save_dxf(path: *mut u16, options: *mut Json) -> bool {
-    let mut out: FileOutput = FileOutput::default();
-    let stream: *mut c_void = begin_output(&raw mut out, path);
-    return !stream.is_null() && (end_output(&raw mut out, dxf_write(stream, options)) as i32) != 0;
+    let Some(path) = (unsafe { DrawingPath::from_native(path) }) else {
+        return false;
+    };
+    let options = unsafe { PlanRef::from_raw(options) }
+        .duplicate()
+        .unwrap_or_else(json::Owned::empty_object);
+    unsafe { write_drawing(&path, options.view()) }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Clone)]
 struct DrawingChoice {
-    pub unit: [i8; 8],
-    pub scale: [i8; 8],
-    pub version: [i8; 10],
-    pub dwg_version: [i8; 12],
-    pub fills: bool,
-    pub patterns: bool,
-    pub aci: bool,
+    unit: CString,
+    scale: CString,
+    version: CString,
+    dwg_version: CString,
+    fills: bool,
+    patterns: bool,
+    aci: bool,
+}
+impl Default for DrawingChoice {
+    fn default() -> Self {
+        Self {
+            unit: CString::default(),
+            scale: c"48".to_owned(),
+            version: c"AC1015".to_owned(),
+            dwg_version: c"ACAD2018".to_owned(),
+            fills: true,
+            patterns: true,
+            aci: true,
+        }
+    }
 }
 thread_local! {
-    static DRAWING_CHOICE: std::cell::Cell<DrawingChoice> = const { std::cell::Cell::new(DrawingChoice {
-    unit: [0i8, 0, 0, 0, 0, 0, 0, 0],
-    scale: [52i8, 56, 0, 0, 0, 0, 0, 0],
-    version: [65i8, 67, 49, 48, 49, 53, 0, 0, 0, 0],
-    dwg_version: [65i8, 67, 65, 68, 50, 48, 49, 56, 0, 0, 0, 0],
-    fills: true,
-    patterns: true,
-    aci: true,
-}) };
-}
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct ExportFields {
-    pub options: *mut Json,
-    pub indexed_version: [i8; 10],
-    pub indexed: bool,
-}
-unsafe extern "C" fn drawing_fields(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
-    let fields: *mut ExportFields = context as *mut ExportFields;
-    let draft: *mut Json = inspector_draft((*fields).options, changes);
-    let aci: bool = flag(draft, c"aci".as_ptr().cast_mut());
-    let dwg: bool = is(
-        draft,
-        c"format".as_ptr().cast_mut(),
-        c"dwg".as_ptr().cast_mut(),
-    );
-    if aci {
-        if ((*fields).indexed as i32) != 0
-            && !get(changes, c"version".as_ptr().cast_mut()).is_null()
-        {
-            snprintf(
-                &raw mut (*fields).indexed_version as *mut i8,
-                size_of::<[i8; 10]>(),
-                c"%s".as_ptr().cast_mut(),
-                text(changes, c"version".as_ptr().cast_mut()),
-            );
-        }
-        setstr(
-            draft,
-            c"version".as_ptr().cast_mut(),
-            &raw mut (*fields).indexed_version as *mut i8,
-        );
-    } else {
-        setstr(
-            draft,
-            c"version".as_ptr().cast_mut(),
-            c"AC1018".as_ptr().cast_mut(),
-        );
-    }
-    (*fields).indexed = aci;
-    sync_inspector_field(
-        h,
-        (*fields).options,
-        changes,
-        draft,
-        c"version".as_ptr().cast_mut(),
-    );
-    enable_inspector_field(h, c"version".as_ptr().cast_mut(), (aci as i32) != 0 && !dwg);
-    enable_inspector_field(h, c"dwgVersion".as_ptr().cast_mut(), dwg);
-    drop(draft);
+    static DRAWING_CHOICE:std::cell::RefCell<DrawingChoice>=std::cell::RefCell::new(DrawingChoice::default());
 }
 
+impl DrawingChoice {
+    fn options(&self, drawing: PlanRef<'_>, command: i32) -> json::Owned {
+        let mut options = json::Owned::empty_object();
+        let mut edit = options.edit();
+        let dwg = matches!(command, DWG_FILE | DWG_ALL_FILE);
+        let all = matches!(command, DXF_ALL_FILE | DWG_ALL_FILE);
+        edit.set_text(c"format", if dwg { c"dwg" } else { c"dxf" });
+        edit.set_text(c"scope", if all { c"all" } else { c"current" });
+        edit.set_text(c"layerSetId", drawing.text(c"activeLayerSet"));
+        let units = if !self.unit.is_empty() {
+            self.unit.as_c_str()
+        } else if plan_units(drawing) >= MM {
+            c"mm"
+        } else {
+            c"in"
+        };
+        edit.set_text(c"units", units);
+        edit.set_text(c"scale", &self.scale);
+        edit.set_text(c"version", &self.version);
+        edit.set_text(c"dwgVersion", &self.dwg_version);
+        edit.set_flag(c"fills", self.fills);
+        edit.set_flag(c"patterns", self.patterns);
+        edit.set_flag(c"aci", self.aci);
+        options
+    }
+
+    fn accepted(mut options: PlanEdit<'_>, indexed_version: CString) -> Self {
+        let values = options.view();
+        let choice = Self {
+            unit: values.text(c"units").to_owned(),
+            scale: values.text(c"scale").to_owned(),
+            version: indexed_version,
+            dwg_version: values.text(c"dwgVersion").to_owned(),
+            fills: values.flag(c"fills"),
+            patterns: values.flag(c"patterns"),
+            aci: values.flag(c"aci"),
+        };
+        let all = values.is(c"scope", c"all");
+        let modern = values.is(c"format", c"dwg") || !choice.aci;
+        let scale = numeric_prefix(&choice.scale).map_or(0., |(value, _)| value);
+        options.set_flag(c"all", all);
+        options.set_number(c"zoom", 96. / fmax(1., scale));
+        if modern {
+            options.set_text(c"version", c"AC1018");
+        }
+        choice
+    }
+}
+
+struct ExportFields {
+    initial: json::Owned,
+    indexed: std::cell::Cell<bool>,
+    indexed_version: std::cell::RefCell<CString>,
+}
+
+impl ExportFields {
+    fn revise(&self, changes: PlanRef<'_>) -> Option<json::Owned> {
+        let mut draft = edited_draft(self.initial.view(), changes)?;
+        let indexed = draft.view().flag(c"aci");
+        if indexed {
+            if self.indexed.get() && changes.has(c"version") {
+                self.indexed_version
+                    .replace(changes.text(c"version").to_owned());
+            }
+            draft
+                .edit()
+                .set_text(c"version", &self.indexed_version.borrow());
+        } else {
+            draft.edit().set_text(c"version", c"AC1018");
+        }
+        self.indexed.set(indexed);
+        Some(draft)
+    }
+}
+
+extern "C" fn drawing_fields(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
+    let Some(fields) = InspectorContext::<ExportFields>::lookup(context) else {
+        return;
+    };
+    let Some(update) = InspectorUpdate::for_edit(h, changes, context) else {
+        return;
+    };
+    let Some(draft) = update.edit(|edit| fields.revise(edit.view())).flatten() else {
+        return;
+    };
+    let dwg = draft.view().is(c"format", c"dwg");
+    let indexed = draft.view().flag(c"aci");
+    update.sync(fields.initial.view(), draft.view(), c"version");
+    update.enable(c"version", indexed && !dwg);
+    update.enable(c"dwgVersion", dwg);
+}
+
+fn drawing_fields_for(drawing: PlanRef<'_>, available: bool) -> InspectorFields {
+    let mut fields = InspectorFields::default();
+    fields
+        .add(wide_str!("Drawing"), c"scope", wide_str!("Floors"), CHOICE)
+        .options(c"current=Current floor|all=All floors (prefix layers with floor name)");
+    fields
+        .add(
+            wide_str!("Drawing"),
+            c"layerSetId",
+            wide_str!("Layer set"),
+            CHOICE,
+        )
+        .items(
+            drawing
+                .field(c"layerSets")
+                .duplicate()
+                .unwrap_or_else(json::Owned::empty_array),
+        );
+    fields
+        .add(
+            wide_str!("Drawing"),
+            c"units",
+            wide_str!("Drawing units"),
+            CHOICE,
+        )
+        .options(c"in=Inches|ft=Feet|mm=Millimeters|cm=Centimeters|m=Meters");
+    fields.add(wide_str!("Drawing"),c"scale",wide_str!("Text and symbol scale"),CHOICE).options(c"96=1/8\" to 1 foot (1:96)|64=3/16\" to 1 foot (1:64)|48=1/4\" to 1 foot (1:48)|24=1/2\" to 1 foot (1:24)|50=1:50|100=1:100|200=1:200");
+    fields
+        .add(
+            wide_str!("Drawing"),
+            c"fills",
+            wide_str!("Export filled areas"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Drawing"),
+            c"patterns",
+            wide_str!("Export pattern lines"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Drawing"),
+            c"aci",
+            wide_str!("Use AutoCAD index colors"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Drawing"),
+            c"_size",
+            wide_str!("Dimensions"),
+            READ_FIELD,
+        )
+        .options(c"All objects are exported at full size.");
+    fields
+        .add(
+            wide_str!("File"),
+            c"format",
+            wide_str!("File format"),
+            CHOICE,
+        )
+        .options(if available {
+            c"dxf=DXF (ASCII)|dwg=DWG (ODA File Converter)"
+        } else {
+            c"dxf=DXF (ASCII)|dwg=DWG (requires ODA File Converter)"
+        });
+    fields
+        .add(
+            wide_str!("File"),
+            c"version",
+            wide_str!("DXF version"),
+            CHOICE,
+        )
+        .options(c"AC1015=AutoCAD 2000|AC1018=AutoCAD 2004");
+    fields.add(wide_str!("File"),c"dwgVersion",wide_str!("DWG version"),CHOICE).options(c"ACAD2018=AutoCAD 2018|ACAD2013=AutoCAD 2013|ACAD2010=AutoCAD 2010|ACAD2007=AutoCAD 2007|ACAD2004=AutoCAD 2004|ACAD2000=AutoCAD 2000");
+    fields
+        .add(
+            wide_str!("File"),
+            c"_rgb",
+            wide_str!("RGB colors"),
+            READ_FIELD,
+        )
+        .options(c"True color uses DXF 2004.");
+    fields
+}
+
+/// # Safety
+/// Supply the active editor on the UI thread. The inspector and save dialog
+/// can dispatch further messages. Keep only private options across them.
 #[no_mangle]
 pub unsafe extern "C" fn export_drawing(command: i32) -> bool {
-    let mut dwg: bool = command == DWG_FILE || command == DWG_ALL_FILE;
-    let mut all: bool = command == DXF_ALL_FILE || command == DWG_ALL_FILE;
-    let mut converter: [u16; 260] = [0; 260];
-    let available: bool = find_converter(&raw mut converter as *mut u16);
-    let options: *mut Json = node(OBJECT);
-    let mut choice = DRAWING_CHOICE.get();
-    setstr(
-        options,
-        c"format".as_ptr().cast_mut(),
-        if (dwg as i32) != 0 {
-            c"dwg".as_ptr().cast_mut()
-        } else {
-            c"dxf".as_ptr().cast_mut()
-        },
-    );
-    setstr(
-        options,
-        c"scope".as_ptr().cast_mut(),
-        if (all as i32) != 0 {
-            c"all".as_ptr().cast_mut()
-        } else {
-            c"current".as_ptr().cast_mut()
-        },
-    );
-    setstr(
-        options,
-        c"layerSetId".as_ptr().cast_mut(),
-        text(plan(), c"activeLayerSet".as_ptr().cast_mut()),
-    );
-    setstr(
-        options,
-        c"units".as_ptr().cast_mut(),
-        if (choice.unit[0] as i32) != 0 {
-            (&raw mut choice.unit as *mut i8)
-        } else {
-            (if units(plan()) >= MM {
-                c"mm".as_ptr().cast_mut()
-            } else {
-                c"in".as_ptr().cast_mut()
-            })
-        },
-    );
-    setstr(
-        options,
-        c"scale".as_ptr().cast_mut(),
-        &raw mut choice.scale as *mut i8,
-    );
-    setstr(
-        options,
-        c"version".as_ptr().cast_mut(),
-        &raw mut choice.version as *mut i8,
-    );
-    setstr(
-        options,
-        c"dwgVersion".as_ptr().cast_mut(),
-        &raw mut choice.dwg_version as *mut i8,
-    );
-    setbool(options, c"fills".as_ptr().cast_mut(), choice.fills);
-    setbool(options, c"patterns".as_ptr().cast_mut(), choice.patterns);
-    setbool(options, c"aci".as_ptr().cast_mut(), choice.aci);
-    let mut fields: [Setting; 12] = [Setting { page: wide_ptr!("Drawing"), path: c"scope".as_ptr().cast_mut(), label: wide_ptr!("Floors"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"current=Current floor|all=All floors (prefix layers with floor name)".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Drawing"), path: c"layerSetId".as_ptr().cast_mut(), label: wide_ptr!("Layer set"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: get(plan(), c"layerSets".as_ptr().cast_mut()) }, Setting { page: wide_ptr!("Drawing"), path: c"units".as_ptr().cast_mut(), label: wide_ptr!("Drawing units"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"in=Inches|ft=Feet|mm=Millimeters|cm=Centimeters|m=Meters".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Drawing"), path: c"scale".as_ptr().cast_mut(), label: wide_ptr!("Text and symbol scale"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"96=1/8\" to 1 foot (1:96)|64=3/16\" to 1 foot (1:64)|48=1/4\" to 1 foot (1:48)|24=1/2\" to 1 foot (1:24)|50=1:50|100=1:100|200=1:200".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Drawing"), path: c"fills".as_ptr().cast_mut(), label: wide_ptr!("Export filled areas"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Drawing"), path: c"patterns".as_ptr().cast_mut(), label: wide_ptr!("Export pattern lines"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Drawing"), path: c"aci".as_ptr().cast_mut(), label: wide_ptr!("Use AutoCAD index colors"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Drawing"), path: c"_size".as_ptr().cast_mut(), label: wide_ptr!("Dimensions"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"All objects are exported at full size.".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("File"), path: c"format".as_ptr().cast_mut(), label: wide_ptr!("File format"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:  if  (available as i32) != 0  { c"dxf=DXF (ASCII)|dwg=DWG (ODA File Converter)".as_ptr().cast_mut() } else { c"dxf=DXF (ASCII)|dwg=DWG (requires ODA File Converter)".as_ptr().cast_mut() } , ..Default::default() }, Setting { page: wide_ptr!("File"), path: c"version".as_ptr().cast_mut(), label: wide_ptr!("DXF version"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"AC1015=AutoCAD 2000|AC1018=AutoCAD 2004".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("File"), path: c"dwgVersion".as_ptr().cast_mut(), label: wide_ptr!("DWG version"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"ACAD2018=AutoCAD 2018|ACAD2013=AutoCAD 2013|ACAD2010=AutoCAD 2010|ACAD2007=AutoCAD 2007|ACAD2004=AutoCAD 2004|ACAD2000=AutoCAD 2000".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("File"), path: c"_rgb".as_ptr().cast_mut(), label: wide_ptr!("RGB colors"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"True color uses DXF 2004.".as_ptr().cast_mut(), ..Default::default() }];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Export Drawing"),
-        target: options,
-        fields: &raw mut fields as *mut Setting,
-        count: ((size_of::<[Setting; 12]>() / size_of::<Setting>()) as i32),
-        owner: app().main.get(),
-        ..Default::default()
+    use std::rc::Rc;
+    let Some(source) = DrawingMark::capture() else {
+        return false;
     };
-    let mut context: ExportFields = ExportFields {
-        options: options,
-        ..Default::default()
-    };
-    snprintf(
-        &raw mut context.indexed_version as *mut i8,
-        size_of::<[i8; 10]>(),
-        c"%s".as_ptr().cast_mut(),
-        &raw mut choice.version as *mut i8,
-    );
-    ui.context = &raw mut context as *mut c_void;
-    ui.on_edit = Some(drawing_fields);
-    let mut ok: bool = true;
-    if inspect_settings(&raw mut ui) {
-        dwg = is(
-            options,
-            c"format".as_ptr().cast_mut(),
-            c"dwg".as_ptr().cast_mut(),
-        );
-        all = is(
-            options,
-            c"scope".as_ptr().cast_mut(),
-            c"all".as_ptr().cast_mut(),
-        );
-        choice.aci = flag(options, c"aci".as_ptr().cast_mut());
-        choice.fills = flag(options, c"fills".as_ptr().cast_mut());
-        choice.patterns = flag(options, c"patterns".as_ptr().cast_mut());
-        snprintf(
-            &raw mut choice.unit as *mut i8,
-            size_of::<[i8; 8]>(),
-            c"%s".as_ptr().cast_mut(),
-            text(options, c"units".as_ptr().cast_mut()),
-        );
-        snprintf(
-            &raw mut choice.scale as *mut i8,
-            size_of::<[i8; 8]>(),
-            c"%s".as_ptr().cast_mut(),
-            text(options, c"scale".as_ptr().cast_mut()),
-        );
-        snprintf(
-            &raw mut choice.version as *mut i8,
-            size_of::<[i8; 10]>(),
-            c"%s".as_ptr().cast_mut(),
-            &raw mut context.indexed_version as *mut i8,
-        );
-        snprintf(
-            &raw mut choice.dwg_version as *mut i8,
-            size_of::<[i8; 12]>(),
-            c"%s".as_ptr().cast_mut(),
-            text(options, c"dwgVersion".as_ptr().cast_mut()),
-        );
-        DRAWING_CHOICE.set(choice);
-        setbool(options, c"all".as_ptr().cast_mut(), all);
-        setnum(
-            options,
-            c"zoom".as_ptr().cast_mut(),
-            96.0f64 / fmax(1.0f64, atof(&raw mut choice.scale as *mut i8)),
-        );
-        if (dwg as i32) != 0 || !choice.aci {
-            setstr(
-                options,
-                c"version".as_ptr().cast_mut(),
-                c"AC1018".as_ptr().cast_mut(),
-            );
-        }
-        if (dwg as i32) != 0 && !available {
-            notice(wide_ptr!("DWG requires ODA File Converter. Install it in Program Files or export a DXF drawing."));
-        } else {
-            let path: *mut u16 = file_buffer();
-            export_filename(
-                path,
-                null_mut::<i8>(),
-                (if (all as i32) != 0 {
-                    null_mut::<i8>()
-                } else {
-                    text(floor_data(), c"name".as_ptr().cast_mut())
-                }),
-                if (dwg as i32) != 0 {
-                    wide_ptr!(".dwg")
-                } else {
-                    wide_ptr!(".dxf")
-                },
-            );
-            if select_file(
-                path,
-                true,
-                if (dwg as i32) != 0 {
-                    wide_ptr!("dwg")
-                } else {
-                    wide_ptr!("dxf")
-                },
-                if (dwg as i32) != 0 {
-                    wide_ptr!("AutoCAD drawing (*.dwg)\0*.dwg\0")
-                } else {
-                    wide_ptr!("AutoCAD DXF (*.dxf)\0*.dxf\0")
-                },
-            ) {
-                let cursor_guard = WaitCursor::enter();
-                ok = (if (dwg as i32) != 0 {
-                    (save_dwg(&raw mut converter as *mut u16, path, options) as i32)
-                } else {
-                    (save_dxf(path, options) as i32)
-                }) != 0;
-                std::mem::drop(cursor_guard);
-            }
-            free(path as *mut c_void);
-        }
+    let mut converter = [0u16; 260];
+    // SAFETY: the converter search writes at most MAX_PATH units.
+    let available = unsafe { find_converter(converter.as_mut_ptr()) };
+    if !source.current() {
+        return true;
     }
-    drop(options);
-    return ok;
+    let choice = DRAWING_CHOICE.with_borrow(Clone::clone);
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let mut options = choice.options(drawing, command);
+    let mut fields = drawing_fields_for(drawing, available);
+    let Some(initial) = options.view().duplicate() else {
+        return false;
+    };
+    let state = Rc::new(ExportFields {
+        initial,
+        indexed: std::cell::Cell::new(false),
+        indexed_version: std::cell::RefCell::new(choice.version),
+    });
+    let Some(context) = InspectorContext::register(state.clone()) else {
+        return false;
+    };
+    let ui = Inspector {
+        owner: app().main.get(),
+        context: context.token(),
+        on_edit: Some(drawing_fields),
+        ..Default::default()
+    };
+    if !unsafe { fields.edit_using(wide_str!("Export Drawing"), &mut options, ui) }
+        || !source.current()
+    {
+        return true;
+    }
+    std::mem::drop(context);
+    let choice = DrawingChoice::accepted(options.edit(), state.indexed_version.borrow().clone());
+    DRAWING_CHOICE.replace(choice);
+    let dwg = options.view().is(c"format", c"dwg");
+    if dwg && !available {
+        unsafe {
+            notice(wide_ptr!("DWG requires ODA File Converter. Install it in Program Files or export a DXF drawing."));
+        }
+        return true;
+    }
+    let (ext, filter) = if dwg {
+        ("dwg", "AutoCAD drawing (*.dwg)\0*.dwg\0")
+    } else {
+        ("dxf", "AutoCAD DXF (*.dxf)\0*.dxf\0")
+    };
+    let suffix = if options.view().flag(c"all") {
+        c""
+    } else {
+        unsafe { PlanRef::from_raw(floor_data()) }.text(c"name")
+    };
+    let current = DrawingPath::current(&app());
+    let extension: Vec<_> = format!(".{ext}").encode_utf16().collect();
+    let Some(suggested) = export_name(&current, c"", suffix, &extension) else {
+        return false;
+    };
+    let Some(path) = (unsafe { choose_file(suggested.units(), true, ext, filter) }) else {
+        return true;
+    };
+    if !source.current() {
+        return true;
+    }
+    let _cursor = WaitCursor::enter();
+    if !source.current() {
+        return true;
+    }
+    // SAFETY: all input buffers and settings are private to this export
+    // and remain alive until the synchronous writer finishes.
+    if dwg {
+        unsafe { save_dwg(converter.as_mut_ptr(), path.as_ptr(), options.as_mut_ptr()) }
+    } else {
+        unsafe { write_drawing(&path, options.view()) }
+    }
+}
+
+#[test]
+fn changing_export_colors_preserves_the_indexed_version_and_full_size_options() {
+    let drawing = json::Owned::empty_object();
+    let fields = ExportFields {
+        initial: DrawingChoice::default().options(drawing.view(), DXF_ALL_FILE),
+        indexed: std::cell::Cell::new(false),
+        indexed_version: std::cell::RefCell::new(c"AC1015".to_owned()),
+    };
+    let mut changes = json::Owned::empty_object();
+    assert!(fields
+        .revise(changes.view())
+        .unwrap()
+        .view()
+        .is(c"version", c"AC1015"));
+    changes.edit().set_flag(c"aci", false);
+    let mut draft = fields.revise(changes.view()).unwrap();
+    assert!(draft.view().is(c"version", c"AC1018"));
+    changes.edit().set_text(c"version", c"AC1018");
+    changes.edit().set_flag(c"aci", true);
+    assert!(fields
+        .revise(changes.view())
+        .unwrap()
+        .view()
+        .is(c"version", c"AC1015"));
+    let saved = DrawingChoice::accepted(draft.edit(), fields.indexed_version.into_inner());
+    assert!(!saved.aci);
+    assert_eq!(saved.version.as_c_str(), c"AC1015");
+    assert!(draft.view().flag(c"all"));
+    assert_eq!(draft.view().num(c"zoom"), 2.);
 }
 
 #[cfg(test)]

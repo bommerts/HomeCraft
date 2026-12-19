@@ -11405,37 +11405,46 @@ pub unsafe extern "C" fn end_plan_output(state: PlanWindow) {
     }
 }
 
+/// # Safety
+/// Lend an exclusive writer and readable options on the editor thread.
 #[no_mangle]
 pub unsafe extern "C" fn dxf_floor_plan(
     writer: *mut DxfWriter,
     index: i32,
     options: *mut Json,
 ) -> bool {
-    let dc: *mut c_void = CreateCompatibleDC(null_mut::<c_void>());
-    if dc.is_null() {
+    let Some(writer) = (unsafe { writer.as_mut() }) else {
         return false;
-    }
-    let state = PlanOutput::begin(
-        index,
-        options,
-        v(0.0f64, 0.0f64),
-        clamp(
-            number(options, c"zoom".as_ptr().cast_mut(), 2.0f64),
-            0.01f64,
-            256.0f64,
-        ),
-        0,
-        0,
-    );
-    let mut d: Draw = Draw {
-        dc: dc,
-        writer: writer,
+    };
+    let options = unsafe { PlanRef::from_raw(options) }
+        .duplicate()
+        .unwrap_or_else(json::Owned::empty_object);
+    unsafe { draw_dxf_floor(writer, index, options.view()) }
+}
+
+/// # Safety
+/// Own the active editor and lend private options for this draw pass.
+pub(crate) unsafe fn draw_dxf_floor(
+    writer: &mut DxfWriter,
+    index: i32,
+    options: PlanRef<'_>,
+) -> bool {
+    let Some(dc) = MemoryDc::screen() else {
+        return false;
+    };
+    let zoom = clamp(options.number(c"zoom", 2.), 0.01, 256.);
+    let _state =
+        unsafe { PlanOutput::begin(index, options.as_ptr().cast_mut(), V::default(), zoom, 0, 0) };
+    let mut draw = Draw {
+        dc: dc.raw(),
+        writer,
         ..Default::default()
     };
-    draw_all(&raw mut d);
-    std::mem::drop(state);
-    DeleteDC(dc);
-    return dxf_ready(writer);
+    // SAFETY: the view, writer and DC remain live until drawing returns.
+    unsafe {
+        draw_all(&mut draw);
+    }
+    writer.ready()
 }
 
 #[no_mangle]

@@ -9773,6 +9773,19 @@ static void exchange_commands(const wchar_t *dir) {
     check_ui_idle();
 }
 
+static int change_drawing_during_export(HWND h) {
+    CHECK(GetDlgItem(h, 300));
+    app.doc.revision++;
+    return IDOK;
+}
+static int accept_current_drawing(HWND h) {
+    check_combo_value(h, 0, L"Current floor");
+    return IDOK;
+}
+static void change_export_floor(void) {
+    CHECK(app.level == 0);
+    app.level = 1;
+}
 static int all_floor_drawing(HWND h) {
     check_combo_value(h, 0, L"All floors (prefix layers with floor name)");
     inspector_choose(h, 2, L"Millimeters");
@@ -9854,6 +9867,17 @@ static void drawing_exchange_commands(const wchar_t *dir) {
     wchar_t path[1024], ground[1024];
     swprintf(path, COUNT(path), L"%ls\\Both levels.dxf", dir);
     swprintf(ground, COUNT(ground), L"%ls\\One level.dxf", dir);
+    uint64_t revision = app.doc.revision;
+    expect_inspector(L"Export Drawing", change_drawing_during_export);
+    CHECK(export_drawing(DXF_FILE));
+    CHECK(app.doc.revision == revision + 1 && !file_answers);
+    app.doc.revision = revision;
+    expect_inspector(L"Export Drawing", accept_current_drawing);
+    expect_file(true, L"dxf", path);
+    before_file_answer = change_export_floor;
+    CHECK(export_drawing(DXF_FILE));
+    CHECK(!before_file_answer && app.level == 1 && GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES);
+    app.level = 0;
     expect_inspector(L"Export Drawing", all_floor_drawing);
     expect_file(true, L"dxf", path);
     command(DXF_ALL_FILE);

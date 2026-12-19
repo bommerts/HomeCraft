@@ -62,6 +62,7 @@ typedef struct {
 } TestFile;
 static TestFile pending_files[16];
 static int file_answers;
+static void (*before_file_answer)(void);
 static inline void expect_prompt(const wchar_t *title, const wchar_t *contains, int answer) {
     CHECK(title && answer_count < COUNT(answers));
     answers[answer_count++] = (TestAnswer){title, contains, answer};
@@ -95,6 +96,11 @@ bool native_file(wchar_t *path, bool save, const wchar_t *ext, const wchar_t *fi
     memmove(pending_files, pending_files + 1, (size_t)--file_answers * sizeof *pending_files);
     if (test_file.extension)
         CHECK(ext && !wcscmp(test_file.extension, ext));
+    if (before_file_answer) {
+        void (*run)(void) = before_file_answer;
+        before_file_answer = NULL;
+        run();
+    }
     if (!test_file.result)
         return false;
     CHECK(wcslen(test_file.result) < 32768);
@@ -235,6 +241,6 @@ bool native_print(HWND owner, const wchar_t *name, PreparePrint prepare, PrintPa
 }
 static void check_ui_idle(void) {
     CHECK(!print_test.name && !verify_copy && !verify_dib && !folder_expected);
-    CHECK(!dialog_test && !answer_count && !file_answers && !popup_action);
+    CHECK(!dialog_test && !answer_count && !file_answers && !before_file_answer && !popup_action);
 }
 #endif
