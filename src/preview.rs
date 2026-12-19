@@ -1,5 +1,6 @@
 use crate::*;
 use std::ffi::{CStr, CString};
+use std::{cell::RefCell, rc::Rc};
 
 /// The triangle sink is independent of any visible preview. No view or
 /// drawing pointer is required to extend the measured bounds.
@@ -418,6 +419,75 @@ impl PreviewDrawing {
                 ..view
             });
         }
+    }
+}
+
+/// A UI frame copies its view settings and holds a share of the scene.
+/// Replacing the visible selection can retire a scene during a paint, but
+/// cannot release its drawing until the last frame has returned.
+#[derive(Clone, Default)]
+pub(crate) struct ModelPreview {
+    pub(crate) view: SpecPreview,
+    drawing: Option<Rc<RefCell<PreviewDrawing>>>,
+    rotation: f64,
+    ready: bool,
+}
+
+impl ModelPreview {
+    pub(crate) fn new(drawing: PreviewDrawing, view: SpecPreview, ready: bool) -> Self {
+        let rotation = initial_rotation(drawing.model.view());
+        // Raw addresses are only furnished to synchronous native calls.
+        let view = SpecPreview {
+            plan: null_mut(),
+            hosts: null_mut(),
+            ..view
+        };
+        Self {
+            view,
+            drawing: Some(Rc::new(RefCell::new(drawing))),
+            rotation,
+            ready,
+        }
+    }
+
+    /// # Safety
+    /// The selection and editor resources remain live during preparation.
+    pub(crate) unsafe fn selected(model: json::Owned, mut view: SpecPreview) -> Self {
+        let (scene, ready) = unsafe { PreviewDrawing::selected(model, &mut view) };
+        Self::new(scene, view, ready)
+    }
+
+    pub(crate) fn ready(&self) -> bool {
+        self.ready
+    }
+
+    pub(crate) fn reset(&mut self) {
+        reset_view(&mut self.view, self.rotation);
+    }
+
+    pub(crate) fn room(&self, id: &CStr) -> Option<json::Owned> {
+        let scene = self.drawing.as_ref()?.try_borrow().ok()?;
+        scene
+            .model
+            .view()
+            .field(c"roomTags")
+            .find_id(id)
+            .duplicate()
+    }
+
+    /// # Safety
+    /// The editor thread and DC belong to this paint. Use a local frame
+    /// when the window can release or replace its preview during drawing.
+    pub(crate) unsafe fn paint(&self, dc: *mut c_void, rect: tagRECT) -> bool {
+        let Some(drawing) = &self.drawing else {
+            return false;
+        };
+        let Ok(mut scene) = drawing.try_borrow_mut() else {
+            return false;
+        };
+        // SAFETY: this frame owns both roots. Recursive paints of this
+        // model cannot bind it again until its editor has been restored.
+        unsafe { paint_preview(scene.native_view(self.view), dc, rect) }
     }
 }
 
@@ -1024,4 +1094,33 @@ pub unsafe extern "C" fn preview_paint(p: *mut SpecPreview, dc: *mut c_void, r: 
         return false;
     };
     unsafe { paint_preview(view, dc, r) }
+}
+
+#[test]
+fn replacing_a_preview_keeps_only_the_in_progress_frame_alive() {
+    let model = json::Owned::from_bytes(
+        br#"{"objects":[{"rotation":0.2}],"roomTags":[{"id":"room","name":"Original"}]}"#,
+    )
+    .unwrap();
+    let mut slot = ModelPreview::new(
+        PreviewDrawing::new(model, json::Owned::empty_object()),
+        SpecPreview::default(),
+        true,
+    );
+    let frame = slot.clone();
+    let scene = frame.drawing.as_ref().unwrap();
+    let old = Rc::downgrade(scene);
+    {
+        let _painting = scene.borrow_mut();
+        slot.reset();
+        assert_eq!(slot.view.yaw, atan(0.8) - 0.2);
+        assert!(slot.room(c"room").is_none());
+        slot = ModelPreview::default();
+        assert!(!slot.ready());
+        assert!(old.upgrade().is_some());
+    }
+    let room = frame.room(c"room").unwrap();
+    std::mem::drop(frame);
+    assert!(old.upgrade().is_none());
+    assert!(room.view().is(c"name", c"Original"));
 }

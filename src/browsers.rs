@@ -619,14 +619,34 @@ unsafe fn prepare_asset(
 }
 
 /// # Safety
-/// The preview is exclusively writable, and the source is readable until
-/// preparation finishes. A source in the previous model is allowed.
-unsafe fn asset_model(
+/// The active catalog, item and placement options are readable throughout
+/// preparation. Only the independent model is retained.
+unsafe fn catalog_model(
+    item: PlanRef,
+    source: AssetSource,
+    elevation: bool,
+    placement: bool,
+) -> ModelPreview {
+    let Some(mut drawing) = (unsafe { prepare_asset(item, source, elevation, placement) }) else {
+        return ModelPreview::default();
+    };
+    let mut view = SpecPreview::default();
+    let ready = unsafe { drawing.measure(&mut view) };
+    if ready && elevation {
+        align_elevation(&mut view);
+    }
+    ModelPreview::new(drawing, view, ready)
+}
+
+/// # Safety
+/// The preview is exclusively writable on the editor thread. The source
+/// is readable until preparation finishes and may belong to the previous
+/// model. The preview owns the prepared scene upon return.
+#[no_mangle]
+pub unsafe extern "C" fn preview_asset(
     preview: *mut SpecPreview,
     item: *mut Json,
     source: i32,
-    elevation: bool,
-    placement: bool,
 ) -> bool {
     if !editor_available() || preview.is_null() || item.is_null() {
         return false;
@@ -635,31 +655,15 @@ unsafe fn asset_model(
     else {
         return false;
     };
-    let Some(mut drawing) =
-        (unsafe { prepare_asset(PlanRef::from_raw(item), kind, elevation, placement) })
+    let Some(mut drawing) = (unsafe { prepare_asset(PlanRef::from_raw(item), kind, false, false) })
     else {
         unsafe { preview_dispose(preview) };
         return false;
     };
     let mut view = SpecPreview::default();
     let ready = unsafe { drawing.measure(&mut view) };
-    if ready && elevation {
-        align_elevation(&mut view);
-    }
     unsafe { drawing.publish(preview, view) };
     ready
-}
-
-/// # Safety
-/// Call with a writable, initialized preview and a readable item on the
-/// editor thread. The preview owns the prepared scene upon return.
-#[no_mangle]
-pub unsafe extern "C" fn preview_asset(
-    preview: *mut SpecPreview,
-    item: *mut Json,
-    source: i32,
-) -> bool {
-    unsafe { asset_model(preview, item, source, false, false) }
 }
 
 const NODE_FOLDER: i32 = 0;
@@ -1141,7 +1145,7 @@ struct Browser {
     tree_generation: u32,
     pub handles: Vec<*mut c_void>,
     pub ticket: u64,
-    pub model: SpecPreview,
+    model: ModelPreview,
     map: Option<Rc<BrowserMaterial>>,
     strip: Option<Rc<FinishStrip>>,
     catalog: Option<Rc<CatalogPane>>,
@@ -1263,7 +1267,6 @@ impl Drop for Browser {
         // the last callback drops its state. Each resource belongs to this
         // browser. Normal preview resets already clear their owned fields.
         unsafe {
-            preview_dispose(&mut self.model);
             drop(self.fields);
         }
     }
@@ -1278,6 +1281,7 @@ struct Panel {
     state: Cell<Browser>,
     route: RefCell<Option<Rc<PanelWalk>>>,
     resume: RefCell<Option<(std::ffi::CString, f64)>>,
+    preview_epoch: Cell<u64>,
 }
 
 type Panels = [Option<Rc<Panel>>; PANEL_COUNT as usize];
@@ -1323,6 +1327,7 @@ fn register_panel(index: i32) -> Option<Rc<Panel>> {
             state: Cell::new(browser),
             route: RefCell::default(),
             resume: RefCell::default(),
+            preview_epoch: Cell::new(0),
         });
         *slot = Some(Rc::clone(&owner));
         Some(owner)
@@ -1346,9 +1351,13 @@ fn browser_registration_expires_before_callback_storage() {
     assert!(register_panel(PANEL_COUNT).is_none());
     let owner = register_panel(0).unwrap();
     let callback = registered_panel(owner.ticket).unwrap();
+    let first = PreviewUpdate::begin(owner.state.as_ptr()).unwrap();
+    let second = PreviewUpdate::begin(owner.state.as_ptr()).unwrap();
+    assert!(!first.current() && second.current());
     assert!(register_panel(0).is_none());
     unregister_panel(0, owner.ticket);
     let replacement = register_panel(0).unwrap();
+    assert!(!second.current());
     assert!(registered_panel(owner.ticket).is_none());
     assert!(Rc::ptr_eq(&owner, &callback));
     unregister_panel(0, owner.ticket);
@@ -1923,10 +1932,13 @@ impl RowSnapshot {
     fn copy(row: PlanRef<'_>) -> Self {
         Self(row.duplicate().map(Rc::new))
     }
-    fn raw(&self) -> *mut Json {
+    fn view(&self) -> PlanRef<'_> {
         self.0
-            .as_ref()
-            .map_or(null_mut(), |r| r.view().as_ptr().cast_mut())
+            .as_deref()
+            .map_or(PlanRef::empty(), json::Owned::view)
+    }
+    fn raw(&self) -> *mut Json {
+        self.view().as_ptr().cast_mut()
     }
 }
 
@@ -7127,8 +7139,31 @@ unsafe fn route_button(b: *mut Browser, cmd: i32) {
     }
 }
 
-unsafe fn free_preview(b: *mut Browser) {
-    if let Some(owner) = browser_owner(b) {
+/// The most recent selection owns the preview slot. Window messages can
+/// select another row or close and reopen a panel during preparation.
+struct PreviewUpdate {
+    owner: Rc<Panel>,
+    epoch: u64,
+}
+
+impl PreviewUpdate {
+    fn begin(b: *mut Browser) -> Option<Self> {
+        let owner = browser_owner(b)?;
+        let epoch = owner.preview_epoch.get().wrapping_add(1);
+        owner.preview_epoch.set(epoch);
+        Some(Self { owner, epoch })
+    }
+    fn current(&self) -> bool {
+        self.owner.preview_epoch.get() == self.epoch
+            && registered_panel(self.owner.ticket)
+                .is_some_and(|active| Rc::ptr_eq(&active, &self.owner))
+    }
+
+    /// # Safety
+    /// Run only on the panel's editor thread with no borrowed browser
+    /// fields. A retiring route may notify its controls synchronously.
+    unsafe fn clear(&self) {
+        let owner = &self.owner;
         if let Some(route) = owner.route.take() {
             let playing = route.timer.take().is_some();
             owner.resume.replace(Some((
@@ -7140,21 +7175,29 @@ unsafe fn free_preview(b: *mut Browser) {
                     InvalidateRect(app().canvas.get(), null_mut(), 0);
                 }
             }
-            if playing {
+            if playing && self.current() {
                 unsafe {
                     SetDlgItemTextW(route.host, B_PLAY, wide_ptr!("Play"));
                 }
             }
-            if owner.route.borrow().is_some() {
+            if !self.current() || owner.route.borrow().is_some() {
                 return;
             }
         }
+        let b = owner.state.as_ptr();
+        unsafe {
+            (*b).map = None;
+            (*b).model = ModelPreview::default();
+            (*b).preview_mode = 0;
+        }
     }
-    unsafe {
-        preview_dispose(&raw mut (*b).model);
-        (*b).map = None;
-        (*b).model = SpecPreview::default();
-        (*b).preview_mode = 0;
+}
+
+unsafe fn free_preview(b: *mut Browser) {
+    if let Some(update) = PreviewUpdate::begin(b) {
+        unsafe {
+            update.clear();
+        }
     }
 }
 
@@ -7795,59 +7838,37 @@ unsafe fn catalog_results(b: *mut Browser) {
 }
 
 #[derive(Default)]
-pub(crate) struct CatalogPreview(SpecPreview);
+pub(crate) struct CatalogPreview(ModelPreview);
 
 impl CatalogPreview {
     /// # Safety
-    /// The active library and catalog object are readable for synchronous
-    /// model preparation. Only the independent scene survives the call.
-    pub(crate) unsafe fn load_object(&mut self, item: PlanRef<'_>) {
-        if item.is_null() {
-            *self = Self::default();
-            return;
-        }
-        // SAFETY: asset_model reads the item and replaces our private scene.
-        unsafe {
-            preview_asset(&mut self.0, item.as_ptr().cast_mut(), LIB_OBJECT);
-        }
+    /// The catalog and object are readable for synchronous preparation.
+    pub(crate) unsafe fn load_object(&mut self, item: PlanRef) {
+        self.0 = unsafe { catalog_model(item, AssetSource::Object, false, false) };
     }
 
     /// # Safety
-    /// The caller forwards the original WM_DRAWITEM for the indicated
-    /// owner-drawn preview. The window lends its DC during this dispatch.
+    /// Forward the original WM_DRAWITEM on the editor thread. The control
+    /// and its drawing context are lent for the duration of this dispatch.
     pub(crate) unsafe fn draw_control(
         &mut self,
         window: DialogWindow<'_>,
         id: i32,
         lp: i64,
     ) -> bool {
-        if lp == 0 || !window.is_live() {
+        let Ok(id) = u64::try_from(id) else {
             return false;
-        }
-        let draw = lp as *const tagDRAWITEMSTRUCT;
-        // SAFETY: copy the small descriptor before any further messages.
-        let (child, dc, mut area) = unsafe { ((*draw).hwndItem, (*draw).hDC, (*draw).rcItem) };
-        if dc.is_null() || child.is_null() || child != unsafe { GetDlgItem(window.handle, id) } {
+        };
+        let Some(mut info) = (unsafe { window.draw_item(id, lp) }) else {
             return false;
-        }
-        // SAFETY: the current callback exclusively owns this preview.
-        if self.0.plan.is_null() || !unsafe { preview_paint(&mut self.0, dc, area) } {
-            if window.is_live() {
-                unsafe {
-                    FillRect(dc, &mut area, GetSysColorBrush(5));
-                }
+        };
+        let frame = self.0.clone();
+        if !unsafe { frame.paint(info.hDC, info.rcItem) } && window.is_live() {
+            unsafe {
+                FillRect(info.hDC, &mut info.rcItem, GetSysColorBrush(5));
             }
         }
         true
-    }
-}
-
-impl Drop for CatalogPreview {
-    fn drop(&mut self) {
-        // SAFETY: the thumbnail is the sole owner of this temporary scene.
-        unsafe {
-            preview_dispose(&mut self.0);
-        }
     }
 }
 
@@ -7906,7 +7927,6 @@ unsafe fn catalog_picture(item: *mut Json, source: AssetSource, size: i32) -> Op
         return unsafe { swatch_bitmap(item, size) };
     }
     let surface = MemorySurface::dib(size, -size)?;
-    let mut preview = CatalogPreview::default();
     let mut rect = tagRECT {
         left: 0,
         top: 0,
@@ -7917,14 +7937,14 @@ unsafe fn catalog_picture(item: *mut Json, source: AssetSource, size: i32) -> Op
     // belongs to the current library during model preparation.
     unsafe {
         FillRect(surface.dc(), &raw mut rect, GetStockObject(0));
-        if asset_model(
-            &mut preview.0,
-            item,
-            source as i32,
+        let preview = catalog_model(
+            PlanRef::from_raw(item),
+            source,
             source == AssetSource::Style,
             false,
-        ) {
-            preview_paint(&mut preview.0, surface.dc(), rect);
+        );
+        if preview.ready() {
+            preview.paint(surface.dc(), rect);
         }
     }
     opaque_thumbnail(surface)
@@ -8574,272 +8594,292 @@ const SHOW_TEXTURE: i32 = 2;
 const SHOW_VIEW: i32 = 3;
 const SHOW_PAGE: i32 = 4;
 const SHOW_ROUTE: i32 = 5;
+fn preview_details(row: PlanRef, rooms: Option<(usize, bool)>) -> CString {
+    let hint = row.text(c"hint");
+    let extra = rooms.map(|(count, limited)| {
+        CString::new(format!(
+            "\r\nRooms  {count}{}",
+            if limited { "+" } else { "" }
+        ))
+        .unwrap_or_default()
+    });
+    bounded_label(
+        &[
+            row.text(c"label"),
+            if hint.is_empty() { c"" } else { c"\r\n" },
+            hint,
+            extra.as_deref().unwrap_or(c""),
+        ],
+        2047,
+    )
+}
+
+fn asset_details(
+    plan: PlanRef,
+    row: PlanRef,
+    item: PlanRef,
+    source: AssetSource,
+    catalog: bool,
+    replace: bool,
+) -> CString {
+    if catalog {
+        return catalog_result_details(plan, row, item, replace);
+    }
+    let name = asset_name(item, source as i32);
+    if source.replacement_group().is_some() {
+        bounded_label(
+            &[
+                name,
+                c"\r\n",
+                &asset_size(plan, item, source),
+                if replace {
+                    c"    Replace selection"
+                } else {
+                    c""
+                },
+            ],
+            2047,
+        )
+    } else {
+        bounded_label(
+            &[
+                name,
+                c"   ",
+                item.text(c"color"),
+                c"\r\n",
+                row.text(c"path"),
+            ],
+            2047,
+        )
+    }
+}
+
+/// # Safety
+/// The callback runs on the registered panel's thread. Pin its owner and
+/// copy the list row before notifying controls. After every call that can
+/// change the selection, let the newest request finish the update.
 unsafe fn preview_selection(b: *mut Browser) {
+    let Some(update) = PreviewUpdate::begin(b) else {
+        return;
+    };
     if (*b).filling {
         return;
     }
-    let selected_row = current_row(b);
-    let mut row = selected_row.raw();
-    if (*b).catalog.is_some() {
-        catalog_buttons(
-            b,
-            SendMessageW((*b).catalog_list(), (4096 + 4) as u32, 0u64, 0i64) as i32,
-        );
-        if num(row, c"type".as_ptr().cast_mut()) != (NODE_ASSET as f64) {
-            row = null_mut::<Json>();
+    let selected = current_row(b);
+    if !update.current() {
+        return;
+    }
+    let mut row = selected.view();
+    let catalog = (*b).catalog.is_some();
+    if catalog {
+        let count = SendMessageW((*b).catalog_list(), 4096 + 4, 0, 0) as i32;
+        if !update.current() {
+            return;
+        }
+        catalog_buttons(b, count);
+        if !update.current() {
+            return;
+        }
+        if row.num(c"type") != f64::from(NODE_ASSET) {
+            row = PlanRef::empty();
         }
     }
-    let t: i32 = if !row.is_null() {
-        (num(row, c"type".as_ptr().cast_mut()) as i32)
+    let kind = if !row.is_null() {
+        (*b).selected = fixed_text(row.id());
+        row.num(c"type") as i32
     } else {
-        (-1i32)
+        -1
     };
-    if !row.is_null() {
-        snprintf(
-            &raw mut (*b).selected as *mut i8,
-            size_of::<[i8; 1024]>(),
-            c"%s".as_ptr().cast_mut(),
-            id(row),
-        );
-    }
     if (*b).index != P_PROPERTIES || !(*b).show_preview {
-        free_preview(b);
-    }
-    let mut detail: [i8; 2048] = [0; 2048];
-    let mut label: [u16; 2048] = [0; 2048];
-    let hint: *mut i8 = text(row, c"hint".as_ptr().cast_mut());
-    snprintf(
-        &raw mut detail as *mut i8,
-        size_of::<[i8; 2048]>(),
-        c"%s%s%s".as_ptr().cast_mut(),
-        text(row, c"label".as_ptr().cast_mut()),
-        if (*hint as i32) != 0 {
-            c"\r\n".as_ptr().cast_mut()
-        } else {
-            c"".as_ptr().cast_mut()
-        },
-        hint,
-    );
-    if t == NODE_FLOOR && ((*b).show_details as i32) != 0 {
-        let level: *mut i8 = text(row, c"ref".as_ptr().cast_mut());
-        let here0: bool = strcmp(level, level_id()) == 0;
-        let mut rooms: Faces = if (here0 as i32) != 0 {
-            app().faces.get()
-        } else {
-            detect(plan(), level)
-        };
-        let used: usize = strlen(&raw mut detail as *mut i8);
-        snprintf(
-            (&raw mut detail as *mut i8).offset(used as isize),
-            size_of::<[i8; 2048]>() - used,
-            c"\r\nRooms  %d%s".as_ptr().cast_mut(),
-            rooms.n,
-            if (rooms.limited as i32) != 0 {
-                c"+".as_ptr().cast_mut()
-            } else {
-                c"".as_ptr().cast_mut()
-            },
-        );
-        if !here0 {
-            free_faces(&raw mut rooms);
+        update.clear();
+        if !update.current() {
+            return;
         }
     }
-    EnableWindow(
-        (*b).use_,
-        ((row != (null_mut::<c_void>() as *mut Json)) as i32),
-    );
+    let rooms = if kind == NODE_FLOOR && (*b).show_details {
+        let level = row.text(c"ref");
+        let drawing = PlanRef::from_raw(plan());
+        if drawing.field(c"levels").at(app().level.get()).id() == level {
+            let graph = app().faces.get();
+            Some((graph.n.max(0) as usize, graph.limited))
+        } else {
+            let graph = DetectedFaces::new(drawing, level);
+            Some((graph.rooms().len(), graph.limited()))
+        }
+    } else {
+        None
+    };
+    let mut detail = preview_details(row, rooms);
+    EnableWindow((*b).use_, i32::from(!row.is_null()));
+    if !update.current() {
+        return;
+    }
     SetWindowTextW(
         (*b).use_,
-        if t == NODE_FOLDER {
-            wide_ptr!("Expand")
-        } else {
-            (if t == NODE_ASSET {
-                wide_ptr!("Place")
-            } else {
-                (if t == NODE_LAYER {
-                    wide_ptr!("Toggle")
-                } else {
-                    (if t == NODE_STEP {
-                        wide_ptr!("Go to Step")
-                    } else {
-                        (if t == NODE_FIELD {
-                            wide_ptr!("Apply")
-                        } else {
-                            wide_ptr!("Open")
-                        })
-                    })
-                })
-            })
+        match kind {
+            NODE_FOLDER => wide_ptr!("Expand"),
+            NODE_ASSET => wide_ptr!("Place"),
+            NODE_LAYER => wide_ptr!("Toggle"),
+            NODE_STEP => wide_ptr!("Go to Step"),
+            NODE_FIELD => wide_ptr!("Apply"),
+            _ => wide_ptr!("Open"),
         },
     );
+    if !update.current() {
+        return;
+    }
     if asset_panel((*b).index) {
+        let favorite = member(fav_items(), row.id().as_ptr().cast_mut());
         SetWindowTextW(
             (*b).favorite,
-            if (member(fav_items(), id(row)) as i32) != 0 {
+            if favorite {
                 wide_ptr!("★")
             } else {
                 wide_ptr!("☆")
             },
         );
-        EnableWindow((*b).favorite, (t == NODE_ASSET) as i32);
+        if !update.current() {
+            return;
+        }
+        EnableWindow((*b).favorite, i32::from(kind == NODE_ASSET));
+        if !update.current() {
+            return;
+        }
     }
-    if t == NODE_ASSET {
-        let item: *mut Json = asset_of(row);
-        let source: i32 = num(row, c"source".as_ptr().cast_mut()) as i32;
-        if source >= LIB_MATERIAL {
-            SetWindowTextW((*b).use_, wide_ptr!("Paint"));
-            snprintf(
-                &raw mut detail as *mut i8,
-                size_of::<[i8; 2048]>(),
-                c"%s   %s\r\n%s".as_ptr().cast_mut(),
-                asset_name(PlanRef::from_raw(item), source)
-                    .as_ptr()
-                    .cast_mut(),
-                text(item, c"color".as_ptr().cast_mut()),
-                text(row, c"path".as_ptr().cast_mut()),
+
+    if kind == NODE_ASSET {
+        let Some(source) = AssetSource::from_id(row.num(c"source") as i32) else {
+            return;
+        };
+        let material = source.replacement_group().is_none();
+        let replace = !material && replaceable(source as i32) != 0;
+        if material || replace {
+            SetWindowTextW(
+                (*b).use_,
+                if material {
+                    wide_ptr!("Paint")
+                } else {
+                    wide_ptr!("Replace")
+                },
             );
-            if !item.is_null() && ((*b).show_preview as i32) != 0 {
-                let p: *mut Json = if source == LIB_USER {
+            if !update.current() {
+                return;
+            }
+        }
+        // The row is a snapshot. Resolve its source again after the
+        // control messages and keep the definition through preparation.
+        let asset = read_catalogs(|data| data.resolve(row).duplicate());
+        let item = asset.as_ref().map_or(PlanRef::empty(), json::Owned::view);
+        detail = asset_details(
+            PlanRef::from_raw(plan()),
+            row,
+            item,
+            source,
+            catalog,
+            replace,
+        );
+        if !item.is_null() && (*b).show_preview {
+            if material {
+                let root = if source == AssetSource::User {
                     app().catalog.get()
                 } else {
                     plan()
                 };
-                (*b).map = Some(Rc::new(BrowserMaterial::prepare(p, item, 192)));
+                let sample = Rc::new(BrowserMaterial::prepare(
+                    root,
+                    item.as_ptr().cast_mut(),
+                    192,
+                ));
+                if !update.current() {
+                    return;
+                }
+                (*b).map = Some(sample);
                 (*b).preview_mode = SHOW_TEXTURE;
-            }
-        } else {
-            let n: i32 = replaceable(source);
-            if n != 0 {
-                SetWindowTextW((*b).use_, wide_ptr!("Replace"));
-            }
-            let d: *mut Json = if source == LIB_STYLE {
-                get(item, c"defaults".as_ptr().cast_mut())
             } else {
-                item
-            };
-            let mut w: [i8; 64] = [0; 64];
-            let mut h: [i8; 64] = [0; 64];
-            let mut depth: [i8; 64] = [0; 64];
-            plan_length(
-                &raw mut w as *mut i8,
-                num(d, c"width".as_ptr().cast_mut()),
-                plan(),
-            );
-            plan_length(
-                &raw mut h as *mut i8,
-                num(d, c"height".as_ptr().cast_mut()),
-                plan(),
-            );
-            plan_length(
-                &raw mut depth as *mut i8,
-                num(d, c"depth".as_ptr().cast_mut()),
-                plan(),
-            );
-            snprintf(
-                &raw mut detail as *mut i8,
-                size_of::<[i8; 2048]>(),
-                c"%s\r\n%s%s%s x %s%s".as_ptr().cast_mut(),
-                asset_name(PlanRef::from_raw(item), source)
-                    .as_ptr()
-                    .cast_mut(),
-                &raw mut w as *mut i8,
-                if source == LIB_OBJECT {
-                    c" x ".as_ptr().cast_mut()
-                } else {
-                    c"".as_ptr().cast_mut()
-                },
-                if source == LIB_OBJECT {
-                    (&raw mut depth as *mut i8)
-                } else {
-                    c"".as_ptr().cast_mut()
-                },
-                &raw mut h as *mut i8,
-                if n != 0 {
-                    c"    Replace selection".as_ptr().cast_mut()
-                } else {
-                    c"".as_ptr().cast_mut()
-                },
-            );
-            if ((*b).show_preview as i32) != 0
-                && (preview_asset(&raw mut (*b).model, item, source) as i32) != 0
-            {
-                (*b).preview_mode = SHOW_MODEL;
+                let model = catalog_model(item, source, false, false);
+                if !update.current() {
+                    return;
+                }
+                if model.ready() {
+                    (*b).preview_mode = SHOW_MODEL;
+                }
+                (*b).model = model;
             }
         }
-        if (*b).catalog.is_some() {
-            detail = fixed_text(&catalog_result_details(
-                PlanRef::from_raw(plan()),
-                PlanRef::from_raw(row),
-                PlanRef::from_raw(item),
-                replaceable(source) != 0,
-            ));
-        }
     } else if (*b).index == P_PROPERTIES
-        && !app().sel.get().is_null()
-        && ((*b).show_preview as i32) != 0
+        && (*b).show_preview
+        && (!app().sel.get().is_null()
+            || (app().tool.get() == PLACE && !app().item.get().is_null())
+            || (opening_tool() && !app().style.get().is_null()))
     {
-        if !(*b).model.plan.is_null()
-            || (preview_model(&raw mut (*b).model, copy(plan())) as i32) != 0
-        {
-            (*b).preview_mode = SHOW_MODEL;
+        if !(*b).model.ready() {
+            let model = if !app().sel.get().is_null() {
+                let Some(trial) = PlanRef::from_raw(plan()).duplicate() else {
+                    return;
+                };
+                ModelPreview::selected(trial, SpecPreview::default())
+            } else {
+                let (source, key) = if app().tool.get() == PLACE {
+                    (AssetSource::Object, app().item.get())
+                } else {
+                    (AssetSource::Style, app().style.get())
+                };
+                let item =
+                    read_catalogs(|data| data.collection(source).resolve_child(key).duplicate());
+                let Some(item) = item else {
+                    return;
+                };
+                catalog_model(item.view(), source, false, true)
+            };
+            if !update.current() {
+                return;
+            }
+            (*b).model = model;
         }
-    } else if (*b).index == P_PROPERTIES
-        && ((*b).show_preview as i32) != 0
-        && ((app().tool.get() == PLACE && !app().item.get().is_null())
-            || ((opening_tool() as i32) != 0 && !app().style.get().is_null()))
-    {
-        if !(*b).model.plan.is_null()
-            || (asset_model(
-                &raw mut (*b).model,
-                if app().tool.get() == PLACE {
-                    app().item.get()
-                } else {
-                    app().style.get()
-                },
-                if app().tool.get() == PLACE {
-                    LIB_OBJECT
-                } else {
-                    LIB_STYLE
-                },
-                false,
-                true,
-            ) as i32)
-                != 0
-        {
+        if (*b).model.ready() {
             (*b).preview_mode = SHOW_MODEL;
         }
     } else if (*b).show_preview {
-        if t == NODE_CAMERA {
-            (*b).preview_mode = SHOW_VIEW;
-        }
-        if t == NODE_FLOOR || t == NODE_SHEET || t == NODE_LAYER_SET {
-            (*b).preview_mode = SHOW_PAGE;
-        }
-        if t == NODE_PATH
-            && (show_route(
-                b,
-                find_id(
-                    get(plan(), c"walkPaths".as_ptr().cast_mut()),
-                    text(row, c"ref".as_ptr().cast_mut()),
-                ),
-            ) as i32)
-                != 0
-        {
-            (*b).preview_mode = SHOW_ROUTE;
+        match kind {
+            NODE_CAMERA => (*b).preview_mode = SHOW_VIEW,
+            NODE_FLOOR | NODE_SHEET | NODE_LAYER_SET => (*b).preview_mode = SHOW_PAGE,
+            NODE_PATH => {
+                let walk = PlanRef::from_raw(plan())
+                    .field(c"walkPaths")
+                    .find_id(row.text(c"ref"));
+                let shown = show_route(b, walk.as_ptr().cast_mut());
+                if !update.current() {
+                    return;
+                }
+                if shown {
+                    (*b).preview_mode = SHOW_ROUTE;
+                }
+            }
+            _ => {}
         }
     }
     if panel_route(b).is_none() {
-        write_wide(&mut label, fixed_cstr(&detail));
-        SetWindowTextW((*b).info, &raw mut label as *mut u16);
+        let mut label = [0u16; 2048];
+        write_wide(&mut label, &detail);
+        SetWindowTextW((*b).info, label.as_mut_ptr());
+        if !update.current() {
+            return;
+        }
     }
     if !(*b).value.is_null() {
-        property_load(b, property_item(b, row));
+        property_load(b, property_item(b, row.as_ptr().cast_mut()));
+        if !update.current() {
+            return;
+        }
     }
     if !(*b).slider.is_null() || !(*b).value.is_null() {
         size_browser(b);
+        if !update.current() {
+            return;
+        }
     }
     if !(*b).preview.is_null() {
-        InvalidateRect((*b).preview, null_mut::<tagRECT>(), 0);
+        InvalidateRect((*b).preview, null_mut(), 0);
     }
 }
 
@@ -8897,9 +8937,10 @@ unsafe fn draw_page_thumb(dc: *mut c_void, r: tagRECT, row: *mut Json) -> bool {
 }
 
 unsafe fn draw_browser_preview(b: *mut Browser, dc: *mut c_void, mut r: tagRECT) {
-    let prev: i32 = SaveDC(dc);
-    SetDCBrushColor(dc, ui_colors().field);
-    FillRect(dc, &raw mut r, GetStockObject(18));
+    let Some(mut saved) = SavedDc::save(dc) else {
+        return;
+    };
+    saved.fill(r, ui_colors().field);
     let selected_row = current_row(b);
     let row = selected_row.raw();
     let mut painted: bool = false;
@@ -8907,7 +8948,8 @@ unsafe fn draw_browser_preview(b: *mut Browser, dc: *mut c_void, mut r: tagRECT)
         'cases1: {
             match (*b).preview_mode {
                 SHOW_MODEL => {
-                    painted = preview_paint(&raw mut (*b).model, dc, r);
+                    let frame = (*b).model.clone();
+                    painted = frame.paint(dc, r);
                 }
                 SHOW_TEXTURE => {
                     if let Some(material) = (*b).map.clone() {
@@ -8952,7 +8994,6 @@ unsafe fn draw_browser_preview(b: *mut Browser, dc: *mut c_void, mut r: tagRECT)
             (((1 | 4) | 32) | 32768) as u32,
         );
     }
-    RestoreDC(dc, prev);
 }
 
 unsafe extern "C" fn preview_proc(
@@ -8977,7 +9018,7 @@ unsafe extern "C" fn preview_proc(
     }
     if msg == 515u32 {
         if (*b).preview_mode == SHOW_MODEL {
-            preview_reset(&raw mut (*b).model);
+            (*b).model.reset();
             InvalidateRect(h, null_mut::<tagRECT>(), 0);
         } else {
             PostMessageW((*b).host, (32768 + 67) as u32, (*b).generation as u64, 0i64);
@@ -8992,9 +9033,9 @@ unsafe extern "C" fn preview_proc(
             return 0i64;
         }
         if msg == 512u32 && ((*b).tracking as i32) != 0 && GetCapture() == h {
-            (*b).model.yaw -= ((q.x - (*b).previous.x) as f64) * 0.014f64;
-            (*b).model.pitch = clamp(
-                (*b).model.pitch + ((q.y - (*b).previous.y) as f64) * 0.014f64,
+            (*b).model.view.yaw -= ((q.x - (*b).previous.x) as f64) * 0.014f64;
+            (*b).model.view.pitch = clamp(
+                (*b).model.view.pitch + ((q.y - (*b).previous.y) as f64) * 0.014f64,
                 -1.5f64,
                 1.5f64,
             );
@@ -9003,8 +9044,8 @@ unsafe extern "C" fn preview_proc(
             return 0i64;
         }
         if msg == 522u32 {
-            (*b).model.scale = clamp(
-                (*b).model.scale
+            (*b).model.view.scale = clamp(
+                (*b).model.view.scale
                     * pow(
                         1.15f64,
                         ((((((wp >> 16) & 65535u64) as u16) as i16) as i32) as f64) / 120.0f64,

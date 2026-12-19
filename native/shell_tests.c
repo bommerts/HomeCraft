@@ -1568,6 +1568,17 @@ static int catalog_thumbnail(HWND h) {
     }
     return i;
 }
+static LRESULT CALLBACK change_catalog_preview(HWND button, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR key, DWORD_PTR data) {
+    if (msg != WM_SETTEXT || !lp || wcscmp((const wchar_t *)lp, L"Place"))
+        return DefSubclassProc(button, msg, wp, lp);
+    CHECK(RemoveWindowSubclass(button, change_catalog_preview, key));
+    LRESULT result = DefSubclassProc(button, msg, wp, lp);
+    HWND h = GetParent(button);
+    *(bool *)data = true;
+    CHECK(catalog_search(h, L"door-shaker") == 1);
+    show_first(h);
+    return result;
+}
 static int edit_sample_catalog(HWND h) {
     inspector_page(h, L"General");
     inspector_change(h, 0, L"Porch Brick Sample");
@@ -1683,6 +1694,13 @@ static void catalog_commands(void) {
     CHECK(PeekMessageW(&event, h, WM_APP + 68, WM_APP + 68, PM_REMOVE));
     DispatchMessageW(&event);
     CHECK(app.tool == SELECT_TOOL);
+    CHECK(catalog_search(h, L"shape-box") == 1);
+    show_first(h);
+    bool swapped = false;
+    CHECK(SetWindowSubclass(GetDlgItem(h, 7), change_catalog_preview, 1, (DWORD_PTR)&swapped));
+    NMLISTVIEW select = {.hdr = {list, 60, LVN_ITEMCHANGED}, .iItem = 0, .uChanged = LVIF_STATE, .uNewState = LVIS_SELECTED};
+    SendMessageW(h, WM_NOTIFY, 60, (LPARAM)&select);
+    CHECK(swapped && GetDlgItemTextW(h, 4, details, COUNT(details)) > 0 && wcsstr(details, L"Door"));
     CHECK(catalog_search(h, L"shape-box") == 1);
     show_first(h);
     SendMessageW(h, WM_NOTIFY, 60, (LPARAM)&click);
