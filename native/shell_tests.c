@@ -2607,6 +2607,37 @@ static HWND band_control(HWND host, int i) {
     CHECK(SendMessageW(host, RB_GETBANDINFOW, i, (LPARAM)&b) && b.hwndChild);
     return b.hwndChild;
 }
+/* Replace the source while the combo is being refreshed. The first refresh
+   must finish from its own snapshot and the next one must see the edit. */
+static LRESULT CALLBACK change_layer_during_refresh(HWND h, UINT msg, WPARAM wp, LPARAM lp,
+                                                     UINT_PTR token, DWORD_PTR data) {
+    (void)data;
+    if (msg == CB_GETCOUNT) {
+        CHECK(RemoveWindowSubclass(h, change_layer_during_refresh, token));
+        Json *sets = put(plan(), "layerSets", copy(get(plan(), "layerSets")));
+        setstr(at(sets, 0), "name", "Changed");
+        tools_refresh();
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
+static void selector_refresh(HWND box) {
+    Json *saved = copy(get(plan(), "layerSets"));
+    char name[640];
+    memset(name, 'x', sizeof name - 1);
+    name[sizeof name - 1] = 0;
+    setstr(at(get(plan(), "layerSets"), 0), "name", name);
+    CHECK(SetWindowSubclass(box, change_layer_during_refresh, 302, 0));
+    tools_refresh();
+    CHECK(is(at(get(plan(), "layerSets"), 0), "name", "Changed"));
+    wchar_t row[640];
+    CHECK(ComboBox_GetLBTextLen(box, 0) == COUNT(row) - 1);
+    CHECK(ComboBox_GetLBText(box, 0, row) == COUNT(row) - 1 && !wcscmp(row + 634, L" View"));
+    tools_refresh();
+    CHECK(ComboBox_GetLBTextLen(box, 0) == 12);
+    CHECK(ComboBox_GetLBText(box, 0, row) == 12 && !wcscmp(row, L"Changed View"));
+    put(plan(), "layerSets", saved);
+    tools_refresh();
+}
 static void toolbar_commands(void) {
     command(NEW_PLAN);
     command(BAR_CONFIG);
@@ -2682,6 +2713,7 @@ static void toolbar_commands(void) {
     combo_select(GetParent(box), GetDlgCtrlID(box), 0);
     box = toolbar_control("planView");
     CHECK(box && ComboBox_GetCount(box) > 1);
+    selector_refresh(box);
     int set0 = ComboBox_GetCurSel(box) == 0 ? 1 : 0;
     combo_select(GetParent(box), GetDlgCtrlID(box), set0);
     posted_command(LAYER_SETS + set0);

@@ -2039,6 +2039,63 @@ pub(crate) fn wide_content(s: &[u16]) -> &[u16] {
     &s[..s.iter().position(|&u| u == 0).unwrap_or(s.len())]
 }
 
+/// Append complete Windows text, reserving one code unit for the terminator.
+/// An invalid or short destination is left unchanged.
+pub(crate) fn append_wide(out: &mut [u16], suffix: &str) -> bool {
+    let Some(used) = out.iter().position(|&ch| ch == 0) else {
+        return false;
+    };
+    if suffix.contains('\0') || suffix.encode_utf16().count() >= out.len() - used {
+        return false;
+    }
+    for (target, value) in out[used..].iter_mut().zip(suffix.encode_utf16().chain([0])) {
+        *target = value;
+    }
+    true
+}
+
+pub fn write_units(out: &mut [u16], text: &[u16]) -> bool {
+    let text = wide_content(text);
+    if text.len() >= out.len() {
+        if let Some(first) = out.first_mut() {
+            *first = 0;
+        }
+        return false;
+    }
+    out[..text.len()].copy_from_slice(text);
+    out[text.len()] = 0;
+    true
+}
+
+pub(crate) fn same_windows_text(a: &[u16], b: &[u16]) -> bool {
+    let (a, b) = (wide_content(a), wide_content(b));
+    if a.is_empty() || b.is_empty() {
+        return a == b;
+    }
+    let (Ok(n), Ok(m)) = (i32::try_from(a.len()), i32::try_from(b.len())) else {
+        return false;
+    };
+    // SAFETY: both inputs are read-only and their exact lengths are passed.
+    unsafe { CompareStringOrdinal(a.as_ptr().cast_mut(), n, b.as_ptr().cast_mut(), m, 1) == 2 }
+}
+
+#[test]
+fn wide_edits_reject_partial_appends_and_missing_terminators() {
+    let mut value = [0, 0, 0, 0, 0, 0, 17];
+    assert!(append_wide(&mut value[..6], "A🏠"));
+    assert!(!append_wide(&mut value[..6], "bc!"));
+    assert!(!append_wide(&mut value[..3], ""));
+    assert!(!append_wide(&mut value[..6], "a\0"));
+    assert!(append_wide(&mut value[..6], "bc"));
+    assert_eq!(String::from_utf16(wide_content(&value)).unwrap(), "A🏠bc");
+    assert_eq!(value[6], 17);
+    let mut copy = [19; 5];
+    assert!(!write_units(&mut copy, &value));
+    assert_eq!(copy[0], 0);
+    assert!(write_units(&mut copy, &value[..3]));
+    assert!(same_windows_text(&copy, &[97, 0xd83c, 0xdfe0]));
+}
+
 pub(crate) fn wide_space(ch: u16) -> bool {
     iswctype(ch, 8) != 0
 }

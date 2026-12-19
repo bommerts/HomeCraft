@@ -410,6 +410,8 @@ struct ToolGroup {
     pub count: i32,
 }
 struct Toolbars {
+    generation: Cell<u64>,
+    selectors: RefCell<std::collections::HashMap<usize, SelectorRows>>,
     groups: Box<[Cell<ToolGroup>]>,
     buttons: Box<[Cell<ToolButton>]>,
     n: Cell<i32>,
@@ -435,6 +437,8 @@ struct Toolbars {
 impl Default for Toolbars {
     fn default() -> Self {
         Self {
+            generation: Cell::new(0),
+            selectors: RefCell::default(),
             groups: vec![Cell::default(); 48].into_boxed_slice(),
             buttons: vec![Cell::default(); 160].into_boxed_slice(),
             n: Cell::new(Default::default()),
@@ -460,7 +464,13 @@ impl Default for Toolbars {
     }
 }
 impl Toolbars {
+    fn invalidate_selectors(&self) {
+        self.generation.set(self.generation.get().wrapping_add(1));
+        self.selectors.borrow_mut().clear();
+    }
+
     fn reset(&self) {
+        self.invalidate_selectors();
         for slot in &self.groups {
             slot.take();
         }
@@ -2700,44 +2710,57 @@ unsafe fn create_combo(btn: *mut ToolButton, width: i32) -> *mut c_void {
     return h;
 }
 
-unsafe fn update_button(btn: *mut ToolButton) {
-    if !(*btn).field.is_null() || (*btn).key.is_null() {
+unsafe fn update_button(bars: &Toolbars, index: usize, mut button: ToolButton) {
+    if !button.field.is_null() || button.key.is_null() {
         return;
     }
-    let key: *mut i8 = if !(*btn).family.is_null() {
-        face((*btn).family)
-    } else {
-        (*btn).key
+    let generation = bars.generation.get();
+    let Some(slot) = bars.buttons.get(index) else {
+        return;
     };
-    let cmd: i32 = ui_command(key);
-    let fresh: bool = cmd != (*btn).cmd || !(strcmp(key, (*btn).key) == 0);
-    (*btn).key = key;
-    (*btn).cmd = cmd;
-    full_label(
-        key,
-        &raw mut (*btn).label as *mut u16,
-        ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-        true,
-    );
-    let state: u8 = ((if (enabled(cmd) as i32) != 0 { 4 } else { 0 })
-        | (if (checked(cmd) as i32) != 0 { 1 } else { 0 })) as u8;
-    let old: i32 = SendMessageW((*btn).bar, (1024 + 18) as u32, (*btn).code as u64, 0i64) as i32;
-    if (old & (1 | 4)) != (state as i32) {
-        SendMessageW(
-            (*btn).bar,
-            (1024 + 17) as u32,
-            (*btn).code as u64,
-            ((((((((state as u64) & 65535u64) as u16) as u32)
-                | ((((0u64 & 65535u64) as u16) as u32) << 16)) as i32) as u32) as i64),
+    let current = || generation == bars.generation.get() && slot.get().bar == button.bar;
+    // SAFETY: the active library owns the family and key strings.
+    let key = if button.family.is_null() {
+        button.key
+    } else {
+        unsafe { face(button.family) }
+    };
+    let cmd = unsafe { ui_command(key) };
+    let fresh = cmd != button.cmd || unsafe { strcmp(key, button.key) } != 0;
+    let icon = fresh.then(|| unsafe { icon_number(key) });
+    button.key = key;
+    button.cmd = cmd;
+    // SAFETY: the copied label is exclusive and bounded. A synchronous
+    // command update cannot leave a half-written label in the toolbar.
+    unsafe {
+        full_label(
+            key,
+            button.label.as_mut_ptr(),
+            button.label.len() as i32,
+            true,
         );
     }
-    if fresh {
-        SendMessageW(
-            (*btn).bar,
-            (1024 + 43) as u32,
-            (*btn).code as u64,
-            icon_number(key) as i64,
-        );
+    if !current() {
+        return;
+    }
+    slot.set(button);
+    let state = 4 * i32::from(unsafe { enabled(cmd) }) | i32::from(unsafe { checked(cmd) });
+    if !current() {
+        return;
+    }
+    let code = button.code as u64;
+    // SAFETY: these toolbar messages take only scalar arguments. Stop if
+    // any of the synchronous sends replaced this generation of buttons.
+    let old = unsafe { SendMessageW(button.bar, 1024 + 18, code, 0) } as i32;
+    if current() && old & 5 != state {
+        unsafe {
+            SendMessageW(button.bar, 1024 + 17, code, state as i64);
+        }
+    }
+    if let Some(icon) = icon.filter(|_| current()) {
+        unsafe {
+            SendMessageW(button.bar, 1024 + 43, code, icon as i64);
+        }
     }
 }
 
@@ -2968,127 +2991,209 @@ unsafe fn add_section(spec: *mut Json, first: bool) {
     theme_control(h);
 }
 
-unsafe fn update_selector(btn: *mut ToolButton) {
-    let bars = BARS.with(Rc::clone);
-    let h: *mut c_void = (*btn).field;
-    if h.is_null()
-        || h == bars.search.get()
-        || ((SendMessageW(h, 343u32, 0u64, 0i64) as u32) as i32) != 0
-    {
+const SELECTOR_LIMIT: usize = 1000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Selector {
+    Floor,
+    Layer,
+    View,
+}
+
+#[derive(Default)]
+struct SelectorRows {
+    names: Vec<Box<[u16]>>,
+    selected: i32,
+}
+
+impl SelectorRows {
+    fn push(&mut self, title: &[u16]) {
+        let mut row = wide_content(title).to_vec();
+        row.push(0);
+        self.names.push(row.into_boxed_slice());
+    }
+
+    fn from_plan(plan: PlanRef<'_>, kind: Selector, floor: i32) -> Self {
+        let levels = kind == Selector::Floor;
+        let list = plan.field(if levels { c"levels" } else { c"layerSets" });
+        let mut rows = Self {
+            names: Vec::new(),
+            selected: if levels { floor } else { -1 },
+        };
+        for (index, item) in list.children().take(SELECTOR_LIMIT).enumerate() {
+            let mut title = [0; 640];
+            let name = item.text(c"name");
+            let bytes = name.to_bytes();
+            if !levels && plan.is(c"activeLayerSet", item.id()) {
+                rows.selected = index as i32;
+            }
+            if !levels && !bytes[bytes.len().saturating_sub(4)..].eq_ignore_ascii_case(b"view") {
+                write_suffixed_label(&mut title, name, " View");
+            } else {
+                write_wide(&mut title, name);
+            }
+            rows.push(&title);
+        }
+        rows
+    }
+}
+
+/// The controls are recreated together. Keep no reference to a button or
+/// editor row across a window message. A new generation invalidates even
+/// a matching handle if Windows has recycled its value.
+struct SelectorControl<'a> {
+    bars: &'a Toolbars,
+    generation: u64,
+    index: usize,
+    field: *mut c_void,
+}
+
+impl SelectorControl<'_> {
+    fn current(&self) -> bool {
+        self.bars.generation.get() == self.generation
+            && self
+                .bars
+                .buttons
+                .get(self.index)
+                .is_some_and(|slot| slot.get().field == self.field)
+            && self.index < self.bars.n.get().max(0) as usize
+    }
+
+    /// # Safety
+    /// Send only combo box messages with valid parameters. Text pointers
+    /// must remain valid until the synchronous send returns.
+    unsafe fn send(&self, msg: u32, wp: u64, lp: i64) -> Option<i32> {
+        if !self.current() {
+            return None;
+        }
+        let result = unsafe { SendMessageW(self.field, msg, wp, lp) };
+        self.current().then_some(result as i32)
+    }
+
+    unsafe fn tab_rows(&self) -> Option<SelectorRows> {
+        let tab = app().tab.get();
+        let mut rows = SelectorRows {
+            names: Vec::new(),
+            selected: -1,
+        };
+        if tab.is_null() {
+            return Some(rows);
+        }
+        let valid = || self.current() && tab == app().tab.get();
+        // SAFETY: these two tab queries take no parameter pointers.
+        let count = unsafe { SendMessageW(tab, 4864 + 4, 0, 0) }.clamp(0, SELECTOR_LIMIT as i64);
+        if !valid() {
+            return None;
+        }
+        rows.selected = unsafe { SendMessageW(tab, 4864 + 11, 0, 0) } as i32;
+        if !valid() {
+            return None;
+        }
+        for i in 0..count {
+            let mut title = [0; 640];
+            let mut item = tagTCITEMW {
+                mask: 1,
+                pszText: title.as_mut_ptr(),
+                cchTextMax: title.len() as i32,
+                ..Default::default()
+            };
+            // SAFETY: the stack record and its bounded text buffer outlive this send.
+            unsafe {
+                SendMessageW(tab, 4864 + 60, i as u64, (&raw mut item) as i64);
+            }
+            if !valid() {
+                return None;
+            }
+            rows.push(&title);
+        }
+        Some(rows)
+    }
+
+    /// The previous text was inserted by this control. Compare the owned
+    /// rows instead of asking a combo box to write a string of unknown size.
+    unsafe fn apply(&self, rows: SelectorRows) -> Option<()> {
+        let count = usize::try_from(unsafe { self.send(326, 0, 0)? }).ok()?;
+        let previous = self.bars.selectors.borrow_mut().remove(&self.index);
+        let previous = previous.filter(|prior| prior.names.len() == count);
+        let n = rows.names.len();
+        for i in (n..count).rev() {
+            if unsafe { self.send(324, i as u64, 0)? } < 0 {
+                return None;
+            }
+        }
+        for (i, label) in rows.names.iter().enumerate() {
+            if i < count {
+                if previous
+                    .as_ref()
+                    .is_some_and(|prior| prior.names[i] == *label)
+                {
+                    continue;
+                }
+                if unsafe { self.send(324, i as u64, 0)? } < 0 {
+                    return None;
+                }
+            }
+            // SAFETY: label owns terminated storage throughout CB_INSERTSTRING.
+            if unsafe { self.send(330, i as u64, label.as_ptr() as i64)? } < 0 {
+                return None;
+            }
+        }
+        if rows.selected != unsafe { self.send(327, 0, 0)? } {
+            unsafe {
+                self.send(334, rows.selected as u64, 0)?;
+            }
+        }
+        // SAFETY: the last send revalidated the toolbar generation.
+        unsafe {
+            EnableWindow(self.field, i32::from(n != 0));
+        }
+        if self.current() {
+            self.bars.selectors.borrow_mut().insert(self.index, rows);
+        }
+        Some(())
+    }
+}
+
+unsafe fn update_selector(bars: &Toolbars, index: usize, button: ToolButton) {
+    if button.field.is_null() || button.field == bars.search.get() || button.control.is_null() {
         return;
     }
-    let floor0: bool = strcmp((*btn).control, c"floor".as_ptr().cast_mut()) == 0;
-    let views0: bool = strcmp((*btn).control, c"viewTab".as_ptr().cast_mut()) == 0;
-    let items: *mut Json = get(
-        plan(),
-        if (floor0 as i32) != 0 {
-            c"levels".as_ptr().cast_mut()
-        } else {
-            c"layerSets".as_ptr().cast_mut()
-        },
-    );
-    let mut n: i32 = if (views0 as i32) != 0 && !app().tab.get().is_null() {
-        (SendMessageW(app().tab.get(), (4864 + 4) as u32, 0u64, 0i64) as i32)
-    } else {
-        (if (views0 as i32) != 0 {
-            0
-        } else {
-            count(items)
-        })
+    // SAFETY: classify the current library key before calling into Windows.
+    let kind = match unsafe { std::ffi::CStr::from_ptr(button.control) }.to_bytes() {
+        b"viewTab" => Selector::View,
+        b"floor" => Selector::Floor,
+        _ => Selector::Layer,
     };
-    let mut selected0: i32 = if (views0 as i32) != 0 && !app().tab.get().is_null() {
-        (SendMessageW(app().tab.get(), (4864 + 11) as u32, 0u64, 0i64) as i32)
-    } else {
-        (if (floor0 as i32) != 0 {
-            app().level.get()
-        } else {
-            (-1i32)
-        })
+    let control = SelectorControl {
+        bars,
+        index,
+        field: button.field,
+        generation: bars.generation.get(),
     };
-    if n > 1000 {
-        n = 1000;
+    if unsafe { control.send(343, 0, 0) } != Some(0) {
+        return;
     }
-    let mut old: i32 = (SendMessageW(h, 326u32, 0u64, 0i64) as u32) as i32;
-    while old > n {
-        ((SendMessageW(
-            h,
-            324u32,
-            {
-                old -= 1;
-                old
-            } as u64,
-            0i64,
-        ) as u32) as i32);
+    let rows = if kind == Selector::View {
+        let Some(rows) = (unsafe { control.tab_rows() }) else {
+            return;
+        };
+        rows
+    } else {
+        // SAFETY: no message is sent while these plan fields are borrowed.
+        SelectorRows::from_plan(
+            unsafe { PlanRef::from_raw(plan()) },
+            kind,
+            app().level.get(),
+        )
+    };
+    unsafe {
+        control.apply(rows);
     }
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < n {
-            {
-                let mut title: [u16; 640] = [0; 640];
-                let mut prior: [u16; 640] = [0; 640];
-                if views0 {
-                    let mut item: tagTCITEMW = tagTCITEMW {
-                        mask: 1u32,
-                        pszText: &raw mut title as *mut u16,
-                        cchTextMax: ((size_of::<[u16; 640]>() / size_of::<u16>()) as i32),
-                        ..Default::default()
-                    };
-                    SendMessageW(
-                        app().tab.get(),
-                        (4864 + 60) as u32,
-                        i as u64,
-                        &raw mut item as i64,
-                    );
-                } else {
-                    let o: *mut Json = at(items, i);
-                    write_wide(&mut title, PlanRef::from_raw(o).text(c"name"));
-                    if !floor0 {
-                        if is(plan(), c"activeLayerSet".as_ptr().cast_mut(), id(o)) {
-                            selected0 = i;
-                        }
-                        let len: usize = wcslen(&raw mut title as *mut u16);
-                        if (len < 4usize
-                            || _wcsicmp(
-                                (&raw mut title as *mut u16)
-                                    .offset(len as isize)
-                                    .offset(-4isize),
-                                wide_ptr!("view"),
-                            ) != 0)
-                        {
-                            wcscat(&raw mut title as *mut u16, wide_ptr!(" View"));
-                        }
-                    }
-                }
-                if i < old {
-                    let length0: i32 = (SendMessageW(h, 329u32, i as u64, 0i64) as u32) as i32;
-                    if (length0 >= 0
-                        && length0 < ((size_of::<[u16; 640]>() / size_of::<u16>()) as i32))
-                    {
-                        ((SendMessageW(h, 328u32, i as u64, (&raw mut prior as *mut u16) as i64)
-                            as u32) as i32);
-                    }
-                    if wcscmp(&raw mut title as *mut u16, &raw mut prior as *mut u16) == 0 {
-                        {
-                            i += 1;
-                            continue 'cycle2;
-                        }
-                    }
-                    ((SendMessageW(h, 324u32, i as u64, 0i64) as u32) as i32);
-                }
-                ((SendMessageW(h, 330u32, i as u64, (&raw mut title as *mut u16) as i64) as u32)
-                    as i32);
-            }
-            i += 1;
-        }
-    }
-    if selected0 != ((SendMessageW(h, 327u32, 0u64, 0i64) as u32) as i32) {
-        ((SendMessageW(h, 334u32, selected0 as u64, 0i64) as u32) as i32);
-    }
-    EnableWindow(h, (n > 0) as i32);
 }
 
 unsafe fn clear_bands() {
     let bars = BARS.with(Rc::clone);
+    bars.invalidate_selectors();
     let editing = EDITING.with(Rc::clone);
     if !bars.rebar.get().is_null() {
         let mut count0: i32 = SendMessageW(bars.rebar.get(), (1024 + 12) as u32, 0u64, 0i64) as i32;
@@ -3252,21 +3357,27 @@ pub unsafe extern "C" fn tools_refresh() {
         return;
     }
     bars.busy.set(true);
+    let generation = bars.generation.get();
+    for (index, slot) in bars
+        .buttons
+        .iter()
+        .take(bars.n.get().max(0) as usize)
+        .enumerate()
     {
-        let mut i: i32 = 0;
-        while i < bars.n.get() {
-            {
-                let btn: *mut ToolButton = bars.buttons[i as usize].as_ptr();
-                if !(*btn).field.is_null() {
-                    update_selector(btn);
-                } else {
-                    update_button(btn);
-                }
-            }
-            i += 1;
+        let button = slot.get();
+        if button.field.is_null() {
+            update_button(&bars, index, button);
+        } else {
+            update_selector(&bars, index, button);
+        }
+        if generation != bars.generation.get() {
+            return;
         }
     }
     edit_refresh(bars.icons.get(), bars.px.get());
+    if generation != bars.generation.get() {
+        return;
+    }
     bars.busy.set(false);
 }
 
@@ -3332,6 +3443,50 @@ pub unsafe extern "C" fn tools_arrange(mut width: i32) -> i32 {
 #[cfg(test)]
 mod search_tests {
     use super::*;
+    #[test]
+    fn selectors_keep_owned_titles_and_find_the_active_layer() {
+        let plan = json::Owned::from_bytes(
+            br#"{"activeLayerSet":"b",
+            "layerSets":[{"id":"a","name":"HVAC"},{"id":"b","name":"Front VIEW"}],
+            "levels":[{"name":"Floor 1"}]}"#,
+        )
+        .unwrap();
+        let layers = SelectorRows::from_plan(plan.view(), Selector::Layer, 0);
+        let floor = SelectorRows::from_plan(plan.view(), Selector::Floor, 0);
+        std::mem::drop(plan);
+        assert_eq!(layers.selected, 1);
+        assert_eq!(floor.selected, 0);
+        let name = |row: &[u16]| String::from_utf16(wide_content(row)).unwrap();
+        assert_eq!(name(&layers.names[0]), "HVAC View");
+        assert_eq!(name(&layers.names[1]), "Front VIEW");
+        assert_eq!(name(&floor.names[0]), "Floor 1");
+        assert_eq!(layers.names[0].last(), Some(&0));
+    }
+
+    #[test]
+    fn rebuilt_toolbars_invalidate_cached_labels_even_if_a_handle_is_reused() {
+        let bars = Toolbars::default();
+        let field = std::ptr::dangling_mut();
+        bars.n.set(1);
+        bars.buttons[0].set(ToolButton {
+            field,
+            ..Default::default()
+        });
+        bars.selectors
+            .borrow_mut()
+            .insert(0, SelectorRows::default());
+        let control = SelectorControl {
+            bars: &bars,
+            index: 0,
+            field,
+            generation: bars.generation.get(),
+        };
+        assert!(control.current());
+        bars.invalidate_selectors();
+        assert!(!control.current());
+        assert!(bars.selectors.borrow().is_empty());
+    }
+
     #[test]
     fn unicode_spaces_and_max_length() {
         let text: Vec<_> = "\t wall\u{2003}clock\u{a0}".encode_utf16().collect();
