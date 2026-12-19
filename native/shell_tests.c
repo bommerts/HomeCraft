@@ -7191,6 +7191,75 @@ static void macro_commands(void) {
     check_ui_idle();
 }
 
+static int stale_search_item(HWND h) {
+    HWND grid = GetDlgItem(h, 10);
+    CHECK(!GetWindowLongPtrW(h, DWLP_USER));
+    CHECK(SetDlgItemTextW(h, 11, L"Before"));
+    SendMessageW(h, WM_TIMER, 1, 0);
+    CHECK(ListView_GetItemCount(grid) == 1);
+    LVITEMW tag = {.mask = LVIF_PARAM, .iItem = 0};
+    CHECK(ListView_GetItem(grid, &tag) && tag.lParam != 0);
+    LPARAM saved = tag.lParam;
+    tag.lParam = 1;
+    CHECK(ListView_SetItem(grid, &tag));
+    ListView_SetItemState(grid, 0, LVIS_SELECTED, LVIS_SELECTED);
+    CHECK(!IsWindowEnabled(GetDlgItem(h, 18)));
+    ListView_SetItemState(grid, 0, 0, LVIS_SELECTED);
+    tag.lParam = saved;
+    CHECK(ListView_SetItem(grid, &tag));
+    ListView_SetItemState(grid, 0, LVIS_SELECTED, LVIS_SELECTED);
+    Json *notes = get(plan(), "annotations");
+    setstr(at(notes, 0), "text", "After");
+    dialog_press(h, 18);
+    CHECK(ListView_GetItemCount(grid) == 0 && !IsWindowEnabled(GetDlgItem(h, 18)));
+    CHECK(SetDlgItemTextW(h, 11, L"After"));
+    SendMessageW(h, WM_TIMER, 1, 0);
+    CHECK(ListView_GetItemCount(grid) == 1);
+    ListView_SetItemState(grid, 0, LVIS_SELECTED, LVIS_SELECTED);
+    remove_at(notes, 0);
+    dialog_press(h, 18);
+    CHECK(ListView_GetItemCount(grid) == 0 && !IsWindowEnabled(GetDlgItem(h, 18)));
+    dialog_press(h, IDCANCEL);
+    return IDCANCEL;
+}
+
+static int stale_search_plan(HWND h) {
+    HWND grid = GetDlgItem(h, 10);
+    CHECK(SetDlgItemTextW(h, 11, L"Before") && SetDlgItemTextW(h, 12, L"Replaced"));
+    SendMessageW(h, WM_TIMER, 1, 0);
+    CHECK(ListView_GetItemCount(grid) == 1);
+    CHECK(!IsWindowEnabled(GetDlgItem(h, 18)));
+    NMITEMACTIVATE click = {0};
+    click.hdr.hwndFrom = GetDlgItem(h, 11);
+    click.hdr.idFrom = 10;
+    click.hdr.code = NM_DBLCLK;
+    SendMessageW(h, WM_NOTIFY, 10, (LPARAM)&click);
+    CHECK(ListView_GetItemCount(grid) == 1);
+    app.doc.instance++;
+    dialog_press(h, 19);
+    return IDOK;
+}
+
+static void search_state_commands(void) {
+    command(NEW_PLAN);
+    command(SELECT_TOOL);
+    Json *p = plan(), *item = create(p, "annotations", level_id());
+    setstr(item, "kind", "text");
+    setstr(item, "text", "Before");
+    setpt(item, "at", v(45, 20));
+    int step = app.doc.current;
+    unsigned instance = app.doc.instance;
+    expect_step((DialogStep){233, L"Find and Replace Text", NULL, stale_search_plan});
+    command(NOTE_FIND);
+    CHECK(app.doc.instance == instance + 1 && is(item, "text", "Before"));
+    app.doc.instance = instance;
+    expect_step((DialogStep){233, L"Find and Replace Text", NULL, stale_search_item});
+    command(NOTE_FIND);
+    CHECK(app.doc.current == step && !selection_count() && count(get(p, "annotations")) == 0);
+    command(NEW_PLAN);
+    check_ui_idle();
+}
+
 static int find_upstairs_test(HWND h) {
     HWND grid = GetDlgItem(h, 10);
     CHECK(SetDlgItemTextW(h, 11, L"pantry"));
@@ -15063,6 +15132,7 @@ int main(int argc, char **argv) {
     RUN_TEST(terrain_tool_commands());
     RUN_TEST(macro_commands());
     RUN_TEST(plan_text_commands());
+    RUN_TEST(search_state_commands());
     RUN_TEST(note_style_commands());
     RUN_TEST(inspector_commands());
     RUN_TEST(printer_commands());

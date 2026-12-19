@@ -622,8 +622,12 @@ unsafe fn migrate(p: *mut Json) -> bool {
     return true;
 }
 
+pub(crate) fn entity_group_name(group: &CStr) -> Option<&'static CStr> {
+    COLLECTIONS.iter().copied().find(|name| *name == group)
+}
+
 pub(crate) fn is_entity_collection(group: &CStr) -> bool {
-    COLLECTIONS.contains(&group)
+    entity_group_name(group).is_some()
 }
 
 /// # Safety

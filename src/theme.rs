@@ -1137,6 +1137,39 @@ mod dialogs {
         }
     }
 
+    /// Lend a single modal form to one callback at a time. Nested sends
+    /// can still close the window but cannot borrow an in-progress edit.
+    /// The form is returned on cancellation and creation failure as well.
+    ///
+    /// # Safety
+    /// Use a live owner or null and a resource matching the handler. Use
+    /// only for handlers that may ignore recursive notifications. A
+    /// callback must check the window after calls that can destroy it.
+    pub(crate) unsafe fn run_form<T: 'static>(
+        owner: *mut c_void,
+        resource: u16,
+        state: T,
+        dispatch: unsafe fn(&mut T, DialogWindow<'_>, u32, u64, i64) -> i64,
+    ) -> (i64, T) {
+        let slot = Rc::new(Cell::new(Some(state)));
+        let callback = slot.clone();
+        let result = unsafe {
+            run_dialog(owner, resource, move |window, msg, wp, lp| {
+                let Some(mut state) = callback.take() else {
+                    return 0;
+                };
+                let handled = dispatch(&mut state, window, msg, wp, lp);
+                callback.set(Some(state));
+                handled
+            })
+        };
+        // DialogBox returns only after all synchronous callbacks unwind.
+        (
+            result,
+            slot.take().expect("modal callback returned its state"),
+        )
+    }
+
     #[test]
     fn owned_dialog_survives_close_during_a_callback() {
         let window = std::ptr::dangling_mut::<u8>().cast();
@@ -1201,7 +1234,7 @@ mod dialogs {
     }
 }
 pub use dialogs::native_dialog;
-pub(crate) use dialogs::{run_dialog, DialogWindow};
+pub(crate) use dialogs::{run_dialog, run_form, DialogWindow};
 
 // List views use a writable pointer type for both read and write messages.
 // Insert and set messages only read the string until SendMessageW returns.
@@ -1268,10 +1301,18 @@ impl<'a> ReportList<'a> {
         self.window.is_live() && unsafe { GetDlgItem(self.window.handle, self.id) } == self.grid
     }
     pub(crate) fn configure(self) {
+        self.configure_grid(true);
+    }
+    pub(crate) fn configure_grid(self, grid_lines: bool) {
         if self.live() {
             // SAFETY: LVM_SETEXTENDEDLISTVIEWSTYLE takes two integers.
             unsafe {
-                SendMessageW(self.grid, 4096 + 54, 0, 1 | 32 | 65536 | 16384);
+                SendMessageW(
+                    self.grid,
+                    4096 + 54,
+                    0,
+                    i64::from(grid_lines) | 32 | 65536 | 16384,
+                );
             }
         }
     }
@@ -1639,6 +1680,41 @@ impl DialogWindow<'_> {
             }
         }
     }
+    /// A window timer sends WM_TIMER only to this dialog. Its lifetime
+    /// also ends automatically if the window is destroyed by a nested call.
+    pub(crate) fn restart_timer(self, id: u64, ms: u32) -> bool {
+        if !self.is_live() {
+            return false;
+        }
+        // SAFETY: the timer has a live owner and no callback address.
+        unsafe { SetTimer(self.handle, id, ms, None) != 0 }
+    }
+    pub(crate) fn stop_timer(self, id: u64) {
+        if self.is_live() {
+            // SAFETY: no callback or external storage is attached.
+            unsafe {
+                KillTimer(self.handle, id);
+            }
+        }
+    }
+
+    /// Reject truncated and malformed UTF-16, including text set by other
+    /// window messages that bypass the edit control's keyboard limit.
+    pub(crate) fn read_exact_child(self, id: i32, buf: &mut [u16]) -> Option<std::ffi::CString> {
+        let text = self.read_child(id, buf)?;
+        // SAFETY: read_child verified the registration after its message.
+        let child = unsafe { GetDlgItem(self.handle, id) };
+        if child.is_null() {
+            return None;
+        }
+        // SAFETY: no writable pointers are passed to this synchronous query.
+        let length = usize::try_from(unsafe { GetWindowTextLengthW(child) }).ok()?;
+        if !self.is_live() || text.len() != length {
+            return None;
+        }
+        std::ffi::CString::new(String::from_utf16(text).ok()?).ok()
+    }
+
     pub(crate) fn read_child<'a>(self, id: i32, buf: &'a mut [u16]) -> Option<&'a [u16]> {
         if !self.is_live() || buf.is_empty() {
             return None;

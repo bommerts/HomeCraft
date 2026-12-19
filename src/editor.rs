@@ -75,6 +75,15 @@ impl DrawingRow {
         })
     }
 
+    /// A search may move to a specified floor. Still require the same
+    /// document, revision, item and content after that transition.
+    pub(crate) fn on_floor(self, level: i32) -> Self {
+        Self {
+            mark: DrawingMark { level, ..self.mark },
+            ..self
+        }
+    }
+
     pub(crate) fn locate(self, plan: PlanRef<'_>) -> Option<i32> {
         if !self.mark.matches(plan) {
             return None;

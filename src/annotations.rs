@@ -2700,418 +2700,428 @@ unsafe fn note_manager(cmd: i32) {
     }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct FindPlanText {
-    pub results: PlanTextResults,
-    pub options: *mut Json,
-    pub pick: *mut Json,
-    pub matches: i32,
-    pub command: i32,
-    pub pending: bool,
-    pub loading: bool,
-}
-unsafe fn search_input(h: *mut c_void, opts: *mut Json, control: i32, key: *mut i8) -> bool {
-    let mut value: [u16; 1025] = [0; 1025];
-    let mut data: [i8; 4097] = [0; 4097];
-    let n: i32 = (GetDlgItemTextW(
-        h,
-        control,
-        &raw mut value as *mut u16,
-        ((size_of::<[u16; 1025]>() / size_of::<u16>()) as i32),
-    ) as i32);
-    if (n != GetWindowTextLengthW(GetDlgItem(h, control))
-        || WideCharToMultiByte(
-            65001u32,
-            128u32,
-            &raw mut value as *mut u16,
-            -1i32,
-            &raw mut data as *mut i8,
-            (size_of::<[i8; 4097]>() as i32),
-            null_mut::<i8>(),
-            null_mut::<i32>(),
-        ) == 0)
-    {
-        return false;
-    }
-    setstr(opts, key, &raw mut data as *mut i8);
-    return true;
+#[derive(Clone, Copy)]
+struct SearchTarget {
+    group: &'static CStr,
+    row: DrawingRow,
 }
 
-unsafe fn search_snippet(out: *mut u16, value: *mut i8) {
-    wide_label(out, 512, value);
-    {
-        let mut j: i32 = 0;
-        while (*out.offset(j as isize)) != 0 {
-            if iswctype(*out.offset(j as isize), 8u16) != 0 {
-                (*out.offset(j as isize)) = 32u16;
+impl SearchTarget {
+    fn capture(drawing: PlanRef<'_>, hit: &TextHit<'_>) -> Option<Self> {
+        if !selectable_text(hit.group) {
+            return None;
+        }
+        let group = entity_group_name(hit.group)?;
+        let row = DrawingRow::capture(drawing, group, hit.item.as_ptr().cast_mut())?;
+        Some(Self { group, row })
+    }
+
+    fn resolve<'a>(self, drawing: PlanRef<'a>) -> Option<PlanRef<'a>> {
+        let i = self.row.locate(drawing)?;
+        Some(drawing.field(self.group).at(i))
+    }
+
+    /// # Safety
+    /// The active editor is available. Moving floors can run callbacks,
+    /// so reacquire the target afterwards before making it the selection.
+    unsafe fn reveal(mut self) {
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        let Some(item) = self.resolve(drawing) else {
+            return;
+        };
+        let level = item.text(c"levelId");
+        let current = app().level.get();
+        let floor = drawing
+            .field(c"levels")
+            .children()
+            .enumerate()
+            .find(|(i, floor)| *i as i32 != current && floor.id() == level)
+            .map(|(i, _)| i as i32);
+        if let Some(index) = floor {
+            self.row = self.row.on_floor(index);
+            unsafe {
+                change_floor(index);
             }
-            j += 1;
         }
-    }
-}
-
-unsafe fn search_enabled(h: *mut c_void, s: *mut FindPlanText) {
-    let row: i32 = (SendMessageW(
-        GetDlgItem(h, 10),
-        (4096 + 12) as u32,
-        -1i32 as u64,
-        (((((((2u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-            as i32) as u32) as i64),
-    ) as i32);
-    EnableWindow(
-        GetDlgItem(h, 18),
-        ((!(*s).pending && row >= 0 && row < (*s).results.fields) as i32),
-    );
-    EnableWindow(
-        GetDlgItem(h, 1),
-        (((*s).pending as i32) != 0 || (*s).matches > 0) as i32,
-    );
-    EnableWindow(
-        GetDlgItem(h, 19),
-        (((*s).pending as i32) != 0 || (*s).matches > 0) as i32,
-    );
-}
-
-unsafe fn text_search(h: *mut c_void, s: *mut FindPlanText) {
-    (*s).loading = true;
-    (*s).pending = false;
-    KillTimer(h, 1u64);
-    let grid: *mut c_void = GetDlgItem(h, 10);
-    SendMessageW(grid, 11u32, 0u64, 0i64);
-    (SendMessageW(grid, (4096 + 9) as u32, 0u64, 0i64) as i32);
-    let opts: *mut Json = (*s).options;
-    let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-    setbool(
-        opts,
-        c"matchCase".as_ptr().cast_mut(),
-        IsDlgButtonChecked(h, 13) == 1u32,
-    );
-    setbool(
-        opts,
-        c"whole".as_ptr().cast_mut(),
-        IsDlgButtonChecked(h, 14) == 1u32,
-    );
-    setbool(
-        opts,
-        c"all".as_ptr().cast_mut(),
-        IsDlgButtonChecked(h, 15) == 1u32,
-    );
-    setbool(
-        opts,
-        c"names".as_ptr().cast_mut(),
-        IsDlgButtonChecked(h, 16) == 1u32,
-    );
-    let valid: bool = search_input(h, opts, 11, c"find".as_ptr().cast_mut());
-    (*s).results.fields = 0;
-    (*s).matches = (if (valid as i32) != 0 {
-        find_plan_text(
-            plan(),
-            opts,
-            (if (flag(opts, c"all".as_ptr().cast_mut()) as i32) != 0 {
-                null_mut::<i8>()
-            } else {
-                level_id()
-            }),
-            &raw mut (*s).results,
-        )
-    } else {
-        0
-    });
-    let n: i32 = (*s).results.fields;
-    {
-        let mut k: i32 = 0;
-        while (k < n
-            && k < ((size_of::<[PlanTextMatch; 200]>() / size_of::<PlanTextMatch>()) as i32))
-        {
-            {
-                let m: *mut PlanTextMatch =
-                    (&raw mut (*s).results.entries as *mut PlanTextMatch).offset(k as isize);
-                let mut value: [u16; 512] = [0; 512];
-                let mut floor0: [u16; 512] = [0; 512];
-                let mut field: [u16; 128] = [0; 128];
-                let mut group: [u16; 128] = [0; 128];
-                let mut hits: [u16; 32] = [0; 32];
-                let level: *mut Json =
-                    find_id(levels, text((*m).item, c"levelId".as_ptr().cast_mut()));
-                search_snippet(&raw mut value as *mut u16, (*m).value);
-                search_snippet(
-                    &raw mut floor0 as *mut u16,
-                    if !level.is_null() {
-                        text(level, c"name".as_ptr().cast_mut())
-                    } else {
-                        c"All".as_ptr().cast_mut()
-                    },
-                );
-                wide_source(&mut field, (*m).field);
-                wide_source(&mut group, entity_kind((*m).group, (*m).item));
-                swprintf(
-                    &raw mut hits as *mut u16,
-                    (((size_of::<[u16; 32]>() / size_of::<u16>()) as i32) as usize),
-                    wide_ptr!("%d"),
-                    (*m).occurrences,
-                );
-                let cells: [&[u16]; 5] = [&value, &group, &field, &floor0, &hits];
-                insert_report_row(grid, cells);
+        let Some(item) = self.resolve(unsafe { PlanRef::from_raw(plan()) }) else {
+            return;
+        };
+        let item = item.as_ptr().cast_mut();
+        if !unsafe { item_locked(item) } {
+            unsafe {
+                select_one(item);
+                zoom_to_selection();
             }
-            k += 1;
         }
     }
-    SendMessageW(grid, 11u32, 1u64, 0i64);
-    InvalidateRect(grid, null_mut::<tagRECT>(), 1);
-    let mut msg: [u16; 256] = [0; 256];
-    if !valid {
-        wcscpy(
-            &raw mut msg as *mut u16,
-            wide_ptr!("Enter a valid search phrase."),
-        );
-    } else if (*text(opts, c"find".as_ptr().cast_mut())) == 0 {
-        wcscpy(
-            &raw mut msg as *mut u16,
-            wide_ptr!("Type the text to find."),
-        );
-    } else if n == 0 {
-        wcscpy(&raw mut msg as *mut u16, wide_ptr!("No matches found."));
-    } else if (n > ((size_of::<[PlanTextMatch; 200]>() / size_of::<PlanTextMatch>()) as i32)) {
-        swprintf(
-            &raw mut msg as *mut u16,
-            (((size_of::<[u16; 256]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("%d matches. Showing the first %d fields. Replace All includes all matches."),
-            (*s).matches,
-            ((size_of::<[PlanTextMatch; 200]>() / size_of::<PlanTextMatch>()) as i32),
-        );
-    } else {
-        swprintf(
-            &raw mut msg as *mut u16,
-            (((size_of::<[u16; 256]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("%d match%ls. Double-click a result to find it in the plan."),
-            (*s).matches,
-            if (*s).matches == 1 {
-                wide_ptr!("")
-            } else {
-                wide_ptr!("es")
-            },
-        );
-    }
-    SetDlgItemTextW(h, 17, &raw mut msg as *mut u16);
-    (*s).loading = false;
-    search_enabled(h, s);
 }
 
-unsafe extern "C" fn search_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let mut s: *mut FindPlanText = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut FindPlanText);
-    if msg == 272u32 {
-        s = lp as *mut FindPlanText;
-        SetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            lp,
-        );
-        let grid: *mut c_void = GetDlgItem(h, 10);
-        (SendMessageW(
-            grid,
-            (4096 + 54) as u32,
-            0u64,
-            ((32 | 65536) | 16384) as i64,
-        ) as u32);
-        let titles: [&[u16]; 5] = [
-            wide_str!("Text"),
-            wide_str!("Object"),
-            wide_str!("Field"),
-            wide_str!("Floor"),
-            wide_str!("Hits"),
-        ];
-        let weights: [i32; 5] = [46, 16, 14, 17, 7];
-        list_columns(grid, titles, weights);
-        CheckDlgButton(h, 16, 1u32);
-        SendDlgItemMessageW(h, 11, 197u32, 1024u64, 0i64);
-        SendDlgItemMessageW(h, 12, 197u32, 1024u64, 0i64);
-        text_search(h, s);
-        return 1i64;
-    }
-    if s.is_null() || ((*s).loading as i32) != 0 {
-        return 0i64;
-    }
-    if msg == 275u32 && wp == 1u64 {
-        text_search(h, s);
-        return 1i64;
-    }
-    if msg == 78u32 {
-        let n: *mut tagNMHDR = lp as *mut tagNMHDR;
-        if (*n).idFrom == 10u64 && (*n).code == (-101i32 as u32) {
-            search_enabled(h, s);
-        }
-        if (*n).idFrom == 10u64
-            && (*n).code == (-3i32 as u32)
-            && !(*s).pending
-            && (*(lp as *mut tagNMITEMACTIVATE)).iItem >= 0
-        {
-            SendMessageW(h, 273u32, 18u64, 0i64);
-        }
-        return 0i64;
-    }
-    if msg != 273u32 {
-        return 0i64;
-    }
-    let cmd: i32 = ((wp & 65535u64) as u16) as i32;
-    if cmd == 2 {
-        EndDialog(h, 2i64);
-        return 1i64;
-    }
-    if cmd == 11 && ((((wp >> 16) & 65535u64) as u16) as i32) == 768 {
-        (*s).pending = true;
-        if SetTimer(h, 1u64, 150u32, None) == 0 {
-            text_search(h, s);
+fn dialog_label(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+fn search_snippet(value: &CStr) -> Vec<u16> {
+    let mut buf = [0u16; 512];
+    write_wide_label(&mut buf, value);
+    wide_content(&buf)
+        .iter()
+        .map(|&u| if wide_space(u) { 32 } else { u })
+        .chain([0])
+        .collect()
+}
+
+struct SearchRow {
+    cells: [Vec<u16>; 5],
+    target: Option<SearchTarget>,
+}
+
+impl SearchRow {
+    fn read(drawing: PlanRef<'_>, hit: TextHit<'_>) -> Self {
+        let level = drawing.field(c"levels").find_id(hit.item.text(c"levelId"));
+        let mut group = [0u16; 128];
+        let mut field = [0u16; 128];
+        write_wide(&mut group, kind_for_object(hit.group, hit.item));
+        write_wide(&mut field, hit.field);
+        let floor = if level.is_null() {
+            c"All"
         } else {
-            search_enabled(h, s);
+            level.text(c"name")
+        };
+        Self {
+            target: SearchTarget::capture(drawing, &hit),
+            cells: [
+                search_snippet(hit.value),
+                group.to_vec(),
+                field.to_vec(),
+                search_snippet(floor),
+                dialog_label(&hit.occurrences.to_string()),
+            ],
         }
-        return 1i64;
     }
-    if cmd >= 13 && cmd <= 16 {
-        text_search(h, s);
-        return 1i64;
-    }
-    if cmd != 1 && cmd != 18 && cmd != 19 {
-        return 0i64;
-    }
-    if (*s).pending {
-        text_search(h, s);
-    }
-    if (*s).matches == 0 {
-        return 1i64;
-    }
-    if cmd == 18 {
-        let row: i32 = (SendMessageW(
-            GetDlgItem(h, 10),
-            (4096 + 12) as u32,
-            -1i32 as u64,
-            (((((((2u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-                as i32) as u32) as i64),
-        ) as i32);
-        if (row < 0
-            || row >= (*s).results.fields
-            || row >= ((size_of::<[PlanTextMatch; 200]>() / size_of::<PlanTextMatch>()) as i32))
-        {
-            return 1i64;
-        }
-        let m: *mut PlanTextMatch =
-            (&raw mut (*s).results.entries as *mut PlanTextMatch).offset(row as isize);
-        if !entity_collection((*m).group)
-            || strcmp((*m).group, c"cadBlockDefs".as_ptr().cast_mut()) == 0
-        {
-            SetDlgItemTextW(h, 17, wide_ptr!("That text is not drawn in the plan."));
-            return 1i64;
-        }
-        if item_locked((*m).item) {
-            SetDlgItemTextW(h, 17, wide_ptr!("Unlock this layer to select the object."));
-            return 1i64;
-        }
-        (*s).pick = (*m).item;
-    }
-    if cmd == 19 && !search_input(h, (*s).options, 12, c"repl".as_ptr().cast_mut()) {
-        SetDlgItemTextW(h, 17, wide_ptr!("Enter valid replacement text."));
-        return 1i64;
-    }
-    (*s).command = cmd;
-    EndDialog(h, 1i64);
-    return 1i64;
 }
 
-unsafe fn find_dialog() {
-    let mut s: FindPlanText = FindPlanText {
-        options: node(OBJECT),
-        ..Default::default()
-    };
-    if native_dialog(
-        app().instance.get(),
-        (233u16 as u64) as *mut u16,
-        app().main.get(),
-        search_dialog,
-        &raw mut s as i64,
-    ) == 1i64
-        && s.command != 0
-    {
-        let replace: bool = s.command == 19;
-        if !replace {
-            cancel_drag();
-            show_view(PLAN_VIEW);
+enum SearchAction {
+    Pick(SearchTarget),
+    Scan { query: TextQuery, replace: bool },
+}
+
+struct FindPlanText {
+    mark: DrawingMark,
+    options: json::Owned,
+    matches: i32,
+    targets: Vec<Option<SearchTarget>>,
+    generation: u32,
+    pending: bool,
+    action: Option<SearchAction>,
+}
+
+impl FindPlanText {
+    fn new(mark: DrawingMark) -> Self {
+        Self {
+            mark,
+            options: json::Owned::empty_object(),
+            matches: 0,
+            targets: Vec::new(),
+            generation: 0,
+            pending: false,
+            action: None,
         }
-        if !s.pick.is_null() {
-            let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-            {
-                let mut i: i32 = 0;
-                'cycle1: while i < count(levels) {
-                    if (is(s.pick, c"levelId".as_ptr().cast_mut(), id(at(levels, i))) as i32) != 0
-                        && i != app().level.get()
-                    {
-                        change_floor(i);
-                        break 'cycle1;
-                    }
-                    i += 1;
+    }
+
+    fn selected(&self, list: ReportList<'_>) -> Option<usize> {
+        if self.pending {
+            return None;
+        }
+        let row = list.selected()?;
+        control_index(list.tag(row)?, self.generation, self.targets.len())
+    }
+    fn buttons(&self, window: DialogWindow<'_>, list: ReportList<'_>) {
+        window.enable_child(18, self.selected(list).is_some());
+        for id in [1, 19] {
+            window.enable_child(id, self.pending || self.matches > 0);
+        }
+    }
+
+    fn level<'a>(&self, drawing: PlanRef<'a>) -> Option<&'a CStr> {
+        (!self.options.view().flag(c"all"))
+            .then(|| drawing.field(c"levels").at(app().level.get()).id())
+    }
+
+    /// # Safety
+    /// Use only inside the editor dialog. Read the complete result set
+    /// before sending any messages that can reenter the editor.
+    unsafe fn refresh(&mut self, window: DialogWindow<'_>, list: ReportList<'_>) {
+        self.pending = false;
+        window.stop_timer(1);
+        let mut opts = self.options.edit();
+        for (id, key) in [
+            (13, c"matchCase"),
+            (14, c"whole"),
+            (15, c"all"),
+            (16, c"names"),
+        ] {
+            opts.set_flag(key, window.checked(id));
+        }
+        let find = window.read_exact_child(11, &mut [0u16; 1025]);
+        opts.set_text(c"find", find.as_deref().unwrap_or_default());
+        if !self.mark.current() || !window.is_live() {
+            window.end(false);
+            return;
+        }
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        let result = text_matches(drawing, self.options.view(), self.level(drawing));
+        self.matches = result.matches;
+        let rows: Vec<_> = result
+            .visible
+            .into_iter()
+            .map(|hit| SearchRow::read(drawing, hit))
+            .collect();
+        let message = if find.is_none() {
+            "Enter a valid search phrase.".to_owned()
+        } else if self.options.view().text(c"find").is_empty() {
+            "Type the text to find.".to_owned()
+        } else if result.fields == 0 {
+            "No matches found.".to_owned()
+        } else if result.fields > VISIBLE_TEXT_FIELDS as i32 {
+            format!(
+                "{} matches. Showing the first {} fields. Replace All includes all matches.",
+                self.matches, VISIBLE_TEXT_FIELDS
+            )
+        } else {
+            format!(
+                "{} match{}. Double-click a result to find it in the plan.",
+                self.matches,
+                if self.matches == 1 { "" } else { "es" }
+            )
+        };
+        self.targets.clear();
+        let Some(next) = self.generation.checked_add(1) else {
+            window.end(false);
+            return;
+        };
+        self.generation = next;
+        {
+            let Some(_redraw) = list.refill() else {
+                return;
+            };
+            for row in rows {
+                let Some(tag) = control_tag(self.generation, self.targets.len()) else {
+                    break;
+                };
+                if list
+                    .insert(row.cells.each_ref().map(Vec::as_slice), tag)
+                    .is_some()
+                {
+                    self.targets.push(row.target);
                 }
             }
-            select_one(s.pick);
-            zoom_to_selection();
+        }
+        window.child_text(17, &dialog_label(&message));
+        self.buttons(window, list);
+    }
+
+    /// # Safety
+    /// This is a message from the registered Find and Replace dialog.
+    unsafe fn accept(&mut self, window: DialogWindow<'_>, list: ReportList<'_>, command: i32) {
+        if self.pending {
+            unsafe {
+                self.refresh(window, list);
+            }
+        }
+        if !self.mark.current() || !window.is_live() {
+            window.end(false);
+            return;
+        }
+        if self.matches == 0 {
+            return;
+        }
+        let action = if command == 18 {
+            let Some(index) = self.selected(list) else {
+                return;
+            };
+            let Some(target) = self.targets.get(index).copied().flatten() else {
+                window.child_text(17, wide_str!("That text is not drawn in the plan."));
+                return;
+            };
+            let Some(item) = target.resolve(unsafe { PlanRef::from_raw(plan()) }) else {
+                unsafe {
+                    self.refresh(window, list);
+                }
+                return;
+            };
+            if unsafe { item_locked(item.as_ptr().cast_mut()) } {
+                window.child_text(17, wide_str!("Unlock this layer to select the object."));
+                return;
+            }
+            SearchAction::Pick(target)
         } else {
-            let n: i32 = replace_text(
-                plan(),
-                s.options,
-                (if (flag(s.options, c"all".as_ptr().cast_mut()) as i32) != 0 {
-                    null_mut::<i8>()
-                } else {
-                    level_id()
-                }),
-                replace,
-                !replace,
-            );
-            if n < 0 {
-                notice(wide_ptr!(
-                    "The replacement would exceed the text limit. No text was changed."
-                ));
+            let replace = command == 19;
+            if replace {
+                let Some(text) = window.read_exact_child(12, &mut [0u16; 1025]) else {
+                    window.child_text(17, wide_str!("Enter valid replacement text."));
+                    return;
+                };
+                self.options.edit().set_text(c"repl", &text);
+            }
+            if !self.mark.current() {
+                window.end(false);
+                return;
+            }
+            let level = self.level(unsafe { PlanRef::from_raw(plan()) });
+            let Some(query) = TextQuery::read(self.options.view(), level, replace) else {
+                return;
+            };
+            SearchAction::Scan { query, replace }
+        };
+        self.action = Some(action);
+        window.stop_timer(1);
+        window.end(true);
+    }
+
+    /// # Safety
+    /// Windows supplies the original message data from dialog 233. The
+    /// list validates the sender and notification kind before using a row.
+    unsafe fn message(&mut self, window: DialogWindow<'_>, msg: u32, wp: u64, lp: i64) -> i64 {
+        if !matches!(msg, 272 | 273 | 275 | 78) || !window.is_live() {
+            return 0;
+        }
+        if msg == 273 && wp & 0xffff == 2 {
+            window.stop_timer(1);
+            window.end(false);
+            return 1;
+        }
+        if !self.mark.current() {
+            window.end(false);
+            return 1;
+        }
+        let Some(list) = (unsafe { ReportList::attach(window, 10) }) else {
+            return 0;
+        };
+        match msg {
+            272 => {
+                list.configure_grid(false);
+                list.columns(
+                    [
+                        wide_str!("Text"),
+                        wide_str!("Object"),
+                        wide_str!("Field"),
+                        wide_str!("Floor"),
+                        wide_str!("Hits"),
+                    ],
+                    [46, 16, 14, 17, 7],
+                );
+                window.check(16, true);
+                window.edit_limit(11, 1024);
+                window.edit_limit(12, 1024);
+                unsafe {
+                    self.refresh(window, list);
+                }
+            }
+            275 if wp == 1 => unsafe {
+                self.refresh(window, list);
+            },
+            78 => {
+                match unsafe { list.event(wp, lp) } {
+                    Some(ReportEvent::Changed) => self.buttons(window, list),
+                    Some(ReportEvent::Click { twice: true, .. }) if !self.pending => unsafe {
+                        self.accept(window, list, 18);
+                    },
+                    _ => {}
+                }
+                return 0;
+            }
+            273 => match (wp & 0xffff) as i32 {
+                11 if (wp >> 16) & 0xffff == 768 => {
+                    self.pending = true;
+                    if window.restart_timer(1, 150) {
+                        self.buttons(window, list);
+                    } else {
+                        unsafe {
+                            self.refresh(window, list);
+                        }
+                    }
+                }
+                13..=16 => unsafe {
+                    self.refresh(window, list);
+                },
+                cmd @ (1 | 18 | 19) => unsafe {
+                    self.accept(window, list, cmd);
+                },
+                _ => return 0,
+            },
+            _ => return 0,
+        }
+        1
+    }
+}
+
+/// # Safety
+/// Called only by the editor command dispatcher. All callbacks are
+/// scoped to the modal registration and see no borrowed plan values.
+unsafe fn find_dialog() {
+    let Some(mark) = DrawingMark::capture() else {
+        return;
+    };
+    let (result, search) = unsafe {
+        run_form(
+            app().main.get(),
+            233,
+            FindPlanText::new(mark),
+            FindPlanText::message,
+        )
+    };
+    if result != 1 || !mark.current() {
+        return;
+    }
+    let Some(action) = search.action else {
+        return;
+    };
+    if !matches!(action, SearchAction::Scan { replace: true, .. }) {
+        unsafe {
+            cancel_drag();
+        }
+        if !mark.current() {
+            return;
+        }
+        unsafe {
+            show_view(PLAN_VIEW);
+        }
+        if !mark.current() {
+            return;
+        }
+    }
+    match action {
+        SearchAction::Pick(target) => unsafe { target.reveal() },
+        SearchAction::Scan { query, replace } => {
+            let n = unsafe { query.run(plan(), !replace) };
+            let suffix = if n == 1 { "" } else { "s" };
+            let message = if n < 0 {
+                "The replacement would exceed the text limit. No text was changed.".to_owned()
             } else if n == 0 {
-                notice(wide_ptr!("No matches found."));
-            } else {
-                let mut msg: [u16; 192] = [0; 192];
-                if replace {
+                "No matches found.".to_owned()
+            } else if replace {
+                unsafe {
                     changed(true);
-                    swprintf(
-                        &raw mut msg as *mut u16,
-                        (((size_of::<[u16; 192]>() / size_of::<u16>()) as i32) as usize),
-                        wide_ptr!("Replaced %d occurrence%ls."),
-                        n,
-                        if n == 1 {
-                            wide_ptr!("")
-                        } else {
-                            wide_ptr!("s")
-                        },
-                    );
-                } else {
-                    swprintf(
-                        &raw mut msg as *mut u16,
-                        (((size_of::<[u16; 192]>() / size_of::<u16>()) as i32) as usize),
-                        wide_ptr!("Found %d occurrence%ls. Selected %d items on this floor."),
-                        n,
-                        if n == 1 {
-                            wide_ptr!("")
-                        } else {
-                            wide_ptr!("s")
-                        },
-                        selection_count(),
-                    );
-                    if selection_count() != 0 {
+                }
+                format!("Replaced {n} occurrence{suffix}.")
+            } else {
+                let count = selection_count();
+                if count != 0 {
+                    unsafe {
                         zoom_to_selection();
                     }
                 }
-                notice(&raw mut msg as *mut u16);
+                format!("Found {n} occurrence{suffix}. Selected {count} items on this floor.")
+            };
+            unsafe {
+                notice(dialog_label(&message).as_mut_ptr());
             }
         }
+    }
+    unsafe {
         redraw();
         update_ui();
     }
-    drop(s.options);
 }
 
 #[no_mangle]
