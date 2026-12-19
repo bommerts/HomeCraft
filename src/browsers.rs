@@ -718,10 +718,8 @@ const B_PLAN: i32 = 22;
 const B_DEFAULT: i32 = 23;
 const B_RECENT: i32 = 24;
 const SWATCH_PIXELS: i32 = 26;
-const SWATCHES: i32 = 256;
 const RECENT_SWATCHES: i32 = 9;
-#[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Default)]
 struct FinishStrip {
     pub active: *mut c_void,
     pub paint: *mut c_void,
@@ -736,14 +734,12 @@ struct FinishStrip {
     pub plan0: *mut c_void,
     pub restore: *mut c_void,
     pub recent: [*mut c_void; 9],
-    pub count: i32,
-    pub icons: *mut c_void,
-    pub hashes: [u64; 256],
-    pub stamp: u64,
-    pub next: u32,
-    pub used: bool,
-    pub uses: *mut Json,
-    pub revision: u64,
+    count: Cell<i32>,
+    icons: RefCell<Option<Rc<FinishImages>>>,
+    stamp: Cell<u64>,
+    used: Cell<bool>,
+    uses: RefCell<Option<Rc<json::Owned>>>,
+    revision: Cell<u64>,
 }
 const B_PREV_KEY: i32 = 40;
 const B_BACK: i32 = 41;
@@ -944,24 +940,182 @@ impl CatalogPane {
     }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct CatalogImages {
-    pub images: [*mut c_void; 2],
-    pub hashes: [u64; 256],
-    pub next: u32,
-    pub queue: [i32; 256],
-    pub pending: i32,
+/// The list views use LVS_SHAREIMAGELISTS. The panel retains one owner
+/// until the list is detached, and active drawing callbacks keep a clone.
+struct BrowserImages(std::ptr::NonNull<c_void>);
+
+impl BrowserImages {
+    fn new(side: i32, capacity: i32, grow: i32) -> Option<Self> {
+        if !(1..=112).contains(&side) || !(0..=PANEL_ROWS as i32).contains(&capacity) {
+            return None;
+        }
+        // SAFETY: supported sizes with independent 32-bit image storage.
+        std::ptr::NonNull::new(unsafe { ImageList_Create(side, side, 32, capacity, grow) })
+            .map(Self)
+    }
+
+    fn fixed(side: i32) -> Option<Self> {
+        let list = Self::new(side, CATALOG_ICONS, 1)?;
+        // SAFETY: this new list has not yet been shared with a control.
+        (unsafe { ImageList_SetImageCount(list.handle(), CATALOG_ICONS as u32) } != 0)
+            .then_some(list)
+    }
+
+    fn handle(&self) -> *mut c_void {
+        self.0.as_ptr()
+    }
+
+    fn add(&self, bitmap: &OwnedBitmap) -> Option<usize> {
+        // SAFETY: the list copies the unselected bitmap before returning.
+        usize::try_from(unsafe { ImageList_Add(self.handle(), bitmap.handle(), null_mut()) }).ok()
+    }
+
+    fn replace(&self, slot: usize, bitmap: &OwnedBitmap) -> bool {
+        if slot >= CATALOG_ICONS as usize {
+            return false;
+        }
+        // SAFETY: both the list and the bitmap are live on this thread.
+        unsafe { ImageList_Replace(self.handle(), slot as i32, bitmap.handle(), null_mut()) != 0 }
+    }
 }
-impl Default for CatalogImages {
+
+impl Drop for BrowserImages {
+    fn drop(&mut self) {
+        // SAFETY: the last owner releases the independent native list.
+        unsafe {
+            ImageList_Destroy(self.handle());
+        }
+    }
+}
+
+struct ThumbnailSlots {
+    hashes: [Option<u64>; CATALOG_ICONS as usize],
+    next: usize,
+}
+
+impl Default for ThumbnailSlots {
     fn default() -> Self {
         Self {
-            images: Default::default(),
-            hashes: [0; 256],
-            next: Default::default(),
-            queue: [0; 256],
-            pending: Default::default(),
+            hashes: [None; CATALOG_ICONS as usize],
+            next: 0,
         }
+    }
+}
+
+impl ThumbnailSlots {
+    fn lookup(&self, stamp: u64) -> Option<usize> {
+        self.hashes.iter().position(|&key| key == Some(stamp))
+    }
+
+    fn reserve(&mut self) -> usize {
+        let slot = self.next;
+        self.next = (self.next + 1) % self.hashes.len();
+        self.hashes[slot] = None;
+        slot
+    }
+}
+
+struct Thumbnails {
+    large: BrowserImages,
+    small: Option<BrowserImages>,
+    slots: RefCell<ThumbnailSlots>,
+}
+
+impl Thumbnails {
+    fn new(list: bool) -> Option<Rc<Self>> {
+        let large =
+            BrowserImages::fixed(thumbnail_px(if list { CATALOG_TILE } else { CATALOG_TREE }))?;
+        let small = if list {
+            Some(BrowserImages::fixed(thumbnail_px(CATALOG_SMALL))?)
+        } else {
+            None
+        };
+        Some(Rc::new(Self {
+            large,
+            small,
+            slots: RefCell::default(),
+        }))
+    }
+
+    fn insert(&self, stamp: u64, big: &OwnedBitmap, small: Option<&OwnedBitmap>) -> Option<i32> {
+        let slot = self.slots.borrow_mut().reserve();
+        if !self.large.replace(slot, big) {
+            return None;
+        }
+        if let Some(list) = &self.small {
+            if !list.replace(slot, small?) {
+                return None;
+            }
+        }
+        self.slots.borrow_mut().hashes[slot] = Some(stamp);
+        Some(slot as i32)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct ThumbnailRequest {
+    generation: u32,
+    row: i32,
+}
+
+#[derive(Default)]
+struct CatalogImages {
+    cache: Option<Rc<Thumbnails>>,
+    pending: std::collections::VecDeque<ThumbnailRequest>,
+}
+
+impl CatalogImages {
+    /// Return true only for the transition that needs to start the timer.
+    fn enqueue(&mut self, request: ThumbnailRequest) -> bool {
+        if !(0..PANEL_ROWS as i32).contains(&request.row)
+            || self.pending.len() >= CATALOG_ICONS as usize
+            || self.pending.contains(&request)
+        {
+            return false;
+        }
+        self.pending.push_back(request);
+        self.pending.len() == 1
+    }
+}
+
+struct FinishImages {
+    list: BrowserImages,
+    slots: RefCell<ThumbnailSlots>,
+}
+
+impl FinishImages {
+    fn new(side: i32) -> Option<Rc<Self>> {
+        Some(Rc::new(Self {
+            list: BrowserImages::new(side, 16, 16)?,
+            slots: RefCell::default(),
+        }))
+    }
+
+    fn clear(&self) {
+        // SAFETY: the strip owns this list. The special slot -1 clears it.
+        unsafe {
+            ImageList_Remove(self.list.handle(), -1);
+        }
+        self.slots.replace(ThumbnailSlots::default());
+    }
+
+    fn insert(&self, stamp: u64, bitmap: &OwnedBitmap) -> Option<i32> {
+        // SAFETY: the active paint callback retains this image list.
+        let count = unsafe { ImageList_GetImageCount(self.list.handle()) };
+        if count < 0 || count > CATALOG_ICONS {
+            return None;
+        }
+        let slot = if count < CATALOG_ICONS {
+            self.list.add(bitmap)?
+        } else {
+            let i = self.slots.borrow_mut().reserve();
+            if !self.list.replace(i, bitmap) {
+                return None;
+            }
+            i
+        };
+        *self.slots.borrow_mut().hashes.get_mut(slot)? = Some(stamp);
+        Some(slot as i32)
     }
 }
 
@@ -1007,8 +1161,8 @@ struct Browser {
     pub handles: Vec<*mut c_void>,
     pub ticket: u64,
     pub model: SpecPreview,
-    pub map: MaterialMap,
-    pub strip: *mut FinishStrip,
+    map: Option<Rc<BrowserMaterial>>,
+    strip: Option<Rc<FinishStrip>>,
     catalog: Option<Rc<CatalogPane>>,
     pub pictures: CatalogImages,
     pub child_list: *mut c_void,
@@ -1019,7 +1173,7 @@ struct Browser {
     pub tool_stamp: u64,
     pub fields: *mut Json,
     pub child_family: *mut Json,
-    pub child_icons: *mut c_void,
+    child_icons: Option<Rc<BrowserImages>>,
     pub child_dark: bool,
     pub child_tiles: bool,
     pub child_dpi: i32,
@@ -1150,20 +1304,7 @@ impl Drop for Browser {
             drop(self.frame);
             drop(self.walk);
             preview_dispose(&mut self.model);
-            free_material_map(&mut self.map);
             drop(self.fields);
-            for images in self.pictures.images.into_iter().chain([self.child_icons]) {
-                if !images.is_null() {
-                    ImageList_Destroy(images);
-                }
-            }
-            if !self.strip.is_null() {
-                drop((*self.strip).uses);
-                if !(*self.strip).icons.is_null() {
-                    ImageList_Destroy((*self.strip).icons);
-                }
-                free(self.strip.cast());
-            }
         }
     }
 }
@@ -1528,265 +1669,279 @@ fn thumbnail_px(size: i32) -> i32 {
     return fmin(112.0f64, ui_px(size) as f64) as i32;
 }
 
-unsafe fn clear_swatches(m: *mut FinishStrip) {
-    if m.is_null() {
-        return;
-    }
-    (*m).next = 0u32;
-    if !(*m).icons.is_null() {
-        ImageList_Remove((*m).icons, -1i32);
-    }
-    memset(
-        (&raw mut (*m).hashes as *mut u64) as *mut c_void,
-        0,
-        size_of::<[u64; 256]>(),
-    );
-}
+/// Material pixels are independent of the plan once prepared. A selection
+/// change may retire the preview while an earlier paint still uses it.
+struct BrowserMaterial(MaterialMap);
 
-unsafe fn swatch_bitmap(m: *mut Json, size: i32) -> *mut c_void {
-    let mut map: MaterialMap = MaterialMap::default();
-    let p: *mut Json = if find_id(
-        get(app().catalog.get(), c"customMaterials".as_ptr().cast_mut()),
-        id(m),
-    ) == m
-    {
-        app().catalog.get()
-    } else {
-        plan()
-    };
-    material_properties(&raw mut map, p, m);
-    material_pixels(&raw mut map, p, size, false);
-    let mut bi: tagBITMAPINFO = tagBITMAPINFO {
-        bmiHeader: tagBITMAPINFOHEADER {
-            biSize: (size_of::<tagBITMAPINFOHEADER>() as u32),
-            biWidth: size,
-            biHeight: -size,
-            biPlanes: 1u16,
-            biBitCount: 32u16,
-            biCompression: 0u32,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut pixels: *mut c_void = null_mut::<c_void>();
-    let bitmap: *mut c_void = CreateDIBSection(
-        null_mut::<c_void>(),
-        &raw mut bi,
-        0u32,
-        &raw mut pixels,
-        null_mut::<c_void>(),
-        0u32,
-    );
-    if !bitmap.is_null() && !pixels.is_null() {
-        let px: *mut u32 = pixels as *mut u32;
-        {
-            let mut y: i32 = 0;
-            while y < size {
-                {
-                    let mut x: i32 = 0;
-                    while x < size {
-                        {
-                            let c: u32 = texture_color(
-                                &raw mut map,
-                                v(
-                                    ((x as f64) + 0.5f64) / (size as f64),
-                                    ((y as f64) + 0.5f64) / (size as f64),
-                                ),
-                            );
-                            let opacity: f64 = (map.opacity * ((c >> 24) as f64)) / 255.0f64;
-                            let base: u32 = (if ((x / 5 + y / 5) & 1) != 0 {
-                                12632256
-                            } else {
-                                16053492
-                            }) as u32;
-                            (*px.offset((y * size + x) as isize)) =
-                                4278190080u32 | blend_color(base, c & 16777215u32, opacity);
-                        }
-                        x += 1;
-                    }
-                }
-                y += 1;
+impl BrowserMaterial {
+    /// # Safety
+    /// On the editor thread, the plan and definition must remain readable
+    /// until their current finish has been prepared.
+    unsafe fn prepare(plan: *mut Json, item: *mut Json, pixels: i32) -> Self {
+        let mut value = Self(MaterialMap::default());
+        // SAFETY: the new map alone owns its color and relief allocations.
+        unsafe {
+            material_properties(&mut value.0, plan, item);
+            material_pixels(&mut value.0, plan, pixels, false);
+        }
+        value.0.def = null_mut();
+        value
+    }
+
+    fn sample(&self) -> MaterialSample<'_> {
+        // SAFETY: the private map cannot be changed after preparation.
+        unsafe { MaterialSample::borrow(&self.0) }
+    }
+
+    unsafe fn paint(&self, dc: *mut c_void, mut rect: tagRECT) {
+        let map = &self.0;
+        // SAFETY: the caller supplies a live paint DC. The map owns a
+        // complete BGRA grid until GDI has finished the synchronous copy.
+        unsafe {
+            if self.sample().has_pixels() {
+                let mut info = tagBITMAPINFO {
+                    bmiHeader: tagBITMAPINFOHEADER {
+                        biSize: size_of::<tagBITMAPINFOHEADER>() as u32,
+                        biWidth: map.width,
+                        biHeight: -map.height,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                SetStretchBltMode(dc, 4);
+                StretchDIBits(
+                    dc,
+                    rect.left,
+                    rect.top,
+                    rect.right.saturating_sub(rect.left),
+                    rect.bottom.saturating_sub(rect.top),
+                    0,
+                    0,
+                    map.width,
+                    map.height,
+                    map.pixels.cast(),
+                    &raw mut info,
+                    0,
+                    13369376,
+                );
+            } else {
+                SetDCBrushColor(dc, swap_red_blue(map.color) & 0xffffff);
+                FillRect(dc, &raw mut rect, GetStockObject(18));
             }
         }
     }
-    free_material_map(&raw mut map);
-    return bitmap;
 }
 
-unsafe fn swatch_index(f: *mut FinishStrip, m: *mut Json) -> i32 {
-    if f.is_null() || (*f).icons.is_null() || m.is_null() {
-        return -2i32;
-    }
-    let stamp: u64 = json_stamp(0u64, m);
-    let n: i32 = ImageList_GetImageCount((*f).icons);
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            if (*f).hashes[i as usize] == stamp {
-                return i;
-            }
-            i += 1;
+impl Drop for BrowserMaterial {
+    fn drop(&mut self) {
+        // SAFETY: only prepare can populate the private map.
+        unsafe {
+            free_material_map(&mut self.0);
         }
     }
-    let bitmap: *mut c_void = swatch_bitmap(m, thumbnail_px(SWATCH_PIXELS));
-    let mut index: i32 = -2i32;
-    if !bitmap.is_null() {
-        if n < SWATCHES {
-            index = ImageList_Add((*f).icons, bitmap, null_mut::<c_void>());
+}
+
+fn swatch_pixels(sample: &MaterialSample<'_>, size: usize, pixels: &mut [u32]) -> bool {
+    if size == 0 || size.checked_mul(size) != Some(pixels.len()) {
+        return false;
+    }
+    for (y, row) in pixels.chunks_exact_mut(size).enumerate() {
+        for (x, pixel) in row.iter_mut().enumerate() {
+            let uv = v(
+                (x as f64 + 0.5) / size as f64,
+                (y as f64 + 0.5) / size as f64,
+            );
+            let color = sample.color(uv);
+            let opacity = sample.opacity * f64::from(color >> 24) / 255.;
+            let base = if (x / 5 + y / 5) & 1 != 0 {
+                0xc0c0c0
+            } else {
+                0xf4f4f4
+            };
+            *pixel = 0xff000000 | blend_color(base, color & 0xffffff, opacity);
+        }
+    }
+    true
+}
+
+unsafe fn swatch_bitmap(item: *mut Json, size: i32) -> Option<OwnedBitmap> {
+    if item.is_null() || !(1..=112).contains(&size) {
+        return None;
+    }
+    // SAFETY: the current plan and catalog remain live through material
+    // preparation. The independent sample no longer needs either of them.
+    let material = unsafe {
+        let user = PlanRef::from_raw(app().catalog.get()).field(c"customMaterials");
+        let in_catalog = user.find_id(PlanRef::from_raw(item).id()).as_ptr() == item;
+        let owner = if in_catalog {
+            app().catalog.get()
         } else {
-            let i: i32 = ({
-                let old = (*f).next;
-                (*f).next += 1;
-                old
-            } % (SWATCHES as u32)) as i32;
-            if ImageList_Replace((*f).icons, i, bitmap, null_mut::<c_void>()) != 0 {
-                index = i;
-            }
-        }
-        if index >= 0 {
-            (*f).hashes[index as usize] = stamp;
-        }
-        DeleteObject(bitmap);
+            plan()
+        };
+        BrowserMaterial::prepare(owner, item, size)
+    };
+    let mut surface = MemorySurface::dib(size, -size)?;
+    // SAFETY: no drawing code has seen the new surface.
+    let pixels = unsafe { surface.pixels_mut()? };
+    if !swatch_pixels(&material.sample(), size as usize, pixels) {
+        return None;
     }
-    return index;
+    Some(surface.finish())
+}
+
+unsafe fn swatch_index(images: &FinishImages, item: *mut Json) -> Option<i32> {
+    if item.is_null() {
+        return None;
+    }
+    // SAFETY: the incoming material belongs to a live catalog. Resolve its
+    // fingerprint before decoding, without holding a cache borrow.
+    let stamp = unsafe { json_stamp(0, item) };
+    if let Some(index) = images.slots.borrow().lookup(stamp) {
+        return Some(index as i32);
+    }
+    let bitmap = unsafe { swatch_bitmap(item, thumbnail_px(SWATCH_PIXELS))? };
+    images.insert(stamp, &bitmap)
+}
+
+struct StripSettings {
+    name: [u16; 512],
+    edit: bool,
+    copy: bool,
+    selected: bool,
+    paint: bool,
+    pick: bool,
+    scope: usize,
+    blend: bool,
+    can_blend: bool,
+    matching: bool,
+    recent: Vec<[u16; 512]>,
+}
+
+impl StripSettings {
+    /// # Safety
+    /// Read the active editor's materials without processing messages.
+    unsafe fn snapshot(prefs: PlanRef<'_>) -> Self {
+        let material = unsafe { PlanRef::from_raw(paint_current()) };
+        let paint = app().tool.get() == PAINT_TOOL;
+        let variant = app().variant.get();
+        let edit = paint && variant == PAINT_EDIT;
+        let scopes = [c"component", c"object", c"room", c"floor", c"plan"];
+        let key = prefs.text(if edit { c"adjustScope" } else { c"scope" });
+        let scope = scopes
+            .iter()
+            .position(|&name| name == key)
+            .unwrap_or(if edit { 4 } else { 0 });
+        let mut name = [0; 512];
+        let selected = !material.is_null();
+        write_wide(
+            &mut name,
+            if selected {
+                material.text(c"name")
+            } else {
+                c"Default finish"
+            },
+        );
+        let mut recent = Vec::new();
+        for i in 0..RECENT_SWATCHES {
+            let item = unsafe { PlanRef::from_raw(recent_finish(i)) };
+            if item.is_null() {
+                break;
+            }
+            let mut text = [0; 512];
+            write_wide(&mut text, item.text(c"name"));
+            recent.push(text);
+        }
+        let custom = unsafe { PlanRef::from_raw(plan()) }.field(c"customMaterials");
+        Self {
+            name,
+            selected,
+            edit,
+            paint: paint && variant == 0,
+            pick: paint && variant == PAINT_PICK,
+            copy: custom.find_id(material.id()).is_null(),
+            scope,
+            matching: prefs.option(c"match", true),
+            blend: prefs.flag(c"blend"),
+            can_blend: !edit && selected && material.text(c"texture").is_empty(),
+            recent,
+        }
+    }
 }
 
 unsafe fn update_strip(b: *mut Browser, force: bool) {
-    let f: *mut FinishStrip = (*b).strip;
-    if f.is_null() || app().prefs.get().is_null() {
+    let Some(f) = (unsafe { (*b).strip.clone() }) else {
+        return;
+    };
+    if app().prefs.get().is_null() {
         return;
     }
-    let prefs: *mut Json = get(app().prefs.get(), c"materials".as_ptr().cast_mut());
-    let stamp: u64 = json_stamp(0u64, prefs);
-    if !force && stamp == (*f).stamp {
-        return;
-    }
-    (*f).stamp = stamp;
-    let m: *mut Json = paint_current();
-    let mut name: [u16; 512] = [0; 512];
-    wide_source(
-        &mut name,
-        if !m.is_null() {
-            text(m, c"name".as_ptr().cast_mut())
-        } else {
-            c"Default finish".as_ptr().cast_mut()
-        },
-    );
-    SetWindowTextW((*f).active, &raw mut name as *mut u16);
-    SetWindowTextW(
-        (*f).paint,
-        if app().tool.get() == PAINT_TOOL && app().variant.get() == 0 {
-            wide_ptr!("Stop")
-        } else {
-            wide_ptr!("Paint")
-        },
-    );
-    SetWindowTextW(
-        (*f).pick,
-        if app().tool.get() == PAINT_TOOL && app().variant.get() == PAINT_PICK {
-            wide_ptr!("Picking")
-        } else {
-            wide_ptr!("Pick")
-        },
-    );
-    SetWindowTextW(
-        (*f).edit,
-        if !find_id(get(plan(), c"customMaterials".as_ptr().cast_mut()), id(m)).is_null() {
-            wide_ptr!("Edit...")
-        } else {
-            wide_ptr!("Copy...")
-        },
-    );
-    EnableWindow(
-        (*f).edit,
-        ((m != (null_mut::<c_void>() as *mut Json)) as i32),
-    );
-    SetWindowTextW(
-        (*f).restore,
-        if !m.is_null() {
-            wide_ptr!("Default")
-        } else {
-            wide_ptr!("Previous")
-        },
-    );
-    const SCOPES: [*mut i8; 5] = [
-        c"component".as_ptr().cast_mut(),
-        c"object".as_ptr().cast_mut(),
-        c"room".as_ptr().cast_mut(),
-        c"floor".as_ptr().cast_mut(),
-        c"plan".as_ptr().cast_mut(),
-    ];
-    let edit: bool = app().tool.get() == PAINT_TOOL && app().variant.get() == PAINT_EDIT;
-    let scope: *mut i8 = text(
-        prefs,
-        if (edit as i32) != 0 {
-            c"adjustScope".as_ptr().cast_mut()
-        } else {
-            c"scope".as_ptr().cast_mut()
-        },
-    );
-    let mut current: i32 = if (edit as i32) != 0 { 4 } else { 0 };
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-            if strcmp(scope, SCOPES[i as usize]) == 0 {
-                current = i;
-            }
-            i += 1;
+    // SAFETY: snapshot all labels and options before any button can
+    // dispatch a nested message that changes the current material.
+    let mut state = unsafe {
+        let prefs = PlanRef::from_raw(app().prefs.get()).field(c"materials");
+        let stamp = json_stamp(0, prefs.as_ptr().cast_mut());
+        if !force && stamp == f.stamp.get() {
+            return;
         }
-    }
-    SendMessageW((*f).scope, 334u32, current as u64, 0i64);
-    CheckDlgButton(
-        (*b).host,
-        B_MATCH,
-        (if (option(prefs, c"match".as_ptr().cast_mut(), true) as i32) != 0 {
-            1
-        } else {
-            0
-        }) as u32,
-    );
-    CheckDlgButton(
-        (*b).host,
-        B_BLEND,
-        (if (flag(prefs, c"blend".as_ptr().cast_mut()) as i32) != 0 {
-            1
-        } else {
-            0
-        }) as u32,
-    );
-    CheckDlgButton(
-        (*b).host,
-        B_ONLY,
-        (if ((*f).used as i32) != 0 { 1 } else { 0 }) as u32,
-    );
-    EnableWindow(
-        (*f).match_,
-        (!edit && (current == 1 || current == 2)) as i32,
-    );
-    EnableWindow(
-        (*f).blend,
-        (!edit && !m.is_null() && (*text(m, c"texture".as_ptr().cast_mut())) == 0) as i32,
-    );
-    let old: i32 = (*f).count;
-    (*f).count = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < RECENT_SWATCHES {
-            {
-                let item: *mut Json = recent_finish(i);
-                if item.is_null() {
-                    break 'cycle2;
-                }
-                write_wide(&mut name, PlanRef::from_raw(item).text(c"name"));
-                SetWindowTextW((*f).recent[i as usize], &raw mut name as *mut u16);
-                InvalidateRect((*f).recent[i as usize], null_mut::<tagRECT>(), 1);
-                (*f).count += 1;
-            }
-            i += 1;
+        f.stamp.set(stamp);
+        StripSettings::snapshot(prefs)
+    };
+    // SAFETY: these calls copy the local strings. The strip and browser
+    // stay pinned until this callback returns.
+    unsafe {
+        SetWindowTextW(f.active, state.name.as_mut_ptr());
+        SetWindowTextW(
+            f.paint,
+            if state.paint {
+                wide_ptr!("Stop")
+            } else {
+                wide_ptr!("Paint")
+            },
+        );
+        SetWindowTextW(
+            f.pick,
+            if state.pick {
+                wide_ptr!("Picking")
+            } else {
+                wide_ptr!("Pick")
+            },
+        );
+        SetWindowTextW(
+            f.edit,
+            if state.copy {
+                wide_ptr!("Copy...")
+            } else {
+                wide_ptr!("Edit...")
+            },
+        );
+        EnableWindow(f.edit, i32::from(state.selected));
+        SetWindowTextW(
+            f.restore,
+            if state.selected {
+                wide_ptr!("Default")
+            } else {
+                wide_ptr!("Previous")
+            },
+        );
+        SendMessageW(f.scope, 334, state.scope as u64, 0);
+        CheckDlgButton((*b).host, B_MATCH, u32::from(state.matching));
+        CheckDlgButton((*b).host, B_BLEND, u32::from(state.blend));
+        CheckDlgButton((*b).host, B_ONLY, u32::from(f.used.get()));
+        EnableWindow(
+            f.match_,
+            i32::from(!state.edit && matches!(state.scope, 1 | 2)),
+        );
+        EnableWindow(f.blend, i32::from(state.can_blend));
+        let old = f.count.replace(state.recent.len() as i32);
+        for (&control, label) in f.recent.iter().zip(&mut state.recent) {
+            SetWindowTextW(control, label.as_mut_ptr());
+            InvalidateRect(control, null_mut(), 1);
         }
-    }
-    if old != (*f).count {
-        size_browser(b);
+        if old != f.count.get() {
+            size_browser(b);
+        }
     }
 }
 
@@ -1914,7 +2069,7 @@ unsafe fn add_tree_row(
         t.hInsertAfter = -65534isize as *mut c_void;
         let item = &mut t.anon.item;
         item.mask = 1 | 4;
-        if !(*b).strip.is_null() || ((*b).catalog.is_none() && !(*b).pictures.images[0].is_null()) {
+        if (*b).strip.is_some() || ((*b).catalog.is_none() && (*b).pictures.cache.is_some()) {
             item.mask |= 2 | 32;
             item.iImage = if kind == NODE_ASSET { -1 } else { -2 };
             item.iSelectedImage = item.iImage;
@@ -2377,23 +2532,24 @@ unsafe fn catalog_rows(b: *mut Browser) {
         (*b).catalog_stamp = catalog_stamp(b);
         let pane = (*b).catalog.clone();
         if let Some(c) = &pane {
-            (*b).pictures.pending = 0;
+            (*b).pictures.pending.clear();
             KillTimer((*b).host, 3);
             c.invalidate();
             c.items.take();
             SendMessageW(c.list, 4096 + 9, 0, 0);
         }
-        let strip = (*b).strip;
-        let uses = if !strip.is_null() && (*strip).used {
-            if (*strip).uses.is_null() || (*strip).revision != (*b).revision {
-                drop((*strip).uses);
-                (*strip).uses = used_materials(plan());
-                (*strip).revision = (*b).revision;
+        let strip = (*b).strip.clone();
+        let assignments = if let Some(strip) = strip.as_ref().filter(|s| s.used.get()) {
+            if strip.uses.borrow().is_none() || strip.revision.get() != (*b).revision {
+                let current = json::Owned::take_root(used_materials(plan())).map(Rc::new);
+                strip.uses.replace(current);
+                strip.revision.set((*b).revision);
             }
-            Some(PlanRef::from_raw((*strip).uses))
+            strip.uses.borrow().clone()
         } else {
             None
         };
+        let uses = assignments.as_ref().map(|rows| rows.view());
         let saved = pane
             .as_ref()
             .map(|_| PlanRef::from_raw(catalog_prefs()).field(c"expanded"));
@@ -5879,31 +6035,25 @@ unsafe fn draw_cost(b: *mut Browser, draw: *mut tagNMTVCUSTOMDRAW) -> i64 {
     if (*d).dwDrawStage == 1u32 {
         return 32i64;
     }
-    let row = (*b).tagged_row((*d).lItemlParam).as_ptr().cast_mut();
-    if get(row, c"share".as_ptr().cast_mut()).is_null() {
-        return 0i64;
+    let row = (*b).tagged_row((*d).lItemlParam);
+    if row.field(c"share").is_null() {
+        return 0;
     }
+    let share = row.num(c"share");
     if (*d).dwDrawStage == ((65536 | 1) as u32) {
         return 16i64;
     }
     if (*d).dwDrawStage == ((65536 | 2) as u32) {
-        let mut line: tagRECT = tagRECT::default();
-        let mut client: tagRECT = tagRECT::default();
+        let mut client = tagRECT::default();
         GetClientRect((*b).tree, &raw mut client);
-        if {
-            (*(&raw mut line as *mut *mut c_void)) = (*d).dwItemSpec as *mut c_void;
-            (SendMessageW((*b).tree, (4352 + 4) as u32, 1u64, &raw mut line as i64) as i32)
-        } != 0
-        {
+        if let Some(mut line) = tree_item_rect((*b).tree, (*d).dwItemSpec as *mut c_void, true) {
             line.top = line.bottom - 3;
             line.right = client.right - 9;
             if line.right <= line.left {
                 return 0i64;
             }
             theme_fill((*d).hdc, &raw mut line, ui_colors().border);
-            line.right = line.left
-                + (round(((line.right - line.left) as f64) * num(row, c"share".as_ptr().cast_mut()))
-                    as i32);
+            line.right = line.left + (round(((line.right - line.left) as f64) * share) as i32);
             theme_fill((*d).hdc, &raw mut line, ui_colors().accent);
         }
     }
@@ -6146,10 +6296,7 @@ unsafe fn palette_update(b: *mut Browser) {
         (SendMessageW(list, (4096 + 9) as u32, 0u64, 0i64) as i32);
         (SendMessageW(list, (4096 + 3) as u32, 0u64, (null_mut::<c_void>() as i64)) as *mut c_void);
         (SendMessageW(list, (4096 + 3) as u32, 1u64, (null_mut::<c_void>() as i64)) as *mut c_void);
-        if !(*b).child_icons.is_null() {
-            ImageList_Destroy((*b).child_icons);
-        }
-        (*b).child_icons = null_mut::<c_void>();
+        (*b).child_icons = None;
         let style: i64 = GetWindowLongPtrW(list, -16i32);
         SetWindowLongPtrW(
             list,
@@ -6161,12 +6308,13 @@ unsafe fn palette_update(b: *mut Browser) {
                 96.0f64,
                 ui_px(if (tiles as i32) != 0 { 24 } else { 18 }) as f64,
             ) as i32;
-            (*b).child_icons = ImageList_Create(px, px, 32u32, count(kids), 1);
+            let icons = BrowserImages::new(px, count(kids), 1).map(Rc::new);
+            (*b).child_icons = icons.clone();
             (SendMessageW(
                 list,
                 (4096 + 3) as u32,
                 (if (tiles as i32) != 0 { 0 } else { 1 }) as u64,
-                (*b).child_icons as i64,
+                icons.as_ref().map_or(0, |list| list.handle() as i64),
             ) as *mut c_void);
             if tiles {
                 (SendMessageW(
@@ -6183,15 +6331,13 @@ unsafe fn palette_update(b: *mut Browser) {
                 while i < count(kids) {
                     {
                         let key: *mut i8 = str(at(kids, i));
-                        let icon: *mut c_void = action_bitmap(key, px, (*b).child_dark);
-                        let img: i32 = if !icon.is_null() && !(*b).child_icons.is_null() {
-                            ImageList_Add((*b).child_icons, icon, null_mut::<c_void>())
-                        } else {
-                            (-1i32)
-                        };
-                        if !icon.is_null() {
-                            DeleteObject(icon);
-                        }
+                        let img = icons
+                            .as_ref()
+                            .and_then(|list| {
+                                let bitmap = action_surface(key, px, (*b).child_dark)?.finish();
+                                list.add(&bitmap).map(|index| index as i32)
+                            })
+                            .unwrap_or(-1);
                         let mut label: [u16; 512] = [0; 512];
                         toolbar_child_info(
                             key,
@@ -6855,7 +7001,7 @@ unsafe fn free_preview(b: *mut Browser) {
         value
     };
     preview_dispose(&raw mut (*b).model);
-    free_material_map(&raw mut (*b).map);
+    (*b).map = None;
     (*b).model = SpecPreview::default();
     (*b).preview_mode = 0;
 }
@@ -7420,7 +7566,7 @@ unsafe fn catalog_results(b: *mut Browser) {
         (*b).generation = (*b).generation.wrapping_add(1);
         KillTimer((*b).host, 1);
         KillTimer((*b).host, 3);
-        (*b).pictures.pending = 0;
+        (*b).pictures.pending.clear();
         GetWindowTextW((*b).search, query.as_mut_ptr(), query.len() as i32);
         (*b).query = query;
         let folder = (*b).rows_view().find_id(fixed_cstr(&(*b).filter_path));
@@ -7496,117 +7642,95 @@ unsafe fn catalog_results(b: *mut Browser) {
     }
 }
 
-unsafe fn catalog_picture(
-    item: *mut Json,
-    source: i32,
-    size: i32,
-    large: *mut c_void,
-) -> *mut c_void {
-    if large.is_null() && source >= LIB_MATERIAL {
-        return swatch_bitmap(item, size);
-    }
-    let mut bi: tagBITMAPINFO = tagBITMAPINFO {
-        bmiHeader: tagBITMAPINFOHEADER {
-            biSize: (size_of::<tagBITMAPINFOHEADER>() as u32),
-            biWidth: size,
-            biHeight: -size,
-            biPlanes: 1u16,
-            biBitCount: 32u16,
-            biCompression: 0u32,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut bits: *mut c_void = null_mut::<c_void>();
-    let bmp: *mut c_void = CreateDIBSection(
-        null_mut::<c_void>(),
-        &raw mut bi,
-        0u32,
-        &raw mut bits,
-        null_mut::<c_void>(),
-        0u32,
-    );
-    let dc: *mut c_void = CreateCompatibleDC(null_mut::<c_void>());
-    let old: *mut c_void = if !dc.is_null() && !bmp.is_null() && !bits.is_null() {
-        SelectObject(dc, bmp)
-    } else {
-        null_mut::<c_void>()
-    };
-    if old.is_null() {
-        if !dc.is_null() {
-            DeleteDC(dc);
+#[derive(Default)]
+struct ThumbnailModel(SpecPreview);
+
+impl Drop for ThumbnailModel {
+    fn drop(&mut self) {
+        // SAFETY: the thumbnail is the sole owner of this temporary scene.
+        unsafe {
+            preview_dispose(&mut self.0);
         }
-        if !bmp.is_null() {
-            DeleteObject(bmp);
-        }
-        return null_mut::<c_void>();
     }
-    let mut r: tagRECT = tagRECT {
-        left: 0,
-        top: 0,
-        right: size,
-        bottom: size,
-    };
-    FillRect(dc, &raw mut r, GetStockObject(0));
-    if !large.is_null() {
-        let src: *mut c_void = CreateCompatibleDC(null_mut::<c_void>());
-        let previous: *mut c_void = if !src.is_null() {
-            SelectObject(src, large)
-        } else {
-            null_mut::<c_void>()
-        };
+}
+
+fn opaque_thumbnail(mut surface: MemorySurface) -> Option<OwnedBitmap> {
+    // SAFETY: the surface is now owned exclusively here. Its only drawing
+    // calls are synchronous and pixels_mut flushes GDI before access.
+    for color in unsafe { surface.pixels_mut()? } {
+        *color |= 0xff000000;
+    }
+    Some(surface.finish())
+}
+
+fn reduced_thumbnail(large: &OwnedBitmap, size: i32) -> Option<OwnedBitmap> {
+    if !(1..=112).contains(&size) {
+        return None;
+    }
+    let surface = MemorySurface::dib(size, -size)?;
+    let source = large.source()?;
+    let mut image = tagBITMAP::default();
+    // SAFETY: source retains the selected bitmap. Both private DCs and the
+    // output descriptor live until the last synchronous operation finishes.
+    unsafe {
+        let dc = surface.dc();
         SetStretchBltMode(dc, 4);
-        SetBrushOrgEx(dc, 0, 0, null_mut::<tagPOINT>());
-        let mut image: tagBITMAP = tagBITMAP::default();
-        let drawn: bool = (!previous.is_null()
-            && GetObjectW(
-                large,
-                (size_of::<tagBITMAP>() as i32),
-                &raw mut image as *mut c_void,
-            ) != 0
-            && StretchBlt(
+        SetBrushOrgEx(dc, 0, 0, null_mut());
+        if GetObjectW(
+            large.handle(),
+            size_of::<tagBITMAP>() as i32,
+            (&raw mut image).cast(),
+        ) == 0
+            || StretchBlt(
                 dc,
                 0,
                 0,
                 size,
                 size,
-                src,
+                source.dc(),
                 0,
                 0,
                 image.bmWidth,
                 image.bmHeight,
-                13369376u32,
-            ) != 0);
-        if !previous.is_null() {
-            SelectObject(src, previous);
-        }
-        if !src.is_null() {
-            DeleteDC(src);
-        }
-        if !drawn {
-            SelectObject(dc, old);
-            DeleteDC(dc);
-            DeleteObject(bmp);
-            return null_mut::<c_void>();
-        }
-    } else {
-        let mut preview: SpecPreview = SpecPreview::default();
-        if asset_model(&raw mut preview, item, source, source == LIB_STYLE, false) {
-            preview_paint(&raw mut preview, dc, r);
-        }
-        preview_dispose(&raw mut preview);
-    }
-    GdiFlush();
-    {
-        let mut i: i32 = 0;
-        while i < size * size {
-            *(bits as *mut u32).offset(i as isize) |= 4278190080u32;
-            i += 1;
+                13369376,
+            ) == 0
+        {
+            return None;
         }
     }
-    SelectObject(dc, old);
-    DeleteDC(dc);
-    return bmp;
+    opaque_thumbnail(surface)
+}
+
+unsafe fn catalog_picture(item: *mut Json, source: AssetSource, size: i32) -> Option<OwnedBitmap> {
+    if item.is_null() || !(1..=112).contains(&size) {
+        return None;
+    }
+    if !matches!(source, AssetSource::Object | AssetSource::Style) {
+        return unsafe { swatch_bitmap(item, size) };
+    }
+    let surface = MemorySurface::dib(size, -size)?;
+    let mut preview = ThumbnailModel::default();
+    let mut rect = tagRECT {
+        left: 0,
+        top: 0,
+        right: size,
+        bottom: size,
+    };
+    // SAFETY: only the independent scene is used for drawing. The item
+    // belongs to the current library during model preparation.
+    unsafe {
+        FillRect(surface.dc(), &raw mut rect, GetStockObject(0));
+        if asset_model(
+            &mut preview.0,
+            item,
+            source as i32,
+            source == AssetSource::Style,
+            false,
+        ) {
+            preview_paint(&mut preview.0, surface.dc(), rect);
+        }
+    }
+    opaque_thumbnail(surface)
 }
 
 unsafe fn catalog_row(c: &CatalogPane, index: i32) -> RowSnapshot {
@@ -7624,172 +7748,162 @@ unsafe fn catalog_row(c: &CatalogPane, index: i32) -> RowSnapshot {
 }
 
 unsafe fn catalog_image(b: *mut Browser, index: i32, render: bool) -> i32 {
-    let c: *mut CatalogImages = &raw mut (*b).pictures;
-    let snapshot = if let Some(pane) = (*b).catalog.clone() {
-        catalog_row(&pane, index)
-    } else {
-        RowSnapshot::copy((*b).rows_view().at(index))
+    // SAFETY: the callback retains the browser, and the returned row and
+    // cache have independent owners in case the control is rebuilt.
+    let (generation, cache, snapshot) = unsafe {
+        let generation = (*b).generation;
+        let Some(cache) = (*b).pictures.cache.clone() else {
+            return -2;
+        };
+        let snapshot = if let Some(pane) = (*b).catalog.clone() {
+            catalog_row(&pane, index)
+        } else {
+            RowSnapshot::copy((*b).rows_view().at(index))
+        };
+        (generation, cache, snapshot)
     };
-    let row = snapshot.raw();
-    if row.is_null()
-        || (*c).images[0].is_null()
-        || ((*b).catalog.is_some() && (*c).images[1].is_null())
-        || ((*b).catalog.is_none() && num(row, c"type".as_ptr().cast_mut()) != (NODE_ASSET as f64))
-    {
-        return -2i32;
+    let Some(record) = snapshot.0 else {
+        return -2;
+    };
+    let row = record.view();
+    if row.num(c"type") != f64::from(NODE_ASSET) {
+        return -2;
     }
-    let source: i32 = num(row, c"source".as_ptr().cast_mut()) as i32;
-    let mut stamp: u64 = json_stamp(0u64, get(row, c"id".as_ptr().cast_mut()));
-    if source >= LIB_CUSTOM {
-        stamp = json_stamp(stamp, asset_of(row));
-    }
-    {
-        let mut i: i32 = 0;
-        while i < CATALOG_ICONS {
-            if (*c).hashes[i as usize] == stamp {
-                return i;
-            }
-            i += 1;
+    let Some(source) = AssetSource::from_id(row.num(c"source") as i32) else {
+        return -2;
+    };
+    let current = |panel: &Browser| {
+        panel.generation == generation
+            && panel
+                .pictures
+                .cache
+                .as_ref()
+                .is_some_and(|active| Rc::ptr_eq(&cache, active))
+    };
+    // SAFETY: resolve the item after all list queries. The key belongs to
+    // the owning row snapshot and the catalog is read only in this scope.
+    let (stamp, item) = unsafe {
+        if !current(&*b) {
+            return -2;
         }
+        let mut stamp = json_stamp(0, row.field(c"id").as_ptr().cast_mut());
+        let item = read_catalogs(|catalogs| catalogs.resolve(row).as_ptr().cast_mut());
+        if matches!(source, AssetSource::Custom | AssetSource::User) {
+            stamp = json_stamp(stamp, item);
+        }
+        (stamp, item)
+    };
+    if let Some(i) = cache.slots.borrow().lookup(stamp) {
+        return i as i32;
     }
     if !render {
-        {
-            let mut i: i32 = 0;
-            while i < (*c).pending {
-                if (*c).queue[i as usize] == index {
-                    return -2i32;
-                }
-                i += 1;
+        let request = ThumbnailRequest {
+            generation,
+            row: index,
+        };
+        // SAFETY: queuing retains no editor or Windows pointers.
+        unsafe {
+            if (*b).pictures.enqueue(request) && SetTimer((*b).host, 3, 10, None) == 0 {
+                (*b).pictures.pending.clear();
             }
         }
-        if (*c).pending < CATALOG_ICONS {
-            (*c).queue[{
-                let old = (*c).pending;
-                (*c).pending += 1;
-                old
-            } as usize] = index;
-            if (*c).pending == 1 {
-                SetTimer((*b).host, 3u64, 10u32, None);
-            }
-        }
-        return -2i32;
+        return -2;
     }
-    let item: *mut Json = asset_of(row);
-    if item.is_null() {
-        return -2i32;
-    }
-    let big: *mut c_void = catalog_picture(
-        item,
-        source,
-        thumbnail_px(if (*b).catalog.is_some() {
-            CATALOG_TILE
-        } else {
-            CATALOG_TREE
-        }),
-        null_mut::<c_void>(),
-    );
-    let small: *mut c_void = if !big.is_null() && (*b).catalog.is_some() {
-        catalog_picture(item, source, thumbnail_px(CATALOG_SMALL), big)
+    let side = thumbnail_px(if cache.small.is_some() {
+        CATALOG_TILE
     } else {
-        null_mut::<c_void>()
+        CATALOG_TREE
+    });
+    // SAFETY: the item is used to create independent drawing data. No
+    // source pointers are used after rendering or a nested callback.
+    let Some(large) = (unsafe { catalog_picture(item, source, side) }) else {
+        return -2;
     };
-    let mut slot: i32 = ({
-        let old = (*c).next;
-        (*c).next += 1;
-        old
-    } % (CATALOG_ICONS as u32)) as i32;
-    (*c).hashes[slot as usize] = 0u64;
-    if (!big.is_null()
-        && ImageList_Replace((*c).images[0], slot, big, null_mut::<c_void>()) != 0
-        && ((*b).catalog.is_none()
-            || (!small.is_null()
-                && ImageList_Replace((*c).images[1], slot, small, null_mut::<c_void>()) != 0)))
-    {
-        (*c).hashes[slot as usize] = stamp;
-    } else {
-        slot = -2i32;
+    let small = cache
+        .small
+        .as_ref()
+        .and_then(|_| reduced_thumbnail(&large, thumbnail_px(CATALOG_SMALL)));
+    if !current(unsafe { &*b }) {
+        return -2;
     }
-    if !small.is_null() {
-        DeleteObject(small);
-    }
-    if !big.is_null() {
-        DeleteObject(big);
-    }
-    return slot;
+    cache.insert(stamp, &large, small.as_ref()).unwrap_or(-2)
 }
 
-/* Run expensive rendering only between input messages. Scrolling past a
-requested item removes it from the queue without creating a preview. */
+// TVM_GETITEMRECT takes a pointer-sized tree handle as input and writes a
+// RECT in its place. A RECT by itself need not have pointer alignment.
+#[repr(C)]
+union TreeItemRect {
+    handle: *mut c_void,
+    rect: tagRECT,
+}
 
-unsafe fn catalog_load_visible(b: *mut Browser) {
-    let c: *mut CatalogImages = &raw mut (*b).pictures;
-    let control: *mut c_void = if (*b).catalog.is_some() {
-        (*b).catalog_list()
-    } else {
-        (*b).tree
-    };
-    let mut client: tagRECT = tagRECT::default();
-    GetClientRect(control, &raw mut client);
-    'cycle1: while (*c).pending > 0 {
-        let index: i32 = (*c).queue[0];
-        memmove(
-            (&raw mut (*c).queue as *mut i32) as *mut c_void,
-            (&raw mut (*c).queue as *mut i32).offset(1isize) as *mut c_void,
-            (({
-                (*c).pending -= 1;
-                (*c).pending
-            } as usize)
-                * size_of::<i32>()),
-        );
-        let mut item: tagRECT = tagRECT::default();
-        let mut clip: tagRECT = tagRECT::default();
-        if !(*b).visible {
-            {
-                continue 'cycle1;
-            }
-        }
-        if (*b).catalog.is_some() {
-            if (!(*b).catalog.as_ref().is_some_and(|pane| pane.results.get())
-                || (SendMessageW(
-                    control,
-                    (4096 + 14) as u32,
-                    index as u64,
-                    (if !(&raw mut item).is_null() {
-                        {
-                            (*(&raw mut item)).left = 0;
-                            (&raw mut item as i64)
-                        }
-                    } else {
-                        ((null_mut::<c_void>() as *mut tagRECT) as i64)
-                    }),
-                ) as i32)
-                    == 0)
-            {
-                {
-                    continue 'cycle1;
-                }
-            }
-        } else if (index < 0 || index >= (*b).rows_view().count() || {
-            (*(&raw mut item as *mut *mut c_void)) = (*b).handle(index);
-            (SendMessageW(control, (4352 + 4) as u32, 0u64, &raw mut item as i64) as i32)
-        } == 0)
-        {
-            {
-                continue 'cycle1;
-            }
-        }
-        if IntersectRect(&raw mut clip, &raw mut client, &raw mut item) == 0 {
-            {
-                continue 'cycle1;
-            }
-        }
-        if catalog_image(b, index, true) >= 0 {
-            InvalidateRect(control, &raw mut clip, 0);
-        }
-        break 'cycle1;
+/// # Safety
+/// Supply the tree owned by this panel and a handle from that tree.
+unsafe fn tree_item_rect(
+    tree: *mut c_void,
+    handle: *mut c_void,
+    text_only: bool,
+) -> Option<tagRECT> {
+    if tree.is_null() || handle.is_null() {
+        return None;
     }
-    if (*c).pending == 0 {
-        KillTimer((*b).host, 3u64);
+    let mut item = TreeItemRect {
+        rect: tagRECT::default(),
+    };
+    item.handle = handle;
+    // SAFETY: the union has both the required alignment and size. Read the
+    // output member only if the synchronous control query succeeded.
+    unsafe {
+        if SendMessageW(tree, 4352 + 4, u64::from(text_only), &raw mut item as i64) == 0 {
+            return None;
+        }
+        Some(item.rect)
+    }
+}
+
+// Render at most one visible thumbnail per timer tick.
+unsafe fn catalog_load_visible(b: *mut Browser) {
+    // SAFETY: this timer runs on the panel thread. Keep only handles,
+    // checked positions and rectangles across control callbacks.
+    unsafe {
+        let pane = (*b).catalog.clone();
+        let control = pane.as_ref().map_or((*b).tree, |c| c.list);
+        let mut client = tagRECT::default();
+        GetClientRect(control, &raw mut client);
+        while let Some(request) = (*b).pictures.pending.pop_front() {
+            if !(*b).visible || (*b).generation != request.generation {
+                continue;
+            }
+            let index = request.row;
+            let mut item = if let Some(c) = &pane {
+                if !c.results.get() {
+                    continue;
+                }
+                let mut rect = tagRECT::default();
+                if SendMessageW(control, 4096 + 14, index as u64, &raw mut rect as i64) == 0 {
+                    continue;
+                }
+                rect
+            } else {
+                let Some(rect) = tree_item_rect(control, (*b).handle(index), false) else {
+                    continue;
+                };
+                rect
+            };
+            let mut clip = tagRECT::default();
+            if (*b).generation != request.generation
+                || IntersectRect(&raw mut clip, &raw mut client, &raw mut item) == 0
+            {
+                continue;
+            }
+            if catalog_image(b, index, true) >= 0 {
+                InvalidateRect(control, &raw mut clip, 0);
+            }
+            break;
+        }
+        if (*b).pictures.pending.is_empty() {
+            KillTimer((*b).host, 3);
+        }
     }
 }
 
@@ -7856,9 +7970,9 @@ unsafe fn populate(b: *mut Browser) {
     }
     (*b).filling = true;
     (*b).generation = (*b).generation.wrapping_add(1);
-    (*b).pictures.pending = 0;
+    (*b).pictures.pending.clear();
     KillTimer((*b).host, 3u64);
-    if !(*b).strip.is_null() {
+    if (*b).strip.is_some() {
         update_strip(b, true);
     }
     let expanded: *mut Json = node(OBJECT);
@@ -8403,8 +8517,7 @@ unsafe fn preview_selection(b: *mut Browser) {
                 } else {
                     plan()
                 };
-                material_properties(&raw mut (*b).map, p, item);
-                material_pixels(&raw mut (*b).map, p, 192, false);
+                (*b).map = Some(Rc::new(BrowserMaterial::prepare(p, item, 192)));
                 (*b).preview_mode = SHOW_TEXTURE;
             }
         } else {
@@ -8610,43 +8723,10 @@ unsafe fn draw_browser_preview(b: *mut Browser, dc: *mut c_void, mut r: tagRECT)
                     painted = preview_paint(&raw mut (*b).model, dc, r);
                 }
                 SHOW_TEXTURE => {
-                    let map: *mut MaterialMap = &raw mut (*b).map;
-                    if !(*map).pixels.is_null() {
-                        let mut info: tagBITMAPINFO = tagBITMAPINFO::default();
-                        info.bmiHeader.biSize = (size_of::<tagBITMAPINFOHEADER>() as u32);
-                        info.bmiHeader.biWidth = (*map).width;
-                        info.bmiHeader.biHeight = -(*map).height;
-                        info.bmiHeader.biPlanes = 1u16;
-                        info.bmiHeader.biBitCount = 32u16;
-                        SetStretchBltMode(dc, 4);
-                        let w: i32 = r.right - r.left;
-                        let h: i32 = r.bottom - r.top;
-                        StretchDIBits(
-                            dc,
-                            r.left,
-                            r.top,
-                            w,
-                            h,
-                            0,
-                            0,
-                            (*map).width,
-                            (*map).height,
-                            (*map).pixels as *mut c_void,
-                            &raw mut info,
-                            0u32,
-                            13369376u32,
-                        );
-                    } else {
-                        SetDCBrushColor(
-                            dc,
-                            ((((((((*map).color >> 16) & 255u32) as u8) as i32)
-                                | (((((((*map).color >> 8) & 255u32) as u8) as u16) as i32) << 8))
-                                as u32)
-                                | (((((*map).color & 255u32) as u8) as u32) << 16)),
-                        );
-                        FillRect(dc, &raw mut r, GetStockObject(18));
+                    if let Some(material) = (*b).map.clone() {
+                        material.paint(dc, r);
+                        painted = true;
                     }
-                    painted = true;
                     break 'cases1;
                 }
                 SHOW_VIEW => {
@@ -9673,48 +9753,43 @@ unsafe fn place_control(h: *mut c_void, x: i32, y: i32, w: i32, cy: i32, show: b
 }
 
 unsafe fn init_strip(b: *mut Browser) {
-    let f: *mut FinishStrip = {
-        let value = (resize(null_mut::<c_void>(), size_of::<FinishStrip>()) as *mut FinishStrip);
-        (*b).strip = value;
-        value
-    };
-    (*f) = zeroed::<FinishStrip>();
-    (*f).active = part(
+    let mut f = FinishStrip::default();
+    f.active = part(
         b,
         wide_ptr!("STATIC"),
         wide_ptr!(""),
         (((12 | 512) | 128) | 16384) as u32,
         B_ACTIVE,
     );
-    (*f).paint = part(
+    f.paint = part(
         b,
         wide_ptr!("BUTTON"),
         wide_ptr!("Paint"),
         (0 | 65536) as u32,
         B_PAINT,
     );
-    (*f).pick = part(
+    f.pick = part(
         b,
         wide_ptr!("BUTTON"),
         wide_ptr!("Pick"),
         (0 | 65536) as u32,
         B_PICK,
     );
-    (*f).edit = part(
+    f.edit = part(
         b,
         wide_ptr!("BUTTON"),
         wide_ptr!("Copy..."),
         (0 | 65536) as u32,
         B_COPY,
     );
-    (*f).restore = part(
+    f.restore = part(
         b,
         wide_ptr!("BUTTON"),
         wide_ptr!("Default"),
         (0 | 65536) as u32,
         B_DEFAULT,
     );
-    (*f).scope = part(
+    f.scope = part(
         b,
         wide_ptr!("COMBOBOX"),
         wide_ptr!(""),
@@ -9731,25 +9806,25 @@ unsafe fn init_strip(b: *mut Browser) {
     {
         let mut k: i32 = 0;
         while (k < ((size_of::<[*mut u16; 5]>() / size_of::<*mut u16>()) as i32)) {
-            SendMessageW((*f).scope, 323u32, 0u64, scopes[k as usize] as i64);
+            SendMessageW(f.scope, 323u32, 0u64, scopes[k as usize] as i64);
             k += 1;
         }
     }
-    (*f).only = part(
+    f.only = part(
         b,
         wide_ptr!("BUTTON"),
         wide_ptr!("In plan"),
         (3 | 65536) as u32,
         B_ONLY,
     );
-    (*f).match_ = part(
+    f.match_ = part(
         b,
         wide_ptr!("BUTTON"),
         wide_ptr!("Match only"),
         (3 | 65536) as u32,
         B_MATCH,
     );
-    (*f).blend = part(
+    f.blend = part(
         b,
         wide_ptr!("BUTTON"),
         wide_ptr!("Blend"),
@@ -9759,7 +9834,7 @@ unsafe fn init_strip(b: *mut Browser) {
     {
         let mut i: i32 = 0;
         while i < RECENT_SWATCHES {
-            (*f).recent[i as usize] = part(
+            f.recent[i as usize] = part(
                 b,
                 wide_ptr!("BUTTON"),
                 wide_ptr!(""),
@@ -9769,67 +9844,68 @@ unsafe fn init_strip(b: *mut Browser) {
             i += 1;
         }
     }
-    (*f).make = part(
+    f.make = part(
         b,
         wide_ptr!("BUTTON"),
         wide_ptr!("New..."),
         (0 | 65536) as u32,
         B_NEW,
     );
-    (*f).load = part(
+    f.load = part(
         b,
         wide_ptr!("BUTTON"),
         wide_ptr!("Import..."),
         (0 | 65536) as u32,
         B_IMPORT,
     );
-    (*f).plan0 = part(
+    f.plan0 = part(
         b,
         wide_ptr!("BUTTON"),
         wide_ptr!("Plan..."),
         (0 | 65536) as u32,
         B_PLAN,
     );
+    (*b).strip = Some(Rc::new(f));
     update_strip(b, true);
 }
 
-unsafe fn size_strip(f: *mut FinishStrip, w: i32, top: *mut i32, bottom: *mut i32) {
+unsafe fn size_strip(f: &FinishStrip, w: i32, top: &mut i32, bottom: &mut i32) {
     let h: i32 = (*bottom) - (*top);
     let room: bool = h >= 235 && w >= 160;
     let active: bool = (room as i32) != 0 && h >= 270;
     let wide0: bool = w >= 240;
     let mut y: i32 = *top;
     let j: i32 = (w - 6) / 3;
-    place_control((*f).active, 4, y, w - 71, 23, active);
-    place_control((*f).restore, w - 64, y, 68, 23, active);
+    place_control(f.active, 4, y, w - 71, 23, active);
+    place_control(f.restore, w - 64, y, 68, 23, active);
     if active {
         y += 26;
     }
-    place_control((*f).paint, 4, y, j, 25, room);
-    place_control((*f).pick, 7 + j, y, j, 25, room);
-    place_control((*f).edit, 10 + j * 2, y, w - 2 * j - 6, 25, room);
+    place_control(f.paint, 4, y, j, 25, room);
+    place_control(f.pick, 7 + j, y, j, 25, room);
+    place_control(f.edit, 10 + j * 2, y, w - 2 * j - 6, 25, room);
     if room {
         y += 28;
     }
-    place_control((*f).scope, 4, y, w - 72, 174, room);
-    place_control((*f).only, w - 64, y, 68, 24, room);
+    place_control(f.scope, 4, y, w - 72, 174, room);
+    place_control(f.only, w - 64, y, 68, 24, room);
     if room {
         y += 27;
     }
-    place_control((*f).match_, 4, y, w - 72, 23, room);
-    place_control((*f).blend, w - 64, y, 68, 23, room);
+    place_control(f.match_, 4, y, w - 72, 23, room);
+    place_control(f.blend, w - 64, y, 68, 23, room);
     if room {
         y += 26;
     }
     let n: i32 = if (active as i32) != 0 && h >= 325 {
-        (fmin((*f).count as f64, (w / 30) as f64) as i32)
+        (fmin(f.count.get() as f64, (w / 30) as f64) as i32)
     } else {
         0
     };
     {
         let mut i: i32 = 0;
         while i < RECENT_SWATCHES {
-            place_control((*f).recent[i as usize], 4 + 30 * i, y, 29, 29, i < n);
+            place_control(f.recent[i as usize], 4 + 30 * i, y, 29, 29, i < n);
             i += 1;
         }
     }
@@ -9841,12 +9917,12 @@ unsafe fn size_strip(f: *mut FinishStrip, w: i32, top: *mut i32, bottom: *mut i3
     if foot {
         *bottom -= 28;
     }
-    place_control((*f).make, 4, *bottom, j, 25, foot);
-    place_control((*f).load, 7 + j, *bottom, j, 25, foot);
-    place_control((*f).plan0, 10 + j * 2, *bottom, w - 2 * j - 6, 25, foot);
+    place_control(f.make, 4, *bottom, j, 25, foot);
+    place_control(f.load, 7 + j, *bottom, j, 25, foot);
+    place_control(f.plan0, 10 + j * 2, *bottom, w - 2 * j - 6, 25, foot);
     if room {
         SetWindowTextW(
-            (*f).pick,
+            f.pick,
             if app().variant.get() == PAINT_PICK && app().tool.get() == PAINT_TOOL {
                 wide_ptr!("Picking")
             } else {
@@ -9858,7 +9934,7 @@ unsafe fn size_strip(f: *mut FinishStrip, w: i32, top: *mut i32, bottom: *mut i3
             },
         );
         SetWindowTextW(
-            (*f).match_,
+            f.match_,
             if (wide0 as i32) != 0 {
                 wide_ptr!("Match clicked material")
             } else {
@@ -9879,18 +9955,20 @@ unsafe fn strip_command(b: *mut Browser, wp: u64) -> bool {
     if cmd != B_SCOPE && ((((wp >> 16) & 65535u64) as u16) as i32) != 0 {
         return true;
     }
-    let f: *mut FinishStrip = (*b).strip;
+    let Some(f) = (*b).strip.clone() else {
+        return false;
+    };
     'cases1: {
         match cmd {
             B_SCOPE => {
-                let i: i32 = SendMessageW((*f).scope, 327u32, 0u64, 0i64) as i32;
+                let i: i32 = SendMessageW(f.scope, 327u32, 0u64, 0i64) as i32;
                 if i >= 0 && i < 5 {
                     painter_command(MAT_COMPONENT + i);
                 }
                 break 'cases1;
             }
             B_ONLY => {
-                (*f).used = IsDlgButtonChecked((*b).host, B_ONLY) == 1u32;
+                f.used.set(IsDlgButtonChecked((*b).host, B_ONLY) == 1);
                 populate(b);
             }
             B_MATCH => {
@@ -9941,16 +10019,18 @@ unsafe fn strip_command(b: *mut Browser, wp: u64) -> bool {
 
 unsafe fn draw_swatch(b: *mut Browser, di: *mut tagDRAWITEMSTRUCT, i: i32) {
     let mut rect: tagRECT = (*di).rcItem;
-    let index: i32 = swatch_index((*b).strip, recent_finish(i));
-    if index >= 0 {
-        ImageList_Draw(
-            (*(*b).strip).icons,
-            index,
-            (*di).hDC,
-            rect.left + ui_px(1),
-            rect.top + ui_px(1),
-            0u32,
-        );
+    let images = (*b).strip.as_ref().and_then(|f| f.icons.borrow().clone());
+    if let Some(images) = images {
+        if let Some(index) = swatch_index(&images, recent_finish(i)) {
+            ImageList_Draw(
+                images.list.handle(),
+                index,
+                (*di).hDC,
+                rect.left + ui_px(1),
+                rect.top + ui_px(1),
+                0,
+            );
+        }
     }
     SetDCBrushColor(
         (*di).hDC,
@@ -10182,90 +10262,63 @@ unsafe extern "C" fn catalog_sash(
     }
 }
 
-unsafe fn thumbnail_list(size: i32) -> *mut c_void {
-    let mut images: *mut c_void = ImageList_Create(size, size, 32u32, CATALOG_ICONS, 1);
-    if !images.is_null() && ImageList_SetImageCount(images, CATALOG_ICONS as u32) == 0 {
-        ImageList_Destroy(images);
-        images = null_mut::<c_void>();
-    }
-    return images;
-}
-
 unsafe fn browser_scale(b: *mut Browser) {
-    if (*b).tree.is_null() || (*b).dpi == ui_dpi() {
-        return;
-    }
-    (*b).dpi = ui_dpi();
-    let mut height: i32 = if (*b).index == P_ESTIMATE { 26 } else { 22 };
-    if !(*b).strip.is_null() {
-        let f: *mut FinishStrip = (*b).strip;
-        let side: i32 = thumbnail_px(SWATCH_PIXELS);
-        let old: *mut c_void = (*f).icons;
-        (*f).icons = ImageList_Create(side, side, 32u32, 16, 16);
-        (SendMessageW((*b).tree, (4352 + 9) as u32, 0u64, (*f).icons as i64) as *mut c_void);
-        if !old.is_null() {
-            ImageList_Destroy(old);
+    // SAFETY: the browser is pinned by the caller. During replacement,
+    // retain the previous lists until the controls have detached them.
+    unsafe {
+        let dpi = ui_dpi();
+        let tree = (*b).tree;
+        if tree.is_null() || (*b).dpi == dpi {
+            return;
         }
-        clear_swatches(f);
-        height = SWATCH_PIXELS + 4;
-    }
-    if (*b).catalog.is_some() || (*b).index == P_LIBRARY || (*b).index == P_OPENINGS {
-        let c: *mut CatalogImages = &raw mut (*b).pictures;
-        (*c).pending = 0;
-        (*c).next = 0u32;
-        memset(
-            (&raw mut (*c).hashes as *mut u64) as *mut c_void,
-            0,
-            size_of::<[u64; 256]>(),
-        );
-        {
-            let mut i: i32 = 0;
-            while i < (if (*b).catalog.is_some() { 2 } else { 1 }) {
-                {
-                    let size: i32 = if (*b).catalog.is_some() {
-                        (if i != 0 { CATALOG_SMALL } else { CATALOG_TILE })
-                    } else {
-                        CATALOG_TREE
-                    };
-                    let old: *mut c_void = (*c).images[i as usize];
-                    (*c).images[i as usize] = thumbnail_list(thumbnail_px(size));
-                    if (*b).catalog.is_some() {
-                        (SendMessageW(
-                            (*b).catalog_list(),
-                            (4096 + 3) as u32,
-                            (if i != 0 { 1 } else { 0 }) as u64,
-                            (*c).images[i as usize] as i64,
-                        ) as *mut c_void);
-                    } else {
-                        (SendMessageW(
-                            (*b).tree,
-                            (4352 + 9) as u32,
-                            0u64,
-                            (*c).images[i as usize] as i64,
-                        ) as *mut c_void);
-                    }
-                    if !old.is_null() {
-                        ImageList_Destroy(old);
-                    }
+        (*b).dpi = dpi;
+        let mut height = if (*b).index == P_ESTIMATE { 26 } else { 22 };
+        if let Some(f) = (*b).strip.clone() {
+            let icons = FinishImages::new(thumbnail_px(SWATCH_PIXELS));
+            let previous = f.icons.replace(icons.clone());
+            SendMessageW(
+                tree,
+                4352 + 9,
+                0,
+                icons.as_ref().map_or(0, |icons| icons.list.handle() as i64),
+            );
+            std::mem::drop(previous);
+            height = SWATCH_PIXELS + 4;
+        }
+        let pane = (*b).catalog.clone();
+        if pane.is_some() || matches!((*b).index, P_LIBRARY | P_OPENINGS) {
+            let cache = Thumbnails::new(pane.is_some());
+            (*b).pictures.pending.clear();
+            let previous = std::mem::replace(&mut (*b).pictures.cache, cache.clone());
+            let big = cache.as_ref().map_or(0, |c| c.large.handle() as i64);
+            if let Some(c) = pane {
+                let small = cache
+                    .as_ref()
+                    .and_then(|c| c.small.as_ref())
+                    .map_or(0, |list| list.handle() as i64);
+                SendMessageW(c.list, 4096 + 3, 0, big);
+                let current = match (&(*b).pictures.cache, &cache) {
+                    (Some(active), Some(local)) => Rc::ptr_eq(active, local),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !current || (*b).dpi != dpi {
+                    return;
                 }
-                i += 1;
+                SendMessageW(c.list, 4096 + 3, 1, small);
+                let spacing = u32::from(ui_px(90) as u16) | (u32::from(ui_px(97) as u16) << 16);
+                SendMessageW(c.list, 4096 + 53, 0, i64::from(spacing));
+            } else {
+                SendMessageW(tree, 4352 + 9, 0, big);
+                height = CATALOG_TREE + 4;
+                SendMessageW(tree, 4352 + 7, ui_px(12) as u64, 0);
             }
+            std::mem::drop(previous);
         }
-        if (*b).catalog.is_some() {
-            (SendMessageW(
-                (*b).catalog_list(),
-                (4096 + 53) as u32,
-                0u64,
-                (((((((ui_px(90) as u64) & 65535u64) as u16) as u32)
-                    | (((((ui_px(97) as u64) & 65535u64) as u16) as u32) << 16))
-                    as i32) as i64),
-            ) as u32);
-        } else {
-            height = CATALOG_TREE + 4;
-            (SendMessageW((*b).tree, (4352 + 7) as u32, ui_px(12) as u64, 0i64) as i32);
+        if (*b).dpi == dpi {
+            SendMessageW(tree, 4352 + 27, ui_px(height) as u64, 0);
         }
     }
-    (SendMessageW((*b).tree, (4352 + 27) as u32, ui_px(height) as u64, 0i64) as i32);
 }
 
 unsafe fn catalog_init(b: *mut Browser) {
@@ -10555,8 +10608,8 @@ unsafe fn size_browser(b: *mut Browser) {
         place_control((*b).favorite, 7 + half, top, w - half - 3, 25, true);
         top += 29;
     }
-    if !(*b).strip.is_null() {
-        size_strip((*b).strip, w, &raw mut top, &raw mut bottom);
+    if let Some(f) = (*b).strip.clone() {
+        size_strip(&f, w, &mut top, &mut bottom);
     }
     let route: bool =
         ((*b).walk != (null_mut::<c_void>() as *mut Json) && (*b).preview_mode == SHOW_ROUTE);
@@ -11134,18 +11187,8 @@ unsafe fn catalog_message(b: *mut Browser, msg: u32, wp: u64, lp: i64, reply: *m
 
 unsafe fn tree_menu(b: *mut Browser, mut point0: tagPOINT) {
     if point0.x == (-1i32) && point0.y == (-1i32) {
-        let mut r: tagRECT = tagRECT::default();
-        let h: *mut c_void = (SendMessageW(
-            (*b).tree,
-            (4352 + 10) as u32,
-            9u64,
-            (null_mut::<c_void>() as i64),
-        ) as *mut c_void);
-        if !h.is_null() && {
-            (*(&raw mut r as *mut *mut c_void)) = h;
-            (SendMessageW((*b).tree, (4352 + 4) as u32, 1u64, &raw mut r as i64) as i32)
-        } != 0
-        {
+        let handle = SendMessageW((*b).tree, 4352 + 10, 9, 0) as *mut c_void;
+        if let Some(r) = tree_item_rect((*b).tree, handle, true) {
             point0 = tagPOINT {
                 x: r.left,
                 y: r.bottom,
@@ -11206,7 +11249,7 @@ unsafe extern "C" fn browser_proc(
         return 0i64;
     }
     if (msg == 43u32
-        && !(*b).strip.is_null()
+        && (*b).strip.is_some()
         && wp >= (B_RECENT as u64)
         && wp < ((B_RECENT + RECENT_SWATCHES) as u64))
     {
@@ -11294,7 +11337,7 @@ unsafe extern "C" fn browser_proc(
             }
             return 0i64;
         }
-        if !(*b).strip.is_null() && (strip_command(b, wp) as i32) != 0 {
+        if (*b).strip.is_some() && (strip_command(b, wp) as i32) != 0 {
             return 0i64;
         }
         'cases1: {
@@ -11411,7 +11454,7 @@ unsafe extern "C" fn browser_proc(
             }
             return 0i64;
         }
-        if (!(*b).strip.is_null() || ((*b).catalog.is_none() && !(*b).pictures.images[0].is_null()))
+        if ((*b).strip.is_some() || ((*b).catalog.is_none() && (*b).pictures.cache.is_some()))
             && (*n).code == (-452i32 as u32)
         {
             let item: *mut tagTVITEMW = &raw mut (*(lp as *mut tagTVDISPINFOW)).item;
@@ -11419,8 +11462,11 @@ unsafe extern "C" fn browser_proc(
                 return 0;
             };
             let row = (*b).rows_view().at(index as i32).as_ptr().cast_mut();
-            let i: i32 = if !(*b).strip.is_null() {
-                swatch_index((*b).strip, asset_of(row))
+            let i: i32 = if let Some(f) = (*b).strip.clone() {
+                let icons = f.icons.borrow().clone();
+                icons
+                    .and_then(|icons| swatch_index(&icons, asset_of(row)))
+                    .unwrap_or(-2)
             } else {
                 catalog_image(b, index as i32, false)
             };
@@ -11929,18 +11975,18 @@ pub unsafe extern "C" fn browser_refresh(index: i32, model: bool) {
         palette_update(b);
         return;
     }
-    if !(*b).strip.is_null() {
-        let f: *mut FinishStrip = (*b).strip;
+    if let Some(f) = (*b).strip.clone() {
         if model {
-            clear_swatches(f);
-            drop((*f).uses);
-            (*f).uses = null_mut::<Json>();
+            if let Some(icons) = f.icons.borrow().clone() {
+                icons.clear();
+            }
+            f.uses.take();
         }
         update_strip(
             b,
             (model as i32) != 0 || (changed0 as i32) != 0 || (tools as i32) != 0,
         );
-        if ((*f).used as i32) != 0 && ((model as i32) != 0 || (changed0 as i32) != 0) {
+        if f.used.get() && (model || changed0) {
             populate(b);
             return;
         }
@@ -12313,6 +12359,91 @@ mod catalog_tests {
         assert!(!in_folder(c"core/foos", c"core/foo", true));
         assert!(!in_folder(c"core/foo/bar", c"core/foo", false));
         assert!(in_folder(c"core/foo", c"core/foo", false));
+    }
+
+    #[test]
+    fn thumbnail_queue_is_bounded_and_ignores_duplicate_or_bad_rows() {
+        let mut images = CatalogImages::default();
+        let request = |row| ThumbnailRequest { generation: 8, row };
+        assert!(!images.enqueue(request(-1)));
+        assert!(!images.enqueue(request(PANEL_ROWS as i32)));
+        assert!(images.enqueue(request(0)));
+        assert!(!images.enqueue(request(0)));
+        for i in 1..=CATALOG_ICONS {
+            assert!(!images.enqueue(request(i)));
+        }
+        assert_eq!(images.pending.len(), CATALOG_ICONS as usize);
+        for i in 0..CATALOG_ICONS {
+            assert_eq!(images.pending.pop_front(), Some(request(i)));
+        }
+        assert!(images.enqueue(request(0)));
+        let mut slots = ThumbnailSlots::default();
+        assert_eq!(slots.lookup(0), None);
+        for i in 0..CATALOG_ICONS as usize * 6 {
+            let slot = slots.reserve();
+            assert_eq!(slot, i % CATALOG_ICONS as usize);
+            assert_eq!(slots.hashes[slot], None);
+            slots.hashes[slot] = Some(i as u64);
+        }
+        assert_eq!(slots.lookup(0), None);
+        assert_eq!(slots.lookup(CATALOG_ICONS as u64 * 5), Some(0));
+    }
+
+    #[test]
+    fn swatches_check_the_entire_output_and_preserve_the_checkerboard() {
+        let material = BrowserMaterial(MaterialMap {
+            color: 0x123456,
+            opacity: 0.,
+            ..Default::default()
+        });
+        let sample = material.sample();
+        let mut pixels = [0; 100];
+        assert!(!swatch_pixels(&sample, 0, &mut []));
+        assert!(!swatch_pixels(&sample, usize::MAX, &mut pixels));
+        assert!(!swatch_pixels(&sample, 10, &mut pixels[..99]));
+        assert_eq!(pixels, [0; 100]);
+        assert!(swatch_pixels(&sample, 10, &mut pixels));
+        assert_eq!(pixels[0], 0xfff4f4f4);
+        assert_eq!(pixels[5], 0xffc0c0c0);
+        assert_eq!(pixels[50], pixels[5]);
+        assert_eq!(pixels[99], pixels[0]);
+    }
+
+    #[test]
+    fn thumbnail_replacement_requires_both_bitmaps_and_releases_the_retired_cache() {
+        let mut surface = MemorySurface::dib(12, -12).unwrap();
+        // SAFETY: this private surface has never been selected for drawing elsewhere.
+        unsafe { surface.pixels_mut().unwrap() }.fill(0x204080);
+        let mut big = opaque_thumbnail(surface).unwrap();
+        let mut small = reduced_thumbnail(&big, 6).unwrap();
+        // SAFETY: the conversion finished and both bitmaps are unselected.
+        assert!(unsafe { small.pixels_mut().unwrap() }
+            .iter()
+            .all(|&pixel| pixel == 0xff204080));
+        assert!(unsafe { big.pixels_mut().unwrap() }
+            .iter()
+            .all(|&pixel| pixel == 0xff204080));
+        let list = Rc::new(Thumbnails {
+            large: BrowserImages::fixed(12).unwrap(),
+            small: Some(BrowserImages::fixed(6).unwrap()),
+            slots: RefCell::default(),
+        });
+        let weak = Rc::downgrade(&list);
+        let mut state = CatalogImages {
+            cache: Some(list.clone()),
+            ..Default::default()
+        };
+        assert!(list.insert(33, &big, None).is_none());
+        assert_eq!(list.slots.borrow().lookup(33), None);
+        let index = list.insert(33, &big, Some(&small)).unwrap();
+        assert_eq!(list.slots.borrow().lookup(33), Some(index as usize));
+        state.cache = None;
+        assert!(weak.upgrade().is_some());
+        std::mem::drop(list);
+        assert!(weak.upgrade().is_none());
+        assert!(reduced_thumbnail(&big, -1).is_none());
+        assert!(reduced_thumbnail(&big, 113).is_none());
+        assert!(BrowserImages::fixed(0).is_none());
     }
 
     #[test]
