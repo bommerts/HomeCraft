@@ -2662,482 +2662,462 @@ fn removed_walls_do_not_produce_region_previews() {
     assert!(region_vertices(plan.view(), drag, v(0., 0.), v(60., 40.)).is_none());
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct RegionEdit {
-    pub ui: Inspector,
-    pub wall: *mut Json,
-    pub previous: *mut Json,
-    pub faces: Faces,
-    pub profiles: Profiles,
-    pub anchor: f64,
-    pub area: [i8; 80],
-    pub length: [i8; 64],
-    pub facing: [i8; 384],
-}
-unsafe fn region_value_changed(v0: *mut Json, prior: *mut Json, field: *mut i8) -> bool {
-    return fabs(num(v0, field) - num(prior, field)) > 1e-07f64;
+const REGION_INPUTS: [&CStr; 5] = [c"s0", c"s1", c"y0", c"y1", c"_width"];
+
+fn region_middle(region: PlanRef<'_>) -> f64 {
+    (region.num(c"s0") + region.num(c"s1")) * 0.5
 }
 
-/* A whole face is attached to its bounding T-junctions, while a
-rectangle is measured from the start of its host wall. */
-
-unsafe fn resolve_region(edit: *mut RegionEdit, r: *mut Json) -> bool {
-    let prior: *mut Json = (*edit).previous;
-    let w: *mut Json = (*edit).wall;
-    let was: bool = flag(prior, c"full".as_ptr().cast_mut());
-    let full: bool = flag(r, c"full".as_ptr().cast_mut());
-    let other: bool = !is(
-        r,
-        c"side".as_ptr().cast_mut(),
-        text(prior, c"side".as_ptr().cast_mut()),
-    );
-    let len: f64 = length(vec(w));
+/// A whole face follows its bounding junctions. A partial rectangle is
+/// measured from the start of the wall and moves with its original width.
+fn resolve_region(
+    walls: PlanRef<'_>,
+    wall: PlanRef<'_>,
+    prior: PlanRef<'_>,
+    anchor: &mut f64,
+    mut next: PlanEdit<'_>,
+) -> bool {
+    let was = prior.flag(c"full");
+    let length = length(wall.direction());
     if !was {
-        (*edit).anchor = clamp(
-            (num(prior, c"s0".as_ptr().cast_mut()) + num(prior, c"s1".as_ptr().cast_mut()))
-                * 0.5f64,
-            0.0f64,
-            len,
-        );
+        *anchor = clamp(region_middle(prior), 0., length);
     }
-    if full {
-        if !was || (other as i32) != 0 {
-            extend_region(
-                PlanRef::from_raw(get(plan(), c"walls".as_ptr().cast_mut())),
-                PlanRef::from_raw(w),
-                &mut PlanEdit::from_raw(r),
-                (*edit).anchor,
-            );
-            setnum(r, c"y0".as_ptr().cast_mut(), 0.0f64);
-            setnum(
-                r,
-                c"y1".as_ptr().cast_mut(),
-                num(w, c"height".as_ptr().cast_mut()),
-            );
+    if next.view().flag(c"full") {
+        if !was || !next.view().is(c"side", prior.text(c"side")) {
+            extend_region(walls, wall, &mut next, *anchor);
+            next.set_number(c"y0", 0.);
+            next.set_number(c"y1", wall.num(c"height"));
         } else {
-            let mut bounds: [*mut i8; 4] = [
-                c"s0".as_ptr().cast_mut(),
-                c"s1".as_ptr().cast_mut(),
-                c"from".as_ptr().cast_mut(),
-                c"to".as_ptr().cast_mut(),
-            ];
-            {
-                let mut i: i32 = 0;
-                while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-                    {
-                        let key: *mut i8 = bounds[i as usize];
-                        if !get(prior, key).is_null() {
-                            put(r, key, copy(get(prior, key)));
-                        } else {
-                            unset(r, key);
-                        }
-                    }
-                    i += 1;
+            for key in [c"s0", c"s1", c"from", c"to"] {
+                if prior.has(key) {
+                    next.copy_field(prior, key);
+                } else {
+                    next.unset(key);
                 }
             }
         }
     } else {
         if was {
-            let spans = region_on_wall(
-                PlanRef::from_raw(plan()).field(c"walls"),
-                PlanRef::from_raw(w),
-                PlanRef::from_raw(prior),
-            );
-            setnum(
-                r,
-                c"s0".as_ptr().cast_mut(),
-                spans.first().map_or(0.0, |s| s.lo),
-            );
-            setnum(
-                r,
-                c"s1".as_ptr().cast_mut(),
-                spans.last().map_or(len, |s| s.hi),
-            );
-            setnum(r, c"y0".as_ptr().cast_mut(), 0.0f64);
-            setnum(
-                r,
-                c"y1".as_ptr().cast_mut(),
-                num(w, c"height".as_ptr().cast_mut()),
-            );
+            let spans = region_on_wall(walls, wall, prior);
+            next.set_number(c"s0", spans.first().map_or(0., |s| s.lo));
+            next.set_number(c"s1", spans.last().map_or(length, |s| s.hi));
+            next.set_number(c"y0", 0.);
+            next.set_number(c"y1", wall.num(c"height"));
         } else {
-            let end: bool = region_value_changed(r, prior, c"s1".as_ptr().cast_mut());
-            if !end
-                && ((region_value_changed(r, prior, c"s0".as_ptr().cast_mut()) as i32) != 0
-                    || (region_value_changed(r, prior, c"_width".as_ptr().cast_mut()) as i32) != 0)
-            {
-                setnum(
-                    r,
-                    c"s1".as_ptr().cast_mut(),
-                    num(r, c"s0".as_ptr().cast_mut()) + num(r, c"_width".as_ptr().cast_mut()),
-                );
+            let current = next.view();
+            let changed = |field: &CStr| (current.num(field) - prior.num(field)).abs() > 1e-7;
+            let end = (!changed(c"s1") && (changed(c"s0") || changed(c"_width")))
+                .then(|| current.num(c"s0") + current.num(c"_width"));
+            let top = current.num(c"y1");
+            let bottom = current.num(c"y0");
+            let lower = changed(c"y1") && top < bottom + 1.;
+            let raise = changed(c"y0") && bottom > top - 1.;
+            if let Some(end) = end {
+                next.set_number(c"s1", end);
             }
-            if ((region_value_changed(r, prior, c"y1".as_ptr().cast_mut()) as i32) != 0
-                && num(r, c"y1".as_ptr().cast_mut()) < num(r, c"y0".as_ptr().cast_mut()) + 1.0f64)
-            {
-                setnum(
-                    r,
-                    c"y0".as_ptr().cast_mut(),
-                    num(r, c"y1".as_ptr().cast_mut()) - 1.0f64,
-                );
-            } else if (region_value_changed(r, prior, c"y0".as_ptr().cast_mut()) as i32) != 0
-                && num(r, c"y0".as_ptr().cast_mut()) > num(r, c"y1".as_ptr().cast_mut()) - 1.0f64
-            {
-                setnum(
-                    r,
-                    c"y1".as_ptr().cast_mut(),
-                    num(r, c"y0".as_ptr().cast_mut()) + 1.0f64,
-                );
+            if lower {
+                next.set_number(c"y0", top - 1.);
+            } else if raise {
+                next.set_number(c"y1", bottom + 1.);
             }
         }
-        unset(r, c"from".as_ptr().cast_mut());
-        unset(r, c"to".as_ptr().cast_mut());
-        let th: f64 = num(w, c"thickness".as_ptr().cast_mut());
-        if num(r, c"s0".as_ptr().cast_mut()) < (-th) - 0.001f64
-            || num(r, c"s1".as_ptr().cast_mut()) > len + th + 0.001f64
-            || num(r, c"s1".as_ptr().cast_mut()) - num(r, c"s0".as_ptr().cast_mut()) < 0.5f64
-            || num(r, c"y0".as_ptr().cast_mut()) < 0.0f64
-            || num(r, c"y1".as_ptr().cast_mut()) > 10000.0f64
-            || num(r, c"y1".as_ptr().cast_mut()) - num(r, c"y0".as_ptr().cast_mut()) < 0.5f64
+        next.unset(c"from");
+        next.unset(c"to");
+        let thickness = wall.num(c"thickness");
+        let [start, end, bottom, top] =
+            [c"s0", c"s1", c"y0", c"y1"].map(|key| next.view().num(key));
+        if !(start >= -thickness - 0.001
+            && end <= length + thickness + 0.001
+            && end - start >= 0.5
+            && bottom >= 0.
+            && top <= 10000.
+            && top - bottom >= 0.5)
         {
             return false;
         }
     }
-    setnum(
-        r,
-        c"_width".as_ptr().cast_mut(),
-        num(r, c"s1".as_ptr().cast_mut()) - num(r, c"s0".as_ptr().cast_mut()),
-    );
-    return true;
+    let width = next.view().num(c"s1") - next.view().num(c"s0");
+    next.set_number(c"_width", width);
+    true
 }
 
-unsafe extern "C" fn region_changes(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
-    let e: *mut RegionEdit = context as *mut RegionEdit;
-    let w: *mut Json = (*e).wall;
-    let r: *mut Json = inspector_draft((*e).ui.target, changes);
-    let mut keys: [*mut i8; 5] = [
-        c"s0".as_ptr().cast_mut(),
-        c"s1".as_ptr().cast_mut(),
-        c"y0".as_ptr().cast_mut(),
-        c"y1".as_ptr().cast_mut(),
-        c"_width".as_ptr().cast_mut(),
-    ];
-    let ok: bool = resolve_region(e, r);
-    (*e).ui.validation_error = (if (ok as i32) != 0 {
-        null_mut::<u16>()
-    } else {
-        wide_ptr!("Keep the rectangle on the wall with end after start and top above bottom.")
-    });
-    if ok {
-        drop((*e).previous);
-        (*e).previous = r;
-        {
-            let mut k: i32 = 0;
-            while (k < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-                sync_inspector_field(h, (*e).ui.target, changes, r, keys[k as usize]);
-                k += 1;
-            }
-        }
-        let area: f64 = wall_region_area(
-            scene_library(),
-            plan(),
-            r,
-            &raw mut (*e).faces,
-            wall_profile((*e).profiles, w),
-        );
-        if units(plan()) >= MM {
-            snprintf(
-                &raw mut (*e).area as *mut i8,
-                size_of::<[i8; 80]>(),
-                c"%.2f m\xc2\xb2".as_ptr().cast_mut(),
-                area * 0.0254f64 * 0.0254f64,
-            );
+#[test]
+fn region_width_tracks_the_moving_start_but_respects_an_explicit_end() {
+    let walls = json::Owned::from_bytes(
+        br#"[{"id":"w","a":{"x":1},"b":{"x":201},"thickness":6,"height":96}]"#,
+    )
+    .unwrap();
+    let rect =
+        json::Owned::from_bytes(br#"{"s0":20,"s1":120,"_width":100,"y0":1,"y1":90}"#).unwrap();
+    let mut anchor = 0.;
+    let mut check = |next: &mut json::Owned| {
+        resolve_region(
+            walls.view(),
+            walls.view().at(0),
+            rect.view(),
+            &mut anchor,
+            next.edit(),
+        )
+    };
+    let mut draft = rect.view().duplicate().unwrap();
+    draft.edit().set_number(c"s0", 60.);
+    assert!(check(&mut draft));
+    assert_eq!(draft.view().num(c"s1"), 160.);
+    draft.edit().set_number(c"s1", 166.);
+    assert!(check(&mut draft));
+    assert_eq!(draft.view().num(c"_width"), 106.);
+    draft.edit().set_number(c"s1", 207.);
+    assert!(!check(&mut draft));
+    assert_eq!(anchor, 70.);
+    assert_eq!(rect.view().num(c"s1"), 120.);
+}
+
+#[derive(Clone)]
+struct RegionReadout {
+    area: CString,
+    facing: CString,
+}
+
+impl RegionReadout {
+    /// # Safety
+    /// The library must stay available to the 3D clipping routine. Build
+    /// and release the entire detected graph before dispatching any message.
+    unsafe fn measure(
+        library: Library,
+        drawing: PlanRef<'_>,
+        wall: PlanRef<'_>,
+        region: PlanRef<'_>,
+    ) -> Self {
+        let level = wall.text(c"levelId");
+        let mut graph = DetectedFaces::new(drawing, level);
+        let faces = graph.as_ptr_for_read();
+        let rises = drawing
+            .field(c"levels")
+            .id_index(level)
+            .map(|index| unsafe { WallRises::build(library, drawing, index, faces) })
+            .unwrap_or_default();
+        let area =
+            unsafe { visible_region_area(library, drawing, region, faces, rises.for_wall(wall)) };
+        let text = if plan_units(drawing) >= MM {
+            format!("{:.2} m\u{b2}", area * 0.0254 * 0.0254)
         } else {
-            snprintf(
-                &raw mut (*e).area as *mut i8,
-                size_of::<[i8; 80]>(),
-                c"%.1f sq ft".as_ptr().cast_mut(),
-                area / 144.0f64,
-            );
-        }
-        let mid: f64 =
-            (num(r, c"s0".as_ptr().cast_mut()) + num(r, c"s1".as_ptr().cast_mut())) * 0.5f64;
-        let side: i32 = side_room(
-            &raw mut (*e).faces,
-            w,
-            is(r, c"side".as_ptr().cast_mut(), c"left".as_ptr().cast_mut()),
-            along(w, mid),
-        );
-        let name: *mut i8 = if side >= 0 {
-            text(
-                (*(*e).faces.room.offset(side as isize)).tag,
-                c"name".as_ptr().cast_mut(),
-            )
-        } else {
-            c"".as_ptr().cast_mut()
+            format!("{:.1} sq ft", area / 144.)
         };
-        snprintf(
-            &raw mut (*e).facing as *mut i8,
-            size_of::<[i8; 384]>(),
-            c"Facing %s".as_ptr().cast_mut(),
-            (if side < 0 {
-                c"outside".as_ptr().cast_mut()
-            } else {
-                (if (*name as i32) != 0 {
-                    name
+        let side = nearest_room(
+            graph.edges(),
+            wall.as_ptr().cast_mut(),
+            region.is(c"side", c"left"),
+            wall.along(region_middle(region)),
+        );
+        let name = match FaceView::detected(&graph).room(side) {
+            None => c"outside",
+            Some(room) => {
+                let name = drawing
+                    .field(c"roomTags")
+                    .resolve_child(room.tag)
+                    .text(c"name");
+                if name.is_empty() {
+                    c"the room"
                 } else {
-                    c"the room".as_ptr().cast_mut()
-                })
-            }),
-        );
-    } else {
-        (*e).area[0] = 0 as i8;
-        drop(r);
-    }
-    {
-        let mut k: i32 = 0;
-        while (k < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-            enable_inspector_field(
-                h,
-                keys[k as usize],
-                !flag((*e).previous, c"full".as_ptr().cast_mut()),
-            );
-            k += 1;
+                    name
+                }
+            }
+        };
+        Self {
+            area: CString::new(text).unwrap_or_default(),
+            facing: bounded_label(&[c"Facing ", name], 383),
         }
     }
-    refresh_inspector_field(h, c"_area".as_ptr().cast_mut());
-    refresh_inspector_field(h, c"_facing".as_ptr().cast_mut());
 }
 
-unsafe fn edit_region(o: *mut Json) {
-    let p: *mut Json = plan();
-    let w: *mut Json = host(p, o);
-    if !carries_region(w) {
+struct RegionProgress {
+    previous: Rc<json::Owned>,
+    anchor: f64,
+    readout: Option<RegionReadout>,
+}
+
+struct RegionEditor {
+    initial: json::Owned,
+    host: DrawingRow,
+    source: DrawingRow,
+    progress: RefCell<RegionProgress>,
+}
+
+impl RegionEditor {
+    fn wall<'a>(&self, drawing: PlanRef<'a>) -> Option<PlanRef<'a>> {
+        let index = self.host.locate(drawing)?;
+        self.source.locate(drawing)?;
+        Some(drawing.field(c"walls").at(index))
+    }
+
+    /// # Safety
+    /// The editor owns the scene library through this measurement.
+    unsafe fn refresh(
+        &self,
+        drawing: PlanRef<'_>,
+        mut next: json::Owned,
+    ) -> Option<(Rc<json::Owned>, RegionReadout)> {
+        let wall = self.wall(drawing)?;
+        let mut state = self.progress.try_borrow_mut().ok()?;
+        let prior = state.previous.clone();
+        if !resolve_region(
+            drawing.field(c"walls"),
+            wall,
+            prior.view(),
+            &mut state.anchor,
+            next.edit(),
+        ) {
+            return None;
+        }
+        if state.readout.is_none() || !same_data(prior.view(), next.view()) {
+            state.readout = Some(unsafe {
+                RegionReadout::measure(scene_library(), drawing, wall, next.view())
+            });
+        }
+        state.previous = Rc::new(next);
+        Some((state.previous.clone(), state.readout.clone()?))
+    }
+}
+
+/// # Safety
+/// Run on the registered editor thread. The changes address serves
+/// only to verify the current inspector and never outlives the callback.
+unsafe extern "C" fn region_changes(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
+    let Some(editor) = InspectorContext::<RegionEditor>::lookup(context) else {
         return;
-    }
-    let mats: *mut Json = finish_choices(null_mut::<i8>(), null_mut::<i8>());
-    let values: *mut Json = copy(o);
-    let mut key: [i8; 768] = [0; 768];
-    snprintf(
-        &raw mut key as *mut i8,
-        size_of::<[i8; 768]>(),
-        c"%s:face".as_ptr().cast_mut(),
-        id(o),
-    );
-    let material: *mut i8 = text(
-        get(p, c"materials".as_ptr().cast_mut()),
-        &raw mut key as *mut i8,
-    );
-    setstr(
-        values,
-        c"material".as_ptr().cast_mut(),
-        if (*material as i32) != 0 {
-            material
-        } else {
-            c"stone-ledgestone".as_ptr().cast_mut()
-        },
-    );
-    let len: f64 = length(vec(w));
-    let th: f64 = num(w, c"thickness".as_ptr().cast_mut());
-    setnum(
-        values,
-        c"_width".as_ptr().cast_mut(),
-        fabs(num(o, c"s1".as_ptr().cast_mut()) - num(o, c"s0".as_ptr().cast_mut())),
-    );
-    let mut edit: RegionEdit = RegionEdit {
-        wall: w,
-        previous: copy(values),
-        anchor: (num(o, c"s0".as_ptr().cast_mut()) + num(o, c"s1".as_ptr().cast_mut())) * 0.5f64,
-        ..zeroed()
     };
-    plan_length(&raw mut edit.length as *mut i8, len, p);
-    if !visiting_specs() {
-        edit.faces = detect(p, text(w, c"levelId".as_ptr().cast_mut()));
-        let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < count(levels) {
-                if is(w, c"levelId".as_ptr().cast_mut(), id(at(levels, i))) {
-                    edit.profiles = build_wall_profiles(scene_library(), p, i, &raw mut edit.faces);
-                    break 'cycle1;
-                }
-                i += 1;
-            }
+    let Some(update) = InspectorUpdate::for_edit(h, changes, context) else {
+        return;
+    };
+    let initial = editor.initial.view();
+    let Some(next) = update.draft(initial) else {
+        return;
+    };
+    let result = unsafe { editor.refresh(PlanRef::from_raw(plan()), next) };
+    let enabled = !editor.progress.borrow().previous.view().flag(c"full");
+    if let Some((values, labels)) = result {
+        update.validation(None);
+        for key in REGION_INPUTS {
+            update.sync(initial, values.view(), key);
         }
+        update.readout(c"_area", &labels.area);
+        update.readout(c"_facing", &labels.facing);
+    } else {
+        update.validation(Some(wide_str!(
+            "Keep the rectangle on the wall with end after start and top above bottom."
+        )));
+        update.readout(c"_area", c"");
+        update.refresh(c"_facing");
     }
-    let mut f: [Setting; 12] = [
-        Setting {
-            page: wide_ptr!("Region"),
-            path: c"full".as_ptr().cast_mut(),
-            label: wide_ptr!("Whole face"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Region"),
-            path: c"side".as_ptr().cast_mut(),
-            label: wide_ptr!("Wall side"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"left=Left|right=Right".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Region"),
-            path: c"s0".as_ptr().cast_mut(),
-            label: wide_ptr!("Start"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -th,
-            max: len + th,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Region"),
-            path: c"s1".as_ptr().cast_mut(),
-            label: wide_ptr!("End"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -th,
-            max: len + th,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Region"),
-            path: c"y0".as_ptr().cast_mut(),
-            label: wide_ptr!("Bottom"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 9999.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Region"),
-            path: c"y1".as_ptr().cast_mut(),
-            label: wide_ptr!("Top"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: 1.0f64,
-            max: 10000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Region"),
-            path: c"material".as_ptr().cast_mut(),
-            label: wide_ptr!("Material"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: mats,
-        },
-        Setting {
-            page: wide_ptr!("Region"),
-            path: c"_width".as_ptr().cast_mut(),
-            label: wide_ptr!("Width"),
-            type_: POSITIVE,
-            initial: 0.0f64,
-            min: 1.0f64,
-            max: len + 2.0f64 * th,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Region"),
-            path: c"_area".as_ptr().cast_mut(),
-            label: wide_ptr!("Area"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut edit.area as *mut i8,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Wall"),
-            path: c"_wall".as_ptr().cast_mut(),
-            label: wide_ptr!("Wall length"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut edit.length as *mut i8,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Wall"),
-            path: c"_facing".as_ptr().cast_mut(),
-            label: wide_ptr!("Selected side"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut edit.facing as *mut i8,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Wall"),
-            path: c"_openings".as_ptr().cast_mut(),
-            label: wide_ptr!("Area"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"Excludes doors, windows and intersecting walls."
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-    ];
-    edit.ui = Inspector {
-        title: wide_ptr!("Wall Material Region"),
-        target: values,
-        fields: &raw mut f as *mut Setting,
-        count: ((size_of::<[Setting; 12]>() / size_of::<Setting>()) as i32),
-        ..Default::default()
-    };
-    edit.ui.context = &raw mut edit as *mut c_void;
-    edit.ui.on_edit = Some(region_changes);
-    if inspect_settings(&raw mut edit.ui) {
-        let next: *mut Json = if (visiting_specs() as i32) != 0 {
-            values
-        } else {
-            edit.previous
-        };
-        let ok: bool = !visiting_specs() || (resolve_region(&raw mut edit, values) as i32) != 0;
-        if ok {
-            if is(
-                next,
-                c"material".as_ptr().cast_mut(),
-                c"stone-ledgestone".as_ptr().cast_mut(),
-            ) {
-                unset(
-                    get(p, c"materials".as_ptr().cast_mut()),
-                    &raw mut key as *mut i8,
-                );
+    for key in REGION_INPUTS {
+        update.enable(key, enabled);
+    }
+}
+
+fn region_fields(plan: PlanRef<'_>, wall: PlanRef<'_>, mats: InspectorChoices) -> InspectorFields {
+    let len = length(wall.direction());
+    let th = wall.num(c"thickness");
+    let label = CString::new(plan_length_text(plan, len).as_bytes()).unwrap_or_default();
+    let mut fields = InspectorFields::default();
+    fields.add(
+        wide_str!("Region"),
+        c"full",
+        wide_str!("Whole face"),
+        CHECK_BOX,
+    );
+    fields
+        .add(wide_str!("Region"), c"side", wide_str!("Wall side"), CHOICE)
+        .options(c"left=Left|right=Right");
+    fields
+        .add(wide_str!("Region"), c"s0", wide_str!("Start"), DISTANCE)
+        .range(0., -th, len + th);
+    fields
+        .add(wide_str!("Region"), c"s1", wide_str!("End"), DISTANCE)
+        .range(0., -th, len + th);
+    fields
+        .add(wide_str!("Region"), c"y0", wide_str!("Bottom"), DISTANCE)
+        .range(0., 0., 9999.);
+    fields
+        .add(wide_str!("Region"), c"y1", wide_str!("Top"), DISTANCE)
+        .range(0., 1., 10000.);
+    fields
+        .add(
+            wide_str!("Region"),
+            c"material",
+            wide_str!("Material"),
+            CHOICE,
+        )
+        .shared_items(&mats);
+    fields
+        .add(wide_str!("Region"), c"_width", wide_str!("Width"), POSITIVE)
+        .range(0., 1., len + 2. * th);
+    fields
+        .add(wide_str!("Region"), c"_area", wide_str!("Area"), READ_FIELD)
+        .options(c"");
+    fields
+        .add(
+            wide_str!("Wall"),
+            c"_wall",
+            wide_str!("Wall length"),
+            READ_FIELD,
+        )
+        .options(&label);
+    fields
+        .add(
+            wide_str!("Wall"),
+            c"_facing",
+            wide_str!("Selected side"),
+            READ_FIELD,
+        )
+        .options(c"");
+    fields
+        .add(
+            wide_str!("Wall"),
+            c"_openings",
+            wide_str!("Area"),
+            READ_FIELD,
+        )
+        .options(c"Excludes doors, windows and intersecting walls.");
+    fields
+}
+
+struct RegionForm {
+    editor: Rc<RegionEditor>,
+    fields: InspectorFields,
+    stamp: Option<u64>,
+    material_key: CString,
+}
+
+impl RegionForm {
+    fn prepare(
+        library: PlanRef<'_>,
+        catalog: PlanRef<'_>,
+        plan: PlanRef<'_>,
+        identity: *mut Json,
+    ) -> Option<Self> {
+        let source = DrawingRow::capture(plan, c"wallRegions", identity)?;
+        let region = plan.field(c"wallRegions").resolve_child(identity);
+        let wall = plan.field(c"walls").find_id(region.text(c"wallId"));
+        if !is_region_wall(wall) {
+            return None;
+        }
+        let host = DrawingRow::capture(plan, c"walls", wall.as_ptr().cast_mut())?;
+        let material_key = bounded_label(&[region.id(), c":face"], 767);
+        let material = plan.field(c"materials").text(&material_key);
+        let mut initial = region.duplicate()?;
+        initial.edit().set_text(
+            c"material",
+            if material.is_empty() {
+                c"stone-ledgestone"
             } else {
-                setstr(
-                    ensure(p, c"materials".as_ptr().cast_mut(), OBJECT),
-                    &raw mut key as *mut i8,
-                    text(next, c"material".as_ptr().cast_mut()),
-                );
-            }
-            unset(next, c"material".as_ptr().cast_mut());
-            unset(next, c"_width".as_ptr().cast_mut());
-            unset(o, c"from".as_ptr().cast_mut());
-            unset(o, c"to".as_ptr().cast_mut());
-            merge_fields(o, next);
-        }
-        changed(ok);
+                material
+            },
+        );
+        initial
+            .edit()
+            .set_number(c"_width", (region.num(c"s1") - region.num(c"s0")).abs());
+        let progress = RefCell::new(RegionProgress {
+            previous: Rc::new(initial.view().duplicate()?),
+            anchor: region_middle(region),
+            readout: None,
+        });
+        let fields = region_fields(plan, wall, finish_picker(library, catalog, plan));
+        let editor = Rc::new(RegionEditor {
+            initial,
+            host,
+            source,
+            progress,
+        });
+        let stamp = (!visiting_specs()).then(|| plan.stamp(0));
+        Some(Self {
+            editor,
+            fields,
+            stamp,
+            material_key,
+        })
     }
-    free(edit.profiles.items as *mut c_void);
-    free_faces(&raw mut edit.faces);
-    drop(edit.previous);
-    drop(values);
-    release_finish_choices(mats);
+
+    /// # Safety
+    /// Show the inspector on the editor thread. The ticket owns the
+    /// callback context even if a nested window closes its parent.
+    unsafe fn show(&mut self) -> Option<json::Owned> {
+        let mut values = self.editor.initial.view().duplicate()?;
+        let context = InspectorContext::register(self.editor.clone())?;
+        let options = Inspector {
+            context: context.token(),
+            on_edit: Some(region_changes),
+            ..Inspector::default()
+        };
+        if unsafe {
+            self.fields
+                .edit_using(wide_str!("Wall Material Region"), &mut values, options)
+        } {
+            Some(values)
+        } else {
+            None
+        }
+    }
+
+    fn apply(self, mut drawing: PlanEdit<'_>, mut values: json::Owned) -> Option<bool> {
+        let index = self.editor.source.locate(drawing.view())?;
+        let wall = self.editor.wall(drawing.view())?;
+        let progress = self.editor.progress.borrow();
+        if let Some(stamp) = self.stamp {
+            if drawing.view().stamp(0) != stamp {
+                return None;
+            }
+            values = progress.previous.view().duplicate()?;
+        } else {
+            // A synchronous property visit supplies only the changed fields.
+            let mut anchor = progress.anchor;
+            if !resolve_region(
+                drawing.view().field(c"walls"),
+                wall,
+                progress.previous.view(),
+                &mut anchor,
+                values.edit(),
+            ) {
+                return Some(false);
+            }
+        }
+        let material = values.view().text(c"material");
+        if material == c"stone-ledgestone" {
+            drawing.field(c"materials").unset(&self.material_key);
+        } else {
+            drawing
+                .ensure_object(c"materials")
+                .set_text(&self.material_key, material);
+        }
+        values.edit().unset(c"material");
+        values.edit().unset(c"_width");
+        let mut region = drawing.field(c"wallRegions").into_at(index);
+        region.unset(c"from");
+        region.unset(c"to");
+        region.merge(values);
+        Some(true)
+    }
+}
+
+/// # Safety
+/// The current editor owns the drawing and catalogs. The region is
+/// identified by address only, including after any nested message loop.
+unsafe fn edit_region(identity: *mut Json) {
+    let Some(mut form) = (unsafe {
+        RegionForm::prepare(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(app().catalog.get()),
+            PlanRef::from_raw(plan()),
+            identity,
+        )
+    }) else {
+        return;
+    };
+    let Some(values) = (unsafe { form.show() }) else {
+        return;
+    };
+    if let Some(ok) = form.apply(unsafe { PlanEdit::from_raw(plan()) }, values) {
+        unsafe { changed(ok) };
+    }
 }
 
 #[test]

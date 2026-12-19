@@ -2099,9 +2099,53 @@ unsafe fn wall_model(
     drop(insets);
 }
 
-/* Run the same face clipping as the 3D wall. Only the visible front of
-the finish counts, excluding returns around the perimeter and openings. */
+/// # Safety
+/// The scene library and any detected room and wall links must be live
+/// throughout this synchronous query. The profile borrows only this wall.
+pub(crate) unsafe fn visible_region_area(
+    lib: Library,
+    drawing: PlanRef<'_>,
+    region: PlanRef<'_>,
+    faces: *mut Faces,
+    profile: &[Rise],
+) -> f64 {
+    let walls = drawing.field(c"walls");
+    let wall = walls.find_id(region.text(c"wallId"));
+    if !is_region_wall(wall) || wall.is(c"kind", c"slab-footing") {
+        return 0.;
+    }
+    let level = drawing.field(c"levels").find_id(wall.text(c"levelId"));
+    let mut query = WallQuery {
+        region: region.as_ptr().cast_mut(),
+        ..WallQuery::default()
+    };
+    let mut scene = Scene {
+        lib,
+        plan: drawing.as_ptr().cast_mut(),
+        level: level.as_ptr().cast_mut(),
+        faces,
+        ..Scene::default()
+    };
+    // This uses the same clipping as the 3D wall. The local scene and
+    // query cannot escape the call or outlive their borrowed geometry.
+    let geometry = unsafe { SceneGeometry::bind(std::ptr::NonNull::from(&mut scene), false) };
+    unsafe {
+        wall_model(
+            geometry.as_ptr(),
+            WallSet::all(walls),
+            Some(&mut query),
+            wall.as_ptr().cast_mut(),
+            level.num(c"elevation"),
+            0.,
+            profile,
+        )
+    };
+    query.area
+}
 
+/// # Safety
+/// Supply a readable drawing, region, library and detection graph.
+/// A nonempty profile must have at least n initialized rises.
 #[no_mangle]
 pub unsafe extern "C" fn wall_region_area(
     lib: Library,
@@ -2110,44 +2154,15 @@ pub unsafe extern "C" fn wall_region_area(
     faces: *mut Faces,
     profile: Profiles,
 ) -> f64 {
-    let w: *mut Json = host(p, region);
-    if !carries_region(w)
-        || (is(
-            w,
-            c"kind".as_ptr().cast_mut(),
-            c"slab-footing".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        return 0.0f64;
+    unsafe {
+        visible_region_area(
+            lib,
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(region),
+            faces,
+            rise_slice(profile),
+        )
     }
-    let mut query: WallQuery = WallQuery {
-        region: region,
-        ..Default::default()
-    };
-    let mut s: Scene = Scene {
-        lib: lib,
-        plan: p,
-        level: find_id(
-            get(p, c"levels".as_ptr().cast_mut()),
-            text(w, c"levelId".as_ptr().cast_mut()),
-        ),
-        faces: faces,
-        ..Default::default()
-    };
-    let base = num(s.level, c"elevation".as_ptr().cast_mut());
-    let geometry = SceneGeometry::bind(std::ptr::NonNull::from(&mut s), false);
-    wall_model(
-        geometry.as_ptr(),
-        WallSet::all(PlanRef::from_raw(p).field(c"walls")),
-        Some(&mut query),
-        w,
-        base,
-        0.0f64,
-        // SAFETY: guaranteed by the caller for the whole call.
-        unsafe { rise_slice(profile) },
-    );
-    query.area
 }
 
 pub(crate) fn plane_openings(plane: PlanRef<'_>) -> PlanRef<'_> {

@@ -9,6 +9,7 @@ struct Visit {
     fields: *mut Json,
     changes: *mut Json,
     materials: Option<RefCell<json::Owned>>,
+    picker: RefCell<Option<InspectorChoices>>,
     first: Cell<bool>,
     visited: Cell<bool>,
     applied: Cell<bool>,
@@ -45,6 +46,20 @@ impl Drop for Registration {
 #[no_mangle]
 pub extern "C" fn visiting_specs() -> bool {
     ACTIVE.with_borrow(Option::is_some)
+}
+
+/// A multiple selection shares one Rust-owned choice list. The list
+/// expires with the visit and never borrows the original catalog.
+pub(crate) fn finish_picker(
+    library: PlanRef<'_>,
+    catalog: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+) -> InspectorChoices {
+    let prepare = || InspectorChoices::new(material_choices(library, catalog, drawing));
+    if let Some(pass) = current_visit() {
+        return pass.picker.borrow_mut().get_or_insert_with(prepare).clone();
+    }
+    prepare()
 }
 
 // Batch visits are synchronous. All objects see the same material catalog,

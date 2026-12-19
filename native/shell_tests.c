@@ -10023,6 +10023,14 @@ static void painter_commands(void) {
     check_ui_idle();
 }
 
+static int supersede_region_finish(HWND h) {
+    inspector_page(h, L"Region");
+    inspector_change(h, 2, L"16 in");
+    char key[768];
+    snprintf(key, sizeof key, "%s:face", id(app.sel));
+    setstr(get(plan(), "materials"), key, "paint-white");
+    return IDOK;
+}
 static int inspect_partial_region(HWND h) {
     inspector_page(h, L"Region");
     check_dimension(h, 7, 82);
@@ -10078,6 +10086,14 @@ static void wall_region_commands(void) {
     CHECK(r);
     changed(true);
     select_one(r);
+    int before_region = app.doc.current;
+    expect_inspector(L"Wall Material Region", supersede_region_finish);
+    command(SPEC);
+    char key[768];
+    snprintf(key, sizeof key, "%s:face", id(r));
+    CHECK(app.doc.current == before_region && num(r, "s0") == 8);
+    CHECK(is(get(p, "materials"), key, "paint-white"));
+    setstr(get(p, "materials"), key, "brick-red");
     expect_inspector(L"Wall Material Region", inspect_partial_region);
     command(SPEC);
     CHECK(flag(r, "full") && is(get(r, "to"), "stem", id(stem)));
