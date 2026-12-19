@@ -923,7 +923,7 @@ pub unsafe extern "C" fn dim_command(cmd: i32) -> bool {
     if dim_tool(cmd) {
         unsafe { start_variant(DIMENSION, cmd, json::Owned::empty_object().into_raw()) };
     } else if matches!(cmd, DIM_AUTO_INSIDE | DIM_AUTO_ROOM) {
-        let mut locations = if cmd == DIM_AUTO_ROOM {
+        let locations = if cmd == DIM_AUTO_ROOM {
             let Some(rooms) = (unsafe { selected_rooms() }) else {
                 unsafe { notice(wide_ptr!("Select a room or point inside one first.")) };
                 return true;
@@ -933,9 +933,18 @@ pub unsafe extern "C" fn dim_command(cmd: i32) -> bool {
             None
         };
         let target = locations
-            .as_mut()
-            .map_or(null_mut(), json::Owned::as_mut_ptr);
-        let n = unsafe { auto_dimensions(plan(), level_id(), true, target) };
+            .as_ref()
+            .map_or(PlanRef::empty(), json::Owned::view);
+        // SAFETY: the selection is already copied into independent locations.
+        let n = unsafe {
+            automatic_dimensions(
+                PlanRef::from_raw(scene_library().data),
+                PlanEdit::from_raw(plan()),
+                app().level.get(),
+                true,
+                target,
+            )
+        };
         if n >= 0 {
             unsafe {
                 select_one(null_mut());

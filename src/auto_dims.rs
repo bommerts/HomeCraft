@@ -1,479 +1,282 @@
 use crate::*;
-const MAX_AUTO_ROWS: i32 = 4096;
-const MAX_AUTO_EXTENSIONS: i32 = 32768;
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct DimFloor {
-    pub p: *mut Json,
-    pub style: *mut Json,
-    pub loc: *mut Json,
-    pub rows: *mut Json,
-    pub level: *mut i8,
-    pub f: Faces,
-    pub points: i32,
-    pub limited: bool,
+use std::collections::HashMap;
+use std::ffi::{CStr, CString};
+
+const MAX_AUTO_ROWS: usize = 4096;
+const MAX_AUTO_EXTENSIONS: usize = 32768;
+
+/// A batch borrows one immutable plan, the resolved style and the detected
+/// graph. Only owned dimensions survive when the graph goes away.
+struct DimFloor<'a> {
+    p: PlanRef<'a>,
+    style: PlanRef<'a>,
+    loc: PlanRef<'a>,
+    level: &'a CStr,
+    faces: FaceView<'a>,
+    walls: HashMap<*mut Json, PlanRef<'a>>,
+    rows: Vec<json::Owned>,
+    points: usize,
+    limited: bool,
 }
+
 fn positive_axis(u: V) -> V {
-    return (if u.x < (-1e-09f64) || (fabs(u.x) < 1e-09f64 && u.y < 0.0f64) {
-        mul(u, -1i32 as f64)
+    if u.x < -1e-9 || (u.x.abs() < 1e-9 && u.y < 0.) {
+        mul(u, -1.)
     } else {
         u
-    });
+    }
 }
 
-unsafe fn add_row(f: *mut DimFloor, row: *mut Json) {
-    if row.is_null() {
-        return;
+impl<'a> DimFloor<'a> {
+    fn add_row(&mut self, mut row: json::Owned) {
+        self.points = self
+            .points
+            .saturating_add(dimension_count(row.view()) as usize);
+        if self.limited || self.rows.len() >= MAX_AUTO_ROWS || self.points > MAX_AUTO_EXTENSIONS {
+            self.limited = true;
+            return;
+        }
+        let mut edit = row.edit();
+        edit.set_flag(c"auto", true);
+        let exterior = edit.view().is(c"tool", c"auto-exterior");
+        edit.set_text(c"autoKind", if exterior { c"exterior" } else { c"room" });
+        self.rows.push(row);
     }
-    (*f).points += dim_count(row);
-    if ((*f).limited as i32) != 0
-        || count((*f).rows) >= MAX_AUTO_ROWS
-        || (*f).points > MAX_AUTO_EXTENSIONS
-    {
-        drop(row);
-        (*f).limited = true;
-        return;
+    fn wall(&self, edge: &Stretch) -> PlanRef<'a> {
+        self.walls.get(&edge.wall).copied().unwrap_or_default()
     }
-    setbool(row, c"auto".as_ptr().cast_mut(), true);
-    setstr(
-        row,
-        c"autoKind".as_ptr().cast_mut(),
-        if (is(
-            row,
-            c"tool".as_ptr().cast_mut(),
-            c"auto-exterior".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            c"exterior".as_ptr().cast_mut()
-        } else {
-            c"room".as_ptr().cast_mut()
-        },
-    );
-    push((*f).rows, row);
-}
-
-unsafe fn corner_ref(f: *mut DimFloor, q: V) -> *mut Json {
-    let mut snapped: V = V::default();
-    let a: *mut Json = dim_snap((*f).p, (*f).level, q, 0.75f64, &raw mut snapped);
-    if is(a, c"k".as_ptr().cast_mut(), c"wend".as_ptr().cast_mut()) {
-        return a;
+    fn corner(&self, q: V) -> Option<json::Owned> {
+        let hit = dimension_snap(self.p, self.level, q, 0.75);
+        hit.anchor.filter(|a| a.view().is(c"k", c"wend"))
     }
-    drop(a);
-    return null_mut::<Json>();
-}
-
-unsafe fn dimension_opening_marks(f: *mut DimFloor, hits: *mut DimHits, edge: Stretch, side: i32) {
-    if !flag((*f).loc, c"openings".as_ptr().cast_mut()) {
-        return;
-    }
-    let ops: *mut Json = get((*f).p, c"openings".as_ptr().cast_mut());
-    let w: *mut Json = edge.wall;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(ops) {
-            {
-                let o: *mut Json = at(ops, i);
-                if !is(o, c"wallId".as_ptr().cast_mut(), id(w)) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
+    fn opening_marks(&self, hits: &mut DimensionHits, edge: &Stretch, side: i32) {
+        if !self.loc.flag(c"openings") {
+            return;
+        }
+        let w = self.wall(edge);
+        for o in self.p.field(c"openings").children() {
+            if !o.is(c"wallId", w.id()) {
+                continue;
+            }
+            let pos = w.along(o.num(c"offset"));
+            if dist(pos, closest(pos, edge.a, edge.b)) > 0.1 {
+                continue;
+            }
+            for j in -2i32..=2 {
+                let key = match j.abs() {
+                    2 => c"openRough",
+                    1 => c"openSides",
+                    _ => c"openCenters",
+                };
+                if !self.loc.flag(key) {
+                    continue;
                 }
-                let pos: V = along(w, num(o, c"offset".as_ptr().cast_mut()));
-                if dist(pos, closest(pos, edge.a, edge.b)) > 0.1f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                {
-                    let mut j: i32 = -2i32;
-                    'cycle2: while j <= 2 {
-                        {
-                            let extra: f64 = (if abs(j) == 2 { 1 } else { 0 }) as f64;
-                            let mark: i32 = (((j > 0) as i32) - ((j < 0) as i32));
-                            if !flag(
-                                (*f).loc,
-                                if extra != 0.0 {
-                                    c"openRough".as_ptr().cast_mut()
-                                } else {
-                                    (if j != 0 {
-                                        c"openSides".as_ptr().cast_mut()
-                                    } else {
-                                        c"openCenters".as_ptr().cast_mut()
-                                    })
-                                },
-                            ) {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let a: *mut Json = dim_open(o, side, mark, extra);
-                            let mut q: V = V::default();
-                            if dim_resolve((*f).p, (*f).level, a, null_mut::<V>(), &raw mut q) {
-                                dim_hit(hits, q, a, mark == 0);
-                            } else {
-                                drop(a);
-                            }
-                        }
-                        j += 1;
-                    }
+                let allowance = if j.abs() == 2 { 1. } else { 0. };
+                let anchor = opening_anchor(o, side, j.signum(), allowance);
+                if let Some(point) = resolve_anchor(self.p, self.level, anchor.view(), None) {
+                    hits.add(point, Some(anchor), j == 0)
                 }
             }
-            i += 1;
         }
     }
-}
 
-unsafe fn junctions(f: *mut DimFloor, hits: *mut DimHits, st: Stretch, axis: V, normal: V) {
-    {
-        let mut k: i32 = 0;
-        while k < 2 {
-            {
-                let q: V = if k != 0 { st.b } else { st.a };
-                let off: V = mul(
-                    normal,
-                    num(st.wall, c"thickness".as_ptr().cast_mut()) * 0.5f64,
-                );
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while j < (*f).f.edges {
-                        {
-                            let e: Stretch = *(*f).f.edge.offset(j as isize);
-                            if e.wall == st.wall || dim_exterior(e) != 0 {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let end: i32 = if dist(e.a, q) < 0.5f64 {
-                                0
-                            } else {
-                                (if dist(e.b, q) < 0.5f64 { 1 } else { (-1i32) })
-                            };
-                            if end < 0
-                                || dot(unit(sub(if end != 0 { e.a } else { e.b }, q)), normal)
-                                    > (-0.5f64)
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let terminal: bool = dist(
-                                pt(
-                                    e.wall,
-                                    if end != 0 {
-                                        c"b".as_ptr().cast_mut()
-                                    } else {
-                                        c"a".as_ptr().cast_mut()
-                                    },
-                                ),
-                                q,
-                            ) < 0.5f64;
-                            {
-                                let mut s: i32 = -1i32;
-                                'cycle3: while s <= 1 {
-                                    {
-                                        if (if s == 0 {
-                                            (!flag((*f).loc, c"intCenters".as_ptr().cast_mut())
-                                                as i32)
-                                        } else {
-                                            ((!flag((*f).loc, c"intPrimary".as_ptr().cast_mut())
-                                                && !flag(
-                                                    (*f).loc,
-                                                    c"intSecondary".as_ptr().cast_mut(),
-                                                ))
-                                                as i32)
-                                        }) != 0
-                                        {
-                                            {
-                                                s += 1;
-                                                continue 'cycle3;
-                                            }
-                                        }
-                                        let offset: V = add(
-                                            off,
-                                            mul(
-                                                axis,
-                                                (s as f64)
-                                                    * num(e.wall, c"thickness".as_ptr().cast_mut())
-                                                    * 0.5f64,
-                                            ),
-                                        );
-                                        let x: V = add(q, offset);
-                                        let end_wall: *mut Json = if (terminal as i32) != 0 {
-                                            e.wall
-                                        } else {
-                                            st.wall
-                                        };
-                                        let j0: i32 = if (terminal as i32) != 0 { end } else { k };
-                                        let a: *mut Json = dim_wall_end(end_wall, j0, 0);
-                                        setpt(
-                                            a,
-                                            c"off".as_ptr().cast_mut(),
-                                            sub(
-                                                x,
-                                                pt(
-                                                    end_wall,
-                                                    if j0 != 0 {
-                                                        c"b".as_ptr().cast_mut()
-                                                    } else {
-                                                        c"a".as_ptr().cast_mut()
-                                                    },
-                                                ),
-                                            ),
-                                        );
-                                        dim_hit(hits, x, a, s == 0);
-                                    }
-                                    s += 1;
-                                }
-                            }
-                        }
-                        j += 1;
+    fn junctions(&self, hits: &mut DimensionHits, stretch: &Stretch, axis: V, normal: V) {
+        let host = self.wall(stretch);
+        let off = mul(normal, host.num(c"thickness") * 0.5);
+        for (far, q) in [(false, stretch.a), (true, stretch.b)] {
+            for e in self.faces.edges() {
+                let wall = self.wall(e);
+                if e.wall == stretch.wall || exterior_edge(wall, *e) != 0 {
+                    continue;
+                }
+                let (end, other) = if dist(e.a, q) < 0.5 {
+                    (false, e.b)
+                } else if dist(e.b, q) < 0.5 {
+                    (true, e.a)
+                } else {
+                    continue;
+                };
+                if dot(unit(sub(other, q)), normal) > -0.5 {
+                    continue;
+                }
+                let (owner, b) = if dist(wall.point(if end { c"b" } else { c"a" }), q) < 0.5 {
+                    (wall, end)
+                } else {
+                    (host, far)
+                };
+                for s in [-1., 0., 1.] {
+                    let include = if s == 0. {
+                        self.loc.flag(c"intCenters")
+                    } else {
+                        self.loc.flag(c"intPrimary") || self.loc.flag(c"intSecondary")
+                    };
+                    if !include {
+                        continue;
                     }
+                    let offset = add(off, mul(axis, s * wall.num(c"thickness") * 0.5));
+                    let point = add(q, offset);
+                    let mut anchor = wall_end_anchor(owner, b, 0);
+                    anchor
+                        .edit()
+                        .set_point(c"off", sub(point, owner.point(if b { c"b" } else { c"a" })));
+                    hits.add(point, Some(anchor), s == 0.);
                 }
             }
-            k += 1;
         }
     }
-}
-
-unsafe fn deck_offset(f: *mut DimFloor, u: V, n: V, lo: f64, hi: f64, outer: f64) -> f64 {
-    let decks: *mut Json = get((*f).p, c"decks".as_ptr().cast_mut());
-    let mut extra: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(decks) {
-            {
-                let deck: *mut Json = at(decks, i);
-                let pts: *mut Json = get(deck, c"pts".as_ptr().cast_mut());
-                if !is(deck, c"levelId".as_ptr().cast_mut(), (*f).level) || count(pts) < 3 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut a: f64 = 1000000000000.0f64;
-                let mut b: f64 = -1000000000000.0f64;
-                let mut c: f64 = 1000000000000.0f64;
-                let mut d: f64 = -1000000000000.0f64;
-                {
-                    let mut k: i32 = 0;
-                    while k < count(pts) {
-                        {
-                            let q: V = xy(at(pts, k));
-                            let x: f64 = dot(q, u);
-                            let y: f64 = dot(q, n);
-                            a = fmin(a, x);
-                            b = fmax(b, x);
-                            c = fmin(c, y);
-                            d = fmax(d, y);
-                        }
-                        k += 1;
-                    }
-                }
-                if b > lo + 1.0f64 && a < hi - 1.0f64 && c < outer + 24.0f64 && d > outer + 1.0f64 {
-                    extra = fmax(extra, d - outer);
-                }
+    fn deck_offset(&self, u: V, n: V, lo: f64, hi: f64, outer: f64) -> f64 {
+        let mut extra = 0.;
+        for deck in self.p.field(c"decks").children() {
+            let pts = deck.field(c"pts");
+            if !deck.is(c"levelId", self.level) || pts.count() < 3 {
+                continue;
             }
-            i += 1;
-        }
-    }
-    return extra;
-}
-
-unsafe fn same_row(a: *mut DimHits, b: *mut DimHits, u: V) -> bool {
-    if (*a).n != (*b).n {
-        return false;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < (*a).n {
-            if fabs(dot(
-                sub(
-                    (*(*a).hits.offset(i as isize)).p,
-                    (*(*b).hits.offset(i as isize)).p,
-                ),
-                u,
-            )) >= 0.25f64
-            {
-                return false;
+            let (mut a, mut b, mut c, mut d) = (1e12, -1e12, 1e12, -1e12);
+            for point in pts.children() {
+                let q = point.xy();
+                let x = dot(q, u);
+                let y = dot(q, n);
+                a = fmin(a, x);
+                b = fmax(b, x);
+                c = fmin(c, y);
+                d = fmax(d, y);
             }
-            i += 1;
+            if b > lo + 1. && a < hi - 1. && c < outer + 24. && d > outer + 1. {
+                extra = fmax(extra, d - outer)
+            }
         }
+        extra
     }
-    return true;
 }
 
-#[repr(C)]
+fn same_row(a: &DimensionHits, b: &DimensionHits, u: V) -> bool {
+    a.items.len() == b.items.len()
+        && a.items
+            .iter()
+            .zip(&b.items)
+            .all(|(x, y)| dot(sub(x.p, y.p), u).abs() < 0.25)
+}
+
 #[derive(Copy, Clone, Default)]
 struct Facade {
-    pub a: V,
-    pub b: V,
-    pub n: V,
-    pub ext: f64,
-    pub used: bool,
-}
-
-unsafe fn exterior_row(f: *mut DimFloor, hits: *mut DimHits, u: V, n: V, base: f64) {
-    if (*hits).limited {
-        (*f).limited = true;
-        return;
-    }
-    let row: *mut Json = dim_from_hits(
-        (*f).level,
-        (*hits).hits,
-        (*hits).n,
-        u,
-        mul(n, base),
-        c"auto-exterior".as_ptr().cast_mut(),
-        false,
-        true,
-    );
-    add_row(f, row);
+    a: V,
+    b: V,
+    n: V,
+    ext: f64,
+    used: bool,
 }
 
 fn on_facade(set: &[Facade], x: V) -> bool {
     set.iter().any(|e| dist(x, closest(x, e.a, e.b)) < 0.75)
 }
 
-unsafe fn exterior_side(
-    f: *mut DimFloor,
-    ring: *mut Json,
-    set: &mut [Facade],
-    n: V,
-    principal: bool,
-) {
-    let u: V = positive_axis(perp(n));
-    let mut lo: V = xy(at(ring, 0));
-    let mut hi: V = lo;
-    let mut extent: f64 = -1000000000000.0f64;
-    let reach: f64 = fmax(
-        0.0f64,
-        number((*f).style, c"extReach".as_ptr().cast_mut(), 120.0f64),
-    );
-    {
-        let mut i: i32 = 0;
-        while i < count(ring) {
-            {
-                let x: V = xy(at(ring, i));
-                extent = fmax(extent, dot(x, n));
-                let a: f64 = dot(sub(x, lo), u);
-                let b: f64 = dot(sub(x, hi), u);
-                if a < (-0.25f64) || (fabs(a) < 0.25f64 && dot(sub(x, lo), n) > 0.0f64) {
-                    lo = x;
-                }
-                if b > 0.25f64 || (fabs(b) < 0.25f64 && dot(sub(x, hi), n) > 0.0f64) {
-                    hi = x;
-                }
-            }
-            i += 1;
+impl DimFloor<'_> {
+    fn exterior_row(&mut self, hits: &DimensionHits, u: V, n: V, base: f64) {
+        if hits.limited {
+            self.limited = true;
+            return;
+        }
+        if let Some(row) = dimension_from_points(
+            self.level,
+            &hits.items,
+            u,
+            mul(n, base),
+            c"auto-exterior",
+            false,
+            true,
+        ) {
+            self.add_row(row)
         }
     }
-    let pushout: f64 = deck_offset(f, u, n, dot(lo, u), dot(hi, u), extent);
-    crt_sort(set, |x, y| compare_measure(y.ext, x.ext));
-    {
+
+    fn exterior_side(&mut self, ring: PlanRef<'_>, set: &mut [Facade], n: V, principal: bool) {
+        let u = positive_axis(perp(n));
+        let mut lo = ring.at(0).xy();
+        let mut hi = lo;
+        let mut extent = -1e12;
+        let reach = fmax(0., self.style.number(c"extReach", 120.));
+        for point in ring.children() {
+            let x = point.xy();
+            extent = fmax(extent, dot(x, n));
+            let a = dot(sub(x, lo), u);
+            let b = dot(sub(x, hi), u);
+            if a < -0.25 || (a.abs() < 0.25 && dot(sub(x, lo), n) > 0.) {
+                lo = x
+            }
+            if b > 0.25 || (b.abs() < 0.25 && dot(sub(x, hi), n) > 0.) {
+                hi = x
+            }
+        }
+        let pushout = self.deck_offset(u, n, dot(lo, u), dot(hi, u), extent);
+        crt_sort(set, |x, y| compare_measure(y.ext, x.ext));
         let mut i = 0;
-        while i < set.len() && !(*f).limited {
+        while i < set.len() && !self.limited {
             let mut end = i + 1;
             while end < set.len() && set[i].ext - set[end].ext <= reach + 0.5 {
-                end += 1;
+                end += 1
             }
-            let mut base: f64 =
-                (if i != 0 {
-                    set[i].ext
-                } else {
-                    (fmax(extent, set[i].ext) + pushout)
-                }) + number((*f).style, c"firstOffset".as_ptr().cast_mut(), 40.0f64);
-            let overall: bool = option((*f).style, c"overall".as_ptr().cast_mut(), true);
-            let inner: bool = option((*f).style, c"inner".as_ptr().cast_mut(), true);
-            let mut corners: DimHits = DimHits::default();
-            let mut openings: DimHits = DimHits::default();
-            let mut all: DimHits = DimHits::default();
-            for edge in &set[i..end] {
-                dim_hit(&raw mut corners, edge.a, corner_ref(f, edge.a), false);
-                dim_hit(&raw mut corners, edge.b, corner_ref(f, edge.b), false);
+            let group = &set[i..end];
+            let outer = if i > 0 {
+                set[i].ext
+            } else {
+                fmax(extent, set[i].ext) + pushout
+            };
+            let mut base = outer + self.style.number(c"firstOffset", 40.);
+            let overall = self.style.option(c"overall", true);
+            let inner = self.style.option(c"inner", true);
+            let mut corners = DimensionHits::default();
+            let mut openings = DimensionHits::default();
+            let mut all = DimensionHits::default();
+            for edge in group {
+                corners.add(edge.a, self.corner(edge.a), false);
+                corners.add(edge.b, self.corner(edge.b), false);
             }
-            {
-                let mut j: i32 = 0;
-                'cycle5: while j < (*f).f.edges {
-                    {
-                        let st: Stretch = *(*f).f.edge.offset(j as isize);
-                        let side: i32 = dim_exterior(st);
-                        if side == 0 {
-                            {
-                                j += 1;
-                                continue 'cycle5;
-                            }
-                        }
-                        let outward: V = mul(perp(unit(vec(st.wall))), side as f64);
-                        if dot(n, outward) < 0.9998f64 {
-                            {
-                                j += 1;
-                                continue 'cycle5;
-                            }
-                        }
-                        let face: V = add(
-                            mul(add(st.a, st.b), 0.5f64),
-                            mul(
-                                outward,
-                                num(st.wall, c"thickness".as_ptr().cast_mut()) * 0.5f64,
-                            ),
-                        );
-                        if !on_facade(&set[i..end], face) {
-                            {
-                                j += 1;
-                                continue 'cycle5;
-                            }
-                        }
-                        junctions(f, &raw mut corners, st, u, n);
-                        dimension_opening_marks(f, &raw mut openings, st, side);
-                    }
-                    j += 1;
+            for stretch in self.faces.edges() {
+                let w = self.wall(stretch);
+                let side = exterior_edge(w, *stretch);
+                if side == 0 {
+                    continue;
                 }
-            }
-            let origin: V = mul(n, base);
-            dim_sort_auto(&raw mut corners, origin, u);
-            if openings.n != 0 {
-                {
-                    let mut k: i32 = 0;
-                    while k < corners.n {
-                        {
-                            let h: *mut DimHit = corners.hits.offset(k as isize);
-                            dim_hit(&raw mut openings, (*h).p, copy((*h).anchor), (*h).center);
-                        }
-                        k += 1;
-                    }
+                let outward = mul(perp(unit(w.direction())), side as f64);
+                if dot(n, outward) < 0.9998 {
+                    continue;
                 }
-                dim_sort_auto(&raw mut openings, origin, u);
+                let face = add(
+                    mul(add(stretch.a, stretch.b), 0.5),
+                    mul(outward, w.num(c"thickness") * 0.5),
+                );
+                if !on_facade(group, face) {
+                    continue;
+                }
+                self.junctions(&mut corners, stretch, u, n);
+                self.opening_marks(&mut openings, stretch, side);
             }
-            if i == 0 && (principal as i32) != 0 && (overall as i32) != 0 {
-                dim_hit(&raw mut all, lo, corner_ref(f, lo), false);
-                dim_hit(&raw mut all, hi, corner_ref(f, hi), false);
+            let origin = mul(n, base);
+            corners.sort(origin, u, false);
+            if !openings.items.is_empty() {
+                for h in &corners.items {
+                    openings.push(h.duplicate())
+                }
+                openings.sort(origin, u, false);
             }
-            let sep: f64 = number((*f).style, c"separation".as_ptr().cast_mut(), 20.0f64);
-            if (inner as i32) != 0
-                && openings.n != 0
-                && !same_row(&raw mut openings, &raw mut corners, u)
-            {
-                exterior_row(f, &raw mut openings, u, n, base);
+            if i == 0 && principal && overall {
+                all.add(lo, self.corner(lo), false);
+                all.add(hi, self.corner(hi), false);
+            }
+            let sep = self.style.number(c"separation", 20.);
+            if inner && !openings.items.is_empty() && !same_row(&openings, &corners, u) {
+                self.exterior_row(&openings, u, n, base);
                 base += sep;
             }
-            if ((inner as i32) != 0 && !same_row(&raw mut corners, &raw mut all, u))
-                || (!inner && i == 0 && !principal && (overall as i32) != 0)
+            if (inner && !same_row(&corners, &all, u))
+                || (!inner && i == 0 && !principal && overall)
             {
-                exterior_row(f, &raw mut corners, u, n, base);
+                self.exterior_row(&corners, u, n, base);
                 base += sep;
             }
-            if all.n != 0 {
-                exterior_row(f, &raw mut all, u, n, base);
+            if !all.items.is_empty() {
+                self.exterior_row(&all, u, n, base)
             }
-            free_dim_hits(&raw mut all);
-            free_dim_hits(&raw mut openings);
-            free_dim_hits(&raw mut corners);
             i = end;
         }
     }
@@ -583,24 +386,24 @@ fn group_facades(
     true
 }
 
-unsafe fn exterior_polygon(f: *mut DimFloor, ring: *mut Json) {
-    clean_boundary(PlanEdit::from_raw(ring));
-    if (*f).limited
-        || count(ring) < 3
-        || polygon_signed_area(ring).abs()
-            < number((*f).style, c"minArea".as_ptr().cast_mut(), 144.)
+fn exterior_polygon(floor: &mut DimFloor<'_>, mut boundary: json::Owned) {
+    clean_boundary(boundary.edit());
+    let ring = boundary.view();
+    if floor.limited
+        || ring.count() < 3
+        || ring_signed_area(ring).abs() < floor.style.number(c"minArea", 144.)
     {
         return;
     }
-    let Some((mut edges, axis)) = facade_edges(PlanRef::from_raw(ring)) else {
-        (*f).limited = true;
+    let Some((mut edges, axis)) = facade_edges(ring) else {
+        floor.limited = true;
         return;
     };
     if !group_facades(&mut edges, axis, |group, n, principal| {
-        exterior_side(f, ring, group, n, principal);
-        !(*f).limited
+        floor.exterior_side(ring, group, n, principal);
+        !floor.limited
     }) {
-        (*f).limited = true;
+        floor.limited = true;
     }
 }
 
@@ -680,375 +483,227 @@ pub unsafe extern "C" fn room_span_dim(
     .map_or(null_mut(), json::Owned::into_raw)
 }
 
-unsafe fn duplicate_room_row(f: *mut DimFloor, first: i32, hits: *mut DimHits, u: V) -> bool {
-    {
-        let mut j: i32 = first;
-        'cycle1: while j < count((*f).rows) {
-            {
-                let d: *mut Json = at((*f).rows, j);
-                if dim_count(d) != (*hits).n || fabs(dot(dim_axis(d), u)) < 0.9999f64 {
-                    {
-                        j += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut k: i32 = 0;
-                'cycle2: while k < (*hits).n {
-                    if fabs(dot(
-                        sub(dim_point(d, k), (*(*hits).hits.offset(k as isize)).p),
-                        u,
-                    )) > 0.05f64
-                    {
-                        break 'cycle2;
-                    }
-                    k += 1;
-                }
-                if k == (*hits).n {
-                    return true;
-                }
-            }
-            j += 1;
-        }
-    }
-    return false;
+// Keep the byte limits used by older drawings and drop a partial UTF-8
+// character at the cut, preserving the separator and suffix that follow it.
+fn prefix(value: &CStr, bytes: usize) -> String {
+    let data = value.to_bytes();
+    data[..bytes.min(data.len())]
+        .utf8_chunks()
+        .map(|c| c.valid())
+        .collect()
 }
 
-unsafe fn room_ref(f: *mut DimFloor, r: *mut Room, first: i32, count0: i32, q: V) -> *mut Json {
-    let mut fallback: *mut Json = null_mut::<Json>();
-    let walls: *mut Json = get((*f).p, c"walls".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count0 {
-            {
-                let k: i32 = *(*r).edges.offset(((first + i) % (*r).n) as isize);
-                let side: i32 = if (k & 1) != 0 { (-1i32) } else { 1 };
-                let w: *mut Json = (*(*f).f.edge.offset((k / 2) as isize)).wall;
-                if fallback.is_null() {
-                    fallback = dim_wall_face(w, q, side);
-                }
-                {
-                    let mut j: i32 = 0;
-                    while j < 2 {
-                        {
-                            let ref_: *mut Json = dim_wall_end(w, j, side);
-                            let mut x: V = V::default();
-                            if ((dim_resolve((*f).p, (*f).level, ref_, null_mut::<V>(), &raw mut x)
-                                as i32)
-                                != 0
-                                && dist(q, x) < 0.75f64)
-                            {
-                                drop(fallback);
-                                return ref_;
-                            }
-                            drop(ref_);
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count0 {
-            {
-                let k: i32 = *(*r).edges.offset(((first + i) % (*r).n) as isize);
-                let host0: *mut Json = (*(*f).f.edge.offset((k / 2) as isize)).wall;
-                let a: V = pt(host0, c"a".as_ptr().cast_mut());
-                let b: V = pt(host0, c"b".as_ptr().cast_mut());
-                {
-                    let mut j: i32 = 0;
-                    'cycle4: while j < count(walls) {
-                        {
-                            let w: *mut Json = at(walls, j);
-                            if w == host0 || !is(w, c"levelId".as_ptr().cast_mut(), (*f).level) {
-                                {
-                                    j += 1;
-                                    continue 'cycle4;
-                                }
-                            }
-                            {
-                                let mut end: i32 = 0;
-                                'cycle5: while end < 2 {
-                                    {
-                                        let p: V = pt(
-                                            w,
-                                            if end != 0 {
-                                                c"b".as_ptr().cast_mut()
-                                            } else {
-                                                c"a".as_ptr().cast_mut()
-                                            },
-                                        );
-                                        if dist(p, a) <= 0.5f64
-                                            || dist(p, b) <= 0.5f64
-                                            || dist(p, closest(p, a, b)) > 0.5f64
-                                            || dist(q, p)
-                                                > 8.0f64
-                                                    * fmax(
-                                                        num(w, c"thickness".as_ptr().cast_mut()),
-                                                        num(
-                                                            host0,
-                                                            c"thickness".as_ptr().cast_mut(),
-                                                        ),
-                                                    )
-                                                    + 0.75f64
-                                        {
-                                            {
-                                                end += 1;
-                                                continue 'cycle5;
-                                            }
-                                        }
-                                        {
-                                            let mut side: i32 = 1;
-                                            while side >= (-1i32) {
-                                                {
-                                                    let ref_: *mut Json =
-                                                        dim_wall_end(w, end, side);
-                                                    let mut x: V = V::default();
-                                                    if ((dim_resolve(
-                                                        (*f).p,
-                                                        (*f).level,
-                                                        ref_,
-                                                        null_mut::<V>(),
-                                                        &raw mut x,
-                                                    )
-                                                        as i32)
-                                                        != 0
-                                                        && dist(q, x) < 0.75f64)
-                                                    {
-                                                        drop(fallback);
-                                                        return ref_;
-                                                    }
-                                                    drop(ref_);
-                                                }
-                                                side -= 2;
-                                            }
-                                        }
-                                    }
-                                    end += 1;
-                                }
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    return fallback;
+fn room_key(level: &CStr, label: V) -> CString {
+    let key = format!(
+        "auto:{}:{:.0},{:.0}",
+        prefix(level, 200),
+        floor(label.x + 0.5),
+        floor(label.y + 0.5)
+    );
+    CString::new(&key.as_bytes()[..key.len().min(255)]).unwrap_or_default()
 }
 
-unsafe fn room_run(f: *mut DimFloor, r: *mut Room, first: i32, count0: i32, prior: i32) {
-    let a: V = *(*r).p.offset(first as isize);
-    let b: V = *(*r).p.offset(((first + count0) % (*r).n) as isize);
-    if dist(a, b) < 24.0f64 {
-        return;
-    }
-    let dir: V = unit(sub(b, a));
-    let u: V = positive_axis(dir);
-    let mut inward: V = perp(dir);
-    let mid: V = mul(add(a, b), 0.5f64);
-    if !inside(add(mid, inward), (*r).p, (*r).n) {
-        inward = mul(inward, -1i32 as f64);
-    }
-    let mut depth: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < (*r).n {
-            depth = fmax(depth, dot(sub(*(*r).p.offset(i as isize), a), inward));
-            i += 1;
-        }
-    }
-    let offset: f64 = number((*f).style, c"roomOffset".as_ptr().cast_mut(), 18.0f64);
-    let mut off: f64 = fmin(offset, depth * 0.25f64);
-    let size: f64 = number((*f).style, c"textSize".as_ptr().cast_mut(), 6.0f64);
-    let outside: bool = is(
-        (*f).style,
-        c"roomLinePos".as_ptr().cast_mut(),
-        c"outside".as_ptr().cast_mut(),
-    );
-    let name: *mut i8 = text((*r).tag, c"name".as_ptr().cast_mut());
-    let hw: f64 = fmax(15.0f64 * 3.6f64, (strlen(name) as f64) * 5.4f64) * 0.5f64 + 2.0f64;
-    let hh: f64 = ((if (*name as i32) != 0 { 21 } else { 12 }) as f64) * 0.675f64 + 1.0f64;
-    let along0: f64 = fabs(u.x) * hw + fabs(u.y) * hh;
-    let across: f64 = fabs(inward.x) * hw + fabs(inward.y) * hh;
-    if !outside && fabs(dot(sub((*r).label, mid), u)) < dist(a, b) * 0.5f64 + along0 {
-        let avail: f64 = dot(sub((*r).label, a), inward) - across - 3.0f64;
-        off = fmin(off, fmax(size * 1.5f64, avail));
-    }
-    let line: V = add(
-        a,
-        mul(
-            inward,
-            if (outside as i32) != 0 {
-                (-offset)
-            } else {
-                off
-            },
-        ),
-    );
-    let mut hits: DimHits = DimHits::default();
-    {
-        let mut i: i32 = 0;
-        while i < count0 {
-            {
-                let k: i32 = *(*r).edges.offset(((first + i) % (*r).n) as isize);
-                let side: i32 = if (k & 1) != 0 { (-1i32) } else { 1 };
-                let e: Stretch = *(*f).f.edge.offset((k / 2) as isize);
-                if i == 0 {
-                    dim_hit(&raw mut hits, a, room_ref(f, r, first, count0, a), false);
+fn duplicate_room_row(rows: &[json::Owned], hits: &DimensionHits, u: V) -> bool {
+    rows.iter().any(|row| {
+        let d = row.view();
+        dimension_count(d) as usize == hits.items.len()
+            && dot(dimension_axis(d), u).abs() >= 0.9999
+            && hits
+                .items
+                .iter()
+                .enumerate()
+                .all(|(k, hit)| dot(sub(dimension_point(d, k as i32), hit.p), u).abs() <= 0.05)
+    })
+}
+
+impl<'a> DimFloor<'a> {
+    fn room_anchor(&self, run: &[(&Stretch, i32)], q: V) -> Option<json::Owned> {
+        let near = |anchor: &json::Owned| {
+            resolve_anchor(self.p, self.level, anchor.view(), None)
+                .is_some_and(|x| dist(q, x) < 0.75)
+        };
+        for &(edge, side) in run {
+            let wall = self.wall(edge);
+            for end in [false, true] {
+                let anchor = wall_end_anchor(wall, end, side);
+                if near(&anchor) {
+                    return Some(anchor);
                 }
-                if i == count0 - 1 {
-                    dim_hit(&raw mut hits, b, room_ref(f, r, first, count0, b), false);
-                }
-                dimension_opening_marks(f, &raw mut hits, e, side);
             }
-            i += 1;
         }
+        for &(edge, _) in run {
+            let host = self.wall(edge);
+            let a = host.point(c"a");
+            let b = host.point(c"b");
+            for w in self.p.field(c"walls").children() {
+                if w.same_node(host) || !w.is(c"levelId", self.level) {
+                    continue;
+                }
+                for (end, point) in [(false, w.point(c"a")), (true, w.point(c"b"))] {
+                    if dist(point, a) <= 0.5
+                        || dist(point, b) <= 0.5
+                        || dist(point, closest(point, a, b)) > 0.5
+                        || dist(q, point)
+                            > 8. * fmax(w.num(c"thickness"), host.num(c"thickness")) + 0.75
+                    {
+                        continue;
+                    }
+                    for side in [1, -1] {
+                        let anchor = wall_end_anchor(w, end, side);
+                        if near(&anchor) {
+                            return Some(anchor);
+                        }
+                    }
+                }
+            }
+        }
+        let &(edge, side) = run.first()?;
+        Some(wall_face_anchor(self.wall(edge), q, side))
     }
-    dim_sort_auto(&raw mut hits, line, u);
-    if hits.limited {
-        (*f).limited = true;
-    }
-    if hits.n >= 2 && !duplicate_room_row(f, prior, &raw mut hits, u) {
-        let d: *mut Json = dim_from_hits(
-            (*f).level,
-            hits.hits,
-            hits.n,
-            u,
-            line,
-            c"auto-room".as_ptr().cast_mut(),
-            false,
-            false,
-        );
-        setpt(d, c"autoAt".as_ptr().cast_mut(), (*r).label);
-        let mut buf: [i8; 256] = [0; 256];
-        format_utf8!(
-            ((&raw mut buf) as *mut i8),
-            size_of::<[i8; 256]>(),
-            c"auto:%.200s:%.0f,%.0f".as_ptr().cast_mut(),
-            (*f).level,
-            floor((((*r).label).x + 0.5f64)),
-            floor((((*r).label).y + 0.5f64))
-        );
-        setstr(
-            d,
-            c"autoRoom".as_ptr().cast_mut(),
-            if (*id((*r).tag) as i32) != 0 {
-                id((*r).tag)
-            } else {
-                (&raw mut buf as *mut i8)
-            },
-        );
-        if !is(
-            (*f).style,
-            c"textPos".as_ptr().cast_mut(),
-            c"centered".as_ptr().cast_mut(),
-        ) {
-            let up: V = mul(
-                perp(u),
-                ((if fabs(u.x) < 1e-09f64 { 1 } else { (-1i32) }) as f64),
-            );
-            setstr(
-                d,
-                c"textPos".as_ptr().cast_mut(),
-                if dot(up, inward) < 0.0f64 {
-                    c"above".as_ptr().cast_mut()
+
+    fn room_run(&mut self, index: i32, first: usize, len: usize, prior: usize) {
+        let Some(room) = self.faces.room(index) else {
+            return;
+        };
+        let corners = self.faces.corners(index);
+        let boundary = self.faces.boundary_edges(index);
+        if corners.is_empty()
+            || corners.len() != boundary.len()
+            || first >= corners.len()
+            || len > corners.len()
+        {
+            self.limited = true;
+            return;
+        }
+        let a = corners[first];
+        let b = corners[(first + len) % corners.len()];
+        if dist(a, b) < 24. {
+            return;
+        }
+        let dir = unit(sub(b, a));
+        let u = positive_axis(dir);
+        let mut inward = perp(dir);
+        let mid = mul(add(a, b), 0.5);
+        if !contains(corners, add(mid, inward)) {
+            inward = mul(inward, -1.)
+        }
+        let depth = corners
+            .iter()
+            .fold(0., |d, &q| fmax(d, dot(sub(q, a), inward)));
+        let offset = self.style.number(c"roomOffset", 18.);
+        let mut off = fmin(offset, depth * 0.25);
+        let size = self.style.number(c"textSize", 6.);
+        let outside = self.style.is(c"roomLinePos", c"outside");
+        let tag = self.p.field(c"roomTags").resolve_child(room.tag);
+        let name = tag.text(c"name");
+        let hw = fmax(15. * 3.6, name.count_bytes() as f64 * 5.4) * 0.5 + 2.;
+        let hh = if name.is_empty() { 12. } else { 21. } * 0.675 + 1.;
+        let along = u.x.abs() * hw + u.y.abs() * hh;
+        let across = inward.x.abs() * hw + inward.y.abs() * hh;
+        if !outside && dot(sub(room.label, mid), u).abs() < dist(a, b) * 0.5 + along {
+            let available = dot(sub(room.label, a), inward) - across - 3.;
+            off = fmin(off, fmax(size * 1.5, available))
+        }
+        let line = add(a, mul(inward, if outside { -offset } else { off }));
+        let mut run = Vec::with_capacity(len);
+        for &key in boundary.iter().cycle().skip(first).take(len) {
+            let Some((edge, _, _)) = self.faces.directed(key) else {
+                self.limited = true;
+                return;
+            };
+            run.push((edge, if key & 1 != 0 { -1 } else { 1 }));
+        }
+        let mut hits = DimensionHits::default();
+        for (i, &(edge, side)) in run.iter().enumerate() {
+            if i == 0 {
+                hits.add(a, self.room_anchor(&run, a), false)
+            }
+            if i + 1 == len {
+                hits.add(b, self.room_anchor(&run, b), false)
+            }
+            self.opening_marks(&mut hits, edge, side);
+        }
+        hits.sort(line, u, false);
+        if hits.limited {
+            self.limited = true;
+            return;
+        }
+        if hits.items.len() < 2 || duplicate_room_row(&self.rows[prior..], &hits, u) {
+            return;
+        }
+        let Some(mut row) =
+            dimension_from_points(self.level, &hits.items, u, line, c"auto-room", false, false)
+        else {
+            return;
+        };
+        let mut d = row.edit();
+        d.set_point(c"autoAt", room.label);
+        if tag.id().is_empty() {
+            d.set_text(c"autoRoom", &room_key(self.level, room.label));
+        } else {
+            d.set_text(c"autoRoom", tag.id())
+        }
+        if !self.style.is(c"textPos", c"centered") {
+            let up = mul(perp(u), if u.x.abs() < 1e-9 { 1. } else { -1. });
+            d.set_text(
+                c"textPos",
+                if dot(up, inward) < 0. {
+                    c"above"
                 } else {
-                    c"below".as_ptr().cast_mut()
+                    c"below"
                 },
             );
         }
-        add_row(f, d);
+        self.add_row(row);
     }
-    free_dim_hits(&raw mut hits);
-}
 
-unsafe fn room_rows(f: *mut DimFloor, r: *mut Room) {
-    if (*r).n < 3 {
-        return;
-    }
-    let prior: i32 = count((*f).rows);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < (*r).n && !(*f).limited {
-            {
-                let a: V = *(*r).p.offset(i as isize);
-                let u: V = unit(sub(*(*r).p.offset(((i + 1) % (*r).n) as isize), a));
-                let before: V = unit(sub(
-                    a,
-                    *(*r).p.offset((((i + (*r).n) - 1) % (*r).n) as isize),
-                ));
-                if dot(u, before) > 0.999999f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut n: i32 = 1;
-                'cycle2: while n < (*r).n {
-                    let d: V = sub(
-                        *(*r).p.offset(((i + n + 1) % (*r).n) as isize),
-                        *(*r).p.offset(((i + n) % (*r).n) as isize),
-                    );
-                    if dot(u, unit(d)) <= 0.999999f64 {
-                        break 'cycle2;
-                    }
-                    n += 1;
-                }
-                room_run(f, r, i, n, prior);
-                i += n - 1;
+    fn room_rows(&mut self, index: i32) {
+        let points = self.faces.corners(index);
+        let n = points.len();
+        if n < 3 {
+            return;
+        }
+        let prior = self.rows.len();
+        let direction = |i: usize| unit(sub(points[(i + 1) % n], points[i % n]));
+        let mut i = 0;
+        while i < n && !self.limited {
+            let u = direction(i);
+            if dot(u, direction(i + n - 1)) > 0.999999 {
+                i += 1;
+                continue;
             }
-            i += 1;
+            let mut len = 1;
+            while len < n && dot(u, direction(i + len)) > 0.999999 {
+                len += 1
+            }
+            self.room_run(index, i, len, prior);
+            i += len;
         }
     }
-}
 
-unsafe fn requested_rooms(fac: *mut Faces, where_: *mut Json) -> *mut bool {
-    if where_.is_null() || (*fac).n == 0 {
-        return null_mut::<bool>();
-    }
-    let active: *mut bool = (resize(
-        null_mut::<c_void>(),
-        (((*fac).n as usize) * size_of::<bool>()),
-    ) as *mut bool);
-    memset(
-        active as *mut c_void,
-        0,
-        (((*fac).n as usize) * size_of::<bool>()),
-    );
-    {
-        let mut i: i32 = 0;
-        while i < count(where_) {
-            {
-                let q: *mut Json = at(where_, i);
-                let tag: *mut i8 = text(q, c"room".as_ptr().cast_mut());
-                let mut n: i32 = -1i32;
-                if (*tag) != 0 {
-                    {
-                        let mut k: i32 = 0;
-                        'cycle2: while k < (*fac).n {
-                            if strcmp(id((*(*fac).room.offset(k as isize)).tag), tag) == 0 {
-                                n = k;
-                                break 'cycle2;
-                            }
-                            k += 1;
-                        }
-                    }
-                }
-                if n < 0 {
-                    n = room_at(fac, xy(q));
-                }
-                if n >= 0 {
-                    (*active.offset(n as isize)) = true;
-                }
-            }
-            i += 1;
+    fn requested_rooms(&self, locations: PlanRef<'_>) -> Option<Vec<bool>> {
+        if locations.is_null() {
+            return None;
         }
+        let rooms = self.faces.rooms();
+        let mut active = vec![false; rooms.len()];
+        let tags = self.p.field(c"roomTags");
+        for point in locations.children() {
+            let tag = point.text(c"room");
+            let index = if tag.is_empty() {
+                None
+            } else {
+                rooms
+                    .iter()
+                    .position(|r| tags.resolve_child(r.tag).id() == tag)
+            };
+            let index = index.or_else(|| usize::try_from(self.faces.room_at(point.xy())).ok());
+            if let Some(slot) = index.and_then(|i| active.get_mut(i)) {
+                *slot = true
+            }
+        }
+        Some(active)
     }
-    return active;
 }
 
 fn room_target(d: PlanRef<'_>, where_: PlanRef<'_>, generated: PlanRef<'_>) -> bool {
@@ -1058,483 +713,399 @@ fn room_target(d: PlanRef<'_>, where_: PlanRef<'_>, generated: PlanRef<'_>) -> b
     }
 }
 
-unsafe fn signature(p: *mut Json, level: *mut i8, rooms: bool, key: *mut i8, stamp: *mut i8) {
-    format_utf8!(
-        key,
-        (256usize),
-        c"%.240s:%s".as_ptr().cast_mut(),
-        level,
-        (if ((rooms as i32) != 0) {
-            c"room".as_ptr().cast_mut()
-        } else {
-            c"ext".as_ptr().cast_mut()
-        })
-    );
-    let mut sets: [*mut i8; 4] = [
-        c"walls".as_ptr().cast_mut(),
-        c"openings".as_ptr().cast_mut(),
-        c"decks".as_ptr().cast_mut(),
-        c"roomTags".as_ptr().cast_mut(),
-    ];
-    let mut fields: [*mut i8; 13] = [
-        c"id".as_ptr().cast_mut(),
-        c"a".as_ptr().cast_mut(),
-        c"b".as_ptr().cast_mut(),
-        c"thickness".as_ptr().cast_mut(),
-        c"noRoomDef".as_ptr().cast_mut(),
-        c"kind".as_ptr().cast_mut(),
-        c"wallId".as_ptr().cast_mut(),
-        c"offset".as_ptr().cast_mut(),
-        c"width".as_ptr().cast_mut(),
-        c"pts".as_ptr().cast_mut(),
-        c"name".as_ptr().cast_mut(),
-        c"type".as_ptr().cast_mut(),
-        c"at".as_ptr().cast_mut(),
-    ];
-    let mut h: u64 = 0u64;
-    {
-        let mut j: i32 = 0;
-        while (j < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let list: *mut Json = get(p, sets[j as usize]);
-                {
-                    let mut i: i32 = 0;
-                    'cycle2: while i < count(list) {
-                        {
-                            let o: *mut Json = at(list, i);
-                            if !is(
-                                if j == 1 { host(p, o) } else { o },
-                                c"levelId".as_ptr().cast_mut(),
-                                level,
-                            ) {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            {
-                                let mut k: i32 = 0;
-                                while (k
-                                    < ((size_of::<[*mut i8; 13]>() / size_of::<*mut i8>()) as i32))
-                                {
-                                    h = json_stamp(h, get(o, fields[k as usize]));
-                                    k += 1;
-                                }
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            j += 1;
-        }
+fn locate_style(rooms: bool) -> &'static CStr {
+    if rooms {
+        c"locate.autoRoom"
+    } else {
+        c"locate.autoExterior"
     }
-    let s: *mut Json = get(settings(p), c"dimStyle".as_ptr().cast_mut());
-    let mut options: [*mut i8; 11] = [
-        c"firstOffset".as_ptr().cast_mut(),
-        c"separation".as_ptr().cast_mut(),
-        c"extReach".as_ptr().cast_mut(),
-        c"overall".as_ptr().cast_mut(),
-        c"inner".as_ptr().cast_mut(),
-        c"minArea".as_ptr().cast_mut(),
-        c"roomOffset".as_ptr().cast_mut(),
-        c"roomLinePos".as_ptr().cast_mut(),
-        c"roomMinArea".as_ptr().cast_mut(),
-        c"textSize".as_ptr().cast_mut(),
-        c"textPos".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 11]>() / size_of::<*mut i8>()) as i32)) {
-            h = json_stamp(h, get(s, options[i as usize]));
-            i += 1;
-        }
-    }
-    h = json_stamp(
-        h,
-        property(
-            s,
-            if (rooms as i32) != 0 {
-                c"locate.autoRoom".as_ptr().cast_mut()
-            } else {
-                c"locate.autoExterior".as_ptr().cast_mut()
-            },
-        ),
-    );
-    snprintf(stamp, 32usize, c"%llx".as_ptr().cast_mut(), h);
 }
 
-unsafe fn generate(
-    p: *mut Json,
-    level: *mut i8,
-    rooms: bool,
-    where_: *mut Json,
-    replace_all: bool,
-) -> i32 {
-    if find_id(get(p, c"levels".as_ptr().cast_mut()), level).is_null() {
-        return -1i32;
-    }
-    let rings: *mut Json = (if (rooms as i32) != 0 {
-        null_mut::<Json>()
-    } else {
-        node(ARRAY)
-    });
-    let mut f: DimFloor = DimFloor {
-        p: p,
-        style: dim_defaults(p),
-        rows: node(ARRAY),
-        level: level,
-        f: detect_boundaries(p, level, rings),
-        ..Default::default()
-    };
-    f.loc = property(
-        f.style,
-        if (rooms as i32) != 0 {
-            c"locate.autoRoom".as_ptr().cast_mut()
-        } else {
-            c"locate.autoExterior".as_ptr().cast_mut()
-        },
+fn signature(p: PlanRef<'_>, level: &CStr, rooms: bool) -> (CString, CString) {
+    let key = format!(
+        "{}:{}",
+        prefix(level, 240),
+        if rooms { "room" } else { "ext" }
     );
-    f.limited = f.f.limited;
-    if rooms {
-        let active: *mut bool = requested_rooms(&raw mut f.f, where_);
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < f.f.n && !f.limited {
-                {
-                    let r: *mut Room = f.f.room.offset(i as isize);
-                    if ((if !active.is_null() {
-                        (!(*active.offset(i as isize)) as i32)
-                    } else {
-                        (((*r).area
-                            < number(f.style, c"roomMinArea".as_ptr().cast_mut(), 2880.0f64))
-                            as i32)
-                    }) != 0)
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    room_rows(&raw mut f, r);
-                }
-                i += 1;
+    let mut h = 0;
+    let walls = p.field(c"walls");
+    for group in [c"walls", c"openings", c"decks", c"roomTags"] {
+        for row in p.field(group).children() {
+            let owner = if group == c"openings" {
+                walls.find_id(row.text(c"wallId"))
+            } else {
+                row
+            };
+            if !owner.is(c"levelId", level) {
+                continue;
+            }
+            for key in [
+                c"id",
+                c"a",
+                c"b",
+                c"thickness",
+                c"noRoomDef",
+                c"kind",
+                c"wallId",
+                c"offset",
+                c"width",
+                c"pts",
+                c"name",
+                c"type",
+                c"at",
+            ] {
+                h = row.field(key).stamp(h);
             }
         }
-        free(active as *mut c_void);
-    } else {
-        {
-            let mut i: i32 = 0;
-            while i < count(rings) {
-                if !f.limited {
-                    exterior_polygon(&raw mut f, at(rings, i));
-                }
-                i += 1;
-            }
-        }
-        drop(rings);
     }
-    let n: i32 = if (f.limited as i32) != 0 {
-        (-1i32)
-    } else {
-        count(f.rows)
-    };
-    if !f.limited {
-        let list: *mut Json = get(p, c"dimensions".as_ptr().cast_mut());
-        let generated: *mut Json = (if (rooms as i32) != 0 && !replace_all {
-            node(OBJECT)
-        } else {
-            null_mut::<Json>()
-        });
-        if !generated.is_null() {
-            {
-                let mut k: i32 = 0;
-                while k < count(f.rows) {
-                    setbool(
-                        generated,
-                        text(at(f.rows, k), c"autoRoom".as_ptr().cast_mut()),
-                        true,
-                    );
-                    k += 1;
-                }
-            }
+    let style = p.settings().field(c"dimStyle");
+    for key in [
+        c"firstOffset",
+        c"separation",
+        c"extReach",
+        c"overall",
+        c"inner",
+        c"minArea",
+        c"roomOffset",
+        c"roomLinePos",
+        c"roomMinArea",
+        c"textSize",
+        c"textPos",
+    ] {
+        h = style.field(key).stamp(h);
+    }
+    h = style.property(locate_style(rooms)).stamp(h);
+    (
+        CString::new(key).unwrap_or_default(),
+        CString::new(format!("{h:x}")).unwrap_or_default(),
+    )
+}
+
+/// These rows and indices are prepared in one pass. A drawing that exceeds
+/// the supported limits keeps its previous dimensions and refresh signature.
+struct AutomaticDimensions {
+    rows: Vec<json::Owned>,
+    remove: Vec<i32>,
+    level: CString,
+    key: CString,
+    stamp: CString,
+}
+
+impl AutomaticDimensions {
+    fn prepare(
+        lib: PlanRef<'_>,
+        p: PlanRef<'_>,
+        level: &CStr,
+        rooms: bool,
+        locations: PlanRef<'_>,
+        replace_all: bool,
+    ) -> Option<Self> {
+        if p.field(c"levels").find_id(level).is_null() {
+            return None;
         }
-        {
-            let mut i: i32 = count(list) - 1;
-            'cycle4: while i >= 0 {
-                {
-                    let d: *mut Json = at(list, i);
-                    if !flag(d, c"auto".as_ptr().cast_mut())
-                        || !is(d, c"levelId".as_ptr().cast_mut(), level)
-                    {
-                        {
-                            i -= 1;
-                            continue 'cycle4;
-                        }
-                    }
-                    if rooms {
-                        if !is(
-                            d,
-                            c"autoKind".as_ptr().cast_mut(),
-                            c"room".as_ptr().cast_mut(),
-                        ) && (((replace_all as i32) != 0 && !where_.is_null())
-                            || !is(
-                                d,
-                                c"autoKind".as_ptr().cast_mut(),
-                                c"interior".as_ptr().cast_mut(),
-                            ))
-                        {
-                            {
-                                i -= 1;
-                                continue 'cycle4;
-                            }
-                        }
-                        if !replace_all
-                            && !room_target(
-                                PlanRef::from_raw(d),
-                                PlanRef::from_raw(where_),
-                                PlanRef::from_raw(generated),
-                            )
-                        {
-                            {
-                                i -= 1;
-                                continue 'cycle4;
-                            }
-                        }
-                    } else if !is(
-                        d,
-                        c"autoKind".as_ptr().cast_mut(),
-                        c"exterior".as_ptr().cast_mut(),
-                    ) && !is(
-                        d,
-                        c"tool".as_ptr().cast_mut(),
-                        c"auto-exterior".as_ptr().cast_mut(),
-                    ) {
-                        {
-                            i -= 1;
-                            continue 'cycle4;
-                        }
-                    }
-                    clear_layer(p, d);
-                    remove_at(list, i);
-                }
-                i -= 1;
-            }
+        let (graph, boundaries) = detect_rooms(p, level);
+        if graph.limited() {
+            return None;
         }
-        drop(generated);
-        {
-            let mut i: i32 = 0;
-            while i < count(f.rows) {
-                merge_fields(
-                    create(p, c"dimensions".as_ptr().cast_mut(), level),
-                    at(f.rows, i),
-                );
-                i += 1;
-            }
-        }
-        let mut key: [i8; 256] = [0; 256];
-        let mut stamp: [i8; 32] = [0; 32];
-        signature(
+        let style = dimension_defaults(lib, p);
+        let mut floor = DimFloor {
             p,
             level,
-            rooms,
-            &raw mut key as *mut i8,
-            &raw mut stamp as *mut i8,
-        );
-        setstr(
-            ensure(settings(p), c"autoDimSig".as_ptr().cast_mut(), OBJECT),
-            &raw mut key as *mut i8,
-            &raw mut stamp as *mut i8,
-        );
+            style: style.view(),
+            loc: style.view().property(locate_style(rooms)),
+            faces: FaceView::detected(&graph),
+            walls: p
+                .field(c"walls")
+                .children()
+                .map(|w| (w.as_ptr().cast_mut(), w))
+                .collect(),
+            rows: Vec::new(),
+            points: 0,
+            limited: false,
+        };
+        if rooms {
+            let active = floor.requested_rooms(locations);
+            let min_area = floor.style.number(c"roomMinArea", 2880.);
+            for (i, room) in graph.rooms().iter().enumerate() {
+                if active.as_ref().map_or(room.area >= min_area, |a| a[i]) {
+                    floor.room_rows(i as i32);
+                    if floor.limited {
+                        return None;
+                    }
+                }
+            }
+        } else {
+            for ring in boundaries {
+                exterior_polygon(&mut floor, owned_ring(ring));
+                if floor.limited {
+                    return None;
+                }
+            }
+        }
+        let mut generated = json::Owned::empty_object();
+        if rooms && !replace_all {
+            for row in &floor.rows {
+                generated
+                    .edit()
+                    .set_flag(row.view().text(c"autoRoom"), true);
+            }
+        }
+        let list = p.field(c"dimensions");
+        let remove = (0..list.count())
+            .rev()
+            .filter(|&index| {
+                let d = list.at(index);
+                if !d.flag(c"auto") || !d.is(c"levelId", level) {
+                    return false;
+                }
+                if !rooms {
+                    return d.is(c"autoKind", c"exterior") || d.is(c"tool", c"auto-exterior");
+                }
+                let interior =
+                    (!replace_all || locations.is_null()) && d.is(c"autoKind", c"interior");
+                (d.is(c"autoKind", c"room") || interior)
+                    && (replace_all || room_target(d, locations, generated.view()))
+            })
+            .collect();
+        let (key, stamp) = signature(p, level, rooms);
+        Some(Self {
+            remove,
+            rows: floor.rows,
+            level: level.to_owned(),
+            key,
+            stamp,
+        })
     }
-    free_faces(&raw mut f.f);
-    drop(f.rows);
-    drop(f.style);
-    return n;
+
+    fn apply(self, plan: &mut PlanEdit<'_>) -> i32 {
+        let count = self.rows.len() as i32;
+        for index in self.remove {
+            clear_row_layer(plan, c"dimensions", index);
+            plan.field(c"dimensions").remove(index);
+        }
+        for row in self.rows {
+            plan.append_entity(c"dimensions", Some(&self.level))
+                .merge(row)
+        }
+        plan.field(c"settings")
+            .ensure_object(c"autoDimSig")
+            .set_text(&self.key, &self.stamp);
+        count
+    }
 }
 
+pub(crate) fn automatic_dimensions(
+    lib: PlanRef<'_>,
+    mut drawing: PlanEdit<'_>,
+    floor: i32,
+    rooms: bool,
+    locations: PlanRef<'_>,
+) -> i32 {
+    let p = drawing.view();
+    let level = p.field(c"levels").at(floor);
+    if level.is_null() {
+        return -1;
+    }
+    let Some(batch) =
+        AutomaticDimensions::prepare(lib, p, level.id(), rooms, locations, locations.is_null())
+    else {
+        return -1;
+    };
+    batch.apply(&mut drawing)
+}
+
+/// # Safety
+/// The editor lends a readable catalog, drawing, level name and optional
+/// location list. The drawing must be exclusively editable on success.
+/// The level and locations may be borrowed from the drawing itself.
 #[no_mangle]
 pub unsafe extern "C" fn auto_dimensions(
     p: *mut Json,
     level: *mut i8,
     rooms: bool,
-    where_: *mut Json,
+    locations: *mut Json,
 ) -> i32 {
-    return generate(p, level, rooms, where_, where_.is_null());
+    if level.is_null() || (!editor_available() && !rendering_copy()) {
+        return -1;
+    }
+    let Some(batch) = (unsafe {
+        AutomaticDimensions::prepare(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            CStr::from_ptr(level),
+            rooms,
+            PlanRef::from_raw(locations),
+            locations.is_null(),
+        )
+    }) else {
+        return -1;
+    };
+    batch.apply(&mut unsafe { PlanEdit::from_raw(p) })
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn refresh_dimensions(p: *mut Json) {
-    let list: *mut Json = get(p, c"dimensions".as_ptr().cast_mut());
-    let s: *mut Json = get(settings(p), c"dimStyle".as_ptr().cast_mut());
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let sig: *mut Json = get(settings(p), c"autoDimSig".as_ptr().cast_mut());
-    if count(list) == 0 && count(sig) == 0 {
+enum RefreshTargets {
+    Exterior,
+    Rooms(json::Owned),
+}
+
+fn refresh_locations(p: PlanRef<'_>, level: &CStr, rooms: bool) -> Option<RefreshTargets> {
+    let kind = if rooms { c"room" } else { c"exterior" };
+    let mut points = Vec::<V>::new();
+    let mut locations = json::Owned::empty_array();
+    for row in p.field(c"dimensions").children() {
+        if !row.flag(c"auto") || !row.is(c"levelId", level) || !row.is(c"autoKind", kind) {
+            continue;
+        }
+        if !rooms {
+            return Some(RefreshTargets::Exterior);
+        }
+        if !row.has(c"autoAt") {
+            continue;
+        }
+        let pt = row.point(c"autoAt");
+        if points.len() >= MAX_AUTO_ROWS {
+            break;
+        }
+        if points.iter().any(|&q| dist(q, pt) < 1.) {
+            continue;
+        }
+        points.push(pt);
+        let mut target = owned_point(pt);
+        target.edit().set_text(c"room", row.text(c"autoRoom"));
+        locations.edit().append_owned(target);
+    }
+    (!points.is_empty()).then_some(RefreshTargets::Rooms(locations))
+}
+
+pub(crate) fn refresh_automatic(lib: PlanRef<'_>, plan: &mut PlanEdit<'_>) {
+    let p = plan.view();
+    let stamps = p.settings().field(c"autoDimSig");
+    if p.field(c"dimensions").count() == 0 && stamps.count() == 0 {
         return;
     }
-    {
-        let mut j: i32 = count(sig) - 1;
-        while j >= 0 {
-            {
-                let field: *mut Json = at(sig, j);
-                let mut keep: bool = false;
-                if !(*field).key.is_null() {
-                    {
-                        let mut k: i32 = 0;
-                        'cycle2: while k < count(levels) {
-                            {
-                                let mut key: [i8; 256] = [0; 256];
-                                format_utf8!(
-                                    ((&raw mut key) as *mut i8),
-                                    size_of::<[i8; 256]>(),
-                                    c"%.240s:".as_ptr().cast_mut(),
-                                    id(at(levels, k))
-                                );
-                                if strncmp(
-                                    (*field).key,
-                                    &raw mut key as *mut i8,
-                                    strlen(&raw mut key as *mut i8),
-                                ) == 0
-                                {
-                                    keep = true;
-                                    break 'cycle2;
-                                }
-                            }
-                            k += 1;
-                        }
-                    }
-                }
-                if !keep {
-                    remove_at(sig, j);
-                }
-            }
-            j -= 1;
+    let levels: Vec<_> = p
+        .field(c"levels")
+        .children()
+        .map(|level| level.id().to_owned())
+        .collect();
+    let prefixes: Vec<_> = levels
+        .iter()
+        .map(|s| format!("{}:", prefix(s, 240)))
+        .collect();
+    let mut stamps = plan.field(c"settings").into_field(c"autoDimSig");
+    for i in (0..stamps.view().count()).rev() {
+        let keep = stamps.view().at(i).key().is_some_and(|key| {
+            prefixes
+                .iter()
+                .any(|s| key.to_bytes().starts_with(s.as_bytes()))
+        });
+        if !keep {
+            stamps.remove(i)
         }
     }
-    {
-        let mut i: i32 = 0;
-        while i < count(levels) {
-            {
-                let level: *mut i8 = id(at(levels, i));
-                {
-                    let mut type_: i32 = 0;
-                    'cycle4: while type_ < 2 {
-                        {
-                            if !option(
-                                s,
-                                if type_ != 0 {
-                                    c"roomAutoRefresh".as_ptr().cast_mut()
-                                } else {
-                                    c"autoRefresh".as_ptr().cast_mut()
-                                },
-                                true,
-                            ) {
-                                {
-                                    type_ += 1;
-                                    continue 'cycle4;
-                                }
-                            }
-                            let mut has: bool = false;
-                            let points: *mut Json = if type_ != 0 {
-                                node(ARRAY)
-                            } else {
-                                null_mut::<Json>()
-                            };
-                            {
-                                let mut j: i32 = 0;
-                                'cycle5: while j < count(list) {
-                                    {
-                                        let d: *mut Json = at(list, j);
-                                        if !flag(d, c"auto".as_ptr().cast_mut())
-                                            || !is(d, c"levelId".as_ptr().cast_mut(), level)
-                                            || !is(
-                                                d,
-                                                c"autoKind".as_ptr().cast_mut(),
-                                                if type_ != 0 {
-                                                    c"room".as_ptr().cast_mut()
-                                                } else {
-                                                    c"exterior".as_ptr().cast_mut()
-                                                },
-                                            )
-                                        {
-                                            {
-                                                j += 1;
-                                                continue 'cycle5;
-                                            }
-                                        }
-                                        if type_ == 0 {
-                                            has = true;
-                                            break 'cycle5;
-                                        }
-                                        if get(d, c"autoAt".as_ptr().cast_mut()).is_null() {
-                                            {
-                                                j += 1;
-                                                continue 'cycle5;
-                                            }
-                                        }
-                                        has = true;
-                                        let mut seen: bool = false;
-                                        {
-                                            let mut k: i32 = 0;
-                                            'cycle6: while k < count(points) {
-                                                if dist(
-                                                    xy(at(points, k)),
-                                                    pt(d, c"autoAt".as_ptr().cast_mut()),
-                                                ) < 1.0f64
-                                                {
-                                                    seen = true;
-                                                    break 'cycle6;
-                                                }
-                                                k += 1;
-                                            }
-                                        }
-                                        if !seen && count(points) < MAX_AUTO_ROWS {
-                                            let q: *mut Json = push(
-                                                points,
-                                                point(pt(d, c"autoAt".as_ptr().cast_mut())),
-                                            );
-                                            setstr(
-                                                q,
-                                                c"room".as_ptr().cast_mut(),
-                                                text(d, c"autoRoom".as_ptr().cast_mut()),
-                                            );
-                                        }
-                                    }
-                                    j += 1;
-                                }
-                            }
-                            if has {
-                                let mut key: [i8; 256] = [0; 256];
-                                let mut stamp: [i8; 32] = [0; 32];
-                                signature(
-                                    p,
-                                    level,
-                                    type_ != 0,
-                                    &raw mut key as *mut i8,
-                                    &raw mut stamp as *mut i8,
-                                );
-                                if !is(
-                                    get(settings(p), c"autoDimSig".as_ptr().cast_mut()),
-                                    &raw mut key as *mut i8,
-                                    &raw mut stamp as *mut i8,
-                                ) {
-                                    generate(p, level, type_ != 0, points, true);
-                                }
-                            }
-                            drop(points);
-                        }
-                        type_ += 1;
-                    }
-                }
+    for level in levels {
+        for (rooms, enabled) in [(false, c"autoRefresh"), (true, c"roomAutoRefresh")] {
+            let p = plan.view();
+            if !p.settings().field(c"dimStyle").option(enabled, true) {
+                continue;
             }
-            i += 1;
+            let Some(targets) = refresh_locations(p, &level, rooms) else {
+                continue;
+            };
+            let (key, stamp) = signature(p, &level, rooms);
+            if p.settings().field(c"autoDimSig").is(&key, &stamp) {
+                continue;
+            }
+            let locations = match &targets {
+                RefreshTargets::Exterior => PlanRef::empty(),
+                RefreshTargets::Rooms(points) => points.view(),
+            };
+            if let Some(batch) =
+                AutomaticDimensions::prepare(lib, p, &level, rooms, locations, true)
+            {
+                batch.apply(plan);
+            }
         }
+    }
+}
+
+/// # Safety
+/// The active catalog remains readable and the drawing is exclusively
+/// editable for the whole refresh.
+#[no_mangle]
+pub unsafe extern "C" fn refresh_dimensions(p: *mut Json) {
+    if !editor_available() && !rendering_copy() {
+        return;
+    }
+    unsafe {
+        refresh_automatic(
+            PlanRef::from_raw(scene_library().data),
+            &mut PlanEdit::from_raw(p),
+        )
     }
 }
 
 #[cfg(test)]
 mod facade_tests {
     use super::*;
+    #[test]
+    fn limits_preserve_the_previous_dimensions_and_signatures() {
+        let mut plan = json::Owned::from_bytes(
+            br#"{"levels":[{"id":"L"}],
+            "settings":{"autoDimSig":{"L:room":"keep"}},
+            "dimensions":[{"id":"existing","levelId":"L","auto":true,"autoKind":"room"}],
+            "walls":[]}"#,
+        )
+        .unwrap();
+        let wall = json::Owned::from_bytes(br#"{"levelId":"L","a":{},"b":{"x":42}}"#).unwrap();
+        let mut walls = plan.edit().into_field(c"walls");
+        for _ in 0..8193 {
+            assert!(walls.append_owned(wall.view().duplicate().unwrap()));
+        }
+        let stamp = plan.view().stamp(0);
+        for index in [-1, 0, 1] {
+            assert_eq!(
+                automatic_dimensions(PlanRef::empty(), plan.edit(), index, true, PlanRef::empty()),
+                -1
+            );
+            assert_eq!(plan.view().stamp(0), stamp);
+        }
+    }
+
+    #[test]
+    fn selection_and_refresh_only_replace_their_own_rows() {
+        let plan = json::Owned::from_bytes(
+            br#"{"levels":[{"id":"L"}],"settings":{},"dimensions":[
+            {"levelId":"L","auto":true,"autoKind":"room","autoAt":{"x":10}},
+            {"levelId":"L","auto":true,"autoKind":"room","autoAt":{"x":40}},
+            {"levelId":"L","auto":true,"autoKind":"interior","autoAt":{"x":10}},
+            {"levelId":"L","auto":true,"autoKind":"exterior"},
+            {"levelId":"other","auto":true,"autoKind":"room","autoAt":{"x":10}},
+            {"levelId":"L","autoAt":{"x":10}}]}"#,
+        )
+        .unwrap();
+        let target = json::Owned::from_bytes(br#"[{"x":10}]"#).unwrap();
+        let prepare = |where_, replace| {
+            AutomaticDimensions::prepare(PlanRef::empty(), plan.view(), c"L", true, where_, replace)
+                .unwrap()
+                .remove
+        };
+        assert_eq!(prepare(target.view(), false), [2, 0]);
+        assert_eq!(prepare(target.view(), true), [1, 0]);
+        assert_eq!(prepare(PlanRef::empty(), true), [2, 1, 0]);
+    }
+
+    #[test]
+    fn long_level_keys_keep_utf8_boundaries_and_suffixes() {
+        let long = CString::new(format!("{}{}", "x".repeat(199), "山".repeat(20))).unwrap();
+        let key = room_key(&long, v(11.9, -3.5));
+        assert!(key.to_str().unwrap().ends_with(":12,-3"));
+        assert_eq!(key.count_bytes(), 5 + 199 + 6);
+        let (signature_key, _) = signature(PlanRef::empty(), &long, true);
+        assert!(signature_key.to_str().unwrap().ends_with(":room"));
+        assert!(signature_key.count_bytes() <= 245);
+    }
+
     #[test]
     fn boundary_reduces_straights_across_the_seam_without_replacing_corners() {
         let mut ring = json::Owned::from_bytes(

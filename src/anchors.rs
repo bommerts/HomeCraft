@@ -643,19 +643,32 @@ fn normalize_measurements(plan: &mut PlanEdit<'_>) {
     }
 }
 
+pub(crate) fn repair_dimensions(lib: PlanRef<'_>, plan: &mut PlanEdit<'_>, migration: bool) {
+    if migration {
+        note_layers(plan)
+    } else {
+        refresh_automatic(lib, plan)
+    }
+    normalize_measurements(plan)
+}
+
 /// # Safety
 /// The caller owns the plan exclusively through migration or automatic
 /// regeneration, including updates to attached labels and layer overrides.
 #[no_mangle]
 pub unsafe extern "C" fn normalize_dimensions(p: *mut Json, migration: bool) {
-    if migration {
-        note_layers(&mut unsafe { PlanEdit::from_raw(p) });
+    let catalog = if migration || (!editor_available() && !rendering_copy()) {
+        null_mut()
     } else {
-        unsafe {
-            refresh_dimensions(p);
-        }
+        scene_library().data
+    };
+    unsafe {
+        repair_dimensions(
+            PlanRef::from_raw(catalog),
+            &mut PlanEdit::from_raw(p),
+            migration,
+        )
     }
-    normalize_measurements(&mut unsafe { PlanEdit::from_raw(p) });
 }
 
 pub(crate) fn exterior_edge(wall: PlanRef<'_>, e: Stretch) -> i32 {

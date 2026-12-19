@@ -639,7 +639,7 @@ unsafe fn migrate(p: *mut Json) -> bool {
     normalize_electrical(p, true);
     normalize_mep(p, true);
     normalize_layout(p, true);
-    normalize_dimensions(p, true);
+    repair_dimensions(PlanRef::empty(), &mut PlanEdit::from_raw(p), true);
     normalize_cameras(p, true);
     normalize_solar(p, true);
     normalize_render(p, true);
@@ -1829,7 +1829,16 @@ pub unsafe extern "C" fn commit_action(d: *mut Document, label: *mut i8) -> bool
     normalize_frames((*d).plan, false);
     normalize_schedules(&mut PlanEdit::from_raw((*d).plan));
     normalize_layout((*d).plan, false);
-    normalize_dimensions((*d).plan, false);
+    let catalog = if editor_available() || rendering_copy() {
+        scene_library().data
+    } else {
+        null_mut()
+    };
+    repair_dimensions(
+        PlanRef::from_raw(catalog),
+        &mut PlanEdit::from_raw((*d).plan),
+        false,
+    );
     normalize_cameras((*d).plan, false);
     normalize_solar((*d).plan, false);
     normalize_render((*d).plan, false);

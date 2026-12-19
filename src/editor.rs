@@ -1553,7 +1553,13 @@ pub unsafe extern "C" fn edit_command(command: i32) {
             }
             AUTO_DIM => {
                 select_one(null_mut::<Json>());
-                ok = auto_dimensions(p, level_id(), false, null_mut::<Json>()) >= 0;
+                ok = automatic_dimensions(
+                    PlanRef::from_raw(scene_library().data),
+                    PlanEdit::from_raw(p),
+                    app().level.get(),
+                    false,
+                    PlanRef::empty(),
+                ) >= 0;
             }
             _ => {
                 if command >= LAYER_SETS && command < RECENT_PLAN {
