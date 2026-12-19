@@ -570,70 +570,162 @@ pub unsafe extern "C" fn render_copy_camera(p: *mut Json, dest: *mut Json, sourc
     copy_camera_look(unsafe { PlanEdit::from_raw(p) }, &to, &from, tab);
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn render_change(patch: *mut Json) {
-    if count(patch) == 0 {
-        return;
-    }
-    let p: *mut Json = plan();
-    let saved: *mut Json = current_camera();
-    let mut target: *mut Json = null_mut::<Json>();
-    known_options(
-        PlanEdit::from_raw(patch),
-        PlanRef::from_raw(scene_library().data),
-        true,
-    );
-    let mut edit: bool = false;
-    {
-        let mut i: i32 = 0;
-        while i < count(patch) {
-            {
-                let v0: *mut Json = at(patch, i);
-                if strcmp((*v0).key, c"nightLights".as_ptr().cast_mut()) == 0
-                    || strcmp((*v0).key, c"techniques".as_ptr().cast_mut()) == 0
-                {
-                    let r: *mut Json = ensure(p, c"rendering".as_ptr().cast_mut(), OBJECT);
-                    if strcmp((*v0).key, c"techniques".as_ptr().cast_mut()) == 0 {
-                        merge_fields(ensure(r, c"techniques".as_ptr().cast_mut(), OBJECT), v0);
-                    } else {
-                        put(r, (*v0).key, copy(v0));
-                    }
-                    edit = true;
-                } else {
-                    if target.is_null() {
-                        if !saved.is_null() {
-                            target = ensure(
-                                ensure(p, c"renderViews".as_ptr().cast_mut(), OBJECT),
-                                id(saved),
-                                OBJECT,
-                            );
-                        } else {
-                            if app().render_tabs.get().is_null() {
-                                app().render_tabs.set(node(OBJECT));
-                            }
-                            target = ensure(
-                                app().render_tabs.get(),
-                                slot_name().as_ptr().cast_mut(),
-                                OBJECT,
-                            );
-                        }
-                    }
-                    put(target, (*v0).key, copy(v0));
-                    if !saved.is_null() {
-                        edit = true;
-                    }
-                }
+fn global_render_field(key: &std::ffi::CStr) -> bool {
+    matches!(key.to_bytes(), b"nightLights" | b"techniques")
+}
+
+/// Return whether this patch changed the drawing. Unsaved view changes
+/// belong to their tab and must stay out of plan history.
+fn install_render_patch(
+    mut drawing: PlanEdit<'_>,
+    mut tabs: PlanEdit<'_>,
+    tab: &std::ffi::CStr,
+    saved: Option<&std::ffi::CStr>,
+    patch: PlanRef<'_>,
+) -> bool {
+    let mut edited = false;
+    for value in patch.children() {
+        let Some(key) = value.key() else {
+            continue;
+        };
+        if global_render_field(key) {
+            let mut settings = drawing.ensure_object(c"rendering");
+            if key == c"techniques" {
+                settings.ensure_object(key).merge_from(value);
+            } else {
+                settings.copy_value(key, value);
             }
-            i += 1;
+            edited = true;
+        } else if let Some(camera) = saved {
+            drawing
+                .ensure_object(c"renderViews")
+                .ensure_object(camera)
+                .copy_value(key, value);
+            edited = true;
+        } else {
+            tabs.ensure_object(tab).copy_value(key, value);
         }
     }
-    app().rebuild.set(true);
-    if edit {
-        changed(true);
-    } else {
-        update_ui();
-        redraw();
+    edited
+}
+
+/// # Safety
+/// Called on the editor thread. The sanitized patch is detached from
+/// the current document, render tabs, and every editor-owned preview.
+unsafe fn publish_render_change(patch: PlanRef<'_>) {
+    let saved = {
+        // SAFETY: copy the key before any plan field or tab is changed.
+        let lens = unsafe { PlanRef::from_raw(app().lens.get()) };
+        let cameras = unsafe { PlanRef::from_raw(plan()) }.field(c"cameras");
+        (!lens.id().is_empty() && !cameras.find_id(lens.id()).is_null())
+            .then(|| lens.id().to_owned())
+    };
+    if saved.is_none()
+        && app().render_tabs.get().is_null()
+        && patch
+            .children()
+            .any(|v| v.key().is_some_and(|key| !global_render_field(key)))
+    {
+        app()
+            .render_tabs
+            .set(json::Owned::empty_object().into_raw());
     }
+    let tab = slot_name();
+    // SAFETY: plan and render_tabs are distinct owned roots on this
+    // editor. Both edits end before any native notification is sent.
+    let edited = install_render_patch(
+        unsafe { PlanEdit::from_raw(plan()) },
+        unsafe { PlanEdit::from_raw(app().render_tabs.get()) },
+        &tab,
+        saved.as_deref(),
+        patch,
+    );
+    app().rebuild.set(true);
+    if edited {
+        unsafe {
+            changed(true);
+        }
+    } else {
+        unsafe {
+            update_ui();
+            redraw();
+        }
+    }
+}
+
+/// # Safety
+/// The active editor and its catalog must be live on this thread.
+pub(crate) unsafe fn change_render_settings(mut patch: json::Owned) {
+    if !on_editor_thread() || patch.view().kind() != OBJECT || patch.view().count() == 0 {
+        return;
+    }
+    known_options(
+        patch.edit(),
+        unsafe { PlanRef::from_raw(scene_library().data) },
+        true,
+    );
+    unsafe {
+        publish_render_change(patch.view());
+    }
+}
+
+/// # Safety
+/// The caller lends a writable settings object on the editor thread.
+/// The native API also leaves the normalized edits in that object.
+#[no_mangle]
+pub unsafe extern "C" fn render_change(patch: *mut Json) {
+    if !on_editor_thread() {
+        return;
+    }
+    let mut patch = unsafe { PlanEdit::from_raw(patch) };
+    if patch.view().kind() != OBJECT || patch.view().count() == 0 {
+        return;
+    }
+    known_options(
+        patch.reborrow(),
+        unsafe { PlanRef::from_raw(scene_library().data) },
+        true,
+    );
+    // The native input can be a view inside the drawing. Clone before
+    // updating its parent or dispatching any editor notifications.
+    if let Some(snapshot) = patch.into_view().duplicate() {
+        unsafe {
+            publish_render_change(snapshot.view());
+        }
+    }
+}
+
+#[test]
+fn saved_camera_and_unsaved_tab_changes_have_separate_destinations() {
+    let mut drawing = json::Owned::empty_object();
+    let mut tabs = json::Owned::empty_object();
+    let patch = json::Owned::from_bytes(br#"{"shadows":true,"technique":"clay"}"#).unwrap();
+    assert!(!install_render_patch(
+        drawing.edit(),
+        tabs.edit(),
+        c"tab4",
+        None,
+        patch.view()
+    ));
+    assert_eq!(drawing.view().count(), 0);
+    assert!(tabs.view().field(c"tab4").flag(c"shadows"));
+    let patch = json::Owned::from_bytes(
+        br#"{"shadows":false,"nightLights":true,"techniques":{"camera":"pbr"}}"#,
+    )
+    .unwrap();
+    assert!(install_render_patch(
+        drawing.edit(),
+        tabs.edit(),
+        c"tab4",
+        Some(c"portrait"),
+        patch.view()
+    ));
+    let saved = drawing.view().field(c"renderViews").field(c"portrait");
+    assert!(!saved.flag(c"shadows") && saved.has(c"shadows"));
+    assert!(!saved.has(c"nightLights") && !saved.has(c"techniques"));
+    let defaults = drawing.view().field(c"rendering");
+    assert!(defaults.flag(c"nightLights") && defaults.field(c"techniques").is(c"camera", c"pbr"));
+    assert!(tabs.view().field(c"tab4").flag(c"shadows"));
 }
 
 #[derive(Clone, Copy)]
@@ -983,7 +1075,7 @@ unsafe fn choose_backdrop() {
     }
     if mark.current() {
         unsafe {
-            render_change(patch.as_mut_ptr());
+            change_render_settings(patch);
         }
         if mark.same_drawing() {
             unsafe {
@@ -2292,46 +2384,92 @@ unsafe fn render_dialog(cmd: i32) {
     drop(patch);
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct RenderSettingsRecord653 {
-    pub cmd: i32,
-    pub field: *mut i8,
-}
-const TOGGLES: [RenderSettingsRecord653; 8] = [
-    RenderSettingsRecord653 {
-        cmd: R_REFLECT,
-        field: c"reflections".as_ptr().cast_mut(),
-    },
-    RenderSettingsRecord653 {
-        cmd: R_DENOISE,
-        field: c"ptDenoise".as_ptr().cast_mut(),
-    },
-    RenderSettingsRecord653 {
-        cmd: R_EDGES,
-        field: c"handDrawnOnTop".as_ptr().cast_mut(),
-    },
-    RenderSettingsRecord653 {
-        cmd: R_AO,
-        field: c"ao".as_ptr().cast_mut(),
-    },
-    RenderSettingsRecord653 {
-        cmd: R_BLOOM,
-        field: c"bloom".as_ptr().cast_mut(),
-    },
-    RenderSettingsRecord653 {
-        cmd: R_SKY,
-        field: c"sky".as_ptr().cast_mut(),
-    },
-    RenderSettingsRecord653 {
-        cmd: SUN_ON,
-        field: c"sunlight".as_ptr().cast_mut(),
-    },
-    RenderSettingsRecord653 {
-        cmd: SUN_NIGHT,
-        field: c"nightLights".as_ptr().cast_mut(),
-    },
+const TOGGLES: [(i32, &std::ffi::CStr); 8] = [
+    (R_REFLECT, c"reflections"),
+    (R_DENOISE, c"ptDenoise"),
+    (R_EDGES, c"handDrawnOnTop"),
+    (R_AO, c"ao"),
+    (R_BLOOM, c"bloom"),
+    (R_SKY, c"sky"),
+    (SUN_ON, c"sunlight"),
+    (SUN_NIGHT, c"nightLights"),
 ];
+
+fn render_command_patch(cmd: i32, current: PlanRef<'_>, ortho: bool) -> json::Owned {
+    let mut result = json::Owned::empty_object();
+    let mut patch = result.edit();
+    if let Some(index) = COMMANDS.iter().position(|&id| id == cmd) {
+        patch.set_text(c"technique", MODES[index]);
+    } else if cmd == R_TRACE {
+        patch.set_text(
+            c"technique",
+            if mode_command(current) == R_PBR {
+                c"standard"
+            } else {
+                c"pbr"
+            },
+        );
+    } else if matches!(cmd, R_NEXT | R_PREV) {
+        let mut index = mode_index(current.text(c"technique"));
+        let step = if cmd == R_NEXT { 1 } else { -1 };
+        for _ in MODES {
+            index = (index + step).rem_euclid(MODES.len() as i32);
+            if !ortho || COMMANDS[index as usize] != R_PBR {
+                patch.set_text(c"technique", MODES[index as usize]);
+                break;
+            }
+        }
+    }
+    for (id, key) in TOGGLES {
+        if cmd == id {
+            let on = !current.flag(key);
+            patch.set_flag(key, on);
+            if cmd == R_SKY {
+                patch.set_text(c"backdrop", if on { c"sky" } else { c"color" });
+            }
+        }
+    }
+    result
+}
+
+#[test]
+fn render_commands_cycle_in_order_and_keep_orthographic_modes_supported() {
+    let mut view = json::Owned::empty_object();
+    for (i, mode) in MODES.into_iter().enumerate() {
+        view.edit().set_text(c"technique", mode);
+        for (cmd, step) in [(R_NEXT, 1), (R_PREV, MODES.len() - 1)] {
+            let next = (i + step) % MODES.len();
+            assert_eq!(
+                render_command_patch(cmd, view.view(), false)
+                    .view()
+                    .text(c"technique"),
+                MODES[next]
+            );
+            let allowed = if COMMANDS[next] == R_PBR {
+                (next + step) % MODES.len()
+            } else {
+                next
+            };
+            assert_eq!(
+                render_command_patch(cmd, view.view(), true)
+                    .view()
+                    .text(c"technique"),
+                MODES[allowed]
+            );
+        }
+    }
+    for (cmd, key) in TOGGLES {
+        let enabled = render_command_patch(cmd, PlanRef::empty(), false);
+        assert!(enabled.view().flag(key));
+        let disabled = render_command_patch(cmd, enabled.view(), false);
+        assert!(disabled.view().has(key) && !disabled.view().flag(key));
+        if cmd == R_SKY {
+            assert!(enabled.view().is(c"backdrop", c"sky"));
+            assert!(disabled.view().is(c"backdrop", c"color"));
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Default)]
 struct Sliders {
@@ -3036,159 +3174,85 @@ unsafe fn export_dialog() {
     drop(o);
 }
 
+/// # Safety
+/// Windows lends the active menu on its editor thread. Finish all menu
+/// writes before sending any messages to toolbar windows.
 #[no_mangle]
 pub unsafe extern "C" fn render_checks(menu: *mut c_void) {
-    let mut settings = active_render_settings();
-    let o = settings.as_mut_ptr();
-    let mode: i32 = mode_command(settings.view());
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[i32; 9]>() / size_of::<i32>()) as i32)) {
-            {
-                let cmd: i32 = COMMANDS[i as usize];
-                CheckMenuItem(menu, cmd as u32, (if mode == cmd { 8 } else { 0 }) as u32);
-                SendMessageW(
-                    app().render_bar.get(),
-                    (1024 + 2) as u32,
-                    cmd as u64,
-                    ((mode == cmd) as i32) as i64,
-                );
+    if !on_editor_thread() {
+        return;
+    }
+    let settings = unsafe { active_render_settings() };
+    let o = settings.view();
+    let mode = mode_command(o);
+    let can_trace = !unsafe { orthographic_view() };
+    let study = study_running();
+    let show_bar = unsafe { PlanRef::from_raw(app().prefs.get()) }.flag(c"renderingBar");
+    let bar = app().render_bar.get();
+    let camera = app().camera_bar.get();
+    let view = ViewMark::capture();
+    let modes = COMMANDS.map(|cmd| (cmd, mode == cmd));
+    let toggles = TOGGLES.map(|(cmd, key)| (cmd, o.flag(key)));
+    let drags = [SUN_MOVE, MOON_MOVE, R_ROTATE].map(|cmd| {
+        (
+            cmd,
+            app().view.get() > PLAN_VIEW && app().mouse_nav.get() == cmd,
+        )
+    });
+    let hidden = o.flag(c"hideFacingWalls");
+    let checks = [
+        (R_TRACE, mode == R_PBR),
+        (R_DEPTH, o.flag(c"depthCue")),
+        (
+            R_SLICE,
+            [c"sliceX", c"sliceY", c"sliceZ"]
+                .into_iter()
+                .any(|key| o.flag(key)),
+        ),
+        (R_BAR, show_bar),
+        (SUN_STUDY, study),
+        (NAV_SHADOW, o.flag(c"shadows")),
+        (NAV_HIDE, hidden),
+    ];
+    for (id, checked) in modes.into_iter().chain(toggles).chain(drags).chain(checks) {
+        // SAFETY: only a command identifier and flag reach the menu.
+        unsafe {
+            CheckMenuItem(menu, id as u32, if checked { 8 } else { 0 });
+        }
+    }
+    for (id, enabled) in [
+        (R_TRACE, can_trace),
+        (R_PBR, can_trace),
+        (R_DENOISE, mode == R_PBR),
+    ] {
+        unsafe {
+            EnableMenuItem(menu, id as u32, u32::from(!enabled));
+        }
+    }
+    const ENABLE: u32 = 1024 + 1;
+    const CHECK: u32 = 1024 + 2;
+    let buttons = modes
+        .into_iter()
+        .chain(toggles)
+        .map(|(cmd, on)| (CHECK, cmd, on))
+        .chain([(ENABLE, R_PBR, can_trace), (CHECK, SUN_STUDY, study)]);
+    for (msg, id, on) in buttons {
+        if !view.current() || app().render_bar.get() != bar {
+            return;
+        }
+        if !bar.is_null() {
+            // SAFETY: the toolbar receives only scalar values. Recheck
+            // the original view and handle after each synchronous send.
+            unsafe {
+                SendMessageW(bar, msg, id as u64, i64::from(on));
             }
-            i += 1;
         }
     }
-    {
-        let mut i: i32 = 0;
-        while (i
-            < ((size_of::<[RenderSettingsRecord653; 8]>() / size_of::<RenderSettingsRecord653>())
-                as i32))
-        {
-            {
-                let cmd: i32 = TOGGLES[i as usize].cmd;
-                let on: bool = flag(o, TOGGLES[i as usize].field);
-                CheckMenuItem(
-                    menu,
-                    cmd as u32,
-                    (if (on as i32) != 0 { 8 } else { 0 }) as u32,
-                );
-                SendMessageW(
-                    app().render_bar.get(),
-                    (1024 + 2) as u32,
-                    cmd as u64,
-                    on as i64,
-                );
-            }
-            i += 1;
+    if view.current() && !camera.is_null() && app().camera_bar.get() == camera {
+        unsafe {
+            SendMessageW(camera, CHECK, NAV_HIDE as u64, i64::from(hidden));
         }
     }
-    let mut drags: [i32; 3] = [SUN_MOVE, MOON_MOVE, R_ROTATE];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[i32; 3]>() / size_of::<i32>()) as i32)) {
-            CheckMenuItem(
-                menu,
-                drags[i as usize] as u32,
-                (if app().view.get() > PLAN_VIEW && app().mouse_nav.get() == drags[i as usize] {
-                    8
-                } else {
-                    0
-                }) as u32,
-            );
-            i += 1;
-        }
-    }
-    let can_trace: bool = !orthographic_view();
-    CheckMenuItem(
-        menu,
-        R_TRACE as u32,
-        (if mode == R_PBR { 8 } else { 0 }) as u32,
-    );
-    CheckMenuItem(
-        menu,
-        R_DEPTH as u32,
-        (if (flag(o, c"depthCue".as_ptr().cast_mut()) as i32) != 0 {
-            8
-        } else {
-            0
-        }) as u32,
-    );
-    EnableMenuItem(
-        menu,
-        R_TRACE as u32,
-        (0 | (if (can_trace as i32) != 0 { 0 } else { 1 })) as u32,
-    );
-    EnableMenuItem(
-        menu,
-        R_PBR as u32,
-        (0 | (if (can_trace as i32) != 0 { 0 } else { 1 })) as u32,
-    );
-    SendMessageW(
-        app().render_bar.get(),
-        (1024 + 1) as u32,
-        R_PBR as u64,
-        can_trace as i64,
-    );
-    EnableMenuItem(
-        menu,
-        R_DENOISE as u32,
-        (0 | (if mode == R_PBR { 0 } else { 1 })) as u32,
-    );
-    CheckMenuItem(
-        menu,
-        R_SLICE as u32,
-        (if (flag(o, c"sliceX".as_ptr().cast_mut()) as i32) != 0
-            || (flag(o, c"sliceY".as_ptr().cast_mut()) as i32) != 0
-            || (flag(o, c"sliceZ".as_ptr().cast_mut()) as i32) != 0
-        {
-            8
-        } else {
-            0
-        }) as u32,
-    );
-    CheckMenuItem(
-        menu,
-        R_BAR as u32,
-        (if (flag(app().prefs.get(), c"renderingBar".as_ptr().cast_mut()) as i32) != 0 {
-            8
-        } else {
-            0
-        }) as u32,
-    );
-    CheckMenuItem(
-        menu,
-        SUN_STUDY as u32,
-        (if (study_running() as i32) != 0 { 8 } else { 0 }) as u32,
-    );
-    SendMessageW(
-        app().render_bar.get(),
-        (1024 + 2) as u32,
-        SUN_STUDY as u64,
-        study_running() as i64,
-    );
-    CheckMenuItem(
-        menu,
-        NAV_SHADOW as u32,
-        (if (flag(o, c"shadows".as_ptr().cast_mut()) as i32) != 0 {
-            8
-        } else {
-            0
-        }) as u32,
-    );
-    CheckMenuItem(
-        menu,
-        NAV_HIDE as u32,
-        (if (flag(o, c"hideFacingWalls".as_ptr().cast_mut()) as i32) != 0 {
-            8
-        } else {
-            0
-        }) as u32,
-    );
-    SendMessageW(
-        app().camera_bar.get(),
-        (1024 + 2) as u32,
-        NAV_HIDE as u64,
-        flag(o, c"hideFacingWalls".as_ptr().cast_mut()) as i64,
-    );
 }
 
 #[no_mangle]
@@ -3239,69 +3303,14 @@ pub unsafe extern "C" fn render_command(cmd: i32) -> bool {
         render_dialog(cmd);
         return true;
     }
-    let mut settings = active_render_settings();
-    let o = settings.as_mut_ptr();
-    let patch: *mut Json = node(OBJECT);
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[i32; 9]>() / size_of::<i32>()) as i32)) {
-            if COMMANDS[i as usize] == cmd {
-                PlanEdit::from_raw(patch).set_text(c"technique", MODES[i as usize]);
-            }
-            i += 1;
-        }
+    let settings = unsafe { active_render_settings() };
+    let patch = render_command_patch(
+        cmd,
+        settings.view(),
+        matches!(cmd, R_NEXT | R_PREV) && unsafe { orthographic_view() },
+    );
+    unsafe {
+        change_render_settings(patch);
     }
-    if cmd == R_TRACE {
-        setstr(
-            patch,
-            c"technique".as_ptr().cast_mut(),
-            if mode_command(settings.view()) == R_PBR {
-                c"standard".as_ptr().cast_mut()
-            } else {
-                c"pbr".as_ptr().cast_mut()
-            },
-        );
-    }
-    if cmd == R_NEXT || cmd == R_PREV {
-        let mut i: i32 = mode_index(PlanRef::from_raw(o).text(c"technique"));
-        loop {
-            {
-                i = ((i
-                    + ((size_of::<[*mut i8; 9]>() / size_of::<*mut i8>()) as i32)
-                    + (if cmd == R_NEXT { 1 } else { (-1i32) }))
-                    % ((size_of::<[*mut i8; 9]>() / size_of::<*mut i8>()) as i32));
-            }
-            if !((orthographic_view() as i32) != 0 && COMMANDS[i as usize] == R_PBR) {
-                break;
-            }
-        }
-        PlanEdit::from_raw(patch).set_text(c"technique", MODES[i as usize]);
-    }
-    {
-        let mut i: i32 = 0;
-        while (i
-            < ((size_of::<[RenderSettingsRecord653; 8]>() / size_of::<RenderSettingsRecord653>())
-                as i32))
-        {
-            if cmd == TOGGLES[i as usize].cmd {
-                let key: *mut i8 = TOGGLES[i as usize].field;
-                setbool(patch, key, !flag(o, key));
-                if cmd == R_SKY {
-                    setstr(
-                        patch,
-                        c"backdrop".as_ptr().cast_mut(),
-                        if (flag(o, key) as i32) != 0 {
-                            c"color".as_ptr().cast_mut()
-                        } else {
-                            c"sky".as_ptr().cast_mut()
-                        },
-                    );
-                }
-            }
-            i += 1;
-        }
-    }
-    render_change(patch);
-    drop(patch);
-    return true;
+    true
 }

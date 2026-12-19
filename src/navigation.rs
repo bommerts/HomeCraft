@@ -1660,7 +1660,7 @@ pub unsafe extern "C" fn nav_command(cmd: i32) -> bool {
                 c"shadows"
             };
             patch.edit().set_flag(key, !opts.view().flag(key));
-            render_change(patch.as_mut_ptr());
+            change_render_settings(patch);
         } else {
             move_key(cmd, false);
         }

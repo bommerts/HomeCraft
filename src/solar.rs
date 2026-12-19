@@ -3236,7 +3236,7 @@ pub unsafe extern "C" fn place_sky_body(pixel: V) {
         v(az, el),
         PlanRef::from_raw(plan()).settings().num(c"northAngle"),
     );
-    render_change(patch.as_mut_ptr());
+    change_render_settings(patch);
 }
 
 #[derive(Clone, Copy, Default)]
@@ -3274,7 +3274,7 @@ pub unsafe extern "C" fn sun_interact(cmd: i32, diff: V, commit0: bool) -> bool 
         let patch = app().render_preview.replace(null_mut());
         DRAG.set(SkyDrag::default());
         if let Some(mut patch) = json::Owned::take_root(patch) {
-            render_change(patch.as_mut_ptr());
+            change_render_settings(patch);
         }
     } else {
         let mut drag = DRAG.get();
