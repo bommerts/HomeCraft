@@ -1,4 +1,5 @@
 use crate::*;
+use std::ffi::{CStr, CString};
 thread_local! {
     static PALETTE: std::cell::Cell<PlanPalette> = std::cell::Cell::new(PlanPalette {
         line: 0xff640a,
@@ -342,8 +343,8 @@ fn rgb(c: u32) -> u32 {
         | (((c as u8) as u32) << 16));
 }
 
-unsafe fn display_color(d: *mut Draw, mut ink: u32) -> u32 {
-    if ink == 4294967295u32 || ((*d).overlay as i32) != 0 {
+fn display_color(d: &Draw, mut ink: u32) -> u32 {
+    if ink == 4294967295u32 || d.overlay {
         return ink;
     }
     if app().monochrome.get() {
@@ -403,8 +404,7 @@ fn rank_hit(
     Some(n)
 }
 
-unsafe fn hit_score(d: *mut Draw, distance: f64) {
-    let d = &mut *d;
+fn hit_score(d: &mut Draw, distance: f64) {
     if d.owner.is_null() {
         return;
     }
@@ -419,73 +419,36 @@ unsafe fn hit_score(d: *mut Draw, distance: f64) {
 before display theme conversion. Weights and text heights use their
 most frequent value so a single outline need not define a layer. */
 
-unsafe fn sample_ink(s: *mut Json, key: *mut i8, color0: u32) {
-    if color0 == 4294967295u32 || !get(s, key).is_null() {
+fn sample_ink(sample: &mut PlanEdit<'_>, key: &CStr, ink: u32) {
+    if ink == u32::MAX || !sample.view().field(key).is_null() {
         return;
     }
-    let mut out: [i8; 16] = [0; 16];
-    snprintf(
-        &raw mut out as *mut i8,
-        size_of::<[i8; 16]>(),
-        c"#%02x%02x%02x".as_ptr().cast_mut(),
-        (((color0 as u64) & 255u64) as u8) as i32,
-        ((((((color0 as u16) as i32) >> 8) as u64) & 255u64) as u8) as i32,
-        ((((color0 >> 16) as u64) & 255u64) as u8) as i32,
-    );
-    setstr(s, key, &raw mut out as *mut i8);
+    let color = CString::new(format!("#{:06x}", rgb(ink))).unwrap_or_default();
+    sample.set_text(key, &color);
 }
 
-unsafe fn sample_mode(s: *mut Json, field: *mut i8, histogram: *mut i8, n: i32) {
-    let mut key: [i8; 24] = [0; 24];
-    snprintf(
-        &raw mut key as *mut i8,
-        size_of::<[i8; 24]>(),
-        c"%d".as_ptr().cast_mut(),
-        n,
-    );
-    let h: *mut Json = ensure(s, histogram, OBJECT);
-    let mut entry: *mut Json = get(h, &raw mut key as *mut i8);
-    if entry.is_null() {
-        setnum(h, &raw mut key as *mut i8, 0.0f64);
-        entry = get(h, &raw mut key as *mut i8);
-    }
-    (*entry).number += 1.0;
-    if (*entry).number > num(h, c"peak".as_ptr().cast_mut()) {
-        setnum(h, c"peak".as_ptr().cast_mut(), (*entry).number);
-        setnum(s, field, n as f64);
+fn sample_mode(sample: &mut PlanEdit<'_>, field: &CStr, histogram: &CStr, n: i32) {
+    let key = decimal_key(f64::from(n));
+    let mut counts = sample.ensure_object(histogram);
+    let count = counts.view().num(&key) + 1.;
+    counts.set_number(&key, count);
+    if count > counts.view().num(c"peak") {
+        counts.set_number(c"peak", count);
+        sample.set_number(field, f64::from(n));
     }
 }
 
-unsafe fn sample_stroke(d: *mut Draw, ink: u32, fill: u32, width: i32) {
-    const STYLES: [*mut i8; 5] = [
-        c"Solid".as_ptr().cast_mut(),
-        c"Dashed".as_ptr().cast_mut(),
-        c"Dotted".as_ptr().cast_mut(),
-        c"Center".as_ptr().cast_mut(),
-        c"Hidden".as_ptr().cast_mut(),
-    ];
-    let s: *mut Json = (*d).sample;
-    sample_ink(s, c"color".as_ptr().cast_mut(), ink);
-    sample_ink(s, c"fill".as_ptr().cast_mut(), fill);
-    if ink != 4294967295u32 && width > 0 {
-        if get(s, c"lineStyle".as_ptr().cast_mut()).is_null() {
-            setstr(
-                s,
-                c"lineStyle".as_ptr().cast_mut(),
-                STYLES[(clamp(
-                    (*d).dash as f64,
-                    0.0f64,
-                    ((((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32) - 1) as f64),
-                ) as i32) as usize],
-            );
-        }
-        sample_mode(
-            s,
-            c"weight".as_ptr().cast_mut(),
-            c"weights".as_ptr().cast_mut(),
-            clamp(width as f64, 1.0f64, 128.0f64) as i32,
-        );
+fn sample_stroke(mut sample: PlanEdit<'_>, dash: i32, ink: u32, fill: u32, width: i32) {
+    const STYLES: [&CStr; 5] = [c"Solid", c"Dashed", c"Dotted", c"Center", c"Hidden"];
+    sample_ink(&mut sample, c"color", ink);
+    sample_ink(&mut sample, c"fill", fill);
+    if ink == u32::MAX || width <= 0 {
+        return;
     }
+    if sample.view().field(c"lineStyle").is_null() {
+        sample.set_text(c"lineStyle", STYLES[dash.clamp(0, 4) as usize]);
+    }
+    sample_mode(&mut sample, c"weight", c"weights", width.min(128));
 }
 
 /* Collect the geometry for each object before applying a selection modifier.
@@ -532,10 +495,6 @@ fn marquee_relink(entries: &mut [MarqueeEntry], buckets: &mut [i32]) {
     }
 }
 
-unsafe fn marquee_entry(d: *mut Draw, o: *mut Json) -> *mut MarqueeEntry {
-    (*d).entry(o).map_or(null_mut(), std::ptr::from_mut)
-}
-
 fn overlaps_axis(origin: f64, delta: f64, lo: f64, hi: f64, range: &mut Range1) -> bool {
     if delta.abs() < 1e-12 {
         return origin >= lo && origin <= hi;
@@ -567,16 +526,16 @@ fn touches_box(r: Bounds, points: &[V], closed: bool) -> bool {
     closed && points.len() >= 3 && crate::geometry::contains(points, r.lo)
 }
 
-unsafe fn marquee_geometry(d: *mut Draw, points: &[V], closed: bool) {
-    let e = marquee_entry(d, (*d).owner);
-    if e.is_null() {
+fn marquee_geometry(d: &mut Draw, points: &[V], closed: bool) {
+    let (crossing, region) = (d.crossing, d.region);
+    let Some(e) = d.entry(d.owner) else {
         return;
-    }
-    if (*d).crossing {
-        (*e).touch = (*e).touch || touches_box((*d).region, points, closed);
+    };
+    if crossing {
+        e.touch |= touches_box(region, points, closed);
     } else {
         for &p in points {
-            crate::geometry::grow(&mut (*e).box_, p);
+            grow(&mut e.box_, p);
         }
     }
 }
@@ -637,7 +596,7 @@ unsafe fn path(
         return;
     }
     if !(*d).sample.is_null() {
-        sample_stroke(d, ink, fill, width);
+        sample_stroke(PlanEdit::from_raw((*d).sample), (*d).dash, ink, fill, width);
     }
     if (*d).measuring {
         if !(*d).capture.is_null() && (!(*d).skip_owner || ((*d).trace_attached as i32) != 0) {
@@ -668,11 +627,11 @@ unsafe fn path(
             return;
         }
         if (*d).selecting {
-            marquee_geometry(d, points, closed);
+            marquee_geometry(&mut *d, points, closed);
             return;
         }
         if closed && fill != u32::MAX && crate::geometry::contains(points, (*d).test) {
-            hit_score(d, 0.0);
+            hit_score(&mut *d, 0.0);
         }
         let tolerance = clamp(
             number(app().prefs.get(), c"snapRadius".as_ptr().cast_mut(), 12.0),
@@ -685,7 +644,7 @@ unsafe fn path(
             let c = closest((*d).test, points[i], points[previous]);
             let distance = dist(c, (*d).test) * tool_zoom();
             if distance <= tolerance {
-                hit_score(d, distance)
+                hit_score(&mut *d, distance)
             }
         }
         return;
@@ -713,8 +672,8 @@ unsafe fn path(
     // data is in the local screen buffer and no plan node is borrowed.
     let dc = unsafe { (*d).dc };
     let selected = unsafe { (*d).selected };
-    ink = unsafe { display_color(d, ink) };
-    fill = unsafe { display_color(d, fill) };
+    ink = unsafe { display_color(&*d, ink) };
+    fill = unsafe { display_color(&*d, fill) };
     if selected && fill != u32::MAX {
         fill = blend_color(fill, PALETTE.get().fill, PALETTE.get().fill_alpha);
     }
@@ -771,212 +730,12 @@ unsafe fn segment(d: *mut Draw, a: V, b: V, ink: u32, width: i32) {
     path(d, &q, false, ink, 4294967295u32, width);
 }
 
-unsafe fn aligned_caption(
-    d: *mut Draw,
-    mut at0: V,
-    s: *mut i8,
-    mut size: i32,
-    ink: u32,
-    angle: f64,
-    bold: bool,
-    italic: bool,
-    fill: bool,
-    align: u32,
-) {
-    if (*s) == 0 || ((*d).fitting as i32) != 0 {
-        return;
-    }
-    if !(*d).sample.is_null() {
-        sample_ink((*d).sample, c"color".as_ptr().cast_mut(), ink);
-        sample_mode(
-            (*d).sample,
-            c"textSize".as_ptr().cast_mut(),
-            c"textSizes".as_ptr().cast_mut(),
-            clamp(size as f64, 1.0f64, 512.0f64) as i32,
-        );
-    }
-    if ((*d).selecting as i32) != 0 && !(*d).measuring && ((*d).centers as i32) != 0 {
-        marquee_geometry(d, &[at0], false);
-        return;
-    }
-    if ((*d).measuring as i32) != 0 || ((*d).selecting as i32) != 0 {
-        if !(*d).dc.is_null() || !(*d).measuring {
-            let w: f64 = fmax(
-                size as f64,
-                ((strlen(s) * (size as usize)) as f64) * 0.59f64,
-            ) / tool_zoom();
-            let h: f64 = ((size as f64) * 1.25f64) / tool_zoom();
-            let c: V = add(
-                at0,
-                rotate(
-                    v(
-                        if align == 0u32 {
-                            (w * 0.5f64)
-                        } else {
-                            (if align == 2u32 {
-                                ((-w) * 0.5f64)
-                            } else {
-                                0.0f64
-                            })
-                        },
-                        0.0f64,
-                    ),
-                    angle,
-                ),
-            );
-            let mut box_: [V; 4] = [V::default(); 4];
-            footprint(c, angle, w, h, &raw mut box_ as *mut V);
-            if !(*d).measuring {
-                marquee_geometry(d, &box_, true);
-            } else {
-                {
-                    let mut i: i32 = 0;
-                    while i < 4 {
-                        include(&raw mut (*d).extent, box_[i as usize]);
-                        i += 1;
-                    }
-                }
-            }
-        }
-        return;
-    }
-    if !(*d).writer.is_null() {
-        dxf_caption(
-            (*d).writer,
-            at0,
-            s,
-            ((size as f64) * 0.72f64) / tool_zoom(),
-            angle,
-            ink,
-            align,
-            1,
-        );
-        if ((*d).collect as i32) != 0 && !(*d).openings {
-            note_obstacle(
-                d,
-                FrameLabelBox {
-                    center: at0,
-                    axis: rotate(v(1.0f64, 0.0f64), angle),
-                    half_width: (((strlen(s) * (size as usize)) as f64) * 0.3f64) / tool_zoom(),
-                    half_height: ((size as f64) * 0.55f64) / tool_zoom(),
-                    wall: false,
-                },
-            );
-        }
-        return;
-    }
-    if (*d).dc.is_null() {
-        let mut diff: V = rotate(mul(sub(at0, (*d).test), tool_zoom()), -angle);
-        let half: f64 = fmax(10.0f64, ((strlen(s) * (size as usize)) as f64) * 0.3f64);
-        if align != 6u32 {
-            diff.x += if align == 0u32 { (-half) } else { half };
-        }
-        if (!(*d).owner.is_null() && fabs(diff.y) < (size as f64) * 0.75f64 && fabs(diff.x) < half)
-        {
-            hit_score(
-                d,
-                if !get((*d).owner, c"name".as_ptr().cast_mut()).is_null()
-                    && !get((*d).owner, c"at".as_ptr().cast_mut()).is_null()
-                {
-                    100000.0f64
-                } else {
-                    0.0f64
-                },
-            );
-        }
-        return;
-    }
-    let mut buf: [u16; 1024] = [0; 1024];
-    wide_source(&mut buf, s);
-    if !app().printing.get() {
-        size = ui_px(size);
-    }
-    let a: tagPOINT = pixel(add(
-        at0,
-        rotate(
-            v(0.0f64, (-size as f64) / (2.0f64 * app().zoom.get())),
-            angle,
-        ),
-    ));
-    let rotation: i32 =
-        round(((-fmod(angle, 2.0f64 * 3.141592653589793f64)) * 1800.0f64) / 3.141592653589793f64)
-            as i32;
-    let font: *mut c_void = CreateFontW(
-        -size,
-        0,
-        rotation,
-        rotation,
-        if (bold as i32) != 0 { 700 } else { 400 },
-        italic as u32,
-        0u32,
-        0u32,
-        1u32,
-        0u32,
-        0u32,
-        (if (app().printing.get() as i32) != 0 {
-            4
-        } else {
-            5
-        }) as u32,
-        0u32,
-        wide_ptr!("Segoe UI"),
-    );
-    let old: *mut c_void = SelectObject((*d).dc, font);
-    if ((*d).collect as i32) != 0 && !(*d).openings {
-        let mut measure: tagSIZE = tagSIZE::default();
-        if GetTextExtentPoint32W(
-            (*d).dc,
-            &raw mut buf as *mut u16,
-            wcslen(&raw mut buf as *mut u16) as i32,
-            &raw mut measure,
-        ) != 0
-        {
-            note_obstacle(
-                d,
-                FrameLabelBox {
-                    center: at0,
-                    axis: rotate(v(1.0f64, 0.0f64), angle),
-                    half_width: ((measure.cx as f64) * 0.5f64) / app().zoom.get() + 1.5f64,
-                    half_height: ((measure.cy as f64) * 0.5f64) / app().zoom.get() + 1.5f64,
-                    wall: false,
-                },
-            );
-        }
-    }
-    SetTextColor(
-        (*d).dc,
-        if ((*d).selected as i32) != 0 {
-            PALETTE.get().line
-        } else {
-            display_color(d, ink)
-        },
-    );
-    let old_align: u32 = SetTextAlign((*d).dc, align | 0u32);
-    let mut previous: i32 = 0;
-    let mut bg: u32 = 0u32;
-    if fill {
-        previous = SetBkMode((*d).dc, 2);
-        bg = SetBkColor((*d).dc, PALETTE.get().background);
-    }
-    TextOutW(
-        (*d).dc,
-        a.x,
-        a.y,
-        &raw mut buf as *mut u16,
-        wcslen(&raw mut buf as *mut u16) as i32,
-    );
-    SetTextAlign((*d).dc, old_align);
-    if fill {
-        SetBkColor((*d).dc, bg);
-        SetBkMode((*d).dc, previous);
-    }
-    SelectObject((*d).dc, old);
-    DeleteObject(font);
-}
-
+/// # Safety
+/// The draw pass must be exclusively available for this call. The
+/// terminated label is readable and separate from editable samples.
 unsafe fn styled_caption(
     d: *mut Draw,
-    at0: V,
+    at: V,
     s: *mut i8,
     size: i32,
     ink: u32,
@@ -985,7 +744,21 @@ unsafe fn styled_caption(
     italic: bool,
     fill: bool,
 ) {
-    aligned_caption(d, at0, s, size, ink, angle, bold, italic, fill, 6u32);
+    if s.is_null() {
+        return;
+    }
+    let mut canvas = unsafe { PlanCanvas::bind(&mut *d) };
+    canvas.caption(
+        at,
+        unsafe { CStr::from_ptr(s) },
+        size,
+        ink,
+        angle,
+        bold,
+        italic,
+        fill,
+        6,
+    );
 }
 
 unsafe fn rotated_caption(d: *mut Draw, at0: V, s: *mut i8, size: i32, ink: u32, angle: f64) {
@@ -3384,248 +3157,71 @@ unsafe fn cad_overlay(d: *mut Draw) {
     }
 }
 
+/// # Safety
+/// The pass owns its draw targets. The drawing, note and library are
+/// read-only for the duration of this synchronous paint.
 unsafe fn text_note(d: *mut Draw, o: *mut Json) {
-    let mut b: NoteBox = note_box(plan(), o);
-    let ink: u32 = rgb(color(b.ink, 2236702u32));
-    let mut rect: [V; 4] = [
-        note_location(&raw mut b, b.left, 0.0f64),
-        note_location(&raw mut b, b.left + b.width, 0.0f64),
-        note_location(&raw mut b, b.left + b.width, b.height),
-        note_location(&raw mut b, b.left, b.height),
-    ];
-    if (*d).dc.is_null()
-        || ((*d).measuring as i32) != 0
-        || ((*d).selected as i32) != 0
-        || (flag(o, c"border".as_ptr().cast_mut()) as i32) != 0
-        || (*b.fill as i32) != 0
-    {
-        let fill: u32 = if (*b.fill as i32) != 0 {
-            rgb(color(b.fill, 16777215u32))
+    let (lib, drawing, note) = unsafe {
+        (
+            PlanRef::from_raw(app().lib.get().data),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(o),
+        )
+    };
+    let b = NoteLayout::new(lib, drawing, note);
+    let mut canvas = unsafe { PlanCanvas::bind(&mut *d) };
+    draw_note(&mut canvas, note, &b);
+}
+
+fn draw_note(canvas: &mut PlanCanvas<'_>, note: PlanRef<'_>, b: &NoteLayout<'_>) {
+    let ink = rgb(parse_color(b.ink.to_bytes(), true).unwrap_or(0x22211e));
+    let border = note.flag(c"border");
+    if !canvas.on_dc() || canvas.measuring() || canvas.selected() || border || !b.fill.is_empty() {
+        let fill = if b.fill.is_empty() {
+            u32::MAX
         } else {
-            4294967295u32
+            rgb(parse_color(b.fill.to_bytes(), true).unwrap_or(0xffffff))
         };
-        path(
-            d,
-            &rect,
-            true,
-            if (flag(o, c"border".as_ptr().cast_mut()) as i32) != 0 {
-                ink
-            } else {
-                fill
-            },
-            (if !(*d).dc.is_null() {
-                fill
-            } else {
-                ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
-                    | ((255u8 as u32) << 16))
-            }),
-            1,
+        canvas.polygon(
+            &b.corners(),
+            if border { ink } else { fill },
+            if canvas.on_dc() { fill } else { 0xffffff },
         );
     }
-    if !(*d).writer.is_null() {
-        let mut capacity: usize = 1usize;
-        {
-            let mut j: i32 = 0;
-            while j < b.n {
-                capacity += wcslen(*b.lines.offset(j as isize)) * 3usize + 1usize;
-                j += 1;
+    canvas.note_lines(b, ink);
+    for leader in note.field(c"leaders").children() {
+        let points = leader.field(c"pts");
+        if points.count() == 0 {
+            continue;
+        }
+        let start = b.leader(points.at(0).xy());
+        let mut draft = json::Owned::empty_object();
+        let mut shape = draft.edit();
+        if leader.flag(c"curved") {
+            shape.set_text(c"kind", c"spline");
+        }
+        let mut ring = json::Owned::empty_array();
+        ring.edit().append_owned(owned_point(start));
+        for point in points.children() {
+            if let Some(copy) = point.duplicate() {
+                ring.edit().append_owned(copy);
             }
         }
-        let label: *mut i8 = (resize(null_mut::<c_void>(), capacity) as *mut i8);
-        let mut end: *mut i8 = label;
-        {
-            let mut j: i32 = 0;
-            while j < b.n {
-                {
-                    if j != 0 {
-                        (*{
-                            let place = &raw mut end;
-                            let old = *place;
-                            *place = (*place).add(1);
-                            old
-                        }) = 10 as i8;
-                    }
-                    let n: i32 = WideCharToMultiByte(
-                        65001u32,
-                        0u32,
-                        *b.lines.offset(j as isize),
-                        -1i32,
-                        end,
-                        (capacity - (end.offset_from(label) as usize)) as i32,
-                        null_mut::<i8>(),
-                        null_mut::<i32>(),
-                    );
-                    if n != 0 {
-                        {
-                            let place = &raw mut end;
-                            *place = (*place).offset((n - 1) as isize);
-                            *place
-                        };
-                    }
-                }
-                j += 1;
-            }
-        }
-        (*end) = 0 as i8;
-        dxf_caption(
-            (*d).writer,
-            b.at,
-            label,
-            b.size,
-            b.angle,
-            ink,
-            (if (is(
-                o,
-                c"align".as_ptr().cast_mut(),
-                c"center".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                6
-            } else {
-                (if (is(
-                    o,
-                    c"align".as_ptr().cast_mut(),
-                    c"right".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                {
-                    2
-                } else {
-                    0
-                })
-            }) as u32,
-            2,
-        );
-        free(label as *mut c_void);
-    } else if !(*d).dc.is_null() && !(*d).measuring {
-        let height: i32 = px(clamp(b.size * app().zoom.get(), 2.0f64, 1024.0f64));
-        let angle: i32 = px(((-b.angle) * 1800.0f64) / 3.141592653589793f64);
-        let font: *mut c_void = CreateFontW(
-            -height,
-            0,
-            angle,
-            angle,
-            if (b.bold as i32) != 0 { 700 } else { 400 },
-            b.italic as u32,
-            b.underline as u32,
-            0u32,
-            1u32,
-            0u32,
-            0u32,
-            (if (app().printing.get() as i32) != 0 {
-                4
-            } else {
-                5
-            }) as u32,
-            0u32,
-            wide_ptr!("Segoe UI"),
-        );
-        let old: *mut c_void = SelectObject((*d).dc, font);
-        SetTextColor(
-            (*d).dc,
-            if ((*d).selected as i32) != 0 {
-                PALETTE.get().line
-            } else {
-                display_color(d, ink)
-            },
-        );
-        SetTextAlign(
-            (*d).dc,
-            (0 | (if (is(
-                o,
-                c"align".as_ptr().cast_mut(),
-                c"center".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                6
-            } else {
-                (if (is(
-                    o,
-                    c"align".as_ptr().cast_mut(),
-                    c"right".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                {
-                    2
-                } else {
-                    0
-                })
-            })) as u32,
-        );
-        {
-            let mut j: i32 = 0;
-            while j < b.n {
-                {
-                    let start: tagPOINT = pixel(note_location(
-                        &raw mut b,
-                        0.0f64,
-                        (j as f64) * 1.2f64 * b.size,
-                    ));
-                    let s: *mut u16 = *b.lines.offset(j as isize);
-                    TextOutW((*d).dc, start.x, start.y, s, wcslen(s) as i32);
-                }
-                j += 1;
-            }
-        }
-        SelectObject((*d).dc, old);
-        DeleteObject(font);
-    }
-    let leaders: *mut Json = get(o, c"leaders".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle4: while i < count(leaders) {
-            {
-                let l: *mut Json = at(leaders, i);
-                let pts: *mut Json = get(l, c"pts".as_ptr().cast_mut());
-                if count(pts) == 0 {
-                    {
-                        i += 1;
-                        continue 'cycle4;
-                    }
-                }
-                let at0: V = note_leader(&raw mut b, xy(at(pts, 0)));
-                let draft: *mut Json = node(OBJECT);
-                let points0: *mut Json = put(draft, c"pts".as_ptr().cast_mut(), node(ARRAY));
-                push(points0, point(at0));
-                {
-                    let mut j: i32 = 0;
-                    while j < count(pts) {
-                        push(points0, copy(at(pts, j)));
-                        j += 1;
-                    }
-                }
-                if flag(l, c"curved".as_ptr().cast_mut()) {
-                    setstr(
-                        draft,
-                        c"kind".as_ptr().cast_mut(),
-                        c"spline".as_ptr().cast_mut(),
-                    );
-                }
-                let g = cad_polyline(PlanRef::from_raw(draft), 96);
-                path(d, &g.points, false, ink, 4294967295u32, 1);
-                if g.points.len() > 1 {
-                    line_head(
-                        d,
-                        g.points[g.points.len() - 1],
-                        g.points[g.points.len() - 2],
-                        if (*text(l, c"head".as_ptr().cast_mut()) as i32) != 0 {
-                            text(l, c"head".as_ptr().cast_mut())
-                        } else {
-                            c"arrow".as_ptr().cast_mut()
-                        },
-                        b.size * 1.3f64,
-                        ink,
-                        1,
-                    );
-                }
-                drop(draft);
-            }
-            i += 1;
+        shape.replace(c"pts", ring);
+        let line = cad_polyline(shape.view(), 96);
+        canvas.polyline(&line.points, ink, 1);
+        if let [.., previous, tip] = line.points.as_slice() {
+            let head = leader.text(c"head");
+            canvas.head(
+                *tip,
+                *previous,
+                if head.is_empty() { c"arrow" } else { head },
+                b.size * 1.3,
+                ink,
+                1,
+            );
         }
     }
-    free_note_box(&raw mut b);
 }
 
 unsafe fn draw_block(d: *mut Draw, b: *mut Json) {
@@ -4456,7 +4052,7 @@ unsafe fn dashed(d: *mut Draw, a: V, b: V, ink: u32) {
         segment(d, a, b, ink, 1);
         return;
     }
-    let Some(pen) = Pen::dashed(false, display_color(d, ink)) else {
+    let Some(pen) = Pen::dashed(false, display_color(&*d, ink)) else {
         return;
     };
     // SAFETY: the preview DC remains live until the pen is restored.
@@ -4494,9 +4090,239 @@ mod canvas {
             // SAFETY: the stroke is scoped to this pass and restored on return.
             unsafe { dashed(self.0, a, b, ink) }
         }
-        pub(super) fn label(&mut self, at: V, text: &std::ffi::CStr, size: i32, ink: u32) {
-            // SAFETY: caption only reads this terminated string during the call.
-            unsafe { caption(self.0, at, text.as_ptr().cast_mut(), size, ink) }
+
+        pub(super) fn label(&mut self, at: V, text: &CStr, size: i32, ink: u32) {
+            self.caption(at, text, size, ink, 0., false, false, false, 6);
+        }
+        pub(super) fn measuring(&self) -> bool {
+            self.0.measuring
+        }
+        pub(super) fn selected(&self) -> bool {
+            self.0.selected
+        }
+        pub(super) fn polyline(&mut self, points: &[V], ink: u32, width: i32) {
+            // SAFETY: the draw pass consumes this borrowed path synchronously.
+            unsafe { path(self.0, points, false, ink, u32::MAX, width) }
+        }
+        pub(super) fn head(
+            &mut self,
+            tip: V,
+            previous: V,
+            kind: &CStr,
+            scale: f64,
+            ink: u32,
+            weight: i32,
+        ) {
+            // SAFETY: the arrow renderer only reads this terminated name.
+            unsafe {
+                line_head(
+                    self.0,
+                    tip,
+                    previous,
+                    kind.as_ptr().cast_mut(),
+                    scale,
+                    ink,
+                    weight,
+                )
+            }
+        }
+        fn ink(&self, color: u32) -> u32 {
+            if self.selected() {
+                PALETTE.get().line
+            } else {
+                display_color(self.0, color)
+            }
+        }
+        fn font(
+            height: i32,
+            rotation: i32,
+            bold: bool,
+            italic: bool,
+            underline: bool,
+        ) -> Option<UiFont> {
+            UiFont::new(
+                height.saturating_neg(),
+                rotation,
+                if bold { 700 } else { 400 },
+                italic,
+                underline,
+                if app().printing.get() { 4 } else { 5 },
+            )
+        }
+
+        pub(super) fn note_lines(&self, note: &NoteLayout<'_>, ink: u32) {
+            if !self.0.writer.is_null() {
+                let mut label = String::new();
+                for (i, line) in note.lines().enumerate() {
+                    if i != 0 {
+                        label.push('\n');
+                    }
+                    label.push_str(&String::from_utf16_lossy(line));
+                }
+                let text = CString::new(label).unwrap_or_default();
+                // SAFETY: the active writer belongs to this pass and copies
+                // text during the call. Notes use the top baseline.
+                unsafe {
+                    write_caption(
+                        self.0.writer,
+                        note.at,
+                        &text,
+                        note.size,
+                        note.angle,
+                        ink,
+                        note.align,
+                        2,
+                    );
+                }
+                return;
+            }
+            if !self.on_dc() || self.measuring() {
+                return;
+            }
+            let height = px(clamp(note.size * app().zoom.get(), 2., 1024.));
+            let angle = px(-note.angle * 1800. / std::f64::consts::PI);
+            let Some(font) = Self::font(height, angle, note.bold, note.italic, note.underline)
+            else {
+                return;
+            };
+            // SAFETY: all text operations finish before the font or DC
+            // is released. The guard also owns the saved drawing state.
+            let Some(mut run) = (unsafe { font.select(self.0.dc) }) else {
+                return;
+            };
+            run.style(self.ink(ink), note.align, None);
+            for (index, line) in note.lines().enumerate() {
+                let at = pixel(note.location(0., index as f64 * 1.2 * note.size));
+                run.draw(at, line);
+            }
+        }
+
+        pub(super) fn caption(
+            &mut self,
+            at: V,
+            text: &CStr,
+            mut size: i32,
+            ink: u32,
+            angle: f64,
+            bold: bool,
+            italic: bool,
+            fill: bool,
+            align: u32,
+        ) {
+            let d = &mut *self.0;
+            if text.is_empty() || d.fitting {
+                return;
+            }
+            if !d.sample.is_null() {
+                // SAFETY: the output is owned by this draw pass and is
+                // disjoint from the plan and caption string.
+                let mut sample = unsafe { PlanEdit::from_raw(d.sample) };
+                sample_ink(&mut sample, c"color", ink);
+                sample_mode(&mut sample, c"textSize", c"textSizes", size.clamp(1, 512));
+            }
+            if d.selecting && !d.measuring && d.centers {
+                marquee_geometry(d, &[at], false);
+                return;
+            }
+            let span = text.to_bytes().len() as f64 * f64::from(size);
+            if d.measuring || d.selecting {
+                if !d.dc.is_null() || !d.measuring {
+                    let w = fmax(f64::from(size), span * 0.59) / tool_zoom();
+                    let h = f64::from(size) * 1.25 / tool_zoom();
+                    let x = match align {
+                        0 => w * 0.5,
+                        2 => -w * 0.5,
+                        _ => 0.,
+                    };
+                    let center = add(at, rotate(v(x, 0.), angle));
+                    let corners = footprint_points(center, angle, w, h);
+                    if d.measuring {
+                        for p in corners {
+                            grow(&mut d.extent, p);
+                        }
+                    } else {
+                        marquee_geometry(d, &corners, true);
+                    }
+                }
+                return;
+            }
+            let obstacle = |half_width, half_height| FrameLabelBox {
+                center: at,
+                axis: rotate(v(1., 0.), angle),
+                half_width,
+                half_height,
+                wall: false,
+            };
+            if !d.writer.is_null() {
+                // SAFETY: the live DXF writer belongs to this pass.
+                unsafe {
+                    write_caption(
+                        d.writer,
+                        at,
+                        text,
+                        f64::from(size) * 0.72 / tool_zoom(),
+                        angle,
+                        ink,
+                        align,
+                        1,
+                    );
+                }
+                if d.collect && !d.openings {
+                    d.add_obstacle(obstacle(
+                        span * 0.3 / tool_zoom(),
+                        f64::from(size) * 0.55 / tool_zoom(),
+                    ));
+                }
+                return;
+            }
+            if d.dc.is_null() {
+                let mut diff = rotate(mul(sub(at, d.test), tool_zoom()), -angle);
+                let half = fmax(10., span * 0.3);
+                if align != 6 {
+                    diff.x += if align == 0 { -half } else { half };
+                }
+                if !d.owner.is_null()
+                    && fabs(diff.y) < f64::from(size) * 0.75
+                    && fabs(diff.x) < half
+                {
+                    // SAFETY: the pass keeps its current drawable alive.
+                    let owner = unsafe { PlanRef::from_raw(d.owner) };
+                    let room = !owner.field(c"name").is_null() && !owner.field(c"at").is_null();
+                    hit_score(d, if room { 100000. } else { 0. });
+                }
+                return;
+            }
+            let mut buf = [0u16; 1024];
+            write_wide(&mut buf, text);
+            let units = wide_content(&buf);
+            if !app().printing.get() {
+                size = ui_px(size);
+            }
+            let zoom = app().zoom.get();
+            let start = pixel(add(
+                at,
+                rotate(v(0., -f64::from(size) / (2. * zoom)), angle),
+            ));
+            let rotation =
+                round(-fmod(angle, std::f64::consts::TAU) * 1800. / std::f64::consts::PI) as i32;
+            let Some(font) = Self::font(size, rotation, bold, italic, false) else {
+                return;
+            };
+            // SAFETY: this thread owns the DC for the pass. The selection
+            // ends before the local font and all text is borrowed by slice.
+            let Some(mut run) = (unsafe { font.select(d.dc) }) else {
+                return;
+            };
+            if d.collect && !d.openings {
+                if let Some(measure) = run.measure(units) {
+                    d.add_obstacle(obstacle(
+                        f64::from(measure.cx) * 0.5 / zoom + 1.5,
+                        f64::from(measure.cy) * 0.5 / zoom + 1.5,
+                    ));
+                }
+            }
+            run.style(self.ink(ink), align, fill.then(|| PALETTE.get().background));
+            run.draw(start, units);
         }
     }
 }
@@ -5582,7 +5408,7 @@ unsafe fn duct_hatch(d: *mut Draw, corners: &[V; 4], u: V, spacing: f64, supply:
     }
     let ink = blend_color(
         PALETTE.get().background,
-        unsafe { display_color(d, col) },
+        unsafe { display_color(&*d, col) },
         0.45,
     );
     let Some(pen) = Pen::solid(1, ink) else {
@@ -5944,7 +5770,7 @@ unsafe fn connection_plan(d: *mut Draw, o: *mut Json) {
         write_dxf_path((*d).writer, q, false, ink, u32::MAX, 1., style);
     } else if dc.is_null() || (*d).selected || (*d).measuring || style == 0 {
         path(d, q, false, ink, u32::MAX, 1);
-    } else if let Some(pen) = Pen::dashed(style == 2, display_color(d, ink)) {
+    } else if let Some(pen) = Pen::dashed(style == 2, display_color(&*d, ink)) {
         // SAFETY: draw owns this DC throughout the stroke.
         if let Some(mut stroke) = unsafe { pen.select(dc) } {
             stroke.transparent();
@@ -6005,7 +5831,7 @@ unsafe fn circuit_overlay(d: *mut Draw) {
     if targets.is_empty() {
         return;
     }
-    let Some(pen) = Pen::dashed(false, display_color(d, 0x0677d9)) else {
+    let Some(pen) = Pen::dashed(false, display_color(&*d, 0x0677d9)) else {
         return;
     };
     // SAFETY: restore the transparent background and previous pen when done.
@@ -6248,10 +6074,9 @@ unsafe fn imported_primitive(d: *mut Draw, shape: ImportedShape<'_>) -> bool {
                     }
                     let delta = v(0.0, (line as f64 * 1.2 + offset) * height);
                     let pos = add(e.anchor, rotate(delta, e.angle));
-                    aligned_caption(
-                        d,
+                    PlanCanvas::bind(&mut *d).caption(
                         pos,
-                        label.as_mut_ptr(),
+                        fixed_cstr(&label),
                         size,
                         ink,
                         e.angle,
@@ -6740,7 +6565,7 @@ unsafe fn hatch_polygon(d: *mut Draw, vertices: &[V], pattern: i32, c: u32) {
     for (slot, &point) in pixels.iter_mut().zip(vertices) {
         *slot = pixel(point);
     }
-    let Some(brush) = DrawingObject::hatch_brush(pattern, display_color(d, c)) else {
+    let Some(brush) = DrawingObject::hatch_brush(pattern, display_color(&*d, c)) else {
         return;
     };
     fill_pixels((*d).dc, pixels, &brush);
@@ -11253,7 +11078,13 @@ unsafe fn layer_pattern(d: *mut Draw, q: &[V; 4], dir: V, mut spacing: f64) {
     if (*d).measuring {
         if !(*d).sample.is_null() {
             setbool((*d).sample, c"hatch".as_ptr().cast_mut(), true);
-            sample_stroke(d, rgb(11381151u32), 4294967295u32, 1);
+            sample_stroke(
+                PlanEdit::from_raw((*d).sample),
+                (*d).dash,
+                rgb(11381151u32),
+                4294967295u32,
+                1,
+            );
         }
         return;
     }
@@ -11288,7 +11119,7 @@ unsafe fn layer_pattern(d: *mut Draw, q: &[V; 4], dir: V, mut spacing: f64) {
     );
     let mut t: f64 = ceil(lo / spacing) * spacing;
     let dc = (*d).dc;
-    let Some(pen) = Pen::solid(1, display_color(d, rgb(11381151))) else {
+    let Some(pen) = Pen::solid(1, display_color(&*d, rgb(11381151))) else {
         return;
     };
     // SAFETY: this draw borrows the DC throughout the scan.
@@ -11318,7 +11149,7 @@ unsafe fn fill_layer(d: *mut Draw, q: &[V; 4], color: u32) {
     }
     let mut polygon = q.map(|p| pixel(p));
     let dc = (*d).dc;
-    let Some(brush) = DrawingObject::solid_brush(display_color(d, color)) else {
+    let Some(brush) = DrawingObject::solid_brush(display_color(&*d, color)) else {
         return;
     };
     fill_pixels(dc, &mut polygon, &brush);
@@ -12018,7 +11849,7 @@ unsafe fn draw_all(d: *mut Draw) {
                     && (inside((*d).test, r.p, r.n) as i32) != 0
                 {
                     owner_layer(d, r.tag, c"rooms".as_ptr().cast_mut());
-                    hit_score(d, 1000000.0f64);
+                    hit_score(&mut *d, 1000000.0f64);
                 }
                 room_caption(d, &raw mut r);
             }
@@ -12475,9 +12306,8 @@ pub unsafe extern "C" fn marquee_select(a: V, b: V, mode: i32) {
             include(&raw mut box_, p);
         }
         if marquee_match(d.region, box_, c"contained".as_ptr().cast_mut()) {
-            let e: *mut MarqueeEntry = marquee_entry(&raw mut d, room_reference(i as i32));
-            if !e.is_null() {
-                (*e).touch = true;
+            if let Some(e) = d.entry(room_reference(i as i32)) {
+                e.touch = true;
             }
         }
     }
@@ -15944,13 +15774,13 @@ mod path_tests {
     fn hit_score_updates_the_nearest_hit() {
         let mut d = Draw::default();
         d.owner = fake(0);
-        unsafe { hit_score(&raw mut d, 4.0) };
+        hit_score(&mut d, 4.0);
         d.owner = fake(1);
-        unsafe { hit_score(&raw mut d, 1.0) };
+        hit_score(&mut d, 1.0);
         assert_eq!(d.hit, fake(1));
         assert_eq!(d.ranked(), &[fake(1), fake(0)]);
         d.owner = null_mut();
-        unsafe { hit_score(&raw mut d, 0.0) };
+        hit_score(&mut d, 0.0);
         assert_eq!(d.hits, 2);
     }
 
@@ -15968,19 +15798,16 @@ mod path_tests {
         let mut d = Draw::default();
         let mut first = Vec::new();
         for i in 0..300 {
-            let e = unsafe { marquee_entry(&raw mut d, fake(i)) };
-            assert!(!e.is_null());
-            first.push(unsafe { (*e).object });
+            first.push(d.entry(fake(i)).unwrap().object);
         }
         assert_eq!(d.entries.len(), 300);
         assert_eq!(d.buckets.len(), 512);
         for i in 0..300 {
-            let e = unsafe { marquee_entry(&raw mut d, fake(i)) };
-            assert_eq!(unsafe { (*e).object }, fake(i));
+            assert_eq!(d.entry(fake(i)).unwrap().object, fake(i));
             assert_eq!(marquee_find(&d.entries, &d.buckets, fake(i)), Some(i));
         }
         assert_eq!(d.entries.len(), 300);
-        assert!(unsafe { marquee_entry(&raw mut d, null_mut()) }.is_null());
+        assert!(d.entry(null_mut()).is_none());
         assert_eq!(first, (0..300).map(fake).collect::<Vec<_>>());
     }
 

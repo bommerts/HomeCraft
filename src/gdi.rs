@@ -296,13 +296,24 @@ impl DrawingObject {
         underline: bool,
         quality: u32,
     ) -> Option<Self> {
+        Self::rotated_font(height, 0, weight, italic, underline, quality)
+    }
+
+    fn rotated_font(
+        height: i32,
+        rotation: i32,
+        weight: i32,
+        italic: bool,
+        underline: bool,
+        quality: u32,
+    ) -> Option<Self> {
         // SAFETY: the face name is static and the other arguments are scalar.
         NonNull::new(unsafe {
             CreateFontW(
                 height,
                 0,
-                0,
-                0,
+                rotation,
+                rotation,
                 weight,
                 u32::from(italic),
                 u32::from(underline),
@@ -335,6 +346,129 @@ impl DrawingObject {
 
     pub(crate) fn raw(&self) -> *mut c_void {
         self.0.as_ptr()
+    }
+}
+
+/// Segoe UI at the requested height and rotation in tenths of a degree.
+/// The object stays on the thread where it was created.
+pub(crate) struct UiFont(DrawingObject);
+
+impl UiFont {
+    pub(crate) fn new(
+        height: i32,
+        rotation: i32,
+        weight: i32,
+        italic: bool,
+        underline: bool,
+        quality: u32,
+    ) -> Option<Self> {
+        DrawingObject::rotated_font(height, rotation, weight, italic, underline, quality).map(Self)
+    }
+
+    /// # Safety
+    /// Keep the caller's DC live on this thread and all selections nested
+    /// until the run ends. No external restore may pop the saved DC level.
+    pub(crate) unsafe fn select(&self, dc: *mut c_void) -> Option<TextRun<'_>> {
+        // SAFETY: the caller lends the DC for the run. The guard restores
+        // its previous font and text settings, including on early return.
+        let saved = unsafe { SavedDc::save(dc)? };
+        let previous = unsafe { SelectObject(dc, self.0.raw()) };
+        if previous.is_null() || previous as isize == -1 {
+            return None;
+        }
+        Some(TextRun { saved, _font: self })
+    }
+}
+
+/// A selected font, with text lengths always taken from the borrowed slices.
+pub(crate) struct TextRun<'a> {
+    saved: SavedDc,
+    _font: &'a UiFont,
+}
+impl TextRun<'_> {
+    pub(crate) fn style(&mut self, ink: u32, align: u32, fill: Option<u32>) {
+        let dc = self.saved.handle.as_ptr();
+        // SAFETY: these scalar settings are scoped to this saved DC.
+        unsafe {
+            SetTextColor(dc, ink);
+            SetTextAlign(dc, align);
+            if let Some(fill) = fill {
+                SetBkMode(dc, 2);
+                SetBkColor(dc, fill);
+            }
+        }
+    }
+
+    pub(crate) fn measure(&self, text: &[u16]) -> Option<tagSIZE> {
+        let n = i32::try_from(text.len()).ok()?;
+        let mut result = tagSIZE::default();
+        // SAFETY: GDI reads exactly n UTF-16 units and initializes the
+        // local result on success. It retains neither address.
+        let ok = unsafe {
+            GetTextExtentPoint32W(
+                self.saved.handle.as_ptr(),
+                text.as_ptr().cast_mut(),
+                n,
+                &mut result,
+            )
+        };
+        (ok != 0).then_some(result)
+    }
+
+    pub(crate) fn draw(&self, at: tagPOINT, text: &[u16]) -> bool {
+        let Ok(n) = i32::try_from(text.len()) else {
+            return false;
+        };
+        // SAFETY: TextOutW reads only the provided count and borrows the
+        // slice synchronously. It does not require a trailing terminator.
+        unsafe {
+            TextOutW(
+                self.saved.handle.as_ptr(),
+                at.x,
+                at.y,
+                text.as_ptr().cast_mut(),
+                n,
+            ) != 0
+        }
+    }
+}
+
+#[test]
+fn nested_text_restores_the_callers_font_alignment_and_colors() {
+    let surface = MemorySurface::dib(160, -64).unwrap();
+    let dc = surface.dc();
+    let a = UiFont::new(-14, 0, 400, false, false, 5).unwrap();
+    let b = UiFont::new(-18, 90, 700, true, true, 4).unwrap();
+    let text: Vec<u16> = "Area 26 m²".encode_utf16().collect();
+    // SAFETY: the surface and both fonts outlive all nested selections.
+    unsafe {
+        let old = SelectObject(dc, GetStockObject(13));
+        let old_mode = SetBkMode(dc, 1);
+        let old_align = SetTextAlign(dc, 2);
+        let old_ink = SetTextColor(dc, 0xa100);
+        let old_bg = SetBkColor(dc, 0x122334);
+        assert!(a.select(null_mut()).is_none());
+        {
+            let mut run = a.select(dc).unwrap();
+            run.style(0xf0, 6, Some(0xfefefe));
+            let extent = run.measure(&text).unwrap();
+            assert!(extent.cx > run.measure(&text[..1]).unwrap().cx);
+            {
+                let mut inner = b.select(dc).unwrap();
+                inner.style(0, 0, None);
+                assert!(inner.draw(tagPOINT { x: 4, y: 10 }, &text));
+            }
+            assert_eq!(run.measure(&text).unwrap().cx, extent.cx);
+            assert_eq!(SetTextAlign(dc, 6), 6);
+            assert_eq!(SetTextColor(dc, 0xf0), 0xf0);
+            assert_eq!(SetBkColor(dc, 0xfefefe), 0xfefefe);
+            assert!(run.draw(tagPOINT { x: 60, y: 28 }, &text));
+        }
+        assert_eq!(SetBkMode(dc, old_mode), 1);
+        assert_eq!(SetTextAlign(dc, old_align), 2);
+        assert_eq!(SetTextColor(dc, old_ink), 0xa100);
+        assert_eq!(SetBkColor(dc, old_bg), 0x122334);
+        assert_eq!(SelectObject(dc, old), GetStockObject(13));
     }
 }
 
