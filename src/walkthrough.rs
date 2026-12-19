@@ -845,6 +845,29 @@ impl WalkTrack {
     pub(crate) fn key(&self, index: i32) -> Option<Key> {
         self.keys.get(usize::try_from(index).ok()?).copied()
     }
+    pub(crate) fn ticks(&self) -> i32 {
+        fmax(1000., ceil(self.duration * 100.)) as i32
+    }
+    pub(crate) fn tick_at(&self, time: f64) -> i32 {
+        round(time * f64::from(self.ticks()) / self.duration) as i32
+    }
+    pub(crate) fn markers<'a>(
+        &'a self,
+        walk: PlanRef<'a>,
+    ) -> impl Iterator<Item = (i32, f64, bool)> + 'a {
+        let points = walk.field(c"points");
+        self.controls
+            .iter()
+            .zip(&self.keys)
+            .enumerate()
+            .map(move |(i, (&point, key))| {
+                (
+                    i as i32,
+                    key.arrival,
+                    points.at(point).field(c"key").count() != 0,
+                )
+            })
+    }
     pub(crate) fn nearest_key(&self, time: f64) -> i32 {
         let index = self.course().nearest_stop(time);
         if index < self.controls.len() {

@@ -20096,6 +20096,14 @@ static int change_path_during_key_edit(HWND h) {
     setstr(at(get(plan(), "walkPaths"), 0), "name", "Other edit");
     return change_walk_key(h);
 }
+static int change_path_during_preview(HWND h) {
+    CHECK(SendDlgItemMessageW(h, 10, LB_GETCOUNT, 0, 0) == 1);
+    SendMessageW(h, WM_COMMAND, 13, 0);
+    CHECK(!SendDlgItemMessageW(h, 10, LB_GETCOUNT, 0, 0));
+    CHECK(!IsWindowEnabled(GetDlgItem(h, 17)) && !IsWindowEnabled(GetDlgItem(h, 20)));
+    setstr(at(get(plan(), "walkPaths"), 0), "name", "Keep this path");
+    return IDOK;
+}
 static int choose_walk_key(HWND h) {
     inspector_page(h, L"Path");
     inspector_change(h, 0, L"Saved path");
@@ -20182,6 +20190,11 @@ static void test_walk_frames(void) {
     CHECK(!walk_frame_editor(NULL, walk, &edit_route, 1) && !dialog_test);
     CHECK(is(walk, "name", "Other edit") && !get(at(get(walk, "points"), 1), "key"));
     release_route(&edit_route);
+    expected_dialog = 205;
+    dialog_test = change_path_during_preview;
+    media_command(WALK_FILE);
+    CHECK(!dialog_test && at(get(plan(), "walkPaths"), 0) == walk && is(walk, "name", "Keep this path"));
+    expected_dialog = 207;
     dialog_test = choose_walk_key;
     CHECK(walk_specification(walk) && !dialog_test && is(walk, "name", "Saved path"));
     key = get(at(get(walk, "points"), 1), "key");

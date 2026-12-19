@@ -3213,228 +3213,220 @@ fn a_draft_keeps_the_last_accepted_point_as_the_short_leg_anchor() {
     assert!(walk.view().flag(c"closed"));
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Preview {
-    pub layout: DialogLayout,
-    pub paths: *mut Json,
-    pub route: Route,
-    pub index: i32,
-    pub command: i32,
-    pub ticks: i32,
-    pub changed: bool,
-    pub playing: bool,
-    pub duration: f64,
-    pub elapsed: f64,
-    pub offset: f64,
-    pub start: u64,
-}
-unsafe fn pause_path(h: *mut c_void, p: *mut Preview) {
-    KillTimer(h, 1u64);
-    SetDlgItemTextW(h, 17, wide_ptr!("Preview"));
-    (*p).playing = false;
+/// A dialog owns each editable path and all samples for the active row.
+/// An edit can replace the whole row without invalidating the other rows.
+struct PathForm {
+    layout: DialogLayout,
+    paths: Vec<Owned>,
+    index: Option<usize>,
+    generation: u32,
+    route: Option<Playback>,
+    record: bool,
+    changed: bool,
+    playing: Option<(u64, f64)>,
+    elapsed: f64,
+    document: DrawingMark,
+    view: ViewMark,
 }
 
-unsafe fn seek_path(h: *mut c_void, p: *mut Preview, seconds: f64) {
-    (*p).elapsed = clamp(seconds, 0.0f64, (*p).duration);
-    let mut value: [u16; 128] = [
-        0u16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    if (*p).duration > 0.0f64 {
-        let frame: i32 = nearest_walk_key(&raw mut (*p).route, (*p).elapsed);
-        swprintf(
-            &raw mut value as *mut u16,
-            (((size_of::<[u16; 128]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("Point %d    %.2f s"),
-            frame + 1,
-            (*p).elapsed,
-        );
-        SendDlgItemMessageW(
-            h,
-            15,
-            (1024 + 5) as u32,
-            1u64,
-            round(((*p).elapsed * ((*p).ticks as f64)) / (*p).duration) as i64,
-        );
-    } else {
-        SendDlgItemMessageW(h, 15, (1024 + 5) as u32, 1u64, 0i64);
+impl PathForm {
+    fn current(&self) -> bool {
+        self.document.current() && self.view.current()
     }
-    SetDlgItemTextW(h, 23, &raw mut value as *mut u16);
-    InvalidateRect(GetDlgItem(h, 14), null_mut::<tagRECT>(), 0);
-}
+    fn selected(&self) -> Option<&Owned> {
+        self.paths.get(self.index?)
+    }
+    fn track(&self) -> Option<&WalkTrack> {
+        self.route.as_ref().map(Playback::track)
+    }
+    fn duration(&self) -> f64 {
+        self.track().map_or(0., WalkTrack::duration)
+    }
+    fn pause(&mut self, window: DialogWindow<'_>) {
+        self.playing = None;
+        window.stop_timer(1);
+        window.child_text(17, wide_str!("Preview"));
+    }
+    fn seek(&mut self, window: DialogWindow<'_>, seconds: f64) {
+        self.elapsed = clamp(seconds, 0., self.duration());
+        let (position, label) = if let Some(track) = self.track() {
+            let key = track.nearest_key(self.elapsed);
+            (
+                track.tick_at(self.elapsed),
+                format!("Point {}    {:.2} s\0", key + 1, self.elapsed)
+                    .encode_utf16()
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            (0, vec![0])
+        };
+        // SAFETY: resource 205 has a standard trackbar at ID 15.
+        if let Some(slider) = unsafe { DialogSlider::attach(window, 15) } {
+            slider.set(position);
+        }
+        window.child_text(23, &label);
+        window.invalidate_child(14);
+    }
 
-unsafe fn preview_path(h: *mut c_void, p: *mut Preview, index: i32) {
-    pause_path(h, p);
-    (*p).index = index;
-    release_route(&raw mut (*p).route);
-    let walk: *mut Json = at((*p).paths, index);
-    let ready: bool = !walk.is_null() && (path_curve(walk, &raw mut (*p).route) as i32) != 0;
-    if ready {
-        route_heights(plan(), walk, &raw mut (*p).route);
-    }
-    (*p).duration = if (ready as i32) != 0 {
-        (*p).route.duration
-    } else {
-        0.0f64
-    };
-    let mut value: [u16; 256] = [
-        78u16, 111, 32, 117, 115, 97, 98, 108, 101, 32, 112, 97, 116, 104, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    if ready {
-        let mut len: [i8; 64] = [0; 64];
-        plan_length(&raw mut len as *mut i8, (*p).route.length, plan());
-        let mut width: [u16; 96] = [0; 96];
-        write_wide(&mut width, fixed_cstr(&len));
-        swprintf(
-            &raw mut value as *mut u16,
-            (((size_of::<[u16; 256]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("%.2f seconds, %ls%ls"),
-            (*p).duration,
-            &raw mut width as *mut u16,
-            if (*p).duration > 300.0f64 {
-                wide_ptr!("\nVideo limit is 5 minutes.")
+    /// # Safety
+    /// Invoked from the path form with the active editor scene available.
+    unsafe fn preview(&mut self, window: DialogWindow<'_>, index: Option<usize>) {
+        self.pause(window);
+        if !window.is_live() || !self.current() {
+            return;
+        }
+        self.index = index.filter(|&i| i < self.paths.len());
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        let walk = self.selected().map_or(PlanRef::empty(), Owned::view);
+        let source = drawing.field(c"walkPaths").find_id(walk.id());
+        let editable = !source.is_null()
+            && !group_locked(
+                unsafe { PlanRef::from_raw(scene_library().data) },
+                drawing,
+                c"walkPaths",
+                source,
+            );
+        self.route = unsafe { Playback::prepare(drawing, walk, 1., false) };
+        let ready = self.route.is_some();
+        let label = if let Some(track) = self.track() {
+            let warning = if track.duration() > 300. {
+                "\nVideo limit is 5 minutes."
             } else {
-                wide_ptr!("")
-            },
-        );
-    }
-    SetDlgItemTextW(h, 16, &raw mut value as *mut u16);
-    let source: *mut Json = if !walk.is_null() {
-        find_id(get(plan(), c"walkPaths".as_ptr().cast_mut()), id(walk))
-    } else {
-        null_mut::<Json>()
-    };
-    let editable: bool = !source.is_null() && !item_locked(source);
-    {
-        let mut i: i32 = 12;
-        while i <= 22 {
-            if i != 14 && i != 16 {
-                EnableWindow(
-                    GetDlgItem(h, i),
-                    (if i <= 13 {
-                        (editable as i32)
-                    } else {
-                        (((ready as i32) != 0
-                            && (i != 18 || (*p).duration <= 300.0f64)
-                            && (i != 19 || (editable as i32) != 0)) as i32)
-                    }),
-                );
-            }
-            i += 1;
+                ""
+            };
+            format!(
+                "{:.2} seconds, {}{}\0",
+                track.duration(),
+                plan_length_text(drawing, track.length()),
+                warning
+            )
+            .encode_utf16()
+            .collect::<Vec<_>>()
+        } else {
+            wide_str!("No usable path").to_vec()
+        };
+        window.child_text(16, &label);
+        for id in [12, 13, 15, 17, 18, 19, 20, 21, 22] {
+            let enabled = match id {
+                12 | 13 => editable,
+                18 => ready && self.duration() <= 300.,
+                19 => ready && editable,
+                _ => ready,
+            };
+            window.enable_child(id, enabled);
         }
-    }
-    (*p).ticks = fmax(1000.0f64, ceil((*p).duration * 100.0f64)) as i32;
-    SendDlgItemMessageW(h, 15, (1024 + 8) as u32, 0u64, (*p).ticks as i64);
-    SendDlgItemMessageW(h, 15, (1024 + 9) as u32, 0u64, 0i64);
-    if ready {
-        {
-            let mut i: i32 = 1;
-            while i + 1 < (*p).route.controls {
-                {
-                    let k: Key = *(*p).route.keys.offset(i as isize);
-                    if count(get(k.point, c"key".as_ptr().cast_mut())) != 0 {
-                        SendDlgItemMessageW(
-                            h,
-                            15,
-                            (1024 + 4) as u32,
-                            0u64,
-                            round((k.arrival * ((*p).ticks as f64)) / (*p).duration) as i64,
-                        );
-                    }
-                }
-                i += 1;
+        // SAFETY: the slider is tied to this dispatch and reads only scalars.
+        if let Some(slider) = unsafe { DialogSlider::attach(window, 15) } {
+            if let (Some(track), Some(walk)) = (self.track(), self.selected()) {
+                let marks = track.markers(walk.view()).filter_map(|(index, time, key)| {
+                    (key && index > 0 && track.key(index + 1).is_some())
+                        .then(|| track.tick_at(time))
+                });
+                slider.timeline(track.ticks(), marks);
+            } else {
+                slider.timeline(1000, []);
             }
         }
+        let preferred = if self.record { 18 } else { 20 };
+        window.default_button(if window.child_enabled(preferred) {
+            preferred as u16
+        } else {
+            1
+        });
+        self.seek(window, 0.);
     }
-    let mut preferred: i32 = if (*p).command != WALK_PLAY
-        || (flag(app().prefs.get(), c"recordPath".as_ptr().cast_mut()) as i32) != 0
-    {
-        18
-    } else {
-        20
-    };
-    if IsWindowEnabled(GetDlgItem(h, preferred)) == 0 {
-        preferred = 1;
-    }
-    SendMessageW(h, (1024 + 1) as u32, preferred as u64, 0i64);
-    seek_path(h, p, 0.0f64);
-}
 
-unsafe fn path_list(h: *mut c_void, p: *mut Preview, mut index: i32) {
-    SendDlgItemMessageW(h, 10, 388u32, 0u64, 0i64);
-    let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count((*p).paths) {
-            {
-                let walk: *mut Json = at((*p).paths, i);
-                let mut name: [u16; 512] = [0; 512];
-                let mut floor0: [u16; 256] = [0; 256];
-                let mut label: [u16; 800] = [0; 800];
-                write_wide(&mut name, PlanRef::from_raw(walk).text(c"name"));
+    fn labels(&self, levels: PlanRef<'_>) -> Vec<Vec<u16>> {
+        self.paths
+            .iter()
+            .map(|path| {
+                let path = path.view();
+                let mut name = [0; 512];
+                let mut floor = [0; 256];
+                write_wide(&mut name, path.text(c"name"));
                 write_wide(
-                    &mut floor0,
-                    PlanRef::from_raw(find_id(levels, text(walk, c"levelId".as_ptr().cast_mut())))
-                        .text(c"name"),
+                    &mut floor,
+                    levels.find_id(path.text(c"levelId")).text(c"name"),
                 );
-                swprintf(
-                    &raw mut label as *mut u16,
-                    (((size_of::<[u16; 800]>() / size_of::<u16>()) as i32) as usize),
-                    wide_ptr!("%ls%ls%ls"),
-                    &raw mut name as *mut u16,
-                    if (*(&raw mut floor0 as *mut u16) as i32) != 0 {
-                        wide_ptr!("   /   ")
-                    } else {
-                        wide_ptr!("")
-                    },
-                    &raw mut floor0 as *mut u16,
-                );
-                SendDlgItemMessageW(h, 10, 384u32, 0u64, (&raw mut label as *mut u16) as i64);
+                let mut label = wide_content(&name).to_vec();
+                if floor[0] != 0 {
+                    label.extend("   /   ".encode_utf16());
+                    label.extend_from_slice(wide_content(&floor));
+                }
+                label.push(0);
+                label
+            })
+            .collect()
+    }
+
+    unsafe fn list(&mut self, window: DialogWindow<'_>) {
+        self.index = self
+            .paths
+            .len()
+            .checked_sub(1)
+            .map(|last| self.index.unwrap_or(0).min(last));
+        let labels = self.labels(unsafe { PlanRef::from_raw(plan()) }.field(c"levels"));
+        self.generation = self.generation.wrapping_add(1);
+        // SAFETY: control 10 is a standard string list box.
+        let filled = unsafe { TextList::attach(window, 10) }.and_then(|list| {
+            list.refill(
+                labels.iter().map(Vec::as_slice),
+                self.generation,
+                self.index,
+            )
+        });
+        if filled.is_none() {
+            window.end(false);
+            return;
+        }
+        unsafe {
+            self.preview(window, self.index);
+        }
+    }
+
+    unsafe fn edit(&mut self, window: DialogWindow<'_>, key: bool) {
+        self.pause(window);
+        if !window.is_live() || !self.current() {
+            return;
+        }
+        let Some(index) = self.index else { return };
+        let Some(mut draft) = self.selected().and_then(|p| p.view().duplicate()) else {
+            return;
+        };
+        if key {
+            let Some(track) = self.track() else { return };
+            let nearest = track.nearest_key(self.elapsed);
+            if !unsafe { edit_walk_frame(window.handle, &mut draft, track, nearest) }
+                || !window.is_live()
+                || !self.current()
+            {
+                return;
             }
-            i += 1;
+            self.paths[index] = draft;
+            self.changed = true;
+            unsafe {
+                self.preview(window, Some(index));
+            }
+            if let Some(sample) = self.track().and_then(|t| t.key(nearest)) {
+                self.seek(window, sample.arrival);
+            }
+        } else if unsafe { edit_walk_path(window.handle, &mut draft, None) }
+            && window.is_live()
+            && self.current()
+        {
+            self.paths[index] = draft;
+            self.changed = true;
+            unsafe {
+                self.list(window);
+            }
         }
     }
-    if index >= count((*p).paths) {
-        index = count((*p).paths) - 1;
-    }
-    SendDlgItemMessageW(h, 10, 390u32, index as u64, 0i64);
-    preview_path(h, p, index);
-}
 
-unsafe fn edit_key(h: *mut c_void, p: *mut Preview, walk: *mut Json) {
-    if walk.is_null() || (*p).duration == 0.0 {
-        return;
-    }
-    pause_path(h, p);
-    let closest0: i32 = nearest_walk_key(&raw mut (*p).route, (*p).elapsed);
-    if walk_frame_editor(h, walk, &raw mut (*p).route, closest0) {
-        (*p).changed = true;
-        preview_path(h, p, (*p).index);
-        if (*p).duration > 0.0f64 && closest0 < (*p).route.controls {
-            seek_path(h, p, (*(*p).route.keys.offset(closest0 as isize)).arrival);
-        }
-    }
-}
-
-unsafe extern "C" fn paths_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let mut p: *mut Preview = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut Preview);
-    if msg == 272u32 {
-        static anchors: [DialogAnchor; 15] = [
+    /// # Safety
+    /// Only for resource 205. WM_DRAWITEM and WM_GETMINMAXINFO have
+    /// their native, synchronous payloads. All other inputs are scalars.
+    unsafe fn message(&mut self, window: DialogWindow<'_>, msg: u32, wp: u64, lp: i64) -> i64 {
+        static ANCHORS: [DialogAnchor; 15] = [
             DialogAnchor {
                 id: 10,
                 flags: GROW_Y,
@@ -3496,284 +3488,296 @@ unsafe extern "C" fn paths_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
                 flags: MOVE_X | MOVE_Y,
             },
         ];
-        p = lp as *mut Preview;
-        SetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            lp,
-        );
-        (*p).layout = dialog_layout(h, &anchors);
-        let selection: *mut Json = find_id(
-            get(plan(), c"walkPaths".as_ptr().cast_mut()),
-            id(app().sel.get()),
-        );
-        let mut active: *mut Json = if (*p).command == WALK_FILE {
-            walk_panel_path()
-        } else {
-            selection
-        };
-        if active.is_null() {
-            active = if !selection.is_null() {
-                selection
-            } else {
-                walk_panel_path()
-            };
+        if msg == 16 || msg == 273 && (wp as u16) == 2 {
+            window.stop_timer(1);
+            window.end(false);
+            return 1;
         }
-        let mut index: i32 = -1i32;
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < count((*p).paths) {
-                {
-                    let walk: *mut Json = at((*p).paths, i);
-                    if !active.is_null()
-                        && (is(walk, c"id".as_ptr().cast_mut(), id(active)) as i32) != 0
-                    {
-                        index = i;
-                        break 'cycle1;
-                    }
-                    if (index < 0
-                        && (is(walk, c"levelId".as_ptr().cast_mut(), level_id()) as i32) != 0)
-                    {
-                        index = i;
-                    }
+        if msg == 272 {
+            self.layout = unsafe { dialog_layout(window.handle, &ANCHORS) };
+            if window.is_live() {
+                unsafe {
+                    self.list(window);
                 }
-                i += 1;
             }
+            return 1;
         }
-        path_list(h, p, if index >= 0 { index } else { 0 });
-        return 1i64;
-    }
-    if p.is_null() {
-        return 0i64;
-    }
-    if resize_dialog(h, (*p).layout, msg, wp, lp) {
-        return 1i64;
-    }
-    let walk: *mut Json = at((*p).paths, (*p).index);
-    if msg == 43u32 && wp == 14u64 {
-        let draw: *mut tagDRAWITEMSTRUCT = lp as *mut tagDRAWITEMSTRUCT;
-        theme_fill((*draw).hDC, &raw mut (*draw).rcItem, ui_colors().field);
-        if (*p).duration > 0.0f64 {
-            let camera: *mut Json = walk_camera(walk, &raw mut (*p).route, (*p).elapsed);
-            draw_camera((*draw).hDC, (*draw).rcItem, camera);
-            drop(camera);
+        if unsafe { resize_dialog(window.handle, self.layout, msg, wp, lp) } {
+            return 1;
         }
-        return 1i64;
-    }
-    if msg == 275u32 && wp == 1u64 && ((*p).playing as i32) != 0 {
-        let t: f64 = (*p).offset + ((GetTickCount64() - (*p).start) as f64) * 0.001f64;
-        seek_path(h, p, t);
-        if t >= (*p).duration {
-            pause_path(h, p);
+        if !matches!(msg, 43 | 273 | 275 | 276) {
+            return 0;
         }
-        return 1i64;
-    }
-    if msg == 276u32 {
-        pause_path(h, p);
-        seek_path(
-            h,
-            p,
-            ((SendDlgItemMessageW(h, 15, 1024u32, 0u64, 0i64) as f64) * (*p).duration)
-                / ((*p).ticks as f64),
-        );
-        return 1i64;
-    }
-    if msg == 16u32 {
-        EndDialog(h, 2i64);
-        return 1i64;
-    }
-    if msg != 273u32 {
-        return 0i64;
-    }
-    if ((((wp & 65535u64) as u16) as i32) == 12
-        || (((wp & 65535u64) as u16) as i32) == 13
-        || (((wp & 65535u64) as u16) as i32) == 19)
-        && IsWindowEnabled(GetDlgItem(h, ((wp & 65535u64) as u16) as i32)) == 0
-    {
-        return 1i64;
-    }
-    'cases2: {
-        match ((wp & 65535u64) as u16) as i32 {
-            10 => {
-                if ((((wp >> 16) & 65535u64) as u16) as i32) == 1 {
-                    preview_path(
-                        h,
-                        p,
-                        (SendMessageW(GetDlgItem(h, 10), 392u32, 0u64, 0i64) as u32) as i32,
+        if !self.current() {
+            window.stop_timer(1);
+            window.end(false);
+            return 1;
+        }
+        match msg {
+            43 if wp == 14 && lp != 0 => {
+                // SAFETY: Windows lends this control's DRAWITEMSTRUCT and DC
+                // through the synchronous paint. Copy it before drawing.
+                let mut draw = unsafe { *(lp as *const tagDRAWITEMSTRUCT) };
+                if draw.hDC.is_null() {
+                    return 0;
+                }
+                unsafe {
+                    theme_fill(draw.hDC, &mut draw.rcItem, ui_colors().field);
+                }
+                if let (Some(route), Some(walk)) = (&self.route, self.selected()) {
+                    let mut camera = route.frame(
+                        unsafe { PlanRef::from_raw(plan()) },
+                        walk.view(),
+                        self.elapsed,
                     );
-                } else if ((((wp >> 16) & 65535u64) as u16) as i32) == 2 {
-                    SendMessageW(h, 273u32, 12u64, 0i64);
-                }
-            }
-            12 => {
-                if !walk.is_null() {
-                    pause_path(h, p);
-                    let edit: *mut Json = copy(walk);
-                    if path_spec(h, edit) {
-                        drop(walk);
-                        (*(*(*p).paths).child.offset((*p).index as isize)) = edit;
-                        (*p).changed = true;
-                        path_list(h, p, (*p).index);
-                    } else {
-                        drop(edit);
+                    unsafe {
+                        draw_camera(draw.hDC, draw.rcItem, camera.as_mut_ptr());
                     }
                 }
             }
-            13 => {
-                if !walk.is_null() {
-                    pause_path(h, p);
-                    remove_at((*p).paths, (*p).index);
-                    (*p).changed = true;
-                    path_list(h, p, (*p).index);
+            275 if wp == 1 => {
+                let Some((start, offset)) = self.playing else {
+                    return 0;
+                };
+                let time =
+                    offset + unsafe { GetTickCount64() }.saturating_sub(start) as f64 * 0.001;
+                self.seek(window, time);
+                if time >= self.duration() {
+                    self.pause(window);
                 }
             }
-            17 => {
-                if (*p).playing {
-                    pause_path(h, p);
-                } else if (*p).duration > 0.0f64 && SetTimer(h, 1u64, 33u32, None) != 0 {
-                    if (*p).elapsed >= (*p).duration {
-                        seek_path(h, p, 0.0f64);
+            276 => {
+                let Some(position) = unsafe { DialogSlider::attach(window, 15) }
+                    .and_then(|bar| bar.position_from(lp))
+                else {
+                    return 0;
+                };
+                self.pause(window);
+                let time = self.track().map_or(0., |track| {
+                    f64::from(position) * track.duration() / f64::from(track.ticks())
+                });
+                self.seek(window, time);
+            }
+            273 => {
+                let mut command = i32::from(wp as u16);
+                if command == 10 {
+                    match (wp >> 16) as u16 {
+                        1 => {
+                            let selection = unsafe { TextList::attach(window, 10) }
+                                .and_then(|list| list.selected(self.generation, self.paths.len()));
+                            unsafe {
+                                self.preview(window, selection);
+                            }
+                            return 1;
+                        }
+                        2 => command = 12,
+                        _ => return 0,
                     }
-                    (*p).offset = (*p).elapsed;
-                    (*p).start = GetTickCount64();
-                    (*p).playing = true;
-                    SetDlgItemTextW(h, 17, wide_ptr!("Pause"));
+                }
+                if matches!(command, 12 | 13 | 17..=22) && !window.child_enabled(command) {
+                    return 1;
+                }
+                match command {
+                    12 | 19 => unsafe { self.edit(window, command == 19) },
+                    13 => {
+                        if let Some(i) = self.index.filter(|&i| i < self.paths.len()) {
+                            self.pause(window);
+                            self.paths.remove(i);
+                            self.changed = true;
+                            if window.is_live() {
+                                unsafe {
+                                    self.list(window);
+                                }
+                            }
+                        }
+                    }
+                    17 => {
+                        if self.playing.is_some() {
+                            self.pause(window);
+                        } else if self.duration() > 0. && window.restart_timer(1, 33) {
+                            if self.elapsed >= self.duration() {
+                                self.seek(window, 0.);
+                            }
+                            self.playing = Some((unsafe { GetTickCount64() }, self.elapsed));
+                            window.child_text(17, wide_str!("Pause"));
+                        }
+                    }
+                    21 | 22 => {
+                        self.pause(window);
+                        if let (Some(track), Some(walk)) = (self.track(), self.selected()) {
+                            self.seek(
+                                window,
+                                track.adjacent(walk.view(), self.elapsed, command == 21),
+                            );
+                        }
+                    }
+                    1 | 18 | 20 => {
+                        window.stop_timer(1);
+                        window.end_with(i64::from(command));
+                    }
+                    _ => return 0,
                 }
             }
-            19 => {
-                edit_key(h, p, walk);
-            }
-            21 | 22 => {
-                pause_path(h, p);
-                if (*p).duration > 0.0f64 {
-                    seek_path(
-                        h,
-                        p,
-                        adjacent_walk_key(
-                            &raw mut (*p).route,
-                            (*p).elapsed,
-                            (((wp & 65535u64) as u16) as i32) == 21,
-                        ),
-                    );
-                }
-            }
-            18 | 20 => {
-                if IsWindowEnabled(GetDlgItem(h, ((wp & 65535u64) as u16) as i32)) == 0 {
-                    return 1i64;
-                }
-                EndDialog(h, ((wp & 65535u64) as u16) as i64);
-            }
-            1 | 2 => {
-                EndDialog(h, ((wp & 65535u64) as u16) as i64);
-            }
-            _ => {
-                return 0i64;
-            }
+            _ => return 0,
         }
+        1
     }
-    return 1i64;
 }
 
-unsafe fn choose_path(cmd: i32) -> *mut Json {
-    let paths: *mut Json = get(plan(), c"walkPaths".as_ptr().cast_mut());
-    if count(paths) == 0 {
-        if native_prompt(
-            app().main.get(),
-            wide_ptr!("There are no walkthrough paths. Draw a path on the floor plan now?"),
-            wide_ptr!("Walkthrough Paths"),
-            (4 | 32) as u32,
-        ) == 6
-        {
-            show_view(PLAN_VIEW);
-            set_tool(WALK_PATH);
-        }
-        return null_mut::<Json>();
-    }
-    let mut p: Preview = Preview {
-        paths: copy(paths),
-        command: cmd,
-        ..zeroed()
-    };
-    let result: i64 = native_dialog(
-        app().instance.get(),
-        (205u16 as u64) as *mut u16,
-        app().main.get(),
-        paths_dialog,
-        &raw mut p as i64,
-    );
-    release_route(&raw mut p.route);
-    let walk: *mut Json = if result == 18i64 || result == 20i64 {
-        copy(at(p.paths, p.index))
-    } else {
-        null_mut::<Json>()
-    };
-    if (result == 1i64 || !walk.is_null())
-        && (p.changed as i32) != 0
-        && json_stamp(0u64, paths) != json_stamp(0u64, p.paths)
-    {
-        select_one(null_mut::<Json>());
-        put(plan(), c"walkPaths".as_ptr().cast_mut(), p.paths);
-        changed(true);
-    } else {
-        drop(p.paths);
-    }
-    if cmd == WALK_PLAY && !walk.is_null() && !app().prefs.get().is_null() {
-        setbool(
-            app().prefs.get(),
-            c"recordPath".as_ptr().cast_mut(),
-            result == 18i64,
-        );
-        preferences_save();
-    }
-    if !walk.is_null() && result == 20i64 {
-        let opts: *mut Json = node(OBJECT);
-        let mut f: [Setting; 2] = [
-            Setting {
-                page: wide_ptr!("Playback"),
-                path: c"loop".as_ptr().cast_mut(),
-                label: wide_ptr!("Repeat"),
-                type_: CHECK_BOX,
-                initial: flag(walk, c"closed".as_ptr().cast_mut()) as i32 as f64,
-                ..zeroed()
-            },
-            Setting {
-                page: wide_ptr!("Playback"),
-                path: c"speed".as_ptr().cast_mut(),
-                label: wide_ptr!("Playback speed"),
-                type_: REAL_VALUE,
-                initial: 1.0f64,
-                min: 0.1f64,
-                max: 16.0f64,
-                ..zeroed()
-            },
-        ];
-        let mut ui: Inspector = Inspector {
-            title: wide_ptr!("Play Walkthrough"),
-            target: opts,
-            fields: &raw mut f as *mut Setting,
-            count: ((size_of::<[Setting; 2]>() / size_of::<Setting>()) as i32),
-            ..zeroed()
-        };
-        if (inspect_settings(&raw mut ui) as i32) != 0
-            && !walk_play(
-                walk,
-                option(
-                    opts,
-                    c"loop".as_ptr().cast_mut(),
-                    flag(walk, c"closed".as_ptr().cast_mut()),
-                ),
-                number(opts, c"speed".as_ptr().cast_mut(), 1.0f64),
+/// # Safety
+/// Called from an editor command. Keep all path data private until
+/// the modal form has closed and its document has been rechecked.
+unsafe fn choose_path(cmd: i32) -> Option<Owned> {
+    let document = DrawingMark::capture()?;
+    let view = ViewMark::capture();
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let paths = drawing.field(c"walkPaths");
+    if paths.count() == 0 {
+        if unsafe {
+            native_prompt(
+                app().main.get(),
+                wide_ptr!("There are no walkthrough paths. Draw a path on the floor plan now?"),
+                wide_ptr!("Walkthrough Paths"),
+                4 | 32,
             )
+        } == 6
+            && document.current()
+            && view.current()
         {
-            notice(wide_ptr!(
-                "The route could not be played. Check the path length and speed."
-            ));
+            unsafe {
+                show_view(PLAN_VIEW);
+            }
+            if document.current() && app().view.get() == PLAN_VIEW {
+                unsafe {
+                    set_tool(WALK_PATH);
+                }
+            }
         }
-        drop(opts);
-        drop(walk);
-        return null_mut::<Json>();
+        return None;
     }
-    return walk;
+    let revision = (paths.as_ptr(), paths.stamp(0));
+    let selection = paths.child_index(app().sel.get());
+    let panel = paths.child_index(unsafe { walk_panel_path() });
+    let preferred = if cmd == WALK_FILE {
+        panel.or(selection)
+    } else {
+        selection.or(panel)
+    };
+    let floor = drawing.field(c"levels").at(app().level.get()).id();
+    let index = preferred
+        .map(|i| i as usize)
+        .or_else(|| paths.children().position(|p| p.is(c"levelId", floor)))
+        .or(Some(0));
+    let form = PathForm {
+        layout: DialogLayout::default(),
+        paths: paths
+            .children()
+            .map(PlanRef::duplicate)
+            .collect::<Option<_>>()?,
+        index,
+        generation: 0,
+        route: None,
+        record: cmd != WALK_PLAY
+            || unsafe { PlanRef::from_raw(app().prefs.get()) }.flag(c"recordPath"),
+        changed: false,
+        playing: None,
+        elapsed: 0.,
+        document,
+        view,
+    };
+    let (answer, form) = unsafe { run_form(app().main.get(), 205, form, PathForm::message) };
+    if !matches!(answer, 1 | 18 | 20) || !form.current() {
+        return None;
+    }
+    let live = unsafe { PlanRef::from_raw(plan()) }.field(c"walkPaths");
+    if (live.as_ptr(), live.stamp(0)) != revision {
+        return None;
+    }
+    let chosen = if matches!(answer, 18 | 20) {
+        if form.track().is_none() || answer == 18 && form.duration() > 300. {
+            return None;
+        }
+        form.selected()?.view().duplicate()
+    } else {
+        None
+    };
+    if form.changed {
+        let mut replacements = Owned::empty_array();
+        for row in form.paths {
+            if !replacements.edit().append_owned(row) {
+                return None;
+            }
+        }
+        // The replacement array has no property name until insertion.
+        // Compare rows so the parent key cannot turn a no-op into an edit.
+        if !live
+            .children()
+            .map(|row| row.stamp(0))
+            .eq(replacements.view().children().map(|row| row.stamp(0)))
+        {
+            unsafe {
+                select_one(null_mut());
+            }
+            unsafe { PlanEdit::from_raw(plan()) }.replace(c"walkPaths", replacements);
+            unsafe {
+                changed(true);
+            }
+        }
+    }
+    let mut walk = chosen?;
+    if !document.same_drawing() || !form.view.current() {
+        return None;
+    }
+    let next = DrawingMark::capture()?;
+    if cmd == WALK_PLAY && !app().prefs.get().is_null() {
+        unsafe { PlanEdit::from_raw(app().prefs.get()) }.set_flag(c"recordPath", answer == 18);
+        unsafe {
+            preferences_save();
+        }
+        if !next.current() || !form.view.current() {
+            return None;
+        }
+    }
+    if answer == 20 {
+        let repeat = walk.view().flag(c"closed");
+        let mut options = Owned::empty_object();
+        let mut fields = InspectorFields::default();
+        fields
+            .add(
+                wide_str!("Playback"),
+                c"loop",
+                wide_str!("Repeat"),
+                CHECK_BOX,
+            )
+            .initial(f64::from(repeat));
+        fields
+            .add(
+                wide_str!("Playback"),
+                c"speed",
+                wide_str!("Playback speed"),
+                REAL_VALUE,
+            )
+            .range(1., 0.1, 16.);
+        if unsafe { fields.edit(wide_str!("Play Walkthrough"), &mut options) }
+            && next.current()
+            && form.view.current()
+            && !unsafe {
+                walk_play(
+                    walk.as_mut_ptr(),
+                    options.view().option(c"loop", repeat),
+                    options.view().number(c"speed", 1.),
+                )
+            }
+        {
+            unsafe {
+                notice(wide_ptr!(
+                    "The route could not be played. Check the path length and speed."
+                ));
+            }
+        }
+        return None;
+    }
+    Some(walk)
 }
 
 unsafe extern "C" fn panorama_width(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
@@ -4039,17 +4043,20 @@ pub unsafe extern "C" fn media_command(mut cmd: i32) {
         }
         return;
     }
-    let mut walk: *mut Json = null_mut::<Json>();
-    if cmd == WALK_FILE || cmd == WALK_SELECTED_FILE || cmd == WALK_PLAY {
-        walk = choose_path(cmd);
-        if walk.is_null() {
+    let walk = if matches!(cmd, WALK_FILE | WALK_SELECTED_FILE | WALK_PLAY) {
+        let Some(path) = (unsafe { choose_path(cmd) }) else {
             return;
-        }
+        };
         cmd = WALK_FILE;
-    }
-    // SAFETY: choose_path returns a detached copy, independent of switches
-    // to another editor view during the two modal prompts.
-    let walk = Owned::take_root(walk);
+        Some(path)
+    } else {
+        None
+    };
+    let Some(document) = DrawingMark::capture() else {
+        return;
+    };
+    let view = ViewMark::capture();
+    let current = || document.current() && view.current();
     let mut options = Owned::empty_object();
     if cmd == WALK_FILE || cmd == ORBIT_FILE {
         let mut title = clip_title(&DrawingPath::current(&app()), cmd == ORBIT_FILE);
@@ -4059,10 +4066,13 @@ pub unsafe extern "C" fn media_command(mut cmd: i32) {
                 title = name.to_owned();
             }
         }
-        if !video_options(options.as_mut_ptr(), cmd) {
+        if !video_options(options.as_mut_ptr(), cmd) || !current() {
             return;
         }
         if let Some(file) = choose_video(options.view().is(c"format", c"webm"), &title) {
+            if !current() {
+                return;
+            }
             let route = walk
                 .as_ref()
                 .map_or(null_mut(), |owner| owner.as_ptr().cast_mut());
@@ -4072,7 +4082,7 @@ pub unsafe extern "C" fn media_command(mut cmd: i32) {
         }
     } else {
         let pan = cmd == PANORAMA_FILE;
-        if !still_options(options.as_mut_ptr(), pan) {
+        if !still_options(options.as_mut_ptr(), pan) || !current() {
             return;
         }
         let suffix = if pan {
@@ -4083,6 +4093,9 @@ pub unsafe extern "C" fn media_command(mut cmd: i32) {
         let request =
             PictureRequest::new(&DrawingPath::current(&app()), options.view(), None, suffix);
         if let Some(file) = request.and_then(|request| request.choose()) {
+            if !current() {
+                return;
+            }
             if !render_media(file.as_ptr(), cmd, options.as_mut_ptr(), null_mut()) {
                 notice(wide_ptr!(
                     "Could not save the image. Check the file location, model size and settings."

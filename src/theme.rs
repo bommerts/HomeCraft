@@ -2070,6 +2070,24 @@ impl DialogWindow<'_> {
         buf.get(..usize::try_from(len).ok()?)
     }
 
+    pub(crate) fn child_enabled(self, id: i32) -> bool {
+        if !self.is_live() {
+            return false;
+        }
+        // SAFETY: query a child of the current dialog, with no retained handle.
+        let child = unsafe { GetDlgItem(self.handle, id) };
+        !child.is_null() && unsafe { IsWindowEnabled(child) != 0 }
+    }
+
+    pub(crate) fn default_button(self, id: u16) {
+        if self.is_live() {
+            // SAFETY: DM_SETDEFID receives only the numeric button ID.
+            unsafe {
+                SendMessageW(self.handle, 1024 + 1, u64::from(id), 0);
+            }
+        }
+    }
+
     pub(crate) fn enable_child(self, id: i32, on: bool) {
         if !self.is_live() {
             return;
@@ -2233,6 +2251,33 @@ impl<'a> DialogSlider<'a> {
             // SAFETY: TBM_SETPOS redraws the current control synchronously.
             unsafe {
                 SendMessageW(self.bar, 1024 + 5, 1, i64::from(value));
+            }
+        }
+    }
+
+    /// Timeline ranges can exceed the packed 16-bit TBM_SETRANGE bounds.
+    pub(crate) fn timeline(self, max: i32, marks: impl IntoIterator<Item = i32>) {
+        if !self.live() || max < 1 {
+            return;
+        }
+        // SAFETY: these trackbar messages accept only scalar positions.
+        unsafe {
+            SendMessageW(self.bar, 1024 + 8, 0, i64::from(max));
+        }
+        if !self.live() {
+            return;
+        }
+        unsafe {
+            SendMessageW(self.bar, 1024 + 9, 0, 0);
+        }
+        for tick in marks {
+            if !self.live() {
+                break;
+            }
+            if (0..=max).contains(&tick) {
+                unsafe {
+                    SendMessageW(self.bar, 1024 + 4, 0, i64::from(tick));
+                }
             }
         }
     }
