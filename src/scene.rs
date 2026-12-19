@@ -833,22 +833,6 @@ struct WallQuery {
     pub region: *mut Json,
     pub area: f64,
 }
-/// # Safety
-/// `p`, `w` and `r` must be live plan nodes.
-unsafe fn host_region_spans(
-    p: *mut Json,
-    w: *mut Json,
-    r: *mut Json,
-    mut q: [V; 4],
-) -> NativeArray<Range1> {
-    let mut spans: *mut Range1 = null_mut();
-    // SAFETY: `q` holds the four wall corners and the result is owned here.
-    unsafe {
-        let n = region_spans(p, w, r, q.as_mut_ptr(), &raw mut spans);
-        NativeArray::new(spans, n)
-    }
-}
-
 /// Splits a finish span where the sloping wall top crosses `lo` and `hi`.
 /// Returns sorted positions and how many of them are used.
 fn finish_cuts(
@@ -913,6 +897,7 @@ fn finish_panel(
 
 unsafe fn wall_piece(
     s: *mut Scene,
+    neighbors: WallSet<'_>,
     mut query: Option<&mut WallQuery>,
     w: *mut Json,
     q: [V; 4],
@@ -942,19 +927,21 @@ unsafe fn wall_piece(
         let pony: *mut Json = get(w, c"pony".as_ptr().cast_mut());
         if !pony.is_null() && num(pony, c"height".as_ptr().cast_mut()) > low {
             let top: f64 = base + num(pony, c"height".as_ptr().cast_mut());
-            let lower: Range1 = wall_band((*s).plan, w, WALL_LOWER);
+            let lower = wall_range(
+                PlanRef::from_raw((*s).plan),
+                PlanRef::from_raw(w),
+                WALL_LOWER,
+            );
             let reverse: bool = flag(w, c"reverseLayers".as_ptr().cast_mut());
             nl = lower.hi;
             nr = lower.lo;
-            let mut p: [V; 4] = [V::default(); 4];
-            section_outline(
-                (*s).plan,
-                (*s).neighbor_walls,
-                w,
+            let p = section_shape(
+                PlanRef::from_raw((*s).plan),
+                neighbors,
+                PlanRef::from_raw(w),
                 WALL_LOWER,
                 a,
                 b,
-                &raw mut p as *mut V,
             );
             let lower_left: u32 = finish(
                 s,
@@ -986,14 +973,13 @@ unsafe fn wall_piece(
                 lower_right,
             );
             if (flag(pony, c"cap".as_ptr().cast_mut()) as i32) != 0 && fmin(h0, h1) > top {
-                section_outline(
-                    (*s).plan,
-                    (*s).neighbor_walls,
-                    w,
+                let p = section_shape(
+                    PlanRef::from_raw((*s).plan),
+                    neighbors,
+                    PlanRef::from_raw(w),
                     WALL_CAP,
                     a,
                     b,
-                    &raw mut p as *mut V,
                 );
                 let cap0: u32 = finish(s, w, c"cap".as_ptr().cast_mut(), 13551023u32);
                 block(s, p, top, fmin(top + 1.5f64, fmin(h0, h1)), cap0, cap0);
@@ -1064,8 +1050,13 @@ unsafe fn wall_piece(
                         continue 'cycle1;
                     }
                 }
-                let spans = host_region_spans((*s).plan, w, r, q);
-                if spans.as_slice().is_empty() {
+                let spans = region_ranges(
+                    PlanRef::from_raw((*s).plan).field(c"walls"),
+                    PlanRef::from_raw(w),
+                    PlanRef::from_raw(r),
+                    &q,
+                );
+                if spans.is_empty() {
                     {
                         i += 1;
                         continue 'cycle1;
@@ -1100,7 +1091,7 @@ unsafe fn wall_piece(
                     ),
                 );
                 let slope: f64 = (height1 - height0) / (b - a);
-                for &span in spans.as_slice() {
+                for &span in &spans {
                     let (cuts, used) = finish_cuts(span, a, height0, slope, lo, hi);
                     for pair in cuts[..used].windows(2) {
                         let (x, y) = (pair[0], pair[1]);
@@ -1424,6 +1415,7 @@ pub unsafe extern "C" fn top_at(w: *mut Json, profile: Profiles, x: f64, region:
 
 unsafe fn profiled_wall(
     s: *mut Scene,
+    neighbors: WallSet<'_>,
     mut query: Option<&mut WallQuery>,
     w: *mut Json,
     profile: &[Rise],
@@ -1444,6 +1436,7 @@ unsafe fn profiled_wall(
     if profile.is_empty() && !sections {
         wall_piece(
             s,
+            neighbors,
             query,
             w,
             ends,
@@ -1583,6 +1576,7 @@ unsafe fn profiled_wall(
                 }
                 wall_piece(
                     s,
+                    neighbors,
                     query.as_deref_mut(),
                     w,
                     part,
@@ -1719,6 +1713,7 @@ unsafe fn foundation_sills(s: *mut Scene, w: *mut Json, ends: [V; 4], top: f64, 
 
 unsafe fn wall_model(
     s: *mut Scene,
+    neighbors: WallSet<'_>,
     mut query: Option<&mut WallQuery>,
     w: *mut Json,
     base: f64,
@@ -1752,8 +1747,7 @@ unsafe fn wall_model(
         c"kind".as_ptr().cast_mut(),
         c"slab-footing".as_ptr().cast_mut(),
     ) {
-        let mut corners: [V; 4] = [V::default(); 4];
-        outline((*s).neighbor_walls, w, &raw mut corners as *mut V);
+        let corners = neighbors.outline(PlanRef::from_raw(w));
         block(
             s,
             corners,
@@ -1781,8 +1775,7 @@ unsafe fn wall_model(
     sort_by_key_f64(&mut keyed);
     let items: Vec<*mut Json> = keyed.into_iter().map(|(_, o)| o).collect();
     let n = items.len() as i32;
-    let mut ends: [V; 4] = [V::default(); 4];
-    outline((*s).neighbor_walls, w, &raw mut ends as *mut V);
+    let ends = neighbors.outline(PlanRef::from_raw(w));
     let mut left: u32 = 0u32;
     let mut right: u32 = 0u32;
     if query.is_none() {
@@ -1903,6 +1896,7 @@ unsafe fn wall_model(
                     }
                     profiled_wall(
                         s,
+                        neighbors,
                         query.as_deref_mut(),
                         w,
                         profile,
@@ -1927,6 +1921,7 @@ unsafe fn wall_model(
                     ];
                     profiled_wall(
                         s,
+                        neighbors,
                         query.as_deref_mut(),
                         w,
                         profile,
@@ -1941,6 +1936,7 @@ unsafe fn wall_model(
                     );
                     profiled_wall(
                         s,
+                        neighbors,
                         query.as_deref_mut(),
                         w,
                         profile,
@@ -2040,9 +2036,9 @@ pub unsafe extern "C" fn wall_region_area(
         ..Default::default()
     };
     chimney_list(&raw mut s);
-    s.neighbor_walls = get(p, c"walls".as_ptr().cast_mut());
     wall_model(
         &raw mut s,
+        WallSet::all(PlanRef::from_raw(p).field(c"walls")),
         Some(&mut query),
         w,
         num(s.level, c"elevation".as_ptr().cast_mut()),
@@ -6866,7 +6862,7 @@ pub unsafe extern "C" fn scene_build(s: *mut Scene) {
     {
         landscape_model(s);
     }
-    let joints: *mut WallIndex = wall_index(walls);
+    let mut joints = WallSearch::new(PlanRef::from_raw(walls));
     let cut_level: *mut Json = if !(*s).cut_floor.is_null() {
         find_id(levels, (*s).cut_floor)
     } else {
@@ -7164,9 +7160,9 @@ pub unsafe extern "C" fn scene_build(s: *mut Scene) {
                                         }
                                     }
                                 } else {
-                                    (*s).neighbor_walls = nearby_walls(joints, w);
                                     wall_model(
                                         s,
+                                        joints.nearby(PlanRef::from_raw(w)),
                                         None,
                                         w,
                                         base,
@@ -7177,7 +7173,6 @@ pub unsafe extern "C" fn scene_build(s: *mut Scene) {
                                         },
                                         &rises[wall_run(&rises, w)],
                                     );
-                                    (*s).neighbor_walls = null_mut::<Json>();
                                 }
                                 (*s).section_solid = false;
                             }
@@ -7245,7 +7240,6 @@ pub unsafe extern "C" fn scene_build(s: *mut Scene) {
             i += 1;
         }
     }
-    free_wall_index(joints);
     if own_ground {
         terrain_free((*s).ground);
         (*s).ground = null_mut::<TerrainField>();

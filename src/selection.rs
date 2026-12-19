@@ -242,41 +242,16 @@ pub unsafe extern "C" fn item_bounds(o: *mut Json) -> Bounds {
         && !get(o, c"s0".as_ptr().cast_mut()).is_null()
         && !get(o, c"s1".as_ptr().cast_mut()).is_null()
     {
-        let mut q: [V; 4] = [V::default(); 4];
-        let off: V = mul(
-            perp(unit(vec(w))),
-            ((if (is(o, c"side".as_ptr().cast_mut(), c"right".as_ptr().cast_mut()) as i32) != 0 {
-                (-1i32)
-            } else {
-                1
-            }) as f64)
-                * num(w, c"thickness".as_ptr().cast_mut())
-                * 0.5f64,
+        let wall = PlanRef::from_raw(w);
+        let region = PlanRef::from_raw(o);
+        let off = mul(
+            perp(unit(wall.direction())),
+            region_side(region) as f64 * wall.num(c"thickness") * 0.5,
         );
-        outline(
-            get(plan(), c"walls".as_ptr().cast_mut()),
-            w,
-            &raw mut q as *mut V,
-        );
-        let mut spans: *mut Range1 = null_mut::<Range1>();
-        let n: i32 = region_spans(plan(), w, o, &raw mut q as *mut V, &raw mut spans);
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                {
-                    include(
-                        &raw mut b,
-                        add(along(w, (*spans.offset(i as isize)).lo), off),
-                    );
-                    include(
-                        &raw mut b,
-                        add(along(w, (*spans.offset(i as isize)).hi), off),
-                    );
-                }
-                i += 1;
-            }
+        for span in region_on_wall(PlanRef::from_raw(plan()).field(c"walls"), wall, region) {
+            include(&raw mut b, add(wall.along(span.lo), off));
+            include(&raw mut b, add(wall.along(span.hi), off));
         }
-        free(spans as *mut c_void);
         return b;
     }
     if !w.is_null()

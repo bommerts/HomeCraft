@@ -16,11 +16,11 @@ const fn key(name: &CStr) -> *mut i8 {
     name.as_ptr().cast_mut()
 }
 
-fn end_key(second: bool) -> *mut i8 {
+fn end_name(second: bool) -> &'static CStr {
     if second {
-        key(c"b")
+        c"b"
     } else {
-        key(c"a")
+        c"a"
     }
 }
 
@@ -629,43 +629,44 @@ pub unsafe extern "C" fn offset_ring(points: *mut V, n: i32, inset: f64, out: *m
 
 /* All offsets are signed distances to the left of the directed wall. */
 
+/// # Safety
+/// Non-null plan nodes must be readable for the call.
 #[no_mangle]
 pub unsafe extern "C" fn wall_band(p: *mut Json, w: *mut Json, section: i32) -> Range1 {
+    wall_range(PlanRef::from_raw(p), PlanRef::from_raw(w), section)
+}
+
+pub(crate) fn wall_range(p: PlanRef<'_>, w: PlanRef<'_>, section: i32) -> Range1 {
     if section == WALL_FOOTING {
-        let standard = number(get(p, key(c"foundation")), key(c"footingWidth"), 16.0);
-        let half = number(w, key(c"footingWidth"), standard) * 0.5;
+        let standard = p.field(c"foundation").number(c"footingWidth", 16.0);
+        let half = w.number(c"footingWidth", standard) * 0.5;
         return Range1 {
             lo: -half,
             hi: half,
         };
     }
-    let half = num(w, key(c"thickness")) * 0.5;
+    let half = w.num(c"thickness") * 0.5;
     let plain = Range1 {
         lo: -half,
         hi: half,
     };
-    let pony = get(w, key(c"pony"));
-    if section == WALL_UPPER || pony.is_null() || (section == WALL_CAP && !flag(pony, key(c"cap")))
-    {
+    let pony = w.field(c"pony");
+    if section == WALL_UPPER || pony.is_null() || (section == WALL_CAP && !pony.flag(c"cap")) {
         return plain;
     }
-    let lower = find_id(get(p, key(c"wallTypes")), text(pony, key(c"lowerTypeId")));
-    let lo = type_width(lower) * 0.5;
+    let lower = p.field(c"wallTypes").find_id(pony.text(c"lowerTypeId"));
+    let lo = wall_width(lower) * 0.5;
     if lo <= 0.0 {
         return plain;
     }
-    let shift = pony_offset(p, w, lower);
+    let shift = pony_shift(p, w, lower);
     if section == WALL_LOWER {
         return Range1 {
             lo: shift - lo,
             hi: shift + lo,
         };
     }
-    let sign = if flag(w, key(c"reverseLayers")) {
-        -1.0
-    } else {
-        1.0
-    };
+    let sign = if w.flag(c"reverseLayers") { -1.0 } else { 1.0 };
     let inner = sign * (half - 0.25);
     let outer = sign * (fmax(half, lo + sign * shift) + 1.0);
     Range1 {
@@ -698,15 +699,78 @@ impl WallBox {
     }
 }
 
-/// A bounding tree over wall centerlines. C code only holds a pointer to it.
+/// Native callers own this opaque handle. Its borrowed JSON array is
+/// needed only for the legacy ABI. Rust queries use indices directly.
 pub struct WallIndex {
     all: *mut Json,
-    /// The last query. Its children point into `found`.
+    tree: WallTree,
     nearby: Json,
     found: Vec<*mut Json>,
+}
+
+#[derive(Default)]
+struct WallTree {
     leaves: Vec<WallBox>,
     groups: Vec<WallBox>,
     matches: Vec<usize>,
+}
+
+/// A plan and its search tree stay together throughout a drawing or estimate.
+pub(crate) struct WallSearch<'a> {
+    all: PlanRef<'a>,
+    tree: WallTree,
+}
+
+/// A selected set borrows the search result until the last use. A second
+/// query cannot overwrite indices still being read by a drawing operation.
+#[derive(Clone, Copy)]
+pub(crate) struct WallSet<'a> {
+    all: PlanRef<'a>,
+    subset: Option<&'a [usize]>,
+}
+
+impl<'a> WallSet<'a> {
+    pub(crate) fn all(all: PlanRef<'a>) -> Self {
+        Self { all, subset: None }
+    }
+
+    fn iter(self) -> impl Iterator<Item = PlanRef<'a>> {
+        let n = self
+            .subset
+            .map_or_else(|| self.all.count().max(0) as usize, <[usize]>::len);
+        (0..n).map(move |i| self.all.at(self.subset.map_or(i, |m| m[i]) as i32))
+    }
+
+    pub(crate) fn outline(self, wall: PlanRef<'_>) -> [V; 4] {
+        joined_outline(PlanRef::empty(), self, wall, WALL_UPPER)
+    }
+}
+
+impl<'a> WallSearch<'a> {
+    pub(crate) fn new(all: PlanRef<'a>) -> Self {
+        Self {
+            all,
+            tree: WallTree::new(all),
+        }
+    }
+
+    pub(crate) fn direct(all: PlanRef<'a>) -> Self {
+        Self {
+            all,
+            tree: WallTree::default(),
+        }
+    }
+
+    pub(crate) fn walls(&self) -> PlanRef<'a> {
+        self.all
+    }
+
+    pub(crate) fn nearby(&mut self, wall: PlanRef<'_>) -> WallSet<'_> {
+        WallSet {
+            all: self.all,
+            subset: self.tree.query(wall),
+        }
+    }
 }
 
 // A subtree of n leaves occupies n-1 slots in the group list: its own box, then
@@ -755,34 +819,64 @@ fn scan_walls(leaves: &[WallBox], groups: &[WallBox], query: &WallBox, matches: 
     scan_walls(far, far_groups, query, matches);
 }
 
+impl WallTree {
+    fn new(walls: PlanRef<'_>) -> Self {
+        // Small plans are faster to scan directly.
+        if walls.count() < 32 {
+            return Self::default();
+        }
+        let mut leaves: Vec<_> = walls
+            .children()
+            .enumerate()
+            .map(|(i, w)| WallBox::around(w.point(c"a"), w.point(c"b"), i))
+            .collect();
+        let mut groups = vec![leaves[0]; leaves.len() - 1];
+        group_walls(&mut leaves, &mut groups);
+        Self {
+            leaves,
+            groups,
+            matches: Vec::new(),
+        }
+    }
+
+    fn query(&mut self, wall: PlanRef<'_>) -> Option<&[usize]> {
+        if self.leaves.is_empty() {
+            return None;
+        }
+        let mut query = WallBox::around(wall.point(c"a"), wall.point(c"b"), 0);
+        query.lo = sub(query.lo, v(0.52, 0.52));
+        query.hi = add(query.hi, v(0.52, 0.52));
+        self.matches.clear();
+        scan_walls(&self.leaves, &self.groups, &query, &mut self.matches);
+        if self.matches.len() > self.leaves.len() / 2 {
+            return None;
+        }
+        // Joints depend on the order of the walls in the plan.
+        self.matches.sort_unstable();
+        Some(&self.matches)
+    }
+}
+
+/// # Safety
+/// The wall array and its nodes must stay alive and unchanged until the
+/// caller releases this handle with free_wall_index.
 #[no_mangle]
 pub unsafe extern "C" fn wall_index(walls: *mut Json) -> *mut WallIndex {
-    let mut index = Box::new(WallIndex {
+    let tree = WallTree::new(PlanRef::from_raw(walls));
+    Box::into_raw(Box::new(WallIndex {
         all: walls,
         nearby: Json {
             kind: ARRAY,
-            ..zeroed()
+            ..Default::default()
         },
         found: Vec::new(),
-        leaves: Vec::new(),
-        groups: Vec::new(),
-        matches: Vec::new(),
-    });
-    // Small plans are faster to scan directly.
-    let n = items(walls).len();
-    if n >= 32 {
-        let boxes = items(walls).iter().enumerate();
-        index.leaves = boxes
-            .map(|(i, &w)| WallBox::around(pt(w, key(c"a")), pt(w, key(c"b")), i))
-            .collect();
-        index.groups = vec![index.leaves[0]; n - 1];
-        index.nearby.cap = n as i32;
-        let WallIndex { leaves, groups, .. } = &mut *index;
-        group_walls(leaves, groups);
-    }
-    Box::into_raw(index)
+        tree,
+    }))
 }
 
+/// # Safety
+/// A non-null handle must come from wall_index and be released once.
+/// No outstanding result may be used after this call.
 #[no_mangle]
 pub unsafe extern "C" fn free_wall_index(index: *mut WallIndex) {
     if !index.is_null() {
@@ -790,30 +884,28 @@ pub unsafe extern "C" fn free_wall_index(index: *mut WallIndex) {
     }
 }
 
-/// The result belongs to the index and lasts until its next query.
+/// # Safety
+/// The handle must be live and exclusive, the wall readable. The returned
+/// array is read-only and expires on the next query or free_wall_index.
 #[no_mangle]
 pub unsafe extern "C" fn nearby_walls(index: *mut WallIndex, wall: *mut Json) -> *mut Json {
-    let state = &mut *index;
-    if state.leaves.is_empty() {
+    let Some(state) = index.as_mut() else {
+        return null_mut();
+    };
+    let Some(matches) = state.tree.query(PlanRef::from_raw(wall)) else {
         return state.all;
-    }
-    let mut query = WallBox::around(pt(wall, key(c"a")), pt(wall, key(c"b")), 0);
-    query.lo = sub(query.lo, v(0.52, 0.52));
-    query.hi = add(query.hi, v(0.52, 0.52));
-    state.matches.clear();
-    scan_walls(&state.leaves, &state.groups, &query, &mut state.matches);
-    if state.matches.len() > state.leaves.len() / 2 {
-        return state.all;
-    }
-    // Joints depend on the order of the walls in the plan.
-    state.matches.sort_unstable();
+    };
+    let all = PlanRef::from_raw(state.all);
     state.found.clear();
-    for &i in &state.matches {
-        state.found.push(at(state.all, i as i32));
-    }
+    state.found.extend(
+        matches
+            .iter()
+            .map(|&i| all.at(i as i32).as_ptr().cast_mut()),
+    );
     state.nearby.n = state.found.len() as i32;
+    state.nearby.cap = state.nearby.n;
     state.nearby.child = state.found.as_mut_ptr();
-    &raw mut (*index).nearby
+    &raw mut state.nearby
 }
 
 fn wall_distance(band: Range1, reverse: bool, side: usize) -> f64 {
@@ -861,27 +953,27 @@ impl EndJoint {
     }
 }
 
-unsafe fn joined_outline(p: *mut Json, walls: *mut Json, w: *mut Json, section: i32) -> [V; 4] {
-    let band = wall_band(p, w, section);
-    let level = text(w, key(c"levelId"));
+fn joined_outline(p: PlanRef<'_>, walls: WallSet<'_>, w: PlanRef<'_>, section: i32) -> [V; 4] {
+    let band = wall_range(p, w, section);
+    let level = w.text(c"levelId");
     let [head, tail] = [false, true].map(|end| {
-        let u = mul(unit(vec(w)), if end { -1.0 } else { 1.0 });
+        let u = mul(unit(w.direction()), if end { -1.0 } else { 1.0 });
         let reach = [0, 1].map(|side| wall_distance(band, end, side));
-        let mut joint = EndJoint::new(pt(w, end_key(end)), u, reach);
-        for &other in items(walls) {
-            if other == w
-                || !is(other, key(c"levelId"), level)
-                || is(other, key(c"kind"), key(c"divider"))
-                || (section == WALL_FOOTING && !has_footing(p, other))
+        let mut joint = EndJoint::new(w.point(end_name(end)), u, reach);
+        for other in walls.iter() {
+            if other.same_node(w)
+                || !other.is(c"levelId", level)
+                || other.is(c"kind", c"divider")
+                || (section == WALL_FOOTING && !has_wall_footing(p, other))
             {
                 continue;
             }
-            let ends = [pt(other, key(c"a")), pt(other, key(c"b"))];
+            let ends = [other.point(c"a"), other.point(c"b")];
             let q = closest(joint.p, ends[0], ends[1]);
             if dist(joint.p, q) > 0.51 {
                 continue;
             }
-            let adjacent = wall_band(p, other, section);
+            let adjacent = wall_range(p, other, section);
             for (j, far) in ends.into_iter().enumerate() {
                 let arm = sub(far, q);
                 if length(arm) < 0.51 {
@@ -896,12 +988,18 @@ unsafe fn joined_outline(p: *mut Json, walls: *mut Json, w: *mut Json, section: 
     [head[0], tail[1], tail[0], head[1]]
 }
 
+/// # Safety
+/// Inputs must be readable. A non-null output must fit four points.
 #[no_mangle]
 pub unsafe extern "C" fn outline(walls: *mut Json, w: *mut Json, corners: *mut V) {
-    let q = joined_outline(null_mut(), walls, w, WALL_UPPER);
-    corners.cast::<[V; 4]>().write(q);
+    if !corners.is_null() {
+        let q = WallSet::all(PlanRef::from_raw(walls)).outline(PlanRef::from_raw(w));
+        corners.cast::<[V; 4]>().write(q);
+    }
 }
 
+/// # Safety
+/// Inputs must be readable. A non-null output must fit four points.
 #[no_mangle]
 pub unsafe extern "C" fn section_corners(
     p: *mut Json,
@@ -911,9 +1009,22 @@ pub unsafe extern "C" fn section_corners(
     end: f64,
     out: *mut V,
 ) {
-    section_outline(p, get(p, key(c"walls")), w, section, start, end, out);
+    let p = PlanRef::from_raw(p);
+    if !out.is_null() {
+        let q = section_shape(
+            p,
+            WallSet::all(p.field(c"walls")),
+            PlanRef::from_raw(w),
+            section,
+            start,
+            end,
+        );
+        out.cast::<[V; 4]>().write(q);
+    }
 }
 
+/// # Safety
+/// Inputs must be readable. A non-null output must fit four points.
 #[no_mangle]
 pub unsafe extern "C" fn section_outline(
     p: *mut Json,
@@ -924,32 +1035,52 @@ pub unsafe extern "C" fn section_outline(
     end: f64,
     out: *mut V,
 ) {
-    let out = output(out, 4);
-    let full = length(vec(w));
-    if start < 1e-5 || end >= full - 1e-5 {
-        let q = joined_outline(p, walls, w, section);
-        for (slot, p) in out.iter_mut().zip(q) {
-            slot.write(p);
-        }
+    if !out.is_null() {
+        let q = section_shape(
+            PlanRef::from_raw(p),
+            WallSet::all(PlanRef::from_raw(walls)),
+            PlanRef::from_raw(w),
+            section,
+            start,
+            end,
+        );
+        out.cast::<[V; 4]>().write(q);
     }
-    let band = wall_band(p, w, section);
-    let n = perp(unit(vec(w)));
+}
+
+pub(crate) fn section_shape(
+    p: PlanRef<'_>,
+    walls: WallSet<'_>,
+    w: PlanRef<'_>,
+    section: i32,
+    start: f64,
+    end: f64,
+) -> [V; 4] {
+    let full = length(w.direction());
+    let mut out = if start < 1e-5 || end >= full - 1e-5 {
+        joined_outline(p, walls, w, section)
+    } else {
+        [V::default(); 4]
+    };
+    let band = wall_range(p, w, section);
+    let n = perp(unit(w.direction()));
     if start >= 1e-5 {
-        let a = along(w, start);
-        out[0].write(add(a, mul(n, band.hi)));
-        out[3].write(add(a, mul(n, band.lo)));
+        let a = w.along(start);
+        out[0] = add(a, mul(n, band.hi));
+        out[3] = add(a, mul(n, band.lo));
     }
     if end < full - 1e-5 {
-        let b = along(w, end);
-        out[1].write(add(b, mul(n, band.hi)));
-        out[2].write(add(b, mul(n, band.lo)));
+        let b = w.along(end);
+        out[1] = add(b, mul(n, band.hi));
+        out[2] = add(b, mul(n, band.lo));
     }
+    out
 }
 
 /// A branch touching one face of a wall. `side` is 1 on the left, -1 on the right.
 #[derive(Copy, Clone)]
-struct FaceTee {
-    stem: *mut Json,
+struct FaceTee<'a> {
+    stem: PlanRef<'a>,
     at_b: bool,
     side: i32,
     s: f64,
@@ -957,13 +1088,20 @@ struct FaceTee {
     hi: f64,
 }
 
+/// # Safety
+/// The wall must be null or readable.
 #[no_mangle]
 pub unsafe extern "C" fn carries_region(w: *mut Json) -> bool {
+    is_region_wall(PlanRef::from_raw(w))
+}
+
+pub(crate) fn is_region_wall(w: PlanRef<'_>) -> bool {
     !w.is_null()
-        && !is(w, key(c"kind"), key(c"divider"))
-        && !is(w, key(c"kind"), key(c"railing"))
-        && !is(w, key(c"kind"), key(c"deck-railing"))
-        && length(vec(w)) > 0.01
+        && !matches!(
+            w.text(c"kind").to_bytes(),
+            b"divider" | b"railing" | b"deck-railing"
+        )
+        && length(w.direction()) > 0.01
 }
 
 /// The wall that branches are measured against.
@@ -983,15 +1121,15 @@ struct Branch {
 }
 
 impl Host {
-    unsafe fn read(w: *mut Json) -> Self {
-        let d = vec(w);
+    fn read(w: PlanRef<'_>) -> Self {
+        let d = w.direction();
         let u = unit(d);
         Self {
-            origin: pt(w, key(c"a")),
+            origin: w.point(c"a"),
             u,
             normal: perp(u),
             len: length(d),
-            half: num(w, key(c"thickness")) * 0.5,
+            half: w.num(c"thickness") * 0.5,
         }
     }
 
@@ -1019,16 +1157,16 @@ impl Host {
     }
 }
 
-unsafe fn find_tees(walls: *mut Json, w: *mut Json, all: bool) -> Vec<FaceTee> {
+fn find_tees<'a>(walls: WallSet<'a>, w: PlanRef<'_>, all: bool) -> Vec<FaceTee<'a>> {
     let host = Host::read(w);
-    let level = text(w, key(c"levelId"));
+    let level = w.text(c"levelId");
     let mut list = Vec::new();
-    for &stem in items(walls) {
-        if stem == w || !is(stem, key(c"levelId"), level) || (!all && !carries_region(stem)) {
+    for stem in walls.iter() {
+        if stem.same_node(w) || !stem.is(c"levelId", level) || (!all && !is_region_wall(stem)) {
             continue;
         }
-        let a = pt(stem, key(c"a"));
-        let b = pt(stem, key(c"b"));
+        let a = stem.point(c"a");
+        let b = stem.point(c"b");
         let (at_b, tee) = match host.branch(a, b, all) {
             Some(tee) => (false, tee),
             None => match host.branch(b, a, all) {
@@ -1036,7 +1174,7 @@ unsafe fn find_tees(walls: *mut Json, w: *mut Json, all: bool) -> Vec<FaceTee> {
                 None => continue,
             },
         };
-        let reach = fabs((num(stem, key(c"thickness")) * 0.5) / tee.det);
+        let reach = fabs((stem.num(c"thickness") * 0.5) / tee.det);
         list.push(FaceTee {
             stem,
             at_b,
@@ -1052,8 +1190,8 @@ unsafe fn find_tees(walls: *mut Json, w: *mut Json, all: bool) -> Vec<FaceTee> {
     list
 }
 
-unsafe fn wall_tees(p: *mut Json, w: *mut Json) -> Vec<FaceTee> {
-    find_tees(get(p, key(c"walls")), w, false)
+fn wall_tees<'a>(walls: PlanRef<'a>, w: PlanRef<'_>) -> Vec<FaceTee<'a>> {
+    find_tees(WallSet::all(walls), w, false)
 }
 
 /* The finish plane starts at the miter, not at the centerline junction.
@@ -1123,6 +1261,9 @@ fn finish_spans(
     out
 }
 
+/// # Safety
+/// Plan nodes and the detected face graph must stay readable. Store the result
+/// in a writable output slot and release the span array with free.
 #[no_mangle]
 pub unsafe extern "C" fn wall_face_spans(
     walls: *mut Json,
@@ -1130,33 +1271,48 @@ pub unsafe extern "C" fn wall_face_spans(
     faces: *mut Faces,
     out: *mut *mut WallFinishSpan,
 ) -> i32 {
-    let host = Host::read(wall);
-    let edges = view((*faces).edge, (*faces).edges);
-    // A wall outside the room network still has one uninterrupted stretch.
-    let whole = [Stretch {
-        a: host.origin,
-        b: pt(wall, key(c"b")),
-        wall,
-        left: -1,
-        right: -1,
-    }];
-    let (first, run) = match edges.iter().position(|e| e.wall == wall) {
-        Some(i) => {
-            let rest = &edges[i..];
-            let n = rest.iter().take_while(|e| e.wall == wall).count();
-            (i as i32, &rest[..n])
-        }
-        None => (-1, &whole[..]),
-    };
-    let corners = joined_outline(null_mut(), walls, wall, WALL_UPPER);
-    let tees = find_tees(walls, wall, true);
-    let spans = finish_spans(run, first, &host, &corners, &tees);
+    if out.is_null() {
+        return 0;
+    }
+    let spans = wall_finishes(
+        WallSet::all(PlanRef::from_raw(walls)),
+        PlanRef::from_raw(wall),
+        FaceView::from_raw(faces).edges(),
+    );
     *out = if spans.is_empty() {
         null_mut()
     } else {
         export(&spans)
     };
     spans.len() as i32
+}
+
+pub(crate) fn wall_finishes(
+    walls: WallSet<'_>,
+    wall: PlanRef<'_>,
+    edges: &[Stretch],
+) -> Vec<WallFinishSpan> {
+    let host = Host::read(wall);
+    let identity = wall.as_ptr().cast_mut();
+    // A wall outside the room network still has one uninterrupted stretch.
+    let whole = [Stretch {
+        a: host.origin,
+        b: wall.point(c"b"),
+        wall: identity,
+        left: -1,
+        right: -1,
+    }];
+    let (first, run) = match edges.iter().position(|e| e.wall == identity) {
+        Some(i) => {
+            let rest = &edges[i..];
+            let n = rest.iter().take_while(|e| e.wall == identity).count();
+            (i as i32, &rest[..n])
+        }
+        None => (-1, &whole[..]),
+    };
+    let corners = joined_outline(PlanRef::empty(), walls, wall, WALL_UPPER);
+    let tees = find_tees(walls, wall, true);
+    finish_spans(run, first, &host, &corners, &tees)
 }
 
 #[derive(Copy, Clone)]
@@ -1197,23 +1353,23 @@ fn merge_gaps(gaps: &mut Vec<JointGap>) {
 /* Join edges run from each branch face to the centre of the tee.
 A through junction instead connects opposing branch faces. */
 
-unsafe fn layer_gaps(
-    p: *mut Json,
-    walls: *mut Json,
-    w: *mut Json,
+fn layer_gaps(
+    p: PlanRef<'_>,
+    walls: WallSet<'_>,
+    w: PlanRef<'_>,
     section: i32,
     band: Range1,
 ) -> Vec<JointGap> {
     let host = Host::read(w);
     let mut gaps = Vec::new();
     for t in find_tees(walls, w, false) {
-        let a = pt(t.stem, end_key(t.at_b));
-        let arm = mul(unit(vec(t.stem)), if t.at_b { -1.0 } else { 1.0 });
+        let a = t.stem.point(end_name(t.at_b));
+        let arm = mul(unit(t.stem.direction()), if t.at_b { -1.0 } else { 1.0 });
         let det = dot(arm, host.normal);
         let offset = dot(sub(a, host.origin), host.normal);
         let face = if t.side > 0 { band.hi } else { band.lo };
         let middle = t.s + (dot(arm, host.u) * (face - offset)) / det;
-        let side = wall_band(p, t.stem, section);
+        let side = wall_range(p, t.stem, section);
         let [x, y] = [0, 1].map(|i| middle - wall_distance(side, t.at_b, i) / det);
         let cut = Range1 {
             lo: fmin(x, y),
@@ -1226,15 +1382,14 @@ unsafe fn layer_gaps(
             right: if t.side < 0 { cut } else { center },
         });
     }
-    for &o in items(get(p, key(c"openings"))) {
-        if !is(o, key(c"wallId"), id(w))
-            || (section == WALL_LOWER
-                && num(o, key(c"sill")) >= num(get(w, key(c"pony")), key(c"height")))
+    for o in p.field(c"openings").children() {
+        if !o.is(c"wallId", w.id())
+            || (section == WALL_LOWER && o.num(c"sill") >= w.field(c"pony").num(c"height"))
         {
             continue;
         }
-        let s = num(o, key(c"offset"));
-        let h = num(o, key(c"width")) * 0.5;
+        let s = o.num(c"offset");
+        let h = o.num(c"width") * 0.5;
         if h <= 0.0 {
             continue;
         }
@@ -1272,6 +1427,9 @@ fn uncovered(mut a: f64, b: f64, spans: &mut [Range1], mut visit: impl FnMut(f64
 /* At a T only the face touching the branch is interrupted. A wall end
 joined to another wall has no visible cap. */
 
+/// # Safety
+/// The four corners and plan nodes must be readable. The callback must
+/// accept the context and leave the borrowed plan unchanged.
 #[no_mangle]
 pub unsafe extern "C" fn framing_edges(
     p: *mut Json,
@@ -1284,13 +1442,32 @@ pub unsafe extern "C" fn framing_edges(
     let Some(emit) = emit else {
         return;
     };
-    if !framed_wall(p, w) {
+    if corners.is_null() {
         return;
     }
     let corners = corners.cast::<[V; 4]>().read();
+    frame_segments(
+        PlanRef::from_raw(p),
+        WallSet::all(PlanRef::from_raw(walls)),
+        PlanRef::from_raw(w),
+        &corners,
+        |a, b| emit(context, a, b),
+    );
+}
+
+pub(crate) fn frame_segments(
+    p: PlanRef<'_>,
+    walls: WallSet<'_>,
+    w: PlanRef<'_>,
+    corners: &[V; 4],
+    mut emit: impl FnMut(V, V),
+) {
+    if !has_wall_frame(p, w) {
+        return;
+    }
     let host = Host::read(w);
-    let width = num(w, key(c"thickness"));
-    let gaps = layer_gaps(p, walls, w, WALL_UPPER, wall_band(p, w, WALL_UPPER));
+    let width = w.num(c"thickness");
+    let gaps = layer_gaps(p, walls, w, WALL_UPPER, wall_range(p, w, WALL_UPPER));
     let mut spans = Vec::with_capacity(gaps.len());
     for (left, ends) in [(true, [0, 1]), (false, [3, 2])] {
         let face = if left { width * 0.5 } else { -width * 0.5 };
@@ -1303,36 +1480,31 @@ pub unsafe extern "C" fn framing_edges(
                 .filter(|span| span.hi > span.lo + 0.01),
         );
         uncovered(a, b, &mut spans, |from, to| {
-            emit(
-                context,
-                add(start, mul(host.u, from)),
-                add(start, mul(host.u, to)),
-            );
+            emit(add(start, mul(host.u, from)), add(start, mul(host.u, to)));
         });
     }
-    let level = text(w, key(c"levelId"));
+    let level = w.text(c"levelId");
     for (end, cap) in [(false, [0, 3]), (true, [1, 2])] {
-        let q = pt(w, end_key(end));
-        let joined = items(walls).iter().any(|&other| {
-            other != w
-                && is(other, key(c"levelId"), level)
-                && carries_region(other)
-                && dist(q, closest(q, pt(other, key(c"a")), pt(other, key(c"b")))) < 0.51
+        let q = w.point(end_name(end));
+        let joined = walls.iter().any(|other| {
+            !other.same_node(w)
+                && other.is(c"levelId", level)
+                && is_region_wall(other)
+                && dist(q, closest(q, other.point(c"a"), other.point(c"b"))) < 0.51
         });
         if !joined {
-            emit(context, corners[cap[0]], corners[cap[1]]);
+            emit(corners[cap[0]], corners[cap[1]]);
         }
     }
-    let openings = get(p, key(c"openings"));
-    for i in 0..count(openings) {
-        let o = at(openings, i);
-        if !is(o, key(c"wallId"), id(w)) {
+    let openings = p.field(c"openings");
+    for o in openings.children() {
+        if !o.is(c"wallId", w.id()) {
             continue;
         }
         for k in [-1.0, 1.0] {
-            let c = along(w, num(o, key(c"offset")) + k * num(o, key(c"width")) * 0.5);
+            let c = w.along(o.num(c"offset") + k * o.num(c"width") * 0.5);
             let half = mul(host.normal, width * 0.5);
-            emit(context, sub(c, half), add(c, half));
+            emit(sub(c, half), add(c, half));
         }
     }
 }
@@ -1349,10 +1521,11 @@ fn edge_at(corners: &[V; 4], host: &Host, t: f64, end: usize) -> f64 {
     host.position(add(a, mul(sub(corners[3 - end], a), t)))
 }
 
-unsafe fn thicknesses(type_: *mut Json) -> Vec<f64> {
-    items(get(type_, key(c"layers")))
-        .iter()
-        .map(|&layer| num(layer, key(c"thickness")))
+fn thicknesses(type_: PlanRef<'_>) -> Vec<f64> {
+    type_
+        .field(c"layers")
+        .children()
+        .map(|layer| layer.num(c"thickness"))
         .collect()
 }
 
@@ -1400,6 +1573,10 @@ fn layer_lines(layers: &[f64], main: f64, total: f64, width: f64, spacing: f64) 
     show
 }
 
+/// # Safety
+/// Borrowed plan nodes must remain readable through every visit. The
+/// callback must accept ctx, leave the plan unchanged and never retain
+/// the four temporary corners.
 #[no_mangle]
 pub unsafe extern "C" fn wall_strips(
     p: *mut Json,
@@ -1410,48 +1587,73 @@ pub unsafe extern "C" fn wall_strips(
     visit: Option<StripVisitor>,
     ctx: *mut c_void,
 ) {
-    let types = get(p, key(c"wallTypes"));
-    let top = find_id(types, text(w, key(c"typeId")));
-    let lower = section == WALL_LOWER;
-    let type_ = if lower {
-        find_id(types, text(get(w, key(c"pony")), key(c"lowerTypeId")))
-    } else {
-        top
-    };
-    let layers = get(type_, key(c"layers"));
-    let band = wall_band(p, w, section);
-    let full = band.hi - band.lo;
-    let total = type_width(type_);
-    let host = Host::read(w);
     let Some(visit) = visit else {
         return;
     };
+    layer_strips(
+        PlanRef::from_raw(p),
+        WallSet::all(PlanRef::from_raw(walls)),
+        PlanRef::from_raw(w),
+        section,
+        spacing,
+        |mut corners, layer, line| {
+            visit(
+                ctx,
+                corners.as_mut_ptr(),
+                layer.map_or(null_mut(), |v| v.as_ptr().cast_mut()),
+                line,
+            );
+        },
+    );
+}
+
+pub(crate) fn layer_strips<'a>(
+    p: PlanRef<'a>,
+    walls: WallSet<'_>,
+    w: PlanRef<'_>,
+    section: i32,
+    spacing: f64,
+    mut visit: impl FnMut([V; 4], Option<PlanRef<'a>>, bool),
+) {
+    let types = p.field(c"wallTypes");
+    let top = types.find_id(w.text(c"typeId"));
+    let lower = section == WALL_LOWER;
+    let type_ = if lower {
+        types.find_id(w.field(c"pony").text(c"lowerTypeId"))
+    } else {
+        top
+    };
+    let layers = type_.field(c"layers");
+    let band = wall_range(p, w, section);
+    let full = band.hi - band.lo;
+    let total = wall_width(type_);
+    let host = Host::read(w);
     if total <= 0.0 || full <= 0.0 || host.len <= 0.0 || section == WALL_CAP {
         return;
     }
-    let mut q = [v(0.0, 0.0); 4];
-    section_outline(p, walls, w, section, 0.0, host.len, q.as_mut_ptr());
+    let q = section_shape(p, walls, w, section, 0.0, host.len);
     let gaps = layer_gaps(p, walls, w, section, band);
-    let reverse = flag(w, key(c"reverseLayers"));
+    let reverse = w.flag(c"reverseLayers");
     let sign = if reverse { -1.0 } else { 1.0 };
-    let n = count(layers);
+    let n = layers.count();
     let (show, upper, upper_total) = if lower {
-        (Vec::new(), thicknesses(top), type_width(top))
+        (Vec::new(), thicknesses(top), wall_width(top))
     } else {
-        let main = num(type_, key(c"main"));
+        let main = type_.num(c"main");
         let show = layer_lines(&thicknesses(type_), main, total, full, spacing);
         (show, Vec::new(), 0.0)
     };
     let mut t = 0.0;
     let mut last = f64::INFINITY;
-    for j in 0..n + lower as i32 {
-        let layer = at(layers, if reverse { n - j - 1 } else { j });
-        let next = fmin(1.0, t + num(layer, key(c"thickness")) / total);
+    for j in 0..i64::from(n) + i64::from(lower) {
+        let j = j as i32;
+        let layer = layers.at(if reverse { n - j - 1 } else { j });
+        let next = fmin(1.0, t + layer.num(c"thickness") / total);
         let ya = band.hi - full * t;
         let yb = band.hi - full * next;
         let line = if lower {
             fabs(last - ya) >= spacing
-                && !same_boundary(&upper, upper_total, wall_width(w), sign * ya)
+                && !same_boundary(&upper, upper_total, w.num(c"thickness"), sign * ya)
         } else {
             j > 0 && show[(if reverse { n - j } else { j }) as usize]
         };
@@ -1465,20 +1667,15 @@ pub unsafe extern "C" fn wall_strips(
             let stop_b = edge_at(&q, &host, next, 1);
             let head = add(host.origin, mul(host.normal, ya));
             let tail = add(host.origin, mul(host.normal, yb));
-            let strip = |a: f64, b: f64, x: f64, y: f64| {
+            let mut strip = |a: f64, b: f64, x: f64, y: f64| {
                 if x > a + 0.001 || (!lower && y > b + 0.001) {
-                    let mut corners = [
+                    let corners = [
                         add(head, mul(host.u, a)),
                         add(head, mul(host.u, fmax(x, a))),
                         add(tail, mul(host.u, fmax(y, b))),
                         add(tail, mul(host.u, b)),
                     ];
-                    visit(
-                        ctx,
-                        corners.as_mut_ptr(),
-                        if lower { null_mut() } else { layer },
-                        line && x > a + 0.001,
-                    );
+                    visit(corners, (!lower).then_some(layer), line && x > a + 0.001);
                 }
             };
             for gap in &gaps {
@@ -1492,10 +1689,6 @@ pub unsafe extern "C" fn wall_strips(
         }
         t = next;
     }
-}
-
-unsafe fn wall_width(w: *mut Json) -> f64 {
-    num(w, key(c"thickness"))
 }
 
 /* Area under a sloped wall top, clipped to a horizontal strip. The triangle
@@ -1520,11 +1713,11 @@ struct Slope {
 }
 
 impl Slope {
-    unsafe fn read(w: *mut Json) -> Self {
-        let height = num(w, key(c"height"));
+    fn read(w: PlanRef<'_>) -> Self {
+        let height = w.num(c"height");
         Self {
             height,
-            rise: (number(w, key(c"heightB"), height) - height) / fmax(0.001, length(vec(w))),
+            rise: (w.number(c"heightB", height) - height) / fmax(0.001, length(w.direction())),
         }
     }
 
@@ -1537,38 +1730,50 @@ impl Slope {
         (above_height(a, b, bottom) - above_height(a, b, top)) * (y - x)
     }
 
-    unsafe fn voids(
-        &self,
-        w: *mut Json,
-        ops: *mut Json,
-        x: f64,
-        y: f64,
-        low: f64,
-        high: f64,
-    ) -> f64 {
+    fn voids(&self, w: PlanRef<'_>, ops: PlanRef<'_>, x: f64, y: f64, low: f64, high: f64) -> f64 {
         let mut holes = 0.0;
-        for &o in items(ops) {
-            if !is(o, key(c"wallId"), id(w)) {
+        for o in ops.children() {
+            if !o.is(c"wallId", w.id()) {
                 continue;
             }
-            let s = num(o, key(c"offset"));
-            let r = num(o, key(c"width")) * 0.5;
-            let b = num(o, key(c"sill"));
+            let s = o.num(c"offset");
+            let r = o.num(c"width") * 0.5;
+            let b = o.num(c"sill");
             holes += self.strip(
                 fmax(x, s - r),
                 fmin(y, s + r),
                 fmax(low, b),
-                fmin(high, b + num(o, key(c"height"))),
+                fmin(high, b + o.num(c"height")),
             );
         }
         holes
     }
 }
 
+/// # Safety
+/// Wall and opening nodes must be null or readable.
 #[no_mangle]
 pub unsafe extern "C" fn wall_net_area(
     w: *mut Json,
     ops: *mut Json,
+    x: f64,
+    y: f64,
+    low: f64,
+    high: f64,
+) -> f64 {
+    net_wall_area(
+        PlanRef::from_raw(w),
+        PlanRef::from_raw(ops),
+        x,
+        y,
+        low,
+        high,
+    )
+}
+
+pub(crate) fn net_wall_area(
+    w: PlanRef<'_>,
+    ops: PlanRef<'_>,
     x: f64,
     y: f64,
     low: f64,
@@ -1579,6 +1784,9 @@ pub unsafe extern "C" fn wall_net_area(
     fmax(0.0, gross - slope.voids(w, ops, x, y, low, high)) / 144.0
 }
 
+/// # Safety
+/// Non-null nodes must remain readable through every visit. The callback
+/// must accept the context and leave the borrowed plan unchanged.
 #[no_mangle]
 pub unsafe extern "C" fn measure_wall_layers(
     p: *mut Json,
@@ -1587,26 +1795,40 @@ pub unsafe extern "C" fn measure_wall_layers(
     visit: Option<LayerMeasure>,
     context: *mut c_void,
 ) {
-    let types = get(p, key(c"wallTypes"));
-    let upper = find_id(types, text(w, key(c"typeId")));
-    let pony = get(w, key(c"pony"));
-    let lower = find_id(types, text(pony, key(c"lowerTypeId")));
-    let host = Host::read(w);
-    let width = wall_width(w);
     let Some(visit) = visit else {
         return;
     };
+    wall_layer_areas(
+        PlanRef::from_raw(p),
+        WallSet::all(PlanRef::from_raw(walls)),
+        PlanRef::from_raw(w),
+        |ty, i, area| visit(context, ty.as_ptr().cast_mut(), i, area),
+    );
+}
+
+pub(crate) fn wall_layer_areas<'a>(
+    p: PlanRef<'a>,
+    walls: WallSet<'_>,
+    w: PlanRef<'_>,
+    mut visit: impl FnMut(PlanRef<'a>, i32, f64),
+) {
+    let types = p.field(c"wallTypes");
+    let upper = types.find_id(w.text(c"typeId"));
+    let pony = w.field(c"pony");
+    let lower = types.find_id(pony.text(c"lowerTypeId"));
+    let host = Host::read(w);
+    let width = w.num(c"thickness");
     if upper.is_null() || host.len < 0.001 || width < 0.001 {
         return;
     }
     let slope = Slope::read(w);
-    let q = joined_outline(null_mut(), walls, w, WALL_UPPER);
+    let q = joined_outline(PlanRef::empty(), walls, w, WALL_UPPER);
     let tees = find_tees(walls, w, true);
-    let ops = get(p, key(c"openings"));
+    let ops = p.field(c"openings");
     let split = if lower.is_null() {
         0.0
     } else {
-        num(pony, key(c"height"))
+        pony.num(c"height")
     };
     for (type_, section, bottom, top) in [
         (lower, WALL_LOWER, 0.0, split),
@@ -1618,16 +1840,16 @@ pub unsafe extern "C" fn measure_wall_layers(
         let holes = slope.voids(w, ops, 0.0, host.len, bottom, top);
         let mut covered = [0.0; 2];
         for t in &tees {
-            let half = fmin((t.hi - t.lo) * 0.5, 5.0 * wall_width(t.stem));
+            let half = fmin((t.hi - t.lo) * 0.5, 5.0 * t.stem.num(c"thickness"));
             covered[usize::from(t.side < 0)] += slope.strip(t.s - half, t.s + half, bottom, top);
         }
-        let band = wall_band(p, w, section);
-        let (mut cursor, sign) = if flag(w, key(c"reverseLayers")) {
+        let band = wall_range(p, w, section);
+        let (mut cursor, sign) = if w.flag(c"reverseLayers") {
             (band.lo, 1.0)
         } else {
             (band.hi, -1.0)
         };
-        let full = type_width(type_);
+        let full = wall_width(type_);
         if full <= 0.0 {
             continue;
         }
@@ -1638,25 +1860,26 @@ pub unsafe extern "C" fn measure_wall_layers(
             let b = edge_at(&q, &host, t, 1);
             let loss = fmax(0.0, covered[0] + t * (covered[1] - covered[0]));
             let area = fmax(0.0, slope.strip(a, b, bottom, top) - holes - loss);
-            visit(context, type_, i as i32, area / 144.0);
+            visit(type_, i as i32, area / 144.0);
             cursor += delta;
         }
     }
 }
 
-unsafe fn region_side(r: *mut Json) -> i32 {
-    if is(r, key(c"side"), key(c"right")) {
+pub(crate) fn region_side(r: PlanRef<'_>) -> i32 {
+    if r.is(c"side", c"right") {
         -1
     } else {
         1
     }
 }
 
-unsafe fn set_stop(r: *mut Json, name: *mut i8, t: Option<&FaceTee>) {
-    let stop = put(r, name, node(OBJECT));
+fn set_stop(r: &mut PlanEdit<'_>, name: &CStr, t: Option<&FaceTee<'_>>) {
+    r.replace_object(name);
     if let Some(t) = t {
-        setstr(stop, key(c"stem"), id(t.stem));
-        setstr(stop, key(c"end"), end_key(t.at_b));
+        let mut stop = r.field(name);
+        stop.set_text(c"stem", t.stem.id());
+        stop.set_text(c"end", end_name(t.at_b));
     }
 }
 
@@ -1666,7 +1889,11 @@ fn round_stop(s: f64) -> f64 {
 
 /// The branches on one face that bound the stretch containing `x`. The first of
 /// several branches at the same position wins.
-fn stops_around(tees: &[FaceTee], side: i32, x: f64) -> (Option<&FaceTee>, Option<&FaceTee>) {
+fn stops_around<'t, 'a>(
+    tees: &'t [FaceTee<'a>],
+    side: i32,
+    x: f64,
+) -> (Option<&'t FaceTee<'a>>, Option<&'t FaceTee<'a>>) {
     let mut before: Option<&FaceTee> = None;
     let mut after: Option<&FaceTee> = None;
     for t in tees.iter().filter(|t| t.side == side) {
@@ -1680,32 +1907,43 @@ fn stops_around(tees: &[FaceTee], side: i32, x: f64) -> (Option<&FaceTee>, Optio
     (before, after)
 }
 
+/// # Safety
+/// Walls must be readable and distinct from the exclusively editable region.
 #[no_mangle]
 pub unsafe extern "C" fn full_region(p: *mut Json, w: *mut Json, r: *mut Json, x: f64) {
-    let tees = wall_tees(p, w);
-    let (a, b) = stops_around(&tees, region_side(r), x);
-    setnum(r, key(c"s0"), a.map_or(0.0, |t| round_stop(t.s)));
-    setnum(
-        r,
-        key(c"s1"),
-        round_stop(b.map_or_else(|| length(vec(w)), |t| t.s)),
+    let walls = PlanRef::from_raw(get(p, key(c"walls")));
+    extend_region(walls, PlanRef::from_raw(w), &mut PlanEdit::from_raw(r), x);
+}
+
+pub(crate) fn extend_region(walls: PlanRef<'_>, w: PlanRef<'_>, r: &mut PlanEdit<'_>, x: f64) {
+    let tees = wall_tees(walls, w);
+    let (a, b) = stops_around(&tees, region_side(r.view()), x);
+    r.set_number(c"s0", a.map_or(0.0, |t| round_stop(t.s)));
+    r.set_number(
+        c"s1",
+        round_stop(b.map_or_else(|| length(w.direction()), |t| t.s)),
     );
-    for (name, stop) in [(key(c"from"), a), (key(c"to"), b)] {
+    for (name, stop) in [(c"from", a), (c"to", b)] {
         if stop.is_some() {
             set_stop(r, name, stop);
         } else {
-            unset(r, name);
+            r.unset(name);
         }
     }
 }
 
 /// Match a saved stop by wall and end. Otherwise use a branch at its position,
 /// with the last one on the same face taking priority.
-unsafe fn find_stop(list: &[FaceTee], stop: *mut Json, x: f64, side: i32) -> Option<&FaceTee> {
-    let at_b = is(stop, key(c"end"), key(c"b"));
+fn find_stop<'t, 'a>(
+    list: &'t [FaceTee<'a>],
+    stop: PlanRef<'_>,
+    x: f64,
+    side: i32,
+) -> Option<&'t FaceTee<'a>> {
+    let at_b = stop.is(c"end", c"b");
     let mut fallback = None;
     for t in list {
-        if t.at_b == at_b && is(stop, key(c"stem"), id(t.stem)) {
+        if t.at_b == at_b && stop.is(c"stem", t.stem.id()) {
             return Some(t);
         }
         if fabs(t.s - x) < 0.01 && (fallback.is_none() || t.side == side) {
@@ -1715,72 +1953,75 @@ unsafe fn find_stop(list: &[FaceTee], stop: *mut Json, x: f64, side: i32) -> Opt
     fallback
 }
 
-unsafe fn settle_region(p: *mut Json, w: *mut Json, r: *mut Json) -> bool {
-    let (s0, s1) = (key(c"s0"), key(c"s1"));
-    if !carries_region(w) || *id(r) == 0 {
+fn settle_region(walls: PlanRef<'_>, r: &mut PlanEdit<'_>) -> bool {
+    let w = walls.find_id(r.view().text(c"wallId"));
+    if !is_region_wall(w) || r.view().id().is_empty() {
         return false;
     }
-    let len = length(vec(w));
-    if !flag(r, key(c"full")) {
-        let h = num(w, key(c"thickness"));
-        let a = fmax(-h, fmin(num(r, s0), num(r, s1)));
-        let b = fmin(len + h, fmax(num(r, s0), num(r, s1)));
-        if b - a < 0.5 || fabs(num(r, key(c"y0")) - num(r, key(c"y1"))) < 0.5 {
+    let len = length(w.direction());
+    if !r.view().flag(c"full") {
+        let h = w.num(c"thickness");
+        let a = fmax(-h, fmin(r.view().num(c"s0"), r.view().num(c"s1")));
+        let b = fmin(len + h, fmax(r.view().num(c"s0"), r.view().num(c"s1")));
+        if b - a < 0.5 || fabs(r.view().num(c"y0") - r.view().num(c"y1")) < 0.5 {
             return false;
         }
-        if a != num(r, s0) {
-            setnum(r, s0, a);
+        if a != r.view().num(c"s0") {
+            r.set_number(c"s0", a);
         }
-        if b != num(r, s1) {
-            setnum(r, s1, b);
+        if b != r.view().num(c"s1") {
+            r.set_number(c"s1", b);
         }
         return true;
     }
-    let side = region_side(r);
-    let tees = if get(r, key(c"from")).is_null() && get(r, key(c"to")).is_null() {
+    let side = region_side(r.view());
+    let tees = if r.view().field(c"from").is_null() && r.view().field(c"to").is_null() {
         Vec::new()
     } else {
-        wall_tees(p, w)
+        wall_tees(walls, w)
     };
-    for (last, name, offset) in [(false, key(c"from"), s0), (true, key(c"to"), s1)] {
-        let stop = get(r, name);
-        let mut x = num(r, offset);
+    for (last, name, offset) in [(false, c"from", c"s0"), (true, c"to", c"s1")] {
+        let stop = r.view().field(name);
+        let mut x = r.view().num(offset);
         if !stop.is_null() {
-            let stem = find_id(get(p, key(c"walls")), text(stop, key(c"stem")));
-            let stem_end = end_key(is(stop, key(c"end"), key(c"b")));
-            // The stop node is replaced or removed below. Do not read it later.
-            if !stem.is_null() && dist(pt(stem, stem_end), pt(w, end_key(last))) < 0.01 {
-                unset(r, name);
+            let stem = walls.find_id(stop.text(c"stem"));
+            let end = end_name(stop.is(c"end", c"b"));
+            if !stem.is_null() && dist(stem.point(end), w.point(end_name(last))) < 0.01 {
+                r.unset(name);
             } else if let Some(t) = find_stop(&tees, stop, x, side) {
                 x = t.s;
-                if !is(stop, key(c"stem"), id(t.stem)) || !is(stop, key(c"end"), end_key(t.at_b)) {
+                if !stop.is(c"stem", t.stem.id()) || !stop.is(c"end", end_name(t.at_b)) {
                     set_stop(r, name, Some(t));
                 }
-            } else if *text(stop, key(c"stem")) != 0 {
+            } else if !stop.text(c"stem").is_empty() {
                 set_stop(r, name, None);
             }
             if if last { x >= len - 0.01 } else { x <= 0.01 } {
-                unset(r, name);
+                r.unset(name);
             }
         }
-        if get(r, name).is_null() {
+        if r.view().field(name).is_null() {
             x = if last { len } else { 0.0 };
         }
-        if round_stop(x) != num(r, offset) {
-            setnum(r, offset, round_stop(x));
+        if round_stop(x) != r.view().num(offset) {
+            r.set_number(offset, round_stop(x));
         }
     }
-    num(r, s1) - num(r, s0) >= 0.5
+    r.view().num(c"s1") - r.view().num(c"s0") >= 0.5
 }
 
+/// # Safety
+/// A non-null plan must be exclusively available for editing.
 #[no_mangle]
 pub unsafe extern "C" fn normalize_regions(p: *mut Json) {
-    let regions = get(p, key(c"wallRegions"));
-    // Erasing shortens the list, so look every region up again.
-    for i in (0..count(regions)).rev() {
-        let r = at(regions, i);
-        if !settle_region(p, host(p, r), r) {
-            erase(p, r);
+    let mut plan = PlanEdit::from_raw(p);
+    // End all child borrows before erase clears layer and material bindings.
+    for i in (0..plan.view().field(c"wallRegions").count()).rev() {
+        let (mut regions, walls) = plan.field_with(c"wallRegions", c"walls");
+        let mut region = regions.at(i);
+        if !settle_region(walls, &mut region) {
+            let target = region.as_mut_ptr();
+            erase(plan.as_mut_ptr(), target);
         }
     }
 }
@@ -1806,6 +2047,9 @@ fn exposed_spans(mut lo: f64, hi: f64, side: i32, tees: &[FaceTee]) -> Vec<Range
     spans
 }
 
+/// # Safety
+/// Nodes and the four corners must be readable, and out must point to a
+/// writable slot. The caller owns the resulting array and frees it with free.
 #[no_mangle]
 pub unsafe extern "C" fn region_spans(
     p: *mut Json,
@@ -1814,19 +2058,47 @@ pub unsafe extern "C" fn region_spans(
     q: *mut V,
     out: *mut *mut Range1,
 ) -> i32 {
-    *out = null_mut();
-    if !carries_region(w) {
+    if out.is_null() {
         return 0;
     }
+    *out = null_mut();
+    let w = PlanRef::from_raw(w);
+    if !is_region_wall(w) || q.is_null() {
+        return 0;
+    }
+    let spans = region_ranges(
+        PlanRef::from_raw(p).field(c"walls"),
+        w,
+        PlanRef::from_raw(r),
+        &q.cast::<[V; 4]>().read(),
+    );
+    *out = export(&spans);
+    spans.len() as i32
+}
+
+pub(crate) fn region_on_wall(walls: PlanRef<'_>, w: PlanRef<'_>, r: PlanRef<'_>) -> Vec<Range1> {
+    let corners = WallSet::all(walls).outline(w);
+    region_ranges(walls, w, r, &corners)
+}
+
+pub(crate) fn region_ranges(
+    walls: PlanRef<'_>,
+    w: PlanRef<'_>,
+    r: PlanRef<'_>,
+    q: &[V; 4],
+) -> Vec<Range1> {
+    if !is_region_wall(w) {
+        return Vec::new();
+    }
     let side = region_side(r);
-    let tees = wall_tees(p, w);
-    let a = num(r, key(c"s0"));
-    let b = num(r, key(c"s1"));
+    let tees = wall_tees(walls, w);
+    let a = r.num(c"s0");
+    let b = r.num(c"s1");
     let mut lo = fmin(a, b);
     let mut hi = fmax(a, b);
-    if flag(r, key(c"full")) {
-        let start = get(r, key(c"from"));
-        let end = get(r, key(c"to"));
+    if r.flag(c"full") {
+        let start = r.field(c"from");
+        let end = r.field(c"to");
         // A stop on the opposite face ends the region at its centerline.
         lo = if start.is_null() {
             f64::NEG_INFINITY
@@ -1841,12 +2113,10 @@ pub unsafe extern "C" fn region_spans(
     }
     let wall = Host::read(w);
     let ends = if side == 1 { [0, 1] } else { [3, 2] };
-    let [a, b] = ends.map(|i| wall.position(*q.add(i)));
+    let [a, b] = ends.map(|i| wall.position(q[i]));
     lo = fmax(lo, fmin(a, b));
     hi = fmin(hi, fmax(a, b));
-    let spans = exposed_spans(lo, hi, side, &tees);
-    *out = export(&spans);
-    spans.len() as i32
+    exposed_spans(lo, hi, side, &tees)
 }
 
 pub(crate) fn label_point(ring: &[V], area: f64) -> V {
@@ -2996,16 +3266,24 @@ mod tests {
         unsafe {
             let walls = plan.get(c"walls");
             let index = wall_index(walls);
-            for &w in items(walls) {
+            let all = PlanRef::from_raw(walls);
+            let mut search = WallSearch::new(all);
+            for wall in all.children() {
+                let w = wall.as_ptr().cast_mut();
                 let nearby = nearby_walls(index, w);
                 assert!(nearby != walls && count(nearby) < 10);
-                let places: Vec<_> = items(nearby)
-                    .iter()
-                    .map(|w| items(walls).iter().position(|other| other == w).unwrap())
+                let places: Vec<_> = PlanRef::from_raw(nearby)
+                    .children()
+                    .map(|w| all.child_index(w.as_ptr().cast_mut()).unwrap())
                     .collect();
+                let selected = search.nearby(wall);
+                assert!(selected
+                    .iter()
+                    .map(PlanRef::as_ptr)
+                    .eq(PlanRef::from_raw(nearby).children().map(PlanRef::as_ptr)));
                 assert!(places.windows(2).all(|pair| pair[0] < pair[1]));
-                let full = joined_outline(null_mut(), walls, w, WALL_UPPER);
-                let local = joined_outline(null_mut(), nearby, w, WALL_UPPER);
+                let full = WallSet::all(PlanRef::from_raw(walls)).outline(PlanRef::from_raw(w));
+                let local = selected.outline(wall);
                 for (a, b) in full.into_iter().zip(local) {
                     assert!(a.x == b.x && a.y == b.y);
                 }
@@ -3037,15 +3315,20 @@ mod tests {
             assert_eq!((num(r, key(c"s0")), num(r, key(c"s1"))), (80.0, 200.0));
             assert!(is(get(r, key(c"from")), key(c"stem"), key(c"mid")));
             assert!(is(get(r, key(c"from")), key(c"end"), key(c"a")));
-            let mut q = joined_outline(plan.0, plan.get(c"walls"), w, WALL_UPPER);
+            let mut q =
+                WallSet::all(PlanRef::from_raw(plan.get(c"walls"))).outline(PlanRef::from_raw(w));
             let mut spans = null_mut();
             let n = region_spans(plan.0, w, r, q.as_mut_ptr(), &raw mut spans);
             let found = view(spans, n);
             assert_eq!(found.len(), 1);
             assert!((found[0].lo - 83.0).abs() < 1e-9 && (found[0].hi - 197.0).abs() < 1e-9);
             free(spans.cast());
-            assert!(settle_region(plan.0, w, r));
-            assert!(!settle_region(plan.0, w, at(plan.get(c"wallRegions"), 1)));
+            let walls = PlanRef::from_raw(plan.get(c"walls"));
+            assert!(settle_region(walls, &mut PlanEdit::from_raw(r)));
+            assert!(!settle_region(
+                walls,
+                &mut PlanEdit::from_raw(at(plan.get(c"wallRegions"), 1))
+            ));
         }
     }
 

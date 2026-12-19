@@ -529,7 +529,7 @@ fn extent(border: &[Edge], u: V) -> Range1 {
 /// Lines through a concave outline can cross several bays. Half-open
 /// endpoints keep a vertex on the scan line from being counted twice.
 /// Most outlines are small enough to scan without an allocation.
-fn scan(ring: &[V], u: V, axis: V, t: f64, visit: impl FnMut(Range1)) {
+pub(crate) fn scan_intervals(ring: &[V], u: V, axis: V, t: f64, visit: impl FnMut(Range1)) {
     let mut small = [0.0; 64];
     let mut large = Vec::new();
     let hits: &mut [f64] = if ring.len() <= small.len() {
@@ -561,7 +561,7 @@ fn scan(ring: &[V], u: V, axis: V, t: f64, visit: impl FnMut(Range1)) {
 
 fn scan_into(ring: &[V], u: V, axis: V, t: f64, out: &mut Vec<Range1>) {
     out.clear();
-    scan(ring, u, axis, t, |span| out.push(span));
+    scan_intervals(ring, u, axis, t, |span| out.push(span));
 }
 
 /// Returns how many spans were written, up to `capacity`.
@@ -586,7 +586,7 @@ pub unsafe extern "C" fn line_intervals(
     // SAFETY: the caller provides both arrays. Every crossing is found before
     // the first span is written, and writes stop at the given capacity.
     unsafe {
-        scan(borrowed(q, n), u, axis, t, |span| {
+        scan_intervals(borrowed(q, n), u, axis, t, |span| {
             if used < capacity {
                 out.add(used as usize).write(span);
                 used += 1;

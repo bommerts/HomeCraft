@@ -11,17 +11,21 @@ unsafe fn setting(s: *mut Json, key: *mut i8, initial: f64, lo: f64, hi: f64) ->
     return if d >= lo && d <= hi { d } else { initial };
 }
 
+fn code_prefix(code: &CStr, key: &CStr) -> bool {
+    let (code, key) = (code.to_bytes(), key.to_bytes());
+    let Some((start, rest)) = code.split_at_checked(key.len()) else {
+        return false;
+    };
+    let separators = b"/-_:.";
+    !key.is_empty()
+        && start.eq_ignore_ascii_case(key)
+        && (rest.is_empty()
+            || separators.contains(&rest[0])
+            || separators.contains(&key[key.len() - 1]))
+}
+
 unsafe fn prefix(s: *mut i8, key: *mut i8) -> bool {
-    let n: usize = strlen(key);
-    return n != 0
-        && _strnicmp(s, key, n) == 0
-        && ((*s.offset(n as isize)) == 0
-            || !strchr(c"/-_:.".as_ptr().cast_mut(), *s.offset(n as isize) as i32).is_null()
-            || !strchr(
-                c"/-_:.".as_ptr().cast_mut(),
-                *key.offset((n - 1usize) as isize) as i32,
-            )
-            .is_null());
+    !s.is_null() && !key.is_null() && code_prefix(CStr::from_ptr(s), CStr::from_ptr(key))
 }
 
 unsafe fn word(mut s: *mut i8, key: *mut i8) -> bool {
@@ -99,6 +103,9 @@ unsafe fn lookup(list: *mut Json, code: *mut i8, unit: *mut i8, item: *mut i8) -
     return best;
 }
 
+/// # Safety
+/// Rows must be editable. Input labels must be null or terminated and
+/// readable during the call. The returned row belongs to the table.
 #[no_mangle]
 pub unsafe extern "C" fn quantity(
     rows: *mut Json,
@@ -108,45 +115,78 @@ pub unsafe extern "C" fn quantity(
     unit: *mut i8,
     q: f64,
 ) -> *mut Json {
-    if (!(q > 1e-08f64) || !(fpclassify(2, 1, -1i32, -2i32, 0, q as f64) <= 0)) {
-        return null_mut::<Json>();
+    if rows.is_null() || code.is_null() {
+        return null_mut();
     }
-    let mut r: *mut Json = get(rows, code);
-    if r.is_null() {
-        if count(rows) >= 4096 {
-            return null_mut::<Json>();
-        }
-        r = put(rows, code, node(OBJECT));
-        setstr(r, c"code".as_ptr().cast_mut(), code);
-        setstr(r, c"category".as_ptr().cast_mut(), category);
-        setstr(r, c"description".as_ptr().cast_mut(), name);
-        setstr(r, c"unit".as_ptr().cast_mut(), unit);
-    }
-    setnum(
-        r,
-        c"qty".as_ptr().cast_mut(),
-        num(r, c"qty".as_ptr().cast_mut()) + q,
-    );
-    return r;
+    let text = |s: *mut i8| if s.is_null() { c"" } else { CStr::from_ptr(s) };
+    let mut rows = PlanEdit::from_raw(rows);
+    add_quantity(
+        &mut rows,
+        text(category),
+        text(code),
+        text(name),
+        text(unit),
+        q,
+    )
+    .map_or(null_mut(), |mut row| row.as_mut_ptr())
 }
 
+fn add_quantity<'a>(
+    rows: &'a mut PlanEdit<'_>,
+    category: &CStr,
+    code: &CStr,
+    name: &CStr,
+    unit: &CStr,
+    q: f64,
+) -> Option<PlanEdit<'a>> {
+    if !q.is_finite() || q <= 1e-8 || rows.view().is_null() {
+        return None;
+    }
+    let create = rows.view().field(code).is_null();
+    if create {
+        if rows.view().count() >= 4096 {
+            return None;
+        }
+        rows.replace_object(code);
+    }
+    let mut row = rows.field(code);
+    if create {
+        row.set_text(c"code", code);
+        row.set_text(c"category", category);
+        row.set_text(c"description", name);
+        row.set_text(c"unit", unit);
+    }
+    row.set_number(c"qty", row.view().num(c"qty") + q);
+    Some(row)
+}
+
+/// # Safety
+/// A non-null line must be editable. The source object must be a separate
+/// readable node, or null.
 #[no_mangle]
 pub unsafe extern "C" fn cost_ref(line: *mut Json, o: *mut Json) {
-    if line.is_null() || (*id(o)) == 0 || strlen(id(o)) > 512usize {
+    if !line.is_null() && line != o {
+        reference_item(&mut PlanEdit::from_raw(line), PlanRef::from_raw(o));
+    }
+}
+
+fn reference_item(line: &mut PlanEdit<'_>, object: PlanRef<'_>) {
+    let id = object.id();
+    if id.is_empty() || id.to_bytes().len() > 512 {
         return;
     }
-    let refs: *mut Json = ensure(line, c"refs".as_ptr().cast_mut(), ARRAY);
-    if count(refs) < 256 && !(strcmp(str(at(refs, count(refs) - 1)), id(o)) == 0) {
-        push(refs, string_value(id(o)));
+    // Only replace a missing or null list. A wrong-typed existing field is retained.
+    let kind = line.view().field(c"refs").kind();
+    if matches!(kind, NIL | ARRAY) {
+        let mut refs = line.require_array(c"refs");
+        let n = refs.view().count();
+        if n < 256 && refs.view().at(n - 1).as_text() != id {
+            refs.append_owned(json::Owned::text(id));
+        }
     }
-    if (*text(o, c"label".as_ptr().cast_mut()) as i32) != 0
-        && (*text(line, c"label".as_ptr().cast_mut())) == 0
-    {
-        setstr(
-            line,
-            c"label".as_ptr().cast_mut(),
-            text(o, c"label".as_ptr().cast_mut()),
-        );
+    let label = object.text(c"label");
+    if !label.is_empty() && line.view().text(c"label").is_empty() {
+        line.set_text(c"label", label);
     }
 }
 
@@ -910,435 +950,195 @@ unsafe extern "C" fn count_stringers(ctx: *mut c_void, t: *mut Tread) {
     (*cost).length += hypot(dist((*t).front[0], (*t).back[0]), (*t).step);
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct WallTakeoff {
-    pub p: *mut Json,
-    pub rows: *mut Json,
-    pub wall: *mut Json,
+fn batt_value(stud: &CStr) -> Option<&'static CStr> {
+    match stud.to_bytes() {
+        b"2x3" => Some(c"R-11"),
+        b"2x4" => Some(c"R-15"),
+        b"2x6" => Some(c"R-21"),
+        b"2x8" => Some(c"R-30"),
+        b"2x10" | b"2x12" => Some(c"R-38"),
+        _ => None,
+    }
 }
-unsafe fn add_wall_quantity(
-    cost: *mut WallTakeoff,
-    category: *mut i8,
-    code: *mut i8,
-    description: *mut i8,
-    area: f64,
-    amount: f64,
-    sheets: bool,
+
+fn cladding(layer: PlanRef<'_>) -> bool {
+    let m = layer.text(c"material");
+    layer.is(c"role", c"cladding")
+        || [c"siding", c"log", c"stucco"]
+            .into_iter()
+            .any(|k| code_prefix(m, k))
+}
+
+fn veneer(layer: PlanRef<'_>) -> bool {
+    let m = layer.text(c"material");
+    cladding(layer) || code_prefix(m, c"brick") || code_prefix(m, c"stone") || m == c"flagstone"
+}
+
+fn wall_quantities(
+    rows: &mut PlanEdit<'_>,
+    library: PlanRef<'_>,
+    plan: PlanRef<'_>,
+    geometry: PlanRef<'_>,
+    neighbors: WallSet<'_>,
+    wall: PlanRef<'_>,
 ) {
-    let r: *mut Json = quantity(
-        (*cost).rows,
-        category,
-        code,
-        description,
-        if (sheets as i32) != 0 {
-            c"ea".as_ptr().cast_mut()
-        } else {
-            c"sf".as_ptr().cast_mut()
-        },
-        area,
-    );
-    if r.is_null() {
-        return;
-    }
-    rate(r, amount);
-    cost_ref(r, (*cost).wall);
-    setbool(r, c"wallArea".as_ptr().cast_mut(), true);
-}
-
-unsafe fn batt_value(stud: *mut i8) -> *mut i8 {
-    if strcmp(stud, c"2x3".as_ptr().cast_mut()) == 0 {
-        return c"R-11".as_ptr().cast_mut();
-    }
-    if strcmp(stud, c"2x4".as_ptr().cast_mut()) == 0 {
-        return c"R-15".as_ptr().cast_mut();
-    }
-    if strcmp(stud, c"2x6".as_ptr().cast_mut()) == 0 {
-        return c"R-21".as_ptr().cast_mut();
-    }
-    if strcmp(stud, c"2x8".as_ptr().cast_mut()) == 0 {
-        return c"R-30".as_ptr().cast_mut();
-    }
-    if strcmp(stud, c"2x10".as_ptr().cast_mut()) == 0
-        || strcmp(stud, c"2x12".as_ptr().cast_mut()) == 0
-    {
-        return c"R-38".as_ptr().cast_mut();
-    }
-    return c"".as_ptr().cast_mut();
-}
-
-unsafe extern "C" fn measure_layer(context: *mut c_void, type_: *mut Json, i: i32, area: f64) {
-    let cost: *mut WallTakeoff = context as *mut WallTakeoff;
-    let layers: *mut Json = get(type_, c"layers".as_ptr().cast_mut());
-    let l: *mut Json = at(layers, i);
-    if ((is(l, c"role".as_ptr().cast_mut(), c"air".as_ptr().cast_mut()) as i32) != 0
-        || area <= 0.0f64)
-    {
-        return;
-    }
-    let mat: *mut i8 = text(l, c"material".as_ptr().cast_mut());
-    let name: *mut i8 = text(l, c"name".as_ptr().cast_mut());
-    let stud: *mut i8 = text(l, c"stud".as_ptr().cast_mut());
-    let mut code: [i8; 512] = [0; 512];
-    let mut desc: [i8; 800] = [0; 800];
-    let mut thick: [i8; 64] = [0; 64];
-    let mut size: [i8; 64] = [0; 64];
-    format_length(
-        &raw mut thick as *mut i8,
-        num(l, c"thickness".as_ptr().cast_mut()),
-        INCHES,
-        16,
-    );
-    snprintf(
-        &raw mut size as *mut i8,
-        size_of::<[i8; 64]>(),
-        c"%.10g".as_ptr().cast_mut(),
-        num(l, c"thickness".as_ptr().cast_mut()),
-    );
-    if is(
-        l,
-        c"role".as_ptr().cast_mut(),
-        c"framing".as_ptr().cast_mut(),
-    ) {
-        if !flag(l, c"insulation".as_ptr().cast_mut()) {
+    wall_layer_areas(geometry, neighbors, wall, |ty, i, area| {
+        let layers = ty.field(c"layers");
+        let layer = layers.at(i);
+        if layer.is(c"role", c"air") || area <= 0.0 {
             return;
         }
-        let r: *mut i8 = batt_value(stud);
-        if (*r) != 0 {
-            snprintf(
-                &raw mut desc as *mut i8,
-                size_of::<[i8; 800]>(),
-                c"%s batt insulation, %s walls".as_ptr().cast_mut(),
-                r,
-                stud,
+        let material = layer.text(c"material");
+        let name = layer.text(c"name");
+        let stud = layer.text(c"stud");
+        let thickness = layer.num(c"thickness");
+        let thick = std::ffi::CString::new(measurement_text(thickness, INCHES, 16, -1).as_bytes())
+            .unwrap_or_default();
+        let size = decimal_key(thickness);
+        let mut add =
+            |category: &CStr, code: &[&CStr], desc: &[&CStr], amount: f64, unit: &CStr| {
+                let code = bounded_label(code, 511);
+                let desc = bounded_label(desc, 799);
+                if let Some(mut row) = add_quantity(rows, category, &code, &desc, unit, area) {
+                    row.set_number(c"unitCost", amount);
+                    reference_item(&mut row, wall);
+                    row.set_flag(c"wallArea", true);
+                }
+            };
+        if layer.is(c"role", c"framing") {
+            if !layer.flag(c"insulation") {
+                return;
+            }
+            let code = [
+                c"wall-insulation-",
+                if stud.is_empty() { &size } else { stud },
+            ];
+            if let Some(r) = batt_value(stud) {
+                add(
+                    c"Insulation",
+                    &code,
+                    &[r, c" batt insulation, ", stud, c" walls"],
+                    1.1,
+                    c"sf",
+                );
+            } else {
+                add(
+                    c"Insulation",
+                    &code,
+                    &[c"Batt insulation, ", &thick, c" walls"],
+                    1.1,
+                    c"sf",
+                );
+            }
+        } else if layer.flag(c"insulation") || material == c"insulation" {
+            add(
+                c"Insulation",
+                &[c"wall-insulation-rigid-", &size],
+                &[&thick, c" rigid insulation (", name, c")"],
+                1.6,
+                c"sf",
+            );
+        } else if material == c"drywall" {
+            add(
+                c"Wallboard",
+                &[c"drywall-", &size],
+                &[&thick, c" drywall, 4' x 8' sheets"],
+                16.0,
+                c"ea",
+            );
+        } else if matches!(material.to_bytes(), b"osb" | b"plywood") {
+            let (label, cost) = if material == c"osb" {
+                (c"OSB", 22.0)
+            } else {
+                (c"plywood", 38.0)
+            };
+            add(
+                c"Siding",
+                &[c"wall-sheathing-", material, c"-", &size],
+                &[&thick, c" ", label, c" wall sheathing, 4' x 8' sheets"],
+                cost,
+                c"ea",
+            );
+            if (i as f64) < ty.num(c"main")
+                && layers.children().take(i as usize).any(veneer)
+                && !layers.children().any(|l| l.is(c"material", c"house-wrap"))
+            {
+                add(c"Siding", &[c"house-wrap"], &[c"House wrap"], 0.25, c"sf");
+            }
+        } else if material == c"house-wrap" {
+            add(c"Siding", &[c"house-wrap"], &[c"House wrap"], 0.25, c"sf");
+        } else if code_prefix(material, c"concrete") {
+            add(
+                c"Masonry",
+                &[c"masonry-concrete-", &size],
+                &[&thick, c" concrete wall"],
+                18.0,
+                c"sf",
             );
         } else {
-            snprintf(
-                &raw mut desc as *mut i8,
-                size_of::<[i8; 800]>(),
-                c"Batt insulation, %s walls".as_ptr().cast_mut(),
-                &raw mut thick as *mut i8,
-            );
-        }
-        snprintf(
-            &raw mut code as *mut i8,
-            size_of::<[i8; 512]>(),
-            c"wall-insulation-%s".as_ptr().cast_mut(),
-            if (*stud as i32) != 0 {
-                stud
-            } else {
-                (&raw mut size as *mut i8)
-            },
-        );
-        add_wall_quantity(
-            cost,
-            c"Insulation".as_ptr().cast_mut(),
-            &raw mut code as *mut i8,
-            &raw mut desc as *mut i8,
-            area,
-            1.1f64,
-            false,
-        );
-    } else if (flag(l, c"insulation".as_ptr().cast_mut()) as i32) != 0
-        || strcmp(mat, c"insulation".as_ptr().cast_mut()) == 0
-    {
-        snprintf(
-            &raw mut code as *mut i8,
-            size_of::<[i8; 512]>(),
-            c"wall-insulation-rigid-%s".as_ptr().cast_mut(),
-            &raw mut size as *mut i8,
-        );
-        snprintf(
-            &raw mut desc as *mut i8,
-            size_of::<[i8; 800]>(),
-            c"%s rigid insulation (%s)".as_ptr().cast_mut(),
-            &raw mut thick as *mut i8,
-            name,
-        );
-        add_wall_quantity(
-            cost,
-            c"Insulation".as_ptr().cast_mut(),
-            &raw mut code as *mut i8,
-            &raw mut desc as *mut i8,
-            area,
-            1.6f64,
-            false,
-        );
-    } else if strcmp(mat, c"drywall".as_ptr().cast_mut()) == 0 {
-        snprintf(
-            &raw mut code as *mut i8,
-            size_of::<[i8; 512]>(),
-            c"drywall-%s".as_ptr().cast_mut(),
-            &raw mut size as *mut i8,
-        );
-        snprintf(
-            &raw mut desc as *mut i8,
-            size_of::<[i8; 800]>(),
-            c"%s drywall, 4' x 8' sheets".as_ptr().cast_mut(),
-            &raw mut thick as *mut i8,
-        );
-        add_wall_quantity(
-            cost,
-            c"Wallboard".as_ptr().cast_mut(),
-            &raw mut code as *mut i8,
-            &raw mut desc as *mut i8,
-            area,
-            16.0f64,
-            true,
-        );
-    } else if strcmp(mat, c"osb".as_ptr().cast_mut()) == 0
-        || strcmp(mat, c"plywood".as_ptr().cast_mut()) == 0
-    {
-        let osb: bool = strcmp(mat, c"osb".as_ptr().cast_mut()) == 0;
-        snprintf(
-            &raw mut code as *mut i8,
-            size_of::<[i8; 512]>(),
-            c"wall-sheathing-%s-%s".as_ptr().cast_mut(),
-            mat,
-            &raw mut size as *mut i8,
-        );
-        snprintf(
-            &raw mut desc as *mut i8,
-            size_of::<[i8; 800]>(),
-            c"%s %s wall sheathing, 4' x 8' sheets".as_ptr().cast_mut(),
-            &raw mut thick as *mut i8,
-            if (osb as i32) != 0 {
-                c"OSB".as_ptr().cast_mut()
-            } else {
-                c"plywood".as_ptr().cast_mut()
-            },
-        );
-        add_wall_quantity(
-            cost,
-            c"Siding".as_ptr().cast_mut(),
-            &raw mut code as *mut i8,
-            &raw mut desc as *mut i8,
-            area,
-            (if (osb as i32) != 0 { 22 } else { 38 }) as f64,
-            true,
-        );
-        let mut wrap: bool = false;
-        let mut veneer: bool = false;
-        {
-            let mut j: i32 = 0;
-            while j < count(layers) {
-                {
-                    let other: *mut Json = at(layers, j);
-                    let m: *mut i8 = text(other, c"material".as_ptr().cast_mut());
-                    {
-                        let place = &raw mut wrap;
-                        *place = ((*place as i32)
-                            | ((strcmp(m, c"house-wrap".as_ptr().cast_mut()) == 0) as i32))
-                            != 0;
-                        *place
-                    };
-                    if j < i {
-                        {
-                            let place = &raw mut veneer;
-                            *place = ((*place as i32)
-                                | (((is(
-                                    other,
-                                    c"role".as_ptr().cast_mut(),
-                                    c"cladding".as_ptr().cast_mut(),
-                                ) as i32)
-                                    != 0
-                                    || (prefix(m, c"brick".as_ptr().cast_mut()) as i32) != 0
-                                    || (prefix(m, c"stone".as_ptr().cast_mut()) as i32) != 0
-                                    || strcmp(m, c"flagstone".as_ptr().cast_mut()) == 0
-                                    || (prefix(m, c"stucco".as_ptr().cast_mut()) as i32) != 0
-                                    || (prefix(m, c"siding".as_ptr().cast_mut()) as i32) != 0
-                                    || (prefix(m, c"log".as_ptr().cast_mut()) as i32) != 0)
-                                    as i32))
-                                != 0;
-                            *place
-                        };
-                    }
-                }
-                j += 1;
+            let label = material_named(library, plan, material).text(c"name");
+            let label = if label.is_empty() { material } else { label };
+            let brick = code_prefix(material, c"brick");
+            let stone = code_prefix(material, c"stone") || material == c"flagstone";
+            if brick || stone || code_prefix(material, c"block") {
+                let cost = if brick {
+                    14.0
+                } else if stone {
+                    22.0
+                } else {
+                    12.0
+                };
+                add(
+                    c"Masonry",
+                    &[c"masonry-", material],
+                    &[name, c" (", label, c"), ", &thick],
+                    cost,
+                    c"sf",
+                );
+            } else if cladding(layer) {
+                let cost = if code_prefix(material, c"stucco") {
+                    9.0
+                } else if material.to_bytes().windows(5).any(|s| s == b"shake") {
+                    7.0
+                } else if code_prefix(material, c"siding") || code_prefix(material, c"log") {
+                    4.5
+                } else {
+                    5.0
+                };
+                add(
+                    c"Siding",
+                    &[c"siding-", material],
+                    &[name, c" (", label, c")"],
+                    cost,
+                    c"sf",
+                );
             }
         }
-        if ((i as f64) < num(type_, c"main".as_ptr().cast_mut()) && (veneer as i32) != 0 && !wrap) {
-            add_wall_quantity(
-                cost,
-                c"Siding".as_ptr().cast_mut(),
-                c"house-wrap".as_ptr().cast_mut(),
-                c"House wrap".as_ptr().cast_mut(),
-                area,
-                0.25f64,
-                false,
-            );
-        }
-    } else if strcmp(mat, c"house-wrap".as_ptr().cast_mut()) == 0 {
-        add_wall_quantity(
-            cost,
-            c"Siding".as_ptr().cast_mut(),
-            c"house-wrap".as_ptr().cast_mut(),
-            c"House wrap".as_ptr().cast_mut(),
-            area,
-            0.25f64,
-            false,
-        );
-    } else if prefix(mat, c"concrete".as_ptr().cast_mut()) {
-        snprintf(
-            &raw mut code as *mut i8,
-            size_of::<[i8; 512]>(),
-            c"masonry-concrete-%s".as_ptr().cast_mut(),
-            &raw mut size as *mut i8,
-        );
-        snprintf(
-            &raw mut desc as *mut i8,
-            size_of::<[i8; 800]>(),
-            c"%s concrete wall".as_ptr().cast_mut(),
-            &raw mut thick as *mut i8,
-        );
-        add_wall_quantity(
-            cost,
-            c"Masonry".as_ptr().cast_mut(),
-            &raw mut code as *mut i8,
-            &raw mut desc as *mut i8,
-            area,
-            18.0f64,
-            false,
-        );
-    } else {
-        let label: *mut i8 = value(
-            material_def(scene_library(), (*cost).p, mat),
-            c"name".as_ptr().cast_mut(),
-            mat,
-        );
-        let brick: bool = prefix(mat, c"brick".as_ptr().cast_mut());
-        let stone: bool = (prefix(mat, c"stone".as_ptr().cast_mut()) as i32) != 0
-            || strcmp(mat, c"flagstone".as_ptr().cast_mut()) == 0;
-        if (brick as i32) != 0
-            || (stone as i32) != 0
-            || (prefix(mat, c"block".as_ptr().cast_mut()) as i32) != 0
-        {
-            snprintf(
-                &raw mut code as *mut i8,
-                size_of::<[i8; 512]>(),
-                c"masonry-%s".as_ptr().cast_mut(),
-                mat,
-            );
-            snprintf(
-                &raw mut desc as *mut i8,
-                size_of::<[i8; 800]>(),
-                c"%s (%s), %s".as_ptr().cast_mut(),
-                name,
-                label,
-                &raw mut thick as *mut i8,
-            );
-            add_wall_quantity(
-                cost,
-                c"Masonry".as_ptr().cast_mut(),
-                &raw mut code as *mut i8,
-                &raw mut desc as *mut i8,
-                area,
-                (if (brick as i32) != 0 {
-                    14
-                } else {
-                    (if (stone as i32) != 0 { 22 } else { 12 })
-                }) as f64,
-                false,
-            );
-        } else if (prefix(mat, c"siding".as_ptr().cast_mut()) as i32) != 0
-            || (prefix(mat, c"log".as_ptr().cast_mut()) as i32) != 0
-            || (prefix(mat, c"stucco".as_ptr().cast_mut()) as i32) != 0
-            || (is(
-                l,
-                c"role".as_ptr().cast_mut(),
-                c"cladding".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-        {
-            snprintf(
-                &raw mut code as *mut i8,
-                size_of::<[i8; 512]>(),
-                c"siding-%s".as_ptr().cast_mut(),
-                mat,
-            );
-            snprintf(
-                &raw mut desc as *mut i8,
-                size_of::<[i8; 800]>(),
-                c"%s (%s)".as_ptr().cast_mut(),
-                name,
-                label,
-            );
-            add_wall_quantity(
-                cost,
-                c"Siding".as_ptr().cast_mut(),
-                &raw mut code as *mut i8,
-                &raw mut desc as *mut i8,
-                area,
-                if (prefix(mat, c"stucco".as_ptr().cast_mut()) as i32) != 0 {
-                    9.0f64
-                } else {
-                    (if !strstr(mat, c"shake".as_ptr().cast_mut()).is_null() {
-                        7.0f64
-                    } else {
-                        (if (prefix(mat, c"siding".as_ptr().cast_mut()) as i32) != 0
-                            || (prefix(mat, c"log".as_ptr().cast_mut()) as i32) != 0
-                        {
-                            4.5f64
-                        } else {
-                            5.0f64
-                        })
-                    })
-                },
-                false,
-            );
-        }
-    }
+    });
 }
 
-unsafe fn finish_wall_counts(rows: *mut Json) {
-    {
-        let mut i: i32 = count(rows) - 1;
-        'cycle1: while i >= 0 {
-            {
-                let r: *mut Json = at(rows, i);
-                if !flag(r, c"wallArea".as_ptr().cast_mut()) {
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
-                }
-                unset(r, c"wallArea".as_ptr().cast_mut());
-                let area: f64 = num(r, c"qty".as_ptr().cast_mut());
-                let net: f64 = round(round(area * 10.0f64) / 10.0f64);
-                if is(r, c"unit".as_ptr().cast_mut(), c"ea".as_ptr().cast_mut()) {
-                    let mut note: [i8; 150] = [0; 150];
-                    snprintf(
-                        &raw mut note as *mut i8,
-                        size_of::<[i8; 150]>(),
-                        c"%.0f sq ft net of openings, +10%% waste"
-                            .as_ptr()
-                            .cast_mut(),
-                        net,
-                    );
-                    setstr(r, c"notes".as_ptr().cast_mut(), &raw mut note as *mut i8);
-                    setnum(
-                        r,
-                        c"qty".as_ptr().cast_mut(),
-                        ceil((area * 1.1f64) / 32.0f64 - 1e-08f64),
-                    );
-                } else if net > 0.0f64 {
-                    setnum(r, c"qty".as_ptr().cast_mut(), net);
-                    setstr(
-                        r,
-                        c"notes".as_ptr().cast_mut(),
-                        c"Net of openings".as_ptr().cast_mut(),
-                    );
-                } else {
-                    remove_at(rows, i);
-                }
-            }
-            i -= 1;
+fn finish_wall_counts(mut rows: PlanEdit<'_>) {
+    for i in (0..rows.view().count()).rev() {
+        let mut row = rows.at(i);
+        if !row.view().flag(c"wallArea") {
+            continue;
+        }
+        row.unset(c"wallArea");
+        let area = row.view().num(c"qty");
+        let net = round(round(area * 10.0) / 10.0);
+        if row.view().is(c"unit", c"ea") {
+            let note = format!("{net:.0} sq ft net of openings, +10% waste");
+            let text =
+                std::ffi::CString::new(&note.as_bytes()[..note.len().min(149)]).unwrap_or_default();
+            row.set_text(c"notes", &text);
+            row.set_number(c"qty", ceil(area * 1.1 / 32.0 - 1e-8));
+        } else if net > 0.0 {
+            row.set_number(c"qty", net);
+            row.set_text(c"notes", c"Net of openings");
+        } else {
+            rows.remove(i);
         }
     }
-}
-
-unsafe fn paint_area(w: *mut Json, ops: *mut Json, x: f64, y: f64) -> f64 {
-    return wall_net_area(w, ops, x, y, 0.0f64, f64::INFINITY);
 }
 
 unsafe fn base_cost(
@@ -1855,7 +1655,7 @@ unsafe fn finish_foundation_counts(rows: *mut Json) {
 unsafe fn wall_lines(
     p: *mut Json,
     rows: *mut Json,
-    neighbors: *mut Json,
+    neighbors: WallSet<'_>,
     w: *mut Json,
     faces: *mut Faces,
 ) {
@@ -1914,7 +1714,14 @@ unsafe fn wall_lines(
     }
     let exterior: bool = (*text(w, c"extSide".as_ptr().cast_mut()) as i32) != 0
         || num(w, c"thickness".as_ptr().cast_mut()) > 5.0f64;
-    let sf: f64 = paint_area(w, ops, 0.0f64, len);
+    let sf = net_wall_area(
+        PlanRef::from_raw(w),
+        PlanRef::from_raw(ops),
+        0.0,
+        len,
+        0.0,
+        f64::INFINITY,
+    );
     let layers: *mut Json = get(
         find_id(
             get(p, c"wallTypes".as_ptr().cast_mut()),
@@ -1923,17 +1730,14 @@ unsafe fn wall_lines(
         c"layers".as_ptr().cast_mut(),
     );
     if count(layers) != 0 {
-        let mut context: WallTakeoff = WallTakeoff {
-            p: p,
-            rows: rows,
-            wall: w,
-        };
-        measure_wall_layers(
+        let p = PlanRef::from_raw(p);
+        wall_quantities(
+            &mut PlanEdit::from_raw(rows),
+            PlanRef::from_raw(scene_library().data),
+            p,
             p,
             neighbors,
-            w,
-            Some(measure_layer),
-            &raw mut context as *mut c_void,
+            PlanRef::from_raw(w),
         );
     } else {
         if exterior {
@@ -6280,77 +6084,47 @@ pub unsafe extern "C" fn selected_room_walls(
     return true;
 }
 
-unsafe fn paint_span_area(
-    wall: *mut Json,
-    openings: *mut Json,
-    parts: *mut WallFinishSpan,
-    n: i32,
-    index: i32,
+fn paint_span_area(
+    wall: PlanRef<'_>,
+    openings: PlanRef<'_>,
+    parts: &[WallFinishSpan],
+    index: usize,
     bottom: f64,
     top: f64,
 ) -> f64 {
-    let face: WallFinishSpan = *parts.offset(index as isize);
-    let width: f64 = face.to - face.from;
-    let mut area: f64 = width * (top - bottom);
-    if width <= 0.0f64 || area <= 0.0f64 {
-        return 0.0f64;
+    let Some(face) = parts.get(index) else {
+        return 0.0;
+    };
+    let width = face.to - face.from;
+    let mut area = width * (top - bottom);
+    if width <= 0.0 || area <= 0.0 {
+        return 0.0;
     }
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(openings) {
-            {
-                let o: *mut Json = at(openings, i);
-                if !is(o, c"wallId".as_ptr().cast_mut(), id(wall)) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let x: f64 = num(o, c"offset".as_ptr().cast_mut());
-                let sill: f64 = num(o, c"sill".as_ptr().cast_mut());
-                if x > face.stop + 1e-06f64 || (face.start > 1e-06f64 && x <= face.start + 1e-06f64)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut chosen: i32 = -1i32;
-                {
-                    let mut k: i32 = 0;
-                    'cycle2: while k < n {
-                        {
-                            let f: WallFinishSpan = *parts.offset(k as isize);
-                            if f.edge != face.edge || (f.left as i32) != (face.left as i32) {
-                                {
-                                    k += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if chosen < 0 {
-                                chosen = k;
-                            }
-                            if x >= f.from && x <= f.to {
-                                chosen = k;
-                                break 'cycle2;
-                            }
-                        }
-                        k += 1;
-                    }
-                }
-                if chosen == index {
-                    area -= fmin(width, num(o, c"width".as_ptr().cast_mut()))
-                        * fmax(
-                            0.0f64,
-                            fmin(sill + num(o, c"height".as_ptr().cast_mut()), top)
-                                - fmax(bottom, sill),
-                        );
-                }
+    for o in openings.children().filter(|o| o.is(c"wallId", wall.id())) {
+        let x = o.num(c"offset");
+        if x > face.stop + 1e-6 || (face.start > 1e-6 && x <= face.start + 1e-6) {
+            continue;
+        }
+        // A hosted opening is deducted once per side and stretch. If no
+        // remaining finish covers its centre, charge the first span.
+        let mut chosen = None;
+        for (i, part) in parts.iter().enumerate() {
+            if part.edge != face.edge || part.left != face.left {
+                continue;
             }
-            i += 1;
+            chosen.get_or_insert(i);
+            if x >= part.from && x <= part.to {
+                chosen = Some(i);
+                break;
+            }
+        }
+        if chosen == Some(index) {
+            let sill = o.num(c"sill");
+            area -= fmin(width, o.num(c"width"))
+                * fmax(0.0, fmin(sill + o.num(c"height"), top) - fmax(bottom, sill));
         }
     }
-    return fmax(0.0f64, area) / 144.0f64;
+    fmax(0.0, area) / 144.0
 }
 
 #[repr(C)]
@@ -6471,30 +6245,20 @@ unsafe fn finish_sheets(room: *mut FinishRooms, p: *mut Json, rows: *mut Json, s
             copy(get(p, c"wallTypes".as_ptr().cast_mut())),
         );
     }
-    let index: *mut WallIndex = wall_index(walls);
-    {
-        let mut i: i32 = 0;
-        while i < count(walls) {
-            {
-                let w: *mut Json = at(walls, i);
-                let mut cost: WallTakeoff = WallTakeoff {
-                    p: p,
-                    rows: parts,
-                    wall: w,
-                };
-                measure_wall_layers(
-                    (*room).plan,
-                    nearby_walls(index, w),
-                    w,
-                    Some(measure_layer),
-                    &raw mut cost as *mut c_void,
-                );
-            }
-            i += 1;
-        }
+    let mut index = WallSearch::new(PlanRef::from_raw(walls));
+    let geometry = PlanRef::from_raw((*room).plan);
+    let mut bill = PlanEdit::from_raw(parts);
+    for wall in index.walls().children() {
+        wall_quantities(
+            &mut bill,
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            geometry,
+            index.nearby(wall),
+            wall,
+        );
     }
-    free_wall_index(index);
-    finish_wall_counts(parts);
+    finish_wall_counts(bill);
     {
         let mut i: i32 = 0;
         'cycle2: while i < count(parts) {
@@ -6554,138 +6318,87 @@ unsafe fn room_share(
     scope: *mut Json,
     w: *mut Json,
     f: *mut Faces,
-    spans: *mut WallFinishSpan,
-    n: i32,
+    spans: &[WallFinishSpan],
     level: *mut Json,
 ) {
-    if (*room).plan.is_null() || n == 0 {
+    if (*room).plan.is_null() || spans.is_empty() {
         return;
     }
-    let mut start: i32 = (*spans.offset(0isize)).edge;
-    let mut last: i32 = start;
-    {
-        let mut k: i32 = 1;
-        while k < n {
-            {
-                if ((*spans.offset(k as isize)).edge < start) {
-                    start = (*spans.offset(k as isize)).edge;
-                }
-                if (*spans.offset(k as isize)).edge > last {
-                    last = (*spans.offset(k as isize)).edge;
-                }
-            }
-            k += 1;
-        }
-    }
-    if start < 0 || last >= (*f).edges {
+    let faces = FaceView::from_raw(f);
+    let Some(start) = spans.iter().map(|s| s.edge).min() else {
+        return;
+    };
+    let Some(last) = spans.iter().map(|s| s.edge).max() else {
+        return;
+    };
+    if start < 0 || last as usize >= faces.edges().len() {
         return;
     }
-    #[repr(C)]
-    #[derive(Copy, Clone)]
+    #[derive(Copy, Clone, Default)]
     struct Share {
-        pub a: f64,
-        pub b: f64,
-        pub selected: f64,
-        pub area: f64,
+        a: f64,
+        b: f64,
+        selected: f64,
+        area: f64,
     }
-    let shares: *mut Share =
-        (calloc(((last - start) + 1) as usize, size_of::<Share>()) as *mut Share);
-    if shares.is_null() {
-        return;
-    }
-    {
-        let mut k: i32 = 0;
-        'cycle2: while k < n {
-            {
-                let span: WallFinishSpan = *spans.offset(k as isize);
-                if span.room < 0 {
-                    {
-                        k += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let tag: *mut Json = (*(*f).room.offset(span.room as isize)).tag;
-                let kind: *mut i8 = room_kind(scene_library(), p, tag);
-                if strcmp(kind, c"attic".as_ptr().cast_mut()) == 0
-                    || strcmp(kind, c"exterior".as_ptr().cast_mut()) == 0
-                {
-                    {
-                        k += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let h: f64 = fmin(
-                    wall_top(w, span.start),
-                    room_wall_height(f, span.room, num(level, c"height".as_ptr().cast_mut())),
-                );
-                let area: f64 = paint_span_area(
-                    w,
-                    get(p, c"openings".as_ptr().cast_mut()),
-                    spans,
-                    n,
-                    k,
-                    0.0f64,
-                    h,
-                );
-                if area < 1.0f64 / 144.0f64 {
-                    {
-                        k += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let part: *mut Share = shares.offset((span.edge - start) as isize);
-                (*part).a = span.start;
-                (*part).b = span.stop;
-                (*part).area += area;
-                if includes_item(scope, tag) {
-                    (*part).selected += area;
-                }
-            }
-            k += 1;
+    let mut shares = vec![Share::default(); (last - start) as usize + 1];
+    let wall = PlanRef::from_raw(w);
+    let plan = PlanRef::from_raw(p);
+    let openings = plan.field(c"openings");
+    for (i, span) in spans.iter().enumerate() {
+        let Some(r) = faces.room(span.room) else {
+            continue;
+        };
+        let tag = r.tag;
+        let kind = room_kind(scene_library(), p, tag);
+        if strcmp(kind, c"attic".as_ptr().cast_mut()) == 0
+            || strcmp(kind, c"exterior".as_ptr().cast_mut()) == 0
+        {
+            continue;
+        }
+        let height = fmin(
+            wall_top(w, span.start),
+            room_wall_height(f, span.room, num(level, c"height".as_ptr().cast_mut())),
+        );
+        let area = paint_span_area(wall, openings, spans, i, 0.0, height);
+        if area < 1.0 / 144.0 {
+            continue;
+        }
+        let part = &mut shares[(span.edge - start) as usize];
+        part.a = span.start;
+        part.b = span.stop;
+        part.area += area;
+        if includes_item(scope, tag) {
+            part.selected += area
         }
     }
-    let typed: bool = count(get(
-        find_id(
-            get(p, c"wallTypes".as_ptr().cast_mut()),
-            text(w, c"typeId".as_ptr().cast_mut()),
-        ),
-        c"layers".as_ptr().cast_mut(),
-    )) > 0;
-    let mut previous: f64 = -1i32 as f64;
-    {
-        let mut k: i32 = 0;
-        'cycle3: while k <= last - start {
-            {
-                let part: Share = *shares.offset(k as isize);
-                if part.selected <= 0.0f64 {
-                    {
-                        k += 1;
-                        continue 'cycle3;
-                    }
-                }
-                if typed {
-                    (*room).facing += part.selected;
-                    (*room).interior += part.area;
-                    finish_piece(room, p, w, part.a, part.b, previous < part.a - 1e-06f64);
-                    previous = part.b;
-                } else {
-                    cost_ref(
-                        quantity(
-                            rows,
-                            c"Wallboard".as_ptr().cast_mut(),
-                            c"drywall".as_ptr().cast_mut(),
-                            c"Wall drywall".as_ptr().cast_mut(),
-                            c"sf".as_ptr().cast_mut(),
-                            part.selected,
-                        ),
-                        w,
-                    );
-                }
-            }
-            k += 1;
+    let typed = plan
+        .field(c"wallTypes")
+        .find_id(wall.text(c"typeId"))
+        .field(c"layers")
+        .count()
+        > 0;
+    let mut previous = -1.0;
+    for part in shares {
+        if part.selected <= 0.0 {
+            continue;
+        }
+        if typed {
+            (*room).facing += part.selected;
+            (*room).interior += part.area;
+            finish_piece(room, p, w, part.a, part.b, previous < part.a - 1e-6);
+            previous = part.b;
+        } else if let Some(mut row) = add_quantity(
+            &mut PlanEdit::from_raw(rows),
+            c"Wallboard",
+            c"drywall",
+            c"Wall drywall",
+            c"sf",
+            part.selected,
+        ) {
+            reference_item(&mut row, wall);
         }
     }
-    free(shares as *mut c_void);
 }
 
 /* A room's contribution is the reduction in the combined purchase order.
@@ -6769,7 +6482,7 @@ unsafe fn wall_paint(
     room: *mut FinishRooms,
     p: *mut Json,
     rows: *mut Json,
-    neighbors: *mut Json,
+    neighbors: WallSet<'_>,
     w: *mut Json,
     f: *mut Faces,
     level: *mut Json,
@@ -6777,149 +6490,122 @@ unsafe fn wall_paint(
     scope: *mut Json,
     include: bool,
 ) {
-    if !carries_region(w)
-        || (is(
-            w,
-            c"kind".as_ptr().cast_mut(),
-            c"foundation".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(
-            w,
-            c"kind".as_ptr().cast_mut(),
-            c"slab-footing".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
+    let wall = PlanRef::from_raw(w);
+    if !is_region_wall(wall)
+        || matches!(
+            wall.text(c"kind").to_bytes(),
+            b"foundation" | b"slab-footing"
+        )
     {
         return;
     }
-    let mut spans: *mut WallFinishSpan = null_mut::<WallFinishSpan>();
-    let n: i32 = wall_face_spans(neighbors, w, f, &raw mut spans);
+    let graph = FaceView::from_raw(f);
+    let spans = wall_finishes(neighbors, wall, graph.edges());
     if !include {
-        room_share(room, rows, p, scope, w, f, spans, n, level);
+        room_share(room, rows, p, scope, w, f, &spans, level);
     }
-    let ops: *mut Json = get(p, c"openings".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < n {
+    let ops = PlanRef::from_raw(p).field(c"openings");
+    for (i, span) in spans.iter().enumerate() {
+        let tag = graph.room(span.room).map_or(null_mut(), |r| r.tag);
+        let kind: *mut i8 = room_kind(scene_library(), p, tag);
+        let exterior: bool = span.room < 0 || strcmp(kind, c"exterior".as_ptr().cast_mut()) == 0;
+        if strcmp(kind, c"attic".as_ptr().cast_mut()) == 0
+            || (!include && ((exterior as i32) != 0 || !includes_item(scope, tag)))
+        {
             {
-                let span: WallFinishSpan = *spans.offset(i as isize);
-                let tag: *mut Json = (if span.room >= 0 {
-                    (*(*f).room.offset(span.room as isize)).tag
-                } else {
-                    null_mut::<Json>()
-                });
-                let kind: *mut i8 = room_kind(scene_library(), p, tag);
-                let exterior: bool =
-                    span.room < 0 || strcmp(kind, c"exterior".as_ptr().cast_mut()) == 0;
-                if strcmp(kind, c"attic".as_ptr().cast_mut()) == 0
-                    || (!include && ((exterior as i32) != 0 || !includes_item(scope, tag)))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut top: f64 = wall_top(w, span.start);
-                let split: f64 = num(
-                    get(w, c"pony".as_ptr().cast_mut()),
-                    c"height".as_ptr().cast_mut(),
-                );
-                if exterior {
-                    top += if (below as i32) != 0 {
-                        num(level, c"floorThickness".as_ptr().cast_mut())
-                    } else {
-                        0.0f64
-                    };
-                } else {
-                    top = fmin(
-                        top,
-                        room_wall_height(f, span.room, num(level, c"height".as_ptr().cast_mut())),
-                    );
-                }
-                let where_: *mut i8 = if (exterior as i32) != 0 {
-                    c"exterior".as_ptr().cast_mut()
-                } else {
-                    c"interior".as_ptr().cast_mut()
-                };
-                {
-                    let mut pass: i32 = 0;
-                    while (pass <= ((split > 0.0f64) as i32)) {
-                        {
-                            let slot: *mut i8 = if pass != 0 {
-                                (if (span.left as i32) != 0 {
-                                    c"lower-left".as_ptr().cast_mut()
-                                } else {
-                                    c"lower-right".as_ptr().cast_mut()
-                                })
-                            } else {
-                                (if (span.left as i32) != 0 {
-                                    c"left".as_ptr().cast_mut()
-                                } else {
-                                    c"right".as_ptr().cast_mut()
-                                })
-                            };
-                            let material0: *mut i8 = finish_name(
-                                p,
-                                w,
-                                slot,
-                                surface_default(scene_library(), p, w, slot),
-                            );
-                            let mut key: [i8; 300] = [0; 300];
-                            snprintf(
-                                &raw mut key as *mut i8,
-                                size_of::<[i8; 300]>(),
-                                c"%s@%s".as_ptr().cast_mut(),
-                                slot,
-                                if span.room < 0 {
-                                    c"outside".as_ptr().cast_mut()
-                                } else {
-                                    id(tag)
-                                },
-                            );
-                            let mat: *mut i8 =
-                                finish_name(p, w, &raw mut key as *mut i8, material0);
-                            let area: f64 = paint_span_area(
-                                w,
-                                ops,
-                                spans,
-                                n,
-                                i,
-                                if pass != 0 { 0.0f64 } else { split },
-                                if pass != 0 { fmin(split, top) } else { top },
-                            );
-                            if !d.is_null() {
-                                (*d).room = if (exterior as i32) != 0 {
-                                    (-1i32)
-                                } else {
-                                    span.room
-                                };
-                            }
-                            if area >= 1.0f64 / 144.0f64 {
-                                paint_line(
-                                    d,
-                                    p,
-                                    rows,
-                                    w,
-                                    (if (exterior as i32) != 0 {
-                                        null_mut::<Json>()
-                                    } else {
-                                        tag
-                                    }),
-                                    mat,
-                                    where_,
-                                    area,
-                                );
-                            }
-                        }
-                        pass += 1;
-                    }
-                }
+                continue;
             }
-            i += 1;
+        }
+        let mut top: f64 = wall_top(w, span.start);
+        let split: f64 = num(
+            get(w, c"pony".as_ptr().cast_mut()),
+            c"height".as_ptr().cast_mut(),
+        );
+        if exterior {
+            top += if (below as i32) != 0 {
+                num(level, c"floorThickness".as_ptr().cast_mut())
+            } else {
+                0.0f64
+            };
+        } else {
+            top = fmin(
+                top,
+                room_wall_height(f, span.room, num(level, c"height".as_ptr().cast_mut())),
+            );
+        }
+        let where_: *mut i8 = if (exterior as i32) != 0 {
+            c"exterior".as_ptr().cast_mut()
+        } else {
+            c"interior".as_ptr().cast_mut()
+        };
+        {
+            let mut pass: i32 = 0;
+            while (pass <= ((split > 0.0f64) as i32)) {
+                {
+                    let slot: *mut i8 = if pass != 0 {
+                        (if (span.left as i32) != 0 {
+                            c"lower-left".as_ptr().cast_mut()
+                        } else {
+                            c"lower-right".as_ptr().cast_mut()
+                        })
+                    } else {
+                        (if (span.left as i32) != 0 {
+                            c"left".as_ptr().cast_mut()
+                        } else {
+                            c"right".as_ptr().cast_mut()
+                        })
+                    };
+                    let material0: *mut i8 =
+                        finish_name(p, w, slot, surface_default(scene_library(), p, w, slot));
+                    let mut key: [i8; 300] = [0; 300];
+                    snprintf(
+                        &raw mut key as *mut i8,
+                        size_of::<[i8; 300]>(),
+                        c"%s@%s".as_ptr().cast_mut(),
+                        slot,
+                        if span.room < 0 {
+                            c"outside".as_ptr().cast_mut()
+                        } else {
+                            id(tag)
+                        },
+                    );
+                    let mat: *mut i8 = finish_name(p, w, &raw mut key as *mut i8, material0);
+                    let area: f64 = paint_span_area(
+                        wall,
+                        ops,
+                        &spans,
+                        i,
+                        if pass != 0 { 0.0f64 } else { split },
+                        if pass != 0 { fmin(split, top) } else { top },
+                    );
+                    if !d.is_null() {
+                        (*d).room = if (exterior as i32) != 0 {
+                            (-1i32)
+                        } else {
+                            span.room
+                        };
+                    }
+                    if area >= 1.0f64 / 144.0f64 {
+                        paint_line(
+                            d,
+                            p,
+                            rows,
+                            w,
+                            (if (exterior as i32) != 0 {
+                                null_mut::<Json>()
+                            } else {
+                                tag
+                            }),
+                            mat,
+                            where_,
+                            area,
+                        );
+                    }
+                }
+                pass += 1;
+            }
         }
     }
-    free(spans as *mut c_void);
 }
 
 unsafe fn in_room(o: *mut Json, room: Room, level: *mut i8) -> bool {
@@ -7339,7 +7025,7 @@ unsafe fn calculate(
             k += 1;
         }
     }
-    let index: *mut WallIndex = wall_index(walls);
+    let mut index = WallSearch::new(PlanRef::from_raw(walls));
     let mut room: FinishRooms = FinishRooms::default();
     if has_rooms {
         room.plan = node(OBJECT);
@@ -7474,7 +7160,7 @@ unsafe fn calculate(
                                     && (flag(w, c"foundationAuto".as_ptr().cast_mut()) as i32)
                                         != 0
                                     && (is(base, c"levelId".as_ptr().cast_mut(), l) as i32) != 0);
-                            let neighbors: *mut Json = nearby_walls(index, w);
+                            let neighbors = index.nearby(PlanRef::from_raw(w));
                             wall_paint(
                                 details,
                                 &raw mut room,
@@ -7536,7 +7222,7 @@ unsafe fn calculate(
             i += 1;
         }
     }
-    finish_wall_counts(rows);
+    finish_wall_counts(PlanEdit::from_raw(rows));
     if has_rooms {
         rate(
             quantity(
@@ -7550,7 +7236,6 @@ unsafe fn calculate(
             38.0f64,
         );
     }
-    free_wall_index(index);
     finish_sheets(&raw mut room, p, rows, scope);
     drop(room.plan);
     {
@@ -8702,6 +8387,120 @@ pub unsafe extern "C" fn estimate_csv(f: *mut c_void) -> bool {
 #[cfg(test)]
 mod amount_tests {
     use super::*;
+
+    #[test]
+    fn each_opening_reduces_one_finish_per_side_including_a_hidden_center() {
+        let wall = json::Owned::from_bytes(br#"{"id":"w"}"#).unwrap();
+        let openings = json::Owned::from_bytes(
+            br#"[{"wallId":"w","offset":36,"width":12,"height":12},
+                {"wallId":"w","offset":54,"width":6,"height":12,"sill":6},
+                {"wallId":"w","offset":72,"width":18,"height":12},
+                {"wallId":"other","offset":12,"width":18,"height":12}]"#,
+        )
+        .unwrap();
+        let first = WallFinishSpan {
+            from: 0.,
+            to: 24.,
+            start: 0.,
+            stop: 72.,
+            edge: 3,
+            room: 0,
+            left: true,
+        };
+        let spans = [
+            first,
+            WallFinishSpan {
+                from: 48.,
+                to: 72.,
+                ..first
+            },
+            WallFinishSpan {
+                from: 0.,
+                to: 72.,
+                left: false,
+                ..first
+            },
+            WallFinishSpan {
+                from: 72.,
+                to: 96.,
+                edge: 4,
+                start: 72.,
+                stop: 96.,
+                ..first
+            },
+        ];
+        let area = |index| paint_span_area(wall.view(), openings.view(), &spans, index, 0., 12.);
+        assert_eq!(area(0), 1.0); // Hidden center at 36 uses the first span.
+        assert_eq!(area(1), 0.25); // One half-height deduction and the opening at the join.
+        assert_eq!(area(2), 3.25);
+        assert_eq!(area(3), 2.0);
+        assert_eq!(area(4), 0.0);
+    }
+
+    #[test]
+    fn wall_bill_preserves_price_keys_and_implicit_wrap() {
+        let plan = json::Owned::from_bytes(
+            br#"{"wallTypes":[{"id":"type","main":2,"layers":[
+            {"material":"SIDING-shake","thickness":1,"name":"Clad"},
+            {"material":"osb","thickness":0.4375},
+            {"role":"framing","stud":"2x6","thickness":5.5,"insulation":true},
+            {"material":"drywall","thickness":0.5}]}],
+            "walls":[{"id":"w","typeId":"type","thickness":7.4375,"height":96,
+              "a":{"x":0,"y":0},"b":{"x":120,"y":0},"label":"North"}]}"#,
+        )
+        .unwrap();
+        let p = plan.view();
+        let walls = p.field(c"walls");
+        let mut table = json::Owned::empty_object();
+        wall_quantities(
+            &mut table.edit(),
+            PlanRef::empty(),
+            p,
+            p,
+            WallSet::all(walls),
+            walls.at(0),
+        );
+        finish_wall_counts(table.edit());
+        assert_eq!(table.view().count(), 5);
+        for (code, qty, rate) in [
+            (c"siding-SIDING-shake", 80., 7.0),
+            (c"wall-sheathing-osb-0.4375", 3., 22.),
+            (c"house-wrap", 80., 0.25),
+            (c"wall-insulation-2x6", 80., 1.1),
+            (c"drywall-0.5", 3., 16.),
+        ] {
+            let row = table.view().field(code);
+            assert_eq!(row.num(c"unitCost"), rate, "{code:?}");
+            assert_eq!(row.num(c"qty"), qty, "{code:?}");
+            assert_eq!(row.text(c"label"), c"North");
+            assert_eq!(row.field(c"refs").at(0).as_text(), c"w");
+        }
+        assert!(!code_prefix(c"brickwork", c"brick"));
+        assert!(code_prefix(c"Brick:finish", c"brick"));
+        assert!(code_prefix(c"Brick:finish", c"brick:"));
+    }
+
+    #[test]
+    fn estimate_rows_ignore_invalid_quantities_and_limit_references() {
+        let mut table = json::Owned::empty_object();
+        let mut rows = table.edit();
+        for q in [f64::NAN, f64::INFINITY, -1., 0., 1e-9] {
+            assert!(add_quantity(&mut rows, c"c", c"k", c"n", c"sf", q).is_none());
+        }
+        let mut line = add_quantity(&mut rows, c"c", c"k", c"n", c"sf", 1.).unwrap();
+        let mut w = json::Owned::empty_object();
+        for i in 0..300 {
+            w.edit()
+                .set_text(c"id", &std::ffi::CString::new(format!("w{i}")).unwrap());
+            reference_item(&mut line, w.view());
+            reference_item(&mut line, w.view());
+        }
+        assert_eq!(line.view().field(c"refs").count(), 256);
+        assert_eq!(line.view().field(c"refs").at(255).as_text(), c"w255");
+        let updated = add_quantity(&mut rows, c"c", c"k", c"n2", c"sf", 2.).unwrap();
+        assert_eq!(updated.view().num(c"qty"), 3.);
+        assert_eq!(updated.view().text(c"description"), c"n");
+    }
 
     #[test]
     fn tax_applies_only_to_material_including_extra_quantity() {

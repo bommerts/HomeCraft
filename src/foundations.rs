@@ -1632,16 +1632,19 @@ fn footing_offset_for(p: PlanRef<'_>, w: PlanRef<'_>) -> f64 {
     offset
 }
 
+/// # Safety
+/// The plan and wall must be null or readable for this calculation.
 #[no_mangle]
 pub unsafe extern "C" fn has_footing(p: *mut Json, w: *mut Json) -> bool {
-    let p = PlanRef::from_raw(p);
-    let w = PlanRef::from_raw(w);
+    has_wall_footing(PlanRef::from_raw(p), PlanRef::from_raw(w))
+}
 
-    let f: PlanRef<'_> = p.field(c"foundation");
-    return (w.is(c"kind", c"foundation") as i32) != 0
-        && (w.option(c"footing", true) as i32) != 0
-        && w.number(c"footingWidth", f.number(c"footingWidth", 16.0f64)) > 0.0f64
-        && w.number(c"footingDepth", f.number(c"footingDepth", 8.0f64)) > 0.0f64;
+pub(crate) fn has_wall_footing(p: PlanRef<'_>, w: PlanRef<'_>) -> bool {
+    let f = p.field(c"foundation");
+    w.is(c"kind", c"foundation")
+        && w.option(c"footing", true)
+        && w.number(c"footingWidth", f.number(c"footingWidth", 16.0)) > 0.0
+        && w.number(c"footingDepth", f.number(c"footingDepth", 8.0)) > 0.0
 }
 
 #[no_mangle]

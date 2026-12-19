@@ -86,76 +86,48 @@ unsafe fn board(
     };
 }
 
-unsafe fn structural_fill(layer: *mut Json) -> bool {
-    let mat: *mut i8 = text(layer, c"material".as_ptr().cast_mut());
-    return !strstr(mat, c"concrete".as_ptr().cast_mut()).is_null()
-        || !strstr(mat, c"cmu".as_ptr().cast_mut()).is_null()
-        || !strstr(mat, c"brick".as_ptr().cast_mut()).is_null()
-        || !strstr(mat, c"block".as_ptr().cast_mut()).is_null()
-        || !strstr(mat, c"glass".as_ptr().cast_mut()).is_null()
-        || !strstr(mat, c"stone".as_ptr().cast_mut()).is_null()
-        || !strstr(mat, c"masonry".as_ptr().cast_mut()).is_null();
+fn structural_fill(layer: PlanRef<'_>) -> bool {
+    let mat = layer.text(c"material").to_bytes();
+    [
+        b"concrete".as_slice(),
+        b"cmu",
+        b"brick",
+        b"block",
+        b"glass",
+        b"stone",
+        b"masonry",
+    ]
+    .iter()
+    .any(|needle| mat.windows(needle.len()).any(|s| s == *needle))
 }
 
+/// # Safety
+/// The plan and wall must be null or readable for this calculation.
 #[no_mangle]
 pub unsafe extern "C" fn framed_wall(p: *mut Json, w: *mut Json) -> bool {
-    if (w.is_null()
-        || num(w, c"thickness".as_ptr().cast_mut()) < 2.5f64
-        || ((*text(w, c"kind".as_ptr().cast_mut()) as i32) != 0
-            && !is(w, c"kind".as_ptr().cast_mut(), c"wall".as_ptr().cast_mut())
-            && !is(w, c"kind".as_ptr().cast_mut(), c"half".as_ptr().cast_mut())))
+    has_wall_frame(PlanRef::from_raw(p), PlanRef::from_raw(w))
+}
+
+pub(crate) fn has_wall_frame(p: PlanRef<'_>, w: PlanRef<'_>) -> bool {
+    if w.is_null()
+        || w.num(c"thickness") < 2.5
+        || !matches!(w.text(c"kind").to_bytes(), b"" | b"wall" | b"half")
     {
         return false;
     }
-    let type_: *mut Json = find_id(
-        get(p, c"wallTypes".as_ptr().cast_mut()),
-        text(w, c"typeId".as_ptr().cast_mut()),
-    );
+    let type_ = p.field(c"wallTypes").find_id(w.text(c"typeId"));
     if type_.is_null() {
-        return !is(
-            w,
-            c"typeId".as_ptr().cast_mut(),
-            c"glass-wall".as_ptr().cast_mut(),
-        );
+        return !w.is(c"typeId", c"glass-wall");
     }
-    if (is(
-        type_,
-        c"use".as_ptr().cast_mut(),
-        c"foundation".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (is(
-            type_,
-            c"use".as_ptr().cast_mut(),
-            c"railing".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
+    if matches!(type_.text(c"use").to_bytes(), b"foundation" | b"railing") {
         return false;
     }
-    let layers: *mut Json = get(type_, c"layers".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(layers) {
-            if is(
-                at(layers, i),
-                c"role".as_ptr().cast_mut(),
-                c"framing".as_ptr().cast_mut(),
-            ) {
-                return true;
-            }
-            i += 1;
-        }
+    let layers = type_.field(c"layers");
+    if layers.children().any(|layer| layer.is(c"role", c"framing")) {
+        return true;
     }
-    let main0: *mut Json = at(
-        layers,
-        clamp(
-            num(type_, c"main".as_ptr().cast_mut()),
-            0.0f64,
-            (count(layers) - 1) as f64,
-        ) as i32,
-    );
-    return !main0.is_null() && !structural_fill(main0);
+    let main = layers.at(clamp(type_.num(c"main"), 0.0, (layers.count() - 1) as f64) as i32);
+    !main.is_null() && !structural_fill(main)
 }
 
 #[repr(C)]

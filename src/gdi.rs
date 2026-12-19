@@ -311,6 +311,16 @@ impl DrawingObject {
         .map(Self)
     }
 
+    pub(crate) fn hatch_brush(pattern: i32, color: u32) -> Option<Self> {
+        // SAFETY: only scalar inputs. A successful call transfers ownership.
+        NonNull::new(unsafe { CreateHatchBrush(pattern, color) }).map(Self)
+    }
+
+    pub(crate) fn solid_brush(color: u32) -> Option<Self> {
+        // SAFETY: CreateSolidBrush returns null or a new caller-owned brush.
+        NonNull::new(unsafe { CreateSolidBrush(color) }).map(Self)
+    }
+
     pub(crate) fn solid_pen(width: i32, color: u32) -> Option<Self> {
         // SAFETY: CreatePen returns either null or a new caller-owned pen.
         NonNull::new(unsafe { CreatePen(0, width, color) }).map(Self)

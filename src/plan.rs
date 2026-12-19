@@ -7109,12 +7109,12 @@ unsafe extern "C" fn contour_line(ctx: *mut c_void, pts: *mut V, n: i32, z: f64,
     }
 }
 
-unsafe fn hatch_polygon(d: *mut Draw, vertices: *mut V, n: i32, pattern: i32, c: u32) {
+unsafe fn hatch_polygon(d: *mut Draw, vertices: &[V], pattern: i32, c: u32) {
     if !(*d).sample.is_null() {
         setbool((*d).sample, c"hatch".as_ptr().cast_mut(), true);
         return;
     }
-    if n < 3 || (*d).dc.is_null() {
+    if vertices.len() < 3 || (*d).dc.is_null() {
         return;
     }
     if !(*d).writer.is_null() {
@@ -7133,7 +7133,7 @@ unsafe fn hatch_polygon(d: *mut Draw, vertices: *mut V, n: i32, pattern: i32, c:
         };
         write_pattern(
             (*d).writer,
-            raw_slice(vertices, n),
+            vertices,
             c,
             angle,
             8.0f64 / tool_zoom(),
@@ -7141,7 +7141,6 @@ unsafe fn hatch_polygon(d: *mut Draw, vertices: *mut V, n: i32, pattern: i32, c:
         );
         return;
     }
-    let vertices = raw_slice(vertices, n);
     let mut small = [tagPOINT::default(); 96];
     let mut large;
     let pixels = if vertices.len() <= small.len() {
@@ -7153,13 +7152,24 @@ unsafe fn hatch_polygon(d: *mut Draw, vertices: *mut V, n: i32, pattern: i32, c:
     for (slot, &point) in pixels.iter_mut().zip(vertices) {
         *slot = pixel(point);
     }
-    let brush: *mut c_void = CreateHatchBrush(pattern, display_color(d, c));
-    let old: *mut c_void = SelectObject((*d).dc, brush);
-    let pen: *mut c_void = SelectObject((*d).dc, GetStockObject(8));
-    Polygon((*d).dc, pixels.as_mut_ptr(), pixels.len() as i32);
-    SelectObject((*d).dc, old);
-    SelectObject((*d).dc, pen);
-    DeleteObject(brush);
+    let Some(brush) = DrawingObject::hatch_brush(pattern, display_color(d, c)) else {
+        return;
+    };
+    fill_pixels((*d).dc, pixels, &brush);
+}
+
+/// The caller supplies a live DC on this thread. Restore its previous
+/// selections before the brush is released.
+unsafe fn fill_pixels(dc: *mut c_void, pixels: &mut [tagPOINT], brush: &DrawingObject) {
+    let Ok(n) = i32::try_from(pixels.len()) else {
+        return;
+    };
+    let Some(_saved) = SavedDc::save(dc) else {
+        return;
+    };
+    if !SelectObject(dc, brush.raw()).is_null() && !SelectObject(dc, GetStockObject(8)).is_null() {
+        Polygon(dc, pixels.as_mut_ptr(), n);
+    }
 }
 
 unsafe fn elevation_mark(d: *mut Draw, p: V, radius: f64, c: u32, reference: bool) {
@@ -7231,8 +7241,7 @@ unsafe fn modifier_plan(d: *mut Draw, o: *mut Json, q: *mut V, n: i32) {
     if hole {
         hatch_polygon(
             d,
-            q,
-            n,
+            raw_slice(q, n),
             3,
             blend_color(PALETTE.get().background, col, 0.4f64),
         );
@@ -11915,7 +11924,7 @@ unsafe fn plan_tables(d: *mut Draw, p: *mut Json) {
     }
 }
 
-unsafe fn layer_pattern(d: *mut Draw, q: *mut V, dir: V, mut spacing: f64) {
+unsafe fn layer_pattern(d: *mut Draw, q: &[V; 4], dir: V, mut spacing: f64) {
     if (*d).measuring {
         if !(*d).sample.is_null() {
             setbool((*d).sample, c"hatch".as_ptr().cast_mut(), true);
@@ -11926,7 +11935,7 @@ unsafe fn layer_pattern(d: *mut Draw, q: *mut V, dir: V, mut spacing: f64) {
     if !(*d).writer.is_null() {
         write_pattern(
             (*d).writer,
-            raw_slice(q, 4),
+            q,
             rgb(11381151u32),
             atan2(dir.y, dir.x),
             spacing,
@@ -11935,8 +11944,7 @@ unsafe fn layer_pattern(d: *mut Draw, q: *mut V, dir: V, mut spacing: f64) {
         return;
     }
     let axis: V = perp(dir);
-    // SAFETY: a wall layer outline always has four corners.
-    let (mut lo, mut hi) = axis_extent(raw_slice(q, 4), axis);
+    let (mut lo, mut hi) = axis_extent(q, axis);
     if !app().printing.get() && app().width.get() > 0 && app().height.get() > 0 {
         let mid: V = world(v(
             (app().width.get() as f64) * 0.5f64,
@@ -11954,218 +11962,126 @@ unsafe fn layer_pattern(d: *mut Draw, q: *mut V, dir: V, mut spacing: f64) {
         fmax(3.0f64 / fmax(0.0001f64, tool_zoom()), (hi - lo) / 4096.0f64),
     );
     let mut t: f64 = ceil(lo / spacing) * spacing;
-    let pen: *mut c_void = CreatePen(0, 1, display_color(d, rgb(11381151u32)));
-    let old: *mut c_void = SelectObject((*d).dc, pen);
-    {
-        let mut k: i32 = 0;
-        while k <= 4096 && t < hi {
-            {
-                let mut intervals: [Range1; 2] = [Range1::default(); 2];
-                let n: i32 =
-                    line_intervals(q, 4, dir, axis, t, &raw mut intervals as *mut Range1, 2);
-                let c: V = mul(axis, t);
-                {
-                    let mut i: i32 = 0;
-                    while i < n {
-                        {
-                            let mut line: [tagPOINT; 2] = [
-                                pixel(add(c, mul(dir, intervals[i as usize].lo))),
-                                pixel(add(c, mul(dir, intervals[i as usize].hi))),
-                            ];
-                            Polyline((*d).dc, &raw mut line as *mut tagPOINT, 2);
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            {
-                k += 1;
-                t += spacing
-            };
-        }
-    }
-    SelectObject((*d).dc, old);
-    DeleteObject(pen);
-}
-
-unsafe extern "C" fn draw_layer_strip(
-    context: *mut c_void,
-    q: *mut V,
-    layer: *mut Json,
-    line: bool,
-) {
-    let d: *mut Draw = context as *mut Draw;
-    if layer.is_null() {
-        if line {
-            dashed(d, *q.offset(0isize), *q.offset(1isize), rgb(7892313u32));
-        }
+    let dc = (*d).dc;
+    let Some(pen) = DrawingObject::solid_pen(1, display_color(d, rgb(11381151))) else {
+        return;
+    };
+    // Restore the DC before freeing its pen, even if the scan exits early.
+    let Some(_saved) = SavedDc::save(dc) else {
+        return;
+    };
+    if SelectObject(dc, pen.raw()).is_null() {
         return;
     }
-    let material0: *mut i8 = text(layer, c"material".as_ptr().cast_mut());
-    if (is(
-        app().prefs.get(),
-        c"wallFill".as_ptr().cast_mut(),
-        c"solid".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        && (!(*d).writer.is_null() || ((*d).measuring as i32) != 0)
-    {
-        path(
-            d,
-            raw_slice(q, 4),
-            true,
-            4294967295u32,
-            rgb(plan_color(scene_library(), plan(), material0, 14868438u32)),
-            1,
-        );
-    } else if is(
-        app().prefs.get(),
-        c"wallFill".as_ptr().cast_mut(),
-        c"solid".as_ptr().cast_mut(),
-    ) {
-        let mut polygon: [tagPOINT; 4] = [tagPOINT::default(); 4];
-        // SAFETY: a wall layer outline always has four corners.
-        for (slot, &corner) in polygon.iter_mut().zip(raw_slice(q, 4)) {
-            *slot = pixel(corner);
+    for _ in 0..=4096 {
+        if !(t < hi) {
+            break;
         }
-        let brush: *mut c_void = CreateSolidBrush(display_color(
-            d,
-            rgb(plan_color(scene_library(), plan(), material0, 14868438u32)),
-        ));
-        let old: *mut c_void = SelectObject((*d).dc, brush);
-        let pen: *mut c_void = SelectObject((*d).dc, GetStockObject(8));
-        Polygon((*d).dc, &raw mut polygon as *mut tagPOINT, 4);
-        SelectObject((*d).dc, old);
-        SelectObject((*d).dc, pen);
-        DeleteObject(brush);
+        let c = mul(axis, t);
+        scan_intervals(q, dir, axis, t, |span| {
+            let mut line = [
+                pixel(add(c, mul(dir, span.lo))),
+                pixel(add(c, mul(dir, span.hi))),
+            ];
+            Polyline(dc, line.as_mut_ptr(), 2);
+        });
+        t += spacing;
     }
-    if !is(
-        layer,
-        c"role".as_ptr().cast_mut(),
-        c"air".as_ptr().cast_mut(),
-    ) {
-        let hatch: f64 = wall_layer_hatch(material0);
+}
+
+unsafe fn fill_layer(d: *mut Draw, q: &[V; 4], color: u32) {
+    if !(*d).writer.is_null() || (*d).measuring {
+        path(d, q, true, u32::MAX, color, 1);
+        return;
+    }
+    let mut polygon = q.map(|p| pixel(p));
+    let dc = (*d).dc;
+    let Some(brush) = DrawingObject::solid_brush(display_color(d, color)) else {
+        return;
+    };
+    fill_pixels(dc, &mut polygon, &brush);
+}
+
+unsafe fn draw_layer_strip(d: *mut Draw, q: &[V; 4], layer: Option<PlanRef<'_>>, line: bool) {
+    let Some(layer) = layer.filter(|l| !l.is_null()) else {
+        if line {
+            dashed(d, q[0], q[1], rgb(7892313));
+        }
+        return;
+    };
+    let material = layer.text(c"material");
+    if PlanRef::from_raw(app().prefs.get()).is(c"wallFill", c"solid") {
+        let color = rgb(plan_color(
+            scene_library(),
+            plan(),
+            material.as_ptr().cast_mut(),
+            14868438,
+        ));
+        fill_layer(d, q, color);
+    }
+    if !layer.is(c"role", c"air") {
+        let hatch = layer_hatching(material);
         if hatch != 0.0 {
-            let u: V = unit(vec((*d).owner));
+            let u = unit(vec((*d).owner));
+            let angle = std::f64::consts::FRAC_PI_4;
             layer_pattern(
                 d,
                 q,
-                rotate(
-                    u,
-                    if hatch < 0.0f64 {
-                        (3.141592653589793f64 * 0.25f64)
-                    } else {
-                        ((-3.141592653589793f64) * 0.25f64)
-                    },
-                ),
+                rotate(u, if hatch < 0.0 { angle } else { -angle }),
                 fabs(hatch),
             );
-            if hatch == 3.0f64 {
-                layer_pattern(d, q, rotate(u, 3.141592653589793f64 * 0.25f64), 3.0f64);
+            if hatch == 3.0 {
+                layer_pattern(d, q, rotate(u, angle), 3.0);
             }
         }
     }
     if line {
-        segment(d, *q.offset(0isize), *q.offset(1isize), rgb(6512730u32), 1);
+        segment(d, q[0], q[1], rgb(6512730), 1);
     }
 }
 
-unsafe extern "C" fn frame_edge_plan(context: *mut c_void, a: V, b: V) {
-    segment(context as *mut Draw, a, b, rgb(3881526u32), 1);
-}
-
 unsafe fn region_linework(d: *mut Draw, w: *mut Json, r: *mut Json, ink: u32) {
-    let mut corners: [V; 4] = [V::default(); 4];
-    outline(
-        get(plan(), c"walls".as_ptr().cast_mut()),
-        w,
-        &raw mut corners as *mut V,
+    let wall = PlanRef::from_raw(w);
+    let region = PlanRef::from_raw(r);
+    let spans = region_on_wall(PlanRef::from_raw(plan()).field(c"walls"), wall, region);
+    let shift = mul(
+        perp(unit(wall.direction())),
+        region_side(region) as f64 * (wall.num(c"thickness") * 0.5 + 1.0 / tool_zoom()),
     );
-    let mut spans: *mut Range1 = null_mut::<Range1>();
-    let n: i32 = region_spans(plan(), w, r, &raw mut corners as *mut V, &raw mut spans);
-    let shift: V = mul(
-        perp(unit(vec(w))),
-        ((if (is(r, c"side".as_ptr().cast_mut(), c"right".as_ptr().cast_mut()) as i32) != 0 {
-            (-1i32)
-        } else {
-            1
-        }) as f64)
-            * (num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64 + 1.0f64 / tool_zoom()),
-    );
-    // SAFETY: region_spans returns n spans in a buffer this function owns
-    // until the free below.
-    for span in raw_slice(spans, n) {
+    for span in spans {
         segment(
             d,
-            add(along(w, span.lo), shift),
-            add(along(w, span.hi), shift),
+            add(wall.along(span.lo), shift),
+            add(wall.along(span.hi), shift),
             ink,
             3,
         );
     }
-    free(spans as *mut c_void);
 }
 
-unsafe fn reference_walls(
-    d: *mut Draw,
-    walls: *mut Json,
-    index: *mut WallIndex,
-    level: *mut Json,
-    ink: u32,
-) {
+unsafe fn reference_walls(d: *mut Draw, index: &mut WallSearch<'_>, level: *mut Json, ink: u32) {
+    let level = PlanRef::from_raw(level);
     if level.is_null() {
         return;
     }
+    for w in index
+        .walls()
+        .children()
+        .filter(|w| w.is(c"levelId", level.id()))
     {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(walls) {
-            {
-                let w: *mut Json = at(walls, i);
-                if !is(w, c"levelId".as_ptr().cast_mut(), id(level)) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if is(
-                    w,
-                    c"kind".as_ptr().cast_mut(),
-                    c"divider".as_ptr().cast_mut(),
-                ) {
-                    let dash: i32 = (*d).dash;
-                    (*d).dash = 1;
-                    segment(
-                        d,
-                        pt(w, c"a".as_ptr().cast_mut()),
-                        pt(w, c"b".as_ptr().cast_mut()),
-                        ink,
-                        1,
-                    );
-                    (*d).dash = dash;
-                } else {
-                    let mut q: [V; 4] = [V::default(); 4];
-                    outline(nearby_walls(index, w), w, &raw mut q as *mut V);
-                    if (is(
-                        w,
-                        c"kind".as_ptr().cast_mut(),
-                        c"railing".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                        || (is(
-                            w,
-                            c"kind".as_ptr().cast_mut(),
-                            c"deck-railing".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                    {
-                        segment(d, q[0], q[1], ink, 1);
-                        segment(d, q[3], q[2], ink, 1);
-                    } else {
-                        path(d, &q, true, ink, 4294967295u32, 1);
-                    }
-                }
+        if w.is(c"kind", c"divider") {
+            let dash = (*d).dash;
+            (*d).dash = 1;
+            segment(d, w.point(c"a"), w.point(c"b"), ink, 1);
+            (*d).dash = dash;
+        } else {
+            let q = index.nearby(w).outline(w);
+            if matches!(w.text(c"kind").to_bytes(), b"railing" | b"deck-railing") {
+                segment(d, q[0], q[1], ink, 1);
+                segment(d, q[3], q[2], ink, 1);
+            } else {
+                path(d, &q, true, ink, u32::MAX, 1);
             }
-            i += 1;
         }
     }
 }
@@ -12241,10 +12157,11 @@ unsafe fn draw_all(d: *mut Draw) {
             }
         }
     }
-    let index: *mut WallIndex = if !(*d).dc.is_null() {
-        wall_index(walls)
+    let wall_list = PlanRef::from_raw(walls);
+    let mut index = if (*d).dc.is_null() {
+        WallSearch::direct(wall_list)
     } else {
-        null_mut::<WallIndex>()
+        WallSearch::new(wall_list)
     };
     if !(*d).dc.is_null()
         && !app().printing.get()
@@ -12263,12 +12180,11 @@ unsafe fn draw_all(d: *mut Draw) {
             overlay: true,
             ..Default::default()
         };
-        reference_walls(&raw mut faded, walls, index, ref_, PALETTE.get().reference);
+        reference_walls(&raw mut faded, &mut index, ref_, PALETTE.get().reference);
         if higher != ref_ {
             reference_walls(
                 &raw mut faded,
-                walls,
-                index,
+                &mut index,
                 higher,
                 blend_color(PALETTE.get().background, PALETTE.get().extension, 0.55f64),
             );
@@ -12367,14 +12283,10 @@ unsafe fn draw_all(d: *mut Draw) {
                         continue 'cycle2;
                     }
                 }
-                let mut q: [V; 4] = [V::default(); 4];
-                let neighbors: *mut Json = if !index.is_null() {
-                    nearby_walls(index, w)
-                } else {
-                    walls
-                };
+                let wall = PlanRef::from_raw(w);
+                let neighbors = index.nearby(wall);
                 if footing {
-                    outline(neighbors, w, &raw mut q as *mut V);
+                    let q = neighbors.outline(wall);
                     let basement: bool = is(
                         floor_data(),
                         c"kind".as_ptr().cast_mut(),
@@ -12400,7 +12312,7 @@ unsafe fn draw_all(d: *mut Draw) {
                     if (basement as i32) != 0 && !(*d).dc.is_null() {
                         layer_pattern(
                             d,
-                            &raw mut q as *mut V,
+                            &q,
                             rotate(unit(vec(w)), (-3.141592653589793f64) * 0.25f64),
                             4.0f64,
                         );
@@ -12427,33 +12339,22 @@ unsafe fn draw_all(d: *mut Draw) {
                         1,
                     );
                 } else {
-                    if !(*d).dc.is_null() {
-                        outline(neighbors, w, &raw mut q as *mut V);
+                    let q = if !(*d).dc.is_null() {
+                        neighbors.outline(wall)
                     } else {
-                        footprint(
-                            mul(
-                                add(
-                                    pt(w, c"a".as_ptr().cast_mut()),
-                                    pt(w, c"b".as_ptr().cast_mut()),
-                                ),
-                                0.5f64,
-                            ),
-                            atan2(vec(w).y, vec(w).x),
-                            length(vec(w)),
-                            num(w, c"thickness".as_ptr().cast_mut()),
-                            &raw mut q as *mut V,
-                        );
-                    }
+                        let dir = wall.direction();
+                        footprint_points(
+                            mul(add(wall.point(c"a"), wall.point(c"b")), 0.5),
+                            atan2(dir.y, dir.x),
+                            length(dir),
+                            wall.num(c"thickness"),
+                        )
+                    };
                     if show_frame {
                         path(d, &q, true, 4294967295u32, rgb(16052976u32), 1);
-                        framing_edges(
-                            p,
-                            neighbors,
-                            w,
-                            &raw mut q as *mut V,
-                            Some(frame_edge_plan),
-                            d as *mut c_void,
-                        );
+                        frame_segments(PlanRef::from_raw(p), neighbors, wall, &q, |a, b| {
+                            segment(d, a, b, rgb(3881526), 1);
+                        });
                         if flag(w, c"bearing".as_ptr().cast_mut()) {
                             let dash: i32 = (*d).dash;
                             (*d).dash = 3;
@@ -12512,25 +12413,23 @@ unsafe fn draw_all(d: *mut Draw) {
                         let upper: bool =
                             num(w, c"thickness".as_ptr().cast_mut()) >= spacing * 2.0f64;
                         if upper {
-                            wall_strips(
-                                p,
+                            layer_strips(
+                                PlanRef::from_raw(p),
                                 neighbors,
-                                w,
+                                wall,
                                 WALL_UPPER,
                                 spacing,
-                                Some(draw_layer_strip),
-                                d as *mut c_void,
+                                |q, layer, line| draw_layer_strip(d, &q, layer, line),
                             );
                         }
                         if !get(w, c"pony".as_ptr().cast_mut()).is_null() {
-                            wall_strips(
-                                p,
+                            layer_strips(
+                                PlanRef::from_raw(p),
                                 neighbors,
-                                w,
+                                wall,
                                 WALL_LOWER,
                                 spacing,
-                                Some(draw_layer_strip),
-                                d as *mut c_void,
+                                |q, layer, line| draw_layer_strip(d, &q, layer, line),
                             );
                         }
                         owner_layer(d, w, c"walls".as_ptr().cast_mut());
@@ -12574,8 +12473,7 @@ unsafe fn draw_all(d: *mut Draw) {
                         owner_layer(d, null_mut::<Json>(), c"wall-hatching".as_ptr().cast_mut());
                         hatch_polygon(
                             d,
-                            &raw mut q as *mut V,
-                            4,
+                            &q,
                             pattern,
                             ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
                                 | ((38u8 as u32) << 16)),
@@ -12848,7 +12746,6 @@ unsafe fn draw_all(d: *mut Draw) {
             }
         }
     }
-    free_wall_index(index);
     framing_plan(d);
     (*d).collect = false;
     (*d).obstacles = Vec::new();

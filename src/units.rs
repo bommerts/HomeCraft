@@ -233,7 +233,12 @@ fn imperial_text(inches: f64, show_feet: bool, fraction: i32) -> String {
     out
 }
 
-fn measurement_text(inches: f64, unit: i32, fraction: i32, places: i32) -> Cow<'static, str> {
+pub(crate) fn measurement_text(
+    inches: f64,
+    unit: i32,
+    fraction: i32,
+    places: i32,
+) -> Cow<'static, str> {
     if !inches.is_finite() || inches.abs() > 1e8 {
         return "?".into();
     }
@@ -244,6 +249,40 @@ fn measurement_text(inches: f64, unit: i32, fraction: i32, places: i32) -> Cow<'
         None if unit >= MM => "?".into(),
         unit => imperial_text(inches, unit == Some(Unit::FeetInches), fraction).into(),
     }
+}
+
+/// Ten significant digits, with the same exponent thresholds as %.10g.
+/// Material codes and other saved keys depend on the exact spelling.
+pub(crate) fn decimal_key(x: f64) -> std::ffi::CString {
+    use std::ffi::CString;
+    if !x.is_finite() {
+        return match (x.is_nan(), x.is_sign_negative()) {
+            (true, _) => c"nan".to_owned(),
+            (false, true) => c"-inf".to_owned(),
+            (false, false) => c"inf".to_owned(),
+        };
+    }
+    let rounded = format!("{:.9e}", x.abs());
+    // Finite Rust exponential formatting always includes a decimal exponent.
+    let (digits, exp) = rounded.split_once('e').expect("finite exponent");
+    let exponent: i32 = exp.parse().expect("binary64 exponent");
+    let mut out = String::with_capacity(18);
+    if x.is_sign_negative() {
+        out.push('-');
+    }
+    if !(-4..10).contains(&exponent) {
+        out.push_str(digits.trim_end_matches('0').trim_end_matches('.'));
+        out.push_str(&format!("e{exponent:+03}"));
+    } else {
+        let places = (9 - exponent) as usize;
+        let fixed = format!("{:.*}", places, x.abs());
+        out.push_str(if places == 0 {
+            &fixed
+        } else {
+            fixed.trim_end_matches('0').trim_end_matches('.')
+        });
+    }
+    CString::new(out).expect("ASCII decimal")
 }
 
 /// Group the whole digits in threes. Leave the sign and any fraction alone.
@@ -416,6 +455,51 @@ pub unsafe extern "C" fn format_area(out: *mut i8, area: f64, u: i32) {
 mod tests {
     use super::*;
     use crate::{CM, INCHES, METERS};
+
+    #[test]
+    fn decimal_keys_match_native_prices() {
+        fn check(x: f64) {
+            let mut native = [0i8; 64];
+            // SAFETY: a fixed double format and a bounded local destination.
+            unsafe {
+                crate::snprintf(
+                    native.as_mut_ptr(),
+                    native.len(),
+                    c"%.10g".as_ptr().cast_mut(),
+                    x,
+                );
+            }
+            assert_eq!(
+                decimal_key(x).as_c_str(),
+                crate::fixed_cstr(&native),
+                "{x:?}"
+            );
+        }
+        for x in [
+            0.0,
+            -0.0,
+            0.0001,
+            9.9999999998e-5,
+            9.9999999998e9,
+            0.125,
+            125.0,
+            1.0e-5,
+            1.0e10,
+            f64::MIN_POSITIVE,
+            f64::MAX,
+            f64::MIN,
+        ] {
+            check(x);
+        }
+        let mut bits = 7u64;
+        for _ in 0..8192 {
+            bits = bits.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let x = f64::from_bits(bits);
+            if x.is_finite() {
+                check(x);
+            }
+        }
+    }
 
     #[track_caller]
     fn check_length(input: &str, unit: Unit, expected: f64) {

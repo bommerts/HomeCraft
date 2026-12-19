@@ -867,67 +867,44 @@ fn main_face(type_: PlanRef<'_>, inside_layer: bool) -> f64 {
     return offset;
 }
 
+/// # Safety
+/// All non-null nodes must stay readable for this calculation.
 #[no_mangle]
 pub unsafe extern "C" fn pony_offset(p: *mut Json, w: *mut Json, lower: *mut Json) -> f64 {
-    let pony: *mut Json = get(w, c"pony".as_ptr().cast_mut());
-    let upper: *mut Json = find_id(
-        get(p, c"wallTypes".as_ptr().cast_mut()),
-        text(w, c"typeId".as_ptr().cast_mut()),
-    );
-    let width: f64 = num(w, c"thickness".as_ptr().cast_mut());
-    let size: f64 = type_width(lower);
-    if size <= 0.0f64 {
-        return 0.0f64;
+    pony_shift(
+        PlanRef::from_raw(p),
+        PlanRef::from_raw(w),
+        PlanRef::from_raw(lower),
+    )
+}
+
+pub(crate) fn pony_shift(p: PlanRef<'_>, w: PlanRef<'_>, lower: PlanRef<'_>) -> f64 {
+    let width = w.num(c"thickness");
+    let size = wall_width(lower);
+    if size <= 0.0 {
+        return 0.0;
     }
-    let main_in: bool = (is(
-        pony,
-        c"align".as_ptr().cast_mut(),
-        c"main-inside".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (is(
-            pony,
-            c"align".as_ptr().cast_mut(),
-            c"main".as_ptr().cast_mut(),
-        ) as i32)
-            != 0;
-    let main_out: bool = is(
-        pony,
-        c"align".as_ptr().cast_mut(),
-        c"main-outside".as_ptr().cast_mut(),
-    );
-    let mut setback: f64 = width - size;
-    if ((main_in as i32) != 0 || (main_out as i32) != 0) && !upper.is_null() {
-        let full: f64 = type_width(upper);
-        setback = main_face(PlanRef::from_raw(upper), main_in)
-            * (if full > 0.0f64 {
-                (width / full)
-            } else {
-                1.0f64
-            })
-            - main_face(PlanRef::from_raw(lower), main_in);
-    } else if (main_out as i32) != 0
-        || (is(
-            pony,
-            c"align".as_ptr().cast_mut(),
-            c"exterior".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        setback = 0.0f64;
-    } else if is(
-        pony,
-        c"align".as_ptr().cast_mut(),
-        c"center".as_ptr().cast_mut(),
-    ) {
-        setback = (width - size) * 0.5f64;
-    }
-    let offset: f64 = (width - size) * 0.5f64 - setback;
-    return if (flag(w, c"reverseLayers".as_ptr().cast_mut()) as i32) != 0 {
-        (-offset)
+    let upper = p.field(c"wallTypes").find_id(w.text(c"typeId"));
+    let align = w.field(c"pony").text(c"align").to_bytes();
+    let main_in = matches!(align, b"main-inside" | b"main");
+    let main_out = align == b"main-outside";
+    let setback = if (main_in || main_out) && !upper.is_null() {
+        let full = wall_width(upper);
+        main_face(upper, main_in) * (if full > 0.0 { width / full } else { 1.0 })
+            - main_face(lower, main_in)
+    } else if main_out || align == b"exterior" {
+        0.0
+    } else if align == b"center" {
+        (width - size) * 0.5
+    } else {
+        width - size
+    };
+    let offset = (width - size) * 0.5 - setback;
+    if w.flag(c"reverseLayers") {
+        -offset
     } else {
         offset
-    };
+    }
 }
 
 fn rounded(q: V) -> V {
@@ -2002,7 +1979,12 @@ pub unsafe extern "C" fn region_draft(w: *mut Json, a: V, b: V, full: bool) -> *
     setnum(r, c"s1".as_ptr().cast_mut(), end);
     setbool(r, c"full".as_ptr().cast_mut(), full);
     if full {
-        full_region(plan(), w, r, x);
+        extend_region(
+            PlanRef::from_raw(get(plan(), c"walls".as_ptr().cast_mut())),
+            PlanRef::from_raw(w),
+            &mut PlanEdit::from_raw(r),
+            x,
+        );
     }
     setnum(r, c"y0".as_ptr().cast_mut(), 0.0f64);
     setnum(
@@ -2532,7 +2514,12 @@ unsafe fn resolve_region(edit: *mut RegionEdit, r: *mut Json) -> bool {
     }
     if full {
         if !was || (other as i32) != 0 {
-            full_region(plan(), w, r, (*edit).anchor);
+            extend_region(
+                PlanRef::from_raw(get(plan(), c"walls".as_ptr().cast_mut())),
+                PlanRef::from_raw(w),
+                &mut PlanEdit::from_raw(r),
+                (*edit).anchor,
+            );
             setnum(r, c"y0".as_ptr().cast_mut(), 0.0f64);
             setnum(
                 r,
@@ -2563,31 +2550,20 @@ unsafe fn resolve_region(edit: *mut RegionEdit, r: *mut Json) -> bool {
         }
     } else {
         if was {
-            let mut corners: [V; 4] = [V::default(); 4];
-            outline(
-                get(plan(), c"walls".as_ptr().cast_mut()),
-                w,
-                &raw mut corners as *mut V,
+            let spans = region_on_wall(
+                PlanRef::from_raw(plan()).field(c"walls"),
+                PlanRef::from_raw(w),
+                PlanRef::from_raw(prior),
             );
-            let mut spans: *mut Range1 = null_mut::<Range1>();
-            let n: i32 = region_spans(plan(), w, prior, &raw mut corners as *mut V, &raw mut spans);
             setnum(
                 r,
                 c"s0".as_ptr().cast_mut(),
-                if n != 0 {
-                    (*spans.offset(0isize)).lo
-                } else {
-                    0.0f64
-                },
+                spans.first().map_or(0.0, |s| s.lo),
             );
             setnum(
                 r,
                 c"s1".as_ptr().cast_mut(),
-                if n != 0 {
-                    (*spans.offset((n - 1) as isize)).hi
-                } else {
-                    len
-                },
+                spans.last().map_or(len, |s| s.hi),
             );
             setnum(r, c"y0".as_ptr().cast_mut(), 0.0f64);
             setnum(
@@ -2595,7 +2571,6 @@ unsafe fn resolve_region(edit: *mut RegionEdit, r: *mut Json) -> bool {
                 c"y1".as_ptr().cast_mut(),
                 num(w, c"height".as_ptr().cast_mut()),
             );
-            free(spans as *mut c_void);
         } else {
             let end: bool = region_value_changed(r, prior, c"s1".as_ptr().cast_mut());
             if !end
