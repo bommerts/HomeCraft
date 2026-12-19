@@ -1202,13 +1202,43 @@ pub unsafe extern "C" fn room_living(
     living_room(p, FaceView::from_raw(f), index, PlanRef::from_raw(level))
 }
 
+impl<'a> RoomProfiles<'a> {
+    fn living_with(self, tag: PlanRef<'a>, height: impl FnOnce() -> f64) -> bool {
+        let standard = self.counts(tag, false) && height() >= 48.;
+        tag.option(c"livingArea", standard)
+    }
+
+    pub(crate) fn living(
+        self,
+        plan: PlanRef<'a>,
+        faces: FaceView<'_>,
+        index: i32,
+        level: PlanRef<'_>,
+    ) -> bool {
+        let Some(room) = faces.room(index) else {
+            return false;
+        };
+        let tag = plan.field(c"roomTags").resolve_child(room.tag);
+        let walls = plan.field(c"walls");
+        self.living_with(tag, || {
+            height_along_boundary(faces, index, level.number(c"height", 96.), |id| {
+                walls.resolve_child(id)
+            })
+        })
+    }
+}
+
+/// # Safety
+/// Native callers may provide unsaved room tags. The supplied graph,
+/// its tags and all walls referenced by its edges must still be live.
 unsafe fn living_room(p: *mut Json, faces: FaceView<'_>, index: i32, level: PlanRef<'_>) -> bool {
     let Some(room) = faces.room(index) else {
         return false;
     };
-    let standard = room_counts(scene_library(), p, room.tag, false)
-        && boundary_height(faces, index, level.number(c"height", 96.0)) >= 48.0;
-    PlanRef::from_raw(room.tag).option(c"livingArea", standard)
+    let profiles = unsafe { RoomProfiles::from_raw(scene_library(), p) };
+    profiles.living_with(unsafe { PlanRef::from_raw(room.tag) }, || unsafe {
+        boundary_height(faces, index, level.number(c"height", 96.))
+    })
 }
 
 /// Find any of the phrases as whole words in lower-case evidence.
@@ -1905,7 +1935,7 @@ pub unsafe extern "C" fn room_summary() -> *mut Json {
             row.set_text(c"type", tag.text(c"type"));
             row.set_text(c"id", tag.id());
             row.set_point(c"at", r.label);
-            let living = living_room(plan(), faces, j, level);
+            let living = profiles.living(PlanRef::from_raw(plan()), faces, j, level);
             let conditioned = profiles.counts(tag, true);
             let area = r.standard_area;
             row.set_number(c"interior", r.area);

@@ -485,6 +485,10 @@ impl Pen {
         DrawingObject::solid_pen(width, ink).map(Self)
     }
 
+    pub(crate) fn dash_dot(ink: u32) -> Option<Self> {
+        Self::simple(3, 1, ink)
+    }
+
     pub(crate) fn dashed(dotted: bool, ink: u32) -> Option<Self> {
         Self::simple(if dotted { 2 } else { 1 }, 1, ink)
     }
@@ -961,6 +965,66 @@ impl SurfaceDrawing<'_> {
     }
 
     pub(crate) fn pen<'a>(&'a mut self, pen: &'a Pen) -> Option<Stroke<'a>> {
+        self.saved.pen(pen)
+    }
+    pub(crate) fn transparent(&mut self) {
+        self.saved.transparent()
+    }
+    pub(crate) fn centered(&mut self, rect: tagRECT, ink: u32, text: &[u16]) {
+        self.saved.centered(rect, ink, text)
+    }
+    pub(crate) fn frame(&mut self, rect: tagRECT, color: u32) {
+        self.saved.frame(rect, color)
+    }
+    pub(crate) fn fill(&mut self, rect: tagRECT, color: u32) {
+        self.saved.fill(rect, color)
+    }
+    pub(crate) fn ellipse(&mut self, rect: tagRECT, pen: u32, brush: u32) {
+        self.saved.ellipse(rect, pen, brush)
+    }
+    pub(crate) fn rectangle(&mut self, rect: tagRECT, pen: u32, brush: u32) {
+        self.saved.rectangle(rect, pen, brush)
+    }
+    pub(crate) fn line(&mut self, a: tagPOINT, b: tagPOINT, pen: u32) {
+        self.saved.line(a, b, pen)
+    }
+}
+
+impl SavedDc {
+    fn dc(&self) -> *mut c_void {
+        self.handle.as_ptr()
+    }
+
+    pub(crate) fn clip(&mut self, r: tagRECT) -> bool {
+        // SAFETY: only coordinates on the saved DC. Drop restores the clip.
+        unsafe { IntersectClipRect(self.dc(), r.left, r.top, r.right, r.bottom) > 0 }
+    }
+
+    pub(crate) fn polygon(&mut self, points: &[tagPOINT], pen: u32, brush: u32) {
+        let Ok(count) = i32::try_from(points.len()) else {
+            return;
+        };
+        if count < 2 {
+            return;
+        }
+        self.ink(pen, brush);
+        // SAFETY: Polygon reads the checked slice synchronously.
+        unsafe { Polygon(self.dc(), points.as_ptr(), count) };
+    }
+
+    pub(crate) fn polyline(&mut self, points: &[tagPOINT], color: u32) {
+        let Ok(count) = i32::try_from(points.len()) else {
+            return;
+        };
+        if count < 2 {
+            return;
+        }
+        self.ink(color, color);
+        // SAFETY: Polyline borrows exactly the supplied initialized points.
+        unsafe { Polyline(self.dc(), points.as_ptr(), count) };
+    }
+
+    pub(crate) fn pen<'a>(&'a mut self, pen: &'a Pen) -> Option<Stroke<'a>> {
         // SAFETY: this stroke cannot outlive either the pen or the drawing.
         unsafe { pen.select(self.dc()) }
     }
@@ -973,7 +1037,7 @@ impl SurfaceDrawing<'_> {
     }
 
     pub(crate) fn centered(&mut self, rect: tagRECT, ink: u32, text: &[u16]) {
-        draw_centered(&self.saved, rect, ink, text, false);
+        draw_centered(self, rect, ink, text, false);
     }
 
     pub(crate) fn frame(&mut self, mut bounds: tagRECT, color: u32) {

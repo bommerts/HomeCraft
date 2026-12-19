@@ -1978,551 +1978,293 @@ unsafe fn export_defaults(saved: bool, metric: bool) {
     unsafe { export_template(entry.as_mut_ptr(), true) };
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+/// A preview is a drawing snapshot. No pointers into a document, a room
+/// graph or a native window have to survive until the next paint.
+#[derive(Default)]
 struct TemplatePreview {
-    pub plan: *mut Json,
-    pub main: *mut Json,
-    pub site: *mut Json,
-    pub rooms: Faces,
-    pub area: Bounds,
-    pub corners: *mut [V; 4],
-    pub floors: i32,
-    pub living: f64,
-    pub garage: f64,
-}
-fn floor_wall(w: PlanRef<'_>, l: PlanRef<'_>) -> bool {
-    return !l.is_null()
-        && w.is(c"levelId", l.id())
-        && !w.flag(c"foundationAuto")
-        && !w.is(c"kind", c"foundation");
+    metric: Option<bool>,
+    floors: i32,
+    living: f64,
+    garage: f64,
+    area: Bounds,
+    site: [Vec<(Vec<V>, bool)>; 4],
+    rooms: Vec<Vec<V>>,
+    walls: Vec<[V; 4]>,
+    openings: Vec<([V; 4], bool)>,
+    plants: Vec<(V, f64)>,
 }
 
-unsafe fn plant_radius(o: *mut Json, site: *mut Json) -> f64 {
-    if site.is_null()
-        || !is(o, c"levelId".as_ptr().cast_mut(), id(site))
-        || get(
-            get(
-                get(scene_library().data, c"items".as_ptr().cast_mut()),
-                text(o, c"catalogId".as_ptr().cast_mut()),
-            ),
-            c"plant".as_ptr().cast_mut(),
-        )
-        .is_null()
-    {
-        return 0.0f64;
-    }
-    return fmax(
-        num(o, c"width".as_ptr().cast_mut()),
-        num(o, c"depth".as_ptr().cast_mut()),
-    ) / 2.0f64;
+fn floor_wall(wall: PlanRef<'_>, level: PlanRef<'_>) -> bool {
+    !level.is_null()
+        && wall.is(c"levelId", level.id())
+        && !wall.flag(c"foundationAuto")
+        && !wall.is(c"kind", c"foundation")
 }
 
-const SITE_GROUPS: [*mut i8; 4] = [
-    c"terrain".as_ptr().cast_mut(),
-    c"paved".as_ptr().cast_mut(),
-    c"propertyLines".as_ptr().cast_mut(),
-    c"fences".as_ptr().cast_mut(),
-];
-unsafe fn preview_path(p: *mut Json, group: i32, i: i32) -> *mut Json {
-    if group == 0 {
-        return copy(get(
-            get(p, c"terrain".as_ptr().cast_mut()),
-            c"perimeter".as_ptr().cast_mut(),
-        ));
-    }
-    let obj: *mut Json = at(get(p, SITE_GROUPS[group as usize]), i);
-    return if group == 1 {
-        site_polygon(obj)
-    } else {
-        site_path(obj, flag(obj, c"closed".as_ptr().cast_mut()))
-    };
+fn preferred_level(current: PlanRef<'_>, next: PlanRef<'_>) -> bool {
+    current.is_null() || next.is(c"kind", c"floor") && !current.is(c"kind", c"floor")
 }
 
-unsafe fn preview_template(v0: *mut TemplatePreview, p: *mut Json) {
-    free_faces(&raw mut (*v0).rooms);
-    free((*v0).corners as *mut c_void);
-    (*v0) = TemplatePreview {
-        plan: p,
-        ..Default::default()
-    };
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(levels) {
-            {
-                let l: *mut Json = at(levels, i);
-                if (*v0).site.is_null()
-                    || ((is(l, c"kind".as_ptr().cast_mut(), c"floor".as_ptr().cast_mut()) as i32)
-                        != 0
-                        && !is(
-                            (*v0).site,
-                            c"kind".as_ptr().cast_mut(),
-                            c"floor".as_ptr().cast_mut(),
-                        ))
-                {
-                    (*v0).site = l;
+impl TemplatePreview {
+    fn new(library: PlanRef<'_>, plan: PlanRef<'_>) -> Self {
+        let mut preview = Self::default();
+        if plan.is_null() {
+            return preview;
+        }
+        preview.metric = Some(uses_metric(plan));
+        let profiles = RoomProfiles::new(library, library, plan);
+        let tags = plan.field(c"roomTags");
+        let walls = plan.field(c"walls");
+        let mut main = PlanRef::empty();
+        let mut site = PlanRef::empty();
+        for level in plan.field(c"levels").children() {
+            if preferred_level(site, level) {
+                site = level;
+            }
+            if !walls.children().any(|wall| floor_wall(wall, level)) {
+                continue;
+            }
+            preview.floors += 1;
+            let graph = DetectedFaces::new(plan, level.id());
+            let faces = FaceView::detected(&graph);
+            for (index, room) in graph.rooms().iter().enumerate() {
+                let kind = profiles.kind(tags.resolve_child(room.tag));
+                if kind == c"open-below" {
+                    continue;
                 }
-                let mut found: bool = false;
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while j < count(walls) {
-                        if floor_wall(PlanRef::from_raw(at(walls, j)), PlanRef::from_raw(l)) {
-                            found = true;
-                            break 'cycle2;
-                        }
-                        j += 1;
-                    }
-                }
-                if !found {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                (*v0).floors += 1;
-                let mut f: Faces = detect(p, id(l));
-                {
-                    let mut k: i32 = 0;
-                    'cycle3: while k < f.n {
-                        {
-                            let tag: *mut Json = (*f.room.offset(k as isize)).tag;
-                            let kind: *mut i8 = room_kind(scene_library(), p, tag);
-                            if strcmp(kind, c"open-below".as_ptr().cast_mut()) == 0 {
-                                {
-                                    k += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            if room_living(p, &raw mut f, k, l) {
-                                (*v0).living += (*f.room.offset(k as isize)).standard_area;
-                            } else if strcmp(kind, c"garage".as_ptr().cast_mut()) == 0 {
-                                (*v0).garage += (*f.room.offset(k as isize)).standard_area;
-                            }
-                        }
-                        k += 1;
-                    }
-                }
-                if (*v0).main.is_null()
-                    || ((is(l, c"kind".as_ptr().cast_mut(), c"floor".as_ptr().cast_mut()) as i32)
-                        != 0
-                        && !is(
-                            (*v0).main,
-                            c"kind".as_ptr().cast_mut(),
-                            c"floor".as_ptr().cast_mut(),
-                        ))
-                {
-                    free_faces(&raw mut (*v0).rooms);
-                    (*v0).rooms = f;
-                    (*v0).main = l;
-                } else {
-                    free_faces(&raw mut f);
+                if profiles.living(plan, faces, index as i32, level) {
+                    preview.living += room.standard_area;
+                } else if kind == c"garage" {
+                    preview.garage += room.standard_area;
                 }
             }
-            i += 1;
-        }
-    }
-    if count(walls) != 0 {
-        (*v0).corners = (resize(
-            null_mut::<c_void>(),
-            ((count(walls) as usize) * size_of::<[V; 4]>()),
-        ) as *mut [V; 4]);
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle4: while i < count(walls) {
-            {
-                let w: *mut Json = at(walls, i);
-                if !floor_wall(PlanRef::from_raw(w), PlanRef::from_raw((*v0).main)) {
-                    {
-                        i += 1;
-                        continue 'cycle4;
-                    }
-                }
-                let q: *mut V = (*v0).corners.offset(i as isize) as *mut V;
-                outline(walls, w, q);
-                {
-                    let mut k: i32 = 0;
-                    while k < 4 {
-                        include(&raw mut (*v0).area, *q.offset(k as isize));
-                        k += 1;
-                    }
-                }
+            if preferred_level(main, level) {
+                main = level;
+                preview.rooms = (0..graph.rooms().len())
+                    .map(|index| graph.corners(index).to_vec())
+                    .collect();
             }
-            i += 1;
         }
-    }
-    {
-        let mut k: i32 = 0;
-        while (k < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let n: i32 = if k != 0 {
-                    count(get(p, SITE_GROUPS[k as usize]))
+        let all = WallSet::all(walls);
+        for wall in walls.children().filter(|&wall| floor_wall(wall, main)) {
+            let corners = all.outline(wall);
+            for point in corners {
+                grow(&mut preview.area, point);
+            }
+            if !matches!(
+                wall.text(c"kind").to_bytes(),
+                b"divider" | b"railing" | b"deck-railing"
+            ) {
+                preview.walls.push(corners);
+            }
+        }
+        for opening in plan.field(c"openings").children() {
+            let wall = walls.find_id(opening.text(c"wallId"));
+            if !floor_wall(wall, main) {
+                continue;
+            }
+            let x = opening.num(c"offset");
+            let half = opening.num(c"width") * 0.5;
+            let corners = section_shape(plan, all, wall, WALL_UPPER, x - half, x + half);
+            preview
+                .openings
+                .push((corners, opening.is(c"kind", c"window")));
+        }
+        let perimeter = plan.field(c"terrain").field(c"perimeter");
+        preview.site[0].push((outline_points(perimeter), true));
+        for (i, key) in [c"paved", c"propertyLines", c"fences"]
+            .into_iter()
+            .enumerate()
+        {
+            for item in plan.field(key).children() {
+                let closed = item.flag(c"closed");
+                let points = if i == 0 {
+                    paving_points(item)
                 } else {
-                    1
+                    path_points(item, closed)
                 };
+                preview.site[i + 1].push((points, closed));
+            }
+        }
+        for (points, _) in preview.site.iter().flatten() {
+            for &point in points {
+                grow(&mut preview.area, point);
+            }
+        }
+        if !site.is_null() {
+            let catalog = library.field(c"items");
+            for object in plan.field(c"objects").children() {
+                if !object.is(c"levelId", site.id())
+                    || !catalog.field(object.text(c"catalogId")).has(c"plant")
                 {
-                    let mut i: i32 = 0;
-                    while i < n {
-                        {
-                            let path: *mut Json = preview_path(p, k, i);
-                            {
-                                let mut j: i32 = 0;
-                                while j < count(path) {
-                                    include(&raw mut (*v0).area, xy(at(path, j)));
-                                    j += 1;
-                                }
-                            }
-                            drop(path);
-                        }
-                        i += 1;
-                    }
+                    continue;
+                }
+                let radius = fmax(object.num(c"width"), object.num(c"depth")) / 2.;
+                if radius > 0. {
+                    let center = object.xy();
+                    grow(&mut preview.area, sub(center, v(radius, radius)));
+                    grow(&mut preview.area, add(center, v(radius, radius)));
+                    preview.plants.push((center, radius));
                 }
             }
-            k += 1;
         }
+        preview
     }
-    let objects: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(objects) {
-            {
-                let o: *mut Json = at(objects, i);
-                let radius: f64 = plant_radius(o, (*v0).site);
-                if radius > 0.0f64 {
-                    include(&raw mut (*v0).area, sub(xy(o), v(radius, radius)));
-                    include(&raw mut (*v0).area, add(xy(o), v(radius, radius)));
-                }
-            }
-            i += 1;
-        }
-    }
-}
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Thumbnail {
-    pub dc: *mut c_void,
-    pub origin: V,
-    pub center: V,
-    pub zoom: f64,
-}
-fn thumb_pixel(t: Thumbnail, p: V) -> tagPOINT {
-    let q: V = add(t.center, mul(sub(p, t.origin), t.zoom));
-    return tagPOINT {
-        x: round(clamp(q.x, -100000i32 as f64, 100000.0f64)) as i32,
-        y: round(clamp(q.y, -100000i32 as f64, 100000.0f64)) as i32,
-    };
-}
-
-unsafe fn thumb_shape(
-    t: Thumbnail,
-    points: *mut V,
-    path: *mut Json,
-    n: i32,
-    color: u32,
-    line: bool,
-    closed: bool,
-) {
-    if n < 2 {
-        return;
-    }
-    let mut local: [tagPOINT; 8] = [tagPOINT::default(); 8];
-    let q: *mut tagPOINT = ((if n <= 7 {
-        ((&raw mut local as *mut tagPOINT) as *mut c_void)
-    } else {
-        resize(
-            null_mut::<c_void>(),
-            (((n as usize) + 1usize) * size_of::<tagPOINT>()),
-        )
-    }) as *mut tagPOINT);
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            (*q.offset(i as isize)) = thumb_pixel(
-                t,
-                if !points.is_null() {
-                    (*points.offset(i as isize))
-                } else {
-                    xy(at(path, i))
-                },
-            );
-            i += 1;
-        }
-    }
-    SetDCPenColor(t.dc, color);
-    SetDCBrushColor(t.dc, color);
-    if line {
-        (*q.offset(n as isize)) = *q.offset(0isize);
-        Polyline(t.dc, q, n + (closed as i32));
-    } else {
-        Polygon(t.dc, q, n);
-    }
-    if q != (&raw mut local as *mut tagPOINT) {
-        free(q as *mut c_void);
-    }
-}
-
-unsafe fn paint_template(dc: *mut c_void, mut r: tagRECT, v0: *mut TemplatePreview) {
-    let saved: i32 = SaveDC(dc);
-    let width: i32 = r.right - r.left;
-    let height: i32 = r.bottom - r.top;
-    if saved == 0 {
-        return;
-    }
-    IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
-    SelectObject(dc, GetStockObject(18));
-    SelectObject(dc, GetStockObject(19));
-    let paper_local: u32 =
-        ((((252u8 as i32) | (((251u8 as u16) as i32) << 8)) as u32) | ((248u8 as u32) << 16));
-    SetDCBrushColor(dc, paper_local);
-    FillRect(dc, &raw mut r, GetStockObject(18));
-    let b: Bounds = (*v0).area;
-    let p: *mut Json = (*v0).plan;
-    if !b.valid || width <= 0 || height <= 0 {
-        SetDCPenColor(
-            dc,
-            ((((231u8 as i32) | (((227u8 as u16) as i32) << 8)) as u32) | ((218u8 as u32) << 16)),
-        );
-        {
-            let mut i: i32 = r.left + 12;
-            while i < r.right {
-                {
-                    MoveToEx(dc, i, r.top, null_mut::<tagPOINT>());
-                    LineTo(dc, i, r.bottom);
-                }
-                i += 12;
-            }
-        }
-        {
-            let mut i: i32 = r.top + 12;
-            while i < r.bottom {
-                {
-                    MoveToEx(dc, r.left, i, null_mut::<tagPOINT>());
-                    LineTo(dc, r.right, i);
-                }
-                i += 12;
-            }
-        }
-        SetBkMode(dc, 1);
-        SetTextColor(
-            dc,
-            ((((76u8 as i32) | (((73u8 as u16) as i32) << 8)) as u32) | ((68u8 as u32) << 16)),
-        );
-        DrawTextW(
-            dc,
-            if !p.is_null() {
-                (if (metric_plan(p) as i32) != 0 {
-                    wide_ptr!("Empty metric plan")
-                } else {
-                    wide_ptr!("Empty U.S. plan")
-                })
+    fn label(&self, drawing: PlanRef<'_>, selected: bool) -> Vec<u16> {
+        let Some(metric) = self.metric else {
+            let text = if selected {
+                "This template could not be read."
             } else {
-                wide_ptr!("No preview")
-            },
-            -1i32,
-            &raw mut r,
-            ((1 | 4) | 32) as u32,
-        );
-        RestoreDC(dc, saved);
-        return;
+                "No templates in this group."
+            };
+            return text.encode_utf16().chain([0]).collect();
+        };
+        let system = if metric { "Metric" } else { "U.S. units" };
+        let floors = self.floors;
+        let floor = if floors == 1 { "floor" } else { "floors" };
+        let walls = drawing.field(c"walls").count();
+        let height = plan_length_text(drawing, drawing.settings().num(c"ceilingHeight"));
+        let metric_area = plan_units(drawing) >= MM;
+        let living = area_text(self.living, metric_area);
+        let garage = area_text(self.garage, metric_area);
+        format!("{system}   |   {floors} {floor}   |   {walls} walls   |   {height} ceilings\nLiving {living}     Garage {garage}").encode_utf16().chain([0]).collect()
     }
-    let extent: V = sub(b.hi, b.lo);
-    let t: Thumbnail = Thumbnail {
-        dc: dc,
-        origin: mul(add(b.lo, b.hi), 0.5f64),
-        center: v(
-            ((r.left + r.right) as f64) * 0.5f64,
-            ((r.top + r.bottom) as f64) * 0.5f64,
-        ),
-        zoom: fmin(
-            (width as f64) / fmax(1.0f64, extent.x),
-            (height as f64) / fmax(1.0f64, extent.y),
-        ) * 0.86f64,
-    };
-    let mut site: [u32; 4] = [
-        ((((230u8 as i32) | (((239u8 as u16) as i32) << 8)) as u32) | ((220u8 as u32) << 16)),
-        ((((217u8 as i32) | (((214u8 as u16) as i32) << 8)) as u32) | ((207u8 as u32) << 16)),
-        ((((176u8 as i32) | (((80u8 as u16) as i32) << 8)) as u32) | ((60u8 as u32) << 16)),
-        ((((138u8 as i32) | (((122u8 as u16) as i32) << 8)) as u32) | ((98u8 as u32) << 16)),
-    ];
-    {
-        let mut k: i32 = 0;
-        while (k < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let objects: *mut Json = get(p, SITE_GROUPS[k as usize]);
-                let n: i32 = if k != 0 { count(objects) } else { 1 };
-                let dash: *mut c_void = (if k == 2 {
-                    CreatePen(3, 1, site[k as usize])
-                } else {
-                    null_mut::<c_void>()
-                });
-                if !dash.is_null() {
-                    SelectObject(dc, dash);
-                    SetBkMode(dc, 1);
-                }
-                {
-                    let mut i: i32 = 0;
-                    while i < n {
-                        {
-                            let path: *mut Json = preview_path(p, k, i);
-                            thumb_shape(
-                                t,
-                                null_mut::<V>(),
-                                path,
-                                count(path),
-                                site[k as usize],
-                                k >= 2,
-                                flag(at(objects, i), c"closed".as_ptr().cast_mut()),
-                            );
-                            drop(path);
+}
+
+struct Thumbnail {
+    center: V,
+    origin: V,
+    zoom: f64,
+}
+impl Thumbnail {
+    fn pixel(&self, point: V) -> tagPOINT {
+        let q = add(self.center, mul(sub(point, self.origin), self.zoom));
+        tagPOINT {
+            x: round(clamp(q.x, -100000., 100000.)) as i32,
+            y: round(clamp(q.y, -100000., 100000.)) as i32,
+        }
+    }
+    fn vertices(&self, points: &[V], closed: bool) -> Vec<tagPOINT> {
+        let mut result = Vec::with_capacity(points.len() + usize::from(closed));
+        result.extend(points.iter().map(|&pt| self.pixel(pt)));
+        if closed && result.len() >= 2 {
+            result.push(result[0]);
+        }
+        result
+    }
+}
+
+const fn preview_ink(r: u8, g: u8, b: u8) -> u32 {
+    u32::from_le_bytes([r, g, b, 0])
+}
+
+impl TemplatePreview {
+    fn paint(&self, canvas: &mut SavedDc, bounds: tagRECT) {
+        const PAPER: u32 = preview_ink(252, 251, 248);
+        const GRID: u32 = preview_ink(231, 227, 218);
+        const ROOM: u32 = preview_ink(241, 233, 218);
+        const WALL: u32 = preview_ink(52, 50, 45);
+        const WINDOW: u32 = preview_ink(169, 212, 239);
+        const SITE: [u32; 4] = [
+            preview_ink(230, 239, 220),
+            preview_ink(217, 214, 207),
+            preview_ink(176, 80, 60),
+            preview_ink(138, 122, 98),
+        ];
+        if !canvas.clip(bounds) {
+            return;
+        }
+        canvas.fill(bounds, PAPER);
+        let width = bounds.right.saturating_sub(bounds.left);
+        let height = bounds.bottom.saturating_sub(bounds.top);
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        if !self.area.valid {
+            for x in (bounds.left..bounds.right).step_by(12).skip(1) {
+                canvas.line(
+                    tagPOINT { x, y: bounds.top },
+                    tagPOINT {
+                        x,
+                        y: bounds.bottom,
+                    },
+                    GRID,
+                );
+            }
+            for y in (bounds.top..bounds.bottom).step_by(12).skip(1) {
+                canvas.line(
+                    tagPOINT { x: bounds.left, y },
+                    tagPOINT { x: bounds.right, y },
+                    GRID,
+                );
+            }
+            let caption: &[u16] = match self.metric {
+                Some(true) => wide_str!("Empty metric plan"),
+                Some(false) => wide_str!("Empty U.S. plan"),
+                None => wide_str!("No preview"),
+            };
+            canvas.transparent();
+            canvas.centered(bounds, preview_ink(76, 73, 68), wide_content(caption));
+            return;
+        }
+        let extent = sub(self.area.hi, self.area.lo);
+        let map = Thumbnail {
+            origin: mul(add(self.area.lo, self.area.hi), 0.5),
+            center: v(
+                (f64::from(bounds.left) + f64::from(bounds.right)) * 0.5,
+                (f64::from(bounds.top) + f64::from(bounds.bottom)) * 0.5,
+            ),
+            zoom: fmin(
+                f64::from(width) / fmax(1., extent.x),
+                f64::from(height) / fmax(1., extent.y),
+            ) * 0.86,
+        };
+        for (index, (paths, color)) in self.site.iter().zip(SITE).enumerate() {
+            if paths.is_empty() {
+                continue;
+            }
+            if index == 2 {
+                if let Some(pen) = Pen::dash_dot(color) {
+                    if let Some(mut stroke) = canvas.pen(&pen) {
+                        stroke.transparent();
+                        for (points, closed) in paths {
+                            stroke.line(&map.vertices(points, *closed));
                         }
-                        i += 1;
+                        continue;
                     }
                 }
-                if !dash.is_null() {
-                    SelectObject(dc, GetStockObject(19));
-                    DeleteObject(dash);
+            }
+            for (points, closed) in paths {
+                if index >= 2 {
+                    canvas.polyline(&map.vertices(points, *closed), color);
+                } else {
+                    canvas.polygon(&map.vertices(points, false), color, color);
                 }
             }
-            k += 1;
+        }
+        for room in &self.rooms {
+            canvas.polygon(&map.vertices(room, false), ROOM, ROOM);
+        }
+        for wall in &self.walls {
+            canvas.polygon(&wall.map(|p| map.pixel(p)), WALL, WALL);
+        }
+        for (opening, window) in &self.openings {
+            let color = if *window { WINDOW } else { PAPER };
+            canvas.polygon(&opening.map(|p| map.pixel(p)), color, color);
+        }
+        for &(center, radius) in &self.plants {
+            let d = round(clamp(radius * map.zoom, 2., 100000.)) as i32;
+            let point = map.pixel(center);
+            let rect = tagRECT {
+                left: point.x - d,
+                top: point.y - d,
+                right: point.x + d,
+                bottom: point.y + d,
+            };
+            canvas.ellipse(rect, preview_ink(79, 125, 58), preview_ink(127, 174, 99));
         }
     }
-    {
-        let mut i: i32 = 0;
-        while i < (*v0).rooms.n {
-            {
-                let room: *mut Room = (*v0).rooms.room.offset(i as isize);
-                thumb_shape(
-                    t,
-                    (*room).p,
-                    null_mut::<Json>(),
-                    (*room).n,
-                    ((((241u8 as i32) | (((233u8 as u16) as i32) << 8)) as u32)
-                        | ((218u8 as u32) << 16)),
-                    false,
-                    true,
-                );
-            }
-            i += 1;
-        }
-    }
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let ops: *mut Json = get(p, c"openings".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(walls) {
-            {
-                let w: *mut Json = at(walls, i);
-                if (floor_wall(PlanRef::from_raw(w), PlanRef::from_raw((*v0).main)) as i32) != 0
-                    && !is(
-                        w,
-                        c"kind".as_ptr().cast_mut(),
-                        c"divider".as_ptr().cast_mut(),
-                    )
-                    && !is(
-                        w,
-                        c"kind".as_ptr().cast_mut(),
-                        c"railing".as_ptr().cast_mut(),
-                    )
-                    && !is(
-                        w,
-                        c"kind".as_ptr().cast_mut(),
-                        c"deck-railing".as_ptr().cast_mut(),
-                    )
-                {
-                    thumb_shape(
-                        t,
-                        (*v0).corners.offset(i as isize) as *mut V,
-                        null_mut::<Json>(),
-                        4,
-                        ((((52u8 as i32) | (((50u8 as u16) as i32) << 8)) as u32)
-                            | ((45u8 as u32) << 16)),
-                        false,
-                        true,
-                    );
-                }
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle7: while i < count(ops) {
-            {
-                let op: *mut Json = at(ops, i);
-                let w: *mut Json = host(p, op);
-                if !floor_wall(PlanRef::from_raw(w), PlanRef::from_raw((*v0).main)) {
-                    {
-                        i += 1;
-                        continue 'cycle7;
-                    }
-                }
-                let x: f64 = num(op, c"offset".as_ptr().cast_mut());
-                let width0: f64 = num(op, c"width".as_ptr().cast_mut()) / 2.0f64;
-                let mut q: [V; 4] = [V::default(); 4];
-                section_corners(
-                    p,
-                    w,
-                    WALL_UPPER,
-                    x - width0,
-                    x + width0,
-                    &raw mut q as *mut V,
-                );
-                thumb_shape(
-                    t,
-                    &raw mut q as *mut V,
-                    null_mut::<Json>(),
-                    4,
-                    (if (is(
-                        op,
-                        c"kind".as_ptr().cast_mut(),
-                        c"window".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    {
-                        ((((169u8 as i32) | (((212u8 as u16) as i32) << 8)) as u32)
-                            | ((239u8 as u32) << 16))
-                    } else {
-                        paper_local
-                    }),
-                    false,
-                    true,
-                );
-            }
-            i += 1;
-        }
-    }
-    let objects: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    SetDCPenColor(
-        dc,
-        ((((79u8 as i32) | (((125u8 as u16) as i32) << 8)) as u32) | ((58u8 as u32) << 16)),
-    );
-    SetDCBrushColor(
-        dc,
-        ((((127u8 as i32) | (((174u8 as u16) as i32) << 8)) as u32) | ((99u8 as u32) << 16)),
-    );
-    {
-        let mut i: i32 = 0;
-        'cycle8: while i < count(objects) {
-            {
-                let o: *mut Json = at(objects, i);
-                let radius: f64 = plant_radius(o, (*v0).site);
-                if radius <= 0.0f64 {
-                    {
-                        i += 1;
-                        continue 'cycle8;
-                    }
-                }
-                let k: i32 = round(clamp(radius * t.zoom, 2.0f64, 100000.0f64)) as i32;
-                let at0: tagPOINT = thumb_pixel(t, xy(o));
-                Ellipse(dc, at0.x - k, at0.y - k, at0.x + k, at0.y + k);
-            }
-            i += 1;
-        }
-    }
-    RestoreDC(dc, saved);
 }
 
 unsafe fn forget_defaults(h: *mut c_void, metric: bool) {
@@ -2752,15 +2494,22 @@ changed(true);
 }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Default)]
 struct TemplateDialog {
-    pub layout: DialogLayout,
-    pub preview: TemplatePreview,
-    pub drawing: Document,
-    pub result: *mut Json,
-    pub use_mine: bool,
-    pub make_default: bool,
+    layout: DialogLayout,
+    preview: std::rc::Rc<TemplatePreview>,
+    drawing: Option<PreviewDocument>,
+    result: *mut Json,
+    use_mine: bool,
+    make_default: bool,
+}
+
+impl TemplateDialog {
+    fn plan(&self) -> PlanRef<'_> {
+        self.drawing
+            .as_ref()
+            .map_or(PlanRef::empty(), PreviewDocument::drawing)
+    }
 }
 unsafe fn template_at(i: i32) -> *mut Json {
     let built: *mut Json = get(scene_library().data, c"templates".as_ptr().cast_mut());
@@ -2785,7 +2534,7 @@ unsafe fn selected_template(h: *mut c_void) -> *mut Json {
 
 unsafe fn template_options(h: *mut c_void, d: *mut TemplateDialog) {
     let t: *mut Json = selected_template(h);
-    let p: *mut Json = (*d).preview.plan;
+    let p: *mut Json = (*d).plan().as_ptr().cast_mut();
     let user: bool = !t.is_null()
         && find_id(
             get(app().templates.get(), c"items".as_ptr().cast_mut()),
@@ -2874,70 +2623,23 @@ unsafe fn template_options(h: *mut c_void, d: *mut TemplateDialog) {
 
 unsafe fn refresh_template(h: *mut c_void, d: *mut TemplateDialog) {
     let t: *mut Json = selected_template(h);
-    preview_template(&raw mut (*d).preview, null_mut::<Json>());
-    release_doc(&raw mut (*d).drawing);
-    let ok: bool = !t.is_null()
-        && (load_doc(&raw mut (*d).drawing, plan_from_template(t, (*d).use_mine)) as i32) != 0;
-    let p: *mut Json = (if (ok as i32) != 0 {
-        (*d).drawing.plan
-    } else {
-        null_mut::<Json>()
-    });
-    if !p.is_null() {
-        preview_template(&raw mut (*d).preview, p);
-    }
+    let entry = PlanRef::from_raw(t);
+    let mut description = [0u16; 4096];
+    write_wide(&mut description, entry.text(c"description"));
+    let data = open_template(
+        entry,
+        PlanRef::from_raw(app().templates.get()),
+        (*d).use_mine,
+    );
+    (*d).drawing = data.and_then(|data| PreviewDocument::load(data));
+    let drawing = (*d).plan();
+    let preview = TemplatePreview::new(PlanRef::from_raw(scene_library().data), drawing);
+    let mut label = preview.label(drawing, !t.is_null());
+    (*d).preview = std::rc::Rc::new(preview);
     template_options(h, d);
-    let mut label: [u16; 1024] = [0; 1024];
-    let mut description: [u16; 4096] = [0; 4096];
-    if p.is_null() {
-        wcscpy(
-            &raw mut label as *mut u16,
-            if !t.is_null() {
-                wide_ptr!("This template could not be read.")
-            } else {
-                wide_ptr!("No templates in this group.")
-            },
-        );
-    } else {
-        let mut living: [i8; 64] = [0; 64];
-        let mut garage: [i8; 64] = [0; 64];
-        let mut height: [i8; 64] = [0; 64];
-        let mut detail: [i8; 512] = [0; 512];
-        format_area(&raw mut living as *mut i8, (*d).preview.living, units(p));
-        format_area(&raw mut garage as *mut i8, (*d).preview.garage, units(p));
-        plan_length(
-            &raw mut height as *mut i8,
-            num(settings(p), c"ceilingHeight".as_ptr().cast_mut()),
-            p,
-        );
-        snprintf(
-            &raw mut detail as *mut i8,
-            size_of::<[i8; 512]>(),
-            c"%s   |   %d %s   |   %d walls   |   %s ceilings\nLiving %s     Garage %s"
-                .as_ptr()
-                .cast_mut(),
-            if (metric_plan(p) as i32) != 0 {
-                c"Metric".as_ptr().cast_mut()
-            } else {
-                c"U.S. units".as_ptr().cast_mut()
-            },
-            (*d).preview.floors,
-            if (*d).preview.floors == 1 {
-                c"floor".as_ptr().cast_mut()
-            } else {
-                c"floors".as_ptr().cast_mut()
-            },
-            count(get(p, c"walls".as_ptr().cast_mut())),
-            &raw mut height as *mut i8,
-            &raw mut living as *mut i8,
-            &raw mut garage as *mut i8,
-        );
-        write_wide(&mut label, fixed_cstr(&detail));
-    }
-    write_wide(&mut description, PlanRef::from_raw(t).text(c"description"));
-    SetDlgItemTextW(h, 13, &raw mut label as *mut u16);
-    SetDlgItemTextW(h, 14, &raw mut description as *mut u16);
-    InvalidateRect(GetDlgItem(h, 12), null_mut::<tagRECT>(), 0);
+    SetDlgItemTextW(h, 13, label.as_mut_ptr());
+    SetDlgItemTextW(h, 14, description.as_mut_ptr());
+    InvalidateRect(GetDlgItem(h, 12), null_mut(), 0);
 }
 
 unsafe fn select_template(h: *mut c_void, d: *mut TemplateDialog) {
@@ -3111,8 +2813,13 @@ unsafe extern "C" fn template_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
         return 1i64;
     }
     if msg == 43u32 && wp == 12u64 {
-        let di: *mut tagDRAWITEMSTRUCT = lp as *mut tagDRAWITEMSTRUCT;
-        paint_template((*di).hDC, (*di).rcItem, &raw mut (*d).preview);
+        let Some(di) = (lp as *const tagDRAWITEMSTRUCT).as_ref() else {
+            return 0;
+        };
+        let preview = std::rc::Rc::clone(&(*d).preview);
+        if let Some(mut canvas) = SavedDc::save(di.hDC) {
+            preview.paint(&mut canvas, di.rcItem);
+        }
         return 1i64;
     }
     if msg != 273u32 {
@@ -3133,7 +2840,7 @@ unsafe extern "C" fn template_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
     } else if control == 21 {
         (*d).make_default = IsDlgButtonChecked(h, 21) == 1u32;
     } else if (control == 1 || (control == 11 && event == 2))
-        && !(*d).preview.plan.is_null()
+        && (*d).drawing.is_some()
         && !t.is_null()
     {
         (*d).result = t;
@@ -3215,9 +2922,13 @@ unsafe extern "C" fn template_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
         }) != 0;
         manage_defaults(h, metric);
         refresh_template(h, d);
-    } else if control == 23 && !(*d).preview.plan.is_null() && !t.is_null() {
+    } else if control == 23 && (*d).drawing.is_some() && !t.is_null() {
         if ((*d).use_mine as i32) != 0
-            && !get(app().templates.get(), system_of((*d).preview.plan)).is_null()
+            && !get(
+                app().templates.get(),
+                system_of((*d).plan().as_ptr().cast_mut()),
+            )
+            .is_null()
         {
             if let Some(drawing) = open_template(PlanRef::from_raw(t), PlanRef::empty(), false)
                 .and_then(|plan| PreviewDocument::load(plan))
@@ -3225,7 +2936,7 @@ unsafe extern "C" fn template_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
                 import_options(h, settings_snapshot(drawing.drawing()));
             }
         } else {
-            import_options(h, settings_snapshot(PlanRef::from_raw((*d).preview.plan)));
+            import_options(h, settings_snapshot((*d).plan()));
         }
     } else {
         return 0i64;
@@ -3240,7 +2951,7 @@ unsafe fn templates() {
             c"useMyDefaults".as_ptr().cast_mut(),
             true,
         ),
-        ..zeroed()
+        ..Default::default()
     };
     let result: i64 = native_dialog(
         app().instance.get(),
@@ -3249,8 +2960,6 @@ unsafe fn templates() {
         template_proc,
         &raw mut d as i64,
     );
-    preview_template(&raw mut d.preview, null_mut::<Json>());
-    release_doc(&raw mut d.drawing);
     if result == 1 && !d.result.is_null() {
         let choice = DefaultChoice::from_entry(PlanRef::from_raw(d.result));
         if install_plan(
