@@ -675,28 +675,32 @@ pub unsafe extern "C" fn foundation_layout(p: *mut Json) -> *mut Json {
     return result;
 }
 
+pub(crate) fn site_grade(plan: PlanRef<'_>) -> f64 {
+    let f = plan.field(c"foundation");
+    if !f.option(c"gradeAuto", true) {
+        return f.number(c"grade", -19.5);
+    }
+    if f.is(c"type", c"slab") {
+        return -8.;
+    }
+    let thickness = first_site_floor(plan).num(c"floorThickness");
+    if f.is(c"type", c"piers") {
+        return -thickness - f.number(c"pierHeight", 36.) + 12.;
+    }
+    -thickness
+        - if f.option(c"sillPlate", true) {
+            1.5
+        } else {
+            0.
+        }
+        - 6.
+}
+
+/// # Safety
+/// The supplied plan is null or readable during the calculation.
 #[no_mangle]
 pub unsafe extern "C" fn grade_height(p: *mut Json) -> f64 {
-    let f: *mut Json = get(p, c"foundation".as_ptr().cast_mut());
-    let floor1: *mut Json = site_floor(p);
-    if !option(f, c"gradeAuto".as_ptr().cast_mut(), true) {
-        return number(f, c"grade".as_ptr().cast_mut(), -19.5f64);
-    }
-    if is(f, c"type".as_ptr().cast_mut(), c"slab".as_ptr().cast_mut()) {
-        return -8i32 as f64;
-    }
-    if is(f, c"type".as_ptr().cast_mut(), c"piers".as_ptr().cast_mut()) {
-        return ((-num(floor1, c"floorThickness".as_ptr().cast_mut()))
-            - number(f, c"pierHeight".as_ptr().cast_mut(), 36.0f64))
-            + 12.0f64;
-    }
-    return (-num(floor1, c"floorThickness".as_ptr().cast_mut()))
-        - (if (option(f, c"sillPlate".as_ptr().cast_mut(), true) as i32) != 0 {
-            1.5f64
-        } else {
-            0.0f64
-        })
-        - 6.0f64;
+    site_grade(unsafe { PlanRef::from_raw(p) })
 }
 
 fn height_key(f: PlanRef<'_>) -> *mut i8 {

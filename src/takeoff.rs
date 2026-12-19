@@ -951,11 +951,15 @@ pub unsafe extern "C" fn electrical_costs(p: *mut Json, level: *mut i8, report: 
     if plan.field(c"objects").count() == 0 {
         return;
     }
-    // SAFETY: chimney owners are objects in the borrowed drawing.
-    let stacks = unsafe { drawing_chimneys(scene_library(), p) };
+    let stacks = drawing_chimneys(lib, lib, plan);
     let (mut brick, mut pipe) = (0., 0.);
     for c in stacks {
-        if level.is_some_and(|name| !unsafe { PlanRef::from_raw(c.owner) }.is(c"levelId", name)) {
+        if level.is_some_and(|name| {
+            !plan
+                .field(c"objects")
+                .resolve_child(c.owner)
+                .is(c"levelId", name)
+        }) {
             continue;
         }
         let amount = (c.top - c.base) / 12.;

@@ -1917,8 +1917,11 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
             };
         }
     }
-    let mut stack: Chimney = Chimney::default();
-    if chimney_info(p, o, &raw mut stack) {
+    if let Some(stack) = chimney_shape(
+        PlanRef::from_raw(scene_library().data),
+        PlanRef::from_raw(p),
+        PlanRef::from_raw(o),
+    ) {
         plan_length(&raw mut stack_height as *mut i8, stack.top, p);
         f[{
             let old = n;

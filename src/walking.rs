@@ -772,35 +772,19 @@ pub unsafe extern "C" fn walk_world(p: *mut Json, site: *mut WalkSite) -> *mut W
         }
     }
     free(runs.runs as *mut c_void);
-    let mut scene: Scene = Scene {
-        lib: scene_library(),
-        plan: p,
-        ..Default::default()
+    // SAFETY: the walk world uses a fixed drawing and catalog.
+    let (lib, plan) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+        )
     };
-    chimney_list(&raw mut scene);
-    {
-        let mut i: i32 = 0;
-        while i < scene.nstacks {
-            {
-                let mut c: Chimney = *scene.stacks.offset(i as isize);
-                {
-                    let mut j: i32 = 0;
-                    while j < c.n {
-                        (*w).block(
-                            c.q[j as usize],
-                            c.q[((j + 1) % c.n) as usize],
-                            0.0f64,
-                            c.base,
-                            c.top,
-                        );
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
+    for c in drawing_chimneys(lib, lib, plan) {
+        let q = c.outline();
+        for (&a, &b) in q.iter().zip(q.iter().cycle().skip(1)) {
+            (*w).block(a, b, 0., c.base, c.top);
         }
     }
-    free(scene.stacks as *mut c_void);
     boundary_blocks(w);
     (*w).index_barriers();
     return w;

@@ -418,12 +418,15 @@ unsafe fn corners4(q: *const V) -> [V; 4] {
     unsafe { q.cast::<[V; 4]>().read() }
 }
 
+pub(crate) fn roof_elevation(r: PlanRef<'_>, p: V) -> f64 {
+    r.num(c"baseHeight") + (r.num(c"pitch") / 12.) * dot(sub(p, r.point(c"baseA")), r.point(c"up"))
+}
+
+/// # Safety
+/// The roof plane is null or readable during the calculation.
 #[no_mangle]
 pub unsafe extern "C" fn roof_z(r: *mut Json, p: V) -> f64 {
-    let r = PlanRef::from_raw(r);
-
-    return r.num(c"baseHeight")
-        + (r.num(c"pitch") / 12.0f64) * dot(sub(p, r.point(c"baseA")), r.point(c"up"));
+    roof_elevation(unsafe { PlanRef::from_raw(r) }, p)
 }
 
 unsafe fn under_material(s: *mut Scene, roof: *mut Json, fallback: u32) -> u32 {
@@ -2035,19 +2038,19 @@ pub unsafe extern "C" fn wall_region_area(
         faces: faces,
         ..Default::default()
     };
-    chimney_list(&raw mut s);
+    let base = num(s.level, c"elevation".as_ptr().cast_mut());
+    let geometry = SceneGeometry::bind(std::ptr::NonNull::from(&mut s), false);
     wall_model(
-        &raw mut s,
+        geometry.as_ptr(),
         WallSet::all(PlanRef::from_raw(p).field(c"walls")),
         Some(&mut query),
         w,
-        num(s.level, c"elevation".as_ptr().cast_mut()),
+        base,
         0.0f64,
         // SAFETY: guaranteed by the caller for the whole call.
         unsafe { rise_slice(profile) },
     );
-    free(s.stacks as *mut c_void);
-    return query.area;
+    query.area
 }
 
 pub(crate) fn plane_openings(plane: PlanRef<'_>) -> PlanRef<'_> {
@@ -5257,11 +5260,10 @@ pub unsafe extern "C" fn measure_rooms(
     let upper_rooms = upper.as_ref().map_or(&[][..], |found| found.rooms());
     let mut below: *mut Json = stair_openings(p, index);
     let mut above: *mut Json = stair_openings(p, index + 1);
-    chimney_list(&raw mut scene);
-    stack_holes(&raw mut scene, &raw mut below, &raw mut above);
-    free(scene.stacks as *mut c_void);
-    scene.stacks = null_mut::<Chimney>();
-    scene.nstacks = 0;
+    {
+        let geometry = SceneGeometry::bind(std::ptr::NonNull::from(&mut scene), false);
+        stack_holes(geometry.as_ptr(), &raw mut below, &raw mut above);
+    }
     {
         let mut j: usize = 0;
         while j < upper_rooms.len() {
@@ -6857,19 +6859,86 @@ unsafe fn object_hidden(hidden: &Hidden, o: *mut Json) -> bool {
     hidden.0.iter().any(|&w| behind_wall(o, w))
 }
 
+/// The native scene borrows these records only during synchronous model
+/// generation. Drop restores the caller's slots before releasing storage.
+struct SceneGeometry {
+    // A callback can reach this same scene through its user context.
+    // Never hold a Rust reference to the scene across that callback.
+    scene: std::ptr::NonNull<Scene>,
+    _stacks: Vec<Chimney>,
+    previous: (*mut Chimney, i32),
+    owned_ground: *mut TerrainField,
+}
+
+impl SceneGeometry {
+    /// # Safety
+    /// The plan and catalogs stay live and terrain access is on the editor
+    /// thread or a private render job. Callbacks may read the geometry but
+    /// must not free it, keep pointers to it or replace the ownership slots.
+    /// The scene must stay at the same address until the guard drops,
+    /// with nested guards dropped in reverse order on this thread.
+    unsafe fn bind(mut ptr: std::ptr::NonNull<Scene>, terrain: bool) -> Self {
+        // SAFETY: only borrow the scene to install the owned geometry.
+        let scene = unsafe { ptr.as_mut() };
+        let mut stacks = unsafe { scene_chimneys(scene) };
+        let owned_ground = if terrain && scene.ground.is_null() && !scene.framing {
+            unsafe { terrain_field(scene.plan) }
+        } else {
+            null_mut()
+        };
+        let previous = (scene.stacks, scene.nstacks);
+        scene.nstacks = stacks.len() as i32;
+        scene.stacks = if stacks.is_empty() {
+            null_mut()
+        } else {
+            stacks.as_mut_ptr()
+        };
+        if !owned_ground.is_null() {
+            scene.ground = owned_ground;
+        }
+        Self {
+            scene: ptr,
+            _stacks: stacks,
+            previous,
+            owned_ground,
+        }
+    }
+
+    fn as_ptr(&self) -> *mut Scene {
+        self.scene.as_ptr()
+    }
+}
+
+impl Drop for SceneGeometry {
+    fn drop(&mut self) {
+        // SAFETY: the scene outlives this guard and no callback is active.
+        let scene = unsafe { self.scene.as_mut() };
+        (scene.stacks, scene.nstacks) = self.previous;
+        if !self.owned_ground.is_null() {
+            scene.ground = null_mut();
+            // SAFETY: bind took exactly one terrain reference. A field
+            // supplied by the caller is never recorded here.
+            unsafe { terrain_free(self.owned_ground) }
+        }
+    }
+}
+
+/// # Safety
+/// The caller supplies an exclusive live scene, plan and native callbacks.
+/// Nested draws use independent scene records. Callbacks must not invalidate
+/// the drawing or retain the temporary geometry passed to them.
 #[no_mangle]
 pub unsafe extern "C" fn scene_build(s: *mut Scene) {
-    (*s).room = -1i32;
+    let Some(ptr) = std::ptr::NonNull::new(s) else {
+        return;
+    };
+    (*s).room = -1;
     (*s).level = site_floor((*s).plan);
-    chimney_list(s);
+    let geometry = SceneGeometry::bind(ptr, true);
     let p: *mut Json = (*s).plan;
     let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
     let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
     let objects: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    let own_ground: bool = (*s).ground.is_null();
-    if !(*s).framing && (own_ground as i32) != 0 {
-        (*s).ground = terrain_field(p);
-    }
     let show_site: bool = (*s).top_level.is_null()
         || num((*s).level, c"elevation".as_ptr().cast_mut())
             <= num((*s).top_level, c"elevation".as_ptr().cast_mut());
@@ -7272,13 +7341,7 @@ pub unsafe extern "C" fn scene_build(s: *mut Scene) {
             i += 1;
         }
     }
-    if own_ground {
-        terrain_free((*s).ground);
-        (*s).ground = null_mut::<TerrainField>();
-    }
-    free((*s).stacks as *mut c_void);
-    (*s).stacks = null_mut::<Chimney>();
-    (*s).nstacks = 0;
+    std::mem::drop(geometry);
     (*s).level = null_mut::<Json>();
     if ((*s).framing as i32) != 0 || (visible(p, c"framing".as_ptr().cast_mut(), true) as i32) != 0
     {
@@ -7457,6 +7520,32 @@ mod geometry_tests {
 
     fn xyzs<const N: usize>(q: [V3; N]) -> [(f64, f64, f64); N] {
         q.map(|p| (p.x, p.y, p.z))
+    }
+
+    #[test]
+    fn temporary_scene_resources_restore_existing_slots_on_early_return() {
+        let mut saved = Chimney::default();
+        let mut scene = Scene {
+            stacks: &raw mut saved,
+            nstacks: 1,
+            framing: true,
+            ..Default::default()
+        };
+        let ptr = std::ptr::NonNull::from(&mut scene);
+        let enter = || {
+            // SAFETY: the outer frame and its record stay fixed until both
+            // guards drop. Framing needs neither terrain nor catalog input.
+            let outer = unsafe { SceneGeometry::bind(ptr, true) };
+            assert!(unsafe { (*ptr.as_ptr()).stacks.is_null() });
+            let inner = unsafe { SceneGeometry::bind(ptr, true) };
+            assert_eq!(unsafe { (*inner.as_ptr()).nstacks }, 0);
+            std::mem::drop(inner);
+            assert_eq!(unsafe { (*outer.as_ptr()).nstacks }, 0);
+        };
+        enter();
+        assert_eq!(scene.stacks, &raw mut saved);
+        assert_eq!(scene.nstacks, 1);
+        assert!(scene.ground.is_null());
     }
 
     #[test]

@@ -12493,71 +12493,44 @@ unsafe fn draw_all(d: *mut Draw) {
     }
     kitchen_plan(d);
     molding_plan(d);
-    {
-        let mut i: i32 = 0;
-        'cycle6: while i < count(objects) {
-            {
-                let o: *mut Json = at(objects, i);
-                if get(
-                    get(definition(scene_library(), o), c"fx".as_ptr().cast_mut()),
-                    c"chimney".as_ptr().cast_mut(),
-                )
-                .is_null()
-                    || !object_visible(p, o, c"fireplaces".as_ptr().cast_mut(), false)
+    // Copy the visible outlines before invoking any drawing callbacks.
+    let outlines = {
+        let plan = PlanRef::from_raw(p);
+        let lib = PlanRef::from_raw(scene_library().data);
+        let level = PlanRef::from_raw(floor_data());
+        let h = level.num(c"elevation");
+        plan.field(c"objects")
+            .children()
+            .filter_map(|item| {
+                if catalog_definition(lib, item)
+                    .field(c"fx")
+                    .field(c"chimney")
+                    .is_null()
+                    || !item_visible(plan, c"objects", item, c"fireplaces", false)
                 {
-                    {
-                        i += 1;
-                        continue 'cycle6;
-                    }
+                    return None;
                 }
-                let mut c: Chimney = Chimney::default();
-                if !chimney_info(p, o, &raw mut c) {
-                    {
-                        i += 1;
-                        continue 'cycle6;
-                    }
-                }
-                let h: f64 = num(floor_data(), c"elevation".as_ptr().cast_mut());
-                if (((here(o) as i32) != 0 && (c.exterior as i32) != 0)
-                    || (!here(o) && c.base < h - 0.5f64 && c.top > h + 0.5f64))
-                {
-                    owner(
-                        d,
-                        (if (here(o) as i32) != 0 {
-                            o
-                        } else {
-                            null_mut::<Json>()
-                        }),
-                    );
-                    path(
-                        d,
-                        vertex_prefix(&c.q, c.n),
-                        true,
-                        ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
-                            | ((38u8 as u32) << 16)),
-                        ((((213u8 as i32) | (((204u8 as u16) as i32) << 8)) as u32)
-                            | ((195u8 as u32) << 16)),
-                        1,
-                    );
-                    if !c.pipe {
-                        {
-                            let mut k: i32 = 0;
-                            while k < 2 {
-                                segment(
-                                    d,
-                                    c.q[k as usize],
-                                    c.q[(k + 2) as usize],
-                                    ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
-                                        | ((38u8 as u32) << 16)),
-                                    1,
-                                );
-                                k += 1;
-                            }
-                        }
-                    }
-                }
-            }
-            i += 1;
+                let c = chimney_shape(lib, plan, item)?;
+                let same = item.is(c"levelId", level.id());
+                ((same && c.exterior) || (!same && c.base < h - 0.5 && c.top > h + 0.5))
+                    .then_some((c, same))
+            })
+            .collect::<Vec<_>>()
+    };
+    for (c, same) in outlines {
+        owner(d, if same { c.owner } else { null_mut() });
+        let edge = 43 | (42 << 8) | (38 << 16);
+        path(
+            d,
+            c.outline(),
+            true,
+            edge,
+            213 | (204 << 8) | (195 << 16),
+            1,
+        );
+        if let [a, b, c, d0] = c.outline() {
+            segment(d, *a, *c, edge, 1);
+            segment(d, *b, *d0, edge, 1);
         }
     }
     opening_labels(d, p, ops);

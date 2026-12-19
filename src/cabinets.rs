@@ -327,7 +327,7 @@ pub unsafe extern "C" fn cabinet_size(p: *mut Json, o: *mut Json) {
 
 // Only the ABI conversion fills the raw identity and text fields. Fixture
 // calculations use numeric geometry and borrow their settings directly.
-fn cabinet_shape(spec: PlanRef<'_>, item: PlanRef<'_>) -> Cabinet {
+pub(crate) fn cabinet_shape(spec: PlanRef<'_>, item: PlanRef<'_>) -> Cabinet {
     let axis = rotate(v(1., 0.), item.num(c"rotation"));
     let props = item.field(c"props");
     let island = spec.is(c"family", c"island");
