@@ -1301,6 +1301,15 @@ fn wire_curvature([a, b]: [V; 2], q: V) -> Option<f64> {
     ))
 }
 
+pub(crate) fn wire_bow(
+    lib: PlanRef<'_>,
+    plan: PlanRef<'_>,
+    wire: PlanRef<'_>,
+    q: V,
+) -> Option<f64> {
+    wire_curvature(wire_anchors(lib, plan, wire)?, q)
+}
+
 /// # Safety
 /// The plan and catalog must be readable and the caller must have
 /// exclusive access to the wire during the final edit.
@@ -1309,14 +1318,14 @@ pub unsafe extern "C" fn wire_bend(p: *mut Json, o: *mut Json, q: V) -> bool {
     if o.is_null() {
         return false;
     }
-    let anchors = unsafe {
-        wire_anchors(
+    let Some(bow) = (unsafe {
+        wire_bow(
             PlanRef::from_raw(scene_library().data),
             PlanRef::from_raw(p),
             PlanRef::from_raw(o),
+            q,
         )
-    };
-    let Some(bow) = anchors.and_then(|ends| wire_curvature(ends, q)) else {
+    }) else {
         return false;
     };
     // SAFETY: no drawing or endpoint borrows survive this write.

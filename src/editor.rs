@@ -1039,11 +1039,19 @@ pub unsafe extern "C" fn translate(mut o: *mut Json, delta: V, handle: i32, dest
         change.commit(o);
         return true;
     }
-    if !get(o, c"from".as_ptr().cast_mut()).is_null()
-        && !get(o, c"to".as_ptr().cast_mut()).is_null()
-        && strcmp(entity_group(plan(), o), c"wires".as_ptr().cast_mut()) == 0
+    let drawing = PlanRef::from_raw(plan());
+    let row = PlanRef::from_raw(o);
+    if row.has(c"from")
+        && row.has(c"to")
+        && entity_location(drawing, row).is_some_and(|(group, _)| group == c"wires")
     {
-        return wire_bend(plan(), o, dest);
+        let Some(bow) = wire_bow(PlanRef::from_raw(scene_library().data), drawing, row, dest)
+        else {
+            return false;
+        };
+        // The read-only geometry pass has finished. Only the wire changes.
+        PlanEdit::from_raw(o).set_number(c"bow", bow);
+        return true;
     }
     if !get(o, c"a".as_ptr().cast_mut()).is_null()
         && !get(o, c"offset".as_ptr().cast_mut()).is_null()

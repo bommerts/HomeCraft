@@ -2590,21 +2590,6 @@ fn draw_dimension(canvas: &mut PlanCanvas<'_>, layout: &DimensionLayout, tempora
     }
 }
 
-/// # Safety
-/// The active drawing, dimension and catalog are readable for layout.
-/// The editor lends an exclusive draw pass with separate live outputs.
-unsafe fn dim_plan(d: *mut Draw, o: *mut Json, temporary: bool) {
-    let layout = unsafe {
-        DimensionLayout::new(
-            PlanRef::from_raw(scene_library().data),
-            PlanRef::from_raw(plan()),
-            PlanRef::from_raw(o),
-        )
-    };
-    let mut canvas = unsafe { PlanCanvas::bind(&mut *d) };
-    draw_dimension(&mut canvas, &layout, temporary);
-}
-
 fn draw_cad_shape(canvas: &mut PlanCanvas<'_>, drawing: PlanRef<'_>, shape: PlanRef<'_>) {
     let construction = shape.flag(c"construction");
     if app().printing.get() && construction {
@@ -2849,22 +2834,6 @@ unsafe fn cad_overlay(canvas: &mut PlanCanvas<'_>) {
     overlay.draw(canvas, unsafe { active_cad_draft() }, sketch);
 }
 
-/// # Safety
-/// The pass owns its draw targets. The drawing, note and library are
-/// read-only for the duration of this synchronous paint.
-unsafe fn text_note(d: *mut Draw, o: *mut Json) {
-    let (lib, drawing, note) = unsafe {
-        (
-            PlanRef::from_raw(app().lib.get().data),
-            PlanRef::from_raw(plan()),
-            PlanRef::from_raw(o),
-        )
-    };
-    let b = NoteLayout::new(lib, drawing, note);
-    let mut canvas = unsafe { PlanCanvas::bind(&mut *d) };
-    draw_note(&mut canvas, note, &b);
-}
-
 fn draw_note(canvas: &mut PlanCanvas<'_>, note: PlanRef<'_>, b: &NoteLayout<'_>) {
     let ink = rgb(parse_color(b.ink.to_bytes(), true).unwrap_or(0x22211e));
     let border = note.flag(c"border");
@@ -2916,34 +2885,26 @@ fn draw_note(canvas: &mut PlanCanvas<'_>, note: PlanRef<'_>, b: &NoteLayout<'_>)
     }
 }
 
-/// # Safety
-/// The editor thread lends a live drawing target, block, catalog and
-/// drawing for this pass. Shape and text rendering borrow each member.
-unsafe fn draw_block(d: *mut Draw, b: *mut Json) {
-    let drawing = unsafe { PlanRef::from_raw(plan()) };
-    let block = unsafe { PlanRef::from_raw(b) };
-    for mut member in block_members(drawing, block) {
-        if member.view().is(c"kind", c"text") {
-            unsafe {
-                text_note(d, member.as_mut_ptr());
-            }
+/// Members are temporary. The selected owner stays the original block.
+fn draw_block(
+    canvas: &mut PlanCanvas<'_>,
+    lib: PlanRef<'_>,
+    desktop: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    block: PlanRef<'_>,
+) {
+    for member in block_members(drawing, block) {
+        let item = member.view();
+        if item.is(c"kind", c"text") {
+            draw_note(canvas, item, &NoteLayout::new(desktop, drawing, item));
         } else {
-            unsafe {
-                draw_cad_shape(&mut PlanCanvas::bind(&mut *d), drawing, member.view());
-            }
+            draw_cad_shape(canvas, drawing, item);
         }
     }
-    if unsafe { !(*d).dc.is_null() && (*d).selected } {
-        let lib = unsafe { PlanRef::from_raw(scene_library().data) };
-        let Some(q) = block_outline(lib, drawing, block) else {
-            return;
-        };
-        let was: bool = (*d).selected;
-        (*d).selected = false;
-        (*d).dash = 1;
-        path(d, &q, true, PALETTE.get().line, 4294967295u32, 1);
-        (*d).dash = 0;
-        (*d).selected = was;
+    if canvas.on_dc() && canvas.selected() {
+        if let Some(outline) = block_outline(lib, drawing, block) {
+            canvas.selection_outline(&outline);
+        }
     }
 }
 
@@ -3432,27 +3393,18 @@ fn callout_outline(kind: &CStr, center: V, w: f64, h: f64) -> (f64, Vec<V>) {
     }
 }
 
-/// # Safety
-/// The editor lends the current drawing and its face cache unchanged.
-/// The item is readable, and all drawing outputs are independent of it.
-unsafe fn annotation_plan(d: *mut Draw, o: *mut Json, numbers: PlanRef<'_>) {
-    let (lib, drawing, item) = unsafe {
-        (
-            PlanRef::from_raw(app().lib.get().data),
-            PlanRef::from_raw(plan()),
-            PlanRef::from_raw(o),
-        )
-    };
+fn annotation_plan(
+    canvas: &mut PlanCanvas<'_>,
+    lib: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    item: PlanRef<'_>,
+    numbers: PlanRef<'_>,
+    faces: FaceView<'_>,
+) {
     let annotation = Annotation::new(lib, drawing, item, numbers);
-    let faces = if item.is(c"kind", c"label") {
-        Some(unsafe { FaceView::from_raw(app().faces.as_ptr()) })
-    } else {
-        None
-    };
-    let mut canvas = unsafe { PlanCanvas::bind(&mut *d) };
-    if !annotation.draw(&mut canvas, faces) {
+    if !annotation.draw(canvas, item.is(c"kind", c"label").then_some(faces)) {
         // Older records without an anchor store a CAD shape.
-        draw_cad_shape(&mut canvas, drawing, item);
+        draw_cad_shape(canvas, drawing, item);
     }
 }
 
@@ -3497,6 +3449,20 @@ mod canvas {
             Self(draw)
         }
 
+        /// # Safety
+        /// In addition to bind's requirements, the owner is either absent or
+        /// belongs to the active plan until selection consumes any hits. A
+        /// temporary draft can supply geometry but must never own a hit.
+        pub(super) unsafe fn for_owner(
+            draw: &'a mut Draw,
+            row: PlanRef<'_>,
+            layer: Option<&CStr>,
+        ) -> Self {
+            // SAFETY: the caller tied the owner and draw outputs to this pass.
+            unsafe { owner_layer(draw, row.as_ptr().cast_mut(), layer) };
+            Self(draw)
+        }
+
         pub(super) fn exporting(&self) -> bool {
             !self.0.writer.is_null()
         }
@@ -3521,6 +3487,22 @@ mod canvas {
                 // selection points into it only until the pass finishes.
                 let mut samples = unsafe { PlanEdit::from_raw(self.0.samples) };
                 self.0.sample = samples.ensure_object(layer).as_mut_ptr();
+            }
+        }
+
+        pub(super) fn connection(&mut self, points: &[V], ink: u32, style: i32) {
+            if let Some(writer) = self.writer() {
+                writer.path(points, false, ink, u32::MAX, 1., style);
+            } else if !self.on_dc() || self.selected() || self.measuring() || style == 0 {
+                self.polyline(points, ink, 1);
+            } else if let Some(pen) = Pen::dashed(style == 2, display_color(self.0, ink)) {
+                // SAFETY: the canvas keeps this DC live and the guard restores
+                // its background mode and pen before either can be released.
+                if let Some(mut stroke) = unsafe { pen.select(self.0.dc) } {
+                    stroke.transparent();
+                    let pixels: Vec<_> = points.iter().copied().map(pixel).collect();
+                    stroke.line(&pixels);
+                }
             }
         }
 
@@ -4147,25 +4129,6 @@ fn draw_stair_layout(
         canvas.line(layout.break_a, layout.break_b, rgb(0x2b2a26), 2);
     }
     marks.caption(canvas);
-}
-
-/// # Safety
-/// The current drawing and stair are readable during this exclusive pass.
-unsafe fn stair_plan(d: *mut Draw, o: *mut Json, above: bool) {
-    let (mut canvas, drawing, stair) = unsafe {
-        (
-            PlanCanvas::bind(&mut *d),
-            PlanRef::from_raw(plan()),
-            PlanRef::from_raw(o),
-        )
-    };
-    draw_stair_layout(
-        &mut canvas,
-        drawing,
-        stair,
-        above,
-        stair_profile(drawing, stair),
-    );
 }
 
 /// A temporary viewport for a stair, roof or utility preview. Nested
@@ -5295,16 +5258,12 @@ pub unsafe extern "C" fn draw_run_example(dc: *mut c_void, r: tagRECT, runs: *mu
     }
 }
 
-unsafe fn connection_plan(d: *mut Draw, o: *mut Json) {
-    // SAFETY: take a snapshot of geometry, appearance and text before
-    // handing any point data to the display or export path.
-    let (lib, plan, item) = unsafe {
-        (
-            PlanRef::from_raw(scene_library().data),
-            PlanRef::from_raw(plan()),
-            PlanRef::from_raw(o),
-        )
-    };
+fn connection_plan(
+    canvas: &mut PlanCanvas<'_>,
+    lib: PlanRef<'_>,
+    plan: PlanRef<'_>,
+    item: PlanRef<'_>,
+) {
     let Some(shape) = WireShape::read(lib, plan, item) else {
         return;
     };
@@ -5315,33 +5274,12 @@ unsafe fn connection_plan(d: *mut Draw, o: *mut Json) {
         b"dotted" => 2,
         _ => 1,
     };
-    let label = if prefs.option(c"showLabels", true) {
-        item.text(c"label").to_owned()
-    } else {
-        Default::default()
-    };
-    let q = shape.trimmed();
-    let dc = (*d).dc;
-    if let Some(writer) = (*d).writer.as_mut() {
-        writer.path(q, false, ink, u32::MAX, 1., style);
-    } else if dc.is_null() || (*d).selected || (*d).measuring || style == 0 {
-        path(d, q, false, ink, u32::MAX, 1);
-    } else if let Some(pen) = Pen::dashed(style == 2, display_color(&*d, ink)) {
-        // SAFETY: draw owns this DC throughout the stroke.
-        if let Some(mut stroke) = unsafe { pen.select(dc) } {
-            stroke.transparent();
-            let mut points = [tagPOINT::default(); 25];
-            for (dst, &point) in points.iter_mut().zip(q) {
-                *dst = pixel(point);
-            }
-            stroke.line(&points[..q.len()]);
-        }
-    }
-    if !dc.is_null() && !label.is_empty() {
-        caption(
-            d,
+    canvas.connection(shape.trimmed(), ink, style);
+    let label = item.text(c"label");
+    if canvas.on_dc() && prefs.option(c"showLabels", true) && !label.is_empty() {
+        canvas.label(
             shape.midpoint(),
-            label.as_ptr().cast_mut(),
+            label,
             clamp(4.5 * tool_zoom(), 9., 128.) as i32,
             ink,
         );
@@ -5611,273 +5549,237 @@ fn draw_import(
     complete
 }
 
-unsafe fn linework(d: *mut Draw) {
-    let drawing = PlanRef::from_raw(plan());
-    let level = PlanRef::from_raw(floor_data()).id();
-    let nums = annotation_numbers(drawing);
+/// Read-only inputs for one floor. Desktop note styles and symbols from
+/// the active scene may come from different libraries.
+struct Linework<'a> {
+    drawing: PlanRef<'a>,
+    lib: PlanRef<'a>,
+    desktop: PlanRef<'a>,
+    faces: FaceView<'a>,
+    level: &'a CStr,
+    numbers: json::Owned,
+    stretch: Option<CadStretch>,
+}
+
+fn row_layer<'a>(
+    desktop: PlanRef<'a>,
+    drawing: PlanRef<'a>,
+    item: PlanRef<'a>,
+    group: &CStr,
+    fallback: &'a CStr,
+) -> &'a CStr {
+    let explicit = item.text(c"layer");
+    if !explicit.is_empty() {
+        return explicit;
+    }
+    if item.has(c"dxfLayer") {
+        return c"cad-import";
+    }
+    match group.to_bytes() {
+        b"annotations" => annotation_layer(desktop, item),
+        b"dimensions" => dimension_layer(drawing, item),
+        b"cadShapes" if item.flag(c"construction") => c"cad-construction",
+        _ => fallback,
+    }
+}
+
+#[test]
+fn drawing_layers_prefer_explicit_then_import_then_construction() {
+    let mut item = json::Owned::empty_object();
+    let layer = |item: &json::Owned| {
+        row_layer(
+            PlanRef::empty(),
+            PlanRef::empty(),
+            item.view(),
+            c"cadShapes",
+            c"cad",
+        )
+        .to_owned()
+    };
+    assert_eq!(layer(&item).as_c_str(), c"cad");
+    item.edit().set_flag(c"construction", true);
+    assert_eq!(layer(&item).as_c_str(), c"cad-construction");
+    item.edit().set_text(c"dxfLayer", c"wall_lines");
+    assert_eq!(layer(&item).as_c_str(), c"cad-import");
+    item.edit().set_text(c"layer", c"user:doors");
+    assert_eq!(layer(&item).as_c_str(), c"user:doors");
+}
+
+impl Linework<'_> {
+    fn draw_row(&self, canvas: &mut PlanCanvas<'_>, group: &CStr, row: PlanRef<'_>) {
+        let (lib, drawing) = (self.lib, self.drawing);
+        match group.to_bytes() {
+            b"decks" => {
+                let deck = deck_shape(lib, drawing, row, None, -1, false);
+                deck_plan(canvas, drawing, &deck);
+            }
+            b"beams" => beam_plan(canvas, row, false),
+            b"stairs" => {
+                draw_stair_layout(canvas, drawing, row, false, stair_profile(drawing, row))
+            }
+            b"wires" => connection_plan(canvas, lib, drawing, row),
+            b"dimensions" => {
+                draw_dimension(canvas, &DimensionLayout::new(lib, drawing, row), false)
+            }
+            b"cadBlocks" | b"cadShapes" | b"annotations" => {
+                // Hit testing keeps the stored row. Only geometry borrows a preview.
+                let draft = self
+                    .stretch
+                    .and_then(|s| s.preview(lib, drawing, self.level, group, row));
+                let item = draft.as_ref().map_or(row, json::Owned::view);
+                match group.to_bytes() {
+                    b"cadBlocks" => draw_block(canvas, lib, self.desktop, drawing, item),
+                    b"annotations" => annotation_plan(
+                        canvas,
+                        self.desktop,
+                        drawing,
+                        item,
+                        self.numbers.view(),
+                        self.faces,
+                    ),
+                    _ => draw_cad_shape(canvas, drawing, item),
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// # Safety
+/// The editor keeps the drawing, its face cache, and catalogs alive through
+/// this pass and consumption of its hit and selection identities. The
+/// exclusive draw targets and samples are independent of those inputs.
+unsafe fn linework(d: &mut Draw) {
+    let editor = app();
+    // SAFETY: all borrowed inputs belong to this synchronous read-only pass.
+    let (drawing, lib, desktop, faces, options) = unsafe {
+        (
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(editor.lib.get().data),
+            FaceView::from_raw(editor.faces.as_ptr()),
+            PlanRef::from_raw(editor.tool_options.get()),
+        )
+    };
+    let level_index = editor.level.get();
+    let level = drawing.field(c"levels").at(level_index).id();
+    let stretch = if !d.dc.is_null()
+        && !editor.printing.get()
+        && editor.variant.get() == CAD_STRETCH
+        && editor.drag.get() == DRAG_CAD
+    {
+        CadStretch::from_box(options, sub(editor.end.get(), editor.start.get()))
+    } else {
+        None
+    };
+    let pass = Linework {
+        drawing,
+        lib,
+        desktop,
+        faces,
+        level,
+        numbers: annotation_numbers(drawing),
+        stretch,
+    };
     let mut remaining = IMPORT_DRAW_LIMIT;
     for item in drawing
         .field(c"cadImports")
         .children()
         .filter(|item| item.is(c"levelId", level))
     {
-        owner(d, item.as_ptr().cast_mut());
-        let budget = (!app().printing.get()).then_some(&mut remaining);
-        if !draw_import(&mut PlanCanvas::bind(&mut *d), drawing, item, budget) {
+        // SAFETY: only rows belonging to the persistent plan become owners.
+        let mut canvas = unsafe { PlanCanvas::for_owner(d, item, None) };
+        let budget = (!editor.printing.get()).then_some(&mut remaining);
+        if !draw_import(&mut canvas, drawing, item, budget) {
             break;
         }
     }
-    let blocks: *mut Json = get(plan(), c"cadBlocks".as_ptr().cast_mut());
+    for block in drawing
+        .field(c"cadBlocks")
+        .children()
+        .filter(|item| item.is(c"levelId", level))
     {
-        let mut k: i32 = 0;
-        while k < count(blocks) {
-            {
-                let b: *mut Json = at(blocks, k);
-                if (here(b) as i32) != 0
-                    && (object_visible(
-                        plan(),
-                        b,
-                        if (*text(b, c"layer".as_ptr().cast_mut()) as i32) != 0 {
-                            text(b, c"layer".as_ptr().cast_mut())
-                        } else {
-                            c"cad".as_ptr().cast_mut()
-                        },
-                        false,
-                    ) as i32)
-                        != 0
-                {
-                    owner(d, b);
-                    let preview: *mut Json = if !(*d).dc.is_null() && !app().printing.get() {
-                        cad_stretch_preview(b)
-                    } else {
-                        null_mut::<Json>()
-                    };
-                    draw_block(d, if !preview.is_null() { preview } else { b });
-                    drop(preview);
-                }
-            }
-            k += 1;
+        let name = block.text(c"layer");
+        let layer = if name.is_empty() { c"cad" } else { name };
+        if !item_visible(drawing, c"cadBlocks", block, layer, false) {
+            continue;
         }
+        let mut canvas = unsafe { PlanCanvas::for_owner(d, block, None) };
+        pass.draw_row(&mut canvas, c"cadBlocks", block);
     }
-    {
-        let drawing = PlanRef::from_raw(plan());
-        let lib = PlanRef::from_raw(scene_library().data);
-        let graph = FaceView::from_raw(app().faces.as_ptr());
-        let tags = drawing.field(c"roomTags");
-        for (i, room) in graph.rooms().iter().enumerate() {
-            let tag = tags.resolve_child(room.tag);
-            if room_platform_kind(lib, drawing, tag).is_none()
-                || !item_visible(drawing, c"roomTags", tag, c"decks", false)
+    let tags = drawing.field(c"roomTags");
+    for (index, room) in faces.rooms().iter().enumerate() {
+        let tag = tags.resolve_child(room.tag);
+        if room_platform_kind(lib, drawing, tag).is_none()
+            || !item_visible(drawing, c"roomTags", tag, c"decks", false)
+        {
+            continue;
+        }
+        // SAFETY: resolve_child validated the cached tag against this plan.
+        let mut canvas = unsafe { PlanCanvas::for_owner(d, tag, None) };
+        let deck = deck_shape(lib, drawing, tag, Some(faces), index as i32, false);
+        deck_plan(&mut canvas, drawing, &deck);
+    }
+    // Preserve drawing order for hits, printed output and exports.
+    for (group, fallback) in [
+        (c"decks", c"decks"),
+        (c"roofPlanes", c"roof"),
+        (c"beams", c"beams"),
+        (c"mepRuns", c"plumbing"),
+        (c"stairs", c"stairs"),
+        (c"wires", c"electrical-wiring"),
+        (c"cadShapes", c"cad"),
+        (c"dimensions", c"dimensions"),
+        (c"annotations", c"text"),
+    ] {
+        let rows = drawing.field(group);
+        match group.to_bytes() {
+            b"stairs" if !d.dc.is_null() && level_index > 0 => {
+                let mut canvas = unsafe { PlanCanvas::for_owner(d, PlanRef::empty(), None) };
+                lower_stairs(&mut canvas, lib, drawing, level_index, faces);
+            }
+            b"roofPlanes" => {
+                // SAFETY: roof outlines belong to this floor and pass.
+                unsafe { roof_plan(d, rows.as_ptr().cast_mut()) };
+                continue;
+            }
+            b"mepRuns" => {
+                let tees = if !d.dc.is_null() {
+                    run_connections(lib, drawing, Some(level), PlanRef::empty()).0
+                } else {
+                    Vec::new()
+                };
+                for pipes in [false, true] {
+                    for (index, item) in rows.children().enumerate() {
+                        let info = run_definition(lib, item);
+                        if !item.is(c"levelId", level)
+                            || info.is(c"family", c"pipe") != pipes
+                            || !item_visible(drawing, group, item, info.text(c"layer"), false)
+                        {
+                            continue;
+                        }
+                        let mut canvas = unsafe { PlanCanvas::for_owner(d, item, None) };
+                        let shape = i32::from(tees.get(index).copied().unwrap_or_default());
+                        run_plan(&mut canvas, lib, drawing, item, shape, false);
+                    }
+                }
+                continue;
+            }
+            _ => {}
+        }
+        for item in rows.children() {
+            if !item.is(c"levelId", level)
+                && !(group == c"annotations" && item.is(c"kind", c"north"))
             {
                 continue;
             }
-            owner(d, tag.as_ptr().cast_mut());
-            let deck = deck_shape(lib, drawing, tag, Some(graph), i as i32, false);
-            deck_plan(&mut PlanCanvas::bind(&mut *d), drawing, &deck);
-        }
-    }
-    let mut sets: [*mut i8; 9] = [
-        c"decks".as_ptr().cast_mut(),
-        c"roofPlanes".as_ptr().cast_mut(),
-        c"beams".as_ptr().cast_mut(),
-        c"mepRuns".as_ptr().cast_mut(),
-        c"stairs".as_ptr().cast_mut(),
-        c"wires".as_ptr().cast_mut(),
-        c"cadShapes".as_ptr().cast_mut(),
-        c"dimensions".as_ptr().cast_mut(),
-        c"annotations".as_ptr().cast_mut(),
-    ];
-    let mut layers: [*mut i8; 9] = [
-        c"decks".as_ptr().cast_mut(),
-        c"roof".as_ptr().cast_mut(),
-        c"beams".as_ptr().cast_mut(),
-        c"plumbing".as_ptr().cast_mut(),
-        c"stairs".as_ptr().cast_mut(),
-        c"electrical-wiring".as_ptr().cast_mut(),
-        c"cad".as_ptr().cast_mut(),
-        c"dimensions".as_ptr().cast_mut(),
-        c"text".as_ptr().cast_mut(),
-    ];
-    {
-        let mut k: i32 = 0;
-        'cycle4: while (k < ((size_of::<[*mut i8; 9]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let arr: *mut Json = get(plan(), sets[k as usize]);
-                if k == 4 {
-                    if !(*d).dc.is_null() && app().level.get() > 0 {
-                        owner(d, null_mut());
-                        lower_stairs(
-                            &mut PlanCanvas::bind(&mut *d),
-                            PlanRef::from_raw(scene_library().data),
-                            PlanRef::from_raw(plan()),
-                            app().level.get(),
-                            FaceView::from_raw(app().faces.as_ptr()),
-                        );
-                    }
-                }
-                if k == 1 {
-                    roof_plan(d, arr);
-                    {
-                        k += 1;
-                        continue 'cycle4;
-                    }
-                }
-                if k == 3 {
-                    let drawing = PlanRef::from_raw(plan());
-                    let lib = PlanRef::from_raw(scene_library().data);
-                    let level = drawing.field(c"levels").at(app().level.get()).id();
-                    let tees = if !(*d).dc.is_null() {
-                        run_connections(lib, drawing, Some(level), PlanRef::empty()).0
-                    } else {
-                        Vec::new()
-                    };
-                    for pipes in [false, true] {
-                        for (index, item) in drawing.field(c"mepRuns").children().enumerate() {
-                            let info = run_definition(lib, item);
-                            if !item.is(c"levelId", level)
-                                || info.is(c"family", c"pipe") != pipes
-                                || !item_visible(
-                                    drawing,
-                                    c"mepRuns",
-                                    item,
-                                    info.text(c"layer"),
-                                    false,
-                                )
-                            {
-                                continue;
-                            }
-                            owner(d, item.as_ptr().cast_mut());
-                            let shape = i32::from(tees.get(index).copied().unwrap_or_default());
-                            run_plan(
-                                &mut PlanCanvas::bind(&mut *d),
-                                lib,
-                                drawing,
-                                item,
-                                shape,
-                                false,
-                            );
-                        }
-                    }
-                    k += 1;
-                    continue 'cycle4;
-                }
-                {
-                    let mut i: i32 = 0;
-                    'cycle7: while i < count(arr) {
-                        {
-                            let o: *mut Json = at(arr, i);
-                            if !here(o)
-                                && !(k == 8
-                                    && (is(
-                                        o,
-                                        c"kind".as_ptr().cast_mut(),
-                                        c"north".as_ptr().cast_mut(),
-                                    ) as i32)
-                                        != 0)
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle7;
-                                }
-                            }
-                            let layer: *mut i8 =
-                                if (*text(o, c"layer".as_ptr().cast_mut()) as i32) != 0 {
-                                    text(o, c"layer".as_ptr().cast_mut())
-                                } else {
-                                    (if !get(o, c"dxfLayer".as_ptr().cast_mut()).is_null() {
-                                        c"cad-import".as_ptr().cast_mut()
-                                    } else {
-                                        (if k == 8 {
-                                            annotation_layer(
-                                                PlanRef::from_raw(app().lib.get().data),
-                                                PlanRef::from_raw(o),
-                                            )
-                                            .as_ptr()
-                                            .cast_mut()
-                                        } else {
-                                            (if k == 7 {
-                                                dim_layer(plan(), o)
-                                            } else {
-                                                (if k == 6
-                                                    && (flag(o, c"construction".as_ptr().cast_mut())
-                                                        as i32)
-                                                        != 0
-                                                {
-                                                    c"cad-construction".as_ptr().cast_mut()
-                                                } else {
-                                                    layers[k as usize]
-                                                })
-                                            })
-                                        })
-                                    })
-                                };
-                            if !object_visible(plan(), o, layer, false) {
-                                {
-                                    i += 1;
-                                    continue 'cycle7;
-                                }
-                            }
-                            owner_layer(d, o, (!layer.is_null()).then(|| CStr::from_ptr(layer)));
-                            if k == 0 {
-                                let drawing = PlanRef::from_raw(plan());
-                                let deck = deck_shape(
-                                    PlanRef::from_raw(scene_library().data),
-                                    drawing,
-                                    PlanRef::from_raw(o),
-                                    None,
-                                    -1,
-                                    false,
-                                );
-                                deck_plan(&mut PlanCanvas::bind(&mut *d), drawing, &deck);
-                                {
-                                    i += 1;
-                                    continue 'cycle7;
-                                }
-                            }
-                            if k == 2 {
-                                beam_plan(
-                                    &mut PlanCanvas::bind(&mut *d),
-                                    PlanRef::from_raw(o),
-                                    false,
-                                );
-                            } else if k == 4 {
-                                stair_plan(d, o, false);
-                            } else if k == 5 {
-                                connection_plan(d, o);
-                            } else if k == 7 {
-                                dim_plan(d, o, false);
-                            } else {
-                                let preview: *mut Json =
-                                    if !(*d).dc.is_null() && !app().printing.get() {
-                                        cad_stretch_preview(o)
-                                    } else {
-                                        null_mut::<Json>()
-                                    };
-                                if k == 8 {
-                                    annotation_plan(
-                                        d,
-                                        if !preview.is_null() { preview } else { o },
-                                        nums.view(),
-                                    );
-                                } else {
-                                    draw_cad_shape(
-                                        &mut PlanCanvas::bind(&mut *d),
-                                        PlanRef::from_raw(plan()),
-                                        PlanRef::from_raw(if !preview.is_null() {
-                                            preview
-                                        } else {
-                                            o
-                                        }),
-                                    );
-                                }
-                                drop(preview);
-                            }
-                        }
-                        i += 1;
-                    }
-                }
+            let layer = row_layer(desktop, drawing, item, group, fallback);
+            if !item_visible(drawing, group, item, layer, false) {
+                continue;
             }
-            k += 1;
+            // SAFETY: even when geometry is a preview, the stored row owns the hit.
+            let mut canvas = unsafe { PlanCanvas::for_owner(d, item, Some(layer)) };
+            pass.draw_row(&mut canvas, group, item);
         }
     }
 }
@@ -10626,7 +10528,7 @@ unsafe fn draw_all(d: *mut Draw) {
     }
     foundation_plan(d);
     ceiling_guides(d);
-    linework(d);
+    linework(&mut *d);
     ceiling_lines(d);
     {
         let mut i: i32 = 0;
@@ -12912,11 +12814,18 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         || app().variant.get() == NOTE_LIST)
         && app().edit_mode.get() == 0
     {
-        if let Some(mut draft) = preview_annotation() {
+        if let Some(draft) = preview_annotation() {
             let mut numbers = json::Owned::empty_object();
             numbers.edit().set_number(draft.view().id(), 1.);
             d.selected = true;
-            annotation_plan(&raw mut d, draft.as_mut_ptr(), numbers.view());
+            annotation_plan(
+                &mut PlanCanvas::bind(&mut d),
+                PlanRef::from_raw(app().lib.get().data),
+                PlanRef::from_raw(plan()),
+                draft.view(),
+                numbers.view(),
+                FaceView::from_raw(app().faces.as_ptr()),
+            );
             d.selected = false;
         }
     }
@@ -13027,20 +12936,23 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         }
     }
     if app().variant.get() == CAD_INSERT_BLOCK {
-        let draft: *mut Json = copy(app().tool_options.get());
-        setpt(
-            draft,
-            c"at".as_ptr().cast_mut(),
-            if (app().snap_active.get() as i32) != 0 {
+        if let Some(mut draft) = PlanRef::from_raw(app().tool_options.get()).duplicate() {
+            let position = if app().snap_active.get() {
                 app().snapped.get()
             } else {
                 app().mouse.get()
-            },
-        );
-        d.selected = true;
-        draw_block(&raw mut d, draft);
-        d.selected = false;
-        drop(draft);
+            };
+            draft.edit().set_point(c"at", position);
+            d.selected = true;
+            draw_block(
+                &mut PlanCanvas::bind(&mut d),
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(app().lib.get().data),
+                PlanRef::from_raw(plan()),
+                draft.view(),
+            );
+            d.selected = false;
+        }
     }
     if option(app().prefs.get(), c"axesFloating".as_ptr().cast_mut(), true) {
         plan_axes(
@@ -13843,7 +13755,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 && movable_annotation(PlanRef::from_raw(plan()), app().sel.get()).is_some()
             {
                 let drawing = PlanRef::from_raw(plan());
-                if let Some(mut draft) = note_drag_preview(
+                if let Some(draft) = note_drag_preview(
                     drawing,
                     app().sel.get(),
                     app().handle.get(),
@@ -13853,7 +13765,14 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 ) {
                     let nums = annotation_numbers(drawing);
                     d.selected = true;
-                    annotation_plan(&raw mut d, draft.as_mut_ptr(), nums.view());
+                    annotation_plan(
+                        &mut PlanCanvas::bind(&mut d),
+                        PlanRef::from_raw(app().lib.get().data),
+                        drawing,
+                        draft.view(),
+                        nums.view(),
+                        FaceView::from_raw(app().faces.as_ptr()),
+                    );
                     d.selected = false;
                 }
             } else if stair_selected {
@@ -13920,7 +13839,13 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                         );
                     }
                     d.selected = true;
-                    draw_block(&mut d, draft.as_mut_ptr());
+                    draw_block(
+                        &mut PlanCanvas::bind(&mut d),
+                        library,
+                        PlanRef::from_raw(app().lib.get().data),
+                        drawing,
+                        draft.view(),
+                    );
                     d.selected = false;
                 }
             } else if cad_item {
@@ -14061,20 +13986,25 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     }
                 }
             } else if !app().drag_copy.get()
-                && !get(app().sel.get(), c"from".as_ptr().cast_mut()).is_null()
-                && !get(app().sel.get(), c"to".as_ptr().cast_mut()).is_null()
-                && strcmp(
-                    entity_group(plan(), app().sel.get()),
-                    c"wires".as_ptr().cast_mut(),
-                ) == 0
+                && selected_item.has(c"from")
+                && selected_item.has(c"to")
+                && entity_location(drawing, selected_item)
+                    .is_some_and(|(group, _)| group == c"wires")
             {
-                let draft: *mut Json = copy(app().sel.get());
-                if wire_bend(plan(), draft, b) {
+                if let (Some(bow), Some(mut draft)) = (
+                    wire_bow(library, drawing, selected_item, b),
+                    selected_item.duplicate(),
+                ) {
+                    draft.edit().set_number(c"bow", bow);
                     d.selected = true;
-                    connection_plan(&raw mut d, draft);
+                    connection_plan(
+                        &mut PlanCanvas::bind(&mut d),
+                        library,
+                        drawing,
+                        draft.view(),
+                    );
                     d.selected = false;
                 }
-                drop(draft);
             } else if !app().drag_copy.get()
                 && !app().drag_ctrl.get()
                 && (is(
