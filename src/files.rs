@@ -539,7 +539,6 @@ pub unsafe extern "C" fn select_path(save: bool, ext: *mut u16, filter: *mut u16
     }
 }
 
-// SAFETY: text must be null or NUL-terminated.
 fn title_part(text: &CStr) -> Vec<u16> {
     // Only the first 220 UTF-16 units can appear in a file name.
     let bytes = text.to_bytes();
@@ -562,28 +561,12 @@ fn trim_end(base: &mut Vec<u16>, limit: usize) {
     }
 }
 
-// SAFETY: out must hold a full path buffer, and suffix must be null or
-// NUL-terminated.
-unsafe fn finish_name(out: *mut u16, mut name: Vec<u16>, suffix: *const u16) {
-    if reserved_name(&name) {
-        name.insert(0, 95);
-    }
-    name.extend_from_slice(wide_units(suffix));
-    put_wide(out, DRAWING_PATH_UNITS, &name);
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn media_filename(name: *mut u16, title: *mut i8, extension: *mut u16) {
-    let title = if title.is_null() {
-        c""
-    } else {
-        CStr::from_ptr(title)
-    };
+pub(crate) fn media_name(title: &CStr, extension: &[u16]) -> Option<DrawingPath> {
     let mut base = title_part(title);
     base.truncate(220);
     if let Some(dot) = base.iter().rposition(|&ch| ch == 46) {
         let ext = &base[dot..];
-        if same_ascii(ext, &String::from_utf16_lossy(wide_units(extension)))
+        if same_ascii(ext, &String::from_utf16_lossy(extension))
             || same_ascii(ext, ".webm")
             || same_ascii(ext, ".mp4")
         {
@@ -599,7 +582,33 @@ pub unsafe extern "C" fn media_filename(name: *mut u16, title: *mut i8, extensio
     if base.is_empty() {
         base.extend("House walkthrough".encode_utf16());
     }
-    finish_name(name, base, extension);
+    if reserved_name(&base) {
+        base.insert(0, 95);
+    }
+    if extension.len() >= DRAWING_PATH_UNITS - base.len() {
+        return None;
+    }
+    base.extend_from_slice(extension);
+    DrawingPath::new(&base)
+}
+
+/// # Safety
+/// The output must have room for a complete native path. Inputs are null
+/// or terminated and need only be readable until the suggestion is copied.
+#[no_mangle]
+pub unsafe extern "C" fn media_filename(name: *mut u16, title: *mut i8, extension: *mut u16) {
+    if name.is_null() {
+        return;
+    }
+    let title = if title.is_null() {
+        c""
+    } else {
+        unsafe { CStr::from_ptr(title) }
+    };
+    let suggested = media_name(title, unsafe { wide_units(extension) }).unwrap_or_default();
+    unsafe {
+        put_wide(name, DRAWING_PATH_UNITS, suggested.units());
+    }
 }
 
 fn filename_part(input: &[u16], limit: usize) -> Vec<u16> {

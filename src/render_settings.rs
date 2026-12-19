@@ -3116,26 +3116,21 @@ unsafe fn export_dialog() {
         && !recording_active();
     drop(settings0);
     if picture_options(o, traced) {
-        let path: *mut u16 = file_buffer();
-        let title: *mut i8 = text(app().lens.get(), c"name".as_ptr().cast_mut());
-        if ((choose_picture_path(
-            path,
-            o,
-            if (*title as i32) != 0 {
-                title
-            } else {
-                c"3D View".as_ptr().cast_mut()
-            },
-            null_mut::<i8>(),
-        ) as i32)
-            != 0
-            && !export_picture(path, o, traced))
-        {
-            notice(wide_ptr!(
-                "Could not save the picture. Check the file location and image size."
-            ));
+        let title = PlanRef::from_raw(app().lens.get()).text(c"name");
+        let title = if title.is_empty() { c"3D View" } else { title };
+        let request = PictureRequest::new(
+            &DrawingPath::current(&app()),
+            PlanRef::from_raw(o),
+            Some(title),
+            c"",
+        );
+        if let Some(path) = request.and_then(|request| request.choose()) {
+            if !export_picture(path.as_ptr(), o, traced) {
+                notice(wide_ptr!(
+                    "Could not save the picture. Check the file location and image size."
+                ));
+            }
         }
-        free(path as *mut c_void);
     }
     drop(o);
 }

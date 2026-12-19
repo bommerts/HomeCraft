@@ -2229,39 +2229,54 @@ unsafe fn show_schedule(h: *mut c_void, e: *mut ScheduleDialog) {
     InvalidateRect(view, null_mut::<tagRECT>(), 1);
 }
 
-unsafe fn export_schedule(h: *mut c_void, table: *mut Json) {
-    let path: *mut u16 = file_buffer();
-    wide(path, 1024, text(table, c"title".as_ptr().cast_mut()));
-    {
-        let mut p: *mut u16 = path;
-        while (*p) != 0 {
-            if !wcschr(wide_ptr!("\\/:*?\"<>|"), *p).is_null() {
-                (*p) = 32u16;
-            }
-            p = p.add(1);
+fn schedule_filename(title: &CStr) -> Vec<u16> {
+    let mut name = [0; 1024];
+    write_wide(&mut name, title);
+    let mut file = wide_content(&name).to_vec();
+    for unit in &mut file {
+        if *unit < 128 && br#"\/:*?"<>|"#.contains(&(*unit as u8)) {
+            *unit = 32;
         }
     }
-    wcscat(path, wide_ptr!(".csv"));
-    if !select_file(
-        path,
-        true,
-        wide_ptr!("csv"),
-        wide_ptr!("CSV files (*.csv)\0*.csv\0"),
-    ) {
-        free(path as *mut c_void);
+    file.extend(".csv".encode_utf16());
+    file
+}
+
+#[test]
+fn schedule_name_keeps_room_for_the_extension() {
+    let long = CString::new("a".repeat(1023)).unwrap();
+    assert_eq!(schedule_filename(&long).len(), 1027);
+    assert_eq!(
+        String::from_utf16(&schedule_filename(c"House: A/B")).unwrap(),
+        "House  A B.csv"
+    );
+}
+
+unsafe fn export_schedule(h: *mut c_void, table: *mut Json) {
+    // The grid can be replaced or closed while the save dialog runs.
+    let Some(snapshot) = (unsafe { PlanRef::from_raw(table) }).duplicate() else {
         return;
-    }
-    let mut out: FileOutput = FileOutput::default();
-    let f: *mut c_void = begin_output(&raw mut out, path);
-    let ok: bool = !f.is_null() && (end_output(&raw mut out, schedule_csv(f, table)) as i32) != 0;
-    free(path as *mut c_void);
+    };
+    let name = schedule_filename(snapshot.view().text(c"title"));
+    // SAFETY: the request owns the filename. No window fields are borrowed.
+    let Some(path) = (unsafe { choose_file(&name, true, "csv", "CSV files (*.csv)\0*.csv\0") })
+    else {
+        return;
+    };
+    let ok = StagedFile::create(&path).is_some_and(|file| {
+        // SAFETY: the file and snapshot both outlive this synchronous write.
+        let written = unsafe { schedule_csv(file.stream(), snapshot.as_ptr().cast_mut()) };
+        file.finish(written)
+    });
     if !ok {
-        native_prompt(
-            h,
-            wide_ptr!("Could not write the complete schedule."),
-            wide_ptr!("Schedules"),
-            48u32,
-        );
+        unsafe {
+            native_prompt(
+                h,
+                wide_ptr!("Could not write the complete schedule."),
+                wide_ptr!("Schedules"),
+                48,
+            );
+        }
     }
 }
 

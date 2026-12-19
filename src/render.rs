@@ -2053,11 +2053,11 @@ unsafe fn draw_sequence(job: &mut Job) -> bool {
     };
     let mut stream = if movie {
         let Some(encoder) = Encoder::open(
-            job.path.as_ptr(),
+            &job.path,
             width,
             height,
             job.fps,
-            text(opt, c"quality".as_ptr().cast_mut()),
+            PlanRef::from_raw(opt).text(c"quality"),
         ) else {
             return false;
         };
@@ -3923,55 +3923,49 @@ pub unsafe extern "C" fn media_command(mut cmd: i32) {
         }
         cmd = WALK_FILE;
     }
-    let video: bool = cmd == WALK_FILE || cmd == ORBIT_FILE;
-    let pan: bool = cmd == PANORAMA_FILE;
-    let opt: *mut Json = node(OBJECT);
-    let path: *mut u16 = file_buffer();
-    if video {
-        let mut name: [i8; 1024] = [0; 1024];
-        video_title(
-            &raw mut name as *mut i8,
-            ((size_of::<[i8; 1024]>() / size_of::<i8>()) as i32),
-            cmd == ORBIT_FILE,
-        );
-        if (video_options(opt, cmd) as i32) != 0
-            && (video_path(
-                path,
-                opt,
-                if (*text(walk, c"name".as_ptr().cast_mut()) as i32) != 0 {
-                    text(walk, c"name".as_ptr().cast_mut())
-                } else {
-                    (&raw mut name as *mut i8)
-                },
-            ) as i32)
-                != 0
-            && !render_media(path, cmd, opt, walk)
-        {
-            notice(wide_ptr!("Could not save the video. Check the Windows encoder, file location and path. Videos are limited to 5 minutes or 512 MB."));
+    // SAFETY: choose_path returns a detached copy, independent of switches
+    // to another editor view during the two modal prompts.
+    let walk = Owned::take_root(walk);
+    let mut options = Owned::empty_object();
+    if cmd == WALK_FILE || cmd == ORBIT_FILE {
+        let mut title = clip_title(&DrawingPath::current(&app()), cmd == ORBIT_FILE);
+        if let Some(route) = &walk {
+            let name = route.view().text(c"name");
+            if !name.is_empty() {
+                title = name.to_owned();
+            }
+        }
+        if !video_options(options.as_mut_ptr(), cmd) {
+            return;
+        }
+        if let Some(file) = choose_video(options.view().is(c"format", c"webm"), &title) {
+            let route = walk
+                .as_ref()
+                .map_or(null_mut(), |owner| owner.as_ptr().cast_mut());
+            if !render_media(file.as_ptr(), cmd, options.as_mut_ptr(), route) {
+                notice(wide_ptr!("Could not save the video. Check the Windows encoder, file location and path. Videos are limited to 5 minutes or 512 MB."));
+            }
         }
     } else {
-        if ((still_options(opt, pan) as i32) != 0
-            && (choose_picture_path(
-                path,
-                opt,
-                null_mut::<i8>(),
-                if (pan as i32) != 0 {
-                    c"Panorama".as_ptr().cast_mut()
-                } else {
-                    c"Path Traced Image".as_ptr().cast_mut()
-                },
-            ) as i32)
-                != 0
-            && !render_media(path, cmd, opt, null_mut::<Json>()))
-        {
-            notice(wide_ptr!(
-                "Could not save the image. Check the file location, model size and settings."
-            ));
+        let pan = cmd == PANORAMA_FILE;
+        if !still_options(options.as_mut_ptr(), pan) {
+            return;
+        }
+        let suffix = if pan {
+            c"Panorama"
+        } else {
+            c"Path Traced Image"
+        };
+        let request =
+            PictureRequest::new(&DrawingPath::current(&app()), options.view(), None, suffix);
+        if let Some(file) = request.and_then(|request| request.choose()) {
+            if !render_media(file.as_ptr(), cmd, options.as_mut_ptr(), null_mut()) {
+                notice(wide_ptr!(
+                    "Could not save the image. Check the file location, model size and settings."
+                ));
+            }
         }
     }
-    free(path as *mut c_void);
-    drop(opt);
-    drop(walk);
 }
 
 #[cfg(test)]

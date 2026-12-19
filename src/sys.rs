@@ -3475,6 +3475,22 @@ pub(crate) struct ComApartment {
 }
 
 impl ComApartment {
+    /// A caller in a pre-existing STA can still use Media Foundation.
+    /// Only uninitialize an apartment when this call acquired a reference.
+    pub(crate) fn multithreaded() -> Option<Self> {
+        const RPC_E_CHANGED_MODE: i32 = 0x80010106_u32 as i32;
+        // SAFETY: the reserved parameter is null and the owner cannot move
+        // to another thread between initialization and cleanup.
+        let status = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED as u32) };
+        if status < 0 && status != RPC_E_CHANGED_MODE {
+            return None;
+        }
+        Some(Self {
+            initialized: status >= 0,
+            thread: std::marker::PhantomData,
+        })
+    }
+
     pub(crate) fn single_threaded() -> Self {
         // SAFETY: the reserved parameter is null. Calls and cleanup are
         // paired by this non-transferable owner.

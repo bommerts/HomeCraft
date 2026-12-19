@@ -1,83 +1,567 @@
 use crate::gl::{self, fixed::*};
 use crate::*;
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct Movie {
-    pub path: [u16; 32768],
-    pub temp: [u16; 32768],
-    pub writer: *mut IMFSinkWriter,
-    pub webm: *mut WebM,
-    pub stream: *mut IMFByteStream,
-    pub track: u32,
-    pub width: i32,
-    pub height: i32,
-    pub fps: i32,
-    pub frame: i32,
-    pub startup: bool,
-    pub com: bool,
-    pub created: bool,
+use std::cell::{Cell, RefCell};
+use std::ffi::{CStr, CString};
+use std::mem::MaybeUninit;
+use std::ptr::NonNull;
+use std::rc::Rc;
+
+const CLIP_BYTES: u64 = 512 * 1024 * 1024;
+const FRAME_LIMIT: i32 = 18_000;
+
+#[derive(Clone, Copy)]
+struct VideoFormat {
+    width: i32,
+    height: i32,
+    fps: i32,
+    bitrate: u32,
 }
-unsafe fn media_format(type_: *mut IMFMediaType, m: *mut Movie, codec: *const _GUID) -> bool {
-    return (((*(*type_).lpVtbl).SetGUID)(
-        type_,
-        &raw const MF_MT_MAJOR_TYPE,
-        &raw const MFMediaType_Video,
-    ) >= 0
-        && ((*(*type_).lpVtbl).SetGUID)(type_, &raw const MF_MT_SUBTYPE, codec) >= 0
-        && ((*(*type_).lpVtbl).SetUINT32)(
-            type_,
-            &raw const MF_MT_INTERLACE_MODE,
-            MFVideoInterlace_Progressive as u32,
-        ) >= 0
-        && ((*(*type_).lpVtbl).SetUINT64)(
-            type_,
-            &raw const MF_MT_FRAME_SIZE,
-            ((((*m).width as u64) << 32) | (((*m).height as u32) as u64)),
-        ) >= 0
-        && ((*(*type_).lpVtbl).SetUINT64)(
-            type_,
-            &raw const MF_MT_FRAME_RATE,
-            ((((*m).fps as u64) << 32) | 1u64),
-        ) >= 0
-        && ((*(*type_).lpVtbl).SetUINT64)(
-            type_,
-            &raw const MF_MT_PIXEL_ASPECT_RATIO,
-            4294967297u64,
-        ) >= 0);
+
+fn bitrate(width: i32, height: i32, fps: i32, quality: &CStr) -> u32 {
+    let bpp = match quality.to_bytes() {
+        b"low" => 0.04,
+        b"medium" => 0.07,
+        b"max" => 0.18,
+        _ => 0.11,
+    };
+    let rate = f64::from(width) * f64::from(height) * f64::from(fps) * bpp;
+    clamp(rate, 1_000_000., 80_000_000.).round() as u32
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn video_bitrate(w: i32, h: i32, fps: i32, quality: *mut i8) -> u32 {
-    let key: *mut i8 = if !quality.is_null() {
-        quality
+    // SAFETY: quality is optional terminated text, used only during this read.
+    let quality = if quality.is_null() {
+        c""
     } else {
-        c"".as_ptr().cast_mut()
+        unsafe { CStr::from_ptr(quality) }
     };
-    let bpp: f64 = if strcmp(key, c"low".as_ptr().cast_mut()) == 0 {
-        0.04f64
-    } else {
-        (if strcmp(key, c"medium".as_ptr().cast_mut()) == 0 {
-            0.07f64
-        } else {
-            (if strcmp(key, c"max".as_ptr().cast_mut()) == 0 {
-                0.18f64
-            } else {
-                0.11f64
-            })
+    bitrate(w, h, fps, quality)
+}
+
+enum Codec {
+    Nv12,
+    Vp9,
+    H264,
+}
+
+impl VideoFormat {
+    fn new(width: i32, height: i32, fps: i32, quality: &CStr) -> Option<Self> {
+        if !(64..=4096).contains(&width)
+            || !(64..=4096).contains(&height)
+            || (width | height) & 1 != 0
+            || width * height > 4096 * 2304
+            || !(1..=60).contains(&fps)
+        {
+            return None;
+        }
+        Some(Self {
+            width,
+            height,
+            fps,
+            bitrate: bitrate(width, height, fps, quality),
         })
-    };
-    return round(clamp(
-        (w as f64) * (h as f64) * (fps as f64) * bpp,
-        1000000.0f64,
-        80000000.0f64,
-    )) as u32;
+    }
+
+    fn pixels(self) -> usize {
+        self.width as usize * self.height as usize
+    }
+
+    fn time(self, frame: i32) -> i64 {
+        i64::from(frame) * 10_000_000 / i64::from(self.fps)
+    }
+
+    fn media_type(self, codec: Codec) -> Option<Com<IMFMediaType>> {
+        let mut raw = null_mut();
+        // SAFETY: Media Foundation is active on this thread. A successful
+        // creation transfers one reference, released on every error path.
+        let media = unsafe {
+            if MFCreateMediaType(&mut raw) < 0 {
+                return None;
+            }
+            Com::from_raw(raw)?
+        };
+        let size = (self.width as u64) << 32 | self.height as u64;
+        let rate = (self.fps as u64) << 32 | 1;
+        let subtype = match codec {
+            Codec::Nv12 => &raw const MFVideoFormat_NV12,
+            Codec::Vp9 => &raw const MFVideoFormat_VP90,
+            Codec::H264 => &raw const MFVideoFormat_H264,
+        };
+        // SAFETY: media owns this interface. The attribute keys and codec
+        // identifiers are static Windows GUIDs. Ratios have nonzero denominators.
+        let ok = unsafe {
+            let api = &*(*raw).lpVtbl;
+            (api.SetGUID)(
+                raw,
+                &raw const MF_MT_MAJOR_TYPE,
+                &raw const MFMediaType_Video,
+            ) >= 0
+                && (api.SetGUID)(raw, &raw const MF_MT_SUBTYPE, subtype) >= 0
+                && (api.SetUINT32)(
+                    raw,
+                    &raw const MF_MT_INTERLACE_MODE,
+                    MFVideoInterlace_Progressive as u32,
+                ) >= 0
+                && (api.SetUINT64)(raw, &raw const MF_MT_FRAME_SIZE, size) >= 0
+                && (api.SetUINT64)(raw, &raw const MF_MT_FRAME_RATE, rate) >= 0
+                && (api.SetUINT64)(raw, &raw const MF_MT_PIXEL_ASPECT_RATIO, 1u64 << 32 | 1) >= 0
+                && (matches!(codec, Codec::Nv12)
+                    || (api.SetUINT32)(raw, &raw const MF_MT_AVG_BITRATE, self.bitrate) >= 0)
+        };
+        ok.then_some(media)
+    }
 }
 
-unsafe fn webm_name(name: *mut u16) -> bool {
-    let ext: *mut u16 = wcsrchr(name, 46u16);
-    return !ext.is_null() && _wcsicmp(ext, wide_ptr!(".webm")) == 0;
+pub(crate) struct VideoRuntime {
+    _apartment: ComApartment,
 }
 
+impl VideoRuntime {
+    pub(crate) fn start() -> Option<Self> {
+        let apartment = ComApartment::multithreaded()?;
+        // SAFETY: this thread has a usable COM apartment. Only a successful
+        // startup acquires the matching shutdown obligation.
+        if unsafe { MFStartup((2 << 16) | 112, 0) } < 0 {
+            return None;
+        }
+        Some(Self {
+            _apartment: apartment,
+        })
+    }
+}
+
+impl Drop for VideoRuntime {
+    fn drop(&mut self) {
+        // SAFETY: released on the creating thread before the apartment.
+        unsafe {
+            MFShutdown();
+        }
+    }
+}
+
+struct VideoTarget {
+    final_path: DrawingPath,
+    temp: DrawingPath,
+    created: bool,
+}
+
+impl VideoTarget {
+    fn new(path: &DrawingPath) -> Option<Self> {
+        if path.is_empty() || path.units().len() > 32720 {
+            return None;
+        }
+        let mut units = staged_path(path)?.units().to_vec();
+        units.extend(
+            if path.has_extension(".webm") {
+                ".webm"
+            } else {
+                ".mp4"
+            }
+            .encode_utf16(),
+        );
+        Some(Self {
+            final_path: path.clone(),
+            temp: DrawingPath::new(&units)?,
+            created: false,
+        })
+    }
+
+    fn publish(mut self) -> bool {
+        if !self.created {
+            return false;
+        }
+        let mut data = _WIN32_FILE_ATTRIBUTE_DATA::default();
+        // SAFETY: the stream has closed. Both names are owned and terminated.
+        let moved = unsafe {
+            GetFileAttributesExW(
+                self.temp.as_ptr(),
+                GetFileExInfoStandard,
+                (&raw mut data).cast(),
+            ) != 0
+                && data.nFileSizeHigh == 0
+                && (1..=CLIP_BYTES).contains(&u64::from(data.nFileSizeLow))
+                && MoveFileExW(self.temp.as_ptr(), self.final_path.as_ptr(), 1 | 8) != 0
+        };
+        if moved {
+            self.created = false;
+        }
+        moved
+    }
+}
+
+impl Drop for VideoTarget {
+    fn drop(&mut self) {
+        if self.created {
+            // SAFETY: only delete a temporary file we created exclusively.
+            unsafe {
+                DeleteFileW(self.temp.as_ptr());
+            }
+        }
+    }
+}
+
+struct VideoStream {
+    object: Com<IMFByteStream>,
+    open: bool,
+}
+
+impl VideoStream {
+    fn create(target: &mut VideoTarget) -> Option<Self> {
+        let mut raw = null_mut();
+        // SAFETY: the temporary name remains live. Never take ownership of
+        // an existing file or attempt to remove it after a failed open.
+        unsafe {
+            if MFCreateFile(
+                MF_ACCESSMODE_READWRITE,
+                MF_OPENMODE_FAIL_IF_EXIST,
+                MF_FILEFLAGS_NONE,
+                target.temp.as_ptr(),
+                &mut raw,
+            ) < 0
+            {
+                return None;
+            }
+            target.created = true;
+            Some(Self {
+                object: Com::from_raw(raw)?,
+                open: true,
+            })
+        }
+    }
+
+    fn length(&self) -> Result<u64, i32> {
+        let stream = self.object.ptr();
+        let mut bytes = 0;
+        // SAFETY: the stream owns its COM reference until after this call.
+        let status = unsafe { ((*(*stream).lpVtbl).GetLength)(stream, &mut bytes) };
+        if status >= 0 {
+            Ok(bytes)
+        } else {
+            Err(status)
+        }
+    }
+
+    fn finish(&mut self, via_sink_writer: bool) -> bool {
+        const MF_E_INVALIDREQUEST: i32 = 0xc00d36b2u32 as i32;
+        const MF_E_SHUTDOWN: i32 = 0xc00d3e85u32 as i32;
+        // Finalizing and releasing the MP4 sink can already shut down the
+        // byte stream. WebM writes to it directly and still requires Close.
+        if via_sink_writer && matches!(self.length(), Err(MF_E_INVALIDREQUEST | MF_E_SHUTDOWN)) {
+            self.open = false;
+            return true;
+        }
+        self.close()
+    }
+
+    fn close(&mut self) -> bool {
+        if !std::mem::take(&mut self.open) {
+            return true;
+        }
+        let stream = self.object.ptr();
+        // SAFETY: close once, then release the owned interface reference.
+        unsafe { ((*(*stream).lpVtbl).Close)(stream) >= 0 }
+    }
+}
+
+impl Drop for VideoStream {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+enum VideoSink {
+    WebM(Option<NonNull<WebM>>),
+    H264 {
+        writer: Com<IMFSinkWriter>,
+        track: u32,
+    },
+}
+
+impl VideoSink {
+    /// # Safety
+    /// Keep the byte stream and its Media Foundation session live until the
+    /// sink has finished or been dropped. WebM borrows the stream directly.
+    unsafe fn create(
+        target: &VideoTarget,
+        file: &VideoStream,
+        format: VideoFormat,
+    ) -> Option<Self> {
+        let webm = target.final_path.has_extension(".webm");
+        let output = format.media_type(if webm { Codec::Vp9 } else { Codec::H264 })?;
+        let input = format.media_type(Codec::Nv12)?;
+        let stream = file.object.ptr();
+        if webm {
+            // SAFETY: all interfaces stay live through initialization.
+            let handle = unsafe {
+                webm_begin(
+                    stream,
+                    input.ptr(),
+                    output.ptr(),
+                    format.width,
+                    format.height,
+                    format.fps,
+                )
+            };
+            return Some(Self::WebM(Some(NonNull::new(handle)?)));
+        }
+        let mut raw = null_mut();
+        let mut track = 0;
+        // SAFETY: the maker transfers its reference to writer. The two media
+        // types and the output path stay live through BeginWriting.
+        unsafe {
+            if MFCreateSinkWriterFromURL(target.temp.as_ptr(), stream, null_mut(), &mut raw) < 0 {
+                return None;
+            }
+            let writer = Com::from_raw(raw)?;
+            let api = &*(*raw).lpVtbl;
+            if (api.AddStream)(raw, output.ptr(), &mut track) < 0
+                || (api.SetInputMediaType)(raw, track, input.ptr(), null_mut()) < 0
+                || (api.BeginWriting)(raw) < 0
+            {
+                return None;
+            }
+            Some(Self::H264 { writer, track })
+        }
+    }
+
+    fn submit(&mut self, sample: &Com<IMFSample>) -> bool {
+        // SAFETY: the active sink and sample are owned by this call's thread.
+        unsafe {
+            match self {
+                Self::WebM(Some(handle)) => webm_push(handle.as_ptr(), sample.ptr()),
+                Self::WebM(None) => false,
+                Self::H264 { writer, track } => {
+                    let raw = writer.ptr();
+                    ((*(*raw).lpVtbl).WriteSample)(raw, *track, sample.ptr()) >= 0
+                }
+            }
+        }
+    }
+
+    fn finalize(mut self) -> bool {
+        // SAFETY: a completed sink is consumed. Taking the WebM handle
+        // before calling out also prevents cancellation from running twice.
+        unsafe {
+            match &mut self {
+                Self::WebM(handle) => handle.take().is_some_and(|m| webm_end(m.as_ptr(), true)),
+                Self::H264 { writer, .. } => {
+                    let raw = writer.ptr();
+                    ((*(*raw).lpVtbl).Finalize)(raw) >= 0
+                }
+            }
+        }
+    }
+}
+
+impl Drop for VideoSink {
+    fn drop(&mut self) {
+        if let Self::WebM(Some(handle)) = self {
+            // SAFETY: not finalized. The stream still exists on this thread.
+            unsafe {
+                webm_end(handle.as_ptr(), false);
+            }
+        }
+    }
+}
+
+/// The memory returned by Lock is uninitialized. Never publish a length
+/// unless the complete NV12 frame was written and the lock was released.
+struct FrameLock<'a> {
+    buffer: &'a mut Com<IMFMediaBuffer>,
+    bytes: &'a mut [MaybeUninit<u8>],
+    locked: bool,
+}
+
+impl<'a> FrameLock<'a> {
+    fn new(buffer: &'a mut Com<IMFMediaBuffer>, size: u32) -> Option<Self> {
+        let raw = buffer.ptr();
+        let mut dst = null_mut();
+        let mut capacity = 0;
+        // SAFETY: the private buffer is not yet attached to a sample. The
+        // COM contract grants access to capacity bytes up to Unlock.
+        unsafe {
+            if ((*(*raw).lpVtbl).Lock)(raw, &mut dst, &mut capacity, null_mut()) < 0 {
+                return None;
+            }
+            if dst.is_null() || capacity < size {
+                ((*(*raw).lpVtbl).Unlock)(raw);
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts_mut(dst.cast(), size as usize);
+            Some(Self {
+                buffer,
+                bytes,
+                locked: true,
+            })
+        }
+    }
+
+    fn unlock(&mut self) -> bool {
+        if !self.locked {
+            return true;
+        }
+        self.locked = false;
+        self.bytes = &mut [];
+        let raw = self.buffer.ptr();
+        // SAFETY: this owner acquired the outstanding lock on raw.
+        unsafe { ((*(*raw).lpVtbl).Unlock)(raw) >= 0 }
+    }
+
+    fn convert(mut self, pixels: &[u32], format: VideoFormat) -> bool {
+        let size = self.bytes.len() as u32;
+        if !nv12(
+            self.bytes,
+            pixels,
+            format.width as usize,
+            format.height as usize,
+        ) || !self.unlock()
+        {
+            return false;
+        }
+        let raw = self.buffer.ptr();
+        // SAFETY: nv12 initialized every byte and no mapped slice remains.
+        unsafe { ((*(*raw).lpVtbl).SetCurrentLength)(raw, size) >= 0 }
+    }
+}
+
+impl Drop for FrameLock<'_> {
+    fn drop(&mut self) {
+        self.unlock();
+    }
+}
+
+/// Field order also governs cancellation. Drop the sink before the stream,
+/// close both before shutdown, and only then remove an unpublished file.
+pub(crate) struct Encoder {
+    sink: VideoSink,
+    stream: VideoStream,
+    runtime: VideoRuntime,
+    target: VideoTarget,
+    format: VideoFormat,
+    frames: i32,
+}
+
+impl Encoder {
+    pub(crate) fn open(
+        path: &DrawingPath,
+        width: i32,
+        height: i32,
+        fps: i32,
+        quality: &CStr,
+    ) -> Option<Self> {
+        let format = VideoFormat::new(width, height, fps, quality)?;
+        let mut target = VideoTarget::new(path)?;
+        let runtime = VideoRuntime::start()?;
+        let stream = VideoStream::create(&mut target)?;
+        // SAFETY: both stream and runtime move into this owner. Their COM
+        // addresses are stable, and neither can be dropped ahead of the sink.
+        let sink = unsafe { VideoSink::create(&target, &stream, format)? };
+        Some(Self {
+            sink,
+            stream,
+            runtime,
+            target,
+            format,
+            frames: 0,
+        })
+    }
+
+    fn sample(&self, pixels: &[u32]) -> Option<Com<IMFSample>> {
+        let size = (self.format.pixels() * 3 / 2) as u32;
+        let mut raw = null_mut();
+        // SAFETY: runtime remains active. Each factory supplies a distinct
+        // reference, including on the paths that fail during setup.
+        let mut buffer = unsafe {
+            if MFCreateMemoryBuffer(size, &mut raw) < 0 {
+                return None;
+            }
+            Com::from_raw(raw)?
+        };
+        if !FrameLock::new(&mut buffer, size)?.convert(pixels, self.format) {
+            return None;
+        }
+        let start = self.format.time(self.frames);
+        let duration = self.format.time(self.frames + 1) - start;
+        let mut raw = null_mut();
+        // SAFETY: AddBuffer retains a reference. The original owned buffer
+        // and sample are released independently on failure.
+        unsafe {
+            if MFCreateSample(&mut raw) < 0 {
+                return None;
+            }
+            let sample = Com::from_raw(raw)?;
+            let api = &*(*raw).lpVtbl;
+            if (api.AddBuffer)(raw, buffer.ptr()) < 0
+                || (api.SetSampleTime)(raw, start) < 0
+                || (api.SetSampleDuration)(raw, duration) < 0
+            {
+                return None;
+            }
+            Some(sample)
+        }
+    }
+
+    pub(crate) fn write(&mut self, pixels: &[u32]) -> bool {
+        if pixels.len() != self.format.pixels()
+            || self.frames >= FRAME_LIMIT
+            || !self.stream.length().is_ok_and(|n| n < CLIP_BYTES)
+        {
+            return false;
+        }
+        let Some(sample) = self.sample(pixels) else {
+            return false;
+        };
+        if !self.sink.submit(&sample) {
+            return false;
+        }
+        self.frames += 1;
+        true
+    }
+
+    fn near_limit(&self) -> bool {
+        self.stream
+            .length()
+            .is_ok_and(|n| n >= CLIP_BYTES - 24 * 1024 * 1024)
+    }
+
+    pub(crate) fn finish(mut self, save: bool) -> bool {
+        if !save || self.frames == 0 {
+            return false;
+        }
+        let via_sink_writer = matches!(self.sink, VideoSink::H264 { .. });
+        let ok = self.sink.finalize();
+        let closed = ok && self.stream.finish(via_sink_writer);
+        std::mem::drop(self.stream);
+        std::mem::drop(self.runtime);
+        ok && closed && self.target.publish()
+    }
+}
+
+/// Opaque C handle. Native callers may return only handles opened on this
+/// thread. Their pointers are compared for identity and never dereferenced.
+pub struct Movie(RefCell<Option<Encoder>>);
+
+thread_local! {
+    static MOVIES: RefCell<Vec<Rc<Movie>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn native_movie(handle: *mut Movie) -> Option<Rc<Movie>> {
+    MOVIES
+        .try_with(|open| {
+            open.try_borrow()
+                .ok()?
+                .iter()
+                .find(|m| std::ptr::eq(Rc::as_ptr(m), handle))
+                .cloned()
+        })
+        .ok()
+        .flatten()
+}
+
+/// # Safety
+/// The path and optional quality are readable, terminated strings. Return
+/// this handle to movie_end on this thread before shutting down the host.
 #[no_mangle]
 pub unsafe extern "C" fn movie_begin(
     path: *mut u16,
@@ -86,109 +570,74 @@ pub unsafe extern "C" fn movie_begin(
     fps: i32,
     quality: *mut i8,
 ) -> *mut Movie {
-    if path.is_null()
-        || (*path) == 0
-        || wcslen(path) > 32720usize
-        || width < 64
-        || height < 64
-        || width > 4096
-        || height > 4096
-        || width * height > 4096 * 2304
-        || ((width | height) & 1) != 0
-        || fps < 1
-        || fps > 60
+    // SAFETY: the path and bitrate choice are copied before any COM call.
+    let Some(path) = (unsafe { DrawingPath::from_native(path) }) else {
+        return null_mut();
+    };
+    let quality = if quality.is_null() {
+        c""
+    } else {
+        unsafe { CStr::from_ptr(quality) }
+    };
+    let quality = quality.to_owned();
+    let Some(encoder) = Encoder::open(&path, width, height, fps, &quality) else {
+        return null_mut();
+    };
+    let movie = Rc::new(Movie(RefCell::new(Some(encoder))));
+    let handle = Rc::as_ptr(&movie).cast_mut();
+    if MOVIES
+        .try_with(|open| open.borrow_mut().push(movie))
+        .is_err()
     {
-        return null_mut::<Movie>();
+        return null_mut();
     }
-    let m: *mut Movie = (calloc(1usize, size_of::<Movie>()) as *mut Movie);
-    if m.is_null() {
-        return null_mut::<Movie>();
+    handle
+}
+
+/// # Safety
+/// For a live handle, pixels must contain one readable, tightly packed
+/// frame. Nested submissions and calls on another thread are rejected.
+#[no_mangle]
+pub unsafe extern "C" fn movie_frame(handle: *mut Movie, pixels: *mut u32) -> bool {
+    if pixels.is_null() || !pixels.is_aligned() {
+        return false;
     }
-    if !saving_name(path, &raw mut (*m).temp as *mut u16) {
-        free(m as *mut c_void);
-        return null_mut::<Movie>();
-    }
-    wcscpy(&raw mut (*m).path as *mut u16, path);
-    let webm: bool = webm_name(path);
-    wcscat(
-        &raw mut (*m).temp as *mut u16,
-        if (webm as i32) != 0 {
-            wide_ptr!(".webm")
-        } else {
-            wide_ptr!(".mp4")
-        },
-    );
-    (*m).width = width;
-    (*m).height = height;
-    (*m).fps = fps;
-    let init: i32 = CoInitializeEx(null_mut::<c_void>(), COINIT_MULTITHREADED as u32);
-    (*m).com = init >= 0;
-    (*m).startup = ((((*m).com as i32) != 0 || init == (2147549446u32 as i32))
-        && MFStartup((((2 << 16) | 112) as u32), 0u32) >= 0);
-    let mut out: *mut IMFMediaType = null_mut::<IMFMediaType>();
-    let mut in_: *mut IMFMediaType = null_mut::<IMFMediaType>();
-    (*m).created = ((*m).startup as i32) != 0
-        && MFCreateFile(
-            MF_ACCESSMODE_READWRITE,
-            MF_OPENMODE_FAIL_IF_EXIST,
-            MF_FILEFLAGS_NONE,
-            &raw mut (*m).temp as *mut u16,
-            &raw mut (*m).stream,
-        ) >= 0;
-    let mut ok: bool = (((*m).created as i32) != 0
-        && MFCreateMediaType(&raw mut out) >= 0
-        && (media_format(
-            out,
-            m,
-            if (webm as i32) != 0 {
-                (&raw const MFVideoFormat_VP90)
-            } else {
-                (&raw const MFVideoFormat_H264)
-            },
-        ) as i32)
-            != 0
-        && ((*(*out).lpVtbl).SetUINT32)(
-            out,
-            &raw const MF_MT_AVG_BITRATE,
-            video_bitrate(width, height, fps, quality),
-        ) >= 0
-        && MFCreateMediaType(&raw mut in_) >= 0
-        && (media_format(in_, m, &raw const MFVideoFormat_NV12) as i32) != 0);
-    if (ok as i32) != 0 && (webm as i32) != 0 {
-        (*m).webm = webm_begin((*m).stream, in_, out, width, height, fps);
-        ok = ((*m).webm != (null_mut::<c_void>() as *mut WebM));
-    } else if ok {
-        ok = (MFCreateSinkWriterFromURL(
-            &raw mut (*m).temp as *mut u16,
-            (*m).stream,
-            null_mut::<IMFAttributes>(),
-            &raw mut (*m).writer,
-        ) >= 0
-            && ((*(*(*m).writer).lpVtbl).AddStream)((*m).writer, out, &raw mut (*m).track) >= 0
-            && ((*(*(*m).writer).lpVtbl).SetInputMediaType)(
-                (*m).writer,
-                (*m).track,
-                in_,
-                null_mut::<IMFAttributes>(),
-            ) >= 0
-            && ((*(*(*m).writer).lpVtbl).BeginWriting)((*m).writer) >= 0);
-    }
-    if !in_.is_null() {
-        ((*(*in_).lpVtbl).Release)(in_);
-    }
-    if !out.is_null() {
-        ((*(*out).lpVtbl).Release)(out);
-    }
-    if !ok {
-        movie_end(m, false);
-        return null_mut::<Movie>();
-    }
-    return m;
+    let Some(movie) = native_movie(handle) else {
+        return false;
+    };
+    let Ok(mut slot) = movie.0.try_borrow_mut() else {
+        return false;
+    };
+    let Some(encoder) = slot.as_mut() else {
+        return false;
+    };
+    // SAFETY: the native caller guarantees one complete frame. Its area was
+    // checked during creation, and a nested close cannot free the encoder.
+    encoder.write(unsafe { std::slice::from_raw_parts(pixels, encoder.format.pixels()) })
+}
+
+/// # Safety
+/// Consume only a handle obtained from movie_begin, on its opening thread.
+#[no_mangle]
+pub unsafe extern "C" fn movie_end(handle: *mut Movie, save: bool) -> bool {
+    let Some(movie) = native_movie(handle) else {
+        return false;
+    };
+    let Some(encoder) = movie
+        .0
+        .try_borrow_mut()
+        .ok()
+        .and_then(|mut slot| slot.take())
+    else {
+        return false;
+    };
+    // Detach before finalization, which can run COM callbacks.
+    MOVIES.with_borrow_mut(|open| open.retain(|m| !Rc::ptr_eq(m, &movie)));
+    encoder.finish(save)
 }
 
 // Limited-range BT.601 with one averaged UV pair per 2x2 block. Encoder
 // buffers are uninitialized until every luma and chroma byte is written.
-use std::mem::MaybeUninit;
 
 fn nv12(dst: &mut [MaybeUninit<u8>], src: &[u32], width: usize, height: usize) -> bool {
     if width == 0
@@ -221,188 +670,6 @@ fn nv12(dst: &mut [MaybeUninit<u8>], src: &[u32], width: usize, height: usize) -
         }
     }
     true
-}
-
-/// # Safety
-/// m belongs to the current thread and was returned by movie_begin. Supply
-/// one readable, tightly packed frame for its dimensions. The caller may
-/// not reenter this encoder until the operation finishes.
-#[no_mangle]
-pub unsafe extern "C" fn movie_frame(m: *mut Movie, pixels: *mut u32) -> bool {
-    if m.is_null() || pixels.is_null() || !pixels.is_aligned() {
-        return false;
-    }
-    let Some(count) = gl::pixel_count((*m).width, (*m).height) else {
-        return false;
-    };
-    // SAFETY: the native caller guarantees the complete frame is readable.
-    unsafe { submit_frame(m, std::slice::from_raw_parts(pixels, count)) }
-}
-
-unsafe fn submit_frame(m: *mut Movie, pixels: &[u32]) -> bool {
-    let (width, height) = ((*m).width, (*m).height);
-    if gl::pixel_count(width, height) != Some(pixels.len()) || pixels.len() > 4096 * 2304 {
-        return false;
-    }
-
-    let mut buffer: *mut IMFMediaBuffer = null_mut::<IMFMediaBuffer>();
-    let mut sample: *mut IMFSample = null_mut::<IMFSample>();
-    let mut dst: *mut u8 = null_mut::<u8>();
-    let mut capacity = 0u32;
-    let size: u32 = (((*m).width * (*m).height * 3) / 2) as u32;
-    let start: i64 = (((*m).frame as i64) * 10000000i64) / ((*m).fps as i64);
-    let end: i64 = ((((*m).frame + 1) as i64) * 10000000i64) / ((*m).fps as i64);
-    let mut bytes: u64 = 0u64;
-    let mut ok: bool = (*m).frame < 18000
-        && ((*(*(*m).stream).lpVtbl).GetLength)((*m).stream, &raw mut bytes) >= 0
-        && bytes < 512u64 * 1024u64 * 1024u64
-        && MFCreateMemoryBuffer(size, &raw mut buffer) >= 0
-        && ((*(*buffer).lpVtbl).Lock)(buffer, &raw mut dst, &mut capacity, null_mut::<u32>()) >= 0;
-    if ok {
-        // SAFETY: a successful Lock exposes capacity bytes until Unlock.
-        // Treat them as uninitialized until conversion has filled both planes.
-        let converted = !dst.is_null()
-            && capacity >= size
-            && nv12(
-                unsafe { std::slice::from_raw_parts_mut(dst.cast(), size as usize) },
-                pixels,
-                width as usize,
-                height as usize,
-            );
-        ok = (((*(*buffer).lpVtbl).Unlock)(buffer) >= 0
-            && converted
-            && ((*(*buffer).lpVtbl).SetCurrentLength)(buffer, size) >= 0
-            && MFCreateSample(&raw mut sample) >= 0
-            && ((*(*sample).lpVtbl).AddBuffer)(sample, buffer) >= 0
-            && ((*(*sample).lpVtbl).SetSampleTime)(sample, start) >= 0
-            && ((*(*sample).lpVtbl).SetSampleDuration)(sample, end - start) >= 0
-            && (if !(*m).webm.is_null() {
-                (webm_push((*m).webm, sample) as i32)
-            } else {
-                ((((*(*(*m).writer).lpVtbl).WriteSample)((*m).writer, (*m).track, sample) >= 0)
-                    as i32)
-            }) != 0);
-    }
-    if !sample.is_null() {
-        ((*(*sample).lpVtbl).Release)(sample);
-    }
-    if !buffer.is_null() {
-        ((*(*buffer).lpVtbl).Release)(buffer);
-    }
-    if ok {
-        (*m).frame += 1;
-    }
-    return ok;
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn movie_end(m: *mut Movie, save: bool) -> bool {
-    if m.is_null() {
-        return false;
-    }
-    let mut ok: bool = ((if !(*m).webm.is_null() {
-        (webm_end((*m).webm, save) as i32)
-    } else {
-        (((save as i32) != 0
-            && (*m).frame != 0
-            && !(*m).writer.is_null()
-            && ((*(*(*m).writer).lpVtbl).Finalize)((*m).writer) >= 0) as i32)
-    }) != 0);
-    if !(*m).writer.is_null() {
-        ((*(*(*m).writer).lpVtbl).Release)((*m).writer);
-    }
-    if !(*m).stream.is_null() {
-        ((*(*(*m).stream).lpVtbl).Close)((*m).stream);
-        ((*(*(*m).stream).lpVtbl).Release)((*m).stream);
-    }
-    if (*m).startup {
-        MFShutdown();
-    }
-    if (*m).com {
-        CoUninitialize();
-    }
-    if (*m).created {
-        let mut data: _WIN32_FILE_ATTRIBUTE_DATA = _WIN32_FILE_ATTRIBUTE_DATA::default();
-        ok = ((ok as i32) != 0
-            && GetFileAttributesExW(
-                &raw mut (*m).temp as *mut u16,
-                GetFileExInfoStandard,
-                &raw mut data as *mut c_void,
-            ) != 0
-            && data.nFileSizeHigh == 0
-            && data.nFileSizeLow > 0u32
-            && (data.nFileSizeLow as u64) <= 512u64 * 1024u64 * 1024u64
-            && MoveFileExW(
-                &raw mut (*m).temp as *mut u16,
-                &raw mut (*m).path as *mut u16,
-                (1 | 8) as u32,
-            ) != 0);
-        if !ok {
-            DeleteFileW(&raw mut (*m).temp as *mut u16);
-        }
-    }
-    free(m as *mut c_void);
-    return ok;
-}
-
-use std::cell::{Cell, RefCell};
-use std::ptr::NonNull;
-
-/// One encoder, always finalized or canceled on its creating thread. The
-/// temporary output is not moved into place on an early return.
-pub(crate) struct Encoder(Option<NonNull<Movie>>);
-
-impl Encoder {
-    /// # Safety
-    /// The path and quality are terminated strings readable during this call.
-    pub(crate) unsafe fn open(
-        path: *mut u16,
-        width: i32,
-        height: i32,
-        fps: i32,
-        quality: *mut i8,
-    ) -> Option<Self> {
-        // SAFETY: the caller supplies the strings. movie_begin validates
-        // dimensions and either returns a new encoder or frees its partial state.
-        let movie = unsafe { movie_begin(path, width, height, fps, quality) };
-        Some(Self(Some(NonNull::new(movie)?)))
-    }
-
-    pub(crate) fn write(&mut self, pixels: &[u32]) -> bool {
-        let Some(movie) = self.0 else { return false };
-        // SAFETY: private unique owner, and submit_frame checks the length.
-        unsafe { submit_frame(movie.as_ptr(), pixels) }
-    }
-
-    fn near_limit(&self) -> bool {
-        let Some(movie) = self.0 else { return true };
-        let mut bytes = 0;
-        // SAFETY: the encoder keeps the output stream alive.
-        unsafe {
-            let stream = movie.as_ref().stream;
-            ((*(*stream).lpVtbl).GetLength)(stream, &mut bytes) >= 0
-                && bytes >= (512 - 24) * 1024 * 1024
-        }
-    }
-
-    pub(crate) fn finish(mut self, save: bool) -> bool {
-        let Some(movie) = self.0.take() else {
-            return false;
-        };
-        // SAFETY: take relinquishes our only handle exactly once.
-        unsafe { movie_end(movie.as_ptr(), save) }
-    }
-}
-
-impl Drop for Encoder {
-    fn drop(&mut self) {
-        if let Some(movie) = self.0.take() {
-            // SAFETY: still owned, success was never requested.
-            unsafe {
-                movie_end(movie.as_ptr(), false);
-            }
-        }
-    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -575,12 +842,12 @@ pub extern "C" fn recording_count() -> i32 {
 }
 
 unsafe fn record_quality(
-    path: *mut u16,
+    path: &DrawingPath,
     width: i32,
     height: i32,
     fps: i32,
     now: u64,
-    quality: *mut i8,
+    quality: &CStr,
 ) -> bool {
     if !on_editor_thread() || recording_active() || OPENING.get() {
         return false;
@@ -621,7 +888,14 @@ pub unsafe extern "C" fn recording_start(
     fps: i32,
     now: u64,
 ) -> bool {
-    record_quality(path, width, height, fps, now, c"high".as_ptr().cast_mut())
+    if !on_editor_thread() {
+        return false;
+    }
+    // SAFETY: copy the supplied filename before entering the encoder.
+    let Some(path) = (unsafe { DrawingPath::from_native(path) }) else {
+        return false;
+    };
+    unsafe { record_quality(&path, width, height, fps, now, c"high") }
 }
 
 #[no_mangle]
@@ -837,28 +1111,37 @@ pub unsafe extern "C" fn video_filename(name: *mut u16, title: *mut i8, webm: bo
     );
 }
 
+/// # Safety
+/// Open the native file dialog on the initialized desktop thread.
+pub(crate) unsafe fn choose_video(webm: bool, title: &CStr) -> Option<DrawingPath> {
+    let (ext, filter) = if webm {
+        ("webm", "VP9 video (*.webm)\0*.webm\0")
+    } else {
+        ("mp4", "H.264 video (*.mp4)\0*.mp4\0")
+    };
+    let suffix: Vec<_> = format!(".{ext}").encode_utf16().collect();
+    let name = media_name(title, &suffix)?;
+    unsafe { choose_file(name.units(), true, ext, filter) }
+}
+
+/// # Safety
+/// The output holds a complete native path. Read the options and title on
+/// the editor thread before showing a dialog which can reenter the editor.
 #[no_mangle]
 pub unsafe extern "C" fn video_path(path: *mut u16, opt: *mut Json, title: *mut i8) -> bool {
-    let webm: bool = is(
-        opt,
-        c"format".as_ptr().cast_mut(),
-        c"webm".as_ptr().cast_mut(),
-    );
-    video_filename(path, title, webm);
-    return select_file(
-        path,
-        true,
-        if (webm as i32) != 0 {
-            wide_ptr!("webm")
-        } else {
-            wide_ptr!("mp4")
-        },
-        if (webm as i32) != 0 {
-            wide_ptr!("VP9 video (*.webm)\0*.webm\0")
-        } else {
-            wide_ptr!("H.264 video (*.mp4)\0*.mp4\0")
-        },
-    );
+    if path.is_null() || !editor_available() {
+        return false;
+    }
+    let webm = unsafe { PlanRef::from_raw(opt) }.is(c"format", c"webm");
+    let title = if title.is_null() {
+        CString::default()
+    } else {
+        unsafe { CStr::from_ptr(title) }.to_owned()
+    };
+    let Some(result) = (unsafe { choose_video(webm, &title) }) else {
+        return false;
+    };
+    unsafe { put_wide(path, DRAWING_PATH_UNITS, result.units()) }
 }
 
 fn valid_custom(n: f64) -> bool {
@@ -1129,47 +1412,42 @@ pub unsafe extern "C" fn video_options(opt: *mut Json, cmd: i32) -> bool {
     return true;
 }
 
+pub(crate) fn clip_title(path: &DrawingPath, orbit: bool) -> CString {
+    let file = path_leaf(path.units());
+    let short = &file[..file.len().min(240)];
+    let stem = &short[..short
+        .iter()
+        .rposition(|&ch| ch == 46)
+        .unwrap_or(short.len())];
+    let mut title = if stem.is_empty() {
+        "House".to_owned()
+    } else {
+        String::from_utf16_lossy(stem)
+    };
+    title.push_str(if orbit { " orbit" } else { " walkthrough" });
+    CString::new(title).unwrap_or_default()
+}
+
+/// # Safety
+/// Supply capacity writable bytes. A short output is empty, never partial.
 #[no_mangle]
 pub unsafe extern "C" fn video_title(title: *mut i8, capacity: i32, orbit: bool) {
-    let base: *mut u16 = wcsrchr(app().path.as_ptr().cast::<u16>(), 92u16);
-    let mut name: [u16; 300] = [0; 300];
-    swprintf(
-        &raw mut name as *mut u16,
-        (((size_of::<[u16; 300]>() / size_of::<u16>()) as i32) as usize),
-        wide_ptr!("%.240ls"),
-        if !base.is_null() {
-            base.offset(1isize)
-        } else {
-            (app().path.as_ptr().cast::<u16>())
-        },
-    );
-    let ext: *mut u16 = wcsrchr(&raw mut name as *mut u16, 46u16);
-    if !ext.is_null() {
-        (*ext) = 0u16;
+    if title.is_null() || capacity <= 0 {
+        return;
     }
-    if (*(&raw mut name as *mut u16)) == 0 {
-        wcscpy(&raw mut name as *mut u16, wide_ptr!("House"));
-    }
-    wcscat(
-        &raw mut name as *mut u16,
-        if (orbit as i32) != 0 {
-            wide_ptr!(" orbit")
+    let name = if editor_available() {
+        clip_title(&DrawingPath::current(&app()), orbit)
+    } else {
+        CString::default()
+    };
+    let bytes = name.as_bytes_with_nul();
+    // SAFETY: copy only initialized bytes into the stated capacity.
+    unsafe {
+        if bytes.len() <= capacity as usize {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr().cast(), title, bytes.len());
         } else {
-            wide_ptr!(" walkthrough")
-        },
-    );
-    if (WideCharToMultiByte(
-        65001u32,
-        0u32,
-        &raw mut name as *mut u16,
-        -1i32,
-        title,
-        capacity,
-        null_mut::<i8>(),
-        null_mut::<i32>(),
-    ) == 0)
-    {
-        (*title.offset(0isize)) = 0 as i8;
+            title.write(0);
+        }
     }
 }
 
@@ -1179,35 +1457,29 @@ pub unsafe extern "C" fn record_command(cmd: i32) -> bool {
         if recording_active() {
             return true;
         }
-        let opts: *mut Json = node(OBJECT);
-        let path: *mut u16 = file_buffer();
-        let mut name: [i8; 1024] = [0; 1024];
-        video_title(
-            &raw mut name as *mut i8,
-            ((size_of::<[i8; 1024]>() / size_of::<i8>()) as i32),
-            false,
-        );
-        if (video_options(opts, cmd) as i32) != 0
-            && (video_path(path, opts, &raw mut name as *mut i8) as i32) != 0
-        {
+        let mut opts = json::Owned::empty_object();
+        let name = clip_title(&DrawingPath::current(&app()), false);
+        if !video_options(opts.as_mut_ptr(), cmd) {
+            return true;
+        }
+        if let Some(path) = choose_video(opts.view().is(c"format", c"webm"), &name) {
             if app().view.get() == PLAN_VIEW {
                 show_view(ORBIT_VIEW);
             }
+            let format = opts.view();
             if !record_quality(
-                path,
-                num(opts, c"width".as_ptr().cast_mut()) as i32,
-                num(opts, c"height".as_ptr().cast_mut()) as i32,
-                num(opts, c"fps".as_ptr().cast_mut()) as i32,
+                &path,
+                format.num(c"width") as i32,
+                format.num(c"height") as i32,
+                format.num(c"fps") as i32,
                 GetTickCount64(),
-                text(opts, c"quality".as_ptr().cast_mut()),
+                format.text(c"quality"),
             ) {
                 notice(wide_ptr!("Could not start recording. Check the file location and the selected Windows video encoder."));
             }
             update_ui();
             redraw();
         }
-        free(path as *mut c_void);
-        drop(opts);
         return true;
     }
     if !recording_active() {
@@ -1237,6 +1509,66 @@ pub unsafe extern "C" fn record_command(cmd: i32) -> bool {
     update_ui();
     redraw();
     return true;
+}
+
+#[test]
+fn movie_limits_apply_before_starting_the_encoder() {
+    for (w, h, fps) in [
+        (63, 64, 30),
+        (64, 65, 30),
+        (4096, 4096, 24),
+        (64, 64, 0),
+        (64, 64, 61),
+        (i32::MAX, i32::MAX, i32::MAX),
+    ] {
+        assert!(VideoFormat::new(w, h, fps, c"max").is_none());
+    }
+    let f = VideoFormat::new(4096, 2304, 60, c"max").unwrap();
+    assert_eq!(f.bitrate, 80_000_000);
+    assert_eq!(f.time(60), 10_000_000);
+    assert_eq!(f.pixels(), 4096 * 2304);
+    let f = VideoFormat::new(128, 96, 24, c"low").unwrap();
+    assert_eq!(f.bitrate, 1_000_000);
+    assert_eq!(f.time(24), 10_000_000);
+    assert_eq!(f.time(1), 416666);
+    assert_eq!(bitrate(1920, 1080, 30, c"medium"), 4_354_560);
+}
+
+#[test]
+fn video_titles_and_temporary_paths_retain_the_selected_extension() {
+    let path = |s: &str| DrawingPath::new(&s.encode_utf16().collect::<Vec<_>>()).unwrap();
+    assert_eq!(&*clip_title(&path(""), false), c"House walkthrough");
+    let file = path(r"C:\\renovation\\Front.1.house");
+    assert_eq!(&*clip_title(&file, true), c"Front.1 orbit");
+    assert!(VideoTarget::new(&path("")).is_none());
+    let first = VideoTarget::new(&path("Front.WeBM")).unwrap();
+    assert!(first.temp.has_extension(".tmp.webm"));
+    assert!(first.final_path.has_extension(".webm"));
+    assert!(VideoTarget::new(&path("Front.mp4"))
+        .unwrap()
+        .temp
+        .has_extension(".tmp.mp4"));
+    assert!(VideoTarget::new(&path(&"A".repeat(32721))).is_none());
+}
+
+#[test]
+fn native_movie_lookup_rejects_busy_and_retired_handles() {
+    let owner = Rc::new(Movie(RefCell::new(None)));
+    let key = Rc::as_ptr(&owner).cast_mut();
+    assert!(native_movie(key).is_none());
+    MOVIES.with_borrow_mut(|v| v.push(owner.clone()));
+    let guard = owner.0.borrow_mut();
+    assert!(native_movie(key).is_some());
+    // SAFETY: the handle is registered and remains borrowed by the outer
+    // operation. Neither call can consume or edit its contents.
+    unsafe {
+        assert!(!movie_frame(key, null_mut()));
+        assert!(!movie_end(key, true));
+    }
+    std::mem::drop(guard);
+    assert!(native_movie(key).is_some());
+    MOVIES.with_borrow_mut(|v| v.clear());
+    assert!(native_movie(key).is_none());
 }
 
 #[test]

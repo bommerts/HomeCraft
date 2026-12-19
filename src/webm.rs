@@ -6,13 +6,12 @@
 
 use crate::Com;
 use crate::{
-    __MIDL___MIDL_itf_mfobjects_0000_0009_0003, CoInitializeEx, CoTaskMemFree, CoUninitialize,
-    IID_IMFTransform, IMFActivate, IMFByteStream, IMFCollection, IMFMediaBuffer, IMFMediaType,
-    IMFSample, IMFTransform, IUnknown, MFCreateAlignedMemoryBuffer, MFCreateSample,
-    MFMediaType_Video, MFShutdown, MFStartup, MFTEnumEx, MFVideoFormat_VP90, _GUID,
-    _MFT_OUTPUT_DATA_BUFFER, _MFT_OUTPUT_STREAM_INFO, COINIT_MULTITHREADED,
-    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
-    MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    __MIDL___MIDL_itf_mfobjects_0000_0009_0003, CoTaskMemFree, IID_IMFTransform, IMFActivate,
+    IMFByteStream, IMFCollection, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform, IUnknown,
+    MFCreateAlignedMemoryBuffer, MFCreateSample, MFMediaType_Video, MFTEnumEx, MFVideoFormat_VP90,
+    _GUID, _MFT_OUTPUT_DATA_BUFFER, _MFT_OUTPUT_STREAM_INFO, MFT_CATEGORY_VIDEO_ENCODER,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN,
+    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
     MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
@@ -29,10 +28,8 @@ const APP: &[u8] = b"Open Architect";
 /// Numbered features, each with a length: profile 0, 8 bit color, 4:2:0 chroma.
 const VP9_FEATURES: [u8; 9] = [1, 1, 0, 3, 1, 8, 4, 1, 0];
 
-const RPC_E_CHANGED_MODE: i32 = 0x80010106u32 as i32;
 const MF_E_NOTACCEPTING: i32 = 0xC00D36B5u32 as i32;
 const MF_E_TRANSFORM_NEED_MORE_INPUT: i32 = 0xC00D6D72u32 as i32;
-const MF_VERSION: u32 = 2 << 16 | 112;
 
 /// Matroska element numbers, including their length marker bits.
 mod id {
@@ -469,16 +466,11 @@ unsafe fn open_encoder(
 
 #[no_mangle]
 pub unsafe extern "C" fn webm_available() -> bool {
-    let hr = CoInitializeEx(null_mut(), COINIT_MULTITHREADED as u32);
-    let mut ready = false;
-    if (hr >= 0 || hr == RPC_E_CHANGED_MODE) && MFStartup(MF_VERSION, 0) >= 0 {
-        // The encoder goes away here, before its library shuts down.
-        ready = vp9_encoder(null_mut(), null_mut()).is_some();
-        MFShutdown();
-    }
-    if hr >= 0 {
-        CoUninitialize();
-    }
+    let Some(_runtime) = crate::VideoRuntime::start() else {
+        return false;
+    };
+    // SAFETY: query only. Any test encoder drops before the runtime.
+    let ready = unsafe { vp9_encoder(null_mut(), null_mut()) }.is_some();
     ready
 }
 

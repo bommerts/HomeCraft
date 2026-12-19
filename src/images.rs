@@ -384,6 +384,49 @@ pub unsafe extern "C" fn write_current_png(f: *mut c_void) -> bool {
     write_image(f, spec, rows)
 }
 
+/// Filename and format are detached from any plan or camera before the
+/// dialog starts. The prompt can dispatch arbitrary editor messages.
+pub(crate) struct PictureRequest {
+    suggested: DrawingPath,
+    extension: &'static str,
+    filter: &'static str,
+}
+
+impl PictureRequest {
+    pub(crate) fn new(
+        current: &DrawingPath,
+        opts: PlanRef<'_>,
+        title: Option<&std::ffi::CStr>,
+        suffix: &std::ffi::CStr,
+    ) -> Option<Self> {
+        let (extension, filter) = match opts.text(c"format").to_bytes() {
+            b"jpg" => ("jpg", "JPEG image (*.jpg;*.jpeg)\0*.jpg;*.jpeg\0"),
+            b"webp" => ("webp", "WebP image (*.webp)\0*.webp\0"),
+            _ => ("png", "PNG image (*.png)\0*.png\0"),
+        };
+        let ext: Vec<_> = format!(".{extension}").encode_utf16().collect();
+        let suggested = match title {
+            Some(name) => media_name(name, &ext),
+            None => export_name(current, c"", suffix, &ext),
+        }?;
+        Some(Self {
+            suggested,
+            extension,
+            filter,
+        })
+    }
+
+    /// # Safety
+    /// Call on the initialized editor thread.
+    pub(crate) unsafe fn choose(self) -> Option<DrawingPath> {
+        // SAFETY: the request owns all inputs until the synchronous dialog ends.
+        unsafe { choose_file(self.suggested.units(), true, self.extension, self.filter) }
+    }
+}
+
+/// # Safety
+/// Call on the editor thread with a writable native path buffer, readable
+/// options and optional terminated title and suffix strings.
 #[no_mangle]
 pub unsafe extern "C" fn choose_picture_path(
     path: *mut u16,
@@ -391,36 +434,53 @@ pub unsafe extern "C" fn choose_picture_path(
     title: *mut i8,
     suffix: *mut i8,
 ) -> bool {
-    let jpg: bool = is(o, c"format".as_ptr().cast_mut(), c"jpg".as_ptr().cast_mut());
-    let webp: bool = is(
-        o,
-        c"format".as_ptr().cast_mut(),
-        c"webp".as_ptr().cast_mut(),
-    );
-    let extension: *mut u16 = if (jpg as i32) != 0 {
-        wide_ptr!(".jpg")
-    } else {
-        (if (webp as i32) != 0 {
-            wide_ptr!(".webp")
-        } else {
-            wide_ptr!(".png")
-        })
-    };
-    let filter: *mut u16 = if (jpg as i32) != 0 {
-        wide_ptr!("JPEG image (*.jpg;*.jpeg)\0*.jpg;*.jpeg\0\0")
-    } else {
-        (if (webp as i32) != 0 {
-            wide_ptr!("WebP image (*.webp)\0*.webp\0\0")
-        } else {
-            wide_ptr!("PNG image (*.png)\0*.png\0\0")
-        })
-    };
-    if !title.is_null() {
-        media_filename(path, title, extension);
-    } else {
-        export_filename(path, null_mut::<i8>(), suffix, extension);
+    if path.is_null() || !editor_available() {
+        return false;
     }
-    return select_file(path, true, extension.offset(1isize), filter);
+    // SAFETY: build an independent suggestion while the inputs are live.
+    let request = unsafe {
+        PictureRequest::new(
+            &DrawingPath::current(&app()),
+            PlanRef::from_raw(o),
+            (!title.is_null()).then(|| std::ffi::CStr::from_ptr(title)),
+            if suffix.is_null() {
+                c""
+            } else {
+                std::ffi::CStr::from_ptr(suffix)
+            },
+        )
+    };
+    let Some(request) = request else {
+        return false;
+    };
+    // Preserve the native suggestion in the caller's buffer on cancel.
+    unsafe {
+        put_wide(path, DRAWING_PATH_UNITS, request.suggested.units());
+    }
+    let Some(result) = (unsafe { request.choose() }) else {
+        return false;
+    };
+    unsafe { put_wide(path, DRAWING_PATH_UNITS, result.units()) }
+}
+
+#[test]
+fn suggested_picture_path_survives_closing_the_draft() {
+    let current =
+        DrawingPath::new(&r"C:\Plans\Lake.house".encode_utf16().collect::<Vec<_>>()).unwrap();
+    let mut opts = json::Owned::empty_object();
+    opts.edit().set_text(c"format", c"jpg");
+    let plan = PictureRequest::new(&current, opts.view(), None, c"Floor 1").unwrap();
+    opts.edit().set_text(c"format", c"webp");
+    let image = PictureRequest::new(&current, opts.view(), Some(c"CON.mp4"), c"").unwrap();
+    std::mem::drop(opts);
+    assert_eq!(
+        String::from_utf16(plan.suggested.units()).unwrap(),
+        "Lake - Floor 1.jpg"
+    );
+    assert_eq!(
+        String::from_utf16(image.suggested.units()).unwrap(),
+        "_CON.webp"
+    );
 }
 
 unsafe extern "C" fn image_edit(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
@@ -542,25 +602,20 @@ pub unsafe extern "C" fn export_plan_image() -> bool {
     if inspect_settings(&raw mut ui) {
         let settings = PlanRef::from_raw(o);
         CHOICES.set([c"format", c"area", c"scale"].map(|key| fixed_text(settings.text(key))));
-        let path: *mut u16 = file_buffer();
-        let level: *mut Json = find_id(
-            get(plan(), c"levels".as_ptr().cast_mut()),
-            text(o, c"levelId".as_ptr().cast_mut()),
+        let level = PlanRef::from_raw(plan())
+            .field(c"levels")
+            .find_id(settings.text(c"levelId"));
+        let request = PictureRequest::new(
+            &DrawingPath::current(&app()),
+            settings,
+            None,
+            level.text(c"name"),
         );
-        if choose_picture_path(
-            path,
-            o,
-            null_mut::<i8>(),
-            text(level, c"name".as_ptr().cast_mut()),
-        ) {
-            let old: *mut c_void = SetCursor(LoadCursorW(
-                null_mut::<c_void>(),
-                (32514u16 as u64) as *mut u16,
-            ));
-            ok = save_view_image(path, o, false);
+        if let Some(path) = request.and_then(|request| request.choose()) {
+            let old = SetCursor(LoadCursorW(null_mut(), (32514u16 as usize) as *mut u16));
+            ok = save_view_image(path.as_ptr(), o, false);
             SetCursor(old);
         }
-        free(path as *mut c_void);
     }
     drop(o);
     return ok;

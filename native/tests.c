@@ -7700,6 +7700,12 @@ static void test_navigation(void) {
     free_faces(&app.faces);
     release_doc(&app.doc);
 }
+static DWORD WINAPI wrong_movie_thread(void *param) {
+    Movie *movie = param;
+    uint32_t frame[128 * 96] = {0};
+    return movie_frame(movie, frame) || movie_end(movie, true);
+}
+
 static void test_walkthrough_recording(void) {
     CHECK(load_doc(&app.doc, empty_plan()));
     app.level = 0;
@@ -7780,6 +7786,24 @@ static void test_walkthrough_recording(void) {
     wchar_t dir[MAX_PATH], path[MAX_PATH];
     CHECK(GetTempPathW(MAX_PATH, dir) && GetTempFileNameW(dir, L"oav", 0, path));
     CHECK(save_bytes(path, "prior file"));
+    Movie *handle = movie_begin(path, 128, 96, 10, "medium");
+    CHECK(handle && !movie_frame(handle, NULL));
+    HANDLE other = CreateThread(NULL, 0, wrong_movie_thread, handle, 0, NULL);
+    CHECK(other && WaitForSingleObject(other, 10000) == WAIT_OBJECT_0);
+    DWORD accepted = 1;
+    CHECK(GetExitCodeThread(other, &accepted) && !accepted);
+    CHECK(CloseHandle(other));
+    uint32_t *full_frame = calloc(128 * 96, sizeof *full_frame);
+    CHECK(full_frame && movie_frame(handle, full_frame));
+    free(full_frame);
+    uintptr_t closed_handle = (uintptr_t)handle;
+    CHECK(!movie_end(handle, false));
+    CHECK(!movie_end((Movie *)closed_handle, true));
+    char scratch_title[3] = {'a', 'b', 'c'};
+    video_title(scratch_title, 0, false);
+    CHECK(scratch_title[0] == 'a');
+    video_title(scratch_title, 2, true);
+    CHECK(!scratch_title[0] && scratch_title[2] == 'c');
     CHECK(!recording_start(path, 123, 120, 15, 10000));
     CHECK(recording_start(path, 128, 96, 10, 10000) && recording_active());
     CHECK(!recording_start(path, 128, 96, 10, 10000));
