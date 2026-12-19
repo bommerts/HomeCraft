@@ -1398,7 +1398,7 @@ unsafe fn write_floors(out: *mut c_void, options: PlanRef<'_>) -> bool {
 
 /// # Safety
 /// Export the active drawing on the editor thread using detached settings.
-unsafe fn write_drawing(path: &DrawingPath, options: PlanRef<'_>) -> bool {
+pub(crate) unsafe fn write_dxf_file(path: &DrawingPath, options: PlanRef<'_>) -> bool {
     let Some(out) = StagedFile::create(path) else {
         return false;
     };
@@ -1416,7 +1416,7 @@ pub unsafe extern "C" fn save_dxf(path: *mut u16, options: *mut Json) -> bool {
     let options = unsafe { PlanRef::from_raw(options) }
         .duplicate()
         .unwrap_or_else(json::Owned::empty_object);
-    unsafe { write_drawing(&path, options.view()) }
+    unsafe { write_dxf_file(&path, options.view()) }
 }
 
 #[derive(Clone)]
@@ -1638,9 +1638,8 @@ pub unsafe extern "C" fn export_drawing(command: i32) -> bool {
     let Some(source) = DrawingMark::capture() else {
         return false;
     };
-    let mut converter = [0u16; 260];
-    // SAFETY: the converter search writes at most MAX_PATH units.
-    let available = unsafe { find_converter(converter.as_mut_ptr()) };
+    let converter = installed_converter();
+    let available = converter.is_some();
     if !source.current() {
         return true;
     }
@@ -1708,9 +1707,11 @@ pub unsafe extern "C" fn export_drawing(command: i32) -> bool {
     // SAFETY: all input buffers and settings are private to this export
     // and remain alive until the synchronous writer finishes.
     if dwg {
-        unsafe { save_dwg(converter.as_mut_ptr(), path.as_ptr(), options.as_mut_ptr()) }
+        converter
+            .as_ref()
+            .is_some_and(|exe| unsafe { encode_dwg(exe, &path, &mut options) })
     } else {
-        unsafe { write_drawing(&path, options.view()) }
+        unsafe { write_dxf_file(&path, options.view()) }
     }
 }
 

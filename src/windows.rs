@@ -2403,19 +2403,12 @@ unsafe fn open_path(path: &DrawingPath) -> bool {
             }
         }
     } else if path.has_extension(".dxf") || path.has_extension(".dwg") {
-        let dwg = path.has_extension(".dwg");
-        let mut exe: [u16; 260] = [0; 260];
-        if (dwg as i32) != 0 && !find_converter(&raw mut exe as *mut u16) {
-            notice(wide_ptr!("DWG requires ODA File Converter. Install it in Program Files or import an ASCII DXF drawing."));
-            return false;
-        }
-        let converter = if dwg {
-            let Some(path) =
-                DrawingPath::new(exe.split(|&unit| unit == 0).next().unwrap_or_default())
-            else {
+        let converter = if path.has_extension(".dwg") {
+            let Some(exe) = installed_converter() else {
+                notice(wide_ptr!("DWG requires ODA File Converter. Install it in Program Files or import an ASCII DXF drawing."));
                 return false;
             };
-            Some(path)
+            Some(exe)
         } else {
             None
         };

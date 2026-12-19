@@ -780,13 +780,16 @@ impl<'a> StagedFile<'a> {
     }
 
     pub(crate) fn write_all(self, bytes: &[u8]) -> bool {
+        self.write_with(|out| {
+            out.bytes(bytes);
+            true
+        })
+    }
+
+    pub(crate) fn write_with(self, write: impl FnOnce(&NativeOutput) -> bool) -> bool {
         // SAFETY: this guard owns the live stream until finish below.
-        let written = unsafe {
-            NativeOutput::with(self.stream(), |out| {
-                out.bytes(bytes);
-                out.ok()
-            })
-        };
+        // A short input, a failed write or an early exit cancels the stage.
+        let written = unsafe { NativeOutput::with(self.stream(), |out| write(out) && out.ok()) };
         self.finish(written == Some(true))
     }
 
