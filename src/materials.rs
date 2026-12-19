@@ -30,221 +30,216 @@ unsafe fn allowed(options: *mut i8, key: *mut i8) -> bool {
     option_listed(options, CStr::from_ptr(key).to_bytes())
 }
 
-unsafe fn read_pair(o: *mut Json, key: *mut i8, fallback: V) -> V {
-    let pair: *mut Json = get(o, key);
-    if pair.is_null()
-        || (*pair).kind != ARRAY
-        || count(pair) != 2
-        || (*at(pair, 0)).kind != NUMBER
-        || (*at(pair, 1)).kind != NUMBER
+const MATERIAL_CLASSES: &CStr = c"general=General Material|matte=Matte|plastic=Plastic|polished=Polished|mirror=Mirror|metal=Shiny Metal|translucent=Translucent|transparent=Transparent|water=Water";
+const MATERIAL_PATTERNS: &CStr = c"none=No pattern|lines=Parallel lines|crosshatch=Crosshatch|grid=Grid|grid-offset=Offset grid|grid-step=Step grid|brick=Brick|tile=Tile|shingles=Shingles|siding=Siding|herringbone=Herringbone|stone=Stone|concrete=Concrete|sand=Sand";
+
+fn read_pair(item: PlanRef<'_>, key: &CStr, fallback: V) -> V {
+    let pair = item.field(key);
+    if pair.kind() != ARRAY
+        || pair.count() != 2
+        || pair.at(0).kind() != NUMBER
+        || pair.at(1).kind() != NUMBER
     {
         return fallback;
     }
-    return v((*at(pair, 0)).number, (*at(pair, 1)).number);
+    v(pair.at(0).scalar_number(), pair.at(1).scalar_number())
 }
 
-unsafe fn pair_value(o: *mut Json, key: *mut i8, value: V) {
-    let a: *mut Json = put(o, key, node(ARRAY));
-    push_number(a, value.x);
-    push_number(a, value.y);
+fn pair_value(value: V, mut item: PlanEdit<'_>, key: &CStr) {
+    item.set_numbers(key, &[value.x, value.y]);
 }
 
-unsafe fn number_range(o: *mut Json, key: *mut i8, lo: f64, hi: f64, fallback: f64) {
-    setnum(o, key, clamp(number(o, key, fallback), lo, hi));
-}
-
-unsafe fn clean_pair(m: *mut Json, key: *mut i8, lo: f64, hi: f64) {
-    if get(m, key).is_null() {
+fn clean_pair(item: &mut PlanEdit<'_>, key: &CStr, low: f64, high: f64) {
+    if item.view().field(key).is_null() {
         return;
     }
-    let x: V = read_pair(m, key, v(f32::NAN as f64, f32::NAN as f64));
-    if !(fpclassify(2, 1, -1i32, -2i32, 0, (x.x + x.y) as f64) <= 0) {
-        unset(m, key);
+    let pair = read_pair(item.view(), key, v(f64::NAN, f64::NAN));
+    if (pair.x + pair.y).is_finite() {
+        item.set_numbers(key, &[clamp(pair.x, low, high), clamp(pair.y, low, high)]);
     } else {
-        pair_value(m, key, v(clamp(x.x, lo, hi), clamp(x.y, lo, hi)));
+        item.unset(key);
     }
 }
 
-unsafe fn sanitize_material(m: *mut Json) {
-    if (*text(m, c"name".as_ptr().cast_mut())) == 0
-        || (*text(m, c"name".as_ptr().cast_mut()).offset(strspn(
-            text(m, c"name".as_ptr().cast_mut()),
-            c" \t\n\r".as_ptr().cast_mut(),
-        ) as isize))
-            == 0
+fn number_range(item: &mut PlanEdit<'_>, key: &CStr, low: f64, high: f64, fallback: f64) {
+    let prior = item.view().number(key, fallback);
+    item.set_number(key, clamp(prior, low, high));
+}
+
+fn sanitize_material(mut entry: PlanEdit<'_>) {
+    if entry
+        .view()
+        .text(c"name")
+        .to_bytes()
+        .iter()
+        .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
     {
-        setstr(
-            m,
-            c"name".as_ptr().cast_mut(),
-            c"Custom Material".as_ptr().cast_mut(),
-        );
+        entry.set_text(c"name", c"Custom Material");
     }
-    if !valid_color(text(m, c"color".as_ptr().cast_mut())) {
-        setstr(
-            m,
-            c"color".as_ptr().cast_mut(),
-            c"#c8c4bc".as_ptr().cast_mut(),
-        );
+    if parse_color(entry.view().text(c"color").to_bytes(), false).is_none() {
+        entry.set_text(c"color", c"#c8c4bc");
     }
-    let mut colors: [*mut i8; 3] = [
-        c"accent".as_ptr().cast_mut(),
-        c"tint".as_ptr().cast_mut(),
-        c"emissive".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
-            if !get(m, colors[i as usize]).is_null() && !valid_color(text(m, colors[i as usize])) {
-                setstr(
-                    m,
-                    colors[i as usize],
-                    if i == 1 {
-                        c"#ffffff".as_ptr().cast_mut()
-                    } else {
-                        text(m, c"color".as_ptr().cast_mut())
-                    },
-                );
+    for key in [c"accent", c"tint", c"emissive"] {
+        let field = entry.view().field(key);
+        if !field.is_null() && parse_color(field.as_text().to_bytes(), false).is_none() {
+            if key == c"tint" {
+                entry.set_text(key, c"#ffffff");
+            } else {
+                let color = entry.view().text(c"color").to_owned();
+                entry.set_text(key, &color);
             }
-            i += 1;
         }
     }
-    number_range(m, c"roughness".as_ptr().cast_mut(), 0.0f64, 1.0f64, 0.8f64);
-    number_range(m, c"metalness".as_ptr().cast_mut(), 0.0f64, 1.0f64, 0.0f64);
-    number_range(m, c"opacity".as_ptr().cast_mut(), 0.02f64, 1.0f64, 1.0f64);
-    if !get(m, c"glow".as_ptr().cast_mut()).is_null() {
-        number_range(m, c"glow".as_ptr().cast_mut(), 0.0f64, 100.0f64, 0.0f64);
+    number_range(&mut entry, c"roughness", 0., 1., 0.8);
+    number_range(&mut entry, c"metalness", 0., 1., 0.);
+    number_range(&mut entry, c"opacity", 0.02, 1., 1.);
+    for (key, low, high) in [
+        (c"glow", 0., 100.),
+        (c"angle", -360., 360.),
+        (c"bump", 0., 10.),
+        (c"transmission", 0., 1.),
+    ] {
+        if !entry.view().field(key).is_null() {
+            number_range(&mut entry, key, low, high, 0.);
+        }
     }
-    if !get(m, c"angle".as_ptr().cast_mut()).is_null() {
-        number_range(
-            m,
-            c"angle".as_ptr().cast_mut(),
-            -360i32 as f64,
-            360.0f64,
-            0.0f64,
-        );
+    if !option_listed(
+        MATERIAL_CLASSES.to_bytes(),
+        entry.view().text(c"materialClass").to_bytes(),
+    ) {
+        entry.unset(c"materialClass");
     }
-    if !get(m, c"bump".as_ptr().cast_mut()).is_null() {
-        number_range(m, c"bump".as_ptr().cast_mut(), 0.0f64, 10.0f64, 0.0f64);
+    clean_pair(&mut entry, c"tile", 0.1, 100000.);
+    clean_pair(&mut entry, c"offset", -100000., 100000.);
+    if !option_listed(
+        MATERIAL_PATTERNS.to_bytes(),
+        entry.view().field(c"pattern").text(c"type").to_bytes(),
+    ) {
+        entry.unset(c"pattern");
+        return;
     }
-    if !get(m, c"transmission".as_ptr().cast_mut()).is_null() {
-        number_range(
-            m,
-            c"transmission".as_ptr().cast_mut(),
-            0.0f64,
-            1.0f64,
-            0.0f64,
-        );
+    let mut pattern = entry.field(c"pattern");
+    number_range(&mut pattern, c"width", 0.05, 10000., 12.);
+    number_range(&mut pattern, c"height", 0.05, 10000., 12.);
+    for (key, low, high, fallback) in [
+        (c"angle", -360., 360., 0.),
+        (c"rowOffset", 0., 1., 0.5),
+        (c"shading", 0., 100., 50.),
+        (c"lineWeight", 0.25, 20., 1.),
+    ] {
+        if !pattern.view().field(key).is_null() {
+            number_range(&mut pattern, key, low, high, fallback);
+        }
     }
-    if !allowed(c"general=General Material|matte=Matte|plastic=Plastic|polished=Polished|mirror=Mirror|metal=Shiny Metal|translucent=Translucent|transparent=Transparent|water=Water".as_ptr().cast_mut(), text(m, c"materialClass".as_ptr().cast_mut())) {
-unset(m, c"materialClass".as_ptr().cast_mut());
-}
-    clean_pair(m, c"tile".as_ptr().cast_mut(), 0.1f64, 100000.0f64);
-    clean_pair(m, c"offset".as_ptr().cast_mut(), -100000.0f64, 100000.0f64);
-    let pat: *mut Json = get(m, c"pattern".as_ptr().cast_mut());
-    if !allowed(c"none=No pattern|lines=Parallel lines|crosshatch=Crosshatch|grid=Grid|grid-offset=Offset grid|grid-step=Step grid|brick=Brick|tile=Tile|shingles=Shingles|siding=Siding|herringbone=Herringbone|stone=Stone|concrete=Concrete|sand=Sand".as_ptr().cast_mut(), text(pat, c"type".as_ptr().cast_mut())) {
-unset(m, c"pattern".as_ptr().cast_mut());
-}
-else {
-number_range(pat, c"width".as_ptr().cast_mut(), 0.05f64, 10000.0f64, 12.0f64);
-number_range(pat, c"height".as_ptr().cast_mut(), 0.05f64, 10000.0f64, 12.0f64);
-if ! get(pat, c"angle".as_ptr().cast_mut()) .is_null() {
-number_range(pat, c"angle".as_ptr().cast_mut(),   -360i32  as f64 , 360.0f64, 0.0f64);
-}
-if ! get(pat, c"rowOffset".as_ptr().cast_mut()) .is_null() {
-number_range(pat, c"rowOffset".as_ptr().cast_mut(), 0.0f64, 1.0f64, 0.5f64);
-}
-if ! get(pat, c"shading".as_ptr().cast_mut()) .is_null() {
-number_range(pat, c"shading".as_ptr().cast_mut(), 0.0f64, 100.0f64, 50.0f64);
-}
-if ! get(pat, c"lineWeight".as_ptr().cast_mut()) .is_null() {
-number_range(pat, c"lineWeight".as_ptr().cast_mut(), 0.25f64, 20.0f64, 1.0f64);
-}
-if !valid_color(text(pat, c"lineColor".as_ptr().cast_mut())) {
-unset(pat, c"lineColor".as_ptr().cast_mut());
-}
-clean_pair(pat, c"offset".as_ptr().cast_mut(),  -100000.0f64 , 100000.0f64);
-}
+    if parse_color(pattern.view().text(c"lineColor").to_bytes(), false).is_none() {
+        pattern.unset(c"lineColor");
+    }
+    clean_pair(&mut pattern, c"offset", -100000., 100000.);
 }
 
+fn normalize_finishes(mut plan: PlanEdit<'_>) {
+    let list = plan.view().field(c"customMaterials");
+    if list.is_null() {
+        return;
+    }
+    if list.kind() != ARRAY {
+        plan.unset(c"customMaterials");
+        return;
+    }
+    // Keep the first definition of each id, without moving or replacing
+    // any retained node. End all borrowed names before compacting the list.
+    let keep: Vec<_> = {
+        let mut seen = std::collections::HashSet::new();
+        list.children()
+            .map(|item| {
+                let name = item.id();
+                !name.is_empty() && seen.insert(name)
+            })
+            .collect()
+    };
+    let mut entries = plan.field(c"customMaterials");
+    entries.retain_slots(&keep);
+    for i in 0..entries.view().count() {
+        sanitize_material(entries.at(i));
+    }
+}
+
+/// # Safety
+/// The plan must be null or exclusively available for this edit.
 #[no_mangle]
 pub unsafe extern "C" fn normalize_materials(p: *mut Json) {
-    let list: *mut Json = get(p, c"customMaterials".as_ptr().cast_mut());
-    if !list.is_null() && (*list).kind != ARRAY {
-        unset(p, c"customMaterials".as_ptr().cast_mut());
-        return;
+    normalize_finishes(unsafe { PlanEdit::from_raw(p) });
+}
+
+fn material_named<'a>(library: PlanRef<'a>, plan: PlanRef<'a>, name: &CStr) -> PlanRef<'a> {
+    if name.is_empty() {
+        return PlanRef::empty();
     }
-    {
-        let mut i: i32 = count(list) - 1;
-        'cycle1: while i >= 0 {
-            {
-                let m: *mut Json = at(list, i);
-                if (*id(m)) == 0 || find_id(list, id(m)) != m {
-                    remove_at(list, i);
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
-                }
-                sanitize_material(m);
-            }
-            i -= 1;
-        }
+    let custom = plan.field(c"customMaterials").find_id(name);
+    if custom.is_null() {
+        library.field(c"materials").field(name)
+    } else {
+        custom
     }
 }
 
+/// # Safety
+/// The supplied trees must be live and the name null or terminated.
+/// Returned definitions are owned by the plan or library.
 #[no_mangle]
 pub unsafe extern "C" fn material_def(lib: Library, p: *mut Json, name: *mut i8) -> *mut Json {
-    if name.is_null() || (*name) == 0 {
-        return null_mut::<Json>();
+    if name.is_null() {
+        return null_mut();
     }
-    let m: *mut Json = find_id(get(p, c"customMaterials".as_ptr().cast_mut()), name);
-    return if !m.is_null() {
-        m
-    } else {
-        get(get(lib.data, c"materials".as_ptr().cast_mut()), name)
-    };
+    unsafe {
+        material_named(
+            PlanRef::from_raw(lib.data),
+            PlanRef::from_raw(p),
+            CStr::from_ptr(name),
+        )
+    }
+    .as_ptr()
+    .cast_mut()
 }
 
+/// # Safety
+/// The plan and active scene must be readable. The name is null or
+/// terminated. Only the editor thread can fall back to the user's catalog.
 #[no_mangle]
 pub unsafe extern "C" fn catalog_material(p: *mut Json, name: *mut i8) -> *mut Json {
-    let def: *mut Json = material_def(scene_library(), p, name);
-    return if !def.is_null() {
-        def
-    } else {
-        (if !name.is_null() {
-            find_id(
-                get(app().catalog.get(), c"customMaterials".as_ptr().cast_mut()),
-                name,
-            )
-        } else {
-            null_mut::<Json>()
-        })
-    };
+    if name.is_null() || (!rendering_copy() && !editor_available()) {
+        return null_mut();
+    }
+    let (lookup, name) = unsafe { (SurfaceLookup::active(p), CStr::from_ptr(name)) };
+    let mut def = material_named(lookup.library, lookup.plan, name);
+    if def.is_null() && editor_available() && !rendering_copy() {
+        // SAFETY: this editor holds the catalog for the duration of the lookup.
+        let catalog = unsafe { PlanRef::from_raw(app().catalog.get()) };
+        def = catalog.field(c"customMaterials").find_id(name);
+    }
+    def.as_ptr().cast_mut()
 }
 
 #[no_mangle]
 pub extern "C" fn rgb_times(rgb: u32, tint: u32) -> u32 {
-    let mut out: u32 = 0u32;
-    {
-        let mut i: i32 = 0;
-        while i < 24 {
-            out |= ((((rgb >> i) & 255u32) * ((tint >> i) & 255u32) + 127u32) / 255u32) << i;
-            i += 8;
-        }
+    let mut out = 0;
+    for shift in [0, 8, 16] {
+        out |= ((((rgb >> shift) & 255) * ((tint >> shift) & 255) + 127) / 255) << shift;
     }
-    return out;
+    out
 }
 
-unsafe fn base_color(m: *mut Json, fallback: u32) -> u32 {
-    let rgb: u32 = color(text(m, c"color".as_ptr().cast_mut()), fallback);
-    return if (*text(m, c"texture".as_ptr().cast_mut()) as i32) != 0 {
-        rgb_times(
-            rgb,
-            color(text(m, c"tint".as_ptr().cast_mut()), 16777215u32),
-        )
+fn color_field(item: PlanRef<'_>, key: &CStr, fallback: u32) -> u32 {
+    parse_color(item.text(key).to_bytes(), true).unwrap_or(fallback)
+}
+
+fn base_color(item: PlanRef<'_>, fallback: u32) -> u32 {
+    let color = color_field(item, c"color", fallback);
+    if item.text(c"texture").is_empty() {
+        color
     } else {
-        rgb
-    };
+        rgb_times(color, color_field(item, c"tint", 0xffffff))
+    }
 }
 
 #[no_mangle]
@@ -254,119 +249,106 @@ pub unsafe extern "C" fn plan_color(
     name: *mut i8,
     fallback: u32,
 ) -> u32 {
-    return base_color(material_def(lib, p, name), fallback);
+    if name.is_null() {
+        return fallback;
+    }
+    // SAFETY: all nodes are read only during the call.
+    let definition = unsafe {
+        material_named(
+            PlanRef::from_raw(lib.data),
+            PlanRef::from_raw(p),
+            CStr::from_ptr(name),
+        )
+    };
+    base_color(definition, fallback)
 }
 
-unsafe fn generator(name: *mut i8) -> *mut Json {
-    return get(
-        get(scene_library().data, c"generators".as_ptr().cast_mut()),
-        name,
-    );
+fn texture_generator<'a>(library: PlanRef<'a>, item: PlanRef<'_>) -> PlanRef<'a> {
+    library.field(c"generators").field(item.text(c"texture"))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn material_properties(map: *mut MaterialMap, p: *mut Json, def: *mut Json) {
-    p;
-    let g: *mut Json = generator(text(def, c"texture".as_ptr().cast_mut()));
-    (*map) = MaterialMap {
-        def: def,
-        rough: clamp(
-            number(def, c"roughness".as_ptr().cast_mut(), 0.85f64),
-            0.0f64,
-            1.0f64,
-        ),
-        metal: clamp(num(def, c"metalness".as_ptr().cast_mut()), 0.0f64, 1.0f64),
-        opacity: clamp(
-            number(def, c"opacity".as_ptr().cast_mut(), 1.0f64),
-            0.02f64,
-            1.0f64,
-        ),
-        transmission: clamp(
-            num(def, c"transmission".as_ptr().cast_mut()),
-            0.0f64,
-            1.0f64,
-        ),
+/// Construct the properties without allocating any image or graphics resource.
+/// The definition pointer is an identity for the native scene. Preparing pixels
+/// still requires the caller to pin the definition for that operation.
+pub(crate) fn surface_map(library: PlanRef<'_>, item: PlanRef<'_>) -> MaterialMap {
+    let generator = texture_generator(library, item);
+    let tile = read_pair(item, c"tile", read_pair(generator, c"tile", v(48., 48.)));
+    let color = base_color(item, 13157564);
+    let mut map = MaterialMap {
+        def: item.as_ptr().cast_mut(),
+        rough: clamp(item.number(c"roughness", 0.85), 0., 1.),
+        metal: clamp(item.num(c"metalness"), 0., 1.),
+        opacity: clamp(item.number(c"opacity", 1.), 0.02, 1.),
+        transmission: clamp(item.num(c"transmission"), 0., 1.),
         glow: clamp(
-            number(
-                def,
-                c"glow".as_ptr().cast_mut(),
-                num(def, c"emissiveIntensity".as_ptr().cast_mut()),
-            ),
-            0.0f64,
-            100.0f64,
+            item.number(c"glow", item.num(c"emissiveIntensity")),
+            0.,
+            100.,
         ),
-        bump: clamp(num(def, c"bump".as_ptr().cast_mut()), 0.0f64, 10.0f64),
-        angle: (clamp(
-            num(def, c"angle".as_ptr().cast_mut()),
-            -360i32 as f64,
-            360.0f64,
-        ) * 3.141592653589793f64)
-            / 180.0f64,
-        color: base_color(def, 13157564u32),
-        tint: color(text(def, c"tint".as_ptr().cast_mut()), 16777215u32),
-        tile: read_pair(
-            def,
-            c"tile".as_ptr().cast_mut(),
-            read_pair(g, c"tile".as_ptr().cast_mut(), v(48.0f64, 48.0f64)),
-        ),
-        offset: read_pair(def, c"offset".as_ptr().cast_mut(), v(0.0f64, 0.0f64)),
+        bump: clamp(item.num(c"bump"), 0., 10.),
+        angle: clamp(item.num(c"angle"), -360., 360.) * std::f64::consts::PI / 180.,
+        color,
+        tint: color_field(item, c"tint", 0xffffff),
+        light: color_field(item, c"emissive", color),
+        flame: item.is(c"texture", c"fx-flame"),
+        tile: v(clamp(tile.x, 0.1, 100000.), clamp(tile.y, 0.1, 100000.)),
+        offset: read_pair(item, c"offset", v(0., 0.)),
         ..Default::default()
     };
-    (*map).tile.x = clamp((*map).tile.x, 0.1f64, 100000.0f64);
-    (*map).tile.y = clamp((*map).tile.y, 0.1f64, 100000.0f64);
-    (*map).light = color(text(def, c"emissive".as_ptr().cast_mut()), (*map).color);
-    (*map).flame = is(
-        def,
-        c"texture".as_ptr().cast_mut(),
-        c"fx-flame".as_ptr().cast_mut(),
-    );
-    let kind: *mut i8 = text(def, c"materialClass".as_ptr().cast_mut());
-    if (*kind) == 0 || strcmp(kind, c"general".as_ptr().cast_mut()) == 0 {
+    let kind = item.text(c"materialClass").to_bytes();
+    if matches!(kind, b"" | b"general") {
+        return map;
+    }
+    map.metal = if matches!(kind, b"metal" | b"mirror") {
+        1.
+    } else {
+        0.
+    };
+    if !matches!(kind, b"transparent" | b"water" | b"translucent") {
+        map.opacity = 1.;
+    }
+    if !matches!(kind, b"transparent" | b"translucent") {
+        map.glow = 0.;
+    }
+    if !matches!(kind, b"transparent" | b"water") {
+        map.transmission = 0.;
+    }
+    match kind {
+        b"mirror" => map.rough = 0.02,
+        b"matte" => map.rough = map.rough.max(0.6),
+        b"polished" => map.rough = 0.12,
+        b"water" | b"transparent" => {
+            let water = kind == b"water";
+            map.rough = if water { 0.06 } else { 0.04 };
+            map.opacity = map.opacity.min(if water { 0.9 } else { 0.95 });
+            map.transmission = clamp(
+                item.number(c"transmission", if water { 0.6 } else { 0.9 }),
+                0.,
+                1.,
+            );
+        }
+        _ => {}
+    }
+    map
+}
+
+/// # Safety
+/// The scene catalog and definition are borrowed. Supply a fresh writable
+/// output record or null. Release any previous pixel buffers before reuse.
+#[no_mangle]
+pub unsafe extern "C" fn material_properties(map: *mut MaterialMap, _p: *mut Json, def: *mut Json) {
+    if map.is_null() {
         return;
     }
-    let metal: bool = strcmp(kind, c"metal".as_ptr().cast_mut()) == 0;
-    let mirror: bool = strcmp(kind, c"mirror".as_ptr().cast_mut()) == 0;
-    let water: bool = strcmp(kind, c"water".as_ptr().cast_mut()) == 0;
-    let glass: bool = strcmp(kind, c"transparent".as_ptr().cast_mut()) == 0;
-    (*map).metal = (if (metal as i32) != 0 || (mirror as i32) != 0 {
-        1
-    } else {
-        0
-    }) as f64;
-    if !glass && !water && !(strcmp(kind, c"translucent".as_ptr().cast_mut()) == 0) {
-        (*map).opacity = 1.0f64;
-    }
-    if !glass && !(strcmp(kind, c"translucent".as_ptr().cast_mut()) == 0) {
-        (*map).glow = 0.0f64;
-    }
-    if !glass && !water {
-        (*map).transmission = 0.0f64;
-    }
-    if mirror {
-        (*map).rough = 0.02f64;
-    } else if strcmp(kind, c"matte".as_ptr().cast_mut()) == 0 {
-        (*map).rough = fmax((*map).rough, 0.6f64);
-    } else if strcmp(kind, c"polished".as_ptr().cast_mut()) == 0 {
-        (*map).rough = 0.12f64;
-    } else if (water as i32) != 0 || (glass as i32) != 0 {
-        (*map).rough = if (water as i32) != 0 {
-            0.06f64
-        } else {
-            0.04f64
-        };
-        (*map).opacity = fmin(
-            (*map).opacity,
-            if (water as i32) != 0 { 0.9f64 } else { 0.95f64 },
-        );
-        (*map).transmission = clamp(
-            number(
-                def,
-                c"transmission".as_ptr().cast_mut(),
-                if (water as i32) != 0 { 0.6f64 } else { 0.9f64 },
-            ),
-            0.0f64,
-            1.0f64,
-        );
+    // SAFETY: build the entire value before publishing it to the caller.
+    let value = unsafe {
+        surface_map(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(def),
+        )
+    };
+    unsafe {
+        map.write(value);
     }
 }
 
@@ -734,31 +716,39 @@ fn prepared_map(maps: &[MaterialMap], def: *mut Json, glow: Option<f64>) -> Opti
 
 /// The plan, material definition and optional owner are borrowed from
 /// the live scene for the duration of this lookup.
-unsafe fn map_index(book: &mut SceneBook, p: *mut Json, def: *mut Json, owner: *mut Json) -> i32 {
+unsafe fn map_index(
+    book: &mut SceneBook,
+    lookup: SurfaceLookup<'_>,
+    def: PlanRef<'_>,
+    owner: PlanRef<'_>,
+) -> i32 {
     if def.is_null() {
         return -1;
     }
-    let shade = unsafe { PlanRef::from_raw(def) }.is(c"id", c"furn-lampshade");
+    let shade = def.id() == c"furn-lampshade";
+    let p = lookup.plan.as_ptr().cast_mut();
     let mut brightness = 1.;
     let glow = if shade
-        && unsafe { interior_lights(p, scene_view()) && light_state(p, owner, &mut brightness) }
-    {
+        && unsafe {
+            interior_lights(p, scene_view())
+                && light_state(p, owner.as_ptr().cast_mut(), &mut brightness)
+        } {
         0.9 * brightness
     } else {
         0.
     };
-    if let Some(i) = prepared_map(book.table().maps, def, shade.then_some(glow)) {
+    if let Some(i) = prepared_map(
+        book.table().maps,
+        def.as_ptr().cast_mut(),
+        shade.then_some(glow),
+    ) {
         return i as i32;
     }
     if book.0.n >= MAP_LIMIT {
         book.0.limited = true;
         return -1;
     }
-    let mut map = MaterialMap::default();
-    // SAFETY: initialize a local record before publishing it into the book.
-    unsafe {
-        material_properties(&mut map, p, def);
-    }
+    let mut map = surface_map(lookup.loaded, def);
     if shade {
         map.glow = glow;
     }
@@ -1305,6 +1295,9 @@ pub unsafe extern "C" fn surface_override(
         .cast_mut()
 }
 
+/// # Safety
+/// The live scene has exclusive access to its book. The owner and names
+/// must be readable independently of any storage that book may reallocate.
 #[no_mangle]
 pub unsafe extern "C" fn surface_finish(
     s: *mut Scene,
@@ -1313,41 +1306,56 @@ pub unsafe extern "C" fn surface_finish(
     base: *mut i8,
     mut fallback: u32,
 ) -> u32 {
+    if s.is_null() || slot.is_null() {
+        return fallback;
+    }
     if !(*s).proxy.is_null() {
         o = (*s).proxy;
     }
-    let mut name: *mut i8 = surface_override((*s).plan, o, slot);
-    if (*name) == 0 && !base.is_null() && (*base as i32) != 0 {
+    // SAFETY: the scene, definition nodes, and optional strings stay live
+    // throughout this call. No mutable book access overlaps the lookup.
+    let (lookup, owner, slot, base, table) = unsafe {
+        (
+            SurfaceLookup::read((*s).lib, (*s).plan),
+            PlanRef::from_raw(o),
+            CStr::from_ptr(slot),
+            if base.is_null() {
+                c""
+            } else {
+                CStr::from_ptr(base)
+            },
+            MaterialTable::read((*s).book),
+        )
+    };
+    let mut name = lookup.override_for(owner, slot);
+    if name.is_empty() {
         name = base;
     }
-    let table = MaterialTable::read((*s).book);
     if let Some(previous) = table.finish(fallback) {
-        if *name == 0 {
-            if let Some(map) = table.map(previous.map) {
-                name = id(map.def);
-            }
+        if name.is_empty() {
+            // SAFETY: the scene still owns the referenced material definition.
+            name = unsafe { PlanRef::from_raw(table.definition(previous.map)) }.id();
         }
         fallback = previous.rgb;
     }
-    if (*name) == 0 {
-        name = surface_default((*s).lib, (*s).plan, o, slot);
+    if name.is_empty() {
+        name = lookup.default_for(owner, slot);
     }
-    let def: *mut Json = material_def((*s).lib, (*s).plan, name);
-    let rgb: u32 = base_color(def, fallback);
+    let def = material_named(lookup.library, lookup.plan, name);
+    let rgb = base_color(def, fallback);
     // SAFETY: the scene builder holds the only writable book for this
     // operation. The temporary read above ends before either array grows.
     let Some(book) = (unsafe { SceneBook::borrow((*s).book) }) else {
         return rgb;
     };
-    let slot = CStr::from_ptr(slot);
-    if *id(o) == 0 && (*s).room < 0 && slot != c"ground" {
+    if owner.id().is_empty() && (*s).room < 0 && slot != c"ground" {
         return rgb;
     }
     if book.0.count >= FINISH_LIMIT {
         book.0.limited = true;
         return rgb;
     }
-    let index = map_index(book, (*s).plan, def, o);
+    let index = map_index(book, lookup, def, owner);
     book.intern(
         FinishRef {
             owner: o,
@@ -1362,189 +1370,194 @@ pub unsafe extern "C" fn surface_finish(
     )
 }
 
-unsafe fn fresh_id(m: *mut Json, prefix: *mut i8) {
-    let temp: *mut Json = node(OBJECT);
-    let t: *mut Json = create(temp, c"materials".as_ptr().cast_mut(), null_mut::<i8>());
-    let mut key: [i8; 128] = [0; 128];
-    snprintf(
-        &raw mut key as *mut i8,
-        size_of::<[i8; 128]>(),
-        c"%s:%s".as_ptr().cast_mut(),
-        prefix,
-        id(t),
-    );
-    setstr(m, c"id".as_ptr().cast_mut(), &raw mut key as *mut i8);
-    drop(temp);
+fn fresh_id(mut item: PlanEdit<'_>, prefix: &CStr) {
+    let serial = entity_name(b'm');
+    let key = bounded_label(&[prefix, c":", &serial], 127);
+    item.set_text(c"id", &key);
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn material_draft(source: *mut Json, keep_id: bool) -> *mut Json {
-    let m: *mut Json = if !source.is_null() {
-        copy(source)
-    } else {
-        node(OBJECT)
-    };
+fn draft_finish(library: PlanRef<'_>, source: PlanRef<'_>, keep_id: bool) -> json::Owned {
+    let mut draft = source.duplicate().unwrap_or_else(json::Owned::empty_object);
+    let mut item = draft.edit();
     if source.is_null() {
-        setstr(
-            m,
-            c"name".as_ptr().cast_mut(),
-            c"Custom Material".as_ptr().cast_mut(),
-        );
-        setstr(
-            m,
-            c"color".as_ptr().cast_mut(),
-            c"#c8c4bc".as_ptr().cast_mut(),
-        );
+        item.set_text(c"name", c"Custom Material");
+        item.set_text(c"color", c"#c8c4bc");
     } else {
-        let g: *mut Json = generator(text(source, c"texture".as_ptr().cast_mut()));
-        let params: *mut Json = get(source, c"textureParams".as_ptr().cast_mut());
-        let accent: *mut i8 = text(g, c"accent".as_ptr().cast_mut());
-        let main_color: *mut i8 = text(params, text(g, c"primary".as_ptr().cast_mut()));
-        if source
-            == get(
-                get(scene_library().data, c"materials".as_ptr().cast_mut()),
-                id(source),
-            )
-            && (valid_color(main_color) as i32) != 0
+        let generator = texture_generator(library, source);
+        let params = source.field(c"textureParams");
+        let accent = generator.text(c"accent");
+        let primary = params.text(generator.text(c"primary"));
+        if source.same_node(library.field(c"materials").field(source.id()))
+            && parse_color(primary.to_bytes(), false).is_some()
         {
-            setstr(m, c"color".as_ptr().cast_mut(), main_color);
+            item.set_text(c"color", primary);
         }
-        if get(m, c"accent".as_ptr().cast_mut()).is_null()
-            && (*accent as i32) != 0
-            && (valid_color(text(params, accent)) as i32) != 0
+        if source.field(c"accent").is_null()
+            && !accent.is_empty()
+            && parse_color(params.text(accent).to_bytes(), false).is_some()
         {
-            setstr(m, c"accent".as_ptr().cast_mut(), text(params, accent));
+            item.set_text(c"accent", params.text(accent));
         }
-        if get(m, c"glow".as_ptr().cast_mut()).is_null()
-            && !get(m, c"emissiveIntensity".as_ptr().cast_mut()).is_null()
-        {
-            setnum(
-                m,
-                c"glow".as_ptr().cast_mut(),
-                num(m, c"emissiveIntensity".as_ptr().cast_mut()),
-            );
+        if source.field(c"glow").is_null() && !source.field(c"emissiveIntensity").is_null() {
+            item.set_number(c"glow", source.num(c"emissiveIntensity"));
         }
         if !keep_id {
-            let mut name: [i8; 4096] = [0; 4096];
-            let mut base: [u16; 1024] = [0; 1024];
-            write_wide_label(&mut base, PlanRef::from_raw(m).text(c"name"));
-            wcscat(&raw mut base as *mut u16, wide_ptr!(" (copy)"));
-            if (WideCharToMultiByte(
-                65001u32,
-                0u32,
-                &raw mut base as *mut u16,
-                -1i32,
-                &raw mut name as *mut i8,
-                (size_of::<[i8; 4096]>() as i32),
-                null_mut::<i8>(),
-                null_mut::<i32>(),
-            ) != 0)
-            {
-                setstr(m, c"name".as_ptr().cast_mut(), &raw mut name as *mut i8);
-            }
-            unset(m, c"category".as_ptr().cast_mut());
-            setstr(m, c"basedOn".as_ptr().cast_mut(), id(source));
+            let mut name = [0; 1024];
+            write_suffixed_label(&mut name, source.text(c"name"), " (copy)");
+            let label =
+                CString::new(String::from_utf16_lossy(wide_content(&name))).unwrap_or_default();
+            item.set_text(c"name", &label);
+            item.unset(c"category");
+            item.set_text(c"basedOn", source.id());
         }
     }
-    if !keep_id || (*id(m)) == 0 {
-        fresh_id(m, c"custom".as_ptr().cast_mut());
+    if !keep_id || item.view().id().is_empty() {
+        fresh_id(draft.edit(), c"custom");
     }
-    sanitize_material(m);
-    return m;
+    sanitize_material(draft.edit());
+    draft
 }
 
+/// # Safety
+/// The source must be null or live for this read. The caller owns the returned copy.
+#[no_mangle]
+pub unsafe extern "C" fn material_draft(source: *mut Json, keep_id: bool) -> *mut Json {
+    // SAFETY: nothing borrowed from the scene escapes in the new tree.
+    let (library, source) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(source),
+        )
+    };
+    draft_finish(library, source, keep_id).into_raw()
+}
+
+const CUSTOM_MATERIAL_LIMIT: i32 = 2048;
+
+/// Keep the identity of the new node through a replacement or append.
+/// The returned pointer is for the native caller and belongs to the plan.
+fn store_finish(mut plan: PlanEdit<'_>, mut draft: json::Owned) -> *mut Json {
+    if draft.view().id().is_empty() {
+        return null_mut();
+    }
+    sanitize_material(draft.edit());
+    if plan.view().field(c"customMaterials").kind() == NIL {
+        plan.replace(c"customMaterials", json::Owned::empty_array());
+    }
+    let mut list = plan.field(c"customMaterials");
+    if list.view().kind() != ARRAY {
+        return null_mut();
+    }
+    let stored = draft.as_mut_ptr();
+    let existing = list.view().find_id(draft.view().id());
+    if let Some(index) = list.view().child_index(existing.as_ptr().cast_mut()) {
+        if list.exchange(index, draft).is_none() {
+            return null_mut();
+        }
+    } else if list.view().count() >= CUSTOM_MATERIAL_LIMIT || !list.append_owned(draft) {
+        return null_mut();
+    }
+    stored
+}
+
+/// # Safety
+/// The plan is editable and the draft is null or readable. The draft may
+/// itself be an existing material that this call replaces.
 #[no_mangle]
 pub unsafe extern "C" fn save_material(p: *mut Json, draft: *mut Json) -> *mut Json {
-    if draft.is_null() || (*id(draft)) == 0 {
-        return null_mut::<Json>();
-    }
-    let list: *mut Json = ensure(p, c"customMaterials".as_ptr().cast_mut(), ARRAY);
-    if list.is_null() {
-        return null_mut::<Json>();
-    }
-    let m: *mut Json = copy(draft);
-    sanitize_material(m);
-    {
-        let mut i: i32 = 0;
-        while i < count(list) {
-            if is(at(list, i), c"id".as_ptr().cast_mut(), id(m)) {
-                drop(at(list, i));
-                (*(*list).child.offset(i as isize)) = m;
-                return m;
-            }
-            i += 1;
-        }
-    }
-    if count(list) >= 2048 {
-        drop(m);
-        return null_mut::<Json>();
-    }
-    return push(list, m);
+    // SAFETY: take an independent copy before editing the destination.
+    let Some(copy) = (unsafe { PlanRef::from_raw(draft) }).duplicate() else {
+        return null_mut();
+    };
+    store_finish(unsafe { PlanEdit::from_raw(p) }, copy)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn blend_material(
-    p: *mut Json,
-    mut base: *mut Json,
-    paint: *mut Json,
-) -> *mut Json {
-    if base.is_null()
-        || (*text(base, c"texture".as_ptr().cast_mut())) == 0
-        || paint.is_null()
-        || (*text(paint, c"texture".as_ptr().cast_mut()) as i32) != 0
-    {
-        return null_mut::<Json>();
+enum Blend<'a> {
+    Existing(PlanRef<'a>),
+    New(json::Owned),
+}
+
+fn blend<'a>(
+    lookup: SurfaceLookup<'a>,
+    user: PlanRef<'a>,
+    mut base: PlanRef<'a>,
+    paint: PlanRef<'_>,
+) -> Option<Blend<'a>> {
+    if base.text(c"texture").is_empty() || paint.is_null() || !paint.text(c"texture").is_empty() {
+        return None;
     }
-    let mark: *mut i8 = c"--PAINTED: ".as_ptr().cast_mut();
-    if !strstr(text(base, c"name".as_ptr().cast_mut()), mark).is_null() {
-        let original: *mut Json = catalog_material(p, text(base, c"basedOn".as_ptr().cast_mut()));
+    let mark = c"--PAINTED: ";
+    if base
+        .text(c"name")
+        .to_bytes()
+        .windows(mark.count_bytes())
+        .any(|s| s == mark.to_bytes())
+    {
+        let id = base.text(c"basedOn");
+        let original = material_named(lookup.library, lookup.plan, id);
+        let original = if original.is_null() {
+            user.field(c"customMaterials").find_id(id)
+        } else {
+            original
+        };
         if !original.is_null() {
             base = original;
         }
     }
-    let mut name: [i8; 540] = [0; 540];
-    snprintf(
-        &raw mut name as *mut i8,
-        size_of::<[i8; 540]>(),
-        c"%s%s%s".as_ptr().cast_mut(),
-        text(base, c"name".as_ptr().cast_mut()),
-        mark,
-        text(paint, c"name".as_ptr().cast_mut()),
-    );
-    let list: *mut Json = get(p, c"customMaterials".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(list) {
-            {
-                let m: *mut Json = at(list, i);
-                if (is(m, c"basedOn".as_ptr().cast_mut(), id(base)) as i32) != 0
-                    && (is(m, c"name".as_ptr().cast_mut(), &raw mut name as *mut i8) as i32) != 0
-                    && _stricmp(
-                        text(m, c"tint".as_ptr().cast_mut()),
-                        text(paint, c"color".as_ptr().cast_mut()),
-                    ) == 0
-                {
-                    return m;
-                }
-            }
-            i += 1;
-        }
+    let name = bounded_label(&[base.text(c"name"), mark, paint.text(c"name")], 539);
+    let tint = paint.text(c"color");
+    let existing = lookup
+        .plan
+        .field(c"customMaterials")
+        .children()
+        .find(|item| {
+            item.is(c"basedOn", base.id())
+                && item.is(c"name", &name)
+                && item
+                    .text(c"tint")
+                    .to_bytes()
+                    .eq_ignore_ascii_case(tint.to_bytes())
+        });
+    if let Some(item) = existing {
+        return Some(Blend::Existing(item));
     }
-    let m: *mut Json = material_draft(base, false);
-    setstr(m, c"name".as_ptr().cast_mut(), &raw mut name as *mut i8);
-    setstr(
-        m,
-        c"category".as_ptr().cast_mut(),
-        c"Blended".as_ptr().cast_mut(),
-    );
-    setstr(
-        m,
-        c"tint".as_ptr().cast_mut(),
-        text(paint, c"color".as_ptr().cast_mut()),
-    );
-    let result: *mut Json = save_material(p, m);
-    drop(m);
-    return result;
+    let mut draft = draft_finish(lookup.library, base, false);
+    let mut item = draft.edit();
+    item.set_text(c"name", &name);
+    item.set_text(c"category", c"Blended");
+    item.set_text(c"tint", tint);
+    Some(Blend::New(draft))
+}
+
+/// # Safety
+/// The plan must be editable and the other inputs readable. The result
+/// belongs to the plan, including when a matching blend already existed.
+#[no_mangle]
+pub unsafe extern "C" fn blend_material(
+    p: *mut Json,
+    base: *mut Json,
+    paint: *mut Json,
+) -> *mut Json {
+    // SAFETY: finish all reads, including those of plan-owned inputs, before
+    // transferring the independent draft into the plan.
+    let result = unsafe {
+        let user = if editor_available() && !rendering_copy() {
+            PlanRef::from_raw(app().catalog.get())
+        } else {
+            PlanRef::empty()
+        };
+        blend(
+            SurfaceLookup::active(p),
+            user,
+            PlanRef::from_raw(base),
+            PlanRef::from_raw(paint),
+        )
+    };
+    match result {
+        None => null_mut(),
+        Some(Blend::Existing(item)) => item.as_ptr().cast_mut(),
+        Some(Blend::New(draft)) => store_finish(unsafe { PlanEdit::from_raw(p) }, draft),
+    }
 }
 
 /// The stored size of every embedded image, which the plan limits to 16 MiB.
@@ -1685,7 +1698,7 @@ pub unsafe extern "C" fn transfer_texture(
         let image: *mut Json = copy(source);
         loop {
             {
-                fresh_id(image, c"img".as_ptr().cast_mut());
+                fresh_id(PlanEdit::from_raw(image), c"img");
             }
             if find_id(items, id(image)).is_null() {
                 break;
@@ -1773,7 +1786,7 @@ pub unsafe extern "C" fn catalog_install(p: *mut Json, m: *mut Json) -> bool {
         return true;
     }
     let list: *mut Json = get(p, c"customMaterials".as_ptr().cast_mut());
-    if (!list.is_null() && (*list).kind != ARRAY) || count(list) >= 2048 {
+    if (!list.is_null() && (*list).kind != ARRAY) || count(list) >= CUSTOM_MATERIAL_LIMIT {
         return false;
     }
     let name: *mut i8 = text(m, c"texture".as_ptr().cast_mut());
@@ -1955,7 +1968,7 @@ pub unsafe extern "C" fn transfer_finish(
         }
         loop {
             {
-                fresh_id(draft, c"custom".as_ptr().cast_mut());
+                fresh_id(PlanEdit::from_raw(draft), c"custom");
             }
             if find_id(list, id(draft)).is_null() {
                 break;
@@ -2007,7 +2020,7 @@ unsafe fn take_finish(
             i += 1;
         }
     }
-    if count(list) >= 2048 || (!list.is_null() && (*list).kind != ARRAY) {
+    if count(list) >= CUSTOM_MATERIAL_LIMIT || (!list.is_null() && (*list).kind != ARRAY) {
         drop(draft);
         return false;
     }
@@ -2018,7 +2031,7 @@ unsafe fn take_finish(
     };
     setstr(draft, c"basedOn".as_ptr().cast_mut(), base);
     setstr(draft, c"category".as_ptr().cast_mut(), folder);
-    fresh_id(draft, c"user".as_ptr().cast_mut());
+    fresh_id(PlanEdit::from_raw(draft), c"user");
     let mut ok: bool = !asset || (copy_texture(dest, image0) as i32) != 0;
     if ok {
         ok = (save_material(dest, draft) != (null_mut::<c_void>() as *mut Json));
@@ -2119,7 +2132,12 @@ unsafe fn texture_options(draft: *mut Json) -> *mut Json {
 }
 
 unsafe fn apply_colors(m: *mut Json) {
-    let g: *mut Json = generator(text(m, c"texture".as_ptr().cast_mut()));
+    let g: *mut Json = texture_generator(
+        PlanRef::from_raw(scene_library().data),
+        PlanRef::from_raw(m),
+    )
+    .as_ptr()
+    .cast_mut();
     if g.is_null() {
         return;
     }
@@ -2217,7 +2235,12 @@ unsafe fn change_class(m: *mut Json) {
 }
 
 unsafe fn init_texture(m: *mut Json, edit: *mut Json) {
-    let g: *mut Json = generator(text(m, c"texture".as_ptr().cast_mut()));
+    let g: *mut Json = texture_generator(
+        PlanRef::from_raw(scene_library().data),
+        PlanRef::from_raw(m),
+    )
+    .as_ptr()
+    .cast_mut();
     let params: *mut Json = get(g, c"defaults".as_ptr().cast_mut());
     unset(m, c"textureParams".as_ptr().cast_mut());
     if (*text(m, c"texture".as_ptr().cast_mut())) == 0 {
@@ -2273,9 +2296,9 @@ unsafe fn init_texture(m: *mut Json, edit: *mut Json) {
             num(g, c"bump".as_ptr().cast_mut()),
         );
         pair_value(
-            m,
-            c"tile".as_ptr().cast_mut(),
-            read_pair(g, c"tile".as_ptr().cast_mut(), v(48.0f64, 48.0f64)),
+            read_pair(PlanRef::from_raw(g), c"tile", v(48.0f64, 48.0f64)),
+            PlanEdit::from_raw(m),
+            c"tile",
         );
     } else if strncmp(
         text(m, c"texture".as_ptr().cast_mut()),
@@ -2296,12 +2319,12 @@ unsafe fn init_texture(m: *mut Json, edit: *mut Json) {
         }
         if !image0.is_null() {
             pair_value(
-                m,
-                c"tile".as_ptr().cast_mut(),
                 v(
                     number(image0, c"width".as_ptr().cast_mut(), 48.0f64),
                     number(image0, c"height".as_ptr().cast_mut(), 48.0f64),
                 ),
+                PlanEdit::from_raw(m),
+                c"tile",
             );
         }
         if get(m, c"tint".as_ptr().cast_mut()).is_null() {
@@ -2318,16 +2341,19 @@ unsafe fn update_finish_fields(m: *mut Json) {
     let edit: *mut Json = get(m, c"_edit".as_ptr().cast_mut());
     let pat: *mut Json = material_pattern(m);
     let tile: V = read_pair(
-        m,
-        c"tile".as_ptr().cast_mut(),
+        PlanRef::from_raw(m),
+        c"tile",
         read_pair(
-            generator(text(m, c"texture".as_ptr().cast_mut())),
-            c"tile".as_ptr().cast_mut(),
+            texture_generator(
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(m),
+            ),
+            c"tile",
             v(48.0f64, 48.0f64),
         ),
     );
-    let offset0: V = read_pair(m, c"offset".as_ptr().cast_mut(), v(0.0f64, 0.0f64));
-    let shift: V = read_pair(pat, c"offset".as_ptr().cast_mut(), v(0.0f64, 0.0f64));
+    let offset0: V = read_pair(PlanRef::from_raw(m), c"offset", v(0.0f64, 0.0f64));
+    let shift: V = read_pair(PlanRef::from_raw(pat), c"offset", v(0.0f64, 0.0f64));
     setnum(edit, c"width".as_ptr().cast_mut(), tile.x);
     setnum(edit, c"height".as_ptr().cast_mut(), tile.y);
     setnum(edit, c"x".as_ptr().cast_mut(), offset0.x);
@@ -2344,7 +2370,7 @@ unsafe fn update_finish_fields(m: *mut Json) {
 
 unsafe fn place_finish(m: *mut Json, pos: V, mut angle: f64) {
     if pos.x != 0.0 || pos.y != 0.0 {
-        pair_value(m, c"offset".as_ptr().cast_mut(), pos);
+        pair_value(pos, PlanEdit::from_raw(m), c"offset");
     } else {
         unset(m, c"offset".as_ptr().cast_mut());
     }
@@ -2464,8 +2490,6 @@ pub unsafe extern "C" fn change_finish(m: *mut Json, key: *mut i8, value: *mut J
             setnum(pat, c"height".as_ptr().cast_mut(), cur.y);
             if sync {
                 pair_value(
-                    m,
-                    c"tile".as_ptr().cast_mut(),
                     finish_size(
                         v(
                             (tile.x * cur.x) / fmax(0.05f64, size.x),
@@ -2474,6 +2498,8 @@ pub unsafe extern "C" fn change_finish(m: *mut Json, key: *mut i8, value: *mut J
                         0.1f64,
                         100000.0f64,
                     ),
+                    PlanEdit::from_raw(m),
+                    c"tile",
                 );
             }
         }
@@ -2509,7 +2535,7 @@ pub unsafe extern "C" fn change_finish(m: *mut Json, key: *mut i8, value: *mut J
             );
         }
         next = finish_size(next, 0.1f64, 100000.0f64);
-        pair_value(m, c"tile".as_ptr().cast_mut(), next);
+        pair_value(next, PlanEdit::from_raw(m), c"tile");
         if (sync as i32) != 0 && !get(m, c"pattern".as_ptr().cast_mut()).is_null() {
             let sx: f64 = next.x / fmax(tile.x, 0.1f64);
             let sy: f64 = if (pattern_height(pat) as i32) != 0 {
@@ -2553,7 +2579,7 @@ pub unsafe extern "C" fn change_finish(m: *mut Json, key: *mut i8, value: *mut J
     {
         apply_colors(m);
     }
-    sanitize_material(m);
+    sanitize_material(PlanEdit::from_raw(m));
     update_finish_fields(m);
 }
 
@@ -2644,7 +2670,7 @@ unsafe fn pending_picture(work: *mut Json) -> *mut Json {
     {
         return null_mut::<Json>();
     }
-    let tile: V = read_pair(work, c"tile".as_ptr().cast_mut(), v(48.0f64, 48.0f64));
+    let tile: V = read_pair(PlanRef::from_raw(work), c"tile", v(48.0f64, 48.0f64));
     setnum(asset, c"width".as_ptr().cast_mut(), tile.x);
     setnum(asset, c"height".as_ptr().cast_mut(), tile.y);
     return asset;
@@ -2744,7 +2770,7 @@ unsafe fn browse_finish(ctx: &mut FinishEdit<'_>) -> bool {
         return false;
     }
     texture_name(asset);
-    fresh_id(asset, c"tx".as_ptr().cast_mut());
+    fresh_id(PlanEdit::from_raw(asset), c"tx");
     let work: *mut Json = (*ctx).work;
     let edit: *mut Json = get(work, c"_edit".as_ptr().cast_mut());
     let old: *mut Json = get(edit, c"photo".as_ptr().cast_mut());
@@ -2847,7 +2873,7 @@ unsafe fn browse_finish(ctx: &mut FinishEdit<'_>) -> bool {
             100000.0f64,
         ),
     );
-    pair_value(work, c"tile".as_ptr().cast_mut(), tile);
+    pair_value(tile, PlanEdit::from_raw(work), c"tile");
     setnum(asset, c"width".as_ptr().cast_mut(), tile.x);
     setnum(asset, c"height".as_ptr().cast_mut(), tile.y);
     setbool(edit, c"touched".as_ptr().cast_mut(), true);
@@ -2867,7 +2893,7 @@ unsafe fn clean_finish_draft(work: *mut Json) {
     }
     trim_field(work, c"name".as_ptr().cast_mut());
     trim_field(work, c"category".as_ptr().cast_mut());
-    sanitize_material(work);
+    sanitize_material(PlanEdit::from_raw(work));
 }
 
 unsafe extern "C" fn finish_action(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
@@ -2987,7 +3013,369 @@ unsafe fn edit_finish(
     if importing && !browse_finish(&mut context) {
         return false;
     }
-    let mut f: [Setting; 39] = [Setting { page: wide_ptr!("General"), path: c"name".as_ptr().cast_mut(), label: wide_ptr!("Name"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"category".as_ptr().cast_mut(), label: wide_ptr!("Category"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"color".as_ptr().cast_mut(), label: wide_ptr!("Main color"), type_: HEX_COLOR, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"accent".as_ptr().cast_mut(), label: wide_ptr!("Accent or joint color"), type_: HEX_COLOR, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"_edit.blend".as_ptr().cast_mut(), label: wide_ptr!("Blend with texture"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"tint".as_ptr().cast_mut(), label: wide_ptr!("Texture tint"), type_: HEX_COLOR, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"#ffffff".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"materialClass".as_ptr().cast_mut(), label: wide_ptr!("Material class"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"general=General Material|matte=Matte|plastic=Plastic|polished=Polished|mirror=Mirror|metal=Shiny Metal|translucent=Translucent|transparent=Transparent|water=Water".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"doubleSided".as_ptr().cast_mut(), label: wide_ptr!("Show both sides"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Texture"), path: c"texture".as_ptr().cast_mut(), label: wide_ptr!("Texture"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: textures }, Setting { page: wide_ptr!("Texture"), path: c"_edit.width".as_ptr().cast_mut(), label: wide_ptr!("Repeat width"), type_: POSITIVE, initial: 48.0f64, min: 0.1f64, max: 100000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Texture"), path: c"_edit.height".as_ptr().cast_mut(), label: wide_ptr!("Repeat height"), type_: POSITIVE, initial: 48.0f64, min: 0.1f64, max: 100000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Texture"), path: c"_edit.retain".as_ptr().cast_mut(), label: wide_ptr!("Retain aspect ratio"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Texture"), path: c"patternSync".as_ptr().cast_mut(), label: wide_ptr!("Sync pattern and texture"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Texture"), path: c"_edit.x".as_ptr().cast_mut(), label: wide_ptr!("Horizontal offset"), type_: DISTANCE, initial: 0.0f64, min:  -100000.0f64 , max: 100000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Texture"), path: c"_edit.y".as_ptr().cast_mut(), label: wide_ptr!("Vertical offset"), type_: DISTANCE, initial: 0.0f64, min:  -100000.0f64 , max: 100000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Texture"), path: c"angle".as_ptr().cast_mut(), label: wide_ptr!("Angle (degrees)"), type_: REAL_VALUE, initial: 0.0f64, min:   -360i32  as f64 , max: 360.0f64, ..Default::default() }, Setting { page: wide_ptr!("Texture"), path: c"bump".as_ptr().cast_mut(), label: wide_ptr!("Relief"), type_: REAL_VALUE, initial: 0.0f64, min: 0.0f64, max: 10.0f64, ..Default::default() }, Setting { page: wide_ptr!("Finish"), path: c"roughness".as_ptr().cast_mut(), label: wide_ptr!("Roughness"), type_: REAL_VALUE, initial: 0.8f64, min: 0.0f64, max: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Finish"), path: c"metalness".as_ptr().cast_mut(), label: wide_ptr!("Metallic"), type_: REAL_VALUE, initial: 0.0f64, min: 0.0f64, max: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Finish"), path: c"opacity".as_ptr().cast_mut(), label: wide_ptr!("Opacity"), type_: REAL_VALUE, initial: 1.0f64, min: 0.02f64, max: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Finish"), path: c"transmission".as_ptr().cast_mut(), label: wide_ptr!("Light transmission"), type_: REAL_VALUE, initial: 0.0f64, min: 0.0f64, max: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Finish"), path: c"emissive".as_ptr().cast_mut(), label: wide_ptr!("Emitted light color"), type_: HEX_COLOR, ..Default::default() }, Setting { page: wide_ptr!("Finish"), path: c"glow".as_ptr().cast_mut(), label: wide_ptr!("Glow"), type_: REAL_VALUE, initial: 0.0f64, min: 0.0f64, max: 100.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pattern"), path: c"_edit.automatic".as_ptr().cast_mut(), label: wide_ptr!("Follow texture layout"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pattern"), path: c"_edit.pattern.type".as_ptr().cast_mut(), label: wide_ptr!("Line pattern"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"none=No pattern|lines=Parallel lines|crosshatch=Crosshatch|grid=Grid|grid-offset=Offset grid|grid-step=Step grid|brick=Brick|tile=Tile|shingles=Shingles|siding=Siding|herringbone=Herringbone|stone=Stone|concrete=Concrete|sand=Sand".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Pattern"), path: c"_edit.pattern.width".as_ptr().cast_mut(), label: wide_ptr!("Width"), type_: POSITIVE, initial: 12.0f64, min: 0.05f64, max: 10000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pattern"), path: c"_edit.pattern.height".as_ptr().cast_mut(), label: wide_ptr!("Height"), type_: POSITIVE, initial: 12.0f64, min: 0.05f64, max: 10000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pattern"), path: c"_edit.retainPattern".as_ptr().cast_mut(), label: wide_ptr!("Retain aspect ratio"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pattern"), path: c"_edit.pattern.rowOffset".as_ptr().cast_mut(), label: wide_ptr!("Row offset (fraction)"), type_: REAL_VALUE, initial: 0.5f64, min: 0.0f64, max: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pattern"), path: c"_edit.pattern.angle".as_ptr().cast_mut(), label: wide_ptr!("Angle (degrees)"), type_: REAL_VALUE, initial: 0.0f64, min:   -360i32  as f64 , max: 360.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pattern"), path: c"_edit.patternX".as_ptr().cast_mut(), label: wide_ptr!("Horizontal offset"), type_: DISTANCE, initial: 0.0f64, min:  -100000.0f64 , max: 100000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pattern"), path: c"_edit.patternY".as_ptr().cast_mut(), label: wide_ptr!("Vertical offset"), type_: DISTANCE, initial: 0.0f64, min:  -100000.0f64 , max: 100000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pattern lines"), path: c"_edit.pattern.lineColor".as_ptr().cast_mut(), label: wide_ptr!("Line color"), type_: HEX_COLOR, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"#000000".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Pattern lines"), path: c"_edit.pattern.lineWeight".as_ptr().cast_mut(), label: wide_ptr!("Line weight"), type_: REAL_VALUE, initial: 1.0f64, min: 0.25f64, max: 20.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pattern lines"), path: c"_edit.pattern.shading".as_ptr().cast_mut(), label: wide_ptr!("Shading (%)"), type_: REAL_VALUE, initial: 50.0f64, min: 0.0f64, max: 100.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pattern lines"), path: c"patternSync".as_ptr().cast_mut(), label: wide_ptr!("Sync pattern and texture"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Image"), path: c"_browse".as_ptr().cast_mut(), label: wide_ptr!("Texture image"), type_: ACTION_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Browse...".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Image"), path: c"_edit.useImage".as_ptr().cast_mut(), label: wide_ptr!("Restore image color"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Image"), path: c"_library".as_ptr().cast_mut(), label: wide_ptr!("User Catalog"), type_: ACTION_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Add to Library".as_ptr().cast_mut(), ..Default::default() }];
+    let mut f: [Setting; 39] = [
+        Setting {
+            page: wide_ptr!("General"),
+            path: c"name".as_ptr().cast_mut(),
+            label: wide_ptr!("Name"),
+            type_: LABEL,
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("General"),
+            path: c"category".as_ptr().cast_mut(),
+            label: wide_ptr!("Category"),
+            type_: LABEL,
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("General"),
+            path: c"color".as_ptr().cast_mut(),
+            label: wide_ptr!("Main color"),
+            type_: HEX_COLOR,
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("General"),
+            path: c"accent".as_ptr().cast_mut(),
+            label: wide_ptr!("Accent or joint color"),
+            type_: HEX_COLOR,
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("General"),
+            path: c"_edit.blend".as_ptr().cast_mut(),
+            label: wide_ptr!("Blend with texture"),
+            type_: CHECK_BOX,
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("General"),
+            path: c"tint".as_ptr().cast_mut(),
+            label: wide_ptr!("Texture tint"),
+            type_: HEX_COLOR,
+            initial: 0.0f64,
+            min: 0.0f64,
+            max: 0.0f64,
+            options: c"#ffffff".as_ptr().cast_mut(),
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("General"),
+            path: c"materialClass".as_ptr().cast_mut(),
+            label: wide_ptr!("Material class"),
+            type_: CHOICE,
+            initial: 0.0f64,
+            min: 0.0f64,
+            max: 0.0f64,
+            options: MATERIAL_CLASSES.as_ptr().cast_mut(),
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("General"),
+            path: c"doubleSided".as_ptr().cast_mut(),
+            label: wide_ptr!("Show both sides"),
+            type_: CHECK_BOX,
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("Texture"),
+            path: c"texture".as_ptr().cast_mut(),
+            label: wide_ptr!("Texture"),
+            type_: CHOICE,
+            initial: 0.0f64,
+            min: 0.0f64,
+            max: 0.0f64,
+            options: null_mut::<i8>(),
+            items: textures,
+        },
+        Setting {
+            page: wide_ptr!("Texture"),
+            path: c"_edit.width".as_ptr().cast_mut(),
+            label: wide_ptr!("Repeat width"),
+            type_: POSITIVE,
+            initial: 48.0f64,
+            min: 0.1f64,
+            max: 100000.0f64,
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("Texture"),
+            path: c"_edit.height".as_ptr().cast_mut(),
+            label: wide_ptr!("Repeat height"),
+            type_: POSITIVE,
+            initial: 48.0f64,
+            min: 0.1f64,
+            max: 100000.0f64,
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("Texture"),
+            path: c"_edit.retain".as_ptr().cast_mut(),
+            label: wide_ptr!("Retain aspect ratio"),
+            type_: CHECK_BOX,
+            initial: 1.0f64,
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("Texture"),
+            path: c"patternSync".as_ptr().cast_mut(),
+            label: wide_ptr!("Sync pattern and texture"),
+            type_: CHECK_BOX,
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("Texture"),
+            path: c"_edit.x".as_ptr().cast_mut(),
+            label: wide_ptr!("Horizontal offset"),
+            type_: DISTANCE,
+            initial: 0.0f64,
+            min: -100000.0f64,
+            max: 100000.0f64,
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("Texture"),
+            path: c"_edit.y".as_ptr().cast_mut(),
+            label: wide_ptr!("Vertical offset"),
+            type_: DISTANCE,
+            initial: 0.0f64,
+            min: -100000.0f64,
+            max: 100000.0f64,
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("Texture"),
+            path: c"angle".as_ptr().cast_mut(),
+            label: wide_ptr!("Angle (degrees)"),
+            type_: REAL_VALUE,
+            initial: 0.0f64,
+            min: -360i32 as f64,
+            max: 360.0f64,
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("Texture"),
+            path: c"bump".as_ptr().cast_mut(),
+            label: wide_ptr!("Relief"),
+            type_: REAL_VALUE,
+            initial: 0.0f64,
+            min: 0.0f64,
+            max: 10.0f64,
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("Finish"),
+            path: c"roughness".as_ptr().cast_mut(),
+            label: wide_ptr!("Roughness"),
+            type_: REAL_VALUE,
+            initial: 0.8f64,
+            min: 0.0f64,
+            max: 1.0f64,
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("Finish"),
+            path: c"metalness".as_ptr().cast_mut(),
+            label: wide_ptr!("Metallic"),
+            type_: REAL_VALUE,
+            initial: 0.0f64,
+            min: 0.0f64,
+            max: 1.0f64,
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("Finish"),
+            path: c"opacity".as_ptr().cast_mut(),
+            label: wide_ptr!("Opacity"),
+            type_: REAL_VALUE,
+            initial: 1.0f64,
+            min: 0.02f64,
+            max: 1.0f64,
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("Finish"),
+            path: c"transmission".as_ptr().cast_mut(),
+            label: wide_ptr!("Light transmission"),
+            type_: REAL_VALUE,
+            initial: 0.0f64,
+            min: 0.0f64,
+            max: 1.0f64,
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("Finish"),
+            path: c"emissive".as_ptr().cast_mut(),
+            label: wide_ptr!("Emitted light color"),
+            type_: HEX_COLOR,
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("Finish"),
+            path: c"glow".as_ptr().cast_mut(),
+            label: wide_ptr!("Glow"),
+            type_: REAL_VALUE,
+            initial: 0.0f64,
+            min: 0.0f64,
+            max: 100.0f64,
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("Pattern"),
+            path: c"_edit.automatic".as_ptr().cast_mut(),
+            label: wide_ptr!("Follow texture layout"),
+            type_: CHECK_BOX,
+            initial: 1.0f64,
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("Pattern"),
+            path: c"_edit.pattern.type".as_ptr().cast_mut(),
+            label: wide_ptr!("Line pattern"),
+            type_: CHOICE,
+            initial: 0.0f64,
+            min: 0.0f64,
+            max: 0.0f64,
+            options: MATERIAL_PATTERNS.as_ptr().cast_mut(),
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("Pattern"),
+            path: c"_edit.pattern.width".as_ptr().cast_mut(),
+            label: wide_ptr!("Width"),
+            type_: POSITIVE,
+            initial: 12.0f64,
+            min: 0.05f64,
+            max: 10000.0f64,
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("Pattern"),
+            path: c"_edit.pattern.height".as_ptr().cast_mut(),
+            label: wide_ptr!("Height"),
+            type_: POSITIVE,
+            initial: 12.0f64,
+            min: 0.05f64,
+            max: 10000.0f64,
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("Pattern"),
+            path: c"_edit.retainPattern".as_ptr().cast_mut(),
+            label: wide_ptr!("Retain aspect ratio"),
+            type_: CHECK_BOX,
+            initial: 1.0f64,
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("Pattern"),
+            path: c"_edit.pattern.rowOffset".as_ptr().cast_mut(),
+            label: wide_ptr!("Row offset (fraction)"),
+            type_: REAL_VALUE,
+            initial: 0.5f64,
+            min: 0.0f64,
+            max: 1.0f64,
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("Pattern"),
+            path: c"_edit.pattern.angle".as_ptr().cast_mut(),
+            label: wide_ptr!("Angle (degrees)"),
+            type_: REAL_VALUE,
+            initial: 0.0f64,
+            min: -360i32 as f64,
+            max: 360.0f64,
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("Pattern"),
+            path: c"_edit.patternX".as_ptr().cast_mut(),
+            label: wide_ptr!("Horizontal offset"),
+            type_: DISTANCE,
+            initial: 0.0f64,
+            min: -100000.0f64,
+            max: 100000.0f64,
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("Pattern"),
+            path: c"_edit.patternY".as_ptr().cast_mut(),
+            label: wide_ptr!("Vertical offset"),
+            type_: DISTANCE,
+            initial: 0.0f64,
+            min: -100000.0f64,
+            max: 100000.0f64,
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("Pattern lines"),
+            path: c"_edit.pattern.lineColor".as_ptr().cast_mut(),
+            label: wide_ptr!("Line color"),
+            type_: HEX_COLOR,
+            initial: 0.0f64,
+            min: 0.0f64,
+            max: 0.0f64,
+            options: c"#000000".as_ptr().cast_mut(),
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("Pattern lines"),
+            path: c"_edit.pattern.lineWeight".as_ptr().cast_mut(),
+            label: wide_ptr!("Line weight"),
+            type_: REAL_VALUE,
+            initial: 1.0f64,
+            min: 0.25f64,
+            max: 20.0f64,
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("Pattern lines"),
+            path: c"_edit.pattern.shading".as_ptr().cast_mut(),
+            label: wide_ptr!("Shading (%)"),
+            type_: REAL_VALUE,
+            initial: 50.0f64,
+            min: 0.0f64,
+            max: 100.0f64,
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("Pattern lines"),
+            path: c"patternSync".as_ptr().cast_mut(),
+            label: wide_ptr!("Sync pattern and texture"),
+            type_: CHECK_BOX,
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("Image"),
+            path: c"_browse".as_ptr().cast_mut(),
+            label: wide_ptr!("Texture image"),
+            type_: ACTION_FIELD,
+            initial: 0.0f64,
+            min: 0.0f64,
+            max: 0.0f64,
+            options: c"Browse...".as_ptr().cast_mut(),
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("Image"),
+            path: c"_edit.useImage".as_ptr().cast_mut(),
+            label: wide_ptr!("Restore image color"),
+            type_: CHECK_BOX,
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("Image"),
+            path: c"_library".as_ptr().cast_mut(),
+            label: wide_ptr!("User Catalog"),
+            type_: ACTION_FIELD,
+            initial: 0.0f64,
+            min: 0.0f64,
+            max: 0.0f64,
+            options: c"Add to Library".as_ptr().cast_mut(),
+            ..Default::default()
+        },
+    ];
     let mut ui: Inspector = Inspector {
         title: wide_ptr!("Define Material"),
         target: work,
@@ -3013,7 +3401,7 @@ unsafe fn edit_finish(
     if !photo.is_null() {
         let list: *mut Json = get(data, c"customMaterials".as_ptr().cast_mut());
         if (!list.is_null() && (*list).kind != ARRAY)
-            || (find_id(list, id(work)).is_null() && count(list) >= 2048)
+            || (find_id(list, id(work)).is_null() && count(list) >= CUSTOM_MATERIAL_LIMIT)
             || !copy_texture(data, reuse_texture(data, work, photo))
         {
             notice(wide_ptr!("Could not add this image. Check the 2,048 materials, 256 textures and 16 MiB image limits."));
@@ -3938,9 +4326,13 @@ unsafe fn manager_edit(
     cmd: i32,
 ) -> Option<CString> {
     // SAFETY: material_draft creates a separate editable material.
-    let mut draft = json::Owned::take_root(material_draft(m, cmd == 14))?;
+    let mut draft = draft_finish(
+        PlanRef::from_raw(scene_library().data),
+        PlanRef::from_raw(m),
+        cmd == 14,
+    );
     if e.user && cmd != 14 {
-        fresh_id(draft.as_mut_ptr(), c"user".as_ptr().cast_mut());
+        fresh_id(draft.edit(), c"user");
     }
     let data = e.data.as_mut_ptr();
     if !edit_finish(
@@ -4465,6 +4857,102 @@ pub unsafe extern "C" fn show_materials(user: bool) {
 #[cfg(test)]
 mod material_tests {
     use super::*;
+
+    #[test]
+    fn copy_label_reserves_the_suffix_and_never_splits_a_surrogate_pair() {
+        for (n, tail, expected) in [
+            (1014, "🏠", "🏠 (copy)"),
+            (1014, "🏠X", "… (copy)"),
+            (1015, "🏠", "… (copy)"),
+            (1016, "", " (copy)"),
+        ] {
+            let mut item = json::Owned::empty_object();
+            let prefix = "x".repeat(n);
+            let original = CString::new(format!("{prefix}{tail}")).unwrap();
+            item.edit().set_text(c"name", &original);
+            let draft = draft_finish(PlanRef::empty(), item.view(), false);
+            let label = draft.view().text(c"name").to_str().unwrap();
+            assert_eq!(label, format!("{prefix}{expected}"));
+            assert!(label.encode_utf16().count() <= 1023);
+            assert_eq!(item.view().text(c"name"), original.as_c_str());
+        }
+    }
+
+    #[test]
+    fn normalize_materials_keeps_first_ids_and_validates_each_pair() {
+        let mut plan = json::Owned::from_bytes(br##"{"customMaterials":[
+            {"id":"a", "name":"   ","tile":[0,-3],"offset":[1],"color":"#123","accent":"white",
+            "pattern":{"type":"brick","width":0,"lineColor":"#000000","shading":150}},
+            {"id":"a","name":"duplicate"},null,{},{"id":"b","name":"B","tint":"red","pattern":{"type":"bad"}}]}"##).unwrap();
+        let first = plan.view().field(c"customMaterials").at(0).as_ptr();
+        normalize_finishes(plan.edit());
+        normalize_finishes(plan.edit());
+        let list = plan.view().field(c"customMaterials");
+        let a = list.at(0);
+        assert_eq!(list.count(), 2);
+        assert_eq!(a.as_ptr(), first);
+        assert!(a.is(c"name", c"Custom Material"));
+        assert!(a.is(c"accent", c"#c8c4bc"));
+        assert!(a.field(c"offset").is_null());
+        assert_eq!(read_pair(a, c"tile", v(0., 0.)).y, 0.1);
+        assert_eq!(a.field(c"pattern").num(c"width"), 0.05);
+        assert_eq!(a.field(c"pattern").num(c"shading"), 100.);
+        assert!(list.at(1).is(c"tint", c"#ffffff"));
+        assert!(list.at(1).field(c"pattern").is_null());
+    }
+
+    #[test]
+    fn material_properties_apply_only_the_selected_class() {
+        let lib =
+            json::Owned::from_bytes(br#"{"generators":{"fx-flame":{"tile":[10,20]}}}"#).unwrap();
+        let mut m = json::Owned::from_bytes(br##"{"color":"#00ff00","texture":"fx-flame",
+            "tint":"#008800","emissiveIntensity":5,"tile":[0,null],"opacity":0.98,"roughness":0.1}"##).unwrap();
+        for (class, rough, opacity, metal, glow, transmission) in [
+            (c"general", 0.1, 0.98, 0., 5., 0.),
+            (c"mirror", 0.02, 1., 1., 0., 0.),
+            (c"matte", 0.6, 1., 0., 0., 0.),
+            (c"water", 0.06, 0.9, 0., 0., 0.6),
+            (c"transparent", 0.04, 0.95, 0., 5., 0.9),
+            (c"translucent", 0.1, 0.98, 0., 5., 0.),
+        ] {
+            m.edit().set_text(c"materialClass", class);
+            let map = surface_map(lib.view(), m.view());
+            assert_eq!(
+                (
+                    map.rough,
+                    map.opacity,
+                    map.metal,
+                    map.glow,
+                    map.transmission
+                ),
+                (rough, opacity, metal, glow, transmission)
+            );
+            assert_eq!((map.tile.x, map.tile.y), (10., 20.));
+            assert_eq!(map.color, 0x008800);
+            assert_eq!(map.light, map.color);
+            assert!(map.flame && map.pixels.is_null());
+        }
+    }
+
+    #[test]
+    fn saving_replaces_only_the_requested_entry_and_observes_the_limit() {
+        let mut plan = json::Owned::from_bytes(br#"{"customMaterials":[]}"#).unwrap();
+        for i in 0..CUSTOM_MATERIAL_LIMIT {
+            let mut p = plan.edit();
+            let mut list = p.field(c"customMaterials");
+            list.append_object()
+                .set_text(c"id", &CString::new(i.to_string()).unwrap());
+        }
+        let before = plan.view().field(c"customMaterials").at(0).as_ptr();
+        let extra = json::Owned::from_bytes(br#"{"id":"extra"}"#).unwrap();
+        assert!(store_finish(plan.edit(), extra).is_null());
+        let replacement = json::Owned::from_bytes(br#"{"id":"37","name":"New"}"#).unwrap();
+        assert!(!store_finish(plan.edit(), replacement).is_null());
+        let list = plan.view().field(c"customMaterials");
+        assert_eq!(list.at(0).as_ptr(), before);
+        assert_eq!(list.count(), CUSTOM_MATERIAL_LIMIT);
+        assert!(list.at(37).is(c"name", c"New"));
+    }
 
     fn lookup<'a>(library: &'a json::Owned, plan: &'a json::Owned) -> SurfaceLookup<'a> {
         SurfaceLookup {

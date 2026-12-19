@@ -1674,10 +1674,15 @@ impl BrowserMaterial {
     /// On the editor thread, the plan and definition must remain readable
     /// until their current finish has been prepared.
     unsafe fn prepare(plan: *mut Json, item: *mut Json, pixels: i32) -> Self {
-        let mut value = Self(MaterialMap::default());
-        // SAFETY: the new map alone owns its color and relief allocations.
+        // SAFETY: the catalog and item stay live until the new map owns
+        // both of its decoded images.
+        let mut value = Self(unsafe {
+            surface_map(
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(item),
+            )
+        });
         unsafe {
-            material_properties(&mut value.0, plan, item);
             material_pixels(&mut value.0, plan, pixels, false);
         }
         value.0.def = null_mut();

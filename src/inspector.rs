@@ -2393,7 +2393,10 @@ unsafe extern "C" fn pane_proc(
             };
             let map = &mut maps[usize::from(p.technique == 5 || (p.technique < 4 && p.weights))];
             if map.def.is_null() {
-                material_properties(map, plan(), target);
+                *map = surface_map(
+                    PlanRef::from_raw(scene_library().data),
+                    PlanRef::from_raw(target),
+                );
             }
             let mut image = property(target, c"_edit.photo".as_ptr().cast_mut());
             let key = PlanRef::from_raw(target).text(c"texture").to_bytes();

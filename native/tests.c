@@ -4391,6 +4391,17 @@ static void test_material_library(void) {
     CLOSE_TO(pattern_distance(pattern, v(4, 3)), 0);
     CHECK(pattern_distance(pattern, v(0, 3)) > .3);
     drop(pattern);
+    Json *long_source = copy(brick);
+    char long_name[2401];
+    memset(long_name, 'x', sizeof long_name - 1);
+    long_name[sizeof long_name - 1] = 0;
+    setstr(long_source, "name", long_name);
+    Json *long_copy = material_draft(long_source, false);
+    drop(long_source);
+    const char *short_name = text(long_copy, "name");
+    CHECK(strlen(short_name) == 1025 && SAME(short_name + 1015, "\xe2\x80\xa6 (copy)"));
+    CHECK(is(long_copy, "basedOn", "brick-red"));
+    drop(long_copy);
     Json *mat = material_draft(brick, false);
     CHECK(is(mat, "basedOn", "brick-red") && is(mat, "accent", "#bdb5a6") && !SAME(id(mat), id(brick)));
     setstr(mat, "materialClass", "mirror");
@@ -4400,6 +4411,9 @@ static void test_material_library(void) {
     setstr(mat, "tint", "#ff8800");
     Json *save = save_material(p, mat);
     CHECK(save && num(save, "roughness") == 1 && is(save, "color", "#c8c4bc"));
+    int saved_count = count(get(p, "customMaterials"));
+    save = save_material(p, save);
+    CHECK(save && SAME(id(save), id(mat)) && count(get(p, "customMaterials")) == saved_count);
     MaterialMap map;
     material_properties(&map, p, save);
     CLOSE_TO(map.rough, .02);

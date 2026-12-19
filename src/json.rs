@@ -661,6 +661,38 @@ impl<'a> PlanEdit<'a> {
         }
     }
 
+    /// Only this module can access the slots directly. Safe edits must
+    /// transfer whole owned trees and leave every retained slot initialized.
+    fn array_slots(&mut self) -> &mut [Tree] {
+        if self.view().kind() != ARRAY || self.view().count() <= 0 {
+            return &mut [];
+        }
+        // SAFETY: a PlanEdit has exclusive use of this editable array.
+        // Its initialized prefix contains exactly n child pointers.
+        unsafe {
+            let list = &mut *self.root;
+            slice::from_raw_parts_mut(list.child, list.n as usize)
+        }
+    }
+
+    /// A successful exchange returns sole ownership of the detached child.
+    /// Reject missing slots without changing the list or leaking the draft.
+    pub(crate) fn exchange(&mut self, index: i32, value: Owned) -> Option<Owned> {
+        let slot = self.array_slots().get_mut(usize::try_from(index).ok()?)?;
+        let old = NonNull::new(*slot)?;
+        *slot = value.into_raw();
+        Some(Owned(old))
+    }
+
+    pub(crate) fn append_owned(&mut self, value: Owned) -> bool {
+        if self.view().kind() != ARRAY {
+            return false;
+        }
+        // SAFETY: the editable array accepts a detached tree. The native
+        // push consumes the value on both success and failure.
+        unsafe { !push(self.root, value.into_raw()).is_null() }
+    }
+
     pub(crate) fn append_object(&mut self) -> PlanEdit<'_> {
         // SAFETY: push takes ownership. The returned child borrows the list.
         unsafe { PlanEdit::from_raw(push(self.root, node(OBJECT))) }
@@ -2074,6 +2106,26 @@ mod tests {
             text(parent.node()).unwrap(),
             br#"{"nested":{"nested":{},"after":2},"after":2}"#
         );
+    }
+
+    #[test]
+    fn exchanging_children_transfers_ownership_only_within_array_bounds() {
+        let mut list = Owned::from_bytes(br#"[{"x":1},{"x":2}]"#).unwrap();
+        for index in [-1, 2, i32::MAX] {
+            assert!(list.edit().exchange(index, Owned::empty_array()).is_none());
+        }
+        let original = list.edit().exchange(0, Owned::empty_object()).unwrap();
+        assert_eq!(list.view().at(1).num(c"x"), 2.);
+        assert!(list.edit().append_owned(Owned::empty_object()));
+        assert_eq!(list.view().count(), 3);
+        assert!(!list.edit().at(0).append_owned(Owned::empty_array()));
+        assert!(list
+            .edit()
+            .at(0)
+            .exchange(0, Owned::empty_array())
+            .is_none());
+        std::mem::drop(list);
+        assert_eq!(original.view().num(c"x"), 1.);
     }
 
     #[test]

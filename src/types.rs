@@ -2141,6 +2141,25 @@ pub fn write_wide(out: &mut [u16], text: &std::ffi::CStr) {
     encode_wide(out, text, WideMode::Exact, std::convert::identity)
 }
 
+/// Write a label while keeping room for a complete suffix and terminator.
+/// Shorten only the base label and never split a UTF-16 surrogate pair.
+pub(crate) fn write_suffixed_label(out: &mut [u16], text: &std::ffi::CStr, suffix: &str) -> bool {
+    let suffix_len = suffix.encode_utf16().count();
+    if out.len() <= suffix_len || suffix.contains('\0') {
+        if let Some(first) = out.first_mut() {
+            *first = 0;
+        }
+        return false;
+    }
+    let capacity = out.len() - suffix_len;
+    write_wide_label(&mut out[..capacity], text);
+    let used = wide_content(&out[..capacity]).len();
+    for (target, value) in out[used..].iter_mut().zip(suffix.encode_utf16().chain([0])) {
+        *target = value;
+    }
+    true
+}
+
 pub fn write_wide_label(out: &mut [u16], text: &std::ffi::CStr) {
     encode_wide(out, text, WideMode::Label, std::convert::identity)
 }

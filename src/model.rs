@@ -206,15 +206,25 @@ pub unsafe extern "C" fn restack(p: *mut Json) {
     stack_levels(&mut unsafe { PlanEdit::from_raw(p) }.field(c"levels"));
 }
 
+pub(crate) fn entity_name(initial: u8) -> CString {
+    static SERIAL: AtomicU32 = AtomicU32::new(1);
+    let prefix = char::from(initial);
+    // SAFETY: the CRT accepts a null time output and clock has no arguments.
+    let (seconds, ticks) = unsafe { (time(null_mut()) as u64, clock() as u32) };
+    let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+    c_text(format!("{prefix}{seconds:x}-{ticks:x}-{serial:x}"))
+}
+
+/// # Safety
+/// The object must be editable and collection must be null or have a readable first byte.
 #[no_mangle]
 pub unsafe extern "C" fn assign_entity_id(obj: *mut Json, collection: *mut i8) {
-    static SERIAL: AtomicU32 = AtomicU32::new(1);
-    let prefix = char::from(*collection as u8);
-    let seconds = time(null_mut::<i64>()) as u64;
-    let ticks = clock() as u32;
-    let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
-    let name = c_text(format!("{prefix}{seconds:x}-{ticks:x}-{serial:x}"));
-    setstr(obj, c"id".as_ptr().cast_mut(), name.as_ptr().cast_mut());
+    if collection.is_null() {
+        return;
+    }
+    // SAFETY: copy before changing the object, which could own the name.
+    let name = entity_name(unsafe { *collection } as u8);
+    unsafe { PlanEdit::from_raw(obj) }.set_text(c"id", &name);
 }
 
 #[no_mangle]
