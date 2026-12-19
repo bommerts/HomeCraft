@@ -875,7 +875,9 @@ pub unsafe extern "C" fn preview_paint(p: *mut SpecPreview, dc: *mut c_void, r: 
     app().height.set(h);
     app().monochrome.set((*p).monochrome);
     app().lens.set(null_mut::<Json>());
-    app().render_preview.set(null_mut::<Json>());
+    unsafe {
+        exchange_render_preview(None);
+    }
     app().preview_hosts.set((*p).hosts);
     app().mep_xray.set(false);
     let mut rendered: bool = false;
@@ -898,34 +900,28 @@ pub unsafe extern "C" fn preview_paint(p: *mut SpecPreview, dc: *mut c_void, r: 
             2.5f64,
             (radius * 3.55f64 * fmax(1.0f64, (h as f64) / (w as f64))) / (*p).scale,
         ));
-        let opts: *mut Json = {
-            let value = node(OBJECT);
-            app().render_preview.set(value);
-            value
-        };
-        setstr(
-            opts,
-            c"technique".as_ptr().cast_mut(),
-            if (*p).technique == 1 {
-                c"lines".as_ptr().cast_mut()
-            } else {
-                (if (*p).technique == 2 {
-                    c"glass".as_ptr().cast_mut()
-                } else {
-                    c"standard".as_ptr().cast_mut()
-                })
+        let mut opts = json::Owned::empty_object();
+        let mut patch = opts.edit();
+        patch.set_text(
+            c"technique",
+            match (*p).technique {
+                1 => c"lines",
+                2 => c"glass",
+                _ => c"standard",
             },
         );
-        setstr(
-            opts,
-            c"backgroundColor".as_ptr().cast_mut(),
-            c"#ffffff".as_ptr().cast_mut(),
-        );
-        setbool(opts, c"shadows".as_ptr().cast_mut(), false);
-        setbool(opts, c"reflections".as_ptr().cast_mut(), false);
+        patch.set_text(c"backgroundColor", c"#ffffff");
+        patch.set_flag(c"shadows", false);
+        patch.set_flag(c"reflections", false);
+        // SAFETY: the snapshot suspended the original preview. Take the
+        // live root back after rendering, even when a callback reset it.
+        unsafe {
+            exchange_render_preview(Some(opts));
+        }
         rendered = draw_camera(dc, r, null_mut::<Json>());
-        drop(opts);
-        app().render_preview.set(null_mut::<Json>());
+        unsafe {
+            exchange_render_preview(None);
+        }
     }
     if !rendered {
         paint_plan(p, dc, r);

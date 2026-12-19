@@ -435,7 +435,7 @@ pub unsafe extern "C" fn nav_reset() {
     clear_walk_world();
     walker_stop();
     invalidate_walk_map();
-    drop(app().render_preview.take());
+    cancel_render_preview();
     nav_stop();
     app().mouse_nav.set(
         if !get(app().lens.get(), c"section".as_ptr().cast_mut()).is_null() {

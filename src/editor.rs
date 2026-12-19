@@ -3696,8 +3696,7 @@ pub unsafe extern "C" fn cancel_drag() {
     clear_face_drag();
     app().alternate_camera.set(false);
     if solar_drag(app().drag_nav.get()) {
-        drop(app().render_preview.get());
-        app().render_preview.set(null_mut::<Json>());
+        cancel_render_preview();
         app().drag_nav.set(0);
     }
     if dim_tool(app().variant.get()) {

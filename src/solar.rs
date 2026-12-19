@@ -3264,45 +3264,50 @@ impl SkyDrag {
 
 #[no_mangle]
 pub unsafe extern "C" fn sun_interact(cmd: i32, diff: V, commit0: bool) -> bool {
-    if !solar_drag(cmd) {
+    if !solar_drag(cmd) || !on_editor_thread() || preview_in_use() || editor_busy() {
         return false;
     }
     thread_local! {static DRAG:Cell<SkyDrag>=Cell::default();}
+    // SAFETY: no modal owner or output is borrowing this slot. Work on
+    // a detached patch and return ownership before notifying the editor.
+    let previous = unsafe { exchange_render_preview(None) };
     if commit0 {
-        // Detach the patch before render_change sends notifications. A
-        // nested drag can start a new preview without freeing this one.
-        let patch = app().render_preview.replace(null_mut());
         DRAG.set(SkyDrag::default());
-        if let Some(mut patch) = json::Owned::take_root(patch) {
-            change_render_settings(patch);
+        if let Some(patch) = previous {
+            unsafe {
+                change_render_settings(patch);
+            }
         }
     } else {
-        let mut drag = DRAG.get();
-        let drawing = PlanRef::from_raw(plan());
-        if app().render_preview.get().is_null() {
-            let mut options = active_render_settings();
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        let (mut drag, mut patch) = if let Some(patch) = previous {
+            (DRAG.get(), patch)
+        } else {
+            let mut options = unsafe { active_render_settings() };
             let start = if cmd == R_ROTATE {
                 v(options.view().num(c"backdropRotation"), 0.)
             } else {
                 sky_control(drawing, options.edit(), cmd, app().yaw.get())
             };
-            drag = SkyDrag {
-                start,
-                motion: V::default(),
-            };
-            app()
-                .render_preview
-                .set(json::Owned::empty_object().into_raw());
-        }
-        let north = drawing.settings().num(c"northAngle");
+            (
+                SkyDrag {
+                    start,
+                    motion: V::default(),
+                },
+                json::Owned::empty_object(),
+            )
+        };
         drag.apply(
-            PlanEdit::from_raw(app().render_preview.get()),
+            patch.edit(),
             cmd,
             diff,
-            north,
+            drawing.settings().num(c"northAngle"),
         );
         DRAG.set(drag);
-        redraw();
+        unsafe {
+            exchange_render_preview(Some(patch));
+            redraw();
+        }
     }
     true
 }

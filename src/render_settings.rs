@@ -37,7 +37,7 @@ fn slot_name() -> std::borrow::Cow<'static, std::ffi::CStr> {
     use std::borrow::Cow;
     let slot = view_live();
     if slot > 0 {
-        return Cow::Owned(std::ffi::CString::new(format!("tab{slot}")).expect("decimal tab ID"));
+        return Cow::Owned(tab_key(slot));
     }
     let n = app().view.get().saturating_sub(PLAN_VIEW);
     Cow::Borrowed(if n > 0 {
@@ -363,13 +363,249 @@ fn rendering_options_wrap_angles_and_reject_bad_color_and_mode_names() {
     assert_eq!(v.num(c"sliceYFrom"), 1.);
 }
 
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
+
+thread_local! {
+    // Only a live owner can update a modal preview. Nested dialogs suspend
+    // the previous owner. Resetting a view revokes the entire chain.
+    static PREVIEW_OWNER: RefCell<Option<Weak<()>>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn preview_in_use() -> bool {
+    PREVIEW_OWNER.with_borrow(Option::is_some)
+}
+
+/// # Safety
+/// The editor lends its preview root exclusively. This slot always owns
+/// either an independent JSON root or null, never a child of a tab.
+pub(crate) unsafe fn exchange_render_preview(next: Option<json::Owned>) -> Option<json::Owned> {
+    let old = app()
+        .render_preview
+        .replace(next.map_or(null_mut(), json::Owned::into_raw));
+    // SAFETY: replacement detached the old root without any callbacks.
+    unsafe { json::Owned::take_root(old) }
+}
+
+/// # Safety
+/// Called during an editor reset with exclusive use of the preview slot.
+pub(crate) unsafe fn cancel_render_preview() {
+    PREVIEW_OWNER.set(None);
+    unsafe {
+        exchange_render_preview(None);
+    }
+}
+
+/// A temporary drawing can reset or edit the preview and tabs. Keep the
+/// suspended roots in the editor snapshot and give the drawing private
+/// copies. The backup also suspends any live dialog's update permission.
+pub(crate) struct RenderBackup(Option<Weak<()>>);
+impl RenderBackup {
+    /// # Safety
+    /// Only after saving both original pointers. The snapshot must put
+    /// them back immediately after discard, before calling any other code.
+    pub(crate) unsafe fn suspend() -> Self {
+        // SAFETY: snapshot creation has exclusive access to both roots.
+        let private = |root| {
+            unsafe { PlanRef::from_raw(root) }
+                .duplicate()
+                .map_or(null_mut(), json::Owned::into_raw)
+        };
+        let preview = private(app().render_preview.get());
+        let tabs = private(app().render_tabs.get());
+        app().render_preview.set(preview);
+        app().render_tabs.set(tabs);
+        Self(PREVIEW_OWNER.take())
+    }
+    /// # Safety
+    /// Restore in stack order with exclusive access to the temporary roots.
+    pub(crate) unsafe fn discard(&mut self) {
+        // SAFETY: both temporary slots contain independently owned roots.
+        unsafe {
+            exchange_render_preview(None);
+            json::Owned::take_root(app().render_tabs.take());
+        }
+        PREVIEW_OWNER.set(self.0.take());
+    }
+}
+
+/// # Safety
+/// For an isolated camera output only. Its tabs and preview are private.
+pub(crate) unsafe fn use_camera_tab(slot: Option<i32>) {
+    let tabs = unsafe { json::Owned::take_root(app().render_tabs.take()) };
+    let preview = slot.and_then(|id| tabs.as_ref()?.view().field(&tab_key(id)).duplicate());
+    unsafe {
+        exchange_render_preview(preview);
+    }
+}
+
+fn tab_key(id: i32) -> std::ffi::CString {
+    std::ffi::CString::new(format!("tab{id}")).expect("decimal tab ID")
+}
+
+#[must_use]
+pub(crate) struct RenderPreview {
+    id: Rc<()>,
+    parent: Option<Weak<()>>,
+    previous: Option<json::Owned>,
+    drawing: Option<DrawingMark>,
+    view: ViewMark,
+}
+
+impl RenderPreview {
+    /// # Safety
+    /// Use only in a synchronous modal editor operation. The host may
+    /// inspect the preview, but may only release it via the reset paths.
+    pub(crate) unsafe fn begin() -> Self {
+        let id = Rc::new(());
+        let parent = PREVIEW_OWNER.replace(Some(Rc::downgrade(&id)));
+        Self {
+            id,
+            parent,
+            previous: unsafe { exchange_render_preview(None) },
+            drawing: DrawingMark::capture(),
+            view: ViewMark::capture(),
+        }
+    }
+    fn owns_slot(&self) -> bool {
+        PREVIEW_OWNER.with_borrow(|owner| {
+            owner
+                .as_ref()
+                .is_some_and(|w| std::ptr::eq(w.as_ptr(), Rc::as_ptr(&self.id)))
+        })
+    }
+    pub(crate) fn current(&self) -> bool {
+        self.owns_slot() && self.view.current() && self.drawing == DrawingMark::capture()
+    }
+    pub(crate) fn update(&self, next: json::Owned) -> bool {
+        if !self.current() {
+            return false;
+        }
+        // SAFETY: only this modal owner can exchange the independent
+        // root. No reference or writable field survives a callback.
+        let current = unsafe { PlanRef::from_raw(app().render_preview.get()) };
+        if same_data(current, next.view()) {
+            return false;
+        }
+        unsafe {
+            exchange_render_preview(Some(next));
+        }
+        true
+    }
+    pub(crate) fn finish(self) -> Option<json::Owned> {
+        if !self.current() {
+            return None;
+        }
+        // SAFETY: move the current patch to the caller before Drop puts
+        // the suspended preview back in the slot.
+        unsafe { exchange_render_preview(None) }
+    }
+}
+
+impl Drop for RenderPreview {
+    fn drop(&mut self) {
+        if !self.owns_slot() {
+            return;
+        }
+        let restore = self.current() && self.parent.as_ref().is_none_or(|w| w.strong_count() != 0);
+        if restore {
+            PREVIEW_OWNER.set(self.parent.take());
+            // SAFETY: this owner still controls both independent roots.
+            unsafe {
+                exchange_render_preview(self.previous.take());
+            }
+        } else {
+            // SAFETY: no other owner has taken the active slot. Never
+            // revive either preview after a tab or drawing replacement.
+            unsafe {
+                cancel_render_preview();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+    fn options(n: i32) -> json::Owned {
+        let mut patch = json::Owned::empty_object();
+        patch.edit().set_number(c"lineWidth", n as f64);
+        patch
+    }
+    #[test]
+    fn modal_previews_can_nest_and_reset_without_reviving_an_old_owner() {
+        with_test_editor(|| {
+            // SAFETY: the current test owns this editor and its detached
+            // settings. The inner scope runs synchronously.
+            let outer = unsafe { RenderPreview::begin() };
+            assert!(outer.update(options(1)));
+            let original = app().render_preview.get();
+            let child = unsafe { RenderPreview::begin() };
+            assert!(!outer.update(options(7)));
+            assert!(child.update(options(2)));
+            assert!(!child.update(options(2)));
+            assert_eq!(child.finish().unwrap().view().num(c"lineWidth"), 2.);
+            assert_eq!(app().render_preview.get(), original);
+            assert!(outer.current());
+            let child = unsafe { RenderPreview::begin() };
+            assert!(child.update(options(3)));
+            unsafe {
+                cancel_render_preview();
+            }
+            let fresh = unsafe { RenderPreview::begin() };
+            assert!(fresh.update(options(4)));
+            assert!(child.finish().is_none());
+            assert!(outer.finish().is_none());
+            assert_eq!(fresh.finish().unwrap().view().num(c"lineWidth"), 4.);
+            assert!(app().render_preview.get().is_null() && !preview_in_use());
+        })
+    }
+
+    #[test]
+    fn output_cleanup_keeps_the_live_preview_and_tab_unchanged() {
+        with_test_editor(|| {
+            let mut tabs = json::Owned::empty_object();
+            tabs.edit()
+                .ensure_object(c"tab3")
+                .set_text(c"technique", c"clay");
+            let original = tabs.into_raw();
+            app().render_tabs.set(original);
+            // SAFETY: the synchronous render suspends the test editor.
+            let dialog = unsafe { RenderPreview::begin() };
+            assert!(dialog.update(options(1)));
+            let before = app().render_preview.get();
+            {
+                let _saved = unsafe { EditorSnapshot::save() };
+                assert_ne!(app().render_tabs.get(), original);
+                assert_ne!(app().render_preview.get(), before);
+                assert!(!dialog.current());
+                unsafe {
+                    use_camera_tab(Some(3));
+                }
+                assert!(app().render_tabs.get().is_null());
+                let patch = unsafe { exchange_render_preview(None) }.unwrap();
+                assert!(patch.view().is(c"technique", c"clay"));
+                unsafe {
+                    exchange_render_preview(Some(patch));
+                    cancel_render_preview();
+                }
+            }
+            assert_eq!(app().render_tabs.get(), original);
+            assert_eq!(app().render_preview.get(), before);
+            assert_eq!(dialog.finish().unwrap().view().num(c"lineWidth"), 1.);
+            let tabs = unsafe { json::Owned::take_root(app().render_tabs.take()) }.unwrap();
+            assert!(tabs.view().field(c"tab3").is(c"technique", c"clay"));
+        });
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn render_reset() {
     preview_stop();
     clear_backdrop();
     effects_reset();
     drop(app().render_tabs.take());
-    drop(app().render_preview.take());
+    cancel_render_preview();
 }
 
 fn effective_render_settings(

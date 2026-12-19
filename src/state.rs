@@ -394,7 +394,7 @@ impl App {
 /// its own fields. It must free only its own resources before restoration.
 /// The stack of saved fields follows the stack of synchronous calls.
 #[must_use]
-pub(crate) struct EditorSnapshot(Box<App>, EditorGuard);
+pub(crate) struct EditorSnapshot(Box<App>, EditorGuard, RenderBackup);
 
 impl EditorSnapshot {
     /// # Safety
@@ -403,7 +403,10 @@ impl EditorSnapshot {
     pub(crate) unsafe fn save() -> Self {
         let saved = App::empty();
         saved.copy_fields_from(&app());
-        Self(saved, EditorGuard::enter())
+        // SAFETY: the saved fields hold the original roots until Drop.
+        Self(saved, EditorGuard::enter(), unsafe {
+            RenderBackup::suspend()
+        })
     }
 
     pub(crate) fn original(&self) -> &App {
@@ -413,6 +416,11 @@ impl EditorSnapshot {
 
 impl Drop for EditorSnapshot {
     fn drop(&mut self) {
+        // SAFETY: discard only the temporary drawing's settings, then
+        // immediately restore the suspended editor and ownership.
+        unsafe {
+            self.2.discard();
+        }
         app().copy_fields_from(&self.0);
     }
 }

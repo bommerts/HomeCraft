@@ -3016,6 +3016,16 @@ pub(crate) unsafe fn camera_image(
     if !on_editor_thread() || !(1..=8192).contains(&w) || !(1..=8192).contains(&h) {
         return None;
     }
+    // Copy the lens and remember its source tab before entering the
+    // graphics driver. A nested window message may replace a tab.
+    let slot = view_slot(camera);
+    let source = unsafe { PlanRef::from_raw(camera) };
+    let tab = (slot > 0 && source.id().is_empty()).then_some(slot);
+    let lens = if source.is_null() {
+        None
+    } else {
+        Some(source.duplicate()?)
+    };
     let saved = EditorSnapshot::save();
     let target = gl::CameraTarget::new(w, h)?;
     app().gl.set(null_mut());
@@ -3027,26 +3037,16 @@ pub(crate) unsafe fn camera_image(
     app().image_output.set(output);
     app().image_failed.set(false);
     app().rebuild.set(true);
-    if !camera.is_null() {
-        if !apply_camera(camera) {
+    if let Some(lens) = lens {
+        if !unsafe { use_lens(lens) } {
             return None;
         }
         app().mode.set(SHADED);
-        app().render_preview.set(null_mut::<Json>());
-        let slot: i32 = view_slot(camera);
-        if slot > 0 && (*id(camera)) == 0 {
-            let mut key: [i8; 20] = [0; 20];
-            snprintf(
-                &raw mut key as *mut i8,
-                size_of::<[i8; 20]>(),
-                c"tab%d".as_ptr().cast_mut(),
-                slot,
-            );
-            app()
-                .render_preview
-                .set(get(app().render_tabs.get(), &raw mut key as *mut i8));
+        // SAFETY: the editor snapshot owns the real tab settings. This
+        // camera uses only an independent copy of the requested tab.
+        unsafe {
+            use_camera_tab(tab);
         }
-        app().render_tabs.set(null_mut::<Json>());
     }
     target.render(|frame| draw_view(frame, None))
 }
