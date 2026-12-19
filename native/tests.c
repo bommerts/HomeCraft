@@ -18231,6 +18231,24 @@ static int change_plant_age(HWND h) {
     SendMessageW(h, WM_COMMAND, MAKEWPARAM(12, CBN_SELCHANGE), 0);
     return IDOK;
 }
+static int edit_plant_size(HWND h) {
+    inspector_page(h, L"Plant");
+    inspector_change(h, 0, L"7");
+    inspector_change(h, 1, L"66 in");
+    return IDOK;
+}
+static int change_plant_while_open(HWND h) {
+    int answer = edit_plant_size(h);
+    Json *item = at(get(plan(), "objects"), 0);
+    setnum(item, "x", 85);
+    return answer;
+}
+static int move_floor_during_growth(HWND h) {
+    int answer = change_plant_age(h);
+    app.level = 1;
+    return answer;
+}
+
 static int cancel_plant_age(HWND h) {
     change_plant_age(h);
     return IDCANCEL;
@@ -18344,6 +18362,18 @@ static void test_plant_dialogs(void) {
     expected_dialog = 217;
     dialog_test = cancel_plant_age;
     CHECK(plant_command(PLANT_GROW) && !dialog_test && json_stamp(0, p) == before);
+    CHECK(app.level == 0);
+    expected_dialog = 207;
+    double original_x = num(a, "x");
+    dialog_test = change_plant_while_open;
+    CHECK(plant_specification(a) && !dialog_test && num(a, "x") == 85);
+    setnum(a, "x", original_x);
+    CHECK(json_stamp(0, p) == before);
+    expected_dialog = 217;
+    dialog_test = move_floor_during_growth;
+    CHECK(plant_command(PLANT_GROW) && !dialog_test && app.level == 1);
+    CHECK(json_stamp(0, p) == before);
+    app.level = 0;
     Json *prior = copy(p);
     dialog_test = change_plant_age;
     CHECK(plant_command(PLANT_GROW) && !dialog_test && is(p, "plantSeason", "winter"));
@@ -18368,6 +18398,15 @@ static void test_plant_dialogs(void) {
     Json *fresh =
         new_item(plan(), floor_data(), get(get(app.lib.data, "items"), "plant-boxwood"), v(30, 30), 0);
     CHECK(num(get(fresh, "props"), "age") == 9 && is(get(fresh, "props"), "render", "image"));
+    projection = copy(fresh);
+    plant_grow(projection, get(get(get(app.lib.data, "items"), "plant-boxwood"), "plant"), 7);
+    dialog_test = edit_plant_size;
+    CHECK(plant_specification(fresh) && !dialog_test);
+    CHECK(num(get(fresh, "props"), "age") == 7 && num(fresh, "width") == 66);
+    CHECK(num(fresh, "height") == num(projection, "height"));
+    CHECK(num(fresh, "depth") == num(projection, "depth"));
+    CHECK(!get(fresh, "fillMode") && !get(fresh, "fillColor"));
+    drop(projection);
     reset_plant_search();
     clear_plant_models();
     expected_dialog = 0;

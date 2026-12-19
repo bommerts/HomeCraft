@@ -1,4 +1,5 @@
 use crate::*;
+use std::ffi::{CStr, CString};
 fn age(years: f64) -> f64 {
     return (if (fpclassify(2, 1, -1i32, -2i32, 0, years as f64) <= 0) {
         clamp(round(years), 0.0f64, 20.0f64)
@@ -7,21 +8,32 @@ fn age(years: f64) -> f64 {
     });
 }
 
-fn plant_size(sp: PlanRef<'_>, years: f64) -> V {
-    let life: f64 = sp.num(c"years");
-    let f: f64 = if years <= 0.0f64 {
-        0.0f64
-    } else {
-        (if life <= 0.0f64 {
-            1.0f64
+struct Growth {
+    years: f64,
+    start: V,
+    mature: V,
+}
+
+impl Growth {
+    fn read(species: PlanRef<'_>) -> Self {
+        let initial = species.field(c"start");
+        Self {
+            years: species.num(c"years"),
+            start: v(initial.num(c"spread"), initial.num(c"height")),
+            mature: v(species.num(c"spread"), species.num(c"height")),
+        }
+    }
+
+    fn at(&self, years: f64) -> V {
+        let fraction = if years <= 0. {
+            0.
+        } else if self.years <= 0. {
+            1.
         } else {
-            ((1.0f64 - exp((-2.5f64) * fmin(years / life, 1.0f64))) / (1.0f64 - exp(-2.5f64)))
-        })
-    };
-    let start: PlanRef<'_> = sp.field(c"start");
-    let a: V = v(start.num(c"spread"), start.num(c"height"));
-    let b: V = v(sp.num(c"spread"), sp.num(c"height"));
-    return add(a, mul(sub(b, a), f));
+            (1. - exp(-2.5 * fmin(years / self.years, 1.))) / (1. - exp(-2.5))
+        };
+        add(self.start, mul(sub(self.mature, self.start), fraction))
+    }
 }
 
 fn resize_plant(mut plant: PlanEdit<'_>, species: PlanRef<'_>, years: f64) {
@@ -34,8 +46,9 @@ fn resize_plant(mut plant: PlanEdit<'_>, species: PlanRef<'_>, years: f64) {
         .view()
         .field(c"age")
         .as_number(f64::NAN);
-    let before = plant_size(species, if prior.is_finite() { prior } else { years });
-    let after = plant_size(species, years);
+    let growth = Growth::read(species);
+    let before = growth.at(if prior.is_finite() { prior } else { years });
+    let after = growth.at(years);
     for (key, old, size) in [
         (c"width", before.x, after.x),
         (c"depth", before.x, after.x),
@@ -249,98 +262,132 @@ fn criteria() -> *mut Json {
     })
 }
 
+fn plant_measure(inches: f64, unit: i32) -> String {
+    if unit >= MM {
+        let mut metric = format!("{:.1} m", round(inches * 0.254) / 10.);
+        metric.truncate(63);
+        metric
+    } else {
+        let size = measurement_text(round(inches / 6.) * 6., FEET, 8, -1);
+        size.strip_suffix(" 0\"").unwrap_or(&size).to_owned()
+    }
+}
+
+/// # Safety
+/// The output is null or writable for the 64-byte plant label.
 #[no_mangle]
 pub unsafe extern "C" fn format_plant_size(out: *mut i8, inches: f64, u: i32) {
-    if u >= MM {
-        snprintf(
-            out,
-            64usize,
-            c"%.1f m".as_ptr().cast_mut(),
-            round(inches * 0.254f64) / 10.0f64,
-        );
-    } else {
-        format_length(out, round(inches / 6.0f64) * 6.0f64, FEET, 8);
-        let z: *mut i8 = strstr(out, c" 0\"".as_ptr().cast_mut());
-        if !z.is_null() && (*z.offset(3isize) as i32) == 0 {
-            (*z) = 0 as i8;
-        }
+    if !out.is_null() {
+        // SAFETY: the formatted text uses at most 63 ASCII bytes.
+        unsafe { write_label(out, &plant_measure(inches, u)) }
     }
 }
 
-unsafe fn plant_size_text(out: *mut i8, inches: f64) {
-    format_plant_size(out, inches, units(plan()));
+fn light_name(s: &CStr) -> &'static CStr {
+    match s.to_bytes() {
+        b"full" => c"Full sun",
+        b"part" => c"Part shade",
+        _ => c"Shade",
+    }
 }
 
-unsafe fn light_name(s: *mut i8) -> *mut i8 {
-    return if strcmp(s, c"full".as_ptr().cast_mut()) == 0 {
-        c"Full sun".as_ptr().cast_mut()
-    } else {
-        (if strcmp(s, c"part".as_ptr().cast_mut()) == 0 {
-            c"Part shade".as_ptr().cast_mut()
-        } else {
-            c"Shade".as_ptr().cast_mut()
-        })
-    };
+fn plant_list<'a>(limit: usize, names: impl Iterator<Item = &'a CStr>) -> CString {
+    let mut bytes = Vec::new();
+    let room = limit.saturating_sub(1);
+    for name in names {
+        if bytes.len() == room {
+            break;
+        }
+        if !bytes.is_empty() {
+            bytes.extend(b", ".iter().take(room - bytes.len()));
+        }
+        bytes.extend(name.to_bytes().iter().take(room - bytes.len()));
+    }
+    CString::new(bytes).unwrap_or_default()
 }
 
-unsafe fn sun_names(sp: *mut Json, out: *mut i8) {
-    let a: *mut Json = get(sp, c"sun".as_ptr().cast_mut());
-    (*out.offset(0isize)) = 0 as i8;
-    {
-        let mut i: i32 = 0;
-        while i < count(a) {
-            {
-                let n: usize = strlen(out);
-                snprintf(
-                    out.offset(n as isize),
-                    96usize - n,
-                    c"%s%s".as_ptr().cast_mut(),
-                    if n != 0 {
-                        c", ".as_ptr().cast_mut()
+/// Text shared by the chooser and the plant inspector. All labels are
+/// independent of the catalog and use the original display limits.
+struct PlantText {
+    kind: CString,
+    zones: CString,
+    sun: CString,
+    height: String,
+    spread: String,
+    bloom: CString,
+    years: String,
+}
+
+impl PlantText {
+    fn new(lib: PlanRef<'_>, sp: PlanRef<'_>, units: i32) -> Self {
+        let kind = lib.field(c"plantTypes").text(sp.text(c"type"));
+        let zones = format!("{:.0} to {:.0}", zone_of(sp, 0), zone_of(sp, 1));
+        let bloom = sp.field(c"bloom");
+        Self {
+            kind: joined_text(
+                128,
+                &[
+                    kind,
+                    if sp.flag(c"evergreen") {
+                        c", evergreen"
                     } else {
-                        c"".as_ptr().cast_mut()
+                        c""
                     },
-                    light_name(str(at(a, i))),
-                );
-            }
-            i += 1;
+                ],
+            ),
+            zones: CString::new(zones).unwrap_or_default(),
+            sun: plant_list(
+                96,
+                sp.field(c"sun").children().map(|a| light_name(a.as_text())),
+            ),
+            height: plant_measure(sp.num(c"height"), units),
+            spread: plant_measure(sp.num(c"spread"), units),
+            bloom: joined_text(
+                192,
+                &[
+                    bloom.text(c"season"),
+                    if !bloom.is_null() { c", " } else { c"" },
+                    bloom.text(c"color"),
+                ],
+            ),
+            years: format!("{:.0}", sp.num(c"years")),
         }
     }
-}
 
-unsafe fn plant_hint(sp: *mut Json, out: *mut i8) {
-    let mut h: [i8; 64] = [0; 64];
-    let mut w: [i8; 64] = [0; 64];
-    let mut sun: [i8; 96] = [0; 96];
-    let mut extra: [i8; 192] = [
-        0i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    plant_size_text(
-        &raw mut h as *mut i8,
-        num(sp, c"height".as_ptr().cast_mut()),
-    );
-    plant_size_text(
-        &raw mut w as *mut i8,
-        num(sp, c"spread".as_ptr().cast_mut()),
-    );
-    sun_names(sp, &raw mut sun as *mut i8);
-    let bloom: *mut Json = get(sp, c"bloom".as_ptr().cast_mut());
-    if !bloom.is_null() {
-        snprintf(
-            &raw mut extra as *mut i8,
-            size_of::<[i8; 192]>(),
-            c"   %s, %s".as_ptr().cast_mut(),
-            text(bloom, c"season".as_ptr().cast_mut()),
-            text(bloom, c"color".as_ptr().cast_mut()),
-        );
+    fn hint(&self, sp: PlanRef<'_>) -> CString {
+        let sizes = CString::new(format!(
+            " tall, {} wide in {} years.",
+            self.spread, self.years
+        ))
+        .unwrap_or_default();
+        let extra = if sp.has(c"bloom") {
+            joined_text(192, &[c"   ", &self.bloom])
+        } else {
+            CString::default()
+        };
+        joined_text(
+            1536,
+            &[
+                sp.text(c"name"),
+                c" (",
+                sp.text(c"botanical"),
+                c")\r\n",
+                &self.kind,
+                c", zones ",
+                &self.zones,
+                c". ",
+                &self.sun,
+                c". ",
+                sp.text(c"water"),
+                c" water.\r\n",
+                &CString::new(self.height.as_str()).unwrap_or_default(),
+                &sizes,
+                &extra,
+                c"\r\n",
+                sp.text(c"description"),
+            ],
+        )
     }
-    snprintf(out,  1536usize , c"%s (%s)\r\n%s%s, zones %.0f to %.0f. %s. %s water.\r\n%s tall, %s wide in %.0f years.%s\r\n%s".as_ptr().cast_mut(), text(sp, c"name".as_ptr().cast_mut()), text(sp, c"botanical".as_ptr().cast_mut()), text(get(  scene_library() .data, c"plantTypes".as_ptr().cast_mut()), text(sp, c"type".as_ptr().cast_mut())),  if  (flag(sp, c"evergreen".as_ptr().cast_mut()) as i32) != 0  { c", evergreen".as_ptr().cast_mut() } else { c"".as_ptr().cast_mut() } , zone_of(PlanRef::from_raw(sp), 0), zone_of(PlanRef::from_raw(sp), 1),   &raw mut sun  as *mut i8 , text(sp, c"water".as_ptr().cast_mut()),   &raw mut h  as *mut i8 ,   &raw mut w  as *mut i8 , num(sp, c"years".as_ptr().cast_mut()),   &raw mut extra  as *mut i8 , text(sp, c"description".as_ptr().cast_mut()));
 }
 
 unsafe fn add_column(h: *mut c_void, list: *mut c_void, index: i32, title: *mut u16, width: i32) {
@@ -557,7 +604,9 @@ unsafe fn make_filters(h: *mut c_void, d: *mut PlantChooser) {
                 d,
                 c"sun".as_ptr().cast_mut(),
                 suns[i as usize],
-                light_name(suns[i as usize]),
+                light_name(CStr::from_ptr(suns[i as usize]))
+                    .as_ptr()
+                    .cast_mut(),
             );
             i += 1;
         }
@@ -1029,13 +1078,15 @@ unsafe fn select_plant(h: *mut c_void, d: *mut PlantChooser) {
     );
     preview_dispose(&raw mut (*d).preview);
     if !(*d).selected.is_null() {
-        let mut hint: [i8; 1536] = [0; 1536];
-        let mut title: [u16; 1536] = [0; 1536];
-        plant_hint(
-            get((*d).selected, c"plant".as_ptr().cast_mut()),
-            &raw mut hint as *mut i8,
-        );
-        write_wide(&mut title, fixed_cstr(&hint));
+        let mut title = [0u16; 1536];
+        let sp = PlanRef::from_raw((*d).selected).field(c"plant");
+        let hint = PlantText::new(
+            PlanRef::from_raw(scene_library().data),
+            sp,
+            plan_units(PlanRef::from_raw(plan())),
+        )
+        .hint(sp);
+        write_wide(&mut title, &hint);
         SetDlgItemTextW(h, 22, &raw mut title as *mut u16);
         preview_asset(&raw mut (*d).preview, (*d).selected, LIB_OBJECT);
     } else {
@@ -1349,12 +1400,9 @@ unsafe extern "C" fn plant_chooser(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
     } else if cmd == 25 && event == 1 {
         (*d).image = combo_selection(h, 25) == 1;
     } else if cmd == 23 && !(*d).selected.is_null() {
-        plant_info(
-            h,
-            (*d).selected,
-            get((*d).selected, c"plant".as_ptr().cast_mut()),
-            false,
-        );
+        if let Some(copy) = PlanRef::from_raw((*d).selected).duplicate() {
+            show_species(h, copy);
+        }
     } else if cmd == 17 {
         let scientific: bool = flag(criteria(), c"scientific".as_ptr().cast_mut());
         reset_plant_search();
@@ -1504,610 +1552,701 @@ unsafe fn hardiness_dialog() {
     changed(true);
 }
 
-const render_choices: &[i8; 30] = &[
-    51i8, 100, 61, 51, 68, 32, 112, 108, 97, 110, 116, 124, 105, 109, 97, 103, 101, 61, 80, 108,
-    97, 110, 116, 32, 105, 109, 97, 103, 101, 0,
-];
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+const SEASONS: [&CStr; 5] = [c"growing", c"spring", c"summer", c"fall", c"winter"];
+
+struct PlantExample {
+    name: [u16; 160],
+    sizes: Growth,
+}
+
 struct GrowDialog {
-    pub sample: [*mut Json; 6],
-    pub n: i32,
-    pub plants: i32,
-    pub years: i32,
-    pub season: i32,
-    pub busy: bool,
-}
-const SEASONS: [*mut i8; 5] = [
-    c"growing".as_ptr().cast_mut(),
-    c"spring".as_ptr().cast_mut(),
-    c"summer".as_ptr().cast_mut(),
-    c"fall".as_ptr().cast_mut(),
-    c"winter".as_ptr().cast_mut(),
-];
-unsafe fn grow_sample(g: *mut GrowDialog, sp: *mut Json) {
-    if (sp.is_null() || (*g).n >= ((size_of::<[*mut Json; 6]>() / size_of::<*mut Json>()) as i32)) {
-        return;
-    }
-    {
-        let mut j: i32 = 0;
-        while j < (*g).n {
-            if (*g).sample[j as usize] == sp {
-                return;
-            }
-            j += 1;
-        }
-    }
-    (*g).sample[{
-        let old = (*g).n;
-        (*g).n += 1;
-        old
-    } as usize] = sp;
+    examples: Vec<PlantExample>,
+    plants: i32,
+    years: i32,
+    season: usize,
+    units: i32,
+    objects_stamp: u64,
 }
 
-unsafe fn grow_examples(h: *mut c_void, g: *mut GrowDialog, years: i32, input: bool) {
-    (*g).busy = true;
-    (*g).years = age(years as f64) as i32;
-    SendDlgItemMessageW(h, 10, (1024 + 5) as u32, 1u64, (*g).years as i64);
-    if !input {
-        SetDlgItemInt(h, 11, (*g).years as u32, 0);
-    }
-    let list: *mut c_void = GetDlgItem(h, 13);
-    {
-        let mut i: i32 = 0;
-        while i < (*g).n {
-            {
-                let sp: *mut Json = (*g).sample[i as usize];
-                let mut buf: [u16; 160] = [0; 160];
-                if ((SendMessageW(list, (4096 + 4) as u32, 0u64, 0i64) as i32) <= i) {
-                    write_wide(&mut buf, PlanRef::from_raw(sp).text(c"name"));
-                    let mut entry: tagLVITEMW = tagLVITEMW {
-                        mask: 1u32,
-                        iItem: i,
-                        pszText: &raw mut buf as *mut u16,
-                        ..Default::default()
-                    };
-                    (SendMessageW(list, (4096 + 77) as u32, 0u64, &raw mut entry as i64) as i32);
-                }
-                let s: V = plant_size(PlanRef::from_raw(sp), (*g).years as f64);
-                let mut size: [i8; 64] = [0; 64];
-                plant_size_text(&raw mut size as *mut i8, s.y);
-                write_wide(&mut buf, fixed_cstr(&size));
-                {
-                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                    _macro_lvi.iSubItem = 1;
-                    _macro_lvi.pszText = &raw mut buf as *mut u16;
-                    SendMessageW(
-                        list,
-                        (4096 + 116) as u32,
-                        i as u64,
-                        &raw mut _macro_lvi as i64,
-                    );
-                }
-                plant_size_text(&raw mut size as *mut i8, s.x);
-                write_wide(&mut buf, fixed_cstr(&size));
-                {
-                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                    _macro_lvi.iSubItem = 2;
-                    _macro_lvi.pszText = &raw mut buf as *mut u16;
-                    SendMessageW(
-                        list,
-                        (4096 + 116) as u32,
-                        i as u64,
-                        &raw mut _macro_lvi as i64,
-                    );
+impl GrowDialog {
+    fn read(plan: PlanRef<'_>, library: PlanRef<'_>) -> Self {
+        let objects = plan.field(c"objects");
+        let items = library.field(c"items");
+        let mut samples = Vec::with_capacity(6);
+        let mut plants = 0;
+        for obj in objects.children() {
+            let sp = items.field(obj.text(c"catalogId")).field(c"plant");
+            if !sp.is_null() {
+                plants += 1;
+                if samples.len() < 6 && !samples.iter().any(|&prior| sp.same_node(prior)) {
+                    samples.push(sp);
                 }
             }
-            i += 1;
         }
-    }
-    (*g).busy = false;
-}
-
-unsafe extern "C" fn grow_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let mut g: *mut GrowDialog = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut GrowDialog);
-    if msg == 272u32 {
-        g = lp as *mut GrowDialog;
-        SetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            lp,
-        );
-        let list: *mut c_void = GetDlgItem(h, 13);
-        (SendMessageW(
-            list,
-            (4096 + 54) as u32,
-            0u64,
-            (((32 | 65536) | 16384) | 1) as i64,
-        ) as u32);
-        add_column(h, list, 0, wide_ptr!("Species"), 178);
-        add_column(h, list, 1, wide_ptr!("Height"), 73);
-        add_column(h, list, 2, wide_ptr!("Spread"), 73);
-        SendDlgItemMessageW(
-            h,
-            10,
-            (1024 + 6) as u32,
-            1u64,
-            (((((((0u64 & 65535u64) as u16) as u32) | ((((20u64 & 65535u64) as u16) as u32) << 16))
-                as i32) as u32) as i64),
-        );
-        SendDlgItemMessageW(h, 10, (1024 + 20) as u32, 5u64, 0i64);
-        SendDlgItemMessageW(h, 11, 197u32, 2u64, 0i64);
-        let mut labels: [*mut u16; 5] = [
-            wide_ptr!("Growing season, all in leaf and flower"),
-            wide_ptr!("Spring"),
-            wide_ptr!("Summer"),
-            wide_ptr!("Fall"),
-            wide_ptr!("Winter"),
-        ];
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[*mut u16; 5]>() / size_of::<*mut u16>()) as i32)) {
-                add_option(h, 12, labels[i as usize]);
-                i += 1;
-            }
-        }
-        set_option(h, 12, (*g).season);
-        let mut label: [u16; 64] = [
-            79u16, 75, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0,
-        ];
-        if (*g).plants != 0 {
-            swprintf(
-                &raw mut label as *mut u16,
-                (((size_of::<[u16; 64]>() / size_of::<u16>()) as i32) as usize),
-                wide_ptr!("Grow %d plant%s"),
-                (*g).plants,
-                if (*g).plants == 1 {
-                    wide_ptr!("")
-                } else {
-                    wide_ptr!("s")
-                },
-            );
-        }
-        SetDlgItemTextW(h, 1, &raw mut label as *mut u16);
-        grow_examples(h, g, (*g).years, false);
-        return 1i64;
-    }
-    if g.is_null() || ((*g).busy as i32) != 0 {
-        return 0i64;
-    }
-    if msg == 276u32 && (lp as *mut c_void) == GetDlgItem(h, 10) {
-        grow_examples(
-            h,
-            g,
-            SendDlgItemMessageW(h, 10, 1024u32, 0u64, 0i64) as i32,
-            false,
-        );
-        return 1i64;
-    }
-    if msg != 273u32 {
-        return 0i64;
-    }
-    let cmd: i32 = ((wp & 65535u64) as u16) as i32;
-    if cmd == 11
-        && (((((wp >> 16) & 65535u64) as u16) as i32) == 768
-            || ((((wp >> 16) & 65535u64) as u16) as i32) == 512)
-    {
-        let mut ok: i32 = 0;
-        let n: i32 = GetDlgItemInt(h, 11, &raw mut ok, 0) as i32;
-        if ok != 0 || ((((wp >> 16) & 65535u64) as u16) as i32) == 512 {
-            grow_examples(
-                h,
-                g,
-                if ok != 0 { n } else { (*g).years },
-                (((((wp >> 16) & 65535u64) as u16) as i32) == 768 && n <= 20),
-            );
-        }
-    } else if cmd == 12 && ((((wp >> 16) & 65535u64) as u16) as i32) == 1 {
-        let n: i32 = combo_selection(h, 12);
-        if (n >= 0 && n < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-            (*g).season = n;
-        }
-    } else if cmd == 1 || cmd == 2 {
-        EndDialog(h, cmd as i64);
-    } else {
-        return 0i64;
-    }
-    return 1i64;
-}
-
-unsafe fn grow_dialog() {
-    let p: *mut Json = plan();
-    let mut g: GrowDialog = GrowDialog {
-        years: age(number(p, c"plantGrowthYears".as_ptr().cast_mut(), 5.0f64)) as i32,
-        ..Default::default()
-    };
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-            if is(p, c"plantSeason".as_ptr().cast_mut(), SEASONS[i as usize]) {
-                g.season = i;
-            }
-            i += 1;
-        }
-    }
-    let objects: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    let items: *mut Json = get(scene_library().data, c"items".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(objects) {
-            {
-                let sp: *mut Json = get(
-                    get(
-                        items,
-                        text(at(objects, i), c"catalogId".as_ptr().cast_mut()),
-                    ),
-                    c"plant".as_ptr().cast_mut(),
-                );
+        if samples.is_empty() {
+            for name in [c"plant-red-oak", c"plant-boxwood"] {
+                let sp = items.field(name).field(c"plant");
                 if !sp.is_null() {
-                    g.plants += 1;
-                    grow_sample(&raw mut g, sp);
+                    samples.push(sp);
                 }
             }
-            i += 1;
+        }
+        let examples = samples
+            .into_iter()
+            .map(|sp| {
+                let mut name = [0; 160];
+                write_wide(&mut name, sp.text(c"name"));
+                PlantExample {
+                    name,
+                    sizes: Growth::read(sp),
+                }
+            })
+            .collect();
+        Self {
+            examples,
+            plants,
+            units: plan_units(plan),
+            years: age(plan.number(c"plantGrowthYears", 5.)) as i32,
+            season: SEASONS
+                .iter()
+                .position(|&key| plan.is(c"plantSeason", key))
+                .unwrap_or(0),
+            objects_stamp: objects.stamp(0),
         }
     }
-    if g.n == 0 {
-        grow_sample(
-            &raw mut g,
-            get(
-                get(items, c"plant-red-oak".as_ptr().cast_mut()),
-                c"plant".as_ptr().cast_mut(),
-            ),
-        );
-        grow_sample(
-            &raw mut g,
-            get(
-                get(items, c"plant-boxwood".as_ptr().cast_mut()),
-                c"plant".as_ptr().cast_mut(),
-            ),
-        );
+
+    fn apply(&self, mut drawing: PlanEdit<'_>, lib: PlanRef<'_>) -> bool {
+        let Some(&season) = SEASONS.get(self.season) else {
+            return false;
+        };
+        if self.objects_stamp != drawing.view().field(c"objects").stamp(0) {
+            return false;
+        }
+        drawing.set_number(c"plantGrowthYears", f64::from(self.years));
+        if self.season == 0 {
+            drawing.unset(c"plantSeason");
+        } else {
+            drawing.set_text(c"plantSeason", season);
+        }
+        let items = lib.field(c"items");
+        let mut objects = drawing.field(c"objects");
+        for i in 0..objects.view().count() {
+            let row = objects.at(i);
+            let species = items.field(row.view().text(c"catalogId")).field(c"plant");
+            resize_plant(row, species, f64::from(self.years));
+        }
+        true
     }
-    if native_dialog(
-        app().instance.get(),
-        (217u16 as u64) as *mut u16,
-        app().main.get(),
-        grow_proc,
-        &raw mut g as i64,
-    ) != 1i64
-    {
-        return;
-    }
-    setnum(p, c"plantGrowthYears".as_ptr().cast_mut(), g.years as f64);
-    if g.season != 0 {
-        setstr(
-            p,
-            c"plantSeason".as_ptr().cast_mut(),
-            SEASONS[g.season as usize],
-        );
-    } else {
-        unset(p, c"plantSeason".as_ptr().cast_mut());
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(objects) {
-            {
-                let o: *mut Json = at(objects, i);
-                plant_grow(
-                    o,
-                    get(
-                        get(items, text(o, c"catalogId".as_ptr().cast_mut())),
-                        c"plant".as_ptr().cast_mut(),
-                    ),
-                    g.years as f64,
-                );
+
+    fn update(
+        &mut self,
+        window: DialogWindow<'_>,
+        slider: DialogSlider<'_>,
+        list: ReportList<'_>,
+        years: i32,
+        input: bool,
+    ) {
+        self.years = years.clamp(0, 20);
+        slider.set(self.years);
+        if !input {
+            window.set_integer(11, self.years as u32);
+        }
+        for (index, sample) in self.examples.iter().enumerate() {
+            let size = sample.sizes.at(f64::from(self.years));
+            for (column, inches) in [(1, size.y), (2, size.x)] {
+                let label = plant_measure(inches, self.units);
+                let text: Vec<_> = label.encode_utf16().chain([0]).collect();
+                list.set_cell(index as i32, column, &text);
             }
-            i += 1;
         }
     }
-    changed(true);
+
+    fn init(
+        &mut self,
+        window: DialogWindow<'_>,
+        slider: DialogSlider<'_>,
+        list: ReportList<'_>,
+    ) -> Option<()> {
+        list.configure();
+        if !list.fixed_columns(
+            [
+                wide_str!("Species"),
+                wide_str!("Height"),
+                wide_str!("Spread"),
+            ],
+            [178, 73, 73],
+            &[],
+        ) {
+            return None;
+        }
+        slider.range(0, 20, 5);
+        window.edit_limit(11, 2);
+        window.combo(
+            12,
+            [
+                wide_str!("Growing season, all in leaf and flower").as_slice(),
+                wide_str!("Spring"),
+                wide_str!("Summer"),
+                wide_str!("Fall"),
+                wide_str!("Winter"),
+            ],
+            self.season as i32,
+        )?;
+        let caption = match self.plants {
+            0 => "OK".to_owned(),
+            1 => "Grow 1 plant".to_owned(),
+            count => format!("Grow {count} plants"),
+        };
+        window.child_text(1, &caption.encode_utf16().chain([0]).collect::<Vec<_>>());
+        for (i, example) in self.examples.iter().enumerate() {
+            if list.insert([&example.name], i as i64)? != i as i32 {
+                return None;
+            }
+        }
+        self.update(window, slider, list, self.years, false);
+        Some(())
+    }
+
+    /// # Safety
+    /// Resource 217 provides a standard Unicode report and trackbar. The
+    /// form owns all example data and ignores recursive control updates.
+    unsafe fn message(&mut self, window: DialogWindow<'_>, msg: u32, wp: u64, lp: i64) -> i64 {
+        if !matches!(msg, 272 | 273 | 276) {
+            return 0;
+        }
+        let controls =
+            unsafe { DialogSlider::attach(window, 10).zip(ReportList::attach(window, 13)) };
+        let Some((slider, list)) = controls else {
+            window.end(false);
+            return 1;
+        };
+        if msg == 272 {
+            if self.init(window, slider, list).is_none() {
+                window.end(false);
+            }
+        } else if msg == 276 {
+            let Some(position) = slider.position_from(lp) else {
+                return 0;
+            };
+            self.update(window, slider, list, position, false);
+        } else {
+            match (wp as u16, (wp >> 16) as u16) {
+                (11, event @ (768 | 512)) => {
+                    let years = window.integer(11).map(|n| n as i32);
+                    if years.is_some() || event == 512 {
+                        let value = years.unwrap_or(self.years);
+                        self.update(window, slider, list, value, event == 768 && value <= 20);
+                    }
+                }
+                (12, 1) => {
+                    if let Some(index) = window
+                        .combo_index(12)
+                        .filter(|i| (*i as usize) < SEASONS.len())
+                    {
+                        self.season = index as usize;
+                    }
+                }
+                (command @ (1 | 2), _) => window.end(command == 1),
+                _ => return 0,
+            }
+        }
+        1
+    }
 }
 
+/// # Safety
+/// Called on the editor thread with a live main window and separate
+/// drawing and catalog trees. The host may replace them during the dialog.
+unsafe fn grow_dialog() {
+    let Some(mark) = DrawingMark::capture() else {
+        return;
+    };
+    // SAFETY: snapshots own their measurements. No tree borrow crosses the modal call.
+    let state = unsafe {
+        GrowDialog::read(
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(scene_library().data),
+        )
+    };
+    let (answer, state) = unsafe { run_form(app().main.get(), 217, state, GrowDialog::message) };
+    if answer == 1 && mark.current() {
+        // SAFETY: reacquire both roots after checking the drawing, revision
+        // and floor. No callbacks can occur until this edit has ended.
+        if unsafe {
+            state.apply(
+                PlanEdit::from_raw(plan()),
+                PlanRef::from_raw(scene_library().data),
+            )
+        } {
+            unsafe {
+                changed(true);
+            }
+        }
+    }
+}
+
+struct PlantCard(json::Owned);
+
+/// # Safety
+/// The inspector lends this DC and rectangle for the duration of the
+/// paint. A lookup holds the image data through nested window messages.
 unsafe extern "C" fn plant_card(
     dc: *mut c_void,
     mut r: tagRECT,
-    draft: *mut Json,
+    _draft: *mut Json,
     ctx: *mut c_void,
 ) {
-    draft;
-    let item: *mut Json = ctx as *mut Json;
-    let sp: *mut Json = get(item, c"plant".as_ptr().cast_mut());
-    FillRect(dc, &raw mut r, GetStockObject(0));
-    let mut top: tagRECT = r;
+    let Some(card) = InspectorContext::<PlantCard>::lookup(ctx) else {
+        return;
+    };
+    let Some(_state) = (unsafe { SavedDc::save(dc) }) else {
+        return;
+    };
+    let item = card.0.view();
+    let species = item.field(c"plant");
+    let mut body = [0u16; 1024];
+    write_wide(&mut body, species.text(c"description"));
+    let mut top = r;
     top.bottom = top.top + (r.bottom - r.top) / 2;
-    plant_icon(dc, top, item, sp);
-    r.top = top.bottom + 6;
-    InflateRect(&raw mut r, -8i32, -4i32);
-    let mut body: [u16; 1024] = [0; 1024];
-    write_wide(&mut body, PlanRef::from_raw(sp).text(c"description"));
-    SetTextColor(
-        dc,
-        ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
-    );
-    SetBkMode(dc, 1);
-    DrawTextW(
-        dc,
-        &raw mut body as *mut u16,
-        -1i32,
-        &raw mut r,
-        ((16 | 2048) | 8192) as u32,
-    );
+    // SAFETY: stock brushes remain owned by the system. The icon only
+    // reads the pinned snapshot. DrawTextW borrows a bounded local label.
+    unsafe {
+        FillRect(dc, &mut r, GetStockObject(0));
+        plant_icon(
+            dc,
+            top,
+            item.as_ptr().cast_mut(),
+            species.as_ptr().cast_mut(),
+        );
+        r.top = top.bottom + 6;
+        InflateRect(&mut r, -8, -4);
+        SetTextColor(dc, 43 | (42 << 8) | (38 << 16));
+        SetBkMode(dc, 1);
+        DrawTextW(
+            dc,
+            body.as_mut_ptr(),
+            wide_content(&body).len() as i32,
+            &mut r,
+            16 | 2048 | 8192,
+        );
+    }
 }
 
-unsafe fn plant_info(owner: *mut c_void, o: *mut Json, sp: *mut Json, editable: bool) -> bool {
-    if sp.is_null() {
-        return false;
-    }
-    let draft: *mut Json = if (editable as i32) != 0 {
-        copy(o)
+fn plant_fields(lib: PlanRef<'_>, sp: PlanRef<'_>, units: i32, editable: bool) -> InspectorFields {
+    let PlantText {
+        kind,
+        zones,
+        sun,
+        height,
+        spread,
+        bloom,
+        years,
+    } = PlantText::new(lib, sp, units);
+    let mature = CString::new(format!("{height} x {spread} in {years} years")).unwrap_or_default();
+    let traits = plant_list(384, sp.field(c"traits").children().map(|a| a.as_text()));
+    let low = lib
+        .field(c"plantZones")
+        .at((zone_of(sp, 0) as i32).saturating_sub(1))
+        .num(c"minF");
+    let (value, scale) = if units >= MM {
+        (round((low - 32.) / 1.8), "C")
     } else {
-        node(OBJECT)
+        (low, "F")
     };
-    let props: *mut Json = ensure(draft, c"props".as_ptr().cast_mut(), OBJECT);
-    let fill: *mut i8 = text(props, c"fill".as_ptr().cast_mut());
-    setstr(
-        draft,
-        c"fillMode".as_ptr().cast_mut(),
-        if (is(
-            props,
-            c"fill".as_ptr().cast_mut(),
-            c"none".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            c"none".as_ptr().cast_mut()
-        } else {
-            (if (*fill as i32) == 35 {
-                c"color".as_ptr().cast_mut()
-            } else {
-                c"default".as_ptr().cast_mut()
-            })
-        },
-    );
-    setstr(
-        draft,
-        c"fillColor".as_ptr().cast_mut(),
-        if (*fill as i32) == 35 {
-            fill
-        } else {
-            c"#7aa35c".as_ptr().cast_mut()
-        },
-    );
-    let mut h: [i8; 64] = [0; 64];
-    let mut w: [i8; 64] = [0; 64];
-    let mut mature: [i8; 240] = [0; 240];
-    let mut zones: [i8; 128] = [0; 128];
-    let mut traits: [i8; 384] = [
-        0i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    let mut sun: [i8; 96] = [
-        0i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0,
-    ];
-    plant_size_text(
-        &raw mut h as *mut i8,
-        num(sp, c"height".as_ptr().cast_mut()),
-    );
-    plant_size_text(
-        &raw mut w as *mut i8,
-        num(sp, c"spread".as_ptr().cast_mut()),
-    );
-    snprintf(
-        &raw mut mature as *mut i8,
-        size_of::<[i8; 240]>(),
-        c"%s x %s in %.0f years".as_ptr().cast_mut(),
-        &raw mut h as *mut i8,
-        &raw mut w as *mut i8,
-        num(sp, c"years".as_ptr().cast_mut()),
-    );
-    snprintf(
-        &raw mut zones as *mut i8,
-        size_of::<[i8; 128]>(),
-        c"%.0f to %.0f".as_ptr().cast_mut(),
-        zone_of(PlanRef::from_raw(sp), 0),
-        zone_of(PlanRef::from_raw(sp), 1),
-    );
-    let t: *mut Json = get(sp, c"traits".as_ptr().cast_mut());
-    let s: *mut Json = get(sp, c"sun".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(t) {
-            {
-                let k: usize = strlen(&raw mut traits as *mut i8);
-                snprintf(
-                    (&raw mut traits as *mut i8).offset(k as isize),
-                    size_of::<[i8; 384]>() - k,
-                    c"%s%s".as_ptr().cast_mut(),
-                    if k != 0 {
-                        c", ".as_ptr().cast_mut()
-                    } else {
-                        c"".as_ptr().cast_mut()
-                    },
-                    str(at(t, i)),
-                );
-            }
-            i += 1;
+    let hardy = CString::new(format!(
+        "USDA zones {}, winter lows to {value:.0} {scale}.",
+        zones.to_string_lossy()
+    ))
+    .unwrap_or_default();
+    let suns = sp.field(c"sun");
+    let lighting = if suns.count() > 1 {
+        sun.as_c_str()
+    } else {
+        match suns.at(0).as_text().to_bytes() {
+            b"full" => c"At least 6 hours of direct sun daily.",
+            b"part" => c"Morning sun and afternoon shade.",
+            _ => c"Grows in full shade.",
         }
-    }
-    sun_names(sp, &raw mut sun as *mut i8);
-    let mut lighting: [i8; 256] = [0; 256];
-    let mut hardy: [i8; 192] = [0; 192];
-    let mut bloom: [i8; 192] = [0; 192];
-    let mut type_: [i8; 128] = [0; 128];
-    let low: f64 = num(
-        at(
-            get(scene_library().data, c"plantZones".as_ptr().cast_mut()),
-            (zone_of(PlanRef::from_raw(sp), 0) as i32) - 1,
-        ),
-        c"minF".as_ptr().cast_mut(),
-    );
-    snprintf(
-        &raw mut hardy as *mut i8,
-        size_of::<[i8; 192]>(),
-        c"USDA zones %s, winter lows to %.0f %s."
-            .as_ptr()
-            .cast_mut(),
-        &raw mut zones as *mut i8,
-        if units(plan()) >= MM {
-            round((low - 32.0f64) / 1.8f64)
-        } else {
-            low
-        },
-        if units(plan()) >= MM {
-            c"C".as_ptr().cast_mut()
-        } else {
-            c"F".as_ptr().cast_mut()
-        },
-    );
-    snprintf(
-        &raw mut lighting as *mut i8,
-        size_of::<[i8; 256]>(),
-        c"%s".as_ptr().cast_mut(),
-        if count(s) > 1 {
-            (&raw mut sun as *mut i8)
-        } else {
-            (if strcmp(str(at(s, 0)), c"full".as_ptr().cast_mut()) == 0 {
-                c"At least 6 hours of direct sun daily.".as_ptr().cast_mut()
-            } else {
-                (if strcmp(str(at(s, 0)), c"part".as_ptr().cast_mut()) == 0 {
-                    c"Morning sun and afternoon shade.".as_ptr().cast_mut()
-                } else {
-                    c"Grows in full shade.".as_ptr().cast_mut()
-                })
-            })
-        },
-    );
-    snprintf(
-        &raw mut type_ as *mut i8,
-        size_of::<[i8; 128]>(),
-        c"%s%s".as_ptr().cast_mut(),
-        text(
-            get(scene_library().data, c"plantTypes".as_ptr().cast_mut()),
-            text(sp, c"type".as_ptr().cast_mut()),
-        ),
-        if (flag(sp, c"evergreen".as_ptr().cast_mut()) as i32) != 0 {
-            c", evergreen".as_ptr().cast_mut()
-        } else {
-            c"".as_ptr().cast_mut()
-        },
-    );
-    let b: *mut Json = get(sp, c"bloom".as_ptr().cast_mut());
-    snprintf(
-        &raw mut bloom as *mut i8,
-        size_of::<[i8; 192]>(),
-        c"%s%s%s".as_ptr().cast_mut(),
-        text(b, c"season".as_ptr().cast_mut()),
-        if !b.is_null() {
-            c", ".as_ptr().cast_mut()
-        } else {
-            c"".as_ptr().cast_mut()
-        },
-        text(b, c"color".as_ptr().cast_mut()),
-    );
-    let mut fields: [Setting; 38] = [Setting { page: wide_ptr!("Plant"), path: c"props.age".as_ptr().cast_mut(), label: wide_ptr!("Years after planting"), type_: INTEGER, initial: 5.0f64, min: 0.0f64, max: 20.0f64, ..Default::default() }, Setting { page: wide_ptr!("Plant"), path: c"width".as_ptr().cast_mut(), label: wide_ptr!("Width"), type_: POSITIVE, initial: 1.0f64, min: 1.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Plant"), path: c"depth".as_ptr().cast_mut(), label: wide_ptr!("Depth"), type_: POSITIVE, initial: 1.0f64, min: 1.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Plant"), path: c"height".as_ptr().cast_mut(), label: wide_ptr!("Height"), type_: POSITIVE, initial: 1.0f64, min: 1.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Plant"), path: c"rotation".as_ptr().cast_mut(), label: wide_ptr!("Rotation (degrees)"), type_: DEGREES, ..Default::default() }, Setting { page: wide_ptr!("Plant"), path: c"props.followTerrain".as_ptr().cast_mut(), label: wide_ptr!("Sits on terrain"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Plant"), path: c"elevation".as_ptr().cast_mut(), label: wide_ptr!("Height above ground"), type_: DISTANCE, ..Default::default() }, Setting { page: wide_ptr!("Plant"), path: c"x".as_ptr().cast_mut(), label: wide_ptr!("X position"), type_: DISTANCE, ..Default::default() }, Setting { page: wide_ptr!("Plant"), path: c"y".as_ptr().cast_mut(), label: wide_ptr!("Y position"), type_: DISTANCE, ..Default::default() }, Setting { page: wide_ptr!("Plant information"), path: c"_common".as_ptr().cast_mut(), label: wide_ptr!("Common name"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: text(sp, c"name".as_ptr().cast_mut()), ..Default::default() }, Setting { page: wide_ptr!("Plant information"), path: c"_botanical".as_ptr().cast_mut(), label: wide_ptr!("Botanical name"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: text(sp, c"botanical".as_ptr().cast_mut()), ..Default::default() }, Setting { page: wide_ptr!("Plant information"), path: c"_type".as_ptr().cast_mut(), label: wide_ptr!("Type"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut type_  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Plant information"), path: c"_size".as_ptr().cast_mut(), label: wide_ptr!("Mature height x spread"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut mature  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Plant information"), path: c"_zones".as_ptr().cast_mut(), label: wide_ptr!("Hardiness zones"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut zones  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Plant information"), path: c"_sun".as_ptr().cast_mut(), label: wide_ptr!("Sun"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut sun  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Plant information"), path: c"_water".as_ptr().cast_mut(), label: wide_ptr!("Water"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: text(sp, c"water".as_ptr().cast_mut()), ..Default::default() }, Setting { page: wide_ptr!("Plant information"), path: c"_traits".as_ptr().cast_mut(), label: wide_ptr!("Traits"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut traits  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Plant information"), path: c"_growth".as_ptr().cast_mut(), label: wide_ptr!("Growth rate"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: text(sp, c"growth".as_ptr().cast_mut()), ..Default::default() }, Setting { page: wide_ptr!("Plant description"), path: c"_description".as_ptr().cast_mut(), label: wide_ptr!("Description"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: text(sp, c"description".as_ptr().cast_mut()), ..Default::default() }, Setting { page: wide_ptr!("Plant description"), path: c"_lighting".as_ptr().cast_mut(), label: wide_ptr!("Lighting"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut lighting  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Plant description"), path: c"_hardiness".as_ptr().cast_mut(), label: wide_ptr!("Hardiness"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut hardy  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Plant description"), path: c"_leaf".as_ptr().cast_mut(), label: wide_ptr!("Leaf color"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: text(sp, c"leafColor".as_ptr().cast_mut()), ..Default::default() }, Setting { page: wide_ptr!("Plant description"), path: c"_fall".as_ptr().cast_mut(), label: wide_ptr!("Fall color"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: text(sp, c"fall".as_ptr().cast_mut()), ..Default::default() }, Setting { page: wide_ptr!("Plant description"), path: c"_bloom".as_ptr().cast_mut(), label: wide_ptr!("Bloom"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut bloom  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Image and symbol"), path: c"props.render".as_ptr().cast_mut(), label: wide_ptr!("Object type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   render_choices.as_ptr().cast_mut() , ..Default::default() }, Setting { page: wide_ptr!("Image and symbol"), path: c"props.facesCamera".as_ptr().cast_mut(), label: wide_ptr!("Image faces camera"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Image and symbol"), path: c"props.reverse".as_ptr().cast_mut(), label: wide_ptr!("Reverse image"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Image and symbol"), path: c"props.symbol".as_ptr().cast_mut(), label: wide_ptr!("Plan symbol"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=By plant type|deciduous=Deciduous tree|conifer=Conifer|palm=Palm|shrub=Shrub|perennial=Perennial|grass=Ornamental grass|groundcover=Groundcover|circle=Circle".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Image and symbol"), path: c"fillMode".as_ptr().cast_mut(), label: wide_ptr!("Symbol fill"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"default=Default|none=Transparent|color=Custom color".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Image and symbol"), path: c"fillColor".as_ptr().cast_mut(), label: wide_ptr!("Custom fill color"), type_: HEX_COLOR, ..Default::default() }, Setting { page: wide_ptr!("Image and symbol"), path: c"props.label".as_ptr().cast_mut(), label: wide_ptr!("Show label"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Image and symbol"), path: c"props.labelText".as_ptr().cast_mut(), label: wide_ptr!("Custom label"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Components"), path: c"props.schedule".as_ptr().cast_mut(), label: wide_ptr!("Include in schedule"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Components"), path: c"props.inList".as_ptr().cast_mut(), label: wide_ptr!("Include in materials list"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Components"), path: c"props.price".as_ptr().cast_mut(), label: wide_ptr!("Price each"), type_: REAL_VALUE, initial: species_price(PlanRef::from_raw(sp)), min: 0.0f64, max: 100000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Components"), path: c"props.supplier".as_ptr().cast_mut(), label: wide_ptr!("Supplier"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Components"), path: c"props.code".as_ptr().cast_mut(), label: wide_ptr!("Code"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Components"), path: c"props.comments".as_ptr().cast_mut(), label: wide_ptr!("Comments"), type_: LABEL, ..Default::default() }];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Plant Specification"),
-        target: draft,
-        fields: &raw mut fields as *mut Setting,
-        count: ((size_of::<[Setting; 38]>() / size_of::<Setting>()) as i32),
-        owner: owner,
-        ..Default::default()
     };
-    if !editable {
-        let mut start: i32 = 0;
-        while (start < ((size_of::<[Setting; 38]>() / size_of::<Setting>()) as i32)
-            && fields[start as usize].type_ != READ_FIELD)
-        {
-            start += 1;
-        }
-        let mut n: i32 = start;
-        while (n < ((size_of::<[Setting; 38]>() / size_of::<Setting>()) as i32)
-            && fields[n as usize].type_ == READ_FIELD)
-        {
-            n += 1;
-        }
-        ui.title = wide_ptr!("Plant Information");
-        ui.fields = (&raw mut fields as *mut Setting).offset(start as isize);
-        ui.count = n - start;
-        ui.diagram = Some(plant_card);
-        ui.context = o as *mut c_void;
-    }
-    if (inspect_settings(&raw mut ui) as i32) != 0 && (editable as i32) != 0 {
-        let years: f64 = num(props, c"age".as_ptr().cast_mut());
-        let before: f64 = num(
-            get(o, c"props".as_ptr().cast_mut()),
-            c"age".as_ptr().cast_mut(),
+    let mut fields = InspectorFields::default();
+    if editable {
+        fields
+            .add(
+                wide_str!("Plant"),
+                c"props.age",
+                wide_str!("Years after planting"),
+                INTEGER,
+            )
+            .range(5., 0., 20.);
+        fields
+            .add(wide_str!("Plant"), c"width", wide_str!("Width"), POSITIVE)
+            .range(1., 1., 12000.);
+        fields
+            .add(wide_str!("Plant"), c"depth", wide_str!("Depth"), POSITIVE)
+            .range(1., 1., 12000.);
+        fields
+            .add(wide_str!("Plant"), c"height", wide_str!("Height"), POSITIVE)
+            .range(1., 1., 12000.);
+        fields.add(
+            wide_str!("Plant"),
+            c"rotation",
+            wide_str!("Rotation (degrees)"),
+            DEGREES,
         );
-        if years != before {
-            let projection: *mut Json = copy(o);
-            plant_grow(projection, sp, years);
-            let mut dims: [*mut i8; 3] = [
-                c"width".as_ptr().cast_mut(),
-                c"depth".as_ptr().cast_mut(),
-                c"height".as_ptr().cast_mut(),
-            ];
-            {
-                let mut k: i32 = 0;
-                while k < 3 {
-                    if num(o, dims[k as usize]) == num(draft, dims[k as usize]) {
-                        setnum(draft, dims[k as usize], num(projection, dims[k as usize]));
-                    }
-                    k += 1;
+        fields
+            .add(
+                wide_str!("Plant"),
+                c"props.followTerrain",
+                wide_str!("Sits on terrain"),
+                CHECK_BOX,
+            )
+            .initial(1.);
+        fields.add(
+            wide_str!("Plant"),
+            c"elevation",
+            wide_str!("Height above ground"),
+            DISTANCE,
+        );
+        fields.add(wide_str!("Plant"), c"x", wide_str!("X position"), DISTANCE);
+        fields.add(wide_str!("Plant"), c"y", wide_str!("Y position"), DISTANCE);
+    }
+    fields
+        .add(
+            wide_str!("Plant information"),
+            c"_common",
+            wide_str!("Common name"),
+            READ_FIELD,
+        )
+        .options(sp.text(c"name"));
+    fields
+        .add(
+            wide_str!("Plant information"),
+            c"_botanical",
+            wide_str!("Botanical name"),
+            READ_FIELD,
+        )
+        .options(sp.text(c"botanical"));
+    fields
+        .add(
+            wide_str!("Plant information"),
+            c"_type",
+            wide_str!("Type"),
+            READ_FIELD,
+        )
+        .options(&kind);
+    fields
+        .add(
+            wide_str!("Plant information"),
+            c"_size",
+            wide_str!("Mature height x spread"),
+            READ_FIELD,
+        )
+        .options(&mature);
+    fields
+        .add(
+            wide_str!("Plant information"),
+            c"_zones",
+            wide_str!("Hardiness zones"),
+            READ_FIELD,
+        )
+        .options(&zones);
+    fields
+        .add(
+            wide_str!("Plant information"),
+            c"_sun",
+            wide_str!("Sun"),
+            READ_FIELD,
+        )
+        .options(&sun);
+    fields
+        .add(
+            wide_str!("Plant information"),
+            c"_water",
+            wide_str!("Water"),
+            READ_FIELD,
+        )
+        .options(sp.text(c"water"));
+    fields
+        .add(
+            wide_str!("Plant information"),
+            c"_traits",
+            wide_str!("Traits"),
+            READ_FIELD,
+        )
+        .options(&traits);
+    fields
+        .add(
+            wide_str!("Plant information"),
+            c"_growth",
+            wide_str!("Growth rate"),
+            READ_FIELD,
+        )
+        .options(sp.text(c"growth"));
+    fields
+        .add(
+            wide_str!("Plant description"),
+            c"_description",
+            wide_str!("Description"),
+            READ_FIELD,
+        )
+        .options(sp.text(c"description"));
+    fields
+        .add(
+            wide_str!("Plant description"),
+            c"_lighting",
+            wide_str!("Lighting"),
+            READ_FIELD,
+        )
+        .options(lighting);
+    fields
+        .add(
+            wide_str!("Plant description"),
+            c"_hardiness",
+            wide_str!("Hardiness"),
+            READ_FIELD,
+        )
+        .options(&hardy);
+    fields
+        .add(
+            wide_str!("Plant description"),
+            c"_leaf",
+            wide_str!("Leaf color"),
+            READ_FIELD,
+        )
+        .options(sp.text(c"leafColor"));
+    fields
+        .add(
+            wide_str!("Plant description"),
+            c"_fall",
+            wide_str!("Fall color"),
+            READ_FIELD,
+        )
+        .options(sp.text(c"fall"));
+    fields
+        .add(
+            wide_str!("Plant description"),
+            c"_bloom",
+            wide_str!("Bloom"),
+            READ_FIELD,
+        )
+        .options(&bloom);
+    fields
+        .add(
+            wide_str!("Image and symbol"),
+            c"props.render",
+            wide_str!("Object type"),
+            CHOICE,
+        )
+        .options(c"3d=3D plant|image=Plant image");
+    if editable {
+        fields
+            .add(
+                wide_str!("Image and symbol"),
+                c"props.facesCamera",
+                wide_str!("Image faces camera"),
+                CHECK_BOX,
+            )
+            .initial(1.);
+        fields.add(
+            wide_str!("Image and symbol"),
+            c"props.reverse",
+            wide_str!("Reverse image"),
+            CHECK_BOX,
+        );
+        fields.add(wide_str!("Image and symbol"),c"props.symbol",wide_str!("Plan symbol"),CHOICE).options(c"auto=By plant type|deciduous=Deciduous tree|conifer=Conifer|palm=Palm|shrub=Shrub|perennial=Perennial|grass=Ornamental grass|groundcover=Groundcover|circle=Circle");
+        fields
+            .add(
+                wide_str!("Image and symbol"),
+                c"fillMode",
+                wide_str!("Symbol fill"),
+                CHOICE,
+            )
+            .options(c"default=Default|none=Transparent|color=Custom color");
+        fields.add(
+            wide_str!("Image and symbol"),
+            c"fillColor",
+            wide_str!("Custom fill color"),
+            HEX_COLOR,
+        );
+        fields.add(
+            wide_str!("Image and symbol"),
+            c"props.label",
+            wide_str!("Show label"),
+            CHECK_BOX,
+        );
+        fields.add(
+            wide_str!("Image and symbol"),
+            c"props.labelText",
+            wide_str!("Custom label"),
+            LABEL,
+        );
+        fields
+            .add(
+                wide_str!("Components"),
+                c"props.schedule",
+                wide_str!("Include in schedule"),
+                CHECK_BOX,
+            )
+            .initial(1.);
+        fields
+            .add(
+                wide_str!("Components"),
+                c"props.inList",
+                wide_str!("Include in materials list"),
+                CHECK_BOX,
+            )
+            .initial(1.);
+        fields
+            .add(
+                wide_str!("Components"),
+                c"props.price",
+                wide_str!("Price each"),
+                REAL_VALUE,
+            )
+            .range(species_price(sp), 0., 100000.);
+        fields.add(
+            wide_str!("Components"),
+            c"props.supplier",
+            wide_str!("Supplier"),
+            LABEL,
+        );
+        fields.add(
+            wide_str!("Components"),
+            c"props.code",
+            wide_str!("Code"),
+            LABEL,
+        );
+        fields.add(
+            wide_str!("Components"),
+            c"props.comments",
+            wide_str!("Comments"),
+            LABEL,
+        );
+    }
+    fields
+}
+
+fn configure_fill(mut draft: PlanEdit<'_>) {
+    let fill = draft
+        .ensure_object(c"props")
+        .view()
+        .text(c"fill")
+        .to_owned();
+    let color = fill.to_bytes().starts_with(b"#");
+    draft.set_text(
+        c"fillMode",
+        if fill.as_c_str() == c"none" {
+            c"none"
+        } else if color {
+            c"color"
+        } else {
+            c"default"
+        },
+    );
+    draft.set_text(c"fillColor", if color { &fill } else { c"#7aa35c" });
+}
+
+fn apply_plant_edit(mut row: PlanEdit<'_>, mut draft: json::Owned, species: PlanRef<'_>) {
+    let years = draft.view().field(c"props").num(c"age");
+    if years != row.view().field(c"props").num(c"age") {
+        if let Some(mut projection) = row.view().duplicate() {
+            resize_plant(projection.edit(), species, years);
+            for key in [c"width", c"depth", c"height"] {
+                if row.view().num(key) == draft.view().num(key) {
+                    draft.edit().set_number(key, projection.view().num(key));
                 }
             }
-            drop(projection);
         }
-        setstr(
-            props,
-            c"fill".as_ptr().cast_mut(),
-            if (is(
-                draft,
-                c"fillMode".as_ptr().cast_mut(),
-                c"color".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                text(draft, c"fillColor".as_ptr().cast_mut())
-            } else {
-                text(draft, c"fillMode".as_ptr().cast_mut())
-            },
-        );
-        unset(draft, c"fillMode".as_ptr().cast_mut());
-        unset(draft, c"fillColor".as_ptr().cast_mut());
-        merge_fields(o, draft);
-        changed(true);
     }
-    drop(draft);
-    return true;
+    let key = if draft.view().is(c"fillMode", c"color") {
+        c"fillColor"
+    } else {
+        c"fillMode"
+    };
+    let fill = draft.view().text(key).to_owned();
+    let mut edit = draft.edit();
+    edit.ensure_object(c"props").set_text(c"fill", &fill);
+    edit.unset(c"fillMode");
+    edit.unset(c"fillColor");
+    row.merge(draft);
 }
 
+/// # Safety
+/// The chooser owns this window. The catalog and drawing are live for
+/// setup only. The diagram uses a separate snapshot for the modal call.
+unsafe fn show_species(owner: *mut c_void, copy: json::Owned) {
+    let sp = copy.view().field(c"plant");
+    if sp.is_null() {
+        return;
+    }
+    let mut fields = unsafe {
+        plant_fields(
+            PlanRef::from_raw(scene_library().data),
+            sp,
+            plan_units(PlanRef::from_raw(plan())),
+            false,
+        )
+    };
+    let Some(context) = InspectorContext::register(std::rc::Rc::new(PlantCard(copy))) else {
+        return;
+    };
+    let mut draft = json::Owned::empty_object();
+    configure_fill(draft.edit());
+    // SAFETY: the ticket, fields and private target outlive the modal call.
+    unsafe {
+        fields.edit_using(
+            wide_str!("Plant Information"),
+            &mut draft,
+            Inspector {
+                owner,
+                diagram: Some(plant_card),
+                context: context.token(),
+                ..Default::default()
+            },
+        );
+    }
+}
+
+/// # Safety
+/// Called on the editor thread with the active drawing and catalog.
+/// The candidate is matched by address only and may be stale.
 #[no_mangle]
 pub unsafe extern "C" fn plant_specification(o: *mut Json) -> bool {
-    return plant_info(
-        null_mut::<c_void>(),
-        o,
-        get(definition(scene_library(), o), c"plant".as_ptr().cast_mut()),
-        true,
-    );
+    if !on_editor_thread() {
+        return false;
+    }
+    // SAFETY: read the active trees synchronously, then release all views
+    // before opening the inspector. It may replace a drawing or a row.
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some(target) = DrawingRow::capture(drawing, c"objects", o) else {
+        return false;
+    };
+    let item = drawing.field(c"objects").resolve_child(o);
+    let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+    let Some(species) = catalog_definition(lib, item).field(c"plant").duplicate() else {
+        return false;
+    };
+    let Some(mut draft) = item.duplicate() else {
+        return false;
+    };
+    configure_fill(draft.edit());
+    let mut fields = plant_fields(lib, species.view(), plan_units(drawing), true);
+    // SAFETY: only the inspector can modify this detached draft.
+    if unsafe { fields.edit(wide_str!("Plant Specification"), &mut draft) } {
+        let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+        if let Some(index) = target.locate(drawing.view()) {
+            apply_plant_edit(
+                drawing.field(c"objects").into_at(index),
+                draft,
+                species.view(),
+            );
+            // SAFETY: no live borrow spans editor notifications.
+            unsafe {
+                changed(true);
+            }
+        }
+    }
+    true
 }
 
 #[no_mangle]
@@ -2232,4 +2371,39 @@ pub unsafe extern "C" fn plant_command(cmd: i32) -> bool {
         return false;
     }
     return true;
+}
+
+#[test]
+fn growth_examples_keep_their_own_sizes_and_reject_changed_plant_rows() {
+    let mut drawing =
+        json::Owned::from_bytes(br#"{"objects":[{"catalogId":"p"},{"catalogId":"p"}]}"#).unwrap();
+    let mut library = json::Owned::from_bytes(
+        br#"{"items":{"p":{"plant":{"name":"Oak","height":96,"spread":48,"years":20}}}}"#,
+    )
+    .unwrap();
+    let mut form = GrowDialog::read(drawing.view(), library.view());
+    library.edit().unset(c"items");
+    assert_eq!(form.plants, 2);
+    assert_eq!(form.examples.len(), 1);
+    assert_eq!(form.examples[0].sizes.at(20.).y, 96.);
+    form.years = 16;
+    drawing.edit().field(c"objects").at(1).set_number(c"x", 7.);
+    assert!(!form.apply(drawing.edit(), library.view()));
+    assert!(!drawing.view().has(c"plantGrowthYears"));
+}
+
+#[test]
+fn plant_labels_keep_the_native_length_and_units() {
+    assert_eq!(plant_measure(96., FEET), "8'");
+    assert_eq!(plant_measure(63., FEET), "5' 6\"");
+    assert_eq!(plant_measure(36., MM), "0.9 m");
+    assert_eq!(plant_measure(f64::MAX, MM).len(), 63);
+    assert_eq!(
+        plant_list(6, [c"red", c"green"].into_iter()).as_c_str(),
+        c"red, "
+    );
+    assert_eq!(
+        plant_list(1, [c"red", c"green"].into_iter()).as_c_str(),
+        c""
+    );
 }

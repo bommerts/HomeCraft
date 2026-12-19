@@ -1399,13 +1399,25 @@ impl<'a> ReportList<'a> {
         widths: [i32; N],
         right: &[usize],
     ) -> bool {
-        let Some(labels) = list_labels(titles).filter(|_| self.live()) else {
+        if !self.live() {
             return false;
-        };
+        }
         // SAFETY: the flags are scalar extended list styles.
         unsafe {
             SendMessageW(self.grid, 4096 + 54, 0, 1 | 4 | 32 | 65536 | 16384);
         }
+        self.fixed_columns(titles, widths, right)
+    }
+
+    pub(crate) fn fixed_columns<const N: usize>(
+        self,
+        titles: [&[u16]; N],
+        widths: [i32; N],
+        right: &[usize],
+    ) -> bool {
+        let Some(labels) = list_labels(titles).filter(|_| self.live()) else {
+            return false;
+        };
         for (i, (title, width)) in labels.into_iter().zip(widths).enumerate() {
             if !self.live() {
                 return false;
@@ -1801,6 +1813,76 @@ impl DialogWindow<'_> {
                 EndDialog(self.handle, i64::from(accepted));
             }
         }
+    }
+}
+
+/// The slider is bound to the same dialog ticket and control ID for
+/// each callback. No cached handle is used after returning to the host.
+#[derive(Clone, Copy)]
+pub(crate) struct DialogSlider<'a> {
+    window: DialogWindow<'a>,
+    id: i32,
+    bar: *mut c_void,
+}
+
+impl<'a> DialogSlider<'a> {
+    /// # Safety
+    /// The dialog resource must provide a standard trackbar here. It
+    /// receives only the scalar TBM messages specified by that class.
+    pub(crate) unsafe fn attach(window: DialogWindow<'a>, id: i32) -> Option<Self> {
+        if !window.is_live() {
+            return None;
+        }
+        // SAFETY: the binding is valid for this dialog dispatch.
+        let bar = unsafe { GetDlgItem(window.handle, id) };
+        if bar.is_null() {
+            return None;
+        }
+        let mut class = [0u16; 32];
+        // SAFETY: the buffer size counts UTF-16 units including the terminator.
+        let count = unsafe { GetClassNameW(bar, class.as_mut_ptr(), class.len() as i32) };
+        if count <= 0 || wide_content(&class) != wide_content(wide_str!("msctls_trackbar32")) {
+            return None;
+        }
+        Some(Self { window, id, bar })
+    }
+
+    fn live(self) -> bool {
+        self.window.is_live() && unsafe { GetDlgItem(self.window.handle, self.id) } == self.bar
+    }
+
+    pub(crate) fn range(self, low: i16, high: i16, ticks: u16) {
+        if self.live() {
+            let pair = u32::from(low as u16) | (u32::from(high as u16) << 16);
+            // SAFETY: TBM_SETRANGE packs signed 16-bit bounds into LPARAM.
+            unsafe {
+                SendMessageW(self.bar, 1024 + 6, 1, i64::from(pair));
+            }
+        }
+        if self.live() {
+            // SAFETY: TBM_SETTICFREQ takes a scalar frequency.
+            unsafe {
+                SendMessageW(self.bar, 1024 + 20, u64::from(ticks), 0);
+            }
+        }
+    }
+
+    pub(crate) fn set(self, value: i32) {
+        if self.live() {
+            // SAFETY: TBM_SETPOS redraws the current control synchronously.
+            unsafe {
+                SendMessageW(self.bar, 1024 + 5, 1, i64::from(value));
+            }
+        }
+    }
+
+    pub(crate) fn position_from(self, source: i64) -> Option<i32> {
+        if source as *mut c_void != self.bar || !self.live() {
+            return None;
+        }
+        // SAFETY: TBM_GETPOS only reads the current position.
+        let value = unsafe { SendMessageW(self.bar, 1024, 0, 0) } as i32;
+        self.live().then_some(value)
     }
 }
 
