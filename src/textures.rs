@@ -2450,6 +2450,11 @@ impl<'a> MaterialSample<'a> {
         self.pixels.is_some()
     }
 
+    pub(crate) fn dib(&self) -> Option<Dib32<'a>> {
+        let grid = self.pixels.as_ref()?;
+        Dib32::top_down(grid.w, grid.h, grid.data)
+    }
+
     pub(crate) fn uv(&self, p: V3, normal: V3) -> V {
         project_texture(self.offset, self.angle, self.tile, p, normal)
     }
@@ -3536,34 +3541,20 @@ pub(crate) unsafe fn paint_material_sample(
     // SAFETY: material_pixels prepared both grids or selected the solid
     // fallback. Only immutable reads occur until render_sample returns.
     let sample = unsafe { MaterialSample::borrow(map) };
-    let mut pixels = render_sample(sample, view, size, contrast, ui_colors().dark);
-    let mut info = tagBITMAPINFO {
-        bmiHeader: tagBITMAPINFOHEADER {
-            biSize: size_of::<tagBITMAPINFOHEADER>() as u32,
-            biWidth: size.width,
-            biHeight: -size.height,
-            biPlanes: 1,
-            biBitCount: 32,
-            ..Default::default()
-        },
-        ..Default::default()
+    let pixels = render_sample(sample, view, size, contrast, ui_colors().dark);
+    let Some(image) = Dib32::top_down(size.width, size.height, &pixels) else {
+        return false;
     };
-    // SAFETY: GDI consumes the complete top-down buffer before returning.
+    // SAFETY: the caller owns the paint DC and the private grid stays
+    // live through the synchronous unscaled copy.
     unsafe {
-        SetDIBitsToDevice(
+        image.copy_to(
             dc,
-            r.left,
-            r.top,
-            size.width as u32,
-            size.height as u32,
-            0,
-            0,
-            0,
-            size.height as u32,
-            pixels.as_mut_ptr().cast(),
-            &raw mut info,
-            0,
-        ) > 0
+            tagPOINT {
+                x: r.left,
+                y: r.top,
+            },
+        )
     }
 }
 

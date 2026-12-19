@@ -1672,43 +1672,12 @@ impl BrowserMaterial {
         unsafe { MaterialSample::borrow(&self.0) }
     }
 
-    unsafe fn paint(&self, dc: *mut c_void, mut rect: tagRECT) {
-        let map = &self.0;
-        // SAFETY: the caller supplies a live paint DC. The map owns a
-        // complete BGRA grid until GDI has finished the synchronous copy.
-        unsafe {
-            if self.sample().has_pixels() {
-                let mut info = tagBITMAPINFO {
-                    bmiHeader: tagBITMAPINFOHEADER {
-                        biSize: size_of::<tagBITMAPINFOHEADER>() as u32,
-                        biWidth: map.width,
-                        biHeight: -map.height,
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                SetStretchBltMode(dc, 4);
-                StretchDIBits(
-                    dc,
-                    rect.left,
-                    rect.top,
-                    rect.right.saturating_sub(rect.left),
-                    rect.bottom.saturating_sub(rect.top),
-                    0,
-                    0,
-                    map.width,
-                    map.height,
-                    map.pixels.cast(),
-                    &raw mut info,
-                    0,
-                    13369376,
-                );
-            } else {
-                SetDCBrushColor(dc, swap_red_blue(map.color) & 0xffffff);
-                FillRect(dc, &raw mut rect, GetStockObject(18));
-            }
+    fn paint(&self, target: &mut SavedDc, rect: tagRECT) -> bool {
+        if let Some(image) = self.sample().dib() {
+            target.stretch(rect, image)
+        } else {
+            target.fill(rect, swap_red_blue(self.0.color) & 0xffffff);
+            true
         }
     }
 }
@@ -8770,8 +8739,9 @@ unsafe fn draw_browser_preview(b: *mut Browser, dc: *mut c_void, mut r: tagRECT)
                 }
                 SHOW_TEXTURE => {
                     if let Some(material) = (*b).map.clone() {
-                        material.paint(dc, r);
-                        painted = true;
+                        if let Some(mut target) = SavedDc::save(dc) {
+                            painted = material.paint(&mut target, r);
+                        }
                     }
                     break 'cases1;
                 }

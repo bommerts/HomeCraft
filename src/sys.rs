@@ -3039,8 +3039,8 @@ unsafe extern "C" {
         a6: i32,
         a7: u32,
         a8: u32,
-        a9: *mut c_void,
-        a10: *mut tagBITMAPINFO,
+        a9: *const c_void,
+        a10: *const tagBITMAPINFO,
         a11: u32,
     ) -> i32;
     pub fn SetDlgItemInt(a0: *mut c_void, a1: i32, a2: u32, a3: i32) -> i32;
@@ -3123,8 +3123,8 @@ unsafe extern "C" {
         a6: i32,
         a7: i32,
         a8: i32,
-        a9: *mut c_void,
-        a10: *mut tagBITMAPINFO,
+        a9: *const c_void,
+        a10: *const tagBITMAPINFO,
         a11: u32,
         a12: u32,
     ) -> i32;

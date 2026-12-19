@@ -914,6 +914,220 @@ fn dib_pixels(width: i32, height: i32) -> Option<usize> {
     (len <= (u32::MAX as usize).min(isize::MAX as usize) / size_of::<u32>()).then_some(len)
 }
 
+/// An uncompressed, tightly packed BGRA image. Its row order is part
+/// of the description. The slice must contain the entire declared grid.
+pub(crate) struct Dib32<'a> {
+    width: i32,
+    height: i32,
+    pixels: &'a [u32],
+}
+
+impl<'a> Dib32<'a> {
+    pub(crate) fn bottom_up(width: i32, height: i32, pixels: &'a [u32]) -> Option<Self> {
+        if height <= 0 || dib_pixels(width, height)? != pixels.len() {
+            return None;
+        }
+        Some(Self {
+            width,
+            height,
+            pixels,
+        })
+    }
+
+    pub(crate) fn top_down(width: i32, height: i32, pixels: &'a [u32]) -> Option<Self> {
+        let mut image = Self::bottom_up(width, height, pixels)?;
+        image.height = -height;
+        Some(image)
+    }
+
+    fn info(&self) -> tagBITMAPINFO {
+        tagBITMAPINFO {
+            bmiHeader: tagBITMAPINFOHEADER {
+                biSize: size_of::<tagBITMAPINFOHEADER>() as u32,
+                biWidth: self.width,
+                biHeight: self.height,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// # Safety
+    /// The destination is a live DC on this thread, independent of the
+    /// source. GDI copies the complete grid before the borrow ends.
+    pub(crate) unsafe fn copy_to(&self, dc: *mut c_void, at: tagPOINT) -> bool {
+        let rows = self.height.unsigned_abs();
+        // SAFETY: the checked image supplies every row in the header.
+        unsafe {
+            SetDIBitsToDevice(
+                dc,
+                at.x,
+                at.y,
+                self.width as u32,
+                rows,
+                0,
+                0,
+                0,
+                rows,
+                self.pixels.as_ptr().cast(),
+                &self.info(),
+                0,
+            ) > 0
+        }
+    }
+}
+
+impl tagRECT {
+    pub(crate) fn positive_extent(self) -> Option<(i32, i32)> {
+        let w = self.right.checked_sub(self.left)?;
+        let h = self.bottom.checked_sub(self.top)?;
+        (w > 0 && h > 0).then_some((w, h))
+    }
+}
+
+impl SavedDc {
+    pub(crate) fn device_extent(&self, r: tagRECT) -> Option<(i32, i32)> {
+        let mut corners = [
+            tagPOINT {
+                x: r.left,
+                y: r.top,
+            },
+            tagPOINT {
+                x: r.right,
+                y: r.bottom,
+            },
+        ];
+        // SAFETY: both corners are writable and the guard keeps the
+        // destination on the thread that saved its mapping.
+        if unsafe { LPtoDP(self.dc(), corners.as_mut_ptr(), 2) } == 0 {
+            return None;
+        }
+        tagRECT {
+            left: corners[0].x,
+            top: corners[0].y,
+            right: corners[1].x,
+            bottom: corners[1].y,
+        }
+        .positive_extent()
+    }
+
+    pub(crate) fn stretch(&mut self, r: tagRECT, image: Dib32<'_>) -> bool {
+        let Some(w) = r.right.checked_sub(r.left) else {
+            return false;
+        };
+        let Some(h) = r.bottom.checked_sub(r.top) else {
+            return false;
+        };
+        if w == 0 || h == 0 {
+            return false;
+        }
+        // SAFETY: preserve signed logical extents for mirrored axes.
+        // This DC owns the destination. The input header and pixels
+        // agree in size and remain live through this synchronous call.
+        // The guard restores the old stretch mode on every exit.
+        unsafe {
+            if SetStretchBltMode(self.dc(), 4) == 0 {
+                return false;
+            }
+            StretchDIBits(
+                self.dc(),
+                r.left,
+                r.top,
+                w,
+                h,
+                0,
+                0,
+                image.width,
+                image.height.abs(),
+                image.pixels.as_ptr().cast(),
+                &image.info(),
+                0,
+                13369376,
+            ) > 0
+        }
+    }
+}
+
+#[test]
+fn dib_grids_reject_partial_rows_and_invalid_dimensions() {
+    let pixels = [0x11223344; 6];
+    for (w, h) in [
+        (0, 1),
+        (3, 0),
+        (-3, 2),
+        (3, -2),
+        (2, i32::MIN),
+        (3, 3),
+        (6, 2),
+        (i32::MAX, i32::MAX),
+        (2, 2),
+    ] {
+        assert!(Dib32::bottom_up(w, h, &pixels).is_none());
+        assert!(Dib32::top_down(w, h, &pixels).is_none());
+    }
+    assert_eq!(
+        Dib32::bottom_up(3, 2, &pixels)
+            .unwrap()
+            .info()
+            .bmiHeader
+            .biHeight,
+        2
+    );
+    assert_eq!(
+        Dib32::top_down(3, 2, &pixels)
+            .unwrap()
+            .info()
+            .bmiHeader
+            .biHeight,
+        -2
+    );
+    let rect = tagRECT {
+        left: i32::MIN,
+        right: i32::MAX,
+        top: 0,
+        bottom: 12,
+    };
+    assert!(rect.positive_extent().is_none());
+}
+
+#[test]
+fn dib_transfer_respects_row_order_and_restores_the_destination() {
+    let mut surface = MemorySurface::dib(2, -2).unwrap();
+    let r = tagRECT {
+        left: 0,
+        top: 0,
+        right: 2,
+        bottom: 2,
+    };
+    let pixels = [0x12u32, 0x34, 0x56, 0x78];
+    // SAFETY: the surface and DC are private. Every drawing guard
+    // ends before the bitmap is mapped or a second guard starts.
+    unsafe {
+        let previous = SetStretchBltMode(surface.dc(), 3);
+        assert_ne!(previous, 0);
+        for (image, expected) in [
+            (Dib32::top_down(2, 2, &pixels).unwrap(), pixels),
+            (
+                Dib32::bottom_up(2, 2, &pixels).unwrap(),
+                [0x56, 0x78, 0x12, 0x34],
+            ),
+        ] {
+            let mut target = SavedDc::save(surface.dc()).unwrap();
+            assert_eq!(target.device_extent(r), Some((2, 2)));
+            assert!(target.stretch(r, image));
+            assert!(target.restore());
+            assert_eq!(SetStretchBltMode(surface.dc(), 3), 3);
+            assert_eq!(surface.pixels_mut().unwrap(), &expected);
+        }
+        assert!(Dib32::top_down(2, 2, &pixels)
+            .unwrap()
+            .copy_to(surface.dc(), tagPOINT { x: 0, y: 0 }));
+        assert_eq!(surface.pixels_mut().unwrap(), &pixels);
+    }
+}
+
 impl MemorySurface {
     fn select(dc: MemoryDc, bitmap: OwnedBitmap) -> Option<Self> {
         // SAFETY: both handles were just created on this thread. No other DC
