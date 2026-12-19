@@ -20517,6 +20517,20 @@ static int change_camera_look(HWND h) {
     CheckDlgButton(h, 306, BST_UNCHECKED);
     return IDOK;
 }
+static int edit_changed_camera(HWND h) {
+    inspector_page(h, L"View");
+    inspector_change(h, 0, L"Stale draft");
+    Json *camera = current_camera();
+    CHECK(camera != NULL);
+    setstr(camera, "name", "Newer name");
+    return IDOK;
+}
+static int edit_other_camera_floor(HWND h) {
+    inspector_page(h, L"View");
+    inspector_change(h, 0, L"Wrong floor");
+    app.level = 1;
+    return IDOK;
+}
 static void test_render_options(void) {
 
     CHECK(load_doc(&app.doc, empty_plan()));
@@ -20539,6 +20553,11 @@ static void test_render_options(void) {
     CHECK(render_command(R_OPTIONS) && !dialog_test && !app.render_preview && app.doc.current == edits);
     CHECK(is(view, "technique", "clay") && flag(view, "hideFacingWalls") && !get(view, "_defaults"));
     CHECK(is(get(r, "techniques"), "overview", "technical"));
+    dialog_test = edit_changed_camera;
+    CHECK(camera_specification(c) && !dialog_test && is(c, "name", "Newer name"));
+    dialog_test = edit_other_camera_floor;
+    CHECK(camera_specification(c) && !dialog_test && is(c, "name", "Newer name") && app.level == 1);
+    app.level = 0;
     dialog_test = change_camera_look;
     CHECK(camera_specification(c) && !dialog_test && !get(view, "hideFacingWalls"));
     Json *o = render_options(p, app.lens);

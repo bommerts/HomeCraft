@@ -713,7 +713,7 @@ const CAMERA_FIELDS: [(&std::ffi::CStr, &std::ffi::CStr); 3] = [
     (c"hideFacing", c"hideFacingWalls"),
 ];
 
-fn camera_look(mut draft: PlanEdit<'_>, options: PlanRef<'_>) {
+pub(crate) fn fill_camera_look(mut draft: PlanEdit<'_>, options: PlanRef<'_>) {
     for (field, key) in CAMERA_FIELDS {
         draft.set_flag(field, options.flag(key));
     }
@@ -727,8 +727,39 @@ fn remove_look_overrides(mut view: PlanEdit<'_>, edited: [bool; 3]) {
     }
 }
 
-// The specification shows the effective view. Only an explicit edit
-// replaces an override. Editing a position leaves lighting untouched.
+/// # Safety
+/// Read only on the editor thread with a live drawing, lens and catalog.
+pub(crate) unsafe fn camera_form_lighting(camera: PlanRef<'_>) -> json::Owned {
+    let lens = if camera.id().is_empty() {
+        unsafe { PlanRef::from_raw(app().lens.get()) }
+    } else {
+        camera
+    };
+    unsafe { render_settings_for(PlanRef::from_raw(plan()), lens) }
+}
+
+/// # Safety
+/// Called after validating the view and camera. Only explicit lighting
+/// edits remove an override, so moving a camera preserves its lighting.
+pub(crate) unsafe fn apply_camera_lighting(camera: &std::ffi::CStr, changes: PlanRef<'_>) {
+    let edited = CAMERA_FIELDS.map(|(field, _)| changes.has(field));
+    let id = if camera.is_empty() {
+        unsafe { PlanRef::from_raw(app().lens.get()) }.id()
+    } else {
+        camera
+    }
+    .to_owned();
+    // SAFETY: copy keys before changing any child of the editor's drawing.
+    let target = if !id.is_empty() {
+        unsafe { PlanEdit::from_raw(plan()) }
+            .into_field(c"renderViews")
+            .into_field(&id)
+    } else {
+        unsafe { PlanEdit::from_raw(app().render_tabs.get()) }.into_field(&slot_name())
+    };
+    remove_look_overrides(target, edited);
+}
+
 /// # Safety
 /// The editor lends its camera, and either a writable draft or readable
 /// changes. The camera and changes may refer to the active drawing.
@@ -741,29 +772,17 @@ pub unsafe extern "C" fn render_specification(
     if !editor_available() {
         return;
     }
-    let lens = if unsafe { PlanRef::from_raw(camera) }.id().is_empty() {
-        app().lens.get()
-    } else {
-        camera
-    };
+    let camera = unsafe { PlanRef::from_raw(camera) };
     if changes.is_null() {
-        let options =
-            unsafe { render_settings_for(PlanRef::from_raw(plan()), PlanRef::from_raw(lens)) };
-        camera_look(unsafe { PlanEdit::from_raw(draft) }, options.view());
+        let options = unsafe { camera_form_lighting(camera) };
+        fill_camera_look(unsafe { PlanEdit::from_raw(draft) }, options.view());
     } else {
-        let changes = unsafe { PlanRef::from_raw(changes) };
-        let edited = CAMERA_FIELDS.map(|(field, _)| changes.has(field));
-        let id = unsafe { PlanRef::from_raw(lens) }.id().to_owned();
-        // No borrowed keys or field references survive the mutation.
-        if !id.is_empty() {
-            let view = unsafe { PlanEdit::from_raw(plan()) }
-                .into_field(c"renderViews")
-                .into_field(&id);
-            remove_look_overrides(view, edited);
-        } else if lens == app().lens.get() {
-            let tab =
-                unsafe { PlanEdit::from_raw(app().render_tabs.get()) }.into_field(&slot_name());
-            remove_look_overrides(tab, edited);
+        let key = camera.id().to_owned();
+        let Some(edits) = unsafe { PlanRef::from_raw(changes) }.duplicate() else {
+            return;
+        };
+        unsafe {
+            apply_camera_lighting(&key, edits.view());
         }
     }
 }

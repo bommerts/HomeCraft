@@ -7,1037 +7,873 @@ fn view_aspect() -> f64 {
     };
 }
 
+/// # Safety
+/// Called on the editor thread. A non-null initial panel name must
+/// be terminated and readable until the initial copy.
 #[no_mangle]
 pub unsafe extern "C" fn camera_default_page(page: *mut u16) {
-    let mut fields: [Setting; 23] = [
-        Setting {
-            page: wide_ptr!("Camera"),
-            path: c"bumpWalls".as_ptr().cast_mut(),
-            label: wide_ptr!("Stop at walls"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Camera"),
-            path: c"alwaysShowActive".as_ptr().cast_mut(),
-            label: wide_ptr!("Show active view in plan"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Camera"),
-            path: c"eyeHeight".as_ptr().cast_mut(),
-            label: wide_ptr!("Eye height"),
-            type_: DISTANCE,
-            initial: 60.0f64,
-            min: -12000i32 as f64,
-            max: 12000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Camera"),
-            path: c"fov".as_ptr().cast_mut(),
-            label: wide_ptr!("Field of view (degrees)"),
-            type_: REAL_VALUE,
-            initial: 55.0f64,
-            min: 5.0f64,
-            max: 150.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Camera"),
-            path: c"pitch".as_ptr().cast_mut(),
-            label: wide_ptr!("Tilt (degrees)"),
-            type_: REAL_VALUE,
-            initial: 0.0f64,
-            min: -80i32 as f64,
-            max: 80.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Camera"),
-            path: c"cameraShadows".as_ptr().cast_mut(),
-            label: wide_ptr!("Show shadows"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Overviews"),
-            path: c"floorFov".as_ptr().cast_mut(),
-            label: wide_ptr!("Floor view angle (degrees)"),
-            type_: REAL_VALUE,
-            initial: 50.0f64,
-            min: 5.0f64,
-            max: 150.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Overviews"),
-            path: c"floorLower".as_ptr().cast_mut(),
-            label: wide_ptr!("Show lower floors"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Overviews"),
-            path: c"floorPoche".as_ptr().cast_mut(),
-            label: wide_ptr!("Fill cut surfaces"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Overviews"),
-            path: c"orthoShadows".as_ptr().cast_mut(),
-            label: wide_ptr!("Orthographic shadows"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Overviews"),
-            path: c"orthoFloorLower".as_ptr().cast_mut(),
-            label: wide_ptr!("Lower floors in ortho"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Overviews"),
-            path: c"orthoFloorPoche".as_ptr().cast_mut(),
-            label: wide_ptr!("Fill cuts in ortho"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Sections"),
-            path: c"sectionPoche".as_ptr().cast_mut(),
-            label: wide_ptr!("Fill cut surfaces"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Sections"),
-            path: c"sectionBackClip".as_ptr().cast_mut(),
-            label: wide_ptr!("Back clip (0 for none)"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 1000000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Sections"),
-            path: c"sectionClipSides".as_ptr().cast_mut(),
-            label: wide_ptr!("Clip at line ends"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Sections"),
-            path: c"sectionBackdrop".as_ptr().cast_mut(),
-            label: wide_ptr!("Backdrop"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"plan=Paper|custom=Custom color".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Sections"),
-            path: c"sectionBackdropColor".as_ptr().cast_mut(),
-            label: wide_ptr!("Custom color"),
-            type_: HEX_COLOR,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"#ffffff".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Sections"),
-            path: c"backClippedPoche".as_ptr().cast_mut(),
-            label: wide_ptr!("Fill back-clipped cuts"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Wall elevations"),
-            path: c"wallPoche".as_ptr().cast_mut(),
-            label: wide_ptr!("Fill cut surfaces"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Wall elevations"),
-            path: c"wallBackdrop".as_ptr().cast_mut(),
-            label: wide_ptr!("Backdrop"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"plan=Paper|custom=Custom color".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Wall elevations"),
-            path: c"wallBackdropColor".as_ptr().cast_mut(),
-            label: wide_ptr!("Custom color"),
-            type_: HEX_COLOR,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"#ffffff".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Walkthrough"),
-            path: c"pathEyeHeight".as_ptr().cast_mut(),
-            label: wide_ptr!("Eye height"),
-            type_: DISTANCE,
-            initial: 60.0f64,
-            min: -12000i32 as f64,
-            max: 12000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Walkthrough"),
-            path: c"pathSpeed".as_ptr().cast_mut(),
-            label: wide_ptr!("Speed (inches per second)"),
-            type_: REAL_VALUE,
-            initial: 36.0f64,
-            min: 1.0f64,
-            max: 2400.0f64,
-            ..Default::default()
-        },
-    ];
-    let d: *mut Json = camera_defaults(plan());
-    let draft: *mut Json = if !d.is_null() { copy(d) } else { node(OBJECT) };
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Camera and View Defaults"),
-        target: draft,
-        fields: &raw mut fields as *mut Setting,
-        count: ((size_of::<[Setting; 23]>() / size_of::<Setting>()) as i32),
-        owner: null_mut::<c_void>(),
-        initial_page: page,
+    let Some(mark) = DrawingMark::capture() else {
+        return;
+    };
+    let mut draft = unsafe { PlanRef::from_raw(plan()) }
+        .settings()
+        .field(c"cameraDefaults")
+        .duplicate()
+        .unwrap_or_else(json::Owned::empty_object);
+    let mut fields = InspectorFields::default();
+    fields
+        .add(
+            wide_str!("Camera"),
+            c"bumpWalls",
+            wide_str!("Stop at walls"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Camera"),
+            c"alwaysShowActive",
+            wide_str!("Show active view in plan"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Camera"),
+            c"eyeHeight",
+            wide_str!("Eye height"),
+            DISTANCE,
+        )
+        .range(60., -12000., 12000.);
+    fields
+        .add(
+            wide_str!("Camera"),
+            c"fov",
+            wide_str!("Field of view (degrees)"),
+            REAL_VALUE,
+        )
+        .range(55., 5., 150.);
+    fields
+        .add(
+            wide_str!("Camera"),
+            c"pitch",
+            wide_str!("Tilt (degrees)"),
+            REAL_VALUE,
+        )
+        .range(0., -80., 80.);
+    fields
+        .add(
+            wide_str!("Camera"),
+            c"cameraShadows",
+            wide_str!("Show shadows"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Overviews"),
+            c"floorFov",
+            wide_str!("Floor view angle (degrees)"),
+            REAL_VALUE,
+        )
+        .range(50., 5., 150.);
+    fields
+        .add(
+            wide_str!("Overviews"),
+            c"floorLower",
+            wide_str!("Show lower floors"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Overviews"),
+            c"floorPoche",
+            wide_str!("Fill cut surfaces"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Overviews"),
+            c"orthoShadows",
+            wide_str!("Orthographic shadows"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Overviews"),
+            c"orthoFloorLower",
+            wide_str!("Lower floors in ortho"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Overviews"),
+            c"orthoFloorPoche",
+            wide_str!("Fill cuts in ortho"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Sections"),
+            c"sectionPoche",
+            wide_str!("Fill cut surfaces"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Sections"),
+            c"sectionBackClip",
+            wide_str!("Back clip (0 for none)"),
+            DISTANCE,
+        )
+        .range(0., 0., 1000000.);
+    fields.add(
+        wide_str!("Sections"),
+        c"sectionClipSides",
+        wide_str!("Clip at line ends"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Sections"),
+            c"sectionBackdrop",
+            wide_str!("Backdrop"),
+            CHOICE,
+        )
+        .options(c"plan=Paper|custom=Custom color");
+    fields
+        .add(
+            wide_str!("Sections"),
+            c"sectionBackdropColor",
+            wide_str!("Custom color"),
+            HEX_COLOR,
+        )
+        .options(c"#ffffff");
+    fields
+        .add(
+            wide_str!("Sections"),
+            c"backClippedPoche",
+            wide_str!("Fill back-clipped cuts"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Wall elevations"),
+            c"wallPoche",
+            wide_str!("Fill cut surfaces"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Wall elevations"),
+            c"wallBackdrop",
+            wide_str!("Backdrop"),
+            CHOICE,
+        )
+        .options(c"plan=Paper|custom=Custom color");
+    fields
+        .add(
+            wide_str!("Wall elevations"),
+            c"wallBackdropColor",
+            wide_str!("Custom color"),
+            HEX_COLOR,
+        )
+        .options(c"#ffffff");
+    fields
+        .add(
+            wide_str!("Walkthrough"),
+            c"pathEyeHeight",
+            wide_str!("Eye height"),
+            DISTANCE,
+        )
+        .range(60., -12000., 12000.);
+    fields
+        .add(
+            wide_str!("Walkthrough"),
+            c"pathSpeed",
+            wide_str!("Speed (inches per second)"),
+            REAL_VALUE,
+        )
+        .range(36., 1., 2400.);
+    let mut initial = (!page.is_null()).then(|| {
+        let mut name = unsafe { crate::files::wide_units(page) }.to_vec();
+        name.push(0);
+        name
+    });
+    let options = Inspector {
+        initial_page: initial.as_mut().map_or(null_mut(), Vec::as_mut_ptr),
         ..Default::default()
     };
-    if inspect_settings(&raw mut ui) {
-        put(
-            settings(plan()),
-            c"cameraDefaults".as_ptr().cast_mut(),
-            draft,
+    // SAFETY: all labels, choices, initial panel and draft are local.
+    if unsafe { fields.edit_using(wide_str!("Camera and View Defaults"), &mut draft, options) }
+        && mark.current()
+    {
+        unsafe { PlanEdit::from_raw(plan()) }
+            .field(c"settings")
+            .replace(c"cameraDefaults", draft);
+        unsafe {
+            changed(true);
+        }
+    }
+}
+
+struct CameraValues {
+    eye_height: f64,
+    run: f64,
+    pitch: f64,
+    angle: f64,
+    width: f64,
+    center: V,
+    clip: Option<[f64; 2]>,
+}
+
+impl CameraValues {
+    fn read(camera: PlanRef<'_>, levels: PlanRef<'_>) -> Self {
+        let section = camera.field(c"section");
+        let clip = section.field(c"clipY");
+        let start = camera_plan_point(camera, c"position");
+        let goal = camera_plan_point(camera, c"target");
+        let delta = sub(goal, start);
+        let eye = camera.field(c"position").num(c"y");
+        let rise = camera.field(c"target").num(c"y") - eye;
+        let level = levels.find_id(camera.text(c"levelId"));
+        let direction = if section.is_null() {
+            delta
+        } else {
+            mul(
+                perp(section.direction()),
+                if section.num(c"look") == -1. { -1. } else { 1. },
+            )
+        };
+        let run = length(delta);
+        Self {
+            eye_height: eye - level.num(c"elevation"),
+            run,
+            pitch: atan2(rise, run),
+            angle: atan2(-direction.y, direction.x),
+            width: length(section.direction()),
+            center: mul(add(section.point(c"a"), section.point(c"b")), 0.5),
+            clip: (clip.count() == 2)
+                .then(|| [clip.at(0).scalar_number(), clip.at(1).scalar_number()]),
+        }
+    }
+
+    fn fill(&self, mut draft: PlanEdit<'_>) {
+        draft.set_number(c"eyeHeight", self.eye_height);
+        draft.set_number(c"_distance", self.run);
+        draft.set_number(c"_pitch", self.pitch);
+        draft.set_number(c"_angle", self.angle);
+        draft.set_number(c"_width", self.width);
+        draft.set_number(c"_centerX", self.center.x);
+        draft.set_number(c"_centerY", self.center.y);
+        draft.set_flag(c"_clipY", self.clip.is_some());
+        let [bottom, top] = self.clip.unwrap_or([0., 96.]);
+        draft.set_number(c"_minY", bottom);
+        draft.set_number(c"_maxY", top);
+    }
+}
+
+/// All geometry is computed in a detached camera. A rejected edit
+/// cannot leave a half-updated position, section or clipping range.
+fn edited_camera(
+    source: PlanRef<'_>,
+    edits: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    library: PlanRef<'_>,
+    level: i32,
+    aspect: f64,
+) -> Option<json::Owned> {
+    if source.kind() != OBJECT
+        || edits.kind() != OBJECT
+        || edits.text(c"name").is_empty()
+        || !(edits.num(c"fov") > 0.)
+        || !edits.num(c"fov").is_finite()
+    {
+        return None;
+    }
+    if source.has(c"section") && edits.flag(c"_clipY") && edits.num(c"_minY") >= edits.num(c"_maxY")
+    {
+        return None;
+    }
+    let old = camera_plan_point(source, c"position");
+    let height = source.field(c"position").num(c"y");
+    let levels = drawing.field(c"levels");
+    let defaults = CameraValues::read(source, levels);
+    let angle = edits.num(c"_angle");
+    let rotate = (angle - defaults.angle).abs() > 1e-6;
+    let direction = v(cos(angle), -sin(angle));
+    let mut result = source.duplicate()?;
+    let mut camera = result.edit();
+    for field in edits.children() {
+        let Some(key) = field.key() else {
+            continue;
+        };
+        if !key.to_bytes().starts_with(b"_")
+            && (key != c"eyeHeight" || camera.view().is(c"view", c"camera"))
+        {
+            camera.copy_value(key, field);
+        }
+    }
+    if camera.view().has(c"allFloors")
+        && !camera.view().flag(c"allFloors")
+        && camera.view().text(c"levelId").is_empty()
+    {
+        camera.set_text(c"levelId", levels.at(level).id());
+    }
+    let section = camera.view().field(c"section");
+    if !section.is_null() {
+        let center = mul(add(section.point(c"a"), section.point(c"b")), 0.5);
+        let mid = v(
+            edits.number(c"_centerX", center.x),
+            edits.number(c"_centerY", center.y),
         );
-        changed(true);
+        let previous = length(section.direction());
+        let width = edits.number(c"_width", previous);
+        let axis = mul(
+            perp(direction),
+            if section.num(c"look") == -1. { 1. } else { -1. },
+        );
+        if source.option(c"fit", true)
+            && (camera.view().num(c"fov") - source.num(c"fov")).abs() > 0.0001
+        {
+            camera.set_flag(c"fit", false);
+        }
+        if edits.flag(c"_clipY") {
+            camera
+                .field(c"section")
+                .set_numbers(c"clipY", &[edits.num(c"_minY"), edits.num(c"_maxY")]);
+        } else {
+            camera.field(c"section").unset(c"clipY");
+        }
+        let extent = camera
+            .view()
+            .option(c"fit", true)
+            .then(|| model_extent(library, drawing));
+        if rotate || (previous - width).abs() > 0.0001 || dist(center, mid) > 0.0001 {
+            move_section(camera, mid, axis, width.max(1.), aspect, extent);
+        } else if let Some(extent) = extent {
+            fit_section_view(camera, extent, aspect);
+        }
     } else {
-        drop(draft);
+        let base = levels.find_id(camera.view().text(c"levelId"));
+        let y = base.num(c"elevation") + edits.num(c"eyeHeight");
+        let run = edits.num(c"_distance").max(0.0001);
+        let q = camera_plan_point(camera.view(), c"position");
+        set_camera_point(&mut camera, c"position", q, y);
+        let pitch = edits.num(c"_pitch");
+        if dist(old, q) > 1e-5
+            || (pitch - defaults.pitch).abs() > 1e-6
+            || rotate
+            || (run - defaults.run).abs() > 0.0001
+        {
+            set_camera_point(
+                &mut camera,
+                c"target",
+                add(q, mul(direction, run)),
+                y + tan(clamp(pitch, -1.57079, 1.57079)) * run,
+            );
+        } else {
+            let next_y = camera.view().field(c"target").num(c"y") + y - height;
+            camera.field(c"target").set_number(c"y", next_y);
+        }
     }
+    Some(result)
 }
 
-unsafe fn camera_values(c: *mut Json, e: *mut Json) {
-    let s: *mut Json = get(c, c"section".as_ptr().cast_mut());
-    let clip: *mut Json = get(s, c"clipY".as_ptr().cast_mut());
-    let a: V = camera_xz(c, c"position".as_ptr().cast_mut());
-    let b: V = camera_xz(c, c"target".as_ptr().cast_mut());
-    let mut d: V = sub(b, a);
-    let y: f64 = num(
-        get(c, c"position".as_ptr().cast_mut()),
-        c"y".as_ptr().cast_mut(),
-    );
-    let rise: f64 = num(
-        get(c, c"target".as_ptr().cast_mut()),
-        c"y".as_ptr().cast_mut(),
-    ) - y;
-    let l: *mut Json = find_id(
-        get(plan(), c"levels".as_ptr().cast_mut()),
-        text(c, c"levelId".as_ptr().cast_mut()),
-    );
-    setnum(
-        e,
-        c"eyeHeight".as_ptr().cast_mut(),
-        y - num(l, c"elevation".as_ptr().cast_mut()),
-    );
-    setnum(e, c"_distance".as_ptr().cast_mut(), length(d));
-    setnum(e, c"_pitch".as_ptr().cast_mut(), atan2(rise, length(d)));
-    if !s.is_null() {
-        d = mul(
-            perp(vec(s)),
-            (if num(s, c"look".as_ptr().cast_mut()) == (-1i32 as f64) {
-                (-1i32)
-            } else {
-                1
-            }) as f64,
-        );
-    }
-    setnum(e, c"_angle".as_ptr().cast_mut(), atan2(-d.y, d.x));
-    setnum(e, c"_width".as_ptr().cast_mut(), length(vec(s)));
-    let mid: V = mul(
-        add(
-            pt(s, c"a".as_ptr().cast_mut()),
-            pt(s, c"b".as_ptr().cast_mut()),
-        ),
-        0.5f64,
-    );
-    setnum(e, c"_centerX".as_ptr().cast_mut(), mid.x);
-    setnum(e, c"_centerY".as_ptr().cast_mut(), mid.y);
-    setbool(e, c"_clipY".as_ptr().cast_mut(), count(clip) == 2);
-    setnum(
-        e,
-        c"_minY".as_ptr().cast_mut(),
-        if count(clip) == 2 {
-            (*at(clip, 0)).number
-        } else {
-            0.0f64
-        },
-    );
-    setnum(
-        e,
-        c"_maxY".as_ptr().cast_mut(),
-        if count(clip) == 2 {
-            (*at(clip, 1)).number
-        } else {
-            96.0f64
-        },
-    );
-}
-
+/// # Safety
+/// The editor lends a readable drawing and catalog. The camera is
+/// writable after reading both input trees, which may overlap.
 #[no_mangle]
 pub unsafe extern "C" fn camera_edit_fields(cam: *mut Json, edits: *mut Json) -> bool {
-    let mut s: *mut Json = get(cam, c"section".as_ptr().cast_mut());
-    if (*text(edits, c"name".as_ptr().cast_mut())) == 0
-        || num(edits, c"fov".as_ptr().cast_mut()) <= 0.0f64
-    {
+    if !editor_available() {
         return false;
     }
-    if !s.is_null()
-        && (flag(edits, c"_clipY".as_ptr().cast_mut()) as i32) != 0
-        && num(edits, c"_minY".as_ptr().cast_mut()) >= num(edits, c"_maxY".as_ptr().cast_mut())
-    {
-        return false;
-    }
-    let old: V = camera_xz(cam, c"position".as_ptr().cast_mut());
-    let old_height: f64 = num(
-        get(cam, c"position".as_ptr().cast_mut()),
-        c"y".as_ptr().cast_mut(),
+    let result = edited_camera(
+        unsafe { PlanRef::from_raw(cam) },
+        unsafe { PlanRef::from_raw(edits) },
+        unsafe { PlanRef::from_raw(plan()) },
+        unsafe { PlanRef::from_raw(scene_library().data) },
+        app().level.get(),
+        view_aspect(),
     );
-    let old_fov: f64 = num(cam, c"fov".as_ptr().cast_mut());
-    let was_fit: bool = option(cam, c"fit".as_ptr().cast_mut(), true);
-    let defaults: *mut Json = node(OBJECT);
-    camera_values(cam, defaults);
-    let rotate0: bool = fabs(
-        num(edits, c"_angle".as_ptr().cast_mut()) - num(defaults, c"_angle".as_ptr().cast_mut()),
-    ) > 1e-06f64;
-    let h: f64 = num(edits, c"_angle".as_ptr().cast_mut());
-    let d: V = v(cos(h), -sin(h));
-    {
-        let mut i: i32 = 0;
-        while i < count(edits) {
-            {
-                let field0: *mut Json = at(edits, i);
-                if (*(*field0).key.offset(0isize) as i32) != 95
-                    && (!(strcmp((*field0).key, c"eyeHeight".as_ptr().cast_mut()) == 0)
-                        || (is(
-                            cam,
-                            c"view".as_ptr().cast_mut(),
-                            c"camera".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0)
-                {
-                    put(cam, (*field0).key, copy(field0));
-                }
-            }
-            i += 1;
-        }
-    }
-    s = get(cam, c"section".as_ptr().cast_mut());
-    if !get(cam, c"allFloors".as_ptr().cast_mut()).is_null()
-        && !flag(cam, c"allFloors".as_ptr().cast_mut())
-        && (*text(cam, c"levelId".as_ptr().cast_mut())) == 0
-    {
-        setstr(cam, c"levelId".as_ptr().cast_mut(), level_id());
-    }
-    if !s.is_null() {
-        let current: V = mul(
-            add(
-                pt(s, c"a".as_ptr().cast_mut()),
-                pt(s, c"b".as_ptr().cast_mut()),
-            ),
-            0.5f64,
-        );
-        let mid: V = v(
-            number(edits, c"_centerX".as_ptr().cast_mut(), current.x),
-            number(edits, c"_centerY".as_ptr().cast_mut(), current.y),
-        );
-        let width: f64 = number(edits, c"_width".as_ptr().cast_mut(), length(vec(s)));
-        if (was_fit as i32) != 0 && fabs(num(cam, c"fov".as_ptr().cast_mut()) - old_fov) > 0.0001f64
-        {
-            setbool(cam, c"fit".as_ptr().cast_mut(), false);
-        }
-        if flag(edits, c"_clipY".as_ptr().cast_mut()) {
-            let clip: *mut Json = put(s, c"clipY".as_ptr().cast_mut(), node(ARRAY));
-            push_number(clip, num(edits, c"_minY".as_ptr().cast_mut()));
-            push_number(clip, num(edits, c"_maxY".as_ptr().cast_mut()));
-        } else {
-            unset(s, c"clipY".as_ptr().cast_mut());
-        }
-        if (rotate0 as i32) != 0
-            || fabs(length(vec(s)) - width) > 0.0001f64
-            || dist(current, mid) > 0.0001f64
-        {
-            let extent = PlanRef::from_raw(cam).option(c"fit", true).then(|| {
-                model_extent(
-                    PlanRef::from_raw(scene_library().data),
-                    PlanRef::from_raw(plan()),
-                )
-            });
-            let axis = mul(
-                perp(d),
-                if num(s, c"look".as_ptr().cast_mut()) == -1. {
-                    1.
-                } else {
-                    -1.
-                },
-            );
-            move_section(
-                PlanEdit::from_raw(cam),
-                mid,
-                axis,
-                fmax(1., width),
-                view_aspect(),
-                extent,
-            );
-        } else if option(cam, c"fit".as_ptr().cast_mut(), true) {
-            let extent = model_extent(
-                PlanRef::from_raw(scene_library().data),
-                PlanRef::from_raw(plan()),
-            );
-            fit_section_view(PlanEdit::from_raw(cam), extent, view_aspect());
-        }
-    } else {
-        let l: *mut Json = find_id(
-            get(plan(), c"levels".as_ptr().cast_mut()),
-            text(cam, c"levelId".as_ptr().cast_mut()),
-        );
-        let y: f64 =
-            num(l, c"elevation".as_ptr().cast_mut()) + num(edits, c"eyeHeight".as_ptr().cast_mut());
-        let run: f64 = fmax(0.0001f64, num(edits, c"_distance".as_ptr().cast_mut()));
-        let q: V = camera_xz(cam, c"position".as_ptr().cast_mut());
-        camera_point(cam, c"position".as_ptr().cast_mut(), q, y);
-        if dist(old, q) > 1e-05f64
-            || fabs(
-                num(edits, c"_pitch".as_ptr().cast_mut())
-                    - num(defaults, c"_pitch".as_ptr().cast_mut()),
-            ) > 1e-06f64
-            || (rotate0 as i32) != 0
-            || fabs(run - num(defaults, c"_distance".as_ptr().cast_mut())) > 0.0001f64
-        {
-            camera_point(
-                cam,
-                c"target".as_ptr().cast_mut(),
-                add(q, mul(d, run)),
-                y + tan(clamp(
-                    num(edits, c"_pitch".as_ptr().cast_mut()),
-                    -1.57079f64,
-                    1.57079f64,
-                )) * run,
-            );
-        } else {
-            setnum(
-                get(cam, c"target".as_ptr().cast_mut()),
-                c"y".as_ptr().cast_mut(),
-                (num(
-                    get(cam, c"target".as_ptr().cast_mut()),
-                    c"y".as_ptr().cast_mut(),
-                ) + y)
-                    - old_height,
-            );
-        }
-    }
-    drop(defaults);
-    return true;
+    result.is_some_and(|draft| unsafe { PlanEdit::from_raw(cam) }.replace_contents(draft))
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+#[test]
+fn camera_elevation_changes_preserve_tilt_and_leave_private_fields_out() {
+    let drawing =
+        json::Owned::from_bytes(br#"{"levels":[{"id":"loft","elevation":112}]}"#).unwrap();
+    let cam=json::Owned::from_bytes(br#"{"name":"hall","view":"camera","levelId":"loft","fov":57,"position":{"x":2,"y":171,"z":4},"target":{"x":5,"y":175,"z":8}}"#).unwrap();
+    let mut patch = cam.view().duplicate().unwrap();
+    let values = CameraValues::read(cam.view(), drawing.view().field(c"levels"));
+    values.fill(patch.edit());
+    assert_eq!(values.eye_height, 59.);
+    assert_eq!(values.run, 5.);
+    patch.edit().set_number(c"eyeHeight", 63.);
+    let next = edited_camera(
+        cam.view(),
+        patch.view(),
+        drawing.view(),
+        PlanRef::empty(),
+        0,
+        1.5,
+    )
+    .unwrap();
+    assert_eq!(next.view().field(c"position").num(c"y"), 175.);
+    assert_eq!(next.view().field(c"target").num(c"y"), 179.);
+    assert_eq!(next.view().field(c"target").num(c"x"), 5.);
+    assert!(!next.view().has(c"_angle"));
+    assert_eq!(cam.view().field(c"target").num(c"y"), 175.);
+}
+
+#[test]
+fn rejected_camera_section_edits_leave_the_original_coordinates_intact() {
+    let cam = json::Owned::from_bytes(
+        br#"{"section":{"a":{"x":5},"b":{"x":15},"clipY":[12,48]},"fov":50}"#,
+    )
+    .unwrap();
+    let values = CameraValues::read(cam.view(), PlanRef::empty());
+    assert_eq!(values.clip, Some([12., 48.]));
+    assert_eq!(values.center.x, 10.);
+    let patch = json::Owned::from_bytes(
+        br#"{"name":"Section","fov":35,"_clipY":true,"_minY":101,"_maxY":100}"#,
+    )
+    .unwrap();
+    let before = cam.view().stamp(0);
+    assert!(edited_camera(
+        cam.view(),
+        patch.view(),
+        PlanRef::empty(),
+        PlanRef::empty(),
+        0,
+        1.5
+    )
+    .is_none());
+    assert_eq!(before, cam.view().stamp(0));
+}
+
 struct CameraForm {
-    pub initial: *mut Json,
-    pub ui: *mut Inspector,
-    pub height: f64,
-    pub fit: bool,
-}
-unsafe extern "C" fn camera_controls(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
-    let form: *mut CameraForm = context as *mut CameraForm;
-    let draft: *mut Json = inspector_draft((*form).initial, changes);
-    (*(*form).ui).validation_error = null_mut::<u16>();
-    enable_inspector_field(
-        h,
-        c"backdropColor".as_ptr().cast_mut(),
-        is(
-            draft,
-            c"backdrop".as_ptr().cast_mut(),
-            c"custom".as_ptr().cast_mut(),
-        ),
-    );
-    enable_inspector_field(
-        h,
-        c"label".as_ptr().cast_mut(),
-        !flag(draft, c"noLabel".as_ptr().cast_mut()),
-    );
-    if (*trim_field(draft, c"name".as_ptr().cast_mut())) == 0 {
-        (*(*form).ui).validation_error = wide_ptr!("Enter a view name.");
-    }
-    if !get(draft, c"section".as_ptr().cast_mut()).is_null() {
-        let clip: bool = flag(draft, c"_clipY".as_ptr().cast_mut());
-        enable_inspector_field(h, c"_minY".as_ptr().cast_mut(), clip);
-        enable_inspector_field(h, c"_maxY".as_ptr().cast_mut(), clip);
-        if (clip as i32) != 0
-            && num(draft, c"_minY".as_ptr().cast_mut()) >= num(draft, c"_maxY".as_ptr().cast_mut())
-        {
-            (*(*form).ui).validation_error = wide_ptr!("Enter a top elevation above the bottom.");
-        }
-        if fabs(num(draft, c"fov".as_ptr().cast_mut()) - (*form).height) > 1e-06f64 {
-            setbool(draft, c"fit".as_ptr().cast_mut(), false);
-            sync_inspector_field(
-                h,
-                (*form).initial,
-                changes,
-                draft,
-                c"fit".as_ptr().cast_mut(),
-            );
-        } else if !(*form).fit && (flag(draft, c"fit".as_ptr().cast_mut()) as i32) != 0 {
-            setnum(
-                draft,
-                c"fov".as_ptr().cast_mut(),
-                num((*form).initial, c"fov".as_ptr().cast_mut()),
-            );
-            sync_inspector_field(
-                h,
-                (*form).initial,
-                changes,
-                draft,
-                c"fov".as_ptr().cast_mut(),
-            );
-        }
-        (*form).height = num(draft, c"fov".as_ptr().cast_mut());
-        (*form).fit = option(draft, c"fit".as_ptr().cast_mut(), true);
-    }
-    drop(draft);
+    initial: json::Owned,
+    height: std::cell::Cell<f64>,
+    fit: std::cell::Cell<bool>,
+    refreshing: std::cell::Cell<bool>,
 }
 
-unsafe fn camera_dialog(c: *mut Json) -> bool {
-    let draft: *mut Json = copy(c);
-    let s: *mut Json = get(c, c"section".as_ptr().cast_mut());
-    let ortho: bool = is(
-        c,
-        c"kind".as_ptr().cast_mut(),
-        c"orthographic".as_ptr().cast_mut(),
+impl CameraForm {
+    fn sync_fit(&self, mut draft: PlanEdit<'_>) -> Option<&'static std::ffi::CStr> {
+        let changed = if (draft.view().num(c"fov") - self.height.get()).abs() > 1e-6 {
+            draft.set_flag(c"fit", false);
+            Some(c"fit")
+        } else if !self.fit.get() && draft.view().flag(c"fit") {
+            draft.set_number(c"fov", self.initial.view().num(c"fov"));
+            Some(c"fov")
+        } else {
+            None
+        };
+        self.height.set(draft.view().num(c"fov"));
+        self.fit.set(draft.view().option(c"fit", true));
+        changed
+    }
+}
+
+unsafe extern "C" fn camera_controls(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
+    let Some(state) = InspectorContext::<CameraForm>::lookup(context) else {
+        return;
+    };
+    let Some(ui) = InspectorUpdate::for_edit(h, changes, context) else {
+        return;
+    };
+    if state.refreshing.get() {
+        return;
+    }
+    let _guard = TemporaryCell::new(&state.refreshing, true);
+    let Some(mut draft) = ui.draft(state.initial.view()) else {
+        return;
+    };
+    let camera = draft.view();
+    let section = camera.has(c"section");
+    let clip = camera.flag(c"_clipY");
+    let message: Option<&[u16]> = if section && clip && camera.num(c"_minY") >= camera.num(c"_maxY")
+    {
+        Some(wide_str!("Enter a top elevation above the bottom."))
+    } else if trimmed_name(camera.text(c"name")).is_empty() {
+        Some(wide_str!("Enter a view name."))
+    } else {
+        None
+    };
+    ui.validation(message);
+    ui.enable(c"backdropColor", camera.is(c"backdrop", c"custom"));
+    ui.enable(c"label", !camera.flag(c"noLabel"));
+    if section {
+        ui.enable(c"_minY", clip);
+        ui.enable(c"_maxY", clip);
+        if let Some(key) = state.sync_fit(draft.edit()) {
+            ui.sync(state.initial.view(), draft.view(), key);
+        }
+    }
+}
+
+fn camera_fields(camera: PlanRef<'_>) -> InspectorFields {
+    let mut fields = InspectorFields::default();
+    let section = camera.has(c"section");
+    let walk = camera.is(c"view", c"camera");
+    let ortho = camera.is(c"kind", c"orthographic");
+    let floor = camera.is(c"view", c"floor-overview");
+    fields.add(wide_str!("View"), c"name", wide_str!("Name"), LABEL);
+    fields.add(wide_str!("View"), c"label", wide_str!("Plan label"), LABEL);
+    fields.add(
+        wide_str!("View"),
+        c"noLabel",
+        wide_str!("Hide label in plan"),
+        CHECK_BOX,
     );
-    let walk: bool = is(
-        c,
-        c"view".as_ptr().cast_mut(),
-        c"camera".as_ptr().cast_mut(),
+    if section || walk {
+        fields
+            .add(
+                wide_str!("View"),
+                c"allFloors",
+                wide_str!("Marker on all floors"),
+                CHECK_BOX,
+            )
+            .initial(f64::from(all_camera_floors(camera)));
+    }
+    fields
+        .add(
+            wide_str!("View"),
+            c"shadows",
+            wide_str!("Show shadows"),
+            CHECK_BOX,
+        )
+        .initial(f64::from(!section));
+    fields
+        .add(
+            wide_str!("View"),
+            c"sunlight",
+            wide_str!("Sunlight"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields.add(
+        wide_str!("View"),
+        c"hideFacing",
+        wide_str!("Hide facing exterior walls"),
+        CHECK_BOX,
     );
-    if (*text(c, c"name".as_ptr().cast_mut())) == 0 {
-        setstr(
-            draft,
-            c"name".as_ptr().cast_mut(),
-            if !s.is_null() {
-                c"Section".as_ptr().cast_mut()
+    fields
+        .add(
+            wide_str!("View"),
+            c"backdrop",
+            wide_str!("Background"),
+            CHOICE,
+        )
+        .options(if section {
+            c"plan=Paper|custom=Custom color"
+        } else {
+            c"sky=Sky|plan=Paper|custom=Custom color"
+        });
+    fields
+        .add(
+            wide_str!("View"),
+            c"backdropColor",
+            wide_str!("Custom color"),
+            HEX_COLOR,
+        )
+        .options(c"#ffffff");
+    fields
+        .add(
+            wide_str!("Position"),
+            c"_angle",
+            wide_str!("Camera angle"),
+            DEGREES,
+        )
+        .range(0., -360., 360.);
+    if section {
+        fields
+            .add(
+                wide_str!("Position"),
+                c"_centerX",
+                wide_str!("Cut midpoint X"),
+                DISTANCE,
+            )
+            .range(0., -10000000., 10000000.);
+        fields
+            .add(
+                wide_str!("Position"),
+                c"_centerY",
+                wide_str!("Cut midpoint Y"),
+                DISTANCE,
+            )
+            .range(0., -10000000., 10000000.);
+    }
+    if !section {
+        fields
+            .add(
+                wide_str!("Position"),
+                c"position.x",
+                wide_str!("Camera X"),
+                DISTANCE,
+            )
+            .range(0., -10000000., 10000000.);
+        fields
+            .add(
+                wide_str!("Position"),
+                c"position.z",
+                wide_str!("Camera Y in plan"),
+                DISTANCE,
+            )
+            .range(0., -10000000., 10000000.);
+        fields
+            .add(
+                wide_str!("Position"),
+                c"eyeHeight",
+                wide_str!("Height above floor"),
+                DISTANCE,
+            )
+            .range(60., -1000000., 1000000.);
+        fields
+            .add(
+                wide_str!("Position"),
+                c"_distance",
+                wide_str!("Look distance in plan"),
+                POSITIVE,
+            )
+            .range(100., 1e-05f64, 10000000.);
+        fields
+            .add(wide_str!("Position"), c"_pitch", wide_str!("Tilt"), DEGREES)
+            .range(0., -89.999f64, 89.999f64);
+        if !ortho {
+            fields
+                .add(
+                    wide_str!("Position"),
+                    c"clipWithin",
+                    wide_str!("Near clip distance"),
+                    DISTANCE,
+                )
+                .range(2., 0.1f64, 12000.);
+        }
+    }
+    if ortho {
+        fields
+            .add(
+                wide_str!("Position"),
+                c"fov",
+                wide_str!("View height"),
+                POSITIVE,
+            )
+            .range(480., 1., 10000000.);
+    } else {
+        fields
+            .add(
+                wide_str!("Position"),
+                c"fov",
+                wide_str!("Field of view (degrees)"),
+                REAL_VALUE,
+            )
+            .range(55., 5., 150.);
+    }
+    if floor {
+        fields
+            .add(
+                wide_str!("Position"),
+                c"showLowerFloors",
+                wide_str!("Show lower floors"),
+                CHECK_BOX,
+            )
+            .initial(1.);
+    }
+    if section || floor {
+        fields
+            .add(
+                wide_str!("Position"),
+                c"poche",
+                wide_str!("Fill cut surfaces"),
+                CHECK_BOX,
+            )
+            .initial(1.);
+    }
+    if section {
+        fields
+            .add(
+                wide_str!("Clipping"),
+                c"fit",
+                wide_str!("Fit model to window"),
+                CHECK_BOX,
+            )
+            .initial(1.);
+        fields
+            .add(
+                wide_str!("Clipping"),
+                c"section.backClip",
+                wide_str!("Back clip (0 for none)"),
+                DISTANCE,
+            )
+            .range(0., 0., 1000000.);
+        fields.add(
+            wide_str!("Clipping"),
+            c"section.clipSides",
+            wide_str!("Clip at line ends"),
+            CHECK_BOX,
+        );
+        fields
+            .add(
+                wide_str!("Clipping"),
+                c"_width",
+                wide_str!("Cut line length"),
+                POSITIVE,
+            )
+            .range(240., 1., 1000000.);
+        fields.add(
+            wide_str!("Clipping"),
+            c"_clipY",
+            wide_str!("Limit elevation"),
+            CHECK_BOX,
+        );
+        fields
+            .add(
+                wide_str!("Clipping"),
+                c"_minY",
+                wide_str!("Bottom"),
+                DISTANCE,
+            )
+            .range(0., -1000000., 1000000.);
+        fields
+            .add(wide_str!("Clipping"), c"_maxY", wide_str!("Top"), DISTANCE)
+            .range(96., -1000000., 1000000.);
+    }
+    fields
+        .add(
+            wide_str!("Navigation"),
+            c"moveStep",
+            wide_str!("Move step (0 for automatic)"),
+            DISTANCE,
+        )
+        .range(0., 0., 5000.);
+    fields
+        .add(
+            wide_str!("Navigation"),
+            c"rotateStep",
+            wide_str!("Rotation step (degrees)"),
+            REAL_VALUE,
+        )
+        .range(5., 0.01f64, 180.);
+    fields
+}
+
+fn camera_draft(camera: PlanRef<'_>, levels: PlanRef<'_>) -> Option<json::Owned> {
+    let mut draft = camera.duplicate()?;
+    if camera.text(c"name").is_empty() {
+        draft.edit().set_text(
+            c"name",
+            if camera.has(c"section") {
+                c"Section"
+            } else if camera.is(c"view", c"camera") {
+                c"Camera"
             } else {
-                (if (walk as i32) != 0 {
-                    c"Camera".as_ptr().cast_mut()
-                } else {
-                    c"Overview".as_ptr().cast_mut()
-                })
+                c"Overview"
             },
         );
     }
-    unset(draft, c"notes".as_ptr().cast_mut());
-    camera_values(c, draft);
-    let look: *mut Json = copy(draft);
-    render_specification(c, look, null_mut::<Json>());
-    let mut f: [Setting; 40] = [Setting::default(); 40];
-    let mut n: i32 = 0;
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("View"),
-        path: c"name".as_ptr().cast_mut(),
-        label: wide_ptr!("Name"),
-        type_: LABEL,
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("View"),
-        path: c"label".as_ptr().cast_mut(),
-        label: wide_ptr!("Plan label"),
-        type_: LABEL,
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("View"),
-        path: c"noLabel".as_ptr().cast_mut(),
-        label: wide_ptr!("Hide label in plan"),
-        type_: CHECK_BOX,
-        ..Default::default()
-    };
-    if !s.is_null() || (walk as i32) != 0 {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("View"),
-            path: c"allFloors".as_ptr().cast_mut(),
-            label: wide_ptr!("Marker on all floors"),
-            type_: CHECK_BOX,
-            initial: all_camera_floors(PlanRef::from_raw(c)) as i32 as f64,
-            ..Default::default()
-        };
+    draft.edit().unset(c"notes");
+    CameraValues::read(camera, levels).fill(draft.edit());
+    Some(draft)
+}
+
+struct CameraUpdate {
+    camera: json::Owned,
+    changes: json::Owned,
+}
+
+/// # Safety
+/// Called on the editor thread with the current drawing and catalog.
+/// The camera and its effective lighting are independent snapshots.
+unsafe fn camera_dialog(source: json::Owned, render: json::Owned) -> Option<CameraUpdate> {
+    let mark = DrawingMark::capture();
+    let view = ViewMark::capture();
+    let mut draft = camera_draft(
+        source.view(),
+        unsafe { PlanRef::from_raw(plan()) }.field(c"levels"),
+    )?;
+    let mut look = draft.view().duplicate()?;
+    fill_camera_look(look.edit(), render.view());
+    let mut fields = camera_fields(source.view());
+    let mut title = [0; 128];
+    write_wide(&mut title, camera_name(source.view()));
+    if !append_wide(&mut title, " Specification") {
+        return None;
     }
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("View"),
-        path: c"shadows".as_ptr().cast_mut(),
-        label: wide_ptr!("Show shadows"),
-        type_: CHECK_BOX,
-        initial: (s.is_null() as i32) as f64,
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("View"),
-        path: c"sunlight".as_ptr().cast_mut(),
-        label: wide_ptr!("Sunlight"),
-        type_: CHECK_BOX,
-        initial: 1.0f64,
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("View"),
-        path: c"hideFacing".as_ptr().cast_mut(),
-        label: wide_ptr!("Hide facing exterior walls"),
-        type_: CHECK_BOX,
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("View"),
-        path: c"backdrop".as_ptr().cast_mut(),
-        label: wide_ptr!("Background"),
-        type_: CHOICE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: if !s.is_null() {
-            c"plan=Paper|custom=Custom color".as_ptr().cast_mut()
-        } else {
-            c"sky=Sky|plan=Paper|custom=Custom color"
-                .as_ptr()
-                .cast_mut()
-        },
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("View"),
-        path: c"backdropColor".as_ptr().cast_mut(),
-        label: wide_ptr!("Custom color"),
-        type_: HEX_COLOR,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: c"#ffffff".as_ptr().cast_mut(),
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Position"),
-        path: c"_angle".as_ptr().cast_mut(),
-        label: wide_ptr!("Camera angle"),
-        type_: DEGREES,
-        initial: 0.0f64,
-        min: -360i32 as f64,
-        max: 360.0f64,
-        ..Default::default()
-    };
-    if !s.is_null() {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Position"),
-            path: c"_centerX".as_ptr().cast_mut(),
-            label: wide_ptr!("Cut midpoint X"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -10000000.0f64,
-            max: 10000000.0f64,
+    let state = std::rc::Rc::new(CameraForm {
+        height: std::cell::Cell::new(look.view().num(c"fov")),
+        fit: std::cell::Cell::new(look.view().option(c"fit", true)),
+        initial: look.view().duplicate()?,
+        refreshing: std::cell::Cell::new(false),
+    });
+    let ticket = InspectorContext::register(state)?;
+    let mut changes = json::Owned::empty_object();
+    while view.current() && mark == DrawingMark::capture() {
+        let ui=Inspector{
+            defaults:look.as_mut_ptr(),
+            on_edit:Some(camera_controls),context:ticket.token(),
+            help:wide_ptr!("Set the view direction and camera height under Position. The camera angle runs counterclockwise from the plan's X axis. Backdrop sets what appears behind the model. For elevations and sections, clipping controls which parts of the model are visible."),
             ..Default::default()
         };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Position"),
-            path: c"_centerY".as_ptr().cast_mut(),
-            label: wide_ptr!("Cut midpoint Y"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -10000000.0f64,
-            max: 10000000.0f64,
-            ..Default::default()
-        };
-    }
-    if s.is_null() {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Position"),
-            path: c"position.x".as_ptr().cast_mut(),
-            label: wide_ptr!("Camera X"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -10000000.0f64,
-            max: 10000000.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Position"),
-            path: c"position.z".as_ptr().cast_mut(),
-            label: wide_ptr!("Camera Y in plan"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -10000000.0f64,
-            max: 10000000.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Position"),
-            path: c"eyeHeight".as_ptr().cast_mut(),
-            label: wide_ptr!("Height above floor"),
-            type_: DISTANCE,
-            initial: 60.0f64,
-            min: -1000000.0f64,
-            max: 1000000.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Position"),
-            path: c"_distance".as_ptr().cast_mut(),
-            label: wide_ptr!("Look distance in plan"),
-            type_: POSITIVE,
-            initial: 100.0f64,
-            min: 1e-05f64,
-            max: 10000000.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Position"),
-            path: c"_pitch".as_ptr().cast_mut(),
-            label: wide_ptr!("Tilt"),
-            type_: DEGREES,
-            initial: 0.0f64,
-            min: -89.999f64,
-            max: 89.999f64,
-            ..Default::default()
-        };
-        if !ortho {
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Position"),
-                path: c"clipWithin".as_ptr().cast_mut(),
-                label: wide_ptr!("Near clip distance"),
-                type_: DISTANCE,
-                initial: 2.0f64,
-                min: 0.1f64,
-                max: 12000.0f64,
-                ..Default::default()
-            };
+        // SAFETY: the caption, fields, defaults, draft and callback
+        // ticket remain live until the inspector has closed.
+        if !unsafe { fields.edit_using(&title, &mut changes, ui) }
+            || !view.current()
+            || mark != DrawingMark::capture()
+        {
+            return None;
+        }
+        draft.edit().merge_from(changes.view());
+        let name = trimmed_name(draft.view().text(c"name"));
+        draft.edit().set_text(c"name", &name);
+        // Read the document only after checking the original view, and
+        // finish computing the new camera before any other messages.
+        if let Some(camera) = edited_camera(
+            source.view(),
+            draft.view(),
+            unsafe { PlanRef::from_raw(plan()) },
+            unsafe { PlanRef::from_raw(scene_library().data) },
+            app().level.get(),
+            view_aspect(),
+        ) {
+            return Some(CameraUpdate { camera, changes });
+        }
+        unsafe {
+            notice(wide_ptr!(
+                "Enter a view name and make sure the top elevation is above the bottom."
+            ));
         }
     }
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = if (ortho as i32) != 0 {
-        Setting {
-            page: wide_ptr!("Position"),
-            path: c"fov".as_ptr().cast_mut(),
-            label: wide_ptr!("View height"),
-            type_: POSITIVE,
-            initial: 480.0f64,
-            min: 1.0f64,
-            max: 10000000.0f64,
-            ..Default::default()
-        }
-    } else {
-        Setting {
-            page: wide_ptr!("Position"),
-            path: c"fov".as_ptr().cast_mut(),
-            label: wide_ptr!("Field of view (degrees)"),
-            type_: REAL_VALUE,
-            initial: 55.0f64,
-            min: 5.0f64,
-            max: 150.0f64,
-            ..Default::default()
-        }
+    None
+}
+
+#[test]
+fn section_height_and_fit_synchronize_in_both_directions() {
+    let initial = json::Owned::from_bytes(br#"{"fit":true,"fov":225}"#).unwrap();
+    let mut draft = initial.view().duplicate().unwrap();
+    let state = CameraForm {
+        initial,
+        height: std::cell::Cell::new(225.),
+        fit: std::cell::Cell::new(true),
+        refreshing: std::cell::Cell::new(false),
     };
-    if is(
-        c,
-        c"view".as_ptr().cast_mut(),
-        c"floor-overview".as_ptr().cast_mut(),
-    ) {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Position"),
-            path: c"showLowerFloors".as_ptr().cast_mut(),
-            label: wide_ptr!("Show lower floors"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        };
-    }
-    if !s.is_null()
-        || (is(
-            c,
-            c"view".as_ptr().cast_mut(),
-            c"floor-overview".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Position"),
-            path: c"poche".as_ptr().cast_mut(),
-            label: wide_ptr!("Fill cut surfaces"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        };
-    }
-    if !s.is_null() {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Clipping"),
-            path: c"fit".as_ptr().cast_mut(),
-            label: wide_ptr!("Fit model to window"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Clipping"),
-            path: c"section.backClip".as_ptr().cast_mut(),
-            label: wide_ptr!("Back clip (0 for none)"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 1000000.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Clipping"),
-            path: c"section.clipSides".as_ptr().cast_mut(),
-            label: wide_ptr!("Clip at line ends"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Clipping"),
-            path: c"_width".as_ptr().cast_mut(),
-            label: wide_ptr!("Cut line length"),
-            type_: POSITIVE,
-            initial: 240.0f64,
-            min: 1.0f64,
-            max: 1000000.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Clipping"),
-            path: c"_clipY".as_ptr().cast_mut(),
-            label: wide_ptr!("Limit elevation"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Clipping"),
-            path: c"_minY".as_ptr().cast_mut(),
-            label: wide_ptr!("Bottom"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -1000000.0f64,
-            max: 1000000.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Clipping"),
-            path: c"_maxY".as_ptr().cast_mut(),
-            label: wide_ptr!("Top"),
-            type_: DISTANCE,
-            initial: 96.0f64,
-            min: -1000000.0f64,
-            max: 1000000.0f64,
-            ..Default::default()
-        };
-    }
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Navigation"),
-        path: c"moveStep".as_ptr().cast_mut(),
-        label: wide_ptr!("Move step (0 for automatic)"),
-        type_: DISTANCE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 5000.0f64,
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Navigation"),
-        path: c"rotateStep".as_ptr().cast_mut(),
-        label: wide_ptr!("Rotation step (degrees)"),
-        type_: REAL_VALUE,
-        initial: 5.0f64,
-        min: 0.01f64,
-        max: 180.0f64,
-        ..Default::default()
-    };
-    let mut title: [u16; 128] = [0; 128];
-    let mut camera_name: [u16; 96] = [0; 96];
-    wide_source(&mut camera_name, camera_type_name(c));
-    swprintf(
-        &raw mut title as *mut u16,
-        (((size_of::<[u16; 128]>() / size_of::<u16>()) as i32) as usize),
-        wide_ptr!("%ls Specification"),
-        &raw mut camera_name as *mut u16,
-    );
-    let changes: *mut Json = node(OBJECT);
-    let mut form: CameraForm = CameraForm {
-        initial: look,
-        height: num(look, c"fov".as_ptr().cast_mut()),
-        fit: option(look, c"fit".as_ptr().cast_mut(), true),
-        ..Default::default()
-    };
-    let mut ui: Inspector = Inspector { title:   &raw mut title  as *mut u16 , target: changes, fields:   &raw mut f  as *mut Setting , count: n, defaults: look, context:   &raw mut form  as *mut c_void , on_edit:  Some(camera_controls), help: wide_ptr!("Set the view direction and camera height under Position. The camera angle runs counterclockwise from the plan's X axis. Backdrop sets what appears behind the model. For elevations and sections, clipping controls which parts of the model are visible."), ..Default::default() };
-    form.ui = &raw mut ui;
-    let mut ok: bool = false;
-    'cycle1: while inspect_settings(&raw mut ui) {
-        merge_fields(draft, changes);
-        trim_field(draft, c"name".as_ptr().cast_mut());
-        if camera_edit_fields(c, draft) {
-            render_specification(c, draft, changes);
-            ok = true;
-            break 'cycle1;
-        }
-        notice(wide_ptr!(
-            "Enter a view name and make sure the top elevation is above the bottom."
-        ));
-    }
-    drop(changes);
-    drop(look);
-    drop(draft);
-    return ok;
+    assert_eq!(state.sync_fit(draft.edit()), None);
+    draft.edit().set_number(c"fov", 118.);
+    assert_eq!(state.sync_fit(draft.edit()), Some(c"fit"));
+    assert!(!draft.view().flag(c"fit"));
+    draft.edit().set_flag(c"fit", true);
+    assert_eq!(state.sync_fit(draft.edit()), Some(c"fov"));
+    assert_eq!(draft.view().num(c"fov"), 225.);
+    assert_eq!(state.sync_fit(draft.edit()), None);
 }
 
 /// # Safety
@@ -1075,21 +911,68 @@ unsafe fn store_view(key: std::ffi::CString) {
     }
 }
 
+/// # Safety
+/// On the editor thread lend a readable camera. A detached native
+/// camera must stay writable for the duration of the modal call.
+/// Drawing rows and the active lens are reacquired after the dialog.
 #[no_mangle]
 pub unsafe extern "C" fn camera_specification(o: *mut Json) -> bool {
-    if get(o, c"position".as_ptr().cast_mut()).is_null()
-        || get(o, c"target".as_ptr().cast_mut()).is_null()
-    {
+    if !on_editor_thread() || o.is_null() {
         return false;
     }
-    if camera_dialog(o) {
-        if o == current_camera() && app().view.get() > PLAN_VIEW {
-            store_view(PlanRef::from_raw(o).id().to_owned());
-        } else {
+    let source = unsafe { PlanRef::from_raw(o) };
+    if !source.has(c"position") || !source.has(c"target") {
+        return false;
+    }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let row = DrawingRow::capture(drawing, c"cameras", o);
+    let active_lens = o == app().lens.get();
+    let stamp = source.stamp(0);
+    let render = unsafe { camera_form_lighting(source) };
+    let Some(snapshot) = source.duplicate() else {
+        return false;
+    };
+    let Some(update) = (unsafe { camera_dialog(snapshot, render) }) else {
+        return true;
+    };
+    let key = update.camera.view().id().to_owned();
+    let target = if let Some(row) = row {
+        // SAFETY: membership and contents are checked on the live root.
+        let Some(index) = row.locate(unsafe { PlanRef::from_raw(plan()) }) else {
+            return true;
+        };
+        unsafe { PlanEdit::from_raw(plan()) }
+            .into_field(c"cameras")
+            .into_at(index)
+    } else {
+        if active_lens && app().lens.get() != o {
+            return true;
+        }
+        // SAFETY: either this is still the live lens or the native
+        // caller keeps a detached camera alive until we return.
+        let target = unsafe { PlanEdit::from_raw(o) };
+        if target.view().stamp(0) != stamp {
+            return true;
+        }
+        target
+    };
+    let mut target = target;
+    if !target.replace_contents(update.camera) {
+        return true;
+    }
+    unsafe {
+        apply_camera_lighting(&key, update.changes.view());
+    }
+    if app().view.get() > PLAN_VIEW && o == unsafe { current_camera() } {
+        unsafe {
+            store_view(key);
+        }
+    } else {
+        unsafe {
             changed(true);
         }
     }
-    return true;
+    true
 }
 
 /// # Safety
@@ -1800,11 +1683,17 @@ pub unsafe extern "C" fn camera_command(cmd: i32) -> bool {
                     .duplicate()
                     .unwrap_or_else(json::Owned::empty_object);
                 unsafe { CapturedView::capture() }.write_to(draft.edit());
-                if unsafe { camera_dialog(draft.as_mut_ptr()) }
-                    && mark == DrawingMark::capture()
-                    && view.current()
-                    && unsafe { use_lens(draft) }
-                {
+                let render = unsafe { camera_form_lighting(draft.view()) };
+                let Some(update) = (unsafe { camera_dialog(draft, render) }) else {
+                    break 'cases2;
+                };
+                if mark != DrawingMark::capture() || !view.current() {
+                    break 'cases2;
+                }
+                unsafe {
+                    apply_camera_lighting(update.camera.view().id(), update.changes.view());
+                }
+                if unsafe { use_lens(update.camera) } {
                     app().camera_moved.set(true);
                     update_ui();
                     redraw();
