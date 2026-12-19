@@ -4994,7 +4994,8 @@ unsafe fn ceiling_model(
         let saved = (*s).triangle;
         (*s).triangle = (*s).cut_only;
         surface(s, ring, e.low, thickness, null_mut::<Json>(), rgb, holes);
-        let joist: f64 = (*joist_stock(p, l, true)).depth;
+        let joist: f64 =
+            FramingStock::joist(PlanRef::from_raw(p), PlanRef::from_raw(l), true).depth();
         if joist > thickness {
             surface(
                 s,

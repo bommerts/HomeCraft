@@ -701,7 +701,12 @@ unsafe extern "C" fn floor_diagram(
         slab: fmax(0.0f64, thickness - 0.75f64),
         ceiling: height,
         finish: 0.5f64,
-        depth: (*joist_stock(plan(), floor_data(), true)).depth,
+        depth: FramingStock::joist(
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(floor_data()),
+            true,
+        )
+        .depth(),
         peak: height,
         upper: height + platform,
         platform: platform,

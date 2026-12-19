@@ -96,7 +96,7 @@ unsafe fn room_section(model: *mut Json, rooms: *mut Faces, index: i32) -> RoomS
         ),
         ceiling: ceiling_base(rooms, index, num(l, c"height".as_ptr().cast_mut())),
         finish: number(c, c"finish".as_ptr().cast_mut(), 0.5f64),
-        depth: (*joist_stock(model, l, true)).depth,
+        depth: FramingStock::joist(PlanRef::from_raw(model), PlanRef::from_raw(l), true).depth(),
         platform: fmax(1.0f64, num(above, c"floorThickness".as_ptr().cast_mut())),
         ..Default::default()
     };

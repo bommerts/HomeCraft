@@ -51,12 +51,12 @@ fn sort_offsets_vec(v: &mut Vec<f64>) {
     v.truncate(k);
 }
 
-unsafe fn board(
+fn board(
     level: *mut Json,
     parent: *mut Json,
     group: i32,
     role: *mut i8,
-    size: *mut Lumber,
+    size: FramingStock,
     a: V,
     b: V,
     za: f64,
@@ -74,15 +74,15 @@ unsafe fn board(
         a: here3(a, za),
         b: here3(b, zb),
         axis: normal,
-        width: (*size).width,
-        depth: (*size).depth,
+        width: size.width(),
+        depth: size.depth(),
         level: level,
         parent: parent,
         role: role,
-        size: (*size).size,
+        size: size.name().as_ptr().cast_mut(),
         group: group,
         plumb: fabs(rise) > 0.05f64,
-        ..zeroed()
+        ..Timber::default()
     };
 }
 
@@ -143,107 +143,81 @@ struct Strip {
     pub spacing: f64,
     pub base: f64,
     pub exterior: bool,
-    pub size: *mut Lumber,
+    pub size: FramingStock,
     pub top: Profiles,
 }
-unsafe fn wall_strip(p: *mut Json, level: *mut Json, w: *mut Json, exterior: bool) -> Strip {
-    let s: *mut Json = settings(p);
-    let type_: *mut Json = find_id(
-        get(p, c"wallTypes".as_ptr().cast_mut()),
-        text(w, c"typeId".as_ptr().cast_mut()),
-    );
-    let layers: *mut Json = get(type_, c"layers".as_ptr().cast_mut());
-    let mut size: *mut i8 = text(
-        s,
-        if (exterior as i32) != 0 {
-            c"exteriorStudSize".as_ptr().cast_mut()
-        } else {
-            c"interiorStudSize".as_ptr().cast_mut()
-        },
-    );
-    if (*size) == 0 || strcmp(size, c"auto".as_ptr().cast_mut()) == 0 {
-        size = if num(w, c"thickness".as_ptr().cast_mut()) >= 5.99999f64 {
-            c"2x6".as_ptr().cast_mut()
-        } else {
-            c"2x4".as_ptr().cast_mut()
-        };
-    }
-    let u: V = unit(vec(w));
-    let mut offset: f64 = 0.0f64;
-    let mut spacing: f64 = number(s, c"studSpacing".as_ptr().cast_mut(), 16.0f64);
-    if count(layers) != 0 {
-        let mut k: i32 = clamp(
-            num(type_, c"main".as_ptr().cast_mut()),
-            0.0f64,
-            (count(layers) - 1) as f64,
-        ) as i32;
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < count(layers) {
-                if is(
-                    at(layers, i),
-                    c"role".as_ptr().cast_mut(),
-                    c"framing".as_ptr().cast_mut(),
-                ) {
-                    k = i;
-                    break 'cycle1;
-                }
-                i += 1;
+fn wall_strip(plan: PlanRef<'_>, level: PlanRef<'_>, wall: PlanRef<'_>, exterior: bool) -> Strip {
+    let settings = plan.settings();
+    let definition = plan.field(c"wallTypes").find_id(wall.text(c"typeId"));
+    let layers = definition.field(c"layers");
+    let axis = unit(wall.direction());
+    let mut spacing = settings.number(c"studSpacing", 16.);
+    let mut offset = 0.;
+    let size = if layers.count() > 0 {
+        let index = layers
+            .children()
+            .position(|layer| layer.is(c"role", c"framing"))
+            .unwrap_or_else(|| {
+                clamp(definition.num(c"main"), 0., (layers.count() - 1) as f64) as usize
+            });
+        let mut difference = 0.;
+        for (i, layer) in layers.children().enumerate() {
+            if i < index {
+                difference -= layer.num(c"thickness")
+            }
+            if i > index {
+                difference += layer.num(c"thickness")
             }
         }
-        let main0: *mut Json = at(layers, k);
-        let mut diff: f64 = 0.0f64;
-        let th: f64 = num(main0, c"thickness".as_ptr().cast_mut());
-        {
-            let mut j: i32 = 0;
-            while j < count(layers) {
-                if j != k {
-                    diff += (((if j < k { (-1i32) } else { 1 }) as f64)
-                        * num(at(layers, j), c"thickness".as_ptr().cast_mut()));
-                }
-                j += 1;
-            }
+        offset = difference * 0.5 * if wall.flag(c"reverseLayers") { -1. } else { 1. };
+        let framing = layers.at(index as i32);
+        let interval = framing.num(c"spacing");
+        if interval >= 4. {
+            spacing = interval
         }
-        offset = diff
-            * 0.5f64
-            * ((if (flag(w, c"reverseLayers".as_ptr().cast_mut()) as i32) != 0 {
-                (-1i32)
+        let stud = framing.text(c"stud");
+        let size = FramingStock::named(stud);
+        if size.name() == stud && !stud.to_bytes().starts_with(b"I") {
+            size
+        } else {
+            let thickness = framing.num(c"thickness");
+            FramingStock::named(if thickness >= 5. {
+                c"2x6"
+            } else if thickness >= 3. {
+                c"2x4"
             } else {
-                1
-            }) as f64);
-        size = text(main0, c"stud".as_ptr().cast_mut());
-        if (*size) == 0
-            || !(strcmp((*lumber(size)).size, size) == 0)
-            || (*size.offset(0isize) as i32) == 73
-        {
-            size = if th >= 5.0f64 {
-                c"2x6".as_ptr().cast_mut()
+                c"2x3"
+            })
+        }
+    } else {
+        FramingStock::specified(
+            settings,
+            if exterior {
+                c"exteriorStudSize"
             } else {
-                (if th >= 3.0f64 {
-                    c"2x4".as_ptr().cast_mut()
-                } else {
-                    c"2x3".as_ptr().cast_mut()
-                })
-            };
-        }
-        if num(main0, c"spacing".as_ptr().cast_mut()) >= 4.0f64 {
-            spacing = num(main0, c"spacing".as_ptr().cast_mut());
-        }
-    }
-    return Strip {
-        w: w,
-        level: level,
-        a: pt(w, c"a".as_ptr().cast_mut()),
-        u: u,
-        n: perp(u),
-        length: length(vec(w)),
-        offset: offset,
-        spacing: clamp(spacing, 4.0f64, 96.0f64),
-        base: num(level, c"elevation".as_ptr().cast_mut()),
-        exterior: exterior,
-        size: lumber(size),
-        ..Default::default()
+                c"interiorStudSize"
+            },
+            if wall.num(c"thickness") >= 5.99999 {
+                c"2x6"
+            } else {
+                c"2x4"
+            },
+        )
     };
+    Strip {
+        w: wall.as_ptr().cast_mut(),
+        level: level.as_ptr().cast_mut(),
+        a: wall.point(c"a"),
+        u: axis,
+        n: perp(axis),
+        length: length(wall.direction()),
+        offset,
+        spacing: clamp(spacing, 4., 96.),
+        base: level.num(c"elevation"),
+        exterior,
+        size,
+        ..Default::default()
+    }
 }
 
 fn strip_at(strip: Strip, x: f64, off: f64) -> V {
@@ -265,7 +239,7 @@ struct Joint {
     pub type_: i32,
 }
 /// Classifies the wall end at `x` on `all[mine]`. Unsafe only because a strip
-/// points at its wall and stock, which must stay live for the call.
+/// points at its wall, which must stay live for the call.
 unsafe fn joint_at(all: &[Strip], mine: usize, x: f64, sign: i32) -> Joint {
     let own: Strip = all[mine];
     let p: V = add(own.a, mul(own.u, x));
@@ -301,7 +275,7 @@ unsafe fn joint_at(all: &[Strip], mine: usize, x: f64, sign: i32) -> Joint {
                     }
                     continue;
                 }
-                stem = fmax(stem, (*other.size).depth * 0.5f64);
+                stem = fmax(stem, other.size.depth() * 0.5f64);
                 let outward: V = (if along0 < other.length * 0.5f64 {
                     other.u
                 } else {
@@ -331,11 +305,11 @@ unsafe fn joint_at(all: &[Strip], mine: usize, x: f64, sign: i32) -> Joint {
                     ),
                     other.n,
                 ) / den;
-                let reach: f64 = ((*other.size).depth * 0.5f64) / fabs(den);
+                let reach: f64 = (other.size.depth() * 0.5f64) / fabs(den);
                 let a: f64 = center - (sign as f64) * reach;
                 let b: f64 = center + (sign as f64) * reach;
                 if ((sign as f64) * (x - a) > 0.0f64
-                    && fabs(x - a) < ((*own.size).depth + (*other.size).depth) * 4.0f64)
+                    && fabs(x - a) < (own.size.depth() + other.size.depth()) * 4.0f64)
                 {
                     longest = if sign == 1 {
                         fmin(a, longest)
@@ -344,7 +318,7 @@ unsafe fn joint_at(all: &[Strip], mine: usize, x: f64, sign: i32) -> Joint {
                     };
                 }
                 if ((sign as f64) * (b - x) > 0.0f64
-                    && fabs(x - b) < ((*own.size).depth + (*other.size).depth) * 4.0f64)
+                    && fabs(x - b) < (own.size.depth() + other.size.depth()) * 4.0f64)
                 {
                     nearest = if sign == 1 {
                         fmax(b, nearest)
@@ -545,7 +519,7 @@ unsafe fn horizontal_plate(
         top - depth * 0.5f64,
         top - depth * 0.5f64,
     );
-    m.width = (*st.size).depth;
+    m.width = st.size.depth();
     m.depth = depth;
     f.add(m);
 }
@@ -605,16 +579,18 @@ unsafe fn opening_frame(f: &mut FrameDraft, pf: &mut PanelFrame, r: Rough, p: *m
     let bottom: f64 = pf.bottom;
     let limit: f64 = fmin(stud_top(pf, r.lo), stud_top(pf, r.hi));
     let head: f64 = fmin(limit, r.head);
-    let stock: *mut Lumber = if (*text(r.o, c"headerSize".as_ptr().cast_mut()) as i32) != 0 {
-        lumber(text(r.o, c"headerSize".as_ptr().cast_mut()))
+    let opening = PlanRef::from_raw(r.o);
+    let specified = opening.text(c"headerSize");
+    let stock = if specified.is_empty() {
+        FramingStock::header(PlanRef::from_raw(p), opening.num(c"width"))
     } else {
-        header_stock(p, num(r.o, c"width".as_ptr().cast_mut()))
+        FramingStock::named(specified)
     };
     let room: f64 = limit - head;
-    let depth: f64 = if room <= (*stock).depth + 1.5f64 {
+    let depth: f64 = if room <= stock.depth() + 1.5f64 {
         room
     } else {
-        (*stock).depth
+        stock.depth()
     };
     let plies: i32 = clamp(
         round(number(
@@ -623,7 +599,7 @@ unsafe fn opening_frame(f: &mut FrameDraft, pf: &mut PanelFrame, r: Rough, p: *m
             2.0f64,
         )),
         1.0f64,
-        fmin(4.0f64, floor((*st.size).depth / 1.5f64 + 1e-05f64)),
+        fmin(4.0f64, floor(st.size.depth() / 1.5f64 + 1e-05f64)),
     ) as i32;
     if depth >= 0.5f64 {
         {
@@ -633,7 +609,7 @@ unsafe fn opening_frame(f: &mut FrameDraft, pf: &mut PanelFrame, r: Rough, p: *m
                     let off: f64 = if plies == 1 {
                         0.0f64
                     } else {
-                        (((*st.size).depth - 1.5f64)
+                        ((st.size.depth() - 1.5f64)
                             * ((j as f64) / ((plies as f64) - 1.0f64) - 0.5f64))
                     };
                     let mut m: Timber = board(
@@ -656,7 +632,7 @@ unsafe fn opening_frame(f: &mut FrameDraft, pf: &mut PanelFrame, r: Rough, p: *m
                             size_of::<[i8; 80]>(),
                             c"%d-%s HDR".as_ptr().cast_mut(),
                             plies,
-                            (*stock).size,
+                            stock.name().as_ptr().cast_mut(),
                         );
                     }
                     f.add(m);
@@ -831,7 +807,7 @@ unsafe fn top_plates(f: &mut FrameDraft, pf: &PanelFrame, count0: i32) {
                                 za - delta,
                                 zb - delta,
                             );
-                            m.width = (*st.size).depth;
+                            m.width = st.size.depth();
                             m.depth = 1.5f64;
                             f.add(m);
                         }
@@ -1032,7 +1008,12 @@ unsafe fn frame_walls(
                         j += 1;
                     }
                 }
-                let mut st: Strip = wall_strip(p, l, w, outer);
+                let mut st: Strip = wall_strip(
+                    PlanRef::from_raw(p),
+                    PlanRef::from_raw(l),
+                    PlanRef::from_raw(w),
+                    outer,
+                );
                 st.top = wall_profile(profiles, w);
                 all.push(st);
             }
@@ -1138,7 +1119,12 @@ unsafe fn frame_walls(
                                     if (exterior as i32) != (st.exterior as i32)
                                         && (e.left >= 0 || e.right >= 0)
                                     {
-                                        segment = wall_strip(p, l, st.w, exterior);
+                                        segment = wall_strip(
+                                            PlanRef::from_raw(p),
+                                            PlanRef::from_raw(l),
+                                            PlanRef::from_raw(st.w),
+                                            exterior,
+                                        );
                                         segment.top = st.top;
                                     }
                                     break 'cycle8;
@@ -1170,7 +1156,7 @@ struct Platform<'a> {
     pub owner: *mut Json,
     pub holes: *mut Json,
     pub supports: &'a [Support],
-    pub stock: *mut Lumber,
+    pub stock: FramingStock,
     pub z: f64,
     pub spacing: f64,
     pub lap: f64,
@@ -1304,8 +1290,13 @@ unsafe fn platform_ring(p: *mut Json, l: *mut Json, faces: *mut Faces, r: Room) 
             let out: V = mul(perp(dir), -1i32 as f64);
             let mut offset: f64 = num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64;
             if framed_wall(p, w) {
-                let st: Strip = wall_strip(p, l, w, true);
-                offset = (*st.size).depth * 0.5f64 + dot(st.n, out) * st.offset;
+                let st: Strip = wall_strip(
+                    PlanRef::from_raw(p),
+                    PlanRef::from_raw(l),
+                    PlanRef::from_raw(w),
+                    true,
+                );
+                offset = st.size.depth() * 0.5f64 + dot(st.n, out) * st.offset;
             }
             start = add(start, mul(out, offset));
         }
@@ -2247,7 +2238,7 @@ unsafe fn frame_joist_line(
             let (mut a, mut b) = (pair[0], pair[1]);
             // Every second piece sits beside its neighbors so the ends can lap.
             let side: f64 = if interior && lap != 0.0 && j % 2 == 1 {
-                (if shifted { -1.0 } else { 1.0 }) * (*g.stock).width
+                (if shifted { -1.0 } else { 1.0 }) * g.stock.width()
             } else {
                 0.0
             };
@@ -2316,7 +2307,7 @@ unsafe fn block_between(
     s0: f64,
     s1: f64,
 ) {
-    let width: f64 = (*g.stock).width;
+    let width: f64 = g.stock.width();
     if s1 - s0 > g.spacing * 1.6f64 || s1 - s0 < width + 2.0f64 {
         return;
     }
@@ -2537,42 +2528,33 @@ unsafe fn frame_bay(
     ref_: f64,
     parity: i32,
 ) {
-    let marker: *mut Json = bay.marker;
-    if !marker.is_null() {
-        if (*text(marker, c"size".as_ptr().cast_mut()) as i32) != 0
-            && !is(
-                marker,
-                c"size".as_ptr().cast_mut(),
-                c"auto".as_ptr().cast_mut(),
-            )
-        {
-            g.stock = lumber(text(marker, c"size".as_ptr().cast_mut()));
-        }
-        if num(marker, c"spacing".as_ptr().cast_mut()) >= 4.0f64 {
-            g.spacing = clamp(num(marker, c"spacing".as_ptr().cast_mut()), 4.0f64, 96.0f64);
-        }
+    let marker = PlanRef::from_raw(bay.marker);
+    g.stock = FramingStock::specified(marker, c"size", g.stock.name());
+    let spacing = marker.num(c"spacing");
+    if spacing >= 4. {
+        g.spacing = clamp(spacing, 4., 96.)
     }
     let base: f64 = num(g.owner, c"elevation".as_ptr().cast_mut())
         - num(g.owner, c"floorThickness".as_ptr().cast_mut());
     if g.group == FRAME_FLOOR {
         g.z = fmax(
             base,
-            num(g.owner, c"elevation".as_ptr().cast_mut()) - 0.75f64 - (*g.stock).depth,
-        ) + (*g.stock).depth * 0.5f64;
+            num(g.owner, c"elevation".as_ptr().cast_mut()) - 0.75f64 - g.stock.depth(),
+        ) + g.stock.depth() * 0.5f64;
     } else {
-        g.z += (*g.stock).depth * 0.5f64;
+        g.z += g.stock.depth() * 0.5f64;
     }
     let dir: V = bay.dir;
     let axis: V = perp(dir);
     rim_joists(f, &g, bay);
     let span: Range1 = bay_span(bay, axis);
-    let positions = layout_positions(span, g.spacing, (*g.stock).width, ref_, LAYOUT_LIMIT);
+    let positions = layout_positions(span, g.spacing, g.stock.width(), ref_, LAYOUT_LIMIT);
     if positions.len() >= LAYOUT_LIMIT {
         f.limited = true;
     }
     let padded: *mut Json = node(ARRAY);
     let trimmer: Vec<f64> = trim_holes(f, &g, bay, work, padded);
-    let width: f64 = (*g.stock).width;
+    let width: f64 = g.stock.width();
     let mut prev: i32 = -1i32;
     let mut prev_end: i32 = -1i32;
     let mut placed: i32 = 0;
@@ -2643,7 +2625,7 @@ unsafe fn frame_bay(
             &raw mut note.label as *mut i8,
             size_of::<[i8; 96]>(),
             c"%s%s @ %g\" O.C.".as_ptr().cast_mut(),
-            (*g.stock).size,
+            g.stock.name().as_ptr().cast_mut(),
             if g.group == FRAME_CEILING {
                 c" CJ".as_ptr().cast_mut()
             } else {
@@ -2787,7 +2769,7 @@ unsafe fn platform_group(
         },
         owner: l,
         holes: holes,
-        stock: joist_stock(p, l, ceiling),
+        stock: FramingStock::joist(PlanRef::from_raw(p), PlanRef::from_raw(l), ceiling),
         spacing: clamp(
             number(
                 cfg,
@@ -3098,7 +3080,7 @@ unsafe fn platform_frame(
 struct PitchFrame {
     pub o: *mut Json,
     pub ring: *mut Json,
-    pub stock: *mut Lumber,
+    pub stock: FramingStock,
     pub u: V,
     pub t: V,
     pub slope: f64,
@@ -3106,50 +3088,27 @@ struct PitchFrame {
     pub drop: f64,
     pub truss: bool,
 }
-unsafe fn pitch_frame(r: *mut Json) -> PitchFrame {
-    let u: V = unit(pt(r, c"up".as_ptr().cast_mut()));
-    let mut t: V = perp(u);
-    if dot(
+fn pitch_frame(plane: PlanRef<'_>) -> PitchFrame {
+    let u = unit(plane.point(c"up"));
+    let mut t = perp(u);
+    if dot(t, sub(plane.point(c"baseB"), plane.point(c"baseA"))) < 0. {
+        t = mul(t, -1.)
+    }
+    let slope = plane.num(c"pitch") / 12.;
+    let secant = hypot(1., slope);
+    let thickness = plane.num(c"thickness");
+    let stock = FramingStock::rafter(plane.num(c"rafterDepth"), thickness, secant);
+    PitchFrame {
+        o: plane.as_ptr().cast_mut(),
+        ring: plane.field(c"outline").as_ptr().cast_mut(),
+        stock,
+        u,
         t,
-        sub(
-            pt(r, c"baseB".as_ptr().cast_mut()),
-            pt(r, c"baseA".as_ptr().cast_mut()),
-        ),
-    ) < 0.0f64
-    {
-        t = mul(t, -1i32 as f64);
+        slope,
+        secant,
+        drop: fmax(0., thickness - stock.depth() * secant),
+        truss: plane.is(c"framing", c"trusses") && slope > 0.05,
     }
-    let slope: f64 = num(r, c"pitch".as_ptr().cast_mut()) / 12.0f64;
-    let secant: f64 = hypot(1.0f64, slope);
-    let thickness: f64 = num(r, c"thickness".as_ptr().cast_mut());
-    let mut stock: *mut Lumber = lumber(c"2x8".as_ptr().cast_mut());
-    if num(r, c"rafterDepth".as_ptr().cast_mut()) > 1.0f64 {
-        stock = stock_depth(num(r, c"rafterDepth".as_ptr().cast_mut()));
-    } else if thickness > 0.0f64 {
-        stock = lumber(c"2x12".as_ptr().cast_mut());
-        while stock > lumber(c"2x6".as_ptr().cast_mut())
-            && (*stock).depth > thickness / secant - 1.0f64
-        {
-            stock = stock.sub(1);
-        }
-    }
-    return PitchFrame {
-        o: r,
-        ring: get(r, c"outline".as_ptr().cast_mut()),
-        stock: stock,
-        u: u,
-        t: t,
-        slope: slope,
-        secant: secant,
-        drop: fmax(0.0f64, thickness - (*stock).depth * secant),
-        truss: (is(
-            r,
-            c"framing".as_ptr().cast_mut(),
-            c"trusses".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            && slope > 0.05f64,
-    };
 }
 
 unsafe fn rafter_top(g: PitchFrame, pos: V) -> f64 {
@@ -3158,17 +3117,6 @@ unsafe fn rafter_top(g: PitchFrame, pos: V) -> f64 {
 
 fn on_slope(g: PitchFrame, x: f64, y: f64) -> V {
     return position2(g.t, g.u, x, y);
-}
-
-unsafe fn specified_size(o: *mut Json, key: *mut i8, fallback: *mut i8) -> *mut Lumber {
-    let size: *mut i8 = text(o, key);
-    return lumber(
-        if (*size as i32) != 0 && !(strcmp(size, c"auto".as_ptr().cast_mut()) == 0) {
-            size
-        } else {
-            fallback
-        },
-    );
 }
 
 unsafe fn frame_plate(p: *mut Json, l: *mut Json, mut known: *mut Faces) -> f64 {
@@ -3312,7 +3260,7 @@ unsafe fn tie_rafters(
     peak: f64,
 ) {
     let g: PitchFrame = layout.plane;
-    let partner: PitchFrame = pitch_frame(other);
+    let partner: PitchFrame = pitch_frame(PlanRef::from_raw(other));
     if g.slope < 1e-06f64 || strcmp(id(g.o), id(other)) >= 0 {
         return;
     }
@@ -3337,7 +3285,7 @@ unsafe fn tie_rafters(
         g.o,
         FRAME_ROOF,
         c"collar-tie".as_ptr().cast_mut(),
-        lumber(c"2x6".as_ptr().cast_mut()),
+        FramingStock::named(c"2x6"),
         on_slope(g, x, start),
         on_slope(g, x, finish),
         y,
@@ -3461,18 +3409,14 @@ unsafe fn rafter_interval(
     if !other.is_null() && dot(g.u, unit(pt(other, c"up".as_ptr().cast_mut()))) > (-0.5f64) {
         other = null_mut::<Json>();
     }
-    let stock: *mut Lumber = if (g.truss as i32) != 0 {
-        specified_size(
-            layout.s,
-            c"trussChord".as_ptr().cast_mut(),
-            c"2x4".as_ptr().cast_mut(),
-        )
+    let stock: FramingStock = if (g.truss as i32) != 0 {
+        FramingStock::specified(PlanRef::from_raw(layout.s), c"trussChord", c"2x4")
     } else {
         g.stock
     };
     let a: V = on_slope(g, x, start);
     let b: V = on_slope(g, x, end);
-    let delta: f64 = (*stock).depth * g.secant * 0.5f64;
+    let delta: f64 = stock.depth() * g.secant * 0.5f64;
     let mut m: Timber = board(
         layout.l,
         g.o,
@@ -3562,7 +3506,7 @@ unsafe fn rafter_line(f: &mut FrameDraft, layout: RoofLayout, x: f64, index: i32
                                     g.o,
                                     FRAME_ROOF,
                                     c"lookout".as_ptr().cast_mut(),
-                                    lumber(c"2x4".as_ptr().cast_mut()),
+                                    FramingStock::named(c"2x4"),
                                     a,
                                     b,
                                     z,
@@ -3621,7 +3565,7 @@ unsafe fn roof_hole_headers(f: &mut FrameDraft, layout: RoofLayout) {
                                         );
                                         let pa: V = add(a, off);
                                         let pb: V = add(b, off);
-                                        let delta: f64 = (*g.stock).depth * g.secant * 0.5f64;
+                                        let delta: f64 = g.stock.depth() * g.secant * 0.5f64;
                                         let mut m: Timber = board(
                                             layout.l,
                                             g.o,
@@ -3707,7 +3651,7 @@ unsafe fn roof_plane_frame(f: &mut FrameDraft, layout: RoofLayout, reference: V)
         if (g.truss as i32) != 0 {
             c"Trusses".as_ptr().cast_mut()
         } else {
-            (*g.stock).size
+            g.stock.name().as_ptr().cast_mut()
         },
         if (g.truss as i32) != 0 {
             c"".as_ptr().cast_mut()
@@ -3848,7 +3792,7 @@ unsafe fn pitch_edges(p: *mut Json, l: *mut Json, f: &mut FrameDraft) -> Option<
             return None;
         }
         if n >= 3 {
-            frames.push((pitch_frame(o), total..total + n));
+            frames.push((pitch_frame(PlanRef::from_raw(o)), total..total + n));
             total += n;
         }
     }
@@ -3942,10 +3886,10 @@ unsafe fn frame_roofs(f: &mut FrameDraft, p: *mut Json, l: *mut Json, faces: *mu
         if len < 3.0 {
             continue;
         }
-        let g: PitchFrame = pitch_frame(e.plane);
+        let g: PitchFrame = pitch_frame(PlanRef::from_raw(e.plane));
         if e.kind == EDGE_EAVE && (layout.fascia as i32) != 0 && len >= 6.0f64 {
             let shift: V = mul(e.out, -0.75f64);
-            let y: f64 = rafter_top(g, e.a) - (*g.stock).depth * 0.5f64;
+            let y: f64 = rafter_top(g, e.a) - g.stock.depth() * 0.5f64;
             f.add(board(
                 l,
                 g.o,
@@ -3976,19 +3920,8 @@ unsafe fn frame_roofs(f: &mut FrameDraft, p: *mut Json, l: *mut Json, faces: *mu
         } else if e.kind != EDGE_HIP && e.kind != EDGE_VALLEY {
             continue;
         }
-        let mut stock: *mut Lumber = if g.stock >= lumber(c"2x12".as_ptr().cast_mut()) {
-            lumber(c"2x12".as_ptr().cast_mut())
-        } else {
-            g.stock.offset(1isize)
-        };
-        if ridge {
-            while stock < lumber(c"2x12".as_ptr().cast_mut())
-                && (*stock).depth < (*g.stock).depth * g.secant
-            {
-                stock = stock.add(1);
-            }
-        }
-        let drop: f64 = (*stock).depth * hypot(1.0f64, (e.hb - e.ha) / len) * 0.5f64 + g.drop;
+        let stock = g.stock.edge_board(ridge, g.secant);
+        let drop: f64 = stock.depth() * hypot(1.0f64, (e.hb - e.ha) / len) * 0.5f64 + g.drop;
         f.add(board(
             l,
             e.plane,
@@ -4058,7 +3991,7 @@ pub(crate) unsafe fn generate_auto_frame(
 struct PlatformAt {
     pub group: i32,
     pub top: f64,
-    pub stock: *mut Lumber,
+    pub stock: FramingStock,
 }
 unsafe fn platform_at(p: *mut Json, l: *mut Json, mid: V) -> PlatformAt {
     let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
@@ -4084,11 +4017,12 @@ unsafe fn platform_at(p: *mut Json, l: *mut Json, mid: V) -> PlatformAt {
             ) == 0);
         free_faces(&raw mut upper);
         if framed {
-            let stock: *mut Lumber = joist_stock(p, above, false);
+            let stock: FramingStock =
+                FramingStock::joist(PlanRef::from_raw(p), PlanRef::from_raw(above), false);
             let top: f64 = num(above, c"elevation".as_ptr().cast_mut())
                 - fmin(
                     0.75f64,
-                    num(above, c"floorThickness".as_ptr().cast_mut()) - (*stock).depth,
+                    num(above, c"floorThickness".as_ptr().cast_mut()) - stock.depth(),
                 );
             return PlatformAt {
                 group: FRAME_FLOOR,
@@ -4097,13 +4031,13 @@ unsafe fn platform_at(p: *mut Json, l: *mut Json, mid: V) -> PlatformAt {
             };
         }
     }
-    let stock: *mut Lumber = joist_stock(p, l, true);
+    let stock: FramingStock = FramingStock::joist(PlanRef::from_raw(p), PlanRef::from_raw(l), true);
     let mut faces: Faces = detect(p, id(l));
     let h: f64 = joist_height(p, l, &raw mut faces, room_at(&raw mut faces, mid));
     free_faces(&raw mut faces);
     return PlatformAt {
         group: FRAME_CEILING,
-        top: num(l, c"elevation".as_ptr().cast_mut()) + h + (*stock).depth,
+        top: num(l, c"elevation".as_ptr().cast_mut()) + h + stock.depth(),
         stock: stock,
     };
 }
@@ -4141,7 +4075,7 @@ unsafe fn high_roof(p: *mut Json, q: V) -> PitchFrame {
                         continue 'cycle1;
                     }
                 }
-                let g: PitchFrame = pitch_frame(o);
+                let g: PitchFrame = pitch_frame(PlanRef::from_raw(o));
                 let h: f64 = rafter_top(g, q);
                 if h > best {
                     best = h;
@@ -4171,13 +4105,13 @@ unsafe fn follow_slope(p: *mut Json, m: *mut Timber, mid: PitchFrame) {
     let beam: bool = strcmp((*m).role, c"roof-beam".as_ptr().cast_mut()) == 0;
     (*m).a.y = rafter_top(ra, a)
         - (if (beam as i32) != 0 {
-            ((*ra.stock).depth * ra.secant + (*m).depth * 0.5f64)
+            (ra.stock.depth() * ra.secant + (*m).depth * 0.5f64)
         } else {
             ((*m).depth * ra.secant * 0.5f64)
         });
     (*m).b.y = rafter_top(rb, b)
         - (if (beam as i32) != 0 {
-            ((*rb.stock).depth * rb.secant + (*m).depth * 0.5f64)
+            (rb.stock.depth() * rb.secant + (*m).depth * 0.5f64)
         } else {
             ((*m).depth * rb.secant * 0.5f64)
         });
@@ -4237,11 +4171,8 @@ pub unsafe extern "C" fn draw_member(
     }
     let s: *mut Json = settings(p);
     let mid: V = midpoint(a, b);
-    let mut stock: *mut Lumber = specified_size(
-        s,
-        c"generalFramingSize".as_ptr().cast_mut(),
-        c"2x6".as_ptr().cast_mut(),
-    );
+    let mut stock: FramingStock =
+        FramingStock::specified(PlanRef::from_raw(s), c"generalFramingSize", c"2x6");
     let mut role: *mut i8 = c"general-framing".as_ptr().cast_mut();
     let mut follow: *mut i8 = null_mut::<i8>();
     let mut group: i32 = FRAME_OTHER;
@@ -4280,11 +4211,7 @@ pub unsafe extern "C" fn draw_member(
             c"rafter".as_ptr().cast_mut()
         };
         stock = if kind == FRAME_BEAM {
-            specified_size(
-                s,
-                c"roofBeamSize".as_ptr().cast_mut(),
-                c"2x10".as_ptr().cast_mut(),
-            )
+            FramingStock::specified(PlanRef::from_raw(s), c"roofBeamSize", c"2x10")
         } else {
             roof.stock
         };
@@ -4296,7 +4223,7 @@ pub unsafe extern "C" fn draw_member(
             ) as i32;
         }
     }
-    let y: f64 = top - (*stock).depth * 0.5f64;
+    let y: f64 = top - stock.depth() * 0.5f64;
     let mut m: Timber = board(l, null_mut::<Json>(), group, role, stock, a, b, y, y);
     m.width *= plies as f64;
     if plies > 1 {
@@ -4318,12 +4245,8 @@ unsafe fn drawn_floor_truss(f: &mut FrameDraft, p: *mut Json, l: *mut Json, line
     let u: V = unit(vec(line));
     let len: f64 = dist(a, b);
     let platform: PlatformAt = platform_at(p, l, midpoint(a, b));
-    let stock: *mut Lumber = specified_size(
-        line,
-        c"size".as_ptr().cast_mut(),
-        c"2x4".as_ptr().cast_mut(),
-    );
-    let depth: f64 = fmax(9.25f64, (*platform.stock).depth);
+    let stock: FramingStock = FramingStock::specified(PlanRef::from_raw(line), c"size", c"2x4");
+    let depth: f64 = fmax(9.25f64, platform.stock.depth());
     let top: f64 = platform.top;
     let mut m: Timber = board(
         l,
@@ -4422,16 +4345,8 @@ unsafe fn drawn_roof_truss(f: &mut FrameDraft, p: *mut Json, l: *mut Json, line:
     let b: V = pt(line, c"b".as_ptr().cast_mut());
     let u: V = unit(vec(line));
     let len: f64 = dist(a, b);
-    let stock: *mut Lumber = specified_size(
-        line,
-        c"size".as_ptr().cast_mut(),
-        (*specified_size(
-            settings(p),
-            c"trussChord".as_ptr().cast_mut(),
-            c"2x4".as_ptr().cast_mut(),
-        ))
-        .size,
-    );
+    let chord = FramingStock::specified(PlanRef::from_raw(p).settings(), c"trussChord", c"2x4");
+    let stock = FramingStock::specified(PlanRef::from_raw(line), c"size", chord.name());
     let n: i32 = clamp(ceil(len / 3.0f64), 2.0f64, 8192.0f64) as i32;
     let step: f64 = len / (n as f64);
     let mut cover: Vec<Option<f64>> = Vec::with_capacity((n + 1) as usize);
@@ -4441,7 +4356,7 @@ unsafe fn drawn_roof_truss(f: &mut FrameDraft, p: *mut Json, l: *mut Json, line:
         cover.push(if g.o.is_null() {
             None
         } else {
-            Some(rafter_top(g, pos) - (*stock).depth * g.secant * 0.5f64)
+            Some(rafter_top(g, pos) - stock.depth() * g.secant * 0.5f64)
         });
     }
     let (first, last) = longest_cover(&cover);
@@ -4452,7 +4367,7 @@ unsafe fn drawn_roof_truss(f: &mut FrameDraft, p: *mut Json, l: *mut Json, line:
     // Points off the roof are never read: only the covered run is framed.
     let tops: Vec<f64> = cover.iter().map(|top| top.unwrap_or(0.0f64)).collect();
     let plate: f64 = frame_plate(p, l, null_mut::<Faces>());
-    let bc: f64 = plate + (*stock).depth;
+    let bc: f64 = plate + stock.depth();
     let girder: bool = is(
         line,
         c"kind".as_ptr().cast_mut(),
@@ -4475,7 +4390,7 @@ unsafe fn drawn_roof_truss(f: &mut FrameDraft, p: *mut Json, l: *mut Json, line:
                     a,
                     mul(
                         perp(u),
-                        ((k as f64) - ((plies - 1) as f64) * 0.5f64) * (*stock).width,
+                        ((k as f64) - ((plies - 1) as f64) * 0.5f64) * stock.width(),
                     ),
                 );
                 let mut m: Timber = board(
@@ -4486,8 +4401,8 @@ unsafe fn drawn_roof_truss(f: &mut FrameDraft, p: *mut Json, l: *mut Json, line:
                     stock,
                     add(base, mul(u, (first as f64) * step)),
                     add(base, mul(u, (last as f64) * step)),
-                    plate + (*stock).depth * 0.5f64,
-                    plate + (*stock).depth * 0.5f64,
+                    plate + stock.depth() * 0.5f64,
+                    plate + stock.depth() * 0.5f64,
                 );
                 m.chord = c"bottom".as_ptr().cast_mut();
                 m.source = line;
@@ -4536,7 +4451,7 @@ unsafe fn drawn_roof_truss(f: &mut FrameDraft, p: *mut Json, l: *mut Json, line:
                                         },
                                     ),
                                 );
-                                if tops[i as usize] - (*stock).depth * 0.5f64 > bc + 2.0f64 {
+                                if tops[i as usize] - stock.depth() * 0.5f64 > bc + 2.0f64 {
                                     web_member(
                                         f,
                                         m,
@@ -4544,7 +4459,7 @@ unsafe fn drawn_roof_truss(f: &mut FrameDraft, p: *mut Json, l: *mut Json, line:
                                         pos,
                                         pos,
                                         bc,
-                                        tops[i as usize] - (*stock).depth * 0.5f64,
+                                        tops[i as usize] - stock.depth() * 0.5f64,
                                     );
                                 }
                             }
@@ -4583,7 +4498,7 @@ unsafe fn drawn_roof_truss(f: &mut FrameDraft, p: *mut Json, l: *mut Json, line:
                                                     + t * fabs(
                                                         tops[previous as usize] - tops[i as usize],
                                                     ))
-                                                    - (*stock).depth * 0.5f64;
+                                                    - stock.depth() * 0.5f64;
                                             if h > bc + 6.0f64 {
                                                 web_member(
                                                     f,
@@ -4618,7 +4533,7 @@ struct BlockPoint {
     pub width: f64,
     pub depth: f64,
     pub group: i32,
-    pub size: *mut i8,
+    pub size: FramingStock,
 }
 
 /// Where a member running from `ma` to `mb` crosses a blocking line that starts
@@ -4689,7 +4604,13 @@ unsafe fn drawn_blocks(f: &mut FrameDraft, p: *mut Json, l: *mut Json, line: *mu
                 width: m.width,
                 depth: m.depth,
                 group: m.group,
-                size: m.size,
+                size: if m.size.is_null() {
+                    FramingStock::named(c"")
+                } else {
+                    // SAFETY: frame members carry a stock table name or a live
+                    // terminated size from their source row during generation.
+                    FramingStock::named(unsafe { std::ffi::CStr::from_ptr(m.size) })
+                },
             });
         }
     }
@@ -4714,7 +4635,7 @@ unsafe fn drawn_blocks(f: &mut FrameDraft, p: *mut Json, l: *mut Json, line: *mu
             null_mut::<Json>(),
             x.group,
             c"blocking".as_ptr().cast_mut(),
-            specified_size(line, c"size".as_ptr().cast_mut(), x.size),
+            FramingStock::specified(PlanRef::from_raw(line), c"size", x.size.name()),
             add(origin, mul(u, start)),
             add(origin, mul(u, end)),
             h,
@@ -5353,7 +5274,7 @@ mod tests {
             width,
             depth: 9.25,
             group,
-            size: null_mut::<i8>(),
+            size: FramingStock::named(c"2x10"),
         }
     }
 

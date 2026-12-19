@@ -104,8 +104,88 @@ fn stock_index(name: &CStr) -> Option<usize> {
     STOCK_NAMES.iter().position(|&s| s == name)
 }
 
-fn stock_named(name: &CStr) -> &'static Lumber {
-    &sizes[stock_index(name).unwrap_or(1)]
+/// A position in the fixed lumber table. Only the C interface needs
+/// an address. Roof layout can step between sizes without comparing
+/// pointers or assuming that two promoted constants have the same address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct FramingStock(usize);
+
+impl FramingStock {
+    const LARGEST_BOARD: usize = 5;
+    const SMALLEST_RAFTER: usize = 2;
+
+    pub(crate) fn named(name: &CStr) -> Self {
+        Self(stock_index(name).unwrap_or(1))
+    }
+
+    pub(crate) fn specified(data: PlanRef<'_>, key: &CStr, fallback: &CStr) -> Self {
+        let name = data.text(key);
+        Self::named(if name.is_empty() || name == c"auto" {
+            fallback
+        } else {
+            name
+        })
+    }
+
+    pub(crate) fn joist(plan: PlanRef<'_>, level: PlanRef<'_>, ceiling: bool) -> Self {
+        Self(joist_index(plan, level, ceiling))
+    }
+
+    pub(crate) fn header(plan: PlanRef<'_>, width: f64) -> Self {
+        Self(header_stock_index(
+            plan.settings().field(c"headerTable"),
+            width,
+        ))
+    }
+
+    fn for_depth(depth: f64) -> Self {
+        let mut best = 0;
+        for (index, row) in sizes.iter().enumerate() {
+            let distance = (row.depth - depth).abs();
+            if distance < 0.06 {
+                return Self(index);
+            }
+            if index <= Self::LARGEST_BOARD && distance < (sizes[best].depth - depth).abs() {
+                best = index
+            }
+        }
+        Self(best)
+    }
+
+    pub(crate) fn rafter(depth: f64, thickness: f64, secant: f64) -> Self {
+        if depth > 1. {
+            return Self::for_depth(depth);
+        }
+        if thickness > 0. {
+            let mut index = Self::LARGEST_BOARD;
+            while index > Self::SMALLEST_RAFTER && sizes[index].depth > thickness / secant - 1. {
+                index -= 1;
+            }
+            return Self(index);
+        }
+        Self::named(c"2x8")
+    }
+
+    pub(crate) fn edge_board(self, ridge: bool, secant: f64) -> Self {
+        let mut index = (self.0 + 1).min(Self::LARGEST_BOARD);
+        while ridge && index < Self::LARGEST_BOARD && sizes[index].depth < self.depth() * secant {
+            index += 1;
+        }
+        Self(index)
+    }
+
+    pub(crate) fn name(self) -> &'static CStr {
+        STOCK_NAMES[self.0]
+    }
+    pub(crate) fn width(self) -> f64 {
+        sizes[self.0].width
+    }
+    pub(crate) fn depth(self) -> f64 {
+        sizes[self.0].depth
+    }
+    fn native(self) -> *mut Lumber {
+        std::ptr::from_ref(&sizes[self.0]).cast_mut()
+    }
 }
 
 fn beam_label(depth: f64) -> &'static CStr {
@@ -129,7 +209,7 @@ pub unsafe extern "C" fn lumber(name: *mut i8) -> *mut Lumber {
     } else {
         CStr::from_ptr(name)
     };
-    std::ptr::from_ref(stock_named(name)).cast_mut()
+    FramingStock::named(name).native()
 }
 
 /// # Safety
@@ -148,25 +228,7 @@ pub unsafe extern "C" fn stock_label(stock: *mut Lumber) -> *mut i8 {
 
 #[no_mangle]
 pub extern "C" fn stock_depth(depth: f64) -> *mut Lumber {
-    let mut best: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[Lumber; 10]>() / size_of::<Lumber>()) as i32)) {
-            {
-                if (fabs(sizes[i as usize].depth - depth) < 0.06f64) {
-                    return std::ptr::from_ref(&sizes[i as usize]).cast_mut();
-                }
-                if (i < 6
-                    && fabs(sizes[i as usize].depth - depth)
-                        < fabs(sizes[best as usize].depth - depth))
-                {
-                    best = i;
-                }
-            }
-            i += 1;
-        }
-    }
-    return std::ptr::from_ref(&sizes[best as usize]).cast_mut();
+    FramingStock::for_depth(depth).native()
 }
 
 fn automatic_joist(level: PlanRef<'_>) -> usize {
@@ -197,16 +259,11 @@ pub(crate) fn joist_index(plan: PlanRef<'_>, level: PlanRef<'_>, ceiling: bool) 
     stock_index(name).unwrap_or_else(|| if ceiling { 2 } else { automatic_joist(level) })
 }
 
-pub(crate) fn joist_size(plan: PlanRef<'_>, level: PlanRef<'_>, ceiling: bool) -> &'static Lumber {
-    &sizes[joist_index(plan, level, ceiling)]
-}
-
 /// # Safety
 /// Both nodes are readable. The result belongs to the read-only stock table.
 #[no_mangle]
 pub unsafe extern "C" fn joist_stock(p: *mut Json, level: *mut Json, ceiling: bool) -> *mut Lumber {
-    let stock = unsafe { joist_size(PlanRef::from_raw(p), PlanRef::from_raw(level), ceiling) };
-    std::ptr::from_ref(stock).cast_mut()
+    unsafe { FramingStock::joist(PlanRef::from_raw(p), PlanRef::from_raw(level), ceiling) }.native()
 }
 
 fn header_stock_index(table: PlanRef<'_>, width: f64) -> usize {
@@ -238,8 +295,7 @@ fn header_stock_index(table: PlanRef<'_>, width: f64) -> usize {
 /// The plan must be readable. The result belongs to the read-only stock table.
 #[no_mangle]
 pub unsafe extern "C" fn header_stock(p: *mut Json, width: f64) -> *mut Lumber {
-    let table = PlanRef::from_raw(p).settings().field(c"headerTable");
-    std::ptr::from_ref(&sizes[header_stock_index(table, width)]).cast_mut()
+    FramingStock::header(unsafe { PlanRef::from_raw(p) }, width).native()
 }
 
 fn group_name(group: i32) -> &'static CStr {
@@ -4708,9 +4764,9 @@ unsafe fn member_values(
 ) -> bool {
     let mut m: Timber = (*edit).original;
     let base: f64 = num(m.level, c"elevation".as_ptr().cast_mut());
-    let stock: *mut Lumber = lumber(text(draft, c"size".as_ptr().cast_mut()));
+    let stock = FramingStock::named(PlanRef::from_raw(draft).text(c"size"));
     m.role = text(draft, c"role".as_ptr().cast_mut());
-    m.size = (*stock).size;
+    m.size = stock.name().as_ptr().cast_mut();
     m.plies = clamp(num(draft, c"plies".as_ptr().cast_mut()), 1.0f64, 12.0f64) as i32;
     let beam: bool = strcmp(m.role, c"roof-beam".as_ptr().cast_mut()) == 0;
     let stock_change: bool = !is(previous, c"size".as_ptr().cast_mut(), m.size);
@@ -4737,7 +4793,7 @@ unsafe fn member_values(
         setnum(
             draft,
             c"width".as_ptr().cast_mut(),
-            (*stock).width * ((if (beam as i32) != 0 { m.plies } else { 1 }) as f64),
+            stock.width() * ((if (beam as i32) != 0 { m.plies } else { 1 }) as f64),
         );
     }
     if (stock_change as i32) != 0
@@ -4747,7 +4803,7 @@ unsafe fn member_values(
             c"depth",
         )
     {
-        setnum(draft, c"depth".as_ptr().cast_mut(), (*stock).depth);
+        setnum(draft, c"depth".as_ptr().cast_mut(), stock.depth());
     }
     m.width = num(draft, c"width".as_ptr().cast_mut());
     m.depth = num(draft, c"depth".as_ptr().cast_mut());
@@ -5656,5 +5712,41 @@ fn line_edits_preserve_direction_and_inherit_the_floor_above() {
     let saved = home.view().field(c"framingLines").at(0);
     for key in [c"_angle", c"_length", c"_custom", c"spacing"] {
         assert!(saved.field(key).is_null());
+    }
+}
+
+#[test]
+fn rafter_and_edge_boards_stay_inside_the_ordered_stock_table() {
+    for (index, name) in STOCK_NAMES.iter().enumerate() {
+        let stock = FramingStock::named(name);
+        assert_eq!(stock.name(), *name);
+        assert_eq!(FramingStock::for_depth(stock.depth()), stock);
+        let edge = stock.edge_board(false, 1.);
+        assert_eq!(edge.name(), STOCK_NAMES[(index + 1).min(5)]);
+        assert_eq!(stock.edge_board(true, 100.).name(), c"2x12");
+    }
+    assert_eq!(FramingStock::for_depth(4.5).name(), c"2x4");
+    assert_eq!(FramingStock::for_depth(11.92).name(), c"I-11.875");
+    assert_eq!(FramingStock::for_depth(11.94).name(), c"2x12");
+    assert_eq!(FramingStock::rafter(0., 0., 1.).name(), c"2x8");
+    assert_eq!(FramingStock::rafter(0., 4., 1.).name(), c"2x6");
+    assert_eq!(FramingStock::rafter(0., 8.25, 1.).name(), c"2x8");
+    assert_eq!(FramingStock::rafter(0., 8.25, 1.01).name(), c"2x6");
+    assert_eq!(FramingStock::rafter(14., 3., 1.).name(), c"I-14");
+}
+
+#[test]
+fn automatic_and_unrecognized_stock_are_distinct() {
+    let home = json::Owned::from_bytes(br#"{"s":"auto","t":"bad","u":"2x12"}"#).unwrap();
+    for (key, name) in [
+        (c"s", c"2x6"),
+        (c"t", c"2x4"),
+        (c"u", c"2x12"),
+        (c"missing", c"2x6"),
+    ] {
+        assert_eq!(
+            FramingStock::specified(home.view(), key, c"2x6").name(),
+            name
+        );
     }
 }
