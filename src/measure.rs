@@ -277,288 +277,482 @@ pub unsafe extern "C" fn move_clearance(o: *mut Json, u: V, current: f64, target
         && unsafe { transform_selection(delta, 0., V::default(), false) }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
+// The field outlives a single input message. Store the row identity and
+// original contents, never a borrow into the live drawing.
+#[derive(Clone, Copy)]
 struct DistanceEdit {
-    pub field: *mut c_void,
-    pub plan: *mut Json,
-    pub object: *mut Json,
-    pub revision: u64,
-    pub at: V,
-    pub direction: V,
-    pub current: f64,
-    pub resize: bool,
-    pub initial: [u16; 80],
-}
-impl Default for DistanceEdit {
-    fn default() -> Self {
-        Self {
-            field: null_mut(),
-            plan: null_mut(),
-            object: null_mut(),
-            revision: 0,
-            at: Default::default(),
-            direction: Default::default(),
-            current: 0.0,
-            resize: false,
-            initial: [0; 80],
-        }
-    }
+    field: *mut c_void,
+    canvas: *mut c_void,
+    ticket: u64,
+    row: DrawingRow,
+    group: &'static CStr,
+    gap: Gap,
+    initial: [u16; 80],
 }
 
 thread_local! {
-    static DISTANCE_EDIT: std::cell::Cell<DistanceEdit> = std::cell::Cell::default();
-    static FINISHING: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
-    static CREATING: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    static DISTANCE_EDIT:std::cell::Cell<Option<DistanceEdit>>=const{std::cell::Cell::new(None)};
+    static NEXT_FIELD:std::cell::Cell<u64>=const{std::cell::Cell::new(0)};
+    static FINISHING:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+    static CREATING:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+    static POSITIONING:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
 }
 
-fn still_current(edit: &DistanceEdit) -> bool {
-    return app().view.get() == PLAN_VIEW
-        && plan() == edit.plan
-        && app().doc.get().revision == edit.revision
-        && !app().sel.get().is_null()
-        && app().sel.get() == edit.object
-        && selection_count() == 1
-        && app().tool.get() == SELECT_TOOL;
+impl DistanceEdit {
+    fn capture(drawing: PlanRef<'_>, lib: PlanRef<'_>, gap: Gap) -> Option<Self> {
+        let selection = app().sel.get();
+        let (group, item) = measured_item(drawing, selection)?;
+        if group_locked(lib, drawing, group, item) {
+            return None;
+        }
+        let row = DrawingRow::capture(drawing, group, selection)?;
+        let ticket = NEXT_FIELD.get().checked_add(1)?;
+        NEXT_FIELD.set(ticket);
+        let mut initial = [0; 80];
+        let value = dimension_value(
+            drawing,
+            drawing.settings().property(c"dimStyle.fmt"),
+            gap.current,
+        );
+        write_wide(&mut initial, &value);
+        Some(Self {
+            field: null_mut(),
+            canvas: app().canvas.get(),
+            ticket,
+            row,
+            group,
+            gap,
+            initial,
+        })
+    }
+
+    fn registered(&self) -> bool {
+        DISTANCE_EDIT
+            .get()
+            .is_some_and(|e| e.field == self.field && e.ticket == self.ticket)
+    }
+
+    fn selected(&self, drawing: PlanRef<'_>, lib: PlanRef<'_>) -> bool {
+        let Some(index) = self.row.locate(drawing) else {
+            return false;
+        };
+        let item = drawing.field(self.group).at(index);
+        self.canvas == app().canvas.get()
+            && app().view.get() == PLAN_VIEW
+            && app().tool.get() == SELECT_TOOL
+            && selection_count() == 1
+            && app().sel.get() == item.as_ptr().cast_mut()
+            && !group_locked(lib, drawing, self.group, item)
+    }
+
+    /// The editor must be idle between synchronous native calls.
+    unsafe fn still_selected(&self) -> bool {
+        // SAFETY: look up the current drawing on each return from Windows.
+        // No drawing or catalog reference survives this check.
+        on_editor_thread()
+            && unsafe {
+                self.selected(
+                    PlanRef::from_raw(plan()),
+                    PlanRef::from_raw(scene_library().data),
+                )
+            }
+    }
+
+    unsafe fn live(&self) -> bool {
+        self.registered() && unsafe { self.still_selected() }
+    }
+
+    /// Revoke first so a destructor or focus callback cannot close a second field.
+    unsafe fn close(&self) -> bool {
+        if !self.registered() {
+            return false;
+        }
+        DISTANCE_EDIT.set(None);
+        // SAFETY: only the registered child may be closed. WM_NCDESTROY
+        // also clears its registration if the parent destroys it first.
+        unsafe { DestroyWindow(self.field) != 0 }
+    }
 }
 
+unsafe extern "C" fn distance_events(
+    h: *mut c_void,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+    sid: u64,
+    ticket: u64,
+) -> i64 {
+    if msg == 130 {
+        if DISTANCE_EDIT
+            .get()
+            .is_some_and(|e| e.field == h && e.ticket == ticket)
+        {
+            DISTANCE_EDIT.set(None)
+        }
+        // SAFETY: this callback belongs to this control and subclass ID.
+        unsafe {
+            RemoveWindowSubclass(h, distance_events, sid);
+        }
+    }
+    unsafe { DefSubclassProc(h, msg, wp, lp) }
+}
+
+fn distance_bounds(at: V) -> (i32, i32, i32, i32) {
+    let q = screen(at);
+    let width = ui_px(160).min(app().width.get().max(1));
+    let height = ui_px(25);
+    let x = clamp(
+        q.x - width as f64 * 0.5,
+        0.,
+        app().width.get().saturating_sub(width).max(0) as f64,
+    ) as i32;
+    let y = clamp(
+        q.y - height as f64 * 0.5,
+        0.,
+        app().height.get().saturating_sub(height).max(0) as f64,
+    ) as i32;
+    (x, y, width, height)
+}
+
+/// # Safety
+/// The editor thread is between drawing edits and owns the active canvas.
 #[no_mangle]
 pub unsafe extern "C" fn position_measure() {
-    let edit = DISTANCE_EDIT.get();
-    if edit.field.is_null() {
+    if !on_editor_thread() || POSITIONING.get() || FINISHING.get() {
         return;
     }
-    if !still_current(&edit) {
-        finish_measure(false, false);
+    let Some(edit) = DISTANCE_EDIT.get() else {
         return;
-    }
-    let q: V = screen(edit.at);
-    let width: i32 = fmin(ui_px(160) as f64, fmax(app().width.get() as f64, 1.0f64)) as i32;
-    let height: i32 = ui_px(25);
-    let x: i32 = clamp(
-        q.x - (width as f64) * 0.5f64,
-        0.0f64,
-        fmax(0.0f64, (app().width.get() - width) as f64),
-    ) as i32;
-    let y: i32 = clamp(
-        q.y - (height as f64) * 0.5f64,
-        0.0f64,
-        fmax(0.0f64, (app().height.get() - height) as f64),
-    ) as i32;
-    let mut r: tagRECT = tagRECT::default();
-    GetWindowRect(edit.field, &raw mut r);
-    MapWindowPoints(
-        null_mut::<c_void>(),
-        app().canvas.get(),
-        &raw mut r as *mut tagPOINT,
-        2u32,
-    );
-    if r.left != x || r.top != y || r.right - x != width || r.bottom - y != height {
-        SetWindowPos(edit.field, null_mut::<c_void>(), x, y, width, height, 16u32);
-    }
-}
-
-unsafe fn ask_gap(at0: V, dir: V, current: f64, resize_wall: bool) -> bool {
-    if CREATING.get() || FINISHING.get() {
-        return false;
-    }
-    scoped_value(&CREATING, true, || {
-        create_measure(at0, dir, current, resize_wall)
+    };
+    scoped_value(&POSITIONING, true, || {
+        if !unsafe { edit.still_selected() } {
+            unsafe {
+                edit.close();
+            }
+            return;
+        }
+        let (x, y, width, height) = distance_bounds(edit.gap.at);
+        let mut r = tagRECT::default();
+        // SAFETY: the registered edit and its parent are live. RECT stores
+        // the two adjacent POINTs accepted by MapWindowPoints.
+        unsafe {
+            if GetWindowRect(edit.field, &mut r) == 0 {
+                return;
+            }
+            MapWindowPoints(null_mut(), edit.canvas, (&raw mut r).cast(), 2);
+        }
+        if (
+            r.left,
+            r.top,
+            r.right.saturating_sub(r.left),
+            r.bottom.saturating_sub(r.top),
+        ) != (x, y, width, height)
+            && unsafe { edit.live() }
+        {
+            unsafe {
+                SetWindowPos(edit.field, null_mut(), x, y, width, height, 16);
+                if !edit.live() {
+                    edit.close();
+                }
+            }
+        }
     })
 }
 
-unsafe fn create_measure(at0: V, dir: V, current: f64, resize_wall: bool) -> bool {
-    if app().canvas.get().is_null()
-        || IsWindow(app().canvas.get()) == 0
-        || app().sel.get().is_null()
-        || (item_locked(app().sel.get()) as i32) != 0
+unsafe fn ask_gap(gap: Gap) -> bool {
+    if CREATING.get() || FINISHING.get() || !on_editor_thread() {
+        return false;
+    }
+    // SAFETY: capture the selected row before even closing a previous
+    // input, which can synchronously run a focus or destruction callback.
+    let Some(edit) = (unsafe {
+        DistanceEdit::capture(
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(scene_library().data),
+            gap,
+        )
+    }) else {
+        return false;
+    };
+    scoped_value(&CREATING, true, || unsafe { create_measure(edit) })
+}
+
+unsafe fn create_measure(mut edit: DistanceEdit) -> bool {
+    unsafe {
+        finish_measure(false, false);
+    }
+    if edit.canvas.is_null()
+        || !unsafe { edit.still_selected() }
+        || unsafe { IsWindow(edit.canvas) } == 0
     {
         return false;
     }
-    finish_measure(false, false);
-    let drawing = PlanRef::from_raw(plan());
-    let value = dimension_value(
-        drawing,
-        drawing.settings().property(c"dimStyle.fmt"),
-        current,
-    );
-    let mut edit = DistanceEdit {
-        field: null_mut::<c_void>(),
-        plan: plan(),
-        object: app().sel.get(),
-        revision: app().doc.get().revision,
-        at: at0,
-        direction: dir,
-        current: current,
-        resize: resize_wall,
-        ..Default::default()
+    // SAFETY: initial is a bounded, terminated buffer, copied by the edit
+    // control during creation. Nothing in the drawing is borrowed.
+    let h = unsafe {
+        CreateWindowExW(
+            512,
+            wide_ptr!("EDIT"),
+            edit.initial.as_mut_ptr(),
+            1073741824 | 1 | 128,
+            0,
+            0,
+            1,
+            1,
+            edit.canvas,
+            1i64 as *mut c_void,
+            app().instance.get(),
+            null_mut(),
+        )
     };
-    write_wide(&mut edit.initial, &value);
-    let h: *mut c_void = CreateWindowExW(
-        512u32,
-        wide_ptr!("EDIT"),
-        edit.initial.as_mut_ptr(),
-        ((1073741824 | 1) | 128) as u32,
-        0,
-        0,
-        1,
-        1,
-        app().canvas.get(),
-        1i64 as *mut c_void,
-        app().instance.get(),
-        null_mut::<c_void>(),
-    );
     if h.is_null() {
         return false;
     }
-    if !still_current(&edit) {
-        DestroyWindow(h);
+    if unsafe { GetParent(h) } != edit.canvas {
         return false;
     }
     edit.field = h;
-    DISTANCE_EDIT.set(edit);
-    theme_control(h);
-    SendMessageW(h, 48u32, app().font.get() as u64, 0i64);
-    SendMessageW(h, 197u32, 120u64, 0i64);
-    position_measure();
-    if DISTANCE_EDIT.get().field != h {
+    // SAFETY: Windows stores a unique number, never an address of Rust state.
+    if !unsafe { edit.still_selected() }
+        || unsafe { SetWindowSubclass(h, distance_events, 1, edit.ticket) } == 0
+    {
+        unsafe {
+            DestroyWindow(h);
+        }
         return false;
     }
-    ShowWindow(h, 8);
-    SetFocus(h);
-    SendMessageW(h, 177u32, 0u64, -1i32 as i64);
-    if !app().status.get().is_null() {
-        SetWindowTextW(
-            app().status.get(),
-            if (resize_wall as i32) != 0 {
-                wide_ptr!("New wall length. Enter applies, Esc cancels.")
-            } else {
-                wide_ptr!("New distance. Enter moves the selection, Esc cancels.")
-            },
-        );
+    DISTANCE_EDIT.set(Some(edit));
+    if unsafe { configure_measure(edit) } {
+        return true;
     }
-    return true;
+    unsafe {
+        edit.close();
+    }
+    false
 }
 
+/// Each native call can dispatch a notification. Require the same registration
+/// and drawing before using the handle again, even after setting the focus.
+unsafe fn configure_measure(edit: DistanceEdit) -> bool {
+    let h = edit.field;
+    unsafe {
+        theme_control(h);
+    }
+    if !unsafe { edit.live() } {
+        return false;
+    }
+    unsafe {
+        SendMessageW(h, 48, app().font.get() as u64, 0);
+    }
+    if !unsafe { edit.live() } {
+        return false;
+    }
+    unsafe {
+        SendMessageW(h, 197, 120, 0);
+    }
+    if !unsafe { edit.live() } {
+        return false;
+    }
+    unsafe {
+        position_measure();
+    }
+    if !unsafe { edit.live() } {
+        return false;
+    }
+    unsafe {
+        ShowWindow(h, 8);
+    }
+    if !unsafe { edit.live() } {
+        return false;
+    }
+    unsafe {
+        SetFocus(h);
+    }
+    if !unsafe { edit.live() } {
+        return false;
+    }
+    unsafe {
+        SendMessageW(h, 177, 0, -1);
+    }
+    if !unsafe { edit.live() } {
+        return false;
+    }
+    if !app().status.get().is_null() {
+        let message = if edit.gap.resize {
+            wide_ptr!("New wall length. Enter applies, Esc cancels.")
+        } else {
+            wide_ptr!("New distance. Enter moves the selection, Esc cancels.")
+        };
+        unsafe {
+            SetWindowTextW(app().status.get(), message);
+        }
+    }
+    unsafe { edit.live() }
+}
+
+/// # Safety
+/// Called on the editor thread between drawing edits. Applying a value can
+/// update the selection, record undo history and notify the main window.
 #[no_mangle]
 pub unsafe extern "C" fn finish_measure(apply: bool, retry: bool) -> bool {
-    if FINISHING.get() {
+    if !on_editor_thread() || FINISHING.get() {
         return true;
     }
-    scoped_value(&FINISHING, true, || complete_measure(apply, retry))
+    let Some(edit) = DISTANCE_EDIT.get() else {
+        return true;
+    };
+    scoped_value(&FINISHING, true, || unsafe {
+        complete_measure(edit, apply && !CREATING.get(), retry)
+    })
 }
 
-unsafe fn complete_measure(apply: bool, retry: bool) -> bool {
-    let mut edit = DISTANCE_EDIT.get();
-    let h: *mut c_void = edit.field;
-    if h.is_null() {
-        return true;
+fn read_distance(data: &[u16], edit: &DistanceEdit, unit: i32) -> Result<Option<f64>, ()> {
+    if wide_content(data) == wide_content(&edit.initial) {
+        return Ok(None);
     }
-    let mut valid: bool = true;
-    let mut change: bool = false;
-    let mut target: f64 = edit.current;
-    if (apply as i32) != 0
-        && IsWindow(h) != 0
-        && (still_current(&edit) as i32) != 0
-        && !item_locked(app().sel.get())
-    {
-        let mut data: [u16; 128] = [0; 128];
-        GetWindowTextW(h, data.as_mut_ptr(), data.len() as i32);
-        if wide_content(&data) != wide_content(&edit.initial) {
-            let input = windows_input(&data)
-                .and_then(|s| setting_number(&s, DISTANCE, units(plan()), 0.0, 1000000.0));
-            valid = input.is_some_and(|x| !edit.resize || x > 1.0);
-            if let Some(x) = input {
-                target = x;
-                change = valid && (x - edit.current).abs() > 1e-6;
-            }
+    let value = windows_input(data)
+        .and_then(|s| setting_number(&s, DISTANCE, unit, 0., 1_000_000.))
+        .ok_or(())?;
+    if edit.gap.resize && value <= 1. {
+        return Err(());
+    }
+    Ok(((value - edit.gap.current).abs() > 1e-6).then_some(value))
+}
+
+unsafe fn complete_measure(edit: DistanceEdit, apply: bool, retry: bool) -> bool {
+    let h = edit.field;
+    let mut result = Ok(None);
+    if apply && unsafe { edit.live() } {
+        let mut data = [0u16; 128];
+        // SAFETY: the control accepts 120 characters, leaving room for NUL.
+        unsafe {
+            GetWindowTextW(h, data.as_mut_ptr(), data.len() as i32);
         }
-        if !valid && (retry as i32) != 0 {
-            SendMessageW(h, 177u32, 0u64, -1i32 as i64);
-            if !app().status.get().is_null() {
-                SetWindowTextW(
-                    app().status.get(),
-                    wide_ptr!("Enter a valid distance, or press Esc to cancel."),
-                );
+        if !unsafe { edit.live() } {
+            unsafe {
+                edit.close();
+            }
+            return false;
+        }
+        result = read_distance(
+            &data,
+            &edit,
+            plan_units(unsafe { PlanRef::from_raw(plan()) }),
+        );
+        if result.is_err() && retry {
+            unsafe {
+                SendMessageW(h, 177, 0, -1);
+            }
+            if unsafe { edit.live() } && !app().status.get().is_null() {
+                unsafe {
+                    SetWindowTextW(
+                        app().status.get(),
+                        wide_ptr!("Enter a valid distance, or press Esc to cancel."),
+                    );
+                }
+            }
+            if !unsafe { edit.live() } {
+                unsafe {
+                    edit.close();
+                }
             }
             return false;
         }
     }
-    // Remove the owner before DestroyWindow can send focus notifications.
-    let prior = DISTANCE_EDIT.take();
-    let focus: bool = GetFocus() == h;
-    if IsWindow(h) != 0 {
-        DestroyWindow(h);
-    }
-    if (focus as i32) != 0 && !app().canvas.get().is_null() {
-        SetFocus(app().canvas.get());
-    }
-    if change && !still_current(&prior) {
+    let focus = unsafe { GetFocus() } == h;
+    if !unsafe { edit.close() } {
         return false;
     }
-    if change {
-        snprintf(
-            app().action.as_ptr().cast::<i8>(),
-            size_of::<[i8; 128]>(),
-            c"%s".as_ptr().cast_mut(),
-            if (prior.resize as i32) != 0 {
-                c"Change wall length".as_ptr().cast_mut()
-            } else {
-                c"Move by dimension".as_ptr().cast_mut()
-            },
-        );
-        let ok: bool = (if (prior.resize as i32) != 0 {
-            (resize_dimension(plan(), app().sel.get(), target, true) as i32)
+    if focus && app().canvas.get() == edit.canvas {
+        unsafe {
+            SetFocus(edit.canvas);
+        }
+    }
+    let mut valid = result.is_ok();
+    if let Ok(Some(target)) = result {
+        // Destruction and focus can both switch drawings or change the row.
+        if !unsafe { edit.still_selected() } {
+            return false;
+        }
+        let gap = edit.gap;
+        app().action.set(fixed_text(if gap.resize {
+            c"Change wall length"
         } else {
-            (move_clearance(app().sel.get(), prior.direction, prior.current, target) as i32)
-        }) != 0;
-        changed(ok);
-        valid = ok;
+            c"Move by dimension"
+        }));
+        let item = app().sel.get();
+        valid = if gap.resize {
+            unsafe { resize_dimension(plan(), item, target, true) }
+        } else {
+            unsafe { move_clearance(item, gap.direction, gap.current, target) }
+        };
+        unsafe {
+            changed(valid);
+        }
     }
-    status();
+    unsafe {
+        status();
+    }
     if !valid && !app().status.get().is_null() {
-        SetWindowTextW(
-            app().status.get(),
-            wide_ptr!("That distance could not be applied."),
-        );
+        unsafe {
+            SetWindowTextW(
+                app().status.get(),
+                wide_ptr!("That distance could not be applied."),
+            );
+        }
     }
-    redraw();
-    return valid;
+    unsafe {
+        redraw();
+    }
+    valid
 }
 
+/// # Safety
+/// The optional input is an initialized message from the editor's queue.
+/// Any embedded pointers must remain valid for synchronous dispatch.
 #[no_mangle]
 pub unsafe extern "C" fn measure_input(m: *mut tagMSG) -> bool {
-    let edit = DISTANCE_EDIT.get();
-    if edit.field.is_null() {
+    if !on_editor_thread() || m.is_null() || FINISHING.get() || CREATING.get() {
         return false;
     }
-    if IsWindow(edit.field) == 0 || !still_current(&edit) {
-        finish_measure(false, false);
+    let Some(edit) = DISTANCE_EDIT.get() else {
+        return false;
+    };
+    if !unsafe { edit.live() } {
+        unsafe {
+            finish_measure(false, false);
+        }
         return false;
     }
-    if (*m).hwnd == edit.field {
-        if (*m).message == 256u32
-            && ((*m).wParam == 13u64 || (*m).wParam == 27u64 || (*m).wParam == 9u64)
-        {
-            finish_measure((*m).wParam != 27u64, true);
+    // SAFETY: copy before dispatch so a nested input loop cannot change
+    // the message being interpreted here.
+    let mut msg = unsafe { m.read() };
+    if msg.hwnd == edit.field {
+        if msg.message == 256 && matches!(msg.wParam, 9 | 13 | 27) {
+            unsafe {
+                finish_measure(msg.wParam != 27, true);
+            }
             return true;
         }
-        if (*m).message == 522u32 {
+        if msg.message == 522 {
             return false;
         }
-        TranslateMessage(m);
-        DispatchMessageW(m);
+        unsafe {
+            TranslateMessage(&mut msg);
+        }
+        if unsafe { edit.live() } {
+            unsafe {
+                DispatchMessageW(&mut msg);
+            }
+        }
         return true;
     }
-    if GetFocus() != edit.field
-        || (*m).message == 513u32
-        || (*m).message == 516u32
-        || (*m).message == 519u32
-        || (*m).message == 161u32
-    {
-        finish_measure(true, false);
+    if unsafe { GetFocus() } != edit.field || matches!(msg.message, 513 | 516 | 519 | 161) {
+        unsafe {
+            finish_measure(true, false);
+        }
     }
-    return false;
+    false
 }
 
 fn anchor_matches(a: PlanRef<'_>, item: PlanRef<'_>, group: &CStr) -> bool {
@@ -685,7 +879,7 @@ pub unsafe extern "C" fn measure_click(q: V) -> bool {
             || resize_dimension(p, selection, 0., false),
         )
     };
-    hit.is_some_and(|g| unsafe { ask_gap(g.at, g.direction, g.current, g.resize) })
+    hit.is_some_and(|g| unsafe { ask_gap(g) })
 }
 
 #[cfg(test)]

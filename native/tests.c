@@ -19132,6 +19132,30 @@ static void test_dimension_input(void) {
     drop(app.prefs);
     app.prefs = pref;
 }
+static LRESULT CALLBACK change_during_measure(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR test,
+                                              DWORD_PTR data) {
+    const UINT trigger = test == 2 ? WM_DESTROY : WM_GETTEXT;
+    if (msg == trigger) {
+        CHECK(RemoveWindowSubclass(h, change_during_measure, test));
+        *(bool *)data = true;
+        CHECK(finish_measure(true, true));
+        if (test == 1) {
+            // A change outside undo history must also invalidate the edit.
+            setnum(app.sel, "width", 35);
+        } else if (test == 2) {
+            app.level = 1;
+        } else if (test == 3) {
+            CHECK(DestroyWindow(h));
+            return 0;
+        } else if (test == 4) {
+            select_one(NULL);
+        } else {
+            setbool(ensure(plan(), "layerLocks", OBJECT), default_layer(app.sel), true);
+        }
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
+
 static void test_inline_distances(void) {
 
     CHECK(load_doc(&app.doc, empty_plan()));
@@ -19172,6 +19196,30 @@ static void test_inline_distances(void) {
     key.wParam = VK_ESCAPE;
     CHECK(measure_input(&key) && !IsWindow(field) && app.doc.current == prior);
     CLOSE_TO(xy(box).x, 60);
+    CHECK(!measure_input(NULL));
+    for (UINT_PTR test = 1; test <= 5; ++test) {
+        bool ran = false;
+        CHECK(measure_click(spot));
+        field = GetDlgItem(app.canvas, 1);
+        CHECK(field && SetWindowTextW(field, L"12"));
+        CHECK(SetWindowSubclass(field, change_during_measure, test, (DWORD_PTR)&ran));
+        CHECK(!finish_measure(true, true));
+        CHECK(ran && !IsWindow(field) && app.doc.current == prior);
+        CLOSE_TO(xy(box).x, 60);
+        if (test == 1) {
+            CLOSE_TO(num(box, "width"), 35);
+            setnum(box, "width", 30);
+        }
+        if (test == 2) app.level = 0;
+        if (test == 4) select_one(box);
+        if (test == 5) unset(p, "layerLocks");
+    }
+    // An unrelated edit with the same control ID must survive cancellation.
+    CHECK(measure_click(spot) && DestroyWindow(GetDlgItem(app.canvas, 1)));
+    HWND other = CreateWindowExW(0, L"EDIT", L"10", WS_CHILD, 0, 0, 1, 1, app.canvas, (HMENU)1,
+                                 GetModuleHandleW(NULL), NULL);
+    CHECK(other && finish_measure(true, false) && IsWindow(other) && app.doc.current == prior);
+    CHECK(DestroyWindow(other));
     CHECK(measure_click(spot));
     field = GetDlgItem(app.canvas, 1);
     SetWindowTextW(field, L"1' + 12 in");
