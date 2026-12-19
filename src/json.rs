@@ -587,6 +587,14 @@ impl<'a> PlanEdit<'a> {
         self.replace(name, Owned::string(Some(value.to_bytes())));
     }
 
+    pub(crate) fn set_numbers(&mut self, name: &CStr, values: &[f64]) {
+        let mut list = Owned::empty_array();
+        for &value in values {
+            list.push(Owned::number(value));
+        }
+        self.replace(name, list);
+    }
+
     pub(crate) fn set_strings<'s>(
         &mut self,
         name: &CStr,
@@ -743,6 +751,10 @@ impl Owned {
             return None;
         }
         read(bytes)
+    }
+
+    pub(crate) fn empty_array() -> Self {
+        Self::new(ARRAY)
     }
 
     pub(crate) fn empty_object() -> Self {

@@ -2,24 +2,6 @@ use crate::*;
 use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString};
 use std::rc::{Rc, Weak};
-unsafe fn contains_text(value: *mut u16, query: *mut u16) -> bool {
-    if (*query) == 0 {
-        return true;
-    }
-    return (!value.is_null()
-        && FindNLSStringEx(
-            null_mut::<u16>(),
-            (4194304 | 1) as u32,
-            value,
-            -1i32,
-            query,
-            -1i32,
-            null_mut::<i32>(),
-            null_mut::<_nlsversioninfo>(),
-            null_mut::<c_void>(),
-            0i64,
-        ) >= 0);
-}
 
 unsafe fn list_index(h: *mut c_void) -> i32 {
     let sel: i32 = SendDlgItemMessageW(h, 11, 392u32, 0u64, 0i64) as i32;
@@ -206,8 +188,8 @@ unsafe fn filter_list(window: DialogWindow<'_>, c: &mut ChoicePrompt) {
             return;
         }
         if c.generate.is_none()
-            && !contains_text(entry.title.as_ptr().cast_mut(), query.as_mut_ptr())
-            && !contains_text(entry.hint.as_ptr().cast_mut(), query.as_mut_ptr())
+            && !SearchLocale::User.contains(&entry.title, &query)
+            && !SearchLocale::User.contains(&entry.hint, &query)
         {
             continue;
         }
@@ -2097,12 +2079,12 @@ unsafe fn page_list(h: *mut c_void, s: &InspectorState) {
         let mut first = 0;
         for group in table.chunk_by(|a, b| wcscmp(a.page, b.page) == 0) {
             let page = group[0].page;
-            let match_name = contains_text(page, query.as_mut_ptr());
+            let match_name = SearchLocale::User.contains(wide_units(page), &query);
             for (i, rows) in group.chunks(ROWS as usize).enumerate() {
                 if match_name
                     || rows
                         .iter()
-                        .any(|f| contains_text(f.label, query.as_mut_ptr()))
+                        .any(|f| SearchLocale::User.contains(wide_units(f.label), &query))
                 {
                     captions.push((first, page_title(wide_units(page), i + 1)));
                 }

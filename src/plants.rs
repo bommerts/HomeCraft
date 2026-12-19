@@ -140,207 +140,105 @@ pub unsafe extern "C" fn normalize_plants(p: *mut Json) {
     }
 }
 
+fn species_price(sp: PlanRef<'_>) -> f64 {
+    match sp.text(c"type").to_bytes() {
+        b"deciduous-tree" => 250.,
+        b"evergreen-tree" => 220.,
+        b"palm" => 400.,
+        b"shrub" => 45.,
+        b"perennial" => 15.,
+        b"grass" => 20.,
+        _ => 8.,
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn plant_price(sp: *mut Json) -> f64 {
-    let sp = PlanRef::from_raw(sp);
-
-    return (if (sp.is(c"type", c"deciduous-tree") as i32) != 0 {
-        250
-    } else {
-        (if (sp.is(c"type", c"evergreen-tree") as i32) != 0 {
-            220
-        } else {
-            (if (sp.is(c"type", c"palm") as i32) != 0 {
-                400
-            } else {
-                (if (sp.is(c"type", c"shrub") as i32) != 0 {
-                    45
-                } else {
-                    (if (sp.is(c"type", c"perennial") as i32) != 0 {
-                        15
-                    } else {
-                        (if (sp.is(c"type", c"grass") as i32) != 0 {
-                            20
-                        } else {
-                            8
-                        })
-                    })
-                })
-            })
-        })
-    }) as f64;
+    species_price(unsafe { PlanRef::from_raw(sp) })
 }
 
-unsafe fn match_any(
-    sp: *mut Json,
-    key: *mut i8,
-    filter: *mut Json,
-    group: *mut i8,
-    all: bool,
-) -> bool {
-    let values: *mut Json = get(sp, key);
-    let options: *mut Json = get(filter, group);
-    let mut requested: bool = false;
+fn matches_traits(values: PlanRef<'_>, options: PlanRef<'_>, all: bool) -> bool {
+    let mut requested = false;
+    for name in options
+        .children()
+        .filter_map(|item| item.key())
+        .filter(|k| options.flag(k))
     {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(options) {
-            {
-                let name: *mut i8 = (*at(options, i)).key;
-                if name.is_null() || !flag(options, name) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                requested = true;
-                let mut found: bool = strcmp(name, str(values)) == 0;
-                {
-                    let mut j: i32 = 0;
-                    while j < count(values) {
-                        if strcmp(name, str(at(values, j))) == 0 {
-                            found = true;
-                        }
-                        j += 1;
-                    }
-                }
-                if (all as i32) != 0 && !found {
-                    return false;
-                }
-                if !all && (found as i32) != 0 {
-                    return true;
-                }
-            }
-            i += 1;
+        requested = true;
+        let found = name == values.as_text() || values.children().any(|v| name == v.as_text());
+        if all != found {
+            return found;
         }
     }
-    return (all as i32) != 0 || !requested;
+    all || !requested
 }
 
-unsafe fn zone(sp: *mut Json, j: i32) -> f64 {
-    let n: *mut Json = at(get(sp, c"zones".as_ptr().cast_mut()), j);
-    return if !n.is_null() { (*n).number } else { 0.0f64 };
+fn zone_of(sp: PlanRef<'_>, index: i32) -> f64 {
+    sp.field(c"zones").at(index).scalar_number()
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn plant_matches(sp: *mut Json, filter: *mut Json) -> bool {
+pub(crate) fn matches_plant(sp: PlanRef<'_>, filter: PlanRef<'_>) -> bool {
     if sp.is_null() {
         return false;
     }
-    let lo: f64 = num(filter, c"zoneFrom".as_ptr().cast_mut());
-    let hi: f64 = num(filter, c"zoneTo".as_ptr().cast_mut());
-    let h: f64 = num(sp, c"height".as_ptr().cast_mut());
-    if ((lo != 0.0 && zone(sp, 0) > lo)
-        || (hi != 0.0 && zone(sp, 1) < hi)
-        || h < num(filter, c"heightFrom".as_ptr().cast_mut())
-        || (num(filter, c"heightTo".as_ptr().cast_mut()) > 0.0f64
-            && h > num(filter, c"heightTo".as_ptr().cast_mut()))
-        || ((flag(filter, c"evergreen".as_ptr().cast_mut()) as i32) != 0
-            && !flag(sp, c"evergreen".as_ptr().cast_mut()))
-        || ((*text(filter, c"water".as_ptr().cast_mut()) as i32) != 0
-            && !is(
-                filter,
-                c"water".as_ptr().cast_mut(),
-                c"any".as_ptr().cast_mut(),
-            )
-            && !is(
-                sp,
-                c"water".as_ptr().cast_mut(),
-                text(filter, c"water".as_ptr().cast_mut()),
-            )))
+    let lo = filter.num(c"zoneFrom");
+    let hi = filter.num(c"zoneTo");
+    let h = sp.num(c"height");
+    let max = filter.num(c"heightTo");
+    let water = filter.text(c"water");
+    if (lo != 0. && zone_of(sp, 0) > lo)
+        || (hi != 0. && zone_of(sp, 1) < hi)
+        || h < filter.num(c"heightFrom")
+        || (max > 0. && h > max)
+        || (filter.flag(c"evergreen") && !sp.flag(c"evergreen"))
+        || (!water.is_empty() && water != c"any" && !sp.is(c"water", water))
     {
         return false;
     }
-    let query: *mut i8 = text(filter, c"query".as_ptr().cast_mut());
-    if (*query) != 0 {
-        let mut search: [i8; 1536] = [0; 1536];
-        snprintf(
-            &raw mut search as *mut i8,
-            size_of::<[i8; 1536]>(),
-            c"%s %s %s".as_ptr().cast_mut(),
-            text(sp, c"name".as_ptr().cast_mut()),
-            text(sp, c"botanical".as_ptr().cast_mut()),
-            text(sp, c"description".as_ptr().cast_mut()),
+    let search = filter.text(c"query");
+    if !search.is_empty() {
+        let title = bounded_label(
+            &[
+                sp.text(c"name"),
+                c" ",
+                sp.text(c"botanical"),
+                c" ",
+                sp.text(c"description"),
+            ],
+            1535,
         );
-        let mut src: [u16; 1536] = [0; 1536];
-        let mut q: [u16; 1024] = [0; 1024];
-        write_wide(&mut src, fixed_cstr(&search));
-        wide_source(&mut q, query);
-        let mut term: *mut u16 = &raw mut q as *mut u16;
-        while iswctype(*term, 8u16) != 0 {
-            term = term.add(1);
+        let mut value = [0; 1536];
+        let mut query = [0; 1024];
+        write_wide(&mut value, &title);
+        write_wide(&mut query, search);
+        let mut term = wide_content(&query);
+        while term.first().copied().is_some_and(wide_space) {
+            term = &term[1..];
         }
-        let mut n: usize = wcslen(term);
-        while n != 0 && iswctype(*term.offset((n - 1usize) as isize), 8u16) != 0 {
-            (*term.offset({
-                n -= 1;
-                n
-            } as isize)) = 0u16;
+        while term.last().copied().is_some_and(wide_space) {
+            term = &term[..term.len() - 1];
         }
-        if ((*term as i32) != 0
-            && FindNLSStringEx(
-                wide_ptr!(""),
-                (4194304 | 1) as u32,
-                &raw mut src as *mut u16,
-                -1i32,
-                term,
-                -1i32,
-                null_mut::<i32>(),
-                null_mut::<_nlsversioninfo>(),
-                null_mut::<c_void>(),
-                0i64,
-            ) < 0)
-        {
+        if !SearchLocale::Invariant.contains(&value, term) {
             return false;
         }
     }
-    return (match_any(
-        sp,
-        c"type".as_ptr().cast_mut(),
-        filter,
-        c"types".as_ptr().cast_mut(),
-        false,
-    ) as i32)
-        != 0
-        && (match_any(
-            sp,
-            c"sun".as_ptr().cast_mut(),
-            filter,
-            c"sun".as_ptr().cast_mut(),
-            false,
-        ) as i32)
-            != 0
-        && (match_any(
-            sp,
-            c"flowerColors".as_ptr().cast_mut(),
-            filter,
-            c"flower".as_ptr().cast_mut(),
-            false,
-        ) as i32)
-            != 0
-        && (match_any(
-            sp,
-            c"leafColor".as_ptr().cast_mut(),
-            filter,
-            c"leaves".as_ptr().cast_mut(),
-            false,
-        ) as i32)
-            != 0
-        && (match_any(
-            sp,
-            c"blooms".as_ptr().cast_mut(),
-            filter,
-            c"bloom".as_ptr().cast_mut(),
-            false,
-        ) as i32)
-            != 0
-        && (match_any(
-            sp,
-            c"traits".as_ptr().cast_mut(),
-            filter,
-            c"traits".as_ptr().cast_mut(),
-            true,
-        ) as i32)
-            != 0;
+    [
+        (c"type", c"types"),
+        (c"sun", c"sun"),
+        (c"flowerColors", c"flower"),
+        (c"leafColor", c"leaves"),
+        (c"blooms", c"bloom"),
+        (c"traits", c"traits"),
+    ]
+    .into_iter()
+    .all(|(key, group)| matches_traits(sp.field(key), filter.field(group), group == c"traits"))
+}
+
+/// # Safety
+/// Both input nodes must be null or remain readable during the search.
+#[no_mangle]
+pub unsafe extern "C" fn plant_matches(sp: *mut Json, filter: *mut Json) -> bool {
+    unsafe { matches_plant(PlanRef::from_raw(sp), PlanRef::from_raw(filter)) }
 }
 
 thread_local! {
@@ -450,7 +348,7 @@ unsafe fn plant_hint(sp: *mut Json, out: *mut i8) {
             text(bloom, c"color".as_ptr().cast_mut()),
         );
     }
-    snprintf(out,  1536usize , c"%s (%s)\r\n%s%s, zones %.0f to %.0f. %s. %s water.\r\n%s tall, %s wide in %.0f years.%s\r\n%s".as_ptr().cast_mut(), text(sp, c"name".as_ptr().cast_mut()), text(sp, c"botanical".as_ptr().cast_mut()), text(get(  scene_library() .data, c"plantTypes".as_ptr().cast_mut()), text(sp, c"type".as_ptr().cast_mut())),  if  (flag(sp, c"evergreen".as_ptr().cast_mut()) as i32) != 0  { c", evergreen".as_ptr().cast_mut() } else { c"".as_ptr().cast_mut() } , zone(sp, 0), zone(sp, 1),   &raw mut sun  as *mut i8 , text(sp, c"water".as_ptr().cast_mut()),   &raw mut h  as *mut i8 ,   &raw mut w  as *mut i8 , num(sp, c"years".as_ptr().cast_mut()),   &raw mut extra  as *mut i8 , text(sp, c"description".as_ptr().cast_mut()));
+    snprintf(out,  1536usize , c"%s (%s)\r\n%s%s, zones %.0f to %.0f. %s. %s water.\r\n%s tall, %s wide in %.0f years.%s\r\n%s".as_ptr().cast_mut(), text(sp, c"name".as_ptr().cast_mut()), text(sp, c"botanical".as_ptr().cast_mut()), text(get(  scene_library() .data, c"plantTypes".as_ptr().cast_mut()), text(sp, c"type".as_ptr().cast_mut())),  if  (flag(sp, c"evergreen".as_ptr().cast_mut()) as i32) != 0  { c", evergreen".as_ptr().cast_mut() } else { c"".as_ptr().cast_mut() } , zone_of(PlanRef::from_raw(sp), 0), zone_of(PlanRef::from_raw(sp), 1),   &raw mut sun  as *mut i8 , text(sp, c"water".as_ptr().cast_mut()),   &raw mut h  as *mut i8 ,   &raw mut w  as *mut i8 , num(sp, c"years".as_ptr().cast_mut()),   &raw mut extra  as *mut i8 , text(sp, c"description".as_ptr().cast_mut()));
 }
 
 unsafe fn add_column(h: *mut c_void, list: *mut c_void, index: i32, title: *mut u16, width: i32) {
@@ -1179,7 +1077,7 @@ unsafe fn fill_plants(h: *mut c_void, d: *mut PlantChooser) {
                     (*(*d).all.offset(i as isize)).item,
                     c"plant".as_ptr().cast_mut(),
                 );
-                if !plant_matches(sp, f) {
+                if !matches_plant(PlanRef::from_raw(sp), PlanRef::from_raw(f)) {
                     {
                         i += 1;
                         continue 'cycle1;
@@ -1287,8 +1185,8 @@ unsafe fn fill_plants(h: *mut c_void, d: *mut PlantChooser) {
                     &raw mut title as *mut u16,
                     (((size_of::<[u16; 180]>() / size_of::<u16>()) as i32) as usize),
                     wide_ptr!("%.0f - %.0f"),
-                    zone(sp, 0),
-                    zone(sp, 1),
+                    zone_of(PlanRef::from_raw(sp), 0),
+                    zone_of(PlanRef::from_raw(sp), 1),
                 );
                 {
                     let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
@@ -1562,8 +1460,8 @@ unsafe fn hardiness_dialog() {
                         {
                             let sp: *mut Json = get(at(items, j), c"plant".as_ptr().cast_mut());
                             if (!sp.is_null()
-                                && zone(sp, 0) <= ((i + 1) as f64)
-                                && zone(sp, 1) >= ((i + 1) as f64))
+                                && zone_of(PlanRef::from_raw(sp), 0) <= ((i + 1) as f64)
+                                && zone_of(PlanRef::from_raw(sp), 1) >= ((i + 1) as f64))
                             {
                                 compatible += 1;
                             }
@@ -2033,8 +1931,8 @@ unsafe fn plant_info(owner: *mut c_void, o: *mut Json, sp: *mut Json, editable: 
         &raw mut zones as *mut i8,
         size_of::<[i8; 128]>(),
         c"%.0f to %.0f".as_ptr().cast_mut(),
-        zone(sp, 0),
-        zone(sp, 1),
+        zone_of(PlanRef::from_raw(sp), 0),
+        zone_of(PlanRef::from_raw(sp), 1),
     );
     let t: *mut Json = get(sp, c"traits".as_ptr().cast_mut());
     let s: *mut Json = get(sp, c"sun".as_ptr().cast_mut());
@@ -2066,7 +1964,7 @@ unsafe fn plant_info(owner: *mut c_void, o: *mut Json, sp: *mut Json, editable: 
     let low: f64 = num(
         at(
             get(scene_library().data, c"plantZones".as_ptr().cast_mut()),
-            (zone(sp, 0) as i32) - 1,
+            (zone_of(PlanRef::from_raw(sp), 0) as i32) - 1,
         ),
         c"minF".as_ptr().cast_mut(),
     );
@@ -2133,7 +2031,7 @@ unsafe fn plant_info(owner: *mut c_void, o: *mut Json, sp: *mut Json, editable: 
         },
         text(b, c"color".as_ptr().cast_mut()),
     );
-    let mut fields: [Setting; 38] = [Setting { page: wide_ptr!("Plant"), path: c"props.age".as_ptr().cast_mut(), label: wide_ptr!("Years after planting"), type_: INTEGER, initial: 5.0f64, min: 0.0f64, max: 20.0f64, ..Default::default() }, Setting { page: wide_ptr!("Plant"), path: c"width".as_ptr().cast_mut(), label: wide_ptr!("Width"), type_: POSITIVE, initial: 1.0f64, min: 1.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Plant"), path: c"depth".as_ptr().cast_mut(), label: wide_ptr!("Depth"), type_: POSITIVE, initial: 1.0f64, min: 1.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Plant"), path: c"height".as_ptr().cast_mut(), label: wide_ptr!("Height"), type_: POSITIVE, initial: 1.0f64, min: 1.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Plant"), path: c"rotation".as_ptr().cast_mut(), label: wide_ptr!("Rotation (degrees)"), type_: DEGREES, ..Default::default() }, Setting { page: wide_ptr!("Plant"), path: c"props.followTerrain".as_ptr().cast_mut(), label: wide_ptr!("Sits on terrain"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Plant"), path: c"elevation".as_ptr().cast_mut(), label: wide_ptr!("Height above ground"), type_: DISTANCE, ..Default::default() }, Setting { page: wide_ptr!("Plant"), path: c"x".as_ptr().cast_mut(), label: wide_ptr!("X position"), type_: DISTANCE, ..Default::default() }, Setting { page: wide_ptr!("Plant"), path: c"y".as_ptr().cast_mut(), label: wide_ptr!("Y position"), type_: DISTANCE, ..Default::default() }, Setting { page: wide_ptr!("Plant information"), path: c"_common".as_ptr().cast_mut(), label: wide_ptr!("Common name"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: text(sp, c"name".as_ptr().cast_mut()), ..Default::default() }, Setting { page: wide_ptr!("Plant information"), path: c"_botanical".as_ptr().cast_mut(), label: wide_ptr!("Botanical name"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: text(sp, c"botanical".as_ptr().cast_mut()), ..Default::default() }, Setting { page: wide_ptr!("Plant information"), path: c"_type".as_ptr().cast_mut(), label: wide_ptr!("Type"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut type_  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Plant information"), path: c"_size".as_ptr().cast_mut(), label: wide_ptr!("Mature height x spread"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut mature  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Plant information"), path: c"_zones".as_ptr().cast_mut(), label: wide_ptr!("Hardiness zones"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut zones  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Plant information"), path: c"_sun".as_ptr().cast_mut(), label: wide_ptr!("Sun"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut sun  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Plant information"), path: c"_water".as_ptr().cast_mut(), label: wide_ptr!("Water"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: text(sp, c"water".as_ptr().cast_mut()), ..Default::default() }, Setting { page: wide_ptr!("Plant information"), path: c"_traits".as_ptr().cast_mut(), label: wide_ptr!("Traits"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut traits  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Plant information"), path: c"_growth".as_ptr().cast_mut(), label: wide_ptr!("Growth rate"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: text(sp, c"growth".as_ptr().cast_mut()), ..Default::default() }, Setting { page: wide_ptr!("Plant description"), path: c"_description".as_ptr().cast_mut(), label: wide_ptr!("Description"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: text(sp, c"description".as_ptr().cast_mut()), ..Default::default() }, Setting { page: wide_ptr!("Plant description"), path: c"_lighting".as_ptr().cast_mut(), label: wide_ptr!("Lighting"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut lighting  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Plant description"), path: c"_hardiness".as_ptr().cast_mut(), label: wide_ptr!("Hardiness"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut hardy  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Plant description"), path: c"_leaf".as_ptr().cast_mut(), label: wide_ptr!("Leaf color"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: text(sp, c"leafColor".as_ptr().cast_mut()), ..Default::default() }, Setting { page: wide_ptr!("Plant description"), path: c"_fall".as_ptr().cast_mut(), label: wide_ptr!("Fall color"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: text(sp, c"fall".as_ptr().cast_mut()), ..Default::default() }, Setting { page: wide_ptr!("Plant description"), path: c"_bloom".as_ptr().cast_mut(), label: wide_ptr!("Bloom"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut bloom  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Image and symbol"), path: c"props.render".as_ptr().cast_mut(), label: wide_ptr!("Object type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   render_choices.as_ptr().cast_mut() , ..Default::default() }, Setting { page: wide_ptr!("Image and symbol"), path: c"props.facesCamera".as_ptr().cast_mut(), label: wide_ptr!("Image faces camera"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Image and symbol"), path: c"props.reverse".as_ptr().cast_mut(), label: wide_ptr!("Reverse image"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Image and symbol"), path: c"props.symbol".as_ptr().cast_mut(), label: wide_ptr!("Plan symbol"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=By plant type|deciduous=Deciduous tree|conifer=Conifer|palm=Palm|shrub=Shrub|perennial=Perennial|grass=Ornamental grass|groundcover=Groundcover|circle=Circle".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Image and symbol"), path: c"fillMode".as_ptr().cast_mut(), label: wide_ptr!("Symbol fill"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"default=Default|none=Transparent|color=Custom color".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Image and symbol"), path: c"fillColor".as_ptr().cast_mut(), label: wide_ptr!("Custom fill color"), type_: HEX_COLOR, ..Default::default() }, Setting { page: wide_ptr!("Image and symbol"), path: c"props.label".as_ptr().cast_mut(), label: wide_ptr!("Show label"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Image and symbol"), path: c"props.labelText".as_ptr().cast_mut(), label: wide_ptr!("Custom label"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Components"), path: c"props.schedule".as_ptr().cast_mut(), label: wide_ptr!("Include in schedule"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Components"), path: c"props.inList".as_ptr().cast_mut(), label: wide_ptr!("Include in materials list"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Components"), path: c"props.price".as_ptr().cast_mut(), label: wide_ptr!("Price each"), type_: REAL_VALUE, initial: plant_price(sp), min: 0.0f64, max: 100000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Components"), path: c"props.supplier".as_ptr().cast_mut(), label: wide_ptr!("Supplier"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Components"), path: c"props.code".as_ptr().cast_mut(), label: wide_ptr!("Code"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Components"), path: c"props.comments".as_ptr().cast_mut(), label: wide_ptr!("Comments"), type_: LABEL, ..Default::default() }];
+    let mut fields: [Setting; 38] = [Setting { page: wide_ptr!("Plant"), path: c"props.age".as_ptr().cast_mut(), label: wide_ptr!("Years after planting"), type_: INTEGER, initial: 5.0f64, min: 0.0f64, max: 20.0f64, ..Default::default() }, Setting { page: wide_ptr!("Plant"), path: c"width".as_ptr().cast_mut(), label: wide_ptr!("Width"), type_: POSITIVE, initial: 1.0f64, min: 1.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Plant"), path: c"depth".as_ptr().cast_mut(), label: wide_ptr!("Depth"), type_: POSITIVE, initial: 1.0f64, min: 1.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Plant"), path: c"height".as_ptr().cast_mut(), label: wide_ptr!("Height"), type_: POSITIVE, initial: 1.0f64, min: 1.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Plant"), path: c"rotation".as_ptr().cast_mut(), label: wide_ptr!("Rotation (degrees)"), type_: DEGREES, ..Default::default() }, Setting { page: wide_ptr!("Plant"), path: c"props.followTerrain".as_ptr().cast_mut(), label: wide_ptr!("Sits on terrain"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Plant"), path: c"elevation".as_ptr().cast_mut(), label: wide_ptr!("Height above ground"), type_: DISTANCE, ..Default::default() }, Setting { page: wide_ptr!("Plant"), path: c"x".as_ptr().cast_mut(), label: wide_ptr!("X position"), type_: DISTANCE, ..Default::default() }, Setting { page: wide_ptr!("Plant"), path: c"y".as_ptr().cast_mut(), label: wide_ptr!("Y position"), type_: DISTANCE, ..Default::default() }, Setting { page: wide_ptr!("Plant information"), path: c"_common".as_ptr().cast_mut(), label: wide_ptr!("Common name"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: text(sp, c"name".as_ptr().cast_mut()), ..Default::default() }, Setting { page: wide_ptr!("Plant information"), path: c"_botanical".as_ptr().cast_mut(), label: wide_ptr!("Botanical name"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: text(sp, c"botanical".as_ptr().cast_mut()), ..Default::default() }, Setting { page: wide_ptr!("Plant information"), path: c"_type".as_ptr().cast_mut(), label: wide_ptr!("Type"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut type_  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Plant information"), path: c"_size".as_ptr().cast_mut(), label: wide_ptr!("Mature height x spread"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut mature  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Plant information"), path: c"_zones".as_ptr().cast_mut(), label: wide_ptr!("Hardiness zones"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut zones  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Plant information"), path: c"_sun".as_ptr().cast_mut(), label: wide_ptr!("Sun"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut sun  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Plant information"), path: c"_water".as_ptr().cast_mut(), label: wide_ptr!("Water"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: text(sp, c"water".as_ptr().cast_mut()), ..Default::default() }, Setting { page: wide_ptr!("Plant information"), path: c"_traits".as_ptr().cast_mut(), label: wide_ptr!("Traits"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut traits  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Plant information"), path: c"_growth".as_ptr().cast_mut(), label: wide_ptr!("Growth rate"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: text(sp, c"growth".as_ptr().cast_mut()), ..Default::default() }, Setting { page: wide_ptr!("Plant description"), path: c"_description".as_ptr().cast_mut(), label: wide_ptr!("Description"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: text(sp, c"description".as_ptr().cast_mut()), ..Default::default() }, Setting { page: wide_ptr!("Plant description"), path: c"_lighting".as_ptr().cast_mut(), label: wide_ptr!("Lighting"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut lighting  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Plant description"), path: c"_hardiness".as_ptr().cast_mut(), label: wide_ptr!("Hardiness"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut hardy  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Plant description"), path: c"_leaf".as_ptr().cast_mut(), label: wide_ptr!("Leaf color"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: text(sp, c"leafColor".as_ptr().cast_mut()), ..Default::default() }, Setting { page: wide_ptr!("Plant description"), path: c"_fall".as_ptr().cast_mut(), label: wide_ptr!("Fall color"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: text(sp, c"fall".as_ptr().cast_mut()), ..Default::default() }, Setting { page: wide_ptr!("Plant description"), path: c"_bloom".as_ptr().cast_mut(), label: wide_ptr!("Bloom"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut bloom  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Image and symbol"), path: c"props.render".as_ptr().cast_mut(), label: wide_ptr!("Object type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   render_choices.as_ptr().cast_mut() , ..Default::default() }, Setting { page: wide_ptr!("Image and symbol"), path: c"props.facesCamera".as_ptr().cast_mut(), label: wide_ptr!("Image faces camera"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Image and symbol"), path: c"props.reverse".as_ptr().cast_mut(), label: wide_ptr!("Reverse image"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Image and symbol"), path: c"props.symbol".as_ptr().cast_mut(), label: wide_ptr!("Plan symbol"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=By plant type|deciduous=Deciduous tree|conifer=Conifer|palm=Palm|shrub=Shrub|perennial=Perennial|grass=Ornamental grass|groundcover=Groundcover|circle=Circle".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Image and symbol"), path: c"fillMode".as_ptr().cast_mut(), label: wide_ptr!("Symbol fill"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"default=Default|none=Transparent|color=Custom color".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Image and symbol"), path: c"fillColor".as_ptr().cast_mut(), label: wide_ptr!("Custom fill color"), type_: HEX_COLOR, ..Default::default() }, Setting { page: wide_ptr!("Image and symbol"), path: c"props.label".as_ptr().cast_mut(), label: wide_ptr!("Show label"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Image and symbol"), path: c"props.labelText".as_ptr().cast_mut(), label: wide_ptr!("Custom label"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Components"), path: c"props.schedule".as_ptr().cast_mut(), label: wide_ptr!("Include in schedule"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Components"), path: c"props.inList".as_ptr().cast_mut(), label: wide_ptr!("Include in materials list"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Components"), path: c"props.price".as_ptr().cast_mut(), label: wide_ptr!("Price each"), type_: REAL_VALUE, initial: species_price(PlanRef::from_raw(sp)), min: 0.0f64, max: 100000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Components"), path: c"props.supplier".as_ptr().cast_mut(), label: wide_ptr!("Supplier"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Components"), path: c"props.code".as_ptr().cast_mut(), label: wide_ptr!("Code"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Components"), path: c"props.comments".as_ptr().cast_mut(), label: wide_ptr!("Comments"), type_: LABEL, ..Default::default() }];
     let mut ui: Inspector = Inspector {
         title: wide_ptr!("Plant Specification"),
         target: draft,
@@ -2259,7 +2157,11 @@ pub unsafe extern "C" fn plant_schedule(
                         continue 'cycle1;
                     }
                 }
-                let price: f64 = number(props, c"price".as_ptr().cast_mut(), plant_price(sp));
+                let price: f64 = number(
+                    props,
+                    c"price".as_ptr().cast_mut(),
+                    species_price(PlanRef::from_raw(sp)),
+                );
                 let mut key: [i8; 160] = [0; 160];
                 snprintf(
                     &raw mut key as *mut i8,

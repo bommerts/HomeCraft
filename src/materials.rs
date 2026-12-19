@@ -3456,33 +3456,10 @@ unsafe fn row_item(rows: &[FinishRow], list: *mut c_void, index: i32) -> Option<
 }
 
 fn material_search(name: &[u16], words: &[u16]) -> bool {
-    let content = |s: &[u16]| s.iter().position(|&ch| ch == 0).unwrap_or(s.len());
-    let name = &name[..content(name)];
-    let words = &words[..content(words)];
-    words
+    wide_content(words)
         .split(|ch| matches!(ch, 32 | 9))
-        .filter(|w| !w.is_empty())
-        .all(|word| {
-            let (Ok(n), Ok(m)) = (i32::try_from(name.len()), i32::try_from(word.len())) else {
-                return false;
-            };
-            // SAFETY: both read-only UTF-16 slices have explicit checked
-            // lengths. FindNLSStringEx retains neither of them.
-            unsafe {
-                FindNLSStringEx(
-                    null_mut(),
-                    4194304 | 1,
-                    name.as_ptr().cast_mut(),
-                    n,
-                    word.as_ptr().cast_mut(),
-                    m,
-                    null_mut(),
-                    null_mut(),
-                    null_mut(),
-                    0,
-                ) >= 0
-            }
-        })
+        .filter(|word| !word.is_empty())
+        .all(|word| SearchLocale::User.contains(name, word))
 }
 
 unsafe fn finish_picture(p: *mut Json, m: *mut Json) -> *mut Json {

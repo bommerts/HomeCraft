@@ -46,52 +46,30 @@ pub unsafe extern "C" fn material(lib: Library, name: *mut i8, fallback: u32) ->
     );
 }
 
+pub(crate) fn catalog_definition<'a>(library: PlanRef<'a>, item: PlanRef<'_>) -> PlanRef<'a> {
+    if !item.field(c"catalogId").is_null() {
+        return library.field(c"items").field(item.text(c"catalogId"));
+    }
+    let styles = library.field(c"styles");
+    let style = styles.find_id(item.text(c"style"));
+    let kind = item.text(c"kind");
+    if !style.is_null() && (kind.is_empty() || style.is(c"kind", kind)) {
+        return style;
+    }
+    styles.at(match kind.to_bytes() {
+        b"window" => 1,
+        b"opening" => 2,
+        _ => 0,
+    })
+}
+
+/// # Safety
+/// Both nodes are null or readable. The result belongs to the library.
 #[no_mangle]
 pub unsafe extern "C" fn definition(lib: Library, o: *mut Json) -> *mut Json {
-    if !get(o, c"catalogId".as_ptr().cast_mut()).is_null() {
-        return get(
-            get(lib.data, c"items".as_ptr().cast_mut()),
-            text(o, c"catalogId".as_ptr().cast_mut()),
-        );
-    }
-    let styles: *mut Json = get(lib.data, c"styles".as_ptr().cast_mut());
-    let style: *mut Json = find_id(styles, text(o, c"style".as_ptr().cast_mut()));
-    return if !style.is_null()
-        && ((*text(o, c"kind".as_ptr().cast_mut())) == 0
-            || (is(
-                style,
-                c"kind".as_ptr().cast_mut(),
-                text(o, c"kind".as_ptr().cast_mut()),
-            ) as i32)
-                != 0)
-    {
-        style
-    } else {
-        at(
-            styles,
-            if (is(
-                o,
-                c"kind".as_ptr().cast_mut(),
-                c"window".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                1
-            } else {
-                (if (is(
-                    o,
-                    c"kind".as_ptr().cast_mut(),
-                    c"opening".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                {
-                    2
-                } else {
-                    0
-                })
-            },
-        )
-    };
+    unsafe { catalog_definition(PlanRef::from_raw(lib.data), PlanRef::from_raw(o)) }
+        .as_ptr()
+        .cast_mut()
 }
 
 pub(crate) fn footprint_points(p: V, angle: f64, w: f64, d: f64) -> [V; 4] {

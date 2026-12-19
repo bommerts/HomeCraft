@@ -2753,25 +2753,13 @@ unsafe fn layer_value(row: *mut Json, k: i32, buf: *mut i8) -> *mut i8 {
     }
 }
 
-unsafe fn layer_match(query: *mut u16, name: *mut i8) -> bool {
-    let mut s: [u16; 1024] = [0; 1024];
-    wide_source(&mut s, name);
-    return ((*query) == 0
-        || FindNLSStringEx(
-            null_mut::<u16>(),
-            (4194304 | 1) as u32,
-            &raw mut s as *mut u16,
-            -1i32,
-            query,
-            -1i32,
-            null_mut::<i32>(),
-            null_mut::<_nlsversioninfo>(),
-            null_mut::<c_void>(),
-            0i64,
-        ) >= 0);
+fn layer_match(query: &[u16], name: &std::ffi::CStr) -> bool {
+    let mut label = [0; 1024];
+    write_wide(&mut label, name);
+    SearchLocale::User.contains(&label, query)
 }
 
-unsafe fn layer_grid_data(h: *mut c_void, p: *mut LayerPanel, query: *mut u16) {
+unsafe fn layer_grid_data(h: *mut c_void, p: *mut LayerPanel, query: &[u16]) {
     let created: *mut Json = import_layers(plan());
     let selected0: bool = selection_count() != 0 && IsDlgButtonChecked(h, 14) != 1u32;
     let stamp: u64 = layer_style_revision(app().doc.as_ptr());
@@ -2817,7 +2805,7 @@ unsafe fn layer_grid_data(h: *mut c_void, p: *mut LayerPanel, query: *mut u16) {
                             };
                             let use_: *mut Json = get(stats, &raw mut key as *mut i8);
                             let style: *mut Json = get((*p).styles, &raw mut key as *mut i8);
-                            if !layer_match(query, name)
+                            if !layer_match(query, std::ffi::CStr::from_ptr(name))
                                 || ((selected0 as i32) != 0
                                     && num(use_, c"selected".as_ptr().cast_mut()) == 0.0)
                                 || ((flag(app().prefs.get(), c"layersUsedOnly".as_ptr().cast_mut())
@@ -2934,7 +2922,7 @@ unsafe fn layer_grid_data(h: *mut c_void, p: *mut LayerPanel, query: *mut u16) {
     }
 }
 
-unsafe fn sheet_grid_data(p: *mut LayerPanel, selection: *mut Json, query: *mut u16) {
+unsafe fn sheet_grid_data(p: *mut LayerPanel, selection: *mut Json, query: &[u16]) {
     let mut active: i32 = -1i32;
     let items: *mut Json = sheet_layer_items(&raw mut active);
     let sets: *mut Json = get(plan(), c"layerSets".as_ptr().cast_mut());
@@ -2950,7 +2938,7 @@ unsafe fn sheet_grid_data(p: *mut LayerPanel, selection: *mut Json, query: *mut 
                 if (*name) == 0 {
                     name = sheet_item_name(o);
                 }
-                if !layer_match(query, name) {
+                if !layer_match(query, std::ffi::CStr::from_ptr(name)) {
                     {
                         i += 1;
                         continue 'cycle1;
@@ -3264,9 +3252,9 @@ pub unsafe extern "C" fn refresh_layer_panel(h: *mut c_void) {
     drop((*p).rows);
     (*p).rows = node(ARRAY);
     if layout {
-        sheet_grid_data(p, keep, &raw mut query as *mut u16);
+        sheet_grid_data(p, keep, &query);
     } else {
-        layer_grid_data(h, p, &raw mut query as *mut u16);
+        layer_grid_data(h, p, &query);
     }
     let mut selected0: i32 = -1i32;
     {

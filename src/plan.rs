@@ -11450,106 +11450,76 @@ unsafe fn solar_plan(d: *mut Draw, shadows: bool) {
     owner(d, null_mut::<Json>());
 }
 
-unsafe fn window_abbr(o: *mut Json) -> *mut i8 {
-    const types: &[[*mut i8; 2]; 14] = &[
-        [c"win-fixed".as_ptr().cast_mut(), c"FX".as_ptr().cast_mut()],
-        [c"shaped".as_ptr().cast_mut(), c"FX".as_ptr().cast_mut()],
-        [
-            c"single-hung".as_ptr().cast_mut(),
-            c"SH".as_ptr().cast_mut(),
-        ],
-        [
-            c"double-hung".as_ptr().cast_mut(),
-            c"DH".as_ptr().cast_mut(),
-        ],
-        [c"casement".as_ptr().cast_mut(), c"CS".as_ptr().cast_mut()],
-        [c"awning".as_ptr().cast_mut(), c"AW".as_ptr().cast_mut()],
-        [c"hopper".as_ptr().cast_mut(), c"HP".as_ptr().cast_mut()],
-        [
-            c"win-sliding".as_ptr().cast_mut(),
-            c"SL".as_ptr().cast_mut(),
-        ],
-        [c"bay".as_ptr().cast_mut(), c"BAY".as_ptr().cast_mut()],
-        [c"box".as_ptr().cast_mut(), c"BOX".as_ptr().cast_mut()],
-        [c"bow".as_ptr().cast_mut(), c"BOW".as_ptr().cast_mut()],
-        [c"garden".as_ptr().cast_mut(), c"GDN".as_ptr().cast_mut()],
-        [
-            c"pass-through".as_ptr().cast_mut(),
-            c"PT".as_ptr().cast_mut(),
-        ],
-        [c"niche".as_ptr().cast_mut(), c"NICHE".as_ptr().cast_mut()],
-    ];
-    if !is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"window".as_ptr().cast_mut(),
-    ) {
-        return c"".as_ptr().cast_mut();
+fn window_abbr(library: PlanRef<'_>, item: PlanRef<'_>) -> &'static std::ffi::CStr {
+    if !item.is(c"kind", c"window") {
+        return c"";
     }
-    let mut def: *mut Json = definition(scene_library(), o);
-    let parts: *mut Json = property(o, c"mulled.components".as_ptr().cast_mut());
-    if count(parts) > 1 {
-        def = definition(scene_library(), at(parts, 0));
-        {
-            let mut i: i32 = 0;
-            while i < count(parts) {
-                if !is(
-                    definition(scene_library(), at(parts, i)),
-                    c"family".as_ptr().cast_mut(),
-                    text(def, c"family".as_ptr().cast_mut()),
-                ) {
-                    return c"".as_ptr().cast_mut();
-                }
-                i += 1;
-            }
+    let parts = item.field(c"mulled").field(c"components");
+    let family = |o| catalog_definition(library, o).text(c"family");
+    let key = if parts.count() > 1 {
+        let first = family(parts.at(0));
+        if !parts.children().all(|part| family(part) == first) {
+            return c"";
         }
+        first
+    } else {
+        family(item)
+    };
+    match key.to_bytes() {
+        b"win-fixed" => c"FX",
+        b"shaped" => c"FX",
+        b"single-hung" => c"SH",
+        b"double-hung" => c"DH",
+        b"casement" => c"CS",
+        b"awning" => c"AW",
+        b"hopper" => c"HP",
+        b"win-sliding" => c"SL",
+        b"bay" => c"BAY",
+        b"box" => c"BOX",
+        b"bow" => c"BOW",
+        b"garden" => c"GDN",
+        b"pass-through" => c"PT",
+        b"niche" => c"NICHE",
+        _ => c"",
     }
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[[*mut i8; 2]; 14]>() / size_of::<[*mut i8; 2]>()) as i32)) {
-            if is(def, c"family".as_ptr().cast_mut(), types[i as usize][0]) {
-                return types[i as usize][1];
-            }
-            i += 1;
-        }
-    }
-    return c"".as_ptr().cast_mut();
 }
 
-unsafe fn opening_code(d: *mut Draw, o: *mut Json, pos: V, axis: V, size: f64) {
-    let mut buf: [i8; 160] = [0; 160];
-    let mut code: [i8; 80] = [0; 80];
-    opening_size(plan(), o, &raw mut code as *mut i8);
-    let abbr: *mut i8 = window_abbr(o);
-    snprintf(
-        &raw mut buf as *mut i8,
-        size_of::<[i8; 160]>(),
-        c"%s%s%s".as_ptr().cast_mut(),
-        &raw mut code as *mut i8,
-        if (*abbr as i32) != 0 {
-            c" ".as_ptr().cast_mut()
-        } else {
-            c"".as_ptr().cast_mut()
-        },
-        abbr,
-    );
+fn opening_title(library: PlanRef<'_>, item: PlanRef<'_>, unit: i32) -> std::ffi::CString {
+    let custom = item.text(c"labelText");
+    if !custom.is_empty() {
+        return custom.into();
+    }
+    let code = opening_size_text(item, unit);
+    let abbr = window_abbr(library, item);
+    if abbr.is_empty() {
+        code
+    } else {
+        bounded_label(&[&code, c" ", abbr], 159)
+    }
+}
+
+unsafe fn opening_code(d: *mut Draw, item: PlanRef<'_>, pos: V, axis: V, size: f64) {
+    // SAFETY: the drawing owns the current plan. Keep only the resulting
+    // text across the native drawing calls.
+    let code = unsafe {
+        opening_title(
+            PlanRef::from_raw(scene_library().data),
+            item,
+            plan_units(PlanRef::from_raw(plan())),
+        )
+    };
     let mut a: f64 = atan2(axis.y, axis.x);
     if a >= 3.141592653589793f64 * 0.5f64 - 1e-06f64 {
         a -= 3.141592653589793f64;
     } else if a < (-3.141592653589793f64) * 0.5f64 - 1e-06f64 {
         a += 3.141592653589793f64;
     }
-    let code0: *mut i8 = if (*text(o, c"labelText".as_ptr().cast_mut()) as i32) != 0 {
-        text(o, c"labelText".as_ptr().cast_mut())
-    } else {
-        (&raw mut buf as *mut i8)
-    };
     note_obstacle(
         d,
         FrameLabelBox {
             center: pos,
             axis: axis,
-            half_width: paper_text_width(code0, false, false) * size * 0.53f64 + 1.5f64,
+            half_width: paper_width(&code, false, false) * size * 0.53f64 + 1.5f64,
             half_height: size * 0.67f64 + 1.5f64,
             wall: false,
         },
@@ -11557,7 +11527,7 @@ unsafe fn opening_code(d: *mut Draw, o: *mut Json, pos: V, axis: V, size: f64) {
     styled_caption(
         d,
         pos,
-        code0,
+        code.as_ptr().cast_mut(),
         px(clamp(size * tool_zoom(), 3.0f64, 512.0f64)),
         ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
         a,
@@ -11810,7 +11780,7 @@ unsafe fn opening_labels(d: *mut Draw, p: *mut Json, ops: *mut Json) {
                                 if label {
                                     opening_code(
                                         d,
-                                        part,
+                                        PlanRef::from_raw(part),
                                         add(center, mul(out, 9.0f64)),
                                         dir,
                                         5.0f64,
@@ -11838,7 +11808,7 @@ unsafe fn opening_labels(d: *mut Draw, p: *mut Json, ops: *mut Json) {
                     if label {
                         opening_code(
                             d,
-                            o,
+                            PlanRef::from_raw(o),
                             add(c, mul(normal, (side as f64) * (half + 8.0f64))),
                             axis,
                             5.5f64,

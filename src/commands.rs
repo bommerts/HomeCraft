@@ -999,12 +999,7 @@ fn action_choice(keys: ShortcutMap<'_>, action: PlanRef<'_>, label: &CStr, cmd: 
 /// Preserve the native 1024-byte search label limit, even for a malformed
 /// input whose last UTF-8 code point crosses the boundary.
 pub(crate) fn joined_label(parts: &[&CStr]) -> CString {
-    let bytes: Vec<_> = parts
-        .iter()
-        .flat_map(|s| s.to_bytes().iter().copied())
-        .take(1023)
-        .collect();
-    CString::new(bytes).unwrap_or_default()
+    bounded_label(parts, 1023)
 }
 
 unsafe fn tool_choices(query: &[u16]) -> Vec<ListChoice> {
@@ -1952,31 +1947,9 @@ unsafe fn edit_shortcut(window: DialogWindow<'_>, row: &KeyRow, item: &EditableK
 }
 
 fn key_match(fields: &[[u16; 512]; 4], query: &[u16]) -> bool {
-    let used = |s: &[u16]| s.iter().position(|&u| u == 0).unwrap_or(s.len());
-    let Ok(len) = i32::try_from(used(query)) else {
-        return false;
-    };
-    len == 0
-        || fields.iter().any(|field| {
-            let count = used(field) as i32;
-            // SAFETY: the invariant locale is terminated. Both input lengths
-            // are explicit and cover only initialized UTF-16 code units.
-            count > 0
-                && unsafe {
-                    FindNLSStringEx(
-                        wide_ptr!(""),
-                        4194304 | 1,
-                        field.as_ptr().cast_mut(),
-                        count,
-                        query.as_ptr().cast_mut(),
-                        len,
-                        null_mut(),
-                        null_mut(),
-                        null_mut(),
-                        0,
-                    )
-                } >= 0
-        })
+    fields
+        .iter()
+        .any(|f| SearchLocale::Invariant.contains(f, query))
 }
 
 unsafe fn key_row(h: *mut c_void, d: &KeyDialog) -> Option<&KeyRow> {

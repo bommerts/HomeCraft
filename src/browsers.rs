@@ -1,17 +1,116 @@
 use crate::*;
-const ROOT_IDS: [*mut i8; 2] = [c"core".as_ptr().cast_mut(), c"user".as_ptr().cast_mut()];
-const root_names: &[*mut i8; 2] = &[
-    c"Core Catalogs".as_ptr().cast_mut(),
-    c"User Catalog".as_ptr().cast_mut(),
-];
-const SOURCE_PREFIX: [*mut i8; 5] = [
-    c"obj".as_ptr().cast_mut(),
-    c"open".as_ptr().cast_mut(),
-    c"mat".as_ptr().cast_mut(),
-    c"mat".as_ptr().cast_mut(),
-    c"mat".as_ptr().cast_mut(),
-];
-fn asset_name(item: PlanRef<'_>, source: i32) -> &std::ffi::CStr {
+use std::ffi::{CStr, CString};
+
+const ROOT_NAMES: [&CStr; 2] = [c"Core Catalogs", c"User Catalog"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub(crate) enum AssetSource {
+    Object = LIB_OBJECT,
+    Style = LIB_STYLE,
+    Material = LIB_MATERIAL,
+    Custom = LIB_CUSTOM,
+    User = LIB_USER,
+}
+
+impl AssetSource {
+    const ALL: [Self; 5] = [
+        Self::Object,
+        Self::Style,
+        Self::Material,
+        Self::Custom,
+        Self::User,
+    ];
+
+    fn from_id(source: i32) -> Option<Self> {
+        match source {
+            LIB_OBJECT => Some(Self::Object),
+            LIB_STYLE => Some(Self::Style),
+            LIB_MATERIAL => Some(Self::Material),
+            LIB_CUSTOM => Some(Self::Custom),
+            LIB_USER => Some(Self::User),
+            _ => None,
+        }
+    }
+
+    fn prefix(self) -> &'static CStr {
+        match self {
+            Self::Object => c"obj",
+            Self::Style => c"open",
+            _ => c"mat",
+        }
+    }
+
+    fn kind(self, item: PlanRef<'_>) -> &'static CStr {
+        match self {
+            Self::Object => c"object",
+            Self::Style if item.is(c"kind", c"door") => c"door",
+            Self::Style if item.is(c"kind", c"window") => c"window",
+            Self::Style => c"doorway opening",
+            _ => c"material",
+        }
+    }
+
+    // Paths are stable preference keys. Presentation labels belong only
+    // in the search text and folder headings.
+    pub(crate) fn path(self, item: PlanRef<'_>) -> Option<CString> {
+        if item.is_null() {
+            return None;
+        }
+        let category = clean_category(item.text(c"category"));
+        let slash = category
+            .iter()
+            .position(|&c| c == b'/')
+            .unwrap_or(category.len());
+        let (head, tail) = category.split_at(slash);
+        let folder;
+        let mut user = matches!(self, Self::Custom | Self::User);
+        let (group, rest): (&[u8], &[u8]) = match self {
+            Self::Object => match head {
+                b"Cabinets" | b"Electrical" | b"Fireplaces" | b"Structure" | b"Mechanical"
+                | b"Stairs" => (b"Architectural", &category),
+                b"Appliances" | b"Furniture" | b"Lighting" | b"Decor" => (b"Interiors", &category),
+                b"Plumbing" => (b"Interiors/Bath and Kitchen Fixtures", tail),
+                b"Plants" | b"Outdoor" => (b"Exteriors", &category),
+                b"Shapes" => (b"Shapes", tail),
+                b"" => (b"Other", b"Other"),
+                _ => (b"Other", &category),
+            },
+            Self::Style if matches!(head, b"Windows" | b"Doors") => (b"Architectural", &category),
+            Self::Style if head == b"Openings" || item.is(c"kind", c"opening") => {
+                (b"Architectural/Doorways", tail)
+            }
+            Self::Style if item.is(c"kind", c"window") => (b"Architectural/Windows", &category),
+            Self::Style => (b"Architectural/Doors", &category),
+            _ if head == b"My Materials" => {
+                user = true;
+                (b"Materials", tail)
+            }
+            _ if user && !item.text(c"folder").is_empty() => {
+                folder = clean_category(item.text(c"folder"));
+                (b"Materials", &folder)
+            }
+            _ if !user && category.is_empty() => (b"Materials", b"Other"),
+            _ => (b"Materials", &category),
+        };
+        let mut path = if user {
+            b"user/".to_vec()
+        } else {
+            b"core/".to_vec()
+        };
+        path.extend_from_slice(group);
+        if !rest.is_empty() && !rest.starts_with(b"/") {
+            path.push(b'/');
+        }
+        path.extend_from_slice(rest);
+        if path.len() >= 1024 {
+            return None;
+        }
+        CString::new(path).ok()
+    }
+}
+
+fn asset_name(item: PlanRef<'_>, source: i32) -> &CStr {
     item.text(if source == LIB_STYLE {
         c"label"
     } else {
@@ -19,409 +118,228 @@ fn asset_name(item: PlanRef<'_>, source: i32) -> &std::ffi::CStr {
     })
 }
 
-fn asset_kind(item: PlanRef<'_>, source: i32) -> *mut i8 {
-    if source == LIB_OBJECT {
-        return c"object".as_ptr().cast_mut();
-    }
-    if source >= LIB_MATERIAL {
-        return c"material".as_ptr().cast_mut();
-    }
-    return if (item.is(c"kind", c"door") as i32) != 0 {
-        c"door".as_ptr().cast_mut()
-    } else {
-        (if (item.is(c"kind", c"window") as i32) != 0 {
-            c"window".as_ptr().cast_mut()
-        } else {
-            c"doorway opening".as_ptr().cast_mut()
-        })
-    };
-}
-
-// Paths are stored as stable keys. Keep presentation labels out of preferences.
-
-unsafe fn clean_category(mut raw: *mut i8, out: *mut i8) {
-    let mut n: usize = 0usize;
-    while ((*raw as i32) != 0 && n < 766usize) {
-        if (*raw as i32) == 47 {
-            while n != 0 && (*out.offset((n - 1usize) as isize) as i32) == 32 {
-                n -= 1;
-            }
-            if n != 0 && (*out.offset((n - 1usize) as isize) as i32) != 47 {
-                (*out.offset({
-                    let old = n;
-                    n += 1;
-                    old
-                } as isize)) = 47 as i8;
-            }
-        } else if (*raw as i32) != 32
-            || (n != 0 && (*out.offset((n - 1usize) as isize) as i32) != 47)
-        {
-            (*out.offset({
-                let old = n;
-                n += 1;
-                old
-            } as isize)) = *raw;
+fn clean_category(raw: &CStr) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &byte in raw.to_bytes() {
+        if out.len() == 766 {
+            break;
         }
-        raw = raw.add(1);
+        if byte == b'/' {
+            while out.last() == Some(&b' ') {
+                out.pop();
+            }
+        }
+        if matches!(byte, b' ' | b'/') && (out.is_empty() || out.last() == Some(&b'/')) {
+            continue;
+        }
+        out.push(byte);
     }
-    while n != 0
-        && ((*out.offset((n - 1usize) as isize) as i32) == 32
-            || (*out.offset((n - 1usize) as isize) as i32) == 47)
-    {
-        n -= 1;
+    while matches!(out.last(), Some(b' ' | b'/')) {
+        out.pop();
     }
-    (*out.offset(n as isize)) = 0 as i8;
+    out
 }
 
+fn path_term(input: &[u16]) -> Vec<u16> {
+    let mut term = Vec::with_capacity(input.len());
+    for &ch in input {
+        if ch == 47 {
+            while term.last().copied().is_some_and(wide_space) {
+                term.pop();
+            }
+        } else if wide_space(ch) && (term.is_empty() || term.last() == Some(&47)) {
+            continue;
+        }
+        term.push(ch);
+    }
+    while term.last().copied().is_some_and(wide_space) {
+        term.pop();
+    }
+    term
+}
+
+fn after_spaces(mut value: &[u16]) -> &[u16] {
+    while value.first().copied().is_some_and(wide_space) {
+        value = &value[1..];
+    }
+    value
+}
+
+struct CatalogSearch {
+    words: Vec<u16>,
+    folder: Vec<u16>,
+}
+
+impl CatalogSearch {
+    fn new(item: PlanRef<'_>, source: AssetSource, path: &CStr, unit: i32) -> Self {
+        let path = path.to_bytes();
+        let slash = path.iter().position(|&byte| byte == b'/');
+        let sub = slash.map_or(&[][..], |pos| &path[pos..]);
+        let root = ROOT_NAMES[usize::from(path.starts_with(b"user"))];
+        let mut folder = root.to_bytes().to_vec();
+        folder.extend_from_slice(&sub[..sub.len().min(4095 - folder.len())]);
+        let folder = CString::new(folder).unwrap_or_default();
+        let mut folder: Vec<_> = windows_units(&folder).collect();
+        if folder.len() >= 1536 {
+            folder.clear();
+        }
+
+        let code = if source == AssetSource::Style {
+            opening_size_text(item.field(c"defaults"), unit)
+        } else {
+            CString::default()
+        };
+        let mut text = Vec::new();
+        for (i, part) in [
+            asset_name(item, source as i32).to_bytes(),
+            slash.map_or(path, |pos| &path[pos + 1..]),
+            source.kind(item).to_bytes(),
+            item.id().to_bytes(),
+            code.as_bytes(),
+            item.text(c"collection").to_bytes(),
+            item.text(c"creator").to_bytes(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if text.len() == 4095 {
+                break;
+            }
+            if i > 0 {
+                text.push(b' ');
+            }
+            text.extend_from_slice(&part[..part.len().min(4095 - text.len())]);
+        }
+        for keyword in item.field(c"keywords").children() {
+            if text.len() + 2 >= 4096 {
+                break;
+            }
+            let word = keyword.as_text().to_bytes();
+            text.push(b' ');
+            text.extend_from_slice(&word[..word.len().min(4095 - text.len())]);
+        }
+        let text = CString::new(text).unwrap_or_default();
+        let words = windows_units(&text)
+            .map(|ch| if ch == 47 { 32 } else { ch })
+            .collect();
+        Self { words, folder }
+    }
+
+    fn matches(&self, query: &[u16]) -> bool {
+        let mut rest = wide_content(query);
+        while !rest.is_empty() {
+            if wide_space(rest[0]) || rest[0] == 59 {
+                rest = &rest[1..];
+                continue;
+            }
+            let mut path = false;
+            if rest.len() >= 4
+                && rest.iter().take(4).zip(b"path").all(|(&ch, &expected)| {
+                    ch == u16::from(expected) || ch == u16::from(expected.to_ascii_uppercase())
+                })
+            {
+                if let Some(tail) = after_spaces(&rest[4..]).strip_prefix(&[58]) {
+                    rest = after_spaces(tail);
+                    path = true;
+                }
+            }
+            let quoted = rest.first() == Some(&34);
+            if quoted {
+                rest = &rest[1..];
+            }
+            let end = rest
+                .iter()
+                .position(|&ch| {
+                    if quoted {
+                        ch == 34
+                    } else {
+                        ch == 59 || (!path && wide_space(ch))
+                    }
+                })
+                .unwrap_or(rest.len());
+            if end >= 512 {
+                return false;
+            }
+            let (term, tail) = rest.split_at(end);
+            rest = if quoted && !tail.is_empty() {
+                &tail[1..]
+            } else {
+                tail
+            };
+            let found = if path {
+                SearchLocale::Invariant.contains(&self.folder, &path_term(term))
+            } else {
+                SearchLocale::Invariant.contains(&self.words, term)
+            };
+            if !found {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+pub(crate) fn catalog_matches(
+    item: PlanRef<'_>,
+    source: AssetSource,
+    path: &CStr,
+    query: &[u16],
+    unit: i32,
+) -> bool {
+    wide_content(query).is_empty() || CatalogSearch::new(item, source, path, unit).matches(query)
+}
+
+/// # Safety
+/// Supply a readable item and 1024 writable bytes for the path.
 #[no_mangle]
-pub unsafe extern "C" fn library_path(item: *mut Json, mut source: i32, path: *mut i8) -> bool {
-    if item.is_null() || source < 0 || source > LIB_USER {
+pub unsafe extern "C" fn library_path(item: *mut Json, source: i32, path: *mut i8) -> bool {
+    let Some(source) = AssetSource::from_id(source) else {
+        return false;
+    };
+    if path.is_null() {
         return false;
     }
-    let mut cat: [i8; 768] = [0; 768];
-    let mut head: [i8; 768] = [0; 768];
-    clean_category(
-        text(item, c"category".as_ptr().cast_mut()),
-        &raw mut cat as *mut i8,
-    );
-    snprintf(
-        &raw mut head as *mut i8,
-        size_of::<[i8; 768]>(),
-        c"%s".as_ptr().cast_mut(),
-        &raw mut cat as *mut i8,
-    );
-    let slash: *mut i8 = strchr(&raw mut head as *mut i8, 47);
-    if !slash.is_null() {
-        (*slash) = 0 as i8;
+    let Some(text) = source.path(unsafe { PlanRef::from_raw(item) }) else {
+        return false;
+    };
+    let bytes = text.as_bytes_with_nul();
+    // SAFETY: construction capped the terminated label at 1024 bytes.
+    unsafe {
+        path.copy_from_nonoverlapping(bytes.as_ptr().cast(), bytes.len());
     }
-    let tail: *mut i8 = (&raw mut cat as *mut i8).offset(strlen(&raw mut head as *mut i8) as isize);
-    let mut part: *mut i8 = null_mut::<i8>();
-    let mut rest: *mut i8 = &raw mut cat as *mut i8;
-    if source == LIB_OBJECT {
-        let mut architectural: [*mut i8; 6] = [
-            c"Cabinets".as_ptr().cast_mut(),
-            c"Electrical".as_ptr().cast_mut(),
-            c"Fireplaces".as_ptr().cast_mut(),
-            c"Structure".as_ptr().cast_mut(),
-            c"Mechanical".as_ptr().cast_mut(),
-            c"Stairs".as_ptr().cast_mut(),
-        ];
-        let mut interior: [*mut i8; 4] = [
-            c"Appliances".as_ptr().cast_mut(),
-            c"Furniture".as_ptr().cast_mut(),
-            c"Lighting".as_ptr().cast_mut(),
-            c"Decor".as_ptr().cast_mut(),
-        ];
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
-                if strcmp(&raw mut head as *mut i8, architectural[i as usize]) == 0 {
-                    part = c"Architectural".as_ptr().cast_mut();
-                }
-                i += 1;
-            }
-        }
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-                if strcmp(&raw mut head as *mut i8, interior[i as usize]) == 0 {
-                    part = c"Interiors".as_ptr().cast_mut();
-                }
-                i += 1;
-            }
-        }
-        if strcmp(&raw mut head as *mut i8, c"Plumbing".as_ptr().cast_mut()) == 0 {
-            part = c"Interiors/Bath and Kitchen Fixtures".as_ptr().cast_mut();
-            rest = tail;
-        }
-        if strcmp(&raw mut head as *mut i8, c"Plants".as_ptr().cast_mut()) == 0
-            || strcmp(&raw mut head as *mut i8, c"Outdoor".as_ptr().cast_mut()) == 0
-        {
-            part = c"Exteriors".as_ptr().cast_mut();
-        }
-        if strcmp(&raw mut head as *mut i8, c"Shapes".as_ptr().cast_mut()) == 0 {
-            part = c"Shapes".as_ptr().cast_mut();
-            rest = tail;
-        }
-        if part.is_null() {
-            part = c"Other".as_ptr().cast_mut();
-            if (*rest) == 0 {
-                rest = c"Other".as_ptr().cast_mut();
-            }
-        }
-    } else if source == LIB_STYLE {
-        if strcmp(&raw mut head as *mut i8, c"Windows".as_ptr().cast_mut()) == 0
-            || strcmp(&raw mut head as *mut i8, c"Doors".as_ptr().cast_mut()) == 0
-        {
-            part = c"Architectural".as_ptr().cast_mut();
-        } else if strcmp(&raw mut head as *mut i8, c"Openings".as_ptr().cast_mut()) == 0
-            || (is(
-                item,
-                c"kind".as_ptr().cast_mut(),
-                c"opening".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-        {
-            part = c"Architectural/Doorways".as_ptr().cast_mut();
-            rest = tail;
-        } else {
-            part = if (is(
-                item,
-                c"kind".as_ptr().cast_mut(),
-                c"window".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                c"Architectural/Windows".as_ptr().cast_mut()
-            } else {
-                c"Architectural/Doors".as_ptr().cast_mut()
-            };
-        }
-    } else {
-        part = c"Materials".as_ptr().cast_mut();
-        if strcmp(
-            &raw mut head as *mut i8,
-            c"My Materials".as_ptr().cast_mut(),
-        ) == 0
-        {
-            source = LIB_USER;
-            rest = tail;
-        } else if source >= LIB_CUSTOM && (*text(item, c"folder".as_ptr().cast_mut()) as i32) != 0 {
-            clean_category(
-                text(item, c"folder".as_ptr().cast_mut()),
-                &raw mut cat as *mut i8,
-            );
-            rest = &raw mut cat as *mut i8;
-        } else if source >= LIB_CUSTOM && (*rest) == 0 {
-            rest = c"".as_ptr().cast_mut();
-        } else if (*rest) == 0 {
-            rest = c"Other".as_ptr().cast_mut();
-        }
-    }
-    let n: i32 = snprintf(
-        path,
-        1024usize,
-        c"%s/%s%s%s".as_ptr().cast_mut(),
-        ROOT_IDS[((source >= LIB_CUSTOM) as i32) as usize],
-        part,
-        if (*rest as i32) != 0 && (*rest as i32) != 47 {
-            c"/".as_ptr().cast_mut()
-        } else {
-            c"".as_ptr().cast_mut()
-        },
-        rest,
-    );
-    return n > 0 && n < 1024;
+    true
 }
 
-unsafe fn contains(s: *mut u16, word: *mut u16) -> bool {
-    return ((*word) == 0
-        || ((*s as i32) != 0
-            && FindNLSStringEx(
-                wide_ptr!(""),
-                (4194304 | 1) as u32,
-                s,
-                -1i32,
-                word,
-                -1i32,
-                null_mut::<i32>(),
-                null_mut::<_nlsversioninfo>(),
-                null_mut::<c_void>(),
-                0i64,
-            ) >= 0));
-}
-
-unsafe fn clean_path_term(term: *mut u16) {
-    let mut n: usize = 0usize;
-    {
-        let mut i: i32 = 0;
-        while (*term.offset(i as isize)) != 0 {
-            {
-                if (*term.offset(i as isize) as i32) == (47u16 as i32) {
-                    while n != 0 && iswctype(*term.offset((n - 1usize) as isize), 8u16) != 0 {
-                        n -= 1;
-                    }
-                    (*term.offset({
-                        let old = n;
-                        n += 1;
-                        old
-                    } as isize)) = 47u16;
-                } else if iswctype(*term.offset(i as isize), 8u16) == 0
-                    || (n != 0 && (*term.offset((n - 1usize) as isize) as i32) != (47u16 as i32))
-                {
-                    (*term.offset({
-                        let old = n;
-                        n += 1;
-                        old
-                    } as isize)) = *term.offset(i as isize);
-                }
-            }
-            i += 1;
-        }
-    }
-    while n != 0 && iswctype(*term.offset((n - 1usize) as isize), 8u16) != 0 {
-        n -= 1;
-    }
-    (*term.offset(n as isize)) = 0u16;
-}
-
+/// # Safety
+/// On the editor thread, supply a readable catalog item, terminated UTF-8
+/// path and terminated UTF-16 query. Null or empty queries match everything.
 #[no_mangle]
 pub unsafe extern "C" fn library_match(
     item: *mut Json,
     source: i32,
     path: *mut i8,
-    mut query: *mut u16,
+    query: *mut u16,
 ) -> bool {
-    if query.is_null() || (*query) == 0 {
+    let query = unsafe { wide_units(query) };
+    if query.is_empty() {
         return true;
     }
-    if item.is_null() || path.is_null() || source < 0 || source > LIB_USER {
+    let Some(source) = AssetSource::from_id(source) else {
+        return false;
+    };
+    if item.is_null() || path.is_null() {
         return false;
     }
-    let mut hay: [u16; 4096] = [0; 4096];
-    let mut folder: [u16; 1536] = [0; 1536];
-    let mut term: [u16; 512] = [0; 512];
-    let mut data: [i8; 4096] = [0; 4096];
-    let sub: *mut i8 = strchr(path, 47);
-    snprintf(
-        &raw mut data as *mut i8,
-        size_of::<[i8; 4096]>(),
-        c"%s%s".as_ptr().cast_mut(),
-        root_names[((strncmp(path, c"user".as_ptr().cast_mut(), 4usize) == 0) as i32) as usize],
-        if !sub.is_null() {
-            sub
-        } else {
-            c"".as_ptr().cast_mut()
-        },
-    );
-    write_wide(&mut folder, fixed_cstr(&data));
-    let mut code: [i8; 80] = [
-        0i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    if source == LIB_STYLE {
-        opening_size(
-            plan(),
-            get(item, c"defaults".as_ptr().cast_mut()),
-            &raw mut code as *mut i8,
-        );
+    // SAFETY: the original ABI lends all inputs through the synchronous search.
+    unsafe {
+        catalog_matches(
+            PlanRef::from_raw(item),
+            source,
+            CStr::from_ptr(path),
+            query,
+            plan_units(PlanRef::from_raw(plan())),
+        )
     }
-    snprintf(
-        &raw mut data as *mut i8,
-        size_of::<[i8; 4096]>(),
-        c"%s %s %s %s %s %s %s".as_ptr().cast_mut(),
-        asset_name(PlanRef::from_raw(item), source)
-            .as_ptr()
-            .cast_mut(),
-        if !sub.is_null() {
-            sub.offset(1isize)
-        } else {
-            path
-        },
-        asset_kind(PlanRef::from_raw(item), source),
-        id(item),
-        &raw mut code as *mut i8,
-        text(item, c"collection".as_ptr().cast_mut()),
-        text(item, c"creator".as_ptr().cast_mut()),
-    );
-    let keywords: *mut Json = get(item, c"keywords".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(keywords) {
-            {
-                let n: usize = strlen(&raw mut data as *mut i8);
-                if n + 2usize >= size_of::<[i8; 4096]>() {
-                    break 'cycle1;
-                }
-                snprintf(
-                    (&raw mut data as *mut i8).offset(n as isize),
-                    size_of::<[i8; 4096]>() - n,
-                    c" %s".as_ptr().cast_mut(),
-                    str(at(keywords, i)),
-                );
-            }
-            i += 1;
-        }
-    }
-    write_wide(&mut hay, fixed_cstr(&data));
-    {
-        let mut i: i32 = 0;
-        while hay[i as usize] != 0 {
-            if (hay[i as usize] as i32) == (47u16 as i32) {
-                hay[i as usize] = 32u16;
-            }
-            i += 1;
-        }
-    }
-    'cycle3: while (*query) != 0 {
-        while iswctype(*query, 8u16) != 0 || (*query as i32) == (59u16 as i32) {
-            query = query.add(1);
-        }
-        if (*query) == 0 {
-            break 'cycle3;
-        }
-        let mut folder_term: bool = false;
-        if _wcsnicmp(query, wide_ptr!("path"), 4usize) == 0 {
-            let mut q: *mut u16 = query.offset(4isize);
-            while iswctype(*q, 8u16) != 0 {
-                q = q.add(1);
-            }
-            if (*q as i32) == (58u16 as i32) {
-                folder_term = true;
-                query = q.offset(1isize);
-                while iswctype(*query, 8u16) != 0 {
-                    query = query.add(1);
-                }
-            }
-        }
-        let phrase: bool = (*query as i32) == (34u16 as i32);
-        if phrase {
-            query = query.add(1);
-        }
-        let mut n: i32 = 0;
-        while (*query as i32) != 0
-            && (if (phrase as i32) != 0 {
-                (((*query as i32) != (34u16 as i32)) as i32)
-            } else {
-                (((*query as i32) != (59u16 as i32)
-                    && ((folder_term as i32) != 0 || iswctype(*query, 8u16) == 0))
-                    as i32)
-            }) != 0
-        {
-            if (n >= ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) - 1) {
-                return false;
-            }
-            term[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = *{
-                let place = &raw mut query;
-                let old = *place;
-                *place = (*place).add(1);
-                old
-            };
-        }
-        if (phrase as i32) != 0 && (*query as i32) == (34u16 as i32) {
-            query = query.add(1);
-        }
-        term[n as usize] = 0u16;
-        if folder_term {
-            clean_path_term(&raw mut term as *mut u16);
-        }
-        if !contains(
-            if (folder_term as i32) != 0 {
-                (&raw mut folder as *mut u16)
-            } else {
-                (&raw mut hay as *mut u16)
-            },
-            &raw mut term as *mut u16,
-        ) {
-            return false;
-        }
-    }
-    return true;
 }
 
 unsafe fn replaceable(source: i32) -> i32 {
@@ -855,39 +773,177 @@ const CATALOG_ICONS: i32 = 256;
 const CATALOG_TILE: i32 = 56;
 const CATALOG_SMALL: i32 = 18;
 const CATALOG_TREE: i32 = 36;
-const CATALOG_HISTORY: i32 = 50;
-const CATALOG_TERMS: i32 = 16;
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct CatalogPane {
-    pub list: *mut c_void,
-    pub previous: *mut c_void,
-    pub forward: *mut c_void,
-    pub starred: *mut c_void,
-    pub mode: *mut c_void,
-    pub subfolders: *mut c_void,
-    pub plants: *mut c_void,
-    pub parameter: *mut c_void,
-    pub terms: *mut c_void,
-    pub split: [*mut c_void; 2],
-    pub folders_title: *mut c_void,
-    pub results_title: *mut c_void,
-    pub items: *mut Json,
-    pub terms_list: *mut Json,
-    pub history: *mut Json,
-    pub cursor: i32,
-    pub folders: bool,
-    pub results: bool,
-    pub tiles: bool,
-    pub forced: bool,
-    pub size: [f64; 3],
-    pub start_size: [f64; 3],
-    pub sizes: [i32; 3],
-    pub first: i32,
-    pub second: i32,
-    pub drag_start: i32,
-    pub drag_size: [i32; 2],
+const CATALOG_HISTORY: usize = 50;
+const CATALOG_TERMS: usize = 16;
+const PANEL_ROWS: usize = 4096;
+
+#[derive(Clone)]
+struct CatalogVisit {
+    folder: CString,
+    favorites: bool,
+    terms: Vec<CString>,
 }
+
+#[derive(Default)]
+struct CatalogNavigation {
+    terms: Vec<CString>,
+    visits: std::collections::VecDeque<CatalogVisit>,
+    cursor: Option<usize>,
+}
+
+impl CatalogNavigation {
+    fn remember(&mut self, folder: &CStr, favorites: bool) {
+        self.visits.truncate(self.cursor.map_or(0, |i| i + 1));
+        if self.visits.len() >= CATALOG_HISTORY {
+            self.visits.pop_front();
+        }
+        self.visits.push_back(CatalogVisit {
+            folder: folder.into(),
+            favorites,
+            terms: self.terms.clone(),
+        });
+        self.cursor = self.visits.len().checked_sub(1);
+    }
+
+    fn position(&self, delta: i32) -> Option<usize> {
+        let index = self.cursor?.checked_add_signed(delta as isize)?;
+        (index < self.visits.len()).then_some(index)
+    }
+
+    fn go(&mut self, delta: i32) -> Option<(CString, bool)> {
+        let index = self.position(delta)?;
+        let visit = self.visits.get(index)?;
+        self.cursor = Some(index);
+        self.terms.clone_from(&visit.terms);
+        Some((visit.folder.clone(), visit.favorites))
+    }
+
+    fn remove(&mut self, index: i32) {
+        if let Ok(i) = usize::try_from(index) {
+            if i < self.terms.len() {
+                self.terms.remove(i);
+            }
+        }
+    }
+
+    fn push(&mut self, query: &[u16]) -> bool {
+        let term = after_spaces(wide_content(query));
+        let Some(last) = term.iter().rposition(|&ch| !wide_space(ch)) else {
+            return false;
+        };
+        if last >= 511 || self.terms.len() >= CATALOG_TERMS {
+            return false;
+        }
+        let Ok(text) = CString::new(String::from_utf16_lossy(&term[..=last])) else {
+            return false;
+        };
+        if !self.terms.contains(&text) {
+            self.terms.push(text);
+        }
+        true
+    }
+
+    fn searches(&self) -> Vec<Vec<u16>> {
+        self.terms
+            .iter()
+            .map(|s| windows_units(s).collect())
+            .collect()
+    }
+}
+
+// Numeric control data identifies both a specific population of the
+// control and one row. Delayed notifications for replaced rows are stale.
+fn row_tag(generation: u32, index: usize) -> Option<i64> {
+    if index >= PANEL_ROWS {
+        return None;
+    }
+    Some((i64::from(generation) << 32) | (index as i64 + 1))
+}
+
+fn row_index(tag: i64, generation: u32, len: usize) -> Option<usize> {
+    if (tag as u64 >> 32) as u32 != generation {
+        return None;
+    }
+    let index = (tag as u32 as usize).checked_sub(1)?;
+    (index < len.min(PANEL_ROWS)).then_some(index)
+}
+
+#[derive(Clone, Copy)]
+struct CatalogDrag {
+    first: usize,
+    second: usize,
+    start: [f64; 3],
+    pixels: [i32; 3],
+    y: i32,
+}
+
+impl CatalogDrag {
+    fn begin(sid: u64, y: i32, start: [f64; 3], pixels: [i32; 3]) -> Option<Self> {
+        let mut panes = (0..3).filter(|&i| pixels[i] > 0);
+        let first = panes.nth(usize::try_from(sid).ok()?)?;
+        let second = panes.next()?;
+        Some(Self {
+            first,
+            second,
+            start,
+            pixels,
+            y,
+        })
+    }
+
+    fn move_by(self, delta: i32) -> [f64; 3] {
+        let mut size = self.start;
+        let span = f64::from(self.pixels[self.first]) + f64::from(self.pixels[self.second]);
+        if span < 120. {
+            return size;
+        }
+        let share =
+            (f64::from(self.pixels[self.first]) + f64::from(delta)).clamp(60., span - 60.) / span;
+        let total = size[self.first] + size[self.second];
+        size[self.first] = share * total;
+        size[self.second] = (1. - share) * total;
+        size
+    }
+}
+
+#[derive(Default)]
+struct CatalogPane {
+    list: *mut c_void,
+    previous: *mut c_void,
+    forward: *mut c_void,
+    starred: *mut c_void,
+    mode: *mut c_void,
+    subfolders: *mut c_void,
+    plants: *mut c_void,
+    parameter: *mut c_void,
+    terms: *mut c_void,
+    split: [*mut c_void; 2],
+    folders_title: *mut c_void,
+    results_title: *mut c_void,
+    items: RefCell<Option<Rc<[AssetEntry]>>>,
+    navigation: RefCell<CatalogNavigation>,
+    generation: Cell<u32>,
+    folders: Cell<bool>,
+    results: Cell<bool>,
+    tiles: Cell<bool>,
+    forced: Cell<bool>,
+    size: Cell<[f64; 3]>,
+    sizes: Cell<[i32; 3]>,
+    drag: Cell<Option<CatalogDrag>>,
+}
+
+impl CatalogPane {
+    fn term_count(&self) -> i32 {
+        self.navigation.borrow().terms.len() as i32
+    }
+    fn count(&self) -> usize {
+        self.items.borrow().as_ref().map_or(0, |v| v.len())
+    }
+    fn can_go(&self, delta: i32) -> bool {
+        self.navigation.borrow().position(delta).is_some()
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct CatalogImages {
@@ -946,13 +1002,14 @@ struct Browser {
     pub filter_path: [i8; 1024],
     pub active_item: [i8; 512],
     pub query: [u16; 512],
-    pub rows: *mut Json,
+    rows: Option<json::Owned>,
+    tree_generation: u32,
     pub handles: Vec<*mut c_void>,
     pub ticket: u64,
     pub model: SpecPreview,
     pub map: MaterialMap,
     pub strip: *mut FinishStrip,
-    pub catalog: *mut CatalogPane,
+    catalog: Option<Rc<CatalogPane>>,
     pub pictures: CatalogImages,
     pub child_list: *mut c_void,
     pub value: *mut c_void,
@@ -1022,6 +1079,7 @@ impl Default for Browser {
             active_item: [0; 512],
             query: [0; 512],
             rows: Default::default(),
+            tree_generation: 0,
             handles: Default::default(),
             ticket: Default::default(),
             model: Default::default(),
@@ -1093,9 +1151,7 @@ impl Drop for Browser {
             drop(self.walk);
             preview_dispose(&mut self.model);
             free_material_map(&mut self.map);
-            drop(self.rows);
             drop(self.fields);
-            catalog_dispose(self);
             for images in self.pictures.images.into_iter().chain([self.child_icons]) {
                 if !images.is_null() {
                     ImageList_Destroy(images);
@@ -1220,45 +1276,226 @@ fn has_preview(p: i32) -> bool {
     return (asset_panel(p) as i32) != 0 || (doc_panel(p) as i32) != 0 || p == P_PROPERTIES;
 }
 
-unsafe fn asset_collection(source: i32) -> *mut Json {
-    'cases1: {
+#[derive(Clone, Copy)]
+struct Catalogs<'a> {
+    library: PlanRef<'a>,
+    plan: PlanRef<'a>,
+    user: PlanRef<'a>,
+    favorites: PlanRef<'a>,
+}
+
+impl<'a> Catalogs<'a> {
+    fn collection(self, source: AssetSource) -> PlanRef<'a> {
         match source {
-            LIB_OBJECT => {
-                return get(scene_library().data, c"items".as_ptr().cast_mut());
-            }
-            LIB_STYLE => {
-                return get(scene_library().data, c"styles".as_ptr().cast_mut());
-            }
-            LIB_MATERIAL => {
-                return get(scene_library().data, c"materials".as_ptr().cast_mut());
-            }
-            LIB_CUSTOM => {
-                return get(plan(), c"customMaterials".as_ptr().cast_mut());
-            }
-            LIB_USER => {
-                return get(app().catalog.get(), c"customMaterials".as_ptr().cast_mut());
-            }
-            _ => {}
+            AssetSource::Object => self.library.field(c"items"),
+            AssetSource::Style => self.library.field(c"styles"),
+            AssetSource::Material => self.library.field(c"materials"),
+            AssetSource::Custom => self.plan.field(c"customMaterials"),
+            AssetSource::User => self.user.field(c"customMaterials"),
         }
     }
-    return null_mut::<Json>();
+
+    fn resolve(self, row: PlanRef<'_>) -> PlanRef<'a> {
+        let Some(source) = AssetSource::from_id(row.num(c"source") as i32) else {
+            return PlanRef::empty();
+        };
+        let index = row.field(c"objectIndex");
+        self.lookup(
+            source,
+            (!index.is_null()).then(|| index.scalar_number() as i32),
+            row.text(c"ref"),
+        )
+    }
+
+    fn lookup(self, source: AssetSource, index: Option<i32>, key: &CStr) -> PlanRef<'a> {
+        let items = self.collection(source);
+        if let (AssetSource::Object, Some(index)) = (source, index) {
+            let candidate = items.at(index);
+            if candidate.is(c"id", key) {
+                return candidate;
+            }
+        }
+        if items.kind() == OBJECT {
+            items.field(key)
+        } else {
+            items.find_id(key)
+        }
+    }
+
+    // Build the rows before calling Windows. An edit or a filter change
+    // during insertion cannot free a label, category, or preference we use.
+    fn rows(self, filter: Option<AssetFilter<'_>>) -> Vec<AssetEntry> {
+        let mut result = Vec::new();
+        let custom = self.collection(AssetSource::Custom);
+        let unit = plan_units(self.plan);
+        for source in AssetSource::ALL {
+            if filter.as_ref().is_some_and(|f| !f.includes(source)) {
+                continue;
+            }
+            for (index, item) in self.collection(source).children().enumerate() {
+                if result.len() >= PANEL_ROWS {
+                    return result;
+                }
+                let id = item.id();
+                if id.is_empty()
+                    || (matches!(source, AssetSource::Material | AssetSource::User)
+                        && !custom.find_id(id).is_null())
+                {
+                    continue;
+                }
+                let Some(path) = source.path(item) else {
+                    continue;
+                };
+                if filter.is_none() && source.prefix().count_bytes() + 1 + id.count_bytes() >= 1024
+                {
+                    continue;
+                }
+                let key = joined_label(&[source.prefix(), c":", id]);
+                let mut starred = false;
+                if let Some(f) = &filter {
+                    starred = includes_key(self.favorites, &key);
+                    if f.favorites && !starred {
+                        continue;
+                    }
+                    if let Some(uses) = f.uses {
+                        let entry = uses.find_id(id);
+                        if entry.num(c"uses") == 0.
+                            && !entry.flag(c"assigned")
+                            && !entry.flag(c"linked")
+                        {
+                            continue;
+                        }
+                    }
+                    if !in_folder(&path, f.folder, f.deep || !f.query.is_empty())
+                        || !catalog_matches(item, source, &path, f.query, unit)
+                    {
+                        continue;
+                    }
+                }
+                let name = asset_name(item, source as i32);
+                let title = if filter.is_some() {
+                    joined_label(&[if starred { c"* " } else { c"" }, name])
+                } else {
+                    name.into()
+                };
+                result.push(AssetEntry {
+                    cached: Default::default(),
+                    source,
+                    index,
+                    key,
+                    id: id.into(),
+                    path,
+                    title,
+                    note: if filter.is_some() {
+                        item.text(c"note").into()
+                    } else {
+                        CString::default()
+                    },
+                });
+            }
+        }
+        result
+    }
+}
+
+struct AssetEntry {
+    source: AssetSource,
+    index: usize,
+    key: CString,
+    id: CString,
+    path: CString,
+    title: CString,
+    note: CString,
+    cached: std::cell::OnceCell<Rc<json::Owned>>,
+}
+
+impl AssetEntry {
+    fn annotate(&self, mut row: PlanEdit<'_>) {
+        row.set_number(c"source", self.source as i32 as f64);
+        row.set_text(c"ref", &self.id);
+        row.set_text(c"path", &self.path);
+        if !self.note.is_empty() {
+            row.set_text(c"hint", &self.note);
+        }
+    }
+
+    fn record(&self) -> Rc<json::Owned> {
+        self.cached
+            .get_or_init(|| {
+                let mut item = json::Owned::empty_object();
+                let mut row = item.edit();
+                row.set_text(c"id", &self.key);
+                row.set_number(c"type", f64::from(NODE_ASSET));
+                row.set_text(c"label", &self.title);
+                if self.source == AssetSource::Object {
+                    row.set_number(c"objectIndex", self.index as f64);
+                }
+                self.annotate(row);
+                Rc::new(item)
+            })
+            .clone()
+    }
+}
+
+struct AssetFilter<'a> {
+    panel: i32,
+    folder: &'a CStr,
+    deep: bool,
+    query: &'a [u16],
+    favorites: bool,
+    uses: Option<PlanRef<'a>>,
+}
+
+impl AssetFilter<'_> {
+    fn includes(&self, source: AssetSource) -> bool {
+        match self.panel {
+            P_MATERIALS => !matches!(source, AssetSource::Object | AssetSource::Style),
+            P_LIBRARY => source == AssetSource::Object,
+            P_OPENINGS => source == AssetSource::Style,
+            _ => true,
+        }
+    }
+}
+
+fn in_folder(path: &CStr, folder: &CStr, deep: bool) -> bool {
+    if folder.is_empty() {
+        return true;
+    }
+    path.to_bytes()
+        .strip_prefix(folder.to_bytes())
+        .is_some_and(|tail| tail.is_empty() || (tail.starts_with(b"/") && deep))
+}
+
+fn includes_key(list: PlanRef<'_>, key: &CStr) -> bool {
+    list.children().any(|item| item.as_text() == key)
+}
+
+/// # Safety
+/// Read the current editor catalogs without dispatching or changing them.
+/// Only owned values or opaque identities may leave the read.
+unsafe fn read_catalogs<T>(read: impl for<'a> FnOnce(Catalogs<'a>) -> T) -> T {
+    // SAFETY: the scope keeps all borrowed fields within this call.
+    unsafe {
+        read(Catalogs {
+            library: PlanRef::from_raw(scene_library().data),
+            plan: PlanRef::from_raw(plan()),
+            user: PlanRef::from_raw(app().catalog.get()),
+            favorites: PlanRef::from_raw(app().prefs.get())
+                .field(c"libraryBrowser")
+                .field(c"favorites"),
+        })
+    }
+}
+
+unsafe fn asset_collection(source: i32) -> *mut Json {
+    let Some(source) = AssetSource::from_id(source) else {
+        return null_mut();
+    };
+    unsafe { read_catalogs(|data| data.collection(source).as_ptr().cast_mut()) }
 }
 
 unsafe fn asset_of(row: *mut Json) -> *mut Json {
-    let source: i32 = num(row, c"source".as_ptr().cast_mut()) as i32;
-    let a: *mut Json = asset_collection(source);
-    let key: *mut i8 = text(row, c"ref".as_ptr().cast_mut());
-    if source == LIB_OBJECT && !get(row, c"objectIndex".as_ptr().cast_mut()).is_null() {
-        let item: *mut Json = at(a, num(row, c"objectIndex".as_ptr().cast_mut()) as i32);
-        if is(item, c"id".as_ptr().cast_mut(), key) {
-            return item;
-        }
-    }
-    return if !a.is_null() && (*a).kind == OBJECT {
-        get(a, key)
-    } else {
-        find_id(a, key)
-    };
+    unsafe { read_catalogs(|data| data.resolve(PlanRef::from_raw(row)).as_ptr().cast_mut()) }
 }
 
 unsafe fn recent_finish(mut index: i32) -> *mut Json {
@@ -1553,126 +1790,205 @@ unsafe fn update_strip(b: *mut Browser, force: bool) {
     }
 }
 
+// Resolve control data against the current row collection. A selected
+// row is copied before a command can open a menu or replace the collection.
+#[derive(Default)]
+struct RowSnapshot(Option<Rc<json::Owned>>);
+
+impl RowSnapshot {
+    fn copy(row: PlanRef<'_>) -> Self {
+        Self(row.duplicate().map(Rc::new))
+    }
+    fn raw(&self) -> *mut Json {
+        self.0
+            .as_ref()
+            .map_or(null_mut(), |r| r.view().as_ptr().cast_mut())
+    }
+}
+
+impl Browser {
+    fn rows_view(&self) -> PlanRef<'_> {
+        self.rows
+            .as_ref()
+            .map_or(PlanRef::empty(), json::Owned::view)
+    }
+
+    fn tagged_index(&self, tag: i64) -> Option<usize> {
+        row_index(tag, self.tree_generation, self.rows_view().count() as usize)
+    }
+
+    fn tagged_row(&self, tag: i64) -> PlanRef<'_> {
+        self.tagged_index(tag)
+            .map_or(PlanRef::empty(), |i| self.rows_view().at(i as i32))
+    }
+
+    fn catalog_list(&self) -> *mut c_void {
+        self.catalog.as_ref().map_or(null_mut(), |c| c.list)
+    }
+
+    fn start_rows(&mut self) {
+        self.tree_generation = self.tree_generation.wrapping_add(1);
+        self.rows = Some(json::Owned::empty_array());
+        self.handles.clear();
+    }
+
+    fn append_row(&mut self, kind: i32, key: &CStr, label: &CStr) -> Option<(usize, i64)> {
+        let rows = self.rows.as_mut()?;
+        let index = usize::try_from(rows.view().count()).ok()?;
+        let tag = row_tag(self.tree_generation, index)?;
+        let mut table = rows.edit();
+        let mut row = table.append_object();
+        row.set_number(c"index", index as f64);
+        row.set_number(c"type", f64::from(kind));
+        row.set_text(c"id", key);
+        row.set_text(c"label", label);
+        Some((index, tag))
+    }
+}
+
 unsafe fn row_of(b: *mut Browser, h: *mut c_void) -> *mut Json {
     if h.is_null() {
-        return null_mut::<Json>();
+        return null_mut();
     }
-    let mut tv: tagTVITEMW = tagTVITEMW {
-        mask: 4u32,
+    let mut tv = tagTVITEMW {
+        mask: 4,
         hItem: h,
         ..Default::default()
     };
-    return (if (SendMessageW((*b).tree, (4352 + 62) as u32, 0u64, &raw mut tv as i64) as i32) != 0 {
-        at((*b).rows, (tv.lParam as i32) - 1)
-    } else {
-        null_mut::<Json>()
-    });
+    // SAFETY: the control fills the local structure synchronously. Resolve
+    // against the active generation only after the message has returned.
+    unsafe {
+        if SendMessageW((*b).tree, 4352 + 62, 0, &raw mut tv as i64) == 0 {
+            return null_mut();
+        }
+        (*b).tagged_row(tv.lParam).as_ptr().cast_mut()
+    }
 }
 
-unsafe fn current_row(b: *mut Browser) -> *mut Json {
-    if !(*b).catalog.is_null() {
-        let list: *mut c_void = (*(*b).catalog).list;
-        let index: i32 = (SendMessageW(
-            list,
-            (4096 + 12) as u32,
-            -1i32 as u64,
-            (((((((2u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-                as i32) as u32) as i64),
-        ) as i32);
-        let mut item: tagLVITEMW = tagLVITEMW {
-            mask: 4u32,
-            iItem: index,
-            ..Default::default()
-        };
-        if index >= 0
-            && (SendMessageW(list, (4096 + 75) as u32, 0u64, &raw mut item as i64) as i32) != 0
-        {
-            return at((*(*b).catalog).items, (item.lParam as i32) - 1);
+unsafe fn current_row(b: *mut Browser) -> RowSnapshot {
+    // SAFETY: the callback pins the panel through all control messages.
+    unsafe {
+        if let Some(c) = (*b).catalog.clone() {
+            let i = SendMessageW(c.list, 4096 + 12, u64::MAX, 2) as i32;
+            if i >= 0 {
+                return catalog_row(&c, i);
+            }
         }
+        let item = SendMessageW((*b).tree, 4352 + 10, 9, 0) as *mut c_void;
+        RowSnapshot::copy(PlanRef::from_raw(row_of(b, item)))
     }
-    return row_of(
-        b,
-        (SendMessageW(
-            (*b).tree,
-            (4352 + 10) as u32,
-            9u64,
-            (null_mut::<c_void>() as i64),
-        ) as *mut c_void),
-    );
 }
 
 unsafe fn handle_of(b: *mut Browser, row: *mut Json) -> *mut c_void {
-    let n: i32 = num(row, c"index".as_ptr().cast_mut()) as i32;
     if row.is_null() {
-        null_mut()
-    } else {
-        (*b).handle(n)
+        return null_mut();
+    }
+    let row = unsafe { PlanRef::from_raw(row) };
+    let index = row.number(c"index", -1.) as i32;
+    let state = unsafe { &*b };
+    if state.rows_view().at(index).id() != row.id() {
+        return null_mut();
+    }
+    state.handle(index)
+}
+
+unsafe fn add_tree_row(
+    b: *mut Browser,
+    parent: *mut c_void,
+    kind: i32,
+    key: &CStr,
+    label: &CStr,
+) -> *mut Json {
+    // SAFETY: the panel owns this row table. Release the mutable borrow
+    // before sending TVM_INSERTITEM, which may request an icon immediately.
+    let Some((index, tag)) = (unsafe { (*b).append_row(kind, key, label) }) else {
+        return null_mut();
+    };
+    let mut title = [0; 1024];
+    write_wide(&mut title, label);
+    // SAFETY: zero is valid for this Windows union. Only fields selected
+    // by the item mask are read, and the text is copied by the control.
+    let handle = unsafe {
+        let mut t = zeroed::<tagTVINSERTSTRUCTW>();
+        t.hParent = parent;
+        t.hInsertAfter = -65534isize as *mut c_void;
+        let item = &mut t.anon.item;
+        item.mask = 1 | 4;
+        if !(*b).strip.is_null() || ((*b).catalog.is_none() && !(*b).pictures.images[0].is_null()) {
+            item.mask |= 2 | 32;
+            item.iImage = if kind == NODE_ASSET { -1 } else { -2 };
+            item.iSelectedImage = item.iImage;
+        }
+        item.pszText = title.as_mut_ptr();
+        item.lParam = tag;
+        SendMessageW((*b).tree, 4352 + 50, 0, &raw mut t as i64) as *mut c_void
+    };
+    // SAFETY: do not return a pointer to the old collection if the
+    // insertion caused a complete repopulation.
+    unsafe {
+        if (*b).tagged_index(tag) != Some(index) {
+            return null_mut();
+        }
+        (*b).store_handle(index, handle);
+        (*b).tagged_row(tag).as_ptr().cast_mut()
     }
 }
 
 unsafe fn new_row(
     b: *mut Browser,
     parent: *mut Json,
-    type_: i32,
+    kind: i32,
     key: *mut i8,
     label: *mut i8,
 ) -> *mut Json {
-    let n: i32 = count((*b).rows);
-    if !(0..4096).contains(&n) {
-        return null_mut();
-    }
-    let r: *mut Json = push((*b).rows, node(OBJECT));
-    setnum(r, c"index".as_ptr().cast_mut(), n as f64);
-    setnum(r, c"type".as_ptr().cast_mut(), type_ as f64);
-    setstr(r, c"id".as_ptr().cast_mut(), key);
-    setstr(r, c"label".as_ptr().cast_mut(), label);
-    let mut title: [u16; 1024] = [0; 1024];
-    wide_source(&mut title, label);
-    let mut t: tagTVINSERTSTRUCTW = zeroed::<tagTVINSERTSTRUCTW>();
-    t.hParent = if !parent.is_null() {
-        handle_of(b, parent)
+    // SAFETY: these legacy labels are borrowed only to make independent
+    // copies, since a notification may change the owning preferences.
+    let key = if key.is_null() {
+        CString::default()
     } else {
-        ((-65536i32 as u64) as *mut c_void)
+        unsafe { CStr::from_ptr(key) }.to_owned()
     };
-    t.hInsertAfter = (-65534i32 as u64) as *mut c_void;
-    t.anon.item.mask = (1 | 4) as u32;
-    if !(*b).strip.is_null() || ((*b).catalog.is_null() && !(*b).pictures.images[0].is_null()) {
-        t.anon.item.mask |= (2 | 32) as u32;
-        t.anon.item.iImage = {
-            let value = if type_ == NODE_ASSET {
-                (-1i32)
-            } else {
-                (-2i32)
-            };
-            t.anon.item.iSelectedImage = value;
-            value
+    let label = if label.is_null() {
+        CString::default()
+    } else {
+        unsafe { CStr::from_ptr(label) }.to_owned()
+    };
+    unsafe {
+        let handle = if parent.is_null() {
+            -65536isize as *mut c_void
+        } else {
+            handle_of(b, parent)
         };
+        add_tree_row(b, handle, kind, &key, &label)
     }
-    t.anon.item.pszText = &raw mut title as *mut u16;
-    t.anon.item.lParam = (n + 1) as i64;
-    let handle = SendMessageW((*b).tree, 4352 + 50, 0, &raw mut t as i64) as *mut c_void;
-    (*b).store_handle(n as usize, handle);
-    return r;
+}
+
+fn label_matches(query: &[u16], label: &CStr, extra: &CStr) -> bool {
+    if wide_content(query).is_empty() {
+        return true;
+    }
+    let mut buf = [0; 1400];
+    [label, extra].into_iter().any(|value| {
+        write_wide(&mut buf, value);
+        SearchLocale::Invariant.contains(&buf, query)
+    })
 }
 
 unsafe fn match_label(b: *mut Browser, label: *mut i8, extra: *mut i8) -> bool {
-    if (*(&raw mut (*b).query as *mut u16)) == 0 {
-        return true;
-    }
-    let mut buf: [u16; 1400] = [0; 1400];
-    wide_source(&mut buf, label);
-    if contains(&raw mut buf as *mut u16, &raw mut (*b).query as *mut u16) {
-        return true;
-    }
-    wide_source(
-        &mut buf,
-        if !extra.is_null() {
-            extra
+    // SAFETY: the panel and native labels are borrowed only during search.
+    unsafe {
+        let label = if label.is_null() {
+            c""
         } else {
-            c"".as_ptr().cast_mut()
-        },
-    );
-    return contains(&raw mut buf as *mut u16, &raw mut (*b).query as *mut u16);
+            CStr::from_ptr(label)
+        };
+        let extra = if extra.is_null() {
+            c""
+        } else {
+            CStr::from_ptr(extra)
+        };
+        label_matches(&(*b).query, label, extra)
+    }
 }
 
 unsafe fn group_row(
@@ -1682,7 +1998,11 @@ unsafe fn group_row(
     label: *mut i8,
     expanded: bool,
 ) -> *mut Json {
-    let mut row: *mut Json = find_id((*b).rows, key);
+    let mut row: *mut Json = (*b)
+        .rows_view()
+        .find_id(CStr::from_ptr(key))
+        .as_ptr()
+        .cast_mut();
     if !row.is_null() {
         return row;
     }
@@ -1724,16 +2044,7 @@ unsafe fn command_row(
 }
 
 unsafe fn member(a: *mut Json, key: *mut i8) -> bool {
-    {
-        let mut i: i32 = 0;
-        while i < count(a) {
-            if strcmp(str(at(a, i)), key) == 0 {
-                return true;
-            }
-            i += 1;
-        }
-    }
-    return false;
+    !key.is_null() && unsafe { includes_key(PlanRef::from_raw(a), CStr::from_ptr(key)) }
 }
 
 unsafe fn fav_items() -> *mut Json {
@@ -1776,125 +2087,278 @@ unsafe fn favorite(b: *mut Browser, r: *mut Json) {
     populate(b);
 }
 
-unsafe fn asset_folder(b: *mut Browser, path: *mut i8) -> *mut Json {
-    let mut part: [i8; 1024] = [0; 1024];
-    let len: usize = strlen(path);
-    if len == 0 || len >= size_of::<[i8; 1024]>() {
-        return null_mut::<Json>();
-    }
-    let mut g: *mut Json = null_mut::<Json>();
-    let mut offset: usize = 0usize;
-    {
-        let mut i: usize = 0usize;
-        'cycle1: while i <= len {
-            if (*path.offset(i as isize)) == 0 || (*path.offset(i as isize) as i32) == 47 {
-                memcpy(
-                    (&raw mut part as *mut i8) as *mut c_void,
-                    path as *mut c_void,
-                    i,
-                );
-                part[i as usize] = 0 as i8;
-                if ((*b).index == P_LIBRARY || (*b).index == P_OPENINGS)
-                    && (offset == 0 || (offset == 5usize && (*path.offset(i as isize) as i32) != 0))
-                {
-                    offset = i + 1usize;
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let name: *mut i8 = if offset != 0 {
-                    (&raw mut part as *mut i8).offset(offset as isize)
-                } else {
-                    root_names[((strcmp(&raw mut part as *mut i8, c"user".as_ptr().cast_mut()) == 0)
-                        as i32) as usize]
-                };
-                let doors: bool = (*b).index == P_OPENINGS
-                    && (strcmp(name, c"Doors".as_ptr().cast_mut()) == 0
-                        || strcmp(name, c"Windows".as_ptr().cast_mut()) == 0
-                        || strcmp(name, c"Hinged".as_ptr().cast_mut()) == 0
-                        || strcmp(name, c"Hung & Fixed".as_ptr().cast_mut()) == 0);
-                g = group_row(
-                    b,
-                    g,
-                    &raw mut part as *mut i8,
-                    name,
-                    offset == 0
-                        || (*(&raw mut (*b).query as *mut u16) as i32) != 0
-                        || ((*b).favorites as i32) != 0
-                        || (doors as i32) != 0
-                        || ((*(&raw mut (*b).filter_path as *mut i8) as i32) != 0
-                            && strncmp(
-                                &raw mut (*b).filter_path as *mut i8,
-                                &raw mut part as *mut i8,
-                                i,
-                            ) == 0),
-                );
-                if g.is_null() {
-                    return null_mut::<Json>();
-                }
-                offset = i + 1usize;
-            }
-            i += 1;
-        }
-    }
-    return g;
+struct CatalogFolder {
+    key: CString,
+    label: CString,
+    expanded: bool,
+    count: usize,
 }
 
-unsafe fn folder_order(key: *mut i8) -> i32 {
-    let mut order: [*mut i8; 10] = [
-        c"core".as_ptr().cast_mut(),
-        c"user".as_ptr().cast_mut(),
-        c"core/Architectural".as_ptr().cast_mut(),
-        c"core/Interiors".as_ptr().cast_mut(),
-        c"core/Exteriors".as_ptr().cast_mut(),
-        c"core/Materials".as_ptr().cast_mut(),
-        c"core/Shapes".as_ptr().cast_mut(),
-        c"core/Architectural/Doors".as_ptr().cast_mut(),
-        c"core/Architectural/Windows".as_ptr().cast_mut(),
-        c"core/Architectural/Doorways".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 10]>() / size_of::<*mut i8>()) as i32)) {
-            if strcmp(order[i as usize], key) == 0 {
-                return i;
-            }
-            i += 1;
-        }
+enum CatalogNode {
+    Folder(CatalogFolder),
+    Asset(usize),
+}
+
+#[derive(Default)]
+struct CatalogTree {
+    positions: std::collections::HashMap<CString, usize>,
+    nodes: Vec<(Option<usize>, CatalogNode)>,
+}
+
+struct TreeOptions<'a> {
+    panel: i32,
+    folder: &'a CStr,
+    query: bool,
+    favorites: bool,
+    saved: Option<PlanRef<'a>>,
+}
+
+impl TreeOptions<'_> {
+    fn compact(&self) -> bool {
+        matches!(self.panel, P_OPENINGS | P_LIBRARY)
     }
-    return ((size_of::<[*mut i8; 10]>() / size_of::<*mut i8>()) as i32);
+
+    fn expanded(&self, path: &CStr, name: &CStr, root: bool) -> bool {
+        if let Some(saved) = self.saved {
+            return if saved.is_null() {
+                matches!(
+                    path.to_bytes(),
+                    b"core" | b"core/Architectural" | b"core/Interiors"
+                )
+            } else {
+                includes_key(saved, path)
+            };
+        }
+        root || self.query
+            || self.favorites
+            || (self.panel == P_OPENINGS
+                && matches!(
+                    name.to_bytes(),
+                    b"Doors" | b"Windows" | b"Hinged" | b"Hung & Fixed"
+                ))
+            || self.folder.to_bytes().starts_with(path.to_bytes())
+    }
+}
+
+impl CatalogTree {
+    // Work out the parents and counts in memory. Populating the controls
+    // then requires no queries for parent handles or borrowed editor data.
+    fn folder(&mut self, path: &CStr, view: &TreeOptions<'_>) -> Option<usize> {
+        if let Some(&index) = self.positions.get(path) {
+            return Some(index);
+        }
+        let bytes = path.to_bytes();
+        let mut parent = None;
+        let mut offset = 0;
+        for segment in bytes.split(|&c| c == b'/') {
+            let first = offset;
+            let end = first + segment.len();
+            offset = end + 1;
+            if segment.is_empty()
+                || (view.compact() && (first == 0 || (first == 5 && end != bytes.len())))
+            {
+                continue;
+            }
+            let key = CString::new(&bytes[..end]).ok()?;
+            if let Some(&index) = self.positions.get(&key) {
+                parent = Some(index);
+                continue;
+            }
+            if self.nodes.len() >= PANEL_ROWS {
+                return None;
+            }
+            let label = if first == 0 {
+                ROOT_NAMES[usize::from(segment == b"user")].into()
+            } else {
+                CString::new(segment).ok()?
+            };
+            let expanded = view.expanded(&key, &label, first == 0);
+            let index = self.nodes.len();
+            self.positions.insert(key.clone(), index);
+            self.nodes.push((
+                parent,
+                CatalogNode::Folder(CatalogFolder {
+                    key,
+                    label,
+                    expanded,
+                    count: 0,
+                }),
+            ));
+            parent = Some(index);
+        }
+        parent
+    }
+
+    fn build(entries: &mut Vec<AssetEntry>, view: TreeOptions<'_>) -> Self {
+        let mut tree = Self::default();
+        let separate_list = view.saved.is_some();
+        if separate_list || (view.folder.is_empty() && !view.compact()) {
+            tree.folder(c"core", &view);
+            if separate_list || matches!(view.panel, P_BROWSER | P_MATERIALS) {
+                tree.folder(c"user", &view);
+            }
+        }
+        let mut index = 0;
+        entries.retain(|entry| {
+            let parent = if view.compact() && view.query {
+                None
+            } else {
+                tree.folder(&entry.path, &view)
+            };
+            if separate_list {
+                if parent.is_none() {
+                    return false;
+                }
+                let mut folder = parent;
+                while let Some(i) = folder {
+                    let (next, node) = &mut tree.nodes[i];
+                    if let CatalogNode::Folder(item) = node {
+                        item.count += 1;
+                    }
+                    folder = *next;
+                }
+            } else {
+                if tree.nodes.len() >= PANEL_ROWS {
+                    return false;
+                }
+                tree.nodes.push((parent, CatalogNode::Asset(index)));
+            }
+            index += 1;
+            true
+        });
+        tree
+    }
+}
+
+fn folder_order(key: &CStr) -> usize {
+    const ORDER: [&CStr; 10] = [
+        c"core",
+        c"user",
+        c"core/Architectural",
+        c"core/Interiors",
+        c"core/Exteriors",
+        c"core/Materials",
+        c"core/Shapes",
+        c"core/Architectural/Doors",
+        c"core/Architectural/Windows",
+        c"core/Architectural/Doorways",
+    ];
+    ORDER
+        .iter()
+        .position(|&folder| folder == key)
+        .unwrap_or(ORDER.len())
+}
+
+fn compare_tree_rows(
+    panel: i32,
+    a: PlanRef<'_>,
+    b: PlanRef<'_>,
+    catalogs: Catalogs<'_>,
+) -> std::cmp::Ordering {
+    let kind = a.num(c"type") as i32;
+    kind.cmp(&(b.num(c"type") as i32))
+        .then_with(|| match kind {
+            NODE_FOLDER => folder_order(a.id()).cmp(&folder_order(b.id())),
+            NODE_ASSET if panel == P_OPENINGS => catalogs
+                .resolve(a)
+                .num(c"order")
+                .partial_cmp(&catalogs.resolve(b).num(c"order"))
+                .unwrap_or(std::cmp::Ordering::Equal),
+            _ => std::cmp::Ordering::Equal,
+        })
+        .then_with(|| name_order(a.text(c"label"), b.text(c"label")))
 }
 
 unsafe extern "C" fn compare_assets(left: i64, right: i64, data: i64) -> i32 {
     let Some(owner) = registered_panel(data as u64) else {
         return 0;
     };
-    let b = owner.state.as_ptr();
-    let a: *mut Json = at((*b).rows, (left as i32) - 1);
-    let c: *mut Json = at((*b).rows, (right as i32) - 1);
-    let ta: i32 = num(a, c"type".as_ptr().cast_mut()) as i32;
-    let tc: i32 = num(c, c"type".as_ptr().cast_mut()) as i32;
-    if ta != tc {
-        return ta - tc;
+    // SAFETY: the registered panel pins the table. This comparator does
+    // not send messages or mutate the editor while reading the two rows.
+    unsafe {
+        let panel = &*owner.state.as_ptr();
+        let (a, b) = (panel.tagged_row(left), panel.tagged_row(right));
+        if a.is_null() || b.is_null() {
+            return 0;
+        }
+        read_catalogs(|catalogs| compare_tree_rows(panel.index, a, b, catalogs)) as i32
     }
-    if ta == NODE_FOLDER {
-        let order: i32 = folder_order(id(a)) - folder_order(id(c));
-        if order != 0 {
-            return order;
+}
+
+unsafe fn publish_tree(
+    b: *mut Browser,
+    tree: CatalogTree,
+    entries: &[AssetEntry],
+    separate_list: bool,
+) {
+    let generation = unsafe { (*b).tree_generation };
+    let compact = unsafe { matches!((*b).index, P_LIBRARY | P_OPENINGS) };
+    let mut sort = Vec::new();
+    if compact {
+        sort.push(-65536isize as *mut c_void);
+    }
+    for (index, (parent, node)) in tree.nodes.into_iter().enumerate() {
+        // SAFETY: the parent always precedes the child. Only a handle, not
+        // a reference to the table, is passed across control callbacks.
+        let parent = parent.map_or(-65536isize as *mut c_void, |i| unsafe {
+            (*b).handle(i as i32)
+        });
+        match node {
+            CatalogNode::Folder(folder) => {
+                let title = if separate_list {
+                    let count = CString::new(format!(" ({})", folder.count)).unwrap_or_default();
+                    bounded_label(&[&folder.label, &count], 1099)
+                } else {
+                    folder.label.clone()
+                };
+                // SAFETY: labels are owned here. add_tree_row validates
+                // the generation on return, before the row is edited.
+                unsafe {
+                    let r = add_tree_row(b, parent, NODE_FOLDER, &folder.key, &title);
+                    if r.is_null() {
+                        return;
+                    }
+                    let mut row = PlanEdit::from_raw(r);
+                    row.set_flag(c"expanded", folder.expanded);
+                    if separate_list {
+                        row.set_text(c"label", &folder.label);
+                        row.set_number(c"count", folder.count as f64);
+                    }
+                    if compact || separate_list {
+                        sort.push((*b).handle(index as i32));
+                    }
+                }
+            }
+            CatalogNode::Asset(i) => {
+                let Some(entry) = entries.get(i) else {
+                    return;
+                };
+                // SAFETY: take a short edit of the newly inserted row.
+                unsafe {
+                    let r = add_tree_row(b, parent, NODE_ASSET, &entry.key, &entry.title);
+                    if r.is_null() {
+                        return;
+                    }
+                    entry.annotate(PlanEdit::from_raw(r));
+                }
+            }
         }
     }
-    if (*b).index == P_OPENINGS && ta == NODE_ASSET {
-        let delta: f64 = num(asset_of(a), c"order".as_ptr().cast_mut())
-            - num(asset_of(c), c"order".as_ptr().cast_mut());
-        if delta != 0.0 {
-            return if delta < 0.0f64 { (-1i32) } else { 1 };
+    for parent in sort {
+        // SAFETY: TVM_SORTCHILDRENCB only borrows the sort descriptor
+        // during the synchronous call. The callback uses an opaque ticket.
+        unsafe {
+            if (*b).tree_generation != generation {
+                return;
+            }
+            let mut request = tagTVSORTCB {
+                hParent: parent,
+                lpfnCompare: Some(compare_assets),
+                lParam: (*b).ticket as i64,
+            };
+            SendMessageW((*b).tree, 4352 + 21, 0, &raw mut request as i64);
         }
     }
-    return _stricmp(
-        text(a, c"label".as_ptr().cast_mut()),
-        text(c, c"label".as_ptr().cast_mut()),
-    );
 }
 
 unsafe fn catalog_stamp(b: *mut Browser) -> u64 {
@@ -1907,193 +2371,76 @@ unsafe fn catalog_stamp(b: *mut Browser) -> u64 {
 }
 
 unsafe fn catalog_rows(b: *mut Browser) {
-    (*b).catalog_stamp = catalog_stamp(b);
-    if !(*b).catalog.is_null() {
-        catalog_collect(b);
-        return;
-    }
-    let p: i32 = (*b).index;
-    let f: *mut FinishStrip = (*b).strip;
-    if !f.is_null()
-        && ((*f).used as i32) != 0
-        && ((*f).uses.is_null() || (*f).revision != (*b).revision)
-    {
-        drop((*f).uses);
-        (*f).uses = used_materials(plan());
-        (*f).revision = (*b).revision;
-    }
-    let compact: bool = p == P_OPENINGS || p == P_LIBRARY;
-    if (*(&raw mut (*b).filter_path as *mut i8)) == 0 && !compact {
-        asset_folder(b, c"core".as_ptr().cast_mut());
-        if p == P_BROWSER || p == P_MATERIALS {
-            asset_folder(b, c"user".as_ptr().cast_mut());
+    // SAFETY: populate marks this panel as filling. No control messages are
+    // sent until all source data and active filters have been copied.
+    let (mut entries, tree, pane) = unsafe {
+        (*b).catalog_stamp = catalog_stamp(b);
+        let pane = (*b).catalog.clone();
+        if let Some(c) = &pane {
+            (*b).pictures.pending = 0;
+            KillTimer((*b).host, 3);
+            c.invalidate();
+            c.items.take();
+            SendMessageW(c.list, 4096 + 9, 0, 0);
         }
-    }
-    let fav: *mut Json = fav_items();
-    {
-        let mut source: i32 = 0;
-        'cycle1: while source <= LIB_USER {
-            {
-                if (p == P_MATERIALS && source < LIB_MATERIAL)
-                    || (p == P_LIBRARY && source != LIB_OBJECT)
-                    || (p == P_OPENINGS && source != LIB_STYLE)
-                {
-                    {
-                        source += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let a: *mut Json = asset_collection(source);
-                {
-                    let mut i: i32 = 0;
-                    'cycle2: while i < count(a) {
-                        {
-                            let item: *mut Json = at(a, i);
-                            let mut path: [i8; 1024] = [0; 1024];
-                            let mut key: [i8; 1024] = [0; 1024];
-                            if !f.is_null() && ((*f).used as i32) != 0 {
-                                let entry: *mut Json = find_id((*f).uses, id(item));
-                                if num(entry, c"uses".as_ptr().cast_mut()) == 0.0
-                                    && !flag(entry, c"assigned".as_ptr().cast_mut())
-                                    && !flag(entry, c"linked".as_ptr().cast_mut())
-                                {
-                                    {
-                                        i += 1;
-                                        continue 'cycle2;
-                                    }
-                                }
-                            }
-                            if (*id(item)) == 0
-                                || !library_path(item, source, &raw mut path as *mut i8)
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if (source == LIB_MATERIAL || source == LIB_USER)
-                                && !find_id(asset_collection(LIB_CUSTOM), id(item)).is_null()
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if (*(&raw mut (*b).filter_path as *mut i8)) != 0 {
-                                let n: usize = strlen(&raw mut (*b).filter_path as *mut i8);
-                                if strncmp(
-                                    &raw mut path as *mut i8,
-                                    &raw mut (*b).filter_path as *mut i8,
-                                    n,
-                                ) != 0
-                                    || ((path[n as usize] as i32) != 0
-                                        && ((path[n as usize] as i32) != 47
-                                            || (!(*b).deep
-                                                && (*(&raw mut (*b).query as *mut u16)) == 0)))
-                                {
-                                    {
-                                        i += 1;
-                                        continue 'cycle2;
-                                    }
-                                }
-                            }
-                            snprintf(
-                                &raw mut key as *mut i8,
-                                size_of::<[i8; 1024]>(),
-                                c"%s:%s".as_ptr().cast_mut(),
-                                SOURCE_PREFIX[source as usize],
-                                id(item),
-                            );
-                            let starred: bool = member(fav, &raw mut key as *mut i8);
-                            if (((*b).favorites as i32) != 0 && !starred)
-                                || !library_match(
-                                    item,
-                                    source,
-                                    &raw mut path as *mut i8,
-                                    &raw mut (*b).query as *mut u16,
-                                )
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let g: *mut Json = (if (compact as i32) != 0
-                                && (*(&raw mut (*b).query as *mut u16) as i32) != 0
-                            {
-                                null_mut::<Json>()
-                            } else {
-                                asset_folder(b, &raw mut path as *mut i8)
-                            });
-                            let mut label: [i8; 1024] = [0; 1024];
-                            snprintf(
-                                &raw mut label as *mut i8,
-                                size_of::<[i8; 1024]>(),
-                                c"%s%s".as_ptr().cast_mut(),
-                                if (starred as i32) != 0 {
-                                    c"* ".as_ptr().cast_mut()
-                                } else {
-                                    c"".as_ptr().cast_mut()
-                                },
-                                asset_name(PlanRef::from_raw(item), source)
-                                    .as_ptr()
-                                    .cast_mut(),
-                            );
-                            let r: *mut Json = new_row(
-                                b,
-                                g,
-                                NODE_ASSET,
-                                &raw mut key as *mut i8,
-                                &raw mut label as *mut i8,
-                            );
-                            if r.is_null() {
-                                break 'cycle2;
-                            }
-                            setnum(r, c"source".as_ptr().cast_mut(), source as f64);
-                            setstr(r, c"ref".as_ptr().cast_mut(), id(item));
-                            setstr(r, c"path".as_ptr().cast_mut(), &raw mut path as *mut i8);
-                            if (*text(item, c"note".as_ptr().cast_mut())) != 0 {
-                                setstr(
-                                    r,
-                                    c"hint".as_ptr().cast_mut(),
-                                    text(item, c"note".as_ptr().cast_mut()),
-                                );
-                            }
-                        }
-                        i += 1;
-                    }
-                }
+        let strip = (*b).strip;
+        let uses = if !strip.is_null() && (*strip).used {
+            if (*strip).uses.is_null() || (*strip).revision != (*b).revision {
+                drop((*strip).uses);
+                (*strip).uses = used_materials(plan());
+                (*strip).revision = (*b).revision;
             }
-            source += 1;
-        }
-    }
-    if compact {
-        let mut roots: tagTVSORTCB = tagTVSORTCB {
-            hParent: (-65536i32 as u64) as *mut c_void,
-            lpfnCompare: Some(compare_assets),
-            lParam: (*b).ticket as i64,
+            Some(PlanRef::from_raw((*strip).uses))
+        } else {
+            None
         };
-        (SendMessageW((*b).tree, (4352 + 21) as u32, 0u64, &raw mut roots as i64) as i32);
+        let saved = pane
+            .as_ref()
+            .map(|_| PlanRef::from_raw(catalog_prefs()).field(c"expanded"));
+        let panel = &*b;
+        let folder = fixed_cstr(&panel.filter_path);
+        let query = wide_content(&panel.query);
+        let filter = pane.is_none().then_some(AssetFilter {
+            panel: panel.index,
+            folder,
+            deep: panel.deep,
+            query,
+            favorites: panel.favorites,
+            uses,
+        });
+        let mut entries = read_catalogs(|catalogs| catalogs.rows(filter));
+        let tree = CatalogTree::build(
+            &mut entries,
+            TreeOptions {
+                panel: panel.index,
+                folder,
+                query: !query.is_empty(),
+                favorites: panel.favorites,
+                saved,
+            },
+        );
+        (entries, tree, pane)
+    };
+    // SAFETY: the active panel remains pinned by its callback.
+    unsafe {
+        publish_tree(b, tree, &entries, pane.is_some());
     }
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < count((*b).rows) {
+    if let Some(c) = pane {
+        entries.sort_by(catalog_order);
+        c.items.replace(Some(entries.into()));
+        // SAFETY: only the selected folder is accessed after publication.
+        unsafe {
+            if (*b)
+                .rows_view()
+                .find_id(fixed_cstr(&(*b).filter_path))
+                .is_null()
             {
-                let r: *mut Json = at((*b).rows, i);
-                if num(r, c"type".as_ptr().cast_mut()) != (NODE_FOLDER as f64) {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                let mut sort: tagTVSORTCB = tagTVSORTCB {
-                    hParent: handle_of(b, r),
-                    lpfnCompare: Some(compare_assets),
-                    lParam: (*b).ticket as i64,
-                };
-                (SendMessageW((*b).tree, (4352 + 21) as u32, 0u64, &raw mut sort as i64) as i32);
+                (*b).filter_path[0] = 0;
+                c.forced.set(false);
             }
-            i += 1;
+            if c.navigation.borrow().visits.is_empty() {
+                catalog_remember(b);
+            }
         }
     }
 }
@@ -4021,7 +4368,7 @@ unsafe fn apply_tool_choice(key: *mut i8, value: *mut i8) -> bool {
 }
 
 unsafe fn property_apply(b: *mut Browser) {
-    let m: *mut Json = property_item(b, current_row(b));
+    let m: *mut Json = property_item(b, current_row(b).raw());
     if m.is_null() || ((*b).filling as i32) != 0 || IsWindowEnabled((*b).use_) == 0 {
         return;
     }
@@ -4131,7 +4478,7 @@ unsafe fn property_apply(b: *mut Browser) {
             (*b).info,
             wide_ptr!("This setting does not fit. Check the dimensions and try again."),
         );
-        property_focus(b, property_item(b, current_row(b)));
+        property_focus(b, property_item(b, current_row(b).raw()));
     } else {
         SetFocus((*b).tree);
     }
@@ -5532,7 +5879,7 @@ unsafe fn draw_cost(b: *mut Browser, draw: *mut tagNMTVCUSTOMDRAW) -> i64 {
     if (*d).dwDrawStage == 1u32 {
         return 32i64;
     }
-    let row: *mut Json = at((*b).rows, ((*d).lItemlParam as i32) - 1);
+    let row = (*b).tagged_row((*d).lItemlParam).as_ptr().cast_mut();
     if get(row, c"share".as_ptr().cast_mut()).is_null() {
         return 0i64;
     }
@@ -6534,124 +6881,202 @@ unsafe fn catalog_prefs() -> *mut Json {
     };
 }
 
-unsafe fn catalog_save_view(b: *mut Browser) {
-    let c: *mut CatalogPane = (*b).catalog;
-    let prefs: *mut Json = catalog_prefs();
-    let panes: *mut Json = put(prefs, c"panels".as_ptr().cast_mut(), node(OBJECT));
-    setstr(
-        prefs,
-        c"mode".as_ptr().cast_mut(),
-        if ((*c).tiles as i32) != 0 {
-            c"tiles".as_ptr().cast_mut()
+fn catalog_settings(panel: &mut Browser, prefs: PlanRef<'_>) -> CatalogPane {
+    let panels = prefs.field(c"panels");
+    let sizes = prefs.field(c"sizes");
+    panel.deep = prefs.option(c"subfolders", panel.deep);
+    panel.show_preview = panels.option(c"preview", panel.show_preview);
+    panel.show_details = panels.option(c"details", panel.show_details);
+    panel.filter_path = fixed_text(prefs.text(c"folder"));
+    let folders = panels.option(c"folders", true);
+    let results = (!panel.show_preview && !folders) || panels.option(c"results", true);
+    let size = std::array::from_fn(|i| {
+        let value = sizes.at(i as i32).as_number(0.);
+        if value > 0.05 && value < 100. {
+            value
         } else {
-            c"list".as_ptr().cast_mut()
-        },
-    );
-    setbool(prefs, c"subfolders".as_ptr().cast_mut(), (*b).deep);
-    setstr(
-        prefs,
-        c"folder".as_ptr().cast_mut(),
-        &raw mut (*b).filter_path as *mut i8,
-    );
-    setbool(panes, c"folders".as_ptr().cast_mut(), (*c).folders);
-    setbool(panes, c"results".as_ptr().cast_mut(), (*c).results);
-    setbool(panes, c"preview".as_ptr().cast_mut(), (*b).show_preview);
-    setbool(panes, c"details".as_ptr().cast_mut(), (*b).show_details);
-    let sizes: *mut Json = put(prefs, c"sizes".as_ptr().cast_mut(), node(ARRAY));
-    {
-        let mut i: i32 = 0;
-        while i < 3 {
-            push_number(sizes, (*c).size[i as usize]);
-            i += 1;
+            [1., 1.6, 0.9][i]
         }
+    });
+    CatalogPane {
+        folders: Cell::new(folders),
+        results: Cell::new(results),
+        tiles: Cell::new(!prefs.is(c"mode", c"list")),
+        size: Cell::new(size),
+        ..CatalogPane::default()
     }
-    SetTimer(app().main.get(), 8u64, 300u32, None);
+}
+
+fn save_settings(panel: &Browser, mut prefs: PlanEdit<'_>) {
+    let Some(c) = &panel.catalog else {
+        return;
+    };
+    prefs.replace_object(c"panels");
+    prefs.set_text(c"mode", if c.tiles.get() { c"tiles" } else { c"list" });
+    prefs.set_flag(c"subfolders", panel.deep);
+    prefs.set_text(c"folder", fixed_cstr(&panel.filter_path));
+    let mut panes = prefs.field(c"panels");
+    panes.set_flag(c"folders", c.folders.get());
+    panes.set_flag(c"results", c.results.get());
+    panes.set_flag(c"preview", panel.show_preview);
+    panes.set_flag(c"details", panel.show_details);
+    prefs.set_numbers(c"sizes", &c.size.get());
+}
+
+unsafe fn catalog_save_view(b: *mut Browser) {
+    // SAFETY: the editor owns the preferences. Borrow them only during
+    // the synchronous update and end that borrow before scheduling a save.
+    unsafe {
+        save_settings(&*b, PlanEdit::from_raw(catalog_prefs()));
+        SetTimer(app().main.get(), 8, 300, None);
+    }
+}
+
+struct PaneLayout {
+    offsets: [i32; 3],
+    sizes: [i32; 3],
+    splitters: [Option<i32>; 2],
+}
+
+impl PaneLayout {
+    const GAP: i32 = 5;
+
+    fn calculate(mut top: i32, bottom: i32, mut enabled: [bool; 3], weights: [f64; 3]) -> Self {
+        let space = (bottom - top).max(1);
+        let mut n = enabled.iter().filter(|&&on| on).count() as i32;
+        if space < n * 72 && enabled[2] && n > 1 {
+            enabled[2] = false;
+            n -= 1;
+        }
+        if space < n * 65 && enabled[0] && n > 1 {
+            enabled[0] = false;
+            n -= 1;
+        }
+        if n == 0 {
+            enabled[1] = true;
+            n = 1;
+        }
+        let mut remaining = space - (n - 1) * Self::GAP;
+        let mut total: f64 = weights
+            .iter()
+            .zip(enabled)
+            .filter_map(|(&weight, enabled)| enabled.then_some(weight))
+            .sum();
+        let mut layout = Self {
+            offsets: [0; 3],
+            sizes: [0; 3],
+            splitters: [None; 2],
+        };
+        let mut parts = n;
+        for (i, on) in enabled.into_iter().enumerate() {
+            if !on {
+                continue;
+            }
+            if parts != n {
+                layout.splitters[(n - parts - 1) as usize] = Some(top);
+                top += Self::GAP;
+            }
+            let size = if parts == 1 {
+                remaining
+            } else {
+                let target = (f64::from(remaining) * weights[i] / total).round() as i32;
+                target.max(60).min(remaining - 60 * (parts - 1))
+            };
+            layout.offsets[i] = top;
+            layout.sizes[i] = size;
+            remaining -= size;
+            parts -= 1;
+            total -= weights[i];
+            top += size;
+        }
+        layout
+    }
 }
 
 unsafe fn catalog_save_expansion(b: *mut Browser) {
-    let expanded: *mut Json = put(
-        catalog_prefs(),
-        c"expanded".as_ptr().cast_mut(),
-        node(ARRAY),
-    );
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count((*b).rows) {
-            {
-                let folder: *mut Json = at((*b).rows, i);
-                if count(expanded) >= 256 {
-                    break 'cycle1;
-                }
-                if ((SendMessageW((*b).tree, (4352 + 39) as u32, (*b).handle(i) as u64, 32i64)
-                    as u32)
-                    & 32u32)
-                    != 0
-                {
-                    push(expanded, string_value(id(folder)));
-                }
+    // SAFETY: copy the keys and handles before asking the control for its
+    // state. Do not retain a preferences pointer across a callback.
+    let (tree, generation, folders) = unsafe {
+        let panel = &*b;
+        let folders: Vec<_> = panel
+            .rows_view()
+            .children()
+            .enumerate()
+            .map(|(i, row)| (panel.handle(i as i32), row.id().to_owned()))
+            .collect();
+        (panel.tree, panel.tree_generation, folders)
+    };
+    let mut open = Vec::new();
+    for (handle, key) in folders {
+        // SAFETY: TVM_GETITEMSTATE consumes only scalar values.
+        if unsafe { SendMessageW(tree, 4352 + 39, handle as u64, 32) } & 32 != 0 {
+            open.push(key);
+            if open.len() == 256 {
+                break;
             }
-            i += 1;
         }
     }
-    SetTimer(app().main.get(), 8u64, 300u32, None);
+    // SAFETY: revalidate the table before committing the independent keys.
+    unsafe {
+        if (*b).tree_generation != generation {
+            return;
+        }
+        let expanded = put(
+            catalog_prefs(),
+            c"expanded".as_ptr().cast_mut(),
+            node(ARRAY),
+        );
+        for key in open {
+            push(expanded, string_value(key.as_ptr().cast_mut()));
+        }
+        SetTimer(app().main.get(), 8, 300, None);
+    }
 }
 
 unsafe fn catalog_remember(b: *mut Browser) {
-    let c: *mut CatalogPane = (*b).catalog;
-    let h: *mut Json = (*c).history;
-    while count(h) > (*c).cursor + 1 {
-        remove_at(h, count(h) - 1);
+    // SAFETY: the short borrow ends before the next control update.
+    let panel = unsafe { &*b };
+    if let Some(c) = &panel.catalog {
+        c.navigation
+            .borrow_mut()
+            .remember(fixed_cstr(&panel.filter_path), panel.favorites);
     }
-    if count(h) >= CATALOG_HISTORY {
-        remove_at(h, 0);
-    }
-    let state: *mut Json = push(h, node(OBJECT));
-    setstr(
-        state,
-        c"folder".as_ptr().cast_mut(),
-        &raw mut (*b).filter_path as *mut i8,
-    );
-    setbool(state, c"favorites".as_ptr().cast_mut(), (*b).favorites);
-    put(state, c"terms".as_ptr().cast_mut(), copy((*c).terms_list));
-    (*c).cursor = count(h) - 1;
 }
 
 unsafe fn catalog_navigate(b: *mut Browser) {
-    catalog_remember(b);
-    catalog_save_view(b);
-    catalog_results(b);
+    unsafe {
+        catalog_remember(b);
+        catalog_save_view(b);
+        catalog_results(b);
+    }
 }
 
 unsafe fn catalog_go(b: *mut Browser, delta: i32) {
-    let c: *mut CatalogPane = (*b).catalog;
-    let state: *mut Json = at((*c).history, (*c).cursor + delta);
-    if state.is_null() {
-        return;
+    // SAFETY: the callback owns a live panel. No navigation borrow spans
+    // the update of the tree or the result list.
+    unsafe {
+        let Some(c) = (*b).catalog.clone() else {
+            return;
+        };
+        let Some((folder, favorites)) = c.navigation.borrow_mut().go(delta) else {
+            return;
+        };
+        c.forced.set(false);
+        (*b).filter_path = fixed_text(&folder);
+        (*b).favorites = favorites;
+        (*b).selected[0] = 0;
+        catalog_save_view(b);
+        catalog_results(b);
     }
-    (*c).cursor += delta;
-    (*c).forced = false;
-    snprintf(
-        &raw mut (*b).filter_path as *mut i8,
-        size_of::<[i8; 1024]>(),
-        c"%s".as_ptr().cast_mut(),
-        text(state, c"folder".as_ptr().cast_mut()),
-    );
-    (*b).favorites = flag(state, c"favorites".as_ptr().cast_mut());
-    drop((*c).terms_list);
-    (*c).terms_list = copy(get(state, c"terms".as_ptr().cast_mut()));
-    (*b).selected[0] = 0 as i8;
-    catalog_save_view(b);
-    catalog_results(b);
 }
 
-fn catalog_order(a: PlanRef<'_>, b: PlanRef<'_>) -> std::cmp::Ordering {
+fn catalog_order(a: &AssetEntry, b: &AssetEntry) -> std::cmp::Ordering {
     let mut x = [0u16; 1024];
     let mut y = [0u16; 1024];
-    // SAFETY: wide writes at most the supplied capacity, ending with zero.
-    // CompareStringEx borrows the two completed labels for this call.
+    write_wide(&mut x, &a.title);
+    write_wide(&mut y, &b.title);
+    // SAFETY: CompareStringEx borrows both terminated labels for this call.
     let n = unsafe {
-        write_wide(&mut x, a.text(c"label"));
-        write_wide(&mut y, b.text(c"label"));
         CompareStringEx(
             null_mut(),
             1,
@@ -6665,711 +7090,410 @@ fn catalog_order(a: PlanRef<'_>, b: PlanRef<'_>) -> std::cmp::Ordering {
         )
     };
     match n {
-        0 | 2 => a.id().cmp(b.id()),
+        0 | 2 => a.key.cmp(&b.key),
         _ => n.cmp(&2),
     }
 }
 
-unsafe fn catalog_collect(b: *mut Browser) {
-    let c: *mut CatalogPane = (*b).catalog;
-    (*b).pictures.pending = 0;
-    KillTimer((*b).host, 3u64);
-    (SendMessageW((*c).list, (4096 + 9) as u32, 0u64, 0i64) as i32);
-    drop((*c).items);
-    (*c).items = node(ARRAY);
-    asset_folder(b, c"core".as_ptr().cast_mut());
-    asset_folder(b, c"user".as_ptr().cast_mut());
-    let saved: *mut Json = get(catalog_prefs(), c"expanded".as_ptr().cast_mut());
-    {
-        let mut source: i32 = 0;
-        while source <= LIB_USER {
-            {
-                let items: *mut Json = asset_collection(source);
-                {
-                    let mut i: i32 = 0;
-                    'cycle2: while i < count(items) {
-                        {
-                            let o: *mut Json = at(items, i);
-                            let mut path: [i8; 1024] = [0; 1024];
-                            let mut key: [i8; 1024] = [0; 1024];
-                            if (*id(o)) == 0 || !library_path(o, source, &raw mut path as *mut i8) {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if (source == LIB_MATERIAL || source == LIB_USER)
-                                && !find_id(asset_collection(LIB_CUSTOM), id(o)).is_null()
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if count((*c).items) >= 4096 {
-                                break 'cycle2;
-                            }
-                            if (snprintf(
-                                &raw mut key as *mut i8,
-                                size_of::<[i8; 1024]>(),
-                                c"%s:%s".as_ptr().cast_mut(),
-                                SOURCE_PREFIX[source as usize],
-                                id(o),
-                            ) >= (size_of::<[i8; 1024]>() as i32))
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let g: *mut Json = asset_folder(b, &raw mut path as *mut i8);
-                            if g.is_null() {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let r: *mut Json = push((*c).items, node(OBJECT));
-                            setstr(r, c"id".as_ptr().cast_mut(), &raw mut key as *mut i8);
-                            setnum(r, c"type".as_ptr().cast_mut(), NODE_ASSET as f64);
-                            setnum(r, c"source".as_ptr().cast_mut(), source as f64);
-                            setstr(r, c"ref".as_ptr().cast_mut(), id(o));
-                            if source == LIB_OBJECT {
-                                setnum(r, c"objectIndex".as_ptr().cast_mut(), i as f64);
-                            }
-                            setstr(r, c"path".as_ptr().cast_mut(), &raw mut path as *mut i8);
-                            setstr(
-                                r,
-                                c"label".as_ptr().cast_mut(),
-                                asset_name(PlanRef::from_raw(o), source).as_ptr().cast_mut(),
-                            );
-                            {
-                                let mut item: *mut c_void = handle_of(b, g);
-                                while !item.is_null() {
-                                    {
-                                        let folder: *mut Json = row_of(b, item);
-                                        if !folder.is_null() {
-                                            setnum(
-                                                folder,
-                                                c"count".as_ptr().cast_mut(),
-                                                num(folder, c"count".as_ptr().cast_mut()) + 1.0f64,
-                                            );
-                                        }
-                                    }
-                                    item = SendMessageW(
-                                        (*b).tree,
-                                        (4352 + 10) as u32,
-                                        3u64,
-                                        item as i64,
-                                    ) as *mut c_void;
-                                }
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            source += 1;
+fn asset_size(plan: PlanRef<'_>, item: PlanRef<'_>, source: AssetSource) -> CString {
+    let dimensions = match source {
+        AssetSource::Style => item.field(c"defaults"),
+        AssetSource::Object => item,
+        _ => {
+            let texture = item.text(c"texture");
+            return bounded_label(
+                &[if texture.is_empty() {
+                    item.text(c"color")
+                } else {
+                    texture
+                }],
+                255,
+            );
         }
-    }
-    if count((*c).items) > 1 {
-        PlanEdit::from_raw((*c).items).sort_rows(catalog_order);
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count((*b).rows) {
-            {
-                let r: *mut Json = at((*b).rows, i);
-                let path: *mut i8 = id(r);
-                let open: bool = (if !saved.is_null() {
-                    (member(saved, path) as i32)
-                } else {
-                    ((strcmp(path, c"core".as_ptr().cast_mut()) == 0
-                        || strcmp(path, c"core/Architectural".as_ptr().cast_mut()) == 0
-                        || strcmp(path, c"core/Interiors".as_ptr().cast_mut()) == 0)
-                        as i32)
-                }) != 0;
-                setbool(r, c"expanded".as_ptr().cast_mut(), open);
-                let mut sort: tagTVSORTCB = tagTVSORTCB {
-                    hParent: (*b).handle(i),
-                    lpfnCompare: Some(compare_assets),
-                    lParam: (*b).ticket as i64,
-                };
-                (SendMessageW((*b).tree, (4352 + 21) as u32, 0u64, &raw mut sort as i64) as i32);
-                let mut title: [u16; 1024] = [0; 1024];
-                let mut line: [u16; 1100] = [0; 1100];
-                write_wide(&mut title, PlanRef::from_raw(r).text(c"label"));
-                swprintf(
-                    &raw mut line as *mut u16,
-                    (((size_of::<[u16; 1100]>() / size_of::<u16>()) as i32) as usize),
-                    wide_ptr!("%ls (%d)"),
-                    &raw mut title as *mut u16,
-                    num(r, c"count".as_ptr().cast_mut()) as i32,
-                );
-                let mut item: tagTVITEMW = tagTVITEMW {
-                    mask: 1u32,
-                    hItem: (*b).handle(i),
-                    pszText: &raw mut line as *mut u16,
-                    ..Default::default()
-                };
-                (SendMessageW((*b).tree, (4352 + 63) as u32, 0u64, &raw mut item as i64) as i32);
+    };
+    let width = plan_length_text(plan, dimensions.num(c"width"));
+    let height = plan_length_text(plan, dimensions.num(c"height"));
+    let size = if source == AssetSource::Object {
+        let depth = plan_length_text(plan, dimensions.num(c"depth"));
+        format!("{width} x {depth} x {height}")
+    } else {
+        format!("{width} x {height}")
+    };
+    CString::new(size).unwrap_or_default()
+}
+
+fn catalog_result_details(
+    plan: PlanRef<'_>,
+    row: PlanRef<'_>,
+    item: PlanRef<'_>,
+    replace: bool,
+) -> CString {
+    let Some(source) = AssetSource::from_id(row.num(c"source") as i32) else {
+        return CString::default();
+    };
+    let size = bounded_label(&[&asset_size(plan, item, source)], 236);
+    let kind = match source {
+        AssetSource::Object => c"Library Object",
+        AssetSource::Style if item.is(c"kind", c"door") => c"Door",
+        AssetSource::Style if item.is(c"kind", c"window") => c"Window",
+        AssetSource::Style => c"Doorway",
+        _ => c"Material",
+    };
+    let info = match source {
+        AssetSource::Object => {
+            let mount = match item.text(c"mount").to_bytes() {
+                b"wall" => "Wall mounted",
+                b"ceiling" => "Ceiling mounted",
+                _ => "On the floor",
+            };
+            let height = item.num(c"elevation");
+            if height == 0. {
+                CString::new(mount)
+            } else {
+                CString::new(format!(
+                    "{mount}    Elevation {}",
+                    plan_length_text(plan, height)
+                ))
             }
-            i += 1;
+            .unwrap_or_default()
         }
-    }
-    if (*(&raw mut (*b).filter_path as *mut i8) as i32) != 0
-        && find_id((*b).rows, &raw mut (*b).filter_path as *mut i8).is_null()
-    {
-        (*b).filter_path[0] = 0 as i8;
-        (*c).forced = false;
-    }
-    if count((*c).history) == 0 {
-        catalog_remember(b);
-    }
-}
-
-fn asset_type_text(o: PlanRef<'_>, source: i32) -> *mut i8 {
-    return if source == LIB_OBJECT {
-        c"Library Object".as_ptr().cast_mut()
-    } else {
-        (if source >= LIB_MATERIAL {
-            c"Material".as_ptr().cast_mut()
-        } else {
-            (if (o.is(c"kind", c"door") as i32) != 0 {
-                c"Door".as_ptr().cast_mut()
+        AssetSource::Style => {
+            let sill = item.field(c"defaults").num(c"sill");
+            let note = item.text(c"note");
+            let height = if sill != 0. {
+                CString::new(format!("Floor to bottom {}", plan_length_text(plan, sill)))
+                    .unwrap_or_default()
             } else {
-                (if (o.is(c"kind", c"window") as i32) != 0 {
-                    c"Window".as_ptr().cast_mut()
-                } else {
-                    c"Doorway".as_ptr().cast_mut()
-                })
-            })
-        })
+                CString::default()
+            };
+            bounded_label(
+                &[
+                    &height,
+                    if sill != 0. && !note.is_empty() {
+                        c"    "
+                    } else {
+                        c""
+                    },
+                    note,
+                ],
+                319,
+            )
+        }
+        _ => bounded_label(&[item.text(c"color")], 319),
     };
+    let path = row.text(c"path").to_bytes();
+    let root = ROOT_NAMES[usize::from(path.starts_with(b"user"))];
+    let suffix = path.splitn(2, |&c| c == b'/').nth(1);
+    let tail = CString::new(suffix.unwrap_or_default()).unwrap_or_default();
+    bounded_label(
+        &[
+            asset_name(item, source as i32),
+            if replace {
+                c"    Replace selection"
+            } else {
+                c""
+            },
+            c"\r\n",
+            kind,
+            c"    ",
+            &size,
+            if info.is_empty() { c"" } else { c"    " },
+            &info,
+            c"\r\n",
+            root,
+            if suffix.is_some() { c" / " } else { c"" },
+            &tail,
+        ],
+        2047,
+    )
 }
 
-unsafe fn asset_size(out: *mut i8, item: *mut Json, source: i32) {
-    if source >= LIB_MATERIAL {
-        snprintf(
-            out,
-            256usize,
-            c"%s".as_ptr().cast_mut(),
-            if (*text(item, c"texture".as_ptr().cast_mut()) as i32) != 0 {
-                text(item, c"texture".as_ptr().cast_mut())
-            } else {
-                text(item, c"color".as_ptr().cast_mut())
-            },
-        );
-        return;
-    }
-    let d: *mut Json = if source == LIB_STYLE {
-        get(item, c"defaults".as_ptr().cast_mut())
-    } else {
-        item
-    };
-    let mut w: [i8; 64] = [0; 64];
-    let mut h: [i8; 64] = [0; 64];
-    let mut depth: [i8; 64] = [0; 64];
-    plan_length(
-        &raw mut w as *mut i8,
-        num(d, c"width".as_ptr().cast_mut()),
-        plan(),
-    );
-    plan_length(
-        &raw mut h as *mut i8,
-        num(d, c"height".as_ptr().cast_mut()),
-        plan(),
-    );
-    plan_length(
-        &raw mut depth as *mut i8,
-        num(d, c"depth".as_ptr().cast_mut()),
-        plan(),
-    );
-    snprintf(
-        out,
-        256usize,
-        c"%s x %s%s%s".as_ptr().cast_mut(),
-        &raw mut w as *mut i8,
-        if source == LIB_OBJECT {
-            (&raw mut depth as *mut i8)
-        } else {
-            c"".as_ptr().cast_mut()
-        },
-        if source == LIB_OBJECT {
-            c" x ".as_ptr().cast_mut()
-        } else {
-            c"".as_ptr().cast_mut()
-        },
-        &raw mut h as *mut i8,
-    );
-}
-
-unsafe fn catalog_result_details(out: *mut i8, r: *mut Json, item: *mut Json, source: i32, n: i32) {
-    let mut size: [i8; 256] = [0; 256];
-    let mut info: [i8; 320] = [
-        0i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    asset_size(&raw mut size as *mut i8, item, source);
-    if source == LIB_OBJECT {
-        let mut elev: [i8; 64] = [0; 64];
-        plan_length(
-            &raw mut elev as *mut i8,
-            num(item, c"elevation".as_ptr().cast_mut()),
-            plan(),
-        );
-        snprintf(
-            &raw mut info as *mut i8,
-            size_of::<[i8; 320]>(),
-            c"%s%s%s".as_ptr().cast_mut(),
-            if (is(
-                item,
-                c"mount".as_ptr().cast_mut(),
-                c"wall".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                c"Wall mounted".as_ptr().cast_mut()
-            } else {
-                (if (is(
-                    item,
-                    c"mount".as_ptr().cast_mut(),
-                    c"ceiling".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                {
-                    c"Ceiling mounted".as_ptr().cast_mut()
-                } else {
-                    c"On the floor".as_ptr().cast_mut()
-                })
-            },
-            if num(item, c"elevation".as_ptr().cast_mut()) != 0.0 {
-                c"    Elevation ".as_ptr().cast_mut()
-            } else {
-                c"".as_ptr().cast_mut()
-            },
-            if num(item, c"elevation".as_ptr().cast_mut()) != 0.0 {
-                (&raw mut elev as *mut i8)
-            } else {
-                c"".as_ptr().cast_mut()
-            },
-        );
-    } else if source == LIB_STYLE {
-        let mut sill: [i8; 64] = [0; 64];
-        plan_length(
-            &raw mut sill as *mut i8,
-            num(
-                get(item, c"defaults".as_ptr().cast_mut()),
-                c"sill".as_ptr().cast_mut(),
-            ),
-            plan(),
-        );
-        let height: bool = num(
-            get(item, c"defaults".as_ptr().cast_mut()),
-            c"sill".as_ptr().cast_mut(),
-        ) != 0.0f64;
-        snprintf(
-            &raw mut info as *mut i8,
-            size_of::<[i8; 320]>(),
-            c"%s%s%s%s".as_ptr().cast_mut(),
-            if (height as i32) != 0 {
-                c"Floor to bottom ".as_ptr().cast_mut()
-            } else {
-                c"".as_ptr().cast_mut()
-            },
-            if (height as i32) != 0 {
-                (&raw mut sill as *mut i8)
-            } else {
-                c"".as_ptr().cast_mut()
-            },
-            if (height as i32) != 0 && (*text(item, c"note".as_ptr().cast_mut()) as i32) != 0 {
-                c"    ".as_ptr().cast_mut()
-            } else {
-                c"".as_ptr().cast_mut()
-            },
-            text(item, c"note".as_ptr().cast_mut()),
-        );
-    } else {
-        snprintf(
-            &raw mut info as *mut i8,
-            size_of::<[i8; 320]>(),
-            c"%s".as_ptr().cast_mut(),
-            text(item, c"color".as_ptr().cast_mut()),
-        );
-    }
-    let path: *mut i8 = text(r, c"path".as_ptr().cast_mut());
-    let sub: *mut i8 = strchr(path, 47);
-    format_utf8!(
-        out,
-        (2048usize),
-        c"%s%s\r\n%s    %.236s%s%s\r\n%s%s%s".as_ptr().cast_mut(),
-        asset_name(PlanRef::from_raw(item), source)
-            .as_ptr()
-            .cast_mut(),
-        (if (n != 0) {
-            c"    Replace selection".as_ptr().cast_mut()
-        } else {
-            c"".as_ptr().cast_mut()
-        }),
-        asset_type_text(PlanRef::from_raw(item), source),
-        ((&raw mut size) as *mut i8),
-        (if (((*((&raw mut info) as *mut i8)) as i32) != 0) {
-            c"    ".as_ptr().cast_mut()
-        } else {
-            c"".as_ptr().cast_mut()
-        }),
-        ((&raw mut info) as *mut i8),
-        root_names[(strncmp(path, c"user".as_ptr().cast_mut(), 4) == 0) as usize],
-        (if !(sub).is_null() {
-            c" / ".as_ptr().cast_mut()
-        } else {
-            c"".as_ptr().cast_mut()
-        }),
-        (if !(sub).is_null() {
-            (sub).offset((1isize))
-        } else {
-            c"".as_ptr().cast_mut()
-        })
-    );
+fn terminated(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
 }
 
 unsafe fn catalog_width(b: *mut Browser) {
-    let c: *mut CatalogPane = (*b).catalog;
-    if (*c).tiles {
-        return;
+    // SAFETY: the callback retains this pane even during nested resizes.
+    unsafe {
+        let Some(c) = (*b).catalog.clone() else {
+            return;
+        };
+        if c.tiles.get() {
+            return;
+        }
+        let mut bounds = tagRECT::default();
+        GetClientRect(c.list, &raw mut bounds);
+        let each = if bounds.right > ui_px(345) {
+            ui_px(145)
+        } else {
+            0
+        };
+        let name = bounds
+            .right
+            .saturating_sub(each)
+            .saturating_sub(ui_px(2))
+            .max(ui_px(52));
+        SendMessageW(c.list, 4096 + 30, 0, i64::from(name as u16));
+        SendMessageW(c.list, 4096 + 30, 1, i64::from(each as u16));
     }
-    let mut box_: tagRECT = tagRECT::default();
-    GetClientRect((*c).list, &raw mut box_);
-    let each: i32 = if box_.right > ui_px(345) {
-        ui_px(145)
-    } else {
-        0
-    };
-    (SendMessageW(
-        (*c).list,
-        (4096 + 30) as u32,
-        0u64,
-        (((((((((fmax(ui_px(52) as f64, (box_.right - each - ui_px(2)) as f64) as i32) as u64)
-            & 65535u64) as u16) as u32)
-            | ((((0u64 & 65535u64) as u16) as u32) << 16)) as i32) as u32) as i64),
-    ) as i32);
-    (SendMessageW(
-        (*c).list,
-        (4096 + 30) as u32,
-        1u64,
-        ((((((((each as u64) & 65535u64) as u16) as u32)
-            | ((((0u64 & 65535u64) as u16) as u32) << 16)) as i32) as u32) as i64),
-    ) as i32);
 }
 
-unsafe fn catalog_buttons(b: *mut Browser, count0: i32) {
-    let c: *mut CatalogPane = (*b).catalog;
-    let mut title: [u16; 512] = [0; 512];
-    EnableWindow((*c).previous, ((*c).cursor > 0) as i32);
-    EnableWindow(
-        (*c).forward,
-        (((*c).cursor < count((*c).history) - 1) as i32),
-    );
-    SendMessageW(
-        (*c).starred,
-        241u32,
-        (if ((*b).favorites as i32) != 0 { 1 } else { 0 }) as u64,
-        0i64,
-    );
-    SendMessageW(
-        (*c).subfolders,
-        241u32,
-        (if ((*b).deep as i32) != 0 { 1 } else { 0 }) as u64,
-        0i64,
-    );
-    SetWindowTextW(
-        (*c).mode,
-        if ((*c).tiles as i32) != 0 {
-            wide_ptr!("List")
-        } else {
-            wide_ptr!("Tiles")
-        },
-    );
-    SetWindowTextW(
-        (*c).starred,
-        if ((*b).favorites as i32) != 0 {
-            wide_ptr!("★")
-        } else {
-            wide_ptr!("☆")
-        },
-    );
-    swprintf(
-        &raw mut title as *mut u16,
-        (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize),
-        wide_ptr!("Filter Results (%d)"),
-        count0,
-    );
-    SetWindowTextW((*c).results_title, &raw mut title as *mut u16);
-    let path: *mut i8 = &raw mut (*b).filter_path as *mut i8;
-    let n: i32 = count((*c).terms_list);
-    let mut chip: [i8; 2048] = [0; 2048];
-    let folder: *mut Json = find_id((*b).rows, path);
-    snprintf(
-        &raw mut chip as *mut i8,
-        size_of::<[i8; 2048]>(),
-        c"%s".as_ptr().cast_mut(),
-        if n != 0 {
-            str(at((*c).terms_list, n - 1))
-        } else {
-            text(folder, c"label".as_ptr().cast_mut())
-        },
-    );
-    let mut text0: [u16; 2048] = [0; 2048];
-    write_wide(&mut text0, fixed_cstr(&chip));
-    swprintf(
-        &raw mut title as *mut u16,
-        (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize),
-        wide_ptr!("%.128ls  ×"),
-        &raw mut text0 as *mut u16,
-    );
-    SetWindowTextW((*c).parameter, &raw mut title as *mut u16);
-    swprintf(
-        &raw mut title as *mut u16,
-        (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize),
-        wide_ptr!("Filters (%d)"),
-        n + (if (*path as i32) != 0 { 1 } else { 0 })
-            + (if ((*b).favorites as i32) != 0 { 1 } else { 0 }),
-    );
-    SetWindowTextW((*c).terms, &raw mut title as *mut u16);
-    let replace: i32 = replaceable(-1i32);
-    if count0 == 0 {
-        swprintf(
-            &raw mut title as *mut u16,
-            (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize),
-            if ((*b).favorites as i32) != 0 {
-                wide_ptr!("No favorites here")
+unsafe fn catalog_buttons(b: *mut Browser, count: i32) {
+    // SAFETY: all dynamic button text is independent of editor data and
+    // of the navigation borrow by the time Windows can send a notification.
+    let (c, favorites, deep, status, mut parameter, mut filters, mut summary) = unsafe {
+        let panel = &*b;
+        let Some(c) = panel.catalog.clone() else {
+            return;
+        };
+        let path = fixed_cstr(&panel.filter_path);
+        let chip = c
+            .navigation
+            .borrow()
+            .terms
+            .last()
+            .cloned()
+            .unwrap_or_else(|| panel.rows_view().find_id(path).text(c"label").to_owned());
+        let mut parameter: Vec<_> = windows_units(&chip).take(128).collect();
+        parameter.extend(terminated("  \u{00d7}"));
+        let n = c.term_count() + i32::from(!path.is_empty()) + i32::from(panel.favorites);
+        let replace = replaceable(-1);
+        let text = if count == 0 {
+            if panel.favorites {
+                "No favorites here".into()
             } else {
-                wide_ptr!("No items match")
+                "No items match".into()
+            }
+        } else if replace != 0 {
+            format!("{replace} selected for replacement")
+        } else if matches!(app().tool.get(), PLACE | PAINT_TOOL | DOOR | WINDOW_TOOL) {
+            "Esc ends placing".into()
+        } else {
+            let suffix = if c.count() >= PANEL_ROWS {
+                " (limit reached)"
+            } else {
+                ""
+            };
+            format!("{count} items{suffix}")
+        };
+        (
+            c,
+            panel.favorites,
+            panel.deep,
+            panel.status,
+            parameter,
+            terminated(&format!("Filters ({n})")),
+            terminated(&text),
+        )
+    };
+    let mut title = terminated(&format!("Filter Results ({count})"));
+    // SAFETY: the controls copy the terminated labels synchronously.
+    unsafe {
+        EnableWindow(c.previous, i32::from(c.can_go(-1)));
+        EnableWindow(c.forward, i32::from(c.can_go(1)));
+        SendMessageW(c.starred, 241, u64::from(favorites), 0);
+        SendMessageW(c.subfolders, 241, u64::from(deep), 0);
+        SetWindowTextW(
+            c.mode,
+            if c.tiles.get() {
+                wide_ptr!("List")
+            } else {
+                wide_ptr!("Tiles")
             },
         );
-    } else if replace != 0 {
-        swprintf(
-            &raw mut title as *mut u16,
-            (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("%d selected for replacement"),
-            replace,
-        );
-    } else if app().tool.get() == PLACE
-        || app().tool.get() == PAINT_TOOL
-        || app().tool.get() == DOOR
-        || app().tool.get() == WINDOW_TOOL
-    {
-        swprintf(
-            &raw mut title as *mut u16,
-            (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("Esc ends placing"),
-        );
-    } else {
-        swprintf(
-            &raw mut title as *mut u16,
-            (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("%d items%ls"),
-            count0,
-            if count((*c).items) >= 4096 {
-                wide_ptr!(" (limit reached)")
+        SetWindowTextW(
+            c.starred,
+            if favorites {
+                wide_ptr!("★")
             } else {
-                wide_ptr!("")
+                wide_ptr!("☆")
             },
         );
+        SetWindowTextW(c.results_title, title.as_mut_ptr());
+        SetWindowTextW(c.parameter, parameter.as_mut_ptr());
+        SetWindowTextW(c.terms, filters.as_mut_ptr());
+        SetWindowTextW(status, summary.as_mut_ptr());
     }
-    SetWindowTextW((*b).status, &raw mut title as *mut u16);
+}
+
+struct ResultItem {
+    tag: i64,
+    title: Vec<u16>,
+    size: Option<Vec<u16>>,
+    selected: bool,
+}
+
+impl CatalogPane {
+    fn invalidate(&self) -> u32 {
+        let next = self.generation.get().wrapping_add(1);
+        self.generation.set(next);
+        next
+    }
+
+    fn results_for(
+        &self,
+        panel: &Browser,
+        catalogs: Catalogs<'_>,
+        entries: &[AssetEntry],
+    ) -> Vec<ResultItem> {
+        let terms = self.navigation.borrow().searches();
+        let folder = fixed_cstr(&panel.filter_path);
+        let query = wide_content(&panel.query);
+        let searching = !terms.is_empty() || !query.is_empty();
+        let deep = panel.deep || self.forced.get() || searching;
+        let selected = fixed_cstr(&panel.selected);
+        let unit = plan_units(catalogs.plan);
+        let mut label = [0; 1024];
+        entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                if !in_folder(&entry.path, folder, deep) {
+                    return None;
+                }
+                let favorite = includes_key(catalogs.favorites, &entry.key);
+                if panel.favorites && !favorite {
+                    return None;
+                }
+                let item = catalogs.lookup(entry.source, Some(entry.index as i32), &entry.id);
+                if item.is_null() {
+                    return None;
+                }
+                if searching {
+                    let search = CatalogSearch::new(item, entry.source, &entry.path, unit);
+                    if !search.matches(query) || !terms.iter().all(|term| search.matches(term)) {
+                        return None;
+                    }
+                }
+                write_wide(&mut label, &entry.title);
+                let mut title = Vec::new();
+                if favorite {
+                    title.extend("★ ".encode_utf16());
+                }
+                title.extend_from_slice(wide_content(&label));
+                title.push(0);
+                let size = (!self.tiles.get()).then(|| {
+                    let text = asset_size(catalogs.plan, item, entry.source);
+                    windows_units(&text).chain([0]).collect()
+                });
+                Some(ResultItem {
+                    tag: row_tag(self.generation.get(), index)?,
+                    title,
+                    size,
+                    selected: entry.key.as_c_str() == selected,
+                })
+            })
+            .collect()
+    }
+
+    fn snapshot(&self, tag: i64) -> RowSnapshot {
+        let entries = self.items.borrow();
+        let Some(rows) = &*entries else {
+            return RowSnapshot::default();
+        };
+        let Some(i) = row_index(tag, self.generation.get(), rows.len()) else {
+            return RowSnapshot::default();
+        };
+        RowSnapshot(Some(rows[i].record()))
+    }
 }
 
 unsafe fn catalog_results(b: *mut Browser) {
-    let c: *mut CatalogPane = (*b).catalog;
-    if ((*b).filling as i32) != 0 || c.is_null() || (*c).items.is_null() {
+    // SAFETY: a browser callback holds this panel alive. The filling flag
+    // prevents a second population during synchronous notifications.
+    let Some(c) = (unsafe { (*b).catalog.clone() }) else {
+        return;
+    };
+    if unsafe { (*b).filling } {
         return;
     }
-    (*b).filling = true;
-    (*b).generation += 1;
-    KillTimer((*b).host, 1u64);
-    KillTimer((*b).host, 3u64);
-    (*b).pictures.pending = 0;
-    GetWindowTextW(
-        (*b).search,
-        &raw mut (*b).query as *mut u16,
-        ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-    );
-    let mut terms: [[u16; 512]; 16] = [[0; 512]; 16];
-    let nt: i32 = count((*c).terms_list);
-    {
-        let mut i: i32 = 0;
-        while i < count((*c).terms_list) {
-            write_wide(
-                &mut terms[i as usize],
-                PlanRef::from_raw(at((*c).terms_list, i)).as_text(),
-            );
-            i += 1;
+    let Some(entries) = c.items.borrow().clone() else {
+        return;
+    };
+    let generation = c.invalidate();
+    let list = c.list;
+    let mut query = [0; 512];
+    // SAFETY: read into a local buffer and resolve the tree item before
+    // the selection message. A tree borrow never spans a notification.
+    let results = unsafe {
+        (*b).filling = true;
+        (*b).generation = (*b).generation.wrapping_add(1);
+        KillTimer((*b).host, 1);
+        KillTimer((*b).host, 3);
+        (*b).pictures.pending = 0;
+        GetWindowTextW((*b).search, query.as_mut_ptr(), query.len() as i32);
+        (*b).query = query;
+        let folder = (*b).rows_view().find_id(fixed_cstr(&(*b).filter_path));
+        let handle = if folder.is_null() {
+            (*b).filter_path[0] = 0;
+            null_mut()
+        } else {
+            (*b).handle(folder.num(c"index") as i32)
+        };
+        SendMessageW((*b).tree, 4352 + 11, 9, handle as i64);
+        if !handle.is_null() {
+            SendMessageW((*b).tree, 4352 + 20, 0, handle as i64);
         }
-    }
-    let folder: *mut Json = find_id((*b).rows, &raw mut (*b).filter_path as *mut i8);
-    if folder.is_null() {
-        (*b).filter_path[0] = 0 as i8;
-    }
-    let node0: *mut c_void = handle_of(b, folder);
-    (SendMessageW((*b).tree, (4352 + 11) as u32, 9u64, node0 as i64) as i32);
-    if !node0.is_null() {
-        (SendMessageW((*b).tree, (4352 + 20) as u32, 0u64, node0 as i64) as i32);
-    }
-    let list: *mut c_void = (*c).list;
-    SendMessageW(list, 11u32, 0u64, 0i64);
-    (SendMessageW(list, (4096 + 9) as u32, 0u64, 0i64) as i32);
-    let mut n: i32 = 0;
-    let mut chosen: i32 = -1i32;
-    let favorites: *mut Json = fav_items();
-    let len: usize = strlen(&raw mut (*b).filter_path as *mut i8);
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count((*c).items) {
-            {
-                let r: *mut Json = at((*c).items, i);
-                let path: *mut i8 = text(r, c"path".as_ptr().cast_mut());
-                if len != 0
-                    && (strncmp(path, &raw mut (*b).filter_path as *mut i8, len) != 0
-                        || ((*path.offset(len as isize) as i32) != 0
-                            && ((*path.offset(len as isize) as i32) != 47
-                                || (!(*b).deep
-                                    && !(*c).forced
-                                    && nt == 0
-                                    && (*(&raw mut (*b).query as *mut u16)) == 0))))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let starred: bool = member(favorites, id(r));
-                if ((*b).favorites as i32) != 0 && !starred {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let item: *mut Json = asset_of(r);
-                let source: i32 = num(r, c"source".as_ptr().cast_mut()) as i32;
-                if item.is_null()
-                    || !library_match(item, source, path, &raw mut (*b).query as *mut u16)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let mut j: i32 = 0;
-                while (j < nt
-                    && (library_match(
-                        item,
-                        source,
-                        path,
-                        (&raw mut terms as *mut [u16; 512]).offset(j as isize) as *mut u16,
-                    ) as i32)
-                        != 0)
-                {
-                    j += 1;
-                }
-                if j != nt {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let mut label: [u16; 1024] = [0; 1024];
-                let mut name: [u16; 1032] = [0; 1032];
-                write_wide(&mut label, PlanRef::from_raw(r).text(c"label"));
-                swprintf(
-                    &raw mut name as *mut u16,
-                    (((size_of::<[u16; 1032]>() / size_of::<u16>()) as i32) as usize),
-                    wide_ptr!("%ls%ls"),
-                    if (starred as i32) != 0 {
-                        wide_ptr!("★ ")
-                    } else {
-                        wide_ptr!("")
-                    },
-                    &raw mut label as *mut u16,
-                );
-                let mut entry: tagLVITEMW = tagLVITEMW {
-                    mask: ((1 | 4) | 2) as u32,
-                    iItem: n,
-                    pszText: &raw mut name as *mut u16,
-                    iImage: -1i32,
-                    lParam: (i + 1) as i64,
-                    ..Default::default()
-                };
-                let index: i32 =
-                    SendMessageW(list, (4096 + 77) as u32, 0u64, &raw mut entry as i64) as i32;
-                if index < 0 {
-                    break 'cycle2;
-                }
-                n += 1;
-                if !(*c).tiles {
-                    let mut size: [i8; 256] = [0; 256];
-                    asset_size(&raw mut size as *mut i8, item, source);
-                    write_wide(&mut label, fixed_cstr(&size));
-                    {
-                        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                        _macro_lvi.iSubItem = 1;
-                        _macro_lvi.pszText = &raw mut label as *mut u16;
-                        SendMessageW(
-                            list,
-                            (4096 + 116) as u32,
-                            index as u64,
-                            &raw mut _macro_lvi as i64,
-                        );
-                    }
-                }
-                if is(
-                    r,
-                    c"id".as_ptr().cast_mut(),
-                    &raw mut (*b).selected as *mut i8,
-                ) {
-                    chosen = index;
-                }
+        SendMessageW(list, 11, 0, 0);
+        SendMessageW(list, 4096 + 9, 0, 0);
+        read_catalogs(|data| c.results_for(&*b, data, &entries))
+    };
+    let mut n = 0;
+    let mut chosen = None;
+    for mut result in results {
+        if generation != c.generation.get() {
+            break;
+        }
+        let mut entry = tagLVITEMW {
+            mask: 1 | 4 | 2,
+            iItem: n,
+            pszText: result.title.as_mut_ptr(),
+            iImage: -1,
+            lParam: result.tag,
+            ..Default::default()
+        };
+        // SAFETY: the list copies the strings before returning. Its only
+        // retained application data is a generation and a checked index.
+        let index = unsafe { SendMessageW(list, 4096 + 77, 0, &raw mut entry as i64) as i32 };
+        if index < 0 {
+            break;
+        }
+        if let Some(mut size) = result.size {
+            let mut column = tagLVITEMW {
+                iSubItem: 1,
+                pszText: size.as_mut_ptr(),
+                ..Default::default()
+            };
+            unsafe {
+                SendMessageW(list, 4096 + 116, index as u64, &raw mut column as i64);
             }
-            i += 1;
         }
-    }
-    catalog_buttons(b, n);
-    if chosen >= 0 {
-        {
-            let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-            _macro_lvi.stateMask = (2 | 1) as u32;
-            _macro_lvi.state = (2 | 1) as u32;
-            SendMessageW(
-                list,
-                (4096 + 43) as u32,
-                chosen as u64,
-                &raw mut _macro_lvi as i64,
-            );
+        if result.selected {
+            chosen = Some(index as u64);
         }
-        (SendMessageW(
-            list,
-            (4096 + 19) as u32,
-            chosen as u64,
-            (((((((0u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-                as i32) as u32) as i64),
-        ) as i32);
-    } else {
-        (*b).selected[0] = 0 as i8;
+        n += 1;
     }
-    (*b).filling = false;
-    SendMessageW(list, 11u32, 1u64, 0i64);
-    size_browser(b);
-    InvalidateRect(list, null_mut::<tagRECT>(), 1);
-    preview_selection(b);
+    // SAFETY: restore the selected item by its new list position, then
+    // re-enable painting even if an insertion failed.
+    unsafe {
+        catalog_buttons(b, n);
+        if let Some(i) = chosen.filter(|_| c.generation.get() == generation) {
+            let mut state = tagLVITEMW {
+                stateMask: 3,
+                state: 3,
+                ..Default::default()
+            };
+            SendMessageW(list, 4096 + 43, i, &raw mut state as i64);
+            SendMessageW(list, 4096 + 19, i, 0);
+        } else {
+            (*b).selected[0] = 0;
+        }
+        (*b).filling = false;
+        SendMessageW(list, 11, 1, 0);
+        size_browser(b);
+        InvalidateRect(list, null_mut(), 1);
+        preview_selection(b);
+    }
 }
 
 unsafe fn catalog_picture(
@@ -7485,31 +7609,32 @@ unsafe fn catalog_picture(
     return bmp;
 }
 
-unsafe fn catalog_row(c: *mut CatalogPane, index: i32) -> *mut Json {
-    let mut lvi: tagLVITEMW = tagLVITEMW {
-        mask: 4u32,
+unsafe fn catalog_row(c: &CatalogPane, index: i32) -> RowSnapshot {
+    let mut item = tagLVITEMW {
+        mask: 4,
         iItem: index,
         ..Default::default()
     };
-    if (index < 0
-        || (SendMessageW((*c).list, (4096 + 75) as u32, 0u64, &raw mut lvi as i64) as i32) == 0)
-    {
-        return null_mut::<Json>();
+    // SAFETY: LVM_GETITEMW writes the numeric lParam to a local item.
+    // Acquire an owning reference only after validating its generation.
+    if index < 0 || unsafe { SendMessageW(c.list, 4096 + 75, 0, &raw mut item as i64) } == 0 {
+        return RowSnapshot::default();
     }
-    return at((*c).items, (lvi.lParam as i32) - 1);
+    c.snapshot(item.lParam)
 }
 
 unsafe fn catalog_image(b: *mut Browser, index: i32, render: bool) -> i32 {
     let c: *mut CatalogImages = &raw mut (*b).pictures;
-    let row: *mut Json = if !(*b).catalog.is_null() {
-        catalog_row((*b).catalog, index)
+    let snapshot = if let Some(pane) = (*b).catalog.clone() {
+        catalog_row(&pane, index)
     } else {
-        at((*b).rows, index)
+        RowSnapshot::copy((*b).rows_view().at(index))
     };
+    let row = snapshot.raw();
     if row.is_null()
         || (*c).images[0].is_null()
-        || (!(*b).catalog.is_null() && (*c).images[1].is_null())
-        || ((*b).catalog.is_null() && num(row, c"type".as_ptr().cast_mut()) != (NODE_ASSET as f64))
+        || ((*b).catalog.is_some() && (*c).images[1].is_null())
+        || ((*b).catalog.is_none() && num(row, c"type".as_ptr().cast_mut()) != (NODE_ASSET as f64))
     {
         return -2i32;
     }
@@ -7556,14 +7681,14 @@ unsafe fn catalog_image(b: *mut Browser, index: i32, render: bool) -> i32 {
     let big: *mut c_void = catalog_picture(
         item,
         source,
-        thumbnail_px(if !(*b).catalog.is_null() {
+        thumbnail_px(if (*b).catalog.is_some() {
             CATALOG_TILE
         } else {
             CATALOG_TREE
         }),
         null_mut::<c_void>(),
     );
-    let small: *mut c_void = if !big.is_null() && !(*b).catalog.is_null() {
+    let small: *mut c_void = if !big.is_null() && (*b).catalog.is_some() {
         catalog_picture(item, source, thumbnail_px(CATALOG_SMALL), big)
     } else {
         null_mut::<c_void>()
@@ -7576,7 +7701,7 @@ unsafe fn catalog_image(b: *mut Browser, index: i32, render: bool) -> i32 {
     (*c).hashes[slot as usize] = 0u64;
     if (!big.is_null()
         && ImageList_Replace((*c).images[0], slot, big, null_mut::<c_void>()) != 0
-        && ((*b).catalog.is_null()
+        && ((*b).catalog.is_none()
             || (!small.is_null()
                 && ImageList_Replace((*c).images[1], slot, small, null_mut::<c_void>()) != 0)))
     {
@@ -7598,8 +7723,8 @@ requested item removes it from the queue without creating a preview. */
 
 unsafe fn catalog_load_visible(b: *mut Browser) {
     let c: *mut CatalogImages = &raw mut (*b).pictures;
-    let control: *mut c_void = if !(*b).catalog.is_null() {
-        (*(*b).catalog).list
+    let control: *mut c_void = if (*b).catalog.is_some() {
+        (*b).catalog_list()
     } else {
         (*b).tree
     };
@@ -7623,8 +7748,8 @@ unsafe fn catalog_load_visible(b: *mut Browser) {
                 continue 'cycle1;
             }
         }
-        if !(*b).catalog.is_null() {
-            if (!(*(*b).catalog).results
+        if (*b).catalog.is_some() {
+            if (!(*b).catalog.as_ref().is_some_and(|pane| pane.results.get())
                 || (SendMessageW(
                     control,
                     (4096 + 14) as u32,
@@ -7644,7 +7769,7 @@ unsafe fn catalog_load_visible(b: *mut Browser) {
                     continue 'cycle1;
                 }
             }
-        } else if (index < 0 || index >= count((*b).rows) || {
+        } else if (index < 0 || index >= (*b).rows_view().count() || {
             (*(&raw mut item as *mut *mut c_void)) = (*b).handle(index);
             (SendMessageW(control, (4352 + 4) as u32, 0u64, &raw mut item as i64) as i32)
         } == 0)
@@ -7669,19 +7794,21 @@ unsafe fn catalog_load_visible(b: *mut Browser) {
 }
 
 unsafe fn catalog_mode(b: *mut Browser, tiles: bool) {
-    let c: *mut CatalogPane = (*b).catalog;
-    if (tiles as i32) == ((*c).tiles as i32) {
+    let Some(c) = (*b).catalog.clone() else {
+        return;
+    };
+    if (tiles as i32) == (c.tiles.get() as i32) {
         return;
     }
-    (*c).tiles = tiles;
-    let style: i64 = GetWindowLongPtrW((*c).list, -16i32);
+    c.tiles.set(tiles);
+    let style: i64 = GetWindowLongPtrW(c.list, -16i32);
     SetWindowLongPtrW(
-        (*c).list,
+        c.list,
         -16i32,
         (style & (!3i64)) | ((if (tiles as i32) != 0 { 0 } else { 1 }) as i64),
     );
     SetWindowPos(
-        (*c).list,
+        c.list,
         null_mut::<c_void>(),
         0,
         0,
@@ -7691,7 +7818,7 @@ unsafe fn catalog_mode(b: *mut Browser, tiles: bool) {
     );
     if tiles {
         (SendMessageW(
-            (*c).list,
+            c.list,
             (4096 + 53) as u32,
             0u64,
             (((((((ui_px(90) as u64) & 65535u64) as u16) as u32)
@@ -7728,7 +7855,7 @@ unsafe fn populate(b: *mut Browser) {
         return;
     }
     (*b).filling = true;
-    (*b).generation += 1;
+    (*b).generation = (*b).generation.wrapping_add(1);
     (*b).pictures.pending = 0;
     KillTimer((*b).host, 3u64);
     if !(*b).strip.is_null() {
@@ -7744,9 +7871,9 @@ unsafe fn populate(b: *mut Browser) {
     ) as *mut c_void);
     {
         let mut i: i32 = 0;
-        while i < count((*b).rows) {
+        while i < (*b).rows_view().count() {
             {
-                let row: *mut Json = at((*b).rows, i);
+                let row: *mut Json = (*b).rows_view().at(i).as_ptr().cast_mut();
                 if top == ((*b).handle(i)) {
                     first = i;
                 }
@@ -7777,8 +7904,7 @@ unsafe fn populate(b: *mut Browser) {
         ((-65536i32 as u64) as *mut c_void) as i64,
     ) as i32);
     free_preview(b);
-    drop((*b).rows);
-    (*b).rows = node(ARRAY);
+    (*b).start_rows();
     if asset_panel((*b).index) {
         catalog_rows(b);
     } else if doc_panel((*b).index) {
@@ -7808,11 +7934,11 @@ unsafe fn populate(b: *mut Browser) {
     let mut results: i32 = 0;
     {
         let mut i: i32 = 0;
-        while i < count((*b).rows) {
+        while i < (*b).rows_view().count() {
             {
-                let row: *mut Json = at((*b).rows, i);
+                let row: *mut Json = (*b).rows_view().at(i).as_ptr().cast_mut();
                 if num(row, c"type".as_ptr().cast_mut()) == (NODE_FOLDER as f64) {
-                    if ((*b).catalog.is_null()
+                    if ((*b).catalog.is_none()
                         && ((*(&raw mut (*b).query as *mut u16) as i32) != 0
                             || ((*b).favorites as i32) != 0))
                         || (option(
@@ -7833,15 +7959,20 @@ unsafe fn populate(b: *mut Browser) {
         }
     }
     drop(expanded);
-    if !(*b).catalog.is_null() {
+    if (*b).catalog.is_some() {
         SendMessageW((*b).tree, 11u32, 1u64, 0i64);
         InvalidateRect((*b).tree, null_mut::<tagRECT>(), 1);
         (*b).filling = false;
         catalog_results(b);
         return;
     }
-    let mut choice: *mut Json = find_id((*b).rows, &raw mut (*b).selected as *mut i8);
-    if ((*(&raw mut (*b).query as *mut u16)) == 0 && first > 0 && first < count((*b).rows)) {
+    let mut choice: *mut Json = (*b)
+        .rows_view()
+        .find_id(fixed_cstr(&(*b).selected))
+        .as_ptr()
+        .cast_mut();
+    if ((*(&raw mut (*b).query as *mut u16)) == 0 && first > 0 && first < (*b).rows_view().count())
+    {
         (SendMessageW(
             (*b).tree,
             (4352 + 11) as u32,
@@ -7852,9 +7983,13 @@ unsafe fn populate(b: *mut Browser) {
     if (*b).index == P_WALK && choice.is_null() && (*(&raw mut (*b).query as *mut u16)) == 0 {
         {
             let mut k: i32 = 0;
-            'cycle4: while k < count((*b).rows) {
-                if num(at((*b).rows, k), c"type".as_ptr().cast_mut()) == (NODE_PATH as f64) {
-                    choice = at((*b).rows, k);
+            'cycle4: while k < (*b).rows_view().count() {
+                if num(
+                    (*b).rows_view().at(k).as_ptr().cast_mut(),
+                    c"type".as_ptr().cast_mut(),
+                ) == (NODE_PATH as f64)
+                {
+                    choice = (*b).rows_view().at(k).as_ptr().cast_mut();
                     break 'cycle4;
                 }
                 k += 1;
@@ -7887,7 +8022,7 @@ unsafe fn populate(b: *mut Browser) {
         } else {
             wide_ptr!("")
         },
-        if count((*b).rows) >= 4096 {
+        if (*b).rows_view().count() >= 4096 {
             wide_ptr!("   Refine search to see more")
         } else {
             wide_ptr!("")
@@ -8142,11 +8277,12 @@ unsafe fn preview_selection(b: *mut Browser) {
     if (*b).filling {
         return;
     }
-    let mut row: *mut Json = current_row(b);
-    if !(*b).catalog.is_null() {
+    let selected_row = current_row(b);
+    let mut row = selected_row.raw();
+    if (*b).catalog.is_some() {
         catalog_buttons(
             b,
-            SendMessageW((*(*b).catalog).list, (4096 + 4) as u32, 0u64, 0i64) as i32,
+            SendMessageW((*b).catalog_list(), (4096 + 4) as u32, 0u64, 0i64) as i32,
         );
         if num(row, c"type".as_ptr().cast_mut()) != (NODE_ASSET as f64) {
             row = null_mut::<Json>();
@@ -8330,14 +8466,13 @@ unsafe fn preview_selection(b: *mut Browser) {
                 (*b).preview_mode = SHOW_MODEL;
             }
         }
-        if !(*b).catalog.is_null() {
-            catalog_result_details(
-                &raw mut detail as *mut i8,
-                row,
-                item,
-                source,
-                replaceable(source),
-            );
+        if (*b).catalog.is_some() {
+            detail = fixed_text(&catalog_result_details(
+                PlanRef::from_raw(plan()),
+                PlanRef::from_raw(row),
+                PlanRef::from_raw(item),
+                replaceable(source) != 0,
+            ));
         }
     } else if (*b).index == P_PROPERTIES
         && !app().sel.get().is_null()
@@ -8465,7 +8600,8 @@ unsafe fn draw_browser_preview(b: *mut Browser, dc: *mut c_void, mut r: tagRECT)
     let prev: i32 = SaveDC(dc);
     SetDCBrushColor(dc, ui_colors().field);
     FillRect(dc, &raw mut r, GetStockObject(18));
-    let row: *mut Json = current_row(b);
+    let selected_row = current_row(b);
+    let row = selected_row.raw();
     let mut painted: bool = false;
     if !(*b).filling && r.right - r.left > 5 && r.bottom - r.top > 5 {
         'cases1: {
@@ -8907,7 +9043,8 @@ unsafe fn object_credits(item: *mut Json) {
 }
 
 unsafe fn menu(b: *mut Browser, pt: tagPOINT, context: bool) {
-    let r: *mut Json = current_row(b);
+    let selected_row = current_row(b);
+    let r = selected_row.raw();
     let t: i32 = if !r.is_null() {
         (num(r, c"type".as_ptr().cast_mut()) as i32)
     } else {
@@ -9052,29 +9189,28 @@ unsafe fn menu(b: *mut Browser, pt: tagPOINT, context: bool) {
             wide_ptr!("Include Subfolders"),
         );
         AppendMenuW(m, 0u32, 12u64, wide_ptr!("Show All Folders"));
-        if !(*b).catalog.is_null() {
-            let c: *mut CatalogPane = (*b).catalog;
+        if let Some(c) = (*b).catalog.clone() {
             AppendMenuW(
                 m,
-                (0 | (if ((*c).folders as i32) != 0 { 8 } else { 0 })) as u32,
+                (0 | (if (c.folders.get() as i32) != 0 { 8 } else { 0 })) as u32,
                 26u64,
                 wide_ptr!("Show Folders"),
             );
             AppendMenuW(
                 m,
-                (0 | (if ((*c).results as i32) != 0 { 8 } else { 0 })) as u32,
+                (0 | (if (c.results.get() as i32) != 0 { 8 } else { 0 })) as u32,
                 27u64,
                 wide_ptr!("Show Filter Results"),
             );
             AppendMenuW(
                 m,
-                (0 | (if ((*c).tiles as i32) != 0 { 0 } else { 8 })) as u32,
+                (0 | (if (c.tiles.get() as i32) != 0 { 0 } else { 8 })) as u32,
                 28u64,
                 wide_ptr!("List Mode"),
             );
             AppendMenuW(
                 m,
-                (0 | (if ((*c).tiles as i32) != 0 { 8 } else { 0 })) as u32,
+                (0 | (if (c.tiles.get() as i32) != 0 { 8 } else { 0 })) as u32,
                 29u64,
                 wide_ptr!("Tile Mode"),
             );
@@ -9416,16 +9552,20 @@ unsafe fn menu(b: *mut Browser, pt: tagPOINT, context: bool) {
             }
             10 => {
                 (*b).favorites = !(*b).favorites;
-                if !(*b).catalog.is_null() {
+                if (*b).catalog.is_some() {
                     catalog_navigate(b);
                     return;
                 }
             }
             26 => {
-                (*(*b).catalog).folders = !(*(*b).catalog).folders;
+                if let Some(c) = &(*b).catalog {
+                    c.folders.set(!c.folders.get());
+                }
             }
             27 => {
-                (*(*b).catalog).results = !(*(*b).catalog).results;
+                if let Some(c) = &(*b).catalog {
+                    c.results.set(!c.results.get());
+                }
             }
             28 | 29 => {
                 catalog_mode(b, cmd == 29);
@@ -9452,9 +9592,11 @@ unsafe fn menu(b: *mut Browser, pt: tagPOINT, context: bool) {
                 (*b).filling = true;
                 {
                     let mut i: i32 = 0;
-                    while i < count((*b).rows) {
-                        if num(at((*b).rows, i), c"type".as_ptr().cast_mut())
-                            == (NODE_FOLDER as f64)
+                    while i < (*b).rows_view().count() {
+                        if num(
+                            (*b).rows_view().at(i).as_ptr().cast_mut(),
+                            c"type".as_ptr().cast_mut(),
+                        ) == (NODE_FOLDER as f64)
                         {
                             (SendMessageW(
                                 (*b).tree,
@@ -9467,7 +9609,7 @@ unsafe fn menu(b: *mut Browser, pt: tagPOINT, context: bool) {
                     }
                 }
                 (*b).filling = false;
-                if !(*b).catalog.is_null() {
+                if (*b).catalog.is_some() {
                     catalog_save_expansion(b);
                 }
                 return;
@@ -9475,9 +9617,11 @@ unsafe fn menu(b: *mut Browser, pt: tagPOINT, context: bool) {
             _ => {}
         }
     }
-    if !(*b).catalog.is_null() && cmd != 17 {
-        if !(*(*b).catalog).folders && !(*(*b).catalog).results && !(*b).show_preview {
-            (*(*b).catalog).results = true;
+    if (*b).catalog.is_some() && cmd != 17 {
+        if let Some(c) = &(*b).catalog {
+            if !c.folders.get() && !c.results.get() && !(*b).show_preview {
+                c.results.set(true);
+            }
         }
         catalog_save_view(b);
         catalog_results(b);
@@ -9823,15 +9967,17 @@ unsafe fn draw_swatch(b: *mut Browser, di: *mut tagDRAWITEMSTRUCT, i: i32) {
 }
 
 unsafe fn catalog_position(b: *mut Browser, w: i32, h: i32) {
-    let c: *mut CatalogPane = (*b).catalog;
+    let Some(c) = (*b).catalog.clone() else {
+        return;
+    };
     let search: bool = h >= 88;
     let nav: bool = (search as i32) != 0 && w >= 164;
     let full: bool = (search as i32) != 0 && w >= 211;
     let bar: bool = h >= 157;
     let mut top: i32 = if (search as i32) != 0 { 33 } else { 2 };
     let mut bottom: i32 = h - 4;
-    place_control((*c).previous, 4, 4, 25, 25, nav);
-    place_control((*c).forward, 31, 4, 25, 25, nav);
+    place_control(c.previous, 4, 4, 25, 25, nav);
+    place_control(c.forward, 31, 4, 25, 25, nav);
     place_control((*b).home, 58, 4, 25, 25, full);
     let mut left: i32 = if (full as i32) != 0 {
         85
@@ -9846,18 +9992,18 @@ unsafe fn catalog_position(b: *mut Browser, w: i32, h: i32) {
         25,
         search,
     );
-    place_control((*c).starred, w - 48, 4, 25, 25, full);
+    place_control(c.starred, w - 48, 4, 25, 25, full);
     place_control((*b).more, w - 21, 4, 25, 25, search);
     let filters: bool = (bar as i32) != 0
-        && (count((*c).terms_list) != 0
+        && (c.term_count() != 0
             || (*(&raw mut (*b).filter_path as *mut i8) as i32) != 0
             || ((*b).favorites as i32) != 0);
     let term: bool = (filters as i32) != 0
-        && (count((*c).terms_list) != 0 || (*(&raw mut (*b).filter_path as *mut i8) as i32) != 0)
+        && (c.term_count() != 0 || (*(&raw mut (*b).filter_path as *mut i8) as i32) != 0)
         && w > 168;
-    place_control((*c).parameter, 4, top, w - 88, 24, term);
+    place_control(c.parameter, 4, top, w - 88, 24, term);
     place_control(
-        (*c).terms,
+        c.terms,
         if (term as i32) != 0 { (w - 81) } else { 4 },
         top,
         if (term as i32) != 0 { 85 } else { w },
@@ -9871,7 +10017,7 @@ unsafe fn catalog_position(b: *mut Browser, w: i32, h: i32) {
         bottom -= 26;
     }
     let trees: bool = (bar as i32) != 0 && w >= 232;
-    place_control((*c).plants, 4, bottom, 52, 25, trees);
+    place_control(c.plants, 4, bottom, 52, 25, trees);
     left = if (trees as i32) != 0 { 59 } else { 4 };
     place_control(
         (*b).status,
@@ -9886,130 +10032,57 @@ unsafe fn catalog_position(b: *mut Browser, w: i32, h: i32) {
     if bar {
         bottom -= 4;
     }
-    let space: i32 = fmax(1.0f64, (bottom - top) as f64) as i32;
-    let mut enabled: [bool; 3] = [(*c).folders, (*c).results, (*b).show_preview];
-    let mut n: i32 = (enabled[0] as i32) + (enabled[1] as i32) + (enabled[2] as i32);
-    if (space < n * 72 && (enabled[2] as i32) != 0 && n > 1) {
-        enabled[2] = false;
-        n -= 1;
-    }
-    if (space < n * 65 && (enabled[0] as i32) != 0 && n > 1) {
-        enabled[0] = false;
-        n -= 1;
-    }
-    if n == 0 {
-        enabled[1] = true;
-        n = 1;
-    }
-    let gap: i32 = 5;
-    let available: i32 = space - (n - 1) * gap;
-    let mut total: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < 3 {
-            if enabled[i as usize] {
-                total += (*c).size[i as usize];
-            }
-            i += 1;
+    let layout = PaneLayout::calculate(
+        top,
+        bottom,
+        [c.folders.get(), c.results.get(), (*b).show_preview],
+        c.size.get(),
+    );
+    let sizes = layout.sizes;
+    let offset = layout.offsets;
+    let enabled = sizes.map(|n| n > 0);
+    c.sizes.set(sizes);
+    for (splitter, y) in c.split.into_iter().zip(layout.splitters) {
+        if let Some(y) = y {
+            place_control(splitter, 4, y, w, PaneLayout::GAP, true);
+        } else {
+            ShowWindow(splitter, 0);
         }
     }
-    let mut offset: [i32; 3] = [0; 3];
-    let mut splits: i32 = 0;
-    let mut remaining: i32 = available;
-    let mut parts: i32 = n;
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < 3 {
-            {
-                if !enabled[i as usize] {
-                    (*c).sizes[i as usize] = 0;
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                if parts != n {
-                    place_control(
-                        (*c).split[{
-                            let old = splits;
-                            splits += 1;
-                            old
-                        } as usize],
-                        4,
-                        top,
-                        w,
-                        gap,
-                        true,
-                    );
-                    top += gap;
-                }
-                offset[i as usize] = top;
-                let size: i32 = if parts == 1 {
-                    remaining
-                } else {
-                    (clamp(
-                        round(((remaining as f64) * (*c).size[i as usize]) / total),
-                        60.0f64,
-                        (remaining - 60 * (parts - 1)) as f64,
-                    ) as i32)
-                };
-                (*c).sizes[i as usize] = size;
-                remaining -= size;
-                parts -= 1;
-                total -= (*c).size[i as usize];
-                top += size;
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = splits;
-        while i < 2 {
-            ShowWindow((*c).split[i as usize], 0);
-            i += 1;
-        }
-    }
-    let mut title: i32 = if (*c).sizes[0] >= 92 { 22 } else { 0 };
-    place_control((*c).folders_title, 4, offset[0], w, title, title > 0);
+    let mut title: i32 = if sizes[0] >= 92 { 22 } else { 0 };
+    place_control(c.folders_title, 4, offset[0], w, title, title > 0);
     place_control(
         (*b).tree,
         4,
         offset[0] + title,
         w,
-        (*c).sizes[0] - title,
+        sizes[0] - title,
         enabled[0],
     );
-    title = if (*c).sizes[1] >= 75 { 27 } else { 0 };
+    title = if sizes[1] >= 75 { 27 } else { 0 };
     let buttons: i32 = if w > 256 { 140 } else { 54 };
+    place_control(c.results_title, 4, offset[1], w - buttons, title, title > 0);
     place_control(
-        (*c).results_title,
-        4,
-        offset[1],
-        w - buttons,
-        title,
-        title > 0,
-    );
-    place_control(
-        (*c).subfolders,
+        c.subfolders,
         w - 134,
         offset[1],
         83,
         24,
         title > 0 && w > 256,
     );
-    place_control((*c).mode, w - 48, offset[1], 52, 24, title > 0);
+    place_control(c.mode, w - 48, offset[1], 52, 24, title > 0);
     place_control(
-        (*c).list,
+        c.list,
         4,
         offset[1] + title,
         w,
-        (*c).sizes[1] - title,
+        sizes[1] - title,
         enabled[1],
     );
     if enabled[1] {
         catalog_width(b);
     }
-    let preview: i32 = (*c).sizes[2];
+    let preview: i32 = sizes[2];
     let side: bool = w >= 335 && preview >= 85;
     let info: i32 = if ((*b).show_details as i32) != 0 && preview >= 100 {
         (clamp((preview as f64) * 0.39f64, 45.0f64, 72.0f64) as i32)
@@ -10050,85 +10123,63 @@ unsafe extern "C" fn catalog_sash(
     data: u64,
 ) -> i64 {
     let Some(owner) = registered_panel(data) else {
-        return DefSubclassProc(h, msg, wp, lp);
+        return unsafe { DefSubclassProc(h, msg, wp, lp) };
     };
     let b = owner.state.as_ptr();
-    let c: *mut CatalogPane = (*b).catalog;
-    if msg == 513u32 {
-        let mut visible: [i32; 3] = [0; 3];
-        let mut n: i32 = 0;
-        {
-            let mut i: i32 = 0;
-            while i < 3 {
-                if (*c).sizes[i as usize] > 0 {
-                    visible[{
-                        let old = n;
-                        n += 1;
-                        old
-                    } as usize] = i;
+    // SAFETY: the ticket pins the panel, and the separate reference
+    // keeps its controls alive through synchronous capture changes.
+    let Some(c) = (unsafe { (*b).catalog.clone() }) else {
+        return unsafe { DefSubclassProc(h, msg, wp, lp) };
+    };
+    // SAFETY: the subclass receives a live window and the packed mouse
+    // coordinates. MapWindowPoints writes just the one local point.
+    unsafe {
+        match msg {
+            513 | 512 if msg == 513 || GetCapture() == h => {
+                let mut point = tagPOINT {
+                    x: 0,
+                    y: (lp >> 16) as i16 as i32,
+                };
+                MapWindowPoints(h, (*b).host, &raw mut point, 1);
+                if msg == 513 {
+                    if let Some(drag) =
+                        CatalogDrag::begin(sid, point.y, c.size.get(), c.sizes.get())
+                    {
+                        c.drag.set(Some(drag));
+                        SetCapture(h);
+                        if GetCapture() != h {
+                            c.drag.set(None);
+                        }
+                    }
+                } else if let Some(drag) = c.drag.get() {
+                    c.size
+                        .set(drag.move_by(ui_units(point.y.saturating_sub(drag.y))));
+                    size_browser(b);
                 }
-                i += 1;
+                return 0;
             }
+            31 if GetCapture() == h => {
+                if let Some(drag) = c.drag.take() {
+                    c.size.set(drag.start);
+                    size_browser(b);
+                }
+                if GetCapture() == h {
+                    ReleaseCapture();
+                }
+                return 0;
+            }
+            514 if GetCapture() == h => {
+                ReleaseCapture();
+                return 0;
+            }
+            533 => {
+                c.drag.set(None);
+                catalog_save_view(b);
+            }
+            _ => {}
         }
-        if sid + 1u64 >= (n as u64) {
-            return 0i64;
-        }
-        (*c).first = visible[sid as usize];
-        (*c).second = visible[(sid + 1u64) as usize];
-        (*c).drag_size[0] = (*c).sizes[(*c).first as usize];
-        (*c).drag_size[1] = (*c).sizes[(*c).second as usize];
-        memcpy(
-            (&raw mut (*c).start_size as *mut f64) as *mut c_void,
-            (&raw mut (*c).size as *mut f64) as *mut c_void,
-            size_of::<[f64; 3]>(),
-        );
-        let mut p: tagPOINT = tagPOINT {
-            x: 0,
-            y: (((((lp as u64) >> 16) & 65535u64) as u16) as i16) as i32,
-        };
-        MapWindowPoints(h, (*b).host, &raw mut p, 1u32);
-        (*c).drag_start = p.y;
-        SetCapture(h);
-        return 0i64;
+        sash_default(h, msg, wp, lp, false)
     }
-    if msg == 512u32 && GetCapture() == h {
-        let mut p: tagPOINT = tagPOINT {
-            x: 0,
-            y: (((((lp as u64) >> 16) & 65535u64) as u16) as i16) as i32,
-        };
-        MapWindowPoints(h, (*b).host, &raw mut p, 1u32);
-        let first: i32 = (*c).first;
-        let second: i32 = (*c).second;
-        let span: f64 = ((*c).drag_size[0] + (*c).drag_size[1]) as f64;
-        let share: f64 = clamp(
-            ((*c).drag_size[0] + ui_units(p.y - (*c).drag_start)) as f64,
-            60.0f64,
-            span - 60.0f64,
-        ) / span;
-        let total: f64 = (*c).start_size[first as usize] + (*c).start_size[second as usize];
-        (*c).size[first as usize] = share * total;
-        (*c).size[second as usize] = (1.0f64 - share) * total;
-        size_browser(b);
-        return 0i64;
-    }
-    if msg == 31u32 && GetCapture() == h {
-        memcpy(
-            (&raw mut (*c).size as *mut f64) as *mut c_void,
-            (&raw mut (*c).start_size as *mut f64) as *mut c_void,
-            size_of::<[f64; 3]>(),
-        );
-        size_browser(b);
-        ReleaseCapture();
-        return 0i64;
-    }
-    if msg == 514u32 && GetCapture() == h {
-        ReleaseCapture();
-        return 0i64;
-    }
-    if msg == 533u32 {
-        catalog_save_view(b);
-    }
-    return sash_default(h, msg, wp, lp, false);
 }
 
 unsafe fn thumbnail_list(size: i32) -> *mut c_void {
@@ -10158,7 +10209,7 @@ unsafe fn browser_scale(b: *mut Browser) {
         clear_swatches(f);
         height = SWATCH_PIXELS + 4;
     }
-    if !(*b).catalog.is_null() || (*b).index == P_LIBRARY || (*b).index == P_OPENINGS {
+    if (*b).catalog.is_some() || (*b).index == P_LIBRARY || (*b).index == P_OPENINGS {
         let c: *mut CatalogImages = &raw mut (*b).pictures;
         (*c).pending = 0;
         (*c).next = 0u32;
@@ -10169,18 +10220,18 @@ unsafe fn browser_scale(b: *mut Browser) {
         );
         {
             let mut i: i32 = 0;
-            while i < (if !(*b).catalog.is_null() { 2 } else { 1 }) {
+            while i < (if (*b).catalog.is_some() { 2 } else { 1 }) {
                 {
-                    let size: i32 = if !(*b).catalog.is_null() {
+                    let size: i32 = if (*b).catalog.is_some() {
                         (if i != 0 { CATALOG_SMALL } else { CATALOG_TILE })
                     } else {
                         CATALOG_TREE
                     };
                     let old: *mut c_void = (*c).images[i as usize];
                     (*c).images[i as usize] = thumbnail_list(thumbnail_px(size));
-                    if !(*b).catalog.is_null() {
+                    if (*b).catalog.is_some() {
                         (SendMessageW(
-                            (*(*b).catalog).list,
+                            (*b).catalog_list(),
                             (4096 + 3) as u32,
                             (if i != 0 { 1 } else { 0 }) as u64,
                             (*c).images[i as usize] as i64,
@@ -10200,9 +10251,9 @@ unsafe fn browser_scale(b: *mut Browser) {
                 i += 1;
             }
         }
-        if !(*b).catalog.is_null() {
+        if (*b).catalog.is_some() {
             (SendMessageW(
-                (*(*b).catalog).list,
+                (*b).catalog_list(),
                 (4096 + 53) as u32,
                 0u64,
                 (((((((ui_px(90) as u64) & 65535u64) as u16) as u32)
@@ -10218,66 +10269,19 @@ unsafe fn browser_scale(b: *mut Browser) {
 }
 
 unsafe fn catalog_init(b: *mut Browser) {
-    let c: *mut CatalogPane = (calloc(1usize, size_of::<CatalogPane>()) as *mut CatalogPane);
-    if c.is_null() {
-        return;
-    }
-    (*b).catalog = c;
-    let pref: *mut Json = catalog_prefs();
-    let panels: *mut Json = get(pref, c"panels".as_ptr().cast_mut());
-    let sizes: *mut Json = get(pref, c"sizes".as_ptr().cast_mut());
-    (*b).deep = option(pref, c"subfolders".as_ptr().cast_mut(), (*b).deep);
-    (*b).show_preview = option(panels, c"preview".as_ptr().cast_mut(), (*b).show_preview);
-    (*b).show_details = option(panels, c"details".as_ptr().cast_mut(), (*b).show_details);
-    (*c).folders = option(panels, c"folders".as_ptr().cast_mut(), true);
-    (*c).results = option(panels, c"results".as_ptr().cast_mut(), true);
-    if !(*b).show_preview && !(*c).folders && !(*c).results {
-        (*c).results = true;
-    }
-    snprintf(
-        &raw mut (*b).filter_path as *mut i8,
-        size_of::<[i8; 1024]>(),
-        c"%s".as_ptr().cast_mut(),
-        text(pref, c"folder".as_ptr().cast_mut()),
-    );
-    let mut defaults: [f64; 3] = [1.0f64, 1.6f64, 0.9f64];
-    {
-        let mut i: i32 = 0;
-        while i < 3 {
-            {
-                let v0: *mut Json = at(sizes, i);
-                (*c).size[i as usize] = (if !v0.is_null()
-                    && (*v0).kind == NUMBER
-                    && (*v0).number > 0.05f64
-                    && (*v0).number < 100.0f64
-                {
-                    (*v0).number
-                } else {
-                    defaults[i as usize]
-                });
-            }
-            i += 1;
-        }
-    }
-    (*c).terms_list = node(ARRAY);
-    (*c).history = node(ARRAY);
-    (*c).cursor = -1i32;
-    (*c).tiles = !is(
-        pref,
-        c"mode".as_ptr().cast_mut(),
-        c"list".as_ptr().cast_mut(),
-    );
-    (*c).list = part(
+    let pref = PlanRef::from_raw(catalog_prefs());
+    let mut c = catalog_settings(&mut *b, pref);
+    c.list = part(
         b,
         wide_ptr!("SysListView32"),
         wide_ptr!(""),
         (((((((8388608 | 65536) | 256) | 64) | 4) | 8) | 16384)
-            | (if ((*c).tiles as i32) != 0 { 0 } else { 1 })) as u32,
+            | (if (c.tiles.get() as i32) != 0 { 0 } else { 1 })) as u32,
         B_RESULTS,
     );
-    SetWindowSubclass((*c).list, results_proc, 1u64, (*b).ticket);
+    SetWindowSubclass(c.list, results_proc, 1u64, (*b).ticket);
     (SendMessageW(
-        (*c).list,
+        c.list,
         (4096 + 54) as u32,
         0u64,
         (((65536 | 32) | 16384) | 1024) as i64,
@@ -10296,68 +10300,68 @@ unsafe fn catalog_init(b: *mut Browser) {
                     },
                     ..Default::default()
                 };
-                (SendMessageW((*c).list, (4096 + 97) as u32, i as u64, &raw mut col as i64) as i32);
-                (*c).split[i as usize] =
+                (SendMessageW(c.list, (4096 + 97) as u32, i as u64, &raw mut col as i64) as i32);
+                c.split[i as usize] =
                     part(b, wide_ptr!("STATIC"), wide_ptr!(""), 256u32, B_SPLIT0 + i);
-                SetWindowSubclass((*c).split[i as usize], catalog_sash, i as u64, (*b).ticket);
+                SetWindowSubclass(c.split[i as usize], catalog_sash, i as u64, (*b).ticket);
             }
             i += 1;
         }
     }
     let pushstyle: u32 = (0 | 65536) as u32;
     let checkstyle: u32 = ((2 | 4096) | 65536) as u32;
-    (*c).previous = part(
+    c.previous = part(
         b,
         wide_ptr!("BUTTON"),
         wide_ptr!("←"),
         pushstyle,
         B_PREVIOUS,
     );
-    (*c).forward = part(b, wide_ptr!("BUTTON"), wide_ptr!("→"), pushstyle, B_FORWARD);
-    (*c).starred = part(
+    c.forward = part(b, wide_ptr!("BUTTON"), wide_ptr!("→"), pushstyle, B_FORWARD);
+    c.starred = part(
         b,
         wide_ptr!("BUTTON"),
         wide_ptr!("☆"),
         checkstyle,
         B_STARRED,
     );
-    (*c).mode = part(b, wide_ptr!("BUTTON"), wide_ptr!("List"), pushstyle, B_MODE);
-    (*c).subfolders = part(
+    c.mode = part(b, wide_ptr!("BUTTON"), wide_ptr!("List"), pushstyle, B_MODE);
+    c.subfolders = part(
         b,
         wide_ptr!("BUTTON"),
         wide_ptr!("Subfolders"),
         checkstyle,
         B_SUBFOLDERS,
     );
-    (*c).plants = part(
+    c.plants = part(
         b,
         wide_ptr!("BUTTON"),
         wide_ptr!("Plants"),
         pushstyle,
         B_PLANTS,
     );
-    (*c).parameter = part(
+    c.parameter = part(
         b,
         wide_ptr!("BUTTON"),
         wide_ptr!(""),
         pushstyle,
         B_PARAMETER,
     );
-    (*c).terms = part(
+    c.terms = part(
         b,
         wide_ptr!("BUTTON"),
         wide_ptr!("Filters"),
         pushstyle,
         B_TERMS,
     );
-    (*c).folders_title = part(
+    c.folders_title = part(
         b,
         wide_ptr!("STATIC"),
         wide_ptr!("Folders"),
         (12 | 512) as u32,
         B_FOLDERS_TITLE,
     );
-    (*c).results_title = part(
+    c.results_title = part(
         b,
         wide_ptr!("STATIC"),
         wide_ptr!("Filter Results"),
@@ -10378,57 +10382,36 @@ unsafe fn catalog_init(b: *mut Browser) {
         app().instance.get(),
         null_mut::<c_void>(),
     );
-    control_tip(tips, (*b).host, (*c).previous, wide_ptr!("Back"));
-    control_tip(tips, (*b).host, (*c).forward, wide_ptr!("Forward"));
+    control_tip(tips, (*b).host, c.previous, wide_ptr!("Back"));
+    control_tip(tips, (*b).host, c.forward, wide_ptr!("Forward"));
     control_tip(
         tips,
         (*b).host,
         (*b).home,
         wide_ptr!("Show all folders and clear filters"),
     );
-    control_tip(
-        tips,
-        (*b).host,
-        (*c).starred,
-        wide_ptr!("Show favorites only"),
-    );
+    control_tip(tips, (*b).host, c.starred, wide_ptr!("Show favorites only"));
     control_tip(
         tips,
         (*b).host,
         (*b).favorite,
         wide_ptr!("Add or remove the selected favorite"),
     );
+    control_tip(tips, (*b).host, c.terms, wide_ptr!("Remove search filters"));
     control_tip(
         tips,
         (*b).host,
-        (*c).terms,
-        wide_ptr!("Remove search filters"),
-    );
-    control_tip(
-        tips,
-        (*b).host,
-        (*c).subfolders,
+        c.subfolders,
         wide_ptr!("Search subfolders"),
     );
-    control_tip(tips, (*b).host, (*c).plants, wide_ptr!("Plant Chooser"));
+    control_tip(tips, (*b).host, c.plants, wide_ptr!("Plant Chooser"));
     control_tip(
         tips,
         (*b).host,
         (*b).more,
         wide_ptr!("Library Browser settings"),
     );
-}
-
-unsafe fn catalog_dispose(b: *mut Browser) {
-    let c: *mut CatalogPane = (*b).catalog;
-    if c.is_null() {
-        return;
-    }
-    drop((*c).items);
-    drop((*c).terms_list);
-    drop((*c).history);
-    free(c as *mut c_void);
-    (*b).catalog = null_mut::<CatalogPane>();
+    (*b).catalog = Some(Rc::new(c));
 }
 
 unsafe fn size_browser(b: *mut Browser) {
@@ -10439,7 +10422,7 @@ unsafe fn size_browser(b: *mut Browser) {
     GetClientRect((*b).host, &raw mut r);
     let w: i32 = fmax(1.0f64, (ui_units(r.right) - 8) as f64) as i32;
     let h: i32 = ui_units(r.bottom);
-    if !(*b).catalog.is_null() {
+    if (*b).catalog.is_some() {
         catalog_position(b, w, h);
         return;
     }
@@ -10512,7 +10495,7 @@ unsafe fn size_browser(b: *mut Browser) {
         ShowWindow((*b).child_list, 0);
     }
     let field0: *mut Json = if !(*b).value.is_null() {
-        property_item(b, current_row(b))
+        property_item(b, current_row(b).raw())
     } else {
         null_mut::<Json>()
     };
@@ -10680,133 +10663,117 @@ unsafe fn size_browser(b: *mut Browser) {
 }
 
 unsafe fn catalog_pop(b: *mut Browser, index: i32) {
-    let c: *mut CatalogPane = (*b).catalog;
-    if index >= 0 {
-        remove_at((*c).terms_list, index);
-    } else {
-        (*b).filter_path[0] = 0 as i8;
-        (*c).forced = false;
+    // SAFETY: the command pins the panel. Navigation can send messages,
+    // so release the terms borrow before updating controls.
+    unsafe {
+        let Some(c) = (*b).catalog.clone() else {
+            return;
+        };
+        if index >= 0 {
+            c.navigation.borrow_mut().remove(index);
+        } else {
+            (*b).filter_path[0] = 0;
+        }
+        c.forced.set(false);
+        catalog_navigate(b);
     }
-    catalog_navigate(b);
 }
 
 unsafe fn catalog_filters(b: *mut Browser) {
-    let c: *mut CatalogPane = (*b).catalog;
-    let m: *mut c_void = CreatePopupMenu();
-    if (*(&raw mut (*b).filter_path as *mut i8)) != 0 {
-        AppendMenuW(m, 0u32, 50u64, wide_ptr!("Remove folder filter"));
-    }
-    if (*b).favorites {
-        AppendMenuW(m, 0u32, 51u64, wide_ptr!("Remove favorites filter"));
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count((*c).terms_list) {
-            {
-                let mut term: [u16; 512] = [0; 512];
-                let mut entry: [u16; 528] = [0; 528];
-                write_wide(
-                    &mut term,
-                    PlanRef::from_raw(at((*c).terms_list, i)).as_text(),
-                );
-                swprintf(
-                    &raw mut entry as *mut u16,
-                    (((size_of::<[u16; 528]>() / size_of::<u16>()) as i32) as usize),
-                    wide_ptr!("Remove %ls"),
-                    &raw mut term as *mut u16,
-                );
-                AppendMenuW(m, 0u32, (i + 1) as u64, &raw mut entry as *mut u16);
-            }
-            i += 1;
+    // SAFETY: the popup can dispatch other editor messages. This callback
+    // retains the pane and menu text, but no borrow of the active filters.
+    let Some(c) = (unsafe { (*b).catalog.clone() }) else {
+        return;
+    };
+    let generation = c.generation.get();
+    let terms = c.navigation.borrow().searches();
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
         }
-    }
-    AppendMenuW(m, 2048u32, 0u64, null_mut::<u16>());
-    AppendMenuW(m, 0u32, 52u64, wide_ptr!("Clear All Filters"));
-    let mut rect: tagRECT = tagRECT::default();
-    GetWindowRect((*c).terms, &raw mut rect);
-    let cmd: i32 = native_popup(
-        m,
-        (256 | 2) as u32,
-        rect.left,
-        rect.bottom,
-        app().main.get(),
-    );
-    DestroyMenu(m);
-    if cmd == 50 {
-        catalog_pop(b, -1i32);
-    } else if cmd == 51 {
-        (*b).favorites = false;
-        catalog_navigate(b);
-    } else if cmd == 52 {
-        browser_reveal((*b).index, c"".as_ptr().cast_mut());
-    } else if cmd > 0 && cmd <= count((*c).terms_list) {
-        catalog_pop(b, cmd - 1);
+        if (*b).filter_path[0] != 0 {
+            AppendMenuW(menu, 0, 50, wide_ptr!("Remove folder filter"));
+        }
+        if (*b).favorites {
+            AppendMenuW(menu, 0, 51, wide_ptr!("Remove favorites filter"));
+        }
+        for (i, term) in terms.iter().enumerate() {
+            let mut label: Vec<u16> = "Remove "
+                .encode_utf16()
+                .chain(term.iter().copied())
+                .chain([0])
+                .collect();
+            AppendMenuW(menu, 0, (i + 1) as u64, label.as_mut_ptr());
+        }
+        AppendMenuW(menu, 2048, 0, null_mut());
+        AppendMenuW(menu, 0, 52, wide_ptr!("Clear All Filters"));
+        let mut rect = tagRECT::default();
+        GetWindowRect(c.terms, &raw mut rect);
+        let cmd = native_popup(menu, 256 | 2, rect.left, rect.bottom, app().main.get());
+        DestroyMenu(menu);
+        if generation != c.generation.get() || (*b).host.is_null() {
+            return;
+        }
+        match cmd {
+            50 => catalog_pop(b, -1),
+            51 => {
+                (*b).favorites = false;
+                catalog_navigate(b);
+            }
+            52 => browser_reveal((*b).index, c"".as_ptr().cast_mut()),
+            n if n > 0 && n as usize <= terms.len() => catalog_pop(b, n - 1),
+            _ => {}
+        }
     }
 }
 
 unsafe fn catalog_widen(b: *mut Browser) {
-    if (*(*b).catalog).forced {
-        (*b).filter_path[0] = 0 as i8;
-        (*(*b).catalog).forced = false;
+    let panel = unsafe { &mut *b };
+    if panel
+        .catalog
+        .as_ref()
+        .is_some_and(|c| c.forced.replace(false))
+    {
+        panel.filter_path[0] = 0;
     }
 }
 
 unsafe fn catalog_commit(b: *mut Browser) {
-    let c: *mut CatalogPane = (*b).catalog;
-    let mut query: [u16; 512] = [0; 512];
-    GetWindowTextW(
-        (*b).search,
-        &raw mut query as *mut u16,
-        ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-    );
-    let mut begin: *mut u16 = &raw mut query as *mut u16;
-    while iswctype(*begin, 8u16) != 0 {
-        begin = begin.add(1);
+    let mut query = [0; 512];
+    // SAFETY: the search control fills a local buffer. Its notifications
+    // cannot invalidate the query or borrow the terms while they change.
+    unsafe {
+        let Some(c) = (*b).catalog.clone() else {
+            return;
+        };
+        GetWindowTextW((*b).search, query.as_mut_ptr(), query.len() as i32);
+        if after_spaces(wide_content(&query)).is_empty() {
+            return;
+        }
+        if c.term_count() >= CATALOG_TERMS as i32 {
+            SetWindowTextW((*b).status, wide_ptr!("Remove a filter first"));
+            return;
+        }
+        catalog_widen(b);
+        if !c.navigation.borrow_mut().push(&query) {
+            return;
+        }
+        SetWindowTextW((*b).search, wide_ptr!(""));
+        catalog_navigate(b);
     }
-    let mut n: i32 = wcslen(begin) as i32;
-    while n > 0 && iswctype(*begin.offset((n - 1) as isize), 8u16) != 0 {
-        (*begin.offset({
-            n -= 1;
-            n
-        } as isize)) = 0u16;
-    }
-    if n == 0 {
-        return;
-    }
-    if count((*c).terms_list) >= CATALOG_TERMS {
-        SetWindowTextW((*b).status, wide_ptr!("Remove a filter first"));
-        return;
-    }
-    catalog_widen(b);
-    let mut term: [i8; 2048] = [0; 2048];
-    if (WideCharToMultiByte(
-        65001u32,
-        0u32,
-        begin,
-        -1i32,
-        &raw mut term as *mut i8,
-        (size_of::<[i8; 2048]>() as i32),
-        null_mut::<i8>(),
-        null_mut::<i32>(),
-    ) == 0)
-    {
-        return;
-    }
-    if !member((*c).terms_list, &raw mut term as *mut i8) {
-        push((*c).terms_list, string_value(&raw mut term as *mut i8));
-    }
-    SetWindowTextW((*b).search, wide_ptr!(""));
-    catalog_navigate(b);
 }
 
 unsafe fn catalog_key(b: *mut Browser, m: *mut tagMSG, ctrl: bool, shift: bool) -> bool {
-    let c: *mut CatalogPane = (*b).catalog;
+    let Some(c) = (*b).catalog.clone() else {
+        return false;
+    };
     let key: i32 = (*m).wParam as i32;
     if (*m).hwnd == (*b).search {
         if key == 13 {
             if shift {
-                SetFocus(if ((*c).results as i32) != 0 {
-                    (*c).list
+                SetFocus(if (c.results.get() as i32) != 0 {
+                    c.list
                 } else {
                     (*b).tree
                 });
@@ -10815,17 +10782,17 @@ unsafe fn catalog_key(b: *mut Browser, m: *mut tagMSG, ctrl: bool, shift: bool) 
             }
             return true;
         }
-        if key == 8 && GetWindowTextLengthW((*b).search) == 0 && count((*c).terms_list) != 0 {
-            catalog_pop(b, count((*c).terms_list) - 1);
+        if key == 8 && GetWindowTextLengthW((*b).search) == 0 && c.term_count() != 0 {
+            catalog_pop(b, c.term_count() - 1);
             return true;
         }
         if key == 40
-            && ((*c).results as i32) != 0
-            && (SendMessageW((*c).list, (4096 + 4) as u32, 0u64, 0i64) as i32) != 0
+            && (c.results.get() as i32) != 0
+            && (SendMessageW(c.list, (4096 + 4) as u32, 0u64, 0i64) as i32) != 0
         {
-            SetFocus((*c).list);
+            SetFocus(c.list);
             if ((SendMessageW(
-                (*c).list,
+                c.list,
                 (4096 + 12) as u32,
                 -1i32 as u64,
                 (((((((2u64 & 65535u64) as u16) as u32)
@@ -10837,26 +10804,22 @@ unsafe fn catalog_key(b: *mut Browser, m: *mut tagMSG, ctrl: bool, shift: bool) 
                 let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                 _macro_lvi.stateMask = (2 | 1) as u32;
                 _macro_lvi.state = (2 | 1) as u32;
-                SendMessageW(
-                    (*c).list,
-                    (4096 + 43) as u32,
-                    0u64,
-                    &raw mut _macro_lvi as i64,
-                );
+                SendMessageW(c.list, (4096 + 43) as u32, 0u64, &raw mut _macro_lvi as i64);
             }
             return true;
         }
     }
-    if (*m).hwnd == (*c).list {
+    if (*m).hwnd == c.list {
         if key == 13 {
-            let row: *mut Json = current_row(b);
+            let selected_row = current_row(b);
+            let row = selected_row.raw();
             if num(row, c"type".as_ptr().cast_mut()) == (NODE_ASSET as f64) {
                 activate(b, row);
             }
             return true;
         }
         if (ctrl as i32) != 0 && key == 68 {
-            favorite(b, current_row(b));
+            favorite(b, current_row(b).raw());
             return true;
         }
         if key == 8 {
@@ -10876,7 +10839,7 @@ unsafe fn catalog_key(b: *mut Browser, m: *mut tagMSG, ctrl: bool, shift: bool) 
 }
 
 unsafe fn catalog_popup(b: *mut Browser, mut p: tagPOINT) {
-    let list: *mut c_void = (*(*b).catalog).list;
+    let list: *mut c_void = (*b).catalog_list();
     if p.x == (-1i32) && p.y == (-1i32) {
         let index: i32 = (SendMessageW(
             list,
@@ -10951,13 +10914,15 @@ unsafe fn catalog_popup(b: *mut Browser, mut p: tagPOINT) {
 }
 
 unsafe fn catalog_message(b: *mut Browser, msg: u32, wp: u64, lp: i64, reply: *mut i64) -> bool {
-    let c: *mut CatalogPane = (*b).catalog;
+    let Some(c) = (*b).catalog.clone() else {
+        return false;
+    };
     if msg == ((32768 + 68) as u32) {
         let index: i32 = lp as i32;
         if (wp == ((*b).generation as u64)
             && index
                 == (SendMessageW(
-                    (*c).list,
+                    c.list,
                     (4096 + 12) as u32,
                     -1i32 as u64,
                     (((((((2u64 & 65535u64) as u16) as u32)
@@ -10965,7 +10930,7 @@ unsafe fn catalog_message(b: *mut Browser, msg: u32, wp: u64, lp: i64, reply: *m
                         as i32) as u32) as i64),
                 ) as i32))
         {
-            activate(b, catalog_row(c, index));
+            activate(b, catalog_row(&c, index).raw());
         }
         return true;
     }
@@ -10979,7 +10944,7 @@ unsafe fn catalog_message(b: *mut Browser, msg: u32, wp: u64, lp: i64, reply: *m
         }
     }
     if msg == 123u32 {
-        if (wp as *mut c_void) == (*c).list {
+        if (wp as *mut c_void) == c.list {
             catalog_popup(
                 b,
                 tagPOINT {
@@ -10994,7 +10959,7 @@ unsafe fn catalog_message(b: *mut Browser, msg: u32, wp: u64, lp: i64, reply: *m
             _macro_lvi.stateMask = 2u32;
             _macro_lvi.state = 0u32;
             SendMessageW(
-                (*c).list,
+                c.list,
                 (4096 + 43) as u32,
                 -1i32 as u64,
                 &raw mut _macro_lvi as i64,
@@ -11030,11 +10995,11 @@ unsafe fn catalog_message(b: *mut Browser, msg: u32, wp: u64, lp: i64, reply: *m
                     return true;
                 }
                 B_MODE => {
-                    catalog_mode(b, !(*c).tiles);
+                    catalog_mode(b, !c.tiles.get());
                     return true;
                 }
                 B_SUBFOLDERS => {
-                    (*c).forced = false;
+                    c.forced.set(false);
                     (*b).deep = !(*b).deep;
                     catalog_save_view(b);
                     catalog_results(b);
@@ -11045,7 +11010,7 @@ unsafe fn catalog_message(b: *mut Browser, msg: u32, wp: u64, lp: i64, reply: *m
                     return true;
                 }
                 B_PARAMETER => {
-                    catalog_pop(b, count((*c).terms_list) - 1);
+                    catalog_pop(b, c.term_count() - 1);
                     return true;
                 }
                 B_TERMS => {
@@ -11071,7 +11036,7 @@ unsafe fn catalog_message(b: *mut Browser, msg: u32, wp: u64, lp: i64, reply: *m
                     (null_mut::<c_void>() as i64),
                 ) as *mut c_void),
             );
-            (*c).forced = false;
+            c.forced.set(false);
             if !folder.is_null() && !(strcmp(id(folder), &raw mut (*b).filter_path as *mut i8) == 0)
             {
                 snprintf(
@@ -11091,7 +11056,7 @@ unsafe fn catalog_message(b: *mut Browser, msg: u32, wp: u64, lp: i64, reply: *m
         }
         return false;
     }
-    if (*n).hwndFrom != (*c).list {
+    if (*n).hwndFrom != c.list {
         return false;
     }
     if (*n).code == (-177i32 as u32) {
@@ -11103,16 +11068,15 @@ unsafe fn catalog_message(b: *mut Browser, msg: u32, wp: u64, lp: i64, reply: *m
     }
     if (*n).code == (-158i32 as u32) {
         let tip: *mut tagNMLVGETINFOTIPW = lp as *mut tagNMLVGETINFOTIPW;
-        let r: *mut Json = catalog_row(c, (*tip).iItem);
+        let snapshot = catalog_row(&c, (*tip).iItem);
+        let r = snapshot.raw();
         if !r.is_null() {
-            let mut details: [i8; 2048] = [0; 2048];
-            catalog_result_details(
-                &raw mut details as *mut i8,
-                r,
-                asset_of(r),
-                num(r, c"source".as_ptr().cast_mut()) as i32,
-                0,
-            );
+            let mut details = fixed_text::<2048>(&catalog_result_details(
+                PlanRef::from_raw(plan()),
+                PlanRef::from_raw(r),
+                PlanRef::from_raw(asset_of(r)),
+                false,
+            ));
             wide(
                 (*tip).pszText,
                 (*tip).cchTextMax,
@@ -11124,7 +11088,7 @@ unsafe fn catalog_message(b: *mut Browser, msg: u32, wp: u64, lp: i64, reply: *m
     if (*n).code == (-101i32 as u32) {
         let lv: *mut tagNMLISTVIEW = lp as *mut tagNMLISTVIEW;
         if ((*lv).uChanged & 8u32) != 0 && (((*lv).uNewState ^ (*lv).uOldState) & 2u32) != 0 {
-            if (SendMessageW((*c).list, (4096 + 50) as u32, 0u64, 0i64) as u32) == 0 {
+            if (SendMessageW(c.list, (4096 + 50) as u32, 0u64, 0i64) as u32) == 0 {
                 (*b).selected[0] = 0 as i8;
             }
             preview_selection(b);
@@ -11134,7 +11098,7 @@ unsafe fn catalog_message(b: *mut Browser, msg: u32, wp: u64, lp: i64, reply: *m
     if (*n).code == (-2i32 as u32) || (*n).code == (-4i32 as u32) {
         let i: i32 = (if (*n).code == (-4i32 as u32) {
             (SendMessageW(
-                (*c).list,
+                c.list,
                 (4096 + 12) as u32,
                 -1i32 as u64,
                 (((((((2u64 & 65535u64) as u16) as u32)
@@ -11150,7 +11114,7 @@ unsafe fn catalog_message(b: *mut Browser, msg: u32, wp: u64, lp: i64, reply: *m
                 _macro_lvi.stateMask = (2 | 1) as u32;
                 _macro_lvi.state = (2 | 1) as u32;
                 SendMessageW(
-                    (*c).list,
+                    c.list,
                     (4096 + 43) as u32,
                     i as u64,
                     &raw mut _macro_lvi as i64,
@@ -11298,7 +11262,7 @@ unsafe extern "C" fn browser_proc(
         palette_notify(b, lp as *mut tagNMHDR);
         return 0i64;
     }
-    if !(*b).catalog.is_null() {
+    if (*b).catalog.is_some() {
         let mut reply: i64 = 0i64;
         if catalog_message(b, msg, wp, lp, &raw mut reply) {
             return reply;
@@ -11306,7 +11270,8 @@ unsafe extern "C" fn browser_proc(
     }
     if msg == ((32768 + 67) as u32) {
         if wp == ((*b).generation as u64) {
-            let row: *mut Json = current_row(b);
+            let selected_row = current_row(b);
+            let row = selected_row.raw();
             if lp == 0 || lp == (handle_of(b, row) as i64) {
                 activate(b, row);
             }
@@ -11371,10 +11336,10 @@ unsafe extern "C" fn browser_proc(
                     return 0i64;
                 }
                 B_USE => {
-                    if !(*b).value.is_null() && !property_item(b, current_row(b)).is_null() {
+                    if !(*b).value.is_null() && !property_item(b, current_row(b).raw()).is_null() {
                         property_apply(b);
                     } else {
-                        activate(b, current_row(b));
+                        activate(b, current_row(b).raw());
                     }
                     return 0i64;
                 }
@@ -11382,7 +11347,7 @@ unsafe extern "C" fn browser_proc(
                     if (*b).index == P_HISTORY {
                         dispatch_browser(REDO);
                     } else {
-                        favorite(b, current_row(b));
+                        favorite(b, current_row(b).raw());
                     }
                     return 0i64;
                 }
@@ -11446,15 +11411,18 @@ unsafe extern "C" fn browser_proc(
             }
             return 0i64;
         }
-        if (!(*b).strip.is_null() || ((*b).catalog.is_null() && !(*b).pictures.images[0].is_null()))
+        if (!(*b).strip.is_null() || ((*b).catalog.is_none() && !(*b).pictures.images[0].is_null()))
             && (*n).code == (-452i32 as u32)
         {
             let item: *mut tagTVITEMW = &raw mut (*(lp as *mut tagTVDISPINFOW)).item;
-            let row: *mut Json = at((*b).rows, ((*item).lParam as i32) - 1);
+            let Some(index) = (*b).tagged_index((*item).lParam) else {
+                return 0;
+            };
+            let row = (*b).rows_view().at(index as i32).as_ptr().cast_mut();
             let i: i32 = if !(*b).strip.is_null() {
                 swatch_index((*b).strip, asset_of(row))
             } else {
-                catalog_image(b, ((*item).lParam as i32) - 1, false)
+                catalog_image(b, index as i32, false)
             };
             if ((*item).mask & 2u32) != 0 {
                 (*item).iImage = i;
@@ -11953,7 +11921,7 @@ pub unsafe extern "C" fn browser_refresh(index: i32, model: bool) {
     if !(*b).child_list.is_null()
         && (*(&raw mut (*b).query as *mut u16)) == 0
         && !model
-        && !(*b).rows.is_null()
+        && (*b).rows.is_some()
         && !changed0
         && !tools
         && palette_current() == (*b).child_family
@@ -11994,15 +11962,15 @@ pub unsafe extern "C" fn browser_refresh(index: i32, model: bool) {
         return;
     }
     if (asset_panel(index) as i32) != 0
-        && !(*b).rows.is_null()
+        && (*b).rows.is_some()
         && catalog_stamp(b) == (*b).catalog_stamp
     {
         if (selection as i32) != 0 || (changed0 as i32) != 0 || (model as i32) != 0 {
             preview_selection(b);
-        } else if !(*b).catalog.is_null() && (tools as i32) != 0 {
+        } else if (*b).catalog.is_some() && (tools as i32) != 0 {
             catalog_buttons(
                 b,
-                SendMessageW((*(*b).catalog).list, (4096 + 4) as u32, 0u64, 0i64) as i32,
+                SendMessageW((*b).catalog_list(), (4096 + 4) as u32, 0u64, 0i64) as i32,
             );
         }
         return;
@@ -12048,15 +12016,13 @@ pub unsafe extern "C" fn browser_reveal(index: i32, key: *mut i8) {
             &raw mut path as *mut i8,
         );
     }
-    if !(*b).catalog.is_null() {
-        let c: *mut CatalogPane = (*b).catalog;
-        drop((*c).terms_list);
-        (*c).terms_list = node(ARRAY);
-        (*c).forced = (*(&raw mut path as *mut i8) as i32) != 0;
-        (*c).results = true;
+    if let Some(c) = (*b).catalog.clone() {
+        c.navigation.borrow_mut().terms.clear();
+        c.forced.set(path[0] != 0);
+        c.results.set(true);
         (*b).selected[0] = 0 as i8;
         (*b).filling = false;
-        if (*c).items.is_null() {
+        if c.items.borrow().is_none() {
             populate(b);
         } else {
             catalog_navigate(b);
@@ -12073,7 +12039,11 @@ pub unsafe extern "C" fn browser_reveal(index: i32, key: *mut i8) {
     (*b).filling = false;
     populate(b);
     if (*(&raw mut path as *mut i8)) != 0 {
-        let r: *mut Json = find_id((*b).rows, &raw mut path as *mut i8);
+        let r: *mut Json = (*b)
+            .rows_view()
+            .find_id(fixed_cstr(&path))
+            .as_ptr()
+            .cast_mut();
         if !r.is_null() {
             let h: *mut c_void = handle_of(b, r);
             (SendMessageW((*b).tree, (4352 + 2) as u32, 2u64, h as i64) as i32);
@@ -12121,7 +12091,7 @@ pub unsafe extern "C" fn browser_input(m: *mut tagMSG) -> bool {
                         return true;
                     }
                     if (*m).wParam == 27u64 {
-                        property_load(b, property_item(b, current_row(b)));
+                        property_load(b, property_item(b, current_row(b).raw()));
                         SetFocus((*b).tree);
                         return true;
                     }
@@ -12144,7 +12114,7 @@ pub unsafe extern "C" fn browser_input(m: *mut tagMSG) -> bool {
                     dispatch_browser(if (*m).wParam == 38u64 { UNDO } else { REDO });
                     return true;
                 }
-                if !(*b).catalog.is_null() && (catalog_key(b, m, ctrl, shift) as i32) != 0 {
+                if (*b).catalog.is_some() && (catalog_key(b, m, ctrl, shift) as i32) != 0 {
                     return true;
                 }
                 if !(*b).child_list.is_null()
@@ -12248,7 +12218,7 @@ pub unsafe extern "C" fn browser_input(m: *mut tagMSG) -> bool {
                 {
                     project_action(
                         b,
-                        current_row(b),
+                        current_row(b).raw(),
                         if (*m).wParam == 113u64 {
                             PB_RENAME
                         } else {
@@ -12294,4 +12264,284 @@ pub unsafe extern "C" fn browser_dispose() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+
+    fn data(bytes: &[u8]) -> json::Owned {
+        json::Owned::from_bytes(bytes).unwrap()
+    }
+
+    fn catalogs(root: PlanRef<'_>) -> Catalogs<'_> {
+        Catalogs {
+            library: root,
+            plan: root.field(c"plan"),
+            user: root.field(c"user"),
+            favorites: root.field(c"favorites"),
+        }
+    }
+
+    #[test]
+    fn catalog_search_preserves_paths_phrases_credits_and_aliases() {
+        let book = data(br#"{"id":"123","name":"Blue book","category":" / Furniture /  Tables // ","creator":"A. Smith","collection":"My Home","keywords":["open","paper"]}"#);
+        let path = AssetSource::Object.path(book.view()).unwrap();
+        assert_eq!(path.as_c_str(), c"core/Interiors/Furniture/Tables");
+        let search = CatalogSearch::new(book.view(), AssetSource::Object, &path, 0);
+        for query in [
+            "",
+            " ; ; ",
+            "\"blue book\";object 123",
+            "PaTH : Core Catalogs / Interiors / Furniture; smith",
+            "open paper \"my home\"",
+            "path:\"Furniture / Tables\"",
+        ] {
+            assert!(search.matches(&terminated(query)), "{query}");
+        }
+        for query in [
+            "\"blue paper\"",
+            "path: User Catalog",
+            "path:paper",
+            "open maple",
+        ] {
+            assert!(!search.matches(&terminated(query)), "{query}");
+        }
+        assert!(!search.matches(&[65; 512]));
+        assert!(search.matches(&[66, 0, 0xd800]));
+        assert!(in_folder(c"core/foo/bar", c"core/foo", true));
+        assert!(!in_folder(c"core/foos", c"core/foo", true));
+        assert!(!in_folder(c"core/foo/bar", c"core/foo", false));
+        assert!(in_folder(c"core/foo", c"core/foo", false));
+    }
+
+    #[test]
+    fn catalog_paths_preserve_preference_keys_and_byte_limits() {
+        for (source, category, expect) in [
+            (AssetSource::Object, c"", c"core/Other/Other"),
+            (
+                AssetSource::Object,
+                c"Plumbing / Taps",
+                c"core/Interiors/Bath and Kitchen Fixtures/Taps",
+            ),
+            (AssetSource::Object, c"Shapes", c"core/Shapes"),
+            (
+                AssetSource::Style,
+                c"Openings/Hinged",
+                c"core/Architectural/Doorways/Hinged",
+            ),
+            (
+                AssetSource::Style,
+                c"Windows/Fixed",
+                c"core/Architectural/Windows/Fixed",
+            ),
+            (
+                AssetSource::Material,
+                c"My Materials / Wood",
+                c"user/Materials/Wood",
+            ),
+            (AssetSource::Custom, c"", c"user/Materials"),
+            (AssetSource::Material, c"", c"core/Materials/Other"),
+        ] {
+            let mut item = json::Owned::empty_object();
+            item.edit().set_text(c"category", category);
+            assert_eq!(source.path(item.view()).unwrap().as_c_str(), expect);
+        }
+        let raw = CString::new(vec![b'x'; 2048]).unwrap();
+        assert_eq!(clean_category(&raw).len(), 766);
+        assert!(AssetSource::Object.path(PlanRef::empty()).is_none());
+        assert_eq!(AssetSource::from_id(-1), None);
+        assert_eq!(AssetSource::from_id(LIB_USER + 1), None);
+    }
+
+    #[test]
+    fn catalog_index_is_a_hint_and_custom_materials_win() {
+        let root = data(
+            br#"{
+            "items":[{"id":"a","name":"A"},{"id":"b","name":"B"}],
+            "materials":[{"id":"x","name":"Factory"}],
+            "user":{"customMaterials":[{"id":"x","name":"User"}]},
+            "plan":{"customMaterials":[{"id":"x","name":"Drawing"}]},
+            "favorites":["mat:x"]
+        }"#,
+        );
+        let catalogs = catalogs(root.view());
+        let entries = catalogs.rows(None);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[2].title.as_c_str(), c"Drawing");
+        assert_eq!(
+            catalogs
+                .lookup(AssetSource::Object, Some(1), c"a")
+                .text(c"name"),
+            c"A"
+        );
+        assert!(catalogs
+            .lookup(AssetSource::Object, Some(-1), c"gone")
+            .is_null());
+        let filtered = catalogs.rows(Some(AssetFilter {
+            panel: P_MATERIALS,
+            folder: c"",
+            deep: true,
+            query: &[],
+            favorites: true,
+            uses: None,
+        }));
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].title.as_c_str(), c"* Drawing");
+    }
+
+    #[test]
+    fn catalog_tree_counts_descendants_and_honors_collapsed_roots() {
+        let root = data(br#"{"items":[{"id":"a","category":"Furniture/Tables"},{"id":"b","category":"Furniture/Seats"}],"expanded":["core/Interiors/Furniture"]}"#);
+        let mut rows = catalogs(root.view()).rows(None);
+        let tree = CatalogTree::build(
+            &mut rows,
+            TreeOptions {
+                panel: P_BROWSER,
+                folder: c"",
+                query: false,
+                favorites: false,
+                saved: Some(root.view().field(c"expanded")),
+            },
+        );
+        for (name, count, expanded) in [
+            (c"core", 2, false),
+            (c"user", 0, false),
+            (c"core/Interiors/Furniture", 2, true),
+            (c"core/Interiors/Furniture/Seats", 1, false),
+        ] {
+            let index = tree.positions[name];
+            let CatalogNode::Folder(folder) = &tree.nodes[index].1 else {
+                panic!("expected a folder");
+            };
+            assert_eq!((folder.count, folder.expanded), (count, expanded));
+        }
+        let compact = CatalogTree::build(
+            &mut rows,
+            TreeOptions {
+                panel: P_LIBRARY,
+                folder: c"",
+                query: true,
+                favorites: false,
+                saved: None,
+            },
+        );
+        assert_eq!(compact.nodes.len(), 2);
+        assert!(compact
+            .nodes
+            .iter()
+            .all(|(parent, node)| parent.is_none() && matches!(node, CatalogNode::Asset(_))));
+    }
+
+    #[test]
+    fn catalog_history_owns_terms_and_bounds_both_directions() {
+        let mut nav = CatalogNavigation::default();
+        assert_eq!(nav.position(0), None);
+        assert!(!nav.push(&terminated("    ")));
+        assert!(!nav.push(&[65; 512]));
+        assert!(nav.push(&terminated("  Chair \t")));
+        assert!(nav.push(&terminated("Chair")));
+        assert_eq!(nav.terms.len(), 1);
+        nav.remember(c"core", false);
+        nav.remove(0);
+        nav.remember(c"user", true);
+        assert_eq!(nav.go(-1), Some((c"core".into(), false)));
+        assert_eq!(nav.terms[0].as_c_str(), c"Chair");
+        assert_eq!(nav.go(i32::MIN), None);
+        assert_eq!(nav.go(i32::MAX), None);
+        nav.remember(c"core/Shapes", false);
+        assert_eq!(nav.go(1), None);
+        for i in 1..CATALOG_TERMS {
+            assert!(nav.push(&terminated(&i.to_string())));
+        }
+        assert!(!nav.push(&terminated("last")));
+        for i in 0..60 {
+            nav.remember(&CString::new(i.to_string()).unwrap(), false);
+        }
+        assert_eq!(nav.visits.len(), 50);
+        assert_eq!(nav.go(-49), Some((c"10".into(), false)));
+        assert_eq!(nav.go(-1), None);
+        assert_eq!(nav.go(49), Some((c"59".into(), false)));
+    }
+
+    #[test]
+    fn catalog_notifications_cannot_reuse_a_replaced_row() {
+        let root = data(br#"{"items":[{"id":"first","name":"First"}]}"#);
+        let pane = CatalogPane::default();
+        pane.items
+            .replace(Some(catalogs(root.view()).rows(None).into()));
+        let tag = row_tag(pane.invalidate(), 0).unwrap();
+        let selection = pane.snapshot(tag);
+        let record = selection.0.as_ref().unwrap();
+        assert_eq!(record.view().id(), c"obj:first");
+        assert!(pane.snapshot(0).0.is_none());
+        assert!(pane.snapshot(-1).0.is_none());
+        assert!(pane.snapshot(tag + 1).0.is_none());
+        pane.invalidate();
+        assert!(pane.snapshot(tag).0.is_none());
+        pane.items.take();
+        assert_eq!(record.view().text(c"label"), c"First");
+        assert!(row_tag(0, PANEL_ROWS).is_none());
+        assert_eq!(
+            row_index(row_tag(u32::MAX, 0).unwrap(), u32::MAX, 1),
+            Some(0)
+        );
+
+        let mut panel = Browser::default();
+        panel.start_rows();
+        let (_, old) = panel.append_row(NODE_FOLDER, c"old", c"Old").unwrap();
+        let original = RowSnapshot::copy(panel.tagged_row(old));
+        panel.start_rows();
+        let (_, new) = panel.append_row(NODE_FOLDER, c"new", c"New").unwrap();
+        assert!(panel.tagged_row(old).is_null());
+        assert_eq!(panel.tagged_row(new).id(), c"new");
+        assert_eq!(original.0.unwrap().view().id(), c"old");
+    }
+
+    #[test]
+    fn catalog_drag_only_uses_adjacent_visible_panes() {
+        let weights = [1., 1.6, 0.9];
+        let sizes = [160, 0, 100];
+        let drag = CatalogDrag::begin(0, 4, weights, sizes).unwrap();
+        assert!(CatalogDrag::begin(1, 0, weights, sizes).is_none());
+        assert!(CatalogDrag::begin(u64::MAX, 0, weights, sizes).is_none());
+        for delta in [i32::MIN, -23, 0, 29, i32::MAX] {
+            let next = drag.move_by(delta);
+            assert_eq!(next[1], weights[1]);
+            assert!((next[0] + next[2] - 1.9).abs() < 1e-9);
+            assert!(next[0] > 0. && next[2] > 0.);
+        }
+        for height in 1..=450 {
+            for mask in 0..8 {
+                let enabled = std::array::from_fn(|i| mask & (1 << i) != 0);
+                let layout = PaneLayout::calculate(0, height, enabled, weights);
+                let n = layout.sizes.iter().filter(|&&h| h > 0).count();
+                assert!(n > 0);
+                assert!(layout
+                    .sizes
+                    .iter()
+                    .all(|&s| s >= 0 && (n == 1 || s == 0 || s >= 60)));
+                assert_eq!(layout.splitters.iter().flatten().count(), n - 1);
+                assert_eq!(
+                    layout.sizes.iter().sum::<i32>() + PaneLayout::GAP * (n as i32 - 1),
+                    height
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_saved_sizes_and_hidden_panes_have_a_visible_fallback() {
+        let mut panel = Browser::default();
+        let mut prefs = data(br#"{"mode":"list","folder":"user/Materials","panels":{"preview":false,"results":false,"folders":false},"sizes":[0,"18",1023]}"#);
+        let c = catalog_settings(&mut panel, prefs.view());
+        assert_eq!(c.size.get(), [1., 1.6, 0.9]);
+        assert!(!c.tiles.get() && !c.folders.get() && c.results.get());
+        c.size.set([1.41, 2.3, 3.7]);
+        panel.catalog = Some(Rc::new(c));
+        save_settings(&panel, prefs.edit());
+        let loaded = catalog_settings(&mut panel, prefs.view());
+        assert_eq!(loaded.size.get(), [1.41, 2.3, 3.7]);
+        assert_eq!(fixed_cstr(&panel.filter_path), c"user/Materials");
+    }
 }

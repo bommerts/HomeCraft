@@ -380,15 +380,18 @@ pub unsafe extern "C" fn plan_decimals(p: *mut Json) -> i32 {
 #[no_mangle]
 pub unsafe extern "C" fn plan_length(out: *mut i8, x: f64, p: *mut Json) {
     // SAFETY: the caller provides the 64-byte buffer and a live plan or null.
-    let plan = unsafe { PlanRef::from_raw(p) };
+    let label = plan_length_text(unsafe { PlanRef::from_raw(p) }, x);
+    unsafe { write_label(out, &label) }
+}
+
+pub(crate) fn plan_length_text(plan: PlanRef<'_>, x: f64) -> Cow<'static, str> {
     let display = display_settings(plan);
-    let label = measurement_text(
+    measurement_text(
         x,
         display_unit(plan, display),
         display_fraction(display),
         display_decimals(display),
-    );
-    unsafe { write_label(out, &label) }
+    )
 }
 
 #[no_mangle]

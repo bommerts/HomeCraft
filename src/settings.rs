@@ -2136,16 +2136,18 @@ unsafe fn device_fill(d: *mut DeviceTable, mut focus: i32) {
                             continue 'cycle1;
                         }
                     }
-                    let mut path: [i8; 1024] = [0; 1024];
-                    if (*(&raw mut query as *mut u16)) == 0
-                        || ((library_path(it, LIB_OBJECT, &raw mut path as *mut i8) as i32) != 0
-                            && (library_match(
-                                it,
-                                LIB_OBJECT,
-                                &raw mut path as *mut i8,
-                                &raw mut query as *mut u16,
-                            ) as i32)
-                                != 0)
+                    let item = PlanRef::from_raw(it);
+                    let source = AssetSource::Object;
+                    if query[0] == 0
+                        || source.path(item).is_some_and(|path| {
+                            catalog_matches(
+                                item,
+                                source,
+                                &path,
+                                &query,
+                                plan_units(PlanRef::from_raw(plan())),
+                            )
+                        })
                     {
                         (*(*d).rows.offset({
                             let old = (*d).n;

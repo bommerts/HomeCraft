@@ -2018,6 +2018,69 @@ enum WideMode {
     Label,
 }
 
+/// Interpret an initialized Windows field up to its first terminator, or
+/// the full slice for an explicit span returned by a control.
+pub(crate) fn wide_content(s: &[u16]) -> &[u16] {
+    &s[..s.iter().position(|&u| u == 0).unwrap_or(s.len())]
+}
+
+pub(crate) fn wide_space(ch: u16) -> bool {
+    iswctype(ch, 8) != 0
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SearchLocale {
+    User,
+    Invariant,
+}
+
+impl SearchLocale {
+    pub(crate) fn contains(self, value: &[u16], query: &[u16]) -> bool {
+        let query = wide_content(query);
+        if query.is_empty() {
+            return true;
+        }
+        let value = wide_content(value);
+        if value.is_empty() {
+            return false;
+        }
+        let (Ok(n), Ok(m)) = (i32::try_from(value.len()), i32::try_from(query.len())) else {
+            return false;
+        };
+        let locale = match self {
+            Self::User => null_mut(),
+            Self::Invariant => wide_ptr!(""),
+        };
+        // SAFETY: the locale is either the Windows user default or a
+        // static terminated string. Both inputs have exact lengths.
+        unsafe {
+            FindNLSStringEx(
+                locale,
+                4194304 | 1,
+                value.as_ptr().cast_mut(),
+                n,
+                query.as_ptr().cast_mut(),
+                m,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                0,
+            ) >= 0
+        }
+    }
+}
+
+/// Join native text fields with a byte limit, matching the original
+/// byte-oriented formatting even when a UTF-8 sequence crosses the limit.
+pub(crate) fn bounded_label(parts: &[&std::ffi::CStr], max_bytes: usize) -> std::ffi::CString {
+    let bytes: Vec<_> = parts
+        .iter()
+        .flat_map(|s| s.to_bytes().iter().copied())
+        .take(max_bytes)
+        .collect();
+    std::ffi::CString::new(bytes).unwrap_or_default()
+}
+
 /// Decode using Windows' replacement behavior, including for incomplete tails.
 pub(crate) fn windows_units(text: &std::ffi::CStr) -> impl Iterator<Item = u16> + '_ {
     text.to_bytes().utf8_chunks().flat_map(|chunk| {

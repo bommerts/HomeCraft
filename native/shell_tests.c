@@ -1634,9 +1634,23 @@ static void catalog_commands(void) {
     command(SELECT_TOOL);
     CHECK(catalog_search(h, L"shape-box") == 1);
     show_first(h);
+    LVITEMW old_item = {.mask = LVIF_PARAM, .iItem = 0};
+    CHECK(ListView_GetItem(list, &old_item));
     NMITEMACTIVATE click = {.hdr = {list, 60, NM_CLICK}, .iItem = 0};
     SendMessageW(h, WM_NOTIFY, 60, (LPARAM)&click);
     CHECK(catalog_search(h, L"shape-cylinder") == 1);
+    LVITEMW live_item = {.mask = LVIF_PARAM, .iItem = 0};
+    CHECK(ListView_GetItem(list, &live_item) && live_item.lParam != old_item.lParam);
+    // A notification still carrying an old row tag must not read a new item.
+    wchar_t caption[512] = L"";
+    NMLVGETINFOTIPW tip = {.hdr = {list, 60, LVN_GETINFOTIPW},
+                           .pszText = caption, .cchTextMax = COUNT(caption), .iItem = 0};
+    CHECK(ListView_SetItem(list, &old_item));
+    SendMessageW(h, WM_NOTIFY, 60, (LPARAM)&tip);
+    CHECK(!caption[0]);
+    CHECK(ListView_SetItem(list, &live_item));
+    SendMessageW(h, WM_NOTIFY, 60, (LPARAM)&tip);
+    CHECK(wcsstr(caption, L"Library Object"));
     MSG event;
     CHECK(PeekMessageW(&event, h, WM_APP + 68, WM_APP + 68, PM_REMOVE));
     DispatchMessageW(&event);

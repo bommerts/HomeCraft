@@ -254,8 +254,7 @@ impl<'a> Source<'a> {
     }
 
     fn units(self) -> i32 {
-        // SAFETY: the plan is live or null.
-        unsafe { units(self.plan.raw()) }
+        plan_units(self.plan.view())
     }
 
     fn length(self, x: f64) -> TextBuf<64> {
@@ -675,19 +674,30 @@ fn notes_for_level(
     }
 }
 
+pub(crate) fn opening_size_text(o: PlanRef<'_>, unit: i32) -> CString {
+    let (w, h) = (o.num(c"width"), o.num(c"height"));
+    let mut text = if unit >= MM {
+        format!("{:.0}x{:.0}", (w * 25.4).round(), (h * 25.4).round())
+    } else {
+        let [a, b] = [w, h].map(|x| clamp(x.round(), 0., 10000000.) as i32);
+        format!("{}{}{}{}", a / 12, a % 12, b / 12, b % 12)
+    };
+    text.truncate(79);
+    CString::new(text).unwrap_or_default()
+}
+
 /// # Safety
-/// `size` has room for 80 bytes. Both nodes are live or null.
+/// Supply 80 writable bytes at size. Both nodes are live or null.
 #[no_mangle]
 pub unsafe extern "C" fn opening_size(p: *mut Json, o: *mut Json, size: *mut i8) {
-    let o = PlanRef::from_raw(o);
-    let (w, h) = (o.num(c"width"), o.num(c"height"));
-    if units(p) >= MM {
-        let format = c"%.0fx%.0f".as_ptr().cast_mut();
-        snprintf(size, 80, format, (w * 25.4).round(), (h * 25.4).round());
-    } else {
-        let [a, b] = [w, h].map(|x| clamp(x.round(), 0.0, 10000000.0) as i32);
-        let format = c"%d%d%d%d".as_ptr().cast_mut();
-        snprintf(size, 80, format, a / 12, a % 12, b / 12, b % 12);
+    if size.is_null() {
+        return;
+    }
+    let text = unsafe { opening_size_text(PlanRef::from_raw(o), plan_units(PlanRef::from_raw(p))) };
+    let bytes = text.as_bytes_with_nul();
+    // SAFETY: the owned size code is at most 79 bytes plus its terminator.
+    unsafe {
+        size.copy_from_nonoverlapping(bytes.as_ptr().cast(), bytes.len());
     }
 }
 
@@ -928,9 +938,8 @@ impl OpeningLevel<'_> {
         let r = details.item().view();
         let spec = src.definition(o).view();
         let window = o.is(c"kind", c"window");
-        // SAFETY: the buffer has the documented 80 bytes.
-        let size = unsafe { TextBuf::<80>::fill(|out| opening_size(src.plan.raw(), o.raw(), out)) };
-        a.set_text(c"size", text_or(o.view(), c"labelText", size.text()));
+        let size = opening_size_text(o.view(), src.units());
+        a.set_text(c"size", text_or(o.view(), c"labelText", &size));
         dimension_text(src, a, c"width", o.num(c"width"));
         dimension_text(src, a, c"height", o.num(c"height"));
         a.set_text(c"style", &opening_name(src, o, r, spec));
