@@ -167,7 +167,7 @@ fn imported_point(imp: PlanRef<'_>, mut local: V) -> V {
 }
 
 /// The corners of a placed drawing, starting at its origin. None without data.
-fn outline(p: PlanRef<'_>, o: PlanRef<'_>) -> Option<[V; 4]> {
+pub(crate) fn imported_outline(p: PlanRef<'_>, o: PlanRef<'_>) -> Option<[V; 4]> {
     let d = imported_source(p, o);
     if d.is_null() {
         return None;
@@ -185,14 +185,15 @@ fn outline(p: PlanRef<'_>, o: PlanRef<'_>) -> Option<[V; 4]> {
 /// `p` and `o` must be null or live trees, and `q` must have room for four points.
 #[no_mangle]
 pub unsafe extern "C" fn import_outline(p: *mut Json, o: *mut Json, q: *mut V) -> bool {
-    // SAFETY: the views end before the result is written, and the caller provides
-    // room for four points.
-    unsafe {
-        let Some(corners) = outline(PlanRef::from_raw(p), PlanRef::from_raw(o)) else {
-            return false;
-        };
-        q.cast::<[V; 4]>().write(corners);
+    if q.is_null() {
+        return false;
     }
+    let Some(corners) = (unsafe { imported_outline(PlanRef::from_raw(p), PlanRef::from_raw(o)) })
+    else {
+        return false;
+    };
+    // SAFETY: the source views have expired, and the caller lends four slots.
+    unsafe { q.cast::<[V; 4]>().write(corners) };
     true
 }
 
@@ -205,7 +206,7 @@ pub unsafe extern "C" fn imported_bounds(p: *mut Json, o: *mut Json) -> Bounds {
 
 pub(crate) fn import_extent(plan: PlanRef<'_>, row: PlanRef<'_>) -> Bounds {
     let mut b = Bounds::default();
-    let corners = outline(plan, row);
+    let corners = imported_outline(plan, row);
     for corner in corners.into_iter().flatten() {
         grow(&mut b, corner);
     }
@@ -266,7 +267,7 @@ pub unsafe extern "C" fn resize_import(
     // SAFETY: the views end with the statement, before the edit starts, and
     // nothing else uses the import during the edit.
     unsafe {
-        let Some(q) = outline(PlanRef::from_raw(plan()), PlanRef::from_raw(o)) else {
+        let Some(q) = imported_outline(PlanRef::from_raw(plan()), PlanRef::from_raw(o)) else {
             return false;
         };
         resize_placed(&mut PlanEdit::from_raw(o), q, grip, start, dest, shift)
@@ -1913,12 +1914,12 @@ mod tests {
                 {"src":"d","x":1,"y":2,"scale":2,"mirrorY":true},{"src":"gone"}]}"#,
         );
         let imports = p.view().field(c"cadImports");
-        let q = outline(p.view(), imports.at(0)).unwrap();
+        let q = imported_outline(p.view(), imports.at(0)).unwrap();
         assert_eq!(
             q.map(|p| (p.x, p.y)),
             [(1.0, 2.0), (21.0, 2.0), (21.0, -6.0), (1.0, -6.0)]
         );
-        assert!(outline(p.view(), imports.at(1)).is_none());
+        assert!(imported_outline(p.view(), imports.at(1)).is_none());
         let mut root = p.edit();
         let mut items = root.field(c"cadImports");
         let mut o = items.at(0);

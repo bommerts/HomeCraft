@@ -9,11 +9,24 @@ fn open_line(o: PlanRef<'_>) -> bool {
         && o.field(c"pts").count() >= 2;
 }
 
+pub(crate) fn selected_cad(drawing: PlanRef<'_>, level: i32, row: PlanRef<'_>) -> bool {
+    !row.is_null()
+        && row.is(c"levelId", drawing.field(c"levels").at(level).id())
+        && drawing.field(c"cadShapes").find_id(row.id()).same_node(row)
+}
+
+/// # Safety
+/// The active drawing and the supplied item are readable for this query.
 #[no_mangle]
 pub unsafe extern "C" fn cad_selected(o: *mut Json) -> bool {
-    return !o.is_null()
-        && (here(o) as i32) != 0
-        && find_id(get(plan(), c"cadShapes".as_ptr().cast_mut()), id(o)) == o;
+    editor_available()
+        && unsafe {
+            selected_cad(
+                PlanRef::from_raw(plan()),
+                app().level.get(),
+                PlanRef::from_raw(o),
+            )
+        }
 }
 
 fn intersect(a: V, u: V, b: V, w: V) -> Option<(f64, f64)> {

@@ -267,7 +267,7 @@ pub unsafe extern "C" fn item_bounds(o: *mut Json) -> Bounds {
 
 /// Temporary room labels and framing previews live alongside the drawing.
 /// Recover the row through one of those owners before inspecting any fields.
-fn live_selection<'a>(
+pub(crate) fn live_selection<'a>(
     drawing: PlanRef<'a>,
     references: PlanRef<'a>,
     preview: PlanRef<'a>,
@@ -285,7 +285,7 @@ fn live_selection<'a>(
 /// # Safety
 /// Only the editor may measure its active selection. All owners, including
 /// temporary rooms and previews, stay live until the traversal finishes.
-unsafe fn measure_selection(mut visit: impl FnMut(*mut Json, Bounds)) -> Bounds {
+unsafe fn measure_selection(mut visit: impl FnMut(PlanRef<'_>, Bounds)) -> Bounds {
     let mut bounds = Bounds::default();
     let count = selection_count();
     if count == 0 {
@@ -306,8 +306,8 @@ unsafe fn measure_selection(mut visit: impl FnMut(*mut Json, Bounds)) -> Bounds 
         if current.valid {
             grow(&mut bounds, current.lo);
             grow(&mut bounds, current.hi);
-            visit(id, current);
         }
+        visit(row, current);
     }
     bounds
 }
@@ -1011,9 +1011,12 @@ pub unsafe extern "C" fn align_items(how: i32) -> bool {
     }
     let mut positions = Vec::with_capacity(n as usize);
     let bounds = unsafe {
-        measure_selection(|o, r| {
+        measure_selection(|row, r| {
+            if !r.valid {
+                return;
+            }
             positions.push(Position {
-                o,
+                o: row.as_ptr().cast_mut(),
                 coordinate: align_coordinate(r, how as usize),
             });
         })
@@ -2614,29 +2617,54 @@ pub unsafe extern "C" fn edit_actions(out: *mut EditAction, capacity: i32) -> i3
     actions.len() as i32
 }
 
-/* Add in order of priority so a small symbol never hides its move or rotation grip. */
+#[derive(Clone, Copy)]
+struct GripScale {
+    zoom: f64,
+    radius: i32,
+}
 
-unsafe fn add_grip(g: *mut PlanGrips, code: i32, q: V) {
-    if ((*g).n >= ((size_of::<[i32; 12]>() / size_of::<i32>()) as i32)) {
-        return;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < (*g).n {
-            if ((*g).code[i as usize] != GRIP_ROTATE
-                && dist((*g).at[i as usize], q) * tool_zoom() < ((handle_radius() * 2 + 1) as f64))
-            {
-                return;
-            }
-            i += 1;
+impl PlanGrips {
+    // Add handles in priority order. A small symbol must still expose
+    // its move and rotation handles even when the corners overlap.
+    fn add_handle(&mut self, scale: GripScale, code: i32, point: V) {
+        let Ok(index) = usize::try_from(self.n) else {
+            return;
+        };
+        if self.handles().any(|(other, pos)| {
+            other != GRIP_ROTATE && dist(pos, point) * scale.zoom < f64::from(2 * scale.radius + 1)
+        }) {
+            return;
+        }
+        if let (Some(slot), Some(id)) = (self.at.get_mut(index), self.code.get_mut(index)) {
+            *slot = point;
+            *id = code;
+            self.n += 1;
         }
     }
-    (*g).at[(*g).n as usize] = q;
-    (*g).code[{
-        let old = (*g).n;
-        (*g).n += 1;
-        old
-    } as usize] = code;
+}
+
+#[test]
+fn handle_builder_keeps_priority_and_respects_both_limits() {
+    let scale = GripScale {
+        zoom: 1.,
+        radius: 4,
+    };
+    let mut g = PlanGrips::default();
+    g.add_handle(scale, GRIP_ROTATE, v(0., 0.));
+    g.add_handle(scale, GRIP_MOVE, v(0., 0.));
+    g.add_handle(scale, GRIP_EDGE, v(8., 0.));
+    assert_eq!(g.n, 2);
+    for i in 1..=20 {
+        g.add_handle(scale, GRIP_EDGE, v(9. * f64::from(i), 0.));
+    }
+    assert_eq!(g.handles().count(), g.at.len());
+    assert_eq!(g.at[11].x, 90.);
+    for n in [i32::MIN, -1, i32::MAX] {
+        g.n = n;
+        g.add_handle(scale, GRIP_MOVE, v(-42., 0.));
+        assert_eq!(g.n, n);
+        assert_eq!(g.at[0].x, 0.);
+    }
 }
 
 fn rotate_grip(plan: PlanRef<'_>, prefs: PlanRef<'_>, wall: PlanRef<'_>, mid: V, scale: f64) -> V {
@@ -2692,115 +2720,64 @@ fn rotate_grip(plan: PlanRef<'_>, prefs: PlanRef<'_>, wall: PlanRef<'_>, mid: V,
     pick
 }
 
-unsafe fn stair_grips(g: *mut PlanGrips, o: *mut Json) {
-    let mut h: StairLayout = stair_layout(plan(), o, None, null_mut::<c_void>());
-    let angle: f64 = num(o, c"rotation".as_ptr().cast_mut());
-    let width: f64 = num(o, c"width".as_ptr().cast_mut());
-    let mut sign: f64 =
-        (if (is(o, c"turn".as_ptr().cast_mut(), c"left".as_ptr().cast_mut()) as i32) != 0 {
-            (-1i32)
-        } else {
-            1
-        }) as f64;
-    let center: V = middle(h.local);
-    let origin: V = xy(o);
-    (*g).center = add(origin, rotate(center, angle));
-    add_grip(
-        g,
+fn stair_grips(g: &mut PlanGrips, scale: GripScale, drawing: PlanRef<'_>, row: PlanRef<'_>) {
+    let h = stair_profile(drawing, row);
+    let angle = row.num(c"rotation");
+    let width = row.num(c"width");
+    let left = row.is(c"turn", c"left");
+    let kind = row.text(c"type").to_bytes();
+    let center = middle(h.local);
+    let to_world = |point| add(row.xy(), rotate(point, angle));
+    g.center = to_world(center);
+    g.add_handle(
+        scale,
         GRIP_ROTATE,
-        add(origin, rotate(v(center.x, h.local.hi.y + 24.0f64), angle)),
+        to_world(v(center.x, h.local.hi.y + 24.)),
     );
-    let mut handle: V = (*g).center;
-    if (is(o, c"type".as_ptr().cast_mut(), c"l".as_ptr().cast_mut()) as i32) != 0
-        || (is(o, c"type".as_ptr().cast_mut(), c"u".as_ptr().cast_mut()) as i32) != 0
-        || (is(
-            o,
-            c"type".as_ptr().cast_mut(),
-            c"winder".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        handle = add(
-            origin,
-            rotate(
-                v(
-                    0.0f64,
-                    -(if h.flights[0] != 0 {
-                        ((h.flights[0] as f64) * h.tread * 0.5f64)
-                    } else {
-                        (width * 0.5f64)
-                    }),
-                ),
-                angle,
-            ),
-        );
-    }
-    add_grip(g, GRIP_MOVE, handle);
-    if is(
-        o,
-        c"type".as_ptr().cast_mut(),
-        c"landing".as_ptr().cast_mut(),
-    ) {
-        add_grip(
-            g,
-            GRIP_CORNER,
-            add(
-                origin,
-                rotate(v(width / 2.0f64, (-h.tread) / 2.0f64), angle),
-            ),
-        );
-        return;
-    }
-    if (is(
-        o,
-        c"type".as_ptr().cast_mut(),
-        c"spiral".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (is(
-            o,
-            c"type".as_ptr().cast_mut(),
-            c"curved".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        add_grip(
-            g,
-            GRIP_EDGE + 1,
-            h.bottom[(if sign < 0.0f64 { 1 } else { 0 }) as usize],
-        );
-        return;
-    }
-    if (is(
-        o,
-        c"type".as_ptr().cast_mut(),
-        c"straight".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (is(o, c"type".as_ptr().cast_mut(), c"ramp".as_ptr().cast_mut()) as i32) != 0
-    {
-        sign = 1.0f64;
-        add_grip(g, GRIP_EDGE, mul(add(h.top[0], h.top[1]), 0.5f64));
-    } else if is(o, c"type".as_ptr().cast_mut(), c"u".as_ptr().cast_mut()) {
-        if h.flights[0] != 0 {
-            add_grip(
-                g,
-                GRIP_EDGE,
-                add(origin, rotate(v(0.0f64, h.local.lo.y), angle)),
-            );
-        }
-    } else if h.flights[1] != 0 {
-        add_grip(g, GRIP_EDGE, mul(add(h.top[0], h.top[1]), 0.5f64));
-    }
-    let offset: f64 = if h.flights[0] != 0 {
-        (((h.flights[0] as f64) * h.tread) / 4.0f64)
+    let handle = if matches!(kind, b"l" | b"u" | b"winder") {
+        let half = if h.flights[0] != 0 {
+            f64::from(h.flights[0]) * h.tread * 0.5
+        } else {
+            width * 0.5
+        };
+        to_world(v(0., -half))
     } else {
-        12.0f64
+        g.center
     };
-    add_grip(
-        g,
+    g.add_handle(scale, GRIP_MOVE, handle);
+    match kind {
+        b"landing" => {
+            g.add_handle(scale, GRIP_CORNER, to_world(v(width / 2., -h.tread / 2.)));
+            return;
+        }
+        b"spiral" | b"curved" => {
+            g.add_handle(scale, GRIP_EDGE + 1, h.bottom[usize::from(left)]);
+            return;
+        }
+        b"u" => {
+            if h.flights[0] != 0 {
+                g.add_handle(scale, GRIP_EDGE, to_world(v(0., h.local.lo.y)));
+            }
+        }
+        _ if matches!(kind, b"straight" | b"ramp") || h.flights[1] != 0 => {
+            g.add_handle(scale, GRIP_EDGE, mul(add(h.top[0], h.top[1]), 0.5));
+        }
+        _ => {}
+    }
+    let offset = if h.flights[0] != 0 {
+        f64::from(h.flights[0]) * h.tread / 4.
+    } else {
+        12.
+    };
+    let sign = if left && !matches!(kind, b"straight" | b"ramp") {
+        -1.
+    } else {
+        1.
+    };
+    g.add_handle(
+        scale,
         GRIP_EDGE + 1,
-        add(origin, rotate(v(sign * width * 0.5f64, -offset), angle)),
+        to_world(v(sign * width * 0.5, -offset)),
     );
 }
 
@@ -2939,435 +2916,352 @@ unsafe fn drag_stair(o: *mut Json, grip: i32, dest: V, ctrl: bool, shift: bool) 
     return true;
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn plan_grips() -> PlanGrips {
-    let mut g: PlanGrips = PlanGrips::default();
-    let o: *mut Json = app().sel.get();
-    if o.is_null()
-        || (app().printing.get() as i32) != 0
+fn camera_handles(g: &mut PlanGrips, scale: GripScale, row: PlanRef<'_>) {
+    let section = row.field(c"section");
+    if !section.is_null() {
+        let a = section.point(c"a");
+        let b = section.point(c"b");
+        g.center = mul(add(a, b), 0.5);
+        g.add_handle(scale, GRIP_MOVE, g.center);
+        if row.is(c"view", c"section") {
+            g.add_handle(scale, 1, a);
+            g.add_handle(scale, 2, b);
+        }
+    } else if row.is(c"view", c"camera") {
+        let a = camera_plan_point(row, c"position");
+        let b = camera_plan_point(row, c"target");
+        let u = unit(sub(b, a));
+        g.center = a;
+        let mut reach = 30. * camera_symbol_scale(scale.zoom);
+        if fabs(reach - dist(a, b)) * scale.zoom < f64::from(2 * scale.radius + 8) {
+            reach += 18. / fmax(0.01, scale.zoom);
+        }
+        g.add_handle(scale, GRIP_ROTATE, add(a, mul(u, reach)));
+        g.add_handle(scale, 2, b);
+        g.add_handle(scale, GRIP_MOVE, a);
+    }
+}
+
+fn object_handles(
+    g: &mut PlanGrips,
+    scale: GripScale,
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    row: PlanRef<'_>,
+) {
+    let angle = row.num(c"rotation");
+    let normal = perp(rotate(v(1., 0.), angle));
+    let width = row.num(c"width");
+    let depth = row.num(c"depth");
+    g.center = row.xy();
+    let metadata = catalog_definition(library, row).field(c"electrical");
+    let connect = connectable(library, row);
+    let mounted = metadata.is(c"mount", c"wall");
+    let zoom = fmax(0.05, scale.zoom);
+    if connect && !drawing.field(c"layerLocks").flag(c"electrical-wiring") {
+        let pad = 14. / zoom;
+        let pos = if mounted {
+            add(connection_anchor(library, row), mul(normal, 5. + pad))
+        } else {
+            add(g.center, mul(normal, fmax(width, depth) * 0.5 + 4. + pad))
+        };
+        g.add_handle(scale, GRIP_CONNECT, pos);
+    }
+    if mounted {
+        return;
+    }
+    let sign = if connect { -1. } else { 1. };
+    g.add_handle(
+        scale,
+        GRIP_ROTATE,
+        add(g.center, mul(normal, sign * (depth / 2. + 6. + 18. / zoom))),
+    );
+    if !metadata.is_null() && fmax(width, depth) < 20. {
+        return;
+    }
+    g.add_handle(scale, GRIP_MOVE, g.center);
+    let corners = footprint_points(g.center, angle, width, depth);
+    for (i, &corner) in corners.iter().enumerate() {
+        g.add_handle(scale, GRIP_CORNER + i as i32, corner);
+    }
+    for (i, (&a, &b)) in corners
+        .iter()
+        .zip(corners.iter().cycle().skip(1))
+        .enumerate()
+    {
+        g.add_handle(scale, GRIP_EDGE + i as i32, mul(add(a, b), 0.5));
+    }
+}
+
+fn item_handles<'a>(
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    prefs: PlanRef<'_>,
+    level: i32,
+    scale: GripScale,
+    row: PlanRef<'a>,
+) -> GripView<'a> {
+    let mut result = GripView::default();
+    if row.is_null() || drawing.field(c"foundation").same_node(row) {
+        return result;
+    }
+    let g = &mut result.grips;
+    let identity = row.as_ptr().cast_mut();
+    let belongs = |group| drawing.field(group).child_index(identity).is_some();
+    let kind = row.text(c"kind").to_bytes();
+    let reach = 18. / fmax(0.002, scale.zoom);
+    result.wire = row.has(c"from") && row.has(c"to");
+    if source_angle(drawing, identity).same_node(row) {
+        g.center = row.point(c"at");
+        g.add_handle(scale, GRIP_MOVE, g.center);
+        g.add_handle(scale, 1, sun_tip(drawing.settings(), row));
+    } else if row.has(c"position") && row.has(c"target") {
+        camera_handles(g, scale, row);
+    } else if movable_annotation(drawing, identity).is_some() {
+        g.center = row.point(c"at");
+        match kind {
+            b"north" => {
+                let pointer = rotate(
+                    v(0., -0.66 * row.number(c"size", 48.)),
+                    drawing.settings().num(c"northAngle") * std::f64::consts::PI / 180.,
+                );
+                g.add_handle(scale, GRIP_ROTATE, add(g.center, pointer));
+            }
+            b"callout" | b"note" => g.add_handle(scale, GRIP_NOTE_TIP, row.point(c"tip")),
+            b"text" => {
+                result.leaders = row.field(c"leaders");
+                if row.flag(c"rich") && row.has(c"width") {
+                    let note = NoteLayout::new(library, drawing, row);
+                    g.add_handle(
+                        scale,
+                        GRIP_NOTE_WIDTH,
+                        note.location(note.left + note.width, note.height * 0.5),
+                    );
+                }
+            }
+            _ => {}
+        }
+    } else if matches!(kind, b"circle" | b"ellipse" | b"point") && selected_cad(drawing, level, row)
+    {
+        g.center = row.field(c"pts").at(0).xy();
+        g.add_handle(scale, GRIP_MOVE, g.center);
+        if kind == b"circle" {
+            g.add_handle(scale, GRIP_EDGE, add(g.center, v(row.num(c"r"), 0.)));
+        } else if kind == b"ellipse" {
+            let axis = |x, y| add(g.center, rotate(v(x, y), row.num(c"rot")));
+            let ry = row.num(c"ry");
+            let points = [
+                axis(row.num(c"rx"), 0.),
+                axis(0., ry),
+                axis(0., -ry - reach),
+            ];
+            for (code, p) in [GRIP_EDGE, GRIP_EDGE + 1, GRIP_ROTATE]
+                .into_iter()
+                .zip(points)
+            {
+                g.add_handle(scale, code, p);
+            }
+        }
+    } else if let Some(q) = row
+        .has(c"src")
+        .then(|| imported_outline(drawing, row))
+        .flatten()
+    {
+        g.center = mul(add(q[0], q[2]), 0.5);
+        g.add_handle(scale, GRIP_MOVE, g.center);
+        let edge = mul(add(q[0], q[1]), 0.5);
+        let offset = if row.flag(c"mirrorY") { 26. } else { -26. };
+        let out = rotate(v(0., offset / fmax(0.02, scale.zoom)), row.num(c"rotation"));
+        g.add_handle(scale, GRIP_ROTATE, add(edge, out));
+        if dist(q[2], q[0]) > 0.001 {
+            g.add_handle(scale, GRIP_EDGE, q[2]);
+        }
+    } else if row.has(c"def") && row.has(c"at") && belongs(c"cadBlocks") {
+        g.center = row.point(c"at");
+        g.add_handle(scale, GRIP_MOVE, g.center);
+        if let Some(q) = block_outline(library, drawing, row) {
+            let edge = mul(add(q[0], q[1]), 0.5);
+            let out = rotate(
+                v(0., copysign(-reach, -row.number(c"sy", 1.))),
+                row.num(c"angle"),
+            );
+            g.add_handle(scale, GRIP_ROTATE, add(edge, out));
+        }
+    } else if row.field(c"gates").count() != 0 && row.has(c"pts") && belongs(c"fences") {
+        result.fence = row;
+    } else if drawing.field(c"terrain").same_node(row) {
+        if row.has(c"refPoint") && !row.flag(c"cleared") {
+            g.add_handle(scale, GRIP_SITE_REFERENCE, row.point(c"refPoint"));
+        }
+    } else if row.has(c"c")
+        && row.has(c"r")
+        && drawing
+            .field(c"terrain")
+            .field(c"modifiers")
+            .child_index(identity)
+            .is_some()
+    {
+        g.center = row.point(c"c");
+        g.add_handle(scale, GRIP_SITE_RADIUS, add(g.center, v(row.num(c"r"), 0.)));
+    } else if result.wire && belongs(c"wires") {
+        if !group_locked(library, drawing, c"wires", row) {
+            if let Some(shape) = WireShape::read(library, drawing, row) {
+                g.center = shape.midpoint();
+                g.add_handle(scale, GRIP_MOVE, g.center);
+            }
+        }
+    } else if row.has(c"type") && drawing.field(c"stairs").find_id(row.id()).same_node(row) {
+        stair_grips(g, scale, drawing, row);
+    } else if row.has(c"catalogId") && row.has(c"x") {
+        object_handles(g, scale, library, drawing, row);
+    } else if row.has(c"wallId") && row.has(c"width") && row.has(c"offset") && !row.has(c"at") {
+        let wall = drawing.field(c"walls").find_id(row.text(c"wallId"));
+        if !wall.is_null() {
+            g.center = wall.along(row.num(c"offset"));
+            g.add_handle(scale, GRIP_MOVE, g.center);
+            if let Some(pos) = DoorSwing::grip(OpeningRules::new(library, drawing), row, wall) {
+                g.add_handle(scale, GRIP_SWING, pos);
+            }
+            if !row.has(c"mulled") {
+                let half = mul(unit(wall.direction()), 0.5 * row.num(c"width"));
+                g.add_handle(scale, GRIP_JAMB_A, sub(g.center, half));
+                g.add_handle(scale, GRIP_JAMB_B, add(g.center, half));
+            }
+        }
+    } else if row.has(c"a") && row.has(c"b") && !row.has(c"offset") {
+        g.center = mul(add(row.point(c"a"), row.point(c"b")), 0.5);
+        if row.has(c"thickness") && drawing.field(c"walls").find_id(row.id()).same_node(row) {
+            g.add_handle(
+                scale,
+                GRIP_ROTATE,
+                rotate_grip(drawing, prefs, row, g.center, scale.zoom),
+            );
+        }
+        g.add_handle(scale, GRIP_MOVE, g.center);
+    }
+    result
+}
+
+fn multiple_handles(
+    drawing: PlanRef<'_>,
+    row: PlanRef<'_>,
+    scale: GripScale,
+    bounds: Bounds,
+    can_rotate: bool,
+    count: i32,
+    is_selected: impl Fn(*mut Json) -> bool,
+) -> GripView<'static> {
+    let mut result = GripView::default();
+    let g = &mut result.grips;
+    g.box_ = bounds;
+    if !bounds.valid {
+        return result;
+    }
+    g.center = middle(bounds);
+    result.wire = row.has(c"from") && row.has(c"to");
+    if can_rotate {
+        let position = v(g.center.x, bounds.lo.y - 18. / fmax(0.002, scale.zoom));
+        g.add_handle(scale, GRIP_ROTATE, position);
+    }
+    g.add_handle(scale, GRIP_MOVE, g.center);
+    let walls = drawing.field(c"walls");
+    if let Some(chain) = WallChain::read(walls, row) {
+        if chain.parts.len() == count as usize
+            && chain
+                .parts
+                .iter()
+                .all(|part| is_selected(walls.at(part.row).as_ptr().cast_mut()))
+        {
+            if let (Some(&a), Some(&b)) = (chain.points.first(), chain.points.last()) {
+                g.add_handle(scale, GRIP_CURVE_A, a);
+                g.add_handle(scale, GRIP_CURVE_B, b);
+            }
+        }
+    }
+    result
+}
+
+/// # Safety
+/// Read the current editor selection without changing it, dispatching
+/// messages or invalidating any of its owners until the callback returns.
+pub(crate) unsafe fn with_selected<R>(read: impl FnOnce(PlanRef<'_>) -> R) -> R {
+    if !editor_available() || app().sel.get().is_null() {
+        return read(PlanRef::empty());
+    }
+    let row = unsafe {
+        live_selection(
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(app().room_refs.get()),
+            PlanRef::from_raw(app().preview_member.get()),
+            app().sel.get(),
+        )
+    };
+    read(row)
+}
+
+/// # Safety
+/// The drawing, catalog, preferences and any temporary selections stay
+/// live on this thread for the full input or paint operation. The consumer
+/// may query and paint handles but must not edit or pump messages.
+pub(crate) unsafe fn with_grips<R>(read: impl FnOnce(GripView<'_>, PlanRef<'_>) -> R) -> R {
+    if !editor_available() {
+        return read(GripView::default(), PlanRef::empty());
+    }
+    let prefs = unsafe { PlanRef::from_raw(app().prefs.get()) };
+    let n = selection_count();
+    if n == 0
+        || app().printing.get()
         || app().tool.get() != SELECT_TOOL
         || app().edit_mode.get() != 0
-        || (selection_count() == 1 && o == get(plan(), c"foundation".as_ptr().cast_mut()))
     {
-        return g;
+        return read(GripView::default(), prefs);
     }
-    let n: i32 = selection_count();
-    if n > 1 {
-        g.box_ = selection_bounds();
-        if !g.box_.valid {
-            return g;
-        }
-        g.center = middle(g.box_);
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < n {
-                {
-                    let a: *mut Json = selected_at(i);
-                    if get(a, c"wallId".as_ptr().cast_mut()).is_null()
-                        && !(strcmp(entity_group(plan(), a), c"wires".as_ptr().cast_mut()) == 0)
-                    {
-                        add_grip(
-                            &raw mut g,
-                            GRIP_ROTATE,
-                            v(
-                                g.center.x,
-                                g.box_.lo.y - 18.0f64 / fmax(0.002f64, tool_zoom()),
-                            ),
-                        );
-                        break 'cycle1;
-                    }
-                }
-                i += 1;
-            }
-        }
-        add_grip(&raw mut g, GRIP_MOVE, g.center);
-        if !get(o, c"curve".as_ptr().cast_mut()).is_null() {
-            let mut curve: CurveChain = CurveChain::default();
-            if (curve_chain(plan(), o, &raw mut curve) as i32) != 0 && curve.count == n {
-                let mut whole: bool = true;
-                {
-                    let mut i: i32 = 0;
-                    while i < n {
-                        if !selected(curve.parts[i as usize]) {
-                            whole = false;
-                        }
-                        i += 1;
-                    }
-                }
-                if whole {
-                    add_grip(&raw mut g, GRIP_CURVE_A, curve.points[0]);
-                    add_grip(&raw mut g, GRIP_CURVE_B, curve.points[n as usize]);
-                }
-            }
-        }
-    } else if solar_source(o) == o {
-        g.center = pt(o, c"at".as_ptr().cast_mut());
-        add_grip(&raw mut g, GRIP_MOVE, g.center);
-        add_grip(&raw mut g, 1, solar_head(o));
-    } else if !get(o, c"position".as_ptr().cast_mut()).is_null()
-        && !get(o, c"target".as_ptr().cast_mut()).is_null()
-    {
-        let s: *mut Json = get(o, c"section".as_ptr().cast_mut());
-        if !s.is_null() {
-            g.center = mul(
-                add(
-                    pt(s, c"a".as_ptr().cast_mut()),
-                    pt(s, c"b".as_ptr().cast_mut()),
-                ),
-                0.5f64,
-            );
-            add_grip(&raw mut g, GRIP_MOVE, g.center);
-            if is(
-                o,
-                c"view".as_ptr().cast_mut(),
-                c"section".as_ptr().cast_mut(),
-            ) {
-                add_grip(&raw mut g, 1, pt(s, c"a".as_ptr().cast_mut()));
-                add_grip(&raw mut g, 2, pt(s, c"b".as_ptr().cast_mut()));
-            }
-        } else if is(
-            o,
-            c"view".as_ptr().cast_mut(),
-            c"camera".as_ptr().cast_mut(),
-        ) {
-            let a: V = camera_xz(o, c"position".as_ptr().cast_mut());
-            let b: V = camera_xz(o, c"target".as_ptr().cast_mut());
-            let u: V = unit(sub(b, a));
-            g.center = a;
-            let mut reach: f64 = 30.0f64 * camera_scale();
-            if (fabs(reach - dist(a, b)) * tool_zoom() < ((2 * handle_radius() + 8) as f64)) {
-                reach += 18.0f64 / fmax(0.01f64, tool_zoom());
-            }
-            add_grip(&raw mut g, GRIP_ROTATE, add(a, mul(u, reach)));
-            add_grip(&raw mut g, 2, b);
-            add_grip(&raw mut g, GRIP_MOVE, a);
-        }
-    } else if movable_note(o) {
-        g.center = pt(o, c"at".as_ptr().cast_mut());
-        if is(o, c"kind".as_ptr().cast_mut(), c"north".as_ptr().cast_mut()) {
-            let pointer: V = rotate(
-                v(
-                    0.0f64,
-                    (-0.66f64) * number(o, c"size".as_ptr().cast_mut(), 48.0f64),
-                ),
-                (num(settings(plan()), c"northAngle".as_ptr().cast_mut()) * 3.141592653589793f64)
-                    / 180.0f64,
-            );
-            add_grip(&raw mut g, GRIP_ROTATE, add(g.center, pointer));
-        } else if (is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"callout".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            || (is(o, c"kind".as_ptr().cast_mut(), c"note".as_ptr().cast_mut()) as i32) != 0
-        {
-            add_grip(&raw mut g, GRIP_NOTE_TIP, pt(o, c"tip".as_ptr().cast_mut()));
-        } else if is(o, c"kind".as_ptr().cast_mut(), c"text".as_ptr().cast_mut()) {
-            g.leaders = get(o, c"leaders".as_ptr().cast_mut());
-            if (flag(o, c"rich".as_ptr().cast_mut()) as i32) != 0
-                && !get(o, c"width".as_ptr().cast_mut()).is_null()
-            {
-                let b = NoteLayout::new(
-                    PlanRef::from_raw(app().lib.get().data),
-                    PlanRef::from_raw(plan()),
-                    PlanRef::from_raw(o),
-                );
-                add_grip(
-                    &raw mut g,
-                    GRIP_NOTE_WIDTH,
-                    b.location(b.left + b.width, b.height * 0.5),
-                );
-            }
-        }
-    } else if ((is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"circle".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"ellipse".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(o, c"kind".as_ptr().cast_mut(), c"point".as_ptr().cast_mut()) as i32) != 0)
-        && (cad_selected(o) as i32) != 0
-    {
-        g.center = xy(at(get(o, c"pts".as_ptr().cast_mut()), 0));
-        add_grip(&raw mut g, GRIP_MOVE, g.center);
-        if is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"circle".as_ptr().cast_mut(),
-        ) {
-            add_grip(
-                &raw mut g,
-                GRIP_EDGE,
-                add(g.center, v(num(o, c"r".as_ptr().cast_mut()), 0.0f64)),
-            );
-        } else if is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"ellipse".as_ptr().cast_mut(),
-        ) {
-            let angle: f64 = num(o, c"rot".as_ptr().cast_mut());
-            add_grip(
-                &raw mut g,
-                GRIP_EDGE,
-                add(
-                    g.center,
-                    rotate(v(num(o, c"rx".as_ptr().cast_mut()), 0.0f64), angle),
-                ),
-            );
-            add_grip(
-                &raw mut g,
-                GRIP_EDGE + 1,
-                add(
-                    g.center,
-                    rotate(v(0.0f64, num(o, c"ry".as_ptr().cast_mut())), angle),
-                ),
-            );
-            add_grip(
-                &raw mut g,
-                GRIP_ROTATE,
-                add(
-                    g.center,
-                    rotate(
-                        v(
-                            0.0f64,
-                            (-num(o, c"ry".as_ptr().cast_mut()))
-                                - 18.0f64 / fmax(0.002f64, tool_zoom()),
-                        ),
-                        angle,
-                    ),
-                ),
-            );
-        }
-    } else if !get(o, c"src".as_ptr().cast_mut()).is_null() && !cad_source_data(plan(), o).is_null()
-    {
-        let mut q: [V; 4] = [V::default(); 4];
-        if import_outline(plan(), o, &raw mut q as *mut V) {
-            g.center = mul(add(q[0], q[2]), 0.5f64);
-            add_grip(&raw mut g, GRIP_MOVE, g.center);
-            let edge: V = mul(add(q[0], q[1]), 0.5f64);
-            let out: V = rotate(
-                v(
-                    0.0f64,
-                    ((if (flag(o, c"mirrorY".as_ptr().cast_mut()) as i32) != 0 {
-                        26
-                    } else {
-                        (-26i32)
-                    }) as f64)
-                        / fmax(0.02f64, tool_zoom()),
-                ),
-                num(o, c"rotation".as_ptr().cast_mut()),
-            );
-            add_grip(&raw mut g, GRIP_ROTATE, add(edge, out));
-            if dist(q[2], q[0]) > 0.001f64 {
-                add_grip(&raw mut g, GRIP_EDGE, q[2]);
-            }
-        }
-    } else if !get(o, c"def".as_ptr().cast_mut()).is_null()
-        && !get(o, c"at".as_ptr().cast_mut()).is_null()
-        && strcmp(entity_group(plan(), o), c"cadBlocks".as_ptr().cast_mut()) == 0
-    {
-        g.center = pt(o, c"at".as_ptr().cast_mut());
-        add_grip(&raw mut g, GRIP_MOVE, g.center);
-        if let Some(q) = block_outline(
-            PlanRef::from_raw(scene_library().data),
-            PlanRef::from_raw(plan()),
-            PlanRef::from_raw(o),
-        ) {
-            let edge: V = mul(add(q[0], q[1]), 0.5f64);
-            let outward: V = rotate(
-                v(
-                    0.0f64,
-                    copysign(
-                        (-18i32 as f64) / fmax(0.002f64, tool_zoom()),
-                        -number(o, c"sy".as_ptr().cast_mut(), 1.0f64),
-                    ),
-                ),
-                num(o, c"angle".as_ptr().cast_mut()),
-            );
-            add_grip(&raw mut g, GRIP_ROTATE, add(edge, outward));
-        }
-    } else if count(get(o, c"gates".as_ptr().cast_mut())) != 0
-        && !get(o, c"pts".as_ptr().cast_mut()).is_null()
-        && strcmp(entity_group(plan(), o), c"fences".as_ptr().cast_mut()) == 0
-    {
-        g.fence = o;
-    } else if o == get(plan(), c"terrain".as_ptr().cast_mut()) {
-        if !get(o, c"refPoint".as_ptr().cast_mut()).is_null()
-            && !flag(o, c"cleared".as_ptr().cast_mut())
-        {
-            add_grip(
-                &raw mut g,
-                GRIP_SITE_REFERENCE,
-                pt(o, c"refPoint".as_ptr().cast_mut()),
-            );
-        }
-    } else if !get(o, c"c".as_ptr().cast_mut()).is_null()
-        && !get(o, c"r".as_ptr().cast_mut()).is_null()
-        && strcmp(entity_group(plan(), o), c"modifiers".as_ptr().cast_mut()) == 0
-    {
-        g.center = pt(o, c"c".as_ptr().cast_mut());
-        add_grip(
-            &raw mut g,
-            GRIP_SITE_RADIUS,
-            add(g.center, v(num(o, c"r".as_ptr().cast_mut()), 0.0f64)),
-        );
-    } else if !get(o, c"from".as_ptr().cast_mut()).is_null()
-        && !get(o, c"to".as_ptr().cast_mut()).is_null()
-        && strcmp(entity_group(plan(), o), c"wires".as_ptr().cast_mut()) == 0
-    {
-        if !item_locked(o) {
-            if let Some(shape) = WireShape::read(
-                PlanRef::from_raw(scene_library().data),
-                PlanRef::from_raw(plan()),
-                PlanRef::from_raw(o),
-            ) {
-                g.center = shape.midpoint();
-                add_grip(&mut g, GRIP_MOVE, g.center);
-            }
-        }
-    } else if !get(o, c"type".as_ptr().cast_mut()).is_null()
-        && find_id(get(plan(), c"stairs".as_ptr().cast_mut()), id(o)) == o
-    {
-        stair_grips(&raw mut g, o);
-    } else if !get(o, c"catalogId".as_ptr().cast_mut()).is_null()
-        && !get(o, c"x".as_ptr().cast_mut()).is_null()
-    {
-        let mut corners: [V; 4] = [V::default(); 4];
-        let u: V = rotate(v(1.0f64, 0.0f64), num(o, c"rotation".as_ptr().cast_mut()));
-        let d: V = perp(u);
-        let w: f64 = num(o, c"width".as_ptr().cast_mut());
-        let depth: f64 = num(o, c"depth".as_ptr().cast_mut());
-        g.center = xy(o);
-        footprint(
-            g.center,
-            num(o, c"rotation".as_ptr().cast_mut()),
-            w,
-            depth,
-            &raw mut corners as *mut V,
-        );
-        let electrical: bool = (device_meta(o) != (null_mut::<c_void>() as *mut Json));
-        let connect: bool = device_connectable(o);
-        let wall: bool = (electrical as i32) != 0
-            && (is(
-                device_meta(o),
-                c"mount".as_ptr().cast_mut(),
-                c"wall".as_ptr().cast_mut(),
-            ) as i32)
-                != 0;
-        if (connect as i32) != 0 && !layer_locked(c"electrical-wiring".as_ptr().cast_mut()) {
-            let pad: f64 = 14.0f64 / fmax(0.05f64, tool_zoom());
-            let pos: V = if (wall as i32) != 0 {
-                add(device_anchor(o), mul(d, 5.0f64 + pad))
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let scale = GripScale {
+        zoom: tool_zoom(),
+        radius: grip_radius(prefs),
+    };
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    unsafe {
+        with_selected(|row| {
+            let handles = if row.is_null() {
+                GripView::default()
+            } else if n == 1 {
+                item_handles(library, drawing, prefs, app().level.get(), scale, row)
             } else {
-                add(g.center, mul(d, fmax(w, depth) * 0.5f64 + 4.0f64 + pad))
+                let mut complete = true;
+                let mut can_rotate = false;
+                let wires = drawing.field(c"wires");
+                let bounds = measure_selection(|item, _| {
+                    complete &= !item.is_null();
+                    can_rotate |= !item.has(c"wallId")
+                        && wires.child_index(item.as_ptr().cast_mut()).is_none();
+                });
+                if complete {
+                    multiple_handles(drawing, row, scale, bounds, can_rotate, n, |id| {
+                        selected(id)
+                    })
+                } else {
+                    GripView::default()
+                }
             };
-            add_grip(&raw mut g, GRIP_CONNECT, pos);
-        }
-        if wall {
-            return g;
-        }
-        add_grip(
-            &raw mut g,
-            GRIP_ROTATE,
-            add(
-                g.center,
-                mul(
-                    d,
-                    ((if (connect as i32) != 0 { (-1i32) } else { 1 }) as f64)
-                        * (depth / 2.0f64 + 6.0f64 + 18.0f64 / fmax(0.05f64, tool_zoom())),
-                ),
-            ),
-        );
-        if ((electrical as i32) != 0 && fmax(w, depth) < 20.0f64) {
-            return g;
-        }
-        add_grip(&raw mut g, GRIP_MOVE, g.center);
-        {
-            let mut i: i32 = 0;
-            while i < 4 {
-                add_grip(&raw mut g, GRIP_CORNER + i, corners[i as usize]);
-                i += 1;
-            }
-        }
-        {
-            let mut i: i32 = 0;
-            while i < 4 {
-                add_grip(
-                    &raw mut g,
-                    GRIP_EDGE + i,
-                    mul(
-                        add(corners[i as usize], corners[((i + 1) % 4) as usize]),
-                        0.5f64,
-                    ),
-                );
-                i += 1;
-            }
-        }
-    } else if !get(o, c"wallId".as_ptr().cast_mut()).is_null()
-        && !get(o, c"width".as_ptr().cast_mut()).is_null()
-        && !get(o, c"offset".as_ptr().cast_mut()).is_null()
-        && get(o, c"at".as_ptr().cast_mut()).is_null()
-    {
-        let w: *mut Json = host(plan(), o);
-        if w.is_null() {
-            return g;
-        }
-        let u: V = unit(vec(w));
-        let mut swing: V = V::default();
-        let width: f64 = num(o, c"width".as_ptr().cast_mut());
-        g.center = along(w, num(o, c"offset".as_ptr().cast_mut()));
-        add_grip(&raw mut g, GRIP_MOVE, g.center);
-        if swing_grip(o, w, &raw mut swing) {
-            add_grip(&raw mut g, GRIP_SWING, swing);
-        }
-        if get(o, c"mulled".as_ptr().cast_mut()).is_null() {
-            add_grip(
-                &raw mut g,
-                GRIP_JAMB_A,
-                sub(g.center, mul(u, 0.5f64 * width)),
-            );
-            add_grip(
-                &raw mut g,
-                GRIP_JAMB_B,
-                add(g.center, mul(u, 0.5f64 * width)),
-            );
-        }
-    } else if !get(o, c"a".as_ptr().cast_mut()).is_null()
-        && !get(o, c"b".as_ptr().cast_mut()).is_null()
-        && get(o, c"offset".as_ptr().cast_mut()).is_null()
-    {
-        g.center = mul(
-            add(
-                pt(o, c"a".as_ptr().cast_mut()),
-                pt(o, c"b".as_ptr().cast_mut()),
-            ),
-            0.5f64,
-        );
-        if !get(o, c"thickness".as_ptr().cast_mut()).is_null()
-            && find_id(get(plan(), c"walls".as_ptr().cast_mut()), id(o)) == o
-        {
-            add_grip(
-                &raw mut g,
-                GRIP_ROTATE,
-                rotate_grip(
-                    PlanRef::from_raw(plan()),
-                    PlanRef::from_raw(app().prefs.get()),
-                    PlanRef::from_raw(o),
-                    g.center,
-                    tool_zoom(),
-                ),
-            );
-        }
-        add_grip(&raw mut g, GRIP_MOVE, g.center);
+            read(handles, prefs)
+        })
     }
-    return g;
+}
+
+/// # Safety
+/// Query the active editor on its owning thread. The returned fence and
+/// leader addresses expire when the underlying selection is edited.
+#[no_mangle]
+pub unsafe extern "C" fn plan_grips() -> PlanGrips {
+    unsafe {
+        with_grips(|view, _| PlanGrips {
+            leaders: view.leaders.as_ptr().cast_mut(),
+            fence: view.fence.as_ptr().cast_mut(),
+            ..view.grips
+        })
+    }
 }
 
 impl PlanGrips {
@@ -3429,32 +3323,45 @@ fn resize_cursor(direction: V) -> SystemCursor {
 
 /// A native grip record also borrows the selected object's fence and note
 /// leaders. Keep those views local to the input dispatch, never a drag.
-struct GripView<'a> {
-    grips: &'a PlanGrips,
+#[derive(Default)]
+pub(crate) struct GripView<'a> {
+    pub(crate) grips: PlanGrips,
     leaders: PlanRef<'a>,
     fence: PlanRef<'a>,
+    pub(crate) wire: bool,
 }
 
 impl<'a> GripView<'a> {
     /// # Safety
-    /// Use a freshly generated record or a native record whose two
-    /// optional trees remain readable for this borrow.
+    /// A native caller lends its initialized handle record and any
+    /// auxiliary trees during a single synchronous hit test.
     unsafe fn read(grips: &'a PlanGrips) -> Self {
         Self {
-            grips,
+            grips: *grips,
             leaders: unsafe { PlanRef::from_raw(grips.leaders) },
             fence: unsafe { PlanRef::from_raw(grips.fence) },
+            wire: false,
         }
+    }
+
+    pub(crate) fn leader_points(&self) -> impl Iterator<Item = V> + '_ {
+        self.leaders
+            .children()
+            .flat_map(|leader| leader.field(c"pts").children())
+            .map(PlanRef::xy)
+    }
+
+    pub(crate) fn handles(&self) -> impl Iterator<Item = (i32, V)> + '_ {
+        let gates = 0..self.fence.field(c"gates").count();
+        self.grips
+            .handles()
+            .chain(gates.map(|i| (GRIP_SITE_GATE, gate_point(self.fence, i))))
     }
 
     fn hit(&self, q: V, prefs: PlanRef<'_>, zoom: f64) -> i32 {
         let mut best = f64::from(grip_radius(prefs)) + 3.5;
-        let leaders = self
-            .leaders
-            .children()
-            .flat_map(|leader| leader.field(c"pts").children());
-        for (index, point) in leaders.enumerate() {
-            if dist(q, point.xy()) * zoom <= best {
+        for (index, point) in self.leader_points().enumerate() {
+            if dist(q, point) * zoom <= best {
                 return i32::try_from(index)
                     .ok()
                     .and_then(|n| LEADER_GRIP.checked_add(n))
@@ -3479,11 +3386,10 @@ impl<'a> GripView<'a> {
 }
 
 /// # Safety
-/// Call during a mouse event with a freshly generated record. The
-/// selection, its nested lists and the editor preferences are live.
-pub(crate) unsafe fn handle_at(grips: &PlanGrips, q: V) -> i32 {
-    let (view, prefs) = unsafe { (GripView::read(grips), PlanRef::from_raw(app().prefs.get())) };
-    let code = view.hit(q, prefs, tool_zoom());
+/// Consume fresh handles and their borrowed views during this mouse event
+/// on the owning editor thread, before capture or any selection change.
+pub(crate) unsafe fn handle_at(q: V) -> i32 {
+    let code = unsafe { with_grips(|view, prefs| view.hit(q, prefs, tool_zoom())) };
     if code == 0 && selection_count() == 1 {
         unsafe { selected_dimension_handle(q) }
     } else {
@@ -3498,11 +3404,20 @@ pub unsafe fn selection_cursor(q: V) -> Option<SystemCursor> {
     if !on_editor_thread() {
         return None;
     }
-    let grips = unsafe { plan_grips() };
-    let code = if app().drag.get() != 0 {
-        app().handle.get()
+    let (grips, hit) = unsafe {
+        with_grips(|view, prefs| {
+            let hit = if app().drag.get() != 0 {
+                app().handle.get()
+            } else {
+                view.hit(q, prefs, tool_zoom())
+            };
+            (view.grips, hit)
+        })
+    };
+    let code = if hit == 0 && app().drag.get() == 0 && selection_count() == 1 {
+        unsafe { selected_dimension_handle(q) }
     } else {
-        unsafe { handle_at(&grips, q) }
+        hit
     };
     if !(1..GRIP_END).contains(&code)
         && code < LEADER_GRIP
@@ -3547,7 +3462,9 @@ pub unsafe extern "C" fn grip_cursor(g: *mut PlanGrips, code: i32) -> *mut u16 {
         return SystemCursor::Arrow.resource();
     };
     let dimension = if (DIM_GAP_GRIP..DIM_ADD_GRIP).contains(&code) {
-        unsafe { PlanRef::from_raw(app().sel.get()) }
+        unsafe { PlanRef::from_raw(plan()) }
+            .field(c"dimensions")
+            .resolve_child(app().sel.get())
     } else {
         PlanRef::empty()
     };
@@ -3567,7 +3484,8 @@ fn grip_hit_checks_inline_capacity_and_keeps_leader_priority() {
         json::Owned::from_bytes(br#"[{"pts":[{"x":-90,"y":-90}]},{"pts":[{"x":0,"y":0}]}]"#)
             .unwrap();
     let mut view = GripView {
-        grips: &grips,
+        grips,
+        wire: false,
         leaders: leaders.view(),
         fence: PlanRef::empty(),
     };

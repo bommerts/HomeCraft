@@ -1028,9 +1028,13 @@ pub unsafe extern "C" fn camera_preview(cmd: i32, a: V, b: V, edge: *mut V) -> *
     preview.row.into_raw()
 }
 
+pub(crate) fn camera_symbol_scale(zoom: f64) -> f64 {
+    fmax(1.2, 22. / (18. * fmax(0.01, zoom)))
+}
+
 #[no_mangle]
 pub extern "C" fn camera_scale() -> f64 {
-    return fmax(1.2f64, 22.0f64 / (18.0f64 * fmax(0.01f64, tool_zoom())));
+    camera_symbol_scale(tool_zoom())
 }
 
 pub(crate) fn elevation(

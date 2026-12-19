@@ -5700,11 +5700,15 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
         let mut hit: *mut Json = pick(app().mouse.get());
         app().last_click.set(app().mouse.get());
         app().have_click.set(true);
-        let grips = plan_grips();
-        // The record and its selected-object views expire before capture.
-        let mut special = handle_at(&grips, app().mouse.get());
+        // Finish borrowing the selected object before capture can reenter.
+        let mut special = handle_at(app().mouse.get());
         if special == 0 && selection_count() == 1 {
-            special = selected_grip(app().sel.get(), app().mouse.get());
+            let row = with_selected(|row| row.as_ptr().cast_mut());
+            if row.is_null() {
+                select_one(null_mut());
+            } else {
+                special = selected_grip(row, app().mouse.get());
+            }
         }
         if special == GRIP_CONNECT {
             reset_wiring();
@@ -5764,7 +5768,7 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
             return;
         }
         app().handle.set(special);
-        let grips = grip_ends(unsafe { PlanRef::from_raw(app().sel.get()) });
+        let grips = with_selected(grip_ends);
         if let Some((grip_a, grip_b)) = grips.filter(|_| {
             app().handle.get() == 0 && !app().dim_extensions.get() && selection_count() == 1
         }) {

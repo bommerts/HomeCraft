@@ -11641,10 +11641,15 @@ static void test_plan_grips(void) {
     Json *detached = copy(w);
     select_one(detached);
     CHECK(item_bounds(detached).valid && !selection_bounds().valid);
+    CHECK(!plan_grips().n);
     app.others[0] = w;
     app.others_count = 1;
     CHECK(selection_bounds().valid);
-    CHECK(!align_items(0));
+    CHECK(!align_items(0) && !plan_grips().n);
+    select_one(w);
+    app.others[0] = detached;
+    app.others_count = 1;
+    CHECK(!plan_grips().n);
     select_one(NULL);
     drop(detached);
     select_one(left);

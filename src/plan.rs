@@ -12516,8 +12516,7 @@ unsafe fn preview_supported_items(d: *mut Draw, parent: *mut Json) {
     (*d).selected = selected0;
 }
 
-unsafe fn group_preview(d: *mut Draw, g: *mut PlanGrips, start: V, end: V) {
-    let c: V = (*g).center;
+unsafe fn group_preview(d: *mut Draw, c: V, start: V, end: V) {
     let turn: bool = app().handle.get() == GRIP_ROTATE;
     let angle: f64 = if (turn as i32) != 0 {
         grip_angle(c, start, end, app().drag_ctrl.get(), app().drag_shift.get())
@@ -12798,137 +12797,61 @@ fn draw_dim_handle(canvas: &mut PlanCanvas<'_>, code: i32, p: V) {
     }
 }
 
-unsafe fn draw_grips(d: *mut Draw, g: *mut PlanGrips, size: f64) {
-    if (*g).box_.valid {
-        let mut corners: [V; 4] = [V::default(); 4];
-        let span: V = sub((*g).box_.hi, (*g).box_.lo);
-        footprint(
-            (*g).center,
-            0.0f64,
-            span.x,
-            span.y,
-            &raw mut corners as *mut V,
+fn draw_grips(canvas: &mut PlanCanvas<'_>, view: GripView<'_>, size: f64, zoom: f64) {
+    let palette = PALETTE.get();
+    let g = &view.grips;
+    if g.box_.valid {
+        let span = sub(g.box_.hi, g.box_.lo);
+        let corners = footprint_points(g.center, 0., span.x, span.y);
+        for (&a, &b) in corners.iter().zip(corners.iter().cycle().skip(1)) {
+            canvas.dash(a, b, palette.line);
+        }
+    }
+    for point in view.leader_points() {
+        canvas.polygon(
+            &footprint_points(point, 0., size, size),
+            palette.line,
+            palette.handle,
         );
-        {
-            let mut i: i32 = 0;
-            while i < 4 {
-                dashed(
-                    d,
-                    corners[i as usize],
-                    corners[((i + 1) % 4) as usize],
-                    PALETTE.get().line,
-                );
-                i += 1;
-            }
-        }
     }
-    {
-        let mut i: i32 = 0;
-        while i < count((*g).leaders) {
-            {
-                let pts: *mut Json = get(at((*g).leaders, i), c"pts".as_ptr().cast_mut());
-                {
-                    let mut j: i32 = 0;
-                    while j < count(pts) {
-                        {
-                            let mut q: [V; 4] = [V::default(); 4];
-                            footprint(xy(at(pts, j)), 0.0f64, size, size, &raw mut q as *mut V);
-                            path(d, &q, true, PALETTE.get().line, PALETTE.get().handle, 1);
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
+    for (code, p) in view.handles() {
+        if code == GRIP_ROTATE {
+            let start = if g.box_.valid {
+                v(p.x, g.box_.lo.y)
+            } else {
+                sub(p, mul(unit(sub(p, g.center)), 6. + 18. / fmax(zoom, 0.05)))
+            };
+            canvas.line(start, p, palette.line, 1);
+            let ring: [V; 16] = std::array::from_fn(|j| {
+                add(
+                    p,
+                    rotate(v(size * 0.66, 0.), std::f64::consts::TAU * j as f64 / 16.),
+                )
+            });
+            canvas.polygon(&ring, palette.line, palette.secondary);
+            continue;
         }
-    }
-    let gates: i32 = count(get((*g).fence, c"gates".as_ptr().cast_mut()));
-    {
-        let mut i: i32 = 0;
-        while i < (*g).n + gates {
-            {
-                let p: V = (if i < (*g).n {
-                    (*g).at[i as usize]
-                } else {
-                    gate_point(PlanRef::from_raw((*g).fence), i - (*g).n)
-                });
-                let mut q: [V; 16] = [V::default(); 16];
-                let code: i32 = (if i < (*g).n {
-                    (*g).code[i as usize]
-                } else {
-                    GRIP_SITE_GATE
-                });
-                if code == GRIP_ROTATE {
-                    let start: V = if ((*g).box_.valid as i32) != 0 {
-                        v(p.x, (*g).box_.lo.y)
-                    } else {
-                        sub(
-                            p,
-                            mul(
-                                unit(sub(p, (*g).center)),
-                                6.0f64 + 18.0f64 / fmax(tool_zoom(), 0.05f64),
-                            ),
-                        )
-                    };
-                    segment(d, start, p, PALETTE.get().line, 1);
-                    {
-                        let mut j: i32 = 0;
-                        while (j < ((size_of::<[V; 16]>() / size_of::<V>()) as i32)) {
-                            q[j as usize] = add(
-                                p,
-                                rotate(
-                                    v(size * 0.66f64, 0.0f64),
-                                    ((2.0f64 * 3.141592653589793f64 * (j as f64))
-                                        / (((size_of::<[V; 16]>() / size_of::<V>()) as i32)
-                                            as f64)),
-                                ),
-                            );
-                            j += 1;
-                        }
-                    }
-                    path(d, &q, true, PALETTE.get().line, PALETTE.get().secondary, 1);
-                } else {
-                    let wire: bool = code == GRIP_MOVE
-                        && !get(app().sel.get(), c"from".as_ptr().cast_mut()).is_null()
-                        && !get(app().sel.get(), c"to".as_ptr().cast_mut()).is_null();
-                    let moving: bool = (code == GRIP_MOVE && !wire)
-                        || code == GRIP_SITE_REFERENCE
-                        || code == GRIP_SITE_GATE;
-                    footprint(
-                        p,
-                        if (wire as i32) != 0 || code == GRIP_SWING || code == GRIP_CONNECT {
-                            (3.141592653589793f64 / 4.0f64)
-                        } else {
-                            0.0f64
-                        },
-                        size,
-                        size,
-                        &raw mut q as *mut V,
-                    );
-                    path(
-                        d,
-                        vertex_prefix(&q, 4),
-                        true,
-                        PALETTE.get().line,
-                        if (moving as i32) != 0 {
-                            PALETTE.get().selected_edge
-                        } else {
-                            (if code == GRIP_SWING || code == GRIP_CONNECT {
-                                PALETTE.get().secondary
-                            } else {
-                                PALETTE.get().handle
-                            })
-                        },
-                        1,
-                    );
-                    if moving {
-                        let u: V = v(size * 0.4f64, 0.0f64);
-                        segment(d, sub(p, u), add(p, u), PALETTE.get().line, 1);
-                        segment(d, sub(p, perp(u)), add(p, perp(u)), PALETTE.get().line, 1);
-                    }
-                }
-            }
-            i += 1;
+        let wire = code == GRIP_MOVE && view.wire;
+        let moving =
+            (code == GRIP_MOVE && !wire) || matches!(code, GRIP_SITE_REFERENCE | GRIP_SITE_GATE);
+        let special = matches!(code, GRIP_SWING | GRIP_CONNECT);
+        let angle = if wire || special {
+            std::f64::consts::FRAC_PI_4
+        } else {
+            0.
+        };
+        let fill = if moving {
+            palette.selected_edge
+        } else if special {
+            palette.secondary
+        } else {
+            palette.handle
+        };
+        canvas.polygon(&footprint_points(p, angle, size, size), palette.line, fill);
+        if moving {
+            let u = v(size * 0.4, 0.);
+            canvas.line(sub(p, u), add(p, u), palette.line, 1);
+            canvas.line(sub(p, perp(u)), add(p, perp(u)), palette.line, 1);
         }
     }
 }
@@ -13873,12 +13796,18 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             );
         }
     }
-    let selected_dim: bool = selection_count() == 1
-        && strcmp(
-            entity_group(plan(), app().sel.get()),
-            c"dimensions".as_ptr().cast_mut(),
-        ) == 0;
-    let selected_item = unsafe { PlanRef::from_raw(app().sel.get()) };
+    let drawing = PlanRef::from_raw(plan());
+    let selected_item = live_selection(
+        drawing,
+        PlanRef::from_raw(app().room_refs.get()),
+        PlanRef::from_raw(app().preview_member.get()),
+        app().sel.get(),
+    );
+    let selected_dim = selection_count() == 1
+        && drawing
+            .field(c"dimensions")
+            .child_index(app().sel.get())
+            .is_some();
     let grips = grip_ends(selected_item).filter(|_| !selected_dim && selection_count() == 1);
     let (grip_a, grip_b) =
         grips.unwrap_or_else(|| (selected_item.point(c"a"), selected_item.point(c"b")));
@@ -13896,52 +13825,29 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             }
         }
     } else if let Some((a, b)) = grips {
-        {
-            let mut i: i32 = 0;
-            while i < 2 {
-                {
-                    let mut q: [V; 4] = [V::default(); 4];
-                    footprint(
-                        if i != 0 { a } else { b },
-                        0.0f64,
-                        grip,
-                        grip,
-                        &raw mut q as *mut V,
-                    );
-                    let handle: u32 = if (option(
-                        app().prefs.get(),
-                        c"startEndIndicators".as_ptr().cast_mut(),
-                        true,
-                    ) as i32)
-                        != 0
-                    {
-                        (if i != 0 {
-                            PALETTE.get().secondary
-                        } else {
-                            PALETTE.get().selected_edge
-                        })
-                    } else {
-                        PALETTE.get().handle
-                    };
-                    path(&raw mut d, &q, true, PALETTE.get().line, handle, 1);
-                }
-                i += 1;
-            }
+        let indicators = PlanRef::from_raw(app().prefs.get()).option(c"startEndIndicators", true);
+        let palette = PALETTE.get();
+        let mut canvas = PlanCanvas::bind(&mut d);
+        for (point, indicator) in [(b, palette.selected_edge), (a, palette.secondary)] {
+            let fill = if indicators {
+                indicator
+            } else {
+                palette.handle
+            };
+            canvas.polygon(&footprint_points(point, 0., grip, grip), palette.line, fill);
         }
-        if !get(app().sel.get(), c"thickness".as_ptr().cast_mut()).is_null() {
-            dimension(&raw mut d, a, b, (-20i32 as f64) / tool_zoom());
+        if selected_item.has(c"thickness") {
+            dimension(&mut d, a, b, -20. / tool_zoom());
         }
     }
-    let mut grips: PlanGrips = plan_grips();
-    let stair_selected: bool = !app().sel.get().is_null()
-        && selection_count() == 1
-        && !get(app().sel.get(), c"type".as_ptr().cast_mut()).is_null()
-        && find_id(
-            get(plan(), c"stairs".as_ptr().cast_mut()),
-            id(app().sel.get()),
-        ) == app().sel.get();
-    if (stair_selected as i32) != 0 && !app().printing.get() && app().drag.get() == 0 {
-        stair_dimensions(&raw mut d, app().sel.get());
+    let stair_selected = selection_count() == 1
+        && selected_item.has(c"type")
+        && drawing
+            .field(c"stairs")
+            .find_id(selected_item.id())
+            .same_node(selected_item);
+    if !app().printing.get() && app().drag.get() == 0 && stair_selected {
+        stair_dimensions(&mut d, selected_item.as_ptr().cast_mut());
     }
     if !app().printing.get() && app().drag.get() == 0 {
         let walls = PlanRef::from_raw(plan()).field(c"walls");
@@ -13958,49 +13864,31 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
     }
     if !app().printing.get()
         && selection_count() == 1
-        && (!get(app().sel.get(), c"from".as_ptr().cast_mut()).is_null()
-            || !get(app().sel.get(), c"catalogId".as_ptr().cast_mut()).is_null())
+        && (selected_item.has(c"from") || selected_item.has(c"catalogId"))
     {
-        circuit_overlay(&raw mut d);
+        circuit_overlay(&mut d);
     }
-    draw_grips(&raw mut d, &raw mut grips, grip);
+    let mut canvas = PlanCanvas::bind(&mut d);
+    let group_center = with_grips(|view, _| {
+        let center = view.grips.box_.valid.then_some(view.grips.center);
+        draw_grips(&mut canvas, view, grip, tool_zoom());
+        center
+    });
+    let library = PlanRef::from_raw(scene_library().data);
     if selection_count() == 1
         && !app().printing.get()
-        && (is(
-            device_meta(app().sel.get()),
-            c"mount".as_ptr().cast_mut(),
-            c"wall".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
+        && catalog_definition(library, selected_item)
+            .field(c"electrical")
+            .is(c"mount", c"wall")
     {
-        let mut h: [i8; 64] = [0; 64];
-        let mut label: [i8; 96] = [0; 96];
-        plan_length(
-            &raw mut h as *mut i8,
-            num(app().sel.get(), c"elevation".as_ptr().cast_mut())
-                + 0.5f64 * num(app().sel.get(), c"height".as_ptr().cast_mut()),
-            plan(),
+        let height = selected_item.num(c"elevation") + 0.5 * selected_item.num(c"height");
+        let value = plan_length_text(drawing, height);
+        let label = CString::new(format!("{value} AFF")).unwrap_or_default();
+        let pos = sub(
+            connection_anchor(library, selected_item),
+            rotate(v(0., 4. + 8. / tool_zoom()), selected_item.num(c"rotation")),
         );
-        snprintf(
-            &raw mut label as *mut i8,
-            size_of::<[i8; 96]>(),
-            c"%s AFF".as_ptr().cast_mut(),
-            &raw mut h as *mut i8,
-        );
-        let pos: V = sub(
-            device_anchor(app().sel.get()),
-            rotate(
-                v(0.0f64, 4.0f64 + 8.0f64 / tool_zoom()),
-                num(app().sel.get(), c"rotation".as_ptr().cast_mut()),
-            ),
-        );
-        caption(
-            &raw mut d,
-            pos,
-            &raw mut label as *mut i8,
-            10,
-            PALETTE.get().line,
-        );
+        canvas.label(pos, &label, 10, PALETTE.get().line);
     }
     if app().bending.get() {
         bending_wall(&raw mut d);
@@ -14252,8 +14140,8 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 1,
             );
         } else if app().tool.get() == SELECT_TOOL && !app().sel.get().is_null() {
-            if selection_count() > 1 && (grips.box_.valid as i32) != 0 {
-                group_preview(&raw mut d, &raw mut grips, a, b);
+            if let Some(center) = group_center {
+                group_preview(&mut d, center, a, b);
             } else if selection_count() == 1
                 && !get(app().sel.get(), c"thickness".as_ptr().cast_mut()).is_null()
                 && !get(app().sel.get(), c"a".as_ptr().cast_mut()).is_null()
