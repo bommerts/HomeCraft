@@ -33,6 +33,9 @@ impl DrawingMark {
             level: editor.level.get(),
         })
     }
+    pub(crate) fn on_floor(self, level: i32) -> Self {
+        Self { level, ..self }
+    }
     pub(crate) fn current(self) -> bool {
         Self::capture() == Some(self)
     }
@@ -79,7 +82,7 @@ impl DrawingRow {
     /// document, revision, item and content after that transition.
     pub(crate) fn on_floor(self, level: i32) -> Self {
         Self {
-            mark: DrawingMark { level, ..self.mark },
+            mark: self.mark.on_floor(level),
             ..self
         }
     }

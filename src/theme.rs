@@ -1399,13 +1399,7 @@ impl<'a> ReportList<'a> {
         widths: [i32; N],
         right: &[usize],
     ) -> bool {
-        if !self.live() {
-            return false;
-        }
-        // SAFETY: the flags are scalar extended list styles.
-        unsafe {
-            SendMessageW(self.grid, 4096 + 54, 0, 1 | 4 | 32 | 65536 | 16384);
-        }
+        self.configure_checks(true);
         self.fixed_columns(titles, widths, right)
     }
 
@@ -1589,6 +1583,139 @@ impl<'a> ReportList<'a> {
                 (*(lp as *const tagLVKEYDOWN)).wVKey
             })),
             _ => None,
+        }
+    }
+}
+
+/// Until the ownership transfer to a list view succeeds, these images
+/// belong to the dialog that is preparing the rows.
+pub(crate) struct ReportImages(std::ptr::NonNull<c_void>);
+
+impl ReportImages {
+    pub(crate) fn masked(side: i32, capacity: i32) -> Option<Self> {
+        if !(1..=112).contains(&side) || !(0..=4096).contains(&capacity) {
+            return None;
+        }
+        // SAFETY: independent color and transparency mask storage.
+        std::ptr::NonNull::new(unsafe { ImageList_Create(side, side, 24 | 1, capacity, 4) })
+            .map(Self)
+    }
+
+    pub(crate) fn add(&mut self, bitmap: OwnedBitmap, mask: u32) -> i32 {
+        // SAFETY: the bitmap has been deselected, and can be modified while
+        // building its mask. The image list retains only a copy.
+        unsafe { ImageList_AddMasked(self.0.as_ptr(), bitmap.handle(), mask) }
+    }
+}
+
+impl Drop for ReportImages {
+    fn drop(&mut self) {
+        // SAFETY: a transferred image list is never released here.
+        unsafe {
+            ImageList_Destroy(self.0.as_ptr());
+        }
+    }
+}
+
+impl ReportList<'_> {
+    /// # Safety
+    /// Use on a newly created list, with the standard LVM_SETIMAGELIST
+    /// implementation and no subclass that can block the transfer.
+    pub(crate) unsafe fn take_images(self, images: ReportImages) -> bool {
+        if !self.live() {
+            return false;
+        }
+        // SAFETY: a list without LVS_SHAREIMAGELISTS destroys the images
+        // when it is destroyed. Do not take over an existing list.
+        if unsafe { GetWindowLongPtrW(self.grid, -16) } & 0x40 != 0
+            || unsafe { SendMessageW(self.grid, 4096 + 2, 1, 0) } != 0
+            || !self.live()
+        {
+            return false;
+        }
+        let raw = images.0.as_ptr();
+        std::mem::forget(images);
+        // SAFETY: ownership passes at entry. Even a synchronous close can
+        // dispose of the list before this message returns.
+        unsafe {
+            SendMessageW(self.grid, 4096 + 3, 1, raw as i64);
+        }
+        self.live()
+    }
+
+    pub(crate) fn set_column(self, index: i32, name: &[u16]) {
+        if index < 0 || !self.live() || !name.contains(&0) {
+            return;
+        }
+        let mut column = tagLVCOLUMNW {
+            mask: 4,
+            pszText: name.as_ptr().cast_mut(),
+            ..Default::default()
+        };
+        // SAFETY: LVM_SETCOLUMNW copies the terminated header synchronously.
+        unsafe {
+            SendMessageW(self.grid, 4096 + 96, index as u64, &raw mut column as i64);
+        }
+    }
+
+    pub(crate) fn insert_icon(self, row: i32, label: &[u16], image: i32, tag: i64) -> Option<i32> {
+        if row < 0 || !self.live() || !label.contains(&0) {
+            return None;
+        }
+        let mut entry = tagLVITEMW {
+            mask: 1 | 2 | 4,
+            iItem: row,
+            pszText: label.as_ptr().cast_mut(),
+            iImage: image,
+            lParam: tag,
+            ..Default::default()
+        };
+        // SAFETY: LVM_INSERTITEMW stores its own label and numeric data.
+        let added = unsafe { SendMessageW(self.grid, 4096 + 77, 0, &raw mut entry as i64) } as i32;
+        (added >= 0 && self.live()).then_some(added)
+    }
+
+    pub(crate) fn row_checked(self, row: i32) -> bool {
+        self.state(row, 0xf000) >> 12 == 2
+    }
+
+    pub(crate) fn configure_checks(self, grid_lines: bool) {
+        if self.live() {
+            // SAFETY: only scalar flags for the extended report styles.
+            unsafe {
+                SendMessageW(
+                    self.grid,
+                    4096 + 54,
+                    0,
+                    i64::from(grid_lines) | 4 | 32 | 65536 | 16384,
+                );
+            }
+        }
+    }
+}
+
+impl DialogWindow<'_> {
+    pub(crate) fn invalidate_child(self, id: i32) {
+        if !self.is_live() {
+            return;
+        }
+        // SAFETY: never invalidate a null window (all desktops).
+        let child = unsafe { GetDlgItem(self.handle, id) };
+        if !child.is_null() && self.is_live() {
+            unsafe {
+                InvalidateRect(child, null_mut(), 0);
+            }
+        }
+    }
+
+    /// # Safety
+    /// The named Unicode edit must copy cue text before returning.
+    pub(crate) unsafe fn edit_cue(self, id: i32, text: &[u16]) {
+        if self.is_live() && text.contains(&0) {
+            // SAFETY: EM_SETCUEBANNER receives a terminated wide string.
+            unsafe {
+                SendDlgItemMessageW(self.handle, id, 5376 + 1, 0, text.as_ptr() as i64);
+            }
         }
     }
 }

@@ -18214,6 +18214,20 @@ static int cancel_plant_selection(HWND h) {
     CHECK(ListView_GetItemCount(GetDlgItem(h, 20)) < 15);
     return IDCANCEL;
 }
+static int move_floor_in_chooser(HWND h) {
+    HWND list = GetDlgItem(h, 20);
+    SendMessageW(h, WM_COMMAND, 17, 0);
+    CHECK(ListView_GetItemCount(list) == 98);
+    SetDlgItemTextW(h, 10, L"Quercus rubra");
+    CHECK(ListView_GetItemCount(list) == 1 && IsWindowEnabled(GetDlgItem(h, IDOK)));
+    reset_plant_search();
+    ListView_SetItemState(list, 0, 0, LVIS_SELECTED);
+    CHECK(!IsWindowEnabled(GetDlgItem(h, IDOK)));
+    ListView_SetItemState(list, 0, LVIS_SELECTED, LVIS_SELECTED);
+    CHECK(IsWindowEnabled(GetDlgItem(h, IDOK)));
+    app.level = 1;
+    return IDOK;
+}
 static int change_plant_age(HWND h) {
     HWND slider = GetDlgItem(h, 10), list = GetDlgItem(h, 13);
     CHECK(ListView_GetItemCount(list) == 2);
@@ -18350,6 +18364,10 @@ static void test_plant_dialogs(void) {
     dialog_test = cancel_plant_selection;
     CHECK(plant_command(PLANT_CHOOSE) && !dialog_test && app.tool == SELECT_TOOL &&
           count(get(p, "objects")) == 1);
+    dialog_test = move_floor_in_chooser;
+    CHECK(plant_command(PLANT_CHOOSE) && !dialog_test && app.level == 1);
+    CHECK(app.tool == SELECT_TOOL && count(get(p, "objects")) == 1);
+    app.level = 0;
     expected_dialog = 206;
     dialog_test = remove_site_zone;
     CHECK(plant_command(PLANT_ZONES) && !dialog_test && !get(p, "plantZone"));

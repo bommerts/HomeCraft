@@ -255,13 +255,6 @@ pub extern "C" fn reset_plant_search() {
     PLANT_SEARCH.take();
 }
 
-fn criteria() -> *mut Json {
-    PLANT_SEARCH.with_borrow_mut(|slot| {
-        slot.get_or_insert_with(json::Owned::empty_object)
-            .as_mut_ptr()
-    })
-}
-
 fn plant_measure(inches: f64, unit: i32) -> String {
     if unit >= MM {
         let mut metric = format!("{:.1} m", round(inches * 0.254) / 10.);
@@ -390,912 +383,441 @@ impl PlantText {
     }
 }
 
-unsafe fn add_column(h: *mut c_void, list: *mut c_void, index: i32, title: *mut u16, width: i32) {
-    let mut r: tagRECT = tagRECT {
-        left: 0,
-        top: 0,
-        right: width,
-        bottom: 0,
-    };
-    MapDialogRect(h, &raw mut r);
-    let mut col: tagLVCOLUMNW = tagLVCOLUMNW {
-        mask: (4 | 2) as u32,
-        cx: r.right,
-        pszText: title,
-        ..Default::default()
-    };
-    (SendMessageW(list, (4096 + 97) as u32, index as u64, &raw mut col as i64) as i32);
+const WATER_CHOICES: [&CStr; 4] = [c"any", c"low", c"medium", c"high"];
+const PLANT_FEET: [f64; 11] = [0., 1., 2., 4., 6., 10., 15., 20., 30., 50., 80.];
+const PLANT_METRES: [f64; 11] = [0., 0.3, 0.6, 1., 2., 3., 5., 8., 10., 15., 25.];
+
+fn plant_wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
 }
 
-unsafe fn add_option(h: *mut c_void, ctrl: i32, label: *mut u16) {
-    SendDlgItemMessageW(h, ctrl, 323u32, 0u64, label as i64);
-}
-
-unsafe fn combo_selection(h: *mut c_void, ctrl: i32) -> i32 {
-    return SendDlgItemMessageW(h, ctrl, 327u32, 0u64, 0i64) as i32;
-}
-
-unsafe fn set_option(h: *mut c_void, ctrl: i32, n: i32) {
-    SendDlgItemMessageW(h, ctrl, 334u32, n as u64, 0i64);
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
 struct Criterion {
-    pub group: *mut i8,
-    pub value: *mut i8,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct PlantRow {
-    pub item: *mut Json,
-    pub image: i32,
-    pub sort: [u16; 128],
-}
-impl Default for PlantRow {
-    fn default() -> Self {
-        Self {
-            item: null_mut(),
-            image: 0,
-            sort: [0; 128],
-        }
-    }
+    group: &'static CStr,
+    key: CString,
+    label: [u16; 256],
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct PlantChooser {
-    pub layout: DialogLayout,
-    pub check: [Criterion; 64],
-    pub n: i32,
-    pub count0: i32,
-    pub matches: i32,
-    pub all: *mut PlantRow,
-    pub rows: *mut PlantRow,
-    pub selected: *mut Json,
-    pub busy: bool,
-    pub image: bool,
-    pub preview: SpecPreview,
-}
-const WATER_CHOICES: [*mut i8; 4] = [
-    c"any".as_ptr().cast_mut(),
-    c"low".as_ptr().cast_mut(),
-    c"medium".as_ptr().cast_mut(),
-    c"high".as_ptr().cast_mut(),
-];
-unsafe fn add_filter(
-    h: *mut c_void,
-    d: *mut PlantChooser,
-    group: *mut i8,
-    key: *mut i8,
-    label: *mut i8,
-) {
-    if ((*d).n >= ((size_of::<[Criterion; 64]>() / size_of::<Criterion>()) as i32)) {
-        return;
-    }
-    let mut buf: [i8; 256] = [0; 256];
-    let mut title: [u16; 256] = [0; 256];
-    let name: *mut i8 = if strcmp(group, c"types".as_ptr().cast_mut()) == 0 {
-        c"Type".as_ptr().cast_mut()
-    } else {
-        (if strcmp(group, c"sun".as_ptr().cast_mut()) == 0 {
-            c"Sun".as_ptr().cast_mut()
-        } else {
-            (if strcmp(group, c"bloom".as_ptr().cast_mut()) == 0 {
-                c"Bloom".as_ptr().cast_mut()
-            } else {
-                (if strcmp(group, c"leaves".as_ptr().cast_mut()) == 0 {
-                    c"Leaves".as_ptr().cast_mut()
-                } else {
-                    (if strcmp(group, c"traits".as_ptr().cast_mut()) == 0 {
-                        c"Trait".as_ptr().cast_mut()
-                    } else {
-                        (if strcmp(group, c"flower".as_ptr().cast_mut()) == 0 {
-                            c"Flower".as_ptr().cast_mut()
-                        } else {
-                            c"".as_ptr().cast_mut()
-                        })
-                    })
-                })
-            })
-        })
-    };
-    snprintf(
-        &raw mut buf as *mut i8,
-        size_of::<[i8; 256]>(),
-        c"%s%s%s".as_ptr().cast_mut(),
-        name,
-        if (*name as i32) != 0 {
-            c"  /  ".as_ptr().cast_mut()
-        } else {
-            c"".as_ptr().cast_mut()
-        },
-        if !label.is_null() { label } else { key },
-    );
-    write_wide(&mut title, fixed_cstr(&buf));
-    let mut entry: tagLVITEMW = tagLVITEMW {
-        mask: 1u32,
-        iItem: (*d).n,
-        pszText: &raw mut title as *mut u16,
-        ..Default::default()
-    };
-    if (SendMessageW(
-        GetDlgItem(h, 16),
-        (4096 + 77) as u32,
-        0u64,
-        &raw mut entry as i64,
-    ) as i32)
-        >= 0
-    {
-        (*d).check[{
-            let old = (*d).n;
-            (*d).n += 1;
-            old
-        } as usize] = Criterion {
-            group: group,
-            value: key,
+fn criteria_for(lib: PlanRef<'_>) -> Vec<Criterion> {
+    let mut criteria = Vec::new();
+    let mut add = |group: &'static CStr, key: &CStr, title: &CStr| {
+        if criteria.len() == 64 {
+            return;
+        }
+        let prefix = match group.to_bytes() {
+            b"types" => c"Type  /  ",
+            b"sun" => c"Sun  /  ",
+            b"bloom" => c"Bloom  /  ",
+            b"leaves" => c"Leaves  /  ",
+            b"traits" => c"Trait  /  ",
+            b"flower" => c"Flower  /  ",
+            _ => c"",
         };
-    }
-}
-
-unsafe fn make_filters(h: *mut c_void, d: *mut PlantChooser) {
-    let list: *mut c_void = GetDlgItem(h, 16);
-    (SendMessageW(
-        list,
-        (4096 + 54) as u32,
-        0u64,
-        (((4 | 32) | 65536) | 16384) as i64,
-    ) as u32);
-    add_column(h, list, 0, wide_ptr!("Search criteria"), 155);
-    let types: *mut Json = get(scene_library().data, c"plantTypes".as_ptr().cast_mut());
-    let traits: *mut Json = get(scene_library().data, c"plantTraits".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(types) {
-            add_filter(
-                h,
-                d,
-                c"types".as_ptr().cast_mut(),
-                (*at(types, i)).key,
-                str(at(types, i)),
-            );
-            i += 1;
-        }
-    }
-    add_filter(
-        h,
-        d,
-        c"".as_ptr().cast_mut(),
-        c"evergreen".as_ptr().cast_mut(),
-        c"Evergreen only".as_ptr().cast_mut(),
-    );
-    let mut suns: [*mut i8; 3] = [
-        c"full".as_ptr().cast_mut(),
-        c"part".as_ptr().cast_mut(),
-        c"shade".as_ptr().cast_mut(),
-    ];
-    let mut times0: [*mut i8; 4] = [
-        c"Winter".as_ptr().cast_mut(),
-        c"Spring".as_ptr().cast_mut(),
-        c"Summer".as_ptr().cast_mut(),
-        c"Fall".as_ptr().cast_mut(),
-    ];
-    let mut colors: [*mut i8; 7] = [
-        c"White".as_ptr().cast_mut(),
-        c"Pink".as_ptr().cast_mut(),
-        c"Red".as_ptr().cast_mut(),
-        c"Purple".as_ptr().cast_mut(),
-        c"Blue".as_ptr().cast_mut(),
-        c"Yellow".as_ptr().cast_mut(),
-        c"Orange".as_ptr().cast_mut(),
-    ];
-    let mut leaves: [*mut i8; 5] = [
-        c"Green".as_ptr().cast_mut(),
-        c"Dark green".as_ptr().cast_mut(),
-        c"Light green".as_ptr().cast_mut(),
-        c"Blue-green".as_ptr().cast_mut(),
-        c"Red/purple".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
-            add_filter(
-                h,
-                d,
-                c"sun".as_ptr().cast_mut(),
-                suns[i as usize],
-                light_name(CStr::from_ptr(suns[i as usize]))
-                    .as_ptr()
-                    .cast_mut(),
-            );
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-            add_filter(
-                h,
-                d,
-                c"bloom".as_ptr().cast_mut(),
-                times0[i as usize],
-                null_mut::<i8>(),
-            );
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32)) {
-            add_filter(
-                h,
-                d,
-                c"flower".as_ptr().cast_mut(),
-                colors[i as usize],
-                null_mut::<i8>(),
-            );
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-            add_filter(
-                h,
-                d,
-                c"leaves".as_ptr().cast_mut(),
-                leaves[i as usize],
-                null_mut::<i8>(),
-            );
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(traits) {
-            add_filter(
-                h,
-                d,
-                c"traits".as_ptr().cast_mut(),
-                str(at(traits, i)),
-                null_mut::<i8>(),
-            );
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let mut title: [u16; 32] = [0; 32];
-                wide_source(&mut title, WATER_CHOICES[i as usize]);
-                title[0] = towupper(title[0]);
-                add_option(h, 11, &raw mut title as *mut u16);
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i <= 13 {
-            {
-                let mut label: [u16; 24] = [0; 24];
-                swprintf(
-                    &raw mut label as *mut u16,
-                    (((size_of::<[u16; 24]>() / size_of::<u16>()) as i32) as usize),
-                    wide_ptr!("%d"),
-                    i,
-                );
-                {
-                    let mut j: i32 = 12;
-                    while j <= 13 {
-                        add_option(
-                            h,
-                            j,
-                            if i != 0 {
-                                (&raw mut label as *mut u16)
-                            } else {
-                                wide_ptr!("Any")
-                            },
-                        );
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    let mut ft: [i32; 11] = [0, 1, 2, 4, 6, 10, 15, 20, 30, 50, 80];
-    let mut m: [f64; 11] = [
-        0.0f64, 0.3f64, 0.6f64, 1.0f64, 2.0f64, 3.0f64, 5.0f64, 8.0f64, 10.0f64, 15.0f64, 25.0f64,
-    ];
-    let metric: bool = units(plan()) >= MM;
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[i32; 11]>() / size_of::<i32>()) as i32)) {
-            {
-                let mut label: [u16; 32] = [0; 32];
-                if metric {
-                    swprintf(
-                        &raw mut label as *mut u16,
-                        (((size_of::<[u16; 32]>() / size_of::<u16>()) as i32) as usize),
-                        wide_ptr!("%g m"),
-                        m[i as usize],
-                    );
-                } else {
-                    swprintf(
-                        &raw mut label as *mut u16,
-                        (((size_of::<[u16; 32]>() / size_of::<u16>()) as i32) as usize),
-                        wide_ptr!("%d'"),
-                        ft[i as usize],
-                    );
-                }
-                {
-                    let mut j: i32 = 14;
-                    while j <= 15 {
-                        add_option(
-                            h,
-                            j,
-                            if i != 0 {
-                                (&raw mut label as *mut u16)
-                            } else {
-                                wide_ptr!("Any")
-                            },
-                        );
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    add_option(h, 25, wide_ptr!("3D plant"));
-    add_option(h, 25, wide_ptr!("Plant image"));
-    SendDlgItemMessageW(h, 10, 197u32, 255u64, 0i64);
-    SendDlgItemMessageW(
-        h,
-        10,
-        (5376 + 1) as u32,
-        0u64,
-        wide_ptr!("Name or description") as i64,
-    );
-}
-
-unsafe fn load_filters(h: *mut c_void, d: *mut PlantChooser) {
-    (*d).busy = true;
-    let f: *mut Json = criteria();
-    let mut value: [u16; 256] = [0; 256];
-    write_wide(&mut value, PlanRef::from_raw(f).text(c"query"));
-    SetDlgItemTextW(h, 10, &raw mut value as *mut u16);
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-            if (is(f, c"water".as_ptr().cast_mut(), WATER_CHOICES[i as usize]) as i32) != 0
-                || i == 0
-            {
-                set_option(h, 11, i);
-            }
-            i += 1;
-        }
-    }
-    set_option(
-        h,
-        12,
-        clamp(num(f, c"zoneFrom".as_ptr().cast_mut()), 0.0f64, 13.0f64) as i32,
-    );
-    set_option(
-        h,
-        13,
-        clamp(num(f, c"zoneTo".as_ptr().cast_mut()), 0.0f64, 13.0f64) as i32,
-    );
-    set_option(h, 14, num(f, c"heightLow".as_ptr().cast_mut()) as i32);
-    set_option(h, 15, num(f, c"heightHigh".as_ptr().cast_mut()) as i32);
-    set_option(h, 25, if ((*d).image as i32) != 0 { 1 } else { 0 });
-    CheckDlgButton(
-        h,
-        18,
-        (if (flag(f, c"scientific".as_ptr().cast_mut()) as i32) != 0 {
-            1
-        } else {
-            0
-        }) as u32,
-    );
-    {
-        let mut i: i32 = 0;
-        while i < (*d).n {
-            {
-                let c: Criterion = (*d).check[i as usize];
-                {
-                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                    _macro_lvi.stateMask = 61440u32;
-                    _macro_lvi.state = (((if (flag(
-                        if (*c.group as i32) != 0 {
-                            get(f, c.group)
-                        } else {
-                            f
-                        },
-                        c.value,
-                    ) as i32)
-                        != 0
-                    {
-                        2
-                    } else {
-                        1
-                    }) << 12) as u32);
-                    SendMessageW(
-                        GetDlgItem(h, 16),
-                        (4096 + 43) as u32,
-                        i as u64,
-                        &raw mut _macro_lvi as i64,
-                    );
-                }
-            }
-            i += 1;
-        }
-    }
-    (*d).busy = false;
-}
-
-unsafe fn read_filters(h: *mut c_void, d: *mut PlantChooser) {
-    let f: *mut Json = criteria();
-    let mut query: [u16; 256] = [0; 256];
-    let mut buf: [i8; 1024] = [0; 1024];
-    GetDlgItemTextW(
-        h,
-        10,
-        &raw mut query as *mut u16,
-        ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-    );
-    WideCharToMultiByte(
-        65001u32,
-        0u32,
-        &raw mut query as *mut u16,
-        -1i32,
-        &raw mut buf as *mut i8,
-        (size_of::<[i8; 1024]>() as i32),
-        null_mut::<i8>(),
-        null_mut::<i32>(),
-    );
-    setstr(f, c"query".as_ptr().cast_mut(), &raw mut buf as *mut i8);
-    let w: i32 = combo_selection(h, 11);
-    setstr(
-        f,
-        c"water".as_ptr().cast_mut(),
-        WATER_CHOICES[(if (w > 0 && w < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32))
-        {
-            w
-        } else {
-            0
-        }) as usize],
-    );
-    setnum(
-        f,
-        c"zoneFrom".as_ptr().cast_mut(),
-        combo_selection(h, 12) as f64,
-    );
-    setnum(
-        f,
-        c"zoneTo".as_ptr().cast_mut(),
-        combo_selection(h, 13) as f64,
-    );
-    setbool(
-        f,
-        c"scientific".as_ptr().cast_mut(),
-        IsDlgButtonChecked(h, 18) == 1u32,
-    );
-    {
-        let mut i: i32 = 0;
-        while i < (*d).n {
-            {
-                let c: Criterion = (*d).check[i as usize];
-                let group: *mut Json = if (*c.group as i32) != 0 {
-                    ensure(f, c.group, OBJECT)
-                } else {
-                    f
-                };
-                if ((SendMessageW(GetDlgItem(h, 16), (4096 + 44) as u32, i as u64, 61440i64)
-                    as u32)
-                    >> 12)
-                    - 1u32
-                    != 0
-                {
-                    setbool(group, c.value, true);
-                } else {
-                    unset(group, c.value);
-                }
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut j: i32 = 14;
-        while j <= 15 {
-            {
-                let k: i32 = combo_selection(h, j);
-                let mut title: [u16; 32] = [0; 32];
-                if k > 0 {
-                    SendDlgItemMessageW(
-                        h,
-                        j,
-                        328u32,
-                        k as u64,
-                        (&raw mut title as *mut u16) as i64,
-                    );
-                }
-                let value: f64 = _wtof(&raw mut title as *mut u16);
-                setnum(
-                    f,
-                    if j == 14 {
-                        c"heightLow".as_ptr().cast_mut()
-                    } else {
-                        c"heightHigh".as_ptr().cast_mut()
-                    },
-                    (if k > 0 { k } else { 0 }) as f64,
-                );
-                setnum(
-                    f,
-                    if j == 14 {
-                        c"heightFrom".as_ptr().cast_mut()
-                    } else {
-                        c"heightTo".as_ptr().cast_mut()
-                    },
-                    if units(plan()) >= MM {
-                        (value / 0.0254f64)
-                    } else {
-                        (value * 12.0f64)
-                    },
-                );
-            }
-            j += 1;
-        }
-    }
-    (*d).image = combo_selection(h, 25) == 1;
-}
-
-unsafe fn load_plant_icons(h: *mut c_void, d: *mut PlantChooser) {
-    let list: *mut c_void = GetDlgItem(h, 20);
-    (SendMessageW(
-        list,
-        (4096 + 54) as u32,
-        0u64,
-        ((32 | 65536) | 16384) as i64,
-    ) as u32);
-    add_column(h, list, 0, wide_ptr!("Common name"), 180);
-    add_column(h, list, 1, wide_ptr!("Scientific name"), 174);
-    add_column(h, list, 2, wide_ptr!("Zones"), 46);
-    let items: *mut Json = get(scene_library().data, c"items".as_ptr().cast_mut());
-    (*d).all = (resize(
-        null_mut::<c_void>(),
-        ((count(items) as usize) * size_of::<PlantRow>()),
-    ) as *mut PlantRow);
-    (*d).rows = (resize(
-        null_mut::<c_void>(),
-        ((count(items) as usize) * size_of::<PlantRow>()),
-    ) as *mut PlantRow);
-    let sz: i32 = clamp(
-        MulDiv(40, GetDpiForWindow(h) as i32, 96) as f64,
-        28.0f64,
-        96.0f64,
-    ) as i32;
-    let images: *mut c_void = ImageList_Create(sz, sz, (24 | 1) as u32, 98, 4);
-    if !images.is_null() {
-        (SendMessageW(list, (4096 + 3) as u32, 1u64, images as i64) as *mut c_void);
-    }
-    let dc: *mut c_void = GetDC(h);
-    let mem: *mut c_void = if !dc.is_null() {
-        CreateCompatibleDC(dc)
-    } else {
-        null_mut::<c_void>()
-    };
-    let bmp: *mut c_void = if !mem.is_null() {
-        CreateCompatibleBitmap(dc, sz, sz)
-    } else {
-        null_mut::<c_void>()
-    };
-    let old: *mut c_void = if !bmp.is_null() {
-        SelectObject(mem, bmp)
-    } else {
-        null_mut::<c_void>()
-    };
-    let mut rect: tagRECT = tagRECT {
-        left: 0,
-        top: 0,
-        right: sz,
-        bottom: sz,
-    };
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(items) {
-            {
-                let item: *mut Json = at(items, i);
-                let sp: *mut Json = get(item, c"plant".as_ptr().cast_mut());
-                if sp.is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut image: i32 = -1i32;
-                if !images.is_null() && !old.is_null() {
-                    FillRect(mem, &raw mut rect, GetStockObject(0));
-                    plant_icon(mem, rect, item, sp);
-                    SelectObject(mem, old);
-                    image = ImageList_AddMasked(
-                        images,
-                        bmp,
-                        ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
-                            | ((255u8 as u32) << 16)),
-                    );
-                    SelectObject(mem, bmp);
-                }
-                (*(*d).all.offset({
-                    let old = (*d).count0;
-                    (*d).count0 += 1;
-                    old
-                } as isize)) = PlantRow {
-                    item: item,
-                    image: image,
-                    ..Default::default()
-                };
-            }
-            i += 1;
-        }
-    }
-    if !old.is_null() {
-        SelectObject(mem, old);
-    }
-    if !bmp.is_null() {
-        DeleteObject(bmp);
-    }
-    if !mem.is_null() {
-        DeleteDC(mem);
-    }
-    if !dc.is_null() {
-        ReleaseDC(h, dc);
-    }
-}
-
-unsafe fn select_plant(h: *mut c_void, d: *mut PlantChooser) {
-    let i: i32 = (SendMessageW(
-        GetDlgItem(h, 20),
-        (4096 + 12) as u32,
-        -1i32 as u64,
-        (((((((2u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-            as i32) as u32) as i64),
-    ) as i32);
-    (*d).selected = (if i >= 0 && i < (*d).matches {
-        (*(*d).rows.offset(i as isize)).item
-    } else {
-        null_mut::<Json>()
-    });
-    EnableWindow(
-        GetDlgItem(h, 1),
-        (((*d).selected != (null_mut::<c_void>() as *mut Json)) as i32),
-    );
-    EnableWindow(
-        GetDlgItem(h, 23),
-        (((*d).selected != (null_mut::<c_void>() as *mut Json)) as i32),
-    );
-    preview_dispose(&raw mut (*d).preview);
-    if !(*d).selected.is_null() {
-        let mut title = [0u16; 1536];
-        let sp = PlanRef::from_raw((*d).selected).field(c"plant");
-        let hint = PlantText::new(
-            PlanRef::from_raw(scene_library().data),
-            sp,
-            plan_units(PlanRef::from_raw(plan())),
-        )
-        .hint(sp);
-        write_wide(&mut title, &hint);
-        SetDlgItemTextW(h, 22, &raw mut title as *mut u16);
-        preview_asset(&raw mut (*d).preview, (*d).selected, LIB_OBJECT);
-    } else {
-        SetDlgItemTextW(
-            h,
-            22,
-            if (*d).matches != 0 {
-                wide_ptr!("Choose a plant.")
-            } else {
-                wide_ptr!("No plants match. Try clearing a search criterion.")
-            },
-        );
-    }
-    InvalidateRect(GetDlgItem(h, 21), null_mut::<tagRECT>(), 0);
-}
-
-unsafe fn fill_plants(h: *mut c_void, d: *mut PlantChooser) {
-    (*d).busy = true;
-    read_filters(h, d);
-    let f: *mut Json = criteria();
-    let list: *mut c_void = GetDlgItem(h, 20);
-    SendMessageW(list, 11u32, 0u64, 0i64);
-    (SendMessageW(list, (4096 + 9) as u32, 0u64, 0i64) as i32);
-    let scientific: bool = flag(f, c"scientific".as_ptr().cast_mut());
-    (*d).matches = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < (*d).count0 {
-            {
-                let sp: *mut Json = get(
-                    (*(*d).all.offset(i as isize)).item,
-                    c"plant".as_ptr().cast_mut(),
-                );
-                if !matches_plant(PlanRef::from_raw(sp), PlanRef::from_raw(f)) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let p: *mut PlantRow = (*d).rows.offset({
-                    let old = (*d).matches;
-                    (*d).matches += 1;
-                    old
-                } as isize);
-                (*p) = *(*d).all.offset(i as isize);
-                wide(
-                    &raw mut (*p).sort as *mut u16,
-                    ((size_of::<[u16; 128]>() / size_of::<u16>()) as i32),
-                    text(
-                        sp,
-                        if (scientific as i32) != 0 {
-                            c"botanical".as_ptr().cast_mut()
-                        } else {
-                            c"name".as_ptr().cast_mut()
-                        },
-                    ),
-                );
-            }
-            i += 1;
-        }
-    }
-    if (*d).matches > 1 {
-        // SAFETY: each match contains a terminated sort label and a live catalog item.
-        let rows = std::slice::from_raw_parts_mut((*d).rows, (*d).matches as usize);
-        crt_sort(rows, |a, b| {
-            CompareStringOrdinal(
-                a.sort.as_ptr().cast_mut(),
-                -1,
-                b.sort.as_ptr().cast_mut(),
-                -1,
-                1,
-            )
-            .cmp(&2)
-            .then_with(|| {
-                PlanRef::from_raw(a.item)
-                    .id()
-                    .cmp(PlanRef::from_raw(b.item).id())
-            })
+        let mut label = [0u16; 256];
+        write_wide(&mut label, &joined_text(256, &[prefix, title]));
+        criteria.push(Criterion {
+            group,
+            key: key.to_owned(),
+            label,
         });
-    }
-    let mut col: tagLVCOLUMNW = tagLVCOLUMNW {
-        mask: 4u32,
-        pszText: if (scientific as i32) != 0 {
-            wide_ptr!("Scientific name")
-        } else {
-            wide_ptr!("Common name")
-        },
-        ..Default::default()
     };
-    (SendMessageW(list, (4096 + 96) as u32, 0u64, &raw mut col as i64) as i32);
-    col.pszText = if (scientific as i32) != 0 {
-        wide_ptr!("Common name")
-    } else {
-        wide_ptr!("Scientific name")
-    };
-    (SendMessageW(list, (4096 + 96) as u32, 1u64, &raw mut col as i64) as i32);
-    let mut start: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < (*d).matches {
-            {
-                let row: *mut PlantRow = (*d).rows.offset(i as isize);
-                let sp: *mut Json = get((*row).item, c"plant".as_ptr().cast_mut());
-                if (*d).selected == (*row).item {
-                    start = i;
-                }
-                let mut item: tagLVITEMW = tagLVITEMW {
-                    mask: (1 | 2) as u32,
-                    iItem: i,
-                    pszText: &raw mut (*row).sort as *mut u16,
-                    iImage: (*row).image,
-                    ..Default::default()
-                };
-                (SendMessageW(list, (4096 + 77) as u32, 0u64, &raw mut item as i64) as i32);
-                let mut title: [u16; 180] = [0; 180];
-                wide_source(
-                    &mut title,
-                    text(
-                        sp,
-                        if (scientific as i32) != 0 {
-                            c"name".as_ptr().cast_mut()
-                        } else {
-                            c"botanical".as_ptr().cast_mut()
-                        },
-                    ),
-                );
-                {
-                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                    _macro_lvi.iSubItem = 1;
-                    _macro_lvi.pszText = &raw mut title as *mut u16;
-                    SendMessageW(
-                        list,
-                        (4096 + 116) as u32,
-                        i as u64,
-                        &raw mut _macro_lvi as i64,
-                    );
-                }
-                swprintf(
-                    &raw mut title as *mut u16,
-                    (((size_of::<[u16; 180]>() / size_of::<u16>()) as i32) as usize),
-                    wide_ptr!("%.0f - %.0f"),
-                    zone_of(PlanRef::from_raw(sp), 0),
-                    zone_of(PlanRef::from_raw(sp), 1),
-                );
-                {
-                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                    _macro_lvi.iSubItem = 2;
-                    _macro_lvi.pszText = &raw mut title as *mut u16;
-                    SendMessageW(
-                        list,
-                        (4096 + 116) as u32,
-                        i as u64,
-                        &raw mut _macro_lvi as i64,
-                    );
-                }
-            }
-            i += 1;
+    for kind in lib.field(c"plantTypes").children() {
+        if let Some(key) = kind.key() {
+            add(c"types", key, kind.as_text());
         }
     }
-    if (*d).matches != 0 {
-        {
-            let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-            _macro_lvi.stateMask = (2 | 1) as u32;
-            _macro_lvi.state = (2 | 1) as u32;
-            SendMessageW(
-                list,
-                (4096 + 43) as u32,
-                start as u64,
-                &raw mut _macro_lvi as i64,
-            );
-        }
-        (SendMessageW(
-            list,
-            (4096 + 19) as u32,
-            start as u64,
-            (((((((0u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-                as i32) as u32) as i64),
-        ) as i32);
+    add(c"", c"evergreen", c"Evergreen only");
+    for sun in [c"full", c"part", c"shade"] {
+        add(c"sun", sun, light_name(sun));
     }
-    let mut label: [u16; 80] = [0; 80];
-    swprintf(
-        &raw mut label as *mut u16,
-        (((size_of::<[u16; 80]>() / size_of::<u16>()) as i32) as usize),
-        wide_ptr!("%d of %d plants match"),
-        (*d).matches,
-        (*d).count0,
-    );
-    SetDlgItemTextW(h, 19, &raw mut label as *mut u16);
-    SendMessageW(list, 11u32, 1u64, 0i64);
-    InvalidateRect(list, null_mut::<tagRECT>(), 1);
-    select_plant(h, d);
-    (*d).busy = false;
+    for name in [c"Winter", c"Spring", c"Summer", c"Fall"] {
+        add(c"bloom", name, name);
+    }
+    for color in [
+        c"White", c"Pink", c"Red", c"Purple", c"Blue", c"Yellow", c"Orange",
+    ] {
+        add(c"flower", color, color);
+    }
+    for leaf in [
+        c"Green",
+        c"Dark green",
+        c"Light green",
+        c"Blue-green",
+        c"Red/purple",
+    ] {
+        add(c"leaves", leaf, leaf);
+    }
+    for name in lib.field(c"plantTraits").children() {
+        add(c"traits", name.as_text(), name.as_text());
+    }
+    criteria
 }
 
-unsafe extern "C" fn plant_chooser(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let mut d: *mut PlantChooser = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut PlantChooser);
-    if msg == 272u32 {
-        d = lp as *mut PlantChooser;
-        SetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            lp,
+struct PlantEntry {
+    model: json::Owned,
+    hint: CString,
+    image: i32,
+    stamp: u64,
+}
+
+impl PlantEntry {
+    fn species(&self) -> PlanRef<'_> {
+        self.model.view().field(c"plant")
+    }
+
+    /// # Safety
+    /// The scene and catalog are initialized on the editor thread. The
+    /// reference DC is valid during bitmap creation.
+    unsafe fn icon(&self, dc: &ClientDc, side: i32) -> Option<OwnedBitmap> {
+        // SAFETY: all drawing uses a private memory DC and a live model.
+        let surface = unsafe { MemorySurface::compatible(dc.raw(), side, side) }?;
+        let mut rect = tagRECT {
+            right: side,
+            bottom: side,
+            ..Default::default()
+        };
+        unsafe {
+            FillRect(surface.dc(), &mut rect, GetStockObject(0));
+            plant_icon(
+                surface.dc(),
+                rect,
+                self.model.as_ptr().cast_mut(),
+                self.species().as_ptr().cast_mut(),
+            );
+        }
+        Some(surface.finish())
+    }
+}
+
+struct PlantChooser {
+    layout: DialogLayout,
+    criteria: Vec<Criterion>,
+    entries: Vec<PlantEntry>,
+    selected: Option<usize>,
+    matches: usize,
+    metric: bool,
+    image: bool,
+    filter: json::Owned,
+    preview: CatalogPreview,
+}
+
+impl PlantChooser {
+    fn read(lib: PlanRef<'_>, drawing: PlanRef<'_>, selected: *mut Json, cmd: i32) -> Self {
+        let units = plan_units(drawing);
+        let mut filter = PLANT_SEARCH
+            .with_borrow(|slot| slot.as_ref().and_then(|f| f.view().duplicate()))
+            .unwrap_or_else(json::Owned::empty_object);
+        let zone = drawing.num(c"plantZone");
+        if filter.view().num(c"zoneFrom") == 0. && zone != 0. {
+            filter.edit().set_number(c"zoneFrom", zone);
+            filter.edit().set_number(c"zoneTo", zone);
+        }
+        let mut current = None;
+        let mut entries = Vec::new();
+        for item in lib.field(c"items").children() {
+            let sp = item.field(c"plant");
+            if sp.is_null() {
+                continue;
+            }
+            let Some(model) = item.duplicate() else {
+                continue;
+            };
+            if item.as_ptr().cast_mut() == selected {
+                current = Some(entries.len());
+            }
+            entries.push(PlantEntry {
+                model,
+                image: -1,
+                stamp: item.stamp(0),
+                hint: PlantText::new(lib, sp, units).hint(sp),
+            });
+        }
+        Self {
+            layout: DialogLayout::default(),
+            criteria: criteria_for(lib),
+            entries,
+            selected: current,
+            matches: 0,
+            metric: units >= MM,
+            image: cmd == PLANT_IMAGE || drawing.is(c"plantRender", c"image"),
+            filter,
+            preview: CatalogPreview::default(),
+        }
+    }
+
+    fn load_filters(&self, window: DialogWindow<'_>, checks: ReportList<'_>) -> Option<()> {
+        let f = self.filter.view();
+        let mut value = [0; 256];
+        write_wide(&mut value, f.text(c"query"));
+        window.child_text(10, &value);
+        let water = WATER_CHOICES
+            .iter()
+            .position(|&name| f.is(c"water", name))
+            .unwrap_or(0);
+        window.combo(
+            11,
+            [
+                wide_str!("Any").as_slice(),
+                wide_str!("Low"),
+                wide_str!("Medium"),
+                wide_str!("High"),
+            ],
+            water as i32,
+        )?;
+        let zones: Vec<_> = (0..=13)
+            .map(|i| {
+                if i == 0 {
+                    plant_wide("Any")
+                } else {
+                    plant_wide(&i.to_string())
+                }
+            })
+            .collect();
+        for (id, key) in [(12, c"zoneFrom"), (13, c"zoneTo")] {
+            window.combo(
+                id,
+                zones.iter().map(Vec::as_slice),
+                clamp(f.num(key), 0., 13.) as i32,
+            )?;
+        }
+        let heights: Vec<_> = (0..PLANT_FEET.len())
+            .map(|i| {
+                if i == 0 {
+                    plant_wide("Any")
+                } else if self.metric {
+                    plant_wide(&format!("{} m", PLANT_METRES[i]))
+                } else {
+                    plant_wide(&format!("{}'", PLANT_FEET[i]))
+                }
+            })
+            .collect();
+        for (id, key) in [(14, c"heightLow"), (15, c"heightHigh")] {
+            window.combo(id, heights.iter().map(Vec::as_slice), f.num(key) as i32)?;
+        }
+        window.combo(
+            25,
+            [wide_str!("3D plant").as_slice(), wide_str!("Plant image")],
+            i32::from(self.image),
+        )?;
+        window.check(18, f.flag(c"scientific"));
+        for (index, criterion) in self.criteria.iter().enumerate() {
+            let group = if criterion.group.is_empty() {
+                f
+            } else {
+                f.field(criterion.group)
+            };
+            checks.check_row(index as i32, group.flag(&criterion.key));
+        }
+        Some(())
+    }
+
+    fn read_controls(&mut self, window: DialogWindow<'_>, checks: ReportList<'_>) -> Option<()> {
+        let query = window
+            .read_child(10, &mut [0; 256])
+            .and_then(|s| CString::new(String::from_utf16_lossy(s)).ok())?;
+        let mut f = self.filter.edit();
+        f.set_text(c"query", &query);
+        let water = window.combo_index(11).unwrap_or(0) as usize;
+        f.set_text(
+            c"water",
+            WATER_CHOICES.get(water).copied().unwrap_or(c"any"),
         );
-        (*d).busy = true;
-        if (*d).image {
-            SetWindowTextW(h, wide_ptr!("Create Plant Image"));
+        for (id, key) in [(12, c"zoneFrom"), (13, c"zoneTo")] {
+            f.set_number(key, f64::from(window.combo_index(id).unwrap_or(-1)));
+        }
+        f.set_flag(c"scientific", window.checked(18));
+        for (index, criterion) in self.criteria.iter().enumerate() {
+            let mut group = if criterion.group.is_empty() {
+                f.reborrow()
+            } else {
+                f.ensure_object(criterion.group)
+            };
+            if checks.row_checked(index as i32) {
+                group.set_flag(&criterion.key, true);
+            } else {
+                group.unset(&criterion.key);
+            }
+        }
+        for (id, index, key) in [
+            (14, c"heightLow", c"heightFrom"),
+            (15, c"heightHigh", c"heightTo"),
+        ] {
+            let k = window.combo_index(id).unwrap_or(0) as usize;
+            let inches = if self.metric {
+                PLANT_METRES.get(k)? / 0.0254
+            } else {
+                PLANT_FEET.get(k)? * 12.
+            };
+            f.set_number(index, k as f64);
+            f.set_number(key, inches);
+        }
+        self.image = window.combo_index(25) == Some(1);
+        if !checks.live() {
+            return None;
+        }
+        // Search settings also survive Cancel. Never borrow the shared
+        // preference while sending messages that can open another chooser.
+        PLANT_SEARCH.set(self.filter.view().duplicate());
+        Some(())
+    }
+
+    fn ordered(&self, primary: &CStr) -> Vec<(usize, [u16; 128])> {
+        let mut rows = Vec::new();
+        for (i, entry) in self.entries.iter().enumerate() {
+            if matches_plant(entry.species(), self.filter.view()) {
+                let mut key = [0; 128];
+                write_wide(&mut key, entry.species().text(primary));
+                rows.push((i, key));
+            }
+        }
+        crt_sort(&mut rows, |(i, a), (j, b)| {
+            // SAFETY: each bounded sort key includes a terminator. Both
+            // fixed arrays remain readable for the ordinal comparison.
+            unsafe { CompareStringOrdinal(a.as_ptr().cast_mut(), -1, b.as_ptr().cast_mut(), -1, 1) }
+                .cmp(&2)
+                .then_with(|| {
+                    self.entries[*i]
+                        .model
+                        .view()
+                        .id()
+                        .cmp(self.entries[*j].model.view().id())
+                })
+        });
+        rows
+    }
+
+    /// # Safety
+    /// Run on the editor thread with an initialized scene library.
+    unsafe fn select(&mut self, window: DialogWindow<'_>, list: ReportList<'_>) {
+        self.selected = list
+            .selected()
+            .and_then(|row| list.tag(row))
+            .and_then(|tag| usize::try_from(tag).ok())
+            .filter(|i| *i < self.entries.len());
+        window.enable_child(1, self.selected.is_some());
+        window.enable_child(23, self.selected.is_some());
+        self.preview = CatalogPreview::default();
+        if !window.is_live() {
+            return;
+        }
+        if let Some(entry) = self.selected.and_then(|index| self.entries.get(index)) {
+            let mut title = [0; 1536];
+            write_wide(&mut title, &entry.hint);
+            window.child_text(22, &title);
+            if window.is_live() {
+                // SAFETY: the chooser owns the snapshot until this dispatch returns.
+                unsafe {
+                    self.preview.load_object(entry.model.view());
+                }
+            }
+        } else if self.matches == 0 {
+            window.child_text(
+                22,
+                wide_str!("No plants match. Try clearing a search criterion."),
+            );
+        } else {
+            window.child_text(22, wide_str!("Choose a plant."));
+        }
+        window.invalidate_child(21);
+    }
+
+    /// # Safety
+    /// The controls and editor are live for the start of the callback.
+    unsafe fn fill(
+        &mut self,
+        window: DialogWindow<'_>,
+        checks: ReportList<'_>,
+        list: ReportList<'_>,
+    ) -> Option<()> {
+        self.read_controls(window, checks)?;
+        let redraw = list.refill()?;
+        let scientific = self.filter.view().flag(c"scientific");
+        let mut columns: [(&CStr, &[u16]); 2] = [
+            (c"name", wide_str!("Common name")),
+            (c"botanical", wide_str!("Scientific name")),
+        ];
+        if scientific {
+            columns.swap(0, 1);
+        }
+        for (index, (_, title)) in columns.iter().enumerate() {
+            list.set_column(index as i32, title);
+        }
+        let mut start = 0;
+        let rows = self.ordered(columns[0].0);
+        self.matches = rows.len();
+        for (index, (key, name)) in rows.into_iter().enumerate() {
+            let entry = self.entries.get(key)?;
+            let row =
+                list.insert_icon(i32::try_from(index).ok()?, &name, entry.image, key as i64)?;
+            if Some(key) == self.selected {
+                start = row;
+            }
+            let mut title = [0; 180];
+            let sp = entry.species();
+            write_wide(&mut title, sp.text(columns[1].0));
+            list.set_cell(row, 1, &title);
+            let zones = format!("{:.0} - {:.0}", zone_of(sp, 0), zone_of(sp, 1));
+            list.set_cell(row, 2, &plant_wide(&zones));
+        }
+        if self.matches > 0 {
+            list.select(start);
+        }
+        window.child_text(
+            19,
+            &plant_wide(&format!(
+                "{} of {} plants match",
+                self.matches,
+                self.entries.len()
+            )),
+        );
+        std::mem::drop(redraw);
+        if !list.live() {
+            return None;
+        }
+        // SAFETY: no row in the chooser borrows the scene library.
+        unsafe {
+            self.select(window, list);
+        }
+        Some(())
+    }
+
+    /// # Safety
+    /// Use the unshared report in resource 216 on the editor thread.
+    unsafe fn load_icons(&mut self, window: DialogWindow<'_>, list: ReportList<'_>) {
+        if !list.live() {
+            return;
+        }
+        // SAFETY: sample the dialog DPI while its registration is active.
+        let side = unsafe { MulDiv(40, GetDpiForWindow(window.handle) as i32, 96) }.clamp(28, 96);
+        let Some(mut images) = ReportImages::masked(side, 98) else {
+            return;
+        };
+        // SAFETY: a private compatible DC is used for every draw. Release
+        // the client DC before notifying the report control.
+        if let Some(dc) = unsafe { ClientDc::acquire(window.handle) } {
+            for entry in &mut self.entries {
+                if let Some(bitmap) = unsafe { entry.icon(&dc, side) } {
+                    entry.image = images.add(bitmap, 0xffffff);
+                }
+            }
+        }
+        // SAFETY: this empty control does not share or subclass its image list.
+        if !unsafe { list.take_images(images) } {
+            for entry in &mut self.entries {
+                entry.image = -1;
+            }
+        }
+    }
+
+    /// # Safety
+    /// Initialize only from WM_INITDIALOG of the registered chooser.
+    unsafe fn init(
+        &mut self,
+        window: DialogWindow<'_>,
+        checks: ReportList<'_>,
+        list: ReportList<'_>,
+    ) -> Option<()> {
+        if self.image {
+            window.title(wide_str!("Create Plant Image"));
         }
         static anchors: [DialogAnchor; 11] = [
             DialogAnchor {
@@ -1343,213 +865,272 @@ unsafe extern "C" fn plant_chooser(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
                 flags: MOVE_X | MOVE_Y,
             },
         ];
-        (*d).layout = dialog_layout(h, &anchors);
-        make_filters(h, d);
-        load_plant_icons(h, d);
-        load_filters(h, d);
-        fill_plants(h, d);
-        return 1i64;
-    }
-    if d.is_null() {
-        return 0i64;
-    }
-    if resize_dialog(h, (*d).layout, msg, wp, lp) {
-        return 1i64;
-    }
-    if msg == 43u32 && wp == 21u64 {
-        let di: *mut tagDRAWITEMSTRUCT = lp as *mut tagDRAWITEMSTRUCT;
-        if (*d).preview.plan.is_null()
-            || !preview_paint(&raw mut (*d).preview, (*di).hDC, (*di).rcItem)
-        {
-            FillRect((*di).hDC, &raw mut (*di).rcItem, GetSysColorBrush(5));
-        }
-        return 1i64;
-    }
-    if (*d).busy {
-        return 0i64;
-    }
-    if msg == 78u32 {
-        let n: *mut tagNMHDR = lp as *mut tagNMHDR;
-        if (*n).code == (-101i32 as u32) {
-            let lv: *mut tagNMLISTVIEW = lp as *mut tagNMLISTVIEW;
-            let delta: u32 = (*lv).uNewState ^ (*lv).uOldState;
-            if (*n).idFrom == 16u64 && (delta & 61440u32) != 0 {
-                fill_plants(h, d);
-            }
-            if (*n).idFrom == 20u64 && (delta & 2u32) != 0 {
-                select_plant(h, d);
-            }
-        }
-        if (*n).idFrom == 20u64
-            && (*n).code == (-3i32 as u32)
-            && (*(lp as *mut tagNMITEMACTIVATE)).iItem >= 0
-            && !(*d).selected.is_null()
-        {
-            EndDialog(h, 1i64);
-            return 1i64;
-        }
-        return 0i64;
-    }
-    if msg != 273u32 {
-        return 0i64;
-    }
-    let cmd: i32 = ((wp & 65535u64) as u16) as i32;
-    let event: i32 = (((wp >> 16) & 65535u64) as u16) as i32;
-    if cmd == 2 || (cmd == 1 && !(*d).selected.is_null()) {
-        EndDialog(h, cmd as i64);
-    } else if cmd == 25 && event == 1 {
-        (*d).image = combo_selection(h, 25) == 1;
-    } else if cmd == 23 && !(*d).selected.is_null() {
-        if let Some(copy) = PlanRef::from_raw((*d).selected).duplicate() {
-            show_species(h, copy);
-        }
-    } else if cmd == 17 {
-        let scientific: bool = flag(criteria(), c"scientific".as_ptr().cast_mut());
-        reset_plant_search();
-        setbool(criteria(), c"scientific".as_ptr().cast_mut(), scientific);
-        load_filters(h, d);
-        fill_plants(h, d);
-        SetFocus(GetDlgItem(h, 10));
-    } else if (cmd == 10 && event == 768) || (cmd >= 11 && cmd <= 15 && event == 1) || cmd == 18 {
-        fill_plants(h, d);
-    } else {
-        return 0i64;
-    }
-    return 1i64;
-}
 
-unsafe fn choose_plant(cmd: i32) {
-    let p: *mut Json = plan();
-    let f: *mut Json = criteria();
-    let hardiness: f64 = num(p, c"plantZone".as_ptr().cast_mut());
-    if num(f, c"zoneFrom".as_ptr().cast_mut()) == 0.0 && hardiness != 0.0 {
-        setnum(f, c"zoneFrom".as_ptr().cast_mut(), hardiness);
-        setnum(f, c"zoneTo".as_ptr().cast_mut(), hardiness);
-    }
-    let mut d: PlantChooser = PlantChooser {
-        selected: app().item.get(),
-        image: cmd == PLANT_IMAGE
-            || (is(
-                p,
-                c"plantRender".as_ptr().cast_mut(),
-                c"image".as_ptr().cast_mut(),
-            ) as i32)
-                != 0,
-        ..zeroed()
-    };
-    let result: i64 = native_dialog(
-        app().instance.get(),
-        (216u16 as u64) as *mut u16,
-        app().main.get(),
-        plant_chooser,
-        &raw mut d as i64,
-    );
-    preview_dispose(&raw mut d.preview);
-    free(d.all as *mut c_void);
-    free(d.rows as *mut c_void);
-    if result != 1i64 || d.selected.is_null() {
-        return;
-    }
-    let site: *mut Json = site_floor(p);
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(levels) {
-            if at(levels, i) == site && i != app().level.get() {
-                change_floor(i);
-                break 'cycle1;
-            }
-            i += 1;
+        if !window.is_live() {
+            return None;
         }
+        // SAFETY: all layout descriptors have static lifetime.
+        self.layout = unsafe { dialog_layout(window.handle, &anchors) };
+        checks.configure_checks(false);
+        if !checks.fixed_columns([wide_str!("Search criteria")], [155], &[]) {
+            return None;
+        }
+        for (i, c) in self.criteria.iter().enumerate() {
+            if checks.insert([&c.label], i as i64)? != i as i32 {
+                return None;
+            }
+        }
+        window.edit_limit(10, 255);
+        // SAFETY: the resource declares control 10 as a Unicode edit.
+        unsafe {
+            window.edit_cue(10, wide_str!("Name or description"));
+        }
+        list.configure_grid(false);
+        if !list.fixed_columns(
+            [
+                wide_str!("Common name"),
+                wide_str!("Scientific name"),
+                wide_str!("Zones"),
+            ],
+            [180, 174, 46],
+            &[],
+        ) {
+            return None;
+        }
+        // SAFETY: both controls belong to resource 216 and creation has succeeded.
+        unsafe {
+            self.load_icons(window, list);
+        }
+        self.load_filters(window, checks)?;
+        unsafe { self.fill(window, checks, list) }
     }
-    app().item.set(d.selected);
-    let opts: *mut Json = node(OBJECT);
-    setstr(
-        opts,
-        c"render".as_ptr().cast_mut(),
-        if (d.image as i32) != 0 {
-            c"image".as_ptr().cast_mut()
-        } else {
-            c"3d".as_ptr().cast_mut()
-        },
-    );
-    start_variant(PLACE, cmd, opts);
-}
 
-unsafe fn hardiness_dialog() {
-    let zones: *mut Json = get(scene_library().data, c"plantZones".as_ptr().cast_mut());
-    let items: *mut Json = get(scene_library().data, c"items".as_ptr().cast_mut());
-    let rows: *mut Json = node(ARRAY);
-    let current: i32 = clamp(
-        num(plan(), c"plantZone".as_ptr().cast_mut()),
-        0.0f64,
-        13.0f64,
-    ) as i32;
-    list_row(rows, c"Not set".as_ptr().cast_mut(), c"Clear the site's hardiness zone. The Plant Chooser uses this zone as its starting filter.".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(zones) {
-            {
-                let z: *mut Json = at(zones, i);
-                let lo: f64 = num(z, c"minF".as_ptr().cast_mut());
-                let hi: f64 = num(z, c"maxF".as_ptr().cast_mut());
-                let mut compatible: i32 = 0;
-                {
-                    let mut j: i32 = 0;
-                    while j < count(items) {
-                        {
-                            let sp: *mut Json = get(at(items, j), c"plant".as_ptr().cast_mut());
-                            if (!sp.is_null()
-                                && zone_of(PlanRef::from_raw(sp), 0) <= ((i + 1) as f64)
-                                && zone_of(PlanRef::from_raw(sp), 1) >= ((i + 1) as f64))
-                            {
-                                compatible += 1;
-                            }
+    /// # Safety
+    /// Only the modal dispatcher calls this with system-provided notifications
+    /// from the controls in resource 216. Recursive updates are ignored.
+    unsafe fn message(&mut self, window: DialogWindow<'_>, msg: u32, wp: u64, lp: i64) -> i64 {
+        if !window.is_live() {
+            return 0;
+        }
+        if matches!(msg, 5 | 36) {
+            // SAFETY: the static layout is valid across nested resize notifications.
+            return i64::from(unsafe { resize_dialog(window.handle, self.layout, msg, wp, lp) });
+        }
+        if msg == 43 && wp == 21 {
+            return i64::from(unsafe { self.preview.draw_control(window, 21, lp) });
+        }
+        if !matches!(msg, 272 | 273 | 78) {
+            return 0;
+        }
+        let Some((checks, list)) =
+            (unsafe { ReportList::attach(window, 16).zip(ReportList::attach(window, 20)) })
+        else {
+            if msg == 272 {
+                window.end(false);
+            }
+            return 0;
+        };
+        if msg == 272 {
+            if unsafe { self.init(window, checks, list) }.is_none() {
+                window.end(false);
+            }
+        } else if msg == 78 {
+            let source = match wp {
+                16 => checks,
+                20 => list,
+                _ => return 0,
+            };
+            // SAFETY: the sender and code are checked before reading the
+            // specific WM_NOTIFY payload, which stays live during this call.
+            match unsafe { source.event(wp, lp) } {
+                Some(ReportEvent::Changed) => {
+                    let Some((_, selected, checked)) = (unsafe { source.state_change(lp) }) else {
+                        return 0;
+                    };
+                    if wp == 16 && checked.is_some() {
+                        unsafe {
+                            self.fill(window, checks, list);
                         }
-                        j += 1;
+                    } else if wp == 20 && selected {
+                        unsafe {
+                            self.select(window, list);
+                        }
+                    }
+                    return 0;
+                }
+                Some(ReportEvent::Click {
+                    row, twice: true, ..
+                }) if wp == 20 && self.selected.is_some() && list.selected() == Some(row) => {
+                    window.end(true)
+                }
+                _ => return 0,
+            }
+        } else {
+            match (wp as u16, (wp >> 16) as u16) {
+                (2, _) => window.end(false),
+                (1, _) if self.selected.is_some() => window.end(true),
+                (25, 1) => self.image = window.combo_index(25) == Some(1),
+                (23, _) => {
+                    if let Some(copy) = self
+                        .selected
+                        .and_then(|i| self.entries.get(i)?.model.view().duplicate())
+                    {
+                        // SAFETY: the information dialog owns a separate snapshot.
+                        unsafe {
+                            show_species(window.handle, copy);
+                        }
                     }
                 }
-                let mut label: [i8; 192] = [0; 192];
-                snprintf(
-                    &raw mut label as *mut i8,
-                    size_of::<[i8; 192]>(),
-                    c"Zone %d     %.0f to %.0f F    (%.1f to %.1f C)     %d plants"
-                        .as_ptr()
-                        .cast_mut(),
-                    i + 1,
-                    lo,
-                    hi,
-                    (lo - 32.0f64) / 1.8f64,
-                    (hi - 32.0f64) / 1.8f64,
-                    compatible,
-                );
-                list_row(rows,   &raw mut label  as *mut i8 , c"Average annual extreme minimum temperature. Set this site's zone to filter plants that tolerate its winter lows.".as_ptr().cast_mut());
+                (17, _) => {
+                    let scientific = self.filter.view().flag(c"scientific");
+                    self.filter = json::Owned::empty_object();
+                    self.filter.edit().set_flag(c"scientific", scientific);
+                    if self.load_filters(window, checks).is_some() {
+                        unsafe {
+                            self.fill(window, checks, list);
+                        }
+                        window.focus_edit(10, false);
+                    }
+                }
+                (10, 768) | (11..=15, 1) | (18, _) => unsafe {
+                    self.fill(window, checks, list);
+                },
+                _ => return 0,
             }
-            i += 1;
+        }
+        1
+    }
+}
+
+/// # Safety
+/// The main window, drawing and library are live on the editor thread.
+/// Reacquire them after both the modal call and the floor change.
+unsafe fn choose_plant(cmd: i32) {
+    let Some(mark) = DrawingMark::capture() else {
+        return;
+    };
+    // SAFETY: the form keeps no borrowed catalog or drawing entries.
+    let chooser = unsafe {
+        PlantChooser::read(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            app().item.get(),
+            cmd,
+        )
+    };
+    let (answer, chooser) =
+        unsafe { run_form(app().main.get(), 216, chooser, PlantChooser::message) };
+    if answer != 1 || !mark.current() {
+        return;
+    }
+    let Some(chosen) = chooser.selected.and_then(|i| chooser.entries.get(i)) else {
+        return;
+    };
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let level = first_site_floor(drawing);
+    let Some(index) = drawing
+        .field(c"levels")
+        .child_index(level.as_ptr().cast_mut())
+    else {
+        return;
+    };
+    let floor = level.id().to_owned();
+    if index != app().level.get() {
+        // SAFETY: the index belongs to the current drawing. This may pump messages.
+        unsafe {
+            change_floor(index);
         }
     }
-    let k: i32 = ChoicePrompt::read(
+    if !mark.on_floor(index).current() {
+        return;
+    }
+    // SAFETY: compare the chosen id and contents with the current library,
+    // never a pointer retained by a dialog or a previous selection.
+    let site = first_site_floor(unsafe { PlanRef::from_raw(plan()) });
+    if site.id() != floor.as_c_str() {
+        return;
+    }
+    let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+    let item = lib.field(c"items").field(chosen.model.view().id());
+    if item.is_null() || item.stamp(0) != chosen.stamp {
+        return;
+    }
+    let mut opts = json::Owned::empty_object();
+    opts.edit()
+        .set_text(c"render", if chooser.image { c"image" } else { c"3d" });
+    app().item.set(item.as_ptr().cast_mut());
+    // SAFETY: start_variant takes ownership of the detached options.
+    unsafe {
+        start_variant(PLACE, cmd, opts.into_raw());
+    }
+}
+
+fn hardiness_options(lib: PlanRef<'_>, current: i32) -> ChoicePrompt {
+    let mut entries=vec![ListChoice::new(c"Not set",c"Clear the site's hardiness zone. The Plant Chooser uses this zone as its starting filter.",0,true)];
+    for (index, z) in lib.field(c"plantZones").children().enumerate() {
+        let zone = index as i32 + 1;
+        let lo = z.num(c"minF");
+        let hi = z.num(c"maxF");
+        let count = lib
+            .field(c"items")
+            .children()
+            .filter(|item| {
+                let sp = item.field(c"plant");
+                !sp.is_null()
+                    && zone_of(sp, 0) <= f64::from(zone)
+                    && zone_of(sp, 1) >= f64::from(zone)
+            })
+            .count();
+        let label = CString::new(format!(
+            "Zone {zone}     {lo:.0} to {hi:.0} F    ({:.1} to {:.1} C)     {count} plants",
+            (lo - 32.) / 1.8,
+            (hi - 32.) / 1.8
+        ))
+        .unwrap_or_default();
+        entries.push(ListChoice::new(&label,c"Average annual extreme minimum temperature. Set this site's zone to filter plants that tolerate its winter lows.",zone,true));
+    }
+    ChoicePrompt::new(
         wide_str!("Plant Hardiness Zones"),
-        PlanRef::from_raw(rows),
+        entries,
         current,
         wide_str!("Set site zone"),
     )
-    .show(null_mut::<c_void>());
-    drop(rows);
-    if k < 0 || k > 13 {
+}
+
+/// # Safety
+/// Called on the editor thread with a live owner, drawing and library.
+unsafe fn hardiness_dialog() {
+    let Some(mark) = DrawingMark::capture() else {
+        return;
+    };
+    let original = unsafe { PlanRef::from_raw(plan()) }.num(c"plantZone");
+    let current = clamp(original, 0., 13.) as i32;
+    let options = hardiness_options(unsafe { PlanRef::from_raw(scene_library().data) }, current);
+    let selected = unsafe { options.show(null_mut()) };
+    if !(0..=13).contains(&selected) || !mark.current() {
         return;
     }
-    setnum(criteria(), c"zoneFrom".as_ptr().cast_mut(), k as f64);
-    setnum(criteria(), c"zoneTo".as_ptr().cast_mut(), k as f64);
-    if k == current {
+    // SAFETY: the drawing has been validated after the prompt.
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    if drawing.view().num(c"plantZone") != original {
         return;
     }
-    if k != 0 {
-        setnum(plan(), c"plantZone".as_ptr().cast_mut(), k as f64);
+    PLANT_SEARCH.with_borrow_mut(|slot| {
+        let mut search = slot.get_or_insert_with(json::Owned::empty_object).edit();
+        search.set_number(c"zoneFrom", selected as f64);
+        search.set_number(c"zoneTo", selected as f64);
+    });
+    if selected == current {
+        return;
+    }
+    if selected == 0 {
+        drawing.unset(c"plantZone");
     } else {
-        unset(plan(), c"plantZone".as_ptr().cast_mut());
+        drawing.set_number(c"plantZone", f64::from(selected));
     }
-    changed(true);
+    unsafe {
+        changed(true);
+    }
 }
 
 const SEASONS: [&CStr; 5] = [c"growing", c"spring", c"summer", c"fall", c"winter"];
@@ -2406,4 +1987,27 @@ fn plant_labels_keep_the_native_length_and_units() {
         plant_list(1, [c"red", c"green"].into_iter()).as_c_str(),
         c""
     );
+}
+
+#[test]
+fn plant_chooser_owns_filtered_results_and_breaks_ties_by_id() {
+    reset_plant_search();
+    let mut library=json::Owned::from_bytes(br#"{"items":{"b":{"id":"b","plant":{"name":"Oak","botanical":"Red"}},"a":{"id":"a","plant":{"name":"OAK","botanical":"White"}}}}"#).unwrap();
+    let selected = library
+        .view()
+        .field(c"items")
+        .field(c"b")
+        .as_ptr()
+        .cast_mut();
+    let mut chooser = PlantChooser::read(library.view(), PlanRef::empty(), selected, PLANT_IMAGE);
+    library.edit().unset(c"items");
+    assert_eq!(chooser.selected, Some(0));
+    assert!(chooser.image);
+    assert_eq!(chooser.ordered(c"name")[0].0, 1);
+    assert_eq!(chooser.ordered(c"botanical")[0].0, 0);
+    chooser.filter.edit().set_text(c"query", c"white");
+    let rows = chooser.ordered(c"botanical");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, 1);
+    assert_eq!(wide_content(&rows[0].1), wide_content(wide_str!("White")));
 }

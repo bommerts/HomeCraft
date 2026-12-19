@@ -7627,9 +7627,54 @@ unsafe fn catalog_results(b: *mut Browser) {
 }
 
 #[derive(Default)]
-struct ThumbnailModel(SpecPreview);
+pub(crate) struct CatalogPreview(SpecPreview);
 
-impl Drop for ThumbnailModel {
+impl CatalogPreview {
+    /// # Safety
+    /// The active library and catalog object are readable for synchronous
+    /// model preparation. Only the independent scene survives the call.
+    pub(crate) unsafe fn load_object(&mut self, item: PlanRef<'_>) {
+        if item.is_null() {
+            *self = Self::default();
+            return;
+        }
+        // SAFETY: asset_model reads the item and replaces our private scene.
+        unsafe {
+            preview_asset(&mut self.0, item.as_ptr().cast_mut(), LIB_OBJECT);
+        }
+    }
+
+    /// # Safety
+    /// The caller forwards the original WM_DRAWITEM for the indicated
+    /// owner-drawn preview. The window lends its DC during this dispatch.
+    pub(crate) unsafe fn draw_control(
+        &mut self,
+        window: DialogWindow<'_>,
+        id: i32,
+        lp: i64,
+    ) -> bool {
+        if lp == 0 || !window.is_live() {
+            return false;
+        }
+        let draw = lp as *const tagDRAWITEMSTRUCT;
+        // SAFETY: copy the small descriptor before any further messages.
+        let (child, dc, mut area) = unsafe { ((*draw).hwndItem, (*draw).hDC, (*draw).rcItem) };
+        if dc.is_null() || child.is_null() || child != unsafe { GetDlgItem(window.handle, id) } {
+            return false;
+        }
+        // SAFETY: the current callback exclusively owns this preview.
+        if self.0.plan.is_null() || !unsafe { preview_paint(&mut self.0, dc, area) } {
+            if window.is_live() {
+                unsafe {
+                    FillRect(dc, &mut area, GetSysColorBrush(5));
+                }
+            }
+        }
+        true
+    }
+}
+
+impl Drop for CatalogPreview {
     fn drop(&mut self) {
         // SAFETY: the thumbnail is the sole owner of this temporary scene.
         unsafe {
@@ -7693,7 +7738,7 @@ unsafe fn catalog_picture(item: *mut Json, source: AssetSource, size: i32) -> Op
         return unsafe { swatch_bitmap(item, size) };
     }
     let surface = MemorySurface::dib(size, -size)?;
-    let mut preview = ThumbnailModel::default();
+    let mut preview = CatalogPreview::default();
     let mut rect = tagRECT {
         left: 0,
         top: 0,

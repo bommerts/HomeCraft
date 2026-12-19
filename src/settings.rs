@@ -2073,25 +2073,13 @@ fn device_rows(
     choices
 }
 
-#[derive(Default)]
-struct DevicePreview(SpecPreview);
-
-impl Drop for DevicePreview {
-    fn drop(&mut self) {
-        // SAFETY: each dialog exclusively owns its independent preview.
-        unsafe {
-            preview_dispose(&mut self.0);
-        }
-    }
-}
-
 struct DeviceTable {
     config: json::Owned,
     slot: Option<CString>,
     selected: Option<CString>,
     rows: Vec<DeviceRow>,
     generation: u32,
-    preview: DevicePreview,
+    preview: CatalogPreview,
     layout: DialogLayout,
 }
 
@@ -2104,7 +2092,7 @@ impl DeviceTable {
             selected,
             rows: Vec::new(),
             generation: 0,
-            preview: DevicePreview::default(),
+            preview: CatalogPreview::default(),
             layout: DialogLayout::default(),
         }
     }
@@ -2192,7 +2180,7 @@ impl DeviceTable {
             return;
         }
         self.selected = index.and_then(|i| self.rows.get(i)?.id.clone());
-        self.preview = DevicePreview::default();
+        self.preview = CatalogPreview::default();
         let mut name = [0; 256];
         let mut info = [0; 512];
         let mut editable = false;
@@ -2207,7 +2195,7 @@ impl DeviceTable {
                 write_wide(&mut name, item.text(c"name"));
                 write_wide(&mut info, item.field(c"electrical").text(c"description"));
                 unsafe {
-                    preview_asset(&mut self.preview.0, item.as_ptr().cast_mut(), LIB_OBJECT);
+                    self.preview.load_object(item);
                 }
             }
         } else if self.rows.is_empty() {
@@ -2446,13 +2434,7 @@ unsafe fn device_message(
             return 1;
         }
         if msg == 43 && wp == 15 && lp != 0 {
-            // WM_DRAWITEM lends a DRAWITEMSTRUCT for this message only.
-            let draw = lp as *const tagDRAWITEMSTRUCT;
-            let (dc, mut area) = ((*draw).hDC, (*draw).rcItem);
-            if d.preview.0.plan.is_null() || !preview_paint(&mut d.preview.0, dc, area) {
-                FillRect(dc, &raw mut area, GetSysColorBrush(5));
-            }
-            return 1;
+            return i64::from(d.preview.draw_control(window, 15, lp));
         }
         if msg == 78 && wp == 10 && lp != 0 {
             // The notification header selects the exact Win32 payload.
