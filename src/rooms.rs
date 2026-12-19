@@ -917,18 +917,6 @@ impl<'a> RoomProfiles<'a> {
     }
 }
 
-fn synchronize_room(library: PlanRef, mut drawing: PlanEdit, identity: *mut Json, key: &CStr) {
-    let Some(index) = drawing.view().field(c"roomTags").child_index(identity) else {
-        return;
-    };
-    let Some([mut rooms, materials, edits]) =
-        drawing.split_fields([c"roomTags", c"materials", c"roomTypeEdits"])
-    else {
-        return;
-    };
-    RoomProfiles::with_edits(library, edits.view()).sync_type(&mut rooms.at(index), materials, key);
-}
-
 /// # Safety
 /// The caller lends a writable room tag, separate from the plan's
 /// materials and type definitions. A terminated key may be inside the tag.
@@ -4779,427 +4767,301 @@ pub unsafe extern "C" fn room_specification(tag: *mut Json, mut index: i32) -> b
     true
 }
 
-unsafe fn change_label_parts(dst: *mut Json, values: *mut Json) {
-    let defaults: *mut Json = get(settings(plan()), c"roomLabels".as_ptr().cast_mut());
-    let keys: [*mut i8; 3] = [
-        c"name".as_ptr().cast_mut(),
-        c"dims".as_ptr().cast_mut(),
-        c"area".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        'cycle1: while (i < 3) {
-            {
-                let key: *mut i8 = keys[i as usize];
-                if get(values, key).is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if (flag(values, key) as i32) == (option(defaults, key, true) as i32) {
-                    unset(get(dst, c"labelParts".as_ptr().cast_mut()), key);
-                } else {
-                    setbool(
-                        ensure(dst, c"labelParts".as_ptr().cast_mut(), OBJECT),
-                        key,
-                        flag(values, key),
-                    );
-                }
-            }
-            i += 1;
+const ROOM_PARTS: [&CStr; 3] = [c"name", c"dims", c"area"];
+const TYPE_SURFACES: [&CStr; 2] = [c"floor", c"ceiling"];
+
+fn change_label_parts(mut dst: PlanEdit, values: PlanRef, defaults: PlanRef) {
+    for key in ROOM_PARTS {
+        if !values.has(key) {
+            continue;
+        }
+        let show = values.flag(key);
+        if show == defaults.option(key, true) {
+            dst.field(c"labelParts").unset(key);
+        } else {
+            dst.ensure_object(c"labelParts").set_flag(key, show);
         }
     }
-    if count(get(dst, c"labelParts".as_ptr().cast_mut())) == 0 {
-        unset(dst, c"labelParts".as_ptr().cast_mut());
+    if dst.view().field(c"labelParts").count() == 0 {
+        dst.unset(c"labelParts");
     }
 }
 
-unsafe fn copy_type(e: *mut Json, t: *mut Json) {
-    setstr(
-        e,
-        c"from".as_ptr().cast_mut(),
-        if (*text(t, c"from".as_ptr().cast_mut()) as i32) != 0 {
-            text(t, c"from".as_ptr().cast_mut())
+fn copy_type(mut edit: PlanEdit, source: PlanRef) {
+    let original = source.text(c"from");
+    edit.set_text(
+        c"from",
+        if original.is_empty() {
+            source.id()
         } else {
-            id(t)
+            original
         },
     );
-    let keys: [*mut i8; 7] = [
-        c"label".as_ptr().cast_mut(),
-        c"fn".as_ptr().cast_mut(),
-        c"living".as_ptr().cast_mut(),
-        c"conditioned".as_ptr().cast_mut(),
-        c"fill".as_ptr().cast_mut(),
-        c"moldings".as_ptr().cast_mut(),
-        c"labelParts".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < 7) {
-            if !get(t, keys[i as usize]).is_null() {
-                put(e, keys[i as usize], copy(get(t, keys[i as usize])));
-            }
-            i += 1;
+    for key in [
+        c"label",
+        c"fn",
+        c"living",
+        c"conditioned",
+        c"fill",
+        c"moldings",
+        c"labelParts",
+    ] {
+        edit.copy_field(source, key);
+    }
+    for key in TYPE_SURFACES {
+        if source.has(key) {
+            edit.copy_field(source, key);
+        } else {
+            edit.set_null(key);
         }
     }
-    let slots: [*mut i8; 2] = [c"floor".as_ptr().cast_mut(), c"ceiling".as_ptr().cast_mut()];
-    {
-        let mut i: i32 = 0;
-        while (i < 2) {
-            {
-                let key: *mut i8 = slots[i as usize];
-                put(
-                    e,
-                    key,
-                    if !get(t, key).is_null() {
-                        copy(get(t, key))
-                    } else {
-                        node(NIL)
-                    },
-                );
-            }
-            i += 1;
-        }
-    }
-    setnum(
-        e,
-        c"order".as_ptr().cast_mut(),
-        number(t, c"order".as_ptr().cast_mut(), 500.0f64) + 0.5f64,
-    );
+    edit.set_number(c"order", source.number(c"order", 500.) + 0.5);
 }
 
-unsafe fn edit_room_types(
-    p: *mut Json,
-    types: *mut Json,
-    changes: *mut Json,
+fn sync_rooms(library: PlanRef, mut drawing: PlanEdit, key: &CStr, deleted: bool) {
+    let Some([mut tags, mut materials, edits]) =
+        drawing.split_fields([c"roomTags", c"materials", c"roomTypeEdits"])
+    else {
+        return;
+    };
+    let profiles = RoomProfiles::with_edits(library, edits.view());
+    for i in 0..tags.view().count() {
+        let mut room = tags.at(i);
+        let previous = room.view().text(c"type");
+        if previous != key && (deleted || key != c"unspecified" || !previous.is_empty()) {
+            continue;
+        }
+        if deleted {
+            room.unset(c"type");
+            reset_type_moldings(&mut room);
+        }
+        profiles.sync_type(
+            &mut room,
+            materials.reborrow(),
+            if deleted { c"unspecified" } else { key },
+        );
+    }
+}
+
+fn restore_deleted(mut drawing: PlanEdit) -> bool {
+    let mut edits = drawing.field(c"roomTypeEdits");
+    let mut any = false;
+    for i in (0..edits.view().count()).rev() {
+        let mut edit = edits.at(i);
+        if !edit.view().flag(c"deleted") {
+            continue;
+        }
+        edit.unset(c"deleted");
+        if edit.view().count() == 0 {
+            edits.remove(i);
+        }
+        any = true;
+    }
+    if edits.view().count() == 0 {
+        drawing.unset(c"roomTypeEdits");
+    }
+    any
+}
+
+fn restore_type(mut edits: PlanEdit, key: &CStr, source: PlanRef) {
+    if !source.flag(c"custom") {
+        edits.unset(key);
+        return;
+    }
+    let mut reset = json::Owned::empty_object();
+    reset.edit().set_text(c"label", source.text(c"label"));
+    if !source.text(c"from").is_empty() {
+        reset.edit().set_text(c"from", source.text(c"from"));
+    }
+    if source.has(c"order") {
+        reset.edit().set_number(c"order", source.num(c"order"));
+    }
+    edits.replace(key, reset);
+}
+
+fn type_properties(
+    mut edit: PlanEdit,
+    source: PlanRef,
+    changes: PlanRef,
+    fixed: bool,
+    single: bool,
+) {
+    let label = changes.text(c"label");
+    if !fixed && !label.is_empty() && single {
+        edit.set_text(c"label", label);
+    }
+    let function = changes.text(c"fn");
+    if !fixed && !function.is_empty() && !source.is(c"fn", function) {
+        edit.set_text(c"fn", function);
+        edit.unset(c"living");
+        edit.unset(c"conditioned");
+    }
+    for key in [c"living", c"conditioned", c"moldings"] {
+        edit.copy_field(changes, key);
+    }
+    for key in TYPE_SURFACES {
+        if !changes.has(key) {
+            continue;
+        }
+        if changes.text(key).is_empty() {
+            edit.set_null(key);
+        } else {
+            edit.copy_field(changes, key);
+        }
+    }
+    if changes.is(c"_fillMode", c"auto") {
+        edit.unset(c"fill");
+    } else if changes.is(c"_fillMode", c"none") {
+        edit.set_text(c"fill", c"");
+    } else if !changes.text(c"fill").is_empty() {
+        edit.set_text(c"fill", changes.text(c"fill"));
+    } else if changes.is(c"_fillMode", c"color") && edit.view().text(c"fill").is_empty() {
+        edit.set_text(c"fill", c"#E9DFC9");
+    }
+    if changes.is(c"_moldingMode", c"floor") {
+        edit.unset(c"moldings");
+    }
+}
+
+/// A plan can contain gaps left by deleted custom types. At most count+1
+/// distinct names need to be tried. Keep the key independent of the map.
+fn unused_room_key(edits: PlanRef) -> Option<CString> {
+    (1..=i64::from(edits.count()) + 1).find_map(|i| {
+        let key = CString::new(format!("room-type-{i}")).ok()?;
+        (!edits.has(&key)).then_some(key)
+    })
+}
+
+fn edit_room_types(
+    library: PlanRef,
+    catalog: PlanRef,
+    mut drawing: PlanEdit,
+    types: PlanRef,
+    changes: PlanRef,
     duplicate: bool,
 ) -> bool {
-    let mut edits: *mut Json = get(p, c"roomTypeEdits".as_ptr().cast_mut());
-    let tags: *mut Json = get(p, c"roomTags".as_ptr().cast_mut());
-    if flag(changes, c"_restoreDeleted".as_ptr().cast_mut()) {
-        let mut any: bool = false;
-        {
-            let mut i: i32 = count(edits) - 1;
-            'cycle1: while i >= 0 {
-                {
-                    let e: *mut Json = at(edits, i);
-                    if !flag(e, c"deleted".as_ptr().cast_mut()) {
-                        {
-                            i -= 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    unset(e, c"deleted".as_ptr().cast_mut());
-                    if count(e) == 0 {
-                        remove_at(edits, i);
-                    }
-                    any = true;
-                }
-                i -= 1;
-            }
-        }
-        if count(edits) == 0 {
-            unset(p, c"roomTypeEdits".as_ptr().cast_mut());
-        }
-        return any;
+    if changes.flag(c"_restoreDeleted") {
+        return restore_deleted(drawing);
     }
-    let new_type: bool = count(types) == 0 || (duplicate as i32) != 0;
-    if count(changes) == 0
-        || ((new_type as i32) != 0 && (*text(changes, c"label".as_ptr().cast_mut())) == 0)
-        || ((duplicate as i32) != 0 && count(types) != 1)
+    let new_type = types.count() == 0 || duplicate;
+    if changes.count() == 0
+        || (new_type && changes.text(c"label").is_empty())
+        || (duplicate && types.count() != 1)
     {
         return false;
     }
-    let slots: [*mut i8; 2] = [c"floor".as_ptr().cast_mut(), c"ceiling".as_ptr().cast_mut()];
-    {
-        let mut i: i32 = 0;
-        while (i < 2) {
-            {
-                let name: *mut i8 = text(changes, slots[i as usize]);
-                if (*name as i32) != 0 && !catalog_install(p, catalog_material(p, name)) {
-                    return false;
-                }
-            }
-            i += 1;
+    for name in TYPE_SURFACES.map(|slot| changes.text(slot)) {
+        if !name.is_empty() && !install_named_finish(drawing.reborrow(), library, catalog, name) {
+            return false;
         }
     }
-    edits = ensure(p, c"roomTypeEdits".as_ptr().cast_mut(), OBJECT);
-    let mut any: bool = false;
-    {
-        let mut j: i32 = 0;
-        'cycle3: while (j
-            < (if (new_type as i32) != 0 {
-                1
+    if drawing.ensure_object(c"roomTypeEdits").view().is_null() {
+        return false;
+    }
+    let mut any = false;
+    for j in 0..if new_type { 1 } else { types.count() } {
+        let source = types.at(j);
+        let custom;
+        let key = if new_type {
+            let Some(fresh) = unused_room_key(drawing.view().field(c"roomTypeEdits")) else {
+                break;
+            };
+            custom = fresh;
+            custom.as_c_str()
+        } else {
+            source.id()
+        };
+        let fixed = key == c"unspecified";
+        let mut edits = drawing.field(c"roomTypeEdits");
+        if changes.flag(c"_delete") {
+            if new_type || fixed {
+                continue;
+            }
+            if source.flag(c"custom") {
+                edits.unset(key);
             } else {
-                count(types)
-            }))
-        {
-            {
-                let t: *mut Json = at(types, j);
-                let mut custom: [i8; 64] = [0; 64];
-                let mut key: *mut i8 = id(t);
-                if new_type {
-                    let mut serial: i32 = 1;
-                    loop {
-                        {
-                            snprintf(
-                                &raw mut custom as *mut i8,
-                                size_of::<[i8; 64]>(),
-                                c"room-type-%d".as_ptr().cast_mut(),
-                                {
-                                    let old = serial;
-                                    serial += 1;
-                                    old
-                                },
-                            );
-                        }
-                        if get(edits, &raw mut custom as *mut i8).is_null() {
-                            break;
-                        }
-                    }
-                    key = &raw mut custom as *mut i8;
-                }
-                let fixed: bool = strcmp(key, c"unspecified".as_ptr().cast_mut()) == 0;
-                if flag(changes, c"_delete".as_ptr().cast_mut()) {
-                    if (new_type as i32) != 0 || (fixed as i32) != 0 {
-                        {
-                            j += 1;
-                            continue 'cycle3;
-                        }
-                    }
-                    if flag(t, c"custom".as_ptr().cast_mut()) {
-                        unset(edits, key);
-                    } else {
-                        setbool(
-                            ensure(edits, key, OBJECT),
-                            c"deleted".as_ptr().cast_mut(),
-                            true,
-                        );
-                    }
-                    {
-                        let mut k: i32 = 0;
-                        'cycle5: while k < count(tags) {
-                            {
-                                let tag: *mut Json = at(tags, k);
-                                if !is(tag, c"type".as_ptr().cast_mut(), key) {
-                                    {
-                                        k += 1;
-                                        continue 'cycle5;
-                                    }
-                                }
-                                unset(tag, c"type".as_ptr().cast_mut());
-                                reset_type_moldings(&mut PlanEdit::from_raw(tag));
-                                synchronize_room(
-                                    PlanRef::from_raw(scene_library().data),
-                                    PlanEdit::from_raw(p),
-                                    tag,
-                                    c"unspecified",
-                                );
-                            }
-                            k += 1;
-                        }
-                    }
-                    any = true;
-                    {
-                        j += 1;
-                        continue 'cycle3;
-                    }
-                }
-                if (flag(changes, c"_restore".as_ptr().cast_mut()) as i32) != 0 && !new_type {
-                    if get(edits, key).is_null() {
-                        any = true;
-                        {
-                            j += 1;
-                            continue 'cycle3;
-                        }
-                    }
-                    if flag(t, c"custom".as_ptr().cast_mut()) {
-                        let e: *mut Json = put(edits, key, node(OBJECT));
-                        setstr(
-                            e,
-                            c"label".as_ptr().cast_mut(),
-                            text(t, c"label".as_ptr().cast_mut()),
-                        );
-                        if (*text(t, c"from".as_ptr().cast_mut())) != 0 {
-                            setstr(
-                                e,
-                                c"from".as_ptr().cast_mut(),
-                                text(t, c"from".as_ptr().cast_mut()),
-                            );
-                        }
-                        if !get(t, c"order".as_ptr().cast_mut()).is_null() {
-                            setnum(
-                                e,
-                                c"order".as_ptr().cast_mut(),
-                                num(t, c"order".as_ptr().cast_mut()),
-                            );
-                        }
-                    } else {
-                        unset(edits, key);
-                    }
-                } else {
-                    let e: *mut Json = ensure(edits, key, OBJECT);
-                    if duplicate {
-                        copy_type(e, t);
-                    }
-                    if (!fixed
-                        && (*text(changes, c"label".as_ptr().cast_mut()) as i32) != 0
-                        && count(types) <= 1)
-                    {
-                        setstr(
-                            e,
-                            c"label".as_ptr().cast_mut(),
-                            text(changes, c"label".as_ptr().cast_mut()),
-                        );
-                    }
-                    if !fixed
-                        && (*text(changes, c"fn".as_ptr().cast_mut()) as i32) != 0
-                        && !is(
-                            t,
-                            c"fn".as_ptr().cast_mut(),
-                            text(changes, c"fn".as_ptr().cast_mut()),
-                        )
-                    {
-                        setstr(
-                            e,
-                            c"fn".as_ptr().cast_mut(),
-                            text(changes, c"fn".as_ptr().cast_mut()),
-                        );
-                        unset(e, c"living".as_ptr().cast_mut());
-                        unset(e, c"conditioned".as_ptr().cast_mut());
-                    }
-                    let keys: [*mut i8; 3] = [
-                        c"living".as_ptr().cast_mut(),
-                        c"conditioned".as_ptr().cast_mut(),
-                        c"moldings".as_ptr().cast_mut(),
-                    ];
-                    {
-                        let mut i: i32 = 0;
-                        while (i < 3) {
-                            if !get(changes, keys[i as usize]).is_null() {
-                                put(e, keys[i as usize], copy(get(changes, keys[i as usize])));
-                            }
-                            i += 1;
-                        }
-                    }
-                    {
-                        let mut i: i32 = 0;
-                        while (i < 2) {
-                            {
-                                let slot: *mut i8 = slots[i as usize];
-                                if !get(changes, slot).is_null() {
-                                    put(
-                                        e,
-                                        slot,
-                                        if (*text(changes, slot) as i32) != 0 {
-                                            copy(get(changes, slot))
-                                        } else {
-                                            node(NIL)
-                                        },
-                                    );
-                                }
-                            }
-                            i += 1;
-                        }
-                    }
-                    if is(
-                        changes,
-                        c"_fillMode".as_ptr().cast_mut(),
-                        c"auto".as_ptr().cast_mut(),
-                    ) {
-                        unset(e, c"fill".as_ptr().cast_mut());
-                    } else if is(
-                        changes,
-                        c"_fillMode".as_ptr().cast_mut(),
-                        c"none".as_ptr().cast_mut(),
-                    ) {
-                        setstr(e, c"fill".as_ptr().cast_mut(), c"".as_ptr().cast_mut());
-                    } else if (*text(changes, c"fill".as_ptr().cast_mut())) != 0 {
-                        setstr(
-                            e,
-                            c"fill".as_ptr().cast_mut(),
-                            text(changes, c"fill".as_ptr().cast_mut()),
-                        );
-                    } else if (is(
-                        changes,
-                        c"_fillMode".as_ptr().cast_mut(),
-                        c"color".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                        && (*text(e, c"fill".as_ptr().cast_mut())) == 0
-                    {
-                        setstr(
-                            e,
-                            c"fill".as_ptr().cast_mut(),
-                            c"#E9DFC9".as_ptr().cast_mut(),
-                        );
-                    }
-                    if is(
-                        changes,
-                        c"_moldingMode".as_ptr().cast_mut(),
-                        c"floor".as_ptr().cast_mut(),
-                    ) {
-                        unset(e, c"moldings".as_ptr().cast_mut());
-                    }
-                    if is(
-                        changes,
-                        c"_moldingMode".as_ptr().cast_mut(),
-                        c"freeze".as_ptr().cast_mut(),
-                    ) {
-                        let mut room = json::Owned::empty_object();
-                        room.edit().set_text(c"type", CStr::from_ptr(key));
-                        let list = room_trim(
-                            PlanRef::from_raw(scene_library().data),
-                            PlanRef::from_raw(p),
-                            room.view(),
-                        );
-                        PlanEdit::from_raw(e).replace(c"moldings", list);
-                    }
-                    change_label_parts(e, get(changes, c"labelParts".as_ptr().cast_mut()));
-                    if count(e) == 0 {
-                        unset(edits, key);
-                    }
-                }
-                {
-                    let mut k: i32 = 0;
-                    while k < count(tags) {
-                        {
-                            let tag: *mut Json = at(tags, k);
-                            if (is(tag, c"type".as_ptr().cast_mut(), key) as i32) != 0
-                                || ((fixed as i32) != 0
-                                    && (*text(tag, c"type".as_ptr().cast_mut())) == 0)
-                            {
-                                let key = CStr::from_ptr(key).to_owned();
-                                synchronize_room(
-                                    PlanRef::from_raw(scene_library().data),
-                                    PlanEdit::from_raw(p),
-                                    tag,
-                                    &key,
-                                );
-                            }
-                        }
-                        k += 1;
-                    }
-                }
-                any = true;
+                edits.ensure_object(key).set_flag(c"deleted", true);
             }
-            j += 1;
+            sync_rooms(library, drawing.reborrow(), key, true);
+            any = true;
+            continue;
         }
+        if changes.flag(c"_restore") && !new_type {
+            if !edits.view().has(key) {
+                any = true;
+                continue;
+            }
+            restore_type(edits, key, source);
+        } else {
+            let mut edit = edits.ensure_object(key);
+            if edit.view().is_null() {
+                continue;
+            }
+            if duplicate {
+                copy_type(edit.reborrow(), source);
+            }
+            type_properties(edit, source, changes, fixed, types.count() <= 1);
+            if changes.is(c"_moldingMode", c"freeze") {
+                // Resolve the effective rules after the property update.
+                // Release the edit before borrowing the complete model.
+                let mut tag = json::Owned::empty_object();
+                tag.edit().set_text(c"type", key);
+                let list = room_trim(library, drawing.view(), tag.view());
+                drawing
+                    .field(c"roomTypeEdits")
+                    .field(key)
+                    .replace(c"moldings", list);
+            }
+            let (mut edits, settings) = drawing.field_with(c"roomTypeEdits", c"settings");
+            change_label_parts(
+                edits.field(key),
+                changes.field(c"labelParts"),
+                settings.field(c"roomLabels"),
+            );
+            if edits.view().field(key).count() == 0 {
+                edits.unset(key);
+            }
+        }
+        sync_rooms(library, drawing.reborrow(), key, false);
+        any = true;
     }
-    if count(edits) == 0 {
-        unset(p, c"roomTypeEdits".as_ptr().cast_mut());
+    if drawing.view().field(c"roomTypeEdits").count() == 0 {
+        drawing.unset(c"roomTypeEdits");
     }
-    return any;
+    any
 }
 
+/// # Safety
+/// The calling editor lends readable inputs and an editable active drawing.
+/// Requests can be subtrees of that drawing, so detach both before editing.
 #[no_mangle]
 pub unsafe extern "C" fn change_room_types(
     types: *mut Json,
     changes: *mut Json,
     duplicate: bool,
 ) -> bool {
-    return edit_room_types(plan(), types, changes, duplicate);
+    if !editor_available() {
+        return false;
+    }
+    let selected = unsafe { PlanRef::from_raw(types) }.duplicate();
+    let Some(request) = unsafe { PlanRef::from_raw(changes) }.duplicate() else {
+        return false;
+    };
+    if !types.is_null() && selected.is_none() {
+        return false;
+    }
+    unsafe {
+        edit_room_types(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(app().catalog.get()),
+            PlanEdit::from_raw(plan()),
+            selected
+                .as_ref()
+                .map_or(PlanRef::empty(), json::Owned::view),
+            request.view(),
+            duplicate,
+        )
+    }
 }
 
 unsafe fn type_form(t: *mut Json) -> *mut Json {
@@ -5897,7 +5759,14 @@ unsafe extern "C" fn type_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
         request = type_fields(h, (*d).model, chosen, cmd == 13, cmd == 18);
     }
     if !request.is_null() {
-        let ok: bool = edit_room_types((*d).model, chosen, request, cmd == 13);
+        let ok = edit_room_types(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(app().catalog.get()),
+            PlanEdit::from_raw((*d).model),
+            PlanRef::from_raw(chosen),
+            PlanRef::from_raw(request),
+            cmd == 13,
+        );
         if (*d).model == plan() {
             if ok {
                 changed(true);
@@ -6520,6 +6389,38 @@ mod tests {
             size_label(v(150.0, 125.6), FEET).as_c_str(),
             c"12'-6\" x 10'-6\""
         );
+    }
+
+    #[test]
+    fn room_type_edits_reuse_gaps_and_preserve_explicit_label_defaults() {
+        let mut model=json::Owned::from_bytes(br#"{"roomTypeEdits":{"room-type-1":{},"room-type-3":{}},"settings":{"roomLabels":{"name":false}}}"#).unwrap();
+        let changes = Plan::new(
+            r#"{"label":"Quiet room","labelParts":{"name":false,"area":false},"_fillMode":"color","floor":""}"#,
+        );
+        let empty = PlanRef::empty();
+        assert!(!edit_room_types(
+            empty,
+            empty,
+            model.edit(),
+            empty,
+            changes.view(),
+            true
+        ));
+        assert!(edit_room_types(
+            empty,
+            empty,
+            model.edit(),
+            empty,
+            changes.view(),
+            false
+        ));
+        let added = model.view().field(c"roomTypeEdits").field(c"room-type-2");
+        assert!(added.is(c"label", c"Quiet room"));
+        assert!(added.is(c"fill", c"#E9DFC9"));
+        assert!(added.has(c"floor") && added.field(c"floor").kind() == NIL);
+        let parts = added.field(c"labelParts");
+        assert_eq!(parts.count(), 1);
+        assert!(parts.has(c"area") && !parts.flag(c"area"));
     }
 
     #[test]

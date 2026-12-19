@@ -16003,6 +16003,12 @@ static void test_room_type_editor(void) {
     drop(changes);
     CHECK(commit(&app.doc));
     CHECK(is(get(get(p, "roomTypeEdits"), "room-type-1"), "fn", "slab"));
+    // Both native arguments belong to the first row being deleted.
+    Json *source = get(get(p, "roomTypeEdits"), "room-type-1");
+    setbool(source, "_delete", true);
+    Json *chosen = put(source, "chosen", json("[{\"id\":\"room-type-1\",\"custom\":true},{\"id\":\"dining\"}]"));
+    CHECK(change_room_types(chosen, source, false));
+    CHECK(!get(get(p, "roomTypeEdits"), "room-type-1") && flag(get(get(p, "roomTypeEdits"), "dining"), "deleted"));
     drop(types);
     drop(set);
     select_one(NULL);
