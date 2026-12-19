@@ -1358,14 +1358,12 @@ unsafe fn symbol_label(group: *mut i8, o: *mut Json) -> *mut i8 {
             ) as i32)
                 != 0
         {
-            let r: *mut Json = opening_details(o);
-            let hide: bool = is(
-                r,
-                c"bayLabel".as_ptr().cast_mut(),
-                c"none".as_ptr().cast_mut(),
+            let details = resolved_opening(
+                PlanRef::from_raw(plan()).settings(),
+                PlanRef::from_raw(spec),
+                PlanRef::from_raw(o),
             );
-            drop(r);
-            if hide {
+            if details.view().is(c"bayLabel", c"none") {
                 return null_mut::<i8>();
             }
         }

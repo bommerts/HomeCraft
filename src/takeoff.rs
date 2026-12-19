@@ -102,7 +102,12 @@ unsafe fn opening_part(rows: *mut Json, w: *mut Json, o: *mut Json, f: *mut Face
             )
         });
     let spec: *mut Json = definition(scene_library(), o);
-    let r: *mut Json = opening_details(o);
+    let details = resolved_opening(
+        PlanRef::from_raw(plan()).settings(),
+        PlanRef::from_raw(spec),
+        PlanRef::from_raw(o),
+    );
+    let r = details.view().as_ptr().cast_mut();
     let def: *mut Json = get(spec, c"defaults".as_ptr().cast_mut());
     let family: *mut i8 = text(r, c"family".as_ptr().cast_mut());
     let arch: *mut i8 = if num(r, c"rise".as_ptr().cast_mut()) > 0.0f64 {
@@ -597,7 +602,6 @@ unsafe fn opening_part(rows: *mut Json, w: *mut Json, o: *mut Json, f: *mut Face
             14.0f64,
         );
     }
-    drop(r);
 }
 
 #[no_mangle]

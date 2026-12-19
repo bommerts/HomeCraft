@@ -3539,7 +3539,12 @@ pub unsafe extern "C" fn opening_model(s: *mut Scene, o: *mut Json, w: *mut Json
         return;
     }
     let def: *mut Json = definition((*s).lib, o);
-    let r: *mut Json = resolve_opening((*s).plan, def, o);
+    let details = resolved_opening(
+        PlanRef::from_raw((*s).plan).settings(),
+        PlanRef::from_raw(def),
+        PlanRef::from_raw(o),
+    );
+    let r = details.view().as_ptr().cast_mut();
     let mut b: OpeningBuild = OpeningBuild {
         scene: s,
         opening: o,
@@ -3634,5 +3639,4 @@ pub unsafe extern "C" fn opening_model(s: *mut Scene, o: *mut Json, w: *mut Json
     }
     shutters(&raw mut b, e);
     coverings(&raw mut b, e);
-    drop(r);
 }

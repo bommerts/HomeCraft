@@ -2481,23 +2481,17 @@ pub unsafe extern "C" fn treatment_model(s: *mut Scene, o: *mut Json, w: *mut Js
     let side = -f64::from(read_opening_sides((*s).lib, (*s).plan, (*s).faces, w, o).direction);
     n = mul(n, side);
     u = mul(u, side);
-    let r: *mut Json = resolve_opening((*s).plan, definition((*s).lib, o), o);
-    let trim: *mut Json = get(r, c"casing".as_ptr().cast_mut());
-    let cw: f64 = if (option(trim, c"interior".as_ptr().cast_mut(), true) as i32) != 0
-        && !is(
-            trim,
-            c"style".as_ptr().cast_mut(),
-            c"none".as_ptr().cast_mut(),
-        ) {
-        clamp(
-            number(trim, c"width".as_ptr().cast_mut(), 3.5f64),
-            0.0f64,
-            36.0f64,
-        )
+    let details = OpeningRules::new(
+        PlanRef::from_raw((*s).lib.data),
+        PlanRef::from_raw((*s).plan),
+    )
+    .details(PlanRef::from_raw(o));
+    let trim = details.view().field(c"casing");
+    let cw = if trim.option(c"interior", true) && !trim.is(c"style", c"none") {
+        clamp(trim.number(c"width", 3.5), 0., 36.)
     } else {
-        0.0f64
+        0.
     };
-    drop(r);
     let mut c: WindowCover = WindowCover {
         scene: s,
         center: add(

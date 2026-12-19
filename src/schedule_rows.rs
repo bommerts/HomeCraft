@@ -887,10 +887,9 @@ impl OpeningLevel<'_> {
     /// Every field that must match before openings share one row.
     fn describe(&self, o: PlanItem<'_>, exterior: bool, a: &mut PlanEdit<'_>) {
         let src = self.src;
-        // SAFETY: the opening is live, and we own its new detail object.
-        let details = unsafe { ScheduleTree::from_raw(opening_details(o.raw())) };
-        let r = details.item().view();
         let spec = src.definition(o).view();
+        let details = resolved_opening(src.plan.view().settings(), spec, o.view());
+        let r = details.view();
         let window = o.is(c"kind", c"window");
         let size = opening_size_text(o.view(), src.units());
         a.set_text(c"size", text_or(o.view(), c"labelText", &size));

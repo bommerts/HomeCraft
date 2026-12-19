@@ -1881,7 +1881,12 @@ unsafe fn opening_plan(d: *mut Draw, o: *mut Json, w: *mut Json, def: *mut Json)
         drop(parts);
         return;
     }
-    let r: *mut Json = opening_details(o);
+    let details = OpeningRules::new(
+        PlanRef::from_raw(scene_library().data),
+        PlanRef::from_raw(plan()),
+    )
+    .details(PlanRef::from_raw(o));
+    let r = details.view().as_ptr().cast_mut();
     let casing: *mut Json = get(r, c"casing".as_ptr().cast_mut());
     let f: *mut i8 = text(r, c"family".as_ptr().cast_mut());
     let win: bool = is(
@@ -2225,7 +2230,6 @@ unsafe fn opening_plan(d: *mut Draw, o: *mut Json, w: *mut Json, def: *mut Json)
         }
         (*d).dash = saved;
     }
-    drop(r);
 }
 
 unsafe fn symbol(d: *mut Draw, w: *mut Json, o: *mut Json) {
@@ -10531,32 +10535,20 @@ unsafe fn opening_labels(d: *mut Draw, p: *mut Json, ops: *mut Json) {
                         c"box".as_ptr().cast_mut(),
                     ) as i32)
                         != 0;
-                let r: *mut Json = (if (projects as i32) != 0
-                    || (is(
-                        spec,
-                        c"family".as_ptr().cast_mut(),
-                        c"garden".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                {
-                    opening_details(o)
-                } else {
-                    null_mut::<Json>()
-                });
-                if (projects as i32) != 0
-                    && (is(
-                        r,
-                        c"bayLabel".as_ptr().cast_mut(),
-                        c"none".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                {
-                    drop(r);
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
+                let details =
+                    (projects || PlanRef::from_raw(spec).is(c"family", c"garden")).then(|| {
+                        resolved_opening(
+                            PlanRef::from_raw(plan()).settings(),
+                            PlanRef::from_raw(spec),
+                            PlanRef::from_raw(o),
+                        )
+                    });
+                let resolved = details.as_ref().map(|item| item.view()).unwrap_or_default();
+                if projects && resolved.is(c"bayLabel", c"none") {
+                    i += 1;
+                    continue 'cycle1;
                 }
+                let r = resolved.as_ptr().cast_mut();
                 if (callout as i32) != 0 && marks.is_null() {
                     if app().doc.get().schedule_cache.is_null() {
                         {
@@ -10694,7 +10686,6 @@ unsafe fn opening_labels(d: *mut Draw, p: *mut Json, ops: *mut Json) {
                     }
                 }
                 drop(parts);
-                drop(r);
             }
             i += 1;
         }

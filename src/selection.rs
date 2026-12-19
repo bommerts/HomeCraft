@@ -853,7 +853,7 @@ pub unsafe extern "C" fn transform_selection(
                     return false;
                 }
                 if (reflect as i32) != 0 && (selected(w) as i32) != 0 {
-                    flip_opening(o, c"swingRight".as_ptr().cast_mut(), false);
+                    reverse_opening(PlanEdit::from_raw(o), c"swingRight", false);
                 }
             }
             i += 1;
@@ -2426,6 +2426,7 @@ fn drawing_action(
 /// The legacy geometry and layer queries here do not dispatch messages,
 /// transfer the input, or replace anything in the borrowed trees.
 unsafe fn editor_action(
+    library: PlanRef<'_>,
     a: &mut SelectionAction<'_>,
     subjects: &[Subject<'_>],
     drawing: PlanRef<'_>,
@@ -2445,15 +2446,13 @@ unsafe fn editor_action(
             let key = if three { c"showOpen3d" } else { c"showOpen2d" };
             let mut show = false;
             a.enabled = false;
+            let rules = OpeningRules::new(library, drawing);
             for subject in subjects {
-                if !operable(subject.native(), three) {
+                if !rules.operable(subject.object, three) {
                     continue;
                 }
                 show = true;
-                // SAFETY: the resolver returns a new detail tree, not the opening.
-                let details = json::Owned::take_root(opening_details(subject.native()));
-                let on = details.as_ref().is_some_and(|row| row.view().flag(key));
-                a.enabled |= on != open;
+                a.enabled |= rules.details(subject.object).view().flag(key) != open;
             }
             return show;
         }
@@ -2621,7 +2620,7 @@ pub(crate) unsafe fn selection_actions(
                 || app().variant.get() == cmd
                 || app().copy_mode.get() == cmd;
             drawing_action(&mut item, &subjects, drawing, profiles)
-                .unwrap_or_else(|| editor_action(&mut item, &subjects, drawing))
+                .unwrap_or_else(|| editor_action(library, &mut item, &subjects, drawing))
         } else {
             false
         };
@@ -3810,7 +3809,17 @@ pub unsafe extern "C" fn drag_shape(
             opening.set_number(c"width", width);
             return true;
         }
-        return swing_drag(o, w, dest);
+        let swing = unsafe {
+            DoorSwing::read(
+                OpeningRules::new(
+                    PlanRef::from_raw(scene_library().data),
+                    PlanRef::from_raw(plan()),
+                ),
+                PlanRef::from_raw(o),
+                PlanRef::from_raw(w),
+            )
+        };
+        return swing.is_some_and(|s| s.drag(unsafe { PlanEdit::from_raw(o) }, dest));
     }
     if get(o, c"catalogId".as_ptr().cast_mut()).is_null()
         || get(o, c"x".as_ptr().cast_mut()).is_null()

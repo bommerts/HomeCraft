@@ -1456,18 +1456,11 @@ pub unsafe extern "C" fn edit_command(command: i32) {
                 );
             }
             REVERSE_WALL | ROOM_BOUNDARY | HINGE | SWING => {
-                let key: *mut i8 = if command == REVERSE_WALL {
-                    c"reverseLayers".as_ptr().cast_mut()
-                } else {
-                    (if command == ROOM_BOUNDARY {
-                        c"noRoomDef".as_ptr().cast_mut()
-                    } else {
-                        (if command == HINGE {
-                            c"hingeAtB".as_ptr().cast_mut()
-                        } else {
-                            c"swingRight".as_ptr().cast_mut()
-                        })
-                    })
+                let key = match command {
+                    REVERSE_WALL => c"reverseLayers",
+                    ROOM_BOUNDARY => c"noRoomDef",
+                    HINGE => c"hingeAtB",
+                    _ => c"swingRight",
                 };
                 let wall: bool = command == REVERSE_WALL || command == ROOM_BOUNDARY;
                 let mut edited: bool = false;
@@ -1507,9 +1500,10 @@ pub unsafe extern "C" fn edit_command(command: i32) {
                                 }
                             }
                             if wall {
-                                setbool(target, key, !flag(target, key));
+                                let mut wall = PlanEdit::from_raw(target);
+                                wall.set_flag(key, !wall.view().flag(key));
                             } else {
-                                flip_opening(target, key, true);
+                                reverse_opening(PlanEdit::from_raw(target), key, true);
                             }
                             edited = true;
                         }
