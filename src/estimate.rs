@@ -1141,627 +1141,427 @@ fn finish_wall_counts(mut rows: PlanEdit<'_>) {
     }
 }
 
-unsafe fn base_cost(
-    rows: *mut Json,
-    item: *mut Json,
-    code: *mut i8,
-    description: *mut i8,
-    unit: *mut i8,
+fn base_cost<'a>(
+    rows: &'a mut PlanEdit<'_>,
+    item: PlanRef<'_>,
+    code: &CStr,
+    description: &CStr,
+    unit: &CStr,
     qty: f64,
     price: f64,
-) -> *mut Json {
-    let r: *mut Json = quantity(
-        rows,
-        c"Foundation".as_ptr().cast_mut(),
-        code,
-        description,
-        unit,
-        qty,
-    );
-    rate(r, price);
-    if !item.is_null() {
-        cost_ref(r, item);
-    }
-    return r;
+) -> Option<PlanEdit<'a>> {
+    let mut line = add_quantity(rows, c"Foundation", code, description, unit, qty)?;
+    line.set_number(c"unitCost", price);
+    reference_item(&mut line, item);
+    Some(line)
 }
 
-unsafe fn concrete_run(
-    rows: *mut Json,
-    item: *mut Json,
-    code: *mut i8,
-    description: *mut i8,
-    length0: f64,
+fn concrete_run(
+    rows: &mut PlanEdit<'_>,
+    item: PlanRef<'_>,
+    code: &CStr,
+    description: &CStr,
+    length: f64,
     volume: f64,
     price: f64,
 ) {
-    let r: *mut Json = base_cost(
-        rows,
-        item,
-        code,
-        description,
-        c"cy".as_ptr().cast_mut(),
-        volume / 46656.0f64,
-        price,
-    );
-    if !r.is_null() {
-        setnum(
-            r,
-            c"span".as_ptr().cast_mut(),
-            num(r, c"span".as_ptr().cast_mut()) + length0,
-        );
+    if let Some(mut line) = base_cost(rows, item, code, description, c"cy", volume / 46656., price)
+    {
+        line.set_number(c"span", line.view().num(c"span") + length);
     }
 }
 
-unsafe fn reinforcement(rows: *mut Json, item: *mut Json, inches: f64) {
+fn reinforcement(rows: &mut PlanEdit<'_>, item: PlanRef<'_>, inches: f64) {
     base_cost(
         rows,
         item,
-        c"rebar-4".as_ptr().cast_mut(),
-        c"Rebar #4 (1/2\")".as_ptr().cast_mut(),
-        c"lf".as_ptr().cast_mut(),
-        (inches * 1.1f64) / 12.0f64,
-        0.85f64,
+        c"rebar-4",
+        c"Rebar #4 (1/2\")",
+        c"lf",
+        inches * 1.1 / 12.,
+        0.85,
     );
 }
 
-unsafe fn stem_cost(p: *mut Json, rows: *mut Json, w: *mut Json, faces: *mut Faces) {
-    let f: *mut Json = get(p, c"foundation".as_ptr().cast_mut());
-    let len: f64 = length(vec(w));
-    let sill: f64 = sill_depth(p, w);
-    let h: f64 = fmax(0.0f64, num(w, c"height".as_ptr().cast_mut()) - sill);
-    let mut spans: i32 = 0;
-    let mut bolts: f64 = 0.0f64;
+fn stem_cost(plan: PlanRef<'_>, rows: &mut PlanEdit<'_>, wall: PlanRef<'_>, graph: FaceView<'_>) {
+    let f = plan.field(c"foundation");
+    let len = length(wall.direction());
+    let sill = sill_depth_for(plan, wall);
+    let h = fmax(0., wall.num(c"height") - sill);
+    let mut spans = 0;
+    let mut bolts = 0.;
+    let anchors = |span: f64| ceil((span - 24.) / 72. - 1e-8) + 1.;
+    for e in graph
+        .edges()
+        .iter()
+        .filter(|e| e.wall == wall.as_ptr().cast_mut())
     {
-        let mut i: i32 = 0;
-        'cycle1: while i < (*faces).edges {
-            {
-                let e: Stretch = *(*faces).edge.offset(i as isize);
-                if e.wall != w {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                spans += 1;
-                bolts += ceil((dist(e.a, e.b) - 24.0f64) / 72.0f64 - 1e-08f64) + 1.0f64;
-            }
-            i += 1;
-        }
+        spans += 1;
+        bolts += anchors(dist(e.a, e.b));
     }
     if spans == 0 {
         spans = 1;
-        bolts = ceil((len - 24.0f64) / 72.0f64 - 1e-08f64) + 1.0f64;
+        bolts = anchors(len);
     }
-    let mut bar: f64 = fmax(1.0f64, ceil(h / 24.0f64)) * len + (len / 48.0f64 + (spans as f64)) * h;
+    let mut bar = fmax(1., ceil(h / 24.)) * len + (len / 48. + f64::from(spans)) * h;
     concrete_run(
         rows,
-        w,
-        c"concrete-wall".as_ptr().cast_mut(),
-        c"Concrete, foundation walls".as_ptr().cast_mut(),
+        wall,
+        c"concrete-wall",
+        c"Concrete, foundation walls",
         len,
-        len * num(w, c"thickness".as_ptr().cast_mut()) * h,
-        175.0f64,
+        len * wall.num(c"thickness") * h,
+        175.,
     );
-    if has_footing(p, w) {
-        let width: f64 = number(
-            w,
-            c"footingWidth".as_ptr().cast_mut(),
-            number(f, c"footingWidth".as_ptr().cast_mut(), 16.0f64),
-        );
-        let depth: f64 = number(
-            w,
-            c"footingDepth".as_ptr().cast_mut(),
-            number(f, c"footingDepth".as_ptr().cast_mut(), 8.0f64),
-        );
+    if has_wall_footing(plan, wall) {
+        let width = wall.number(c"footingWidth", f.number(c"footingWidth", 16.));
+        let depth = wall.number(c"footingDepth", f.number(c"footingDepth", 8.));
         concrete_run(
             rows,
-            w,
-            c"concrete-footing".as_ptr().cast_mut(),
-            c"Concrete, wall footings".as_ptr().cast_mut(),
+            wall,
+            c"concrete-footing",
+            c"Concrete, wall footings",
             len,
             len * width * depth,
-            165.0f64,
+            165.,
         );
-        bar += 2.0f64 * len;
+        bar += 2. * len;
     }
-    reinforcement(rows, w, bar);
-    if sill > 0.0f64 {
-        let width: f64 = number(w, c"sillWidth".as_ptr().cast_mut(), 5.5f64);
-        let qty: f64 = clamp(
-            round(number(w, c"sillCount".as_ptr().cast_mut(), 1.0f64)),
-            1.0f64,
-            4.0f64,
-        );
-        static SIZES: [f64; 5] = [3.5f64, 5.5f64, 7.25f64, 9.25f64, 11.25f64];
-        static PRICES: [f64; 5] = [1.35f64, 1.85f64, 2.6f64, 3.4f64, 4.3f64];
-        let mut size: i32 = 0;
-        while (size < ((size_of::<[f64; 5]>() / size_of::<f64>()) as i32) - 1
-            && width > SIZES[size as usize] + 0.01f64)
-        {
-            size += 1;
-        }
-        let mut name: [i8; 64] = [0; 64];
-        let mut code: [i8; 40] = [0; 40];
-        snprintf(
-            &raw mut name as *mut i8,
-            size_of::<[i8; 64]>(),
-            c"Sill plate, treated 2x%d".as_ptr().cast_mut(),
-            4 + 2 * size,
-        );
-        snprintf(
-            &raw mut code as *mut i8,
-            size_of::<[i8; 40]>(),
-            c"sill-pt-2x%d".as_ptr().cast_mut(),
-            4 + 2 * size,
+    reinforcement(rows, wall, bar);
+    if sill > 0. {
+        let width = wall.number(c"sillWidth", 5.5);
+        let qty = clamp(round(wall.number(c"sillCount", 1.)), 1., 4.);
+        let stock = [
+            (3.5, 1.35),
+            (5.5, 1.85),
+            (7.25, 2.6),
+            (9.25, 3.4),
+            (11.25, 4.3),
+        ];
+        let size = stock
+            .iter()
+            .take(stock.len() - 1)
+            .take_while(|(limit, _)| width > limit + 0.01)
+            .count();
+        let nominal = 4 + 2 * size;
+        let name = CString::new(format!("Sill plate, treated 2x{nominal}")).unwrap();
+        let code = CString::new(format!("sill-pt-2x{nominal}")).unwrap();
+        base_cost(
+            rows,
+            wall,
+            &code,
+            &name,
+            c"lf",
+            len * qty * 1.05 / 12.,
+            stock[size].1,
         );
         base_cost(
             rows,
-            w,
-            &raw mut code as *mut i8,
-            &raw mut name as *mut i8,
-            c"lf".as_ptr().cast_mut(),
-            (len * qty * 1.05f64) / 12.0f64,
-            PRICES[size as usize],
+            wall,
+            c"sill-gasket",
+            c"Sill seal gasket",
+            c"lf",
+            len / 12.,
+            0.3,
         );
         base_cost(
             rows,
-            w,
-            c"sill-gasket".as_ptr().cast_mut(),
-            c"Sill seal gasket".as_ptr().cast_mut(),
-            c"lf".as_ptr().cast_mut(),
-            len / 12.0f64,
-            0.3f64,
-        );
-        base_cost(
-            rows,
-            w,
-            c"anchor-bolt".as_ptr().cast_mut(),
-            c"Anchor bolt 1/2\" x 10\" with nut and washer"
-                .as_ptr()
-                .cast_mut(),
-            c"ea".as_ptr().cast_mut(),
+            wall,
+            c"anchor-bolt",
+            c"Anchor bolt 1/2\" x 10\" with nut and washer",
+            c"ea",
             bolts,
-            2.75f64,
+            2.75,
         );
     }
+    let vents =
+        VentLayout::new(plan, wall, graph).map_or(0, |layout| layout.visit(|_, _, _, _, _| {}));
     base_cost(
         rows,
-        w,
-        c"foundation-vent".as_ptr().cast_mut(),
-        c"Foundation vent, 8\" x 16\"".as_ptr().cast_mut(),
-        c"ea".as_ptr().cast_mut(),
-        (foundation_vents(p, w, faces, None, null_mut::<c_void>()) as f64),
-        18.0f64,
+        wall,
+        c"foundation-vent",
+        c"Foundation vent, 8\" x 16\"",
+        c"ea",
+        f64::from(vents),
+        18.,
     );
 }
 
-unsafe fn foundation_cost(
-    p: *mut Json,
-    rows: *mut Json,
-    level: *mut i8,
+fn pier_costs(plan: PlanRef<'_>, level: Option<&CStr>, rows: &mut PlanEdit<'_>) {
+    for square in [false, true] {
+        let (code, name, width, height, price, area) = if square {
+            (c"pier-square", c"Square pad", 24., 8., 60., 1.)
+        } else {
+            (
+                c"pier-round",
+                c"Round pier",
+                12.,
+                24.,
+                45.,
+                std::f64::consts::PI * 0.25,
+            )
+        };
+        let mut volume = 0.;
+        let mut written = false;
+        for pier in plan.field(c"piers").children() {
+            if level.is_some_and(|id| !pier.is(c"levelId", id))
+                || pier.is(c"shape", c"square") != square
+            {
+                continue;
+            }
+            let w = pier.number(c"width", width);
+            volume += area * w * w * pier.number(c"height", height);
+            written = base_cost(rows, pier, code, name, c"ea", 1., price).is_some();
+        }
+        if written {
+            let yards = ceil(volume / 4665.6 - 1e-8) / 10.;
+            let note = CString::new(format!("{yards:.1} cy of concrete")).unwrap();
+            rows.field(code)
+                .set_text(c"notes", &bounded_label(&[&note], 95));
+        }
+    }
+}
+
+fn foundation_cost(
+    library: PlanRef<'_>,
+    plan: PlanRef<'_>,
+    rows: &mut PlanEdit<'_>,
+    level: Option<&CStr>,
     mut slab_area: f64,
     crawl_area: f64,
 ) {
-    let f: *mut Json = get(p, c"foundation".as_ptr().cast_mut());
-    let slab: bool = is(f, c"type".as_ptr().cast_mut(), c"slab".as_ptr().cast_mut());
-    let piers: bool = is(f, c"type".as_ptr().cast_mut(), c"piers".as_ptr().cast_mut());
-    if !flag(f, c"built".as_ptr().cast_mut()) {
+    let f = plan.field(c"foundation");
+    if !f.flag(c"built") {
         return;
     }
-    let t: f64 = number(f, c"slabThickness".as_ptr().cast_mut(), 4.0f64);
-    if ((slab as i32) != 0 || (piers as i32) != 0)
-        && (level.is_null()
-            || strcmp(
-                level,
-                if (slab as i32) != 0 {
-                    id(site_floor(p))
-                } else {
-                    text(f, c"levelId".as_ptr().cast_mut())
-                },
-            ) == 0)
-    {
-        let layout: *mut Json = foundation_layout(p);
-        let loops: *mut Json = get(layout, c"loops".as_ptr().cast_mut());
+    let slab = f.is(c"type", c"slab");
+    let piers = f.is(c"type", c"piers");
+    let t = f.number(c"slabThickness", 4.);
+    let target = if slab {
+        first_site_floor(plan).id()
+    } else {
+        f.text(c"levelId")
+    };
+    if (slab || piers) && level.is_none_or(|id| id == target) {
+        let layout = footing_layout(library, plan);
+        let mut run = 0.;
         if slab {
-            let mut run: f64 = 0.0f64;
-            let mut volume: f64 = 0.0f64;
-            {
-                let mut i: i32 = 0;
-                while i < count(loops) {
-                    {
-                        let loop_: *mut Json = at(loops, i);
-                        let piece: *mut Json = monolithic_slab(p, loop_);
-                        let holes: *mut Json = slab_cuts(p, piece);
-                        let area: f64 =
-                            cut_area(PlanRef::from_raw(loop_), PlanRef::from_raw(holes));
-                        drop(holes);
-                        slab_area += area;
-                        volume += fmax(0.0f64, slab_volume(p, piece) - t * area);
-                        {
-                            let mut j: i32 = 0;
-                            while j < count(loop_) {
-                                run +=
-                                    dist(xy(at(loop_, j)), xy(at(loop_, (j + 1) % count(loop_))));
-                                j += 1;
-                            }
-                        }
-                        drop(piece);
-                    }
-                    i += 1;
+            let mut volume = 0.;
+            for points in layout.outlines {
+                let ring = owned_ring(points.iter().copied());
+                let piece = foundation_slab(plan, ring.view());
+                let measures = slab_measures(plan, piece.view());
+                slab_area += measures.area;
+                volume += fmax(0., measures.volume - t * measures.area);
+                for (&a, &b) in points.iter().zip(points.iter().cycle().skip(1)) {
+                    run += dist(a, b);
                 }
             }
-            let bearing: *mut Json = get(layout, c"bearing".as_ptr().cast_mut());
-            let width: f64 = number(f, c"footingWidth".as_ptr().cast_mut(), 16.0f64);
-            let depth: f64 = fmax(
-                0.0f64,
-                number(f, c"slabEdgeDepth".as_ptr().cast_mut(), 20.0f64) - t,
-            );
-            {
-                let mut i: i32 = 0;
-                while i < count(bearing) {
-                    {
-                        let span: f64 = length(vec(at(bearing, i)));
-                        run += span;
-                        volume += span * width * depth;
-                    }
-                    i += 1;
-                }
+            let width = f.number(c"footingWidth", 16.);
+            let depth = fmax(0., f.number(c"slabEdgeDepth", 20.) - t);
+            for [a, b] in layout.bearing {
+                let span = length(sub(b, a));
+                run += span;
+                volume += span * width * depth;
             }
             concrete_run(
                 rows,
                 f,
-                c"concrete-slab-edge".as_ptr().cast_mut(),
-                c"Concrete, thickened slab edge".as_ptr().cast_mut(),
+                c"concrete-slab-edge",
+                c"Concrete, thickened slab edge",
                 run,
                 volume,
-                165.0f64,
+                165.,
             );
-            reinforcement(rows, f, 2.0f64 * run);
+            reinforcement(rows, f, 2. * run);
         } else {
-            let beams: *mut Json = get(layout, c"beams".as_ptr().cast_mut());
-            let n: i32 = count(get(layout, c"piers".as_ptr().cast_mut()));
-            let pad: f64 = pier_pad(f);
-            let d: f64 = number(f, c"pierDiameter".as_ptr().cast_mut(), 12.0f64);
-            let mut run: f64 = 0.0f64;
-            let volume: f64 = (n as f64)
-                * (pad * pad * number(f, c"footingDepth".as_ptr().cast_mut(), 8.0f64)
-                    + 3.141592653589793f64 * d * d * 0.25f64 * 20.0f64);
-            let concrete: *mut Json = base_cost(
+            let n = layout.posts.len();
+            let pad = pad_width(f);
+            let d = f.number(c"pierDiameter", 12.);
+            let volume = n as f64
+                * (pad * pad * f.number(c"footingDepth", 8.)
+                    + std::f64::consts::PI * d * d * 0.25 * 20.);
+            if let Some(mut line) = base_cost(
                 rows,
                 f,
-                c"concrete-pier".as_ptr().cast_mut(),
-                c"Concrete, piers and pads".as_ptr().cast_mut(),
-                c"cy".as_ptr().cast_mut(),
-                volume / 46656.0f64,
-                175.0f64,
-            );
-            let mut note: [i8; 96] = [0; 96];
-            let mut tube: [i8; 96] = [0; 96];
-            snprintf(
-                &raw mut note as *mut i8,
-                size_of::<[i8; 96]>(),
-                c"%d piers on %.0f\" x %.0f\" pads".as_ptr().cast_mut(),
-                n,
-                pad,
-                pad,
-            );
-            if !concrete.is_null() {
-                setstr(
-                    concrete,
-                    c"notes".as_ptr().cast_mut(),
-                    &raw mut note as *mut i8,
-                );
+                c"concrete-pier",
+                c"Concrete, piers and pads",
+                c"cy",
+                volume / 46656.,
+                175.,
+            ) {
+                let note =
+                    CString::new(format!("{n} piers on {pad:.0}\" x {pad:.0}\" pads")).unwrap();
+                line.set_text(c"notes", &bounded_label(&[&note], 95));
             }
-            snprintf(
-                &raw mut tube as *mut i8,
-                size_of::<[i8; 96]>(),
-                c"Pier form tube, %g\"".as_ptr().cast_mut(),
-                d,
-            );
+            let tube = bounded_label(&[c"Pier form tube, ", &six_digits(d), c"\""], 95);
+            base_cost(rows, f, c"pier-form", &tube, c"ea", n as f64, 22.);
             base_cost(
                 rows,
                 f,
-                c"pier-form".as_ptr().cast_mut(),
-                &raw mut tube as *mut i8,
-                c"ea".as_ptr().cast_mut(),
+                c"post-pt-6x6",
+                c"Post, 6x6 treated",
+                c"ea",
                 n as f64,
-                22.0f64,
+                38.,
             );
-            base_cost(
-                rows,
-                f,
-                c"post-pt-6x6".as_ptr().cast_mut(),
-                c"Post, 6x6 treated".as_ptr().cast_mut(),
-                c"ea".as_ptr().cast_mut(),
-                n as f64,
-                38.0f64,
-            );
-            {
-                let mut i: i32 = 0;
-                while i < count(beams) {
-                    run += length(vec(at(beams, i)));
-                    i += 1;
-                }
+            for [a, b] in layout.beams {
+                run += length(sub(b, a));
             }
             base_cost(
                 rows,
                 f,
-                c"beam-pt-3-2x10".as_ptr().cast_mut(),
-                c"Beam, 3-ply 2x10 treated".as_ptr().cast_mut(),
-                c"lf".as_ptr().cast_mut(),
-                ceil(run / 12.0f64 - 1e-08f64),
-                9.5f64,
+                c"beam-pt-3-2x10",
+                c"Beam, 3-ply 2x10 treated",
+                c"lf",
+                ceil(run / 12. - 1e-8),
+                9.5,
             );
-            reinforcement(rows, f, ((n * 4) as f64) * pad);
+            reinforcement(rows, f, n as f64 * 4. * pad);
         }
-        drop(layout);
     }
-    let mut label: [i8; 96] = [0; 96];
-    let mut note: [i8; 96] = [0; 96];
-    snprintf(
-        &raw mut label as *mut i8,
-        size_of::<[i8; 96]>(),
-        c"Concrete, slab (%g\")".as_ptr().cast_mut(),
-        t,
-    );
-    let mut line: *mut Json = base_cost(
+    let label = bounded_label(&[c"Concrete, slab (", &six_digits(t), c"\")"], 95);
+    if let Some(mut line) = base_cost(
         rows,
         f,
-        c"concrete-slab".as_ptr().cast_mut(),
-        &raw mut label as *mut i8,
-        c"cy".as_ptr().cast_mut(),
-        (slab_area * t) / 46656.0f64,
-        150.0f64,
-    );
-    snprintf(
-        &raw mut note as *mut i8,
-        size_of::<[i8; 96]>(),
-        c"%.0f sf".as_ptr().cast_mut(),
-        ceil(slab_area / 144.0f64),
-    );
-    if !line.is_null() {
-        setstr(line, c"notes".as_ptr().cast_mut(), &raw mut note as *mut i8);
+        c"concrete-slab",
+        &label,
+        c"cy",
+        slab_area * t / 46656.,
+        150.,
+    ) {
+        let note = CString::new(format!("{:.0} sf", ceil(slab_area / 144.))).unwrap();
+        line.set_text(c"notes", &bounded_label(&[&note], 95));
     }
     base_cost(
         rows,
         f,
-        c"gravel-base".as_ptr().cast_mut(),
-        c"Gravel base under slab (4\")".as_ptr().cast_mut(),
-        c"cy".as_ptr().cast_mut(),
-        (slab_area * 4.0f64) / 46656.0f64,
-        48.0f64,
+        c"gravel-base",
+        c"Gravel base under slab (4\")",
+        c"cy",
+        slab_area * 4. / 46656.,
+        48.,
     );
     base_cost(
         rows,
         f,
-        c"wire-mesh".as_ptr().cast_mut(),
-        c"Welded wire mesh, 6x6 W1.4".as_ptr().cast_mut(),
-        c"sf".as_ptr().cast_mut(),
-        ceil((slab_area * 1.1f64) / 144.0f64 - 1e-08f64),
-        0.32f64,
+        c"wire-mesh",
+        c"Welded wire mesh, 6x6 W1.4",
+        c"sf",
+        ceil(slab_area * 1.1 / 144. - 1e-8),
+        0.32,
     );
-    line = base_cost(
+    if let Some(mut line) = base_cost(
         rows,
         f,
-        c"vapor-barrier-6mil".as_ptr().cast_mut(),
-        c"Vapor barrier, 6 mil poly".as_ptr().cast_mut(),
-        c"sf".as_ptr().cast_mut(),
-        ceil(((slab_area + crawl_area) * 1.1f64) / 144.0f64 - 1e-08f64),
-        0.18f64,
-    );
-    if !line.is_null() && crawl_area > 0.0f64 {
-        snprintf(
-            &raw mut note as *mut i8,
-            size_of::<[i8; 96]>(),
-            c"%.0f sf of crawlspace floor".as_ptr().cast_mut(),
-            ceil(crawl_area / 144.0f64),
-        );
-        setstr(line, c"notes".as_ptr().cast_mut(), &raw mut note as *mut i8);
-    }
-}
-
-unsafe fn finish_foundation_counts(rows: *mut Json) {
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(rows) {
-            {
-                let r: *mut Json = at(rows, i);
-                if !is(
-                    r,
-                    c"category".as_ptr().cast_mut(),
-                    c"Foundation".as_ptr().cast_mut(),
-                ) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if !get(r, c"span".as_ptr().cast_mut()).is_null() {
-                    let mut note: [i8; 100] = [0; 100];
-                    snprintf(
-                        &raw mut note as *mut i8,
-                        size_of::<[i8; 100]>(),
-                        c"%.0f lf of %s".as_ptr().cast_mut(),
-                        ceil(num(r, c"span".as_ptr().cast_mut()) / 12.0f64),
-                        if (is(
-                            r,
-                            c"code".as_ptr().cast_mut(),
-                            c"concrete-wall".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                        {
-                            c"wall".as_ptr().cast_mut()
-                        } else {
-                            c"footing".as_ptr().cast_mut()
-                        },
-                    );
-                    unset(r, c"span".as_ptr().cast_mut());
-                    setstr(r, c"notes".as_ptr().cast_mut(), &raw mut note as *mut i8);
-                }
-                if is(
-                    r,
-                    c"code".as_ptr().cast_mut(),
-                    c"rebar-4".as_ptr().cast_mut(),
-                ) {
-                    setstr(
-                        r,
-                        c"notes".as_ptr().cast_mut(),
-                        c"Includes 10% for laps".as_ptr().cast_mut(),
-                    );
-                }
-                if (is(r, c"unit".as_ptr().cast_mut(), c"cy".as_ptr().cast_mut()) as i32) != 0
-                    && (strncmp(
-                        text(r, c"code".as_ptr().cast_mut()),
-                        c"concrete-".as_ptr().cast_mut(),
-                        9usize,
-                    ) == 0
-                        || (is(
-                            r,
-                            c"code".as_ptr().cast_mut(),
-                            c"gravel-base".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0)
-                {
-                    setnum(
-                        r,
-                        c"qty".as_ptr().cast_mut(),
-                        ceil(num(r, c"qty".as_ptr().cast_mut()) * 10.0f64 - 1e-08f64) / 10.0f64,
-                    );
-                }
-                if (is(r, c"unit".as_ptr().cast_mut(), c"lf".as_ptr().cast_mut()) as i32) != 0
-                    && ((is(
-                        r,
-                        c"code".as_ptr().cast_mut(),
-                        c"rebar-4".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                        || strncmp(
-                            text(r, c"code".as_ptr().cast_mut()),
-                            c"sill-".as_ptr().cast_mut(),
-                            5usize,
-                        ) == 0)
-                {
-                    setnum(
-                        r,
-                        c"qty".as_ptr().cast_mut(),
-                        ceil(num(r, c"qty".as_ptr().cast_mut()) - 1e-08f64),
-                    );
-                }
-            }
-            i += 1;
+        c"vapor-barrier-6mil",
+        c"Vapor barrier, 6 mil poly",
+        c"sf",
+        ceil((slab_area + crawl_area) * 1.1 / 144. - 1e-8),
+        0.18,
+    ) {
+        if crawl_area > 0. {
+            let note = CString::new(format!(
+                "{:.0} sf of crawlspace floor",
+                ceil(crawl_area / 144.)
+            ))
+            .unwrap();
+            line.set_text(c"notes", &bounded_label(&[&note], 95));
         }
     }
 }
 
-unsafe fn wall_lines(
-    p: *mut Json,
-    rows: *mut Json,
+fn finish_foundation_counts(rows: &mut PlanEdit<'_>) {
+    for i in 0..rows.view().count() {
+        let mut line = rows.at(i);
+        if !line.view().is(c"category", c"Foundation") {
+            continue;
+        }
+        if !line.view().field(c"span").is_null() {
+            let part = if line.view().is(c"code", c"concrete-wall") {
+                "wall"
+            } else {
+                "footing"
+            };
+            let length = ceil(line.view().num(c"span") / 12.);
+            let note = CString::new(format!("{length:.0} lf of {part}")).unwrap();
+            line.unset(c"span");
+            line.set_text(c"notes", &bounded_label(&[&note], 99));
+        }
+        if line.view().is(c"code", c"rebar-4") {
+            line.set_text(c"notes", c"Includes 10% for laps");
+        }
+        let code = line.view().text(c"code");
+        let qty = line.view().num(c"qty");
+        match line.view().text(c"unit").to_bytes() {
+            b"cy" if code.to_bytes().starts_with(b"concrete-") || code == c"gravel-base" => {
+                line.set_number(c"qty", ceil(qty * 10. - 1e-8) / 10.)
+            }
+            b"lf" if code == c"rebar-4" || code.to_bytes().starts_with(b"sill-") => {
+                line.set_number(c"qty", ceil(qty - 1e-8))
+            }
+            _ => {}
+        }
+    }
+}
+
+fn wall_lines(
+    plan: PlanRef<'_>,
+    library: PlanRef<'_>,
+    rows: &mut PlanEdit<'_>,
     neighbors: WallSet<'_>,
-    w: *mut Json,
-    faces: *mut Faces,
+    wall: PlanRef<'_>,
+    graph: FaceView<'_>,
 ) {
-    if is(
-        w,
-        c"kind".as_ptr().cast_mut(),
-        c"railing".as_ptr().cast_mut(),
-    ) {
-        let mut list: RailList = RailList::default();
-        railing_runs(p, w, &raw mut list);
-        rail_cost(rows, &raw mut list, true);
-        return;
-    }
-    if (is(
-        w,
-        c"kind".as_ptr().cast_mut(),
-        c"divider".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (is(
-            w,
-            c"kind".as_ptr().cast_mut(),
-            c"deck-railing".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        return;
-    }
-    let ops: *mut Json = get(p, c"openings".as_ptr().cast_mut());
-    let len: f64 = length(vec(w));
-    if is(
-        w,
-        c"kind".as_ptr().cast_mut(),
-        c"slab-footing".as_ptr().cast_mut(),
-    ) {
-        concrete_run(
-            rows,
-            w,
-            c"concrete-slab-footing".as_ptr().cast_mut(),
-            c"Concrete, slab footings".as_ptr().cast_mut(),
-            len,
-            len * num(w, c"thickness".as_ptr().cast_mut())
-                * fmax(0.0f64, num(w, c"height".as_ptr().cast_mut())),
-            165.0f64,
-        );
-        reinforcement(rows, w, 2.0f64 * len);
-        return;
-    }
-    if is(
-        w,
-        c"kind".as_ptr().cast_mut(),
-        c"foundation".as_ptr().cast_mut(),
-    ) {
-        stem_cost(p, rows, w, faces);
-        return;
-    }
-    let exterior: bool = (*text(w, c"extSide".as_ptr().cast_mut()) as i32) != 0
-        || num(w, c"thickness".as_ptr().cast_mut()) > 5.0f64;
-    let sf = net_wall_area(
-        PlanRef::from_raw(w),
-        PlanRef::from_raw(ops),
-        0.0,
-        len,
-        0.0,
-        f64::INFINITY,
-    );
-    let layers: *mut Json = get(
-        find_id(
-            get(p, c"wallTypes".as_ptr().cast_mut()),
-            text(w, c"typeId".as_ptr().cast_mut()),
-        ),
-        c"layers".as_ptr().cast_mut(),
-    );
-    if count(layers) != 0 {
-        let p = PlanRef::from_raw(p);
-        wall_quantities(
-            &mut PlanEdit::from_raw(rows),
-            PlanRef::from_raw(scene_library().data),
-            p,
-            p,
-            neighbors,
-            PlanRef::from_raw(w),
-        );
-    } else {
-        if exterior {
-            quantity(
+    let len = length(wall.direction());
+    match wall.text(c"kind").to_bytes() {
+        b"divider" | b"deck-railing" => return,
+        b"slab-footing" => {
+            let volume = len * wall.num(c"thickness") * fmax(0., wall.num(c"height"));
+            concrete_run(
                 rows,
-                c"Insulation".as_ptr().cast_mut(),
-                c"insulation".as_ptr().cast_mut(),
-                c"Wall insulation".as_ptr().cast_mut(),
-                c"sf".as_ptr().cast_mut(),
-                sf,
+                wall,
+                c"concrete-slab-footing",
+                c"Concrete, slab footings",
+                len,
+                volume,
+                165.,
             );
+            reinforcement(rows, wall, 2. * len);
+            return;
         }
-        cost_ref(
-            quantity(
-                rows,
-                c"Wallboard".as_ptr().cast_mut(),
-                c"drywall".as_ptr().cast_mut(),
-                c"Wall drywall".as_ptr().cast_mut(),
-                c"sf".as_ptr().cast_mut(),
-                sf * ((if (exterior as i32) != 0 { 1 } else { 2 }) as f64),
-            ),
-            w,
+        b"foundation" => return stem_cost(plan, rows, wall, graph),
+        _ => {}
+    }
+    let layers = plan
+        .field(c"wallTypes")
+        .find_id(wall.text(c"typeId"))
+        .field(c"layers");
+    if layers.count() != 0 {
+        wall_quantities(rows, library, plan, plan, neighbors, wall);
+        return;
+    }
+    let exterior = !wall.text(c"extSide").is_empty() || wall.num(c"thickness") > 5.;
+    let sf = net_wall_area(wall, plan.field(c"openings"), 0., len, 0., f64::INFINITY);
+    if exterior {
+        add_quantity(
+            rows,
+            c"Insulation",
+            c"insulation",
+            c"Wall insulation",
+            c"sf",
+            sf,
         );
+    }
+    if let Some(mut row) = add_quantity(
+        rows,
+        c"Wallboard",
+        c"drywall",
+        c"Wall drywall",
+        c"sf",
+        sf * if exterior { 1. } else { 2. },
+    ) {
+        reference_item(&mut row, wall);
     }
 }
 
@@ -4833,16 +4633,18 @@ unsafe fn other_lines(p: *mut Json, rows: *mut Json, level: *mut i8) {
                                         );
                                     }
                                     6 => {
+                                        let (plan, piece) =
+                                            unsafe { (PlanRef::from_raw(p), PlanRef::from_raw(o)) };
+                                        let volume = slab_measures(plan, piece).volume;
+                                        let mut table = unsafe { PlanEdit::from_raw(rows) };
                                         base_cost(
-                                            rows,
-                                            o,
-                                            c"concrete-slab-custom".as_ptr().cast_mut(),
-                                            c"Concrete, slabs and slab footings"
-                                                .as_ptr()
-                                                .cast_mut(),
-                                            c"cy".as_ptr().cast_mut(),
-                                            slab_volume(p, o) / 46656.0f64,
-                                            150.0f64,
+                                            &mut table,
+                                            piece,
+                                            c"concrete-slab-custom",
+                                            c"Concrete, slabs and slab footings",
+                                            c"cy",
+                                            volume / 46656.,
+                                            150.,
                                         );
                                     }
                                     _ => {}
@@ -6840,8 +6642,23 @@ unsafe fn calculate(
                                 c"deck-railing".as_ptr().cast_mut(),
                             ) {
                                 deck_cost(p, rows, deck_railing(p, w, &raw mut faces));
+                            } else if PlanRef::from_raw(w).is(c"kind", c"railing") {
+                                let mut list = RailList::default();
+                                railing_runs(p, w, &raw mut list);
+                                rail_cost(rows, &raw mut list, true);
                             } else {
-                                wall_lines(p, rows, neighbors, w, &raw mut faces);
+                                // SAFETY: the detected graph and wall belong to
+                                // this floor. The report is edited separately.
+                                let (drawing, library, mut table, wall, graph) = unsafe {
+                                    (
+                                        PlanRef::from_raw(p),
+                                        PlanRef::from_raw(scene_library().data),
+                                        PlanEdit::from_raw(rows),
+                                        PlanRef::from_raw(w),
+                                        FaceView::from_raw(&raw const faces),
+                                    )
+                                };
+                                wall_lines(drawing, library, &mut table, neighbors, wall, graph);
                             }
                         }
                         k += 1;
@@ -7028,94 +6845,31 @@ unsafe fn calculate(
     ) {
         opening_frame_costs(report, p, work);
     }
-    let posts: *mut Json = get(work, c"piers".as_ptr().cast_mut());
     {
-        let mut k: i32 = 0;
-        while k < 2 {
-            {
-                let mut volume: f64 = 0.0f64;
-                let mut line: *mut Json = null_mut::<Json>();
-                {
-                    let mut j: i32 = 0;
-                    'cycle11: while j < count(posts) {
-                        {
-                            let pier: *mut Json = at(posts, j);
-                            if (!level.is_null()
-                                && !is(pier, c"levelId".as_ptr().cast_mut(), level))
-                                || (is(
-                                    pier,
-                                    c"shape".as_ptr().cast_mut(),
-                                    c"square".as_ptr().cast_mut(),
-                                ) as i32)
-                                    != ((k != 0) as i32)
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle11;
-                                }
-                            }
-                            let w: f64 = number(
-                                pier,
-                                c"width".as_ptr().cast_mut(),
-                                (if k != 0 { 24 } else { 12 }) as f64,
-                            );
-                            let h: f64 = number(
-                                pier,
-                                c"height".as_ptr().cast_mut(),
-                                (if k != 0 { 8 } else { 24 }) as f64,
-                            );
-                            volume += (if k != 0 {
-                                1.0f64
-                            } else {
-                                (3.141592653589793f64 * 0.25f64)
-                            }) * w
-                                * w
-                                * h;
-                            line = base_cost(
-                                rows,
-                                pier,
-                                if k != 0 {
-                                    c"pier-square".as_ptr().cast_mut()
-                                } else {
-                                    c"pier-round".as_ptr().cast_mut()
-                                },
-                                if k != 0 {
-                                    c"Square pad".as_ptr().cast_mut()
-                                } else {
-                                    c"Round pier".as_ptr().cast_mut()
-                                },
-                                c"ea".as_ptr().cast_mut(),
-                                1.0f64,
-                                (if k != 0 { 60 } else { 45 }) as f64,
-                            );
-                        }
-                        j += 1;
-                    }
-                }
-                if !line.is_null() {
-                    let mut note: [i8; 96] = [0; 96];
-                    snprintf(
-                        &raw mut note as *mut i8,
-                        size_of::<[i8; 96]>(),
-                        c"%.1f cy of concrete".as_ptr().cast_mut(),
-                        ceil(volume / 4665.6f64 - 1e-08f64) / 10.0f64,
-                    );
-                    setstr(line, c"notes".as_ptr().cast_mut(), &raw mut note as *mut i8);
-                }
-            }
-            k += 1;
+        // SAFETY: the report owns its table, separate from the plan and
+        // the optional filtered copy. Finish all reads before dropping work.
+        let (mut table, drawing, filtered, library) = unsafe {
+            (
+                PlanEdit::from_raw(rows),
+                PlanRef::from_raw(p),
+                PlanRef::from_raw(work),
+                PlanRef::from_raw(scene_library().data),
+            )
+        };
+        let filter = (!level.is_null()).then(|| unsafe { CStr::from_ptr(level) });
+        pier_costs(filtered, filter, &mut table);
+        if scope.is_null() || has_perimeter || selected_base {
+            foundation_cost(
+                library,
+                if selected_base { drawing } else { filtered },
+                &mut table,
+                filter,
+                slab_area,
+                crawl_area,
+            );
         }
+        finish_foundation_counts(&mut table);
     }
-    if scope.is_null() || (has_perimeter as i32) != 0 || (selected_base as i32) != 0 {
-        foundation_cost(
-            if (selected_base as i32) != 0 { p } else { work },
-            rows,
-            level,
-            slab_area,
-            crawl_area,
-        );
-    }
-    finish_foundation_counts(rows);
     if !scope.is_null() {
         drop(work);
     }
@@ -8138,6 +7892,56 @@ mod amount_tests {
         assert!(!code_prefix(c"brickwork", c"brick"));
         assert!(code_prefix(c"Brick:finish", c"brick"));
         assert!(code_prefix(c"Brick:finish", c"brick:"));
+    }
+
+    #[test]
+    fn pier_costs_group_by_shape_and_filter_before_adding_refs() {
+        let input = json::Owned::from_bytes(
+            br#"{"piers":[
+            {"levelId":"a","id":"first"},
+            {"levelId":"b","id":"other","shape":"square"},
+            {"levelId":"a","id":"pad","shape":"square"},
+            {"levelId":"a","id":"last"}
+        ]}"#,
+        )
+        .unwrap();
+        let mut table = json::Owned::empty_object();
+        pier_costs(input.view(), Some(c"a"), &mut table.edit());
+        std::mem::drop(input);
+        let round = table.view().at(0);
+        assert_eq!(round.text(c"code"), c"pier-round");
+        assert_eq!(round.num(c"qty"), 2.);
+        assert_eq!(round.field(c"refs").at(1).as_text(), c"last");
+        assert_eq!(round.text(c"notes"), c"0.2 cy of concrete");
+        let pad = table.view().at(1);
+        assert_eq!(pad.text(c"code"), c"pier-square");
+        assert_eq!(pad.num(c"qty"), 1.);
+        assert_eq!(pad.field(c"refs").at(0).as_text(), c"pad");
+        assert_eq!(pad.text(c"notes"), c"0.1 cy of concrete");
+    }
+
+    #[test]
+    fn foundation_counts_round_only_after_combining_runs() {
+        let mut table = json::Owned::empty_object();
+        let mut rows = table.edit();
+        for _ in 0..2 {
+            concrete_run(
+                &mut rows,
+                PlanRef::empty(),
+                c"concrete-wall",
+                c"wall",
+                25.,
+                2000.,
+                175.,
+            );
+            reinforcement(&mut rows, PlanRef::empty(), 25.);
+        }
+        finish_foundation_counts(&mut rows);
+        let wall = rows.view().field(c"concrete-wall");
+        assert_eq!(wall.num(c"qty"), 0.1);
+        assert_eq!(wall.text(c"notes"), c"5 lf of wall");
+        assert!(wall.field(c"span").is_null());
+        assert_eq!(rows.view().field(c"rebar-4").num(c"qty"), 5.);
     }
 
     #[test]

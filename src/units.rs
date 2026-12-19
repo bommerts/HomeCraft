@@ -257,11 +257,12 @@ pub(crate) fn decimal_key(x: f64) -> std::ffi::CString {
     significant_decimal(x, 10)
 }
 
-/// Six significant digits for legacy size labels and dimension names.
+/// Four significant digits for compact labels.
 pub(crate) fn four_digits(x: f64) -> std::ffi::CString {
     significant_decimal(x, 4)
 }
 
+/// Six significant digits for legacy size labels and dimension names.
 pub(crate) fn six_digits(x: f64) -> std::ffi::CString {
     significant_decimal(x, 6)
 }

@@ -922,7 +922,7 @@ unsafe fn wall_piece(
     let mut nr: f64 = (-width) * 0.5f64;
     let normal: V = perp(unit(vec(w)));
     if query.is_none() {
-        let sill0: f64 = sill_depth((*s).plan, w);
+        let sill0 = sill_depth_for(PlanRef::from_raw((*s).plan), PlanRef::from_raw(w));
         let h0: f64 = base + fmin(high, height0 - sill0);
         let h1: f64 = base + fmin(high, height1 - sill0);
         let bottom: f64 = base + low;
@@ -1677,25 +1677,13 @@ mod output {
         }
         pub(super) fn sheet(
             &mut self,
-            points: &[V],
+            profile: &SheetProfile<'_>,
             top: f64,
             depth: f64,
             color: u32,
-            cuts: PlanRef<'_>,
         ) {
-            // SAFETY: surface consumes both borrows synchronously. It emits
-            // copied triangles and retains neither points nor cuts.
-            unsafe {
-                surface(
-                    self.scene.as_ptr(),
-                    points,
-                    top,
-                    depth,
-                    null_mut(),
-                    color,
-                    cuts.as_ptr().cast_mut(),
-                )
-            }
+            // SAFETY: the sink receives only copied coordinates and colors.
+            unsafe { draw_sheet(self.scene.as_ptr(), profile, top, depth, null_mut(), color) }
         }
         pub(super) fn quad(&mut self, a: V3, b: V3, c: V3, d: V3, color: u32) {
             // SAFETY: bind guarantees the sink. All coordinates are copied.
@@ -2604,57 +2592,104 @@ fn sweep_rings(
     area
 }
 
-/// Collect only rings overlapping this sheet. The sweep's ring numbers
-/// are source indices, including slots that are empty or outside the sheet.
-fn sweep_outline(
-    q: &[V],
-    holes: PlanRef<'_>,
-    envelope_holes: Option<i32>,
-    emit: &mut dyn FnMut(Strip<'_>),
-) -> f64 {
-    const CUT_LIMIT: usize = 2048;
-    let count = holes.count() as usize;
-    if (envelope_holes.is_none() && count == 0)
-        || !(3..=CUT_LIMIT).contains(&q.len())
-        || count > CUT_LIMIT
-    {
-        return -1.;
-    }
-    let mut available = CUT_LIMIT - q.len();
-    for ring in holes.children() {
-        let Some(left) = available.checked_sub(ring.count() as usize) else {
-            return -1.;
-        };
-        available = left;
-    }
-    let mut bounds = Bounds::default();
-    for &point in q {
-        grow(&mut bounds, point)
-    }
-    let mut kept = Vec::new();
-    for (index, ring) in holes.children().enumerate() {
-        if ring.count() < 3 {
-            continue;
+/// The source indices of cuts matter to ceiling envelopes, even for
+/// empty rings and ones outside the sheet. Keep the original numbering.
+/// Only cuts that can affect the sheet need point buffers.
+pub(crate) struct SheetProfile<'a> {
+    outline: &'a [V],
+    bounds: Bounds,
+    cuts: Vec<(i32, std::borrow::Cow<'a, [V]>)>,
+    count: usize,
+    remaining: Option<usize>,
+}
+
+impl<'a> SheetProfile<'a> {
+    const LIMIT: usize = 2048;
+
+    pub(crate) fn new(outline: &'a [V]) -> Self {
+        Self {
+            outline,
+            bounds: Bounds::default(),
+            cuts: Vec::new(),
+            count: 0,
+            remaining: Self::LIMIT
+                .checked_sub(outline.len())
+                .filter(|_| outline.len() >= 3),
         }
-        let points = ring_vec(ring);
+    }
+    fn include(&mut self, n: usize, read: impl FnOnce() -> std::borrow::Cow<'a, [V]>) {
+        self.remaining = self
+            .remaining
+            .and_then(|k| k.checked_sub(n))
+            .filter(|_| self.count < Self::LIMIT);
+        if self.remaining.is_none() {
+            return;
+        }
+        self.count += 1;
+        if n < 3 {
+            return;
+        }
+        if !self.bounds.valid {
+            for &p in self.outline {
+                grow(&mut self.bounds, p);
+            }
+        }
+        let points = read();
         let mut b = Bounds::default();
-        for &point in &points {
-            grow(&mut b, point)
+        for &p in points.iter() {
+            grow(&mut b, p);
         }
         if !b.valid
-            || b.hi.x <= bounds.lo.x
-            || b.hi.y <= bounds.lo.y
-            || b.lo.x >= bounds.hi.x
-            || b.lo.y >= bounds.hi.y
+            || b.hi.x <= self.bounds.lo.x
+            || b.hi.y <= self.bounds.lo.y
+            || b.lo.x >= self.bounds.hi.x
+            || b.lo.y >= self.bounds.hi.y
         {
-            continue;
+            return;
         }
-        kept.push((index as i32 + 1, points));
+        self.cuts.push((self.count as i32, points));
     }
-    let mut rings = Vec::with_capacity(1 + kept.len());
-    rings.push((0, q));
-    rings.extend(kept.iter().map(|(i, p)| (*i, p.as_slice())));
-    sweep_rings(&rings, q.len(), envelope_holes, count + 1, emit)
+
+    pub(crate) fn openings<'p>(mut self, holes: impl Iterator<Item = PlanRef<'p>>) -> Self {
+        for ring in holes {
+            self.include(ring.count() as usize, || {
+                std::borrow::Cow::Owned(ring_vec(ring))
+            });
+            if self.remaining.is_none() {
+                break;
+            }
+        }
+        self
+    }
+
+    fn cut(&mut self, points: &'a [V]) {
+        self.include(points.len(), || std::borrow::Cow::Borrowed(points));
+    }
+
+    fn sweep(&self, envelope_holes: Option<i32>, emit: &mut dyn FnMut(Strip<'_>)) -> f64 {
+        if self.remaining.is_none() || (envelope_holes.is_none() && self.count == 0) {
+            return -1.;
+        }
+        let mut rings = Vec::with_capacity(1 + self.cuts.len());
+        rings.push((0, self.outline));
+        rings.extend(self.cuts.iter().map(|(i, p)| (*i, p.as_ref())));
+        sweep_rings(
+            &rings,
+            self.outline.len(),
+            envelope_holes,
+            self.count + 1,
+            emit,
+        )
+    }
+
+    pub(crate) fn area(&self) -> f64 {
+        let cut = self.sweep(None, &mut |_| {});
+        if cut < 0. {
+            outline_area(self.outline).abs()
+        } else {
+            cut
+        }
+    }
 }
 
 /// Cuts holes out of a sheet, or fills it under an envelope, and emits the
@@ -2662,22 +2697,20 @@ fn sweep_outline(
 /// a plain slab.
 ///
 /// # Safety
-/// `s` must be null or meet the [`tri`] contract; `roof` and `holes` must
-/// be null or live; `field0` must meet the [`ceiling_facet`] contract.
+/// The scene must be null or have a live triangle sink. The optional
+/// roof and ceiling envelope must be readable for the pass.
 unsafe fn sweep_sheet(
     s: *mut Scene,
-    q: &[V],
+    profile: &SheetProfile<'_>,
     top: f64,
     depth: f64,
     roof: *mut Json,
     rgb: u32,
-    holes: *mut Json,
     mut field0: Option<&mut Envelope<'_>>,
 ) -> f64 {
-    let under: u32 = under_material(s, roof, rgb);
+    let under = under_material(s, roof, rgb);
     let envelope_holes = field0.as_deref().map(|env| env.holes);
-    let holes = unsafe { PlanRef::from_raw(holes) };
-    sweep_outline(q, holes, envelope_holes, &mut |strip| match strip {
+    profile.sweep(envelope_holes, &mut |strip| match strip {
         Strip::Envelope {
             state,
             left,
@@ -2705,23 +2738,27 @@ unsafe fn sweep_sheet(
 }
 
 /// # Safety
-/// Same contract as [`sweep_sheet`] without an envelope.
-unsafe fn cut_sheet(
+/// The scene has a live triangle sink and the optional roof is readable.
+unsafe fn draw_sheet(
     s: *mut Scene,
-    q: &[V],
+    profile: &SheetProfile<'_>,
     top: f64,
     depth: f64,
     roof: *mut Json,
     rgb: u32,
-    holes: *mut Json,
-) -> f64 {
-    sweep_sheet(s, q, top, depth, roof, rgb, holes, None)
+) {
+    let previous = (*s).section_solid;
+    (*s).cut_index += 1;
+    (*s).section_solid = depth > 0.001;
+    if sweep_sheet(s, profile, top, depth, roof, rgb, None) < 0. {
+        slab(s, profile.outline, top, depth, roof, rgb);
+    }
+    (*s).section_solid = previous;
 }
 
-/// Emits a sheet with holes cut out, or a plain slab when nothing cuts it.
-///
 /// # Safety
-/// Same contract as [`slab`], plus `holes` must be null or live.
+/// Same drawing contract as draw_sheet. The native cuts must be
+/// readable until the profile has been prepared.
 unsafe fn surface(
     s: *mut Scene,
     pts: &[V],
@@ -2731,13 +2768,8 @@ unsafe fn surface(
     rgb: u32,
     holes: *mut Json,
 ) {
-    let previous: bool = (*s).section_solid;
-    (*s).cut_index += 1;
-    (*s).section_solid = depth > 0.001f64;
-    if cut_sheet(s, pts, top, depth, roof, rgb, holes) < 0.0f64 {
-        slab(s, pts, top, depth, roof, rgb);
-    }
-    (*s).section_solid = previous;
+    let profile = SheetProfile::new(pts).openings(unsafe { PlanRef::from_raw(holes) }.children());
+    unsafe { draw_sheet(s, &profile, top, depth, roof, rgb) }
 }
 
 fn ring_vec(ring: PlanRef<'_>) -> Vec<V> {
@@ -2749,12 +2781,7 @@ pub(crate) fn cut_area(ring: PlanRef<'_>, cuts: PlanRef<'_>) -> f64 {
         return 0.;
     }
     let points = ring_vec(ring);
-    let cut = sweep_outline(&points, cuts, None, &mut |_| {});
-    if cut < 0. {
-        outline_area(&points).abs()
-    } else {
-        cut
-    }
+    SheetProfile::new(&points).openings(cuts.children()).area()
 }
 
 /// # Safety
@@ -2766,11 +2793,9 @@ pub unsafe extern "C" fn sheet_area(ring: *mut Json, cuts: *mut Json) -> f64 {
 
 pub(crate) fn plane_footprint_area(plane: PlanRef<'_>) -> f64 {
     let points = ring_vec(plane.field(c"outline"));
-    let cut = sweep_outline(&points, plane_openings(plane), None, &mut |_| {});
-    if cut >= 0. {
-        return cut;
-    }
-    outline_area(&points).abs()
+    SheetProfile::new(&points)
+        .openings(plane_openings(plane).children())
+        .area()
 }
 
 /// # Safety
@@ -4740,15 +4765,9 @@ unsafe fn coffer_beams(
                                 } else {
                                     grid += fmax(
                                         0.0f64,
-                                        cut_sheet(
-                                            null_mut::<Scene>(),
-                                            &b[..n],
-                                            0.0f64,
-                                            0.0f64,
-                                            null_mut::<Json>(),
-                                            0u32,
-                                            holes,
-                                        ),
+                                        SheetProfile::new(&b[..n])
+                                            .openings(PlanRef::from_raw(holes).children())
+                                            .sweep(None, &mut |_| {}),
                                     ) / width;
                                 }
                                 if k == 0 && n < 256 {
@@ -4959,15 +4978,9 @@ unsafe fn ceiling_model(
         120.0f64,
     );
     if let Some(measure) = measure.as_deref_mut() {
-        let area: f64 = cut_sheet(
-            null_mut::<Scene>(),
-            ring,
-            0.0f64,
-            0.0f64,
-            null_mut::<Json>(),
-            0u32,
-            holes,
-        );
+        let area = SheetProfile::new(ring)
+            .openings(PlanRef::from_raw(holes).children())
+            .sweep(None, &mut |_| {});
         measure.ceiling = if area < 0.0f64 { (*room).area } else { area };
         measure.board = measure.ceiling;
     }
@@ -5228,17 +5241,8 @@ unsafe fn ceiling_model(
     }
     let low: f64 = e.low;
     e.measure = measure.as_deref_mut();
-    if sweep_sheet(
-        s,
-        ring,
-        z,
-        thickness,
-        null_mut::<Json>(),
-        rgb,
-        zones,
-        Some(&mut e),
-    ) < 0.0f64
-    {
+    let profile = SheetProfile::new(ring).openings(PlanRef::from_raw(zones).children());
+    if sweep_sheet(s, &profile, z, thickness, null_mut(), rgb, Some(&mut e)) < 0. {
         if emit {
             surface(
                 s,
@@ -5382,7 +5386,9 @@ pub(crate) unsafe fn room_measures(
         if points.len() < 3 {
             continue;
         }
-        let a = sweep_outline(points, holes, None, &mut |_| {});
+        let a = SheetProfile::new(points)
+            .openings(holes.children())
+            .sweep(None, &mut |_| {});
         measure.floor = if a >= 0. { a } else { room.area };
         scene.room = i as i32;
         // SAFETY: both room lists and owned cuts stay live through this
@@ -5489,12 +5495,7 @@ pub unsafe extern "C" fn build_wall_profiles(
     }
 }
 
-fn slab_model(
-    out: &mut SceneOutput<'_>,
-    slab: PlanRef<'_>,
-    base: f64,
-    added_cuts: Option<PlanRef<'_>>,
-) {
+fn slab_model(out: &mut SceneOutput<'_>, slab: PlanRef<'_>, base: f64, added_cuts: &[&[V]]) {
     let pts = slab.field(c"pts");
     if slab.flag(c"hole") || !(3..=2048).contains(&pts.count()) {
         return;
@@ -5503,11 +5504,11 @@ fn slab_model(
     let z = base + slab.num(c"top");
     let q = ring_vec(pts);
     let rgb = out.material(c"surface", 12894648);
-    let mut holes = slab_holes(out.plan(), slab);
-    if let Some(added) = added_cuts.and_then(PlanRef::duplicate) {
-        holes.edit().append_rows(added);
+    let mut profile = SheetProfile::new(&q).openings(slab_openings(out.plan(), slab));
+    for &ring in added_cuts {
+        profile.cut(ring);
     }
-    out.sheet(&q, z, thick, rgb, holes.view());
+    out.sheet(&profile, z, thick, rgb);
 
     let footing = slab.field(c"footing");
     let depth = footing.num(c"depth") - thick;
@@ -5522,11 +5523,11 @@ fn slab_model(
     }
     let mut inner = vec![V::default(); q.len()];
     let cut = offset_outline(&q, width - offset, &mut inner);
-    let mut voids = json::Owned::empty_array();
+    let mut footing_shape = SheetProfile::new(&outer);
     if cut {
-        voids.edit().append_owned(owned_ring(inner.iter().copied()));
+        footing_shape.cut(&inner);
     }
-    out.sheet(&outer, z - thick, depth, rgb, voids.view());
+    out.sheet(&footing_shape, z - thick, depth, rgb);
 
     let cw = footing.num(c"chamferWidth");
     let ch = clamp(footing.num(c"chamferHeight"), 0., depth);
@@ -5728,7 +5729,7 @@ fn foundation_objects(
             if slab.is(c"levelId", level.id()) && item_visible(plan, c"slabs", slab, c"slabs", true)
             {
                 out.part(c"slabs", Some(i as i32), c"slabs");
-                slab_model(out, slab, base, None);
+                slab_model(out, slab, base, &[]);
             }
         }
         for (i, pier) in plan.field(c"piers").children().enumerate() {
@@ -5750,7 +5751,7 @@ fn foundation_objects(
             );
             let surface = out.material(c"surface", 12368562);
             let body = out.material(c"body", surface);
-            out.sheet(outline.points(), z, height, body, PlanRef::empty());
+            out.sheet(&SheetProfile::new(outline.points()), z, height, body);
         }
     }
     if !f.flag(c"built") || !item_visible(plan, c"foundation", f, c"foundation", true) {
@@ -5759,7 +5760,7 @@ fn foundation_objects(
     out.part(c"foundation", None, c"foundation");
     if f.is(c"type", c"slab") && !out.framing() && level.same_node(first_site_floor(plan)) {
         let layout = footing_layout(loaded, plan);
-        let mut garages = json::Owned::empty_array();
+        let mut garages = Vec::new();
         let profiles = RoomProfiles::new(
             library,
             if library.is_null() { loaded } else { library },
@@ -5771,9 +5772,7 @@ fn foundation_objects(
             if (profiles.kind(tag) == c"garage" && f.number(c"garageDrop", 4.) > 0.)
                 || floor_adjustment(tag) < -0.001
             {
-                garages
-                    .edit()
-                    .append_owned(owned_ring(graph.corners(i as i32).iter().copied()));
+                garages.push(graph.corners(i as i32));
             }
         }
         let floor = base
@@ -5785,7 +5784,7 @@ fn foundation_objects(
         for points in layout.outlines {
             let ring = owned_ring(points);
             let slab = foundation_slab(plan, ring.view());
-            slab_model(out, slab.view(), floor, Some(garages.view()));
+            slab_model(out, slab.view(), floor, &garages);
         }
         if layer_visible(plan, c"footings", true) {
             let w = f.number(c"footingWidth", 16.);
@@ -5823,11 +5822,10 @@ fn foundation_objects(
                 let outline = PierOutline::round(center, d);
                 let color = out.material(c"pier", 12236462);
                 out.sheet(
-                    outline.points(),
+                    &SheetProfile::new(outline.points()),
                     concrete,
                     concrete - base,
                     color,
-                    PlanRef::empty(),
                 );
             }
             let post = out.material(c"post", 12031593);
@@ -7452,6 +7450,34 @@ pub unsafe extern "C" fn cylinder_model(
 #[cfg(test)]
 mod catalog_tests {
     use super::*;
+
+    #[test]
+    fn sheet_cuts_keep_indices_and_reject_the_whole_overfilled_profile() {
+        let sheet = footprint_points(v(0., 0.), 0., 20., 20.);
+        let empty: [V; 0] = [];
+        let outside = footprint_points(v(30., 0.), 0., 4., 4.);
+        let inside = footprint_points(v(0., 0.), 0., 10., 10.);
+        let mut profile = SheetProfile::new(&sheet);
+        profile.cut(&empty);
+        profile.cut(&outside);
+        profile.cut(&inside);
+        assert_eq!(profile.count, 3);
+        assert_eq!(profile.cuts.len(), 1);
+        assert_eq!(profile.cuts[0].0, 3);
+        assert_eq!(profile.area(), 300.);
+        let oversized = vec![v(0., 0.); 2037];
+        profile.cut(&oversized);
+        assert_eq!(profile.area(), 400.);
+    }
+
+    #[test]
+    fn saved_cuts_are_private_after_reading() {
+        let points = footprint_points(v(0., 0.), 0., 10., 10.);
+        let cut = owned_ring(footprint_points(v(0., 0.), 0., 2., 4.));
+        let shape = SheetProfile::new(&points).openings(std::iter::once(cut.view()));
+        std::mem::drop(cut);
+        assert!((shape.area() - 92.).abs() < 1e-12);
+    }
 
     #[test]
     fn colors_require_complete_hex_components() {

@@ -9333,33 +9333,40 @@ pub unsafe extern "C" fn room_label_hit(tag: *mut Json, pos: V) -> bool {
     return d.hit == tag;
 }
 
-unsafe fn foundation_plan(d: *mut Draw) {
-    let p: *mut Json = plan();
-    let f: *mut Json = get(p, c"foundation".as_ptr().cast_mut());
-    let slabs: *mut Json = get(p, c"slabs".as_ptr().cast_mut());
-    let piers: *mut Json = get(p, c"piers".as_ptr().cast_mut());
-    if (flag(f, c"built".as_ptr().cast_mut()) as i32) != 0
-        && (object_visible(p, f, c"foundation".as_ptr().cast_mut(), false) as i32) != 0
-        && (((is(f, c"type".as_ptr().cast_mut(), c"piers".as_ptr().cast_mut()) as i32) != 0
-            && (is(f, c"levelId".as_ptr().cast_mut(), level_id()) as i32) != 0)
-            || ((is(f, c"type".as_ptr().cast_mut(), c"slab".as_ptr().cast_mut()) as i32) != 0
-                && site_floor(p) == floor_data()))
+enum FoundationMark<'plan, 'points> {
+    Owner(PlanRef<'plan>),
+    Outline(&'points [V], u32, u32),
+    Beam(V, V),
+}
+
+fn foundation_marks<'plan>(
+    drawing: PlanRef<'plan>,
+    level: PlanRef<'_>,
+    library: PlanRef<'_>,
+    graph: FaceView<'_>,
+    mut emit: impl FnMut(FoundationMark<'plan, '_>),
+) {
+    use FoundationMark::*;
+    let foundation = drawing.field(c"foundation");
+    let slab = foundation.is(c"type", c"slab");
+    let show_footings = layer_visible(drawing, c"footings", false);
+    let here = |item: PlanRef<'_>| item.is(c"levelId", level.id());
+    if foundation.flag(c"built")
+        && item_visible(drawing, c"foundation", foundation, c"foundation", false)
+        && ((foundation.is(c"type", c"piers") && here(foundation))
+            || (slab && first_site_floor(drawing).same_node(level)))
     {
-        let drawing = PlanRef::from_raw(p);
-        let foundation = drawing.field(c"foundation");
-        let layout = footing_layout(PlanRef::from_raw(scene_library().data), drawing);
-        let slab = foundation.is(c"type", c"slab");
+        let layout = footing_layout(library, drawing);
         let width = foundation.number(c"footingWidth", 16.);
         let pads = pad_width(foundation);
         let diameter = foundation.number(c"pierDiameter", 12.);
-        let show_footings = layer_visible(drawing, c"footings", false);
-        owner(d, f);
+        emit(Owner(foundation));
         for ring in &layout.outlines {
-            path(d, ring, true, 0x767f83, u32::MAX, 1);
+            emit(Outline(ring, 0x767f83, u32::MAX));
             if slab && show_footings {
                 let mut inner = vec![V::default(); ring.len()];
                 if offset_outline(ring, width, &mut inner) {
-                    path(d, &inner, true, 0x879194, u32::MAX, 1);
+                    emit(Outline(&inner, 0x879194, u32::MAX));
                 }
             }
         }
@@ -9371,172 +9378,100 @@ unsafe fn foundation_plan(d: *mut Draw) {
                     dist(a, b),
                     width,
                 );
-                path(d, &points, true, 0x879194, u32::MAX, 1);
+                emit(Outline(&points, 0x879194, u32::MAX));
             }
         }
         for [a, b] in layout.beams {
-            segment(d, a, b, 0x5b7890, px(clamp(4.5 * tool_zoom(), 1., 256.)));
+            emit(Beam(a, b));
         }
         for pad in layout.posts {
             let corners = footprint_points(pad, 0., pads, pads);
-            path(d, &corners, true, 0x262a2b, 0xd8e2e7, 1);
-            path(
-                d,
+            emit(Outline(&corners, 0x262a2b, 0xd8e2e7));
+            emit(Outline(
                 PierOutline::round(pad, diameter).points(),
-                true,
                 0x262a2b,
                 0xacb2b5,
-                1,
-            );
+            ));
         }
     }
-    if visible(p, c"footings".as_ptr().cast_mut(), false) {
-        let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
+    if show_footings {
+        for wall in drawing
+            .field(c"walls")
+            .children()
+            .filter(|&w| here(w) && has_wall_footing(drawing, w))
         {
-            let mut i: i32 = 0;
-            'cycle5: while i < count(walls) {
-                {
-                    let w: *mut Json = at(walls, i);
-                    if !here(w) || !has_footing(p, w) {
-                        {
-                            i += 1;
-                            continue 'cycle5;
-                        }
-                    }
-                    let q = footing_points(
-                        PlanRef::from_raw(p),
-                        PlanRef::from_raw(w),
-                        FaceView::from_raw(app().faces.as_ptr()),
-                    );
-                    owner(d, w);
-                    path(
-                        d,
-                        &q,
-                        true,
-                        ((((148u8 as i32) | (((145u8 as u16) as i32) << 8)) as u32)
-                            | ((135u8 as u32) << 16)),
-                        4294967295u32,
-                        1,
-                    );
-                }
-                i += 1;
-            }
+            let corners = footing_points(drawing, wall, graph);
+            emit(Owner(wall));
+            emit(Outline(&corners, 0x879194, u32::MAX));
         }
     }
-    {
-        let mut pass: i32 = 0;
-        while pass < 2 {
+    // Fill the solid slabs first so holes always show on top.
+    for hole in [false, true] {
+        for slab in drawing.field(c"slabs").children() {
+            let pts = slab.field(c"pts");
+            if !here(slab)
+                || !item_visible(drawing, c"slabs", slab, c"slabs", false)
+                || slab.flag(c"hole") != hole
+                || pts.count() < 3
             {
-                let mut i: i32 = 0;
-                'cycle7: while i < count(slabs) {
-                    {
-                        let o: *mut Json = at(slabs, i);
-                        let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-                        if (!here(o)
-                            || !object_visible(p, o, c"slabs".as_ptr().cast_mut(), false)
-                            || (flag(o, c"hole".as_ptr().cast_mut()) as i32)
-                                != ((pass == 1) as i32)
-                            || count(pts) < 3)
-                        {
-                            {
-                                i += 1;
-                                continue 'cycle7;
-                            }
-                        }
-                        owner(d, o);
-                        let mut q = points(pts);
-                        let n: i32 = count(pts);
-                        path(
-                            d,
-                            vertex_prefix(&q, n),
-                            true,
-                            ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
-                                | ((38u8 as u32) << 16)),
-                            (if pass != 0 {
-                                ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
-                                    | ((255u8 as u32) << 16))
-                            } else {
-                                ((((228u8 as i32) | (((224u8 as u16) as i32) << 8)) as u32)
-                                    | ((214u8 as u32) << 16))
-                            }),
-                            1,
-                        );
-                        let foot: *mut Json = get(o, c"footing".as_ptr().cast_mut());
-                        if pass == 0
-                            && !foot.is_null()
-                            && (visible(p, c"footings".as_ptr().cast_mut(), false) as i32) != 0
-                        {
-                            let mut edge = vec![V::default(); q.len()];
-                            if offset_outline(
-                                &q,
-                                num(foot, c"width".as_ptr().cast_mut())
-                                    - num(foot, c"offset".as_ptr().cast_mut()),
-                                &mut edge,
-                            ) {
-                                path(
-                                    d,
-                                    vertex_prefix(&edge, n),
-                                    true,
-                                    ((((137u8 as i32) | (((132u8 as u16) as i32) << 8)) as u32)
-                                        | ((122u8 as u32) << 16)),
-                                    4294967295u32,
-                                    1,
-                                );
-                            }
-                            if num(foot, c"offset".as_ptr().cast_mut()) != 0.0
-                                && (offset_outline(
-                                    &q,
-                                    -num(foot, c"offset".as_ptr().cast_mut()),
-                                    &mut edge,
-                                ) as i32)
-                                    != 0
-                            {
-                                path(
-                                    d,
-                                    vertex_prefix(&edge, n),
-                                    true,
-                                    ((((137u8 as i32) | (((132u8 as u16) as i32) << 8)) as u32)
-                                        | ((122u8 as u32) << 16)),
-                                    4294967295u32,
-                                    1,
-                                );
-                            }
-                        }
-                    }
-                    i += 1;
+                continue;
+            }
+            emit(Owner(slab));
+            let q: Vec<_> = pts.children().map(PlanRef::xy).collect();
+            emit(Outline(
+                &q,
+                0x262a2b,
+                if hole { 0xffffff } else { 0xd6e0e4 },
+            ));
+            let foot = slab.field(c"footing");
+            if !hole && !foot.is_null() && show_footings {
+                let mut edge = vec![V::default(); q.len()];
+                let offset = foot.num(c"offset");
+                if offset_outline(&q, foot.num(c"width") - offset, &mut edge) {
+                    emit(Outline(&edge, 0x7a8489, u32::MAX));
+                }
+                if offset != 0. && offset_outline(&q, -offset, &mut edge) {
+                    emit(Outline(&edge, 0x7a8489, u32::MAX));
                 }
             }
-            pass += 1;
         }
     }
-    {
-        let mut i: i32 = 0;
-        'cycle8: while i < count(piers) {
-            {
-                let o: *mut Json = at(piers, i);
-                if !here(o) || !object_visible(p, o, c"footings".as_ptr().cast_mut(), false) {
-                    {
-                        i += 1;
-                        continue 'cycle8;
-                    }
-                }
-                let outline = PierOutline::read(PlanRef::from_raw(o));
-                owner(d, o);
-                path(
-                    d,
-                    outline.points(),
-                    true,
-                    ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
-                        | ((38u8 as u32) << 16)),
-                    ((((228u8 as i32) | (((224u8 as u16) as i32) << 8)) as u32)
-                        | ((214u8 as u32) << 16)),
-                    1,
-                );
+    for pier in drawing.field(c"piers").children() {
+        if here(pier) && item_visible(drawing, c"piers", pier, c"footings", false) {
+            emit(Owner(pier));
+            emit(Outline(
+                PierOutline::read(pier).points(),
+                0x262a2b,
+                0xd6e0e4,
+            ));
+        }
+    }
+    emit(Owner(PlanRef::empty()));
+}
+
+/// # Safety
+/// The editor supplies a live draw target, plan and face graph for this pass.
+/// Drawing callbacks may not change the plan or keep borrowed outlines.
+unsafe fn foundation_plan(d: *mut Draw) {
+    let (drawing, library, graph) = unsafe {
+        (
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(scene_library().data),
+            FaceView::from_raw(app().faces.as_ptr()),
+        )
+    };
+    let level = drawing.field(c"levels").at(app().level.get());
+    // SAFETY: owner nodes are from the plan. All points are consumed
+    // synchronously, including those backed by stack storage.
+    foundation_marks(drawing, level, library, graph, |mark| unsafe {
+        match mark {
+            FoundationMark::Owner(item) => owner(d, item.as_ptr().cast_mut()),
+            FoundationMark::Outline(points, ink, fill) => path(d, points, true, ink, fill, 1),
+            FoundationMark::Beam(a, b) => {
+                segment(d, a, b, 0x5b7890, px(clamp(4.5 * tool_zoom(), 1., 256.)))
             }
-            i += 1;
         }
-    }
-    owner(d, null_mut::<Json>());
+    });
 }
 
 unsafe fn arrow_head(d: *mut Draw, tip: V, dir: V, size: f64, ink: u32) {

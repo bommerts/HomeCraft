@@ -2078,20 +2078,29 @@ pub unsafe extern "C" fn monolithic_slab(p: *mut Json, ring: *mut Json) -> *mut 
     unsafe { foundation_slab(PlanRef::from_raw(p), PlanRef::from_raw(ring)) }.into_raw()
 }
 
-pub(crate) fn concrete_volume(plan: PlanRef<'_>, slab: PlanRef<'_>) -> f64 {
+#[derive(Default)]
+pub(crate) struct SlabMeasures {
+    pub(crate) area: f64,
+    pub(crate) volume: f64,
+}
+
+pub(crate) fn slab_measures(plan: PlanRef<'_>, slab: PlanRef<'_>) -> SlabMeasures {
     let pts = slab.field(c"pts");
     if slab.flag(c"hole") || !(3..=2048).contains(&pts.count()) {
-        return 0.;
+        return SlabMeasures::default();
     }
     let footing = slab.field(c"footing");
     let thickness = slab.number(c"thickness", 4.);
     let depth = footing.num(c"depth") - thickness;
     let width = footing.num(c"width");
-    let mut volume = thickness * cut_area(pts, slab_holes(plan, slab).view());
-    if depth <= 0. || width <= 0. {
-        return volume;
-    }
     let points = ring_points(pts);
+    let area = SheetProfile::new(&points)
+        .openings(slab_openings(plan, slab))
+        .area();
+    let mut volume = thickness * area;
+    if depth <= 0. || width <= 0. {
+        return SlabMeasures { area, volume };
+    }
     let offset = footing.num(c"offset");
     let mut outer = vec![V::default(); points.len()];
     let mut inner = vec![V::default(); points.len()];
@@ -2112,14 +2121,14 @@ pub(crate) fn concrete_volume(plan: PlanRef<'_>, slab: PlanRef<'_>) -> f64 {
             volume += dist(a, b) * run * rise * 0.5;
         }
     }
-    volume
+    SlabMeasures { area, volume }
 }
 
 /// # Safety
 /// Both nodes are readable for this calculation.
 #[no_mangle]
 pub unsafe extern "C" fn slab_volume(p: *mut Json, slab: *mut Json) -> f64 {
-    unsafe { concrete_volume(PlanRef::from_raw(p), PlanRef::from_raw(slab)) }
+    unsafe { slab_measures(PlanRef::from_raw(p), PlanRef::from_raw(slab)) }.volume
 }
 
 unsafe extern "C" fn place_slab(points: *mut Json) {
@@ -3031,7 +3040,7 @@ mod support_tests {
         assert_eq!(counts, [2041, 3]);
         let cut = plan.field(c"slabs").at(1);
         assert_eq!(slab_openings(plan, cut).count(), 0);
-        assert_eq!(concrete_volume(plan, cut), 0.);
+        assert_eq!(slab_measures(plan, cut).volume, 0.);
     }
 
     #[test]
