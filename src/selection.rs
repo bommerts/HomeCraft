@@ -1287,7 +1287,10 @@ pub unsafe extern "C" fn edit_click(p: V) -> bool {
             && !get(o, c"a".as_ptr().cast_mut()).is_null()
             && get(o, c"n".as_ptr().cast_mut()).is_null()
         {
-            ok = split_wall(plan(), o, p);
+            // SAFETY: the split runs synchronously against the current drawing.
+            let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+            let index = drawing.view().field(c"walls").child_index(o);
+            ok = index.is_some_and(|i| cut_wall(&mut drawing, i, p));
         } else {
             if !split_path_at(PlanEdit::from_raw(o), p) {
                 return true;

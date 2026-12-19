@@ -433,6 +433,18 @@ fn split_references(
     });
 }
 
+pub(crate) fn split_wall_anchors(plan: &mut PlanEdit<'_>, left: i32, right: i32, cut: f64) {
+    let walls = plan.view().field(c"walls");
+    let a = walls.at(left);
+    let b = walls.at(right);
+    if a.is_null() || b.is_null() || left == right {
+        return;
+    }
+    let source = WallReference::read(a);
+    let target = b.id().to_owned();
+    split_references(plan, source, &target, cut);
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn dim_split(p: *mut Json, left: *mut Json, right: *mut Json, cut: f64) {
     let left = WallReference::read(PlanRef::from_raw(left));

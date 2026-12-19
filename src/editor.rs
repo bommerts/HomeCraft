@@ -3542,7 +3542,10 @@ pub unsafe extern "C" fn place_at(pos: V) {
     }
     if t == BREAK_TOOL {
         if !w.is_null() && !item_locked(w) {
-            changed(split_wall(p, w, pos));
+            // SAFETY: the hit is an identity. No drawing borrow crosses changed().
+            let mut drawing = unsafe { PlanEdit::from_raw(p) };
+            let index = drawing.view().field(c"walls").child_index(w);
+            changed(index.is_some_and(|i| cut_wall(&mut drawing, i, pos)));
         }
         return;
     }

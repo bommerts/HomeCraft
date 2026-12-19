@@ -2086,145 +2086,159 @@ pub unsafe extern "C" fn copy_finishes(p: *mut Json, o: *mut Json, to: *mut Json
     );
 }
 
-unsafe fn split_finishes(p: *mut Json, w: *mut Json, r: *mut Json, at0: f64, length0: f64) {
-    if !has_paint(p, w) {
+/// Copy the row into a new entity. Keep the original order of its
+/// properties, but assign a new identity and a separate layer binding.
+fn copy_entity(plan: &mut PlanEdit<'_>, group: &CStr, index: i32) -> Option<i32> {
+    let rows = plan.view().field(group);
+    let source = rows.at(index);
+    if source.kind() != OBJECT {
+        return None;
+    }
+    let layer = assigned_layer(plan.view(), group, source, None).map(CStr::to_owned);
+    let next = rows.count();
+    let mut fields = source.duplicate()?;
+    fields.edit().unset(c"id");
+    let mut dest = plan.append_entity(group, None);
+    if dest.view().is_null() {
+        return None;
+    }
+    dest.merge(fields);
+    if let Some(layer) = layer {
+        set_row_layer(plan, group, next, Some(&layer));
+    }
+    Some(next)
+}
+
+fn split_regions(plan: &mut PlanEdit<'_>, left: &CStr, right: &CStr, cut: f64, length: f64) {
+    // Descending order keeps the starting range fixed as new regions appear.
+    for i in (0..plan.view().field(c"wallRegions").count()).rev() {
+        let row = plan.view().field(c"wallRegions").at(i);
+        if !row.is(c"wallId", left) {
+            continue;
+        }
+        let from = if row.flag(c"full") && !row.has(c"from") {
+            0.
+        } else {
+            row.num(c"s0")
+        };
+        let to = if row.flag(c"full") && !row.has(c"to") {
+            length
+        } else {
+            row.num(c"s1")
+        };
+        if to <= cut {
+            continue;
+        }
+        let next = if from < cut {
+            let old = row.id().to_owned();
+            let Some(j) = copy_entity(plan, c"wallRegions", i) else {
+                continue;
+            };
+            let mut regions = plan.field(c"wallRegions");
+            let mut first = regions.at(i);
+            first.set_number(c"s1", cut);
+            first.unset(c"to");
+            let mut second = regions.at(j);
+            second.unset(c"from");
+            let new = second.view().id().to_owned();
+            copy_paint(plan.field(c"materials"), &old, &new);
+            j
+        } else {
+            i
+        };
+        let mut regions = plan.field(c"wallRegions");
+        let mut row = regions.at(next);
+        row.set_number(c"s0", fmax(0., from - cut));
+        row.set_number(c"s1", to - cut);
+        row.set_text(c"wallId", right);
+    }
+}
+
+fn room_on_side(
+    faces: &DetectedFaces,
+    tags: PlanRef,
+    wall: PlanRef,
+    left: bool,
+    room: &[u8],
+) -> bool {
+    faces
+        .edges()
+        .iter()
+        .filter(|edge| edge.wall == wall.as_ptr().cast_mut())
+        .any(|edge| {
+            let n = if left { edge.left } else { edge.right };
+            if n < 0 {
+                return room == b"outside";
+            }
+            faces
+                .rooms()
+                .get(n as usize)
+                .is_some_and(|found| tags.resolve_child(found.tag).id().to_bytes() == room)
+        })
+}
+
+/// A room override becomes the ordinary side finish if just one room
+/// remains. Keep per-room overrides when several rooms still share it.
+fn split_side_finishes(plan: &mut PlanEdit<'_>, faces: &DetectedFaces, index: i32) {
+    let drawing = plan.view();
+    let wall = drawing.field(c"walls").at(index);
+    let owner = wall.id().to_owned();
+    let identity = wall.as_ptr().cast_mut();
+    for i in (0..drawing.field(c"materials").count()).rev() {
+        let drawing = plan.view();
+        let entry = drawing.field(c"materials").at(i);
+        let Some(slot) = entry
+            .key()
+            .and_then(|k| slot_of(k.to_bytes(), owner.to_bytes()))
+        else {
+            continue;
+        };
+        let (left, room) = if let Some(name) = slot.strip_prefix(b"left@") {
+            (true, name)
+        } else if let Some(name) = slot.strip_prefix(b"right@") {
+            (false, name)
+        } else {
+            continue;
+        };
+        let present = room_on_side(
+            faces,
+            drawing.field(c"roomTags"),
+            drawing.field(c"walls").at(index),
+            left,
+            room,
+        );
+        if present && several_rooms(faces.edges(), identity, left) {
+            continue;
+        }
+        let value = entry.as_text().to_owned();
+        let mut materials = plan.field(c"materials");
+        if present {
+            let side: &[u8] = if left { b"left" } else { b"right" };
+            let mut key = [owner.to_bytes(), b":", side].concat();
+            key.truncate(KEY_BYTES - 1);
+            materials.set_text(&c_text(key), &value);
+        }
+        materials.remove(i);
+    }
+}
+
+fn split_finishes(plan: &mut PlanEdit<'_>, first: i32, second: i32, cut: f64, length: f64) {
+    let drawing = plan.view();
+    let left = drawing.field(c"walls").at(first);
+    if !painted_wall(drawing, left) {
         return;
     }
-    copy_finishes(p, w, r);
-    let regions: *mut Json = get(p, c"wallRegions".as_ptr().cast_mut());
-    {
-        let mut i: i32 = count(regions) - 1;
-        'cycle1: while i >= 0 {
-            {
-                let o: *mut Json = at(regions, i);
-                if !is(o, c"wallId".as_ptr().cast_mut(), id(w)) {
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
-                }
-                let from: f64 = if (flag(o, c"full".as_ptr().cast_mut()) as i32) != 0
-                    && get(o, c"from".as_ptr().cast_mut()).is_null()
-                {
-                    0.0f64
-                } else {
-                    num(o, c"s0".as_ptr().cast_mut())
-                };
-                let to: f64 = if (flag(o, c"full".as_ptr().cast_mut()) as i32) != 0
-                    && get(o, c"to".as_ptr().cast_mut()).is_null()
-                {
-                    length0
-                } else {
-                    num(o, c"s1".as_ptr().cast_mut())
-                };
-                if to <= at0 {
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut next: *mut Json = o;
-                if from < at0 {
-                    next = create(p, c"wallRegions".as_ptr().cast_mut(), null_mut::<i8>());
-                    copy_fields(next, o);
-                    let layer: *mut i8 = object_layer(p, o, null_mut::<i8>());
-                    if !layer.is_null() {
-                        set_object_layer(p, next, layer);
-                    }
-                    setnum(o, c"s1".as_ptr().cast_mut(), at0);
-                    unset(o, c"to".as_ptr().cast_mut());
-                    unset(next, c"from".as_ptr().cast_mut());
-                    copy_finishes(p, o, next);
-                }
-                setnum(next, c"s0".as_ptr().cast_mut(), fmax(0.0f64, from - at0));
-                setnum(next, c"s1".as_ptr().cast_mut(), to - at0);
-                setstr(next, c"wallId".as_ptr().cast_mut(), id(r));
-            }
-            i -= 1;
+    let level = left.text(c"levelId").to_owned();
+    let a = left.id().to_owned();
+    let b = drawing.field(c"walls").at(second).id().to_owned();
+    copy_paint(plan.field(c"materials"), &a, &b);
+    split_regions(plan, &a, &b, cut, length);
+    let faces = DetectedFaces::new(plan.view(), &level);
+    if !faces.limited() {
+        for index in [first, second] {
+            split_side_finishes(plan, &faces, index);
         }
     }
-    let mut f: Faces = detect(p, text(w, c"levelId".as_ptr().cast_mut()));
-    let list: *mut Json = get(p, c"materials".as_ptr().cast_mut());
-    let mut sides: [*mut Json; 2] = [w, r];
-    if !f.limited {
-        {
-            let mut k: i32 = 0;
-            while k < 2 {
-                {
-                    let wall0: *mut Json = sides[k as usize];
-                    {
-                        let mut i: i32 = count(list) - 1;
-                        'cycle3: while i >= 0 {
-                            {
-                                let entry: *mut Json = at(list, i);
-                                let slot: *mut i8 = owner_slot(entry, wall0);
-                                if slot.is_null()
-                                    || (strncmp(slot, c"left@".as_ptr().cast_mut(), 5usize) != 0
-                                        && strncmp(slot, c"right@".as_ptr().cast_mut(), 6usize)
-                                            != 0)
-                                {
-                                    {
-                                        i -= 1;
-                                        continue 'cycle3;
-                                    }
-                                }
-                                let left: bool = (*slot.offset(0isize) as i32) == 108;
-                                let mut present: bool = false;
-                                let room: *mut i8 = strchr(slot, 64).offset(1isize);
-                                {
-                                    let mut j: i32 = 0;
-                                    'cycle4: while j < f.edges {
-                                        {
-                                            let e: Stretch = *f.edge.offset(j as isize);
-                                            if e.wall != wall0 {
-                                                {
-                                                    j += 1;
-                                                    continue 'cycle4;
-                                                }
-                                            }
-                                            let n: i32 =
-                                                if (left as i32) != 0 { e.left } else { e.right };
-                                            if (strcmp(
-                                                room,
-                                                (if n < 0 {
-                                                    c"outside".as_ptr().cast_mut()
-                                                } else {
-                                                    id((*f.room.offset(n as isize)).tag)
-                                                }),
-                                            ) == 0)
-                                            {
-                                                present = true;
-                                                break 'cycle4;
-                                            }
-                                        }
-                                        j += 1;
-                                    }
-                                }
-                                if (present as i32) != 0
-                                    && (shared_side(&raw mut f, wall0, left) as i32) != 0
-                                {
-                                    {
-                                        i -= 1;
-                                        continue 'cycle3;
-                                    }
-                                }
-                                if present {
-                                    let side: &[u8] = if left { b"left" } else { b"right" };
-                                    let mut key = [c_bytes(id(wall0)), b":", side].concat();
-                                    key.truncate(KEY_BYTES - 1);
-                                    setstr(list, c_text(key).as_ptr().cast_mut(), str(entry));
-                                }
-                                remove_at(list, i);
-                            }
-                            i -= 1;
-                        }
-                    }
-                }
-                k += 1;
-            }
-        }
-    }
-    free_faces(&raw mut f);
 }
 
 /// The finish slot on the other side of a wall, keeping any room suffix.
@@ -2514,83 +2528,74 @@ unsafe fn copy_fields(dest: *mut Json, source: *mut Json) {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn split_wall(p: *mut Json, w: *mut Json, mut pos: V) -> bool {
-    let a: V = pt(w, c"a".as_ptr().cast_mut());
-    let b: V = pt(w, c"b".as_ptr().cast_mut());
-    pos = closest(pos, a, b);
-    let s: f64 = dist(a, pos);
-    if s < 1.0f64 || dist(b, pos) < 1.0f64 {
+/// Split only a current row in the drawing. Adding the second wall may
+/// grow the array. Reopen each half by slot whenever it needs editing.
+pub(crate) fn cut_wall(plan: &mut PlanEdit<'_>, index: i32, pos: V) -> bool {
+    let drawing = plan.view();
+    let wall = drawing.field(c"walls").at(index);
+    if wall.kind() != OBJECT {
         return false;
     }
-    let ops: *mut Json = get(p, c"openings".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(ops) {
-            {
-                let o: *mut Json = at(ops, i);
-                if ((is(o, c"wallId".as_ptr().cast_mut(), id(w)) as i32) != 0
-                    && fabs(num(o, c"offset".as_ptr().cast_mut()) - s)
-                        < num(o, c"width".as_ptr().cast_mut()) / 2.0f64 + 1.0f64)
-                {
-                    return false;
-                }
-            }
-            i += 1;
+    let a = wall.point(c"a");
+    let b = wall.point(c"b");
+    let pos = closest(pos, a, b);
+    let cut = dist(a, pos);
+    let tail = dist(b, pos);
+    if cut < 1. || tail < 1. || !cut.is_finite() || !tail.is_finite() {
+        return false;
+    }
+    if drawing.field(c"openings").children().any(|o| {
+        o.is(c"wallId", wall.id()) && (o.num(c"offset") - cut).abs() < o.num(c"width") / 2. + 1.
+    }) {
+        return false;
+    }
+    let old = wall.id().to_owned();
+    let top = wall.has(c"heightB").then(|| wall_height_at(wall, cut));
+    let Some(next) = copy_entity(plan, c"walls", index) else {
+        return false;
+    };
+    let mut walls = plan.field(c"walls");
+    let mut right = walls.at(next);
+    right.unset(c"ifcGuid");
+    let new = right.view().id().to_owned();
+    if let Some(top) = top {
+        walls.at(index).set_number(c"heightB", top);
+        walls.at(next).set_number(c"height", top);
+    }
+    walls.at(index).set_point(c"b", pos);
+    walls.at(next).set_point(c"a", pos);
+    split_finishes(plan, index, next, cut, dist(a, b));
+    split_wall_anchors(plan, index, next, cut);
+    transfer_wall_frame(plan, index, next, true);
+    let mut trim = plan.field(c"cornerTrims");
+    for i in 0..trim.view().count() {
+        let mut row = trim.at(i);
+        if row.view().is(c"wallId", &old) && row.view().is(c"end", c"b") {
+            row.set_text(c"wallId", &new);
         }
     }
-    let r: *mut Json = create(p, c"walls".as_ptr().cast_mut(), null_mut::<i8>());
-    copy_fields(r, w);
-    unset(r, c"ifcGuid".as_ptr().cast_mut());
-    let layer: *mut i8 = object_layer(p, w, null_mut::<i8>());
-    if !layer.is_null() {
-        set_object_layer(p, r, layer);
-    }
-    if !get(w, c"heightB".as_ptr().cast_mut()).is_null() {
-        let top: f64 = wall_top(w, s);
-        setnum(w, c"heightB".as_ptr().cast_mut(), top);
-        setnum(r, c"height".as_ptr().cast_mut(), top);
-    }
-    setpt(w, c"b".as_ptr().cast_mut(), pos);
-    setpt(r, c"a".as_ptr().cast_mut(), pos);
-    split_finishes(p, w, r, s, dist(a, b));
-    dim_split(p, w, r, s);
-    frame_transfer(p, w, r, true);
-    let trim: *mut Json = get(p, c"cornerTrims".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(trim) {
-            {
-                let t: *mut Json = at(trim, i);
-                if (is(t, c"wallId".as_ptr().cast_mut(), id(w)) as i32) != 0
-                    && (is(t, c"end".as_ptr().cast_mut(), c"b".as_ptr().cast_mut()) as i32) != 0
-                {
-                    setstr(t, c"wallId".as_ptr().cast_mut(), id(r));
-                }
-            }
-            i += 1;
+    let mut openings = plan.field(c"openings");
+    for i in 0..openings.view().count() {
+        let mut row = openings.at(i);
+        let offset = row.view().num(c"offset");
+        if row.view().is(c"wallId", &old) && offset > cut {
+            row.set_text(c"wallId", &new);
+            row.set_number(c"offset", offset - cut);
         }
     }
-    {
-        let mut i: i32 = 0;
-        while i < count(ops) {
-            {
-                let o: *mut Json = at(ops, i);
-                if (is(o, c"wallId".as_ptr().cast_mut(), id(w)) as i32) != 0
-                    && num(o, c"offset".as_ptr().cast_mut()) > s
-                {
-                    setstr(o, c"wallId".as_ptr().cast_mut(), id(r));
-                    setnum(
-                        o,
-                        c"offset".as_ptr().cast_mut(),
-                        num(o, c"offset".as_ptr().cast_mut()) - s,
-                    );
-                }
-            }
-            i += 1;
-        }
-    }
-    return true;
+    true
+}
+
+/// # Safety
+/// The caller lends the plan exclusively. The candidate is only an
+/// identity and is never dereferenced before membership is checked.
+#[no_mangle]
+pub unsafe extern "C" fn split_wall(p: *mut Json, w: *mut Json, pos: V) -> bool {
+    let mut plan = unsafe { PlanEdit::from_raw(p) };
+    let Some(index) = plan.view().field(c"walls").child_index(w) else {
+        return false;
+    };
+    cut_wall(&mut plan, index, pos)
 }
 
 /* Move all references before disposing of a duplicate or joining two runs.
@@ -5117,6 +5122,73 @@ mod tests {
         assert_eq!(object_size([usize::MAX].into_iter()), None);
         let empty = unsafe { assemble_fields(&[], &[]) }.unwrap();
         assert_eq!(empty.as_bytes(), b"{}");
+    }
+
+    #[test]
+    fn wall_cuts_check_membership_and_leave_drafts_and_blocked_openings_alone() {
+        let mut plan = json::Owned::from_bytes(
+            br#"{
+            "walls":[{"id":"a","a":{"x":0,"y":0},"b":{"x":100,"y":0}}],
+            "openings":[{"wallId":"a","offset":50,"width":24}]
+        }"#,
+        )
+        .unwrap();
+        let mut detached = plan.view().field(c"walls").at(0).duplicate().unwrap();
+        let before = plan.view().stamp(0);
+        let copy = detached.view().stamp(0);
+        // SAFETY: both trees are live and independent. A draft is not a wall in this drawing.
+        assert!(!unsafe { split_wall(plan.as_mut_ptr(), detached.as_mut_ptr(), v(20., 0.)) });
+        for (i, p) in [
+            (-1, v(25., 0.)),
+            (1, v(25., 0.)),
+            (0, v(60., 1.)),
+            (0, v(100., 20.)),
+            (0, v(f64::NAN, 0.)),
+        ] {
+            assert!(!cut_wall(&mut plan.edit(), i, p));
+        }
+        assert_eq!(plan.view().stamp(0), before);
+        assert_eq!(detached.view().stamp(0), copy);
+    }
+
+    #[test]
+    fn split_keeps_slope_materials_and_end_references_with_their_half() {
+        let mut plan=json::Owned::from_bytes(br#"{
+            "walls":[{"id":"w","levelId":"L","height":100,"heightB":140,"a":{"x":0,"y":0},"b":{"x":200,"y":0},"ifcGuid":"keep","retainFraming":true}],
+            "objectLayers":{"wall:w":"custom"},
+            "materials":{"w:left@outside":"blue","w:right@old":"red","r:body":"green"},
+            "openings":[{"wallId":"w","offset":160,"width":24}],
+            "wallRegions":[{"id":"r","wallId":"w","s0":25,"s1":120}],
+            "cornerTrims":[{"wallId":"w","end":"a"},{"wallId":"w","end":"b"}]
+        }"#).unwrap();
+        assert!(cut_wall(&mut plan.edit(), 0, v(50., 5.)));
+        let p = plan.view();
+        let a = p.field(c"walls").at(0);
+        let b = p.field(c"walls").at(1);
+        assert_eq!(a.text(c"ifcGuid"), c"keep");
+        assert!(!b.has(c"ifcGuid") && b.flag(c"retainFraming"));
+        assert_eq!(a.num(c"heightB"), 110.);
+        assert_eq!(b.num(c"height"), 110.);
+        assert_eq!(b.num(c"heightB"), 140.);
+        assert_eq!(assigned_layer(p, c"walls", b, None), Some(c"custom"));
+        assert!(p.field(c"cornerTrims").at(0).is(c"wallId", a.id()));
+        assert!(p.field(c"cornerTrims").at(1).is(c"wallId", b.id()));
+        let op = p.field(c"openings").at(0);
+        assert!(op.is(c"wallId", b.id()));
+        assert_eq!(op.num(c"offset"), 110.);
+        let regions = p.field(c"wallRegions");
+        assert_eq!(regions.at(0).num(c"s1"), 50.);
+        assert_eq!(regions.at(1).num(c"s0"), 0.);
+        assert_eq!(regions.at(1).num(c"s1"), 70.);
+        assert!(regions.at(1).is(c"wallId", b.id()));
+        let paint = p.field(c"materials");
+        assert_eq!(paint.count(), 4);
+        for wall in [a, b] {
+            let key = binding_key(&[wall.id().to_bytes(), b":left"]).unwrap();
+            assert_eq!(paint.text(&key), c"blue");
+        }
+        let key = binding_key(&[regions.at(1).id().to_bytes(), b":body"]).unwrap();
+        assert_eq!(paint.text(&key), c"green");
     }
 
     #[test]

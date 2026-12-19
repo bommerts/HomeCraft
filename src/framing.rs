@@ -1164,6 +1164,17 @@ impl WallTransfer {
     }
 }
 
+pub(crate) fn transfer_wall_frame(plan: &mut PlanEdit<'_>, from: i32, to: i32, split: bool) {
+    let walls = plan.view().field(c"walls");
+    let Some(transfer) = WallTransfer::read(walls.at(from), walls.at(to), split) else {
+        return;
+    };
+    transfer.apply(plan.field(c"framingMembers"));
+    if transfer.retain {
+        plan.field(c"walls").at(to).set_flag(c"retainFraming", true);
+    }
+}
+
 /// # Safety
 /// The walls and plan are live. Members and the destination wall are
 /// editable in sequence. The destination may be a wall in the plan.
