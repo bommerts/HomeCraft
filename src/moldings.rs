@@ -1905,32 +1905,21 @@ pub unsafe extern "C" fn replace_moldings(
     n
 }
 
-unsafe fn profile_rows(none: bool) -> *mut Json {
-    let out: *mut Json = node(ARRAY);
-    let profiles: *mut Json = get(trim_data(scene_library()), c"profiles".as_ptr().cast_mut());
+fn profile_rows(library: PlanRef, none: bool) -> json::Owned {
+    let profiles = library.field(c"trim").field(c"profiles");
+    let mut rows = json::Owned::empty_array();
     if none {
-        setstr(
-            list_row(out, c"None".as_ptr().cast_mut(), null_mut::<i8>()),
-            c"id".as_ptr().cast_mut(),
-            c"none".as_ptr().cast_mut(),
-        );
+        rows.edit().append_owned(named_choice(c"none", c"None"));
     }
-    {
-        let mut i: i32 = 0;
-        while i < count(profiles) {
-            {
-                let pr: *mut Json = at(profiles, i);
-                let row: *mut Json = list_row(
-                    out,
-                    text(pr, c"label".as_ptr().cast_mut()),
-                    text(pr, c"folder".as_ptr().cast_mut()),
-                );
-                setstr(row, c"id".as_ptr().cast_mut(), id(pr));
-            }
-            i += 1;
-        }
+    for i in 0..profiles.count() {
+        let profile = profiles.at(i);
+        let mut output = rows.edit();
+        let mut row = output.append_object();
+        row.set_text(c"label", profile.text(c"label"));
+        row.set_text(c"hint", profile.text(c"folder"));
+        row.set_text(c"id", profile.id());
     }
-    return out;
+    rows
 }
 
 #[derive(Clone, Copy)]
@@ -2327,274 +2316,259 @@ unsafe fn pick_profile(owner: *mut c_void, key: Option<CString>) -> Option<json:
     Some(choice)
 }
 
+struct TrimDefaults {
+    draft: json::Owned,
+    fields: InspectorFields,
+    stamp: u64,
+}
+
+impl TrimDefaults {
+    fn stamp(drawing: PlanRef) -> u64 {
+        let settings = drawing.settings();
+        [c"moldings", c"cornerBoards", c"quoins"]
+            .into_iter()
+            .fold(0, |seed, key| settings.field(key).stamp(seed))
+    }
+
+    fn prepare(library: PlanRef, catalog: PlanRef, drawing: PlanRef) -> Self {
+        let mut draft = molding_defaults(library, drawing);
+        let trim = library.field(c"trim");
+        for (name, source, overrides) in [
+            (c"boards", c"board", c"cornerBoards"),
+            (c"quoins", c"quoin", c"quoins"),
+        ] {
+            draft.edit().copy_value(name, trim.field(source));
+            draft
+                .edit()
+                .field(name)
+                .merge_from(drawing.settings().field(overrides));
+        }
+        let profiles = InspectorChoices::new(profile_rows(library, true));
+        let materials = finish_picker(library, catalog, drawing);
+        let mut fields = InspectorFields::default();
+        fields
+            .add(
+                wide_str!("Moldings"),
+                c"baseProfile",
+                wide_str!("Base profile"),
+                CHOICE,
+            )
+            .shared_items(&profiles);
+        fields
+            .add(
+                wide_str!("Moldings"),
+                c"baseHeight",
+                wide_str!("Base height"),
+                POSITIVE,
+            )
+            .range(5.25, 0.01, 120.);
+        fields
+            .add(
+                wide_str!("Moldings"),
+                c"baseWidth",
+                wide_str!("Base projection (0 = profile)"),
+                DISTANCE,
+            )
+            .range(0., 0., 48.);
+        fields
+            .add(
+                wide_str!("Moldings"),
+                c"crownProfile",
+                wide_str!("Crown profile"),
+                CHOICE,
+            )
+            .shared_items(&profiles);
+        fields
+            .add(
+                wide_str!("Moldings"),
+                c"crownHeight",
+                wide_str!("Crown height"),
+                POSITIVE,
+            )
+            .range(5.25, 0.01, 120.);
+        fields
+            .add(
+                wide_str!("Moldings"),
+                c"crownIn",
+                wide_str!("Crown in"),
+                CHOICE,
+            )
+            .options(c"none=None|formal=Formal rooms|all=All finished rooms");
+        fields
+            .add(
+                wide_str!("Moldings"),
+                c"chairRailProfile",
+                wide_str!("Chair rail profile"),
+                CHOICE,
+            )
+            .shared_items(&profiles);
+        fields
+            .add(
+                wide_str!("Moldings"),
+                c"chairRailHeight",
+                wide_str!("Chair rail above floor"),
+                DISTANCE,
+            )
+            .range(34., 0., 200.);
+        fields
+            .add(
+                wide_str!("Moldings"),
+                c"chairRailIn",
+                wide_str!("Chair rails in"),
+                CHOICE,
+            )
+            .options(c"none=None|dining=Dining rooms|formal=Formal rooms");
+        fields
+            .add(
+                wide_str!("Finish"),
+                c"material",
+                wide_str!("Default material"),
+                CHOICE,
+            )
+            .shared_items(&materials);
+        fields
+            .add(
+                wide_str!("Corner boards"),
+                c"boards.width",
+                wide_str!("Width"),
+                POSITIVE,
+            )
+            .range(3.5, 0.5, 48.);
+        fields
+            .add(
+                wide_str!("Corner boards"),
+                c"boards.thickness",
+                wide_str!("Thickness"),
+                POSITIVE,
+            )
+            .range(0.75, 0.05, 12.);
+        fields.add(
+            wide_str!("Corner boards"),
+            c"boards.insideCorners",
+            wide_str!("Include inside corners"),
+            CHECK_BOX,
+        );
+        fields
+            .add(
+                wide_str!("Quoins"),
+                c"quoins.width",
+                wide_str!("Width"),
+                POSITIVE,
+            )
+            .range(12., 1., 96.);
+        fields
+            .add(
+                wide_str!("Quoins"),
+                c"quoins.thickness",
+                wide_str!("Thickness"),
+                POSITIVE,
+            )
+            .range(1., 0.05, 24.);
+        fields
+            .add(
+                wide_str!("Quoins"),
+                c"quoins.blockHeight",
+                wide_str!("Block height"),
+                POSITIVE,
+            )
+            .range(8., 0.5, 120.);
+        fields
+            .add(
+                wide_str!("Quoins"),
+                c"quoins.gap",
+                wide_str!("Spacing"),
+                DISTANCE,
+            )
+            .range(1., 0., 120.);
+        fields
+            .add(
+                wide_str!("Quoins"),
+                c"quoins.style",
+                wide_str!("Style"),
+                CHOICE,
+            )
+            .options(c"uniform=Uniform|staggered=Staggered|mirrored=Mirrored");
+        fields.add(
+            wide_str!("Quoins"),
+            c"quoins.swap",
+            wide_str!("Swap sides"),
+            CHECK_BOX,
+        );
+        fields.add(
+            wide_str!("Quoins"),
+            c"quoins.insideCorners",
+            wide_str!("Include inside corners"),
+            CHECK_BOX,
+        );
+        Self {
+            draft,
+            fields,
+            stamp: Self::stamp(drawing),
+        }
+    }
+
+    fn apply(mut self, library: PlanRef, catalog: PlanRef, mut drawing: PlanEdit) -> Option<bool> {
+        if self.stamp != Self::stamp(drawing.view()) {
+            return None;
+        }
+        let mut settings = drawing.ensure_object(c"settings");
+        for (name, key) in [(c"boards", c"cornerBoards"), (c"quoins", c"quoins")] {
+            settings.copy_value(key, self.draft.view().field(name));
+            self.draft.edit().unset(name);
+        }
+        let finish = self.draft.view().text(c"material").to_owned();
+        settings.replace(c"moldings", self.draft);
+        Some(
+            !finish.to_bytes().starts_with(b"user:")
+                || install_named_finish(drawing, library, catalog, &finish),
+        )
+    }
+}
+
+/// # Safety
+/// Called on the editor thread with an optional, terminated page title.
+/// Copy the title too, since the source may be replaced during inspection.
 #[no_mangle]
 pub unsafe extern "C" fn molding_default_page(page: *mut u16) {
-    let p: *mut Json = plan();
-    let draft = molding_defaults(
-        PlanRef::from_raw(scene_library().data),
-        PlanRef::from_raw(p),
-    )
-    .into_raw();
-    let profiles: *mut Json = profile_rows(true);
-    let materials: *mut Json = finish_choices(null_mut::<i8>(), null_mut::<i8>());
-    let base: *mut Json = get(settings(p), c"cornerBoards".as_ptr().cast_mut());
-    let quoins: *mut Json = get(settings(p), c"quoins".as_ptr().cast_mut());
-    put(
-        draft,
-        c"boards".as_ptr().cast_mut(),
-        copy(get(
-            trim_data(scene_library()),
-            c"board".as_ptr().cast_mut(),
-        )),
-    );
-    put(
-        draft,
-        c"quoins".as_ptr().cast_mut(),
-        copy(get(
-            trim_data(scene_library()),
-            c"quoin".as_ptr().cast_mut(),
-        )),
-    );
-    merge_fields(get(draft, c"boards".as_ptr().cast_mut()), base);
-    merge_fields(get(draft, c"quoins".as_ptr().cast_mut()), quoins);
-    let mut f: [Setting; 20] = [
-        Setting {
-            page: wide_ptr!("Moldings"),
-            path: c"baseProfile".as_ptr().cast_mut(),
-            label: wide_ptr!("Base profile"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: profiles,
+    let Some(mark) = DrawingMark::capture() else {
+        return;
+    };
+    let view = ViewMark::capture();
+    let mut title = unsafe { wide_units(page) }.to_vec();
+    title.push(0);
+    let mut edit = unsafe {
+        TrimDefaults::prepare(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(app().catalog.get()),
+            PlanRef::from_raw(plan()),
+        )
+    };
+    let opts = Inspector {
+        initial_page: if page.is_null() {
+            null_mut()
+        } else {
+            title.as_mut_ptr()
         },
-        Setting {
-            page: wide_ptr!("Moldings"),
-            path: c"baseHeight".as_ptr().cast_mut(),
-            label: wide_ptr!("Base height"),
-            type_: POSITIVE,
-            initial: 5.25f64,
-            min: 0.01f64,
-            max: 120.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Moldings"),
-            path: c"baseWidth".as_ptr().cast_mut(),
-            label: wide_ptr!("Base projection (0 = profile)"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 48.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Moldings"),
-            path: c"crownProfile".as_ptr().cast_mut(),
-            label: wide_ptr!("Crown profile"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: profiles,
-        },
-        Setting {
-            page: wide_ptr!("Moldings"),
-            path: c"crownHeight".as_ptr().cast_mut(),
-            label: wide_ptr!("Crown height"),
-            type_: POSITIVE,
-            initial: 5.25f64,
-            min: 0.01f64,
-            max: 120.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Moldings"),
-            path: c"crownIn".as_ptr().cast_mut(),
-            label: wide_ptr!("Crown in"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"none=None|formal=Formal rooms|all=All finished rooms"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Moldings"),
-            path: c"chairRailProfile".as_ptr().cast_mut(),
-            label: wide_ptr!("Chair rail profile"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: profiles,
-        },
-        Setting {
-            page: wide_ptr!("Moldings"),
-            path: c"chairRailHeight".as_ptr().cast_mut(),
-            label: wide_ptr!("Chair rail above floor"),
-            type_: DISTANCE,
-            initial: 34.0f64,
-            min: 0.0f64,
-            max: 200.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Moldings"),
-            path: c"chairRailIn".as_ptr().cast_mut(),
-            label: wide_ptr!("Chair rails in"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"none=None|dining=Dining rooms|formal=Formal rooms"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Finish"),
-            path: c"material".as_ptr().cast_mut(),
-            label: wide_ptr!("Default material"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: materials,
-        },
-        Setting {
-            page: wide_ptr!("Corner boards"),
-            path: c"boards.width".as_ptr().cast_mut(),
-            label: wide_ptr!("Width"),
-            type_: POSITIVE,
-            initial: 3.5f64,
-            min: 0.5f64,
-            max: 48.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Corner boards"),
-            path: c"boards.thickness".as_ptr().cast_mut(),
-            label: wide_ptr!("Thickness"),
-            type_: POSITIVE,
-            initial: 0.75f64,
-            min: 0.05f64,
-            max: 12.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Corner boards"),
-            path: c"boards.insideCorners".as_ptr().cast_mut(),
-            label: wide_ptr!("Include inside corners"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Quoins"),
-            path: c"quoins.width".as_ptr().cast_mut(),
-            label: wide_ptr!("Width"),
-            type_: POSITIVE,
-            initial: 12.0f64,
-            min: 1.0f64,
-            max: 96.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Quoins"),
-            path: c"quoins.thickness".as_ptr().cast_mut(),
-            label: wide_ptr!("Thickness"),
-            type_: POSITIVE,
-            initial: 1.0f64,
-            min: 0.05f64,
-            max: 24.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Quoins"),
-            path: c"quoins.blockHeight".as_ptr().cast_mut(),
-            label: wide_ptr!("Block height"),
-            type_: POSITIVE,
-            initial: 8.0f64,
-            min: 0.5f64,
-            max: 120.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Quoins"),
-            path: c"quoins.gap".as_ptr().cast_mut(),
-            label: wide_ptr!("Spacing"),
-            type_: DISTANCE,
-            initial: 1.0f64,
-            min: 0.0f64,
-            max: 120.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Quoins"),
-            path: c"quoins.style".as_ptr().cast_mut(),
-            label: wide_ptr!("Style"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"uniform=Uniform|staggered=Staggered|mirrored=Mirrored"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Quoins"),
-            path: c"quoins.swap".as_ptr().cast_mut(),
-            label: wide_ptr!("Swap sides"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Quoins"),
-            path: c"quoins.insideCorners".as_ptr().cast_mut(),
-            label: wide_ptr!("Include inside corners"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Molding Defaults"),
-        target: draft,
-        fields: &raw mut f as *mut Setting,
-        count: ((size_of::<[Setting; 20]>() / size_of::<Setting>()) as i32),
-        owner: null_mut::<c_void>(),
-        initial_page: page,
         ..Default::default()
     };
-    if inspect_settings(&raw mut ui) {
-        put(
-            settings(p),
-            c"cornerBoards".as_ptr().cast_mut(),
-            copy(get(draft, c"boards".as_ptr().cast_mut())),
-        );
-        put(
-            settings(p),
-            c"quoins".as_ptr().cast_mut(),
-            copy(get(draft, c"quoins".as_ptr().cast_mut())),
-        );
-        unset(draft, c"boards".as_ptr().cast_mut());
-        unset(draft, c"quoins".as_ptr().cast_mut());
-        put(settings(p), c"moldings".as_ptr().cast_mut(), copy(draft));
-        let m: *mut i8 = text(draft, c"material".as_ptr().cast_mut());
-        changed(
-            strncmp(m, c"user:".as_ptr().cast_mut(), 5usize) != 0
-                || (catalog_install(p, catalog_material(p, m)) as i32) != 0,
-        );
+    if !unsafe {
+        edit.fields
+            .edit_using(wide_str!("Molding Defaults"), &mut edit.draft, opts)
+    } || !mark.current()
+        || !view.current()
+    {
+        return;
     }
-    drop(draft);
-    drop(profiles);
-    release_finish_choices(materials);
+    let result = unsafe {
+        edit.apply(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(app().catalog.get()),
+            PlanEdit::from_raw(plan()),
+        )
+    };
+    if let Some(rebuild) = result {
+        unsafe { changed(rebuild) }
+    }
 }
 
 #[repr(C)]
@@ -2609,275 +2583,281 @@ struct TrimEditor {
     pub path: bool,
     pub loading: bool,
 }
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct TrimItem {
-    pub editor: *mut TrimEditor,
-    pub item: *mut Json,
-    pub type_: i32,
+// All the section previews inside an inspector use the same private
+// snapshot. The callback never follows a pointer back to the parent dialog.
+struct CourseEdit {
+    items: json::Owned,
+    index: i32,
+    covering: bool,
+    chair_offset: f64,
+    current: std::cell::Cell<i32>,
 }
+
+impl CourseEdit {
+    fn new(
+        items: PlanRef,
+        index: i32,
+        covering: bool,
+        path: bool,
+        chair_height: f64,
+    ) -> Option<Self> {
+        let item = items.at(index);
+        if item.is_null() {
+            return None;
+        }
+        Some(Self {
+            items: items.duplicate()?,
+            index,
+            covering,
+            chair_offset: if path { 0. } else { chair_height },
+            current: std::cell::Cell::new(kind_index(item)),
+        })
+    }
+
+    fn initial(&self) -> PlanRef<'_> {
+        self.items.view().at(self.index)
+    }
+
+    fn take_request(&self, mut edits: PlanEdit) -> Option<CString> {
+        if !edits.view().flag(c"_library") {
+            return None;
+        }
+        edits.unset(c"_library");
+        let source = if edits.view().has(c"profile") {
+            edits.view()
+        } else {
+            self.initial()
+        };
+        Some(source.text(c"profile").to_owned())
+    }
+
+    fn change_type(&self, mut edits: PlanEdit) -> bool {
+        let k = kind_index(if edits.view().has(c"type") {
+            edits.view()
+        } else {
+            self.initial()
+        });
+        if self.current.replace(k) == k {
+            return false;
+        }
+        edits.set_number(c"vOffset", if k == 1 { self.chair_offset } else { 0. });
+        true
+    }
+
+    fn normalize(covering: bool, mut item: PlanEdit) {
+        let keys: &[&CStr] = if covering {
+            &[c"height"]
+        } else {
+            &[c"width", c"hOffset"]
+        };
+        for &key in keys {
+            if item.view().num(key) == 0. {
+                item.unset(key);
+            }
+        }
+    }
+
+    fn fields(
+        covering: bool,
+        library: PlanRef,
+        catalog: PlanRef,
+        drawing: PlanRef,
+    ) -> InspectorFields {
+        let mut fields = InspectorFields::default();
+        if covering {
+            let rows = material_choices(library, catalog, drawing);
+            fields.add(
+                wide_str!("Wall covering"),
+                c"name",
+                wide_str!("Name"),
+                LABEL,
+            );
+            fields
+                .add(
+                    wide_str!("Wall covering"),
+                    c"material",
+                    wide_str!("Material"),
+                    CHOICE,
+                )
+                .items(rows);
+            fields
+                .add(
+                    wide_str!("Wall covering"),
+                    c"bottom",
+                    wide_str!("Bottom above floor"),
+                    DISTANCE,
+                )
+                .range(0., 0., 1200.);
+            fields
+                .add(
+                    wide_str!("Wall covering"),
+                    c"height",
+                    wide_str!("Height (0 = to ceiling)"),
+                    DISTANCE,
+                )
+                .range(0., 0., 1200.);
+            fields
+                .add(
+                    wide_str!("Wall covering"),
+                    c"toCeiling",
+                    wide_str!("Gap below ceiling"),
+                    DISTANCE,
+                )
+                .range(0., 0., 1200.);
+            fields
+                .add(
+                    wide_str!("Wall covering"),
+                    c"thickness",
+                    wide_str!("Thickness"),
+                    POSITIVE,
+                )
+                .range(0.375, 0.01, 36.);
+        } else {
+            let rows = profile_rows(library, false);
+            fields
+                .add(
+                    wide_str!("Molding"),
+                    c"profile",
+                    wide_str!("Profile"),
+                    CHOICE,
+                )
+                .items(rows);
+            fields
+                .add(wide_str!("Molding"), c"type", wide_str!("Type"), CHOICE)
+                .options(c"base=Base molding|chair=Chair rail|crown=Crown molding");
+            fields
+                .add(
+                    wide_str!("Molding"),
+                    c"height",
+                    wide_str!("Height"),
+                    POSITIVE,
+                )
+                .range(3.5, 0.01, 600.);
+            fields
+                .add(
+                    wide_str!("Molding"),
+                    c"width",
+                    wide_str!("Projection (0 = profile)"),
+                    DISTANCE,
+                )
+                .range(0., 0., 96.);
+            fields
+                .add(
+                    wide_str!("Molding"),
+                    c"vOffset",
+                    wide_str!("Vertical offset"),
+                    DISTANCE,
+                )
+                .range(0., -600., 600.);
+            fields
+                .add(
+                    wide_str!("Molding"),
+                    c"hOffset",
+                    wide_str!("Horizontal offset"),
+                    DISTANCE,
+                )
+                .range(0., -120., 120.);
+            fields
+                .add(
+                    wide_str!("Molding"),
+                    c"_library",
+                    wide_str!("Profile library"),
+                    ACTION_FIELD,
+                )
+                .options(c"Browse...");
+        }
+        fields
+    }
+
+    /// # Safety
+    /// The owner is a live editor dialog. All values crossing the modal
+    /// call are detached from the parent list and from the drawing.
+    unsafe fn run(self, owner: *mut c_void) -> Option<json::Owned> {
+        let mut draft = self.initial().duplicate()?;
+        let covering = self.covering;
+        let title: &[u16] = if covering {
+            wide_str!("Wall Covering")
+        } else {
+            wide_str!("Molding")
+        };
+        let mut fields = unsafe {
+            Self::fields(
+                covering,
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(app().catalog.get()),
+                PlanRef::from_raw(plan()),
+            )
+        };
+        let guard = InspectorContext::register(std::rc::Rc::new(self))?;
+        let ui = Inspector {
+            owner,
+            context: guard.token(),
+            diagram: Some(preview_trim),
+            on_edit: Some(adjust_trim),
+            ..Default::default()
+        };
+        if !unsafe { fields.edit_using(title, &mut draft, ui) } {
+            return None;
+        }
+        Self::normalize(covering, draft.edit());
+        Some(draft)
+    }
+}
+
+// SAFETY: the inspector supplies a live DC and the merged preview
+// only for this call. A retired context cannot draw into another editor.
 unsafe extern "C" fn preview_trim(
     dc: *mut c_void,
     r: tagRECT,
     item: *mut Json,
-    context: *mut c_void,
+    token: *mut c_void,
 ) {
-    let d: *mut TrimEditor = (*(context as *mut TrimItem)).editor;
-    profile_shape(
-        dc,
-        r,
-        PlanRef::from_raw((*d).items),
-        (*d).index,
-        PlanRef::from_raw(item),
-        (*d).covering,
-    );
+    let Some(state) = InspectorContext::<CourseEdit>::lookup(token) else {
+        return;
+    };
+    unsafe {
+        profile_shape(
+            dc,
+            r,
+            state.items.view(),
+            state.index,
+            PlanRef::from_raw(item),
+            state.covering,
+        );
+    }
 }
 
-unsafe extern "C" fn adjust_trim(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
-    let t: *mut TrimItem = context as *mut TrimItem;
-    if (*(*t).editor).covering {
-        enable_inspector_field(
-            h,
-            c"toCeiling".as_ptr().cast_mut(),
-            number(
-                edits,
-                c"height".as_ptr().cast_mut(),
-                num((*t).item, c"height".as_ptr().cast_mut()),
-            ) == 0.0f64,
-        );
+extern "C" fn adjust_trim(h: *mut c_void, edits: *mut Json, token: *mut c_void) {
+    let Some(state) = InspectorContext::<CourseEdit>::lookup(token) else {
+        return;
+    };
+    let Some(ui) = InspectorUpdate::for_edit(h, edits, token) else {
+        return;
+    };
+    if state.covering {
+        let auto = ui.edit(|e| e.view().number(c"height", state.initial().num(c"height")) == 0.);
+        if let Some(auto) = auto {
+            ui.enable(c"toCeiling", auto);
+        }
         return;
     }
-    if flag(edits, c"_library".as_ptr().cast_mut()) {
-        unset(edits, c"_library".as_ptr().cast_mut());
-        let draft = PlanRef::from_raw(edits);
-        let key = if draft.has(c"profile") {
-            draft
-        } else {
-            PlanRef::from_raw((*t).item)
-        }
-        .text(c"profile")
-        .to_owned();
-        if let Some(pr) = pick_profile(h, Some(key)) {
-            let mut output = PlanEdit::from_raw(edits);
-            output.set_text(c"profile", pr.view().id());
-            output.set_number(c"width", 0.);
-            output.set_number(c"height", pr.view().num(c"size"));
-            refresh_inspector_field(h, c"profile".as_ptr().cast_mut());
-            refresh_inspector_field(h, c"height".as_ptr().cast_mut());
-            refresh_inspector_field(h, c"width".as_ptr().cast_mut());
+    if let Some(Some(key)) = ui.edit(|e| state.take_request(e)) {
+        // SAFETY: the registry matched the live owner. No pending edits
+        // are borrowed while the chooser pumps messages.
+        if let Some(pr) = unsafe { pick_profile(h, Some(key)) } {
+            ui.edit(|mut e| {
+                e.set_text(c"profile", pr.view().id());
+                e.set_number(c"width", 0.);
+                e.set_number(c"height", pr.view().num(c"size"));
+            });
+            for key in [c"profile", c"height", c"width"] {
+                ui.refresh(key);
+            }
         }
     }
-    let k: i32 = kind_index(PlanRef::from_raw(
-        if !get(edits, c"type".as_ptr().cast_mut()).is_null() {
-            edits
-        } else {
-            (*t).item
-        },
-    ));
-    if k != (*t).type_ {
-        setnum(
-            edits,
-            c"vOffset".as_ptr().cast_mut(),
-            if k == 1 && !(*(*t).editor).path {
-                number(
-                    get(settings(plan()), c"moldings".as_ptr().cast_mut()),
-                    c"chairRailHeight".as_ptr().cast_mut(),
-                    34.0f64,
-                )
-            } else {
-                0.0f64
-            },
-        );
-        (*t).type_ = k;
-        refresh_inspector_field(h, c"vOffset".as_ptr().cast_mut());
+    if ui.edit(|e| state.change_type(e)) == Some(true) {
+        ui.refresh(c"vOffset");
     }
-}
-
-unsafe fn trim_options(d: *mut TrimEditor, item: *mut Json) -> bool {
-    let rows: *mut Json = if ((*d).covering as i32) != 0 {
-        material_list()
-    } else {
-        profile_rows(false)
-    };
-    let mut profile: [Setting; 7] = [
-        Setting {
-            page: wide_ptr!("Molding"),
-            path: c"profile".as_ptr().cast_mut(),
-            label: wide_ptr!("Profile"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: rows,
-        },
-        Setting {
-            page: wide_ptr!("Molding"),
-            path: c"type".as_ptr().cast_mut(),
-            label: wide_ptr!("Type"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"base=Base molding|chair=Chair rail|crown=Crown molding"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Molding"),
-            path: c"height".as_ptr().cast_mut(),
-            label: wide_ptr!("Height"),
-            type_: POSITIVE,
-            initial: 3.5f64,
-            min: 0.01f64,
-            max: 600.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Molding"),
-            path: c"width".as_ptr().cast_mut(),
-            label: wide_ptr!("Projection (0 = profile)"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 96.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Molding"),
-            path: c"vOffset".as_ptr().cast_mut(),
-            label: wide_ptr!("Vertical offset"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -600i32 as f64,
-            max: 600.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Molding"),
-            path: c"hOffset".as_ptr().cast_mut(),
-            label: wide_ptr!("Horizontal offset"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -120i32 as f64,
-            max: 120.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Molding"),
-            path: c"_library".as_ptr().cast_mut(),
-            label: wide_ptr!("Profile library"),
-            type_: ACTION_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"Browse...".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-    ];
-    let mut wall: [Setting; 6] = [
-        Setting {
-            page: wide_ptr!("Wall covering"),
-            path: c"name".as_ptr().cast_mut(),
-            label: wide_ptr!("Name"),
-            type_: LABEL,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Wall covering"),
-            path: c"material".as_ptr().cast_mut(),
-            label: wide_ptr!("Material"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: rows,
-        },
-        Setting {
-            page: wide_ptr!("Wall covering"),
-            path: c"bottom".as_ptr().cast_mut(),
-            label: wide_ptr!("Bottom above floor"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 1200.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Wall covering"),
-            path: c"height".as_ptr().cast_mut(),
-            label: wide_ptr!("Height (0 = to ceiling)"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 1200.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Wall covering"),
-            path: c"toCeiling".as_ptr().cast_mut(),
-            label: wide_ptr!("Gap below ceiling"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 1200.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Wall covering"),
-            path: c"thickness".as_ptr().cast_mut(),
-            label: wide_ptr!("Thickness"),
-            type_: POSITIVE,
-            initial: 0.375f64,
-            min: 0.01f64,
-            max: 36.0f64,
-            ..Default::default()
-        },
-    ];
-    let mut t: TrimItem = TrimItem {
-        editor: d,
-        item: item,
-        type_: kind_index(PlanRef::from_raw(item)),
-    };
-    let mut ui: Inspector = Inspector {
-        title: if ((*d).covering as i32) != 0 {
-            wide_ptr!("Wall Covering")
-        } else {
-            wide_ptr!("Molding")
-        },
-        target: item,
-        fields: if ((*d).covering as i32) != 0 {
-            (&raw mut wall as *mut Setting)
-        } else {
-            (&raw mut profile as *mut Setting)
-        },
-        count: (if ((*d).covering as i32) != 0 {
-            ((size_of::<[Setting; 6]>() / size_of::<Setting>()) as i32)
-        } else {
-            ((size_of::<[Setting; 7]>() / size_of::<Setting>()) as i32)
-        }),
-        owner: (*d).h,
-        diagram: Some(preview_trim),
-        context: &raw mut t as *mut c_void,
-        on_edit: Some(adjust_trim),
-        ..Default::default()
-    };
-    let ok: bool = inspect_settings(&raw mut ui);
-    drop(rows);
-    if ok {
-        if ((*d).covering as i32) != 0 && num(item, c"height".as_ptr().cast_mut()) == 0.0f64 {
-            unset(item, c"height".as_ptr().cast_mut());
-        }
-        if !(*d).covering && num(item, c"width".as_ptr().cast_mut()) == 0.0f64 {
-            unset(item, c"width".as_ptr().cast_mut());
-        }
-        if !(*d).covering && num(item, c"hOffset".as_ptr().cast_mut()) == 0.0f64 {
-            unset(item, c"hOffset".as_ptr().cast_mut());
-        }
-    }
-    return ok;
 }
 
 unsafe fn trim_columns(d: *mut TrimEditor) {
@@ -3208,9 +3188,19 @@ unsafe fn trim_action(d: *mut TrimEditor, cmd: i32) {
         k = count(list);
         push(list, course);
     } else if cmd == 13 {
-        if !trim_options(d, item) {
+        let chair = PlanRef::from_raw(plan())
+            .settings()
+            .field(c"moldings")
+            .number(c"chairRailHeight", 34.);
+        let Some(edit) =
+            CourseEdit::new(PlanRef::from_raw(list), k, (*d).covering, (*d).path, chair)
+        else {
             return;
-        }
+        };
+        let Some(draft) = edit.run(h) else {
+            return;
+        };
+        PlanEdit::from_raw(item).replace_contents(draft);
     } else if cmd == 14 {
         k = count(list);
         push(list, copy(item));
@@ -5206,6 +5196,34 @@ pub unsafe extern "C" fn molding_command(cmd: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn course_edits_keep_snapshots_and_distinguish_a_path_from_a_room() {
+        let mut items =
+            json::Owned::from_bytes(br#"[{"type":"base","profile":"base-shoe"}]"#).unwrap();
+        assert!(CourseEdit::new(items.view(), 1, false, false, 40.).is_none());
+        let room = CourseEdit::new(items.view(), 0, false, false, 39.).unwrap();
+        let path = CourseEdit::new(items.view(), 0, false, true, 39.).unwrap();
+        items.edit().take_slot(0);
+        let mut draft =
+            json::Owned::from_bytes(br#"{"_library":true,"type":"chair","width":0,"hOffset":0}"#)
+                .unwrap();
+        assert_eq!(
+            room.take_request(draft.edit()).as_deref(),
+            Some(c"base-shoe")
+        );
+        assert!(room.take_request(draft.edit()).is_none());
+        assert!(room.change_type(draft.edit()));
+        assert_eq!(draft.view().num(c"vOffset"), 39.);
+        draft.edit().set_number(c"vOffset", 11.);
+        assert!(!room.change_type(draft.edit()));
+        assert_eq!(draft.view().num(c"vOffset"), 11.);
+        assert!(path.change_type(draft.edit()));
+        assert_eq!(draft.view().num(c"vOffset"), 0.);
+        CourseEdit::normalize(false, draft.edit());
+        assert!(!draft.view().has(c"width") && !draft.view().has(c"hOffset"));
+        assert!(draft.view().has(c"vOffset"));
+    }
 
     #[test]
     fn a_break_across_the_first_edge_preserves_the_run_order() {

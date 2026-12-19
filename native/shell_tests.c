@@ -13873,6 +13873,11 @@ static int trim_default_test(HWND h) {
     inspector_check(h, 5, true);
     return IDOK;
 }
+static int nested_trim_defaults(HWND h) {
+    trim_default_test(h);
+    setnum(ensure(settings(plan()), "cornerBoards", OBJECT), "width", 7.25);
+    return IDOK;
+}
 static int molding_report_check(HWND h) {
     HWND list = GetDlgItem(h, 16);
     CHECK(ListView_GetItemCount(list) >= 1 && Header_GetItemCount(ListView_GetHeader(list)) == 7);
@@ -13912,6 +13917,10 @@ static void corner_trim_commands(void) {
     update_ui();
     CHECK(menu_enabled(MOLD_ROOMS) && menu_enabled(MOLD_RESET));
     select_one(NULL);
+    int before_defaults = app.doc.current;
+    expect_inspector(L"Molding Defaults", nested_trim_defaults);
+    command(MOLD_DEFAULTS);
+    CHECK(app.doc.current == before_defaults && num(get(settings(p), "cornerBoards"), "width") == 7.25);
     expect_inspector(L"Molding Defaults", trim_default_test);
     command(MOLD_DEFAULTS);
     Json *def = settings(p), *qdef = get(def, "quoins");
