@@ -607,8 +607,8 @@ unsafe fn migrate(p: *mut Json) -> bool {
     if !prepare_floors(&mut plan) || !prepare_entities(&mut plan) {
         return false;
     }
+    remove_duplicate_walls(plan);
     let s = settings(p);
-    remove_duplicate_walls(p);
     repair_wall_types(
         PlanRef::from_raw(scene_library().data),
         PlanEdit::from_raw(p),
@@ -1900,7 +1900,7 @@ pub unsafe extern "C" fn commit_action(d: *mut Document, label: *mut i8) -> bool
     drop((*d).schedule_cache);
     (*d).schedule_cache = null_mut::<Json>();
     restack((*d).plan);
-    remove_duplicate_walls((*d).plan);
+    remove_duplicate_walls(PlanEdit::from_raw((*d).plan));
     repair_wall_types(
         PlanRef::from_raw(scene_library().data),
         PlanEdit::from_raw((*d).plan),
@@ -2261,58 +2261,54 @@ fn opposite_slot(slot: &[u8]) -> Option<[&[u8]; 2]> {
     Some([side, suffix])
 }
 
-unsafe fn turn_finish_keys(p: *mut Json, w: *mut Json) {
-    let mats: *mut Json = get(p, c"materials".as_ptr().cast_mut());
-    let writes: *mut Json = node(OBJECT);
-    for i in (0..count(mats)).rev() {
-        let entry: *mut Json = at(mats, i);
-        let slot = owner_slot(entry, w);
-        if slot.is_null() {
-            continue;
-        }
-        let Some([side, suffix]) = opposite_slot(c_bytes(slot)) else {
-            continue;
-        };
-        let Some(key) = binding_key(&[c_bytes(id(w)), b":", side, suffix]) else {
+/// Stage both directions before writing, so a left finish never overwrites
+/// the right finish that is about to move into its place.
+fn turn_finish_keys(mut materials: PlanEdit, owner: &CStr) {
+    let mut writes = json::Owned::empty_object();
+    for i in (0..materials.view().count()).rev() {
+        let entry = materials.view().at(i);
+        let Some([side, suffix]) = entry
+            .key()
+            .and_then(|k| slot_of(k.to_bytes(), owner.to_bytes()))
+            .and_then(opposite_slot)
+        else {
             continue;
         };
-        setstr(writes, key.as_ptr().cast_mut(), str(entry));
-        remove_at(mats, i);
+        let Some(key) = binding_key(&[owner.to_bytes(), b":", side, suffix]) else {
+            continue;
+        };
+        writes.edit().set_text(&key, entry.as_text());
+        materials.remove(i);
     }
-    merge_fields(mats, writes);
-    drop(writes);
+    materials.merge(writes);
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn reflect_finishes(p: *mut Json, w: *mut Json) {
-    let regions: *mut Json = get(p, c"wallRegions".as_ptr().cast_mut());
-    turn_finish_keys(p, w);
-    {
-        let mut i: i32 = 0;
-        while i < count(regions) {
-            {
-                let region: *mut Json = at(regions, i);
-                if is(region, c"wallId".as_ptr().cast_mut(), id(w)) {
-                    setstr(
-                        region,
-                        c"side".as_ptr().cast_mut(),
-                        if (is(
-                            region,
-                            c"side".as_ptr().cast_mut(),
-                            c"left".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                        {
-                            c"right".as_ptr().cast_mut()
-                        } else {
-                            c"left".as_ptr().cast_mut()
-                        },
-                    );
-                }
-            }
-            i += 1;
+fn reflect_wall_finishes(mut plan: PlanEdit, owner: &CStr) {
+    turn_finish_keys(plan.field(c"materials"), owner);
+    let mut regions = plan.field(c"wallRegions");
+    for i in 0..regions.view().count() {
+        let mut region = regions.at(i);
+        if region.view().is(c"wallId", owner) {
+            let side = if region.view().is(c"side", c"left") {
+                c"right"
+            } else {
+                c"left"
+            };
+            region.set_text(c"side", side);
         }
     }
+}
+
+/// # Safety
+/// The plan is editable and the source is readable through the identity
+/// lookup. A reflected draft can have the same ID as a live wall.
+#[no_mangle]
+pub unsafe extern "C" fn reflect_finishes(p: *mut Json, w: *mut Json) {
+    if w.is_null() {
+        return;
+    }
+    let owner = unsafe { PlanRef::from_raw(w) }.id().to_owned();
+    reflect_wall_finishes(unsafe { PlanEdit::from_raw(p) }, &owner);
 }
 
 unsafe fn erase_materials(p: *mut Json, item: *mut Json) {
@@ -2598,182 +2594,238 @@ pub unsafe extern "C" fn split_wall(p: *mut Json, w: *mut Json, pos: V) -> bool 
     cut_wall(&mut plan, index, pos)
 }
 
-/* Move all references before disposing of a duplicate or joining two runs.
-Distances are measured from the new first endpoint, even on a reversed wall. */
-
-unsafe fn switch_flag(o: *mut Json, key: *mut i8) {
-    if flag(o, key) {
-        unset(o, key);
+fn switch_flag(row: &mut PlanEdit, key: &CStr) {
+    if row.view().flag(key) {
+        row.unset(key)
     } else {
-        setbool(o, key, true);
+        row.set_flag(key, true)
     }
 }
 
+/// Reversing a compound opening changes the order of its parts. Older
+/// material keys accept a decimal index with a leading sign or spaces.
+/// The part and the colon after it must both be present.
+fn reversed_part_key(key: &CStr, id: &CStr, count: i32) -> Option<CString> {
+    let part = key
+        .to_bytes()
+        .strip_prefix(id.to_bytes())?
+        .strip_prefix(b":c")?;
+    let (index, suffix) = part.split_at(part.iter().position(|&c| c == b':')?);
+    let index = std::str::from_utf8(index)
+        .ok()?
+        .trim_start_matches(|ch: char| ch.is_ascii_whitespace() || ch == '\x0b')
+        .parse::<i32>()
+        .ok()?;
+    if !(0..count).contains(&index) {
+        return None;
+    }
+    let next = format!(":c{}", count - 1 - index);
+    binding_key(&[id.to_bytes(), next.as_bytes(), suffix])
+}
+
+struct ReversedParts {
+    id: CString,
+    count: i32,
+}
+
+impl ReversedParts {
+    fn apply(&self, mut materials: PlanEdit) {
+        let mut writes = json::Owned::empty_object();
+        for i in (0..materials.view().count()).rev() {
+            let entry = materials.view().at(i);
+            let Some(key) = entry
+                .key()
+                .and_then(|key| reversed_part_key(key, &self.id, self.count))
+            else {
+                continue;
+            };
+            writes.edit().set_text(&key, entry.as_text());
+            materials.remove(i);
+        }
+        materials.merge(writes);
+    }
+}
+
+fn mirror_opening(mut opening: PlanEdit) -> Option<ReversedParts> {
+    if opening.view().kind() != OBJECT {
+        return None;
+    }
+    switch_flag(&mut opening, c"hingeAtB");
+    switch_flag(&mut opening, c"swingRight");
+    let width = opening.view().num(c"width");
+    let mut parts = opening.field(c"mulled").into_field(c"components");
+    let count = parts.view().count();
+    if count == 0 || parts.view().kind() != ARRAY {
+        return None;
+    }
+    for i in 0..count {
+        let mut part = parts.at(i);
+        let x = width - part.view().num(c"x") - part.view().num(c"width");
+        part.set_number(c"x", x);
+        switch_flag(&mut part, c"hingeAtB");
+        switch_flag(&mut part, c"swingRight");
+    }
+    parts.reverse_rows();
+    Some(ReversedParts {
+        id: opening.view().id().to_owned(),
+        count,
+    })
+}
+
+pub(crate) fn turn_opening_row(plan: &mut PlanEdit<'_>, index: i32) {
+    if let Some(parts) = mirror_opening(plan.field(c"openings").into_at(index)) {
+        parts.apply(plan.field(c"materials"));
+    }
+}
+
+/// # Safety
+/// The opening and plan are editable in sequence. The opening can be
+/// a private draft or a child of the plan. No opening borrow survives
+/// into the material update.
 #[no_mangle]
 pub unsafe extern "C" fn turn_opening(p: *mut Json, o: *mut Json) {
-    switch_flag(o, c"hingeAtB".as_ptr().cast_mut());
-    switch_flag(o, c"swingRight".as_ptr().cast_mut());
-    let parts: *mut Json = get(
-        get(o, c"mulled".as_ptr().cast_mut()),
-        c"components".as_ptr().cast_mut(),
-    );
-    {
-        let mut i: i32 = 0;
-        while i < count(parts) {
-            {
-                let c: *mut Json = at(parts, i);
-                setnum(
-                    c,
-                    c"x".as_ptr().cast_mut(),
-                    num(o, c"width".as_ptr().cast_mut())
-                        - num(c, c"x".as_ptr().cast_mut())
-                        - num(c, c"width".as_ptr().cast_mut()),
-                );
-                switch_flag(c, c"hingeAtB".as_ptr().cast_mut());
-                switch_flag(c, c"swingRight".as_ptr().cast_mut());
-            }
-            i += 1;
-        }
+    if let Some(parts) = mirror_opening(unsafe { PlanEdit::from_raw(o) }) {
+        parts.apply(unsafe { PlanEdit::from_raw(p) }.into_field(c"materials"));
     }
-    if count(parts) == 0 {
-        return;
-    }
-    PlanEdit::from_raw(parts).reverse_rows();
-    let mat: *mut Json = get(p, c"materials".as_ptr().cast_mut());
-    let writes: *mut Json = node(OBJECT);
-    let n: usize = strlen(id(o));
-    {
-        let mut i: i32 = count(mat) - 1;
-        'cycle3: while i >= 0 {
-            {
-                let m: *mut Json = at(mat, i);
-                let key: *mut i8 = (*m).key;
-                if key.is_null()
-                    || strncmp(key, id(o), n) != 0
-                    || strncmp(key.offset(n as isize), c":c".as_ptr().cast_mut(), 2usize) != 0
-                {
-                    {
-                        i -= 1;
-                        continue 'cycle3;
-                    }
-                }
-                let mut end: *mut i8 = null_mut::<i8>();
-                let k: i32 = strtol(key.offset(n as isize).offset(2isize), &raw mut end, 10);
-                if ((*end as i32) != 58
-                    || end == key.offset(n as isize).offset(2isize)
-                    || k < 0
-                    || k >= count(parts))
-                {
-                    {
-                        i -= 1;
-                        continue 'cycle3;
-                    }
-                }
-                let part = format!(":c{}", count(parts) - 1 - k);
-                if let Some(name) = binding_key(&[c_bytes(id(o)), part.as_bytes(), c_bytes(end)]) {
-                    setstr(writes, name.as_ptr().cast_mut(), str(m));
-                    remove_at(mat, i);
-                }
-            }
-            i -= 1;
-        }
-    }
-    merge_fields(mat, writes);
-    drop(writes);
 }
 
-unsafe fn transfer(p: *mut Json, from: *mut Json, to: *mut Json, origin: V, axis: V) {
-    let reverse: bool = dot(vec(from), axis) < 0.0f64;
-    frame_transfer(p, from, to, false);
-    dim_transfer(p, from, to, origin, axis);
-    let ops: *mut Json = get(p, c"openings".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(ops) {
-            {
-                let o: *mut Json = at(ops, i);
-                if !is(o, c"wallId".as_ptr().cast_mut(), id(from)) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
+/// The original geometry and identities stay independent of the drawing
+/// while a run is extended, reversed or absorbed by another wall.
+struct WallChange {
+    from: i32,
+    to: i32,
+    old: CString,
+    new: CString,
+    a: V,
+    b: V,
+    origin: V,
+    axis: V,
+    reversed: bool,
+}
+impl WallChange {
+    fn read(drawing: PlanRef, from: i32, to: i32, origin: V, axis: V) -> Option<Self> {
+        let walls = drawing.field(c"walls");
+        let first = walls.at(from);
+        let last = walls.at(to);
+        if first.kind() != OBJECT || last.kind() != OBJECT {
+            return None;
+        }
+        Some(Self {
+            from,
+            to,
+            old: first.id().to_owned(),
+            new: last.id().to_owned(),
+            a: first.point(c"a"),
+            b: first.point(c"b"),
+            origin,
+            axis,
+            reversed: dot(first.direction(), axis) < 0.,
+        })
+    }
+
+    fn move_references(&self, plan: &mut PlanEdit<'_>) {
+        transfer_wall_frame(plan, self.from, self.to, false);
+        transfer_wall_anchors(plan, self.from, self.to, self.origin, self.axis);
+        let dir = unit(sub(self.b, self.a));
+        for i in 0..plan.view().field(c"openings").count() {
+            let mut row = plan.field(c"openings").into_at(i);
+            if !row.view().is(c"wallId", &self.old) {
+                continue;
+            }
+            let p = add(self.a, mul(dir, row.view().num(c"offset")));
+            row.set_number(c"offset", dot(sub(p, self.origin), self.axis));
+            if self.reversed {
+                turn_opening_row(plan, i);
+            }
+            if self.from != self.to {
+                plan.field(c"openings").at(i).set_text(c"wallId", &self.new);
+            }
+        }
+        let mut trims = plan.field(c"cornerTrims");
+        for i in 0..trims.view().count() {
+            let mut trim = trims.at(i);
+            if !trim.view().is(c"wallId", &self.old) {
+                continue;
+            }
+            if self.reversed {
+                for (key, a, b) in [(c"end", c"a", c"b"), (c"side", c"left", c"right")] {
+                    if trim.view().has(key) {
+                        let next = if trim.view().is(key, a) { b } else { a };
+                        trim.set_text(key, next);
                     }
-                }
-                setnum(
-                    o,
-                    c"offset".as_ptr().cast_mut(),
-                    dot(
-                        sub(along(from, num(o, c"offset".as_ptr().cast_mut())), origin),
-                        axis,
-                    ),
-                );
-                if reverse {
-                    turn_opening(p, o);
-                }
-                if from != to {
-                    setstr(o, c"wallId".as_ptr().cast_mut(), id(to));
                 }
             }
-            i += 1;
+            if self.from != self.to {
+                trim.set_text(c"wallId", &self.new);
+            }
+        }
+        if self.from != self.to {
+            retarget_roofs(plan.field(c"roofPlanes"), &self.old, &self.new);
         }
     }
-    let trim: *mut Json = get(p, c"cornerTrims".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(trim) {
-            {
-                let t: *mut Json = at(trim, i);
-                if !is(t, c"wallId".as_ptr().cast_mut(), id(from)) {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
+
+    /// On a join a full-height face stops at the old joint. On a slide
+    /// only explicit stops stay fixed in space.
+    fn shift_regions(&self, mut regions: PlanEdit, new_length: f64, joining: bool) {
+        let len = length(sub(self.b, self.a));
+        let start = if self.reversed { self.b } else { self.a };
+        let base = dot(sub(start, self.origin), self.axis);
+        for i in 0..regions.view().count() {
+            let mut region = regions.at(i);
+            let row = region.view();
+            if !row.is(c"wallId", &self.old) {
+                continue;
+            }
+            let full = row.flag(c"full");
+            let mut low = if full && !row.has(c"from") {
+                0.
+            } else {
+                row.num(c"s0")
+            };
+            let mut high = if full && !row.has(c"to") {
+                len
+            } else {
+                row.num(c"s1")
+            };
+            if self.reversed {
+                (low, high) = (len - high, len - low);
+                let side = if row.is(c"side", c"right") {
+                    c"left"
+                } else {
+                    c"right"
+                };
+                // Reinsert stops in the same order as a native wall turn.
+                let first = row.field(c"from").duplicate();
+                let last = row.field(c"to").duplicate();
+                region.set_text(c"side", side);
+                region.unset(c"from");
+                region.unset(c"to");
+                if let Some(first) = first {
+                    region.replace(c"to", first);
                 }
-                if reverse {
-                    if !get(t, c"end".as_ptr().cast_mut()).is_null() {
-                        setstr(
-                            t,
-                            c"end".as_ptr().cast_mut(),
-                            if (is(t, c"end".as_ptr().cast_mut(), c"a".as_ptr().cast_mut()) as i32)
-                                != 0
-                            {
-                                c"b".as_ptr().cast_mut()
-                            } else {
-                                c"a".as_ptr().cast_mut()
-                            },
-                        );
-                    }
-                    if !get(t, c"side".as_ptr().cast_mut()).is_null() {
-                        setstr(
-                            t,
-                            c"side".as_ptr().cast_mut(),
-                            if (is(t, c"side".as_ptr().cast_mut(), c"left".as_ptr().cast_mut())
-                                as i32)
-                                != 0
-                            {
-                                c"right".as_ptr().cast_mut()
-                            } else {
-                                c"left".as_ptr().cast_mut()
-                            },
-                        );
-                    }
-                }
-                if from != to {
-                    setstr(t, c"wallId".as_ptr().cast_mut(), id(to));
+                if let Some(last) = last {
+                    region.replace(c"from", last);
                 }
             }
-            i += 1;
+            if joining && full {
+                if base > 0.01 {
+                    region.ensure_object(c"from");
+                }
+                if base + len < new_length - 0.01 {
+                    region.ensure_object(c"to");
+                }
+            }
+            if !full || region.view().has(c"from") {
+                region.set_number(c"s0", low + base);
+            }
+            if !full || region.view().has(c"to") {
+                region.set_number(c"s1", high + base);
+            }
+            if self.from != self.to {
+                region.set_text(c"wallId", &self.new);
+            }
         }
     }
-    if from == to {
-        return;
-    }
-    let from_id = PlanRef::from_raw(from).id();
-    let to_id = PlanRef::from_raw(to).id();
-    retarget_roofs(
-        PlanEdit::from_raw(get(p, c"roofPlanes".as_ptr().cast_mut())),
-        from_id,
-        to_id,
-    );
 }
 
 fn retarget_roofs(mut planes: PlanEdit<'_>, from: &CStr, to: &CStr) {
@@ -2799,113 +2851,24 @@ fn retarget_roofs(mut planes: PlanEdit<'_>, from: &CStr, to: &CStr) {
     }
 }
 
-/* When a wall extends, a full-height face still stops at the former joint.
-When a stem slides, only explicitly positioned stops stay fixed in space. */
-
-unsafe fn shift_regions(
-    p: *mut Json,
-    from: *mut Json,
-    to: *mut Json,
-    origin: V,
-    axis: V,
-    length0: f64,
-    joining: bool,
-) {
-    let regions: *mut Json = get(p, c"wallRegions".as_ptr().cast_mut());
-    let reverse: bool = dot(vec(from), axis) < 0.0f64;
-    let len: f64 = length(vec(from));
-    let base: f64 = dot(
-        sub(
-            pt(
-                from,
-                if (reverse as i32) != 0 {
-                    c"b".as_ptr().cast_mut()
-                } else {
-                    c"a".as_ptr().cast_mut()
-                },
-            ),
-            origin,
-        ),
-        axis,
-    );
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(regions) {
-            {
-                let o: *mut Json = at(regions, i);
-                if !is(o, c"wallId".as_ptr().cast_mut(), id(from)) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let full: bool = flag(o, c"full".as_ptr().cast_mut());
-                let mut low: f64 =
-                    if (full as i32) != 0 && get(o, c"from".as_ptr().cast_mut()).is_null() {
-                        0.0f64
-                    } else {
-                        num(o, c"s0".as_ptr().cast_mut())
-                    };
-                let mut high: f64 =
-                    if (full as i32) != 0 && get(o, c"to".as_ptr().cast_mut()).is_null() {
-                        len
-                    } else {
-                        num(o, c"s1".as_ptr().cast_mut())
-                    };
-                if reverse {
-                    let tmp: f64 = low;
-                    low = len - high;
-                    high = len - tmp;
-                    setstr(
-                        o,
-                        c"side".as_ptr().cast_mut(),
-                        if (is(o, c"side".as_ptr().cast_mut(), c"right".as_ptr().cast_mut()) as i32)
-                            != 0
-                        {
-                            c"left".as_ptr().cast_mut()
-                        } else {
-                            c"right".as_ptr().cast_mut()
-                        },
-                    );
-                    let first: *mut Json = copy(get(o, c"from".as_ptr().cast_mut()));
-                    let last: *mut Json = copy(get(o, c"to".as_ptr().cast_mut()));
-                    unset(o, c"from".as_ptr().cast_mut());
-                    unset(o, c"to".as_ptr().cast_mut());
-                    if !first.is_null() {
-                        put(o, c"to".as_ptr().cast_mut(), first);
-                    }
-                    if !last.is_null() {
-                        put(o, c"from".as_ptr().cast_mut(), last);
-                    }
-                }
-                if (joining as i32) != 0 && (full as i32) != 0 {
-                    if base > 0.01f64 {
-                        ensure(o, c"from".as_ptr().cast_mut(), OBJECT);
-                    }
-                    if base + len < length0 - 0.01f64 {
-                        ensure(o, c"to".as_ptr().cast_mut(), OBJECT);
-                    }
-                }
-                if !full || !get(o, c"from".as_ptr().cast_mut()).is_null() {
-                    setnum(o, c"s0".as_ptr().cast_mut(), low + base);
-                }
-                if !full || !get(o, c"to".as_ptr().cast_mut()).is_null() {
-                    setnum(o, c"s1".as_ptr().cast_mut(), high + base);
-                }
-                if from != to {
-                    setstr(o, c"wallId".as_ptr().cast_mut(), id(to));
-                }
-            }
-            i += 1;
-        }
-    }
+pub(crate) fn slide_wall_rows(plan: &mut PlanEdit<'_>, index: i32, start: V, end: V) {
+    let axis = unit(sub(end, start));
+    let Some(change) = WallChange::read(plan.view(), index, index, start, axis) else {
+        return;
+    };
+    transfer_wall_anchors(plan, index, index, start, axis);
+    change.shift_regions(plan.field(c"wallRegions"), dist(start, end), false);
 }
 
+/// # Safety
+/// The plan is editable. Only the address of the candidate is used
+/// to locate a current wall.
 #[no_mangle]
 pub unsafe extern "C" fn slide_wall_references(p: *mut Json, w: *mut Json, start: V, end: V) {
-    let axis: V = unit(sub(end, start));
-    dim_transfer(p, w, w, start, axis);
-    shift_regions(p, w, w, start, axis, dist(start, end), false);
+    let mut plan = unsafe { PlanEdit::from_raw(p) };
+    if let Some(index) = plan.view().field(c"walls").child_index(w) {
+        slide_wall_rows(&mut plan, index, start, end);
+    }
 }
 
 fn wall_end_height(w: PlanRef<'_>, end: bool) -> f64 {
@@ -2936,54 +2899,50 @@ pub(crate) fn same_data(a: PlanRef<'_>, b: PlanRef<'_>) -> bool {
     }
 }
 
+fn reverse_wall_row(plan: &mut PlanEdit<'_>, index: i32) {
+    let row = plan.view().field(c"walls").at(index);
+    let a = row.point(c"a");
+    let b = row.point(c"b");
+    let Some(change) = WallChange::read(plan.view(), index, index, b, unit(sub(a, b))) else {
+        return;
+    };
+    change.move_references(plan);
+    turn_finish_keys(plan.field(c"materials"), &change.old);
+    change.shift_regions(plan.field(c"wallRegions"), dist(a, b), false);
+    let mut wall = plan.field(c"walls").into_at(index);
+    if wall.view().has(c"heightB") {
+        let h = wall.view().num(c"height");
+        wall.set_number(c"height", wall.view().num(c"heightB"));
+        wall.set_number(c"heightB", h);
+    }
+    if wall.view().has(c"typeId") {
+        switch_flag(&mut wall, c"reverseLayers");
+    }
+    if wall.view().has(c"extSide") {
+        let side = if wall.view().is(c"extSide", c"left") {
+            c"right"
+        } else {
+            c"left"
+        };
+        wall.set_text(c"extSide", side);
+    }
+    match wall.view().text(c"lock").to_bytes() {
+        b"end" => wall.unset(c"lock"),
+        b"center" => {}
+        _ => wall.set_text(c"lock", c"end"),
+    }
+    wall.set_point(c"a", b);
+    wall.set_point(c"b", a);
+}
+
+/// # Safety
+/// The plan is editable. The wall address is only a candidate identity.
 #[no_mangle]
 pub unsafe extern "C" fn reverse_wall(p: *mut Json, w: *mut Json) {
-    let a: V = pt(w, c"a".as_ptr().cast_mut());
-    let b: V = pt(w, c"b".as_ptr().cast_mut());
-    let dir: V = unit(sub(a, b));
-    transfer(p, w, w, b, dir);
-    turn_finish_keys(p, w);
-    shift_regions(p, w, w, b, dir, dist(a, b), false);
-    if !get(w, c"heightB".as_ptr().cast_mut()).is_null() {
-        let h: f64 = num(w, c"height".as_ptr().cast_mut());
-        setnum(
-            w,
-            c"height".as_ptr().cast_mut(),
-            num(w, c"heightB".as_ptr().cast_mut()),
-        );
-        setnum(w, c"heightB".as_ptr().cast_mut(), h);
+    let mut plan = unsafe { PlanEdit::from_raw(p) };
+    if let Some(index) = plan.view().field(c"walls").child_index(w) {
+        reverse_wall_row(&mut plan, index);
     }
-    if !get(w, c"typeId".as_ptr().cast_mut()).is_null() {
-        switch_flag(w, c"reverseLayers".as_ptr().cast_mut());
-    }
-    if !get(w, c"extSide".as_ptr().cast_mut()).is_null() {
-        setstr(
-            w,
-            c"extSide".as_ptr().cast_mut(),
-            if (is(
-                w,
-                c"extSide".as_ptr().cast_mut(),
-                c"left".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                c"right".as_ptr().cast_mut()
-            } else {
-                c"left".as_ptr().cast_mut()
-            },
-        );
-    }
-    if is(w, c"lock".as_ptr().cast_mut(), c"end".as_ptr().cast_mut()) {
-        unset(w, c"lock".as_ptr().cast_mut());
-    } else if !is(
-        w,
-        c"lock".as_ptr().cast_mut(),
-        c"center".as_ptr().cast_mut(),
-    ) {
-        setstr(w, c"lock".as_ptr().cast_mut(), c"end".as_ptr().cast_mut());
-    }
-    setpt(w, c"a".as_ptr().cast_mut(), b);
-    setpt(w, c"b".as_ptr().cast_mut(), a);
 }
 
 /* Coincident walls in imported plans and copies pasted in place must share
@@ -3034,78 +2993,76 @@ fn same_run(a: V, b: V, c: V, d: V) -> bool {
     (dist(a, c) < 0.5 && dist(b, d) < 0.5) || (dist(a, d) < 0.5 && dist(b, c) < 0.5)
 }
 
-unsafe fn remove_duplicate_walls(p: *mut Json) {
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let n = count(walls);
+fn remove_duplicate_walls(mut plan: PlanEdit) {
+    let n = plan.view().field(c"walls").count();
     if n < 2 {
         return;
     }
     let mut grid = WallGrid::new(n as usize);
-    let mut duplicate = vec![false; n as usize];
+    let mut keep = vec![true; n as usize];
+    // Do all transfers before compaction so every index stays stable.
     for i in 0..n {
-        let w: *mut Json = at(walls, i);
-        let a: V = pt(w, c"a".as_ptr().cast_mut());
-        let b: V = pt(w, c"b".as_ptr().cast_mut());
+        let walls = plan.view().field(c"walls");
+        let row = walls.at(i);
+        let a = row.point(c"a");
+        let b = row.point(c"b");
         let cell = WallGrid::cell(a, b);
-        let same = grid
-            .nearby(cell)
-            .map(|index| at(walls, index as i32))
-            .find(|&t| {
-                is(
-                    t,
-                    c"levelId".as_ptr().cast_mut(),
-                    text(w, c"levelId".as_ptr().cast_mut()),
-                ) && same_run(
-                    a,
-                    b,
-                    pt(t, c"a".as_ptr().cast_mut()),
-                    pt(t, c"b".as_ptr().cast_mut()),
-                )
-            });
+        let same = grid.nearby(cell).map(|index| index as i32).find(|&j| {
+            let other = walls.at(j);
+            other.is(c"levelId", row.text(c"levelId"))
+                && same_run(a, b, other.point(c"a"), other.point(c"b"))
+        });
         let Some(same) = same else {
             grid.insert(i as usize, cell);
             continue;
         };
-        duplicate[i as usize] = true;
-        if c_bytes(id(w)) != c_bytes(id(same)) {
-            absorb_duplicate(p, w, same);
+        keep[i as usize] = false;
+        if row.id() != walls.at(same).id() {
+            absorb_duplicate(&mut plan, i, same);
         }
     }
-    if duplicate.contains(&true) {
-        for value in &mut duplicate {
-            *value = !*value;
-        }
-        PlanEdit::from_raw(walls).retain_slots(&duplicate);
+    if keep.contains(&false) {
+        plan.field(c"walls").retain_slots(&keep);
     }
 }
 
-/// Move everything attached to `w` onto the wall that coincides with it.
-unsafe fn absorb_duplicate(p: *mut Json, w: *mut Json, same: *mut Json) {
-    let origin: V = pt(same, c"a".as_ptr().cast_mut());
-    let axis: V = unit(vec(same));
-    if dot(axis, vec(w)) < 0.0f64 {
-        turn_finish_keys(p, w);
+fn absorb_duplicate(plan: &mut PlanEdit<'_>, from: i32, to: i32) {
+    let dest = plan.view().field(c"walls").at(to);
+    let dir = dest.direction();
+    let Some(change) = WallChange::read(plan.view(), from, to, dest.point(c"a"), unit(dir)) else {
+        return;
+    };
+    if change.reversed {
+        turn_finish_keys(plan.field(c"materials"), &change.old);
     }
-    shift_regions(p, w, same, origin, axis, length(vec(same)), false);
-    transfer(p, w, same, origin, axis);
-    let layer: *mut i8 = object_layer(p, w, null_mut::<i8>());
-    if !layer.is_null() && object_layer(p, same, null_mut::<i8>()).is_null() {
-        set_object_layer(p, same, layer);
-    }
-    clear_layer(p, w);
-    let mats: *mut Json = get(p, c"materials".as_ptr().cast_mut());
-    for j in (0..count(mats)).rev() {
-        let entry: *mut Json = at(mats, j);
-        let slot: *mut i8 = owner_slot(entry, w);
-        if slot.is_null() {
-            continue;
+    change.shift_regions(plan.field(c"wallRegions"), length(dir), false);
+    change.move_references(plan);
+    let drawing = plan.view();
+    let walls = drawing.field(c"walls");
+    if assigned_layer(drawing, c"walls", walls.at(to), None).is_none() {
+        if let Some(layer) =
+            assigned_layer(drawing, c"walls", walls.at(from), None).map(CStr::to_owned)
+        {
+            set_row_layer(plan, c"walls", to, Some(&layer));
         }
-        if let Some(key) = binding_key(&[c_bytes(id(same)), b":", c_bytes(slot)]) {
-            if get(mats, key.as_ptr().cast_mut()).is_null() {
-                setstr(mats, key.as_ptr().cast_mut(), str(entry));
+    }
+    clear_row_layer(plan, c"walls", from);
+    let mut materials = plan.field(c"materials");
+    for j in (0..materials.view().count()).rev() {
+        let row = materials.view().at(j);
+        let Some(slot) = row
+            .key()
+            .and_then(|key| slot_of(key.to_bytes(), change.old.to_bytes()))
+        else {
+            continue;
+        };
+        if let Some(key) = binding_key(&[change.new.to_bytes(), b":", slot]) {
+            if !materials.view().has(&key) {
+                let value = row.as_text().to_owned();
+                materials.set_text(&key, &value);
             }
         }
-        remove_at(mats, j);
+        materials.remove(j);
     }
 }
 
@@ -3617,6 +3574,10 @@ are local to a single endpoint, so a manual break elsewhere stays put. */
 
 #[no_mangle]
 pub unsafe extern "C" fn join_wall(p: *mut Json, keep: *mut Json, other: *mut Json) -> bool {
+    let rows = unsafe { PlanRef::from_raw(p) }.field(c"walls");
+    let (Some(i), Some(j)) = (rows.child_index(keep), rows.child_index(other)) else {
+        return false;
+    };
     if keep.is_null()
         || other.is_null()
         || keep == other
@@ -3675,10 +3636,17 @@ pub unsafe extern "C" fn join_wall(p: *mut Json, keep: *mut Json, other: *mut Js
         return false;
     }
     joint_references(p, keep, other, q);
-    shift_regions(p, keep, keep, a, axis, dist(a, b), true);
-    shift_regions(p, other, keep, a, axis, dist(a, b), true);
-    transfer(p, keep, keep, a, axis);
-    transfer(p, other, keep, a, axis);
+    let mut drawing = PlanEdit::from_raw(p);
+    let (Some(first), Some(second)) = (
+        WallChange::read(drawing.view(), i, i, a, axis),
+        WallChange::read(drawing.view(), j, i, a, axis),
+    ) else {
+        return false;
+    };
+    first.shift_regions(drawing.field(c"wallRegions"), dist(a, b), true);
+    second.shift_regions(drawing.field(c"wallRegions"), dist(a, b), true);
+    first.move_references(&mut drawing);
+    second.move_references(&mut drawing);
     setpt(keep, c"a".as_ptr().cast_mut(), a);
     setpt(keep, c"b".as_ptr().cast_mut(), b);
     setnum(
@@ -5122,6 +5090,73 @@ mod tests {
         assert_eq!(object_size([usize::MAX].into_iter()), None);
         let empty = unsafe { assemble_fields(&[], &[]) }.unwrap();
         assert_eq!(empty.as_bytes(), b"{}");
+    }
+
+    #[test]
+    fn reversed_opening_parts_parse_complete_indices_and_preserve_unrelated_keys() {
+        let key = |name: &CStr| reversed_part_key(name, c"op", 3);
+        assert_eq!(key(c"op:c0:glass").unwrap().as_c_str(), c"op:c2:glass");
+        assert_eq!(
+            key(c"op:c +1:side:edge").unwrap().as_c_str(),
+            c"op:c1:side:edge"
+        );
+        assert_eq!(key(c"op:c0002:").unwrap().as_c_str(), c"op:c0:");
+        for invalid in [
+            c"x",
+            c"op:c0",
+            c"op:c1x:glass",
+            c"op:c-1:glass",
+            c"op:c3:glass",
+            c"op:c:glass",
+            c"other:c1:glass",
+            c"op:c99999999999999:glass",
+        ] {
+            assert!(key(invalid).is_none());
+        }
+    }
+
+    #[test]
+    fn absorbing_a_reversed_duplicate_keeps_the_original_host_layers_and_openings() {
+        let mut plan=json::Owned::from_bytes(br#"{
+            "walls":[{"id":"a","levelId":"L","a":{"x":0},"b":{"x":200}},{"id":"b","levelId":"L","a":{"x":200},"b":{"x":0}},{"id":"c","levelId":"U","a":{"x":200},"b":{"x":0}}],
+            "objectLayers":{"wall:b":"custom"},
+            "materials":{"a:left":"keep","b:left":"move","b:right":"ignored","op:c0:face":"green","op:c1:face":"red","b2:other":"safe"},
+            "openings":[{"wallId":"b","id":"op","offset":63,"width":50,"swingRight":true,"mulled":{"components":[{"x":0,"width":20},{"x":25,"width":25}]}}],
+            "cornerTrims":[{"wallId":"b","end":"a","side":"left"}],
+            "roofPlanes":[{"returnOf":"b","clipWalls":["a","u","b"]}]
+        }"#).unwrap();
+        remove_duplicate_walls(plan.edit());
+        let p = plan.view();
+        assert_eq!(p.field(c"walls").count(), 2);
+        assert_eq!(p.field(c"walls").at(1).id(), c"c");
+        let item = p.field(c"openings").at(0);
+        assert!(item.is(c"wallId", c"a") && item.flag(c"hingeAtB") && !item.has(c"swingRight"));
+        assert_eq!(item.num(c"offset"), 137.);
+        assert_eq!(
+            item.field(c"mulled").field(c"components").at(1).num(c"x"),
+            30.
+        );
+        let materials = p.field(c"materials");
+        assert_eq!(materials.count(), 5);
+        for (key, value) in [
+            (c"a:left", c"keep"),
+            (c"a:right", c"move"),
+            (c"op:c0:face", c"red"),
+            (c"op:c1:face", c"green"),
+            (c"b2:other", c"safe"),
+        ] {
+            assert!(materials.is(key, value));
+        }
+        let trim = p.field(c"cornerTrims").at(0);
+        assert!(trim.is(c"wallId", c"a") && trim.is(c"end", c"b") && trim.is(c"side", c"right"));
+        let roof = p.field(c"roofPlanes").at(0);
+        assert!(roof.is(c"returnOf", c"a"));
+        let clips = roof.field(c"clipWalls");
+        assert_eq!(clips.count(), 2);
+        assert_eq!(clips.at(1).as_text(), c"a");
+        let layers = p.field(c"objectLayers");
+        assert_eq!(layers.count(), 1);
+        assert!(layers.is(c"wall:a", c"custom"));
     }
 
     #[test]

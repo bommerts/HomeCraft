@@ -494,6 +494,24 @@ fn transfer_references(
     }
 }
 
+pub(crate) fn transfer_wall_anchors(
+    plan: &mut PlanEdit<'_>,
+    from: i32,
+    to: i32,
+    origin: V,
+    axis: V,
+) {
+    let walls = plan.view().field(c"walls");
+    let a = walls.at(from);
+    let b = walls.at(to);
+    if a.is_null() || b.is_null() {
+        return;
+    }
+    let source = WallReference::read(a);
+    let target = (from != to).then(|| b.id().to_owned());
+    transfer_references(plan, source, target.as_deref(), origin, axis);
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn dim_transfer(
     p: *mut Json,
