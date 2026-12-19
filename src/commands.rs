@@ -2413,19 +2413,45 @@ fn tool_history_is_bounded_and_transfers_owned_choices() {
     assert!(history.pop(true).is_none());
 }
 
+/// # Safety
+/// Run on the editor thread with a live catalog. The tool exclusively
+/// owns its options, which must be independent of the catalog.
+pub(crate) unsafe fn select_placement_item(item: PlanRef<'_>) -> bool {
+    let editor = app();
+    if editor.tool.get() != PLACE || item.is_null() {
+        return false;
+    }
+    let items = unsafe { PlanRef::from_raw(scene_library().data) }.field(c"items");
+    let Some(index) = items.child_index(item.as_ptr().cast_mut()) else {
+        return false;
+    };
+    let identity = items.at(index).as_ptr().cast_mut();
+    if editor.item.get() != identity {
+        ACTIVE_ITEM.set(index);
+        editor.item.set(identity);
+        let variant = editor.variant.get();
+        if matches!(variant, STRUCT_COLUMN | STRUCT_SOFFIT) {
+            editor.structure_items.as_array_of_cells()[usize::from(variant == STRUCT_SOFFIT)]
+                .set(identity);
+        }
+        // SAFETY: no messages are sent during this option change.
+        unsafe { PlanEdit::from_raw(editor.tool_options.get()) }.unset(c"width");
+    }
+    true
+}
+
+/// # Safety
+/// Called on the editor thread with initialized catalog and tool options.
+/// The input is an identity and may have left the catalog.
 #[no_mangle]
 pub unsafe extern "C" fn choose_placement_item(item: *mut Json) {
-    let index: i32 = item_index(PlanRef::from_raw(scene_library().data), c"items", item);
-    if app().tool.get() == PLACE && index >= 0 && item != app().item.get() {
-        ACTIVE_ITEM.set(index);
-        app().item.set(item);
-        if app().variant.get() == STRUCT_COLUMN || app().variant.get() == STRUCT_SOFFIT {
-            app().structure_items.as_array_of_cells()
-                [((app().variant.get() == STRUCT_SOFFIT) as i32) as usize]
-                .set(item);
-        }
-        unset(app().tool_options.get(), c"width".as_ptr().cast_mut());
+    if !editor_available() {
+        return;
     }
+    let row = unsafe { PlanRef::from_raw(scene_library().data) }
+        .field(c"items")
+        .resolve_child(item);
+    unsafe { select_placement_item(row) };
 }
 
 #[no_mangle]

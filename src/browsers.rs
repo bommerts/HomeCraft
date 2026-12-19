@@ -1267,12 +1267,6 @@ impl Browser {
             .as_ref()
             .map_or_else(PlanRef::empty, |table| table.view())
     }
-
-    fn edit_properties(&mut self) -> PlanEdit<'_> {
-        self.fields
-            .as_mut()
-            .map_or_else(PlanEdit::missing, |table| table.edit())
-    }
 }
 
 use std::{
@@ -4094,22 +4088,6 @@ impl PropertyPage {
     }
 }
 
-/// # Safety
-/// Run on the editor thread with a live drawing, room graph and panel.
-unsafe fn floor_property_rows(b: *mut Browser) {
-    let Some(tree) = PropertyTree::capture(b) else {
-        return;
-    };
-    let floor = unsafe {
-        FloorProperties::read(
-            PlanRef::from_raw(plan()),
-            app().level.get(),
-            FaceView::from_raw(app().faces.as_ptr()),
-        )
-    };
-    unsafe { tree.show(PropertyPage::floor(floor)) };
-}
-
 impl Browser {
     fn property(&self, row: PlanRef<'_>) -> PlanRef<'_> {
         if row.num(c"type") as i32 == NODE_FIELD {
@@ -4312,302 +4290,396 @@ unsafe fn property_load(b: *mut Browser, row: PlanRef<'_>) {
 }
 
 // Placement choices affect the live tool. They never become plan settings.
-
-unsafe fn tool_choice_field(
-    b: *mut Browser,
-    key: *mut i8,
-    label: *mut i8,
-    value: *mut i8,
-) -> *mut Json {
-    let m = put((*b).edit_properties().as_mut_ptr(), key, node(OBJECT));
-    setstr(
-        m,
-        c"page".as_ptr().cast_mut(),
-        c"Placement".as_ptr().cast_mut(),
-    );
-    setstr(m, c"label".as_ptr().cast_mut(), label);
-    setnum(m, c"type".as_ptr().cast_mut(), CHOICE as f64);
-    setstr(m, c"value".as_ptr().cast_mut(), value);
-    setbool(m, c"tool".as_ptr().cast_mut(), true);
-    return put(m, c"items".as_ptr().cast_mut(), node(ARRAY));
+fn tool_choices<'a>(
+    fields: PlanEdit<'a>,
+    page: &CStr,
+    key: &CStr,
+    label: &CStr,
+    value: &CStr,
+) -> PlanEdit<'a> {
+    let mut fields = fields;
+    fields.replace_object(key);
+    let mut row = fields.into_field(key);
+    row.set_text(c"page", page);
+    row.set_text(c"label", label);
+    row.set_number(c"type", f64::from(CHOICE));
+    row.set_text(c"value", value);
+    row.set_flag(c"tool", true);
+    row.replace(c"items", json::Owned::empty_array());
+    row.into_field(c"items")
 }
 
-unsafe fn tool_option(choices: *mut Json, key: *mut i8, label: *mut i8) {
-    let item: *mut Json = push(choices, node(OBJECT));
-    setstr(item, c"id".as_ptr().cast_mut(), key);
-    setstr(item, c"label".as_ptr().cast_mut(), label);
+fn tool_option(choices: &mut PlanEdit<'_>, key: &CStr, label: &CStr) {
+    let mut item = choices.append_object();
+    item.set_text(c"id", key);
+    item.set_text(c"label", label);
 }
 
-unsafe fn in_cabinet_family(cmd: i32, k: *mut Json) -> bool {
-    if cmd == CAB_BASE || cmd == CAB_WALL {
-        return !is(
-            k,
-            c"type".as_ptr().cast_mut(),
-            c"filler".as_ptr().cast_mut(),
-        ) && (is(
-            k,
-            c"family".as_ptr().cast_mut(),
-            if cmd == CAB_BASE {
-                c"base".as_ptr().cast_mut()
-            } else {
-                c"wall".as_ptr().cast_mut()
-            },
-        ) as i32)
-            != 0;
-    }
-    if cmd == CAB_TALL {
-        return (is(
-            k,
-            c"family".as_ptr().cast_mut(),
-            c"tall".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            && !is(
-                k,
-                c"type".as_ptr().cast_mut(),
-                c"filler".as_ptr().cast_mut(),
-            );
-    }
-    if cmd == CAB_VANITY {
-        return (is(
-            k,
-            c"family".as_ptr().cast_mut(),
-            c"vanity".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            || (is(k, c"type".as_ptr().cast_mut(), c"linen".as_ptr().cast_mut()) as i32) != 0;
-    }
-    return k == cabinet_type(app().item.get());
-}
-
-/// # Safety
-/// The current placement item and plan are readable on the editor thread.
-unsafe fn placement_size() -> Option<ObjectDimensions> {
-    unsafe {
-        ObjectDimensions::for_item(
-            PlanRef::from_raw(scene_library().data),
-            PlanRef::from_raw(plan()),
-            PlanRef::from_raw(app().item.get()),
-        )
-    }
-}
-
-unsafe fn width_option(options: *mut Json, width: f64) {
-    let mut key: [i8; 48] = [0; 48];
-    let mut label: [i8; 64] = [0; 64];
-    snprintf(
-        &raw mut key as *mut i8,
-        size_of::<[i8; 48]>(),
-        c"%.12g".as_ptr().cast_mut(),
-        width,
-    );
-    if find_id(options, &raw mut key as *mut i8).is_null() {
-        plan_length(&raw mut label as *mut i8, width, plan());
-        tool_option(options, &raw mut key as *mut i8, &raw mut label as *mut i8);
-    }
-}
-
-unsafe fn placement_choices(b: *mut Browser, g: *mut Json) {
-    if app().tool.get() == WIRE {
-        let choices: *mut Json = tool_choice_field(
-            b,
-            c"$from".as_ptr().cast_mut(),
-            c"Connect each device from".as_ptr().cast_mut(),
-            if (app().wire_star.get() as i32) != 0 {
-                c"star".as_ptr().cast_mut()
-            } else {
-                c"chain".as_ptr().cast_mut()
-            },
-        );
-        tool_option(
-            choices,
-            c"chain".as_ptr().cast_mut(),
-            c"Previous device (daisy chain)".as_ptr().cast_mut(),
-        );
-        tool_option(
-            choices,
-            c"star".as_ptr().cast_mut(),
-            c"First device (home run)".as_ptr().cast_mut(),
-        );
-        if !app().wire_first.get().is_null() {
-            command_row(
-                b,
-                g,
-                SELECT_TOOL,
-                c"Finish Wiring".as_ptr().cast_mut(),
-                null_mut::<i8>(),
-            );
-        }
-    }
-    if (*mep_tool_kind(app().variant.get())) != 0 {
-        let kinds: *mut Json = property(scene_library().data, c"mep.kinds".as_ptr().cast_mut());
-        let kind: *mut Json = find_id(kinds, mep_tool_kind(app().variant.get()));
-        let choices: *mut Json = tool_choice_field(
-            b,
-            c"$system".as_ptr().cast_mut(),
-            c"System".as_ptr().cast_mut(),
-            id(kind),
-        );
-        {
-            let mut i: i32 = 0;
-            while i < count(kinds) {
-                {
-                    let k: *mut Json = at(kinds, i);
-                    if is(
-                        k,
-                        c"family".as_ptr().cast_mut(),
-                        text(kind, c"family".as_ptr().cast_mut()),
-                    ) {
-                        tool_option(choices, id(k), text(k, c"title".as_ptr().cast_mut()));
-                    }
-                }
-                i += 1;
-            }
-        }
-    }
-    if app().tool.get() != PLACE || app().item.get().is_null() {
-        return;
-    }
-    if app().variant.get() == EL_OUTLET {
-        command_row(
-            b,
-            g,
-            EL_AUTO_OUTLET,
-            c"Auto Place Outlets".as_ptr().cast_mut(),
-            null_mut::<i8>(),
-        );
-    }
-    let mut size = ObjectDimensions::read(PlanRef::from_raw(app().item.get()));
-    let type_: *mut Json = cabinet_type(app().item.get());
-    if !type_.is_null() {
-        let types: *mut Json =
-            property(scene_library().data, c"cabinets.types".as_ptr().cast_mut());
-        let choices: *mut Json = tool_choice_field(
-            b,
-            c"$item".as_ptr().cast_mut(),
-            c"Type".as_ptr().cast_mut(),
-            id(app().item.get()),
-        );
-        {
-            let mut i: i32 = 0;
-            while i < count(types) {
-                {
-                    let item: *mut Json = at(types, i);
-                    if in_cabinet_family(app().variant.get(), item) {
-                        tool_option(choices, id(item), text(item, c"name".as_ptr().cast_mut()));
-                    }
-                }
-                i += 1;
-            }
-        }
-        size = placement_size().unwrap_or(size);
-        let def = size.width;
-        let current: f64 = number(app().tool_options.get(), c"width".as_ptr().cast_mut(), def);
-        size.width = current;
-        let mut key: [i8; 48] = [0; 48];
-        snprintf(
-            &raw mut key as *mut i8,
-            size_of::<[i8; 48]>(),
-            c"%.12g".as_ptr().cast_mut(),
-            current,
-        );
-        let widths: *mut Json = get(type_, c"widths".as_ptr().cast_mut());
-        let options: *mut Json = tool_choice_field(
-            b,
-            c"$width".as_ptr().cast_mut(),
-            c"Width".as_ptr().cast_mut(),
-            &raw mut key as *mut i8,
-        );
-        {
-            let mut i: i32 = 0;
-            while i < count(widths) {
-                width_option(options, (*at(widths, i)).number);
-                i += 1;
-            }
-        }
-        width_option(options, def);
-        width_option(options, current);
-    } else if app().variant.get() == STRUCT_COLUMN || app().variant.get() == STRUCT_SOFFIT {
-        let items: *mut Json = get(scene_library().data, c"items".as_ptr().cast_mut());
-        let choices: *mut Json = tool_choice_field(
-            b,
-            c"$item".as_ptr().cast_mut(),
-            c"Style".as_ptr().cast_mut(),
-            id(app().item.get()),
-        );
-        {
-            let mut i: i32 = 0;
-            while i < count(items) {
-                {
-                    let item: *mut Json = at(items, i);
-                    if is(
-                        item,
-                        c"category".as_ptr().cast_mut(),
-                        text(app().item.get(), c"category".as_ptr().cast_mut()),
-                    ) {
-                        tool_option(choices, id(item), text(item, c"name".as_ptr().cast_mut()));
-                    }
-                }
-                i += 1;
-            }
-        }
-    }
-    let lengths = LengthFormat::of(PlanRef::from_raw(plan()));
-    let format = |n| CString::new(lengths.text(n).as_bytes()).unwrap_or_default();
-    let (w, d) = (format(size.width), format(size.depth));
-    let structural = matches!(app().variant.get(), STRUCT_COLUMN | STRUCT_SOFFIT);
-    let third = format(if structural {
-        size.elevation
-    } else {
-        size.height
-    });
-    let label = if structural {
-        bounded_label(&[&w, c" x ", &d], 223)
-    } else {
-        bounded_label(&[&w, c" x ", &d, c" x ", &third], 223)
+fn in_cabinet_family(cmd: i32, kind: PlanRef<'_>, current: PlanRef<'_>) -> bool {
+    let family = match cmd {
+        CAB_BASE => c"base",
+        CAB_WALL => c"wall",
+        CAB_TALL => c"tall",
+        CAB_VANITY => return kind.is(c"family", c"vanity") || kind.is(c"type", c"linen"),
+        _ => return kind.same_node(current),
     };
-    info_row(
-        b,
-        g,
-        c"size".as_ptr().cast_mut(),
-        c"Size".as_ptr().cast_mut(),
-        label.as_ptr().cast_mut(),
-    );
-    if structural {
-        let height = if app().variant.get() == STRUCT_COLUMN {
-            c"Floor to ceiling".to_owned()
-        } else {
-            bounded_label(&[c"Bottom at ", &third, c", up to the ceiling"], 223)
-        };
-        info_row(
-            b,
-            g,
-            c"height".as_ptr().cast_mut(),
-            c"Height".as_ptr().cast_mut(),
-            height.as_ptr().cast_mut(),
-        );
+    !kind.is(c"type", c"filler") && kind.is(c"family", family)
+}
+
+fn width_key(width: f64) -> CString {
+    CString::new(significant_text(width, 12)).unwrap_or_default()
+}
+
+fn width_option(options: &mut PlanEdit<'_>, lengths: LengthFormat, width: f64) {
+    let key = width_key(width);
+    if options.view().find_id(&key).is_null() {
+        let label = CString::new(lengths.text(width).as_bytes()).unwrap_or_default();
+        tool_option(options, &key, &label);
     }
-    command_row(
-        b,
-        g,
-        ROTATE_ITEM,
-        c"Rotate 90 degrees".as_ptr().cast_mut(),
-        c"Rotate the next placement.".as_ptr().cast_mut(),
+}
+
+struct ToolPanel<'a> {
+    tool: i32,
+    variant: i32,
+    library: PlanRef<'a>,
+    drawing: PlanRef<'a>,
+    item: PlanRef<'a>,
+    options: PlanRef<'a>,
+    first: PlanRef<'a>,
+    star: bool,
+}
+
+impl ToolPanel<'_> {
+    fn active(&self) -> i32 {
+        if self.variant == 0 {
+            self.tool
+        } else {
+            self.variant
+        }
+    }
+
+    fn choices(&self, page: &mut PropertyPage, fields: &mut json::Owned) {
+        let library = self.library;
+        let item = self.item;
+        let placement = c"Placement";
+        if self.tool == WIRE {
+            let mut from = tool_choices(
+                fields.edit(),
+                placement,
+                c"$from",
+                c"Connect each device from",
+                if self.star { c"star" } else { c"chain" },
+            );
+            tool_option(&mut from, c"chain", c"Previous device (daisy chain)");
+            tool_option(&mut from, c"star", c"First device (home run)");
+            if !self.first.is_null() {
+                page.command(SELECT_TOOL, c"Finish Wiring");
+            }
+        }
+        let system = run_kind(self.variant);
+        if !system.is_empty() {
+            let kinds = library.property(c"mep.kinds");
+            let kind = kinds.find_id(system);
+            let mut choices =
+                tool_choices(fields.edit(), placement, c"$system", c"System", kind.id());
+            for k in kinds
+                .children()
+                .filter(|k| k.is(c"family", kind.text(c"family")))
+            {
+                tool_option(&mut choices, k.id(), k.text(c"title"));
+            }
+        }
+        if self.tool != PLACE || item.is_null() {
+            return;
+        }
+        if self.variant == EL_OUTLET {
+            page.command(EL_AUTO_OUTLET, c"Auto Place Outlets");
+        }
+        let mut size = ObjectDimensions::read(item);
+        let kind = cabinet_spec(library, item);
+        let structural = matches!(self.variant, STRUCT_COLUMN | STRUCT_SOFFIT);
+        let lengths = LengthFormat::of(self.drawing);
+        if !kind.is_null() {
+            let mut choices = tool_choices(fields.edit(), placement, c"$item", c"Type", item.id());
+            for style in library
+                .property(c"cabinets.types")
+                .children()
+                .filter(|&s| in_cabinet_family(self.variant, s, kind))
+            {
+                tool_option(&mut choices, style.id(), style.text(c"name"));
+            }
+            size = ObjectDimensions::for_item(library, self.drawing, item).unwrap_or(size);
+            let default = size.width;
+            size.width = self.options.number(c"width", default);
+            let mut widths = tool_choices(
+                fields.edit(),
+                placement,
+                c"$width",
+                c"Width",
+                &width_key(size.width),
+            );
+            for n in kind
+                .field(c"widths")
+                .children()
+                .map(PlanRef::scalar_number)
+                .chain([default, size.width])
+            {
+                width_option(&mut widths, lengths, n);
+            }
+        } else if structural {
+            let mut choices = tool_choices(fields.edit(), placement, c"$item", c"Style", item.id());
+            for style in library
+                .field(c"items")
+                .children()
+                .filter(|s| s.is(c"category", item.text(c"category")))
+            {
+                tool_option(&mut choices, style.id(), style.text(c"name"));
+            }
+        }
+        let format = |n| CString::new(lengths.text(n).as_bytes()).unwrap_or_default();
+        let (w, d) = (format(size.width), format(size.depth));
+        let third = format(if structural {
+            size.elevation
+        } else {
+            size.height
+        });
+        let label = if structural {
+            bounded_label(&[&w, c" x ", &d], 223)
+        } else {
+            bounded_label(&[&w, c" x ", &d, c" x ", &third], 223)
+        };
+        page.info(c"size", c"Size", &label);
+        if structural {
+            let height = if self.variant == STRUCT_COLUMN {
+                c"Floor to ceiling".to_owned()
+            } else {
+                bounded_label(&[c"Bottom at ", &third, c", up to the ceiling"], 223)
+            };
+            page.info(c"height", c"Height", &height);
+        }
+        page.action(
+            ROTATE_ITEM,
+            c"Rotate 90 degrees",
+            Some(c"Rotate the next placement."),
+        );
+        page.command(SELECT_TOOL, c"Done");
+        page.command(LIBRARY_PANEL, c"Open Library Browser");
+    }
+
+    fn defaults(&self) -> Option<CString> {
+        let v = self.variant;
+        let category = self.item.text(c"category").to_bytes();
+        let key = match v {
+            FRAME_JOIST..=FRAME_REF => c"framing",
+            DORMER | FLOAT_DORMER => c"dormers",
+            CAM_PLACE..=CAM_WALL => *[
+                c"cameras.fullCamera",
+                c"cameras.section",
+                c"cameras.backClipped",
+                c"cameras.wallElevation",
+            ]
+            .get((v - CAM_PLACE) as usize)?,
+            _ if self.tool == WALK_PATH => c"cameras.walkPath",
+            _ if self.tool == WIRE => c"electrical-connection",
+            SITE_PROPERTY => c"location",
+            SITE_BOUNDARY..=SITE_VALLEY | SITE_SPLINE..=SITE_CURB_CURVE => c"site",
+            _ if (SITE_BOUNDARY..=SITE_VALLEY).contains(&self.tool) => c"site",
+            TRIM_BOARD => c"corner-boards",
+            TRIM_QUOIN => c"quoins",
+            MOLD_LINE | MOLD_PATH => c"moldings",
+            NOTE_RICH => c"rich-text",
+            NOTE_CALLOUT => c"callouts",
+            NOTE_MARK | NOTE_POINT | NOTE_FLAG | NOTE_CLOUD | NOTE_NORTH => c"markers",
+            _ if self.tool == TEXT_TOOL => c"text",
+            _ if self.tool == DIMENSION => c"dimensions",
+            _ if self.tool == PLACE
+                && !self.item.is_null()
+                && ((EL_OUTLET..=EL_LIGHT).contains(&v) || self.item.has(c"electrical")) =>
+            {
+                c"electrical"
+            }
+            _ if self.tool == PLACE && category.starts_with(b"Plants/") => c"site-plants",
+            _ if self.tool == PLACE && category.starts_with(b"Cabinets") => match v {
+                CAB_WALL | CAB_WALL_FILLER => c"cabinets-wall",
+                CAB_TALL | CAB_TALL_FILLER => c"cabinets-tall",
+                _ => c"cabinets-base",
+            },
+            _ => {
+                let kind = run_kind(self.active());
+                return (!kind.is_empty()).then(|| bounded_label(&[c"mep-defaults-", kind], 63));
+            }
+        };
+        Some(key.to_owned())
+    }
+
+    fn page(&self) -> Option<PropertyPage> {
+        let defaults = self.defaults();
+        if defaults.is_none() && (self.tool != PLACE || self.item.is_null()) {
+            return None;
+        }
+        let mut page = PropertyPage::default();
+        let title = if self.tool == PLACE {
+            self.item.text(c"name")
+        } else {
+            action_label(self.library, self.active())
+        };
+        page.group(c"tool", title, true);
+        let mut fields = json::Owned::empty_object();
+        self.choices(&mut page, &mut fields);
+        if let Some(section) = defaults {
+            page.edit_defaults(&section, true);
+            page.defaults = Some(section);
+            if (FRAME_JOIST..=FRAME_REF).contains(&self.variant) {
+                page.command(FRAME_LEVEL, c"Framing on This Floor...");
+                page.command(FRAME_HEADERS, c"Header Sizes...");
+            }
+            if self.variant == SITE_PROPERTY {
+                page.info(
+                    c"parcel",
+                    c"Draw",
+                    c"Click each corner. Click the first corner again to close the parcel.",
+                );
+                page.command(SITE_BEARINGS, c"Enter Bearings and Distances...");
+            }
+            if self.tool == WIRE {
+                let name = if self.first.is_null() {
+                    c"Click a device"
+                } else {
+                    self.library
+                        .field(c"items")
+                        .field(self.first.text(c"catalogId"))
+                        .text(c"name")
+                };
+                page.info(c"start", c"Started at", name);
+            }
+        }
+        page.show_fields(Some(fields));
+        Some(page)
+    }
+}
+
+fn device_field(variant: i32, key: &CStr) -> bool {
+    let Some(slot) = key.to_bytes().strip_prefix(b"electrical.library.") else {
+        if variant == EL_LIGHT || key.to_bytes().starts_with(b"_") {
+            return false;
+        }
+        if matches!(
+            key.to_bytes(),
+            b"electrical.useDefaultHeights" | b"electrical.cabinetSide"
+        ) {
+            return true;
+        }
+        return if variant == EL_SWITCH {
+            matches!(
+                key.to_bytes(),
+                b"electrical.switchHeight" | b"electrical.autoSwitches"
+            )
+        } else {
+            matches!(
+                key.to_bytes(),
+                b"electrical.outletHeight"
+                    | b"electrical.aboveCabinet"
+                    | b"electrical.garageHeight"
+            )
+        };
+    };
+    match variant {
+        EL_OUTLET => slot.starts_with(b"outlet") && slot != b"outlet220",
+        EL_GFCI => matches!(slot, b"outletGfci" | b"outletExterior"),
+        EL_220 => slot == b"outlet220",
+        EL_SWITCH => slot.starts_with(b"switch"),
+        EL_LIGHT => slot.starts_with(b"light") && slot != b"lightSink",
+        _ => false,
+    }
+}
+
+fn tool_field(active: i32, variant: i32, key: &CStr) -> bool {
+    let terrain = match active {
+        SITE_HILL => Some(c"site.hillHeight"),
+        SITE_VALLEY => Some(c"site.valleyDepth"),
+        SITE_RAISED => Some(c"site.raisedHeight"),
+        SITE_LOWERED => Some(c"site.loweredDepth"),
+        SITE_WALL | SITE_WALL_CURVE | SITE_RETAIN | SITE_RETAIN_CURVE => {
+            Some(c"site.terrainWallHeight")
+        }
+        SITE_CURB | SITE_CURB_CURVE => Some(c"site.curbHeight"),
+        _ => None,
+    };
+    if let Some(wanted) = terrain {
+        return key == wanted;
+    }
+    match variant {
+        EL_OUTLET..=EL_LIGHT => device_field(variant, key),
+        DIM_POINTS => key == c"p2pOrientation",
+        NOTE_CLOUD => key == c"cloudArc",
+        NOTE_NORTH => key.to_bytes().starts_with(b"north"),
+        _ => true,
+    }
+}
+
+#[test]
+fn tool_defaults_match_only_the_current_electrical_or_site_options() {
+    for (cmd, key, show) in [
+        (EL_OUTLET, c"electrical.library.outlet110", true),
+        (EL_OUTLET, c"electrical.library.outlet220", false),
+        (EL_GFCI, c"electrical.library.outletExterior", true),
+        (EL_LIGHT, c"electrical.library.lightSink", false),
+        (EL_LIGHT, c"electrical.library.lightCeiling", true),
+        (EL_SWITCH, c"electrical.switchHeight", true),
+        (EL_LIGHT, c"electrical.cabinetSide", false),
+        (SITE_VALLEY, c"site.valleyDepth", true),
+        (SITE_VALLEY, c"site.hillHeight", false),
+        (NOTE_NORTH, c"northLabel", true),
+        (NOTE_NORTH, c"cloudArc", false),
+        (DIM_POINTS, c"p2pOrientation", true),
+    ] {
+        assert_eq!(tool_field(cmd, cmd, key), show);
+    }
+}
+
+#[test]
+fn cabinet_placement_keeps_catalog_order_and_deduplicates_widths() {
+    let library=json::Owned::from_bytes(br#"{"items":{"x":{"id":"x","category":"Cabinets/Base"}},"cabinets":{"types":{"x":{"id":"x","name":"Sink","family":"base","width":24,"widths":[18,24,18,42]},"y":{"id":"y","name":"Filler","family":"base","type":"filler"}}}}"#).unwrap();
+    let options = json::Owned::from_bytes(br#"{"width":32.125}"#).unwrap();
+    let model = ToolPanel {
+        tool: PLACE,
+        variant: CAB_BASE,
+        library: library.view(),
+        drawing: PlanRef::empty(),
+        item: library.view().property(c"items.x"),
+        options: options.view(),
+        first: PlanRef::empty(),
+        star: false,
+    };
+    let page = model.page().unwrap();
+    assert_eq!(page.defaults.as_deref(), Some(c"cabinets-base"));
+    let table = page.fields.unwrap();
+    assert_eq!(table.view().property(c"$item.items").count(), 1);
+    let ids = table
+        .view()
+        .property(c"$width.items")
+        .children()
+        .map(|r| r.id())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, [c"18", c"24", c"42", c"32.125"]);
+}
+
+fn paint_layer_page(library: PlanRef<'_>, drawing: PlanRef<'_>, picked: &CStr) -> PropertyPage {
+    let mut fields = json::Owned::empty_object();
+    let mut choices = tool_choices(
+        fields.edit(),
+        c"Layer Painter",
+        c"$paintLayer",
+        c"Layer",
+        picked,
     );
-    command_row(
-        b,
-        g,
-        SELECT_TOOL,
-        c"Done".as_ptr().cast_mut(),
-        null_mut::<i8>(),
-    );
-    command_row(
-        b,
-        g,
-        LIBRARY_PANEL,
-        c"Open Library Browser".as_ptr().cast_mut(),
-        null_mut::<i8>(),
-    );
+    tool_option(&mut choices, c"", c"Use default layer");
+    append_layer_choices(choices, library, drawing, false);
+    let mut page = PropertyPage::default();
+    page.show_fields(Some(fields));
+    page.command(NEW_LAYER, c"New Layer...");
+    page.command(SELECT_TOOL, c"Finish Painting");
+    page
 }
 
 /// # Safety
@@ -4658,7 +4730,7 @@ unsafe fn apply_tool_choice(key: &CStr, value: &CStr) -> bool {
             if item.is_null() {
                 return false;
             }
-            unsafe { choose_placement_item(item.as_ptr().cast_mut()) };
+            return unsafe { select_placement_item(item) };
         }
         b"$width" if editor.tool.get() == PLACE => {
             let library = unsafe { PlanRef::from_raw(scene_library().data) };
@@ -4672,7 +4744,9 @@ unsafe fn apply_tool_choice(key: &CStr, value: &CStr) -> bool {
             if !(0.25..=600.).contains(&width) {
                 return false;
             }
-            let Some(size) = (unsafe { placement_size() }) else {
+            let Some(size) =
+                ObjectDimensions::for_item(library, unsafe { PlanRef::from_raw(plan()) }, item)
+            else {
                 return false;
             };
             // SAFETY: options belong exclusively to this tool and no
@@ -5006,7 +5080,7 @@ unsafe fn apply_property_source(
     unsafe { source.apply(fields.view(), changes) }
 }
 
-unsafe fn placement_command() -> i32 {
+fn placement_command() -> i32 {
     if app().tool.get() == PAINT_TOOL {
         return MAT_OPTIONS;
     }
@@ -5028,10 +5102,7 @@ unsafe fn placement_command() -> i32 {
     {
         return NEW_DECK_OPTIONS;
     }
-    if (roof_placement() as i32) != 0
-        && app().variant.get() != DORMER
-        && app().variant.get() != FLOAT_DORMER
-    {
+    if roof_placement() && app().variant.get() != DORMER && app().variant.get() != FLOAT_DORMER {
         return NEW_ROOF_OPTIONS;
     }
     if WallTool::current().preset.is_some() {
@@ -5040,793 +5111,276 @@ unsafe fn placement_command() -> i32 {
     return 0;
 }
 
-unsafe fn next_placement(b: *mut Browser) {
-    let cmd: i32 = (*b).placement;
-    let mut heading: *mut i8 = action_name(if app().variant.get() != 0 {
-        app().variant.get()
-    } else {
-        app().tool.get()
-    });
-    if (*heading) == 0 {
-        heading = c"New placement".as_ptr().cast_mut();
-    }
-    let g: *mut Json = group_row(
-        b,
-        null_mut::<Json>(),
-        c"placement".as_ptr().cast_mut(),
-        heading,
-        true,
-    );
-    (*b).fields = PropertySource::Placement(cmd).collect();
-    'cases1: {
-        match cmd {
-            MAT_OPTIONS => {
-                info_row(
-                    b,
-                    g,
-                    c"material".as_ptr().cast_mut(),
-                    c"Material".as_ptr().cast_mut(),
-                    if !paint_current().is_null() {
-                        text(paint_current(), c"name".as_ptr().cast_mut())
-                    } else {
-                        c"Default".as_ptr().cast_mut()
-                    },
-                );
-                command_row(
-                    b,
-                    g,
-                    cmd,
-                    c"Material Painter Settings...".as_ptr().cast_mut(),
-                    null_mut::<i8>(),
-                );
-                command_row(
-                    b,
-                    g,
-                    MATERIAL_PANEL,
-                    c"Open Materials Library".as_ptr().cast_mut(),
-                    null_mut::<i8>(),
-                );
-                command_row(
-                    b,
-                    g,
-                    PAINT_PICK,
-                    c"Pick a Material".as_ptr().cast_mut(),
-                    null_mut::<i8>(),
-                );
-                command_row(
-                    b,
-                    g,
-                    MAT_RESTORE,
-                    c"Use Default Material".as_ptr().cast_mut(),
-                    null_mut::<i8>(),
-                );
-            }
-            NEW_WALL_OPTIONS => {
-                let rail: bool = app().variant.get() == DRAW_RAILING;
-                let foundation: bool =
-                    app().tool.get() == FOUNDATION || app().variant.get() == SLAB_FOOTING;
-                let preset = WallTool::current().preset;
-                command_row(
-                    b,
-                    g,
-                    cmd,
-                    if (rail as i32) != 0 {
-                        c"New Railing Settings...".as_ptr().cast_mut()
-                    } else {
-                        c"New Wall Settings...".as_ptr().cast_mut()
-                    },
-                    null_mut::<i8>(),
-                );
-                if (rail as i32) != 0
-                    || preset.is_some_and(|p| p.width != 0. || p.height != 0. || p.kind != 0)
-                {
-                    command_row(
-                        b,
-                        g,
-                        RESET_WALL_OPTIONS,
-                        c"Use Plan Defaults".as_ptr().cast_mut(),
-                        null_mut::<i8>(),
-                    );
-                }
-                if foundation {
-                    command_row(
-                        b,
-                        g,
-                        FOUNDATION_DEFAULTS,
-                        c"Foundation Defaults...".as_ptr().cast_mut(),
-                        null_mut::<i8>(),
-                    );
-                } else if rail {
-                    command_row(
-                        b,
-                        g,
-                        STAIR_DEFAULTS,
-                        c"Stair and Ramp Defaults...".as_ptr().cast_mut(),
-                        null_mut::<i8>(),
-                    );
-                } else {
-                    command_row(
-                        b,
-                        g,
-                        WALL_DEFAULTS,
-                        c"Wall Defaults...".as_ptr().cast_mut(),
-                        null_mut::<i8>(),
-                    );
-                }
-                break 'cases1;
-            }
-            NEW_OPENING_OPTIONS => {
-                let opening: *mut Json = opening_preset();
-                if !(*b).property_table().has(c"style") {
-                    info_row(
-                        b,
-                        g,
-                        c"style".as_ptr().cast_mut(),
-                        c"Style".as_ptr().cast_mut(),
-                        text(
-                            definition(scene_library(), opening),
-                            c"label".as_ptr().cast_mut(),
-                        ),
-                    );
-                }
-                drop(opening);
-                command_row(
-                    b,
-                    g,
-                    cmd,
-                    c"New Opening Settings...".as_ptr().cast_mut(),
-                    null_mut::<i8>(),
-                );
-                if !get(app().tool_options.get(), c"width".as_ptr().cast_mut()).is_null()
-                    || !get(app().tool_options.get(), c"height".as_ptr().cast_mut()).is_null()
-                    || !get(app().tool_options.get(), c"sill".as_ptr().cast_mut()).is_null()
-                {
-                    command_row(
-                        b,
-                        g,
-                        RESET_OPENING_OPTIONS,
-                        c"Use Plan Defaults".as_ptr().cast_mut(),
-                        null_mut::<i8>(),
-                    );
-                }
-                command_row(
-                    b,
-                    g,
-                    OPENING_DEFAULTS,
-                    c"Door and Window Defaults...".as_ptr().cast_mut(),
-                    null_mut::<i8>(),
-                );
-                break 'cases1;
-            }
-            NEW_BEAM_OPTIONS => {
-                let mut beam = json::Owned::empty_object();
-                let at = app().mouse.get();
-                apply_beam_preset(beam.edit(), app().beam_preset.get(), at, at);
-                let label = beam_description(beam.view(), false);
-                info_row(
-                    b,
-                    g,
-                    c"new-stock".as_ptr().cast_mut(),
-                    c"Size".as_ptr().cast_mut(),
-                    label.as_ptr().cast_mut(),
-                );
-                command_row(
-                    b,
-                    g,
-                    cmd,
-                    c"New Beam Settings...".as_ptr().cast_mut(),
-                    null_mut::<i8>(),
-                );
-                if app().beam_preset.get().plies != 0 {
-                    command_row(
-                        b,
-                        g,
-                        RESET_BEAM_OPTIONS,
-                        c"Restore Beam Defaults".as_ptr().cast_mut(),
-                        null_mut::<i8>(),
-                    );
-                }
-                break 'cases1;
-            }
-            NEW_DECK_OPTIONS => {
-                command_row(
-                    b,
-                    g,
-                    cmd,
-                    c"New Platform Settings...".as_ptr().cast_mut(),
-                    null_mut::<i8>(),
-                );
-                command_row(
-                    b,
-                    g,
-                    RESET_DECK_OPTIONS,
-                    c"Restore Defaults".as_ptr().cast_mut(),
-                    null_mut::<i8>(),
-                );
-            }
-            NEW_SITE_OPTIONS => {
-                let v0: i32 = app().variant.get();
-                let fence: bool = v0 == SITE_FENCE;
-                let drive: bool = v0 == DRIVE || v0 == SITE_DRIVE_CURVE || v0 == SITE_DRIVE_LINE;
-                let walk: bool = v0 == SIDEWALK || v0 == SITE_WALK_CURVE || v0 == SITE_WALK_LINE;
-                command_row(
-                    b,
-                    g,
-                    cmd,
-                    if (fence as i32) != 0 {
-                        c"New Fence Settings...".as_ptr().cast_mut()
-                    } else {
-                        c"New Paving Settings...".as_ptr().cast_mut()
-                    },
-                    null_mut::<i8>(),
-                );
-                if !drive && !walk {
-                    command_row(
-                        b,
-                        g,
-                        RESET_SITE_OPTIONS,
-                        if (fence as i32) != 0 {
-                            c"Use Plan Defaults".as_ptr().cast_mut()
-                        } else {
-                            c"Restore Default Material".as_ptr().cast_mut()
-                        },
-                        null_mut::<i8>(),
-                    );
-                }
-                let row: *mut Json = command_row(
-                    b,
-                    g,
-                    DEFAULTS,
-                    c"Edit Tool Defaults...".as_ptr().cast_mut(),
-                    c"These settings are saved in the plan.".as_ptr().cast_mut(),
-                );
-                if !row.is_null() {
-                    setstr(
-                        row,
-                        c"section".as_ptr().cast_mut(),
-                        if (fence as i32) != 0 {
-                            c"site-fencing".as_ptr().cast_mut()
-                        } else {
-                            (if (drive as i32) != 0 {
-                                c"site-driveways".as_ptr().cast_mut()
-                            } else {
-                                (if (walk as i32) != 0 || v0 == SITE_PATH {
-                                    c"site-sidewalks".as_ptr().cast_mut()
-                                } else {
-                                    c"site".as_ptr().cast_mut()
-                                })
-                            })
-                        },
-                    );
-                }
-                break 'cases1;
-            }
-            NEW_ROOF_OPTIONS => {
-                command_row(
-                    b,
-                    g,
-                    cmd,
-                    c"New Placement Settings...".as_ptr().cast_mut(),
-                    null_mut::<i8>(),
-                );
-                command_row(
-                    b,
-                    g,
-                    RESET_ROOF_OPTIONS,
-                    if app().variant.get() == ROOF_PLANE || app().variant.get() == CEILING_PLANE {
-                        c"Use Build Roof Defaults".as_ptr().cast_mut()
-                    } else {
-                        c"Restore Defaults".as_ptr().cast_mut()
-                    },
-                    null_mut::<i8>(),
-                );
-            }
-            NEW_STAIR_OPTIONS => {
-                let point = app().mouse.get();
-                if let Some(stair) = editor_stair_draft(point, point, true, false) {
-                    let drawing = PlanRef::from_raw(plan());
-                    let label =
-                        describe_stair(drawing, stair.view(), stair_profile(drawing, stair.view()));
-                    info_row(
-                        b,
-                        g,
-                        c"st-info".as_ptr().cast_mut(),
-                        c"From this floor".as_ptr().cast_mut(),
-                        label.as_ptr().cast_mut(),
-                    );
-                }
-                if app().stair_kind.get() == 1 || app().stair_kind.get() == 2 {
-                    command_row(
-                        b,
-                        g,
-                        NEW_SHAPED_STAIR,
-                        c"New Shaped Staircase...".as_ptr().cast_mut(),
-                        null_mut::<i8>(),
-                    );
-                }
-                command_row(
-                    b,
-                    g,
-                    cmd,
-                    c"New Placement Settings...".as_ptr().cast_mut(),
-                    null_mut::<i8>(),
-                );
-                if (app().stair_kind.get() == 0 || app().stair_kind.get() == 6)
-                    && app().variant.get() != STAIR_KIND
-                {
-                    command_row(
-                        b,
-                        g,
-                        STAIR_DOWN,
-                        if (app().stair_down.get() as i32) != 0 {
-                            c"Draw Up".as_ptr().cast_mut()
-                        } else {
-                            c"Draw Down".as_ptr().cast_mut()
-                        },
-                        null_mut::<i8>(),
-                    );
-                }
-                command_row(
-                    b,
-                    g,
-                    RESET_STAIR_OPTIONS,
-                    c"Use Plan Defaults".as_ptr().cast_mut(),
-                    null_mut::<i8>(),
-                );
-                command_row(
-                    b,
-                    g,
-                    STAIR_DEFAULTS,
-                    c"Stair and Ramp Defaults...".as_ptr().cast_mut(),
-                    null_mut::<i8>(),
-                );
-                break 'cases1;
-            }
-            _ => {}
-        }
-    }
-    property_field_rows(b);
-}
-
-fn terrain_tool_setting(cmd: i32) -> *mut i8 {
-    'cases1: {
-        match cmd {
-            SITE_HILL => {
-                return c"site.hillHeight".as_ptr().cast_mut();
-            }
-            SITE_VALLEY => {
-                return c"site.valleyDepth".as_ptr().cast_mut();
-            }
-            SITE_RAISED => {
-                return c"site.raisedHeight".as_ptr().cast_mut();
-            }
-            SITE_LOWERED => {
-                return c"site.loweredDepth".as_ptr().cast_mut();
-            }
-            SITE_WALL | SITE_WALL_CURVE | SITE_RETAIN | SITE_RETAIN_CURVE => {
-                return c"site.terrainWallHeight".as_ptr().cast_mut();
-            }
-            SITE_CURB | SITE_CURB_CURVE => {
-                return c"site.curbHeight".as_ptr().cast_mut();
-            }
-            _ => {
-                return null_mut::<i8>();
-            }
-        }
-    }
-}
-
-unsafe fn tool_defaults(buffer: *mut i8) -> *mut i8 {
-    let v0: i32 = app().variant.get();
-    if frame_tool() {
-        return c"framing".as_ptr().cast_mut();
-    }
-    if v0 == DORMER || v0 == FLOAT_DORMER {
-        return c"dormers".as_ptr().cast_mut();
-    }
-    if v0 >= CAM_PLACE && v0 <= CAM_WALL {
-        let mut keys: [*mut i8; 4] = [
-            c"cameras.fullCamera".as_ptr().cast_mut(),
-            c"cameras.section".as_ptr().cast_mut(),
-            c"cameras.backClipped".as_ptr().cast_mut(),
-            c"cameras.wallElevation".as_ptr().cast_mut(),
-        ];
-        return keys[(v0 - CAM_PLACE) as usize];
-    }
-    if app().tool.get() == WALK_PATH {
-        return c"cameras.walkPath".as_ptr().cast_mut();
-    }
-    if app().tool.get() == WIRE {
-        return c"electrical-connection".as_ptr().cast_mut();
-    }
-    if v0 == SITE_PROPERTY {
-        return c"location".as_ptr().cast_mut();
-    }
-    if (app().tool.get() >= SITE_BOUNDARY && app().tool.get() <= SITE_VALLEY)
-        || (v0 >= SITE_BOUNDARY && v0 <= SITE_VALLEY)
-        || (v0 >= SITE_SPLINE && v0 <= SITE_CURB_CURVE)
-    {
-        return c"site".as_ptr().cast_mut();
-    }
-    if v0 == TRIM_BOARD {
-        return c"corner-boards".as_ptr().cast_mut();
-    }
-    if v0 == TRIM_QUOIN {
-        return c"quoins".as_ptr().cast_mut();
-    }
-    if v0 == MOLD_LINE || v0 == MOLD_PATH {
-        return c"moldings".as_ptr().cast_mut();
-    }
-    if v0 == NOTE_RICH {
-        return c"rich-text".as_ptr().cast_mut();
-    }
-    if v0 == NOTE_CALLOUT {
-        return c"callouts".as_ptr().cast_mut();
-    }
-    if v0 == NOTE_MARK
-        || v0 == NOTE_POINT
-        || v0 == NOTE_FLAG
-        || v0 == NOTE_CLOUD
-        || v0 == NOTE_NORTH
-    {
-        return c"markers".as_ptr().cast_mut();
-    }
-    if app().tool.get() == TEXT_TOOL {
-        return c"text".as_ptr().cast_mut();
-    }
-    if app().tool.get() == DIMENSION {
-        return c"dimensions".as_ptr().cast_mut();
-    }
-    if app().tool.get() == PLACE && !app().item.get().is_null() {
-        if (v0 >= EL_OUTLET && v0 <= EL_LIGHT)
-            || !get(app().item.get(), c"electrical".as_ptr().cast_mut()).is_null()
-        {
-            return c"electrical".as_ptr().cast_mut();
-        }
-        if strncmp(
-            text(app().item.get(), c"category".as_ptr().cast_mut()),
-            c"Plants/".as_ptr().cast_mut(),
-            7usize,
-        ) == 0
-        {
-            return c"site-plants".as_ptr().cast_mut();
-        }
-        if strncmp(
-            text(app().item.get(), c"category".as_ptr().cast_mut()),
-            c"Cabinets".as_ptr().cast_mut(),
-            8usize,
-        ) == 0
-        {
-            return if v0 == CAB_WALL || v0 == CAB_WALL_FILLER {
-                c"cabinets-wall".as_ptr().cast_mut()
-            } else {
-                (if v0 == CAB_TALL || v0 == CAB_TALL_FILLER {
-                    c"cabinets-tall".as_ptr().cast_mut()
-                } else {
-                    c"cabinets-base".as_ptr().cast_mut()
-                })
-            };
-        }
-    }
-    let kind: *mut i8 = mep_tool_kind(if v0 != 0 { v0 } else { app().tool.get() });
-    if (*kind) != 0 {
-        snprintf(
-            buffer,
-            64usize,
-            c"mep-defaults-%s".as_ptr().cast_mut(),
-            kind,
-        );
-        return buffer;
-    }
-    return null_mut::<i8>();
-}
-
-unsafe fn device_field(key: *mut i8) -> bool {
-    let prefix: *mut i8 = c"electrical.library.".as_ptr().cast_mut();
-    let v0: i32 = app().variant.get();
-    if strncmp(key, prefix, strlen(prefix)) != 0 {
-        if v0 == EL_LIGHT || (*key.offset(0isize) as i32) == 95 {
-            return false;
-        }
-        if strcmp(key, c"electrical.useDefaultHeights".as_ptr().cast_mut()) == 0
-            || strcmp(key, c"electrical.cabinetSide".as_ptr().cast_mut()) == 0
-        {
-            return true;
-        }
-        if v0 == EL_SWITCH {
-            return strcmp(key, c"electrical.switchHeight".as_ptr().cast_mut()) == 0
-                || strcmp(key, c"electrical.autoSwitches".as_ptr().cast_mut()) == 0;
-        }
-        return strcmp(key, c"electrical.outletHeight".as_ptr().cast_mut()) == 0
-            || strcmp(key, c"electrical.aboveCabinet".as_ptr().cast_mut()) == 0
-            || strcmp(key, c"electrical.garageHeight".as_ptr().cast_mut()) == 0;
-    }
-    let slot: *mut i8 = key.offset(strlen(prefix) as isize);
-    'cases1: {
-        match v0 {
-            EL_OUTLET => {
-                return strncmp(slot, c"outlet".as_ptr().cast_mut(), 6usize) == 0
-                    && !(strcmp(slot, c"outlet220".as_ptr().cast_mut()) == 0);
-            }
-            EL_GFCI => {
-                return strcmp(slot, c"outletGfci".as_ptr().cast_mut()) == 0
-                    || strcmp(slot, c"outletExterior".as_ptr().cast_mut()) == 0;
-            }
-            EL_220 => {
-                return strcmp(slot, c"outlet220".as_ptr().cast_mut()) == 0;
-            }
-            EL_SWITCH => {
-                return strncmp(slot, c"switch".as_ptr().cast_mut(), 6usize) == 0;
-            }
-            EL_LIGHT => {
-                return strncmp(slot, c"light".as_ptr().cast_mut(), 5usize) == 0
-                    && !(strcmp(slot, c"lightSink".as_ptr().cast_mut()) == 0);
-            }
-            _ => {}
-        }
-    }
-    return false;
-}
-
-unsafe fn tool_property_rows(b: *mut Browser) {
-    (*b).placement = placement_command();
-    (*b).defaults_key[0] = 0 as i8;
-    if (*b).placement != 0 {
-        next_placement(b);
-        return;
-    }
-    let mut key: [i8; 64] = [0; 64];
-    let section: *mut i8 = tool_defaults(&raw mut key as *mut i8);
-    let tool: i32 = if app().variant.get() != 0 {
-        app().variant.get()
-    } else {
-        app().tool.get()
+/// # Safety
+/// The editor owns its initialized tool state. The property pass uses a
+/// private draft. No drawing references may cross the pass or any UI call.
+unsafe fn next_placement(cmd: i32) -> PropertyPage {
+    let fields = unsafe { PropertySource::Placement(cmd).collect() };
+    let editor = app();
+    let variant = editor.variant.get();
+    let tool = editor.tool.get();
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    let heading = action_label(library, if variant != 0 { variant } else { tool });
+    let mut page = PropertyPage {
+        placement: cmd,
+        ..PropertyPage::default()
     };
-    if section.is_null() && (app().tool.get() != PLACE || app().item.get().is_null()) {
-        floor_property_rows(b);
-        return;
-    }
-    let g: *mut Json = group_row(
-        b,
-        null_mut::<Json>(),
-        c"tool".as_ptr().cast_mut(),
-        if app().tool.get() == PLACE {
-            text(app().item.get(), c"name".as_ptr().cast_mut())
+    page.group(
+        c"placement",
+        if heading.is_empty() {
+            c"New placement"
         } else {
-            action_name(tool)
+            heading
         },
         true,
     );
-    (*b).fields = Some(json::Owned::empty_object());
-    placement_choices(b, g);
-    if !section.is_null() {
-        snprintf(
-            &raw mut (*b).defaults_key as *mut i8,
-            size_of::<[i8; 64]>(),
-            c"%s".as_ptr().cast_mut(),
-            section,
-        );
-        let row: *mut Json = command_row(
-            b,
-            g,
-            DEFAULTS,
-            c"Edit Tool Defaults...".as_ptr().cast_mut(),
-            c"These settings are saved in the plan.".as_ptr().cast_mut(),
-        );
-        if !row.is_null() {
-            setstr(
-                row,
-                c"id".as_ptr().cast_mut(),
-                c"tool:defaults".as_ptr().cast_mut(),
-            );
-            setstr(row, c"section".as_ptr().cast_mut(), section);
-        }
-        if frame_tool() {
-            command_row(
-                b,
-                g,
-                FRAME_LEVEL,
-                c"Framing on This Floor...".as_ptr().cast_mut(),
-                null_mut::<i8>(),
-            );
-            command_row(
-                b,
-                g,
-                FRAME_HEADERS,
-                c"Header Sizes...".as_ptr().cast_mut(),
-                null_mut::<i8>(),
-            );
-        }
-        if app().variant.get() == SITE_PROPERTY {
-            info_row(
-                b,
-                g,
-                c"parcel".as_ptr().cast_mut(),
-                c"Draw".as_ptr().cast_mut(),
-                c"Click each corner. Click the first corner again to close the parcel."
-                    .as_ptr()
-                    .cast_mut(),
-            );
-            command_row(
-                b,
-                g,
-                SITE_BEARINGS,
-                c"Enter Bearings and Distances...".as_ptr().cast_mut(),
-                null_mut::<i8>(),
-            );
-        }
-        if app().tool.get() == WIRE {
-            info_row(
-                b,
-                g,
-                c"start".as_ptr().cast_mut(),
-                c"Started at".as_ptr().cast_mut(),
-                if !app().wire_first.get().is_null() {
-                    text(
-                        get(
-                            get(scene_library().data, c"items".as_ptr().cast_mut()),
-                            text(app().wire_first.get(), c"catalogId".as_ptr().cast_mut()),
-                        ),
-                        c"name".as_ptr().cast_mut(),
-                    )
+    match cmd {
+        MAT_OPTIONS => {
+            // SAFETY: the name is copied before another action can change the palette.
+            let paint = unsafe { PlanRef::from_raw(paint_current()) };
+            page.info(
+                c"material",
+                c"Material",
+                if paint.is_null() {
+                    c"Default"
                 } else {
-                    c"Click a device".as_ptr().cast_mut()
+                    paint.text(c"name")
+                },
+            );
+            page.command(cmd, c"Material Painter Settings...");
+            page.command(MATERIAL_PANEL, c"Open Materials Library");
+            page.command(PAINT_PICK, c"Pick a Material");
+            page.command(MAT_RESTORE, c"Use Default Material");
+        }
+        NEW_WALL_OPTIONS => {
+            let rail = variant == DRAW_RAILING;
+            let foundation = tool == FOUNDATION || variant == SLAB_FOOTING;
+            let preset = WallTool::current().preset;
+            page.command(
+                cmd,
+                if rail {
+                    c"New Railing Settings..."
+                } else {
+                    c"New Wall Settings..."
+                },
+            );
+            if rail || preset.is_some_and(|p| p.width != 0. || p.height != 0. || p.kind != 0) {
+                page.command(RESET_WALL_OPTIONS, c"Use Plan Defaults");
+            }
+            if foundation {
+                page.command(FOUNDATION_DEFAULTS, c"Foundation Defaults...");
+            } else if rail {
+                page.command(STAIR_DEFAULTS, c"Stair and Ramp Defaults...");
+            } else {
+                page.command(WALL_DEFAULTS, c"Wall Defaults...");
+            }
+        }
+        NEW_OPENING_OPTIONS => {
+            if !fields
+                .as_ref()
+                .is_some_and(|table| table.view().has(c"style"))
+            {
+                // SAFETY: the preset is returned as an independent root.
+                let opening = unsafe { json::Owned::take_root(opening_preset()) };
+                let item = opening.as_ref().map_or_else(PlanRef::empty, |v| v.view());
+                page.info(
+                    c"style",
+                    c"Style",
+                    catalog_definition(library, item).text(c"label"),
+                );
+            }
+            page.command(cmd, c"New Opening Settings...");
+            let options = unsafe { PlanRef::from_raw(editor.tool_options.get()) };
+            if [c"width", c"height", c"sill"]
+                .into_iter()
+                .any(|key| options.has(key))
+            {
+                page.command(RESET_OPENING_OPTIONS, c"Use Plan Defaults");
+            }
+            page.command(OPENING_DEFAULTS, c"Door and Window Defaults...");
+        }
+        NEW_BEAM_OPTIONS => {
+            let mut beam = json::Owned::empty_object();
+            let at = editor.mouse.get();
+            let preset = editor.beam_preset.get();
+            apply_beam_preset(beam.edit(), preset, at, at);
+            page.info(c"new-stock", c"Size", &beam_description(beam.view(), false));
+            page.command(cmd, c"New Beam Settings...");
+            if preset.plies != 0 {
+                page.command(RESET_BEAM_OPTIONS, c"Restore Beam Defaults");
+            }
+        }
+        NEW_DECK_OPTIONS => {
+            page.command(cmd, c"New Platform Settings...");
+            page.command(RESET_DECK_OPTIONS, c"Restore Defaults");
+        }
+        NEW_SITE_OPTIONS => {
+            let fence = variant == SITE_FENCE;
+            let drive = matches!(variant, DRIVE | SITE_DRIVE_CURVE | SITE_DRIVE_LINE);
+            let walk = matches!(variant, SIDEWALK | SITE_WALK_CURVE | SITE_WALK_LINE);
+            page.command(
+                cmd,
+                if fence {
+                    c"New Fence Settings..."
+                } else {
+                    c"New Paving Settings..."
+                },
+            );
+            if !drive && !walk {
+                page.command(
+                    RESET_SITE_OPTIONS,
+                    if fence {
+                        c"Use Plan Defaults"
+                    } else {
+                        c"Restore Default Material"
+                    },
+                );
+            }
+            let section = if fence {
+                c"site-fencing"
+            } else if drive {
+                c"site-driveways"
+            } else if walk || variant == SITE_PATH {
+                c"site-sidewalks"
+            } else {
+                c"site"
+            };
+            page.edit_defaults(section, false);
+        }
+        NEW_ROOF_OPTIONS => {
+            page.command(cmd, c"New Placement Settings...");
+            page.command(
+                RESET_ROOF_OPTIONS,
+                if matches!(variant, ROOF_PLANE | CEILING_PLANE) {
+                    c"Use Build Roof Defaults"
+                } else {
+                    c"Restore Defaults"
                 },
             );
         }
-        let defs: *mut Json = default_fields_for(section);
-        let terrain: *mut i8 = terrain_tool_setting(tool);
-        if !terrain.is_null() {
-            {
-                let mut i: i32 = count(defs) - 1;
-                while i >= 0 {
-                    if !(strcmp((*at(defs, i)).key, terrain) == 0) {
-                        remove_at(defs, i);
-                    }
-                    i -= 1;
-                }
+        NEW_STAIR_OPTIONS => {
+            let point = editor.mouse.get();
+            if let Some(stair) = unsafe { editor_stair_draft(point, point, true, false) } {
+                let drawing = unsafe { PlanRef::from_raw(plan()) };
+                let label =
+                    describe_stair(drawing, stair.view(), stair_profile(drawing, stair.view()));
+                page.info(c"st-info", c"From this floor", &label);
             }
-        }
-        if app().variant.get() >= EL_OUTLET && app().variant.get() <= EL_LIGHT {
-            {
-                let mut i: i32 = count(defs) - 1;
-                while i >= 0 {
-                    if !device_field((*at(defs, i)).key) {
-                        remove_at(defs, i);
-                    }
-                    i -= 1;
-                }
+            let kind = editor.stair_kind.get();
+            if matches!(kind, 1 | 2) {
+                page.command(NEW_SHAPED_STAIR, c"New Shaped Staircase...");
             }
-        }
-        if app().variant.get() == DIM_POINTS {
-            {
-                let mut i: i32 = count(defs) - 1;
-                while i >= 0 {
-                    if !(strcmp((*at(defs, i)).key, c"p2pOrientation".as_ptr().cast_mut()) == 0) {
-                        remove_at(defs, i);
-                    }
-                    i -= 1;
-                }
+            page.command(cmd, c"New Placement Settings...");
+            if matches!(kind, 0 | 6) && variant != STAIR_KIND {
+                page.command(
+                    STAIR_DOWN,
+                    if editor.stair_down.get() {
+                        c"Draw Up"
+                    } else {
+                        c"Draw Down"
+                    },
+                );
             }
+            page.command(RESET_STAIR_OPTIONS, c"Use Plan Defaults");
+            page.command(STAIR_DEFAULTS, c"Stair and Ramp Defaults...");
         }
-        if app().variant.get() == NOTE_CLOUD || app().variant.get() == NOTE_NORTH {
-            {
-                let mut i: i32 = count(defs) - 1;
-                while i >= 0 {
-                    {
-                        let field: *mut i8 = (*at(defs, i)).key;
-                        if (if app().variant.get() == NOTE_CLOUD {
-                            (!(strcmp(field, c"cloudArc".as_ptr().cast_mut()) == 0) as i32)
-                        } else {
-                            ((strncmp(field, c"north".as_ptr().cast_mut(), 5usize) != 0) as i32)
-                        }) != 0
-                        {
-                            remove_at(defs, i);
-                        }
-                    }
-                    i -= 1;
-                }
-            }
-        }
-        if let Some(defs) = json::Owned::take_root(defs) {
-            (*b).edit_properties().merge(defs);
-        }
+        _ => {}
     }
-    property_field_rows(b);
+    page.show_fields(fields);
+    page
 }
 
+/// # Safety
+/// The editor owns the active library, options, drawing and face graph.
+/// Any lookup that can call a dialog receives only private page data.
+unsafe fn tool_page() -> PropertyPage {
+    let cmd = placement_command();
+    if cmd != 0 {
+        return unsafe { next_placement(cmd) };
+    }
+    let editor = app();
+    let variant = editor.variant.get();
+    let (active, mut page) = unsafe {
+        let drawing = PlanRef::from_raw(plan());
+        let library = PlanRef::from_raw(scene_library().data);
+        let tool = ToolPanel {
+            tool: editor.tool.get(),
+            variant,
+            drawing,
+            library,
+            item: library.field(c"items").resolve_child(editor.item.get()),
+            options: PlanRef::from_raw(editor.tool_options.get()),
+            first: drawing
+                .field(c"objects")
+                .resolve_child(editor.wire_first.get()),
+            star: editor.wire_star.get(),
+        };
+        let Some(page) = tool.page() else {
+            return PropertyPage::floor(FloorProperties::read(
+                drawing,
+                editor.level.get(),
+                FaceView::from_raw(editor.faces.as_ptr()),
+            ));
+        };
+        (tool.active(), page)
+    };
+    if let (Some(section), Some(fields)) = (&page.defaults, &mut page.fields) {
+        // SAFETY: the section is an owned string. The command transfers
+        // its complete field table to this page.
+        if let Some(mut defaults) =
+            unsafe { json::Owned::take_root(default_fields_for(section.as_ptr().cast_mut())) }
+        {
+            defaults
+                .edit()
+                .retain_fields(|key| tool_field(active, variant, key));
+            fields.edit().merge(defaults);
+        }
+    }
+    page
+}
+
+/// # Safety
+/// The current thread owns the registered panel and editor. All native
+/// insertions run after the page has released its drawing references.
 unsafe fn property_rows(b: *mut Browser) {
-    (*b).fields = None;
-    (*b).placement = 0;
-    (*b).defaults_key[0] = 0 as i8;
-    let o: *mut Json = app().sel.get();
-    if app().edit_mode.get() == LAYER_PAINT {
-        (*b).fields = Some(json::Owned::empty_object());
-        let choices: *mut Json = tool_choice_field(
-            b,
-            c"$paintLayer".as_ptr().cast_mut(),
-            c"Layer".as_ptr().cast_mut(),
-            app().picked_layer.as_ptr().cast::<i8>(),
-        );
-        setstr(
-            (*b).edit_properties().field(c"$paintLayer").as_mut_ptr(),
-            c"page".as_ptr().cast_mut(),
-            c"Layer Painter".as_ptr().cast_mut(),
-        );
-        tool_option(
-            choices,
-            c"".as_ptr().cast_mut(),
-            c"Use default layer".as_ptr().cast_mut(),
-        );
-        append_layer_choices(
-            PlanEdit::from_raw(choices),
-            PlanRef::from_raw(scene_library().data),
-            PlanRef::from_raw(plan()),
-            false,
-        );
-        property_field_rows(b);
-        command_row(
-            b,
-            null_mut::<Json>(),
-            NEW_LAYER,
-            c"New Layer...".as_ptr().cast_mut(),
-            null_mut::<i8>(),
-        );
-        command_row(
-            b,
-            null_mut::<Json>(),
-            SELECT_TOOL,
-            c"Finish Painting".as_ptr().cast_mut(),
-            null_mut::<i8>(),
-        );
-        return;
-    }
-    if o.is_null() || app().tool.get() == WIRE {
-        tool_property_rows(b);
-        command_row(
-            b,
-            null_mut::<Json>(),
-            DEFAULTS,
-            c"Default Settings...".as_ptr().cast_mut(),
-            null_mut::<i8>(),
-        );
-        command_row(
-            b,
-            null_mut::<Json>(),
-            FLOOR_SPEC,
-            c"Floor Defaults...".as_ptr().cast_mut(),
-            null_mut::<i8>(),
-        );
-        command_row(
-            b,
-            null_mut::<Json>(),
-            PLAN_INFO,
-            c"Plan Information...".as_ptr().cast_mut(),
-            null_mut::<i8>(),
-        );
-        return;
-    }
     let Some(tree) = PropertyTree::capture(b) else {
         return;
     };
-    // SAFETY: collect editable fields on a trial drawing first. Then take
-    // all labels from the restored selection before inserting any rows.
-    let fields = unsafe { selected_fields() };
-    if !tree.current() {
-        return;
-    }
     let editor = app();
-    let page = unsafe {
-        let drawing = PlanRef::from_raw(plan());
-        let Some(rows) = selected_items(drawing, &editor) else {
+    let page = if editor.edit_mode.get() == LAYER_PAINT {
+        unsafe {
+            paint_layer_page(
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(plan()),
+                fixed_cstr(&editor.picked_layer.get()),
+            )
+        }
+    } else if editor.sel.get().is_null() || editor.tool.get() == WIRE {
+        let mut page = unsafe { tool_page() };
+        page.lines.push(PanelLine::Root);
+        page.command(DEFAULTS, c"Default Settings...");
+        page.command(FLOOR_SPEC, c"Floor Defaults...");
+        page.command(PLAN_INFO, c"Plan Information...");
+        page
+    } else {
+        // SAFETY: collect editable fields on a trial drawing first, then
+        // resolve the selection again from the restored drawing.
+        let fields = unsafe { selected_fields() };
+        if !tree.current() {
             return;
-        };
-        PropertyPage::selected(
-            PlanRef::from_raw(scene_library().data),
-            drawing,
-            &rows,
-            fields,
-        )
+        }
+        unsafe {
+            let drawing = PlanRef::from_raw(plan());
+            let Some(rows) = selected_items(drawing, &editor) else {
+                return;
+            };
+            PropertyPage::selected(
+                PlanRef::from_raw(scene_library().data),
+                drawing,
+                &rows,
+                fields,
+            )
+        }
     };
     unsafe { tree.show(page) };
 }

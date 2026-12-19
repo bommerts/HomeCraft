@@ -2587,20 +2587,27 @@ fn tool_profile<'a>(lib: PlanRef<'a>, cfg: PlanRef<'_>, cmd: i32) -> PlanRef<'a>
 }
 
 /// # Safety
-/// Read the active scene on the editor thread. The library owns the result.
-unsafe fn device_for_tool(cmd: i32) -> *mut Json {
+/// The editor's plan and scene catalog are live on this thread. The
+/// electrical defaults are read only while choosing a catalog entry.
+unsafe fn device_for_tool(library: PlanRef<'_>, cmd: i32) -> PlanRef<'_> {
     let cfg = unsafe { PlanRef::from_raw(plan()) }
         .settings()
         .field(c"electrical");
-    tool_profile(unsafe { PlanRef::from_raw(scene_library().data) }, cfg, cmd)
-        .as_ptr()
-        .cast_mut()
+    tool_profile(library, cfg, cmd)
 }
 
+/// # Safety
+/// Run on the editor thread with an initialized catalog and tool state.
 #[no_mangle]
 pub unsafe extern "C" fn sync_device_placement() {
-    if app().tool.get() == PLACE && (device_tool(app().variant.get()) as i32) != 0 {
-        choose_placement_item(device_for_tool(app().variant.get()));
+    if !editor_available() || app().tool.get() != PLACE {
+        return;
+    }
+    let variant = app().variant.get();
+    if device_tool(variant) {
+        let library = unsafe { PlanRef::from_raw(scene_library().data) };
+        let item = unsafe { device_for_tool(library, variant) };
+        unsafe { select_placement_item(item) };
     }
 }
 
@@ -2655,7 +2662,10 @@ pub unsafe extern "C" fn electrical_click(q: V) -> bool {
 pub unsafe extern "C" fn electrical_command(cmd: i32) -> bool {
     let p: *mut Json = plan();
     if device_tool(cmd) {
-        app().item.set(device_for_tool(cmd));
+        let library = unsafe { PlanRef::from_raw(scene_library().data) };
+        app()
+            .item
+            .set(unsafe { device_for_tool(library, cmd) }.as_ptr().cast_mut());
         start_variant(PLACE, cmd, null_mut::<Json>());
         return true;
     }
