@@ -4793,13 +4793,12 @@ unsafe fn roof_plan(d: *mut Draw, planes: *mut Json) {
                     text(o, c"planeId".as_ptr().cast_mut()),
                 );
                 owner(d, o);
-                let mut q: [V; 24] = [V::default(); 24];
-                let n: i32 = sky_outline(o, r, &raw mut q as *mut V);
+                let outline = SkyOutline::read(PlanRef::from_raw(o), PlanRef::from_raw(r));
                 let hole: bool = flag(o, c"hole".as_ptr().cast_mut());
                 let col: u32 = if !r.is_null() { trim } else { err };
                 path(
                     d,
-                    vertex_prefix(&q, n),
+                    outline.points(),
                     true,
                     col,
                     (if (hole as i32) != 0 {
@@ -4812,15 +4811,9 @@ unsafe fn roof_plan(d: *mut Draw, planes: *mut Json) {
                     1,
                 );
                 if !hole {
-                    let j: i32 = if n == 4 { 0 } else { 3 };
-                    segment(d, q[j as usize], q[(j + n / 2) as usize], col, 1);
-                    segment(
-                        d,
-                        q[(j + n / 4) as usize],
-                        q[(j + (3 * n) / 4) as usize],
-                        col,
-                        1,
-                    );
+                    for (a, b) in outline.crossbars() {
+                        segment(d, a, b, col, 1);
+                    }
                 }
             }
             i += 1;
@@ -14111,11 +14104,10 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             );
             drop(data);
         } else if !o.is_null() {
-            let mut q: [V; 24] = [V::default(); 24];
-            let n: i32 = sky_outline(o, r, &raw mut q as *mut V);
+            let outline = SkyOutline::read(PlanRef::from_raw(o), PlanRef::from_raw(r));
             path(
                 &raw mut d,
-                vertex_prefix(&q, n),
+                outline.points(),
                 true,
                 PALETTE.get().line,
                 4294967295u32,

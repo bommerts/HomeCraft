@@ -2719,54 +2719,72 @@ pub unsafe extern "C" fn join_roofs(a: *mut Json, b: *mut Json, first: V, mut se
     return meet_planes(a, b, first, &raw mut second);
 }
 
+/// The same perimeter is used for roof cuts, plan strokes and 3D glazing.
+pub(crate) enum SkyOutline {
+    Rectangle([V; 4]),
+    Oval([V; 24]),
+}
+
+impl SkyOutline {
+    pub(crate) fn read(opening: PlanRef<'_>, plane: PlanRef<'_>) -> Self {
+        let up = if plane.is_null() {
+            v(0., 1.)
+        } else {
+            unit(plane.point(c"up"))
+        };
+        let center = opening.point(c"center");
+        let width = opening.number(c"width", 24.);
+        let circle = opening.is(c"shape", c"circle");
+        let length = if circle {
+            width
+        } else {
+            opening.number(c"length", 24.)
+        };
+        let height = length / hypot(1., plane.num(c"pitch") / 12.);
+        if circle || opening.is(c"shape", c"oval") {
+            Self::Oval(std::array::from_fn(|i| {
+                let angle = std::f64::consts::TAU * i as f64 / 24.;
+                add(
+                    center,
+                    sub(
+                        mul(up, sin(angle) * height * 0.5),
+                        mul(perp(up), cos(angle) * width * 0.5),
+                    ),
+                )
+            }))
+        } else {
+            Self::Rectangle(footprint_points(center, atan2(-up.x, up.y), width, height))
+        }
+    }
+
+    pub(crate) fn points(&self) -> &[V] {
+        match self {
+            Self::Rectangle(points) => points,
+            Self::Oval(points) => points,
+        }
+    }
+
+    pub(crate) fn crossbars(&self) -> [(V, V); 2] {
+        match self {
+            Self::Rectangle(p) => [(p[0], p[2]), (p[1], p[3])],
+            Self::Oval(p) => [(p[3], p[15]), (p[9], p[21])],
+        }
+    }
+}
+
+/// # Safety
+/// The input nodes are readable or null. A non-null output has room for
+/// four points for rectangles and 24 for round or oval openings.
 #[no_mangle]
 pub unsafe extern "C" fn sky_outline(o: *mut Json, r: *mut Json, q: *mut V) -> i32 {
-    let u: V = if !r.is_null() {
-        unit(pt(r, c"up".as_ptr().cast_mut()))
-    } else {
-        v(0.0f64, 1.0f64)
-    };
-    let center: V = pt(o, c"center".as_ptr().cast_mut());
-    let width: f64 = number(o, c"width".as_ptr().cast_mut(), 24.0f64);
-    let height: f64 = (if (is(
-        o,
-        c"shape".as_ptr().cast_mut(),
-        c"circle".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-    {
-        width
-    } else {
-        number(o, c"length".as_ptr().cast_mut(), 24.0f64)
-    }) / hypot(1.0f64, num(r, c"pitch".as_ptr().cast_mut()) / 12.0f64);
-    if (is(
-        o,
-        c"shape".as_ptr().cast_mut(),
-        c"circle".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (is(o, c"shape".as_ptr().cast_mut(), c"oval".as_ptr().cast_mut()) as i32) != 0
-    {
-        {
-            let mut i: i32 = 0;
-            while i < 24 {
-                {
-                    let a: f64 = (2.0f64 * 3.141592653589793f64 * (i as f64)) / 24.0f64;
-                    (*q.offset(i as isize)) = add(
-                        center,
-                        sub(
-                            mul(u, sin(a) * height * 0.5f64),
-                            mul(perp(u), cos(a) * width * 0.5f64),
-                        ),
-                    );
-                }
-                i += 1;
-            }
-        }
-        return 24;
+    if q.is_null() {
+        return 0;
     }
-    footprint(center, atan2(-u.x, u.y), width, height, q);
-    return 4;
+    let outline = unsafe { SkyOutline::read(PlanRef::from_raw(o), PlanRef::from_raw(r)) };
+    let points = outline.points();
+    // SAFETY: the local array is independent of the caller's output.
+    unsafe { q.copy_from_nonoverlapping(points.as_ptr(), points.len()) };
+    points.len() as i32
 }
 
 #[repr(C)]
@@ -3482,17 +3500,9 @@ pub unsafe extern "C" fn refresh_children(p: *mut Json) -> bool {
                     }
                 }
                 setstr(o, c"planeId".as_ptr().cast_mut(), id(r));
-                let mut q: [V; 24] = [V::default(); 24];
-                let n: i32 = sky_outline(o, r, &raw mut q as *mut V);
-                let ring: *mut Json = node(ARRAY);
-                {
-                    let mut j: i32 = 0;
-                    while j < n {
-                        push(ring, point(rounded_point(q[j as usize])));
-                        j += 1;
-                    }
-                }
-                update_cuts(r, ring);
+                let outline = SkyOutline::read(PlanRef::from_raw(o), PlanRef::from_raw(r));
+                let ring = owned_ring(outline.points().iter().copied().map(rounded_point));
+                update_cuts(r, ring.into_raw());
             }
             i += 1;
         }

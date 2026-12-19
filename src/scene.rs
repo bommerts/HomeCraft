@@ -6222,7 +6222,6 @@ unsafe fn roof_windows(
                     }
                 }
                 let c: V = pt(o, c"center".as_ptr().cast_mut());
-                let mut q: [V; 24] = [V::default(); 24];
                 let r: *mut Json =
                     roof_at(p, id(level), c, text(o, c"planeId".as_ptr().cast_mut()));
                 if r.is_null() {
@@ -6231,8 +6230,8 @@ unsafe fn roof_windows(
                         continue 'cycle2;
                     }
                 }
-                let n: i32 = sky_outline(o, r, &raw mut q as *mut V);
-                let q = ring_prefix(&q, n);
+                let outline = SkyOutline::read(PlanRef::from_raw(o), PlanRef::from_raw(r));
+                let q = outline.points();
                 let n = q.len();
                 scene_part(s, o, c"roof".as_ptr().cast_mut());
                 if !(*s).omit_roofs

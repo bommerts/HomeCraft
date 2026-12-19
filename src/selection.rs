@@ -27,339 +27,297 @@ const PATHS: [&CStr; 9] = [
     c"breaks",
     c"perimeter",
 ];
-#[no_mangle]
-pub unsafe extern "C" fn item_bounds(o: *mut Json) -> Bounds {
-    let mut b: Bounds = Bounds::default();
-    if o.is_null() {
-        return b;
+/// These three annotations depend on editor caches. Defer the lookup
+/// until the item has been classified, so reading an ordinary object
+/// never borrows a graph that may need refreshing.
+enum CachedLayout {
+    LivingArea,
+    Schedule,
+    RoomLabel,
+}
+
+fn point_extent(points: impl IntoIterator<Item = V>) -> Bounds {
+    let mut bounds = Bounds::default();
+    for point in points {
+        grow(&mut bounds, point);
     }
-    if o == get(plan(), c"terrain".as_ptr().cast_mut()) {
-        return site_perimeter_bounds(plan());
+    bounds
+}
+
+fn centered_extent(center: V, radius: V) -> Bounds {
+    point_extent([sub(center, radius), add(center, radius)])
+}
+
+fn item_extent(
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    level: i32,
+    row: PlanRef<'_>,
+    cached: impl FnOnce(CachedLayout) -> Bounds,
+) -> Bounds {
+    if row.is_null() {
+        return Bounds::default();
     }
-    if o == get(plan(), c"foundation".as_ptr().cast_mut()) {
-        let layout = footing_layout(
-            PlanRef::from_raw(scene_library().data),
-            PlanRef::from_raw(plan()),
+    if drawing.field(c"terrain").same_node(row) {
+        return site_extent(library, drawing, true);
+    }
+    if drawing.field(c"foundation").same_node(row) {
+        return point_extent(
+            footing_layout(library, drawing)
+                .outlines
+                .into_iter()
+                .flatten(),
         );
-        for point in layout.outlines.into_iter().flatten() {
-            grow(&mut b, point);
-        }
-        return b;
     }
-    let sun: *mut Json = solar_source(o);
-    if sun == o {
-        let r: f64 = fmax(12.0f64, num(o, c"length".as_ptr().cast_mut()) * 1.4f64);
-        include(&raw mut b, sub(pt(o, c"at".as_ptr().cast_mut()), v(r, r)));
-        include(&raw mut b, add(pt(o, c"at".as_ptr().cast_mut()), v(r, r)));
-        return b;
+    let identity = row.as_ptr().cast_mut();
+    let sun = source_angle(drawing, identity);
+    if sun.same_node(row) {
+        let r = fmax(12., row.num(c"length") * 1.4);
+        return centered_extent(row.point(c"at"), v(r, r));
     }
     if !sun.is_null() {
-        {
-            let mut i: i32 = 0;
-            while i < count(o) {
-                {
-                    let loop_: *mut Json = at(o, i);
-                    {
-                        let mut j: i32 = 0;
-                        while j < count(loop_) {
-                            include(&raw mut b, xy(at(loop_, j)));
-                            j += 1;
-                        }
-                    }
+        return point_extent(
+            row.children()
+                .flat_map(|ring| ring.children())
+                .map(PlanRef::xy),
+        );
+    }
+    let mut bounds = Bounds::default();
+    if row.has(c"pts")
+        && matches!(
+            row.text(c"kind").to_bytes(),
+            b"circle" | b"ellipse" | b"spline" | b"arc"
+        )
+    {
+        include_shape(&mut bounds, row);
+        return bounds;
+    }
+    if row.has(c"shape")
+        && row.has(c"x")
+        && drawing.field(c"piers").find_id(row.id()).same_node(row)
+    {
+        return point_extent(PierOutline::read(row).points().iter().copied());
+    }
+    let radius = row.num(c"r");
+    if row.has(c"c") && radius > 0. {
+        return centered_extent(row.point(c"c"), v(radius, radius));
+    }
+    if row.has(c"type")
+        && row.has(c"width")
+        && !drawing.field(c"stairs").find_id(row.id()).is_null()
+    {
+        return stair_profile(drawing, row).box_;
+    }
+    if row.has(c"center") && row.has(c"planeId") {
+        let roof = roof_above(
+            drawing,
+            row.text(c"levelId"),
+            row.point(c"center"),
+            Some(row.text(c"planeId")),
+        );
+        if !roof.is_null() {
+            return point_extent(SkyOutline::read(row, roof).points().iter().copied());
+        }
+    }
+    if drawing
+        .field(c"livingAreaLabels")
+        .field(drawing.field(c"levels").at(level).id())
+        .same_node(row)
+    {
+        return cached(CachedLayout::LivingArea);
+    }
+    if row.has(c"scheduleId") && row.has(c"at") {
+        return cached(CachedLayout::Schedule);
+    }
+    if row.has(c"position") && row.has(c"target") {
+        let section = row.field(c"section");
+        return if section.is_null() {
+            point_extent([c"position", c"target"].map(|key| camera_plan_point(row, key)))
+        } else {
+            point_extent([section.point(c"a"), section.point(c"b")])
+        };
+    }
+    if row.has(c"offset")
+        && row.has(c"a")
+        && !row.has(c"wallId")
+        && drawing.field(c"dimensions").child_index(identity).is_some()
+    {
+        return DimensionLayout::new(library, drawing, row).bounds();
+    }
+    if row.has(c"def") && row.has(c"at") {
+        return block_extent(library, drawing, row);
+    }
+    if row.has(c"src") && !imported_source(drawing, row).is_null() {
+        return import_extent(drawing, row);
+    }
+    if row.is(c"kind", c"text") && row.has(c"at") {
+        return point_extent(NoteLayout::new(library, drawing, row).corners());
+    }
+    if let Some((a, b)) = member_ends(row) {
+        return point_extent([a, b]);
+    }
+    let walls = drawing.field(c"walls");
+    let wall = walls.find_id(row.text(c"wallId"));
+    if !wall.is_null() && row.has(c"s0") && row.has(c"s1") {
+        let off = mul(
+            perp(unit(wall.direction())),
+            region_side(row) as f64 * wall.num(c"thickness") * 0.5,
+        );
+        for span in region_on_wall(walls, wall, row) {
+            grow(&mut bounds, add(wall.along(span.lo), off));
+            grow(&mut bounds, add(wall.along(span.hi), off));
+        }
+        return bounds;
+    }
+    if !wall.is_null() && !row.has(c"n") && !row.has(c"at") {
+        let center = wall.along(row.num(c"offset"));
+        let half = mul(unit(wall.direction()), row.num(c"width") * 0.5);
+        bounds = centered_extent(center, half);
+    }
+    if row.has(c"up") && row.has(c"depth") && row.has(c"a") {
+        for corner in plane_outline(row) {
+            grow(&mut bounds, corner);
+        }
+    }
+    if row.has(c"at") && drawing.field(c"roomTags").find_id(row.id()).same_node(row) {
+        return cached(CachedLayout::RoomLabel);
+    }
+    if row.has(c"x") && row.has(c"y") {
+        for corner in footprint_points(
+            row.xy(),
+            row.num(c"rotation"),
+            row.num(c"width"),
+            row.num(c"depth"),
+        ) {
+            grow(&mut bounds, corner);
+        }
+    }
+    let anchors = POINTS.map(|key| row.field(key));
+    let paths = PATHS.into_iter().flat_map(|key| row.field(key).children());
+    for point in anchors.into_iter().chain(paths) {
+        if point.has(c"x") {
+            grow(&mut bounds, point.xy());
+        }
+    }
+    if row.has(c"from") && row.has(c"to") {
+        let objects = drawing.field(c"objects");
+        for key in [c"from", c"to"] {
+            grow(&mut bounds, objects.find_id(row.text(key)).xy());
+        }
+    }
+    bounds
+}
+
+/// # Safety
+/// Measure against the current drawing on the editor thread. Its graph
+/// and schedule cache must be available for these synchronous queries.
+unsafe fn active_extent(library: PlanRef<'_>, drawing: PlanRef<'_>, row: PlanRef<'_>) -> Bounds {
+    item_extent(
+        library,
+        drawing,
+        app().level.get(),
+        row,
+        |kind| match kind {
+            CachedLayout::LivingArea => {
+                let mut pos = V::default();
+                let mut area = 0.;
+                if unsafe { living_area(&mut pos, &mut area) } {
+                    centered_extent(pos, v(31., 11.))
+                } else {
+                    Bounds::default()
                 }
-                i += 1;
             }
-        }
-        return b;
-    }
-    if !get(o, c"pts".as_ptr().cast_mut()).is_null()
-        && ((is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"circle".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            || (is(
-                o,
-                c"kind".as_ptr().cast_mut(),
-                c"ellipse".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            || (is(
-                o,
-                c"kind".as_ptr().cast_mut(),
-                c"spline".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            || (is(o, c"kind".as_ptr().cast_mut(), c"arc".as_ptr().cast_mut()) as i32) != 0)
-    {
-        include_cad(&raw mut b, o);
-        return b;
-    }
-    if !get(o, c"shape".as_ptr().cast_mut()).is_null()
-        && !get(o, c"x".as_ptr().cast_mut()).is_null()
-        && find_id(get(plan(), c"piers".as_ptr().cast_mut()), id(o)) == o
-    {
-        for &point in PierOutline::read(PlanRef::from_raw(o)).points() {
-            grow(&mut b, point);
-        }
-        return b;
-    }
-    if !get(o, c"c".as_ptr().cast_mut()).is_null() && num(o, c"r".as_ptr().cast_mut()) > 0.0f64 {
-        let r: V = v(
-            num(o, c"r".as_ptr().cast_mut()),
-            num(o, c"r".as_ptr().cast_mut()),
-        );
-        include(&raw mut b, sub(pt(o, c"c".as_ptr().cast_mut()), r));
-        include(&raw mut b, add(pt(o, c"c".as_ptr().cast_mut()), r));
-        return b;
-    }
-    if !get(o, c"type".as_ptr().cast_mut()).is_null()
-        && !get(o, c"width".as_ptr().cast_mut()).is_null()
-        && !find_id(get(plan(), c"stairs".as_ptr().cast_mut()), id(o)).is_null()
-    {
-        return stair_layout(plan(), o, None, null_mut::<c_void>()).box_;
-    }
-    if !get(o, c"center".as_ptr().cast_mut()).is_null()
-        && !get(o, c"planeId".as_ptr().cast_mut()).is_null()
-    {
-        let r: *mut Json = roof_at(
-            plan(),
-            text(o, c"levelId".as_ptr().cast_mut()),
-            pt(o, c"center".as_ptr().cast_mut()),
-            text(o, c"planeId".as_ptr().cast_mut()),
-        );
-        if !r.is_null() {
-            let mut q: [V; 24] = [V::default(); 24];
-            let n: i32 = sky_outline(o, r, &raw mut q as *mut V);
-            {
-                let mut i: i32 = 0;
-                while i < n {
-                    include(&raw mut b, q[i as usize]);
-                    i += 1;
-                }
+            CachedLayout::Schedule => unsafe {
+                schedule_bounds(drawing.as_ptr().cast_mut(), row.as_ptr().cast_mut())
+            },
+            CachedLayout::RoomLabel => {
+                let graph = unsafe { FaceView::from_raw(app().faces.as_ptr()) };
+                let pos = graph
+                    .rooms()
+                    .iter()
+                    .find(|room| room.tag == row.as_ptr().cast_mut())
+                    .map_or_else(|| row.point(c"at"), |room| room.label);
+                let spec = row.field(c"labelSpec");
+                point_extent([if spec.flag(c"absolute") {
+                    spec.xy()
+                } else {
+                    add(pos, spec.xy())
+                }])
             }
-            return b;
-        }
+        },
+    )
+}
+
+/// # Safety
+/// Supply a readable item or null, with the active drawing, graph,
+/// schedule cache and catalog available on the editor thread.
+#[no_mangle]
+pub unsafe extern "C" fn item_bounds(o: *mut Json) -> Bounds {
+    if o.is_null() || !editor_available() {
+        return Bounds::default();
     }
-    if o == living_label() {
-        let mut at0: V = V::default();
-        let mut area: f64 = 0.0;
-        if living_area(&raw mut at0, &raw mut area) {
-            include(&raw mut b, sub(at0, v(31.0f64, 11.0f64)));
-            include(&raw mut b, add(at0, v(31.0f64, 11.0f64)));
-        }
-        return b;
-    }
-    if !get(o, c"scheduleId".as_ptr().cast_mut()).is_null()
-        && !get(o, c"at".as_ptr().cast_mut()).is_null()
-    {
-        return schedule_bounds(plan(), o);
-    }
-    if !get(o, c"position".as_ptr().cast_mut()).is_null()
-        && !get(o, c"target".as_ptr().cast_mut()).is_null()
-    {
-        let s: *mut Json = get(o, c"section".as_ptr().cast_mut());
-        include(
-            &raw mut b,
-            if !s.is_null() {
-                pt(s, c"a".as_ptr().cast_mut())
-            } else {
-                camera_xz(o, c"position".as_ptr().cast_mut())
-            },
-        );
-        include(
-            &raw mut b,
-            if !s.is_null() {
-                pt(s, c"b".as_ptr().cast_mut())
-            } else {
-                camera_xz(o, c"target".as_ptr().cast_mut())
-            },
-        );
-        return b;
-    }
-    if !get(o, c"offset".as_ptr().cast_mut()).is_null()
-        && !get(o, c"a".as_ptr().cast_mut()).is_null()
-        && get(o, c"wallId".as_ptr().cast_mut()).is_null()
-        && strcmp(entity_group(plan(), o), c"dimensions".as_ptr().cast_mut()) == 0
-    {
-        return DimensionLayout::new(
+    unsafe {
+        active_extent(
             PlanRef::from_raw(scene_library().data),
             PlanRef::from_raw(plan()),
             PlanRef::from_raw(o),
         )
-        .bounds();
     }
-    if !get(o, c"def".as_ptr().cast_mut()).is_null() && !get(o, c"at".as_ptr().cast_mut()).is_null()
-    {
-        return block_extent(
-            PlanRef::from_raw(scene_library().data),
-            PlanRef::from_raw(plan()),
-            PlanRef::from_raw(o),
-        );
-    }
-    let drawing = PlanRef::from_raw(plan());
-    let row = PlanRef::from_raw(o);
-    if row.has(c"src") && !imported_source(drawing, row).is_null() {
-        return import_extent(drawing, row);
-    }
-    if (is(o, c"kind".as_ptr().cast_mut(), c"text".as_ptr().cast_mut()) as i32) != 0
-        && !get(o, c"at".as_ptr().cast_mut()).is_null()
-    {
-        let layout = NoteLayout::new(
-            PlanRef::from_raw(app().lib.get().data),
-            PlanRef::from_raw(plan()),
-            PlanRef::from_raw(o),
-        );
-        for corner in layout.corners() {
-            grow(&mut b, corner);
-        }
-        return b;
-    }
-    if let Some((a0, b0)) = member_ends(unsafe { PlanRef::from_raw(o) }) {
-        include(&raw mut b, a0);
-        include(&raw mut b, b0);
-        return b;
-    }
-    let w: *mut Json = host(plan(), o);
-    if !w.is_null()
-        && !get(o, c"s0".as_ptr().cast_mut()).is_null()
-        && !get(o, c"s1".as_ptr().cast_mut()).is_null()
-    {
-        let wall = PlanRef::from_raw(w);
-        let region = PlanRef::from_raw(o);
-        let off = mul(
-            perp(unit(wall.direction())),
-            region_side(region) as f64 * wall.num(c"thickness") * 0.5,
-        );
-        for span in region_on_wall(PlanRef::from_raw(plan()).field(c"walls"), wall, region) {
-            include(&raw mut b, add(wall.along(span.lo), off));
-            include(&raw mut b, add(wall.along(span.hi), off));
-        }
-        return b;
-    }
-    if !w.is_null()
-        && get(o, c"n".as_ptr().cast_mut()).is_null()
-        && get(o, c"at".as_ptr().cast_mut()).is_null()
-    {
-        let c: V = along(w, num(o, c"offset".as_ptr().cast_mut()));
-        let r: V = mul(unit(vec(w)), num(o, c"width".as_ptr().cast_mut()) * 0.5f64);
-        include(&raw mut b, sub(c, r));
-        include(&raw mut b, add(c, r));
-    }
-    if !get(o, c"up".as_ptr().cast_mut()).is_null()
-        && !get(o, c"depth".as_ptr().cast_mut()).is_null()
-        && !get(o, c"a".as_ptr().cast_mut()).is_null()
-    {
-        for corner in plane_outline(PlanRef::from_raw(o)) {
-            include(&mut b, corner);
-        }
-    }
-    if !get(o, c"at".as_ptr().cast_mut()).is_null()
-        && find_id(get(plan(), c"roomTags".as_ptr().cast_mut()), id(o)) == o
-    {
-        let spec: *mut Json = get(o, c"labelSpec".as_ptr().cast_mut());
-        let mut pos: V = pt(o, c"at".as_ptr().cast_mut());
-        {
-            let mut i: i32 = 0;
-            'cycle10: while i < app().faces.get().n {
-                if (*app().faces.get().room.offset(i as isize)).tag == o {
-                    pos = (*app().faces.get().room.offset(i as isize)).label;
-                    break 'cycle10;
-                }
-                i += 1;
-            }
-        }
-        include(
-            &raw mut b,
-            if (flag(spec, c"absolute".as_ptr().cast_mut()) as i32) != 0 {
-                xy(spec)
-            } else {
-                add(pos, xy(spec))
-            },
-        );
-        return b;
-    }
-    if !get(o, c"x".as_ptr().cast_mut()).is_null() && !get(o, c"y".as_ptr().cast_mut()).is_null() {
-        let mut corners: [V; 4] = [V::default(); 4];
-        footprint(
-            xy(o),
-            num(o, c"rotation".as_ptr().cast_mut()),
-            num(o, c"width".as_ptr().cast_mut()),
-            num(o, c"depth".as_ptr().cast_mut()),
-            &raw mut corners as *mut V,
-        );
-        {
-            let mut k: i32 = 0;
-            while k < 4 {
-                include(&raw mut b, corners[k as usize]);
-                k += 1;
-            }
-        }
-    }
-    {
-        let mut j: i32 = 0;
-        while (j < ((size_of::<[*mut i8; 14]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let value: *mut Json = get(o, POINTS[j as usize].as_ptr().cast_mut());
-                if !get(value, c"x".as_ptr().cast_mut()).is_null() {
-                    include(&raw mut b, xy(value));
-                }
-            }
-            j += 1;
-        }
-    }
-    {
-        let mut j: i32 = 0;
-        while (j < ((size_of::<[*mut i8; 9]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let a: *mut Json = get(o, PATHS[j as usize].as_ptr().cast_mut());
-                {
-                    let mut i: i32 = 0;
-                    while i < count(a) {
-                        if !get(at(a, i), c"x".as_ptr().cast_mut()).is_null() {
-                            include(&raw mut b, xy(at(a, i)));
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            j += 1;
-        }
-    }
-    if !get(o, c"from".as_ptr().cast_mut()).is_null()
-        && !get(o, c"to".as_ptr().cast_mut()).is_null()
-    {
-        let objects: *mut Json = get(plan(), c"objects".as_ptr().cast_mut());
-        include(
-            &raw mut b,
-            xy(find_id(objects, text(o, c"from".as_ptr().cast_mut()))),
-        );
-        include(
-            &raw mut b,
-            xy(find_id(objects, text(o, c"to".as_ptr().cast_mut()))),
-        );
-    }
-    return b;
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn selection_bounds() -> Bounds {
-    let mut b: Bounds = Bounds::default();
-    {
-        let mut i: i32 = 0;
-        while i < selection_count() {
-            {
-                let a: Bounds = item_bounds(selected_at(i));
-                if a.valid {
-                    include(&raw mut b, a.lo);
-                    include(&raw mut b, a.hi);
-                }
-            }
-            i += 1;
+/// Temporary room labels and framing previews live alongside the drawing.
+/// Recover the row through one of those owners before inspecting any fields.
+fn live_selection<'a>(
+    drawing: PlanRef<'a>,
+    references: PlanRef<'a>,
+    preview: PlanRef<'a>,
+    identity: *mut Json,
+) -> PlanRef<'a> {
+    if identity == preview.as_ptr().cast_mut() {
+        return preview;
+    }
+    stored_entity(drawing, identity).map_or_else(
+        || references.field(c"roomTags").resolve_child(identity),
+        |(_, _, row)| row,
+    )
+}
+
+/// # Safety
+/// Only the editor may measure its active selection. All owners, including
+/// temporary rooms and previews, stay live until the traversal finishes.
+unsafe fn measure_selection(mut visit: impl FnMut(*mut Json, Bounds)) -> Bounds {
+    let mut bounds = Bounds::default();
+    let count = selection_count();
+    if count == 0 {
+        return bounds;
+    }
+    let (drawing, library, references, preview) = unsafe {
+        (
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(app().room_refs.get()),
+            PlanRef::from_raw(app().preview_member.get()),
+        )
+    };
+    for i in 0..count {
+        let id = selected_at(i);
+        let row = live_selection(drawing, references, preview, id);
+        let current = unsafe { active_extent(library, drawing, row) };
+        if current.valid {
+            grow(&mut bounds, current.lo);
+            grow(&mut bounds, current.hi);
+            visit(id, current);
         }
     }
-    return b;
+    bounds
+}
+
+/// # Safety
+/// The editor's drawing, graph and caches must be live and available
+/// throughout the query.
+#[no_mangle]
+pub unsafe extern "C" fn selection_bounds() -> Bounds {
+    unsafe { measure_selection(|_, _| {}) }
 }
 
 fn middle(b: Bounds) -> V {
@@ -1051,18 +1009,17 @@ pub unsafe extern "C" fn align_items(how: i32) -> bool {
     if n < 2 || !(0..=7).contains(&how) {
         return false;
     }
-    let bounds = selection_bounds();
     let mut positions = Vec::with_capacity(n as usize);
-    for i in 0..n {
-        let o = selected_at(i);
-        let r = item_bounds(o);
-        if !r.valid {
-            return false;
-        }
-        positions.push(Position {
-            o,
-            coordinate: align_coordinate(r, how as usize),
-        });
+    let bounds = unsafe {
+        measure_selection(|o, r| {
+            positions.push(Position {
+                o,
+                coordinate: align_coordinate(r, how as usize),
+            });
+        })
+    };
+    if positions.len() != n as usize {
+        return false;
     }
     align_positions(&mut positions, bounds, how as usize, |o, d| {
         translate(o, d, 0, v(0., 0.))
