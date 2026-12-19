@@ -146,37 +146,20 @@ unsafe fn derived_finishes(p: *mut Json, w: *mut Json, target: *mut Json) {
 // Only merge breaks at the ends of partitions left behind on the source
 // floor. A break placed along an uninterrupted exterior wall is intentional.
 
-unsafe fn merge_derived_at(p: *mut Json, walls: *mut Json, first: i32, point0: V) {
-    {
-        let mut i: i32 = first;
-        'cycle1: while i < count(walls) {
+fn merge_derived_at(mut plan: PlanEdit, first: i32, point: V) {
+    let n = plan.view().field(c"walls").count();
+    for i in first..n {
+        let a = plan.view().field(c"walls").at(i);
+        if dist(a.point(c"a"), point) > 0.01 && dist(a.point(c"b"), point) > 0.01 {
+            continue;
+        }
+        for j in i + 1..n {
+            let b = plan.view().field(c"walls").at(j);
+            if (dist(b.point(c"a"), point) < 0.01 || dist(b.point(c"b"), point) < 0.01)
+                && join_wall_rows(&mut plan, i, j).is_some()
             {
-                let a: *mut Json = at(walls, i);
-                if dist(pt(a, c"a".as_ptr().cast_mut()), point0) > 0.01f64
-                    && dist(pt(a, c"b".as_ptr().cast_mut()), point0) > 0.01f64
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                {
-                    let mut j: i32 = i + 1;
-                    while j < count(walls) {
-                        {
-                            let b: *mut Json = at(walls, j);
-                            if ((dist(pt(b, c"a".as_ptr().cast_mut()), point0) < 0.01f64
-                                || dist(pt(b, c"b".as_ptr().cast_mut()), point0) < 0.01f64)
-                                && (join_wall(p, a, b) as i32) != 0)
-                            {
-                                return;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
+                return;
             }
-            i += 1;
         }
     }
 }
@@ -317,7 +300,7 @@ pub unsafe extern "C" fn derive_walls(
                 );
                 if merge {
                     if !get(copied, id(w)).is_null() && dist(pt(copied, id(w)), e.a) < 0.01f64 {
-                        merge_derived_at(p, walls, first, e.a);
+                        merge_derived_at(PlanEdit::from_raw(p), first, e.a);
                     }
                     setpt(copied, id(w), e.b);
                 }
@@ -339,8 +322,10 @@ pub unsafe extern "C" fn derive_walls(
                             continue 'cycle4;
                         }
                     }
-                    merge_derived_at(p, walls, first, pt(w, c"a".as_ptr().cast_mut()));
-                    merge_derived_at(p, walls, first, pt(w, c"b".as_ptr().cast_mut()));
+                    let row = PlanRef::from_raw(w);
+                    for joint in [row.point(c"a"), row.point(c"b")] {
+                        merge_derived_at(PlanEdit::from_raw(p), first, joint);
+                    }
                 }
                 i += 1;
             }
