@@ -2188,6 +2188,9 @@ unsafe fn build_level_roofs(
     return ok;
 }
 
+/// # Safety
+/// The drawing and any non-null strings must be readable for this query.
+/// The result belongs to the drawing.
 #[no_mangle]
 pub unsafe extern "C" fn roof_at(
     p: *mut Json,
@@ -2195,37 +2198,46 @@ pub unsafe extern "C" fn roof_at(
     at0: V,
     preferred: *mut i8,
 ) -> *mut Json {
-    let planes: *mut Json = get(p, c"roofPlanes".as_ptr().cast_mut());
-    let mut result: *mut Json = null_mut::<Json>();
-    let mut height: f64 = -1e+30f64;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(planes) {
-            {
-                let o: *mut Json = at(planes, i);
-                if !is(o, c"levelId".as_ptr().cast_mut(), level)
-                    || !get(o, c"dormerId".as_ptr().cast_mut()).is_null()
-                    || !get(o, c"returnOf".as_ptr().cast_mut()).is_null()
-                    || !in_outline(get(o, c"outline".as_ptr().cast_mut()), at0)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if !preferred.is_null() && strcmp(id(o), preferred) == 0 {
-                    return o;
-                }
-                let h: f64 = roof_z(o, at0);
-                if h > height {
-                    height = h;
-                    result = o;
-                }
-            }
-            i += 1;
+    if level.is_null() {
+        return null_mut();
+    }
+    // SAFETY: the caller supplies a live drawing and terminated identifiers.
+    let (plan, level, preferred) = unsafe {
+        (
+            PlanRef::from_raw(p),
+            std::ffi::CStr::from_ptr(level),
+            (!preferred.is_null()).then(|| std::ffi::CStr::from_ptr(preferred)),
+        )
+    };
+    roof_above(plan, level, at0, preferred).as_ptr().cast_mut()
+}
+
+pub(crate) fn roof_above<'a>(
+    plan: PlanRef<'a>,
+    level: &std::ffi::CStr,
+    point: V,
+    preferred: Option<&std::ffi::CStr>,
+) -> PlanRef<'a> {
+    let mut result = PlanRef::empty();
+    let mut height = -1e30;
+    for plane in plan.field(c"roofPlanes").children() {
+        if !plane.is(c"levelId", level)
+            || !plane.field(c"dormerId").is_null()
+            || !plane.field(c"returnOf").is_null()
+            || !inside_ring(plane.field(c"outline"), point)
+        {
+            continue;
+        }
+        if preferred == Some(plane.id()) {
+            return plane;
+        }
+        let z = roof_elevation(plane, point);
+        if z > height {
+            height = z;
+            result = plane;
         }
     }
-    return result;
+    result
 }
 
 fn same_plane(a: PlanRef<'_>, b: PlanRef<'_>) -> bool {

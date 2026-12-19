@@ -5204,6 +5204,9 @@ pub unsafe extern "C" fn ceiling_peak(
     return m.peak;
 }
 
+/// # Safety
+/// The library, plan and detected rooms must be readable for this call.
+/// The caller releases the returned array with free.
 #[no_mangle]
 pub unsafe extern "C" fn measure_rooms(
     lib: Library,
@@ -5211,88 +5214,102 @@ pub unsafe extern "C" fn measure_rooms(
     index: i32,
     rooms: *mut Faces,
 ) -> *mut RoomMeasure {
-    if (*rooms).n == 0 {
-        return null_mut::<RoomMeasure>();
+    // SAFETY: forward the same live native inputs, and copy only for C.
+    crt_copy(&unsafe { room_measures(lib, PlanRef::from_raw(p), index, rooms) })
+}
+
+/// # Safety
+/// The library and complete graph belong to this drawing. Both levels
+/// and their linked plan nodes stay readable during the ceiling calculation.
+pub(crate) unsafe fn room_measures(
+    lib: Library,
+    plan: PlanRef<'_>,
+    index: i32,
+    rooms: *mut Faces,
+) -> Vec<RoomMeasure> {
+    // SAFETY: the graph and both libraries are borrowed for this call.
+    let (graph, catalog, loaded) = unsafe {
+        (
+            FaceView::from_raw(rooms),
+            PlanRef::from_raw(lib.data),
+            PlanRef::from_raw(scene_library().data),
+        )
+    };
+    if graph.rooms().is_empty() {
+        return Vec::new();
     }
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let l: *mut Json = at(levels, index);
-    let next: *mut Json = at(levels, index + 1);
-    let mut scene: Scene = Scene {
-        lib: lib,
-        plan: p,
-        level: l,
+    let levels = plan.field(c"levels");
+    let level = levels.at(index);
+    let next = levels.at(index.saturating_add(1));
+    let mut scene = Scene {
+        lib,
+        plan: plan.as_ptr().cast_mut(),
+        level: level.as_ptr().cast_mut(),
         faces: rooms,
         ..Default::default()
     };
-    let upper = (!next.is_null())
-        .then(|| DetectedFaces::new(PlanRef::from_raw(p), PlanRef::from_raw(next).id()));
+    let upper = (!next.is_null()).then(|| DetectedFaces::new(plan, next.id()));
     let upper_rooms = upper.as_ref().map_or(&[][..], |found| found.rooms());
-    let mut below: *mut Json = stair_openings(p, index);
-    let mut above: *mut Json = stair_openings(p, index + 1);
-    {
-        let geometry = SceneGeometry::bind(std::ptr::NonNull::from(&mut scene), false);
-        stack_holes(geometry.as_ptr(), &raw mut below, &raw mut above);
-    }
-    {
-        let mut j: usize = 0;
-        while j < upper_rooms.len() {
-            {
-                let r: &Room = &upper_rooms[j];
-                if strcmp(room_kind(lib, p, r.tag), c"open-below".as_ptr().cast_mut()) == 0 {
-                    if above.is_null() {
-                        above = node(ARRAY);
-                    }
-                    push(above, ring_points(room_ring(r)));
-                }
-            }
-            j += 1;
+    let cuts = |floor| {
+        // SAFETY: the solver reads the borrowed plan and transfers a
+        // detached array. Ownership stays here until all measures finish.
+        unsafe { json::Owned::take_root(stair_openings(scene.plan, floor)) }
+    };
+    let mut below = cuts(index);
+    let mut above = cuts(index.saturating_add(1));
+    let stacks = drawing_chimneys(catalog, loaded, plan);
+    let (low, high) = chimneys::floor_cuts(plan, level, &stacks);
+    for (slot, extra) in [(&mut below, low), (&mut above, high)] {
+        if let Some(extra) = extra {
+            slot.get_or_insert_with(json::Owned::empty_array)
+                .edit()
+                .append_rows(extra);
         }
     }
-    let found = face_rooms(rooms);
-    let mut measures: Vec<RoomMeasure> = vec![RoomMeasure::default(); found.len()];
-    {
-        let mut j: usize = 0;
-        'cycle2: while j < found.len() {
-            {
-                let r: &Room = &found[j];
-                let m: &mut RoomMeasure = &mut measures[j];
-                if r.n < 3 {
-                    {
-                        j += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let a: f64 = cut_sheet(
-                    null_mut::<Scene>(),
-                    // SAFETY: a room holds `n` live outline points.
-                    unsafe { room_ring(r) },
-                    0.0f64,
-                    0.0f64,
-                    null_mut::<Json>(),
-                    0u32,
-                    below,
-                );
-                m.floor = if a >= 0.0f64 { a } else { r.area };
-                scene.room = j as i32;
-                ceiling_model(
-                    &raw mut scene,
-                    l,
-                    rooms,
-                    j as i32,
-                    upper_rooms,
-                    next,
-                    above,
-                    None,
-                    false,
-                    Some(m),
-                );
+    if let Some(upper) = upper.as_ref() {
+        let profiles = RoomProfiles::new(
+            catalog,
+            if catalog.is_null() { loaded } else { catalog },
+            plan,
+        );
+        for (i, room) in upper.rooms().iter().enumerate() {
+            if profiles.kind(plan.field(c"roomTags").resolve_child(room.tag)) == c"open-below" {
+                above
+                    .get_or_insert_with(json::Owned::empty_array)
+                    .edit()
+                    .append_owned(owned_ring(upper.corners(i).iter().copied()));
             }
-            j += 1;
         }
     }
-    drop(below);
-    drop(above);
-    crt_copy(&measures)
+    let holes = below.as_ref().map_or(PlanRef::empty(), json::Owned::view);
+    let overhead = above.as_ref().map_or(PlanRef::empty(), json::Owned::view);
+    let mut measures = vec![RoomMeasure::default(); graph.rooms().len()];
+    for (i, (room, measure)) in graph.rooms().iter().zip(&mut measures).enumerate() {
+        let points = graph.corners(i as i32);
+        if points.len() < 3 {
+            continue;
+        }
+        let a = sweep_outline(points, holes, None, &mut |_| {});
+        measure.floor = if a >= 0. { a } else { room.area };
+        scene.room = i as i32;
+        // SAFETY: both room lists and owned cuts stay live through this
+        // non-emitting call. Only the current measurement is writable.
+        unsafe {
+            ceiling_model(
+                &raw mut scene,
+                level.as_ptr().cast_mut(),
+                rooms,
+                i as i32,
+                upper_rooms,
+                next.as_ptr().cast_mut(),
+                overhead.as_ptr().cast_mut(),
+                None,
+                false,
+                Some(measure),
+            )
+        };
+    }
+    measures
 }
 
 /// Sorted wall profiles own their storage. The wall addresses in Rise

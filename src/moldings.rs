@@ -1755,29 +1755,30 @@ pub unsafe extern "C" fn molding_totals(
                 s.faces = &raw mut faces;
                 let interior: *mut i32 = interior_edges(&raw mut faces);
                 {
-                    let mut j: i32 = 0;
-                    'cycle2: while j < faces.n {
+                    // SAFETY: this floor's graph and source rows stay live
+                    // while tallying each room.
+                    let (plan, selection, graph) = unsafe {
+                        (
+                            PlanRef::from_raw(p),
+                            PlanRef::from_raw(scope),
+                            FaceView::from_raw(&faces),
+                        )
+                    };
+                    for (j, room) in graph.rooms().iter().enumerate() {
+                        s.room = j as i32;
+                        let tag = plan.field(c"roomTags").resolve_child(room.tag);
+                        let id = tag.id();
+                        if !selection.is_null()
+                            && (id.is_empty()
+                                || (!selection.is(c"roomId", id)
+                                    && selection.field(c"refs").find_id(id).is_null()))
+                            && !selected_perimeter(plan, selection, graph, s.room)
                         {
-                            s.room = j;
-                            let tag: *mut i8 = id((*faces.room.offset(j as isize)).tag);
-                            if !scope.is_null()
-                                && ((*tag) == 0
-                                    || (!is(scope, c"roomId".as_ptr().cast_mut(), tag)
-                                        && find_id(get(scope, c"refs".as_ptr().cast_mut()), tag)
-                                            .is_null()))
-                                && !selected_room_walls(scope, &raw mut faces, j)
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let list: *mut Json =
-                                room_moldings(s.lib, p, (*faces.room.offset(j as isize)).tag);
-                            tally(&raw mut s, rows, list, null_mut::<Json>(), interior);
-                            drop(list);
+                            continue;
                         }
-                        j += 1;
+                        let list = room_moldings(s.lib, p, tag.as_ptr().cast_mut());
+                        tally(&raw mut s, rows, list, null_mut::<Json>(), interior);
+                        drop(list);
                     }
                 }
                 {

@@ -378,7 +378,7 @@ fn add_cut(list: &mut Option<json::Owned>, c: &Chimney) {
         .append_owned(owned_ring(points.iter().copied()));
 }
 
-fn floor_cuts(
+pub(crate) fn floor_cuts(
     plan: PlanRef<'_>,
     level: PlanRef<'_>,
     stacks: &[Chimney],

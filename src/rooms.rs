@@ -52,6 +52,10 @@ impl<'a> FaceView<'a> {
         }
     }
 
+    pub(crate) fn rooms(self) -> &'a [Room] {
+        self.rooms
+    }
+
     pub(crate) fn room(self, index: i32) -> Option<&'a Room> {
         self.rooms.get(usize::try_from(index).ok()?)
     }
@@ -79,13 +83,25 @@ impl<'a> FaceView<'a> {
     }
 
     /// Edge k is stretch k/2, reversed when odd.
-    fn boundary_edges(self, index: i32) -> &'a [i32] {
+    pub(crate) fn boundary_edges(self, index: i32) -> &'a [i32] {
         if let Some(graph) = self.detected {
             return graph.boundary(index as usize);
         }
         // SAFETY: as above, with one edge per corner.
         self.room(index)
             .map_or(&[], |r| unsafe { elements(r.edges, r.n) })
+    }
+
+    /// Keep the room's winding. Reject a negative edge before dividing,
+    /// since -1 divided by 2 would otherwise select stretch zero.
+    pub(crate) fn directed(self, key: i32) -> Option<(&'a Stretch, V, V)> {
+        let key = usize::try_from(key).ok()?;
+        let edge = self.edges.get(key / 2)?;
+        Some(if key & 1 == 0 {
+            (edge, edge.a, edge.b)
+        } else {
+            (edge, edge.b, edge.a)
+        })
     }
 
     fn stretches(self, boundary: &'a [i32]) -> impl Iterator<Item = &'a Stretch> {

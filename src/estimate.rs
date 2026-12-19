@@ -5698,63 +5698,71 @@ fn frame_costs(
 /* Use the real floor topology for finishes, even when only one face is
 selected. A shared wall can border several rooms on the same side. */
 
-unsafe fn includes_item(scope: *mut Json, o: *mut Json) -> bool {
+fn scope_includes(scope: PlanRef<'_>, item: PlanRef<'_>) -> bool {
     if scope.is_null() {
         return true;
     }
-    let key: *mut i8 = id(o);
-    if (*key) == 0 {
+    let key = item.id();
+    if key.is_empty() {
         return false;
     }
-    return ((if (is(
-        scope,
-        c"kind".as_ptr().cast_mut(),
-        c"room".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-    {
-        (is(scope, c"roomId".as_ptr().cast_mut(), key) as i32)
+    if scope.is(c"kind", c"room") {
+        scope.is(c"roomId", key)
     } else {
-        ((find_id(get(scope, c"refs".as_ptr().cast_mut()), key)
-            != (null_mut::<c_void>() as *mut Json)) as i32)
-    }) != 0);
+        !scope.field(c"refs").find_id(key).is_null()
+    }
 }
 
+/// # Safety
+/// Both inputs are null or live nodes for this query.
+unsafe fn includes_item(scope: *mut Json, o: *mut Json) -> bool {
+    unsafe { scope_includes(PlanRef::from_raw(scope), PlanRef::from_raw(o)) }
+}
+
+fn all_walls_selected(
+    scope: PlanRef<'_>,
+    graph: FaceView<'_>,
+    room: i32,
+    mut selected: impl FnMut(*mut Json) -> bool,
+) -> bool {
+    if !scope.is(c"kind", c"selection") || scope.field(c"refs").count() < 3 {
+        return false;
+    }
+    let keys = graph.boundary_edges(room);
+    keys.len() >= 3
+        && keys.iter().all(|&key| {
+            graph
+                .directed(key)
+                .is_some_and(|(edge, _, _)| selected(edge.wall))
+        })
+}
+
+pub(crate) fn selected_perimeter(
+    plan: PlanRef<'_>,
+    scope: PlanRef<'_>,
+    graph: FaceView<'_>,
+    room: i32,
+) -> bool {
+    let walls = plan.field(c"walls");
+    all_walls_selected(scope, graph, room, |wall| {
+        scope_includes(scope, walls.resolve_child(wall))
+    })
+}
+
+/// # Safety
+/// The scope and detection graph, including the walls it references, are
+/// null or live for this call. Native callers do not supply the plan.
 #[no_mangle]
 pub unsafe extern "C" fn selected_room_walls(
     scope: *mut Json,
     faces: *mut Faces,
     room: i32,
 ) -> bool {
-    if !is(
-        scope,
-        c"kind".as_ptr().cast_mut(),
-        c"selection".as_ptr().cast_mut(),
-    ) || room < 0
-        || room >= (*faces).n
-    {
-        return false;
-    }
-    let r: Room = *(*faces).room.offset(room as isize);
-    if r.edges.is_null() || r.n < 3 || count(get(scope, c"refs".as_ptr().cast_mut())) < 3 {
-        return false;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < r.n {
-            if !includes_item(
-                scope,
-                (*(*faces)
-                    .edge
-                    .offset(((*r.edges.offset(i as isize)) / 2) as isize))
-                .wall,
-            ) {
-                return false;
-            }
-            i += 1;
-        }
-    }
-    return true;
+    // SAFETY: the scope, graph and wall links are borrowed together.
+    let (scope, graph) = unsafe { (PlanRef::from_raw(scope), FaceView::from_raw(faces)) };
+    all_walls_selected(scope, graph, room, |wall| {
+        scope_includes(scope, unsafe { PlanRef::from_raw(wall) })
+    })
 }
 
 fn paint_span_area(
@@ -6126,26 +6134,22 @@ fn sheets(area: f64) -> f64 {
     };
 }
 
-unsafe fn subfloor_share(
-    room: *mut FinishRooms,
-    p: *mut Json,
+fn subfloor_share(
+    room: &mut FinishRooms,
+    library: PlanRef<'_>,
+    plan: PlanRef<'_>,
     level: i32,
-    faces: *mut Faces,
-    scope: *mut Json,
+    graph: FaceView<'_>,
+    scope: PlanRef<'_>,
 ) {
-    {
-        let mut i: i32 = 0;
-        while i < (*faces).n {
-            {
-                let area: f64 = room_subfloor_area(p, level, faces, i);
-                (*room).floor_area += area;
-                if !includes_item(scope, (*(*faces).room.offset(i as isize)).tag)
-                    || (selected_room_walls(scope, faces, i) as i32) != 0
-                {
-                    (*room).other_floor_area += area;
-                }
-            }
-            i += 1;
+    let tags = plan.field(c"roomTags");
+    for (i, source) in graph.rooms().iter().enumerate() {
+        let area = subfloor_area(library, plan, level, graph, i as i32);
+        room.floor_area += area;
+        if !scope_includes(scope, tags.resolve_child(source.tag))
+            || selected_perimeter(plan, scope, graph, i as i32)
+        {
+            room.other_floor_area += area;
         }
     }
 }
@@ -6718,92 +6722,81 @@ unsafe fn calculate(
                     (*details).level = at(levels, i);
                 }
                 object_parts(details, p, scope, &raw mut faces);
-                let measures: *mut RoomMeasure =
-                    measure_rooms(scene_library(), p, i, &raw mut faces);
-                {
-                    let mut j: i32 = 0;
-                    'cycle3: while j < faces.n {
+                // SAFETY: this detection pass and its plan rows stay live
+                // through the read-only takeoff for this floor.
+                let (plan, catalog, selection, graph) = unsafe {
+                    (
+                        PlanRef::from_raw(p),
+                        PlanRef::from_raw(scene_library().data),
+                        PlanRef::from_raw(scope),
+                        FaceView::from_raw(&faces),
+                    )
+                };
+                let measures = unsafe { room_measures(scene_library(), plan, i, &raw mut faces) };
+                for (j, (&r, &measure)) in graph.rooms().iter().zip(&measures).enumerate() {
+                    let j = j as i32;
+                    let tag = plan.field(c"roomTags").resolve_child(r.tag);
+                    let platform = room_platform_kind(catalog, plan, tag).is_some();
+                    if has_rooms && !platform {
+                        ceiling_share(&raw mut room, r.tag, measure);
+                    }
+                    let included = scope_includes(selection, tag);
+                    let perimeter = selected_perimeter(plan, selection, graph, j);
+                    if perimeter {
+                        has_perimeter = true;
+                        if !r.tag.is_null() && !included {
+                            push(enclosed, copy(r.tag));
+                        }
+                    }
+                    if (scope.is_null() || (perimeter as i32) != 0 || (selected_base as i32) != 0)
+                        && (flag(base, c"built".as_ptr().cast_mut()) as i32) != 0
+                        && !is(
+                            base,
+                            c"type".as_ptr().cast_mut(),
+                            c"slab".as_ptr().cast_mut(),
+                        )
+                    {
+                        if at(levels, i) == floor1
+                            && RoomProfiles::new(catalog, catalog, plan).kind(tag) == c"garage"
                         {
-                            let r: Room = *faces.room.offset(j as isize);
-                            if (has_rooms as i32) != 0 && !is_platform(p, r.tag) {
-                                ceiling_share(&raw mut room, r.tag, *measures.offset(j as isize));
-                            }
-                            let included: bool = includes_item(scope, r.tag);
-                            let perimeter: bool = selected_room_walls(scope, &raw mut faces, j);
-                            if perimeter {
-                                has_perimeter = true;
-                                if !r.tag.is_null() && !included {
-                                    push(enclosed, copy(r.tag));
-                                }
-                            }
-                            if (scope.is_null()
-                                || (perimeter as i32) != 0
-                                || (selected_base as i32) != 0)
-                                && (flag(base, c"built".as_ptr().cast_mut()) as i32) != 0
-                                && !is(
-                                    base,
-                                    c"type".as_ptr().cast_mut(),
-                                    c"slab".as_ptr().cast_mut(),
-                                )
-                            {
-                                if at(levels, i) == floor1
-                                    && strcmp(
-                                        room_kind(scene_library(), p, r.tag),
-                                        c"garage".as_ptr().cast_mut(),
-                                    ) == 0
-                                {
-                                    slab_area += fabs(r.area);
-                                }
-                                if (is(base, c"levelId".as_ptr().cast_mut(), l) as i32) != 0
-                                    && !is(
-                                        r.tag,
-                                        c"name".as_ptr().cast_mut(),
-                                        c"Garage Slab".as_ptr().cast_mut(),
-                                    )
-                                {
-                                    if is(
-                                        base,
-                                        c"type".as_ptr().cast_mut(),
-                                        c"basement".as_ptr().cast_mut(),
-                                    ) {
-                                        slab_area += fabs(r.area);
-                                    } else {
-                                        crawl_area += fabs(r.area);
-                                    }
-                                }
-                            }
-                            if !included && !perimeter {
-                                {
-                                    j += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            if is_platform(p, r.tag) {
-                                if scope.is_null() || (perimeter as i32) != 0 {
-                                    deck_cost(p, rows, deck_layout(p, r.tag, &raw mut faces, j));
-                                }
+                            slab_area += fabs(r.area);
+                        }
+                        if (is(base, c"levelId".as_ptr().cast_mut(), l) as i32) != 0
+                            && !is(
+                                r.tag,
+                                c"name".as_ptr().cast_mut(),
+                                c"Garage Slab".as_ptr().cast_mut(),
+                            )
+                        {
+                            if is(
+                                base,
+                                c"type".as_ptr().cast_mut(),
+                                c"basement".as_ptr().cast_mut(),
+                            ) {
+                                slab_area += fabs(r.area);
                             } else {
-                                if !details.is_null() {
-                                    (*details).room = j;
-                                }
-                                room_lines(
-                                    details,
-                                    p,
-                                    rows,
-                                    r,
-                                    *measures.offset(j as isize),
-                                    !included,
-                                );
+                                crawl_area += fabs(r.area);
                             }
                         }
-                        j += 1;
+                    }
+                    if !included && !perimeter {
+                        continue;
+                    }
+                    if platform {
+                        if scope.is_null() || (perimeter as i32) != 0 {
+                            deck_cost(p, rows, deck_layout(p, r.tag, &raw mut faces, j));
+                        }
+                    } else {
+                        if !details.is_null() {
+                            (*details).room = j;
+                        }
+                        room_lines(details, p, rows, r, measure, !included);
                     }
                 }
                 if has_rooms {
-                    subfloor_share(&raw mut room, p, i, &raw mut faces, scope);
+                    subfloor_share(&mut room, catalog, plan, i, graph, selection);
                 }
                 if !level.is_null() && !(strcmp(level, l) == 0) {
-                    free(measures as *mut c_void);
                     free_faces(&raw mut faces);
                     {
                         i += 1;
@@ -6881,7 +6874,6 @@ unsafe fn calculate(
                     well_guards(p, i, &raw mut faces, &raw mut list);
                     rail_cost(rows, &raw mut list, true);
                 }
-                free(measures as *mut c_void);
                 corner_costs(p, at(levels, i), &raw mut faces, rows, scope);
                 free_faces(&raw mut faces);
             }

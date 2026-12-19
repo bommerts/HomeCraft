@@ -986,10 +986,10 @@ struct Support {
 }
 #[derive(Copy, Clone, Default)]
 struct Platform<'a> {
-    pub p: *mut Json,
-    pub level: *mut Json,
-    pub owner: *mut Json,
-    pub holes: *mut Json,
+    plan: PlanRef<'a>,
+    level: PlanRef<'a>,
+    owner: PlanRef<'a>,
+    holes: &'a [FloorCut],
     pub supports: &'a [Support],
     pub stock: FramingStock,
     pub z: f64,
@@ -1103,82 +1103,100 @@ fn side_joint(before: (V, V), side: (V, V)) -> (Option<V>, V) {
     )
 }
 
-unsafe fn platform_ring(p: *mut Json, l: *mut Json, faces: *mut Faces, r: Room) -> *mut Json {
-    if r.n < 3 || r.edges.is_null() {
-        return null_mut::<Json>();
+/// A room with a stale wall or an incomplete boundary cannot supply a panel.
+fn platform_ring(
+    plan: PlanRef<'_>,
+    level: PlanRef<'_>,
+    faces: FaceView<'_>,
+    index: i32,
+) -> Option<FloorPanel> {
+    let refs = faces.boundary_edges(index);
+    if refs.len() < 3 || refs.len() != usize::try_from(faces.room(index)?.n).ok()? {
+        return None;
     }
-    // SAFETY: a room lists `n` edge references into the `edges` stretches of
-    // its faces, and neither list changes while the ring is built.
-    let (refs, stretches): (&[i32], &[Stretch]) =
-        unsafe { (list(r.edges, r.n), list((*faces).edge, (*faces).edges)) };
-    let mut sides: Vec<(V, V, bool)> = Vec::with_capacity(refs.len());
-    for &k in refs {
-        // A reference outside the faces cannot be framed.
-        let Some(&e) = stretches.get((k / 2) as usize) else {
-            return null_mut::<Json>();
-        };
-        let w: *mut Json = e.wall;
-        let mut start: V = if (k & 1) != 0 { e.b } else { e.a };
-        let dir: V = unit(sub(if (k & 1) != 0 { e.a } else { e.b }, start));
-        let outer: bool = (e.left < 0) != (e.right < 0);
+    let mut sides = Vec::with_capacity(refs.len());
+    let walls = plan.field(c"walls");
+    for &key in refs {
+        let (edge, mut start, end) = faces.directed(key)?;
+        let wall = walls.resolve_child(edge.wall);
+        if wall.is_null() {
+            return None;
+        }
+        let dir = unit(sub(end, start));
+        let outer = (edge.left < 0) != (edge.right < 0);
         if outer {
-            let out: V = mul(perp(dir), -1i32 as f64);
-            let mut offset: f64 = num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64;
-            if framed_wall(p, w) {
-                let st: Strip = wall_strip(
-                    PlanRef::from_raw(p),
-                    PlanRef::from_raw(l),
-                    PlanRef::from_raw(w),
-                    true,
-                );
-                offset = st.size.depth() * 0.5f64 + dot(st.n, out) * st.offset;
-            }
+            let out = mul(perp(dir), -1.);
+            let offset = if has_wall_frame(plan, wall) {
+                let st = wall_strip(plan, level, wall, true);
+                st.size.depth() * 0.5 + dot(st.n, out) * st.offset
+            } else {
+                wall.num(c"thickness") * 0.5
+            };
             start = add(start, mul(out, offset));
         }
         sides.push((start, dir, outer));
     }
-    let ring: *mut Json = node(ARRAY);
+    let mut panel = FloorPanel::default();
     for (i, &(start, dir, outer)) in sides.iter().enumerate() {
         let (before, before_dir, _) = sides[(i + sides.len() - 1) % sides.len()];
         let (step, meet) = side_joint((before, before_dir), (start, dir));
         if let Some(step) = step {
-            push(ring, point(step));
+            panel.p.push(step);
+            panel.kind.push(PANEL_INSIDE);
         }
-        let corner: *mut Json = push(ring, point(meet));
-        if outer {
-            setbool(corner, c"outer".as_ptr().cast_mut(), true);
-        }
+        panel.p.push(meet);
+        panel
+            .kind
+            .push(if outer { PANEL_BOUNDARY } else { PANEL_INSIDE });
     }
-    if polygon_signed_area(ring) < 1.0f64 {
-        drop(ring);
-        return null_mut::<Json>();
-    }
-    return ring;
+    (outline_area(&panel.p) >= 1.).then_some(panel)
 }
 
-unsafe fn floored_room(p: *mut Json, r: Room, level: i32) -> bool {
-    let kind: *mut i8 = room_kind(scene_library(), p, r.tag);
-    if strcmp(kind, c"garage".as_ptr().cast_mut()) == 0
-        && (flag(
-            get(p, c"foundation".as_ptr().cast_mut()),
-            c"built".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        && at(get(p, c"levels".as_ptr().cast_mut()), level) == site_floor(p)
+fn floored_room(
+    library: PlanRef<'_>,
+    plan: PlanRef<'_>,
+    tag: PlanRef<'_>,
+    kind: &std::ffi::CStr,
+    index: i32,
+) -> bool {
+    if kind == c"garage"
+        && plan.field(c"foundation").flag(c"built")
+        && plan
+            .field(c"levels")
+            .at(index)
+            .same_node(first_site_floor(plan))
     {
         return false;
     }
-    return !(strcmp(kind, c"exterior".as_ptr().cast_mut()) == 0)
-        && !(strcmp(kind, c"open-below".as_ptr().cast_mut()) == 0)
-        && !is(
-            r.tag,
-            c"type".as_ptr().cast_mut(),
-            c"deck".as_ptr().cast_mut(),
-        )
-        && (level > 0
-            || (!(strcmp(kind, c"garage".as_ptr().cast_mut()) == 0) && !is_platform(p, r.tag)));
+    !matches!(kind.to_bytes(), b"exterior" | b"open-below")
+        && !tag.is(c"type", c"deck")
+        && (index > 0 || (kind != c"garage" && room_platform_kind(library, plan, tag).is_none()))
 }
 
+pub(crate) fn subfloor_area(
+    library: PlanRef<'_>,
+    plan: PlanRef<'_>,
+    level: i32,
+    faces: FaceView<'_>,
+    index: i32,
+) -> f64 {
+    let floor = plan.field(c"levels").at(level);
+    if floor.is_null() || !floor_enabled(plan, floor, level) {
+        return 0.;
+    }
+    let Some(room) = faces.room(index) else {
+        return 0.;
+    };
+    let tag = plan.field(c"roomTags").resolve_child(room.tag);
+    let kind = RoomProfiles::new(library, library, plan).kind(tag);
+    if !floored_room(library, plan, tag, kind, level) {
+        return 0.;
+    }
+    platform_ring(plan, floor, faces, index).map_or(0., |panel| outline_area(&panel.p).abs())
+}
+
+/// # Safety
+/// Keep the plan, scene library and detected room arrays live during this call.
 #[no_mangle]
 pub unsafe extern "C" fn room_subfloor_area(
     p: *mut Json,
@@ -1186,20 +1204,16 @@ pub unsafe extern "C" fn room_subfloor_area(
     faces: *mut Faces,
     index: i32,
 ) -> f64 {
-    let l: *mut Json = at(get(p, c"levels".as_ptr().cast_mut()), level);
-    if (l.is_null()
-        || faces.is_null()
-        || index < 0
-        || index >= (*faces).n
-        || !floor_enabled(PlanRef::from_raw(p), PlanRef::from_raw(l), level)
-        || !floored_room(p, *(*faces).room.offset(index as isize), level))
-    {
-        return 0.0f64;
+    // SAFETY: all three inputs are read only for this call.
+    unsafe {
+        subfloor_area(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            level,
+            FaceView::from_raw(faces),
+            index,
+        )
     }
-    let ring: *mut Json = platform_ring(p, l, faces, *(*faces).room.offset(index as isize));
-    let area: f64 = fabs(polygon_signed_area(ring));
-    drop(ring);
-    return area;
 }
 
 /// Most bearing lines kept for one platform.
@@ -1252,144 +1266,67 @@ fn support_add(f: &mut FrameDraft, supports: &mut Vec<Support>, a: V, b: V, widt
     }
 }
 
-unsafe fn find_supports(
-    f: &mut FrameDraft,
-    g: &mut Platform<'_>,
-    first_floor: bool,
-) -> Vec<Support> {
-    let p: *mut Json = g.p;
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let lines: *mut Json = get(p, c"framingLines".as_ptr().cast_mut());
-    let beams: *mut Json = get(p, c"beams".as_ptr().cast_mut());
-    let mut supports: Vec<Support> = Vec::new();
+fn find_supports(f: &mut FrameDraft, g: &mut Platform<'_>, first_floor: bool) -> Vec<Support> {
+    let plan = g.plan;
+    let walls = plan.field(c"walls");
+    let level = g.level.id();
+    let mut supports = Vec::new();
     if !first_floor {
-        let faces = DetectedFaces::new(PlanRef::from_raw(p), PlanRef::from_raw(g.level).id());
-        if faces.limited() {
-            f.limited = true;
-        }
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < count(walls) {
-                {
-                    let w: *mut Json = at(walls, i);
-                    if !is(w, c"levelId".as_ptr().cast_mut(), id(g.level)) {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    if (flag(w, c"bearing".as_ptr().cast_mut()) as i32) != 0
-                        || (is(
-                            w,
-                            c"kind".as_ptr().cast_mut(),
-                            c"foundation".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                        || (is(
-                            w,
-                            c"typeId".as_ptr().cast_mut(),
-                            c"concrete".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                    {
-                        support_add(
-                            f,
-                            &mut supports,
-                            pt(w, c"a".as_ptr().cast_mut()),
-                            pt(w, c"b".as_ptr().cast_mut()),
-                            num(w, c"thickness".as_ptr().cast_mut()),
-                        );
-                    }
-                }
-                i += 1;
+        let faces = DetectedFaces::new(plan, level);
+        f.limited |= faces.limited();
+        for wall in walls.children().filter(|w| w.is(c"levelId", level)) {
+            if wall.flag(c"bearing")
+                || wall.is(c"kind", c"foundation")
+                || wall.is(c"typeId", c"concrete")
+            {
+                support_add(
+                    f,
+                    &mut supports,
+                    wall.point(c"a"),
+                    wall.point(c"b"),
+                    wall.num(c"thickness"),
+                );
             }
         }
-        {
-            for &e in faces.edges() {
-                let w: *mut Json = e.wall;
-                if (e.left < 0) != (e.right < 0)
-                    && !flag(w, c"bearing".as_ptr().cast_mut())
-                    && framed_wall(p, w)
-                {
-                    support_add(
-                        f,
-                        &mut supports,
-                        e.a,
-                        e.b,
-                        num(w, c"thickness".as_ptr().cast_mut()),
-                    );
-                }
+        for edge in faces.edges() {
+            let wall = walls.resolve_child(edge.wall);
+            if (edge.left < 0) != (edge.right < 0)
+                && !wall.flag(c"bearing")
+                && has_wall_frame(plan, wall)
+            {
+                support_add(f, &mut supports, edge.a, edge.b, wall.num(c"thickness"));
             }
         }
+        for beam in plan
+            .field(c"beams")
+            .children()
+            .filter(|b| b.is(c"levelId", level))
         {
-            let mut i: i32 = 0;
-            while i < count(beams) {
-                {
-                    let o: *mut Json = at(beams, i);
-                    if is(o, c"levelId".as_ptr().cast_mut(), id(g.level)) {
-                        support_add(
-                            f,
-                            &mut supports,
-                            pt(o, c"a".as_ptr().cast_mut()),
-                            pt(o, c"b".as_ptr().cast_mut()),
-                            num(o, c"width".as_ptr().cast_mut()),
-                        );
-                    }
-                }
-                i += 1;
-            }
+            support_add(
+                f,
+                &mut supports,
+                beam.point(c"a"),
+                beam.point(c"b"),
+                beam.num(c"width"),
+            );
         }
     }
-    let mut marked: bool = false;
-    let first: *mut Json = site_floor(g.p);
-    {
-        let mut j: i32 = 0;
-        'cycle4: while j < count(lines) {
-            {
-                let o: *mut Json = at(lines, j);
-                if !marked
-                    && (is(
-                        o,
-                        c"kind".as_ptr().cast_mut(),
-                        c"reference-marker".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    && (is(o, c"levelId".as_ptr().cast_mut(), id(first)) as i32) != 0
-                {
-                    g.reference = pt(o, c"a".as_ptr().cast_mut());
-                }
-                if !is(o, c"levelId".as_ptr().cast_mut(), id(g.level)) {
-                    {
-                        j += 1;
-                        continue 'cycle4;
-                    }
-                }
-                if is(
-                    o,
-                    c"kind".as_ptr().cast_mut(),
-                    c"bearing-line".as_ptr().cast_mut(),
-                ) {
-                    support_add(
-                        f,
-                        &mut supports,
-                        pt(o, c"a".as_ptr().cast_mut()),
-                        pt(o, c"b".as_ptr().cast_mut()),
-                        0.0f64,
-                    );
-                }
-                if !marked
-                    && (is(
-                        o,
-                        c"kind".as_ptr().cast_mut(),
-                        c"reference-marker".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                {
-                    g.reference = pt(o, c"a".as_ptr().cast_mut());
-                    marked = true;
-                }
-            }
-            j += 1;
+    let first = first_site_floor(plan).id();
+    let mut marked = false;
+    for line in plan.field(c"framingLines").children() {
+        let reference = line.is(c"kind", c"reference-marker");
+        if !marked && reference && line.is(c"levelId", first) {
+            g.reference = line.point(c"a");
+        }
+        if !line.is(c"levelId", level) {
+            continue;
+        }
+        if line.is(c"kind", c"bearing-line") {
+            support_add(f, &mut supports, line.point(c"a"), line.point(c"b"), 0.);
+        }
+        if !marked && reference {
+            g.reference = line.point(c"a");
+            marked = true;
         }
     }
     supports
@@ -1412,7 +1349,7 @@ struct JoistBay {
     panels: Vec<FloorPanel>,
     largest: usize,
     pub dir: V,
-    pub marker: *mut Json,
+    marker: Option<JoistDirection>,
     pub key: i32,
     pub center: f64,
     pub ref_: f64,
@@ -1436,19 +1373,6 @@ struct BayWork {
     hits: Vec<EdgeHit>,
     runs: Vec<JoistRun>,
     cuts: Vec<f64>,
-}
-
-/// Views `n` items, or nothing for a null or empty list.
-///
-/// # Safety
-/// A non-null `p` must hold `n` initialized items that outlive the slice and
-/// are not written while it is in use.
-unsafe fn list<'a, T>(p: *const T, n: i32) -> &'a [T] {
-    if p.is_null() || n <= 0 {
-        return &[];
-    }
-    // SAFETY: the caller guarantees `n` live items.
-    unsafe { core::slice::from_raw_parts(p, n as usize) }
 }
 
 impl FloorPanel {
@@ -1611,29 +1535,17 @@ fn divide_panel(
 
 /// Split at supports first. A support that only crosses one leg of a
 /// concave room must not cut the rest of the room.
-fn panel_groups(rings: PlanRef<'_>, supports: &[Support]) -> Option<Vec<JoistBay>> {
-    let mut panels = Vec::new();
+fn panel_groups(mut panels: Vec<FloorPanel>, supports: &[Support]) -> Option<Vec<JoistBay>> {
+    if panels.len() > PANEL_LIMIT as usize {
+        return None;
+    }
     let mut points = 0;
-    for ring in rings.children() {
-        let n = ring.count();
-        if n < 3 {
-            continue;
-        }
-        if panels.len() >= PANEL_LIMIT as usize || n > PANEL_VERTICES - points {
+    for panel in &mut panels {
+        let n = i32::try_from(panel.p.len()).ok()?;
+        if n < 3 || n > PANEL_VERTICES - points || panel.kind.len() != panel.p.len() {
             return None;
         }
         points += n;
-        let mut panel = FloorPanel::default();
-        panel.p.reserve_exact(n as usize);
-        panel.kind.reserve_exact(n as usize);
-        for corner in ring.children() {
-            panel.p.push(corner.xy());
-            panel.kind.push(if corner.flag(c"outer") {
-                PANEL_BOUNDARY
-            } else {
-                PANEL_INSIDE
-            });
-        }
         for ((a, b), kind) in ring_sides(&panel.p).zip(&mut panel.kind) {
             if *kind == PANEL_INSIDE
                 && supports
@@ -1643,7 +1555,6 @@ fn panel_groups(rings: PlanRef<'_>, supports: &[Support]) -> Option<Vec<JoistBay
                 *kind = PANEL_BEARING;
             }
         }
-        panels.push(panel);
     }
     let mut hits = Vec::new();
     for &support in supports {
@@ -1782,44 +1693,55 @@ fn bay_span(bay: &JoistBay, dir: V) -> Range1 {
     r
 }
 
-unsafe fn direction_line(g: &Platform, bay: &JoistBay) -> *mut Json {
-    let lines: *mut Json = get(g.p, c"framingLines".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(lines) {
-            {
-                let o: *mut Json = at(lines, i);
-                if !is(
-                    o,
-                    c"kind".as_ptr().cast_mut(),
-                    c"joist-direction".as_ptr().cast_mut(),
-                ) || !is(o, c"levelId".as_ptr().cast_mut(), id(g.level))
-                    || length(vec(o)) <= 1.0f64
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mid: V = midpoint(
-                    pt(o, c"a".as_ptr().cast_mut()),
-                    pt(o, c"b".as_ptr().cast_mut()),
-                );
-                if bay.panels.iter().any(|pc| contains(&pc.p, mid)) {
-                    return o;
-                }
-            }
-            i += 1;
-        }
-    }
-    return null_mut::<Json>();
+#[derive(Clone, Copy)]
+struct JoistDirection {
+    dir: V,
+    stock: FramingStock,
+    spacing: f64,
 }
 
-unsafe fn add_joist(f: &mut FrameDraft, g: &Platform, a: V, b: V, role: *mut i8, width: f64) {
+fn direction_line(g: &Platform, bay: &JoistBay) -> Option<JoistDirection> {
+    for line in g.plan.field(c"framingLines").children() {
+        if !line.is(c"kind", c"joist-direction")
+            || !line.is(c"levelId", g.level.id())
+            || length(line.direction()) <= 1.
+        {
+            continue;
+        }
+        let mid = midpoint(line.point(c"a"), line.point(c"b"));
+        if bay.panels.iter().any(|panel| contains(&panel.p, mid)) {
+            return Some(JoistDirection {
+                dir: line.direction(),
+                stock: FramingStock::specified(line, c"size", g.stock.name()),
+                spacing: line.num(c"spacing"),
+            });
+        }
+    }
+    None
+}
+
+fn add_joist(
+    f: &mut FrameDraft,
+    g: &Platform,
+    a: V,
+    b: V,
+    role: &'static std::ffi::CStr,
+    width: f64,
+) {
     if dist(a, b) < 0.75f64 {
         return;
     }
-    let mut m: Timber = board(g.level, g.owner, g.group, role, g.stock, a, b, g.z, g.z);
+    let mut m: Timber = board(
+        g.level.as_ptr().cast_mut(),
+        g.owner.as_ptr().cast_mut(),
+        g.group,
+        role.as_ptr().cast_mut(),
+        g.stock,
+        a,
+        b,
+        g.z,
+        g.z,
+    );
     if width > 0.0f64 {
         m.width = width;
     }
@@ -1829,8 +1751,6 @@ unsafe fn add_joist(f: &mut FrameDraft, g: &Platform, a: V, b: V, role: *mut i8,
 /// Most openings handled along one joist or rafter line.
 const GAP_LIMIT: usize = 256;
 
-/// Writes the parts of a line taken by openings, widened by `offset` and sorted
-/// by their start, and returns how many there are. Stops once `out` is full.
 fn hole_gaps(
     holes: PlanRef<'_>,
     origin: V,
@@ -1840,12 +1760,33 @@ fn hole_gaps(
     offset: f64,
     out: &mut [Range1],
 ) -> usize {
+    let rings = holes
+        .children()
+        .filter(|r| (3..=8192).contains(&r.count()))
+        .map(|r| r.children().map(|point| point.xy()));
+    gap_ranges(rings, origin, dir, lo, hi, offset, out)
+}
+
+/// The caller filters rings to 3 through 8192 points. Stop as soon as the
+/// output is full, including in the middle of a concave opening.
+fn gap_ranges(
+    rings: impl Iterator<Item = impl Iterator<Item = V>>,
+    origin: V,
+    dir: V,
+    lo: f64,
+    hi: f64,
+    offset: f64,
+    out: &mut [Range1],
+) -> usize {
+    if hi <= lo {
+        return 0;
+    }
     let mut n = 0;
-    for ring in holes.children() {
+    for ring in rings {
         if n == out.len() {
             break;
         }
-        let found = ring_intervals(ring, origin, dir, lo, hi, out.len() - n);
+        let found = line_spans(ring, origin, unit(dir), Range1 { lo, hi }, out.len() - n);
         for (gap, span) in out[n..].iter_mut().zip(&found) {
             gap.lo = span.lo - offset;
             gap.hi = span.hi + offset;
@@ -1954,9 +1895,9 @@ fn span_choices(mut dirs: Vec<(V, f64)>) -> Vec<V> {
     choices
 }
 
-unsafe fn choose_span(g: &Platform, bay: &JoistBay, work: &mut BayWork) -> V {
-    if !bay.marker.is_null() {
-        return forward_span(unit(vec(bay.marker)));
+fn choose_span(g: &Platform, bay: &JoistBay, work: &mut BayWork) -> V {
+    if let Some(marker) = bay.marker {
+        return forward_span(unit(marker.dir));
     }
     let supports: &[Support] = g.supports;
     let mut dirs: Vec<(V, f64)> = Vec::new();
@@ -2001,7 +1942,7 @@ unsafe fn choose_span(g: &Platform, bay: &JoistBay, work: &mut BayWork) -> V {
     return chosen;
 }
 
-unsafe fn prepare_bay(g: &Platform, bay: &mut JoistBay, work: &mut BayWork) {
+fn prepare_bay(g: &Platform, bay: &mut JoistBay, work: &mut BayWork) {
     bay.marker = direction_line(g, bay);
     let dir: V = choose_span(g, bay, work);
     bay.dir = dir;
@@ -2038,23 +1979,19 @@ fn bay_alignment(bays: &[JoistBay], i: usize) -> (f64, i32) {
     (ref_, parity)
 }
 
-unsafe fn frame_joist_line(
+fn frame_joist_line(
     f: &mut FrameDraft,
     g: &Platform,
     bay: &JoistBay,
     work: &mut BayWork,
-    padded: *mut Json,
+    padded: &[Vec<V>],
     pos: f64,
     interior: bool,
     shifted: bool,
 ) {
     let u: V = bay.dir;
     let axis: V = perp(u);
-    let role: *mut i8 = if g.group == FRAME_FLOOR {
-        c"floor-joist".as_ptr().cast_mut()
-    } else {
-        c"ceiling-joist".as_ptr().cast_mut()
-    };
+    let role = joist_role(g.group);
     let supports: &[Support] = g.supports;
     let lap: f64 = g.lap;
     let mut holes = [Range1::default(); GAP_LIMIT];
@@ -2081,8 +2018,8 @@ unsafe fn frame_joist_line(
             if j + 1 < pieces || r.last == PANEL_BEARING {
                 b += lap;
             }
-            let h = hole_gaps(
-                PlanRef::from_raw(padded),
+            let h = gap_ranges(
+                padded.iter().map(|ring| ring.iter().copied()),
                 line,
                 u,
                 a,
@@ -2134,7 +2071,7 @@ fn block_offsets(prev: &[Timber], next: &[Timber], dir: V, parity: i32) -> Vec<f
     out
 }
 
-unsafe fn block_between(
+fn block_between(
     f: &mut FrameDraft,
     g: &Platform,
     dir: V,
@@ -2163,7 +2100,7 @@ unsafe fn block_between(
     for t in offsets {
         let x: V = position2(dir, axis, t, s0 + width * 0.5f64);
         let y: V = position2(dir, axis, t, s1 - width * 0.5f64);
-        add_joist(f, g, x, y, c"blocking".as_ptr().cast_mut(), 1.5f64);
+        add_joist(f, g, x, y, c"blocking", 1.5f64);
     }
 }
 
@@ -2184,7 +2121,7 @@ fn side_corners(sides: &[(V, V)]) -> Vec<V> {
         .collect()
 }
 
-unsafe fn rim_joists(f: &mut FrameDraft, g: &Platform, bay: &mut JoistBay) {
+fn rim_joists(f: &mut FrameDraft, g: &Platform, bay: &mut JoistBay) {
     if !g.rims {
         return;
     }
@@ -2208,7 +2145,7 @@ unsafe fn rim_joists(f: &mut FrameDraft, g: &Platform, bay: &mut JoistBay) {
             let x: V = lines_meet(a, prev, add(a, off), u);
             let y: V = lines_meet(b, next, add(b, off), u);
             if dot(sub(y, x), u) > 1.0f64 {
-                add_joist(f, g, x, y, c"rim-joist".as_ptr().cast_mut(), 1.5f64);
+                add_joist(f, g, x, y, c"rim-joist", 1.5f64);
             }
         }
         pc.inset = side_corners(&sides);
@@ -2223,27 +2160,29 @@ fn segments_cross(a: V, b: V, x: V, y: V) -> bool {
         && (cross(d, sub(a, x)) > 0.0) != (cross(d, sub(b, x)) > 0.0)
 }
 
-/// The corners of a saved ring.
-unsafe fn ring_corners(ring: *mut Json) -> Vec<V> {
-    (0..count(ring)).map(|i| xy(at(ring, i))).collect()
+struct FloorCut {
+    points: Vec<V>,
+    slab: bool,
 }
 
-unsafe fn opening_in_bay(bay: &JoistBay, hole: *mut Json) -> bool {
-    let opening: Vec<V> = ring_corners(hole);
+fn opening_in_bay(bay: &JoistBay, opening: &[V]) -> bool {
     for pc in &bay.panels {
-        let outline: &[V] = pc.outline();
-        for (a, b) in ring_sides(&opening) {
-            if inside(a, outline.as_ptr().cast_mut(), outline.len() as i32)
-                || ring_sides(outline).any(|(x, y)| segments_cross(a, b, x, y))
+        let outline = pc.outline();
+        for (a, b) in ring_sides(opening) {
+            if contains(outline, a) || ring_sides(outline).any(|(x, y)| segments_cross(a, b, x, y))
             {
                 return true;
             }
         }
-        if outline.iter().any(|&p| in_outline(hole, p)) {
+        if (3..=8192).contains(&opening.len())
+            && outline
+                .iter()
+                .any(|&p| touches_ring(opening.iter().copied(), p))
+        {
             return true;
         }
     }
-    return false;
+    false
 }
 
 /// Moves every side of a ring with the given area out by 3 inches.
@@ -2260,20 +2199,13 @@ fn pad_ring(points: &[V], area: f64) -> Vec<V> {
         .collect()
 }
 
-unsafe fn padded_opening(hole: *mut Json) -> *mut Json {
-    let mut points: Vec<V> = ring_corners(hole);
-    let n: i32 = points.len() as i32;
-    let mut offset: Vec<V> = vec![V::default(); points.len()];
-    // SAFETY: both lists hold `n` corners.
-    if !offset_ring(points.as_mut_ptr(), n, -3.0, offset.as_mut_ptr()) {
-        let area = ring_area(points.as_mut_ptr(), n);
-        offset = pad_ring(&points, area);
+fn padded_opening(points: &[V]) -> Vec<V> {
+    let mut offset = vec![V::default(); points.len()];
+    if offset_outline(points, -3., &mut offset) {
+        offset
+    } else {
+        pad_ring(points, outline_area(points))
     }
-    let ring: *mut Json = node(ARRAY);
-    for &corner in &offset {
-        push(ring, point(corner));
-    }
-    return ring;
 }
 
 /// Most trimmer joists placed beside the openings of one bay.
@@ -2281,34 +2213,29 @@ const TRIMMER_LIMIT: usize = 512;
 
 /// Frames the openings of a bay, adds their padded outlines to `padded` and
 /// returns the trimmer positions across the joists.
-unsafe fn trim_holes(
+fn trim_holes(
     f: &mut FrameDraft,
     g: &Platform,
     bay: &JoistBay,
     work: &mut BayWork,
-    padded: *mut Json,
+    padded: &mut Vec<Vec<V>>,
 ) -> Vec<f64> {
     let mut trimmer: Vec<f64> = Vec::new();
     let dir: V = bay.dir;
     let axis: V = perp(dir);
-    for k in 0..count(g.holes) {
-        let hole: *mut Json = at(g.holes, k);
-        let slab: bool = flag(at(hole, 0), c"slab".as_ptr().cast_mut());
-        if count(hole) < 3 || !opening_in_bay(bay, hole) {
+    for hole in g.holes {
+        let points = &hole.points;
+        if points.len() < 3 || !opening_in_bay(bay, points) {
             continue;
         }
-        if count(hole) > 8192 {
+        if points.len() > 8192 {
             f.limited = true;
             break;
         }
-        push(padded, padded_opening(hole));
-        let sign: f64 = if polygon_signed_area(hole) > 0.0f64 {
-            -1.0
-        } else {
-            1.0
-        };
-        let shortest: f64 = if slab { 6.0 } else { 0.75 };
-        for (a, b) in ring_sides(&ring_corners(hole)) {
+        padded.push(padded_opening(points));
+        let sign = if outline_area(points) > 0. { -1. } else { 1. };
+        let shortest = if hole.slab { 6. } else { 0.75 };
+        for (a, b) in ring_sides(points) {
             let u: V = unit(sub(b, a));
             if dist(a, b) < 6.0f64 {
                 continue;
@@ -2334,7 +2261,7 @@ unsafe fn trim_holes(
                             g,
                             add(start, mul(u, lo - 0.01f64)),
                             add(start, mul(u, hi + 0.01f64)),
-                            c"hole-header".as_ptr().cast_mut(),
+                            c"hole-header",
                             1.5f64,
                         );
                     }
@@ -2352,7 +2279,7 @@ unsafe fn trim_holes(
                 g,
                 add(origin, mul(dir, run.lo)),
                 add(origin, mul(dir, run.hi)),
-                c"trimmer-joist".as_ptr().cast_mut(),
+                c"trimmer-joist",
                 1.5f64,
             );
         }
@@ -2360,7 +2287,7 @@ unsafe fn trim_holes(
     trimmer
 }
 
-unsafe fn frame_bay(
+fn frame_bay(
     f: &mut FrameDraft,
     mut g: Platform,
     bay: &mut JoistBay,
@@ -2368,19 +2295,16 @@ unsafe fn frame_bay(
     ref_: f64,
     parity: i32,
 ) {
-    let marker = PlanRef::from_raw(bay.marker);
-    g.stock = FramingStock::specified(marker, c"size", g.stock.name());
-    let spacing = marker.num(c"spacing");
-    if spacing >= 4. {
-        g.spacing = clamp(spacing, 4., 96.)
+    if let Some(marker) = bay.marker {
+        g.stock = marker.stock;
+        if marker.spacing >= 4. {
+            g.spacing = clamp(marker.spacing, 4., 96.);
+        }
     }
-    let base: f64 = num(g.owner, c"elevation".as_ptr().cast_mut())
-        - num(g.owner, c"floorThickness".as_ptr().cast_mut());
+    let base = g.owner.num(c"elevation") - g.owner.num(c"floorThickness");
     if g.group == FRAME_FLOOR {
-        g.z = fmax(
-            base,
-            num(g.owner, c"elevation".as_ptr().cast_mut()) - 0.75f64 - g.stock.depth(),
-        ) + g.stock.depth() * 0.5f64;
+        g.z = fmax(base, g.owner.num(c"elevation") - 0.75f64 - g.stock.depth())
+            + g.stock.depth() * 0.5f64;
     } else {
         g.z += g.stock.depth() * 0.5f64;
     }
@@ -2392,8 +2316,8 @@ unsafe fn frame_bay(
     if positions.len() >= LAYOUT_LIMIT {
         f.limited = true;
     }
-    let padded: *mut Json = node(ARRAY);
-    let trimmer: Vec<f64> = trim_holes(f, &g, bay, work, padded);
+    let mut padded = Vec::new();
+    let trimmer = trim_holes(f, &g, bay, work, &mut padded);
     let width: f64 = g.stock.width();
     let mut prev: i32 = -1i32;
     let mut prev_end: i32 = -1i32;
@@ -2414,7 +2338,7 @@ unsafe fn frame_bay(
             t += width;
         }
         let before = f.len();
-        frame_joist_line(f, &g, bay, work, padded, t, interior, shifted);
+        frame_joist_line(f, &g, bay, work, &padded, t, interior, shifted);
         let end = f.len();
         if end == before {
             continue;
@@ -2442,8 +2366,7 @@ unsafe fn frame_bay(
         prev_pos = t;
         placed += 1;
     }
-    drop(padded);
-    if marker.is_null() && prev >= 0 {
+    if bay.marker.is_none() && prev >= 0 {
         let corners = &bay.panels[bay.largest].p;
         let mut center = V::default();
         for &corner in corners {
@@ -2456,23 +2379,27 @@ unsafe fn frame_bay(
             pos: center,
             u: dir,
             length: clamp(longest * 0.6f64, 24.0f64, 120.0f64),
-            level: g.level,
-            parent: g.owner,
+            level: g.level.as_ptr().cast_mut(),
+            parent: g.owner.as_ptr().cast_mut(),
             group: g.group,
             ..FrameNote::default()
         };
-        snprintf(
-            &raw mut note.label as *mut i8,
-            size_of::<[i8; 96]>(),
-            c"%s%s @ %g\" O.C.".as_ptr().cast_mut(),
-            g.stock.name().as_ptr().cast_mut(),
-            if g.group == FRAME_CEILING {
-                c" CJ".as_ptr().cast_mut()
-            } else {
-                c"".as_ptr().cast_mut()
-            },
-            g.spacing,
+        let suffix = if g.group == FRAME_CEILING {
+            c" CJ"
+        } else {
+            c""
+        };
+        let label = bounded_label(
+            &[
+                g.stock.name(),
+                suffix,
+                c" @ ",
+                &units::six_digits(g.spacing),
+                c"\" O.C.",
+            ],
+            note.label.len() - 1,
         );
+        copy_label(&mut note.label, &label);
         f.note_points(note, corners);
     }
 }
@@ -2529,85 +2456,57 @@ fn joist_height(plan: PlanRef<'_>, level: PlanRef<'_>, faces: FaceView<'_>, inde
     h
 }
 
-unsafe fn platform_group(
+fn platform_group(
     f: &mut FrameDraft,
-    p: *mut Json,
-    l: *mut Json,
-    lines: *mut Json,
-    holes: *mut Json,
-    below: *mut Json,
+    plan: PlanRef<'_>,
+    level: PlanRef<'_>,
+    panels: Vec<FloorPanel>,
+    holes: &[FloorCut],
+    below: PlanRef<'_>,
     ceiling: bool,
     height: f64,
 ) {
-    let s: *mut Json = settings(p);
-    let cfg: *mut Json = get(l, c"framing".as_ptr().cast_mut());
-    let mut bear: *mut i8 = text(
-        cfg,
-        if (ceiling as i32) != 0 {
-            c"ceilingBear".as_ptr().cast_mut()
-        } else {
-            c"floorBear".as_ptr().cast_mut()
-        },
-    );
-    if (*bear) == 0 {
-        bear = text(s, c"bearJoists".as_ptr().cast_mut());
+    let s = plan.settings();
+    let cfg = level.field(c"framing");
+    let mut bear = cfg.text(if ceiling {
+        c"ceilingBear"
+    } else {
+        c"floorBear"
+    });
+    if bear.is_empty() {
+        bear = s.text(c"bearJoists");
     }
-    let mut g: Platform = Platform {
-        p: p,
+    let mut g = Platform {
+        plan,
         level: if !ceiling && !below.is_null() {
             below
         } else {
-            l
+            level
         },
-        owner: l,
-        holes: holes,
-        stock: FramingStock::joist(PlanRef::from_raw(p), PlanRef::from_raw(l), ceiling),
+        owner: level,
+        holes,
+        stock: FramingStock::joist(plan, level, ceiling),
         spacing: clamp(
-            number(
-                cfg,
-                if (ceiling as i32) != 0 {
-                    c"ceilingSpacing".as_ptr().cast_mut()
+            cfg.number(
+                if ceiling {
+                    c"ceilingSpacing"
                 } else {
-                    c"floorSpacing".as_ptr().cast_mut()
+                    c"floorSpacing"
                 },
-                number(s, c"joistSpacing".as_ptr().cast_mut(), 16.0f64),
+                s.number(c"joistSpacing", 16.),
             ),
-            8.0f64,
-            48.0f64,
+            8.,
+            48.,
         ),
-        lap: (if strcmp(bear, c"butt".as_ptr().cast_mut()) == 0 {
-            0
-        } else {
-            4
-        }) as f64,
-        group: if (ceiling as i32) != 0 {
-            FRAME_CEILING
-        } else {
-            FRAME_FLOOR
-        },
-        rims: !ceiling
-            && (option(
-                cfg,
-                c"rims".as_ptr().cast_mut(),
-                option(s, c"rimJoists".as_ptr().cast_mut(), true),
-            ) as i32)
-                != 0,
-        blocks: !ceiling
-            && (option(
-                cfg,
-                c"blocking".as_ptr().cast_mut(),
-                option(s, c"midspanBlocking".as_ptr().cast_mut(), true),
-            ) as i32)
-                != 0,
-        ref_: option(
-            cfg,
-            if (ceiling as i32) != 0 {
-                c"ceilingRef".as_ptr().cast_mut()
-            } else {
-                c"floorRef".as_ptr().cast_mut()
-            },
-            flag(s, c"floorFramingRef".as_ptr().cast_mut()),
+        lap: if bear == c"butt" { 0. } else { 4. },
+        group: if ceiling { FRAME_CEILING } else { FRAME_FLOOR },
+        rims: !ceiling && cfg.option(c"rims", s.option(c"rimJoists", true)),
+        blocks: !ceiling && cfg.option(c"blocking", s.option(c"midspanBlocking", true)),
+        ref_: cfg.option(
+            if ceiling { c"ceilingRef" } else { c"floorRef" },
+            s.flag(c"floorFramingRef"),
         ),
+        z: level.num(c"elevation") + height,
         ..Default::default()
     };
     let supports = find_supports(f, &mut g, !ceiling && below.is_null());
@@ -2616,7 +2515,7 @@ unsafe fn platform_group(
     let mut bays = if f.limited {
         Vec::new()
     } else {
-        match panel_groups(PlanRef::from_raw(lines), g.supports) {
+        match panel_groups(panels, g.supports) {
             Some(bays) => bays,
             None => {
                 f.limited = true;
@@ -2635,241 +2534,114 @@ unsafe fn platform_group(
         if g.ref_ {
             ref_ = dot(g.reference, perp(bays[i].dir));
         }
-        if ceiling {
-            g.z = num(l, c"elevation".as_ptr().cast_mut()) + height;
-        }
         frame_bay(f, g, &mut bays[i], &mut work, ref_, parity);
     }
-    drop(lines);
-    drop(holes);
 }
 
-unsafe fn platform_frame(
+fn floor_cuts(
+    plan: PlanRef<'_>,
+    level: PlanRef<'_>,
+    profiles: RoomProfiles<'_>,
+    faces: FaceView<'_>,
+    stairs: PlanRef<'_>,
+) -> Vec<FloorCut> {
+    let mut cuts: Vec<_> = stairs
+        .children()
+        .map(|ring| FloorCut {
+            points: ring.children().map(|point| point.xy()).collect(),
+            slab: ring.at(0).flag(c"slab"),
+        })
+        .collect();
+    if plan.field(c"foundation").flag(c"built") && first_site_floor(plan).same_node(level) {
+        let tags = plan.field(c"roomTags");
+        for (i, room) in faces.rooms().iter().enumerate() {
+            if profiles.kind(tags.resolve_child(room.tag)) != c"garage" {
+                continue;
+            }
+            let boundary = faces.boundary_edges(i as i32);
+            let points: Option<Vec<_>> = boundary
+                .iter()
+                .map(|&key| faces.directed(key).map(|(_, p, _)| p))
+                .collect();
+            if let Some(points) = points.filter(|p| p.len() >= 3) {
+                cuts.push(FloorCut { points, slab: true });
+            }
+        }
+    }
+    cuts
+}
+
+fn platform_frame(
     f: &mut FrameDraft,
-    p: *mut Json,
-    l: *mut Json,
-    faces: *mut Faces,
+    library: PlanRef<'_>,
+    plan: PlanRef<'_>,
+    level: PlanRef<'_>,
+    faces: FaceView<'_>,
     index: i32,
     ceiling: bool,
+    stairs: PlanRef<'_>,
 ) {
-    if (*faces).n == 0
-        || (!ceiling && !floor_enabled(PlanRef::from_raw(p), PlanRef::from_raw(l), index))
-    {
-        return;
-    }
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let above: *mut Json = at(levels, index + 1);
-    let below: *mut Json = at(levels, index - 1);
-    let groups: *mut Json = node(ARRAY);
-    let mut upper: Faces = Faces::default();
-    if (ceiling as i32) != 0 && !above.is_null() {
-        upper = detect(p, id(above));
-    }
-    {
-        let mut j: i32 = 0;
-        'cycle1: while j < (*faces).n {
+    let levels = plan.field(c"levels");
+    let above = levels.at(index.saturating_add(1));
+    let below = levels.at(index.saturating_sub(1));
+    let upper = (ceiling && !above.is_null()).then(|| DetectedFaces::new(plan, above.id()));
+    let profiles = RoomProfiles::new(library, library, plan);
+    let tags = plan.field(c"roomTags");
+    let mut groups: Vec<(f64, Vec<FloorPanel>)> = Vec::new();
+    for (i, room) in faces.rooms().iter().enumerate() {
+        let tag = tags.resolve_child(room.tag);
+        let kind = profiles.kind(tag);
+        if ceiling {
+            if matches!(kind.to_bytes(), b"exterior" | b"open-below" | b"attic")
+                || tag.is(c"type", c"deck")
+                || (tag.flag(c"foundationAuto") && tag.is(c"name", c"Garage Slab"))
+                || matches!(
+                    tag.field(c"ceiling").text(c"type").to_bytes(),
+                    b"cathedral" | b"vaulted"
+                )
             {
-                let r: Room = *(*faces).room.offset(j as isize);
-                let kind: *mut i8 = room_kind(scene_library(), p, r.tag);
-                if strcmp(kind, c"exterior".as_ptr().cast_mut()) == 0
-                    || strcmp(kind, c"open-below".as_ptr().cast_mut()) == 0
-                    || (is(
-                        r.tag,
-                        c"type".as_ptr().cast_mut(),
-                        c"deck".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                {
-                    {
-                        j += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if ceiling {
-                    if (flag(r.tag, c"foundationAuto".as_ptr().cast_mut()) as i32) != 0
-                        && (is(
-                            r.tag,
-                            c"name".as_ptr().cast_mut(),
-                            c"Garage Slab".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                    {
-                        {
-                            j += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    if strcmp(kind, c"attic".as_ptr().cast_mut()) == 0
-                        || (is(
-                            get(r.tag, c"ceiling".as_ptr().cast_mut()),
-                            c"type".as_ptr().cast_mut(),
-                            c"cathedral".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                        || (is(
-                            get(r.tag, c"ceiling".as_ptr().cast_mut()),
-                            c"type".as_ptr().cast_mut(),
-                            c"vaulted".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                    {
-                        {
-                            j += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    let k: i32 = if !upper.room.is_null() {
-                        room_at(&raw mut upper, r.label)
-                    } else {
-                        (-1i32)
-                    };
-                    if k >= 0
-                        && !(strcmp(
-                            room_kind(scene_library(), p, (*upper.room.offset(k as isize)).tag),
-                            c"open-below".as_ptr().cast_mut(),
-                        ) == 0)
-                    {
-                        {
-                            j += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    if is(
-                        roof_at(p, id(l), r.label, null_mut::<i8>()),
-                        c"framing".as_ptr().cast_mut(),
-                        c"trusses".as_ptr().cast_mut(),
-                    ) {
-                        {
-                            j += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                } else if !floored_room(p, r, index) {
-                    {
-                        j += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let ring: *mut Json = platform_ring(p, l, faces, r);
-                if ring.is_null() {
-                    {
-                        j += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if !ceiling {
-                    f.subfloor += fabs(polygon_signed_area(ring));
-                }
-                let height: f64 = if (ceiling as i32) != 0 {
-                    joist_height(
-                        PlanRef::from_raw(p),
-                        PlanRef::from_raw(l),
-                        FaceView::from_raw(faces),
-                        j,
-                    )
-                } else {
-                    0.0f64
-                };
-                let mut group: *mut Json = null_mut::<Json>();
-                {
-                    let mut k: i32 = 0;
-                    'cycle2: while k < count(groups) {
-                        if fabs(num(at(groups, k), c"height".as_ptr().cast_mut()) - height)
-                            < 0.01f64
-                        {
-                            group = at(groups, k);
-                            break 'cycle2;
-                        }
-                        k += 1;
-                    }
-                }
-                if group.is_null() {
-                    group = push(groups, node(OBJECT));
-                    setnum(group, c"height".as_ptr().cast_mut(), height);
-                }
-                push(ensure(group, c"rings".as_ptr().cast_mut(), ARRAY), ring);
+                continue;
             }
-            j += 1;
-        }
-    }
-    free_faces(&raw mut upper);
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < count(groups) {
-            {
-                let group: *mut Json = at(groups, i);
-                let mut holes: *mut Json = (if (ceiling as i32) != 0 {
-                    null_mut::<Json>()
-                } else {
-                    stair_openings(p, index)
-                });
-                if holes.is_null() {
-                    holes = node(ARRAY);
-                }
-                if !ceiling
-                    && (flag(
-                        get(p, c"foundation".as_ptr().cast_mut()),
-                        c"built".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    && site_floor(p) == l
-                {
-                    {
-                        let mut j: i32 = 0;
-                        'cycle4: while j < (*faces).n {
-                            {
-                                let r: Room = *(*faces).room.offset(j as isize);
-                                if r.edges.is_null()
-                                    || !(strcmp(
-                                        room_kind(scene_library(), p, r.tag),
-                                        c"garage".as_ptr().cast_mut(),
-                                    ) == 0)
-                                {
-                                    {
-                                        j += 1;
-                                        continue 'cycle4;
-                                    }
-                                }
-                                let slab: *mut Json = push(holes, node(ARRAY));
-                                {
-                                    let mut k: i32 = 0;
-                                    while k < r.n {
-                                        {
-                                            let edge: i32 = *r.edges.offset(k as isize);
-                                            let e: Stretch =
-                                                *(*faces).edge.offset((edge / 2) as isize);
-                                            push(
-                                                slab,
-                                                point(if (edge & 1) != 0 { e.b } else { e.a }),
-                                            );
-                                        }
-                                        k += 1;
-                                    }
-                                }
-                                setbool(at(slab, 0), c"slab".as_ptr().cast_mut(), true);
-                            }
-                            j += 1;
-                        }
+            if let Some(upper) = &upper {
+                if let Some(other) = upper.room_at(room.label).and_then(|k| upper.rooms().get(k)) {
+                    if profiles.kind(tags.resolve_child(other.tag)) != c"open-below" {
+                        continue;
                     }
-                }
-                platform_group(
-                    f,
-                    p,
-                    l,
-                    copy(get(group, c"rings".as_ptr().cast_mut())),
-                    holes,
-                    below,
-                    ceiling,
-                    num(group, c"height".as_ptr().cast_mut()),
-                );
-                if f.limited {
-                    break 'cycle3;
                 }
             }
-            i += 1;
+            if roof_above(plan, level.id(), room.label, None).is(c"framing", c"trusses") {
+                continue;
+            }
+        } else if !floored_room(library, plan, tag, kind, index) {
+            continue;
+        }
+        let Some(panel) = platform_ring(plan, level, faces, i as i32) else {
+            continue;
+        };
+        let height = if ceiling {
+            joist_height(plan, level, faces, i as i32)
+        } else {
+            f.subfloor += outline_area(&panel.p).abs();
+            0.
+        };
+        // Preserve encounter order, including the first height in a group.
+        if let Some((_, panels)) = groups.iter_mut().find(|(z, _)| (*z - height).abs() < 0.01) {
+            panels.push(panel);
+        } else {
+            groups.push((height, vec![panel]));
         }
     }
-    drop(groups);
+    let cuts = if ceiling || groups.is_empty() {
+        Vec::new()
+    } else {
+        floor_cuts(plan, level, profiles, faces, stairs)
+    };
+    for (height, panels) in groups {
+        platform_group(f, plan, level, panels, &cuts, below, ceiling, height);
+        if f.limited {
+            break;
+        }
+    }
 }
 
 #[derive(Copy, Clone, Default)]
@@ -3707,35 +3479,52 @@ pub(crate) unsafe fn generate_auto_frame(
     index: i32,
     mask: u32,
 ) {
-    if (mask & (FRAME_WALL as u32)) != 0 {
-        // SAFETY: generation holds a stable plan, library and detection
-        // graph for this floor. Generated members refer only to plan rows.
-        let (plan, level, graph) = unsafe {
-            (
-                PlanRef::from_raw(p),
-                PlanRef::from_raw(l),
-                FaceView::from_raw(faces),
-            )
-        };
+    // SAFETY: the caller keeps this floor, detection graph, library and
+    // drawing alive. Only plan rows are retained by the generated members.
+    let (plan, level, graph, library) = unsafe {
+        (
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(l),
+            FaceView::from_raw(faces),
+            PlanRef::from_raw(scene_library().data),
+        )
+    };
+    if mask & FRAME_WALL as u32 != 0 {
         let profiles = unsafe { WallRises::build(scene_library(), plan, index, faces) };
         wall_panels(f, plan, level, graph.edges(), &profiles);
     }
-    if (mask & (FRAME_FLOOR as u32)) != 0 {
-        platform_frame(f, p, l, faces, index, false);
+    if mask & FRAME_FLOOR as u32 != 0
+        && !graph.rooms().is_empty()
+        && floor_enabled(plan, level, index)
+    {
+        // SAFETY: the stair solver reads this live drawing and transfers a
+        // detached tree of cutouts, or null if the floor has no stair cuts.
+        let stairs = unsafe { json::Owned::take_root(stair_openings(p, index)) };
+        platform_frame(
+            f,
+            library,
+            plan,
+            level,
+            graph,
+            index,
+            false,
+            stairs.as_ref().map_or(PlanRef::empty(), json::Owned::view),
+        );
     }
-    if (mask & (FRAME_CEILING as u32)) != 0 {
-        platform_frame(f, p, l, faces, index, true);
+    if mask & FRAME_CEILING as u32 != 0 && !graph.rooms().is_empty() {
+        platform_frame(
+            f,
+            library,
+            plan,
+            level,
+            graph,
+            index,
+            true,
+            PlanRef::empty(),
+        );
     }
-    if (mask & (FRAME_ROOF as u32)) != 0 {
-        // SAFETY: the drawing and detection graph remain readable for this floor.
-        unsafe {
-            frame_roofs(
-                f,
-                PlanRef::from_raw(p),
-                PlanRef::from_raw(l),
-                (!faces.is_null()).then(|| FaceView::from_raw(faces)),
-            )
-        };
+    if mask & FRAME_ROOF as u32 != 0 {
+        frame_roofs(f, plan, level, (!faces.is_null()).then_some(graph));
     }
 }
 
@@ -4837,14 +4626,43 @@ mod tests {
     }
 
     #[test]
-    fn list_accepts_null_and_empty() {
-        // SAFETY: null and empty lists are always accepted.
-        unsafe {
-            assert!(list(null_mut::<V>(), 3).is_empty());
-            assert!(list(SQUARE.as_ptr(), 0).is_empty());
-            assert_eq!(list(SQUARE.as_ptr(), 4).len(), 4);
-        }
+    fn rejects_missing_rooms_and_invalid_directions_before_indexing_walls() {
+        // SAFETY: the native view accepts null. The second graph borrows one
+        // local stretch and has no rooms, so no nested arrays are required.
+        let empty = unsafe { FaceView::from_raw(null_mut()) };
+        assert!(platform_ring(PlanRef::empty(), PlanRef::empty(), empty, 0).is_none());
+        let mut stretch = Stretch {
+            a: v(1., 2.),
+            b: v(3., 4.),
+            wall: null_mut(),
+            left: -1,
+            right: 0,
+        };
+        let graph = Faces {
+            edge: &raw mut stretch,
+            edges: 1,
+            ..Default::default()
+        };
+        let view = unsafe { FaceView::from_raw(&graph) };
+        assert!(view.directed(-1).is_none());
+        assert!(view.directed(2).is_none());
+        assert_eq!(view.directed(0).unwrap().1.x, 1.);
+        assert_eq!(view.directed(1).unwrap().1.x, 3.);
+        assert!(view.room(-1).is_none());
     }
+
+    #[test]
+    fn panel_budget_rejects_missing_kinds_and_excess_rooms() {
+        let panel = FloorPanel {
+            p: SQUARE.to_vec(),
+            ..Default::default()
+        };
+        assert!(panel_groups(vec![panel], &[]).is_none());
+        let mut panels = Vec::new();
+        panels.resize_with(PANEL_LIMIT as usize + 1, FloorPanel::default);
+        assert!(panel_groups(panels, &[]).is_none());
+    }
+
     #[test]
     fn merge_support_joins_lines_that_touch_end_to_end() {
         let mut kept = Vec::new();

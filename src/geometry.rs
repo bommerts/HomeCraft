@@ -2737,7 +2737,7 @@ pub(crate) fn detect_rooms(plan: PlanRef<'_>, level: &CStr) -> (DetectedFaces, V
 }
 
 /// Whether a point is inside a ring or within .01 of its border.
-fn touches_ring(points: impl Iterator<Item = V>, q: V) -> bool {
+pub(crate) fn touches_ring(points: impl Iterator<Item = V>, q: V) -> bool {
     let mut hit = false;
     for (a, b) in sides(points) {
         if dist(q, closest(q, a, b)) < 0.01 {
