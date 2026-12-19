@@ -1044,6 +1044,16 @@ impl InspectorUpdate {
         self.active() && wide_content(&self.0.active_page.borrow()) == wide_content(title)
     }
 
+    pub(crate) fn allow_accept(&self, enabled: bool) {
+        if self.active() {
+            // SAFETY: the registered inspector owns this dialog and its OK
+            // button. EnableWindow may dispatch messages, so retain no borrow.
+            unsafe {
+                EnableWindow(GetDlgItem(self.0.host.get(), 1), i32::from(enabled));
+            }
+        }
+    }
+
     pub(crate) fn hint(&self, text: &[u16]) {
         if self.active() && text.contains(&0) {
             // SAFETY: the registered inspector copies this terminated

@@ -230,128 +230,106 @@ const MAX_PARTS: i32 = 65536;
 const MAX_FINISHES: i32 = 8192;
 const MAX_MODEL_BYTES: i32 = 536870912;
 const MAX_TRIANGLES: i32 = 4000000;
-#[repr(C)]
 #[derive(Copy, Clone)]
 struct ModelFormat {
-    pub command: i32,
-    pub name: *mut i8,
-    pub extension: *mut u16,
-    pub filter: *mut u16,
+    command: i32,
+    name: &'static std::ffi::CStr,
+    extension: &'static str,
+    filter: &'static str,
 }
-const formats: &[ModelFormat; 8] = &[
+const MODEL_FORMATS: &[ModelFormat; 8] = &[
     ModelFormat {
         command: GLB_FILE,
-        name: c"glb".as_ptr().cast_mut(),
-        extension: wide_ptr!(".glb"),
-        filter: wide_ptr!("Binary glTF (*.glb)\0*.glb\0"),
+        name: c"glb",
+        extension: "glb",
+        filter: "Binary glTF (*.glb)\0*.glb\0",
     },
     ModelFormat {
         command: GLTF_FILE,
-        name: c"gltf".as_ptr().cast_mut(),
-        extension: wide_ptr!(".gltf"),
-        filter: wide_ptr!("glTF (*.gltf)\0*.gltf\0"),
+        name: c"gltf",
+        extension: "gltf",
+        filter: "glTF (*.gltf)\0*.gltf\0",
     },
     ModelFormat {
         command: DAE_FILE,
-        name: c"dae".as_ptr().cast_mut(),
-        extension: wide_ptr!(".dae"),
-        filter: wide_ptr!("COLLADA (*.dae)\0*.dae\0"),
+        name: c"dae",
+        extension: "dae",
+        filter: "COLLADA (*.dae)\0*.dae\0",
     },
     ModelFormat {
         command: OBJ_FILE,
-        name: c"obj".as_ptr().cast_mut(),
-        extension: wide_ptr!(".obj"),
-        filter: wide_ptr!("Wavefront OBJ (*.obj)\0*.obj\0"),
+        name: c"obj",
+        extension: "obj",
+        filter: "Wavefront OBJ (*.obj)\0*.obj\0",
     },
     ModelFormat {
         command: STUDIO_FILE,
-        name: c"3ds".as_ptr().cast_mut(),
-        extension: wide_ptr!(".3ds"),
-        filter: wide_ptr!("3D Studio (*.3ds)\0*.3ds\0"),
+        name: c"3ds",
+        extension: "3ds",
+        filter: "3D Studio (*.3ds)\0*.3ds\0",
     },
     ModelFormat {
         command: DXF3D_FILE,
-        name: c"dxf".as_ptr().cast_mut(),
-        extension: wide_ptr!(".dxf"),
-        filter: wide_ptr!("3D DXF (*.dxf)\0*.dxf\0"),
+        name: c"dxf",
+        extension: "dxf",
+        filter: "3D DXF (*.dxf)\0*.dxf\0",
     },
     ModelFormat {
         command: STL_FILE,
-        name: c"stl".as_ptr().cast_mut(),
-        extension: wide_ptr!(".stl"),
-        filter: wide_ptr!("Binary STL (*.stl)\0*.stl\0"),
+        name: c"stl",
+        extension: "stl",
+        filter: "Binary STL (*.stl)\0*.stl\0",
     },
     ModelFormat {
         command: USDZ_FILE,
-        name: c"usdz".as_ptr().cast_mut(),
-        extension: wide_ptr!(".usdz"),
-        filter: wide_ptr!("USDZ (*.usdz)\0*.usdz\0"),
+        name: c"usdz",
+        extension: "usdz",
+        filter: "USDZ (*.usdz)\0*.usdz\0",
     },
 ];
-unsafe fn model_format(options: *mut Json) -> *mut ModelFormat {
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[ModelFormat; 8]>() / size_of::<ModelFormat>()) as i32)) {
-            if is(
-                options,
-                c"format".as_ptr().cast_mut(),
-                formats[i as usize].name,
-            ) {
-                return std::ptr::from_ref(&formats[i as usize]).cast_mut();
-            }
-            i += 1;
-        }
-    }
-    return null_mut::<ModelFormat>();
+fn model_format(options: PlanRef) -> Option<ModelFormat> {
+    MODEL_FORMATS
+        .iter()
+        .copied()
+        .find(|f| options.is(c"format", f.name))
 }
 
+pub(crate) fn model_defaults(command: i32) -> Option<json::Owned> {
+    let command = if command == MODEL_EXPORT {
+        GLB_FILE
+    } else {
+        command
+    };
+    let format = MODEL_FORMATS.iter().find(|f| f.command == command)?;
+    let mut options = json::Owned::empty_object();
+    let mut edit = options.edit();
+    edit.set_text(c"format", format.name);
+    edit.set_text(c"units", c"m");
+    edit.set_text(c"scale", c"100");
+    edit.set_text(c"dwgVersion", c"ACAD2018");
+    edit.set_text(c"version", c"AC1018");
+    edit.set_flag(c"aci", false);
+    for key in [
+        c"model",
+        c"zip",
+        c"terrain",
+        c"furniture",
+        c"roof",
+        c"visibleOnly",
+    ] {
+        edit.set_flag(key, true);
+    }
+    Some(options)
+}
+
+/// The host owns this new options tree and releases it once.
 #[no_mangle]
-pub unsafe extern "C" fn model_options(mut command: i32) -> *mut Json {
-    if command == MODEL_EXPORT {
-        command = GLB_FILE;
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle1: while (i < ((size_of::<[ModelFormat; 8]>() / size_of::<ModelFormat>()) as i32)) {
-            {
-                if command != formats[i as usize].command {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let o: *mut Json = node(OBJECT);
-                setstr(o, c"format".as_ptr().cast_mut(), formats[i as usize].name);
-                setstr(o, c"units".as_ptr().cast_mut(), c"m".as_ptr().cast_mut());
-                setstr(o, c"scale".as_ptr().cast_mut(), c"100".as_ptr().cast_mut());
-                setstr(
-                    o,
-                    c"dwgVersion".as_ptr().cast_mut(),
-                    c"ACAD2018".as_ptr().cast_mut(),
-                );
-                setstr(
-                    o,
-                    c"version".as_ptr().cast_mut(),
-                    c"AC1018".as_ptr().cast_mut(),
-                );
-                setbool(o, c"aci".as_ptr().cast_mut(), false);
-                setbool(o, c"model".as_ptr().cast_mut(), true);
-                setbool(o, c"zip".as_ptr().cast_mut(), true);
-                setbool(o, c"terrain".as_ptr().cast_mut(), true);
-                setbool(o, c"furniture".as_ptr().cast_mut(), true);
-                setbool(o, c"roof".as_ptr().cast_mut(), true);
-                setbool(o, c"visibleOnly".as_ptr().cast_mut(), true);
-                return o;
-            }
-            i += 1;
-        }
-    }
-    return null_mut::<Json>();
+pub extern "C" fn model_options(command: i32) -> *mut Json {
+    model_defaults(command).map_or(null_mut(), json::Owned::into_raw)
 }
 
 fn archive_model(o: PlanRef<'_>) -> bool {
-    return ((o.is(c"format", c"obj") as i32) != 0 || (o.is(c"format", c"dae") as i32) != 0)
-        && (o.flag(c"zip") as i32) != 0;
+    (o.is(c"format", c"obj") || o.is(c"format", c"dae")) && o.flag(c"zip")
 }
 
 unsafe fn model_size_ok(f: *mut c_void) -> bool {
@@ -1179,16 +1157,14 @@ fn world_point(part: &Piece, p: &Vertex) -> V3 {
     );
 }
 
-unsafe fn model_scale(o: *mut Json) -> f64 {
-    if is(o, c"format".as_ptr().cast_mut(), c"stl".as_ptr().cast_mut()) {
-        return 25.4f64
-            / clamp(
-                atof(text(o, c"scale".as_ptr().cast_mut())),
-                1.0f64,
-                10000.0f64,
-            );
+fn model_scale(o: PlanRef<'_>) -> f64 {
+    if o.is(c"format", c"stl") {
+        let scale = o.text(c"scale");
+        // SAFETY: atof only reads the terminated scale. Keep the format's
+        // original handling of numeric prefixes and empty strings.
+        return 25.4 / clamp(unsafe { atof(scale.as_ptr().cast_mut()) }, 1., 10000.);
     }
-    return 1.0f64 / drawing_unit(PlanRef::from_raw(o).text(c"units")).scale;
+    1.0 / drawing_unit(o.text(c"units")).scale
 }
 
 unsafe fn flat_model(f: *mut c_void, m: &mut Model) -> bool {
@@ -1199,7 +1175,7 @@ unsafe fn flat_model(f: *mut c_void, m: &mut Model) -> bool {
     };
     let mut dxf = None;
     let mut ds: Option<Studio> = None;
-    let scale: f64 = model_scale(m.options);
+    let scale: f64 = model_scale(PlanRef::from_raw(m.options));
     let mut base: V3 = times(plus(m.bounds.lo, m.bounds.hi), 0.5f64);
     base.y = m.bounds.lo.y;
     if stl {
@@ -1543,7 +1519,7 @@ unsafe fn export_obj(obj: *mut c_void, mtl: *mut c_void, m: &mut Model, library:
     }
     let mut first: i32 = 1;
     let mut tex: i32 = 1;
-    let scale: f64 = model_scale(m.options);
+    let scale: f64 = model_scale(PlanRef::from_raw(m.options));
     let Some(w) = m.work.as_mut() else {
         return false;
     };
@@ -2807,16 +2783,15 @@ unsafe fn write_scene(f: *mut c_void, m: &mut Model, path: *mut u16) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn save_model(path: *mut u16, options: *mut Json) -> bool {
-    let type_: *mut ModelFormat = model_format(options);
-    if type_.is_null() {
+    let Some(format) = model_format(unsafe { PlanRef::from_raw(options) }) else {
         return false;
-    }
+    };
     let mut out: FileOutput = FileOutput::default();
     let f: *mut c_void = begin_output(&raw mut out, path);
     if f.is_null() {
         return false;
     }
-    let mut m: Model = Model::new(options, (*type_).command);
+    let mut m: Model = Model::new(options, format.command);
     m.work = Work::new();
     m.store = scratch_stream();
     if m.work.is_some() && !m.store.is_null() {
@@ -2842,229 +2817,363 @@ pub unsafe extern "C" fn save_model(path: *mut u16, options: *mut Json) -> bool 
     return ok;
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
 struct ModelDialog {
-    pub base: *mut Json,
-    pub box_: ModelBounds,
-    pub mask: u32,
-    pub valid: bool,
-}
-unsafe extern "C" fn model_edit(h: *mut c_void, edits: *mut Json, user: *mut c_void) {
-    let ui: *mut ModelDialog = user as *mut ModelDialog;
-    let o: *mut Json = copy((*ui).base);
-    merge_fields(o, edits);
-    let mut mask: u32 = 32u32;
-    let mut keys: [*mut i8; 5] = [
-        c"terrain".as_ptr().cast_mut(),
-        c"furniture".as_ptr().cast_mut(),
-        c"roof".as_ptr().cast_mut(),
-        c"visibleOnly".as_ptr().cast_mut(),
-        c"currentFloorOnly".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-            if flag(o, keys[i as usize]) {
-                mask |= 1u32 << i;
-            }
-            i += 1;
-        }
-    }
-    if mask != (*ui).mask {
-        (*ui).valid = model_bounds(o, &raw mut (*ui).box_);
-        (*ui).mask = mask;
-    }
-    let dxf: bool = is(o, c"format".as_ptr().cast_mut(), c"dxf".as_ptr().cast_mut());
-    let stl: bool = is(o, c"format".as_ptr().cast_mut(), c"stl".as_ptr().cast_mut());
-    let obj: bool = is(o, c"format".as_ptr().cast_mut(), c"obj".as_ptr().cast_mut());
-    enable_inspector_field(
-        h,
-        c"units".as_ptr().cast_mut(),
-        (obj as i32) != 0
-            || (dxf as i32) != 0
-            || (is(o, c"format".as_ptr().cast_mut(), c"3ds".as_ptr().cast_mut()) as i32) != 0,
-    );
-    enable_inspector_field(h, c"scale".as_ptr().cast_mut(), stl);
-    enable_inspector_field(
-        h,
-        c"zip".as_ptr().cast_mut(),
-        (obj as i32) != 0
-            || (is(o, c"format".as_ptr().cast_mut(), c"dae".as_ptr().cast_mut()) as i32) != 0,
-    );
-    enable_inspector_field(h, c"dwg".as_ptr().cast_mut(), dxf);
-    enable_inspector_field(
-        h,
-        c"dwgVersion".as_ptr().cast_mut(),
-        (dxf as i32) != 0 && (flag(o, c"dwg".as_ptr().cast_mut()) as i32) != 0,
-    );
-    let mut info: [u16; 256] = [0; 256];
-    if !(*ui).valid {
-        wcscpy(
-            &raw mut info as *mut u16,
-            wide_ptr!("No 3D geometry to export with these settings."),
-        );
-    } else {
-        let size: V3 = plus((*ui).box_.hi, times((*ui).box_.lo, -1i32 as f64));
-        if stl {
-            let mm: V3 = times(size, model_scale(o));
-            swprintf(
-                &raw mut info as *mut u16,
-                (((size_of::<[u16; 256]>() / size_of::<u16>()) as i32) as usize),
-                wide_ptr!("Print size   %.1f x %.1f x %.1f mm high"),
-                mm.x,
-                mm.z,
-                mm.y,
-            );
-        } else {
-            let mut l: [i8; 64] = [0; 64];
-            let mut w: [i8; 64] = [0; 64];
-            let mut z: [i8; 64] = [0; 64];
-            let mut data: [i8; 256] = [0; 256];
-            plan_length(&raw mut l as *mut i8, size.x, plan());
-            plan_length(&raw mut w as *mut i8, size.z, plan());
-            plan_length(&raw mut z as *mut i8, size.y, plan());
-            snprintf(
-                &raw mut data as *mut i8,
-                size_of::<[i8; 256]>(),
-                c"%s x %s x %s high    %d triangles".as_ptr().cast_mut(),
-                &raw mut l as *mut i8,
-                &raw mut w as *mut i8,
-                &raw mut z as *mut i8,
-                (*ui).box_.triangles,
-            );
-            write_wide(&mut info, fixed_cstr(&data));
-        }
-    }
-    SetDlgItemTextW(h, 13, &raw mut info as *mut u16);
-    EnableWindow(GetDlgItem(h, 1), (*ui).valid as i32);
-    drop(o);
+    base: json::Owned,
+    source: DrawingMark,
+    measured: std::cell::Cell<Option<(u32, Option<ModelBounds>)>>,
 }
 
-unsafe fn choose_model_path(o: *mut Json, converter: *mut u16) -> bool {
-    let type_: *mut ModelFormat = model_format(o);
-    if type_.is_null() {
-        return false;
+fn model_controls(floor: &std::ffi::CStr, available: bool) -> InspectorFields {
+    let mut fields = InspectorFields::default();
+    fields.add(wide_str!("Format"),c"format",wide_str!("Model format"),CHOICE).options(c"glb=Binary glTF (.glb)|gltf=glTF with embedded textures (.gltf)|dae=COLLADA (.dae)|obj=Wavefront OBJ + MTL|3ds=3D Studio (.3ds)|dxf=AutoCAD 3D DWG/DXF|stl=STL for 3D printing|usdz=USDZ for AR Quick Look");
+    fields
+        .add(
+            wide_str!("Format"),
+            c"units",
+            wide_str!("OBJ, 3DS and CAD units"),
+            CHOICE,
+        )
+        .options(c"m=Meters|cm=Centimeters|mm=Millimeters|in=Inches|ft=Feet");
+    fields
+        .add(
+            wide_str!("Format"),
+            c"scale",
+            wide_str!("STL print scale"),
+            CHOICE,
+        )
+        .options(c"1=Full size (1:1)|24=1:24|48=1:48|50=1:50|96=1:96|100=1:100|200=1:200");
+    fields
+        .add(
+            wide_str!("Format"),
+            c"zip",
+            wide_str!("ZIP with textures (OBJ, DAE)"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields.add(
+        wide_str!("Format"),
+        c"dwg",
+        if available {
+            wide_str!("Save as DWG (ODA)")
+        } else {
+            wide_str!("DWG (needs ODA)")
+        },
+        CHECK_BOX,
+    );
+    fields.add(wide_str!("Format"),c"dwgVersion",wide_str!("DWG version"),CHOICE).options(c"ACAD2018=AutoCAD 2018|ACAD2013=AutoCAD 2013|ACAD2010=AutoCAD 2010|ACAD2007=AutoCAD 2007|ACAD2004=AutoCAD 2004|ACAD2000=AutoCAD 2000");
+    fields
+        .add(
+            wide_str!("Format"),
+            c"_zip",
+            wide_str!("Without ZIP"),
+            READ_FIELD,
+        )
+        .options(c"OBJ + MTL or DAE, colors only.");
+    fields
+        .add(
+            wide_str!("Include"),
+            c"terrain",
+            wide_str!("Terrain, site and plants"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Include"),
+            c"furniture",
+            wide_str!("Furniture, fixtures, cabinets"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(wide_str!("Include"), c"roof", wide_str!("Roof"), CHECK_BOX)
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Include"),
+            c"visibleOnly",
+            wide_str!("Visible 3D layers only"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields.add(
+        wide_str!("Include"),
+        c"currentFloorOnly",
+        wide_str!("Current floor only"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Include"),
+            c"_floor",
+            wide_str!("Current floor"),
+            READ_FIELD,
+        )
+        .options(floor);
+    fields
+}
+
+fn geometry_mask(options: PlanRef) -> u32 {
+    [
+        c"terrain",
+        c"furniture",
+        c"roof",
+        c"visibleOnly",
+        c"currentFloorOnly",
+    ]
+    .iter()
+    .enumerate()
+    .fold(0, |mask, (i, key)| mask | ((options.flag(key) as u32) << i))
+}
+
+fn dimensions_hint(drawing: PlanRef, options: PlanRef, bounds: Option<ModelBounds>) -> Vec<u16> {
+    let Some(bounds) = bounds else {
+        return wide_str!("No 3D geometry to export with these settings.").to_vec();
+    };
+    let size = plus(bounds.hi, times(bounds.lo, -1.));
+    let label = if options.is(c"format", c"stl") {
+        let mm = times(size, model_scale(options));
+        format!(
+            "Print size   {:.1} x {:.1} x {:.1} mm high",
+            mm.x, mm.z, mm.y
+        )
+    } else {
+        format!(
+            "{} x {} x {} high    {} triangles",
+            plan_length_text(drawing, size.x),
+            plan_length_text(drawing, size.z),
+            plan_length_text(drawing, size.y),
+            bounds.triangles
+        )
+    };
+    label.encode_utf16().take(255).chain([0]).collect()
+}
+
+unsafe extern "C" fn model_edit(h: *mut c_void, edits: *mut Json, user: *mut c_void) {
+    let Some(ui) = InspectorUpdate::for_edit(h, edits, user) else {
+        return;
+    };
+    let Some(state) = InspectorContext::<ModelDialog>::lookup(user) else {
+        return;
+    };
+    if !state.source.current() {
+        ui.allow_accept(false);
+        return;
     }
-    let dwg: bool =
-        (*type_).command == DXF3D_FILE && (flag(o, c"dwg".as_ptr().cast_mut()) as i32) != 0;
-    let zip: bool = archive_model(PlanRef::from_raw(o));
-    if (dwg as i32) != 0 && (*converter) == 0 {
-        notice(wide_ptr!(
-            "DWG requires ODA File Converter. Install it in Program Files or export a 3D DXF."
-        ));
+    let Some(mut draft) = ui.draft(state.base.view()) else {
+        return;
+    };
+    let mask = geometry_mask(draft.view());
+    let bounds = match state.measured.get() {
+        Some((prev, value)) if prev == mask => value,
+        _ => {
+            let mut bounds = ModelBounds::default();
+            // SAFETY: the live editor owns this scene. Settings and output
+            // are private to this one synchronous measurement.
+            let valid = unsafe { model_bounds(draft.as_mut_ptr(), &mut bounds) };
+            if !state.source.current() || !ui.active() {
+                return;
+            }
+            let result = valid.then_some(bounds);
+            state.measured.set(Some((mask, result)));
+            result
+        }
+    };
+    let options = draft.view();
+    // SAFETY: finish all drawing reads before sending control messages.
+    let hint = dimensions_hint(unsafe { PlanRef::from_raw(plan()) }, options, bounds);
+    let dxf = options.is(c"format", c"dxf");
+    let obj = options.is(c"format", c"obj");
+    ui.enable(c"units", obj || dxf || options.is(c"format", c"3ds"));
+    ui.enable(c"scale", options.is(c"format", c"stl"));
+    ui.enable(c"zip", obj || options.is(c"format", c"dae"));
+    ui.enable(c"dwg", dxf);
+    ui.enable(c"dwgVersion", dxf && options.flag(c"dwg"));
+    ui.hint(&hint);
+    ui.allow_accept(bounds.is_some() && state.source.current());
+}
+
+fn companion_path(path: &DrawingPath) -> Option<DrawingPath> {
+    let name = companion_units(path.units())?;
+    DrawingPath::new(wide_content(&name))
+}
+
+fn replacement_prompt(material: &DrawingPath) -> Vec<u16> {
+    "Replace the existing material file "
+        .encode_utf16()
+        .chain(path_leaf(material.units()).iter().copied().take(900))
+        .chain(" as well?".encode_utf16())
+        .chain([0])
+        .collect()
+}
+
+/// # Safety
+/// Own the live editor and allow modal windows. All options and paths
+/// must remain private to this export, including while a prompt is open.
+unsafe fn choose_model_path(
+    mut options: json::Owned,
+    converter: Option<DrawingPath>,
+    source: DrawingMark,
+) -> bool {
+    let Some(format) = model_format(options.view()) else {
+        return false;
+    };
+    let dwg = format.command == DXF3D_FILE && options.view().flag(c"dwg");
+    let zip = archive_model(options.view());
+    if dwg && converter.is_none() {
+        // SAFETY: a static terminated message on the editor thread.
+        unsafe {
+            notice(wide_ptr!(
+                "DWG requires ODA File Converter. Install it in Program Files or export a 3D DXF."
+            ))
+        };
         return true;
     }
-    let ext: *mut u16 = if (dwg as i32) != 0 {
-        wide_ptr!(".dwg")
+    let (ext, filter) = if dwg {
+        ("dwg", "AutoCAD drawing (*.dwg)\0*.dwg\0")
+    } else if zip {
+        ("zip", "Model and textures (*.zip)\0*.zip\0")
     } else {
-        (if (zip as i32) != 0 {
-            wide_ptr!(".zip")
-        } else {
-            (*type_).extension
-        })
+        (format.extension, format.filter)
     };
-    let filter: *mut u16 = if (dwg as i32) != 0 {
-        wide_ptr!("AutoCAD drawing (*.dwg)\0*.dwg\0")
-    } else {
-        (if (zip as i32) != 0 {
-            wide_ptr!("Model and textures (*.zip)\0*.zip\0")
-        } else {
-            (*type_).filter
-        })
+    let extension: Vec<_> = format!(".{ext}").encode_utf16().collect();
+    let Some(name) = export_name(&DrawingPath::current(&app()), c"", c"3D", &extension) else {
+        return false;
     };
-    let path: *mut u16 = file_buffer();
-    export_filename(path, null_mut::<i8>(), c"3D".as_ptr().cast_mut(), ext);
-    let mut ok: bool = true;
-    if select_file(path, true, ext.offset(1isize), filter) {
-        let mut write: bool = true;
-        if !zip && (*type_).command == OBJ_FILE {
-            let mtl: *mut u16 = file_buffer();
-            ok = companion_name(mtl, path);
-            if (ok as i32) != 0 && GetFileAttributesW(mtl) != (-1i32 as u32) {
-                let mut msg: [u16; 1024] = [0; 1024];
-                swprintf(
-                    &raw mut msg as *mut u16,
-                    (((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32) as usize),
-                    wide_ptr!("Replace the existing material file %.900ls as well?"),
-                    filename_part(mtl),
-                );
-                write = native_prompt(
+    // SAFETY: the file picker owns its copy of the suggestion.
+    let Some(path) = (unsafe { choose_file(name.units(), true, ext, filter) }) else {
+        return true;
+    };
+    if !source.current() {
+        return true;
+    }
+    if !zip && format.command == OBJ_FILE {
+        let Some(material) = companion_path(&path) else {
+            return false;
+        };
+        if material.exists() {
+            let mut text = replacement_prompt(&material);
+            // SAFETY: local terminated text lives through the synchronous prompt.
+            let replace = unsafe {
+                native_prompt(
                     app().main.get(),
-                    &raw mut msg as *mut u16,
+                    text.as_mut_ptr(),
                     wide_ptr!("Export 3D Model"),
-                    ((4 | 48) | 256) as u32,
-                ) == 6;
-                setbool(o, c"replaceMaterial".as_ptr().cast_mut(), write);
+                    4 | 48 | 256,
+                )
+            } == 6;
+            if !replace || !source.current() {
+                return true;
             }
-            free(mtl as *mut c_void);
-        }
-        if (ok as i32) != 0 && (write as i32) != 0 {
-            let cursor_guard = WaitCursor::enter();
-            ok = (if (dwg as i32) != 0 {
-                (save_dwg(converter, path, o) as i32)
-            } else {
-                (save_model(path, o) as i32)
-            }) != 0;
-            std::mem::drop(cursor_guard);
+            options.edit().set_flag(c"replaceMaterial", true);
         }
     }
-    free(path as *mut c_void);
-    return ok;
+    let _cursor = WaitCursor::enter();
+    if !source.current() {
+        return true;
+    }
+    // SAFETY: we rechecked the drawing after all prompts. The names
+    // and detached options stay live throughout synchronous export.
+    if dwg {
+        converter
+            .as_ref()
+            .is_some_and(|exe| unsafe { encode_dwg(exe, &path, &mut options) })
+    } else {
+        unsafe { save_model(path.as_ptr(), options.as_mut_ptr()) }
+    }
 }
 
+/// # Safety
+/// The editor thread owns the active plan and may open modal prompts.
 #[no_mangle]
 pub unsafe extern "C" fn export_model(command: i32) -> bool {
+    use std::rc::Rc;
     thread_local! {
-        static OPTIONS: std::cell::RefCell<Option<json::Owned>> = const { std::cell::RefCell::new(None) };
+        static OPTIONS: std::cell::RefCell<Option<json::Owned>> = const {std::cell::RefCell::new(None)};
     }
-    let saved = OPTIONS.with_borrow(|slot| slot.as_ref().and_then(|tree| tree.view().duplicate()));
-    let o = saved.map_or_else(|| model_options(command), json::Owned::into_raw);
-    if o.is_null() {
+    let Some(source) = DrawingMark::capture() else {
         return false;
-    }
-    if command != MODEL_EXPORT {
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[ModelFormat; 8]>() / size_of::<ModelFormat>()) as i32)) {
-                if formats[i as usize].command == command {
-                    setstr(o, c"format".as_ptr().cast_mut(), formats[i as usize].name);
-                }
-                i += 1;
-            }
-        }
-    }
-    let mut converter: [u16; 260] = [0; 260];
-    if !find_converter(&raw mut converter as *mut u16) {
-        converter[0] = 0u16;
-    }
-    let mut fields: [Setting; 13] = [Setting { page: wide_ptr!("Format"), path: c"format".as_ptr().cast_mut(), label: wide_ptr!("Model format"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"glb=Binary glTF (.glb)|gltf=glTF with embedded textures (.gltf)|dae=COLLADA (.dae)|obj=Wavefront OBJ + MTL|3ds=3D Studio (.3ds)|dxf=AutoCAD 3D DWG/DXF|stl=STL for 3D printing|usdz=USDZ for AR Quick Look".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Format"), path: c"units".as_ptr().cast_mut(), label: wide_ptr!("OBJ, 3DS and CAD units"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"m=Meters|cm=Centimeters|mm=Millimeters|in=Inches|ft=Feet".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Format"), path: c"scale".as_ptr().cast_mut(), label: wide_ptr!("STL print scale"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"1=Full size (1:1)|24=1:24|48=1:48|50=1:50|96=1:96|100=1:100|200=1:200".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Format"), path: c"zip".as_ptr().cast_mut(), label: wide_ptr!("ZIP with textures (OBJ, DAE)"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Format"), path: c"dwg".as_ptr().cast_mut(), label:  if  ( *( &raw mut converter  as *mut u16)  as i32) != 0  { wide_ptr!("Save as DWG (ODA)") } else { wide_ptr!("DWG (needs ODA)") } , type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Format"), path: c"dwgVersion".as_ptr().cast_mut(), label: wide_ptr!("DWG version"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"ACAD2018=AutoCAD 2018|ACAD2013=AutoCAD 2013|ACAD2010=AutoCAD 2010|ACAD2007=AutoCAD 2007|ACAD2004=AutoCAD 2004|ACAD2000=AutoCAD 2000".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Format"), path: c"_zip".as_ptr().cast_mut(), label: wide_ptr!("Without ZIP"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"OBJ + MTL or DAE, colors only.".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Include"), path: c"terrain".as_ptr().cast_mut(), label: wide_ptr!("Terrain, site and plants"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Include"), path: c"furniture".as_ptr().cast_mut(), label: wide_ptr!("Furniture, fixtures, cabinets"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Include"), path: c"roof".as_ptr().cast_mut(), label: wide_ptr!("Roof"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Include"), path: c"visibleOnly".as_ptr().cast_mut(), label: wide_ptr!("Visible 3D layers only"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Include"), path: c"currentFloorOnly".as_ptr().cast_mut(), label: wide_ptr!("Current floor only"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Include"), path: c"_floor".as_ptr().cast_mut(), label: wide_ptr!("Current floor"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: text(floor_data(), c"name".as_ptr().cast_mut()), ..Default::default() }];
-    let mut state: ModelDialog = ModelDialog {
-        base: o,
-        ..Default::default()
     };
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Export 3D Model"),
-        target: o,
-        fields: &raw mut fields as *mut Setting,
-        count: ((size_of::<[Setting; 13]>() / size_of::<Setting>()) as i32),
+    let saved =
+        OPTIONS.with_borrow(|slot| slot.as_ref().and_then(|value| value.view().duplicate()));
+    let Some(mut options) = saved.or_else(|| model_defaults(command)) else {
+        return false;
+    };
+    if let Some(format) = MODEL_FORMATS.iter().find(|f| f.command == command) {
+        options.edit().set_text(c"format", format.name);
+    }
+    let converter = installed_converter();
+    if !source.current() {
+        return true;
+    }
+    // SAFETY: copy the current floor name before the inspector opens.
+    let floor = unsafe { PlanRef::from_raw(floor_data()) }.text(c"name");
+    let mut fields = model_controls(floor, converter.is_some());
+    let Some(base) = options.view().duplicate() else {
+        return false;
+    };
+    let state = Rc::new(ModelDialog {
+        base,
+        source,
+        measured: std::cell::Cell::new(None),
+    });
+    let Some(registration) = InspectorContext::register(state.clone()) else {
+        return false;
+    };
+    let ui = Inspector {
         owner: app().main.get(),
+        context: registration.token(),
+        on_edit: Some(model_edit),
         ..Default::default()
     };
-    ui.context = &raw mut state as *mut c_void;
-    ui.on_edit = Some(model_edit);
-    let mut ok: bool = true;
-    if (inspect_settings(&raw mut ui) as i32) != 0 && (state.valid as i32) != 0 {
-        OPTIONS.set(json::PlanRef::from_raw(o).duplicate());
-        ok = choose_model_path(o, &raw mut converter as *mut u16);
+    // SAFETY: the inspector receives a token and edits detached options.
+    let accepted = unsafe { fields.edit_using(wide_str!("Export 3D Model"), &mut options, ui) };
+    std::mem::drop(registration);
+    if !accepted || !source.current() || !matches!(state.measured.get(), Some((_, Some(_)))) {
+        return true;
     }
-    drop(o);
-    return ok;
+    OPTIONS.set(options.view().duplicate());
+    unsafe { choose_model_path(options, converter, source) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_choices_keep_the_same_model_until_geometry_options_change() {
+        let mut options = model_defaults(MODEL_EXPORT).unwrap();
+        assert!(options.view().is(c"format", c"glb"));
+        assert_eq!(geometry_mask(options.view()), 15);
+        for format in MODEL_FORMATS {
+            options.edit().set_text(c"format", format.name);
+            assert_eq!(
+                model_format(options.view()).unwrap().command,
+                format.command
+            );
+            assert_eq!(geometry_mask(options.view()), 15);
+        }
+        options.edit().set_flag(c"currentFloorOnly", true);
+        assert_eq!(geometry_mask(options.view()), 31);
+        options.edit().set_flag(c"roof", false);
+        assert_eq!(geometry_mask(options.view()), 27);
+        assert!(model_defaults(-7).is_none());
+    }
+
+    #[test]
+    fn materials_prompt_keeps_the_base_filename_and_the_original_length_limit() {
+        let path =
+            DrawingPath::new(&r"C:\Models\My plan.OBJ".encode_utf16().collect::<Vec<_>>()).unwrap();
+        let material = companion_path(&path).unwrap();
+        let question = replacement_prompt(&material);
+        assert_eq!(
+            String::from_utf16(wide_content(&question)).unwrap(),
+            "Replace the existing material file My plan.mtl as well?"
+        );
+        let path = DrawingPath::new(&vec![u16::from(b'a'); 1200]).unwrap();
+        let text = String::from_utf16(wide_content(&replacement_prompt(&path))).unwrap();
+        assert!(text.contains(&"a".repeat(900)) && !text.contains(&"a".repeat(901)));
+    }
 
     fn face(rgb: u32, seed: f32) -> StudioFace {
         StudioFace {

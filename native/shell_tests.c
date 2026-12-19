@@ -9484,6 +9484,8 @@ static void check_signature(const wchar_t *path, const char *start) {
         fprintf(stderr, "Expected [%s], got [%s]\n", start, line);
     CHECK(!memcmp(line, start, n));
 }
+static int change_drawing_during_export(HWND h);
+static void change_export_floor(void);
 static int empty_model_dialog(HWND h) {
     CHECK(!IsWindowEnabled(GetDlgItem(h, IDOK)));
     check_control_text(h, 13, L"No 3D geometry to export with these settings.");
@@ -9550,6 +9552,9 @@ static void model_export_commands(const wchar_t *dir) {
     command(MODEL_EXPORT);
     room_box(0, 0, 240, 180);
     changed(true);
+    expect_inspector(L"Export 3D Model", change_drawing_during_export);
+    command(MODEL_EXPORT);
+    check_ui_idle();
     wchar_t obj[1024], mtl[1024], file[1024];
     swprintf(obj, COUNT(obj), L"%ls\\Oak plan.obj", dir);
     swprintf(mtl, COUNT(mtl), L"%ls\\Oak plan.mtl", dir);
@@ -9566,6 +9571,24 @@ static void model_export_commands(const wchar_t *dir) {
         check_ui_idle();
         check_signature(obj, i == 3 ? "# Open Architect, ft, Y up\nmtllib Oak plan.mtl\n" : "previous object");
         check_signature(mtl, i == 3 ? "newmtl mat0" : "prior material");
+    }
+    // A floor change in either modal prompt cancels both output files.
+    for (int i = 0; i < 2; i++) {
+        CHECK(save_bytes(obj, "previous object") && save_bytes(mtl, "prior material"));
+        expect_inspector(L"Export 3D Model", export_pair_again);
+        expect_file(true, L"obj", obj);
+        if (!i)
+            before_file_answer = change_export_floor;
+        else {
+            expect_prompt(L"Export 3D Model", L"Replace the existing material file", IDYES);
+            before_prompt_answer = change_export_floor;
+        }
+        command(MODEL_EXPORT);
+        CHECK(app.level == 1 && !before_file_answer && !before_prompt_answer);
+        app.level = 0;
+        check_ui_idle();
+        check_signature(obj, "previous object");
+        check_signature(mtl, "prior material");
     }
     CHECK(DeleteFileW(obj) && DeleteFileW(mtl));
     // A maximum-length leaf must leave room for safe temporary writes of both files.
