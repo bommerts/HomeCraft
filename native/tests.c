@@ -11622,6 +11622,18 @@ static void test_drag_copy(void) {
     app.clipboard = clip;
     release_doc(&app.doc);
 }
+// The test host blocks activation. Use the focus notification sent
+// before that check, and keep both controls under HWND_MESSAGE.
+static bool removed_during_focus;
+static LRESULT CALLBACK remove_during_focus(int code, WPARAM wp, LPARAM lp) {
+    if (code == HCBT_SETFOCUS && (HWND)wp == app.canvas && !removed_during_focus) {
+        removed_during_focus = true;
+        CHECK(!app.drag);
+        remove_at(get(plan(), "objects"), 0);
+    }
+    return CallNextHookEx(NULL, code, wp, lp);
+}
+
 static LRESULT CALLBACK change_plan_at_capture(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR test,
                                                DWORD_PTR data) {
     bool *called = (bool *)data;
@@ -11673,7 +11685,7 @@ static void test_plan_capture_changes(void) {
     app.canvas = canvas;
     Json *prefs = app.prefs;
     app.prefs = node(OBJECT);
-    for (UINT_PTR test = 1; test <= 10; ++test) {
+    for (UINT_PTR test = 1; test <= 11; ++test) {
         CHECK(load_doc(&app.doc, empty_plan()));
         app.level = 0;
         app.view = PLAN_VIEW;
@@ -11695,8 +11707,16 @@ static void test_plan_capture_changes(void) {
             CHECK(SetWindowSubclass(observe, change_plan_at_capture, test, (DWORD_PTR)&called));
         if (test == 7)
             SetCapture(other);
+        HHOOK notification = NULL;
+        if (test == 11) {
+            removed_during_focus = false;
+            notification = SetWindowsHookExW(WH_CBT, remove_during_focus, NULL, GetCurrentThreadId());
+            CHECK(notification);
+        }
         process_pointer(WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(440, 330));
-        if (test != 7) {
+        if (notification)
+            CHECK(UnhookWindowsHookEx(notification) && removed_during_focus);
+        if (test != 7 && test != 11) {
             CHECK(app.drag == 1 && app.handle == GRIP_CORNER + 2 && GetCapture() == canvas);
             process_pointer(WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(458, 364));
             if (test == 8)
@@ -11718,7 +11738,7 @@ static void test_plan_capture_changes(void) {
             CHECK(!app.drag);
         CHECK(app.doc.current == prior + (test == 6 || test == 10));
         Json *current = at(get(plan(), "objects"), 0);
-        if (test == 1) {
+        if (test == 1 || test == 11) {
             CHECK(!current && !app.sel);
         } else {
             CHECK(current && app.sel == current);

@@ -2684,9 +2684,7 @@ pub unsafe extern "C" fn cad_press(q: V, keys: u64) {
     }
     if capture {
         app().drag.set(DRAG_CAD);
-        if !app().canvas.get().is_null() {
-            SetCapture(app().canvas.get());
-        }
+        PointerDispatch::acquire(app().canvas.get());
     }
     status();
     redraw();
@@ -2777,11 +2775,10 @@ pub unsafe extern "C" fn cad_key(key: i32) -> bool {
             let length = field_number(fixed_cstr(&app().typed.get()), DISTANCE, units(plan()));
             app().clear_typed();
             if let Some(len) = length.filter(|&x| x > 0.0) {
-                if app().drag.get() == DRAG_CAD {
-                    app().drag.set(0);
-                    if GetCapture() == app().canvas.get() {
-                        ReleaseCapture();
-                    }
+                if app().drag.get() == DRAG_CAD
+                    && !PointerDispatch::release(app().canvas.get(), DRAG_CAD)
+                {
+                    return true;
                 }
                 let dir: V = if dist(app().start.get(), app().end.get()) > 0.001f64 {
                     unit(sub(app().end.get(), app().start.get()))
@@ -2803,9 +2800,8 @@ pub unsafe extern "C" fn cad_key(key: i32) -> bool {
     {
         remove_at(app().arc_track.get(), 1);
         app().start.set(xy(at(app().arc_track.get(), 0)));
-        app().drag.set(0);
-        if GetCapture() == app().canvas.get() {
-            ReleaseCapture();
+        if !PointerDispatch::release(app().canvas.get(), app().drag.get()) {
+            return true;
         }
         redraw();
         status();

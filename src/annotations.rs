@@ -3160,7 +3160,7 @@ pub unsafe extern "C" fn note_press(raw: V, keys: u64) {
     }
     if n == 0 && !app().sketch.get().is_null() {
         app().drag.set(DRAG_NOTE);
-        SetCapture(app().canvas.get());
+        PointerDispatch::acquire(app().canvas.get());
     }
     status();
     redraw();

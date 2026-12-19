@@ -4946,7 +4946,7 @@ impl HeldSelection {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct PointerDispatch {
+pub(crate) struct PointerDispatch {
     sequence: u64,
     mark: Option<DrawingMark>,
     window: *mut c_void,
@@ -5005,14 +5005,33 @@ impl PointerDispatch {
         if window.is_null() {
             return true;
         }
+        let selecting = original.view == PLAN_VIEW && original.tool == SELECT_TOOL;
+        let prior = if selecting {
+            unsafe { HeldSelection::read() }
+        } else {
+            None
+        };
         unsafe { SetFocus(window) };
-        original == Self::current()
+        if original != Self::current() {
+            return false;
+        }
+        if selecting {
+            let current = unsafe { HeldSelection::read() };
+            if current.is_none() {
+                unsafe { select_one(null_mut()) };
+                return false;
+            }
+            if prior != current {
+                return false;
+            }
+        }
+        true
     }
 
     /// # Safety
     /// The editor thread owns both views. The operation can dispatch a
     /// notification to the previous owner, including a nested mouse press.
-    unsafe fn acquire(window: *mut c_void) {
+    pub(crate) unsafe fn acquire(window: *mut c_void) {
         let before = Self::current();
         if before.window != window || before.drag == 0 {
             return;
@@ -5069,7 +5088,7 @@ impl PointerDispatch {
     /// # Safety
     /// Retire the old drag before notifying Windows. The active editor
     /// and its roots must be available again on return from the callback.
-    unsafe fn release(window: *mut c_void, drag: i32) -> bool {
+    pub(crate) unsafe fn release(window: *mut c_void, drag: i32) -> bool {
         let before = Self::current();
         if before.window != window || before.drag != drag {
             return false;
@@ -5088,13 +5107,16 @@ impl PointerDispatch {
         } else {
             None
         };
-        app().drag.set(0);
-        let released = Self { drag: 0, ..before };
         if !window.is_null() {
             let owner = unsafe { GetCapture() };
             if !owner.is_null() && owner != window {
+                before.discard();
                 return false;
             }
+        }
+        app().drag.set(0);
+        let released = Self { drag: 0, ..before };
+        if !window.is_null() {
             release_if_owned(window);
             if PRESS_SEQUENCE.get() != before.sequence || app().drag.get() != 0 {
                 return false;
