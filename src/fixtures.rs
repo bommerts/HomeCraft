@@ -10,8 +10,7 @@ fn at_precision(q: V) -> V {
 }
 
 fn angle_diff(angle: f64) -> f64 {
-    // SAFETY: scalar CRT remainder rounds the quotient to nearest even.
-    unsafe { remainder(angle, std::f64::consts::TAU) }
+    remainder(angle, std::f64::consts::TAU)
 }
 
 pub(crate) fn counter_item(lib: PlanRef<'_>, item: PlanRef<'_>) -> bool {

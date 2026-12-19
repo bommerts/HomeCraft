@@ -3229,7 +3229,9 @@ unsafe extern "C" {
     #[cfg(test)]
     pub fn qsort(a0: *mut c_void, a1: usize, a2: usize, a3: *mut c_void);
     pub fn realloc(a0: *mut c_void, a1: usize) -> *mut c_void;
-    pub fn remainder(a0: f64, a1: f64) -> f64;
+    // SAFETY: the CRT accepts all pairs of floating point values. Invalid
+    // operands produce a domain error and NaN. No pointers or ownership cross.
+    pub safe fn remainder(value: f64, divisor: f64) -> f64;
     pub fn snprintf(a0: *mut i8, a1: usize, a2: *mut i8, ...) -> i32;
     pub fn sscanf(a0: *mut i8, a1: *mut i8, ...) -> i32;
     pub fn strcat(a0: *mut i8, a1: *mut i8) -> *mut i8;

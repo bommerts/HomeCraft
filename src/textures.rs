@@ -1199,11 +1199,7 @@ mod picture_tests {
         for period in [0.05, 0.5, 1., 2.75, 66., std::f64::consts::PI / 6.] {
             for i in -5000..5000 {
                 let x = i as f64 / 17.;
-                // SAFETY: the CRT takes two values and a nonzero period.
-                assert_eq!(
-                    distance_to_line(x, period),
-                    unsafe { remainder(x, period) }.abs()
-                );
+                assert_eq!(distance_to_line(x, period), remainder(x, period).abs());
             }
         }
     }

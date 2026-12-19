@@ -1490,8 +1490,7 @@ struct NearbyFace {
 }
 fn flight_angle(d: V) -> f64 {
     use std::f64::consts::PI;
-    // SAFETY: a C math call on plain numbers.
-    unsafe { remainder(atan2(d.y, d.x) + PI / 2.0, 2.0 * PI) }
+    remainder(atan2(d.y, d.x) + PI / 2.0, 2.0 * PI)
 }
 
 unsafe fn set_stair_position(o: *mut Json, q: V) {

@@ -232,8 +232,7 @@ fn resize_placed(
                 / 12.0f64;
         }
         o.set_xy(add(center, rotate(sub(q[0], center), angle - initial)));
-        // SAFETY: this CRT function only computes a value from its arguments.
-        let angle = unsafe { remainder(angle, 2.0f64 * 3.141592653589793f64) };
+        let angle = remainder(angle, 2.0f64 * 3.141592653589793f64);
         o.set_number(c"rotation", angle);
         return true;
     }

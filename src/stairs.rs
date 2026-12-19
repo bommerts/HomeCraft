@@ -1,4 +1,5 @@
 use crate::*;
+use std::ffi::CStr;
 #[no_mangle]
 pub static stair_types: [StaticText; 8] = [
     StaticText::new(c"straight"),
@@ -594,173 +595,147 @@ pub unsafe extern "C" fn fit_stair_run(p: *mut Json, o: *mut Json, run0: f64, mi
     unsafe { PlanEdit::from_raw(o) }.set_number(key, value);
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn stair_seed(p: *mut Json, level: *mut Json, kind: i32) -> *mut Json {
-    if (kind < 0 || kind >= stair_types.len() as i32) {
-        return null_mut::<Json>();
-    }
-    let o: *mut Json = node(OBJECT);
-    let cfg: *mut Json = get(settings(p), c"stairs".as_ptr().cast_mut());
-    setstr(o, c"levelId".as_ptr().cast_mut(), id(level));
-    setstr(
-        o,
-        c"type".as_ptr().cast_mut(),
-        stair_types[kind as usize].as_ptr(),
-    );
-    let platform: bool = kind == 7;
-    let spiral: bool = kind == 4;
-    let ramp: bool = kind == 6;
-    setnum(
-        o,
-        c"width".as_ptr().cast_mut(),
-        if (spiral as i32) != 0 {
-            27.75f64
-        } else {
-            (if (ramp as i32) != 0 {
-                42.0f64
-            } else {
-                (if (platform as i32) != 0 {
-                    39.0f64
-                } else {
-                    number(cfg, c"width".as_ptr().cast_mut(), 36.0f64)
-                })
-            })
-        },
-    );
-    setnum(
-        o,
-        c"tread".as_ptr().cast_mut(),
+pub(crate) fn stair_seed_draft(
+    plan: PlanRef<'_>,
+    level: PlanRef<'_>,
+    kind: i32,
+) -> Option<json::Owned> {
+    let shape = stair_types.get(usize::try_from(kind).ok()?)?.text();
+    let cfg = plan.settings().field(c"stairs");
+    let mut draft = json::Owned::empty_object();
+    let mut stair = draft.edit();
+    stair.set_text(c"levelId", level.id());
+    stair.set_text(c"type", shape);
+    let width = match kind {
+        4 => 27.75,
+        6 => 42.,
+        7 => 39.,
+        _ => cfg.number(c"width", 36.),
+    };
+    stair.set_number(c"width", width);
+    stair.set_number(
+        c"tread",
         if kind >= 6 {
-            0.0f64
+            0.
         } else {
-            number(cfg, c"tread".as_ptr().cast_mut(), 10.5f64)
+            cfg.number(c"tread", 10.5)
         },
     );
-    setnum(
-        o,
-        c"nosing".as_ptr().cast_mut(),
-        if kind >= 6 || (spiral as i32) != 0 {
-            0.0f64
+    stair.set_number(
+        c"nosing",
+        if kind >= 6 || kind == 4 {
+            0.
         } else {
-            number(cfg, c"nosing".as_ptr().cast_mut(), 1.0f64)
+            cfg.number(c"nosing", 1.)
         },
     );
-    setbool(o, c"railLeft".as_ptr().cast_mut(), !platform);
-    setbool(o, c"railRight".as_ptr().cast_mut(), !platform);
-    setnum(
-        o,
-        c"railHeight".as_ptr().cast_mut(),
-        number(cfg, c"railHeight".as_ptr().cast_mut(), 36.0f64),
-    );
-    setstr(
-        o,
-        c"railStyle".as_ptr().cast_mut(),
-        if (*text(cfg, c"railStyle".as_ptr().cast_mut()) as i32) != 0 {
-            text(cfg, c"railStyle".as_ptr().cast_mut())
-        } else {
-            c"balusters".as_ptr().cast_mut()
-        },
-    );
-    setstr(
-        o,
-        c"stringers".as_ptr().cast_mut(),
-        if (*text(cfg, c"stringers".as_ptr().cast_mut()) as i32) != 0 {
-            text(cfg, c"stringers".as_ptr().cast_mut())
-        } else {
-            c"closed".as_ptr().cast_mut()
-        },
-    );
-    if kind >= 1 && kind <= 5 {
-        setstr(o, c"turn".as_ptr().cast_mut(), c"right".as_ptr().cast_mut());
+    stair.set_flag(c"railLeft", kind != 7);
+    stair.set_flag(c"railRight", kind != 7);
+    stair.set_number(c"railHeight", cfg.number(c"railHeight", 36.));
+    for (key, default) in [(c"railStyle", c"balusters"), (c"stringers", c"closed")] {
+        let value = cfg.text(key);
+        stair.set_text(key, if value.is_empty() { default } else { value });
     }
-    if kind == 2 {
-        setnum(o, c"gap".as_ptr().cast_mut(), 4.0f64);
+    if (1..=5).contains(&kind) {
+        stair.set_text(c"turn", c"right");
     }
-    if spiral {
-        setnum(o, c"innerRadius".as_ptr().cast_mut(), 2.25f64);
-        setnum(o, c"treadAngle".as_ptr().cast_mut(), 30.0f64);
-        setbool(o, c"openRisers".as_ptr().cast_mut(), true);
+    match kind {
+        2 => stair.set_number(c"gap", 4.),
+        4 => {
+            stair.set_number(c"innerRadius", 2.25);
+            stair.set_number(c"treadAngle", 30.);
+            stair.set_flag(c"openRisers", true);
+        }
+        5 => stair.set_number(c"innerRadius", 48.),
+        6 => stair.set_number(c"length", 360.),
+        7 => stair.set_number(c"length", width),
+        _ => {}
     }
-    if kind == 5 {
-        setnum(o, c"innerRadius".as_ptr().cast_mut(), 48.0f64);
-    }
-    if (ramp as i32) != 0 || (platform as i32) != 0 {
-        setnum(
-            o,
-            c"length".as_ptr().cast_mut(),
-            if (ramp as i32) != 0 {
-                360.0f64
-            } else {
-                num(o, c"width".as_ptr().cast_mut())
-            },
-        );
-    }
-    return o;
+    Some(draft)
 }
 
+/// # Safety
+/// The plan and level must be readable. The caller owns the returned draft.
+#[no_mangle]
+pub unsafe extern "C" fn stair_seed(p: *mut Json, level: *mut Json, kind: i32) -> *mut Json {
+    unsafe { stair_seed_draft(PlanRef::from_raw(p), PlanRef::from_raw(level), kind) }
+        .map_or(null_mut(), json::Owned::into_raw)
+}
+
+fn placed_stair(
+    plan: PlanRef<'_>,
+    level: PlanRef<'_>,
+    kind: i32,
+    mut a: V,
+    mut b: V,
+    down: bool,
+) -> Option<json::Owned> {
+    use std::f64::consts::{PI, TAU};
+    let defaults = stair_seed_draft(plan, level, kind)?;
+    let mut draft = json::Owned::empty_object();
+    let mut stair = draft.edit();
+    stair.set_text(c"id", &entity_name(b's'));
+    stair.merge(defaults);
+    let mut angle = atan2(b.y - a.y, b.x - a.x) + PI / 2.;
+    if down && kind != 7 {
+        std::mem::swap(&mut a, &mut b);
+        angle += PI;
+        stair.set_flag(c"down", true);
+    }
+    stair.set_xy(if kind == 7 { mul(add(a, b), 0.5) } else { a });
+    stair.set_number(c"rotation", remainder(angle, TAU));
+    if kind >= 6 {
+        stair.set_number(c"length", clamp(dist(a, b), 12., 1200.));
+    }
+    if kind == 0 {
+        let (key, value) = fitted_stair(plan, stair.view(), dist(a, b), true);
+        stair.set_number(key, value);
+        if down {
+            let layout = stair_profile(plan, stair.view());
+            stair.set_xy(sub(
+                b,
+                mul(
+                    rotate(v(0., -1.), angle),
+                    layout.tread * f64::from(layout.treads),
+                ),
+            ));
+        }
+    }
+    Some(draft)
+}
+
+/// # Safety
+/// The plan must be editable and the level readable while preparing the
+/// draft. The returned row belongs to the plan.
 #[no_mangle]
 pub unsafe extern "C" fn new_stair(
     p: *mut Json,
     level: *mut Json,
     kind: i32,
-    mut a: V,
-    mut b: V,
+    a: V,
+    b: V,
     down: bool,
 ) -> *mut Json {
-    let draft: *mut Json = stair_seed(p, level, kind);
-    if draft.is_null() {
-        return null_mut::<Json>();
+    let Some(mut draft) = (unsafe {
+        placed_stair(
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(level),
+            kind,
+            a,
+            b,
+            down,
+        )
+    }) else {
+        return null_mut();
+    };
+    let identity = draft.as_mut_ptr();
+    let mut plan = unsafe { PlanEdit::from_raw(p) };
+    plan.default_array(c"stairs");
+    if plan.field(c"stairs").append_owned(draft) {
+        identity
+    } else {
+        null_mut()
     }
-    let o: *mut Json = create(p, c"stairs".as_ptr().cast_mut(), id(level));
-    merge_fields(o, draft);
-    drop(draft);
-    let ramp: bool = kind == 6;
-    let platform: bool = kind == 7;
-    let mut angle: f64 = atan2(b.y - a.y, b.x - a.x) + 3.141592653589793f64 / 2.0f64;
-    if (down as i32) != 0 && !platform {
-        let temp: V = a;
-        a = b;
-        b = temp;
-        angle += 3.141592653589793f64;
-        setbool(o, c"down".as_ptr().cast_mut(), true);
-    }
-    setxy(
-        o,
-        if (platform as i32) != 0 {
-            mul(add(a, b), 0.5f64)
-        } else {
-            a
-        },
-    );
-    setnum(
-        o,
-        c"rotation".as_ptr().cast_mut(),
-        remainder(angle, 2.0f64 * 3.141592653589793f64),
-    );
-    if (ramp as i32) != 0 || (platform as i32) != 0 {
-        setnum(
-            o,
-            c"length".as_ptr().cast_mut(),
-            clamp(dist(a, b), 12.0f64, 1200.0f64),
-        );
-    }
-    if kind == 0 {
-        fit_stair_run(p, o, dist(a, b), true);
-    }
-    if (down as i32) != 0 && kind == 0 {
-        let layout: StairLayout = stair_layout(p, o, None, null_mut::<c_void>());
-        setxy(
-            o,
-            sub(
-                b,
-                mul(
-                    rotate(v(0.0f64, -1i32 as f64), angle),
-                    layout.tread * (layout.treads as f64),
-                ),
-            ),
-        );
-    }
-    return o;
 }
 
 pub(crate) fn spiral_radius(stair: PlanRef<'_>) -> f64 {
@@ -1177,634 +1152,326 @@ pub unsafe extern "C" fn stair_center(p: *mut Json, o: *mut Json) -> V {
     unsafe { stair_midpoint(PlanRef::from_raw(p), PlanRef::from_raw(o)) }
 }
 
-unsafe fn swap_stair_sides(o: *mut Json, left: *mut i8, right: *mut i8) {
-    let a: *mut Json = copy(get(o, left));
-    let b: *mut Json = copy(get(o, right));
-    if !a.is_null() {
-        put(o, right, a);
-    } else {
-        unset(o, right);
-    }
-    if !b.is_null() {
-        put(o, left, b);
-    } else {
-        unset(o, left);
-    }
-}
-
-unsafe fn reverse_sections(o: *mut Json) {
-    let edges: *mut Json = get(o, c"railEdges".as_ptr().cast_mut());
+fn reverse_sections(stair: &mut PlanEdit<'_>) {
+    let edges = stair.view().field(c"railEdges");
     if edges.is_null() {
         return;
     }
-    let reversed: *mut Json = node(OBJECT);
-    let u: bool = is(o, c"type".as_ptr().cast_mut(), c"u".as_ptr().cast_mut());
-    let l: bool = is(o, c"type".as_ptr().cast_mut(), c"l".as_ptr().cast_mut());
-    let turning: bool = (u as i32) != 0
-        || (l as i32) != 0
-        || (is(
-            o,
-            c"type".as_ptr().cast_mut(),
-            c"winder".as_ptr().cast_mut(),
-        ) as i32)
-            != 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(edges) {
-            {
-                let e: *mut Json = at(edges, i);
-                let key: *mut i8 = (*e).key;
-                let mut sec: *mut i8 = strchr(key, 58);
-                if sec.is_null()
-                    || (strncmp(key, c"left:".as_ptr().cast_mut(), 5usize) != 0
-                        && strncmp(key, c"right:".as_ptr().cast_mut(), 6usize) != 0)
-                {
-                    put(reversed, key, copy(e));
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                sec = sec.add(1);
-                if turning {
-                    if strcmp(sec, c"f1".as_ptr().cast_mut()) == 0 {
-                        sec = c"f2".as_ptr().cast_mut();
-                    } else if strcmp(sec, c"f2".as_ptr().cast_mut()) == 0 {
-                        sec = c"f1".as_ptr().cast_mut();
-                    } else if strcmp(sec, c"land-side".as_ptr().cast_mut()) == 0
-                        && ((l as i32) != 0 || (u as i32) != 0)
-                    {
-                        sec = if (u as i32) != 0 {
-                            c"land-far".as_ptr().cast_mut()
-                        } else {
-                            c"land-back".as_ptr().cast_mut()
-                        };
-                    } else if ((l as i32) != 0
-                        && strcmp(sec, c"land-back".as_ptr().cast_mut()) == 0)
-                        || ((u as i32) != 0 && strcmp(sec, c"land-far".as_ptr().cast_mut()) == 0)
-                    {
-                        sec = c"land-side".as_ptr().cast_mut();
-                    }
-                }
-                let mut name: [i8; 96] = [0; 96];
-                snprintf(
-                    &raw mut name as *mut i8,
-                    size_of::<[i8; 96]>(),
-                    c"%s:%s".as_ptr().cast_mut(),
-                    if (*key as i32) == 108 {
-                        c"right".as_ptr().cast_mut()
-                    } else {
-                        c"left".as_ptr().cast_mut()
-                    },
-                    sec,
-                );
-                put(reversed, &raw mut name as *mut i8, copy(e));
-            }
-            i += 1;
-        }
+    let mut reversed = json::Owned::empty_object();
+    let shape = stair.view().text(c"type").to_bytes();
+    let turning = matches!(shape, b"l" | b"u" | b"winder");
+    for edge in edges.children() {
+        let Some(key) = edge.key() else { continue };
+        let (side, suffix) = if let Some(s) = key.to_bytes_with_nul().strip_prefix(b"left:") {
+            (c"right:", s)
+        } else if let Some(s) = key.to_bytes_with_nul().strip_prefix(b"right:") {
+            (c"left:", s)
+        } else {
+            reversed.edit().copy_value(key, edge);
+            continue;
+        };
+        let Ok(section) = CStr::from_bytes_with_nul(suffix) else {
+            continue;
+        };
+        let to = match (shape, section.to_bytes()) {
+            (_, b"f1") if turning => c"f2",
+            (_, b"f2") if turning => c"f1",
+            (b"u", b"land-side") => c"land-far",
+            (b"l", b"land-side") => c"land-back",
+            (b"l", b"land-back") | (b"u", b"land-far") => c"land-side",
+            _ => section,
+        };
+        reversed
+            .edit()
+            .copy_value(&bounded_label(&[side, to], 95), edge);
     }
-    put(o, c"railEdges".as_ptr().cast_mut(), reversed);
+    stair.replace(c"railEdges", reversed);
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn reverse_stair(p: *mut Json, o: *mut Json) -> bool {
-    if o.is_null()
-        || (is(
-            o,
-            c"type".as_ptr().cast_mut(),
-            c"landing".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
+pub(crate) fn reverse_flight(stair: &mut PlanEdit<'_>, layout: StairLayout) -> bool {
+    use std::f64::consts::{PI, TAU};
+    let shape = stair.view().text(c"type").to_bytes();
+    if stair.view().is_null() || shape == b"landing" {
         return false;
     }
-    let mut h: StairLayout = stair_layout(p, o, None, null_mut::<c_void>());
-    let end: V = mul(add(h.top[0], h.top[1]), 0.5f64);
-    let mut angle: f64 = num(o, c"rotation".as_ptr().cast_mut());
-    let left: bool = is(o, c"turn".as_ptr().cast_mut(), c"left".as_ptr().cast_mut());
-    let arc: bool = (is(
-        o,
-        c"type".as_ptr().cast_mut(),
-        c"spiral".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (is(
-            o,
-            c"type".as_ptr().cast_mut(),
-            c"curved".as_ptr().cast_mut(),
-        ) as i32)
-            != 0;
+    let end = mul(add(layout.top[0], layout.top[1]), 0.5);
+    let mut angle = stair.view().num(c"rotation");
+    let left = stair.view().is(c"turn", c"left");
+    let arc = matches!(shape, b"spiral" | b"curved");
+    let u = shape == b"u";
+    let elbow = matches!(shape, b"l" | b"winder");
     if arc {
-        let mut radial: V = unit(sub(end, xy(o)));
+        let mut radial = unit(sub(end, stair.view().xy()));
         if left {
-            radial = mul(radial, -1i32 as f64);
+            radial = mul(radial, -1.);
         }
         angle = atan2(radial.y, radial.x);
     } else {
-        let u: bool = is(o, c"type".as_ptr().cast_mut(), c"u".as_ptr().cast_mut());
-        let el: bool = (is(o, c"type".as_ptr().cast_mut(), c"l".as_ptr().cast_mut()) as i32) != 0
-            || (is(
-                o,
-                c"type".as_ptr().cast_mut(),
-                c"winder".as_ptr().cast_mut(),
-            ) as i32)
-                != 0;
-        if (u as i32) != 0 || (el as i32) != 0 {
-            setnum(o, c"split".as_ptr().cast_mut(), (h.flights[1] + 1) as f64);
+        if u || elbow {
+            stair.set_number(c"split", f64::from(layout.flights[1]) + 1.);
         }
-        if el {
-            angle += if (left as i32) != 0 {
-                (3.141592653589793f64 / 2.0f64)
-            } else {
-                ((-3.141592653589793f64) / 2.0f64)
-            };
+        if elbow {
+            angle += if left { PI / 2. } else { -PI / 2. };
         } else if !u {
-            angle += 3.141592653589793f64;
+            angle += PI;
         }
-        setxy(o, end);
+        stair.set_xy(end);
     }
-    if (arc as i32) != 0
-        || (is(o, c"type".as_ptr().cast_mut(), c"u".as_ptr().cast_mut()) as i32) != 0
-        || (is(o, c"type".as_ptr().cast_mut(), c"l".as_ptr().cast_mut()) as i32) != 0
-        || (is(
-            o,
-            c"type".as_ptr().cast_mut(),
-            c"winder".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        setstr(
-            o,
-            c"turn".as_ptr().cast_mut(),
-            if (left as i32) != 0 {
-                c"right".as_ptr().cast_mut()
-            } else {
-                c"left".as_ptr().cast_mut()
-            },
-        );
+    if arc || u || elbow {
+        stair.set_text(c"turn", if left { c"right" } else { c"left" });
     }
-    setnum(
-        o,
-        c"rotation".as_ptr().cast_mut(),
-        remainder(angle, 2.0f64 * 3.141592653589793f64),
-    );
-    swap_stair_sides(
-        o,
-        c"railLeft".as_ptr().cast_mut(),
-        c"railRight".as_ptr().cast_mut(),
-    );
-    swap_stair_sides(
-        o,
-        c"wallRailLeft".as_ptr().cast_mut(),
-        c"wallRailRight".as_ptr().cast_mut(),
-    );
-    reverse_sections(o);
-    return true;
+    stair.set_number(c"rotation", remainder(angle, TAU));
+    stair.swap_fields(c"railLeft", c"railRight");
+    stair.swap_fields(c"wallRailLeft", c"wallRailRight");
+    reverse_sections(stair);
+    true
 }
 
+/// # Safety
+/// The plan and stair must be readable for layout, then the stair must
+/// be exclusively editable. It can be a row in the plan.
+#[no_mangle]
+pub unsafe extern "C" fn reverse_stair(p: *mut Json, o: *mut Json) -> bool {
+    if o.is_null() {
+        return false;
+    }
+    let layout = unsafe { stair_profile(PlanRef::from_raw(p), PlanRef::from_raw(o)) };
+    reverse_flight(&mut unsafe { PlanEdit::from_raw(o) }, layout)
+}
+
+fn minimum_risers(kind: usize, split: bool) -> f64 {
+    match kind {
+        3 => 5.,
+        2 if split => 4.,
+        1 | 2 => 3.,
+        _ => 1.,
+    }
+}
+
+fn requested_shape(stair: PlanRef<'_>, shape: &CStr) -> Option<usize> {
+    if stair.is_null()
+        || stair.is(c"type", shape)
+        || matches!(stair.text(c"type").to_bytes(), b"landing" | b"ramp")
+    {
+        return None;
+    }
+    stair_types
+        .iter()
+        .take(6)
+        .position(|name| name.text() == shape)
+}
+
+fn change_shape(stair: &mut PlanEdit<'_>, kind: usize) {
+    stair.set_text(c"type", stair_types[kind].text());
+    if kind == 4 {
+        stair.set_number(c"innerRadius", 2.25);
+        stair.set_number(c"width", fmin(30., stair.view().num(c"width")));
+        stair.default_number(c"treadAngle", 30.);
+        stair.set_number(c"nosing", 0.);
+    } else if kind == 5 && stair.view().num(c"innerRadius") < 12. {
+        stair.set_number(c"innerRadius", 48.);
+    }
+    if kind != 0 && stair.view().field(c"turn").is_null() {
+        stair.set_text(c"turn", c"right");
+    }
+    if kind == 2 {
+        stair.default_number(c"gap", 4.);
+    } else {
+        stair.unset(c"splitLanding");
+    }
+    let minimum = minimum_risers(kind, stair.view().flag(c"splitLanding"));
+    if stair.view().num(c"risers") < minimum {
+        stair.unset(c"risers");
+    }
+    stair.unset(c"split");
+    stair.unset(c"railEdges");
+}
+
+/// # Safety
+/// The drawing is readable, the stair editable, and the requested shape
+/// is null or a terminated string. Both inputs may belong to the plan.
 #[no_mangle]
 pub unsafe extern "C" fn convert_stair(p: *mut Json, o: *mut Json, type_: *mut i8) -> bool {
-    if o.is_null()
-        || type_.is_null()
-        || (is(o, c"type".as_ptr().cast_mut(), type_) as i32) != 0
-        || (is(
-            o,
-            c"type".as_ptr().cast_mut(),
-            c"landing".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(o, c"type".as_ptr().cast_mut(), c"ramp".as_ptr().cast_mut()) as i32) != 0
-    {
+    if type_.is_null() {
         return false;
     }
-    let mut k: i32 = -1i32;
-    {
-        let mut i: i32 = 0;
-        while i < 6 {
-            if strcmp(type_, stair_types[i as usize].as_ptr()) == 0 {
-                k = i;
-            }
-            i += 1;
-        }
-    }
-    if k < 0 {
+    // Capture the index before changing any field that could own the name.
+    let Some(kind) = (unsafe { requested_shape(PlanRef::from_raw(o), CStr::from_ptr(type_)) })
+    else {
         return false;
-    }
-    let center: V = stair_center(p, o);
-    setstr(
-        o,
-        c"type".as_ptr().cast_mut(),
-        stair_types[k as usize].as_ptr(),
-    );
-    if k == 4 {
-        setnum(o, c"innerRadius".as_ptr().cast_mut(), 2.25f64);
-        setnum(
-            o,
-            c"width".as_ptr().cast_mut(),
-            fmin(30.0f64, num(o, c"width".as_ptr().cast_mut())),
-        );
-        if get(o, c"treadAngle".as_ptr().cast_mut()).is_null() {
-            setnum(o, c"treadAngle".as_ptr().cast_mut(), 30.0f64);
-        }
-        setnum(o, c"nosing".as_ptr().cast_mut(), 0.0f64);
-    } else if k == 5 && num(o, c"innerRadius".as_ptr().cast_mut()) < 12.0f64 {
-        setnum(o, c"innerRadius".as_ptr().cast_mut(), 48.0f64);
-    }
-    if k != 0 && get(o, c"turn".as_ptr().cast_mut()).is_null() {
-        setstr(o, c"turn".as_ptr().cast_mut(), c"right".as_ptr().cast_mut());
-    }
-    if k == 2 {
-        if get(o, c"gap".as_ptr().cast_mut()).is_null() {
-            setnum(o, c"gap".as_ptr().cast_mut(), 4.0f64);
-        }
-    } else {
-        unset(o, c"splitLanding".as_ptr().cast_mut());
-    }
-    let minimum: i32 = if k == 3 {
-        5
-    } else {
-        (if k == 2 && (flag(o, c"splitLanding".as_ptr().cast_mut()) as i32) != 0 {
-            4
-        } else {
-            (if k == 1 || k == 2 { 3 } else { 1 })
-        })
     };
-    if (num(o, c"risers".as_ptr().cast_mut()) < (minimum as f64)) {
-        unset(o, c"risers".as_ptr().cast_mut());
-    }
-    unset(o, c"split".as_ptr().cast_mut());
-    unset(o, c"railEdges".as_ptr().cast_mut());
-    setxy(o, add(xy(o), sub(center, stair_center(p, o))));
-    return true;
+    let midpoint = || unsafe { stair_midpoint(PlanRef::from_raw(p), PlanRef::from_raw(o)) };
+    let before = midpoint();
+    change_shape(&mut unsafe { PlanEdit::from_raw(o) }, kind);
+    let shift = sub(before, midpoint());
+    let mut stair = unsafe { PlanEdit::from_raw(o) };
+    stair.set_xy(add(stair.view().xy(), shift));
+    true
 }
 
-unsafe fn stair_range(s: *mut Json, key: *mut i8, lo: f64, hi: f64, integer: bool) {
-    let a: *mut Json = get(s, key);
-    if a.is_null() {
+fn stair_range(stair: &mut PlanEdit<'_>, key: &CStr, lo: f64, hi: f64, integer: bool) {
+    let value = stair.view().field(key);
+    if value.is_null() {
         return;
     }
-    if (*a).kind != NUMBER {
-        unset(s, key);
+    if value.kind() != NUMBER {
+        stair.unset(key);
         return;
     }
-    let x: f64 = clamp(
-        if (integer as i32) != 0 {
-            round((*a).number)
-        } else {
-            (*a).number
-        },
-        lo,
-        hi,
-    );
-    if x != (*a).number {
-        setnum(s, key, x);
+    let raw = value.scalar_number();
+    let next = clamp(if integer { round(raw) } else { raw }, lo, hi);
+    if next != raw {
+        stair.set_number(key, next);
     }
 }
 
-fn valid_style(o: PlanRef<'_>) -> bool {
-    return (o.is(c"railStyle", c"balusters") as i32) != 0
-        || (o.is(c"railStyle", c"open") as i32) != 0
-        || (o.is(c"railStyle", c"middle") as i32) != 0
-        || (o.is(c"railStyle", c"solid") as i32) != 0
-        || (o.is(c"railStyle", c"glass") as i32) != 0
-        || (o.is(c"railStyle", c"cable") as i32) != 0;
+fn restore_fields(stair: &mut PlanEdit<'_>, kind: usize) {
+    stair.set_xy(stair.view().xy());
+    stair.set_number(c"rotation", stair.view().num(c"rotation"));
+    for (key, default) in [
+        (c"width", if kind == 7 { 39. } else { 36. }),
+        (c"tread", if kind < 6 { 10.5 } else { 0. }),
+        (c"nosing", if kind < 6 { 1. } else { 0. }),
+    ] {
+        stair.set_number(key, stair.view().number(key, default));
+    }
+    let choices: &[(&CStr, &[&CStr])] = &[
+        (c"turn", &[c"left", c"right"]),
+        (
+            c"railStyle",
+            &[
+                c"balusters",
+                c"open",
+                c"middle",
+                c"solid",
+                c"glass",
+                c"cable",
+            ],
+        ),
+        (c"stringers", &[c"closed", c"open", c"center"]),
+        (c"treadLock", &[c"depth", c"count"]),
+        (c"breakBefore", &[c"outline", c"normal", c"nothing"]),
+        (c"breakAfter", &[c"outline", c"normal", c"nothing"]),
+    ];
+    for &(key, options) in choices {
+        if !options.contains(&stair.view().text(key)) {
+            stair.unset(key);
+        }
+    }
+    let display = stair.view().field(c"displayAbove");
+    if display.kind() != J_BOOL && display.as_text() != c"always" {
+        stair.unset(c"displayAbove");
+    }
+    if stair.view().field(c"railEdges").kind() != OBJECT {
+        stair.unset(c"railEdges");
+    } else {
+        let mut edges = stair.field(c"railEdges");
+        for index in (0..edges.view().count()).rev() {
+            if !matches!(edges.view().at(index).as_text().to_bytes(), b"on" | b"off") {
+                edges.remove(index);
+            }
+        }
+    }
 }
 
+fn normalize_flight(stair: &mut PlanEdit<'_>, loading: bool) {
+    let kind = stair_types
+        .iter()
+        .position(|shape| stair.view().is(c"type", shape.text()))
+        .unwrap_or_else(|| {
+            stair.set_text(c"type", stair_types[0].text());
+            0
+        });
+    if loading {
+        restore_fields(stair, kind);
+    }
+    let minimum = minimum_risers(kind, stair.view().flag(c"splitLanding"));
+    stair_range(stair, c"width", 12., 240., false);
+    if kind < 6 {
+        if stair.view().num(c"tread") <= 0. {
+            stair.set_number(c"tread", 10.5);
+        }
+        stair_range(stair, c"tread", 4., 30., false);
+        stair_range(stair, c"nosing", 0., 3., false);
+    }
+    let width = stair.view().num(c"width");
+    for (key, lo, hi, integer) in [
+        (c"risers", minimum, 80., true),
+        (c"rise", 1., 600., false),
+        (c"bottom", -1_000_000., 1_000_000., false),
+        (c"split", 1., 80., true),
+        (c"gap", 0., 120., false),
+        (c"innerRadius", if kind == 4 { 1. } else { 6. }, 600., false),
+        (c"treadAngle", 10., 60., false),
+        (c"length", 12., 1200., false),
+        (c"railHeight", 24., 60., false),
+        (c"landingRailHeight", 24., 60., false),
+        (c"treadThickness", 0.5, 4., false),
+        (c"railOffset", -6., 12., false),
+        (c"newelWidth", 1., 12., false),
+        (c"balusterWidth", 0.5, 6., false),
+        (c"balustersPerTread", 1., 4., true),
+        (c"handrailWidth", 1., 8., false),
+        (c"handrailHeight", 0.75, 8., false),
+        (c"skirtInset", -6., width * 0.5 - 1., false),
+        (c"runnerWidth", 0., width, false),
+        (c"walkline", 1., width, false),
+        (c"stringerAbove", 0., 12., false),
+        (c"stringerBelow", 1., 24., false),
+        (c"breakAt", 0., 1200., false),
+    ] {
+        stair_range(stair, key, lo, hi, integer);
+    }
+}
+
+pub(crate) fn normalize_flights(plan: &mut PlanEdit<'_>, loading: bool) {
+    if loading {
+        let cfg = plan.view().settings().field(c"stairs");
+        let legacy = [
+            c"width",
+            c"tread",
+            c"nosing",
+            c"railHeight",
+            c"railStyle",
+            c"stringers",
+            c"maxRiser",
+            c"headroom",
+        ];
+        if cfg.num(c"targetRiser") == 7.
+            && cfg.field(c"minTread").is_null()
+            && legacy.iter().all(|key| !cfg.field(key).is_null())
+        {
+            plan.field(c"settings")
+                .field(c"stairs")
+                .unset(c"targetRiser");
+        }
+    }
+    for index in (0..plan.view().field(c"stairs").count()).rev() {
+        let row = plan.view().field(c"stairs").at(index);
+        let lost = plan
+            .view()
+            .field(c"levels")
+            .find_id(row.text(c"levelId"))
+            .is_null();
+        if row.id().is_empty() || lost && !loading {
+            clear_row_bindings(plan, c"stairs", index);
+            plan.field(c"stairs").remove(index);
+            continue;
+        }
+        let replacement = lost.then(|| first_site_floor(plan.view()).id().to_owned());
+        let mut stair = plan.field(c"stairs").into_at(index);
+        if let Some(id) = replacement {
+            stair.set_text(c"levelId", &id);
+        }
+        normalize_flight(&mut stair, loading);
+    }
+}
+
+/// # Safety
+/// The caller grants exclusive access to the drawing during normalization.
 #[no_mangle]
 pub unsafe extern "C" fn normalize_stairs(p: *mut Json, loading: bool) {
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let stairs: *mut Json = get(p, c"stairs".as_ptr().cast_mut());
-    let cfg: *mut Json = get(settings(p), c"stairs".as_ptr().cast_mut());
-    if (loading as i32) != 0
-        && num(cfg, c"targetRiser".as_ptr().cast_mut()) == 7.0f64
-        && get(cfg, c"minTread".as_ptr().cast_mut()).is_null()
-    {
-        let mut legacy: [*mut i8; 8] = [
-            c"width".as_ptr().cast_mut(),
-            c"tread".as_ptr().cast_mut(),
-            c"nosing".as_ptr().cast_mut(),
-            c"railHeight".as_ptr().cast_mut(),
-            c"railStyle".as_ptr().cast_mut(),
-            c"stringers".as_ptr().cast_mut(),
-            c"maxRiser".as_ptr().cast_mut(),
-            c"headroom".as_ptr().cast_mut(),
-        ];
-        let mut all: bool = true;
-        {
-            let mut i: i32 = 0;
-            while (i < stair_types.len() as i32) {
-                if get(cfg, legacy[i as usize]).is_null() {
-                    all = false;
-                }
-                i += 1;
-            }
-        }
-        if all {
-            unset(cfg, c"targetRiser".as_ptr().cast_mut());
-        }
-    }
-    {
-        let mut i: i32 = count(stairs) - 1;
-        'cycle2: while i >= 0 {
-            {
-                let o: *mut Json = at(stairs, i);
-                if (*id(o)) == 0 {
-                    erase(p, o);
-                    {
-                        i -= 1;
-                        continue 'cycle2;
-                    }
-                }
-                if find_id(levels, text(o, c"levelId".as_ptr().cast_mut())).is_null() {
-                    if loading {
-                        setstr(o, c"levelId".as_ptr().cast_mut(), id(site_floor(p)));
-                    } else {
-                        erase(p, o);
-                        {
-                            i -= 1;
-                            continue 'cycle2;
-                        }
-                    }
-                }
-                let mut type_: i32 = 0;
-                {
-                    let mut j: i32 = 1;
-                    while (j < stair_types.len() as i32) {
-                        if is(
-                            o,
-                            c"type".as_ptr().cast_mut(),
-                            stair_types[j as usize].as_ptr(),
-                        ) {
-                            type_ = j;
-                        }
-                        j += 1;
-                    }
-                }
-                if !is(
-                    o,
-                    c"type".as_ptr().cast_mut(),
-                    stair_types[type_ as usize].as_ptr(),
-                ) {
-                    setstr(
-                        o,
-                        c"type".as_ptr().cast_mut(),
-                        stair_types[type_ as usize].as_ptr(),
-                    );
-                }
-                if loading {
-                    setxy(o, xy(o));
-                    setnum(
-                        o,
-                        c"rotation".as_ptr().cast_mut(),
-                        num(o, c"rotation".as_ptr().cast_mut()),
-                    );
-                    setnum(
-                        o,
-                        c"width".as_ptr().cast_mut(),
-                        number(
-                            o,
-                            c"width".as_ptr().cast_mut(),
-                            (if type_ == 7 { 39 } else { 36 }) as f64,
-                        ),
-                    );
-                    setnum(
-                        o,
-                        c"tread".as_ptr().cast_mut(),
-                        number(
-                            o,
-                            c"tread".as_ptr().cast_mut(),
-                            if type_ < 6 { 10.5f64 } else { 0.0f64 },
-                        ),
-                    );
-                    setnum(
-                        o,
-                        c"nosing".as_ptr().cast_mut(),
-                        number(
-                            o,
-                            c"nosing".as_ptr().cast_mut(),
-                            ((if type_ < 6 { 1 } else { 0 }) as f64),
-                        ),
-                    );
-                    if !is(o, c"turn".as_ptr().cast_mut(), c"left".as_ptr().cast_mut())
-                        && !is(o, c"turn".as_ptr().cast_mut(), c"right".as_ptr().cast_mut())
-                    {
-                        unset(o, c"turn".as_ptr().cast_mut());
-                    }
-                    if !valid_style(PlanRef::from_raw(o)) {
-                        unset(o, c"railStyle".as_ptr().cast_mut());
-                    }
-                    if !is(
-                        o,
-                        c"stringers".as_ptr().cast_mut(),
-                        c"closed".as_ptr().cast_mut(),
-                    ) && !is(
-                        o,
-                        c"stringers".as_ptr().cast_mut(),
-                        c"open".as_ptr().cast_mut(),
-                    ) && !is(
-                        o,
-                        c"stringers".as_ptr().cast_mut(),
-                        c"center".as_ptr().cast_mut(),
-                    ) {
-                        unset(o, c"stringers".as_ptr().cast_mut());
-                    }
-                    if !is(
-                        o,
-                        c"treadLock".as_ptr().cast_mut(),
-                        c"depth".as_ptr().cast_mut(),
-                    ) && !is(
-                        o,
-                        c"treadLock".as_ptr().cast_mut(),
-                        c"count".as_ptr().cast_mut(),
-                    ) {
-                        unset(o, c"treadLock".as_ptr().cast_mut());
-                    }
-                    if !get(o, c"displayAbove".as_ptr().cast_mut()).is_null()
-                        && (*get(o, c"displayAbove".as_ptr().cast_mut())).kind != J_BOOL
-                        && !is(
-                            o,
-                            c"displayAbove".as_ptr().cast_mut(),
-                            c"always".as_ptr().cast_mut(),
-                        )
-                    {
-                        unset(o, c"displayAbove".as_ptr().cast_mut());
-                    }
-                    let mut opts: [*mut i8; 2] = [
-                        c"breakBefore".as_ptr().cast_mut(),
-                        c"breakAfter".as_ptr().cast_mut(),
-                    ];
-                    {
-                        let mut j: i32 = 0;
-                        while j < 2 {
-                            if !is(o, opts[j as usize], c"outline".as_ptr().cast_mut())
-                                && !is(o, opts[j as usize], c"normal".as_ptr().cast_mut())
-                                && !is(o, opts[j as usize], c"nothing".as_ptr().cast_mut())
-                            {
-                                unset(o, opts[j as usize]);
-                            }
-                            j += 1;
-                        }
-                    }
-                    let edges: *mut Json = get(o, c"railEdges".as_ptr().cast_mut());
-                    if !edges.is_null() && (*edges).kind != OBJECT {
-                        unset(o, c"railEdges".as_ptr().cast_mut());
-                    } else {
-                        {
-                            let mut j: i32 = count(edges) - 1;
-                            while j >= 0 {
-                                {
-                                    let mode: *mut i8 = str(at(edges, j));
-                                    if !(strcmp(mode, c"on".as_ptr().cast_mut()) == 0)
-                                        && !(strcmp(mode, c"off".as_ptr().cast_mut()) == 0)
-                                    {
-                                        remove_at(edges, j);
-                                    }
-                                }
-                                j -= 1;
-                            }
-                        }
-                    }
-                }
-                let minimum: f64 = (if type_ == 3 {
-                    5
-                } else {
-                    (if type_ == 2 && (flag(o, c"splitLanding".as_ptr().cast_mut()) as i32) != 0 {
-                        4
-                    } else {
-                        (if type_ == 1 || type_ == 2 { 3 } else { 1 })
-                    })
-                }) as f64;
-                stair_range(o, c"width".as_ptr().cast_mut(), 12.0f64, 240.0f64, false);
-                if type_ < 6 {
-                    if num(o, c"tread".as_ptr().cast_mut()) <= 0.0f64 {
-                        setnum(o, c"tread".as_ptr().cast_mut(), 10.5f64);
-                    }
-                    stair_range(o, c"tread".as_ptr().cast_mut(), 4.0f64, 30.0f64, false);
-                    stair_range(o, c"nosing".as_ptr().cast_mut(), 0.0f64, 3.0f64, false);
-                }
-                stair_range(o, c"risers".as_ptr().cast_mut(), minimum, 80.0f64, true);
-                stair_range(o, c"rise".as_ptr().cast_mut(), 1.0f64, 600.0f64, false);
-                stair_range(
-                    o,
-                    c"bottom".as_ptr().cast_mut(),
-                    -1000000.0f64,
-                    1000000.0f64,
-                    false,
-                );
-                stair_range(o, c"split".as_ptr().cast_mut(), 1.0f64, 80.0f64, true);
-                stair_range(o, c"gap".as_ptr().cast_mut(), 0.0f64, 120.0f64, false);
-                stair_range(
-                    o,
-                    c"innerRadius".as_ptr().cast_mut(),
-                    (if type_ == 4 { 1 } else { 6 }) as f64,
-                    600.0f64,
-                    false,
-                );
-                stair_range(
-                    o,
-                    c"treadAngle".as_ptr().cast_mut(),
-                    10.0f64,
-                    60.0f64,
-                    false,
-                );
-                stair_range(o, c"length".as_ptr().cast_mut(), 12.0f64, 1200.0f64, false);
-                stair_range(
-                    o,
-                    c"railHeight".as_ptr().cast_mut(),
-                    24.0f64,
-                    60.0f64,
-                    false,
-                );
-                stair_range(
-                    o,
-                    c"landingRailHeight".as_ptr().cast_mut(),
-                    24.0f64,
-                    60.0f64,
-                    false,
-                );
-                stair_range(
-                    o,
-                    c"treadThickness".as_ptr().cast_mut(),
-                    0.5f64,
-                    4.0f64,
-                    false,
-                );
-                stair_range(
-                    o,
-                    c"railOffset".as_ptr().cast_mut(),
-                    -6i32 as f64,
-                    12.0f64,
-                    false,
-                );
-                stair_range(o, c"newelWidth".as_ptr().cast_mut(), 1.0f64, 12.0f64, false);
-                stair_range(
-                    o,
-                    c"balusterWidth".as_ptr().cast_mut(),
-                    0.5f64,
-                    6.0f64,
-                    false,
-                );
-                stair_range(
-                    o,
-                    c"balustersPerTread".as_ptr().cast_mut(),
-                    1.0f64,
-                    4.0f64,
-                    true,
-                );
-                stair_range(
-                    o,
-                    c"handrailWidth".as_ptr().cast_mut(),
-                    1.0f64,
-                    8.0f64,
-                    false,
-                );
-                stair_range(
-                    o,
-                    c"handrailHeight".as_ptr().cast_mut(),
-                    0.75f64,
-                    8.0f64,
-                    false,
-                );
-                stair_range(
-                    o,
-                    c"skirtInset".as_ptr().cast_mut(),
-                    -6i32 as f64,
-                    num(o, c"width".as_ptr().cast_mut()) * 0.5f64 - 1.0f64,
-                    false,
-                );
-                stair_range(
-                    o,
-                    c"runnerWidth".as_ptr().cast_mut(),
-                    0.0f64,
-                    num(o, c"width".as_ptr().cast_mut()),
-                    false,
-                );
-                stair_range(
-                    o,
-                    c"walkline".as_ptr().cast_mut(),
-                    1.0f64,
-                    num(o, c"width".as_ptr().cast_mut()),
-                    false,
-                );
-                stair_range(
-                    o,
-                    c"stringerAbove".as_ptr().cast_mut(),
-                    0.0f64,
-                    12.0f64,
-                    false,
-                );
-                stair_range(
-                    o,
-                    c"stringerBelow".as_ptr().cast_mut(),
-                    1.0f64,
-                    24.0f64,
-                    false,
-                );
-                stair_range(o, c"breakAt".as_ptr().cast_mut(), 0.0f64, 1200.0f64, false);
-            }
-            i -= 1;
-        }
-    }
+    normalize_flights(&mut unsafe { PlanEdit::from_raw(p) }, loading);
 }
 
 pub(crate) fn step_height(plan: PlanRef<'_>, stair: PlanRef<'_>, pos: V, last: f64) -> f64 {
@@ -1844,6 +1511,56 @@ pub unsafe extern "C" fn stair_surface(p: *mut Json, o: *mut Json, pos: V, near_
 #[cfg(test)]
 mod stair_tests {
     use super::*;
+    #[test]
+    fn bad_shapes_do_not_create_rows_and_the_draft_outlives_its_sources() {
+        let draft = {
+            let plan=json::Owned::from_bytes(br#"{"levels":[{"id":"floor"}],"settings":{"stairs":{"stringers":"center","width":41}}}"#).unwrap();
+            let level = plan.view().field(c"levels").at(0);
+            for kind in [-1, 8, i32::MAX] {
+                assert!(stair_seed_draft(plan.view(), level, kind).is_none());
+            }
+            placed_stair(plan.view(), level, 0, v(1., 2.), v(3., 105.), true).unwrap()
+        };
+        assert_eq!(draft.view().num(c"width"), 41.);
+        assert_eq!(draft.view().text(c"stringers"), c"center");
+        assert_eq!(draft.view().text(c"levelId"), c"floor");
+        assert!(draft.view().flag(c"down"));
+    }
+
+    #[test]
+    fn reversing_sections_ignores_unkeyed_values_and_remaps_both_flights() {
+        let mut stair =
+            json::Owned::from_bytes(br#"{"type":"u","railEdges":["on",null]}"#).unwrap();
+        reverse_sections(&mut stair.edit());
+        assert_eq!(stair.view().field(c"railEdges").count(), 0);
+        let mut edges = stair.edit().into_field(c"railEdges");
+        edges.set_text(c"right:land-side", c"on");
+        edges.set_text(c"left:f2", c"off");
+        edges.set_text(c"other", c"on");
+        reverse_sections(&mut stair.edit());
+        let edges = stair.view().field(c"railEdges");
+        assert_eq!(edges.text(c"left:land-far"), c"on");
+        assert_eq!(edges.text(c"right:f1"), c"off");
+        assert_eq!(edges.text(c"other"), c"on");
+    }
+
+    #[test]
+    fn lost_floors_recover_only_when_loading() {
+        let mut plan=json::Owned::from_bytes(br#"{"levels":[{"id":"b"},{"id":"f","kind":"floor"}],
+            "stairs":[{"id":"lost","levelId":"gone","type":"winder","risers":2,"width":"bad","railEdges":{"l":"on","r":1}},{"levelId":"f"}]}"#).unwrap();
+        let mut editing = plan.view().duplicate().unwrap();
+        normalize_flights(&mut editing.edit(), false);
+        assert_eq!(editing.view().field(c"stairs").count(), 0);
+        normalize_flights(&mut plan.edit(), true);
+        let rows = plan.view().field(c"stairs");
+        assert_eq!(rows.count(), 1);
+        let stair = rows.at(0);
+        assert_eq!(stair.text(c"levelId"), c"f");
+        assert_eq!(stair.num(c"risers"), 5.);
+        assert_eq!(stair.num(c"width"), 36.);
+        assert_eq!(stair.field(c"railEdges").count(), 1);
+    }
+
     #[test]
     fn arc_segments_stay_in_the_native_vertex_budget() {
         let mut stair = json::Owned::from_bytes(

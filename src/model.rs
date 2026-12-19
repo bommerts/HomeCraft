@@ -599,7 +599,7 @@ unsafe fn migrate(p: *mut Json) -> bool {
         return false;
     }
     normalize_structure(p, true);
-    normalize_stairs(p, true);
+    normalize_flights(&mut PlanEdit::from_raw(p), true);
     normalize_frames(p, true);
     normalize_materials(p);
     normalize_cabinets(p);
@@ -1788,7 +1788,7 @@ pub unsafe extern "C" fn commit_action(d: *mut Document, label: *mut i8) -> bool
     }
     (*d).roof_stamp = roof_stamp(PlanRef::from_raw((*d).plan));
     normalize_structure((*d).plan, false);
-    normalize_stairs((*d).plan, false);
+    normalize_flights(&mut PlanEdit::from_raw((*d).plan), false);
     normalize_frames((*d).plan, false);
     normalize_schedules(&mut PlanEdit::from_raw((*d).plan));
     normalize_layout((*d).plan, false);

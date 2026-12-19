@@ -395,8 +395,7 @@ impl<'a> Course<'a> {
         if !heading.started || s <= 0.0 || dt <= 0.0 {
             heading.yaw = yaw;
         } else {
-            // SAFETY: a pure calculation on two numbers.
-            let delta = unsafe { remainder(yaw - heading.yaw, 2.0 * PI) };
+            let delta = remainder(yaw - heading.yaw, 2.0 * PI);
             heading.yaw += delta * (1.0 - (-7.0 * dt).exp());
         }
         heading.started = true;
