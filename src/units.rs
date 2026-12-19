@@ -467,14 +467,32 @@ pub unsafe extern "C" fn plan_length(out: *mut i8, x: f64, p: *mut Json) {
     unsafe { write_label(out, &label) }
 }
 
+/// Display settings copied before a dialog or renderer can dispatch any
+/// messages. Length formatting never needs to borrow a live drawing.
+#[derive(Clone, Copy)]
+pub(crate) struct LengthFormat {
+    unit: i32,
+    fraction: i32,
+    places: i32,
+}
+
+impl LengthFormat {
+    pub(crate) fn of(plan: PlanRef) -> Self {
+        let display = display_settings(plan);
+        Self {
+            unit: display_unit(plan, display),
+            fraction: display_fraction(display),
+            places: display_decimals(display),
+        }
+    }
+
+    pub(crate) fn text(self, x: f64) -> Cow<'static, str> {
+        measurement_text(x, self.unit, self.fraction, self.places)
+    }
+}
+
 pub(crate) fn plan_length_text(plan: PlanRef<'_>, x: f64) -> Cow<'static, str> {
-    let display = display_settings(plan);
-    measurement_text(
-        x,
-        display_unit(plan, display),
-        display_fraction(display),
-        display_decimals(display),
-    )
+    LengthFormat::of(plan).text(x)
 }
 
 #[no_mangle]

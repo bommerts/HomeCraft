@@ -2040,12 +2040,6 @@ unsafe fn profile_shape(
     view.paint(&mut dc, r, list, index, item);
 }
 
-unsafe fn trim_length(out: *mut u16, x: f64) {
-    let mut value: [i8; 64] = [0; 64];
-    plan_length(&raw mut value as *mut i8, x, plan());
-    wide(out, 96, &raw mut value as *mut i8);
-}
-
 struct ProfilePicker {
     layout: DialogLayout,
     profiles: json::Owned,
@@ -3696,662 +3690,536 @@ unsafe fn rooms_dialog(covers: bool, reset: bool) {
     }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
 struct EdgeSelection {
-    pub layout: DialogLayout,
-    pub points: *mut Json,
-    pub grid: *mut c_void,
-    pub n: i32,
-    pub hidden: *mut bool,
-    pub busy: bool,
-}
-fn edge_length(points: PlanRef<'_>, k: i32) -> f64 {
-    if k < 0 || k >= points.count() {
-        return 0.0f64;
-    }
-    let a: V = points.at(k).xy();
-    let b: V = points.at((k + 1) % points.count()).xy();
-    return dist(a, b);
+    layout: DialogLayout,
+    points: std::rc::Rc<[V]>,
+    hidden: Vec<bool>,
+    units: LengthFormat,
 }
 
-fn edge_count(points: PlanRef<'_>, closed: bool) -> i32 {
-    let n: i32 = points.count();
-    return (if n < 2 {
-        0
-    } else {
-        (if (closed as i32) != 0 && n >= 3 {
-            n
+impl EdgeSelection {
+    fn new(points: std::rc::Rc<[V]>, closed: bool, skip: PlanRef, units: LengthFormat) -> Self {
+        let count = points.len();
+        let edges = if closed && count >= 3 {
+            count
         } else {
-            (n - 1)
-        })
-    });
-}
-
-unsafe fn edge_text(points: *mut Json, hidden: *mut bool, n: i32, out: *mut i8) {
-    let mut shown: i32 = 0;
-    let mut total: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            if !(*hidden.offset(i as isize)) {
-                shown += 1;
-                total += edge_length(PlanRef::from_raw(points), i);
-            }
-            i += 1;
-        }
-    }
-    let mut length0: [i8; 64] = [0; 64];
-    plan_length(&raw mut length0 as *mut i8, total, plan());
-    snprintf(
-        out,
-        128usize,
-        c"%d of %d edges, %s".as_ptr().cast_mut(),
-        shown,
-        n,
-        &raw mut length0 as *mut i8,
-    );
-}
-
-unsafe fn draw_edges(e: *mut EdgeSelection, dc: *mut c_void, mut r: tagRECT) {
-    theme_fill(dc, &raw mut r, ui_colors().field);
-    let mut b: Bounds = Bounds::default();
-    let points: *mut Json = (*e).points;
-    {
-        let mut i: i32 = 0;
-        while i < count(points) {
-            include(&raw mut b, xy(at(points, i)));
-            i += 1;
-        }
-    }
-    if !b.valid {
-        return;
-    }
-    let saved: i32 = SaveDC(dc);
-    let selected0: i32 = (SendMessageW(
-        (*e).grid,
-        (4096 + 12) as u32,
-        -1i32 as u64,
-        (((((((2u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-            as i32) as u32) as i64),
-    ) as i32);
-    let scale: f64 = fmin(
-        (((r.right - r.left) as f64) - 44.0f64) / fmax(1.0f64, b.hi.x - b.lo.x),
-        (((r.bottom - r.top) as f64) - 44.0f64) / fmax(1.0f64, b.hi.y - b.lo.y),
-    );
-    let mid: V = mul(add(b.lo, b.hi), 0.5f64);
-    let center: V = v(
-        ((r.left + r.right) as f64) * 0.5f64,
-        ((r.bottom + r.top) as f64) * 0.5f64,
-    );
-    IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
-    let hidden: *mut c_void = CreatePen(2, 1, ui_colors().muted);
-    let normal: *mut c_void = CreatePen(0, 2, ui_colors().text);
-    let active: *mut c_void = CreatePen(0, 4, ui_colors().accent);
-    SelectObject(
-        dc,
-        SendMessageW((*e).grid, 49u32, 0u64, 0i64) as *mut c_void,
-    );
-    SetBkMode(dc, 1);
-    {
-        let mut k: i32 = 0;
-        'cycle2: while k <= (*e).n {
-            {
-                let last: bool = k == (*e).n;
-                let i: i32 = if (last as i32) != 0 { selected0 } else { k };
-                if i < 0 || i >= (*e).n || (!last && i == selected0) {
-                    {
-                        k += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let a: V = add(center, mul(sub(xy(at(points, i)), mid), scale));
-                let b0: V = add(
-                    center,
-                    mul(sub(xy(at(points, (i + 1) % count(points))), mid), scale),
-                );
-                SelectObject(
-                    dc,
-                    if (last as i32) != 0 {
-                        active
-                    } else {
-                        (if (*(*e).hidden.offset(i as isize) as i32) != 0 {
-                            hidden
-                        } else {
-                            normal
-                        })
-                    },
-                );
-                MoveToEx(
-                    dc,
-                    round(a.x) as i32,
-                    round(a.y) as i32,
-                    null_mut::<tagPOINT>(),
-                );
-                LineTo(dc, round(b0.x) as i32, round(b0.y) as i32);
-                if ((last as i32) != 0 || ((*e).n <= 40 && dist(a, b0) > 34.0f64)) {
-                    SetTextColor(
-                        dc,
-                        if (last as i32) != 0 {
-                            ui_colors().accent
-                        } else {
-                            ui_colors().muted
-                        },
-                    );
-                    let mut name: [u16; 32] = [0; 32];
-                    swprintf(
-                        &raw mut name as *mut u16,
-                        (((size_of::<[u16; 32]>() / size_of::<u16>()) as i32) as usize),
-                        wide_ptr!("%d"),
-                        i + 1,
-                    );
-                    let pos: V = add(
-                        mul(add(a, b0), 0.5f64),
-                        mul(perp(unit(sub(b0, a))), 13.0f64),
-                    );
-                    let mut box_: tagRECT = tagRECT {
-                        left: (pos.x as i32) - 34,
-                        top: (pos.y as i32) - 10,
-                        right: (pos.x as i32) + 34,
-                        bottom: (pos.y as i32) + 10,
-                    };
-                    DrawTextW(
-                        dc,
-                        &raw mut name as *mut u16,
-                        -1i32,
-                        &raw mut box_,
-                        (((1 | 32) | 4) | 2048) as u32,
-                    );
-                }
-            }
-            k += 1;
-        }
-    }
-    RestoreDC(dc, saved);
-    DeleteObject(active);
-    DeleteObject(normal);
-    DeleteObject(hidden);
-}
-
-unsafe fn edge_update(h: *mut c_void, e: *mut EdgeSelection) {
-    let mut text0: [i8; 128] = [0; 128];
-    let mut label: [u16; 128] = [0; 128];
-    edge_text((*e).points, (*e).hidden, (*e).n, &raw mut text0 as *mut i8);
-    write_wide(&mut label, fixed_cstr(&text0));
-    SetDlgItemTextW(h, 14, &raw mut label as *mut u16);
-    InvalidateRect(GetDlgItem(h, 11), null_mut::<tagRECT>(), 0);
-}
-
-unsafe fn edge_columns(list: *mut c_void) {
-    let columns: [&[u16]; 2] = [wide_str!("Edge"), wide_str!("Length")];
-    let widths: [i32; 2] = [44, 56];
-    list_columns(list, columns, widths);
-}
-
-unsafe extern "C" fn edge_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let mut e: *mut EdgeSelection = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut EdgeSelection);
-    if msg == 272u32 {
-        static anchors: [DialogAnchor; 7] = [
-            DialogAnchor {
-                id: 10,
-                flags: GROW_Y,
-            },
-            DialogAnchor {
-                id: 11,
-                flags: GROW_X | GROW_Y,
-            },
-            DialogAnchor {
-                id: 12,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 13,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 14,
-                flags: MOVE_Y | GROW_X,
-            },
-            DialogAnchor {
-                id: 1,
-                flags: MOVE_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 2,
-                flags: MOVE_X | MOVE_Y,
-            },
-        ];
-        e = lp as *mut EdgeSelection;
-        SetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            lp,
-        );
-        let list: *mut c_void = {
-            let value = GetDlgItem(h, 10);
-            (*e).grid = value;
-            value
+            count.saturating_sub(1)
         };
-        (*e).busy = true;
-        (*e).layout = dialog_layout(h, &anchors);
-        (SendMessageW(
-            list,
-            (4096 + 54) as u32,
-            0u64,
-            (((32 | 4) | 16384) | 65536) as i64,
-        ) as u32);
-        edge_columns(list);
-        SendMessageW(list, (4096 + 47) as u32, (*e).n as u64, 0i64);
-        {
-            let mut i: i32 = 0;
-            while i < (*e).n {
-                {
-                    let mut name: [u16; 24] = [0; 24];
-                    let mut length0: [u16; 96] = [0; 96];
-                    swprintf(
-                        &raw mut name as *mut u16,
-                        (((size_of::<[u16; 24]>() / size_of::<u16>()) as i32) as usize),
-                        wide_ptr!("%d"),
-                        i + 1,
-                    );
-                    trim_length(
-                        &raw mut length0 as *mut u16,
-                        edge_length(PlanRef::from_raw((*e).points), i),
-                    );
-                    let cells: [&[u16]; 2] = [&name, &length0];
-                    insert_report_row(list, cells);
-                    {
-                        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                        _macro_lvi.stateMask = 61440u32;
-                        _macro_lvi.state = (((if !(*(*e).hidden.offset(i as isize)) {
-                            2
-                        } else {
-                            1
-                        }) << 12) as u32);
-                        SendMessageW(
-                            list,
-                            (4096 + 43) as u32,
-                            i as u64,
-                            &raw mut _macro_lvi as i64,
-                        );
-                    }
-                }
-                i += 1;
-            }
-        }
-        {
-            let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-            _macro_lvi.stateMask = (2 | 1) as u32;
-            _macro_lvi.state = (2 | 1) as u32;
-            SendMessageW(list, (4096 + 43) as u32, 0u64, &raw mut _macro_lvi as i64);
-        }
-        (*e).busy = false;
-        edge_update(h, e);
-        return 1i64;
-    }
-    if e.is_null() {
-        return 0i64;
-    }
-    if resize_dialog(h, (*e).layout, msg, wp, lp) {
-        if msg == 5u32 {
-            edge_columns((*e).grid);
-        }
-        return 1i64;
-    }
-    if msg == 43u32 && wp == 11u64 {
-        let di: *mut tagDRAWITEMSTRUCT = lp as *mut tagDRAWITEMSTRUCT;
-        draw_edges(e, (*di).hDC, (*di).rcItem);
-        return 1i64;
-    }
-    if msg == 78u32 && wp == 10u64 && !(*e).busy {
-        let v0: *mut tagNMLISTVIEW = lp as *mut tagNMLISTVIEW;
-        if ((*v0).hdr.code == (-101i32 as u32)
-            && ((*v0).uChanged & 8u32) != 0
-            && (*v0).iItem >= 0
-            && (*v0).iItem < (*e).n)
-        {
-            (*(*e).hidden.offset((*v0).iItem as isize)) =
-                ((SendMessageW((*e).grid, (4096 + 44) as u32, (*v0).iItem as u64, 61440i64)
-                    as u32)
-                    >> 12)
-                    - 1u32
-                    == 0u32;
-            edge_update(h, e);
-        }
-    }
-    if msg != 273u32 {
-        return 0i64;
-    }
-    let cmd: i32 = ((wp & 65535u64) as u16) as i32;
-    if cmd == 1 || cmd == 2 {
-        EndDialog(h, ((cmd == 1) as i32) as i64);
-        return 1i64;
-    }
-    if cmd == 12 || cmd == 13 {
-        (*e).busy = true;
-        {
-            let mut i: i32 = 0;
-            while i < (*e).n {
-                {
-                    (*(*e).hidden.offset(i as isize)) = cmd == 13;
-                    {
-                        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                        _macro_lvi.stateMask = 61440u32;
-                        _macro_lvi.state = (((if cmd == 12 { 2 } else { 1 }) << 12) as u32);
-                        SendMessageW(
-                            (*e).grid,
-                            (4096 + 43) as u32,
-                            i as u64,
-                            &raw mut _macro_lvi as i64,
-                        );
-                    }
-                }
-                i += 1;
-            }
-        }
-        (*e).busy = false;
-        edge_update(h, e);
-        return 1i64;
-    }
-    return 0i64;
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct PathOptions {
-    pub draft: *mut Json,
-    pub summary: [i8; 128],
-    pub courses: [i8; 96],
-}
-impl Default for PathOptions {
-    fn default() -> Self {
         Self {
-            draft: null_mut(),
-            summary: [0; 128],
-            courses: [0; 96],
+            layout: DialogLayout::default(),
+            points,
+            hidden: edge_mask(skip, i32::try_from(edges).unwrap_or(0)),
+            units,
         }
     }
-}
 
-unsafe fn path_summary(p: *mut PathOptions, changes: *mut Json) {
-    let pts: *mut Json = get((*p).draft, c"pts".as_ptr().cast_mut());
-    let skip: *mut Json = get(
-        if !get(changes, c"skip".as_ptr().cast_mut()).is_null() {
-            changes
-        } else {
-            (*p).draft
-        },
-        c"skip".as_ptr().cast_mut(),
-    );
-    let n: i32 = edge_count(
-        PlanRef::from_raw(pts),
-        option(
-            changes,
-            c"closed".as_ptr().cast_mut(),
-            flag((*p).draft, c"closed".as_ptr().cast_mut()),
-        ),
-    );
-    let hidden: *mut bool = edge_flags(skip, n);
-    edge_text(pts, hidden, n, &raw mut (*p).summary as *mut i8);
-    free(hidden as *mut c_void);
-    let size: i32 = count(get(
-        if !get(changes, c"items".as_ptr().cast_mut()).is_null() {
-            changes
-        } else {
-            (*p).draft
-        },
-        c"items".as_ptr().cast_mut(),
-    ));
-    snprintf(
-        &raw mut (*p).courses as *mut i8,
-        size_of::<[i8; 96]>(),
-        c"%d molding%s".as_ptr().cast_mut(),
-        size,
-        if size == 1 {
-            c"".as_ptr().cast_mut()
-        } else {
-            c"s".as_ptr().cast_mut()
-        },
-    );
-}
-
-unsafe extern "C" fn path_edited(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
-    let p: *mut PathOptions = context as *mut PathOptions;
-    let draft: *mut Json = (*p).draft;
-    if flag(edits, c"_profiles".as_ptr().cast_mut()) {
-        unset(edits, c"_profiles".as_ptr().cast_mut());
-        let changes = PlanRef::from_raw(edits);
-        let current = if changes.has(c"items") {
-            changes
-        } else {
-            PlanRef::from_raw(draft)
-        };
-        let items = current
-            .field(c"items")
-            .duplicate()
-            .unwrap_or_else(json::Owned::empty_array);
-        if let Some(items) = edit_trim_items(h, items, false, true) {
-            PlanEdit::from_raw(edits).replace(c"items", items);
-        }
+    fn ends(&self, i: usize) -> Option<(V, V)> {
+        let a = *self.points.get(i)?;
+        let b = *self.points.get(i + 1).or_else(|| self.points.first())?;
+        Some((a, b))
     }
-    if flag(edits, c"_edges".as_ptr().cast_mut()) {
-        unset(edits, c"_edges".as_ptr().cast_mut());
-        let pts: *mut Json = get(draft, c"pts".as_ptr().cast_mut());
-        let n: i32 = edge_count(
-            PlanRef::from_raw(pts),
-            option(
-                edits,
-                c"closed".as_ptr().cast_mut(),
-                flag(draft, c"closed".as_ptr().cast_mut()),
-            ),
-        );
-        let mut e: EdgeSelection = EdgeSelection {
-            points: pts,
-            n: n,
-            hidden: edge_flags(
-                get(
-                    if !get(edits, c"skip".as_ptr().cast_mut()).is_null() {
-                        edits
-                    } else {
-                        draft
-                    },
-                    c"skip".as_ptr().cast_mut(),
-                ),
-                n,
-            ),
-            ..Default::default()
-        };
-        if native_dialog(
-            app().instance.get(),
-            (227u16 as u64) as *mut u16,
-            h,
-            edge_dialog,
-            &raw mut e as i64,
-        ) == 1i64
-        {
-            let skip: *mut Json = put(edits, c"skip".as_ptr().cast_mut(), node(ARRAY));
-            {
-                let mut i: i32 = 0;
-                while i < n {
-                    if *e.hidden.offset(i as isize) {
-                        push_number(skip, i as f64);
-                    }
-                    i += 1;
-                }
+
+    fn length(&self, i: usize) -> f64 {
+        self.ends(i).map_or(0., |(a, b)| dist(a, b))
+    }
+
+    fn summary(&self) -> CString {
+        let mut shown = 0;
+        let mut length = 0.;
+        for (i, &hidden) in self.hidden.iter().enumerate() {
+            if !hidden {
+                shown += 1;
+                length += self.length(i);
             }
         }
-        free(e.hidden as *mut c_void);
+        CString::new(format!(
+            "{shown} of {} edges, {}",
+            self.hidden.len(),
+            self.units.text(length)
+        ))
+        .unwrap_or_default()
     }
-    if flag(edits, c"_allEdges".as_ptr().cast_mut()) {
-        unset(edits, c"_allEdges".as_ptr().cast_mut());
-        put(edits, c"skip".as_ptr().cast_mut(), node(ARRAY));
+
+    fn skip(&self) -> json::Owned {
+        let mut skip = json::Owned::empty_array();
+        for (i, &hidden) in self.hidden.iter().enumerate() {
+            if hidden {
+                skip.edit().append_owned(json::Owned::number(i as f64));
+            }
+        }
+        skip
     }
-    path_summary(p, edits);
-    refresh_inspector_field(h, c"_length".as_ptr().cast_mut());
-    refresh_inspector_field(h, c"_courses".as_ptr().cast_mut());
-    enable_inspector_field(
-        h,
-        c"_allEdges".as_ptr().cast_mut(),
-        count(get(
-            if !get(edits, c"skip".as_ptr().cast_mut()).is_null() {
-                edits
+
+    fn paint(&self, canvas: &mut SavedDc, r: tagRECT, selected: Option<usize>) {
+        let colors = ui_colors();
+        canvas.fill(r, colors.field);
+        let mut b = Bounds::default();
+        for &point in self.points.iter() {
+            grow(&mut b, point);
+        }
+        if !b.valid || !canvas.clip(r) {
+            return;
+        }
+        let scale = fmin(
+            (r.right as f64 - r.left as f64 - 44.) / fmax(1., b.hi.x - b.lo.x),
+            (r.bottom as f64 - r.top as f64 - 44.) / fmax(1., b.hi.y - b.lo.y),
+        );
+        let mid = mul(add(b.lo, b.hi), 0.5);
+        let center = v(
+            (r.left as f64 + r.right as f64) * 0.5,
+            (r.bottom as f64 + r.top as f64) * 0.5,
+        );
+        let to_screen = |p| add(center, mul(sub(p, mid), scale));
+        let vertex = |p: V| tagPOINT {
+            x: round(p.x) as i32,
+            y: round(p.y) as i32,
+        };
+        let hidden = Pen::dashed(true, colors.muted);
+        let normal = Pen::solid(2, colors.text);
+        let active = Pen::solid(4, colors.accent);
+        canvas.transparent();
+        let n = self.hidden.len();
+        let selected = selected.filter(|&i| i < n);
+        for i in (0..n).filter(|&i| Some(i) != selected).chain(selected) {
+            let Some((a, b)) = self.ends(i) else {
+                continue;
+            };
+            let (a, b) = (to_screen(a), to_screen(b));
+            let last = Some(i) == selected;
+            let pen = if last {
+                &active
+            } else if self.hidden[i] {
+                &hidden
             } else {
-                draft
-            },
-            c"skip".as_ptr().cast_mut(),
-        )) > 0,
-    );
+                &normal
+            };
+            if let Some(stroke) = pen.as_ref().and_then(|pen| canvas.pen(pen)) {
+                stroke.line(&[vertex(a), vertex(b)]);
+            }
+            if last || (n <= 40 && dist(a, b) > 34.) {
+                let pos = add(mul(add(a, b), 0.5), mul(perp(unit(sub(b, a))), 13.));
+                let (x, y) = (pos.x as i32, pos.y as i32);
+                let bounds = tagRECT {
+                    left: x.saturating_sub(34),
+                    top: y.saturating_sub(10),
+                    right: x.saturating_add(34),
+                    bottom: y.saturating_add(10),
+                };
+                let label = trim_text(&(i + 1).to_string());
+                canvas.centered(
+                    bounds,
+                    if last { colors.accent } else { colors.muted },
+                    wide_content(&label),
+                );
+            }
+        }
+    }
+
+    fn columns(grid: ReportList) {
+        grid.columns([wide_str!("Edge"), wide_str!("Length")], [44, 56]);
+    }
+
+    fn update(&self, window: DialogWindow) {
+        window.child_text(14, &trim_label(&self.summary()));
+        window.invalidate_child(11);
+    }
+
+    fn fill(&self, window: DialogWindow, grid: ReportList) -> Option<()> {
+        grid.configure_checks(false);
+        Self::columns(grid);
+        let redraw = grid.refill()?;
+        for (i, &hidden) in self.hidden.iter().enumerate() {
+            let name = trim_text(&(i + 1).to_string());
+            let value = trim_text(&self.units.text(self.length(i)));
+            let row = grid.insert([&name, &value], i as i64)?;
+            if row as usize != i {
+                return None;
+            }
+            grid.check_row(row, !hidden);
+        }
+        if !self.hidden.is_empty() {
+            grid.select(0);
+        }
+        std::mem::drop(redraw);
+        self.update(window);
+        Some(())
+    }
+
+    unsafe fn message(&mut self, window: DialogWindow, msg: u32, wp: u64, lp: i64) -> i64 {
+        if !matches!(msg, 272 | 273 | 43 | 5 | 36 | 78) {
+            return 0;
+        }
+        if msg == 273 && matches!(wp as u16, 1 | 2) {
+            window.end(wp as u16 == 1);
+            return 1;
+        }
+        // SAFETY: dialog 227 has a standard list view at control 10.
+        let Some(grid) = (unsafe { ReportList::attach(window, 10) }) else {
+            if msg == 272 {
+                window.end(false);
+            }
+            return 0;
+        };
+        if msg == 272 {
+            static anchors: [DialogAnchor; 7] = [
+                DialogAnchor {
+                    id: 10,
+                    flags: GROW_Y,
+                },
+                DialogAnchor {
+                    id: 11,
+                    flags: GROW_X | GROW_Y,
+                },
+                DialogAnchor {
+                    id: 12,
+                    flags: MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 13,
+                    flags: MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 14,
+                    flags: MOVE_Y | GROW_X,
+                },
+                DialogAnchor {
+                    id: 1,
+                    flags: MOVE_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 2,
+                    flags: MOVE_X | MOVE_Y,
+                },
+            ];
+            self.layout = unsafe { dialog_layout(window.handle, &anchors) };
+            if self.fill(window, grid).is_none() {
+                window.end(false);
+            }
+            return 1;
+        }
+        if unsafe { resize_dialog(window.handle, self.layout, msg, wp, lp) } {
+            if msg == 5 {
+                Self::columns(grid);
+            }
+            return 1;
+        }
+        match msg {
+            43 if wp == 11 => {
+                let selected = grid.selected().map(|row| row as usize);
+                if !grid.live() {
+                    return 0;
+                }
+                // Get the font before borrowing the DC. A nested close
+                // invalidates the dialog and the list's font together.
+                let font =
+                    unsafe { SendDlgItemMessageW(window.handle, 10, 49, 0, 0) } as *mut c_void;
+                let Some(di) = (unsafe { window.draw_item(wp, lp) }) else {
+                    return 0;
+                };
+                // SAFETY: the callback owns the DC. The font stays
+                // selected only during synchronous drawing, without sends.
+                let Some(mut canvas) = (unsafe { SavedDc::save(di.hDC) }) else {
+                    return 0;
+                };
+                if !font.is_null() {
+                    unsafe {
+                        SelectObject(di.hDC, font);
+                    }
+                }
+                self.paint(&mut canvas, di.rcItem, selected);
+                1
+            }
+            78 => {
+                if let Some(ReportEvent::Changed) = unsafe { grid.event(wp, lp) } {
+                    // SAFETY: the list's notification is LVN_ITEMCHANGED.
+                    if let Some((row, _, checked)) = unsafe { grid.state_change(lp) } {
+                        if let Some(hidden) = self.hidden.get_mut(row as usize) {
+                            if let Some(checked) = checked {
+                                *hidden = !checked;
+                            }
+                            self.update(window);
+                        }
+                    }
+                }
+                0
+            }
+            273 if matches!(wp as u16, 12 | 13) => {
+                let hide = wp as u16 == 13;
+                self.hidden.fill(hide);
+                for i in 0..self.hidden.len() {
+                    grid.check_row(i as i32, !hide);
+                }
+                self.update(window);
+                1
+            }
+            _ => 0,
+        }
+    }
 }
 
+struct PathOptions {
+    initial: json::Owned,
+    points: std::rc::Rc<[V]>,
+    units: LengthFormat,
+}
+
+impl PathOptions {
+    fn new(item: PlanRef, drawing: PlanRef) -> Option<Self> {
+        let initial = item.duplicate()?;
+        let points = item
+            .field(c"pts")
+            .children()
+            .map(PlanRef::xy)
+            .collect::<Vec<_>>()
+            .into();
+        Some(Self {
+            initial,
+            points,
+            units: LengthFormat::of(drawing),
+        })
+    }
+
+    fn current<'a>(&'a self, edits: PlanRef<'a>, key: &CStr) -> PlanRef<'a> {
+        if edits.has(key) {
+            edits.field(key)
+        } else {
+            self.initial.view().field(key)
+        }
+    }
+
+    fn edges(&self, edits: PlanRef) -> EdgeSelection {
+        let closed = edits.option(c"closed", self.initial.view().flag(c"closed"));
+        EdgeSelection::new(
+            self.points.clone(),
+            closed,
+            self.current(edits, c"skip"),
+            self.units,
+        )
+    }
+
+    fn readouts(&self, edits: PlanRef) -> (CString, CString, bool) {
+        let length = self.edges(edits).summary();
+        let size = self.current(edits, c"items").count();
+        let suffix = if size == 1 { "" } else { "s" };
+        let courses = CString::new(format!("{size} molding{suffix}")).unwrap_or_default();
+        (length, courses, self.current(edits, c"skip").count() > 0)
+    }
+
+    fn fields(&self, library: PlanRef, catalog: PlanRef, drawing: PlanRef) -> InspectorFields {
+        let mut materials = material_choices(library, catalog, drawing);
+        materials
+            .edit()
+            .append_owned(named_choice(c"", c"Use molding default"));
+        let mut fields = InspectorFields::default();
+        let (summary, courses, _) = self.readouts(PlanRef::empty());
+        fields
+            .add(
+                wide_str!("Path"),
+                c"height",
+                wide_str!("Height above floor"),
+                DISTANCE,
+            )
+            .range(0., -1200., 1200.);
+        fields
+            .add(
+                wide_str!("Path"),
+                c"material",
+                wide_str!("Material"),
+                CHOICE,
+            )
+            .items(materials);
+        fields.add(
+            wide_str!("Path"),
+            c"flip",
+            wide_str!("Reverse profile side"),
+            CHECK_BOX,
+        );
+        fields
+            .add(
+                wide_str!("Path"),
+                c"_length",
+                wide_str!("Molding length"),
+                READ_FIELD,
+            )
+            .options(&summary);
+        fields
+            .add(
+                wide_str!("Path"),
+                c"_edges",
+                wide_str!("Edges"),
+                ACTION_FIELD,
+            )
+            .options(c"Choose Edges...");
+        fields
+            .add(
+                wide_str!("Path"),
+                c"_allEdges",
+                wide_str!("Visibility"),
+                ACTION_FIELD,
+            )
+            .options(c"Molding on Every Edge");
+        fields
+            .add(
+                wide_str!("Path"),
+                c"_courses",
+                wide_str!("Profiles"),
+                READ_FIELD,
+            )
+            .options(&courses);
+        fields
+            .add(
+                wide_str!("Path"),
+                c"_profiles",
+                wide_str!("Moldings"),
+                ACTION_FIELD,
+            )
+            .options(c"Edit Moldings...");
+        if self.points.len() >= 3 {
+            fields.add(
+                wide_str!("Path"),
+                c"closed",
+                wide_str!("Closed path"),
+                CHECK_BOX,
+            );
+        }
+        fields
+    }
+
+    fn apply(
+        row: DrawingRow,
+        draft: json::Owned,
+        mut drawing: PlanEdit,
+        library: PlanRef,
+        catalog: PlanRef,
+    ) -> Option<bool> {
+        let index = row.locate(drawing.view())?;
+        let name = draft.view().text(c"material").to_owned();
+        let mut item = drawing.field(c"moldingPolylines").into_at(index);
+        item.merge(draft);
+        if item.view().field(c"skip").count() == 0 {
+            item.unset(c"skip");
+        }
+        if name.is_empty() {
+            item.unset(c"material");
+        }
+        Some(
+            !name.to_bytes().starts_with(b"user:")
+                || install_named_finish(drawing, library, catalog, &name),
+        )
+    }
+}
+
+extern "C" fn path_edited(h: *mut c_void, edits: *mut Json, token: *mut c_void) {
+    let Some(options) = InspectorContext::<PathOptions>::lookup(token) else {
+        return;
+    };
+    let Some(ui) = InspectorUpdate::for_edit(h, edits, token) else {
+        return;
+    };
+    let items = ui.edit(|mut edit| {
+        if !edit.view().flag(c"_profiles") {
+            return None;
+        }
+        edit.unset(c"_profiles");
+        Some(
+            options
+                .current(edit.view(), c"items")
+                .duplicate()
+                .unwrap_or_else(json::Owned::empty_array),
+        )
+    });
+    if let Some(Some(items)) = items {
+        // SAFETY: callbacks only dispatch from this registered inspector.
+        // The private course list owns everything needed for the modal call.
+        if let Some(next) = unsafe { edit_trim_items(h, items, false, true) } {
+            ui.edit(|mut edit| edit.replace(c"items", next));
+        }
+    }
+    let edges = ui.edit(|mut edit| {
+        if !edit.view().flag(c"_edges") {
+            return None;
+        }
+        edit.unset(c"_edges");
+        Some(options.edges(edit.view()))
+    });
+    if let Some(Some(edges)) = edges {
+        // SAFETY: resource 227 matches the edge list. The inspector
+        // may close while editing, so publish only via the live update.
+        let (ok, state) = unsafe { run_form(h, 227, edges, EdgeSelection::message) };
+        if ok == 1 {
+            ui.edit(|mut edit| edit.replace(c"skip", state.skip()));
+        }
+    }
+    if let Some((summary, courses, hidden)) = ui.edit(|mut edit| {
+        if edit.view().flag(c"_allEdges") {
+            edit.unset(c"_allEdges");
+            edit.replace(c"skip", json::Owned::empty_array());
+        }
+        options.readouts(edit.view())
+    }) {
+        ui.readout(c"_length", &summary);
+        ui.readout(c"_courses", &courses);
+        ui.enable(c"_allEdges", hidden);
+    }
+}
+
+/// # Safety
+/// The active drawing, library and finish catalog belong to this editor.
+/// Use the supplied address as an identity only. Never retain a reference
+/// into the drawing across the inspector or its nested dialogs.
 #[no_mangle]
 pub unsafe extern "C" fn trim_specification(o: *mut Json) -> bool {
-    if o.is_null()
-        || !(strcmp(
-            entity_group(plan(), o),
-            c"moldingPolylines".as_ptr().cast_mut(),
-        ) == 0)
-    {
+    if !editor_available() {
         return false;
     }
-    let draft: *mut Json = copy(o);
-    let materials: *mut Json = finish_choices(
-        c"Use molding default".as_ptr().cast_mut(),
-        c"".as_ptr().cast_mut(),
-    );
-    if get(draft, c"material".as_ptr().cast_mut()).is_null() {
-        setstr(
-            draft,
-            c"material".as_ptr().cast_mut(),
-            c"".as_ptr().cast_mut(),
-        );
-    }
-    let mut context: PathOptions = PathOptions {
-        draft: draft,
-        ..Default::default()
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some(row) = DrawingRow::capture(drawing, c"moldingPolylines", o) else {
+        return false;
     };
-    path_summary(&raw mut context, null_mut::<Json>());
-    let mut f: [Setting; 9] = [
-        Setting {
-            page: wide_ptr!("Path"),
-            path: c"height".as_ptr().cast_mut(),
-            label: wide_ptr!("Height above floor"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -1200i32 as f64,
-            max: 1200.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Path"),
-            path: c"material".as_ptr().cast_mut(),
-            label: wide_ptr!("Material"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: materials,
-        },
-        Setting {
-            page: wide_ptr!("Path"),
-            path: c"flip".as_ptr().cast_mut(),
-            label: wide_ptr!("Reverse profile side"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Path"),
-            path: c"_length".as_ptr().cast_mut(),
-            label: wide_ptr!("Molding length"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut context.summary as *mut i8,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Path"),
-            path: c"_edges".as_ptr().cast_mut(),
-            label: wide_ptr!("Edges"),
-            type_: ACTION_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"Choose Edges...".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Path"),
-            path: c"_allEdges".as_ptr().cast_mut(),
-            label: wide_ptr!("Visibility"),
-            type_: ACTION_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"Molding on Every Edge".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Path"),
-            path: c"_courses".as_ptr().cast_mut(),
-            label: wide_ptr!("Profiles"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut context.courses as *mut i8,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Path"),
-            path: c"_profiles".as_ptr().cast_mut(),
-            label: wide_ptr!("Moldings"),
-            type_: ACTION_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"Edit Moldings...".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Path"),
-            path: c"closed".as_ptr().cast_mut(),
-            label: wide_ptr!("Closed path"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Molding Polyline"),
-        target: draft,
-        fields: &raw mut f as *mut Setting,
-        count: (((size_of::<[Setting; 9]>() / size_of::<Setting>()) as i32)
-            - ((count(get(o, c"pts".as_ptr().cast_mut())) < 3) as i32)),
-        context: &raw mut context as *mut c_void,
+    let view = ViewMark::capture();
+    let path = drawing.field(c"moldingPolylines").resolve_child(o);
+    let Some(mut draft) = path.duplicate() else {
+        return false;
+    };
+    if !draft.view().has(c"material") {
+        draft.edit().set_text(c"material", c"");
+    }
+    let Some(options) = PathOptions::new(draft.view(), drawing) else {
+        return false;
+    };
+    let mut fields = unsafe {
+        options.fields(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(app().catalog.get()),
+            drawing,
+        )
+    };
+    let Some(guard) = InspectorContext::register(std::rc::Rc::new(options)) else {
+        return false;
+    };
+    let ui = Inspector {
+        context: guard.token(),
         on_edit: Some(path_edited),
         ..Default::default()
     };
-    if inspect_settings(&raw mut ui) {
-        merge_fields(o, draft);
-        if count(get(o, c"skip".as_ptr().cast_mut())) == 0 {
-            unset(o, c"skip".as_ptr().cast_mut());
+    if unsafe { fields.edit_using(wide_str!("Molding Polyline"), &mut draft, ui) } && view.current()
+    {
+        let applied = unsafe {
+            PathOptions::apply(
+                row,
+                draft,
+                PlanEdit::from_raw(plan()),
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(app().catalog.get()),
+            )
+        };
+        if let Some(rebuild) = applied {
+            unsafe {
+                changed(rebuild);
+            }
         }
-        let m: *mut i8 = text(draft, c"material".as_ptr().cast_mut());
-        if (*m) == 0 {
-            unset(o, c"material".as_ptr().cast_mut());
-        }
-        changed(
-            strncmp(m, c"user:".as_ptr().cast_mut(), 5usize) != 0
-                || (catalog_install(plan(), catalog_material(plan(), m)) as i32) != 0,
-        );
     }
-    drop(draft);
-    release_finish_choices(materials);
-    return true;
+    true
 }
 
 struct MoldingChoice {
@@ -5163,6 +5031,28 @@ pub unsafe extern "C" fn molding_command(cmd: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edge_choices_are_bounded_by_the_current_open_or_closed_path() {
+        let row=json::Owned::from_bytes(br#"{"pts":[{},{"x":3},{"x":3,"y":4}],"closed":true,"skip":[2,1.5,-1,3,100,false,"1"],"items":[{}]}"#).unwrap();
+        let path = PathOptions::new(row.view(), PlanRef::empty()).unwrap();
+        std::mem::drop(row);
+        let empty = PlanRef::empty();
+        let mut edges = path.edges(empty);
+        assert_eq!(edges.hidden, [false, false, true]);
+        assert_eq!(edges.length(2), 5.);
+        assert_eq!(edges.length(usize::MAX), 0.);
+        assert_eq!(edges.skip().view().at(0).scalar_number(), 2.);
+        assert_eq!(path.readouts(empty).1.as_c_str(), c"1 molding");
+        let changes = json::Owned::from_bytes(br#"{"closed":false,"items":[]}"#).unwrap();
+        edges = path.edges(changes.view());
+        assert_eq!(edges.hidden, [false, false]);
+        assert_eq!(edges.skip().view().count(), 0);
+        assert_eq!(path.readouts(changes.view()).1.as_c_str(), c"0 moldings");
+        let short = EdgeSelection::new([v(0., 0.)].into(), true, empty, LengthFormat::of(empty));
+        assert!(short.hidden.is_empty());
+        assert!(short.summary().to_bytes().starts_with(b"0 of 0 edges, "));
+    }
 
     #[test]
     fn trim_moves_check_both_rows_and_keep_copies_independent() {

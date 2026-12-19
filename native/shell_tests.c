@@ -4705,6 +4705,19 @@ static int choose_molding_edges(HWND h) {
     paint_control(h, 11);
     return IDOK;
 }
+static int remove_edited_path(HWND h) {
+    select_one(NULL);
+    remove_at(get(plan(), "moldingPolylines"), 0);
+    dialog_press(h, 12);
+    return choose_molding_edges(h);
+}
+static int edit_removed_path(HWND h) {
+    inspector_change(h, 0, L"45 in");
+    dialog_press(h, 304);
+    wchar_t msg[256];
+    CHECK(GetDlgItemTextW(h, 303, msg, COUNT(msg)) && wcsstr(msg, L"2 of 4 edges"));
+    return IDOK;
+}
 static int add_path_trim(HWND h) {
     dialog_press(h, 12);
     CHECK(ListView_GetItemCount(GetDlgItem(h, 10)) == 2);
@@ -4839,6 +4852,12 @@ static void trim_commands(void) {
     CHECK(!get(path, "skip") && !flag(path, "closed"));
     command(UNDO);
     CHECK(count(get(at(get(plan(), "moldingPolylines"), 0), "skip")) == 2);
+    step = app.doc.current;
+    path = at(get(plan(), "moldingPolylines"), 0);
+    expect_inspector(L"Molding Polyline", edit_removed_path);
+    expect_step((DialogStep){227, L"Molding Edges", NULL, remove_edited_path});
+    CHECK(trim_specification(path));
+    CHECK(!count(get(plan(), "moldingPolylines")) && app.doc.current == step);
     expect_prompt(L"Open Architect", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
