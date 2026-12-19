@@ -2273,17 +2273,8 @@ pub unsafe extern "C" fn run_key(key: i32) -> bool {
         status();
         return true;
     }
-    let mut len: f64 = 0.0;
-    if ((read_field_number(
-        app().typed.as_ptr().cast::<i8>(),
-        DISTANCE,
-        units(plan()),
-        &raw mut len,
-    ) as i32)
-        != 0
-        && len > 0.0f64
-        && len < 10000000.0f64)
-    {
+    let entry = field_number(fixed_cstr(&app().typed.get()), DISTANCE, units(plan()));
+    if let Some(len) = entry.filter(|&x| x > 0.0 && x < 10000000.0) {
         let a: V = xy(at(app().sketch.get(), 0));
         let d: V = sub(app().end.get(), a);
         let mut angle: f64 = if length(d) < 1e-06f64 {

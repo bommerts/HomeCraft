@@ -366,165 +366,177 @@ unsafe fn rebuild_choices(rows: *mut Json, query: &[u16], filter: FilterRows) ->
     }
 }
 
-unsafe fn parse_scalar(mut s: *mut i8, value: *mut f64, factor: bool) -> bool {
-    while isspace((*s as u8) as i32) != 0 {
-        s = s.add(1);
-    }
-    let digits: *mut i8 = if (*s as i32) == 43 || (*s as i32) == 45 {
-        s.offset(1isize)
-    } else {
-        s
-    };
-    if isdigit((*digits as u8) as i32) == 0 && (*digits as i32) != 46 {
-        return false;
-    }
-    if !strpbrk(
-        s,
-        if (factor as i32) != 0 {
-            c"eExX".as_ptr().cast_mut()
-        } else {
-            c"xX".as_ptr().cast_mut()
-        },
-    )
-    .is_null()
-    {
-        return false;
-    }
-    let mut end: *mut i8 = null_mut::<i8>();
-    let x: f64 = strtod(s, &raw mut end);
-    if (s == end || !(fpclassify(2, 1, -1i32, -2i32, 0, x as f64) <= 0)) {
-        return false;
-    }
-    while isspace((*end as u8) as i32) != 0 {
-        end = end.add(1);
-    }
-    if (*end) != 0 {
-        return false;
-    }
-    (*value) = x;
-    return true;
+fn field_space(b: u8) -> bool {
+    matches!(b, b' ' | 9..=13)
 }
 
-unsafe fn field_literal(s: *mut i8, mut type_: i32, mut u: i32, out: *mut f64) -> bool {
-    if type_ == PAPER_LENGTH || type_ == PAPER_HEIGHT {
-        type_ = DISTANCE;
-        u = if u >= MM { MM } else { INCHES };
+fn field_trim(s: &[u8]) -> &[u8] {
+    let start = s.iter().position(|&b| !field_space(b)).unwrap_or(s.len());
+    let text = &s[start..];
+    &text[..text
+        .iter()
+        .rposition(|&b| !field_space(b))
+        .map_or(0, |n| n + 1)]
+}
+
+fn scalar(input: &[u8], factor: bool) -> Option<f64> {
+    let text = field_trim(input);
+    if factor && text.iter().any(|b| matches!(b, b'e' | b'E')) {
+        return None;
     }
-    if type_ == DISTANCE || type_ == POSITIVE {
-        {
-            let mut p: *mut i8 = s;
-            while (*p) != 0 {
-                if (*p as i32) == 47
-                    && p != s
-                    && isspace((*p.offset(-1i32 as isize) as u8) as i32) != 0
-                {
-                    return false;
-                }
-                p = p.add(1);
-            }
+    let x = std::str::from_utf8(text).ok()?.parse::<f64>().ok()?;
+    x.is_finite().then_some(x)
+}
+
+/// A C caller also receives certain well-formed, out-of-range values.
+/// Rust callers only consume successful parses.
+#[derive(Clone, Copy)]
+struct FieldNumber {
+    value: f64,
+    valid: bool,
+}
+
+impl FieldNumber {
+    fn checked(self) -> Option<f64> {
+        self.valid.then_some(self.value)
+    }
+
+    fn finite(value: f64) -> Self {
+        Self {
+            value,
+            valid: value.is_finite(),
         }
-        return read_length(s, u, out);
     }
-    if type_ == DEGREES || type_ == ANGLE_VALUE || type_ == PITCH_ANGLE {
-        return read_angle_degrees(s, out);
-    }
-    return parse_scalar(s, out, false);
 }
 
-/* One operation per field. A slash without a preceding space belongs to
-a fraction. A hyphen following the feet mark separates feet and inches. */
+fn field_literal(s: &[u8], kind: i32, units: i32) -> Option<FieldNumber> {
+    match kind {
+        PAPER_LENGTH | PAPER_HEIGHT | DISTANCE | POSITIVE => {
+            let unit = if matches!(kind, PAPER_LENGTH | PAPER_HEIGHT) {
+                if units >= MM {
+                    MM
+                } else {
+                    INCHES
+                }
+            } else {
+                units
+            };
+            if s.windows(2)
+                .any(|pair| pair[1] == b'/' && field_space(pair[0]))
+            {
+                return None;
+            }
+            let value = length_inches(s, unit)?;
+            Some(FieldNumber {
+                value,
+                valid: value.abs() < 1e7,
+            })
+        }
+        DEGREES | ANGLE_VALUE | PITCH_ANGLE => {
+            let (value, valid) = angle_degrees(s)?;
+            Some(FieldNumber { value, valid })
+        }
+        _ => scalar(s, false).map(FieldNumber::finite),
+    }
+}
 
+// One operation per field. Fractions use a slash with no preceding space.
+// A hyphen after the feet mark separates feet and inches.
+fn evaluate_field(input: &[u8], kind: i32, units: i32) -> Option<FieldNumber> {
+    if input.len() >= 512 {
+        return None;
+    }
+    let input = field_trim(input);
+    if input.is_empty() {
+        return None;
+    }
+    let literal = |text: &[u8]| field_literal(text, kind, units);
+    let first = literal(input);
+    if first.is_some_and(|r| r.valid) {
+        return first;
+    }
+    let value = |s: &[u8]| literal(s).and_then(FieldNumber::checked);
+    for (i, &op) in input.iter().enumerate().skip(1).rev() {
+        if !matches!(op, b'+' | b'-' | b'*') && (op != b'/' || !field_space(input[i - 1])) {
+            continue;
+        }
+        let left = field_trim(&input[..i]);
+        if left.is_empty() || (op == b'-' && left.last() == Some(&b'\'')) {
+            continue;
+        }
+        let right = &input[i + 1..];
+        let result = match op {
+            b'+' => value(left).zip(value(right)).map(|(a, b)| a + b),
+            b'-' => value(left).zip(value(right)).map(|(a, b)| a - b),
+            b'*' => value(left)
+                .zip(scalar(right, true))
+                .or_else(|| scalar(left, true).zip(value(right)))
+                .map(|(a, b)| a * b),
+            _ => value(left)
+                .zip(scalar(right, true).filter(|&b| b != 0.0))
+                .map(|(a, b)| a / b),
+        };
+        if let Some(x) = result {
+            return Some(FieldNumber::finite(x));
+        }
+    }
+    first
+}
+
+pub(crate) fn field_number(text: &CStr, kind: i32, units: i32) -> Option<f64> {
+    evaluate_field(text.to_bytes(), kind, units)?.checked()
+}
+
+/// # Safety
+/// The input is null or terminated. A non-null output must be writable.
 #[no_mangle]
 pub unsafe extern "C" fn read_field_number(
-    mut s: *mut i8,
-    type_: i32,
-    u: i32,
+    s: *mut i8,
+    kind: i32,
+    units: i32,
     out: *mut f64,
 ) -> bool {
-    let mut buf: [i8; 512] = [0; 512];
-    if s.is_null() || out.is_null() || strlen(s) >= size_of::<[i8; 512]>() {
+    if s.is_null() || out.is_null() {
         return false;
     }
-    while isspace((*s as u8) as i32) != 0 {
-        s = s.add(1);
-    }
-    let mut n: i32 = strlen(s) as i32;
-    while n != 0 && isspace((*s.offset((n - 1) as isize) as u8) as i32) != 0 {
-        n -= 1;
-    }
-    if n == 0 {
+    // SAFETY: read all input before writing the result, including on failure.
+    let Some(number) = evaluate_field(unsafe { CStr::from_ptr(s) }.to_bytes(), kind, units) else {
         return false;
+    };
+    unsafe { out.write(number.value) };
+    number.valid
+}
+
+#[cfg(test)]
+mod field_tests {
+    use super::*;
+
+    #[test]
+    fn operators_respect_feet_inches_and_fraction_marks() {
+        assert_eq!(field_number(c"8'-1 1/2\" / 3", POSITIVE, MM), Some(32.5));
+        assert_eq!(field_number(c"2 * 3'", DISTANCE, FEET), Some(72.0));
+        assert_eq!(field_number(c"1/4\x0b+\t1/2", DISTANCE, INCHES), Some(0.75));
+        assert_eq!(field_number(c"12d30m - 1d", DEGREES, INCHES), Some(11.5));
+        assert_eq!(field_number(c"1e-4", REAL_VALUE, INCHES), Some(0.0001));
+        assert_eq!(field_number(c" 36 / -4", INTEGER, FEET), Some(-9.0));
     }
-    memcpy(
-        (&raw mut buf as *mut i8) as *mut c_void,
-        s as *mut c_void,
-        n as usize,
-    );
-    buf[n as usize] = 0 as i8;
-    if field_literal(&raw mut buf as *mut i8, type_, u, out) {
-        return true;
-    }
-    {
-        let mut i: i32 = n - 1;
-        'cycle3: while i > 0 {
-            {
-                let op: i8 = buf[i as usize];
-                if (op as i32) != 43
-                    && (op as i32) != 45
-                    && (op as i32) != 42
-                    && ((op as i32) != 47 || isspace((buf[(i - 1) as usize] as u8) as i32) == 0)
-                {
-                    {
-                        i -= 1;
-                        continue 'cycle3;
-                    }
-                }
-                let mut last: i32 = i;
-                while last > 0 && isspace((buf[(last - 1) as usize] as u8) as i32) != 0 {
-                    last -= 1;
-                }
-                if last == 0 || ((op as i32) == 45 && (buf[(last - 1) as usize] as i32) == 39) {
-                    {
-                        i -= 1;
-                        continue 'cycle3;
-                    }
-                }
-                let tail: i8 = buf[last as usize];
-                buf[last as usize] = 0 as i8;
-                let mut a: f64 = 0.0f64;
-                let mut b: f64 = 0.0f64;
-                let right: *mut i8 = (&raw mut buf as *mut i8).offset(i as isize).offset(1isize);
-                let mut ok: bool = field_literal(&raw mut buf as *mut i8, type_, u, &raw mut a);
-                if (op as i32) == 43 || (op as i32) == 45 {
-                    ok = (ok as i32) != 0
-                        && (field_literal(right, type_, u, &raw mut b) as i32) != 0;
-                } else if (op as i32) == 42 {
-                    ok = ((ok as i32) != 0 && (parse_scalar(right, &raw mut b, true) as i32) != 0)
-                        || ((parse_scalar(&raw mut buf as *mut i8, &raw mut a, true) as i32) != 0
-                            && (field_literal(right, type_, u, &raw mut b) as i32) != 0);
-                } else {
-                    ok = (ok as i32) != 0
-                        && (parse_scalar(right, &raw mut b, true) as i32) != 0
-                        && b != 0.0f64;
-                }
-                buf[last as usize] = tail;
-                if ok {
-                    (*out) = if (op as i32) == 43 {
-                        (a + b)
-                    } else {
-                        (if (op as i32) == 45 {
-                            (a - b)
-                        } else {
-                            (if (op as i32) == 42 { (a * b) } else { (a / b) })
-                        })
-                    };
-                    return (fpclassify(2, 1, -1i32, -2i32, 0, *out as f64) <= 0);
-                }
-            }
-            i -= 1;
+
+    #[test]
+    fn fields_reject_incomplete_expressions_and_overflow() {
+        for bad in [c"", c"1/2/", c"/2", c"1 / 0", c"1 + ", c"1+2+3", c"1\xff"] {
+            assert_eq!(field_number(bad, DISTANCE, INCHES), None);
         }
+        assert_eq!(field_number(c"1e309", REAL_VALUE, INCHES), None);
+        assert_eq!(field_number(c"1e308 * 2", REAL_VALUE, INCHES), None);
+        assert_eq!(field_number(c"1.5 / 1e1", REAL_VALUE, INCHES), None);
+        assert_eq!(field_number(c"5' * 6'", DISTANCE, INCHES), None);
+        assert_eq!(field_number(c"45d60m", DEGREES, MM), None);
+        assert_eq!(field_number(c"10000000", DISTANCE, INCHES), None);
+        let boundary = CString::new(format!("{:>511}", 1)).unwrap();
+        let too_long = CString::new(format!("{:>512}", 1)).unwrap();
+        assert_eq!(field_number(&boundary, INTEGER, INCHES), Some(1.0));
+        assert_eq!(field_number(&too_long, INTEGER, INCHES), None);
     }
-    return false;
 }
 
 #[derive(Copy, Clone)]
@@ -636,82 +648,151 @@ unsafe fn number_style(h: *mut c_void) {
     drop(draft);
 }
 
+// Point sizes historically accept the CRT's numeric prefixes, including
+// scientific notation. Use a checked suffix after the numeric conversion.
+fn point_size(text: &CStr) -> Option<f64> {
+    let mut end = null_mut();
+    // SAFETY: strtod borrows this terminated text and returns a position
+    // within that same allocation, including its terminator.
+    let size = unsafe { strtod(text.as_ptr(), &raw mut end) };
+    let used = (end as usize).checked_sub(text.as_ptr() as usize)?;
+    if used == 0 {
+        return None;
+    }
+    let tail = text.to_bytes().get(used..)?;
+    let start = tail.iter().position(|&b| !field_space(b))?;
+    let suffix = &tail[start..];
+    (suffix.get(..2)?.eq_ignore_ascii_case(b"pt")
+        && suffix[2..]
+            .iter()
+            .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n')))
+    .then_some(size)
+}
+
+pub(crate) fn setting_number(
+    text: &CStr,
+    kind: i32,
+    units: i32,
+    min: f64,
+    max: f64,
+) -> Option<f64> {
+    let mut x = if kind == PAPER_HEIGHT {
+        point_size(text)
+            .or_else(|| field_number(text, PAPER_LENGTH, units).map(|n| n * (72.0 / 0.718)))?
+    } else {
+        field_number(text, kind, units)?
+    };
+    if (kind == POSITIVE && x <= 0.0) || (kind == INTEGER && x.floor() != x) {
+        return None;
+    }
+    if kind == PITCH_ANGLE {
+        if !(0.0..90.0).contains(&x) {
+            return None;
+        }
+        x = 12.0 * (x * std::f64::consts::PI / 180.0).tan();
+        if (x - min).abs() < 1e-8 {
+            x = min;
+        }
+        if (x - max).abs() < 1e-8 {
+            x = max;
+        }
+    }
+    if !x.is_finite() || x.abs() > 10000000.0 || (min < max && !(min..=max).contains(&x)) {
+        return None;
+    }
+    Some(if kind == DEGREES {
+        x * std::f64::consts::PI / 180.0
+    } else {
+        x
+    })
+}
+
+pub(crate) fn setting_value(
+    text: &CStr,
+    kind: i32,
+    units: i32,
+    min: f64,
+    max: f64,
+) -> Option<json::Owned> {
+    match kind {
+        HEX_COLOR if !text.is_empty() && parse_color(text.to_bytes(), false).is_none() => None,
+        LABEL | CHOICE | HEX_COLOR => Some(json::Owned::text(text)),
+        CHECK_BOX => match text.to_bytes() {
+            b"0" => Some(json::Owned::boolean(false)),
+            b"1" => Some(json::Owned::boolean(true)),
+            _ => None,
+        },
+        _ => setting_number(text, kind, units, min, max).map(json::Owned::number),
+    }
+}
+
+/// # Safety
+/// Supply a readable field descriptor and terminated input, and an output
+/// slot for the detached tree. The caller owns any non-null result.
 #[no_mangle]
 pub unsafe extern "C" fn parse_setting(
     f: *mut Setting,
     s: *mut i8,
-    units0: i32,
+    units: i32,
     out: *mut *mut Json,
 ) -> bool {
-    (*out) = null_mut::<Json>();
-    if (*f).type_ == LABEL || (*f).type_ == CHOICE || (*f).type_ == HEX_COLOR {
-        if (*f).type_ == HEX_COLOR && (*s as i32) != 0 && !valid_color(s) {
-            return false;
-        }
-        (*out) = string_value(s);
-        return true;
-    }
-    if (*f).type_ == CHECK_BOX {
-        if !(strcmp(s, c"0".as_ptr().cast_mut()) == 0)
-            && !(strcmp(s, c"1".as_ptr().cast_mut()) == 0)
-        {
-            return false;
-        }
-        (*out) = node(J_BOOL);
-        (*(*out)).number = ((strcmp(s, c"1".as_ptr().cast_mut()) == 0) as i32) as f64;
-        return true;
-    }
-    let mut x: f64 = 0.0;
-    if (*f).type_ == PAPER_HEIGHT {
-        let mut end: *mut i8 = null_mut::<i8>();
-        x = strtod(s, &raw mut end);
-        let numeric: bool = end != s;
-        while isspace((*end as u8) as i32) != 0 {
-            end = end.add(1);
-        }
-        if !numeric
-            || _strnicmp(end, c"pt".as_ptr().cast_mut(), 2usize) != 0
-            || (*end.offset(
-                (2usize + strspn(end.offset(2isize), c" \t\r\n".as_ptr().cast_mut())) as isize,
-            ) as i32)
-                != 0
-        {
-            if !read_field_number(s, PAPER_LENGTH, units0, &raw mut x) {
-                return false;
-            }
-            x *= 72.0f64 / 0.718f64;
-        }
-    } else if !read_field_number(s, (*f).type_, units0, &raw mut x)
-        || ((*f).type_ == POSITIVE && x <= 0.0f64)
-        || ((*f).type_ == INTEGER && floor(x) != x)
-    {
+    if out.is_null() {
         return false;
     }
-    if (*f).type_ == PITCH_ANGLE {
-        if x < 0.0f64 || x >= 90.0f64 {
-            return false;
-        }
-        x = 12.0f64 * tan((x * 3.141592653589793f64) / 180.0f64);
-        if fabs(x - (*f).min) < 1e-08f64 {
-            x = (*f).min;
-        }
-        if fabs(x - (*f).max) < 1e-08f64 {
-            x = (*f).max;
-        }
-    }
-    if (!(fpclassify(2, 1, -1i32, -2i32, 0, x as f64) <= 0)
-        || fabs(x) > 10000000.0f64
-        || ((*f).min < (*f).max && (x < (*f).min || x > (*f).max)))
-    {
-        return false;
-    }
-    (*out) = node(NUMBER);
-    (*(*out)).number = if (*f).type_ == DEGREES {
-        ((x * 3.141592653589793f64) / 180.0f64)
+    // SAFETY: only numeric descriptors need their limits initialized.
+    let result = if f.is_null() || s.is_null() {
+        None
     } else {
-        x
+        let kind = unsafe { (*f).type_ };
+        let (min, max) = if matches!(kind, LABEL | CHOICE | CHECK_BOX | HEX_COLOR) {
+            (0.0, 0.0)
+        } else {
+            unsafe { ((*f).min, (*f).max) }
+        };
+        setting_value(unsafe { CStr::from_ptr(s) }, kind, units, min, max)
     };
-    return true;
+    let ok = result.is_some();
+    // SAFETY: the caller owns the detached value on success.
+    unsafe { out.write(result.map_or(null_mut(), json::Owned::into_raw)) };
+    ok
+}
+
+#[cfg(test)]
+mod setting_tests {
+    use super::*;
+
+    #[test]
+    fn paper_points_and_limits_use_the_field_units() {
+        let points = |s| setting_number(s, PAPER_HEIGHT, FEET, 1.0, 100.0);
+        assert_eq!(points(c"10 PT "), Some(10.0));
+        assert_eq!(points(c"1e1pt"), Some(10.0));
+        assert_eq!(points(c"10 ptz"), None);
+        assert_eq!(points(c"10 p"), None);
+        assert_eq!(points(c"10pt2"), None);
+        assert_eq!(points(c"-1pt"), None);
+        assert_eq!(points(c"1/8 in"), Some(0.125 * (72.0 / 0.718)));
+        assert_eq!(
+            setting_number(c"45d", PITCH_ANGLE, MM, 0.0, 12.0),
+            Some(12.0)
+        );
+        assert_eq!(setting_number(c"90", PITCH_ANGLE, MM, 0.0, 12.0), None);
+    }
+
+    #[test]
+    fn validated_values_own_their_text_and_reject_partial_input() {
+        let text = CString::new("Drywall").unwrap();
+        let row = setting_value(&text, LABEL, FEET, 0.0, 0.0).unwrap();
+        std::mem::drop(text);
+        assert_eq!(row.view().as_text(), c"Drywall");
+        for (s, t) in [
+            (c"#abc", HEX_COLOR),
+            (c"10", CHECK_BOX),
+            (c"2.1", INTEGER),
+            (c"0", POSITIVE),
+        ] {
+            assert!(setting_value(s, t, FEET, 0.0, 0.0).is_none());
+        }
+    }
 }
 
 const ROWS: i32 = 9;
@@ -1827,14 +1908,7 @@ unsafe fn collect_fields(h: *mut c_void, state: &InspectorState) -> bool {
                         }
                     }
                     if f.type_ == CHECK_BOX {
-                        strcpy(
-                            &raw mut buf as *mut i8,
-                            if value != 0 {
-                                c"1".as_ptr().cast_mut()
-                            } else {
-                                c"0".as_ptr().cast_mut()
-                            },
-                        );
+                        copy_label(&mut buf, if value != 0 { c"1" } else { c"0" });
                     } else if !Choices::for_setting(&f).write(value, &mut buf, &mut data) {
                         {
                             i += 1;
@@ -1878,22 +1952,18 @@ unsafe fn collect_fields(h: *mut c_void, state: &InspectorState) -> bool {
                         return false;
                     }
                 }
-                let mut value: *mut Json = null_mut::<Json>();
                 let mut input_field: Setting = f;
                 if f.type_ == ROOF_PITCH && (state.pitch_degrees.get() as i32) != 0 {
                     input_field.type_ = PITCH_ANGLE;
                 }
                 let paper0: bool = f.type_ == PAPER_LENGTH || f.type_ == PAPER_HEIGHT;
-                if !parse_setting(
-                    &raw mut input_field,
-                    &raw mut buf as *mut i8,
-                    if (paper0 as i32) != 0 {
-                        units(plan())
-                    } else {
-                        field_units()
-                    },
-                    &raw mut value,
-                ) {
+                let Some(value) = setting_value(
+                    fixed_cstr(&buf),
+                    input_field.type_,
+                    if paper0 { units(plan()) } else { field_units() },
+                    f.min,
+                    f.max,
+                ) else {
                     if state.quiet.get() {
                         return false;
                     }
@@ -1943,7 +2013,7 @@ unsafe fn collect_fields(h: *mut c_void, state: &InspectorState) -> bool {
                     SetFocus(input);
                     SendMessageW(input, 177u32, 0u64, -1i32 as i64);
                     return false;
-                }
+                };
                 if !get(state.schema(), c"_rough".as_ptr().cast_mut()).is_null() {
                     record_room_change(state.changes.borrow_mut().edit(), CStr::from_ptr(f.path));
                     if f.type_ == DISTANCE || f.type_ == POSITIVE {
@@ -1951,7 +2021,7 @@ unsafe fn collect_fields(h: *mut c_void, state: &InspectorState) -> bool {
                     }
                 }
                 if state.options.material {
-                    change_finish(state.options.target, f.path, value);
+                    change_finish(state.options.target, f.path, value.into_raw());
                     if strcmp(f.path, c"texture".as_ptr().cast_mut()) == 0 {
                         update_texture_fields(state);
                         page_list(h, state);
@@ -1961,7 +2031,11 @@ unsafe fn collect_fields(h: *mut c_void, state: &InspectorState) -> bool {
                         SendMessageW(input, 185u32, 0u64, 0i64);
                     }
                 } else {
-                    put(state.changes(), f.path, value);
+                    state
+                        .changes
+                        .borrow_mut()
+                        .edit()
+                        .replace(CStr::from_ptr(f.path), value);
                 }
             }
             i += 1;

@@ -627,47 +627,15 @@ unsafe fn complete_measure(apply: bool, retry: bool) -> bool {
         && !item_locked(app().sel.get())
     {
         let mut data: [u16; 128] = [0; 128];
-        let mut buf: [i8; 512] = [0; 512];
-        GetWindowTextW(
-            h,
-            &raw mut data as *mut u16,
-            ((size_of::<[u16; 128]>() / size_of::<u16>()) as i32),
-        );
-        if wcscmp(&raw mut data as *mut u16, edit.initial.as_mut_ptr()) != 0 {
-            let mut value: *mut Json = null_mut::<Json>();
-            let mut len: Setting = Setting {
-                page: wide_ptr!("Measurement"),
-                path: c"value".as_ptr().cast_mut(),
-                label: wide_ptr!("New distance"),
-                type_: DISTANCE,
-                initial: 0.0f64,
-                min: 0.0f64,
-                max: 1000000.0f64,
-                ..Default::default()
-            };
-            valid = (WideCharToMultiByte(
-                65001u32,
-                128u32,
-                &raw mut data as *mut u16,
-                -1i32,
-                &raw mut buf as *mut i8,
-                (size_of::<[i8; 512]>() as i32),
-                null_mut::<i8>(),
-                null_mut::<i32>(),
-            ) != 0
-                && (parse_setting(
-                    &raw mut len,
-                    &raw mut buf as *mut i8,
-                    units(plan()),
-                    &raw mut value,
-                ) as i32)
-                    != 0);
-            if valid {
-                target = (*value).number;
-                valid = !edit.resize || target > 1.0f64;
-                change = (valid as i32) != 0 && fabs(target - edit.current) > 1e-06f64;
+        GetWindowTextW(h, data.as_mut_ptr(), data.len() as i32);
+        if wide_content(&data) != wide_content(&edit.initial) {
+            let input = windows_input(&data)
+                .and_then(|s| setting_number(&s, DISTANCE, units(plan()), 0.0, 1000000.0));
+            valid = input.is_some_and(|x| !edit.resize || x > 1.0);
+            if let Some(x) = input {
+                target = x;
+                change = valid && (x - edit.current).abs() > 1e-6;
             }
-            drop(value);
         }
         if !valid && (retry as i32) != 0 {
             SendMessageW(h, 177u32, 0u64, -1i32 as i64);

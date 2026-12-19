@@ -869,12 +869,16 @@ impl Owned {
         Self::with_value(kind, 0.0, None)
     }
 
-    fn number(x: f64) -> Self {
+    pub(crate) fn number(x: f64) -> Self {
         Self::with_value(NUMBER, x, None)
     }
 
-    fn boolean(b: bool) -> Self {
+    pub(crate) fn boolean(b: bool) -> Self {
         Self::with_value(J_BOOL, f64::from(u8::from(b)), None)
+    }
+
+    pub(crate) fn text(s: &CStr) -> Self {
+        Self::string(Some(s.to_bytes()))
     }
 
     fn string(s: Option<&[u8]>) -> Self {

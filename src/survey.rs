@@ -158,31 +158,37 @@ fn signed_angle(text: &[u8]) -> (f64, &[u8]) {
     }
 }
 
+/// Preserve the distinction between malformed text (no output), a blank
+/// angle (clear the output) and a parsed value outside the allowed range.
+pub(crate) fn angle_degrees(bytes: &[u8]) -> Option<(f64, bool)> {
+    if bytes.len() >= ANGLE_CAPACITY {
+        return None;
+    }
+    let uppercase = bytes.to_ascii_uppercase();
+    let (sign, text) = signed_angle(&uppercase);
+    if text.iter().any(|b| matches!(b, b'-' | b',')) {
+        return None;
+    }
+    if text.is_empty() {
+        return Some((0.0, false));
+    }
+    let value = dms(text)? * sign;
+    Some((value, value.abs() <= 10000000.0))
+}
+
+/// # Safety
+/// The input is null or terminated. A non-null output must be writable.
 #[no_mangle]
 pub unsafe extern "C" fn read_angle_degrees(s: *mut i8, angle: *mut f64) -> bool {
-    if angle.is_null() {
+    if s.is_null() || angle.is_null() {
         return false;
     }
-    // SAFETY: callers pass a terminated string or null.
-    let Some(text) = (unsafe { angle_text(s) }) else {
+    // SAFETY: the supplied input remains live until conversion finishes.
+    let Some((value, ok)) = angle_degrees(unsafe { CStr::from_ptr(s) }.to_bytes()) else {
         return false;
     };
-    let (sign, text) = signed_angle(&text);
-    if text.iter().any(|b| matches!(b, b'-' | b',')) {
-        return false;
-    }
-    // As before, blank text clears the result, and a well-formed angle is
-    // stored even when it is out of range.
-    let value = if text.is_empty() {
-        None
-    } else if let Some(degrees) = dms(text) {
-        Some(degrees * sign)
-    } else {
-        return false;
-    };
-    // SAFETY: `angle` is not null, and callers pass a valid number.
-    unsafe { angle.write(value.unwrap_or(0.0)) };
-    value.is_some_and(|x| x.is_finite() && x.abs() <= 10000000.0)
+    unsafe { angle.write(value) };
+    ok
 }
 
 fn dms_text(angle: f64) -> String {

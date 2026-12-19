@@ -4702,18 +4702,12 @@ pub unsafe extern "C" fn wall_coordinates() -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn typed_length() {
-    let mut len: f64 = 0.0;
-    if (!read_field_number(
-        app().typed.as_ptr().cast::<i8>(),
-        DISTANCE,
-        units(plan()),
-        &raw mut len,
-    ) || len <= 0.0f64)
-    {
+    let entry = field_number(fixed_cstr(&app().typed.get()), DISTANCE, units(plan()));
+    let Some(len) = entry.filter(|&x| x > 0.0) else {
         app().clear_typed();
         notice(wide_ptr!("Enter a positive length, such as 12'6 or 3.2m."));
         return;
-    }
+    };
     let dir: V = if dist(app().end.get(), app().start.get()) > 0.001f64 {
         unit(sub(app().end.get(), app().start.get()))
     } else {

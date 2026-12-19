@@ -338,19 +338,19 @@ pub unsafe extern "C" fn units(p: *mut Json) -> i32 {
     plan_units(unsafe { PlanRef::from_raw(p) })
 }
 
+pub(crate) fn length_inches(text: &[u8], unit: i32) -> Option<f64> {
+    parse_length(std::str::from_utf8(text).ok()?, Unit::from_id(unit)?)
+}
+
+/// # Safety
+/// The input is null or terminated. A non-null output must be writable.
 #[no_mangle]
 pub unsafe extern "C" fn read_length(s: *mut i8, u: i32, x: *mut f64) -> bool {
-    let Some(unit) = Unit::from_id(u) else {
-        return false;
-    };
     if s.is_null() || x.is_null() {
         return false;
     }
-    // SAFETY: callers pass a terminated string. Bad UTF-8 is never a length.
-    let Ok(input) = (unsafe { CStr::from_ptr(s) }).to_str() else {
-        return false;
-    };
-    let Some(inches) = parse_length(input, unit) else {
+    // SAFETY: the supplied string stays valid through conversion.
+    let Some(inches) = length_inches(unsafe { CStr::from_ptr(s) }.to_bytes(), u) else {
         return false;
     };
     // SAFETY: `x` is not null, and callers pass a valid number. As before, it

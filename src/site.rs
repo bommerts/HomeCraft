@@ -1998,15 +1998,9 @@ pub unsafe extern "C" fn site_key(key: i32) -> bool {
             cancel_drag();
         }
     } else if key == 13 && (app().typed.get()[0] as i32) != 0 {
-        let mut len: f64 = 0.0f64;
-        let ok: bool = read_field_number(
-            app().typed.as_ptr().cast::<i8>(),
-            DISTANCE,
-            units(plan()),
-            &raw mut len,
-        );
+        let length = field_number(fixed_cstr(&app().typed.get()), DISTANCE, units(plan()));
         app().clear_typed();
-        if ((ok as i32) != 0 && len >= 0.5f64 && len < 100000000.0f64) {
+        if let Some(len) = length.filter(|x| (0.5..100000000.0).contains(x)) {
             let u: V = if dist(app().end.get(), app().start.get()) > 0.001f64 {
                 unit(sub(app().end.get(), app().start.get()))
             } else {

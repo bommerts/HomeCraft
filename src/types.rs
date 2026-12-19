@@ -2096,6 +2096,12 @@ fn wide_edits_reject_partial_appends_and_missing_terminators() {
     assert!(same_windows_text(&copy, &[97, 0xd83c, 0xdfe0]));
 }
 
+/// Read a complete Windows edit buffer without accepting lone surrogates.
+pub(crate) fn windows_input(text: &[u16]) -> Option<std::ffi::CString> {
+    let end = text.iter().position(|&c| c == 0)?;
+    std::ffi::CString::new(String::from_utf16(&text[..end]).ok()?).ok()
+}
+
 pub(crate) fn wide_space(ch: u16) -> bool {
     iswctype(ch, 8) != 0
 }

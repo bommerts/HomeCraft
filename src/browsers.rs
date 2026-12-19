@@ -4551,12 +4551,7 @@ unsafe fn property_apply(b: *mut Browser) {
         }
     } else {
         let mut buf: [u16; 1024] = [0; 1024];
-        let mut input: [i8; 4096] = [0; 4096];
-        GetWindowTextW(
-            (*b).value,
-            &raw mut buf as *mut u16,
-            ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-        );
+        GetWindowTextW((*b).value, buf.as_mut_ptr(), buf.len() as i32);
         if (flag(m, c"mixed".as_ptr().cast_mut()) as i32) != 0
             && (no_change_text(&raw mut buf as *mut u16) as i32) != 0
         {
@@ -4564,36 +4559,24 @@ unsafe fn property_apply(b: *mut Browser) {
             SetFocus((*b).tree);
             return;
         }
-        let mut f: Setting = Setting {
-            type_: property_units(kind),
-            min: num(m, c"min".as_ptr().cast_mut()),
-            max: num(m, c"max".as_ptr().cast_mut()),
-            ..Default::default()
-        };
-        if (WideCharToMultiByte(
-            65001u32,
-            128u32,
-            &raw mut buf as *mut u16,
-            -1i32,
-            &raw mut input as *mut i8,
-            (size_of::<[i8; 4096]>() as i32),
-            null_mut::<i8>(),
-            null_mut::<i32>(),
-        ) == 0
-            || !parse_setting(
-                &raw mut f,
-                &raw mut input as *mut i8,
+        let field = PlanRef::from_raw(m);
+        let Some(parsed) = windows_input(&buf).and_then(|text| {
+            setting_value(
+                &text,
+                property_units(kind),
                 units(plan()),
-                &raw mut value,
-            ))
-        {
+                field.num(c"min"),
+                field.num(c"max"),
+            )
+        }) else {
             SetWindowTextW(
                 (*b).info,
                 wide_ptr!("Enter a valid value within the allowed range."),
             );
             property_focus(b, m);
             return;
-        }
+        };
+        value = parsed.into_raw();
     }
     let changes: *mut Json = node(OBJECT);
     put(changes, (*m).key, value);

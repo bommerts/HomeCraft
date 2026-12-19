@@ -670,14 +670,7 @@ unsafe fn legal(m: *mut Json, change: *mut Json) -> bool {
         if (*change).kind != STRING || strlen(str(change)) >= 4096usize {
             return false;
         }
-        let mut result: *mut Json = null_mut::<Json>();
-        let mut f: Setting = Setting {
-            type_: type_,
-            ..Default::default()
-        };
-        let ok: bool = parse_setting(&raw mut f, str(change), FEET, &raw mut result);
-        drop(result);
-        return ok;
+        return setting_value(PlanRef::from_raw(change).as_text(), type_, FEET, 0.0, 0.0).is_some();
     }
     let lo: f64 = num(m, c"min".as_ptr().cast_mut());
     let hi: f64 = num(m, c"max".as_ptr().cast_mut());

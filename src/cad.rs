@@ -2732,17 +2732,9 @@ pub unsafe extern "C" fn cad_key(key: i32) -> bool {
             return true;
         }
         if key == 13 {
-            let mut len: f64 = 0.0;
-            let valid: bool = (read_field_number(
-                app().typed.as_ptr().cast::<i8>(),
-                DISTANCE,
-                units(plan()),
-                &raw mut len,
-            ) as i32)
-                != 0
-                && len > 0.0f64;
+            let length = field_number(fixed_cstr(&app().typed.get()), DISTANCE, units(plan()));
             app().clear_typed();
-            if valid {
+            if let Some(len) = length.filter(|&x| x > 0.0) {
                 if app().drag.get() == DRAG_CAD {
                     app().drag.set(0);
                     if GetCapture() == app().canvas.get() {
