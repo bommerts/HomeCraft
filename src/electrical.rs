@@ -495,7 +495,7 @@ fn find_face<'a>(
 
 /// The reference saved in the device is a snapshot of its previous wall.
 /// Finish reading both nodes before replacing any of their fields.
-struct WallMount {
+pub(crate) struct WallMount {
     id: CString,
     a: V,
     b: V,
@@ -505,7 +505,7 @@ struct WallMount {
 }
 
 impl WallMount {
-    fn read(item: PlanRef<'_>, wall: PlanRef<'_>, side: f64, x: f64) -> Self {
+    pub(crate) fn read(item: PlanRef<'_>, wall: PlanRef<'_>, side: f64, x: f64) -> Self {
         let len = length(wall.direction());
         let half = fmin(0.5 * item.num(c"width") + 0.5, len * 0.5);
         let n = mul(perp(unit(wall.direction())), side);
@@ -524,7 +524,7 @@ impl WallMount {
         }
     }
 
-    fn apply(self, mut item: PlanEdit<'_>) {
+    pub(crate) fn apply(self, mut item: PlanEdit<'_>) {
         item.set_xy(self.position);
         item.set_number(c"rotation", self.angle);
         let mut reference = item.ensure_object(c"elecWall");
@@ -1766,14 +1766,14 @@ pub unsafe extern "C" fn circuit_targets(
     items.len() as i32
 }
 
-struct SwitchChange {
+pub(crate) struct SwitchChange {
     lights: Vec<i32>,
     set: Option<i32>,
     on: bool,
 }
 
 impl SwitchChange {
-    fn new(lib: PlanRef<'_>, plan: PlanRef<'_>, item: PlanRef<'_>) -> Option<Self> {
+    pub(crate) fn new(lib: PlanRef<'_>, plan: PlanRef<'_>, item: PlanRef<'_>) -> Option<Self> {
         if !catalog_definition(lib, item)
             .field(c"electrical")
             .is(c"kind", c"switch")
@@ -1804,7 +1804,7 @@ impl SwitchChange {
         Some(Self { lights, set, on })
     }
 
-    fn apply(self, mut plan: PlanEdit<'_>) {
+    pub(crate) fn apply(self, mut plan: PlanEdit<'_>) {
         if let Some(index) = self.set {
             let (mut sets, objects) = plan.field_with(c"lightSets", c"objects");
             for i in self.lights {
@@ -2606,15 +2606,9 @@ pub unsafe extern "C" fn electrical_place(pos: V) -> bool {
         status();
         return true;
     }
-    let o: *mut Json = device_at(
-        plan(),
-        floor_data(),
-        app().faces.as_ptr(),
-        pos,
-        app().variant.get(),
-        app().item.get(),
-        false,
-    );
+    let o = editor_device(pos, false).map_or(null_mut(), |draft| {
+        install_device(PlanEdit::from_raw(plan()), draft)
+    });
     if o.is_null() {
         notice(wide_ptr!("Choose an open wall face or a cabinet side."));
     } else {
@@ -2633,22 +2627,14 @@ pub unsafe extern "C" fn electrical_click(q: V) -> bool {
         status();
         return true;
     }
-    let index: i32 = room_at(app().faces.as_ptr(), q);
+    let index = FaceView::from_raw(app().faces.as_ptr()).room_at(q);
     if index < 0 {
         notice(wide_ptr!(
             "Click inside a room. Use the Outlet tool to place outlets outside."
         ));
         return true;
     }
-    if auto_devices(
-        plan(),
-        floor_data(),
-        app().faces.as_ptr(),
-        index,
-        false,
-        false,
-    ) > 0
-    {
+    if automatic_devices(Some(index), false) > 0 {
         changed(true);
     } else {
         notice(wide_ptr!("No additional outlets fit here."));
@@ -2675,25 +2661,7 @@ pub unsafe extern "C" fn electrical_command(cmd: i32) -> bool {
         if layer_locked(c"electrical".as_ptr().cast_mut()) {
             return true;
         }
-        let mut room: i32 = -1i32;
-        {
-            let mut j: i32 = 0;
-            'cycle1: while j < app().faces.get().n {
-                if room_selected(j) {
-                    room = -2i32;
-                    break 'cycle1;
-                }
-                j += 1;
-            }
-        }
-        let n: i32 = auto_devices(
-            p,
-            floor_data(),
-            app().faces.as_ptr(),
-            room,
-            cmd == EL_AUTO_LIGHT,
-            cmd == EL_FLOOR_OUTLETS && room == (-1i32),
-        );
+        let n = automatic_devices(None, cmd == EL_AUTO_LIGHT);
         if n != 0 {
             changed(true);
         } else {

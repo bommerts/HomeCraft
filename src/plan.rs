@@ -14674,13 +14674,15 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 ) as i32)
                     != 0
             {
-                let draft: *mut Json = copy(app().sel.get());
-                if drag_device(draft, b) {
-                    d.selected = true;
-                    symbol(&raw mut d, null_mut::<Json>(), draft);
-                    d.selected = false;
+                let item = PlanRef::from_raw(app().sel.get());
+                if let Some(mount) = device_move(item, b) {
+                    if let Some(mut draft) = item.duplicate() {
+                        mount.apply(draft.edit());
+                        d.selected = true;
+                        symbol(&raw mut d, null_mut(), draft.as_mut_ptr());
+                        d.selected = false;
+                    }
                 }
-                drop(draft);
             } else if !get(app().sel.get(), c"wallId".as_ptr().cast_mut()).is_null()
                 && !get(app().sel.get(), c"s0".as_ptr().cast_mut()).is_null()
             {
@@ -15098,15 +15100,15 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         && !app().printing.get()
         && !layer_locked(c"electrical".as_ptr().cast_mut())
     {
-        let i: i32 = room_at(app().faces.as_ptr(), app().mouse.get());
+        let faces = FaceView::from_raw(app().faces.as_ptr());
+        let i = faces.room_at(app().mouse.get());
         if i >= 0 {
             let mut overlay = d.clone();
             overlay.selected = false;
             overlay.dash = 4;
-            let r: Room = *app().faces.get().room.offset(i as isize);
             path(
                 &raw mut overlay,
-                raw_slice(r.p, r.n),
+                faces.corners(i),
                 true,
                 PALETTE.get().line,
                 4294967295u32,
@@ -15118,19 +15120,9 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         if (app().variant.get() >= EL_OUTLET && app().variant.get() <= EL_ADD_LIGHT)
             || !get(app().item.get(), c"electrical".as_ptr().cast_mut()).is_null()
         {
-            let preview: *mut Json = device_at(
-                plan(),
-                floor_data(),
-                app().faces.as_ptr(),
-                app().mouse.get(),
-                app().variant.get(),
-                app().item.get(),
-                true,
-            );
-            if !preview.is_null() {
+            if let Some(mut preview) = editor_device(app().mouse.get(), true) {
                 d.selected = true;
-                symbol(&raw mut d, null_mut::<Json>(), preview);
-                drop(preview);
+                symbol(&raw mut d, null_mut(), preview.as_mut_ptr());
             }
             return;
         }

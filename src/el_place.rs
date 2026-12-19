@@ -1,855 +1,1598 @@
 use crate::*;
-const SKIP_SPACE: i32 = 0;
-const PORCH_SPACE: i32 = 1;
-const GARAGE_SPACE: i32 = 2;
-const KITCHEN_SPACE: i32 = 3;
-const BATH_SPACE: i32 = 4;
-const LAUNDRY_SPACE: i32 = 5;
-const CLOSET_SPACE: i32 = 6;
-const HALL_SPACE: i32 = 7;
-const DINING_SPACE: i32 = 8;
-const BED_SPACE: i32 = 9;
-const LIVING_SPACE: i32 = 10;
-const UTILITY_SPACE: i32 = 11;
-const GENERAL_SPACE: i32 = 12;
-const NO_FIXTURE: i32 = 0;
-const BASE_UNIT: i32 = 1;
-const SINK_UNIT: i32 = 2;
-const TALL_UNIT: i32 = 3;
-const FRIDGE_UNIT: i32 = 4;
-const RANGE_UNIT: i32 = 5;
-const DRYER_UNIT: i32 = 6;
-const WASHER_UNIT: i32 = 7;
-unsafe fn words(s: *mut i8, keys: *mut i8) -> bool {
-    {
-        let mut p: *mut i8 = keys;
-        while (*p) != 0 {
-            let n: usize = strcspn(p, c"|".as_ptr().cast_mut());
-            {
-                let mut x: *mut i8 = s;
-                while (*x) != 0 {
-                    if _strnicmp(x, p, n) == 0 {
-                        return true;
-                    }
-                    x = x.add(1);
-                }
-            }
-            {
-                let place = &raw mut p;
-                *place = (*place).offset(n as isize);
-                *place
-            };
-            if (*p) != 0 {
-                p = p.add(1);
-            }
-        }
-    }
-    return false;
+use std::ffi::CStr;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Space {
+    Skip,
+    Porch,
+    Garage,
+    Kitchen,
+    Bath,
+    Laundry,
+    Closet,
+    Hall,
+    Dining,
+    Bed,
+    Living,
+    Utility,
+    General,
 }
 
-unsafe fn usage(p: *mut Json, tag: *mut Json) -> i32 {
-    let kind: *mut i8 = room_kind(scene_library(), p, tag);
-    if strcmp(kind, c"exterior".as_ptr().cast_mut()) == 0
-        || strcmp(kind, c"open-below".as_ptr().cast_mut()) == 0
-        || strcmp(kind, c"attic".as_ptr().cast_mut()) == 0
-    {
-        return SKIP_SPACE;
+impl Space {
+    fn wet(self) -> bool {
+        matches!(
+            self,
+            Self::Bath | Self::Laundry | Self::Garage | Self::Utility
+        )
     }
-    if strcmp(kind, c"porch".as_ptr().cast_mut()) == 0 {
-        return PORCH_SPACE;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fixture {
+    Base,
+    Sink,
+    Tall,
+    Fridge,
+    Range,
+    Dryer,
+    Washer,
+}
+
+fn words(s: &CStr, keys: &[u8]) -> bool {
+    keys.split(|&b| b == b'|')
+        .filter(|word| !word.is_empty())
+        .any(|word| {
+            s.to_bytes()
+                .windows(word.len())
+                .any(|w| w.eq_ignore_ascii_case(word))
+        })
+}
+
+fn usage(profiles: RoomProfiles<'_>, tag: PlanRef<'_>) -> Space {
+    match profiles.kind(tag).to_bytes() {
+        b"exterior" | b"open-below" | b"attic" => return Space::Skip,
+        b"porch" => return Space::Porch,
+        b"garage" => return Space::Garage,
+        _ => {}
     }
-    if strcmp(kind, c"garage".as_ptr().cast_mut()) == 0 {
-        return GARAGE_SPACE;
-    }
-    let mut keys: [*mut i8; 9] = [
-        c"kitchen".as_ptr().cast_mut(),
-        c"bath|powder|toilet|shower|wc".as_ptr().cast_mut(),
-        c"laundry".as_ptr().cast_mut(),
-        c"closet|pantry|wic|storage".as_ptr().cast_mut(),
-        c"hall|corridor|foyer|entry|vestibule".as_ptr().cast_mut(),
-        c"dining|nook|breakfast".as_ptr().cast_mut(),
-        c"bed|primary|master|guest|nursery".as_ptr().cast_mut(),
-        c"living|family|great|den|media|rec|lounge"
-            .as_ptr()
-            .cast_mut(),
-        c"utility|mechanical|furnace".as_ptr().cast_mut(),
+    let choices: &[(Space, &[u8])] = &[
+        (Space::Kitchen, b"kitchen"),
+        (Space::Bath, b"bath|powder|toilet|shower|wc"),
+        (Space::Laundry, b"laundry"),
+        (Space::Closet, b"closet|pantry|wic|storage"),
+        (Space::Hall, b"hall|corridor|foyer|entry|vestibule"),
+        (Space::Dining, b"dining|nook|breakfast"),
+        (Space::Bed, b"bed|primary|master|guest|nursery"),
+        (Space::Living, b"living|family|great|den|media|rec|lounge"),
+        (Space::Utility, b"utility|mechanical|furnace"),
     ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 9]>() / size_of::<*mut i8>()) as i32)) {
-            if (words(text(tag, c"type".as_ptr().cast_mut()), keys[i as usize]) as i32) != 0
-                || (words(room_name(scene_library(), p, tag), keys[i as usize]) as i32) != 0
-            {
-                return KITCHEN_SPACE + i;
-            }
-            i += 1;
-        }
-    }
-    return GENERAL_SPACE;
+    let name = profiles.room_name(tag);
+    let key = tag.text(c"type");
+    choices
+        .iter()
+        .find(|(_, keys)| words(key, keys) || words(name, keys))
+        .map_or(Space::General, |&(space, _)| space)
 }
 
-fn wet(u: i32) -> bool {
-    return u == BATH_SPACE || u == LAUNDRY_SPACE || u == GARAGE_SPACE || u == UTILITY_SPACE;
-}
-
-unsafe fn fixture_kind(o: *mut Json) -> i32 {
-    if num(o, c"elevation".as_ptr().cast_mut()) > 8.0f64 {
-        return NO_FIXTURE;
+fn fixture_kind(lib: PlanRef<'_>, row: PlanRef<'_>) -> Option<Fixture> {
+    if row.num(c"elevation") > 8. {
+        return None;
     }
-    let key: *mut i8 = text(o, c"catalogId".as_ptr().cast_mut());
-    if words(key, c"fridge|refrigerator|freezer".as_ptr().cast_mut()) {
-        return FRIDGE_UNIT;
+    let key = row.text(c"catalogId");
+    if words(key, b"fridge|refrigerator|freezer") {
+        return Some(Fixture::Fridge);
     }
-    if words(key, c"hood|microwave|dishwasher".as_ptr().cast_mut()) {
-        return NO_FIXTURE;
+    if words(key, b"hood|microwave|dishwasher") {
+        return None;
     }
-    if cabinet_type(o).is_null() {
-        if (words(key, c"-range|-oven".as_ptr().cast_mut()) as i32) != 0
-            && !words(key, c"wood-stove".as_ptr().cast_mut())
-        {
-            return RANGE_UNIT;
-        }
-        if words(key, c"dryer".as_ptr().cast_mut()) {
-            return DRYER_UNIT;
-        }
-        if words(key, c"washer|washing-machine".as_ptr().cast_mut()) {
-            return WASHER_UNIT;
-        }
-        return NO_FIXTURE;
+    if cabinet_spec(lib, row).is_null() {
+        return if words(key, b"-range|-oven") && !words(key, b"wood-stove") {
+            Some(Fixture::Range)
+        } else if words(key, b"dryer") {
+            Some(Fixture::Dryer)
+        } else if words(key, b"washer|washing-machine") {
+            Some(Fixture::Washer)
+        } else {
+            None
+        };
     }
-    if num(o, c"height".as_ptr().cast_mut()) > 60.0f64 {
-        return TALL_UNIT;
+    let h = row.num(c"height");
+    if h > 60. {
+        return Some(Fixture::Tall);
     }
-    if num(o, c"height".as_ptr().cast_mut()) < 24.0f64
-        || num(o, c"height".as_ptr().cast_mut()) > 44.0f64
-    {
-        return NO_FIXTURE;
+    if !(24. ..=44.).contains(&h) {
+        return None;
     }
-    return if (words(key, c"sink|vanity".as_ptr().cast_mut()) as i32) != 0
-        || ((*text(
-            get(o, c"props".as_ptr().cast_mut()),
-            c"sink".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            && !is(
-                get(o, c"props".as_ptr().cast_mut()),
-                c"sink".as_ptr().cast_mut(),
-                c"none".as_ptr().cast_mut(),
-            ))
-    {
-        SINK_UNIT
-    } else {
-        BASE_UNIT
-    };
+    let sink = row.field(c"props").text(c"sink");
+    Some(
+        if words(key, b"sink|vanity") || (!sink.is_empty() && sink != c"none") {
+            Fixture::Sink
+        } else {
+            Fixture::Base
+        },
+    )
 }
 
 fn valid_host(w: PlanRef<'_>) -> bool {
-    return !w.is(c"kind", c"divider")
-        && !w.is(c"kind", c"railing")
-        && !w.is(c"kind", c"deck-railing")
-        && !w.is(c"kind", c"slab-footing");
+    !matches!(
+        w.text(c"kind").to_bytes(),
+        b"divider" | b"railing" | b"deck-railing" | b"slab-footing"
+    )
 }
 
-unsafe fn catalog(key: *mut i8) -> *mut Json {
-    return get(get(scene_library().data, c"items".as_ptr().cast_mut()), key);
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct Context {
-    pub p: *mut Json,
-    pub level: *mut Json,
-    pub cfg: *mut Json,
-    pub faces: *mut Faces,
-    pub before: i32,
-    pub automatic: bool,
-}
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct Mount {
-    pub w: *mut Json,
-    pub cab: *mut Json,
-    pub point: V,
-    pub n: V,
-    pub distance: f64,
-    pub x: f64,
-    pub room: i32,
-    pub exterior: bool,
-}
-unsafe fn mount_near(ctx: *mut Context, p: V, radius: f64) -> Mount {
-    let walls: *mut Json = get((*ctx).p, c"walls".as_ptr().cast_mut());
-    let mut m: Mount = Mount {
-        distance: radius,
-        room: -1i32,
-        ..Default::default()
-    };
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(walls) {
-            {
-                let w: *mut Json = at(walls, i);
-                if !is(w, c"levelId".as_ptr().cast_mut(), id((*ctx).level))
-                    || !valid_host(PlanRef::from_raw(w))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let u: V = unit(vec(w));
-                let delta: V = sub(p, pt(w, c"a".as_ptr().cast_mut()));
-                let mut x: f64 = dot(delta, u);
-                let len: f64 = length(vec(w));
-                if x <= 0.0f64 || x >= len || len < 2.0f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let h: f64 = num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64;
-                let d: f64 = cross(u, delta);
-                let gap: f64 = fabs(d) - h;
-                if gap > m.distance {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                x = clamp(round(x), 1.0f64, len - 1.0f64);
-                let n: V = mul(perp(u), ((if d < 0.0f64 { (-1i32) } else { 1 }) as f64));
-                let q: V = add(along(w, x), mul(n, h));
-                let r: i32 = room_at((*ctx).faces, add(q, mul(n, 6.0f64)));
-                let kind: *mut i8 = (if r < 0 {
-                    c"exterior".as_ptr().cast_mut()
-                } else {
-                    room_kind(
-                        scene_library(),
-                        (*ctx).p,
-                        (*(*(*ctx).faces).room.offset(r as isize)).tag,
-                    )
-                });
-                m = Mount {
-                    w: w,
-                    cab: null_mut::<Json>(),
-                    point: q,
-                    n: n,
-                    distance: gap,
-                    x: x,
-                    room: r,
-                    exterior: strcmp(kind, c"exterior".as_ptr().cast_mut()) == 0
-                        || strcmp(kind, c"porch".as_ptr().cast_mut()) == 0,
-                };
-            }
-            i += 1;
-        }
-    }
-    return m;
-}
-
-unsafe fn counter_at(ctx: *mut Context, m: Mount) -> *mut Json {
-    let objs: *mut Json = get((*ctx).p, c"objects".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(objs) {
-            {
-                let o: *mut Json = at(objs, i);
-                let k: i32 = fixture_kind(o);
-                if (k != BASE_UNIT && k != SINK_UNIT)
-                    || !is(o, c"levelId".as_ptr().cast_mut(), id((*ctx).level))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let c: Cabinet = cabinet((*ctx).p, o);
-                let r: V = sub(m.point, sub(c.center, mul(c.d, c.depth * 0.5f64)));
-                if dot(c.d, m.n) > 0.9f64
-                    && fabs(dot(r, c.d)) <= 4.0f64
-                    && fabs(dot(r, c.u)) <= c.width * 0.5f64
-                {
-                    return o;
-                }
-            }
-            i += 1;
-        }
-    }
-    return null_mut::<Json>();
-}
-
-unsafe fn cabinet_side(ctx: *mut Context, p: V) -> Mount {
-    let mut best: Mount = Mount {
-        distance: 8.0f64,
-        ..Default::default()
-    };
-    let objs: *mut Json = get((*ctx).p, c"objects".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(objs) {
-            {
-                let o: *mut Json = at(objs, i);
-                if cabinet_type(o).is_null()
-                    || !is(o, c"levelId".as_ptr().cast_mut(), id((*ctx).level))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let c: Cabinet = cabinet((*ctx).p, o);
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while j < 3 {
-                        {
-                            let n: V = if j == 2 {
-                                mul(c.d, -1i32 as f64)
-                            } else {
-                                mul(c.u, (if j != 0 { (-1i32) } else { 1 }) as f64)
-                            };
-                            let u: V = perp(n);
-                            let half: f64 = (if j == 2 { c.width } else { c.depth }) * 0.5f64;
-                            let depth: f64 = (if j == 2 { c.depth } else { c.width }) * 0.5f64;
-                            let mid: V = add(c.center, mul(n, depth));
-                            let d: V = sub(p, mid);
-                            let out: f64 = dot(d, n);
-                            if (out < (-1i32 as f64)
-                                || out > best.distance
-                                || fabs(dot(d, u)) > half
-                                || half < 3.0f64)
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let spot: V =
-                                add(mid, mul(u, clamp(dot(d, u), 3.0f64 - half, half - 3.0f64)));
-                            let probe: V = add(spot, mul(n, 0.75f64));
-                            if !mount_near(ctx, probe, 1.5f64).w.is_null() {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let mut blocked: bool = false;
-                            {
-                                let mut k: i32 = 0;
-                                'cycle3: while k < count(objs) {
-                                    {
-                                        let other: *mut Json = at(objs, k);
-                                        if k == i
-                                            || cabinet_type(other).is_null()
-                                            || !is(
-                                                other,
-                                                c"levelId".as_ptr().cast_mut(),
-                                                id((*ctx).level),
-                                            )
-                                        {
-                                            {
-                                                k += 1;
-                                                continue 'cycle3;
-                                            }
-                                        }
-                                        let a: Cabinet = cabinet((*ctx).p, other);
-                                        if fabs(dot(sub(probe, a.center), a.u)) < a.width * 0.5f64
-                                            && fabs(dot(sub(probe, a.center), a.d))
-                                                < a.depth * 0.5f64
-                                        {
-                                            blocked = true;
-                                            break 'cycle3;
-                                        }
-                                    }
-                                    k += 1;
-                                }
-                            }
-                            if !blocked {
-                                best = Mount {
-                                    cab: o,
-                                    point: spot,
-                                    n: n,
-                                    distance: out,
-                                    ..Default::default()
-                                };
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    return best;
-}
-
-unsafe fn conflict(ctx: *mut Context, m: Mount, it: *mut Json, center: f64) -> bool {
-    let ops: *mut Json = get((*ctx).p, c"openings".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(ops) {
-            {
-                let o: *mut Json = at(ops, i);
-                if !is(o, c"wallId".as_ptr().cast_mut(), id(m.w))
-                    || fabs(m.x - num(o, c"offset".as_ptr().cast_mut()))
-                        >= (num(it, c"width".as_ptr().cast_mut())
-                            + num(o, c"width".as_ptr().cast_mut()))
-                            * 0.5f64
-                            + 1.0f64
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let h: f64 = 0.5f64 * num(it, c"height".as_ptr().cast_mut());
-                if !is(
-                    o,
-                    c"kind".as_ptr().cast_mut(),
-                    c"window".as_ptr().cast_mut(),
-                ) || (center + h > num(o, c"sill".as_ptr().cast_mut()) - 0.5f64
-                    && center - h
-                        < num(o, c"sill".as_ptr().cast_mut())
-                            + num(o, c"height".as_ptr().cast_mut())
-                            + 0.5f64)
-                {
-                    return true;
-                }
-            }
-            i += 1;
-        }
-    }
-    return false;
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn drag_device(o: *mut Json, pos: V) -> bool {
-    if !is(
-        device_meta(o),
-        c"mount".as_ptr().cast_mut(),
-        c"wall".as_ptr().cast_mut(),
-    ) {
-        return false;
-    }
-    let mut ctx: Context = Context {
-        p: plan(),
-        level: floor_data(),
-        cfg: get(settings(plan()), c"electrical".as_ptr().cast_mut()),
-        faces: app().faces.as_ptr(),
-        before: 0,
-        ..Default::default()
-    };
-    let m: Mount = mount_near(&raw mut ctx, pos, 36.0f64);
-    if m.w.is_null()
-        || (conflict(
-            &raw mut ctx,
-            m,
-            o,
-            num(o, c"elevation".as_ptr().cast_mut())
-                + num(o, c"height".as_ptr().cast_mut()) * 0.5f64,
-        ) as i32)
-            != 0
-    {
-        return false;
-    }
-    attach_device(
-        o,
-        m.w,
-        ((if cross(vec(m.w), m.n) < 0.0f64 {
-            (-1i32)
-        } else {
-            1
-        }) as f64),
-        m.x,
-    );
-    return true;
-}
-
-unsafe fn place(
-    ctx: *mut Context,
-    it: *mut Json,
-    slot: *mut i8,
-    q: V,
+/// Read the floor and all its candidate mounts from the same drawing.
+/// Drafts own their fields, so no graph or row needs to survive insertion.
+#[derive(Clone, Copy)]
+struct DeviceSite<'a> {
+    lib: PlanRef<'a>,
+    drawing: PlanRef<'a>,
+    level: PlanRef<'a>,
+    cfg: PlanRef<'a>,
+    faces: FaceView<'a>,
     rotation: f64,
-    preview: bool,
-) -> *mut Json {
-    if it.is_null()
-        || (flag(
-            get((*ctx).p, c"layerLocks".as_ptr().cast_mut()),
-            text(it, c"layer".as_ptr().cast_mut()),
-        ) as i32)
-            != 0
-    {
-        return null_mut::<Json>();
+}
+
+#[derive(Clone, Copy, Default)]
+struct Mount<'a> {
+    wall: PlanRef<'a>,
+    cab: PlanRef<'a>,
+    point: V,
+    n: V,
+    distance: f64,
+    x: f64,
+    room: i32,
+    exterior: bool,
+}
+
+impl Mount<'_> {
+    fn side(self) -> f64 {
+        if cross(self.wall.direction(), self.n) < 0. {
+            -1.
+        } else {
+            1.
+        }
     }
-    if ((*ctx).automatic as i32) != 0
-        && count(get((*ctx).p, c"objects".as_ptr().cast_mut())) - (*ctx).before >= 4096
-    {
-        return null_mut::<Json>();
+}
+
+impl<'a> DeviceSite<'a> {
+    fn new(
+        lib: PlanRef<'a>,
+        drawing: PlanRef<'a>,
+        level: PlanRef<'a>,
+        faces: FaceView<'a>,
+        rotation: f64,
+    ) -> Self {
+        Self {
+            lib,
+            drawing,
+            level,
+            cfg: drawing.settings().field(c"electrical"),
+            faces,
+            rotation,
+        }
     }
-    let mut o: *mut Json = null_mut::<Json>();
-    if preview {
-        o = node(OBJECT);
-        setstr(o, c"catalogId".as_ptr().cast_mut(), id(it));
-        setstr(o, c"levelId".as_ptr().cast_mut(), id((*ctx).level));
-        setxy(o, q);
-        setnum(o, c"rotation".as_ptr().cast_mut(), rotation);
-        let mut fields: [*mut i8; 4] = [
-            c"width".as_ptr().cast_mut(),
-            c"depth".as_ptr().cast_mut(),
-            c"height".as_ptr().cast_mut(),
-            c"elevation".as_ptr().cast_mut(),
-        ];
+
+    fn lookup(self) -> SurfaceLookup<'a> {
+        SurfaceLookup {
+            library: self.lib,
+            loaded: self.lib,
+            plan: self.drawing,
+        }
+    }
+
+    fn profiles(self) -> RoomProfiles<'a> {
+        RoomProfiles::new(self.lib, self.lib, self.drawing)
+    }
+
+    fn tag(self, i: i32) -> PlanRef<'a> {
+        self.faces
+            .room(i)
+            .map(|r| self.drawing.field(c"roomTags").resolve_child(r.tag))
+            .unwrap_or_default()
+    }
+
+    fn slot(self, key: &CStr) -> PlanRef<'a> {
+        socket_profile(self.lib, self.cfg, key)
+    }
+
+    fn catalog(self, key: &CStr) -> PlanRef<'a> {
+        self.lib.field(c"items").field(key)
+    }
+
+    fn objects(self) -> impl Iterator<Item = PlanRef<'a>> {
+        self.drawing
+            .field(c"objects")
+            .children()
+            .filter(move |obj| obj.is(c"levelId", self.level.id()))
+    }
+
+    fn mount_near(self, p: V, radius: f64) -> Mount<'a> {
+        let mut best = Mount {
+            distance: radius,
+            room: -1,
+            ..Mount::default()
+        };
+        for wall in self.drawing.field(c"walls").children() {
+            if !wall.is(c"levelId", self.level.id()) || !valid_host(wall) {
+                continue;
+            }
+            let u = unit(wall.direction());
+            let delta = sub(p, wall.point(c"a"));
+            let x = dot(delta, u);
+            let len = length(wall.direction());
+            if x <= 0. || x >= len || len < 2. {
+                continue;
+            }
+            let h = wall.num(c"thickness") * 0.5;
+            let d = cross(u, delta);
+            let gap = fabs(d) - h;
+            if gap > best.distance {
+                continue;
+            }
+            let x = clamp(round(x), 1., len - 1.);
+            let n = mul(perp(u), if d < 0. { -1. } else { 1. });
+            let point = add(wall.along(x), mul(n, h));
+            let room = self.faces.room_at(add(point, mul(n, 6.)));
+            let exterior = room < 0
+                || matches!(
+                    self.profiles().kind(self.tag(room)).to_bytes(),
+                    b"exterior" | b"porch"
+                );
+            best = Mount {
+                wall,
+                point,
+                n,
+                distance: gap,
+                x,
+                room,
+                exterior,
+                ..Mount::default()
+            };
+        }
+        best
+    }
+
+    fn counter_at(self, m: Mount<'_>) -> PlanRef<'a> {
+        self.objects()
+            .find(|&o| {
+                if !matches!(
+                    fixture_kind(self.lib, o),
+                    Some(Fixture::Base | Fixture::Sink)
+                ) {
+                    return false;
+                }
+                let c = cabinet_dimensions(self.lookup(), o);
+                let r = sub(m.point, sub(c.center, mul(c.d, c.depth * 0.5)));
+                dot(c.d, m.n) > 0.9 && fabs(dot(r, c.d)) <= 4. && fabs(dot(r, c.u)) <= c.width * 0.5
+            })
+            .unwrap_or_default()
+    }
+
+    fn cabinet_side(self, p: V) -> Mount<'a> {
+        let mut best = Mount {
+            distance: 8.,
+            ..Mount::default()
+        };
+        for cab in self
+            .objects()
+            .filter(|&o| !cabinet_spec(self.lib, o).is_null())
         {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-                setnum(o, fields[i as usize], num(it, fields[i as usize]));
-                i += 1;
+            let c = cabinet_dimensions(self.lookup(), cab);
+            for (n, width, depth) in [
+                (c.u, c.depth, c.width),
+                (mul(c.u, -1.), c.depth, c.width),
+                (mul(c.d, -1.), c.width, c.depth),
+            ] {
+                let u = perp(n);
+                let half = width * 0.5;
+                let mid = add(c.center, mul(n, depth * 0.5));
+                let d = sub(p, mid);
+                let out = dot(d, n);
+                if out < -1. || out > best.distance || fabs(dot(d, u)) > half || half < 3. {
+                    continue;
+                }
+                let point = add(mid, mul(u, clamp(dot(d, u), 3. - half, half - 3.)));
+                let probe = add(point, mul(n, 0.75));
+                if !self.mount_near(probe, 1.5).wall.is_null() {
+                    continue;
+                }
+                let blocked = self.objects().any(|other| {
+                    if other.same_node(cab) || cabinet_spec(self.lib, other).is_null() {
+                        return false;
+                    }
+                    let a = cabinet_dimensions(self.lookup(), other);
+                    fabs(dot(sub(probe, a.center), a.u)) < a.width * 0.5
+                        && fabs(dot(sub(probe, a.center), a.d)) < a.depth * 0.5
+                });
+                if !blocked {
+                    best = Mount {
+                        cab,
+                        point,
+                        n,
+                        distance: out,
+                        ..Mount::default()
+                    };
+                }
             }
         }
-        if !get(it, c"defaultProps".as_ptr().cast_mut()).is_null() {
-            put(
-                o,
-                c"props".as_ptr().cast_mut(),
-                copy(get(it, c"defaultProps".as_ptr().cast_mut())),
-            );
+        best
+    }
+
+    fn conflict(self, m: Mount<'_>, item: PlanRef<'_>, center: f64) -> bool {
+        self.drawing.field(c"openings").children().any(|o| {
+            if !o.is(c"wallId", m.wall.id())
+                || fabs(m.x - o.num(c"offset")) >= (item.num(c"width") + o.num(c"width")) * 0.5 + 1.
+            {
+                return false;
+            }
+            let h = item.num(c"height") * 0.5;
+            !o.is(c"kind", c"window")
+                || (center + h > o.num(c"sill") - 0.5
+                    && center - h < o.num(c"sill") + o.num(c"height") + 0.5)
+        })
+    }
+
+    fn drag(self, item: PlanRef<'_>, pos: V) -> Option<WallMount> {
+        if !catalog_definition(self.lib, item)
+            .field(c"electrical")
+            .is(c"mount", c"wall")
+        {
+            return None;
         }
-    } else {
-        o = new_item((*ctx).p, (*ctx).level, it, q, rotation);
+        let m = self.mount_near(pos, 36.);
+        if m.wall.is_null()
+            || self.conflict(m, item, item.num(c"elevation") + item.num(c"height") * 0.5)
+        {
+            return None;
+        }
+        Some(WallMount::read(item, m.wall, m.side(), m.x))
     }
-    if !slot.is_null() {
-        device_defaults((*ctx).p, o, slot);
-    }
-    return o;
-}
 
-unsafe fn ceiling_height(ctx: *mut Context, q: V) -> f64 {
-    let i: i32 = room_at((*ctx).faces, q);
-    let h: f64 = num((*ctx).level, c"height".as_ptr().cast_mut());
-    if i < 0 {
-        return h;
-    }
-    let tag: *mut Json = (*(*(*ctx).faces).room.offset(i as isize)).tag;
-    let c: *mut Json = get(tag, c"ceiling".as_ptr().cast_mut());
-    if (is(
-        c,
-        c"type".as_ptr().cast_mut(),
-        c"vaulted".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (is(
-            c,
-            c"type".as_ptr().cast_mut(),
-            c"cathedral".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        let mut floor_z: f64 = 0.0f64;
-        let top: f64 = ceiling_at(
-            scene_library(),
-            (*ctx).p,
-            (*ctx).level,
-            (*ctx).faces,
-            q,
-            &raw mut floor_z,
-        );
-        return top - floor_z;
-    }
-    return room_low_ceiling((*ctx).faces, i, h) - room_floor_offset(tag);
-}
-
-unsafe fn placed_free(
-    ctx: *mut Context,
-    it: *mut Json,
-    slot: *mut i8,
-    q: V,
-    rotation: f64,
-    preview: bool,
-) -> *mut Json {
-    let o: *mut Json = place(ctx, it, slot, q, rotation, preview);
-    if !o.is_null()
-        && (is(
-            it,
-            c"mount".as_ptr().cast_mut(),
-            c"ceiling".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        setnum(
-            o,
-            c"elevation".as_ptr().cast_mut(),
-            fmax(
-                0.0f64,
-                ceiling_height(ctx, q) - num(o, c"height".as_ptr().cast_mut()),
-            ),
-        );
-    }
-    if !o.is_null()
-        && (is(
-            it,
-            c"id".as_ptr().cast_mut(),
-            c"el-added-light".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        setnum(
-            o,
-            c"elevation".as_ptr().cast_mut(),
-            fmax(
-                0.0f64,
-                fmax(12.0f64, ceiling_height(ctx, q) - 12.0f64)
-                    - num(o, c"height".as_ptr().cast_mut()) * 0.5f64,
-            ),
-        );
-    }
-    return o;
-}
-
-unsafe fn placed_on(
-    ctx: *mut Context,
-    it: *mut Json,
-    slot: *mut i8,
-    m: Mount,
-    center: f64,
-    preview: bool,
-) -> *mut Json {
-    if it.is_null() || (!m.w.is_null() && (conflict(ctx, m, it, center) as i32) != 0) {
-        return null_mut::<Json>();
-    }
-    let pos: V = add(
-        m.point,
-        mul(m.n, num(it, c"depth".as_ptr().cast_mut()) * 0.5f64),
-    );
-    let o: *mut Json = place(ctx, it, slot, pos, atan2(-m.n.x, m.n.y), preview);
-    if o.is_null() {
-        return null_mut::<Json>();
-    }
-    if !m.w.is_null() {
-        attach_device(
-            o,
-            m.w,
-            ((if cross(vec(m.w), m.n) < 0.0f64 {
-                (-1i32)
-            } else {
-                1
-            }) as f64),
-            m.x,
-        );
-    }
-    setnum(
-        o,
-        c"elevation".as_ptr().cast_mut(),
-        fmax(
-            0.0f64,
-            center - num(o, c"height".as_ptr().cast_mut()) * 0.5f64,
-        ),
-    );
-    return o;
-}
-
-unsafe fn place_device(
-    p: *mut Json,
-    level: *mut Json,
-    faces: *mut Faces,
-    q: V,
-    cmd: i32,
-    mut item: *mut Json,
-    preview: bool,
-    hit: *mut PaintHit,
-) -> *mut Json {
-    if faces.is_null() || level.is_null() {
-        return null_mut::<Json>();
-    }
-    let cfg: *mut Json = get(settings(p), c"electrical".as_ptr().cast_mut());
-    let mut ctx: Context = Context {
-        p: p,
-        level: level,
-        cfg: cfg,
-        faces: faces,
-        before: 0,
-        ..Default::default()
-    };
-    let use_: bool = option(cfg, c"useDefaultHeights".as_ptr().cast_mut(), true);
-    let specific: bool = cmd < EL_OUTLET || cmd > EL_ADD_LIGHT;
-    if cmd == EL_ADD_LIGHT
-        || ((specific as i32) != 0
-            && !is(
-                item,
-                c"mount".as_ptr().cast_mut(),
-                c"wall".as_ptr().cast_mut(),
-            ))
-    {
-        return placed_free(
-            &raw mut ctx,
-            item,
-            null_mut::<i8>(),
-            q,
-            app().placement_angle.get(),
-            preview,
-        );
-    }
-    let mut m: Mount = mount_near(
-        &raw mut ctx,
-        q,
-        (if !hit.is_null() {
-            6
+    fn place(
+        self,
+        item: PlanRef<'_>,
+        slot: Option<&CStr>,
+        pos: V,
+        rotation: f64,
+        preview: bool,
+    ) -> Option<json::Owned> {
+        if item.is_null()
+            || self.level.is_null()
+            || self.drawing.field(c"layerLocks").flag(item.text(c"layer"))
+        {
+            return None;
+        }
+        let mut draft = if preview {
+            // Electrical previews use the catalog elevation even on a wall.
+            let mut draft = json::Owned::empty_object();
+            let mut row = draft.edit();
+            row.set_text(c"catalogId", item.id());
+            row.set_text(c"levelId", self.level.id());
+            row.set_xy(pos);
+            row.set_number(c"rotation", rotation);
+            for key in [c"width", c"depth", c"height", c"elevation"] {
+                row.set_number(key, item.num(key));
+            }
+            if let Some(props) = item.field(c"defaultProps").duplicate() {
+                row.replace(c"props", props);
+            }
+            draft
         } else {
-            (if cmd == EL_LIGHT { 8 } else { 14 })
-        }) as f64,
-    );
-    let mut slot: *mut i8 = null_mut::<i8>();
-    let light: bool = cmd == EL_LIGHT;
-    let sw: bool = cmd == EL_SWITCH;
-    if m.w.is_null() && !light && !specific {
-        m = cabinet_side(&raw mut ctx, q);
+            catalog_object(self.drawing, self.level, item, pos, rotation, false)?
+        };
+        if let Some(key) = slot {
+            apply_device_defaults(draft.edit(), self.cfg, key);
+        }
+        Some(draft)
     }
-    if m.w.is_null() && m.cab.is_null() {
-        if specific {
-            return placed_free(
-                &raw mut ctx,
-                item,
-                null_mut::<i8>(),
-                q,
-                app().placement_angle.get(),
-                preview,
-            );
+
+    fn ceiling(self, q: V) -> f64 {
+        let index = self.faces.room_at(q);
+        let h = self.level.num(c"height");
+        if index < 0 {
+            return h;
         }
-        if (sw as i32) != 0 || !hit.is_null() {
-            return null_mut::<Json>();
+        let tag = self.tag(index);
+        let spec = tag.field(c"ceiling");
+        if spec.is(c"type", c"vaulted") || spec.is(c"type", c"cathedral") {
+            return room_heights(self.lookup(), self.level, self.faces, q).clearance();
         }
-        let room: i32 = room_at(faces, q);
-        let u: i32 = (if room < 0 {
-            SKIP_SPACE
-        } else {
-            usage(p, (*(*faces).room.offset(room as isize)).tag)
-        });
-        let outside_room: bool = (room < 0
-            || strcmp(
-                room_kind(
-                    scene_library(),
-                    p,
-                    (*(*faces).room.offset(room as isize)).tag,
-                ),
-                c"exterior".as_ptr().cast_mut(),
-            ) == 0);
-        if light {
-            slot = if (outside_room as i32) != 0 {
-                c"lightPath".as_ptr().cast_mut()
-            } else {
-                c"lightCeiling".as_ptr().cast_mut()
-            };
-        } else if outside_room {
-            return null_mut::<Json>();
-        } else if u == GARAGE_SPACE && cmd == EL_OUTLET {
-            return placed_free(
-                &raw mut ctx,
-                catalog(c"el-outlet-ceiling".as_ptr().cast_mut()),
-                null_mut::<i8>(),
-                q,
-                app().placement_angle.get(),
-                preview,
-            );
-        } else {
-            slot = c"outletFloor".as_ptr().cast_mut();
-        }
-        return placed_free(
-            &raw mut ctx,
-            electrical_slot(p, slot),
-            slot,
-            q,
-            app().placement_angle.get(),
-            preview,
-        );
+        low_ceiling(self.drawing, self.faces, index, h) - floor_adjustment(tag)
     }
-    let cab: *mut Json = if !m.w.is_null() {
-        counter_at(&raw mut ctx, m)
-    } else {
-        null_mut::<Json>()
-    };
-    let u: i32 = if !m.w.is_null() && m.room >= 0 {
-        usage(p, (*(*faces).room.offset(m.room as isize)).tag)
-    } else {
-        GENERAL_SPACE
-    };
-    let counter: bool = !cab.is_null() && fixture_kind(cab) != SINK_UNIT;
-    if !specific {
-        if sw {
-            slot = if (m.exterior as i32) != 0 {
-                c"switchExterior".as_ptr().cast_mut()
-            } else {
-                c"switch".as_ptr().cast_mut()
-            };
+
+    fn offset(self, q: V) -> f64 {
+        let index = self.faces.room_at(q);
+        if index < 0 {
+            return 0.;
+        }
+        room_base_offset(self.lib, self.drawing, self.level, self.tag(index))
+    }
+
+    fn free(
+        self,
+        item: PlanRef<'_>,
+        slot: Option<&CStr>,
+        q: V,
+        rotation: f64,
+        preview: bool,
+    ) -> Option<json::Owned> {
+        let mut draft = self.place(item, slot, q, rotation, preview)?;
+        let height = draft.view().num(c"height");
+        if item.is(c"id", c"el-added-light") {
+            draft.edit().set_number(
+                c"elevation",
+                fmax(0., fmax(12., self.ceiling(q) - 12.) - height * 0.5),
+            );
+        } else if item.is(c"mount", c"ceiling") {
+            draft
+                .edit()
+                .set_number(c"elevation", fmax(0., self.ceiling(q) - height));
+        }
+        Some(draft)
+    }
+
+    fn mounted(
+        self,
+        item: PlanRef<'_>,
+        slot: Option<&CStr>,
+        m: Mount<'_>,
+        center: f64,
+        preview: bool,
+    ) -> Option<json::Owned> {
+        if item.is_null() || (!m.wall.is_null() && self.conflict(m, item, center)) {
+            return None;
+        }
+        let pos = add(m.point, mul(m.n, item.num(c"depth") * 0.5));
+        let mut draft = self.place(item, slot, pos, atan2(-m.n.x, m.n.y), preview)?;
+        if !m.wall.is_null() {
+            mount_device(draft.edit(), m.wall, m.side(), m.x);
+        }
+        let h = draft.view().num(c"height") * 0.5;
+        draft.edit().set_number(c"elevation", fmax(0., center - h));
+        Some(draft)
+    }
+
+    fn device(
+        self,
+        q: V,
+        cmd: i32,
+        item: PlanRef<'_>,
+        preview: bool,
+        hit: Option<f64>,
+    ) -> Option<json::Owned> {
+        let specific = !(EL_OUTLET..=EL_ADD_LIGHT).contains(&cmd);
+        if cmd == EL_ADD_LIGHT || (specific && !item.is(c"mount", c"wall")) {
+            return self.free(item, None, q, self.rotation, preview);
+        }
+        let light = cmd == EL_LIGHT;
+        let switch = cmd == EL_SWITCH;
+        let radius = if hit.is_some() {
+            6.
         } else if light {
-            slot = if (m.exterior as i32) != 0 {
-                c"lightExterior".as_ptr().cast_mut()
-            } else {
-                c"lightWall".as_ptr().cast_mut()
-            };
-        } else if cmd == EL_220 {
-            slot = c"outlet220".as_ptr().cast_mut();
-        } else if m.exterior {
-            slot = c"outletExterior".as_ptr().cast_mut();
+            8.
         } else {
-            slot = if (counter as i32) != 0 || cmd == EL_GFCI || (wet(u) as i32) != 0 {
-                c"outletGfci".as_ptr().cast_mut()
-            } else {
-                c"outlet110".as_ptr().cast_mut()
-            };
+            14.
+        };
+        let mut m = self.mount_near(q, radius);
+        if m.wall.is_null() && !light && !specific {
+            m = self.cabinet_side(q);
         }
-        item = electrical_slot(p, slot);
-    }
-    if item.is_null() {
-        return null_mut::<Json>();
-    }
-    let h: f64 = num(item, c"height".as_ptr().cast_mut()) * 0.5f64;
-    let mut center: f64 = number(
-        get(item, c"electrical".as_ptr().cast_mut()),
-        c"center".as_ptr().cast_mut(),
-        num(item, c"elevation".as_ptr().cast_mut()) + h,
-    );
-    let click: f64 = if !hit.is_null() {
-        ((*hit).elevation
-            - num(level, c"elevation".as_ptr().cast_mut())
-            - room_offset(p, level, faces, q))
-    } else {
-        0.0f64
-    };
-    if !m.cab.is_null() {
-        let z: f64 = num(m.cab, c"elevation".as_ptr().cast_mut());
-        let lo: f64 = z + h + 0.5f64;
-        let hi: f64 = (z + num(m.cab, c"height".as_ptr().cast_mut())) - h - 0.5f64;
-        center = z
-            + (if (use_ as i32) != 0 {
-                number(cfg, c"cabinetSide".as_ptr().cast_mut(), 32.0f64)
+        if m.wall.is_null() && m.cab.is_null() {
+            if specific {
+                return self.free(item, None, q, self.rotation, preview);
+            }
+            if switch || hit.is_some() {
+                return None;
+            }
+            let room = self.faces.room_at(q);
+            let outside = room < 0 || self.profiles().kind(self.tag(room)) == c"exterior";
+            let key = if light {
+                if outside {
+                    c"lightPath"
+                } else {
+                    c"lightCeiling"
+                }
+            } else if outside {
+                return None;
+            } else if cmd == EL_OUTLET && usage(self.profiles(), self.tag(room)) == Space::Garage {
+                return self.free(
+                    self.catalog(c"el-outlet-ceiling"),
+                    None,
+                    q,
+                    self.rotation,
+                    preview,
+                );
+            } else {
+                c"outletFloor"
+            };
+            return self.free(self.slot(key), Some(key), q, self.rotation, preview);
+        }
+        let cab = if m.wall.is_null() {
+            PlanRef::empty()
+        } else {
+            self.counter_at(m)
+        };
+        let space = if !m.wall.is_null() && m.room >= 0 {
+            usage(self.profiles(), self.tag(m.room))
+        } else {
+            Space::General
+        };
+        let counter = !cab.is_null() && fixture_kind(self.lib, cab) != Some(Fixture::Sink);
+        let slot = if specific {
+            None
+        } else {
+            Some(match cmd {
+                EL_SWITCH if m.exterior => c"switchExterior",
+                EL_SWITCH => c"switch",
+                EL_LIGHT if m.exterior => c"lightExterior",
+                EL_LIGHT => c"lightWall",
+                EL_220 => c"outlet220",
+                _ if m.exterior => c"outletExterior",
+                _ if counter || cmd == EL_GFCI || space.wet() => c"outletGfci",
+                _ => c"outlet110",
+            })
+        };
+        let item = slot.map_or(item, |key| self.slot(key));
+        if item.is_null() {
+            return None;
+        }
+        let h = item.num(c"height") * 0.5;
+        let mut center = item
+            .field(c"electrical")
+            .number(c"center", item.num(c"elevation") + h);
+        let click = hit.map(|z| z - self.level.num(c"elevation") - self.offset(q));
+        let defaults = self.cfg.option(c"useDefaultHeights", true);
+        if !m.cab.is_null() {
+            let z = m.cab.num(c"elevation");
+            let lo = z + h + 0.5;
+            let hi = z + m.cab.num(c"height") - h - 0.5;
+            center = z + if defaults {
+                self.cfg.number(c"cabinetSide", 32.)
             } else {
                 center
-            });
-        if !hit.is_null() && fabs(click - center) > 8.0f64 {
-            center = click;
-        }
-        center = if hi < lo {
-            ((hi + lo) * 0.5f64)
+            };
+            if let Some(height) = click.filter(|&height| fabs(height - center) > 8.) {
+                center = height;
+            }
+            center = if hi < lo {
+                (hi + lo) * 0.5
+            } else {
+                clamp(center, lo, hi)
+            };
         } else {
-            clamp(center, lo, hi)
-        };
-    } else if !specific && !light && (use_ as i32) != 0 {
-        if counter {
-            let c: Cabinet = cabinet(p, cab);
-            center =
-                c.z + c.height + c.thick + number(cfg, c"aboveCabinet".as_ptr().cast_mut(), 6.0f64);
-        } else if sw {
-            center = number(cfg, c"switchHeight".as_ptr().cast_mut(), 48.0f64);
-        } else if u == GARAGE_SPACE && cmd == EL_OUTLET {
-            center = number(cfg, c"garageHeight".as_ptr().cast_mut(), 48.0f64);
-        } else {
-            center = number(cfg, c"outletHeight".as_ptr().cast_mut(), 14.0f64);
+            if !specific && !light && defaults {
+                center = if counter {
+                    let c = cabinet_dimensions(self.lookup(), cab);
+                    c.z + c.height + c.thick + self.cfg.number(c"aboveCabinet", 6.)
+                } else if switch {
+                    self.cfg.number(c"switchHeight", 48.)
+                } else if space == Space::Garage && cmd == EL_OUTLET {
+                    self.cfg.number(c"garageHeight", 48.)
+                } else {
+                    self.cfg.number(c"outletHeight", 14.)
+                };
+            }
+            if let Some(height) = click.filter(|&height| fabs(height - center) > 8.) {
+                center = fmax(h + 0.5, height);
+            }
         }
+        self.mounted(item, slot, m, center, preview)
     }
-    if m.cab.is_null() && !hit.is_null() && fabs(click - center) > 8.0f64 {
-        center = fmax(h + 0.5f64, click);
-    }
-    return placed_on(&raw mut ctx, item, slot, m, center, preview);
 }
 
+fn surface_device(
+    lib: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    hit: &PaintHit,
+    cmd: i32,
+    rotation: f64,
+) -> Option<json::Owned> {
+    if !(EL_OUTLET..=EL_ADD_LIGHT).contains(&cmd) {
+        return None;
+    }
+    let levels = drawing.field(c"levels");
+    let mut level = levels.resolve_child(hit.level);
+    if level.is_null() {
+        return None;
+    }
+    let ceiling = hit.normal.y < -0.6;
+    let floor = hit.normal.y > 0.6;
+    if ceiling || floor {
+        let mut best = f64::NEG_INFINITY;
+        let top = hit.elevation + if ceiling { -1. } else { 1. };
+        for l in levels.children() {
+            let z = l.num(c"elevation");
+            if z > best && z <= top {
+                best = z;
+                level = l;
+            }
+        }
+    }
+    let graph = DetectedFaces::new(drawing, level.id());
+    let site = DeviceSite::new(lib, drawing, level, FaceView::detected(&graph), rotation);
+    let n = v(hit.normal.x, hit.normal.z);
+    let q = hit.at;
+    if cmd == EL_ADD_LIGHT {
+        let q = add(q, mul(n, 12.));
+        let mut draft = site.free(site.catalog(c"el-added-light"), None, q, 0., false)?;
+        let z = hit.elevation + hit.normal.y * 12.
+            - level.num(c"elevation")
+            - site.offset(q)
+            - draft.view().num(c"height") * 0.5;
+        draft.edit().set_number(c"elevation", fmax(0., z));
+        return Some(draft);
+    }
+    if ceiling || floor {
+        let i = site.faces.room_at(q);
+        let inside = i >= 0 && site.profiles().kind(site.tag(i)) != c"exterior";
+        let key = if cmd == EL_LIGHT {
+            if inside {
+                c"lightCeiling"
+            } else {
+                c"lightPath"
+            }
+        } else if cmd == EL_OUTLET && ceiling {
+            return site.free(site.catalog(c"el-outlet-ceiling"), None, q, 0., false);
+        } else if floor && inside && cmd != EL_SWITCH {
+            c"outletFloor"
+        } else {
+            return None;
+        };
+        return site.free(site.slot(key), Some(key), q, 0., false);
+    }
+    site.device(
+        add(q, mul(unit(n), 2.)),
+        cmd,
+        PlanRef::empty(),
+        false,
+        Some(hit.elevation),
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Barrier {
+    Glazing,
+    Doorway,
+    Obstacle,
+    Fixture(Fixture),
+}
+
+#[derive(Clone, Copy)]
+struct Mark<'a> {
+    lo: f64,
+    hi: f64,
+    z: f64,
+    kind: Barrier,
+    source: PlanRef<'a>,
+}
+
+struct Edge<'a> {
+    wall: PlanRef<'a>,
+    a: V,
+    u: V,
+    n: V,
+    len: f64,
+    marks: Vec<Mark<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct Piece {
+    edge: usize,
+    lo: f64,
+    hi: f64,
+}
+
+impl Piece {
+    fn connects(self, next: Self, edges: &[Edge<'_>]) -> bool {
+        self.hi >= edges[self.edge].len - 0.5
+            && next.lo <= 0.5
+            && next.edge == (self.edge + 1) % edges.len()
+    }
+}
+
+impl<'a> Edge<'a> {
+    fn new(wall: PlanRef<'a>, a: V, b: V) -> Self {
+        let u = unit(sub(b, a));
+        Self {
+            wall,
+            a,
+            u,
+            n: perp(u),
+            len: dist(a, b),
+            marks: Vec::new(),
+        }
+    }
+
+    fn mark(&mut self, lo: f64, hi: f64, z: f64, kind: Barrier, source: PlanRef<'a>) {
+        if hi < 0. || lo > self.len || hi - lo < 0.01 || self.marks.len() >= 32768 {
+            return;
+        }
+        self.marks.push(Mark {
+            lo,
+            hi,
+            z,
+            kind,
+            source,
+        });
+    }
+
+    fn position(&self, s: f64) -> V {
+        add(self.a, mul(self.u, s))
+    }
+
+    fn obstacles(&mut self, site: DeviceSite<'a>, span: &Stretch) {
+        let lo = dist(self.wall.point(c"a"), span.a);
+        let hi = dist(self.wall.point(c"a"), span.b);
+        for o in site.drawing.field(c"openings").children() {
+            let off = o.num(c"offset");
+            if !o.is(c"wallId", self.wall.id()) || off < lo - 0.5 || off > hi + 0.5 {
+                continue;
+            }
+            let center = dot(sub(self.wall.along(off), self.a), self.u);
+            let half = o.num(c"width") * 0.5;
+            let sill = o.num(c"sill");
+            let kind = if !o.is(c"kind", c"window") {
+                Barrier::Doorway
+            } else if sill < 18. {
+                Barrier::Obstacle
+            } else {
+                Barrier::Glazing
+            };
+            self.mark(center - half, center + half, sill, kind, o);
+        }
+        for o in site.objects() {
+            let Some(kind) = fixture_kind(site.lib, o) else {
+                continue;
+            };
+            let c = cabinet_dimensions(site.lookup(), o);
+            let d = sub(c.center, self.a);
+            let offset = dot(d, self.n);
+            let x = dot(c.u, self.n);
+            if fabs(x) >= 0.95 {
+                let side = sub(d, mul(c.u, if x > 0. { 1. } else { -1. } * c.width * 0.5));
+                if (-1. ..=4.).contains(&dot(side, self.n)) {
+                    let mid = dot(side, self.u);
+                    self.mark(
+                        mid - c.depth * 0.5,
+                        mid + c.depth * 0.5,
+                        0.,
+                        Barrier::Obstacle,
+                        o,
+                    );
+                }
+            }
+            if fabs(dot(c.u, self.u)) < 0.95
+                || dot(c.d, self.n) < 0.9
+                || fabs(offset - dot(c.d, self.n) * c.depth * 0.5) > 4.
+            {
+                continue;
+            }
+            let mid = dot(d, self.u) - dot(c.d, self.u) * c.depth * 0.5;
+            let x0 = fmax(0., mid - c.width * 0.5);
+            let x1 = fmin(self.len, mid + c.width * 0.5);
+            if x1 - x0 >= 1. {
+                self.mark(x0, x1, c.z + c.height + c.thick, Barrier::Fixture(kind), o);
+            }
+        }
+        crt_sort(&mut self.marks, |a, b| compare_measure(a.lo, b.lo));
+    }
+
+    fn usable(&self, edge: usize, pieces: &mut Vec<Piece>) {
+        let mut append = |lo: f64, hi: f64| {
+            if hi - lo > 0.5 && pieces.len() < 65536 {
+                pieces.push(Piece { edge, lo, hi });
+            }
+        };
+        let mut start = 0.;
+        for m in &self.marks {
+            if m.kind == Barrier::Glazing {
+                continue;
+            }
+            append(start, fmin(m.lo, self.len));
+            start = fmax(start, m.hi);
+        }
+        append(start, self.len);
+    }
+
+    fn clear_glass(&self, mut s: f64, mut height: f64, lo: f64, hi: f64) -> (f64, f64) {
+        for m in &self.marks {
+            if m.kind != Barrier::Glazing || m.z >= height + 3.5 || s < m.lo - 3.5 || s > m.hi + 3.5
+            {
+                continue;
+            }
+            let a = m.lo - 4.5;
+            let b = m.hi + 4.5;
+            if a >= lo && a <= hi && (b > hi || fabs(a - s) <= fabs(b - s)) {
+                s = a;
+            } else if b <= hi && b >= lo {
+                s = b;
+            } else {
+                height = fmax(8.5, m.z - 4.5);
+            }
+        }
+        (s, height)
+    }
+}
+
+/// The batch is detached. Connections use indexes into the batch, never
+/// addresses that might be invalidated as either collection grows.
+#[derive(Default)]
+struct DeviceBatch {
+    items: Vec<json::Owned>,
+    wires: Vec<(usize, usize)>,
+}
+
+impl DeviceBatch {
+    fn full(&self) -> bool {
+        self.items.len() >= 4096
+    }
+
+    fn push(&mut self, draft: Option<json::Owned>) -> Option<usize> {
+        if self.full() {
+            return None;
+        }
+        let index = self.items.len();
+        self.items.push(draft?);
+        Some(index)
+    }
+
+    fn install(self, lib: PlanRef<'_>, mut drawing: PlanEdit<'_>) -> i32 {
+        if self.items.is_empty() {
+            return 0;
+        }
+        drawing.default_array(c"objects");
+        let mut objects = drawing.field(c"objects");
+        let before = objects.view().count();
+        let mut added = 0;
+        for draft in self.items {
+            if !objects.append_owned(draft) {
+                break;
+            }
+            added += 1;
+        }
+        for (a, b) in self.wires {
+            if a < added && b < added {
+                add_connection(
+                    lib,
+                    drawing.reborrow(),
+                    before + a as i32,
+                    before + b as i32,
+                );
+            }
+        }
+        added as i32
+    }
+}
+
+impl<'a> DeviceSite<'a> {
+    fn perimeter(self, index: i32) -> Option<(Vec<Edge<'a>>, Vec<Piece>)> {
+        let corners = self.faces.corners(index);
+        let sides = self.faces.boundary_edges(index);
+        if corners.len() < 3 || corners.len() != sides.len() {
+            return None;
+        }
+        let first = corners
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                compare_measure(round(a.x * 100.), round(b.x * 100.))
+                    .then_with(|| compare_measure(a.y, b.y))
+            })?
+            .0;
+        let mut edges = Vec::with_capacity(corners.len());
+        let mut pieces = Vec::new();
+        let walls = self.drawing.field(c"walls");
+        for k in 0..corners.len() {
+            let i = (first + k) % corners.len();
+            let span = self.faces.directed(sides[i])?.0;
+            let wall = walls.resolve_child(span.wall);
+            if wall.is_null() {
+                return None;
+            }
+            let mut edge = Edge::new(wall, corners[i], corners[(i + 1) % corners.len()]);
+            if valid_host(wall) && edge.len >= 0.01 {
+                edge.obstacles(self, span);
+                edge.usable(k, &mut pieces);
+            }
+            edges.push(edge);
+        }
+        Some((edges, pieces))
+    }
+
+    fn existing_light(self, batch: &DeviceBatch, pos: V) -> bool {
+        self.objects()
+            .chain(batch.items.iter().map(|o| o.view()))
+            .any(|o| {
+                dist(o.xy(), pos) < 18.
+                    && catalog_definition(self.lib, o).is(c"mount", c"ceiling")
+                    && provides_light(self.lib, o)
+            })
+    }
+
+    fn existing_outlet(self, pos: V, n: V) -> bool {
+        self.objects().any(|o| {
+            if !catalog_definition(self.lib, o)
+                .field(c"electrical")
+                .is(c"kind", c"outlet")
+            {
+                return false;
+            }
+            let f = rotate(v(0., 1.), o.num(c"rotation"));
+            dot(n, f) > 0.5 && dist(pos, sub(o.xy(), mul(f, o.num(c"depth") * 0.5))) < 24.
+        })
+    }
+
+    fn station(
+        self,
+        batch: &mut DeviceBatch,
+        e: &Edge<'_>,
+        x: f64,
+        height: f64,
+        key: &CStr,
+    ) -> Option<usize> {
+        if batch.full() {
+            return None;
+        }
+        let point = e.position(x);
+        let slot = (!key.to_bytes().starts_with(b"el-")).then_some(key);
+        let item = if slot.is_some() {
+            self.slot(key)
+        } else {
+            self.catalog(key)
+        };
+        if item.is_null()
+            || (item.field(c"electrical").is(c"kind", c"outlet")
+                && self.existing_outlet(point, e.n))
+        {
+            return None;
+        }
+        let m = Mount {
+            wall: e.wall,
+            point,
+            n: e.n,
+            x: dot(sub(point, e.wall.point(c"a")), unit(e.wall.direction())),
+            ..Mount::default()
+        };
+        batch.push(self.mounted(item, slot, m, height, false))
+    }
+
+    fn counter_spots(self, batch: &mut DeviceBatch, e: &Edge<'_>, run: Mark<'_>, space: Space) {
+        let length = run.hi - run.lo;
+        if length < 12. {
+            return;
+        }
+        let count = clamp(ceil(length / 48. - 1e-9), 1., 1024.) as i32;
+        let key = if space.wet() || space == Space::Kitchen {
+            c"outletGfci"
+        } else {
+            c"outlet110"
+        };
+        for i in 0..count {
+            let mut x = run.lo + length * (i as f64 + 0.5) / count as f64;
+            let h = run.z + self.cfg.number(c"aboveCabinet", 6.);
+            for m in &e.marks {
+                if m.kind != Barrier::Fixture(Fixture::Sink) {
+                    continue;
+                }
+                let sink = (m.lo + m.hi) * 0.5;
+                if fabs(x - sink) >= 12. {
+                    continue;
+                }
+                let left = sink - 15. >= run.lo + 3.;
+                let right = sink + 15. <= run.hi - 3.;
+                if right && (x >= sink || !left) {
+                    x = sink + 15.;
+                } else if left {
+                    x = sink - 15.;
+                }
+            }
+            let (x, h) = e.clear_glass(x, h, run.lo + 3., run.hi - 3.);
+            self.station(batch, e, x, h, key);
+        }
+    }
+
+    fn service_counter(
+        self,
+        batch: &mut DeviceBatch,
+        corners: &[V],
+        e: &Edge<'_>,
+        space: Space,
+        mut vanity: Option<&mut Vec<usize>>,
+    ) -> bool {
+        let mut any = false;
+        let mut run: Option<Mark<'_>> = None;
+        let mut finish =
+            |batch: &mut DeviceBatch, run: Mark<'_>, vanity: Option<&mut Vec<usize>>| {
+                if let Some(lights) = vanity {
+                    if run.hi - run.lo >= 18. && lights.len() < 32 {
+                        if let Some(index) =
+                            self.station(batch, e, (run.lo + run.hi) * 0.5, 80., c"el-light-vanity")
+                        {
+                            lights.push(index);
+                        }
+                    }
+                } else {
+                    self.counter_spots(batch, e, run, space);
+                    any |= run.hi - run.lo >= 12.;
+                }
+            };
+        for &m in &e.marks {
+            let Barrier::Fixture(kind) = m.kind else {
+                continue;
+            };
+            if !matches!(kind, Fixture::Base | Fixture::Sink) {
+                if vanity.is_some() {
+                    continue;
+                }
+                let (height, key) = match kind {
+                    Fixture::Fridge => (
+                        44.,
+                        if space == Space::Laundry {
+                            c"outletGfci"
+                        } else {
+                            c"outlet110"
+                        },
+                    ),
+                    Fixture::Range => (6., c"outlet220"),
+                    Fixture::Dryer => (30., c"el-outlet-dryer"),
+                    Fixture::Washer => (42., c"outletGfci"),
+                    _ => continue,
+                };
+                self.station(batch, e, (m.lo + m.hi) * 0.5, height, key);
+                continue;
+            }
+            if vanity.is_none() && kind == Fixture::Sink && !batch.full() {
+                let pos = add(
+                    e.position((m.lo + m.hi) * 0.5),
+                    mul(e.n, m.source.num(c"depth") * 0.5),
+                );
+                if contains(corners, pos) && !self.existing_light(batch, pos) {
+                    batch.push(self.free(
+                        self.slot(c"lightSink"),
+                        Some(c"lightSink"),
+                        pos,
+                        0.,
+                        false,
+                    ));
+                }
+            }
+            if let Some(current) = run.as_mut() {
+                if m.lo <= current.hi + 3. {
+                    current.hi = fmax(m.hi, current.hi);
+                    current.z = fmax(m.z, current.z);
+                    continue;
+                }
+                finish(batch, *current, vanity.as_deref_mut());
+            }
+            run = Some(m);
+        }
+        if let Some(current) = run {
+            finish(batch, current, vanity);
+        }
+        any
+    }
+
+    fn wall_outlets(
+        self,
+        batch: &mut DeviceBatch,
+        corners: &[V],
+        edges: &[Edge<'_>],
+        pieces: &mut [Piece],
+        space: Space,
+    ) {
+        if matches!(space, Space::Porch | Space::Closet | Space::Skip) {
+            return;
+        }
+        let mut counter = false;
+        for e in edges {
+            counter |= self.service_counter(batch, corners, e, space, None);
+        }
+        if pieces.is_empty() || (space == Space::Bath && counter) {
+            return;
+        }
+        let bounds = ring_bounds(corners);
+        let size = sub(bounds.hi, bounds.lo);
+        if space == Space::Hall && fmax(size.x, size.y) < 120. {
+            return;
+        }
+
+        // Start just after a gap so a continuous run can turn a corner.
+        let n = pieces.len();
+        if let Some(i) = (0..n).find(|&i| !pieces[i].connects(pieces[(i + 1) % n], edges)) {
+            pieces.rotate_left((i + 1) % n);
+        }
+        let mut runs = Vec::new();
+        let mut start = 0;
+        let mut length = 0.;
+        for (i, p) in pieces.iter().enumerate() {
+            length += p.hi - p.lo;
+            if i + 1 == n || !p.connects(pieces[i + 1], edges) {
+                runs.push((&pieces[start..=i], length));
+                start = i + 1;
+                length = 0.;
+            }
+        }
+        let one = matches!(space, Space::Hall | Space::Bath);
+        let best = if one {
+            runs.iter().map(|(_, length)| *length).fold(0., fmax)
+        } else {
+            0.
+        };
+        for (run, length) in runs {
+            if length < best || length < if space == Space::Bath { 12. } else { 24. } {
+                continue;
+            }
+            let count = if one {
+                1
+            } else {
+                clamp(ceil(length / 144. - 1e-9), 1., 2048.) as i32
+            };
+            let mut at = 0.;
+            let mut j = 0;
+            for k in 0..count {
+                if batch.full() {
+                    return;
+                }
+                let d = length * (k as f64 + 0.5) / count as f64;
+                while j + 1 < run.len() && d > at + run[j].hi - run[j].lo + 1e-9 {
+                    at += run[j].hi - run[j].lo;
+                    j += 1;
+                }
+                let p = run[j];
+                let e = &edges[p.edge];
+                let lo = if p.lo < 0.5 { 6. } else { p.lo };
+                let hi = if p.hi > e.len - 0.5 { e.len - 6. } else { p.hi };
+                let x = if hi < lo {
+                    (p.lo + p.hi) * 0.5
+                } else {
+                    clamp(p.lo + d - at, lo, hi)
+                };
+                let h = match space {
+                    Space::Bath => 36. + self.cfg.number(c"aboveCabinet", 6.),
+                    Space::Garage => self.cfg.number(c"garageHeight", 48.),
+                    _ => self.cfg.number(c"outletHeight", 14.),
+                };
+                let (x, h) = e.clear_glass(x, h, p.lo + 3., p.hi - 3.);
+                self.station(
+                    batch,
+                    e,
+                    x,
+                    h,
+                    if space.wet() {
+                        c"outletGfci"
+                    } else {
+                        c"outlet110"
+                    },
+                );
+            }
+            if one {
+                break;
+            }
+        }
+    }
+
+    fn avoid_label(self, index: i32, label: V, point: V, radius: f64) -> V {
+        let tag = self.tag(index);
+        if tag.is_null()
+            || !layer_visible(self.drawing, c"room-labels", false)
+            || !tag.field(c"labelOptions").option(c"show", true)
+        {
+            return point;
+        }
+        let spec = tag.field(c"labelSpec");
+        let label = if spec.flag(c"absolute") {
+            spec.xy()
+        } else {
+            add(label, spec.xy())
+        };
+        let size = spec.number(
+            c"size",
+            self.drawing
+                .settings()
+                .field(c"roomLabels")
+                .number(c"size", 9.),
+        );
+        let w = size
+            * fmax(
+                4.,
+                self.profiles().room_name(tag).to_bytes().len() as f64 * 0.28,
+            );
+        let h = size * 1.4;
+        if fabs(point.x - label.x) > w + radius || fabs(point.y - label.y) > h + radius {
+            return point;
+        }
+        let corners = self.faces.corners(index);
+        let span = ring_dimensions(corners);
+        for i in 0..4 {
+            let mut q = point;
+            let sign = if i & 1 != 0 { -1. } else { 1. };
+            if (span.x > span.y) == (i < 2) {
+                q.x = round(label.x + sign * (w + radius + 3.));
+            } else {
+                q.y = round(label.y + sign * (h + radius + 3.));
+            }
+            if contains(corners, q) && edge_distance(corners, q) >= radius + 12. {
+                return q;
+            }
+        }
+        point
+    }
+
+    fn ceiling_lights(
+        self,
+        batch: &mut DeviceBatch,
+        index: i32,
+        room: &Room,
+        space: Space,
+    ) -> Vec<usize> {
+        let mut spots = Vec::new();
+        let key = match space {
+            Space::Kitchen => {
+                let corners = self.faces.corners(index);
+                let b = ring_bounds(corners);
+                let size = sub(b.hi, b.lo);
+                let mut spacing = clamp(self.ceiling(room.label) * 0.65, 48., 84.);
+                let (mut nx, mut ny) = (1, 1);
+                for _ in 0..200 {
+                    nx = clamp(round(size.x / spacing), 1., 1000.) as i32;
+                    ny = clamp(round(size.y / spacing), 1., 1000.) as i32;
+                    if nx * ny <= 16 {
+                        break;
+                    }
+                    spacing *= 1.1;
+                }
+                'grid: for i in 0..nx {
+                    for j in 0..ny {
+                        let q = v(
+                            round(b.lo.x + size.x * (i as f64 + 0.5) / nx as f64),
+                            round(b.lo.y + size.y * (j as f64 + 0.5) / ny as f64),
+                        );
+                        if contains(corners, q) && edge_distance(corners, q) >= 16. {
+                            spots.push(q);
+                            if spots.len() == 16 {
+                                break 'grid;
+                            }
+                        }
+                    }
+                }
+                c"el-light-recessed-6"
+            }
+            Space::Dining => c"el-light-chandelier",
+            Space::Bed if room.area >= 14400. => c"el-fan-light",
+            Space::Living if room.area >= 21600. => c"el-fan-light",
+            Space::Garage => c"el-light-panel",
+            _ => c"el-light-flush",
+        };
+        let item = self.catalog(key);
+        if spots.is_empty() {
+            spots.push(v(round(room.label.x), round(room.label.y)));
+        }
+        let size = fmax(item.num(c"width"), item.num(c"depth"));
+        if let [spot] = spots.as_mut_slice() {
+            if size < 24. {
+                *spot = self.avoid_label(index, room.label, *spot, size * 0.5 + 4.);
+            }
+        }
+        let mut loads = Vec::new();
+        for spot in spots {
+            if batch.full() {
+                break;
+            }
+            if let Some(i) = batch.push(self.free(item, None, spot, 0., false)) {
+                loads.push(i);
+            }
+        }
+        loads
+    }
+
+    fn room_lights(
+        self,
+        batch: &mut DeviceBatch,
+        index: i32,
+        room: &Room,
+        edges: &[Edge<'_>],
+        space: Space,
+    ) {
+        let corners = self.faces.corners(index);
+        let mut has_switch = false;
+        for o in self.objects().filter(|o| contains(corners, o.xy())) {
+            let item = catalog_definition(self.lib, o);
+            if provides_light(self.lib, o) && item.is(c"mount", c"ceiling") {
+                return;
+            }
+            has_switch |= item.field(c"electrical").is(c"kind", c"switch");
+        }
+        let mut loads = self.ceiling_lights(batch, index, room, space);
+        if space == Space::Bath {
+            for e in edges {
+                self.service_counter(batch, corners, e, space, Some(&mut loads));
+            }
+        }
+        if loads.is_empty()
+            || has_switch
+            || !self.cfg.option(c"autoSwitches", true)
+            || self.drawing.field(c"layerLocks").flag(c"electrical-wiring")
+        {
+            return;
+        }
+
+        // The two widest doorways take precedence, with actual doors first.
+        let mut doors = Vec::with_capacity(2);
+        for e in edges {
+            for d in e.marks.iter().filter(|m| m.kind == Barrier::Doorway) {
+                let rank = d.hi - d.lo
+                    + if d.source.is(c"kind", c"door") {
+                        1000000.
+                    } else {
+                        0.
+                    };
+                insert_ranked(&mut doors, 2, rank, (e, d));
+            }
+        }
+        let mut switches = Vec::new();
+        for (_, (e, d)) in doors {
+            let high = (dot(e.wall.direction(), e.u) > 0.) != d.source.flag(c"hingeAtB");
+            for end in [high, !high] {
+                let x = if end { d.hi + 6. } else { d.lo - 6. };
+                if x < 4.
+                    || x > e.len - 4.
+                    || e.marks
+                        .iter()
+                        .any(|m| m.kind != Barrier::Glazing && x > m.lo - 3. && x < m.hi + 3.)
+                {
+                    continue;
+                }
+                if let Some(i) = self.station(
+                    batch,
+                    e,
+                    x,
+                    self.cfg.number(c"switchHeight", 48.),
+                    c"switch",
+                ) {
+                    switches.push(i);
+                    break;
+                }
+            }
+        }
+        let Some(mut last) = switches.first().copied() else {
+            return;
+        };
+        let anchor = |index: usize| connection_anchor(self.lib, batch.items[index].view());
+        for i in 0..loads.len() {
+            let pos = anchor(last);
+            let mut closest = f64::INFINITY;
+            let mut best = i;
+            for (j, &load) in loads.iter().enumerate().skip(i) {
+                let d = dist(pos, anchor(load));
+                if d < closest {
+                    best = j;
+                    closest = d;
+                }
+            }
+            loads.swap(i, best);
+            batch.wires.push((last, loads[i]));
+            last = loads[i];
+        }
+        if let Some(&second) = switches.get(1) {
+            let pos = anchor(second);
+            let mut best = loads[0];
+            for &load in &loads[1..] {
+                if dist(pos, anchor(load)) < dist(pos, anchor(best)) {
+                    best = load;
+                }
+            }
+            batch.wires.push((second, best));
+        }
+    }
+
+    fn outside(self, batch: &mut DeviceBatch, direction: f64) {
+        if batch.full() {
+            return;
+        }
+        let walls = self.drawing.field(c"walls");
+        let openings = self.drawing.field(c"openings");
+        let mut score = f64::NEG_INFINITY;
+        let mut best = V::default();
+        let mut candidate = None;
+        for e in self.faces.edges() {
+            if (e.left < 0) == (e.right < 0) {
+                continue;
+            }
+            let wall = walls.resolve_child(e.wall);
+            let len = dist(e.a, e.b);
+            if wall.is_null() || !valid_host(wall) || len < 36. {
+                continue;
+            }
+            let n = mul(perp(unit(sub(e.b, e.a))), if e.left < 0 { 1. } else { -1. });
+            let facing = n.y * direction;
+            if facing < 0.5 {
+                continue;
+            }
+            let start = dist(wall.point(c"a"), e.a);
+            let mut rank = len + facing * 100.;
+            if openings
+                .children()
+                .any(|o| door_on(o, wall, start, start + len))
+            {
+                rank += 2000.;
+            }
+            let mid = mul(add(e.a, e.b), 0.5);
+            let mid = v(floor(mid.x * 100. + 0.5), floor(mid.y * 100. + 0.5));
+            rank = -floor(-rank * 100. + 0.5);
+            if rank > score
+                || (rank == score && (mid.x < best.x || (mid.x == best.x && mid.y < best.y)))
+            {
+                score = rank;
+                best = mid;
+                candidate = Some((wall, n, start, start + len));
+            }
+        }
+        let Some((wall, normal, lo, hi)) = candidate else {
+            return;
+        };
+        let length = hi - lo;
+        let margin = fmin(wall.num(c"thickness") * 0.5 + 12., length * 0.5);
+        let mut doors = Vec::with_capacity(32);
+        for o in openings.children().filter(|&o| door_on(o, wall, lo, hi)) {
+            insert_ranked(&mut doors, 32, o.num(c"width"), o.num(c"offset"));
+        }
+        let near = doors
+            .into_iter()
+            .flat_map(|(width, offset)| [offset + width * 0.5 + 18., offset - width * 0.5 - 18.]);
+        let fallback = (0..=16).map(|k| {
+            let step = if k % 2 != 0 { 1 } else { -1 } * ((k + 1) / 2);
+            (lo + hi) * 0.5 + step as f64 * length / 18.
+        });
+        for x in near.chain(fallback) {
+            if x < lo + margin || x > hi - margin {
+                continue;
+            }
+            let blocked = openings.children().any(|o| {
+                o.is(c"wallId", wall.id())
+                    && (!o.is(c"kind", c"window") || o.num(c"sill") < 20.)
+                    && fabs(x - o.num(c"offset")) < o.num(c"width") * 0.5 + 12.
+            });
+            if blocked {
+                continue;
+            }
+            let a = add(wall.point(c"a"), mul(normal, wall.num(c"thickness") * 0.5));
+            let edge = Edge {
+                wall,
+                a,
+                u: unit(wall.direction()),
+                n: normal,
+                len: length,
+                marks: Vec::new(),
+            };
+            self.station(
+                batch,
+                &edge,
+                x,
+                self.cfg.number(c"outletHeight", 14.),
+                c"outletExterior",
+            );
+            break;
+        }
+    }
+
+    fn automatic(
+        self,
+        rooms: impl IntoIterator<Item = i32>,
+        lights: bool,
+        exterior: bool,
+    ) -> DeviceBatch {
+        let mut batch = DeviceBatch::default();
+        for index in rooms {
+            if batch.full() {
+                break;
+            }
+            let Some(room) = self.faces.room(index) else {
+                continue;
+            };
+            let space = usage(self.profiles(), self.tag(index));
+            if space == Space::Skip {
+                continue;
+            }
+            let Some((edges, mut pieces)) = self.perimeter(index) else {
+                continue;
+            };
+            if lights {
+                self.room_lights(&mut batch, index, room, &edges, space);
+            } else {
+                self.wall_outlets(
+                    &mut batch,
+                    self.faces.corners(index),
+                    &edges,
+                    &mut pieces,
+                    space,
+                );
+            }
+        }
+        if !lights && exterior && self.level.same_node(first_site_floor(self.drawing)) {
+            self.outside(&mut batch, 1.);
+            self.outside(&mut batch, -1.);
+        }
+        batch
+    }
+}
+
+fn door_on(o: PlanRef<'_>, wall: PlanRef<'_>, lo: f64, hi: f64) -> bool {
+    o.is(c"wallId", wall.id()) && o.is(c"kind", c"door") && (lo..=hi).contains(&o.num(c"offset"))
+}
+
+fn insert_ranked<T>(list: &mut Vec<(f64, T)>, max: usize, rank: f64, item: T) {
+    let i = list.partition_point(|(stored, _)| *stored >= rank);
+    if i < max {
+        if list.len() == max {
+            list.pop();
+        }
+        list.insert(i, (rank, item));
+    }
+}
+
+fn edge_distance(corners: &[V], q: V) -> f64 {
+    corners
+        .iter()
+        .zip(corners.iter().cycle().skip(1))
+        .map(|(&a, &b)| dist(q, closest(q, a, b)))
+        .fold(f64::INFINITY, fmin)
+}
+
+/// # Safety
+/// The editor, catalog and detection graph stay live on this thread, with
+/// no intervening message dispatch. The closure cannot return a borrowed site.
+unsafe fn with_device_site<T>(read: impl for<'a> FnOnce(DeviceSite<'a>) -> T) -> T {
+    // SAFETY: read-only snapshot for one call. The level is resolved in
+    // the same drawing as the candidate walls, cabinets and openings.
+    let site = unsafe {
+        let drawing = PlanRef::from_raw(plan());
+        DeviceSite::new(
+            PlanRef::from_raw(scene_library().data),
+            drawing,
+            drawing.field(c"levels").at(app().level.get()),
+            FaceView::from_raw(app().faces.as_ptr()),
+            app().placement_angle.get(),
+        )
+    };
+    read(site)
+}
+
+/// # Safety
+/// Call with a live editor and current item on the editor thread.
+pub(crate) unsafe fn editor_device(pos: V, preview: bool) -> Option<json::Owned> {
+    let item = unsafe { PlanRef::from_raw(app().item.get()) };
+    unsafe { with_device_site(|site| site.device(pos, app().variant.get(), item, preview, None)) }
+}
+
+/// # Safety
+/// Call on the editor thread with stable room buffers and item.
+pub(crate) unsafe fn device_move(item: PlanRef<'_>, pos: V) -> Option<WallMount> {
+    unsafe { with_device_site(|site| site.drag(item, pos)) }
+}
+
+/// # Safety
+/// The device is readable and exclusively editable after the query. It
+/// may belong to the active drawing. Run on the editor thread.
+#[no_mangle]
+pub unsafe extern "C" fn drag_device(o: *mut Json, pos: V) -> bool {
+    let Some(mount) = (unsafe { device_move(PlanRef::from_raw(o), pos) }) else {
+        return false;
+    };
+    mount.apply(unsafe { PlanEdit::from_raw(o) });
+    true
+}
+
+pub(crate) fn install_device(mut drawing: PlanEdit<'_>, draft: json::Owned) -> *mut Json {
+    let Some(i) = add_object(drawing.reborrow(), draft) else {
+        return null_mut();
+    };
+    drawing.field(c"objects").at(i).as_mut_ptr()
+}
+
+/// # Safety
+/// Inputs are live or null, with a readable room graph and scene library.
+/// For placement the drawing must be editable after the site query.
+/// Previews return a detached owner. Placed devices belong to the drawing.
 #[no_mangle]
 pub unsafe extern "C" fn device_at(
     p: *mut Json,
@@ -860,1442 +1603,62 @@ pub unsafe extern "C" fn device_at(
     item: *mut Json,
     preview: bool,
 ) -> *mut Json {
-    return place_device(
-        p,
-        level,
-        faces,
-        q,
-        cmd,
-        item,
-        preview,
-        null_mut::<PaintHit>(),
-    );
-}
-
-const GLAZING: i32 = -3;
-const DOORWAY: i32 = -2;
-const OBSTACLE: i32 = -1;
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct Mark {
-    pub lo: f64,
-    pub hi: f64,
-    pub z: f64,
-    pub kind: i32,
-    pub source: *mut Json,
-}
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct Edge {
-    pub wall: *mut Json,
-    pub a: V,
-    pub u: V,
-    pub n: V,
-    pub len: f64,
-    pub mark: *mut Mark,
-    pub count: i32,
-    pub cap: i32,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Piece {
-    pub edge: i32,
-    pub lo: f64,
-    pub hi: f64,
-}
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct Pieces {
-    pub a: *mut Piece,
-    pub n: i32,
-    pub cap: i32,
-}
-unsafe fn mark(e: *mut Edge, lo: f64, hi: f64, z: f64, kind: i32, source: *mut Json) {
-    if hi < 0.0f64 || lo > (*e).len || hi - lo < 0.01f64 || (*e).count >= 32768 {
-        return;
+    if p.is_null() || level.is_null() || faces.is_null() {
+        return null_mut();
     }
-    if (*e).count == (*e).cap {
-        (*e).cap = if (*e).cap != 0 { ((*e).cap * 2) } else { 8 };
-        (*e).mark = (resize(
-            (*e).mark as *mut c_void,
-            (((*e).cap as usize) * size_of::<Mark>()),
-        ) as *mut Mark);
-    }
-    (*(*e).mark.offset({
-        let old = (*e).count;
-        (*e).count += 1;
-        old
-    } as isize)) = Mark {
-        lo: lo,
-        hi: hi,
-        z: z,
-        kind: kind,
-        source: source,
-    };
-}
-
-unsafe fn usable(pieces: *mut Pieces, index: i32, a: f64, b: f64) {
-    if b - a <= 0.5f64 || (*pieces).n >= 65536 {
-        return;
-    }
-    if (*pieces).n == (*pieces).cap {
-        (*pieces).cap = if (*pieces).cap != 0 {
-            (2 * (*pieces).cap)
-        } else {
-            16
-        };
-        (*pieces).a = (resize(
-            (*pieces).a as *mut c_void,
-            (((*pieces).cap as usize) * size_of::<Piece>()),
-        ) as *mut Piece);
-    }
-    (*(*pieces).a.offset({
-        let old = (*pieces).n;
-        (*pieces).n += 1;
-        old
-    } as isize)) = Piece {
-        edge: index,
-        lo: a,
-        hi: b,
-    };
-}
-
-unsafe fn edges_of(ctx: *mut Context, r: Room, pieces: *mut Pieces) -> *mut Edge {
-    if r.edges.is_null() || r.n < 3 {
-        return null_mut::<Edge>();
-    }
-    let edges: *mut Edge = (calloc(r.n as usize, size_of::<Edge>()) as *mut Edge);
-    if edges.is_null() {
-        return null_mut::<Edge>();
-    }
-    let ops: *mut Json = get((*ctx).p, c"openings".as_ptr().cast_mut());
-    let objects: *mut Json = get((*ctx).p, c"objects".as_ptr().cast_mut());
-    let mut first: i32 = 0;
-    {
-        let mut i: i32 = 1;
-        while i < r.n {
-            {
-                let x: f64 = round((*r.p.offset(i as isize)).x * 100.0f64);
-                let y: f64 = round((*r.p.offset(first as isize)).x * 100.0f64);
-                if (x < y
-                    || (x == y && (*r.p.offset(i as isize)).y < (*r.p.offset(first as isize)).y))
-                {
-                    first = i;
-                }
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut k: i32 = 0;
-        'cycle2: while k < r.n {
-            {
-                let i: i32 = (first + k) % r.n;
-                let span: Stretch = *(*(*ctx).faces)
-                    .edge
-                    .offset(((*r.edges.offset(i as isize)) / 2) as isize);
-                let e: *mut Edge = edges.offset(k as isize);
-                let a: V = *r.p.offset(i as isize);
-                let b: V = *r.p.offset(((i + 1) % r.n) as isize);
-                let u: V = unit(sub(b, a));
-                (*e).a = a;
-                (*e).len = dist(a, b);
-                (*e).u = u;
-                (*e).n = perp(u);
-                (*e).wall = span.wall;
-                if !valid_host(PlanRef::from_raw((*e).wall)) || (*e).len < 0.01f64 {
-                    {
-                        k += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let lo: f64 = dist(pt((*e).wall, c"a".as_ptr().cast_mut()), span.a);
-                let hi: f64 = dist(pt((*e).wall, c"a".as_ptr().cast_mut()), span.b);
-                {
-                    let mut j: i32 = 0;
-                    'cycle3: while j < count(ops) {
-                        {
-                            let o: *mut Json = at(ops, j);
-                            let off: f64 = num(o, c"offset".as_ptr().cast_mut());
-                            if !is(o, c"wallId".as_ptr().cast_mut(), id((*e).wall))
-                                || off < lo - 0.5f64
-                                || off > hi + 0.5f64
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            let center: f64 = dot(sub(along((*e).wall, off), a), u);
-                            let half: f64 = num(o, c"width".as_ptr().cast_mut()) * 0.5f64;
-                            let kind: i32 = if !is(
-                                o,
-                                c"kind".as_ptr().cast_mut(),
-                                c"window".as_ptr().cast_mut(),
-                            ) {
-                                DOORWAY
-                            } else {
-                                (if num(o, c"sill".as_ptr().cast_mut()) < 18.0f64 {
-                                    OBSTACLE
-                                } else {
-                                    GLAZING
-                                })
-                            };
-                            mark(
-                                e,
-                                center - half,
-                                center + half,
-                                num(o, c"sill".as_ptr().cast_mut()),
-                                kind,
-                                o,
-                            );
-                        }
-                        j += 1;
-                    }
-                }
-                {
-                    let mut j: i32 = 0;
-                    'cycle4: while j < (*ctx).before {
-                        {
-                            let o: *mut Json = at(objects, j);
-                            if !is(o, c"levelId".as_ptr().cast_mut(), id((*ctx).level)) {
-                                {
-                                    j += 1;
-                                    continue 'cycle4;
-                                }
-                            }
-                            let kind: i32 = fixture_kind(o);
-                            if kind == 0 {
-                                {
-                                    j += 1;
-                                    continue 'cycle4;
-                                }
-                            }
-                            let c: Cabinet = cabinet((*ctx).p, o);
-                            let d: V = sub(c.center, a);
-                            let offset: f64 = dot(d, (*e).n);
-                            let mut s: f64 = dot(d, u);
-                            let x: f64 = dot(c.u, (*e).n);
-                            if fabs(x) >= 0.95f64 {
-                                let side: V = sub(
-                                    d,
-                                    mul(
-                                        c.u,
-                                        ((if x > 0.0f64 { 1 } else { (-1i32) }) as f64)
-                                            * c.width
-                                            * 0.5f64,
-                                    ),
-                                );
-                                let t: f64 = dot(side, (*e).n);
-                                let mid: f64 = dot(side, u);
-                                if (t >= (-1i32 as f64) && t <= 4.0f64) {
-                                    mark(
-                                        e,
-                                        mid - c.depth * 0.5f64,
-                                        mid + c.depth * 0.5f64,
-                                        0.0f64,
-                                        OBSTACLE,
-                                        o,
-                                    );
-                                }
-                            }
-                            if fabs(dot(c.u, u)) < 0.95f64
-                                || dot(c.d, (*e).n) < 0.9f64
-                                || fabs(offset - dot(c.d, (*e).n) * c.depth * 0.5f64) > 4.0f64
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle4;
-                                }
-                            }
-                            s -= dot(c.d, u) * c.depth * 0.5f64;
-                            let x0: f64 = fmax(0.0f64, s - c.width * 0.5f64);
-                            let x1: f64 = fmin((*e).len, s + c.width * 0.5f64);
-                            if x1 - x0 >= 1.0f64 {
-                                mark(e, x0, x1, c.z + c.height + c.thick, kind, o);
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                if (*e).count > 1 {
-                    // SAFETY: marks are appended before increasing the count.
-                    let marks = std::slice::from_raw_parts_mut((*e).mark, (*e).count as usize);
-                    crt_sort(marks, |a, b| compare_measure(a.lo, b.lo));
-                }
-                let mut start: f64 = 0.0f64;
-                {
-                    let mut j: i32 = 0;
-                    'cycle5: while j < (*e).count {
-                        {
-                            let m: Mark = *(*e).mark.offset(j as isize);
-                            if m.kind == GLAZING {
-                                {
-                                    j += 1;
-                                    continue 'cycle5;
-                                }
-                            }
-                            usable(pieces, k, start, fmin(m.lo, (*e).len));
-                            start = fmax(start, m.hi);
-                        }
-                        j += 1;
-                    }
-                }
-                usable(pieces, k, start, (*e).len);
-            }
-            k += 1;
-        }
-    }
-    return edges;
-}
-
-unsafe fn position(e: *mut Edge, s: f64) -> V {
-    return add((*e).a, mul((*e).u, s));
-}
-
-unsafe fn clear_glass(e: *mut Edge, s: *mut f64, height: *mut f64, lo: f64, hi: f64) {
-    {
-        let mut j: i32 = 0;
-        'cycle1: while j < (*e).count {
-            {
-                let m: Mark = *(*e).mark.offset(j as isize);
-                if m.kind != GLAZING
-                    || m.z >= (*height) + 3.5f64
-                    || (*s) < m.lo - 3.5f64
-                    || (*s) > m.hi + 3.5f64
-                {
-                    {
-                        j += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let a: f64 = m.lo - 4.5f64;
-                let b: f64 = m.hi + 4.5f64;
-                if a >= lo && a <= hi && (b > hi || fabs(a - (*s)) <= fabs(b - (*s))) {
-                    (*s) = a;
-                } else if b <= hi && b >= lo {
-                    (*s) = b;
-                } else {
-                    (*height) = fmax(8.5f64, m.z - 4.5f64);
-                }
-            }
-            j += 1;
-        }
-    }
-}
-
-unsafe fn existing(ctx: *mut Context, pos: V, n: V, light: bool) -> bool {
-    let objs: *mut Json = get((*ctx).p, c"objects".as_ptr().cast_mut());
-    let end: i32 = if (light as i32) != 0 {
-        count(objs)
-    } else {
-        (*ctx).before
-    };
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < end {
-            {
-                let o: *mut Json = at(objs, i);
-                if !is(o, c"levelId".as_ptr().cast_mut(), id((*ctx).level)) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if light {
-                    if (dist(xy(o), pos) < 18.0f64
-                        && (is(
-                            definition(scene_library(), o),
-                            c"mount".as_ptr().cast_mut(),
-                            c"ceiling".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                        && (has_lights(o) as i32) != 0)
-                    {
-                        return true;
-                    }
-                } else if is(
-                    device_meta(o),
-                    c"kind".as_ptr().cast_mut(),
-                    c"outlet".as_ptr().cast_mut(),
-                ) {
-                    let f: V = rotate(v(0.0f64, 1.0f64), num(o, c"rotation".as_ptr().cast_mut()));
-                    if dot(n, f) > 0.5f64
-                        && dist(
-                            pos,
-                            sub(xy(o), mul(f, num(o, c"depth".as_ptr().cast_mut()) * 0.5f64)),
-                        ) < 24.0f64
-                    {
-                        return true;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    return false;
-}
-
-unsafe fn station(
-    ctx: *mut Context,
-    e: *mut Edge,
-    x: f64,
-    height: f64,
-    item: *mut i8,
-) -> *mut Json {
-    let point0: V = position(e, x);
-    let slot: bool = strncmp(item, c"el-".as_ptr().cast_mut(), 3usize) != 0;
-    let it: *mut Json = if (slot as i32) != 0 {
-        electrical_slot((*ctx).p, item)
-    } else {
-        catalog(item)
-    };
-    if it.is_null()
-        || ((is(
-            get(it, c"electrical".as_ptr().cast_mut()),
-            c"kind".as_ptr().cast_mut(),
-            c"outlet".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            && (existing(ctx, point0, (*e).n, false) as i32) != 0)
-    {
-        return null_mut::<Json>();
-    }
-    let m: Mount = Mount {
-        w: (*e).wall,
-        point: point0,
-        n: (*e).n,
-        x: dot(
-            sub(point0, pt((*e).wall, c"a".as_ptr().cast_mut())),
-            unit(vec((*e).wall)),
-        ),
-        ..Default::default()
-    };
-    return placed_on(
-        ctx,
-        it,
-        (if (slot as i32) != 0 {
-            item
-        } else {
-            null_mut::<i8>()
-        }),
-        m,
-        height,
-        false,
-    );
-}
-
-unsafe fn connected(edges: *mut Edge, n: i32, p: Piece, q: Piece) -> bool {
-    return (p.hi >= (*edges.offset(p.edge as isize)).len - 0.5f64
-        && q.lo <= 0.5f64
-        && q.edge == ((p.edge + 1) % n));
-}
-
-unsafe fn counter_spots(ctx: *mut Context, e: *mut Edge, run: Mark, use_: i32) {
-    let length0: f64 = run.hi - run.lo;
-    if length0 < 12.0f64 {
-        return;
-    }
-    let n: i32 = clamp(ceil(length0 / 48.0f64 - 1e-09f64), 1.0f64, 1024.0f64) as i32;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let mut x: f64 = run.lo + (length0 * ((i as f64) + 0.5f64)) / (n as f64);
-                let mut h: f64 =
-                    run.z + number((*ctx).cfg, c"aboveCabinet".as_ptr().cast_mut(), 6.0f64);
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while j < (*e).count {
-                        {
-                            let m: Mark = *(*e).mark.offset(j as isize);
-                            if m.kind != SINK_UNIT {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let sink: f64 = (m.lo + m.hi) * 0.5f64;
-                            if fabs(x - sink) >= 12.0f64 {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let a: bool = sink - 15.0f64 >= run.lo + 3.0f64;
-                            let b: bool = sink + 15.0f64 <= run.hi - 3.0f64;
-                            if (b as i32) != 0 && (x >= sink || !a) {
-                                x = sink + 15.0f64;
-                            } else if a {
-                                x = sink - 15.0f64;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                clear_glass(e, &raw mut x, &raw mut h, run.lo + 3.0f64, run.hi - 3.0f64);
-                station(
-                    ctx,
-                    e,
-                    x,
-                    h,
-                    if (wet(use_) as i32) != 0 || use_ == KITCHEN_SPACE {
-                        c"outletGfci".as_ptr().cast_mut()
-                    } else {
-                        c"outlet110".as_ptr().cast_mut()
-                    },
-                );
-            }
-            i += 1;
-        }
-    }
-}
-
-unsafe fn service_counter(
-    ctx: *mut Context,
-    room: Room,
-    e: *mut Edge,
-    use_: i32,
-    vanity: *mut *mut Json,
-    nlights: *mut i32,
-) -> bool {
-    let mut any: bool = false;
-    let mut run: Mark = Mark::default();
-    let mut active: bool = false;
-    {
-        let mut j: i32 = 0;
-        'cycle1: while j <= (*e).count {
-            {
-                let end: bool = j == (*e).count;
-                let m: Mark = (if (end as i32) != 0 {
-                    Mark::default()
-                } else {
-                    (*(*e).mark.offset(j as isize))
-                });
-                if !end && (m.kind == BASE_UNIT || m.kind == SINK_UNIT) {
-                    if vanity.is_null() && m.kind == SINK_UNIT {
-                        let pos: V = add(
-                            position(e, (m.lo + m.hi) * 0.5f64),
-                            mul((*e).n, num(m.source, c"depth".as_ptr().cast_mut()) * 0.5f64),
-                        );
-                        if (inside(pos, room.p, room.n) as i32) != 0
-                            && !existing(ctx, pos, v(0.0f64, 0.0f64), true)
-                        {
-                            placed_free(
-                                ctx,
-                                electrical_slot((*ctx).p, c"lightSink".as_ptr().cast_mut()),
-                                c"lightSink".as_ptr().cast_mut(),
-                                pos,
-                                0.0f64,
-                                false,
-                            );
-                        }
-                    }
-                    if ((active as i32) != 0 && m.lo <= run.hi + 3.0f64) {
-                        run.hi = fmax(m.hi, run.hi);
-                        run.z = fmax(m.z, run.z);
-                        {
-                            j += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    if !active {
-                        active = true;
-                        run = m;
-                        {
-                            j += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                } else if !end {
-                    if vanity.is_null() && m.kind >= FRIDGE_UNIT && m.kind <= WASHER_UNIT {
-                        let mut keys: [*mut i8; 4] = [
-                            if use_ == LAUNDRY_SPACE {
-                                c"outletGfci".as_ptr().cast_mut()
-                            } else {
-                                c"outlet110".as_ptr().cast_mut()
-                            },
-                            c"outlet220".as_ptr().cast_mut(),
-                            c"el-outlet-dryer".as_ptr().cast_mut(),
-                            c"outletGfci".as_ptr().cast_mut(),
-                        ];
-                        let mut h: [f64; 4] = [44.0f64, 6.0f64, 30.0f64, 42.0f64];
-                        let idx: i32 = m.kind - FRIDGE_UNIT;
-                        station(
-                            ctx,
-                            e,
-                            (m.lo + m.hi) * 0.5f64,
-                            h[idx as usize],
-                            keys[idx as usize],
-                        );
-                    }
-                    {
-                        j += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if active {
-                    if vanity.is_null() {
-                        counter_spots(ctx, e, run, use_);
-                        {
-                            let place = &raw mut any;
-                            *place = ((*place as i32) | ((run.hi - run.lo >= 12.0f64) as i32)) != 0;
-                            *place
-                        };
-                    } else if run.hi - run.lo >= 18.0f64 && (*nlights) < 32 {
-                        let o: *mut Json = station(
-                            ctx,
-                            e,
-                            (run.lo + run.hi) * 0.5f64,
-                            80.0f64,
-                            c"el-light-vanity".as_ptr().cast_mut(),
-                        );
-                        if !o.is_null() {
-                            (*vanity.offset({
-                                let place = nlights;
-                                let old = *place;
-                                *place += 1;
-                                old
-                            } as isize)) = o;
-                        }
-                    }
-                }
-                run = m;
-            }
-            j += 1;
-        }
-    }
-    return any;
-}
-
-unsafe fn wall_outlets(
-    ctx: *mut Context,
-    mut room: Room,
-    edges: *mut Edge,
-    pieces: Pieces,
-    use_: i32,
-) {
-    if use_ == PORCH_SPACE || use_ == CLOSET_SPACE || use_ == SKIP_SPACE {
-        return;
-    }
-    let mut counter: bool = false;
-    {
-        let mut i: i32 = 0;
-        while i < room.n {
-            {
-                let place = &raw mut counter;
-                *place = (((*place as i32)
-                    | (service_counter(
-                        ctx,
-                        room,
-                        edges.offset(i as isize),
-                        use_,
-                        null_mut::<*mut Json>(),
-                        null_mut::<i32>(),
-                    ) as i32))
-                    != 0);
-                *place
-            };
-            i += 1;
-        }
-    }
-    if pieces.n == 0 || (use_ == BATH_SPACE && (counter as i32) != 0) {
-        return;
-    }
-    let bounds0: Bounds = room_bounds(&raw mut room);
-    let size: V = sub(bounds0.hi, bounds0.lo);
-    if use_ == HALL_SPACE && fmax(size.x, size.y) < 120.0f64 {
-        return;
-    }
-    let list: *mut Piece = pieces.a;
-    let n: i32 = pieces.n;
-    let mut first: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < n {
-            if !connected(
-                edges,
-                room.n,
-                *list.offset(i as isize),
-                *list.offset(((i + 1) % n) as isize),
-            ) {
-                first = (i + 1) % n;
-                break 'cycle2;
-            }
-            i += 1;
-        }
-    }
-    let one: bool = use_ == HALL_SPACE || use_ == BATH_SPACE;
-    let mut best: i32 = 0;
-    let mut longest: f64 = 0.0f64;
-    {
-        let mut pass: i32 = 0;
-        while (pass < (if (one as i32) != 0 { 2 } else { 1 })) {
-            {
-                {
-                    let mut i: i32 = 0;
-                    'cycle4: while i < n {
-                        let start: i32 = i;
-                        let mut length0: f64 = 0.0f64;
-                        'cycle5: loop {
-                            {
-                                let p: Piece = *list.offset(((first + i) % n) as isize);
-                                length0 += p.hi - p.lo;
-                                i += 1;
-                                if i == n
-                                    || !connected(
-                                        edges,
-                                        room.n,
-                                        p,
-                                        *list.offset(((first + i) % n) as isize),
-                                    )
-                                {
-                                    break 'cycle5;
-                                }
-                            }
-                            if !(i < n) {
-                                break;
-                            }
-                        }
-                        if (one as i32) != 0 && pass == 0 {
-                            if length0 > longest {
-                                longest = length0;
-                                best = start;
-                            }
-                            {
-                                continue 'cycle4;
-                            }
-                        }
-                        if (((one as i32) != 0 && start != best)
-                            || length0 < ((if use_ == BATH_SPACE { 12 } else { 24 }) as f64))
-                        {
-                            {
-                                continue 'cycle4;
-                            }
-                        }
-                        let count0: i32 = if (one as i32) != 0 {
-                            1
-                        } else {
-                            (clamp(ceil(length0 / 144.0f64 - 1e-09f64), 1.0f64, 2048.0f64) as i32)
-                        };
-                        let mut at0: f64 = 0.0f64;
-                        let mut j: i32 = start;
-                        {
-                            let mut k: i32 = 0;
-                            while k < count0 {
-                                {
-                                    let d: f64 =
-                                        (length0 * ((k as f64) + 0.5f64)) / (count0 as f64);
-                                    let mut p: Piece = *list.offset(((first + j) % n) as isize);
-                                    while j + 1 < i && d > ((at0 + p.hi) - p.lo) + 1e-09f64 {
-                                        at0 += p.hi - p.lo;
-                                        j += 1;
-                                        p = *list.offset(((first + j) % n) as isize);
-                                    }
-                                    let e: *mut Edge = edges.offset(p.edge as isize);
-                                    let lo: f64 = if p.lo < 0.5f64 { 6.0f64 } else { p.lo };
-                                    let hi: f64 = if p.hi > (*e).len - 0.5f64 {
-                                        ((*e).len - 6.0f64)
-                                    } else {
-                                        p.hi
-                                    };
-                                    let mut x: f64 = if hi < lo {
-                                        ((p.lo + p.hi) * 0.5f64)
-                                    } else {
-                                        clamp((p.lo + d) - at0, lo, hi)
-                                    };
-                                    let mut h: f64 = if use_ == BATH_SPACE {
-                                        (36.0f64
-                                            + number(
-                                                (*ctx).cfg,
-                                                c"aboveCabinet".as_ptr().cast_mut(),
-                                                6.0f64,
-                                            ))
-                                    } else {
-                                        (if use_ == GARAGE_SPACE {
-                                            number(
-                                                (*ctx).cfg,
-                                                c"garageHeight".as_ptr().cast_mut(),
-                                                48.0f64,
-                                            )
-                                        } else {
-                                            number(
-                                                (*ctx).cfg,
-                                                c"outletHeight".as_ptr().cast_mut(),
-                                                14.0f64,
-                                            )
-                                        })
-                                    };
-                                    clear_glass(
-                                        e,
-                                        &raw mut x,
-                                        &raw mut h,
-                                        p.lo + 3.0f64,
-                                        p.hi - 3.0f64,
-                                    );
-                                    station(
-                                        ctx,
-                                        e,
-                                        x,
-                                        h,
-                                        if (wet(use_) as i32) != 0 {
-                                            c"outletGfci".as_ptr().cast_mut()
-                                        } else {
-                                            c"outlet110".as_ptr().cast_mut()
-                                        },
-                                    );
-                                }
-                                k += 1;
-                            }
-                        }
-                    }
-                }
-            }
-            pass += 1;
-        }
-    }
-}
-
-unsafe fn edge_distance(room: Room, q: V) -> f64 {
-    let mut result: f64 = f64::INFINITY;
-    {
-        let mut i: i32 = 0;
-        while i < room.n {
-            result = fmin(
-                result,
-                dist(
-                    q,
-                    closest(
-                        q,
-                        *room.p.offset(i as isize),
-                        *room.p.offset(((i + 1) % room.n) as isize),
-                    ),
-                ),
-            );
-            i += 1;
-        }
-    }
-    return result;
-}
-
-unsafe fn avoid_label(ctx: *mut Context, mut r: Room, point0: V, radius: f64) -> V {
-    let spec: *mut Json = get(r.tag, c"labelSpec".as_ptr().cast_mut());
-    let options: *mut Json = get(r.tag, c"labelOptions".as_ptr().cast_mut());
-    if r.tag.is_null()
-        || !visible((*ctx).p, c"room-labels".as_ptr().cast_mut(), false)
-        || !option(options, c"show".as_ptr().cast_mut(), true)
-    {
-        return point0;
-    }
-    let label: V = if (flag(spec, c"absolute".as_ptr().cast_mut()) as i32) != 0 {
-        xy(spec)
-    } else {
-        add(r.label, xy(spec))
-    };
-    let size: f64 = number(
-        spec,
-        c"size".as_ptr().cast_mut(),
-        number(
-            get(settings((*ctx).p), c"roomLabels".as_ptr().cast_mut()),
-            c"size".as_ptr().cast_mut(),
-            9.0f64,
-        ),
-    );
-    let w: f64 = size
-        * fmax(
-            4.0f64,
-            (strlen(room_name(scene_library(), (*ctx).p, r.tag)) as f64) * 0.28f64,
+    let draft = unsafe {
+        let site = DeviceSite::new(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(level),
+            FaceView::from_raw(faces),
+            app().placement_angle.get(),
         );
-    let h: f64 = size * 1.4f64;
-    if fabs(point0.x - label.x) > w + radius || fabs(point0.y - label.y) > h + radius {
-        return point0;
-    }
-    let span: V = room_dimensions(&raw mut r);
-    {
-        let mut i: i32 = 0;
-        while i < 4 {
-            {
-                let mut q: V = point0;
-                let sign: f64 = (if (i & 1) != 0 { (-1i32) } else { 1 }) as f64;
-                if (((span.x > span.y) as i32) == ((i < 2) as i32)) {
-                    q.x = round(label.x + sign * (w + radius + 3.0f64));
-                } else {
-                    q.y = round(label.y + sign * (h + radius + 3.0f64));
-                }
-                if (inside(q, r.p, r.n) as i32) != 0 && edge_distance(r, q) >= radius + 12.0f64 {
-                    return q;
-                }
-            }
-            i += 1;
-        }
-    }
-    return point0;
-}
-
-unsafe fn ceiling_lights(ctx: *mut Context, mut r: Room, use_: i32, loads: *mut *mut Json) -> i32 {
-    let mut spots: [V; 16] = [V::default(); 16];
-    let mut n: i32 = 0;
-    let mut key: *mut i8 = c"el-light-flush".as_ptr().cast_mut();
-    if use_ == KITCHEN_SPACE {
-        key = c"el-light-recessed-6".as_ptr().cast_mut();
-        let b: Bounds = room_bounds(&raw mut r);
-        let size: V = sub(b.hi, b.lo);
-        let mut spacing: f64 = clamp(ceiling_height(ctx, r.label) * 0.65f64, 48.0f64, 84.0f64);
-        let mut nx: i32 = 1;
-        let mut ny: i32 = 1;
-        {
-            let mut step: i32 = 0;
-            'cycle1: while step < 200 {
-                {
-                    nx = clamp(round(size.x / spacing), 1.0f64, 1000.0f64) as i32;
-                    ny = clamp(round(size.y / spacing), 1.0f64, 1000.0f64) as i32;
-                    if nx * ny <= 16 {
-                        break 'cycle1;
-                    }
-                    spacing *= 1.1f64;
-                }
-                step += 1;
-            }
-        }
-        {
-            let mut i: i32 = 0;
-            while i < nx && n < 16 {
-                {
-                    let mut j: i32 = 0;
-                    while j < ny && n < 16 {
-                        {
-                            let q: V = v(
-                                round(b.lo.x + (size.x * ((i as f64) + 0.5f64)) / (nx as f64)),
-                                round(b.lo.y + (size.y * ((j as f64) + 0.5f64)) / (ny as f64)),
-                            );
-                            if (inside(q, r.p, r.n) as i32) != 0 && edge_distance(r, q) >= 16.0f64 {
-                                spots[{
-                                    let old = n;
-                                    n += 1;
-                                    old
-                                } as usize] = q;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                i += 1;
-            }
-        }
-    } else if use_ == DINING_SPACE {
-        key = c"el-light-chandelier".as_ptr().cast_mut();
-    } else if (use_ == BED_SPACE && r.area >= 14400.0f64)
-        || (use_ == LIVING_SPACE && r.area >= 21600.0f64)
-    {
-        key = c"el-fan-light".as_ptr().cast_mut();
-    } else if use_ == GARAGE_SPACE {
-        key = c"el-light-panel".as_ptr().cast_mut();
-    }
-    let it: *mut Json = catalog(key);
-    if n == 0 {
-        spots[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = v(round(r.label.x), round(r.label.y));
-    }
-    let size: f64 = fmax(
-        num(it, c"width".as_ptr().cast_mut()),
-        num(it, c"depth".as_ptr().cast_mut()),
-    );
-    if n == 1 && size < 24.0f64 {
-        spots[0] = avoid_label(ctx, r, spots[0], size * 0.5f64 + 4.0f64);
-    }
-    let mut placed: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let o: *mut Json =
-                    placed_free(ctx, it, null_mut::<i8>(), spots[i as usize], 0.0f64, false);
-                if !o.is_null() {
-                    (*loads.offset({
-                        let old = placed;
-                        placed += 1;
-                        old
-                    } as isize)) = o;
-                }
-            }
-            i += 1;
-        }
-    }
-    return placed;
-}
-
-unsafe fn fits_switch(e: *mut Edge, x: f64) -> bool {
-    if x < 4.0f64 || x > (*e).len - 4.0f64 {
-        return false;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < (*e).count {
-            {
-                let m: Mark = *(*e).mark.offset(i as isize);
-                if m.kind != GLAZING && x > m.lo - 3.0f64 && x < m.hi + 3.0f64 {
-                    return false;
-                }
-            }
-            i += 1;
-        }
-    }
-    return true;
-}
-
-unsafe fn room_lights(ctx: *mut Context, r: Room, edges: *mut Edge, use_: i32) {
-    let objects: *mut Json = get((*ctx).p, c"objects".as_ptr().cast_mut());
-    let mut sw: bool = false;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < (*ctx).before {
-            {
-                let o: *mut Json = at(objects, i);
-                if !is(o, c"levelId".as_ptr().cast_mut(), id((*ctx).level))
-                    || !inside(xy(o), r.p, r.n)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if (has_lights(o) as i32) != 0
-                    && (is(
-                        definition(scene_library(), o),
-                        c"mount".as_ptr().cast_mut(),
-                        c"ceiling".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                {
-                    return;
-                }
-                if is(
-                    device_meta(o),
-                    c"kind".as_ptr().cast_mut(),
-                    c"switch".as_ptr().cast_mut(),
-                ) {
-                    sw = true;
-                }
-            }
-            i += 1;
-        }
-    }
-    let mut loads: [*mut Json; 32] = [null_mut::<Json>(); 32];
-    let mut switches: [*mut Json; 2] = [null_mut::<Json>(); 2];
-    let mut n: i32 = ceiling_lights(ctx, r, use_, &raw mut loads as *mut *mut Json);
-    let mut m: i32 = 0;
-    if use_ == BATH_SPACE {
-        {
-            let mut i: i32 = 0;
-            while i < r.n {
-                service_counter(
-                    ctx,
-                    r,
-                    edges.offset(i as isize),
-                    use_,
-                    &raw mut loads as *mut *mut Json,
-                    &raw mut n,
-                );
-                i += 1;
-            }
-        }
-    }
-    if n == 0
-        || (sw as i32) != 0
-        || !option((*ctx).cfg, c"autoSwitches".as_ptr().cast_mut(), true)
-        || (flag(
-            get((*ctx).p, c"layerLocks".as_ptr().cast_mut()),
-            c"electrical-wiring".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        return;
-    }
-    let mut side: [*mut Edge; 2] = [null_mut::<Edge>(); 2];
-    let mut door: [*mut Mark; 2] = [null_mut::<Mark>(); 2];
-    let mut ranks: [f64; 2] = [-1i32 as f64, -1i32 as f64];
-    {
-        let mut i: i32 = 0;
-        while i < r.n {
-            {
-                let e: *mut Edge = edges.offset(i as isize);
-                {
-                    let mut j: i32 = 0;
-                    'cycle4: while j < (*e).count {
-                        {
-                            let opening: *mut Mark = (*e).mark.offset(j as isize);
-                            if (*opening).kind != DOORWAY {
-                                {
-                                    j += 1;
-                                    continue 'cycle4;
-                                }
-                            }
-                            let rank: f64 = ((*opening).hi - (*opening).lo)
-                                + (if (is(
-                                    (*opening).source,
-                                    c"kind".as_ptr().cast_mut(),
-                                    c"door".as_ptr().cast_mut(),
-                                ) as i32)
-                                    != 0
-                                {
-                                    1000000.0f64
-                                } else {
-                                    0.0f64
-                                });
-                            let k: i32 = if rank > ranks[0] {
-                                0
-                            } else {
-                                (if rank > ranks[1] { 1 } else { 2 })
-                            };
-                            if k == 2 {
-                                {
-                                    j += 1;
-                                    continue 'cycle4;
-                                }
-                            }
-                            if k == 0 {
-                                ranks[1] = ranks[0];
-                                door[1] = door[0];
-                                side[1] = side[0];
-                            }
-                            ranks[k as usize] = rank;
-                            door[k as usize] = opening;
-                            side[k as usize] = e;
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut j: i32 = 0;
-        'cycle5: while j < 2 {
-            {
-                let e: *mut Edge = side[j as usize];
-                let d: *mut Mark = door[j as usize];
-                if d.is_null() {
-                    {
-                        j += 1;
-                        continue 'cycle5;
-                    }
-                }
-                let mut high: bool = ((dot(vec((*e).wall), (*e).u) > 0.0f64) as i32)
-                    != (flag((*d).source, c"hingeAtB".as_ptr().cast_mut()) as i32);
-                {
-                    let mut k: i32 = 0;
-                    'cycle6: while k < 2 {
-                        {
-                            let x: f64 = if (high as i32) != 0 {
-                                ((*d).hi + 6.0f64)
-                            } else {
-                                ((*d).lo - 6.0f64)
-                            };
-                            high = !high;
-                            if !fits_switch(e, x) {
-                                {
-                                    k += 1;
-                                    continue 'cycle6;
-                                }
-                            }
-                            let o: *mut Json = station(
-                                ctx,
-                                e,
-                                x,
-                                number((*ctx).cfg, c"switchHeight".as_ptr().cast_mut(), 48.0f64),
-                                c"switch".as_ptr().cast_mut(),
-                            );
-                            if !o.is_null() {
-                                switches[{
-                                    let old = m;
-                                    m += 1;
-                                    old
-                                } as usize] = o;
-                                break 'cycle6;
-                            }
-                        }
-                        k += 1;
-                    }
-                }
-            }
-            j += 1;
-        }
-    }
-    if m == 0 {
-        return;
-    }
-    let mut last: *mut Json = switches[0];
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let mut best: i32 = i;
-                let mut closest0: f64 = f64::INFINITY;
-                {
-                    let mut j: i32 = i;
-                    while j < n {
-                        {
-                            let d: f64 =
-                                dist(device_anchor(last), device_anchor(loads[j as usize]));
-                            if d < closest0 {
-                                best = j;
-                                closest0 = d;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                let next: *mut Json = loads[best as usize];
-                loads[best as usize] = loads[i as usize];
-                loads[i as usize] = next;
-                connect_wire((*ctx).p, last, next);
-                last = next;
-            }
-            i += 1;
-        }
-    }
-    if m == 2 {
-        let mut best: i32 = 0;
-        let pos: V = device_anchor(switches[1]);
-        {
-            let mut j: i32 = 1;
-            while j < n {
-                if (dist(pos, device_anchor(loads[j as usize]))
-                    < dist(pos, device_anchor(loads[best as usize])))
-                {
-                    best = j;
-                }
-                j += 1;
-            }
-        }
-        connect_wire((*ctx).p, switches[1], loads[best as usize]);
+        site.device(q, cmd, PlanRef::from_raw(item), preview, None)
+    };
+    let Some(draft) = draft else {
+        return null_mut();
+    };
+    if preview {
+        draft.into_raw()
+    } else {
+        install_device(unsafe { PlanEdit::from_raw(p) }, draft)
     }
 }
 
-unsafe fn outside(ctx: *mut Context, direction: i32) {
-    let f: *mut Faces = (*ctx).faces;
-    let ops: *mut Json = get((*ctx).p, c"openings".as_ptr().cast_mut());
-    let mut wall: *mut Json = null_mut::<Json>();
-    let mut score: f64 = -(1e+300f64 as f32) as f64;
-    let mut lo: f64 = 0.0f64;
-    let mut hi: f64 = 0.0f64;
-    let mut normal: V = V::default();
-    let mut best: V = V::default();
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < (*f).edges {
-            {
-                let e: Stretch = *(*f).edge.offset(i as isize);
-                let len: f64 = dist(e.a, e.b);
-                if (((e.left < 0) as i32) == ((e.right < 0) as i32)
-                    || !valid_host(PlanRef::from_raw(e.wall))
-                    || len < 36.0f64)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let n: V = mul(
-                    perp(unit(sub(e.b, e.a))),
-                    ((if e.left < 0 { 1 } else { (-1i32) }) as f64),
-                );
-                let facing: f64 = n.y * (direction as f64);
-                if facing < 0.5f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let start: f64 = dist(pt(e.wall, c"a".as_ptr().cast_mut()), e.a);
-                let mut rank: f64 = len + facing * 100.0f64;
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while j < count(ops) {
-                        {
-                            let o: *mut Json = at(ops, j);
-                            if ((is(o, c"wallId".as_ptr().cast_mut(), id(e.wall)) as i32) != 0
-                                && (is(o, c"kind".as_ptr().cast_mut(), c"door".as_ptr().cast_mut())
-                                    as i32)
-                                    != 0
-                                && num(o, c"offset".as_ptr().cast_mut()) >= start
-                                && num(o, c"offset".as_ptr().cast_mut()) <= start + len)
-                            {
-                                rank += 2000.0f64;
-                                break 'cycle2;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                let mut mid: V = mul(add(e.a, e.b), 0.5f64);
-                mid.x = floor(mid.x * 100.0f64 + 0.5f64);
-                mid.y = floor(mid.y * 100.0f64 + 0.5f64);
-                rank = -floor((-rank) * 100.0f64 + 0.5f64);
-                if rank > score
-                    || (rank == score && (mid.x < best.x || (mid.x == best.x && mid.y < best.y)))
-                {
-                    best = mid;
-                    normal = n;
-                    score = rank;
-                    wall = e.wall;
-                    lo = start;
-                    hi = start + len;
-                }
+/// # Safety
+/// On the editor thread with a stable room graph and an editable plan.
+/// A click targets one room. Floor commands prefer any selected rooms.
+pub(crate) unsafe fn automatic_devices(clicked: Option<i32>, lights: bool) -> i32 {
+    let batch = unsafe {
+        with_device_site(|site| {
+            if site.level.is_null() {
+                return DeviceBatch::default();
             }
-            i += 1;
-        }
-    }
-    if wall.is_null() {
-        return;
-    }
-    let length0: f64 = hi - lo;
-    let margin: f64 = fmin(
-        num(wall, c"thickness".as_ptr().cast_mut()) * 0.5f64 + 12.0f64,
-        length0 * 0.5f64,
-    );
-    let mut candidates: [f64; 81] = [0.0; 81];
-    let mut n: i32 = 0;
-    let mut nd: i32 = 0;
-    let mut doors: [*mut Json; 32] = [null_mut::<Json>(); 32];
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < count(ops) {
-            {
-                let o: *mut Json = at(ops, i);
-                if !is(o, c"wallId".as_ptr().cast_mut(), id(wall))
-                    || !is(o, c"kind".as_ptr().cast_mut(), c"door".as_ptr().cast_mut())
-                    || num(o, c"offset".as_ptr().cast_mut()) < lo
-                    || num(o, c"offset".as_ptr().cast_mut()) > hi
-                {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                let mut j: i32 = nd;
-                while (j != 0
-                    && num(doors[(j - 1) as usize], c"width".as_ptr().cast_mut())
-                        < num(o, c"width".as_ptr().cast_mut()))
-                {
-                    if (j < ((size_of::<[*mut Json; 32]>() / size_of::<*mut Json>()) as i32)) {
-                        doors[j as usize] = doors[(j - 1) as usize];
-                    }
-                    j -= 1;
-                }
-                if (j < ((size_of::<[*mut Json; 32]>() / size_of::<*mut Json>()) as i32)) {
-                    doors[j as usize] = o;
-                }
-                if (nd < ((size_of::<[*mut Json; 32]>() / size_of::<*mut Json>()) as i32)) {
-                    nd += 1;
-                }
+            if let Some(i) = clicked {
+                return site.automatic([i], lights, false);
             }
-            i += 1;
-        }
-    }
-    {
-        let mut j: i32 = 0;
-        while j < nd {
-            {
-                let o: *mut Json = doors[j as usize];
-                candidates[{
-                    let old = n;
-                    n += 1;
-                    old
-                } as usize] = num(o, c"offset".as_ptr().cast_mut())
-                    + num(o, c"width".as_ptr().cast_mut()) * 0.5f64
-                    + 18.0f64;
-                candidates[{
-                    let old = n;
-                    n += 1;
-                    old
-                } as usize] = num(o, c"offset".as_ptr().cast_mut())
-                    - num(o, c"width".as_ptr().cast_mut()) * 0.5f64
-                    - 18.0f64;
+            let rooms = 0..site.faces.rooms().len() as i32;
+            let selected: Vec<_> = rooms.clone().filter(|&i| room_selected(i)).collect();
+            if selected.is_empty() {
+                site.automatic(rooms, lights, !lights)
+            } else {
+                site.automatic(selected, lights, false)
             }
-            j += 1;
-        }
-    }
-    {
-        let mut k: i32 = 0;
-        while k <= 16 {
-            candidates[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = (lo + hi) * 0.5f64
-                + ((((if (k % 2) != 0 { 1 } else { (-1i32) }) * ((k + 1) / 2)) as f64) * length0)
-                    / 18.0f64;
-            k += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle7: while i < n {
-            {
-                let x: f64 = candidates[i as usize];
-                if x < lo + margin || x > hi - margin {
-                    {
-                        i += 1;
-                        continue 'cycle7;
-                    }
-                }
-                let mut blocked: bool = false;
-                {
-                    let mut j: i32 = 0;
-                    'cycle8: while j < count(ops) {
-                        {
-                            let o: *mut Json = at(ops, j);
-                            if ((is(o, c"wallId".as_ptr().cast_mut(), id(wall)) as i32) != 0
-                                && (!is(
-                                    o,
-                                    c"kind".as_ptr().cast_mut(),
-                                    c"window".as_ptr().cast_mut(),
-                                ) || num(o, c"sill".as_ptr().cast_mut()) < 20.0f64)
-                                && fabs(x - num(o, c"offset".as_ptr().cast_mut()))
-                                    < num(o, c"width".as_ptr().cast_mut()) * 0.5f64 + 12.0f64)
-                            {
-                                blocked = true;
-                                break 'cycle8;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                if blocked {
-                    {
-                        i += 1;
-                        continue 'cycle7;
-                    }
-                }
-                let mut e: Edge = Edge {
-                    wall: wall,
-                    a: add(
-                        pt(wall, c"a".as_ptr().cast_mut()),
-                        mul(normal, num(wall, c"thickness".as_ptr().cast_mut()) * 0.5f64),
-                    ),
-                    u: unit(vec(wall)),
-                    n: normal,
-                    ..Default::default()
-                };
-                station(
-                    ctx,
-                    &raw mut e,
-                    x,
-                    number((*ctx).cfg, c"outletHeight".as_ptr().cast_mut(), 14.0f64),
-                    c"outletExterior".as_ptr().cast_mut(),
-                );
-                break 'cycle7;
-            }
-            i += 1;
-        }
+        })
+    };
+    // SAFETY: the batch owns its devices. There has been no message dispatch.
+    unsafe {
+        batch.install(
+            PlanRef::from_raw(scene_library().data),
+            PlanEdit::from_raw(plan()),
+        )
     }
 }
 
+/// # Safety
+/// The graph, drawing, level and active library must remain readable on
+/// the editor thread. The drawing must be editable on completion.
 #[no_mangle]
 pub unsafe extern "C" fn auto_devices(
     p: *mut Json,
@@ -2305,209 +1668,223 @@ pub unsafe extern "C" fn auto_devices(
     lights: bool,
     exterior: bool,
 ) -> i32 {
-    if faces.is_null() || level.is_null() {
+    if p.is_null() || faces.is_null() || level.is_null() {
         return 0;
     }
-    let mut ctx: Context = Context {
-        p: p,
-        level: level,
-        cfg: get(settings(p), c"electrical".as_ptr().cast_mut()),
-        faces: faces,
-        before: count(get(p, c"objects".as_ptr().cast_mut())),
-        automatic: true,
+    let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+    let batch = unsafe {
+        let site = DeviceSite::new(
+            lib,
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(level),
+            FaceView::from_raw(faces),
+            0.,
+        );
+        let rooms = site.faces.rooms().iter().enumerate().filter_map(|(i, r)| {
+            let i = i as i32;
+            let include = match room {
+                -3 => false,
+                -2 if faces == app().faces.as_ptr() => room_selected(i),
+                -2 => selected(r.tag),
+                n => n < 0 || i == n,
+            };
+            include.then_some(i)
+        });
+        site.automatic(rooms, lights, exterior)
     };
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < (*faces).n {
-            {
-                let r: Room = *(*faces).room.offset(i as isize);
-                if (room >= 0 && i != room)
-                    || (room == (-2i32)
-                        && (if faces == (app().faces.as_ptr()) {
-                            (room_selected(i) as i32)
-                        } else {
-                            (selected(r.tag) as i32)
-                        }) == 0)
-                    || room == (-3i32)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if count(get(p, c"objects".as_ptr().cast_mut())) - ctx.before >= 4096 {
-                    break 'cycle1;
-                }
-                let use_: i32 = usage(p, r.tag);
-                if use_ == SKIP_SPACE {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut list: Pieces = Pieces::default();
-                let e: *mut Edge = edges_of(&raw mut ctx, r, &raw mut list);
-                if e.is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if lights {
-                    room_lights(&raw mut ctx, r, e, use_);
-                } else {
-                    wall_outlets(&raw mut ctx, r, e, list, use_);
-                }
-                {
-                    let mut j: i32 = 0;
-                    while j < r.n {
-                        free((*e.offset(j as isize)).mark as *mut c_void);
-                        j += 1;
-                    }
-                }
-                free(e as *mut c_void);
-                free(list.a as *mut c_void);
-            }
-            i += 1;
-        }
-    }
-    if !lights && (exterior as i32) != 0 && level == site_floor(p) {
-        outside(&raw mut ctx, 1);
-        outside(&raw mut ctx, -1i32);
-    }
-    return count(get(p, c"objects".as_ptr().cast_mut())) - ctx.before;
+    batch.install(lib, unsafe { PlanEdit::from_raw(p) })
 }
 
+/// # Safety
+/// The hit and drawing must be readable or null, with a live catalog.
+/// The caller permits inserting the resulting device into the drawing.
 #[no_mangle]
 pub unsafe extern "C" fn electrical_surface(
     p: *mut Json,
     hit: *mut PaintHit,
     cmd: i32,
 ) -> *mut Json {
-    if hit.is_null() || (*hit).level.is_null() || cmd < EL_OUTLET || cmd > EL_ADD_LIGHT {
-        return null_mut::<Json>();
-    }
-    let mut level: *mut Json = (*hit).level;
-    let ceiling: bool = (*hit).normal.y < (-0.6f64);
-    let floor0: bool = (*hit).normal.y > 0.6f64;
-    let mut q: V = (*hit).at;
-    let n: V = unit(v((*hit).normal.x, (*hit).normal.z));
-    if (ceiling as i32) != 0 || (floor0 as i32) != 0 {
-        let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-        let mut best: f64 = -(1e+300f64 as f32) as f64;
-        {
-            let mut i: i32 = 0;
-            while i < count(levels) {
-                {
-                    let l: *mut Json = at(levels, i);
-                    let z: f64 = num(l, c"elevation".as_ptr().cast_mut());
-                    if (z > best
-                        && z <= (*hit).elevation
-                            + ((if (ceiling as i32) != 0 { (-1i32) } else { 1 }) as f64))
-                    {
-                        best = z;
-                        level = l;
-                    }
-                }
-                i += 1;
-            }
-        }
-    }
-    let mut f: Faces = detect(p, id(level));
-    let mut ctx: Context = Context {
-        p: p,
-        level: level,
-        cfg: get(settings(p), c"electrical".as_ptr().cast_mut()),
-        faces: &raw mut f,
-        before: 0,
-        ..Default::default()
+    let Some(hit) = (unsafe { hit.as_ref() }) else {
+        return null_mut();
     };
-    let mut o: *mut Json = null_mut::<Json>();
-    if cmd == EL_ADD_LIGHT {
-        q = add(q, mul(v((*hit).normal.x, (*hit).normal.z), 12.0f64));
-        o = placed_free(
-            &raw mut ctx,
-            catalog(c"el-added-light".as_ptr().cast_mut()),
-            null_mut::<i8>(),
-            q,
-            0.0f64,
-            false,
-        );
-        if !o.is_null() {
-            setnum(
-                o,
-                c"elevation".as_ptr().cast_mut(),
-                fmax(
-                    0.0f64,
-                    ((*hit).elevation + (*hit).normal.y * 12.0f64)
-                        - num(level, c"elevation".as_ptr().cast_mut())
-                        - room_offset(p, level, &raw mut f, q)
-                        - num(o, c"height".as_ptr().cast_mut()) * 0.5f64,
-                ),
-            );
-        }
-    } else if (ceiling as i32) != 0 || (floor0 as i32) != 0 {
-        let mut slot: *mut i8 = null_mut::<i8>();
-        let mut it: *mut Json = null_mut::<Json>();
-        let ri: i32 = room_at(&raw mut f, q);
-        let inside_room: bool = ri >= 0
-            && !(strcmp(
-                room_kind(scene_library(), p, (*f.room.offset(ri as isize)).tag),
-                c"exterior".as_ptr().cast_mut(),
-            ) == 0);
-        if cmd == EL_LIGHT {
-            slot = if (inside_room as i32) != 0 {
-                c"lightCeiling".as_ptr().cast_mut()
-            } else {
-                c"lightPath".as_ptr().cast_mut()
-            };
-        } else if cmd == EL_OUTLET && (ceiling as i32) != 0 {
-            it = catalog(c"el-outlet-ceiling".as_ptr().cast_mut());
-        } else if (floor0 as i32) != 0 && (inside_room as i32) != 0 && cmd != EL_SWITCH {
-            slot = c"outletFloor".as_ptr().cast_mut();
-        }
-        if !slot.is_null() {
-            it = electrical_slot(p, slot);
-        }
-        if !it.is_null() {
-            o = placed_free(&raw mut ctx, it, slot, q, 0.0f64, false);
-        }
-    } else {
-        q = add(q, mul(n, 2.0f64));
-        o = place_device(p, level, &raw mut f, q, cmd, null_mut::<Json>(), false, hit);
-    }
-    free_faces(&raw mut f);
-    return o;
+    let draft = unsafe {
+        surface_device(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            hit,
+            cmd,
+            app().placement_angle.get(),
+        )
+    };
+    let Some(draft) = draft else {
+        return null_mut();
+    };
+    install_device(unsafe { PlanEdit::from_raw(p) }, draft)
 }
 
+/// # Safety
+/// The window, scene and editable drawing are live on the editor thread.
 #[no_mangle]
 pub unsafe extern "C" fn device_3d(x: i32, y: i32, walk_switch: bool) -> bool {
-    let Some(mut hit) = surface_pick(x, y) else {
+    let Some(hit) = (unsafe { surface_pick(x, y) }) else {
         return false;
     };
+    let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
     if walk_switch {
-        if hit.distance > 150.0f64
-            || !is(
-                device_meta(hit.owner),
-                c"kind".as_ptr().cast_mut(),
-                c"switch".as_ptr().cast_mut(),
-            )
+        let row = drawing.field(c"objects").resolve_child(hit.owner);
+        if hit.distance > 150.
+            || row.is_null()
+            || !catalog_definition(lib, row)
+                .field(c"electrical")
+                .is(c"kind", c"switch")
         {
             return false;
         }
-        if flip_switch(plan(), hit.owner) {
-            changed(true);
+        let change = SwitchChange::new(lib, drawing, row);
+        if let Some(change) = change {
+            change.apply(unsafe { PlanEdit::from_raw(plan()) });
+            unsafe {
+                changed(true);
+            }
         } else {
-            notice(wide_ptr!("Connect a light to this switch first."));
+            unsafe {
+                notice(wide_ptr!("Connect a light to this switch first."));
+            }
         }
         return true;
     }
-    let o: *mut Json = electrical_surface(plan(), &raw mut hit, app().variant.get());
-    if !o.is_null() {
-        select_one(o);
-        changed(true);
-    } else {
-        notice(wide_ptr!("This device does not fit on that surface."));
+    let draft = surface_device(
+        lib,
+        drawing,
+        &hit,
+        app().variant.get(),
+        app().placement_angle.get(),
+    );
+    let o = draft.map_or(null_mut(), |draft| {
+        install_device(unsafe { PlanEdit::from_raw(plan()) }, draft)
+    });
+    // SAFETY: selection receives the newly inserted live row. No site
+    // references are used after selection or any subsequent notification.
+    unsafe {
+        if !o.is_null() {
+            select_one(o);
+            changed(true);
+        } else {
+            notice(wide_ptr!("This device does not fit on that surface."));
+        }
     }
-    return true;
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_preview_keeps_its_preset_after_the_source_trees_are_gone() {
+        let preview = {
+            let lib=json::Owned::from_bytes(br#"{"items":{"lamp":{"id":"lamp","layer":"electrical","width":8,"height":4,"depth":7,"mount":"ceiling","defaultProps":{"a":1,"b":2}}}}"#).unwrap();
+            let mut drawing=json::Owned::from_bytes(br#"{"levels":[{"id":"one","height":104}],"settings":{"electrical":{"library":{"lightPath":"lamp"},"libraryProps":{"lightPath":{"b":7}}}}}"#).unwrap();
+            let graph = DetectedFaces::new(drawing.view(), c"one");
+            let build = |plan: PlanRef<'_>| {
+                let site = DeviceSite::new(
+                    lib.view(),
+                    plan,
+                    plan.field(c"levels").at(0),
+                    FaceView::detected(&graph),
+                    0.25,
+                );
+                site.device(v(4., 8.), EL_LIGHT, PlanRef::empty(), true, None)
+            };
+            let preview = build(drawing.view()).unwrap();
+            assert!(!drawing.view().has(c"objects"));
+            drawing
+                .edit()
+                .ensure_object(c"layerLocks")
+                .set_flag(c"electrical", true);
+            assert!(build(drawing.view()).is_none());
+            preview
+        };
+        let row = preview.view();
+        assert!(!row.has(c"id"));
+        assert_eq!(row.text(c"levelId"), c"one");
+        assert_eq!(row.num(c"elevation"), 100.);
+        assert_eq!(row.num(c"rotation"), 0.25);
+        assert_eq!(row.field(c"props").num(c"a"), 1.);
+        assert_eq!(row.field(c"props").num(c"b"), 7.);
+    }
+
+    #[test]
+    fn removed_surface_floor_is_rejected_before_choosing_a_nearby_level() {
+        let mut plan = json::Owned::from_bytes(
+            br#"{"levels":[{"id":"first","elevation":0},{"id":"gone","elevation":96}]}"#,
+        )
+        .unwrap();
+        let lib = json::Owned::from_bytes(
+            br#"{"items":{"el-added-light":{"id":"el-added-light","height":8}}}"#,
+        )
+        .unwrap();
+        let hit = PaintHit {
+            level: plan.edit().field(c"levels").at(1).as_mut_ptr(),
+            normal: V3 {
+                x: 0.,
+                y: -1.,
+                z: 0.,
+            },
+            elevation: 192.,
+            ..Default::default()
+        };
+        assert!(surface_device(lib.view(), plan.view(), &hit, EL_ADD_LIGHT, 0.).is_some());
+        plan.edit().field(c"levels").remove(1);
+        assert!(surface_device(lib.view(), plan.view(), &hit, EL_ADD_LIGHT, 0.).is_none());
+    }
+
+    #[test]
+    fn batch_connections_only_address_successfully_installed_devices() {
+        let lib = json::Owned::from_bytes(br#"{"items":{"lamp":{"electrical":{}}}}"#).unwrap();
+        let mut plan = json::Owned::from_bytes(
+            br#"{"objects":[{"id":"before","catalogId":"lamp","levelId":"f"}]}"#,
+        )
+        .unwrap();
+        let mut batch = DeviceBatch::default();
+        assert_eq!(batch.push(None), None);
+        for i in 0..4096 {
+            let mut draft = plan.view().field(c"objects").at(0).duplicate().unwrap();
+            draft
+                .edit()
+                .set_text(c"id", &std::ffi::CString::new(i.to_string()).unwrap());
+            assert_eq!(batch.push(Some(draft)), Some(i));
+        }
+        assert!(batch.push(Some(json::Owned::empty_object())).is_none());
+        batch.wires = vec![(0, 4095), (4096, 1), (0, usize::MAX)];
+        assert_eq!(batch.install(lib.view(), plan.edit()), 4096);
+        let wires = plan.view().field(c"wires");
+        assert_eq!(wires.count(), 1);
+        assert_eq!(wires.at(0).text(c"from"), c"0");
+        assert_eq!(wires.at(0).text(c"to"), c"4095");
+    }
+
+    #[test]
+    fn glazing_moves_an_outlet_sideways_before_lowering_it() {
+        let mut edge = Edge::new(PlanRef::empty(), v(0., 0.), v(100., 0.));
+        edge.mark(32., 68., 28., Barrier::Glazing, PlanRef::empty());
+        assert_eq!(edge.clear_glass(50., 40., 10., 90.), (27.5, 40.));
+        assert_eq!(edge.clear_glass(51., 40., 10., 90.), (72.5, 40.));
+        assert_eq!(edge.clear_glass(50., 40., 30., 70.), (50., 23.5));
+        assert_eq!(edge.clear_glass(50., 14., 10., 90.), (50., 14.));
+    }
+
+    #[test]
+    fn equally_wide_doors_keep_their_order_at_the_limit() {
+        let mut doors = Vec::new();
+        for i in 0..64 {
+            insert_ranked(&mut doors, 32, 36., i);
+        }
+        insert_ranked(&mut doors, 32, 42., 64);
+        assert_eq!(doors.len(), 32);
+        assert_eq!(doors[0], (42., 64));
+        assert_eq!(doors[1], (36., 0));
+        assert_eq!(doors[31], (36., 30));
+    }
 }

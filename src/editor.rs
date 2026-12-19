@@ -3268,7 +3268,9 @@ pub unsafe extern "C" fn finish_line(a: V, b: V) {
                     != 0
                 && !app().drag_ctrl.get()
             {
-                if drag_device(app().sel.get(), b) {
+                let row = app().sel.get();
+                if let Some(mount) = device_move(PlanRef::from_raw(row), b) {
+                    mount.apply(PlanEdit::from_raw(row));
                     changed(true);
                 }
             } else if selection_count() == 1 && (kitchen_item(app().sel.get()) as i32) != 0 {
