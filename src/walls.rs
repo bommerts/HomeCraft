@@ -1381,22 +1381,18 @@ pub unsafe extern "C" fn draw_wall(a: V, b: V, tool: i32, variant: i32) -> *mut 
     if !editor_available() {
         return null_mut();
     }
-    let mut attributes = WallAttributes::prepare(
-        unsafe { PlanEdit::from_raw(plan()) },
-        app().level.get(),
-        WallTool::read(tool, variant),
-    );
-    unsafe {
-        wall_with(
-            plan(),
-            level_id(),
-            a,
-            b,
-            attributes.width,
-            attributes.kind.as_ptr().cast_mut(),
-            attributes.fields.as_mut_ptr(),
-        )
-    }
+    // SAFETY: one drawing edit covers preparing the options and placement.
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let floor = app().level.get();
+    let level = drawing.view().field(c"levels").at(floor).id().to_owned();
+    let attributes =
+        WallAttributes::prepare(drawing.reborrow(), floor, WallTool::read(tool, variant));
+    let spec = WallSpec::new(&level, attributes.kind, attributes.width)
+        .with_fields(attributes.fields.view());
+    let Some(index) = spec.insert(&mut drawing, a, b) else {
+        return null_mut();
+    };
+    drawing.field(c"walls").at(index).as_mut_ptr()
 }
 
 pub(crate) struct WallArc {
@@ -1553,35 +1549,29 @@ pub unsafe extern "C" fn build_curve(a: V, b: V, through: V, facet: f64, variant
         curve.set_number(c"r", dist(a, arc.center));
         curve.set_number(c"facet", facet);
     }
-    let mut first: *mut Json = null_mut();
+    // SAFETY: each facet borrows the same private option tree. No row
+    // address is retained while the wall collection can still change.
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let level = drawing
+        .view()
+        .field(c"levels")
+        .at(app().level.get())
+        .id()
+        .to_owned();
+    let spec = WallSpec::new(&level, kind, width).with_fields(attrs.view());
     for pair in arc.points.windows(2) {
-        // SAFETY: the insertion copies the borrowed attributes, and returns
-        // a wall owned by the active plan or null for an invalid segment.
-        let w = unsafe {
-            wall_with(
-                plan(),
-                level_id(),
-                pair[0],
-                pair[1],
-                width,
-                kind.as_ptr().cast_mut(),
-                attrs.as_mut_ptr(),
-            )
-        };
-        if w.is_null() {
+        if spec.insert(&mut drawing, pair[0], pair[1]).is_none() {
             return false;
         }
-        if first.is_null()
-            && unsafe { PlanRef::from_raw(w) }
-                .field(c"curve")
-                .is(c"id", &key)
-        {
-            first = w;
-        }
     }
-    if first.is_null() {
+    let walls = drawing.view().field(c"walls");
+    let Some(index) = (0..walls.count()).find(|&i| {
+        walls.at(i).is(c"levelId", &level) && walls.at(i).field(c"curve").is(c"id", &key)
+    }) else {
         return false;
-    }
+    };
+    let first = drawing.field(c"walls").at(index).as_mut_ptr();
+    // SAFETY: placement is complete and the selected row is live.
     unsafe { select_curve(first) };
     true
 }

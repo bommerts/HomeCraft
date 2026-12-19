@@ -1214,21 +1214,15 @@ impl Chief<'_> {
                 options.edit().set_text(c"typeId", id);
                 *self.uses.entry(id.to_owned()).or_default() += 1;
             }
-            // SAFETY: the plan and options are separate live trees. The names
-            // and options are copied, and the result is only tested for null.
-            let placed = unsafe {
-                !wall_insert(
-                    self.plan.0,
-                    self.floors[floor].id.as_ptr().cast_mut(),
+            let spec =
+                WallSpec::new(&self.floors[floor].id, kind, width).with_fields(options.view());
+            let placed = spec
+                .import(
+                    &mut self.plan.edit(),
                     sub(wall.ends[0], self.shift),
                     sub(wall.ends[1], self.shift),
-                    width,
-                    kind.as_ptr().cast_mut(),
-                    options.0,
-                    false,
                 )
-                .is_null()
-            };
+                .is_some();
             if placed {
                 self.report.walls += 1;
             } else {

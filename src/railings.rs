@@ -1295,25 +1295,20 @@ pub unsafe extern "C" fn draw_railing(
     let variant = if deck { DECK_RAIL } else { DRAW_RAILING };
     let tool = (p == unsafe { plan() } && app().variant.get() == variant).then(WallTool::current);
     let level_id = unsafe { PlanRef::from_raw(level) }.id().to_owned();
-    let (mut options, width) = railing_parameters(
+    let (options, width) = railing_parameters(
         unsafe { PlanRef::from_raw(p) },
         app().level.get(),
         deck,
         tool,
     );
     let kind = if deck { c"deck-railing" } else { c"railing" };
-    // The strings and options are independent of the plan being modified.
-    unsafe {
-        wall_with(
-            p,
-            level_id.as_ptr().cast_mut(),
-            a,
-            b,
-            width,
-            kind.as_ptr().cast_mut(),
-            options.as_mut_ptr(),
-        )
-    }
+    let spec = WallSpec::new(&level_id, kind, width).with_fields(options.view());
+    // SAFETY: the level name and options are independent of the plan.
+    let mut drawing = unsafe { PlanEdit::from_raw(p) };
+    let Some(index) = spec.insert(&mut drawing, a, b) else {
+        return null_mut();
+    };
+    drawing.field(c"walls").at(index).as_mut_ptr()
 }
 
 #[test]
@@ -1536,11 +1531,16 @@ unsafe fn outline_stairwell(
     let edges = well_edges(PlanRef::from_raw(walls), &level_name, &q, &doors);
     let q = well_corners(&q, &edges);
     let mut before = detect(p, id(level));
-    // Every plan view below ends before the next edit.
-    let divider = |a: V, b: V| unsafe {
-        let w = wall_add(p, id(level), a, b, 2.0, c"divider".as_ptr().cast_mut());
-        if !w.is_null() {
-            PlanEdit::from_raw(w).set_text(c"stairwellOf", PlanRef::from_raw(o).id());
+    let stair = PlanRef::from_raw(o).id().to_owned();
+    let spec = WallSpec::new(&level_name, c"divider", 2.);
+    let divider = |a: V, b: V| {
+        // SAFETY: every divider takes a fresh, short drawing edit.
+        let mut drawing = unsafe { PlanEdit::from_raw(p) };
+        if let Some(index) = spec.insert(&mut drawing, a, b) {
+            drawing
+                .field(c"walls")
+                .at(index)
+                .set_text(c"stairwellOf", &stair);
         }
     };
     for (edge, (&a, &b)) in edges.iter().zip(q.iter().zip(q.iter().cycle().skip(1))) {

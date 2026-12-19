@@ -2483,21 +2483,6 @@ pub unsafe extern "C" fn erase(p: *mut Json, item: *mut Json) {
     }
 }
 
-unsafe fn copy_fields(dest: *mut Json, source: *mut Json) {
-    {
-        let mut i: i32 = 0;
-        while i < count(source) {
-            {
-                let field: *mut Json = at(source, i);
-                if !(strcmp((*field).key, c"id".as_ptr().cast_mut()) == 0) {
-                    put(dest, (*field).key, copy(field));
-                }
-            }
-            i += 1;
-        }
-    }
-}
-
 /// Split only a current row in the drawing. Adding the second wall may
 /// grow the array. Reopen each half by slot whenever it needs editing.
 pub(crate) fn cut_wall(plan: &mut PlanEdit<'_>, index: i32, pos: V) -> bool {
@@ -3488,47 +3473,46 @@ pub unsafe extern "C" fn join_wall(p: *mut Json, keep: *mut Json, other: *mut Js
     join_wall_rows(&mut plan, i, j).is_some()
 }
 
-unsafe fn join_end(
-    p: *mut Json,
-    w: *mut Json,
-    q: V,
+/// An insertion can join at either endpoint. Track the first resulting
+/// stretch as well as the current one as earlier slots disappear.
+fn join_end(
+    plan: &mut PlanEdit<'_>,
+    index: i32,
+    point: V,
     keep_new: bool,
-    merged: *mut bool,
-) -> *mut Json {
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(walls) {
-            {
-                let other: *mut Json = at(walls, i);
-                if w == other
-                    || !is(
-                        w,
-                        c"levelId".as_ptr().cast_mut(),
-                        text(other, c"levelId".as_ptr().cast_mut()),
-                    )
-                    || (dist(pt(other, c"a".as_ptr().cast_mut()), q) >= 0.5f64
-                        && dist(pt(other, c"b".as_ptr().cast_mut()), q) >= 0.5f64)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let keep: *mut Json = if (keep_new as i32) != 0 { w } else { other };
-                if join_wall(p, keep, if (keep_new as i32) != 0 { other } else { w }) {
-                    if !merged.is_null() {
-                        (*merged) = true;
-                    }
-                    return keep;
+    first: &mut Option<i32>,
+) -> (i32, bool) {
+    let n = plan.view().field(c"walls").count();
+    for other in 0..n {
+        let walls = plan.view().field(c"walls");
+        let row = walls.at(other);
+        if other == index
+            || !walls.at(index).is(c"levelId", row.text(c"levelId"))
+            || (dist(row.point(c"a"), point) >= 0.5 && dist(row.point(c"b"), point) >= 0.5)
+        {
+            continue;
+        }
+        let (keep, remove) = if keep_new {
+            (index, other)
+        } else {
+            (other, index)
+        };
+        if let Some(survivor) = join_wall_rows(plan, keep, remove) {
+            if let Some(previous) = first {
+                if *previous == remove {
+                    *previous = survivor;
+                } else if *previous > remove {
+                    *previous -= 1;
                 }
             }
-            i += 1;
+            return (survivor, true);
         }
     }
-    return w;
+    (index, false)
 }
 
+/// # Safety
+/// Same drawing and string requirements as wall_insert, without attributes.
 #[no_mangle]
 pub unsafe extern "C" fn wall_add(
     p: *mut Json,
@@ -3538,7 +3522,7 @@ pub unsafe extern "C" fn wall_add(
     thickness: f64,
     kind: *mut i8,
 ) -> *mut Json {
-    return wall_with(p, level, a, b, thickness, kind, null_mut::<Json>());
+    unsafe { wall_insert(p, level, a, b, thickness, kind, null_mut(), true) }
 }
 
 /// A point along a new wall where an existing wall starts, ends or meets it.
@@ -3589,132 +3573,85 @@ fn open_stretches(mut cuts: Vec<WallCut>) -> Vec<FreeWallInterval> {
     spans
 }
 
-unsafe fn replace_dividers(p: *mut Json, level: *mut i8, a: V, b: V, axis: V) {
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    {
-        let mut k: i32 = 0;
-        while k < 2 {
-            {
-                let cut: V = if k != 0 { a } else { b };
-                {
-                    let mut i: i32 = count(walls) - 1;
-                    'cycle2: while i >= 0 {
-                        {
-                            let w: *mut Json = at(walls, i);
-                            if !is(
-                                w,
-                                c"kind".as_ptr().cast_mut(),
-                                c"divider".as_ptr().cast_mut(),
-                            ) || !is(w, c"levelId".as_ptr().cast_mut(), level)
-                            {
-                                {
-                                    i -= 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let x: V = pt(w, c"a".as_ptr().cast_mut());
-                            let y: V = pt(w, c"b".as_ptr().cast_mut());
-                            if fabs(cross(axis, sub(x, a))) >= 0.5f64
-                                || fabs(cross(axis, sub(y, a))) >= 0.5f64
-                            {
-                                {
-                                    i -= 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if dist(cut, closest(cut, x, y)) < 0.5f64 {
-                                split_wall(p, w, cut);
-                            }
-                        }
-                        i -= 1;
-                    }
-                }
+fn replace_dividers(plan: &mut PlanEdit<'_>, level: &CStr, a: V, b: V, axis: V) {
+    let divider = |row: PlanRef| row.is(c"kind", c"divider") && row.is(c"levelId", level);
+    // Split at the far end first. Each pass visits only the existing
+    // rows, in descending order, even if a split appends another piece.
+    for cut in [b, a] {
+        for i in (0..plan.view().field(c"walls").count()).rev() {
+            let row = plan.view().field(c"walls").at(i);
+            if !divider(row) {
+                continue;
             }
-            k += 1;
+            let x = row.point(c"a");
+            let y = row.point(c"b");
+            if cross(axis, sub(x, a)).abs() >= 0.5 || cross(axis, sub(y, a)).abs() >= 0.5 {
+                continue;
+            }
+            if dist(cut, closest(cut, x, y)) < 0.5 {
+                cut_wall(plan, i, cut);
+            }
         }
     }
-    {
-        let mut i: i32 = count(walls) - 1;
-        while i >= 0 {
-            {
-                let w: *mut Json = at(walls, i);
-                if ((is(
-                    w,
-                    c"kind".as_ptr().cast_mut(),
-                    c"divider".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                    && (is(w, c"levelId".as_ptr().cast_mut(), level) as i32) != 0
-                    && dist(
-                        pt(w, c"a".as_ptr().cast_mut()),
-                        closest(pt(w, c"a".as_ptr().cast_mut()), a, b),
-                    ) < 0.5f64
-                    && dist(
-                        pt(w, c"b".as_ptr().cast_mut()),
-                        closest(pt(w, c"b".as_ptr().cast_mut()), a, b),
-                    ) < 0.5f64)
-                {
-                    erase(p, w);
-                }
-            }
-            i -= 1;
+    let on_span = |p: V| dist(p, closest(p, a, b)) < 0.5;
+    for i in (0..plan.view().field(c"walls").count()).rev() {
+        let row = plan.view().field(c"walls").at(i);
+        if divider(row) && on_span(row.point(c"a")) && on_span(row.point(c"b")) {
+            erase_row(PlanRef::empty(), plan, c"walls", i);
         }
     }
 }
 
-/// Find where a new wall is needed, splitting existing walls that it crosses.
-/// Also returns a wall that already covers it, or null.
-unsafe fn uncovered_spans(
-    p: *mut Json,
-    level: *mut i8,
+/// Find the parts of a wall still needed, splitting crossings as we go.
+/// Splits only append. The covering slot, when present, stays valid
+/// until another command removes or reorders walls.
+pub(crate) fn uncovered_spans(
+    plan: &mut PlanEdit<'_>,
+    level: &CStr,
     a: V,
     b: V,
     skip_auto: bool,
-) -> (Vec<FreeWallInterval>, *mut Json) {
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let len: f64 = dist(a, b);
-    let axis: V = unit(sub(b, a));
+) -> (Vec<FreeWallInterval>, Option<i32>) {
+    let len = dist(a, b);
+    if !len.is_finite() {
+        return (Vec::new(), None);
+    }
+    let axis = unit(sub(b, a));
     let mut cuts = vec![WallCut::default(), WallCut::new(len, 0)];
-    let mut covered: *mut Json = null_mut::<Json>();
-    // Splitting appends walls. They need no visit of their own.
-    for i in 0..count(walls) {
-        let w: *mut Json = at(walls, i);
-        if !is(w, c"levelId".as_ptr().cast_mut(), level)
-            || (skip_auto && flag(w, c"foundationAuto".as_ptr().cast_mut()))
-        {
+    let mut covered = None;
+    for i in 0..plan.view().field(c"walls").count() {
+        let wall = plan.view().field(c"walls").at(i);
+        if !wall.is(c"levelId", level) || (skip_auto && wall.flag(c"foundationAuto")) {
             continue;
         }
-        let x: V = sub(pt(w, c"a".as_ptr().cast_mut()), a);
-        let y: V = sub(pt(w, c"b".as_ptr().cast_mut()), a);
-        let dx: f64 = cross(axis, x);
-        let dy: f64 = cross(axis, y);
-        if fabs(dx) < 0.5f64 && fabs(dy) < 0.5f64 {
-            let s: f64 = dot(x, axis);
-            let t: f64 = dot(y, axis);
-            let lo: f64 = fmax(0.0f64, fmin(s, t));
-            let hi: f64 = fmin(len, fmax(s, t));
-            if hi - lo >= 0.5f64 {
-                if covered.is_null() || (lo <= len * 0.5f64 && hi >= len * 0.5f64) {
-                    covered = w;
+        let x = sub(wall.point(c"a"), a);
+        let y = sub(wall.point(c"b"), a);
+        let dx = cross(axis, x);
+        let dy = cross(axis, y);
+        if dx.abs() < 0.5 && dy.abs() < 0.5 {
+            let s = dot(x, axis);
+            let t = dot(y, axis);
+            let lo = fmax(0., fmin(s, t));
+            let hi = fmin(len, fmax(s, t));
+            if hi - lo >= 0.5 {
+                if covered.is_none() || (lo <= len * 0.5 && hi >= len * 0.5) {
+                    covered = Some(i);
                 }
                 cuts.push(WallCut::new(lo, 1));
                 cuts.push(WallCut::new(hi, -1));
             }
-        } else if (dx > 0.5f64 && dy < (-0.5f64)) || (dx < (-0.5f64) && dy > 0.5f64) {
-            let t: f64 = dot(axis, add(x, mul(sub(y, x), dx / (dx - dy))));
-            if t >= 1.0f64 && t <= len - 1.0f64 && split_wall(p, w, add(a, mul(axis, t))) {
+        } else if (dx > 0.5 && dy < -0.5) || (dx < -0.5 && dy > 0.5) {
+            let t = dot(axis, add(x, mul(sub(y, x), dx / (dx - dy))));
+            if t >= 1. && t <= len - 1. && cut_wall(plan, i, add(a, mul(axis, t))) {
                 cuts.push(WallCut::new(t, 0));
             }
-        } else if skip_auto && (fabs(dx) < 0.05f64 || fabs(dy) < 0.05f64) {
-            let first: bool = fabs(dx) < 0.05f64;
-            let t: f64 = dot(axis, if first { x } else { y });
-            if t >= 1.0f64 && t <= len - 1.0f64 {
+        } else if skip_auto && (dx.abs() < 0.05 || dy.abs() < 0.05) {
+            let first = dx.abs() < 0.05;
+            let t = dot(axis, if first { x } else { y });
+            if t >= 1. && t <= len - 1. {
+                let side = if first { dy } else { dx };
                 cuts.push(WallCut {
-                    side: if (if first { dy } else { dx }) > 0.0f64 {
-                        1
-                    } else {
-                        -1
-                    },
+                    side: if side > 0. { 1 } else { -1 },
                     ..WallCut::new(t, 0)
                 });
             }
@@ -3723,7 +3660,11 @@ unsafe fn uncovered_spans(
     (open_stretches(cuts), covered)
 }
 
-/// The caller frees the returned block through the CRT.
+/// # Safety
+/// The caller lends an editable drawing, a terminated level and distinct
+/// writable output slots (cover is optional). The returned array belongs
+/// to the caller and must be freed through the CRT. The covering wall, if
+/// any, stays in the drawing.
 #[no_mangle]
 pub unsafe extern "C" fn wall_spans(
     p: *mut Json,
@@ -3734,14 +3675,132 @@ pub unsafe extern "C" fn wall_spans(
     cover: *mut *mut Json,
     size: *mut i32,
 ) -> *mut FreeWallInterval {
-    let (spans, covered) = uncovered_spans(p, level, a, b, skip_auto);
-    if !cover.is_null() {
-        (*cover) = covered;
+    if size.is_null() {
+        return null_mut();
     }
-    (*size) = spans.len() as i32;
+    // SAFETY: initialize both outputs even on invalid input or count overflow.
+    unsafe {
+        size.write(0);
+        if !cover.is_null() {
+            cover.write(null_mut());
+        }
+    }
+    if p.is_null() || level.is_null() {
+        return null_mut();
+    }
+    // SAFETY: level may be stored in the plan, so copy it before splitting.
+    let name = unsafe { CStr::from_ptr(level) }.to_owned();
+    let mut plan = unsafe { PlanEdit::from_raw(p) };
+    let (spans, covered) = uncovered_spans(&mut plan, &name, a, b, skip_auto);
+    let Ok(n) = i32::try_from(spans.len()) else {
+        return null_mut();
+    };
+    if let Some(index) = covered.filter(|_| !cover.is_null()) {
+        unsafe { cover.write(plan.field(c"walls").at(index).as_mut_ptr()) };
+    }
+    unsafe { size.write(n) };
     own_slice(&spans)
 }
 
+/// Input properties borrow the caller's draft, independently of the
+/// wall array. Import mode keeps adjoining records separate and treats
+/// full overlap as a skipped record.
+#[derive(Clone, Copy)]
+pub(crate) struct WallSpec<'a> {
+    level: &'a CStr,
+    kind: &'a CStr,
+    thickness: f64,
+    fields: PlanRef<'a>,
+}
+impl<'a> WallSpec<'a> {
+    pub(crate) fn new(level: &'a CStr, kind: &'a CStr, thickness: f64) -> Self {
+        Self {
+            level,
+            kind,
+            thickness,
+            fields: PlanRef::empty(),
+        }
+    }
+    pub(crate) fn with_fields(self, fields: PlanRef<'a>) -> Self {
+        Self { fields, ..self }
+    }
+
+    pub(crate) fn insert(self, plan: &mut PlanEdit<'_>, a: V, b: V) -> Option<i32> {
+        self.place(plan, a, b, true)
+    }
+    pub(crate) fn import(self, plan: &mut PlanEdit<'_>, a: V, b: V) -> Option<i32> {
+        self.place(plan, a, b, false)
+    }
+
+    fn place(self, plan: &mut PlanEdit<'_>, a: V, b: V, interactive: bool) -> Option<i32> {
+        let floor = plan.view().field(c"levels").find_id(self.level);
+        let len = dist(a, b);
+        if floor.is_null()
+            || len < 1.
+            || self.thickness <= 0.
+            || !(len + self.thickness).is_finite()
+        {
+            return None;
+        }
+        let half = self.kind == c"half";
+        let height = self
+            .fields
+            .number(c"height", if half { 42. } else { floor.num(c"height") });
+        let finish = self.fields.number(c"heightB", height);
+        let kind = if half { c"wall" } else { self.kind };
+        let axis = unit(sub(b, a));
+        if kind != c"divider" {
+            replace_dividers(plan, self.level, a, b, axis);
+        }
+        let (spans, covered) = uncovered_spans(plan, self.level, a, b, false);
+        let merge = interactive
+            && plan
+                .view()
+                .settings()
+                .option(c"autoMergeCollinearWalls", true)
+            && !self.fields.has(c"curve");
+        let mut first = None;
+        for FreeWallInterval { start: x, end: y } in spans {
+            let start = if x <= 0. { a } else { add(a, mul(axis, x)) };
+            let end = if y >= len { b } else { add(a, mul(axis, y)) };
+            let mut index = plan.view().field(c"walls").count();
+            let mut wall = plan.append_entity(c"walls", Some(self.level));
+            if wall.view().is_null() {
+                return None;
+            }
+            for field in self.fields.children() {
+                if let Some(key) = field.key().filter(|&name| name != c"id") {
+                    wall.copy_value(key, field);
+                }
+            }
+            wall.set_point(c"a", start);
+            wall.set_point(c"b", end);
+            wall.set_number(c"height", height + (finish - height) * x / len);
+            wall.set_number(c"thickness", self.thickness);
+            if ((finish - height) * (y - x) / len).abs() > 0.01 {
+                wall.set_number(c"heightB", height + (finish - height) * y / len);
+            } else {
+                wall.unset(c"heightB");
+            }
+            if kind != c"wall" {
+                wall.set_text(c"kind", kind);
+            }
+            if merge {
+                let (current, joined) = join_end(plan, index, start, false, &mut first);
+                index = join_end(plan, current, end, joined, &mut first).0;
+            }
+            first.get_or_insert(index);
+        }
+        if interactive {
+            first.or(covered)
+        } else {
+            first
+        }
+    }
+}
+
+/// # Safety
+/// Same requirements as wall_insert with interactive joining enabled.
 #[no_mangle]
 pub unsafe extern "C" fn wall_with(
     p: *mut Json,
@@ -3752,11 +3811,13 @@ pub unsafe extern "C" fn wall_with(
     kind: *mut i8,
     attributes: *mut Json,
 ) -> *mut Json {
-    return wall_insert(p, level, a, b, thickness, kind, attributes, true);
+    unsafe { wall_insert(p, level, a, b, thickness, kind, attributes, true) }
 }
 
-/* Importers must keep adjoining walls distinct and detect fully overlapped records. */
-
+/// # Safety
+/// Lend a writable plan, terminated level and kind, and optionally a
+/// readable attribute tree. They may point into walls removed during
+/// placement. The returned wall belongs to the plan.
 #[no_mangle]
 pub unsafe extern "C" fn wall_insert(
     p: *mut Json,
@@ -3764,87 +3825,30 @@ pub unsafe extern "C" fn wall_insert(
     a: V,
     b: V,
     thickness: f64,
-    mut kind: *mut i8,
+    kind: *mut i8,
     attributes: *mut Json,
     interactive: bool,
 ) -> *mut Json {
-    let l: *mut Json = find_id(get(p, c"levels".as_ptr().cast_mut()), level);
-    let len: f64 = dist(a, b);
-    if (l.is_null()
-        || len < 1.0f64
-        || thickness <= 0.0f64
-        || !(fpclassify(2, 1, -1i32, -2i32, 0, (len + thickness) as f64) <= 0))
-    {
-        return null_mut::<Json>();
+    if p.is_null() || level.is_null() || kind.is_null() {
+        return null_mut();
     }
-    let height: f64 = number(
-        attributes,
-        c"height".as_ptr().cast_mut(),
-        if strcmp(kind, c"half".as_ptr().cast_mut()) == 0 {
-            42.0f64
-        } else {
-            num(l, c"height".as_ptr().cast_mut())
-        },
-    );
-    let finish: f64 = number(attributes, c"heightB".as_ptr().cast_mut(), height);
-    if strcmp(kind, c"half".as_ptr().cast_mut()) == 0 {
-        kind = c"wall".as_ptr().cast_mut();
-    }
-    let axis: V = unit(sub(b, a));
-    if !(strcmp(kind, c"divider".as_ptr().cast_mut()) == 0) {
-        replace_dividers(p, level, a, b, axis);
-    }
-    let mut first: *mut Json = null_mut::<Json>();
-    let (spans, covered) = uncovered_spans(p, level, a, b, false);
-    let merge: bool = (interactive as i32) != 0
-        && (option(
-            settings(p),
-            c"autoMergeCollinearWalls".as_ptr().cast_mut(),
-            true,
-        ) as i32)
-            != 0
-        && get(attributes, c"curve".as_ptr().cast_mut()).is_null();
-    for FreeWallInterval { start: x, end: y } in spans {
-        let start: V = if x <= 0.0f64 { a } else { add(a, mul(axis, x)) };
-        let end: V = if y >= len { b } else { add(a, mul(axis, y)) };
-        let mut w: *mut Json = create(p, c"walls".as_ptr().cast_mut(), level);
-        if !attributes.is_null() {
-            copy_fields(w, attributes);
-        }
-        setpt(w, c"a".as_ptr().cast_mut(), start);
-        setpt(w, c"b".as_ptr().cast_mut(), end);
-        setnum(
-            w,
-            c"height".as_ptr().cast_mut(),
-            height + ((finish - height) * x) / len,
-        );
-        setnum(w, c"thickness".as_ptr().cast_mut(), thickness);
-        if fabs(((finish - height) * (y - x)) / len) > 0.01f64 {
-            setnum(
-                w,
-                c"heightB".as_ptr().cast_mut(),
-                height + ((finish - height) * y) / len,
-            );
-        } else {
-            unset(w, c"heightB".as_ptr().cast_mut());
-        }
-        if !(strcmp(kind, c"wall".as_ptr().cast_mut()) == 0) {
-            setstr(w, c"kind".as_ptr().cast_mut(), kind);
-        }
-        if merge {
-            let mut joined: bool = false;
-            w = join_end(p, w, start, false, &raw mut joined);
-            w = join_end(p, w, end, joined, null_mut::<bool>());
-        }
-        if first.is_null() {
-            first = w;
-        }
-    }
-    return if !first.is_null() || !interactive {
-        first
-    } else {
-        covered
+    // SAFETY: detach every potentially aliased input before any edits.
+    let (level, kind, attributes) = unsafe {
+        (
+            CStr::from_ptr(level).to_owned(),
+            CStr::from_ptr(kind).to_owned(),
+            PlanRef::from_raw(attributes).duplicate(),
+        )
     };
+    let fields = attributes
+        .as_ref()
+        .map_or(PlanRef::empty(), json::Owned::view);
+    let spec = WallSpec::new(&level, &kind, thickness).with_fields(fields);
+    let mut plan = unsafe { PlanEdit::from_raw(p) };
+    let Some(index) = spec.place(&mut plan, a, b, interactive) else {
+        return null_mut();
+    };
+    plan.field(c"walls").at(index).as_mut_ptr()
 }
 
 /// Positions along a wall that another opening's center rules out.
@@ -4880,6 +4884,87 @@ mod tests {
         assert_eq!(object_size([usize::MAX].into_iter()), None);
         let empty = unsafe { assemble_fields(&[], &[]) }.unwrap();
         assert_eq!(empty.as_bytes(), b"{}");
+    }
+
+    #[test]
+    fn insertion_detaches_native_inputs_before_replacing_a_divider() {
+        let mut plan=json::Owned::from_bytes(br#"{
+            "levels":[{"id":"L","height":108}],
+            "walls":[{"id":"old","levelId":"L","kind":"divider","a":{"x":0},"b":{"x":240},
+                "newKind":"wall","options":{"id":"ignore","typeId":"stone","height":86,"heightB":132}}],
+            "objectLayers":{"wall:old":"hidden"}
+        }"#).unwrap();
+        let divider = plan.view().field(c"walls").at(0);
+        let level = divider.text(c"levelId").as_ptr().cast_mut();
+        let kind = divider.text(c"newKind").as_ptr().cast_mut();
+        let options = divider.field(c"options").as_ptr().cast_mut();
+        // SAFETY: all three borrowed inputs are live at entry, inside
+        // the sole divider which placement is expected to remove.
+        let result = unsafe {
+            wall_insert(
+                plan.as_mut_ptr(),
+                level,
+                v(0., 0.),
+                v(240., 0.),
+                6.,
+                kind,
+                options,
+                true,
+            )
+        };
+        let walls = plan.view().field(c"walls");
+        assert_eq!(walls.count(), 1);
+        let row = walls.resolve_child(result);
+        assert!(!row.is_null() && row.id() != c"old" && row.id() != c"ignore");
+        assert!(row.is(c"levelId", c"L") && row.is(c"typeId", c"stone"));
+        assert_eq!(row.num(c"height"), 86.);
+        assert_eq!(row.num(c"heightB"), 132.);
+        assert!(!row.has(c"kind"));
+        assert!(!plan.view().field(c"objectLayers").has(c"wall:old"));
+    }
+
+    #[test]
+    fn wall_insertion_checks_geometry_and_preserves_import_overlap_rules() {
+        let mut p =
+            json::Owned::from_bytes(br#"{"levels":[{"id":"L","height":100}],"walls":[]}"#).unwrap();
+        let add = WallSpec::new(c"L", c"wall", 6.);
+        let a = v(0., 0.);
+        let b = v(100., 0.);
+        let c = v(200., 0.);
+        assert!(add.insert(&mut p.edit(), a, v(f64::NAN, 0.)).is_none());
+        assert!(WallSpec::new(c"L", c"wall", f64::INFINITY)
+            .insert(&mut p.edit(), a, b)
+            .is_none());
+        assert!(WallSpec::new(c"missing", c"wall", 6.)
+            .insert(&mut p.edit(), a, b)
+            .is_none());
+        assert_eq!(add.import(&mut p.edit(), a, b), Some(0));
+        assert_eq!(add.import(&mut p.edit(), b, c), Some(1));
+        assert_eq!(add.import(&mut p.edit(), a, c), None);
+        assert_eq!(add.insert(&mut p.edit(), a, c), Some(1));
+        assert_eq!(p.view().field(c"walls").count(), 2);
+        let before = p.view().stamp(0);
+        // SAFETY: a null length output cannot receive the allocation.
+        let spans = unsafe {
+            wall_spans(
+                p.as_mut_ptr(),
+                c"L".as_ptr().cast_mut(),
+                v(50., -20.),
+                v(50., 20.),
+                false,
+                null_mut(),
+                null_mut(),
+            )
+        };
+        assert!(spans.is_null());
+        assert_eq!(p.view().stamp(0), before);
+        let (spans, cover) = uncovered_spans(&mut p.edit(), c"L", v(50., -20.), v(50., 20.), false);
+        assert!(cover.is_none());
+        assert_eq!(
+            spans.iter().map(|s| (s.start, s.end)).collect::<Vec<_>>(),
+            [(0., 20.), (20., 40.)]
+        );
+        assert_eq!(p.view().field(c"walls").count(), 3);
     }
 
     #[test]

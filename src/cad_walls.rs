@@ -806,43 +806,57 @@ fn import_visible(drawing: PlanRef, placed: PlanRef) -> bool {
     !placed.is_null() && on_level(placed, drawing) && !imported_source(drawing, placed).is_null()
 }
 
-/// Use the regular wall command so intersections split at crossings and
-/// existing walls or openings aren't duplicated. Roll back excessive cuts.
-/// Returns the number of walls added, or -1 when there are too many.
-///
+/// Split at crossings without duplicating covered walls or openings.
+/// The caller rolls back the full command on excessive cuts.
+fn place_traces(mut drawing: PlanEdit, level: i32, walls: &[WallTrace]) -> Option<i32> {
+    let before = drawing.view().field(c"walls").count();
+    let floor = drawing.view().field(c"levels").at(level);
+    if floor.is_null() {
+        return Some(0);
+    }
+    let id = floor.id().to_owned();
+    let mut added = 0;
+    for w in walls {
+        let (spans, cover) = uncovered_spans(&mut drawing, &id, w.a, w.b, false);
+        let existing = drawing.view().field(c"walls");
+        if spans.is_empty() && !cover.is_some_and(|i| existing.at(i).is(c"kind", c"divider")) {
+            continue;
+        }
+        if i64::from(existing.count() - before) + i64::try_from(spans.len()).ok()? > 8192 {
+            return None;
+        }
+        if WallSpec::new(&id, c"wall", w.thickness)
+            .insert(&mut drawing, w.a, w.b)
+            .is_some()
+        {
+            added += 1;
+        }
+    }
+    Some(added)
+}
+
 /// # Safety
-/// No borrow of the current plan may be in use.
+/// The editor lends its plan for this command. No other reference
+/// into the drawing may survive the rollback or refresh.
 unsafe fn add_traces(walls: Option<&[WallTrace]>) -> i32 {
     let Some(walls) = walls else {
         return -1;
     };
-    let mut added = 0;
-    let p = plan();
-    let existing = get(p, c"walls".as_ptr().cast_mut());
-    let before = count(existing);
-    let level = level_id();
-    for w in walls {
-        let mut free_count = 0;
-        let mut cover = null_mut();
-        let parts = wall_spans(p, level, w.a, w.b, false, &mut cover, &mut free_count);
-        free(parts.cast());
-        if free_count == 0 && !PlanRef::from_raw(cover).is(c"kind", c"divider") {
-            continue;
-        }
-        if (count(existing) - before) + free_count > 8192 {
-            travel(app().doc.as_ptr(), 0);
-            select_one(null_mut());
-            refresh();
-            return -1;
-        }
-        let kind = c"wall".as_ptr().cast_mut();
-        if !wall_add(p, level, w.a, w.b, w.thickness, kind).is_null() {
-            added += 1;
-        }
+    let drawing = unsafe { PlanEdit::from_raw(plan()) };
+    if let Some(added) = place_traces(drawing, app().level.get(), walls) {
+        return added;
     }
-    added
+    // SAFETY: the drawing edit has ended before restoring the checkpoint.
+    unsafe {
+        travel(app().doc.as_ptr(), 0);
+        select_one(null_mut());
+        refresh();
+    }
+    -1
 }
 
+/// # Safety
+/// Run as a single editor command with exclusive drawing access.
 #[no_mangle]
 pub unsafe extern "C" fn walls_from_cad(
     pairs: bool,

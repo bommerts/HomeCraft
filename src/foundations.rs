@@ -860,42 +860,25 @@ unsafe fn foundation_tags(p: *mut Json, level: *mut Json, above: FaceView<'_>) -
 
 /// Joins the lines for a foundation level, then cuts them around walls the
 /// user drew by hand. Returns false when the pieces exceed the segment limit.
-unsafe fn layout_supports(p: *mut Json, level: *mut Json, lines: &mut Vec<Support>) -> bool {
-    let manual: bool = {
-        // SAFETY: nothing edits the plan while these views are in use.
-        let plan = PlanRef::from_raw(p);
-        let floor = PlanRef::from_raw(level);
-        join_lines(lines, Some(&level_breaks(plan, floor)));
-        items(plan.field(c"walls"))
-            .any(|w| w.is(c"levelId", floor.id()) && !w.flag(c"foundationAuto"))
-    };
-    if !manual {
+fn layout_supports(mut plan: PlanEdit, level: &CStr, lines: &mut Vec<Support>) -> bool {
+    let floor = plan.view().field(c"levels").find_id(level);
+    if floor.is_null() {
+        return false;
+    }
+    join_lines(lines, Some(&level_breaks(plan.view(), floor)));
+    if !items(plan.view().field(c"walls"))
+        .any(|w| w.is(c"levelId", level) && !w.flag(c"foundationAuto"))
+    {
         return true;
     }
-    let mut pieces: Vec<Support> = Vec::new();
+    let mut pieces = Vec::new();
     for s in lines.iter() {
-        let mut size: i32 = 0;
-        let spans: *mut FreeWallInterval = wall_spans(
-            p,
-            id(level),
-            s.a,
-            s.b,
-            true,
-            null_mut::<*mut Json>(),
-            &raw mut size,
-        );
-        let open: Vec<FreeWallInterval> = if spans.is_null() || size <= 0 {
-            Vec::new()
-        } else {
-            // SAFETY: wall_spans returns `size` entries which the caller frees.
-            std::slice::from_raw_parts(spans, size as usize).to_vec()
-        };
-        free(spans as *mut c_void);
+        let (open, _) = uncovered_spans(&mut plan, level, s.a, s.b, true);
         if open.len() > BASE_SEGMENTS as usize - pieces.len() {
             return false;
         }
-        let axis: V = unit(sub(s.b, s.a));
-        for span in &open {
+        let axis = unit(sub(s.b, s.a));
+        for span in open {
             pieces.push(Support {
                 a: precise(add(s.a, mul(axis, span.start))),
                 b: precise(add(s.a, mul(axis, span.end))),
@@ -904,7 +887,7 @@ unsafe fn layout_supports(p: *mut Json, level: *mut Json, lines: &mut Vec<Suppor
         }
     }
     *lines = pieces;
-    return true;
+    true
 }
 
 #[derive(Copy, Clone)]
@@ -1048,7 +1031,8 @@ unsafe fn restore_openings(p: *mut Json, level: *mut Json, open: &[SupportedOpen
 }
 
 unsafe fn match_supports(p: *mut Json, level: *mut Json, lines: &mut Vec<Support>) -> bool {
-    if !layout_supports(p, level, lines) {
+    let floor = PlanRef::from_raw(level).id().to_owned();
+    if !layout_supports(PlanEdit::from_raw(p), &floor, lines) {
         return false;
     }
     let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
