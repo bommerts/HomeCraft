@@ -5867,24 +5867,33 @@ pub unsafe extern "C" fn update_dormer_pitch(o: *mut Json, old_default: f64, old
     adjust_dormer_pitch(unsafe { PlanEdit::from_raw(o) }, old_default, old_pitch);
 }
 
+pub(crate) fn plane_pitch_for(drawing: PlanRef, preset: AppPart1, ceiling: bool) -> f64 {
+    let default = drawing.settings().number(c"roofPitch", 6.);
+    if ceiling {
+        if preset.ceiling_pitch_set {
+            preset.ceiling_pitch
+        } else {
+            clamp(default, 0., 24.)
+        }
+    } else if preset.pitch_set {
+        preset.pitch
+    } else {
+        default
+    }
+}
+
+/// # Safety
+/// The current drawing remains readable for the preset lookup.
 #[no_mangle]
 pub unsafe extern "C" fn plane_pitch() -> f64 {
-    if app().variant.get() == CEILING_PLANE {
-        return if (app().roof_preset.get().ceiling_pitch_set as i32) != 0 {
-            app().roof_preset.get().ceiling_pitch
-        } else {
-            clamp(
-                number(settings(plan()), c"roofPitch".as_ptr().cast_mut(), 6.0f64),
-                0.0f64,
-                24.0f64,
-            )
-        };
+    if !editor_available() {
+        return 6.;
     }
-    return if (app().roof_preset.get().pitch_set as i32) != 0 {
-        app().roof_preset.get().pitch
-    } else {
-        number(settings(plan()), c"roofPitch".as_ptr().cast_mut(), 6.0f64)
-    };
+    plane_pitch_for(
+        unsafe { PlanRef::from_raw(plan()) },
+        app().roof_preset.get(),
+        app().variant.get() == CEILING_PLANE,
+    )
 }
 
 #[no_mangle]

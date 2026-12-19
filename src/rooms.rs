@@ -2932,63 +2932,109 @@ const CEILING_TYPES: [&CStr; 6] = [
     c"none",
 ];
 
-unsafe fn ceiling_editable(tag: *mut Json) -> bool {
-    return !layer_locked(object_layer(plan(), tag, c"rooms".as_ptr().cast_mut()))
-        && !item_locked(tag);
-}
-
-unsafe fn ceiling_kind(tag: *mut Json) -> i32 {
-    let spec = PlanRef::from_raw(tag).field(c"ceiling");
-    let index = CEILING_TYPES
-        .iter()
-        .position(|type_| spec.is(c"type", type_));
+fn ceiling_kind(tag: PlanRef) -> i32 {
+    let spec = tag.field(c"ceiling");
+    let index = CEILING_TYPES.iter().position(|kind| spec.is(c"type", kind));
     FLAT_CEILING + index.unwrap_or(0) as i32
 }
 
-// Return zero for an empty selection and -1 when the rooms have different ceilings.
-
-#[no_mangle]
-pub unsafe extern "C" fn selected_ceiling() -> i32 {
-    let mut value: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < selection_count() {
-            {
-                let tag: *mut Json = selected_at(i);
-                if get(tag, c"at".as_ptr().cast_mut()).is_null()
-                    || room_index(tag) < 0
-                    || !ceiling_editable(tag)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let kind: i32 = ceiling_kind(tag);
-                if value != 0 && value != kind {
-                    return -1i32;
-                }
-                value = kind;
-            }
-            i += 1;
-        }
-    }
-    return value;
+#[derive(PartialEq, Eq)]
+struct SelectedRoom {
+    identity: *mut Json,
+    index: i32,
+    kind: i32,
 }
 
+fn ceiling_selection(
+    library: PlanRef,
+    drawing: PlanRef,
+    refs: PlanRef,
+    faces: FaceView,
+) -> Vec<SelectedRoom> {
+    let tags = drawing.field(c"roomTags");
+    let temporary = refs.field(c"roomTags");
+    (0..app().selection_len())
+        .filter_map(|i| {
+            let identity = app().selection_at(i as i32);
+            let stored = tags.resolve_child(identity);
+            let (tag, index) = if !stored.is_null() {
+                let i = faces.rooms().iter().position(|r| r.tag == identity)?;
+                (stored, i as i32)
+            } else {
+                let tmp = temporary.resolve_child(identity);
+                if tmp.is_null() {
+                    return None;
+                }
+                (tmp, faces.room_at(tmp.point(c"at")))
+            };
+            (index >= 0 && tag.has(c"at") && can_edit_ceiling(library, drawing, tag)).then_some(
+                SelectedRoom {
+                    identity,
+                    index,
+                    kind: ceiling_kind(tag),
+                },
+            )
+        })
+        .collect()
+}
+
+fn common_ceiling(rows: &[SelectedRoom]) -> i32 {
+    let Some(first) = rows.first() else {
+        return 0;
+    };
+    if rows.iter().all(|row| row.kind == first.kind) {
+        first.kind
+    } else {
+        -1
+    }
+}
+
+/// # Safety
+/// The current room graph and selected tag collections are readable
+/// on this thread. The returned identities are for comparison only.
+unsafe fn active_ceilings() -> Vec<SelectedRoom> {
+    if !editor_available() {
+        return Vec::new();
+    }
+    unsafe {
+        ceiling_selection(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(app().room_refs.get()),
+            FaceView::from_raw(app().faces.as_ptr()),
+        )
+    }
+}
+
+/// # Safety
+/// Called with the editor's current graph. Zero means no editable room
+/// and minus one means the selected rooms have different ceiling types.
+#[no_mangle]
+pub unsafe extern "C" fn selected_ceiling() -> i32 {
+    common_ceiling(&unsafe { active_ceilings() })
+}
+
+fn unlocked_planes(library: PlanRef, drawing: PlanRef) -> Vec<i32> {
+    let planes = drawing.field(c"ceilingPlanes");
+    (0..planes.count())
+        .filter(|&i| !group_locked(library, drawing, c"ceilingPlanes", planes.at(i)))
+        .collect()
+}
+
+/// # Safety
+/// The active drawing and catalog are readable on the editor thread.
 #[no_mangle]
 pub unsafe extern "C" fn can_delete_ceilings() -> bool {
-    let planes: *mut Json = get(plan(), c"ceilingPlanes".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(planes) {
-            if !item_locked(at(planes, i)) {
-                return true;
-            }
-            i += 1;
-        }
+    if !editor_available() {
+        return false;
     }
-    return false;
+    let (library, drawing) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+        )
+    };
+    !unlocked_planes(library, drawing).is_empty()
 }
 
 pub(crate) fn plane_outline(plane: PlanRef<'_>) -> [V; 4] {
@@ -3036,7 +3082,7 @@ fn below_plane(library: PlanRef, drawing: PlanRef, faces: FaceView, outline: &[V
 /// # Safety
 /// The drawing and current graph are writable on the editor thread.
 /// Release the read views before any saved tags are attached.
-unsafe fn switch_below(outline: &[V; 4], apply: bool) -> i32 {
+unsafe fn switch_below(outline: &[V; 4]) {
     let (library, drawing, faces) = unsafe {
         (
             PlanRef::from_raw(scene_library().data),
@@ -3045,222 +3091,228 @@ unsafe fn switch_below(outline: &[V; 4], apply: bool) -> i32 {
         )
     };
     let indices = below_plane(library, drawing, faces, outline);
-    if apply {
-        for &index in &indices {
-            let tag = unsafe { stored_room(index) };
-            if tag.is_null() {
-                continue;
-            }
-            let mut row = unsafe { PlanEdit::from_raw(tag) };
-            let mut spec = row.ensure_object(c"ceiling");
-            spec.set_text(c"type", c"cathedral");
-            spec.unset(c"followRoof");
+    for index in indices {
+        let tag = unsafe { stored_room(index) };
+        if tag.is_null() {
+            continue;
         }
+        let mut row = unsafe { PlanEdit::from_raw(tag) };
+        let mut spec = row.ensure_object(c"ceiling");
+        spec.set_text(c"type", c"cathedral");
+        spec.unset(c"followRoof");
     }
-    indices.len() as i32
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
 struct CeilingEdit {
-    pub plane: *mut Json,
-    pub inside: f64,
-    pub angle: [i8; 64],
-    pub ridge: [i8; 64],
-    pub rooms: [i8; 96],
-}
-impl Default for CeilingEdit {
-    fn default() -> Self {
-        Self {
-            plane: null_mut(),
-            inside: 0.0,
-            angle: [0; 64],
-            ridge: [0; 64],
-            rooms: [0; 96],
-        }
-    }
+    initial: json::Owned,
+    row: DrawingRow,
+    view: ViewMark,
+    inside: f64,
 }
 
-unsafe extern "C" fn ceiling_edit_values(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
-    let d: *mut CeilingEdit = context as *mut CeilingEdit;
-    let o: *mut Json = copy((*d).plane);
-    merge_fields(o, changes);
-    if flag(changes, c"reverse".as_ptr().cast_mut()) {
-        setpt(
-            o,
-            c"up".as_ptr().cast_mut(),
-            mul(pt(o, c"up".as_ptr().cast_mut()), -1i32 as f64),
-        );
+fn reverse_plane(mut plane: PlanEdit) {
+    if plane.view().flag(c"reverse") {
+        let up = plane.view().point(c"up");
+        plane.set_point(c"up", mul(up, -1.));
     }
-    let height: f64 = number(changes, c"_inside".as_ptr().cast_mut(), (*d).inside);
-    let pitch: f64 = num(o, c"pitch".as_ptr().cast_mut());
-    snprintf(
-        &raw mut (*d).angle as *mut i8,
-        size_of::<[i8; 64]>(),
-        c"%.1f degrees".as_ptr().cast_mut(),
-        (atan(pitch / 12.0f64) * 180.0f64) / 3.141592653589793f64,
-    );
-    plan_length(
-        &raw mut (*d).ridge as *mut i8,
-        height + (pitch * num(o, c"depth".as_ptr().cast_mut())) / 12.0f64,
-        plan(),
-    );
-    let n: i32 = switch_below(&plane_outline(PlanRef::from_raw(o)), false);
-    snprintf(
-        &raw mut (*d).rooms as *mut i8,
-        size_of::<[i8; 96]>(),
-        c"%d room%s with a flat ceiling".as_ptr().cast_mut(),
-        n,
-        if n == 1 {
-            c"".as_ptr().cast_mut()
-        } else {
-            c"s".as_ptr().cast_mut()
-        },
-    );
-    drop(o);
-    refresh_inspector_field(h, c"_angle".as_ptr().cast_mut());
-    refresh_inspector_field(h, c"_ridge".as_ptr().cast_mut());
-    refresh_inspector_field(h, c"_flat".as_ptr().cast_mut());
-    enable_inspector_field(h, c"_switch".as_ptr().cast_mut(), n > 0);
+    plane.unset(c"reverse");
 }
 
-unsafe fn plane_settings(plane: *mut Json) -> bool {
-    let elev: f64 = num(floor_data(), c"elevation".as_ptr().cast_mut());
-    let h: f64 = elev + num(plane, c"height".as_ptr().cast_mut());
-    let mut baseline: [i8; 64] = [0; 64];
-    let mut edit: CeilingEdit = CeilingEdit {
-        plane: plane,
-        inside: h,
-        ..Default::default()
+fn ceiling_readouts(drawing: PlanRef, plane: PlanRef, base: f64, rooms: usize) -> [CString; 3] {
+    let inside = plane.number(c"_inside", base);
+    let pitch = plane.num(c"pitch");
+    let degrees = atan(pitch / 12.) * 180. / std::f64::consts::PI;
+    let ridge = inside + (pitch * plane.num(c"depth")) / 12.;
+    [
+        CString::new(format!("{degrees:.1} degrees")).unwrap_or_default(),
+        CString::new(plan_length_text(drawing, ridge).as_bytes()).unwrap_or_default(),
+        CString::new(format!(
+            "{rooms} room{} with a flat ceiling",
+            if rooms == 1 { "" } else { "s" }
+        ))
+        .unwrap_or_default(),
+    ]
+}
+
+unsafe extern "C" fn ceiling_edit_values(h: *mut c_void, changes: *mut Json, token: *mut c_void) {
+    let Some(edit) = InspectorContext::<CeilingEdit>::lookup(token) else {
+        return;
     };
-    plan_length(&raw mut baseline as *mut i8, length(vec(plane)), plan());
-    let mut f: [Setting; 9] = [
-        Setting {
-            page: wide_ptr!("Plane"),
-            path: c"pitch".as_ptr().cast_mut(),
-            label: wide_ptr!("Pitch"),
-            type_: ROOF_PITCH,
-            initial: 6.0f64,
-            min: 0.0f64,
-            max: 24.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Plane"),
-            path: c"_angle".as_ptr().cast_mut(),
-            label: wide_ptr!("Angle"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut edit.angle as *mut i8,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Plane"),
-            path: c"_inside".as_ptr().cast_mut(),
-            label: wide_ptr!("Height inside wall"),
-            type_: DISTANCE,
-            initial: h,
-            min: elev + 12.0f64,
-            max: elev + 1200.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Plane"),
-            path: c"_ridge".as_ptr().cast_mut(),
-            label: wide_ptr!("Ridge height"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut edit.ridge as *mut i8,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Plane"),
-            path: c"depth".as_ptr().cast_mut(),
-            label: wide_ptr!("Horizontal depth"),
-            type_: POSITIVE,
-            initial: 120.0f64,
-            min: 6.0f64,
-            max: 10000000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Plane"),
-            path: c"_baseline".as_ptr().cast_mut(),
-            label: wide_ptr!("Baseline length"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut baseline as *mut i8,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Plane"),
-            path: c"reverse".as_ptr().cast_mut(),
-            label: wide_ptr!("Reverse direction"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Plane"),
-            path: c"_flat".as_ptr().cast_mut(),
-            label: wide_ptr!("Rooms below"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut edit.rooms as *mut i8,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Plane"),
-            path: c"_switch".as_ptr().cast_mut(),
-            label: wide_ptr!("Turn off flat ceilings below"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Ceiling Plane Specification"),
-        target: plane,
-        fields: &raw mut f as *mut Setting,
-        count: 9,
-        context: &raw mut edit as *mut c_void,
-        on_edit: Some(ceiling_edit_values),
-        ..Default::default()
+    let Some(ui) = InspectorUpdate::for_edit(h, changes, token) else {
+        return;
     };
-    if !inspect_settings(&raw mut ui) {
-        return false;
+    let Some(mut next) = ui.draft(edit.initial.view()) else {
+        return;
+    };
+    reverse_plane(next.edit());
+    if !edit.view.current() {
+        return;
     }
-    if flag(plane, c"reverse".as_ptr().cast_mut()) {
-        setpt(
-            plane,
-            c"up".as_ptr().cast_mut(),
-            mul(pt(plane, c"up".as_ptr().cast_mut()), -1i32 as f64),
-        );
+    // SAFETY: read the current graph and drawing on the editor thread.
+    // The readouts are independent before any control refresh.
+    let (library, drawing, faces) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            FaceView::from_raw(app().faces.as_ptr()),
+        )
+    };
+    if edit.row.locate(drawing).is_none() {
+        return;
     }
-    unset(plane, c"reverse".as_ptr().cast_mut());
-    if !get(plane, c"_inside".as_ptr().cast_mut()).is_null() {
-        setnum(
-            plane,
-            c"height".as_ptr().cast_mut(),
-            num(plane, c"_inside".as_ptr().cast_mut()) - elev,
-        );
+    let count = below_plane(library, drawing, faces, &plane_outline(next.view())).len();
+    let [angle, ridge, rooms] = ceiling_readouts(drawing, next.view(), edit.inside, count);
+    ui.readout(c"_angle", &angle);
+    ui.readout(c"_ridge", &ridge);
+    ui.readout(c"_flat", &rooms);
+    ui.enable(c"_switch", count > 0);
+}
+
+fn ceiling_fields(drawing: PlanRef, plane: PlanRef, elev: f64, h: f64) -> InspectorFields {
+    let baseline = CString::new(plan_length_text(drawing, length(plane.direction())).as_bytes())
+        .unwrap_or_default();
+    let mut fields = InspectorFields::default();
+    fields
+        .add(wide_str!("Plane"), c"pitch", wide_str!("Pitch"), ROOF_PITCH)
+        .range(6., 0., 24.);
+    fields
+        .add(
+            wide_str!("Plane"),
+            c"_angle",
+            wide_str!("Angle"),
+            READ_FIELD,
+        )
+        .options(c"");
+    fields
+        .add(
+            wide_str!("Plane"),
+            c"_inside",
+            wide_str!("Height inside wall"),
+            DISTANCE,
+        )
+        .range(h, elev + 12., elev + 1200.);
+    fields
+        .add(
+            wide_str!("Plane"),
+            c"_ridge",
+            wide_str!("Ridge height"),
+            READ_FIELD,
+        )
+        .options(c"");
+    fields
+        .add(
+            wide_str!("Plane"),
+            c"depth",
+            wide_str!("Horizontal depth"),
+            POSITIVE,
+        )
+        .range(120., 6., 10000000.);
+    fields
+        .add(
+            wide_str!("Plane"),
+            c"_baseline",
+            wide_str!("Baseline length"),
+            READ_FIELD,
+        )
+        .options(&baseline);
+    fields.add(
+        wide_str!("Plane"),
+        c"reverse",
+        wide_str!("Reverse direction"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Plane"),
+            c"_flat",
+            wide_str!("Rooms below"),
+            READ_FIELD,
+        )
+        .options(c"");
+    fields.add(
+        wide_str!("Plane"),
+        c"_switch",
+        wide_str!("Turn off flat ceilings below"),
+        CHECK_BOX,
+    );
+    fields
+}
+
+fn finish_plane(mut draft: PlanEdit, elev: f64) -> Option<[V; 4]> {
+    reverse_plane(draft.reborrow());
+    if draft.view().has(c"_inside") {
+        draft.set_number(c"height", draft.view().num(c"_inside") - elev);
     }
-    unset(plane, c"_inside".as_ptr().cast_mut());
-    if flag(plane, c"_switch".as_ptr().cast_mut()) {
-        switch_below(&plane_outline(PlanRef::from_raw(plane)), true);
-    }
-    unset(plane, c"_switch".as_ptr().cast_mut());
-    return true;
+    draft.unset(c"_inside");
+    let switch = draft.view().flag(c"_switch");
+    draft.unset(c"_switch");
+    switch.then(|| plane_outline(draft.view()))
 }
 
 /// # Safety
-/// The text belongs to the plan and is lost when its materials change.
+/// The active drawing and graph belong to the editor on this thread.
+/// The plane identity is never dereferenced across the modal loop.
+unsafe fn plane_settings(identity: *mut Json) -> bool {
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some(row) = DrawingRow::capture(drawing, c"ceilingPlanes", identity) else {
+        return false;
+    };
+    let plane = drawing.field(c"ceilingPlanes").resolve_child(identity);
+    let Some(initial) = plane.duplicate() else {
+        return false;
+    };
+    let Some(mut draft) = plane.duplicate() else {
+        return false;
+    };
+    let elev = drawing
+        .field(c"levels")
+        .at(app().level.get())
+        .num(c"elevation");
+    let inside = elev + plane.num(c"height");
+    let mut fields = ceiling_fields(drawing, plane, elev, inside);
+    let state = Rc::new(CeilingEdit {
+        initial,
+        row,
+        inside,
+        view: ViewMark::capture(),
+    });
+    let Some(callback) = InspectorContext::register(state.clone()) else {
+        return false;
+    };
+    let options = Inspector {
+        context: callback.token(),
+        on_edit: Some(ceiling_edit_values),
+        ..Default::default()
+    };
+    let _guard = EditorGuard::enter();
+    if !unsafe {
+        fields.edit_using(
+            wide_str!("Ceiling Plane Specification"),
+            &mut draft,
+            options,
+        )
+    } || !state.view.current()
+    {
+        return false;
+    }
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let Some(index) = row.locate(drawing.view()) else {
+        return false;
+    };
+    let outline = finish_plane(draft.edit(), elev);
+    if !drawing
+        .field(c"ceilingPlanes")
+        .at(index)
+        .replace_contents(draft)
+    {
+        return false;
+    }
+    if let Some(outline) = outline {
+        unsafe { switch_below(&outline) };
+    }
+    true
+}
+
 fn room_wall_material<'a>(lookup: SurfaceLookup<'a>, faces: FaceView, index: i32) -> &'a CStr {
     let mut common = None;
     let walls = lookup.plan.field(c"walls");
@@ -5848,7 +5900,10 @@ unsafe fn type_editor(owner: *mut c_void, model: *mut Json, initial: *mut i8, ch
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn room_command(mut cmd: i32) -> bool {
+pub unsafe extern "C" fn room_command(cmd: i32) -> bool {
+    if !editor_available() {
+        return false;
+    }
     if cmd == ROOM_DEFINITIONS {
         type_editor(app().main.get(), plan(), null_mut::<i8>(), null_mut::<i8>());
         return true;
@@ -5862,150 +5917,254 @@ pub unsafe extern "C" fn room_command(mut cmd: i32) -> bool {
         return true;
     }
     if cmd == DELETE_CEILINGS {
-        let planes: *mut Json = get(plan(), c"ceilingPlanes".as_ptr().cast_mut());
-        if (can_delete_ceilings() as i32) != 0
-            && native_prompt(
-                app().main.get(),
-                wide_ptr!("Delete ceiling planes on all floors? Locked planes will stay."),
-                wide_ptr!("Ceiling Planes"),
-                (4 | 32) as u32,
-            ) == 6
-        {
-            select_one(null_mut::<Json>());
-            {
-                let mut i: i32 = count(planes) - 1;
-                while i >= 0 {
-                    if !item_locked(at(planes, i)) {
-                        erase(plan(), at(planes, i));
-                    }
-                    i -= 1;
-                }
-            }
-            changed(true);
-        }
+        unsafe { delete_ceiling_planes() };
         return true;
     }
-    if cmd >= CEILING_MENU && cmd <= NO_CEILING {
-        let current: i32 = selected_ceiling();
-        if current == 0 {
-            if !app().status.get().is_null() {
-                SetWindowTextW(
-                    app().status.get(),
-                    wide_ptr!("Select one or more unlocked rooms first."),
-                );
-            }
-            return true;
-        }
-        if cmd == CEILING_MENU {
-            let rows: *mut Json = node(ARRAY);
-            {
-                let mut i: i32 = 0;
-                while (i < 6) {
-                    list_row(rows, action_name(FLAT_CEILING + i), c"".as_ptr().cast_mut());
-                    i += 1;
-                }
-            }
-            let n: i32 = ChoicePrompt::read(
-                wide_str!("Ceiling Type"),
-                PlanRef::from_raw(rows),
-                if current > 0 {
-                    (current - FLAT_CEILING)
-                } else {
-                    0
-                },
-                wide_str!("Apply"),
-            )
-            .show(null_mut::<c_void>());
-            drop(rows);
-            if n < 0 {
-                return true;
-            }
-            cmd = FLAT_CEILING + n;
-        }
-        let mut tags: Vec<*mut Json> = Vec::new();
-        for i in 0..selection_count() {
-            let k = room_index(selected_at(i));
-            if k >= 0
-                && ceiling_editable(selected_at(i))
-                && set_room_ceiling(
-                    app().faces.as_ptr(),
-                    k,
-                    native(CEILING_TYPES[(cmd - FLAT_CEILING) as usize]),
-                    0.0,
-                )
-            {
-                tags.push((*app().faces.get().room.add(k as usize)).tag);
-            }
-        }
-        if let [first, rest @ ..] = tags.as_slice() {
-            select_one(*first);
-            for &tag in rest {
-                toggle_selection(tag);
-            }
-            changed(true);
-        }
+    if (CEILING_MENU..=NO_CEILING).contains(&cmd) {
+        unsafe { set_selected_ceilings(cmd) };
         return true;
     }
-    return false;
+    false
 }
 
+/// # Safety
+/// Use only the editor's current drawing and owner window. Resolve the
+/// set of unlocked planes again on return from the confirmation.
+unsafe fn delete_ceiling_planes() {
+    let Some(mark) = DrawingMark::capture() else {
+        return;
+    };
+    let (library, drawing) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+        )
+    };
+    let rows = unlocked_planes(library, drawing);
+    if rows.is_empty() {
+        return;
+    }
+    let before = drawing.field(c"ceilingPlanes").stamp(0);
+    let view = ViewMark::capture();
+    let _guard = EditorGuard::enter();
+    if unsafe {
+        native_prompt(
+            app().main.get(),
+            wide_ptr!("Delete ceiling planes on all floors? Locked planes will stay."),
+            wide_ptr!("Ceiling Planes"),
+            4 | 32,
+        )
+    } != 6
+        || !mark.current()
+        || !view.current()
+    {
+        return;
+    }
+    let (library, mut drawing) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanEdit::from_raw(plan()),
+        )
+    };
+    if drawing.view().field(c"ceilingPlanes").stamp(0) != before
+        || rows != unlocked_planes(library, drawing.view())
+    {
+        return;
+    }
+    unsafe { select_one(null_mut()) };
+    let ok = rows
+        .into_iter()
+        .rev()
+        .all(|i| erase_row(library, &mut drawing, c"ceilingPlanes", i));
+    unsafe { changed(ok) };
+}
+
+/// # Safety
+/// The status line and choice window belong to this editor. Do not
+/// follow an earlier selection after a nested change or tab switch.
+unsafe fn set_selected_ceilings(command: i32) {
+    let Some(mark) = DrawingMark::capture() else {
+        return;
+    };
+    let rows = unsafe { active_ceilings() };
+    let current = common_ceiling(&rows);
+    if current == 0 {
+        let status = app().status.get();
+        if !status.is_null() {
+            unsafe {
+                SetWindowTextW(
+                    status,
+                    wide_ptr!("Select one or more unlocked rooms first."),
+                )
+            };
+        }
+        return;
+    }
+    let kind = if command == CEILING_MENU {
+        let library = unsafe { PlanRef::from_raw(scene_library().data) };
+        let mut choices = json::Owned::empty_array();
+        for i in 0..CEILING_TYPES.len() {
+            let mut list = choices.edit();
+            let mut entry = list.append_object();
+            entry.set_text(c"label", action_label(library, FLAT_CEILING + i as i32));
+            entry.set_text(c"hint", c"");
+        }
+        let view = ViewMark::capture();
+        let _guard = EditorGuard::enter();
+        let prompt = ChoicePrompt::read(
+            wide_str!("Ceiling Type"),
+            choices.view(),
+            if current > 0 {
+                current - FLAT_CEILING
+            } else {
+                0
+            },
+            wide_str!("Apply"),
+        );
+        let kind = unsafe { prompt.show(null_mut()) };
+        if kind < 0 || !view.current() || !mark.current() || unsafe { active_ceilings() } != rows {
+            return;
+        }
+        kind
+    } else {
+        command - FLAT_CEILING
+    };
+    let Some(&shape) = CEILING_TYPES.get(kind as usize) else {
+        return;
+    };
+    let mut tags = Vec::new();
+    for target in rows {
+        if unsafe { change_room_ceiling(app().faces.as_ptr(), target.index, shape, 0.) } {
+            let faces = unsafe { FaceView::from_raw(app().faces.as_ptr()) };
+            if let Some(room) = faces.room(target.index) {
+                tags.push(room.tag);
+            }
+        }
+    }
+    if let Some((&first, rest)) = tags.split_first() {
+        unsafe { select_one(first) };
+        for &tag in rest {
+            unsafe { toggle_selection(tag) };
+        }
+        unsafe { changed(true) };
+    }
+}
+
+struct NewCeilingPlane {
+    a: V,
+    b: V,
+    up: V,
+    depth: f64,
+    height: f64,
+    pitch: f64,
+    level: CString,
+}
+
+impl NewCeilingPlane {
+    fn prepare(
+        drawing: PlanRef,
+        level: i32,
+        faces: FaceView,
+        opts: PlanRef,
+        point: V,
+        default_pitch: f64,
+    ) -> Option<Self> {
+        let a = opts.point(c"a");
+        let b = opts.point(c"b");
+        if !opts.has(c"a")
+            || !opts.has(c"b")
+            || ![a, b, point]
+                .iter()
+                .all(|p| p.x.is_finite() && p.y.is_finite())
+            || dist(a, b) < 6.
+        {
+            return None;
+        }
+        let mut up = perp(unit(sub(b, a)));
+        let depth = dot(sub(point, a), up);
+        if !depth.is_finite() || depth.abs() < 6. {
+            return None;
+        }
+        if depth < 0. {
+            up = mul(up, -1.);
+        }
+        let probe = add(mul(add(a, b), 0.5), mul(up, 4.));
+        let floor = drawing.field(c"levels").at(level);
+        if floor.is_null() {
+            return None;
+        }
+        let h = ceiling_for_room(drawing, faces, faces.room_at(probe), floor.num(c"height"));
+        let pitch = opts.number(c"pitch", default_pitch);
+        if !pitch.is_finite() || !h.is_finite() {
+            return None;
+        }
+        Some(Self {
+            a,
+            b,
+            up,
+            depth: round_height(depth.abs()),
+            height: clamp(h, 12., 1200.),
+            pitch: clamp(pitch, 0., 24.),
+            level: floor.id().to_owned(),
+        })
+    }
+    fn insert(self, mut drawing: PlanEdit) -> Option<(*mut Json, [V; 4])> {
+        let mut plane = drawing.append_entity(c"ceilingPlanes", Some(&self.level));
+        if plane.view().is_null() {
+            return None;
+        }
+        plane.set_point(c"a", self.a);
+        plane.set_point(c"b", self.b);
+        plane.set_point(c"up", self.up);
+        plane.set_number(c"depth", self.depth);
+        plane.set_number(c"height", self.height);
+        plane.set_number(c"pitch", self.pitch);
+        Some((plane.as_mut_ptr(), plane_outline(plane.view())))
+    }
+}
+
+/// # Safety
+/// The current drawing, placement options and graph are editor-owned.
+/// No placement reads overlap updates to the drawing or selection.
 #[no_mangle]
-pub unsafe extern "C" fn place_ceiling_plane(at0: V) -> bool {
-    let d: *mut Json = app().tool_options.get();
-    if app().variant.get() != CEILING_PLANE || get(d, c"a".as_ptr().cast_mut()).is_null() {
+pub unsafe extern "C" fn place_ceiling_plane(at: V) -> bool {
+    if !editor_available() || app().variant.get() != CEILING_PLANE {
         return false;
     }
-    if layer_locked(c"ceiling-planes".as_ptr().cast_mut()) {
-        if !app().status.get().is_null() {
-            SetWindowTextW(
-                app().status.get(),
-                wide_ptr!("Unlock the Ceiling Planes layer first."),
-            );
+    let (drawing, opts) = unsafe {
+        (
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(app().tool_options.get()),
+        )
+    };
+    if !opts.has(c"a") {
+        return false;
+    }
+    if drawing.field(c"layerLocks").flag(c"ceiling-planes") {
+        let status = app().status.get();
+        if !status.is_null() {
+            unsafe { SetWindowTextW(status, wide_ptr!("Unlock the Ceiling Planes layer first.")) };
         }
         return true;
     }
-    let a: V = pt(d, c"a".as_ptr().cast_mut());
-    let b: V = pt(d, c"b".as_ptr().cast_mut());
-    let mut up: V = perp(unit(sub(b, a)));
-    let depth: f64 = dot(sub(at0, a), up);
-    if fabs(depth) < 6.0f64 || dist(a, b) < 6.0f64 {
+    let faces = unsafe { FaceView::from_raw(app().faces.as_ptr()) };
+    let pitch = plane_pitch_for(drawing, app().roof_preset.get(), true);
+    let Some(next) = NewCeilingPlane::prepare(drawing, app().level.get(), faces, opts, at, pitch)
+    else {
         return true;
+    };
+    let Some((plane, outline)) = next.insert(unsafe { PlanEdit::from_raw(plan()) }) else {
+        return true;
+    };
+    unsafe { switch_below(&outline) };
+    let mut options = unsafe { PlanEdit::from_raw(app().tool_options.get()) };
+    options.unset(c"a");
+    options.unset(c"b");
+    unsafe {
+        select_one(plane);
+        changed(true);
     }
-    if depth < 0.0f64 {
-        up = mul(up, -1i32 as f64);
-    }
-    let probe: V = add(mul(add(a, b), 0.5f64), mul(up, 4.0f64));
-    let index: i32 = room_at(app().faces.as_ptr(), probe);
-    let h: f64 = ceiling_base(
-        app().faces.as_ptr(),
-        index,
-        num(floor_data(), c"height".as_ptr().cast_mut()),
-    );
-    let o: *mut Json = create(plan(), c"ceilingPlanes".as_ptr().cast_mut(), level_id());
-    setpt(o, c"a".as_ptr().cast_mut(), a);
-    setpt(o, c"b".as_ptr().cast_mut(), b);
-    setpt(o, c"up".as_ptr().cast_mut(), up);
-    setnum(o, c"depth".as_ptr().cast_mut(), round_height(fabs(depth)));
-    setnum(
-        o,
-        c"height".as_ptr().cast_mut(),
-        clamp(h, 12.0f64, 1200.0f64),
-    );
-    setnum(
-        o,
-        c"pitch".as_ptr().cast_mut(),
-        clamp(
-            number(d, c"pitch".as_ptr().cast_mut(), plane_pitch()),
-            0.0f64,
-            24.0f64,
-        ),
-    );
-    switch_below(&plane_outline(PlanRef::from_raw(o)), true);
-    unset(d, c"a".as_ptr().cast_mut());
-    unset(d, c"b".as_ptr().cast_mut());
-    select_one(o);
-    changed(true);
-    return true;
+    true
 }
 
 #[cfg(test)]
@@ -6215,6 +6374,31 @@ mod tests {
             (*faces.room).tag = tag.0;
             assert_eq!(ceiling_base(&mut faces, 0, 50.0), 90.0);
         }
+    }
+
+    #[test]
+    fn plane_placement_needs_a_finite_point_and_keeps_the_chosen_side() {
+        let plan = Plan::new(r#"{"levels":[{"id":"L1","height":96}]}"#);
+        let opts = Plan::new(r#"{"a":{"x":0,"y":0},"b":{"x":120,"y":0},"pitch":6}"#);
+        let faces = FaceView {
+            detected: None,
+            rooms: &[],
+            edges: &[],
+        };
+        let place = |p| NewCeilingPlane::prepare(plan.view(), 0, faces, opts.view(), p, 8.);
+        assert!(place(v(30., f64::INFINITY)).is_none());
+        assert!(place(v(20., -5.)).is_none());
+        let mut draft = Plan::new(r#"{"ceilingPlanes":[]}"#);
+        let (_, outline) = place(v(40., -120.)).unwrap().insert(draft.edit()).unwrap();
+        assert_eq!(outline[3].y, -120.);
+        let mut tree = draft.edit();
+        let mut plane = tree.field(c"ceilingPlanes").into_at(0);
+        plane.set_flag(c"reverse", true);
+        plane.set_flag(c"_switch", true);
+        plane.set_number(c"_inside", 132.);
+        assert_eq!(finish_plane(plane.reborrow(), 24.).unwrap()[3].y, 120.);
+        assert_eq!(plane.view().num(c"height"), 108.);
+        assert!(!plane.view().has(c"_switch") && !plane.view().has(c"_inside"));
     }
 
     #[test]

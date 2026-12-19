@@ -6116,6 +6116,13 @@ static int edit_ceiling_slope(HWND h) {
     inspector_check(h, 8, true);
     return IDOK;
 }
+static int concurrent_slope(HWND h) {
+    inspector_page(h, L"Plane");
+    inspector_change(h, 0, L"11");
+    setnum(app.sel, "pitch", 4);
+    inspector_change(h, 4, L"110 in");
+    return IDOK;
+}
 static void ceiling_slope_commands(void) {
     command(NEW_PLAN);
     command(SELECT_TOOL);
@@ -6154,6 +6161,12 @@ static void ceiling_slope_commands(void) {
     setnum(plane, "height", 96);
     changed(true);
     select_one(plane);
+    step = app.doc.current;
+    expect_inspector(L"Ceiling Plane Specification", concurrent_slope);
+    command(SPEC);
+    check_ui_idle();
+    CHECK(app.doc.current == step && num(plane, "pitch") == 4 && num(plane, "depth") == 120);
+    setnum(plane, "pitch", 6);
     expect_inspector(L"Ceiling Plane Specification", edit_ceiling_slope);
     command(SPEC);
     CHECK(num(plane, "height") == 108 && num(plane, "depth") == 100 && num(plane, "pitch") == 12);
