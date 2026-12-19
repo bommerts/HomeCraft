@@ -338,6 +338,186 @@ impl DrawingObject {
     }
 }
 
+/// Owned pen. Unlike a stock handle this must be deleted after deselection.
+pub(crate) struct Pen(DrawingObject);
+
+impl Pen {
+    fn simple(style: i32, width: i32, ink: u32) -> Option<Self> {
+        // SAFETY: this call only consumes scalars and creates a new pen.
+        NonNull::new(unsafe { CreatePen(style, width, ink) }).map(|pen| Self(DrawingObject(pen)))
+    }
+
+    pub(crate) fn solid(width: i32, ink: u32) -> Option<Self> {
+        DrawingObject::solid_pen(width, ink).map(Self)
+    }
+
+    pub(crate) fn dashed(dotted: bool, ink: u32) -> Option<Self> {
+        Self::simple(if dotted { 2 } else { 1 }, 1, ink)
+    }
+
+    pub(crate) fn invisible(width: i32) -> Option<Self> {
+        Self::simple(5, width, u32::MAX)
+    }
+
+    pub(crate) fn pattern(width: i32, ink: u32, lengths: &[u32]) -> Option<Self> {
+        let width = u32::try_from(width).ok()?;
+        let count = u32::try_from(lengths.len()).ok()?;
+        if lengths.is_empty() || lengths.len() > 16 {
+            return None;
+        }
+        let brush = tagLOGBRUSH {
+            lbStyle: 0,
+            lbColor: ink,
+            lbHatch: 0,
+        };
+        // SAFETY: geometric user style, flat end caps. GDI copies both
+        // the brush description and the checked number of pattern entries.
+        let raw =
+            unsafe { ExtCreatePen(0x10000 | 7 | 0x200, width, &brush, count, lengths.as_ptr()) };
+        NonNull::new(raw).map(|pen| Self(DrawingObject(pen)))
+    }
+
+    /// # Safety
+    /// The DC must be live on this thread until this guard is dropped.
+    /// Keep selections and SaveDC levels nested in reverse drop order.
+    pub(crate) unsafe fn select(&self, dc: *mut c_void) -> Option<Stroke<'_>> {
+        let dc = NonNull::new(dc)?;
+        // SAFETY: this owned pen and the caller's DC outlive the guard.
+        let previous = NonNull::new(unsafe { SelectObject(dc.as_ptr(), self.0.raw()) })?;
+        Some(Stroke {
+            dc,
+            previous,
+            background: None,
+            _pen: self,
+        })
+    }
+}
+
+/// Drawing methods expose only slices, never independent pointers and counts.
+/// The pen stays alive until the displaced handle has been put back.
+pub(crate) struct Stroke<'a> {
+    dc: NonNull<c_void>,
+    previous: NonNull<c_void>,
+    background: Option<i32>,
+    _pen: &'a Pen,
+}
+
+impl Stroke<'_> {
+    pub(crate) fn transparent(&mut self) {
+        if self.background.is_none() {
+            // SAFETY: the DC remains live for this stroke. Zero means failure.
+            let mode = unsafe { SetBkMode(self.dc.as_ptr(), 1) };
+            self.background = (mode != 0).then_some(mode);
+        }
+    }
+
+    pub(crate) fn line(&self, points: &[tagPOINT]) -> bool {
+        let Ok(n) = i32::try_from(points.len()) else {
+            return false;
+        };
+        // SAFETY: the DC is live and the points are borrowed for the call.
+        n >= 2 && unsafe { Polyline(self.dc.as_ptr(), points.as_ptr(), n) != 0 }
+    }
+
+    pub(crate) fn segments(&self, segments: &[[tagPOINT; 2]]) -> bool {
+        let lengths = [2u32; 256];
+        segments.chunks(lengths.len()).all(|chunk| {
+            // SAFETY: the flattened slice has two points for each count.
+            unsafe {
+                PolyPolyline(
+                    self.dc.as_ptr(),
+                    chunk.as_flattened().as_ptr(),
+                    lengths.as_ptr(),
+                    chunk.len() as u32,
+                ) != 0
+            }
+        })
+    }
+
+    fn with_brush(&self, fill: Option<u32>, draw: impl FnOnce(*mut c_void) -> bool) -> bool {
+        let brush = fill.and_then(DrawingObject::solid_brush);
+        let dc = self.dc.as_ptr();
+        // SAFETY: stock NULL_BRUSH is borrowed. The local brush, if any,
+        // stays owned until the prior brush is restored.
+        let handle = brush
+            .as_ref()
+            .map_or_else(|| unsafe { GetStockObject(5) }, DrawingObject::raw);
+        let Some(previous) = NonNull::new(unsafe { SelectObject(dc, handle) }) else {
+            return false;
+        };
+        let ok = draw(dc);
+        // SAFETY: no other brush changes occur inside these GDI calls.
+        unsafe { SelectObject(dc, previous.as_ptr()) };
+        ok
+    }
+
+    pub(crate) fn polygon(&self, points: &[tagPOINT], fill: Option<u32>) -> bool {
+        let Ok(n) = i32::try_from(points.len()) else {
+            return false;
+        };
+        n >= 2
+            && self.with_brush(fill, |dc| {
+                // SAFETY: the complete point slice stays live during Polygon.
+                unsafe { Polygon(dc, points.as_ptr(), n) != 0 }
+            })
+    }
+
+    pub(crate) fn ellipse(&self, a: tagPOINT, b: tagPOINT, fill: Option<u32>) -> bool {
+        self.with_brush(fill, |dc| {
+            // SAFETY: only scalar bounds and the currently selected DC.
+            unsafe { Ellipse(dc, a.x, a.y, b.x, b.y) != 0 }
+        })
+    }
+}
+
+impl Drop for Stroke<'_> {
+    fn drop(&mut self) {
+        // SAFETY: restore the caller's live DC before releasing the pen borrow.
+        unsafe {
+            if let Some(mode) = self.background {
+                SetBkMode(self.dc.as_ptr(), mode);
+            }
+            SelectObject(self.dc.as_ptr(), self.previous.as_ptr());
+        }
+    }
+}
+
+#[test]
+fn scoped_pen_restores_the_callers_pen_brush_and_background() {
+    let surface = MemorySurface::dib(20, -20).unwrap();
+    let dc = surface.dc();
+    let points = [
+        tagPOINT { x: 1, y: 1 },
+        tagPOINT { x: 15, y: 1 },
+        tagPOINT { x: 2, y: 14 },
+    ];
+    // SAFETY: all selections are nested on this thread and end before the
+    // backing bitmap and memory DC go out of scope.
+    unsafe {
+        let old_pen = SelectObject(dc, GetStockObject(7));
+        let old_brush = SelectObject(dc, GetStockObject(0));
+        let old_background = SetBkMode(dc, 2);
+        assert!(Pen::pattern(1, 0, &[]).is_none());
+        assert!(Pen::pattern(1, 0, &[3; 17]).is_none());
+        let pen = Pen::pattern(1, 0x00ff00, &[4, 2]).unwrap();
+        assert!(pen.select(null_mut()).is_none());
+        {
+            let mut stroke = pen.select(dc).unwrap();
+            stroke.transparent();
+            stroke.transparent();
+            assert!(!stroke.line(&points[..1]));
+            assert!(!stroke.polygon(&[], None));
+            assert!(stroke.line(&points));
+            assert!(stroke.segments(&[[points[0], points[1]]; 257]));
+            assert!(stroke.polygon(&points, Some(0xff00ff)));
+            assert!(stroke.ellipse(points[0], tagPOINT { x: 16, y: 16 }, None));
+        }
+        assert_eq!(SetBkMode(dc, old_background), 2);
+        assert_eq!(SelectObject(dc, old_brush), GetStockObject(0));
+        assert_eq!(SelectObject(dc, old_pen), GetStockObject(7));
+    }
+}
+
 impl Drop for DrawingObject {
     fn drop(&mut self) {
         // SAFETY: each constructor takes unique ownership of a new handle.

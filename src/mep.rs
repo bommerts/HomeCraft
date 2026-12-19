@@ -78,19 +78,6 @@ pub unsafe extern "C" fn run_info(o: *mut Json) -> *mut Json {
     .cast_mut()
 }
 
-unsafe fn air(o: *mut Json) -> bool {
-    unsafe {
-        is_duct(
-            PlanRef::from_raw(scene_library().data),
-            PlanRef::from_raw(o),
-        )
-    }
-}
-
-unsafe fn rectangular(o: *mut Json) -> bool {
-    unsafe { air(o) && has_rectangular_section(PlanRef::from_raw(o)) }
-}
-
 #[no_mangle]
 pub unsafe extern "C" fn run_material(o: *mut Json) -> *mut Json {
     // SAFETY: the run and scene catalog are readable here. The result belongs to the catalog.
@@ -583,7 +570,7 @@ pub unsafe extern "C" fn run_height(p: *mut Json, o: *mut Json) -> f64 {
     run_height_for(PlanRef::from_raw(p), PlanRef::from_raw(o))
 }
 
-fn run_height_for(p: PlanRef<'_>, o: PlanRef<'_>) -> f64 {
+pub(crate) fn run_height_for(p: PlanRef<'_>, o: PlanRef<'_>) -> f64 {
     let levels = p.field(c"levels");
     for (i, level) in levels.children().enumerate() {
         if !o.is(c"levelId", level.id()) {
@@ -1172,55 +1159,61 @@ unsafe fn round_legs(s: *mut Scene, path: &[V3], radius: f64, duct: bool, rgb: u
     }
 }
 
+/// # Safety
+/// The scene must be writable and own its material book. The plan, run
+/// and catalog remain readable during the geometry and material lookups.
 #[no_mangle]
 pub unsafe extern "C" fn run_model(s: *mut Scene, o: *mut Json, overlay: bool) {
-    // SAFETY: the scene plan and the run are live and are not edited while
-    // the model is built.
-    let path: Vec<V3> = run_path(PlanRef::from_raw((*s).plan), PlanRef::from_raw(o));
-    let path: &[V3] = &path;
-    if path.len() >= 2 {
-        let duct: bool = air(o);
-        let slot: *mut i8 = if (duct as i32) != 0 {
-            c"duct".as_ptr().cast_mut()
-        } else {
-            c"pipe".as_ptr().cast_mut()
-        };
-        let color0: u32 = color(text(run_info(o), c"color".as_ptr().cast_mut()), 6710886u32);
-        let mut rgb: u32 = surface_finish(
+    if s.is_null() || o.is_null() {
+        return;
+    }
+    // SAFETY: these trees are distinct from the mutable output book.
+    let (lookup, item) = unsafe {
+        (
+            SurfaceLookup::read((*s).lib, (*s).plan),
+            PlanRef::from_raw(o),
+        )
+    };
+    let path = run_path(lookup.plan, item);
+    if path.len() < 2 {
+        return;
+    }
+    let lib = lookup.loaded;
+    let duct = is_duct(lib, item);
+    let slot = if duct { c"duct" } else { c"pipe" };
+    let base = lookup.default_for(item, slot);
+    let fallback =
+        parse_color(run_definition(lib, item).text(c"color").to_bytes(), true).unwrap_or(0x666666);
+    let width = outside_width(lib, item);
+    let rect = duct && has_rectangular_section(item);
+    let height = item.number(c"ductHeight", 8.);
+    // SAFETY: append only to scene-owned output. The slot and its default
+    // remain live across material selection. No output borrows the path.
+    let mut ink = unsafe {
+        surface_finish(
             s,
             o,
-            slot,
-            surface_default((*s).lib, (*s).plan, o, slot),
-            color0,
-        );
-        if overlay {
-            rgb = 268435456u32
-                | (if (rgb & 1073741824u32) != 0 {
-                    rgb
-                } else {
-                    color0
-                });
-        }
-        let w: f64 = run_width(o);
-        if rectangular(o) {
-            duct_legs(
-                s,
-                path,
-                w,
-                number(o, c"ductHeight".as_ptr().cast_mut(), 8.0f64),
-                rgb,
-            );
+            slot.as_ptr().cast_mut(),
+            base.as_ptr().cast_mut(),
+            fallback,
+        )
+    };
+    if overlay {
+        ink = 0x10000000 | if ink & 0x40000000 != 0 { ink } else { fallback };
+    }
+    if rect {
+        unsafe { duct_legs(s, &path, width, height, ink) };
+    } else {
+        let halo = overlay && !duct;
+        let radius = if halo {
+            fmax(1.6, width * 0.5)
         } else {
-            let r: f64 = if (overlay as i32) != 0 && !duct {
-                fmax(1.6f64, w * 0.5f64)
-            } else {
-                (w * 0.5f64)
-            };
-            if (overlay as i32) != 0 && !duct {
-                round_legs(s, path, r + 0.6f64, false, rgb | 134217728u32);
-            }
-            round_legs(s, path, r, duct, rgb);
+            width * 0.5
+        };
+        if halo {
+            unsafe { round_legs(s, &path, radius + 0.6, false, ink | 0x08000000) };
         }
+        unsafe { round_legs(s, &path, radius, duct, ink) };
     }
 }
 

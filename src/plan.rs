@@ -709,91 +709,60 @@ unsafe fn path(
             pixel(point)
         };
     }
-    let p = screen_points.as_mut_ptr();
-    let dc: *mut c_void = (*d).dc;
-    ink = display_color(d, ink);
-    fill = display_color(d, fill);
-    if ((*d).selected as i32) != 0 && fill != 4294967295u32 {
+    // SAFETY: drawing owns a live DC until this path finishes. All point
+    // data is in the local screen buffer and no plan node is borrowed.
+    let dc = unsafe { (*d).dc };
+    let selected = unsafe { (*d).selected };
+    ink = unsafe { display_color(d, ink) };
+    fill = unsafe { display_color(d, fill) };
+    if selected && fill != u32::MAX {
         fill = blend_color(fill, PALETTE.get().fill, PALETTE.get().fill_alpha);
     }
-    let mut pen: *mut c_void = null_mut::<c_void>();
-    if !app().printing.get() && (*d).icon_scale == 0.0 {
+    if !app().printing.get() && unsafe { (*d).icon_scale } == 0. {
         width = ui_px(width);
     }
-    if (app().thin_lines.get() as i32) != 0 && !app().printing.get() {
+    if app().thin_lines.get() && !app().printing.get() {
         width = 1;
     }
-    if (1..=4).contains(&(*d).dash) && !(*d).selected {
-        const LENGTHS: [[u32; 4]; 5] = [
-            [0; 4],
-            [9, 5, 0, 0],
-            [2, 3, 0, 0],
-            [16, 4, 3, 4],
-            [5, 4, 0, 0],
-        ];
-        let mut lb = tagLOGBRUSH {
-            lbStyle: 0,
-            lbColor: ink,
-            lbHatch: 0,
-        };
-        let mut pattern = LENGTHS[(*d).dash as usize];
-        let count0 = if (*d).dash == 3 { 4 } else { 2 };
+    let Some(pen) = path_pen(ink, width, unsafe { (*d).dash }, selected) else {
+        return;
+    };
+    let Some(stroke) = (unsafe { pen.select(dc) }) else {
+        return;
+    };
+    if closed {
+        stroke.polygon(screen_points, (fill != u32::MAX).then_some(fill));
+    } else {
+        stroke.line(screen_points);
+    }
+}
+
+fn path_pen(ink: u32, width: i32, dash: i32, selected: bool) -> Option<Pen> {
+    if selected {
+        return Pen::solid(ui_px(2), PALETTE.get().line);
+    }
+    let mut pattern = match dash {
+        1 => [9, 5, 0, 0],
+        2 => [2, 3, 0, 0],
+        3 => [16, 4, 3, 4],
+        4 => [5, 4, 0, 0],
+        _ => [0; 4],
+    };
+    if pattern[0] != 0 {
+        let lengths = &mut pattern[..if dash == 3 { 4 } else { 2 }];
         if !app().printing.get() {
-            for n in &mut pattern[..count0] {
+            for n in lengths.iter_mut() {
                 *n = ui_px(*n as i32) as u32;
             }
         }
-        pen = ExtCreatePen(
-            (((65536 | 7) | 512) | 0) as u32,
-            width as u32,
-            &raw mut lb,
-            count0 as u32,
-            &raw mut pattern as *mut u32,
-        );
+        if let Some(pen) = Pen::pattern(width, ink, lengths) {
+            return Some(pen);
+        }
     }
-    if pen.is_null() {
-        pen = CreatePen(
-            if ink == 4294967295u32 && !(*d).selected {
-                5
-            } else {
-                0
-            },
-            if ((*d).selected as i32) != 0 {
-                ui_px(2)
-            } else {
-                width
-            },
-            if ((*d).selected as i32) != 0 {
-                PALETTE.get().line
-            } else {
-                ink
-            },
-        );
-    }
-    let brush: *mut c_void = if fill == 4294967295u32 {
-        null_mut::<c_void>()
+    if ink == u32::MAX {
+        Pen::invisible(width)
     } else {
-        CreateSolidBrush(fill)
-    };
-    let prev: *mut c_void = SelectObject(dc, pen);
-    let prevBrush: *mut c_void = SelectObject(
-        dc,
-        if !brush.is_null() {
-            brush
-        } else {
-            GetStockObject(5)
-        },
-    );
-    if closed {
-        Polygon(dc, p, n);
-    } else {
-        Polyline(dc, p, n);
-    }
-    SelectObject(dc, prevBrush);
-    SelectObject(dc, prev);
-    DeleteObject(pen);
-    if !brush.is_null() {
-        DeleteObject(brush);
+        Pen::solid(width, ink)
     }
 }
 
@@ -4483,12 +4452,14 @@ unsafe fn dashed(d: *mut Draw, a: V, b: V, ink: u32) {
         segment(d, a, b, ink, 1);
         return;
     }
-    let pen: *mut c_void = CreatePen(1, 1, display_color(d, ink));
-    let old: *mut c_void = SelectObject((*d).dc, pen);
-    let mut p: [tagPOINT; 2] = [pixel(a), pixel(b)];
-    Polyline((*d).dc, &raw mut p as *mut tagPOINT, 2);
-    SelectObject((*d).dc, old);
-    DeleteObject(pen);
+    let Some(pen) = Pen::dashed(false, display_color(d, ink)) else {
+        return;
+    };
+    // SAFETY: the preview DC remains live until the pen is restored.
+    let Some(stroke) = (unsafe { pen.select((*d).dc) }) else {
+        return;
+    };
+    stroke.line(&[pixel(a), pixel(b)]);
 }
 
 unsafe fn plan_rails(d: *mut Draw, list: *mut RailList, ghost: bool) {
@@ -5814,173 +5785,155 @@ pub unsafe extern "C" fn run_offsets(q: *mut V, n: i32, half: f64, left: *mut V,
     });
 }
 
-unsafe fn flex_edge(d: *mut Draw, a: V, b: V, width: f64, col: u32) {
-    let len: f64 = dist(a, b);
-    if len * tool_zoom() < 6.0f64 || tool_zoom() < 0.25f64 {
-        segment(d, a, b, col, 1);
-        return;
+fn flex_curve(a: V, b: V, width: f64, zoom: f64) -> Option<Vec<V>> {
+    let len = dist(a, b);
+    if len * zoom < 6. || zoom < 0.25 {
+        return None;
     }
-    let n: i32 = (clamp(
-        round(len / clamp(width * 0.45f64, 2.0f64, 6.0f64)),
-        1.0f64,
-        256.0f64,
-    ) as i32)
-        * 8;
-    let amplitude: f64 = clamp(width * 0.07f64, 0.3f64, 1.2f64);
-    let mut q: [V; 2049] = [V::default(); 2049];
-    let dir: V = sub(b, a);
-    let normal: V = perp(unit(dir));
-    {
-        let mut i: i32 = 0;
-        while i <= n {
-            q[i as usize] = add(
-                add(a, mul(dir, (i as f64) / (n as f64))),
-                mul(
-                    normal,
-                    amplitude * sin((i as f64) * 3.141592653589793f64 * 0.25f64),
-                ),
-            );
-            i += 1;
-        }
-    }
-    path(d, vertex_prefix(&q, n + 1), false, col, 4294967295u32, 1);
+    let steps = (round(len / clamp(width * 0.45, 2., 6.)).clamp(1., 256.) as usize) * 8;
+    let amplitude = clamp(width * 0.07, 0.3, 1.2);
+    let dir = sub(b, a);
+    let normal = perp(unit(dir));
+    Some(
+        (0..=steps)
+            .map(|i| {
+                add(
+                    add(a, mul(dir, i as f64 / steps as f64)),
+                    mul(
+                        normal,
+                        amplitude * sin(i as f64 * std::f64::consts::PI * 0.25),
+                    ),
+                )
+            })
+            .collect(),
+    )
 }
 
-unsafe fn duct_hatch(
-    d: *mut Draw,
-    corners: &mut [V; 4],
-    u: V,
-    mut spacing: f64,
-    supply: bool,
-    col: u32,
-) {
-    if (*d).writer.is_null() && spacing * tool_zoom() < 2.5f64 {
+/// Clip the hatch to this duct segment. A scan through a corner counts
+/// the intersection only once. Degenerate segments produce no strokes.
+fn hatch_segments(corners: &[V; 4], normal: V, spacing: f64, mut draw: impl FnMut([V; 2])) {
+    let distances = corners.map(|corner| dot(sub(corner, corners[0]), normal));
+    let lo = distances.into_iter().fold(f64::INFINITY, f64::min);
+    let hi = distances.into_iter().fold(f64::NEG_INFINITY, f64::max);
+    let spacing = spacing.max((hi - lo) / 512.);
+    for step in 0..512 {
+        let mark = lo + (step as f64 + 0.5) * spacing;
+        if mark >= hi {
+            break;
+        }
+        let mut intersections = (0..4).filter_map(|i| {
+            let next = (i + 1) % 4;
+            let (a, b) = (distances[i], distances[next]);
+            if (a > mark) == (b > mark) {
+                return None;
+            }
+            Some(add(
+                corners[i],
+                mul(sub(corners[next], corners[i]), (mark - a) / (b - a)),
+            ))
+        });
+        if let (Some(a), Some(b), None) = (
+            intersections.next(),
+            intersections.next(),
+            intersections.next(),
+        ) {
+            draw([a, b]);
+        }
+    }
+}
+
+unsafe fn duct_hatch(d: *mut Draw, corners: &[V; 4], u: V, spacing: f64, supply: bool, col: u32) {
+    // SAFETY: the drawing owns its output for this operation.
+    let (writer, dc) = unsafe { ((*d).writer, (*d).dc) };
+    if writer.is_null() && spacing * tool_zoom() < 2.5 {
         return;
     }
-    let normal: V = rotate(
+    let normal = rotate(
         u,
-        ((if (supply as i32) != 0 { 1 } else { (-1i32) }) as f64) * 3.141592653589793f64 * 0.25f64,
+        if supply {
+            std::f64::consts::FRAC_PI_4
+        } else {
+            -std::f64::consts::FRAC_PI_4
+        },
     );
-    if !(*d).writer.is_null() {
-        write_pattern(
-            (*d).writer,
-            corners,
-            col,
-            atan2(normal.y, normal.x) + 3.141592653589793f64 / 2.0f64,
-            spacing,
-            false,
-        );
+    if !writer.is_null() {
+        unsafe {
+            write_pattern(
+                writer,
+                corners,
+                col,
+                atan2(normal.y, normal.x) + std::f64::consts::FRAC_PI_2,
+                spacing,
+                false,
+            )
+        };
         return;
     }
-    let mut lo: f64 = f64::INFINITY;
-    let mut hi: f64 = -(1e+300f64 as f32) as f64;
-    let mut distances: [f64; 4] = [0.0; 4];
-    {
-        let mut k: i32 = 0;
-        while k < 4 {
-            {
-                distances[k as usize] = dot(sub(corners[k as usize], corners[0]), normal);
-                lo = fmin(lo, distances[k as usize]);
-                hi = fmax(hi, distances[k as usize]);
-            }
-            k += 1;
-        }
-    }
-    spacing = fmax(spacing, (hi - lo) / 512.0f64);
-    let pen: *mut c_void = CreatePen(
-        0,
-        1,
-        blend_color(PALETTE.get().background, display_color(d, col), 0.45f64),
+    let ink = blend_color(
+        PALETTE.get().background,
+        unsafe { display_color(d, col) },
+        0.45,
     );
-    let old: *mut c_void = SelectObject((*d).dc, pen);
-    {
-        let mut step: i32 = 0;
-        'cycle2: while step < 512 {
-            {
-                let mark: f64 = lo + ((step as f64) + 0.5f64) * spacing;
-                if mark >= hi {
-                    break 'cycle2;
-                }
-                let mut line: [tagPOINT; 4] = [tagPOINT::default(); 4];
-                let mut n: i32 = 0;
-                {
-                    let mut k: i32 = 0;
-                    'cycle3: while k < 4 {
-                        {
-                            let next: i32 = (k + 1) % 4;
-                            let a: f64 = distances[k as usize];
-                            let b: f64 = distances[next as usize];
-                            if ((a > mark) as i32) == ((b > mark) as i32) {
-                                {
-                                    k += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            let t: f64 = (mark - a) / (b - a);
-                            line[{
-                                let old = n;
-                                n += 1;
-                                old
-                            } as usize] = pixel(add(
-                                corners[k as usize],
-                                mul(sub(corners[next as usize], corners[k as usize]), t),
-                            ));
-                        }
-                        k += 1;
-                    }
-                }
-                if n == 2 {
-                    Polyline((*d).dc, &raw mut line as *mut tagPOINT, 2);
-                }
-            }
-            step += 1;
-        }
-    }
-    SelectObject((*d).dc, old);
-    DeleteObject(pen);
+    let Some(pen) = Pen::solid(1, ink) else {
+        return;
+    };
+    let Some(stroke) = (unsafe { pen.select(dc) }) else {
+        return;
+    };
+    hatch_segments(corners, normal, spacing, |edge| {
+        stroke.line(&edge.map(pixel));
+    });
 }
 
-unsafe fn duct_plan(d: *mut Draw, o: *mut Json, q: &mut [V], col: u32) {
+#[derive(Clone, Copy)]
+struct DuctStyle {
+    flex: bool,
+    supply: bool,
+    rectangular: bool,
+}
+
+unsafe fn duct_plan(d: *mut Draw, style: DuctStyle, q: &[V], width: f64, col: u32) {
     let n = q.len();
     if n < 2 {
         return;
     }
-    let width = run_width(o);
-    let kind = PlanRef::from_raw(o).text(c"kind");
-    let flex = kind == c"flex-duct";
-    let supply = kind == c"supply-duct";
     let mut sides = vec![V::default(); 2 * n];
     let (left, right) = sides.split_at_mut(n);
     offset_sides(q, width * 0.5, |i, l, r| {
         left[i] = l;
         right[i] = r;
     });
+    let on_screen = !(*d).dc.is_null();
     for i in 1..n {
-        let mut corners = [left[i - 1], left[i], right[i], right[i - 1]];
-        if (*d).dc.is_null() {
-            path(d, vertex_prefix(&corners, 4), true, col, col, 1);
-        } else if flex {
-            flex_edge(d, left[i - 1], left[i], width, col);
-            flex_edge(d, right[i - 1], right[i], width, col);
+        let corners = [left[i - 1], left[i], right[i], right[i - 1]];
+        if !on_screen {
+            path(d, &corners, true, col, col, 1);
+        } else if style.flex {
+            for (a, b) in [(left[i - 1], left[i]), (right[i - 1], right[i])] {
+                if let Some(edge) = flex_curve(a, b, width, tool_zoom()) {
+                    path(d, &edge, false, col, u32::MAX, 1);
+                } else {
+                    segment(d, a, b, col, 1);
+                }
+            }
         } else {
             duct_hatch(
                 d,
-                &mut corners,
+                &corners,
                 unit(sub(q[i], q[i - 1])),
-                clamp(width * 0.45, 2.5, 8.0),
-                supply,
+                clamp(width * 0.45, 2.5, 8.),
+                style.supply,
                 col,
             );
         }
     }
-    if !flex && !(*d).dc.is_null() {
-        path(d, vertex_prefix(&left, n as i32), false, col, u32::MAX, 1);
-        path(d, vertex_prefix(&right, n as i32), false, col, u32::MAX, 1);
-        if !is(o, c"shape".as_ptr().cast_mut(), c"rect".as_ptr().cast_mut()) {
-            let save = (*d).dash;
-            (*d).dash = 3;
-            path(d, vertex_prefix(&q, n as i32), false, col, u32::MAX, 1);
-            (*d).dash = save;
+    if !style.flex && on_screen {
+        path(d, left, false, col, u32::MAX, 1);
+        path(d, right, false, col, u32::MAX, 1);
+        if !style.rectangular {
+            let previous = std::mem::replace(&mut (*d).dash, 3);
+            path(d, q, false, col, u32::MAX, 1);
+            (*d).dash = previous;
         }
     }
     for i in [0, n - 1] {
@@ -5988,291 +5941,280 @@ unsafe fn duct_plan(d: *mut Draw, o: *mut Json, q: &mut [V], col: u32) {
     }
 }
 
-unsafe fn run_plan(d: *mut Draw, o: *mut Json, tees: i32, preview: bool) {
-    let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-    let info: *mut Json = run_info(o);
-    let n: i32 = count(pts);
-    if n < 2 {
-        return;
+struct RunAppearance {
+    points: Vec<V>,
+    duct: Option<DuctStyle>,
+    color: u32,
+    width: f64,
+    dash: Option<i32>,
+    line_width: i32,
+    rises: [Option<bool>; 2],
+    label: std::ffi::CString,
+    preview: bool,
+    length_label: Option<std::ffi::CString>,
+    label_position: Option<(V, i32, f64)>,
+}
+
+fn run_label_position(
+    points: &[V],
+    fraction: f64,
+    size: f64,
+    duct: bool,
+    zoom: f64,
+    bytes: usize,
+) -> (Option<(V, i32, f64)>, f64) {
+    let mut total = 0.;
+    let mut longest = None;
+    let mut length = 0.;
+    for pair in points.windows(2) {
+        let len = dist(pair[0], pair[1]);
+        total += len;
+        if len > length {
+            length = len;
+            longest = Some((pair[0], pair[1]));
+        }
     }
-    let mut q = points(pts);
-    let duct: bool = is(
-        info,
-        c"family".as_ptr().cast_mut(),
-        c"duct".as_ptr().cast_mut(),
-    );
-    let col: u32 = if (preview as i32) != 0 {
+    let height = px(clamp(size * zoom, 8., 128.));
+    let margin =
+        (bytes * height as usize) as f64 * 0.31 / zoom.max(0.01) + if duct { 3. } else { 5. };
+    let position = longest.filter(|_| length > 2. * margin).map(|(a, b)| {
+        let mut u = unit(sub(b, a));
+        let center = add(a, mul(u, clamp(fraction * length, margin, length - margin)));
+        if u.x < 0. {
+            u = mul(u, -1.);
+        }
+        (center, height, atan2(u.y, u.x))
+    });
+    (position, total)
+}
+
+impl RunAppearance {
+    fn read(
+        lib: PlanRef<'_>,
+        plan: PlanRef<'_>,
+        item: PlanRef<'_>,
+        preview: bool,
+        zoom: f64,
+    ) -> Option<Self> {
+        let points: Vec<_> = item.field(c"pts").children().map(PlanRef::xy).collect();
+        if points.len() < 2 {
+            return None;
+        }
+        let info = run_definition(lib, item);
+        let kind = item.text(c"kind");
+        let duct = info.is(c"family", c"duct").then(|| DuctStyle {
+            flex: kind == c"flex-duct",
+            supply: kind == c"supply-duct",
+            rectangular: kind != c"flex-duct" && item.is(c"shape", c"rect"),
+        });
+        let color = rgb(parse_color(info.text(c"color").to_bytes(), true).unwrap_or(2254506));
+        let dash = (!info.field(c"dash").is_null()).then(|| match kind.to_bytes() {
+            b"gas" => 3,
+            b"vent" => 4,
+            _ => 1,
+        });
+        let width = outside_width(lib, item);
+        let rises = [c"riseStart", c"riseEnd"].map(|key| {
+            (!item.field(key).is_null()).then(|| item.num(key) > run_height_for(plan, item))
+        });
+        let label = run_caption(lib, plan, item);
+        let fraction = match kind.to_bytes() {
+            b"hot" => 0.3,
+            b"gas" => 0.7,
+            b"drain" => 0.4,
+            b"vent" => 0.62,
+            _ => 0.5,
+        };
+        let size = if duct.is_some() {
+            clamp(width * 0.42, 3., 5.5)
+        } else {
+            4.5
+        };
+        let (label_position, total) = run_label_position(
+            &points,
+            fraction,
+            size,
+            duct.is_some(),
+            zoom,
+            label.count_bytes(),
+        );
+        Some(Self {
+            points,
+            duct,
+            width,
+            dash,
+            rises,
+            color,
+            preview,
+            label,
+            label_position,
+            line_width: clamp(round(info.num(c"width")), 1., 6.) as i32,
+            length_label: preview
+                .then(|| std::ffi::CString::new(plan_length_text(plan, total).as_bytes()).unwrap()),
+        })
+    }
+}
+
+unsafe fn run_plan(d: *mut Draw, o: *mut Json, tees: i32, preview: bool) {
+    // SAFETY: the active plan, catalog and run are live only for this read.
+    // The renderer works on owned geometry and labels, even during callbacks.
+    let run = unsafe {
+        RunAppearance::read(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(o),
+            preview,
+            tool_zoom(),
+        )
+    };
+    if let Some(run) = run {
+        unsafe { draw_run(d, &run, tees) }
+    }
+}
+
+unsafe fn draw_run(d: *mut Draw, run: &RunAppearance, tees: i32) {
+    let q = &run.points;
+    let (Some(&start), Some(&end)) = (q.first(), q.last()) else {
+        return;
+    };
+    let col = if run.preview {
         PALETTE.get().line
     } else {
-        rgb(color(text(info, c"color".as_ptr().cast_mut()), 2254506u32))
+        run.color
     };
-    if duct {
-        duct_plan(d, o, &mut q, col);
+    let duct = run.duct.is_some();
+    if let Some(style) = run.duct {
+        duct_plan(d, style, q, run.width, col);
     } else {
-        let save: i32 = (*d).dash;
-        if !get(info, c"dash".as_ptr().cast_mut()).is_null() {
-            (*d).dash = if (is(o, c"kind".as_ptr().cast_mut(), c"gas".as_ptr().cast_mut()) as i32)
-                != 0
-            {
-                3
-            } else {
-                (if (is(o, c"kind".as_ptr().cast_mut(), c"vent".as_ptr().cast_mut()) as i32) != 0 {
-                    4
-                } else {
-                    1
-                })
-            };
+        let previous = (*d).dash;
+        if let Some(dash) = run.dash {
+            (*d).dash = dash;
         }
-        path(
-            d,
-            vertex_prefix(&q, n),
-            false,
-            col,
-            4294967295u32,
-            clamp(
-                round(num(info, c"width".as_ptr().cast_mut())),
-                1.0f64,
-                6.0f64,
-            ) as i32,
-        );
-        (*d).dash = save;
+        path(d, q, false, col, u32::MAX, run.line_width);
+        (*d).dash = previous;
         if !(*d).dc.is_null() {
-            let radius: f64 = clamp(2.2f64 / fmax(tool_zoom(), 0.01f64), 0.6f64, 3.0f64);
-            {
-                let mut i: i32 = 1;
-                while i < n - 1 {
-                    disk_plan(d, q[i as usize], radius, col, col, 1);
-                    i += 1;
-                }
+            let radius = clamp(2.2 / fmax(tool_zoom(), 0.01), 0.6, 3.);
+            for turn in q.windows(3) {
+                disk_plan(d, turn[1], radius, col, col, 1);
             }
-            {
-                let mut i: i32 = 0;
-                while i < 2 {
-                    if (tees & (1 << i)) != 0 {
-                        disk_plan(
-                            d,
-                            q[(if i != 0 { (n - 1) } else { 0 }) as usize],
-                            radius * 1.15f64,
-                            col,
-                            col,
-                            1,
-                        );
-                    }
-                    i += 1;
+            for (i, point) in [start, end].into_iter().enumerate() {
+                if tees & (1 << i) != 0 {
+                    disk_plan(d, point, radius * 1.15, col, col, 1);
                 }
             }
         }
     }
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < 2 {
-            {
-                let at0: V = q[(if i != 0 { (n - 1) } else { 0 }) as usize];
-                let rise: *mut i8 = if i != 0 {
-                    c"riseEnd".as_ptr().cast_mut()
-                } else {
-                    c"riseStart".as_ptr().cast_mut()
-                };
-                if get(o, rise).is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                let up: bool = num(o, rise) > run_height(plan(), o);
-                let radius: f64 = if (duct as i32) != 0 {
-                    (run_width(o) * 0.5f64)
-                } else {
-                    fmax(1.5f64, run_width(o) * 0.62f64)
-                };
-                let rect: bool = (duct as i32) != 0
-                    && (is(o, c"shape".as_ptr().cast_mut(), c"rect".as_ptr().cast_mut()) as i32)
-                        != 0
-                    && !is(
-                        o,
-                        c"kind".as_ptr().cast_mut(),
-                        c"flex-duct".as_ptr().cast_mut(),
-                    );
-                if rect {
-                    let mut box_: [V; 4] = [V::default(); 4];
-                    footprint(
-                        at0,
-                        0.0f64,
-                        radius * 2.0f64,
-                        radius * 2.0f64,
-                        &raw mut box_ as *mut V,
-                    );
-                    path(d, &box_, true, col, PALETTE.get().background, 1);
-                } else {
-                    disk_plan(d, at0, radius, col, PALETTE.get().background, 1);
-                }
-                let k: f64 = if (rect as i32) != 0 {
-                    radius
-                } else {
-                    (radius * 0.7071f64)
-                };
-                if duct {
-                    segment(d, sub(at0, v(k, k)), add(at0, v(k, k)), col, 1);
-                }
-                if !duct && (up as i32) != 0 {
-                    disk_plan(d, at0, radius * 0.38f64, col, col, 1);
-                } else if !duct || (up as i32) != 0 {
-                    segment(d, sub(at0, v(k, -k)), add(at0, v(k, -k)), col, 1);
-                }
-            }
-            i += 1;
-        }
-    }
-    let mut longest: i32 = 1;
-    let mut len: f64 = 0.0f64;
-    let mut total: f64 = 0.0f64;
-    {
-        let mut i: i32 = 1;
-        while i < n {
-            {
-                let a: f64 = dist(q[(i - 1) as usize], q[i as usize]);
-                total += a;
-                if a > len {
-                    len = a;
-                    longest = i;
-                }
-            }
-            i += 1;
-        }
-    }
-    let label = run_caption(
-        PlanRef::from_raw(scene_library().data),
-        PlanRef::from_raw(plan()),
-        PlanRef::from_raw(o),
-    );
-    let size: f64 = if (duct as i32) != 0 {
-        clamp(run_width(o) * 0.42f64, 3.0f64, 5.5f64)
-    } else {
-        4.5f64
-    };
-    let height: i32 = px(clamp(size * tool_zoom(), 8.0f64, 128.0f64));
-    let margin: f64 = (((label.count_bytes() * (height as usize)) as f64) * 0.31f64)
-        / fmax(0.01f64, tool_zoom())
-        + ((if (duct as i32) != 0 { 3 } else { 5 }) as f64);
-    if len > 2.0f64 * margin {
-        let a: V = q[(longest - 1) as usize];
-        let mut u: V = unit(sub(q[longest as usize], a));
-        let frac: f64 = if (is(o, c"kind".as_ptr().cast_mut(), c"hot".as_ptr().cast_mut()) as i32)
-            != 0
-        {
-            0.3f64
+    for (point, up) in [start, end].into_iter().zip(run.rises) {
+        let Some(up) = up else { continue };
+        let radius = if duct {
+            run.width * 0.5
         } else {
-            (if (is(o, c"kind".as_ptr().cast_mut(), c"gas".as_ptr().cast_mut()) as i32) != 0 {
-                0.7f64
-            } else {
-                (if (is(o, c"kind".as_ptr().cast_mut(), c"drain".as_ptr().cast_mut()) as i32) != 0 {
-                    0.4f64
-                } else {
-                    (if (is(o, c"kind".as_ptr().cast_mut(), c"vent".as_ptr().cast_mut()) as i32)
-                        != 0
-                    {
-                        0.62f64
-                    } else {
-                        0.5f64
-                    })
-                })
-            })
+            fmax(1.5, run.width * 0.62)
         };
-        let center: V = add(a, mul(u, clamp(frac * len, margin, len - margin)));
-        if u.x < 0.0f64 {
-            u = mul(u, -1i32 as f64);
+        let rect = run.duct.is_some_and(|s| s.rectangular);
+        let bg = PALETTE.get().background;
+        if rect {
+            let corners = footprint_points(point, 0., radius * 2., radius * 2.);
+            path(d, &corners, true, col, bg, 1);
+        } else {
+            disk_plan(d, point, radius, col, bg, 1);
         }
+        let k = if rect { radius } else { radius * 0.7071 };
+        if duct {
+            segment(d, sub(point, v(k, k)), add(point, v(k, k)), col, 1);
+        }
+        if !duct && up {
+            disk_plan(d, point, radius * 0.38, col, col, 1);
+        } else if !duct || up {
+            segment(d, sub(point, v(k, -k)), add(point, v(k, -k)), col, 1);
+        }
+    }
+    if let Some((center, height, angle)) = run.label_position {
         styled_caption(
             d,
             center,
-            label.as_ptr().cast_mut(),
+            run.label.as_ptr().cast_mut(),
             height,
             col,
-            atan2(u.y, u.x),
+            angle,
             !duct,
             false,
-            !preview,
+            !run.preview,
         );
     }
-    if preview {
-        let mut length0: [i8; 64] = [0; 64];
-        plan_length(&raw mut length0 as *mut i8, total, plan());
+    if let Some(label) = &run.length_label {
         caption(
             d,
-            add(
-                q[(n - 1) as usize],
-                v(20.0f64 / tool_zoom(), (-16i32 as f64) / tool_zoom()),
-            ),
-            &raw mut length0 as *mut i8,
+            add(end, v(20. / tool_zoom(), -16. / tool_zoom())),
+            label.as_ptr().cast_mut(),
             12,
             PALETTE.get().line,
         );
     }
 }
 
+/// # Safety
+/// The editor owns the drawing, catalog and run list. The supplied DC
+/// remains live on this thread throughout the preview.
 #[no_mangle]
 pub unsafe extern "C" fn draw_run_example(dc: *mut c_void, r: tagRECT, runs: *mut Json) {
-    let mut box_: Bounds = Bounds::default();
-    {
-        let mut i: i32 = 0;
-        while i < count(runs) {
-            {
-                let pts: *mut Json = get(at(runs, i), c"pts".as_ptr().cast_mut());
-                {
-                    let mut j: i32 = 0;
-                    while j < count(pts) {
-                        include(&raw mut box_, xy(at(pts, j)));
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    if box_.valid {
-        box_.lo = sub(box_.lo, v(12.0f64, 12.0f64));
-        box_.hi = add(box_.hi, v(12.0f64, 12.0f64));
-    }
-    let mut before: PlanExample = PlanExample::default();
-    if !begin_example(&raw mut before, dc, r, box_) {
+    if dc.is_null() || !on_editor_thread() {
         return;
     }
-    let mut d: Draw = Draw {
-        dc: dc,
+    // SAFETY: take the outline and wall geometry from the current document
+    // before changing the example viewport.
+    let (lib, plan, runs, level) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(runs),
+            PlanRef::from_raw(floor_data()).id(),
+        )
+    };
+    let mut bounds = Bounds::default();
+    for row in runs.children().flat_map(|run| run.field(c"pts").children()) {
+        crate::geometry::grow(&mut bounds, row.xy());
+    }
+    if bounds.valid {
+        bounds.lo = sub(bounds.lo, v(12., 12.));
+        bounds.hi = add(bounds.hi, v(12., 12.));
+    }
+    let walls: Vec<_> = plan
+        .field(c"walls")
+        .children()
+        .filter(|w| w.is(c"levelId", level))
+        .map(|w| (w.field(c"a").xy(), w.field(c"b").xy(), w.num(c"thickness")))
+        .collect();
+    let mut before = PlanExample::default();
+    if !unsafe { begin_example(&mut before, dc, r, bounds) } {
+        return;
+    }
+    let zoom = tool_zoom();
+    let items: Vec<_> = runs
+        .children()
+        .filter_map(|o| RunAppearance::read(lib, plan, o, false, zoom))
+        .collect();
+    let mut draw = Draw {
+        dc,
         ..Default::default()
     };
-    let walls: *mut Json = get(plan(), c"walls".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(walls) {
-            {
-                let wall: *mut Json = at(walls, i);
-                if here(wall) {
-                    segment(
-                        &raw mut d,
-                        pt(wall, c"a".as_ptr().cast_mut()),
-                        pt(wall, c"b".as_ptr().cast_mut()),
-                        ((((194u8 as i32) | (((194u8 as u16) as i32) << 8)) as u32)
-                            | ((194u8 as u32) << 16)),
-                        clamp(
-                            round(num(wall, c"thickness".as_ptr().cast_mut()) * tool_zoom()),
-                            1.0f64,
-                            12.0f64,
-                        ) as i32,
-                    );
-                }
-            }
-            i += 1;
+    // SAFETY: use the original DC with the installed example viewport,
+    // then restore it after the last independent drawing command.
+    unsafe {
+        for (a, b, thickness) in walls {
+            segment(
+                &mut draw,
+                a,
+                b,
+                0xc2c2c2,
+                clamp(round(thickness * zoom), 1., 12.) as i32,
+            );
         }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(runs) {
-            run_plan(&raw mut d, at(runs, i), 0, false);
-            i += 1;
+        for run in &items {
+            draw_run(&mut draw, run, 0);
         }
+        end_example(before, dc);
     }
-    end_example(before, dc);
 }
 
 unsafe fn connection_plan(d: *mut Draw, o: *mut Json) {
@@ -11945,27 +11887,24 @@ unsafe fn layer_pattern(d: *mut Draw, q: &[V; 4], dir: V, mut spacing: f64) {
     );
     let mut t: f64 = ceil(lo / spacing) * spacing;
     let dc = (*d).dc;
-    let Some(pen) = DrawingObject::solid_pen(1, display_color(d, rgb(11381151))) else {
+    let Some(pen) = Pen::solid(1, display_color(d, rgb(11381151))) else {
         return;
     };
-    // Restore the DC before freeing its pen, even if the scan exits early.
-    let Some(_saved) = SavedDc::save(dc) else {
+    // SAFETY: this draw borrows the DC throughout the scan.
+    let Some(stroke) = (unsafe { pen.select(dc) }) else {
         return;
     };
-    if SelectObject(dc, pen.raw()).is_null() {
-        return;
-    }
     for _ in 0..=4096 {
         if !(t < hi) {
             break;
         }
         let c = mul(axis, t);
         scan_intervals(q, dir, axis, t, |span| {
-            let mut line = [
+            let line = [
                 pixel(add(c, mul(dir, span.lo))),
                 pixel(add(c, mul(dir, span.hi))),
             ];
-            Polyline(dc, line.as_mut_ptr(), 2);
+            stroke.line(&line);
         });
         t += spacing;
     }
@@ -14333,83 +14272,39 @@ unsafe fn paint_overlay(d: *mut Draw) {
 }
 
 unsafe fn draw_paste(d: *mut Draw) {
-    let s: *mut PasteOutline = app().paste.as_ptr();
-    if !(*s).placed
-        || !(*s).box_.valid
-        || app().drag.get() != 0
-        || (app().chorded.get() as i32) != 0
-    {
+    let outline = app().paste.get();
+    if !outline.placed || !outline.box_.valid || app().drag.get() != 0 || app().chorded.get() {
         return;
     }
-    if (*s).n == 0 || ((*s).limited as i32) != 0 {
-        let mut q: [V; 4] = [V::default(); 4];
-        let size: V = sub((*s).box_.hi, (*s).box_.lo);
-        footprint(
-            add(mul(add((*s).box_.lo, (*s).box_.hi), 0.5f64), (*s).delta),
-            0.0f64,
-            size.x,
-            size.y,
-            &raw mut q as *mut V,
+    if outline.n == 0 || outline.limited {
+        let size = sub(outline.box_.hi, outline.box_.lo);
+        let center = add(
+            mul(add(outline.box_.lo, outline.box_.hi), 0.5),
+            outline.delta,
         );
-        {
-            let mut i: i32 = 0;
-            while i < 4 {
-                dashed(
-                    d,
-                    q[i as usize],
-                    q[((i + 1) % 4) as usize],
-                    PALETTE.get().line,
-                );
-                i += 1;
-            }
+        let corners = footprint_points(center, 0., size.x, size.y);
+        for (i, &a) in corners.iter().enumerate() {
+            dashed(d, a, corners[(i + 1) % 4], PALETTE.get().line);
         }
         return;
     }
-    let pen: *mut c_void = CreatePen(0, 1, PALETTE.get().line);
-    if pen.is_null() {
+    let Some(pen) = Pen::solid(1, PALETTE.get().line) else {
         return;
-    }
-    let old: *mut c_void = SelectObject((*d).dc, pen);
-    let mut pts: [tagPOINT; 512] = [tagPOINT::default(); 512];
-    let mut lengths: [u32; 256] = [0; 256];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[u32; 256]>() / size_of::<u32>()) as i32)) {
-            lengths[i as usize] = 2u32;
-            i += 1;
+    };
+    // SAFETY: the paste trace and draw DC stay live for this synchronous
+    // stroke. The editor keeps the trace buffer until the next paste.
+    let Some(stroke) = (unsafe { pen.select((*d).dc) }) else {
+        return;
+    };
+    let points = unsafe { raw_slice(outline.points, outline.n) };
+    let mut lines = [[tagPOINT::default(); 2]; 256];
+    for chunk in points.chunks(512) {
+        let (pairs, _) = chunk.as_chunks::<2>();
+        for (line, pair) in lines.iter_mut().zip(pairs) {
+            *line = pair.map(|point| pixel(add(point, outline.delta)));
         }
+        stroke.segments(&lines[..pairs.len()]);
     }
-    {
-        let mut i: i32 = 0;
-        while i < (*s).n {
-            {
-                let n: i32 = (if ((*s).n - i
-                    < ((size_of::<[tagPOINT; 512]>() / size_of::<tagPOINT>()) as i32))
-                {
-                    ((*s).n - i)
-                } else {
-                    ((size_of::<[tagPOINT; 512]>() / size_of::<tagPOINT>()) as i32)
-                });
-                {
-                    let mut j: i32 = 0;
-                    while j < n {
-                        pts[j as usize] =
-                            pixel(add(*(*s).points.offset((i + j) as isize), (*s).delta));
-                        j += 1;
-                    }
-                }
-                PolyPolyline(
-                    (*d).dc,
-                    &raw mut pts as *mut tagPOINT,
-                    &raw mut lengths as *mut u32,
-                    (n / 2) as u32,
-                );
-            }
-            i += ((size_of::<[tagPOINT; 512]>() / size_of::<tagPOINT>()) as i32);
-        }
-    }
-    SelectObject((*d).dc, old);
-    DeleteObject(pen);
 }
 
 #[no_mangle]
@@ -16578,6 +16473,37 @@ pub unsafe extern "C" fn zoom_to_selection() {
 #[cfg(test)]
 mod path_tests {
     use super::*;
+    #[test]
+    fn hatch_is_clipped_at_the_edges_and_limits_dense_patterns() {
+        let corners = footprint_points(v(0., 0.), 0., 100., 20.);
+        let mut strokes = Vec::new();
+        hatch_segments(&corners, v(1., 0.), 0.001, |edge| strokes.push(edge));
+        assert_eq!(strokes.len(), 512);
+        for [a, b] in strokes {
+            assert!(a.x.abs() < 50. && (a.x - b.x).abs() < 1e-8);
+            assert!((a.y.abs() - 10.).abs() < 1e-8 && (a.y + b.y).abs() < 1e-8);
+        }
+        hatch_segments(&[v(1., 2.); 4], v(1., 0.), 2., |_| {
+            panic!("degenerate duct")
+        });
+        let curve = flex_curve(v(0., 0.), v(10000., 0.), 5., 1.).unwrap();
+        assert_eq!(curve.len(), 2049);
+        assert!(flex_curve(v(0., 0.), v(500., 0.), 4., 0.1).is_none());
+    }
+
+    #[test]
+    fn run_caption_uses_first_longest_segment_and_total_path_length() {
+        let vertices = [v(100., 1.), v(0., 1.), v(0., 101.)];
+        let (label, total) = run_label_position(&vertices, 0.3, 4.5, false, 3., 5);
+        let (center, _, angle) = label.unwrap();
+        assert!(dist(center, v(70., 1.)) < 1e-8 && angle.abs() < 1e-8);
+        assert_eq!(total, 200.);
+        assert!(run_label_position(&vertices, 0.3, 4.5, false, 1., 159)
+            .0
+            .is_none());
+        assert!(run_label_position(&[], 0.3, 4.5, false, 1., 2).0.is_none());
+    }
+
     #[test]
     fn marquee_tests_the_closing_edge_only_for_polygons() {
         let b = Bounds {

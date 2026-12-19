@@ -2692,9 +2692,9 @@ unsafe extern "C" {
     pub fn ExtCreatePen(
         a0: u32,
         a1: u32,
-        a2: *mut tagLOGBRUSH,
+        a2: *const tagLOGBRUSH,
         a3: u32,
-        a4: *mut u32,
+        a4: *const u32,
     ) -> *mut c_void;
     pub fn ExtSelectClipRgn(a0: *mut c_void, a1: *mut c_void, a2: i32) -> i32;
     pub fn ExtTextOutW(
@@ -2949,9 +2949,9 @@ unsafe extern "C" {
         a3: u32,
     ) -> i32;
     pub fn PolyBezier(a0: *mut c_void, a1: *mut tagPOINT, a2: u32) -> i32;
-    pub fn PolyPolyline(a0: *mut c_void, a1: *mut tagPOINT, a2: *mut u32, a3: u32) -> i32;
-    pub fn Polygon(a0: *mut c_void, a1: *mut tagPOINT, a2: i32) -> i32;
-    pub fn Polyline(a0: *mut c_void, a1: *mut tagPOINT, a2: i32) -> i32;
+    pub fn PolyPolyline(a0: *mut c_void, a1: *const tagPOINT, a2: *const u32, a3: u32) -> i32;
+    pub fn Polygon(a0: *mut c_void, a1: *const tagPOINT, a2: i32) -> i32;
+    pub fn Polyline(a0: *mut c_void, a1: *const tagPOINT, a2: i32) -> i32;
     pub fn PostMessageW(a0: *mut c_void, a1: u32, a2: u64, a3: i64) -> i32;
     pub fn PostQuitMessage(a0: i32);
     pub fn PrintDlgW(a0: *mut tagPDW) -> i32;
