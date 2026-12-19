@@ -501,203 +501,161 @@ pub unsafe extern "C" fn dim_transfer(
     );
 }
 
-unsafe fn note_layers(p: *mut Json) {
-    let sets: *mut Json = get(p, c"layerSets".as_ptr().cast_mut());
-    if !find_id(sets, c"dimensioned".as_ptr().cast_mut()).is_null() {
+fn note_layers(plan: &mut PlanEdit<'_>) {
+    let mut sets = plan.field(c"layerSets");
+    if !sets.view().find_id(c"dimensioned").is_null() {
         return;
     }
-    let o: *mut Json = push(sets, node(OBJECT));
-    let values: *mut Json = put(o, c"overrides".as_ptr().cast_mut(), node(OBJECT));
-    setstr(
-        o,
-        c"id".as_ptr().cast_mut(),
-        c"dimensioned".as_ptr().cast_mut(),
-    );
-    setstr(
-        o,
-        c"name".as_ptr().cast_mut(),
-        c"Dimensioned Plan".as_ptr().cast_mut(),
-    );
-    let mut names: [*mut i8; 7] = [
-        c"dimensions".as_ptr().cast_mut(),
-        c"dimensions-auto".as_ptr().cast_mut(),
-        c"text".as_ptr().cast_mut(),
-        c"annotations".as_ptr().cast_mut(),
-        c"cad".as_ptr().cast_mut(),
-        c"rooms".as_ptr().cast_mut(),
-        c"objects".as_ptr().cast_mut(),
-    ];
+    let mut layer = json::Owned::empty_object();
+    let mut edit = layer.edit();
+    let mut values = edit.ensure_object(c"overrides");
+    for (i, name) in [
+        c"dimensions",
+        c"dimensions-auto",
+        c"text",
+        c"annotations",
+        c"cad",
+        c"rooms",
+        c"objects",
+    ]
+    .into_iter()
+    .enumerate()
     {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32)) {
-            setbool(values, names[i as usize], i < 5);
-            i += 1;
+        values.set_flag(name, i < 5);
+    }
+    edit.set_text(c"id", c"dimensioned");
+    edit.set_text(c"name", c"Dimensioned Plan");
+    sets.append_owned(layer);
+}
+
+struct AnchorChange {
+    position: i32,
+    point: Option<V>,
+    wall_offset: Option<f64>,
+}
+
+fn resolve_positions(plan: PlanRef<'_>, d: PlanRef<'_>) -> Vec<AnchorChange> {
+    let anchors = d.field(c"anchors");
+    let level = d.text(c"levelId");
+    // Keep the original indices until application, then edit from the end
+    // so dropping a missing anchor cannot shift any remaining index.
+    (0..dimension_count(d))
+        .rev()
+        .filter_map(|position| {
+            let anchor = anchors.at(position);
+            if anchor.kind() != OBJECT {
+                return None;
+            }
+            let before = dimension_point(d, position);
+            let point = resolve_anchor(plan, level, anchor, Some(before));
+            let wall_offset = point.filter(|_| anchor.is(c"k", c"wpt")).map(|q| {
+                let w = plan.field(c"walls").find_id(anchor.text(c"w"));
+                dot(sub(q, w.point(c"a")), unit(w.direction()))
+            });
+            Some(AnchorChange {
+                position,
+                point,
+                wall_offset,
+            })
+        })
+        .collect()
+}
+
+fn normalize_measurements(plan: &mut PlanEdit<'_>) {
+    let first = plan.view().field(c"levels").at(0).id().to_owned();
+    for i in (0..plan.view().field(c"dimensions").count()).rev() {
+        let mut d = plan.field(c"dimensions").into_at(i);
+        if d.view().text(c"levelId").is_empty() {
+            d.set_text(c"levelId", &first)
+        }
+        let drawing = plan.view();
+        let row = drawing.field(c"dimensions").at(i);
+        if drawing
+            .field(c"levels")
+            .find_id(row.text(c"levelId"))
+            .is_null()
+        {
+            clear_row_layer(plan, c"dimensions", i);
+            plan.field(c"dimensions").remove(i);
+            continue;
+        }
+        let mut d = plan.field(c"dimensions").into_at(i);
+        if d.view().text(c"kind").is_empty() {
+            d.set_text(c"kind", c"aligned")
+        }
+        if !d.view().has(c"offset") {
+            d.set_number(c"offset", 0.)
+        }
+        if !d.view().has(c"anchors") || dimension_count(d.view()) > DIM_MAX_POINTS {
+            continue;
+        }
+        let drawing = plan.view();
+        let changes = resolve_positions(drawing, drawing.field(c"dimensions").at(i));
+        let had = !changes.is_empty();
+        let mut live = false;
+        let mut d = plan.field(c"dimensions").into_at(i);
+        for change in changes {
+            let j = change.position;
+            if let Some(q) = change.point {
+                live = true;
+                if dist(q, dimension_point(d.view(), j)) > 1e-8 {
+                    set_dimension_position(&mut d, j, q)
+                }
+                if let Some(offset) = change.wall_offset {
+                    d.field(c"anchors").at(j).set_number(c"s", offset)
+                }
+            } else if !remove_dimension_position(&mut d, j) {
+                set_dimension_option(&mut d, c"anchors", j, None);
+            }
+        }
+        if !live {
+            d.unset(c"anchors");
+            if had && d.view().flag(c"auto") {
+                clear_row_layer(plan, c"dimensions", i);
+                plan.field(c"dimensions").remove(i);
+            }
+        }
+    }
+    for i in (0..plan.view().field(c"annotations").count()).rev() {
+        let mut note = plan.field(c"annotations").into_at(i);
+        if note.view().text(c"levelId").is_empty() {
+            note.set_text(c"levelId", &first)
+        }
+        let drawing = plan.view();
+        let row = drawing.field(c"annotations").at(i);
+        let target = row.field(c"target");
+        let needs_target = match target.text(c"type").to_bytes() {
+            b"wall" | b"opening" | b"object" | b"cad" | b"dimension" => true,
+            b"room" => !target.id().to_bytes().starts_with(b"auto:"),
+            _ => false,
+        };
+        let missing_level = !row.is(c"kind", c"north")
+            && drawing
+                .field(c"levels")
+                .find_id(row.text(c"levelId"))
+                .is_null();
+        if missing_level
+            || (row.is(c"kind", c"label") && needs_target && linked_item(drawing, row).is_null())
+        {
+            clear_row_layer(plan, c"annotations", i);
+            plan.field(c"annotations").remove(i);
         }
     }
 }
 
+/// # Safety
+/// The caller owns the plan exclusively through migration or automatic
+/// regeneration, including updates to attached labels and layer overrides.
 #[no_mangle]
 pub unsafe extern "C" fn normalize_dimensions(p: *mut Json, migration: bool) {
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let list: *mut Json = get(p, c"dimensions".as_ptr().cast_mut());
-    let notes: *mut Json = get(p, c"annotations".as_ptr().cast_mut());
     if migration {
-        note_layers(p);
+        note_layers(&mut unsafe { PlanEdit::from_raw(p) });
     } else {
-        refresh_dimensions(p);
-    }
-    {
-        let mut i: i32 = count(list) - 1;
-        'cycle1: while i >= 0 {
-            {
-                let d: *mut Json = at(list, i);
-                if (*text(d, c"levelId".as_ptr().cast_mut())) == 0 {
-                    setstr(d, c"levelId".as_ptr().cast_mut(), id(at(levels, 0)));
-                }
-                let level: *mut i8 = text(d, c"levelId".as_ptr().cast_mut());
-                if find_id(levels, level).is_null() {
-                    clear_layer(p, d);
-                    remove_at(list, i);
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
-                }
-                if (*text(d, c"kind".as_ptr().cast_mut())) == 0 {
-                    setstr(
-                        d,
-                        c"kind".as_ptr().cast_mut(),
-                        c"aligned".as_ptr().cast_mut(),
-                    );
-                }
-                if get(d, c"offset".as_ptr().cast_mut()).is_null() {
-                    setnum(d, c"offset".as_ptr().cast_mut(), 0.0f64);
-                }
-                if get(d, c"anchors".as_ptr().cast_mut()).is_null() || dim_count(d) > DIM_MAX_POINTS
-                {
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut live: bool = false;
-                let mut had: bool = false;
-                {
-                    let mut j: i32 = dim_count(d) - 1;
-                    'cycle2: while j >= 0 {
-                        {
-                            let a: *mut Json = at(get(d, c"anchors".as_ptr().cast_mut()), j);
-                            if a.is_null() || (*a).kind != OBJECT {
-                                {
-                                    j -= 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            had = true;
-                            let mut prev: V = dim_point(d, j);
-                            let mut q: V = V::default();
-                            if dim_resolve(p, level, a, &raw mut prev, &raw mut q) {
-                                live = true;
-                                if dist(q, prev) > 1e-08f64 {
-                                    dim_set_point(d, j, q);
-                                }
-                                if is(a, c"k".as_ptr().cast_mut(), c"wpt".as_ptr().cast_mut()) {
-                                    let w: *mut Json = find_id(
-                                        get(p, c"walls".as_ptr().cast_mut()),
-                                        text(a, c"w".as_ptr().cast_mut()),
-                                    );
-                                    setnum(
-                                        a,
-                                        c"s".as_ptr().cast_mut(),
-                                        dot(sub(q, pt(w, c"a".as_ptr().cast_mut())), unit(vec(w))),
-                                    );
-                                }
-                            } else if !dim_remove(d, j) {
-                                set_dimension_option(
-                                    &mut PlanEdit::from_raw(d),
-                                    c"anchors",
-                                    j,
-                                    None,
-                                );
-                            }
-                        }
-                        j -= 1;
-                    }
-                }
-                if !live {
-                    unset(d, c"anchors".as_ptr().cast_mut());
-                    if (had as i32) != 0 && (flag(d, c"auto".as_ptr().cast_mut()) as i32) != 0 {
-                        clear_layer(p, d);
-                        remove_at(list, i);
-                    }
-                }
-            }
-            i -= 1;
+        unsafe {
+            refresh_dimensions(p);
         }
     }
-    {
-        let mut i: i32 = count(notes) - 1;
-        while i >= 0 {
-            {
-                let o: *mut Json = at(notes, i);
-                let ref_: *mut Json = get(o, c"target".as_ptr().cast_mut());
-                if (*text(o, c"levelId".as_ptr().cast_mut())) == 0 {
-                    setstr(o, c"levelId".as_ptr().cast_mut(), id(at(levels, 0)));
-                }
-                let mut orphan: bool =
-                    !is(o, c"kind".as_ptr().cast_mut(), c"north".as_ptr().cast_mut())
-                        && find_id(levels, text(o, c"levelId".as_ptr().cast_mut())).is_null();
-                if (is(o, c"kind".as_ptr().cast_mut(), c"label".as_ptr().cast_mut()) as i32) != 0
-                    && ((is(
-                        ref_,
-                        c"type".as_ptr().cast_mut(),
-                        c"wall".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                        || (is(
-                            ref_,
-                            c"type".as_ptr().cast_mut(),
-                            c"opening".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                        || (is(
-                            ref_,
-                            c"type".as_ptr().cast_mut(),
-                            c"object".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                        || (is(
-                            ref_,
-                            c"type".as_ptr().cast_mut(),
-                            c"cad".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                        || (is(
-                            ref_,
-                            c"type".as_ptr().cast_mut(),
-                            c"dimension".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                        || ((is(
-                            ref_,
-                            c"type".as_ptr().cast_mut(),
-                            c"room".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                            && strncmp(id(ref_), c"auto:".as_ptr().cast_mut(), 5usize) != 0))
-                {
-                    if label_target(p, o).is_null() {
-                        orphan = true;
-                    }
-                }
-                if orphan {
-                    clear_layer(p, o);
-                    remove_at(notes, i);
-                }
-            }
-            i -= 1;
-        }
-    }
+    normalize_measurements(&mut unsafe { PlanEdit::from_raw(p) });
 }
 
 pub(crate) fn exterior_edge(wall: PlanRef<'_>, e: Stretch) -> i32 {
@@ -1552,9 +1510,232 @@ pub unsafe extern "C" fn locate_dims(
     .into_native()
 }
 
-/* Resizing a measured run translates the far wall as a unit. Resolve all contacts
-against the old positions, so shared corners are moved exactly once. */
+/// Cache only the original wall geometry while resolving shared corners.
+/// The row number belongs to the drawing used to prepare this change.
+#[derive(Clone, Copy)]
+struct ResizeWall<'a> {
+    index: i32,
+    id: &'a CStr,
+    a: V,
+    b: V,
+    axis: V,
+}
 
+impl ResizeWall<'_> {
+    fn touches(self, q: V) -> bool {
+        dist(q, closest(q, self.a, self.b)) < 0.5
+    }
+}
+
+struct MeasuredRun<'a> {
+    walls: Vec<ResizeWall<'a>>,
+    far: V,
+    axis: V,
+    span: f64,
+    cosine: f64,
+    value: f64,
+}
+
+impl<'a> MeasuredRun<'a> {
+    fn read(p: PlanRef<'a>, d: PlanRef<'_>) -> Option<Self> {
+        let anchors = d.field(c"anchors");
+        let rows = p.field(c"walls");
+        if dimension_count(d) != 2 || anchors.count() != 2 || rows.count() > 8192 {
+            return None;
+        }
+        let level = d.text(c"levelId");
+        let mut ends = [V::default(); 2];
+        for (k, q) in ends.iter_mut().enumerate() {
+            let a = anchors.at(k as i32);
+            let w = rows.find_id(a.text(c"w"));
+            if w.is_null() || !w.is(c"levelId", level) || !a.is(c"k", c"wend") {
+                return None;
+            }
+            let end = run_end(
+                rows,
+                w,
+                a.is(c"end", c"b"),
+                clamp(a.num(c"side"), -1., 1.) as i32,
+            );
+            *q = endpoint(end.wall, end.end);
+        }
+        let [near, far] = ends;
+        let axis = unit(sub(far, near));
+        let u = dimension_axis(d);
+        let cosine = dot(axis, u).abs();
+        let span = dist(near, far);
+        let value = dot(d.direction(), u).abs();
+        if cosine < 0.99 || span < 1. || value < 1. {
+            return None;
+        }
+        let side = cross(axis, sub(d.point(c"a"), near));
+        let mut walls = Vec::new();
+        let mut intervals = Vec::new();
+        for index in 0..rows.count() {
+            let w = rows.at(index);
+            if !w.is(c"levelId", level) {
+                continue;
+            }
+            let wall = ResizeWall {
+                index,
+                id: w.id(),
+                a: w.point(c"a"),
+                b: w.point(c"b"),
+                axis: unit(w.direction()),
+            };
+            walls.push(wall);
+            let a = sub(wall.a, near);
+            let b = sub(wall.b, near);
+            let alignment = dot(wall.axis, axis).abs();
+            if alignment >= 0.9999 && cross(a, axis).abs() <= 0.5 && cross(b, axis).abs() <= 0.5 {
+                let (x, y) = (dot(a, axis), dot(b, axis));
+                intervals.push((fmin(x, y), fmax(x, y)));
+            }
+            if alignment <= 0.9999 {
+                // A branch on the measured side splits this into two runs.
+                for (q, other) in [(a, b), (b, a)] {
+                    let x = dot(axis, q);
+                    if cross(axis, q).abs() <= 0.5
+                        && x > 0.5
+                        && x < span - 0.5
+                        && (side.abs() < 0.01 || side * cross(axis, other) > 0.)
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
+        // Merge in order, avoiding repeated scans for reversed wall chains.
+        intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut covered = 0.;
+        for (lo, hi) in intervals {
+            if lo > covered + 0.5 {
+                break;
+            }
+            covered = fmax(covered, hi);
+        }
+        if covered < span - 0.5 {
+            return None;
+        }
+        Some(Self {
+            walls,
+            far,
+            axis,
+            span,
+            cosine,
+            value,
+        })
+    }
+
+    fn changes(&self, openings: PlanRef<'_>, target: f64) -> Option<Vec<WallShift>> {
+        let distance = (target - self.value) / self.cosine;
+        if !target.is_finite() || target <= 1. || target > 1_000_000. || self.span + distance < 1. {
+            return None;
+        }
+        let delta = mul(self.axis, distance);
+        if length(delta) < 1e-7 {
+            return Some(Vec::new());
+        }
+        let mut whole = vec![false; self.walls.len()];
+        let mut moving = Vec::new();
+        for (i, w) in self.walls.iter().enumerate() {
+            if dot(w.axis, self.axis).abs() <= 0.9999 && w.touches(self.far) {
+                whole[i] = true;
+                moving.push(i);
+            }
+        }
+        // Each newly connected wall goes on the work list once. Only
+        // parallel extensions of the far side translate as complete walls.
+        let mut next = 0;
+        while let Some(&index) = moving.get(next) {
+            next += 1;
+            let joined = self.walls[index];
+            for (i, w) in self.walls.iter().enumerate() {
+                if !whole[i]
+                    && dot(w.axis, joined.axis).abs() >= 0.9999
+                    && (joined.touches(w.a) || joined.touches(w.b))
+                {
+                    whole[i] = true;
+                    moving.push(i);
+                }
+            }
+        }
+        let mut changes = Vec::new();
+        for (i, w) in self.walls.iter().enumerate() {
+            let attached = |q| {
+                whole[i]
+                    || dist(q, self.far) < 0.5
+                    || moving.iter().any(|&j| self.walls[j].touches(q))
+            };
+            let a = attached(w.a);
+            let b = attached(w.b);
+            if !a && !b {
+                continue;
+            }
+            if a && b {
+                if !whole[i] {
+                    moving.push(i)
+                }
+            } else {
+                let after = add(sub(w.b, w.a), mul(delta, if a { -1. } else { 1. }));
+                if dot(after, w.axis) < 1.
+                    || openings.children().any(|o| {
+                        o.is(c"wallId", w.id)
+                            && o.num(c"offset") + o.num(c"width") * 0.5 > length(after) + 0.01
+                    })
+                {
+                    return None;
+                }
+            }
+            changes.push(WallShift {
+                index: w.index,
+                a: a.then(|| add(w.a, delta)),
+                b: b.then(|| add(w.b, delta)),
+            });
+        }
+        Some(changes)
+    }
+}
+
+struct WallShift {
+    index: i32,
+    a: Option<V>,
+    b: Option<V>,
+}
+
+fn apply_shifts(mut drawing: PlanEdit<'_>, changes: Vec<WallShift>) {
+    let mut walls = drawing.field(c"walls");
+    for change in changes {
+        let mut wall = walls.at(change.index);
+        if let Some(q) = change.a {
+            wall.set_point(c"a", q)
+        }
+        if let Some(q) = change.b {
+            wall.set_point(c"b", q)
+        }
+    }
+}
+
+pub(crate) fn can_resize_dimension(p: PlanRef<'_>, d: PlanRef<'_>) -> bool {
+    MeasuredRun::read(p, d).is_some()
+}
+
+pub(crate) fn resize_measured_wall(drawing: PlanEdit<'_>, item: *mut Json, target: f64) -> bool {
+    let plan = drawing.view();
+    let dim = plan.field(c"dimensions").resolve_child(item);
+    let Some(changes) =
+        MeasuredRun::read(plan, dim).and_then(|run| run.changes(plan.field(c"openings"), target))
+    else {
+        return false;
+    };
+    apply_shifts(drawing, changes);
+    true
+}
+
+/// # Safety
+/// The drawing and dimension are readable during the query. For an applied
+/// change the drawing must then be exclusively writable. The dimension may
+/// be a member of the drawing or an independent native preview.
 #[no_mangle]
 pub unsafe extern "C" fn resize_dimension(
     p: *mut Json,
@@ -1562,392 +1743,19 @@ pub unsafe extern "C" fn resize_dimension(
     target: f64,
     apply: bool,
 ) -> bool {
-    let anchors: *mut Json = get(d, c"anchors".as_ptr().cast_mut());
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let level: *mut i8 = text(d, c"levelId".as_ptr().cast_mut());
-    if dim_count(d) != 2 || count(anchors) != 2 || count(walls) > 8192 {
+    let plan = unsafe { PlanRef::from_raw(p) };
+    let Some(run) = MeasuredRun::read(plan, unsafe { PlanRef::from_raw(d) }) else {
         return false;
-    }
-    let mut ends = [V::default(); 2];
-    let wall_rows = unsafe { PlanRef::from_raw(walls) };
-    let anchors = unsafe { PlanRef::from_raw(anchors) };
-    let floor = unsafe { PlanRef::from_raw(d) }.text(c"levelId");
-    for (k, q) in ends.iter_mut().enumerate() {
-        let a = anchors.at(k as i32);
-        let w = wall_rows.find_id(a.text(c"w"));
-        if w.is_null() || !w.is(c"levelId", floor) || !a.is(c"k", c"wend") {
-            return false;
-        }
-        let e = run_end(
-            wall_rows,
-            w,
-            a.is(c"end", c"b"),
-            clamp(a.num(c"side"), -1., 1.) as i32,
-        );
-        *q = endpoint(e.wall, e.end);
-    }
-    let t: V = unit(sub(ends[1], ends[0]));
-    let u: V = dim_axis(d);
-    let cosine: f64 = fabs(dot(t, u));
-    let span: f64 = dist(ends[0], ends[1]);
-    let value: f64 = fabs(dot(vec(d), u));
-    if cosine < 0.99f64 || span < 1.0f64 || value < 1.0f64 {
-        return false;
-    }
-    let side: f64 = cross(t, sub(pt(d, c"a".as_ptr().cast_mut()), ends[0]));
-    let mut covered: f64 = 0.0f64;
-    {
-        let mut pass: i32 = 0;
-        while pass < count(walls) && covered < span - 0.5f64 {
-            {
-                let mut limit: f64 = covered;
-                {
-                    let mut i: i32 = 0;
-                    'cycle3: while i < count(walls) {
-                        {
-                            let w: *mut Json = at(walls, i);
-                            if !is(w, c"levelId".as_ptr().cast_mut(), level)
-                                || fabs(dot(unit(vec(w)), t)) < 0.9999f64
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            let a: V = sub(pt(w, c"a".as_ptr().cast_mut()), ends[0]);
-                            let b: V = sub(pt(w, c"b".as_ptr().cast_mut()), ends[0]);
-                            if fabs(cross(a, t)) > 0.5f64 || fabs(cross(b, t)) > 0.5f64 {
-                                {
-                                    i += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            if fmin(dot(a, t), dot(b, t)) <= covered + 0.5f64 {
-                                limit = fmax(limit, fmax(dot(a, t), dot(b, t)));
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-                if limit <= covered {
-                    return false;
-                }
-                covered = limit;
-            }
-            pass += 1;
-        }
-    }
-    if covered < span - 0.5f64 {
-        return false;
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle4: while i < count(walls) {
-            {
-                let w: *mut Json = at(walls, i);
-                if !is(w, c"levelId".as_ptr().cast_mut(), level)
-                    || fabs(dot(unit(vec(w)), t)) > 0.9999f64
-                {
-                    {
-                        i += 1;
-                        continue 'cycle4;
-                    }
-                }
-                {
-                    let mut j: i32 = 0;
-                    'cycle5: while j < 2 {
-                        {
-                            let q: V = sub(
-                                pt(
-                                    w,
-                                    if j != 0 {
-                                        c"b".as_ptr().cast_mut()
-                                    } else {
-                                        c"a".as_ptr().cast_mut()
-                                    },
-                                ),
-                                ends[0],
-                            );
-                            if fabs(cross(t, q)) > 0.5f64
-                                || dot(t, q) <= 0.5f64
-                                || dot(t, q) >= span - 0.5f64
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle5;
-                                }
-                            }
-                            if (fabs(side) < 0.01f64
-                                || side
-                                    * cross(
-                                        t,
-                                        sub(
-                                            pt(
-                                                w,
-                                                if j != 0 {
-                                                    c"a".as_ptr().cast_mut()
-                                                } else {
-                                                    c"b".as_ptr().cast_mut()
-                                                },
-                                            ),
-                                            ends[0],
-                                        ),
-                                    )
-                                    > 0.0f64)
-                            {
-                                return false;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
+    };
     if !apply {
         return true;
     }
-    if (!(fpclassify(2, 1, -1i32, -2i32, 0, target as f64) <= 0)
-        || target <= 1.0f64
-        || target > 1000000.0f64
-        || span + (target - value) / cosine < 1.0f64)
-    {
+    let Some(changes) = run.changes(plan.field(c"openings"), target) else {
         return false;
-    }
-    let move_: V = mul(t, (target - value) / cosine);
-    if length(move_) < 1e-07f64 {
-        return true;
-    }
-    let moved: *mut i32 = (calloc(count(walls) as usize, size_of::<i32>()) as *mut i32);
-    if moved.is_null() {
-        return false;
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle6: while i < count(walls) {
-            {
-                let w: *mut Json = at(walls, i);
-                if !is(w, c"levelId".as_ptr().cast_mut(), level)
-                    || fabs(dot(unit(vec(w)), t)) > 0.9999f64
-                {
-                    {
-                        i += 1;
-                        continue 'cycle6;
-                    }
-                }
-                if (dist(
-                    ends[1],
-                    closest(
-                        ends[1],
-                        pt(w, c"a".as_ptr().cast_mut()),
-                        pt(w, c"b".as_ptr().cast_mut()),
-                    ),
-                ) < 0.5f64)
-                {
-                    (*moved.offset(i as isize)) = 3;
-                }
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut pass: i32 = 0;
-        'cycle7: while pass < count(walls) {
-            {
-                let mut more: bool = false;
-                {
-                    let mut i: i32 = 0;
-                    'cycle8: while i < count(walls) {
-                        {
-                            let w: *mut Json = at(walls, i);
-                            if (*moved.offset(i as isize)) != 0
-                                || !is(w, c"levelId".as_ptr().cast_mut(), level)
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle8;
-                                }
-                            }
-                            {
-                                let mut j: i32 = 0;
-                                'cycle9: while j < count(walls) {
-                                    {
-                                        let z: *mut Json = at(walls, j);
-                                        if ((*moved.offset(j as isize)) != 3
-                                            || fabs(dot(unit(vec(w)), unit(vec(z)))) < 0.9999f64)
-                                        {
-                                            {
-                                                j += 1;
-                                                continue 'cycle9;
-                                            }
-                                        }
-                                        if dist(
-                                            pt(w, c"a".as_ptr().cast_mut()),
-                                            closest(
-                                                pt(w, c"a".as_ptr().cast_mut()),
-                                                pt(z, c"a".as_ptr().cast_mut()),
-                                                pt(z, c"b".as_ptr().cast_mut()),
-                                            ),
-                                        ) < 0.5f64
-                                            || dist(
-                                                pt(w, c"b".as_ptr().cast_mut()),
-                                                closest(
-                                                    pt(w, c"b".as_ptr().cast_mut()),
-                                                    pt(z, c"a".as_ptr().cast_mut()),
-                                                    pt(z, c"b".as_ptr().cast_mut()),
-                                                ),
-                                            ) < 0.5f64
-                                        {
-                                            (*moved.offset(i as isize)) = 3;
-                                            more = true;
-                                            break 'cycle9;
-                                        }
-                                    }
-                                    j += 1;
-                                }
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-                if !more {
-                    break 'cycle7;
-                }
-            }
-            pass += 1;
-        }
-    }
-    let mut ok: bool = true;
-    {
-        let mut i: i32 = 0;
-        'cycle10: while i < count(walls) {
-            {
-                let w: *mut Json = at(walls, i);
-                if (*moved.offset(i as isize)) == 3 || !is(w, c"levelId".as_ptr().cast_mut(), level)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle10;
-                    }
-                }
-                {
-                    let mut j: i32 = 0;
-                    while j < 2 {
-                        {
-                            let q: V = pt(
-                                w,
-                                if j != 0 {
-                                    c"b".as_ptr().cast_mut()
-                                } else {
-                                    c"a".as_ptr().cast_mut()
-                                },
-                            );
-                            let mut join: bool = (dist(q, ends[1]) < 0.5f64);
-                            if !join {
-                                {
-                                    let mut k: i32 = 0;
-                                    'cycle12: while k < count(walls) {
-                                        {
-                                            if (*moved.offset(k as isize)) != 3 {
-                                                {
-                                                    k += 1;
-                                                    continue 'cycle12;
-                                                }
-                                            }
-                                            let z: *mut Json = at(walls, k);
-                                            if dist(
-                                                q,
-                                                closest(
-                                                    q,
-                                                    pt(z, c"a".as_ptr().cast_mut()),
-                                                    pt(z, c"b".as_ptr().cast_mut()),
-                                                ),
-                                            ) < 0.5f64
-                                            {
-                                                join = true;
-                                                break 'cycle12;
-                                            }
-                                        }
-                                        k += 1;
-                                    }
-                                }
-                            }
-                            if join {
-                                *moved.offset(i as isize) |= 1 << j;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                if (*moved.offset(i as isize)) == 0 || (*moved.offset(i as isize)) == 3 {
-                    {
-                        i += 1;
-                        continue 'cycle10;
-                    }
-                }
-                let after: V = add(
-                    vec(w),
-                    mul(
-                        move_,
-                        (if (*moved.offset(i as isize)) == 1 {
-                            (-1i32)
-                        } else {
-                            1
-                        }) as f64,
-                    ),
-                );
-                if dot(after, unit(vec(w))) < 1.0f64 {
-                    ok = false;
-                }
-                let ops: *mut Json = get(p, c"openings".as_ptr().cast_mut());
-                {
-                    let mut k: i32 = 0;
-                    while k < count(ops) {
-                        {
-                            let o: *mut Json = at(ops, k);
-                            if (is(o, c"wallId".as_ptr().cast_mut(), id(w)) as i32) != 0
-                                && num(o, c"offset".as_ptr().cast_mut())
-                                    + num(o, c"width".as_ptr().cast_mut()) * 0.5f64
-                                    > length(after) + 0.01f64
-                            {
-                                ok = false;
-                            }
-                        }
-                        k += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    if ok {
-        {
-            let mut i: i32 = 0;
-            while i < count(walls) {
-                {
-                    let w: *mut Json = at(walls, i);
-                    if ((*moved.offset(i as isize)) & 1) != 0 {
-                        setpt(
-                            w,
-                            c"a".as_ptr().cast_mut(),
-                            add(pt(w, c"a".as_ptr().cast_mut()), move_),
-                        );
-                    }
-                    if ((*moved.offset(i as isize)) & 2) != 0 {
-                        setpt(
-                            w,
-                            c"b".as_ptr().cast_mut(),
-                            add(pt(w, c"b".as_ptr().cast_mut()), move_),
-                        );
-                    }
-                }
-                i += 1;
-            }
-        }
-    }
-    free(moved as *mut c_void);
-    return ok;
+    };
+    std::mem::drop(run);
+    apply_shifts(unsafe { PlanEdit::from_raw(p) }, changes);
+    true
 }
 
 #[cfg(test)]
@@ -1963,6 +1771,64 @@ mod anchor_tests {
         ]}"#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_shortened_run_must_fit_its_openings_before_any_wall_moves() {
+        let mut plan = json::Owned::from_bytes(
+            br#"{"walls":[
+            {"levelId":"L","id":"a","a":{},"b":{"x":120}},
+            {"levelId":"L","id":"b","a":{"x":120},"b":{"x":120,"y":80}},
+            {"levelId":"L","id":"c","a":{"x":120,"y":140},"b":{"x":120,"y":80}},
+            {"levelId":"L","id":"d","a":{"y":110},"b":{"x":120,"y":110}}],
+            "openings":[{"wallId":"d","offset":70,"width":30}],
+            "dimensions":[{"levelId":"L","a":{},"b":{"x":120},"anchors":[
+                {"k":"wend","w":"a","end":"a"},{"k":"wend","w":"a","end":"b"}]}]}"#,
+        )
+        .unwrap();
+        let p = plan.view();
+        let dim = p.field(c"dimensions").at(0);
+        assert!(can_resize_dimension(p, dim));
+        let identity = dim.as_ptr().cast_mut();
+        let stamp = p.stamp(0);
+        for size in [f64::NAN, f64::INFINITY, 1., 80., 1_000_001.] {
+            assert!(!resize_measured_wall(plan.edit(), identity, size));
+            assert_eq!(plan.view().stamp(0), stamp);
+        }
+        assert!(resize_measured_wall(plan.edit(), identity, 100.));
+        let walls = plan.view().field(c"walls");
+        for wall in walls.children() {
+            assert_eq!(wall.point(c"b").x, 100.)
+        }
+        for index in [1, 2] {
+            assert_eq!(walls.at(index).point(c"a").x, 100.)
+        }
+        assert_eq!(walls.at(3).point(c"a").x, 0.);
+    }
+
+    #[test]
+    fn missing_anchors_remove_only_automatic_rows_and_their_bound_labels() {
+        let mut plan = json::Owned::from_bytes(
+            br#"{"levels":[{"id":"L"}],"layerSets":[],
+            "dimensions":[{"id":"a","auto":true,"anchors":[{"k":"wend","w":"gone"}]},
+                {"id":"b","anchors":[{"k":"wend","w":"gone"}]},{"id":"c","levelId":"absent"}],
+            "annotations":[{"id":"n","kind":"label","target":{"id":"a","type":"dimension"}},
+                {"id":"r","kind":"label","target":{"id":"auto:3","type":"room"}},
+                {"id":"s","kind":"north","levelId":"absent"}]}"#,
+        )
+        .unwrap();
+        note_layers(&mut plan.edit());
+        note_layers(&mut plan.edit());
+        normalize_measurements(&mut plan.edit());
+        let p = plan.view();
+        assert_eq!(p.field(c"layerSets").count(), 1);
+        assert_eq!(p.field(c"dimensions").count(), 1);
+        let d = p.field(c"dimensions").at(0);
+        assert_eq!(d.id(), c"b");
+        assert!(!d.has(c"anchors"));
+        assert!(d.is(c"levelId", c"L") && d.is(c"kind", c"aligned"));
+        assert_eq!(p.field(c"annotations").count(), 2);
+        assert_eq!(p.field(c"annotations").at(0).id(), c"r");
     }
 
     #[test]

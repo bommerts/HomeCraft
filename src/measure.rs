@@ -682,7 +682,7 @@ unsafe fn complete_measure(edit: DistanceEdit, apply: bool, retry: bool) -> bool
         }));
         let item = app().sel.get();
         valid = if gap.resize {
-            unsafe { resize_dimension(plan(), item, target, true) }
+            resize_measured_wall(unsafe { PlanEdit::from_raw(plan()) }, item, target)
         } else {
             unsafe { move_clearance(item, gap.direction, gap.current, target) }
         };
@@ -780,7 +780,6 @@ fn picked_gap(
     level: &CStr,
     q: V,
     zoom: f64,
-    can_resize: impl Fn() -> bool,
 ) -> Option<Gap> {
     let (group, sel) = measured_item(p, selection)?;
     if prefs.option(c"temporaryDimensions", true) {
@@ -820,7 +819,7 @@ fn picked_gap(
                 continue;
             }
             if d.same_node(sel) {
-                if !can_resize() {
+                if !can_resize_dimension(p, d) {
                     continue;
                 }
                 return Some(Gap {
@@ -865,7 +864,6 @@ pub unsafe extern "C" fn measure_click(q: V) -> bool {
     let p = plan();
     let selection = app().sel.get();
     // SAFETY: all editor trees are read only until the pick has been copied.
-    // The resize query with apply=false only checks the selected dimension.
     let hit = unsafe {
         let drawing = PlanRef::from_raw(p);
         picked_gap(
@@ -876,7 +874,6 @@ pub unsafe extern "C" fn measure_click(q: V) -> bool {
             drawing.field(c"levels").at(app().level.get()).id(),
             q,
             tool_zoom(),
-            || resize_dimension(p, selection, 0., false),
         )
     };
     hit.is_some_and(|g| unsafe { ask_gap(g) })
@@ -911,17 +908,7 @@ mod tests {
         assert_eq!(rows[4].shift.x, 54.);
         assert!(rows.iter().all(|g| !fixed_cstr(&g.label).is_empty()));
         let q = mul(add(rows[1].a, rows[1].b), 0.5);
-        let hit = picked_gap(
-            PlanRef::empty(),
-            p,
-            PlanRef::empty(),
-            id,
-            c"1",
-            q,
-            2.,
-            || panic!(),
-        )
-        .unwrap();
+        let hit = picked_gap(PlanRef::empty(), p, PlanRef::empty(), id, c"1", q, 2.).unwrap();
         assert_eq!(hit.current, 30.);
     }
 
@@ -941,7 +928,6 @@ mod tests {
                 c"",
                 v(0., 0.),
                 1.,
-                || panic!()
             )
             .is_none());
         }
