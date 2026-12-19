@@ -13427,6 +13427,19 @@ static int footing_defaults(HWND h) {
     inspector_change(h, 2, L"5 in");
     return IDOK;
 }
+static int change_foundation_while_open(HWND h) {
+    inspector_choose(h, 0, L"Monolithic slab");
+    setnum(get(plan(), "foundation"), "footingWidth", 19);
+    return IDOK;
+}
+static int change_to_slab(HWND h) {
+    inspector_choose(h, 0, L"Monolithic slab");
+    return IDOK;
+}
+static void leave_foundation_selection(void) {
+    CHECK(app.sel == get(plan(), "foundation"));
+    select_one(NULL);
+}
 static void foundation_commands(void) {
     command(NEW_PLAN);
     command(SELECT_TOOL);
@@ -13452,6 +13465,20 @@ static void foundation_commands(void) {
     f = get(p, "foundation");
     CHECK(app.sel == f && num(floor_data(), "height") == 110 && num(f, "basementHeight") == 110);
     int step = app.doc.current;
+    // A callback can change the target without recording an undo action.
+    expect_inspector(L"Foundation Defaults", change_foundation_while_open);
+    command(FOUNDATION_DEFAULTS);
+    CHECK(plan() == p && app.sel == f && app.doc.current == step);
+    CHECK(num(f, "footingWidth") == 19 && is(f, "type", "basement"));
+    setnum(f, "footingWidth", 18);
+    // The confirmation is another modal boundary. Keep the newer selection.
+    expect_inspector(L"Build Foundation", change_to_slab);
+    expect_prompt(L"Build Foundation", L"Switching to a slab", IDYES);
+    before_prompt_answer = leave_foundation_selection;
+    command(SPEC);
+    CHECK(!before_prompt_answer && !app.sel && plan() == p && app.doc.current == step);
+    CHECK(count(get(p, "levels")) == 2 && is(f, "type", "basement"));
+    select_one(f);
     Json *edit = node(OBJECT);
     setstr(edit, "type", "slab");
     expect_prompt(L"Build Foundation", L"Switching to a slab", IDNO);

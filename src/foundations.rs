@@ -1547,27 +1547,15 @@ pub unsafe extern "C" fn sync_foundation(p: *mut Json, mut force: bool) -> bool 
     return true;
 }
 
-unsafe fn unclaimed_basement(p: *mut Json) -> *mut Json {
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let first: *mut Json = site_floor(p);
-    {
-        let mut i: i32 = 0;
-        while i < count(levels) {
-            if i != 0
-                && at(levels, i) == first
-                && (is(
-                    at(levels, i - 1),
-                    c"kind".as_ptr().cast_mut(),
-                    c"basement".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-            {
-                return at(levels, i - 1);
-            }
-            i += 1;
+fn spare_basement(plan: PlanRef<'_>) -> PlanRef<'_> {
+    let levels = plan.field(c"levels");
+    if let Some(index) = levels.child_index(first_site_floor(plan).as_ptr().cast_mut()) {
+        let prior = levels.at(index - 1);
+        if prior.is(c"kind", c"basement") {
+            return prior;
         }
     }
-    return null_mut::<Json>();
+    PlanRef::empty()
 }
 
 #[no_mangle]
@@ -1618,7 +1606,7 @@ pub unsafe extern "C" fn apply_foundation(p: *mut Json, options: *mut Json) -> b
         unset(next, c"levelId".as_ptr().cast_mut());
     } else {
         if level.is_null() {
-            level = unclaimed_basement(p);
+            level = spare_basement(PlanRef::from_raw(p)).as_ptr().cast_mut();
         }
         if !level.is_null() {
             setstr(next, c"levelId".as_ptr().cast_mut(), id(level));
@@ -2214,41 +2202,70 @@ pub unsafe extern "C" fn foundation_level(p: *mut Json) -> *mut Json {
         .cast_mut()
 }
 
+pub(crate) fn support_level_index(drawing: PlanRef<'_>) -> Option<i32> {
+    drawing
+        .field(c"levels")
+        .child_index(support_level(drawing).as_ptr().cast_mut())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FoundationSwitch {
+    Direct,
+    UseBasement,
+    RemoveFloor,
+}
+
+impl FoundationSwitch {
+    pub(crate) fn check(drawing: PlanRef<'_>, next: PlanRef<'_>) -> Self {
+        let prior = drawing.field(c"foundation");
+        let current = drawing.field(c"levels").find_id(prior.text(c"levelId"));
+        if next.is(c"type", c"slab") {
+            if !current.is_null() {
+                return Self::RemoveFloor;
+            }
+        } else if current.is_null()
+            && !next.text(c"type").is_empty()
+            && next.option(c"built", prior.flag(c"built"))
+            && !spare_basement(drawing).is_null()
+        {
+            return Self::UseBasement;
+        }
+        Self::Direct
+    }
+
+    /// # Safety
+    /// Run on the editor thread with a valid main window. A modal prompt
+    /// can dispatch commands. Revalidate the drawing before editing it.
+    pub(crate) unsafe fn confirm(self) -> bool {
+        let question = match self {
+            Self::Direct => return true,
+            Self::UseBasement => wide_ptr!("Build on the existing floor below the first floor? Its height will change. Items on it will stay."),
+            Self::RemoveFloor => wide_ptr!("Switching to a slab removes the foundation floor and its contents. Continue?"),
+        };
+        // SAFETY: static text and the editor window outlive the call. No
+        // references to the plan are needed while waiting for an answer.
+        unsafe {
+            native_prompt(
+                app().main.get(),
+                question,
+                wide_ptr!("Build Foundation"),
+                4 | 48 | 256,
+            ) == 6
+        }
+    }
+}
+
+/// # Safety
+/// Both inputs are readable through the initial check. The main editor
+/// owns the confirmation window. The caller must recheck after dispatch.
 #[no_mangle]
 pub unsafe extern "C" fn foundation_switch_allowed(p: *mut Json, next: *mut Json) -> bool {
-    let prior: *mut Json = get(p, c"foundation".as_ptr().cast_mut());
-    let has_level: bool = (find_id(
-        get(p, c"levels".as_ptr().cast_mut()),
-        text(prior, c"levelId".as_ptr().cast_mut()),
-    ) != (null_mut::<c_void>() as *mut Json));
-    if !is(
-        next,
-        c"type".as_ptr().cast_mut(),
-        c"slab".as_ptr().cast_mut(),
-    ) {
-        if !has_level
-            && (*text(next, c"type".as_ptr().cast_mut()) as i32) != 0
-            && (option(
-                next,
-                c"built".as_ptr().cast_mut(),
-                flag(prior, c"built".as_ptr().cast_mut()),
-            ) as i32)
-                != 0
-            && !unclaimed_basement(p).is_null()
-        {
-            return  native_prompt( app().main.get(), wide_ptr!("Build on the existing floor below the first floor? Its height will change. Items on it will stay."), wide_ptr!("Build Foundation"),  ((4 | 48) | 256) as u32 ) == 6 ;
-        }
-        return true;
+    if !editor_available() {
+        return false;
     }
-    if !has_level {
-        return true;
-    }
-    return native_prompt(
-        app().main.get(),
-        wide_ptr!("Switching to a slab removes the foundation floor and its contents. Continue?"),
-        wide_ptr!("Build Foundation"),
-        ((4 | 48) | 256) as u32,
-    ) == 6;
+    // SAFETY: the plan and settings are borrowed only to select the prompt.
+    let switch = unsafe { FoundationSwitch::check(PlanRef::from_raw(p), PlanRef::from_raw(next)) };
+    unsafe { switch.confirm() }
 }
 
 #[no_mangle]
@@ -2523,64 +2540,236 @@ pub unsafe extern "C" fn foundation_specification(o: *mut Json) -> bool {
     return true;
 }
 
+fn foundation_form() -> InspectorFields {
+    let mut fields = InspectorFields::default();
+    fields
+        .add(wide_str!("Foundation"), c"type", wide_str!("Type"), CHOICE)
+        .options(
+            c"crawlspace=Crawlspace|basement=Basement|slab=Monolithic slab|piers=Piers and beams",
+        );
+    fields.add(
+        wide_str!("Foundation"),
+        c"auto",
+        wide_str!("Rebuild with first floor"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Foundation"),
+            c"stemHeight",
+            wide_str!("Crawlspace height"),
+            POSITIVE,
+        )
+        .range(30., 6., 12000.);
+    fields
+        .add(
+            wide_str!("Foundation"),
+            c"basementHeight",
+            wide_str!("Basement height"),
+            POSITIVE,
+        )
+        .range(97.125, 24., 12000.);
+    fields
+        .add(
+            wide_str!("Foundation"),
+            c"wallThickness",
+            wide_str!("Wall thickness"),
+            POSITIVE,
+        )
+        .range(8., 2., 120.);
+    fields
+        .add(
+            wide_str!("Foundation"),
+            c"sillPlate",
+            wide_str!("Treated sill plate"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Foundation"),
+            c"vents",
+            wide_str!("Crawlspace vents"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Foundation"),
+            c"garageDrop",
+            wide_str!("Garage floor drop"),
+            DISTANCE,
+        )
+        .range(4., 0., 120.);
+    fields
+        .add(
+            wide_str!("Foundation"),
+            c"gradeAuto",
+            wide_str!("Automatic finished grade"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Foundation"),
+            c"grade",
+            wide_str!("Finished grade"),
+            DISTANCE,
+        )
+        .range(-19.5, -12000., 12000.);
+    fields
+        .add(
+            wide_str!("Footings and slab"),
+            c"footingWidth",
+            wide_str!("Footing width"),
+            POSITIVE,
+        )
+        .range(16., 2., 1200.);
+    fields
+        .add(
+            wide_str!("Footings and slab"),
+            c"footingDepth",
+            wide_str!("Footing depth"),
+            POSITIVE,
+        )
+        .range(8., 1., 1200.);
+    fields
+        .add(
+            wide_str!("Footings and slab"),
+            c"slabThickness",
+            wide_str!("Slab thickness"),
+            POSITIVE,
+        )
+        .range(4., 1., 1200.);
+    fields
+        .add(
+            wide_str!("Footings and slab"),
+            c"slabEdgeDepth",
+            wide_str!("Slab edge depth"),
+            POSITIVE,
+        )
+        .range(20., 2., 1200.);
+    fields
+        .add(
+            wide_str!("Footings and slab"),
+            c"slabChamfer",
+            wide_str!("Chamfer slab edge"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Footings and slab"),
+            c"chamferWidth",
+            wide_str!("Chamfer width"),
+            DISTANCE,
+        )
+        .range(8., 0., 1200.);
+    fields
+        .add(
+            wide_str!("Footings and slab"),
+            c"chamferHeight",
+            wide_str!("Chamfer height"),
+            DISTANCE,
+        )
+        .range(8., 0., 1200.);
+    fields
+        .add(
+            wide_str!("Piers"),
+            c"pierHeight",
+            wide_str!("Height to floor"),
+            POSITIVE,
+        )
+        .range(36., 12., 12000.);
+    fields
+        .add(
+            wide_str!("Piers"),
+            c"pierSpacing",
+            wide_str!("Maximum spacing"),
+            POSITIVE,
+        )
+        .range(96., 24., 12000.);
+    fields
+        .add(
+            wide_str!("Piers"),
+            c"pierDiameter",
+            wide_str!("Diameter"),
+            POSITIVE,
+        )
+        .range(12., 4., 1200.);
+    fields
+}
+
+/// # Safety
+/// Only the active editor can edit the drawing and present the prompts.
+/// Callers running a trial or default visit own its synchronous target.
 unsafe fn foundation_options(build: bool) {
-    let p: *mut Json = plan();
-    let prior: *mut Json = get(p, c"foundation".as_ptr().cast_mut());
-    let temp: *mut Json = copy(prior);
-    if option(prior, c"gradeAuto".as_ptr().cast_mut(), true) {
-        setnum(temp, c"grade".as_ptr().cast_mut(), grade_height(p));
+    if !editor_available() {
+        return;
     }
-    let mut f: [Setting; 20] = [Setting { page: wide_ptr!("Foundation"), path: c"type".as_ptr().cast_mut(), label: wide_ptr!("Type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"crawlspace=Crawlspace|basement=Basement|slab=Monolithic slab|piers=Piers and beams".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"auto".as_ptr().cast_mut(), label: wide_ptr!("Rebuild with first floor"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"stemHeight".as_ptr().cast_mut(), label: wide_ptr!("Crawlspace height"), type_: POSITIVE, initial: 30.0f64, min: 6.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"basementHeight".as_ptr().cast_mut(), label: wide_ptr!("Basement height"), type_: POSITIVE, initial: 97.125f64, min: 24.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"wallThickness".as_ptr().cast_mut(), label: wide_ptr!("Wall thickness"), type_: POSITIVE, initial: 8.0f64, min: 2.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"sillPlate".as_ptr().cast_mut(), label: wide_ptr!("Treated sill plate"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"vents".as_ptr().cast_mut(), label: wide_ptr!("Crawlspace vents"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"garageDrop".as_ptr().cast_mut(), label: wide_ptr!("Garage floor drop"), type_: DISTANCE, initial: 4.0f64, min: 0.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"gradeAuto".as_ptr().cast_mut(), label: wide_ptr!("Automatic finished grade"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"grade".as_ptr().cast_mut(), label: wide_ptr!("Finished grade"), type_: DISTANCE, initial:  -19.5f64 , min:   -12000i32  as f64 , max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Footings and slab"), path: c"footingWidth".as_ptr().cast_mut(), label: wide_ptr!("Footing width"), type_: POSITIVE, initial: 16.0f64, min: 2.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Footings and slab"), path: c"footingDepth".as_ptr().cast_mut(), label: wide_ptr!("Footing depth"), type_: POSITIVE, initial: 8.0f64, min: 1.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Footings and slab"), path: c"slabThickness".as_ptr().cast_mut(), label: wide_ptr!("Slab thickness"), type_: POSITIVE, initial: 4.0f64, min: 1.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Footings and slab"), path: c"slabEdgeDepth".as_ptr().cast_mut(), label: wide_ptr!("Slab edge depth"), type_: POSITIVE, initial: 20.0f64, min: 2.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Footings and slab"), path: c"slabChamfer".as_ptr().cast_mut(), label: wide_ptr!("Chamfer slab edge"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Footings and slab"), path: c"chamferWidth".as_ptr().cast_mut(), label: wide_ptr!("Chamfer width"), type_: DISTANCE, initial: 8.0f64, min: 0.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Footings and slab"), path: c"chamferHeight".as_ptr().cast_mut(), label: wide_ptr!("Chamfer height"), type_: DISTANCE, initial: 8.0f64, min: 0.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Piers"), path: c"pierHeight".as_ptr().cast_mut(), label: wide_ptr!("Height to floor"), type_: POSITIVE, initial: 36.0f64, min: 12.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Piers"), path: c"pierSpacing".as_ptr().cast_mut(), label: wide_ptr!("Maximum spacing"), type_: POSITIVE, initial: 96.0f64, min: 24.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Piers"), path: c"pierDiameter".as_ptr().cast_mut(), label: wide_ptr!("Diameter"), type_: POSITIVE, initial: 12.0f64, min: 4.0f64, max: 1200.0f64, ..Default::default() }];
-    let mut ui: Inspector = Inspector {
-        title: if (build as i32) != 0 {
-            wide_ptr!("Build Foundation")
-        } else {
-            wide_ptr!("Foundation Defaults")
-        },
-        target: temp,
-        fields: &raw mut f as *mut Setting,
-        count: ((size_of::<[Setting; 20]>() / size_of::<Setting>()) as i32),
-        ..Default::default()
+    let visit = visiting_specs();
+    let mark = if visit {
+        None
+    } else {
+        let Some(mark) = (unsafe { PropertyMark::capture() }) else {
+            return;
+        };
+        Some(mark)
     };
-    if inspect_settings(&raw mut ui) {
-        if build {
-            setbool(temp, c"built".as_ptr().cast_mut(), true);
+    // SAFETY: the original foundation is read only to construct a private
+    // draft. Its storage may disappear while the form is open.
+    let (mut draft, keep) = {
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        let prior = drawing.field(c"foundation");
+        let Some(mut draft) = prior.duplicate() else {
+            return;
+        };
+        if prior.option(c"gradeAuto", true) {
+            draft.edit().set_number(c"grade", site_grade(drawing));
         }
-        let remove: bool = (is(
-            temp,
-            c"type".as_ptr().cast_mut(),
-            c"slab".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            && !find_id(
-                get(p, c"levels".as_ptr().cast_mut()),
-                text(prior, c"levelId".as_ptr().cast_mut()),
-            )
-            .is_null();
-        let keep: bool = (build as i32) != 0 && (selected(prior) as i32) != 0;
-        if (visiting_specs() as i32) != 0 || (foundation_switch_allowed(p, temp) as i32) != 0 {
-            select_one(null_mut::<Json>());
-            let ok: bool = apply_foundation(p, temp);
-            if (ok as i32) != 0 && ((build as i32) != 0 || (remove as i32) != 0) {
-                let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-                let l: *mut Json = foundation_level(p);
-                {
-                    let mut i: i32 = 0;
-                    while i < count(levels) {
-                        if at(levels, i) == l {
-                            app().level.set(i);
-                        }
-                        i += 1;
-                    }
-                }
-                if keep {
-                    select_one(get(p, c"foundation".as_ptr().cast_mut()));
-                }
-            }
-            changed(ok);
+        (
+            draft,
+            build && app().contains_item(prior.as_ptr().cast_mut()),
+        )
+    };
+    let title: &[u16] = if build {
+        wide_str!("Build Foundation")
+    } else {
+        wide_str!("Foundation Defaults")
+    };
+    // SAFETY: the descriptors and draft are owned by this call.
+    if !unsafe { foundation_form().edit(title, &mut draft) } {
+        return;
+    }
+    if build {
+        draft.edit().set_flag(c"built", true);
+    }
+    if mark
+        .as_ref()
+        .is_some_and(|target| !unsafe { target.current() })
+    {
+        return;
+    }
+    let switch = FoundationSwitch::check(unsafe { PlanRef::from_raw(plan()) }, draft.view());
+    if let Some(target) = &mark {
+        if !unsafe { switch.confirm() } || !unsafe { target.current() } {
+            return;
         }
     }
-    drop(temp);
+    // SAFETY: both modal boundaries are closed. Acquire the live plan
+    // again, and never reuse a floor pointer from before the rebuild.
+    unsafe { select_one(null_mut()) };
+    let ok = unsafe { apply_foundation(plan(), draft.as_mut_ptr()) };
+    if ok && (build || switch == FoundationSwitch::RemoveFloor) {
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        if let Some(i) = support_level_index(drawing) {
+            app().level.set(i);
+        }
+        if keep {
+            unsafe { select_one(drawing.field(c"foundation").as_ptr().cast_mut()) };
+        }
+    }
+    unsafe { changed(ok) };
 }
 
 #[no_mangle]

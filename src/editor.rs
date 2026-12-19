@@ -4981,6 +4981,43 @@ impl HeldSelection {
     }
 }
 
+/// Identity and contents of the editor that opened a property dialog.
+/// A nested native callback can change the selection or edit a draft
+/// without creating a new history entry. Check both before publishing.
+pub(crate) struct PropertyMark {
+    view: ViewMark,
+    selection: HeldSelection,
+    stamp: u64,
+}
+
+impl PropertyMark {
+    /// # Safety
+    /// Run on the editor thread while its plan and temporary stores are
+    /// readable. The selection itself is validated through those stores.
+    pub(crate) unsafe fn capture() -> Option<Self> {
+        if !on_editor_thread() {
+            return None;
+        }
+        let selection = unsafe { HeldSelection::read() }?;
+        selection.drawing?;
+        Some(Self {
+            view: ViewMark::capture(),
+            selection,
+            stamp: unsafe { PlanRef::from_raw(plan()) }.stamp(0),
+        })
+    }
+
+    /// # Safety
+    /// The current editor's roots must be live. The old plan and selection
+    /// may have been replaced or destroyed while a modal dialog was open.
+    pub(crate) unsafe fn current(&self) -> bool {
+        self.selection.drawing.is_some_and(DrawingMark::current)
+            && self.view.current()
+            && unsafe { HeldSelection::read() }.as_ref() == Some(&self.selection)
+            && unsafe { PlanRef::from_raw(plan()) }.stamp(0) == self.stamp
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PointerDispatch {
     sequence: u64,
