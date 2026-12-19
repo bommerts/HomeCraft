@@ -425,6 +425,59 @@ impl Drop for EditorSnapshot {
     }
 }
 
+/// Bind a detached model while keeping the original document, caches and
+/// room graph suspended. The edit keeps the model borrowed until restoration.
+#[must_use]
+pub(crate) struct TrialDrawing<'a> {
+    saved: EditorSnapshot,
+    _model: PlanEdit<'a>,
+}
+
+impl<'a> TrialDrawing<'a> {
+    /// # Safety
+    /// Run on the editor thread with a detached model and keep the original
+    /// drawing and its resources alive. Nested bindings must unwind in order.
+    /// Only trial-owned caches and an owned detect result may be left in
+    /// the editor. A borrowed graph must be removed before this guard drops.
+    pub(crate) unsafe fn install(mut model: PlanEdit<'a>) -> Self {
+        let saved = unsafe { EditorSnapshot::save() };
+        let editor = app();
+        editor.doc.update(|mut doc| {
+            doc.plan = model.as_mut_ptr();
+            doc.schedule_cache = null_mut();
+            doc.terrain_cache = null_mut();
+            doc
+        });
+        editor.faces.set(Faces::default());
+        Self {
+            saved,
+            _model: model,
+        }
+    }
+
+    pub(crate) fn original(&self) -> &App {
+        self.saved.original()
+    }
+}
+
+impl Drop for TrialDrawing<'_> {
+    fn drop(&mut self) {
+        let editor = app();
+        let cache = editor.doc.get().schedule_cache;
+        editor.doc.update(|mut doc| {
+            doc.schedule_cache = null_mut();
+            doc
+        });
+        // SAFETY: the binding started empty and owns only trial resources.
+        // The saved editor is restored immediately after this cleanup.
+        unsafe {
+            free_faces(editor.faces.as_ptr());
+            terrain_forget(editor.doc.as_ptr());
+            drop(cache);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -459,6 +512,56 @@ mod tests {
         assert_eq!(app().width.get(), 93);
         assert!(!editor_busy());
         assert_eq!(app().typed.get(), [0; 96]);
+    }
+
+    #[test]
+    fn nested_trial_caches_are_detached_and_the_callers_cache_survives() {
+        let original = app().doc.get();
+        let mut outer = json::Owned::empty_object();
+        let mut inner = json::Owned::empty_object();
+        let outer_ptr = outer.as_mut_ptr();
+        let inner_ptr = inner.as_mut_ptr();
+        // SAFETY: exclusive test editor, independent models and caches.
+        // The second binding unwinds into the first before either model drops.
+        unsafe {
+            let trial = TrialDrawing::install(outer.edit());
+            assert_eq!(trial.original().doc.get().plan, original.plan);
+            assert_eq!(plan(), outer_ptr);
+            let cache = json::Owned::empty_object().into_raw();
+            app().doc.update(|mut d| {
+                d.schedule_cache = cache;
+                d
+            });
+            terrain_reset(app().doc.as_ptr());
+            let terrain = app().doc.get().terrain_cache;
+            assert!(!terrain.is_null());
+            let exit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _inner = TrialDrawing::install(inner.edit());
+                assert_eq!(plan(), inner_ptr);
+                assert!(
+                    app().doc.get().schedule_cache.is_null()
+                        && app().doc.get().terrain_cache.is_null()
+                );
+                terrain_reset(app().doc.as_ptr());
+                app().doc.update(|mut d| {
+                    d.schedule_cache = json::Owned::empty_object().into_raw();
+                    d
+                });
+                panic!("stopped preview");
+            }));
+            assert_eq!(
+                exit.unwrap_err().downcast_ref::<&str>(),
+                Some(&"stopped preview")
+            );
+            assert_eq!(plan(), outer_ptr);
+            assert_eq!(app().doc.get().terrain_cache, terrain);
+            assert_eq!(app().doc.get().schedule_cache, cache);
+            assert!(!PlanRef::from_raw(cache).is_null());
+        }
+        assert_eq!(plan(), original.plan);
+        assert_eq!(app().doc.get().terrain_cache, original.terrain_cache);
+        assert_eq!(app().doc.get().schedule_cache, original.schedule_cache);
+        assert!(!editor_busy());
     }
 
     #[test]

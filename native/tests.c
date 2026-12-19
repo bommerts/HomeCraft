@@ -257,6 +257,12 @@ static DWORD WINAPI second_editor_thread(void *unused) {
     if (bind_editor_thread())
         return 1;
     // An unregistered thread cannot observe or change the active drawing.
+    SpecPreview pv = {0};
+    Json *model = node(OBJECT);
+    if (preview_model(&pv, model) || preview_scene(&pv, model, NULL) || pv.plan ||
+        preview_asset(&pv, model, LIB_OBJECT) || list_source(ESTIMATE))
+        return 1;
+    drop(model);
     return selected(NULL) || camera_placement(SELECT_TOOL) || opening_tool() || cad_drawing() ||
            note_sketch() || walker_view() || paint_preview() || trace_progress() || shortcut_context();
 }
@@ -9564,9 +9570,16 @@ static void test_spec_preview(void) {
     CHECK(bitmap && pixels);
     HGDIOBJ old = SelectObject(dc, bitmap);
     uint64_t hash[4] = {0};
+    Json *cache = app.doc.schedule_cache;
+    void *survey = app.doc.terrain_cache;
+    CHECK(!preview_paint(&pv, dc, (RECT){INT_MIN, 0, INT_MAX, 240}));
+    CHECK(!preview_paint(NULL, dc, (RECT){0, 0, 320, 240}));
     for (int k = 0; k < 4; k++) {
         pv.technique = k;
         CHECK(preview_paint(&pv, dc, (RECT){8, 8, 312, 232}));
+        CHECK(app.doc.schedule_cache == cache && app.doc.terrain_cache == survey);
+        POINT origin;
+        CHECK(GetViewportOrgEx(dc, &origin) && origin.x == 0 && origin.y == 0 && GetMapMode(dc) == MM_TEXT);
         GdiFlush();
         uint32_t *px = pixels, bg = px[9 * 320 + 9] & 0xffffff;
         int ink = 0;

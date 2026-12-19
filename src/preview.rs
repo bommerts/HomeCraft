@@ -616,40 +616,45 @@ unsafe fn measure_model(view: &mut SpecPreview) -> bool {
     view.flat.valid
 }
 
-unsafe fn paint_plan(p: *mut SpecPreview, dc: *mut c_void, r: tagRECT) {
-    app().view.set(PLAN_VIEW);
-    app().ghost.set({
-        let value = {
-            let value = false;
-            app().tiled.set(value);
-            value
-        };
-        app().above.set(value);
-        value
-    });
-    app().tool.set(SELECT_TOOL);
-    app().thin_lines.set(!(*p).weights);
-    app().faces.set(detect(plan(), level_id()));
-    let extent: V = sub((*p).flat.hi, (*p).flat.lo);
-    app().zoom.set(clamp(
+/// # Safety
+/// A trial drawing is installed, rendering on its owning thread. The
+/// drawing must outlive the call, and the DC is lent for this paint only.
+unsafe fn paint_plan(view: &SpecPreview, dc: *mut c_void, r: tagRECT) -> bool {
+    let Some(mut saved) = (unsafe { SavedDc::save(dc) }) else {
+        return false;
+    };
+    if !saved.clip(r) || unsafe { OffsetViewportOrgEx(dc, r.left, r.top, null_mut()) } == 0 {
+        return false;
+    }
+    let editor = app();
+    editor.view.set(PLAN_VIEW);
+    editor.ghost.set(false);
+    editor.tiled.set(false);
+    editor.above.set(false);
+    editor.tool.set(SELECT_TOOL);
+    editor.thin_lines.set(!view.weights);
+    let extent = sub(view.flat.hi, view.flat.lo);
+    editor.zoom.set(clamp(
         fmin(
-            (app().width.get() as f64) / fmax(4.0f64, extent.x),
-            (app().height.get() as f64) / fmax(4.0f64, extent.y),
-        ) * 0.75f64
-            * (*p).scale,
-        0.001f64,
-        2000.0f64,
+            f64::from(editor.width.get()) / fmax(4., extent.x),
+            f64::from(editor.height.get()) / fmax(4., extent.y),
+        ) * 0.75
+            * view.scale,
+        0.001,
+        2000.,
     ));
-    app().center.set(sub(
-        mul(add((*p).flat.hi, (*p).flat.lo), 0.5f64),
-        mul((*p).pan, 1.0f64 / app().zoom.get()),
+    editor.center.set(sub(
+        mul(add(view.flat.hi, view.flat.lo), 0.5),
+        mul(view.pan, 1. / editor.zoom.get()),
     ));
-    let saved: i32 = SaveDC(dc);
-    IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
-    OffsetViewportOrgEx(dc, r.left, r.top, null_mut::<tagPOINT>());
-    render_plan(dc);
-    RestoreDC(dc, saved);
-    free_faces(app().faces.as_ptr());
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let level = drawing.field(c"levels").at(editor.level.get());
+    let mut graph = DetectedFaces::new(drawing, level.id());
+    // SAFETY: only the native header is copied. The arrays are borrowed
+    // by the renderer and unbound before the graph can be released.
+    let _faces = TemporaryCell::new(&editor.faces, unsafe { *graph.as_ptr_for_read() });
+    unsafe { render_plan(dc) };
+    saved.restore()
 }
 
 unsafe fn band(dc: *mut c_void, x0: i32, y0: i32, x1: i32, y1: i32, color0: u32) {
@@ -1011,99 +1016,95 @@ unsafe fn paint_room_section(p: *mut SpecPreview, dc: *mut c_void, mut r: tagREC
     return true;
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn preview_paint(p: *mut SpecPreview, dc: *mut c_void, r: tagRECT) -> bool {
-    let w: i32 = r.right - r.left;
-    let h: i32 = r.bottom - r.top;
-    if (*p).plan.is_null() || dc.is_null() || w < 2 || h < 2 {
+fn configure_camera(view: &SpecPreview, width: i32, height: i32) -> json::Owned {
+    let editor = app();
+    editor
+        .view
+        .set(if view.frame { FRAME_VIEW } else { ORBIT_VIEW });
+    editor.yaw.set(view.yaw);
+    editor.pitch.set(view.pitch);
+    editor.fov.set(35.);
+    editor
+        .target
+        .set(mul(add(view.ground.lo, view.ground.hi), 0.5));
+    editor.eye.set((view.low + view.high) * 0.5);
+    let radius = 0.5 * hypot(dist(view.ground.hi, view.ground.lo), view.high - view.low);
+    editor.distance.set(fmax(
+        2.5,
+        radius * 3.55 * fmax(1., f64::from(height) / f64::from(width)) / view.scale,
+    ));
+    let mut options = json::Owned::empty_object();
+    let mut patch = options.edit();
+    patch.set_text(
+        c"technique",
+        match view.technique {
+            1 => c"lines",
+            2 => c"glass",
+            _ => c"standard",
+        },
+    );
+    patch.set_text(c"backgroundColor", c"#ffffff");
+    patch.set_flag(c"shadows", false);
+    patch.set_flag(c"reflections", false);
+    options
+}
+
+/// # Safety
+/// The DC and model are lent for the entire paint. The detached model is
+/// exclusive to this invocation. A room diagram only reads its plan.
+unsafe fn paint_preview(mut view: SpecPreview, dc: *mut c_void, r: tagRECT) -> bool {
+    let (Some(w), Some(h)) = (r.right.checked_sub(r.left), r.bottom.checked_sub(r.top)) else {
+        return false;
+    };
+    if !editor_available() || view.plan.is_null() || dc.is_null() || w < 2 || h < 2 {
         return false;
     }
-    if (*p).technique == 4 {
-        return paint_room_section(p, dc, r);
+    if view.technique == 4 {
+        return unsafe { paint_room_section(&mut view, dc, r) };
     }
-    if !(*p).flat.valid {
+    if !view.flat.valid || view.plan == plan() {
         return false;
     }
-    let saved = EditorSnapshot::save();
-    select_one(null_mut::<Json>());
-    {
-        let value = (*p).plan;
-        app().doc.update(|mut state| {
-            state.plan = value;
-            state
-        });
-    };
-    {
-        let value = null_mut::<TerrainCache>();
-        app().doc.update(|mut state| {
-            state.terrain_cache = value;
-            state
-        });
-    };
-    {
-        let value = null_mut::<Json>();
-        app().doc.update(|mut state| {
-            state.schedule_cache = value;
-            state
-        });
-    };
-    app().printing.set(true);
-    app().width.set(w);
-    app().height.set(h);
-    app().monochrome.set((*p).monochrome);
-    app().lens.set(null_mut::<Json>());
+    // SAFETY: the trial guard suspends the live editor and releases any
+    // caches allocated by a camera or plan fallback before restoring it.
+    let _trial = unsafe { TrialDrawing::install(PlanEdit::from_raw(view.plan)) };
+    select_one(null_mut());
+    let editor = app();
+    editor.printing.set(true);
+    editor.width.set(w);
+    editor.height.set(h);
+    editor.monochrome.set(view.monochrome);
+    editor.lens.set(null_mut());
     unsafe {
         exchange_render_preview(None);
     }
-    app().preview_hosts.set((*p).hosts);
-    app().mep_xray.set(false);
-    let mut rendered: bool = false;
-    if ((*p).ground.valid as i32) != 0 && (*p).technique != 3 {
-        app().view.set(if ((*p).frame as i32) != 0 {
-            FRAME_VIEW
-        } else {
-            ORBIT_VIEW
-        });
-        app().yaw.set((*p).yaw);
-        app().pitch.set((*p).pitch);
-        app().fov.set(35.0f64);
-        app()
-            .target
-            .set(mul(add((*p).ground.lo, (*p).ground.hi), 0.5f64));
-        app().eye.set(((*p).low + (*p).high) * 0.5f64);
-        let radius: f64 =
-            0.5f64 * hypot(dist((*p).ground.hi, (*p).ground.lo), (*p).high - (*p).low);
-        app().distance.set(fmax(
-            2.5f64,
-            (radius * 3.55f64 * fmax(1.0f64, (h as f64) / (w as f64))) / (*p).scale,
-        ));
-        let mut opts = json::Owned::empty_object();
-        let mut patch = opts.edit();
-        patch.set_text(
-            c"technique",
-            match (*p).technique {
-                1 => c"lines",
-                2 => c"glass",
-                _ => c"standard",
-            },
-        );
-        patch.set_text(c"backgroundColor", c"#ffffff");
-        patch.set_flag(c"shadows", false);
-        patch.set_flag(c"reflections", false);
-        // SAFETY: the snapshot suspended the original preview. Take the
-        // live root back after rendering, even when a callback reset it.
-        unsafe {
-            exchange_render_preview(Some(opts));
-        }
-        rendered = draw_camera(dc, r, null_mut::<Json>());
-        unsafe {
+    editor.preview_hosts.set(view.hosts);
+    editor.mep_xray.set(false);
+    if view.ground.valid && view.technique != 3 {
+        let options = configure_camera(&view, w, h);
+        // SAFETY: only temporary settings are exchanged. The camera uses
+        // the installed model synchronously on this thread.
+        let rendered = unsafe {
+            exchange_render_preview(Some(options));
+            let drawn = draw_camera(dc, r, null_mut());
             exchange_render_preview(None);
+            drawn
+        };
+        if rendered {
+            return true;
         }
     }
-    if !rendered {
-        paint_plan(p, dc, r);
-    }
-    drop(app().doc.get().schedule_cache);
-    std::mem::drop(saved);
-    return true;
+    unsafe { paint_plan(&view, dc, r) }
+}
+
+/// # Safety
+/// Lend a readable preview, its drawing and hosts, and a valid DC on the
+/// editor thread until painting finishes. The model must not be replaced
+/// during a native call. Copy the view settings before calling Windows.
+#[no_mangle]
+pub unsafe extern "C" fn preview_paint(p: *mut SpecPreview, dc: *mut c_void, r: tagRECT) -> bool {
+    let Some(view) = (unsafe { p.as_ref() }).copied() else {
+        return false;
+    };
+    unsafe { paint_preview(view, dc, r) }
 }

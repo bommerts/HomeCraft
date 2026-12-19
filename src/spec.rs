@@ -879,31 +879,15 @@ unsafe fn visit_selection(
     if n == 0 || visiting_specs() {
         return null_mut::<Json>();
     }
-    let saved = EditorSnapshot::save();
-    let original: *mut Json = plan();
-    let trial: *mut Json = copy(original);
-    let curves: *mut Json = node(OBJECT);
-    {
-        let value = trial;
-        app().doc.update(|mut state| {
-            state.plan = value;
-            state
-        });
+    let original = plan();
+    let Some(mut owned_trial) = PlanRef::from_raw(original).duplicate() else {
+        return null_mut();
     };
-    {
-        let value = null_mut::<Json>();
-        app().doc.update(|mut state| {
-            state.schedule_cache = value;
-            state
-        });
-    };
-    {
-        let value = null_mut::<TerrainCache>();
-        app().doc.update(|mut state| {
-            state.terrain_cache = value;
-            state
-        });
-    };
+    let trial = owned_trial.as_mut_ptr();
+    // SAFETY: the guard keeps the original resources suspended until the
+    // private copy and its temporary editor caches are no longer in use.
+    let saved = TrialDrawing::install(owned_trial.edit());
+    let mut curves = std::collections::HashSet::new();
     app().faces.set(detect(trial, level_id()));
     app().view.set(PLAN_VIEW);
     reset_wiring();
@@ -915,9 +899,6 @@ unsafe fn visit_selection(
     });
     // The editor snapshot also restores the original drawing on early exit.
     let Some(registration) = Registration::enter(&pass) else {
-        free_faces(app().faces.as_ptr());
-        drop(curves);
-        drop(trial);
         return null_mut();
     };
     let has_edits: bool = count(changes)
@@ -962,14 +943,9 @@ unsafe fn visit_selection(
                 } else {
                     c"".as_ptr().cast_mut()
                 };
-                if (*curve as i32) != 0 && !get(curves, curve).is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if (*curve) != 0 {
-                    setbool(curves, curve, true);
+                if *curve != 0 && !curves.insert(std::ffi::CStr::from_ptr(curve).to_owned()) {
+                    i += 1;
+                    continue 'cycle1;
                 }
                 let mut o: *mut Json = null_mut::<Json>();
                 if (live as i32) != 0 && !changes.is_null() {
@@ -1029,15 +1005,11 @@ unsafe fn visit_selection(
         }
     }
     std::mem::drop(registration);
-    drop(curves);
-    free_faces(app().faces.as_ptr());
-    drop(app().doc.get().schedule_cache);
     std::mem::drop(saved);
     if pass.failed.get() {
-        drop(trial);
-        return null_mut::<Json>();
+        return null_mut();
     }
-    return trial;
+    owned_trial.into_raw()
 }
 
 #[no_mangle]
