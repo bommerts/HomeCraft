@@ -4704,7 +4704,7 @@ pub unsafe extern "C" fn overlaps_room(room: *mut Room, q: *mut V, n: i32) -> bo
 
 /// Whether outline `q` covers any part of `ring`. `label` is a point inside
 /// the ring, so an outline around the whole ring counts too.
-fn rings_overlap(label: V, ring: &[V], q: &[V]) -> bool {
+pub(crate) fn rings_overlap(label: V, ring: &[V], q: &[V]) -> bool {
     if !(3..=2048).contains(&q.len()) {
         return false;
     }

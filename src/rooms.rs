@@ -1595,15 +1595,24 @@ pub unsafe extern "C" fn room_index(tag: *mut Json) -> i32 {
         .map_or(-1, |i| i as i32)
 }
 
+fn temporary_at<'a>(refs: PlanRef<'a>, level: &CStr, label: V) -> PlanRef<'a> {
+    refs.field(c"roomTags")
+        .children()
+        .find(|t| t.is(c"levelId", level) && dist(t.point(c"at"), label) < 1e-6)
+        .unwrap_or_else(PlanRef::empty)
+}
+
+/// # Safety
+/// The active drawing and temporary selection store are readable.
 unsafe fn temporary_tag(label: V) -> *mut Json {
-    let tags = get(app().room_refs.get(), native(c"roomTags"));
-    for i in 0..count(tags) {
-        let t = at(tags, i);
-        if here(t) && dist(PlanRef::from_raw(t).point(c"at"), label) < 1e-6 {
-            return t;
-        }
-    }
-    null_mut()
+    let (drawing, refs) = unsafe {
+        (
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(app().room_refs.get()),
+        )
+    };
+    let level = drawing.field(c"levels").at(app().level.get()).id();
+    temporary_at(refs, level, label).as_ptr().cast_mut()
 }
 
 #[no_mangle]
@@ -1624,57 +1633,139 @@ pub unsafe extern "C" fn room_at_point(pos: V) -> *mut Json {
     room_reference(index)
 }
 
+/// # Safety
+/// Called on the editor thread with a live room graph and drawing.
+/// The returned tag belongs to the drawing or the temporary selection.
 #[no_mangle]
 pub unsafe extern "C" fn room_reference(index: i32) -> *mut Json {
+    if !editor_available() {
+        return null_mut();
+    }
     let Some(&Room { tag, label, .. }) =
-        FaceView::from_raw(app().faces.as_ptr().cast_const()).room(index)
+        unsafe { FaceView::from_raw(app().faces.as_ptr()) }.room(index)
     else {
         return null_mut();
     };
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
     if !tag.is_null() {
-        return tag;
+        return drawing
+            .field(c"roomTags")
+            .resolve_child(tag)
+            .as_ptr()
+            .cast_mut();
     }
-    let mut tag = temporary_tag(label);
-    if tag.is_null() {
-        if app().room_refs.get().is_null() {
-            app().room_refs.set(node(OBJECT));
-        }
-        tag = create(app().room_refs.get(), native(c"roomTags"), level_id());
-        PlanEdit::from_raw(tag).set_point(c"at", label);
+    let level = drawing.field(c"levels").at(app().level.get()).id();
+    if app().room_refs.get().is_null() {
+        app().room_refs.set(json::Owned::empty_object().into_raw());
     }
-    tag
+    // SAFETY: the temporary selection store has its own editor-owned
+    // root. It is never the live drawing or a child of that drawing.
+    let mut refs = unsafe { PlanEdit::from_raw(app().room_refs.get()) };
+    let current = temporary_at(refs.view(), level, label);
+    if !current.is_null() {
+        return current.as_ptr().cast_mut();
+    }
+    let mut item = refs.append_entity(c"roomTags", Some(level));
+    item.set_point(c"at", label);
+    item.as_mut_ptr()
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn stored_room(index: i32) -> *mut Json {
-    let Some(&Room { tag, label, .. }) =
-        FaceView::from_raw(app().faces.as_ptr().cast_const()).room(index)
-    else {
-        return null_mut();
-    };
-    if !tag.is_null() {
-        return tag;
+fn ensure_room_row(
+    mut drawing: PlanEdit,
+    room: &mut Room,
+    level: &CStr,
+    temporary: PlanRef,
+) -> Option<i32> {
+    if !room.tag.is_null() {
+        return drawing.view().field(c"roomTags").child_index(room.tag);
     }
-    let temp = temporary_tag(label);
-    let tag = if temp.is_null() {
-        create(plan(), native(c"roomTags"), level_id())
-    } else {
-        push(get(plan(), native(c"roomTags")), copy(temp))
-    };
-    PlanEdit::from_raw(tag).set_point(c"at", label);
-    if !temp.is_null() {
-        if app().sel.get() == temp {
-            app().sel.set(tag);
+    let index = drawing.view().field(c"roomTags").count();
+    if let Some(copy) = temporary.duplicate() {
+        if !drawing.field(c"roomTags").append_owned(copy) {
+            return None;
         }
-        for i in 0..app().others_count.get() {
-            if app().others.as_array_of_cells()[i as usize].get() == temp {
-                app().others.as_array_of_cells()[i as usize].set(tag);
+    } else if drawing
+        .append_entity(c"roomTags", Some(level))
+        .view()
+        .is_null()
+    {
+        return None;
+    }
+    let mut tags = drawing.field(c"roomTags");
+    let mut tag = tags.at(index);
+    tag.set_point(c"at", room.label);
+    room.tag = tag.as_mut_ptr();
+    Some(index)
+}
+
+/// # Safety
+/// The graph owns a writable array of n rooms. The supplied edit is
+/// exclusive. No FaceView or tag reference can overlap the write.
+unsafe fn bind_room(
+    faces: *mut Faces,
+    index: i32,
+    level: &CStr,
+    drawing: &mut PlanEdit,
+) -> Option<i32> {
+    if faces.is_null() || index < 0 {
+        return None;
+    }
+    let graph = unsafe { &mut *faces };
+    if graph.room.is_null() || index >= graph.n {
+        return None;
+    }
+    // SAFETY: the index was checked against the live allocation.
+    let room = unsafe { &mut *graph.room.add(index as usize) };
+    let active = std::ptr::eq(faces, app().faces.as_ptr())
+        && drawing.view().field(c"levels").at(app().level.get()).id() == level;
+    let temporary = if active && room.tag.is_null() {
+        temporary_at(
+            unsafe { PlanRef::from_raw(app().room_refs.get()) },
+            level,
+            room.label,
+        )
+    } else {
+        PlanRef::empty()
+    };
+    let slot = ensure_room_row(drawing.reborrow(), room, level, temporary)?;
+    if !temporary.is_null() {
+        let old = temporary.as_ptr().cast_mut();
+        if app().sel.get() == old {
+            app().sel.set(room.tag);
+        }
+        for item in app()
+            .others
+            .as_array_of_cells()
+            .iter()
+            .take(app().secondary_count())
+        {
+            if item.get() == old {
+                item.set(room.tag);
             }
         }
     }
-    // The index was checked against this graph above.
-    (*app().faces.get().room.add(index as usize)).tag = tag;
-    tag
+    Some(slot)
+}
+
+/// # Safety
+/// The current drawing and detected graph are exclusively editable.
+#[no_mangle]
+pub unsafe extern "C" fn stored_room(index: i32) -> *mut Json {
+    if !editor_available() {
+        return null_mut();
+    }
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let level = drawing
+        .view()
+        .field(c"levels")
+        .at(app().level.get())
+        .id()
+        .to_owned();
+    let Some(slot) = (unsafe { bind_room(app().faces.as_ptr(), index, &level, &mut drawing) })
+    else {
+        return null_mut();
+    };
+    drawing.field(c"roomTags").at(slot).as_mut_ptr()
 }
 
 /// Only the drawing and the library own paint names. Edges identify
@@ -1867,23 +1958,6 @@ pub unsafe extern "C" fn copy_room_walls(clip: *mut Json) {
             clip_stretch(clip, w, e.a, end, left, right);
         }
     }
-}
-
-unsafe fn ensure_tag(r: *mut Room, level: *mut i8) -> *mut Json {
-    if !(*r).tag.is_null() {
-        return (*r).tag;
-    }
-    if !app().room_refs.get().is_null() && strcmp(level_id(), level) == 0 {
-        let shown = (0..app().faces.get().n)
-            .find(|&i| app().faces.get().room.wrapping_add(i as usize) == r);
-        if let Some(index) = shown {
-            return stored_room(index);
-        }
-    }
-    let tag = create(plan(), native(c"roomTags"), level);
-    (*r).tag = tag;
-    PlanEdit::from_raw(tag).set_point(c"at", (*r).label);
-    tag
 }
 
 unsafe fn auto_rooms() {
@@ -2471,42 +2545,50 @@ pub unsafe extern "C" fn show_area_summary() {
     drop(summary);
 }
 
-unsafe fn has_ceiling(tag: *mut Json) -> bool {
-    let tag = PlanRef::from_raw(tag);
-    let kind = RoomProfiles::from_raw(scene_library(), plan()).kind(tag);
-    !tag.field(c"ceiling").is(c"type", c"none") && !choice_listed(c"attic|exterior", kind)
+fn has_room_ceiling(profiles: RoomProfiles, tag: PlanRef) -> bool {
+    !tag.field(c"ceiling").is(c"type", c"none")
+        && !choice_listed(c"attic|exterior", profiles.kind(tag))
 }
 
-unsafe fn ceiling_limit(room: *mut Room, level: *mut Json) -> f64 {
-    let levels = get(plan(), native(c"levels"));
-    let Some(index) = PlanRef::from_raw(levels).child_index(level) else {
+fn ceiling_limit(
+    library: PlanRef,
+    drawing: PlanRef,
+    faces: FaceView,
+    index: i32,
+    level: i32,
+) -> f64 {
+    let Some(room) = faces.room(index) else {
         return f64::INFINITY;
     };
-    let above = at(levels, index + 1);
-    if above.is_null() {
+    let levels = drawing.field(c"levels");
+    let lower = levels.at(level);
+    let upper = levels.at(level.saturating_add(1));
+    if upper.is_null() || lower.is_null() {
         return f64::INFINITY;
     }
-    let (upper, lower) = (PlanRef::from_raw(above), PlanRef::from_raw(level));
     let top = upper.num(c"elevation") - lower.num(c"elevation") - upper.num(c"floorThickness");
-    let graph = DetectedFaces::new(PlanRef::from_raw(plan()), PlanRef::from_raw(above).id());
-    let profiles = RoomProfiles::from_raw(scene_library(), plan());
+    let graph = DetectedFaces::new(drawing, upper.id());
+    let profiles = RoomProfiles::new(library, library, drawing);
     let mut limit = f64::INFINITY;
-    for r in graph.rooms() {
-        if profiles.kind(PlanRef::from_raw(r.tag)) != c"open-below" && overlaps_room(room, r.p, r.n)
+    let tags = drawing.field(c"roomTags");
+    for (i, above) in graph.rooms().iter().enumerate() {
+        let tag = tags.resolve_child(above.tag);
+        if profiles.kind(tag) != c"open-below"
+            && rings_overlap(room.label, faces.corners(index), graph.corners(i))
         {
-            limit = fmin(limit, top + fmin(0.0, room_floor_offset(r.tag)));
+            limit = fmin(limit, top + fmin(0., floor_adjustment(tag)));
         }
     }
     limit
 }
 
-#[repr(C)]
 #[derive(Copy, Clone)]
 struct Plate {
-    pub wall: *mut Json,
-    pub a: f64,
-    pub b: f64,
+    wall: i32,
+    a: f64,
+    b: f64,
 }
+
 fn round_height(x: f64) -> f64 {
     return round(x * 1000.0f64) / 1000.0f64;
 }
@@ -2532,80 +2614,92 @@ fn raise_rake(plate: &mut Plate, whole: f64, lo: f64, hi: f64, target: f64) {
     }
 }
 
-unsafe fn adjust_ceiling_walls(
-    faces: *mut Faces,
+/// Validate the complete set of walls and openings before changing the
+/// first wall. The result lists neighboring ceilings that would otherwise
+/// have moved with the wall.
+fn adjust_ceiling_walls(
+    library: PlanRef,
+    drawing: &mut PlanEdit,
+    faces: FaceView,
     index: i32,
-    level: *mut Json,
+    level: i32,
     height: f64,
-) -> bool {
-    let fallback = PlanRef::from_raw(level).number(c"height", 96.0);
-    let prior: Vec<f64> = (0..(*faces).n)
-        .map(|i| {
-            if i == index || !has_ceiling((*(*faces).room.add(i as usize)).tag) {
-                0.0
-            } else {
-                ceiling_base(faces, i, fallback)
-            }
-        })
-        .collect();
-    let Some(plates) = raised_plates(FaceView::from_raw(faces), index, height, &prior) else {
-        return false;
-    };
-    for t in &plates {
-        if item_locked(t.wall) {
-            continue;
+) -> Option<Vec<(i32, f64)>> {
+    let profiles = RoomProfiles::new(library, library, drawing.view());
+    let tags = drawing.view().field(c"roomTags");
+    let fallback = drawing
+        .view()
+        .field(c"levels")
+        .at(level)
+        .number(c"height", 96.);
+    let mut prior = Vec::with_capacity(faces.rooms().len());
+    for (i, room) in faces.rooms().iter().enumerate() {
+        let tag = tags.resolve_child(room.tag);
+        if !room.tag.is_null() && tag.is_null() {
+            return None;
         }
-        let mut wall = PlanEdit::from_raw(t.wall);
-        wall.set_number(c"height", t.a);
-        if t.a != t.b {
-            wall.set_number(c"heightB", t.b);
+        prior.push(if i as i32 == index || !has_room_ceiling(profiles, tag) {
+            0.
+        } else {
+            ceiling_for_room(drawing.view(), faces, i as i32, fallback)
+        });
+    }
+    let plates = raised_plates(library, drawing.view(), faces, index, height, &prior)?;
+    for plate in plates {
+        let mut walls = drawing.field(c"walls");
+        let mut wall = walls.at(plate.wall);
+        wall.set_number(c"height", plate.a);
+        if plate.a != plate.b {
+            wall.set_number(c"heightB", plate.b);
         } else {
             wall.unset(c"heightB");
         }
     }
-    // Keep the other ceilings that followed those walls. Storing a tag
-    // writes to the room graph, so no view of it may stay open here.
+    let mut keep = Vec::new();
+    let tags = drawing.view().field(c"roomTags");
     for (i, &before) in prior.iter().enumerate() {
-        let room = (*faces).room.add(i);
-        let own = PlanRef::from_raw((*room).tag)
-            .field(c"ceiling")
-            .field(c"height");
-        if before <= 0.0 || !own.is_null() {
+        if before <= 0. {
             continue;
         }
-        if fabs(ceiling_base(faces, i as i32, fallback) - before) > 0.001 {
-            let mut tag = PlanEdit::from_raw(ensure_tag(room, id(level)));
-            tag.default_object(c"ceiling");
-            let mut spec = tag.field(c"ceiling");
-            if spec.view().field(c"type").is_null() {
-                spec.set_text(c"type", c"flat");
-            }
-            spec.set_number(c"height", before);
+        let room = faces.room(i as i32)?;
+        if tags
+            .resolve_child(room.tag)
+            .field(c"ceiling")
+            .has(c"height")
+        {
+            continue;
+        }
+        if (ceiling_for_room(drawing.view(), faces, i as i32, fallback) - before).abs() > 0.001 {
+            keep.push((i as i32, before));
         }
     }
-    true
+    Some(keep)
 }
 
 /// New heights for the walls around a room. None when a locked wall would
 /// have to move or an opening would no longer fit. Nothing is changed yet.
-unsafe fn raised_plates(
+fn raised_plates(
+    library: PlanRef,
+    drawing: PlanRef,
     faces: FaceView<'_>,
     index: i32,
     height: f64,
     prior: &[f64],
 ) -> Option<Vec<Plate>> {
-    let ops = PlanRef::from_raw(plan()).field(c"openings");
+    let ops = drawing.field(c"openings");
+    let walls = drawing.field(c"walls");
     let mut plates: Vec<Plate> = Vec::new();
     for side in faces.boundary(index) {
         let w = side.wall;
-        let wall = PlanRef::from_raw(w);
-        if is_low_wall(wall) || plates.iter().any(|p| p.wall == w) {
+        let slot = walls.child_index(w)?;
+        let wall = walls.at(slot);
+        if is_low_wall(wall) || plates.iter().any(|p| p.wall == slot) {
             continue;
         }
         let whole = length(wall.direction());
         let a = wall.num(c"height");
         let b = wall.number(c"heightB", a);
-        let mut plate = Plate { wall: w, a, b };
+        let mut plate = Plate { wall: slot, a, b };
         let mut h = height;
         let mut lo = f64::INFINITY;
         let mut hi = 0.0;
@@ -2618,7 +2712,7 @@ unsafe fn raised_plates(
             }
             for room in [e.left, e.right] {
                 if room >= 0 {
-                    h = fmax(h, prior[room as usize]);
+                    h = fmax(h, *prior.get(room as usize)?);
                 }
             }
         }
@@ -2628,12 +2722,16 @@ unsafe fn raised_plates(
             plate.a = round_height(h);
             plate.b = plate.a;
         }
-        plates.push(plate);
-        if fabs(plate.a - a) < 0.0001 && fabs(plate.b - b) < 0.0001 {
+        let moved = (plate.a - a).abs() >= 0.0001 || (plate.b - b).abs() >= 0.0001;
+        if group_locked(library, drawing, c"walls", wall) {
+            if moved {
+                return None;
+            }
             continue;
         }
-        if item_locked(w) {
-            return None;
+        plates.push(plate);
+        if !moved {
+            continue;
         }
         for o in ops.children().filter(|o| o.is(c"wallId", wall.id())) {
             // Check the corner of the opening under the lower end.
@@ -2648,72 +2746,181 @@ unsafe fn raised_plates(
     Some(plates)
 }
 
+struct CeilingRequest {
+    level: i32,
+    level_id: CString,
+    index: i32,
+    height: f64,
+    adjust: bool,
+    limited: bool,
+}
+
+impl CeilingRequest {
+    fn prepare(
+        library: PlanRef,
+        drawing: PlanRef,
+        faces: FaceView,
+        index: i32,
+        kind: &CStr,
+        height: f64,
+    ) -> Option<Self> {
+        if height != 0. && !(24.0..=600.0).contains(&height) {
+            return None;
+        }
+        let room = faces.room(index)?;
+        let first = faces.boundary(index).next()?;
+        let wall = drawing.field(c"walls").resolve_child(first.wall);
+        if wall.is_null() {
+            return None;
+        }
+        let levels = drawing.field(c"levels");
+        let level = levels.id_index(wall.text(c"levelId"))?;
+        let level_id = levels.at(level).id().to_owned();
+        let tag = drawing.field(c"roomTags").resolve_child(room.tag);
+        if !room.tag.is_null() && tag.is_null() {
+            return None;
+        }
+        let spec = tag.field(c"ceiling");
+        let shape = if kind.is_empty() {
+            spec.text(c"type")
+        } else {
+            kind
+        };
+        let use_type = RoomProfiles::new(library, library, drawing).kind(tag);
+        let fitted =
+            height != 0. && shape != c"none" && !choice_listed(c"exterior|attic", use_type);
+        let cap = if fitted {
+            ceiling_limit(library, drawing, faces, index, level)
+        } else {
+            f64::INFINITY
+        };
+        if cap < 24. {
+            return None;
+        }
+        Some(Self {
+            level,
+            level_id,
+            index,
+            height: height.min(cap),
+            limited: height > cap,
+            adjust: fitted && spec.option(c"adjustWalls", true),
+        })
+    }
+    /// # Safety
+    /// The graph is a live editable result from this drawing. No
+    /// callback can run during the wall and room changes.
+    unsafe fn apply(
+        self,
+        library: PlanRef,
+        mut drawing: PlanEdit,
+        faces: *mut Faces,
+        kind: &CStr,
+    ) -> Option<()> {
+        if self.adjust {
+            let keep = adjust_ceiling_walls(
+                library,
+                &mut drawing,
+                unsafe { FaceView::from_raw(faces) },
+                self.index,
+                self.level,
+                self.height,
+            )?;
+            // Release the entire graph view before attaching saved tags.
+            for (index, before) in keep {
+                let slot = unsafe { bind_room(faces, index, &self.level_id, &mut drawing) }?;
+                let mut tags = drawing.field(c"roomTags");
+                let mut tag = tags.at(slot);
+                tag.default_object(c"ceiling");
+                let mut spec = tag.field(c"ceiling");
+                if !spec.view().has(c"type") {
+                    spec.set_text(c"type", c"flat");
+                }
+                spec.set_number(c"height", before);
+            }
+        }
+        let slot = unsafe { bind_room(faces, self.index, &self.level_id, &mut drawing) }?;
+        let mut tags = drawing.field(c"roomTags");
+        let mut tag = tags.at(slot);
+        let mut spec = tag.ensure_object(c"ceiling");
+        if !kind.is_empty() {
+            spec.set_text(c"type", kind);
+        }
+        if self.height != 0. {
+            spec.set_number(c"height", self.height);
+        }
+        Some(())
+    }
+}
+
+/// # Safety
+/// A graph supplied by the caller must stay allocated and exclusive
+/// through the call. The editor owns its own graph and can rebuild it
+/// during the warning, so no slice or drawing reference crosses it.
+unsafe fn change_room_ceiling(faces: *mut Faces, index: i32, kind: &CStr, height: f64) -> bool {
+    if !editor_available() || faces.is_null() {
+        return false;
+    }
+    let (library, drawing, graph) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            FaceView::from_raw(faces),
+        )
+    };
+    let Some(request) = CeilingRequest::prepare(library, drawing, graph, index, kind, height)
+    else {
+        return false;
+    };
+    if request.limited && !app().main.get().is_null() && !visiting_specs() {
+        let Some(mark) = DrawingMark::capture() else {
+            return false;
+        };
+        let view = ViewMark::capture();
+        let stamp = drawing.stamp(0);
+        let original = unsafe { faces.read() };
+        let _guard = EditorGuard::enter();
+        unsafe {
+            notice(wide_ptr!(
+                "The ceiling stops at the underside of the floor above."
+            ));
+        }
+        if !mark.current() || !view.current() {
+            return false;
+        }
+        let current = unsafe { faces.read() };
+        if original.room != current.room
+            || original.n != current.n
+            || original.edge != current.edge
+            || original.edges != current.edges
+            || unsafe { PlanRef::from_raw(plan()) }.stamp(0) != stamp
+        {
+            return false;
+        }
+    }
+    let (library, drawing) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanEdit::from_raw(plan()),
+        )
+    };
+    unsafe { request.apply(library, drawing, faces, kind) }.is_some()
+}
+
+/// # Safety
+/// Supply the editor's active graph or an independent live result of
+/// detection for this drawing. A terminated type may belong to the tag.
 #[no_mangle]
 pub unsafe extern "C" fn set_room_ceiling(
     faces: *mut Faces,
     index: i32,
     type_: *mut i8,
-    mut height: f64,
+    height: f64,
 ) -> bool {
-    if index < 0
-        || index >= (*faces).n
-        || !height.is_finite()
-        || !(0.0..=600.0).contains(&height)
-        || (height > 0.0 && height < 24.0)
-    {
+    if !editor_available() || type_.is_null() || faces.is_null() {
         return false;
     }
-    let first = FaceView::from_raw(faces)
-        .boundary(index)
-        .next()
-        .map(|e| e.wall);
-    let Some(wall) = first else {
-        return false;
-    };
-    let room = (*faces).room.add(index as usize);
-    let type_ = CStr::from_ptr(type_);
-    let level = find_id(
-        get(plan(), native(c"levels")),
-        native(PlanRef::from_raw(wall).text(c"levelId")),
-    );
-    let tag = PlanRef::from_raw((*room).tag);
-    let spec = tag.field(c"ceiling");
-    let kind = RoomProfiles::from_raw(scene_library(), plan()).kind(tag);
-    let shape = if type_.is_empty() {
-        spec.text(c"type")
-    } else {
-        type_
-    };
-    if height != 0.0 && shape != c"none" && !choice_listed(c"exterior|attic", kind) {
-        let adjust = spec.option(c"adjustWalls", true);
-        let cap = ceiling_limit(room, level);
-        if cap < 24.0 {
-            return false;
-        }
-        if height > cap {
-            height = cap;
-            if !app().main.get().is_null() && !visiting_specs() {
-                notice(wide_ptr!(
-                    "The ceiling stops at the underside of the floor above."
-                ));
-            }
-        }
-        if adjust && !adjust_ceiling_walls(faces, index, level, height) {
-            return false;
-        }
-    }
-    let mut c = PlanEdit::from_raw(ensure(
-        ensure_tag(room, id(level)),
-        native(c"ceiling"),
-        OBJECT,
-    ));
-    if !type_.is_empty() {
-        c.set_text(c"type", type_);
-    }
-    if height != 0.0 {
-        c.set_number(c"height", height);
-    }
-    true
+    let kind = unsafe { CStr::from_ptr(type_) }.to_owned();
+    unsafe { change_room_ceiling(faces, index, &kind, height) }
 }
 
 const CEILING_TYPES: [&CStr; 6] = [
@@ -2802,33 +3009,55 @@ pub unsafe extern "C" fn ceiling_corners(plane: *mut Json, q: *mut V) {
     }
 }
 
-unsafe fn rooms_under_plane(plane: *mut Json, apply: bool) -> i32 {
-    let outline = plane_outline(PlanRef::from_raw(plane));
-    let mut n = 0;
-    for i in 0..app().faces.get().n {
-        let r = app().faces.get().room.add(i as usize);
-        let tag = (*r).tag;
-        if !contains(&outline, (*r).label)
-            || !has_ceiling(tag)
-            || PlanRef::from_raw(tag)
-                .field(c"ceiling")
-                .is(c"type", c"cathedral")
-            || !ceiling_editable(tag)
-        {
-            continue;
+fn can_edit_ceiling(library: PlanRef, drawing: PlanRef, tag: PlanRef) -> bool {
+    let layer = assigned_layer(drawing, c"roomTags", tag, Some(c"rooms")).unwrap_or(c"rooms");
+    !drawing.field(c"layerLocks").flag(layer) && !group_locked(library, drawing, c"roomTags", tag)
+}
+
+fn below_plane(library: PlanRef, drawing: PlanRef, faces: FaceView, outline: &[V; 4]) -> Vec<i32> {
+    let profiles = RoomProfiles::new(library, library, drawing);
+    let tags = drawing.field(c"roomTags");
+    faces
+        .rooms()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, room)| {
+            let tag = tags.resolve_child(room.tag);
+            ((room.tag.is_null() || !tag.is_null())
+                && contains(outline, room.label)
+                && has_room_ceiling(profiles, tag)
+                && !tag.field(c"ceiling").is(c"type", c"cathedral")
+                && can_edit_ceiling(library, drawing, tag))
+            .then_some(i as i32)
+        })
+        .collect()
+}
+
+/// # Safety
+/// The drawing and current graph are writable on the editor thread.
+/// Release the read views before any saved tags are attached.
+unsafe fn switch_below(outline: &[V; 4], apply: bool) -> i32 {
+    let (library, drawing, faces) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            FaceView::from_raw(app().faces.as_ptr()),
+        )
+    };
+    let indices = below_plane(library, drawing, faces, outline);
+    if apply {
+        for &index in &indices {
+            let tag = unsafe { stored_room(index) };
+            if tag.is_null() {
+                continue;
+            }
+            let mut row = unsafe { PlanEdit::from_raw(tag) };
+            let mut spec = row.ensure_object(c"ceiling");
+            spec.set_text(c"type", c"cathedral");
+            spec.unset(c"followRoof");
         }
-        if apply {
-            let mut c = PlanEdit::from_raw(ensure(
-                ensure_tag(r, level_id()),
-                native(c"ceiling"),
-                OBJECT,
-            ));
-            c.set_text(c"type", c"cathedral");
-            c.unset(c"followRoof");
-        }
-        n += 1;
     }
-    n
+    indices.len() as i32
 }
 
 #[repr(C)]
@@ -2876,7 +3105,7 @@ unsafe extern "C" fn ceiling_edit_values(h: *mut c_void, changes: *mut Json, con
         height + (pitch * num(o, c"depth".as_ptr().cast_mut())) / 12.0f64,
         plan(),
     );
-    let n: i32 = rooms_under_plane(o, false);
+    let n: i32 = switch_below(&plane_outline(PlanRef::from_raw(o)), false);
     snprintf(
         &raw mut (*d).rooms as *mut i8,
         size_of::<[i8; 96]>(),
@@ -3024,7 +3253,7 @@ unsafe fn plane_settings(plane: *mut Json) -> bool {
     }
     unset(plane, c"_inside".as_ptr().cast_mut());
     if flag(plane, c"_switch".as_ptr().cast_mut()) {
-        rooms_under_plane(plane, true);
+        switch_below(&plane_outline(PlanRef::from_raw(plane)), true);
     }
     unset(plane, c"_switch".as_ptr().cast_mut());
     return true;
@@ -4253,7 +4482,7 @@ impl RoomInspector {
         if let Some(Some((kind, height))) = result {
             // SAFETY: the kind is owned by this call, even if the
             // ceiling editor replaces the saved tag or its fields.
-            ok = unsafe { set_room_ceiling(app().faces.as_ptr(), index, native(&kind), height) };
+            ok = unsafe { change_room_ceiling(app().faces.as_ptr(), index, &kind, height) };
         }
         if !target.drawing.current() || !target.view.current() {
             return;
@@ -5771,7 +6000,7 @@ pub unsafe extern "C" fn place_ceiling_plane(at0: V) -> bool {
             24.0f64,
         ),
     );
-    rooms_under_plane(o, true);
+    switch_below(&plane_outline(PlanRef::from_raw(o)), true);
     unset(d, c"a".as_ptr().cast_mut());
     unset(d, c"b".as_ptr().cast_mut());
     select_one(o);
@@ -5991,11 +6220,7 @@ mod tests {
     #[test]
     fn raised_rakes_clear_the_ceiling() {
         let rake = |a, b, lo, hi, target| {
-            let mut plate = Plate {
-                wall: null_mut(),
-                a,
-                b,
-            };
+            let mut plate = Plate { wall: 0, a, b };
             raise_rake(&mut plate, 100.0, lo, hi, target);
             (plate.a, plate.b)
         };
