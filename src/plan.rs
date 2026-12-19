@@ -10221,7 +10221,7 @@ unsafe fn solar_plan(d: *mut Draw, shadows: bool) {
                     }
                 }
                 owner(d, o);
-                let angle: V = solar_at(s, o);
+                let angle = solar_position(PlanRef::from_raw(s), PlanRef::from_raw(o));
                 let a: V = pt(o, c"at".as_ptr().cast_mut());
                 let rad: f64 = ((num(s, c"northAngle".as_ptr().cast_mut()) + angle.x)
                     * 3.141592653589793f64)

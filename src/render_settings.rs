@@ -871,6 +871,119 @@ pub unsafe extern "C" fn render_change(patch: *mut Json) {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Sunlight {
+    pub(crate) direction: V3,
+    pub(crate) tint: V3,
+    pub(crate) state: i32,
+    disable_shadows: bool,
+}
+
+impl Sunlight {
+    pub(crate) fn apply(self, mut options: PlanEdit<'_>) {
+        if self.disable_shadows {
+            options.set_flag(c"shadows", false);
+        }
+    }
+}
+
+/// A study overrides both the position and the named source. Scene
+/// workers use the location captured with their own render settings.
+pub(crate) fn sunlight(
+    drawing: PlanRef<'_>,
+    options: PlanRef<'_>,
+    forward: V3,
+    preview: PlanRef<'_>,
+) -> Sunlight {
+    let location = options.field(c"_location");
+    let site = if location.is_null() {
+        drawing.settings()
+    } else {
+        location
+    };
+    let angle = if preview.is_null() && options.is(c"sunSource", c"angle") {
+        drawing
+            .field(c"sunAngles")
+            .find_id(options.text(c"sunAngleId"))
+    } else {
+        PlanRef::empty()
+    };
+    let north = site.num(c"northAngle");
+    let direction = if !angle.is_null() || !preview.is_null() {
+        sun_vector(
+            solar_position(site, if angle.is_null() { preview } else { angle }),
+            north,
+        )
+    } else if options.flag(c"sunFollowsCamera") {
+        let (x, z) = (-forward.x, -forward.z);
+        let a = if hypot(x, z) > 0.0001 {
+            atan2(x, z) + 0.5
+        } else {
+            0.5
+        };
+        V3 {
+            x: sin(a) * cos(0.7),
+            y: sin(0.7),
+            z: cos(a) * cos(0.7),
+        }
+    } else if options.is(c"sunMode", c"fixed") {
+        let t = options.num(c"sunTilt") * std::f64::consts::PI / 180.;
+        let d = options.num(c"sunDirection") * std::f64::consts::PI / 180.;
+        V3 {
+            x: -cos(t) * cos(d),
+            y: -sin(t),
+            z: cos(t) * sin(d),
+        }
+    } else {
+        sun_vector(solar_position(site, site.field(c"sun")), north)
+    };
+    let (color, intensity) = if angle.is_null() {
+        (
+            options.text(c"sunColor"),
+            options.number(c"sunIntensity", 1.),
+        )
+    } else {
+        (angle.text(c"color"), angle.number(c"intensity", 1.))
+    };
+    let rgb = parse_color(color.to_bytes(), true).unwrap_or(0xffffff);
+    let tint = times(
+        V3 {
+            x: f64::from(rgb >> 16),
+            y: f64::from((rgb >> 8) & 255),
+            z: f64::from(rgb & 255),
+        },
+        intensity / 255.,
+    );
+    let state = if preview.is_null() && !options.option(c"sunlight", true) {
+        -1
+    } else {
+        i32::from(direction.y > 0.)
+    };
+    Sunlight {
+        direction,
+        tint,
+        state,
+        disable_shadows: !angle.is_null() && !angle.option(c"castsShadows", true),
+    }
+}
+
+/// # Safety
+/// Both trees must be live or null. The options may be edited once the
+/// calculation releases its input views.
+pub(crate) unsafe fn scene_sun(options: *mut Json, p: *mut Json, forward: V3) -> Sunlight {
+    let drawing = unsafe { PlanRef::from_raw(p) };
+    let settings = unsafe { PlanRef::from_raw(options) };
+    let light = if !rendering_copy() && p == plan() && !settings.has(c"_location") {
+        study_sun(drawing, settings, forward)
+    } else {
+        sunlight(drawing, settings, forward, PlanRef::empty())
+    };
+    light.apply(unsafe { PlanEdit::from_raw(options) });
+    light
+}
+
+/// # Safety
+/// See scene_sun. Non-null output pointers must address writable V3 records.
 #[no_mangle]
 pub unsafe extern "C" fn render_sun(
     o: *mut Json,
@@ -879,104 +992,14 @@ pub unsafe extern "C" fn render_sun(
     dir: *mut V3,
     tint: *mut V3,
 ) -> i32 {
-    let s: *mut Json = if !get(o, c"_location".as_ptr().cast_mut()).is_null() {
-        get(o, c"_location".as_ptr().cast_mut())
-    } else {
-        settings(p)
-    };
-    let mut angle: *mut Json = (if (is(
-        o,
-        c"sunSource".as_ptr().cast_mut(),
-        c"angle".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-    {
-        find_id(
-            get(p, c"sunAngles".as_ptr().cast_mut()),
-            text(o, c"sunAngleId".as_ptr().cast_mut()),
-        )
-    } else {
-        null_mut::<Json>()
-    });
-    let preview: *mut Json =
-        if !rendering_copy() && p == plan() && get(o, c"_location".as_ptr().cast_mut()).is_null() {
-            study_time()
-        } else {
-            null_mut::<Json>()
-        };
-    let north: f64 = num(s, c"northAngle".as_ptr().cast_mut());
-    if !preview.is_null() {
-        angle = null_mut::<Json>();
+    let light = unsafe { scene_sun(o, p, forward) };
+    if !dir.is_null() {
+        unsafe { dir.write(light.direction) }
     }
-    if !angle.is_null() || !preview.is_null() {
-        (*dir) = sun_vector(
-            solar_at(s, if !angle.is_null() { angle } else { preview }),
-            north,
-        );
-    } else if flag(o, c"sunFollowsCamera".as_ptr().cast_mut()) {
-        let x: f64 = -forward.x;
-        let z: f64 = -forward.z;
-        let a: f64 = if hypot(x, z) > 0.0001f64 {
-            (atan2(x, z) + 0.5f64)
-        } else {
-            0.5f64
-        };
-        (*dir) = V3 {
-            x: sin(a) * cos(0.7f64),
-            y: sin(0.7f64),
-            z: cos(a) * cos(0.7f64),
-        };
-    } else if is(
-        o,
-        c"sunMode".as_ptr().cast_mut(),
-        c"fixed".as_ptr().cast_mut(),
-    ) {
-        let t: f64 = (num(o, c"sunTilt".as_ptr().cast_mut()) * 3.141592653589793f64) / 180.0f64;
-        let d: f64 =
-            (num(o, c"sunDirection".as_ptr().cast_mut()) * 3.141592653589793f64) / 180.0f64;
-        (*dir) = V3 {
-            x: (-cos(t)) * cos(d),
-            y: -sin(t),
-            z: cos(t) * sin(d),
-        };
-    } else {
-        (*dir) = sun_vector(solar_angles(s), north);
+    if !tint.is_null() {
+        unsafe { tint.write(light.tint) }
     }
-    let rgb: u32 = color(
-        text(
-            if !angle.is_null() { angle } else { o },
-            if !angle.is_null() {
-                c"color".as_ptr().cast_mut()
-            } else {
-                c"sunColor".as_ptr().cast_mut()
-            },
-        ),
-        16777215u32,
-    );
-    let gain: f64 = number(
-        if !angle.is_null() { angle } else { o },
-        if !angle.is_null() {
-            c"intensity".as_ptr().cast_mut()
-        } else {
-            c"sunIntensity".as_ptr().cast_mut()
-        },
-        1.0f64,
-    ) / 255.0f64;
-    (*tint) = times(
-        V3 {
-            x: (rgb >> 16) as f64,
-            y: ((rgb >> 8) & 255u32) as f64,
-            z: (rgb & 255u32) as f64,
-        },
-        gain,
-    );
-    if !angle.is_null() && !option(angle, c"castsShadows".as_ptr().cast_mut(), true) {
-        setbool(o, c"shadows".as_ptr().cast_mut(), false);
-    }
-    if preview.is_null() && !option(o, c"sunlight".as_ptr().cast_mut(), true) {
-        return -1i32;
-    }
-    return if (*dir).y > 0.0f64 { 1 } else { 0 };
+    light.state
 }
 
 #[no_mangle]

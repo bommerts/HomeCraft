@@ -65,18 +65,12 @@ fn parse_day(date: &[u8]) -> Option<(i32, i32, i32)> {
     .then_some((y, m, d))
 }
 
-unsafe fn calendar(date: *mut i8, y: &mut i32, m: &mut i32, d: &mut i32) -> bool {
-    if date.is_null() {
-        return false;
-    }
-    // SAFETY: the caller passes a terminated date from the plan or date field.
-    let Some(parts) = parse_day(unsafe { std::ffi::CStr::from_ptr(date) }.to_bytes()) else {
-        return false;
-    };
-    (*y, *m, *d) = parts;
-    true
+fn calendar(sun: PlanRef<'_>) -> Option<(i32, i32, i32)> {
+    parse_day(sun.text(c"date").to_bytes())
 }
 
+/// # Safety
+/// A non-null date must point to a terminated string.
 #[no_mangle]
 pub unsafe extern "C" fn solar_date_valid(date: *mut i8) -> bool {
     !date.is_null() && parse_day(unsafe { std::ffi::CStr::from_ptr(date) }.to_bytes()).is_some()
@@ -118,38 +112,26 @@ fn solar_geometry(jd: f64) -> V {
     return v(dec, eq);
 }
 
+pub(crate) fn solar_position(site: PlanRef<'_>, sun: PlanRef<'_>) -> V {
+    let Some((y, m, d)) = calendar(sun).filter(|_| sun.option(c"auto", true)) else {
+        return v(
+            sun.number(c"azimuth", 225.),
+            clamp(sun.number(c"elevation", 45.), -90., 90.),
+        );
+    };
+    let lat = clamp(site.num(c"latitude"), -89.9999, 89.9999);
+    let lon = site.num(c"longitude");
+    let clock = sun.num(c"minutes") - f64::from(day_offset(lat, lon, sun, y, m, d));
+    sun_position(julian(y, m, d), lat, lon, clock, sun.num(c"utcOffset"))
+}
+
+/// # Safety
+/// Both inputs must be readable trees or null.
 #[no_mangle]
 pub unsafe extern "C" fn solar_at(s: *mut Json, sun: *mut Json) -> V {
-    let mut y: i32 = 0;
-    let mut m: i32 = 0;
-    let mut d: i32 = 0;
-    if !option(sun, c"auto".as_ptr().cast_mut(), true)
-        || !calendar(
-            text(sun, c"date".as_ptr().cast_mut()),
-            &mut y,
-            &mut m,
-            &mut d,
-        )
-    {
-        return v(
-            number(sun, c"azimuth".as_ptr().cast_mut(), 225.0f64),
-            clamp(
-                number(sun, c"elevation".as_ptr().cast_mut(), 45.0f64),
-                -90i32 as f64,
-                90.0f64,
-            ),
-        );
-    }
-    let mut lat: f64 = clamp(
-        num(s, c"latitude".as_ptr().cast_mut()),
-        -89.9999f64,
-        89.9999f64,
-    );
-    let lon: f64 = num(s, c"longitude".as_ptr().cast_mut());
-    let clock0: f64 = num(sun, c"minutes".as_ptr().cast_mut())
-        - (day_offset(lat, lon, PlanRef::from_raw(sun), y, m, d) as f64);
-    let utc: f64 = num(sun, c"utcOffset".as_ptr().cast_mut());
-    sun_position(julian(y, m, d), lat, lon, clock0, utc)
+    solar_position(unsafe { PlanRef::from_raw(s) }, unsafe {
+        PlanRef::from_raw(sun)
+    })
 }
 
 fn sun_position(day: f64, mut lat: f64, lon: f64, clock0: f64, utc: f64) -> V {
@@ -185,9 +167,12 @@ fn sun_position(day: f64, mut lat: f64, lon: f64, clock0: f64, utc: f64) -> V {
     return v(az, el + correction / 3600.0f64);
 }
 
+/// # Safety
+/// The site settings must be readable or null.
 #[no_mangle]
 pub unsafe extern "C" fn solar_angles(s: *mut Json) -> V {
-    return solar_at(s, get(s, c"sun".as_ptr().cast_mut()));
+    let site = unsafe { PlanRef::from_raw(s) };
+    solar_position(site, site.field(c"sun"))
 }
 
 #[no_mangle]
@@ -201,31 +186,28 @@ pub extern "C" fn sun_vector(angles: V, north: f64) -> V3 {
     };
 }
 
+fn day_at(site: PlanRef<'_>, sun: PlanRef<'_>) -> SolarDay {
+    let (y, m, d) = calendar(sun).unwrap_or((2000, 6, 21));
+    let lat = clamp(site.num(c"latitude"), -89.9999, 89.9999);
+    let lon = site.num(c"longitude");
+    let utc = sun.num(c"utcOffset");
+    let jd = julian(y, m, d) - utc / 24.;
+    daylight(
+        jd,
+        lat,
+        lon,
+        utc,
+        f64::from(day_offset(lat, lon, sun, y, m, d)),
+    )
+}
+
+/// # Safety
+/// Both inputs must be readable trees or null.
 #[no_mangle]
 pub unsafe extern "C" fn solar_day(s: *mut Json, sun: *mut Json) -> SolarDay {
-    let mut y: i32 = 0;
-    let mut m: i32 = 0;
-    let mut d: i32 = 0;
-    if !calendar(
-        text(sun, c"date".as_ptr().cast_mut()),
-        &mut y,
-        &mut m,
-        &mut d,
-    ) {
-        y = 2000;
-        m = 6;
-        d = 21;
-    }
-    let lat: f64 = clamp(
-        num(s, c"latitude".as_ptr().cast_mut()),
-        -89.9999f64,
-        89.9999f64,
-    );
-    let lon: f64 = num(s, c"longitude".as_ptr().cast_mut());
-    let utc: f64 = num(sun, c"utcOffset".as_ptr().cast_mut());
-    let jd: f64 = julian(y, m, d) - utc / 24.0f64;
-    let dst: f64 = day_offset(lat, lon, PlanRef::from_raw(sun), y, m, d) as f64;
-    daylight(jd, lat, lon, utc, dst)
+    day_at(unsafe { PlanRef::from_raw(s) }, unsafe {
+        PlanRef::from_raw(sun)
+    })
 }
 
 fn daylight(jd: f64, lat: f64, lon: f64, utc: f64, dst: f64) -> SolarDay {
@@ -278,487 +260,389 @@ fn daylight(jd: f64, lat: f64, lon: f64, utc: f64, dst: f64) -> SolarDay {
     return day;
 }
 
+/// Return whole daylight hours in local minutes. The polar night
+/// convention uses one frame at noon.
+fn daylight_frames(day: SolarDay, times: &mut [i32]) -> usize {
+    let (first, last) = if day.polar > 0 {
+        (0, 23)
+    } else if day.polar < 0 {
+        (12, 12)
+    } else {
+        (
+            fmax(0., ceil(day.rise / 60.)) as i32,
+            fmin(23., floor(day.set / 60.)) as i32,
+        )
+    };
+    let mut written = 0;
+    for (slot, hour) in times.iter_mut().zip(first..=last) {
+        *slot = hour * 60;
+        written += 1;
+    }
+    written
+}
+
+/// # Safety
+/// The two trees are readable or null. As declared in desktop.h,
+/// times must be null or point to a writable array of 24 integers.
 #[no_mangle]
 pub unsafe extern "C" fn solar_hours(s: *mut Json, sun: *mut Json, times: *mut i32) -> i32 {
-    let day: SolarDay = solar_day(s, sun);
-    let lo: i32 = if day.polar != 0 {
-        (if day.polar > 0 { 0 } else { 12 })
-    } else {
-        (fmax(0.0f64, ceil(day.rise / 60.0f64)) as i32)
-    };
-    let hi: i32 = if day.polar != 0 {
-        (if day.polar > 0 { 23 } else { 12 })
-    } else {
-        (fmin(23.0f64, floor(day.set / 60.0f64)) as i32)
-    };
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = lo;
-        while i <= hi {
-            (*times.offset({
-                let old = n;
-                n += 1;
-                old
-            } as isize)) = 60 * i;
-            i += 1;
-        }
+    if times.is_null() {
+        return 0;
     }
-    return n;
+    let day = day_at(unsafe { PlanRef::from_raw(s) }, unsafe {
+        PlanRef::from_raw(sun)
+    });
+    // The caller may supply uninitialized output storage. Only copy the used prefix.
+    let mut values = [0; 24];
+    let n = daylight_frames(day, &mut values);
+    unsafe { std::ptr::copy_nonoverlapping(values.as_ptr(), times, n) };
+    n as i32
 }
 
-unsafe fn date_value(sun: *mut Json, year: i32, month: i32, day: i32) {
-    let mut date: [i8; 32] = [0; 32];
-    snprintf(
-        &raw mut date as *mut i8,
-        size_of::<[i8; 32]>(),
-        c"%04d-%02d-%02d".as_ptr().cast_mut(),
-        year,
-        month,
-        day,
-    );
-    setstr(sun, c"date".as_ptr().cast_mut(), &raw mut date as *mut i8);
+fn date_value(mut sun: PlanEdit<'_>, year: i32, month: i32, day: i32) {
+    let date =
+        std::ffi::CString::new(format!("{year:04}-{month:02}-{day:02}")).expect("numeric date");
+    sun.set_text(c"date", &date);
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn solar_year_day(sun: *mut Json, index: i32) -> bool {
-    let mut y: i32 = 0;
-    let mut m: i32 = 0;
-    let mut d: i32 = 0;
-    if (!calendar(
-        text(sun, c"date".as_ptr().cast_mut()),
-        &mut y,
-        &mut m,
-        &mut d,
-    ) || index < 0
-        || (index as f64) >= julian(y + 1, 1, 1) - julian(y, 1, 1))
-    {
+fn year_day(sun: PlanEdit<'_>, index: i32) -> bool {
+    let Some((year, _, _)) = calendar(sun.view()) else {
+        return false;
+    };
+    let first = julian(year, 1, 1);
+    if index < 0 || f64::from(index) >= julian(year + 1, 1, 1) - first {
         return false;
     }
-    m = 1;
-    while (m < 12 && julian(y, m + 1, 1) <= julian(y, 1, 1) + (index as f64)) {
-        m += 1;
+    let mut month = 1;
+    while month < 12 && julian(year, month + 1, 1) <= first + f64::from(index) {
+        month += 1;
     }
     date_value(
         sun,
-        y,
-        m,
-        (1 + index) - ((julian(y, m, 1) - julian(y, 1, 1)) as i32),
+        year,
+        month,
+        1 + index - (julian(year, month, 1) - first) as i32,
     );
-    return true;
+    true
 }
 
+/// # Safety
+/// The clock must be null or exclusively editable during the call.
 #[no_mangle]
-pub unsafe extern "C" fn solar_date(s: *mut Json, sun: *mut Json, utc: _FILETIME) {
-    let mut value: _ULARGE_INTEGER = zeroed::<_ULARGE_INTEGER>();
-    value.anon.LowPart = utc.dwLowDateTime;
-    value.anon.HighPart = utc.dwHighDateTime;
-    value.QuadPart += (round(
-        clamp(
-            num(sun, c"utcOffset".as_ptr().cast_mut()),
-            -12i32 as f64,
-            14.0f64,
-        ) * 36000000000.0f64,
-    ) as i64) as u64;
-    let mut t: _SYSTEMTIME = _SYSTEMTIME::default();
-    let mut local: _FILETIME = _FILETIME {
-        dwLowDateTime: value.anon.LowPart,
-        dwHighDateTime: value.anon.HighPart,
+pub unsafe extern "C" fn solar_year_day(sun: *mut Json, index: i32) -> bool {
+    year_day(unsafe { PlanEdit::from_raw(sun) }, index)
+}
+
+fn system_time(ticks: u64) -> Option<_SYSTEMTIME> {
+    let mut local = _FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
     };
-    if FileTimeToSystemTime(&raw mut local, &raw mut t) == 0 {
-        return;
-    }
+    let mut time = _SYSTEMTIME::default();
+    // SAFETY: Win32 reads and writes only these two live local records.
+    (unsafe { FileTimeToSystemTime(&mut local, &mut time) } != 0).then_some(time)
+}
+
+fn site_time(site: PlanRef<'_>, sun: PlanRef<'_>, utc: _FILETIME) -> Option<_SYSTEMTIME> {
+    const HOUR: u64 = 36_000_000_000;
+    let ticks = (u64::from(utc.dwHighDateTime) << 32) | u64::from(utc.dwLowDateTime);
+    let delta = round(clamp(sun.num(c"utcOffset"), -12., 14.) * HOUR as f64) as i64;
+    let local = ticks.checked_add_signed(delta)?;
+    let t = system_time(local)?;
     if day_offset(
-        num(s, c"latitude".as_ptr().cast_mut()),
-        num(s, c"longitude".as_ptr().cast_mut()),
-        PlanRef::from_raw(sun),
-        t.wYear as i32,
-        t.wMonth as i32,
-        t.wDay as i32,
+        site.num(c"latitude"),
+        site.num(c"longitude"),
+        sun,
+        i32::from(t.wYear),
+        i32::from(t.wMonth),
+        i32::from(t.wDay),
     ) != 0
     {
-        value.QuadPart += 36000000000u64;
-        local = _FILETIME {
-            dwLowDateTime: value.anon.LowPart,
-            dwHighDateTime: value.anon.HighPart,
-        };
-        if FileTimeToSystemTime(&raw mut local, &raw mut t) == 0 {
-            return;
-        }
+        return system_time(local.checked_add(HOUR)?);
     }
-    date_value(sun, t.wYear as i32, t.wMonth as i32, t.wDay as i32);
-    setnum(
-        sun,
-        c"minutes".as_ptr().cast_mut(),
-        ((t.wHour as i32) * 60 + (t.wMinute as i32)) as f64,
+    Some(t)
+}
+
+fn apply_time(mut sun: PlanEdit<'_>, t: _SYSTEMTIME) {
+    date_value(
+        sun.reborrow(),
+        i32::from(t.wYear),
+        i32::from(t.wMonth),
+        i32::from(t.wDay),
     );
-    setbool(sun, c"auto".as_ptr().cast_mut(), true);
+    sun.set_number(c"minutes", f64::from(t.wHour * 60 + t.wMinute));
+    sun.set_flag(c"auto", true);
+}
+
+/// # Safety
+/// The site and clock must be live or null. The clock may be a child
+/// of the site and must be editable after reading the time zone.
+#[no_mangle]
+pub unsafe extern "C" fn solar_date(s: *mut Json, sun: *mut Json, utc: _FILETIME) {
+    let Some(t) = site_time(
+        unsafe { PlanRef::from_raw(s) },
+        unsafe { PlanRef::from_raw(sun) },
+        utc,
+    ) else {
+        return;
+    };
+    apply_time(unsafe { PlanEdit::from_raw(sun) }, t);
+}
+
+fn nearest_city<'a>(library: PlanRef<'a>, site: PlanRef<'_>) -> PlanRef<'a> {
+    library
+        .property(c"render.cities")
+        .children()
+        .find(|city| {
+            fabs(city.num(c"latitude") - site.num(c"latitude")) < 0.02
+                && fabs(city.num(c"longitude") - site.num(c"longitude")) < 0.02
+        })
+        .unwrap_or(PlanRef::empty())
 }
 
 unsafe fn preset(s: *mut Json) -> *mut Json {
-    let cities: *mut Json = property(scene_library().data, c"render.cities".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(cities) {
-            {
-                let c: *mut Json = at(cities, i);
-                if fabs(
-                    num(c, c"latitude".as_ptr().cast_mut())
-                        - num(s, c"latitude".as_ptr().cast_mut()),
-                ) < 0.02f64
-                    && fabs(
-                        num(c, c"longitude".as_ptr().cast_mut())
-                            - num(s, c"longitude".as_ptr().cast_mut()),
-                    ) < 0.02f64
-                {
-                    return c;
-                }
-            }
-            i += 1;
-        }
-    }
-    return null_mut::<Json>();
+    nearest_city(unsafe { PlanRef::from_raw(scene_library().data) }, unsafe {
+        PlanRef::from_raw(s)
+    })
+    .as_ptr()
+    .cast_mut()
 }
 
-unsafe fn clean_clock(o: *mut Json, def: *mut Json) {
-    if !solar_date_valid(text(o, c"date".as_ptr().cast_mut())) {
-        if solar_date_valid(text(def, c"date".as_ptr().cast_mut())) {
-            setstr(
-                o,
-                c"date".as_ptr().cast_mut(),
-                text(def, c"date".as_ptr().cast_mut()),
-            );
+fn clean_clock(clock: &mut PlanEdit<'_>, defaults: PlanRef<'_>) {
+    if calendar(clock.view()).is_none() {
+        if calendar(defaults).is_some() {
+            clock.set_text(c"date", defaults.text(c"date"));
         } else {
-            let mut t: _SYSTEMTIME = _SYSTEMTIME::default();
-            GetLocalTime(&raw mut t);
-            date_value(o, t.wYear as i32, t.wMonth as i32, t.wDay as i32);
+            let mut t = _SYSTEMTIME::default();
+            // SAFETY: GetLocalTime only initializes this local record.
+            unsafe { GetLocalTime(&mut t) };
+            date_value(
+                clock.reborrow(),
+                i32::from(t.wYear),
+                i32::from(t.wMonth),
+                i32::from(t.wDay),
+            );
         }
     }
-    setnum(
-        o,
-        c"minutes".as_ptr().cast_mut(),
-        round(clamp(
-            number(
-                o,
-                c"minutes".as_ptr().cast_mut(),
-                number(def, c"minutes".as_ptr().cast_mut(), 840.0f64),
-            ),
-            0.0f64,
-            1439.0f64,
-        )),
-    );
-    setnum(
-        o,
-        c"utcOffset".as_ptr().cast_mut(),
-        clamp(
-            round(
-                number(
-                    o,
-                    c"utcOffset".as_ptr().cast_mut(),
-                    num(def, c"utcOffset".as_ptr().cast_mut()),
-                ) * 4.0f64,
-            ) / 4.0f64,
-            -12i32 as f64,
-            14.0f64,
-        ),
-    );
-    setbool(
-        o,
-        c"dst".as_ptr().cast_mut(),
-        option(
-            o,
-            c"dst".as_ptr().cast_mut(),
-            option(def, c"dst".as_ptr().cast_mut(), true),
-        ),
-    );
+    let minutes = clock
+        .view()
+        .number(c"minutes", defaults.number(c"minutes", 840.));
+    let offset = clock
+        .view()
+        .number(c"utcOffset", defaults.num(c"utcOffset"));
+    let dst = clock.view().option(c"dst", defaults.option(c"dst", true));
+    clock.set_number(c"minutes", round(clamp(minutes, 0., 1439.)));
+    clock.set_number(c"utcOffset", clamp(round(offset * 4.) / 4., -12., 14.));
+    clock.set_flag(c"dst", dst);
 }
 
+fn normalize_site(library: PlanRef<'_>, mut site: PlanEdit<'_>, loading: bool) {
+    if site.view().field(c"sun").kind() != OBJECT {
+        site.replace_object(c"sun");
+    }
+    let sun = site.view().field(c"sun");
+    if !loading
+        && calendar(sun).is_some()
+        && (0.0..=1439.).contains(&sun.number(c"minutes", -1.))
+        && (-12.0..=14.).contains(&sun.number(c"utcOffset", 15.))
+    {
+        return;
+    }
+    let city = nearest_city(library, site.view());
+    let offset = city.number(c"utcOffset", round(site.view().num(c"longitude") / 15.));
+    let mut sun = site.field(c"sun");
+    if !sun.view().has(c"utcOffset") {
+        sun.set_number(c"utcOffset", offset);
+        if !city.is_null() {
+            sun.set_text(c"city", city.text(c"name"));
+        }
+    }
+    clean_clock(&mut sun, city);
+    sun.set_flag(c"auto", sun.view().option(c"auto", true));
+    let azimuth = sun.view().number(c"azimuth", 225.);
+    sun.set_number(c"azimuth", fmod(360. + fmod(azimuth, 360.), 360.));
+    sun.set_number(
+        c"elevation",
+        clamp(sun.view().number(c"elevation", 45.), -90., 90.),
+    );
+    if sun.view().text(c"city").is_empty() {
+        sun.unset(c"city");
+    }
+}
+
+pub(crate) fn repair_solar(library: PlanRef<'_>, mut drawing: PlanEdit<'_>, loading: bool) {
+    normalize_site(library, drawing.field(c"settings"), loading);
+    for (name, kind) in [(c"sunAngles", ARRAY), (c"sunShadows", OBJECT)] {
+        if drawing.view().has(name) && drawing.view().field(name).kind() != kind {
+            drawing.unset(name);
+        }
+    }
+    let Some([site, levels, mut angles, mut shadows]) =
+        drawing.split_fields([c"settings", c"levels", c"sunAngles", c"sunShadows"])
+    else {
+        return;
+    };
+    let sun = site.view().field(c"sun");
+    let levels = levels.view();
+    angles.retain_edits(|mut angle| {
+        if angle.view().id().is_empty() {
+            return false;
+        }
+        if levels.find_id(angle.view().text(c"levelId")).is_null() {
+            angle.set_text(c"levelId", levels.at(0).id());
+        }
+        let pos = angle.view().field(c"at");
+        if pos.kind() != OBJECT
+            || !pos.number(c"x", f64::NAN).is_finite()
+            || !pos.number(c"y", f64::NAN).is_finite()
+        {
+            angle.set_point(c"at", v(0., 0.));
+        }
+        angle.unset(c"auto");
+        clean_clock(&mut angle, sun);
+        angle.set_number(
+            c"length",
+            clamp(angle.view().number(c"length", 96.), 6., 1_000_000.),
+        );
+        angle.set_number(
+            c"intensity",
+            clamp(angle.view().number(c"intensity", 1.), 0., 4.),
+        );
+        for key in [c"showDate", c"alwaysUpdate", c"castsShadows"] {
+            angle.set_flag(key, angle.view().option(key, true));
+        }
+        for (key, default) in [
+            (c"color", c"#ffffff"),
+            (c"lineColor", c"#c77d0a"),
+            (c"fillColor", c"#6b7686"),
+        ] {
+            if parse_color(angle.view().text(key).to_bytes(), false).is_none() {
+                angle.set_text(key, default);
+            }
+        }
+        true
+    });
+    let angles = angles.view();
+    for i in (0..shadows.view().count()).rev() {
+        let row = shadows.view().at(i);
+        if row.kind() != ARRAY || !row.key().is_some_and(|id| !angles.find_id(id).is_null()) {
+            shadows.remove(i);
+        } else if loading {
+            shadows
+                .at(i)
+                .retain_rows(|ring| ring.kind() == ARRAY && (3..=65536).contains(&ring.count()));
+        }
+    }
+}
+
+/// # Safety
+/// The drawing must be editable and separate from the live scene library.
 #[no_mangle]
 pub unsafe extern "C" fn normalize_solar(p: *mut Json, loading: bool) {
-    let s: *mut Json = settings(p);
-    let mut sun: *mut Json = get(s, c"sun".as_ptr().cast_mut());
-    if sun.is_null() || (*sun).kind != OBJECT {
-        sun = put(s, c"sun".as_ptr().cast_mut(), node(OBJECT));
-    }
-    if ((loading as i32) != 0
-        || !solar_date_valid(text(sun, c"date".as_ptr().cast_mut()))
-        || number(sun, c"minutes".as_ptr().cast_mut(), -1i32 as f64) < 0.0f64
-        || num(sun, c"minutes".as_ptr().cast_mut()) > 1439.0f64
-        || number(sun, c"utcOffset".as_ptr().cast_mut(), 15.0f64) > 14.0f64
-        || num(sun, c"utcOffset".as_ptr().cast_mut()) < (-12i32 as f64))
-    {
-        let city: *mut Json = preset(s);
-        if get(sun, c"utcOffset".as_ptr().cast_mut()).is_null() {
-            setnum(
-                sun,
-                c"utcOffset".as_ptr().cast_mut(),
-                number(
-                    city,
-                    c"utcOffset".as_ptr().cast_mut(),
-                    round(num(s, c"longitude".as_ptr().cast_mut()) / 15.0f64),
-                ),
-            );
-            if !city.is_null() {
-                setstr(
-                    sun,
-                    c"city".as_ptr().cast_mut(),
-                    text(city, c"name".as_ptr().cast_mut()),
-                );
-            }
-        }
-        clean_clock(sun, city);
-        setbool(
-            sun,
-            c"auto".as_ptr().cast_mut(),
-            option(sun, c"auto".as_ptr().cast_mut(), true),
-        );
-        setnum(
-            sun,
-            c"azimuth".as_ptr().cast_mut(),
-            fmod(
-                360.0f64
-                    + fmod(
-                        number(sun, c"azimuth".as_ptr().cast_mut(), 225.0f64),
-                        360.0f64,
-                    ),
-                360.0f64,
-            ),
-        );
-        setnum(
-            sun,
-            c"elevation".as_ptr().cast_mut(),
-            clamp(
-                number(sun, c"elevation".as_ptr().cast_mut(), 45.0f64),
-                -90i32 as f64,
-                90.0f64,
-            ),
-        );
-        if (*text(sun, c"city".as_ptr().cast_mut())) == 0 {
-            unset(sun, c"city".as_ptr().cast_mut());
-        }
-    }
-    let mut angles: *mut Json = get(p, c"sunAngles".as_ptr().cast_mut());
-    let shadows: *mut Json = get(p, c"sunShadows".as_ptr().cast_mut());
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    if !angles.is_null() && (*angles).kind != ARRAY {
-        unset(p, c"sunAngles".as_ptr().cast_mut());
-        angles = null_mut::<Json>();
-    }
-    {
-        let mut i: i32 = count(angles) - 1;
-        'cycle1: while i >= 0 {
-            {
-                let a: *mut Json = at(angles, i);
-                if (*id(a)) == 0 {
-                    remove_at(angles, i);
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
-                }
-                if find_id(levels, text(a, c"levelId".as_ptr().cast_mut())).is_null() {
-                    setstr(a, c"levelId".as_ptr().cast_mut(), id(at(levels, 0)));
-                }
-                if (get(a, c"at".as_ptr().cast_mut()).is_null()
-                    || (*get(a, c"at".as_ptr().cast_mut())).kind != OBJECT
-                    || !(fpclassify(
-                        2,
-                        1,
-                        -1i32,
-                        -2i32,
-                        0,
-                        number(
-                            get(a, c"at".as_ptr().cast_mut()),
-                            c"x".as_ptr().cast_mut(),
-                            f32::NAN as f64,
-                        ) as f64,
-                    ) <= 0)
-                    || !(fpclassify(
-                        2,
-                        1,
-                        -1i32,
-                        -2i32,
-                        0,
-                        number(
-                            get(a, c"at".as_ptr().cast_mut()),
-                            c"y".as_ptr().cast_mut(),
-                            f32::NAN as f64,
-                        ) as f64,
-                    ) <= 0))
-                {
-                    setpt(a, c"at".as_ptr().cast_mut(), v(0.0f64, 0.0f64));
-                }
-                unset(a, c"auto".as_ptr().cast_mut());
-                clean_clock(a, sun);
-                setnum(
-                    a,
-                    c"length".as_ptr().cast_mut(),
-                    clamp(
-                        number(a, c"length".as_ptr().cast_mut(), 96.0f64),
-                        6.0f64,
-                        1000000.0f64,
-                    ),
-                );
-                setnum(
-                    a,
-                    c"intensity".as_ptr().cast_mut(),
-                    clamp(
-                        number(a, c"intensity".as_ptr().cast_mut(), 1.0f64),
-                        0.0f64,
-                        4.0f64,
-                    ),
-                );
-                let mut keys: [*mut i8; 3] = [
-                    c"showDate".as_ptr().cast_mut(),
-                    c"alwaysUpdate".as_ptr().cast_mut(),
-                    c"castsShadows".as_ptr().cast_mut(),
-                ];
-                {
-                    let mut k: i32 = 0;
-                    while (k < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
-                        setbool(a, keys[k as usize], option(a, keys[k as usize], true));
-                        k += 1;
-                    }
-                }
-                let mut colors: [*mut i8; 3] = [
-                    c"color".as_ptr().cast_mut(),
-                    c"lineColor".as_ptr().cast_mut(),
-                    c"fillColor".as_ptr().cast_mut(),
-                ];
-                let mut defaults: [*mut i8; 3] = [
-                    c"#ffffff".as_ptr().cast_mut(),
-                    c"#c77d0a".as_ptr().cast_mut(),
-                    c"#6b7686".as_ptr().cast_mut(),
-                ];
-                {
-                    let mut k: i32 = 0;
-                    while (k < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
-                        {
-                            let value: *mut i8 = text(a, colors[k as usize]);
-                            if !valid_color(value) {
-                                setstr(a, colors[k as usize], defaults[k as usize]);
-                            }
-                        }
-                        k += 1;
-                    }
-                }
-            }
-            i -= 1;
-        }
-    }
-    if !shadows.is_null() && (*shadows).kind != OBJECT {
-        unset(p, c"sunShadows".as_ptr().cast_mut());
+    repair_solar(
+        unsafe { PlanRef::from_raw(scene_library().data) },
+        unsafe { PlanEdit::from_raw(p) },
+        loading,
+    )
+}
+
+pub(crate) fn solar_floor(drawing: PlanRef<'_>, candidate: *mut Json) -> PlanRef<'_> {
+    let levels = drawing.field(c"levels");
+    let first = (0..levels.count())
+        .find(|&i| levels.at(i).is(c"kind", c"floor"))
+        .unwrap_or(0);
+    let below = levels.at(first - 1);
+    if !candidate.is_null() && below.as_ptr() == candidate {
+        below
     } else {
-        {
-            let mut i: i32 = count(shadows) - 1;
-            while i >= 0 {
-                {
-                    let r: *mut Json = at(shadows, i);
-                    if find_id(angles, (*r).key).is_null() || (*r).kind != ARRAY {
-                        remove_at(shadows, i);
-                    } else if loading {
-                        {
-                            let mut k: i32 = count(r) - 1;
-                            while k >= 0 {
-                                {
-                                    let loop_: *mut Json = at(r, k);
-                                    if (*loop_).kind != ARRAY
-                                        || count(loop_) < 3
-                                        || count(loop_) > 65536
-                                    {
-                                        remove_at(r, k);
-                                    }
-                                }
-                                k -= 1;
-                            }
-                        }
-                    }
-                }
-                i -= 1;
-            }
-        }
+        levels.at(first)
     }
 }
 
+/// # Safety
+/// p must remain live while the returned floor ID is in use.
 #[no_mangle]
 pub unsafe extern "C" fn solar_level(p: *mut Json, l: *mut Json) -> *mut i8 {
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let mut i: i32 = 0;
-    while i < count(levels)
-        && !is(
-            at(levels, i),
-            c"kind".as_ptr().cast_mut(),
-            c"floor".as_ptr().cast_mut(),
-        )
-    {
-        i += 1;
-    }
-    if i >= count(levels) {
-        i = 0;
-    }
-    return id(
-        if !l.is_null() && (l == at(levels, i) || l == at(levels, i - 1)) {
-            l
-        } else {
-            at(levels, i)
-        },
-    );
+    solar_floor(unsafe { PlanRef::from_raw(p) }, l)
+        .id()
+        .as_ptr()
+        .cast_mut()
 }
 
-unsafe fn level_allowed(p: *mut Json, l: *mut Json) -> bool {
-    return !l.is_null() && (is(l, c"id".as_ptr().cast_mut(), solar_level(p, l)) as i32) != 0;
+fn level_allowed(drawing: PlanRef<'_>, candidate: *mut Json) -> bool {
+    !candidate.is_null() && solar_floor(drawing, candidate).as_ptr() == candidate
 }
 
+/// Resolve the identity before reading the angle or shadow data. A selection
+/// from an earlier drawing can have an address that is no longer readable.
+pub(crate) fn source_angle(drawing: PlanRef<'_>, candidate: *mut Json) -> PlanRef<'_> {
+    let angles = drawing.field(c"sunAngles");
+    let angle = angles.resolve_child(candidate);
+    if angle.has(c"minutes") && angles.find_id(angle.id()).same_node(angle) {
+        return angle;
+    }
+    let shadows = drawing.field(c"sunShadows");
+    let shadow = shadows.resolve_child(candidate);
+    if let Some(key) = shadow.key() {
+        if shadow.kind() == ARRAY && shadows.field(key).same_node(shadow) {
+            return angles.find_id(key);
+        }
+    }
+    PlanRef::empty()
+}
+
+/// # Safety
+/// The active editor drawing must be live and any returned row is borrowed from it.
 #[no_mangle]
 pub unsafe extern "C" fn solar_source(o: *mut Json) -> *mut Json {
-    if o.is_null() {
-        return null_mut::<Json>();
-    }
-    if (*o).kind == ARRAY
-        && !(*o).key.is_null()
-        && get(get(plan(), c"sunShadows".as_ptr().cast_mut()), (*o).key) == o
-    {
-        return find_id(get(plan(), c"sunAngles".as_ptr().cast_mut()), (*o).key);
-    }
-    return if !get(o, c"minutes".as_ptr().cast_mut()).is_null()
-        && find_id(get(plan(), c"sunAngles".as_ptr().cast_mut()), id(o)) == o
-    {
-        o
-    } else {
-        null_mut::<Json>()
-    };
+    source_angle(unsafe { PlanRef::from_raw(plan()) }, o)
+        .as_ptr()
+        .cast_mut()
 }
 
-unsafe fn arrow_direction(o: *mut Json) -> V {
-    let s: *mut Json = settings(plan());
-    let a: f64 = (solar_at(s, o).x + num(s, c"northAngle".as_ptr().cast_mut()))
-        * (3.141592653589793f64 / 180.0f64);
-    return v(sin(a), -cos(a));
+fn arrow_direction(site: PlanRef<'_>, angle: PlanRef<'_>) -> V {
+    let a =
+        (solar_position(site, angle).x + site.num(c"northAngle")) * (std::f64::consts::PI / 180.);
+    v(sin(a), -cos(a))
 }
 
+pub(crate) fn sun_tip(site: PlanRef<'_>, angle: PlanRef<'_>) -> V {
+    add(
+        angle.point(c"at"),
+        mul(arrow_direction(site, angle), angle.num(c"length")),
+    )
+}
+
+/// # Safety
+/// The angle and active site must be readable during this call.
 #[no_mangle]
 pub unsafe extern "C" fn solar_head(o: *mut Json) -> V {
-    return add(
-        pt(o, c"at".as_ptr().cast_mut()),
-        mul(arrow_direction(o), num(o, c"length".as_ptr().cast_mut())),
-    );
+    sun_tip(unsafe { PlanRef::from_raw(plan()) }.settings(), unsafe {
+        PlanRef::from_raw(o)
+    })
 }
 
+pub(crate) fn move_sun(site: PlanRef<'_>, mut angle: PlanEdit<'_>, a: V, b: V, handle: i32) {
+    let pos = angle.view().point(c"at");
+    if handle == 1 {
+        let len = dot(sub(b, pos), arrow_direction(site, angle.view()));
+        angle.set_number(c"length", clamp(round(len), 12., 1_000_000.));
+    } else {
+        angle.set_point(c"at", add(pos, sub(b, a)));
+    }
+}
+
+/// # Safety
+/// The angle must be editable and distinct from the active site settings.
 #[no_mangle]
 pub unsafe extern "C" fn solar_move(o: *mut Json, a: V, b: V, handle: i32) {
-    if handle == 1 {
-        let len: f64 = dot(sub(b, pt(o, c"at".as_ptr().cast_mut())), arrow_direction(o));
-        setnum(
-            o,
-            c"length".as_ptr().cast_mut(),
-            clamp(round(len), 12.0f64, 1000000.0f64),
-        );
-    } else {
-        setpt(
-            o,
-            c"at".as_ptr().cast_mut(),
-            add(pt(o, c"at".as_ptr().cast_mut()), sub(b, a)),
-        );
-    }
+    move_sun(
+        unsafe { PlanRef::from_raw(plan()) }.settings(),
+        unsafe { PlanEdit::from_raw(o) },
+        a,
+        b,
+        handle,
+    );
 }
 
 #[no_mangle]
@@ -783,25 +667,27 @@ pub unsafe extern "C" fn solar_selection(shadows: bool) -> bool {
     return found;
 }
 
+/// # Safety
+/// p must be an editable plan, separate from the library. The returned
+/// angle belongs to its sunAngles array.
 #[no_mangle]
 pub unsafe extern "C" fn new_sun_angle(p: *mut Json, l: *mut Json, pos: V) -> *mut Json {
-    if !level_allowed(p, l) {
-        return null_mut::<Json>();
+    let mut drawing = unsafe { PlanEdit::from_raw(p) };
+    if !level_allowed(drawing.view(), l) {
+        return null_mut();
     }
-    let n: i32 = count(get(p, c"sunAngles".as_ptr().cast_mut()));
-    let o: *mut Json = create(p, c"sunAngles".as_ptr().cast_mut(), id(l));
-    let sun: *mut Json = get(settings(p), c"sun".as_ptr().cast_mut());
-    setpt(o, c"at".as_ptr().cast_mut(), v(round(pos.x), round(pos.y)));
-    setnum(
-        o,
-        c"minutes".as_ptr().cast_mut(),
-        fmod(
-            num(sun, c"minutes".as_ptr().cast_mut()) + ((120 * n) as f64),
-            1440.0f64,
-        ),
+    let id = solar_floor(drawing.view(), l).id().to_owned();
+    let index = drawing.view().field(c"sunAngles").count();
+    let clock = drawing.view().settings().field(c"sun").num(c"minutes");
+    let mut angle = drawing.append_entity(c"sunAngles", Some(&id));
+    angle.set_point(c"at", v(round(pos.x), round(pos.y)));
+    angle.set_number(c"minutes", fmod(clock + 120. * f64::from(index), 1440.));
+    repair_solar(
+        unsafe { PlanRef::from_raw(scene_library().data) },
+        drawing.reborrow(),
+        false,
     );
-    normalize_solar(p, false);
-    return o;
+    drawing.field(c"sunAngles").at(index).as_mut_ptr()
 }
 
 unsafe fn clock_field(o: *mut Json) {
@@ -821,7 +707,7 @@ unsafe fn read_clock(o: *mut Json) -> bool {
     let mut h: i32 = 0;
     let mut m: i32 = 0;
     let mut tail: i8 = 0;
-    if !solar_date_valid(text(o, c"date".as_ptr().cast_mut()))
+    if calendar(PlanRef::from_raw(o)).is_none()
         || sscanf(
             text(o, c"_time".as_ptr().cast_mut()),
             c"%2d:%2d%c".as_ptr().cast_mut(),
@@ -842,8 +728,8 @@ unsafe fn read_clock(o: *mut Json) -> bool {
 }
 
 unsafe fn describe_day(out: *mut i8, s: *mut Json, sun: *mut Json) {
-    let day: SolarDay = solar_day(s, sun);
-    let a: V = solar_at(s, sun);
+    let day: SolarDay = day_at(PlanRef::from_raw(s), PlanRef::from_raw(sun));
+    let a: V = solar_position(PlanRef::from_raw(s), PlanRef::from_raw(sun));
     let mut daylight: [i8; 80] = [0; 80];
     let rise: i32 = (((round(day.rise) as i32) % 1440) + 1440) % 1440;
     let set: i32 = (((round(day.set) as i32) % 1440) + 1440) % 1440;
@@ -1031,12 +917,9 @@ unsafe extern "C" fn clock_preview(h: *mut c_void, changes: *mut Json, context: 
             setbool(o, c"auto".as_ptr().cast_mut(), automatic);
         }
     } else if (*season as i32) != 0 && !(strcmp(season, c"custom".as_ptr().cast_mut()) == 0) {
-        let mut y: i32 = 0;
-        let mut m: i32 = 0;
-        let mut d: i32 = 0;
-        if calendar(text(o, c"date".as_ptr().cast_mut()), &mut y, &mut m, &mut d) {
+        if let Some((y, _, _)) = calendar(PlanRef::from_raw(o)) {
             let md: i32 = atoi(season);
-            date_value(o, y, md / 100, md % 100);
+            date_value(PlanEdit::from_raw(o), y, md / 100, md % 100);
         }
     }
     if (now as i32) != 0
@@ -1056,7 +939,7 @@ unsafe extern "C" fn clock_preview(h: *mut c_void, changes: *mut Json, context: 
         refresh_inspector_field(h, c"_season".as_ptr().cast_mut());
     }
     let mut polar_message: bool = false;
-    let day: SolarDay = solar_day(s, o);
+    let day: SolarDay = day_at(PlanRef::from_raw(s), PlanRef::from_raw(o));
     if (*time as i32) != 0 && !(strcmp(time, c"custom".as_ptr().cast_mut()) == 0) {
         if day.polar != 0
             && (strcmp(time, c"rise".as_ptr().cast_mut()) == 0
@@ -1121,12 +1004,9 @@ unsafe extern "C" fn clock_preview(h: *mut c_void, changes: *mut Json, context: 
     } else {
         (clamp(round(day.set - day.rise), 0.0f64, 1440.0f64) as i32)
     };
-    let mut y: i32 = 0;
-    let mut m: i32 = 0;
-    let mut d: i32 = 0;
-    let dst: bool = (calendar(text(o, c"date".as_ptr().cast_mut()), &mut y, &mut m, &mut d) as i32)
-        != 0
-        && day_offset((*form).lat, (*form).lon, PlanRef::from_raw(o), y, m, d) != 0;
+    let clock = PlanRef::from_raw(o);
+    let dst = calendar(clock)
+        .is_some_and(|(y, m, d)| day_offset((*form).lat, (*form).lon, clock, y, m, d) != 0);
     snprintf(
         &raw mut details as *mut i8,
         size_of::<[i8; 160]>(),
@@ -1825,6 +1705,10 @@ struct Study {
 }
 
 impl Study {
+    fn calendar(&self) -> Option<(i32, i32, i32)> {
+        parse_day(fixed_cstr(&self.date.get()).to_bytes())
+    }
+
     fn from_sun(sun: PlanRef<'_>) -> Option<Self> {
         Some(Self {
             clock: Some(RefCell::new(sun.duplicate()?)),
@@ -1848,6 +1732,18 @@ thread_local! {
 
 fn active_study() -> Rc<Study> {
     STUDY.with_borrow(Rc::clone)
+}
+
+pub(crate) fn study_sun(drawing: PlanRef<'_>, options: PlanRef<'_>, forward: V3) -> Sunlight {
+    let study = active_study();
+    let clock = study
+        .clock
+        .as_ref()
+        .and_then(|clock| clock.try_borrow().ok());
+    let preview = clock
+        .as_ref()
+        .map_or(PlanRef::empty(), |owner| owner.view());
+    sunlight(drawing, options, forward, preview)
 }
 
 struct SuspendedStudy(Rc<Study>);
@@ -2158,12 +2054,9 @@ pub unsafe extern "C" fn solar_tick(now: u64) {
 
 unsafe fn study_range(year: bool, use_date: bool) {
     let study = active_study();
-    let mut y: i32 = 0;
-    let mut m: i32 = 0;
-    let mut d: i32 = 0;
-    if !calendar(study.date.get().as_mut_ptr(), &mut y, &mut m, &mut d) {
+    let Some((y, m, d)) = study.calendar() else {
         return;
-    }
+    };
     setstr(
         study.sun(),
         c"date".as_ptr().cast_mut(),
@@ -2238,7 +2131,7 @@ pub unsafe extern "C" fn solar_begin(
     loop_: bool,
     now: u64,
 ) -> bool {
-    if (!solar_date_valid(text(sun, c"date".as_ptr().cast_mut()))
+    if (calendar(PlanRef::from_raw(sun)).is_none()
         || !(fpclassify(2, 1, -1i32, -2i32, 0, speed as f64) <= 0)
         || speed <= 0.0f64)
     {
@@ -2332,10 +2225,7 @@ unsafe extern "C" fn study_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i
         ((SendMessageW(mode, 323u32, 0u64, wide_ptr!("Year") as i64) as u32) as i32);
         ((SendMessageW(mode, 334u32, 0u64, 0i64) as u32) as i32);
         let mut t: _SYSTEMTIME = _SYSTEMTIME::default();
-        let mut y: i32 = 0;
-        let mut m: i32 = 0;
-        let mut d: i32 = 0;
-        if calendar(study.date.get().as_mut_ptr(), &mut y, &mut m, &mut d) {
+        if let Some((y, m, d)) = study.calendar() {
             t.wYear = y as u16;
             t.wMonth = m as u16;
             t.wDay = d as u16;
@@ -2949,7 +2839,7 @@ unsafe fn render_study(
     if (!study.sun().is_null()
         || path.is_null()
         || (*path) == 0
-        || !solar_date_valid(text(sun, c"date".as_ptr().cast_mut()))
+        || calendar(PlanRef::from_raw(sun)).is_none()
         || width < (if (separate as i32) != 0 { 1 } else { 160 })
         || width > (if (separate as i32) != 0 { 4096 } else { 1920 })
         || height < (if (separate as i32) != 0 { 1 } else { 40 })
@@ -2964,7 +2854,10 @@ unsafe fn render_study(
         labels: labels,
         ..Default::default()
     };
-    s.count = solar_hours(settings(plan()), sun, &raw mut s.times as *mut i32);
+    s.count = daylight_frames(
+        day_at(PlanRef::from_raw(plan()).settings(), PlanRef::from_raw(sun)),
+        &mut s.times,
+    ) as i32;
     if s.count < 1 {
         return false;
     }
@@ -3188,10 +3081,7 @@ unsafe fn save_study_images(current: *mut Json) {
                 4096.0f64,
             ) as i32;
         }
-        if !solar_date_valid(text(sun, c"date".as_ptr().cast_mut()))
-            || h < 40
-            || (!separate && w > 1920)
-        {
+        if calendar(PlanRef::from_raw(sun)).is_none() || h < 40 || (!separate && w > 1920) {
             notice(wide_ptr!("Enter a valid date. Use a frame height of 40 pixels or more, and up to 1920 pixels wide for a sheet."));
             {
                 continue 'cycle1;
@@ -3262,92 +3152,116 @@ pub extern "C" fn solar_drag(cmd: i32) -> bool {
 }
 
 // Use world azimuth clockwise from the plan's up direction for both controls.
-
-#[no_mangle]
-pub unsafe extern "C" fn sky_angles(o: *mut Json, cmd: i32) -> V {
-    let mut dir: V3 = V3::default();
-    let mut tint: V3 = V3::default();
-    render_sun(
-        o,
-        plan(),
-        V3 {
-            x: -sin(app().yaw.get()),
-            y: 0.0f64,
-            z: -cos(app().yaw.get()),
-        },
-        &raw mut dir,
-        &raw mut tint,
-    );
-    let az: f64 = atan2(dir.x, -dir.z) / (3.141592653589793f64 / 180.0f64);
+fn sky_position(options: PlanRef<'_>, cmd: i32, dir: V3, north: f64) -> V {
+    const RAD: f64 = std::f64::consts::PI / 180.;
+    let az = atan2(dir.x, -dir.z) / RAD;
     if cmd == MOON_MOVE {
-        let moon: f64 = number(o, c"moonAzimuth".as_ptr().cast_mut(), -1i32 as f64);
+        let moon = options.number(c"moonAzimuth", -1.);
         return v(
-            degrees360(if moon < 0.0f64 {
-                (az + 180.0f64)
-            } else {
-                (moon + num(settings(plan()), c"northAngle".as_ptr().cast_mut()))
-            }),
-            number(o, c"moonElevation".as_ptr().cast_mut(), 38.0f64),
+            degrees360(if moon < 0. { az + 180. } else { moon + north }),
+            options.number(c"moonElevation", 38.),
         );
     }
-    return v(
-        degrees360(az),
-        asin(clamp(dir.y, -1i32 as f64, 1.0f64)) / (3.141592653589793f64 / 180.0f64),
-    );
+    v(degrees360(az), asin(clamp(dir.y, -1., 1.)) / RAD)
+}
+
+pub(crate) fn sky_control(
+    drawing: PlanRef<'_>,
+    mut options: PlanEdit<'_>,
+    cmd: i32,
+    yaw: f64,
+) -> V {
+    let forward = V3 {
+        x: -sin(yaw),
+        y: 0.,
+        z: -cos(yaw),
+    };
+    let sun = if options.view().has(c"_location") {
+        sunlight(drawing, options.view(), forward, PlanRef::empty())
+    } else {
+        study_sun(drawing, options.view(), forward)
+    };
+    sun.apply(options.reborrow());
+    sky_position(
+        options.view(),
+        cmd,
+        sun.direction,
+        drawing.settings().num(c"northAngle"),
+    )
+}
+
+/// # Safety
+/// The active plan must be readable, the separate render options editable.
+#[no_mangle]
+pub unsafe extern "C" fn sky_angles(o: *mut Json, cmd: i32) -> V {
+    sky_control(
+        unsafe { PlanRef::from_raw(plan()) },
+        unsafe { PlanEdit::from_raw(o) },
+        cmd,
+        app().yaw.get(),
+    )
 }
 
 fn tenth(angle: f64) -> f64 {
-    return floor(angle * 10.0f64 + 0.5f64) / 10.0f64;
+    floor(angle * 10. + 0.5) / 10.
 }
 
-unsafe fn sky_direction(patch: *mut Json, cmd: i32, angles: V) {
+fn sky_direction(mut patch: PlanEdit<'_>, cmd: i32, angles: V, north: f64) {
     if cmd == MOON_MOVE {
-        setnum(
-            patch,
-            c"moonAzimuth".as_ptr().cast_mut(),
-            degrees360(tenth(
-                angles.x - num(settings(plan()), c"northAngle".as_ptr().cast_mut()),
-            )),
-        );
-        setnum(patch, c"moonElevation".as_ptr().cast_mut(), tenth(angles.y));
+        patch.set_number(c"moonAzimuth", degrees360(tenth(angles.x - north)));
+        patch.set_number(c"moonElevation", tenth(angles.y));
     } else {
-        setstr(
-            patch,
-            c"sunSource".as_ptr().cast_mut(),
-            c"generic".as_ptr().cast_mut(),
-        );
-        setstr(
-            patch,
-            c"sunMode".as_ptr().cast_mut(),
-            c"fixed".as_ptr().cast_mut(),
-        );
-        setbool(patch, c"sunFollowsCamera".as_ptr().cast_mut(), false);
-        setnum(
-            patch,
-            c"sunDirection".as_ptr().cast_mut(),
-            tenth(degrees360(90.0f64 - angles.x) - 180.0f64),
-        );
-        setnum(patch, c"sunTilt".as_ptr().cast_mut(), tenth(-angles.y));
+        patch.set_text(c"sunSource", c"generic");
+        patch.set_text(c"sunMode", c"fixed");
+        patch.set_flag(c"sunFollowsCamera", false);
+        patch.set_number(c"sunDirection", tenth(degrees360(90. - angles.x) - 180.));
+        patch.set_number(c"sunTilt", tenth(-angles.y));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn place_sky_body(pixel: V) {
-    let mut origin: V3 = V3::default();
-    let mut dir: V3 = V3::default();
-    let cmd: i32 = app().mouse_nav.get();
-    if (cmd != SUN_MOVE && cmd != MOON_MOVE) || !view_ray(pixel, &raw mut origin, &raw mut dir) {
+    let cmd = app().mouse_nav.get();
+    if !matches!(cmd, SUN_MOVE | MOON_MOVE) {
         return;
     }
-    let az: f64 = atan2(dir.x, -dir.z) / (3.141592653589793f64 / 180.0f64);
-    let el: f64 = atan2(
-        fmax(sin(2.0f64 * (3.141592653589793f64 / 180.0f64)), dir.y),
-        hypot(dir.x, dir.z),
-    ) / (3.141592653589793f64 / 180.0f64);
-    let patch: *mut Json = node(OBJECT);
-    sky_direction(patch, cmd, v(az, el));
-    render_change(patch);
-    drop(patch);
+    let Some((_, dir)) = camera_ray(pixel) else {
+        return;
+    };
+    const RAD: f64 = std::f64::consts::PI / 180.;
+    let az = atan2(dir.x, -dir.z) / RAD;
+    let el = atan2(fmax(sin(2. * RAD), dir.y), hypot(dir.x, dir.z)) / RAD;
+    let mut patch = json::Owned::empty_object();
+    sky_direction(
+        patch.edit(),
+        cmd,
+        v(az, el),
+        PlanRef::from_raw(plan()).settings().num(c"northAngle"),
+    );
+    render_change(patch.as_mut_ptr());
+}
+
+#[derive(Clone, Copy, Default)]
+struct SkyDrag {
+    start: V,
+    motion: V,
+}
+
+impl SkyDrag {
+    fn apply(&mut self, mut patch: PlanEdit<'_>, cmd: i32, diff: V, north: f64) {
+        self.motion = add(self.motion, diff);
+        if cmd == R_ROTATE {
+            patch.set_number(
+                c"backdropRotation",
+                degrees360(self.start.x - self.motion.x * 0.25),
+            );
+        } else {
+            const RAD: f64 = std::f64::consts::PI / 180.;
+            let az = self.start.x + self.motion.x * 0.006 / RAD;
+            let el = clamp(self.start.y - self.motion.y * 0.005 / RAD, 2., 89.);
+            sky_direction(patch, cmd, v(az, el), north);
+        }
+    }
 }
 
 #[no_mangle]
@@ -3355,50 +3269,48 @@ pub unsafe extern "C" fn sun_interact(cmd: i32, diff: V, commit0: bool) -> bool 
     if !solar_drag(cmd) {
         return false;
     }
-    if !commit0 {
-        thread_local! {static DRAG:Cell<(V,V)>=Cell::default();}
-        let (mut start, mut motion) = DRAG.get();
+    thread_local! {static DRAG:Cell<SkyDrag>=Cell::default();}
+    if commit0 {
+        // Detach the patch before render_change sends notifications. A
+        // nested drag can start a new preview without freeing this one.
+        let patch = app().render_preview.replace(null_mut());
+        DRAG.set(SkyDrag::default());
+        if let Some(mut patch) = json::Owned::take_root(patch) {
+            render_change(patch.as_mut_ptr());
+        }
+    } else {
+        let mut drag = DRAG.get();
+        let drawing = PlanRef::from_raw(plan());
         if app().render_preview.get().is_null() {
-            let o: *mut Json = render_options(plan(), app().lens.get());
-            start = if cmd == R_ROTATE {
-                v(num(o, c"backdropRotation".as_ptr().cast_mut()), 0.0f64)
-            } else {
-                sky_angles(o, cmd)
+            let Some(mut options) =
+                json::Owned::take_root(render_options(plan(), app().lens.get()))
+            else {
+                return false;
             };
-            motion = v(0.0f64, 0.0f64);
-            drop(o);
-            app().render_preview.set(node(OBJECT));
+            let start = if cmd == R_ROTATE {
+                v(options.view().num(c"backdropRotation"), 0.)
+            } else {
+                sky_control(drawing, options.edit(), cmd, app().yaw.get())
+            };
+            drag = SkyDrag {
+                start,
+                motion: V::default(),
+            };
+            app()
+                .render_preview
+                .set(json::Owned::empty_object().into_raw());
         }
-        motion = add(motion, diff);
-        DRAG.set((start, motion));
-        if cmd == R_ROTATE {
-            setnum(
-                app().render_preview.get(),
-                c"backdropRotation".as_ptr().cast_mut(),
-                degrees360(start.x - motion.x * 0.25f64),
-            );
-        } else {
-            sky_direction(
-                app().render_preview.get(),
-                cmd,
-                v(
-                    start.x + (motion.x * 0.006f64) / (3.141592653589793f64 / 180.0f64),
-                    clamp(
-                        start.y - (motion.y * 0.005f64) / (3.141592653589793f64 / 180.0f64),
-                        2.0f64,
-                        89.0f64,
-                    ),
-                ),
-            );
-        }
+        let north = drawing.settings().num(c"northAngle");
+        drag.apply(
+            PlanEdit::from_raw(app().render_preview.get()),
+            cmd,
+            diff,
+            north,
+        );
+        DRAG.set(drag);
         redraw();
-    } else if !app().render_preview.get().is_null() {
-        let patch: *mut Json = app().render_preview.get();
-        app().render_preview.set(null_mut::<Json>());
-        render_change(patch);
-        drop(patch);
     }
-    return true;
+    true
 }
 
 unsafe fn selected_shadows(make: bool) {
@@ -3530,7 +3442,7 @@ unsafe fn selected_shadows(make: bool) {
 #[no_mangle]
 pub unsafe extern "C" fn solar_command(cmd: i32) -> bool {
     if cmd == SUN_ANGLE {
-        if !level_allowed(plan(), floor_data()) {
+        if !level_allowed(PlanRef::from_raw(plan()), floor_data()) {
             notice(wide_ptr!(
                 "Place a sun angle on the first floor or the level directly below it."
             ));
@@ -3620,5 +3532,133 @@ mod calendar_tests {
         ] {
             assert_eq!(parse_day(s), None);
         }
+    }
+
+    #[test]
+    fn daylight_frames_only_write_whole_hours_that_fit() {
+        let day = SolarDay {
+            rise: 360.01,
+            set: 1140.,
+            ..Default::default()
+        };
+        let mut values = [-1; 26];
+        assert_eq!(daylight_frames(day, &mut []), 0);
+        assert_eq!(daylight_frames(day, &mut values[1..3]), 2);
+        assert_eq!(values[..4], [-1, 420, 480, -1]);
+        assert_eq!(daylight_frames(day, &mut values[1..]), 13);
+        assert_eq!(values[13..15], [1140, -1]);
+        assert_eq!(
+            daylight_frames(SolarDay { polar: 1, ..day }, &mut values[1..]),
+            24
+        );
+        assert_eq!(
+            (values[0], values[1], values[24], values[25]),
+            (-1, 0, 1380, -1)
+        );
+        assert_eq!(
+            daylight_frames(SolarDay { polar: -1, ..day }, &mut values),
+            1
+        );
+        assert_eq!(values[0], 720);
+        // The native caller can abandon output without supplying a buffer.
+        assert_eq!(
+            unsafe { solar_hours(null_mut(), null_mut(), null_mut()) },
+            0
+        );
+    }
+
+    #[test]
+    fn time_zone_conversion_rejects_overflow_and_crosses_midnight() {
+        let mut clock =
+            json::Owned::from_bytes(br##"{"utcOffset":-12,"date":"2020-03-01"}"##).unwrap();
+        let time = |ticks: u64| _FILETIME {
+            dwLowDateTime: ticks as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
+        };
+        let site = PlanRef::empty();
+        assert!(site_time(site, clock.view(), time(0)).is_none());
+        let t = site_time(site, clock.view(), time(116_444_736_000_000_000)).unwrap();
+        apply_time(clock.edit(), t);
+        assert_eq!(clock.view().text(c"date"), c"1969-12-31");
+        assert_eq!(clock.view().num(c"minutes"), 720.);
+        clock.edit().set_number(c"utcOffset", 14.);
+        assert!(site_time(site, clock.view(), time(u64::MAX)).is_none());
+        assert!(!year_day(clock.edit(), 365));
+        assert_eq!(clock.view().text(c"date"), c"1969-12-31");
+    }
+
+    #[test]
+    fn invalid_angles_and_orphaned_shadows_cannot_authorize_an_edit() {
+        let mut drawing=json::Owned::from_bytes(br##"{
+            "settings":{"sun":{"date":"2024-10-01","minutes":720,"utcOffset":-4}},
+            "levels":[{"id":"b"},{"id":"f","kind":"floor"},{"id":"up","kind":"floor"}],
+            "sunAngles":[{},{"id":"a","levelId":"gone","at":{"x":"bad","z":2},"color":"#a","length":1,"intensity":12}],
+            "sunShadows":{"gone":[[1,2,3]],"a":[[],[1,2],{"a":0},[1,2,3]]}
+        }"##).unwrap();
+        let stale = drawing.view().field(c"sunAngles").at(0).as_ptr().cast_mut();
+        repair_solar(PlanRef::empty(), drawing.edit(), true);
+        let drawing = drawing.view();
+        assert!(source_angle(drawing, stale).is_null());
+        let angles = drawing.field(c"sunAngles");
+        assert_eq!(angles.count(), 1);
+        let angle = angles.at(0);
+        assert_eq!(angle.text(c"date"), c"2024-10-01");
+        assert_eq!(angle.text(c"color"), c"#ffffff");
+        assert_eq!(angle.num(c"length"), 6.);
+        assert_eq!(angle.num(c"intensity"), 4.);
+        assert_eq!(angle.field(c"at").num(c"z"), 2.);
+        let shadows = drawing.field(c"sunShadows");
+        assert_eq!(shadows.count(), 1);
+        let rings = shadows.field(c"a");
+        assert_eq!(rings.count(), 1);
+        assert!(source_angle(drawing, rings.as_ptr().cast_mut()).same_node(angle));
+        let levels = drawing.field(c"levels");
+        assert_eq!(
+            solar_floor(drawing, levels.at(0).as_ptr().cast_mut()).id(),
+            c"b"
+        );
+        assert_eq!(
+            solar_floor(drawing, levels.at(2).as_ptr().cast_mut()).id(),
+            c"f"
+        );
+    }
+
+    #[test]
+    fn named_angles_and_study_previews_use_distinct_light_settings() {
+        let drawing=json::Owned::from_bytes(br##"{"sunAngles":[{"id":"a","castsShadows":false,"color":"#aBc","intensity":0.25,"auto":false,"elevation":-10}]}"##).unwrap();
+        let mut options=json::Owned::from_bytes(br##"{"sunlight":false,"sunSource":"angle","sunAngleId":"a","sunColor":"#ff0000","shadows":true}"##).unwrap();
+        let clock = json::Owned::from_bytes(br##"{"auto":false,"elevation":45}"##).unwrap();
+        let forward = V3::default();
+        let source = sunlight(drawing.view(), options.view(), forward, PlanRef::empty());
+        assert_eq!(source.state, -1);
+        assert!(source.direction.y < 0.);
+        assert!((source.tint.z - 204. * 0.25 / 255.).abs() < 1e-12);
+        let preview = sunlight(drawing.view(), options.view(), forward, clock.view());
+        assert_eq!(preview.state, 1);
+        assert_eq!(
+            (preview.tint.x, preview.tint.y, preview.tint.z),
+            (1., 0., 0.)
+        );
+        preview.apply(options.edit());
+        assert!(options.view().flag(c"shadows"));
+        source.apply(options.edit());
+        assert!(!options.view().flag(c"shadows"));
+    }
+
+    #[test]
+    fn sky_drag_clamps_elevation_and_accounts_for_plan_north() {
+        let mut patch = json::Owned::empty_object();
+        let mut drag = SkyDrag {
+            start: v(20., 26.),
+            motion: v(0., 0.),
+        };
+        drag.apply(patch.edit(), MOON_MOVE, v(0., 1000.), 45.);
+        assert_eq!(patch.view().num(c"moonAzimuth"), 335.);
+        assert_eq!(patch.view().num(c"moonElevation"), 2.);
+        drag.apply(patch.edit(), MOON_MOVE, v(0., -2000.), 45.);
+        assert_eq!(patch.view().num(c"moonElevation"), 89.);
+        drag.apply(patch.edit(), SUN_MOVE, v(0., 1000.), 45.);
+        assert_eq!(patch.view().num(c"sunTilt"), -26.);
+        assert_eq!(patch.view().text(c"sunMode"), c"fixed");
     }
 }

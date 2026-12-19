@@ -861,36 +861,32 @@ pub unsafe extern "C" fn interior_lights(p: *mut Json, view: i32) -> bool {
     if view == WALK_VIEW {
         return true;
     }
-    if !option(
-        get(p, c"rendering".as_ptr().cast_mut()),
-        c"nightLights".as_ptr().cast_mut(),
-        option(
-            get(settings(p), c"sun".as_ptr().cast_mut()),
-            c"nightLights".as_ptr().cast_mut(),
-            true,
-        ),
-    ) {
+    let drawing = PlanRef::from_raw(p);
+    let site = drawing.settings();
+    let clock = site.field(c"sun");
+    if !drawing
+        .field(c"rendering")
+        .option(c"nightLights", clock.option(c"nightLights", true))
+    {
         return false;
     }
     if rendering_copy() || p != plan() {
-        return solar_angles(settings(p)).y <= 0.0f64;
+        return solar_position(site, clock).y <= 0.;
     }
-    let options: *mut Json = render_options(p, app().lens.get());
-    let mut dir: V3 = V3::default();
-    let mut tint: V3 = V3::default();
-    let night: bool = render_sun(
-        options,
-        p,
-        V3 {
-            x: -sin(app().yaw.get()),
-            y: 0.0f64,
-            z: -cos(app().yaw.get()),
-        },
-        &raw mut dir,
-        &raw mut tint,
-    ) <= 0;
-    drop(options);
-    return night;
+    let Some(options) = json::Owned::take_root(render_options(p, app().lens.get())) else {
+        return false;
+    };
+    let yaw = app().yaw.get();
+    let forward = V3 {
+        x: -sin(yaw),
+        y: 0.,
+        z: -cos(yaw),
+    };
+    if options.view().has(c"_location") {
+        sunlight(drawing, options.view(), forward, PlanRef::empty()).state <= 0
+    } else {
+        study_sun(drawing, options.view(), forward).state <= 0
+    }
 }
 
 #[no_mangle]

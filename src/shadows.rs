@@ -577,9 +577,11 @@ unsafe fn ring_list(rings: &[Vec<V>]) -> *mut Json {
 /// The plan must be live, and the angle live or null.
 #[no_mangle]
 pub unsafe extern "C" fn shadow_loops(p: *mut Json, angle: *mut Json) -> *mut Json {
-    let s = settings(p);
-    let north = PlanRef::from_raw(s).num(c"northAngle");
-    let direction = sun_vector(solar_at(s, angle), north);
+    let site = PlanRef::from_raw(p).settings();
+    let direction = sun_vector(
+        solar_position(site, PlanRef::from_raw(angle)),
+        site.num(c"northAngle"),
+    );
     let map = build_shadow_map(p, null_mut(), direction, true);
     let Some(view) = map.view() else {
         return node(ARRAY);

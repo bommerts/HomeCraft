@@ -217,7 +217,10 @@ pub unsafe extern "C" fn sky_build(
         sphere: flag(o, c"backdropSpherical".as_ptr().cast_mut()),
         ..zeroed()
     };
-    let risen = render_sun(o, p, forward, &raw mut sky.sun, &raw mut sky.tint) >= 0;
+    let light = scene_sun(o, p, forward);
+    sky.sun = light.direction;
+    sky.tint = light.tint;
+    let risen = light.state >= 0;
     let elevation = if risen {
         (clamp(sky.sun.y, -1.0, 1.0).asin() * 180.0) / 3.141592653589793
     } else {

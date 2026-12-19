@@ -1561,36 +1561,48 @@ pub unsafe extern "C" fn walk_surface(start: V3, direction: V3, hit: *mut V3) ->
     return ok;
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn view_ray(pixel: V, position: *mut V3, direction: *mut V3) -> bool {
-    if app().width.get() <= 0 || app().height.get() <= 0 || app().view.get() == PLAN_VIEW {
-        return false;
+fn ray_for_pixel(camera: PlanRef<'_>, width: i32, height: i32, pixel: V) -> Option<(V3, V3)> {
+    if width <= 0 || height <= 0 {
+        return None;
     }
-    let cam: *mut Json = node(OBJECT);
-    capture_camera(cam);
     let lens = aim(
         false,
-        vector3(PlanRef::from_raw(cam).field(c"position")),
-        vector3(PlanRef::from_raw(cam).field(c"target")),
-        num(cam, c"fov".as_ptr().cast_mut()),
-        is(
-            cam,
-            c"kind".as_ptr().cast_mut(),
-            c"orthographic".as_ptr().cast_mut(),
-        ),
+        vector3(camera.field(c"position")),
+        vector3(camera.field(c"target")),
+        camera.num(c"fov"),
+        camera.is(c"kind", c"orthographic"),
     );
-    let r = primary(
-        &lens,
-        app().width.get(),
-        app().height.get(),
-        false,
-        pixel.x + 0.5,
-        pixel.y + 0.5,
-    );
-    (*position) = r.origin;
-    (*direction) = r.dir;
-    drop(cam);
-    return true;
+    let ray = primary(&lens, width, height, false, pixel.x + 0.5, pixel.y + 0.5);
+    Some((ray.origin, ray.dir))
+}
+
+/// # Safety
+/// Call on the editor thread with a live drawing and lens.
+pub(crate) unsafe fn camera_ray(pixel: V) -> Option<(V3, V3)> {
+    let (width, height) = (app().width.get(), app().height.get());
+    if width <= 0 || height <= 0 || app().view.get() == PLAN_VIEW {
+        return None;
+    }
+    let mut camera = json::Owned::empty_object();
+    unsafe { capture_camera(camera.as_mut_ptr()) };
+    ray_for_pixel(camera.view(), width, height, pixel)
+}
+
+/// # Safety
+/// The editor view must be live. Non-null outputs are writable V3 records.
+#[no_mangle]
+pub unsafe extern "C" fn view_ray(pixel: V, position: *mut V3, direction: *mut V3) -> bool {
+    if position.is_null() || direction.is_null() {
+        return false;
+    }
+    let Some((eye, dir)) = (unsafe { camera_ray(pixel) }) else {
+        return false;
+    };
+    unsafe {
+        position.write(eye);
+        direction.write(dir);
+    }
+    true
 }
 
 unsafe fn model_pick(x: i32, y: i32, picked: *mut PaintHit, select_member: bool) -> bool {
@@ -2090,13 +2102,15 @@ unsafe fn draw_sequence(job: &mut Job) -> bool {
             aim(job.data.set.panorama(), pos, target, fov, ortho)
         };
         if movie && job.render.view().flag(c"sunFollowsCamera") {
-            render_sun(
-                job.render.as_mut_ptr(),
-                job.model.as_mut_ptr(),
+            let light = sunlight(
+                job.model.view(),
+                job.render.view(),
                 job.data.set.lens.forward,
-                &raw mut job.data.set.sun,
-                &raw mut job.data.sky.tint,
+                PlanRef::empty(),
             );
+            light.apply(job.render.edit());
+            job.data.set.sun = light.direction;
+            job.data.sky.tint = light.tint;
             job.data.sky.sun = job.data.set.sun;
         }
         auto_focus(&mut job.data);
@@ -2441,16 +2455,15 @@ pub unsafe extern "C" fn trace_samples() -> i32 {
     {
         return 0;
     }
-    let camera: *mut Json = node(OBJECT);
-    let o: *mut Json = render_options(plan(), app().lens.get());
-    capture_camera(camera);
-    display_slices(o, camera);
-    let mut sun = ZERO;
-    let mut tint0 = ZERO;
-    render_sun(o, plan(), image.forward, &raw mut sun, &raw mut tint0);
-    let current = preview_key(o, camera) == LIVE.with_borrow(|state| state.signature);
-    drop(camera);
-    drop(o);
+    let mut camera = json::Owned::empty_object();
+    let Some(mut options) = json::Owned::take_root(render_options(plan(), app().lens.get())) else {
+        return 0;
+    };
+    capture_camera(camera.as_mut_ptr());
+    display_slices(options.as_mut_ptr(), camera.as_mut_ptr());
+    scene_sun(options.as_mut_ptr(), plan(), image.forward);
+    let current = preview_key(options.as_mut_ptr(), camera.as_mut_ptr())
+        == LIVE.with_borrow(|state| state.signature);
     if current {
         image.published()
     } else {

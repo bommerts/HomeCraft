@@ -641,7 +641,11 @@ unsafe fn migrate(p: *mut Json) -> bool {
     normalize_layout(p, true);
     repair_dimensions(PlanRef::empty(), &mut PlanEdit::from_raw(p), true);
     normalize_cameras(p, true);
-    normalize_solar(p, true);
+    repair_solar(
+        PlanRef::from_raw(scene_library().data),
+        PlanEdit::from_raw(p),
+        true,
+    );
     normalize_render(p, true);
     site_normalize(p, true);
     normalize_living_labels(&mut PlanEdit::from_raw(p));
@@ -1840,7 +1844,11 @@ pub unsafe extern "C" fn commit_action(d: *mut Document, label: *mut i8) -> bool
         false,
     );
     normalize_cameras((*d).plan, false);
-    normalize_solar((*d).plan, false);
+    repair_solar(
+        PlanRef::from_raw(scene_library().data),
+        PlanEdit::from_raw((*d).plan),
+        false,
+    );
     normalize_render((*d).plan, false);
     site_normalize((*d).plan, false);
     terrain_commit(d);
