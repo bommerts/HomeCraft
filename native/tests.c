@@ -3945,6 +3945,36 @@ static void test_framing(void) {
         CHECK(timber_outline(&m, q) == 4);
     }
     CHECK(labels == 1);
+    {
+        HouseFrame extra = {0};
+        Timber sample = f.items[0];
+        sample.axis = (V3){0};
+        for (int i = 0; i < 257; ++i)
+            if (!frame_add(&extra, sample))
+                break;
+        CHECK(extra.n == 257 && extra.cap >= extra.n && !extra.limited);
+        CHECK(extra.items && extra.items[0].axis.y == 1. && extra.items[256].level == l);
+        sample.depth = 0;
+        CHECK(!frame_add(&extra, sample) && extra.n == 257);
+        Json *ring = rect_points(4, 6, 50, 80);
+        FrameNote note = {.level = l, .group = FRAME_WALL};
+        for (int i = 0; i < 17; ++i)
+            frame_note(&extra, note, ring);
+        drop(ring);
+        CHECK(extra.count == 17 && extra.note_points == 68 && extra.capacity >= 17);
+        V *first_ring = extra.notes[0].region;
+        CHECK(first_ring && first_ring != extra.notes[16].region && extra.notes[16].points == 4);
+        CLOSE_TO(first_ring[0].x, 4);
+        Faces faces = detect(p, id(l));
+        auto_frame(&extra, p, l, &faces, 0, FRAME_WALL);
+        free_faces(&faces);
+        manual_frame(&extra, p, l);
+        CHECK(extra.n == 257 + f.n && extra.items[0].level == l && extra.count == 17);
+        CHECK(extra.notes[0].region == first_ring && extra.note_points == 68);
+        free_frame(&extra);
+        CHECK(!extra.n && !extra.items && !extra.count && !extra.notes && !extra.note_points);
+        free_frame(&extra);
+    }
     free_frame(&f);
     Json *report = estimate(p, NULL), *rows = get(report, "rows");
     CLOSE_TO(num(get(rows, "hdr-2-2x6-4"), "qty"), 1);

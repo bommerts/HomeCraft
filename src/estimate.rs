@@ -1,6 +1,6 @@
 use crate::*;
 use std::cmp::Ordering;
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 unsafe fn value(o: *mut Json, key: *mut i8, def: *mut i8) -> *mut i8 {
     let s: *mut i8 = text(o, key);
     return if (*s as i32) != 0 { s } else { def };
@@ -5446,595 +5446,250 @@ fn category_order(a: PlanRef<'_>, b: PlanRef<'_>) -> Ordering {
         .then_with(|| caseless_order(a.text(c"description"), b.text(c"description")))
 }
 
-unsafe fn board_rate(stock: *mut Lumber, inches: f64) -> f64 {
-    return round(
-        100.0f64
-            * (if (*stock).nominal != 0 {
-                (((((*stock).nominal * 2) as f64) * inches * 1.15f64) / 144.0f64)
-            } else {
-                ((inches * 3.4f64) / 12.0f64)
-            }),
-    ) / 100.0f64;
+fn board_rate(nominal: i32, inches: f64) -> f64 {
+    let rate = if nominal != 0 {
+        f64::from(nominal * 2) * inches * 1.15 / 144.
+    } else {
+        inches * 3.4 / 12.
+    };
+    round(100. * rate) / 100.
 }
 
-unsafe fn stock_length(length0: f64, min: i32, max: i32, pieces: *mut f64) -> i32 {
-    (*pieces) = fmax(1.0f64, ceil((length0 - 0.01f64) / ((max as f64) * 12.0f64)));
-    return clamp(
-        ceil((length0 / (*pieces) - 0.01f64) / 24.0f64) * 2.0f64,
-        min as f64,
-        max as f64,
-    ) as i32;
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Takeoff {
-    pub role: *mut i8,
-    pub code: *mut i8,
-    pub description: *mut i8,
-    pub board: i32,
-}
-const timber_items: &[Takeoff; 24] = &[
-    Takeoff {
-        role: c"stud".as_ptr().cast_mut(),
-        code: c"stud".as_ptr().cast_mut(),
-        description: c"stud".as_ptr().cast_mut(),
-        board: -1i32,
-    },
-    Takeoff {
-        role: c"end-stud".as_ptr().cast_mut(),
-        code: c"stud".as_ptr().cast_mut(),
-        description: c"stud".as_ptr().cast_mut(),
-        board: -1i32,
-    },
-    Takeoff {
-        role: c"corner-stud".as_ptr().cast_mut(),
-        code: c"stud".as_ptr().cast_mut(),
-        description: c"stud".as_ptr().cast_mut(),
-        board: -1i32,
-    },
-    Takeoff {
-        role: c"king".as_ptr().cast_mut(),
-        code: c"stud".as_ptr().cast_mut(),
-        description: c"stud".as_ptr().cast_mut(),
-        board: -1i32,
-    },
-    Takeoff {
-        role: c"jack".as_ptr().cast_mut(),
-        code: c"stud".as_ptr().cast_mut(),
-        description: c"stud".as_ptr().cast_mut(),
-        board: -1i32,
-    },
-    Takeoff {
-        role: c"cripple".as_ptr().cast_mut(),
-        code: c"cripple".as_ptr().cast_mut(),
-        description: c"stud".as_ptr().cast_mut(),
-        board: 1,
-    },
-    Takeoff {
-        role: c"bottom-plate".as_ptr().cast_mut(),
-        code: c"plate".as_ptr().cast_mut(),
-        description: c"plate".as_ptr().cast_mut(),
-        board: 16,
-    },
-    Takeoff {
-        role: c"top-plate".as_ptr().cast_mut(),
-        code: c"plate".as_ptr().cast_mut(),
-        description: c"plate".as_ptr().cast_mut(),
-        board: 16,
-    },
-    Takeoff {
-        role: c"rough-sill".as_ptr().cast_mut(),
-        code: c"plate".as_ptr().cast_mut(),
-        description: c"plate".as_ptr().cast_mut(),
-        board: 16,
-    },
-    Takeoff {
-        role: c"floor-joist".as_ptr().cast_mut(),
-        code: c"joist".as_ptr().cast_mut(),
-        description: c"floor joist".as_ptr().cast_mut(),
-        board: 0,
-    },
-    Takeoff {
-        role: c"trimmer-joist".as_ptr().cast_mut(),
-        code: c"joist".as_ptr().cast_mut(),
-        description: c"floor joist".as_ptr().cast_mut(),
-        board: 0,
-    },
-    Takeoff {
-        role: c"hole-header".as_ptr().cast_mut(),
-        code: c"fhdr".as_ptr().cast_mut(),
-        description: c"floor header".as_ptr().cast_mut(),
-        board: 0,
-    },
-    Takeoff {
-        role: c"rim-joist".as_ptr().cast_mut(),
-        code: c"rim".as_ptr().cast_mut(),
-        description: c"rim board".as_ptr().cast_mut(),
-        board: 16,
-    },
-    Takeoff {
-        role: c"blocking".as_ptr().cast_mut(),
-        code: c"block".as_ptr().cast_mut(),
-        description: c"blocking".as_ptr().cast_mut(),
-        board: 8,
-    },
-    Takeoff {
-        role: c"ceiling-joist".as_ptr().cast_mut(),
-        code: c"cj".as_ptr().cast_mut(),
-        description: c"ceiling joist".as_ptr().cast_mut(),
-        board: 0,
-    },
-    Takeoff {
-        role: c"rafter".as_ptr().cast_mut(),
-        code: c"rafter".as_ptr().cast_mut(),
-        description: c"rafter".as_ptr().cast_mut(),
-        board: 0,
-    },
-    Takeoff {
-        role: c"roof-beam".as_ptr().cast_mut(),
-        code: c"rbeam".as_ptr().cast_mut(),
-        description: c"roof beam ply".as_ptr().cast_mut(),
-        board: 0,
-    },
-    Takeoff {
-        role: c"lookout".as_ptr().cast_mut(),
-        code: c"lookout".as_ptr().cast_mut(),
-        description: c"lookout".as_ptr().cast_mut(),
-        board: 8,
-    },
-    Takeoff {
-        role: c"general-framing".as_ptr().cast_mut(),
-        code: c"gen".as_ptr().cast_mut(),
-        description: c"framing".as_ptr().cast_mut(),
-        board: 0,
-    },
-    Takeoff {
-        role: c"ridge".as_ptr().cast_mut(),
-        code: c"ridge".as_ptr().cast_mut(),
-        description: c"ridge board".as_ptr().cast_mut(),
-        board: 0,
-    },
-    Takeoff {
-        role: c"hip".as_ptr().cast_mut(),
-        code: c"hip".as_ptr().cast_mut(),
-        description: c"hip rafter".as_ptr().cast_mut(),
-        board: 0,
-    },
-    Takeoff {
-        role: c"valley".as_ptr().cast_mut(),
-        code: c"valley".as_ptr().cast_mut(),
-        description: c"valley rafter".as_ptr().cast_mut(),
-        board: 0,
-    },
-    Takeoff {
-        role: c"collar-tie".as_ptr().cast_mut(),
-        code: c"ctie".as_ptr().cast_mut(),
-        description: c"collar tie".as_ptr().cast_mut(),
-        board: 0,
-    },
-    Takeoff {
-        role: c"subfascia".as_ptr().cast_mut(),
-        code: c"subfascia".as_ptr().cast_mut(),
-        description: c"subfascia".as_ptr().cast_mut(),
-        board: 16,
-    },
-];
-unsafe fn takeoff_member(rows: *mut Json, m: *mut Timber) {
-    let len = member_length(unsafe { &*m });
-    let mut pieces: f64 = 1.0f64;
-    let stock: *mut Lumber = lumber((*m).size);
-    let mut code: [i8; 128] = [0; 128];
-    let mut name: [i8; 160] = [0; 160];
-    if (*m).span > 0.0f64 && ((*m).label[0] as i32) != 0 {
-        strcpy(&raw mut code as *mut i8, c"truss-".as_ptr().cast_mut());
-        let mut j: usize = 6usize;
-        {
-            let mut x: *mut u8 = (&raw mut (*m).label as *mut i8) as *mut u8;
-            while ((*x as i32) != 0 && j + 1usize < size_of::<[i8; 128]>()) {
-                {
-                    if isalnum(*x as i32) != 0 {
-                        code[{
-                            let old = j;
-                            j += 1;
-                            old
-                        } as usize] = tolower(*x as i32) as i8;
-                    } else if (code[(j - 1usize) as usize] as i32) != 45 {
-                        code[{
-                            let old = j;
-                            j += 1;
-                            old
-                        } as usize] = 45 as i8;
-                    }
-                }
-                x = x.add(1);
-            }
-        }
-        code[j as usize] = 0 as i8;
-        rate(
-            quantity(
-                rows,
-                c"Framing".as_ptr().cast_mut(),
-                &raw mut code as *mut i8,
-                &raw mut (*m).label as *mut i8,
-                c"ea".as_ptr().cast_mut(),
-                1.0f64,
-            ),
-            round((*m).span * 50.0f64) / 100.0f64,
-        );
-        return;
-    }
-    let mut ft: i32 = stock_length(
-        len,
-        8,
-        if (*stock).nominal != 0 { 20 } else { 48 },
-        &raw mut pieces,
+fn stock_length(length: f64, min: i32, max: i32) -> (i32, f64) {
+    let pieces = fmax(1., ceil((length - 0.01) / (f64::from(max) * 12.)));
+    let feet = clamp(
+        ceil((length / pieces - 0.01) / 24.) * 2.,
+        f64::from(min),
+        f64::from(max),
     );
-    if strcmp((*m).role, c"header".as_ptr().cast_mut()) == 0 {
-        let n: i32 = if (*m).plies > 0 { (*m).plies } else { 1 };
-        ft = stock_length(len, 4, 20, &raw mut pieces);
-        snprintf(
-            &raw mut code as *mut i8,
-            size_of::<[i8; 128]>(),
-            c"hdr-%d-%s-%d".as_ptr().cast_mut(),
-            n,
-            (*stock).size,
-            ft,
-        );
-        snprintf(
-            &raw mut name as *mut i8,
-            size_of::<[i8; 160]>(),
-            c"%d-%s header, %d'".as_ptr().cast_mut(),
-            n,
-            (*stock).size,
-            ft,
-        );
-        rate(
-            quantity(
-                rows,
-                c"Framing".as_ptr().cast_mut(),
-                &raw mut code as *mut i8,
-                &raw mut name as *mut i8,
-                c"ea".as_ptr().cast_mut(),
-                pieces / (n as f64),
-            ),
-            board_rate(stock, (ft as f64) * 12.0f64) * (n as f64),
+    (feet as i32, pieces)
+}
+
+/// The last entry gives a fixed stock length in feet. Studs first try
+/// precut lengths. A zero requests the shortest available stock.
+fn timber_order(role: &CStr) -> Option<(&'static str, &'static str, i32)> {
+    Some(match role.to_bytes() {
+        b"stud" | b"end-stud" | b"corner-stud" | b"king" | b"jack" => ("stud", "stud", -1),
+        b"cripple" => ("cripple", "stud", 1),
+        b"bottom-plate" | b"top-plate" | b"rough-sill" => ("plate", "plate", 16),
+        b"floor-joist" | b"trimmer-joist" => ("joist", "floor joist", 0),
+        b"hole-header" => ("fhdr", "floor header", 0),
+        b"rim-joist" => ("rim", "rim board", 16),
+        b"blocking" => ("block", "blocking", 8),
+        b"ceiling-joist" => ("cj", "ceiling joist", 0),
+        b"rafter" => ("rafter", "rafter", 0),
+        b"roof-beam" => ("rbeam", "roof beam ply", 0),
+        b"lookout" => ("lookout", "lookout", 8),
+        b"general-framing" => ("gen", "framing", 0),
+        b"ridge" => ("ridge", "ridge board", 0),
+        b"hip" => ("hip", "hip rafter", 0),
+        b"valley" => ("valley", "valley rafter", 0),
+        b"collar-tie" => ("ctie", "collar tie", 0),
+        b"subfascia" => ("subfascia", "subfascia", 16),
+        _ => return None,
+    })
+}
+
+fn truss_code(label: &CStr) -> CString {
+    let mut code = Vec::from(b"truss-");
+    for &byte in label.to_bytes() {
+        if code.len() >= 127 {
+            break;
+        }
+        if byte.is_ascii_alphanumeric() {
+            code.push(byte.to_ascii_lowercase())
+        } else if code.last() != Some(&b'-') {
+            code.push(b'-')
+        }
+    }
+    CString::new(code).unwrap()
+}
+
+fn takeoff_member(rows: &mut PlanEdit<'_>, member: BuiltMember<'_>) {
+    let m = member.timber;
+    let label = fixed_cstr(&m.label);
+    if m.span > 0. && !label.is_empty() {
+        if let Some(mut row) = add_quantity(rows, c"Framing", &truss_code(label), label, c"ea", 1.)
+        {
+            row.set_number(c"unitCost", round(m.span * 50.) / 100.);
+        }
+        return;
+    }
+    let length = member_length(m);
+    let (size, stock, nominal) = member.order_stock();
+    let mut add =
+        |code: String, name: String, qty: f64, price: f64, linear: Option<(f64, &str)>| {
+            let code = CString::new(code).unwrap();
+            let name = CString::new(name).unwrap();
+            if let Some(mut row) = add_quantity(rows, c"Framing", &code, &name, c"ea", qty) {
+                if let Some((inches, suffix)) = linear {
+                    let feet = row.view().num(c"qty") * inches / 12.;
+                    let note = CString::new(format!("{feet:.0} lf{suffix}")).unwrap();
+                    row.set_text(c"notes", &note);
+                }
+                row.set_number(c"unitCost", price);
+            }
+        };
+    if member.role == c"header" {
+        let n = m.plies.max(1);
+        let (ft, pieces) = stock_length(length, 4, 20);
+        add(
+            format!("hdr-{n}-{size}-{ft}"),
+            format!("{n}-{size} header, {ft}'"),
+            pieces / f64::from(n),
+            board_rate(nominal, f64::from(ft) * 12.) * f64::from(n),
+            None,
         );
         return;
     }
-    {
-        let mut i: i32 = 0;
-        'cycle2: while (i < ((size_of::<[Takeoff; 24]>() / size_of::<Takeoff>()) as i32)) {
-            {
-                let item: Takeoff = timber_items[i as usize];
-                if !(strcmp((*m).role, item.role) == 0) {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                if item.board < 0 {
-                    {
-                        let mut k: i32 = 0;
-                        'cycle3: while k < 3 {
-                            {
-                                let length0: f64 = 92.625f64 + ((k * 12) as f64);
-                                if len > length0 + 0.01f64 {
-                                    {
-                                        k += 1;
-                                        continue 'cycle3;
-                                    }
-                                }
-                                snprintf(
-                                    &raw mut code as *mut i8,
-                                    size_of::<[i8; 128]>(),
-                                    c"stud-%s-pc%d".as_ptr().cast_mut(),
-                                    (*stock).size,
-                                    k + 8,
-                                );
-                                snprintf(
-                                    &raw mut name as *mut i8,
-                                    size_of::<[i8; 160]>(),
-                                    c"%s stud, %d 5/8\" precut".as_ptr().cast_mut(),
-                                    (*stock).size,
-                                    92 + 12 * k,
-                                );
-                                rate(
-                                    quantity(
-                                        rows,
-                                        c"Framing".as_ptr().cast_mut(),
-                                        &raw mut code as *mut i8,
-                                        &raw mut name as *mut i8,
-                                        c"ea".as_ptr().cast_mut(),
-                                        1.0f64,
-                                    ),
-                                    board_rate(stock, length0),
-                                );
-                                return;
-                            }
-                            k += 1;
-                        }
-                    }
-                }
-                if item.board > 0 {
-                    ft = item.board;
-                    if ft == 1 {
-                        snprintf(
-                            &raw mut code as *mut i8,
-                            size_of::<[i8; 128]>(),
-                            c"cripple-%s".as_ptr().cast_mut(),
-                            (*stock).size,
-                        );
-                        snprintf(
-                            &raw mut name as *mut i8,
-                            size_of::<[i8; 160]>(),
-                            c"%s stud, 92 5/8\" precut (cripples)".as_ptr().cast_mut(),
-                            (*stock).size,
-                        );
-                    } else {
-                        snprintf(
-                            &raw mut code as *mut i8,
-                            size_of::<[i8; 128]>(),
-                            c"%s-%s-%d".as_ptr().cast_mut(),
-                            item.code,
-                            (*stock).size,
-                            ft,
-                        );
-                        snprintf(
-                            &raw mut name as *mut i8,
-                            size_of::<[i8; 160]>(),
-                            c"%s %s, %d'".as_ptr().cast_mut(),
-                            stock_label(stock),
-                            item.description,
-                            ft,
-                        );
-                    }
-                    let inches: f64 = if ft == 1 {
-                        92.625f64
-                    } else {
-                        ((ft as f64) * 12.0f64)
-                    };
-                    let r: *mut Json = quantity(
-                        rows,
-                        c"Framing".as_ptr().cast_mut(),
-                        &raw mut code as *mut i8,
-                        &raw mut name as *mut i8,
-                        c"ea".as_ptr().cast_mut(),
-                        len / inches,
-                    );
-                    if !r.is_null() {
-                        let mut note: [i8; 72] = [0; 72];
-                        snprintf(
-                            &raw mut note as *mut i8,
-                            size_of::<[i8; 72]>(),
-                            c"%.0f lf%s".as_ptr().cast_mut(),
-                            (num(r, c"qty".as_ptr().cast_mut()) * inches) / 12.0f64,
-                            if ft == 1 {
-                                c" of cripples".as_ptr().cast_mut()
-                            } else {
-                                c"".as_ptr().cast_mut()
-                            },
-                        );
-                        setstr(r, c"notes".as_ptr().cast_mut(), &raw mut note as *mut i8);
-                        rate(r, board_rate(stock, inches));
-                    }
-                    return;
-                }
-                snprintf(
-                    &raw mut code as *mut i8,
-                    size_of::<[i8; 128]>(),
-                    c"%s-%s-%d".as_ptr().cast_mut(),
-                    item.code,
-                    (*stock).size,
-                    ft,
-                );
-                snprintf(
-                    &raw mut name as *mut i8,
-                    size_of::<[i8; 160]>(),
-                    c"%s %s, %d'".as_ptr().cast_mut(),
-                    stock_label(stock),
-                    item.description,
-                    ft,
-                );
-                if strcmp(item.role, c"roof-beam".as_ptr().cast_mut()) == 0 {
-                    pieces *= fmax(1.0f64, (*m).plies as f64);
-                }
-                rate(
-                    quantity(
-                        rows,
-                        c"Framing".as_ptr().cast_mut(),
-                        &raw mut code as *mut i8,
-                        &raw mut name as *mut i8,
-                        c"ea".as_ptr().cast_mut(),
-                        pieces,
-                    ),
-                    board_rate(stock, (ft as f64) * 12.0f64),
+    let Some((prefix, description, board)) = timber_order(member.role) else {
+        return;
+    };
+    if board < 0 {
+        for k in 0..3 {
+            let inches = 92.625 + f64::from(12 * k);
+            if length <= inches + 0.01 {
+                add(
+                    format!("stud-{size}-pc{}", k + 8),
+                    format!("{size} stud, {} 5/8\" precut", 92 + 12 * k),
+                    1.,
+                    board_rate(nominal, inches),
+                    None,
                 );
                 return;
             }
-            i += 1;
         }
     }
+    if board == 1 {
+        let inches = 92.625;
+        add(
+            format!("cripple-{size}"),
+            format!("{size} stud, 92 5/8\" precut (cripples)"),
+            length / inches,
+            board_rate(nominal, inches),
+            Some((inches, " of cripples")),
+        );
+        return;
+    }
+    let (ft, mut pieces) = if board > 0 {
+        (board, length / (f64::from(board) * 12.))
+    } else {
+        stock_length(length, 8, if nominal != 0 { 20 } else { 48 })
+    };
+    if member.role == c"roof-beam" {
+        pieces *= f64::from(m.plies.max(1))
+    }
+    let inches = f64::from(ft) * 12.;
+    add(
+        format!("{prefix}-{size}-{ft}"),
+        format!("{stock} {description}, {ft}'"),
+        pieces,
+        board_rate(nominal, inches),
+        (board > 0).then_some((inches, "")),
+    );
 }
 
-unsafe fn frame_costs(
-    report: *mut Json,
-    p: *mut Json,
-    level: *mut i8,
+fn floor_totals(rows: &mut PlanEdit<'_>, orders: PlanRef<'_>) -> bool {
+    let mut limited = false;
+    for floor in orders.children() {
+        limited |= floor.count() >= 4096;
+        for entry in floor.children() {
+            let Some(key) = entry.key() else { continue };
+            let qty = ceil(entry.num(c"qty") - 1e-6);
+            let current = rows.view().field(key);
+            if !current.is_null() {
+                let sum = current.num(c"qty") + qty;
+                rows.field(key).set_number(c"qty", sum);
+            } else if rows.view().count() < 4096 {
+                if let Some(mut added) = entry.duplicate() {
+                    added.edit().set_number(c"qty", qty);
+                    rows.replace(key, added);
+                }
+            }
+        }
+    }
+    limited
+}
+
+fn frame_costs(
+    mut report: PlanEdit<'_>,
+    plan: PlanRef<'_>,
+    level: Option<&CStr>,
     by_floor: bool,
-    frame: *mut HouseFrame,
+    f: &FrameParts<'_>,
 ) {
-    let mut f: HouseFrame = (if !frame.is_null() {
-        (*frame)
-    } else {
-        build_frame(p, FRAME_EVERY as u32, false, null_mut::<i8>())
-    });
-    let rows: *mut Json = get(report, c"rows".as_ptr().cast_mut());
-    if f.limited {
-        setbool(report, c"limited".as_ptr().cast_mut(), true);
-    }
-    let orders: *mut Json = (if (by_floor as i32) != 0 && level.is_null() {
-        node(OBJECT)
-    } else {
-        null_mut::<Json>()
-    });
-    {
-        let mut i: i32 = 0;
-        while i < f.n {
-            {
-                let m: *mut Timber = f.items.offset(i as isize);
-                let l: *mut Json = if !(*m).parent.is_null()
-                    && ((*m).group == FRAME_FLOOR || (*m).group == FRAME_CEILING)
-                {
-                    (*m).parent
-                } else {
-                    (*m).level
-                };
-                if level.is_null() || strcmp(id(l), level) == 0 {
-                    takeoff_member(
-                        if !orders.is_null() {
-                            ensure(orders, id(l), OBJECT)
-                        } else {
-                            rows
-                        },
-                        m,
-                    );
-                }
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut k: i32 = 0;
-        while k < count(orders) {
-            {
-                let floor_rows: *mut Json = at(orders, k);
-                if count(floor_rows) >= 4096 {
-                    setbool(report, c"limited".as_ptr().cast_mut(), true);
-                }
-                {
-                    let mut j: i32 = 0;
-                    while j < count(floor_rows) {
-                        {
-                            let entry: *mut Json = at(floor_rows, j);
-                            let qty: f64 = ceil(num(entry, c"qty".as_ptr().cast_mut()) - 1e-06f64);
-                            let line: *mut Json = get(rows, (*entry).key);
-                            if !line.is_null() {
-                                setnum(
-                                    line,
-                                    c"qty".as_ptr().cast_mut(),
-                                    num(line, c"qty".as_ptr().cast_mut()) + qty,
-                                );
-                            } else if count(rows) < 4096 {
-                                setnum(entry, c"qty".as_ptr().cast_mut(), qty);
-                                put(rows, (*entry).key, copy(entry));
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            k += 1;
-        }
-    }
-    drop(orders);
-    let mut floor_sf: f64 = f.subfloor / 144.0f64;
-    let mut roof_sf: f64 = f.sheathing / 144.0f64;
-    if !level.is_null() {
-        floor_sf = {
-            let value = 0.0f64;
-            roof_sf = value;
-            value
-        };
-        let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
+    let split = by_floor && level.is_none();
+    let mut limited = f.limited();
+    let mut rows = report.field(c"rows");
+    let mut orders = split.then(json::Owned::empty_object);
+    for member in f.members() {
+        let floor = if !member.parent.is_null()
+            && matches!(member.timber.group, FRAME_FLOOR | FRAME_CEILING)
         {
-            let mut i: i32 = 0;
-            'cycle4: while i < count(levels) {
-                if (i
-                    < ((size_of::<[HouseFramePart0; 256]>() / size_of::<HouseFramePart0>()) as i32)
-                    && (is(at(levels, i), c"id".as_ptr().cast_mut(), level) as i32) != 0)
-                {
-                    floor_sf = f.areas[i as usize].subfloor / 144.0f64;
-                    roof_sf = f.areas[i as usize].sheathing / 144.0f64;
-                    break 'cycle4;
-                }
-                i += 1;
-            }
+            member.parent
+        } else {
+            member.level
+        };
+        if level.is_some_and(|id| id != floor.id()) {
+            continue;
+        }
+        if let Some(order) = orders.as_mut() {
+            takeoff_member(&mut order.edit().ensure_object(floor.id()), member);
+        } else {
+            takeoff_member(&mut rows, member)
         }
     }
-    {
-        let mut pass: i32 = 0;
-        'cycle5: while pass < 2 {
-            {
-                let area: f64 = if pass != 0 { roof_sf } else { floor_sf };
-                if area <= 1.0f64 {
-                    {
-                        pass += 1;
-                        continue 'cycle5;
-                    }
-                }
-                let mut qty: f64 =
-                    ceil((area * (if pass != 0 { 1.1f64 } else { 1.08f64 })) / 32.0f64);
-                if (pass == 0
-                    && (by_floor as i32) != 0
-                    && level.is_null()
-                    && count(get(p, c"levels".as_ptr().cast_mut()))
-                        <= ((size_of::<[HouseFramePart0; 256]>() / size_of::<HouseFramePart0>())
-                            as i32))
-                {
-                    qty = 0.0f64;
-                    {
-                        let mut k: i32 = 0;
-                        while (k
-                            < ((size_of::<[HouseFramePart0; 256]>() / size_of::<HouseFramePart0>())
-                                as i32))
-                        {
-                            if f.areas[k as usize].subfloor > 144.0f64 {
-                                qty += ceil(
-                                    ((f.areas[k as usize].subfloor / 144.0f64) * 1.08f64) / 32.0f64,
-                                );
-                            }
-                            k += 1;
-                        }
-                    }
-                }
-                let r: *mut Json = quantity(
-                    rows,
-                    if pass != 0 {
-                        c"Roofing".as_ptr().cast_mut()
-                    } else {
-                        c"Subfloor".as_ptr().cast_mut()
-                    },
-                    if pass != 0 {
-                        c"roof-sheathing-osb-7-16".as_ptr().cast_mut()
-                    } else {
-                        c"subfloor-osb-3-4".as_ptr().cast_mut()
-                    },
-                    if pass != 0 {
-                        c"7/16\" OSB roof sheathing, 4x8 sheet".as_ptr().cast_mut()
-                    } else {
-                        c"3/4\" T&G OSB subfloor, 4x8 sheet".as_ptr().cast_mut()
-                    },
-                    c"ea".as_ptr().cast_mut(),
-                    qty,
-                );
-                if !r.is_null() {
-                    let mut label: [i8; 48] = [0; 48];
-                    snprintf(
-                        &raw mut label as *mut i8,
-                        size_of::<[i8; 48]>(),
-                        c"%.0f sf".as_ptr().cast_mut(),
-                        area,
-                    );
-                    setstr(r, c"notes".as_ptr().cast_mut(), &raw mut label as *mut i8);
-                    rate(r, (if pass != 0 { 16 } else { 38 }) as f64);
-                }
-            }
-            pass += 1;
+    if let Some(orders) = orders {
+        limited |= floor_totals(&mut rows, orders.view())
+    }
+    let levels = plan.field(c"levels");
+    let areas = if let Some(id) = level {
+        levels
+            .children()
+            .zip(f.areas())
+            .find_map(|(l, &area)| l.is(c"id", id).then_some(area))
+            .unwrap_or_default()
+    } else {
+        f.total()
+    };
+    for (roof, area) in [
+        (false, areas.subfloor / 144.),
+        (true, areas.sheathing / 144.),
+    ] {
+        if area <= 1. {
+            continue;
+        }
+        let qty = if !roof && split && levels.count() <= f.areas().len() as i32 {
+            f.areas()
+                .iter()
+                .filter(|floor| floor.subfloor > 144.)
+                .map(|floor| ceil((floor.subfloor / 144.) * 1.08 / 32.))
+                .sum()
+        } else {
+            ceil((area * if roof { 1.1 } else { 1.08 }) / 32.)
+        };
+        let (category, code, name, price) = if roof {
+            (
+                c"Roofing",
+                c"roof-sheathing-osb-7-16",
+                c"7/16\" OSB roof sheathing, 4x8 sheet",
+                16.,
+            )
+        } else {
+            (
+                c"Subfloor",
+                c"subfloor-osb-3-4",
+                c"3/4\" T&G OSB subfloor, 4x8 sheet",
+                38.,
+            )
+        };
+        if let Some(mut row) = add_quantity(&mut rows, category, code, name, c"ea", qty) {
+            row.set_text(c"notes", &CString::new(format!("{area:.0} sf")).unwrap());
+            row.set_number(c"unitCost", price);
         }
     }
-    if frame.is_null() {
-        free_frame(&raw mut f);
+    if limited {
+        report.set_flag(c"limited", true)
     }
 }
 
@@ -6935,22 +6590,15 @@ unsafe fn opening_frame_costs(report: *mut Json, plan0: *mut Json, work: *mut Js
                 if pass != 0 {
                     unset(local, c"openings".as_ptr().cast_mut());
                 }
-                let mut frame: HouseFrame =
-                    build_frame(local, FRAME_WALL as u32, false, null_mut::<i8>());
-                if frame.limited {
-                    setbool(report, c"limited".as_ptr().cast_mut(), true);
+                let frame =
+                    FrameParts::build(PlanRef::from_raw(local), FRAME_WALL as u32, false, None);
+                if frame.limited() {
+                    setbool(report, c"limited".as_ptr().cast_mut(), true)
                 }
-                {
-                    let mut i: i32 = 0;
-                    while i < frame.n {
-                        takeoff_member(
-                            if pass != 0 { before } else { with },
-                            frame.items.offset(i as isize),
-                        );
-                        i += 1;
-                    }
+                let mut target = PlanEdit::from_raw(if pass != 0 { before } else { with });
+                for member in frame.members() {
+                    takeoff_member(&mut target, member)
                 }
-                free_frame(&raw mut frame);
             }
             pass += 1;
         }
@@ -7002,7 +6650,7 @@ unsafe fn calculate(
     level: *mut i8,
     scope: *mut Json,
     details: *mut CostDetails,
-    frame: *mut HouseFrame,
+    frame: Option<&FrameParts<'_>>,
     catalog: bool,
 ) -> *mut Json {
     let report: *mut Json = node(OBJECT);
@@ -7365,7 +7013,25 @@ unsafe fn calculate(
     }
     other_lines(work, rows, level);
     electrical_costs(work, level, report);
-    frame_costs(report, work, level, scope.is_null(), frame);
+    {
+        let drawing = PlanRef::from_raw(work);
+        let generated;
+        let frame = match frame {
+            Some(frame) => frame,
+            None => {
+                generated = FrameParts::build(drawing, FRAME_EVERY as u32, false, None);
+                &generated
+            }
+        };
+        let level = (!level.is_null()).then(|| CStr::from_ptr(level));
+        frame_costs(
+            PlanEdit::from_raw(report),
+            drawing,
+            level,
+            scope.is_null(),
+            frame,
+        );
+    }
     if is(
         scope,
         c"kind".as_ptr().cast_mut(),
@@ -7590,7 +7256,7 @@ pub unsafe extern "C" fn estimate(p: *mut Json, level: *mut i8) -> *mut Json {
         level,
         null_mut::<Json>(),
         null_mut::<CostDetails>(),
-        null_mut::<HouseFrame>(),
+        None,
         false,
     );
 }
@@ -7602,7 +7268,7 @@ pub unsafe extern "C" fn catalog_estimate(p: *mut Json) -> *mut Json {
         null_mut::<i8>(),
         null_mut::<Json>(),
         null_mut::<CostDetails>(),
-        null_mut::<HouseFrame>(),
+        None,
         true,
     );
 }
@@ -7809,7 +7475,7 @@ unsafe fn apply_order(p: *mut Json, r: *mut Json, part: *mut Json) {
     line_amounts(r);
 }
 
-unsafe fn floor_orders(p: *mut Json, report: *mut Json, frame: *mut HouseFrame) -> *mut Json {
+unsafe fn floor_orders(p: *mut Json, report: *mut Json, frame: &FrameParts<'_>) -> *mut Json {
     let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
     let out: *mut Json = node(OBJECT);
     let rows: *mut Json = get(report, c"rows".as_ptr().cast_mut());
@@ -7824,7 +7490,7 @@ unsafe fn floor_orders(p: *mut Json, report: *mut Json, frame: *mut HouseFrame) 
                     id(l),
                     null_mut::<Json>(),
                     null_mut::<CostDetails>(),
-                    frame,
+                    Some(frame),
                     false,
                 );
                 let lines: *mut Json = get(part, c"rows".as_ptr().cast_mut());
@@ -8028,10 +7694,8 @@ unsafe fn build_list(p: *mut Json, source: *mut Json, sum: bool) -> *mut Json {
         ..Default::default()
     };
     let split_floors: bool = !selected && count(levels) > 1;
-    let mut frame: HouseFrame = zeroed::<HouseFrame>();
-    if split_floors {
-        frame = build_frame(p, FRAME_EVERY as u32, false, null_mut::<i8>());
-    }
+    let frame = split_floors
+        .then(|| FrameParts::build(PlanRef::from_raw(p), FRAME_EVERY as u32, false, None));
     let all: *mut Json = calculate(
         p,
         (if (room as i32) != 0 {
@@ -8049,22 +7713,13 @@ unsafe fn build_list(p: *mut Json, source: *mut Json, sum: bool) -> *mut Json {
         } else {
             (&raw mut detail)
         }),
-        (if (split_floors as i32) != 0 {
-            (&raw mut frame)
-        } else {
-            null_mut::<HouseFrame>()
-        }),
+        frame.as_ref(),
         false,
     );
     let rows: *mut Json = get(all, c"rows".as_ptr().cast_mut());
-    let shares: *mut Json = (if (split_floors as i32) != 0 {
-        floor_orders(p, all, &raw mut frame)
-    } else {
-        null_mut::<Json>()
-    });
-    if split_floors {
-        free_frame(&raw mut frame);
-    }
+    let shares = frame
+        .as_ref()
+        .map_or(null_mut(), |f| floor_orders(p, all, f));
     if detail.limited {
         setbool(all, c"limited".as_ptr().cast_mut(), true);
     }
@@ -8541,6 +8196,24 @@ mod amount_tests {
 #[cfg(test)]
 mod order_tests {
     use super::*;
+
+    #[test]
+    fn framing_prices_preserve_stock_boundaries_and_truss_codes() {
+        assert_eq!(stock_length(192.01, 8, 20), (16, 1.));
+        assert_eq!(stock_length(192.02, 8, 20), (18, 1.));
+        assert_eq!(stock_length(240.02, 8, 20), (10, 2.));
+        assert_eq!(stock_length(240.04, 8, 20), (12, 2.));
+        assert_eq!(board_rate(4, 144.), 9.2);
+        assert_eq!(board_rate(0, 120.), 34.);
+        assert_eq!(truss_code(c"TR  # 1-2").as_c_str(), c"truss-tr-1-2");
+        assert_eq!(truss_code(c"-??").as_c_str(), c"truss-");
+        assert_eq!(
+            truss_code(&CString::new("X".repeat(400)).unwrap())
+                .to_bytes()
+                .len(),
+            127
+        );
+    }
 
     struct Tree(*mut Json);
 

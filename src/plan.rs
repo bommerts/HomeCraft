@@ -9956,28 +9956,30 @@ unsafe fn note_clear(d: *mut Draw, box_: FrameLabelBox) -> bool {
     label_clear(obstacles, budget, box_)
 }
 
-unsafe fn member_label(d: *mut Draw, m: *mut Timber) {
-    let a: V = v((*m).a.x, (*m).a.z);
-    let b: V = v((*m).b.x, (*m).b.z);
+unsafe fn member_label(d: *mut Draw, member: BuiltMember<'_>) {
+    let m = member.timber;
+    let label = fixed_cstr(&m.label);
+    let a: V = v(m.a.x, m.a.z);
+    let b: V = v(m.b.x, m.b.z);
     let angle: f64 = upright_angle(sub(b, a));
     let axis: V = rotate(v(1.0f64, 0.0f64), angle);
     let mut at0: V = mul(add(a, b), 0.5f64);
     let size: i32 = px(clamp(4.5f64 * tool_zoom(), 9.0f64, 32.0f64));
     let height: f64 = (size as f64) / tool_zoom();
-    let mut half: f64 = (*m).width * 0.5f64;
-    if !(*m).parent.is_null() && strcmp((*m).role, c"header".as_ptr().cast_mut()) == 0 {
+    let mut half: f64 = m.width * 0.5f64;
+    if !member.parent.is_null() && member.role == c"header" {
         at0 = closest(
             at0,
-            pt((*m).parent, c"a".as_ptr().cast_mut()),
-            pt((*m).parent, c"b".as_ptr().cast_mut()),
+            member.parent.field(c"a").xy(),
+            member.parent.field(c"b").xy(),
         );
-        half = num((*m).parent, c"thickness".as_ptr().cast_mut()) * 0.5f64;
+        half = member.parent.num(c"thickness") * 0.5f64;
     }
     let delta: V = mul(perp(axis), half + 1.5f64 + height * 0.65f64);
     let mut box_: FrameLabelBox = FrameLabelBox {
         center: sub(at0, delta),
         axis: axis,
-        half_width: (strlen(&raw mut (*m).label as *mut i8) as f64) * height * 0.28f64 + 1.5f64,
+        half_width: (label.to_bytes().len() as f64) * height * 0.28f64 + 1.5f64,
         half_height: height * 0.68f64 + 1.5f64,
         wall: false,
     };
@@ -9991,7 +9993,7 @@ unsafe fn member_label(d: *mut Draw, m: *mut Timber) {
     styled_caption(
         d,
         center,
-        &raw mut (*m).label as *mut i8,
+        label.as_ptr().cast_mut(),
         size,
         rgb(6044188u32),
         angle,
@@ -10009,113 +10011,94 @@ unsafe fn framing_plan(d: *mut Draw) {
         || (labels as i32) != 0
         || count(get(p, c"framingMembers".as_ptr().cast_mut())) != 0
     {
-        let mut f: HouseFrame = build_frame(p, FRAME_EVERY as u32, false, level_id());
-        let mut current: Timber = Timber::default();
-        let active: bool = !app().preview_member.get().is_null()
-            && (selected(app().preview_member.get()) as i32) != 0
-            && (read_timber(p, app().preview_member.get(), &raw mut current) as i32) != 0;
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < f.n {
+        let plan = PlanRef::from_raw(p);
+        let f = FrameParts::for_level(plan, level_id());
+        let preview = app().preview_member.get();
+        let current = if !preview.is_null() && selected(preview) {
+            FrameMember::read(plan, PlanRef::from_raw(preview))
+        } else {
+            None
+        };
+        for member in f.members() {
+            let m = member.timber;
+            let live = member.source.is_null()
+                && current.as_ref().is_some_and(|item| member.matches(item));
+            if (*d).dc.is_null() && member.source.is_null() && !live {
+                continue;
+            }
+            if !member.on_plan() || !member.visible(plan, true) {
+                continue;
+            }
+            if !member.source.field(c"a").is_null() && (*d).dc.is_null() {
+                continue;
+            }
+            owner_layer(
+                d,
+                if (live as i32) != 0 {
+                    app().preview_member.get()
+                } else {
+                    m.source
+                },
+                if !m.source.is_null() {
+                    null_mut::<i8>()
+                } else {
+                    c"framing".as_ptr().cast_mut()
+                },
+            );
+            if !(*d).writer.is_null() && m.source.is_null() {
+                dxf_layer((*d).writer, c"framing".as_ptr().cast_mut(), false);
+            }
+            let outline = TimberOutline::project(m);
+            let q = outline.points();
+            let n = q.len();
+            if n < 3 {
                 {
-                    let mut m: Timber = *f.items.offset(i as isize);
-                    let live: bool = (active as i32) != 0
-                        && m.source.is_null()
-                        && (timber_matches(&raw mut m, &raw mut current) as i32) != 0;
-                    if (*d).dc.is_null() && m.source.is_null() && !live {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    if !frame_plan_member(&raw mut m) || !frame_visible(p, &raw mut m, true) {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    if !m.source.is_null()
-                        && !get(m.source, c"a".as_ptr().cast_mut()).is_null()
-                        && (*d).dc.is_null()
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    owner_layer(
-                        d,
-                        if (live as i32) != 0 {
-                            app().preview_member.get()
-                        } else {
-                            m.source
-                        },
-                        if !m.source.is_null() {
-                            null_mut::<i8>()
-                        } else {
-                            c"framing".as_ptr().cast_mut()
-                        },
-                    );
-                    if !(*d).writer.is_null() && m.source.is_null() {
-                        dxf_layer((*d).writer, c"framing".as_ptr().cast_mut(), false);
-                    }
-                    let outline = TimberOutline::project(&m);
-                    let q = outline.points();
-                    let n = q.len();
-                    if n < 3 {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    let header: bool = strcmp(m.role, c"header".as_ptr().cast_mut()) == 0;
-                    let stud: bool =
-                        m.group == FRAME_WALL && fabs(m.b.y - m.a.y) > 1.0f64 && !m.plumb;
-                    let ink: u32 = rgb((if (header as i32) != 0 || (stud as i32) != 0 {
-                        7226144
-                    } else {
-                        (if m.group == FRAME_ROOF {
-                            9065776
-                        } else {
-                            10118452
-                        })
-                    }) as u32);
-                    if !(*d).dc.is_null()
-                        && !(*d).selected
-                        && ((header as i32) != 0
-                            || strcmp(m.role, c"ceiling-joist".as_ptr().cast_mut()) == 0)
-                    {
-                        for (&a, &b) in q.iter().zip(q.iter().cycle().skip(1)) {
-                            dashed(d, a, b, ink)
-                        }
-                    } else {
-                        path(
-                            d,
-                            q,
-                            true,
-                            ink,
-                            if ((*d).selected as i32) != 0 {
-                                rgb(11784191u32)
-                            } else {
-                                (if (stud as i32) != 0 {
-                                    rgb(16052976u32)
-                                } else {
-                                    (if !(*d).dc.is_null() {
-                                        4294967295u32
-                                    } else {
-                                        ink
-                                    })
-                                })
-                            },
-                            1,
-                        );
-                    }
-                    if (stud as i32) != 0 && n == 4 && tool_zoom() * m.width > 2.5f64 {
-                        segment(d, q[0], q[2], ink, 1);
-                        segment(d, q[1], q[3], ink, 1);
-                    }
+                    continue;
                 }
-                i += 1;
+            }
+            let header: bool = member.role == c"header";
+            let stud: bool = m.group == FRAME_WALL && fabs(m.b.y - m.a.y) > 1.0f64 && !m.plumb;
+            let ink: u32 = rgb((if (header as i32) != 0 || (stud as i32) != 0 {
+                7226144
+            } else {
+                (if m.group == FRAME_ROOF {
+                    9065776
+                } else {
+                    10118452
+                })
+            }) as u32);
+            if !(*d).dc.is_null()
+                && !(*d).selected
+                && ((header as i32) != 0 || member.role == c"ceiling-joist")
+            {
+                for (&a, &b) in q.iter().zip(q.iter().cycle().skip(1)) {
+                    dashed(d, a, b, ink)
+                }
+            } else {
+                path(
+                    d,
+                    q,
+                    true,
+                    ink,
+                    if ((*d).selected as i32) != 0 {
+                        rgb(11784191u32)
+                    } else {
+                        (if (stud as i32) != 0 {
+                            rgb(16052976u32)
+                        } else {
+                            (if !(*d).dc.is_null() {
+                                4294967295u32
+                            } else {
+                                ink
+                            })
+                        })
+                    },
+                    1,
+                );
+            }
+            if (stud as i32) != 0 && n == 4 && tool_zoom() * m.width > 2.5f64 {
+                segment(d, q[0], q[2], ink, 1);
+                segment(d, q[1], q[3], ink, 1);
             }
         }
         owner(d, null_mut::<Json>());
@@ -10126,31 +10109,18 @@ unsafe fn framing_plan(d: *mut Draw) {
             if !(*d).writer.is_null() {
                 dxf_layer((*d).writer, c"framing-labels".as_ptr().cast_mut(), false);
             }
-            {
-                let mut i: i32 = 0;
-                while i < f.n {
-                    {
-                        let m: *mut Timber = f.items.offset(i as isize);
-                        if (((*m).label[0] as i32) != 0
-                            && (*m).span <= 0.0f64
-                            && (frame_plan_member(m) as i32) != 0)
-                        {
-                            member_label(d, m);
-                        }
-                    }
-                    i += 1;
+            for member in f.members() {
+                let m = member.timber;
+                if m.label[0] != 0 && m.span <= 0. && member.on_plan() {
+                    member_label(d, member)
                 }
             }
-            // SAFETY: the frame owns these notes and their regions until
-            // free_frame below. Drawing only changes the obstacle collection.
-            let notes = raw_slice(f.notes, f.count);
             for roof in [true, false] {
-                for note in notes {
+                for (note, ring) in f.notes() {
                     if (note.group == FRAME_ROOF) != roof {
                         continue;
                     }
                     let arm = mul(note.u, note.length * 0.5);
-                    let ring = raw_slice(note.region, note.points);
                     let (obstacles, budget) = (*d).obstacle_budget();
                     let (pos, boxes) = frame_position(note, ring, obstacles, tool_zoom(), budget);
                     (*d).add_obstacle(boxes[0]);
@@ -10165,7 +10135,6 @@ unsafe fn framing_plan(d: *mut Draw) {
                 }
             }
         }
-        free_frame(&raw mut f);
     }
     {
         let mut j: i32 = 0;

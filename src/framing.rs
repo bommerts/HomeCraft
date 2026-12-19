@@ -387,94 +387,259 @@ pub unsafe extern "C" fn timber_length(m: *mut Timber) -> f64 {
     unsafe { m.as_ref() }.map_or(0., member_length)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn frame_add(f: *mut HouseFrame, mut m: Timber) -> bool {
-    if ((*f).limited as i32) != 0 || (*f).n >= 65536 {
-        (*f).limited = true;
-        return false;
-    }
-    let length0 = member_length(&m);
-    if (!(fpclassify(2, 1, -1i32, -2i32, 0, (length0 + m.width + m.depth) as f64) <= 0)
-        || length0 < 0.01f64
-        || m.depth <= 0.0f64
-        || m.width <= 0.0f64
-        || m.level.is_null())
+const MAX_MEMBERS: i32 = 65_536;
+const MAX_NOTES: i32 = 4_096;
+const MAX_NOTE_POINTS: i32 = 65_536;
+
+fn checked_timber(mut m: Timber) -> Option<Timber> {
+    let length = member_length(&m);
+    if !(length + m.width + m.depth).is_finite()
+        || length < 0.01
+        || m.depth <= 0.
+        || m.width <= 0.
+        || m.level.is_null()
     {
-        return false;
+        return None;
     }
-    if (*f).cap == (*f).n {
-        (*f).cap = if (*f).cap != 0 { (2 * (*f).cap) } else { 256 };
-        (*f).items = (resize(
-            (*f).items as *mut c_void,
-            (size_of::<Timber>() * ((*f).cap as usize)),
-        ) as *mut Timber);
+    if dot3(m.axis, m.axis) < 0.01 {
+        m.axis = vertical_axis();
     }
-    if dot3(m.axis, m.axis) < 0.01f64 {
-        m.axis = V3 {
-            x: 0.0f64,
-            y: 1.0f64,
-            z: 0.0f64,
-        };
-    }
-    (*(*f).items.offset({
-        let old = (*f).n;
-        (*f).n += 1;
-        old
-    } as isize)) = m;
-    return true;
+    Some(m)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn frame_note(f: *mut HouseFrame, mut note: FrameNote, region: *mut Json) {
-    if (*f).count >= 4096 {
-        (*f).limited = true;
-        return;
+fn note_region(ring: PlanRef<'_>, total: i32) -> Vec<V> {
+    if (3..=2048).contains(&ring.count()) && (0..=MAX_NOTE_POINTS - ring.count()).contains(&total) {
+        ring.children().map(|point| point.xy()).collect()
+    } else {
+        Vec::new()
     }
-    if (*f).count == (*f).capacity {
-        (*f).capacity = if (*f).capacity != 0 {
-            (2 * (*f).capacity)
-        } else {
-            16
+}
+
+struct FrameCaption {
+    note: FrameNote,
+    outline: Vec<V>,
+}
+
+/// Generation borrows a single output buffer. No array addresses survive
+/// a push, and trimming a note also drops its outline.
+#[derive(Default)]
+pub(crate) struct FrameDraft {
+    items: Vec<Timber>,
+    notes: Vec<FrameCaption>,
+    prior_notes: usize,
+    note_points: i32,
+    pub(crate) limited: bool,
+    pub(crate) subfloor: f64,
+    pub(crate) sheathing: f64,
+}
+
+impl FrameDraft {
+    pub(crate) fn len(&self) -> i32 {
+        self.items.len() as i32
+    }
+    pub(crate) fn timbers(&self) -> &[Timber] {
+        &self.items
+    }
+    pub(crate) fn add(&mut self, m: Timber) -> bool {
+        if self.limited || self.len() >= MAX_MEMBERS {
+            self.limited = true;
+            return false;
+        }
+        let Some(m) = checked_timber(m) else {
+            return false;
         };
-        (*f).notes = (resize(
-            (*f).notes as *mut c_void,
-            (size_of::<FrameNote>() * ((*f).capacity as usize)),
-        ) as *mut FrameNote);
+        self.items.push(m);
+        true
     }
-    if count(region) >= 3 && count(region) <= 2048 && (*f).note_points + count(region) <= 65536 {
-        note.points = count(region);
-        note.region = (resize(
-            null_mut::<c_void>(),
-            ((note.points as usize) * size_of::<V>()),
-        ) as *mut V);
+
+    pub(crate) fn note_points(&mut self, note: FrameNote, ring: &[V]) {
+        let outline = if (3..=2048).contains(&ring.len())
+            && self.note_points <= MAX_NOTE_POINTS - ring.len() as i32
         {
-            let mut i: i32 = 0;
-            while i < count(region) {
-                (*note.region.offset(i as isize)) = xy(at(region, i));
-                i += 1;
+            ring.to_vec()
+        } else {
+            Vec::new()
+        };
+        self.add_note(note, outline);
+    }
+
+    pub(crate) fn note(&mut self, note: FrameNote, ring: PlanRef<'_>) {
+        self.add_note(note, note_region(ring, self.note_points));
+    }
+
+    fn add_note(&mut self, mut note: FrameNote, outline: Vec<V>) {
+        if self.prior_notes + self.notes.len() >= MAX_NOTES as usize {
+            self.limited = true;
+            return;
+        }
+        note.region = null_mut();
+        note.points = outline.len() as i32;
+        self.note_points += note.points;
+        self.notes.push(FrameCaption { note, outline });
+    }
+
+    /// # Safety
+    /// The input is an exclusive native frame with its initialized prefixes
+    /// and CRT allocations intact. Native callers retain the old note regions.
+    pub(crate) unsafe fn extend_native(raw: *mut HouseFrame, generate: impl FnOnce(&mut Self)) {
+        let Some(out) = (unsafe { raw.as_mut() }) else {
+            return;
+        };
+        if !(0..=MAX_MEMBERS).contains(&out.n)
+            || out.n > out.cap
+            || (out.cap > 0 && out.items.is_null())
+            || !(0..=MAX_NOTES).contains(&out.count)
+            || out.count > out.capacity
+            || (out.capacity > 0 && out.notes.is_null())
+            || !(0..=MAX_NOTE_POINTS).contains(&out.note_points)
+        {
+            out.limited = true;
+            return;
+        }
+        let mut draft = Self {
+            prior_notes: out.count as usize,
+            note_points: out.note_points,
+            limited: out.limited,
+            subfloor: out.subfloor,
+            sheathing: out.sheathing,
+            ..Self::default()
+        };
+        // Blocking can refer to members already present in the C frame.
+        // The copy ends the array borrow before any CRT allocation can move.
+        if out.n > 0 {
+            draft.items.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(out.items, out.n as usize)
+            });
+        }
+        generate(&mut draft);
+        unsafe { draft.transfer(out) }
+    }
+
+    /// # Safety
+    /// The destination has the valid native prefix used to seed this draft,
+    /// or is empty for a complete frame.
+    unsafe fn transfer(self, out: &mut HouseFrame) {
+        out.subfloor = self.subfloor;
+        out.sheathing = self.sheathing;
+        out.limited = self.limited;
+        for m in self.items.into_iter().skip(out.n as usize) {
+            if !unsafe {
+                json::crt_append(
+                    &mut out.items,
+                    &mut out.n,
+                    &mut out.cap,
+                    m,
+                    256,
+                    MAX_MEMBERS,
+                )
+            } {
+                out.limited = true;
+                break;
             }
         }
-        (*f).note_points += note.points;
+        for FrameCaption { mut note, outline } in self.notes {
+            note.region = json::crt_copy(&outline);
+            if !unsafe {
+                json::crt_append(
+                    &mut out.notes,
+                    &mut out.count,
+                    &mut out.capacity,
+                    note,
+                    16,
+                    MAX_NOTES,
+                )
+            } {
+                unsafe { free(note.region.cast()) };
+                out.limited = true;
+                break;
+            }
+        }
+        out.note_points = self.note_points;
     }
-    (*(*f).notes.offset({
-        let old = (*f).count;
-        (*f).count += 1;
-        old
-    } as isize)) = note;
 }
 
+/// # Safety
+/// The native frame uniquely owns its CRT arrays. The member's linked
+/// rows and strings must remain readable for the lifetime of the frame.
+#[no_mangle]
+pub unsafe extern "C" fn frame_add(f: *mut HouseFrame, m: Timber) -> bool {
+    let Some(f) = (unsafe { f.as_mut() }) else {
+        return false;
+    };
+    if f.limited || f.n >= MAX_MEMBERS {
+        f.limited = true;
+        return false;
+    }
+    let Some(m) = checked_timber(m) else {
+        return false;
+    };
+    let added =
+        unsafe { json::crt_append(&mut f.items, &mut f.n, &mut f.cap, m, 256, MAX_MEMBERS) };
+    f.limited = !added;
+    added
+}
+
+/// # Safety
+/// The frame exclusively owns its arrays. The optional ring is readable.
+/// With no copied ring, an accepted note transfers any CRT region it owns.
+#[no_mangle]
+pub unsafe extern "C" fn frame_note(f: *mut HouseFrame, mut note: FrameNote, region: *mut Json) {
+    let Some(f) = (unsafe { f.as_mut() }) else {
+        return;
+    };
+    if f.count >= MAX_NOTES {
+        f.limited = true;
+        return;
+    }
+    let outline = note_region(unsafe { PlanRef::from_raw(region) }, f.note_points);
+    if !outline.is_empty() {
+        note.points = outline.len() as i32;
+        note.region = json::crt_copy(&outline);
+    }
+    if unsafe {
+        json::crt_append(
+            &mut f.notes,
+            &mut f.count,
+            &mut f.capacity,
+            note,
+            16,
+            MAX_NOTES,
+        )
+    } {
+        f.note_points += outline.len() as i32;
+    } else {
+        if !outline.is_empty() {
+            unsafe { free(note.region.cast()) }
+        }
+        f.limited = true;
+    }
+}
+
+fn empty_frame() -> HouseFrame {
+    // SAFETY: the native layout contains only numbers, booleans and
+    // nullable pointers. All zeroes is the ABI's empty value.
+    unsafe { zeroed() }
+}
+
+/// # Safety
+/// The frame still owns the distinct CRT allocations returned by the
+/// native frame API. No other caller may be using them.
 #[no_mangle]
 pub unsafe extern "C" fn free_frame(f: *mut HouseFrame) {
-    free((*f).items as *mut c_void);
-    {
-        let mut i: i32 = 0;
-        while i < (*f).count {
-            free((*(*f).notes.offset(i as isize)).region as *mut c_void);
-            i += 1;
+    let Some(out) = (unsafe { f.as_mut() }) else {
+        return;
+    };
+    let f = std::mem::replace(out, empty_frame());
+    if !f.notes.is_null() && f.count > 0 && f.count <= f.capacity {
+        // SAFETY: the count covers the initialized prefix only.
+        for note in unsafe { std::slice::from_raw_parts(f.notes, f.count as usize) } {
+            unsafe { free(note.region.cast()) }
         }
     }
-    free((*f).notes as *mut c_void);
-    (*f) = zeroed::<HouseFrame>();
+    unsafe {
+        free(f.notes.cast());
+        free(f.items.cast());
+    }
 }
 
 fn geometry_point(g: PlanRef<'_>, index: i32) -> V3 {
@@ -1031,6 +1196,151 @@ pub unsafe extern "C" fn frame_transfer(p: *mut Json, from: *mut Json, to: *mut 
     }
 }
 
+/// Generated geometry and labels borrow the source drawing. All member
+/// slots and note outlines are Rust allocations until an explicit ABI export.
+pub(crate) struct FrameParts<'a> {
+    _plan: PlanRef<'a>,
+    draft: FrameDraft,
+    areas: [HouseFramePart0; 256],
+}
+
+fn live_in_plan(plan: PlanRef<'_>, group: i32, parent: PlanRef<'_>) -> bool {
+    parent.is_null() || (automatic_frame(plan, group) && !retained_frame(plan, group, parent))
+}
+
+impl<'a> FrameParts<'a> {
+    /// # Safety
+    /// The build requirements apply. The optional level ID must be terminated.
+    pub(crate) unsafe fn for_level(plan: PlanRef<'a>, level: *mut i8) -> Self {
+        let name = (!level.is_null()).then(|| unsafe { CStr::from_ptr(level) });
+        unsafe { Self::build(plan, FRAME_EVERY as u32, false, name) }
+    }
+
+    pub(crate) fn timbers(&self) -> &[Timber] {
+        self.draft.timbers()
+    }
+    pub(crate) fn notes(&self) -> impl Iterator<Item = (&FrameNote, &[V])> {
+        self.draft
+            .notes
+            .iter()
+            .map(|caption| (&caption.note, caption.outline.as_slice()))
+    }
+    pub(crate) fn limited(&self) -> bool {
+        self.draft.limited
+    }
+    pub(crate) fn areas(&self) -> &[HouseFramePart0] {
+        &self.areas
+    }
+    pub(crate) fn total(&self) -> HouseFramePart0 {
+        HouseFramePart0 {
+            subfloor: self.draft.subfloor,
+            sheathing: self.draft.sheathing,
+        }
+    }
+
+    /// # Safety
+    /// Native assembly routines require the current drawing context. The
+    /// plan, its linked rows and the catalog must remain stable throughout.
+    pub(crate) unsafe fn build(
+        plan: PlanRef<'a>,
+        mask: u32,
+        derived: bool,
+        level: Option<&CStr>,
+    ) -> Self {
+        let mut f = FrameDraft::default();
+        let mut areas = [HouseFramePart0::default(); 256];
+        let p = plan.as_ptr().cast_mut();
+        let levels = plan.field(c"levels");
+        for (index, l) in levels.children().enumerate() {
+            if let Some(wanted) = level {
+                let below = levels.at(index as i32 - 1);
+                if l.id() != wanted && (below.is_null() || below.id() != wanted) {
+                    continue;
+                }
+            }
+            let mut faces = DetectedFaces::new(plan, l.id());
+            if faces.limited() {
+                f.limited = true;
+                break;
+            }
+            let top = f.sheathing;
+            let base = f.subfloor;
+            // SAFETY: the faces and plan outlive the synchronous generator.
+            // It retains only links into the plan or static stock tables.
+            unsafe {
+                generate_auto_frame(
+                    &mut f,
+                    p,
+                    l.as_ptr().cast_mut(),
+                    faces.as_ptr_for_read(),
+                    index as i32,
+                    mask,
+                )
+            }
+            if let Some(area) = areas.get_mut(index) {
+                area.subfloor = f.subfloor - base;
+                area.sheathing = f.sheathing - top;
+            }
+            if f.limited {
+                break;
+            }
+        }
+        if !derived {
+            f.items.retain(|m| {
+                // SAFETY: generated owners are null or live rows of plan.
+                live_in_plan(plan, m.group, unsafe { PlanRef::from_raw(m.parent) })
+            });
+            for item in plan.field(c"framingMembers").children() {
+                let Some(member) = FrameMember::read(plan, item) else {
+                    continue;
+                };
+                let group = member.geometry.group;
+                if mask & group as u32 == 0
+                    || !member.parent.is_null() && live_in_plan(plan, group, member.parent)
+                {
+                    continue;
+                }
+                let mut m = member.native();
+                if member.parent.is_null() {
+                    // SAFETY: only the local copy is adjusted for the drawing.
+                    unsafe { drawn_timber(p, &raw mut m, item.as_ptr().cast_mut()) }
+                }
+                f.add(m);
+            }
+            for l in levels.children() {
+                if level.is_none_or(|wanted| wanted == l.id()) {
+                    unsafe { generate_manual_frame(&mut f, p, l.as_ptr().cast_mut()) }
+                }
+            }
+        }
+        let keep = |group: i32, l: *mut Json| {
+            // SAFETY: levels are borrowed from the same plan as the owners.
+            mask & group as u32 != 0
+                && level.is_none_or(|wanted| unsafe { PlanRef::from_raw(l) }.id() == wanted)
+        };
+        f.items.retain(|m| keep(m.group, m.level));
+        f.notes
+            .retain(|caption| keep(caption.note.group, caption.note.level));
+        Self {
+            _plan: plan,
+            draft: f,
+            areas,
+        }
+    }
+
+    fn into_raw(self) -> HouseFrame {
+        let mut out = empty_frame();
+        out.areas = self.areas;
+        // SAFETY: fresh zeroed allocation descriptors. Ownership of the
+        // result passes to the caller, who releases it with free_frame.
+        unsafe { self.draft.transfer(&mut out) };
+        out
+    }
+}
+
+/// # Safety
+/// Supply the current readable drawing and a null or terminated level ID.
+/// Keep the drawing alive while using any member links in the result.
 #[no_mangle]
 pub unsafe extern "C" fn build_frame(
     p: *mut Json,
@@ -1038,148 +1348,8 @@ pub unsafe extern "C" fn build_frame(
     derived: bool,
     level: *mut i8,
 ) -> HouseFrame {
-    let mut f: HouseFrame = zeroed::<HouseFrame>();
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(levels) {
-            {
-                let l: *mut Json = at(levels, i);
-                let below: *mut Json = at(levels, i - 1);
-                if !level.is_null()
-                    && !(strcmp(id(l), level) == 0)
-                    && (below.is_null() || !(strcmp(id(below), level) == 0))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut faces: Faces = detect(p, id(l));
-                if faces.limited {
-                    f.limited = true;
-                } else {
-                    let top: f64 = f.sheathing;
-                    let base: f64 = f.subfloor;
-                    auto_frame(&raw mut f, p, l, &raw mut faces, i, mask);
-                    if (i
-                        < ((size_of::<[HouseFramePart0; 256]>() / size_of::<HouseFramePart0>())
-                            as i32))
-                    {
-                        f.areas[i as usize].subfloor = f.subfloor - base;
-                        f.areas[i as usize].sheathing = f.sheathing - top;
-                    }
-                }
-                free_faces(&raw mut faces);
-                if f.limited {
-                    break 'cycle1;
-                }
-            }
-            i += 1;
-        }
-    }
-    if !derived {
-        let mut n: i32 = 0;
-        {
-            let mut i: i32 = 0;
-            while i < f.n {
-                {
-                    let m: Timber = *f.items.offset(i as isize);
-                    if live_member(p, m.group, m.parent) {
-                        (*f.items.offset({
-                            let old = n;
-                            n += 1;
-                            old
-                        } as isize)) = m;
-                    }
-                }
-                i += 1;
-            }
-        }
-        f.n = n;
-        let members: *mut Json = get(p, c"framingMembers".as_ptr().cast_mut());
-        {
-            let mut i: i32 = 0;
-            'cycle3: while i < count(members) {
-                {
-                    let o: *mut Json = at(members, i);
-                    let mut m: Timber = Timber::default();
-                    if !read_timber(p, o, &raw mut m) || (mask & (m.group as u32)) == 0 {
-                        {
-                            i += 1;
-                            continue 'cycle3;
-                        }
-                    }
-                    if !m.parent.is_null() && (live_member(p, m.group, m.parent) as i32) != 0 {
-                        {
-                            i += 1;
-                            continue 'cycle3;
-                        }
-                    }
-                    if m.parent.is_null() {
-                        drawn_timber(p, &raw mut m, o);
-                    }
-                    frame_add(&raw mut f, m);
-                }
-                i += 1;
-            }
-        }
-        {
-            let mut j: i32 = 0;
-            while j < count(levels) {
-                {
-                    let l: *mut Json = at(levels, j);
-                    if level.is_null() || strcmp(level, id(l)) == 0 {
-                        manual_frame(&raw mut f, p, l);
-                    }
-                }
-                j += 1;
-            }
-        }
-    }
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < f.n {
-            {
-                let m: Timber = *f.items.offset(i as isize);
-                if (mask & (m.group as u32)) != 0
-                    && (level.is_null() || strcmp(level, id(m.level)) == 0)
-                {
-                    (*f.items.offset({
-                        let old = n;
-                        n += 1;
-                        old
-                    } as isize)) = m;
-                }
-            }
-            i += 1;
-        }
-    }
-    f.n = n;
-    n = 0;
-    {
-        let mut i: i32 = 0;
-        while i < f.count {
-            {
-                let t: FrameNote = *f.notes.offset(i as isize);
-                if (mask & (t.group as u32)) != 0
-                    && (level.is_null() || strcmp(level, id(t.level)) == 0)
-                {
-                    (*f.notes.offset({
-                        let old = n;
-                        n += 1;
-                        old
-                    } as isize)) = t;
-                } else {
-                    free(t.region as *mut c_void);
-                }
-            }
-            i += 1;
-        }
-    }
-    f.count = n;
-    return f;
+    let level = (!level.is_null()).then(|| unsafe { CStr::from_ptr(level) });
+    unsafe { FrameParts::build(PlanRef::from_raw(p), mask, derived, level) }.into_raw()
 }
 
 #[repr(C)]
@@ -1615,36 +1785,163 @@ fn compare_vec(a: &V, b: &V) -> core::cmp::Ordering {
         .then((a.y + 0.0).total_cmp(&(b.y + 0.0)))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn frame_plan_member(m: *mut Timber) -> bool {
-    if !(*m).source.is_null() && !get((*m).source, c"g".as_ptr().cast_mut()).is_null() {
+/// Links on a generated member are valid for the life of the drawing
+/// borrowed by its frame. Only the builder can produce these views.
+#[derive(Clone, Copy)]
+pub(crate) struct BuiltMember<'a> {
+    pub(crate) timber: &'a Timber,
+    pub(crate) role: &'a CStr,
+    pub(crate) size: &'a CStr,
+    pub(crate) level: PlanRef<'a>,
+    pub(crate) parent: PlanRef<'a>,
+    pub(crate) source: PlanRef<'a>,
+    chord: &'a CStr,
+}
+
+impl<'a> BuiltMember<'a> {
+    pub(crate) fn order_stock(self) -> (&'static str, &'static str, i32) {
+        let i = stock_index(self.size).unwrap_or(1);
+        let nominal = sizes[i].nominal;
+        let stock = STOCK_NAMES[i];
+        let label = if nominal == 0 {
+            beam_label(sizes[i].depth)
+        } else {
+            stock
+        };
+        (stock.to_str().unwrap(), label.to_str().unwrap(), nominal)
+    }
+    pub(crate) fn size_label(self) -> &'a CStr {
+        let Some(i) = stock_index(self.size) else {
+            return self.size;
+        };
+        if sizes[i].nominal == 0 {
+            beam_label(sizes[i].depth)
+        } else {
+            self.size
+        }
+    }
+    pub(crate) fn on_plan(self) -> bool {
+        shown_on_plan(self.source, self.timber.group, self.role, self.chord)
+    }
+    pub(crate) fn visible(self, plan: PlanRef<'_>, plan_view: bool) -> bool {
+        member_visible(plan, self.source, plan_view)
+    }
+    pub(crate) fn matches(self, other: &FrameMember<'_>) -> bool {
+        self.role == other.role
+            && self.parent.same_node(other.parent)
+            && matching_geometry(self.timber, &other.geometry)
+    }
+}
+
+impl FrameParts<'_> {
+    pub(crate) fn members(&self) -> impl Iterator<Item = BuiltMember<'_>> {
+        self.timbers().iter().map(|m| {
+            // SAFETY: only the assembly generators and decoded drawing
+            // members populate this sealed frame. They borrow static or
+            // plan strings and rows. The frame keeps that plan borrowed.
+            unsafe {
+                BuiltMember {
+                    timber: m,
+                    role: if m.role.is_null() {
+                        c""
+                    } else {
+                        CStr::from_ptr(m.role)
+                    },
+                    size: if m.size.is_null() {
+                        c""
+                    } else {
+                        CStr::from_ptr(m.size)
+                    },
+                    chord: if m.chord.is_null() {
+                        c""
+                    } else {
+                        CStr::from_ptr(m.chord)
+                    },
+                    source: PlanRef::from_raw(m.source),
+                    parent: PlanRef::from_raw(m.parent),
+                    level: PlanRef::from_raw(m.level),
+                }
+            }
+        })
+    }
+}
+
+fn shown_on_plan(source: PlanRef<'_>, group: i32, role: &CStr, chord: &CStr) -> bool {
+    if !source.field(c"g").is_null() {
         return true;
     }
-    if strcmp((*m).role, c"truss-web".as_ptr().cast_mut()) == 0
-        || (!(*m).chord.is_null()
-            && strcmp((*m).chord, c"bottom".as_ptr().cast_mut()) == 0
-            && (*m).group == FRAME_ROOF)
-    {
+    if role == c"truss-web" || (chord == c"bottom" && group == FRAME_ROOF) {
         return false;
     }
-    return (*m).group != FRAME_WALL
-        || strcmp((*m).role, c"stud".as_ptr().cast_mut()) == 0
-        || strcmp((*m).role, c"end-stud".as_ptr().cast_mut()) == 0
-        || strcmp((*m).role, c"corner-stud".as_ptr().cast_mut()) == 0
-        || strcmp((*m).role, c"king".as_ptr().cast_mut()) == 0
-        || strcmp((*m).role, c"jack".as_ptr().cast_mut()) == 0
-        || strcmp((*m).role, c"header".as_ptr().cast_mut()) == 0;
+    group != FRAME_WALL
+        || matches!(
+            role.to_bytes(),
+            b"stud" | b"end-stud" | b"corner-stud" | b"king" | b"jack" | b"header"
+        )
 }
 
+fn member_visible(plan: PlanRef<'_>, source: PlanRef<'_>, plan_view: bool) -> bool {
+    if !source.is_null() && plan.field(c"objectLayers").count() > 0 {
+        if let Some((group, _)) = entity_location(plan, source) {
+            if let Some(name) = assigned_layer(plan, group, source, None) {
+                return layer_visible(plan, name, !plan_view);
+            }
+        }
+    }
+    !plan_view || layer_visible(plan, c"framing", false)
+}
+
+/// # Safety
+/// The member and any source row, role and chord text must be readable.
+#[no_mangle]
+pub unsafe extern "C" fn frame_plan_member(m: *mut Timber) -> bool {
+    let Some(m) = (unsafe { m.as_ref() }) else {
+        return false;
+    };
+    let role = if m.role.is_null() {
+        c""
+    } else {
+        unsafe { CStr::from_ptr(m.role) }
+    };
+    let chord = if m.chord.is_null() {
+        c""
+    } else {
+        unsafe { CStr::from_ptr(m.chord) }
+    };
+    shown_on_plan(unsafe { PlanRef::from_raw(m.source) }, m.group, role, chord)
+}
+
+/// # Safety
+/// The drawing, member and linked source row must be readable.
 #[no_mangle]
 pub unsafe extern "C" fn frame_visible(p: *mut Json, m: *mut Timber, plan_view: bool) -> bool {
-    if !(*m).source.is_null() && !object_layer(p, (*m).source, null_mut::<i8>()).is_null() {
-        return object_visible(p, (*m).source, c"framing".as_ptr().cast_mut(), !plan_view);
-    }
-    return !plan_view || (visible(p, c"framing".as_ptr().cast_mut(), false) as i32) != 0;
+    let Some(m) = (unsafe { m.as_ref() }) else {
+        return false;
+    };
+    unsafe { member_visible(PlanRef::from_raw(p), PlanRef::from_raw(m.source), plan_view) }
 }
 
-unsafe fn wood_block(s: *mut Scene, m: *mut Timber, color0: u32) {
+fn matching_geometry(a: &Timber, b: &Timber) -> bool {
+    let u = plus(a.a, times(b.a, -1.));
+    let v = plus(a.b, times(b.b, -1.));
+    a.group == b.group && dot3(u, u) + dot3(v, v) < 1e-5
+}
+
+/// # Safety
+/// Both members and any role strings are readable.
+#[no_mangle]
+pub unsafe extern "C" fn timber_matches(a: *mut Timber, b: *mut Timber) -> bool {
+    let (Some(a), Some(b)) = (unsafe { a.as_ref() }, unsafe { b.as_ref() }) else {
+        return false;
+    };
+    a.parent == b.parent
+        && !a.role.is_null()
+        && !b.role.is_null()
+        && unsafe { CStr::from_ptr(a.role) == CStr::from_ptr(b.role) }
+        && matching_geometry(a, b)
+}
+
+unsafe fn wood_block(s: *mut Scene, m: &Timber, color0: u32) {
     (*s).cut_index += 1;
     const faces: &[[i32; 4]; 6] = &[
         [0, 2, 3, 1],
@@ -1654,7 +1951,7 @@ unsafe fn wood_block(s: *mut Scene, m: *mut Timber, color0: u32) {
         [1, 3, 7, 5],
         [0, 4, 6, 2],
     ];
-    let q = member_corners(unsafe { &*m });
+    let q = member_corners(m);
     for &[a, b, c, d] in faces {
         let [a, b, c, d] = [a, b, c, d].map(|index| q[index as usize]);
         (*s).triangle.emit((*s).user, a, b, c, color0);
@@ -1662,106 +1959,90 @@ unsafe fn wood_block(s: *mut Scene, m: *mut Timber, color0: u32) {
     }
 }
 
+/// # Safety
+/// The scene and drawing are valid throughout generation. The callbacks
+/// consume the current member synchronously and do not edit its drawing.
 #[no_mangle]
 pub unsafe extern "C" fn framing_model(s: *mut Scene) {
-    let before: bool = (*s).section_solid;
-    (*s).section_solid = true;
-    let mut f: HouseFrame = build_frame(
-        (*s).plan,
-        (if ((*s).omit_roofs as i32) != 0 {
-            (FRAME_EVERY & (!FRAME_ROOF))
-        } else {
-            FRAME_EVERY
-        }) as u32,
-        false,
-        (*s).only_level,
-    );
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < f.n {
-            {
-                let mut m: Timber = *f.items.offset(i as isize);
-                if !(*s).top_level.is_null()
-                    && num(m.level, c"elevation".as_ptr().cast_mut())
-                        > num((*s).top_level, c"elevation".as_ptr().cast_mut())
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if !frame_visible((*s).plan, &raw mut m, false) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if let Some(part) = (*s).part {
-                    part(
-                        (*s).user,
-                        m.level,
-                        null_mut::<Json>(),
-                        if m.group == FRAME_ROOF {
-                            c"roof-framing".as_ptr().cast_mut()
-                        } else {
-                            c"framing".as_ptr().cast_mut()
-                        },
-                    );
-                }
-                if !(*s).drawing_member.is_null() {
-                    (*(*s).drawing_member) = &raw mut m;
-                }
-                let color0: u32 = (if m.group == FRAME_FLOOR {
-                    13609598
+    if s.is_null() {
+        return;
+    }
+    // SAFETY: copy scene inputs before entering any part or triangle callback.
+    let (plan, top, mask, level, before) = unsafe {
+        let scene = &*s;
+        (
+            PlanRef::from_raw(scene.plan),
+            PlanRef::from_raw(scene.top_level),
+            if scene.omit_roofs {
+                FRAME_EVERY & !FRAME_ROOF
+            } else {
+                FRAME_EVERY
+            },
+            (!scene.only_level.is_null()).then(|| CStr::from_ptr(scene.only_level)),
+            scene.section_solid,
+        )
+    };
+    let f = unsafe { FrameParts::build(plan, mask as u32, false, level) };
+    unsafe { (*s).section_solid = true };
+    for member in f.members() {
+        let m = member.timber;
+        if (!top.is_null() && member.level.num(c"elevation") > top.num(c"elevation"))
+            || !member.visible(plan, false)
+        {
+            continue;
+        }
+        // SAFETY: preserve the surrounding callback's member on reentry.
+        // The temporary pointer is never retained after the last triangle.
+        let mut current = *m;
+        let (slot, prior) = unsafe {
+            if let Some(part) = (*s).part {
+                let layer = if m.group == FRAME_ROOF {
+                    c"roof-framing"
                 } else {
-                    (if m.group == FRAME_CEILING {
-                        14860694
-                    } else {
-                        (if m.group == FRAME_ROOF {
-                            13673846
-                        } else {
-                            (if m.group == FRAME_WALL {
-                                14727047
-                            } else {
-                                13079650
-                            })
-                        })
-                    })
-                }) as u32;
-                if !m.size.is_null() && (*m.size.offset(0isize) as i32) == 73 && m.depth > 4.0f64 {
-                    let mut part: Timber = m;
-                    part.width = 0.375f64;
-                    part.depth = m.depth - 3.0f64;
-                    wood_block(s, &raw mut part, 11635298u32);
-                    {
-                        let mut j: i32 = -1i32;
-                        while j <= 1 {
-                            {
-                                let shift: V3 = times(
-                                    normalized(m.axis),
-                                    (j as f64) * (m.depth * 0.5f64 - 0.75f64),
-                                );
-                                part.a = plus(m.a, shift);
-                                part.b = plus(m.b, shift);
-                                part.width = m.width;
-                                part.depth = 1.5f64;
-                                wood_block(s, &raw mut part, color0);
-                            }
-                            j += 2;
-                        }
-                    }
-                } else {
-                    wood_block(s, &raw mut m, color0);
-                }
-                if !(*s).drawing_member.is_null() {
-                    (*(*s).drawing_member) = null_mut::<Timber>();
-                }
+                    c"framing"
+                };
+                part((*s).user, m.level, null_mut(), layer.as_ptr().cast_mut());
             }
-            i += 1;
+            let slot = (*s).drawing_member;
+            let prior = if slot.is_null() {
+                null_mut()
+            } else {
+                slot.replace(&raw mut current)
+            };
+            (slot, prior)
+        };
+        let color = match m.group {
+            FRAME_FLOOR => 13609598,
+            FRAME_CEILING => 14860694,
+            FRAME_ROOF => 13673846,
+            FRAME_WALL => 14727047,
+            _ => 13079650,
+        };
+        if member.size.to_bytes().starts_with(b"I") && m.depth > 4. {
+            let web = Timber {
+                width: 0.375,
+                depth: m.depth - 3.,
+                ..*m
+            };
+            unsafe { wood_block(s, &web, 11635298) };
+            for side in [-1., 1.] {
+                let shift = times(normalized(m.axis), side * (m.depth * 0.5 - 0.75));
+                let flange = Timber {
+                    a: plus(m.a, shift),
+                    b: plus(m.b, shift),
+                    depth: 1.5,
+                    ..*m
+                };
+                unsafe { wood_block(s, &flange, color) }
+            }
+        } else {
+            unsafe { wood_block(s, m, color) }
+        }
+        if !slot.is_null() {
+            unsafe { slot.write(prior) }
         }
     }
-    free_frame(&raw mut f);
-    (*s).section_solid = before;
+    unsafe { (*s).section_solid = before }
 }
 
 #[no_mangle]
@@ -2192,42 +2473,22 @@ unsafe fn framing_defaults() {
     }
     setstr(draft, c"_floor".as_ptr().cast_mut(), level_id());
     if !visiting_specs() {
-        let mut frame: HouseFrame = build_frame(p, FRAME_EVERY as u32, false, null_mut::<i8>());
-        let mut frozen: i32 = 0;
-        let mut drawn: i32 = 0;
-        let stored: *mut Json = get(p, c"framingMembers".as_ptr().cast_mut());
-        {
-            let mut i: i32 = 0;
-            while i < count(stored) {
-                {
-                    if (*text(at(stored, i), c"owner".as_ptr().cast_mut())) != 0 {
-                        frozen += 1;
-                    } else {
-                        drawn += 1;
-                    }
-                }
-                i += 1;
+        let plan = PlanRef::from_raw(p);
+        let frame = FrameParts::build(plan, FRAME_EVERY as u32, false, None);
+        let (mut frozen, mut drawn) = (0, 0);
+        for item in plan.field(c"framingMembers").children() {
+            if item.text(c"owner").is_empty() {
+                drawn += 1
+            } else {
+                frozen += 1
             }
         }
-        snprintf(
-            &raw mut d.member_count as *mut i8,
-            size_of::<[i8; 96]>(),
-            c"%d%s".as_ptr().cast_mut(),
-            frame.n,
-            if (frame.limited as i32) != 0 {
-                c" (partial)".as_ptr().cast_mut()
-            } else {
-                c"".as_ptr().cast_mut()
-            },
-        );
-        snprintf(
-            &raw mut d.stored as *mut i8,
-            size_of::<[i8; 112]>(),
-            c"%d built or retained, %d drawn".as_ptr().cast_mut(),
-            frozen,
-            drawn,
-        );
-        free_frame(&raw mut frame);
+        let suffix = if frame.limited() { " (partial)" } else { "" };
+        let total = frame.timbers().len();
+        let count = CString::new(format!("{total}{suffix}")).unwrap();
+        let summary = CString::new(format!("{frozen} built or retained, {drawn} drawn")).unwrap();
+        copy_label(&mut d.member_count, &count);
+        copy_label(&mut d.stored, &summary);
     }
     let mut fields: [Setting; 46] = [
         Setting {
@@ -3990,19 +4251,6 @@ pub unsafe extern "C" fn frame_command(cmd: i32) -> bool {
     return true;
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn timber_matches(a: *mut Timber, b: *mut Timber) -> bool {
-    if (*a).parent != (*b).parent
-        || !(strcmp((*a).role, (*b).role) == 0)
-        || (*a).group != (*b).group
-    {
-        return false;
-    }
-    let u: V3 = plus((*a).a, times((*b).a, -1i32 as f64));
-    let v0: V3 = plus((*a).b, times((*b).b, -1i32 as f64));
-    return dot3(u, u) + dot3(v0, v0) < 1e-05f64;
-}
-
 /* A hit on a live assembly is transient. Its first edit makes a retained copy. */
 
 #[no_mangle]
@@ -4038,6 +4286,43 @@ pub unsafe extern "C" fn timber_pick(m: *mut Timber) -> *mut Json {
     return proxy;
 }
 
+fn nearest_member(frame: &FrameParts<'_>, plan: PlanRef<'_>, pos: V, zoom: f64) -> Option<Timber> {
+    let mut best = None;
+    let mut score = f64::INFINITY;
+    for member in frame.members() {
+        if !member.source.is_null()
+            || member.parent.is_null()
+            || !member.on_plan()
+            || !member.visible(plan, true)
+        {
+            continue;
+        }
+        let m = member.timber;
+        let a = v(m.a.x, m.a.z);
+        let b = v(m.b.x, m.b.z);
+        let distance = dist(pos, closest(pos, a, b));
+        if distance > fmax(m.width, m.depth) * 0.5 + 3. / zoom {
+            continue;
+        }
+        let outline = TimberOutline::project(m);
+        let within = contains(outline.points(), pos);
+        if !within && distance * zoom > 3. {
+            continue;
+        }
+        let mut value = if within { 0. } else { 10. }
+            + distance * zoom
+            + if dist(a, b) > 0.1 { 1. } else { 0. };
+        if matches!(member.role.to_bytes(), b"top-plate" | b"bottom-plate") {
+            value += 20.
+        }
+        if value < score {
+            best = Some(*m);
+            score = value;
+        }
+    }
+    best
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn pick_frame_member(pos: V, mut fallback: *mut Json) -> *mut Json {
     let p: *mut Json = plan();
@@ -4051,61 +4336,11 @@ pub unsafe extern "C" fn pick_frame_member(pos: V, mut fallback: *mut Json) -> *
     {
         return fallback;
     }
-    let mut f: HouseFrame = build_frame(p, FRAME_EVERY as u32, false, level_id());
-    let mut best: *mut Timber = null_mut::<Timber>();
-    let mut score: f64 = f64::INFINITY;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < f.n {
-            {
-                let m: *mut Timber = f.items.offset(i as isize);
-                if !(*m).source.is_null()
-                    || (*m).parent.is_null()
-                    || !frame_plan_member(m)
-                    || !frame_visible(p, m, true)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let a: V = v((*m).a.x, (*m).a.z);
-                let b: V = v((*m).b.x, (*m).b.z);
-                let distance: f64 = dist(pos, closest(pos, a, b));
-                if distance > fmax((*m).width, (*m).depth) * 0.5f64 + 3.0f64 / tool_zoom() {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let outline = TimberOutline::project(unsafe { &*m });
-                let within = contains(outline.points(), pos);
-                if !within && distance * tool_zoom() > 3.0f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut value: f64 = ((if (within as i32) != 0 { 0 } else { 10 }) as f64)
-                    + distance * tool_zoom()
-                    + ((if dist(a, b) > 0.1f64 { 1 } else { 0 }) as f64);
-                if strcmp((*m).role, c"top-plate".as_ptr().cast_mut()) == 0
-                    || strcmp((*m).role, c"bottom-plate".as_ptr().cast_mut()) == 0
-                {
-                    value += 20.0f64;
-                }
-                if value < score {
-                    best = m;
-                    score = value;
-                }
-            }
-            i += 1;
-        }
+    let plan = PlanRef::from_raw(p);
+    let f = FrameParts::for_level(plan, level_id());
+    if let Some(mut best) = nearest_member(&f, plan, pos, tool_zoom()) {
+        fallback = timber_pick(&raw mut best);
     }
-    if !best.is_null() {
-        fallback = timber_pick(best);
-    }
-    free_frame(&raw mut f);
     return fallback;
 }
 
@@ -4359,71 +4594,32 @@ unsafe fn line_feedback(e: *mut FrameLineEdit, t: *mut Json) {
     {
         return;
     }
-    let mut f: HouseFrame = build_frame((*e).model, FRAME_EVERY as u32, false, level_id());
-    let mut count0: i32 = 0;
-    let mut label: *mut i8 = c"".as_ptr().cast_mut();
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < f.n {
-            {
-                let m: *mut Timber = f.items.offset(i as isize);
-                if (*m).source != (*e).line {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if (*(&raw mut (*m).label as *mut i8)) != 0 {
-                    label = &raw mut (*m).label as *mut i8;
-                }
-                count0 += 1;
-            }
-            i += 1;
+    let frame = FrameParts::for_level(PlanRef::from_raw((*e).model), level_id());
+    let mut count = 0;
+    let mut label = c"";
+    for m in frame.timbers().iter().filter(|m| m.source == (*e).line) {
+        let text = fixed_cstr(&m.label);
+        if !text.is_empty() {
+            label = text
         }
+        count += 1;
     }
-    if f.limited {
-        strcpy(
-            &raw mut (*e).info as *mut i8,
-            c"Framing limit reached.".as_ptr().cast_mut(),
-        );
-    } else if is(
-        t,
-        c"kind".as_ptr().cast_mut(),
-        c"blocking".as_ptr().cast_mut(),
-    ) {
-        snprintf(
-            &raw mut (*e).info as *mut i8,
-            size_of::<[i8; 160]>(),
-            c"%d".as_ptr().cast_mut(),
-            count0,
-        );
+    let line = PlanRef::from_raw(t);
+    let message = if frame.limited() {
+        c"Framing limit reached."
+    } else if line.is(c"kind", c"blocking") {
+        copy_label(&mut (*e).info, &CString::new(count.to_string()).unwrap());
+        return;
+    } else if !label.is_empty() {
+        label
+    } else if length(vec(t)) < 24. {
+        c"Trusses need at least 24 inches."
+    } else if line.is(c"kind", c"floor-truss") {
+        c"Place inside a floor or ceiling."
     } else {
-        snprintf(
-            &raw mut (*e).info as *mut i8,
-            size_of::<[i8; 160]>(),
-            c"%s".as_ptr().cast_mut(),
-            (if (*label as i32) != 0 {
-                label
-            } else {
-                (if length(vec(t)) < 24.0f64 {
-                    c"Trusses need at least 24 inches.".as_ptr().cast_mut()
-                } else {
-                    (if (is(
-                        t,
-                        c"kind".as_ptr().cast_mut(),
-                        c"floor-truss".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    {
-                        c"Place inside a floor or ceiling.".as_ptr().cast_mut()
-                    } else {
-                        c"Draw across roof planes.".as_ptr().cast_mut()
-                    })
-                })
-            }),
-        );
-    }
-    free_frame(&raw mut f);
+        c"Draw across roof planes."
+    };
+    copy_label(&mut (*e).info, message);
 }
 
 unsafe extern "C" fn framing_line_edits(h: *mut c_void, edits: *mut Json, ctx: *mut c_void) {
@@ -5612,4 +5808,40 @@ fn wall_transfer_uses_the_center_of_each_stored_member() {
     assert_eq!(members.view().at(0).text(c"owner"), c"wall:a");
     assert_eq!(members.view().at(1).text(c"owner"), c"wall:b");
     assert_eq!(members.view().at(2).text(c"owner"), c"wall:x");
+}
+
+#[test]
+fn frame_outline_limits_release_filtered_regions_and_keep_the_generation_budget() {
+    let mut draft = FrameDraft::default();
+    let mut corners = [v(3., 4.); 2048];
+    for _ in 0..32 {
+        draft.note_points(FrameNote::default(), &corners);
+    }
+    corners[0] = v(5., 9.);
+    draft.note_points(FrameNote::default(), &corners[..3]);
+    assert_eq!(draft.note_points, MAX_NOTE_POINTS);
+    assert_eq!(draft.notes[0].outline[0].x, 3.);
+    assert!(draft.notes[32].outline.is_empty());
+    draft.notes.truncate(1);
+    draft.note_points(FrameNote::default(), &corners[..3]);
+    assert!(draft.notes[1].outline.is_empty());
+    assert!(!draft.limited);
+    draft.prior_notes = MAX_NOTES as usize - 2;
+    draft.note_points(FrameNote::default(), &[]);
+    assert!(draft.limited);
+    assert_eq!(draft.notes.len(), 2);
+}
+
+#[test]
+fn framing_layers_and_member_roles_control_visibility() {
+    let data=json::Owned::from_bytes(br#"{"objectLayers":{"framingLines:t":"user:x"},"framingLines":[{"id":"t"}],"userLayers":[{"id":"x","visible":true,"visible3d":false}]}"#).unwrap();
+    let plan = data.view();
+    let line = plan.field(c"framingLines").at(0);
+    assert!(member_visible(plan, line, true));
+    assert!(!member_visible(plan, line, false));
+    assert!(!member_visible(plan, PlanRef::empty(), true));
+    assert!(member_visible(plan, PlanRef::empty(), false));
+    assert!(!shown_on_plan(line, FRAME_ROOF, c"rafter", c"bottom"));
+    assert!(shown_on_plan(line, FRAME_WALL, c"king", c""));
+    assert!(!shown_on_plan(line, FRAME_WALL, c"top-plate", c""));
 }

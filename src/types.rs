@@ -3195,8 +3195,23 @@ pub struct FrameNote {
     pub region: *mut V,
     pub points: i32,
 }
+impl Default for FrameNote {
+    fn default() -> Self {
+        Self {
+            pos: V::default(),
+            u: V::default(),
+            length: 0.,
+            level: null_mut(),
+            parent: null_mut(),
+            group: 0,
+            label: [0; 96],
+            region: null_mut(),
+            points: 0,
+        }
+    }
+}
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct HouseFramePart0 {
     pub sheathing: f64,
     pub subfloor: f64,

@@ -127,6 +127,58 @@ impl<T: Copy> Drop for CrtVec<T> {
     }
 }
 
+/// Grow a native list without exposing uninitialized slots to Rust.
+/// The capacity and count are limited to the signed fields in the ABI.
+///
+/// # Safety
+/// The fields describe an exclusively owned CRT allocation with the
+/// first count items initialized. They are independent of the allocation
+/// and may be updated if its address changes.
+pub(crate) unsafe fn crt_append<T: Copy>(
+    ptr: &mut *mut T,
+    count: &mut i32,
+    capacity: &mut i32,
+    item: T,
+    initial: i32,
+    limit: i32,
+) -> bool {
+    const {
+        assert!(size_of::<T>() > 0);
+    }
+    if *count < 0
+        || *capacity < *count
+        || *count >= limit
+        || initial < 1
+        || (*capacity > 0 && ptr.is_null())
+    {
+        return false;
+    }
+    let grow = if *count == *capacity {
+        if *capacity == 0 {
+            initial.min(limit)
+        } else {
+            capacity.saturating_mul(2).min(limit)
+        }
+    } else {
+        *capacity
+    };
+    if grow as usize > (isize::MAX as usize) / size_of::<T>() {
+        return false;
+    }
+    // SAFETY: the caller transfers the array and all initialized slots
+    // for the duration of this operation. Hand ownership straight back.
+    let mut array = unsafe { CrtVec::from_raw(*ptr, *count as usize, *capacity as usize) };
+    if grow > *capacity {
+        array.reallocate(grow as usize)
+    }
+    array.push(item);
+    let (next, len, cap) = array.into_raw();
+    *ptr = next;
+    *count = len as i32;
+    *capacity = cap as i32;
+    true
+}
+
 /// Copy initialized elements for a native owner who releases them with free.
 /// Empty arrays are null. Never transfer a Rust Vec to the C allocator.
 pub(crate) fn crt_copy<T: Copy>(items: &[T]) -> *mut T {

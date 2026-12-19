@@ -431,10 +431,9 @@ unsafe fn rough_frame(source: *mut Json, base: f64) -> Rough {
 }
 
 /// Working state for one wall panel. The stud list is owned here; the rough
-/// openings are borrowed from the caller. Only `f` and the strip's plan
+/// openings are borrowed from the caller. Only the strip's plan
 /// pointers cross the unsafe boundary.
 struct PanelFrame<'r> {
-    f: *mut HouseFrame,
     strip: Strip,
     start: f64,
     end: f64,
@@ -489,6 +488,7 @@ unsafe fn stud_top(pf: &PanelFrame, x: f64) -> f64 {
 }
 
 unsafe fn vertical_stud(
+    f: &mut FrameDraft,
     pf: &mut PanelFrame,
     role: *mut i8,
     x: f64,
@@ -505,7 +505,7 @@ unsafe fn vertical_stud(
             Ok(()) => {}
             Err(Occupied::Near) => return,
             Err(Occupied::Full) => {
-                (*pf.f).limited = true;
+                f.limited = true;
                 return;
             }
         }
@@ -516,10 +516,18 @@ unsafe fn vertical_stud(
     m.width = 1.5f64;
     m.plumb = false;
     m.precut = num(st.w, c"height".as_ptr().cast_mut());
-    frame_add(pf.f, m);
+    f.add(m);
 }
 
-unsafe fn horizontal_plate(pf: &PanelFrame, role: *mut i8, a: f64, b: f64, top: f64, depth: f64) {
+unsafe fn horizontal_plate(
+    f: &mut FrameDraft,
+    pf: &PanelFrame,
+    role: *mut i8,
+    a: f64,
+    b: f64,
+    top: f64,
+    depth: f64,
+) {
     if b - a < 0.5f64 || depth < 0.25f64 {
         return;
     }
@@ -539,10 +547,10 @@ unsafe fn horizontal_plate(pf: &PanelFrame, role: *mut i8, a: f64, b: f64, top: 
     );
     m.width = (*st.size).depth;
     m.depth = depth;
-    frame_add(pf.f, m);
+    f.add(m);
 }
 
-unsafe fn end_pack(pf: &mut PanelFrame, joint: Joint, sign: i32, s: *mut Json) {
+unsafe fn end_pack(f: &mut FrameDraft, pf: &mut PanelFrame, joint: Joint, sign: i32, s: *mut Json) {
     if joint.type_ == INLINE_END {
         return;
     }
@@ -574,6 +582,7 @@ unsafe fn end_pack(pf: &mut PanelFrame, joint: Joint, sign: i32, s: *mut Json) {
                 let x: f64 = joint.x + (sign as f64) * (start + (i as f64) * 1.5f64);
                 let (bottom, top) = (pf.bottom, stud_top(pf, x));
                 vertical_stud(
+                    f,
                     pf,
                     if joint.type_ == BUTT_END {
                         c"end-stud".as_ptr().cast_mut()
@@ -591,7 +600,7 @@ unsafe fn end_pack(pf: &mut PanelFrame, joint: Joint, sign: i32, s: *mut Json) {
     }
 }
 
-unsafe fn opening_frame(pf: &mut PanelFrame, r: Rough, p: *mut Json) {
+unsafe fn opening_frame(f: &mut FrameDraft, pf: &mut PanelFrame, r: Rough, p: *mut Json) {
     let st: Strip = pf.strip;
     let bottom: f64 = pf.bottom;
     let limit: f64 = fmin(stud_top(pf, r.lo), stud_top(pf, r.hi));
@@ -650,7 +659,7 @@ unsafe fn opening_frame(pf: &mut PanelFrame, r: Rough, p: *mut Json) {
                             (*stock).size,
                         );
                     }
-                    frame_add(pf.f, m);
+                    f.add(m);
                 }
                 j += 1;
             }
@@ -659,6 +668,7 @@ unsafe fn opening_frame(pf: &mut PanelFrame, r: Rough, p: *mut Json) {
     let sill: bool = !r.door && r.sill - bottom > 1.5f64;
     if sill {
         horizontal_plate(
+            f,
             pf,
             c"rough-sill".as_ptr().cast_mut(),
             r.a,
@@ -671,15 +681,16 @@ unsafe fn opening_frame(pf: &mut PanelFrame, r: Rough, p: *mut Json) {
         pf.start + fmax(1.0f64, ceil(((r.lo - pf.start) + 0.74f64) / st.spacing)) * st.spacing;
     {
         let mut x: f64 = x0;
-        'cycle2: while x <= r.hi - 0.74f64 && x < pf.end - 0.75f64 && !(*pf.f).limited {
+        'cycle2: while x <= r.hi - 0.74f64 && x < pf.end - 0.75f64 && !f.limited {
             {
                 if x + st.spacing <= x {
-                    (*pf.f).limited = true;
+                    f.limited = true;
                     break 'cycle2;
                 }
                 let top: f64 = stud_top(pf, x);
                 if top - head - depth >= 1.5f64 {
                     vertical_stud(
+                        f,
                         pf,
                         c"cripple".as_ptr().cast_mut(),
                         x,
@@ -694,6 +705,7 @@ unsafe fn opening_frame(pf: &mut PanelFrame, r: Rough, p: *mut Json) {
                     && r.sill - bottom >= 3.0f64)
                 {
                     vertical_stud(
+                        f,
                         pf,
                         c"cripple".as_ptr().cast_mut(),
                         x,
@@ -708,6 +720,7 @@ unsafe fn opening_frame(pf: &mut PanelFrame, r: Rough, p: *mut Json) {
     }
     if (sill as i32) != 0 && r.sill - bottom >= 3.0f64 {
         vertical_stud(
+            f,
             pf,
             c"cripple".as_ptr().cast_mut(),
             r.a + 0.75f64,
@@ -717,6 +730,7 @@ unsafe fn opening_frame(pf: &mut PanelFrame, r: Rough, p: *mut Json) {
         );
         if r.b - r.a >= 3.0f64 {
             vertical_stud(
+                f,
                 pf,
                 c"cripple".as_ptr().cast_mut(),
                 r.b - 0.75f64,
@@ -767,7 +781,7 @@ unsafe fn profile_rises<'a>(top: Profiles) -> &'a [Rise] {
     }
 }
 
-unsafe fn top_plates(pf: &PanelFrame, count0: i32) {
+unsafe fn top_plates(f: &mut FrameDraft, pf: &PanelFrame, count0: i32) {
     let st: Strip = pf.strip;
     // SAFETY: the strip's profile comes from `build_wall_profiles`, which
     // stays alive until `frame_walls` has finished every panel.
@@ -819,7 +833,7 @@ unsafe fn top_plates(pf: &PanelFrame, count0: i32) {
                             );
                             m.width = (*st.size).depth;
                             m.depth = 1.5f64;
-                            frame_add(pf.f, m);
+                            f.add(m);
                         }
                         k += 1;
                     }
@@ -831,7 +845,7 @@ unsafe fn top_plates(pf: &PanelFrame, count0: i32) {
 }
 
 unsafe fn frame_strip(
-    f: *mut HouseFrame,
+    f: &mut FrameDraft,
     st: Strip,
     p: *mut Json,
     start: Joint,
@@ -839,7 +853,7 @@ unsafe fn frame_strip(
     rough: &[Rough],
 ) {
     let openings: i32 = rough.len() as i32;
-    if (end.x - start.x < 3.0f64 || ((*f).limited as i32) != 0) {
+    if (end.x - start.x < 3.0f64 || (f.limited as i32) != 0) {
         return;
     }
     let s: *mut Json = settings(p);
@@ -860,7 +874,6 @@ unsafe fn frame_strip(
         16384.0f64,
     ) as usize;
     let mut pf: PanelFrame = PanelFrame {
-        f: f,
         strip: st,
         start: start.x,
         end: end.x,
@@ -883,6 +896,7 @@ unsafe fn frame_strip(
                     let top = if pass != 0 { stud_top(&pf, x) } else { head };
                     let bottom = pf.bottom;
                     vertical_stud(
+                        f,
                         &mut pf,
                         if pass != 0 {
                             c"king".as_ptr().cast_mut()
@@ -898,12 +912,12 @@ unsafe fn frame_strip(
             }
         }
     }
-    end_pack(&mut pf, start, 1, s);
-    end_pack(&mut pf, end, -1i32, s);
+    end_pack(f, &mut pf, start, 1, s);
+    end_pack(f, &mut pf, end, -1i32, s);
     let mut steps: i32 = 0;
     {
         let mut x: f64 = start.x + st.spacing;
-        'cycle5: while x < end.x - 0.75f64 && !(*f).limited {
+        'cycle5: while x < end.x - 0.75f64 && !f.limited {
             {
                 if {
                     steps += 1;
@@ -911,19 +925,27 @@ unsafe fn frame_strip(
                 } > 16384
                     || x + st.spacing <= x
                 {
-                    (*f).limited = true;
+                    f.limited = true;
                     break 'cycle5;
                 }
                 if !pf.opening_covers(x, 2.25f64) {
                     let (bottom, top) = (pf.bottom, stud_top(&pf, x));
-                    vertical_stud(&mut pf, c"stud".as_ptr().cast_mut(), x, bottom, top, true);
+                    vertical_stud(
+                        f,
+                        &mut pf,
+                        c"stud".as_ptr().cast_mut(),
+                        x,
+                        bottom,
+                        top,
+                        true,
+                    );
                 }
             }
             x += st.spacing;
         }
     }
     for &r in rough {
-        opening_frame(&mut pf, r, p);
+        opening_frame(f, &mut pf, r, p);
     }
     if flag(
         s,
@@ -939,6 +961,7 @@ unsafe fn frame_strip(
             let b: f64 = pf.taken[i] - 0.75f64;
             if b - a >= 1.0f64 && !pf.opening_covers((a + b) * 0.5f64, 1.5f64) {
                 horizontal_plate(
+                    f,
                     &pf,
                     c"blocking".as_ptr().cast_mut(),
                     a,
@@ -958,6 +981,7 @@ unsafe fn frame_strip(
         let right: f64 = door.map_or(end.x, |r| fmin(r.a, end.x));
         for j in 1..=nb {
             horizontal_plate(
+                f,
                 &pf,
                 c"bottom-plate".as_ptr().cast_mut(),
                 cursor,
@@ -970,11 +994,11 @@ unsafe fn frame_strip(
             cursor = fmax(cursor, r.b);
         }
     }
-    top_plates(&pf, nt);
+    top_plates(f, &pf, nt);
 }
 
 unsafe fn frame_walls(
-    f: *mut HouseFrame,
+    f: &mut FrameDraft,
     p: *mut Json,
     l: *mut Json,
     faces: *mut Faces,
@@ -1021,7 +1045,7 @@ unsafe fn frame_walls(
     let mut rough: Vec<Rough> = Vec::with_capacity(count(ops).max(0) as usize + 1);
     {
         let mut i: usize = 0;
-        while i < all.len() && !(*f).limited {
+        while i < all.len() && !f.limited {
             {
                 let st: Strip = all[i];
                 breaks.clear();
@@ -1145,7 +1169,6 @@ struct Platform<'a> {
     pub level: *mut Json,
     pub owner: *mut Json,
     pub holes: *mut Json,
-    pub f: *mut HouseFrame,
     pub supports: &'a [Support],
     pub stock: *mut Lumber,
     pub z: f64,
@@ -1397,31 +1420,33 @@ fn merge_support(supports: &mut Vec<Support>, mut a: V, mut b: V, mut width: f64
     true
 }
 
-unsafe fn support_add(g: *mut Platform, supports: &mut Vec<Support>, a: V, b: V, width: f64) {
+fn support_add(f: &mut FrameDraft, supports: &mut Vec<Support>, a: V, b: V, width: f64) {
     if !merge_support(supports, a, b, width) {
-        (*(*g).f).limited = true;
+        f.limited = true;
     }
 }
 
-/// Frees the bearing lines that `find_supports` handed to a platform.
-///
-unsafe fn find_supports(g: *mut Platform<'_>, first_floor: bool) -> Vec<Support> {
-    let p: *mut Json = (*g).p;
+unsafe fn find_supports(
+    f: &mut FrameDraft,
+    g: &mut Platform<'_>,
+    first_floor: bool,
+) -> Vec<Support> {
+    let p: *mut Json = g.p;
     let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
     let lines: *mut Json = get(p, c"framingLines".as_ptr().cast_mut());
     let beams: *mut Json = get(p, c"beams".as_ptr().cast_mut());
     let mut supports: Vec<Support> = Vec::new();
     if !first_floor {
-        let mut faces: Faces = detect(p, id((*g).level));
-        if faces.limited {
-            (*(*g).f).limited = true;
+        let faces = DetectedFaces::new(PlanRef::from_raw(p), PlanRef::from_raw(g.level).id());
+        if faces.limited() {
+            f.limited = true;
         }
         {
             let mut i: i32 = 0;
             'cycle1: while i < count(walls) {
                 {
                     let w: *mut Json = at(walls, i);
-                    if !is(w, c"levelId".as_ptr().cast_mut(), id((*g).level)) {
+                    if !is(w, c"levelId".as_ptr().cast_mut(), id(g.level)) {
                         {
                             i += 1;
                             continue 'cycle1;
@@ -1442,7 +1467,7 @@ unsafe fn find_supports(g: *mut Platform<'_>, first_floor: bool) -> Vec<Support>
                             != 0
                     {
                         support_add(
-                            g,
+                            f,
                             &mut supports,
                             pt(w, c"a".as_ptr().cast_mut()),
                             pt(w, c"b".as_ptr().cast_mut()),
@@ -1454,16 +1479,14 @@ unsafe fn find_supports(g: *mut Platform<'_>, first_floor: bool) -> Vec<Support>
             }
         }
         {
-            // SAFETY: the faces hold `edges` stretches until they are freed below.
-            let stretches: &[Stretch] = unsafe { list(faces.edge, faces.edges) };
-            for &e in stretches {
+            for &e in faces.edges() {
                 let w: *mut Json = e.wall;
                 if (e.left < 0) != (e.right < 0)
                     && !flag(w, c"bearing".as_ptr().cast_mut())
                     && framed_wall(p, w)
                 {
                     support_add(
-                        g,
+                        f,
                         &mut supports,
                         e.a,
                         e.b,
@@ -1472,15 +1495,14 @@ unsafe fn find_supports(g: *mut Platform<'_>, first_floor: bool) -> Vec<Support>
                 }
             }
         }
-        free_faces(&raw mut faces);
         {
             let mut i: i32 = 0;
             while i < count(beams) {
                 {
                     let o: *mut Json = at(beams, i);
-                    if is(o, c"levelId".as_ptr().cast_mut(), id((*g).level)) {
+                    if is(o, c"levelId".as_ptr().cast_mut(), id(g.level)) {
                         support_add(
-                            g,
+                            f,
                             &mut supports,
                             pt(o, c"a".as_ptr().cast_mut()),
                             pt(o, c"b".as_ptr().cast_mut()),
@@ -1493,7 +1515,7 @@ unsafe fn find_supports(g: *mut Platform<'_>, first_floor: bool) -> Vec<Support>
         }
     }
     let mut marked: bool = false;
-    let first: *mut Json = site_floor((*g).p);
+    let first: *mut Json = site_floor(g.p);
     {
         let mut j: i32 = 0;
         'cycle4: while j < count(lines) {
@@ -1508,9 +1530,9 @@ unsafe fn find_supports(g: *mut Platform<'_>, first_floor: bool) -> Vec<Support>
                         != 0
                     && (is(o, c"levelId".as_ptr().cast_mut(), id(first)) as i32) != 0
                 {
-                    (*g).reference = pt(o, c"a".as_ptr().cast_mut());
+                    g.reference = pt(o, c"a".as_ptr().cast_mut());
                 }
-                if !is(o, c"levelId".as_ptr().cast_mut(), id((*g).level)) {
+                if !is(o, c"levelId".as_ptr().cast_mut(), id(g.level)) {
                     {
                         j += 1;
                         continue 'cycle4;
@@ -1522,7 +1544,7 @@ unsafe fn find_supports(g: *mut Platform<'_>, first_floor: bool) -> Vec<Support>
                     c"bearing-line".as_ptr().cast_mut(),
                 ) {
                     support_add(
-                        g,
+                        f,
                         &mut supports,
                         pt(o, c"a".as_ptr().cast_mut()),
                         pt(o, c"b".as_ptr().cast_mut()),
@@ -1537,7 +1559,7 @@ unsafe fn find_supports(g: *mut Platform<'_>, first_floor: bool) -> Vec<Support>
                     ) as i32)
                         != 0
                 {
-                    (*g).reference = pt(o, c"a".as_ptr().cast_mut());
+                    g.reference = pt(o, c"a".as_ptr().cast_mut());
                     marked = true;
                 }
             }
@@ -1934,8 +1956,8 @@ fn bay_span(bay: &JoistBay, dir: V) -> Range1 {
     r
 }
 
-unsafe fn direction_line(g: *mut Platform, bay: &JoistBay) -> *mut Json {
-    let lines: *mut Json = get((*g).p, c"framingLines".as_ptr().cast_mut());
+unsafe fn direction_line(g: &Platform, bay: &JoistBay) -> *mut Json {
+    let lines: *mut Json = get(g.p, c"framingLines".as_ptr().cast_mut());
     {
         let mut i: i32 = 0;
         'cycle1: while i < count(lines) {
@@ -1945,7 +1967,7 @@ unsafe fn direction_line(g: *mut Platform, bay: &JoistBay) -> *mut Json {
                     o,
                     c"kind".as_ptr().cast_mut(),
                     c"joist-direction".as_ptr().cast_mut(),
-                ) || !is(o, c"levelId".as_ptr().cast_mut(), id((*g).level))
+                ) || !is(o, c"levelId".as_ptr().cast_mut(), id(g.level))
                     || length(vec(o)) <= 1.0f64
                 {
                     {
@@ -1967,25 +1989,15 @@ unsafe fn direction_line(g: *mut Platform, bay: &JoistBay) -> *mut Json {
     return null_mut::<Json>();
 }
 
-unsafe fn add_joist(g: *mut Platform, a: V, b: V, role: *mut i8, width: f64) {
+unsafe fn add_joist(f: &mut FrameDraft, g: &Platform, a: V, b: V, role: *mut i8, width: f64) {
     if dist(a, b) < 0.75f64 {
         return;
     }
-    let mut m: Timber = board(
-        (*g).level,
-        (*g).owner,
-        (*g).group,
-        role,
-        (*g).stock,
-        a,
-        b,
-        (*g).z,
-        (*g).z,
-    );
+    let mut m: Timber = board(g.level, g.owner, g.group, role, g.stock, a, b, g.z, g.z);
     if width > 0.0f64 {
         m.width = width;
     }
-    frame_add((*g).f, m);
+    f.add(m);
 }
 
 /// Most openings handled along one joist or rafter line.
@@ -2119,11 +2131,11 @@ fn span_choices(mut dirs: Vec<(V, f64)>) -> Vec<V> {
     choices
 }
 
-unsafe fn choose_span(g: *mut Platform, bay: &JoistBay, work: &mut BayWork) -> V {
+unsafe fn choose_span(g: &Platform, bay: &JoistBay, work: &mut BayWork) -> V {
     if !bay.marker.is_null() {
         return forward_span(unit(vec(bay.marker)));
     }
-    let supports: &[Support] = (*g).supports;
+    let supports: &[Support] = g.supports;
     let mut dirs: Vec<(V, f64)> = Vec::new();
     for pc in &bay.panels {
         tally_directions(&pc.p, &mut dirs);
@@ -2166,7 +2178,7 @@ unsafe fn choose_span(g: *mut Platform, bay: &JoistBay, work: &mut BayWork) -> V
     return chosen;
 }
 
-unsafe fn prepare_bay(g: *mut Platform, bay: &mut JoistBay, work: &mut BayWork) {
+unsafe fn prepare_bay(g: &Platform, bay: &mut JoistBay, work: &mut BayWork) {
     bay.marker = direction_line(g, bay);
     let dir: V = choose_span(g, bay, work);
     bay.dir = dir;
@@ -2204,7 +2216,8 @@ fn bay_alignment(bays: &[JoistBay], i: usize) -> (f64, i32) {
 }
 
 unsafe fn frame_joist_line(
-    g: *mut Platform,
+    f: &mut FrameDraft,
+    g: &Platform,
     bay: &JoistBay,
     work: &mut BayWork,
     padded: *mut Json,
@@ -2214,18 +2227,18 @@ unsafe fn frame_joist_line(
 ) {
     let u: V = bay.dir;
     let axis: V = perp(u);
-    let role: *mut i8 = if (*g).group == FRAME_FLOOR {
+    let role: *mut i8 = if g.group == FRAME_FLOOR {
         c"floor-joist".as_ptr().cast_mut()
     } else {
         c"ceiling-joist".as_ptr().cast_mut()
     };
-    let supports: &[Support] = (*g).supports;
-    let lap: f64 = (*g).lap;
+    let supports: &[Support] = g.supports;
+    let lap: f64 = g.lap;
     let mut holes = [Range1::default(); GAP_LIMIT];
     let origin: V = mul(axis, pos);
     bay_runs(bay, work, origin, u);
     for r in &work.runs {
-        if (*(*g).f).limited {
+        if f.limited {
             break;
         }
         cut_supports(supports, origin, u, r.lo, r.hi, &mut work.cuts);
@@ -2234,7 +2247,7 @@ unsafe fn frame_joist_line(
             let (mut a, mut b) = (pair[0], pair[1]);
             // Every second piece sits beside its neighbors so the ends can lap.
             let side: f64 = if interior && lap != 0.0 && j % 2 == 1 {
-                (if shifted { -1.0 } else { 1.0 }) * (*(*g).stock).width
+                (if shifted { -1.0 } else { 1.0 }) * (*g.stock).width
             } else {
                 0.0
             };
@@ -2247,13 +2260,13 @@ unsafe fn frame_joist_line(
             }
             let h = hole_gaps(padded, line, u, a, b, 0.01f64, &mut holes);
             if h >= GAP_LIMIT {
-                (*(*g).f).limited = true;
+                f.limited = true;
                 return;
             }
             for part in clear_spans(a, b, &holes[..h]) {
                 let start: V = add(line, mul(u, part.lo));
                 let end: V = add(line, mul(u, part.hi));
-                add_joist(g, start, end, role, 0.0f64);
+                add_joist(f, g, start, end, role, 0.0f64);
             }
         }
     }
@@ -2291,7 +2304,8 @@ fn block_offsets(prev: &[Timber], next: &[Timber], dir: V, parity: i32) -> Vec<f
 }
 
 unsafe fn block_between(
-    g: *mut Platform,
+    f: &mut FrameDraft,
+    g: &Platform,
     dir: V,
     axis: V,
     start: i32,
@@ -2302,15 +2316,12 @@ unsafe fn block_between(
     s0: f64,
     s1: f64,
 ) {
-    let f: *mut HouseFrame = (*g).f;
-    let width: f64 = (*(*g).stock).width;
-    if s1 - s0 > (*g).spacing * 1.6f64 || s1 - s0 < width + 2.0f64 {
+    let width: f64 = (*g.stock).width;
+    if s1 - s0 > g.spacing * 1.6f64 || s1 - s0 < width + 2.0f64 {
         return;
     }
     let offsets: Vec<f64> = {
-        // SAFETY: the frame holds `n` members. Both lines were placed before
-        // this call, and the view ends before any block is added.
-        let items: &[Timber] = unsafe { list((*f).items, (*f).n) };
+        let items = f.timbers();
         block_offsets(
             members(items, start, prev_end),
             members(items, mid, end),
@@ -2321,7 +2332,7 @@ unsafe fn block_between(
     for t in offsets {
         let x: V = position2(dir, axis, t, s0 + width * 0.5f64);
         let y: V = position2(dir, axis, t, s1 - width * 0.5f64);
-        add_joist(g, x, y, c"blocking".as_ptr().cast_mut(), 1.5f64);
+        add_joist(f, g, x, y, c"blocking".as_ptr().cast_mut(), 1.5f64);
     }
 }
 
@@ -2342,8 +2353,8 @@ fn side_corners(sides: &[(V, V)]) -> Vec<V> {
         .collect()
 }
 
-unsafe fn rim_joists(g: *mut Platform, bay: &mut JoistBay) {
-    if !(*g).rims {
+unsafe fn rim_joists(f: &mut FrameDraft, g: &Platform, bay: &mut JoistBay) {
+    if !g.rims {
         return;
     }
     for pc in &mut bay.panels {
@@ -2366,7 +2377,7 @@ unsafe fn rim_joists(g: *mut Platform, bay: &mut JoistBay) {
             let x: V = lines_meet(a, prev, add(a, off), u);
             let y: V = lines_meet(b, next, add(b, off), u);
             if dot(sub(y, x), u) > 1.0f64 {
-                add_joist(g, x, y, c"rim-joist".as_ptr().cast_mut(), 1.5f64);
+                add_joist(f, g, x, y, c"rim-joist".as_ptr().cast_mut(), 1.5f64);
             }
         }
         pc.inset = side_corners(&sides);
@@ -2440,7 +2451,8 @@ const TRIMMER_LIMIT: usize = 512;
 /// Frames the openings of a bay, adds their padded outlines to `padded` and
 /// returns the trimmer positions across the joists.
 unsafe fn trim_holes(
-    g: *mut Platform,
+    f: &mut FrameDraft,
+    g: &Platform,
     bay: &JoistBay,
     work: &mut BayWork,
     padded: *mut Json,
@@ -2448,14 +2460,14 @@ unsafe fn trim_holes(
     let mut trimmer: Vec<f64> = Vec::new();
     let dir: V = bay.dir;
     let axis: V = perp(dir);
-    for k in 0..count((*g).holes) {
-        let hole: *mut Json = at((*g).holes, k);
+    for k in 0..count(g.holes) {
+        let hole: *mut Json = at(g.holes, k);
         let slab: bool = flag(at(hole, 0), c"slab".as_ptr().cast_mut());
         if count(hole) < 3 || !opening_in_bay(bay, hole) {
             continue;
         }
         if count(hole) > 8192 {
-            (*(*g).f).limited = true;
+            f.limited = true;
             break;
         }
         push(padded, padded_opening(hole));
@@ -2477,7 +2489,7 @@ unsafe fn trim_holes(
                     if trimmer.len() < TRIMMER_LIMIT {
                         trimmer.push(dot(start, axis));
                     } else {
-                        (*(*g).f).limited = true;
+                        f.limited = true;
                     }
                     continue;
                 }
@@ -2487,6 +2499,7 @@ unsafe fn trim_holes(
                     let hi: f64 = fmin(dist(a, b), run.hi);
                     if hi - lo > shortest {
                         add_joist(
+                            f,
                             g,
                             add(start, mul(u, lo - 0.01f64)),
                             add(start, mul(u, hi + 0.01f64)),
@@ -2504,6 +2517,7 @@ unsafe fn trim_holes(
         bay_runs(bay, work, origin, dir);
         for run in &work.runs {
             add_joist(
+                f,
                 g,
                 add(origin, mul(dir, run.lo)),
                 add(origin, mul(dir, run.hi)),
@@ -2516,6 +2530,7 @@ unsafe fn trim_holes(
 }
 
 unsafe fn frame_bay(
+    f: &mut FrameDraft,
     mut g: Platform,
     bay: &mut JoistBay,
     work: &mut BayWork,
@@ -2549,14 +2564,14 @@ unsafe fn frame_bay(
     }
     let dir: V = bay.dir;
     let axis: V = perp(dir);
-    rim_joists(&raw mut g, bay);
+    rim_joists(f, &g, bay);
     let span: Range1 = bay_span(bay, axis);
     let positions = layout_positions(span, g.spacing, (*g.stock).width, ref_, LAYOUT_LIMIT);
     if positions.len() >= LAYOUT_LIMIT {
-        (*g.f).limited = true;
+        f.limited = true;
     }
     let padded: *mut Json = node(ARRAY);
-    let trimmer: Vec<f64> = trim_holes(&raw mut g, bay, work, padded);
+    let trimmer: Vec<f64> = trim_holes(f, &g, bay, work, padded);
     let width: f64 = (*g.stock).width;
     let mut prev: i32 = -1i32;
     let mut prev_end: i32 = -1i32;
@@ -2564,7 +2579,7 @@ unsafe fn frame_bay(
     let mut longest: f64 = 0.0f64;
     let mut prev_pos: f64 = 0.0f64;
     for &position in &positions {
-        if (*g.f).limited {
+        if f.limited {
             break;
         }
         let mut t: f64 = position;
@@ -2576,18 +2591,19 @@ unsafe fn frame_bay(
         if shifted {
             t += width;
         }
-        let before: i32 = (*g.f).n;
-        frame_joist_line(&raw mut g, bay, work, padded, t, interior, shifted);
-        let end: i32 = (*g.f).n;
+        let before = f.len();
+        frame_joist_line(f, &g, bay, work, padded, t, interior, shifted);
+        let end = f.len();
         if end == before {
             continue;
         }
-        for j in before..end {
-            longest = fmax(longest, timber_length((*g.f).items.offset(j as isize)));
+        for member in f.timbers().iter().skip(before as usize) {
+            longest = fmax(longest, member_length(member));
         }
         if g.blocks && prev >= 0 {
             block_between(
-                &raw mut g,
+                f,
+                &g,
                 dir,
                 axis,
                 prev,
@@ -2608,10 +2624,8 @@ unsafe fn frame_bay(
     if marker.is_null() && prev >= 0 {
         let corners = &bay.panels[bay.largest].p;
         let mut center = V::default();
-        let region = node(ARRAY);
         for &corner in corners {
             center = add(center, mul(corner, 1.0 / corners.len() as f64));
-            push(region, point(corner));
         }
         if !contains(corners, center) {
             center = label_point(corners, outline_area(corners));
@@ -2623,7 +2637,7 @@ unsafe fn frame_bay(
             level: g.level,
             parent: g.owner,
             group: g.group,
-            ..zeroed()
+            ..FrameNote::default()
         };
         snprintf(
             &raw mut note.label as *mut i8,
@@ -2637,8 +2651,7 @@ unsafe fn frame_bay(
             },
             g.spacing,
         );
-        frame_note(g.f, note, region);
-        drop(region);
+        f.note_points(note, corners);
     }
 }
 
@@ -2743,7 +2756,7 @@ unsafe fn joist_height(p: *mut Json, l: *mut Json, faces: *mut Faces, index: i32
 }
 
 unsafe fn platform_group(
-    f: *mut HouseFrame,
+    f: &mut FrameDraft,
     p: *mut Json,
     l: *mut Json,
     lines: *mut Json,
@@ -2774,7 +2787,6 @@ unsafe fn platform_group(
         },
         owner: l,
         holes: holes,
-        f: f,
         stock: joist_stock(p, l, ceiling),
         spacing: clamp(
             number(
@@ -2824,25 +2836,25 @@ unsafe fn platform_group(
         ),
         ..Default::default()
     };
-    let supports = find_supports(&raw mut g, !ceiling && below.is_null());
+    let supports = find_supports(f, &mut g, !ceiling && below.is_null());
     g.supports = &supports;
     let mut work = BayWork::default();
-    let mut bays = if (*f).limited {
+    let mut bays = if f.limited {
         Vec::new()
     } else {
         match panel_groups(PlanRef::from_raw(lines), g.supports) {
             Some(bays) => bays,
             None => {
-                (*f).limited = true;
+                f.limited = true;
                 Vec::new()
             }
         }
     };
     for bay in &mut bays {
-        prepare_bay(&raw mut g, bay, &mut work);
+        prepare_bay(&g, bay, &mut work);
     }
     for i in 0..bays.len() {
-        if (*f).limited {
+        if f.limited {
             break;
         }
         let (mut ref_, parity) = bay_alignment(&bays, i);
@@ -2852,14 +2864,14 @@ unsafe fn platform_group(
         if ceiling {
             g.z = num(l, c"elevation".as_ptr().cast_mut()) + height;
         }
-        frame_bay(g, &mut bays[i], &mut work, ref_, parity);
+        frame_bay(f, g, &mut bays[i], &mut work, ref_, parity);
     }
     drop(lines);
     drop(holes);
 }
 
 unsafe fn platform_frame(
-    f: *mut HouseFrame,
+    f: &mut FrameDraft,
     p: *mut Json,
     l: *mut Json,
     faces: *mut Faces,
@@ -2972,7 +2984,7 @@ unsafe fn platform_frame(
                     }
                 }
                 if !ceiling {
-                    (*f).subfloor += fabs(polygon_signed_area(ring));
+                    f.subfloor += fabs(polygon_signed_area(ring));
                 }
                 let height: f64 = if (ceiling as i32) != 0 {
                     joist_height(p, l, faces, j)
@@ -3071,7 +3083,7 @@ unsafe fn platform_frame(
                     ceiling,
                     num(group, c"height".as_ptr().cast_mut()),
                 );
-                if (*f).limited {
+                if f.limited {
                     break 'cycle3;
                 }
             }
@@ -3184,7 +3196,7 @@ unsafe fn frame_plate(p: *mut Json, l: *mut Json, mut known: *mut Faces) -> f64 
         });
 }
 
-unsafe fn web_member(f: *mut HouseFrame, mut m: Timber, dir: V, a: V, b: V, ya: f64, yb: f64) {
+unsafe fn web_member(f: &mut FrameDraft, mut m: Timber, dir: V, a: V, b: V, ya: f64, yb: f64) {
     if hypot(dist(a, b), ya - yb) < 3.0f64 {
         return;
     }
@@ -3202,7 +3214,7 @@ unsafe fn web_member(f: *mut HouseFrame, mut m: Timber, dir: V, a: V, b: V, ya: 
     if m.axis.y < 0.0f64 {
         m.axis = times(m.axis, -1i32 as f64);
     }
-    frame_add(f, m);
+    f.add(m);
 }
 
 unsafe fn truss_label(m: *mut Timber, kind: *mut i8, span: f64, pitch: f64) {
@@ -3245,7 +3257,6 @@ struct RoofLayout<'a> {
     pub plane: PitchFrame,
     pub l: *mut Json,
     pub s: *mut Json,
-    pub f: *mut HouseFrame,
     pub edges: &'a [RoofLine],
     pub plate: f64,
     pub spacing: f64,
@@ -3293,7 +3304,13 @@ fn end_cut(layout: RoofLayout, e: Option<RoofLine>) -> f64 {
     0.0f64
 }
 
-unsafe fn tie_rafters(layout: RoofLayout, other: *mut Json, mut x: f64, peak: f64) {
+unsafe fn tie_rafters(
+    f: &mut FrameDraft,
+    layout: RoofLayout,
+    other: *mut Json,
+    mut x: f64,
+    peak: f64,
+) {
     let g: PitchFrame = layout.plane;
     let partner: PitchFrame = pitch_frame(other);
     if g.slope < 1e-06f64 || strcmp(id(g.o), id(other)) >= 0 {
@@ -3315,20 +3332,17 @@ unsafe fn tie_rafters(layout: RoofLayout, other: *mut Json, mut x: f64, peak: f6
         return;
     }
     y -= 2.75f64;
-    frame_add(
-        layout.f,
-        board(
-            layout.l,
-            g.o,
-            FRAME_ROOF,
-            c"collar-tie".as_ptr().cast_mut(),
-            lumber(c"2x6".as_ptr().cast_mut()),
-            on_slope(g, x, start),
-            on_slope(g, x, finish),
-            y,
-            y,
-        ),
-    );
+    f.add(board(
+        layout.l,
+        g.o,
+        FRAME_ROOF,
+        c"collar-tie".as_ptr().cast_mut(),
+        lumber(c"2x6".as_ptr().cast_mut()),
+        on_slope(g, x, start),
+        on_slope(g, x, finish),
+        y,
+        y,
+    ));
 }
 
 /// The webs of half a truss and how many there are. Each is the distance up
@@ -3369,6 +3383,7 @@ fn truss_webs(
 }
 
 unsafe fn truss_half(
+    f: &mut FrameDraft,
     layout: RoofLayout,
     mut m: Timber,
     other: *mut Json,
@@ -3408,16 +3423,23 @@ unsafe fn truss_half(
             g.slope * 12.0f64,
         );
     }
-    frame_add(layout.f, m);
+    f.add(m);
     let (webs, n) = truss_webs(raised, other.is_null(), first, heel, peak, run);
     for &[lo, hi] in &webs[..n] {
         let a: V = on_slope(g, x, lo);
         let b: V = on_slope(g, x, hi);
-        web_member(layout.f, m, g.u, a, b, bc, below + (hi - base) * g.slope);
+        web_member(f, m, g.u, a, b, bc, below + (hi - base) * g.slope);
     }
 }
 
-unsafe fn rafter_interval(layout: RoofLayout, x: f64, lo: f64, hi: f64, index: i32) {
+unsafe fn rafter_interval(
+    f: &mut FrameDraft,
+    layout: RoofLayout,
+    x: f64,
+    lo: f64,
+    hi: f64,
+    index: i32,
+) {
     let g: PitchFrame = layout.plane;
     let e0: Option<RoofLine> = roof_end(layout, on_slope(g, x, lo));
     let e1: Option<RoofLine> = roof_end(layout, on_slope(g, x, hi));
@@ -3469,13 +3491,14 @@ unsafe fn rafter_interval(layout: RoofLayout, x: f64, lo: f64, hi: f64, index: i
     if g.truss {
         m.chord = c"top".as_ptr().cast_mut();
     }
-    frame_add(layout.f, m);
+    f.add(m);
     if index < 0 {
         return;
     }
     if g.truss {
         if e0.is_some_and(|e| e.kind == EDGE_EAVE) {
             truss_half(
+                f,
                 layout,
                 m,
                 other,
@@ -3488,11 +3511,11 @@ unsafe fn rafter_interval(layout: RoofLayout, x: f64, lo: f64, hi: f64, index: i
         && (index % (fmax(1.0f64, round(48.0f64 / layout.spacing)) as i32)) == 0
         && (option(layout.s, c"collarTies".as_ptr().cast_mut(), true) as i32) != 0
     {
-        tie_rafters(layout, other, x, hi);
+        tie_rafters(f, layout, other, x, hi);
     }
 }
 
-unsafe fn rafter_line(layout: RoofLayout, x: f64, index: i32, target: f64) {
+unsafe fn rafter_line(f: &mut FrameDraft, layout: RoofLayout, x: f64, index: i32, target: f64) {
     let g: PitchFrame = layout.plane;
     let origin: V = mul(g.t, x);
     let mut spans = [Range1::default(); GAP_LIMIT];
@@ -3508,13 +3531,13 @@ unsafe fn rafter_line(layout: RoofLayout, x: f64, index: i32, target: f64) {
     );
     {
         let mut i: i32 = 0;
-        while i < n && !(*layout.f).limited {
+        while i < n && !f.limited {
             {
                 let r: Range1 = spans[i as usize];
                 let openings: *mut Json = roof_openings(g.o);
                 let k = hole_gaps(openings, origin, g.u, r.lo, r.hi, 3.0f64, &mut cuts);
                 for part in clear_spans(r.lo, r.hi, &cuts[..k]) {
-                    rafter_interval(layout, x, part.lo, part.hi, index);
+                    rafter_interval(f, layout, x, part.lo, part.hi, index);
                 }
                 if (index < 0
                     && !g.truss
@@ -3529,25 +3552,22 @@ unsafe fn rafter_line(layout: RoofLayout, x: f64, index: i32, target: f64) {
                     );
                     {
                         let mut y: f64 = r.lo + spacing;
-                        while y < r.hi - 6.0f64 && !(*layout.f).limited {
+                        while y < r.hi - 6.0f64 && !f.limited {
                             {
                                 let a: V = on_slope(g, x + dx, y);
                                 let b: V = on_slope(g, target - dx, y);
                                 let z: f64 = rafter_top(g, a) - g.slope * 0.75f64 - 1.75f64;
-                                frame_add(
-                                    layout.f,
-                                    board(
-                                        layout.l,
-                                        g.o,
-                                        FRAME_ROOF,
-                                        c"lookout".as_ptr().cast_mut(),
-                                        lumber(c"2x4".as_ptr().cast_mut()),
-                                        a,
-                                        b,
-                                        z,
-                                        z,
-                                    ),
-                                );
+                                f.add(board(
+                                    layout.l,
+                                    g.o,
+                                    FRAME_ROOF,
+                                    c"lookout".as_ptr().cast_mut(),
+                                    lumber(c"2x4".as_ptr().cast_mut()),
+                                    a,
+                                    b,
+                                    z,
+                                    z,
+                                ));
                             }
                             y += spacing;
                         }
@@ -3559,7 +3579,7 @@ unsafe fn rafter_line(layout: RoofLayout, x: f64, index: i32, target: f64) {
     }
 }
 
-unsafe fn roof_hole_headers(layout: RoofLayout) {
+unsafe fn roof_hole_headers(f: &mut FrameDraft, layout: RoofLayout) {
     let g: PitchFrame = layout.plane;
     let holes: *mut Json = roof_openings(g.o);
     {
@@ -3614,7 +3634,7 @@ unsafe fn roof_hole_headers(layout: RoofLayout) {
                                             rafter_top(g, pb) - delta,
                                         );
                                         m.axis = normalized(here3(mul(g.u, -g.slope), 1.0f64));
-                                        frame_add(layout.f, m);
+                                        f.add(m);
                                     }
                                     k += 1;
                                 }
@@ -3629,9 +3649,9 @@ unsafe fn roof_hole_headers(layout: RoofLayout) {
     }
 }
 
-unsafe fn roof_plane_frame(layout: RoofLayout, reference: V) {
+unsafe fn roof_plane_frame(f: &mut FrameDraft, layout: RoofLayout, reference: V) {
     let g: PitchFrame = layout.plane;
-    (*layout.f).sheathing += roof_footprint_area(g.o) * g.secant;
+    f.sheathing += roof_footprint_area(g.o) * g.secant;
     if length(g.u) < 0.9f64 {
         return;
     }
@@ -3654,23 +3674,23 @@ unsafe fn roof_plane_frame(layout: RoofLayout, reference: V) {
     let positions = layout_positions(span, layout.spacing, 1.5f64, ref_, LAYOUT_LIMIT);
     let n = positions.len();
     if n >= LAYOUT_LIMIT {
-        (*layout.f).limited = true;
+        f.limited = true;
     }
     if n > 0 && span.lo - across.lo > 3.0f64 {
         let next: f64 = positions[usize::from(n > 1)];
-        rafter_line(layout, across.lo + 0.75f64, -1i32, next);
+        rafter_line(f, layout, across.lo + 0.75f64, -1i32, next);
     }
     for (i, &x) in positions.iter().enumerate() {
-        if (*layout.f).limited {
+        if f.limited {
             break;
         }
-        rafter_line(layout, x, i as i32, 0.0f64);
+        rafter_line(f, layout, x, i as i32, 0.0f64);
     }
     if n > 0 && across.hi - span.hi > 3.0f64 {
         let next: f64 = positions[n.saturating_sub(2)];
-        rafter_line(layout, across.hi - 0.75f64, -1i32, next);
+        rafter_line(f, layout, across.hi - 0.75f64, -1i32, next);
     }
-    roof_hole_headers(layout);
+    roof_hole_headers(f, layout);
     let mut note: FrameNote = FrameNote {
         pos: on_slope(g, (span.hi + span.lo) * 0.5f64, (run.lo + run.hi) * 0.5f64),
         u: g.u,
@@ -3678,7 +3698,7 @@ unsafe fn roof_plane_frame(layout: RoofLayout, reference: V) {
         level: layout.l,
         parent: g.o,
         group: FRAME_ROOF,
-        ..zeroed()
+        ..FrameNote::default()
     };
     snprintf(
         &raw mut note.label as *mut i8,
@@ -3696,7 +3716,7 @@ unsafe fn roof_plane_frame(layout: RoofLayout, reference: V) {
         },
         layout.spacing,
     );
-    frame_note(layout.f, note, g.ring);
+    f.note(note, PlanRef::from_raw(g.ring));
 }
 
 /* Framing follows the pitch of each plane. An exposed diagonal edge
@@ -3813,7 +3833,7 @@ fn pitch_line(g: PitchFrame, sign: f64, a: V, b: V, ha: f64, hb: f64) -> RoofLin
     }
 }
 
-unsafe fn pitch_edges(p: *mut Json, l: *mut Json, f: *mut HouseFrame) -> Option<RoofEdges> {
+unsafe fn pitch_edges(p: *mut Json, l: *mut Json, f: &mut FrameDraft) -> Option<RoofEdges> {
     let planes = get(p, c"roofPlanes".as_ptr().cast_mut());
     let mut frames = Vec::new();
     let mut total = 0;
@@ -3824,7 +3844,7 @@ unsafe fn pitch_edges(p: *mut Json, l: *mut Json, f: *mut HouseFrame) -> Option<
         }
         let n = count(get(o, c"outline".as_ptr().cast_mut())) as usize;
         if n > 16384 - total {
-            (*f).limited = true;
+            f.limited = true;
             return None;
         }
         if n >= 3 {
@@ -3872,13 +3892,12 @@ unsafe fn pitch_edges(p: *mut Json, l: *mut Json, f: *mut HouseFrame) -> Option<
     })
 }
 
-unsafe fn frame_roofs(f: *mut HouseFrame, p: *mut Json, l: *mut Json, faces: *mut Faces) {
+unsafe fn frame_roofs(f: &mut FrameDraft, p: *mut Json, l: *mut Json, faces: *mut Faces) {
     let s: *mut Json = settings(p);
     let lines: *mut Json = get(p, c"framingLines".as_ptr().cast_mut());
     let mut layout = RoofLayout {
         l: l,
         s: s,
-        f: f,
         plate: frame_plate(p, l, faces),
         spacing: clamp(
             number(s, c"rafterSpacing".as_ptr().cast_mut(), 24.0f64),
@@ -3907,16 +3926,16 @@ unsafe fn frame_roofs(f: *mut HouseFrame, p: *mut Json, l: *mut Json, faces: *mu
         }
     }
     for (plane, range) in &roof.planes {
-        if (*f).limited {
+        if f.limited {
             return;
         }
         layout.plane = *plane;
         layout.edges = &roof.edges[range.clone()];
-        roof_plane_frame(layout, reference);
+        roof_plane_frame(f, layout, reference);
     }
     let eaves = roof.edges.iter().filter(|e| e.kind == EDGE_EAVE);
     for &e in eaves.chain(roof.beams.iter().map(|(e, _)| e)) {
-        if (*f).limited {
+        if f.limited {
             break;
         }
         let len = dist(e.a, e.b);
@@ -3927,20 +3946,17 @@ unsafe fn frame_roofs(f: *mut HouseFrame, p: *mut Json, l: *mut Json, faces: *mu
         if e.kind == EDGE_EAVE && (layout.fascia as i32) != 0 && len >= 6.0f64 {
             let shift: V = mul(e.out, -0.75f64);
             let y: f64 = rafter_top(g, e.a) - (*g.stock).depth * 0.5f64;
-            frame_add(
-                f,
-                board(
-                    l,
-                    g.o,
-                    FRAME_ROOF,
-                    c"subfascia".as_ptr().cast_mut(),
-                    g.stock,
-                    add(add(e.a, e.ma), shift),
-                    add(add(e.b, e.mb), shift),
-                    y,
-                    y,
-                ),
-            );
+            f.add(board(
+                l,
+                g.o,
+                FRAME_ROOF,
+                c"subfascia".as_ptr().cast_mut(),
+                g.stock,
+                add(add(e.a, e.ma), shift),
+                add(add(e.b, e.mb), shift),
+                y,
+                y,
+            ));
             continue;
         }
         let ridge: bool = e.kind == EDGE_RIDGE || e.kind == EDGE_TOP;
@@ -3973,34 +3989,50 @@ unsafe fn frame_roofs(f: *mut HouseFrame, p: *mut Json, l: *mut Json, faces: *mu
             }
         }
         let drop: f64 = (*stock).depth * hypot(1.0f64, (e.hb - e.ha) / len) * 0.5f64 + g.drop;
-        frame_add(
-            f,
-            board(
-                l,
-                e.plane,
-                FRAME_ROOF,
-                if (ridge as i32) != 0 {
-                    c"ridge".as_ptr().cast_mut()
+        f.add(board(
+            l,
+            e.plane,
+            FRAME_ROOF,
+            if (ridge as i32) != 0 {
+                c"ridge".as_ptr().cast_mut()
+            } else {
+                (if e.kind == EDGE_HIP {
+                    c"hip".as_ptr().cast_mut()
                 } else {
-                    (if e.kind == EDGE_HIP {
-                        c"hip".as_ptr().cast_mut()
-                    } else {
-                        c"valley".as_ptr().cast_mut()
-                    })
-                },
-                stock,
-                e.a,
-                e.b,
-                e.ha - drop,
-                e.hb - drop,
-            ),
-        );
+                    c"valley".as_ptr().cast_mut()
+                })
+            },
+            stock,
+            e.a,
+            e.b,
+            e.ha - drop,
+            e.hb - drop,
+        ));
     }
 }
 
+/// # Safety
+/// The frame owns its initialized CRT arrays. The plan, level, and any
+/// supplied faces are readable for generation. Referenced plan rows must
+/// outlive subsequent use of the generated members.
 #[no_mangle]
 pub unsafe extern "C" fn auto_frame(
     f: *mut HouseFrame,
+    p: *mut Json,
+    l: *mut Json,
+    faces: *mut Faces,
+    index: i32,
+    mask: u32,
+) {
+    unsafe {
+        FrameDraft::extend_native(f, |draft| {
+            generate_auto_frame(draft, p, l, faces, index, mask)
+        })
+    }
+}
+
+pub(crate) unsafe fn generate_auto_frame(
+    f: &mut FrameDraft,
     p: *mut Json,
     l: *mut Json,
     faces: *mut Faces,
@@ -4280,7 +4312,7 @@ pub unsafe extern "C" fn draw_member(
     return o;
 }
 
-unsafe fn drawn_floor_truss(f: *mut HouseFrame, p: *mut Json, l: *mut Json, line: *mut Json) {
+unsafe fn drawn_floor_truss(f: &mut FrameDraft, p: *mut Json, l: *mut Json, line: *mut Json) {
     let a: V = pt(line, c"a".as_ptr().cast_mut());
     let b: V = pt(line, c"b".as_ptr().cast_mut());
     let u: V = unit(vec(line));
@@ -4308,7 +4340,7 @@ unsafe fn drawn_floor_truss(f: *mut HouseFrame, p: *mut Json, l: *mut Json, line
     m.source = line;
     m.width = m.depth;
     m.depth = 1.5f64;
-    frame_add(f, m);
+    f.add(m);
     m.a.y = {
         let value = (top - depth) + 0.75f64;
         m.b.y = value;
@@ -4323,7 +4355,7 @@ unsafe fn drawn_floor_truss(f: *mut HouseFrame, p: *mut Json, l: *mut Json, line
         round(depth * 8.0f64) / 8.0f64,
     );
     truss_label(&raw mut m, &raw mut label as *mut i8, len, -1i32 as f64);
-    frame_add(f, m);
+    f.add(m);
     m.width = 1.5f64;
     m.depth = 3.5f64;
     m.size = c"2x4".as_ptr().cast_mut();
@@ -4333,7 +4365,7 @@ unsafe fn drawn_floor_truss(f: *mut HouseFrame, p: *mut Json, l: *mut Json, line
     let step: f64 = (len - 3.5f64) / (panels as f64);
     {
         let mut i: i32 = 0;
-        while i <= panels && !(*f).limited {
+        while i <= panels && !f.limited {
             {
                 let x: V = add(a, mul(u, 1.75f64 + (i as f64) * step));
                 if i == 0 || i == panels {
@@ -4385,7 +4417,7 @@ fn chord_peak(tops: &[f64], i: usize) -> bool {
     tops[i] >= tops[i - 1] && tops[i] >= tops[i + 1]
 }
 
-unsafe fn drawn_roof_truss(f: *mut HouseFrame, p: *mut Json, l: *mut Json, line: *mut Json) {
+unsafe fn drawn_roof_truss(f: &mut FrameDraft, p: *mut Json, l: *mut Json, line: *mut Json) {
     let a: V = pt(line, c"a".as_ptr().cast_mut());
     let b: V = pt(line, c"b".as_ptr().cast_mut());
     let u: V = unit(vec(line));
@@ -4437,7 +4469,7 @@ unsafe fn drawn_roof_truss(f: *mut HouseFrame, p: *mut Json, l: *mut Json, line:
     };
     {
         let mut k: i32 = 0;
-        while k < plies && !(*f).limited {
+        while k < plies && !f.limited {
             {
                 let base: V = add(
                     a,
@@ -4479,11 +4511,11 @@ unsafe fn drawn_roof_truss(f: *mut HouseFrame, p: *mut Json, l: *mut Json, line:
                         -1i32 as f64,
                     );
                 }
-                frame_add(f, m);
+                f.add(m);
                 let mut previous: i32 = first;
                 {
                     let mut i: i32 = first;
-                    'cycle3: while i <= last && !(*f).limited {
+                    'cycle3: while i <= last && !f.limited {
                         {
                             if i > first && i < last && chord_straight(&tops, i as usize, step) {
                                 {
@@ -4536,7 +4568,7 @@ unsafe fn drawn_roof_truss(f: *mut HouseFrame, p: *mut Json, l: *mut Json, line:
                             );
                             chord.chord = c"top".as_ptr().cast_mut();
                             chord.source = line;
-                            frame_add(f, chord);
+                            f.add(chord);
                             if dist(from, end) >= 72.0f64 {
                                 let rising: bool = tops[i as usize] > tops[previous as usize];
                                 let lo: V = if (rising as i32) != 0 { from } else { end };
@@ -4618,7 +4650,7 @@ fn block_gap(x: &BlockPoint, y: &BlockPoint) -> Option<(f64, f64, f64)> {
     Some((start, end, (x.y + y.y) * 0.5f64))
 }
 
-unsafe fn drawn_blocks(f: *mut HouseFrame, p: *mut Json, l: *mut Json, line: *mut Json) {
+unsafe fn drawn_blocks(f: &mut FrameDraft, p: *mut Json, l: *mut Json, line: *mut Json) {
     let a: V = pt(line, c"a".as_ptr().cast_mut());
     let u: V = unit(vec(line));
     let len: f64 = length(vec(line));
@@ -4637,9 +4669,7 @@ unsafe fn drawn_blocks(f: *mut HouseFrame, p: *mut Json, l: *mut Json, line: *mu
     );
     let mut xs: Vec<BlockPoint> = Vec::new();
     {
-        // SAFETY: the frame holds `n` members. The view ends before a block is
-        // added, which is the only thing that can move them.
-        let items: &[Timber] = unsafe { list((*f).items, (*f).n) };
+        let items = f.timbers();
         for m in items {
             if m.level != l
                 || (!(strcmp(m.role, c"floor-joist".as_ptr().cast_mut()) == 0)
@@ -4666,7 +4696,7 @@ unsafe fn drawn_blocks(f: *mut HouseFrame, p: *mut Json, l: *mut Json, line: *mu
     xs.sort_unstable_by(|a, b| by_offset(a.t, b.t));
     let mut index: i32 = 0;
     for pair in xs.windows(2) {
-        if (*f).limited {
+        if f.limited {
             break;
         }
         let (x, y) = (pair[0], pair[1]);
@@ -4693,16 +4723,24 @@ unsafe fn drawn_blocks(f: *mut HouseFrame, p: *mut Json, l: *mut Json, line: *mu
         m.source = line;
         m.width = 1.5f64;
         m.depth = fmin(x.depth, y.depth);
-        frame_add(f, m);
+        f.add(m);
     }
 }
 
+/// # Safety
+/// The frame owns its initialized CRT arrays. The plan, level, and any
+/// supplied faces are readable for generation. Referenced plan rows must
+/// outlive subsequent use of the generated members.
 #[no_mangle]
 pub unsafe extern "C" fn manual_frame(f: *mut HouseFrame, p: *mut Json, l: *mut Json) {
+    unsafe { FrameDraft::extend_native(f, |draft| generate_manual_frame(draft, p, l)) }
+}
+
+pub(crate) unsafe fn generate_manual_frame(f: &mut FrameDraft, p: *mut Json, l: *mut Json) {
     let lines: *mut Json = get(p, c"framingLines".as_ptr().cast_mut());
     {
         let mut stage: i32 = 0;
-        while stage < 2 && !(*f).limited {
+        while stage < 2 && !f.limited {
             {
                 let mut i: i32 = 0;
                 'cycle2: while i < count(lines) {
@@ -4747,7 +4785,7 @@ pub unsafe extern "C" fn manual_frame(f: *mut HouseFrame, p: *mut Json, l: *mut 
                                 drawn_roof_truss(f, p, l, line);
                             }
                         }
-                        if (*f).limited {
+                        if f.limited {
                             break 'cycle2;
                         }
                     }
@@ -4819,7 +4857,6 @@ mod tests {
 
     fn panel(rough: &[Rough], cap: usize) -> PanelFrame<'_> {
         PanelFrame {
-            f: null_mut(),
             strip: Strip::default(),
             start: 0.0,
             end: 100.0,

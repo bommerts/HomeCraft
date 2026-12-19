@@ -1041,26 +1041,6 @@ pub unsafe extern "C" fn opening_marks(p: *mut Json) -> *mut Json {
     marks.into_raw()
 }
 
-/// Owns the timbers and notes of one generated frame.
-struct FrameParts(HouseFrame);
-
-impl FrameParts {
-    fn timbers(&self) -> &[Timber] {
-        if self.0.items.is_null() || self.0.n <= 0 {
-            return &[];
-        }
-        // SAFETY: the frame owns `n` initialized timbers until it is dropped.
-        unsafe { std::slice::from_raw_parts(self.0.items, self.0.n as usize) }
-    }
-}
-
-impl Drop for FrameParts {
-    fn drop(&mut self) {
-        // SAFETY: one owner, with no remaining references to the arrays.
-        unsafe { free_frame(&raw mut self.0) }
-    }
-}
-
 #[derive(Clone, Copy)]
 struct Cut<'a> {
     floor: i32,
@@ -1092,21 +1072,12 @@ fn take_cuts<'a, 'b>(rest: &mut &'b [Cut<'a>]) -> Option<(Cut<'a>, usize)> {
 }
 
 /// The cut list entry for one timber, to the nearest eighth of an inch.
-fn timber_cut<'a>(src: Source<'a>, m: &'a Timber) -> Cut<'a> {
+fn timber_cut<'a>(src: Source<'a>, member: BuiltMember<'a>) -> Cut<'a> {
     let roles = src.catalog.field(c"timberRoles");
-    // SAFETY: a timber names its role and stock with terminated text, and its
-    // level is a node of the unchanged plan. Stock entries are permanent.
-    let (role, size, level, len) = unsafe {
-        let name = borrowed(m.size);
-        let stock = lumber(m.size);
-        let size = if borrowed((*stock).size) == name {
-            borrowed(stock_label(stock))
-        } else {
-            name
-        };
-        let len = member_length(m);
-        (borrowed(m.role), size, PlanRef::from_raw(m.level), len)
-    };
+    let role = member.role;
+    let size = member.size_label();
+    let level = member.level;
+    let len = member_length(member.timber);
     Cut {
         floor: src.level_position(level.id()),
         order: roles
@@ -1125,8 +1096,8 @@ fn frame_rows(src: Source<'_>, limited: &mut bool) -> ScheduleTree {
     let mut rows = tree.edit();
     let every = FRAME_EVERY as u32;
     // SAFETY: the plan is live, and the guard takes over the new frame.
-    let frame = unsafe { FrameParts(build_frame(src.plan.raw(), every, false, null_mut())) };
-    let mut cuts: Vec<Cut> = frame.timbers().iter().map(|m| timber_cut(src, m)).collect();
+    let frame = unsafe { FrameParts::build(src.plan.view(), every, false, None) };
+    let mut cuts: Vec<Cut> = frame.members().map(|m| timber_cut(src, m)).collect();
     crt_sort(&mut cuts, cut_order);
     let mut rest = &cuts[..];
     while let Some((cut, n)) = take_cuts(&mut rest) {
@@ -1141,7 +1112,7 @@ fn frame_rows(src: Source<'_>, limited: &mut bool) -> ScheduleTree {
         dimension_text(src, &mut r, c"length", cut.length);
         r.set_number(c"count", n as f64);
     }
-    *limited |= frame.0.limited;
+    *limited |= frame.limited();
     tree
 }
 
