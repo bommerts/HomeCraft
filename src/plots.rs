@@ -492,11 +492,11 @@ unsafe fn project_scene(p: *mut Projection, o: *mut Json) {
     }
     if !cam.is_null() {
         let cam = PlanRef::from_raw(cam);
-        let mut options = render_settings_for(PlanRef::from_raw(plan()), cam);
+        let options = render_settings_for(PlanRef::from_raw(plan()), cam);
         let Some(mut pose) = cam.duplicate() else {
             return;
         };
-        render_slices(options.as_mut_ptr(), pose.as_mut_ptr());
+        apply_render_slices(options.view(), pose.edit());
         build_view(&raw mut s, pose.as_mut_ptr());
     } else {
         build_view(&raw mut s, null_mut::<Json>());

@@ -1647,7 +1647,7 @@ unsafe fn model_pick(x: i32, y: i32, select_member: bool) -> Option<PaintHit> {
     }
     let mut camera = unsafe { captured_camera() };
     let mut options = unsafe { active_render_settings() };
-    unsafe { display_slices(options.as_mut_ptr(), camera.as_mut_ptr()) };
+    unsafe { apply_display_slices(options.view(), camera.edit()) };
     let ortho = camera.view().is(c"kind", c"orthographic");
     let walk = view == WALK_VIEW;
     let overview = view == FLOOR_VIEW;
@@ -1814,7 +1814,7 @@ fn walk_pose(job: &Job, route: &mut Playback, fraction: f64) -> Lens {
 
 unsafe fn trace_settings(job: &mut Job, options: PlanRef<'_>) {
     job.render = options.duplicate().unwrap_or_else(Owned::empty_object);
-    display_slices(job.render.as_mut_ptr(), job.camera.as_mut_ptr());
+    unsafe { apply_display_slices(job.render.view(), job.camera.edit()) };
     let eye = vector3(job.camera.view().field(c"position"));
     let target = vector3(job.camera.view().field(c"target"));
     sky_build(
@@ -2483,7 +2483,7 @@ pub unsafe extern "C" fn trace_samples() -> i32 {
     }
     let mut options = active_render_settings();
     let mut camera = unsafe { captured_camera() };
-    display_slices(options.as_mut_ptr(), camera.as_mut_ptr());
+    unsafe { apply_display_slices(options.view(), camera.edit()) };
     scene_sun(options.as_mut_ptr(), plan(), image.forward);
     let current = preview_key(options.as_mut_ptr(), camera.as_mut_ptr())
         == LIVE.with_borrow(|state| state.signature);

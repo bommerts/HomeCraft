@@ -272,70 +272,147 @@ pub unsafe extern "C" fn cut_triangle(
     }
 }
 
-// Only temporary view snapshots receive the current floor limit. Saved cameras,
-// sheet drawings and model exports stay independent of this window setting.
+/// Copy only the cut controls. A legacy caller can supply options from
+/// inside the camera, even from the _slices object about to be replaced.
+struct CameraSlices {
+    hide: Option<bool>,
+    cuts: Option<json::Owned>,
+}
 
-#[no_mangle]
-pub unsafe extern "C" fn display_slices(options: *mut Json, camera: *mut Json) {
-    render_slices(options, camera);
-    if !camera.is_null()
-        && (app().hide_above.get() as i32) != 0
-        && app().preview_hosts.get().is_null()
-        && (!app().printing.get() || (app().image_output.get() as i32) != 0)
-        && !walker_view()
-        && !walk_playing()
-        && get(camera, c"section".as_ptr().cast_mut()).is_null()
-        && !is(
-            camera,
-            c"view".as_ptr().cast_mut(),
-            c"floor-overview".as_ptr().cast_mut(),
-        )
-        && !floor_data().is_null()
-    {
-        setstr(camera, c"_topLevel".as_ptr().cast_mut(), level_id());
+impl CameraSlices {
+    fn read(options: PlanRef<'_>) -> Self {
+        let hide = options
+            .has(c"hideFacingWalls")
+            .then(|| options.flag(c"hideFacingWalls"));
+        let active = [c"sliceX", c"sliceY", c"sliceZ"]
+            .into_iter()
+            .any(|key| options.flag(key));
+        let cuts = active.then(|| {
+            let mut cuts = json::Owned::empty_object();
+            for key in [
+                c"sliceX",
+                c"sliceY",
+                c"sliceZ",
+                c"sliceXPos",
+                c"sliceYPos",
+                c"sliceZPos",
+                c"sliceXFrom",
+                c"sliceYFrom",
+            ] {
+                cuts.edit().copy_field(options, key);
+            }
+            cuts
+        });
+        Self { hide, cuts }
+    }
+
+    fn apply(self, mut camera: PlanEdit<'_>, level: Option<&std::ffi::CStr>) {
+        if let Some(hide) = self.hide {
+            camera.set_flag(c"hideFacing", hide);
+        }
+        camera.unset(c"_topLevel");
+        camera.unset(c"_slices");
+        if let Some(cuts) = self.cuts {
+            camera.replace(c"_slices", cuts);
+        }
+        if let Some(level) = level.filter(|_| {
+            !camera.view().has(c"section") && !camera.view().is(c"view", c"floor-overview")
+        }) {
+            camera.set_text(c"_topLevel", level);
+        }
     }
 }
 
+/// Saved poses, sheet drawings and model exports are independent of the
+/// floor visibility setting currently selected in the editor.
+pub(crate) fn apply_render_slices(options: PlanRef<'_>, camera: PlanEdit<'_>) {
+    CameraSlices::read(options).apply(camera, None);
+}
+
+/// # Safety
+/// Only called with a live drawing on its owning thread. Read the floor
+/// identifier before editing any camera that may belong to that drawing.
+unsafe fn display_limit() -> Option<std::ffi::CString> {
+    if !editor_available() {
+        return None;
+    }
+    let editor = app();
+    if !editor.hide_above.get()
+        || !editor.preview_hosts.get().is_null()
+        || (editor.printing.get() && !editor.image_output.get())
+        || walker_view()
+        || walk_playing()
+    {
+        return None;
+    }
+    let level = unsafe { PlanRef::from_raw(plan()) }
+        .field(c"levels")
+        .at(editor.level.get());
+    (!level.is_null()).then(|| level.id().to_owned())
+}
+
+/// # Safety
+/// The editor owns its current plan. The target is a private camera draft.
+pub(crate) unsafe fn apply_display_slices(options: PlanRef<'_>, camera: PlanEdit<'_>) {
+    let level = unsafe { display_limit() };
+    CameraSlices::read(options).apply(camera, level.as_deref());
+}
+
+/// # Safety
+/// Run on the editor thread with a live plan. The camera is writable
+/// and the options are readable until copied. Both may be null.
+#[no_mangle]
+pub unsafe extern "C" fn display_slices(options: *mut Json, camera: *mut Json) {
+    if camera.is_null() {
+        return;
+    }
+    let level = unsafe { display_limit() };
+    let settings = CameraSlices::read(unsafe { PlanRef::from_raw(options) });
+    settings.apply(unsafe { PlanEdit::from_raw(camera) }, level.as_deref());
+}
+
+/// # Safety
+/// The options are null or readable until copied. A non-null camera is
+/// writable with exclusive access for the rest of this call.
 #[no_mangle]
 pub unsafe extern "C" fn render_slices(options: *mut Json, camera: *mut Json) {
     if camera.is_null() {
         return;
     }
-    if !get(options, c"hideFacingWalls".as_ptr().cast_mut()).is_null() {
-        setbool(
-            camera,
-            c"hideFacing".as_ptr().cast_mut(),
-            flag(options, c"hideFacingWalls".as_ptr().cast_mut()),
-        );
-    }
-    unset(camera, c"_topLevel".as_ptr().cast_mut());
-    unset(camera, c"_slices".as_ptr().cast_mut());
-    if !flag(options, c"sliceX".as_ptr().cast_mut())
-        && !flag(options, c"sliceY".as_ptr().cast_mut())
-        && !flag(options, c"sliceZ".as_ptr().cast_mut())
-    {
-        return;
-    }
-    let cuts: *mut Json = put(camera, c"_slices".as_ptr().cast_mut(), node(OBJECT));
-    let mut keys: [*mut i8; 8] = [
-        c"sliceX".as_ptr().cast_mut(),
-        c"sliceY".as_ptr().cast_mut(),
-        c"sliceZ".as_ptr().cast_mut(),
-        c"sliceXPos".as_ptr().cast_mut(),
-        c"sliceYPos".as_ptr().cast_mut(),
-        c"sliceZPos".as_ptr().cast_mut(),
-        c"sliceXFrom".as_ptr().cast_mut(),
-        c"sliceYFrom".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
-            if !get(options, keys[i as usize]).is_null() {
-                put(cuts, keys[i as usize], copy(get(options, keys[i as usize])));
-            }
-            i += 1;
-        }
-    }
+    let settings = CameraSlices::read(unsafe { PlanRef::from_raw(options) });
+    settings.apply(unsafe { PlanEdit::from_raw(camera) }, None);
+}
+
+#[test]
+fn slice_options_can_come_from_the_camera_being_updated() {
+    let mut camera=json::Owned::from_bytes(br#"{"_topLevel":"old","_slices":{"sliceX":true,"sliceXPos":17.25,"other":4,"hideFacingWalls":false}}"#).unwrap();
+    let source = camera.view().field(c"_slices").as_ptr().cast_mut();
+    // SAFETY: this owner remains private during the call. Source is
+    // readable until the old cuts are removed.
+    unsafe { render_slices(source, camera.as_mut_ptr()) };
+    assert_eq!(camera.view().field(c"_slices").num(c"sliceXPos"), 17.25);
+    assert!(!camera.view().field(c"_slices").has(c"other"));
+    assert!(!camera.view().has(c"_topLevel"));
+    assert!(!camera.view().option(c"hideFacing", true));
+    apply_render_slices(PlanRef::empty(), camera.edit());
+    assert!(!camera.view().has(c"_slices"));
+}
+
+#[test]
+fn floor_limit_applies_only_to_eligible_temporary_views() {
+    let mut camera = json::Owned::empty_object();
+    let apply = |camera: &mut json::Owned| {
+        CameraSlices::read(PlanRef::empty()).apply(camera.edit(), Some(c"ground"))
+    };
+    apply(&mut camera);
+    assert!(camera.view().is(c"_topLevel", c"ground"));
+    camera.edit().set_text(c"view", c"floor-overview");
+    apply(&mut camera);
+    assert!(!camera.view().has(c"_topLevel"));
+    camera.edit().unset(c"view");
+    camera.edit().replace_object(c"section");
+    apply(&mut camera);
+    assert!(!camera.view().has(c"_topLevel"));
 }
 
 /// One triangle's trace on the cut plane, running left to right.

@@ -2245,16 +2245,16 @@ pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
     } else {
         json::Owned::empty_object()
     };
-    let lens = camera.as_mut_ptr();
     let mut settings = if head.is_some() {
         unsafe { render_settings_for(PlanRef::from_raw(plan()), PlanRef::empty()) }
     } else {
         unsafe { active_render_settings() }
     };
-    let options = settings.as_mut_ptr();
     if head.is_none() {
-        display_slices(options, lens);
+        unsafe { apply_display_slices(settings.view(), camera.edit()) };
     }
+    let lens = camera.as_mut_ptr();
+    let options = settings.as_mut_ptr();
     let xray: bool = (app().mep_xray.get() as i32) != 0
         && (head.is_some() || app().view.get() != FRAME_VIEW)
         && app().preview_hosts.get().is_null();
