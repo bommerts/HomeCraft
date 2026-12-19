@@ -1543,7 +1543,7 @@ fn set_retained(plan: &mut PlanEdit<'_>, group: i32, parent: *const Json, retain
 
 /// # Safety
 /// The current drawing and catalog stay available for generation.
-unsafe fn retain_assembly(
+pub(crate) unsafe fn retain_assembly(
     plan: &mut PlanEdit<'_>,
     group: i32,
     parent: *const Json,

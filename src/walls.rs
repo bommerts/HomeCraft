@@ -3445,248 +3445,621 @@ pub unsafe extern "C" fn revise_curve(w: *mut Json, radius: f64, facet: f64) -> 
     true
 }
 
+fn wall_controls(plan: PlanRef<'_>, curved: bool) -> InspectorFields {
+    let types = plan
+        .field(c"wallTypes")
+        .duplicate()
+        .map(InspectorChoices::new);
+    let foundation = plan.field(c"foundation");
+    let settings = plan.settings();
+    let mut fields = InspectorFields::default();
+    fields
+        .add(
+            wide_str!("General"),
+            c"height",
+            wide_str!("Height at start"),
+            POSITIVE,
+        )
+        .range(96., 0.1, 10000.);
+    fields.add(
+        wide_str!("General"),
+        c"sloped",
+        wide_str!("Sloping top"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("General"),
+            c"heightB",
+            wide_str!("Height at end"),
+            DISTANCE,
+        )
+        .range(96., 0., 10000.);
+    fields
+        .add(
+            wide_str!("General"),
+            c"thickness",
+            wide_str!("Thickness"),
+            POSITIVE,
+        )
+        .range(6., 0.01, 1000.);
+    fields.add(
+        wide_str!("General"),
+        c"noRoomDef",
+        wide_str!("No room definition"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("General"),
+            c"hatch",
+            wide_str!("Hatching"),
+            CHOICE,
+        )
+        .options(c"=None|diagonal=Diagonal|cross=Crosshatch|dense=Dense diagonal");
+    let field = fields.add(
+        wide_str!("Wall type"),
+        c"typeId",
+        wide_str!("Wall type"),
+        CHOICE,
+    );
+    if let Some(types) = &types {
+        field.shared_items(types);
+    }
+    fields.add(
+        wide_str!("Wall type"),
+        c"reverseLayers",
+        wide_str!("Reverse layers"),
+        CHECK_BOX,
+    );
+    fields.add(
+        wide_str!("Wall type"),
+        c"split",
+        wide_str!("Pony wall"),
+        CHECK_BOX,
+    );
+    let field = fields.add(
+        wide_str!("Wall type"),
+        c"pony.lowerTypeId",
+        wide_str!("Lower wall type"),
+        CHOICE,
+    );
+    if let Some(types) = &types {
+        field.shared_items(types);
+    }
+    fields
+        .add(
+            wide_str!("Wall type"),
+            c"pony.height",
+            wide_str!("Split above floor"),
+            POSITIVE,
+        )
+        .range(36., 1., 10000.);
+    fields.add(wide_str!("Wall type"),c"pony.align",wide_str!("Align faces"),CHOICE).options(c"interior=Interior|exterior=Exterior|center=Center|main-inside=Main layer inside|main-outside=Main layer outside");
+    fields.add(
+        wide_str!("Wall type"),
+        c"pony.cap",
+        wide_str!("Cap"),
+        CHECK_BOX,
+    );
+    fields.add(
+        wide_str!("Structure"),
+        c"bearing",
+        wide_str!("Bearing wall"),
+        CHECK_BOX,
+    );
+    fields.add(
+        wide_str!("Structure"),
+        c"retainFraming",
+        wide_str!("Retain wall framing"),
+        CHECK_BOX,
+    );
+    fields.add(
+        wide_str!("Foundation"),
+        c"bearingFooting",
+        wide_str!("Bearing wall with footing"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Foundation"),
+            c"footing",
+            wide_str!("Footing below foundation wall"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Foundation"),
+            c"footingWidth",
+            wide_str!("Footing width"),
+            POSITIVE,
+        )
+        .range(foundation.number(c"footingWidth", 16.), 0.1, 1200.);
+    fields
+        .add(
+            wide_str!("Foundation"),
+            c"footingDepth",
+            wide_str!("Footing depth"),
+            POSITIVE,
+        )
+        .range(foundation.number(c"footingDepth", 8.), 0.1, 1200.);
+    fields
+        .add(
+            wide_str!("Foundation"),
+            c"footingAlign",
+            wide_str!("Footing alignment"),
+            CHOICE,
+        )
+        .options(c"=Offset|main=Main layer|outside=Outside face");
+    fields
+        .add(
+            wide_str!("Foundation"),
+            c"footingOffset",
+            wide_str!("Offset toward interior"),
+            DISTANCE,
+        )
+        .range(0., -1200., 1200.);
+    fields
+        .add(
+            wide_str!("Foundation"),
+            c"sillPlate",
+            wide_str!("Treated sill plate"),
+            CHECK_BOX,
+        )
+        .initial(foundation.option(c"sillPlate", true) as i32 as f64);
+    fields
+        .add(
+            wide_str!("Foundation"),
+            c"sillWidth",
+            wide_str!("Plate width"),
+            POSITIVE,
+        )
+        .range(5.5, 0.5, 48.);
+    fields
+        .add(
+            wide_str!("Foundation"),
+            c"sillHeight",
+            wide_str!("Plate thickness"),
+            DISTANCE,
+        )
+        .range(1.5, 0., 12.);
+    fields
+        .add(
+            wide_str!("Foundation"),
+            c"sillCount",
+            wide_str!("Number of plates"),
+            REAL_VALUE,
+        )
+        .range(1., 1., 4.);
+    fields.add(
+        wide_str!("Roof"),
+        c"roof.gable",
+        wide_str!("Full gable wall"),
+        CHECK_BOX,
+    );
+    fields.add(
+        wide_str!("Roof"),
+        c"roof.dutch",
+        wide_str!("Dutch gable"),
+        CHECK_BOX,
+    );
+    fields.add(
+        wide_str!("Roof"),
+        c"roof.shedHigh",
+        wide_str!("High shed wall"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Roof"),
+            c"roof.pitch",
+            wide_str!("Pitch"),
+            ROOF_PITCH,
+        )
+        .range(settings.number(c"roofPitch", 6.), 0., 120.);
+    fields
+        .add(
+            wide_str!("Roof"),
+            c"roof.overhang",
+            wide_str!("Overhang"),
+            DISTANCE,
+        )
+        .range(settings.number(c"eaveOverhang", 18.), 0., 1200.);
+    fields
+        .add(
+            wide_str!("Roof"),
+            c"roof.upperPitch",
+            wide_str!("Upper pitch"),
+            ROOF_PITCH,
+        )
+        .range(0., 0., 120.);
+    fields
+        .add(
+            wide_str!("Roof"),
+            c"roof.upperStart",
+            wide_str!("Upper pitch starts at"),
+            DISTANCE,
+        )
+        .range(120., 0., 12000.);
+    fields.add(
+        wide_str!("Roof"),
+        c"roof.knee",
+        wide_str!("Knee wall"),
+        CHECK_BOX,
+    );
+    fields.add(
+        wide_str!("Roof"),
+        c"roof.extendDown",
+        wide_str!("Extend slope downward"),
+        CHECK_BOX,
+    );
+    fields.add(
+        wide_str!("Roof"),
+        c"roof.noFrieze",
+        wide_str!("Hide frieze board"),
+        CHECK_BOX,
+    );
+    fields.add(wide_str!("Roof"),c"roof.bayRoof",wide_str!("Bay window roof"),CHOICE).options(c"=Follow bay walls|existing=Use existing roof|extend=Extend over bay|rect=Rectangular roof");
+    fields
+        .add(
+            wide_str!("Roof returns"),
+            c"roof.roofReturn.style",
+            wide_str!("Return on gable wall"),
+            CHOICE,
+        )
+        .options(c"none=None|hip=Hip|gable=Gable|full=Full");
+    fields
+        .add(
+            wide_str!("Roof returns"),
+            c"roof.roofReturn.length",
+            wide_str!("Length"),
+            POSITIVE,
+        )
+        .range(24., 6., 1200.);
+    fields
+        .add(
+            wide_str!("Roof returns"),
+            c"roof.roofReturn.extend",
+            wide_str!("Extra projection"),
+            DISTANCE,
+        )
+        .range(0., 0., 1200.);
+    fields
+        .add(
+            wide_str!("Roof returns"),
+            c"roof.roofReturn.sloping",
+            wide_str!("Sloping"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields.add(
+        wide_str!("Roof returns"),
+        c"roof.roofReturn.gutters",
+        wide_str!("Include gutters"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Roof returns"),
+            c"roof.roofReturn.shadowBoards",
+            wide_str!("Shadow boards"),
+            CHECK_BOX,
+        )
+        .initial(settings.flag(c"roofShadowBoards") as i32 as f64);
+    fields
+        .add(
+            wide_str!("Roof returns"),
+            c"roof.roofReturn.ridgeCaps",
+            wide_str!("Ridge caps"),
+            CHECK_BOX,
+        )
+        .initial(settings.option(c"roofRidgeCaps", true) as i32 as f64);
+    fields
+        .add(
+            wide_str!("Geometry"),
+            if curved { c"curve.r" } else { c"length" },
+            if curved {
+                wide_str!("Radius")
+            } else {
+                wide_str!("Length")
+            },
+            POSITIVE,
+        )
+        .range(0., 1., 1000000.);
+    fields
+        .add(
+            wide_str!("Geometry"),
+            if curved { c"curve.facet" } else { c"angle" },
+            if curved {
+                wide_str!("Facet angle (degrees)")
+            } else {
+                wide_str!("Angle (degrees)")
+            },
+            if curved { REAL_VALUE } else { DEGREES },
+        )
+        .range(
+            7.5,
+            if curved { 0.5 } else { -360. },
+            if curved { 180. } else { 360. },
+        );
+    if !curved {
+        fields
+            .add(
+                wide_str!("Geometry"),
+                c"lock",
+                wide_str!("Keep fixed"),
+                CHOICE,
+            )
+            .options(c"start=Start|center=Center|end=End");
+    }
+    fields
+}
+
+struct WallForm {
+    source: DrawingRow,
+    stamp: Option<u64>,
+    curved: bool,
+    draft: json::Owned,
+    fields: InspectorFields,
+}
+
+impl WallForm {
+    fn prepare(mut drawing: PlanEdit<'_>, identity: *mut Json) -> Option<Self> {
+        let source = DrawingRow::capture(drawing.view(), c"walls", identity)?;
+        let index = source.locate(drawing.view())?;
+        let walls = drawing.view().field(c"walls");
+        let wall = walls.at(index);
+        if !wall.has(c"a") || !wall.has(c"thickness") || !walls.find_id(wall.id()).same_node(wall) {
+            return None;
+        }
+        let curved = wall.has(c"curve");
+        let height = wall.num(c"height");
+        let d = wall.direction();
+        let mut draft = wall.duplicate()?;
+        let mut data = draft.edit();
+        data.set_number(c"length", length(d));
+        data.set_number(
+            c"angle",
+            fmod(
+                std::f64::consts::TAU - atan2(d.y, d.x),
+                std::f64::consts::TAU,
+            ),
+        );
+        data.set_flag(c"split", wall.has(c"pony"));
+        data.set_flag(c"sloped", wall.has(c"heightB"));
+        if !data.view().has(c"pony") {
+            data.replace(
+                c"pony",
+                pony_defaults(drawing.reborrow(), Some(index), height, false),
+            );
+        }
+        data.default_number(c"heightB", height);
+        if !data.view().has(c"typeId") {
+            data.set_text(c"typeId", c"");
+        }
+        let fields = wall_controls(drawing.view(), curved);
+        // A batch visit does not dispatch messages. An interactive resize
+        // can depend on other segments, openings, rooms and dimensions.
+        let stamp = (!visiting_specs()).then(|| drawing.view().stamp(0));
+        Some(Self {
+            source,
+            stamp,
+            curved,
+            draft,
+            fields,
+        })
+    }
+
+    fn ready(&self, drawing: PlanRef<'_>) -> Option<i32> {
+        let index = self.source.locate(drawing)?;
+        if self
+            .stamp
+            .is_some_and(|initial| drawing.stamp(0) != initial)
+        {
+            return None;
+        }
+        Some(index)
+    }
+
+    fn clean_roof(&mut self) {
+        let mut roof = self.draft.edit().into_field(c"roof");
+        if roof.view().field(c"roofReturn").is(c"style", c"none") {
+            roof.unset(c"roofReturn");
+        }
+        if roof.view().text(c"bayRoof").is_empty() {
+            roof.unset(c"bayRoof");
+        }
+    }
+}
+
+enum WallShapeEdit {
+    Unchanged,
+    Arc(f64, f64),
+    Straight(V, V),
+}
+
+impl WallShapeEdit {
+    fn read(wall: PlanRef<'_>, values: PlanRef<'_>) -> Self {
+        let curve = wall.field(c"curve");
+        if !curve.is_null() {
+            let next = values.field(c"curve");
+            let radius = next.num(c"r");
+            let facet = next.number(c"facet", 7.5);
+            if (radius - curve.num(c"r")).abs() > 0.0001
+                || (facet - curve.number(c"facet", 7.5)).abs() > 0.0001
+            {
+                return Self::Arc(radius, facet);
+            }
+        } else {
+            let direction = wall.direction();
+            let delta = rotate(v(values.num(c"length"), 0.), -values.num(c"angle"));
+            let anchor = match values.text(c"lock").to_bytes() {
+                b"end" => 1.,
+                b"center" => 0.5,
+                _ => 0.,
+            };
+            if dist(direction, delta) > 1e-6 {
+                let start = add(wall.point(c"a"), mul(sub(direction, delta), anchor));
+                return Self::Straight(start, add(start, delta));
+            }
+        }
+        Self::Unchanged
+    }
+}
+
+fn wall_dimensions(mut wall: PlanEdit<'_>, values: PlanRef<'_>, new_width: Option<f64>) {
+    if let Some(width) = new_width {
+        wall.set_text(c"typeId", values.text(c"typeId"));
+        wall.set_number(c"thickness", width);
+        wall.unset(c"typeAuto");
+    } else if (values.num(c"thickness") - wall.view().num(c"thickness")).abs() > 1e-6 {
+        wall.set_number(c"thickness", values.num(c"thickness"));
+        wall.unset(c"typeAuto");
+    }
+    wall.set_number(c"height", values.num(c"height"));
+    if values.flag(c"sloped") {
+        wall.set_number(c"heightB", values.num(c"heightB"));
+    } else {
+        wall.unset(c"heightB");
+    }
+}
+
+fn wall_details(mut wall: PlanEdit<'_>, values: PlanRef<'_>) {
+    for key in [
+        c"bearing",
+        c"hatch",
+        c"noRoomDef",
+        c"reverseLayers",
+        c"roof",
+        c"lock",
+        c"bearingFooting",
+        c"footing",
+        c"footingWidth",
+        c"footingDepth",
+        c"footingAlign",
+        c"footingOffset",
+        c"sillPlate",
+        c"sillWidth",
+        c"sillHeight",
+        c"sillCount",
+    ] {
+        wall.copy_field(values, key);
+    }
+    if wall.view().text(c"hatch").is_empty() {
+        wall.unset(c"hatch");
+    }
+    if values.flag(c"split") {
+        wall.copy_field(values, c"pony");
+    } else {
+        wall.unset(c"pony");
+    }
+}
+
+/// # Safety
+/// Run on the editor thread while the live drawing and scene library
+/// are exclusively available to the wall and framing operations.
+unsafe fn commit_wall_form(mut form: WallForm) -> Option<bool> {
+    form.clean_roof();
+    let values = form.draft.view();
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let row = form.ready(drawing)?;
+    let walls = drawing.field(c"walls");
+    let wall = walls.at(row);
+    let identity = wall.as_ptr().cast_mut();
+    let shape = WallShapeEdit::read(wall, values);
+    let new_width = if !values.is(c"typeId", wall.text(c"typeId")) {
+        let width = wall_width(drawing.field(c"wallTypes").find_id(values.text(c"typeId")));
+        if !(width.is_finite() && width > 0.) {
+            return Some(false);
+        }
+        Some(width)
+    } else {
+        None
+    };
+    if values.flag(c"split") && values.field(c"pony").num(c"height") >= values.num(c"height") {
+        return Some(false);
+    }
+    let rows = if form.curved {
+        // Selection does not dispatch. Resolve all identities against the
+        // current list before applying the same edit to the whole arc.
+        unsafe { select_curve(identity) };
+        (0..selection_count())
+            .map(|i| walls.child_index(selected_at(i)))
+            .collect::<Option<Vec<_>>>()?
+    } else {
+        vec![row]
+    };
+    if rows.is_empty() {
+        return Some(false);
+    }
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    for index in rows {
+        let mut part = drawing.field(c"walls").into_at(index);
+        wall_dimensions(part.reborrow(), values, new_width);
+        let retain = values.flag(c"retainFraming");
+        if retain != part.view().flag(c"retainFraming") {
+            let parent = part.view().as_ptr();
+            if !unsafe { retain_assembly(&mut drawing, FRAME_WALL, parent, retain) } {
+                return Some(false);
+            }
+        }
+        wall_details(drawing.field(c"walls").at(index), values);
+    }
+    // The shape operations can replace whole walls. No row borrow or
+    // array position is used again after this call.
+    Some(match shape {
+        WallShapeEdit::Unchanged => true,
+        WallShapeEdit::Arc(radius, facet) => unsafe { revise_curve(identity, radius, facet) },
+        WallShapeEdit::Straight(start, end) => unsafe {
+            stretch_wall(plan(), identity, start, end, true, None, null_mut())
+        },
+    })
+}
+
+/// # Safety
+/// Run in the current editor. The supplied identity is never dereferenced.
+/// Interactive calls may dispatch nested Windows commands.
 #[no_mangle]
 pub unsafe extern "C" fn wall_specification(w: *mut Json) -> bool {
-    if w.is_null() {
+    if !on_editor_thread() || w.is_null() {
         return false;
     }
-    if !get(w, c"wallId".as_ptr().cast_mut()).is_null()
-        && !get(w, c"s0".as_ptr().cast_mut()).is_null()
-    {
-        edit_region(w);
+    let _guard = EditorGuard::enter();
+    let region = unsafe { PlanRef::from_raw(plan()) }
+        .field(c"wallRegions")
+        .resolve_child(w);
+    if region.has(c"wallId") && region.has(c"s0") {
+        unsafe { edit_region(w) };
         return true;
     }
-    if get(w, c"a".as_ptr().cast_mut()).is_null()
-        || get(w, c"thickness".as_ptr().cast_mut()).is_null()
-        || find_id(get(plan(), c"walls".as_ptr().cast_mut()), id(w)) != w
-    {
+    let Some(mut form) = WallForm::prepare(unsafe { PlanEdit::from_raw(plan()) }, w) else {
         return false;
-    }
-    let types: *mut Json = get(plan(), c"wallTypes".as_ptr().cast_mut());
-    let data: *mut Json = copy(w);
-    let curve: *mut Json = get(w, c"curve".as_ptr().cast_mut());
-    setnum(data, c"length".as_ptr().cast_mut(), length(vec(w)));
-    setnum(
-        data,
-        c"angle".as_ptr().cast_mut(),
-        fmod(
-            2.0f64 * 3.141592653589793f64 - atan2(vec(w).y, vec(w).x),
-            2.0f64 * 3.141592653589793f64,
-        ),
-    );
-    setbool(
-        data,
-        c"split".as_ptr().cast_mut(),
-        (get(w, c"pony".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json)),
-    );
-    setbool(
-        data,
-        c"sloped".as_ptr().cast_mut(),
-        (get(w, c"heightB".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json)),
-    );
-    let height: f64 = num(w, c"height".as_ptr().cast_mut());
-    if get(data, c"pony".as_ptr().cast_mut()).is_null() {
-        let index = PlanRef::from_raw(plan()).field(c"walls").child_index(w);
-        let split = pony_defaults(PlanEdit::from_raw(plan()), index, height, false);
-        PlanEdit::from_raw(data).replace(c"pony", split);
-    }
-    if get(data, c"heightB".as_ptr().cast_mut()).is_null() {
-        setnum(data, c"heightB".as_ptr().cast_mut(), height);
-    }
-    if get(data, c"typeId".as_ptr().cast_mut()).is_null() {
-        setstr(data, c"typeId".as_ptr().cast_mut(), c"".as_ptr().cast_mut());
-    }
-    let mut f: [Setting; 46] = [Setting { page: wide_ptr!("General"), path: c"height".as_ptr().cast_mut(), label: wide_ptr!("Height at start"), type_: POSITIVE, initial: 96.0f64, min: 0.1f64, max: 10000.0f64, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"sloped".as_ptr().cast_mut(), label: wide_ptr!("Sloping top"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"heightB".as_ptr().cast_mut(), label: wide_ptr!("Height at end"), type_: DISTANCE, initial: 96.0f64, min: 0.0f64, max: 10000.0f64, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"thickness".as_ptr().cast_mut(), label: wide_ptr!("Thickness"), type_: POSITIVE, initial: 6.0f64, min: 0.01f64, max: 1000.0f64, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"noRoomDef".as_ptr().cast_mut(), label: wide_ptr!("No room definition"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"hatch".as_ptr().cast_mut(), label: wide_ptr!("Hatching"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"=None|diagonal=Diagonal|cross=Crosshatch|dense=Dense diagonal".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Wall type"), path: c"typeId".as_ptr().cast_mut(), label: wide_ptr!("Wall type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: types }, Setting { page: wide_ptr!("Wall type"), path: c"reverseLayers".as_ptr().cast_mut(), label: wide_ptr!("Reverse layers"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Wall type"), path: c"split".as_ptr().cast_mut(), label: wide_ptr!("Pony wall"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Wall type"), path: c"pony.lowerTypeId".as_ptr().cast_mut(), label: wide_ptr!("Lower wall type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: types }, Setting { page: wide_ptr!("Wall type"), path: c"pony.height".as_ptr().cast_mut(), label: wide_ptr!("Split above floor"), type_: POSITIVE, initial: 36.0f64, min: 1.0f64, max: 10000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Wall type"), path: c"pony.align".as_ptr().cast_mut(), label: wide_ptr!("Align faces"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"interior=Interior|exterior=Exterior|center=Center|main-inside=Main layer inside|main-outside=Main layer outside".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Wall type"), path: c"pony.cap".as_ptr().cast_mut(), label: wide_ptr!("Cap"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"bearing".as_ptr().cast_mut(), label: wide_ptr!("Bearing wall"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"retainFraming".as_ptr().cast_mut(), label: wide_ptr!("Retain wall framing"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"bearingFooting".as_ptr().cast_mut(), label: wide_ptr!("Bearing wall with footing"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"footing".as_ptr().cast_mut(), label: wide_ptr!("Footing below foundation wall"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"footingWidth".as_ptr().cast_mut(), label: wide_ptr!("Footing width"), type_: POSITIVE, initial: number(get(plan(), c"foundation".as_ptr().cast_mut()), c"footingWidth".as_ptr().cast_mut(), 16.0f64), min: 0.1f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"footingDepth".as_ptr().cast_mut(), label: wide_ptr!("Footing depth"), type_: POSITIVE, initial: number(get(plan(), c"foundation".as_ptr().cast_mut()), c"footingDepth".as_ptr().cast_mut(), 8.0f64), min: 0.1f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"footingAlign".as_ptr().cast_mut(), label: wide_ptr!("Footing alignment"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"=Offset|main=Main layer|outside=Outside face".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"footingOffset".as_ptr().cast_mut(), label: wide_ptr!("Offset toward interior"), type_: DISTANCE, initial: 0.0f64, min:   -1200i32  as f64 , max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"sillPlate".as_ptr().cast_mut(), label: wide_ptr!("Treated sill plate"), type_: CHECK_BOX, initial:  option(get(plan(), c"foundation".as_ptr().cast_mut()), c"sillPlate".as_ptr().cast_mut(), true) as i32 as f64 , ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"sillWidth".as_ptr().cast_mut(), label: wide_ptr!("Plate width"), type_: POSITIVE, initial: 5.5f64, min: 0.5f64, max: 48.0f64, ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"sillHeight".as_ptr().cast_mut(), label: wide_ptr!("Plate thickness"), type_: DISTANCE, initial: 1.5f64, min: 0.0f64, max: 12.0f64, ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"sillCount".as_ptr().cast_mut(), label: wide_ptr!("Number of plates"), type_: REAL_VALUE, initial: 1.0f64, min: 1.0f64, max: 4.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roof.gable".as_ptr().cast_mut(), label: wide_ptr!("Full gable wall"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roof.dutch".as_ptr().cast_mut(), label: wide_ptr!("Dutch gable"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roof.shedHigh".as_ptr().cast_mut(), label: wide_ptr!("High shed wall"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roof.pitch".as_ptr().cast_mut(), label: wide_ptr!("Pitch"), type_: ROOF_PITCH, initial: number(settings(plan()), c"roofPitch".as_ptr().cast_mut(), 6.0f64), min: 0.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roof.overhang".as_ptr().cast_mut(), label: wide_ptr!("Overhang"), type_: DISTANCE, initial: number(settings(plan()), c"eaveOverhang".as_ptr().cast_mut(), 18.0f64), min: 0.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roof.upperPitch".as_ptr().cast_mut(), label: wide_ptr!("Upper pitch"), type_: ROOF_PITCH, initial: 0.0f64, min: 0.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roof.upperStart".as_ptr().cast_mut(), label: wide_ptr!("Upper pitch starts at"), type_: DISTANCE, initial: 120.0f64, min: 0.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roof.knee".as_ptr().cast_mut(), label: wide_ptr!("Knee wall"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roof.extendDown".as_ptr().cast_mut(), label: wide_ptr!("Extend slope downward"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roof.noFrieze".as_ptr().cast_mut(), label: wide_ptr!("Hide frieze board"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roof.bayRoof".as_ptr().cast_mut(), label: wide_ptr!("Bay window roof"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"=Follow bay walls|existing=Use existing roof|extend=Extend over bay|rect=Rectangular roof".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Roof returns"), path: c"roof.roofReturn.style".as_ptr().cast_mut(), label: wide_ptr!("Return on gable wall"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"none=None|hip=Hip|gable=Gable|full=Full".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Roof returns"), path: c"roof.roofReturn.length".as_ptr().cast_mut(), label: wide_ptr!("Length"), type_: POSITIVE, initial: 24.0f64, min: 6.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof returns"), path: c"roof.roofReturn.extend".as_ptr().cast_mut(), label: wide_ptr!("Extra projection"), type_: DISTANCE, initial: 0.0f64, min: 0.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof returns"), path: c"roof.roofReturn.sloping".as_ptr().cast_mut(), label: wide_ptr!("Sloping"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof returns"), path: c"roof.roofReturn.gutters".as_ptr().cast_mut(), label: wide_ptr!("Include gutters"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Roof returns"), path: c"roof.roofReturn.shadowBoards".as_ptr().cast_mut(), label: wide_ptr!("Shadow boards"), type_: CHECK_BOX, initial:  flag(settings(plan()), c"roofShadowBoards".as_ptr().cast_mut()) as i32 as f64 , ..Default::default() }, Setting { page: wide_ptr!("Roof returns"), path: c"roof.roofReturn.ridgeCaps".as_ptr().cast_mut(), label: wide_ptr!("Ridge caps"), type_: CHECK_BOX, initial:  option(settings(plan()), c"roofRidgeCaps".as_ptr().cast_mut(), true) as i32 as f64 , ..Default::default() }, Setting { page: wide_ptr!("Geometry"), path:  if ! curve .is_null() { c"curve.r".as_ptr().cast_mut() } else { c"length".as_ptr().cast_mut() } , label:  if ! curve .is_null() { wide_ptr!("Radius") } else { wide_ptr!("Length") } , type_: POSITIVE, initial: 0.0f64, min: 1.0f64, max: 1000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Geometry"), path:  if ! curve .is_null() { c"curve.facet".as_ptr().cast_mut() } else { c"angle".as_ptr().cast_mut() } , label:  if ! curve .is_null() { wide_ptr!("Facet angle (degrees)") } else { wide_ptr!("Angle (degrees)") } , type_:  if ! curve .is_null() { REAL_VALUE } else { DEGREES } , initial: 7.5f64, min:  if ! curve .is_null() { 0.5f64 } else { ( -360i32  as f64) } , max:  (if ! curve .is_null() { 180 } else { 360 }) as f64 , ..Default::default() }, Setting { page: wide_ptr!("Geometry"), path: c"lock".as_ptr().cast_mut(), label: wide_ptr!("Keep fixed"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"start=Start|center=Center|end=End".as_ptr().cast_mut(), ..Default::default() }];
-    let mut ui: Inspector = Inspector {
-        title: if !curve.is_null() {
-            wide_ptr!("Curved Wall Specification")
-        } else {
-            wide_ptr!("Wall Specification")
-        },
-        target: data,
-        fields: &raw mut f as *mut Setting,
-        count: (((size_of::<[Setting; 46]>() / size_of::<Setting>()) as i32)
-            - (if !curve.is_null() { 1 } else { 0 })),
-        ..Default::default()
     };
-    if inspect_settings(&raw mut ui) {
-        let mut ok: bool = true;
-        let roof: *mut Json = get(data, c"roof".as_ptr().cast_mut());
-        if is(
-            get(roof, c"roofReturn".as_ptr().cast_mut()),
-            c"style".as_ptr().cast_mut(),
-            c"none".as_ptr().cast_mut(),
-        ) {
-            unset(roof, c"roofReturn".as_ptr().cast_mut());
+    let title: &[u16] = if form.curved {
+        wide_str!("Curved Wall Specification")
+    } else {
+        wide_str!("Wall Specification")
+    };
+    if unsafe { form.fields.edit(title, &mut form.draft) } {
+        if let Some(ok) = unsafe { commit_wall_form(form) } {
+            unsafe { changed(ok) };
         }
-        if (*text(roof, c"bayRoof".as_ptr().cast_mut())) == 0 {
-            unset(roof, c"bayRoof".as_ptr().cast_mut());
-        }
-        if !curve.is_null() {
-            select_curve(w);
-        }
-        let n: i32 = if !curve.is_null() {
-            selection_count()
-        } else {
-            1
-        };
-        let new_type: bool = !is(
-            data,
-            c"typeId".as_ptr().cast_mut(),
-            text(w, c"typeId".as_ptr().cast_mut()),
-        );
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < n {
-                {
-                    let part: *mut Json = if !curve.is_null() { selected_at(i) } else { w };
-                    if new_type {
-                        let type_: *mut Json =
-                            find_id(types, text(data, c"typeId".as_ptr().cast_mut()));
-                        if type_.is_null() || type_width(type_) <= 0.0f64 {
-                            ok = false;
-                            break 'cycle1;
-                        }
-                        setstr(part, c"typeId".as_ptr().cast_mut(), id(type_));
-                        setnum(part, c"thickness".as_ptr().cast_mut(), type_width(type_));
-                        unset(part, c"typeAuto".as_ptr().cast_mut());
-                    } else if fabs(
-                        num(data, c"thickness".as_ptr().cast_mut())
-                            - num(part, c"thickness".as_ptr().cast_mut()),
-                    ) > 1e-06f64
-                    {
-                        setnum(
-                            part,
-                            c"thickness".as_ptr().cast_mut(),
-                            num(data, c"thickness".as_ptr().cast_mut()),
-                        );
-                        unset(part, c"typeAuto".as_ptr().cast_mut());
-                    }
-                    setnum(
-                        part,
-                        c"height".as_ptr().cast_mut(),
-                        num(data, c"height".as_ptr().cast_mut()),
-                    );
-                    if flag(data, c"sloped".as_ptr().cast_mut()) {
-                        setnum(
-                            part,
-                            c"heightB".as_ptr().cast_mut(),
-                            num(data, c"heightB".as_ptr().cast_mut()),
-                        );
-                    } else {
-                        unset(part, c"heightB".as_ptr().cast_mut());
-                    }
-                    if (flag(data, c"retainFraming".as_ptr().cast_mut()) as i32)
-                        != (flag(part, c"retainFraming".as_ptr().cast_mut()) as i32)
-                        && !retain_frame(
-                            plan(),
-                            FRAME_WALL,
-                            part,
-                            flag(data, c"retainFraming".as_ptr().cast_mut()),
-                        )
-                    {
-                        ok = false;
-                        break 'cycle1;
-                    }
-                    let mut keys: [*mut i8; 16] = [
-                        c"bearing".as_ptr().cast_mut(),
-                        c"hatch".as_ptr().cast_mut(),
-                        c"noRoomDef".as_ptr().cast_mut(),
-                        c"reverseLayers".as_ptr().cast_mut(),
-                        c"roof".as_ptr().cast_mut(),
-                        c"lock".as_ptr().cast_mut(),
-                        c"bearingFooting".as_ptr().cast_mut(),
-                        c"footing".as_ptr().cast_mut(),
-                        c"footingWidth".as_ptr().cast_mut(),
-                        c"footingDepth".as_ptr().cast_mut(),
-                        c"footingAlign".as_ptr().cast_mut(),
-                        c"footingOffset".as_ptr().cast_mut(),
-                        c"sillPlate".as_ptr().cast_mut(),
-                        c"sillWidth".as_ptr().cast_mut(),
-                        c"sillHeight".as_ptr().cast_mut(),
-                        c"sillCount".as_ptr().cast_mut(),
-                    ];
-                    {
-                        let mut k: i32 = 0;
-                        while (k < ((size_of::<[*mut i8; 16]>() / size_of::<*mut i8>()) as i32)) {
-                            if !get(data, keys[k as usize]).is_null() {
-                                put(part, keys[k as usize], copy(get(data, keys[k as usize])));
-                            }
-                            k += 1;
-                        }
-                    }
-                    if (*text(part, c"hatch".as_ptr().cast_mut())) == 0 {
-                        unset(part, c"hatch".as_ptr().cast_mut());
-                    }
-                    if flag(data, c"split".as_ptr().cast_mut()) {
-                        let pony: *mut Json = copy(get(data, c"pony".as_ptr().cast_mut()));
-                        if num(pony, c"height".as_ptr().cast_mut())
-                            >= num(part, c"height".as_ptr().cast_mut())
-                        {
-                            ok = false;
-                        }
-                        put(part, c"pony".as_ptr().cast_mut(), pony);
-                    } else {
-                        unset(part, c"pony".as_ptr().cast_mut());
-                    }
-                }
-                i += 1;
-            }
-        }
-        if (ok as i32) != 0 && !curve.is_null() {
-            let c: *mut Json = get(data, c"curve".as_ptr().cast_mut());
-            let r: f64 = num(c, c"r".as_ptr().cast_mut());
-            let facet: f64 = number(c, c"facet".as_ptr().cast_mut(), 7.5f64);
-            if fabs(r - num(curve, c"r".as_ptr().cast_mut())) > 0.0001f64
-                || fabs(facet - number(curve, c"facet".as_ptr().cast_mut(), 7.5f64)) > 0.0001f64
-            {
-                ok = revise_curve(w, r, facet);
-            }
-        } else if ok {
-            let mut a: V = pt(w, c"a".as_ptr().cast_mut());
-            let d: V = vec(w);
-            let delta: V = rotate(
-                v(num(data, c"length".as_ptr().cast_mut()), 0.0f64),
-                -num(data, c"angle".as_ptr().cast_mut()),
-            );
-            let anchor: f64 = if (is(
-                data,
-                c"lock".as_ptr().cast_mut(),
-                c"end".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                1.0f64
-            } else {
-                (if (is(
-                    data,
-                    c"lock".as_ptr().cast_mut(),
-                    c"center".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                {
-                    0.5f64
-                } else {
-                    0.0f64
-                })
-            };
-            a = add(a, mul(sub(d, delta), anchor));
-            if dist(d, delta) > 1e-06f64 {
-                ok = stretch_wall(
-                    plan(),
-                    w,
-                    a,
-                    add(a, delta),
-                    true,
-                    None,
-                    null_mut::<c_void>(),
-                );
-            }
-        }
-        changed(ok);
     }
-    drop(data);
-    return true;
+    true
+}
+
+#[test]
+fn changing_wall_length_keeps_the_chosen_point_fixed() {
+    let row = json::Owned::from_bytes(br#"{"a":{"x":10,"y":2},"b":{"x":30,"y":2}}"#).unwrap();
+    let mut values = json::Owned::from_bytes(br#"{"length":12,"angle":0}"#).unwrap();
+    for (key, start) in [(c"start", 10.), (c"center", 14.), (c"end", 18.)] {
+        values.edit().set_text(c"lock", key);
+        let WallShapeEdit::Straight(a, b) = WallShapeEdit::read(row.view(), values.view()) else {
+            panic!("expected a resize");
+        };
+        assert_eq!((a.x, b.x, a.y, b.y), (start, start + 12., 2., 2.));
+    }
 }
 
 // Only the modal registration owns a reference to this draft. A list selection

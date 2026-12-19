@@ -12895,6 +12895,16 @@ static int polygon_shape(HWND h) {
     inspector_change(h, 2, L"96 in");
     return IDOK;
 }
+static int set_wall_height(HWND h) {
+    inspector_page(h, L"General");
+    inspector_change(h, 0, L"108 in");
+    return IDOK;
+}
+static int supersede_wall_height(HWND h) {
+    set_wall_height(h);
+    setnum(app.sel, "height", 107);
+    return IDOK;
+}
 static void wall_tool_commands(void) {
     command(NEW_PLAN);
     command(SELECT_TOOL);
@@ -12948,6 +12958,16 @@ static void wall_tool_commands(void) {
     set_layer_locked("walls", true);
     command(FIX_WALLS);
     CHECK(app.doc.current == step + 1 && pt(tee, "a").y == 0 && pt(base, "b").x == 870);
+    set_layer_locked("walls", false);
+    select_one(base);
+    step = app.doc.current;
+    expect_inspector(L"Wall Specification", supersede_wall_height);
+    CHECK(wall_specification(base));
+    CHECK(num(base, "height") == 107 && step == app.doc.current);
+    expect_inspector(L"Wall Specification", set_wall_height);
+    CHECK(wall_specification(base));
+    CHECK(num(base, "height") == 108 && step + 1 == app.doc.current);
+    CHECK(!wall_specification(NULL) && !wall_specification(at(get(p, "levels"), 0)));
     expect_prompt(L"Open Architect", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
