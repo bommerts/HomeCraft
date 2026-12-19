@@ -1,6 +1,7 @@
 use crate::*;
 use std::cell::{Cell, RefCell};
 use std::ffi::CStr;
+use std::io::{Read, Seek, SeekFrom, Write};
 const STUDIO_BATCH: i32 = 21845;
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -435,6 +436,7 @@ struct Work {
     used: Vec<i32>,
     /// Finishes used by the open batch, in the order they first appeared.
     material: Vec<i32>,
+    bytes: Vec<u8>,
     by_hash: Vec<i32>,
     paint: Vec<i32>,
 }
@@ -454,6 +456,7 @@ impl Work {
             slots: filled(0u16, VERTEX_SLOTS as usize)?,
             used: filled(0i32, corners)?,
             material,
+            bytes: filled(0u8, corners * (VERTEX_BYTES + INDEX_BYTES))?,
             by_hash: filled(0i32, MAX_PARTS as usize)?,
             paint: filled(0i32, 2 * MAX_FINISHES as usize)?,
         })
@@ -483,7 +486,7 @@ struct Model<'a> {
     geometry: Vec<Geometry>,
     finishes: Vec<Finish>,
     images: i32,
-    store: *mut c_void,
+    store: MeshStore,
 }
 
 impl<'a> Model<'a> {
@@ -508,18 +511,7 @@ impl<'a> Model<'a> {
             geometry: Vec::new(),
             finishes: Vec::new(),
             images: 0,
-            store: null_mut(),
-        }
-    }
-}
-
-impl Drop for Model<'_> {
-    fn drop(&mut self) {
-        if !self.store.is_null() {
-            // SAFETY: only this export owns its scratch stream.
-            unsafe {
-                fclose(self.store);
-            }
+            store: MeshStore::default(),
         }
     }
 }
@@ -622,102 +614,147 @@ fn index_stream(index: &[u16]) -> impl Iterator<Item = u8> + '_ {
     index.iter().flat_map(|i| i.to_ne_bytes())
 }
 
-/// Loads a stored geometry into the front of the work buffers. False when
-/// it does not fit them or the spool cannot be read.
-unsafe fn read_geometry(store: *mut c_void, g: &Geometry, w: &mut Work) -> bool {
-    let (Some(v), Some(indices)) = (
+/// A temporary store bounded independently of the final model. Both
+/// geometry and encoded images share it. Measurement opens no file.
+#[derive(Default)]
+struct MeshStore {
+    file: Option<std::fs::File>,
+    size: u64,
+}
+
+impl MeshStore {
+    fn open(&mut self) -> bool {
+        if self.file.is_none() {
+            self.file = scratch_file();
+        }
+        self.file.is_some()
+    }
+
+    fn append(&mut self, bytes: &[u8]) -> Option<i32> {
+        let end = self.size.checked_add(bytes.len() as u64)?;
+        if end > MAX_MODEL_BYTES as u64 {
+            return None;
+        }
+        let file = self.file.as_mut()?;
+        file.seek(SeekFrom::Start(self.size)).ok()?;
+        file.write_all(bytes).ok()?;
+        let offset = self.size as i32;
+        self.size = end;
+        Some(offset)
+    }
+
+    /// Never expose an adjacent geometry or texture to a reader.
+    fn section(&mut self, start: i32, length: usize) -> Option<std::io::Take<&mut std::fs::File>> {
+        let pos = u64::try_from(start).ok()?;
+        let len = length as u64;
+        if pos.checked_add(len)? > self.size {
+            return None;
+        }
+        let file = self.file.as_mut()?;
+        file.seek(SeekFrom::Start(pos)).ok()?;
+        Some(file.take(len))
+    }
+
+    fn matches(&mut self, start: i32, data: &[u8]) -> Option<bool> {
+        let mut file = self.section(start, data.len())?;
+        let mut buf = [0u8; 8192];
+        for chunk in data.chunks(buf.len()) {
+            let block = &mut buf[..chunk.len()];
+            file.read_exact(block).ok()?;
+            if block != chunk {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+}
+
+const VERTEX_BYTES: usize = 8 * size_of::<f32>();
+const INDEX_BYTES: usize = size_of::<u16>();
+
+fn read_geometry(store: &mut MeshStore, g: &Geometry, w: &mut Work) -> bool {
+    let (Some(vertices), Some(indices)) = (
         w.v.get_mut(..g.n as usize),
         w.index.get_mut(..g.indices as usize),
     ) else {
         return false;
     };
-    return (fseek(store, g.start, 0) == 0
-        && fread(
-            v.as_mut_ptr() as *mut c_void,
-            size_of::<Vertex>(),
-            v.len(),
-            store,
-        ) == v.len()
-        && fread(
-            indices.as_mut_ptr() as *mut c_void,
-            size_of::<u16>(),
-            indices.len(),
-            store,
-        ) == indices.len());
-}
-
-/// True when every byte of `block` equals the next bytes of `data`.
-fn same_bytes(block: &[u8], data: &mut impl Iterator<Item = u8>) -> bool {
-    block.iter().all(|byte| data.next() == Some(*byte))
-}
-
-unsafe fn matches(f: *mut c_void, mut data: impl Iterator<Item = u8>, mut size: usize) -> bool {
-    let mut buf: [u8; 8192] = [0; 8192];
-    while size != 0 {
-        let n: usize = size.min(buf.len());
-        let block: &mut [u8] = &mut buf[..n];
-        if fread(block.as_mut_ptr() as *mut c_void, 1usize, n, f) != n
-            || !same_bytes(block, &mut data)
-        {
+    if vertices.is_empty() || indices.is_empty() || indices.len() % 3 != 0 {
+        return false;
+    }
+    let split = vertices.len() * VERTEX_BYTES;
+    let n = split + indices.len() * INDEX_BYTES;
+    let Some(bytes) = w.bytes.get_mut(..n) else {
+        return false;
+    };
+    let Some(mut source) = store.section(g.start, n) else {
+        return false;
+    };
+    if source.read_exact(bytes).is_err() {
+        return false;
+    }
+    let (points, faces) = bytes.split_at(split);
+    for (vertex, words) in vertices
+        .iter_mut()
+        .zip(points.as_chunks::<VERTEX_BYTES>().0)
+    {
+        let values = words.as_chunks::<4>().0;
+        let floats = vertex
+            .xyz
+            .iter_mut()
+            .chain(vertex.n.iter_mut())
+            .chain(vertex.uv.iter_mut());
+        for (dest, word) in floats.zip(values) {
+            *dest = f32::from_ne_bytes(*word);
+        }
+    }
+    for (index, pair) in indices.iter_mut().zip(faces.as_chunks::<INDEX_BYTES>().0) {
+        *index = u16::from_ne_bytes(*pair);
+        if usize::from(*index) >= vertices.len() {
             return false;
         }
-        size -= n;
     }
-    return true;
+    true
 }
 
-/// Spools the welded batch in `work`, or finds an identical geometry that is
-/// already stored. Returns its index in `geometry`, or -1 on failure.
-unsafe fn store_geometry(
-    f: *mut c_void,
+/// Store the packed vertex and index bytes once, even when several
+/// placements share the same shape. Check equal hashes byte for byte.
+fn store_geometry(
+    store: &mut MeshStore,
     work: &mut Work,
     geometry: &mut Vec<Geometry>,
     g: &mut Geometry,
-) -> i32 {
-    let (Some(v), Some(index)) = (
-        work.v.get(..g.n as usize),
-        work.index.get(..g.indices as usize),
-    ) else {
-        return -1i32;
-    };
-    let vertices: usize = std::mem::size_of_val(v);
-    let indices: usize = std::mem::size_of_val(index);
-    let h: u64 = crate::fnv64(HASH_BASIS, vertex_stream(v));
-    g.key = crate::fnv64(h, index_stream(index));
-    let slot: usize = (g.key & ((MAX_PARTS - 1) as u64)) as usize;
-    let mut i: i32 = work.by_hash[slot] - 1;
+) -> Option<i32> {
+    let vertices = work.v.get(..g.n as usize)?;
+    let indices = work.index.get(..g.indices as usize)?;
+    let len = vertices.len() * VERTEX_BYTES + indices.len() * INDEX_BYTES;
+    let bytes = work.bytes.get_mut(..len)?;
+    for (dest, byte) in bytes
+        .iter_mut()
+        .zip(vertex_stream(vertices).chain(index_stream(indices)))
+    {
+        *dest = byte;
+    }
+    g.key = crate::fnv64(HASH_BASIS, bytes.iter().copied());
+    let slot = (g.key & ((MAX_PARTS - 1) as u64)) as usize;
+    let mut i = work.by_hash[slot] - 1;
     while i >= 0 {
-        let Some(candidate) = geometry.get(i as usize).copied() else {
-            return -1i32;
-        };
-        if candidate.key == g.key && candidate.n == g.n && candidate.indices == g.indices {
-            if fseek(f, candidate.start, 0) != 0 {
-                return -1i32;
-            }
-            let equal: bool =
-                matches(f, vertex_stream(v), vertices) && matches(f, index_stream(index), indices);
-            if ferror(f) != 0 || fseek(f, 0, 2) != 0 {
-                return -1i32;
-            }
-            if equal {
-                return i;
-            }
+        let candidate = geometry.get(i as usize)?;
+        if candidate.key == g.key
+            && candidate.n == g.n
+            && candidate.indices == g.indices
+            && store.matches(candidate.start, bytes)?
+        {
+            return Some(i);
         }
         i = candidate.next;
     }
-    g.start = ftell(f);
-    if (g.start < 0
-        || (g.start as usize) + vertices + indices > (MAX_MODEL_BYTES as usize)
-        || fwrite(v.as_ptr() as *mut c_void, 1usize, vertices, f) != vertices
-        || fwrite(index.as_ptr() as *mut c_void, 1usize, indices, f) != indices)
-    {
-        return -1i32;
-    }
+    g.start = store.append(bytes)?;
     g.next = work.by_hash[slot] - 1;
-    let id0: i32 = geometry.len() as i32;
+    let index = i32::try_from(geometry.len()).ok()?;
     geometry.push(*g);
-    work.by_hash[slot] = id0 + 1;
-    return id0;
+    work.by_hash[slot] = index + 1;
+    Some(index)
 }
 
 /// Returns the index of an identical vertex already in the batch, or adds
@@ -753,7 +790,7 @@ fn weld_vertex(w: &mut Work, g: &mut Geometry, vertex: Vertex) -> i32 {
 
 /// Turns the open batch into parts: one per finish, each welded, spooled and
 /// placed at its first vertex so equal shapes share one geometry.
-unsafe fn flush_parts(m: &mut Model) {
+fn flush_parts(m: &mut Model) {
     if m.fail {
         return;
     }
@@ -801,11 +838,10 @@ unsafe fn flush_parts(m: &mut Model) {
             let slot: usize = w.used[k] as usize;
             w.slots[slot] = 0u16;
         }
-        let gi: i32 = store_geometry(m.store, w, &mut m.geometry, &mut g);
-        if gi < 0 {
+        let Some(gi) = store_geometry(&mut m.store, w, &mut m.geometry, &mut g) else {
             m.fail = true;
             return;
-        }
+        };
         m.pieces.push(Piece {
             group: m.group,
             origin: start,
@@ -822,7 +858,7 @@ unsafe fn flush_parts(m: &mut Model) {
 each image only once. Store the encoded PNG alongside the geometry and
 release its pixels before preparing the next material. */
 
-unsafe fn stage_texture(f: *mut c_void, book: &mut SceneBook, mat: &mut Finish) -> bool {
+fn stage_texture(store: &mut MeshStore, book: &mut SceneBook, mat: &mut Finish) -> bool {
     let Some(map) = book.table().map(mat.map) else {
         return false;
     };
@@ -835,14 +871,14 @@ unsafe fn stage_texture(f: *mut c_void, book: &mut SceneBook, mat: &mut Finish) 
     let Some(spec) = ImageSpec::new(map.width, map.height, options.view()) else {
         return false;
     };
-    // SAFETY: the model owns the open spool. The encoder reads the validated
-    // pixel rows synchronously and does not retain a pointer to the image.
-    let ok = unsafe {
-        mat.start = ftell(f);
-        let wrote = write_image(f, spec, pixels);
-        mat.size = ftell(f) - mat.start;
-        wrote && model_size_ok(f) && mat.size > 0
-    };
+    let ok = with_encoded_pixels(spec, pixels, |bytes| {
+        let Some(start) = store.append(bytes) else {
+            return false;
+        };
+        mat.start = start;
+        mat.size = bytes.len() as i32;
+        mat.size > 0
+    });
     book.release_image(mat.map);
     ok
 }
@@ -911,7 +947,7 @@ unsafe fn finish_index(
             if book.prepare(map, m.drawing.as_mut_ptr(), size, false) {
                 f.image = m.images;
                 m.images += 1;
-                if !stage_texture(m.store, book, &mut f) {
+                if !stage_texture(&mut m.store, book, &mut f) {
                     return -1;
                 }
             }
@@ -1164,8 +1200,7 @@ unsafe extern "C" fn part_group(
             null_mut()
         };
         if group != model.group || source != model.source {
-            // SAFETY: the model is exclusively borrowed with its spool open.
-            unsafe { flush_parts(model) };
+            flush_parts(model);
         }
         model.source = source;
         model.group = group;
@@ -1218,7 +1253,7 @@ unsafe fn build_model(m: &mut Model) {
     // No reference to the export is used outside the sink during the call.
     unsafe { scene_build(&mut scene) };
     sink.finish();
-    unsafe { flush_parts(m) };
+    flush_parts(m);
     m.fail |= m.book.limited() || m.bounds.triangles == 0;
 }
 
@@ -1313,7 +1348,7 @@ unsafe fn flat_model(f: *mut c_void, m: &mut Model) -> bool {
         }
         let g: Geometry = m.geometry[part.geometry as usize];
         let color0: u32 = m.finishes[part.material as usize].rgb;
-        if !read_geometry(m.store, &g, w) {
+        if !read_geometry(&mut m.store, &g, w) {
             ok = false;
             break;
         }
@@ -1406,20 +1441,157 @@ impl Default for Entry {
     }
 }
 
-struct Archive {
-    pub out: *mut c_void,
-    pub entries: Vec<Entry>,
-    pub limit: usize,
-    pub crc_table: [u32; 256],
-}
-impl Default for Archive {
-    fn default() -> Self {
-        Self {
-            out: null_mut(),
-            entries: Vec::new(),
-            limit: 0,
-            crc_table: [0; 256],
+/// The text encoders still write CRT streams. Each stream owns its
+/// delete-on-close file and is rewound before it is read by the archive.
+struct ModelStream(std::ptr::NonNull<c_void>);
+
+impl ModelStream {
+    fn new() -> Option<Self> {
+        std::ptr::NonNull::new(scratch_stream()).map(Self)
+    }
+
+    /// Lend the stream to a synchronous encoder. The encoder must not close it.
+    fn raw(&mut self) -> *mut c_void {
+        self.0.as_ptr()
+    }
+
+    fn rewind_for_archive(&mut self) -> Option<usize> {
+        let file = self.raw();
+        // SAFETY: the encoder has returned its exclusive borrow. Rewinding
+        // completes the write before any read begins on this update stream.
+        let length = unsafe { _ftelli64(file) };
+        if !(1..=i64::from(MAX_MODEL_BYTES)).contains(&length) {
+            return None;
         }
+        if unsafe { ferror(file) != 0 || fseek(file, 0, 0) != 0 } {
+            return None;
+        }
+        Some(length as usize)
+    }
+}
+
+impl Read for ModelStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let file = self.raw();
+        // SAFETY: the destination has exactly this many initialized bytes.
+        // fread never retains the buffer. The stream stays open for this call.
+        let n = unsafe { fread(buf.as_mut_ptr().cast(), 1, buf.len(), file) };
+        if n < buf.len() && unsafe { ferror(file) } != 0 {
+            return Err(std::io::Error::other("Could not read model data"));
+        }
+        Ok(n)
+    }
+}
+
+impl Drop for ModelStream {
+    fn drop(&mut self) {
+        // SAFETY: only this owner closes the stream.
+        unsafe {
+            fclose(self.raw());
+        }
+    }
+}
+
+struct Archive<'a> {
+    out: &'a NativeOutput,
+    entries: Vec<Entry>,
+    limit: usize,
+    crc: [u32; 256],
+}
+
+impl<'a> Archive<'a> {
+    fn new(out: &'a NativeOutput, images: i32) -> Option<Self> {
+        let limit = usize::try_from(images).ok()?.checked_add(2)?;
+        if limit > MAX_FINISHES as usize + 2 {
+            return None;
+        }
+        Some(Self {
+            out,
+            entries: Vec::with_capacity(limit),
+            limit,
+            crc: crc_table(),
+        })
+    }
+
+    fn position(&self) -> Option<u32> {
+        let n = self.out.position()?;
+        (n <= i64::from(MAX_MODEL_BYTES)).then_some(n as u32)
+    }
+
+    fn text(&mut self, name: &[u8], data: &mut ModelStream) -> Option<()> {
+        let length = data.rewind_for_archive()?;
+        self.add(name, data, length)
+    }
+
+    fn add(&mut self, name: &[u8], mut source: impl Read, length: usize) -> Option<()> {
+        let offset = self.position()?;
+        if length == 0
+            || length > MAX_MODEL_BYTES as usize - offset as usize
+            || self.entries.len() >= self.limit
+        {
+            return None;
+        }
+        let mut entry = Entry {
+            size: length as u32,
+            offset,
+            ..Default::default()
+        };
+        if !entry_name(&mut entry, name) {
+            return None;
+        }
+        let header = zip_header_bytes(&entry, false);
+        let end = offset as usize + header.len() + length;
+        if end > MAX_MODEL_BYTES as usize {
+            return None;
+        }
+        self.out.bytes(&header);
+        let mut crc = u32::MAX;
+        let mut buffer = [0u8; 8192];
+        let mut left = length;
+        while left > 0 {
+            let n = left.min(buffer.len());
+            let chunk = &mut buffer[..n];
+            source.read_exact(chunk).ok()?;
+            self.out.bytes(chunk);
+            if !self.out.ok() {
+                return None;
+            }
+            crc = crc_update(&self.crc, crc, chunk);
+            left -= n;
+        }
+        entry.crc = !crc;
+        if !self.out.seek(i64::from(offset)) {
+            return None;
+        }
+        self.out.bytes(&zip_header_bytes(&entry, false));
+        if !self.out.seek(end as i64) {
+            return None;
+        }
+        self.entries.push(entry);
+        Some(())
+    }
+
+    fn finish(self) -> Option<()> {
+        let count = u16::try_from(self.entries.len()).ok()?;
+        let offset = self.position()?;
+        for entry in &self.entries {
+            self.out.bytes(&zip_header_bytes(entry, true));
+        }
+        let size = self.position()?.checked_sub(offset)?;
+        let mut end = Vec::with_capacity(22);
+        put32(&mut end, 0x06054b50);
+        put32(&mut end, 0);
+        put16(&mut end, count);
+        put16(&mut end, count);
+        put32(&mut end, size);
+        put32(&mut end, offset);
+        put16(&mut end, 0);
+        self.out.bytes(&end);
+        self.position()?;
+        Some(())
     }
 }
 
@@ -1439,13 +1611,6 @@ fn crc_update(table: &[u32; 256], crc: u32, bytes: &[u8]) -> u32 {
     bytes.iter().fold(crc, |crc, byte| {
         (crc >> 8) ^ table[((crc ^ (*byte as u32)) & 255u32) as usize]
     })
-}
-
-unsafe fn begin_archive(a: &mut Archive, out: *mut c_void, entries: i32) {
-    a.out = out;
-    a.limit = entries.max(0) as usize;
-    a.entries = Vec::with_capacity(a.limit);
-    a.crc_table = crc_table();
 }
 
 /// Stores a name in an entry. False when it does not fit with a terminator.
@@ -1499,84 +1664,6 @@ fn zip_header_bytes(e: &Entry, central: bool) -> Vec<u8> {
         out.resize(out.len() + (extra as usize) - 4, 0u8);
     }
     out
-}
-
-unsafe fn zip_header(f: *mut c_void, e: &Entry, central: bool) {
-    write_bytes(f, &zip_header_bytes(e, central));
-}
-
-unsafe fn zip_file(
-    a: &mut Archive,
-    name: *mut i8,
-    source: *mut c_void,
-    start: i32,
-    mut length: i32,
-) -> bool {
-    // SAFETY: entry names are NUL terminated C strings.
-    let label: &[u8] = unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes();
-    let f: *mut c_void = a.out;
-    if (!model_size_ok(f)
-        || length <= 0
-        || (length as i64) + _ftelli64(f) > (MAX_MODEL_BYTES as i64)
-        || label.len() >= size_of::<[i8; 260]>()
-        || a.entries.len() >= a.limit
-        || fseek(source, start, 0) != 0)
-    {
-        return false;
-    }
-    let mut e: Entry = Entry {
-        size: length as u32,
-        offset: ftell(f) as u32,
-        ..Default::default()
-    };
-    if !entry_name(&mut e, label) {
-        return false;
-    }
-    a.entries.push(e);
-    zip_header(f, &e, false);
-    let mut crc: u32 = 4294967295u32;
-    let mut bytes: [u8; 8192] = [0; 8192];
-    while length > 0 {
-        let n: usize = (length as usize).min(bytes.len());
-        let block: &mut [u8] = &mut bytes[..n];
-        if fread(block.as_mut_ptr() as *mut c_void, 1usize, n, source) != n
-            || fwrite(block.as_ptr() as *mut c_void, 1usize, n, f) != n
-        {
-            return false;
-        }
-        crc = crc_update(&a.crc_table, crc, block);
-        length -= n as i32;
-    }
-    e.crc = !crc;
-    if let Some(saved) = a.entries.last_mut() {
-        saved.crc = e.crc;
-    }
-    if fseek(f, e.offset as i32, 0) != 0 {
-        return false;
-    }
-    zip_header(f, &e, false);
-    return fseek(f, 0, 2) == 0 && (model_size_ok(f) as i32) != 0;
-}
-
-unsafe fn close_archive(a: &mut Archive, ok: bool) -> bool {
-    let f: *mut c_void = a.out;
-    if ok {
-        let offset: i32 = ftell(f);
-        for e in &a.entries {
-            zip_header(f, e, true);
-        }
-        let size: i32 = ftell(f) - offset;
-        let count: u16 = a.entries.len() as u16;
-        write32(f, 101010256u32);
-        write32(f, 0u32);
-        write16(f, count);
-        write16(f, count);
-        write32(f, size as u32);
-        write32(f, offset as u32);
-        write16(f, 0u16);
-    }
-    a.entries = Vec::new();
-    return (ok as i32) != 0 && (model_size_ok(f) as i32) != 0;
 }
 
 unsafe fn export_obj(obj: *mut c_void, mtl: *mut c_void, m: &mut Model, library: *mut i8) -> bool {
@@ -1633,7 +1720,7 @@ unsafe fn export_obj(obj: *mut c_void, mtl: *mut c_void, m: &mut Model, library:
                 let piece: &Piece = &m.pieces[i as usize];
                 let mat: &Finish = &m.finishes[piece.material as usize];
                 let g: Geometry = m.geometry[piece.geometry as usize];
-                if !read_geometry(m.store, &g, w) {
+                if !read_geometry(&mut m.store, &g, w) {
                     return false;
                 }
                 fprintf(
@@ -1918,7 +2005,7 @@ unsafe fn collada(f: *mut c_void, m: &mut Model) -> bool {
         while i < (m.geometry.len() as i32) {
             {
                 let g: &Geometry = &m.geometry[i as usize];
-                if !read_geometry(m.store, g, w) {
+                if !read_geometry(&mut m.store, g, w) {
                     return false;
                 }
                 fprintf(f, c"<geometry id=\"g%d\"><mesh>\n".as_ptr().cast_mut(), i);
@@ -1995,21 +2082,21 @@ unsafe fn align_four(f: *mut c_void, pad: i32) -> bool {
     return model_size_ok(f);
 }
 
-/// Copies `length` bytes from one stream's position to another's.
-unsafe fn copy_stream(to: *mut c_void, from: *mut c_void, length: i32) -> bool {
-    let mut buffer: [u8; 8192] = [0; 8192];
-    let mut left: i32 = length;
+fn copy_range(out: &NativeOutput, mut source: impl Read, mut left: usize) -> bool {
+    let mut buffer = [0u8; 8192];
     while left > 0 {
-        let n: usize = (left as usize).min(buffer.len());
-        let block: &mut [u8] = &mut buffer[..n];
-        if fread(block.as_mut_ptr() as *mut c_void, 1usize, n, from) != n
-            || fwrite(block.as_ptr() as *mut c_void, 1usize, n, to) != n
-        {
+        let n = left.min(buffer.len());
+        let chunk = &mut buffer[..n];
+        if source.read_exact(chunk).is_err() {
             return false;
         }
-        left -= n as i32;
+        out.bytes(chunk);
+        if !out.ok() {
+            return false;
+        }
+        left -= n;
     }
-    return true;
+    true
 }
 
 unsafe fn gltf_data(bin: *mut c_void, m: &mut Model) -> bool {
@@ -2038,7 +2125,7 @@ unsafe fn gltf_data(bin: *mut c_void, m: &mut Model) -> bool {
     // One buffer holds each geometry's bytes, so it is written in one call.
     let mut packed: Vec<u8> = Vec::new();
     for g in m.geometry.iter_mut() {
-        if !read_geometry(m.store, g, w) {
+        if !read_geometry(&mut m.store, g, w) {
             return false;
         }
         g.offset = ftell(bin);
@@ -2070,11 +2157,14 @@ unsafe fn gltf_data(bin: *mut c_void, m: &mut Model) -> bool {
         if mat.image < 0 {
             continue;
         }
-        if fseek(m.store, mat.start, 0) != 0 {
+        let Some(data) = m.store.section(mat.start, mat.size as usize) else {
             return false;
-        }
+        };
         mat.start = ftell(bin);
-        if !copy_stream(bin, m.store, mat.size) || !align_four(bin, 0) {
+        // SAFETY: the binary output stays open while we copy this texture.
+        let copied =
+            unsafe { NativeOutput::with(bin, |out| copy_range(out, data, mat.size as usize)) };
+        if copied != Some(true) || !align_four(bin, 0) {
             return false;
         }
     }
@@ -2462,7 +2552,7 @@ unsafe fn usd_material(f: *mut c_void, mat: &Finish, id0: i32) {
     fputs(c"}\n".as_ptr().cast_mut(), f);
 }
 
-unsafe fn usd_shape(f: *mut c_void, store: *mut c_void, g: &Geometry, w: &mut Work) -> bool {
+unsafe fn usd_shape(f: *mut c_void, store: &mut MeshStore, g: &Geometry, w: &mut Work) -> bool {
     if !read_geometry(store, g, w) {
         return false;
     }
@@ -2606,7 +2696,7 @@ unsafe fn usd_model(f: *mut c_void, m: &mut Model) -> bool {
                     fprintf(f, c" def Mesh \"Shape\" (\n  prepend references = </House/Part%d/Shape>\n ) {\n".as_ptr().cast_mut(),  g.first - 1 );
                 } else {
                     fputs(c" def Mesh \"Shape\" {\n".as_ptr().cast_mut(), f);
-                    if !usd_shape(f, m.store, g, w) {
+                    if !usd_shape(f, &mut m.store, g, w) {
                         return false;
                     }
                     g.first = i + 1;
@@ -2620,96 +2710,48 @@ unsafe fn usd_model(f: *mut c_void, m: &mut Model) -> bool {
     return model_size_ok(f);
 }
 
-unsafe fn zip_model(f: *mut c_void, m: &mut Model, stem: *mut i8) -> bool {
-    let mut a: Archive = Archive::default();
-    let file: *mut c_void = scratch_stream();
-    if file.is_null() {
-        return false;
-    }
-    let usd: bool = m.cmd == USDZ_FILE;
-    let obj: bool = m.cmd == OBJ_FILE;
-    begin_archive(&mut a, f, m.images + 2);
-    let mut main_name: [i8; 256] = [0; 256];
-    let mut mtl: [i8; 256] = [0; 256];
-    format_utf8!(
-        ((&raw mut main_name) as *mut i8),
-        size_of::<[i8; 256]>(),
-        c"%.240s.%s".as_ptr().cast_mut(),
-        (if ((usd as i32) != 0) {
-            c"House".as_ptr().cast_mut()
-        } else {
-            stem
-        }),
-        (if ((usd as i32) != 0) {
-            c"usda".as_ptr().cast_mut()
-        } else {
-            (if ((obj as i32) != 0) {
-                c"obj".as_ptr().cast_mut()
-            } else {
-                c"dae".as_ptr().cast_mut()
-            })
-        })
-    );
-    format_utf8!(
-        ((&raw mut mtl) as *mut i8),
-        size_of::<[i8; 256]>(),
-        c"%.240s.mtl".as_ptr().cast_mut(),
-        stem
-    );
-    let library: *mut c_void = (if (obj as i32) != 0 {
-        scratch_stream()
-    } else {
-        null_mut::<c_void>()
-    });
-    let mut ok: bool = (if (usd as i32) != 0 {
-        (usd_model(file, m) as i32)
-    } else {
-        (if (obj as i32) != 0 {
-            ((!library.is_null()
-                && (export_obj(file, library, m, &raw mut mtl as *mut i8) as i32) != 0)
-                as i32)
-        } else {
-            (collada(file, m) as i32)
-        })
-    }) != 0;
-    ok = (ok as i32) != 0
-        && (zip_file(&mut a, &raw mut main_name as *mut i8, file, 0, ftell(file)) as i32) != 0;
-    if !library.is_null() {
-        ok = (ok as i32) != 0
-            && (zip_file(&mut a, &raw mut mtl as *mut i8, library, 0, ftell(library)) as i32) != 0;
-        fclose(library);
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle1: while (i < (m.finishes.len() as i32) && (ok as i32) != 0) {
-            {
-                let mat: Finish = m.finishes[i as usize];
-                if mat.image < 0 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut name: [i8; 64] = [0; 64];
-                snprintf(
-                    &raw mut name as *mut i8,
-                    size_of::<[i8; 64]>(),
-                    c"textures/t%d.png".as_ptr().cast_mut(),
-                    mat.image,
-                );
-                ok = zip_file(
-                    &mut a,
-                    &raw mut name as *mut i8,
-                    m.store,
-                    mat.start,
-                    mat.size,
-                );
+/// # Safety
+/// The model owns its drawing, library and geometry. Text encoders borrow
+/// each private scratch stream synchronously, without closing it.
+unsafe fn zip_model(out: &NativeOutput, m: &mut Model, stem: &CStr) -> Option<()> {
+    let mut archive = Archive::new(out, m.images)?;
+    let mut file = ModelStream::new()?;
+    let stem = stem.to_str().ok()?;
+    let mut library = None;
+    let main_name = match m.cmd {
+        USDZ_FILE => {
+            if !unsafe { usd_model(file.raw(), m) } {
+                return None;
             }
-            i += 1;
+            String::from("House.usda")
         }
+        OBJ_FILE => {
+            let mut stream = ModelStream::new()?;
+            let name = std::ffi::CString::new(format!("{stem}.mtl")).ok()?;
+            if !unsafe { export_obj(file.raw(), stream.raw(), m, name.as_ptr().cast_mut()) } {
+                return None;
+            }
+            library = Some((name, stream));
+            format!("{stem}.obj")
+        }
+        _ => {
+            if !unsafe { collada(file.raw(), m) } {
+                return None;
+            }
+            format!("{stem}.dae")
+        }
+    };
+    archive.text(main_name.as_bytes(), &mut file)?;
+    if let Some((name, mut stream)) = library {
+        archive.text(name.to_bytes(), &mut stream)?;
     }
-    fclose(file);
-    return close_archive(&mut a, ok);
+    for material in m.finishes.iter().filter(|mat| mat.image >= 0) {
+        let name = format!("textures/t{}.png", material.image);
+        let length = usize::try_from(material.size).ok()?;
+        let source = m.store.section(material.start, length)?;
+        archive.add(name.as_bytes(), source, length)?;
+    }
+    archive.finish()
 }
 
 /// Index of the first unit after the last path separator.
@@ -2856,24 +2898,16 @@ unsafe fn write_scene(f: *mut c_void, m: &mut Model, path: *mut u16) -> bool {
         );
         name[n as usize] = 0 as i8;
         safe_token(&mut name);
-        return zip_model(
-            f,
-            m,
-            if n != 0 {
-                (&raw mut name as *mut i8)
-            } else {
-                c"House".as_ptr().cast_mut()
-            },
-        );
+        let stem = if n == 0 { c"House" } else { fixed_cstr(&name) };
+        // SAFETY: this export has exclusive access to the output and scene.
+        return unsafe { NativeOutput::with(f, |out| zip_model(out, m, stem).is_some()) }
+            == Some(true);
     }
     if m.cmd == GLB_FILE || m.cmd == GLTF_FILE {
-        let bin: *mut c_void = scratch_stream();
-        if bin.is_null() {
+        let Some(mut bin) = ModelStream::new() else {
             return false;
-        }
-        let ok: bool = gltf_output(f, bin, m);
-        fclose(bin);
-        return ok;
+        };
+        return unsafe { gltf_output(f, bin.raw(), m) };
     }
     if m.cmd == DAE_FILE {
         return collada(f, m);
@@ -2926,8 +2960,7 @@ unsafe fn save_scene(filename: &DrawingPath, m: &mut Model) -> bool {
         return false;
     }
     m.work = Work::new();
-    m.store = scratch_stream();
-    if m.work.is_some() && !m.store.is_null() {
+    if m.work.is_some() && m.store.open() {
         build_model(m);
     } else {
         m.fail = true;
@@ -3352,9 +3385,7 @@ mod tests {
     fn spooled_model() -> Option<Model<'static>> {
         let mut m = Model::new(PlanRef::empty(), PlanEdit::missing(), OBJ_FILE);
         m.work = Some(work());
-        // SAFETY: the stream is owned by the model, which closes it.
-        m.store = scratch_stream();
-        (!m.store.is_null()).then_some(m)
+        m.store.open().then_some(m)
     }
 
     fn wide(text: &str) -> Vec<u16> {
@@ -3444,10 +3475,15 @@ mod tests {
     #[test]
     fn vertex_streams_match_the_packed_memory_layout() {
         let v = [vertex(1.0, -2.5, 3.25), vertex(-0.0, f32::NAN, 9.0)];
-        // SAFETY: Vertex is eight f32 values with no padding.
-        let raw = unsafe {
-            std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), std::mem::size_of_val(&v))
-        };
+        assert_eq!(std::mem::offset_of!(Vertex, xyz), 0);
+        assert_eq!(std::mem::offset_of!(Vertex, n), 12);
+        assert_eq!(std::mem::offset_of!(Vertex, uv), 24);
+        let expected: Vec<_> = v
+            .iter()
+            .flat_map(|vertex| vertex.xyz.into_iter().chain(vertex.n).chain(vertex.uv))
+            .flat_map(f32::to_ne_bytes)
+            .collect();
+        let raw = expected.as_slice();
         assert_eq!(size_of::<Vertex>(), 32);
         assert_eq!(vertex_stream(&v).collect::<Vec<u8>>(), raw);
         assert_eq!(
@@ -3458,10 +3494,12 @@ mod tests {
         let bytes: Vec<u8> = index_stream(&index).collect();
         assert_eq!(bytes.len(), 6);
         assert_eq!(bytes[2..4], 0x1234u16.to_ne_bytes());
-        let mut stream = vertex_stream(&v);
-        assert!(same_bytes(&raw[..40], &mut stream));
-        assert!(same_bytes(&raw[40..], &mut stream));
-        assert!(!same_bytes(&[0], &mut stream));
+        let mut stream = MeshStore::default();
+        assert!(stream.open());
+        let pos = stream.append(raw).unwrap();
+        assert_eq!(stream.matches(pos, raw), Some(true));
+        assert_eq!(stream.matches(pos, &[1]), Some(false));
+        assert_eq!(stream.matches(pos + 1, raw), None);
     }
 
     #[test]
@@ -3712,6 +3750,73 @@ mod tests {
     }
 
     #[test]
+    fn geometry_reads_check_offsets_counts_indices_and_short_files() {
+        let mut store = MeshStore::default();
+        assert!(store.open());
+        let mut work = work();
+        let mut geometry = Geometry {
+            n: 1,
+            indices: 3,
+            ..Geometry::default()
+        };
+        let mut data = vec![0u8; VERTEX_BYTES + 3 * INDEX_BYTES];
+        data[VERTEX_BYTES..VERTEX_BYTES + INDEX_BYTES].copy_from_slice(&1u16.to_ne_bytes());
+        assert_eq!(store.append(&data), Some(0));
+        assert!(!read_geometry(&mut store, &geometry, &mut work));
+        data.fill(0);
+        geometry.start = store.append(&data).unwrap();
+        assert!(read_geometry(&mut store, &geometry, &mut work));
+        for bad in [
+            Geometry {
+                start: -1,
+                ..geometry
+            },
+            Geometry { n: -1, ..geometry },
+            Geometry {
+                indices: 2,
+                ..geometry
+            },
+            Geometry {
+                indices: 6,
+                ..geometry
+            },
+            Geometry {
+                start: i32::MAX,
+                ..geometry
+            },
+        ] {
+            assert!(!read_geometry(&mut store, &bad, &mut work));
+        }
+        store
+            .file
+            .as_ref()
+            .unwrap()
+            .set_len(store.size - 1)
+            .unwrap();
+        assert!(!read_geometry(&mut store, &geometry, &mut work));
+        store.size = MAX_MODEL_BYTES as u64;
+        assert_eq!(store.append(&[1]), None);
+    }
+
+    #[test]
+    fn archive_refuses_a_short_read_and_checks_space_for_the_header() {
+        let mut stream = ModelStream::new().unwrap();
+        // SAFETY: the test owns this writable stream until the closure ends.
+        unsafe {
+            NativeOutput::with(stream.raw(), |out| {
+                let mut zip = Archive::new(out, 0).unwrap();
+                assert!(zip
+                    .add(b"huge", &b""[..], MAX_MODEL_BYTES as usize)
+                    .is_none());
+                assert_eq!(out.position(), Some(0));
+                assert!(zip.add(b"texture", &b"abc"[..], 4).is_none());
+                assert!(zip.entries.is_empty());
+            })
+        }
+        .unwrap();
+    }
+
+    #[test]
     fn equal_shapes_share_one_stored_geometry() {
         let Some(mut m) = spooled_model() else {
             return;
@@ -3720,8 +3825,7 @@ mod tests {
         add_face(&mut m, first, 0x808080, false);
         add_face(&mut m, plus(first, point(12.0, 0.0, 0.0)), 0x808080, false);
         add_face(&mut m, first, 0x808080, true);
-        // SAFETY: the model owns its spool and work tables.
-        unsafe { flush_parts(&mut m) };
+        flush_parts(&mut m);
         assert!(!m.fail);
         assert_eq!(
             (m.pieces.len(), m.geometry.len(), m.finishes.len()),
@@ -3734,8 +3838,7 @@ mod tests {
         let second = point(-300.0, 96.0, 40.0);
         add_face(&mut m, second, 0x808080, false);
         add_face(&mut m, plus(second, point(12.0, 0.0, 0.0)), 0x808080, false);
-        // SAFETY: as above.
-        unsafe { flush_parts(&mut m) };
+        flush_parts(&mut m);
         assert!(!m.fail);
         assert_eq!((m.pieces.len(), m.geometry.len()), (3, 2));
         assert_eq!(m.pieces[2].geometry, m.pieces[0].geometry);
@@ -3750,15 +3853,14 @@ mod tests {
         assert_eq!((g.n, g.indices), (5, 6));
         work.v[..5].fill(Vertex::default());
         work.index[..6].fill(9);
-        // SAFETY: the geometry was spooled by this model.
-        assert!(unsafe { read_geometry(m.store, &g, work) });
+        assert!(read_geometry(&mut m.store, &g, work));
         assert_eq!(work.index[..6], [0u16, 1, 2, 1, 3, 4]);
         assert_eq!(work.v[0].xyz, [0.0, 0.0, 0.0]);
         let corner = world_point(&m.pieces[2], &work.v[4]);
         assert_eq!((corner.x, corner.y, corner.z), (-288.0, 96.0, 52.0));
         // A geometry that cannot fit the tables is refused, not read.
         let bad = Geometry { n: 1 << 20, ..g };
-        assert!(!unsafe { read_geometry(m.store, &bad, work) });
+        assert!(!read_geometry(&mut m.store, &bad, work));
         assert_eq!(m.bounds.triangles, 5);
     }
 }

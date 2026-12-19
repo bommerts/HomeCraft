@@ -3600,10 +3600,38 @@ unsafe fn encode_file(file: *mut c_void, spec: ImageSpec, rows: &mut MemoryRows<
             spec.quality as i32,
         );
     }
+    with_wic_bytes(spec, rows, |bytes| {
+        // SAFETY: the writer owns the open file and borrows the encoded
+        // bytes only while the underlying WIC stream is locked.
+        (unsafe { fwrite(bytes.as_ptr().cast_mut().cast(), 1, bytes.len(), file) }) == bytes.len()
+    })
+}
+
+/// Lend each encoded image without an extra copy or an untracked pointer.
+pub(crate) fn with_encoded_pixels(
+    spec: ImageSpec,
+    pixels: &[u32],
+    write: impl FnOnce(&[u8]) -> bool,
+) -> bool {
+    if pixels.len() != spec.pixels() || spec.pixels() > 64_000_000 || spec.format == Format::Webp {
+        return false;
+    }
+    let Some(mut rows) = MemoryRows::new(bgra_bytes(pixels), spec.width, spec.height) else {
+        return false;
+    };
+    with_wic_bytes(spec, &mut rows, write)
+}
+
+fn with_wic_bytes(
+    spec: ImageSpec,
+    rows: &mut MemoryRows<'_>,
+    write: impl FnOnce(&[u8]) -> bool,
+) -> bool {
     let Some(_apartment) = ComApartment::try_single_threaded() else {
         return false;
     };
-    let Some(factory) = imaging_factory() else {
+    // SAFETY: the apartment guard outlives the factory, stream and data.
+    let Some(factory) = (unsafe { imaging_factory() }) else {
         return false;
     };
     let Some(mut stream) = EncodedStream::create(factory.lend(), spec, rows) else {
@@ -3612,8 +3640,7 @@ unsafe fn encode_file(file: *mut c_void, spec: ImageSpec, rows: &mut MemoryRows<
     let Some(data) = stream.lock() else {
         return false;
     };
-    let bytes = data.bytes();
-    fwrite(bytes.as_ptr().cast_mut().cast(), 1, bytes.len(), file) == bytes.len()
+    write(data.bytes())
 }
 
 /// # Safety

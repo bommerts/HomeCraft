@@ -890,6 +890,19 @@ impl NativeOutput {
         !self.failed.get() && unsafe { ferror(self.file.as_ptr()) } == 0
     }
 
+    pub(crate) fn seek(&self, offset: i64) -> bool {
+        if offset < 0 || !self.ok() {
+            return false;
+        }
+        // SAFETY: this borrow reserves the stream for the writer. A failed
+        // seek prevents later writes from reaching an unintended position.
+        if unsafe { _fseeki64(self.file.as_ptr(), offset, 0) } != 0 {
+            self.failed.set(true);
+            return false;
+        }
+        true
+    }
+
     pub(crate) fn position(&self) -> Option<i64> {
         // SAFETY: the stream stays open for this entire borrow.
         let pos = unsafe { _ftelli64(self.file.as_ptr()) };
