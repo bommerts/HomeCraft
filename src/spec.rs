@@ -261,17 +261,12 @@ pub unsafe extern "C" fn inspect_finishes(ui: *mut Inspector, owner: *mut Json) 
         return false;
     }
     let mut dialog = unsafe { ui.read() };
-    if dialog.fields.is_null()
-        || dialog.target.is_null()
-        || dialog.count <= 0
-        || dialog.count.checked_add(MAX_TEXTURE_FIELDS).is_none()
-    {
+    // SAFETY: copy the table before adding choices. The caller's
+    // descriptors must never point into this dialog.
+    let Some(rows) = (unsafe { inspector_rows(&dialog) }) else {
         return false;
-    }
-    // SAFETY: the ABI lends count initialized fields. Copy before adding
-    // choices so the caller's descriptors never point into this dialog.
-    let mut fields =
-        unsafe { std::slice::from_raw_parts(dialog.fields, dialog.count as usize) }.to_vec();
+    };
+    let mut fields = rows.to_vec();
     let lookup = unsafe { SurfaceLookup::active(plan()) };
     let choices = surface_choices(
         lookup.library,
@@ -280,9 +275,6 @@ pub unsafe extern "C" fn inspect_finishes(ui: *mut Inspector, owner: *mut Json) 
     );
     let mut slots = Vec::new();
     for field in &mut fields {
-        if field.path.is_null() {
-            return false;
-        }
         let key = unsafe { CStr::from_ptr(field.path) };
         if let Some(slot) = finish_slot(field.type_, key) {
             field.items = choices.root();
@@ -358,161 +350,185 @@ pub extern "C" fn spec_result(ok: bool) -> bool {
     true
 }
 
-unsafe fn store_string(o: *mut Json, key: *mut i8, s: *mut u16) {
-    let mut buf: [i8; 1024] = [0; 1024];
-    if (WideCharToMultiByte(
-        65001u32,
-        0u32,
-        s,
-        -1i32,
-        &raw mut buf as *mut i8,
-        (size_of::<[i8; 1024]>() as i32),
-        null_mut::<i8>(),
-        null_mut::<i32>(),
-    ) != 0)
-    {
-        setstr(o, key, &raw mut buf as *mut i8);
-    }
+/// A row is borrowed only while comparing a single inspector. No label,
+/// option list or path from the descriptor survives an edit to the target.
+struct SharedField<'a> {
+    page: &'a [u16],
+    path: &'a CStr,
+    label: Option<&'a [u16]>,
+    kind: i32,
+    initial: f64,
+    min: f64,
+    max: f64,
+    options: Option<&'a CStr>,
+    choices: Choices<'a>,
 }
 
-unsafe fn effective(ui: *mut Inspector, f: *mut Setting) -> *mut Json {
-    let mut v0: *mut Json = property((*ui).target, (*f).path);
-    if v0.is_null() {
-        v0 = property((*ui).defaults, (*f).path);
-    }
-    if !v0.is_null() {
-        return copy(v0);
-    }
-    if (*f).type_ == LABEL || (*f).type_ == HEX_COLOR {
-        return string_value(if !(*f).options.is_null() {
-            (*f).options
-        } else {
-            c"".as_ptr().cast_mut()
-        });
-    }
-    if (*f).type_ == CHOICE {
-        if !(*f).items.is_null() && !(*f).options.is_null() {
-            return string_value((*f).options);
+fn store_label(mut row: PlanEdit<'_>, key: &CStr, text: &[u16]) {
+    let value = String::from_utf16_lossy(wide_content(text));
+    // The native property format allows 1023 UTF-8 bytes plus a terminator.
+    if value.len() < 1024 {
+        if let Ok(value) = CString::new(value) {
+            row.set_text(key, &value);
         }
-        let mut key: [i8; 512] = [0; 512];
-        let mut label: [u16; 256] = [0; 256];
-        return string_value(
-            (if ((Choices::for_setting(&*f).write((*f).initial as i32, &mut key, &mut label)
-                as i32)
-                != 0)
+    }
+}
+
+impl<'a> SharedField<'a> {
+    /// # Safety
+    /// Non-null descriptor sources must be readable and unchanged for 'a.
+    /// Text must be terminated, and items must be a live JSON tree.
+    unsafe fn read(f: &'a Setting) -> Option<Self> {
+        if f.page.is_null() || f.path.is_null() {
+            return None;
+        }
+        // SAFETY: only borrow the native descriptor's sources for this row.
+        unsafe {
+            Some(Self {
+                page: wide_units(f.page),
+                path: CStr::from_ptr(f.path),
+                label: (!f.label.is_null()).then(|| wide_units(f.label)),
+                kind: f.type_,
+                initial: f.initial,
+                min: f.min,
+                max: f.max,
+                options: (!f.options.is_null()).then(|| CStr::from_ptr(f.options)),
+                choices: Choices::for_setting(f),
+            })
+        }
+    }
+
+    fn shareable(&self) -> bool {
+        !matches!(self.kind, READ_FIELD | ACTION_FIELD)
+            && ![
+                c"_editBody",
+                c"wire",
+                c"saveDefault",
+                c"_roomMoldings",
+                c"_roomCovers",
+            ]
+            .contains(&self.path)
+    }
+
+    fn matches(&self, row: PlanRef<'_>) -> bool {
+        if row.key() != Some(self.path) || row.num(c"type") as i32 != self.kind {
+            return false;
+        }
+        let mut label = [0; 256];
+        write_wide(&mut label, row.text(c"label"));
+        self.label.unwrap_or_default() == wide_content(&label)
+    }
+
+    fn effective(&self, target: PlanRef<'_>, defaults: PlanRef<'_>) -> json::Owned {
+        for source in [target, defaults] {
+            if let Some(value) = source.property(self.path).duplicate() {
+                return value;
+            }
+        }
+        match self.kind {
+            LABEL | HEX_COLOR => json::Owned::text(self.options.unwrap_or(c"")),
+            CHOICE => {
+                if let (Choices::Items(_), Some(value)) = (&self.choices, self.options) {
+                    return json::Owned::text(value);
+                }
+                let mut key = [0; 512];
+                self.choices
+                    .write(self.initial as i32, &mut key, &mut [0; 256]);
+                json::Owned::text(fixed_cstr(&key))
+            }
+            CHECK_BOX => json::Owned::boolean(self.initial != 0.),
+            _ => json::Owned::number(self.initial),
+        }
+    }
+
+    fn list(&self) -> json::Owned {
+        let mut items = json::Owned::empty_array();
+        let mut key = [0; 512];
+        let mut label = [0; 256];
+        let mut list = items.edit();
+        for i in 0..4096 {
+            if !self.choices.write(i, &mut key, &mut label) {
+                break;
+            }
+            let mut item = list.append_object();
+            item.set_text(c"id", fixed_cstr(&key));
+            store_label(item, c"label", &label);
+        }
+        items
+    }
+
+    fn collect(&self, fields: &mut PlanEdit<'_>, target: PlanRef<'_>, defaults: PlanRef<'_>) {
+        if !self.shareable() || fields.view().has(self.path) {
+            return;
+        }
+        let mut row = fields.ensure_object(self.path);
+        store_label(row.reborrow(), c"page", self.page);
+        if let Some(label) = self.label {
+            store_label(row.reborrow(), c"label", label);
+        }
+        row.set_number(c"type", f64::from(self.kind));
+        row.set_number(c"initial", self.initial);
+        row.set_number(c"min", self.min);
+        row.set_number(c"max", self.max);
+        row.replace(c"value", self.effective(target, defaults));
+        if self.kind == CHOICE {
+            row.replace(c"items", self.list());
+        }
+    }
+
+    fn intersect(&self, mut row: PlanEdit<'_>, target: PlanRef<'_>, defaults: PlanRef<'_>) -> bool {
+        if !row.view().flag(c"mixed") {
+            let value = self.effective(target, defaults);
+            let a = row.view().field(c"value");
+            let b = value.view();
+            if a.is_null()
+                || a.kind() != b.kind()
+                || a.as_text() != b.as_text()
+                || (a.scalar_number() - b.scalar_number()).abs() > 1e-8
             {
-                (&raw mut key as *mut i8)
-            } else {
-                c"".as_ptr().cast_mut()
-            }),
-        );
-    }
-    let result: *mut Json = node(if (*f).type_ == CHECK_BOX {
-        J_BOOL
-    } else {
-        NUMBER
-    });
-    (*result).number = (*f).initial;
-    return result;
-}
-
-unsafe fn different(a: *mut Json, b: *mut Json) -> bool {
-    return a.is_null()
-        || b.is_null()
-        || (*a).kind != (*b).kind
-        || !(strcmp(str(a), str(b)) == 0)
-        || fabs((*a).number - (*b).number) > 1e-08f64;
-}
-
-unsafe fn shareable(f: *mut Setting) -> bool {
-    let mut actions: [*mut i8; 5] = [
-        c"_editBody".as_ptr().cast_mut(),
-        c"wire".as_ptr().cast_mut(),
-        c"saveDefault".as_ptr().cast_mut(),
-        c"_roomMoldings".as_ptr().cast_mut(),
-        c"_roomCovers".as_ptr().cast_mut(),
-    ];
-    if (*f).type_ == READ_FIELD || (*f).type_ == ACTION_FIELD {
-        return false;
-    }
-    {
-        let mut k: i32 = 0;
-        while (k < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-            if strcmp((*f).path, actions[k as usize]) == 0 {
+                row.set_flag(c"mixed", true);
+            }
+        }
+        if self.min < self.max {
+            let lo = row.view().num(c"min");
+            let hi = row.view().num(c"max");
+            if lo < hi && (self.min >= hi || self.max <= lo) {
                 return false;
             }
-            k += 1;
+            row.set_number(c"min", if lo < hi { lo.max(self.min) } else { self.min });
+            row.set_number(c"max", if lo < hi { hi.min(self.max) } else { self.max });
         }
-    }
-    return true;
-}
-
-unsafe fn choices(f: *mut Setting) -> *mut Json {
-    let items: *mut Json = node(ARRAY);
-    let mut label: [u16; 256] = [0; 256];
-    let mut key: [i8; 512] = [0; 512];
-    {
-        let mut i: i32 = 0;
-        while (i < 4096 && (Choices::for_setting(&*f).write(i, &mut key, &mut label) as i32) != 0) {
-            {
-                let it: *mut Json = push(items, node(OBJECT));
-                setstr(it, c"id".as_ptr().cast_mut(), &raw mut key as *mut i8);
-                store_string(it, c"label".as_ptr().cast_mut(), &raw mut label as *mut u16);
-            }
-            i += 1;
+        if self.kind != CHOICE {
+            return true;
         }
-    }
-    return items;
-}
-
-unsafe fn collect_first(ui: *mut Inspector, fields: *mut Json) {
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < (*ui).count {
-            {
-                let f: *mut Setting = (*ui).fields.offset(i as isize);
-                if !shareable(f) || !get(fields, (*f).path).is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let m: *mut Json = put(fields, (*f).path, node(OBJECT));
-                store_string(m, c"page".as_ptr().cast_mut(), (*f).page);
-                store_string(m, c"label".as_ptr().cast_mut(), (*f).label);
-                setnum(m, c"type".as_ptr().cast_mut(), (*f).type_ as f64);
-                setnum(m, c"initial".as_ptr().cast_mut(), (*f).initial);
-                setnum(m, c"min".as_ptr().cast_mut(), (*f).min);
-                setnum(m, c"max".as_ptr().cast_mut(), (*f).max);
-                put(m, c"value".as_ptr().cast_mut(), effective(ui, f));
-                if (*f).type_ == CHOICE {
-                    put(m, c"items".as_ptr().cast_mut(), choices(f));
-                }
-            }
-            i += 1;
+        let items = row.field(c"items");
+        match &self.choices {
+            Choices::Items(other) => intersect_choices(items, *other),
+            _ => intersect_choices(items, self.list().view()),
         }
     }
 }
 
-unsafe fn matching(ui: *mut Inspector, m: *mut Json) -> *mut Setting {
-    let mut label: [u16; 256] = [0; 256];
-    write_wide(&mut label, PlanRef::from_raw(m).text(c"label"));
-    {
-        let mut i: i32 = 0;
-        while i < (*ui).count {
-            {
-                let f: *mut Setting = (*ui).fields.offset(i as isize);
-                if strcmp((*m).key, (*f).path) == 0
-                    && (*f).type_ == (num(m, c"type".as_ptr().cast_mut()) as i32)
-                    && wcscmp((*f).label, &raw mut label as *mut u16) == 0
-                {
-                    return f;
-                }
-            }
-            i += 1;
+fn common_fields(
+    first: bool,
+    mut fields: PlanEdit<'_>,
+    rows: &[SharedField<'_>],
+    target: PlanRef<'_>,
+    defaults: PlanRef<'_>,
+) {
+    if first {
+        for row in rows {
+            row.collect(&mut fields, target, defaults);
+        }
+        return;
+    }
+    for i in (0..fields.view().count()).rev() {
+        let item = fields.at(i);
+        let field = rows.iter().find(|row| row.matches(item.view()));
+        if !field.is_some_and(|row| row.intersect(item, target, defaults)) {
+            fields.remove(i);
         }
     }
-    return null_mut::<Setting>();
 }
 
 fn choice_key(item: PlanRef<'_>) -> &std::ffi::CStr {
@@ -547,111 +563,125 @@ fn intersect_choices(mut items: PlanEdit<'_>, other: PlanRef<'_>) -> bool {
     items.view().count() > 0
 }
 
-unsafe fn common_choices(items: *mut Json, field0: *mut Setting) -> bool {
-    let owned: *mut Json = if !(*field0).items.is_null() {
-        null_mut::<Json>()
-    } else {
-        choices(field0)
-    };
-    let other: *mut Json = if !owned.is_null() {
-        owned
-    } else {
-        (*field0).items
-    };
-    let result = intersect_choices(PlanEdit::from_raw(items), PlanRef::from_raw(other));
-    drop(owned);
-    result
+struct FieldChange {
+    key: CString,
+    label: [u16; 256],
+    kind: i32,
+    value: json::Owned,
 }
 
-unsafe fn intersect(m: *mut Json, ui: *mut Inspector) -> bool {
-    let f: *mut Setting = matching(ui, m);
-    if f.is_null() {
-        return false;
-    }
-    if !flag(m, c"mixed".as_ptr().cast_mut()) {
-        let val: *mut Json = effective(ui, f);
-        if different(get(m, c"value".as_ptr().cast_mut()), val) {
-            setbool(m, c"mixed".as_ptr().cast_mut(), true);
+impl FieldChange {
+    fn read(fields: PlanRef<'_>, change: PlanRef<'_>) -> Option<Self> {
+        let key = change.key()?;
+        let field = fields.field(key);
+        if !legal(field, change) {
+            return None;
         }
-        drop(val);
+        let mut label = [0; 256];
+        write_wide(&mut label, field.text(c"label"));
+        Some(Self {
+            key: key.to_owned(),
+            label,
+            kind: field.num(c"type") as i32,
+            value: change.duplicate()?,
+        })
     }
-    if (*f).min < (*f).max {
-        let lo: f64 = num(m, c"min".as_ptr().cast_mut());
-        let hi: f64 = num(m, c"max".as_ptr().cast_mut());
-        if lo < hi && ((*f).min >= hi || (*f).max <= lo) {
-            return false;
-        }
-        setnum(
-            m,
-            c"min".as_ptr().cast_mut(),
-            if lo < hi {
-                fmax(lo, (*f).min)
-            } else {
-                (*f).min
-            },
-        );
-        setnum(
-            m,
-            c"max".as_ptr().cast_mut(),
-            if lo < hi {
-                fmin(hi, (*f).max)
-            } else {
-                (*f).max
-            },
-        );
+
+    fn matches(&self, rows: &[SharedField<'_>]) -> bool {
+        rows.iter().any(|row| {
+            row.path == self.key.as_c_str()
+                && row.kind == self.kind
+                && row.label.unwrap_or_default() == wide_content(&self.label)
+        })
     }
-    return (*f).type_ != CHOICE
-        || (common_choices(get(m, c"items".as_ptr().cast_mut()), f) as i32) != 0;
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn visit_fields(ui: *mut Inspector) -> bool {
+fn property_changes(fields: PlanRef<'_>, changes: PlanRef<'_>) -> Option<Vec<FieldChange>> {
+    if fields.kind() != OBJECT || changes.kind() != OBJECT {
+        return None;
+    }
+    changes
+        .children()
+        .map(|change| FieldChange::read(fields, change))
+        .collect()
+}
+
+fn apply_fields(changes: &[FieldChange], mut target: PlanEdit<'_>) -> bool {
+    changes
+        .iter()
+        .filter(|change| change.key.as_c_str() != c"$layer")
+        .all(|change| target.replace_property(&change.key, change.value.view().duplicate()))
+}
+
+/// # Safety
+/// The supplied table and descriptor sources must be readable until the
+/// call returns. The inspector must own an exclusive, writable target.
+pub(crate) unsafe fn visit_settings(ui: &Inspector, fields: &[Setting]) -> bool {
     let Some(pass) = current_visit() else {
         return false;
     };
-    if ui.is_null() || pass.failed.get() || pass.visited.replace(true) {
+    if pass.failed.get() || pass.visited.replace(true) {
         return false;
     }
-    if !pass.changes.is_null() {
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < count(pass.changes) {
-                {
-                    let change: *mut Json = at(pass.changes, i);
-                    if strcmp((*change).key, c"$layer".as_ptr().cast_mut()) == 0 {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    let m: *mut Json = get(pass.fields, (*change).key);
-                    if m.is_null()
-                        || matching(ui, m).is_null()
-                        || !assign_property((*ui).target, (*change).key, copy(change))
-                    {
-                        pass.failed.set(true);
-                        return false;
-                    }
-                }
-                i += 1;
-            }
+    // SAFETY: the inspector lends these descriptor sources for this pass.
+    let Some(rows) = fields
+        .iter()
+        .map(|row| unsafe { SharedField::read(row) })
+        .collect::<Option<Vec<_>>>()
+    else {
+        pass.failed.set(true);
+        return false;
+    };
+    if pass.changes.is_null() {
+        // SAFETY: the caller lends a separate fields object. No borrowed
+        // labels or defaults are stored in the resulting description.
+        unsafe {
+            common_fields(
+                pass.first.get(),
+                PlanEdit::from_raw(pass.fields),
+                &rows,
+                PlanRef::from_raw(ui.target),
+                PlanRef::from_raw(ui.defaults),
+            );
         }
-        return true;
+        return false;
     }
-    if pass.first.get() {
-        collect_first(ui, pass.fields);
-    } else {
-        {
-            let mut i: i32 = count(pass.fields) - 1;
-            while i >= 0 {
-                if !intersect(at(pass.fields, i), ui) {
-                    remove_at(pass.fields, i);
-                }
-                i -= 1;
-            }
-        }
+    // Check every field before assigning any value. Copy the edits so a
+    // replacement cannot invalidate a later path, label or option list.
+    let Some(changes) = (unsafe {
+        property_changes(
+            PlanRef::from_raw(pass.fields),
+            PlanRef::from_raw(pass.changes),
+        )
+    }) else {
+        pass.failed.set(true);
+        return false;
+    };
+    let valid = changes
+        .iter()
+        .all(|change| change.key.as_c_str() == c"$layer" || change.matches(&rows));
+    std::mem::drop(rows);
+    if !valid || !apply_fields(&changes, unsafe { PlanEdit::from_raw(ui.target) }) {
+        pass.failed.set(true);
+        return false;
     }
-    return false;
+    true
+}
+
+/// # Safety
+/// Supply the same readable table and writable draft as inspect_settings.
+#[no_mangle]
+pub unsafe extern "C" fn visit_fields(ui: *mut Inspector) -> bool {
+    if !visiting_specs() || ui.is_null() {
+        return false;
+    }
+    // SAFETY: the native caller lends the descriptor and its fields for
+    // this synchronous visit. Read the descriptor before editing its draft.
+    let ui = unsafe { ui.read() };
+    let Some(fields) = (unsafe { inspector_rows(&ui) }) else {
+        return false;
+    };
+    unsafe { visit_settings(&ui, fields) }
 }
 
 // A group of default settings can share the same inspectors and validators as
@@ -671,7 +701,10 @@ pub unsafe extern "C" fn visit_defaults(
         while i < count(changes) {
             {
                 let change: *mut Json = at(changes, i);
-                if !legal(get(fields, (*change).key), change) {
+                if !legal(
+                    PlanRef::from_raw(get(fields, (*change).key)),
+                    PlanRef::from_raw(change),
+                ) {
                     return false;
                 }
             }
@@ -704,7 +737,10 @@ pub unsafe extern "C" fn visit_placement(cmd: i32, fields: *mut Json, changes: *
         while i < count(changes) {
             {
                 let change: *mut Json = at(changes, i);
-                if !legal(get(fields, (*change).key), change) {
+                if !legal(
+                    PlanRef::from_raw(get(fields, (*change).key)),
+                    PlanRef::from_raw(change),
+                ) {
                     return false;
                 }
             }
@@ -833,38 +869,33 @@ unsafe fn layer_field(fields: *mut Json) {
     layer_choices(items, false);
 }
 
-unsafe fn legal(m: *mut Json, change: *mut Json) -> bool {
-    if m.is_null() {
+fn legal(field: PlanRef<'_>, change: PlanRef<'_>) -> bool {
+    if field.is_null() || change.is_null() {
         return false;
     }
-    let type_: i32 = num(m, c"type".as_ptr().cast_mut()) as i32;
-    if type_ == CHOICE {
-        return (*change).kind == STRING
-            && !find_id(get(m, c"items".as_ptr().cast_mut()), str(change)).is_null();
-    }
-    if type_ == CHECK_BOX {
-        return (*change).kind == J_BOOL;
-    }
-    if type_ == LABEL || type_ == HEX_COLOR {
-        if (*change).kind != STRING || strlen(str(change)) >= 4096usize {
-            return false;
+    let kind = field.num(c"type") as i32;
+    match kind {
+        CHOICE => {
+            change.kind() == STRING && !field.field(c"items").find_id(change.as_text()).is_null()
         }
-        return setting_value(PlanRef::from_raw(change).as_text(), type_, FEET, 0.0, 0.0).is_some();
+        CHECK_BOX => change.kind() == J_BOOL,
+        LABEL | HEX_COLOR => {
+            change.kind() == STRING
+                && change.as_text().to_bytes().len() < 4096
+                && setting_value(change.as_text(), kind, FEET, 0., 0.).is_some()
+        }
+        _ => {
+            let lo = field.num(c"min");
+            let hi = field.num(c"max");
+            let n = change.as_number(f64::NAN);
+            let x = if kind == DEGREES { n.to_degrees() } else { n };
+            x.is_finite()
+                && x.abs() <= 10_000_000.
+                && (kind != INTEGER || x.floor() == x)
+                && (kind != POSITIVE || x > 0.)
+                && (lo >= hi || (x >= lo - 1e-9 && x <= hi + 1e-9))
+        }
     }
-    let lo: f64 = num(m, c"min".as_ptr().cast_mut());
-    let hi: f64 = num(m, c"max".as_ptr().cast_mut());
-    let x: f64 = (*change).number
-        * (if type_ == DEGREES {
-            (180.0f64 / 3.141592653589793f64)
-        } else {
-            1.0f64
-        });
-    return ((*change).kind == NUMBER
-        && fpclassify(2, 1, -1i32, -2i32, 0, x as f64) <= 0
-        && fabs(x) <= 10000000.0f64
-        && (type_ != INTEGER || floor(x) == x)
-        && (type_ != POSITIVE || x > 0.0f64)
-        && (lo >= hi || (x >= lo - 1e-09f64 && x <= hi + 1e-09f64)));
 }
 
 // A copy prevents rejected changes from leaving partial edits, even for tools
@@ -1049,7 +1080,10 @@ pub unsafe extern "C" fn spec_model(fields: *mut Json, changes: *mut Json) -> *m
                         continue 'cycle1;
                     }
                 }
-                if legal(get(fields, (*item).key), item) {
+                if legal(
+                    PlanRef::from_raw(get(fields, (*item).key)),
+                    PlanRef::from_raw(item),
+                ) {
                     put(edits, (*item).key, copy(item));
                 }
             }
@@ -1171,7 +1205,10 @@ unsafe fn apply_edits(fields: *mut Json, changes: *mut Json) -> bool {
         while i < count(changes) {
             {
                 let item: *mut Json = at(changes, i);
-                if !legal(get(fields, (*item).key), item) {
+                if !legal(
+                    PlanRef::from_raw(get(fields, (*item).key)),
+                    PlanRef::from_raw(item),
+                ) {
                     return false;
                 }
             }
@@ -1373,4 +1410,142 @@ fn visit_is_scoped_and_does_not_allow_a_second_owner() {
     std::mem::drop(registration);
     assert!(!visiting_specs());
     assert!(!spec_result(false));
+}
+
+#[cfg(test)]
+mod shared_fields {
+    use super::*;
+
+    fn field(path: &'static CStr, kind: i32) -> SharedField<'static> {
+        SharedField {
+            page: wide_content(wide_str!("Dimensions")),
+            path,
+            label: Some(wide_content(wide_str!("Height"))),
+            kind,
+            initial: 0.,
+            min: 0.,
+            max: 0.,
+            options: None,
+            choices: Choices::Empty,
+        }
+    }
+
+    #[test]
+    fn preserves_first_labels_and_intersects_lists_ranges_and_default_values() {
+        let mut fields = json::Owned::empty_object();
+        let mut height = field(c"props.height", POSITIVE);
+        height.min = 2.;
+        height.max = 100.;
+        let mut kind = field(c"unit", CHOICE);
+        kind.choices = Choices::Text(c"m=Metric|yd=Yards|ft=Feet");
+        let mut first = [
+            height,
+            kind,
+            field(c"_roomCovers", LABEL),
+            field(c"only", LABEL),
+        ];
+        let defaults = json::Owned::from_bytes(br#"{"props":{"height":30}}"#).unwrap();
+        common_fields(
+            true,
+            fields.edit(),
+            &first,
+            PlanRef::empty(),
+            defaults.view(),
+        );
+        assert_eq!(fields.view().count(), 3);
+        assert_eq!(fields.view().field(c"props.height").num(c"value"), 30.);
+        first[0].min = 1.;
+        first[0].max = 84.;
+        first[1].choices = Choices::Text(c"ft=Foot|m=Metres");
+        let other = json::Owned::from_bytes(br#"{"props":{"height":32},"unit":"m"}"#).unwrap();
+        common_fields(
+            false,
+            fields.edit(),
+            &first[..2],
+            other.view(),
+            PlanRef::empty(),
+        );
+        assert_eq!(fields.view().count(), 2);
+        let n = fields.view().field(c"props.height");
+        assert!(n.flag(c"mixed"));
+        assert_eq!((n.num(c"min"), n.num(c"max")), (2., 84.));
+        let unit = fields.view().field(c"unit");
+        assert!(!unit.flag(c"mixed"));
+        let list = unit.field(c"items");
+        assert_eq!(list.count(), 2);
+        assert_eq!(list.at(0).text(c"label"), c"Metric");
+        assert_eq!(list.at(1).id(), c"ft");
+        first[0].min = 84.;
+        first[0].max = 120.;
+        first[1].label = Some(wide_content(wide_str!("Units")));
+        common_fields(false, fields.edit(), &first, other.view(), PlanRef::empty());
+        assert_eq!(fields.view().count(), 0);
+    }
+
+    #[test]
+    fn validated_edits_own_their_paths_and_values_and_reject_invalid_inputs() {
+        let mut fields = json::Owned::empty_object();
+        let mut count = field(c"props.count", INTEGER);
+        count.min = 1.;
+        count.max = 5.;
+        let mut unit = field(c"unit", CHOICE);
+        unit.choices = Choices::Text(c"a|b");
+        let rows = [count, unit, field(c"angle", DEGREES)];
+        common_fields(
+            true,
+            fields.edit(),
+            &rows,
+            PlanRef::empty(),
+            PlanRef::empty(),
+        );
+        for input in [
+            r#"{"unit":"c"}"#,
+            r#"{"props.count":4.1}"#,
+            r#"{"props.count":6}"#,
+            r#"{"props.count":null}"#,
+            r#"{"angle":1e7}"#,
+            r#"{"angle":true}"#,
+            r#"{"other":3}"#,
+            r#"[3]"#,
+        ] {
+            let invalid = json::Owned::from_bytes(input.as_bytes()).unwrap();
+            assert!(
+                property_changes(fields.view(), invalid.view()).is_none(),
+                "{input}"
+            );
+        }
+        let changes = json::Owned::from_bytes(br#"{"props.count":3,"unit":"b"}"#).unwrap();
+        let edits = property_changes(fields.view(), changes.view()).unwrap();
+        std::mem::drop((changes, fields));
+        assert!(edits.iter().all(|change| change.matches(&rows)));
+        assert!(!edits[1].matches(&rows[..1]));
+        let mut target = json::Owned::empty_object();
+        assert!(apply_fields(&edits, target.edit()));
+        assert_eq!(target.view().field(c"props").num(c"count"), 3.);
+        assert_eq!(target.view().text(c"unit"), c"b");
+    }
+
+    #[test]
+    fn reject_bad_native_tables_before_accessing_fields() {
+        let mut draft = json::Owned::empty_object();
+        let mut row = Setting::EMPTY;
+        let mut ui = Inspector {
+            target: draft.as_mut_ptr(),
+            fields: &mut row,
+            count: 1,
+            ..Default::default()
+        };
+        // SAFETY: the single row is initialized. Invalid counts and null
+        // pointers must be rejected before forming a slice of that size.
+        unsafe {
+            assert!(inspector_rows(&ui).is_none());
+            ui.count = -1;
+            assert!(inspector_rows(&ui).is_none());
+            ui.count = i32::MAX;
+            assert!(inspector_rows(&ui).is_none());
+            ui.count = 1;
+            ui.fields = null_mut();
+            assert!(inspector_rows(&ui).is_none());
+        }
+    }
 }

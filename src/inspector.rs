@@ -3955,6 +3955,23 @@ fn apply_changes(mut target: PlanEdit<'_>, changes: PlanRef<'_>, mixed: bool) {
 }
 
 /// # Safety
+/// For counts in 1..=i32::MAX - MAX_TEXTURE_FIELDS, a non-null fields
+/// pointer must describe a consecutive, initialized table which
+/// stays readable and unchanged for the duration of this borrow.
+pub(crate) unsafe fn inspector_rows(ui: &Inspector) -> Option<&[Setting]> {
+    if ui.target.is_null() || ui.fields.is_null() || ui.count <= 0 {
+        return None;
+    }
+    ui.count.checked_add(MAX_TEXTURE_FIELDS)?;
+    // SAFETY: the Windows ABI lends count records. The table is borrowed
+    // only until we have a private copy or finish a synchronous visit.
+    let rows = unsafe { std::slice::from_raw_parts(ui.fields, ui.count as usize) };
+    rows.iter()
+        .all(|f| !f.page.is_null() && !f.path.is_null())
+        .then_some(rows)
+}
+
+/// # Safety
 /// The caller lends the descriptor, its strings, working tree and choice
 /// lists for the entire synchronous call. A callback may set validation_error
 /// or edit the supplied changes. It must not release these inputs or retain
@@ -3967,23 +3984,14 @@ pub unsafe extern "C" fn inspect_settings(options: *mut Inspector) -> bool {
     // SAFETY: snapshot the descriptor. Never borrow through a native edit
     // callback which may write its validation result back to the original.
     let mut ui = unsafe { options.read() };
-    if ui.target.is_null()
-        || ui.fields.is_null()
-        || ui.count <= 0
-        || ui.count.checked_add(MAX_TEXTURE_FIELDS).is_none()
-    {
+    let Some(rows) = (unsafe { inspector_rows(&ui) }) else {
         return false;
-    }
-    // SAFETY: the ABI provides count consecutive initialized descriptors.
-    // The vector owns the table and can grow without invalidating a row.
-    let fields = unsafe { std::slice::from_raw_parts(ui.fields, ui.count as usize) }.to_vec();
-    if fields.iter().any(|f| f.page.is_null() || f.path.is_null()) {
-        return false;
-    }
+    };
     if visiting_specs() {
         // SAFETY: a batch edit is synchronous and does not open Windows.
-        return unsafe { visit_fields(options) };
+        return unsafe { visit_settings(&ui, rows) };
     }
+    let fields = rows.to_vec();
     if !on_editor_thread() {
         return false;
     }
