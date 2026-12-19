@@ -218,14 +218,6 @@ fn blank_drawing(library: PlanRef<'_>, metric: bool) -> PlanRef<'_> {
         .field(c"plan")
 }
 
-/// # Safety
-/// The active library must be readable until the last use of the returned drawing.
-unsafe fn blank(metric: bool) -> *mut Json {
-    blank_drawing(unsafe { PlanRef::from_raw(scene_library().data) }, metric)
-        .as_ptr()
-        .cast_mut()
-}
-
 fn template_drawing(
     library: PlanRef<'_>,
     source: PlanRef<'_>,
@@ -877,361 +869,289 @@ pub unsafe extern "C" fn plan_from_template(t: *mut Json, use_mine: bool) -> *mu
         .map_or(null_mut(), json::Owned::into_raw)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn sample_plan() -> *mut Json {
-    let p: *mut Json = template_copy(blank(false), false);
-    if p.is_null() {
-        return null_mut::<Json>();
-    }
-    let l: *mut Json = at(get(p, c"levels".as_ptr().cast_mut()), 0);
-    let s: *mut Json = settings(p);
-    const lines: &[[f64; 4]; 10] = &[
-        [0.0f64, 0.0f64, 44.0f64, 0.0f64],
-        [44.0f64, 0.0f64, 44.0f64, 32.0f64],
-        [44.0f64, 32.0f64, 0.0f64, 32.0f64],
-        [0.0f64, 32.0f64, 0.0f64, 0.0f64],
-        [24.0f64, 0.0f64, 24.0f64, 32.0f64],
-        [24.0f64, 14.0f64, 44.0f64, 14.0f64],
-        [24.0f64, 19.0f64, 44.0f64, 19.0f64],
-        [34.0f64, 19.0f64, 34.0f64, 32.0f64],
-        [34.0f64, 0.0f64, 34.0f64, 14.0f64],
-        [0.0f64, 18.0f64, 12.0f64, 18.0f64],
+/// Build the sample in a private drawing. Resolve each hosting wall by
+/// its own ID after all cuts and joins, before positioning its openings.
+pub(crate) fn sample_drawing(library: PlanRef) -> Option<json::Owned> {
+    const LINES: &[[f64; 4]; 10] = &[
+        [0.0, 0.0, 44.0, 0.0],
+        [44.0, 0.0, 44.0, 32.0],
+        [44.0, 32.0, 0.0, 32.0],
+        [0.0, 32.0, 0.0, 0.0],
+        [24.0, 0.0, 24.0, 32.0],
+        [24.0, 14.0, 44.0, 14.0],
+        [24.0, 19.0, 44.0, 19.0],
+        [34.0, 19.0, 34.0, 32.0],
+        [34.0, 0.0, 34.0, 14.0],
+        [0.0, 18.0, 12.0, 18.0],
     ];
-    let mut walls: [*mut Json; 10] = [null_mut::<Json>(); 10];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[[f64; 4]; 10]>() / size_of::<[f64; 4]>()) as i32)) {
-            {
-                let [x1, y1, x2, y2] = lines[i as usize];
-                let w: *mut Json = {
-                    let value = wall_add(
-                        p,
-                        id(l),
-                        v(x1 * 12.0, y1 * 12.0),
-                        v(x2 * 12.0, y2 * 12.0),
-                        num(
-                            s,
-                            if i < 4 {
-                                c"exteriorWallThickness".as_ptr().cast_mut()
-                            } else {
-                                c"interiorWallThickness".as_ptr().cast_mut()
-                            },
-                        ),
-                        c"wall".as_ptr().cast_mut(),
-                    );
-                    walls[i as usize] = value;
-                    value
-                };
-                if w.is_null() {
-                    drop(p);
-                    return null_mut::<Json>();
-                }
-                setstr(
-                    w,
-                    c"typeId".as_ptr().cast_mut(),
-                    text(
-                        s,
-                        if i < 4 {
-                            c"exteriorWallType".as_ptr().cast_mut()
-                        } else {
-                            c"interiorWallType".as_ptr().cast_mut()
-                        },
-                    ),
-                );
-                setstr(
-                    w,
-                    c"typeAuto".as_ptr().cast_mut(),
-                    c"position".as_ptr().cast_mut(),
-                );
-                if i < 4 {
-                    setstr(
-                        w,
-                        c"extSide".as_ptr().cast_mut(),
-                        c"right".as_ptr().cast_mut(),
-                    );
-                    setbool(w, c"reverseLayers".as_ptr().cast_mut(), true);
-                }
-            }
-            i += 1;
-        }
+    struct Opening {
+        wall: usize,
+        offset: f64,
+        width: f64,
+        window: bool,
+        reverse: bool,
+        hinge: bool,
     }
-    #[repr(C)]
-    #[derive(Copy, Clone)]
-    struct TemplatesRecord387 {
-        pub wall: i32,
-        pub offset: f64,
-        pub width: f64,
-        pub window: bool,
-        pub reverse: bool,
-        pub hinge: bool,
-    }
-    const cuts: &[TemplatesRecord387; 17] = &[
-        TemplatesRecord387 {
+    const OPENINGS: &[Opening; 17] = &[
+        Opening {
             wall: 2,
-            offset: 28.0f64,
-            width: 36.0f64,
+            offset: 28.0,
+            width: 36.0,
             window: false,
             reverse: false,
             hinge: false,
         },
-        TemplatesRecord387 {
+        Opening {
             wall: 2,
-            offset: 38.0f64,
-            width: 60.0f64,
+            offset: 38.0,
+            width: 60.0,
             window: true,
             reverse: false,
             hinge: false,
         },
-        TemplatesRecord387 {
+        Opening {
             wall: 2,
-            offset: 15.0f64,
-            width: 36.0f64,
+            offset: 15.0,
+            width: 36.0,
             window: true,
             reverse: false,
             hinge: false,
         },
-        TemplatesRecord387 {
+        Opening {
             wall: 2,
-            offset: 5.0f64,
-            width: 36.0f64,
+            offset: 5.0,
+            width: 36.0,
             window: true,
             reverse: false,
             hinge: false,
         },
-        TemplatesRecord387 {
+        Opening {
             wall: 0,
-            offset: 6.0f64,
-            width: 48.0f64,
+            offset: 6.0,
+            width: 48.0,
             window: true,
             reverse: false,
             hinge: false,
         },
-        TemplatesRecord387 {
+        Opening {
             wall: 0,
-            offset: 17.0f64,
-            width: 72.0f64,
+            offset: 17.0,
+            width: 72.0,
             window: true,
             reverse: false,
             hinge: false,
         },
-        TemplatesRecord387 {
+        Opening {
             wall: 0,
-            offset: 29.0f64,
-            width: 36.0f64,
+            offset: 29.0,
+            width: 36.0,
             window: true,
             reverse: false,
             hinge: false,
         },
-        TemplatesRecord387 {
+        Opening {
             wall: 0,
-            offset: 39.0f64,
-            width: 36.0f64,
+            offset: 39.0,
+            width: 36.0,
             window: true,
             reverse: false,
             hinge: false,
         },
-        TemplatesRecord387 {
+        Opening {
             wall: 1,
-            offset: 7.0f64,
-            width: 36.0f64,
+            offset: 7.0,
+            width: 36.0,
             window: true,
             reverse: false,
             hinge: false,
         },
-        TemplatesRecord387 {
+        Opening {
             wall: 1,
-            offset: 26.0f64,
-            width: 36.0f64,
+            offset: 26.0,
+            width: 36.0,
             window: true,
             reverse: false,
             hinge: false,
         },
-        TemplatesRecord387 {
+        Opening {
             wall: 3,
-            offset: 23.0f64,
-            width: 48.0f64,
+            offset: 23.0,
+            width: 48.0,
             window: true,
             reverse: false,
             hinge: false,
         },
-        TemplatesRecord387 {
+        Opening {
             wall: 4,
             offset: 16.5f64,
-            width: 32.0f64,
+            width: 32.0,
             window: false,
             reverse: true,
             hinge: false,
         },
-        TemplatesRecord387 {
+        Opening {
             wall: 5,
-            offset: 5.0f64,
-            width: 30.0f64,
+            offset: 5.0,
+            width: 30.0,
             window: false,
             reverse: false,
             hinge: false,
         },
-        TemplatesRecord387 {
+        Opening {
             wall: 5,
-            offset: 15.0f64,
-            width: 30.0f64,
+            offset: 15.0,
+            width: 30.0,
             window: false,
             reverse: false,
             hinge: true,
         },
-        TemplatesRecord387 {
+        Opening {
             wall: 6,
-            offset: 5.0f64,
-            width: 30.0f64,
+            offset: 5.0,
+            width: 30.0,
             window: false,
             reverse: true,
             hinge: false,
         },
-        TemplatesRecord387 {
+        Opening {
             wall: 6,
-            offset: 15.0f64,
-            width: 30.0f64,
+            offset: 15.0,
+            width: 30.0,
             window: false,
             reverse: true,
             hinge: true,
         },
-        TemplatesRecord387 {
+        Opening {
             wall: 9,
-            offset: 8.0f64,
-            width: 32.0f64,
+            offset: 8.0,
+            width: 32.0,
             window: false,
             reverse: false,
             hinge: false,
         },
     ];
-    {
-        let mut i: i32 = 0;
-        while (i
-            < ((size_of::<[TemplatesRecord387; 17]>() / size_of::<TemplatesRecord387>()) as i32))
-        {
-            {
-                let o: *mut Json = create(p, c"openings".as_ptr().cast_mut(), null_mut::<i8>());
-                let window: bool = cuts[i as usize].window;
-                setstr(
-                    o,
-                    c"kind".as_ptr().cast_mut(),
-                    if (window as i32) != 0 {
-                        c"window".as_ptr().cast_mut()
-                    } else {
-                        c"door".as_ptr().cast_mut()
-                    },
-                );
-                setstr(
-                    o,
-                    c"style".as_ptr().cast_mut(),
-                    if (window as i32) != 0 {
-                        c"double-hung".as_ptr().cast_mut()
-                    } else {
-                        c"hinged".as_ptr().cast_mut()
-                    },
-                );
-                setnum(o, c"width".as_ptr().cast_mut(), cuts[i as usize].width);
-                setnum(
-                    o,
-                    c"height".as_ptr().cast_mut(),
-                    (if (window as i32) != 0 {
-                        (if i == 4 { 38 } else { 48 })
-                    } else {
-                        80
-                    }) as f64,
-                );
-                setnum(
-                    o,
-                    c"sill".as_ptr().cast_mut(),
-                    (if (window as i32) != 0 {
-                        (if i == 4 { 42 } else { 32 })
-                    } else {
-                        0
-                    }) as f64,
-                );
-                if cuts[i as usize].reverse {
-                    setbool(o, c"swingRight".as_ptr().cast_mut(), true);
-                }
-                if cuts[i as usize].hinge {
-                    setbool(o, c"hingeAtB".as_ptr().cast_mut(), true);
-                }
-                if !position_saved_opening(
-                    PlanEdit::from_raw(p),
-                    walls[cuts[i as usize].wall as usize],
-                    o,
-                    cuts[i as usize].offset * 12.0f64,
-                ) {
-                    drop(p);
-                    return null_mut::<Json>();
-                }
-            }
-            i += 1;
-        }
+    struct Label {
+        x: f64,
+        y: f64,
+        name: &'static CStr,
+        kind: &'static CStr,
     }
-    #[repr(C)]
-    #[derive(Copy, Clone)]
-    struct TemplatesRecord425 {
-        pub x: f64,
-        pub y: f64,
-        pub name: *mut i8,
-        pub type_: *mut i8,
-    }
-    const ROOMS: [TemplatesRecord425; 6] = [
-        TemplatesRecord425 {
+    const ROOMS: [Label; 6] = [
+        Label {
             x: 12.0f64,
             y: 8.0f64,
-            name: c"Great Room".as_ptr().cast_mut(),
-            type_: c"living".as_ptr().cast_mut(),
+            name: c"Great Room",
+            kind: c"living",
         },
-        TemplatesRecord425 {
+        Label {
             x: 29.0f64,
             y: 7.0f64,
-            name: c"Bedroom 2".as_ptr().cast_mut(),
-            type_: c"bedroom".as_ptr().cast_mut(),
+            name: c"Bedroom 2",
+            kind: c"bedroom",
         },
-        TemplatesRecord425 {
+        Label {
             x: 39.0f64,
             y: 7.0f64,
-            name: c"Bath".as_ptr().cast_mut(),
-            type_: c"bath".as_ptr().cast_mut(),
+            name: c"Bath",
+            kind: c"bath",
         },
-        TemplatesRecord425 {
+        Label {
             x: 34.0f64,
             y: 16.5f64,
-            name: c"Hall".as_ptr().cast_mut(),
-            type_: c"hall".as_ptr().cast_mut(),
+            name: c"Hall",
+            kind: c"hall",
         },
-        TemplatesRecord425 {
+        Label {
             x: 29.0f64,
             y: 25.0f64,
-            name: c"Bedroom 3".as_ptr().cast_mut(),
-            type_: c"bedroom".as_ptr().cast_mut(),
+            name: c"Bedroom 3",
+            kind: c"bedroom",
         },
-        TemplatesRecord425 {
+        Label {
             x: 39.0f64,
             y: 25.0f64,
-            name: c"Primary Bedroom".as_ptr().cast_mut(),
-            type_: c"bedroom".as_ptr().cast_mut(),
+            name: c"Primary Bedroom",
+            kind: c"bedroom",
         },
     ];
-    {
-        let mut i: i32 = 0;
-        while (i
-            < ((size_of::<[TemplatesRecord425; 6]>() / size_of::<TemplatesRecord425>()) as i32))
-        {
-            {
-                let tag: *mut Json = create(p, c"roomTags".as_ptr().cast_mut(), id(l));
-                setpt(
-                    tag,
-                    c"at".as_ptr().cast_mut(),
-                    v(ROOMS[i as usize].x * 12.0f64, ROOMS[i as usize].y * 12.0f64),
-                );
-                setstr(tag, c"name".as_ptr().cast_mut(), ROOMS[i as usize].name);
-                setstr(tag, c"type".as_ptr().cast_mut(), ROOMS[i as usize].type_);
-            }
-            i += 1;
-        }
+    let mut drawing = template_drawing(library, blank_drawing(library, false), false)?;
+    let floor = drawing.view().field(c"levels").at(0);
+    if floor.is_null() {
+        return None;
     }
-    return p;
+    let level = floor.id().to_owned();
+    let mut walls = Vec::with_capacity(LINES.len());
+    for (i, &[x1, y1, x2, y2]) in LINES.iter().enumerate() {
+        let settings = drawing.view().settings();
+        let (width, key) = if i < 4 {
+            (c"exteriorWallThickness", c"exteriorWallType")
+        } else {
+            (c"interiorWallThickness", c"interiorWallType")
+        };
+        let wall_type = settings.text(key).to_owned();
+        let spec = WallSpec::new(&level, c"wall", settings.num(width));
+        let index = spec.insert(
+            &mut drawing.edit(),
+            v(x1 * 12., y1 * 12.),
+            v(x2 * 12., y2 * 12.),
+        )?;
+        let mut row = drawing.edit().into_field(c"walls").into_at(index);
+        row.set_text(c"typeId", &wall_type);
+        row.set_text(c"typeAuto", c"position");
+        if i < 4 {
+            row.set_text(c"extSide", c"right");
+            row.set_flag(c"reverseLayers", true);
+        }
+        walls.push(row.view().id().to_owned());
+    }
+    for (i, cut) in OPENINGS.iter().enumerate() {
+        let mut plan = drawing.edit();
+        let index = plan.view().field(c"openings").count();
+        let mut row = plan.append_entity(c"openings", None);
+        let (kind, style, height, sill) = if cut.window {
+            let (height, sill) = if i == 4 { (38., 42.) } else { (48., 32.) };
+            (c"window", c"double-hung", height, sill)
+        } else {
+            (c"door", c"hinged", 80., 0.)
+        };
+        row.set_text(c"kind", kind);
+        row.set_text(c"style", style);
+        row.set_number(c"width", cut.width);
+        row.set_number(c"height", height);
+        row.set_number(c"sill", sill);
+        if cut.reverse {
+            row.set_flag(c"swingRight", true);
+        }
+        if cut.hinge {
+            row.set_flag(c"hingeAtB", true);
+        }
+        let view = plan.view();
+        let wall = view.field(c"walls").find_id(walls.get(cut.wall)?);
+        let position = opening_position(
+            view,
+            wall,
+            view.field(c"openings").at(index),
+            cut.offset * 12.,
+        )?;
+        position.apply(plan.field(c"openings").at(index));
+    }
+    for room in ROOMS {
+        let mut plan = drawing.edit();
+        let mut tag = plan.append_entity(c"roomTags", Some(&level));
+        tag.set_point(c"at", v(room.x * 12., room.y * 12.));
+        tag.set_text(c"name", room.name);
+        tag.set_text(c"type", room.kind);
+    }
+    Some(drawing)
+}
+
+/// # Safety
+/// The scene library is readable. Ownership of the finished sample
+/// transfers to the caller, with no references into the template.
+#[no_mangle]
+pub unsafe extern "C" fn sample_plan() -> *mut Json {
+    sample_drawing(unsafe { PlanRef::from_raw(scene_library().data) })
+        .map_or(null_mut(), json::Owned::into_raw)
 }
 
 /// # Safety

@@ -1530,46 +1530,35 @@ fn choose_steps(walls: PlanRef<'_>, level: &CStr, border: &[Edge], width: f64) -
     best
 }
 
-unsafe fn deck_segment(
-    p: *mut Json,
-    level: *mut Json,
+fn deck_segment(
+    plan: &mut PlanEdit<'_>,
+    level: &CStr,
     a: V,
     b: V,
     mode: &CStr,
-    opts: *mut Json,
+    opts: PlanRef,
 ) -> bool {
-    if dist(a, b) < 1.0 {
+    if dist(a, b) < 1. {
         return false;
     }
-    let attributes: *mut Json = node(OBJECT);
-    {
-        let opts = PlanRef::from_raw(opts);
-        let mut wall = PlanEdit::from_raw(attributes);
-        wall.default_object(c"deckRail");
-        let mut cfg = wall.field(c"deckRail");
-        if !mode.is_empty() && mode != c"railing" {
-            cfg.set_text(c"edge", mode);
-        }
-        let style = opts.text(c"style");
-        if !style.is_empty() {
-            cfg.set_text(c"style", style);
-        }
-        if !opts.field(c"postToBeam").is_null() {
-            cfg.set_flag(c"postToBeam", opts.flag(c"postToBeam"));
-        }
-        wall.set_number(c"height", opts.number(c"railHeight", 36.0));
+    let mut attributes = json::Owned::empty_object();
+    let mut wall = attributes.edit();
+    let mut cfg = wall.ensure_object(c"deckRail");
+    if !mode.is_empty() && mode != c"railing" {
+        cfg.set_text(c"edge", mode);
     }
-    let added: *mut Json = wall_with(
-        p,
-        id(level),
-        a,
-        b,
-        3.5,
-        c"deck-railing".as_ptr().cast_mut(),
-        attributes,
-    );
-    drop(attributes);
-    !added.is_null()
+    let style = opts.text(c"style");
+    if !style.is_empty() {
+        cfg.set_text(c"style", style);
+    }
+    if opts.has(c"postToBeam") {
+        cfg.set_flag(c"postToBeam", opts.flag(c"postToBeam"));
+    }
+    wall.set_number(c"height", opts.number(c"railHeight", 36.));
+    WallSpec::new(level, c"deck-railing", 3.5)
+        .with_fields(attributes.view())
+        .insert(plan, a, b)
+        .is_some()
 }
 
 /// The parts of a side which walls already cover, in order along it.
@@ -1619,59 +1608,78 @@ fn open_spans(cuts: &[Range1], len: f64) -> Vec<Range1> {
 /* An edge against the house can extend past one or both ends of it. Close
 those portions only. A tee leaves the wall and its openings intact. */
 
-unsafe fn exposed_parts(
-    p: *mut Json,
-    level: *mut Json,
+fn exposed_parts(
+    plan: &mut PlanEdit<'_>,
+    level: &CStr,
     a: V,
     b: V,
     mode: &CStr,
-    opts: *mut Json,
+    opts: PlanRef,
 ) -> bool {
-    // Finish reading the walls first, since each new segment adds to them.
-    let cuts = covered_spans(
-        PlanRef::from_raw(p).field(c"walls"),
-        PlanRef::from_raw(level).id(),
-        a,
-        b,
-    );
+    let cuts = covered_spans(plan.view().field(c"walls"), level, a, b);
     let u = unit(sub(b, a));
     open_spans(&cuts, dist(a, b)).iter().all(|gap| {
         let from = add(a, mul(u, gap.lo));
         let to = add(a, mul(u, gap.hi));
-        deck_segment(p, level, from, to, mode, opts)
+        deck_segment(plan, level, from, to, mode, opts)
     })
 }
 
-/// Close an outline with railings and mark the largest new room as a platform.
-/// Returns its room tag, or null.
-///
-/// # Safety
-/// `level` must belong to `p`, and `opts` must be null or a separate tree.
-/// `kind` must be terminated text that stays live while the plan is edited.
-#[no_mangle]
-pub unsafe extern "C" fn add_deck_room(
-    p: *mut Json,
-    level: *mut Json,
-    kind: *mut i8,
-    pts: *mut Json,
-    opts: *mut Json,
-) -> *mut Json {
-    if !(3..=MAX_CORNERS).contains(&count(pts))
-        || level.is_null()
-        || !normalize_outline(pts)
-        || polygon_signed_area(pts) < 576.0
+fn deck_outline(mut pts: PlanEdit) -> Option<Vec<V>> {
+    if !(3..=MAX_CORNERS).contains(&pts.view().count())
+        || !normalize_ring(pts.reborrow())
+        || ring_signed_area(pts.view()) < 576.
     {
-        return null_mut::<Json>();
+        return None;
     }
-    let porch = CStr::from_ptr(kind) == c"porch";
-    // These views of the plan end before the first wall is added.
-    let options = PlanRef::from_raw(opts);
-    let walls = PlanRef::from_raw(p).field(c"walls");
-    let floor = PlanRef::from_raw(level);
-    let points: Vec<V> = PlanRef::from_raw(pts)
-        .children()
-        .map(|point| point.xy())
-        .collect();
+    Some(pts.view().children().map(PlanRef::xy).collect())
+}
+
+fn platform_room(drawing: PlanRef, level: &CStr, outline: &[V]) -> Option<(Option<i32>, V)> {
+    let detected = DetectedFaces::new(drawing, level);
+    let faces = DeckFaces {
+        plan: drawing,
+        graph: FaceView::detected(&detected),
+    };
+    let mut target: Option<&Room> = None;
+    for (j, room) in faces.graph.rooms().iter().enumerate() {
+        if contains(outline, room.label)
+            && faces.has_deck_railing(j as i32)
+            && room.area >= 144.
+            && target.is_none_or(|best| best.area < room.area)
+        {
+            target = Some(room);
+        }
+    }
+    let room = target?;
+    let tag = if room.tag.is_null() {
+        None
+    } else {
+        Some(drawing.field(c"roomTags").child_index(room.tag)?)
+    };
+    Some((tag, room.label))
+}
+
+/// The outline and settings are independent of the drawing before
+/// inserting the first railing. The selected tag remains a checked row.
+fn build_platform(
+    library: PlanRef,
+    plan: &mut PlanEdit<'_>,
+    level_index: i32,
+    kind: &CStr,
+    points: &[V],
+    options: PlanRef,
+) -> Option<i32> {
+    if !(3..=MAX_CORNERS as usize).contains(&points.len()) {
+        return None;
+    }
+    let walls = plan.view().field(c"walls");
+    let floor = plan.view().field(c"levels").at(level_index);
+    if floor.is_null() {
+        return None;
+    }
+    let level = floor.id().to_owned();
+    let porch = kind == c"porch";
     let n = points.len();
     let (raw, offsets): (Vec<Edge>, Vec<f64>) = points
         .iter()
@@ -1688,7 +1696,7 @@ pub unsafe extern "C" fn add_deck_room(
         .unzip();
     let border = move_border(&raw, &offsets, true);
     let height = options.number(c"height", if porch { -1.0 } else { -7.5 });
-    let above = (floor.num(c"elevation") + height) - finished_grade(PlanRef::from_raw(p));
+    let above = (floor.num(c"elevation") + height) - finished_grade(plan.view());
     let automatic = porch || options.is(c"edges", c"auto");
     let mode = if options.is(c"edges", c"open") {
         c"open"
@@ -1721,7 +1729,7 @@ pub unsafe extern "C" fn add_deck_room(
         .enumerate();
     let ok = sides.all(|(i, (&a, &end))| {
         if stair != Some(i) {
-            return exposed_parts(p, level, a, end, mode, opts);
+            return exposed_parts(plan, &level, a, end, mode, options);
         }
         let margin = (width + 4.5) * 0.5;
         let len = dist(a, end);
@@ -1729,71 +1737,87 @@ pub unsafe extern "C" fn add_deck_room(
         let mid = add(a, mul(axis, clamp(place * len, margin, len - margin)));
         let off = mul(axis, margin);
         let (first, last) = (sub(mid, off), add(mid, off));
-        exposed_parts(p, level, a, first, mode, opts)
-            && exposed_parts(p, level, first, last, c"steps", opts)
-            && exposed_parts(p, level, last, end, mode, opts)
+        exposed_parts(plan, &level, a, first, mode, options)
+            && exposed_parts(plan, &level, first, last, c"steps", options)
+            && exposed_parts(plan, &level, last, end, mode, options)
     });
-    let mut f: Faces = detect(p, id(level));
-    let mut target: Option<Room> = None;
-    if ok {
-        let faces = DeckFaces {
-            plan: PlanRef::from_raw(p),
-            graph: FaceView::from_raw(&f),
-        };
-        for (j, room) in faces.graph.rooms().iter().enumerate() {
-            if contains(&outline, room.label)
-                && faces.has_deck_railing(j as i32)
-                && !(room.area < 144.0)
-                && target.map_or(true, |best| best.area < room.area)
-            {
-                target = Some(*room);
-            }
-        }
+
+    if !ok {
+        return None;
     }
-    let mut tag: *mut Json = null_mut::<Json>();
-    if let Some(r) = target {
-        let old = PlanRef::from_raw(r.tag);
-        if old.field(c"type").is_null() || old.is(c"type", c"unspecified") || is_platform(p, r.tag)
+    let (target, label) = platform_room(plan.view(), &level, &outline)?;
+    let index = if let Some(index) = target {
+        let old = plan.view().field(c"roomTags").at(index);
+        if old.has(c"type")
+            && !old.is(c"type", c"unspecified")
+            && room_platform_kind(library, plan.view(), old).is_none()
         {
-            tag = if !r.tag.is_null() {
-                r.tag
-            } else {
-                create(p, c"roomTags".as_ptr().cast_mut(), id(level))
-            };
-            setpt(tag, c"at".as_ptr().cast_mut(), r.label);
-            setstr(tag, c"type".as_ptr().cast_mut(), kind);
-            if !get(opts, c"settings".as_ptr().cast_mut()).is_null() {
-                put(
-                    tag,
-                    c"deck".as_ptr().cast_mut(),
-                    copy(get(opts, c"settings".as_ptr().cast_mut())),
-                );
-            }
-            if !get(opts, c"height".as_ptr().cast_mut()).is_null() {
-                setnum(
-                    ensure(tag, c"deck".as_ptr().cast_mut(), OBJECT),
-                    c"height".as_ptr().cast_mut(),
-                    num(opts, c"height".as_ptr().cast_mut()),
-                );
-            }
-            if *text(opts, c"material".as_ptr().cast_mut()) != 0 {
-                let mut key: [i8; 512] = [0; 512];
-                snprintf(
-                    &raw mut key as *mut i8,
-                    size_of::<[i8; 512]>(),
-                    c"%s:floor".as_ptr().cast_mut(),
-                    id(tag),
-                );
-                setstr(
-                    ensure(p, c"materials".as_ptr().cast_mut(), OBJECT),
-                    &raw mut key as *mut i8,
-                    text(opts, c"material".as_ptr().cast_mut()),
-                );
-            }
+            return None;
         }
+        index
+    } else {
+        let index = plan.view().field(c"roomTags").count();
+        if plan
+            .append_entity(c"roomTags", Some(&level))
+            .view()
+            .is_null()
+        {
+            return None;
+        }
+        index
+    };
+    let mut tag = plan.field(c"roomTags").into_at(index);
+    tag.set_point(c"at", label);
+    tag.set_text(c"type", kind);
+    tag.copy_value(c"deck", options.field(c"settings"));
+    if options.has(c"height") {
+        tag.ensure_object(c"deck")
+            .set_number(c"height", options.num(c"height"));
     }
-    free_faces(&raw mut f);
-    tag
+    let material = options.text(c"material");
+    if !material.is_empty() {
+        let key = bounded_label(&[tag.view().id(), c":floor"], 511);
+        plan.ensure_object(c"materials").set_text(&key, material);
+    }
+    Some(index)
+}
+
+/// # Safety
+/// Lend the drawing and outline for sequential edits. The outline can
+/// be a child of the drawing. The optional options and terminated kind
+/// must be readable at entry. The returned tag belongs to the drawing.
+#[no_mangle]
+pub unsafe extern "C" fn add_deck_room(
+    p: *mut Json,
+    level: *mut Json,
+    kind: *mut i8,
+    pts: *mut Json,
+    opts: *mut Json,
+) -> *mut Json {
+    if p.is_null() || kind.is_null() {
+        return null_mut();
+    }
+    // SAFETY: lookup uses the candidate as an identity only. Detach
+    // strings and settings before normalizing an outline in the plan.
+    let Some(index) = unsafe { PlanRef::from_raw(p) }
+        .field(c"levels")
+        .child_index(level)
+    else {
+        return null_mut();
+    };
+    let kind = unsafe { CStr::from_ptr(kind) }.to_owned();
+    let opts = unsafe { PlanRef::from_raw(opts) }.duplicate();
+    let Some(points) = deck_outline(unsafe { PlanEdit::from_raw(pts) }) else {
+        return null_mut();
+    };
+    // SAFETY: point edits are finished and the scene library is independent.
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    let mut drawing = unsafe { PlanEdit::from_raw(p) };
+    let options = opts.as_ref().map_or(PlanRef::empty(), json::Owned::view);
+    let Some(tag) = build_platform(library, &mut drawing, index, &kind, &points, options) else {
+        return null_mut();
+    };
+    drawing.field(c"roomTags").at(tag).as_mut_ptr()
 }
 
 /// How one stretch of a deck railing is built.
@@ -2732,20 +2756,10 @@ pub unsafe extern "C" fn finish_platform_settings(
     );
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn convert_deck_room(p: *mut Json, o: *mut Json) -> *mut Json {
-    if o.is_null()
-        || find_id(get(p, c"decks".as_ptr().cast_mut()), id(o)) != o
-        || (is(o, c"kind".as_ptr().cast_mut(), c"patio".as_ptr().cast_mut()) as i32) != 0
-    {
-        return null_mut::<Json>();
-    }
-    let l: *mut Json = find_id(
-        get(p, c"levels".as_ptr().cast_mut()),
-        text(o, c"levelId".as_ptr().cast_mut()),
-    );
-    let opts: *mut Json = node(OBJECT);
-    let cfg: *mut Json = put(opts, c"settings".as_ptr().cast_mut(), node(OBJECT));
+fn platform_options(surfaces: SurfaceLookup, deck: PlanRef) -> json::Owned {
+    let mut options = json::Owned::empty_object();
+    let mut opts = options.edit();
+    let mut cfg = opts.ensure_object(c"settings");
     let keys = [
         c"boardWidth",
         c"boardGap",
@@ -2768,79 +2782,90 @@ pub unsafe extern "C" fn convert_deck_room(p: *mut Json, o: *mut Json) -> *mut J
         c"beamEdgeOffset",
         c"postSize",
     ];
-    for key in keys.map(|key| key.as_ptr().cast_mut()) {
-        let value: *mut Json = get(o, key);
-        if !value.is_null() {
-            put(cfg, key, copy(value));
-        }
+
+    for key in keys {
+        cfg.copy_field(deck, key);
     }
-    if !get(o, c"height".as_ptr().cast_mut()).is_null() {
-        setnum(
-            opts,
-            c"height".as_ptr().cast_mut(),
-            num(o, c"height".as_ptr().cast_mut()),
-        );
+    if deck.has(c"height") {
+        opts.set_number(c"height", deck.num(c"height"));
     }
-    let mut mat: *mut i8 = surface_override(p, o, c"decking".as_ptr().cast_mut());
-    if (*mat) == 0 {
-        mat = text(o, c"material".as_ptr().cast_mut());
-    }
-    setstr(
-        opts,
-        c"material".as_ptr().cast_mut(),
-        if (*mat as i32) != 0 {
-            mat
+    let material = [
+        surfaces.override_for(deck, c"decking"),
+        deck.text(c"material"),
+    ]
+    .into_iter()
+    .find(|s| !s.is_empty())
+    .unwrap_or_else(|| default_surface(deck.text(c"kind")));
+    opts.set_text(c"material", material);
+    opts.set_text(
+        c"edges",
+        if deck.option(c"railing", true) {
+            c"railing"
         } else {
-            deck_base_material(o)
+            c"open"
         },
     );
-    setstr(
-        opts,
-        c"edges".as_ptr().cast_mut(),
-        if (option(o, c"railing".as_ptr().cast_mut(), true) as i32) != 0 {
-            c"railing".as_ptr().cast_mut()
-        } else {
-            c"open".as_ptr().cast_mut()
-        },
-    );
-    setnum(
-        opts,
-        c"railHeight".as_ptr().cast_mut(),
-        number(o, c"railingHeight".as_ptr().cast_mut(), 36.0f64),
-    );
-    setstr(
-        opts,
-        c"style".as_ptr().cast_mut(),
-        text(o, c"railingStyle".as_ptr().cast_mut()),
-    );
-    let steps: *mut Json = get(o, c"steps".as_ptr().cast_mut());
-    setbool(
-        opts,
-        c"steps".as_ptr().cast_mut(),
-        !steps.is_null() && (*steps).kind == OBJECT,
-    );
-    if flag(opts, c"steps".as_ptr().cast_mut()) {
-        put(opts, c"priorSteps".as_ptr().cast_mut(), copy(steps));
+    opts.set_number(c"railHeight", deck.number(c"railingHeight", 36.));
+    opts.set_text(c"style", deck.text(c"railingStyle"));
+    let steps = deck.field(c"steps");
+    opts.set_flag(c"steps", steps.kind() == OBJECT);
+    if steps.kind() == OBJECT {
+        opts.copy_value(c"priorSteps", steps);
     }
-    let tag: *mut Json = add_deck_room(
-        p,
-        l,
-        text(o, c"kind".as_ptr().cast_mut()),
-        get(o, c"pts".as_ptr().cast_mut()),
-        opts,
-    );
-    if !tag.is_null() {
-        for slot in [c"framing", c"fascia", c"skirt"] {
-            let slot = slot.as_ptr().cast_mut();
-            let paint: *mut i8 = surface_override(p, o, slot);
-            if *paint != 0 {
-                assign_surface(p, tag, slot, paint);
+    options
+}
+
+fn convertible_deck(drawing: PlanRef, identity: *mut Json) -> Option<i32> {
+    let rows = drawing.field(c"decks");
+    let index = rows.child_index(identity)?;
+    let row = rows.at(index);
+    (!row.is(c"kind", c"patio") && rows.id_index(row.id()) == Some(index)).then_some(index)
+}
+
+fn convert_platform(library: PlanRef, plan: &mut PlanEdit<'_>, index: i32) -> Option<i32> {
+    let drawing = plan.view();
+    let deck = drawing.field(c"decks").at(index);
+    if deck.is_null() || deck.is(c"kind", c"patio") {
+        return None;
+    }
+    let floor = drawing.field(c"levels").id_index(deck.text(c"levelId"))?;
+    let kind = deck.text(c"kind").to_owned();
+    let surfaces = SurfaceLookup {
+        plan: drawing,
+        library,
+        loaded: library,
+    };
+    let options = platform_options(surfaces, deck);
+    let paint = [c"framing", c"fascia", c"skirt"]
+        .map(|slot| (slot, surfaces.override_for(deck, slot).to_owned()));
+    let points = deck_outline(plan.field(c"decks").into_at(index).into_field(c"pts"))?;
+    let tag = build_platform(library, plan, floor, &kind, &points, options.view())?;
+    let owner = plan.view().field(c"roomTags").at(tag).id().to_owned();
+    for (slot, value) in paint {
+        if !value.is_empty() {
+            if let Some(key) = paint_key(&owner, slot) {
+                plan.ensure_object(c"materials").set_text(&key, &value);
             }
         }
-        erase(p, o);
     }
-    drop(opts);
-    return tag;
+    erase_row(library, plan, c"decks", index);
+    Some(tag)
+}
+
+/// # Safety
+/// The drawing is editable and separate from the live scene library.
+/// Compare the address with current deck rows before reading it.
+#[no_mangle]
+pub unsafe extern "C" fn convert_deck_room(p: *mut Json, o: *mut Json) -> *mut Json {
+    let mut drawing = unsafe { PlanEdit::from_raw(p) };
+    let Some(index) = convertible_deck(drawing.view(), o) else {
+        return null_mut();
+    };
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    let Some(tag) = convert_platform(library, &mut drawing, index) else {
+        return null_mut();
+    };
+    drawing.field(c"roomTags").at(tag).as_mut_ptr()
 }
 
 fn deck_railing_fields() -> InspectorFields {
