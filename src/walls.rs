@@ -3057,352 +3057,309 @@ unsafe fn edit_region(o: *mut Json) {
     release_finish_choices(mats);
 }
 
-unsafe fn curve_required(p: *mut Json, w: *mut Json) -> bool {
-    if (flag(w, c"retainFraming".as_ptr().cast_mut()) as i32) != 0 || (has_paint(p, w) as i32) != 0
-    {
-        return true;
-    }
-    let mut sets: [*mut i8; 5] = [
-        c"openings".as_ptr().cast_mut(),
-        c"wallRegions".as_ptr().cast_mut(),
-        c"cornerTrims".as_ptr().cast_mut(),
-        c"objects".as_ptr().cast_mut(),
-        c"framingMembers".as_ptr().cast_mut(),
-    ];
-    {
-        let mut j: i32 = 0;
-        while (j < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let a: *mut Json = get(p, sets[j as usize]);
-                {
-                    let mut k: i32 = 0;
-                    while k < count(a) {
-                        if is(at(a, k), c"wallId".as_ptr().cast_mut(), id(w)) {
-                            return true;
-                        }
-                        k += 1;
-                    }
-                }
-            }
-            j += 1;
-        }
-    }
-    let dims: *mut Json = get(p, c"dimensions".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(dims) {
-            {
-                let anchors: *mut Json = get(at(dims, i), c"anchors".as_ptr().cast_mut());
-                {
-                    let mut k: i32 = 0;
-                    while k < count(anchors) {
-                        if is(at(anchors, k), c"w".as_ptr().cast_mut(), id(w)) {
-                            return true;
-                        }
-                        k += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    return false;
-}
-
-unsafe fn resize_facet(p: *mut Json, w: *mut Json, len: f64, apply: bool) -> bool {
-    let ops: *mut Json = get(p, c"openings".as_ptr().cast_mut());
-    let scale: f64 = len / fmax(0.001f64, length(vec(w)));
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(ops) {
-            {
-                let o: *mut Json = at(ops, i);
-                if !is(o, c"wallId".as_ptr().cast_mut(), id(w)) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let offset: f64 = num(o, c"offset".as_ptr().cast_mut()) * scale;
-                let r: f64 = num(o, c"width".as_ptr().cast_mut()) * 0.5f64;
-                if offset < r || offset + r > len {
-                    return false;
-                }
-                if scale < 1.0f64 && !apply {
-                    {
-                        let mut j: i32 = 0;
-                        'cycle2: while j < i {
-                            {
-                                let prior: *mut Json = at(ops, j);
-                                if !is(prior, c"wallId".as_ptr().cast_mut(), id(w))
-                                    || num(o, c"sill".as_ptr().cast_mut())
-                                        >= num(prior, c"sill".as_ptr().cast_mut())
-                                            + num(prior, c"height".as_ptr().cast_mut())
-                                    || num(prior, c"sill".as_ptr().cast_mut())
-                                        >= num(o, c"sill".as_ptr().cast_mut())
-                                            + num(o, c"height".as_ptr().cast_mut())
-                                {
-                                    {
-                                        j += 1;
-                                        continue 'cycle2;
-                                    }
-                                }
-                                if fabs(num(prior, c"offset".as_ptr().cast_mut()) * scale - offset)
-                                    < r + num(prior, c"width".as_ptr().cast_mut()) * 0.5f64
-                                {
-                                    return false;
-                                }
-                            }
-                            j += 1;
-                        }
-                    }
-                }
-                if apply {
-                    setnum(o, c"offset".as_ptr().cast_mut(), offset);
-                }
-            }
-            i += 1;
-        }
-    }
-    if apply {
-        let regions: *mut Json = get(p, c"wallRegions".as_ptr().cast_mut());
-        let dims: *mut Json = get(p, c"dimensions".as_ptr().cast_mut());
-        {
-            let mut i: i32 = 0;
-            'cycle3: while i < count(regions) {
-                {
-                    let r: *mut Json = at(regions, i);
-                    if !is(r, c"wallId".as_ptr().cast_mut(), id(w)) {
-                        {
-                            i += 1;
-                            continue 'cycle3;
-                        }
-                    }
-                    if !get(r, c"s0".as_ptr().cast_mut()).is_null() {
-                        setnum(
-                            r,
-                            c"s0".as_ptr().cast_mut(),
-                            num(r, c"s0".as_ptr().cast_mut()) * scale,
-                        );
-                    }
-                    if !get(r, c"s1".as_ptr().cast_mut()).is_null() {
-                        setnum(
-                            r,
-                            c"s1".as_ptr().cast_mut(),
-                            num(r, c"s1".as_ptr().cast_mut()) * scale,
-                        );
-                    }
-                }
-                i += 1;
-            }
-        }
-        {
-            let mut i: i32 = 0;
-            while i < count(dims) {
-                {
-                    let anchors: *mut Json = get(at(dims, i), c"anchors".as_ptr().cast_mut());
-                    {
-                        let mut k: i32 = 0;
-                        while k < count(anchors) {
-                            {
-                                let a: *mut Json = at(anchors, k);
-                                if (is(a, c"w".as_ptr().cast_mut(), id(w)) as i32) != 0
-                                    && (is(a, c"k".as_ptr().cast_mut(), c"wpt".as_ptr().cast_mut())
-                                        as i32)
-                                        != 0
-                                {
-                                    setnum(
-                                        a,
-                                        c"s".as_ptr().cast_mut(),
-                                        num(a, c"s".as_ptr().cast_mut()) * scale,
-                                    );
-                                }
-                            }
-                            k += 1;
-                        }
-                    }
-                }
-                i += 1;
-            }
-        }
-    }
-    return true;
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn revise_curve(w: *mut Json, mut radius: f64, mut facet: f64) -> bool {
-    let mut chain: CurveChain = CurveChain::default();
-    let p: *mut Json = plan();
-    if (!curve_chain(p, w, &raw mut chain)
-        || !(fpclassify(2, 1, -1i32, -2i32, 0, (radius + facet) as f64) <= 0)
-        || radius <= 0.0f64
-        || radius > 1000000.0f64
-        || fabs(chain.sweep) < 1e-07f64)
-    {
-        return false;
-    }
-    let n: i32 = chain.count;
-    if (n < 1 || n > ((size_of::<[*mut Json; 360]>() / size_of::<*mut Json>()) as i32)) {
-        return false;
-    }
-    let a: V = chain.points[0];
-    let b: V = chain.points[n as usize];
-    let mid: V = mul(add(a, b), 0.5f64);
-    let axis: V = unit(sub(b, a));
-    let half: f64 = dist(a, b) * 0.5f64;
-    if half > radius + 0.001f64 || half < 0.5f64 {
-        return false;
-    }
-    radius = fmax(half, radius);
-    let h: f64 = sqrt(fmax(0.0f64, radius * radius - half * half));
-    let sag: f64 = if fabs(chain.sweep) > 3.141592653589793f64 + 1e-06f64 {
-        (radius + h)
-    } else {
-        ((half * half) / (radius + h))
+#[test]
+fn shrinking_a_wall_checks_vertical_and_horizontal_opening_overlap_first() {
+    let mut drawing=json::Owned::from_bytes(br#"{"walls":[{"id":"w","a":{"x":0,"y":0},"b":{"x":100,"y":0}}],"openings":[{"wallId":"w","offset":30,"width":20,"height":48},{"wallId":"w","offset":60,"width":20,"height":48}],"wallRegions":[{"wallId":"w","s0":30,"s1":60}],"dimensions":[{"anchors":[{"k":"wpt","w":"w","s":50},{"k":"end","w":"w","s":10}]}]}"#).unwrap();
+    let measure = |draft: &mut FacetOffsets, plan: PlanRef<'_>| {
+        draft.collect(plan, plan.field(c"walls").at(0), 50.)
     };
-    let bend: V = add(mid, mul(perp(axis), copysign(sag, -chain.sweep)));
-    let mut pts: [V; 361] = [V::default(); 361];
-    let mut center: V = V::default();
-    facet = clamp(facet, 0.5f64, 180.0f64);
-    let m: i32 = arc_points(a, b, bend, facet, &raw mut pts as *mut V, &raw mut center);
-    if (m < 1 || m >= ((size_of::<[V; 361]>() / size_of::<V>()) as i32)) {
-        return false;
-    }
-    let mut keep: [bool; 360] = [false; 360];
-    let mut required: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < n {
+    let before = drawing.view().stamp(0);
+    assert!(!measure(&mut FacetOffsets::default(), drawing.view()));
+    assert_eq!(before, drawing.view().stamp(0));
+    drawing
+        .edit()
+        .field(c"openings")
+        .at(1)
+        .set_number(c"sill", 48.);
+    let mut draft = FacetOffsets::default();
+    assert!(measure(&mut draft, drawing.view()));
+    draft.apply(drawing.edit());
+    let plan = drawing.view();
+    assert_eq!(plan.field(c"openings").at(0).num(c"offset"), 15.);
+    assert_eq!(plan.field(c"openings").at(1).num(c"offset"), 30.);
+    assert_eq!(plan.field(c"wallRegions").at(0).num(c"s1"), 30.);
+    let anchors = plan.field(c"dimensions").at(0).field(c"anchors");
+    assert_eq!(anchors.at(0).num(c"s"), 25.);
+    assert_eq!(anchors.at(1).num(c"s"), 10.);
+}
+
+#[test]
+fn protected_facets_are_not_removed_to_reach_the_requested_count() {
+    let drawing=json::Owned::from_bytes(br#"{"walls":[{"levelId":"f","curve":{"id":"c","r":10},"a":{"x":10},"b":{"y":10},"id":"w1"},{"levelId":"f","curve":{"id":"c","r":10},"a":{"x":-10},"b":{"y":10},"id":"w2","retainFraming":true}],"materials":{"w1:left@kitchen:1":"paint"}}"#).unwrap();
+    let walls = drawing.view().field(c"walls");
+    let wall = walls.at(0);
+    let id = wall.as_ptr().cast_mut();
+    assert!(curve_required(drawing.view(), wall));
+    assert!(CurveRevision::prepare(drawing.view(), id, 10., 180.).is_none());
+    assert!(CurveRevision::prepare(drawing.view(), id, 10., 90.).is_some());
+    let retired = wall.duplicate().unwrap();
+    assert!(
+        CurveRevision::prepare(drawing.view(), retired.view().as_ptr().cast_mut(), 10., 90.)
+            .is_none()
+    );
+}
+
+fn curve_required(drawing: PlanRef<'_>, wall: PlanRef<'_>) -> bool {
+    wall.flag(c"retainFraming")
+        || painted_wall(drawing, wall)
+        || [c"openings", c"cornerTrims", c"objects", c"framingMembers"]
+            .into_iter()
+            .any(|key| {
+                drawing
+                    .field(key)
+                    .children()
+                    .any(|row| row.is(c"wallId", wall.id()))
+            })
+        || drawing.field(c"dimensions").children().any(|dimension| {
+            dimension
+                .field(c"anchors")
+                .children()
+                .any(|anchor| anchor.is(c"w", wall.id()))
+        })
+}
+
+/// Collect the exact offsets to publish only after every changed facet
+/// passes clearance and vertical overlap checks.
+#[derive(Default)]
+struct FacetOffsets {
+    openings: Vec<(i32, f64)>,
+    regions: Vec<(i32, &'static CStr, f64)>,
+    anchors: Vec<(i32, i32, f64)>,
+}
+
+impl FacetOffsets {
+    fn collect(&mut self, drawing: PlanRef<'_>, wall: PlanRef<'_>, len: f64) -> bool {
+        let scale = len / fmax(0.001, length(wall.direction()));
+        let openings = drawing.field(c"openings");
+        for (i, o) in openings.children().enumerate() {
+            if !o.is(c"wallId", wall.id()) {
+                continue;
+            }
+            let offset = o.num(c"offset") * scale;
+            let r = o.num(c"width") * 0.5;
+            if offset < r || offset + r > len {
+                return false;
+            }
+            if scale < 1.
+                && openings.children().take(i).any(|prior| {
+                    prior.is(c"wallId", wall.id())
+                        && o.num(c"sill") < prior.num(c"sill") + prior.num(c"height")
+                        && prior.num(c"sill") < o.num(c"sill") + o.num(c"height")
+                        && fabs(prior.num(c"offset") * scale - offset)
+                            < r + prior.num(c"width") * 0.5
+                })
             {
-                keep[i as usize] =
-                    m >= n || (curve_required(p, chain.parts[i as usize]) as i32) != 0;
-                if keep[i as usize] {
-                    required += 1;
+                return false;
+            }
+            self.openings.push((i as i32, offset));
+        }
+        for (i, region) in drawing.field(c"wallRegions").children().enumerate() {
+            if region.is(c"wallId", wall.id()) {
+                for field in [c"s0", c"s1"] {
+                    if region.has(field) {
+                        self.regions
+                            .push((i as i32, field, region.num(field) * scale));
+                    }
                 }
             }
-            i += 1;
+        }
+        for (i, dim) in drawing.field(c"dimensions").children().enumerate() {
+            for (k, anchor) in dim.field(c"anchors").children().enumerate() {
+                if anchor.is(c"w", wall.id()) && anchor.is(c"k", c"wpt") {
+                    self.anchors
+                        .push((i as i32, k as i32, anchor.num(c"s") * scale));
+                }
+            }
+        }
+        true
+    }
+
+    fn apply(self, mut drawing: PlanEdit<'_>) {
+        for (i, value) in self.openings {
+            drawing
+                .field(c"openings")
+                .at(i)
+                .set_number(c"offset", value);
+        }
+        for (i, key, value) in self.regions {
+            drawing.field(c"wallRegions").at(i).set_number(key, value);
+        }
+        for (i, k, value) in self.anchors {
+            drawing
+                .field(c"dimensions")
+                .at(i)
+                .field(c"anchors")
+                .at(k)
+                .set_number(c"s", value);
         }
     }
-    if required > m {
+}
+
+/// Extend a curve from its last facet. The copy has a new ID, keeps its
+/// layer and finishes and does not share IFC or retained framing identity.
+fn extend_curve(drawing: &mut PlanEdit<'_>, source: i32) -> i32 {
+    let walls = drawing.view().field(c"walls");
+    let index = walls.count();
+    let prototype = walls.at(source);
+    let name = prototype.id().to_owned();
+    let layer = assigned_layer(drawing.view(), c"walls", prototype, None).map(CStr::to_owned);
+    let level = prototype.text(c"levelId").to_owned();
+    let mut fields = prototype.duplicate().expect("checked curve segment");
+    let mut row = drawing.append_entity(c"walls", Some(&level));
+    for key in [c"id", c"ifcGuid", c"retainFraming"] {
+        fields.edit().unset(key);
+    }
+    row.merge(fields);
+    let new = row.view().id().to_owned();
+    copy_paint(drawing.field(c"materials"), &name, &new);
+    if let Some(layer) = layer {
+        set_row_layer(drawing, c"walls", index, Some(&layer));
+    }
+    index
+}
+
+struct CurveRevision {
+    arc: WallArc,
+    radius: f64,
+    facet: f64,
+    keep: Vec<CurveSegment>,
+    remove: Vec<i32>,
+    offsets: FacetOffsets,
+}
+
+impl CurveRevision {
+    fn prepare(
+        drawing: PlanRef<'_>,
+        candidate: *mut Json,
+        radius: f64,
+        facet: f64,
+    ) -> Option<Self> {
+        if !(radius + facet).is_finite() || radius <= 0. || radius > 1_000_000. {
+            return None;
+        }
+        let walls = drawing.field(c"walls");
+        if walls.kind() != ARRAY {
+            return None;
+        }
+        let wall = walls.resolve_child(candidate);
+        let chain = WallChain::read(walls, wall)?;
+        if fabs(chain.sweep) < 1e-7 {
+            return None;
+        }
+        let a = *chain.points.first()?;
+        let b = *chain.points.last()?;
+        let half = dist(a, b) * 0.5;
+        if half > radius + 0.001 || half < 0.5 {
+            return None;
+        }
+        let radius = fmax(half, radius);
+        let h = sqrt(fmax(0., radius * radius - half * half));
+        let sag = if fabs(chain.sweep) > std::f64::consts::PI + 1e-6 {
+            radius + h
+        } else {
+            half * half / (radius + h)
+        };
+        let bend = add(
+            mul(add(a, b), 0.5),
+            mul(perp(unit(sub(b, a))), copysign(sag, -chain.sweep)),
+        );
+        let facet = clamp(facet, 0.5, 180.);
+        let arc = WallArc::through(a, b, bend, facet)?;
+        let n = chain.parts.len();
+        let count = arc.points.len() - 1;
+        if walls.count().checked_add(count.saturating_sub(n) as i32)? > i32::MAX / 2 {
+            return None;
+        }
+        let required: Vec<bool> = chain
+            .parts
+            .iter()
+            .map(|part| count >= n || curve_required(drawing, walls.at(part.row)))
+            .collect();
+        let mut optional = count.checked_sub(required.iter().filter(|&&needed| needed).count())?;
+        let mut keep = Vec::with_capacity(n.min(count));
+        let mut remove = Vec::new();
+        for (part, needed) in chain.parts.into_iter().zip(required) {
+            if needed {
+                keep.push(part);
+            } else if optional > 0 {
+                optional -= 1;
+                keep.push(part);
+            } else {
+                remove.push(part.row);
+            }
+        }
+        let mut offsets = FacetOffsets::default();
+        for (part, ends) in keep.iter().zip(arc.points.windows(2)) {
+            if !offsets.collect(drawing, walls.at(part.row), dist(ends[0], ends[1])) {
+                return None;
+            }
+        }
+        Some(Self {
+            arc,
+            radius,
+            facet,
+            keep,
+            remove,
+            offsets,
+        })
+    }
+
+    /// Indices are relative to the validated list. Do not dispatch or
+    /// change the drawing between preparation and this edit.
+    fn apply(mut self, lib: PlanRef<'_>, mut drawing: PlanEdit<'_>) -> i32 {
+        self.offsets.apply(drawing.reborrow());
+        let mut first = self.keep[0].row;
+        for (i, ends) in self.arc.points.windows(2).enumerate() {
+            let segment = if let Some(&old) = self.keep.get(i) {
+                old
+            } else {
+                let last = self.keep[self.keep.len() - 1];
+                CurveSegment {
+                    row: extend_curve(&mut drawing, last.row),
+                    reverse: last.reverse,
+                }
+            };
+            let mut wall = drawing.field(c"walls").into_at(segment.row);
+            let mut curve = wall.field(c"curve");
+            curve.set_number(c"cx", self.arc.center.x);
+            curve.set_number(c"cy", self.arc.center.y);
+            curve.set_number(c"r", self.radius);
+            curve.set_number(c"facet", self.facet);
+            wall.set_point(if segment.reverse { c"b" } else { c"a" }, ends[0]);
+            wall.set_point(if segment.reverse { c"a" } else { c"b" }, ends[1]);
+        }
+        // Original indices stay valid when higher slots leave first.
+        self.remove.sort_unstable_by(|a, b| b.cmp(a));
+        for index in self.remove {
+            erase_row(lib, &mut drawing, c"walls", index);
+            if index < first {
+                first -= 1;
+            }
+        }
+        first
+    }
+}
+
+/// # Safety
+/// Run on the editor thread with exclusive access to the active drawing.
+/// The input serves only as an identity and can refer to a retired wall.
+#[no_mangle]
+pub unsafe extern "C" fn revise_curve(w: *mut Json, radius: f64, facet: f64) -> bool {
+    if !editor_available() {
         return false;
     }
-    {
-        let mut i: i32 = 0;
-        while i < n && required < m {
-            if !keep[i as usize] {
-                keep[i as usize] = true;
-                required += 1;
-            }
-            i += 1;
-        }
-    }
-    let mut source: [i32; 360] = [0; 360];
-    let mut k: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            if keep[i as usize] {
-                source[k as usize] = i;
-                if !resize_facet(
-                    p,
-                    chain.parts[i as usize],
-                    dist(pts[k as usize], pts[(k + 1) as usize]),
-                    false,
-                ) {
-                    return false;
-                }
-                k += 1;
-            }
-            i += 1;
-        }
-    }
-    if k < 1 {
+    let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let Some(edit) = CurveRevision::prepare(drawing.view(), w, radius, facet) else {
         return false;
-    }
-    select_one(null_mut::<Json>());
-    {
-        let mut i: i32 = 0;
-        while i < m {
-            {
-                let extra: bool = i >= k;
-                let old: i32 = if (extra as i32) != 0 {
-                    (n - 1)
-                } else {
-                    source[i as usize]
-                };
-                let prototype: *mut Json = chain.parts[old as usize];
-                let part: *mut Json = if (extra as i32) != 0 {
-                    create(
-                        p,
-                        c"walls".as_ptr().cast_mut(),
-                        text(prototype, c"levelId".as_ptr().cast_mut()),
-                    )
-                } else {
-                    prototype
-                };
-                if extra {
-                    {
-                        let mut j: i32 = 0;
-                        while j < count(prototype) {
-                            {
-                                let field: *mut Json = at(prototype, j);
-                                if !(strcmp((*field).key, c"id".as_ptr().cast_mut()) == 0)
-                                    && !(strcmp((*field).key, c"ifcGuid".as_ptr().cast_mut()) == 0)
-                                    && !(strcmp((*field).key, c"retainFraming".as_ptr().cast_mut())
-                                        == 0)
-                                {
-                                    put(part, (*field).key, copy(field));
-                                }
-                            }
-                            j += 1;
-                        }
-                    }
-                    copy_finishes(p, prototype, part);
-                    let layer: *mut i8 = object_layer(p, prototype, null_mut::<i8>());
-                    if !layer.is_null() && (*layer as i32) != 0 {
-                        set_object_layer(p, part, layer);
-                    }
-                } else {
-                    resize_facet(p, part, dist(pts[i as usize], pts[(i + 1) as usize]), true);
-                }
-                let def: *mut Json = get(part, c"curve".as_ptr().cast_mut());
-                setnum(def, c"cx".as_ptr().cast_mut(), center.x);
-                setnum(def, c"cy".as_ptr().cast_mut(), center.y);
-                setnum(def, c"r".as_ptr().cast_mut(), radius);
-                setnum(def, c"facet".as_ptr().cast_mut(), facet);
-                setpt(
-                    part,
-                    if (chain.reverse[old as usize] as i32) != 0 {
-                        c"b".as_ptr().cast_mut()
-                    } else {
-                        c"a".as_ptr().cast_mut()
-                    },
-                    pts[i as usize],
-                );
-                setpt(
-                    part,
-                    if (chain.reverse[old as usize] as i32) != 0 {
-                        c"a".as_ptr().cast_mut()
-                    } else {
-                        c"b".as_ptr().cast_mut()
-                    },
-                    pts[(i + 1) as usize],
-                );
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = n - 1;
-        while i >= 0 {
-            if !keep[i as usize] {
-                erase(p, chain.parts[i as usize]);
-            }
-            i -= 1;
-        }
-    }
-    select_curve(chain.parts[source[0] as usize]);
-    return true;
+    };
+    // SAFETY: selection is cleared before removal. No callbacks occur until
+    // the validated drawing edit is complete and the new list is in place.
+    unsafe { select_one(null_mut()) };
+    let first = edit.apply(lib, drawing.reborrow());
+    let row = drawing.field(c"walls").at(first).as_mut_ptr();
+    unsafe { select_curve(row) };
+    true
 }
 
 #[no_mangle]

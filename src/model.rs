@@ -1997,44 +1997,55 @@ fn slot_of<'a>(key: &'a [u8], owner: &[u8]) -> Option<&'a [u8]> {
     (!name.contains(&b':')).then_some(slot)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn has_paint(p: *mut Json, w: *mut Json) -> bool {
-    let materials: *mut Json = get(p, c"materials".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(materials) {
-            if !owner_slot(at(materials, i), w).is_null() {
-                return true;
-            }
-            i += 1;
-        }
-    }
-    let regions: *mut Json = get(p, c"wallRegions".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(regions) {
-            if is(at(regions, i), c"wallId".as_ptr().cast_mut(), id(w)) {
-                return true;
-            }
-            i += 1;
-        }
-    }
-    return false;
+pub(crate) fn painted_wall(drawing: PlanRef<'_>, wall: PlanRef<'_>) -> bool {
+    drawing.field(c"materials").children().any(|binding| {
+        binding
+            .key()
+            .and_then(|key| slot_of(key.to_bytes(), wall.id().to_bytes()))
+            .is_some()
+    }) || drawing
+        .field(c"wallRegions")
+        .children()
+        .any(|region| region.is(c"wallId", wall.id()))
 }
 
+/// # Safety
+/// Both nodes are null or readable for this lookup.
 #[no_mangle]
-pub unsafe extern "C" fn copy_finishes(p: *mut Json, o: *mut Json, to: *mut Json) {
-    let list: *mut Json = get(p, c"materials".as_ptr().cast_mut());
-    for i in (0..count(list)).rev() {
-        let entry: *mut Json = at(list, i);
-        let slot: *mut i8 = owner_slot(entry, o);
-        if slot.is_null() {
+pub unsafe extern "C" fn has_paint(p: *mut Json, w: *mut Json) -> bool {
+    unsafe { painted_wall(PlanRef::from_raw(p), PlanRef::from_raw(w)) }
+}
+
+/// Copy only this object's slots, including room-specific overrides.
+/// Keys and values may be stored in the same map that receives the copy.
+pub(crate) fn copy_paint(mut materials: PlanEdit<'_>, from: &CStr, to: &CStr) {
+    for i in (0..materials.view().count()).rev() {
+        let entry = materials.view().at(i);
+        let Some(slot) = entry
+            .key()
+            .and_then(|key| slot_of(key.to_bytes(), from.to_bytes()))
+        else {
             continue;
-        }
-        if let Some(key) = binding_key(&[c_bytes(id(to)), b":", c_bytes(slot)]) {
-            setstr(list, key.as_ptr().cast_mut(), str(entry));
+        };
+        if let Some(key) = binding_key(&[to.to_bytes(), b":", slot]) {
+            let value = entry.as_text().to_owned();
+            materials.set_text(&key, &value);
         }
     }
+}
+
+/// # Safety
+/// The drawing is editable and both source and target are readable
+/// through the initial lookup. Either can belong to the drawing.
+#[no_mangle]
+pub unsafe extern "C" fn copy_finishes(p: *mut Json, o: *mut Json, to: *mut Json) {
+    let old = unsafe { PlanRef::from_raw(o) }.id().to_owned();
+    let new = unsafe { PlanRef::from_raw(to) }.id().to_owned();
+    copy_paint(
+        unsafe { PlanEdit::from_raw(p) }.field(c"materials"),
+        &old,
+        &new,
+    );
 }
 
 unsafe fn split_finishes(p: *mut Json, w: *mut Json, r: *mut Json, at0: f64, length0: f64) {
