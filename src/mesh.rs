@@ -1,4 +1,6 @@
 use crate::*;
+use std::cell::{Cell, RefCell};
+use std::ffi::CStr;
 const STUDIO_BATCH: i32 = 21845;
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -460,10 +462,9 @@ impl Work {
 
 /// One export in progress. The parts, shared geometry and finishes are
 /// owned lists; `store` spools vertex data and encoded textures on disk.
-struct Model {
-    options: *mut Json,
-    p: *mut Json,
-    owns_plan: bool,
+struct Model<'a> {
+    options: PlanRef<'a>,
+    drawing: PlanEdit<'a>,
     book: SceneBook,
     bounds: ModelBounds,
     fail: bool,
@@ -485,12 +486,11 @@ struct Model {
     store: *mut c_void,
 }
 
-impl Model {
-    fn new(options: *mut Json, cmd: i32) -> Self {
+impl<'a> Model<'a> {
+    fn new(options: PlanRef<'a>, drawing: PlanEdit<'a>, cmd: i32) -> Self {
         Self {
             options,
-            p: null_mut(),
-            owns_plan: false,
+            drawing,
             book: SceneBook::default(),
             bounds: ModelBounds::default(),
             fail: false,
@@ -513,18 +513,80 @@ impl Model {
     }
 }
 
-impl Drop for Model {
+impl Drop for Model<'_> {
     fn drop(&mut self) {
-        // SAFETY: the model owns its spool, its private plan copy and its
-        // material book, and nothing else closes or frees them.
-        unsafe {
-            if !self.store.is_null() {
+        if !self.store.is_null() {
+            // SAFETY: only this export owns its scratch stream.
+            unsafe {
                 fclose(self.store);
             }
-            if self.owns_plan {
-                drop(self.p);
-            }
         }
+    }
+}
+
+/// When hidden layers are included, the complete edit takes place on a
+/// private copy. Neither the model nor its material references can outlive it.
+fn with_model<R>(
+    drawing: PlanEdit<'_>,
+    options: PlanRef<'_>,
+    command: i32,
+    run: impl FnOnce(&mut Model<'_>) -> R,
+) -> Option<R> {
+    if options.option(c"visibleOnly", true) {
+        return Some(run(&mut Model::new(options, drawing, command)));
+    }
+    let mut copy = drawing.view().duplicate()?;
+    let mut plan = copy.edit();
+    plan.replace_object(c"layers3d");
+    for layer in [c"plumbing", c"hvac", c"framing"] {
+        plan.field(c"layers3d").set_flag(layer, true);
+    }
+    let mut layers = plan.field(c"userLayers");
+    for index in 0..layers.view().count() {
+        layers.at(index).set_flag(c"visible3d", true);
+    }
+    let mut model = Model::new(options, plan, command);
+    Some(run(&mut model))
+}
+
+/// Separate the material table exposed to the scene from the export
+/// buffers. The scene updates the book between callbacks. A nested model
+/// callback cannot create a second mutable reference to either one.
+struct ModelSink<'m, 'p> {
+    model: RefCell<&'m mut Model<'p>>,
+    book: RefCell<SceneBook>,
+    reentered: Cell<bool>,
+}
+
+impl<'m, 'p> ModelSink<'m, 'p> {
+    fn new(model: &'m mut Model<'p>) -> Self {
+        Self {
+            book: RefCell::new(std::mem::take(&mut model.book)),
+            model: RefCell::new(model),
+            reentered: Cell::new(false),
+        }
+    }
+
+    fn token(&self) -> *mut c_void {
+        std::ptr::from_ref(self).cast_mut().cast()
+    }
+
+    fn update(&self, receive: impl FnOnce(&mut Model<'p>, &mut SceneBook)) {
+        let (Ok(mut model), Ok(mut book)) =
+            (self.model.try_borrow_mut(), self.book.try_borrow_mut())
+        else {
+            self.reentered.set(true);
+            return;
+        };
+        if !self.reentered.get() && !model.fail {
+            receive(&mut model, &mut book);
+        }
+    }
+
+    fn finish(self) {
+        let model = self.model.into_inner();
+        model.book = self.book.into_inner();
+        model.fail |= self.reentered.get();
     }
 }
 
@@ -787,7 +849,13 @@ unsafe fn stage_texture(f: *mut c_void, book: &mut SceneBook, mat: &mut Finish) 
 
 /// The finish for a colour and map, added on first use. Returns -1 when the
 /// table is full or its texture cannot be staged.
-unsafe fn finish_index(m: &mut Model, rgb: u32, map: i32, glass: bool) -> i32 {
+unsafe fn finish_index(
+    m: &mut Model,
+    book: &mut SceneBook,
+    rgb: u32,
+    map: i32,
+    glass: bool,
+) -> i32 {
     let Some(w) = m.work.as_mut() else {
         return -1i32;
     };
@@ -820,7 +888,7 @@ unsafe fn finish_index(m: &mut Model, rgb: u32, map: i32, glass: bool) -> i32 {
         ..Default::default()
     };
     if map >= 0 {
-        let Some(t) = m.book.table().map(map) else {
+        let Some(t) = book.table().map(map) else {
             return -1;
         };
         f.opacity = t.opacity;
@@ -840,10 +908,10 @@ unsafe fn finish_index(m: &mut Model, rgb: u32, map: i32, glass: bool) -> i32 {
             } else {
                 512
             };
-            if m.book.prepare(map, m.p, size, false) {
+            if book.prepare(map, m.drawing.as_mut_ptr(), size, false) {
                 f.image = m.images;
                 m.images += 1;
-                if !stage_texture(m.store, &mut m.book, &mut f) {
+                if !stage_texture(m.store, book, &mut f) {
                     return -1;
                 }
             }
@@ -855,11 +923,20 @@ unsafe fn finish_index(m: &mut Model, rgb: u32, map: i32, glass: bool) -> i32 {
     return index;
 }
 
-unsafe extern "C" fn model_face(ctx: *mut c_void, a: V3, b: V3, c: V3, mut rgb: u32) {
-    // SAFETY: scene_build hands back the model pointer that build_model gave
-    // it. build_model keeps no reference to the model while the scene is
-    // built, so this is the only live one for the length of the call.
-    let m: &mut Model = unsafe { &mut *(ctx as *mut Model) };
+unsafe extern "C" fn model_face(ctx: *mut c_void, a: V3, b: V3, c: V3, rgb: u32) {
+    // SAFETY: the scene calls us synchronously with the live shared
+    // sink installed below. The sink checks for nested borrows.
+    let Some(sink) = (unsafe { ctx.cast::<ModelSink>().as_ref() }) else {
+        return;
+    };
+    // SAFETY: every native material refers to this scene's live library
+    // or drawing. The scene does not edit its table during the callback.
+    sink.update(|model, book| unsafe { record_face(model, book, a, b, c, rgb) });
+}
+
+/// # Safety
+/// The caller keeps the definitions in this scene's material table live.
+unsafe fn record_face(m: &mut Model, book: &mut SceneBook, a: V3, b: V3, c: V3, mut rgb: u32) {
     if m.fail || m.skip {
         return;
     }
@@ -892,7 +969,7 @@ unsafe extern "C" fn model_face(ctx: *mut c_void, a: V3, b: V3, c: V3, mut rgb: 
     let mut glass: bool = (rgb & 2147483648u32) != 0u32;
     let mut map: i32 = -1i32;
     let mut card: bool = false;
-    if let Some(finish) = m.book.table().finish(rgb) {
+    if let Some(finish) = book.table().finish(rgb) {
         map = finish.map;
         rgb = finish.rgb;
         if map >= 0 {
@@ -902,7 +979,7 @@ unsafe extern "C" fn model_face(ctx: *mut c_void, a: V3, b: V3, c: V3, mut rgb: 
         card = owner.field(c"props").is(c"render", c"image")
             && owner.text(c"catalogId").to_bytes().starts_with(b"plant-");
     }
-    let index: i32 = finish_index(m, rgb & 16777215u32, map, glass);
+    let index: i32 = finish_index(m, book, rgb & 16777215u32, map, glass);
     if index < 0 {
         m.fail = true;
         return;
@@ -927,7 +1004,7 @@ unsafe extern "C" fn model_face(ctx: *mut c_void, a: V3, b: V3, c: V3, mut rgb: 
         ..Default::default()
     };
     if textured {
-        let Some(material) = m.book.table().map(map) else {
+        let Some(material) = book.table().map(map) else {
             m.fail = true;
             return;
         };
@@ -968,11 +1045,6 @@ fn site_layer_name(layer: &[u8]) -> bool {
     PREFIX.iter().any(|prefix| layer.starts_with(prefix))
 }
 
-unsafe fn site_layer(layer: *mut i8) -> bool {
-    // SAFETY: layer names reach this module as NUL terminated C strings.
-    site_layer_name(unsafe { std::ffi::CStr::from_ptr(layer) }.to_bytes())
-}
-
 fn furniture_layer_name(layer: &[u8]) -> bool {
     const NAMES: [&[u8]; 12] = [
         b"objects",
@@ -991,13 +1063,7 @@ fn furniture_layer_name(layer: &[u8]) -> bool {
     NAMES.contains(&layer)
 }
 
-unsafe fn furniture_layer(layer: *mut i8) -> bool {
-    // SAFETY: layer names reach this module as NUL terminated C strings.
-    furniture_layer_name(unsafe { std::ffi::CStr::from_ptr(layer) }.to_bytes())
-}
-
-/// Replaces every character that is not a letter, digit, '-' or '.' with
-/// '_', up to the terminator or the end of the buffer.
+/// Replace characters outside the supported ASCII filename set.
 fn safe_token(s: &mut [i8]) {
     for c in s.iter_mut() {
         if *c == 0 {
@@ -1010,140 +1076,179 @@ fn safe_token(s: &mut [i8]) {
     }
 }
 
+fn model_group(floor: &CStr, label: &CStr) -> [i8; 192] {
+    let mut group = [0; 192];
+    let floor = if floor.is_empty() { c"House" } else { floor };
+    let text = floor
+        .to_bytes()
+        .iter()
+        .take(88)
+        .copied()
+        .chain([b'_'])
+        .chain(label.to_bytes().iter().take(88).copied());
+    for (dest, byte) in group.iter_mut().zip(text) {
+        *dest = byte as i8;
+    }
+    safe_token(&mut group);
+    group
+}
+
 unsafe extern "C" fn part_group(
     ctx: *mut c_void,
     level: *mut Json,
     owner: *mut Json,
     layer: *mut i8,
 ) {
-    // SAFETY: as in model_face, the scene builder hands back the model
-    // pointer and no other reference to the model is live during the call.
-    let m: &mut Model = unsafe { &mut *(ctx as *mut Model) };
-    if m.fail {
+    if layer.is_null() {
         return;
     }
-    let site: bool = site_layer(layer);
-    let roof: bool = strncmp(layer, c"roof".as_ptr().cast_mut(), 4usize) == 0;
-    let item: bool = (*text(owner, c"catalogId".as_ptr().cast_mut()) as i32) != 0
-        && get(owner, c"wallId".as_ptr().cast_mut()).is_null();
-    m.skip = if site {
-        !m.terrain
-    } else if roof {
-        !m.roof
-    } else {
-        (item || furniture_layer(layer)) && !m.furniture
-    };
-    if m.measuring || m.skip {
+    // SAFETY: the scene borrows its tag and optional nodes from the
+    // current drawing for one synchronous call to the registered sink.
+    let Some(sink) = (unsafe { ctx.cast::<ModelSink>().as_ref() }) else {
         return;
-    }
-    let name: *mut i8 = object_layer(m.p, owner, layer);
-    let def: *mut Json = if strncmp(name, c"user:".as_ptr().cast_mut(), 5usize) == 0 {
-        find_id(
-            get(m.p, c"userLayers".as_ptr().cast_mut()),
-            name.offset(5isize),
-        )
-    } else {
-        find_id(
-            get(scene_library().data, c"layers".as_ptr().cast_mut()),
-            name,
-        )
     };
-    let label: *mut i8 = text(def, c"name".as_ptr().cast_mut());
-    let floor0: *mut i8 = text(level, c"name".as_ptr().cast_mut());
-    let mut group: [i8; 192] = [0; 192];
-    format_utf8!(
-        ((&raw mut group) as *mut i8),
-        size_of::<[i8; 192]>(),
-        c"%.88s_%.88s".as_ptr().cast_mut(),
-        (if (((*floor0) as i32) != 0) {
-            floor0
+    sink.update(|model, _| {
+        let (level, owner, layer, library) = unsafe {
+            (
+                PlanRef::from_raw(level),
+                PlanRef::from_raw(owner),
+                CStr::from_ptr(layer),
+                PlanRef::from_raw(scene_library().data),
+            )
+        };
+        let item = !owner.text(c"catalogId").is_empty() && !owner.has(c"wallId");
+        model.skip = if site_layer_name(layer.to_bytes()) {
+            !model.terrain
+        } else if layer.to_bytes().starts_with(b"roof") {
+            !model.roof
         } else {
-            c"House".as_ptr().cast_mut()
-        }),
-        (if (((*label) as i32) != 0) {
-            label
+            (item || furniture_layer_name(layer.to_bytes())) && !model.furniture
+        };
+        if model.measuring || model.skip {
+            return;
+        }
+        let plan = model.drawing.view();
+        let key = if !owner.is_null() && plan.field(c"objectLayers").count() != 0 {
+            let group = entity_location(plan, owner).map_or_else(
+                || {
+                    // SAFETY: only the editor can own a temporary room tag.
+                    if on_editor_thread() && unsafe { automatic_room(owner.as_ptr().cast_mut()) } {
+                        c"roomTags"
+                    } else {
+                        c""
+                    }
+                },
+                |(key, _)| key,
+            );
+            assigned_layer(plan, group, owner, Some(layer)).unwrap_or(layer)
         } else {
-            name
-        })
-    );
-    safe_token(&mut group);
-    let source: *mut Json = (if item || !get(owner, c"wallId".as_ptr().cast_mut()).is_null() {
-        owner
-    } else {
-        null_mut::<Json>()
+            layer
+        };
+        let def = if let Some(id) = key
+            .to_bytes_with_nul()
+            .strip_prefix(b"user:")
+            .and_then(|s| CStr::from_bytes_with_nul(s).ok())
+        {
+            plan.field(c"userLayers").find_id(id)
+        } else {
+            library.field(c"layers").find_id(key)
+        };
+        let label = def.text(c"name");
+        let group = model_group(
+            level.text(c"name"),
+            if label.is_empty() { key } else { label },
+        );
+        let source = if item || owner.has(c"wallId") {
+            owner.as_ptr().cast_mut()
+        } else {
+            null_mut()
+        };
+        if group != model.group || source != model.source {
+            // SAFETY: the model is exclusively borrowed with its spool open.
+            unsafe { flush_parts(model) };
+        }
+        model.source = source;
+        model.group = group;
     });
-    if c_text(&group) != c_text(&m.group) || source != m.source {
-        flush_parts(m);
-    }
-    m.source = source;
-    m.group = group;
 }
 
+/// # Safety
+/// The editor grants exclusive synchronous scene generation and keeps
+/// the scene library and its material definitions live through export.
 unsafe fn build_model(m: &mut Model) {
-    let o: *mut Json = m.options;
-    let all: bool = !option(o, c"visibleOnly".as_ptr().cast_mut(), true);
-    m.p = if all { copy(plan()) } else { plan() };
-    m.owns_plan = all;
-    if all {
-        let v0: *mut Json = put(m.p, c"layers3d".as_ptr().cast_mut(), node(OBJECT));
-        let user: *mut Json = get(m.p, c"userLayers".as_ptr().cast_mut());
-        setbool(v0, c"plumbing".as_ptr().cast_mut(), true);
-        setbool(v0, c"hvac".as_ptr().cast_mut(), true);
-        setbool(v0, c"framing".as_ptr().cast_mut(), true);
-        {
-            let mut i: i32 = 0;
-            while i < count(user) {
-                setbool(at(user, i), c"visible3d".as_ptr().cast_mut(), true);
-                i += 1;
-            }
-        }
-    }
-    m.terrain = option(o, c"terrain".as_ptr().cast_mut(), true);
-    m.furniture = option(o, c"furniture".as_ptr().cast_mut(), true);
-    m.roof = option(o, c"roof".as_ptr().cast_mut(), true);
-    let finishes: bool = !m.measuring && m.cmd != STL_FILE;
-    m.textures = m.cmd == GLB_FILE
-        || m.cmd == GLTF_FILE
-        || m.cmd == USDZ_FILE
-        || archive_model(PlanRef::from_raw(o));
-    // The scene only gets raw pointers, and `m` is not used again until
-    // scene_build returns, so each callback holds the only live reference.
-    let raw: *mut Model = m;
-    let mut scene: Scene = Scene {
+    let o = m.options;
+    m.terrain = o.option(c"terrain", true);
+    m.furniture = o.option(c"furniture", true);
+    m.roof = o.option(c"roof", true);
+    let finishes = !m.measuring && m.cmd != STL_FILE;
+    m.textures = matches!(m.cmd, GLB_FILE | GLTF_FILE | USDZ_FILE) || archive_model(o);
+    let plan = m.drawing.as_mut_ptr();
+    let skip_terrain = !m.terrain;
+    let level = o.flag(c"currentFloorOnly").then(|| {
+        m.drawing
+            .view()
+            .field(c"levels")
+            .at(app().level.get())
+            .id()
+            .to_owned()
+    });
+    let sink = ModelSink::new(m);
+    let mut scene = Scene {
         lib: scene_library(),
-        plan: (*raw).p,
+        plan,
         triangle: Triangle::new(model_face),
-        user: raw as *mut c_void,
+        user: sink.token(),
         ceilings: true,
-        only_level: (if flag(o, c"currentFloorOnly".as_ptr().cast_mut()) {
-            level_id()
-        } else {
-            null_mut::<i8>()
-        }),
+        only_level: level
+            .as_deref()
+            .map_or(null_mut(), |name| name.as_ptr().cast_mut()),
         glass: Triangle::new(model_glass),
-        book: (if finishes {
-            (&raw mut (*raw).book).cast()
+        // SceneBook is transparent over MaterialBook. The native scene
+        // updates it only between calls to the sink, never during a borrow.
+        book: if finishes {
+            sink.book.as_ptr().cast()
         } else {
-            null_mut::<MaterialBook>()
-        }),
-        skip_terrain: !(*raw).terrain,
+            null_mut()
+        },
+        skip_terrain,
         part: Some(part_group),
         ..Default::default()
     };
-    scene_build(&raw mut scene);
-    flush_parts(m);
-    if m.book.limited() || m.bounds.triangles == 0 {
-        m.fail = true;
-    }
+    // SAFETY: the stack sink and exclusive scene are live until return.
+    // No reference to the export is used outside the sink during the call.
+    unsafe { scene_build(&mut scene) };
+    sink.finish();
+    unsafe { flush_parts(m) };
+    m.fail |= m.book.limited() || m.bounds.triangles == 0;
 }
 
+/// # Safety
+/// Measure an editor-owned drawing with detached settings.
+unsafe fn measure_model(options: PlanRef) -> (ModelBounds, bool) {
+    // SAFETY: the active editor lends its plan for this synchronous build.
+    let drawing = unsafe { PlanEdit::from_raw(plan()) };
+    with_model(drawing, options, 0, |m| {
+        m.measuring = true;
+        unsafe { build_model(m) };
+        (m.bounds, !m.fail)
+    })
+    .unwrap_or_default()
+}
+
+/// # Safety
+/// The editor supplies readable options and writable bounds. Options
+/// can belong to the plan, so copy them before starting the scene.
 #[no_mangle]
 pub unsafe extern "C" fn model_bounds(options: *mut Json, bounds: *mut ModelBounds) -> bool {
-    let mut m: Model = Model::new(options, 0);
-    m.measuring = true;
-    build_model(&mut m);
-    (*bounds) = m.bounds;
-    return !m.fail;
+    if !on_editor_thread() || bounds.is_null() {
+        return false;
+    }
+    let options = unsafe { PlanRef::from_raw(options) }
+        .duplicate()
+        .unwrap_or_else(json::Owned::empty_object);
+    let (value, ok) = unsafe { measure_model(options.view()) };
+    unsafe { bounds.write(value) };
+    ok
 }
 
 fn world_point(part: &Piece, p: &Vertex) -> V3 {
@@ -1175,7 +1280,7 @@ unsafe fn flat_model(f: *mut c_void, m: &mut Model) -> bool {
     };
     let mut dxf = None;
     let mut ds: Option<Studio> = None;
-    let scale: f64 = model_scale(PlanRef::from_raw(m.options));
+    let scale: f64 = model_scale(m.options);
     let mut base: V3 = times(plus(m.bounds.lo, m.bounds.hi), 0.5f64);
     base.y = m.bounds.lo.y;
     if stl {
@@ -1196,7 +1301,7 @@ unsafe fn flat_model(f: *mut c_void, m: &mut Model) -> bool {
         chunk(f, 256u16, 10u32);
         write_bytes(f, &1.0f32.to_ne_bytes());
     } else {
-        let Some(writer) = DxfWriter::new(PlanRef::from_raw(m.options)) else {
+        let Some(writer) = DxfWriter::new(m.options) else {
             return false;
         };
         dxf = Some(writer);
@@ -1478,9 +1583,7 @@ unsafe fn export_obj(obj: *mut c_void, mtl: *mut c_void, m: &mut Model, library:
     fprintf(
         obj,
         c"# Open Architect, %s, Y up\n".as_ptr().cast_mut(),
-        drawing_unit(PlanRef::from_raw(m.options).text(c"units"))
-            .id
-            .as_ptr(),
+        drawing_unit(m.options.text(c"units")).id.as_ptr(),
     );
     if !mtl.is_null() {
         fprintf(obj, c"mtllib %s\n".as_ptr().cast_mut(), library);
@@ -1519,7 +1622,7 @@ unsafe fn export_obj(obj: *mut c_void, mtl: *mut c_void, m: &mut Model, library:
     }
     let mut first: i32 = 1;
     let mut tex: i32 = 1;
-    let scale: f64 = model_scale(PlanRef::from_raw(m.options));
+    let scale: f64 = model_scale(m.options);
     let Some(w) = m.work.as_mut() else {
         return false;
     };
@@ -2702,7 +2805,7 @@ unsafe fn obj_pair(obj: *mut c_void, tmp: *mut u16, path: *mut u16, m: &mut Mode
     let mut backed: bool = false;
     let mut installed: bool = false;
     if (ok as i32) != 0
-        && (flag(m.options, c"replaceMaterial".as_ptr().cast_mut()) as i32) != 0
+        && m.options.flag(c"replaceMaterial")
         && GetFileAttributesW(name) != (-1i32 as u32)
     {
         wcscpy(previous, stage);
@@ -2733,7 +2836,7 @@ unsafe fn obj_pair(obj: *mut c_void, tmp: *mut u16, path: *mut u16, m: &mut Mode
 }
 
 unsafe fn write_scene(f: *mut c_void, m: &mut Model, path: *mut u16) -> bool {
-    if (archive_model(PlanRef::from_raw(m.options)) as i32) != 0 || m.cmd == USDZ_FILE {
+    if (archive_model(m.options) as i32) != 0 || m.cmd == USDZ_FILE {
         let base: *mut u16 = filename_part(path);
         let ext: *mut u16 = wcsrchr(base, 46u16);
         let mut name: [i8; 256] = [0; 256];
@@ -2781,21 +2884,51 @@ unsafe fn write_scene(f: *mut c_void, m: &mut Model, path: *mut u16) -> bool {
     return flat_model(f, m);
 }
 
+/// # Safety
+/// The caller grants access to the editor's live plan, supplies readable
+/// options or null and a terminated destination. Both can belong to the plan.
 #[no_mangle]
 pub unsafe extern "C" fn save_model(path: *mut u16, options: *mut Json) -> bool {
-    let Some(format) = model_format(unsafe { PlanRef::from_raw(options) }) else {
+    if !on_editor_thread() {
+        return false;
+    }
+    // SAFETY: detach names and options before borrowing the drawing.
+    let Some(path) = (unsafe { DrawingPath::from_native(path) }) else {
         return false;
     };
-    let mut out: FileOutput = FileOutput::default();
-    let f: *mut c_void = begin_output(&raw mut out, path);
+    let Some(options) = (unsafe { PlanRef::from_raw(options) }).duplicate() else {
+        return false;
+    };
+    unsafe { export_scene_file(&path, options.view()) }
+}
+
+/// # Safety
+/// Write the active scene on the editor thread with detached options.
+pub(crate) unsafe fn export_scene_file(filename: &DrawingPath, options: PlanRef) -> bool {
+    let Some(format) = model_format(options) else {
+        return false;
+    };
+    // SAFETY: only this synchronous export can use the current drawing.
+    let drawing = unsafe { PlanEdit::from_raw(plan()) };
+    with_model(drawing, options, format.command, |m| unsafe {
+        save_scene(filename, m)
+    })
+    .unwrap_or(false)
+}
+
+/// # Safety
+/// Model owns the current scene, and the host keeps its library live.
+unsafe fn save_scene(filename: &DrawingPath, m: &mut Model) -> bool {
+    let path = filename.as_ptr();
+    let mut out = FileOutput::default();
+    let f = begin_output(&mut out, path);
     if f.is_null() {
         return false;
     }
-    let mut m: Model = Model::new(options, format.command);
     m.work = Work::new();
     m.store = scratch_stream();
     if m.work.is_some() && !m.store.is_null() {
-        build_model(&mut m);
+        build_model(m);
     } else {
         m.fail = true;
     }
@@ -2803,17 +2936,15 @@ pub unsafe extern "C" fn save_model(path: *mut u16, options: *mut Json) -> bool 
     let ext: *mut u16 = wcsrchr(filename_part(path), 46u16);
     if !m.fail
         && m.cmd == OBJ_FILE
-        && !archive_model(PlanRef::from_raw(options))
+        && !archive_model(m.options)
         && !ext.is_null()
         && _wcsicmp(ext, wide_ptr!(".obj")) == 0
     {
-        ok = obj_pair(f, out.temp, path, &mut m);
+        ok = obj_pair(f, out.temp, path, m);
         free(out.temp as *mut c_void);
     } else {
-        ok = end_output(&raw mut out, !m.fail && write_scene(f, &mut m, path));
+        ok = end_output(&raw mut out, !m.fail && write_scene(f, m, path));
     }
-    // Closes the spool and frees the plan copy and material book.
-    std::mem::drop(m);
     return ok;
 }
 
@@ -2960,17 +3091,16 @@ unsafe extern "C" fn model_edit(h: *mut c_void, edits: *mut Json, user: *mut c_v
         ui.allow_accept(false);
         return;
     }
-    let Some(mut draft) = ui.draft(state.base.view()) else {
+    let Some(draft) = ui.draft(state.base.view()) else {
         return;
     };
     let mask = geometry_mask(draft.view());
     let bounds = match state.measured.get() {
         Some((prev, value)) if prev == mask => value,
         _ => {
-            let mut bounds = ModelBounds::default();
             // SAFETY: the live editor owns this scene. Settings and output
             // are private to this one synchronous measurement.
-            let valid = unsafe { model_bounds(draft.as_mut_ptr(), &mut bounds) };
+            let (bounds, valid) = unsafe { measure_model(draft.view()) };
             if !state.source.current() || !ui.active() {
                 return;
             }
@@ -3079,7 +3209,7 @@ unsafe fn choose_model_path(
             .as_ref()
             .is_some_and(|exe| unsafe { encode_dwg(exe, &path, &mut options) })
     } else {
-        unsafe { save_model(path.as_ptr(), options.as_mut_ptr()) }
+        unsafe { export_scene_file(&path, options.view()) }
     }
 }
 
@@ -3200,7 +3330,8 @@ mod tests {
 
     /// Feeds a triangle through the scene callback, as scene_build does.
     fn add_face(m: &mut Model, at: V3, rgb: u32, glass: bool) {
-        let ctx = m as *mut Model as *mut c_void;
+        let sink = ModelSink::new(m);
+        let ctx = sink.token();
         let (b, c) = (
             plus(at, point(12.0, 0.0, 0.0)),
             plus(at, point(0.0, 0.0, 12.0)),
@@ -3213,12 +3344,13 @@ mod tests {
                 model_face(ctx, at, b, c, rgb);
             }
         }
+        sink.finish();
     }
 
     /// A model that spools to a scratch file, or None when no temporary
     /// file can be made on this machine.
-    fn spooled_model() -> Option<Model> {
-        let mut m = Model::new(null_mut(), OBJ_FILE);
+    fn spooled_model() -> Option<Model<'static>> {
+        let mut m = Model::new(PlanRef::empty(), PlanEdit::missing(), OBJ_FILE);
         m.work = Some(work());
         // SAFETY: the stream is owned by the model, which closes it.
         m.store = scratch_stream();
@@ -3493,16 +3625,49 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_scene_callbacks_fail_without_borrowing_the_model_twice() {
+        let mut model = Model::new(PlanRef::empty(), PlanEdit::missing(), 0);
+        model.measuring = true;
+        let sink = ModelSink::new(&mut model);
+        sink.update(|_, _| sink.update(|_, _| panic!("overlapping scene borrows")));
+        sink.finish();
+        assert!(model.fail);
+        assert_eq!(model.bounds.triangles, 0);
+    }
+
+    #[test]
+    fn private_export_layers_never_change_the_active_plan() {
+        let mut drawing = json::Owned::from_bytes(
+            br#"{"layers3d":{"roof":false},"userLayers":[{"visible3d":false}]}"#,
+        )
+        .unwrap();
+        let before = drawing.view().stamp(0);
+        let mut opts = model_defaults(STL_FILE).unwrap();
+        opts.edit().set_flag(c"visibleOnly", false);
+        with_model(drawing.edit(), opts.view(), STL_FILE, |m| {
+            let view = m.drawing.view();
+            assert!(view.field(c"userLayers").at(0).flag(c"visible3d"));
+            assert!(!view.field(c"layers3d").has(c"roof"));
+            assert!(view.field(c"layers3d").flag(c"plumbing"));
+            m.drawing.set_text(c"extra", c"only the copy");
+        })
+        .unwrap();
+        assert_eq!(drawing.view().stamp(0), before);
+    }
+
+    #[test]
     fn measuring_counts_triangles_without_work_tables() {
-        let mut m = Model::new(null_mut(), 0);
+        let mut m = Model::new(PlanRef::empty(), PlanEdit::missing(), 0);
         m.measuring = true;
         add_face(&mut m, point(0.0, 0.0, 0.0), 0x00FF00, false);
         add_face(&mut m, point(100.0, 50.0, -20.0), 0x00FF00, true);
         // Degenerate triangles are skipped without failing the model.
-        let ctx = &raw mut m as *mut c_void;
+        let sink = ModelSink::new(&mut m);
+        let ctx = sink.token();
         let p = point(1.0, 1.0, 1.0);
         // SAFETY: ctx is the only pointer to the model during the call.
         unsafe { model_face(ctx, p, p, p, 0) };
+        sink.finish();
         assert!(!m.fail);
         assert_eq!(m.bounds.triangles, 2);
         assert_eq!(
@@ -3521,7 +3686,7 @@ mod tests {
 
     #[test]
     fn faces_without_work_tables_fail_instead_of_crashing() {
-        let mut m = Model::new(null_mut(), OBJ_FILE);
+        let mut m = Model::new(PlanRef::empty(), PlanEdit::missing(), OBJ_FILE);
         add_face(&mut m, point(0.0, 0.0, 0.0), 0x123456, false);
         assert!(m.fail);
         assert!(m.finishes.is_empty());
@@ -3529,15 +3694,16 @@ mod tests {
 
     #[test]
     fn finishes_are_found_again_by_colour_and_glass() {
-        let mut m = Model::new(null_mut(), OBJ_FILE);
+        let mut m = Model::new(PlanRef::empty(), PlanEdit::missing(), OBJ_FILE);
         m.work = Some(work());
+        let mut book = SceneBook::default();
         // SAFETY: plain colours never reach the material book or the spool.
         unsafe {
-            assert_eq!(finish_index(&mut m, 0x102030, -1, false), 0);
-            assert_eq!(finish_index(&mut m, 0x102030, -1, true), 1);
-            assert_eq!(finish_index(&mut m, 0x405060, -1, false), 2);
-            assert_eq!(finish_index(&mut m, 0x102030, -1, false), 0);
-            assert_eq!(finish_index(&mut m, 0x102030, -1, true), 1);
+            assert_eq!(finish_index(&mut m, &mut book, 0x102030, -1, false), 0);
+            assert_eq!(finish_index(&mut m, &mut book, 0x102030, -1, true), 1);
+            assert_eq!(finish_index(&mut m, &mut book, 0x405060, -1, false), 2);
+            assert_eq!(finish_index(&mut m, &mut book, 0x102030, -1, false), 0);
+            assert_eq!(finish_index(&mut m, &mut book, 0x102030, -1, true), 1);
         }
         assert_eq!(m.finishes.len(), 3);
         assert_eq!(m.finishes[1].opacity, 0.28);

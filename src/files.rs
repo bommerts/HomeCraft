@@ -1093,12 +1093,14 @@ pub unsafe extern "C" fn export_file(command: i32) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn write_export(path: *mut u16, command: i32) -> bool {
-    let model = model_options(command);
-    if !model.is_null() {
-        setbool(model, key(c"zip"), false);
-        let result = save_model(path, model);
-        crate::drop(model);
-        return result;
+    if let Some(mut model) = model_defaults(command) {
+        let Some(target) = (unsafe { DrawingPath::from_native(path) }) else {
+            return false;
+        };
+        model.edit().set_flag(c"zip", false);
+        // SAFETY: native export lends the active drawing. The path and
+        // settings are private copies with no references into it.
+        return unsafe { export_scene_file(&target, model.view()) };
     }
     let mut out = FileOutput::default();
     let stream = begin_output(&mut out, path);

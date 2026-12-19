@@ -496,7 +496,7 @@ pub(crate) unsafe fn encode_dwg(
         // SAFETY: settings are detached from the active drawing, and the
         // source path is private to this conversion.
         if options.view().flag(c"model") {
-            unsafe { save_model(source.as_ptr(), options.as_mut_ptr()) }
+            unsafe { export_scene_file(source, options.view()) }
         } else {
             unsafe { write_dxf_file(source, options.view()) }
         }
