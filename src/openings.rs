@@ -1,4 +1,5 @@
 use crate::*;
+use std::ffi::CStr;
 /* The document stores a mulled unit as one cut in the wall. Material keys
 continue to address each of its components independently. */
 
@@ -82,13 +83,12 @@ unsafe fn layout_unit(o: *mut Json) {
     );
 }
 
-#[repr(C)]
 #[derive(Copy, Clone)]
 struct OpeningType {
-    pub key: *mut i8,
-    pub label: *mut i8,
-    pub style: *mut i8,
-    pub families: *mut i8,
+    pub key: &'static CStr,
+    pub label: &'static CStr,
+    pub style: &'static CStr,
+    pub families: &'static CStr,
     pub width: f64,
     pub height: f64,
     pub sill: f64,
@@ -110,222 +110,197 @@ const NICHE_TYPE: i32 = 13;
 const BAY_TYPE: i32 = 14;
 const BOX_TYPE: i32 = 15;
 const BOW_TYPE: i32 = 16;
-const types: &[OpeningType; 17] = &[
+const OPENING_TYPES: &[OpeningType; 17] = &[
     OpeningType {
-        key: c"door-interior".as_ptr().cast_mut(),
-        label: c"Interior Door".as_ptr().cast_mut(),
-        style: c"hinged".as_ptr().cast_mut(),
-        families: c"hinged|double".as_ptr().cast_mut(),
+        key: c"door-interior",
+        label: c"Interior Door",
+        style: c"hinged",
+        families: c"hinged|double",
         width: 32.0f64,
         height: 80.0f64,
         sill: 0.0f64,
     },
     OpeningType {
-        key: c"door-exterior".as_ptr().cast_mut(),
-        label: c"Exterior Door".as_ptr().cast_mut(),
-        style: c"door-half-lite".as_ptr().cast_mut(),
-        families: c"hinged|double|entry".as_ptr().cast_mut(),
+        key: c"door-exterior",
+        label: c"Exterior Door",
+        style: c"door-half-lite",
+        families: c"hinged|double|entry",
         width: 36.0f64,
         height: 80.0f64,
         sill: 0.0f64,
     },
     OpeningType {
-        key: c"doorway".as_ptr().cast_mut(),
-        label: c"Doorway".as_ptr().cast_mut(),
-        style: c"cased-opening".as_ptr().cast_mut(),
-        families: c"cased|wrapped".as_ptr().cast_mut(),
+        key: c"doorway",
+        label: c"Doorway",
+        style: c"cased-opening",
+        families: c"cased|wrapped",
         width: 36.0f64,
         height: 80.0f64,
         sill: 0.0f64,
     },
     OpeningType {
-        key: c"sliding-interior".as_ptr().cast_mut(),
-        label: c"Interior Sliding Door".as_ptr().cast_mut(),
-        style: c"door-bypass".as_ptr().cast_mut(),
-        families: c"bypass|sliding".as_ptr().cast_mut(),
+        key: c"sliding-interior",
+        label: c"Interior Sliding Door",
+        style: c"door-bypass",
+        families: c"bypass|sliding",
         width: 60.0f64,
         height: 80.0f64,
         sill: 0.0f64,
     },
     OpeningType {
-        key: c"sliding-exterior".as_ptr().cast_mut(),
-        label: c"Exterior Sliding Door".as_ptr().cast_mut(),
-        style: c"door-sliding-2".as_ptr().cast_mut(),
-        families: c"sliding|bypass".as_ptr().cast_mut(),
+        key: c"sliding-exterior",
+        label: c"Exterior Sliding Door",
+        style: c"door-sliding-2",
+        families: c"sliding|bypass",
         width: 72.0f64,
         height: 80.0f64,
         sill: 0.0f64,
     },
     OpeningType {
-        key: c"pocket".as_ptr().cast_mut(),
-        label: c"Pocket Door".as_ptr().cast_mut(),
-        style: c"door-pocket".as_ptr().cast_mut(),
-        families: c"pocket".as_ptr().cast_mut(),
+        key: c"pocket",
+        label: c"Pocket Door",
+        style: c"door-pocket",
+        families: c"pocket",
         width: 32.0f64,
         height: 80.0f64,
         sill: 0.0f64,
     },
     OpeningType {
-        key: c"bifold".as_ptr().cast_mut(),
-        label: c"Bifold Door".as_ptr().cast_mut(),
-        style: c"door-bifold-2".as_ptr().cast_mut(),
-        families: c"bifold".as_ptr().cast_mut(),
+        key: c"bifold",
+        label: c"Bifold Door",
+        style: c"door-bifold-2",
+        families: c"bifold",
         width: 30.0f64,
         height: 80.0f64,
         sill: 0.0f64,
     },
     OpeningType {
-        key: c"garage".as_ptr().cast_mut(),
-        label: c"Garage Door".as_ptr().cast_mut(),
-        style: c"door-garage-16".as_ptr().cast_mut(),
-        families: c"garage".as_ptr().cast_mut(),
+        key: c"garage",
+        label: c"Garage Door",
+        style: c"door-garage-16",
+        families: c"garage",
         width: 192.0f64,
         height: 84.0f64,
         sill: 0.0f64,
     },
     OpeningType {
-        key: c"fixed".as_ptr().cast_mut(),
-        label: c"Fixed Door".as_ptr().cast_mut(),
-        style: c"door-fixed".as_ptr().cast_mut(),
-        families: c"fixed-door".as_ptr().cast_mut(),
+        key: c"fixed",
+        label: c"Fixed Door",
+        style: c"door-fixed",
+        families: c"fixed-door",
         width: 14.0f64,
         height: 80.0f64,
         sill: 0.0f64,
     },
     OpeningType {
-        key: c"barn".as_ptr().cast_mut(),
-        label: c"Barn Door".as_ptr().cast_mut(),
-        style: c"door-barn".as_ptr().cast_mut(),
-        families: c"barn".as_ptr().cast_mut(),
+        key: c"barn",
+        label: c"Barn Door",
+        style: c"door-barn",
+        families: c"barn",
         width: 36.0f64,
         height: 84.0f64,
         sill: 0.0f64,
     },
     OpeningType {
-        key: c"shower".as_ptr().cast_mut(),
-        label: c"Shower Door".as_ptr().cast_mut(),
-        style: c"door-shower".as_ptr().cast_mut(),
-        families: c"shower".as_ptr().cast_mut(),
+        key: c"shower",
+        label: c"Shower Door",
+        style: c"door-shower",
+        families: c"shower",
         width: 30.0f64,
         height: 76.0f64,
         sill: 0.0f64,
     },
     OpeningType {
-        key: c"window".as_ptr().cast_mut(),
-        label: c"Window".as_ptr().cast_mut(),
-        style: c"double-hung".as_ptr().cast_mut(),
+        key: c"window",
+        label: c"Window",
+        style: c"double-hung",
         families:
-            c"double-hung|single-hung|win-fixed|casement|awning|hopper|win-sliding|shaped|garden"
-                .as_ptr()
-                .cast_mut(),
+            c"double-hung|single-hung|win-fixed|casement|awning|hopper|win-sliding|shaped|garden",
         width: 36.0f64,
         height: 48.0f64,
         sill: 32.0f64,
     },
     OpeningType {
-        key: c"pass-through".as_ptr().cast_mut(),
-        label: c"Pass-Through".as_ptr().cast_mut(),
-        style: c"opening-pass-through".as_ptr().cast_mut(),
-        families: c"pass-through".as_ptr().cast_mut(),
+        key: c"pass-through",
+        label: c"Pass-Through",
+        style: c"opening-pass-through",
+        families: c"pass-through",
         width: 48.0f64,
         height: 40.0f64,
         sill: 36.0f64,
     },
     OpeningType {
-        key: c"niche".as_ptr().cast_mut(),
-        label: c"Wall Niche".as_ptr().cast_mut(),
-        style: c"window-niche".as_ptr().cast_mut(),
-        families: c"niche".as_ptr().cast_mut(),
+        key: c"niche",
+        label: c"Wall Niche",
+        style: c"window-niche",
+        families: c"niche",
         width: 24.0f64,
         height: 36.0f64,
         sill: 40.0f64,
     },
     OpeningType {
-        key: c"bay".as_ptr().cast_mut(),
-        label: c"Bay Window".as_ptr().cast_mut(),
-        style: c"window-bay".as_ptr().cast_mut(),
-        families: c"bay".as_ptr().cast_mut(),
+        key: c"bay",
+        label: c"Bay Window",
+        style: c"window-bay",
+        families: c"bay",
         width: 72.0f64,
         height: 54.0f64,
         sill: 20.0f64,
     },
     OpeningType {
-        key: c"box".as_ptr().cast_mut(),
-        label: c"Box Window".as_ptr().cast_mut(),
-        style: c"window-box".as_ptr().cast_mut(),
-        families: c"box".as_ptr().cast_mut(),
+        key: c"box",
+        label: c"Box Window",
+        style: c"window-box",
+        families: c"box",
         width: 50.0f64,
         height: 48.0f64,
         sill: 24.0f64,
     },
     OpeningType {
-        key: c"bow".as_ptr().cast_mut(),
-        label: c"Bow Window".as_ptr().cast_mut(),
-        style: c"window-bow".as_ptr().cast_mut(),
-        families: c"bow".as_ptr().cast_mut(),
+        key: c"bow",
+        label: c"Bow Window",
+        style: c"window-bow",
+        families: c"bow",
         width: 96.0f64,
         height: 54.0f64,
         sill: 20.0f64,
     },
 ];
-unsafe fn listed(mut choices: *mut i8, name: *mut i8) -> bool {
-    if (*name) == 0 {
-        return false;
-    }
-    while (*choices) != 0 {
-        let n: usize = strcspn(choices, c"|".as_ptr().cast_mut());
-        if strncmp(choices, name, n) == 0 && (*name.offset(n as isize)) == 0 {
-            return true;
-        }
-        {
-            let place = &raw mut choices;
-            *place = (*place).offset(n as isize);
-            *place
-        };
-        if (*choices) != 0 {
-            choices = choices.add(1);
-        }
-    }
-    return false;
-}
-
-unsafe fn family_type(style: *mut Json, exterior: bool) -> i32 {
-    let family: *mut i8 = text(style, c"family".as_ptr().cast_mut());
-    if listed(c"hinged|double|entry".as_ptr().cast_mut(), family) {
-        return if (exterior as i32) != 0 {
-            EXT_DOOR
-        } else {
-            INT_DOOR
-        };
-    }
-    if listed(c"sliding|bypass".as_ptr().cast_mut(), family) {
-        return if (exterior as i32) != 0 {
-            EXT_SLIDER
-        } else {
-            INT_SLIDER
-        };
-    }
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[OpeningType; 17]>() / size_of::<OpeningType>()) as i32)) {
-            if listed(types[i as usize].families, family) {
-                return i;
+fn family_type(style: PlanRef<'_>, exterior: bool) -> i32 {
+    let family = style.text(c"family");
+    match family.to_bytes() {
+        b"hinged" | b"double" | b"entry" => {
+            if exterior {
+                EXT_DOOR
+            } else {
+                INT_DOOR
             }
-            i += 1;
         }
+        b"sliding" | b"bypass" => {
+            if exterior {
+                EXT_SLIDER
+            } else {
+                INT_SLIDER
+            }
+        }
+        _ => OPENING_TYPES
+            .iter()
+            .position(|ty| choice_listed(ty.families, family))
+            .map_or(WIN_TYPE, |index| index as i32),
     }
-    return WIN_TYPE;
 }
 
-unsafe fn stored_type(p: *mut Json, type_: i32) -> *mut Json {
-    return get(
-        get(settings(p), c"openingDefaults".as_ptr().cast_mut()),
-        types[type_ as usize].key,
-    );
+fn stored_type(plan: PlanRef<'_>, index: i32) -> PlanRef<'_> {
+    let Some(ty) = OPENING_TYPES.get(index as usize) else {
+        return PlanRef::empty();
+    };
+    plan.settings().field(c"openingDefaults").field(ty.key)
 }
 
 unsafe fn check_choices(o: *mut Json, key: *mut i8, values: *mut i8) {
-    if !get(o, key).is_null() && !listed(values, text(o, key)) {
+    if !get(o, key).is_null()
+        && !choice_listed(CStr::from_ptr(values), CStr::from_ptr(text(o, key)))
+    {
         unset(o, key);
     }
 }
@@ -546,11 +521,9 @@ unsafe fn validate_options(o: *mut Json) {
     }
     let arch: *mut Json = get(o, c"arch".as_ptr().cast_mut());
     if !arch.is_null()
-        && !listed(
-            c"none|round|elliptical|segment|gothic|tudor"
-                .as_ptr()
-                .cast_mut(),
-            text(arch, c"type".as_ptr().cast_mut()),
+        && !choice_listed(
+            c"none|round|elliptical|segment|gothic|tudor",
+            PlanRef::from_raw(arch).text(c"type"),
         )
     {
         unset(o, c"arch".as_ptr().cast_mut());
@@ -693,20 +666,11 @@ pub unsafe extern "C" fn normalize_openings(p: *mut Json, loading: bool) {
         while i >= 0 {
             {
                 let d: *mut Json = at(all, i);
-                let mut known: bool = false;
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while (j
-                        < ((size_of::<[OpeningType; 17]>() / size_of::<OpeningType>()) as i32))
-                    {
-                        if strcmp(types[j as usize].key, (*d).key) == 0 {
-                            known = true;
-                            break 'cycle2;
-                        }
-                        j += 1;
-                    }
-                }
-                if !known || (*d).kind != OBJECT {
+                let entry = PlanRef::from_raw(d);
+                let known = entry
+                    .key()
+                    .is_some_and(|key| OPENING_TYPES.iter().any(|ty| ty.key == key));
+                if !known || entry.kind() != OBJECT {
                     remove_at(all, i);
                 } else {
                     validate_options(d);
@@ -801,9 +765,9 @@ pub unsafe extern "C" fn normalize_openings(p: *mut Json, loading: bool) {
                         while k >= 0 {
                             {
                                 let part: *mut Json = at(parts, k);
-                                if !listed(
-                                    c"door|window|opening".as_ptr().cast_mut(),
-                                    text(part, c"kind".as_ptr().cast_mut()),
+                                if !choice_listed(
+                                    c"door|window|opening",
+                                    PlanRef::from_raw(part).text(c"kind"),
                                 ) || num(part, c"width".as_ptr().cast_mut()) <= 0.0f64
                                     || num(part, c"height".as_ptr().cast_mut()) <= 0.0f64
                                     || num(part, c"sill".as_ptr().cast_mut()) < 0.0f64
@@ -882,7 +846,7 @@ pub unsafe extern "C" fn resolve_opening(
     o: *mut Json,
 ) -> *mut Json {
     let type_: i32 = family_type(
-        style,
+        PlanRef::from_raw(style),
         is(
             o,
             c"location".as_ptr().cast_mut(),
@@ -895,12 +859,16 @@ pub unsafe extern "C" fn resolve_opening(
     } else {
         node(OBJECT)
     };
-    let stored: *mut Json = stored_type(p, type_);
+    let stored: *mut Json = stored_type(PlanRef::from_raw(p), type_).as_ptr().cast_mut();
     let family: *mut i8 = text(style, c"family".as_ptr().cast_mut());
     let width: f64 = num(o, c"width".as_ptr().cast_mut());
     let height: f64 = num(o, c"height".as_ptr().cast_mut());
     setstr(r, c"family".as_ptr().cast_mut(), family);
-    setstr(r, c"key".as_ptr().cast_mut(), types[type_ as usize].key);
+    setstr(
+        r,
+        c"key".as_ptr().cast_mut(),
+        OPENING_TYPES[type_ as usize].key.as_ptr().cast_mut(),
+    );
     {
         let mut i: i32 = 0;
         'cycle1: while (i < ((size_of::<[*mut i8; 40]>() / size_of::<*mut i8>()) as i32)) {
@@ -952,7 +920,7 @@ pub unsafe extern "C" fn resolve_opening(
         );
     }
     let pair: bool = strcmp(family, c"double".as_ptr().cast_mut()) == 0
-        || ((listed(c"hinged|pocket".as_ptr().cast_mut(), family) as i32) != 0
+        || ((choice_listed(c"hinged|pocket", CStr::from_ptr(family)) as i32) != 0
             && ((is(
                 r,
                 c"doorPanels".as_ptr().cast_mut(),
@@ -1052,7 +1020,7 @@ pub unsafe extern "C" fn resolve_opening(
     ) {
         rise = fmin(rise, width / 2.0f64);
     }
-    if    (is(r, c"arch".as_ptr().cast_mut(), c"none".as_ptr().cast_mut()) as i32) != 0  ||  (*text(r, c"arch".as_ptr().cast_mut())) == 0   || !listed(c"hinged|double|entry|fixed-door|win-fixed|single-hung|double-hung|casement|awning|cased|wrapped|pass-through|niche".as_ptr().cast_mut(), family)  {
+    if    (is(r, c"arch".as_ptr().cast_mut(), c"none".as_ptr().cast_mut()) as i32) != 0  ||  (*text(r, c"arch".as_ptr().cast_mut())) == 0   || !choice_listed(c"hinged|double|entry|fixed-door|win-fixed|single-hung|double-hung|casement|awning|cased|wrapped|pass-through|niche", CStr::from_ptr(family))  {
 rise = 0.0f64;
 }
     rise = fmin(rise, height - 1.0f64);
@@ -1067,151 +1035,136 @@ rise = 0.0f64;
 
 /* Return only constants or pointers owned by the plan or library. */
 
+fn opening_slot(slot: &CStr) -> Option<(i32, &CStr)> {
+    let tail = slot.to_bytes_with_nul().strip_prefix(b"c")?;
+    let colon = tail.iter().position(|&b| b == b':')?;
+    if colon == 0 {
+        return None;
+    }
+    // The file format allows at most 200 parts. Check as we go, including
+    // for arbitrarily long decimal inputs and leading zeroes.
+    let mut index = 0;
+    for &digit in &tail[..colon] {
+        if !digit.is_ascii_digit() {
+            return None;
+        }
+        index = index * 10 + i32::from(digit - b'0');
+        if index >= 200 {
+            return None;
+        }
+    }
+    Some((index, CStr::from_bytes_with_nul(&tail[colon + 1..]).ok()?))
+}
+
+fn opening_trim(
+    style: PlanRef<'_>,
+    item: PlanRef<'_>,
+    plan: PlanRef<'_>,
+    slot: &CStr,
+) -> &'static CStr {
+    let kind = family_type(style, item.is(c"location", c"exterior"));
+    let defaults = stored_type(plan, kind);
+    let selected = [item, defaults, style.field(c"resolved")]
+        .into_iter()
+        .find(|source| !source.field(slot).is_null())
+        .map_or(c"", |source| source.text(slot));
+    if slot == c"glass" {
+        let source = if item.field(c"opaqueGlass").is_null() {
+            defaults
+        } else {
+            item
+        };
+        return match selected.to_bytes() {
+            _ if source.is(c"opaqueGlass", c"opaque") => c"glass-opaque",
+            b"frosted" => c"glass-frosted",
+            b"tinted" => c"glass-tinted",
+            _ => c"glass-clear",
+        };
+    }
+    match selected.to_bytes() {
+        b"black" => c"metal-black",
+        b"brass" => c"metal-brass",
+        b"chrome" => c"metal-chrome",
+        b"bronze" => c"metal-bronze",
+        b"stainless" => c"metal-stainless",
+        b"galvanized" => c"metal-galvanized",
+        _ => c"metal-brushed",
+    }
+}
+
+impl<'a> SurfaceLookup<'a> {
+    pub(crate) fn opening(self, owner: PlanRef<'a>, slot: &CStr) -> &'a CStr {
+        let unit = owner.field(c"mulled");
+        let (item, slot) =
+            if let Some((index, part)) = opening_slot(slot).filter(|_| !unit.is_null()) {
+                (unit.field(c"components").at(index), part)
+            } else {
+                (owner, slot)
+            };
+        let style = catalog_definition(self.library, item);
+        let material = style.field(c"mats").text(slot);
+        let window = item.is(c"kind", c"window")
+            && !matches!(style.text(c"family").to_bytes(), b"pass-through" | b"niche");
+        let base = match slot.to_bytes() {
+            _ if !material.is_empty() => material,
+            b"leaf" if item.is(c"kind", c"door") => c"door-white",
+            b"leaf" => c"window-frame-white",
+            b"frame" if window => c"window-frame-white",
+            b"frame" | b"casing" | b"skirt" => c"trim-white",
+            b"lining" => c"paint-white",
+            b"shutter" => c"shutter-paint",
+            b"roof" => c"roof-shingle-charcoal",
+            b"glass" | b"hardware" => opening_trim(style, item, self.plan, slot),
+            _ => return c"",
+        };
+        // Older plans key a component's overrides by the original material.
+        let old = self.override_for(item, base);
+        if old.is_empty() {
+            base
+        } else {
+            old
+        }
+    }
+}
+
+/// # Safety
+/// The trees are live and slot is null or terminated. The result borrows
+/// from the plan or library, never from the input slot.
 #[no_mangle]
 pub unsafe extern "C" fn opening_material(
     lib: Library,
     p: *mut Json,
-    mut o: *mut Json,
-    mut slot: *mut i8,
+    o: *mut Json,
+    slot: *mut i8,
 ) -> *mut i8 {
-    if ((*slot.offset(0isize) as i32) == 99
-        && (*slot.offset(1isize) as i32) >= 48
-        && (*slot.offset(1isize) as i32) <= 57
-        && !get(o, c"mulled".as_ptr().cast_mut()).is_null())
-    {
-        let mut end: *mut i8 = null_mut::<i8>();
-        let j: i32 = strtol(slot.offset(1isize), &raw mut end, 10);
-        if ((*end as i32) == 58 && j >= 0 && j < 200) {
-            o = at(property(o, c"mulled.components".as_ptr().cast_mut()), j);
-            slot = end.offset(1isize);
-        }
+    if slot.is_null() {
+        return c"".as_ptr().cast_mut();
     }
-    let style: *mut Json = definition(lib, o);
-    let mut base: *mut i8 = text(get(style, c"mats".as_ptr().cast_mut()), slot);
-    if (*base) == 0 {
-        let window: bool = (is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"window".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            && !is(
-                style,
-                c"family".as_ptr().cast_mut(),
-                c"pass-through".as_ptr().cast_mut(),
-            )
-            && !is(
-                style,
-                c"family".as_ptr().cast_mut(),
-                c"niche".as_ptr().cast_mut(),
-            );
-        if strcmp(slot, c"leaf".as_ptr().cast_mut()) == 0 {
-            base = if (is(o, c"kind".as_ptr().cast_mut(), c"door".as_ptr().cast_mut()) as i32) != 0
-            {
-                c"door-white".as_ptr().cast_mut()
-            } else {
-                c"window-frame-white".as_ptr().cast_mut()
-            };
-        } else if strcmp(slot, c"frame".as_ptr().cast_mut()) == 0 {
-            base = if (window as i32) != 0 {
-                c"window-frame-white".as_ptr().cast_mut()
-            } else {
-                c"trim-white".as_ptr().cast_mut()
-            };
-        } else if strcmp(slot, c"casing".as_ptr().cast_mut()) == 0
-            || strcmp(slot, c"skirt".as_ptr().cast_mut()) == 0
-        {
-            base = c"trim-white".as_ptr().cast_mut();
-        } else if strcmp(slot, c"lining".as_ptr().cast_mut()) == 0 {
-            base = c"paint-white".as_ptr().cast_mut();
-        } else if strcmp(slot, c"shutter".as_ptr().cast_mut()) == 0 {
-            base = c"shutter-paint".as_ptr().cast_mut();
-        } else if strcmp(slot, c"roof".as_ptr().cast_mut()) == 0 {
-            base = c"roof-shingle-charcoal".as_ptr().cast_mut();
-        } else if strcmp(slot, c"glass".as_ptr().cast_mut()) == 0
-            || strcmp(slot, c"hardware".as_ptr().cast_mut()) == 0
-        {
-            let defaults: *mut Json = stored_type(
-                p,
-                family_type(
-                    style,
-                    is(
-                        o,
-                        c"location".as_ptr().cast_mut(),
-                        c"exterior".as_ptr().cast_mut(),
-                    ),
-                ),
-            );
-            let type_: *mut i8 = text(
-                if !get(o, slot).is_null() {
-                    o
-                } else {
-                    (if !get(defaults, slot).is_null() {
-                        defaults
-                    } else {
-                        get(style, c"resolved".as_ptr().cast_mut())
-                    })
-                },
-                slot,
-            );
-            if strcmp(slot, c"glass".as_ptr().cast_mut()) == 0 {
-                let opaque: bool = is(
-                    if !get(o, c"opaqueGlass".as_ptr().cast_mut()).is_null() {
-                        o
-                    } else {
-                        defaults
-                    },
-                    c"opaqueGlass".as_ptr().cast_mut(),
-                    c"opaque".as_ptr().cast_mut(),
-                );
-                base = if (opaque as i32) != 0 {
-                    c"glass-opaque".as_ptr().cast_mut()
-                } else {
-                    (if strcmp(type_, c"frosted".as_ptr().cast_mut()) == 0 {
-                        c"glass-frosted".as_ptr().cast_mut()
-                    } else {
-                        (if strcmp(type_, c"tinted".as_ptr().cast_mut()) == 0 {
-                            c"glass-tinted".as_ptr().cast_mut()
-                        } else {
-                            c"glass-clear".as_ptr().cast_mut()
-                        })
-                    })
-                };
-            } else {
-                base = if strcmp(type_, c"black".as_ptr().cast_mut()) == 0 {
-                    c"metal-black".as_ptr().cast_mut()
-                } else {
-                    (if strcmp(type_, c"brass".as_ptr().cast_mut()) == 0 {
-                        c"metal-brass".as_ptr().cast_mut()
-                    } else {
-                        (if strcmp(type_, c"chrome".as_ptr().cast_mut()) == 0 {
-                            c"metal-chrome".as_ptr().cast_mut()
-                        } else {
-                            (if strcmp(type_, c"bronze".as_ptr().cast_mut()) == 0 {
-                                c"metal-bronze".as_ptr().cast_mut()
-                            } else {
-                                (if strcmp(type_, c"stainless".as_ptr().cast_mut()) == 0 {
-                                    c"metal-stainless".as_ptr().cast_mut()
-                                } else {
-                                    (if strcmp(type_, c"galvanized".as_ptr().cast_mut()) == 0 {
-                                        c"metal-galvanized".as_ptr().cast_mut()
-                                    } else {
-                                        c"metal-brushed".as_ptr().cast_mut()
-                                    })
-                                })
-                            })
-                        })
-                    })
-                };
-            }
-        }
+    // SAFETY: no edits or callbacks occur during this lookup.
+    unsafe { SurfaceLookup::read(lib, p).opening(PlanRef::from_raw(o), CStr::from_ptr(slot)) }
+        .as_ptr()
+        .cast_mut()
+}
+
+#[test]
+fn opening_component_names_have_checked_indices() {
+    assert_eq!(opening_slot(c"c0:frame"), Some((0, c"frame")));
+    assert_eq!(
+        opening_slot(c"c000199:paint:red"),
+        Some((199, c"paint:red"))
+    );
+    for invalid in [
+        c"",
+        c"c",
+        c"c:frame",
+        c"c+1:frame",
+        c"c1a:glass",
+        c"c2",
+        c"c200:frame",
+        c"c123456789012345678901234567890:glass",
+    ] {
+        assert_eq!(opening_slot(invalid), None);
     }
-    let old: *mut i8 = if (*base as i32) != 0 {
-        surface_override(p, o, base)
-    } else {
-        c"".as_ptr().cast_mut()
-    };
-    return if (*old as i32) != 0 { old } else { base };
 }
 
 #[no_mangle]
@@ -1569,7 +1522,7 @@ unsafe fn room_rank(lib: Library, p: *mut Json, faces: *mut Faces, index: i32) -
         return 0;
     }
     let kind: *mut i8 = room_kind(lib, p, (*(*faces).room.offset(index as isize)).tag);
-    return if (listed(c"interior|attic|open-below".as_ptr().cast_mut(), kind) as i32) != 0 {
+    return if (choice_listed(c"interior|attic|open-below", CStr::from_ptr(kind)) as i32) != 0 {
         2
     } else {
         1
@@ -1641,7 +1594,7 @@ pub unsafe extern "C" fn opening_side(
     };
 }
 
-unsafe fn placement_type(tool: i32, variant: i32, style: *mut Json, exterior: bool) -> i32 {
+fn placement_type(tool: i32, variant: i32, style: PlanRef<'_>, exterior: bool) -> i32 {
     if !style.is_null() {
         return family_type(style, exterior);
     }
@@ -1699,15 +1652,17 @@ unsafe fn opening_draft(
             &raw mut exterior,
         );
     }
-    let type_: i32 = placement_type(tool, variant, style, exterior);
-    let t = &types[type_ as usize];
-    let custom: *mut Json = stored_type(plan(), type_);
+    let type_: i32 = placement_type(tool, variant, PlanRef::from_raw(style), exterior);
+    let t = &OPENING_TYPES[type_ as usize];
+    let custom: *mut Json = stored_type(PlanRef::from_raw(plan()), type_)
+        .as_ptr()
+        .cast_mut();
     let styles: *mut Json = get(scene_library().data, c"styles".as_ptr().cast_mut());
     let mut preset: *mut Json = find_id(styles, text(custom, c"style".as_ptr().cast_mut()));
-    if preset.is_null() || !listed(t.families, text(preset, c"family".as_ptr().cast_mut())) {
-        preset = find_id(styles, t.style);
+    if preset.is_null() || !choice_listed(t.families, PlanRef::from_raw(preset).text(c"family")) {
+        preset = find_id(styles, t.style.as_ptr().cast_mut());
     }
-    if   style .is_null() || ( get(options, c"library".as_ptr().cast_mut()) .is_null() &&  (listed(c"door-pocket|door-bifold-2|door-fixed|door-barn|door-shower|window-box|opening-pass-through|window-niche".as_ptr().cast_mut(), id(style)) as i32) != 0 )  {
+    if   style .is_null() || ( get(options, c"library".as_ptr().cast_mut()) .is_null() &&  (choice_listed(c"door-pocket|door-bifold-2|door-fixed|door-barn|door-shower|window-box|opening-pass-through|window-niche", PlanRef::from_raw(style).id()) as i32) != 0 )  {
 style = preset;
 }
     if style.is_null() {
@@ -1992,11 +1947,9 @@ unsafe fn opening_host(pos: V, reach: f64, unlocked: bool) -> *mut Json {
             {
                 let w: *mut Json = at(walls, i);
                 if !here(w)
-                    || (listed(
-                        c"divider|deck-railing|railing|slab-footing"
-                            .as_ptr()
-                            .cast_mut(),
-                        text(w, c"kind".as_ptr().cast_mut()),
+                    || (choice_listed(
+                        c"divider|deck-railing|railing|slab-footing",
+                        PlanRef::from_raw(w).text(c"kind"),
                     ) as i32)
                         != 0
                     || !object_visible(plan(), w, c"walls".as_ptr().cast_mut(), false)
@@ -2304,12 +2257,9 @@ pub unsafe extern "C" fn place_candidate(c: OpeningPlacement) -> bool {
 unsafe fn swinging_door(o: *mut Json) -> bool {
     return (is(o, c"kind".as_ptr().cast_mut(), c"door".as_ptr().cast_mut()) as i32) != 0
         && get(o, c"mulled".as_ptr().cast_mut()).is_null()
-        && (listed(
-            c"hinged|double|entry|shower".as_ptr().cast_mut(),
-            text(
-                definition(scene_library(), o),
-                c"family".as_ptr().cast_mut(),
-            ),
+        && (choice_listed(
+            c"hinged|double|entry|shower",
+            PlanRef::from_raw(definition(scene_library(), o)).text(c"family"),
         ) as i32)
             != 0;
 }
@@ -2438,12 +2388,7 @@ pub unsafe extern "C" fn bay_profile(o: *mut Json, r: *mut Json, points: *mut V)
         48.0f64,
     );
     let bow: bool = is(r, c"family".as_ptr().cast_mut(), c"bow".as_ptr().cast_mut());
-    if !bow
-        && !listed(
-            c"bay|box|garden".as_ptr().cast_mut(),
-            text(r, c"family".as_ptr().cast_mut()),
-        )
-    {
+    if !bow && !choice_listed(c"bay|box|garden", PlanRef::from_raw(r).text(c"family")) {
         return 0;
     }
     let n: i32 = if (bow as i32) != 0 {
@@ -2609,8 +2554,8 @@ pub unsafe extern "C" fn opening_panels(
     let shower: bool = strcmp(family, c"shower".as_ptr().cast_mut()) == 0;
     let entry: bool = strcmp(family, c"entry".as_ptr().cast_mut()) == 0;
     let fixed: bool = strcmp(family, c"fixed-door".as_ptr().cast_mut()) == 0;
-    let swing: bool = listed(c"hinged|double|entry|shower".as_ptr().cast_mut(), family);
-    let sash: bool = listed(c"single-hung|double-hung".as_ptr().cast_mut(), family);
+    let swing: bool = choice_listed(c"hinged|double|entry|shower", CStr::from_ptr(family));
+    let sash: bool = choice_listed(c"single-hung|double-hung", CStr::from_ptr(family));
     if !swing
         && !fold
         && !garage
@@ -2622,7 +2567,7 @@ pub unsafe extern "C" fn opening_panels(
         && !barn
         && !casement
         && !fixed
-        && !listed(c"awning|hopper".as_ptr().cast_mut(), family)
+        && !choice_listed(c"awning|hopper", CStr::from_ptr(family))
     {
         return 0;
     }
@@ -3122,22 +3067,18 @@ pub unsafe extern "C" fn flip_opening(o: *mut Json, key: *mut i8, doors_only: bo
 unsafe fn open_leaf(o: *mut Json) {
     let r: *mut Json = opening_details(o);
     let f: *mut i8 = text(r, c"family".as_ptr().cast_mut());
-    let swings: bool = listed(
-        c"hinged|double|entry|shower|bifold|casement|awning|hopper"
-            .as_ptr()
-            .cast_mut(),
-        f,
+    let swings: bool = choice_listed(
+        c"hinged|double|entry|shower|bifold|casement|awning|hopper",
+        CStr::from_ptr(f),
     );
-    let bay: bool = listed(c"bay|box|bow".as_ptr().cast_mut(), f);
+    let bay: bool = choice_listed(c"bay|box|bow", CStr::from_ptr(f));
     if ((swings as i32) != 0 || (bay as i32) != 0)
         && num(r, c"openAngle".as_ptr().cast_mut()) == 0.0
     {
         setnum(
             o,
             c"openAngle".as_ptr().cast_mut(),
-            (if (listed(c"bifold|awning|hopper".as_ptr().cast_mut(), f) as i32) != 0
-                || (bay as i32) != 0
-            {
+            (if choice_listed(c"bifold|awning|hopper", CStr::from_ptr(f)) || (bay as i32) != 0 {
                 30
             } else {
                 90
@@ -3245,10 +3186,10 @@ unsafe fn opening_default() -> i32 {
     let rows: *mut Json = node(ARRAY);
     {
         let mut i: i32 = 0;
-        while (i < ((size_of::<[OpeningType; 17]>() / size_of::<OpeningType>()) as i32)) {
+        while (i < OPENING_TYPES.len() as i32) {
             list_row(
                 rows,
-                types[i as usize].label,
+                OPENING_TYPES[i as usize].label.as_ptr().cast_mut(),
                 c"Choose a style, size and shared options for this type."
                     .as_ptr()
                     .cast_mut(),
@@ -3292,9 +3233,9 @@ unsafe fn configure_opening(o: *mut Json, w: *mut Json, type_: i32) -> bool {
                 ) as i32)
                     != 0
                     && (!defaults
-                        || (listed(
-                            types[type_ as usize].families,
-                            text(item, c"family".as_ptr().cast_mut()),
+                        || (choice_listed(
+                            OPENING_TYPES[type_ as usize].families,
+                            PlanRef::from_raw(item).text(c"family"),
                         ) as i32)
                             != 0)
                 {
@@ -3360,7 +3301,7 @@ unsafe fn configure_opening(o: *mut Json, w: *mut Json, type_: i32) -> bool {
                 }
                 if defaults {
                     let mut allowed: bool =
-                        listed(c"style|width|height|sill".as_ptr().cast_mut(), key);
+                        choice_listed(c"style|width|height|sill", CStr::from_ptr(key));
                     {
                         let mut k: i32 = 0;
                         while (k < ((size_of::<[*mut i8; 40]>() / size_of::<*mut i8>()) as i32)) {
@@ -3433,7 +3374,7 @@ unsafe fn configure_opening(o: *mut Json, w: *mut Json, type_: i32) -> bool {
             &raw mut title as *mut i8,
             size_of::<[i8; 128]>(),
             c"%s Defaults".as_ptr().cast_mut(),
-            types[type_ as usize].label,
+            OPENING_TYPES[type_ as usize].label.as_ptr().cast_mut(),
         );
         write_wide(&mut caption, fixed_cstr(&title));
     }
@@ -3517,18 +3458,18 @@ pub unsafe extern "C" fn opening_defaults_for(cmd: i32) {
         } else {
             null_mut::<Json>()
         };
-        i = placement_type(cmd, cmd, style, false);
-        let other: i32 = placement_type(cmd, cmd, style, true);
+        i = placement_type(cmd, cmd, PlanRef::from_raw(style), false);
+        let other: i32 = placement_type(cmd, cmd, PlanRef::from_raw(style), true);
         if other != i {
             let rows: *mut Json = node(ARRAY);
             list_row(
                 rows,
-                types[i as usize].label,
+                OPENING_TYPES[i as usize].label.as_ptr().cast_mut(),
                 c"For doors in interior walls.".as_ptr().cast_mut(),
             );
             list_row(
                 rows,
-                types[other as usize].label,
+                OPENING_TYPES[other as usize].label.as_ptr().cast_mut(),
                 c"For doors in exterior walls.".as_ptr().cast_mut(),
             );
             let which: i32 = ChoicePrompt::read(
@@ -3552,8 +3493,8 @@ pub unsafe extern "C" fn opening_defaults_for(cmd: i32) {
 pub unsafe extern "C" fn opening_defaults_named(key: *mut i8) {
     {
         let mut i: i32 = 0;
-        while (i < ((size_of::<[OpeningType; 17]>() / size_of::<OpeningType>()) as i32)) {
-            if strcmp(key, types[i as usize].key) == 0 {
+        while (i < OPENING_TYPES.len() as i32) {
+            if strcmp(key, OPENING_TYPES[i as usize].key.as_ptr().cast_mut()) == 0 {
                 edit_opening_type(i);
                 return;
             }
@@ -3563,24 +3504,37 @@ pub unsafe extern "C" fn opening_defaults_named(key: *mut i8) {
 }
 
 unsafe fn edit_opening_type(i: i32) {
-    if (i < 0 || i >= ((size_of::<[OpeningType; 17]>() / size_of::<OpeningType>()) as i32)) {
+    if (i < 0 || i >= OPENING_TYPES.len() as i32) {
         return;
     }
     let s: *mut Json = settings(plan());
     let def: *mut Json = find_id(
         get(scene_library().data, c"styles".as_ptr().cast_mut()),
-        types[i as usize].style,
+        OPENING_TYPES[i as usize].style.as_ptr().cast_mut(),
     );
     let temp: *mut Json = node(OBJECT);
-    setnum(temp, c"width".as_ptr().cast_mut(), types[i as usize].width);
+    setnum(
+        temp,
+        c"width".as_ptr().cast_mut(),
+        OPENING_TYPES[i as usize].width,
+    );
     setnum(
         temp,
         c"height".as_ptr().cast_mut(),
-        types[i as usize].height,
+        OPENING_TYPES[i as usize].height,
     );
-    setnum(temp, c"sill".as_ptr().cast_mut(), types[i as usize].sill);
+    setnum(
+        temp,
+        c"sill".as_ptr().cast_mut(),
+        OPENING_TYPES[i as usize].sill,
+    );
     setstr(temp, c"style".as_ptr().cast_mut(), id(def));
-    merge_fields(temp, stored_type(plan(), i));
+    merge_fields(
+        temp,
+        stored_type(PlanRef::from_raw(plan()), i)
+            .as_ptr()
+            .cast_mut(),
+    );
     setstr(
         temp,
         c"kind".as_ptr().cast_mut(),
@@ -3598,7 +3552,7 @@ unsafe fn edit_opening_type(i: i32) {
         unset(temp, c"location".as_ptr().cast_mut());
         put(
             ensure(s, c"openingDefaults".as_ptr().cast_mut(), OBJECT),
-            types[i as usize].key,
+            OPENING_TYPES[i as usize].key.as_ptr().cast_mut(),
             temp,
         );
         changed(true);

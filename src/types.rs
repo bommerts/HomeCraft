@@ -1997,6 +1997,15 @@ fn fixed_keys_always_leave_space_for_nul() {
     assert_eq!(fixed_text::<4>(c"ab"), [97, 98, 0, 0]);
 }
 
+/// True when a list such as "flat|tray" names exactly this value.
+pub(crate) fn choice_listed(values: &std::ffi::CStr, name: &std::ffi::CStr) -> bool {
+    !name.is_empty()
+        && values
+            .to_bytes()
+            .split(|&c| c == b'|')
+            .any(|value| value == name.to_bytes())
+}
+
 /// Copy a label, cutting it to fit like a bounded native print.
 pub(crate) fn copy_label(out: &mut [i8], s: &std::ffi::CStr) {
     let Some(space) = out.len().checked_sub(1) else {

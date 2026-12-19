@@ -307,7 +307,9 @@ unsafe fn target_slot(p: *mut Json, faces: FaceView<'_>, hit: &mut PaintHit) -> 
 // borrow. In particular the return value cannot refer to a copy of the hit.
 unsafe fn shown_id(p: *mut Json, hit: &PaintHit) -> &CStr {
     let slot = fixed_cstr(&hit.slot);
-    let name = unsafe { CStr::from_ptr(surface_override(p, hit.owner, slot.as_ptr().cast_mut())) };
+    // SAFETY: the caller pins the scene and hit owner through this borrow.
+    let (lookup, owner) = unsafe { (SurfaceLookup::active(p), PlanRef::from_raw(hit.owner)) };
+    let name = lookup.override_for(owner, slot);
     if !name.is_empty() {
         return name;
     }
@@ -317,14 +319,7 @@ unsafe fn shown_id(p: *mut Json, hit: &PaintHit) -> &CStr {
     if !hit.source.is_null() {
         return unsafe { PlanRef::from_raw(hit.source) }.id();
     }
-    unsafe {
-        CStr::from_ptr(surface_default(
-            scene_library(),
-            p,
-            hit.owner,
-            slot.as_ptr().cast_mut(),
-        ))
-    }
+    lookup.default_for(owner, slot)
 }
 
 #[no_mangle]
@@ -384,16 +379,6 @@ fn assign_override(mut materials: PlanEdit<'_>, key: &CStr, value: Option<&CStr>
         materials.unset(key);
     }
     true
-}
-
-fn paint_key(owner: &CStr, slot: &CStr) -> Option<CString> {
-    if owner.is_empty()
-        || slot.is_empty()
-        || owner.count_bytes().checked_add(slot.count_bytes())? >= 767
-    {
-        return None;
-    }
-    Some(bounded_label(&[owner, c":", slot], 767))
 }
 
 unsafe fn ensure_room(

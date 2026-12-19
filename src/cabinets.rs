@@ -1,4 +1,5 @@
 use crate::*;
+use std::ffi::CStr;
 unsafe fn specs() -> *mut Json {
     return get(scene_library().data, c"cabinets".as_ptr().cast_mut());
 }
@@ -7,49 +8,47 @@ unsafe fn item_by_id(key: *mut i8) -> *mut Json {
     return get(get(scene_library().data, c"items".as_ptr().cast_mut()), key);
 }
 
+pub(crate) fn cabinet_spec<'a>(library: PlanRef<'a>, item: PlanRef<'_>) -> PlanRef<'a> {
+    let key = if item.field(c"catalogId").is_null() {
+        item.id()
+    } else {
+        item.text(c"catalogId")
+    };
+    library.field(c"cabinets").field(c"types").field(key)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn cabinet_type(o: *mut Json) -> *mut Json {
-    return get(
-        get(specs(), c"types".as_ptr().cast_mut()),
-        if !get(o, c"catalogId".as_ptr().cast_mut()).is_null() {
-            text(o, c"catalogId".as_ptr().cast_mut())
-        } else {
-            id(o)
-        },
-    );
+    // SAFETY: the item is read once and the returned type belongs to the scene catalog.
+    unsafe {
+        cabinet_spec(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(o),
+        )
+    }
+    .as_ptr()
+    .cast_mut()
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn cabinet_has_fronts(o: *mut Json) -> bool {
-    let k: *mut Json = cabinet_type(o);
-    return !k.is_null()
-        && !is(
-            k,
-            c"family".as_ptr().cast_mut(),
-            c"shelf".as_ptr().cast_mut(),
+    let spec = unsafe {
+        cabinet_spec(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(o),
         )
-        && !is(
-            k,
-            c"family".as_ptr().cast_mut(),
-            c"partition".as_ptr().cast_mut(),
-        )
-        && !is(
-            k,
-            c"type".as_ptr().cast_mut(),
-            c"filler".as_ptr().cast_mut(),
-        );
+    };
+    !spec.is_null()
+        && !matches!(spec.text(c"family").to_bytes(), b"shelf" | b"partition")
+        && !spec.is(c"type", c"filler")
 }
 
-fn family_of(k: PlanRef<'_>) -> *mut i8 {
-    return if (k.is(c"family", c"wall") as i32) != 0 {
-        c"wall".as_ptr().cast_mut()
-    } else {
-        (if (k.is(c"family", c"tall") as i32) != 0 {
-            c"tall".as_ptr().cast_mut()
-        } else {
-            c"base".as_ptr().cast_mut()
-        })
-    };
+fn family_of(spec: PlanRef<'_>) -> &'static CStr {
+    match spec.text(c"family").to_bytes() {
+        b"wall" => c"wall",
+        b"tall" => c"tall",
+        _ => c"base",
+    }
 }
 
 unsafe fn cfg(p: *mut Json) -> *mut Json {
@@ -60,99 +59,105 @@ unsafe fn preset(family: *mut i8) -> *mut Json {
     return get(get(specs(), c"family".as_ptr().cast_mut()), family);
 }
 
-unsafe fn family_value(p: *mut Json, family: *mut i8, key: *mut i8) -> *mut Json {
-    let mut own: *mut Json = property(get(cfg(p), family), key);
-    if own.is_null() || (*own).kind == NIL {
-        own = property(cfg(p), key);
-    }
-    return if !own.is_null() && (*own).kind != NIL {
-        own
-    } else {
-        property(preset(family), key)
-    };
-}
-
-unsafe fn family_number(p: *mut Json, family: *mut i8, key: *mut i8) -> f64 {
-    let value: *mut Json = family_value(p, family, key);
-    return if !value.is_null() && (*value).kind == NUMBER {
-        (*value).number
-    } else {
-        num(preset(family), key)
-    };
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn cabinet_setting(p: *mut Json, o: *mut Json, key: *mut i8) -> *mut Json {
-    let k: *mut Json = cabinet_type(o);
-    let mut value: *mut Json = property(get(o, c"props".as_ptr().cast_mut()), key);
-    if value.is_null() || (*value).kind == NIL {
-        value = property(get(k, c"defaultProps".as_ptr().cast_mut()), key);
-    }
-    if value.is_null() || (*value).kind == NIL {
-        value = family_value(p, family_of(PlanRef::from_raw(k)), key);
-    }
-    return value;
-}
-
-unsafe fn enabled(p: *mut Json, o: *mut Json, key: *mut i8) -> bool {
-    let v0: *mut Json = cabinet_setting(p, o, key);
-    return !v0.is_null() && (*v0).kind == J_BOOL && (*v0).number != 0.0f64;
-}
-
-unsafe fn cab_num(p: *mut Json, o: *mut Json, key: *mut i8, fallback: f64) -> f64 {
-    let v0: *mut Json = cabinet_setting(p, o, key);
-    return if !v0.is_null() && (*v0).kind == NUMBER {
-        (*v0).number
-    } else {
-        fallback
-    };
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn cabinet_material(p: *mut Json, o: *mut Json, mut key: *mut i8) -> *mut i8 {
-    if strcmp(key, c"countertop-run".as_ptr().cast_mut()) == 0 {
-        key = c"countertop".as_ptr().cast_mut();
-    }
-    if strcmp(key, c"backsplash-run".as_ptr().cast_mut()) == 0 {
-        key = c"backsplash".as_ptr().cast_mut();
-    }
-    let mut name: *mut i8 = surface_override(p, o, key);
-    if (*name) != 0 {
-        return name;
-    }
-    let k: *mut Json = cabinet_type(o);
-    let props: *mut Json = get(o, c"props".as_ptr().cast_mut());
-    let family: *mut i8 = family_of(PlanRef::from_raw(k));
-    let mut list: [*mut Json; 3] = [props, get(cfg(p), family), cfg(p)];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut Json; 3]>() / size_of::<*mut Json>()) as i32)) {
-            {
-                name = text(get(list[i as usize], c"mat".as_ptr().cast_mut()), key);
-                if (*name) != 0 {
-                    return name;
-                }
-            }
-            i += 1;
+fn family_value<'a>(
+    library: PlanRef<'a>,
+    plan: PlanRef<'a>,
+    family: &CStr,
+    key: &CStr,
+) -> PlanRef<'a> {
+    let defaults = plan.settings().field(c"cabinets");
+    for source in [defaults.field(family), defaults] {
+        let value = source.property(key);
+        if value.kind() != NIL {
+            return value;
         }
     }
-    if strcmp(key, c"sink".as_ptr().cast_mut()) == 0
-        && ((is(
-            k,
-            c"family".as_ptr().cast_mut(),
-            c"vanity".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            || (is(
-                props,
-                c"sink".as_ptr().cast_mut(),
-                c"farmhouse".as_ptr().cast_mut(),
-            ) as i32)
-                != 0)
-    {
-        return c"porcelain-white".as_ptr().cast_mut();
+    library
+        .field(c"cabinets")
+        .field(c"family")
+        .field(family)
+        .property(key)
+}
+
+fn family_number(library: PlanRef<'_>, plan: PlanRef<'_>, family: &CStr, key: &CStr) -> f64 {
+    let value = family_value(library, plan, family, key);
+    value.as_number(
+        library
+            .field(c"cabinets")
+            .field(c"family")
+            .field(family)
+            .num(key),
+    )
+}
+
+impl<'a> SurfaceLookup<'a> {
+    fn cabinet_setting(self, item: PlanRef<'a>, key: &CStr) -> PlanRef<'a> {
+        let spec = cabinet_spec(self.loaded, item);
+        for source in [item.field(c"props"), spec.field(c"defaultProps")] {
+            let value = source.property(key);
+            if value.kind() != NIL {
+                return value;
+            }
+        }
+        family_value(self.loaded, self.plan, family_of(spec), key)
     }
-    return text(get(preset(family), c"mat".as_ptr().cast_mut()), key);
+
+    pub(crate) fn cabinet(self, item: PlanRef<'a>, slot: &CStr) -> &'a CStr {
+        let key = match slot.to_bytes() {
+            b"countertop-run" => c"countertop",
+            b"backsplash-run" => c"backsplash",
+            _ => slot,
+        };
+        let paint = self.override_for(item, key);
+        if !paint.is_empty() {
+            return paint;
+        }
+        let spec = cabinet_spec(self.loaded, item);
+        let family = family_of(spec);
+        let props = item.field(c"props");
+        let defaults = self.plan.settings().field(c"cabinets");
+        for source in [props, defaults.field(family), defaults] {
+            let value = source.field(c"mat").text(key);
+            if !value.is_empty() {
+                return value;
+            }
+        }
+        if key == c"sink" && (spec.is(c"family", c"vanity") || props.is(c"sink", c"farmhouse")) {
+            return c"porcelain-white";
+        }
+        self.loaded
+            .field(c"cabinets")
+            .field(c"family")
+            .field(family)
+            .field(c"mat")
+            .text(key)
+    }
+}
+
+/// # Safety
+/// The plan, cabinet and active catalog must be readable and key terminated.
+/// The result belongs to one of these trees.
+#[no_mangle]
+pub unsafe extern "C" fn cabinet_setting(p: *mut Json, o: *mut Json, key: *mut i8) -> *mut Json {
+    if key.is_null() {
+        return null_mut();
+    }
+    unsafe { SurfaceLookup::active(p).cabinet_setting(PlanRef::from_raw(o), CStr::from_ptr(key)) }
+        .as_ptr()
+        .cast_mut()
+}
+
+/// # Safety
+/// The inputs are live, with a null or terminated slot. Keep the plan, owner
+/// and active catalog unchanged while using the returned material name.
+#[no_mangle]
+pub unsafe extern "C" fn cabinet_material(p: *mut Json, o: *mut Json, key: *mut i8) -> *mut i8 {
+    if key.is_null() {
+        return c"".as_ptr().cast_mut();
+    }
+    unsafe { SurfaceLookup::active(p).cabinet(PlanRef::from_raw(o), CStr::from_ptr(key)) }
+        .as_ptr()
+        .cast_mut()
 }
 
 #[no_mangle]
@@ -161,7 +166,7 @@ pub unsafe extern "C" fn cabinet_size(p: *mut Json, o: *mut Json) {
     if k.is_null() {
         return;
     }
-    let family: *mut i8 = family_of(PlanRef::from_raw(k));
+    let family: *mut i8 = family_of(PlanRef::from_raw(k)).as_ptr().cast_mut();
     let defaults: *mut Json = preset(family);
     setnum(
         o,
@@ -210,7 +215,12 @@ pub unsafe extern "C" fn cabinet_size(p: *mut Json, o: *mut Json) {
             o,
             c"width".as_ptr().cast_mut(),
             clamp(
-                family_number(p, family, c"width".as_ptr().cast_mut()),
+                family_number(
+                    PlanRef::from_raw(scene_library().data),
+                    PlanRef::from_raw(p),
+                    CStr::from_ptr(family),
+                    c"width",
+                ),
                 0.25f64,
                 600.0f64,
             ),
@@ -235,19 +245,34 @@ pub unsafe extern "C" fn cabinet_size(p: *mut Json, o: *mut Json) {
             o,
             c"depth".as_ptr().cast_mut(),
             clamp(
-                family_number(p, family, c"depth".as_ptr().cast_mut()),
+                family_number(
+                    PlanRef::from_raw(scene_library().data),
+                    PlanRef::from_raw(p),
+                    CStr::from_ptr(family),
+                    c"depth",
+                ),
                 1.0f64,
                 600.0f64,
             ),
         );
     }
     let height: f64 = clamp(
-        family_number(p, family, c"height".as_ptr().cast_mut()),
+        family_number(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            CStr::from_ptr(family),
+            c"height",
+        ),
         1.0f64,
         600.0f64,
     );
     let bottom: f64 = clamp(
-        family_number(p, family, c"bottom".as_ptr().cast_mut()),
+        family_number(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            CStr::from_ptr(family),
+            c"bottom",
+        ),
         0.0f64,
         600.0f64,
     );
@@ -310,7 +335,7 @@ pub unsafe extern "C" fn cabinet(p: *mut Json, o: *mut Json) -> Cabinet {
         props: get(o, c"props".as_ptr().cast_mut()),
         family: text(k, c"family".as_ptr().cast_mut()),
         type_: text(k, c"type".as_ptr().cast_mut()),
-        defaults: family_of(PlanRef::from_raw(k)),
+        defaults: family_of(PlanRef::from_raw(k)).as_ptr().cast_mut(),
         center: xy(o),
         u: if (flag(o, c"mirrored".as_ptr().cast_mut()) as i32) != 0 {
             mul(u, -1i32 as f64)
@@ -358,7 +383,9 @@ pub unsafe extern "C" fn cabinet(p: *mut Json, o: *mut Json) -> Cabinet {
         && (option(c.props, c"countertop".as_ptr().cast_mut(), true) as i32) != 0;
     c.thick = if (c.top as i32) != 0 {
         clamp(
-            cab_num(p, o, c"counterThickness".as_ptr().cast_mut(), 1.5f64),
+            SurfaceLookup::active(p)
+                .cabinet_setting(PlanRef::from_raw(o), c"counterThickness")
+                .as_number(1.5f64),
             0.25f64,
             24.0f64,
         )
@@ -366,7 +393,9 @@ pub unsafe extern "C" fn cabinet(p: *mut Json, o: *mut Json) -> Cabinet {
         0.0f64
     };
     c.overhang = clamp(
-        cab_num(p, o, c"overhang".as_ptr().cast_mut(), 1.0f64),
+        SurfaceLookup::active(p)
+            .cabinet_setting(PlanRef::from_raw(o), c"overhang")
+            .as_number(1.0f64),
         0.0f64,
         120.0f64,
     );
@@ -381,15 +410,23 @@ pub unsafe extern "C" fn cabinet(p: *mut Json, o: *mut Json) -> Cabinet {
             c"type".as_ptr().cast_mut(),
             c"fridge".as_ptr().cast_mut(),
         )
-        && (enabled(p, o, c"toeKick".as_ptr().cast_mut()) as i32) != 0
+        && {
+            let setting =
+                SurfaceLookup::active(p).cabinet_setting(PlanRef::from_raw(o), c"toeKick");
+            setting.kind() == J_BOOL && setting.scalar_number() != 0.0
+        }
     {
         c.toe = clamp(
-            cab_num(p, o, c"toeHeight".as_ptr().cast_mut(), 4.0f64),
+            SurfaceLookup::active(p)
+                .cabinet_setting(PlanRef::from_raw(o), c"toeHeight")
+                .as_number(4.0f64),
             0.0f64,
             c.height * 0.5f64,
         );
         c.recess = clamp(
-            cab_num(p, o, c"toeDepth".as_ptr().cast_mut(), 3.0f64),
+            SurfaceLookup::active(p)
+                .cabinet_setting(PlanRef::from_raw(o), c"toeDepth")
+                .as_number(3.0f64),
             0.0f64,
             c.depth * 0.5f64,
         );
@@ -3506,7 +3543,14 @@ unsafe fn prepare_options(
                     copy(if !o.is_null() {
                         cabinet_setting(p, o, key)
                     } else {
-                        family_value(p, family, key)
+                        family_value(
+                            PlanRef::from_raw(scene_library().data),
+                            PlanRef::from_raw(p),
+                            CStr::from_ptr(family),
+                            CStr::from_ptr(key),
+                        )
+                        .as_ptr()
+                        .cast_mut()
                     })
                 };
                 if mat {
@@ -4132,7 +4176,9 @@ unsafe fn apply_cabinet_options(p: *mut Json, old: Cabinet, draft: *mut Json) {
     if !get(draft, c"_filler".as_ptr().cast_mut()).is_null()
         && (may_fill(PlanRef::from_raw(cabinet_type(o))) as i32) != 0
     {
-        let family: *mut i8 = family_of(PlanRef::from_raw(cabinet_type(o)));
+        let family: *mut i8 = family_of(PlanRef::from_raw(cabinet_type(o)))
+            .as_ptr()
+            .cast_mut();
         {
             let mut i: i32 = 0;
             'cycle2: while i < count(types) {

@@ -225,15 +225,6 @@ pub unsafe extern "C" fn room_bounds(r: *mut Room) -> Bounds {
     ring_bounds(elements((*r).p, (*r).n))
 }
 
-/// True when a list such as "flat|tray" names exactly this value.
-fn room_choice(values: &CStr, name: &CStr) -> bool {
-    !name.is_empty()
-        && values
-            .to_bytes()
-            .split(|&c| c == b'|')
-            .any(|value| value == name.to_bytes())
-}
-
 /// The room types of the library, with the changes stored in one plan.
 #[derive(Clone, Copy)]
 struct RoomProfiles<'a> {
@@ -248,15 +239,21 @@ impl<'a> RoomProfiles<'a> {
     /// The library and plan must be null or live and unchanged while the
     /// profiles, or any text read from them, are in use.
     unsafe fn from_raw(lib: Library, p: *mut Json) -> Self {
-        let loaded = if lib.data.is_null() {
-            scene_library().data
+        // SAFETY: both trees belong to the active scene for this borrow.
+        let (library, plan) = unsafe { (PlanRef::from_raw(lib.data), PlanRef::from_raw(p)) };
+        let functions = if library.is_null() {
+            unsafe { PlanRef::from_raw(scene_library().data) }
         } else {
-            lib.data
+            library
         };
+        Self::new(library, functions, plan)
+    }
+
+    fn new(library: PlanRef<'a>, functions: PlanRef<'a>, plan: PlanRef<'a>) -> Self {
         Self {
-            types: PlanRef::from_raw(lib.data).field(c"rooms"),
-            functions: PlanRef::from_raw(loaded).field(c"rooms"),
-            edits: PlanRef::from_raw(p).field(c"roomTypeEdits"),
+            types: library.field(c"rooms"),
+            functions: functions.field(c"rooms"),
+            edits: plan.field(c"roomTypeEdits"),
         }
     }
 
@@ -279,7 +276,7 @@ impl<'a> RoomProfiles<'a> {
             name = self.find(self.functions, key).text(c"fn");
         }
         if name.is_empty()
-            && room_choice(
+            && choice_listed(
                 c"garage|deck|porch|court|attic|slab|open-below|balcony",
                 key,
             )
@@ -295,7 +292,7 @@ impl<'a> RoomProfiles<'a> {
 
     fn kind(self, tag: PlanRef<'a>) -> &'a CStr {
         let name = self.function(tag);
-        if room_choice(c"deck|court|balcony", name) {
+        if choice_listed(c"deck|court|balcony", name) {
             c"exterior"
         } else {
             name
@@ -342,6 +339,10 @@ impl<'a> RoomProfiles<'a> {
         }
         tag.option(own, edit.option(field, value))
     }
+}
+
+pub(crate) fn room_use<'a>(library: PlanRef<'a>, plan: PlanRef<'a>, tag: PlanRef<'a>) -> &'a CStr {
+    RoomProfiles::new(library, library, plan).function(tag)
 }
 
 unsafe fn profile(lib: Library, p: *mut Json, key: *mut i8) -> *mut Json {
@@ -729,7 +730,7 @@ unsafe fn resolved_type(
     let function = r.view().text(c"fn").to_owned();
     r.set_text(
         c"kind",
-        if room_choice(c"deck|court|balcony", &function) {
+        if choice_listed(c"deck|court|balcony", &function) {
             c"exterior"
         } else {
             &function
@@ -935,7 +936,7 @@ fn clean_room_options(tag: &mut PlanEdit<'_>) {
     if c.view().is_null() {
         return;
     }
-    if !room_choice(
+    if !choice_listed(
         c"flat|vaulted|cathedral|tray|coffered|none",
         c.view().text(c"type"),
     ) {
@@ -945,7 +946,7 @@ fn clean_room_options(tag: &mut PlanEdit<'_>) {
         (c"direction", c"auto|x|y"),
         (c"traySides", c"vertical|sloped"),
     ] {
-        if !room_choice(values, c.view().text(key)) {
+        if !choice_listed(values, c.view().text(key)) {
             c.unset(key);
         }
     }
@@ -1023,7 +1024,7 @@ pub unsafe extern "C" fn normalize_room_tags(p: *mut Json) {
     let mut edits = plan.field(c"roomTypeEdits");
     for i in 0..edits.view().count() {
         let mut e = edits.at(i);
-        if !room_choice(
+        if !choice_listed(
             c"interior|garage|porch|slab|deck|balcony|court|attic|open-below",
             e.view().text(c"fn"),
         ) {
@@ -1058,7 +1059,7 @@ pub unsafe extern "C" fn room_floor_offset(tag: *mut Json) -> f64 {
 
 /// Dividers and railings do not carry a ceiling.
 fn is_low_wall(w: PlanRef<'_>) -> bool {
-    room_choice(c"divider|railing|deck-railing", w.text(c"kind"))
+    choice_listed(c"divider|railing|deck-railing", w.text(c"kind"))
 }
 
 unsafe fn boundary_height(faces: FaceView<'_>, index: i32, fallback: f64) -> f64 {
@@ -1831,7 +1832,7 @@ pub unsafe extern "C" fn room_summary() -> *mut Json {
             row.set_number(c"conditioned", if conditioned { area } else { 0.0 });
             let group = if living {
                 c"living"
-            } else if room_choice(c"garage|porch|exterior", kind) {
+            } else if choice_listed(c"garage|porch|exterior", kind) {
                 kind
             } else {
                 c"other"
@@ -2304,7 +2305,7 @@ pub unsafe extern "C" fn show_area_summary() {
 unsafe fn has_ceiling(tag: *mut Json) -> bool {
     let tag = PlanRef::from_raw(tag);
     let kind = RoomProfiles::from_raw(scene_library(), plan()).kind(tag);
-    !tag.field(c"ceiling").is(c"type", c"none") && !room_choice(c"attic|exterior", kind)
+    !tag.field(c"ceiling").is(c"type", c"none") && !choice_listed(c"attic|exterior", kind)
 }
 
 unsafe fn ceiling_limit(room: *mut Room, level: *mut Json) -> f64 {
@@ -2514,7 +2515,7 @@ pub unsafe extern "C" fn set_room_ceiling(
     } else {
         type_
     };
-    if height != 0.0 && shape != c"none" && !room_choice(c"exterior|attic", kind) {
+    if height != 0.0 && shape != c"none" && !choice_listed(c"exterior|attic", kind) {
         let adjust = spec.option(c"adjustWalls", true);
         let cap = ceiling_limit(room, level);
         if cap < 24.0 {
@@ -5368,10 +5369,10 @@ mod tests {
 
     #[test]
     fn choices_match_whole_names() {
-        assert!(room_choice(c"flat|tray", c"flat"));
-        assert!(room_choice(c"flat|tray", c"tray"));
+        assert!(choice_listed(c"flat|tray", c"flat"));
+        assert!(choice_listed(c"flat|tray", c"tray"));
         for name in [c"", c"tra", c"trays", c"flat|tray"] {
-            assert!(!room_choice(c"flat|tray", name), "{name:?}");
+            assert!(!choice_listed(c"flat|tray", name), "{name:?}");
         }
     }
 

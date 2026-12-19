@@ -120,15 +120,19 @@ fn in_ring(ring: &[V], q: V) -> bool {
     hit
 }
 
+pub(crate) fn first_site_floor(plan: PlanRef<'_>) -> PlanRef<'_> {
+    let levels = plan.field(c"levels");
+    levels
+        .children()
+        .find(|level| level.is(c"kind", c"floor"))
+        .unwrap_or_else(|| levels.at(0))
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn site_floor(p: *mut Json) -> *mut Json {
-    let levels = get(p, key(c"levels"));
-    for i in 0..count(levels) {
-        if is(at(levels, i), key(c"kind"), key(c"floor")) {
-            return at(levels, i);
-        }
-    }
-    at(levels, 0)
+    first_site_floor(unsafe { PlanRef::from_raw(p) })
+        .as_ptr()
+        .cast_mut()
 }
 
 #[no_mangle]

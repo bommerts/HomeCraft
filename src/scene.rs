@@ -2842,21 +2842,32 @@ unsafe fn rail_panel(
     );
 }
 
+pub(crate) fn rail_finish_name<'a>(
+    owner: PlanRef<'a>,
+    style: &std::ffi::CStr,
+) -> &'a std::ffi::CStr {
+    let custom = owner.text(c"railingMaterial");
+    if !custom.is_empty() {
+        return custom;
+    }
+    if matches!(style.to_bytes(), b"metal" | b"glass" | b"cable") && !owner.is(c"kind", c"porch") {
+        c"metal-black"
+    } else {
+        c"trim-white"
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn deck_rail_material(o: *mut Json, style: *mut i8) -> *mut i8 {
-    if (*text(o, c"railingMaterial".as_ptr().cast_mut())) != 0 {
-        return text(o, c"railingMaterial".as_ptr().cast_mut());
-    }
-    let dark: bool = strcmp(style, c"metal".as_ptr().cast_mut()) == 0
-        || strcmp(style, c"glass".as_ptr().cast_mut()) == 0
-        || strcmp(style, c"cable".as_ptr().cast_mut()) == 0;
-    return if (dark as i32) != 0
-        && !is(o, c"kind".as_ptr().cast_mut(), c"porch".as_ptr().cast_mut())
-    {
-        c"metal-black".as_ptr().cast_mut()
+    // SAFETY: style is optional terminated text. The result belongs to the owner or is static.
+    let style = if style.is_null() {
+        c""
     } else {
-        c"trim-white".as_ptr().cast_mut()
+        unsafe { std::ffi::CStr::from_ptr(style) }
     };
+    rail_finish_name(unsafe { PlanRef::from_raw(o) }, style)
+        .as_ptr()
+        .cast_mut()
 }
 
 unsafe fn deck_infill(

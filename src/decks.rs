@@ -137,36 +137,51 @@ fn supporting(w: PlanRef<'_>) -> bool {
         && !w.is(c"kind", c"slab-footing")
 }
 
-/// # Safety
-/// `p` and `tag` must be null or live nodes, unchanged while the text is used.
-unsafe fn function_of<'a>(p: *mut Json, tag: *mut Json) -> &'a CStr {
-    // SAFETY: room functions are terminated text in the plan or library.
-    unsafe { CStr::from_ptr(room_function(scene_library(), p, tag)) }
+pub(crate) fn room_platform_kind<'a>(
+    library: PlanRef<'a>,
+    plan: PlanRef<'a>,
+    tag: PlanRef<'a>,
+) -> Option<&'a CStr> {
+    if tag.is_null() {
+        return None;
+    }
+    let name = room_use(library, plan, tag);
+    (name == c"deck" || (name == c"porch" && tag.is(c"levelId", first_site_floor(plan).id())))
+        .then_some(name)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn is_platform(p: *mut Json, tag: *mut Json) -> bool {
-    if tag.is_null() {
-        return false;
-    }
-    let function = function_of(p, tag);
-    function == c"deck"
-        || (function == c"porch" && is(tag, c"levelId".as_ptr().cast_mut(), id(site_floor(p))))
+    // SAFETY: the scene and both inputs are live for this query.
+    let (library, plan, tag) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(tag),
+        )
+    };
+    room_platform_kind(library, plan, tag).is_some()
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn platform_height(p: *mut Json, tag: *mut Json) -> f64 {
-    let fallback = if function_of(p, tag) == c"deck" {
+    // SAFETY: the scene and both inputs are live for this query.
+    let (library, plan, tag) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(tag),
+        )
+    };
+    let fallback = if room_use(library, plan, tag) == c"deck" {
         -7.5
     } else {
         -1.0
     };
-    PlanRef::from_raw(tag)
-        .field(c"deck")
-        .number(c"height", fallback)
+    tag.field(c"deck").number(c"height", fallback)
 }
 
-fn default_surface(kind: &CStr) -> &'static CStr {
+pub(crate) fn default_surface(kind: &CStr) -> &'static CStr {
     if kind == c"patio" {
         c"concrete-broom"
     } else if kind == c"porch" {
@@ -1270,7 +1285,11 @@ unsafe fn make_deck(
         return d;
     }
     d.porch = if platform {
-        function_of(p, o) != c"deck"
+        room_use(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            owner,
+        ) != c"deck"
     } else {
         owner.is(c"kind", c"porch")
     };

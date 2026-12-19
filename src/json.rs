@@ -375,6 +375,14 @@ impl<'a> PlanRef<'a> {
         Self(self.0.and_then(|node| node.get(name.into())))
     }
 
+    /// Resolve a dotted name with the same segment limits as the file format.
+    pub(crate) fn property(self, path: &CStr) -> Self {
+        let found = self
+            .0
+            .and_then(|root| walk_path(root, path, |parent, name| parent.get(name.into())));
+        Self(found.and_then(|(parent, name)| parent.get(name.into())))
+    }
+
     /// Read-only access for the native ABI. The pointer has the same
     /// validity as this view. It transfers no ownership.
     pub(crate) fn as_ptr(self) -> *const Json {
@@ -1063,11 +1071,13 @@ fn walk_path<T>(
 
 #[no_mangle]
 pub unsafe extern "C" fn property(root: Tree, path: Text) -> Tree {
-    let (Some(root), Some(path)) = (Node::from_raw(root), CText::from_raw(path)) else {
+    if path.is_null() {
         return null_mut();
-    };
-    let found = walk_path(root, path.as_cstr(), |parent, name| parent.get(name.into()));
-    raw(found.and_then(|(parent, name)| parent.get(name.into())))
+    }
+    // SAFETY: reads a live tree and a terminated path during this call only.
+    unsafe { PlanRef::from_raw(root).property(CStr::from_ptr(path)) }
+        .as_ptr()
+        .cast_mut()
 }
 
 #[no_mangle]

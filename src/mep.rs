@@ -5,104 +5,118 @@ unsafe fn mep(group: *mut i8) -> *mut Json {
     return get(get(scene_library().data, c"mep".as_ptr().cast_mut()), group);
 }
 
+pub(crate) fn run_definition<'a>(library: PlanRef<'a>, item: PlanRef<'_>) -> PlanRef<'a> {
+    library
+        .field(c"mep")
+        .field(c"kinds")
+        .field(item.text(c"kind"))
+}
+
+fn compatible(material: PlanRef<'_>, kind: &CStr) -> bool {
+    material
+        .field(c"kinds")
+        .children()
+        .any(|system| system.as_text() == kind)
+}
+
+pub(crate) fn pipe_material_spec<'a>(library: PlanRef<'a>, item: PlanRef<'_>) -> PlanRef<'a> {
+    let materials = library.field(c"mep").field(c"materials");
+    let requested = materials.find_id(item.text(c"material"));
+    if compatible(requested, item.text(c"kind")) {
+        requested
+    } else {
+        materials.find_id(run_definition(library, item).text(c"defaultMaterial"))
+    }
+}
+
+fn is_duct(library: PlanRef<'_>, item: PlanRef<'_>) -> bool {
+    run_definition(library, item).is(c"family", c"duct")
+}
+
+fn has_rectangular_section(item: PlanRef<'_>) -> bool {
+    !item.is(c"kind", c"flex-duct") && item.is(c"shape", c"rect")
+}
+
+fn outside_width(library: PlanRef<'_>, item: PlanRef<'_>) -> f64 {
+    let size = item.num(c"size");
+    if is_duct(library, item) {
+        return if has_rectangular_section(item) {
+            item.number(c"ductWidth", 12.0)
+        } else {
+            size
+        };
+    }
+    if !matches!(
+        pipe_material_spec(library, item).id().to_bytes(),
+        b"abs" | b"pvc" | b"black-iron" | b"cast-iron"
+    ) {
+        return size + 0.125;
+    }
+    const DIAMETERS: &[(f64, f64)] = &[
+        (0.5, 0.84),
+        (0.75, 1.05),
+        (1.0, 1.315),
+        (1.25, 1.66),
+        (1.5, 1.9),
+        (2.0, 2.375),
+        (2.5, 2.875),
+        (3.0, 3.5),
+        (4.0, 4.5),
+    ];
+    DIAMETERS
+        .iter()
+        .find(|(nominal, _)| (nominal - size).abs() < 1e-5)
+        .map_or(size * 1.15, |&(_, diameter)| diameter)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn run_info(o: *mut Json) -> *mut Json {
-    return get(
-        mep(c"kinds".as_ptr().cast_mut()),
-        text(o, c"kind".as_ptr().cast_mut()),
-    );
+    // SAFETY: the run and scene catalog are readable here. The result belongs to the catalog.
+    unsafe {
+        run_definition(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(o),
+        )
+    }
+    .as_ptr()
+    .cast_mut()
 }
 
 unsafe fn air(o: *mut Json) -> bool {
-    return is(
-        run_info(o),
-        c"family".as_ptr().cast_mut(),
-        c"duct".as_ptr().cast_mut(),
-    );
+    unsafe {
+        is_duct(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(o),
+        )
+    }
 }
 
 unsafe fn rectangular(o: *mut Json) -> bool {
-    return (air(o) as i32) != 0
-        && !is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"flex-duct".as_ptr().cast_mut(),
-        )
-        && (is(o, c"shape".as_ptr().cast_mut(), c"rect".as_ptr().cast_mut()) as i32) != 0;
-}
-
-unsafe fn compatible(mat: *mut Json, kind: *mut i8) -> bool {
-    let systems: *mut Json = get(mat, c"kinds".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(systems) {
-            if strcmp(str(at(systems, i)), kind) == 0 {
-                return true;
-            }
-            i += 1;
-        }
-    }
-    return false;
+    unsafe { air(o) && has_rectangular_section(PlanRef::from_raw(o)) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn run_material(o: *mut Json) -> *mut Json {
-    let list: *mut Json = mep(c"materials".as_ptr().cast_mut());
-    let mat: *mut Json = find_id(list, text(o, c"material".as_ptr().cast_mut()));
-    return if (compatible(mat, text(o, c"kind".as_ptr().cast_mut())) as i32) != 0 {
-        mat
-    } else {
-        find_id(
-            list,
-            text(run_info(o), c"defaultMaterial".as_ptr().cast_mut()),
+    // SAFETY: the run and scene catalog are readable here. The result belongs to the catalog.
+    unsafe {
+        pipe_material_spec(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(o),
         )
-    };
+    }
+    .as_ptr()
+    .cast_mut()
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn run_width(o: *mut Json) -> f64 {
-    let s: f64 = num(o, c"size".as_ptr().cast_mut());
-    if air(o) {
-        return if (rectangular(o) as i32) != 0 {
-            number(o, c"ductWidth".as_ptr().cast_mut(), 12.0f64)
-        } else {
-            s
-        };
+    // SAFETY: the run and scene catalog remain unchanged through this calculation.
+    unsafe {
+        outside_width(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(o),
+        )
     }
-    let mat: *mut Json = run_material(o);
-    if (is(mat, c"id".as_ptr().cast_mut(), c"abs".as_ptr().cast_mut()) as i32) != 0
-        || (is(mat, c"id".as_ptr().cast_mut(), c"pvc".as_ptr().cast_mut()) as i32) != 0
-        || (is(
-            mat,
-            c"id".as_ptr().cast_mut(),
-            c"black-iron".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(
-            mat,
-            c"id".as_ptr().cast_mut(),
-            c"cast-iron".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        let mut nominal: [f64; 9] = [
-            0.5f64, 0.75f64, 1.0f64, 1.25f64, 1.5f64, 2.0f64, 2.5f64, 3.0f64, 4.0f64,
-        ];
-        let mut diameter: [f64; 9] = [
-            0.84f64, 1.05f64, 1.315f64, 1.66f64, 1.9f64, 2.375f64, 2.875f64, 3.5f64, 4.5f64,
-        ];
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[f64; 9]>() / size_of::<f64>()) as i32)) {
-                if (fabs(nominal[i as usize] - s) < 1e-05f64) {
-                    return diameter[i as usize];
-                }
-                i += 1;
-            }
-        }
-        return s * 1.15f64;
-    }
-    return s + 0.125f64;
 }
 
 #[no_mangle]
@@ -502,11 +516,11 @@ unsafe fn clean_defaults(o: *mut Json, kind: *mut i8) {
                     }
                 }
                 if strcmp(key, c"material".as_ptr().cast_mut()) == 0
-                    && (compatible(
-                        find_id(mep(c"materials".as_ptr().cast_mut()), text(o, key)),
-                        kind,
-                    ) as i32)
-                        != 0
+                    && compatible(
+                        PlanRef::from_raw(mep(c"materials".as_ptr().cast_mut()))
+                            .find_id(CStr::from_ptr(text(o, key))),
+                        CStr::from_ptr(kind),
+                    )
                 {
                     {
                         i -= 1;
@@ -2476,7 +2490,10 @@ unsafe fn edit_spec(target: *mut Json, defaults: bool) {
     {
         let mut i: i32 = 0;
         while i < count(list) {
-            if compatible(at(list, i), text(draft, c"kind".as_ptr().cast_mut())) {
+            if compatible(
+                PlanRef::from_raw(list).at(i),
+                PlanRef::from_raw(draft).text(c"kind"),
+            ) {
                 push(materials, copy(at(list, i)));
             }
             i += 1;
@@ -3287,6 +3304,32 @@ pub unsafe extern "C" fn mep_command(cmd: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_sizes_keep_native_diameters_and_reject_incompatible_materials() {
+        let lib = json::Owned::from_bytes(
+            br#"{"mep":{"kinds":{
+            "heat":{"family":"duct"},"flex-duct":{"family":"duct"},
+            "waste":{"defaultMaterial":"pvc"}},"materials":[
+                {"id":"pvc","kinds":["waste"]},{"id":"other","kinds":["heat"]}]}}"#,
+        )
+        .unwrap();
+        let runs = json::Owned::from_bytes(
+            br#"[
+            {"kind":"waste","material":"other","size":1.5},
+            {"kind":"waste","size":6},{"kind":"heat","shape":"rect","size":10},
+            {"kind":"flex-duct","shape":"rect","size":10},
+            {"kind":"heat","material":"other","size":8}]"#,
+        )
+        .unwrap();
+        let lib = lib.view();
+        let runs = runs.view();
+        assert_eq!(pipe_material_spec(lib, runs.at(0)).id(), c"pvc");
+        assert_eq!(pipe_material_spec(lib, runs.at(4)).id(), c"other");
+        for (index, width) in [1.9, 6.9, 12., 10., 8.].into_iter().enumerate() {
+            assert!(near(outside_width(lib, runs.at(index as i32)), width));
+        }
+    }
 
     fn near(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-9

@@ -884,35 +884,356 @@ pub unsafe extern "C" fn face_slot(
     found
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn exterior_finish(lib: Library, p: *mut Json, faces: *mut Faces) -> *mut i8 {
-    {
-        let mut i: i32 = 0;
-        'cycle1: while !faces.is_null() && i < (*faces).edges {
-            {
-                let e: Stretch = *(*faces).edge.offset(i as isize);
-                if (((e.left < 0) as i32) == ((e.right < 0) as i32) || dist(e.a, e.b) < 1.0f64) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut slot: [i8; 128] = [0; 128];
-                face_slot(faces, e.wall, e.left < 0, -1i32, &raw mut slot as *mut i8);
-                let mut name: *mut i8 = surface_override(p, e.wall, &raw mut slot as *mut i8);
-                if (*name) == 0 {
-                    name = surface_default(lib, p, e.wall, &raw mut slot as *mut i8);
-                }
-                if (*name) != 0 {
-                    return name;
-                }
-            }
-            i += 1;
-        }
-    }
-    return c"paint-white".as_ptr().cast_mut();
+/// A surface key must fit the native 768-byte field, including the colon
+/// and terminator. An overlong name must never alias a shorter valid one.
+struct SurfaceKey {
+    bytes: [u8; 768],
+    len: usize,
 }
 
+impl SurfaceKey {
+    fn new(owner: &CStr, slot: &CStr) -> Option<Self> {
+        let name = owner.to_bytes();
+        let start = name.len().checked_add(1)?;
+        let len = start.checked_add(slot.count_bytes())?;
+        if len >= 768 {
+            return None;
+        }
+        let mut bytes = [0; 768];
+        bytes[..name.len()].copy_from_slice(name);
+        bytes[name.len()] = b':';
+        bytes[start..len].copy_from_slice(slot.to_bytes());
+        Some(Self { bytes, len })
+    }
+
+    fn name(&self) -> &CStr {
+        CStr::from_bytes_with_nul(&self.bytes[..=self.len]).unwrap_or_default()
+    }
+
+    fn wall_side(&mut self, slot: &CStr) -> Option<&CStr> {
+        let suffix = slot.to_bytes().iter().position(|&b| b == b'@')?;
+        self.len = self
+            .len
+            .checked_sub(slot.count_bytes())?
+            .checked_add(suffix)?;
+        *self.bytes.get_mut(self.len)? = 0;
+        Some(self.name())
+    }
+}
+
+pub(crate) fn paint_key(owner: &CStr, slot: &CStr) -> Option<CString> {
+    if owner.is_empty() || slot.is_empty() {
+        return None;
+    }
+    Some(SurfaceKey::new(owner, slot)?.name().to_owned())
+}
+
+/// All material names returned by a lookup belong to these live trees,
+/// the supplied owner, or static storage. A slot is only a search term.
+#[derive(Clone, Copy)]
+pub(crate) struct SurfaceLookup<'a> {
+    pub(crate) plan: PlanRef<'a>,
+    pub(crate) library: PlanRef<'a>,
+    // Legacy component defaults use the scene's active library even when
+    // a separate library was passed for an imported object.
+    pub(crate) loaded: PlanRef<'a>,
+}
+
+impl<'a> SurfaceLookup<'a> {
+    /// # Safety
+    /// The supplied trees and current scene library must stay readable and
+    /// unchanged for the borrow, including any returned text.
+    pub(crate) unsafe fn read(lib: Library, p: *mut Json) -> Self {
+        let loaded = if rendering_copy() || editor_available() {
+            scene_library()
+        } else {
+            lib
+        };
+        // SAFETY: all three roots are pinned by the caller.
+        unsafe {
+            Self {
+                plan: PlanRef::from_raw(p),
+                library: PlanRef::from_raw(lib.data),
+                loaded: PlanRef::from_raw(loaded.data),
+            }
+        }
+    }
+
+    /// # Safety
+    /// The active plan and scene library must outlive this read and its results.
+    pub(crate) unsafe fn active(p: *mut Json) -> Self {
+        let lib = scene_library();
+        // SAFETY: no callbacks run between the two reads.
+        unsafe { Self::read(lib, p) }
+    }
+
+    pub(crate) fn override_for(self, owner: PlanRef<'_>, slot: &CStr) -> &'a CStr {
+        let materials = self.plan.field(c"materials");
+        if owner.is_null() && slot == c"ground" {
+            return materials.text(c"ground");
+        }
+        if owner.id().is_empty() || materials.is_null() {
+            return c"";
+        }
+        let Some(mut key) = SurfaceKey::new(owner.id(), slot) else {
+            return c"";
+        };
+        let name = materials.text(key.name());
+        if !name.is_empty() {
+            return name;
+        }
+        if slot == c"surface" && owner.same_node(self.plan.field(c"terrain")) {
+            return materials.text(c"terrain:terrain");
+        }
+        if slot == c"duct" && !run_definition(self.loaded, owner).is_null() {
+            return SurfaceKey::new(owner.id(), c"pipe")
+                .map_or(c"", |pipe| materials.text(pipe.name()));
+        }
+        key.wall_side(slot).map_or(c"", |side| materials.text(side))
+    }
+
+    fn wall(self, owner: PlanRef<'a>, slot: &[u8]) -> &'a CStr {
+        let (kind, side) = if let Some(side) = slot.strip_prefix(b"lower-") {
+            (owner.field(c"pony").text(c"lowerTypeId"), side)
+        } else {
+            (owner.text(c"typeId"), slot)
+        };
+        let layers = self.plan.field(c"wallTypes").find_id(kind).field(c"layers");
+        let left = side.first() == Some(&b'l');
+        let index = if left != owner.flag(c"reverseLayers") {
+            0
+        } else {
+            layers.count() - 1
+        };
+        let material = layers.at(index).text(c"material");
+        if material == c"drywall" {
+            c"paint-white"
+        } else if !material.is_empty() {
+            material
+        } else if matches!(
+            owner.text(c"kind").to_bytes(),
+            b"foundation" | b"slab-footing"
+        ) {
+            c"concrete"
+        } else if owner.is(c"typeId", c"glass-wall") {
+            c"glass-clear"
+        } else {
+            c"paint-white"
+        }
+    }
+
+    fn floor(self, owner: PlanRef<'a>) -> &'a CStr {
+        if let Some(kind) = room_platform_kind(self.loaded, self.plan, owner) {
+            let name = if self.library.is_null() || self.loaded.same_node(self.library) {
+                kind
+            } else {
+                room_use(self.library, self.plan, owner)
+            };
+            if name == c"deck" {
+                c"decking-cedar"
+            } else {
+                c"concrete-broom"
+            }
+        } else if owner.is(c"type", c"garage") {
+            c"concrete"
+        } else {
+            c"floor-oak"
+        }
+    }
+
+    fn wall_cap(self, pony: PlanRef<'_>) -> &'static CStr {
+        let kind = self
+            .plan
+            .field(c"wallTypes")
+            .find_id(pony.text(c"lowerTypeId"));
+        let face = kind.field(c"layers").at(0).text(c"material").to_bytes();
+        if face == b"flagstone"
+            || face.starts_with(b"stone")
+            || face.starts_with(b"brick")
+            || face.starts_with(b"block")
+            || face.starts_with(b"concrete")
+        {
+            c"concrete"
+        } else {
+            c"trim-white"
+        }
+    }
+
+    pub(crate) fn default_for(self, owner: PlanRef<'a>, slot: &CStr) -> &'a CStr {
+        let part = slot.to_bytes();
+        if !owner.is_null() && owner.same_node(self.plan.field(c"foundation")) {
+            return if matches!(part, b"beam" | b"post") {
+                c"wood-oak"
+            } else {
+                c"concrete"
+            };
+        }
+        let wall = !owner.field(c"wallId").is_null();
+        match part {
+            b"face" if wall && !owner.field(c"s0").is_null() => return c"stone-ledgestone",
+            b"floor" => return self.floor(owner),
+            b"ceiling" => return c"paint-ceiling",
+            _ if owner.is_null() => return c"",
+            b"pipe" | b"duct" if !run_definition(self.loaded, owner).is_null() => {
+                let spec = pipe_material_spec(self.loaded, owner);
+                let name = spec.field(c"matByKind").text(owner.text(c"kind"));
+                return if name.is_empty() {
+                    spec.text(c"mat")
+                } else {
+                    name
+                };
+            }
+            _ if part.starts_with(b"molding") => {
+                let material = owner.text(c"material");
+                if !material.is_empty() {
+                    return material;
+                }
+                let default = self.plan.settings().field(c"moldings").text(c"material");
+                return if default.is_empty() {
+                    c"trim-white"
+                } else {
+                    default
+                };
+            }
+            _ => {}
+        }
+        let kind = owner.text(c"kind");
+        if wall
+            && !owner.field(c"offset").is_null()
+            && matches!(kind.to_bytes(), b"door" | b"window" | b"opening")
+        {
+            let material = self.opening(owner, slot);
+            if !material.is_empty() {
+                return material;
+            }
+        }
+        if !cabinet_spec(self.loaded, owner).is_null() {
+            return self.cabinet(owner, slot);
+        }
+        if matches!(part, b"countertop" | b"backsplash") {
+            let material = owner.text(c"material");
+            return if material.is_empty() {
+                self.cabinet(owner, slot)
+            } else {
+                material
+            };
+        }
+        if part == b"cap" && !owner.field(c"pony").is_null() {
+            return self.wall_cap(owner.field(c"pony"));
+        }
+        if !owner.field(c"catalogId").is_null() {
+            let name = catalog_definition(self.library, owner)
+                .field(c"slots")
+                .text(slot);
+            if !name.is_empty() {
+                return name;
+            }
+        }
+        if part.starts_with(b"left") || part.starts_with(b"right") || part.starts_with(b"lower-") {
+            return self.wall(owner, part);
+        }
+        match part {
+            b"railing" | b"balusters" => {
+                let style = if kind == c"deck-railing" {
+                    owner.field(c"deckRail").text(c"style")
+                } else {
+                    owner.text(c"railingStyle")
+                };
+                if part == b"balusters" && style == c"metal" {
+                    c"metal-black"
+                } else {
+                    rail_finish_name(owner, style)
+                }
+            }
+            b"stringer" | b"tread" | b"treads" if owner.is(c"type", c"ramp") => c"concrete",
+            b"tread" | b"treads" | b"rail" => c"wood-oak",
+            b"panel" if owner.is(c"railStyle", c"glass") => c"glass-clear",
+            b"panel" | b"walls" => c"paint-white",
+            b"runner" => c"carpet-gray",
+            b"baluster" | b"newel" if owner.is(c"type", c"spiral") => c"metal-black",
+            b"baluster" if owner.is(c"railStyle", c"cable") => c"metal-stainless",
+            b"baluster" | b"newel" => {
+                let custom = owner.text(c"railingMaterial");
+                if custom.is_empty() {
+                    c"trim-white"
+                } else {
+                    custom
+                }
+            }
+            b"framing" | b"sill" => c"lumber-spf",
+            b"leaf" => c"door-white",
+            b"hardware" => c"metal-brushed",
+            b"frame" | b"glass"
+                if !owner.field(c"planeId").is_null() && !owner.field(c"center").is_null() =>
+            {
+                if part == b"frame" {
+                    c"window-frame-bronze"
+                } else {
+                    c"glass-tinted"
+                }
+            }
+            b"glass" => c"glass-clear",
+            b"frame" | b"casing" | b"trim" | b"riser" | b"risers" | b"stringer" => c"trim-white",
+            b"soffit" => self.plan.settings().text(c"roofSoffitMaterial"),
+            b"gutter" => self.plan.settings().text(c"roofGutterMaterial"),
+            b"fascia" => self.plan.settings().text(c"roofFasciaMaterial"),
+            b"shaft" => self.plan.settings().text(c"roofCeilingMaterial"),
+            _ => {
+                if matches!(part, b"surface" | b"decking" | b"body") {
+                    let custom = owner.text(c"material");
+                    if !custom.is_empty() {
+                        return custom;
+                    }
+                    if part == b"decking" || (kind == c"patio" && !owner.field(c"pts").is_null()) {
+                        return default_surface(kind);
+                    }
+                    if owner.field(c"outline").is_null()
+                        && (!owner.field(c"thickness").is_null() || !owner.field(c"top").is_null())
+                    {
+                        return c"concrete";
+                    }
+                }
+                self.library
+                    .field(c"materials")
+                    .field(slot)
+                    .key()
+                    .unwrap_or(c"")
+            }
+        }
+    }
+}
+
+/// # Safety
+/// The plan, catalogs, detected graph and wall nodes are live. Returned text
+/// is borrowed from the plan or catalog, never the temporary side buffer.
+#[no_mangle]
+pub unsafe extern "C" fn exterior_finish(lib: Library, p: *mut Json, faces: *mut Faces) -> *mut i8 {
+    let (lookup, faces) = unsafe { (SurfaceLookup::read(lib, p), FaceView::from_raw(faces)) };
+    for edge in faces.edges() {
+        if (edge.left < 0) == (edge.right < 0) || dist(edge.a, edge.b) < 1.0 {
+            continue;
+        }
+        let mut key = [0; 128];
+        // SAFETY: this edge and its optional tags belong to the supplied graph.
+        let owner = unsafe {
+            wall_finish_slot(faces, edge.wall, edge.left < 0, -1, &mut key);
+            PlanRef::from_raw(edge.wall)
+        };
+        let slot = fixed_cstr(&key);
+        let mut name = lookup.override_for(owner, slot);
+        if name.is_empty() {
+            name = lookup.default_for(owner, slot);
+        }
+        if !name.is_empty() {
+            return name.as_ptr().cast_mut();
+        }
+    }
+    c"paint-white".as_ptr().cast_mut()
+}
+
+/// # Safety
+/// The plan, owner and catalogs must be readable and slot terminated or null.
+/// Returned text belongs to these trees or has static storage.
 #[no_mangle]
 pub unsafe extern "C" fn surface_default(
     lib: Library,
@@ -923,373 +1244,31 @@ pub unsafe extern "C" fn surface_default(
     if slot.is_null() {
         return c"".as_ptr().cast_mut();
     }
-    if !o.is_null() && o == get(p, c"foundation".as_ptr().cast_mut()) {
-        return if strcmp(slot, c"beam".as_ptr().cast_mut()) == 0
-            || strcmp(slot, c"post".as_ptr().cast_mut()) == 0
-        {
-            c"wood-oak".as_ptr().cast_mut()
-        } else {
-            c"concrete".as_ptr().cast_mut()
-        };
-    }
-    if strcmp(slot, c"face".as_ptr().cast_mut()) == 0
-        && !get(o, c"wallId".as_ptr().cast_mut()).is_null()
-        && !get(o, c"s0".as_ptr().cast_mut()).is_null()
-    {
-        return c"stone-ledgestone".as_ptr().cast_mut();
-    }
-    if strcmp(slot, c"floor".as_ptr().cast_mut()) == 0 {
-        if is_platform(p, o) {
-            return if strcmp(room_function(lib, p, o), c"deck".as_ptr().cast_mut()) == 0 {
-                c"decking-cedar".as_ptr().cast_mut()
-            } else {
-                c"concrete-broom".as_ptr().cast_mut()
-            };
-        }
-        return if (is(
-            o,
-            c"type".as_ptr().cast_mut(),
-            c"garage".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            c"concrete".as_ptr().cast_mut()
-        } else {
-            c"floor-oak".as_ptr().cast_mut()
-        };
-    }
-    if strcmp(slot, c"ceiling".as_ptr().cast_mut()) == 0 {
-        return c"paint-ceiling".as_ptr().cast_mut();
-    }
-    if o.is_null() {
-        return c"".as_ptr().cast_mut();
-    }
-    if (strcmp(slot, c"pipe".as_ptr().cast_mut()) == 0
-        || strcmp(slot, c"duct".as_ptr().cast_mut()) == 0)
-        && !run_info(o).is_null()
-    {
-        let m: *mut Json = run_material(o);
-        let key: *mut i8 = text(
-            get(m, c"matByKind".as_ptr().cast_mut()),
-            text(o, c"kind".as_ptr().cast_mut()),
-        );
-        return if (*key as i32) != 0 {
-            key
-        } else {
-            text(m, c"mat".as_ptr().cast_mut())
-        };
-    }
-    if strncmp(slot, c"molding".as_ptr().cast_mut(), 7usize) == 0 {
-        let mut m: *mut i8 = text(o, c"material".as_ptr().cast_mut());
-        if (*m) == 0 {
-            m = text(
-                get(settings(p), c"moldings".as_ptr().cast_mut()),
-                c"material".as_ptr().cast_mut(),
-            );
-        }
-        return if (*m as i32) != 0 {
-            m
-        } else {
-            c"trim-white".as_ptr().cast_mut()
-        };
-    }
-    if !get(o, c"wallId".as_ptr().cast_mut()).is_null()
-        && !get(o, c"offset".as_ptr().cast_mut()).is_null()
-        && ((is(o, c"kind".as_ptr().cast_mut(), c"door".as_ptr().cast_mut()) as i32) != 0
-            || (is(
-                o,
-                c"kind".as_ptr().cast_mut(),
-                c"window".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            || (is(
-                o,
-                c"kind".as_ptr().cast_mut(),
-                c"opening".as_ptr().cast_mut(),
-            ) as i32)
-                != 0)
-    {
-        let base: *mut i8 = opening_material(lib, p, o, slot);
-        if (*base) != 0 {
-            return base;
-        }
-    }
-    if !cabinet_type(o).is_null() {
-        return cabinet_material(p, o, slot);
-    }
-    if strcmp(slot, c"countertop".as_ptr().cast_mut()) == 0
-        || strcmp(slot, c"backsplash".as_ptr().cast_mut()) == 0
-    {
-        return if (*text(o, c"material".as_ptr().cast_mut()) as i32) != 0 {
-            text(o, c"material".as_ptr().cast_mut())
-        } else {
-            cabinet_material(p, o, slot)
-        };
-    }
-    if strcmp(slot, c"cap".as_ptr().cast_mut()) == 0
-        && !get(o, c"pony".as_ptr().cast_mut()).is_null()
-    {
-        let type_: *mut Json = find_id(
-            get(p, c"wallTypes".as_ptr().cast_mut()),
-            text(
-                get(o, c"pony".as_ptr().cast_mut()),
-                c"lowerTypeId".as_ptr().cast_mut(),
-            ),
-        );
-        let face: *mut i8 = text(
-            at(get(type_, c"layers".as_ptr().cast_mut()), 0),
-            c"material".as_ptr().cast_mut(),
-        );
-        return if strncmp(face, c"stone".as_ptr().cast_mut(), 5usize) == 0
-            || strcmp(face, c"flagstone".as_ptr().cast_mut()) == 0
-            || strncmp(face, c"brick".as_ptr().cast_mut(), 5usize) == 0
-            || strncmp(face, c"block".as_ptr().cast_mut(), 5usize) == 0
-            || strncmp(face, c"concrete".as_ptr().cast_mut(), 8usize) == 0
-        {
-            c"concrete".as_ptr().cast_mut()
-        } else {
-            c"trim-white".as_ptr().cast_mut()
-        };
-    }
-    if !get(o, c"catalogId".as_ptr().cast_mut()).is_null() {
-        let base: *mut i8 = text(get(definition(lib, o), c"slots".as_ptr().cast_mut()), slot);
-        if (*base) != 0 {
-            return base;
-        }
-    }
-    if strncmp(slot, c"left".as_ptr().cast_mut(), 4usize) == 0
-        || strncmp(slot, c"right".as_ptr().cast_mut(), 5usize) == 0
-        || strncmp(slot, c"lower-".as_ptr().cast_mut(), 6usize) == 0
-    {
-        let pony: bool = strncmp(slot, c"lower-".as_ptr().cast_mut(), 6usize) == 0;
-        let left: bool = (*(if (pony as i32) != 0 {
-            slot.offset(6isize)
-        } else {
-            slot
-        })
-        .offset(0isize) as i32)
-            == 108;
-        let type_: *mut i8 = if (pony as i32) != 0 {
-            text(
-                get(o, c"pony".as_ptr().cast_mut()),
-                c"lowerTypeId".as_ptr().cast_mut(),
-            )
-        } else {
-            text(o, c"typeId".as_ptr().cast_mut())
-        };
-        let layers: *mut Json = get(
-            find_id(get(p, c"wallTypes".as_ptr().cast_mut()), type_),
-            c"layers".as_ptr().cast_mut(),
-        );
-        let layer: *mut Json = at(
-            layers,
-            if (left as i32) != (flag(o, c"reverseLayers".as_ptr().cast_mut()) as i32) {
-                0
-            } else {
-                (count(layers) - 1)
-            },
-        );
-        if (*text(layer, c"material".as_ptr().cast_mut())) != 0 {
-            return if (is(
-                layer,
-                c"material".as_ptr().cast_mut(),
-                c"drywall".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                c"paint-white".as_ptr().cast_mut()
-            } else {
-                text(layer, c"material".as_ptr().cast_mut())
-            };
-        }
-        if (is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"foundation".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            || (is(
-                o,
-                c"kind".as_ptr().cast_mut(),
-                c"slab-footing".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-        {
-            return c"concrete".as_ptr().cast_mut();
-        }
-        return if (is(
-            o,
-            c"typeId".as_ptr().cast_mut(),
-            c"glass-wall".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            c"glass-clear".as_ptr().cast_mut()
-        } else {
-            c"paint-white".as_ptr().cast_mut()
-        };
-    }
-    if strcmp(slot, c"railing".as_ptr().cast_mut()) == 0
-        || strcmp(slot, c"balusters".as_ptr().cast_mut()) == 0
-    {
-        let style: *mut i8 = if (is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"deck-railing".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            text(
-                get(o, c"deckRail".as_ptr().cast_mut()),
-                c"style".as_ptr().cast_mut(),
-            )
-        } else {
-            text(o, c"railingStyle".as_ptr().cast_mut())
-        };
-        return if strcmp(slot, c"balusters".as_ptr().cast_mut()) == 0
-            && strcmp(style, c"metal".as_ptr().cast_mut()) == 0
-        {
-            c"metal-black".as_ptr().cast_mut()
-        } else {
-            deck_rail_material(o, style)
-        };
-    }
-    if strcmp(slot, c"rail".as_ptr().cast_mut()) == 0 {
-        return c"wood-oak".as_ptr().cast_mut();
-    }
-    if strcmp(slot, c"stringer".as_ptr().cast_mut()) == 0
-        && (is(o, c"type".as_ptr().cast_mut(), c"ramp".as_ptr().cast_mut()) as i32) != 0
-    {
-        return c"concrete".as_ptr().cast_mut();
-    }
-    if strcmp(slot, c"tread".as_ptr().cast_mut()) == 0
-        || strcmp(slot, c"treads".as_ptr().cast_mut()) == 0
-    {
-        return if (is(o, c"type".as_ptr().cast_mut(), c"ramp".as_ptr().cast_mut()) as i32) != 0 {
-            c"concrete".as_ptr().cast_mut()
-        } else {
-            c"wood-oak".as_ptr().cast_mut()
-        };
-    }
-    if strcmp(slot, c"panel".as_ptr().cast_mut()) == 0 {
-        return if (is(
-            o,
-            c"railStyle".as_ptr().cast_mut(),
-            c"glass".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            c"glass-clear".as_ptr().cast_mut()
-        } else {
-            c"paint-white".as_ptr().cast_mut()
-        };
-    }
-    if strcmp(slot, c"runner".as_ptr().cast_mut()) == 0 {
-        return c"carpet-gray".as_ptr().cast_mut();
-    }
-    if strcmp(slot, c"baluster".as_ptr().cast_mut()) == 0
-        || strcmp(slot, c"newel".as_ptr().cast_mut()) == 0
-    {
-        if is(
-            o,
-            c"type".as_ptr().cast_mut(),
-            c"spiral".as_ptr().cast_mut(),
-        ) {
-            return c"metal-black".as_ptr().cast_mut();
-        }
-        if strcmp(slot, c"baluster".as_ptr().cast_mut()) == 0
-            && (is(
-                o,
-                c"railStyle".as_ptr().cast_mut(),
-                c"cable".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-        {
-            return c"metal-stainless".as_ptr().cast_mut();
-        }
-        if (*text(o, c"railingMaterial".as_ptr().cast_mut())) != 0 {
-            return text(o, c"railingMaterial".as_ptr().cast_mut());
-        }
-        return c"trim-white".as_ptr().cast_mut();
-    }
-    if strcmp(slot, c"framing".as_ptr().cast_mut()) == 0
-        || strcmp(slot, c"sill".as_ptr().cast_mut()) == 0
-    {
-        return c"lumber-spf".as_ptr().cast_mut();
-    }
-    if strcmp(slot, c"leaf".as_ptr().cast_mut()) == 0 {
-        return c"door-white".as_ptr().cast_mut();
-    }
-    if strcmp(slot, c"hardware".as_ptr().cast_mut()) == 0 {
-        return c"metal-brushed".as_ptr().cast_mut();
-    }
-    if !get(o, c"planeId".as_ptr().cast_mut()).is_null()
-        && !get(o, c"center".as_ptr().cast_mut()).is_null()
-    {
-        if strcmp(slot, c"frame".as_ptr().cast_mut()) == 0 {
-            return c"window-frame-bronze".as_ptr().cast_mut();
-        }
-        if strcmp(slot, c"glass".as_ptr().cast_mut()) == 0 {
-            return c"glass-tinted".as_ptr().cast_mut();
-        }
-    }
-    if strcmp(slot, c"glass".as_ptr().cast_mut()) == 0 {
-        return c"glass-clear".as_ptr().cast_mut();
-    }
-    if strcmp(slot, c"frame".as_ptr().cast_mut()) == 0
-        || strcmp(slot, c"casing".as_ptr().cast_mut()) == 0
-        || strcmp(slot, c"trim".as_ptr().cast_mut()) == 0
-        || strcmp(slot, c"riser".as_ptr().cast_mut()) == 0
-        || strcmp(slot, c"risers".as_ptr().cast_mut()) == 0
-        || strcmp(slot, c"stringer".as_ptr().cast_mut()) == 0
-    {
-        return c"trim-white".as_ptr().cast_mut();
-    }
-    if strcmp(slot, c"walls".as_ptr().cast_mut()) == 0 {
-        return c"paint-white".as_ptr().cast_mut();
-    }
-    if strcmp(slot, c"soffit".as_ptr().cast_mut()) == 0 {
-        return text(settings(p), c"roofSoffitMaterial".as_ptr().cast_mut());
-    }
-    if strcmp(slot, c"gutter".as_ptr().cast_mut()) == 0 {
-        return text(settings(p), c"roofGutterMaterial".as_ptr().cast_mut());
-    }
-    if strcmp(slot, c"fascia".as_ptr().cast_mut()) == 0 {
-        return text(settings(p), c"roofFasciaMaterial".as_ptr().cast_mut());
-    }
-    if strcmp(slot, c"shaft".as_ptr().cast_mut()) == 0 {
-        return text(settings(p), c"roofCeilingMaterial".as_ptr().cast_mut());
-    }
-    if strcmp(slot, c"surface".as_ptr().cast_mut()) == 0
-        || strcmp(slot, c"decking".as_ptr().cast_mut()) == 0
-        || strcmp(slot, c"body".as_ptr().cast_mut()) == 0
-    {
-        if (*text(o, c"material".as_ptr().cast_mut())) != 0 {
-            return text(o, c"material".as_ptr().cast_mut());
-        }
-        if strcmp(slot, c"decking".as_ptr().cast_mut()) == 0
-            || ((is(o, c"kind".as_ptr().cast_mut(), c"patio".as_ptr().cast_mut()) as i32) != 0
-                && !get(o, c"pts".as_ptr().cast_mut()).is_null())
-        {
-            return deck_base_material(o);
-        }
-        if get(o, c"outline".as_ptr().cast_mut()).is_null()
-            && (!get(o, c"thickness".as_ptr().cast_mut()).is_null()
-                || !get(o, c"top".as_ptr().cast_mut()).is_null())
-        {
-            return c"concrete".as_ptr().cast_mut();
-        }
-    }
-    // Use the catalog's key. The caller may have supplied a temporary slot.
-    PlanRef::from_raw(lib.data)
-        .field(c"materials")
-        .field(CStr::from_ptr(slot))
-        .key()
-        .unwrap_or(c"")
+    // SAFETY: the input slot is used only as a query.
+    unsafe { SurfaceLookup::read(lib, p).default_for(PlanRef::from_raw(o), CStr::from_ptr(slot)) }
         .as_ptr()
         .cast_mut()
 }
 
+fn set_surface(mut plan: PlanEdit<'_>, key: &CStr, name: Option<&CStr>) -> bool {
+    if let Some(name) = name.filter(|name| !name.is_empty()) {
+        if plan.view().field(c"materials").kind() == NIL {
+            plan.replace_object(c"materials");
+        }
+        let mut materials = plan.field(c"materials");
+        if materials.view().kind() != OBJECT {
+            return false;
+        }
+        materials.set_text(key, name);
+    } else {
+        plan.field(c"materials").unset(key);
+    }
+    true
+}
+
+/// # Safety
+/// The plan must be editable, the owner readable, and supplied names
+/// terminated. Any of the inputs can belong to the plan being updated.
 #[no_mangle]
 pub unsafe extern "C" fn assign_surface(
     p: *mut Json,
@@ -1297,87 +1276,33 @@ pub unsafe extern "C" fn assign_surface(
     slot: *mut i8,
     name: *mut i8,
 ) -> bool {
-    let mut key: [i8; 768] = [0; 768];
-    if (*id(owner)) == 0 || slot.is_null() || (*slot) == 0 {
+    if slot.is_null() {
         return false;
     }
-    let n: i32 = snprintf(
-        &raw mut key as *mut i8,
-        size_of::<[i8; 768]>(),
-        c"%s:%s".as_ptr().cast_mut(),
-        id(owner),
-        slot,
-    );
-    if (n <= 0 || n >= ((size_of::<[i8; 768]>() / size_of::<i8>()) as i32)) {
+    // SAFETY: copy inputs before taking an exclusive edit of the tree.
+    let Some(key) = (unsafe { paint_key(PlanRef::from_raw(owner).id(), CStr::from_ptr(slot)) })
+    else {
         return false;
-    }
-    if !name.is_null() && (*name as i32) != 0 {
-        let mats: *mut Json = ensure(p, c"materials".as_ptr().cast_mut(), OBJECT);
-        if mats.is_null() {
-            return false;
-        }
-        setstr(mats, &raw mut key as *mut i8, name);
-    } else {
-        unset(
-            get(p, c"materials".as_ptr().cast_mut()),
-            &raw mut key as *mut i8,
-        );
-    }
-    return true;
+    };
+    let value = (!name.is_null()).then(|| unsafe { CStr::from_ptr(name) }.to_owned());
+    set_surface(unsafe { PlanEdit::from_raw(p) }, &key, value.as_deref())
 }
 
+/// # Safety
+/// The plan, owner and scene catalog must be readable. The slot must be
+/// terminated or null. The result belongs to the plan or is static.
 #[no_mangle]
 pub unsafe extern "C" fn surface_override(
     p: *mut Json,
     owner: *mut Json,
     slot: *mut i8,
 ) -> *mut i8 {
-    if owner.is_null() && strcmp(slot, c"ground".as_ptr().cast_mut()) == 0 {
-        return text(
-            get(p, c"materials".as_ptr().cast_mut()),
-            c"ground".as_ptr().cast_mut(),
-        );
-    }
-    if (*id(owner)) == 0 {
+    if slot.is_null() {
         return c"".as_ptr().cast_mut();
     }
-    let mut key: [i8; 768] = [0; 768];
-    let n: i32 = snprintf(
-        &raw mut key as *mut i8,
-        size_of::<[i8; 768]>(),
-        c"%s:%s".as_ptr().cast_mut(),
-        id(owner),
-        slot,
-    );
-    if (n < 0 || n >= ((size_of::<[i8; 768]>() / size_of::<i8>()) as i32)) {
-        return c"".as_ptr().cast_mut();
-    }
-    let mut name: *mut i8 = text(
-        get(p, c"materials".as_ptr().cast_mut()),
-        &raw mut key as *mut i8,
-    );
-    if (*name) == 0
-        && owner == get(p, c"terrain".as_ptr().cast_mut())
-        && strcmp(slot, c"surface".as_ptr().cast_mut()) == 0
-    {
-        name = text(
-            get(p, c"materials".as_ptr().cast_mut()),
-            c"terrain:terrain".as_ptr().cast_mut(),
-        );
-    }
-    if (*name) == 0 && strcmp(slot, c"duct".as_ptr().cast_mut()) == 0 && !run_info(owner).is_null()
-    {
-        return surface_override(p, owner, c"pipe".as_ptr().cast_mut());
-    }
-    let at0: *mut i8 = strchr(slot, 64);
-    if (*name) == 0 && !at0.is_null() {
-        key[((n as usize) - strlen(at0)) as usize] = 0 as i8;
-        name = text(
-            get(p, c"materials".as_ptr().cast_mut()),
-            &raw mut key as *mut i8,
-        );
-    }
-    return name;
+    unsafe { SurfaceLookup::active(p).override_for(PlanRef::from_raw(owner), CStr::from_ptr(slot)) }
+        .as_ptr()
+        .cast_mut()
 }
 
 #[no_mangle]
@@ -4540,6 +4465,161 @@ pub unsafe extern "C" fn show_materials(user: bool) {
 #[cfg(test)]
 mod material_tests {
     use super::*;
+
+    fn lookup<'a>(library: &'a json::Owned, plan: &'a json::Owned) -> SurfaceLookup<'a> {
+        SurfaceLookup {
+            library: library.view(),
+            loaded: library.view(),
+            plan: plan.view(),
+        }
+    }
+
+    #[test]
+    fn fallback_names_do_not_borrow_the_query_buffer() {
+        let library = json::Owned::from_bytes(br#"{"materials":{"oak":{"id":"oak"}}}"#).unwrap();
+        let plan = json::Owned::empty_object();
+        let source = lookup(&library, &plan);
+        let name = {
+            let query = CString::new("oak").unwrap();
+            source.default_for(plan.view(), &query)
+        };
+        assert_eq!(name, c"oak");
+        assert_eq!(
+            name.as_ptr(),
+            library
+                .view()
+                .field(c"materials")
+                .field(c"oak")
+                .key()
+                .unwrap()
+                .as_ptr()
+        );
+        assert_eq!(source.default_for(plan.view(), c"absent"), c"");
+    }
+
+    #[test]
+    fn an_override_keeps_room_precedence_and_legacy_names() {
+        let library = json::Owned::from_bytes(br#"{"mep":{"kinds":{"supply":{}}}}"#).unwrap();
+        let plan = json::Owned::from_bytes(
+            br#"{
+            "terrain":{"id":"yard"},"duct":{"id":"run","kind":"supply"},"wall":{"id":"outer@1"},
+            "materials":{"ground":"soil","yard:terrain":"stone","terrain:terrain":"sand","run:pipe":"metal",
+              "outer@1:left":"blue","outer@1:left@lobby":"pink"}} "#,
+        )
+        .unwrap();
+        let source = lookup(&library, &plan);
+        let wall = plan.view().field(c"wall");
+        assert_eq!(source.override_for(wall, c"left@lobby"), c"pink");
+        assert_eq!(source.override_for(wall, c"left@outside"), c"blue");
+        assert_eq!(
+            source.override_for(plan.view().field(c"duct"), c"duct"),
+            c"metal"
+        );
+        assert_eq!(
+            source.override_for(plan.view().field(c"terrain"), c"surface"),
+            c"sand"
+        );
+        assert_eq!(source.override_for(PlanRef::empty(), c"ground"), c"soil");
+        let too_long = CString::new(format!("left@{}", "X".repeat(768))).unwrap();
+        assert_eq!(source.override_for(wall, &too_long), c"");
+    }
+
+    #[test]
+    fn assigning_an_override_copies_inputs_before_replacing_any_material() {
+        let mut plan =
+            json::Owned::from_bytes(br#"{"o":{"id":"unit"},"materials":{"unit:top":"oak"}}"#)
+                .unwrap();
+        let key = c"unit:top";
+        let original = plan
+            .view()
+            .field(c"materials")
+            .text(key)
+            .as_ptr()
+            .cast_mut();
+        let owner = plan.view().field(c"o").as_ptr().cast_mut();
+        // SAFETY: both pointers belong to this plan. The call may replace the
+        // field that holds the input text, so do not inspect either pointer later.
+        assert!(unsafe {
+            assign_surface(
+                plan.as_mut_ptr(),
+                owner,
+                c"top".as_ptr().cast_mut(),
+                original,
+            )
+        });
+        assert!(plan.view().field(c"materials").is(key, c"oak"));
+        assert!(set_surface(plan.edit(), key, None));
+        assert!(plan.view().field(c"materials").field(key).is_null());
+        let mut invalid = json::Owned::from_bytes(br#"{"materials":[]}"#).unwrap();
+        assert!(!set_surface(invalid.edit(), key, Some(c"leather")));
+        assert_eq!(invalid.view().field(c"materials").kind(), ARRAY);
+    }
+
+    #[test]
+    fn walls_keep_layer_order_and_lower_wall_finishes() {
+        let plan = json::Owned::from_bytes(
+            br#"{
+            "wallTypes":[{"id":"a","layers":[{"material":"drywall"},{"material":"brick-red"}]},
+              {"id":"b","layers":[{"material":"stone-rough"},{"material":"blue"}]}],
+            "wall":{"typeId":"a","reverseLayers":true,"pony":{"lowerTypeId":"b"}}}"#,
+        )
+        .unwrap();
+        let source = lookup(&plan, &plan);
+        let wall = plan.view().field(c"wall");
+        assert_eq!(source.default_for(wall, c"left@entry"), c"brick-red");
+        assert_eq!(source.default_for(wall, c"right"), c"paint-white");
+        assert_eq!(source.default_for(wall, c"lower-left"), c"blue");
+        assert_eq!(source.default_for(wall, c"cap"), c"concrete");
+    }
+
+    #[test]
+    fn individual_openings_keep_style_defaults_and_old_paint() {
+        let library = json::Owned::from_bytes(
+            br#"{"styles":[
+            {"id":"door","kind":"door","family":"entry","resolved":{"hardware":"brass"}},
+            {"id":"glass","kind":"window","family":"single-hung","mats":{"frame":"copper"}}]}"#,
+        )
+        .unwrap();
+        let plan = json::Owned::from_bytes(br#"{
+            "settings":{"openingDefaults":{"window":{"glass":"tinted"},"door-exterior":{"hardware":"black"}}},
+            "materials":{"a:copper":"bronze"},
+            "o":{"kind":"door","wallId":"w","offset":1,"mulled":{"components":[
+                {"id":"a","kind":"window","style":"glass"},
+                {"id":"b","kind":"door","style":"door","location":"exterior"},
+                {"id":"c","kind":"window","style":"glass","glass":"frosted","opaqueGlass":"opaque"}]}}}"#).unwrap();
+        let source = lookup(&library, &plan);
+        let door = plan.view().field(c"o");
+        assert_eq!(source.default_for(door, c"c0:frame"), c"bronze");
+        assert_eq!(source.default_for(door, c"c0:glass"), c"glass-tinted");
+        assert_eq!(source.default_for(door, c"c1:hardware"), c"metal-black");
+        assert_eq!(source.default_for(door, c"c2:glass"), c"glass-opaque");
+        assert_eq!(source.default_for(door, c"c200:glass"), c"");
+    }
+
+    #[test]
+    fn cabinet_surfaces_respect_per_item_family_and_global_options() {
+        let library = json::Owned::from_bytes(
+            br#"{"cabinets":{"types":{"c":{"family":"wall"}},
+            "family":{"wall":{"mat":{"body":"gray","hardware":"gold"}}}}}"#,
+        )
+        .unwrap();
+        let plan = json::Owned::from_bytes(br#"{
+            "settings":{"cabinets":{"wall":{"mat":{"body":"maple","trim":"birch"}},"mat":{"top":"white"}}},
+            "materials":{"a:countertop":"oak"},
+            "o":{"id":"a","catalogId":"c","props":{"mat":{"body":"cherry"},"sink":"farmhouse"}}}"#).unwrap();
+        let source = lookup(&library, &plan);
+        let item = plan.view().field(c"o");
+        for (key, expected) in [
+            (c"countertop-run", c"oak"),
+            (c"body", c"cherry"),
+            (c"trim", c"birch"),
+            (c"top", c"white"),
+            (c"hardware", c"gold"),
+            (c"sink", c"porcelain-white"),
+        ] {
+            assert_eq!(source.default_for(item, key), expected, "{key:?}");
+        }
+    }
 
     #[test]
     fn numeric_list_tags_preserve_identity_when_columns_change() {
