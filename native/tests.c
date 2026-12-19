@@ -377,8 +377,14 @@ void update_ui(void) {
 }
 void status(void) {
 }
+static bool remove_import_in_tool;
 void set_tool(int t) {
     activate_tool(t);
+    if (remove_import_in_tool) {
+        remove_import_in_tool = false;
+        select_one(NULL);
+        unset(plan(), "cadImports");
+    }
 }
 static bool expect_headset_notice;
 void notice(const wchar_t *s) {
@@ -22278,6 +22284,12 @@ static void test_dxf_options(void) {
     CHECK(is(at(get(plan(), "cadShapes"), 8), "dash", "hidden"));
     Json *face = at(get(plan(), "cadShapes"), 6);
     CHECK(flag(face, "closed") && count(get(face, "pts")) == 3 && !count(property(plan(), "terrain.points")));
+    // The tool switch can dispatch a command that removes the placed row.
+    // No revision change is needed for the importer to detect the deletion.
+    dialog_test = setup_dxf;
+    remove_import_in_tool = true;
+    CHECK(import_drawing(path, NULL) == 0 && !dialog_test && !remove_import_in_tool);
+    CHECK(!app.sel && !get(plan(), "cadImports"));
     CHECK(DeleteFileW(path));
     select_one(NULL);
     release_doc(&app.doc);

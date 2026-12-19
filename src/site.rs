@@ -352,7 +352,7 @@ pub unsafe extern "C" fn terrain_edit() -> *mut Json {
     drawing.field(c"terrain").as_mut_ptr()
 }
 
-fn prepare_terrain(drawing: &mut PlanEdit<'_>, site: PlanRef<'_>) {
+pub(crate) fn prepare_terrain(drawing: &mut PlanEdit<'_>, site: PlanRef<'_>) {
     if drawing.view().field(c"terrain").kind() != OBJECT {
         let initial = terrain_defaults(drawing.view(), site);
         drawing.replace(c"terrain", initial);

@@ -17,11 +17,6 @@ const STORE: i32 = 1;
 const PERIMETER: i32 = 2;
 const ELEVATION: i32 = 3;
 
-/// A pointer for native functions that only read the text.
-fn cptr(s: &CStr) -> *mut i8 {
-    s.as_ptr().cast_mut()
-}
-
 /// A list index for a native index. Negative values never match an entry.
 fn slot(i: i32) -> usize {
     usize::try_from(i).unwrap_or(usize::MAX)
@@ -1006,14 +1001,9 @@ fn move_items(dst: &mut Out, src: &mut Out, key: &CStr) {
     }
 }
 
-/// # Safety
-/// The open plan must be live, and nothing else may edit it during the call.
-unsafe fn apply_survey(t: &mut json::Owned) {
-    if t.view().count() == 0 {
-        return;
-    }
-    // SAFETY: the terrain belongs to the open plan, guaranteed by the caller.
-    let mut terrain = unsafe { Out::from_raw(terrain_edit()) };
+fn apply_survey(plan: &mut Out, site: PlanRef, t: &mut json::Owned) {
+    prepare_terrain(plan, site);
+    let mut terrain = plan.field(c"terrain");
     let mut survey = t.edit();
     if let Some(perimeter) = survey.view().field(c"perimeter").duplicate() {
         terrain.replace(c"perimeter", perimeter);
@@ -1224,115 +1214,186 @@ fn drawing_title(name: &CStr) -> CString {
     CString::new(title).unwrap_or_default()
 }
 
-/* Stage drawings, annotations and site geometry together. A failed conversion
-or empty layer selection cannot leave half a drawing in the plan. */
+struct PlacedDrawing {
+    floor: i32,
+    group: Option<i32>,
+}
+
+/// Stage drawings, annotations and site geometry together. No Windows
+/// messages are sent until the edit and every borrowed row have ended.
+fn append_drawing(
+    mut plan: Out,
+    site: PlanRef,
+    src: Source,
+    name: &CStr,
+    options: PlanRef,
+    mut floor: i32,
+    bounds: Bounds,
+) -> Option<PlacedDrawing> {
+    let target = plan.view().field(c"levels").at(floor);
+    if target.is_null() {
+        return None;
+    }
+    let level = target.id().to_owned();
+    let mut job = Drawing::new(src, options);
+    match options.text(c"placement") {
+        placement if placement == c"beside" && bounds.valid => {
+            job.at = v((bounds.hi.x + 120.5).floor(), (bounds.lo.y + 0.5).floor());
+        }
+        placement if placement == c"origin" || placement == c"beside" => job.at = v(0.0, 0.0),
+        _ => {}
+    }
+    if !job.ext.valid || job.at.x.abs() > 1e10 || job.at.y.abs() > 1e10 {
+        return None;
+    }
+    let terrain = plan.view().field(c"terrain");
+    let mut survey = job.terrain_data(terrain.field(c"perimeter").count() == 0);
+    if job.failed {
+        return None;
+    }
+    if survey.view().count() != 0 && terrain.kind() == OBJECT {
+        for key in [c"points", c"lines"] {
+            if survey.view().has(key) && !matches!(terrain.field(key).kind(), NIL | ARRAY) {
+                return None;
+            }
+        }
+    }
+    let mut group = None;
+    if job.count == 0 {
+        if survey.view().count() == 0 {
+            return None;
+        }
+        let levels = plan.view().field(c"levels");
+        floor = levels.child_index(first_site_floor(plan.view()).as_ptr().cast_mut())?;
+    } else if options.is(c"mode", c"editable") {
+        let mut staged = json::Owned::empty_object();
+        let mut edit = Editable {
+            job: &mut job,
+            staged: staged.edit(),
+            level: &level,
+            objects: 0,
+            vertices: 0,
+        };
+        for (index, item) in src.items().enumerate() {
+            if edit.job.uses[index] == STORE {
+                edit.item(item);
+                if edit.job.failed {
+                    return None;
+                }
+            }
+        }
+        if edit.objects == 0 {
+            return None;
+        }
+        let keys = [c"cadShapes", c"annotations"];
+        for key in keys {
+            if staged.view().has(key) && !matches!(plan.view().field(key).kind(), NIL | ARRAY) {
+                return None;
+            }
+        }
+        for key in keys {
+            move_items(&mut plan, &mut staged.edit(), key);
+        }
+    } else {
+        let id = entity_name(b'c');
+        let data = job.pack_drawing(Some(&id), Some(name))?;
+        let map = filtered_map(data.view(), options);
+        group = Some(plan.view().field(c"cadImports").count());
+        let mut placed = place_group(&mut plan, data, &level, job.at, map)?;
+        placed.set_text(c"name", &drawing_title(name));
+    }
+    if survey.view().count() != 0 {
+        apply_survey(&mut plan, site, &mut survey);
+    }
+    Some(PlacedDrawing { floor, group })
+}
 
 /// # Safety
-/// The open plan must be live, and nothing else may edit it, the drawing or
-/// the options during the call.
-unsafe fn apply_drawing(src: Source, name: &CStr, options: PlanRef, interactive: bool) -> bool {
-    let levels = get(plan(), cptr(c"levels"));
+/// The editor grants exclusive access to the live drawing. The source
+/// and options are independent of both the plan and the library.
+unsafe fn apply_drawing(src: Source, name: &CStr, options: PlanRef) -> Option<PlacedDrawing> {
+    // SAFETY: the plan stays read-only through floor lookup and measurement.
+    let current = plan();
+    let levels = unsafe { PlanRef::from_raw(current) }.field(c"levels");
     let level = options.text(c"levelId");
-    let mut target = if level.is_empty() {
-        floor_data()
+    let floor = if level.is_empty() {
+        app().level.get()
     } else {
-        find_id(levels, cptr(level))
+        levels.id_index(level)?
     };
+    let target = levels.at(floor);
     if target.is_null() {
-        return false;
+        return None;
     }
-    let mut job = Drawing::new(src, options);
-    let placement = options.text(c"placement");
-    if placement == c"beside" {
-        let b = drawing_bounds(plan(), id(target));
-        job.at = if b.valid {
-            v((b.hi.x + 120.5).floor(), (b.lo.y + 0.5).floor())
+    let bounds = if options.is(c"placement", c"beside") {
+        // SAFETY: layout reads the drawing and caches table sizes separately.
+        unsafe { drawing_bounds(current, target.id().as_ptr().cast_mut()) }
+    } else {
+        Bounds::default()
+    };
+    // SAFETY: all plan reads have ended. The library is separate read-only data.
+    let (plan, site) = unsafe {
+        (
+            Out::from_raw(current),
+            PlanRef::from_raw(scene_library().data).field(c"site"),
+        )
+    };
+    append_drawing(plan, site, src, name, options, floor, bounds)
+}
+
+impl PlacedDrawing {
+    /// # Safety
+    /// The caller owns the active editor and just completed this placement.
+    unsafe fn select(self, mark: DrawingMark) -> Option<DrawingMark> {
+        if !mark.current() {
+            return None;
+        }
+        // SAFETY: capture only stable identities, before any callbacks.
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        let level = drawing.field(c"levels").at(self.floor);
+        let floor = DrawingRow::capture(drawing, c"levels", level.as_ptr().cast_mut())?
+            .on_floor(self.floor);
+        let placed = if let Some(index) = self.group {
+            let row = drawing.field(c"cadImports").at(index);
+            Some(
+                DrawingRow::capture(drawing, c"cadImports", row.as_ptr().cast_mut())?
+                    .on_floor(self.floor),
+            )
         } else {
-            v(0.0, 0.0)
+            None
         };
-    } else if placement == c"origin" {
-        job.at = v(0.0, 0.0);
-    }
-    if !job.ext.valid || job.at.x.abs() > 10000000000.0 || job.at.y.abs() > 10000000000.0 {
-        job.failed = true;
-    }
-    let mut survey = job.terrain_data(
-        PlanRef::from_raw(plan())
-            .field(c"terrain")
-            .field(c"perimeter")
-            .count()
-            == 0,
-    );
-    let mut placed: *mut Json = null_mut();
-    let mut imported = false;
-    if job.count != 0 && !job.failed {
-        if options.text(c"mode") == c"editable" {
-            let mut staged = json::Owned::empty_object();
-            let mut edit = Editable {
-                job: &mut job,
-                staged: staged.edit(),
-                level: PlanRef::from_raw(target).text(c"id"),
-                objects: 0,
-                vertices: 0,
-            };
-            let mut i = 0;
-            while i < src.len() && !edit.job.failed {
-                if edit.job.uses[i] == STORE {
-                    edit.item(src.item(i));
-                }
-                i += 1;
-            }
-            let objects = edit.objects;
-            if !job.failed && objects != 0 {
-                let mut plan_out = Out::from_raw(plan());
-                let mut staged_out = staged.edit();
-                move_items(&mut plan_out, &mut staged_out, c"cadShapes");
-                move_items(&mut plan_out, &mut staged_out, c"annotations");
-                imported = true;
-            }
-        } else {
-            let mut serial = json::Owned::empty_object();
-            assign_entity_id(serial.edit().as_mut_ptr(), cptr(c"cadData"));
-            let data = job.pack_drawing(Some(serial.view().text(c"id")), Some(name));
-            core::mem::drop(serial);
-            if let Some(mut data) = data {
-                let mut map = filtered_map(data.view(), options);
-                placed = place_import(
-                    plan(),
-                    data.edit().as_mut_ptr(),
-                    id(target),
-                    job.at,
-                    map.edit().as_mut_ptr(),
-                );
-                if !placed.is_null() {
-                    Out::from_raw(placed).set_text(c"name", &drawing_title(name));
-                    imported = true;
-                }
-            }
+        if self.floor != app().level.get() {
+            // SAFETY: the index was resolved on the active drawing above.
+            unsafe { change_floor(self.floor) };
         }
-        if !imported {
-            job.failed = true;
+        let expected = mark.on_floor(self.floor);
+        if !expected.current()
+            || floor.locate(unsafe { PlanRef::from_raw(plan()) }) != Some(self.floor)
+        {
+            return None;
         }
-    }
-    if !job.failed && survey.view().count() != 0 {
-        apply_survey(&mut survey);
-        if !imported {
-            target = site_floor(plan());
+        // SAFETY: no borrowed plan storage crosses the tool callback.
+        unsafe { set_tool(SELECT_TOOL) };
+        if !expected.current() {
+            return None;
         }
-        imported = true;
-    }
-    if interactive && imported {
-        let mut i = 0;
-        while i < count(levels) {
-            if at(levels, i) == target && i != app().level.get() {
-                change_floor(i);
-            }
-            i += 1;
+        // SAFETY: resolve both rows again after the last message dispatch.
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        if floor.locate(drawing) != Some(self.floor) {
+            return None;
         }
-        set_tool(SELECT_TOOL);
-        select_one(placed);
+        let selected = match placed {
+            Some(row) => drawing
+                .field(c"cadImports")
+                .at(row.locate(drawing)?)
+                .as_ptr()
+                .cast_mut(),
+            None => null_mut(),
+        };
+        // SAFETY: the row is live or this clears selection. No messages are sent.
+        unsafe { select_one(selected) };
+        Some(expected)
     }
-    imported
 }
 
 /// # Safety
@@ -1353,7 +1414,7 @@ pub unsafe extern "C" fn import_dxf(path: *mut u16) -> bool {
     if src.file.units == 0 {
         o.set_text(c"units", c"in");
     }
-    unsafe { apply_drawing(src, c"Drawing", options.view(), false) }
+    unsafe { apply_drawing(src, c"Drawing", options.view()) }.is_some()
 }
 
 /* Import dialog */
@@ -1650,17 +1711,13 @@ fn paint_import(
     canvas.window_caption(status, &caption);
 }
 
-/// Initial import options. Fills `layers` with copies of the used layers.
-///
-/// # Safety
-/// The open plan must be null or live.
-unsafe fn drawing_defaults(src: Source, mut layers: Out) -> json::Owned {
+/// Initial import options and copies of only the layers used in the file.
+fn drawing_defaults(src: Source, mut layers: Out, level: &CStr, beside: bool) -> json::Owned {
     let mut options = json::Owned::empty_object();
     let mut o = options.edit();
     o.set_text(c"units", guess_unit(src.file).id.text());
-    o.set_text(c"levelId", PlanRef::from_raw(floor_data()).id());
+    o.set_text(c"levelId", level);
     o.set_text(c"mode", c"group");
-    let beside = drawing_bounds(plan(), level_id()).valid;
     o.set_text(c"placement", if beside { c"beside" } else { c"origin" });
     o.set_flag(c"points", false);
     o.set_flag(c"text", true);
@@ -1822,10 +1879,11 @@ pub unsafe fn import_drawing_file(path: &DrawingPath, converter: Option<&Drawing
     let name = source_name(path);
     let mut used = json::Owned::empty_array();
     // SAFETY: the current floor and drawing are read only during setup.
-    let mut options = unsafe { drawing_defaults(Source::decoded(&file), used.edit()) };
-    let mut fields = import_controls(&name, &file.header, used.view().count(), unsafe {
-        PlanRef::from_raw(plan())
-    });
+    let active = unsafe { PlanRef::from_raw(plan()) };
+    let level = active.field(c"levels").at(app().level.get()).id();
+    let beside = unsafe { drawing_bounds(plan(), level.as_ptr().cast_mut()) }.valid;
+    let mut options = drawing_defaults(Source::decoded(&file), used.edit(), level, beside);
+    let mut fields = import_controls(&name, &file.header, used.view().count(), active);
     let layers = CadLayers::read(used.view(), PlanRef::empty());
     std::mem::drop(used);
     let Some(initial) = options.view().duplicate() else {
@@ -1862,11 +1920,20 @@ pub unsafe fn import_drawing_file(path: &DrawingPath, converter: Option<&Drawing
     if !state.current() {
         return 0;
     }
-    if unsafe { apply_drawing(Source::decoded(&state.file), &name, options.view(), true) } {
-        1
-    } else {
-        -2
-    }
+    let Some(mark) = DrawingMark::capture() else {
+        return 0;
+    };
+    // SAFETY: the dialog is closed, the source and options are private,
+    // and state.current() confirmed the original editor is still active.
+    let Some(placed) =
+        (unsafe { apply_drawing(Source::decoded(&state.file), &name, options.view()) })
+    else {
+        return -2;
+    };
+    // SAFETY: the edit ended with the same drawing active and no callbacks.
+    let selected = unsafe { placed.select(mark) };
+    std::mem::drop(_cursor);
+    i32::from(selected.is_some_and(DrawingMark::current))
 }
 
 /// # Safety
@@ -2201,6 +2268,27 @@ mod tests {
         let job = Drawing::new(file.source(), hidden.view());
         assert_eq!(job.uses[..4], [SKIP; 4]);
         assert_eq!(job.uses[4], STORE);
+    }
+
+    #[test]
+    fn rejected_placement_keeps_the_destination_unchanged() {
+        let file = File::parse(ORDERED);
+        let draft = tree(r#"{"units":"in","mode":"editable"}"#);
+        let mut plan = tree(r#"{"levels":[{"id":"F"}],"cadShapes":{"damaged":1}}"#);
+        let before = plan.view().stamp(0);
+        for floor in [-1, 0, 1] {
+            assert!(append_drawing(
+                plan.edit(),
+                PlanRef::empty(),
+                file.source(),
+                c"a.dxf",
+                draft.view(),
+                floor,
+                Bounds::default()
+            )
+            .is_none());
+            assert_eq!(plan.view().stamp(0), before);
+        }
     }
 
     #[test]

@@ -374,9 +374,7 @@ fn repair_imports(p: &mut PlanEdit<'_>, loading: bool) {
         let mut items = p.field(c"cadImports");
         let mut o = items.at(i);
         if o.view().id().is_empty() {
-            // SAFETY: this edit has exclusive use of the import, and the call only
-            // sets its ID.
-            unsafe { assign_entity_id(o.as_mut_ptr(), c"cadImports".as_ptr().cast_mut()) };
+            o.set_text(c"id", &entity_name(b'c'));
         }
         if !valid_level {
             o.set_text(c"levelId", &base);
@@ -424,6 +422,83 @@ pub unsafe extern "C" fn normalize_imports(p: *mut Json, loading: bool) {
     repair_imports(&mut unsafe { PlanEdit::from_raw(p) }, loading);
 }
 
+/// Everything that must be read before changing the drawing. A native
+/// caller can pass a source, name or layer map from inside this same plan.
+struct Placement {
+    level: CString,
+    key: CString,
+    title: CString,
+    insert_file: bool,
+}
+
+impl Placement {
+    fn check(plan: PlanRef, data: PlanRef, level: &CStr) -> Option<Self> {
+        let items = plan.field(c"cadImports");
+        let files = plan.field(c"cadData");
+        let key = data.id();
+        if key.is_empty()
+            || plan.field(c"levels").find_id(level).is_null()
+            || data.field(c"shapes").count() == 0
+            || data.field(c"layers").count() == 0
+            || items.count() >= 1024
+            || !matches!(items.kind(), NIL | ARRAY)
+            || !matches!(files.kind(), NIL | OBJECT)
+        {
+            return None;
+        }
+        let existing = files.field(key);
+        if !existing.is_null() && !existing.same_value(data) {
+            return None;
+        }
+        Some(Self {
+            level: level.to_owned(),
+            key: key.to_owned(),
+            title: drawing_name(data.text(c"name")).to_owned(),
+            insert_file: existing.is_null(),
+        })
+    }
+
+    fn place<'a>(
+        self,
+        plan: &'a mut PlanEdit<'_>,
+        data: Option<json::Owned>,
+        pos: V,
+        mapping: Option<json::Owned>,
+    ) -> Option<PlanEdit<'a>> {
+        if self.insert_file {
+            let file = data?;
+            plan.ensure_object(c"cadData").replace(&self.key, file);
+        }
+        plan.ensure_array(c"cadImports");
+        let mut row = plan.append_entity(c"cadImports", Some(&self.level));
+        row.set_text(c"src", &self.key);
+        row.set_text(c"name", &self.title);
+        row.set_xy(pos);
+        row.set_number(c"rotation", 0.0);
+        row.set_number(c"scale", 1.0);
+        if let Some(map) = mapping.filter(|map| map.view().count() != 0) {
+            row.replace(c"layerMap", map);
+        }
+        Some(row)
+    }
+}
+
+/// Move the decoded data directly into the drawing. Later placements of
+/// the same file share the stored geometry and have separate layer maps.
+pub(crate) fn place_group<'a>(
+    plan: &'a mut PlanEdit<'_>,
+    data: json::Owned,
+    level: &CStr,
+    pos: V,
+    mapping: json::Owned,
+) -> Option<PlanEdit<'a>> {
+    let slot = Placement::check(plan.view(), data.view(), level)?;
+    slot.place(plan, Some(data), pos, Some(mapping))
+}
+
+/// # Safety
+/// The caller lends a live editable drawing, readable trees (or null)
+/// and a terminated level name. The returned placement belongs to the plan.
 #[no_mangle]
 pub unsafe extern "C" fn place_import(
     p: *mut Json,
@@ -432,48 +507,33 @@ pub unsafe extern "C" fn place_import(
     pos: V,
     mapping: *mut Json,
 ) -> *mut Json {
-    if data.is_null()
-        || (*id(data)) == 0
-        || find_id(get(p, c"levels".as_ptr().cast_mut()), level).is_null()
-        || count(get(data, c"shapes".as_ptr().cast_mut())) == 0
-        || count(get(data, c"layers".as_ptr().cast_mut())) == 0
-        || count(get(p, c"cadImports".as_ptr().cast_mut())) >= 1024
-    {
-        return null_mut::<Json>();
+    if level.is_null() {
+        return null_mut();
     }
-    let files: *mut Json = ensure(p, c"cadData".as_ptr().cast_mut(), OBJECT);
-    if files.is_null() {
-        return null_mut::<Json>();
-    }
-    let old: *mut Json = get(files, id(data));
-    if !old.is_null() && old != data {
-        let mut compare: Json = *old;
-        compare.key = (*data).key;
-        if json_stamp(0u64, &raw mut compare) != json_stamp(0u64, data) {
-            return null_mut::<Json>();
-        }
-    }
-    if old.is_null() {
-        put(files, id(data), copy(data));
-    }
-    let o: *mut Json = create(p, c"cadImports".as_ptr().cast_mut(), level);
-    setstr(o, c"src".as_ptr().cast_mut(), id(data));
-    setstr(
-        o,
-        c"name".as_ptr().cast_mut(),
-        if (*text(data, c"name".as_ptr().cast_mut()) as i32) != 0 {
-            text(data, c"name".as_ptr().cast_mut())
+    // SAFETY: the caller supplies readable inputs. End all shared borrows
+    // before adding either a new source file or another placement.
+    let (slot, file, map) = unsafe {
+        let data = PlanRef::from_raw(data);
+        let Some(slot) = Placement::check(PlanRef::from_raw(p), data, CStr::from_ptr(level)) else {
+            return null_mut();
+        };
+        let file = if slot.insert_file {
+            data.duplicate()
         } else {
-            c"Drawing".as_ptr().cast_mut()
-        },
-    );
-    setxy(o, pos);
-    setnum(o, c"rotation".as_ptr().cast_mut(), 0.0f64);
-    setnum(o, c"scale".as_ptr().cast_mut(), 1.0f64);
-    if count(mapping) != 0 {
-        put(o, c"layerMap".as_ptr().cast_mut(), copy(mapping));
-    }
-    return o;
+            None
+        };
+        let map = PlanRef::from_raw(mapping);
+        let map = if map.count() != 0 {
+            map.duplicate()
+        } else {
+            None
+        };
+        (slot, file, map)
+    };
+    // SAFETY: only detached data is used during this exclusive edit.
+    let mut drawing = unsafe { PlanEdit::from_raw(p) };
+    slot.place(&mut drawing, file, pos, map)
+        .map_or(null_mut(), |mut row| row.as_mut_ptr())
 }
 
 pub(crate) fn layer_hidden(o: PlanRef<'_>, name: &CStr) -> bool {
@@ -1828,39 +1888,51 @@ mod tests {
         assert!(dark != 0xffff00 && (dark & 0xff) == 0);
     }
 
-    /// A parsed tree that frees itself.
-    struct Doc(*mut Json);
-
-    impl Doc {
-        fn new(text: &str) -> Self {
-            let mut bytes = CString::new(text).unwrap().into_bytes_with_nul();
-            // SAFETY: parse reads the text before its terminator and returns a new tree.
-            let root = unsafe { parse(bytes.as_mut_ptr().cast(), bytes.len() - 1) };
-            assert!(!root.is_null(), "valid JSON");
-            Self(root)
-        }
-
-        fn view(&self) -> PlanRef<'_> {
-            // SAFETY: this guard owns the tree, and edits borrow it exclusively.
-            unsafe { PlanRef::from_raw(self.0) }
-        }
-
-        fn edit(&mut self) -> PlanEdit<'_> {
-            // SAFETY: as above.
-            unsafe { PlanEdit::from_raw(self.0) }
-        }
+    fn tree(text: &str) -> json::Owned {
+        json::Owned::from_bytes(text.as_bytes()).unwrap()
     }
 
-    impl Drop for Doc {
-        fn drop(&mut self) {
-            // SAFETY: the guard is the only owner.
-            unsafe { crate::drop(self.0) }
+    #[test]
+    fn placement_reuses_only_identical_files_and_takes_ownership_once() {
+        let mut plan = tree(r#"{"levels":[{"id":"L"}]}"#);
+        let source = r#"{"id":"a","layers":[{}],"shapes":[{"x":1}]}"#;
+        let data = tree(source);
+        let original = data.view().as_ptr();
+        let map = tree(r#"{"Walls":"walls"}"#);
+        let mut edit = plan.edit();
+        let row = place_group(&mut edit, data, c"L", v(1., 2.), map).unwrap();
+        assert_eq!(row.view().text(c"name"), c"Drawing");
+        assert_eq!(row.view().field(c"layerMap").text(c"Walls"), c"walls");
+        let row = place_group(&mut edit, tree(source), c"L", v(2., 3.), tree("{}")).unwrap();
+        assert!(!row.view().has(c"layerMap"));
+        assert_eq!(edit.view().field(c"cadData").field(c"a").as_ptr(), original);
+        let before = edit.view().stamp(0);
+        for changed in [source.replace("1", "2"), source.replace("x", "y")] {
+            assert!(place_group(&mut edit, tree(&changed), c"L", v(0., 0.), tree("{}")).is_none());
+        }
+        assert_eq!(edit.view().stamp(0), before);
+    }
+
+    #[test]
+    fn malformed_or_full_import_collections_do_not_receive_orphaned_files() {
+        let data = r#"{"id":"a","layers":[{}],"shapes":[{}]}"#;
+        for items in [
+            String::from("{}"),
+            format!("[{}]", vec!["{}"; 1024].join(",")),
+        ] {
+            let mut plan = tree(&format!(
+                r#"{{"levels":[{{"id":"L"}}],"cadImports":{items}}}"#
+            ));
+            assert!(
+                place_group(&mut plan.edit(), tree(data), c"L", v(0., 0.), tree("{}")).is_none()
+            );
+            assert!(!plan.view().has(c"cadData"));
         }
     }
 
     #[test]
     fn outlines_mirrored_and_turned_drawings() {
-        let mut p = Doc::new(
+        let mut p = tree(
             r#"{"cadData":{"d":{"w":10,"h":4}},"cadImports":[
                 {"src":"d","x":1,"y":2,"scale":2,"mirrorY":true},{"src":"gone"}]}"#,
         );
@@ -1887,7 +1959,7 @@ mod tests {
 
     #[test]
     fn repairs_imports_and_drops_unused_data() {
-        let mut p = Doc::new(
+        let mut p = tree(
             r##"{"levels":[{"id":"L0","kind":"site"},{"id":"L1","kind":"floor"}],
             "userLayers":[{"id":"mine"}],
             "cadData":{"a":{"name":"Site","layers":[{"name":"0"},{"color":"#FFFFFF"}],
@@ -1932,8 +2004,8 @@ mod tests {
     #[test]
     fn layer_form_owns_names_counts_and_only_its_editable_fields() {
         let table = {
-            let rows = Doc::new(r##"[{"name":"A","count":3,"color":"#ff0000"},{"name":"B"}]"##);
-            let shapes = Doc::new(r#"[{"l":0},{"l":1},{"l":1}]"#);
+            let rows = tree(r##"[{"name":"A","count":3,"color":"#ff0000"},{"name":"B"}]"##);
+            let shapes = tree(r#"[{"l":0},{"l":1},{"l":1}]"#);
             CadLayers::read(rows.view(), shapes.view())
         };
         assert_eq!(table.rows[0].count, 3);
@@ -1941,7 +2013,7 @@ mod tests {
         assert_eq!(table.rows[1].count, 2);
         assert_eq!(table.rows[1].name.as_c_str(), c"B");
         for mode in [CadMapping::Walls, CadMapping::Placed, CadMapping::New] {
-            let mut options = Doc::new(
+            let mut options = tree(
                 r#"{"scale":2,"layerMap":{"A":"walls"},"convert":{"A":"elevation"},"hidden":["B"]}"#,
             );
             let mut form = table.form(mode, options.view());
@@ -1978,12 +2050,12 @@ mod tests {
 
     #[test]
     fn maps_layers_by_name() {
-        let built = Doc::new(
+        let built = tree(
             r#"[{"id":"walls","name":"walls"},{"id":"cad-import","name":"x"},
                 {"id":"walls-ghost","name":"y"},{"id":"doors","name":"Doors"}]"#,
         );
-        let custom = Doc::new(r#"[{"id":"u1","name":"Deck"}]"#);
-        let extra = Doc::new(r#"[{"id":"cad:Beam","name":"Beam"}]"#);
+        let custom = tree(r#"[{"id":"u1","name":"Deck"}]"#);
+        let extra = tree(r#"[{"id":"cad:Beam","name":"Beam"}]"#);
         let targets = mapping_targets(built.view(), custom.view(), extra.view());
         let ids: Vec<&CStr> = targets.iter().map(|t| &*t.id).collect();
         assert_eq!(
@@ -1997,7 +2069,7 @@ mod tests {
         let long = CString::new(format!("{}\u{e9}", "x".repeat(505))).unwrap();
         assert_eq!(matching_layer(&targets, &long).count_bytes(), 4 + 505);
 
-        let mut o = Doc::new("{}");
+        let mut o = tree("{}");
         map_layer(&mut o.edit(), c"A", c"walls");
         map_layer(&mut o.edit(), c"A", c"cad:A");
         assert_eq!(mapped_layer(o.view(), c"A"), c"cad:A");
@@ -2008,21 +2080,21 @@ mod tests {
 
     #[test]
     fn lists_created_layers_once() {
-        let p = Doc::new(
+        let p = tree(
             r#"{"cadImports":[{"layerMap":{"1":"cad:B","2":"cad:","3":"walls","4":7}},{},
                 {"layerMap":{"1":"cad:A","2":"cad:B"}}]}"#,
         );
         assert_eq!(created_layers(p.view()), [c"cad:B", c"cad:A"]);
-        let hidden = Doc::new(r#"{"hidden":["Walls","Notes"]}"#);
+        let hidden = tree(r#"{"hidden":["Walls","Notes"]}"#);
         assert!(layer_hidden(hidden.view(), c"Notes"));
         assert!(!layer_hidden(hidden.view(), c"notes"));
-        let shapes = Doc::new(r#"[{"l":0},{"l":1},{"l":1},{"l":2},{"l":-1},{}]"#);
+        let shapes = tree(r#"[{"l":0},{"l":1},{"l":1},{"l":2},{"l":-1},{}]"#);
         assert_eq!(layer_counts(shapes.view(), 2), [2, 2]);
     }
 
     #[test]
     fn imported_paths_keep_only_complete_pairs_and_stop_at_the_visitor() {
-        let plan = Doc::new(
+        let plan = tree(
             r#"{"cadData":{"d":{"layers":[{"name":"A"}],"shapes":[
             {"l":0,"t":"pl","p":[0,1,2,3,4],"h":[90,0]},
             {"l":0,"t":"pt"}]}},"cadImports":[{"src":"d"}]}"#,
@@ -2056,7 +2128,7 @@ mod tests {
 
     #[test]
     fn visits_shapes_in_plan_coordinates() {
-        let p = Doc::new(
+        let p = tree(
             r##"{"cadData":{"d":{"layers":[{"name":"A","color":"#102030"}],"shapes":[
                 {"l":0,"t":"pl","p":[0,0,1,2,"x",3]},{"l":1,"t":"pt"},{"l":0.5,"t":"pt"},
                 {"l":0,"t":"pl","p":[0,0]},{"l":0,"t":"ci","r":0},{"l":0,"t":"??"},

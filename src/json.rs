@@ -385,6 +385,36 @@ impl<'a> Node<'a> {
         result
     }
 
+    /// Compare a value independently of the name its parent gave it.
+    /// Nested keys, array order and the stored bits of numbers still matter.
+    fn same_value(self, other: Self) -> bool {
+        if self.0 == other.0 {
+            return true;
+        }
+        let a = self.item();
+        let b = other.item();
+        if a.kind != b.kind {
+            return false;
+        }
+        match a.kind {
+            NUMBER | J_BOOL => a.number.to_bits() == b.number.to_bits(),
+            STRING => self.value() == other.value(),
+            _ => {
+                a.n == b.n
+                    && self
+                        .children()
+                        .zip(other.children())
+                        .all(|pair| match pair {
+                            (Some(left), Some(right)) => {
+                                left.key() == right.key() && left.same_value(right)
+                            }
+                            (None, None) => true,
+                            _ => false,
+                        })
+            }
+        }
+    }
+
     /// Hash native values directly so redraw checks need no encoded copy.
     fn stamp(self, mut h: u64) -> u64 {
         let item = self.item();
@@ -467,6 +497,15 @@ impl<'a> PlanRef<'a> {
     /// Identity, not value equality. Distinct walls may have the same shape.
     pub(crate) fn same_node(self, other: Self) -> bool {
         raw(self.0) == raw(other.0)
+    }
+
+    /// Compare values without treating their parent field names as data.
+    pub(crate) fn same_value(self, other: Self) -> bool {
+        match (self.0, other.0) {
+            (Some(a), Some(b)) => a.same_value(b),
+            (None, None) => true,
+            _ => false,
+        }
     }
 
     pub(crate) fn is_null(self) -> bool {
