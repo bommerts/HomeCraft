@@ -5206,10 +5206,10 @@ struct Step {
     pub project: *mut Item,
     pub site: *mut Item,
     pub application: *mut Item,
-    pub omissions: *mut Json,
+    pub omissions: Vec<(String, i32)>,
     pub scale: f64,
     pub angle_scale: f64,
-    pub units: *mut i8,
+    pub units: &'static str,
     pub shift: V,
     pub assumed: bool,
 }
@@ -6090,27 +6090,16 @@ unsafe fn relationships(s: *mut Step, p: *mut Json) -> bool {
     if (*s).scale <= 0.0f64 || (*s).scale >= 1000000.0f64 {
         return false;
     }
-    (*s).units = if fabs(m - 1.0f64) < 1e-09f64 {
-        c"metres".as_ptr().cast_mut()
-    } else {
-        (if fabs(m - 0.001f64) < 1e-09f64 {
-            c"millimetres".as_ptr().cast_mut()
-        } else {
-            (if fabs(m - 0.01f64) < 1e-09f64 {
-                c"centimetres".as_ptr().cast_mut()
-            } else {
-                (if fabs(m - 0.0254f64) < 1e-09f64 {
-                    c"inches".as_ptr().cast_mut()
-                } else {
-                    (if fabs(m - 12.0f64 * 0.0254f64) < 1e-09f64 {
-                        c"feet".as_ptr().cast_mut()
-                    } else {
-                        c"custom length units".as_ptr().cast_mut()
-                    })
-                })
-            })
-        })
-    };
+    (*s).units = [
+        (1.0, "metres"),
+        (0.001, "millimetres"),
+        (0.01, "centimetres"),
+        (0.0254, "inches"),
+        (12. * 0.0254, "feet"),
+    ]
+    .into_iter()
+    .find(|(size, _)| (m - size).abs() < 1e-9)
+    .map_or("custom length units", |(_, name)| name);
     let marked: *mut Token = unpack(specification(
         s,
         (*s).project,
@@ -6122,8 +6111,7 @@ unsafe fn relationships(s: *mut Step, p: *mut Json) -> bool {
         c"units".as_ptr().cast_mut(),
         if (eq(marked, c"'imperial'".as_ptr().cast_mut()) as i32) != 0
             || (!eq(marked, c"'metric'".as_ptr().cast_mut())
-                && (strcmp((*s).units, c"feet".as_ptr().cast_mut()) == 0
-                    || strcmp((*s).units, c"inches".as_ptr().cast_mut()) == 0))
+                && matches!((*s).units, "feet" | "inches"))
         {
             c"imperial".as_ptr().cast_mut()
         } else {
@@ -9843,15 +9831,23 @@ unsafe fn omit_item(s: *mut Step, e: *mut Item) {
     }
     (*e).consumed = true;
     let name = token_text(&raw const (*e).type_);
-    let mut key = if (3..72).contains(&name.len()) && count((*s).omissions) < 24 {
-        name.to_ascii_uppercase()
-    } else {
-        b"Other".to_vec()
-    };
-    key.push(0);
-    let key: *mut i8 = key.as_mut_ptr().cast();
-    setnum((*s).omissions, key, num((*s).omissions, key) + 1.0f64);
+    record_omission(&mut (*s).omissions, name);
     (*s).rejected += 1;
+}
+
+fn record_omission(omissions: &mut Vec<(String, i32)>, name: &[u8]) {
+    // Entity names are ASCII. Maintain encounter order and the historical
+    // cutoff, including grouping every subsequent occurrence under Other.
+    let key = if (3..72).contains(&name.len()) && omissions.len() < 24 {
+        String::from_utf8_lossy(name).to_ascii_uppercase()
+    } else {
+        "Other".to_owned()
+    };
+    if let Some((_, quantity)) = omissions.iter_mut().find(|(label, _)| label == &key) {
+        *quantity += 1;
+    } else {
+        omissions.push((key, 1))
+    }
 }
 
 unsafe fn is_opening(e: *mut Item) -> bool {
@@ -9859,7 +9855,7 @@ unsafe fn is_opening(e: *mut Item) -> bool {
         || (isa(e, c"IFCOPENINGSTANDARDCASE".as_ptr().cast_mut()) as i32) != 0;
 }
 
-unsafe fn convert(s: *mut Step, p: *mut Json, skipped: *mut i32) -> bool {
+unsafe fn convert(s: *mut Step, p: *mut Json, skipped: &mut i32) -> bool {
     let mut floors: [Floor; 256] = [Floor::default(); 256];
     setnum(p, c"version".as_ptr().cast_mut(), 2.0f64);
     put(p, c"walls".as_ptr().cast_mut(), node(ARRAY));
@@ -10133,199 +10129,155 @@ unsafe fn convert(s: *mut Step, p: *mut Json, skipped: *mut i32) -> bool {
         || !get(p, c"terrain".as_ptr().cast_mut()).is_null();
 }
 
-unsafe fn omit_reason(name: *mut i8) -> *mut u16 {
-    if strcmp(name, c"IFCSPACE".as_ptr().cast_mut()) == 0 {
-        return wide_ptr!("no enclosing room");
+fn omit_reason(name: &str) -> &'static str {
+    match name {
+        "IFCSPACE" => "no enclosing room",
+        "IFCDOOR" | "IFCWINDOW" => "missing size or matching wall",
+        "IFCOPENINGELEMENT" => "unmatched void or recess",
+        "IFCSTAIR" | "IFCRAMP" => "no editable run dimensions",
+        "IFCROOF" => "no usable roof planes",
+        "IFCSLAB" => "unrecognised slab",
+        _ => "unsupported shape or missing geometry",
     }
-    if strcmp(name, c"IFCDOOR".as_ptr().cast_mut()) == 0
-        || strcmp(name, c"IFCWINDOW".as_ptr().cast_mut()) == 0
-    {
-        return wide_ptr!("missing size or matching wall");
-    }
-    if strcmp(name, c"IFCOPENINGELEMENT".as_ptr().cast_mut()) == 0 {
-        return wide_ptr!("unmatched void or recess");
-    }
-    if strcmp(name, c"IFCSTAIR".as_ptr().cast_mut()) == 0
-        || strcmp(name, c"IFCRAMP".as_ptr().cast_mut()) == 0
-    {
-        return wide_ptr!("no editable run dimensions");
-    }
-    if strcmp(name, c"IFCROOF".as_ptr().cast_mut()) == 0 {
-        return wide_ptr!("no usable roof planes");
-    }
-    if strcmp(name, c"IFCSLAB".as_ptr().cast_mut()) == 0 {
-        return wide_ptr!("unrecognised slab");
-    }
-    return wide_ptr!("unsupported shape or missing geometry");
 }
 
-unsafe fn import_report(s: *mut Step, p: *mut Json, msg: *mut u16) {
-    let mut schema: [i8; 1024] = [0; 1024];
-    let mut name: [i8; 1024] = [0; 1024];
-    let mut program: [i8; 1024] = [0; 1024];
-    let mut version: [i8; 1024] = [0; 1024];
-    label(nth(nth(header_value(s, (*s).schema), 0), 0), &mut schema);
-    label(arg((*s).project, 5), &mut name);
-    if (*(&raw mut name as *mut i8)) == 0 {
-        label(arg((*s).project, 2), &mut name);
-    }
-    label(arg((*s).application, 2), &mut program);
-    label(arg((*s).application, 1), &mut version);
-    if (*(&raw mut program as *mut i8)) == 0 {
-        label(nth(header_value(s, (*s).header), 5), &mut program);
-        if (*(&raw mut program as *mut i8)) == 0 {
-            label(nth(header_value(s, (*s).header), 4), &mut program);
+#[derive(Default)]
+struct ImportHeading {
+    title: String,
+    source: String,
+    schema: String,
+    version: String,
+}
+
+fn import_text<const N: usize>(value: &CStr, fallback: &CStr) -> String {
+    let mut buffer = [0u16; N];
+    write_wide(&mut buffer, if value.is_empty() { fallback } else { value });
+    String::from_utf16_lossy(wide_content(&buffer))
+}
+
+/// # Safety
+/// Item and token pointers must belong to the live source document.
+unsafe fn import_heading(s: *mut Step) -> ImportHeading {
+    let mut schema = [0i8; 1024];
+    let mut name = [0i8; 1024];
+    let mut program = [0i8; 1024];
+    let mut version = [0i8; 1024];
+    // SAFETY: labels are copied into private, terminated buffers before
+    // the step or its backing source can be released.
+    unsafe {
+        label(nth(nth(header_value(s, (*s).schema), 0), 0), &mut schema);
+        label(arg((*s).project, 5), &mut name);
+        if name[0] == 0 {
+            label(arg((*s).project, 2), &mut name)
         }
-    }
-    let mut title: [u16; 192] = [0; 192];
-    let mut source: [u16; 192] = [0; 192];
-    let mut schema0: [u16; 64] = [0; 64];
-    let mut rev: [u16; 96] = [0; 96];
-    wide_source(
-        &mut title,
-        if (*(&raw mut name as *mut i8) as i32) != 0 {
-            (&raw mut name as *mut i8)
-        } else {
-            c"Untitled project".as_ptr().cast_mut()
-        },
-    );
-    wide_source(
-        &mut source,
-        if (*(&raw mut program as *mut i8) as i32) != 0 {
-            (&raw mut program as *mut i8)
-        } else {
-            c"Unknown application".as_ptr().cast_mut()
-        },
-    );
-    wide_source(
-        &mut schema0,
-        if (*(&raw mut schema as *mut i8) as i32) != 0 {
-            (&raw mut schema as *mut i8)
-        } else {
-            c"IFC".as_ptr().cast_mut()
-        },
-    );
-    wide_source(
-        &mut rev,
-        if (*(&raw mut version as *mut i8) as i32) != 0
-            && strstr(&raw mut program as *mut i8, &raw mut version as *mut i8).is_null()
-        {
-            (&raw mut version as *mut i8)
-        } else {
-            c"".as_ptr().cast_mut()
-        },
-    );
-    let mut doors: i32 = 0;
-    let mut windows: i32 = 0;
-    let ops: *mut Json = get(p, c"openings".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(ops) {
-            {
-                doors += is(
-                    at(ops, i),
-                    c"kind".as_ptr().cast_mut(),
-                    c"door".as_ptr().cast_mut(),
-                ) as i32;
-                windows += is(
-                    at(ops, i),
-                    c"kind".as_ptr().cast_mut(),
-                    c"window".as_ptr().cast_mut(),
-                ) as i32;
-            }
-            i += 1;
-        }
-    }
-    let mut decks: i32 = count(get(p, c"decks".as_ptr().cast_mut()));
-    {
-        let mut j: i32 = 0;
-        while j < count(get(p, c"roomTags".as_ptr().cast_mut())) {
-            decks += ((get(
-                at(get(p, c"roomTags".as_ptr().cast_mut()), j),
-                c"ifcPlatformGuid".as_ptr().cast_mut(),
-            ) != (null_mut::<c_void>() as *mut Json)) as i32);
-            j += 1;
-        }
-    }
-    swprintf(msg,  2048usize , wide_ptr!("Import %s as a new plan?\n%s, %hs, %s %s\n\nFloors %d    Walls %d    Wall types %d    Rooms %d\nDoors %d    Windows %d    Cased openings %d\nRoof planes %d    Beams %d    Stairs %d    Decks %d\nObjects and plants %d    Property lines %d    Fences %d    Paved areas %d"),   &raw mut title  as *mut u16 ,   &raw mut schema0  as *mut u16 , (*s).units,   &raw mut source  as *mut u16 ,   &raw mut rev  as *mut u16 , count(get(p, c"levels".as_ptr().cast_mut())), count(get(p, c"walls".as_ptr().cast_mut())), count(get(p, c"wallTypes".as_ptr().cast_mut())), count(get(p, c"roomTags".as_ptr().cast_mut())), doors, windows,   count(ops) - doors  - windows , count(get(p, c"roofPlanes".as_ptr().cast_mut())), count(get(p, c"beams".as_ptr().cast_mut())), count(get(p, c"stairs".as_ptr().cast_mut())), decks, count(get(p, c"objects".as_ptr().cast_mut())), count(get(p, c"propertyLines".as_ptr().cast_mut())), count(get(p, c"fences".as_ptr().cast_mut())), count(get(p, c"paved".as_ptr().cast_mut())));
-    if count(get(p, c"slabs".as_ptr().cast_mut())) != 0
-        || count(get(p, c"piers".as_ptr().cast_mut())) != 0
-    {
-        let mut foundation: [u16; 120] = [0; 120];
-        let mut holes: i32 = 0;
-        {
-            let mut j: i32 = 0;
-            while j < count(get(p, c"slabs".as_ptr().cast_mut())) {
-                holes += flag(
-                    at(get(p, c"slabs".as_ptr().cast_mut()), j),
-                    c"hole".as_ptr().cast_mut(),
-                ) as i32;
-                j += 1;
+        label(arg((*s).application, 2), &mut program);
+        label(arg((*s).application, 1), &mut version);
+        if program[0] == 0 {
+            let names = header_value(s, (*s).header);
+            label(nth(names, 5), &mut program);
+            if program[0] == 0 {
+                label(nth(names, 4), &mut program)
             }
         }
-        swprintf(
-            &raw mut foundation as *mut u16,
-            (((size_of::<[u16; 120]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("\nConcrete slabs %d    Holes %d    Piers and pads %d"),
-            count(get(p, c"slabs".as_ptr().cast_mut())) - holes,
-            holes,
-            count(get(p, c"piers".as_ptr().cast_mut())),
-        );
-        wcscat(msg, &raw mut foundation as *mut u16);
     }
-    if count(get(p, c"walls".as_ptr().cast_mut())) == 0 {
-        wcscat(msg, wide_ptr!("\nNo walls were found."));
+    let source = fixed_cstr(&program);
+    let revision = fixed_cstr(&version);
+    let version = if revision.is_empty()
+        || source
+            .to_bytes()
+            .windows(revision.count_bytes())
+            .any(|part| part == revision.to_bytes())
+    {
+        String::new()
+    } else {
+        import_text::<96>(revision, c"")
+    };
+    ImportHeading {
+        title: import_text::<192>(fixed_cstr(&name), c"Untitled project"),
+        source: import_text::<192>(source, c"Unknown application"),
+        schema: import_text::<64>(fixed_cstr(&schema), c"IFC"),
+        version,
     }
-    if (*s).assumed {
-        wcscat(
+}
+
+fn import_report(s: &Step, drawing: PlanRef<'_>, heading: ImportHeading, out: &mut [u16; 2048]) {
+    use std::fmt::Write as _;
+    let ImportHeading {
+        title,
+        schema,
+        source,
+        version,
+    } = heading;
+    let count = |key: &CStr| drawing.field(key).count();
+    let openings = drawing.field(c"openings");
+    let doors = openings
+        .children()
+        .filter(|row| row.is(c"kind", c"door"))
+        .count();
+    let windows = openings
+        .children()
+        .filter(|row| row.is(c"kind", c"window"))
+        .count();
+    let cased = openings.count() as usize - doors - windows;
+    let decks = count(c"decks") as usize
+        + drawing
+            .field(c"roomTags")
+            .children()
+            .filter(|row| row.has(c"ifcPlatformGuid"))
+            .count();
+    let mut msg = format!(
+        "Import {title} as a new plan?\n{schema}, {}, {source} {version}\n\n\
+        Floors {}    Walls {}    Wall types {}    Rooms {}\n\
+        Doors {doors}    Windows {windows}    Cased openings {cased}\n\
+        Roof planes {}    Beams {}    Stairs {}    Decks {decks}\n\
+        Objects and plants {}    Property lines {}    Fences {}    Paved areas {}",
+        s.units,
+        count(c"levels"),
+        count(c"walls"),
+        count(c"wallTypes"),
+        count(c"roomTags"),
+        count(c"roofPlanes"),
+        count(c"beams"),
+        count(c"stairs"),
+        count(c"objects"),
+        count(c"propertyLines"),
+        count(c"fences"),
+        count(c"paved")
+    );
+    let (slabs, piers) = (drawing.field(c"slabs"), count(c"piers"));
+    if slabs.count() != 0 || piers != 0 {
+        let holes = slabs.children().filter(|row| row.flag(c"hole")).count();
+        let _ = write!(
             msg,
-            wide_ptr!("\nThe file has no length unit. Metres were assumed."),
+            "\nConcrete slabs {}    Holes {holes}    Piers and pads {piers}",
+            slabs.count() as usize - holes
         );
     }
-    if length((*s).shift) > 0.0f64 {
-        wcscat(
-            msg,
-            wide_ptr!("\nThe building was moved near the plan origin."),
-        );
+    if count(c"walls") == 0 {
+        msg.push_str("\nNo walls were found.")
     }
-    if (*s).rejected != 0 {
-        let mut n: usize = wcslen(msg);
-        swprintf(
-            msg.offset(n as isize),
-            2048usize - n,
-            wide_ptr!("\n\nItems omitted %d"),
-            (*s).rejected,
-        );
-        {
-            let mut i: i32 = 0;
-            'cycle4: while i < count((*s).omissions) {
-                {
-                    if i >= 6 {
-                        wcscat(msg, wide_ptr!("\nOther types omitted."));
-                        break 'cycle4;
-                    }
-                    let q: *mut Json = at((*s).omissions, i);
-                    n = wcslen(msg);
-                    if n > 1760usize {
-                        break 'cycle4;
-                    }
-                    swprintf(
-                        msg.offset(n as isize),
-                        2048usize - n,
-                        wide_ptr!("\n%d %hs (%s)"),
-                        (*q).number as i32,
-                        (*q).key,
-                        omit_reason((*q).key),
-                    );
-                }
-                i += 1;
+    if s.assumed {
+        msg.push_str("\nThe file has no length unit. Metres were assumed.")
+    }
+    if length(s.shift) > 0. {
+        msg.push_str("\nThe building was moved near the plan origin.")
+    }
+    if s.rejected != 0 {
+        let _ = write!(msg, "\n\nItems omitted {}", s.rejected);
+        for (i, (name, n)) in s.omissions.iter().enumerate() {
+            if i >= 6 {
+                msg.push_str("\nOther types omitted.");
+                break;
             }
+            if msg.encode_utf16().count() > 1760 {
+                break;
+            }
+            let _ = write!(msg, "\n{n} {name} ({})", omit_reason(name));
         }
     }
-    wcscat(
-        msg,
-        wide_ptr!("\n\nPlease check the imported plan before using it."),
-    );
+    msg.push_str("\n\nPlease check the imported plan before using it.");
+    out.fill(0);
+    append_wide(out, &msg);
 }
 
 const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
@@ -10342,40 +10294,67 @@ fn read_source(path: &std::path::Path) -> Option<Vec<u8>> {
     (source.len() as u64 == size && !source.contains(&0)).then_some(source)
 }
 
+/// # Safety
+/// The editor owns the catalog and conversion services on this thread.
+pub(crate) unsafe fn import_ifc(
+    path: &[u16],
+    skipped: &mut i32,
+    summary: Option<&mut [u16; 2048]>,
+) -> Option<json::Owned> {
+    *skipped = 0;
+    let path = OsString::from_wide(path);
+    // The token table borrows the text until conversion and reporting finish.
+    let source = read_source(path.as_ref())?;
+    let index = part21::parse(&source)?;
+    let mut s = Step {
+        items: index.items,
+        values: index.values,
+        header: index.header,
+        schema: index.schema,
+        budget: 6_000_000,
+        ..Default::default()
+    };
+    let mut plan = json::Owned::empty_object();
+    // SAFETY: the scanned arrays and source stay live and the fresh plan
+    // is private throughout conversion. Failed conversions drop it here.
+    if !unsafe { convert(&raw mut s, plan.as_mut_ptr(), skipped) } {
+        return None;
+    }
+    if let Some(out) = summary {
+        let heading = unsafe { import_heading(&raw mut s) };
+        import_report(&s, plan.view(), heading, out);
+    }
+    Some(plan)
+}
+
+/// # Safety
+/// Supply a terminated path and a writable count. A non-null summary must
+/// have space for 2048 UTF-16 units. The caller owns the returned root.
 #[no_mangle]
 pub unsafe extern "C" fn read_ifc_details(
     path: *mut u16,
     skipped: *mut i32,
     summary: *mut u16,
 ) -> *mut Json {
-    (*skipped) = 0;
-    let path = OsString::from_wide(std::slice::from_raw_parts(path, wcslen(path)));
-    // The tokens point into this text, so it must outlive `s`.
-    let Some(source) = read_source(path.as_ref()) else {
-        return null_mut::<Json>();
-    };
-    let Some(index) = part21::parse(&source) else {
-        return null_mut::<Json>();
-    };
-    let mut s: Step = Step {
-        items: index.items,
-        values: index.values,
-        header: index.header,
-        schema: index.schema,
-        budget: 6000000,
-        omissions: node(OBJECT),
-        ..Default::default()
-    };
-    let mut p: *mut Json = node(OBJECT);
-    if !convert(&raw mut s, p, skipped) {
-        drop(p);
-        p = null_mut::<Json>();
+    if skipped.is_null() {
+        return null_mut();
     }
-    if !p.is_null() && !summary.is_null() {
-        import_report(&raw mut s, p, summary);
+    let mut omitted = 0;
+    let mut text = [0; 2048];
+    // SAFETY: borrow the path only during the read. The outputs remain
+    // local until then, independent of any caller-supplied buffers.
+    let plan = unsafe {
+        import_ifc(
+            wide_units(path),
+            &mut omitted,
+            (!summary.is_null()).then_some(&mut text),
+        )
+    };
+    unsafe { skipped.write(omitted) };
+    if plan.is_some() && !summary.is_null() {
+        unsafe { put_wide(summary, text.len(), wide_content(&text)) };
     }
-    drop(s.omissions);
-    return p;
+    plan.map_or(null_mut(), json::Owned::into_raw)
 }
 
 #[no_mangle]
@@ -10497,6 +10476,62 @@ mod tests {
 
     fn label_of(text: &[u8]) -> String {
         String::from_utf8(part21::label(text)).unwrap()
+    }
+
+    #[test]
+    fn import_summary_keeps_utf16_limits_and_the_original_omission_order() {
+        let drawing = json::Owned::from_bytes(
+            br#"{
+            "openings":[{"kind":"door"},{"kind":"window"},{"kind":"cased"}],
+            "roomTags":[{"ifcPlatformGuid":"A"}],"decks":[{}],
+            "slabs":[{"hole":true},{}],"piers":[{}]
+        }"#,
+        )
+        .unwrap();
+        let mut step = Step {
+            units: "metres",
+            assumed: true,
+            ..Default::default()
+        };
+        for name in [
+            "IfcSpace",
+            "IFCSPACE",
+            "IfcDoor",
+            "IFCSTAIR",
+            "IfcSlab",
+            "IFCROOF",
+            "IFCWINDOW",
+            "IFCOPENINGELEMENT",
+        ] {
+            record_omission(&mut step.omissions, name.as_bytes());
+            step.rejected += 1;
+        }
+        let mut text = [1; 2048];
+        import_report(
+            &step,
+            drawing.view(),
+            ImportHeading {
+                title: "Étage".to_owned(),
+                ..Default::default()
+            },
+            &mut text,
+        );
+        let message = String::from_utf16(wide_content(&text)).unwrap();
+        assert!(message.starts_with("Import Étage as a new plan?"));
+        assert!(message.contains("Doors 1    Windows 1    Cased openings 1"));
+        assert!(message.contains("Decks 2"));
+        assert!(message.contains("Concrete slabs 1    Holes 1    Piers and pads 1"));
+        assert!(message.contains("Items omitted 8\n2 IFCSPACE (no enclosing room)\n1 IFCDOOR"));
+        assert!(!message.contains("IFCOPENINGELEMENT"));
+        assert!(message
+            .ends_with("Other types omitted.\n\nPlease check the imported plan before using it."));
+        assert_eq!(import_text::<4>(c"abcd", c"fallback"), "");
+        assert_eq!(import_text::<4>(c"abc", c"fallback"), "abc");
+        for i in 0..1000 {
+            record_omission(&mut step.omissions, format!("TYPE{i}").as_bytes());
+        }
+        assert_eq!(step.omissions.len(), 25);
+        assert_eq!(step.omissions[24].0, "Other");
     }
 
     #[test]
