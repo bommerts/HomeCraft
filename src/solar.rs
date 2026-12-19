@@ -390,22 +390,17 @@ pub unsafe extern "C" fn solar_date(s: *mut Json, sun: *mut Json, utc: _FILETIME
 }
 
 fn nearest_city<'a>(library: PlanRef<'a>, site: PlanRef<'_>) -> PlanRef<'a> {
-    library
-        .property(c"render.cities")
+    city_for_site(library.property(c"render.cities"), site)
+}
+
+fn city_for_site<'a>(cities: PlanRef<'a>, site: PlanRef<'_>) -> PlanRef<'a> {
+    cities
         .children()
         .find(|city| {
             fabs(city.num(c"latitude") - site.num(c"latitude")) < 0.02
                 && fabs(city.num(c"longitude") - site.num(c"longitude")) < 0.02
         })
         .unwrap_or(PlanRef::empty())
-}
-
-unsafe fn preset(s: *mut Json) -> *mut Json {
-    nearest_city(unsafe { PlanRef::from_raw(scene_library().data) }, unsafe {
-        PlanRef::from_raw(s)
-    })
-    .as_ptr()
-    .cast_mut()
 }
 
 fn clean_clock(clock: &mut PlanEdit<'_>, defaults: PlanRef<'_>) {
@@ -690,495 +685,626 @@ pub unsafe extern "C" fn new_sun_angle(p: *mut Json, l: *mut Json, pos: V) -> *m
     drawing.field(c"sunAngles").at(index).as_mut_ptr()
 }
 
-unsafe fn clock_field(o: *mut Json) {
-    let t: i32 = num(o, c"minutes".as_ptr().cast_mut()) as i32;
-    let mut label: [i8; 32] = [0; 32];
-    snprintf(
-        &raw mut label as *mut i8,
-        size_of::<[i8; 32]>(),
-        c"%02d:%02d".as_ptr().cast_mut(),
-        t / 60,
-        t % 60,
-    );
-    setstr(o, c"_time".as_ptr().cast_mut(), &raw mut label as *mut i8);
+fn clock_text(t: i32) -> std::ffi::CString {
+    std::ffi::CString::new(format!("{:02}:{:02}", t / 60, t % 60)).expect("numeric time")
 }
 
-unsafe fn read_clock(o: *mut Json) -> bool {
-    let mut h: i32 = 0;
-    let mut m: i32 = 0;
-    let mut tail: i8 = 0;
-    if calendar(PlanRef::from_raw(o)).is_none()
-        || sscanf(
-            text(o, c"_time".as_ptr().cast_mut()),
-            c"%2d:%2d%c".as_ptr().cast_mut(),
-            &raw mut h,
-            &raw mut m,
-            &raw mut tail,
-        ) != 2
-        || h < 0
-        || h > 23
-        || m < 0
-        || m > 59
-    {
+fn clock_field(mut clock: PlanEdit<'_>) {
+    clock.set_text(c"_time", &clock_text(clock.view().num(c"minutes") as i32));
+}
+
+// Match the two width-limited decimal fields accepted by the old time
+// control. Leading spaces and one-digit components are allowed. Reject
+// trailing characters, extra digits, out-of-range times and partial input.
+fn clock_minutes(text: &[u8]) -> Option<i32> {
+    fn part(bytes: &[u8]) -> Option<(i32, &[u8])> {
+        let mut rest = bytes;
+        while rest
+            .first()
+            .is_some_and(|c| c.is_ascii_whitespace() || *c == 11)
+        {
+            rest = &rest[1..];
+        }
+        let signed = matches!(rest.first(), Some(b'+' | b'-'));
+        let digits = rest.get(usize::from(signed)..)?;
+        if !digits.first()?.is_ascii_digit() {
+            return None;
+        }
+        let len = if !signed && digits.get(1).is_some_and(u8::is_ascii_digit) {
+            2
+        } else {
+            1
+        };
+        let n = digits[..len]
+            .iter()
+            .fold(0, |n, &ch| n * 10 + i32::from(ch - b'0'));
+        Some((
+            if rest.first() == Some(&b'-') { -n } else { n },
+            &digits[len..],
+        ))
+    }
+    let (h, rest) = part(text)?;
+    let (m, rest) = part(rest.strip_prefix(b":")?)?;
+    (rest.is_empty() && (0..24).contains(&h) && (0..60).contains(&m)).then_some(60 * h + m)
+}
+
+fn read_clock(mut clock: PlanEdit<'_>) -> bool {
+    if calendar(clock.view()).is_none() {
         return false;
     }
-    unset(o, c"_time".as_ptr().cast_mut());
-    setnum(o, c"minutes".as_ptr().cast_mut(), (60 * h + m) as f64);
-    return true;
+    let Some(minutes) = clock_minutes(clock.view().text(c"_time").to_bytes()) else {
+        return false;
+    };
+    clock.unset(c"_time");
+    clock.set_number(c"minutes", f64::from(minutes));
+    true
 }
 
-unsafe fn describe_day(out: *mut i8, s: *mut Json, sun: *mut Json) {
-    let day: SolarDay = day_at(PlanRef::from_raw(s), PlanRef::from_raw(sun));
-    let a: V = solar_position(PlanRef::from_raw(s), PlanRef::from_raw(sun));
-    let mut daylight: [i8; 80] = [0; 80];
-    let rise: i32 = (((round(day.rise) as i32) % 1440) + 1440) % 1440;
-    let set: i32 = (((round(day.set) as i32) % 1440) + 1440) % 1440;
-    if day.polar != 0 {
-        strcpy(
-            &raw mut daylight as *mut i8,
-            if day.polar > 0 {
-                c"24 hours of daylight".as_ptr().cast_mut()
-            } else {
-                c"Polar night".as_ptr().cast_mut()
-            },
-        );
+fn day_description(site: PlanRef<'_>, sun: PlanRef<'_>) -> std::ffi::CString {
+    let day = day_at(site, sun);
+    let angles = solar_position(site, sun);
+    let daylight = if day.polar > 0 {
+        "24 hours of daylight".to_owned()
+    } else if day.polar < 0 {
+        "Polar night".to_owned()
     } else {
-        snprintf(
-            &raw mut daylight as *mut i8,
-            size_of::<[i8; 80]>(),
-            c"Sunrise %02d:%02d, sunset %02d:%02d".as_ptr().cast_mut(),
+        let rise = (day.rise.round() as i32).rem_euclid(1440);
+        let set = (day.set.round() as i32).rem_euclid(1440);
+        format!(
+            "Sunrise {:02}:{:02}, sunset {:02}:{:02}",
             rise / 60,
             rise % 60,
             set / 60,
-            set % 60,
-        );
-    }
-    snprintf(
-        out,
-        160usize,
-        c"%s. Azimuth %.1f, altitude %.1f".as_ptr().cast_mut(),
-        &raw mut daylight as *mut i8,
-        a.x,
-        a.y,
-    );
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct SiteClock {
-    pub initial: *mut Json,
-    pub city: [i8; 128],
-    pub lat: f64,
-    pub lon: f64,
-}
-impl Default for SiteClock {
-    fn default() -> Self {
-        Self {
-            initial: null_mut(),
-            city: [0; 128],
-            lat: 0.0,
-            lon: 0.0,
-        }
-    }
-}
-
-unsafe fn clock_site(s: *mut Json, o: *mut Json) {
-    setnum(
-        s,
-        c"latitude".as_ptr().cast_mut(),
-        num(o, c"_lat".as_ptr().cast_mut()),
-    );
-    setnum(
-        s,
-        c"longitude".as_ptr().cast_mut(),
-        num(o, c"_lon".as_ptr().cast_mut()),
-    );
-    setnum(
-        s,
-        c"northAngle".as_ptr().cast_mut(),
-        fmod(360.0f64 + num(o, c"_north".as_ptr().cast_mut()), 360.0f64),
-    );
-}
-
-unsafe fn sun_time_mode(patch: *mut Json) {
-    setstr(
-        patch,
-        c"sunSource".as_ptr().cast_mut(),
-        c"generic".as_ptr().cast_mut(),
-    );
-    setstr(
-        patch,
-        c"sunMode".as_ptr().cast_mut(),
-        c"time".as_ptr().cast_mut(),
-    );
-    setbool(patch, c"sunFollowsCamera".as_ptr().cast_mut(), false);
-}
-
-unsafe extern "C" fn clock_preview(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
-    let form: *mut SiteClock = context as *mut SiteClock;
-    let o: *mut Json = copy((*form).initial);
-    merge_fields(o, changes);
-    if !is(
-        o,
-        c"_city".as_ptr().cast_mut(),
-        &raw mut (*form).city as *mut i8,
-    ) {
-        snprintf(
-            &raw mut (*form).city as *mut i8,
-            size_of::<[i8; 128]>(),
-            c"%s".as_ptr().cast_mut(),
-            text(o, c"_city".as_ptr().cast_mut()),
-        );
-        let cities: *mut Json =
-            property(scene_library().data, c"render.cities".as_ptr().cast_mut());
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < count(cities) {
-                {
-                    let c: *mut Json = at(cities, i);
-                    if !is(
-                        c,
-                        c"name".as_ptr().cast_mut(),
-                        &raw mut (*form).city as *mut i8,
-                    ) {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    setnum(
-                        changes,
-                        c"_lat".as_ptr().cast_mut(),
-                        num(c, c"latitude".as_ptr().cast_mut()),
-                    );
-                    setnum(
-                        changes,
-                        c"_lon".as_ptr().cast_mut(),
-                        num(c, c"longitude".as_ptr().cast_mut()),
-                    );
-                    setnum(
-                        changes,
-                        c"utcOffset".as_ptr().cast_mut(),
-                        num(c, c"utcOffset".as_ptr().cast_mut()),
-                    );
-                    setbool(
-                        changes,
-                        c"dst".as_ptr().cast_mut(),
-                        flag(c, c"dst".as_ptr().cast_mut()),
-                    );
-                    merge_fields(o, changes);
-                    refresh_inspector_field(h, c"_lat".as_ptr().cast_mut());
-                    refresh_inspector_field(h, c"_lon".as_ptr().cast_mut());
-                    refresh_inspector_field(h, c"utcOffset".as_ptr().cast_mut());
-                    refresh_inspector_field(h, c"dst".as_ptr().cast_mut());
-                    break 'cycle1;
-                }
-                i += 1;
-            }
-        }
-    }
-    let s: *mut Json = node(OBJECT);
-    clock_site(s, o);
-    if num(s, c"latitude".as_ptr().cast_mut()) != (*form).lat
-        || num(s, c"longitude".as_ptr().cast_mut()) != (*form).lon
-    {
-        let city: *mut Json = preset(s);
-        (*form).lat = num(s, c"latitude".as_ptr().cast_mut());
-        (*form).lon = num(s, c"longitude".as_ptr().cast_mut());
-        snprintf(
-            &raw mut (*form).city as *mut i8,
-            size_of::<[i8; 128]>(),
-            c"%s".as_ptr().cast_mut(),
-            if !city.is_null() {
-                text(city, c"name".as_ptr().cast_mut())
-            } else {
-                c"Custom".as_ptr().cast_mut()
-            },
-        );
-        setstr(
-            changes,
-            c"_city".as_ptr().cast_mut(),
-            &raw mut (*form).city as *mut i8,
-        );
-        refresh_inspector_field(h, c"_city".as_ptr().cast_mut());
-    }
-    let season: *mut i8 = text(o, c"_season".as_ptr().cast_mut());
-    let time: *mut i8 = text(o, c"_hour".as_ptr().cast_mut());
-    let today: bool = strcmp(season, c"today".as_ptr().cast_mut()) == 0;
-    let now: bool = strcmp(time, c"now".as_ptr().cast_mut()) == 0;
-    if (today as i32) != 0 || (now as i32) != 0 {
-        let mut utc: _FILETIME = _FILETIME::default();
-        GetSystemTimeAsFileTime(&raw mut utc);
-        let automatic: bool = option(o, c"auto".as_ptr().cast_mut(), true);
-        solar_date(s, o, utc);
-        if now {
-            clock_field(o);
-        } else {
-            setbool(o, c"auto".as_ptr().cast_mut(), automatic);
-        }
-    } else if (*season as i32) != 0 && !(strcmp(season, c"custom".as_ptr().cast_mut()) == 0) {
-        if let Some((y, _, _)) = calendar(PlanRef::from_raw(o)) {
-            let md: i32 = atoi(season);
-            date_value(PlanEdit::from_raw(o), y, md / 100, md % 100);
-        }
-    }
-    if (now as i32) != 0
-        || ((*season as i32) != 0 && !(strcmp(season, c"custom".as_ptr().cast_mut()) == 0))
-    {
-        setstr(
-            changes,
-            c"date".as_ptr().cast_mut(),
-            text(o, c"date".as_ptr().cast_mut()),
-        );
-        setstr(
-            changes,
-            c"_season".as_ptr().cast_mut(),
-            c"custom".as_ptr().cast_mut(),
-        );
-        refresh_inspector_field(h, c"date".as_ptr().cast_mut());
-        refresh_inspector_field(h, c"_season".as_ptr().cast_mut());
-    }
-    let mut polar_message: bool = false;
-    let day: SolarDay = day_at(PlanRef::from_raw(s), PlanRef::from_raw(o));
-    if (*time as i32) != 0 && !(strcmp(time, c"custom".as_ptr().cast_mut()) == 0) {
-        if day.polar != 0
-            && (strcmp(time, c"rise".as_ptr().cast_mut()) == 0
-                || strcmp(time, c"set".as_ptr().cast_mut()) == 0)
-        {
-            polar_message = true;
-        } else {
-            if !now {
-                let minutes: f64 = if strcmp(time, c"rise".as_ptr().cast_mut()) == 0 {
-                    day.rise
-                } else {
-                    (if strcmp(time, c"noon".as_ptr().cast_mut()) == 0 {
-                        day.noon
-                    } else {
-                        (if strcmp(time, c"set".as_ptr().cast_mut()) == 0 {
-                            day.set
-                        } else {
-                            (atoi(time) as f64)
-                        })
-                    })
-                };
-                setnum(
-                    o,
-                    c"minutes".as_ptr().cast_mut(),
-                    clamp(round(minutes), 0.0f64, 1439.0f64),
-                );
-                clock_field(o);
-            }
-            setstr(
-                changes,
-                c"_time".as_ptr().cast_mut(),
-                text(o, c"_time".as_ptr().cast_mut()),
-            );
-            setbool(changes, c"auto".as_ptr().cast_mut(), true);
-            setbool(o, c"auto".as_ptr().cast_mut(), true);
-            refresh_inspector_field(h, c"_time".as_ptr().cast_mut());
-            refresh_inspector_field(h, c"auto".as_ptr().cast_mut());
-        }
-        setstr(
-            changes,
-            c"_hour".as_ptr().cast_mut(),
-            c"custom".as_ptr().cast_mut(),
-        );
-        refresh_inspector_field(h, c"_hour".as_ptr().cast_mut());
-    }
-    if !read_clock(o) {
-        SetDlgItemTextW(
-            h,
-            13,
-            wide_ptr!("Enter a real date (YYYY-MM-DD) and a time from 00:00 to 23:59."),
-        );
-        drop(s);
-        drop(o);
-        return;
-    }
-    let mut daylight: [i8; 160] = [0; 160];
-    let mut details: [i8; 160] = [0; 160];
-    describe_day(&raw mut daylight as *mut i8, s, o);
-    let noon: i32 = (((round(day.noon) as i32) % 1440) + 1440) % 1440;
-    let minutes: i32 = if day.polar != 0 {
-        (if day.polar > 0 { 1440 } else { 0 })
-    } else {
-        (clamp(round(day.set - day.rise), 0.0f64, 1440.0f64) as i32)
+            set % 60
+        )
     };
-    let clock = PlanRef::from_raw(o);
-    let dst = calendar(clock)
-        .is_some_and(|(y, m, d)| day_offset((*form).lat, (*form).lon, clock, y, m, d) != 0);
-    snprintf(
-        &raw mut details as *mut i8,
-        size_of::<[i8; 160]>(),
-        c"Noon %02d:%02d, daylight %d h %02d min, %s"
-            .as_ptr()
-            .cast_mut(),
+    std::ffi::CString::new(format!(
+        "{daylight}. Azimuth {:.1}, altitude {:.1}",
+        angles.x, angles.y
+    ))
+    .expect("numeric sun description")
+}
+
+fn day_details(site: PlanRef<'_>, clock: PlanRef<'_>, day: SolarDay) -> std::ffi::CString {
+    let noon = (day.noon.round() as i32).rem_euclid(1440);
+    let minutes = if day.polar > 0 {
+        1440
+    } else if day.polar < 0 {
+        0
+    } else {
+        clamp((day.set - day.rise).round(), 0., 1440.) as i32
+    };
+    let summer = calendar(clock).is_some_and(|(y, m, d)| {
+        day_offset(
+            site.num(c"latitude"),
+            site.num(c"longitude"),
+            clock,
+            y,
+            m,
+            d,
+        ) != 0
+    });
+    let zone = if summer {
+        "daylight saving"
+    } else {
+        "standard time"
+    };
+    std::ffi::CString::new(format!(
+        "Noon {:02}:{:02}, daylight {} h {:02} min, {zone}",
         noon / 60,
         noon % 60,
         minutes / 60,
-        minutes % 60,
-        if (dst as i32) != 0 {
-            c"daylight saving".as_ptr().cast_mut()
-        } else {
-            c"standard time".as_ptr().cast_mut()
-        },
-    );
-    setstr(
-        changes,
-        c"_day".as_ptr().cast_mut(),
-        &raw mut daylight as *mut i8,
-    );
-    setstr(
-        changes,
-        c"_details".as_ptr().cast_mut(),
-        &raw mut details as *mut i8,
-    );
-    refresh_inspector_field(h, c"_day".as_ptr().cast_mut());
-    refresh_inspector_field(h, c"_details".as_ptr().cast_mut());
-    if polar_message {
-        SetDlgItemTextW(
-            h,
-            13,
-            wide_ptr!("There is no sunrise or sunset here on this date."),
-        );
-    }
-    let preview: *mut Json = node(OBJECT);
-    sun_time_mode(preview);
-    put(s, c"sun".as_ptr().cast_mut(), o);
-    put(preview, c"_location".as_ptr().cast_mut(), s);
-    if json_stamp(0u64, app().render_preview.get()) == json_stamp(0u64, preview) {
-        drop(preview);
-        return;
-    }
-    drop(app().render_preview.get());
-    app().render_preview.set(preview);
-    app().rebuild.set(true);
-    redraw();
+        minutes % 60
+    ))
+    .expect("numeric daylight description")
 }
 
-unsafe fn location_dialog() {
-    let s: *mut Json = settings(plan());
-    let sun: *mut Json = get(s, c"sun".as_ptr().cast_mut());
-    let cities: *mut Json = property(scene_library().data, c"render.cities".as_ptr().cast_mut());
-    let o: *mut Json = copy(sun);
-    let items: *mut Json = node(ARRAY);
-    push(items, string_value(c"Custom".as_ptr().cast_mut()));
-    {
-        let mut i: i32 = 0;
-        while i < count(cities) {
-            push(
-                items,
-                string_value(text(at(cities, i), c"name".as_ptr().cast_mut())),
-            );
-            i += 1;
+fn clock_site(mut site: PlanEdit<'_>, clock: PlanRef<'_>) {
+    site.set_number(c"latitude", clock.num(c"_lat"));
+    site.set_number(c"longitude", clock.num(c"_lon"));
+    site.set_number(c"northAngle", fmod(360. + clock.num(c"_north"), 360.));
+}
+
+fn sun_time_mode() -> json::Owned {
+    let mut patch = json::Owned::empty_object();
+    patch.edit().set_text(c"sunSource", c"generic");
+    patch.edit().set_text(c"sunMode", c"time");
+    patch.edit().set_flag(c"sunFollowsCamera", false);
+    patch
+}
+
+fn utc_now() -> _FILETIME {
+    let mut utc = _FILETIME::default();
+    // SAFETY: Windows fills a single local FILETIME before returning.
+    unsafe {
+        GetSystemTimeAsFileTime(&mut utc);
+    }
+    utc
+}
+
+struct SiteClock {
+    city: std::ffi::CString,
+    lat: f64,
+    lon: f64,
+}
+
+struct ClockUpdate {
+    fields: Vec<&'static std::ffi::CStr>,
+    hint: Option<&'static [u16]>,
+    preview: Option<json::Owned>,
+}
+
+fn city_name<'a>(cities: PlanRef<'a>, site: PlanRef<'_>) -> &'a std::ffi::CStr {
+    let city = city_for_site(cities, site);
+    if city.is_null() {
+        c"Custom"
+    } else {
+        city.text(c"name")
+    }
+}
+
+impl SiteClock {
+    fn new(initial: PlanRef<'_>) -> Self {
+        Self {
+            city: initial.text(c"_city").to_owned(),
+            lat: initial.num(c"_lat"),
+            lon: initial.num(c"_lon"),
         }
     }
-    let mut city: *mut Json = preset(s);
-    setstr(
-        o,
-        c"_city".as_ptr().cast_mut(),
-        if !city.is_null() {
-            text(city, c"name".as_ptr().cast_mut())
-        } else {
-            c"Custom".as_ptr().cast_mut()
-        },
-    );
-    setnum(
-        o,
-        c"_lat".as_ptr().cast_mut(),
-        num(s, c"latitude".as_ptr().cast_mut()),
-    );
-    setnum(
-        o,
-        c"_lon".as_ptr().cast_mut(),
-        num(s, c"longitude".as_ptr().cast_mut()),
-    );
-    setnum(
-        o,
-        c"_north".as_ptr().cast_mut(),
-        num(s, c"northAngle".as_ptr().cast_mut()),
-    );
-    clock_field(o);
-    let mut fields: [Setting; 15] = [Setting { page: wide_ptr!("Sun"), path: c"_city".as_ptr().cast_mut(), label: wide_ptr!("Location preset"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: items }, Setting { page: wide_ptr!("Sun"), path: c"date".as_ptr().cast_mut(), label: wide_ptr!("Date (YYYY-MM-DD)"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Sun"), path: c"_time".as_ptr().cast_mut(), label: wide_ptr!("Time (HH:MM)"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Sun"), path: c"utcOffset".as_ptr().cast_mut(), label: wide_ptr!("Standard UTC offset (hours)"), type_: REAL_VALUE, initial: 0.0f64, min:   -12i32  as f64 , max: 14.0f64, ..Default::default() }, Setting { page: wide_ptr!("Sun"), path: c"dst".as_ptr().cast_mut(), label: wide_ptr!("Observe daylight saving time"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Sun"), path: c"_season".as_ptr().cast_mut(), label: wide_ptr!("Quick date"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"custom=Choose a date|today=Today|320=March 20|621=June 21|922=September 22|1221=December 21".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Sun"), path: c"_hour".as_ptr().cast_mut(), label: wide_ptr!("Quick time"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"custom=Choose a time|rise=Sunrise|540=9 AM|noon=Solar noon|900=3 PM|set=Sunset|now=Now".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Sun"), path: c"_day".as_ptr().cast_mut(), label: wide_ptr!("Current sun"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Sun"), path: c"_details".as_ptr().cast_mut(), label: wide_ptr!("Daylight"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Site"), path: c"_lat".as_ptr().cast_mut(), label: wide_ptr!("Latitude (north positive)"), type_: REAL_VALUE, initial: 0.0f64, min:   -90i32  as f64 , max: 90.0f64, ..Default::default() }, Setting { page: wide_ptr!("Site"), path: c"_lon".as_ptr().cast_mut(), label: wide_ptr!("Longitude (east positive)"), type_: REAL_VALUE, initial: 0.0f64, min:   -180i32  as f64 , max: 180.0f64, ..Default::default() }, Setting { page: wide_ptr!("Site"), path: c"_north".as_ptr().cast_mut(), label: wide_ptr!("True north (degrees clockwise)"), type_: REAL_VALUE, initial: 0.0f64, min:   -360i32  as f64 , max: 360.0f64, ..Default::default() }, Setting { page: wide_ptr!("Site"), path: c"auto".as_ptr().cast_mut(), label: wide_ptr!("Calculate sunlight from date and time"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Site"), path: c"azimuth".as_ptr().cast_mut(), label: wide_ptr!("Manual azimuth (degrees)"), type_: REAL_VALUE, initial: 225.0f64, min: 0.0f64, max: 360.0f64, ..Default::default() }, Setting { page: wide_ptr!("Site"), path: c"elevation".as_ptr().cast_mut(), label: wide_ptr!("Manual altitude (degrees)"), type_: REAL_VALUE, initial: 45.0f64, min:   -90i32  as f64 , max: 90.0f64, ..Default::default() }];
-    let mut form: SiteClock = SiteClock {
-        initial: o,
-        lat: num(s, c"latitude".as_ptr().cast_mut()),
-        lon: num(s, c"longitude".as_ptr().cast_mut()),
-        ..Default::default()
+
+    fn update(
+        &mut self,
+        initial: PlanRef<'_>,
+        cities: PlanRef<'_>,
+        mut changes: PlanEdit<'_>,
+        now: impl FnOnce() -> _FILETIME,
+    ) -> Option<ClockUpdate> {
+        let mut clock = initial.duplicate()?;
+        clock.edit().merge_from(changes.view());
+        let mut fields = Vec::new();
+        if !clock.view().is(c"_city", &self.city) {
+            self.city = clock.view().text(c"_city").to_owned();
+            if let Some(city) = cities.children().find(|row| row.is(c"name", &self.city)) {
+                for (key, field) in [
+                    (c"_lat", c"latitude"),
+                    (c"_lon", c"longitude"),
+                    (c"utcOffset", c"utcOffset"),
+                ] {
+                    changes.set_number(key, city.num(field));
+                }
+                changes.set_flag(c"dst", city.flag(c"dst"));
+                clock.edit().merge_from(changes.view());
+                fields.extend([c"_lat", c"_lon", c"utcOffset", c"dst"]);
+            }
+        }
+        let mut site = json::Owned::empty_object();
+        clock_site(site.edit(), clock.view());
+        let lat = site.view().num(c"latitude");
+        let lon = site.view().num(c"longitude");
+        if lat != self.lat || lon != self.lon {
+            self.lat = lat;
+            self.lon = lon;
+            self.city = city_name(cities, site.view()).to_owned();
+            changes.set_text(c"_city", &self.city);
+            fields.push(c"_city");
+        }
+        let season = clock.view().text(c"_season").to_owned();
+        let time = clock.view().text(c"_hour").to_owned();
+        let quick_date = !season.is_empty() && season.as_c_str() != c"custom";
+        let current = time.as_c_str() == c"now";
+        if current || season.as_c_str() == c"today" {
+            let auto = clock.view().option(c"auto", true);
+            if let Some(t) = site_time(site.view(), clock.view(), now()) {
+                apply_time(clock.edit(), t);
+            }
+            if current {
+                clock_field(clock.edit());
+            } else {
+                clock.edit().set_flag(c"auto", auto);
+            }
+        } else if quick_date {
+            if let Some((year, _, _)) = calendar(clock.view()) {
+                let md = season.to_str().ok()?.parse::<i32>().ok()?;
+                date_value(clock.edit(), year, md / 100, md % 100);
+            }
+        }
+        if current || quick_date {
+            changes.set_text(c"date", clock.view().text(c"date"));
+            changes.set_text(c"_season", c"custom");
+            fields.extend([c"date", c"_season"]);
+        }
+        let day = day_at(site.view(), clock.view());
+        let mut hint: Option<&'static [u16]> = None;
+        if !time.is_empty() && time.as_c_str() != c"custom" {
+            if day.polar != 0 && matches!(time.to_bytes(), b"rise" | b"set") {
+                hint = Some(wide_str!(
+                    "There is no sunrise or sunset here on this date."
+                ));
+            } else {
+                if !current {
+                    let minutes = match time.to_bytes() {
+                        b"rise" => day.rise,
+                        b"noon" => day.noon,
+                        b"set" => day.set,
+                        _ => f64::from(time.to_str().ok()?.parse::<i32>().ok()?),
+                    };
+                    clock
+                        .edit()
+                        .set_number(c"minutes", clamp(minutes.round(), 0., 1439.));
+                    clock_field(clock.edit());
+                }
+                changes.set_text(c"_time", clock.view().text(c"_time"));
+                changes.set_flag(c"auto", true);
+                clock.edit().set_flag(c"auto", true);
+                fields.extend([c"_time", c"auto"]);
+            }
+            changes.set_text(c"_hour", c"custom");
+            fields.push(c"_hour");
+        }
+        if !read_clock(clock.edit()) {
+            return Some(ClockUpdate {
+                fields,
+                hint: Some(wide_str!(
+                    "Enter a real date (YYYY-MM-DD) and a time from 00:00 to 23:59."
+                )),
+                preview: None,
+            });
+        }
+        changes.set_text(c"_day", &day_description(site.view(), clock.view()));
+        changes.set_text(c"_details", &day_details(site.view(), clock.view(), day));
+        fields.extend([c"_day", c"_details"]);
+        let mut patch = sun_time_mode();
+        site.edit().replace(c"sun", clock);
+        patch.edit().replace(c"_location", site);
+        Some(ClockUpdate {
+            fields,
+            hint,
+            preview: Some(patch),
+        })
+    }
+}
+
+struct ClockForm {
+    initial: RefCell<json::Owned>,
+    cities: json::Owned,
+    state: RefCell<SiteClock>,
+    preview: RenderPreview,
+    refreshing: Cell<bool>,
+}
+
+unsafe extern "C" fn clock_preview(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
+    let Some(form) = InspectorContext::<ClockForm>::lookup(context) else {
+        return;
     };
-    snprintf(
-        &raw mut form.city as *mut i8,
-        size_of::<[i8; 128]>(),
-        c"%s".as_ptr().cast_mut(),
-        text(o, c"_city".as_ptr().cast_mut()),
-    );
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Sun Date, Time and Location"),
-        target: o,
-        fields: &raw mut fields as *mut Setting,
-        count: ((size_of::<[Setting; 15]>() / size_of::<Setting>()) as i32),
-        context: &raw mut form as *mut c_void,
-        on_edit: Some(clock_preview),
-        ..Default::default()
+    let Some(ui) = InspectorUpdate::for_edit(h, changes, context) else {
+        return;
     };
-    let before: *mut Json = app().render_preview.get();
-    app().render_preview.set(null_mut::<Json>());
-    let mut apply: bool = false;
-    'cycle2: while inspect_settings(&raw mut ui) {
-        if !read_clock(o) {
+    if !form.preview.current() || form.refreshing.get() {
+        return;
+    }
+    let _guard = TemporaryCell::new(&form.refreshing, true);
+    let Some(update) = ui
+        .edit(|edits| {
+            form.state.borrow_mut().update(
+                form.initial.borrow().view(),
+                form.cities.view(),
+                edits,
+                utc_now,
+            )
+        })
+        .flatten()
+    else {
+        return;
+    };
+    // Every borrow is released before any control can send a message.
+    for key in update.fields {
+        if !form.preview.current() || !ui.active() {
+            return;
+        }
+        ui.refresh(key);
+    }
+    if let Some(hint) = update.hint {
+        if form.preview.current() {
+            ui.hint(hint);
+        }
+    }
+    if ui.active()
+        && update
+            .preview
+            .is_some_and(|patch| form.preview.update(patch))
+    {
+        app().rebuild.set(true);
+        // SAFETY: only the registered preview can request a redraw here.
+        unsafe {
+            redraw();
+        }
+    }
+}
+
+fn clock_fields(site: PlanRef<'_>, cities: PlanRef<'_>) -> Option<(json::Owned, InspectorFields)> {
+    let mut draft = site.field(c"sun").duplicate()?;
+    let mut items = json::Owned::empty_array();
+    items.edit().append_owned(json::Owned::text(c"Custom"));
+    for city in cities.children() {
+        items
+            .edit()
+            .append_owned(json::Owned::text(city.text(c"name")));
+    }
+    draft.edit().set_text(c"_city", city_name(cities, site));
+    draft.edit().set_number(c"_lat", site.num(c"latitude"));
+    draft.edit().set_number(c"_lon", site.num(c"longitude"));
+    draft.edit().set_number(c"_north", site.num(c"northAngle"));
+    clock_field(draft.edit());
+    let mut fields = InspectorFields::default();
+    fields
+        .add(
+            wide_str!("Sun"),
+            c"_city",
+            wide_str!("Location preset"),
+            CHOICE,
+        )
+        .items(items);
+    fields.add(
+        wide_str!("Sun"),
+        c"date",
+        wide_str!("Date (YYYY-MM-DD)"),
+        LABEL,
+    );
+    fields.add(wide_str!("Sun"), c"_time", wide_str!("Time (HH:MM)"), LABEL);
+    fields
+        .add(
+            wide_str!("Sun"),
+            c"utcOffset",
+            wide_str!("Standard UTC offset (hours)"),
+            REAL_VALUE,
+        )
+        .range(0., -12., 14.);
+    fields.add(
+        wide_str!("Sun"),
+        c"dst",
+        wide_str!("Observe daylight saving time"),
+        CHECK_BOX,
+    );
+    fields.add(wide_str!("Sun"),c"_season",wide_str!("Quick date"),CHOICE).options(c"custom=Choose a date|today=Today|320=March 20|621=June 21|922=September 22|1221=December 21");
+    fields.add(wide_str!("Sun"),c"_hour",wide_str!("Quick time"),CHOICE).options(c"custom=Choose a time|rise=Sunrise|540=9 AM|noon=Solar noon|900=3 PM|set=Sunset|now=Now");
+    fields.add(
+        wide_str!("Sun"),
+        c"_day",
+        wide_str!("Current sun"),
+        READ_FIELD,
+    );
+    fields.add(
+        wide_str!("Sun"),
+        c"_details",
+        wide_str!("Daylight"),
+        READ_FIELD,
+    );
+    fields
+        .add(
+            wide_str!("Site"),
+            c"_lat",
+            wide_str!("Latitude (north positive)"),
+            REAL_VALUE,
+        )
+        .range(0., -90., 90.);
+    fields
+        .add(
+            wide_str!("Site"),
+            c"_lon",
+            wide_str!("Longitude (east positive)"),
+            REAL_VALUE,
+        )
+        .range(0., -180., 180.);
+    fields
+        .add(
+            wide_str!("Site"),
+            c"_north",
+            wide_str!("True north (degrees clockwise)"),
+            REAL_VALUE,
+        )
+        .range(0., -360., 360.);
+    fields
+        .add(
+            wide_str!("Site"),
+            c"auto",
+            wide_str!("Calculate sunlight from date and time"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Site"),
+            c"azimuth",
+            wide_str!("Manual azimuth (degrees)"),
+            REAL_VALUE,
+        )
+        .range(225., 0., 360.);
+    fields
+        .add(
+            wide_str!("Site"),
+            c"elevation",
+            wide_str!("Manual altitude (degrees)"),
+            REAL_VALUE,
+        )
+        .range(45., -90., 90.);
+    Some((draft, fields))
+}
+
+fn commit_clock(mut site: PlanEdit<'_>, cities: PlanRef<'_>, mut clock: json::Owned) {
+    clock_site(site.reborrow(), clock.view());
+    let city = city_for_site(cities, site.view());
+    if city.is_null() {
+        clock.edit().unset(c"city");
+    } else {
+        clock.edit().set_text(c"city", city.text(c"name"));
+    }
+    for key in [
+        c"_lat",
+        c"_lon",
+        c"_north",
+        c"_city",
+        c"_season",
+        c"_hour",
+        c"_day",
+        c"_details",
+    ] {
+        clock.edit().unset(key);
+    }
+    site.replace(c"sun", clock);
+}
+
+/// # Safety
+/// Called on the editor thread. An inspector retry may dispatch changes
+/// to the current view, drawing or floor before the user accepts.
+unsafe fn location_dialog() {
+    let Some(mark) = DrawingMark::capture() else {
+        return;
+    };
+    let view = ViewMark::capture();
+    let cities = unsafe { PlanRef::from_raw(scene_library().data) }
+        .property(c"render.cities")
+        .duplicate()
+        .unwrap_or_else(json::Owned::empty_array);
+    let site = unsafe { PlanRef::from_raw(plan()) }.settings();
+    let Some((mut draft, mut fields)) = clock_fields(site, cities.view()) else {
+        return;
+    };
+    let form = Rc::new(ClockForm {
+        state: RefCell::new(SiteClock::new(draft.view())),
+        initial: RefCell::new(draft.view().duplicate().expect("owned clock")),
+        cities,
+        preview: unsafe { RenderPreview::begin() },
+        refreshing: Cell::new(false),
+    });
+    let Some(ticket) = InspectorContext::register(Rc::clone(&form)) else {
+        return;
+    };
+    let accepted = loop {
+        let options = Inspector {
+            context: ticket.token(),
+            on_edit: Some(clock_preview),
+            ..Default::default()
+        };
+        if !form.preview.current() {
+            break false;
+        }
+        // SAFETY: the form and storage for the controls are retained
+        // throughout the modal call, including nested window messages.
+        if !unsafe {
+            fields.edit_using(
+                wide_str!("Sun Date, Time and Location"),
+                &mut draft,
+                options,
+            )
+        } || !form.preview.current()
+        {
+            break false;
+        }
+        if read_clock(draft.edit()) {
+            break true;
+        }
+        form.initial
+            .replace(draft.view().duplicate().expect("owned clock"));
+        unsafe {
             notice(wide_ptr!(
                 "Enter a valid date and a 24-hour time, such as 14:30."
             ));
-            {
-                continue 'cycle2;
-            }
         }
-        apply = true;
-        break 'cycle2;
+    };
+    std::mem::drop(ticket);
+    if accepted && form.preview.current() {
+        // SAFETY: reacquire the same site and finish the edit before
+        // restoring the old preview or updating the window.
+        commit_clock(
+            unsafe { PlanEdit::from_raw(plan()) }.field(c"settings"),
+            form.cities.view(),
+            draft,
+        );
     }
-    drop(app().render_preview.get());
-    app().render_preview.set(before);
+    std::mem::drop(form);
     app().rebuild.set(true);
-    if apply {
-        clock_site(s, o);
-        city = preset(s);
-        if !city.is_null() {
-            setstr(
-                o,
-                c"city".as_ptr().cast_mut(),
-                text(city, c"name".as_ptr().cast_mut()),
-            );
-        } else {
-            unset(o, c"city".as_ptr().cast_mut());
+    if accepted && mark.current() && view.current() {
+        unsafe {
+            change_render_settings(sun_time_mode());
         }
-        let mut keys: [*mut i8; 8] = [
-            c"_lat".as_ptr().cast_mut(),
-            c"_lon".as_ptr().cast_mut(),
-            c"_north".as_ptr().cast_mut(),
-            c"_city".as_ptr().cast_mut(),
-            c"_season".as_ptr().cast_mut(),
-            c"_hour".as_ptr().cast_mut(),
-            c"_day".as_ptr().cast_mut(),
-            c"_details".as_ptr().cast_mut(),
-        ];
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
-                unset(o, keys[i as usize]);
-                i += 1;
+        if mark.same_drawing() {
+            unsafe {
+                changed(true);
             }
         }
-        put(s, c"sun".as_ptr().cast_mut(), copy(o));
-        let patch: *mut Json = node(OBJECT);
-        sun_time_mode(patch);
-        render_change(patch);
-        drop(patch);
-        changed(true);
     } else {
-        redraw();
+        unsafe {
+            redraw();
+        }
     }
-    drop(items);
-    drop(o);
+}
+
+#[test]
+fn clock_input_matches_whole_minutes_and_never_accepts_a_truncated_field() {
+    for t in 0..1440 {
+        assert_eq!(clock_minutes(clock_text(t).to_bytes()), Some(t));
+    }
+    for (value, minutes) in [
+        (c"1:2", 62),
+        (c" 7: 09", 429),
+        (c"+8:10", 490),
+        (c"23:59", 1439),
+    ] {
+        assert_eq!(clock_minutes(value.to_bytes()), Some(minutes));
+    }
+    for text in [
+        c"24:00", c"15:60", c"-1:23", c"9:0 ", c"9:", c"123:44", c"12:123", c"9:41pm", c"\xff:33",
+    ] {
+        assert_eq!(clock_minutes(text.to_bytes()), None);
+    }
+}
+
+#[test]
+fn clock_preview_can_select_a_city_and_reject_an_invalid_date_without_changing_the_site() {
+    let cities = json::Owned::from_bytes(
+        br#"[{"name":"Tokyo","latitude":35.68,"longitude":139.69,"utcOffset":9,"dst":false}]"#,
+    )
+    .unwrap();
+    let mut site = json::Owned::from_bytes(
+        br#"{"latitude":38,"longitude":-80,"sun":{"date":"2028-02-29","minutes":400}}"#,
+    )
+    .unwrap();
+    let (initial, _) = clock_fields(site.view(), cities.view()).unwrap();
+    let mut clock = SiteClock::new(initial.view());
+    let mut changes = json::Owned::from_bytes(
+        br#"{"_city":"Tokyo","_season":"621","_hour":"noon","_north":-20}"#,
+    )
+    .unwrap();
+    let update = clock
+        .update(
+            initial.view(),
+            cities.view(),
+            changes.edit(),
+            || unreachable!(),
+        )
+        .unwrap();
+    let patch = update.preview.unwrap();
+    let local = patch.view().field(c"_location");
+    let sun = local.field(c"sun");
+    assert_eq!(sun.num(c"utcOffset"), 9.);
+    assert!(sun.is(c"date", c"2028-06-21"));
+    assert_eq!(sun.num(c"minutes"), day_at(local, sun).noon.round());
+    assert_eq!(site.view().num(c"latitude"), 38.);
+    let value = sun.duplicate().unwrap();
+    changes.edit().set_text(c"date", c"2027-02-29");
+    let invalid = clock
+        .update(
+            initial.view(),
+            cities.view(),
+            changes.edit(),
+            || unreachable!(),
+        )
+        .unwrap();
+    assert!(invalid.preview.is_none() && invalid.hint.is_some());
+    commit_clock(site.edit(), cities.view(), value);
+    assert_eq!(site.view().num(c"northAngle"), 340.);
+    let saved = site.view().field(c"sun");
+    assert!(saved.is(c"city", c"Tokyo") && !saved.has(c"_city") && !saved.has(c"_hour"));
 }
 
 #[no_mangle]
@@ -1265,9 +1391,11 @@ pub unsafe extern "C" fn solar_specification(o: *mut Json) -> bool {
         return true;
     }
     let draft: *mut Json = copy(o);
-    clock_field(draft);
-    let mut info: [i8; 160] = [0; 160];
-    describe_day(&raw mut info as *mut i8, settings(plan()), draft);
+    clock_field(PlanEdit::from_raw(draft));
+    let info = day_description(
+        PlanRef::from_raw(plan()).settings(),
+        PlanRef::from_raw(draft),
+    );
     let mut fields: [Setting; 16] = [
         Setting {
             page: wide_ptr!("Sun Angle"),
@@ -1308,7 +1436,7 @@ pub unsafe extern "C" fn solar_specification(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: 0.0f64,
             max: 0.0f64,
-            options: &raw mut info as *mut i8,
+            options: info.as_ptr().cast_mut(),
             ..Default::default()
         },
         Setting {
@@ -1412,7 +1540,7 @@ pub unsafe extern "C" fn solar_specification(o: *mut Json) -> bool {
         ..Default::default()
     };
     'cycle1: while inspect_settings(&raw mut ui) {
-        if !read_clock(draft) {
+        if !read_clock(PlanEdit::from_raw(draft)) {
             notice(wide_ptr!("Enter a valid date and 24-hour time."));
             {
                 continue 'cycle1;
@@ -1440,7 +1568,7 @@ pub unsafe extern "C" fn solar_specification(o: *mut Json) -> bool {
             }
         }
         if (((make as i32) != 0 || (clear as i32) != 0) && shadow_set(plan(), draft, make) < 0) {
-            clock_field(draft);
+            clock_field(PlanEdit::from_raw(draft));
             notice(wide_ptr!(
                 "The projected shadow is too complex for the plan."
             ));
@@ -3426,16 +3554,30 @@ pub unsafe extern "C" fn solar_command(cmd: i32) -> bool {
     } else if cmd == SUN_IMAGES {
         export_study();
     } else if cmd == SUN_NOW {
-        solar_stop();
-        let s: *mut Json = settings(plan());
-        let mut utc: _FILETIME = _FILETIME::default();
-        GetSystemTimeAsFileTime(&raw mut utc);
-        solar_date(s, get(s, c"sun".as_ptr().cast_mut()), utc);
-        let patch: *mut Json = node(OBJECT);
-        sun_time_mode(patch);
-        render_change(patch);
-        drop(patch);
-        changed(true);
+        let Some(mark) = DrawingMark::capture() else {
+            return true;
+        };
+        unsafe {
+            solar_stop();
+        }
+        if !mark.current() {
+            return true;
+        }
+        let site = unsafe { PlanRef::from_raw(plan()) }.settings();
+        if let Some(time) = site_time(site, site.field(c"sun"), utc_now()) {
+            let clock = unsafe { PlanEdit::from_raw(plan()) }
+                .into_field(c"settings")
+                .into_field(c"sun");
+            apply_time(clock, time);
+        }
+        unsafe {
+            change_render_settings(sun_time_mode());
+        }
+        if mark.same_drawing() {
+            unsafe {
+                changed(true);
+            }
+        }
     } else if solar_drag(cmd) {
         solar_stop();
         if app().view.get() == PLAN_VIEW {

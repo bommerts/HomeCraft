@@ -21104,6 +21104,14 @@ static int accept_sun_edit(HWND h) {
     inspector_change(h, 2, L"-20");
     return IDOK;
 }
+static int change_location_floor(HWND h) {
+    inspector_page(h, L"Sun");
+    inspector_choose(h, 0, L"Tokyo");
+    CHECK(app.render_preview);
+    app.level = 1;
+    inspector_change(h, 2, L"12:12");
+    return IDOK;
+}
 static void test_sun_edit(void) {
 
     CHECK(load_doc(&app.doc, empty_plan()));
@@ -21113,6 +21121,10 @@ static void test_sun_edit(void) {
     frame_view();
     uint64_t stamp = json_stamp(0, plan());
     expected_dialog = 207;
+    dialog_test = change_location_floor;
+    CHECK(solar_command(SUN_DATE) && !dialog_test && !app.render_preview);
+    CHECK(json_stamp(0, plan()) == stamp && app.level == 1);
+    app.level = 0;
     dialog_test = cancel_sun_edit;
     CHECK(solar_command(SUN_DATE) && !dialog_test && !app.render_preview);
     CHECK(json_stamp(0, plan()) == stamp);
