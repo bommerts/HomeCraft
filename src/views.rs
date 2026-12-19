@@ -779,7 +779,7 @@ unsafe fn remember_camera() {
         app().view.set(original);
         return;
     };
-    capture_camera(pose.as_mut_ptr());
+    unsafe { CapturedView::capture() }.write_to(pose.edit());
     if entry.current(&previous) {
         entry.update(|mut view| {
             view.pose = CameraPose(Some(Rc::new(pose)));

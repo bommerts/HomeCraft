@@ -1040,22 +1040,36 @@ unsafe fn camera_dialog(c: *mut Json) -> bool {
     return ok;
 }
 
-unsafe fn store_view(c: *mut Json) {
-    let mut name: [i8; 160] = [0; 160];
-    snprintf(
-        &raw mut name as *mut i8,
-        size_of::<[i8; 160]>(),
-        c"%s".as_ptr().cast_mut(),
-        id(c),
-    );
+/// # Safety
+/// The edited camera is part of the active drawing. Reacquire it after
+/// the change notification, which can replace the current view.
+unsafe fn store_view(key: std::ffi::CString) {
+    let Some(mark) = DrawingMark::capture() else {
+        return;
+    };
+    let view = ViewMark::capture();
+    let original = unsafe { PlanRef::from_raw(plan()) }
+        .field(c"cameras")
+        .find_id(&key)
+        .as_ptr();
     app().camera_moved.set(false);
-    changed(true);
-    let saved: *mut Json = find_id(
-        get(plan(), c"cameras".as_ptr().cast_mut()),
-        &raw mut name as *mut i8,
-    );
-    if !saved.is_null() && app().view.get() > PLAN_VIEW {
-        apply_camera(saved);
+    unsafe {
+        changed(true);
+    }
+    if !mark.same_drawing() || !view.current() || app().view.get() <= PLAN_VIEW {
+        return;
+    }
+    let saved = unsafe { PlanRef::from_raw(plan()) }
+        .field(c"cameras")
+        .find_id(&key);
+    if saved.as_ptr() != original {
+        return;
+    }
+    let Some(lens) = saved.duplicate() else {
+        return;
+    };
+    unsafe {
+        use_lens(lens);
         update_ui();
         redraw();
     }
@@ -1070,7 +1084,7 @@ pub unsafe extern "C" fn camera_specification(o: *mut Json) -> bool {
     }
     if camera_dialog(o) {
         if o == current_camera() && app().view.get() > PLAN_VIEW {
-            store_view(o);
+            store_view(PlanRef::from_raw(o).id().to_owned());
         } else {
             changed(true);
         }
@@ -1262,43 +1276,69 @@ pub unsafe extern "C" fn orbital_path(p: *mut Json, cam: *mut Json) -> *mut Json
     return path0;
 }
 
+/// # Safety
+/// Save the current editor view on its owner thread. The name form owns
+/// its camera until it closes and the original tab is validated again.
 unsafe fn save_view(new_view: bool) {
-    if app().view.get() == PLAN_VIEW {
-        show_view(ORBIT_VIEW);
-    }
-    let saved: *mut Json = (if (new_view as i32) != 0 {
-        null_mut::<Json>()
-    } else {
-        current_camera()
-    });
-    if !saved.is_null() {
-        capture_camera(saved);
-        store_view(saved);
+    let Some(mark) = DrawingMark::capture() else {
         return;
+    };
+    if app().view.get() == PLAN_VIEW {
+        unsafe {
+            show_view(ORBIT_VIEW);
+        }
+        if !mark.current() {
+            return;
+        }
     }
-    let draft: *mut Json = node(OBJECT);
-    capture_camera(draft);
+    let view = ViewMark::capture();
+    if !new_view {
+        let saved = unsafe { current_camera() };
+        if !saved.is_null() {
+            let pose = unsafe { CapturedView::for_target(saved) };
+            let camera = unsafe { PlanEdit::from_raw(saved) };
+            let key = camera.view().id().to_owned();
+            pose.write_to(camera);
+            unsafe {
+                store_view(key);
+            }
+            return;
+        }
+    }
+    let mut draft = unsafe { captured_camera() };
     label_camera_copy(
-        PlanRef::from_raw(plan()).field(c"cameras"),
-        PlanEdit::from_raw(draft),
+        unsafe { PlanRef::from_raw(plan()) }.field(c"cameras"),
+        draft.edit(),
     );
     let mut f = PropertyForm::new(wide_str!("Save Camera"));
     f.add(
         PropertyTarget::Item,
-        PlanRef::from_raw(draft),
+        draft.view(),
         c"name",
         wide_str!("View name"),
         LABEL,
     );
-    if (f.edit_private(PlanEdit::from_raw(draft)) as i32) != 0
-        && (*trim_field(draft, c"name".as_ptr().cast_mut()) as i32) != 0
-    {
-        let c: *mut Json = create(plan(), c"cameras".as_ptr().cast_mut(), null_mut::<i8>());
-        merge_fields(c, draft);
-        render_copy_camera(plan(), c, app().lens.get());
-        store_view(c);
+    if !unsafe { f.edit_private(draft.edit()) } || !mark.current() || !view.current() {
+        return;
     }
-    drop(draft);
+    let name = trimmed_name(draft.view().text(c"name"));
+    if name.is_empty() {
+        return;
+    }
+    draft.edit().set_text(c"name", &name);
+    let key = {
+        let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+        let mut camera = drawing.append_entity(c"cameras", None);
+        if camera.view().is_null() {
+            return;
+        }
+        camera.merge(draft);
+        camera.view().id().to_owned()
+    };
+    unsafe {
+        copy_active_camera_look(&key);
+        store_view(key);
+    }
 }
 
 #[no_mangle]
@@ -1377,18 +1417,16 @@ unsafe fn orbit_view() -> bool {
 }
 
 unsafe fn create_orbit() {
-    let mut cam: *mut Json = orbit_selection();
-    let mut pose: *mut Json = null_mut::<Json>();
-    if cam.is_null() {
-        if !orbit_view() {
+    let selected = unsafe { orbit_selection() };
+    let path0 = if selected.is_null() {
+        if !unsafe { orbit_view() } {
             return;
         }
-        pose = node(OBJECT);
-        capture_camera(pose);
-        cam = pose;
-    }
-    let path0: *mut Json = orbital_path(plan(), cam);
-    drop(pose);
+        let mut camera = unsafe { captured_camera() };
+        unsafe { orbital_path(plan(), camera.as_mut_ptr()) }
+    } else {
+        unsafe { orbital_path(plan(), selected) }
+    };
     if path0.is_null() {
         return;
     }
@@ -1756,18 +1794,21 @@ pub unsafe extern "C" fn camera_command(cmd: i32) -> bool {
                     camera_specification(current_camera());
                     break 'cases2;
                 }
-                let draft: *mut Json = if !app().lens.get().is_null() {
-                    copy(app().lens.get())
-                } else {
-                    node(OBJECT)
-                };
-                capture_camera(draft);
-                if (camera_dialog(draft) as i32) != 0 && (apply_camera(draft) as i32) != 0 {
+                let mark = DrawingMark::capture();
+                let view = ViewMark::capture();
+                let mut draft = unsafe { PlanRef::from_raw(app().lens.get()) }
+                    .duplicate()
+                    .unwrap_or_else(json::Owned::empty_object);
+                unsafe { CapturedView::capture() }.write_to(draft.edit());
+                if unsafe { camera_dialog(draft.as_mut_ptr()) }
+                    && mark == DrawingMark::capture()
+                    && view.current()
+                    && unsafe { use_lens(draft) }
+                {
                     app().camera_moved.set(true);
                     update_ui();
                     redraw();
                 }
-                drop(draft);
                 break 'cases2;
             }
             CAM_SAVE | SAVE_CAMERA => {

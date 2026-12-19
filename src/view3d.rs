@@ -821,16 +821,27 @@ pub unsafe extern "C" fn orthographic_view() -> bool {
     })
 }
 
+pub(crate) fn saved_lens<'a>(drawing: PlanRef<'a>, lens: PlanRef<'_>) -> PlanRef<'a> {
+    if lens.id().is_empty() {
+        PlanRef::empty()
+    } else {
+        drawing.field(c"cameras").find_id(lens.id())
+    }
+}
+
+/// # Safety
+/// The editor must have a readable lens and drawing. The returned camera
+/// is borrowed only until the drawing is edited or a callback is entered.
 #[no_mangle]
 pub unsafe extern "C" fn current_camera() -> *mut Json {
-    return (if (*id(app().lens.get()) as i32) != 0 {
-        find_id(
-            get(plan(), c"cameras".as_ptr().cast_mut()),
-            id(app().lens.get()),
-        )
-    } else {
-        null_mut::<Json>()
-    });
+    if !editor_available() {
+        return null_mut();
+    }
+    saved_lens(unsafe { PlanRef::from_raw(plan()) }, unsafe {
+        PlanRef::from_raw(app().lens.get())
+    })
+    .as_ptr()
+    .cast_mut()
 }
 
 #[derive(Default, Clone, Copy)]
@@ -2229,11 +2240,12 @@ pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
     if gl::headset_changed(head.is_some()) {
         app().rebuild.set(true);
     }
-    let mut camera = json::Owned::empty_object();
+    let mut camera = if head.is_none() {
+        unsafe { captured_camera() }
+    } else {
+        json::Owned::empty_object()
+    };
     let lens = camera.as_mut_ptr();
-    if head.is_none() {
-        capture_camera(lens);
-    }
     let mut settings = if head.is_some() {
         unsafe { render_settings_for(PlanRef::from_raw(plan()), PlanRef::empty()) }
     } else {
@@ -2588,148 +2600,229 @@ pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
     }
 }
 
+struct CameraPlacement {
+    view: i32,
+    ortho: bool,
+    level: std::ffi::CString,
+    elevation: f64,
+    moved: bool,
+    fov: f64,
+    position: V3,
+    target: V3,
+}
+
+impl CameraPlacement {
+    fn write(self, mut draft: PlanEdit<'_>) {
+        if !draft.view().has(c"view") {
+            draft.set_text(
+                c"view",
+                if self.view == WALK_VIEW {
+                    c"camera"
+                } else if self.ortho {
+                    c"ortho-overview"
+                } else {
+                    c"overview"
+                },
+            );
+        }
+        if matches!(self.view, WALK_VIEW | FLOOR_VIEW) {
+            draft.set_text(c"levelId", &self.level);
+        }
+        if self.view == WALK_VIEW {
+            draft.set_number(c"eyeHeight", self.position.y - self.elevation);
+        }
+        if draft.view().has(c"section") && self.moved {
+            draft.set_flag(c"fit", false);
+        }
+        draft.set_text(
+            c"kind",
+            if self.ortho {
+                c"orthographic"
+            } else {
+                c"perspective"
+            },
+        );
+        draft.set_number(c"fov", self.fov);
+        for (key, point) in [(c"position", self.position), (c"target", self.target)] {
+            set_camera_point(&mut draft, key, v(point.x, point.z), point.y);
+        }
+    }
+}
+
+fn inherited_camera_fields(
+    lens: PlanRef<'_>,
+    stored: PlanRef<'_>,
+    copy_notes: bool,
+) -> json::Owned {
+    let mut inherited = json::Owned::empty_object();
+    for field in lens.children() {
+        let Some(key) = field.key() else {
+            continue;
+        };
+        if !key.to_bytes().starts_with(b"_")
+            && !matches!(key.to_bytes(), b"notes" | b"id" | b"name" | b"auto")
+        {
+            inherited.edit().copy_value(key, field);
+        }
+    }
+    if copy_notes {
+        let source = if stored.is_null() { lens } else { stored };
+        inherited
+            .edit()
+            .copy_value(c"notes", source.field(c"notes"));
+    }
+    inherited
+}
+
+/// A complete snapshot of the placement and inherited fields. Taking
+/// the snapshot first allows the native result to be the live lens or
+/// the saved camera itself without invalidating a borrowed field.
+pub(crate) struct CapturedView {
+    inherited: json::Owned,
+    placement: CameraPlacement,
+}
+
+impl CapturedView {
+    /// # Safety
+    /// Run on the editor thread with a live scene, drawing and camera.
+    /// The destination is used only to determine field inheritance.
+    pub(crate) unsafe fn for_target(destination: *const Json) -> Self {
+        let editor = app();
+        let view = editor.view.get();
+        let (target, eye, yaw, pitch, distance) = if view <= PLAN_VIEW {
+            let pose = overview_pose(ORBIT_VIEW, PlanRef::empty(), 49., unsafe {
+                overview_box(ORBIT_VIEW)
+            });
+            (
+                v(pose.target.x, pose.target.z),
+                pose.target.y,
+                pose.yaw,
+                pose.pitch,
+                pose.distance,
+            )
+        } else {
+            (
+                editor.target.get(),
+                editor.eye.get(),
+                editor.yaw.get(),
+                editor.pitch.get(),
+                editor.distance.get(),
+            )
+        };
+        // SAFETY: all source data is copied before returning the snapshot.
+        // No calls to the window system occur while reading these roots.
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        let floor = drawing.field(c"levels").at(editor.level.get());
+        let lens = unsafe { PlanRef::from_raw(editor.lens.get()) };
+        let ortho = orthographic(view, lens);
+        let inherited = if view > PLAN_VIEW && !lens.is_null() && lens.as_ptr() != destination {
+            let stored = saved_lens(drawing, lens);
+            inherited_camera_fields(
+                lens,
+                stored,
+                stored.is_null() || destination != stored.as_ptr(),
+            )
+        } else {
+            json::Owned::empty_object()
+        };
+        let walk = view == WALK_VIEW;
+        let fov = if ortho {
+            distance * 1.04
+        } else if view <= PLAN_VIEW {
+            49.
+        } else if editor.fov.get() > 0. {
+            editor.fov.get()
+        } else if walk {
+            67.
+        } else {
+            49.
+        };
+        let point = |k: f64| V3 {
+            x: target.x + k * sin(yaw) * cos(pitch),
+            y: eye + k * sin(pitch),
+            z: target.y + k * cos(yaw) * cos(pitch),
+        };
+        let position = point(if walk { 0. } else { distance });
+        let target = point(if walk {
+            -editor.focus_length.get().max(1.)
+        } else {
+            0.
+        });
+        let placement = CameraPlacement {
+            view,
+            ortho,
+            level: floor.id().to_owned(),
+            elevation: floor.num(c"elevation"),
+            moved: editor.camera_moved.get(),
+            fov,
+            position,
+            target,
+        };
+        Self {
+            inherited,
+            placement,
+        }
+    }
+
+    /// # Safety
+    /// Called on the editor thread with a live scene, drawing and camera.
+    /// The result will be used as an independent view.
+    pub(crate) unsafe fn capture() -> Self {
+        unsafe { Self::for_target(std::ptr::null()) }
+    }
+
+    pub(crate) fn write_to(self, mut target: PlanEdit<'_>) {
+        // A captured section replaces the old section as a whole.
+        // Merging nested fields would retain settings from a prior lens.
+        for value in self.inherited.view().children() {
+            if let Some(key) = value.key() {
+                target.copy_value(key, value);
+            }
+        }
+        self.placement.write(target);
+    }
+
+    pub(crate) fn into_camera(mut self) -> json::Owned {
+        self.placement.write(self.inherited.edit());
+        self.inherited
+    }
+}
+
+/// # Safety
+/// The editor thread owns the drawing and all its scene resources.
+pub(crate) unsafe fn captured_camera() -> json::Owned {
+    unsafe { CapturedView::capture() }.into_camera()
+}
+
+/// # Safety
+/// Called on the editor thread with a live scene. The destination is
+/// writable after the initial snapshot, even when it is the active lens.
 #[no_mangle]
 pub unsafe extern "C" fn capture_camera(camera: *mut Json) {
-    let walk: bool = app().view.get() == WALK_VIEW;
-    let orthographic: bool = orthographic_view();
-    let mut target: V = app().target.get();
-    let mut eye: f64 = app().eye.get();
-    let mut yaw: f64 = app().yaw.get();
-    let mut pitch: f64 = app().pitch.get();
-    let mut distance: f64 = app().distance.get();
-    if app().view.get() <= PLAN_VIEW {
-        let pose: Overview = overview_pose(
-            ORBIT_VIEW,
-            PlanRef::empty(),
-            49.0f64,
-            overview_box(ORBIT_VIEW),
-        );
-        target = v(pose.target.x, pose.target.z);
-        distance = pose.distance;
-        eye = pose.target.y;
-        yaw = pose.yaw;
-        pitch = pose.pitch;
+    if camera.is_null() || !editor_available() {
+        return;
     }
-    if app().view.get() > PLAN_VIEW && !app().lens.get().is_null() && camera != app().lens.get() {
-        {
-            let mut i: i32 = 0;
-            while i < count(app().lens.get()) {
-                {
-                    let v0: *mut Json = at(app().lens.get(), i);
-                    if (*(*v0).key as i32) != 95
-                        && !(strcmp((*v0).key, c"notes".as_ptr().cast_mut()) == 0)
-                        && !(strcmp((*v0).key, c"id".as_ptr().cast_mut()) == 0)
-                        && !(strcmp((*v0).key, c"name".as_ptr().cast_mut()) == 0)
-                        && !(strcmp((*v0).key, c"auto".as_ptr().cast_mut()) == 0)
-                    {
-                        put(camera, (*v0).key, copy(v0));
-                    }
-                }
-                i += 1;
-            }
-        }
-        let stored: *mut Json = current_camera();
-        let notes: *mut Json = get(
-            if !stored.is_null() {
-                stored
-            } else {
-                app().lens.get()
-            },
-            c"notes".as_ptr().cast_mut(),
-        );
-        if !notes.is_null() && camera != stored {
-            put(camera, c"notes".as_ptr().cast_mut(), copy(notes));
-        }
+    let snapshot = unsafe { CapturedView::for_target(camera) };
+    snapshot.write_to(unsafe { PlanEdit::from_raw(camera) });
+}
+
+#[test]
+fn a_camera_keeps_its_own_identity_and_inherits_only_the_saved_notes() {
+    let mut lens=json::Owned::from_bytes(br#"{"id":"saved","name":"View","notes":"scratch","_scale":2,"auto":"left","section":{"sides":true},"view":"elevation"}"#).unwrap();
+    let saved = json::Owned::from_bytes(br#"{"id":"saved","notes":"published"}"#).unwrap();
+    let inherited = inherited_camera_fields(lens.view(), saved.view(), true);
+    lens.edit().unset(c"section");
+    assert!(inherited.view().field(c"section").flag(c"sides"));
+    assert!(inherited.view().is(c"notes", c"published"));
+    for key in [c"name", c"id", c"_scale", c"auto"] {
+        assert!(!inherited.view().has(key));
     }
-    if get(camera, c"view".as_ptr().cast_mut()).is_null() {
-        setstr(
-            camera,
-            c"view".as_ptr().cast_mut(),
-            if (walk as i32) != 0 {
-                c"camera".as_ptr().cast_mut()
-            } else {
-                (if (orthographic as i32) != 0 {
-                    c"ortho-overview".as_ptr().cast_mut()
-                } else {
-                    c"overview".as_ptr().cast_mut()
-                })
-            },
-        );
-    }
-    if (walk as i32) != 0 || app().view.get() == FLOOR_VIEW {
-        setstr(camera, c"levelId".as_ptr().cast_mut(), level_id());
-    }
-    if walk {
-        setnum(
-            camera,
-            c"eyeHeight".as_ptr().cast_mut(),
-            eye - num(floor_data(), c"elevation".as_ptr().cast_mut()),
-        );
-    }
-    if !get(camera, c"section".as_ptr().cast_mut()).is_null()
-        && (app().camera_moved.get() as i32) != 0
-    {
-        setbool(camera, c"fit".as_ptr().cast_mut(), false);
-    }
-    setstr(
-        camera,
-        c"kind".as_ptr().cast_mut(),
-        if (orthographic as i32) != 0 {
-            c"orthographic".as_ptr().cast_mut()
-        } else {
-            c"perspective".as_ptr().cast_mut()
-        },
-    );
-    setnum(
-        camera,
-        c"fov".as_ptr().cast_mut(),
-        (if (orthographic as i32) != 0 {
-            (distance * 1.04f64)
-        } else {
-            (if app().view.get() <= PLAN_VIEW {
-                49.0f64
-            } else {
-                (if app().fov.get() > 0.0f64 {
-                    app().fov.get()
-                } else {
-                    ((if (walk as i32) != 0 { 67 } else { 49 }) as f64)
-                })
-            })
-        }),
-    );
-    {
-        let mut i: i32 = 0;
-        while i < 2 {
-            {
-                let point0: *mut Json = put(
-                    camera,
-                    if i != 0 {
-                        c"target".as_ptr().cast_mut()
-                    } else {
-                        c"position".as_ptr().cast_mut()
-                    },
-                    node(OBJECT),
-                );
-                let k: f64 = if (walk as i32) != 0 {
-                    ((-i as f64) * fmax(1.0f64, app().focus_length.get()))
-                } else {
-                    (if i != 0 { 0.0f64 } else { distance })
-                };
-                setnum(
-                    point0,
-                    c"x".as_ptr().cast_mut(),
-                    target.x + k * sin(yaw) * cos(pitch),
-                );
-                setnum(point0, c"y".as_ptr().cast_mut(), eye + k * sin(pitch));
-                setnum(
-                    point0,
-                    c"z".as_ptr().cast_mut(),
-                    target.y + k * cos(yaw) * cos(pitch),
-                );
-            }
-            i += 1;
-        }
-    }
+    assert!(!inherited_camera_fields(lens.view(), saved.view(), false)
+        .view()
+        .has(c"notes"));
+    assert!(inherited_camera_fields(lens.view(), PlanRef::empty(), true)
+        .view()
+        .is(c"notes", c"scratch"));
 }
 
 pub(crate) fn view_for_camera(cam: PlanRef<'_>) -> i32 {

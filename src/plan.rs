@@ -9840,19 +9840,12 @@ unsafe fn camera_plan(d: *mut Draw) {
             c"alwaysShowActive".as_ptr().cast_mut(),
             true,
         ) {
-            let cam: *mut Json = node(OBJECT);
-            capture_camera(cam);
-            if (is(
-                cam,
-                c"view".as_ptr().cast_mut(),
-                c"camera".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-                || !get(cam, c"section".as_ptr().cast_mut()).is_null()
-            {
-                camera_marker(d, cam, true);
+            let mut camera = unsafe { captured_camera() };
+            if camera.view().is(c"view", c"camera") || camera.view().has(c"section") {
+                unsafe {
+                    camera_marker(d, camera.as_mut_ptr(), true);
+                }
             }
-            drop(cam);
         }
         app().view.set(old);
     }

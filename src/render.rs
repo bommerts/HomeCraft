@@ -1593,8 +1593,7 @@ pub(crate) unsafe fn camera_ray(pixel: V) -> Option<(V3, V3)> {
     if width <= 0 || height <= 0 || app().view.get() == PLAN_VIEW {
         return None;
     }
-    let mut camera = json::Owned::empty_object();
-    unsafe { capture_camera(camera.as_mut_ptr()) };
+    let camera = unsafe { captured_camera() };
     ray_for_pixel(camera.view(), width, height, pixel)
 }
 
@@ -1646,8 +1645,7 @@ unsafe fn model_pick(x: i32, y: i32, select_member: bool) -> Option<PaintHit> {
     if width <= 0 || height <= 0 || view == PLAN_VIEW || view == FRAME_VIEW && !select_member {
         return None;
     }
-    let mut camera = json::Owned::empty_object();
-    unsafe { capture_camera(camera.as_mut_ptr()) };
+    let mut camera = unsafe { captured_camera() };
     let mut options = unsafe { active_render_settings() };
     unsafe { display_slices(options.as_mut_ptr(), camera.as_mut_ptr()) };
     let ortho = camera.view().is(c"kind", c"orthographic");
@@ -2484,9 +2482,8 @@ pub unsafe extern "C" fn trace_samples() -> i32 {
     {
         return 0;
     }
-    let mut camera = json::Owned::empty_object();
     let mut options = active_render_settings();
-    capture_camera(camera.as_mut_ptr());
+    let mut camera = unsafe { captured_camera() };
     display_slices(options.as_mut_ptr(), camera.as_mut_ptr());
     scene_sun(options.as_mut_ptr(), plan(), image.forward);
     let current = preview_key(options.as_mut_ptr(), camera.as_mut_ptr())
@@ -2795,7 +2792,7 @@ pub unsafe extern "C" fn render_media(
             }
         }
     } else {
-        capture_camera(job.camera.as_mut_ptr());
+        unsafe { CapturedView::capture() }.write_to(job.camera.edit());
     }
     let options = if !recent.is_null() {
         render_settings_for(PlanRef::from_raw(plan()), job.camera.view())

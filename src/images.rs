@@ -210,9 +210,8 @@ impl Picture {
             } else {
                 pose = recent.as_ptr();
                 if pose.is_null() {
-                    let camera = automatic.insert(crate::json::Owned::empty_object());
+                    let camera = automatic.insert(unsafe { captured_camera() });
                     pose = camera.as_mut_ptr();
-                    capture_camera(pose);
                     camera_look(plan(), pose);
                 }
             }

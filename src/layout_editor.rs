@@ -3476,25 +3476,22 @@ unsafe fn send_layout_view(owner: *mut c_void, cmd: i32) {
         );
         return;
     }
-    let mut current: *mut Json = null_mut::<Json>();
     let options: *mut Json = node(OBJECT);
-    if (cmd == LY_SEND || cmd == LY_3D) && app().view.get() != PLAN_VIEW {
-        current = node(OBJECT);
-        capture_camera(current);
-        let saved: *mut Json = current_camera();
-        if !saved.is_null() {
-            setstr(current, c"id".as_ptr().cast_mut(), id(saved));
+    let mut pose = if matches!(cmd, LY_SEND | LY_3D) && app().view.get() != PLAN_VIEW {
+        let mut camera = unsafe { captured_camera() };
+        let saved = unsafe { PlanRef::from_raw(current_camera()) };
+        if saved.is_null() {
+            let label = camera_name(camera.view());
+            camera.edit().set_text(c"name", label);
+        } else {
+            camera.edit().set_text(c"id", saved.id());
+            camera.edit().set_text(c"name", saved.text(c"name"));
         }
-        setstr(
-            current,
-            c"name".as_ptr().cast_mut(),
-            if !saved.is_null() {
-                text(saved, c"name".as_ptr().cast_mut())
-            } else {
-                camera_type_name(current)
-            },
-        );
-    }
+        Some(camera)
+    } else {
+        None
+    };
+    let current = pose.as_mut().map_or(null_mut(), json::Owned::as_mut_ptr);
     'to_done: {
         if !send_options(owner, options, layout, cmd, current) {
             break 'to_done;
@@ -3684,7 +3681,6 @@ unsafe fn send_layout_view(owner: *mut c_void, cmd: i32) {
     }
     drop(layout);
     drop(options);
-    drop(current);
 }
 
 unsafe fn drawing_sources(o: *mut Json, rows: *mut Json) -> i32 {
@@ -3826,19 +3822,11 @@ unsafe fn change_drawing_view(o: *mut Json, key: *mut i8, fit: bool) {
         unset(o, c"imageId".as_ptr().cast_mut());
         unset(o, c"pose".as_ptr().cast_mut());
         if current {
-            let pose: *mut Json = put(
-                o,
-                c"pose".as_ptr().cast_mut(),
-                if !source.is_null() {
-                    copy(source)
-                } else {
-                    node(OBJECT)
-                },
-            );
-            if source.is_null() {
-                capture_camera(pose);
-            }
-            unset(pose, c"id".as_ptr().cast_mut());
+            let mut pose = unsafe { PlanRef::from_raw(source) }
+                .duplicate()
+                .unwrap_or_else(|| unsafe { captured_camera() });
+            pose.edit().unset(c"id");
+            unsafe { PlanEdit::from_raw(o) }.replace(c"pose", pose);
         } else if !source.is_null() {
             link_sheet_camera(o, source);
         } else if elevation {

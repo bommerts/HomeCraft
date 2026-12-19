@@ -2471,9 +2471,7 @@ pub unsafe extern "C" fn sheet_view(
         item.set_flag(c"border", true);
         if camera.is_null() {
             item.set_text(c"title", c"3D View");
-            let pose = OwnedTree::new(OBJECT);
-            capture_camera(pose.raw());
-            put_tree(&mut item, c"pose", pose);
+            item.replace(c"pose", unsafe { captured_camera() });
         } else {
             item.set_text(c"title", camera.text(c"name"));
             if camera.id().is_empty() {

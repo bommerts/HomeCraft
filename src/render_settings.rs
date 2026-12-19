@@ -791,6 +791,16 @@ pub(crate) fn copy_camera_look(
 }
 
 /// # Safety
+/// Called after inserting a camera into the live editor's drawing.
+pub(crate) unsafe fn copy_active_camera_look(dest: &std::ffi::CStr) {
+    let source = unsafe { PlanRef::from_raw(app().lens.get()) }
+        .id()
+        .to_owned();
+    let tab = unsafe { PlanRef::from_raw(app().render_tabs.get()) }.field(&slot_name());
+    copy_camera_look(unsafe { PlanEdit::from_raw(plan()) }, dest, &source, tab);
+}
+
+/// # Safety
 /// Supply a live writable drawing and readable cameras. Capture their
 /// names before editing since either row may belong to the drawing.
 #[no_mangle]
@@ -2947,10 +2957,7 @@ unsafe fn slide_view() {
         PlanRef::from_raw(plan())
     });
     let options = unsafe { active_render_settings() };
-    let mut lens = json::Owned::empty_object();
-    unsafe {
-        capture_camera(lens.as_mut_ptr());
-    }
+    let lens = unsafe { captured_camera() };
     let axes = slice_axes(options.view(), extent, lens.view().field(c"position"));
     let sliders = Sliders {
         axes,

@@ -941,9 +941,11 @@ pub unsafe extern "C" fn single_properties(command: i32) {
     }
     let mut ok: bool = true;
     if command == SAVE_CAMERA {
-        let cam: *mut Json = create(p, c"cameras".as_ptr().cast_mut(), null_mut::<i8>());
-        PlanEdit::from_raw(cam).set_text(c"name", scratch.view().text(c"name"));
-        capture_camera(cam);
+        let pose = unsafe { CapturedView::capture() };
+        let mut drawing = unsafe { PlanEdit::from_raw(p) };
+        let mut cam = drawing.append_entity(c"cameras", None);
+        cam.set_text(c"name", scratch.view().text(c"name"));
+        pose.write_to(cam);
     } else if command == SPEC {
         let values = scratch.view();
         if !values.field(c"turn").is_null() {
