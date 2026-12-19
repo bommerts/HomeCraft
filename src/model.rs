@@ -137,7 +137,7 @@ fn valid_point(point: PlanRef<'_>) -> bool {
             .all(|key| point.number(key, f64::INFINITY).abs() < 1e7)
 }
 
-fn stack_levels(levels: &mut PlanEdit<'_>) {
+pub(crate) fn stack_levels(levels: &mut PlanEdit<'_>) {
     let count = levels.view().count();
     if count == 0 {
         return;

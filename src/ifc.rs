@@ -897,97 +897,69 @@ unsafe fn remember_guid(used: &mut GuidSet, guid: *const i8) -> bool {
     used.insert(guid.cast::<[i8; 23]>().read())
 }
 
-// An imported element keeps its GlobalId when moved. A new copy uses its own
-// plan ID on export, even after the source is removed or reordered.
+// A copied object gets a new identity on export. A move within a plan
+// keeps a valid imported GlobalId once, including the IDs of mulled parts.
+const IFC_KEYS: [&CStr; 2] = [c"ifcGuid", c"ifcPlatformGuid"];
 
-#[no_mangle]
-pub unsafe extern "C" fn prepare_ifc_copies(copies: *mut Json, move_into: *mut Json) {
-    let mut fields: [*mut i8; 2] = [
-        c"ifcGuid".as_ptr().cast_mut(),
-        c"ifcPlatformGuid".as_ptr().cast_mut(),
-    ];
-    let mut ids: GuidSet = GuidSet::default();
-    let mut plans: [*mut Json; 2] = [move_into, copies];
-    {
-        let mut pass: i32 = if !move_into.is_null() { 0 } else { 1 };
-        while pass < 2 {
-            {
-                let p: *mut Json = plans[pass as usize];
-                {
-                    let mut i: i32 = 0;
-                    'cycle2: while i < count(p) {
-                        {
-                            let group: *mut Json = at(p, i);
-                            if (*group).kind != ARRAY {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            {
-                                let mut j: i32 = 0;
-                                while j < count(group) {
-                                    {
-                                        let o: *mut Json = at(group, j);
-                                        let parts: *mut Json = get(
-                                            get(o, c"mulled".as_ptr().cast_mut()),
-                                            c"components".as_ptr().cast_mut(),
-                                        );
-                                        {
-                                            let mut n: i32 = -1i32;
-                                            while n < count(parts) {
-                                                {
-                                                    let item: *mut Json =
-                                                        if n < 0 { o } else { at(parts, n) };
-                                                    {
-                                                        let mut k: i32 = 0;
-                                                        'cycle5: while (k
-                                                            < ((size_of::<[*mut i8; 2]>()
-                                                                / size_of::<*mut i8>())
-                                                                as i32))
-                                                        {
-                                                            {
-                                                                let key: *mut i8 =
-                                                                    fields[k as usize];
-                                                                let guid: *mut i8 = text(item, key);
-                                                                if (*guid) == 0 {
-                                                                    {
-                                                                        k += 1;
-                                                                        continue 'cycle5;
-                                                                    }
-                                                                }
-                                                                let keep: bool = !move_into
-                                                                    .is_null()
-                                                                    && (guid_valid(guid) as i32)
-                                                                        != 0
-                                                                    && (remember_guid(
-                                                                        &mut ids, guid,
-                                                                    )
-                                                                        as i32)
-                                                                        != 0;
-                                                                if pass != 0 && !keep {
-                                                                    unset(item, key);
-                                                                }
-                                                            }
-                                                            k += 1;
-                                                        }
-                                                    }
-                                                }
-                                                n += 1;
-                                            }
-                                        }
-                                    }
-                                    j += 1;
-                                }
-                            }
+fn retain_moved_ids(mut row: PlanEdit<'_>, used: &mut Option<HashSet<u128>>) {
+    for key in IFC_KEYS {
+        let text = row.view().text(key);
+        if text.is_empty() {
+            continue;
+        }
+        let keep = used
+            .as_mut()
+            .is_some_and(|ids| parse_guid(text.to_bytes()).is_some_and(|id| ids.insert(id)));
+        if !keep {
+            row.unset(key);
+        }
+    }
+}
+
+pub(crate) fn prepare_copied_ids(mut copies: PlanEdit<'_>, destination: PlanRef<'_>) {
+    let mut ids = (!destination.is_null()).then(|| {
+        let mut ids = HashSet::new();
+        for group in destination.children().filter(|group| group.kind() == ARRAY) {
+            for row in group.children() {
+                let parts = row.field(c"mulled").field(c"components");
+                for item in std::iter::once(row).chain(parts.children()) {
+                    for key in IFC_KEYS {
+                        if let Some(id) = parse_guid(item.text(key).to_bytes()) {
+                            ids.insert(id);
                         }
-                        i += 1;
                     }
                 }
             }
-            pass += 1;
+        }
+        ids
+    });
+    for i in 0..copies.view().count() {
+        let mut group = copies.at(i);
+        if group.view().kind() != ARRAY {
+            continue;
+        }
+        for j in 0..group.view().count() {
+            let mut row = group.at(j);
+            retain_moved_ids(row.reborrow(), &mut ids);
+            let mut parts = row.into_field(c"mulled").into_field(c"components");
+            for k in 0..parts.view().count() {
+                retain_moved_ids(parts.at(k), &mut ids);
+            }
         }
     }
+}
+
+/// # Safety
+/// The copied tree must be editable exclusively. The destination may be
+/// null, the same root (all IDs conflict), or a separate live plan.
+#[no_mangle]
+pub unsafe extern "C" fn prepare_ifc_copies(copies: *mut Json, move_into: *mut Json) {
+    let destination = if copies == move_into {
+        PlanRef::empty()
+    } else {
+        unsafe { PlanRef::from_raw(move_into) }
+    };
+    prepare_copied_ids(unsafe { PlanEdit::from_raw(copies) }, destination);
 }
 
 /* Preserve imported GlobalIds. Derive stable IDs for generated parts from their owner and role. */
@@ -10696,6 +10668,34 @@ mod tests {
         assert!(!contains_term(b"Bathroom rug", b"tub|bath"));
         assert!(contains_term(b"Bathroom bath", b"bath"));
         assert!(!contains_term(b"tu", b"tub"));
+    }
+
+    #[test]
+    fn moved_ids_respect_existing_components_and_do_not_reuse_a_platform_id() {
+        let dest = json::Owned::from_bytes(
+            br#"{"walls":[{"mulled":{"components":[{"ifcGuid":"0123456789012345678901"}]}}]}"#,
+        )
+        .unwrap();
+        let source=json::Owned::from_bytes(br#"{"openings":[{"ifcGuid":"0123456789012345678901","ifcPlatformGuid":"1123456789012345678901",
+            "mulled":{"components":[{"ifcGuid":"1123456789012345678901"},{"ifcGuid":"2123456789012345678901"},{"ifcGuid":"invalid"}]}}]}"#).unwrap();
+        let mut moved = source.view().duplicate().unwrap();
+        prepare_copied_ids(moved.edit(), dest.view());
+        let opening = moved.view().field(c"openings").at(0);
+        assert!(!opening.has(c"ifcGuid"));
+        assert!(opening.has(c"ifcPlatformGuid"));
+        let parts = opening.field(c"mulled").field(c"components");
+        assert!(!parts.at(0).has(c"ifcGuid"));
+        assert!(parts.at(1).has(c"ifcGuid"));
+        assert!(!parts.at(2).has(c"ifcGuid"));
+        prepare_copied_ids(moved.edit(), PlanRef::empty());
+        let copy = moved.view().field(c"openings").at(0);
+        assert!(!copy.has(c"ifcPlatformGuid"));
+        assert!(!copy
+            .field(c"mulled")
+            .field(c"components")
+            .at(1)
+            .has(c"ifcGuid"));
+        assert!(source.view().field(c"openings").at(0).has(c"ifcGuid"));
     }
 
     #[test]

@@ -764,7 +764,7 @@ pub unsafe extern "C" fn selection_clip(cutting: bool) -> *mut Json {
     if cutting {
         setbool(clip, c"cut".as_ptr().cast_mut(), true);
     } else {
-        prepare_ifc_copies(clip, null_mut::<Json>());
+        prepare_copied_ids(PlanEdit::from_raw(clip), PlanRef::empty());
     }
     if !transfer_assets(clip, p, false) {
         drop(clip);
@@ -1030,14 +1030,12 @@ unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
     if !working.is_null() {
         clip = working;
         if flag(clip, c"cut".as_ptr().cast_mut()) {
-            prepare_ifc_copies(
-                clip,
-                (if (same_plan as i32) != 0 {
-                    p
-                } else {
-                    null_mut::<Json>()
-                }),
-            );
+            let destination = if same_plan {
+                PlanRef::from_raw(p)
+            } else {
+                PlanRef::empty()
+            };
+            prepare_copied_ids(PlanEdit::from_raw(clip), destination);
         }
     }
     let mut ok: bool = transfer_assets(p, clip, true);

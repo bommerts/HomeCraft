@@ -697,11 +697,20 @@ impl<'a> PlanEdit<'a> {
 
     pub(crate) fn copy_property(&mut self, path: &CStr, source: PlanRef<'_>) {
         if let Some(value) = source.duplicate() {
-            // SAFETY: assign_property consumes the private tree even when
-            // a path is invalid. No other edit can replace its parents.
-            unsafe {
-                assign_property(self.root, path.as_ptr().cast_mut(), value.into_raw());
-            }
+            self.replace_property(path, Some(value));
+        }
+    }
+
+    /// None removes the leaf. The value, when present, is an independent tree.
+    pub(crate) fn replace_property(&mut self, path: &CStr, value: Option<Owned>) -> bool {
+        // SAFETY: the native property helper consumes the detached value
+        // even on an invalid path. This editor exclusively owns the root.
+        unsafe {
+            assign_property(
+                self.root,
+                path.as_ptr().cast_mut(),
+                value.map_or(null_mut(), Owned::into_raw),
+            )
         }
     }
 
@@ -785,6 +794,16 @@ impl<'a> PlanEdit<'a> {
 
     pub(crate) fn replace_object(&mut self, name: &CStr) {
         self.replace(name, Owned::new(OBJECT));
+    }
+
+    /// Create a missing or null list. Leave unrelated field types untouched.
+    pub(crate) fn ensure_array(&mut self, name: &CStr) -> PlanEdit<'_> {
+        match self.view().field(name).kind() {
+            NIL => self.replace(name, Owned::empty_array()),
+            ARRAY => (),
+            _ => return PlanEdit::missing(),
+        }
+        self.field(name)
     }
 
     pub(crate) fn default_array(&mut self, name: &CStr) {

@@ -1,8 +1,7 @@
 use crate::*;
 use std::ffi::CStr;
 
-static TEMPLATE_FILTER: [u16; 55] =
-    utf16("Open Architect (*.house)\0*.house\0JSON (*.json)\0*.json\0");
+const TEMPLATE_FILTER: &str = "Open Architect (*.house)\0*.house\0JSON (*.json)\0*.json\0";
 
 fn metric_unit(u: &CStr) -> bool {
     matches!(u.to_bytes(), b"mm" | b"cm" | b"m")
@@ -127,502 +126,441 @@ unsafe fn system_of(p: *mut Json) -> *mut i8 {
         .cast_mut()
 }
 
-fn default_key(metric: bool) -> *mut i8 {
-    return if (metric as i32) != 0 {
-        c"defaultMetricTemplate".as_ptr().cast_mut()
+fn default_field(metric: bool) -> &'static CStr {
+    if metric {
+        c"defaultMetricTemplate"
     } else {
-        c"defaultTemplate".as_ptr().cast_mut()
-    };
+        c"defaultTemplate"
+    }
+}
+fn default_key(metric: bool) -> *mut i8 {
+    default_field(metric).as_ptr().cast_mut()
 }
 
-unsafe fn template_by_id(key: *mut i8) -> *mut Json {
-    let built: *mut Json = find_id(
-        get(scene_library().data, c"templates".as_ptr().cast_mut()),
-        key,
-    );
-    return if !built.is_null() {
+fn blank_id(metric: bool) -> &'static CStr {
+    if metric {
+        c"blank-metric"
+    } else {
+        c"blank"
+    }
+}
+
+fn template_by_id<'a>(library: PlanRef<'a>, profile: PlanRef<'a>, id: &CStr) -> PlanRef<'a> {
+    let built = library.field(c"templates").find_id(id);
+    if !built.is_null() {
         built
     } else {
-        find_id(
-            get(app().templates.get(), c"items".as_ptr().cast_mut()),
-            key,
+        profile.field(c"items").find_id(id)
+    }
+}
+
+fn chosen_template<'a>(
+    library: PlanRef<'a>,
+    profile: PlanRef<'a>,
+    prefs: PlanRef<'_>,
+    metric: bool,
+) -> PlanRef<'a> {
+    let chosen = template_by_id(library, profile, prefs.text(default_field(metric)));
+    let plan = chosen.field(c"plan");
+    if plan.is_null() || metric != uses_metric(plan) {
+        template_by_id(library, profile, blank_id(metric))
+    } else {
+        chosen
+    }
+}
+
+/// # Safety
+/// Read the active library and preferences on the editor thread. The result
+/// expires when the editor replaces its template profile.
+unsafe fn default_template(metric: bool) -> *mut Json {
+    let (library, profile, prefs) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(app().templates.get()),
+            PlanRef::from_raw(app().prefs.get()),
+        )
+    };
+    chosen_template(library, profile, prefs, metric)
+        .as_ptr()
+        .cast_mut()
+}
+
+fn migrate_profile(library: PlanRef<'_>, mut prefs: PlanEdit<'_>, mut profile: PlanEdit<'_>) {
+    if !matches!(
+        prefs.view().text(c"newPlanUnits").to_bytes(),
+        b"imperial" | b"metric"
+    ) {
+        let units = if wants_metric(prefs.view()) {
+            c"metric"
+        } else {
+            c"imperial"
+        };
+        prefs.set_text(c"newPlanUnits", units);
+    }
+    let old = template_by_id(
+        library,
+        profile.view(),
+        prefs.view().text(c"defaultTemplate"),
+    );
+    if !old.is_null() && uses_metric(old.field(c"plan")) {
+        if prefs.view().text(c"defaultMetricTemplate").is_empty() {
+            prefs.set_text(c"defaultMetricTemplate", old.id());
+        }
+        prefs.set_text(c"defaultTemplate", c"blank");
+    }
+    let key = template_units(profile.view());
+    if profile.view().settings().kind() == OBJECT && !profile.view().has(key) {
+        let mut legacy = json::Owned::empty_object();
+        for name in [c"settings", c"wallTypes", c"saved"] {
+            legacy.edit().copy_field(profile.view(), name);
+            profile.unset(name);
+        }
+        legacy.edit().set_text(c"units", key);
+        profile.replace(key, legacy);
+    }
+}
+
+/// # Safety
+/// The editor owns the profile and preferences as separate editable trees
+/// and has a readable embedded library for the duration of migration.
+#[no_mangle]
+pub unsafe extern "C" fn migrate_templates() {
+    if !editor_available() {
+        return;
+    }
+    unsafe {
+        migrate_profile(
+            PlanRef::from_raw(scene_library().data),
+            PlanEdit::from_raw(app().prefs.get()),
+            PlanEdit::from_raw(app().templates.get()),
         )
     };
 }
 
-unsafe fn default_template(metric: bool) -> *mut Json {
-    let mut t: *mut Json = template_by_id(text(app().prefs.get(), default_key(metric)));
-    if get(t, c"plan".as_ptr().cast_mut()).is_null()
-        || (metric as i32) != (metric_plan(get(t, c"plan".as_ptr().cast_mut())) as i32)
-    {
-        t = template_by_id(if (metric as i32) != 0 {
-            c"blank-metric".as_ptr().cast_mut()
-        } else {
-            c"blank".as_ptr().cast_mut()
-        });
-    }
-    return t;
+fn blank_drawing(library: PlanRef<'_>, metric: bool) -> PlanRef<'_> {
+    library
+        .field(c"templates")
+        .find_id(blank_id(metric))
+        .field(c"plan")
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn migrate_templates() {
-    if !is(
-        app().prefs.get(),
-        c"newPlanUnits".as_ptr().cast_mut(),
-        c"imperial".as_ptr().cast_mut(),
-    ) && !is(
-        app().prefs.get(),
-        c"newPlanUnits".as_ptr().cast_mut(),
-        c"metric".as_ptr().cast_mut(),
-    ) {
-        setstr(
-            app().prefs.get(),
-            c"newPlanUnits".as_ptr().cast_mut(),
-            if (metric_defaults() as i32) != 0 {
-                c"metric".as_ptr().cast_mut()
-            } else {
-                c"imperial".as_ptr().cast_mut()
-            },
-        );
-    }
-    let old: *mut Json = template_by_id(text(
-        app().prefs.get(),
-        c"defaultTemplate".as_ptr().cast_mut(),
-    ));
-    if !old.is_null() && (metric_plan(get(old, c"plan".as_ptr().cast_mut())) as i32) != 0 {
-        if (*text(
-            app().prefs.get(),
-            c"defaultMetricTemplate".as_ptr().cast_mut(),
-        )) == 0
-        {
-            setstr(
-                app().prefs.get(),
-                c"defaultMetricTemplate".as_ptr().cast_mut(),
-                id(old),
-            );
-        }
-        setstr(
-            app().prefs.get(),
-            c"defaultTemplate".as_ptr().cast_mut(),
-            c"blank".as_ptr().cast_mut(),
-        );
-    }
-    if !get(app().templates.get(), c"settings".as_ptr().cast_mut()).is_null()
-        && (*get(app().templates.get(), c"settings".as_ptr().cast_mut())).kind == OBJECT
-    {
-        let key: *mut i8 = system_of(app().templates.get());
-        if get(app().templates.get(), key).is_null() {
-            let legacy: *mut Json = node(OBJECT);
-            let mut fields: [*mut i8; 3] = [
-                c"settings".as_ptr().cast_mut(),
-                c"wallTypes".as_ptr().cast_mut(),
-                c"saved".as_ptr().cast_mut(),
-            ];
-            {
-                let mut i: i32 = 0;
-                while (i < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
-                    if !get(app().templates.get(), fields[i as usize]).is_null() {
-                        put(
-                            legacy,
-                            fields[i as usize],
-                            copy(get(app().templates.get(), fields[i as usize])),
-                        );
-                        unset(app().templates.get(), fields[i as usize]);
-                    }
-                    i += 1;
-                }
-            }
-            setstr(legacy, c"units".as_ptr().cast_mut(), key);
-            put(app().templates.get(), key, legacy);
-        }
-    }
-}
-
+/// # Safety
+/// The active library must be readable until the last use of the returned drawing.
 unsafe fn blank(metric: bool) -> *mut Json {
-    return get(
-        find_id(
-            get(scene_library().data, c"templates".as_ptr().cast_mut()),
-            if (metric as i32) != 0 {
-                c"blank-metric".as_ptr().cast_mut()
-            } else {
-                c"blank".as_ptr().cast_mut()
-            },
-        ),
-        c"plan".as_ptr().cast_mut(),
-    );
+    blank_drawing(unsafe { PlanRef::from_raw(scene_library().data) }, metric)
+        .as_ptr()
+        .cast_mut()
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn template_copy(source: *mut Json, defaults_only: bool) -> *mut Json {
-    if source.is_null() || (*source).kind != OBJECT {
-        return null_mut::<Json>();
+fn template_drawing(
+    library: PlanRef<'_>,
+    source: PlanRef<'_>,
+    defaults_only: bool,
+) -> Option<json::Owned> {
+    if source.kind() != OBJECT {
+        return None;
     }
-    let system: *mut i8 = system_of(source);
-    let p: *mut Json = copy(if (defaults_only as i32) != 0 {
-        blank(strcmp(system, c"metric".as_ptr().cast_mut()) == 0)
+    let mut plan = if defaults_only {
+        blank_drawing(library, uses_metric(source))
     } else {
         source
-    });
-    if p.is_null() {
-        return null_mut::<Json>();
     }
-    unset(p, c"ifcProjectId".as_ptr().cast_mut());
-    prepare_ifc_copies(p, null_mut::<Json>());
-    unset(p, c"templateInfo".as_ptr().cast_mut());
-    setstr(p, c"units".as_ptr().cast_mut(), system);
+    .duplicate()?;
+    let mut edit = plan.edit();
+    edit.unset(c"ifcProjectId");
+    prepare_copied_ids(edit.reborrow(), PlanRef::empty());
+    edit.unset(c"templateInfo");
+    edit.set_text(c"units", template_units(source));
     if !defaults_only {
-        return p;
+        return Some(plan);
     }
-    let mut fields: [*mut i8; 5] = [
-        c"settings".as_ptr().cast_mut(),
-        c"wallTypes".as_ptr().cast_mut(),
-        c"layerSets".as_ptr().cast_mut(),
-        c"activeLayerSet".as_ptr().cast_mut(),
-        c"layers3d".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let value: *mut Json = get(source, fields[i as usize]);
-                if !value.is_null() && ((*value).kind != ARRAY || count(value) != 0) {
-                    put(p, fields[i as usize], copy(value));
-                }
-            }
-            i += 1;
+    for key in [
+        c"settings",
+        c"wallTypes",
+        c"layerSets",
+        c"activeLayerSet",
+        c"layers3d",
+    ] {
+        let value = source.field(key);
+        if value.kind() != ARRAY || value.count() != 0 {
+            edit.copy_value(key, value);
         }
     }
-    if find_id(
-        get(p, c"layerSets".as_ptr().cast_mut()),
-        text(p, c"activeLayerSet".as_ptr().cast_mut()),
-    )
-    .is_null()
+    let layers = edit.view().field(c"layerSets");
+    if layers
+        .find_id(edit.view().text(c"activeLayerSet"))
+        .is_null()
     {
-        setstr(
-            p,
-            c"activeLayerSet".as_ptr().cast_mut(),
-            id(at(get(p, c"layerSets".as_ptr().cast_mut()), 0)),
-        );
+        let first = layers.at(0).id().to_owned();
+        edit.set_text(c"activeLayerSet", &first);
     }
-    let levels: *mut Json = get(source, c"levels".as_ptr().cast_mut());
-    let mut first: *mut Json = at(levels, 0);
-    let level: *mut Json = at(get(p, c"levels".as_ptr().cast_mut()), 0);
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(levels) {
-            if is(
-                at(levels, i),
-                c"kind".as_ptr().cast_mut(),
-                c"floor".as_ptr().cast_mut(),
-            ) {
-                first = at(levels, i);
-                break 'cycle2;
-            }
-            i += 1;
+    let levels = source.field(c"levels");
+    let first = levels
+        .children()
+        .find(|item| item.is(c"kind", c"floor"))
+        .unwrap_or_else(|| levels.at(0));
+    let settings = edit.view().settings();
+    let height = first.number(c"height", settings.number(c"ceilingHeight", 96.));
+    let thickness = first.number(c"floorThickness", settings.number(c"floorThickness", 12.));
+    let mut level = edit.field(c"levels").into_at(0);
+    if !first.text(c"name").is_empty() {
+        level.set_text(c"name", first.text(c"name"));
+    }
+    level.set_number(c"height", height);
+    level.set_number(c"floorThickness", thickness);
+    let mut keep = json::Owned::empty_object();
+    for material in source.field(c"materials").children() {
+        if let Some(key) = material.key().filter(|key| !key.to_bytes().contains(&b':')) {
+            keep.edit().copy_value(key, material);
         }
     }
-    if (*text(first, c"name".as_ptr().cast_mut())) != 0 {
-        setstr(
-            level,
-            c"name".as_ptr().cast_mut(),
-            text(first, c"name".as_ptr().cast_mut()),
-        );
-    }
-    setnum(
-        level,
-        c"height".as_ptr().cast_mut(),
-        number(
-            first,
-            c"height".as_ptr().cast_mut(),
-            number(settings(p), c"ceilingHeight".as_ptr().cast_mut(), 96.0f64),
-        ),
-    );
-    setnum(
-        level,
-        c"floorThickness".as_ptr().cast_mut(),
-        number(
-            first,
-            c"floorThickness".as_ptr().cast_mut(),
-            number(settings(p), c"floorThickness".as_ptr().cast_mut(), 12.0f64),
-        ),
-    );
-    let m: *mut Json = get(source, c"materials".as_ptr().cast_mut());
-    let keep: *mut Json = put(p, c"materials".as_ptr().cast_mut(), node(OBJECT));
-    {
-        let mut i: i32 = 0;
-        while i < count(m) {
-            {
-                let v0: *mut Json = at(m, i);
-                if !(*v0).key.is_null() && strchr((*v0).key, 58).is_null() {
-                    put(keep, (*v0).key, copy(v0));
-                }
-            }
-            i += 1;
-        }
-    }
-    return p;
+    edit.replace(c"materials", keep);
+    Some(plan)
 }
 
+/// # Safety
+/// The source and active library must remain readable until the copy is
+/// complete. The caller takes sole ownership of the returned drawing.
+#[no_mangle]
+pub unsafe extern "C" fn template_copy(source: *mut Json, defaults_only: bool) -> *mut Json {
+    let library = if defaults_only {
+        unsafe { PlanRef::from_raw(scene_library().data) }
+    } else {
+        PlanRef::empty()
+    };
+    template_drawing(library, unsafe { PlanRef::from_raw(source) }, defaults_only)
+        .map_or(null_mut(), json::Owned::into_raw)
+}
+
+fn named_entry<'a>(list: PlanRef<'a>, name: &CStr) -> PlanRef<'a> {
+    if name.is_empty() {
+        return PlanRef::empty();
+    }
+    let mut wanted = [0u16; 1024];
+    let mut candidate = [0u16; 1024];
+    write_wide(&mut wanted, name);
+    for row in list.children() {
+        let item = row.text(c"name");
+        if wanted[0] == 0 {
+            if item.to_bytes().eq_ignore_ascii_case(name.to_bytes()) {
+                return row;
+            }
+        } else {
+            write_wide(&mut candidate, item);
+            // SAFETY: both local arrays have terminators and Windows
+            // reads them only during the case-insensitive comparison.
+            if candidate[0] != 0
+                && unsafe {
+                    CompareStringOrdinal(candidate.as_mut_ptr(), -1, wanted.as_mut_ptr(), -1, 1)
+                } == 2
+            {
+                return row;
+            }
+        }
+    }
+    PlanRef::empty()
+}
+
+/// # Safety
+/// Lend the list and terminated name. The returned child borrows the list.
 unsafe fn same_name(list: *mut Json, name: *mut i8) -> *mut Json {
-    if name.is_null() || (*name) == 0 {
-        return null_mut::<Json>();
+    if name.is_null() {
+        return null_mut();
     }
-    let mut wanted: [u16; 1024] = [0; 1024];
-    let mut candidate: [u16; 1024] = [0; 1024];
-    wide_source(&mut wanted, name);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(list) {
-            {
-                let item: *mut i8 = text(at(list, i), c"name".as_ptr().cast_mut());
-                if (*(&raw mut wanted as *mut u16)) == 0 {
-                    if _stricmp(item, name) == 0 {
-                        return at(list, i);
-                    }
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                wide_source(&mut candidate, item);
-                if (*(&raw mut candidate as *mut u16) as i32) != 0
-                    && CompareStringOrdinal(
-                        &raw mut candidate as *mut u16,
-                        -1i32,
-                        &raw mut wanted as *mut u16,
-                        -1i32,
-                        1,
-                    ) == 2
-                {
-                    return at(list, i);
-                }
-            }
-            i += 1;
-        }
-    }
-    return null_mut::<Json>();
+    unsafe { named_entry(PlanRef::from_raw(list), CStr::from_ptr(name)) }
+        .as_ptr()
+        .cast_mut()
 }
 
-unsafe fn merge_entries(dest: *mut Json, source: *mut Json, layers: bool, names: *mut Json) {
-    if dest.is_null()
-        || (*dest).kind != ARRAY
-        || source.is_null()
-        || (*source).kind != ARRAY
-        || dest == source
-    {
-        return;
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(source) {
-            {
-                let src: *mut Json = at(source, i);
-                let key: *mut i8 = id(src);
-                if (*key) == 0 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let entry: *mut Json = if !names.is_null() {
-                    same_name(dest, text(src, c"name".as_ptr().cast_mut()))
-                } else {
-                    find_id(dest, key)
-                };
-                if (layers as i32) != 0 && !entry.is_null() {
-                    if !get(src, c"overrides".as_ptr().cast_mut()).is_null() {
-                        put(
-                            entry,
-                            c"overrides".as_ptr().cast_mut(),
-                            copy(get(src, c"overrides".as_ptr().cast_mut())),
-                        );
-                    }
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let next: *mut Json = copy(src);
-                if !entry.is_null() {
-                    setstr(next, c"id".as_ptr().cast_mut(), id(entry));
-                    {
-                        let mut j: i32 = 0;
-                        'cycle2: while j < count(dest) {
-                            if at(dest, j) == entry {
-                                (*(*dest).child.offset(j as isize)) = next;
-                                drop(entry);
-                                break 'cycle2;
-                            }
-                            j += 1;
-                        }
-                    }
-                } else {
-                    if !find_id(dest, key).is_null() {
-                        let mut buf: [i8; 48] = [0; 48];
-                        let mut suffix: i32 = count(dest) + 1;
-                        loop {
-                            {
-                                snprintf(
-                                    &raw mut buf as *mut i8,
-                                    size_of::<[i8; 48]>(),
-                                    c"%s-%d".as_ptr().cast_mut(),
-                                    if (layers as i32) != 0 {
-                                        c"layer-set".as_ptr().cast_mut()
-                                    } else {
-                                        c"wall-type".as_ptr().cast_mut()
-                                    },
-                                    {
-                                        let old = suffix;
-                                        suffix += 1;
-                                        old
-                                    },
-                                );
-                            }
-                            if find_id(dest, &raw mut buf as *mut i8).is_null() {
-                                break;
-                            }
-                        }
-                        setstr(next, c"id".as_ptr().cast_mut(), &raw mut buf as *mut i8);
-                    }
-                    push(dest, next);
-                }
-                if !names.is_null() && !layers {
-                    setstr(names, key, id(next));
-                }
-            }
-            i += 1;
-        }
-    }
-}
-
-unsafe fn take_settings(
-    p: *mut Json,
-    src: *mut Json,
+#[derive(Copy, Clone)]
+struct ImportChoices {
     by_name: bool,
-    include_settings: bool,
+    settings: bool,
     walls: bool,
     layers: bool,
+}
+
+impl ImportChoices {
+    const DEFAULTS: Self = Self {
+        by_name: false,
+        settings: true,
+        walls: true,
+        layers: false,
+    };
+}
+type WallNames = std::collections::HashMap<std::ffi::CString, std::ffi::CString>;
+
+fn merge_entries(
+    mut dest: PlanEdit<'_>,
+    source: PlanRef<'_>,
+    layers: bool,
+    by_name: bool,
+    names: &mut WallNames,
 ) {
-    if p.is_null() || src.is_null() || src == p {
+    if dest.view().kind() != ARRAY || source.kind() != ARRAY {
         return;
     }
-    let names: *mut Json = (if (by_name as i32) != 0 {
-        node(OBJECT)
-    } else {
-        null_mut::<Json>()
-    });
-    if walls {
-        merge_entries(
-            ensure(p, c"wallTypes".as_ptr().cast_mut(), ARRAY),
-            get(src, c"wallTypes".as_ptr().cast_mut()),
-            false,
-            names,
-        );
-    }
-    if layers {
-        merge_entries(
-            ensure(p, c"layerSets".as_ptr().cast_mut(), ARRAY),
-            get(src, c"layerSets".as_ptr().cast_mut()),
-            true,
-            names,
-        );
-    }
-    if include_settings {
-        let s: *mut Json = ensure(p, c"settings".as_ptr().cast_mut(), OBJECT);
-        let incoming: *mut Json = copy(settings(src));
-        if (by_name as i32) != 0 && (metric_plan(p) as i32) != (metric_plan(src) as i32) {
-            unset(incoming, c"unitDisplay".as_ptr().cast_mut());
+    for src in source.children() {
+        let key = src.id();
+        if key.is_empty() {
+            continue;
         }
-        let mut paths: [*mut i8; 3] = [
-            c"exteriorWallType".as_ptr().cast_mut(),
-            c"interiorWallType".as_ptr().cast_mut(),
-            c"ponyDefaults.lowerTypeId".as_ptr().cast_mut(),
-        ];
-        {
-            let mut i: i32 = 0;
-            'cycle1: while (i < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
-                {
-                    let old: *mut i8 = str(property(incoming, paths[i as usize]));
-                    if (*old) == 0 {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    let mapped: *mut i8 = text(names, old);
-                    if (*mapped) != 0 {
-                        assign_property(incoming, paths[i as usize], string_value(mapped));
-                    } else if !walls {
-                        let types: *mut Json = get(p, c"wallTypes".as_ptr().cast_mut());
-                        let source: *mut Json =
-                            find_id(get(src, c"wallTypes".as_ptr().cast_mut()), old);
-                        let match_: *mut Json = if !source.is_null() {
-                            same_name(types, text(source, c"name".as_ptr().cast_mut()))
-                        } else {
-                            find_id(types, old)
-                        };
-                        assign_property(
-                            incoming,
-                            paths[i as usize],
-                            if !match_.is_null() {
-                                string_value(id(match_))
-                            } else {
-                                copy(property(s, paths[i as usize]))
-                            },
-                        );
-                    }
-                }
-                i += 1;
+        let list = dest.view();
+        let entry = if by_name {
+            named_entry(list, src.text(c"name"))
+        } else {
+            list.find_id(key)
+        };
+        let slot = list.child_index(entry.as_ptr().cast_mut());
+        if layers {
+            if let Some(index) = slot {
+                dest.at(index).copy_field(src, c"overrides");
+                continue;
             }
         }
-        merge_fields(s, incoming);
-        drop(incoming);
-    }
-    drop(names);
-}
-
-unsafe fn merge_fits(current: *mut Json, incoming: *mut Json, limit: i32) -> bool {
-    if count(incoming) == 0 {
-        return true;
-    }
-    if !current.is_null() && (*current).kind != ARRAY {
-        return false;
-    }
-    if count(current) + count(incoming) <= limit {
-        return true;
-    }
-    if count(current) > limit || count(incoming) > limit {
-        return false;
-    }
-    let extra: *mut Json = node(ARRAY);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(incoming) {
+        let Some(mut next) = src.duplicate() else {
+            continue;
+        };
+        if slot.is_some() {
+            next.edit().set_text(c"id", entry.id());
+        } else if !list.find_id(key).is_null() {
+            let prefix = if layers { "layer-set" } else { "wall-type" };
+            // There are at most count occupied names, so the next count+1
+            // candidates include a free one even if IDs contain gaps.
+            let start = i64::from(list.count()) + 1;
+            if let Some(id) = (start..start * 2)
+                .map(|i| std::ffi::CString::new(format!("{prefix}-{i}")).unwrap())
+                .find(|id| list.find_id(id).is_null())
             {
-                let o: *mut Json = at(incoming, i);
-                let name: *mut i8 = text(o, c"name".as_ptr().cast_mut());
-                if (*id(o)) == 0
-                    || !same_name(current, name).is_null()
-                    || !same_name(extra, name).is_null()
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if count(current) + count(extra) == limit {
-                    drop(extra);
-                    return false;
-                }
-                setstr(push(extra, node(OBJECT)), c"name".as_ptr().cast_mut(), name);
+                next.edit().set_text(c"id", &id);
             }
-            i += 1;
+        }
+        if by_name && !layers {
+            names.insert(key.to_owned(), next.view().id().to_owned());
+        }
+        if let Some(index) = slot {
+            dest.exchange(index, next);
+        } else {
+            dest.append_owned(next);
         }
     }
-    drop(extra);
-    return true;
 }
 
+fn take_settings(mut plan: PlanEdit<'_>, source: PlanRef<'_>, choices: ImportChoices) {
+    if plan.view().is_null() || source.is_null() {
+        return;
+    }
+    let mut names = WallNames::new();
+    if choices.walls {
+        merge_entries(
+            plan.ensure_array(c"wallTypes"),
+            source.field(c"wallTypes"),
+            false,
+            choices.by_name,
+            &mut names,
+        );
+    }
+    if choices.layers {
+        merge_entries(
+            plan.ensure_array(c"layerSets"),
+            source.field(c"layerSets"),
+            true,
+            choices.by_name,
+            &mut names,
+        );
+    }
+    if !choices.settings {
+        return;
+    }
+    let different_units = choices.by_name && uses_metric(plan.view()) != uses_metric(source);
+    plan.ensure_object(c"settings");
+    let Some(mut incoming) = source.settings().duplicate() else {
+        return;
+    };
+    if different_units {
+        incoming.edit().unset(c"unitDisplay");
+    }
+    for path in [
+        c"exteriorWallType",
+        c"interiorWallType",
+        c"ponyDefaults.lowerTypeId",
+    ] {
+        let old = incoming.view().property(path).as_text();
+        if old.is_empty() {
+            continue;
+        }
+        let replacement = if let Some(mapped) = names.get(old).filter(|id| !id.is_empty()) {
+            Some(json::Owned::text(mapped))
+        } else if !choices.walls {
+            let types = plan.view().field(c"wallTypes");
+            let original = source.field(c"wallTypes").find_id(old);
+            let found = if original.is_null() {
+                types.find_id(old)
+            } else {
+                named_entry(types, original.text(c"name"))
+            };
+            if found.is_null() {
+                plan.view().settings().property(path).duplicate()
+            } else {
+                Some(json::Owned::text(found.id()))
+            }
+        } else {
+            continue;
+        };
+        incoming.edit().replace_property(path, replacement);
+    }
+    plan.field(c"settings").merge(incoming);
+}
+
+fn merge_fits(current: PlanRef<'_>, incoming: PlanRef<'_>, limit: i32) -> bool {
+    if incoming.count() == 0 {
+        return true;
+    }
+    if !current.is_null() && current.kind() != ARRAY {
+        return false;
+    }
+    if current.count() > limit || incoming.count() > limit {
+        return false;
+    }
+    if current.count() + incoming.count() <= limit {
+        return true;
+    }
+    let mut extra = json::Owned::empty_array();
+    for item in incoming.children() {
+        let name = item.text(c"name");
+        if item.id().is_empty()
+            || !named_entry(current, name).is_null()
+            || !named_entry(extra.view(), name).is_null()
+        {
+            continue;
+        }
+        if current.count() + extra.view().count() == limit {
+            return false;
+        }
+        extra.edit().append_object().set_text(c"name", name);
+    }
+    true
+}
+
+fn import_profile(plan: PlanEdit<'_>, source: PlanRef<'_>, choices: ImportChoices) -> bool {
+    if plan.view().is_null() || source.is_null() {
+        return false;
+    }
+    for (use_list, key, limit) in [
+        (choices.walls, c"wallTypes", MAX_WALL_TYPES),
+        (choices.layers, c"layerSets", MAX_LAYER_SETS),
+    ] {
+        if use_list && !merge_fits(plan.view().field(key), source.field(key), limit) {
+            return false;
+        }
+    }
+    take_settings(plan, source, choices);
+    true
+}
+
+/// # Safety
+/// Lend an editable drawing and an independent readable settings source.
+/// Null and identical roots are rejected.
 #[no_mangle]
 pub unsafe extern "C" fn import_settings(
     p: *mut Json,
@@ -631,79 +569,86 @@ pub unsafe extern "C" fn import_settings(
     walls: bool,
     layers: bool,
 ) -> bool {
-    if p.is_null()
-        || src.is_null()
-        || p == src
-        || ((walls as i32) != 0
-            && !merge_fits(
-                get(p, c"wallTypes".as_ptr().cast_mut()),
-                get(src, c"wallTypes".as_ptr().cast_mut()),
-                MAX_WALL_TYPES,
-            ))
-        || ((layers as i32) != 0
-            && !merge_fits(
-                get(p, c"layerSets".as_ptr().cast_mut()),
-                get(src, c"layerSets".as_ptr().cast_mut()),
-                MAX_LAYER_SETS,
-            ))
-    {
+    if p == src {
         return false;
     }
-    take_settings(p, src, true, config, walls, layers);
-    return true;
+    let choices = ImportChoices {
+        by_name: true,
+        settings: config,
+        walls,
+        layers,
+    };
+    unsafe { import_profile(PlanEdit::from_raw(p), PlanRef::from_raw(src), choices) }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn apply_defaults(p: *mut Json, defaults: *mut Json) {
-    if p.is_null() || defaults.is_null() || p == defaults {
+fn apply_profile(mut plan: PlanEdit<'_>, defaults: PlanRef<'_>) {
+    if plan.view().is_null() || defaults.is_null() {
         return;
     }
-    take_settings(p, defaults, false, true, true, false);
-    if count(get(p, c"walls".as_ptr().cast_mut())) == 0 {
-        let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-        let s: *mut Json = settings(p);
-        {
-            let mut i: i32 = 0;
-            while i < count(levels) {
-                {
-                    let l: *mut Json = at(levels, i);
-                    if num(s, c"ceilingHeight".as_ptr().cast_mut()) > 0.0f64 {
-                        setnum(
-                            l,
-                            c"height".as_ptr().cast_mut(),
-                            num(s, c"ceilingHeight".as_ptr().cast_mut()),
-                        );
-                    }
-                    if num(s, c"floorThickness".as_ptr().cast_mut()) > 0.0f64 {
-                        setnum(
-                            l,
-                            c"floorThickness".as_ptr().cast_mut(),
-                            num(s, c"floorThickness".as_ptr().cast_mut()),
-                        );
-                    }
-                }
-                i += 1;
-            }
+    take_settings(plan.reborrow(), defaults, ImportChoices::DEFAULTS);
+    if plan.view().field(c"walls").count() != 0 {
+        return;
+    }
+    let settings = plan.view().settings();
+    let height = settings.num(c"ceilingHeight");
+    let thickness = settings.num(c"floorThickness");
+    let mut levels = plan.field(c"levels");
+    for i in 0..levels.view().count() {
+        let mut level = levels.at(i);
+        if height > 0. {
+            level.set_number(c"height", height);
         }
-        restack(p);
+        if thickness > 0. {
+            level.set_number(c"floorThickness", thickness);
+        }
+    }
+    stack_levels(&mut levels);
+}
+
+/// # Safety
+/// Roots must be null or live. A distinct defaults tree must be disjoint
+/// from the exclusively editable plan.
+#[no_mangle]
+pub unsafe extern "C" fn apply_defaults(p: *mut Json, defaults: *mut Json) {
+    if p != defaults {
+        unsafe { apply_profile(PlanEdit::from_raw(p), PlanRef::from_raw(defaults)) };
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn reset_plan_settings(p: *mut Json, mine: bool) -> bool {
-    let stock: *mut Json = blank(metric_plan(p));
-    let saved: *mut Json = get(app().templates.get(), system_of(p));
-    if stock.is_null()
-        || ((mine as i32) != 0 && get(saved, c"settings".as_ptr().cast_mut()).is_null())
-    {
+fn restore_settings(
+    mut plan: PlanEdit<'_>,
+    library: PlanRef<'_>,
+    profile: PlanRef<'_>,
+    mine: bool,
+) -> bool {
+    let stock = blank_drawing(library, uses_metric(plan.view()));
+    let saved = profile.field(template_units(plan.view()));
+    if plan.view().is_null() || stock.is_null() || mine && !saved.has(c"settings") {
         return false;
     }
-    let s: *mut Json = ensure(p, c"settings".as_ptr().cast_mut(), OBJECT);
-    merge_fields(s, settings(stock));
+    plan.ensure_object(c"settings").merge_from(stock.settings());
     if mine {
-        take_settings(p, saved, false, true, true, false);
+        take_settings(plan, saved, ImportChoices::DEFAULTS);
     }
-    return true;
+    true
+}
+
+/// # Safety
+/// On the UI thread, the editable plan must be disjoint from the live
+/// template profile and embedded library.
+#[no_mangle]
+pub unsafe extern "C" fn reset_plan_settings(p: *mut Json, mine: bool) -> bool {
+    if !editor_available() {
+        return false;
+    }
+    unsafe {
+        restore_settings(
+            PlanEdit::from_raw(p),
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(app().templates.get()),
+            mine,
+        )
+    }
 }
 
 /// Until the first accepted edit the editor still owns its original tree.
@@ -857,14 +802,23 @@ unsafe fn store_entry(
         };
         Some(index)
     };
+    let (name, description) = unsafe { (CStr::from_ptr(name), CStr::from_ptr(description)) };
+    if name.is_empty()
+        || name.to_bytes().len() > 1023
+        || description.to_bytes().len() > 4095
+        || index.is_none() && items.count() >= 32
+    {
+        return false;
+    }
+    let source = unsafe { PlanRef::from_raw(p) };
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    let Some(sample) = template_drawing(library, source, defaults_only) else {
+        return false;
+    };
     let Some(mut data) = profile.duplicate() else {
         return false;
     };
-    let Some(sample) = (unsafe { json::Owned::take_root(template_copy(p, defaults_only)) }) else {
-        return false;
-    };
-    let units = template_units(unsafe { PlanRef::from_raw(p) });
-    let (name, description) = unsafe { (CStr::from_ptr(name), CStr::from_ptr(description)) };
+    let units = template_units(source);
     if !put_template(
         data.edit(),
         sample,
@@ -892,33 +846,31 @@ pub unsafe extern "C" fn template_insert(
     unsafe { store_entry(p, name, description, defaults_only, null_mut()) }
 }
 
+fn open_template(entry: PlanRef<'_>, profile: PlanRef<'_>, use_mine: bool) -> Option<json::Owned> {
+    let mut plan = template_drawing(PlanRef::empty(), entry.field(c"plan"), false)?;
+    let units = entry.text(c"units");
+    if matches!(units.to_bytes(), b"metric" | b"imperial") {
+        plan.edit().set_text(c"units", units);
+    }
+    if use_mine {
+        let saved = profile.field(template_units(plan.view()));
+        apply_profile(plan.edit(), saved);
+    }
+    Some(plan)
+}
+
+/// # Safety
+/// Lend the template and, if requested, a live editor profile. The returned
+/// independent drawing transfers to the caller.
 #[no_mangle]
 pub unsafe extern "C" fn plan_from_template(t: *mut Json, use_mine: bool) -> *mut Json {
-    let p: *mut Json = template_copy(get(t, c"plan".as_ptr().cast_mut()), false);
-    if !p.is_null()
-        && ((is(
-            t,
-            c"units".as_ptr().cast_mut(),
-            c"imperial".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            || (is(
-                t,
-                c"units".as_ptr().cast_mut(),
-                c"metric".as_ptr().cast_mut(),
-            ) as i32)
-                != 0)
-    {
-        setstr(
-            p,
-            c"units".as_ptr().cast_mut(),
-            text(t, c"units".as_ptr().cast_mut()),
-        );
-    }
-    if !p.is_null() && (use_mine as i32) != 0 {
-        apply_defaults(p, get(app().templates.get(), system_of(p)));
-    }
-    return p;
+    let profile = if use_mine {
+        unsafe { PlanRef::from_raw(app().templates.get()) }
+    } else {
+        PlanRef::empty()
+    };
+    open_template(unsafe { PlanRef::from_raw(t) }, profile, use_mine)
+        .map_or(null_mut(), json::Owned::into_raw)
 }
 
 #[no_mangle]
@@ -1278,16 +1230,28 @@ pub unsafe extern "C" fn sample_plan() -> *mut Json {
     return p;
 }
 
+/// # Safety
+/// The editor owns readable template and preference trees. The caller
+/// assumes ownership of the resulting new drawing.
 #[no_mangle]
 pub unsafe extern "C" fn default_plan() -> *mut Json {
-    return plan_from_template(
-        default_template(metric_defaults()),
-        option(
-            get(app().prefs.get(), c"templates".as_ptr().cast_mut()),
-            c"useMyDefaults".as_ptr().cast_mut(),
-            true,
-        ),
-    );
+    if !editor_available() {
+        return null_mut();
+    }
+    let (library, profile, prefs) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(app().templates.get()),
+            PlanRef::from_raw(app().prefs.get()),
+        )
+    };
+    let chosen = chosen_template(library, profile, prefs, wants_metric(prefs));
+    open_template(
+        chosen,
+        profile,
+        prefs.field(c"templates").option(c"useMyDefaults", true),
+    )
+    .map_or(null_mut(), json::Owned::into_raw)
 }
 
 fn write_defaults(mut target: PlanEdit<'_>, source: PlanRef<'_>, saved: &CStr) {
@@ -1773,20 +1737,14 @@ const IMPORT_SETTINGS_FILE: i32 = 2;
 const IMPORT_US: i32 = 3;
 const IMPORT_METRIC: i32 = 4;
 unsafe fn read_template(owner: *mut c_void, mode: i32) -> *mut Json {
-    let path: *mut u16 = select_path(
-        false,
-        wide_ptr!("house"),
-        TEMPLATE_FILTER.as_ptr().cast_mut(),
-    );
-    if path.is_null() {
-        return null_mut::<Json>();
-    }
+    let Some(path) = (unsafe { choose_file(&[], false, "house", TEMPLATE_FILTER) }) else {
+        return null_mut();
+    };
     let mut d: Document = zeroed::<Document>();
-    let p: *mut Json = read_plan(path);
-    let info: *mut Json = get(p, c"templateInfo".as_ptr().cast_mut());
-    let mut base: [i8; 1024] = [0; 1024];
-    base_name(path, &raw mut base as *mut i8);
-    free(path as *mut c_void);
+    let p = read_json_file(path.units()).map_or(null_mut(), json::Owned::into_raw);
+    let info = get(p, c"templateInfo".as_ptr().cast_mut());
+    let mut base = [0i8; 1024];
+    base_name(path.as_ptr(), base.as_mut_ptr());
     if (is(
         info,
         c"units".as_ptr().cast_mut(),
@@ -1918,130 +1876,124 @@ unsafe fn read_template(owner: *mut c_void, mode: i32) -> *mut Json {
     return added;
 }
 
+fn template_document(
+    library: PlanRef<'_>,
+    entry: PlanRef<'_>,
+    defaults: bool,
+) -> Option<json::Owned> {
+    let mut drawing = template_drawing(library, entry.field(c"plan"), defaults)?;
+    let mut metadata = json::Owned::empty_object();
+    let mut info = metadata.edit();
+    info.set_text(c"kind", if defaults { c"defaults" } else { c"template" });
+    info.set_text(c"units", template_units(drawing.view()));
+    info.set_text(c"name", entry.text(c"name"));
+    info.set_text(c"description", entry.text(c"description"));
+    let created = entry.text(c"created");
+    if created.is_empty() {
+        info.set_text(c"created", &timestamp());
+    } else {
+        info.set_text(c"created", created);
+    }
+    drawing.edit().replace(c"templateInfo", metadata);
+    Some(drawing)
+}
+
+/// # Safety
+/// Lend a live entry and embedded library. The returned tree is detached
+/// and must be released by the caller.
 #[no_mangle]
 pub unsafe extern "C" fn template_file(t: *mut Json, defaults: bool) -> *mut Json {
-    let source: *mut Json = get(t, c"plan".as_ptr().cast_mut());
-    let p: *mut Json = template_copy(source, defaults);
-    if p.is_null() {
-        return null_mut::<Json>();
-    }
-    let info: *mut Json = put(p, c"templateInfo".as_ptr().cast_mut(), node(OBJECT));
-    setstr(
-        info,
-        c"kind".as_ptr().cast_mut(),
-        if (defaults as i32) != 0 {
-            c"defaults".as_ptr().cast_mut()
-        } else {
-            c"template".as_ptr().cast_mut()
-        },
-    );
-    setstr(info, c"units".as_ptr().cast_mut(), system_of(p));
-    setstr(
-        info,
-        c"name".as_ptr().cast_mut(),
-        text(t, c"name".as_ptr().cast_mut()),
-    );
-    setstr(
-        info,
-        c"description".as_ptr().cast_mut(),
-        text(t, c"description".as_ptr().cast_mut()),
-    );
-    let created = PlanRef::from_raw(t).text(c"created");
-    let value = if created.is_empty() {
-        timestamp()
+    let library = if defaults {
+        unsafe { PlanRef::from_raw(scene_library().data) }
     } else {
-        created.to_owned()
+        PlanRef::empty()
     };
-    PlanEdit::from_raw(info).set_text(c"created", &value);
-    return p;
+    template_document(library, unsafe { PlanRef::from_raw(t) }, defaults)
+        .map_or(null_mut(), json::Owned::into_raw)
 }
 
+/// # Safety
+/// Run on the editor thread with a live entry. Build a detached export
+/// before opening the common dialog, which may replace the template library.
 unsafe fn export_template(t: *mut Json, defaults: bool) {
-    let path: *mut u16 = file_buffer();
-    export_filename(
-        path,
-        text(t, c"name".as_ptr().cast_mut()),
-        c"".as_ptr().cast_mut(),
-        wide_ptr!(".house"),
-    );
-    if select_file(
-        path,
-        true,
-        wide_ptr!("house"),
-        TEMPLATE_FILTER.as_ptr().cast_mut(),
-    ) {
-        if !plan_target(path) || _wcsicmp(path, app().path.as_ptr().cast::<u16>()) == 0 {
-            notice(wide_ptr!("Choose a separate .house file for the template."));
-        } else {
-            let file: *mut Json = template_file(t, defaults);
-            if file.is_null()
-                || !save_bounded_json(path, file, (32u32 * 1024u32 * 1024u32) as usize)
-            {
-                notice(wide_ptr!("The file could not be written."));
-            }
-            drop(file);
-        }
+    let current = DrawingPath::current(&app());
+    let (suggested, file) = {
+        let entry = unsafe { PlanRef::from_raw(t) };
+        let suggested = export_name(
+            &current,
+            entry.text(c"name"),
+            c"",
+            wide_content(wide_str!(".house")),
+        )
+        .unwrap_or_default();
+        let library = unsafe { PlanRef::from_raw(scene_library().data) };
+        (suggested, template_document(library, entry, defaults))
+    };
+    let Some(path) = (unsafe { choose_file(suggested.units(), true, "house", TEMPLATE_FILTER) })
+    else {
+        return;
+    };
+    if !path.allowed_target()
+        || path.same_file_name(&current)
+        || path.same_file_name(&DrawingPath::current(&app()))
+    {
+        unsafe { notice(wide_ptr!("Choose a separate .house file for the template.")) };
+    } else if !file
+        .is_some_and(|data| save_json(path.units(), data.view(), ProfileFile::Templates.limit()))
+    {
+        unsafe { notice(wide_ptr!("The file could not be written.")) };
     }
-    free(path as *mut c_void);
 }
 
-unsafe fn export_defaults(saved: bool, metric: bool) {
-    let t: *mut Json = node(OBJECT);
-    let source: *mut Json = if (saved as i32) != 0 {
-        copy(blank(metric))
-    } else {
-        copy(plan())
-    };
-    if saved {
-        let mine: *mut Json = get(
-            app().templates.get(),
-            if (metric as i32) != 0 {
-                c"metric".as_ptr().cast_mut()
-            } else {
-                c"imperial".as_ptr().cast_mut()
-            },
-        );
+fn defaults_entry(
+    library: PlanRef<'_>,
+    profile: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    saved: bool,
+    metric: bool,
+) -> Option<json::Owned> {
+    let mut entry = json::Owned::empty_object();
+    let source = if saved {
+        let mine = profile.field(if metric { c"metric" } else { c"imperial" });
         if mine.is_null() {
-            drop(source);
-            drop(t);
-            return;
+            return None;
         }
-        put(
-            source,
-            c"settings".as_ptr().cast_mut(),
-            copy(settings(mine)),
-        );
-        if !get(mine, c"wallTypes".as_ptr().cast_mut()).is_null() {
-            put(
-                source,
-                c"wallTypes".as_ptr().cast_mut(),
-                copy(get(mine, c"wallTypes".as_ptr().cast_mut())),
-            );
-        }
-        setstr(
-            t,
-            c"created".as_ptr().cast_mut(),
-            text(mine, c"saved".as_ptr().cast_mut()),
-        );
-        setstr(
-            t,
-            c"name".as_ptr().cast_mut(),
-            if (metric as i32) != 0 {
-                c"My Defaults (Metric)".as_ptr().cast_mut()
+        let mut source = blank_drawing(library, metric).duplicate()?;
+        source.edit().copy_field(mine, c"settings");
+        source.edit().copy_field(mine, c"wallTypes");
+        entry.edit().set_text(c"created", mine.text(c"saved"));
+        entry.edit().set_text(
+            c"name",
+            if metric {
+                c"My Defaults (Metric)"
             } else {
-                c"My Defaults (U.S.)".as_ptr().cast_mut()
+                c"My Defaults (U.S.)"
             },
         );
+        source
     } else {
-        setstr(
-            t,
-            c"name".as_ptr().cast_mut(),
-            c"Current Plan Defaults".as_ptr().cast_mut(),
-        );
-    }
-    put(t, c"plan".as_ptr().cast_mut(), source);
-    export_template(t, true);
-    drop(t);
+        entry.edit().set_text(c"name", c"Current Plan Defaults");
+        drawing.duplicate()?
+    };
+    entry.edit().replace(c"plan", source);
+    Some(entry)
+}
+
+/// # Safety
+/// The editor is initialized on this thread and owns all three trees.
+unsafe fn export_defaults(saved: bool, metric: bool) {
+    let Some(mut entry) = (unsafe {
+        defaults_entry(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(app().templates.get()),
+            PlanRef::from_raw(plan()),
+            saved,
+            metric,
+        )
+    }) else {
+        return;
+    };
+    unsafe { export_template(entry.as_mut_ptr(), true) };
 }
 
 #[repr(C)]
@@ -3362,6 +3314,84 @@ mod storage_tests {
     use super::*;
     fn profile(value: &[u8]) -> json::Owned {
         json::Owned::from_bytes(value).unwrap()
+    }
+
+    #[test]
+    fn layer_capacity_is_checked_before_importing_wall_types_or_preferences() {
+        let mut plan = profile(br#"{"wallTypes":[],"layerSets":[],"settings":{"x":1}}"#);
+        let mut layers = plan.edit().into_field(c"layerSets");
+        for i in 0..MAX_LAYER_SETS {
+            let name = std::ffi::CString::new(i.to_string()).unwrap();
+            layers.append_object().set_text(c"name", &name);
+        }
+        let before = plan.view().stamp(0);
+        let source=profile(br#"{"settings":{"x":2},"wallTypes":[{"id":"a","name":"A"}],"layerSets":[{"id":"m","name":"New"}]}"#);
+        let choices = ImportChoices {
+            settings: true,
+            walls: true,
+            layers: true,
+            by_name: true,
+        };
+        assert!(!import_profile(plan.edit(), source.view(), choices));
+        assert_eq!(plan.view().stamp(0), before);
+    }
+
+    #[test]
+    fn importing_metric_wall_types_keeps_drawing_units_and_maps_names_to_stable_ids() {
+        let mut plan = profile(
+            br#"{
+            "units":"imperial","settings":{"unitDisplay":{"units":"in"}},
+            "wallTypes":[{"id":"a","name":"Brick"},{"id":"wall-type-3","name":"Spare"}],
+            "layerSets":[{"id":"l","name":"Original","keep":1}]
+        }"#,
+        );
+        let source=profile(br#"{
+            "units":"metric","settings":{"unitDisplay":{"units":"mm"},"exteriorWallType":"b","ponyDefaults":{"lowerTypeId":"a"}},
+            "wallTypes":[{"id":"b","name":"BRICK","width":7},{"id":"a","name":"Other"}],
+            "layerSets":[{"id":"different","name":"original","overrides":{"wall":true}}]
+        }"#);
+        let choices = ImportChoices {
+            settings: true,
+            walls: true,
+            layers: true,
+            by_name: true,
+        };
+        assert!(import_profile(plan.edit(), source.view(), choices));
+        let settings = plan.view().settings();
+        assert!(settings.field(c"unitDisplay").is(c"units", c"in"));
+        assert!(settings.is(c"exteriorWallType", c"a"));
+        assert!(settings
+            .field(c"ponyDefaults")
+            .is(c"lowerTypeId", c"wall-type-4"));
+        let layer = plan.view().field(c"layerSets").at(0);
+        assert_eq!(layer.id(), c"l");
+        assert_eq!(layer.num(c"keep"), 1.);
+        assert!(layer.field(c"overrides").flag(c"wall"));
+        assert_eq!(plan.view().field(c"wallTypes").at(0).num(c"width"), 7.);
+    }
+
+    #[test]
+    fn template_copies_only_retain_materials_applicable_to_the_blank_drawing() {
+        let library = profile(
+            br#"{"templates":[{"id":"blank","plan":{"levels":[{}],"layerSets":[{"id":"base"}]}}]}"#,
+        );
+        let source=profile(br#"{
+            "ifcProjectId":"x","templateInfo":{"state":"old"},
+            "levels":[{"kind":"basement","height":90},{"kind":"floor","name":"Living","height":101}],
+            "activeLayerSet":"removed","materials":{"wood":1,"wall:paint":2},
+            "walls":[{"ifcGuid":"bad"}],"settings":{"floorThickness":14}
+        }"#);
+        let copy = template_drawing(library.view(), source.view(), true).unwrap();
+        let saved = copy.view();
+        assert_eq!(saved.text(c"activeLayerSet"), c"base");
+        assert_eq!(saved.field(c"levels").at(0).num(c"height"), 101.);
+        assert_eq!(saved.field(c"levels").at(0).num(c"floorThickness"), 14.);
+        assert_eq!(saved.field(c"materials").count(), 1);
+        assert_eq!(saved.field(c"materials").num(c"wood"), 1.);
+        let full = template_drawing(library.view(), source.view(), false).unwrap();
+        assert!(!full.view().has(c"templateInfo") && !full.view().has(c"ifcProjectId"));
+        assert!(!full.view().field(c"walls").at(0).has(c"ifcGuid"));
+        assert!(source.view().field(c"walls").at(0).has(c"ifcGuid"));
     }
 
     #[test]

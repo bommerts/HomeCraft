@@ -208,13 +208,8 @@ impl Out<'_> {
 
     /// Replace field `key` with an empty list and return it.
     fn array(&mut self, key: &CStr) -> Out<'_> {
-        // SAFETY: the new list is a child of this node, so it shares its borrow.
-        unsafe { Out::from_raw(put(self.as_mut_ptr(), cptr(key), node(ARRAY))) }
-    }
-
-    fn ensure_array(&mut self, key: &CStr) -> Out<'_> {
-        // SAFETY: the list is a child of this node, so it shares its borrow.
-        unsafe { Out::from_raw(ensure(self.as_mut_ptr(), cptr(key), ARRAY)) }
+        self.replace(key, json::Owned::empty_array());
+        self.field(key)
     }
 
     fn push_num(&mut self, x: f64) {
