@@ -336,10 +336,10 @@ unsafe fn clear_folder(path: *mut u16) {
 unsafe fn exchange(
     exe: *mut u16,
     path: *mut u16,
-    parsed: *mut *mut DxfFile,
+    parsed: Option<&mut Option<DecodedDxf>>,
     options: *mut Json,
 ) -> bool {
-    let importing: bool = (parsed != (null_mut::<c_void>() as *mut *mut DxfFile));
+    let importing = parsed.is_some();
     if exe.is_null() || (*exe) == 0 || path.is_null() || (*path) == 0 {
         return false;
     }
@@ -433,11 +433,13 @@ unsafe fn exchange(
             options,
         );
     }
-    if (ok as i32) != 0 && !parsed.is_null() {
-        (*parsed) = read_dxf(&raw mut result as *mut u16);
-        ok = ((*parsed) != (null_mut::<c_void>() as *mut DxfFile));
-    } else if ok {
-        ok = copy_dwg(&raw mut result as *mut u16, path);
+    if ok {
+        if let Some(parsed) = parsed {
+            *parsed = DecodedDxf::read(wide_content(&result));
+            ok = parsed.is_some();
+        } else {
+            ok = copy_dwg(result.as_mut_ptr(), path);
+        }
     }
     if made_in {
         clear_folder(&raw mut in_ as *mut u16);
@@ -449,14 +451,27 @@ unsafe fn exchange(
     return ok;
 }
 
+/// # Safety
+/// Invoke the selected converter only from the editor thread.
+pub(crate) unsafe fn decode_dwg(exe: &DrawingPath, path: &DrawingPath) -> Option<DecodedDxf> {
+    let mut result = None;
+    // SAFETY: both paths are terminated and owned across conversion. The
+    // result comes from the DXF decoder before temporary files are removed.
+    unsafe { exchange(exe.as_ptr(), path.as_ptr(), Some(&mut result), null_mut()) };
+    result
+}
+
+/// # Safety
+/// Paths are readable terminated strings. The caller owns the result and
+/// releases it once using free_dxf.
 #[no_mangle]
 pub unsafe extern "C" fn read_dwg(exe: *mut u16, path: *mut u16) -> *mut DxfFile {
-    let mut drawing: *mut DxfFile = null_mut::<DxfFile>();
-    exchange(exe, path, &raw mut drawing, null_mut::<Json>());
-    return drawing;
+    let mut result = None;
+    unsafe { exchange(exe, path, Some(&mut result), null_mut()) };
+    result.map_or(null_mut(), DecodedDxf::into_native)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn save_dwg(exe: *mut u16, path: *mut u16, options: *mut Json) -> bool {
-    return exchange(exe, path, null_mut::<*mut DxfFile>(), options);
+    unsafe { exchange(exe, path, None, options) }
 }

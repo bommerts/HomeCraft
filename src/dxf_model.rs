@@ -2,14 +2,14 @@
 //! or survey data. The reader's file and the option trees are borrowed through
 //! checked views, every working buffer is an owned vector, and output trees are
 //! only edited through `Out`, which ties each edit to an exclusive borrow.
-use crate::dxf::bulge_arc;
+use crate::dxf::{bulge_arc, DecodedDxf, DxfHeader, DxfShape};
 use crate::*;
 use core::cmp::Ordering;
 use core::ffi::CStr;
-use core::mem::ManuallyDrop;
 use core::ops::{Deref, Range};
-use core::ptr::NonNull;
+use std::cell::{Cell, RefCell};
 use std::ffi::CString;
+use std::rc::Rc;
 
 const PI: f64 = 3.141592653589793;
 const SKIP: i32 = 0;
@@ -103,6 +103,8 @@ fn order(a: f64, b: f64) -> Ordering {
 struct Item<'a> {
     e: &'a DxfItem,
     vertices: &'a [DxfVertex],
+    dash: &'a CStr,
+    label: Option<&'a CStr>,
 }
 
 impl Deref for Item<'_> {
@@ -124,50 +126,56 @@ impl<'a> Item<'a> {
     }
 
     fn dash(self) -> &'a CStr {
-        // SAFETY: guaranteed by `Source::from_raw`.
-        unsafe { raw_text(self.e.dash) }.unwrap_or(c"")
+        self.dash
     }
-
     fn label(self) -> Option<&'a CStr> {
-        // SAFETY: guaranteed by `Source::from_raw`.
-        unsafe { raw_text(self.e.label) }
+        self.label
     }
+}
+
+#[derive(Clone, Copy)]
+enum DxfItems<'a> {
+    Decoded(&'a [DxfShape]),
+    Native(&'a [Item<'a>]),
 }
 
 /// A decoded drawing borrowed for one conversion.
 #[derive(Clone, Copy)]
 struct Source<'a> {
-    file: &'a DxfFile,
-    items: &'a [DxfItem],
+    file: &'a DxfHeader,
+    items: DxfItems<'a>,
     layers: PlanRef<'a>,
 }
 
 impl<'a> Source<'a> {
-    /// # Safety
-    /// `file` must be null or a drawing from the DXF reader. The drawing,
-    /// its items, vertices, text and layer list must stay live and unchanged
-    /// for `'a`.
-    unsafe fn from_raw(file: *mut DxfFile) -> Option<Self> {
-        // SAFETY: guaranteed by the caller.
-        let file = unsafe { file.as_ref() }?;
-        Some(Self {
-            file,
-            // SAFETY: the reader stores `count` items at `items`.
-            items: unsafe { raw_slice(file.items, file.count) },
-            // SAFETY: the layer list lives as long as the file.
-            layers: unsafe { PlanRef::from_raw(file.layers) },
-        })
+    fn decoded(file: &'a DecodedDxf) -> Self {
+        Self {
+            file: &file.header,
+            items: DxfItems::Decoded(&file.shapes),
+            layers: file.layers.view(),
+        }
     }
 
     fn len(self) -> usize {
-        self.items.len()
+        match self.items {
+            DxfItems::Decoded(items) => items.len(),
+            DxfItems::Native(items) => items.len(),
+        }
     }
 
     fn item(self, i: usize) -> Item<'a> {
-        let e = &self.items[i];
-        // SAFETY: guaranteed by `from_raw`: each item owns `n` vertices.
-        let vertices = unsafe { raw_slice(e.v, e.n) };
-        Item { e, vertices }
+        match self.items {
+            DxfItems::Decoded(items) => {
+                let shape = &items[i];
+                Item {
+                    e: &shape.item,
+                    vertices: &shape.path,
+                    dash: shape.dash,
+                    label: shape.label.as_deref(),
+                }
+            }
+            DxfItems::Native(items) => items[i],
+        }
     }
 
     fn items(self) -> impl Iterator<Item = Item<'a>> {
@@ -176,12 +184,6 @@ impl<'a> Source<'a> {
 
     fn layer(self, index: i32) -> PlanRef<'a> {
         self.layers.at(index)
-    }
-
-    /// An independent copy of layer `index`.
-    fn copy_layer(self, index: i32) -> Option<Doc> {
-        // SAFETY: guaranteed by `from_raw`. `copy` only reads the layer.
-        unsafe { Doc::from_raw(copy(at(self.file.layers, index))) }
     }
 }
 
@@ -196,11 +198,6 @@ impl Out<'_> {
         self.view().count()
     }
 
-    fn set_str(&mut self, key: &CStr, value: Option<&CStr>) {
-        // SAFETY: setstr copies both strings, and put ignores a null node.
-        unsafe { setstr(self.as_mut_ptr(), cptr(key), value.map_or(null_mut(), cptr)) }
-    }
-
     fn set_rgb(&mut self, key: &CStr, rgb: u32) {
         let hex = CString::new(format!("#{:06x}", rgb & 0xFF_FFFF)).unwrap_or_default();
         self.set_text(key, &hex);
@@ -213,120 +210,15 @@ impl Out<'_> {
     }
 
     fn push_num(&mut self, x: f64) {
-        // SAFETY: push_number ignores anything but a live list.
-        unsafe { push_number(self.as_mut_ptr(), x) }
+        self.append_owned(json::Owned::number(x));
     }
 
     fn push_point(&mut self, p: V) {
-        self.push(Doc::point(p));
+        self.append_object().set_xy(p);
     }
 
     fn push_text(&mut self, s: &CStr) {
-        // SAFETY: string_value copies the text and push takes the new node.
-        unsafe { push(self.as_mut_ptr(), string_value(cptr(s))) };
-    }
-
-    fn push(&mut self, child: Doc) {
-        // SAFETY: push takes ownership of the separate tree, even on failure.
-        unsafe { push(self.as_mut_ptr(), child.into_raw()) };
-    }
-
-    fn put(&mut self, key: &CStr, child: Doc) {
-        // SAFETY: put copies the key and takes ownership of the separate tree.
-        unsafe { put(self.as_mut_ptr(), cptr(key), child.into_raw()) };
-    }
-
-    /// Add an object with a new id to list `collection`.
-    fn create(&mut self, collection: &CStr, level: Option<&CStr>) -> Out<'_> {
-        if self.view().is_null() {
-            return unsafe { Out::from_raw(null_mut()) };
-        }
-        let level = level.map_or(null_mut(), cptr);
-        // SAFETY: create copies both names, and the new object is a child of
-        // this node.
-        unsafe { Out::from_raw(create(self.as_mut_ptr(), cptr(collection), level)) }
-    }
-
-    fn duplicate(&mut self) -> Option<Doc> {
-        // SAFETY: copy only reads this live node or returns null.
-        unsafe { Doc::from_raw(copy(self.as_mut_ptr())) }
-    }
-
-    /// Detach every entry and return them, leaving this list empty.
-    fn take_children(&mut self) -> Vec<Doc> {
-        // SAFETY: the node is null or live and exclusively ours. A live
-        // editable node owns the first `n` child slots. Clearing the count
-        // hands each child over without freeing it.
-        unsafe {
-            let Some(j) = self.as_mut_ptr().as_mut().filter(|j| j.cap >= 0) else {
-                return Vec::new();
-            };
-            let taken = raw_slice(j.child, j.n)
-                .iter()
-                .filter_map(|&c| Doc::from_raw(c))
-                .collect();
-            j.n = 0;
-            taken
-        }
-    }
-}
-
-/// A detached tree this module owns. Dropping it releases the tree.
-struct Doc(NonNull<Json>);
-
-impl Doc {
-    fn new(kind: i32) -> Self {
-        Self(NonNull::new(node(kind)).expect("node allocation aborts on failure"))
-    }
-
-    fn point(p: V) -> Self {
-        let mut o = Self::new(OBJECT);
-        o.edit().set_xy(p);
-        o
-    }
-
-    /// # Safety
-    /// `j` must be null or a live, editable tree with no other owner.
-    unsafe fn from_raw(j: *mut Json) -> Option<Self> {
-        NonNull::new(j).map(Self)
-    }
-
-    fn edit(&mut self) -> Out<'_> {
-        // SAFETY: we own the tree, and the exclusive borrow stops other use.
-        unsafe { Out::from_raw(self.0.as_ptr()) }
-    }
-
-    fn view(&self) -> PlanRef<'_> {
-        // SAFETY: the shared borrow stops edits while the view is in use.
-        unsafe { PlanRef::from_raw(self.0.as_ptr()) }
-    }
-
-    /// The address for a native call, which must not outlive this owner.
-    fn as_ptr(&self) -> *mut Json {
-        self.0.as_ptr()
-    }
-
-    /// Entry `i` of list `key`, read like the native accessors: the number
-    /// field of whatever node is there, or zero for a missing entry.
-    fn number_at(&self, key: &CStr, i: i32) -> f64 {
-        // SAFETY: we own the tree and the shared borrow stops edits. `get`
-        // and `at` return null or live nodes.
-        unsafe {
-            at(get(self.as_ptr(), cptr(key)), i)
-                .as_ref()
-                .map_or(0.0, |j| j.number)
-        }
-    }
-
-    fn into_raw(self) -> *mut Json {
-        ManuallyDrop::new(self).0.as_ptr()
-    }
-}
-
-impl Drop for Doc {
-    fn drop(&mut self) {
-        // SAFETY: we are the only owner of this tree.
-        unsafe { crate::drop(self.0.as_ptr()) }
+        self.append_owned(json::Owned::text(s));
     }
 }
 
@@ -334,7 +226,7 @@ impl Drop for Doc {
 
 /// One run of points to join with runs that share its end points.
 struct Piece {
-    shape: Option<Doc>,
+    shape: Option<json::Owned>,
     span: Range<usize>,
     index: i32,
     link: [usize; 2],
@@ -342,7 +234,7 @@ struct Piece {
 }
 
 impl Piece {
-    fn new(shape: Option<Doc>, span: Range<usize>, index: i32) -> Self {
+    fn new(shape: Option<json::Owned>, span: Range<usize>, index: i32) -> Self {
         Self {
             shape,
             span,
@@ -430,7 +322,7 @@ fn join_pieces(
     p: &mut [Piece],
     points: &[V],
     tolerance: f64,
-    mut emit: impl FnMut(Option<Doc>, &[V], bool),
+    mut emit: impl FnMut(Option<json::Owned>, &[V], bool),
 ) {
     if p.is_empty() {
         return;
@@ -510,7 +402,7 @@ fn join_pieces(
 
 /// Join open two point lines of the same style into polylines.
 fn chain_lines(mut a: Out) {
-    let entries = a.take_children();
+    let entries = a.take_rows();
     let mut lines: Vec<Piece> = Vec::with_capacity(entries.len());
     let mut points: Vec<V> = Vec::with_capacity(entries.len() * 2);
     for (i, o) in entries.into_iter().enumerate() {
@@ -520,8 +412,9 @@ fn chain_lines(mut a: Out) {
             && shape.num(c"fill") == 0.0
             && shape.field(c"h").is_null();
         if line {
-            let start = v(o.number_at(c"p", 0), o.number_at(c"p", 1));
-            let end = v(o.number_at(c"p", 2), o.number_at(c"p", 3));
+            let coordinate = |i| shape.field(c"p").at(i).scalar_number();
+            let start = v(coordinate(0), coordinate(1));
+            let end = v(coordinate(2), coordinate(3));
             if !equal_v(start, end) {
                 let k = points.len();
                 points.extend([start, end]);
@@ -529,7 +422,7 @@ fn chain_lines(mut a: Out) {
                 continue;
             }
         }
-        a.push(o);
+        a.append_owned(o);
     }
     join_pieces(&mut lines, &points, 0.0, |shape, pts, closed| {
         let Some(mut shape) = shape else {
@@ -544,7 +437,7 @@ fn chain_lines(mut a: Out) {
         if closed {
             o.set_number(c"closed", 1.0);
         }
-        a.push(shape);
+        a.append_owned(shape);
     });
 }
 
@@ -629,9 +522,7 @@ impl<'a> Drawing<'a> {
             if use_ == SKIP {
                 continue;
             }
-            // SAFETY: dxf_bounds only reads the item and its vertices, which
-            // `Source` guarantees, and grows the local bounds.
-            unsafe { dxf_bounds(&mut job.ext, (e.e as *const DxfItem).cast_mut()) };
+            crate::dxf::dxf_item_bounds(&mut job.ext, e.e, e.vertices);
             if use_ == STORE {
                 job.count += 1;
                 if let Some(index) = job.indices.get_mut(slot(e.layer)) {
@@ -768,7 +659,7 @@ impl<'a> Drawing<'a> {
             s.set_xy(self.packed_pos(e.anchor));
             if e.kind == IMPORT_LABEL {
                 s.set_number(c"h", round3(e.height * self.scale));
-                s.set_str(c"s", e.label());
+                s.set_optional_text(c"s", e.label());
                 if e.angle != 0.0 {
                     s.set_number(c"r", round5(-e.angle));
                 }
@@ -789,15 +680,15 @@ impl<'a> Drawing<'a> {
     }
 
     /// The grouped drawing, or None when it is too large or invalid.
-    fn pack_drawing(&mut self, key: Option<&CStr>, name: Option<&CStr>) -> Option<Doc> {
+    fn pack_drawing(&mut self, key: Option<&CStr>, name: Option<&CStr>) -> Option<json::Owned> {
         if self.failed {
             return None;
         }
-        let mut data = Doc::new(OBJECT);
+        let mut data = json::Owned::empty_object();
         let mut out = data.edit();
         out.set_number(c"v", 2.0);
-        out.set_str(c"id", key);
-        out.set_str(c"name", name);
+        out.set_optional_text(c"id", key);
+        out.set_optional_text(c"name", name);
         out.set_text(c"units", self.unit_id);
         let mut layers = out.array(c"layers");
         for j in 0..self.indices.len() {
@@ -852,9 +743,30 @@ pub unsafe extern "C" fn dxf_data(
     options: *mut Json,
     origin: *mut V,
 ) -> *mut Json {
-    // SAFETY: guaranteed by the caller for the whole call.
-    let Some(src) = (unsafe { Source::from_raw(file) }) else {
+    // SAFETY: the native owner supplies a live drawing and its initialized
+    // arrays and strings. Each loan ends here, before returning the new tree.
+    let Some(file) = (unsafe { file.as_ref() }) else {
         return null_mut();
+    };
+    let header = DxfHeader::from(file);
+    let items: Vec<_> = unsafe { raw_slice(file.items, file.count) }
+        .iter()
+        .map(|e| {
+            // SAFETY: these fields come from the same live drawing as the item.
+            unsafe {
+                Item {
+                    e,
+                    vertices: raw_slice(e.v, e.n),
+                    dash: raw_text(e.dash).unwrap_or(c""),
+                    label: raw_text(e.label),
+                }
+            }
+        })
+        .collect();
+    let src = Source {
+        file: &header,
+        items: DxfItems::Native(&items),
+        layers: unsafe { PlanRef::from_raw(file.layers) },
     };
     let mut job = Drawing::new(src, unsafe { PlanRef::from_raw(options) });
     if let Some(origin) = unsafe { origin.as_mut() } {
@@ -862,7 +774,7 @@ pub unsafe extern "C" fn dxf_data(
     }
     let (key, name) = unsafe { (raw_text(key), raw_text(name)) };
     job.pack_drawing(key, name)
-        .map_or(null_mut(), Doc::into_raw)
+        .map_or(null_mut(), json::Owned::into_raw)
 }
 
 /* Survey data */
@@ -882,7 +794,7 @@ impl Outline {
             return;
         }
         // SAFETY: ring_area only reads the given points.
-        let area = unsafe { ring_area(pts.as_ptr().cast_mut(), pts.len() as i32) }.abs();
+        let area = outline_area(pts).abs();
         if area <= 1.0 {
             return;
         }
@@ -912,11 +824,6 @@ fn same_station(a: &DxfVertex, b: &DxfVertex) -> bool {
     a.pos.x == b.pos.x && a.pos.y == b.pos.y && !(a.z > b.z) && !(a.z < b.z)
 }
 
-fn site_perimeter_empty() -> bool {
-    // SAFETY: the open plan is null or live, and property only reads it.
-    unsafe { count(property(plan(), cptr(c"terrain.perimeter"))) == 0 }
-}
-
 impl Drawing<'_> {
     fn survey_point(&mut self, t: &mut Out, p: V, z: f64) {
         self.charge(6);
@@ -927,7 +834,7 @@ impl Drawing<'_> {
         if height.abs() > 10000000.0 {
             self.failed = true;
         }
-        let mut o = t.create(c"points", None);
+        let mut o = t.append_entity(c"points", None);
         o.set_point(c"p", p);
         o.set_number(c"z", height);
     }
@@ -960,7 +867,7 @@ impl Drawing<'_> {
         pts
     }
 
-    fn terrain_data(&mut self) -> Doc {
+    fn terrain_data(&mut self, perimeter_empty: bool) -> json::Owned {
         let src = self.src;
         let capacity = src
             .items()
@@ -969,7 +876,7 @@ impl Drawing<'_> {
             .map(|(e, _)| e.vertices.len())
             .sum();
         let mut mesh: Vec<DxfVertex> = Vec::with_capacity(capacity);
-        let mut t = Doc::new(OBJECT);
+        let mut t = json::Owned::empty_object();
         let mut out = t.edit();
         let mut open: Vec<Piece> = Vec::new();
         let mut open_points: Vec<V> = Vec::new();
@@ -1032,7 +939,7 @@ impl Drawing<'_> {
                 if z.abs() > 10000000.0 {
                     self.failed = true;
                 }
-                let mut o = out.create(c"lines", None);
+                let mut o = out.append_entity(c"lines", None);
                 o.array(c"pts");
                 o.set_number(c"z", z);
                 if e.closed && pts.len() > 2 {
@@ -1072,7 +979,7 @@ impl Drawing<'_> {
         } else if perimeter {
             self.failed = true;
         } else if ext.valid
-            && site_perimeter_empty()
+            && perimeter_empty
             && ext.hi.x - ext.lo.x > 1.0
             && ext.hi.y - ext.lo.y > 1.0
         {
@@ -1093,23 +1000,23 @@ fn move_items(dst: &mut Out, src: &mut Out, key: &CStr) {
     let mut values = src.field(key);
     if values.len() != 0 {
         let mut list = dst.ensure_array(key);
-        for item in values.take_children() {
-            list.push(item);
+        for item in values.take_rows() {
+            list.append_owned(item);
         }
     }
 }
 
 /// # Safety
 /// The open plan must be live, and nothing else may edit it during the call.
-unsafe fn apply_survey(t: &mut Doc) {
+unsafe fn apply_survey(t: &mut json::Owned) {
     if t.view().count() == 0 {
         return;
     }
     // SAFETY: the terrain belongs to the open plan, guaranteed by the caller.
     let mut terrain = unsafe { Out::from_raw(terrain_edit()) };
     let mut survey = t.edit();
-    if let Some(perimeter) = survey.field(c"perimeter").duplicate() {
-        terrain.put(c"perimeter", perimeter);
+    if let Some(perimeter) = survey.view().field(c"perimeter").duplicate() {
+        terrain.replace(c"perimeter", perimeter);
     }
     move_items(&mut terrain, &mut survey, c"points");
     move_items(&mut terrain, &mut survey, c"lines");
@@ -1148,7 +1055,7 @@ impl<'a, 's> Editable<'_, 'a, 's> {
         self.job.charge(16 + vertices * 3);
         let label = kind == c"text";
         let collection = if label { c"annotations" } else { c"cadShapes" };
-        let mut o = self.staged.create(collection, Some(self.level));
+        let mut o = self.staged.append_entity(collection, Some(self.level));
         let l = self.job.src.layer(e.layer);
         let name = l.text(c"name");
         let key = self.job.options.field(c"layerMap").text(name);
@@ -1245,7 +1152,7 @@ impl<'a, 's> Editable<'_, 'a, 's> {
                 return;
             };
             o.set_point(c"at", job.plan_pos(e.anchor));
-            o.set_str(c"text", e.label());
+            o.set_optional_text(c"text", e.label());
             o.set_number(c"size", e.height * scale);
             o.set_number(c"angle", -e.angle);
             let align = match e.align {
@@ -1288,9 +1195,9 @@ impl<'a, 's> Editable<'_, 'a, 's> {
 }
 
 /// Layer assignments other than the default CAD layer.
-fn filtered_map(data: PlanRef, options: PlanRef) -> Doc {
+fn filtered_map(data: PlanRef, options: PlanRef) -> json::Owned {
     let map = options.field(c"layerMap");
-    let mut filtered = Doc::new(OBJECT);
+    let mut filtered = json::Owned::empty_object();
     if !map.is_null() {
         let mut out = filtered.edit();
         for layer in data.field(c"layers").children() {
@@ -1349,12 +1256,18 @@ unsafe fn apply_drawing(src: Source, name: &CStr, options: PlanRef, interactive:
     if !job.ext.valid || job.at.x.abs() > 10000000000.0 || job.at.y.abs() > 10000000000.0 {
         job.failed = true;
     }
-    let mut survey = job.terrain_data();
+    let mut survey = job.terrain_data(
+        PlanRef::from_raw(plan())
+            .field(c"terrain")
+            .field(c"perimeter")
+            .count()
+            == 0,
+    );
     let mut placed: *mut Json = null_mut();
     let mut imported = false;
     if job.count != 0 && !job.failed {
         if options.text(c"mode") == c"editable" {
-            let mut staged = Doc::new(OBJECT);
+            let mut staged = json::Owned::empty_object();
             let mut edit = Editable {
                 job: &mut job,
                 staged: staged.edit(),
@@ -1378,7 +1291,7 @@ unsafe fn apply_drawing(src: Source, name: &CStr, options: PlanRef, interactive:
                 imported = true;
             }
         } else {
-            let mut serial = Doc::new(OBJECT);
+            let mut serial = json::Owned::empty_object();
             assign_entity_id(serial.edit().as_mut_ptr(), cptr(c"cadData"));
             let data = job.pack_drawing(Some(serial.view().text(c"id")), Some(name));
             core::mem::drop(serial);
@@ -1426,39 +1339,87 @@ unsafe fn apply_drawing(src: Source, name: &CStr, options: PlanRef, interactive:
 /// `path` must be a terminated wide path, and the open plan must be live.
 #[no_mangle]
 pub unsafe extern "C" fn import_dxf(path: *mut u16) -> bool {
-    let file = read_dxf(path);
-    let Some(src) = Source::from_raw(file) else {
+    if !editor_available() {
+        return false;
+    }
+    // SAFETY: borrow the path only to read the input before editing.
+    let Some(file) = DecodedDxf::read(unsafe { wide_units(path) }) else {
         return false;
     };
-    let mut options = Doc::new(OBJECT);
+    let src = Source::decoded(&file);
+    let mut options = json::Owned::empty_object();
     let mut o = options.edit();
     o.set_text(c"mode", c"editable");
     if src.file.units == 0 {
         o.set_text(c"units", c"in");
     }
-    let ok = apply_drawing(src, c"Drawing", options.view(), false);
-    free_dxf(file);
-    ok
+    unsafe { apply_drawing(src, c"Drawing", options.view(), false) }
 }
 
 /* Import dialog */
 
-#[repr(C)]
-#[derive(Copy, Clone)]
 struct ImportOptions {
-    pub file: *mut DxfFile,
-    pub draft: *mut Json,
-    pub layers: *mut Json,
+    file: DecodedDxf,
+    layers: CadLayers,
+    drawing: DrawingMark,
+    view: ViewMark,
+    initial: json::Owned,
+    mapping: RefCell<Option<LayerForm>>,
+    busy: Cell<bool>,
 }
 
-unsafe extern "C" fn choose_layers(h: *mut c_void, changes: *mut Json, ctx: *mut c_void) {
-    let s = &*(ctx as *const ImportOptions);
-    let changes = PlanRef::from_raw(changes);
-    let editable = changes.text(c"mode") == c"editable";
-    let layers = changes.flag(c"_layers");
-    enable_inspector_field(h, cptr(c"join"), !editable);
-    if layers {
-        edit_import_layers(h, s.layers, null_mut(), s.draft, CAD_MAP_NEW);
+impl ImportOptions {
+    fn current(&self) -> bool {
+        self.drawing.current() && self.view.current()
+    }
+
+    fn apply_mapping(&self, target: &mut json::Owned) {
+        if let Some(fields) = &*self.mapping.borrow() {
+            fields.apply(target.edit());
+        }
+    }
+
+    fn layer_form(&self) -> Option<LayerForm> {
+        let mut options = self.initial.view().duplicate()?;
+        self.apply_mapping(&mut options);
+        Some(self.layers.form(CadMapping::New, options.view()))
+    }
+}
+
+/// # Safety
+/// The inspector supplies the registered window, changes and ticket.
+/// No borrowed document or options data crosses the layer dialog.
+unsafe extern "C" fn choose_layers(h: *mut c_void, changes: *mut Json, token: *mut c_void) {
+    let Some(state) = InspectorContext::<ImportOptions>::lookup(token) else {
+        return;
+    };
+    let Some(ui) = InspectorUpdate::for_edit(h, changes, token) else {
+        return;
+    };
+    if !state.current() || state.busy.get() {
+        return;
+    }
+    let _busy = TemporaryCell::new(&state.busy, true);
+    let Some((editable, layers)) = ui.edit(|edit| {
+        (
+            edit.view().is(c"mode", c"editable"),
+            edit.view().flag(c"_layers"),
+        )
+    }) else {
+        return;
+    };
+    ui.enable(c"join", !editable);
+    if !layers || !ui.active() || !state.current() {
+        return;
+    }
+    let Some(form) = state.layer_form() else {
+        return;
+    };
+    // SAFETY: registration and the parent window are still current.
+    if let Some(mapping) = unsafe { form.run(h) } {
+        if ui.active() && state.current() {
+            state.mapping.replace(Some(mapping));
+        }
     }
 }
 
@@ -1576,11 +1537,20 @@ unsafe extern "C" fn dxf_preview(
     draft: *mut Json,
     ctx: *mut c_void,
 ) {
-    let s = &*(ctx as *const ImportOptions);
-    let Some(src) = Source::from_raw(s.file) else {
+    let Some(state) = InspectorContext::<ImportOptions>::lookup(ctx) else {
         return;
     };
-    let draft = PlanRef::from_raw(draft);
+    if !state.current() {
+        return;
+    }
+    let src = Source::decoded(&state.file);
+    // SAFETY: the inspector owns draft through this call. Paint a private
+    // snapshot so a nested layer edit cannot move or release its contents.
+    let Some(mut snapshot) = (unsafe { PlanRef::from_raw(draft) }).duplicate() else {
+        return;
+    };
+    state.apply_mapping(&mut snapshot);
+    let draft = snapshot.view();
     let job = Drawing::new(src, draft);
     let mut tm = tagTEXTMETRICW::default();
     GetTextMetricsW(dc, &mut tm);
@@ -1671,11 +1641,11 @@ unsafe extern "C" fn dxf_preview(
 ///
 /// # Safety
 /// The open plan must be null or live.
-unsafe fn drawing_defaults(src: Source, mut layers: Out) -> Doc {
-    let mut options = Doc::new(OBJECT);
+unsafe fn drawing_defaults(src: Source, mut layers: Out) -> json::Owned {
+    let mut options = json::Owned::empty_object();
     let mut o = options.edit();
     o.set_text(c"units", guess_unit(src.file).id.text());
-    o.set_str(c"levelId", raw_text(level_id()));
+    o.set_text(c"levelId", PlanRef::from_raw(floor_data()).id());
     o.set_text(c"mode", c"group");
     let beside = drawing_bounds(plan(), level_id()).valid;
     o.set_text(c"placement", if beside { c"beside" } else { c"origin" });
@@ -1689,8 +1659,8 @@ unsafe fn drawing_defaults(src: Source, mut layers: Out) -> Doc {
         if l.num(c"count") == 0.0 {
             continue;
         }
-        if let Some(copy) = src.copy_layer(i) {
-            layers.push(copy);
+        if let Some(copy) = l.duplicate() {
+            layers.append_owned(copy);
         }
         if !l.option(c"on", true) || l.flag(c"frozen") {
             hidden.push_text(l.text(c"name"));
@@ -1703,7 +1673,7 @@ unsafe fn drawing_defaults(src: Source, mut layers: Out) -> Doc {
 }
 
 /// The "Contents" line of the import dialog.
-fn contents_summary(file: &DxfFile, layers: i32) -> CString {
+fn contents_summary(file: &DxfHeader, layers: i32) -> CString {
     let version: Vec<u8> = file.version.iter().map(|&c| c as u8).collect();
     let version = buffer_text(&version);
     let mut text = if version.is_empty() {
@@ -1720,7 +1690,7 @@ fn contents_summary(file: &DxfFile, layers: i32) -> CString {
 }
 
 /// Mark the unit declared by the drawing or estimated from its dimensions.
-fn unit_choices(file: &DxfFile) -> CString {
+fn unit_choices(file: &DxfHeader) -> CString {
     const NAMES: [&str; 6] = [
         "Inches",
         "Feet",
@@ -1752,231 +1722,173 @@ fn unit_choices(file: &DxfFile) -> CString {
 
 /// Offset of the file name within a terminated wide path.
 ///
-/// # Safety
-/// `path` must be a terminated wide string.
-unsafe fn file_name_start(path: *const u16) -> usize {
-    let mut len = 0;
-    while *path.add(len) != 0 {
-        len += 1;
+fn source_name(path: &DrawingPath) -> CString {
+    let name = String::from_utf16_lossy(path_leaf(path.units()));
+    if name.len() >= 1024 {
+        return c"Drawing".to_owned();
     }
-    let units = core::slice::from_raw_parts(path, len);
-    units
-        .iter()
-        .rposition(|&c| c == 92 || c == 47)
-        .map_or(0, |i| i + 1)
+    CString::new(name).unwrap_or_else(|_| c"Drawing".to_owned())
+}
+
+fn import_controls(
+    name: &CStr,
+    header: &DxfHeader,
+    count: i32,
+    drawing: PlanRef<'_>,
+) -> InspectorFields {
+    let mut fields = InspectorFields::default();
+    let page = wide_str!("Drawing");
+    fields
+        .add(page, c"_file", wide_str!("Source file"), READ_FIELD)
+        .options(name);
+    fields
+        .add(page, c"_contents", wide_str!("Contents"), READ_FIELD)
+        .options(&contents_summary(header, count));
+    fields
+        .add(page, c"units", wide_str!("Drawing units"), CHOICE)
+        .options(&unit_choices(header));
+    let floor = fields.add(page, c"levelId", wide_str!("Floor"), CHOICE);
+    if let Some(levels) = drawing.field(c"levels").duplicate() {
+        floor.items(levels);
+    }
+    fields.add(page,c"placement",wide_str!("Placement"),CHOICE).options(c"beside=Beside existing plan|origin=Top left at plan origin|keep=Keep source coordinates");
+    fields
+        .add(page, c"mode", wide_str!("Import as"), CHOICE)
+        .options(c"group=One movable drawing|editable=Editable CAD objects");
+    fields
+        .add(
+            page,
+            c"_layers",
+            wide_str!("Layers and terrain"),
+            ACTION_FIELD,
+        )
+        .options(c"Layer Mapping...");
+    let page = wide_str!("Objects");
+    fields
+        .add(page, c"text", wide_str!("Text and labels"), CHECK_BOX)
+        .initial(1.);
+    fields
+        .add(page, c"fills", wide_str!("Fills and hatches"), CHECK_BOX)
+        .initial(1.);
+    fields.add(page, c"points", wide_str!("Points"), CHECK_BOX);
+    fields
+        .add(
+            page,
+            c"join",
+            wide_str!("Join lines in grouped drawing"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(page, c"_terrain", wide_str!("Terrain"), READ_FIELD)
+        .options(c"Mapped survey data goes to the first floor.");
+    fields
+        .add(page, c"_limit", wide_str!("Editable objects"), READ_FIELD)
+        .options(c"Up to 10,000 objects and 100,000 vertices.");
+    fields
 }
 
 /// # Safety
-/// `path` must be a terminated wide path and `exe` null or one. The open plan
-/// and main window must be live.
-#[no_mangle]
-pub unsafe extern "C" fn import_drawing(path: *mut u16, exe: *mut u16) -> i32 {
-    let cursor_guard = WaitCursor::enter();
-    let file: *mut DxfFile = if !exe.is_null() {
-        read_dwg(exe, path)
-    } else {
-        read_dxf(path)
-    };
-    std::mem::drop(cursor_guard);
-    let Some(src) = Source::from_raw(file) else {
+/// Call on the editor thread with the open plan and main window live.
+/// The converter, if present, is the application's selected DWG converter.
+pub unsafe fn import_drawing_file(path: &DrawingPath, converter: Option<&DrawingPath>) -> i32 {
+    let Some(drawing) = DrawingMark::capture() else {
         return -1;
     };
-    let part = path.add(file_name_start(path));
-    let mut name = [0u8; 1024];
-    if WideCharToMultiByte(
-        65001,
-        0,
-        part,
-        -1,
-        name.as_mut_ptr().cast(),
-        name.len() as i32,
-        null_mut(),
-        null_mut(),
-    ) == 0
-    {
-        name[..8].copy_from_slice(b"Drawing\0");
-    }
-    let mut layers = Doc::new(ARRAY);
-    let options = drawing_defaults(src, layers.edit());
-    let summary = contents_summary(src.file, layers.view().count());
-    let unit_labels = unit_choices(src.file);
-    let name_ptr: *mut i8 = name.as_mut_ptr().cast();
-    let mut f: [Setting; 13] = [
-        Setting {
-            page: wide_ptr!("Drawing"),
-            path: cptr(c"_file"),
-            label: wide_ptr!("Source file"),
-            type_: READ_FIELD,
-            options: name_ptr,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Drawing"),
-            path: cptr(c"_contents"),
-            label: wide_ptr!("Contents"),
-            type_: READ_FIELD,
-            options: cptr(&summary),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Drawing"),
-            path: cptr(c"units"),
-            label: wide_ptr!("Drawing units"),
-            type_: CHOICE,
-            options: cptr(&unit_labels),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Drawing"),
-            path: cptr(c"levelId"),
-            label: wide_ptr!("Floor"),
-            type_: CHOICE,
-            items: get(plan(), cptr(c"levels")),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Drawing"),
-            path: cptr(c"placement"),
-            label: wide_ptr!("Placement"),
-            type_: CHOICE,
-            options: cptr(
-                c"beside=Beside existing plan|origin=Top left at plan origin|keep=Keep source coordinates",
-            ),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Drawing"),
-            path: cptr(c"mode"),
-            label: wide_ptr!("Import as"),
-            type_: CHOICE,
-            options: cptr(c"group=One movable drawing|editable=Editable CAD objects"),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Drawing"),
-            path: cptr(c"_layers"),
-            label: wide_ptr!("Layers and terrain"),
-            type_: ACTION_FIELD,
-            options: cptr(c"Layer Mapping..."),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Objects"),
-            path: cptr(c"text"),
-            label: wide_ptr!("Text and labels"),
-            type_: CHECK_BOX,
-            initial: 1.0,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Objects"),
-            path: cptr(c"fills"),
-            label: wide_ptr!("Fills and hatches"),
-            type_: CHECK_BOX,
-            initial: 1.0,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Objects"),
-            path: cptr(c"points"),
-            label: wide_ptr!("Points"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Objects"),
-            path: cptr(c"join"),
-            label: wide_ptr!("Join lines in grouped drawing"),
-            type_: CHECK_BOX,
-            initial: 1.0,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Objects"),
-            path: cptr(c"_terrain"),
-            label: wide_ptr!("Terrain"),
-            type_: READ_FIELD,
-            options: cptr(c"Mapped survey data goes to the first floor."),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Objects"),
-            path: cptr(c"_limit"),
-            label: wide_ptr!("Editable objects"),
-            type_: READ_FIELD,
-            options: cptr(c"Up to 10,000 objects and 100,000 vertices."),
-            ..Default::default()
-        },
-    ];
-    let mut info = ImportOptions {
-        file,
-        draft: options.as_ptr(),
-        layers: layers.as_ptr(),
+    let view = ViewMark::capture();
+    let file = {
+        let _cursor = WaitCursor::enter();
+        match converter {
+            Some(exe) => unsafe { decode_dwg(exe, path) },
+            None => DecodedDxf::read(path.units()),
+        }
     };
-    let mut ui = Inspector {
-        title: wide_ptr!("Import Drawing"),
-        target: options.as_ptr(),
-        fields: f.as_mut_ptr(),
-        count: f.len() as i32,
+    let Some(file) = file else { return -1 };
+    if !drawing.current() || !view.current() {
+        return 0;
+    }
+    let name = source_name(path);
+    let mut used = json::Owned::empty_array();
+    // SAFETY: the current floor and drawing are read only during setup.
+    let mut options = unsafe { drawing_defaults(Source::decoded(&file), used.edit()) };
+    let mut fields = import_controls(&name, &file.header, used.view().count(), unsafe {
+        PlanRef::from_raw(plan())
+    });
+    let layers = CadLayers::read(used.view(), PlanRef::empty());
+    std::mem::drop(used);
+    let Some(initial) = options.view().duplicate() else {
+        return -1;
+    };
+    let state = Rc::new(ImportOptions {
+        file,
+        layers,
+        drawing,
+        view,
+        initial,
+        mapping: RefCell::new(None),
+        busy: Cell::new(false),
+    });
+    let Some(registration) = InspectorContext::register(state.clone()) else {
+        return 0;
+    };
+    let ui = Inspector {
         owner: app().main.get(),
+        on_edit: Some(choose_layers),
+        context: registration.token(),
+        diagram: Some(dxf_preview),
         ..Default::default()
     };
-    ui.on_edit = Some(choose_layers);
-    ui.context = (&raw mut info).cast();
-    ui.diagram = Some(dxf_preview);
-    let mut result = 0;
-    if inspect_settings(&mut ui) {
-        let cursor_guard = WaitCursor::enter();
-        let title = CStr::from_bytes_until_nul(&name).unwrap_or(c"Drawing");
-        let options_view = PlanRef::from_raw(options.as_ptr());
-        result = if apply_drawing(src, title, options_view, true) {
-            1
-        } else {
-            -2
-        };
-        std::mem::drop(cursor_guard);
+    // SAFETY: inputs are owned by the form, registered state and private
+    // options. No drawing row or stack pointer is used as callback data.
+    let accepted = unsafe { fields.edit_using(wide_str!("Import Drawing"), &mut options, ui) };
+    std::mem::drop(registration);
+    if !accepted || !state.current() {
+        return 0;
     }
-    core::mem::drop(options);
-    core::mem::drop(layers);
-    free_dxf(file);
-    result
+    state.apply_mapping(&mut options);
+    let _cursor = WaitCursor::enter();
+    if !state.current() {
+        return 0;
+    }
+    if unsafe { apply_drawing(Source::decoded(&state.file), &name, options.view(), true) } {
+        1
+    } else {
+        -2
+    }
+}
+
+/// # Safety
+/// The input paths must be terminated, or null for an absent converter.
+/// See import_drawing_file for editor and converter requirements.
+#[no_mangle]
+pub unsafe extern "C" fn import_drawing(path: *mut u16, exe: *mut u16) -> i32 {
+    // SAFETY: detach both names before any dialog or cursor callback.
+    let Some(path) = (unsafe { DrawingPath::from_native(path) }) else {
+        return -1;
+    };
+    let converter = unsafe { DrawingPath::from_native(exe) };
+    if !exe.is_null() && converter.is_none() {
+        return -1;
+    }
+    unsafe { import_drawing_file(&path, converter.as_ref()) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A decoded drawing that frees itself.
-    struct File(*mut DxfFile);
-
+    struct File(DecodedDxf);
     impl File {
         fn parse(text: &str) -> Self {
-            let mut bytes = text.as_bytes().to_vec();
-            // SAFETY: the reader copies the bytes before decoding them.
-            let file = unsafe { parse_dxf(bytes.as_mut_ptr().cast(), bytes.len()) };
-            assert!(!file.is_null(), "drawing should decode");
-            Self(file)
+            Self(DecodedDxf::decode(text.as_bytes()).expect("drawing should decode"))
         }
-
         fn source(&self) -> Source<'_> {
-            // SAFETY: the reader's file stays live and unchanged until drop.
-            unsafe { Source::from_raw(self.0) }.unwrap()
+            Source::decoded(&self.0)
         }
     }
 
-    impl Drop for File {
-        fn drop(&mut self) {
-            // SAFETY: this test owns the file.
-            unsafe { free_dxf(self.0) }
-        }
-    }
-
-    fn tree(text: &str) -> Doc {
-        let mut bytes = text.as_bytes().to_vec();
-        let len = bytes.len();
-        bytes.push(0);
-        // SAFETY: parse reads `len` bytes and returns a new tree or null.
-        unsafe { Doc::from_raw(crate::parse(bytes.as_mut_ptr().cast(), len)) }.expect("valid JSON")
+    fn tree(text: &str) -> json::Owned {
+        json::Owned::from_bytes(text.as_bytes()).expect("valid JSON")
     }
 
     fn points(view: PlanRef) -> Vec<(f64, f64)> {
@@ -2114,27 +2026,39 @@ mod tests {
         };
         let p = preview_pos(view, v(12.25, 9.0));
         assert_eq!((p.x, p.y), (105, 52));
-        let mut o = Doc::new(OBJECT);
+        let mut o = json::Owned::empty_object();
         o.edit().set_rgb(c"c", 0xFF0A0B0C);
         assert_eq!(o.view().text(c"c"), c"#0a0b0c");
+    }
+
+    #[test]
+    fn imports_own_paths_and_preserve_the_utf8_filename_limit() {
+        let path = |s: &str| DrawingPath::new(&s.encode_utf16().collect::<Vec<_>>()).unwrap();
+        assert_eq!(
+            source_name(&path(r"C:\CAD/floors\Café.dxf")).as_c_str(),
+            c"Café.dxf"
+        );
+        assert_eq!(source_name(&path(&"x".repeat(1023))).count_bytes(), 1023);
+        assert_eq!(source_name(&path(&"é".repeat(512))).as_c_str(), c"Drawing");
+        let file = File::parse(ORDERED);
+        let source = file.source();
+        let first = source.item(0);
+        assert!(first.e.v.is_null());
+        assert_eq!(first.vertices.len(), 2);
+        assert!(source
+            .items()
+            .all(|item| item.e.n == 0 && item.e.label.is_null()));
     }
 
     #[test]
     fn grouped_drawing_joins_lines_by_style() {
         let file = File::parse(ORDERED);
         let options = tree(r#"{"units":"in","join":true}"#);
-        let mut origin = V::default();
-        // SAFETY: every argument is live for the call.
-        let data = unsafe {
-            dxf_data(
-                file.0,
-                cptr(c"key"),
-                cptr(c"Ordered"),
-                options.as_ptr(),
-                &mut origin,
-            )
-        };
-        let data = unsafe { Doc::from_raw(data) }.expect("drawing data");
+        let mut drawing = Drawing::new(file.source(), options.view());
+        let origin = drawing.origin;
+        let data = drawing
+            .pack_drawing(Some(c"key"), Some(c"Ordered"))
+            .expect("drawing data");
         let view = data.view();
         assert_eq!(view.text(c"id"), c"key");
         assert_eq!(view.text(c"units"), c"in");
@@ -2148,16 +2072,9 @@ mod tests {
         assert_eq!((origin.x, origin.y), (0.0, -5.0));
 
         let separate = tree(r#"{"units":"in","join":false}"#);
-        let data = unsafe {
-            dxf_data(
-                file.0,
-                null_mut(),
-                null_mut(),
-                separate.as_ptr(),
-                null_mut(),
-            )
-        };
-        let data = unsafe { Doc::from_raw(data) }.expect("drawing data");
+        let data = Drawing::new(file.source(), separate.view())
+            .pack_drawing(None, None)
+            .expect("drawing data");
         assert_eq!(data.view().field(c"shapes").count(), 4);
         assert!(
             unsafe { dxf_data(null_mut(), null_mut(), null_mut(), null_mut(), null_mut()) }
@@ -2176,17 +2093,11 @@ mod tests {
              0\nENDSEC\n0\nEOF\n",
         );
         let options = tree(r#"{"units":"in","fills":false,"text":false}"#);
-        let mut origin = V::default();
-        let data = unsafe {
-            dxf_data(
-                file.0,
-                cptr(c"key"),
-                cptr(c"Curves"),
-                options.as_ptr(),
-                &mut origin,
-            )
-        };
-        let data = unsafe { Doc::from_raw(data) }.expect("drawing data");
+        let mut drawing = Drawing::new(file.source(), options.view());
+        let origin = drawing.origin;
+        let data = drawing
+            .pack_drawing(Some(c"key"), Some(c"Curves"))
+            .expect("drawing data");
         let view = data.view();
         let shapes = view.field(c"shapes");
         assert_eq!(view.num(c"count"), 1.0);
@@ -2230,7 +2141,7 @@ mod tests {
             [PERIMETER, PERIMETER, PERIMETER, PERIMETER, ELEVATION]
         );
         job.at = v(0.0, 0.0);
-        let t = job.terrain_data();
+        let t = job.terrain_data(true);
         assert!(!job.failed);
         let mut ring = points(t.view().field(c"perimeter"));
         assert_eq!(ring.len(), 4);

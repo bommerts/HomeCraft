@@ -22209,6 +22209,11 @@ static void test_dxf_reader(void) {
     drop(opts);
     free_dxf(f);
 }
+static int stale_dxf_import(HWND h) {
+    inspector_page(h, L"Drawing");
+    app.doc.revision++;
+    return IDOK;
+}
 static void test_dxf_options(void) {
     const char *drawing =
         "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n1\n0\nENDSEC\n"
@@ -22241,6 +22246,8 @@ static void test_dxf_options(void) {
     uint64_t stamp = json_stamp(0, plan());
     expected_dialog = 207;
     dialog_test = discard_dxf;
+    CHECK(import_drawing(path, NULL) == 0 && !dialog_test && json_stamp(0, plan()) == stamp);
+    dialog_test = stale_dxf_import;
     CHECK(import_drawing(path, NULL) == 0 && !dialog_test && json_stamp(0, plan()) == stamp);
     dialog_test = setup_dxf;
     CHECK(import_drawing(path, NULL) == 1 && !dialog_test && app.sel);

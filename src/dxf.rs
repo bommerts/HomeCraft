@@ -1,5 +1,5 @@
-//! Reads ASCII DXF drawings. A drawing owns the storage behind its native view.
-//! Keep the view read-only until free_dxf releases the drawing.
+//! ASCII DXF decoding. Rust callers keep the owned layers, paths and labels.
+//! Only a native export constructs a flat item array with borrowed pointers.
 use crate::*;
 use core::ffi::CStr;
 use std::cmp::Ordering;
@@ -85,7 +85,33 @@ pub(crate) fn drawing_unit(name: &CStr) -> &'static DxfUnit {
         .unwrap_or(&dxf_units[0])
 }
 
-pub(crate) fn guess_unit(d: &DxfFile) -> &'static DxfUnit {
+pub(crate) struct DxfHeader {
+    pub(crate) count: i32,
+    pub(crate) units: i32,
+    pub(crate) measurement: i32,
+    pub(crate) skipped: i32,
+    pub(crate) points: usize,
+    pub(crate) text_bytes: usize,
+    pub(crate) extent: Bounds,
+    pub(crate) version: [i8; 48],
+}
+
+impl From<&DxfFile> for DxfHeader {
+    fn from(file: &DxfFile) -> Self {
+        Self {
+            count: file.count,
+            units: file.units,
+            measurement: file.measurement,
+            skipped: file.skipped,
+            points: file.points,
+            text_bytes: file.text_bytes,
+            extent: file.extent,
+            version: file.version,
+        }
+    }
+}
+
+pub(crate) fn guess_unit(d: &DxfHeader) -> &'static DxfUnit {
     let i = guessed_unit(dxf_units.map(|u| u.code), d.units, d.measurement, d.extent);
     &dxf_units[i]
 }
@@ -107,7 +133,7 @@ pub unsafe extern "C" fn dxf_unit(name: *const i8) -> *const DxfUnit {
 pub unsafe extern "C" fn dxf_guess(d: *const DxfFile) -> *const DxfUnit {
     // SAFETY: the file is borrowed only for this lookup.
     unsafe { d.as_ref() }
-        .map(guess_unit)
+        .map(|file| guess_unit(&DxfHeader::from(file)))
         .unwrap_or(&dxf_units[0])
 }
 
@@ -224,13 +250,13 @@ struct Layer<'a> {
 }
 
 /// One imported item with its own storage. The pointers and the vertex count in
-/// `item` stay unset until `finish` builds the native view.
+/// the scalar record stay unset until the host requests a native view.
 #[derive(Clone, Default)]
-struct Shape {
-    item: DxfItem,
-    dash: &'static CStr,
-    path: Vec<DxfVertex>,
-    label: Option<CString>,
+pub(crate) struct DxfShape {
+    pub(crate) item: DxfItem,
+    pub(crate) dash: &'static CStr,
+    pub(crate) path: Vec<DxfVertex>,
+    pub(crate) label: Option<CString>,
 }
 
 /// The state of one decode. `failed` marks a corrupt or oversized drawing, and
@@ -247,7 +273,7 @@ struct Decoder<'a> {
     layers: Vec<Layer<'a>>,
     /// Index in `layers` of each layer name.
     layer_index: HashMap<&'a CStr, usize>,
-    items: Vec<Shape>,
+    items: Vec<DxfShape>,
     units: i32,
     measurement: i32,
     skipped: i32,
@@ -764,7 +790,7 @@ pub(crate) fn arc_bounds(out: &mut Bounds, c: V, radius: f64, mut angle: f64, mu
 }
 
 /// Grow `out` to cover one imported item, including the extremes of its arcs.
-fn item_bounds(out: &mut Bounds, item: &DxfItem, vertices: &[DxfVertex]) {
+pub(crate) fn dxf_item_bounds(out: &mut Bounds, item: &DxfItem, vertices: &[DxfVertex]) {
     if item.kind == IMPORT_CIRCLE || item.kind == IMPORT_ARC {
         let sweep = if item.kind == IMPORT_CIRCLE {
             2.0 * 3.141592653589793
@@ -1081,7 +1107,7 @@ fn pair_pos(s: &mut Cursor, key: i32) -> V {
 
 /// One closed boundary of a hatch.
 struct Loop {
-    shape: Shape,
+    shape: DxfShape,
     bounds: Bounds,
     /// Twice the signed area.
     area: f64,
@@ -1133,7 +1159,7 @@ pub unsafe extern "C" fn dxf_bounds(out: *mut Bounds, item: *mut DxfItem) {
         };
         (&mut *out, item, vertices)
     };
-    item_bounds(out, item, vertices);
+    dxf_item_bounds(out, item, vertices);
 }
 
 /// The dash style for a line type name, judged by the words in it. `dashed` holds
@@ -1375,7 +1401,7 @@ impl<'a> Decoder<'a> {
     }
 
     /// The layer, color and line style of an entity. None once the decode fails.
-    fn style_item(&mut self, r: Rec<'a>, ctx: &Instance) -> Option<Shape> {
+    fn style_item(&mut self, r: Rec<'a>, ctx: &Instance) -> Option<DxfShape> {
         let name = token(r, 8);
         let line = token(r, 6);
         let layer = if ctx.depth != 0 && (name.is_empty() || name == c"0") {
@@ -1394,7 +1420,7 @@ impl<'a> Decoder<'a> {
         } else {
             self.layers[layer].rgb
         };
-        Some(Shape {
+        Some(DxfShape {
             item: DxfItem {
                 layer: layer as i32,
                 weight: if lw == -2 { ctx.weight } else { lw },
@@ -1412,13 +1438,13 @@ impl<'a> Decoder<'a> {
 
     /// Keep a finished item. Paths with fewer than two points are dropped, and an
     /// item without finite bounds or over the limits fails the decode.
-    fn emit_item(&mut self, e: Shape) {
+    fn emit_item(&mut self, e: DxfShape) {
         if e.item.kind == IMPORT_PATH && e.path.len() < 2 {
             return;
         }
         let bytes = e.label.as_ref().map_or(0, |s| s.count_bytes());
         let mut b = Bounds::default();
-        item_bounds(&mut b, &e.item, &e.path);
+        dxf_item_bounds(&mut b, &e.item, &e.path);
         let sum = b.hi.x + b.hi.y + b.lo.x + b.lo.y + e.item.radius + e.item.angle + e.item.height;
         if self.failed
             || !b.valid
@@ -1514,7 +1540,7 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn conic(&mut self, mut e: Shape, r: Rec, m: Map2) {
+    fn conic(&mut self, mut e: DxfShape, r: Rec, m: Map2) {
         let ellipse = entity(r, c"ELLIPSE");
         let arc = entity(r, c"ARC");
         let c = position(r, 10);
@@ -1579,7 +1605,7 @@ impl<'a> Decoder<'a> {
         self.emit_item(e);
     }
 
-    fn lightweight_path(&mut self, mut e: Shape, r: Rec, ctx: &Instance, leader: bool) {
+    fn lightweight_path(&mut self, mut e: DxfShape, r: Rec, ctx: &Instance, leader: bool) {
         e.item.closed = !leader && (integer(r, 70, 0) & 1) != 0;
         let z = if ctx.depth == 0 && !leader && upright(r) {
             value_at(r, 38)
@@ -1623,7 +1649,7 @@ impl<'a> Decoder<'a> {
     /// A polygon mesh (rows and columns) or a polyface mesh (indexed faces).
     fn poly_mesh(
         &mut self,
-        mut style: Shape,
+        mut style: DxfShape,
         r: Rec,
         ctx: &Instance,
         flags: i32,
@@ -1697,7 +1723,7 @@ impl<'a> Decoder<'a> {
     }
 
     /// An old-style polyline, whose vertices are the records in `body`.
-    fn polyline(&mut self, mut e: Shape, r: Rec, ctx: &Instance, body: Range<usize>) {
+    fn polyline(&mut self, mut e: DxfShape, r: Rec, ctx: &Instance, body: Range<usize>) {
         let flags = integer(r, 70, 0);
         if (flags & (16 | 64)) != 0 {
             self.poly_mesh(e, r, ctx, flags, body);
@@ -1739,7 +1765,7 @@ impl<'a> Decoder<'a> {
         self.emit_item(e);
     }
 
-    fn solid_face(&mut self, mut e: Shape, r: Rec, ctx: &Instance) {
+    fn solid_face(&mut self, mut e: DxfShape, r: Rec, ctx: &Instance) {
         let fill = !entity(r, c"3DFACE");
         let mesh = ctx.depth == 0 && !fill;
         e.item.fill = fill;
@@ -1807,7 +1833,7 @@ impl<'a> Decoder<'a> {
         CString::new(String::from_utf16_lossy(text)).ok()
     }
 
-    fn text_entity(&mut self, mut e: Shape, r: Rec, mut m: Map2) {
+    fn text_entity(&mut self, mut e: DxfShape, r: Rec, mut m: Map2) {
         let multi = entity(r, c"MTEXT");
         if entity(r, c"ATTRIB") && (integer(r, 70, 0) & 1) != 0 {
             return;
@@ -1960,7 +1986,7 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn spline_entity(&mut self, mut e: Shape, r: Rec, m: Map2) {
+    fn spline_entity(&mut self, mut e: DxfShape, r: Rec, m: Map2) {
         let mut ctrl: Vec<DxfVertex> = Vec::new();
         let mut fit: Vec<DxfVertex> = Vec::new();
         let mut knots: Vec<f64> = Vec::new();
@@ -2230,7 +2256,7 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn hatch_entity(&mut self, style: Shape, r: Rec, m: Map2) {
+    fn hatch_entity(&mut self, style: DxfShape, r: Rec, m: Map2) {
         let mut s = Cursor { rest: r };
         if !seek_key(&mut s, 91) {
             return;
@@ -2301,7 +2327,7 @@ impl<'a> Decoder<'a> {
 
     /// Draw a block reference or dimension. Unknown blocks, blocks inside
     /// themselves and references nested too deeply are skipped.
-    fn insert_block(&mut self, e: Shape, r: Rec, ctx: &Instance) {
+    fn insert_block(&mut self, e: DxfShape, r: Rec, ctx: &Instance) {
         let name = token(r, 2);
         let index = crt_search(&self.blocks, |b| name_order(name, b.name))
             .filter(|index| ctx.depth < MAX_NESTING && !self.chain[..ctx.depth].contains(index));
@@ -2467,16 +2493,56 @@ impl<'a> Decoder<'a> {
         !self.failed && !self.items.is_empty()
     }
 
-    /// Hand the drawing over in the native layout. `free_dxf` releases it.
-    fn finish(self) -> *mut DxfFile {
-        let count = self.items.len() as i32;
-        let layers = layer_list(&self.layers);
+    fn finish(self) -> DecodedDxf {
+        let header = DxfHeader {
+            count: self.items.len() as i32,
+            units: self.units,
+            measurement: self.measurement,
+            skipped: self.skipped,
+            points: self.points,
+            text_bytes: self.text_bytes,
+            extent: self.extent,
+            version: self.version,
+        };
+        DecodedDxf {
+            header,
+            layers: layer_list(&self.layers),
+            shapes: self.items,
+        }
+    }
+}
+
+/// All references into a decoded drawing are tied to this owner.
+pub(crate) struct DecodedDxf {
+    pub(crate) header: DxfHeader,
+    pub(crate) layers: json::Owned,
+    pub(crate) shapes: Vec<DxfShape>,
+}
+
+impl DecodedDxf {
+    pub(crate) fn read(path: &[u16]) -> Option<Self> {
+        Self::decode(&read_source(path)?)
+    }
+
+    pub(crate) fn decode(input: &[u8]) -> Option<Self> {
+        if input.is_empty() || input.len() > MAX_SOURCE {
+            return None;
+        }
+        let records = drawing_utf8(input).and_then(read_records)?;
+        let mut decoder = Decoder::new(&records);
+        decoder.run().then(|| decoder.finish())
+    }
+
+    /// The native host releases all storage with free_dxf, even if it
+    /// changes counts or pointers in the public view.
+    pub(crate) fn into_native(self) -> *mut DxfFile {
+        let mut layers = self.layers;
         let mut paths = Vec::new();
         let mut labels = Vec::new();
         // The vectors and strings move. Their heap buffers stay put and are
         // never resized after the item takes its pointer.
         let mut items: Vec<DxfItem> = self
-            .items
+            .shapes
             .into_iter()
             .map(|mut shape| {
                 let mut item = shape.item;
@@ -2493,21 +2559,23 @@ impl<'a> Decoder<'a> {
                 item
             })
             .collect();
+        let h = self.header;
         let file = DxfFile {
-            layers,
+            layers: layers.as_mut_ptr(),
             items: items.as_mut_ptr(),
-            count,
-            capacity: count,
-            units: self.units,
-            measurement: self.measurement,
-            skipped: self.skipped,
-            points: self.points,
-            text_bytes: self.text_bytes,
-            extent: self.extent,
-            version: self.version,
+            count: h.count,
+            capacity: h.count,
+            units: h.units,
+            measurement: h.measurement,
+            skipped: h.skipped,
+            points: h.points,
+            text_bytes: h.text_bytes,
+            extent: h.extent,
+            version: h.version,
         };
-        Box::into_raw(Box::new(Drawing {
+        Box::into_raw(Box::new(NativeDrawing {
             file,
+            layers,
             items,
             paths,
             labels,
@@ -2519,18 +2587,18 @@ impl<'a> Decoder<'a> {
 // The first field is the view used by the existing DXF and DWG callers.
 // Keep ownership independent of the pointers and counts in that view.
 #[repr(C)]
-struct Drawing {
+struct NativeDrawing {
     file: DxfFile,
+    layers: json::Owned,
     items: Vec<DxfItem>,
     paths: Vec<Vec<DxfVertex>>,
     labels: Vec<CString>,
 }
 
 /// The drawing's layers as a new JSON array, which the caller owns.
-fn layer_list(layers: &[Layer]) -> *mut Json {
-    let list = node(ARRAY);
-    // SAFETY: `node` returned a new tree that nothing else refers to yet.
-    let mut rows = unsafe { PlanEdit::from_raw(list) };
+fn layer_list(layers: &[Layer]) -> json::Owned {
+    let mut list = json::Owned::empty_array();
+    let mut rows = list.edit();
     for l in layers {
         let mut row = rows.append_object();
         let color = CString::new(format!("#{:06x}", l.rgb & 0xffffff)).unwrap_or_default();
@@ -2560,24 +2628,9 @@ fn layer_list(layers: &[Layer]) -> *mut Json {
 #[no_mangle]
 pub unsafe extern "C" fn free_dxf(f: *mut DxfFile) {
     if !f.is_null() {
-        // SAFETY: finish returns the address of the first field of this
-        // repr(C) drawing, and the caller transfers ownership back once.
-        let drawing = unsafe { Box::from_raw(f.cast::<Drawing>()) };
-        // SAFETY: layer_list allocated a separate JSON tree for this drawing.
-        unsafe { drop(drawing.file.layers) };
-    }
-}
-
-/// Decode a drawing in memory. Null when it is unreadable, over a limit or empty.
-fn decode_drawing(input: &[u8]) -> *mut DxfFile {
-    let Some(records) = drawing_utf8(input).and_then(read_records) else {
-        return null_mut();
-    };
-    let mut decoder = Decoder::new(&records);
-    if decoder.run() {
-        decoder.finish()
-    } else {
-        null_mut()
+        // SAFETY: into_native returns the first field of this repr(C)
+        // allocation. Its private owners release all resources exactly once.
+        unsafe { std::mem::drop(Box::from_raw(f.cast::<NativeDrawing>())) };
     }
 }
 
@@ -2590,7 +2643,8 @@ pub unsafe extern "C" fn parse_dxf(data: *mut i8, size: usize) -> *mut DxfFile {
         return null_mut();
     }
     // SAFETY: the caller passes `size` readable bytes at `data`.
-    decode_drawing(unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size) })
+    DecodedDxf::decode(unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size) })
+        .map_or(null_mut(), DecodedDxf::into_native)
 }
 
 /// Read a whole file of at most `MAX_SOURCE` bytes.
@@ -2614,7 +2668,7 @@ fn read_source(path: &[u16]) -> Option<Vec<u8>> {
 pub unsafe extern "C" fn read_dxf(path: *mut u16) -> *mut DxfFile {
     // SAFETY: the caller passes terminated text that does not change during the call.
     let path = unsafe { crate::files::wide_units(path) };
-    read_source(path).map_or(null_mut(), |bytes| decode_drawing(&bytes))
+    DecodedDxf::read(path).map_or(null_mut(), DecodedDxf::into_native)
 }
 
 #[cfg(test)]
@@ -2719,7 +2773,7 @@ mod tests {
                 bulge: 0.0,
             },
         ];
-        item_bounds(&mut b, &item, &path);
+        dxf_item_bounds(&mut b, &item, &path);
         assert!(b.valid);
         assert!((b.lo.y + 1.0).abs() < 1e-12 && b.hi.y.abs() < 1e-12);
         assert!(b.lo.x.abs() < 1e-12 && (b.hi.x - 2.0).abs() < 1e-12);
@@ -2912,7 +2966,7 @@ mod tests {
     }
 
     /// Decode a drawing made of space-separated groups, one `code value` per line.
-    fn decode(groups: &str) -> Option<(Vec<Shape>, Vec<(String, u32, &'static CStr)>, i32)> {
+    fn decode(groups: &str) -> Option<(Vec<DxfShape>, Vec<(String, u32, &'static CStr)>, i32)> {
         let text = groups.trim().replace('|', "\n");
         let records = records(text.as_bytes());
         let mut d = Decoder::new(&records);
@@ -2926,7 +2980,7 @@ mod tests {
         })
     }
 
-    fn places(shape: &Shape) -> Vec<(f64, f64)> {
+    fn places(shape: &DxfShape) -> Vec<(f64, f64)> {
         shape.path.iter().map(|p| (p.pos.x, p.pos.y)).collect()
     }
 
@@ -3018,7 +3072,15 @@ mod tests {
             b"0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n\
             0\nSECTION\n2\nENTITIES\n0\nTEXT\n8\nNotes\n10\n1\n20\n2\n40\n3\n1\nCaf\\U+00E9 %%d\n\
             0\nLINE\n10\n0\n20\n0\n11\n4\n21\n0\n0\nENDSEC\n0\nEOF\n";
-        let file = decode_drawing(text);
+        let owned = DecodedDxf::decode(text).unwrap();
+        assert_eq!(owned.shapes.len(), 2);
+        assert_eq!(
+            owned.shapes[0].label.as_deref(),
+            Some(c"Caf\xc3\xa9 \xc2\xb0")
+        );
+        assert!(owned.shapes[0].item.label.is_null() && owned.shapes[1].item.v.is_null());
+        assert_eq!(owned.shapes[1].path[1].pos.x, 4.);
+        let file = owned.into_native();
         assert!(!file.is_null());
         // SAFETY: the drawing stays live until free_dxf, and nothing edits it.
         unsafe {
@@ -3040,7 +3102,7 @@ mod tests {
             assert_eq!(layers.at(1).num(c"count"), 1.0);
             free_dxf(file);
         }
-        assert!(decode_drawing(b"0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n").is_null());
+        assert!(DecodedDxf::decode(b"0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n").is_none());
     }
 
     #[test]

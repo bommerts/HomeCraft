@@ -774,6 +774,12 @@ impl<'a> PlanEdit<'a> {
         self.replace(name, Owned::string(Some(value.to_bytes())));
     }
 
+    /// Match the legacy string field representation, where a present
+    /// string can have a null payload instead of an allocated empty string.
+    pub(crate) fn set_optional_text(&mut self, name: &CStr, value: Option<&CStr>) {
+        self.replace(name, Owned::string(value.map(CStr::to_bytes)));
+    }
+
     pub(crate) fn set_numbers(&mut self, name: &CStr, values: &[f64]) {
         let mut list = Owned::empty_array();
         for &value in values {
@@ -1036,6 +1042,20 @@ impl<'a> PlanEdit<'a> {
         // child is replaced or released while the key is being computed.
         self.array_slots()
             .sort_by_key(|&child| key(unsafe { PlanRef::from_raw(child) }));
+    }
+
+    /// Detach rows in order, keeping the original list and its allocation.
+    /// Removing from the back avoids shifting the rest of a large array.
+    pub(crate) fn take_rows(&mut self) -> Vec<Owned> {
+        let count = self.array_slots().len();
+        let mut rows = Vec::with_capacity(count);
+        for index in (0..count).rev() {
+            if let Some(row) = self.take_slot(index as i32) {
+                rows.push(row);
+            }
+        }
+        rows.reverse();
+        rows
     }
 
     /// Remove an array element without releasing the detached subtree.
@@ -2178,6 +2198,23 @@ mod tests {
         writer.out.push(0);
         let s = unsafe { CStr::from_ptr(writer.out.ptr.cast()) };
         Some(s.to_bytes().to_vec())
+    }
+
+    #[test]
+    fn detached_rows_keep_order_and_outlive_the_old_array() {
+        let mut list = Owned::from_bytes(br#"[1,{"n":"two"},3]"#).unwrap();
+        let mut rows = list.edit().take_rows();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(list.view().count(), 0);
+        list.edit().append_owned(Owned::number(99.));
+        std::mem::drop(list);
+        assert_eq!(rows[0].view().as_number(0.), 1.);
+        assert_eq!(rows[1].view().text(c"n"), c"two");
+        assert_eq!(rows[2].view().as_number(0.), 3.);
+        assert!(rows[1].edit().take_rows().is_empty());
+        rows[1].edit().set_optional_text(c"n", None);
+        assert_eq!(rows[1].view().field(c"n").kind(), STRING);
+        assert_eq!(rows[1].view().text(c"n"), c"");
     }
 
     fn round_trip(input: &[u8]) -> Option<Vec<u8>> {

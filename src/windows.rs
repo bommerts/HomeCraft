@@ -2409,14 +2409,17 @@ unsafe fn open_path(path: &DrawingPath) -> bool {
             notice(wide_ptr!("DWG requires ODA File Converter. Install it in Program Files or import an ASCII DXF drawing."));
             return false;
         }
-        let result: i32 = import_drawing(
-            path.as_ptr(),
-            (if (dwg as i32) != 0 {
-                (&raw mut exe as *mut u16)
-            } else {
-                null_mut::<u16>()
-            }),
-        );
+        let converter = if dwg {
+            let Some(path) =
+                DrawingPath::new(exe.split(|&unit| unit == 0).next().unwrap_or_default())
+            else {
+                return false;
+            };
+            Some(path)
+        } else {
+            None
+        };
+        let result = import_drawing_file(path, converter.as_ref());
         if result <= 0 {
             if result == (-1i32) {
                 notice(wide_ptr!("Could not read the drawing. Check the file format and the 32 MiB size limit. DXF files must be text files with supported model-space geometry."));
