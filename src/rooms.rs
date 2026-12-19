@@ -3572,19 +3572,31 @@ unsafe fn room_finish_edit(draft: &mut json::Owned, old: &CStr, target: &RoomTar
                 PlanRef::from_raw(plan()),
             )
         };
-        let mut items = room_trim(library, drawing, draft.view());
-        if !unsafe { edit_molding_list(items.as_mut_ptr(), false) } || !unsafe { target.current() }
-        {
+        let items = room_trim(library, drawing, draft.view());
+        let Some(items) = (unsafe { edit_trim_items(app().main.get(), items, false, false) })
+        else {
+            return false;
+        };
+        if !unsafe { target.current() } {
             return false;
         }
         draft.edit().replace(c"moldingList", items);
         draft.edit().unset(c"moldings");
     }
     if draft.view().is(c"_roomCovers", c"edit") {
-        let list = draft.edit().require_array(c"wallCoverings").as_mut_ptr();
-        if !unsafe { edit_molding_list(list, true) } || !unsafe { target.current() } {
+        let list = draft
+            .edit()
+            .require_array(c"wallCoverings")
+            .view()
+            .duplicate()
+            .unwrap_or_else(json::Owned::empty_array);
+        let Some(list) = (unsafe { edit_trim_items(app().main.get(), list, true, false) }) else {
+            return false;
+        };
+        if !unsafe { target.current() } {
             return false;
         }
+        draft.edit().replace(c"wallCoverings", list);
     } else if draft.view().is(c"_roomCovers", c"none") {
         draft.edit().unset(c"wallCoverings");
     }
@@ -5387,9 +5399,10 @@ unsafe fn type_fields(
             PlanRef::from_raw(model),
             tag.view(),
         );
-        ok = edit_molding_list(list.as_mut_ptr(), false);
-        if ok {
+        if let Some(list) = edit_trim_items(app().main.get(), list, false, false) {
             PlanEdit::from_raw(values).replace(c"moldings", list);
+        } else {
+            ok = false;
         }
     }
     drop(mats);

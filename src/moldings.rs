@@ -2571,18 +2571,6 @@ pub unsafe extern "C" fn molding_default_page(page: *mut u16) {
     }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct TrimEditor {
-    pub layout: DialogLayout,
-    pub h: *mut c_void,
-    pub grid: *mut c_void,
-    pub items: *mut Json,
-    pub index: i32,
-    pub covering: bool,
-    pub path: bool,
-    pub loading: bool,
-}
 // All the section previews inside an inspector use the same private
 // snapshot. The callback never follows a pointer back to the parent dialog.
 struct CourseEdit {
@@ -2860,550 +2848,497 @@ extern "C" fn adjust_trim(h: *mut c_void, edits: *mut Json, token: *mut c_void) 
     }
 }
 
-unsafe fn trim_columns(d: *mut TrimEditor) {
-    let molding: [&[u16]; 5] = [
-        wide_str!("Type"),
-        wide_str!("Profile"),
-        wide_str!("Height"),
-        wide_str!("V. offset"),
-        wide_str!("H. offset"),
-    ];
-    let wall: [&[u16]; 5] = [
-        wide_str!("Covering"),
-        wide_str!("Material"),
-        wide_str!("Bottom"),
-        wide_str!("Height"),
-        wide_str!("Thickness"),
-    ];
-    let widths: [i32; 5] = [21, 31, 15, 16, 17];
-    list_columns(
-        (*d).grid,
-        if (*d).covering { wall } else { molding },
-        widths,
-    );
+fn trim_text(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
 }
 
-unsafe fn trim_update(d: *mut TrimEditor) {
-    if (*d).loading {
-        return;
-    }
-    let n: i32 = count((*d).items);
-    (*d).index = (SendMessageW(
-        (*d).grid,
-        (4096 + 12) as u32,
-        -1i32 as u64,
-        (((((((2u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-            as i32) as u32) as i64),
-    ) as i32);
-    let item: *mut Json = at((*d).items, (*d).index);
-    let can: bool = (item != (null_mut::<c_void>() as *mut Json));
-    let add: bool = n < 128;
-    let mut state: [bool; 7] = [
-        add,
-        can,
-        (can as i32) != 0 && (add as i32) != 0,
-        can,
-        can,
-        (can as i32) != 0 && (*d).index > 0,
-        ((can as i32) != 0 && (*d).index + 1 < n),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[bool; 7]>() / size_of::<bool>()) as i32)) {
-            EnableWindow(GetDlgItem((*d).h, 12 + i), state[i as usize] as i32);
-            i += 1;
-        }
-    }
-    let mut details: [u16; 1024] = [
-        83u16, 101, 108, 101, 99, 116, 32, 97, 110, 32, 105, 116, 101, 109, 32, 111, 114, 32, 99,
-        104, 111, 111, 115, 101, 32, 65, 100, 100, 32, 78, 101, 119, 46, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    if !item.is_null() {
-        let mut name: [u16; 256] = [0; 256];
-        let mut size: [u16; 96] = [0; 96];
-        let mut width: [u16; 96] = [0; 96];
-        let mut offset: [u16; 96] = [0; 96];
-        let mut base: [u16; 96] = [0; 96];
-        let section0 = ProfileView::new(
-            PlanRef::from_raw(scene_library().data),
-            PlanRef::from_raw(plan()),
-            PlanRef::from_raw(floor_data()),
-            (*d).covering,
-        )
-        .section(PlanRef::from_raw(item));
-        let mut depth: f64 = 0.0f64;
-        {
-            let mut i: i32 = 0;
-            while i < section0.outline.len() as i32 {
-                depth = fmax(
-                    depth,
-                    section0.outline[i as usize].x - num(item, c"hOffset".as_ptr().cast_mut()),
-                );
-                i += 1;
-            }
-        }
-        trim_length(&raw mut width as *mut u16, depth);
-        trim_length(&raw mut size as *mut u16, section0.top - section0.bottom);
-        if (*d).covering {
-            write_wide(&mut name, PlanRef::from_raw(item).text(c"name"));
-            trim_length(
-                &raw mut base as *mut u16,
-                num(item, c"bottom".as_ptr().cast_mut()),
-            );
-            trim_length(
-                &raw mut offset as *mut u16,
-                number(item, c"toCeiling".as_ptr().cast_mut(), 0.0f64),
-            );
-            swprintf(  &raw mut details  as *mut u16 , (((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32) as usize), wide_ptr!("%ls\r\nBottom above floor    %ls\r\nHeight    %ls\r\n%ls    %ls\r\nThickness    %ls"),   &raw mut name  as *mut u16 ,   &raw mut base  as *mut u16 ,   &raw mut size  as *mut u16 ,  if  num(item, c"height".as_ptr().cast_mut()) > 0.0f64  { wide_ptr!("Fixed height") } else { wide_ptr!("Gap below ceiling") } ,  if  num(item, c"height".as_ptr().cast_mut()) > 0.0f64  { wide_ptr!("") } else { ( &raw mut offset  as *mut u16) } ,   &raw mut width  as *mut u16 );
-        } else {
-            write_wide(
-                &mut name,
-                PlanRef::from_raw(profile_by_id(
-                    scene_library(),
-                    text(item, c"profile".as_ptr().cast_mut()),
-                ))
-                .text(c"label"),
-            );
-            trim_length(
-                &raw mut offset as *mut u16,
-                num(item, c"vOffset".as_ptr().cast_mut()),
-            );
-            trim_length(
-                &raw mut base as *mut u16,
-                num(item, c"hOffset".as_ptr().cast_mut()),
-            );
-            swprintf(  &raw mut details  as *mut u16 , (((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32) as usize), wide_ptr!("%ls\r\nHeight    %ls\r\nProjection    %ls\r\n%ls    %ls\r\nHorizontal offset    %ls"),   &raw mut name  as *mut u16 ,   &raw mut size  as *mut u16 ,   &raw mut width  as *mut u16 ,  if  ((*d).path as i32) != 0  { wide_ptr!("Offset from path") } else { (if  (is(item, c"type".as_ptr().cast_mut(), c"crown".as_ptr().cast_mut()) as i32) != 0  { wide_ptr!("Offset from ceiling") } else { wide_ptr!("Offset from floor") }) } ,   &raw mut offset  as *mut u16 ,   &raw mut base  as *mut u16 );
-        }
-    }
-    SetDlgItemTextW((*d).h, 20, &raw mut details as *mut u16);
-    let mut status: [u16; 96] = [0; 96];
-    swprintf(
-        &raw mut status as *mut u16,
-        (((size_of::<[u16; 96]>() / size_of::<u16>()) as i32) as usize),
-        wide_ptr!("%d %ls%ls"),
-        n,
-        if ((*d).covering as i32) != 0 {
-            wide_ptr!("wall covering")
-        } else {
-            wide_ptr!("molding")
-        },
-        if n == 1 {
-            wide_ptr!("")
-        } else {
-            wide_ptr!("s")
-        },
-    );
-    SetDlgItemTextW((*d).h, 21, &raw mut status as *mut u16);
-    InvalidateRect(GetDlgItem((*d).h, 19), null_mut::<tagRECT>(), 0);
+fn trim_label(s: &CStr) -> Vec<u16> {
+    let mut label = [0u16; 256];
+    write_wide(&mut label, s);
+    wide_content(&label).iter().copied().chain([0]).collect()
 }
 
-unsafe fn trim_reload(d: *mut TrimEditor, mut focus: i32) {
-    (*d).loading = true;
-    let list: *mut c_void = (*d).grid;
-    SendMessageW(list, 11u32, 0u64, 0i64);
-    (SendMessageW(list, (4096 + 9) as u32, 0u64, 0i64) as i32);
-    {
-        let mut i: i32 = 0;
-        while i < count((*d).items) {
-            {
-                let item: *mut Json = at((*d).items, i);
-                let mut type_: [u16; 256] = [0; 256];
-                let mut name: [u16; 256] = [0; 256];
-                let mut a: [u16; 96] = [0; 96];
-                let mut b: [u16; 96] = [0; 96];
-                let mut c: [u16; 96] = [0; 96];
-                if (*d).covering {
-                    let material0: *mut Json =
-                        catalog_material(plan(), text(item, c"material".as_ptr().cast_mut()));
-                    write_wide(&mut type_, PlanRef::from_raw(item).text(c"name"));
-                    wide_source(
-                        &mut name,
-                        if (*text(material0, c"name".as_ptr().cast_mut()) as i32) != 0 {
-                            text(material0, c"name".as_ptr().cast_mut())
-                        } else {
-                            text(item, c"material".as_ptr().cast_mut())
-                        },
-                    );
-                    trim_length(
-                        &raw mut a as *mut u16,
-                        num(item, c"bottom".as_ptr().cast_mut()),
-                    );
-                    if num(item, c"height".as_ptr().cast_mut()) > 0.0f64 {
-                        trim_length(
-                            &raw mut b as *mut u16,
-                            num(item, c"height".as_ptr().cast_mut()),
-                        );
-                    } else {
-                        wcscpy(&raw mut b as *mut u16, wide_ptr!("To ceiling"));
-                    }
-                    trim_length(
-                        &raw mut c as *mut u16,
-                        number(item, c"thickness".as_ptr().cast_mut(), 0.375f64),
-                    );
-                } else {
-                    let pr: *mut Json =
-                        profile_by_id(scene_library(), text(item, c"profile".as_ptr().cast_mut()));
-                    wide_source(
-                        &mut type_,
-                        MoldingKind::named(PlanRef::from_raw(item).text(c"type"))
-                            .label()
-                            .as_ptr()
-                            .cast_mut(),
-                    );
-                    wide_source(
-                        &mut name,
-                        if !pr.is_null() {
-                            text(pr, c"label".as_ptr().cast_mut())
-                        } else {
-                            text(item, c"profile".as_ptr().cast_mut())
-                        },
-                    );
-                    trim_length(
-                        &raw mut a as *mut u16,
-                        num(item, c"height".as_ptr().cast_mut()),
-                    );
-                    trim_length(
-                        &raw mut b as *mut u16,
-                        num(item, c"vOffset".as_ptr().cast_mut()),
-                    );
-                    trim_length(
-                        &raw mut c as *mut u16,
-                        num(item, c"hOffset".as_ptr().cast_mut()),
-                    );
-                }
-                let cells: [&[u16]; 5] = [&type_, &name, &a, &b, &c];
-                insert_report_row(list, cells);
-            }
-            i += 1;
-        }
-    }
-    if count((*d).items) != 0 {
-        focus = clamp(focus as f64, 0.0f64, (count((*d).items) - 1) as f64) as i32;
-        {
-            let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-            _macro_lvi.stateMask = (2 | 1) as u32;
-            _macro_lvi.state = (2 | 1) as u32;
-            SendMessageW(
-                list,
-                (4096 + 43) as u32,
-                focus as u64,
-                &raw mut _macro_lvi as i64,
-            );
-        }
-        (SendMessageW(list, (4096 + 67) as u32, 0u64, focus as i64) as i32);
-        (SendMessageW(
-            list,
-            (4096 + 19) as u32,
-            focus as u64,
-            (((((((0u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-                as i32) as u32) as i64),
-        ) as i32);
-    }
-    SendMessageW(list, 11u32, 1u64, 0i64);
-    InvalidateRect(list, null_mut::<tagRECT>(), 1);
-    (*d).loading = false;
-    trim_update(d);
-}
-
-unsafe fn choose_covering(owner: *mut c_void) -> *mut Json {
-    let rows: *mut Json = get(trim_data(scene_library()), c"coverings".as_ptr().cast_mut());
-    let k: i32 = ChoicePrompt::read(
-        wide_str!("Wall Coverings"),
-        PlanRef::from_raw(rows),
-        0,
-        wide_str!("Use"),
-    )
-    .show(owner);
-    return copy(get(at(rows, k), c"covering".as_ptr().cast_mut()));
-}
-
-unsafe fn trim_action(d: *mut TrimEditor, cmd: i32) {
-    let h: *mut c_void = (*d).h;
-    if cmd < 12 || cmd > 18 || IsWindowEnabled(GetDlgItem(h, cmd)) == 0 {
-        return;
-    }
-    let mut k: i32 = (*d).index;
-    let list: *mut Json = (*d).items;
-    let item: *mut Json = at(list, k);
-    if cmd != 12 && item.is_null() {
-        return;
-    }
-    if cmd == 12 {
-        let mut course: *mut Json = null_mut::<Json>();
-        if (*d).covering {
-            course = choose_covering(h);
-        } else {
-            if let Some(pr) = pick_profile(h, None) {
-                let profile = pr.view();
-                let kind = profile_kind(profile);
-                let offset = if kind == 1 && !(*d).path {
-                    PlanRef::from_raw(plan())
-                        .settings()
-                        .field(c"moldings")
-                        .number(c"chairRailHeight", 34.)
-                } else {
-                    0.
-                };
-                course = MoldingKind::named(profile.text(c"kind"))
-                    .item(profile, profile.num(c"size"), offset)
-                    .into_raw();
-            }
-        }
-        if course.is_null() {
-            return;
-        }
-        k = count(list);
-        push(list, course);
-    } else if cmd == 13 {
-        let chair = PlanRef::from_raw(plan())
-            .settings()
-            .field(c"moldings")
-            .number(c"chairRailHeight", 34.);
-        let Some(edit) =
-            CourseEdit::new(PlanRef::from_raw(list), k, (*d).covering, (*d).path, chair)
-        else {
-            return;
-        };
-        let Some(draft) = edit.run(h) else {
-            return;
-        };
-        PlanEdit::from_raw(item).replace_contents(draft);
-    } else if cmd == 14 {
-        k = count(list);
-        push(list, copy(item));
-    } else if cmd == 15 {
-        if (*d).covering {
-            let next: *mut Json = choose_covering(h);
-            if next.is_null() {
-                return;
-            }
-            drop(item);
-            (*(*list).child.offset(k as isize)) = next;
-        } else {
-            let key = PlanRef::from_raw(item).text(c"profile").to_owned();
-            let Some(pr) = pick_profile(h, Some(key)) else {
-                return;
+impl ProfileView<'_> {
+    fn cells(self, catalog: PlanRef, item: PlanRef) -> [Vec<u16>; 5] {
+        let dim = |x| trim_text(&plan_length_text(self.source.drawing, x));
+        if self.covering {
+            let key = item.text(c"material");
+            let material = material_named(self.source.library, self.source.drawing, key);
+            let material = if material.is_null() {
+                catalog.field(c"customMaterials").find_id(key)
+            } else {
+                material
             };
-            let mut output = PlanEdit::from_raw(item);
-            output.set_text(c"profile", pr.view().id());
-            output.set_number(c"height", pr.view().num(c"size"));
-            output.unset(c"width");
+            let name = material.text(c"name");
+            let height = item.num(c"height");
+            [
+                trim_label(item.text(c"name")),
+                trim_label(if name.is_empty() { key } else { name }),
+                dim(item.num(c"bottom")),
+                if height > 0. {
+                    dim(height)
+                } else {
+                    trim_text("To ceiling")
+                },
+                dim(item.number(c"thickness", 0.375)),
+            ]
+        } else {
+            let key = item.text(c"profile");
+            let profile = self.source.profile(key);
+            [
+                trim_label(MoldingKind::named(item.text(c"type")).label()),
+                trim_label(if profile.is_null() {
+                    key
+                } else {
+                    profile.text(c"label")
+                }),
+                dim(item.num(c"height")),
+                dim(item.num(c"vOffset")),
+                dim(item.num(c"hOffset")),
+            ]
         }
-    } else if cmd == 16 {
-        remove_at(list, k);
-        if k != 0 {
-            k -= 1;
+    }
+
+    fn details(self, item: PlanRef, path: bool) -> Vec<u16> {
+        if item.is_null() {
+            return trim_text("Select an item or choose Add New.");
         }
-    } else {
-        let dest: i32 = k + (if cmd == 17 { (-1i32) } else { 1 });
-        if at(list, dest).is_null() {
+        let section = self.section(item);
+        let depth = section
+            .outline
+            .iter()
+            .fold(0., |d, p| fmax(d, p.x - item.num(c"hOffset")));
+        let dim = |x| plan_length_text(self.source.drawing, x);
+        let width = dim(depth);
+        let size = dim(section.top - section.bottom);
+        let (name, suffix) = if self.covering {
+            let base = dim(item.num(c"bottom"));
+            let limit = if item.num(c"height") > 0. {
+                "Fixed height    ".to_owned()
+            } else {
+                format!(
+                    "Gap below ceiling    {}",
+                    dim(item.number(c"toCeiling", 0.))
+                )
+            };
+            (item.text(c"name"),format!("\r\nBottom above floor    {base}\r\nHeight    {size}\r\n{limit}\r\nThickness    {width}"))
+        } else {
+            let label = if path {
+                "Offset from path"
+            } else if item.is(c"type", c"crown") {
+                "Offset from ceiling"
+            } else {
+                "Offset from floor"
+            };
+            let offset = dim(item.num(c"vOffset"));
+            let base = dim(item.num(c"hOffset"));
+            (self.source.profile(item.text(c"profile")).text(c"label"),format!("\r\nHeight    {size}\r\nProjection    {width}\r\n{label}    {offset}\r\nHorizontal offset    {base}"))
+        };
+        let mut text = trim_label(name);
+        text.pop();
+        text.extend(suffix.encode_utf16().chain([0]));
+        text
+    }
+}
+
+struct TrimEditor {
+    layout: DialogLayout,
+    items: json::Owned,
+    index: i32,
+    covering: bool,
+    path: bool,
+    chair_height: f64,
+}
+
+impl TrimEditor {
+    fn columns(&self, grid: ReportList) {
+        let molding: [&[u16]; 5] = [
+            wide_str!("Type"),
+            wide_str!("Profile"),
+            wide_str!("Height"),
+            wide_str!("V. offset"),
+            wide_str!("H. offset"),
+        ];
+        let wall: [&[u16]; 5] = [
+            wide_str!("Covering"),
+            wide_str!("Material"),
+            wide_str!("Bottom"),
+            wide_str!("Height"),
+            wide_str!("Thickness"),
+        ];
+        grid.columns(
+            if self.covering { wall } else { molding },
+            [21, 31, 15, 16, 17],
+        );
+    }
+
+    fn buttons(&self) -> [bool; 7] {
+        let n = self.items.view().count();
+        let can = (0..n).contains(&self.index);
+        let add = n < 128;
+        [
+            add,
+            can,
+            can && add,
+            can,
+            can,
+            can && self.index > 0,
+            can && self.index < n - 1,
+        ]
+    }
+
+    unsafe fn update(&mut self, window: DialogWindow, grid: ReportList) {
+        let count = self.items.view().count();
+        self.index = grid
+            .selected()
+            .filter(|i| (0..count).contains(i))
+            .unwrap_or(-1);
+        for (i, on) in self.buttons().into_iter().enumerate() {
+            window.enable_child(12 + i as i32, on);
+        }
+        if !window.is_live() {
             return;
         }
-        (*(*list).child.offset(k as isize)) = *(*list).child.offset(dest as isize);
-        (*(*list).child.offset(dest as isize)) = item;
-        k = dest;
+        // Finish formatting into owned buffers before any control message.
+        let details = unsafe {
+            ProfileView::new(
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(plan()),
+                PlanRef::from_raw(floor_data()),
+                self.covering,
+            )
+        }
+        .details(self.items.view().at(self.index), self.path);
+        let kind = if self.covering {
+            "wall covering"
+        } else {
+            "molding"
+        };
+        let plural = if count == 1 { "" } else { "s" };
+        window.child_text(20, &details);
+        window.child_text(21, &trim_text(&format!("{count} {kind}{plural}")));
+        window.invalidate_child(19);
     }
-    trim_reload(d, k);
-}
 
-unsafe extern "C" fn trim_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let mut d: *mut TrimEditor = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut TrimEditor);
-    if msg == 272u32 {
-        static anchors: [DialogAnchor; 13] = [
-            DialogAnchor {
-                id: 10,
-                flags: GROW_X | GROW_Y,
-            },
-            DialogAnchor {
-                id: 12,
-                flags: MOVE_X,
-            },
-            DialogAnchor {
-                id: 13,
-                flags: MOVE_X,
-            },
-            DialogAnchor {
-                id: 14,
-                flags: MOVE_X,
-            },
-            DialogAnchor {
-                id: 15,
-                flags: MOVE_X,
-            },
-            DialogAnchor {
-                id: 16,
-                flags: MOVE_X,
-            },
-            DialogAnchor {
-                id: 17,
-                flags: MOVE_X,
-            },
-            DialogAnchor {
-                id: 18,
-                flags: MOVE_X,
-            },
-            DialogAnchor {
-                id: 19,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 20,
-                flags: GROW_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 21,
-                flags: GROW_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 1,
-                flags: MOVE_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 2,
-                flags: MOVE_X | MOVE_Y,
-            },
-        ];
-        d = lp as *mut TrimEditor;
-        SetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            lp,
-        );
-        (*d).h = h;
-        (*d).grid = GetDlgItem(h, 10);
-        (*d).loading = true;
-        if (*d).covering {
-            SetWindowTextW(h, wide_ptr!("Wall Coverings"));
-        }
-        (*d).layout = dialog_layout(h, &anchors);
-        (SendMessageW(
-            (*d).grid,
-            (4096 + 54) as u32,
-            0u64,
-            (((1 | 32) | 16384) | 65536) as i64,
-        ) as u32);
-        trim_columns(d);
-        trim_reload(d, 0);
-        SetFocus((*d).grid);
-        return 0i64;
-    }
-    if d.is_null() {
-        return 0i64;
-    }
-    if resize_dialog(h, (*d).layout, msg, wp, lp) {
-        if msg == 5u32 {
-            trim_columns(d);
-        }
-        return 1i64;
-    }
-    if msg == 43u32 && wp == 19u64 {
-        let item: *mut tagDRAWITEMSTRUCT = lp as *mut tagDRAWITEMSTRUCT;
-        profile_shape(
-            (*item).hDC,
-            (*item).rcItem,
-            PlanRef::from_raw((*d).items),
-            (*d).index,
-            PlanRef::from_raw((*d).items).at((*d).index),
-            (*d).covering,
-        );
-        return 1i64;
-    }
-    if msg == 78u32 && wp == 10u64 && !(*d).loading {
-        let n: *mut tagNMHDR = lp as *mut tagNMHDR;
-        if (*n).code == (-101i32 as u32) {
-            trim_update(d);
-        }
-        if (*n).code == (-3i32 as u32) && (*(n as *mut tagNMITEMACTIVATE)).iItem >= 0 {
-            trim_action(d, 13);
-        }
-        if (*n).code == (-155i32 as u32) {
-            let key: u16 = (*(n as *mut tagLVKEYDOWN)).wVKey;
-            if (key as i32) == 46 {
-                trim_action(d, 16);
+    unsafe fn reload(&mut self, window: DialogWindow, grid: ReportList, focus: i32) -> Option<()> {
+        let redraw = grid.refill()?;
+        let n = self.items.view().count();
+        for i in 0..n {
+            if !grid.live() {
+                return None;
             }
-            if (key as i32) == 45 {
-                trim_action(d, 12);
+            let cells = unsafe {
+                ProfileView::new(
+                    PlanRef::from_raw(scene_library().data),
+                    PlanRef::from_raw(plan()),
+                    PlanRef::from_raw(floor_data()),
+                    self.covering,
+                )
+                .cells(
+                    PlanRef::from_raw(app().catalog.get()),
+                    self.items.view().at(i),
+                )
+            };
+            if grid.insert(cells.each_ref().map(Vec::as_slice), i.into())? != i {
+                return None;
             }
         }
-        return 0i64;
+        if n > 0 {
+            grid.select(focus.clamp(0, n - 1));
+        }
+        std::mem::drop(redraw);
+        unsafe {
+            self.update(window, grid);
+        }
+        Some(())
     }
-    if msg != 273u32 {
-        return 0i64;
+
+    fn move_item(&mut self, cmd: i32) -> Option<i32> {
+        let k = self.index;
+        if !self
+            .buttons()
+            .get(usize::try_from(cmd.checked_sub(12)?).ok()?)
+            .copied()?
+        {
+            return None;
+        }
+        match cmd {
+            14 => {
+                let n = self.items.view().count();
+                let item = self.items.view().at(k).duplicate()?;
+                self.items.edit().append_owned(item).then_some(n)
+            }
+            16 => {
+                self.items.edit().take_slot(k)?;
+                Some((k - 1).max(0))
+            }
+            17 | 18 => {
+                let dest = if cmd == 17 { k - 1 } else { k + 1 };
+                self.items.edit().swap_slots(k, dest).then_some(dest)
+            }
+            _ => None,
+        }
     }
-    let cmd: i32 = ((wp & 65535u64) as u16) as i32;
-    if cmd == 1 || cmd == 2 {
-        EndDialog(h, ((cmd == 1) as i32) as i64);
-        return 1i64;
+
+    unsafe fn course(&self, window: DialogWindow, add: bool) -> Option<json::Owned> {
+        if !window.is_live() {
+            return None;
+        }
+        if self.covering {
+            // The catalog and document may change during the chooser.
+            let rows = unsafe { PlanRef::from_raw(scene_library().data) }
+                .field(c"trim")
+                .field(c"coverings")
+                .duplicate()?;
+            let choices = ChoicePrompt::read(
+                wide_str!("Wall Coverings"),
+                rows.view(),
+                0,
+                wide_str!("Use"),
+            );
+            let index = unsafe { choices.show(window.handle) };
+            return rows.view().at(index).field(c"covering").duplicate();
+        }
+        let item = self.items.view().at(self.index);
+        let key = (!add).then(|| item.text(c"profile").to_owned());
+        let choice = unsafe { pick_profile(window.handle, key) }?;
+        let profile = choice.view();
+        let size = profile.num(c"size");
+        if add {
+            let kind = MoldingKind::named(profile.text(c"kind"));
+            let offset = if kind == MoldingKind::Chair && !self.path {
+                self.chair_height
+            } else {
+                0.
+            };
+            Some(kind.item(profile, size, offset))
+        } else {
+            let mut next = item.duplicate()?;
+            next.edit().set_text(c"profile", profile.id());
+            next.edit().set_number(c"height", size);
+            next.edit().unset(c"width");
+            Some(next)
+        }
     }
-    trim_action(d, cmd);
-    return 1i64;
+
+    unsafe fn action(&mut self, window: DialogWindow, grid: ReportList, cmd: i32) -> Option<()> {
+        if !(12..=18).contains(&cmd)
+            || !self.buttons()[(cmd - 12) as usize]
+            || !window.child_enabled(cmd)
+        {
+            return None;
+        }
+        let k = self.index;
+        let next = match cmd {
+            12 => {
+                let new = unsafe { self.course(window, true) }?;
+                let n = self.items.view().count();
+                self.items.edit().append_owned(new).then_some(n)?
+            }
+            13 | 15 => {
+                let replacement = if cmd == 13 {
+                    let edit = CourseEdit::new(
+                        self.items.view(),
+                        k,
+                        self.covering,
+                        self.path,
+                        self.chair_height,
+                    )?;
+                    unsafe { edit.run(window.handle) }?
+                } else {
+                    unsafe { self.course(window, false) }?
+                };
+                self.items.edit().exchange(k, replacement)?;
+                k
+            }
+            _ => self.move_item(cmd)?,
+        };
+        if grid.live() && unsafe { self.reload(window, grid, next) }.is_none() {
+            window.end(false);
+        }
+        Some(())
+    }
+
+    unsafe fn message(&mut self, window: DialogWindow, msg: u32, wp: u64, lp: i64) -> i64 {
+        if !matches!(msg, 5 | 36 | 43 | 78 | 272 | 273) {
+            return 0;
+        }
+        if msg == 43 && wp == 19 {
+            // SAFETY: the dialog owns this static control and Windows
+            // supplies a writable DC only during the WM_DRAWITEM message.
+            let Some(di) = (unsafe { window.draw_item(wp, lp) }) else {
+                return 0;
+            };
+            let items = self.items.view();
+            unsafe {
+                profile_shape(
+                    di.hDC,
+                    di.rcItem,
+                    items,
+                    self.index,
+                    items.at(self.index),
+                    self.covering,
+                );
+            }
+            return 1;
+        }
+        if msg == 273 && matches!(wp as u16, 1 | 2) {
+            window.end(wp as u16 == 1);
+            return 1;
+        }
+        // SAFETY: the list view is fixed by dialog resource 226.
+        let Some(grid) = (unsafe { ReportList::attach(window, 10) }) else {
+            if msg == 272 {
+                window.end(false);
+            }
+            return 0;
+        };
+        if msg == 272 {
+            static anchors: [DialogAnchor; 13] = [
+                DialogAnchor {
+                    id: 10,
+                    flags: GROW_X | GROW_Y,
+                },
+                DialogAnchor {
+                    id: 12,
+                    flags: MOVE_X,
+                },
+                DialogAnchor {
+                    id: 13,
+                    flags: MOVE_X,
+                },
+                DialogAnchor {
+                    id: 14,
+                    flags: MOVE_X,
+                },
+                DialogAnchor {
+                    id: 15,
+                    flags: MOVE_X,
+                },
+                DialogAnchor {
+                    id: 16,
+                    flags: MOVE_X,
+                },
+                DialogAnchor {
+                    id: 17,
+                    flags: MOVE_X,
+                },
+                DialogAnchor {
+                    id: 18,
+                    flags: MOVE_X,
+                },
+                DialogAnchor {
+                    id: 19,
+                    flags: MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 20,
+                    flags: GROW_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 21,
+                    flags: GROW_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 1,
+                    flags: MOVE_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 2,
+                    flags: MOVE_X | MOVE_Y,
+                },
+            ];
+            if self.covering {
+                window.title(wide_str!("Wall Coverings"));
+            }
+            if !window.is_live() {
+                return 0;
+            }
+            self.layout = unsafe { dialog_layout(window.handle, &anchors) };
+            grid.configure();
+            self.columns(grid);
+            if unsafe { self.reload(window, grid, 0) }.is_none() {
+                window.end(false);
+            } else {
+                grid.focus();
+            }
+            return 0;
+        }
+        if unsafe { resize_dialog(window.handle, self.layout, msg, wp, lp) } {
+            if msg == 5 {
+                self.columns(grid);
+            }
+            return 1;
+        }
+        let cmd = match msg {
+            78 => match unsafe { grid.event(wp, lp) } {
+                Some(ReportEvent::Changed) => {
+                    unsafe {
+                        self.update(window, grid);
+                    }
+                    return 0;
+                }
+                Some(ReportEvent::Click {
+                    row, twice: true, ..
+                }) if row >= 0 && row == self.index => 13,
+                Some(ReportEvent::Key(46)) => 16,
+                Some(ReportEvent::Key(45)) => 12,
+                _ => return 0,
+            },
+            273 => i32::from(wp as u16),
+            _ => return 0,
+        };
+        let _ = unsafe { self.action(window, grid, cmd) };
+        i64::from(msg == 273)
+    }
 }
 
-unsafe fn trim_list(owner: *mut c_void, list: *mut Json, covering: bool, path: bool) -> bool {
-    if list.is_null() || (*list).kind != ARRAY {
-        return false;
+/// # Safety
+/// Use a live modal owner on the editor thread. A detached list is moved
+/// into the form. Only an accepted edit to the original drawing returns it.
+pub(crate) unsafe fn edit_trim_items(
+    owner: *mut c_void,
+    items: json::Owned,
+    covering: bool,
+    path: bool,
+) -> Option<json::Owned> {
+    if items.view().kind() != ARRAY {
+        return None;
     }
-    let mut d: TrimEditor = TrimEditor {
-        items: copy(list),
-        covering: covering,
-        path: path,
-        ..Default::default()
+    let mark = DrawingMark::capture()?;
+    let view = ViewMark::capture();
+    let chair_height = unsafe { PlanRef::from_raw(plan()) }
+        .settings()
+        .field(c"moldings")
+        .number(c"chairRailHeight", 34.);
+    let state = TrimEditor {
+        layout: DialogLayout::default(),
+        items,
+        index: -1,
+        covering,
+        path,
+        chair_height,
     };
-    let ok: bool = native_dialog(
-        app().instance.get(),
-        (226u16 as u64) as *mut u16,
-        owner,
-        trim_dialog,
-        &raw mut d as i64,
-    ) == 1i64;
-    if ok {
-        let temp: Json = *list;
-        (*list) = *d.items;
-        (*d.items) = temp;
-    }
-    drop(d.items);
-    return ok;
+    let (result, state) = unsafe { run_form(owner, 226, state, TrimEditor::message) };
+    (result == 1 && mark.current() && view.current()).then_some(state.items)
 }
 
+/// # Safety
+/// The caller must own a private list that stays allocated and exclusively
+/// available for this synchronous call, including nested modal callbacks.
 #[no_mangle]
 pub unsafe extern "C" fn edit_molding_list(list: *mut Json, covering: bool) -> bool {
-    return trim_list(app().main.get(), list, covering, false);
+    if !editor_available() {
+        return false;
+    }
+    let Some(items) = unsafe { PlanRef::from_raw(list) }.duplicate() else {
+        return false;
+    };
+    let Some(result) = (unsafe { edit_trim_items(app().main.get(), items, covering, false) })
+    else {
+        return false;
+    };
+    unsafe { PlanEdit::from_raw(list) }.replace_contents(result)
 }
 
 unsafe fn selected_room() -> i32 {
@@ -4153,21 +4088,18 @@ unsafe extern "C" fn path_edited(h: *mut c_void, edits: *mut Json, context: *mut
     let draft: *mut Json = (*p).draft;
     if flag(edits, c"_profiles".as_ptr().cast_mut()) {
         unset(edits, c"_profiles".as_ptr().cast_mut());
-        let mut items: *mut Json = copy(get(
-            if !get(edits, c"items".as_ptr().cast_mut()).is_null() {
-                edits
-            } else {
-                draft
-            },
-            c"items".as_ptr().cast_mut(),
-        ));
-        if items.is_null() {
-            items = node(ARRAY);
-        }
-        if trim_list(h, items, false, true) {
-            put(edits, c"items".as_ptr().cast_mut(), items);
+        let changes = PlanRef::from_raw(edits);
+        let current = if changes.has(c"items") {
+            changes
         } else {
-            drop(items);
+            PlanRef::from_raw(draft)
+        };
+        let items = current
+            .field(c"items")
+            .duplicate()
+            .unwrap_or_else(json::Owned::empty_array);
+        if let Some(items) = edit_trim_items(h, items, false, true) {
+            PlanEdit::from_raw(edits).replace(c"items", items);
         }
     }
     if flag(edits, c"_edges".as_ptr().cast_mut()) {
@@ -5196,6 +5128,38 @@ pub unsafe extern "C" fn molding_command(cmd: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trim_moves_check_both_rows_and_keep_copies_independent() {
+        let mut editor = TrimEditor {
+            layout: DialogLayout::default(),
+            items: json::Owned::from_bytes(br#"[{"height":5},{"height":9}]"#).unwrap(),
+            index: 0,
+            covering: false,
+            path: false,
+            chair_height: 34.,
+        };
+        assert_eq!(editor.move_item(17), None);
+        assert_eq!(editor.move_item(18), Some(1));
+        assert_eq!(editor.items.view().at(0).num(c"height"), 9.);
+        editor.index = 1;
+        assert_eq!(editor.move_item(18), None);
+        assert_eq!(editor.move_item(14), Some(2));
+        editor.items.edit().at(1).set_number(c"height", 11.);
+        assert_eq!(editor.items.view().at(2).num(c"height"), 5.);
+        assert_eq!(editor.move_item(16), Some(0));
+        assert_eq!(editor.items.view().at(1).num(c"height"), 5.);
+        for i in 2..128 {
+            assert_eq!(editor.move_item(14), Some(i));
+        }
+        assert_eq!(editor.move_item(14), None);
+        assert!(!editor.buttons()[0]);
+        editor.index = i32::MAX;
+        for cmd in [i32::MIN, 14, 16, 17, 18, i32::MAX] {
+            assert_eq!(editor.move_item(cmd), None);
+        }
+        assert_eq!(editor.items.view().count(), 128);
+    }
 
     #[test]
     fn course_edits_keep_snapshots_and_distinguish_a_path_from_a_room() {

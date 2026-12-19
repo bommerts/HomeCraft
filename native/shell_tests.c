@@ -4678,6 +4678,10 @@ static int custom_cover(HWND h) {
     dialog_press(h, 14);
     dialog_press(h, 13);
     CHECK(grid_row(h, L"Covering", L"Stone band") == 1);
+    wchar_t detail[1024], count_text[96];
+    CHECK(GetDlgItemTextW(h, 20, detail, COUNT(detail)) && wcsstr(detail, L"Stone band\r\nBottom above floor    ") == detail &&
+          wcsstr(detail, L"\r\nGap below ceiling    ") && wcsstr(detail, L"\r\nThickness    "));
+    CHECK(GetDlgItemTextW(h, 21, count_text, COUNT(count_text)) && !wcscmp(count_text, L"2 wall coverings"));
     paint_control(h, 19);
     return IDOK;
 }

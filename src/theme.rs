@@ -1957,6 +1957,23 @@ impl ReportList<'_> {
 }
 
 impl DialogWindow<'_> {
+    /// # Safety
+    /// Use only for a WM_DRAWITEM notification from a control in this
+    /// dialog. The DC and control handles expire when the callback returns.
+    pub(crate) unsafe fn draw_item(self, wp: u64, lp: i64) -> Option<tagDRAWITEMSTRUCT> {
+        let id = i32::try_from(wp).ok()?;
+        if id <= 0 || lp == 0 || !self.is_live() {
+            return None;
+        }
+        // SAFETY: the owner receives DRAWITEMSTRUCT by pointer, not by value.
+        let info = unsafe { (lp as *const tagDRAWITEMSTRUCT).read_unaligned() };
+        if info.CtlID != id as u32 || info.hDC.is_null() || info.hwndItem.is_null() {
+            return None;
+        }
+        let child = unsafe { GetDlgItem(self.handle, id) };
+        (self.is_live() && child == info.hwndItem).then_some(info)
+    }
+
     pub(crate) fn invalidate_child(self, id: i32) {
         if !self.is_live() {
             return;
