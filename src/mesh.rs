@@ -2761,17 +2761,6 @@ fn filename_start(path: &[u16]) -> usize {
         .map_or(0, |i| i + 1)
 }
 
-/// Borrows a NUL terminated wide string, without its terminator.
-unsafe fn wide_units<'a>(path: *mut u16) -> &'a [u16] {
-    // SAFETY: the caller passes a readable, NUL terminated wide string that
-    // is not written while the slice is in use.
-    unsafe { std::slice::from_raw_parts(path, wcslen(path)) }
-}
-
-unsafe fn filename_part(path: *mut u16) -> *mut u16 {
-    return path.add(filename_start(wide_units(path)));
-}
-
 /// Where the ".obj" extension starts, when the path can take a ".mtl" twin.
 fn companion_split(path: &[u16]) -> Option<usize> {
     const OBJ: [u16; 4] = [46, 111, 98, 106];
@@ -2797,110 +2786,55 @@ fn companion_units(path: &[u16]) -> Option<Vec<u16>> {
     Some(name)
 }
 
-unsafe fn companion_name(out: *mut u16, path: *mut u16) -> bool {
-    let Some(name) = companion_units(wide_units(path)) else {
+/// Convert the last component exactly once. Keep the original byte
+/// limit and ASCII replacement used for names inside the archive.
+fn archive_stem(path: &DrawingPath) -> std::ffi::CString {
+    let leaf = path_leaf(path.units());
+    let stem = &leaf[..leaf
+        .iter()
+        .rposition(|&unit| unit == 46)
+        .unwrap_or(leaf.len())];
+    let text = String::from_utf16_lossy(stem);
+    if text.is_empty() || text.len() > 240 {
+        return c"House".to_owned();
+    }
+    let mut token = [0i8; 241];
+    for (slot, value) in token.iter_mut().zip(text.bytes()) {
+        *slot = value as i8;
+    }
+    safe_token(&mut token);
+    fixed_cstr(&token).to_owned()
+}
+
+/// # Safety
+/// Both writers borrow this live model and its catalog synchronously.
+unsafe fn obj_pair(obj: StagedFile<'_>, material: &DrawingPath, m: &mut Model) -> bool {
+    let name = String::from_utf16_lossy(path_leaf(material.units()));
+    if name.len() >= 1024 {
+        return false;
+    }
+    let Ok(leaf) = std::ffi::CString::new(name) else {
         return false;
     };
-    // SAFETY: callers pass a 32768 unit path buffer and the name is at most
-    // 32731 units. The source slice is no longer borrowed here.
-    unsafe { std::ptr::copy(name.as_ptr(), out, name.len()) };
-    return true;
+    let Some(mtl) = StagedFile::create(material) else {
+        return false;
+    };
+    // SAFETY: the owned filename and both distinct binary streams are
+    // live for the complete OBJ and MTL export.
+    if !unsafe { export_obj(obj.stream(), mtl.stream(), m, leaf.as_ptr().cast_mut()) } {
+        return false;
+    }
+    obj.finish_pair(mtl, m.options.flag(c"replaceMaterial"))
 }
 
-/* Publish the two Wavefront files together. If installing the second file
-fails, put the previous material file back before returning the error. */
-
-unsafe fn obj_pair(obj: *mut c_void, tmp: *mut u16, path: *mut u16, m: &mut Model) -> bool {
-    // Three zero filled path buffers in one block: the material file, its
-    // staged copy and the backup of the file it replaces.
-    const UNITS: usize = 32768;
-    let mut paths: Vec<u16> = vec![0u16; 3 * UNITS];
-    let (name, rest) = paths.split_at_mut(UNITS);
-    let (stage, previous) = rest.split_at_mut(UNITS);
-    let name: *mut u16 = name.as_mut_ptr();
-    let stage: *mut u16 = stage.as_mut_ptr();
-    let previous: *mut u16 = previous.as_mut_ptr();
-    let mut leaf: [i8; 1024] = [0; 1024];
-    let mut ok: bool = ((companion_name(name, path) as i32) != 0
-        && WideCharToMultiByte(
-            65001u32,
-            0u32,
-            filename_part(name),
-            -1i32,
-            &raw mut leaf as *mut i8,
-            (size_of::<[i8; 1024]>() as i32),
-            null_mut::<i8>(),
-            null_mut::<i32>(),
-        ) > 0);
-    let mtl: *mut c_void = (if (ok as i32) != 0 {
-        saving(name, stage)
-    } else {
-        null_mut::<c_void>()
-    });
-    let created: bool = mtl != null_mut::<c_void>();
-    if !mtl.is_null() {
-        ok = close_output(mtl, export_obj(obj, mtl, m, &raw mut leaf as *mut i8));
-    } else {
-        ok = false;
-    }
-    ok = close_output(obj, ok);
-    let mut backed: bool = false;
-    let mut installed: bool = false;
-    if (ok as i32) != 0
-        && m.options.flag(c"replaceMaterial")
-        && GetFileAttributesW(name) != (-1i32 as u32)
-    {
-        wcscpy(previous, stage);
-        wcscpy(wcsrchr(previous, 46u16), wide_ptr!(".old"));
-        ok = (GetFileAttributesW(name) & (((16 | 1) | 1024) as u32)) == 0
-            && MoveFileExW(name, previous, 8u32) != 0;
-        backed = ok;
-    }
-    if ok {
-        installed = MoveFileExW(stage, name, 8u32) != 0;
-    }
-    ok = (installed as i32) != 0 && MoveFileExW(tmp, path, (8 | 1) as u32) != 0;
-    if !ok {
-        if installed {
-            DeleteFileW(name);
-        } else if created {
-            DeleteFileW(stage);
-        }
-        if backed {
-            MoveFileExW(previous, name, 8u32);
-        }
-        DeleteFileW(tmp);
-    } else if backed {
-        DeleteFileW(previous);
-    }
-
-    return ok;
-}
-
-unsafe fn write_scene(f: *mut c_void, m: &mut Model, path: *mut u16) -> bool {
-    if (archive_model(m.options) as i32) != 0 || m.cmd == USDZ_FILE {
-        let base: *mut u16 = filename_part(path);
-        let ext: *mut u16 = wcsrchr(base, 46u16);
-        let mut name: [i8; 256] = [0; 256];
-        let n: i32 = WideCharToMultiByte(
-            65001u32,
-            0u32,
-            base,
-            if !ext.is_null() {
-                (ext.offset_from(base) as i32)
-            } else {
-                (wcslen(base) as i32)
-            },
-            &raw mut name as *mut i8,
-            240,
-            null_mut::<i8>(),
-            null_mut::<i32>(),
-        );
-        name[n as usize] = 0 as i8;
-        safe_token(&mut name);
-        let stem = if n == 0 { c"House" } else { fixed_cstr(&name) };
+/// # Safety
+/// The caller owns the output stream and grants access to this model's
+/// geometry and materials through the synchronous format writer.
+unsafe fn write_scene(f: *mut c_void, m: &mut Model, path: &DrawingPath) -> bool {
+    if archive_model(m.options) || m.cmd == USDZ_FILE {
+        let stem = archive_stem(path);
         // SAFETY: this export has exclusive access to the output and scene.
-        return unsafe { NativeOutput::with(f, |out| zip_model(out, m, stem).is_some()) }
+        return unsafe { NativeOutput::with(f, |out| zip_model(out, m, &stem).is_some()) }
             == Some(true);
     }
     if m.cmd == GLB_FILE || m.cmd == GLTF_FILE {
@@ -2953,32 +2887,27 @@ pub(crate) unsafe fn export_scene_file(filename: &DrawingPath, options: PlanRef)
 /// # Safety
 /// Model owns the current scene, and the host keeps its library live.
 unsafe fn save_scene(filename: &DrawingPath, m: &mut Model) -> bool {
-    let path = filename.as_ptr();
-    let mut out = FileOutput::default();
-    let f = begin_output(&mut out, path);
-    if f.is_null() {
+    let Some(output) = StagedFile::create(filename) else {
+        return false;
+    };
+    m.work = Work::new();
+    if m.work.is_none() || !m.store.open() {
         return false;
     }
-    m.work = Work::new();
-    if m.work.is_some() && m.store.open() {
-        build_model(m);
-    } else {
-        m.fail = true;
+    // SAFETY: the caller exclusively lends the scene and library.
+    unsafe { build_model(m) };
+    if m.fail {
+        return false;
     }
-    let ok: bool;
-    let ext: *mut u16 = wcsrchr(filename_part(path), 46u16);
-    if !m.fail
-        && m.cmd == OBJ_FILE
-        && !archive_model(m.options)
-        && !ext.is_null()
-        && _wcsicmp(ext, wide_ptr!(".obj")) == 0
-    {
-        ok = obj_pair(f, out.temp, path, m);
-        free(out.temp as *mut c_void);
-    } else {
-        ok = end_output(&raw mut out, !m.fail && write_scene(f, m, path));
+    if m.cmd == OBJ_FILE && !archive_model(m.options) && filename.has_extension(".obj") {
+        let Some(material) = companion_path(filename) else {
+            return false;
+        };
+        return unsafe { obj_pair(output, &material, m) };
     }
-    return ok;
+    // SAFETY: the staged file owns its stream until the writer returns.
+    let written = unsafe { write_scene(output.stream(), m, filename) };
+    output.finish(written)
 }
 
 struct ModelDialog {
@@ -3321,6 +3250,16 @@ mod tests {
         options.edit().set_flag(c"roof", false);
         assert_eq!(geometry_mask(options.view()), 27);
         assert!(model_defaults(-7).is_none());
+    }
+
+    #[test]
+    fn archive_names_preserve_ascii_and_replace_each_unsupported_utf8_byte() {
+        let name = |path: &str| archive_stem(&DrawingPath::new(&wide(path)).unwrap());
+        assert_eq!(name(r"C:\Jobs\Oak level.1.zip").as_c_str(), c"Oak_level.1");
+        assert_eq!(name("Café.zip").as_c_str(), c"Caf__");
+        assert_eq!(name(".zip").as_c_str(), c"House");
+        assert_eq!(name(&"z".repeat(241)).as_c_str(), c"House");
+        assert_eq!(name(&"z".repeat(240)).as_bytes().len(), 240);
     }
 
     #[test]

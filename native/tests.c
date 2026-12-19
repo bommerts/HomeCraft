@@ -22881,6 +22881,19 @@ static void test_model_files(void) {
     setbool(o, "replaceMaterial", true);
     CHECK(!save_model(obj, o));
     CHECK(CloseHandle(held) && starts_with(obj, "old model") && starts_with(mtl, "old material"));
+    // A previous backup or an unfinished export is not our file to replace.
+    wchar_t pending[32768], backup[32768];
+    CHECK(saving_name(mtl, pending));
+    wcscpy(backup, pending);
+    wcscpy(wcsrchr(backup, L'.'), L".old");
+    CHECK(save_bytes(backup, "keep backup"));
+    CHECK(!save_model(obj, o) && starts_with(backup, "keep backup"));
+    CHECK(starts_with(obj, "old model") && starts_with(mtl, "old material"));
+    CHECK(GetFileAttributesW(pending) == INVALID_FILE_ATTRIBUTES && DeleteFileW(backup));
+    CHECK(save_bytes(pending, "keep stage"));
+    CHECK(!save_model(obj, o) && starts_with(pending, "keep stage"));
+    CHECK(starts_with(obj, "old model") && starts_with(mtl, "old material"));
+    CHECK(DeleteFileW(pending));
     CHECK(save_model(obj, o) && starts_with(obj, "# Open Architect, m, Y up\nmtllib ") &&
           starts_with(mtl, "newmtl mat0"));
     CHECK(DeleteFileW(obj) && DeleteFileW(mtl));

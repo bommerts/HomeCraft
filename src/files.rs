@@ -755,28 +755,156 @@ pub(crate) fn staged_path(path: &DrawingPath) -> Option<DrawingPath> {
     DrawingPath::new(&temp)
 }
 
-/// A CRT file being written alongside an existing drawing or export.
-/// Only finish(true) can publish it. Dropping cancels incomplete output.
+/// A file created exclusively beside its destination. Only the creator
+/// removes its temporary file. A moved stage no longer owns the old name.
+struct FileStage<'a> {
+    target: &'a DrawingPath,
+    path: DrawingPath,
+    pending: bool,
+}
+
+fn install_file(from: &DrawingPath, to: &DrawingPath, replace: bool) -> bool {
+    const WRITE_THROUGH: u32 = 8;
+    const REPLACE: u32 = 1;
+    let flags = WRITE_THROUGH | if replace { REPLACE } else { 0 };
+    // SAFETY: both names are owned, terminated, and read synchronously.
+    unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) != 0 }
+}
+
+fn discard_file(path: &DrawingPath) {
+    // SAFETY: our file's terminated name stays live through deletion.
+    unsafe {
+        DeleteFileW(path.as_ptr());
+    }
+}
+
+impl FileStage<'_> {
+    fn install(mut self, replace: bool) -> bool {
+        if !install_file(&self.path, self.target, replace) {
+            return false;
+        }
+        self.pending = false;
+        true
+    }
+
+    fn backup_path(&self) -> Option<DrawingPath> {
+        let units = self.path.units();
+        let stem = units.strip_suffix(&[46, 116, 109, 112])?;
+        let name: Vec<_> = stem.iter().copied().chain(".old".encode_utf16()).collect();
+        DrawingPath::new(&name)
+    }
+}
+
+impl Drop for FileStage<'_> {
+    fn drop(&mut self) {
+        if self.pending {
+            discard_file(&self.path);
+        }
+    }
+}
+
+/// A companion must go in first. Preserve any existing material file
+/// until its model has been installed, including on early returns.
+struct Companion<'a> {
+    target: &'a DrawingPath,
+    previous: Option<DrawingPath>,
+    installed: bool,
+}
+
+impl<'a> Companion<'a> {
+    fn prepare(stage: &FileStage<'a>, replace: bool) -> Option<Self> {
+        let target = stage.target;
+        let previous = if replace && target.exists() {
+            let backup = stage.backup_path()?;
+            const DIRECTORY_OR_READONLY_OR_REPARSE: u32 = 16 | 1 | 1024;
+            // SAFETY: GetFileAttributesW reads the owned name only.
+            let flags = unsafe { GetFileAttributesW(target.as_ptr()) };
+            if flags & DIRECTORY_OR_READONLY_OR_REPARSE != 0
+                || !install_file(target, &backup, false)
+            {
+                return None;
+            }
+            Some(backup)
+        } else {
+            None
+        };
+        Some(Self {
+            target,
+            previous,
+            installed: false,
+        })
+    }
+
+    fn commit(mut self) {
+        self.installed = false;
+        if let Some(previous) = self.previous.take() {
+            discard_file(&previous);
+        }
+    }
+}
+
+impl Drop for Companion<'_> {
+    fn drop(&mut self) {
+        if self.installed {
+            discard_file(self.target);
+        }
+        if let Some(previous) = &self.previous {
+            // Never overwrite an unrelated file that appeared during rollback.
+            // If Windows refuses to restore, leave the backup recoverable.
+            install_file(previous, self.target, false);
+        }
+    }
+}
+
+/// This guard closes the stream before the stage can be deleted or moved.
+struct StageWriter(Option<std::ptr::NonNull<c_void>>);
+
+impl StageWriter {
+    fn close(mut self) -> bool {
+        let Some(stream) = self.0.take() else {
+            return false;
+        };
+        // SAFETY: the stream is ours, and this transfers the only close.
+        unsafe { close_output(stream.as_ptr(), true) }
+    }
+}
+
+impl Drop for StageWriter {
+    fn drop(&mut self) {
+        if let Some(stream) = self.0.take() {
+            // SAFETY: an unfinished stream is still owned exclusively here.
+            unsafe {
+                close_output(stream.as_ptr(), false);
+            }
+        }
+    }
+}
+
+/// Field order closes an unfinished stream before dropping its temporary name.
 pub(crate) struct StagedFile<'a> {
-    output: FileOutput,
-    _target: &'a DrawingPath,
+    writer: StageWriter,
+    file: FileStage<'a>,
 }
 
 impl<'a> StagedFile<'a> {
     pub(crate) fn create(target: &'a DrawingPath) -> Option<Self> {
-        let mut output = FileOutput::default();
-        // SAFETY: begin_output borrows the name until end_output and
-        // transfers its temporary path and stream into this guard.
-        let stream = unsafe { begin_output(&mut output, target.as_ptr()) };
-        (!stream.is_null()).then_some(Self {
-            output,
-            _target: target,
+        let path = staged_path(target)?;
+        // SAFETY: a terminated path and mode, with exclusive creation.
+        // A pre-existing stage never comes under this guard's ownership.
+        let stream = std::ptr::NonNull::new(unsafe { _wfopen(path.as_ptr(), wide_ptr!("wbx")) })?;
+        Some(Self {
+            writer: StageWriter(Some(stream)),
+            file: FileStage {
+                target,
+                path,
+                pending: true,
+            },
         })
     }
 
     /// Borrow for a synchronous write. Do not close the stream.
     pub(crate) fn stream(&self) -> *mut c_void {
-        self.output.stream
+        self.writer.0.map_or(null_mut(), std::ptr::NonNull::as_ptr)
     }
 
     pub(crate) fn write_all(self, bytes: &[u8]) -> bool {
@@ -787,26 +915,31 @@ impl<'a> StagedFile<'a> {
     }
 
     pub(crate) fn write_with(self, write: impl FnOnce(&NativeOutput) -> bool) -> bool {
-        // SAFETY: this guard owns the live stream until finish below.
-        // A short input, a failed write or an early exit cancels the stage.
+        // SAFETY: the writer is exclusively borrowed until the closure returns.
         let written = unsafe { NativeOutput::with(self.stream(), |out| write(out) && out.ok()) };
         self.finish(written == Some(true))
     }
 
-    pub(crate) fn finish(mut self, written: bool) -> bool {
-        // SAFETY: end_output consumes the stream and clears the record.
-        unsafe { end_output(&mut self.output, written) }
+    pub(crate) fn finish(self, written: bool) -> bool {
+        written && self.writer.close() && self.file.install(true)
     }
-}
 
-impl Drop for StagedFile<'_> {
-    fn drop(&mut self) {
-        if !self.output.stream.is_null() {
-            // SAFETY: this guard still owns the unfinished stream.
-            unsafe {
-                end_output(&mut self.output, false);
-            }
+    pub(crate) fn finish_pair(self, other: StagedFile<'_>, replace_other: bool) -> bool {
+        if !other.writer.close() || !self.writer.close() {
+            return false;
         }
+        let Some(mut companion) = Companion::prepare(&other.file, replace_other) else {
+            return false;
+        };
+        if !other.file.install(false) {
+            return false;
+        }
+        companion.installed = true;
+        if !self.file.install(true) {
+            return false;
+        }
+        companion.commit();
+        true
     }
 }
 
