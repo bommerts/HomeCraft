@@ -2964,6 +2964,38 @@ enum LightOperation {
     Limit(u32),
 }
 
+// Native controls can change an active set's on and brightness maps
+// between commands. Keep its identity, selection and other fields separate
+// from those live values. Never follow a saved address after a callback.
+#[derive(PartialEq, Eq)]
+struct SetLayout {
+    active: u64,
+    rows: Vec<(*const Json, u64)>,
+}
+impl SetLayout {
+    fn read(plan: PlanRef<'_>) -> Self {
+        let active = plan
+            .settings()
+            .field(c"electrical")
+            .field(c"lightSet")
+            .stamp(0);
+        let rows = plan
+            .field(c"lightSets")
+            .children()
+            .map(|set| {
+                let meta = set
+                    .children()
+                    .filter(|field| {
+                        !matches!(field.key().map(CStr::to_bytes), Some(b"on" | b"brightness"))
+                    })
+                    .fold(0, |stamp, field| field.stamp(stamp));
+                (set.as_ptr(), meta)
+            })
+            .collect();
+        Self { active, rows }
+    }
+}
+
 // Back up only what Adjust Lights can change. Rendering continues to
 // use the live plan. Each successful edit updates the expected stamps.
 struct LightEdit {
@@ -2973,6 +3005,7 @@ struct LightEdit {
     active: Option<json::Owned>,
     had_electrical: bool,
     expected_sets: u64,
+    set_layout: SetLayout,
     preferences: Option<json::Owned>,
     prefs_root: *const Json,
     expected_prefs: u64,
@@ -2999,6 +3032,7 @@ impl LightEdit {
             active: electrical.field(c"lightSet").duplicate(),
             had_electrical: !electrical.is_null(),
             expected_sets: set_stamp(plan),
+            set_layout: SetLayout::read(plan),
             preferences: lighting.duplicate(),
             prefs_root: prefs.as_ptr(),
             expected_prefs: lighting.stamp(0),
@@ -3008,10 +3042,20 @@ impl LightEdit {
             prefs_changed: false,
         }
     }
+    fn accept_live_values(&mut self, plan: PlanRef<'_>) {
+        if !self.drawing.matches(plan) {
+            return;
+        }
+        let stamp = set_stamp(plan);
+        if self.expected_sets != stamp && self.set_layout == SetLayout::read(plan) {
+            self.expected_sets = stamp;
+        }
+    }
     fn valid_plan(&self, plan: PlanRef<'_>) -> bool {
         let objects = plan.field(c"objects");
         self.drawing.matches(plan)
             && self.expected_sets == set_stamp(plan)
+            && self.set_layout == SetLayout::read(plan)
             && self.rows.iter().all(|r| r.target.matches(objects))
     }
     fn valid_prefs(&self, prefs: PlanRef<'_>, mode: i32) -> bool {
@@ -3135,6 +3179,7 @@ impl LightEdit {
         } else {
             self.dirty = true;
             self.expected_sets = set_stamp(plan.view());
+            self.set_layout = SetLayout::read(plan.view());
             let objects = plan.view().field(c"objects");
             for r in &mut self.rows {
                 r.target.stamp = objects.at(r.target.index).stamp(0);
@@ -3158,7 +3203,9 @@ impl LightEdit {
                 );
             }
         }
-        if self.expected_sets == set_stamp(plan.view()) {
+        if self.expected_sets == set_stamp(plan.view())
+            && self.set_layout == SetLayout::read(plan.view())
+        {
             restore_field(plan.reborrow(), c"lightSets", self.sets.take());
             let mut settings = plan.field(c"settings");
             restore_field(
@@ -3761,6 +3808,13 @@ impl LightTable {
             return i64::from(msg == 273);
         }
         let _busy = TemporaryCell::new(&self.dispatching, true);
+        if matches!(msg, 273 | 78) && self.editing.borrow().is_none() {
+            // Read live native values at the start of a fresh action. Any
+            // change during a prompt must still invalidate its result.
+            self.changes
+                .borrow_mut()
+                .accept_live_values(unsafe { PlanRef::from_raw(plan()) });
+        }
         let Some(list) = (unsafe { ReportList::attach(window, 20) }) else {
             if msg == 272 {
                 window.end(false)
@@ -4381,5 +4435,53 @@ fn changed_document_or_preferences_invalidates_late_lighting_results() {
         prefs.edit().field(c"lighting").set_number(c"maxLights", 7.);
         assert_eq!(edit.restore_prefs(prefs.edit(), 0), 0);
         assert_eq!(prefs.view().field(c"lighting").num(c"maxLights"), 7.);
+    })
+}
+
+#[test]
+fn light_sets_accept_native_value_edits_between_commands_only() {
+    with_test_editor(|| {
+        let mut drawing=json::Owned::from_bytes(br#"{"settings":{"electrical":{"lightSet":"one"}},
+            "lightSets":[{"id":"one","name":"A","on":{},"brightness":{}},{"id":"two","name":"B"}]}"#).unwrap();
+        let editor = app();
+        let doc = Document {
+            plan: drawing.as_mut_ptr(),
+            ..editor.doc.get()
+        };
+        let _restore = TemporaryCell::new(&editor.doc, doc);
+        let mut state = LightEdit::read(
+            DrawingMark::capture().unwrap(),
+            PlanRef::empty(),
+            drawing.view(),
+            PlanRef::empty(),
+            0,
+        );
+        drawing
+            .edit()
+            .field(c"lightSets")
+            .at(0)
+            .field(c"brightness")
+            .set_number(c"a", 63.);
+        assert!(!state.valid_plan(drawing.view()));
+        state.accept_live_values(drawing.view());
+        assert!(state.valid_plan(drawing.view()));
+        select_set(drawing.edit(), Some(1));
+        state.accept_live_values(drawing.view());
+        assert!(!state.valid_plan(drawing.view()));
+        select_set(drawing.edit(), Some(0));
+        let mut copy = drawing
+            .view()
+            .field(c"lightSets")
+            .at(0)
+            .duplicate()
+            .unwrap();
+        copy.edit().field(c"on").set_flag(c"a", true);
+        drawing
+            .edit()
+            .field(c"lightSets")
+            .exchange(0, copy)
+            .unwrap();
+        state.accept_live_values(drawing.view());
+        assert!(!state.valid_plan(drawing.view()));
     })
 }
