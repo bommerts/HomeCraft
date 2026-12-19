@@ -1106,9 +1106,9 @@ fn premultiply(pixels: &mut [[u8; 4]]) {
     }
 }
 
-unsafe fn picture_tile(picture: *mut Json, u: V, axis: V, mono: bool) -> Option<Rc<PictureTile>> {
+fn picture_tile(picture: PlanRef<'_>, u: V, axis: V, mono: bool) -> Option<Rc<PictureTile>> {
     let key = TileKey {
-        hash: json_stamp(0, get(picture, c"dataUrl".as_ptr().cast_mut())),
+        hash: picture.field(c"dataUrl").stamp(0),
         u,
         axis,
         mono,
@@ -1120,7 +1120,7 @@ unsafe fn picture_tile(picture: *mut Json, u: V, axis: V, mono: bool) -> Option<
     }) {
         return Some(found);
     }
-    let Some(mut decoded) = decode_asset(PlanRef::from_raw(picture), 2048) else {
+    let Some(mut decoded) = decode_asset(picture, 2048) else {
         cache_tile(PictureTile {
             key,
             width: 0,
@@ -1132,12 +1132,12 @@ unsafe fn picture_tile(picture: *mut Json, u: V, axis: V, mono: bool) -> Option<
     let (w, h) = (decoded.width as usize, decoded.height as usize);
     let (tw, th) = key.dimensions(w, h);
     TILES.with_borrow_mut(|tiles| reserve_tile(tiles, tw * th * 4));
-    let mut surface = MemorySurface::dib(tw as i32, -(th as i32))?;
     let pixels = decoded.colors();
     premultiply(pixels);
     let image = Picture { pixels, w, h };
-    // The new DIB is private until rendering finishes and it enters the cache.
-    image.render(key, tw, th, surface.pixels_mut()?);
+    let surface = MemorySurface::initialized(tw as i32, -(th as i32), |dst| {
+        image.render(key, tw, th, dst)
+    })?;
     Some(cache_tile(PictureTile {
         key,
         width: tw as i32,
@@ -1205,10 +1205,25 @@ mod picture_tests {
     }
 }
 
+/// # Safety
+/// Borrow a valid picture tree and destination DC on the editor thread.
 #[no_mangle]
 pub unsafe extern "C" fn draw_plan_picture(
     dc: *mut c_void,
     picture: *mut Json,
+    a: V,
+    b: V,
+    d: V,
+    mono: bool,
+) -> bool {
+    unsafe { paint_plan_picture(dc, PlanRef::from_raw(picture), a, b, d, mono) }
+}
+
+/// # Safety
+/// The editor thread owns a live destination DC until the draw returns.
+pub(crate) unsafe fn paint_plan_picture(
+    dc: *mut c_void,
+    picture: PlanRef<'_>,
     a: V,
     b: V,
     d: V,
@@ -1236,7 +1251,8 @@ pub unsafe extern "C" fn draw_plan_picture(
     if rect.left == rect.right || rect.top == rect.bottom {
         return true;
     }
-    if GetObjectType(dc) != 12u32 && RectVisible(dc, &raw mut rect) == 0 {
+    // SAFETY: query the live DC while the rectangle remains on the stack.
+    if unsafe { GetObjectType(dc) != 12u32 && RectVisible(dc, &raw mut rect) == 0 } {
         return true;
     }
     let Some(tile) = picture_tile(picture, mul(u, 1. / span), mul(axis, 1. / span), mono) else {
@@ -1246,24 +1262,27 @@ pub unsafe extern "C" fn draw_plan_picture(
         return false;
     };
     let src = surface.dc();
-    AlphaBlend(
-        dc,
-        rect.left,
-        rect.top,
-        rect.right - rect.left,
-        rect.bottom - rect.top,
-        src,
-        0,
-        0,
-        tile.width,
-        tile.height,
-        _BLENDFUNCTION {
-            BlendOp: 0u8,
-            BlendFlags: 0u8,
-            SourceConstantAlpha: 255u8,
-            AlphaFormat: 1u8,
-        },
-    ) != 0
+    // SAFETY: the tile and selected bitmap source stay alive until the blend completes.
+    unsafe {
+        AlphaBlend(
+            dc,
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            src,
+            0,
+            0,
+            tile.width,
+            tile.height,
+            _BLENDFUNCTION {
+                BlendOp: 0u8,
+                BlendFlags: 0u8,
+                SourceConstantAlpha: 255u8,
+                AlphaFormat: 1u8,
+            },
+        ) != 0
+    }
 }
 
 /* Texture coordinates are inches before rotation and repeat. A shared origin

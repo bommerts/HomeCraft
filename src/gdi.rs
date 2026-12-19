@@ -852,6 +852,19 @@ impl MemorySurface {
         )
     }
 
+    /// Populate a new bitmap before exposing its DC to a renderer.
+    pub(crate) fn initialized(
+        width: i32,
+        height: i32,
+        init: impl FnOnce(&mut [u32]),
+    ) -> Option<Self> {
+        let mut surface = Self::dib(width, height)?;
+        // SAFETY: no drawing has been issued and the handle is still private.
+        // Only the pixels are lent to the initializer. The slice cannot escape.
+        init(unsafe { surface.pixels_mut()? });
+        Some(surface)
+    }
+
     /// A negative height selects top-down rows. 32-bit rows have no padding.
     pub(crate) fn dib(width: i32, height: i32) -> Option<Self> {
         let len = dib_pixels(width, height)?;

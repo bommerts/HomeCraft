@@ -1572,30 +1572,38 @@ unsafe fn detail_symbol(
     }
 }
 
+/// # Safety
+/// The editor owns the drawing and lends a live layout, item and sheet DC.
 unsafe fn draw_picture(dc: *mut c_void, layout: *mut Json, o: *mut Json, r: tagRECT) -> bool {
-    let key: *mut i8 = text(o, c"imageId".as_ptr().cast_mut());
-    let mut value: *mut Json = get(get(layout, c"_pictures".as_ptr().cast_mut()), key);
-    if (value).is_null() {
-        value = get(get(plan(), c"layoutImages".as_ptr().cast_mut()), key);
-    }
-    if ((*str(value)) == 0) {
+    let (layout, item, drawing) = unsafe {
+        (
+            PlanRef::from_raw(layout),
+            PlanRef::from_raw(o),
+            PlanRef::from_raw(plan()),
+        )
+    };
+    let key = item.text(c"imageId");
+    let saved = layout.field(c"_pictures").field(key);
+    let value = if saved.is_null() {
+        drawing.field(c"layoutImages").field(key)
+    } else {
+        saved
+    };
+    if value.as_text().is_empty() {
         return false;
     }
-    let image: *mut Json = node(OBJECT);
-    setstr(image, c"dataUrl".as_ptr().cast_mut(), str(value));
-    let ok: bool = draw_plan_picture(
-        dc,
-        image,
-        v(((r).left as f64), ((r).top as f64)),
-        v(((r).right as f64), ((r).top as f64)),
-        v(((r).left as f64), ((r).bottom as f64)),
-        false,
-    );
-    drop(image);
-    if flag(o, c"border".as_ptr().cast_mut()) {
-        border(dc, r);
+    let mut image = json::Owned::empty_object();
+    image.edit().set_text(c"dataUrl", value.as_text());
+    let a = v(f64::from(r.left), f64::from(r.top));
+    let b = v(f64::from(r.right), a.y);
+    let d = v(a.x, f64::from(r.bottom));
+    let ok = unsafe { paint_plan_picture(dc, image.view(), a, b, d, false) };
+    if item.flag(c"border") {
+        unsafe {
+            border(dc, r);
+        }
     }
-    return ok;
+    ok
 }
 
 unsafe fn draw_item(

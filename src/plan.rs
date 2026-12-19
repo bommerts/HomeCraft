@@ -2383,89 +2383,6 @@ unsafe fn symbol(d: *mut Draw, w: *mut Json, o: *mut Json) {
     }
 }
 
-unsafe fn dimension(d: *mut Draw, a: V, b: V, offset: f64) {
-    let n: V = perp(unit(sub(b, a)));
-    let q: V = mul(n, offset);
-    let x: V = add(a, q);
-    let y: V = add(b, q);
-    segment(
-        d,
-        a,
-        x,
-        ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
-        1,
-    );
-    segment(
-        d,
-        b,
-        y,
-        ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
-        1,
-    );
-    segment(
-        d,
-        x,
-        y,
-        ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
-        1,
-    );
-    let tick: V = mul(
-        rotate(n, 3.141592653589793f64 / 4.0f64),
-        4.0f64 / tool_zoom(),
-    );
-    segment(
-        d,
-        sub(x, tick),
-        add(x, tick),
-        ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
-        1,
-    );
-    segment(
-        d,
-        sub(y, tick),
-        add(y, tick),
-        ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
-        1,
-    );
-    let mut buf: [i8; 64] = [0; 64];
-    plan_length(&raw mut buf as *mut i8, dist(a, b), plan());
-    caption(
-        d,
-        add(
-            mul(add(x, y), 0.5f64),
-            mul(n, (-10i32 as f64) / tool_zoom()),
-        ),
-        &raw mut buf as *mut i8,
-        13,
-        ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
-    );
-}
-
-/// # Safety
-/// The draw pass must be live and the head name a terminated string.
-unsafe fn line_head(
-    d: *mut Draw,
-    tip: V,
-    previous: V,
-    kind: *mut i8,
-    scale: f64,
-    ink: u32,
-    weight: i32,
-) {
-    if kind.is_null() {
-        return;
-    }
-    let mut canvas = unsafe { PlanCanvas::bind(&mut *d) };
-    canvas.head(
-        tip,
-        previous,
-        unsafe { CStr::from_ptr(kind) },
-        scale,
-        ink,
-        weight,
-    );
-}
-
 fn center_mark(canvas: &mut PlanCanvas<'_>, a: V, size: f64, angle: f64, ink: u32) {
     let r = size * 0.42;
     let points: [V; 15] = std::array::from_fn(|i| {
@@ -2627,429 +2544,248 @@ unsafe fn dim_plan(d: *mut Draw, o: *mut Json, temporary: bool) {
     draw_dimension(&mut canvas, &layout, temporary);
 }
 
-unsafe fn shape(d: *mut Draw, o: *mut Json) {
-    if (app().printing.get() as i32) != 0
-        && (flag(o, c"construction".as_ptr().cast_mut()) as i32) != 0
+fn draw_cad_shape(canvas: &mut PlanCanvas<'_>, drawing: PlanRef<'_>, shape: PlanRef<'_>) {
+    let construction = shape.flag(c"construction");
+    if app().printing.get() && construction {
+        return;
+    }
+    let exact = canvas.exact_shape(shape);
+    let label = shape.text(c"label");
+    if exact
+        && label.is_empty()
+        && shape.text(c"arrowStart").is_empty()
+        && shape.text(c"arrowEnd").is_empty()
     {
         return;
     }
-    let exact: bool = !(*d).writer.is_null() && (dxf_shape((*d).writer, o) as i32) != 0;
-    if (exact as i32) != 0
-        && (*text(o, c"label".as_ptr().cast_mut())) == 0
-        && (*text(o, c"arrowStart".as_ptr().cast_mut())) == 0
-        && (*text(o, c"arrowEnd".as_ptr().cast_mut())) == 0
-    {
-        return;
-    }
-    let mut g = cad_polyline(
-        PlanRef::from_raw(o),
-        if !(*d).writer.is_null() { 256 } else { 96 },
-    );
-    let q = &mut g.points;
-    let n = q.len() as i32;
-    let weight: i32 = clamp(
-        round(number(o, c"weight".as_ptr().cast_mut(), 1.0f64)),
-        1.0f64,
-        24.0f64,
-    ) as i32;
-    let ink: u32 = rgb(color(
-        text(o, c"color".as_ptr().cast_mut()),
-        (if (flag(o, c"construction".as_ptr().cast_mut()) as i32) != 0 {
-            6586793
-        } else {
-            2828838
-        }) as u32,
-    ));
-    let fill: u32 = if (*text(o, c"fill".as_ptr().cast_mut()) as i32) != 0 {
-        rgb(color(text(o, c"fill".as_ptr().cast_mut()), 16777215u32))
+    let mut geometry = cad_polyline(shape, if canvas.exporting() { 256 } else { 96 });
+    let q = geometry.points.as_mut_slice();
+    let weight = clamp(round(shape.number(c"weight", 1.)), 1., 24.) as i32;
+    let color =
+        |key: &CStr, default| rgb(parse_color(shape.text(key).to_bytes(), true).unwrap_or(default));
+    let ink = color(c"color", if construction { 6586793 } else { 2828838 });
+    let fill = if shape.text(c"fill").is_empty() {
+        u32::MAX
     } else {
-        4294967295u32
+        color(c"fill", 0xffffff)
     };
-    if (*d).writer.is_null()
-        && !(*d).measuring
-        && n == 4
-        && (*text(o, c"imageId".as_ptr().cast_mut()) as i32) != 0
-    {
-        let picture: *mut Json = find_id(
-            get(plan(), c"textures".as_ptr().cast_mut()),
-            text(o, c"imageId".as_ptr().cast_mut()),
-        );
-        if !picture.is_null() {
-            if (*d).dc.is_null() {
-                path(
-                    d,
-                    q,
-                    true,
-                    ink,
-                    ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
-                        | ((255u8 as u32) << 16)),
-                    weight,
-                );
-                return;
-            }
-            if draw_plan_picture(
-                (*d).dc,
-                picture,
-                screen(q[0]),
-                screen(q[1]),
-                screen(q[3]),
-                app().monochrome.get(),
-            ) {
-                if (*d).selected {
-                    path(d, q, true, PALETTE.get().line, 4294967295u32, 2);
+    let picture = shape.text(c"imageId");
+    if !canvas.exporting() && !canvas.measuring() && !picture.is_empty() {
+        if let [a, b, _, d] = q {
+            let image = drawing.field(c"textures").find_id(picture);
+            if !image.is_null() {
+                if !canvas.on_dc() {
+                    canvas.closed(q, ink, 0xffffff, weight);
+                    return;
                 }
-                return;
+                if canvas.picture(image, [*a, *b, *d]) {
+                    if canvas.selected() {
+                        canvas.closed(q, PALETTE.get().line, u32::MAX, 2);
+                    }
+                    return;
+                }
             }
         }
     }
-    if !exact
-        && n == 1
-        && (is(o, c"kind".as_ptr().cast_mut(), c"point".as_ptr().cast_mut()) as i32) != 0
-    {
-        {
-            let mut i: i32 = 0;
-            while i < 2 {
-                {
-                    let a: V = rotate(
-                        v(5.0f64 / tool_zoom(), 0.0f64),
-                        ((i as f64) * 3.141592653589793f64) / 2.0f64,
-                    );
-                    segment(d, sub(q[0], a), add(q[0], a), ink, weight);
-                }
-                i += 1;
+    if let [p] = q {
+        if !exact && shape.is(c"kind", c"point") {
+            for angle in [0., std::f64::consts::FRAC_PI_2] {
+                let a = rotate(v(5. / tool_zoom(), 0.), angle);
+                canvas.line(sub(*p, a), add(*p, a), ink, weight);
             }
         }
-    } else if n >= 2 {
-        if (flag(o, c"infinite".as_ptr().cast_mut()) as i32) != 0
-            && n == 2
-            && !(*d).selecting
-            && (*d).writer.is_null()
-        {
-            let u: V = unit(sub(q[1], q[0]));
-            let p: V = if !(*d).dc.is_null() {
-                app().center.get()
-            } else {
-                (*d).test
-            };
-            let c: V = add(q[0], mul(u, dot(sub(p, q[0]), u)));
-            let e: V = mul(
-                u,
-                ((app().width.get() + app().height.get() + 64) as f64) / app().zoom.get(),
-            );
-            q[0] = sub(c, e);
-            q[1] = add(c, e);
+    } else if q.len() >= 2 {
+        if shape.flag(c"infinite") && !canvas.selecting() && !canvas.exporting() {
+            if let [first, last] = q {
+                let u = unit(sub(*last, *first));
+                let p = canvas.test_position();
+                let c = add(*first, mul(u, dot(sub(p, *first), u)));
+                let extent = f64::from(app().width.get()) + f64::from(app().height.get()) + 64.;
+                let e = mul(u, extent / app().zoom.get());
+                *first = sub(c, e);
+                *last = add(c, e);
+            }
         }
-        (*d).dash = if (is(
-            o,
-            c"dash".as_ptr().cast_mut(),
-            c"center".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            3
-        } else {
-            (if (is(
-                o,
-                c"dash".as_ptr().cast_mut(),
-                c"dotted".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                2
-            } else {
-                (if (is(
-                    o,
-                    c"dash".as_ptr().cast_mut(),
-                    c"hidden".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                {
-                    4
-                } else {
-                    (if (is(
-                        o,
-                        c"dash".as_ptr().cast_mut(),
-                        c"dashed".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                        || (flag(o, c"construction".as_ptr().cast_mut()) as i32) != 0
-                    {
-                        1
-                    } else {
-                        0
-                    })
-                })
-            })
+        let dash = match shape.text(c"dash").to_bytes() {
+            b"center" => 3,
+            b"dotted" => 2,
+            b"hidden" => 4,
+            b"dashed" => 1,
+            _ if construction => 1,
+            _ => 0,
         };
-        if (g.closed as i32) != 0
-            && num(o, c"hatchSpacing".as_ptr().cast_mut()) > 0.0f64
-            && fill == 4294967295u32
-        {
-            let shape = PlanRef::from_raw(o);
-            draw_cad_hatch(
-                d,
-                q,
-                shape.num(c"hatchAngle"),
-                shape.num(c"hatchSpacing"),
-                ink,
+        canvas.with_dash(dash, |canvas| {
+            if geometry.closed && shape.num(c"hatchSpacing") > 0. && fill == u32::MAX {
+                canvas.hatch(q, shape.num(c"hatchAngle"), shape.num(c"hatchSpacing"), ink);
+            } else if !exact {
+                canvas.path(q, geometry.closed, ink, fill, weight);
+            }
+        });
+        if !geometry.closed && !canvas.centerlines() {
+            let size = clamp(
+                drawing
+                    .settings()
+                    .field(c"cadDefaults")
+                    .number(c"arrowSize", 9.),
+                1.,
+                120.,
             );
-        } else if !exact {
-            path(d, q, g.closed, ink, fill, weight);
-        }
-        (*d).dash = 0;
-        if !g.closed && !dxf_centerlines((*d).writer) {
-            let size: f64 = clamp(
-                number(
-                    get(settings(plan()), c"cadDefaults".as_ptr().cast_mut()),
-                    c"arrowSize".as_ptr().cast_mut(),
-                    9.0f64,
-                ),
-                1.0f64,
-                120.0f64,
-            );
-            let head: *mut i8 =
-                if (is(o, c"kind".as_ptr().cast_mut(), c"arrow".as_ptr().cast_mut()) as i32) != 0 {
-                    (if (*text(o, c"head".as_ptr().cast_mut()) as i32) != 0 {
-                        text(o, c"head".as_ptr().cast_mut())
-                    } else {
-                        c"arrow".as_ptr().cast_mut()
-                    })
+            let head = if shape.is(c"kind", c"arrow") {
+                let name = shape.text(c"head");
+                if name.is_empty() {
+                    c"arrow"
                 } else {
-                    text(o, c"arrowStart".as_ptr().cast_mut())
-                };
-            line_head(d, q[0], q[1], head, size, ink, weight);
-            line_head(
-                d,
+                    name
+                }
+            } else {
+                shape.text(c"arrowStart")
+            };
+            canvas.head(q[0], q[1], head, size, ink, weight);
+            canvas.head(
                 q[q.len() - 1],
                 q[q.len() - 2],
-                text(o, c"arrowEnd".as_ptr().cast_mut()),
+                shape.text(c"arrowEnd"),
                 size,
                 ink,
                 weight,
             );
         }
     }
-    if n != 0 && (*text(o, c"label".as_ptr().cast_mut()) as i32) != 0 {
-        caption(
-            d,
-            add(q[0], v(0.0f64, (-12i32 as f64) / tool_zoom())),
-            text(o, c"label".as_ptr().cast_mut()),
-            12,
-            ink,
-        );
+    if let Some(&p) = q.first().filter(|_| !label.is_empty()) {
+        canvas.label(add(p, v(0., -12. / tool_zoom())), label, 12, ink);
     }
 }
 
-unsafe fn arc_overlay(d: *mut Draw, draft: *mut Json) {
-    let track: *mut Json = app().arc_track.get();
-    let pts: *mut Json = get(draft, c"pts".as_ptr().cast_mut());
-    let mode: i32 = cad_arc_mode();
-    let n: i32 = count(track);
-    let center: bool = mode == CAD_ARC_CENTER || mode == CAD_ARC_ABOUT;
-    let freehand: bool =
-        mode == CAD_ARC_FREE && !flag(app().tool_options.get(), c"clicks".as_ptr().cast_mut());
-    let a: V = xy(at(track, 0));
-    let b: V = if n > 1 {
-        xy(at(track, 1))
-    } else {
-        app().end.get()
-    };
-    let mut r: f64 = 0.0f64;
-    (*d).dash = 1;
-    if n == 1 || ((freehand as i32) != 0 && draft.is_null()) {
-        segment(d, a, app().end.get(), PALETTE.get().line, 1);
-        if (center as i32) != 0 && (mode != CAD_ARC_ABOUT || app().drag.get() == DRAG_CAD) {
-            r = dist(a, app().end.get());
-            if r > 0.05f64 {
-                disk_plan(d, a, r, PALETTE.get().line, 4294967295u32, 1);
+struct CadOverlay<'a> {
+    drawing: PlanRef<'a>,
+    track: PlanRef<'a>,
+    mode: i32,
+    freehand: bool,
+    dimensions: bool,
+    start: V,
+    end: V,
+    variant: i32,
+}
+
+impl CadOverlay<'_> {
+    fn size(&self, canvas: &mut PlanCanvas<'_>, at: V, prefix: &str, value: f64) {
+        let title = CString::new(format!(
+            "{prefix} {}",
+            plan_length_text(self.drawing, value)
+        ))
+        .unwrap_or_default();
+        canvas.caption(at, &title, 12, PALETTE.get().line, 0., true, false, true, 6);
+    }
+    fn arc(&self, canvas: &mut PlanCanvas<'_>, draft: Option<&json::Owned>) {
+        let n = self.track.count();
+        let center = matches!(self.mode, CAD_ARC_CENTER | CAD_ARC_ABOUT);
+        let ink = PALETTE.get().line;
+        let a = self.track.at(0).xy();
+        let b = if n > 1 {
+            self.track.at(1).xy()
+        } else {
+            self.end
+        };
+        let mut radius = 0.;
+        canvas.with_dash(1, |canvas| {
+            if n == 1 || self.freehand && draft.is_none() {
+                canvas.line(a, self.end, ink, 1);
+                if center && (self.mode != CAD_ARC_ABOUT || app().drag.get() == DRAG_CAD) {
+                    radius = dist(a, self.end);
+                    if radius > 0.05 {
+                        canvas.disk(a, radius, ink, u32::MAX, 1);
+                    }
+                }
+            } else if !self.freehand && (center || self.mode == CAD_ARC_TANGENT || draft.is_none())
+            {
+                canvas.line(a, b, ink, 1);
+            }
+        });
+        if let Some(draft) = draft {
+            let pts = draft.view().field(c"pts");
+            let start = pts.at(0).xy();
+            if let Some((c, _)) = arc_through(start, pts.at(1).xy(), pts.at(2).xy()) {
+                radius = dist(c, start);
             }
         }
-    } else if !freehand && ((center as i32) != 0 || mode == CAD_ARC_TANGENT || draft.is_null()) {
-        segment(d, a, b, PALETTE.get().line, 1);
-    }
-    (*d).dash = 0;
-    if !draft.is_null() {
-        let mut c: V = V::default();
-        let mut sw: f64 = 0.0;
-        if arc_geometry(
-            xy(at(pts, 0)),
-            xy(at(pts, 1)),
-            xy(at(pts, 2)),
-            &raw mut c,
-            &raw mut sw,
-        ) {
-            r = dist(c, xy(at(pts, 0)));
+        if radius > 0.05 && self.dimensions {
+            self.size(
+                canvas,
+                add(self.end, v(0., -15. / tool_zoom())),
+                "R",
+                radius,
+            );
         }
     }
-    if r > 0.05f64
-        && (option(
-            app().prefs.get(),
-            c"temporaryDimensions".as_ptr().cast_mut(),
-            true,
-        ) as i32)
-            != 0
-    {
-        let mut size: [i8; 64] = [0; 64];
-        let mut label: [i8; 72] = [0; 72];
-        plan_length(&raw mut size as *mut i8, r, plan());
-        snprintf(
-            &raw mut label as *mut i8,
-            size_of::<[i8; 72]>(),
-            c"R %s".as_ptr().cast_mut(),
-            &raw mut size as *mut i8,
-        );
-        styled_caption(
-            d,
-            add(app().end.get(), v(0.0f64, (-15i32 as f64) / tool_zoom())),
-            &raw mut label as *mut i8,
-            12,
-            PALETTE.get().line,
-            0.0f64,
-            true,
-            false,
-            true,
-        );
+    fn measure(&self, canvas: &mut PlanCanvas<'_>, row: PlanRef<'_>) {
+        let (a, b) = (self.start, self.end);
+        if row.is(c"kind", c"circle") {
+            canvas.with_dash(4, |canvas| canvas.polyline(&[a, b], PALETTE.get().line, 1));
+            let prefix = if self.variant == CAD_CIRCLE_RAD {
+                "R"
+            } else {
+                "\u{2300}"
+            };
+            self.size(canvas, mul(add(a, b), 0.5), prefix, dist(a, b));
+        } else if row.is(c"kind", c"ellipse") || row.flag(c"box") || row.flag(c"rect") {
+            canvas.box_dimensions(self.drawing, a, b);
+        } else if dist(a, b) > 0.05 {
+            canvas.dimension(self.drawing, a, b, -18. / tool_zoom());
+        }
+    }
+    fn draw(&self, canvas: &mut PlanCanvas<'_>, draft: Option<json::Owned>, sketch: PlanRef<'_>) {
+        let ink = PALETTE.get().line;
+        if self.variant == ARC_TOOL {
+            self.arc(canvas, draft.as_ref());
+        }
+        if let Some(mut draft) = draft {
+            let color = CString::new(format!("#{:06x}", rgb(ink))).unwrap_or_default();
+            draft.edit().set_text(c"color", &color);
+            if draft.view().flag(c"construction") {
+                draft.edit().unset(c"infinite");
+            }
+            draw_cad_shape(canvas, self.drawing, draft.view());
+            if self.variant != ARC_TOOL && self.dimensions {
+                self.measure(canvas, draft.view());
+            }
+        }
+        if self.variant == ARC_TOOL && self.freehand {
+            return;
+        }
+        let track = if sketch.is_null() { self.track } else { sketch };
+        let size = 7. / tool_zoom();
+        for (i, point) in track.children().enumerate() {
+            let square = footprint_points(point.xy(), 0., size, size);
+            canvas.polygon(&square, ink, if i == 0 { ink } else { 0xffffff });
+        }
     }
 }
 
-unsafe fn cad_overlay(d: *mut Draw) {
-    let a: V = app().start.get();
-    let b: V = app().end.get();
-    let draft: *mut Json = cad_draft();
-    if app().variant.get() == ARC_TOOL {
-        arc_overlay(d, draft);
-    }
-    if !draft.is_null() {
-        let mut hex: [i8; 16] = [0; 16];
-        snprintf(
-            &raw mut hex as *mut i8,
-            size_of::<[i8; 16]>(),
-            c"#%02x%02x%02x".as_ptr().cast_mut(),
-            (((PALETTE.get().line as u64) & 255u64) as u8) as i32,
-            ((((((PALETTE.get().line as u16) as i32) >> 8) as u64) & 255u64) as u8) as i32,
-            ((((PALETTE.get().line >> 16) as u64) & 255u64) as u8) as i32,
-        );
-        setstr(draft, c"color".as_ptr().cast_mut(), &raw mut hex as *mut i8);
-        if flag(draft, c"construction".as_ptr().cast_mut()) {
-            unset(draft, c"infinite".as_ptr().cast_mut());
-        }
-        shape(d, draft);
-        if app().variant.get() != ARC_TOOL
-            && (option(
-                app().prefs.get(),
-                c"temporaryDimensions".as_ptr().cast_mut(),
-                true,
-            ) as i32)
-                != 0
-        {
-            if is(
-                draft,
-                c"kind".as_ptr().cast_mut(),
-                c"circle".as_ptr().cast_mut(),
-            ) {
-                let mut diameter: [V; 2] = [a, b];
-                (*d).dash = 4;
-                path(d, &diameter, false, PALETTE.get().line, 4294967295u32, 1);
-                (*d).dash = 0;
-                let mut size: [i8; 64] = [0; 64];
-                let mut caption0: [i8; 80] = [0; 80];
-                plan_length(&raw mut size as *mut i8, dist(a, b), plan());
-                snprintf(
-                    &raw mut caption0 as *mut i8,
-                    size_of::<[i8; 80]>(),
-                    c"%s %s".as_ptr().cast_mut(),
-                    if app().variant.get() == CAD_CIRCLE_RAD {
-                        c"R".as_ptr().cast_mut()
-                    } else {
-                        c"\xe2\x8c\x80".as_ptr().cast_mut()
-                    },
-                    &raw mut size as *mut i8,
-                );
-                styled_caption(
-                    d,
-                    mul(add(a, b), 0.5f64),
-                    &raw mut caption0 as *mut i8,
-                    12,
-                    PALETTE.get().line,
-                    0.0f64,
-                    true,
-                    false,
-                    true,
-                );
-            } else if (is(
-                draft,
-                c"kind".as_ptr().cast_mut(),
-                c"ellipse".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-                || (flag(draft, c"box".as_ptr().cast_mut()) as i32) != 0
-                || (flag(draft, c"rect".as_ptr().cast_mut()) as i32) != 0
-            {
-                let z: V = v(b.x, a.y);
-                if fabs(a.x - b.x) >= 1.0f64 {
-                    dimension(
-                        d,
-                        a,
-                        z,
-                        ((if b.y > a.y { (-1i32) } else { 1 }) as f64)
-                            * copysign(18.0f64 / tool_zoom(), b.x - a.x),
-                    );
-                }
-                if fabs(a.y - b.y) >= 1.0f64 {
-                    dimension(
-                        d,
-                        z,
-                        b,
-                        ((if b.x > a.x { (-1i32) } else { 1 }) as f64)
-                            * copysign(18.0f64 / tool_zoom(), b.y - a.y),
-                    );
-                }
-            } else if dist(a, b) > 0.05f64 {
-                dimension(d, a, b, (-18i32 as f64) / tool_zoom());
-            }
-        }
-        drop(draft);
-    }
-    if app().variant.get() == ARC_TOOL
-        && cad_arc_mode() == CAD_ARC_FREE
-        && !flag(app().tool_options.get(), c"clicks".as_ptr().cast_mut())
-    {
-        return;
-    }
-    let track: *mut Json = if !app().sketch.get().is_null() {
-        app().sketch.get()
-    } else {
-        app().arc_track.get()
+/// # Safety
+/// The active drawing and the independent sketch and preference trees
+/// must be readable throughout the paint. All outputs belong to the pass.
+unsafe fn cad_overlay(canvas: &mut PlanCanvas<'_>) {
+    let mode = unsafe { cad_arc_mode() };
+    let (drawing, track, sketch, prefs, options) = unsafe {
+        (
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(app().arc_track.get()),
+            PlanRef::from_raw(app().sketch.get()),
+            PlanRef::from_raw(app().prefs.get()),
+            PlanRef::from_raw(app().tool_options.get()),
+        )
     };
-    {
-        let mut i: i32 = 0;
-        while i < count(track) {
-            {
-                let mut square: [V; 4] = [V::default(); 4];
-                footprint(
-                    xy(at(track, i)),
-                    0.0f64,
-                    7.0f64 / tool_zoom(),
-                    7.0f64 / tool_zoom(),
-                    &raw mut square as *mut V,
-                );
-                path(
-                    d,
-                    &square,
-                    true,
-                    PALETTE.get().line,
-                    (if i != 0 {
-                        ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
-                            | ((255u8 as u32) << 16))
-                    } else {
-                        PALETTE.get().line
-                    }),
-                    1,
-                );
-            }
-            i += 1;
-        }
-    }
+    let overlay = CadOverlay {
+        drawing,
+        track,
+        mode,
+        freehand: mode == CAD_ARC_FREE && !options.flag(c"clicks"),
+        dimensions: prefs.option(c"temporaryDimensions", true),
+        start: app().start.get(),
+        end: app().end.get(),
+        variant: app().variant.get(),
+    };
+    overlay.draw(canvas, unsafe { active_cad_draft() }, sketch);
 }
 
 /// # Safety
@@ -3132,7 +2868,7 @@ unsafe fn draw_block(d: *mut Draw, b: *mut Json) {
             }
         } else {
             unsafe {
-                shape(d, member.as_mut_ptr());
+                draw_cad_shape(&mut PlanCanvas::bind(&mut *d), drawing, member.view());
             }
         }
     }
@@ -3655,7 +3391,7 @@ unsafe fn annotation_plan(d: *mut Draw, o: *mut Json, numbers: PlanRef<'_>) {
     let mut canvas = unsafe { PlanCanvas::bind(&mut *d) };
     if !annotation.draw(&mut canvas, faces) {
         // Older records without an anchor store a CAD shape.
-        unsafe { shape(d, o) }
+        draw_cad_shape(&mut canvas, drawing, item);
     }
 }
 
@@ -3707,6 +3443,99 @@ mod canvas {
         pub(super) unsafe fn bind(draw: &'a mut Draw) -> Self {
             Self(draw)
         }
+
+        pub(super) fn exporting(&self) -> bool {
+            !self.0.writer.is_null()
+        }
+        pub(super) fn selecting(&self) -> bool {
+            self.0.selecting
+        }
+        pub(super) fn test_position(&self) -> V {
+            if self.on_dc() {
+                app().center.get()
+            } else {
+                self.0.test
+            }
+        }
+        pub(super) fn with_dash(&mut self, dash: i32, paint: impl FnOnce(&mut Self)) {
+            let previous = std::mem::replace(&mut self.0.dash, dash);
+            paint(self);
+            self.0.dash = previous;
+        }
+        pub(super) fn centerlines(&self) -> bool {
+            // SAFETY: any active writer is live throughout this pass.
+            unsafe { dxf_centerlines(self.0.writer) }
+        }
+        pub(super) fn exact_shape(&mut self, shape: PlanRef<'_>) -> bool {
+            // SAFETY: the pass owns its writer and the drawing is read-only.
+            self.exporting() && unsafe { dxf_shape(self.0.writer, shape.as_ptr().cast_mut()) }
+        }
+        pub(super) fn picture(&mut self, image: PlanRef<'_>, corners: [V; 3]) -> bool {
+            let [a, b, d] = corners.map(|p| screen(p));
+            // SAFETY: this pass owns the destination DC for the entire draw.
+            unsafe { paint_plan_picture(self.0.dc, image, a, b, d, app().monochrome.get()) }
+        }
+        pub(super) fn path(&mut self, points: &[V], closed: bool, ink: u32, fill: u32, width: i32) {
+            // SAFETY: the pass consumes only this initialized slice.
+            unsafe { path(self.0, points, closed, ink, fill, width) }
+        }
+        pub(super) fn hatch(&mut self, points: &[V], angle: f64, spacing: f64, ink: u32) {
+            if !self.0.sample.is_null() {
+                // SAFETY: the pass owns the separate sample tree.
+                unsafe { PlanEdit::from_raw(self.0.sample) }.set_flag(c"hatch", true);
+            }
+            if self.exporting() {
+                // SAFETY: the writer belongs to the pass. The points are
+                // borrowed only for the duration of the synchronous write.
+                unsafe { write_pattern(self.0.writer, points, ink, angle, spacing, false) };
+                return;
+            }
+            if !self.on_dc() || self.measuring() || points.len() < 3 {
+                self.closed(points, ink, u32::MAX, 1);
+                return;
+            }
+            let mut budget = self.0.hatch_budget;
+            if !hatch_lines(points, angle, spacing, tool_zoom(), &mut budget, |a, b| {
+                self.line(a, b, ink, 1)
+            }) {
+                self.closed(points, ink, u32::MAX, 1);
+            }
+            self.0.hatch_budget = budget;
+        }
+        pub(super) fn dimension(&mut self, drawing: PlanRef<'_>, a: V, b: V, offset: f64) {
+            const INK: u32 = 43 | (42 << 8) | (38 << 16);
+            let n = perp(unit(sub(b, a)));
+            let q = mul(n, offset);
+            let (x, y) = (add(a, q), add(b, q));
+            self.line(a, x, INK, 1);
+            self.line(b, y, INK, 1);
+            self.line(x, y, INK, 1);
+            let tick = mul(rotate(n, std::f64::consts::FRAC_PI_4), 4. / tool_zoom());
+            for p in [x, y] {
+                self.line(sub(p, tick), add(p, tick), INK, 1);
+            }
+            let label =
+                CString::new(plan_length_text(drawing, dist(a, b)).as_bytes()).unwrap_or_default();
+            self.label(
+                add(mul(add(x, y), 0.5), mul(n, -10. / tool_zoom())),
+                &label,
+                13,
+                INK,
+            );
+        }
+        pub(super) fn box_dimensions(&mut self, drawing: PlanRef<'_>, a: V, b: V) {
+            let z = v(b.x, a.y);
+            let gap = 18. / tool_zoom();
+            if fabs(a.x - b.x) >= 1. {
+                let side = if b.y > a.y { -1. } else { 1. };
+                self.dimension(drawing, a, z, side * copysign(gap, b.x - a.x));
+            }
+            if fabs(a.y - b.y) >= 1. {
+                let side = if b.x > a.x { -1. } else { 1. };
+                self.dimension(drawing, z, b, side * copysign(gap, b.y - a.y));
+            }
+        }
+
         pub(super) fn on_dc(&self) -> bool {
             !self.0.dc.is_null()
         }
@@ -5625,27 +5454,6 @@ fn hatch_lines(
     true
 }
 
-unsafe fn draw_cad_hatch(d: *mut Draw, points: &[V], angle: f64, spacing: f64, ink: u32) {
-    if !(*d).sample.is_null() {
-        setbool((*d).sample, c"hatch".as_ptr().cast_mut(), true);
-    }
-    if !(*d).writer.is_null() {
-        write_pattern((*d).writer, points, ink, angle, spacing, false);
-        return;
-    }
-    if (*d).dc.is_null() || (*d).measuring || points.len() < 3 {
-        path(d, points, true, ink, u32::MAX, 1);
-        return;
-    }
-    let mut budget = (*d).hatch_budget;
-    if !hatch_lines(points, angle, spacing, tool_zoom(), &mut budget, |a, b| {
-        segment(d, a, b, ink, 1)
-    }) {
-        path(d, points, true, ink, u32::MAX, 1);
-    }
-    (*d).hatch_budget = budget;
-}
-
 unsafe fn imported_primitive(d: *mut Draw, shape: ImportedShape<'_>) -> bool {
     if !(*d).writer.is_null() {
         return write_primitive((*d).writer, shape);
@@ -5666,7 +5474,7 @@ unsafe fn imported_primitive(d: *mut Draw, shape: ImportedShape<'_>) -> bool {
         match e.kind {
             IMPORT_PATH => {
                 if e.hatch {
-                    draw_cad_hatch(d, shape.points, e.angle, e.spacing, ink);
+                    PlanCanvas::bind(&mut *d).hatch(shape.points, e.angle, e.spacing, ink);
                 } else {
                     path(
                         d,
@@ -6078,7 +5886,15 @@ unsafe fn linework(d: *mut Draw) {
                                         nums.view(),
                                     );
                                 } else {
-                                    shape(d, if !preview.is_null() { preview } else { o });
+                                    draw_cad_shape(
+                                        &mut PlanCanvas::bind(&mut *d),
+                                        PlanRef::from_raw(plan()),
+                                        PlanRef::from_raw(if !preview.is_null() {
+                                            preview
+                                        } else {
+                                            o
+                                        }),
+                                    );
                                 }
                                 drop(preview);
                             }
@@ -11856,7 +11672,11 @@ pub unsafe extern "C" fn cad_target(p: V) -> *mut Json {
                 }
                 owner(&raw mut d, o);
                 if !d.owner.is_null() {
-                    shape(&raw mut d, o);
+                    draw_cad_shape(
+                        &mut PlanCanvas::bind(&mut d),
+                        PlanRef::from_raw(plan()),
+                        PlanRef::from_raw(o),
+                    );
                 }
             }
             i += 1;
@@ -12698,8 +12518,8 @@ unsafe fn pending_wall(d: *mut Draw, a: V, b: V, chord: bool) {
         preview_wall_band(d, &band);
     }
     if dist(a, b) >= 1.0f64 {
-        dimension(
-            d,
+        PlanCanvas::bind(&mut *d).dimension(
+            PlanRef::from_raw(plan()),
             a,
             b,
             width / 2.0f64 + 18.0f64 / fmax(0.02f64, tool_zoom()),
@@ -12731,14 +12551,14 @@ unsafe fn stair_dimensions(d: *mut Draw, o: *mut Json) {
     let lo: V = l.local.lo;
     let hi: V = l.local.hi;
     let corner: V = add(xy(o), rotate(hi, r));
-    dimension(
-        d,
+    PlanCanvas::bind(&mut *d).dimension(
+        PlanRef::from_raw(plan()),
         add(xy(o), rotate(v(lo.x, hi.y), r)),
         corner,
         16.0f64 / tool_zoom(),
     );
-    dimension(
-        d,
+    PlanCanvas::bind(&mut *d).dimension(
+        PlanRef::from_raw(plan()),
         corner,
         add(xy(o), rotate(v(hi.x, lo.y), r)),
         16.0f64 / tool_zoom(),
@@ -13155,43 +12975,30 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             d.selected = false;
         }
     }
-    if (cad_picking() as i32) != 0
-        && !get(app().tool_options.get(), c"hover".as_ptr().cast_mut()).is_null()
-    {
-        let target: *mut Json = find_id(
-            get(plan(), c"cadShapes".as_ptr().cast_mut()),
-            text(app().tool_options.get(), c"hover".as_ptr().cast_mut()),
-        );
-        if !target.is_null() && (here(target) as i32) != 0 && !item_locked(target) {
-            let preview: *mut Json = copy(target);
-            setstr(
-                preview,
-                c"color".as_ptr().cast_mut(),
-                c"#d97706".as_ptr().cast_mut(),
-            );
-            setstr(
-                preview,
-                c"dash".as_ptr().cast_mut(),
-                c"dashed".as_ptr().cast_mut(),
-            );
-            setnum(
-                preview,
-                c"weight".as_ptr().cast_mut(),
-                fmax(
-                    2.0f64,
-                    number(target, c"weight".as_ptr().cast_mut(), 1.0f64) + 1.0f64,
-                ),
-            );
-            unset(preview, c"fill".as_ptr().cast_mut());
-            unset(preview, c"imageId".as_ptr().cast_mut());
-            shape(&raw mut d, preview);
-            drop(preview);
+    if cad_picking() {
+        let options = PlanRef::from_raw(app().tool_options.get());
+        if options.has(c"hover") {
+            let drawing = PlanRef::from_raw(plan());
+            let lib = PlanRef::from_raw(scene_library().data);
+            let target = drawing.field(c"cadShapes").find_id(options.text(c"hover"));
+            let level = drawing.field(c"levels").at(app().level.get()).id();
+            if target.is(c"levelId", level) && !group_locked(lib, drawing, c"cadShapes", target) {
+                if let Some(mut preview) = target.duplicate() {
+                    let mut edit = preview.edit();
+                    edit.set_text(c"color", c"#d97706");
+                    edit.set_text(c"dash", c"dashed");
+                    edit.set_number(c"weight", fmax(2., target.number(c"weight", 1.) + 1.));
+                    edit.unset(c"fill");
+                    edit.unset(c"imageId");
+                    draw_cad_shape(&mut PlanCanvas::bind(&mut d), drawing, preview.view());
+                }
+            }
         }
     }
     if (cad_drawing() as i32) != 0
         && (!app().sketch.get().is_null() || !app().arc_track.get().is_null())
     {
-        cad_overlay(&raw mut d);
+        cad_overlay(&mut PlanCanvas::bind(&mut d));
     }
     if app().variant.get() == CAD_STRETCH
         && (!get(app().tool_options.get(), c"a".as_ptr().cast_mut()).is_null()
@@ -13265,8 +13072,8 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 ) as i32)
                     != 0
             {
-                dimension(
-                    &raw mut d,
+                PlanCanvas::bind(&mut d).dimension(
+                    PlanRef::from_raw(plan()),
                     app().start.get(),
                     app().end.get(),
                     (-18i32 as f64) * step,
@@ -13591,8 +13398,8 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 ) as i32)
                     != 0
             {
-                dimension(
-                    &raw mut d,
+                PlanCanvas::bind(&mut d).dimension(
+                    PlanRef::from_raw(plan()),
                     q[(n - 2) as usize],
                     q[(n - 1) as usize],
                     (-15i32 as f64) / tool_zoom(),
@@ -13668,7 +13475,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         && ring.len() == 2
         && prefs.option(c"temporaryDimensions", true)
     {
-        dimension(&mut d, ring[0], ring[1], -18. / tool_zoom());
+        PlanCanvas::bind(&mut d).dimension(drawing, ring[0], ring[1], -18. / tool_zoom());
     }
     {
         let mut i = 0;
@@ -13735,7 +13542,12 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                         } else {
                             0.0f64
                         };
-                        dimension(&raw mut d, a, b, half + 20.0f64 / tool_zoom());
+                        PlanCanvas::bind(&mut d).dimension(
+                            drawing,
+                            a,
+                            b,
+                            half + 20.0f64 / tool_zoom(),
+                        );
                     } else if (site as i32) != 0
                         && (option(
                             app().prefs.get(),
@@ -13744,8 +13556,8 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                         ) as i32)
                             != 0
                     {
-                        dimension(
-                            &raw mut d,
+                        PlanCanvas::bind(&mut d).dimension(
+                            drawing,
                             a,
                             b,
                             number(app().sel.get(), c"width".as_ptr().cast_mut(), 0.0f64) * 0.5f64
@@ -13829,7 +13641,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             canvas.polygon(&footprint_points(point, 0., grip, grip), palette.line, fill);
         }
         if selected_item.has(c"thickness") {
-            dimension(&mut d, a, b, -20. / tool_zoom());
+            PlanCanvas::bind(&mut d).dimension(drawing, a, b, -20. / tool_zoom());
         }
     }
     let stair_selected = selection_count() == 1
@@ -13925,7 +13737,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 PALETTE.get().line,
             );
             if let Some([start, end]) = points {
-                dimension(&raw mut d, start, end, -18. / tool_zoom());
+                PlanCanvas::bind(&mut d).dimension(drawing, start, end, -18. / tool_zoom());
             }
         }
     } else if (roof_placement() as i32) != 0
@@ -14105,8 +13917,8 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 && app().variant.get() != STAIR_KIND
                 && (app().stair_kind.get() == 0 || app().stair_kind.get() == 6)
             {
-                dimension(
-                    &raw mut d,
+                PlanCanvas::bind(&mut d).dimension(
+                    drawing,
                     mul(add(l.bottom[0], l.bottom[1]), 0.5f64),
                     mul(add(l.top[0], l.top[1]), 0.5f64),
                     num(o, c"width".as_ptr().cast_mut()) * 0.5f64 + 10.0f64 / tool_zoom(),
@@ -14251,7 +14063,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     let change = CadDrag::new(library, drawing, prefs, selected_item, drag);
                     if change.apply(draft.edit()) {
                         d.selected = true;
-                        shape(&mut d, draft.as_mut_ptr());
+                        draw_cad_shape(&mut PlanCanvas::bind(&mut d), drawing, draft.view());
                         d.selected = false;
                         if prefs.option(c"temporaryDimensions", true) {
                             let row = draft.view();
@@ -14259,17 +14071,37 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                             let c = points.at(0).xy();
                             let offset = -18. / tool_zoom();
                             if row.is(c"kind", c"line") {
-                                dimension(&mut d, c, points.at(1).xy(), offset);
+                                PlanCanvas::bind(&mut d).dimension(
+                                    drawing,
+                                    c,
+                                    points.at(1).xy(),
+                                    offset,
+                                );
                             } else if row.flag(c"box") || row.flag(c"rect") {
-                                dimension(&mut d, c, points.at(1).xy(), offset);
-                                dimension(&mut d, points.at(1).xy(), points.at(2).xy(), offset);
+                                PlanCanvas::bind(&mut d).dimension(
+                                    drawing,
+                                    c,
+                                    points.at(1).xy(),
+                                    offset,
+                                );
+                                PlanCanvas::bind(&mut d).dimension(
+                                    drawing,
+                                    points.at(1).xy(),
+                                    points.at(2).xy(),
+                                    offset,
+                                );
                             } else if (GRIP_EDGE..GRIP_END).contains(&drag.handle) {
                                 let axis = if drag.handle == GRIP_EDGE {
                                     v(row.number(c"rx", row.num(c"r")), 0.)
                                 } else {
                                     v(0., row.num(c"ry"))
                                 };
-                                dimension(&mut d, c, add(c, rotate(axis, row.num(c"rot"))), 0.);
+                                PlanCanvas::bind(&mut d).dimension(
+                                    drawing,
+                                    c,
+                                    add(c, rotate(axis, row.num(c"rot"))),
+                                    0.,
+                                );
                             }
                         }
                     }
@@ -14321,7 +14153,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     }
                 }
                 path(&raw mut d, &q, true, PALETTE.get().line, 4294967295u32, 2);
-                dimension(&raw mut d, center, q[0], 0.0f64);
+                PlanCanvas::bind(&mut d).dimension(drawing, center, q[0], 0.0f64);
             } else if drag.handle > GRIP_MOVE && drag.handle < GRIP_END {
                 if let Some(mut draft) = selected_item.duplicate() {
                     if drag
@@ -14347,8 +14179,18 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                             if drag.handle == GRIP_ROTATE {
                                 dashed(&mut d, pos, b, PALETTE.get().line);
                             } else {
-                                dimension(&mut d, q[0], q[1], -14. / tool_zoom());
-                                dimension(&mut d, q[1], q[2], -14. / tool_zoom());
+                                PlanCanvas::bind(&mut d).dimension(
+                                    drawing,
+                                    q[0],
+                                    q[1],
+                                    -14. / tool_zoom(),
+                                );
+                                PlanCanvas::bind(&mut d).dimension(
+                                    drawing,
+                                    q[1],
+                                    q[2],
+                                    -14. / tool_zoom(),
+                                );
                             }
                         }
                     }
@@ -14627,14 +14469,14 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 ) as i32)
                     != 0
             {
-                dimension(
-                    &raw mut d,
+                PlanCanvas::bind(&mut d).dimension(
+                    drawing,
                     xy(at(pts, 0)),
                     xy(at(pts, 1)),
                     (-18i32 as f64) / tool_zoom(),
                 );
-                dimension(
-                    &raw mut d,
+                PlanCanvas::bind(&mut d).dimension(
+                    drawing,
                     xy(at(pts, 1)),
                     xy(at(pts, 2)),
                     (-18i32 as f64) / tool_zoom(),
@@ -14657,24 +14499,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 2,
             );
             if app().tool.get() == ROOM && app().variant.get() == 0 {
-                if fabs(a.x - b.x) >= 1.0f64 {
-                    dimension(
-                        &raw mut d,
-                        box_[0],
-                        box_[1],
-                        ((if b.y > a.y { (-1i32) } else { 1 }) as f64)
-                            * copysign(18.0f64 / tool_zoom(), b.x - a.x),
-                    );
-                }
-                if fabs(a.y - b.y) >= 1.0f64 {
-                    dimension(
-                        &raw mut d,
-                        box_[1],
-                        box_[2],
-                        ((if b.x > a.x { (-1i32) } else { 1 }) as f64)
-                            * copysign(18.0f64 / tool_zoom(), b.y - a.y),
-                    );
-                }
+                PlanCanvas::bind(&mut d).box_dimensions(drawing, a, b);
             }
         } else if app().tool.get() == CIRCLE_TOOL {
             let ellipse: bool =
@@ -14685,32 +14510,19 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 mul(add(a, b), 0.5f64)
             };
             let r: f64 = dist(center, b);
-            let draft: *mut Json = node(OBJECT);
-            let pts: *mut Json = put(draft, c"pts".as_ptr().cast_mut(), node(ARRAY));
-            push(pts, point(center));
-            setstr(
-                draft,
-                c"kind".as_ptr().cast_mut(),
-                if (ellipse as i32) != 0 {
-                    c"ellipse".as_ptr().cast_mut()
-                } else {
-                    c"circle".as_ptr().cast_mut()
-                },
-            );
-            setnum(draft, c"r".as_ptr().cast_mut(), r);
+            let mut draft = json::Owned::empty_object();
+            let mut shape = draft.edit();
+            shape.replace(c"pts", owned_ring([center]));
+            shape.set_text(c"kind", if ellipse { c"ellipse" } else { c"circle" });
+            shape.set_number(c"r", r);
             if ellipse {
-                setnum(draft, c"rx".as_ptr().cast_mut(), fabs(a.x - b.x) / 2.0f64);
-                setnum(draft, c"ry".as_ptr().cast_mut(), fabs(a.y - b.y) / 2.0f64);
-                setbool(
-                    draft,
-                    c"oval".as_ptr().cast_mut(),
-                    app().variant.get() == CAD_OVAL,
-                );
+                shape.set_number(c"rx", fabs(a.x - b.x) / 2.);
+                shape.set_number(c"ry", fabs(a.y - b.y) / 2.);
+                shape.set_flag(c"oval", app().variant.get() == CAD_OVAL);
             }
             d.selected = true;
-            shape(&raw mut d, draft);
+            draw_cad_shape(&mut PlanCanvas::bind(&mut d), drawing, draft.view());
             d.selected = false;
-            drop(draft);
         } else if app().tool.get() == SITE_HILL || app().tool.get() == SITE_VALLEY {
             let mut q: [V; 64] = [V::default(); 64];
             {
@@ -14738,7 +14550,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 || app().variant.get() == DRAW_RAILING
                 || (frame_tool() as i32) != 0))
         {
-            dimension(&raw mut d, a, b, (-18i32 as f64) / tool_zoom());
+            PlanCanvas::bind(&mut d).dimension(drawing, a, b, (-18i32 as f64) / tool_zoom());
         }
         let mut q: [V; 4] = [V::default(); 4];
         footprint(
