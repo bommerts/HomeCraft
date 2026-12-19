@@ -737,16 +737,11 @@ unsafe fn compress_project(uuid: *mut i8, code: *mut i8) -> bool {
     true
 }
 
-unsafe fn expand_project(p: *mut Json, guid: *mut i8) {
-    let Some(value) = parse_guid(c_bytes(guid)) else {
-        return;
-    };
-    let mut uuid = uuid_text(value) + "\0";
-    setstr(
-        p,
-        c"ifcProjectId".as_ptr().cast_mut(),
-        uuid.as_mut_ptr().cast(),
-    );
+fn expand_project(plan: &mut PlanEdit<'_>, guid: &CStr) {
+    if let Some(value) = parse_guid(guid.to_bytes()) {
+        let uuid = std::ffi::CString::new(uuid_text(value)).unwrap_or_default();
+        plan.set_text(c"ifcProjectId", &uuid);
+    }
 }
 
 /* Match the cyrb128 name hash and UTF-16 code units of the original IFC exporter. */
@@ -5900,308 +5895,206 @@ fn specification<'file>(
     Value::default()
 }
 
-unsafe fn unit_factor<'file>(s: &Step<'file>, e: Entity<'file>, angle: bool, depth: i32) -> f64 {
+fn unit_factor(s: &Step<'_>, e: Entity<'_>, angle: bool, depth: i32) -> f64 {
     if depth > 4
         || !eq(
             arg(e, 1),
-            if (angle as i32) != 0 {
+            if angle {
                 c".PLANEANGLEUNIT."
             } else {
                 c".LENGTHUNIT."
             },
         )
     {
-        return 0.0f64;
+        return 0.;
     }
-    if (isa(e, c"IFCSIUNIT") as i32) != 0
-        && (eq(
-            arg(e, 3),
-            if (angle as i32) != 0 {
-                c".RADIAN."
-            } else {
-                c".METRE."
-            },
-        ) as i32)
-            != 0
-    {
-        #[repr(C)]
-        #[derive(Copy, Clone)]
-        struct IfcRecord2349 {
-            pub prefix: &'static CStr,
-            pub factor: f64,
+    if isa(e, c"IFCSIUNIT") && eq(arg(e, 3), if angle { c".RADIAN." } else { c".METRE." }) {
+        let prefix = arg(e, 2);
+        return [
+            (c"$", 1.),
+            (c".MILLI.", 0.001),
+            (c".CENTI.", 0.01),
+            (c".DECI.", 0.1),
+            (c".KILO.", 1000.),
+            (c".MICRO.", 1e-6),
+            (c".DECA.", 10.),
+            (c".HECTO.", 100.),
+            (c".NANO.", 1e-9),
+        ]
+        .into_iter()
+        .find(|(name, _)| eq(prefix, name))
+        .map_or(0., |(_, scale)| scale);
+    }
+    if !isa(e, c"IFCCONVERSIONBASEDUNIT") && !isa(e, c"IFCCONVERSIONBASEDUNITWITHOFFSET") {
+        return 0.;
+    }
+    let factor = link_to(s, e, 3);
+    let x = real(arg(factor, 0)) * unit_factor(s, link_to(s, factor, 1), angle, depth + 1);
+    if x > 0. {
+        return x;
+    }
+    let mut name = [0i8; 1024];
+    label(arg(e, 2), &mut name);
+    let name = fixed_cstr(&name).to_bytes();
+    if angle {
+        if contains_term(name, b"degree") || name.eq_ignore_ascii_case(b"deg") {
+            return std::f64::consts::PI / 180.;
         }
-        const PREFIXES: [IfcRecord2349; 9] = [
-            IfcRecord2349 {
-                prefix: c"$",
-                factor: 1.0f64,
-            },
-            IfcRecord2349 {
-                prefix: c".MILLI.",
-                factor: 0.001f64,
-            },
-            IfcRecord2349 {
-                prefix: c".CENTI.",
-                factor: 0.01f64,
-            },
-            IfcRecord2349 {
-                prefix: c".DECI.",
-                factor: 0.1f64,
-            },
-            IfcRecord2349 {
-                prefix: c".KILO.",
-                factor: 1000.0f64,
-            },
-            IfcRecord2349 {
-                prefix: c".MICRO.",
-                factor: 1e-06f64,
-            },
-            IfcRecord2349 {
-                prefix: c".DECA.",
-                factor: 10.0f64,
-            },
-            IfcRecord2349 {
-                prefix: c".HECTO.",
-                factor: 100.0f64,
-            },
-            IfcRecord2349 {
-                prefix: c".NANO.",
-                factor: 1e-09f64,
-            },
-        ];
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[IfcRecord2349; 9]>() / size_of::<IfcRecord2349>()) as i32)) {
-                if eq(arg(e, 2), PREFIXES[i as usize].prefix) {
-                    return PREFIXES[i as usize].factor;
-                }
-                i += 1;
-            }
+        if contains_term(name, b"gradian") || name.eq_ignore_ascii_case(b"gon") {
+            return std::f64::consts::PI / 200.;
+        }
+    } else {
+        if contains_term(name, b"feet|foot") || name.eq_ignore_ascii_case(b"ft") {
+            return 12. * 0.0254;
+        }
+        if contains_term(name, b"inch") {
+            return 0.0254;
         }
     }
-    if (isa(e, c"IFCCONVERSIONBASEDUNIT") as i32) != 0
-        || (isa(e, c"IFCCONVERSIONBASEDUNITWITHOFFSET") as i32) != 0
-    {
-        let factor: Entity<'file> = link_to(s, e, 3);
-        let x: f64 = real(arg(factor, 0)) * unit_factor(s, link_to(s, factor, 1), angle, depth + 1);
-        if x > 0.0f64 {
-            return x;
-        }
-        let mut name: [i8; 1024] = [0; 1024];
-        label(arg(e, 2), &mut name);
-        if angle {
-            if (has_term(&raw mut name as *mut i8, c"degree".as_ptr().cast_mut()) as i32) != 0
-                || _stricmp(&raw mut name as *mut i8, c"deg".as_ptr().cast_mut()) == 0
-            {
-                return 3.141592653589793f64 / 180.0f64;
-            }
-            if (has_term(&raw mut name as *mut i8, c"gradian".as_ptr().cast_mut()) as i32) != 0
-                || _stricmp(&raw mut name as *mut i8, c"gon".as_ptr().cast_mut()) == 0
-            {
-                return 3.141592653589793f64 / 200.0f64;
-            }
-            return 0.0f64;
-        }
-        if (has_term(&raw mut name as *mut i8, c"feet|foot".as_ptr().cast_mut()) as i32) != 0
-            || _stricmp(&raw mut name as *mut i8, c"ft".as_ptr().cast_mut()) == 0
-        {
-            return 12.0f64 * 0.0254f64;
-        }
-        if has_term(&raw mut name as *mut i8, c"inch".as_ptr().cast_mut()) {
-            return 0.0254f64;
-        }
-    }
-    return 0.0f64;
+    0.
 }
 
-unsafe fn read_angle<'file>(cfg: *mut Json, key: *mut i8, angles: Value<'file>, limit: f64) {
+fn read_angle(cfg: &mut PlanEdit<'_>, key: &CStr, angles: Value<'_>, limit: f64) {
     if nth(angles, 2).is_null() {
         return;
     }
-    let d: f64 = real(nth(angles, 0));
-    let m: f64 = real(nth(angles, 1));
-    let sec: f64 = real(nth(angles, 2));
-    let fraction: f64 = real(nth(angles, 3));
-    let x: f64 = fabs(d) + (fabs(m) + (fabs(sec) + fabs(fraction) * 1e-06f64) / 60.0f64) / 60.0f64;
-    if x <= limit && fabs(m) < 60.0f64 && fabs(sec) < 60.0f64 && fabs(fraction) < 1000000.0f64 {
-        setnum(
-            cfg,
-            key,
-            if d < 0.0f64 || m < 0.0f64 || sec < 0.0f64 || fraction < 0.0f64 {
-                (-x)
-            } else {
-                x
-            },
-        );
+    let [d, m, sec, fraction] = std::array::from_fn(|i| real(nth(angles, i as i32)));
+    let x = d.abs() + (m.abs() + (sec.abs() + fraction.abs() * 1e-6) / 60.) / 60.;
+    if x <= limit && m.abs() < 60. && sec.abs() < 60. && fraction.abs() < 1e6 {
+        let negative = [d, m, sec, fraction].into_iter().any(|x| x < 0.);
+        cfg.set_number(key, if negative { -x } else { x });
     }
 }
 
-unsafe fn container_of<'file>(mut e: Entity<'file>) -> Entity<'file> {
-    {
-        let mut i: i32 = 0;
-        while !e.is_null() && i < 32 {
-            {
-                if !e.link(Relation::Level).is_null() {
-                    return e.link(Relation::Level);
-                }
-                if isa(e, c"IFCBUILDINGSTOREY") {
-                    return e;
-                }
-            }
-            {
-                i += 1;
-                e = e.link(Relation::Parent)
-            };
+fn container_of(mut e: Entity<'_>) -> Entity<'_> {
+    for _ in 0..32 {
+        if e.is_null() {
+            break;
         }
+        let level = e.link(Relation::Level);
+        if !level.is_null() {
+            return level;
+        }
+        if isa(e, c"IFCBUILDINGSTOREY") {
+            return e;
+        }
+        e = e.link(Relation::Parent);
     }
-    return Entity::default();
+    Entity::default()
 }
 
-unsafe fn relationships<'file>(s: &mut Step<'file>, p: *mut Json) -> bool {
-    let mut units0: Entity<'file> = Entity::default();
-    let mut context: Entity<'file> = Entity::default();
-    let mut u: Entity<'file> = Entity::default();
-    let mut angle: Entity<'file> = Entity::default();
-    let cfg: *mut Json = ensure(p, c"settings".as_ptr().cast_mut(), OBJECT);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < item_count(s) {
-            {
-                let e: Entity<'file> = item_at(s, i);
-                if (isa(e, c"IFCPROJECT") as i32) != 0 && s.project.is_null() {
-                    s.project = e;
-                    let mut guid: [i8; 1024] = [0; 1024];
-                    label(arg(e, 0), &mut guid);
-                    expand_project(p, &raw mut guid as *mut i8);
-                    let a: Entity<'file> = link_to(s, e, 8);
-                    if !a.is_null() {
-                        units0 = a;
+fn relationships<'file>(s: &mut Step<'file>, mut plan: PlanEdit<'_>) -> bool {
+    let mut units0 = Entity::default();
+    let mut context = Entity::default();
+    let mut u = Entity::default();
+    let mut angle = Entity::default();
+    // Keep the original order of inserted plan members.
+    plan.ensure_object(c"settings");
+    for i in 0..item_count(s) {
+        let e = item_at(s, i);
+        if isa(e, c"IFCPROJECT") && s.project.is_null() {
+            s.project = e;
+            let mut guid = [0; 1024];
+            label(arg(e, 0), &mut guid);
+            expand_project(&mut plan, fixed_cstr(&guid));
+            let assignment = link_to(s, e, 8);
+            if !assignment.is_null() {
+                units0 = assignment
+            }
+        } else if isa(e, c"IFCUNITASSIGNMENT") && units0.is_null() {
+            units0 = e;
+        } else if isa(e, c"IFCAPPLICATION") && s.application.is_null() {
+            s.application = e;
+        } else if isa(e, c"IFCSITE") && s.site.is_null() {
+            s.site = e;
+        } else if isa(e, c"IFCGEOMETRICREPRESENTATIONCONTEXT")
+            && (context.is_null() || eq(arg(e, 1), c"'Model'"))
+        {
+            context = e;
+        } else if isa(e, c"IFCRELVOIDSELEMENT") {
+            let opening = link_to(s, e, 5);
+            if !opening.is_null() {
+                opening.connect(Relation::Wall, link_to(s, e, 4))
+            }
+        } else if isa(e, c"IFCRELFILLSELEMENT") {
+            let opening = link_to(s, e, 4);
+            let fill = link_to(s, e, 5);
+            opening.connect(Relation::Fill, fill);
+            fill.connect(Relation::Opening, opening);
+        } else {
+            let contained = isa(e, c"IFCRELCONTAINEDINSPATIALSTRUCTURE");
+            let aggregate = isa(e, c"IFCRELAGGREGATES") || isa(e, c"IFCRELNESTS");
+            let bytype = isa(e, c"IFCRELDEFINESBYTYPE");
+            let material = isa(e, c"IFCRELASSOCIATESMATERIAL");
+            let props = isa(e, c"IFCRELDEFINESBYPROPERTIES");
+            if !contained && !aggregate && !bytype && !material && !props {
+                continue;
+            }
+            let parent = link_to(s, e, if aggregate { 4 } else { 5 });
+            if parent.is_null() {
+                continue;
+            }
+            for t in arg(e, if aggregate { 5 } else { 4 }).children() {
+                let obj = lookup(s, t);
+                if s.budget.exhausted() {
+                    return false;
+                }
+                if obj.is_null() || obj == parent {
+                    continue;
+                }
+                if material {
+                    obj.connect(Relation::Material, parent)
+                } else if bytype {
+                    obj.connect(Relation::InstanceType, parent)
+                } else if props {
+                    if s.links.len() >= MAX_ENTITIES as usize {
+                        return false;
                     }
-                } else if (isa(e, c"IFCUNITASSIGNMENT") as i32) != 0 && units0.is_null() {
-                    units0 = e;
-                } else if (isa(e, c"IFCAPPLICATION") as i32) != 0 && s.application.is_null() {
-                    s.application = e;
-                } else if (isa(e, c"IFCSITE") as i32) != 0 && s.site.is_null() {
-                    s.site = e;
-                } else if (isa(e, c"IFCGEOMETRICREPRESENTATIONCONTEXT") as i32) != 0
-                    && (context.is_null() || (eq(arg(e, 1), c"'Model'") as i32) != 0)
-                {
-                    context = e;
-                } else if isa(e, c"IFCRELVOIDSELEMENT") {
-                    let opening: Entity<'file> = link_to(s, e, 5);
-                    if !opening.is_null() {
-                        opening.connect(Relation::Wall, link_to(s, e, 4));
-                    }
-                } else if isa(e, c"IFCRELFILLSELEMENT") {
-                    let opening: Entity<'file> = link_to(s, e, 4);
-                    let fill: Entity<'file> = link_to(s, e, 5);
-                    if !opening.is_null() {
-                        opening.connect(Relation::Fill, fill);
-                    }
-                    if !fill.is_null() {
-                        fill.connect(Relation::Opening, opening);
-                    }
+                    s.links.push(Association {
+                        set: parent,
+                        next: obj.associations(),
+                    });
+                    obj.set_associations(s.links.len() as i32);
                 } else {
-                    let contained: bool = isa(e, c"IFCRELCONTAINEDINSPATIALSTRUCTURE");
-                    let aggregate: bool = (isa(e, c"IFCRELAGGREGATES") as i32) != 0
-                        || (isa(e, c"IFCRELNESTS") as i32) != 0;
-                    let bytype: bool = isa(e, c"IFCRELDEFINESBYTYPE");
-                    let mat: bool = isa(e, c"IFCRELASSOCIATESMATERIAL");
-                    let props: bool = isa(e, c"IFCRELDEFINESBYPROPERTIES");
-                    if !contained && !aggregate && !bytype && !mat && !props {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
+                    if aggregate || obj.link(Relation::Parent).is_null() {
+                        obj.connect(Relation::Parent, parent)
                     }
-                    let parent: Entity<'file> =
-                        link_to(s, e, if (aggregate as i32) != 0 { 4 } else { 5 });
-                    if parent.is_null() {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
+                    if isa(parent, c"IFCBUILDINGSTOREY") {
+                        obj.connect(Relation::Level, parent)
                     }
-                    let list: Value<'file> = arg(e, if (aggregate as i32) != 0 { 5 } else { 4 });
-                    'cycle2: for t in child_tokens(list) {
-                        let obj: Entity<'file> = lookup(s, t);
-                        if s.budget.exhausted() {
-                            return false;
-                        }
-                        if obj.is_null() || obj == parent {
-                            continue 'cycle2;
-                        }
-                        if mat {
-                            obj.connect(Relation::Material, parent);
-                        } else if bytype {
-                            obj.connect(Relation::InstanceType, parent);
-                        } else if props {
-                            let links = &mut s.links;
-                            if links.len() >= MAX_ENTITIES as usize {
-                                return false;
-                            }
-                            links.push(Association {
-                                set: parent,
-                                next: obj.associations(),
-                            });
-                            obj.set_associations(links.len() as i32);
-                        } else {
-                            if (aggregate as i32) != 0 || obj.link(Relation::Parent).is_null() {
-                                obj.connect(Relation::Parent, parent);
-                            }
-                            if isa(parent, c"IFCBUILDINGSTOREY") {
-                                obj.connect(Relation::Level, parent);
-                            }
-                            if contained {
-                                obj.mark_contained()
-                            }
-                        }
+                    if contained {
+                        obj.mark_contained()
                     }
                 }
             }
-            i += 1;
         }
     }
-    {
-        let mut i: i32 = 0;
-        while i < item_count(s) {
-            {
-                let e: Entity<'file> = item_at(s, i);
-                if !e.link(Relation::Parent).is_null() && e.link(Relation::Level).is_null() {
-                    e.connect(Relation::Level, container_of(e));
-                }
-            }
-            i += 1;
+    for i in 0..item_count(s) {
+        let e = item_at(s, i);
+        if !e.link(Relation::Parent).is_null() && e.link(Relation::Level).is_null() {
+            e.connect(Relation::Level, container_of(e));
         }
     }
-    let units: Value<'file> = arg(units0, 0);
-    for t in child_tokens(units) {
-        let entry: Entity<'file> = lookup(s, t);
-        if u.is_null() && (eq(arg(entry, 1), c".LENGTHUNIT.") as i32) != 0 {
-            u = entry;
+    for t in arg(units0, 0).children() {
+        let entry = lookup(s, t);
+        if u.is_null() && eq(arg(entry, 1), c".LENGTHUNIT.") {
+            u = entry
         }
-        if angle.is_null() && (eq(arg(entry, 1), c".PLANEANGLEUNIT.") as i32) != 0 {
-            angle = entry;
+        if angle.is_null() && eq(arg(entry, 1), c".PLANEANGLEUNIT.") {
+            angle = entry
         }
     }
     if u.is_null() || units0.is_null() {
-        {
-            let mut i: i32 = 0;
-            while i < item_count(s) {
-                {
-                    let entry: Entity<'file> = item_at(s, i);
-                    if (eq(arg(entry, 1), c".LENGTHUNIT.") as i32) != 0
-                        && (u.is_null() || !isa(entry, c"IFCSIUNIT"))
-                    {
-                        u = entry;
-                    }
-                    if units0.is_null()
-                        && (eq(arg(entry, 1), c".PLANEANGLEUNIT.") as i32) != 0
-                        && (angle.is_null() || !isa(entry, c"IFCSIUNIT"))
-                    {
-                        angle = entry;
-                    }
-                }
-                i += 1;
+        for i in 0..item_count(s) {
+            let entry = item_at(s, i);
+            if eq(arg(entry, 1), c".LENGTHUNIT.") && (u.is_null() || !isa(entry, c"IFCSIUNIT")) {
+                u = entry
+            }
+            if units0.is_null()
+                && eq(arg(entry, 1), c".PLANEANGLEUNIT.")
+                && (angle.is_null() || !isa(entry, c"IFCSIUNIT"))
+            {
+                angle = entry
             }
         }
     }
@@ -6231,46 +6124,25 @@ unsafe fn relationships<'file>(s: &mut Step<'file>, p: *mut Json) -> bool {
     .into_iter()
     .find(|(size, _)| (m - size).abs() < 1e-9)
     .map_or("custom length units", |(_, name)| name);
-    let marked: Value<'file> = unpack(specification(s, s.project, None, c"'PlanUnits'"));
-    setstr(
-        p,
-        c"units".as_ptr().cast_mut(),
-        if (eq(marked, c"'imperial'") as i32) != 0
-            || (!eq(marked, c"'metric'") && matches!(s.units, "feet" | "inches"))
-        {
-            c"imperial".as_ptr().cast_mut()
-        } else {
-            c"metric".as_ptr().cast_mut()
-        },
-    );
-    let grade: Value<'file> = specification(s, s.project, Some(c"'O3HD_Plan'"), c"'Grade'");
-    if ((eq(grade, c"IFCLENGTHMEASURE") as i32) != 0 && fabs(real(grade) * s.scale) < 1000000.0f64)
-    {
-        setnum(cfg, c"grade".as_ptr().cast_mut(), real(grade) * s.scale);
+    let marked = unpack(specification(s, s.project, None, c"'PlanUnits'"));
+    let imperial = eq(marked, c"'imperial'")
+        || (!eq(marked, c"'metric'") && matches!(s.units, "feet" | "inches"));
+    plan.set_text(c"units", if imperial { c"imperial" } else { c"metric" });
+    let mut cfg = plan.ensure_object(c"settings");
+    let grade = specification(s, s.project, Some(c"'O3HD_Plan'"), c"'Grade'");
+    let height = real(grade) * s.scale;
+    if eq(grade, c"IFCLENGTHMEASURE") && height.abs() < 1e6 {
+        cfg.set_number(c"grade", height);
     }
-    read_angle(
-        cfg,
-        c"latitude".as_ptr().cast_mut(),
-        arg(s.site, 9),
-        90.0f64,
-    );
-    read_angle(
-        cfg,
-        c"longitude".as_ptr().cast_mut(),
-        arg(s.site, 10),
-        180.0f64,
-    );
-    let north: Value<'file> = arg(link_to(s, context, 5), 0);
-    let x: f64 = real(nth(north, 0));
-    let y: f64 = real(nth(north, 1));
-    if hypot(x, y) > 0.0001f64 {
-        setnum(
-            cfg,
-            c"northAngle".as_ptr().cast_mut(),
-            (atan2(x, y) * 180.0f64) / 3.141592653589793f64,
-        );
+    read_angle(&mut cfg, c"latitude", arg(s.site, 9), 90.);
+    read_angle(&mut cfg, c"longitude", arg(s.site, 10), 180.);
+    let north = arg(link_to(s, context, 5), 0);
+    let x = real(nth(north, 0));
+    let y = real(nth(north, 1));
+    if hypot(x, y) > 0.0001 {
+        cfg.set_number(c"northAngle", atan2(x, y) * 180. / std::f64::consts::PI);
     }
-    return !s.budget.exhausted();
+    !s.budget.exhausted()
 }
 
 #[repr(C)]
@@ -6315,7 +6187,7 @@ fn transform(f: Frame, q: V3) -> V3 {
     return plus(f.start, vector_at(f, q));
 }
 
-unsafe fn coords<'file>(list: Value<'file>, scale: f64) -> V3 {
+fn coords<'file>(list: Value<'file>, scale: f64) -> V3 {
     return V3 {
         x: real(nth(list, 0)) * scale,
         y: real(nth(list, 1)) * scale,
@@ -6323,7 +6195,7 @@ unsafe fn coords<'file>(list: Value<'file>, scale: f64) -> V3 {
     };
 }
 
-unsafe fn direction<'file>(e: Entity<'file>, fallback: V3) -> V3 {
+fn direction<'file>(e: Entity<'file>, fallback: V3) -> V3 {
     return if (isa(e, c"IFCDIRECTION") as i32) != 0 {
         normalized(coords(arg(e, 0), 1.0f64))
     } else {
@@ -6331,7 +6203,7 @@ unsafe fn direction<'file>(e: Entity<'file>, fallback: V3) -> V3 {
     };
 }
 
-unsafe fn axes<'file>(s: &Step<'file>, parent: *mut Frame, e: Entity<'file>) -> bool {
+fn axes<'file>(s: &Step<'file>, parent: &mut Frame, e: Entity<'file>) -> bool {
     let two: bool = isa(e, c"IFCAXIS2PLACEMENT2D");
     if !two && !isa(e, c"IFCAXIS2PLACEMENT3D") {
         return false;
@@ -6355,7 +6227,7 @@ unsafe fn axes<'file>(s: &Step<'file>, parent: *mut Frame, e: Entity<'file>) -> 
         return false;
     }
     x = normal3(y, z);
-    (*parent) = Frame {
+    *parent = Frame {
         start: transform(*parent, start),
         x: vector_at(*parent, x),
         y: vector_at(*parent, y),
@@ -6364,12 +6236,7 @@ unsafe fn axes<'file>(s: &Step<'file>, parent: *mut Frame, e: Entity<'file>) -> 
     return true;
 }
 
-unsafe fn placement<'file>(
-    s: &Step<'file>,
-    parent: *mut Frame,
-    e: Entity<'file>,
-    depth: i32,
-) -> bool {
+fn placement<'file>(s: &Step<'file>, parent: &mut Frame, e: Entity<'file>, depth: i32) -> bool {
     if e.is_null() || !isa(e, c"IFCLOCALPLACEMENT") || depth > 48 {
         return false;
     }
@@ -6388,7 +6255,7 @@ fn compose_frame(f: Frame, d: Frame) -> Frame {
     };
 }
 
-unsafe fn mapping<'file>(s: &Step<'file>, f: *mut Frame, op: Entity<'file>) -> bool {
+fn mapping<'file>(s: &Step<'file>, f: &mut Frame, op: Entity<'file>) -> bool {
     let two: bool = (isa(op, c"IFCCARTESIANTRANSFORMATIONOPERATOR2D") as i32) != 0
         || (isa(op, c"IFCCARTESIANTRANSFORMATIONOPERATOR2DNONUNIFORM") as i32) != 0;
     if !two
@@ -6425,7 +6292,7 @@ unsafe fn mapping<'file>(s: &Step<'file>, f: *mut Frame, op: Entity<'file>) -> b
         return false;
     }
     let origin: V3 = coords(arg(link_to(s, op, 2), 0), s.scale);
-    (*f) = compose_frame(
+    *f = compose_frame(
         *f,
         Frame {
             start: origin,
@@ -6487,7 +6354,7 @@ impl Curve {
         out
     }
 }
-unsafe fn curve_point<'file>(s: &Step<'file>, out: &mut Curve, q: V3) {
+fn curve_point<'file>(s: &Step<'file>, out: &mut Curve, q: V3) {
     out.add(&s.budget, q);
 }
 
@@ -6521,7 +6388,7 @@ fn arc_points(a: [V3; 3]) -> Vec<V3> {
         .collect()
 }
 
-unsafe fn index_curve<'file>(s: &Step<'file>, e: Entity<'file>, f: Frame, out: &mut Curve) {
+fn index_curve<'file>(s: &Step<'file>, e: Entity<'file>, f: Frame, out: &mut Curve) {
     let mut points: Vec<V3> = Vec::new();
     for t in child_tokens(arg(link_to(s, e, 0), 0)) {
         if s.budget.exhausted() || points.len() >= MAX_POINTS as usize || nth(t, 1).is_null() {
@@ -6571,7 +6438,7 @@ unsafe fn index_curve<'file>(s: &Step<'file>, e: Entity<'file>, f: Frame, out: &
     }
 }
 
-unsafe fn ellipse_points<'file>(
+fn ellipse_points<'file>(
     s: &Step<'file>,
     out: &mut Curve,
     f: Frame,
@@ -6590,7 +6457,7 @@ unsafe fn ellipse_points<'file>(
     ) as i32;
     {
         let mut i: i32 = 0;
-        while i <= steps && !(*out).failed {
+        while i <= steps && !out.failed {
             {
                 let angle: f64 = a + (sweep * (i as f64)) / (steps as f64);
                 curve_point(
@@ -6611,30 +6478,24 @@ unsafe fn ellipse_points<'file>(
     }
 }
 
-unsafe fn curve_items<'file>(
-    s: &Step<'file>,
-    e: Entity<'file>,
-    f: Frame,
-    out: &mut Curve,
-    depth: i32,
-) {
-    if e.is_null() || ((*out).failed as i32) != 0 {
+fn curve_items<'file>(s: &Step<'file>, e: Entity<'file>, f: Frame, out: &mut Curve, depth: i32) {
+    if e.is_null() || (out.failed as i32) != 0 {
         return;
     }
     if depth > 10 || s.budget.exhausted() {
-        (*out).failed = true;
+        out.failed = true;
         return;
     }
     s.budget.charge();
     if (isa(e, c"IFCPOLYLINE") as i32) != 0 || (isa(e, c"IFCPOLYLOOP") as i32) != 0 {
         let list: Value<'file> = arg(e, 0);
         'cycle1: for t in child_tokens(list) {
-            if s.budget.exhausted() || ((*out).failed as i32) != 0 {
+            if s.budget.exhausted() || (out.failed as i32) != 0 {
                 break 'cycle1;
             }
             let point0: Entity<'file> = lookup(s, t);
             if !isa(point0, c"IFCCARTESIANPOINT") || nth(arg(point0, 0), 1).is_null() {
-                (*out).failed = true;
+                out.failed = true;
                 break 'cycle1;
             }
             curve_point(s, out, transform(f, coords(arg(point0, 0), s.scale)));
@@ -6646,7 +6507,7 @@ unsafe fn curve_items<'file>(
     {
         let list: Value<'file> = arg(e, 0);
         'cycle2: for t in child_tokens(list) {
-            if s.budget.exhausted() || ((*out).failed as i32) != 0 {
+            if s.budget.exhausted() || (out.failed as i32) != 0 {
                 break 'cycle2;
             }
             let part: Entity<'file> = lookup(s, t);
@@ -6704,7 +6565,7 @@ unsafe fn curve_items<'file>(
         }
         if (isa(basis, c"IFCCIRCLE") as i32) != 0 || (isa(basis, c"IFCELLIPSE") as i32) != 0 {
             let mut pos: Frame = IDENTITY;
-            if !axes(s, &raw mut pos, link_to(s, basis, 0)) {
+            if !axes(s, &mut pos, link_to(s, basis, 0)) {
                 return;
             }
             let rx: f64 = real(arg(basis, 1)) * s.scale;
@@ -6737,7 +6598,7 @@ unsafe fn curve_items<'file>(
                         } else if numbered[i as usize] {
                             param[i as usize] *= factor;
                         } else {
-                            (*out).failed = true;
+                            out.failed = true;
                             return;
                         }
                     }
@@ -6793,7 +6654,7 @@ unsafe fn curve_items<'file>(
     }
 }
 
-unsafe fn curve<'file>(s: &Step<'file>, e: Entity<'file>, f: Frame) -> Vec<V> {
+fn curve<'file>(s: &Step<'file>, e: Entity<'file>, f: Frame) -> Vec<V> {
     let mut out: Curve = Curve::default();
     curve_items(s, e, f, &mut out, 0);
     if out.failed {
@@ -6806,27 +6667,27 @@ unsafe fn curve<'file>(s: &Step<'file>, e: Entity<'file>, f: Frame) -> Vec<V> {
     return points;
 }
 
-unsafe fn profile_points<'file>(
+fn profile_points<'file>(
     s: &Step<'file>,
     profile: Entity<'file>,
     mut f: Frame,
     out: &mut Curve,
     depth: i32,
 ) {
-    if profile.is_null() || depth > 8 || ((*out).failed as i32) != 0 || s.budget.exhausted() {
+    if profile.is_null() || depth > 8 || (out.failed as i32) != 0 || s.budget.exhausted() {
         return;
     }
     s.budget.charge();
     if (isa(profile, c"IFCDERIVEDPROFILEDEF") as i32) != 0
         || (isa(profile, c"IFCMIRROREDPROFILEDEF") as i32) != 0
     {
-        if mapping(s, &raw mut f, link_to(s, profile, 3)) {
+        if mapping(s, &mut f, link_to(s, profile, 3)) {
             profile_points(s, link_to(s, profile, 2), f, out, depth + 1);
         }
     } else if isa(profile, c"IFCCOMPOSITEPROFILEDEF") {
         let list: Value<'file> = arg(profile, 2);
         'cycle1: for t in child_tokens(list) {
-            if s.budget.exhausted() || ((*out).failed as i32) != 0 {
+            if s.budget.exhausted() || (out.failed as i32) != 0 {
                 break 'cycle1;
             }
             profile_points(s, lookup(s, t), f, out, depth + 1);
@@ -6836,7 +6697,7 @@ unsafe fn profile_points<'file>(
     {
         curve_items(s, link_to(s, profile, 2), f, out, 0);
     } else {
-        if !eq(arg(profile, 2), c"$") && !axes(s, &raw mut f, link_to(s, profile, 2)) {
+        if !eq(arg(profile, 2), c"$") && !axes(s, &mut f, link_to(s, profile, 2)) {
             return;
         }
         let mut x: f64 = real(arg(profile, 3)) * s.scale;
@@ -6943,12 +6804,12 @@ fn convex_outline(points: &mut Vec<V>) {
     *points = h;
 }
 
-unsafe fn shape_reps<'file>(s: &Step<'file>, e: Entity<'file>) -> Value<'file> {
+fn shape_reps<'file>(s: &Step<'file>, e: Entity<'file>) -> Value<'file> {
     let q: Entity<'file> = link_to(s, e, 6);
     return arg(q, 2);
 }
 
-unsafe fn geometry<'file>(s: &Step<'file>, e: Entity<'file>, name: &CStr) -> Entity<'file> {
+fn geometry<'file>(s: &Step<'file>, e: Entity<'file>, name: &CStr) -> Entity<'file> {
     let list: Value<'file> = shape_reps(s, e);
     'cycle1: for t in child_tokens(list) {
         if s.budget.exhausted() {
@@ -7011,7 +6872,7 @@ fn ring_normal(ring: &[V3]) -> V3 {
 }
 
 /// The outer boundary of a face, or its first one.
-unsafe fn face_border<'file>(s: &Step<'file>, bounds: Value<'file>) -> Option<Entity<'file>> {
+fn face_border<'file>(s: &Step<'file>, bounds: Value<'file>) -> Option<Entity<'file>> {
     let mut border: Entity<'file> = Entity::default();
     for bound in child_tokens(bounds) {
         let item: Entity<'file> = lookup(s, bound);
@@ -7028,7 +6889,7 @@ unsafe fn face_border<'file>(s: &Step<'file>, bounds: Value<'file>) -> Option<En
     Some(border)
 }
 
-unsafe fn loop_points<'file>(s: &Step<'file>, border: Entity<'file>, f: Frame) -> Option<Vec<V3>> {
+fn loop_points<'file>(s: &Step<'file>, border: Entity<'file>, f: Frame) -> Option<Vec<V3>> {
     let loop_: Entity<'file> = link_to(s, border, 0);
     if !isa(loop_, c"IFCPOLYLOOP") {
         return None;
@@ -7057,7 +6918,7 @@ struct SlabFace<'file> {
 
 /// The original exporter also writes sloped slabs as a faceted solid with
 /// vertical edges. Only accept a pair of parallel, matching plan outlines.
-unsafe fn faceted_slab<'file>(
+fn faceted_slab<'file>(
     s: &Step<'file>,
     solid0: Entity<'file>,
     g: &mut Geometry<'file>,
@@ -7122,7 +6983,7 @@ struct Body<'a, 'file> {
     pub total: i32,
     pub failed: bool,
 }
-unsafe fn body_point<'file>(s: &Step<'file>, b: &mut Body<'_, 'file>, a: V3) {
+fn body_point<'file>(s: &Step<'file>, b: &mut Body<'_, 'file>, a: V3) {
     b.add(&s.budget, a);
 }
 
@@ -7152,13 +7013,8 @@ impl Body<'_, '_> {
     }
 }
 
-unsafe fn sweep_shape<'file>(
-    s: &Step<'file>,
-    e: Entity<'file>,
-    mut f: Frame,
-    b: &mut Body<'_, 'file>,
-) {
-    if !eq(arg(e, 1), c"$") && !axes(s, &raw mut f, link_to(s, e, 1)) {
+fn sweep_shape<'file>(s: &Step<'file>, e: Entity<'file>, mut f: Frame, b: &mut Body<'_, 'file>) {
+    if !eq(arg(e, 1), c"$") && !axes(s, &mut f, link_to(s, e, 1)) {
         return;
     }
     let profile: Entity<'file> = link_to(s, e, 0);
@@ -7237,14 +7093,14 @@ fn revolve(corner: V3, pivot: V3, axis: V3, angle: f64) -> [V3; 25] {
     })
 }
 
-unsafe fn body_item<'file>(
+fn body_item<'file>(
     s: &Step<'file>,
     e: Entity<'file>,
     mut f: Frame,
     b: &mut Body<'_, 'file>,
     depth: i32,
 ) {
-    if e.is_null() || ((*b).failed as i32) != 0 || s.budget.exhausted() || depth > 14 {
+    if e.is_null() || (b.failed as i32) != 0 || s.budget.exhausted() || depth > 14 {
         return;
     }
     s.budget.charge();
@@ -7263,10 +7119,10 @@ unsafe fn body_item<'file>(
         }
     } else if isa(e, c"IFCMAPPEDITEM") {
         let src: Entity<'file> = link_to(s, e, 0);
-        if !isa(src, c"IFCREPRESENTATIONMAP") || !mapping(s, &raw mut f, link_to(s, e, 1)) {
+        if !isa(src, c"IFCREPRESENTATIONMAP") || !mapping(s, &mut f, link_to(s, e, 1)) {
             return;
         }
-        if !eq(arg(src, 0), c"$") && !axes(s, &raw mut f, link_to(s, src, 0)) {
+        if !eq(arg(src, 0), c"$") && !axes(s, &mut f, link_to(s, src, 0)) {
             return;
         }
         parts = arg(link_to(s, src, 1), 3);
@@ -7307,14 +7163,14 @@ unsafe fn body_item<'file>(
     {
         let list: Value<'file> = arg(link_to(s, e, 0), 0);
         'cycle1: for t in child_tokens(list) {
-            if ((*b).failed as i32) != 0 || s.budget.exhausted() {
+            if (b.failed as i32) != 0 || s.budget.exhausted() {
                 break 'cycle1;
             }
             body_point(s, b, transform(f, coords(t, s.scale)));
         }
     } else if (isa(e, c"IFCBOUNDINGBOX") as i32) != 0 || (isa(e, c"IFCBLOCK") as i32) != 0 {
         if isa(e, c"IFCBLOCK") {
-            if !axes(s, &raw mut f, link_to(s, e, 0)) {
+            if !axes(s, &mut f, link_to(s, e, 0)) {
                 return;
             }
         } else {
@@ -7343,14 +7199,14 @@ unsafe fn body_item<'file>(
         }
     }
     'cycle3: for t in child_tokens(parts) {
-        if s.budget.exhausted() || ((*b).failed as i32) != 0 {
+        if s.budget.exhausted() || (b.failed as i32) != 0 {
             break 'cycle3;
         }
         body_item(s, lookup(s, t), f, b, depth + 1);
     }
 }
 
-unsafe fn rep_priority<'file>(rep: Entity<'file>) -> i32 {
+fn rep_priority<'file>(rep: Entity<'file>) -> i32 {
     let name: Value<'file> = arg(rep, 1);
     if (eq(name, c"'Body'") as i32) != 0
         || (eq(name, c"'Facetation'") as i32) != 0
@@ -7374,23 +7230,23 @@ unsafe fn rep_priority<'file>(rep: Entity<'file>) -> i32 {
     return 2;
 }
 
-unsafe fn slab_type<'file>(e: Entity<'file>) -> bool {
+fn slab_type<'file>(e: Entity<'file>) -> bool {
     return (isa(e, c"IFCSLAB") as i32) != 0
         || (isa(e, c"IFCSLABSTANDARDCASE") as i32) != 0
         || (isa(e, c"IFCSLABELEMENTEDCASE") as i32) != 0;
 }
 
-unsafe fn pad_type<'file>(e: Entity<'file>) -> bool {
+fn pad_type<'file>(e: Entity<'file>) -> bool {
     return ((isa(e, c"IFCFOOTING") as i32) != 0 && (eq(arg(e, 8), c".PAD_FOOTING.") as i32) != 0)
         || (isa(e, c"IFCPILE") as i32) != 0;
 }
 
-unsafe fn read_geometry<'file>(s: &Step<'file>, e: Entity<'file>, g: &mut Geometry<'file>) -> bool {
+fn read_geometry<'file>(s: &Step<'file>, e: Entity<'file>, g: &mut Geometry<'file>) -> bool {
     *g = Geometry {
         f: IDENTITY,
         ..Default::default()
     };
-    if !eq(arg(e, 5), c"$") && !placement(s, &raw mut g.f, link_to(s, e, 5), 0) {
+    if !eq(arg(e, 5), c"$") && !placement(s, &mut g.f, link_to(s, e, 5), 0) {
         return false;
     }
     if !valid_coord(g.f.start) {
@@ -7488,11 +7344,11 @@ struct Floor<'file> {
     pub has_placement: bool,
 }
 
-unsafe fn door_item<'file>(e: Entity<'file>) -> bool {
+fn door_item<'file>(e: Entity<'file>) -> bool {
     return (isa(e, c"IFCDOOR") as i32) != 0 || (isa(e, c"IFCDOORSTANDARDCASE") as i32) != 0;
 }
 
-unsafe fn window_item<'file>(e: Entity<'file>) -> bool {
+fn window_item<'file>(e: Entity<'file>) -> bool {
     return (isa(e, c"IFCWINDOW") as i32) != 0 || (isa(e, c"IFCWINDOWSTANDARDCASE") as i32) != 0;
 }
 
@@ -7534,7 +7390,7 @@ unsafe fn storeys<'file>(s: &mut Step<'file>, p: *mut Json, floors: *mut Floor<'
                 }
                 let z: f64 = real(arg(e, 9)) * s.scale;
                 let mut f: Frame = IDENTITY;
-                let placed: bool = placement(s, &raw mut f, link_to(s, e, 5), 0);
+                let placed: bool = placement(s, &mut f, link_to(s, e, 5), 0);
                 if !valid_coord(f.start) || fabs(z) > 100000000.0f64 {
                     return 0;
                 }
@@ -7909,7 +7765,7 @@ fn extents(points: &[V], u: V) -> Extents {
     };
 }
 
-unsafe fn wall_entity<'file>(e: Entity<'file>) -> bool {
+fn wall_entity<'file>(e: Entity<'file>) -> bool {
     return (isa(e, c"IFCWALL") as i32) != 0
         || (isa(e, c"IFCWALLSTANDARDCASE") as i32) != 0
         || (isa(e, c"IFCWALLELEMENTEDCASE") as i32) != 0
@@ -8431,7 +8287,7 @@ fn mid_span(points: &[V], profile: bool, u: V) -> (V, V) {
     return (add(box0.center, mul(u, lo)), add(box0.center, mul(u, hi)));
 }
 
-unsafe fn wall_path<'file>(s: &mut Step<'file>, e: Entity<'file>, f: Frame) -> Vec<V> {
+fn wall_path<'file>(s: &mut Step<'file>, e: Entity<'file>, f: Frame) -> Vec<V> {
     let mut path: Curve = Curve::default();
     for t in child_tokens(shape_reps(s, e)) {
         if s.budget.exhausted() {
@@ -9598,7 +9454,7 @@ unsafe fn import_site<'file>(s: &mut Step<'file>, p: *mut Json) {
         return;
     }
     let mut f: Frame = IDENTITY;
-    if !eq(arg(e, 5), c"$") && !placement(s, &raw mut f, link_to(s, e, 5), 0) {
+    if !eq(arg(e, 5), c"$") && !placement(s, &mut f, link_to(s, e, 5), 0) {
         return;
     }
     f.start.x -= s.shift.x;
@@ -9843,7 +9699,7 @@ unsafe fn import_opening<'file>(
     read_id(o, e, c"ifcGuid".as_ptr().cast_mut());
     if door {
         let mut f: Frame = IDENTITY;
-        placement(s, &raw mut f, link_to(s, fill, 5), 0);
+        placement(s, &mut f, link_to(s, fill, 5), 0);
         let swing: bool = dot(flat(f.y), perp(u)) < 0.0f64;
         setbool(o, c"swingRight".as_ptr().cast_mut(), swing);
         let mut op: Value<'file> = arg(fill, 11);
@@ -9886,7 +9742,7 @@ unsafe fn import_opening<'file>(
     return true;
 }
 
-unsafe fn furnishing<'file>(e: Entity<'file>) -> bool {
+fn furnishing<'file>(e: Entity<'file>) -> bool {
     if (isa(e, c"IFCFLOWTERMINAL") as i32) != 0
         || (isa(e, c"IFCBEAM") as i32) != 0
         || (isa(e, c"IFCBEAMSTANDARDCASE") as i32) != 0
@@ -9897,7 +9753,7 @@ unsafe fn furnishing<'file>(e: Entity<'file>) -> bool {
     CLASSES.iter().any(|rule| isa(e, rule.entity))
 }
 
-unsafe fn omit_item<'file>(s: &mut Step<'file>, e: Entity<'file>) {
+fn omit_item<'file>(s: &mut Step<'file>, e: Entity<'file>) {
     if e.consumed() {
         return;
     }
@@ -9922,7 +9778,7 @@ fn record_omission(omissions: &mut Vec<(String, i32)>, name: &[u8]) {
     }
 }
 
-unsafe fn is_opening<'file>(e: Entity<'file>) -> bool {
+fn is_opening<'file>(e: Entity<'file>) -> bool {
     return (isa(e, c"IFCOPENINGELEMENT") as i32) != 0
         || (isa(e, c"IFCOPENINGSTANDARDCASE") as i32) != 0;
 }
@@ -9932,7 +9788,8 @@ unsafe fn convert<'file>(s: &mut Step<'file>, p: *mut Json, skipped: &mut i32) -
     setnum(p, c"version".as_ptr().cast_mut(), 2.0f64);
     put(p, c"walls".as_ptr().cast_mut(), node(ARRAY));
     put(p, c"wallTypes".as_ptr().cast_mut(), node(ARRAY));
-    if !relationships(s, p) {
+    // SAFETY: the fresh drawing is uniquely owned until publication.
+    if !relationships(s, unsafe { PlanEdit::from_raw(p) }) {
         return false;
     }
     let n: i32 = storeys(s, p, &raw mut floors as *mut Floor);
@@ -10595,6 +10452,43 @@ mod tests {
         }
         assert_eq!(step.omissions.len(), 25);
         assert_eq!(step.omissions[24].0, "Other");
+    }
+
+    #[test]
+    fn checked_placements_reject_cycles_and_preserve_frame_and_unit_scaling() {
+        let source = file(
+            "",
+            concat!(
+                "#1=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);",
+                "#2=IFCCARTESIANPOINT((254.,508.,762.));",
+                "#3=IFCAXIS2PLACEMENT3D(#2,$,$);",
+                "#4=IFCLOCALPLACEMENT($,#3);",
+                "#5=IFCLOCALPLACEMENT(#4,#3);",
+                "#6=IFCLOCALPLACEMENT(#6,#3);",
+                "#7=IFCSIUNIT(*,.PLANEANGLEUNIT.,$,.RADIAN.);",
+                "#8=IFCCONVERSIONBASEDUNIT($,.PLANEANGLEUNIT.,'deg',$);",
+                "#9=IFCCARTESIANTRANSFORMATIONOPERATOR3DNONUNIFORM($,$,#2,2.,$,3.,4.);"
+            ),
+        );
+        let file = part21::parse(&source).unwrap();
+        let mut step = Step::start(&file, 1000);
+        let mut plan = json::Owned::empty_object();
+        assert!(relationships(&mut step, plan.edit()));
+        assert_eq!(step.units, "millimetres");
+        assert_eq!(plan.view().text(c"units"), c"metric");
+        assert_eq!(
+            unit_factor(&step, step.item(7), true, 0),
+            std::f64::consts::PI / 180.
+        );
+        let mut frame = IDENTITY;
+        assert!(placement(&step, &mut frame, step.item(4), 0));
+        assert!((frame.start.x - 20.).abs() < 1e-9 && (frame.start.y - 40.).abs() < 1e-9);
+        assert!(!placement(&step, &mut frame, step.item(5), 0));
+        assert!(mapping(&step, &mut frame, step.item(8)));
+        assert_eq!([frame.x.x, frame.y.y, frame.z.z], [2., 3., 4.]);
+        let limited = Step::start(&file, 2);
+        assert!(!placement(&limited, &mut frame, limited.item(4), 0));
+        assert!(limited.budget.exhausted());
     }
 
     #[test]
