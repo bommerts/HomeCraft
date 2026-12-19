@@ -359,15 +359,9 @@ pub(crate) fn cabinet_shape(spec: PlanRef<'_>, item: PlanRef<'_>) -> Cabinet {
     }
 }
 
-fn cabinet_data<'a>(lookup: SurfaceLookup<'a>, item: PlanRef<'a>) -> Cabinet {
+pub(crate) fn cabinet_dimensions<'a>(lookup: SurfaceLookup<'a>, item: PlanRef<'a>) -> Cabinet {
     let spec = cabinet_spec(lookup.loaded, item);
     let mut c = cabinet_shape(spec, item);
-    c.owner = item.as_ptr().cast_mut();
-    c.kind = spec.as_ptr().cast_mut();
-    c.props = item.field(c"props").as_ptr().cast_mut();
-    c.family = spec.text(c"family").as_ptr().cast_mut();
-    c.type_ = spec.text(c"type").as_ptr().cast_mut();
-    c.defaults = family_of(spec).as_ptr().cast_mut();
     if spec.is_null() {
         return c;
     }
@@ -383,6 +377,18 @@ fn cabinet_data<'a>(lookup: SurfaceLookup<'a>, item: PlanRef<'a>) -> Cabinet {
             c.recess = clamp(setting(c"toeDepth").as_number(3.), 0., c.depth * 0.5);
         }
     }
+    c
+}
+
+fn cabinet_data<'a>(lookup: SurfaceLookup<'a>, item: PlanRef<'a>) -> Cabinet {
+    let spec = cabinet_spec(lookup.loaded, item);
+    let mut c = cabinet_dimensions(lookup, item);
+    c.owner = item.as_ptr().cast_mut();
+    c.kind = spec.as_ptr().cast_mut();
+    c.props = item.field(c"props").as_ptr().cast_mut();
+    c.family = spec.text(c"family").as_ptr().cast_mut();
+    c.type_ = spec.text(c"type").as_ptr().cast_mut();
+    c.defaults = family_of(spec).as_ptr().cast_mut();
     c
 }
 

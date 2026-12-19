@@ -37,13 +37,13 @@ fn wall_contact(w: PlanRef<'_>, o: PlanRef<'_>, through: bool) -> bool {
     }
 }
 
-fn in_wall(plan: PlanRef<'_>, item: PlanRef<'_>) -> bool {
+pub(crate) fn in_wall(plan: PlanRef<'_>, item: PlanRef<'_>) -> bool {
     plan.field(c"walls")
         .children()
         .any(|wall| wall_contact(wall, item, true))
 }
 
-fn masonry_position(plan: PlanRef<'_>, item: PlanRef<'_>, inset: bool) -> Option<V> {
+pub(crate) fn masonry_position(plan: PlanRef<'_>, item: PlanRef<'_>, inset: bool) -> Option<V> {
     if inset == in_wall(plan, item) {
         return None;
     }

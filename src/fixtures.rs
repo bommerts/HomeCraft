@@ -1,4 +1,5 @@
 use crate::*;
+use std::ffi::{CStr, CString};
 unsafe fn item_of(o: *mut Json) -> *mut Json {
     return get(
         get(scene_library().data, c"items".as_ptr().cast_mut()),
@@ -54,47 +55,57 @@ pub unsafe extern "C" fn carries_object(parent: *mut Json, o: *mut Json) -> bool
         && (inserted_item(o) as i32) != 0;
 }
 
+fn catalog_item<'a>(lib: PlanRef<'a>, item: PlanRef<'_>) -> PlanRef<'a> {
+    lib.field(c"items").field(item.text(c"catalogId"))
+}
+
+fn surface_height<'a>(
+    lookup: SurfaceLookup<'a>,
+    parent: PlanRef<'a>,
+    counter: bool,
+) -> Option<f64> {
+    let def = catalog_item(lookup.loaded, parent);
+    if parent.is_null() || !def.text(c"special").is_empty() {
+        return None;
+    }
+    let height = if !cabinet_spec(lookup.loaded, parent).is_null() {
+        let c = cabinet_dimensions(lookup, parent);
+        if counter && !c.top {
+            return None;
+        }
+        c.z + c.height + c.thick
+    } else {
+        let surface = def.field(c"surface");
+        if counter || surface.is_null() || def.is(c"mount", c"ceiling") {
+            return None;
+        }
+        let mut h = parent.num(c"height");
+        if surface.kind() == NUMBER {
+            h = clamp(surface.scalar_number(), 0., h)
+        }
+        if surface.as_text() == c"table" && parent.field(c"props").option(c"chairs", true) {
+            h *= 30. / 38.;
+        }
+        parent.num(c"elevation") + h
+    };
+    height.is_finite().then_some(height)
+}
+
+fn fixture_offset(spec: PlanRef<'_>) -> f64 {
+    if spec.field(c"fx").is(c"counter", c"in") {
+        -0.5
+    } else {
+        0.
+    }
+}
+
 unsafe fn support_height(p: *mut Json, o: *mut Json, counter: bool) -> f64 {
-    if o.is_null() || (needs_surface(o) as i32) != 0 {
-        return f32::NAN as f64;
-    }
-    if !cabinet_type(o).is_null() {
-        let c: Cabinet = cabinet(p, o);
-        return if (counter as i32) != 0 && !c.top {
-            (f32::NAN as f64)
-        } else {
-            (c.z + c.height + c.thick)
-        };
-    }
-    let item: *mut Json = item_of(o);
-    let surface: *mut Json = get(item, c"surface".as_ptr().cast_mut());
-    if (counter as i32) != 0
-        || item.is_null()
-        || surface.is_null()
-        || (is(
-            item,
-            c"mount".as_ptr().cast_mut(),
-            c"ceiling".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        return f32::NAN as f64;
-    }
-    let mut height: f64 = num(o, c"height".as_ptr().cast_mut());
-    if (*surface).kind == NUMBER {
-        height = clamp((*surface).number, 0.0f64, height);
-    }
-    if strcmp(str(surface), c"table".as_ptr().cast_mut()) == 0
-        && (option(
-            get(o, c"props".as_ptr().cast_mut()),
-            c"chairs".as_ptr().cast_mut(),
-            true,
-        ) as i32)
-            != 0
-    {
-        height *= 30.0f64 / 38.0f64;
-    }
-    return num(o, c"elevation".as_ptr().cast_mut()) + height;
+    surface_height(
+        unsafe { SurfaceLookup::active(p) },
+        unsafe { PlanRef::from_raw(o) },
+        counter,
+    )
+    .unwrap_or(f64::NAN)
 }
 
 unsafe fn over_support(p: *mut Json, o: *mut Json, pos: V) -> bool {
@@ -214,17 +225,7 @@ unsafe fn remember_support(o: *mut Json, parent: *mut Json, dz: f64) {
 }
 
 unsafe fn standard_offset(o: *mut Json) -> f64 {
-    return if (is(
-        fixture(o),
-        c"counter".as_ptr().cast_mut(),
-        c"in".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-    {
-        (-0.5f64)
-    } else {
-        0.0f64
-    };
+    fixture_offset(unsafe { PlanRef::from_raw(item_of(o)) })
 }
 
 #[no_mangle]
@@ -743,86 +744,68 @@ pub unsafe extern "C" fn counter_cutout(o: *mut Json) -> *mut Json {
     return pts;
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn fixture_replacement(p: *mut Json, o: *mut Json, item: *mut Json) -> bool {
-    let def: *mut Json = item_of(o);
-    let fx: *mut Json = get(item, c"fx".as_ptr().cast_mut());
-    let initial: *mut Json = get(item, c"defaultProps".as_ptr().cast_mut());
-    if p.is_null()
-        || o.is_null()
+fn replace_fixture(lib: PlanRef<'_>, mut item: PlanEdit<'_>, replacement: PlanRef<'_>) -> bool {
+    let old = catalog_item(lib, item.view());
+    let fx = replacement.field(c"fx");
+    if item.view().is_null()
         || fx.is_null()
-        || !is(
-            fixture(o),
-            c"family".as_ptr().cast_mut(),
-            text(fx, c"family".as_ptr().cast_mut()),
-        )
-        || (is(o, c"catalogId".as_ptr().cast_mut(), id(item)) as i32) != 0
+        || !old.field(c"fx").is(c"family", fx.text(c"family"))
+        || item.view().is(c"catalogId", replacement.id())
     {
         return false;
     }
-    let back: V = rotate(
+    let back = rotate(
         v(
-            0.0f64,
-            (num(item, c"depth".as_ptr().cast_mut()) - num(o, c"depth".as_ptr().cast_mut()))
-                * 0.5f64,
+            0.,
+            (replacement.num(c"depth") - item.view().num(c"depth")) * 0.5,
         ),
-        num(o, c"rotation".as_ptr().cast_mut()),
+        item.view().num(c"rotation"),
     );
-    setxy(o, at_precision(add(xy(o), back)));
-    if fabs(num(o, c"elevation".as_ptr().cast_mut()) - num(def, c"elevation".as_ptr().cast_mut()))
-        < 0.0001f64
-    {
-        setnum(
-            o,
-            c"elevation".as_ptr().cast_mut(),
-            num(item, c"elevation".as_ptr().cast_mut()),
-        );
+    item.set_xy(at_precision(add(item.view().xy(), back)));
+    if (item.view().num(c"elevation") - old.num(c"elevation")).abs() < 0.0001 {
+        item.set_number(c"elevation", replacement.num(c"elevation"));
     }
-    let values: *mut Json = node(OBJECT);
-    let props: *mut Json = get(o, c"props".as_ptr().cast_mut());
-    {
-        let mut j: i32 = 0;
-        'cycle1: while j < count(initial) {
-            {
-                let a: *mut Json = at(initial, j);
-                if (*a).key.is_null() || (*(*a).key as i32) == 95 {
-                    {
-                        j += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let old: *mut Json = get(props, (*a).key);
-                put(values, (*a).key, copy(if !old.is_null() { old } else { a }));
-            }
-            j += 1;
-        }
+    let mut values = json::Owned::empty_object();
+    let props = item.view().field(c"props");
+    for field in replacement.field(c"defaultProps").children() {
+        let Some(key) = field.key().filter(|key| !key.to_bytes().starts_with(b"_")) else {
+            continue;
+        };
+        let previous = props.field(key);
+        values
+            .edit()
+            .copy_value(key, if previous.is_null() { field } else { previous });
     }
-    if count(values) != 0 {
-        put(o, c"props".as_ptr().cast_mut(), values);
+    if values.view().count() > 0 {
+        item.replace(c"props", values);
     } else {
-        drop(values);
-        unset(o, c"props".as_ptr().cast_mut());
+        item.unset(c"props");
     }
-    setstr(o, c"catalogId".as_ptr().cast_mut(), id(item));
-    setnum(
-        o,
-        c"width".as_ptr().cast_mut(),
-        num(item, c"width".as_ptr().cast_mut()),
-    );
-    setnum(
-        o,
-        c"depth".as_ptr().cast_mut(),
-        num(item, c"depth".as_ptr().cast_mut()),
-    );
-    setnum(
-        o,
-        c"height".as_ptr().cast_mut(),
-        num(item, c"height".as_ptr().cast_mut()),
-    );
-    if needs_surface(o) {
-        unset(o, c"host".as_ptr().cast_mut());
+    item.set_text(c"catalogId", replacement.id());
+    for key in [c"width", c"depth", c"height"] {
+        item.set_number(key, replacement.num(key));
     }
-    return true;
+    if !catalog_item(lib, item.view()).text(c"special").is_empty() {
+        item.unset(c"host")
+    }
+    true
+}
+
+/// # Safety
+/// The item is editable. The replacement is an independent, readable
+/// catalog entry from a library live until the change completes.
+#[no_mangle]
+pub unsafe extern "C" fn fixture_replacement(p: *mut Json, o: *mut Json, item: *mut Json) -> bool {
+    if p.is_null() || o.is_null() {
+        return false;
+    }
+    unsafe {
+        replace_fixture(
+            PlanRef::from_raw(scene_library().data),
+            PlanEdit::from_raw(o),
+            PlanRef::from_raw(item),
+        )
+    }
 }
 
 #[no_mangle]
@@ -1137,834 +1120,586 @@ pub unsafe extern "C" fn place_item(pos: V) -> *mut Json {
     return o;
 }
 
-unsafe fn fixture_types(o: *mut Json) -> *mut Json {
-    let rows: *mut Json = node(ARRAY);
-    let items: *mut Json = get(scene_library().data, c"items".as_ptr().cast_mut());
-    let family: *mut i8 = text(fixture(o), c"family".as_ptr().cast_mut());
-    if (*family) != 0 {
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < count(items) {
-                {
-                    let item: *mut Json = at(items, i);
-                    let fx: *mut Json = get(item, c"fx".as_ptr().cast_mut());
-                    if !is(fx, c"family".as_ptr().cast_mut(), family) {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    let row: *mut Json = list_row(
-                        rows,
-                        if (*text(fx, c"variant".as_ptr().cast_mut()) as i32) != 0 {
-                            text(fx, c"variant".as_ptr().cast_mut())
-                        } else {
-                            text(item, c"name".as_ptr().cast_mut())
-                        },
-                        text(fx, c"spec".as_ptr().cast_mut()),
-                    );
-                    setstr(row, c"id".as_ptr().cast_mut(), id(item));
-                }
-                i += 1;
-            }
-        }
+fn fixture_types(lib: PlanRef<'_>, fx: PlanRef<'_>) -> json::Owned {
+    let family = fx.text(c"family");
+    let mut rows = json::Owned::empty_array();
+    if family.is_empty() {
+        return rows;
     }
-    return rows;
+    for item in lib.field(c"items").children() {
+        let spec = item.field(c"fx");
+        if !spec.is(c"family", family) {
+            continue;
+        }
+        let variant = spec.text(c"variant");
+        let mut row = json::Owned::empty_object();
+        row.edit().set_text(
+            c"label",
+            if variant.is_empty() {
+                item.text(c"name")
+            } else {
+                variant
+            },
+        );
+        row.edit().set_text(c"hint", spec.text(c"spec"));
+        row.edit().set_text(c"id", item.id());
+        rows.edit().append_owned(row);
+    }
+    rows
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn change_table_seating(o: *mut Json, on: bool) {
-    let props: *mut Json = ensure(o, c"props".as_ptr().cast_mut(), OBJECT);
-    if (on as i32) == (option(props, c"chairs".as_ptr().cast_mut(), true) as i32) {
+fn adjust_seating(mut item: PlanEdit<'_>, on: bool) {
+    if item.ensure_object(c"props").view().option(c"chairs", true) == on {
         return;
     }
-    let shift: f64 = (if (on as i32) != 0 { 28 } else { (-28i32) }) as f64;
-    if !is(
-        o,
-        c"catalogId".as_ptr().cast_mut(),
-        c"furn-dining-table-4".as_ptr().cast_mut(),
-    ) {
-        setnum(
-            o,
-            c"width".as_ptr().cast_mut(),
-            fmax(12.0f64, num(o, c"width".as_ptr().cast_mut()) + shift),
-        );
+    let shift = if on { 28. } else { -28. };
+    if !item.view().is(c"catalogId", c"furn-dining-table-4") {
+        item.set_number(c"width", fmax(12., item.view().num(c"width") + shift));
     }
-    setnum(
-        o,
-        c"depth".as_ptr().cast_mut(),
-        fmax(12.0f64, num(o, c"depth".as_ptr().cast_mut()) + shift),
+    item.set_number(c"depth", fmax(12., item.view().num(c"depth") + shift));
+    item.set_number(
+        c"height",
+        item.view().num(c"height") * if on { 38. / 30. } else { 30. / 38. },
     );
-    setnum(
-        o,
-        c"height".as_ptr().cast_mut(),
-        num(o, c"height".as_ptr().cast_mut())
-            * (if (on as i32) != 0 {
-                (38.0f64 / 30.0f64)
-            } else {
-                (30.0f64 / 38.0f64)
-            }),
-    );
-    setbool(props, c"chairs".as_ptr().cast_mut(), on);
+    item.field(c"props").set_flag(c"chairs", on);
 }
 
-unsafe fn apply_options(o: *mut Json, draft: *mut Json) {
-    let p: *mut Json = plan();
-    let changes: *mut Json = get(draft, c"props".as_ptr().cast_mut());
-    if !get(draft, c"catalogId".as_ptr().cast_mut()).is_null() {
-        fixture_replacement(
-            p,
-            o,
-            get(
-                get(scene_library().data, c"items".as_ptr().cast_mut()),
-                text(draft, c"catalogId".as_ptr().cast_mut()),
-            ),
-        );
+/// # Safety
+/// The object is editable for the duration of the size change.
+#[no_mangle]
+pub unsafe extern "C" fn change_table_seating(o: *mut Json, on: bool) {
+    adjust_seating(unsafe { PlanEdit::from_raw(o) }, on)
+}
+
+fn fixture_sizes(lib: PlanRef<'_>, mut item: PlanEdit<'_>, draft: PlanRef<'_>) {
+    if !draft.field(c"catalogId").is_null() {
+        replace_fixture(lib, item.reborrow(), catalog_item(lib, draft));
     }
-    if !get(changes, c"chairs".as_ptr().cast_mut()).is_null() {
-        change_table_seating(o, flag(changes, c"chairs".as_ptr().cast_mut()));
+    let changes = draft.field(c"props");
+    if !changes.field(c"chairs").is_null() {
+        adjust_seating(item.reborrow(), changes.flag(c"chairs"))
     }
-    if !get(changes, c"seat".as_ptr().cast_mut()).is_null() {
-        setnum(
-            o,
-            c"height".as_ptr().cast_mut(),
-            (if (is(
-                changes,
-                c"seat".as_ptr().cast_mut(),
-                c"counter".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                35
+    if !changes.field(c"seat").is_null() {
+        item.set_number(
+            c"height",
+            if changes.is(c"seat", c"counter") {
+                35.
             } else {
-                41
-            }) as f64,
-        );
+                41.
+            },
+        )
     }
-    if !get(changes, c"hearthDepth".as_ptr().cast_mut()).is_null()
-        && get(draft, c"depth".as_ptr().cast_mut()).is_null()
-    {
-        let diff: f64 = num(changes, c"hearthDepth".as_ptr().cast_mut())
-            - num(
-                get(o, c"props".as_ptr().cast_mut()),
-                c"hearthDepth".as_ptr().cast_mut(),
-            );
-        setnum(
-            o,
-            c"depth".as_ptr().cast_mut(),
-            num(o, c"depth".as_ptr().cast_mut()) + diff,
-        );
-        setxy(
-            o,
-            add(
-                xy(o),
-                rotate(
-                    v(0.0f64, diff * 0.5f64),
-                    num(o, c"rotation".as_ptr().cast_mut()),
-                ),
-            ),
-        );
+    if !changes.field(c"hearthDepth").is_null() && draft.field(c"depth").is_null() {
+        let diff = changes.num(c"hearthDepth") - item.view().field(c"props").num(c"hearthDepth");
+        item.set_number(c"depth", item.view().num(c"depth") + diff);
+        item.set_xy(add(
+            item.view().xy(),
+            rotate(v(0., diff * 0.5), item.view().num(c"rotation")),
+        ));
     }
-    let place: bool = flag(draft, c"placeOnSupport".as_ptr().cast_mut());
-    unset(draft, c"placeOnSupport".as_ptr().cast_mut());
-    let offset: *mut Json = get(draft, c"_supportOffset".as_ptr().cast_mut());
+}
+
+fn fixture_parent<'a>(lookup: SurfaceLookup<'a>, item: PlanRef<'a>) -> Option<(PlanRef<'a>, f64)> {
+    let parent = lookup
+        .plan
+        .field(c"objects")
+        .find_id(item.field(c"host").id());
+    let counter = catalog_item(lookup.loaded, item).is(c"special", c"counter");
+    Some((parent, surface_height(lookup, parent, counter)?))
+}
+
+fn apply_options(
+    lib: PlanRef<'_>,
+    mut plan: PlanEdit<'_>,
+    index: i32,
+    mut draft: json::Owned,
+) -> bool {
+    fixture_sizes(lib, plan.field(c"objects").at(index), draft.view());
+    let place = draft.view().flag(c"placeOnSupport");
+    draft.edit().unset(c"placeOnSupport");
+    let view = plan.view();
+    let row = view.field(c"objects").at(index);
+    let offset = draft.view().field(c"_supportOffset");
     if !offset.is_null() {
-        let parent: *mut Json = find_id(
-            get(p, c"objects".as_ptr().cast_mut()),
-            id(get(o, c"host".as_ptr().cast_mut())),
+        let lookup = SurfaceLookup {
+            library: lib,
+            loaded: lib,
+            plan: view,
+        };
+        if let Some((_, top)) = fixture_parent(lookup, row) {
+            let z =
+                thousandth(top + fixture_offset(catalog_item(lib, row)) + offset.scalar_number());
+            draft.edit().set_number(c"elevation", z);
+        }
+        draft.edit().unset(c"_supportOffset");
+    }
+    let position = if !draft.view().field(c"inWall").is_null() {
+        let change = masonry_position(view, row, draft.view().flag(c"inWall"));
+        draft.edit().unset(c"inWall");
+        change
+    } else {
+        None
+    };
+    let mut item = plan.field(c"objects").into_at(index);
+    if let Some(q) = position {
+        item.set_xy(q)
+    }
+    item.merge_from(draft.view());
+    place
+}
+
+fn fixture_options(fields: &mut InspectorFields, spec: PlanRef<'_>, light: bool) {
+    let fx = spec.field(c"fx");
+    let defaults = spec.field(c"defaultProps");
+    let fixture = wide_str!("Fixture");
+    let fire = wide_str!("Fireplace");
+    let chimney = wide_str!("Chimney");
+    let furniture = wide_str!("Furniture");
+    let lighting = wide_str!("Lighting");
+    let has = |key: &CStr| !defaults.field(key).is_null();
+    if has(c"toCeiling") || fx.flag(c"toCeiling") {
+        fields
+            .add(
+                fixture,
+                c"props.toCeiling",
+                wide_str!("Extend to ceiling"),
+                CHECK_BOX,
+            )
+            .initial(1.);
+    }
+    if has(c"dispenser") {
+        fields.add(
+            fixture,
+            c"props.dispenser",
+            wide_str!("Ice and water dispenser"),
+            CHECK_BOX,
         );
-        let top: f64 = support_height(p, parent, inserted_item(o));
-        if (fpclassify(2, 1, -1i32, -2i32, 0, top as f64) <= 0) {
-            setnum(
-                draft,
-                c"elevation".as_ptr().cast_mut(),
-                thousandth(top + standard_offset(o) + (*offset).number),
+    }
+    if has(c"lid") {
+        fields
+            .add(fixture, c"props.lid", wide_str!("Lid position"), CHOICE)
+            .options(c"closed=Closed|open=Open");
+    }
+    if has(c"fittings") {
+        fields
+            .add(
+                fixture,
+                c"props.fittings",
+                wide_str!("Spout and valve"),
+                CHECK_BOX,
+            )
+            .initial(1.);
+    }
+    if has(c"shower") {
+        fields.add(
+            fixture,
+            c"props.shower",
+            wide_str!("Shower head"),
+            CHECK_BOX,
+        );
+    }
+    if has(c"door") {
+        fields
+            .add(fixture, c"props.door", wide_str!("Door hinge"), CHOICE)
+            .initial(1.)
+            .options(c"left=Left|right=Right");
+    }
+    if has(c"fire") {
+        fields
+            .add(fire, c"props.fire", wide_str!("Fire lit"), CHECK_BOX)
+            .initial(1.);
+    }
+    if has(c"fireboxWidth") {
+        fields
+            .add(
+                fire,
+                c"props.fireboxWidth",
+                wide_str!("Firebox width"),
+                POSITIVE,
+            )
+            .range(36., 6., 180.);
+    }
+    if has(c"fireboxHeight") {
+        fields
+            .add(
+                fire,
+                c"props.fireboxHeight",
+                wide_str!("Firebox height"),
+                POSITIVE,
+            )
+            .range(29., 6., 180.);
+    }
+    if has(c"mantel") {
+        fields
+            .add(fire, c"props.mantel", wide_str!("Mantel"), CHECK_BOX)
+            .initial(1.);
+    }
+    if has(c"mantelHeight") {
+        fields
+            .add(
+                fire,
+                c"props.mantelHeight",
+                wide_str!("Mantel height"),
+                POSITIVE,
+            )
+            .range(54., 6., 360.);
+    }
+    if has(c"hearthDepth") {
+        fields
+            .add(
+                fire,
+                c"props.hearthDepth",
+                wide_str!("Hearth depth"),
+                DISTANCE,
+            )
+            .range(18., 0., 120.);
+    }
+    if has(c"hearthHeight") {
+        fields
+            .add(
+                fire,
+                c"props.hearthHeight",
+                wide_str!("Hearth height"),
+                DISTANCE,
+            )
+            .range(1., 0., 96.);
+    }
+    if has(c"pad") {
+        fields
+            .add(fire, c"props.pad", wide_str!("Hearth pad"), CHECK_BOX)
+            .initial(1.);
+    }
+    if has(c"chimney") {
+        let options = if spec.is(c"id", c"fx-fireplace-corner") {
+            c"auto=Automatic|none=None"
+        } else {
+            c"auto=Automatic|exterior=Exterior|none=None"
+        };
+        fields
+            .add(chimney, c"props.chimney", wide_str!("Chimney"), CHOICE)
+            .options(options);
+    }
+    if has(c"chimneyWidth") {
+        fields
+            .add(chimney, c"props.chimneyWidth", wide_str!("Width"), POSITIVE)
+            .range(30., 12., 240.);
+    }
+    if has(c"chimneyDepth") {
+        fields
+            .add(chimney, c"props.chimneyDepth", wide_str!("Depth"), POSITIVE)
+            .range(20., 12., 240.);
+    }
+    if has(c"pipe") {
+        fields
+            .add(chimney, c"props.pipe", wide_str!("Stovepipe"), CHOICE)
+            .options(c"ceiling=To ceiling|roof=Through roof|none=None");
+    }
+    if has(c"chairs") {
+        fields
+            .add(
+                furniture,
+                c"props.chairs",
+                wide_str!("Include chairs"),
+                CHECK_BOX,
+            )
+            .initial(1.);
+    }
+    if has(c"seats") {
+        let max = if spec.is(c"id", c"furn-loveseat") {
+            3.
+        } else {
+            4.
+        };
+        fields
+            .add(
+                furniture,
+                c"props.seats",
+                wide_str!("Seat cushions"),
+                INTEGER,
+            )
+            .range(3., 1., max);
+    }
+    if has(c"seat") {
+        fields
+            .add(furniture, c"props.seat", wide_str!("Seat height"), CHOICE)
+            .options(c"counter=Counter (24 in)|bar=Bar (30 in)");
+    }
+    if has(c"headboard") {
+        fields
+            .add(
+                furniture,
+                c"props.headboard",
+                wide_str!("Headboard"),
+                CHOICE,
+            )
+            .options(c"upholstered=Upholstered|panel=Panel|slat=Slats");
+    }
+    if has(c"shelves") {
+        fields
+            .add(furniture, c"props.shelves", wide_str!("Shelves"), INTEGER)
+            .range(4., 0., 12.);
+    }
+    if has(c"books") {
+        fields
+            .add(
+                furniture,
+                c"props.books",
+                wide_str!("Show books"),
+                CHECK_BOX,
+            )
+            .initial(1.);
+    }
+    if has(c"cover") {
+        fields.add(furniture, c"props.cover", wide_str!("Cover"), CHECK_BOX);
+    }
+    if has(c"lit") {
+        fields
+            .add(furniture, c"props.lit", wide_str!("Fire lit"), CHECK_BOX)
+            .initial(1.);
+    }
+    if has(c"state") {
+        fields
+            .add(furniture, c"props.state", wide_str!("Curtains"), CHOICE)
+            .options(c"open=Open|closed=Closed");
+    }
+    if !light && has(c"lumens") {
+        fields
+            .add(
+                lighting,
+                c"props.lumens",
+                wide_str!("Brightness in lumens"),
+                REAL_VALUE,
+            )
+            .range(800., 0., 200000.);
+    }
+    if !light && has(c"kelvin") {
+        fields
+            .add(
+                lighting,
+                c"props.kelvin",
+                wide_str!("Color temperature (K)"),
+                REAL_VALUE,
+            )
+            .range(2700., 1000., 15000.);
+    }
+    if has(c"surround") {
+        if fx.is(c"kind", c"Fireplace") {
+            fields.add(fire, c"props.surround", wide_str!("Surround"), CHECK_BOX);
+        } else {
+            fields
+                .add(
+                    fixture,
+                    c"props.surround",
+                    wide_str!("Surround walls"),
+                    CHOICE,
+                )
+                .options(c"three=Three walls|back=Back only|none=None");
+        }
+    }
+}
+
+fn fixture_fields(lookup: SurfaceLookup<'_>, item: PlanRef<'_>, stock: bool) -> InspectorFields {
+    let lib = lookup.loaded;
+    let spec = catalog_item(lib, item);
+    let fx = spec.field(c"fx");
+    let mut fields = InspectorFields::default();
+    let general = wide_str!("General");
+    let position = wide_str!("Position");
+    let types = fixture_types(lib, fx);
+    if types.view().count() > 1 {
+        fields
+            .add(general, c"catalogId", wide_str!("Type"), CHOICE)
+            .items(types);
+    }
+    fields.add(general, c"label", wide_str!("Label"), LABEL);
+    let minimum = if stock { 0.01 } else { 0.1 };
+    for (key, name) in [
+        (c"width", wide_str!("Width").as_slice()),
+        (c"depth", wide_str!("Depth")),
+        (c"height", wide_str!("Height")),
+    ] {
+        fields
+            .add(general, key, name, POSITIVE)
+            .range(24., minimum, 6000.);
+    }
+    fields
+        .add(
+            general,
+            c"elevation",
+            wide_str!("Bottom above floor"),
+            DISTANCE,
+        )
+        .range(0., -1200., 12000.);
+    fields.add(
+        general,
+        c"rotation",
+        wide_str!("Rotation in degrees"),
+        DEGREES,
+    );
+    fields.add(general, c"mirrored", wide_str!("Mirror"), CHECK_BOX);
+    fields.add(position, c"x", wide_str!("Center X"), DISTANCE);
+    fields.add(position, c"y", wide_str!("Center Y"), DISTANCE);
+    if stock && spec.is(c"layer", c"plants") {
+        fields
+            .add(
+                position,
+                c"props.followTerrain",
+                wide_str!("Sits on terrain"),
+                CHECK_BOX,
+            )
+            .initial(1.);
+    }
+    if !fx.text(c"spec").is_empty() {
+        fields
+            .add(position, c"_spec", wide_str!("Specification"), READ_FIELD)
+            .options(fx.text(c"spec"));
+    }
+    let length = |z| CString::new(plan_length_text(lookup.plan, z).as_bytes()).unwrap_or_default();
+    if !spec.text(c"special").is_empty() {
+        let counter = spec.is(c"special", c"counter");
+        if let Some((parent, top)) = fixture_parent(lookup, item) {
+            let name = if !parent.text(c"label").is_empty() {
+                parent.text(c"label")
+            } else {
+                catalog_item(lib, parent).text(c"name")
+            };
+            fields
+                .add(
+                    position,
+                    c"_host",
+                    if counter {
+                        wide_str!("Inserted into")
+                    } else {
+                        wide_str!("Sits on")
+                    },
+                    READ_FIELD,
+                )
+                .options(name);
+            let dz = thousandth(item.num(c"elevation") - top - fixture_offset(spec));
+            fields
+                .add(
+                    position,
+                    c"_supportOffset",
+                    if counter {
+                        wide_str!("Vertical offset")
+                    } else {
+                        wide_str!("Offset from surface")
+                    },
+                    DISTANCE,
+                )
+                .range(dz, -1200., 12000.);
+        } else {
+            fields.add(
+                position,
+                c"placeOnSupport",
+                wide_str!("Place on supporting surface"),
+                CHECK_BOX,
             );
         }
-        unset(draft, c"_supportOffset".as_ptr().cast_mut());
+        if counter {
+            let top = length(item.num(c"elevation") - fixture_offset(spec));
+            fields
+                .add(
+                    position,
+                    c"_counter",
+                    wide_str!("Counter height"),
+                    READ_FIELD,
+                )
+                .options(&top);
+        }
     }
-    if !get(draft, c"inWall".as_ptr().cast_mut()).is_null() {
-        masonry_wall(p, o, flag(draft, c"inWall".as_ptr().cast_mut()));
-        unset(draft, c"inWall".as_ptr().cast_mut());
+    if spec.is(c"id", c"fx-fireplace-masonry") {
+        fields
+            .add(position, c"inWall", wide_str!("Built into wall"), CHECK_BOX)
+            .initial(f64::from(u8::from(in_wall(lookup.plan, item))));
     }
-    merge_fields(o, draft);
-    if place {
-        land_object(p, o, xy(o));
+    fixture_options(&mut fields, spec, provides_light(lib, item));
+    if let Some(stack) = chimney_shape(lib, lookup.plan, item) {
+        fields
+            .add(
+                wide_str!("Chimney"),
+                c"_top",
+                wide_str!("Top elevation"),
+                READ_FIELD,
+            )
+            .options(&length(stack.top));
     }
+    fields
 }
 
+fn fixture_defaults(item: PlanRef<'_>, spec: PlanRef<'_>) -> Option<json::Owned> {
+    let mut defaults = item.duplicate()?;
+    let mut props = json::Owned::empty_object();
+    props.edit().merge_from(spec.field(c"defaultProps"));
+    props.edit().merge_from(item.field(c"props"));
+    defaults.edit().replace(c"props", props);
+    Some(defaults)
+}
+
+/// # Safety
+/// The active drawing and library belong to this thread. The original
+/// identity is looked up again after the modal inspector returns.
 #[no_mangle]
 pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
-    let it: *mut Json = item_of(o);
-    let fx: *mut Json = fixture(o);
-    let stock: bool =
-        (get(it, c"collection".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json));
-    if it.is_null()
-        || (!stock && fx.is_null() && strncmp(id(it), c"furn-".as_ptr().cast_mut(), 5usize) != 0)
+    if !on_editor_thread() || o.is_null() {
+        return false;
+    }
+    let lookup = unsafe { SurfaceLookup::active(plan()) };
+    let Some(target) = DrawingRow::capture(lookup.plan, c"objects", o) else {
+        return false;
+    };
+    let item = lookup.plan.field(c"objects").resolve_child(o);
+    let spec = catalog_item(lookup.loaded, item);
+    let stock = !spec.field(c"collection").is_null();
+    if spec.is_null()
+        || (!stock && spec.field(c"fx").is_null() && !spec.id().to_bytes().starts_with(b"furn-"))
     {
         return false;
     }
-    let types: *mut Json = fixture_types(o);
-    let draft: *mut Json = node(OBJECT);
-    let initial: *mut Json = copy(o);
-    let defaults: *mut Json = get(it, c"defaultProps".as_ptr().cast_mut());
-    let values: *mut Json = node(OBJECT);
-    merge_fields(values, defaults);
-    merge_fields(values, get(o, c"props".as_ptr().cast_mut()));
-    put(initial, c"props".as_ptr().cast_mut(), values);
-    let minimum: f64 = if (stock as i32) != 0 { 0.01f64 } else { 0.1f64 };
-    let mut own: [Setting; 9] = [
-        Setting {
-            page: wide_ptr!("General"),
-            path: c"label".as_ptr().cast_mut(),
-            label: wide_ptr!("Label"),
-            type_: LABEL,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("General"),
-            path: c"width".as_ptr().cast_mut(),
-            label: wide_ptr!("Width"),
-            type_: POSITIVE,
-            initial: 24.0f64,
-            min: minimum,
-            max: 6000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("General"),
-            path: c"depth".as_ptr().cast_mut(),
-            label: wide_ptr!("Depth"),
-            type_: POSITIVE,
-            initial: 24.0f64,
-            min: minimum,
-            max: 6000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("General"),
-            path: c"height".as_ptr().cast_mut(),
-            label: wide_ptr!("Height"),
-            type_: POSITIVE,
-            initial: 24.0f64,
-            min: minimum,
-            max: 6000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("General"),
-            path: c"elevation".as_ptr().cast_mut(),
-            label: wide_ptr!("Bottom above floor"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -1200i32 as f64,
-            max: 12000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("General"),
-            path: c"rotation".as_ptr().cast_mut(),
-            label: wide_ptr!("Rotation in degrees"),
-            type_: DEGREES,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("General"),
-            path: c"mirrored".as_ptr().cast_mut(),
-            label: wide_ptr!("Mirror"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Position"),
-            path: c"x".as_ptr().cast_mut(),
-            label: wide_ptr!("Center X"),
-            type_: DISTANCE,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Position"),
-            path: c"y".as_ptr().cast_mut(),
-            label: wide_ptr!("Center Y"),
-            type_: DISTANCE,
-            ..Default::default()
-        },
-    ];
-    let mut f: [Setting; 64] = [Setting::default(); 64];
-    let mut n: i32 = 0;
-    if count(types) > 1 {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"catalogId".as_ptr().cast_mut(),
-            label: wide_ptr!("Type"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: types,
-        };
-    }
-    memcpy(
-        (&raw mut f as *mut Setting).offset(n as isize) as *mut c_void,
-        (&raw mut own as *mut Setting) as *mut c_void,
-        size_of::<[Setting; 9]>(),
-    );
-    n += ((size_of::<[Setting; 9]>() / size_of::<Setting>()) as i32);
-    if (stock as i32) != 0
-        && (is(
-            it,
-            c"layer".as_ptr().cast_mut(),
-            c"plants".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Position"),
-            path: c"props.followTerrain".as_ptr().cast_mut(),
-            label: wide_ptr!("Sits on terrain"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        };
-    }
-    let p: *mut Json = plan();
-    let mut counter_height: [i8; 64] = [0; 64];
-    let mut stack_height: [i8; 64] = [0; 64];
-    if (*text(fx, c"spec".as_ptr().cast_mut())) != 0 {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Position"),
-            path: c"_spec".as_ptr().cast_mut(),
-            label: wide_ptr!("Specification"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: text(fx, c"spec".as_ptr().cast_mut()),
-            ..Default::default()
-        };
-    }
-    if needs_surface(o) {
-        let parent: *mut Json = find_id(
-            get(p, c"objects".as_ptr().cast_mut()),
-            id(get(o, c"host".as_ptr().cast_mut())),
-        );
-        let counter: bool = inserted_item(o);
-        let top: f64 = support_height(p, parent, counter);
-        if (fpclassify(2, 1, -1i32, -2i32, 0, top as f64) <= 0) {
-            let name: *mut i8 = if (*text(parent, c"label".as_ptr().cast_mut()) as i32) != 0 {
-                text(parent, c"label".as_ptr().cast_mut())
-            } else {
-                text(item_of(parent), c"name".as_ptr().cast_mut())
-            };
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Position"),
-                path: c"_host".as_ptr().cast_mut(),
-                label: if (counter as i32) != 0 {
-                    wide_ptr!("Inserted into")
-                } else {
-                    wide_ptr!("Sits on")
-                },
-                type_: READ_FIELD,
-                initial: 0.0f64,
-                min: 0.0f64,
-                max: 0.0f64,
-                options: name,
-                ..Default::default()
-            };
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Position"),
-                path: c"_supportOffset".as_ptr().cast_mut(),
-                label: if (counter as i32) != 0 {
-                    wide_ptr!("Vertical offset")
-                } else {
-                    wide_ptr!("Offset from surface")
-                },
-                type_: DISTANCE,
-                initial: thousandth(
-                    num(o, c"elevation".as_ptr().cast_mut()) - top - standard_offset(o),
-                ),
-                min: -1200i32 as f64,
-                max: 12000.0f64,
-                ..Default::default()
-            };
-        } else {
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Position"),
-                path: c"placeOnSupport".as_ptr().cast_mut(),
-                label: wide_ptr!("Place on supporting surface"),
-                type_: CHECK_BOX,
-                ..Default::default()
-            };
-        }
-        if counter {
-            plan_length(
-                &raw mut counter_height as *mut i8,
-                num(o, c"elevation".as_ptr().cast_mut()) - standard_offset(o),
-                p,
-            );
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Position"),
-                path: c"_counter".as_ptr().cast_mut(),
-                label: wide_ptr!("Counter height"),
-                type_: READ_FIELD,
-                initial: 0.0f64,
-                min: 0.0f64,
-                max: 0.0f64,
-                options: &raw mut counter_height as *mut i8,
-                ..Default::default()
-            };
-        }
-    }
-    if is(
-        it,
-        c"id".as_ptr().cast_mut(),
-        c"fx-fireplace-masonry".as_ptr().cast_mut(),
-    ) {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Position"),
-            path: c"inWall".as_ptr().cast_mut(),
-            label: wide_ptr!("Built into wall"),
-            type_: CHECK_BOX,
-            initial: masonry_in_wall(plan(), o) as i32 as f64,
-            ..Default::default()
-        };
-    }
-    let mut optional: [Setting; 29] = [
-        Setting {
-            page: wide_ptr!("Fixture"),
-            path: c"props.toCeiling".as_ptr().cast_mut(),
-            label: wide_ptr!("Extend to ceiling"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Fixture"),
-            path: c"props.dispenser".as_ptr().cast_mut(),
-            label: wide_ptr!("Ice and water dispenser"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Fixture"),
-            path: c"props.lid".as_ptr().cast_mut(),
-            label: wide_ptr!("Lid position"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"closed=Closed|open=Open".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Fixture"),
-            path: c"props.fittings".as_ptr().cast_mut(),
-            label: wide_ptr!("Spout and valve"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Fixture"),
-            path: c"props.shower".as_ptr().cast_mut(),
-            label: wide_ptr!("Shower head"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Fixture"),
-            path: c"props.door".as_ptr().cast_mut(),
-            label: wide_ptr!("Door hinge"),
-            type_: CHOICE,
-            initial: 1.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"left=Left|right=Right".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Fireplace"),
-            path: c"props.fire".as_ptr().cast_mut(),
-            label: wide_ptr!("Fire lit"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Fireplace"),
-            path: c"props.fireboxWidth".as_ptr().cast_mut(),
-            label: wide_ptr!("Firebox width"),
-            type_: POSITIVE,
-            initial: 36.0f64,
-            min: 6.0f64,
-            max: 180.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Fireplace"),
-            path: c"props.fireboxHeight".as_ptr().cast_mut(),
-            label: wide_ptr!("Firebox height"),
-            type_: POSITIVE,
-            initial: 29.0f64,
-            min: 6.0f64,
-            max: 180.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Fireplace"),
-            path: c"props.mantel".as_ptr().cast_mut(),
-            label: wide_ptr!("Mantel"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Fireplace"),
-            path: c"props.mantelHeight".as_ptr().cast_mut(),
-            label: wide_ptr!("Mantel height"),
-            type_: POSITIVE,
-            initial: 54.0f64,
-            min: 6.0f64,
-            max: 360.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Fireplace"),
-            path: c"props.hearthDepth".as_ptr().cast_mut(),
-            label: wide_ptr!("Hearth depth"),
-            type_: DISTANCE,
-            initial: 18.0f64,
-            min: 0.0f64,
-            max: 120.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Fireplace"),
-            path: c"props.hearthHeight".as_ptr().cast_mut(),
-            label: wide_ptr!("Hearth height"),
-            type_: DISTANCE,
-            initial: 1.0f64,
-            min: 0.0f64,
-            max: 96.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Fireplace"),
-            path: c"props.pad".as_ptr().cast_mut(),
-            label: wide_ptr!("Hearth pad"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Chimney"),
-            path: c"props.chimney".as_ptr().cast_mut(),
-            label: wide_ptr!("Chimney"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: if (is(
-                it,
-                c"id".as_ptr().cast_mut(),
-                c"fx-fireplace-corner".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                c"auto=Automatic|none=None".as_ptr().cast_mut()
-            } else {
-                c"auto=Automatic|exterior=Exterior|none=None"
-                    .as_ptr()
-                    .cast_mut()
-            },
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Chimney"),
-            path: c"props.chimneyWidth".as_ptr().cast_mut(),
-            label: wide_ptr!("Width"),
-            type_: POSITIVE,
-            initial: 30.0f64,
-            min: 12.0f64,
-            max: 240.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Chimney"),
-            path: c"props.chimneyDepth".as_ptr().cast_mut(),
-            label: wide_ptr!("Depth"),
-            type_: POSITIVE,
-            initial: 20.0f64,
-            min: 12.0f64,
-            max: 240.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Chimney"),
-            path: c"props.pipe".as_ptr().cast_mut(),
-            label: wide_ptr!("Stovepipe"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"ceiling=To ceiling|roof=Through roof|none=None"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Furniture"),
-            path: c"props.chairs".as_ptr().cast_mut(),
-            label: wide_ptr!("Include chairs"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Furniture"),
-            path: c"props.seats".as_ptr().cast_mut(),
-            label: wide_ptr!("Seat cushions"),
-            type_: INTEGER,
-            initial: 3.0f64,
-            min: 1.0f64,
-            max: (if (is(
-                it,
-                c"id".as_ptr().cast_mut(),
-                c"furn-loveseat".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                3
-            } else {
-                4
-            }) as f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Furniture"),
-            path: c"props.seat".as_ptr().cast_mut(),
-            label: wide_ptr!("Seat height"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"counter=Counter (24 in)|bar=Bar (30 in)"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Furniture"),
-            path: c"props.headboard".as_ptr().cast_mut(),
-            label: wide_ptr!("Headboard"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"upholstered=Upholstered|panel=Panel|slat=Slats"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Furniture"),
-            path: c"props.shelves".as_ptr().cast_mut(),
-            label: wide_ptr!("Shelves"),
-            type_: INTEGER,
-            initial: 4.0f64,
-            min: 0.0f64,
-            max: 12.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Furniture"),
-            path: c"props.books".as_ptr().cast_mut(),
-            label: wide_ptr!("Show books"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Furniture"),
-            path: c"props.cover".as_ptr().cast_mut(),
-            label: wide_ptr!("Cover"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Furniture"),
-            path: c"props.lit".as_ptr().cast_mut(),
-            label: wide_ptr!("Fire lit"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Furniture"),
-            path: c"props.state".as_ptr().cast_mut(),
-            label: wide_ptr!("Curtains"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"open=Open|closed=Closed".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Lighting"),
-            path: c"props.lumens".as_ptr().cast_mut(),
-            label: wide_ptr!("Brightness in lumens"),
-            type_: REAL_VALUE,
-            initial: 800.0f64,
-            min: 0.0f64,
-            max: 200000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Lighting"),
-            path: c"props.kelvin".as_ptr().cast_mut(),
-            label: wide_ptr!("Color temperature (K)"),
-            type_: REAL_VALUE,
-            initial: 2700.0f64,
-            min: 1000.0f64,
-            max: 15000.0f64,
-            ..Default::default()
-        },
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[Setting; 29]>() / size_of::<Setting>()) as i32)) {
-            if (!get(defaults, optional[i as usize].path.offset(6isize)).is_null()
-                || (i == 0 && (flag(fx, c"toCeiling".as_ptr().cast_mut()) as i32) != 0))
-                && (!has_lights(o) || wcscmp(optional[i as usize].page, wide_ptr!("Lighting")) != 0)
-            {
-                f[{
-                    let old = n;
-                    n += 1;
-                    old
-                } as usize] = optional[i as usize];
-            }
-            i += 1;
-        }
-    }
-    if !get(defaults, c"surround".as_ptr().cast_mut()).is_null() {
-        if is(
-            fx,
-            c"kind".as_ptr().cast_mut(),
-            c"Fireplace".as_ptr().cast_mut(),
-        ) {
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Fireplace"),
-                path: c"props.surround".as_ptr().cast_mut(),
-                label: wide_ptr!("Surround"),
-                type_: CHECK_BOX,
-                ..Default::default()
-            };
-        } else {
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Fixture"),
-                path: c"props.surround".as_ptr().cast_mut(),
-                label: wide_ptr!("Surround walls"),
-                type_: CHOICE,
-                initial: 0.0f64,
-                min: 0.0f64,
-                max: 0.0f64,
-                options: c"three=Three walls|back=Back only|none=None"
-                    .as_ptr()
-                    .cast_mut(),
-                ..Default::default()
-            };
-        }
-    }
-    if let Some(stack) = chimney_shape(
-        PlanRef::from_raw(scene_library().data),
-        PlanRef::from_raw(p),
-        PlanRef::from_raw(o),
-    ) {
-        plan_length(&raw mut stack_height as *mut i8, stack.top, p);
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Chimney"),
-            path: c"_top".as_ptr().cast_mut(),
-            label: wide_ptr!("Top elevation"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut stack_height as *mut i8,
-            ..Default::default()
-        };
-    }
-    let mut title: [u16; 256] = [0; 256];
-    write_wide(&mut title, PlanRef::from_raw(it).text(c"name"));
-    let mut ui: Inspector = Inspector {
-        title: &raw mut title as *mut u16,
-        target: draft,
-        fields: &raw mut f as *mut Setting,
-        count: n,
-        defaults: initial,
-        ..Default::default()
+    let Some(mut defaults) = fixture_defaults(item, spec) else {
+        return false;
     };
-    let mut panel: LightPanel = LightPanel::default();
-    let light: bool = has_lights(o);
-    if light {
-        append_light_fields(&raw mut ui, &raw mut f as *mut Setting, &raw mut panel, o);
-    }
-    if inspect_settings(&raw mut ui) {
+    let mut fields = fixture_fields(lookup, item, stock);
+    let page = LightPage::add(
+        &mut fields,
+        lookup.loaded,
+        lookup.plan,
+        item,
+        app().lights_mode.get(),
+    );
+    let light = page.is_some();
+    let mut title = [0u16; 256];
+    write_wide(&mut title, spec.text(c"name"));
+    let mut draft = json::Owned::empty_object();
+    if unsafe {
+        LightPage::show(
+            page,
+            null_mut(),
+            &title,
+            fields,
+            &mut draft,
+            Some(&mut defaults),
+        )
+    } {
+        let mut current = unsafe { PlanEdit::from_raw(plan()) };
+        let Some(index) = target.locate(current.view()) else {
+            return true;
+        };
         if light {
-            apply_light_fields(o, draft);
+            FixtureChange::consume(draft.edit()).apply(current.reborrow(), index);
         }
-        apply_options(o, draft);
-        changed(true);
+        let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+        if apply_options(lib, current.reborrow(), index, draft) {
+            let item = current.view().field(c"objects").at(index);
+            let (o, pos) = (item.as_ptr().cast_mut(), item.xy());
+            // SAFETY: the checked row still belongs to the same drawing.
+            unsafe {
+                land_object(plan(), o, pos);
+            }
+        }
+        unsafe { changed(true) };
     }
-    drop(draft);
-    drop(initial);
-    drop(types);
-    return true;
+    true
 }
 
 unsafe fn shelf_box(
@@ -2893,4 +2628,56 @@ pub unsafe extern "C" fn treatment_model(s: *mut Scene, o: *mut Json, w: *mut Js
     };
     drapes(&raw mut c, t);
     blinds(&raw mut c, o, t);
+}
+
+#[test]
+fn replacement_keeps_supported_options_and_aligns_the_back_edge() {
+    let lib = json::Owned::from_bytes(
+        br#"{"items":{
+        "a":{"fx":{"family":"sink"},"elevation":2},
+        "b":{"id":"b","fx":{"family":"sink"},"elevation":3,"width":42,"height":20,"depth":24,
+        "special":"counter","defaultProps":{"color":"blue","drain":2,"_private":4}},
+        "c":{"id":"c","fx":{"family":"tub"}}}}"#,
+    )
+    .unwrap();
+    let mut o = json::Owned::from_bytes(
+        br#"{"catalogId":"a","elevation":2,"depth":20,"x":30,"y":70,
+       "host":{"id":"old"},"props":{"color":"red","removed":1}}"#,
+    )
+    .unwrap();
+    let before = o.view().stamp(0);
+    let items = lib.view().field(c"items");
+    assert!(!replace_fixture(lib.view(), o.edit(), items.field(c"c")));
+    assert_eq!(o.view().stamp(0), before);
+    assert!(replace_fixture(lib.view(), o.edit(), items.field(c"b")));
+    assert_eq!(o.view().num(c"y"), 72.);
+    assert_eq!(o.view().num(c"elevation"), 3.);
+    assert!(o.view().field(c"host").is_null());
+    let props = o.view().field(c"props");
+    assert_eq!(props.count(), 2);
+    assert_eq!(props.text(c"color"), c"red");
+    assert_eq!(props.num(c"drain"), 2.);
+}
+
+#[test]
+fn furniture_seating_and_hearth_edits_keep_dimensions_consistent() {
+    let mut table = json::Owned::from_bytes(br#"{"width":64,"depth":54,"height":38}"#).unwrap();
+    adjust_seating(table.edit(), false);
+    assert_eq!(table.view().num(c"width"), 36.);
+    assert_eq!(table.view().num(c"height"), 30.);
+    adjust_seating(table.edit(), false);
+    assert_eq!(table.view().num(c"depth"), 26.);
+    adjust_seating(table.edit(), true);
+    assert_eq!(table.view().num(c"width"), 64.);
+    table.edit().set_text(c"catalogId", c"furn-dining-table-4");
+    adjust_seating(table.edit(), false);
+    assert_eq!(table.view().num(c"width"), 64.);
+    assert_eq!(table.view().num(c"depth"), 26.);
+    let mut fireplace =
+        json::Owned::from_bytes(br#"{"x":10,"y":45,"depth":36,"props":{"hearthDepth":18}}"#)
+            .unwrap();
+    let draft = json::Owned::from_bytes(br#"{"props":{"hearthDepth":22}}"#).unwrap();
+    fixture_sizes(PlanRef::empty(), fireplace.edit(), draft.view());
+    assert_eq!(fireplace.view().num(c"depth"), 40.);
+    assert_eq!(fireplace.view().num(c"y"), 47.);
 }
