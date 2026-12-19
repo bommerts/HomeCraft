@@ -1287,6 +1287,18 @@ fn change_shape(stair: &mut PlanEdit<'_>, kind: usize) {
     stair.unset(c"railEdges");
 }
 
+/// The inspector edits a detached flight so it can compare both
+/// midpoints against the same unmodified plan.
+pub(crate) fn convert_flight(plan: PlanRef<'_>, stair: &mut PlanEdit<'_>) {
+    let Some(kind) = requested_shape(stair.view(), stair.view().text(c"_shape")) else {
+        return;
+    };
+    let before = stair_midpoint(plan, stair.view());
+    change_shape(stair, kind);
+    let shift = sub(before, stair_midpoint(plan, stair.view()));
+    stair.set_xy(add(stair.view().xy(), shift));
+}
+
 /// # Safety
 /// The drawing is readable, the stair editable, and the requested shape
 /// is null or a terminated string. Both inputs may belong to the plan.

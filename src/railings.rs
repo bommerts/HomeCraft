@@ -2965,43 +2965,6 @@ unsafe fn edit_stair_break(cmd: i32) {
     }
 }
 
-const rail_finishes: &[Setting; 5] = &[
-    Setting {
-        page: wide_ptr!("Materials"),
-        path: c"_finish.rail".as_ptr().cast_mut(),
-        label: wide_ptr!("Handrail"),
-        type_: CHOICE,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Materials"),
-        path: c"_finish.baluster".as_ptr().cast_mut(),
-        label: wide_ptr!("Balusters or cables"),
-        type_: CHOICE,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Materials"),
-        path: c"_finish.newel".as_ptr().cast_mut(),
-        label: wide_ptr!("Newel posts"),
-        type_: CHOICE,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Materials"),
-        path: c"_finish.panel".as_ptr().cast_mut(),
-        label: wide_ptr!("Panels or half-wall"),
-        type_: CHOICE,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Materials"),
-        path: c"_clear".as_ptr().cast_mut(),
-        label: wide_ptr!("Restore original materials"),
-        type_: CHECK_BOX,
-        ..Setting::EMPTY
-    },
-];
 fn railing_materials(fields: &mut InspectorFields) {
     fields.add(
         wide_str!("Materials"),
@@ -3187,1310 +3150,824 @@ unsafe fn railing_dialog(identity: *mut Json) {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
-    if o.is_null() {
-        return false;
-    }
-    if is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"railing".as_ptr().cast_mut(),
-    ) {
-        railing_dialog(o);
-        return true;
-    }
-    if find_id(get(plan(), c"stairs".as_ptr().cast_mut()), id(o)) != o {
-        return false;
-    }
-    let mut l: StairLayout = stair_layout(plan(), o, None, null_mut::<c_void>());
-    let ramp: bool = is(o, c"type".as_ptr().cast_mut(), c"ramp".as_ptr().cast_mut());
-    let platform: bool = is(
-        o,
-        c"type".as_ptr().cast_mut(),
-        c"landing".as_ptr().cast_mut(),
-    );
-    let regular: bool = !ramp && !platform;
-    let spiral: bool = is(
-        o,
-        c"type".as_ptr().cast_mut(),
-        c"spiral".as_ptr().cast_mut(),
-    );
-    let arc: bool = (spiral as i32) != 0
-        || (is(
-            o,
-            c"type".as_ptr().cast_mut(),
-            c"curved".as_ptr().cast_mut(),
-        ) as i32)
-            != 0;
-    let u: bool = is(o, c"type".as_ptr().cast_mut(), c"u".as_ptr().cast_mut());
-    let winder: bool = is(
-        o,
-        c"type".as_ptr().cast_mut(),
-        c"winder".as_ptr().cast_mut(),
-    );
-    let split: bool = (u as i32) != 0
-        || (is(o, c"type".as_ptr().cast_mut(), c"l".as_ptr().cast_mut()) as i32) != 0
-        || (winder as i32) != 0;
-    let t: *mut Json = copy(o);
-    let mut key: [*mut i8; 5] = [
-        c"bottom".as_ptr().cast_mut(),
-        c"rise".as_ptr().cast_mut(),
-        c"risers".as_ptr().cast_mut(),
-        c"split".as_ptr().cast_mut(),
-        c"breakAt".as_ptr().cast_mut(),
-    ];
-    let mut automatic: [*mut i8; 5] = [
-        c"autoBottom".as_ptr().cast_mut(),
-        c"autoRise".as_ptr().cast_mut(),
-        c"autoCount".as_ptr().cast_mut(),
-        c"autoSplit".as_ptr().cast_mut(),
-        c"autoBreak".as_ptr().cast_mut(),
-    ];
-    let mut initial: [f64; 5] = [
-        l.base,
-        l.rise,
-        l.risers as f64,
-        fmax(1.0f64, floor((l.risers as f64) * 0.5f64)),
-        if (l.has_break as i32) != 0 {
-            l.break_at
-        } else {
-            (l.path * 0.5f64)
-        },
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let missing: bool = get(o, key[i as usize]).is_null();
-                setbool(t, automatic[i as usize], missing);
-                if missing {
-                    setnum(t, key[i as usize], initial[i as usize]);
-                }
-            }
-            i += 1;
-        }
-    }
-    setstr(
-        t,
-        c"above".as_ptr().cast_mut(),
-        if (is(
-            o,
-            c"displayAbove".as_ptr().cast_mut(),
-            c"always".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            c"always".as_ptr().cast_mut()
-        } else {
-            (if (option(o, c"displayAbove".as_ptr().cast_mut(), true) as i32) != 0 {
-                c"auto".as_ptr().cast_mut()
-            } else {
-                c"never".as_ptr().cast_mut()
-            })
-        },
-    );
-    let mut f: [Setting; 101] = [Setting::default(); 101];
-    let mut n: i32 = 0;
+fn stair_fields(shape: &CStr) -> InspectorFields {
+    let ramp = shape == c"ramp";
+    let platform = shape == c"landing";
+    let regular = !ramp && !platform;
+    let spiral = shape == c"spiral";
+    let arc = spiral || shape == c"curved";
+    let u = shape == c"u";
+    let winder = shape == c"winder";
+    let split = u || shape == c"l" || winder;
+    let mut fields = InspectorFields::default();
     if regular {
-        setstr(
-            t,
-            c"_shape".as_ptr().cast_mut(),
-            text(o, c"type".as_ptr().cast_mut()),
+        fields.add(wide_str!("General"),c"_shape",wide_str!("Shape"),CHOICE).options(c"straight=Straight|l=L-shaped (landing)|winder=L-shaped (winders)|u=U-shaped|spiral=Spiral|curved=Curved");
+    }
+    if !platform {
+        fields.add(
+            wide_str!("General"),
+            c"_lock",
+            wide_str!("Lock top position"),
+            CHECK_BOX,
         );
-        (*(( &raw mut f  as *mut Setting)).offset({ let place =  &raw mut n ; let old = *place; *place += 1; old } as isize)) = Setting { page: wide_ptr!("General"), path: c"_shape".as_ptr().cast_mut(), label: wide_ptr!("Shape"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"straight=Straight|l=L-shaped (landing)|winder=L-shaped (winders)|u=U-shaped|spiral=Spiral|curved=Curved".as_ptr().cast_mut(), ..Default::default() };
+        fields.add(
+            wide_str!("General"),
+            c"_reverse",
+            wide_str!("Reverse direction"),
+            CHECK_BOX,
+        );
     }
-    if !platform {
-        setbool(t, c"_lock".as_ptr().cast_mut(), app().stair_lock_top.get());
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"_lock".as_ptr().cast_mut(),
-            label: wide_ptr!("Lock top position"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"_reverse".as_ptr().cast_mut(),
-            label: wide_ptr!("Reverse direction"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-    }
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("General"),
-        path: c"width".as_ptr().cast_mut(),
-        label: wide_ptr!("Width"),
-        type_: POSITIVE,
-        initial: 36.0f64,
-        min: 12.0f64,
-        max: 240.0f64,
-        ..Default::default()
-    };
+    fields
+        .add(wide_str!("General"), c"width", wide_str!("Width"), POSITIVE)
+        .range(36., 12., 240.);
     if !regular {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"length".as_ptr().cast_mut(),
-            label: wide_ptr!("Length"),
-            type_: POSITIVE,
-            initial: (if (platform as i32) != 0 { 39 } else { 360 }) as f64,
-            min: 12.0f64,
-            max: 1200.0f64,
-            ..Default::default()
-        };
+        fields
+            .add(
+                wide_str!("General"),
+                c"length",
+                wide_str!("Length"),
+                POSITIVE,
+            )
+            .range(if platform { 39. } else { 360. }, 12., 1200.);
     }
     if !platform {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"down".as_ptr().cast_mut(),
-            label: wide_ptr!("Down from this floor"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
+        fields.add(
+            wide_str!("General"),
+            c"down",
+            wide_str!("Down from this floor"),
+            CHECK_BOX,
+        );
     }
-    if (split as i32) != 0 || (arc as i32) != 0 {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"turn".as_ptr().cast_mut(),
-            label: wide_ptr!("Turn"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"right=Right|left=Left".as_ptr().cast_mut(),
-            ..Default::default()
-        };
+    if split || arc {
+        fields
+            .add(wide_str!("General"), c"turn", wide_str!("Turn"), CHOICE)
+            .options(c"right=Right|left=Left");
     }
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("General"),
-        path: c"x".as_ptr().cast_mut(),
-        label: wide_ptr!("X"),
-        type_: DISTANCE,
-        initial: 0.0f64,
-        min: -1000000.0f64,
-        max: 1000000.0f64,
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("General"),
-        path: c"y".as_ptr().cast_mut(),
-        label: wide_ptr!("Y"),
-        type_: DISTANCE,
-        initial: 0.0f64,
-        min: -1000000.0f64,
-        max: 1000000.0f64,
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("General"),
-        path: c"rotation".as_ptr().cast_mut(),
-        label: wide_ptr!("Rotation (degrees)"),
-        type_: DEGREES,
-        initial: 0.0f64,
-        min: -360i32 as f64,
-        max: 360.0f64,
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("General"),
-        path: c"label".as_ptr().cast_mut(),
-        label: wide_ptr!("Label"),
-        type_: LABEL,
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Heights"),
-        path: c"autoBottom".as_ptr().cast_mut(),
-        label: wide_ptr!("Automatic bottom"),
-        type_: CHECK_BOX,
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Heights"),
-        path: c"bottom".as_ptr().cast_mut(),
-        label: wide_ptr!("Bottom elevation"),
-        type_: DISTANCE,
-        initial: 0.0f64,
-        min: -1000000.0f64,
-        max: 1000000.0f64,
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Heights"),
-        path: c"autoRise".as_ptr().cast_mut(),
-        label: wide_ptr!("Automatic rise"),
-        type_: CHECK_BOX,
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Heights"),
-        path: c"rise".as_ptr().cast_mut(),
-        label: wide_ptr!("Total rise"),
-        type_: POSITIVE,
-        initial: 0.0f64,
-        min: 1.0f64,
-        max: 600.0f64,
-        ..Default::default()
-    };
+    fields
+        .add(wide_str!("General"), c"x", wide_str!("X"), DISTANCE)
+        .range(0., -1000000., 1000000.);
+    fields
+        .add(wide_str!("General"), c"y", wide_str!("Y"), DISTANCE)
+        .range(0., -1000000., 1000000.);
+    fields
+        .add(
+            wide_str!("General"),
+            c"rotation",
+            wide_str!("Rotation (degrees)"),
+            DEGREES,
+        )
+        .range(0., -360., 360.);
+    fields.add(wide_str!("General"), c"label", wide_str!("Label"), LABEL);
+    fields.add(
+        wide_str!("Heights"),
+        c"autoBottom",
+        wide_str!("Automatic bottom"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Heights"),
+            c"bottom",
+            wide_str!("Bottom elevation"),
+            DISTANCE,
+        )
+        .range(0., -1000000., 1000000.);
+    fields.add(
+        wide_str!("Heights"),
+        c"autoRise",
+        wide_str!("Automatic rise"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Heights"),
+            c"rise",
+            wide_str!("Total rise"),
+            POSITIVE,
+        )
+        .range(0., 1., 600.);
     if regular {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Heights"),
-            path: c"autoCount".as_ptr().cast_mut(),
-            label: wide_ptr!("Best fit"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Heights"),
-            path: c"risers".as_ptr().cast_mut(),
-            label: wide_ptr!("Number of risers"),
-            type_: INTEGER,
-            initial: 0.0f64,
-            min: (if (winder as i32) != 0 {
-                5
-            } else {
-                (if (split as i32) != 0 { 3 } else { 2 })
-            }) as f64,
-            max: 80.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Heights"),
-            path: c"treadLock".as_ptr().cast_mut(),
-            label: wide_ptr!("When resizing"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"auto=Automatic treads|depth=Keep tread depth|count=Keep tread count"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Treads"),
-            path: c"tread".as_ptr().cast_mut(),
-            label: wide_ptr!("Tread depth"),
-            type_: POSITIVE,
-            initial: 10.5f64,
-            min: 4.0f64,
-            max: 30.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Treads"),
-            path: c"nosing".as_ptr().cast_mut(),
-            label: wide_ptr!("Nosing"),
-            type_: DISTANCE,
-            initial: 1.0f64,
-            min: 0.0f64,
-            max: 3.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Treads"),
-            path: c"treadThickness".as_ptr().cast_mut(),
-            label: wide_ptr!("Tread thickness"),
-            type_: POSITIVE,
-            initial: 1.0f64,
-            min: 0.5f64,
-            max: 4.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Treads"),
-            path: c"nosingAtTop".as_ptr().cast_mut(),
-            label: wide_ptr!("Nosing at top"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Treads"),
-            path: c"riserAtTop".as_ptr().cast_mut(),
-            label: wide_ptr!("Riser at top"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Treads"),
-            path: c"openRisers".as_ptr().cast_mut(),
-            label: wide_ptr!("Open risers"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-        if arc {
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Treads"),
-                path: c"innerRadius".as_ptr().cast_mut(),
-                label: wide_ptr!("Inner radius"),
-                type_: POSITIVE,
-                initial: if (spiral as i32) != 0 {
-                    2.25f64
+        fields.add(
+            wide_str!("Heights"),
+            c"autoCount",
+            wide_str!("Best fit"),
+            CHECK_BOX,
+        );
+        fields
+            .add(
+                wide_str!("Heights"),
+                c"risers",
+                wide_str!("Number of risers"),
+                INTEGER,
+            )
+            .range(
+                0.,
+                if winder {
+                    5.
+                } else if split {
+                    3.
                 } else {
-                    48.0f64
+                    2.
                 },
-                min: (if (spiral as i32) != 0 { 1 } else { 6 }) as f64,
-                max: 600.0f64,
-                ..Default::default()
-            };
+                80.,
+            );
+        fields
+            .add(
+                wide_str!("Heights"),
+                c"treadLock",
+                wide_str!("When resizing"),
+                CHOICE,
+            )
+            .options(c"auto=Automatic treads|depth=Keep tread depth|count=Keep tread count");
+        fields
+            .add(
+                wide_str!("Treads"),
+                c"tread",
+                wide_str!("Tread depth"),
+                POSITIVE,
+            )
+            .range(10.5, 4., 30.);
+        fields
+            .add(
+                wide_str!("Treads"),
+                c"nosing",
+                wide_str!("Nosing"),
+                DISTANCE,
+            )
+            .range(1., 0., 3.);
+        fields
+            .add(
+                wide_str!("Treads"),
+                c"treadThickness",
+                wide_str!("Tread thickness"),
+                POSITIVE,
+            )
+            .range(1., 0.5, 4.);
+        fields
+            .add(
+                wide_str!("Treads"),
+                c"nosingAtTop",
+                wide_str!("Nosing at top"),
+                CHECK_BOX,
+            )
+            .initial(1.);
+        fields
+            .add(
+                wide_str!("Treads"),
+                c"riserAtTop",
+                wide_str!("Riser at top"),
+                CHECK_BOX,
+            )
+            .initial(1.);
+        fields.add(
+            wide_str!("Treads"),
+            c"openRisers",
+            wide_str!("Open risers"),
+            CHECK_BOX,
+        );
+        if arc {
+            fields
+                .add(
+                    wide_str!("Treads"),
+                    c"innerRadius",
+                    wide_str!("Inner radius"),
+                    POSITIVE,
+                )
+                .range(
+                    if spiral { 2.25 } else { 48. },
+                    if spiral { 1. } else { 6. },
+                    600.,
+                );
         }
         if spiral {
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Treads"),
-                path: c"treadAngle".as_ptr().cast_mut(),
-                label: wide_ptr!("Degrees per tread"),
-                type_: REAL_VALUE,
-                initial: 30.0f64,
-                min: 10.0f64,
-                max: 60.0f64,
-                ..Default::default()
-            };
+            fields
+                .add(
+                    wide_str!("Treads"),
+                    c"treadAngle",
+                    wide_str!("Degrees per tread"),
+                    REAL_VALUE,
+                )
+                .range(30., 10., 60.);
         }
         if split {
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Landing"),
-                path: c"autoSplit".as_ptr().cast_mut(),
-                label: wide_ptr!("Balance flights"),
-                type_: CHECK_BOX,
-                ..Default::default()
-            };
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Landing"),
-                path: c"split".as_ptr().cast_mut(),
-                label: wide_ptr!("First flight risers"),
-                type_: INTEGER,
-                initial: 0.0f64,
-                min: 1.0f64,
-                max: 80.0f64,
-                ..Default::default()
-            };
+            fields.add(
+                wide_str!("Landing"),
+                c"autoSplit",
+                wide_str!("Balance flights"),
+                CHECK_BOX,
+            );
+            fields
+                .add(
+                    wide_str!("Landing"),
+                    c"split",
+                    wide_str!("First flight risers"),
+                    INTEGER,
+                )
+                .range(0., 1., 80.);
             if u {
-                f[{
-                    let old = n;
-                    n += 1;
-                    old
-                } as usize] = Setting {
-                    page: wide_ptr!("Landing"),
-                    path: c"gap".as_ptr().cast_mut(),
-                    label: wide_ptr!("Gap"),
-                    type_: DISTANCE,
-                    initial: 4.0f64,
-                    min: 0.0f64,
-                    max: 120.0f64,
-                    ..Default::default()
-                };
-                f[{
-                    let old = n;
-                    n += 1;
-                    old
-                } as usize] = Setting {
-                    page: wide_ptr!("Landing"),
-                    path: c"splitLanding".as_ptr().cast_mut(),
-                    label: wide_ptr!("Split landing"),
-                    type_: CHECK_BOX,
-                    ..Default::default()
-                };
+                fields
+                    .add(wide_str!("Landing"), c"gap", wide_str!("Gap"), DISTANCE)
+                    .range(4., 0., 120.);
+                fields.add(
+                    wide_str!("Landing"),
+                    c"splitLanding",
+                    wide_str!("Split landing"),
+                    CHECK_BOX,
+                );
             }
         }
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Style"),
-            path: c"stringers".as_ptr().cast_mut(),
-            label: wide_ptr!("Stringers"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"closed=Closed|open=Open|center=Center".as_ptr().cast_mut(),
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Style"),
-            path: c"stringerAbove".as_ptr().cast_mut(),
-            label: wide_ptr!("Above nosing"),
-            type_: DISTANCE,
-            initial: 2.0f64,
-            min: 0.0f64,
-            max: 12.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Style"),
-            path: c"stringerBelow".as_ptr().cast_mut(),
-            label: wide_ptr!("Below tread"),
-            type_: POSITIVE,
-            initial: 11.0f64,
-            min: 1.0f64,
-            max: 24.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Style"),
-            path: c"runnerWidth".as_ptr().cast_mut(),
-            label: wide_ptr!("Runner width (0 for none)"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 240.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Style"),
-            path: c"runnerTucked".as_ptr().cast_mut(),
-            label: wide_ptr!("Tuck runner"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        };
+        fields
+            .add(
+                wide_str!("Style"),
+                c"stringers",
+                wide_str!("Stringers"),
+                CHOICE,
+            )
+            .options(c"closed=Closed|open=Open|center=Center");
+        fields
+            .add(
+                wide_str!("Style"),
+                c"stringerAbove",
+                wide_str!("Above nosing"),
+                DISTANCE,
+            )
+            .range(2., 0., 12.);
+        fields
+            .add(
+                wide_str!("Style"),
+                c"stringerBelow",
+                wide_str!("Below tread"),
+                POSITIVE,
+            )
+            .range(11., 1., 24.);
+        fields
+            .add(
+                wide_str!("Style"),
+                c"runnerWidth",
+                wide_str!("Runner width (0 for none)"),
+                DISTANCE,
+            )
+            .range(0., 0., 240.);
+        fields
+            .add(
+                wide_str!("Style"),
+                c"runnerTucked",
+                wide_str!("Tuck runner"),
+                CHECK_BOX,
+            )
+            .initial(1.);
     }
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Style"),
-        path: c"openUnderneath".as_ptr().cast_mut(),
-        label: wide_ptr!("Open underneath"),
-        type_: CHECK_BOX,
-        initial: 1.0f64,
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Style"),
-        path: c"skirtInset".as_ptr().cast_mut(),
-        label: wide_ptr!("Skirt inset"),
-        type_: DISTANCE,
-        initial: 0.0f64,
-        min: -6i32 as f64,
-        max: 119.0f64,
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Railing"),
-        path: c"railLeft".as_ptr().cast_mut(),
-        label: if (platform as i32) != 0 {
-            wide_ptr!("Rail open edges")
-        } else {
-            wide_ptr!("Left railing")
-        },
-        type_: CHECK_BOX,
-        initial: (!platform as i32) as f64,
-        ..Default::default()
-    };
+    fields
+        .add(
+            wide_str!("Style"),
+            c"openUnderneath",
+            wide_str!("Open underneath"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Style"),
+            c"skirtInset",
+            wide_str!("Skirt inset"),
+            DISTANCE,
+        )
+        .range(0., -6., 119.);
+    fields
+        .add(
+            wide_str!("Railing"),
+            c"railLeft",
+            if platform {
+                wide_str!("Rail open edges")
+            } else {
+                wide_str!("Left railing")
+            },
+            CHECK_BOX,
+        )
+        .initial(f64::from(!platform));
     if !platform {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Railing"),
-            path: c"railRight".as_ptr().cast_mut(),
-            label: wide_ptr!("Right railing"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Railing"),
-            path: c"wallRailLeft".as_ptr().cast_mut(),
-            label: wide_ptr!("Left wall handrail"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Railing"),
-            path: c"wallRailRight".as_ptr().cast_mut(),
-            label: wide_ptr!("Right wall handrail"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Railing"),
-            path: c"railHeight".as_ptr().cast_mut(),
-            label: wide_ptr!("Rail height"),
-            type_: POSITIVE,
-            initial: 36.0f64,
-            min: 24.0f64,
-            max: 60.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Railing"),
-            path: c"railOpenings".as_ptr().cast_mut(),
-            label: wide_ptr!("Open intersecting rails"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        };
+        fields
+            .add(
+                wide_str!("Railing"),
+                c"railRight",
+                wide_str!("Right railing"),
+                CHECK_BOX,
+            )
+            .initial(1.);
+        fields.add(
+            wide_str!("Railing"),
+            c"wallRailLeft",
+            wide_str!("Left wall handrail"),
+            CHECK_BOX,
+        );
+        fields.add(
+            wide_str!("Railing"),
+            c"wallRailRight",
+            wide_str!("Right wall handrail"),
+            CHECK_BOX,
+        );
+        fields
+            .add(
+                wide_str!("Railing"),
+                c"railHeight",
+                wide_str!("Rail height"),
+                POSITIVE,
+            )
+            .range(36., 24., 60.);
+        fields
+            .add(
+                wide_str!("Railing"),
+                c"railOpenings",
+                wide_str!("Open intersecting rails"),
+                CHECK_BOX,
+            )
+            .initial(1.);
     }
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Railing"),
-        path: c"railStyle".as_ptr().cast_mut(),
-        label: wide_ptr!("Infill"),
-        type_: CHOICE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options:
-            c"balusters=Balusters|open=Open|middle=Middle rail|solid=Solid|glass=Glass|cable=Cable"
-                .as_ptr()
-                .cast_mut(),
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Railing"),
-        path: c"landingRailHeight".as_ptr().cast_mut(),
-        label: wide_ptr!("Landing rail height"),
-        type_: POSITIVE,
-        initial: 36.0f64,
-        min: 24.0f64,
-        max: 60.0f64,
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Railing"),
-        path: c"railOffset".as_ptr().cast_mut(),
-        label: wide_ptr!("Rail offset"),
-        type_: DISTANCE,
-        initial: 0.0f64,
-        min: -6i32 as f64,
-        max: 12.0f64,
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Posts and Rails"),
-        path: c"newels".as_ptr().cast_mut(),
-        label: wide_ptr!("Newels"),
-        type_: CHECK_BOX,
-        initial: 1.0f64,
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Posts and Rails"),
-        path: c"newelWidth".as_ptr().cast_mut(),
-        label: wide_ptr!("Newel width"),
-        type_: POSITIVE,
-        initial: 3.5f64,
-        min: 1.0f64,
-        max: 12.0f64,
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Posts and Rails"),
-        path: c"balusterWidth".as_ptr().cast_mut(),
-        label: wide_ptr!("Baluster width"),
-        type_: POSITIVE,
-        initial: 1.25f64,
-        min: 0.5f64,
-        max: 6.0f64,
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Posts and Rails"),
-        path: c"balustersPerTread".as_ptr().cast_mut(),
-        label: wide_ptr!("Balusters per tread"),
-        type_: INTEGER,
-        initial: 2.0f64,
-        min: 1.0f64,
-        max: 4.0f64,
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Posts and Rails"),
-        path: c"handrailWidth".as_ptr().cast_mut(),
-        label: wide_ptr!("Handrail width"),
-        type_: POSITIVE,
-        initial: 2.5f64,
-        min: 1.0f64,
-        max: 8.0f64,
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Posts and Rails"),
-        path: c"handrailHeight".as_ptr().cast_mut(),
-        label: wide_ptr!("Handrail height"),
-        type_: POSITIVE,
-        initial: 1.75f64,
-        min: 0.75f64,
-        max: 8.0f64,
-        ..Default::default()
+    fields
+        .add(
+            wide_str!("Railing"),
+            c"railStyle",
+            wide_str!("Infill"),
+            CHOICE,
+        )
+        .options(
+            c"balusters=Balusters|open=Open|middle=Middle rail|solid=Solid|glass=Glass|cable=Cable",
+        );
+    fields
+        .add(
+            wide_str!("Railing"),
+            c"landingRailHeight",
+            wide_str!("Landing rail height"),
+            POSITIVE,
+        )
+        .range(36., 24., 60.);
+    fields
+        .add(
+            wide_str!("Railing"),
+            c"railOffset",
+            wide_str!("Rail offset"),
+            DISTANCE,
+        )
+        .range(0., -6., 12.);
+    fields
+        .add(
+            wide_str!("Posts and Rails"),
+            c"newels",
+            wide_str!("Newels"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Posts and Rails"),
+            c"newelWidth",
+            wide_str!("Newel width"),
+            POSITIVE,
+        )
+        .range(3.5, 1., 12.);
+    fields
+        .add(
+            wide_str!("Posts and Rails"),
+            c"balusterWidth",
+            wide_str!("Baluster width"),
+            POSITIVE,
+        )
+        .range(1.25, 0.5, 6.);
+    fields
+        .add(
+            wide_str!("Posts and Rails"),
+            c"balustersPerTread",
+            wide_str!("Balusters per tread"),
+            INTEGER,
+        )
+        .range(2., 1., 4.);
+    fields
+        .add(
+            wide_str!("Posts and Rails"),
+            c"handrailWidth",
+            wide_str!("Handrail width"),
+            POSITIVE,
+        )
+        .range(2.5, 1., 8.);
+    fields
+        .add(
+            wide_str!("Posts and Rails"),
+            c"handrailHeight",
+            wide_str!("Handrail height"),
+            POSITIVE,
+        )
+        .range(1.75, 0.75, 8.);
+    let mut edge = |page: &[u16], name: String, label: &str| {
+        let key = CString::new(format!("railEdges.{name}")).expect("static edge identifier");
+        fields
+            .add(
+                page,
+                &key,
+                &label.encode_utf16().collect::<Vec<_>>(),
+                CHOICE,
+            )
+            .options(c"auto=Automatic|on=On|off=Off");
     };
     if platform {
-        let mut edges: [*mut i8; 4] = [
-            c"railEdges.edge:0".as_ptr().cast_mut(),
-            c"railEdges.edge:1".as_ptr().cast_mut(),
-            c"railEdges.edge:2".as_ptr().cast_mut(),
-            c"railEdges.edge:3".as_ptr().cast_mut(),
-        ];
-        let mut names: [*mut u16; 4] = [
-            wide_ptr!("Front"),
-            wide_ptr!("Right"),
-            wide_ptr!("Back"),
-            wide_ptr!("Left"),
-        ];
-        {
-            let mut i: i32 = 0;
-            while i < 4 {
-                f[{
-                    let old = n;
-                    n += 1;
-                    old
-                } as usize] = Setting {
-                    page: wide_ptr!("Edges"),
-                    path: edges[i as usize],
-                    label: names[i as usize],
-                    type_: CHOICE,
-                    initial: 0.0f64,
-                    min: 0.0f64,
-                    max: 0.0f64,
-                    options: c"auto=Automatic|on=On|off=Off".as_ptr().cast_mut(),
-                    ..Default::default()
-                };
-                i += 1;
-            }
+        for (i, label) in ["Front", "Right", "Back", "Left"].into_iter().enumerate() {
+            edge(wide_str!("Edges"), format!("edge:{i}"), label);
         }
     } else {
-        let mut keys: [[*mut i8; 2]; 8] = [
-            [
-                c"railEdges.left:f1".as_ptr().cast_mut(),
-                c"railEdges.right:f1".as_ptr().cast_mut(),
-            ],
-            [
-                c"railEdges.left:f2".as_ptr().cast_mut(),
-                c"railEdges.right:f2".as_ptr().cast_mut(),
-            ],
-            [
-                c"railEdges.left:land-side".as_ptr().cast_mut(),
-                c"railEdges.right:land-side".as_ptr().cast_mut(),
-            ],
-            [
-                c"railEdges.left:land-back".as_ptr().cast_mut(),
-                c"railEdges.right:land-back".as_ptr().cast_mut(),
-            ],
-            [
-                c"railEdges.left:land-far".as_ptr().cast_mut(),
-                c"railEdges.right:land-far".as_ptr().cast_mut(),
-            ],
-            [
-                c"railEdges.left:gap".as_ptr().cast_mut(),
-                c"railEdges.right:gap".as_ptr().cast_mut(),
-            ],
-            [
-                c"railEdges.left:winders".as_ptr().cast_mut(),
-                c"railEdges.right:winders".as_ptr().cast_mut(),
-            ],
-            [
-                c"railEdges.left:arc".as_ptr().cast_mut(),
-                c"railEdges.right:arc".as_ptr().cast_mut(),
-            ],
-        ];
-        let mut names: [*mut u16; 8] = [
-            wide_ptr!("First flight"),
-            wide_ptr!("Second flight"),
-            wide_ptr!("Landing side"),
-            wide_ptr!("Landing back"),
-            wide_ptr!("Landing far side"),
-            wide_ptr!("Gap"),
-            wide_ptr!("Winders"),
-            wide_ptr!("Arc"),
-        ];
-        let mut shown: [bool; 8] = [
-            !arc,
-            split,
-            (split as i32) != 0 && !winder,
-            (split as i32) != 0 && !winder,
-            u,
-            u,
-            winder,
-            arc,
-        ];
-        {
-            let mut j: i32 = 0;
-            while j < 2 {
-                {
-                    let mut i: i32 = 0;
-                    while (i
-                        < ((size_of::<[[*mut i8; 2]; 8]>() / size_of::<[*mut i8; 2]>()) as i32))
-                    {
-                        if shown[i as usize] {
-                            f[{
-                                let old = n;
-                                n += 1;
-                                old
-                            } as usize] = Setting {
-                                page: if j != 0 {
-                                    wide_ptr!("Right Edges")
-                                } else {
-                                    wide_ptr!("Left Edges")
-                                },
-                                path: *((&raw mut keys as *mut [*mut i8; 2]).offset(i as isize)
-                                    as *mut *mut i8)
-                                    .offset(j as isize),
-                                label: names[i as usize],
-                                type_: CHOICE,
-                                initial: 0.0f64,
-                                min: 0.0f64,
-                                max: 0.0f64,
-                                options: c"auto=Automatic|on=On|off=Off".as_ptr().cast_mut(),
-                                ..Default::default()
-                            };
-                        }
-                        i += 1;
-                    }
+        for (page, side) in [
+            (wide_str!("Left Edges").as_slice(), "left"),
+            (wide_str!("Right Edges").as_slice(), "right"),
+        ] {
+            for (shown, name, label) in [
+                (!arc, "f1", "First flight"),
+                (split, "f2", "Second flight"),
+                (split && !winder, "land-side", "Landing side"),
+                (split && !winder, "land-back", "Landing back"),
+                (u, "land-far", "Landing far side"),
+                (u, "gap", "Gap"),
+                (winder, "winders", "Winders"),
+                (arc, "arc", "Arc"),
+            ] {
+                if shown {
+                    edge(page, format!("{side}:{name}"), label)
                 }
-                j += 1;
             }
         }
     }
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Plan Display"),
-        path: c"above".as_ptr().cast_mut(),
-        label: wide_ptr!("Floor above"),
-        type_: CHOICE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: c"auto=Automatic|always=Always|never=Never"
-            .as_ptr()
-            .cast_mut(),
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Plan Display"),
-        path: c"autoStairwell".as_ptr().cast_mut(),
-        label: wide_ptr!("Cut stairwell"),
-        type_: CHECK_BOX,
-        initial: 1.0f64,
-        ..Default::default()
-    };
+    fields
+        .add(
+            wide_str!("Plan Display"),
+            c"above",
+            wide_str!("Floor above"),
+            CHOICE,
+        )
+        .options(c"auto=Automatic|always=Always|never=Never");
+    fields
+        .add(
+            wide_str!("Plan Display"),
+            c"autoStairwell",
+            wide_str!("Cut stairwell"),
+            CHECK_BOX,
+        )
+        .initial(1.);
     if regular {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Plan Display"),
-            path: c"showWalkline".as_ptr().cast_mut(),
-            label: wide_ptr!("Show walkline"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Plan Display"),
-            path: c"walkline".as_ptr().cast_mut(),
-            label: wide_ptr!("Walkline inset"),
-            type_: POSITIVE,
-            initial: 12.0f64,
-            min: 1.0f64,
-            max: 240.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Plan Display"),
-            path: c"breakline".as_ptr().cast_mut(),
-            label: wide_ptr!("Breakline"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Plan Display"),
-            path: c"autoBreak".as_ptr().cast_mut(),
-            label: wide_ptr!("Automatic break"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Plan Display"),
-            path: c"breakAt".as_ptr().cast_mut(),
-            label: wide_ptr!("Distance from start"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 1200.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Plan Display"),
-            path: c"breakAfter".as_ptr().cast_mut(),
-            label: wide_ptr!("After break"),
-            type_: CHOICE,
-            initial: 1.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"normal=Normal|outline=Outline|nothing=Nothing"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Plan Display"),
-            path: c"breakBefore".as_ptr().cast_mut(),
-            label: wide_ptr!("Before on floor above"),
-            type_: CHOICE,
-            initial: 2.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"normal=Normal|outline=Outline|nothing=Nothing"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        };
+        fields.add(
+            wide_str!("Plan Display"),
+            c"showWalkline",
+            wide_str!("Show walkline"),
+            CHECK_BOX,
+        );
+        fields
+            .add(
+                wide_str!("Plan Display"),
+                c"walkline",
+                wide_str!("Walkline inset"),
+                POSITIVE,
+            )
+            .range(12., 1., 240.);
+        fields
+            .add(
+                wide_str!("Plan Display"),
+                c"breakline",
+                wide_str!("Breakline"),
+                CHECK_BOX,
+            )
+            .initial(1.);
+        fields.add(
+            wide_str!("Plan Display"),
+            c"autoBreak",
+            wide_str!("Automatic break"),
+            CHECK_BOX,
+        );
+        fields
+            .add(
+                wide_str!("Plan Display"),
+                c"breakAt",
+                wide_str!("Distance from start"),
+                DISTANCE,
+            )
+            .range(0., 0., 1200.);
+        fields
+            .add(
+                wide_str!("Plan Display"),
+                c"breakAfter",
+                wide_str!("After break"),
+                CHOICE,
+            )
+            .initial(1.)
+            .options(c"normal=Normal|outline=Outline|nothing=Nothing");
+        fields
+            .add(
+                wide_str!("Plan Display"),
+                c"breakBefore",
+                wide_str!("Before on floor above"),
+                CHOICE,
+            )
+            .initial(2.)
+            .options(c"normal=Normal|outline=Outline|nothing=Nothing");
     }
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Materials"),
-        path: c"_finish.tread".as_ptr().cast_mut(),
-        label: if (ramp as i32) != 0 {
-            wide_ptr!("Ramp surface")
+    fields.add(
+        wide_str!("Materials"),
+        c"_finish.tread",
+        if ramp {
+            wide_str!("Ramp surface")
+        } else if platform {
+            wide_str!("Landing surface")
         } else {
-            (if (platform as i32) != 0 {
-                wide_ptr!("Landing surface")
-            } else {
-                wide_ptr!("Treads")
-            })
+            wide_str!("Treads")
         },
-        type_: CHOICE,
-        ..Default::default()
-    };
+        CHOICE,
+    );
     if !ramp {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Materials"),
-            path: c"_finish.riser".as_ptr().cast_mut(),
-            label: wide_ptr!("Risers"),
-            type_: CHOICE,
-            ..Default::default()
-        };
+        fields.add(
+            wide_str!("Materials"),
+            c"_finish.riser",
+            wide_str!("Risers"),
+            CHOICE,
+        );
     }
     if !platform && !spiral {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Materials"),
-            path: c"_finish.stringer".as_ptr().cast_mut(),
-            label: wide_ptr!("Stringers and skirts"),
-            type_: CHOICE,
-            ..Default::default()
-        };
-    }
-    if regular {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Materials"),
-            path: c"_finish.runner".as_ptr().cast_mut(),
-            label: wide_ptr!("Runner"),
-            type_: CHOICE,
-            ..Default::default()
-        };
-    }
-    f[n as usize..][..rail_finishes.len()].copy_from_slice(rail_finishes);
-    n += ((size_of::<[Setting; 5]>() / size_of::<Setting>()) as i32);
-    let mut title: [u16; 180] = [0; 180];
-    if regular {
-        swprintf(
-            &raw mut title as *mut u16,
-            (((size_of::<[u16; 180]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("Stair Specification (%d risers, %.2f in each)%ls"),
-            l.risers,
-            l.riser,
-            if (l.high_riser as i32) != 0 {
-                wide_ptr!(" - High risers")
-            } else {
-                (if (l.short_tread as i32) != 0 {
-                    wide_ptr!(" - Short treads")
-                } else {
-                    wide_ptr!("")
-                })
-            },
-        );
-    } else {
-        wcscpy(
-            &raw mut title as *mut u16,
-            if (platform as i32) != 0 {
-                wide_ptr!("Landing Specification")
-            } else {
-                wide_ptr!("Ramp Specification")
-            },
+        fields.add(
+            wide_str!("Materials"),
+            c"_finish.stringer",
+            wide_str!("Stringers and skirts"),
+            CHOICE,
         );
     }
-    let mut ui: Inspector = Inspector {
-        title: &raw mut title as *mut u16,
-        target: t,
-        fields: &raw mut f as *mut Setting,
-        count: n,
-        ..Default::default()
-    };
-    if inspect_finishes(&raw mut ui, o) {
-        if platform {
-            setbool(
-                t,
-                c"railRight".as_ptr().cast_mut(),
-                flag(t, c"railLeft".as_ptr().cast_mut()),
-            );
-        }
-        if is(
-            t,
-            c"above".as_ptr().cast_mut(),
-            c"always".as_ptr().cast_mut(),
-        ) {
-            setstr(
-                t,
-                c"displayAbove".as_ptr().cast_mut(),
-                c"always".as_ptr().cast_mut(),
-            );
-        } else if is(
-            t,
-            c"above".as_ptr().cast_mut(),
-            c"never".as_ptr().cast_mut(),
-        ) {
-            setbool(t, c"displayAbove".as_ptr().cast_mut(), false);
+    if regular {
+        fields.add(
+            wide_str!("Materials"),
+            c"_finish.runner",
+            wide_str!("Runner"),
+            CHOICE,
+        );
+    }
+    railing_materials(&mut fields);
+    fields
+}
+
+/// Keep only values needed after the modal loop. A full StairLayout
+/// would also carry borrowed floor and landing addresses.
+struct StairSheet {
+    title: Vec<u16>,
+    top: [V; 2],
+    automatic: [(&'static CStr, &'static CStr, f64); 5],
+    platform: bool,
+    regular: bool,
+}
+
+impl StairSheet {
+    fn for_stair(plan: PlanRef<'_>, stair: PlanRef<'_>) -> Self {
+        let platform = stair.is(c"type", c"landing");
+        let regular = !platform && !stair.is(c"type", c"ramp");
+        let l = stair_profile(plan, stair);
+        let title = if platform {
+            wide_str!("Landing Specification").to_vec()
+        } else if !regular {
+            wide_str!("Ramp Specification").to_vec()
         } else {
-            unset(t, c"displayAbove".as_ptr().cast_mut());
-            unset(o, c"displayAbove".as_ptr().cast_mut());
+            let warning = if l.high_riser {
+                " - High risers"
+            } else if l.short_tread {
+                " - Short treads"
+            } else {
+                ""
+            };
+            format!(
+                "Stair Specification ({} risers, {:.2} in each){}",
+                l.risers, l.riser, warning
+            )
+            .encode_utf16()
+            .collect()
+        };
+        let automatic = [
+            (c"bottom", c"autoBottom", l.base),
+            (c"rise", c"autoRise", l.rise),
+            (c"risers", c"autoCount", f64::from(l.risers)),
+            (
+                c"split",
+                c"autoSplit",
+                (f64::from(l.risers) * 0.5).floor().max(1.),
+            ),
+            (
+                c"breakAt",
+                c"autoBreak",
+                if l.has_break {
+                    l.break_at
+                } else {
+                    l.path * 0.5
+                },
+            ),
+        ];
+        Self {
+            title,
+            top: l.top,
+            automatic,
+            platform,
+            regular,
         }
-        unset(t, c"above".as_ptr().cast_mut());
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-                {
-                    if ((flag(t, automatic[i as usize]) as i32) != 0
-                        && fabs(
-                            num(t, key[i as usize])
-                                - number(o, key[i as usize], initial[i as usize]),
-                        ) < 0.0001f64)
-                    {
-                        unset(t, key[i as usize]);
-                        unset(o, key[i as usize]);
-                    }
-                    unset(t, automatic[i as usize]);
-                }
-                i += 1;
-            }
-        }
-        if is(
-            t,
-            c"treadLock".as_ptr().cast_mut(),
-            c"auto".as_ptr().cast_mut(),
-        ) {
-            unset(t, c"treadLock".as_ptr().cast_mut());
-            unset(o, c"treadLock".as_ptr().cast_mut());
-        }
-        let edges: *mut Json = get(t, c"railEdges".as_ptr().cast_mut());
-        {
-            let mut i: i32 = count(edges) - 1;
-            while i >= 0 {
-                if strcmp(str(at(edges, i)), c"auto".as_ptr().cast_mut()) == 0 {
-                    remove_at(edges, i);
-                }
-                i -= 1;
-            }
-        }
-        if count(edges) == 0 {
-            unset(o, c"railEdges".as_ptr().cast_mut());
-            unset(t, c"railEdges".as_ptr().cast_mut());
-        }
-        if num(t, c"runnerWidth".as_ptr().cast_mut()) > num(t, c"width".as_ptr().cast_mut()) {
-            setnum(
-                t,
-                c"runnerWidth".as_ptr().cast_mut(),
-                num(t, c"width".as_ptr().cast_mut()),
-            );
-        }
-        if num(t, c"skirtInset".as_ptr().cast_mut())
-            > num(t, c"width".as_ptr().cast_mut()) * 0.5f64 - 1.0f64
-        {
-            setnum(
-                t,
-                c"skirtInset".as_ptr().cast_mut(),
-                num(t, c"width".as_ptr().cast_mut()) * 0.5f64 - 1.0f64,
-            );
-        }
-        let lock_top: bool = !platform && (flag(t, c"_lock".as_ptr().cast_mut()) as i32) != 0;
-        if !platform {
-            app().stair_lock_top.set(lock_top);
-        }
-        let moved: bool = dist(xy(t), xy(o)) > 0.0001f64;
-        if regular {
-            convert_stair(plan(), t, text(t, c"_shape".as_ptr().cast_mut()));
-        }
-        if flag(t, c"_reverse".as_ptr().cast_mut()) {
-            reverse_stair(plan(), t);
-        }
-        if (lock_top as i32) != 0 && !moved {
-            let mut after: StairLayout = stair_layout(plan(), t, None, null_mut::<c_void>());
-            let delta: V = mul(
-                sub(add(l.top[0], l.top[1]), add(after.top[0], after.top[1])),
-                0.5f64,
-            );
-            let position = add(PlanRef::from_raw(t).xy(), delta);
-            set_stair_position(&mut PlanEdit::from_raw(t), position);
-        }
-        unset(t, c"_reverse".as_ptr().cast_mut());
-        unset(t, c"_shape".as_ptr().cast_mut());
-        unset(t, c"_lock".as_ptr().cast_mut());
-        let old: Json = *o;
-        (*o) = *t;
-        (*t) = old;
-        changed(true);
     }
-    drop(t);
-    return true;
+
+    fn draft(&self, stair: PlanRef<'_>, lock_top: bool) -> Option<json::Owned> {
+        let mut copy = stair.duplicate()?;
+        let mut draft = copy.edit();
+        for (key, flag, initial) in self.automatic {
+            let missing = !stair.has(key);
+            draft.set_flag(flag, missing);
+            if missing {
+                draft.set_number(key, initial)
+            }
+        }
+        let above = if stair.is(c"displayAbove", c"always") {
+            c"always"
+        } else if stair.option(c"displayAbove", true) {
+            c"auto"
+        } else {
+            c"never"
+        };
+        draft.set_text(c"above", above);
+        if self.regular {
+            draft.set_text(c"_shape", stair.text(c"type"))
+        }
+        if !self.platform {
+            draft.set_flag(c"_lock", lock_top)
+        }
+        Some(copy)
+    }
+
+    /// Normalize only the detached draft. Preserve explicit changes made
+    /// while automatic values were displayed. Keep the original top on
+    /// a locked flight unless the user also moved its base.
+    fn finish(&self, plan: PlanRef<'_>, original: PlanRef<'_>, mut draft: PlanEdit<'_>) -> bool {
+        if self.platform {
+            draft.set_flag(c"railRight", draft.view().flag(c"railLeft"));
+        }
+        if draft.view().is(c"above", c"always") {
+            draft.set_text(c"displayAbove", c"always")
+        } else if draft.view().is(c"above", c"never") {
+            draft.set_flag(c"displayAbove", false)
+        } else {
+            draft.unset(c"displayAbove");
+        }
+        draft.unset(c"above");
+        for (key, flag, initial) in self.automatic {
+            if draft.view().flag(flag)
+                && (draft.view().num(key) - original.number(key, initial)).abs() < 0.0001
+            {
+                draft.unset(key);
+            }
+            draft.unset(flag);
+        }
+        if draft.view().is(c"treadLock", c"auto") {
+            draft.unset(c"treadLock");
+        }
+        let mut edges = draft.field(c"railEdges");
+        for i in (0..edges.view().count()).rev() {
+            if edges.view().at(i).as_text() == c"auto" {
+                edges.remove(i);
+            }
+        }
+        if edges.view().count() == 0 {
+            draft.unset(c"railEdges");
+        }
+        let width = draft.view().num(c"width");
+        for (key, limit) in [(c"runnerWidth", width), (c"skirtInset", width * 0.5 - 1.)] {
+            if draft.view().num(key) > limit {
+                draft.set_number(key, limit)
+            }
+        }
+        let lock_top = !self.platform && draft.view().flag(c"_lock");
+        let moved = dist(draft.view().xy(), original.xy()) > 0.0001;
+        if self.regular {
+            convert_flight(plan, &mut draft);
+        }
+        if draft.view().flag(c"_reverse") {
+            let layout = stair_profile(plan, draft.view());
+            reverse_flight(&mut draft, layout);
+        }
+        if lock_top && !moved {
+            let before = &self.top;
+            let after = stair_profile(plan, draft.view()).top;
+            let delta = mul(sub(add(before[0], before[1]), add(after[0], after[1])), 0.5);
+            let position = add(draft.view().xy(), delta);
+            set_stair_position(&mut draft, position);
+        }
+        for name in [c"_reverse", c"_shape", c"_lock"] {
+            draft.unset(name);
+        }
+        lock_top
+    }
+}
+
+/// # Safety
+/// The caller runs on the editor thread and lends a readable item for
+/// dispatch. The modal inspector owns its draft. Resolve the original
+/// from the current drawing before committing anything.
+#[no_mangle]
+pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
+    if !editor_available() || o.is_null() {
+        return false;
+    }
+    if unsafe { PlanRef::from_raw(o) }.is(c"kind", c"railing") {
+        unsafe {
+            railing_dialog(o);
+        }
+        return true;
+    }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some(row) = DrawingRow::capture(drawing, c"stairs", o) else {
+        return false;
+    };
+    let stair = drawing.field(c"stairs").resolve_child(o);
+    if !drawing
+        .field(c"stairs")
+        .find_id(stair.id())
+        .same_node(stair)
+    {
+        return false;
+    }
+    let sheet = StairSheet::for_stair(drawing, stair);
+    let Some(mut draft) = sheet.draft(stair, app().stair_lock_top.get()) else {
+        return true;
+    };
+    let mut fields = stair_fields(stair.text(c"type"));
+    if !unsafe { edit_surface_fields(&mut fields, &sheet.title, &mut draft, stair) } {
+        return true;
+    }
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let Some(index) = row.locate(drawing.view()) else {
+        return true;
+    };
+    let original = drawing.view().field(c"stairs").at(index);
+    let lock_top = sheet.finish(drawing.view(), original, draft.edit());
+    if drawing.field(c"stairs").at(index).replace_contents(draft) {
+        if !sheet.platform {
+            app().stair_lock_top.set(lock_top)
+        }
+        unsafe {
+            changed(true);
+        }
+    }
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    struct Plan(*mut Json);
-
-    impl Plan {
-        fn new(source: &str) -> Self {
-            let root = unsafe { parse(source.as_ptr().cast_mut().cast(), source.len()) };
-            assert!(!root.is_null());
-            Self(root)
-        }
-
-        fn view(&self) -> PlanRef<'_> {
-            unsafe { PlanRef::from_raw(self.0) }
-        }
+    fn fixture(source: &str) -> json::Owned {
+        json::Owned::from_bytes(source.as_bytes()).unwrap()
     }
 
-    impl Drop for Plan {
-        fn drop(&mut self) {
-            unsafe { crate::drop(self.0) }
+    #[test]
+    fn stair_sheet_keeps_manual_edits_and_removes_automatic_options() {
+        let stair = fixture(
+            r#"{"type":"straight","width":36,"treadLock":"auto","railEdges":{"left:f1":"auto","right:f1":"on"},"runnerWidth":42,"skirtInset":21}"#,
+        );
+        let plan = PlanRef::empty();
+        let sheet = StairSheet::for_stair(plan, stair.view());
+        let mut draft = sheet.draft(stair.view(), false).unwrap();
+        draft.edit().set_number(c"rise", 137.);
+        draft.edit().set_text(c"above", c"never");
+        assert!(!sheet.finish(plan, stair.view(), draft.edit()));
+        let result = draft.view();
+        assert_eq!(result.num(c"rise"), 137.);
+        assert_eq!(result.num(c"runnerWidth"), 36.);
+        assert_eq!(result.num(c"skirtInset"), 17.);
+        assert!(!result.option(c"displayAbove", true));
+        assert_eq!(result.field(c"railEdges").count(), 1);
+        assert!(result.field(c"railEdges").is(c"right:f1", c"on"));
+        for key in [
+            c"bottom",
+            c"autoBottom",
+            c"autoRise",
+            c"split",
+            c"risers",
+            c"breakAt",
+            c"above",
+            c"_lock",
+            c"_shape",
+            c"treadLock",
+        ] {
+            assert!(!result.has(key), "{key:?}");
+        }
+        assert_eq!(stair.view().field(c"railEdges").count(), 2);
+    }
+
+    #[test]
+    fn stair_sheet_reverses_and_changes_shape_about_a_locked_top() {
+        let plan = PlanRef::empty();
+        let stair =
+            fixture(r#"{"type":"straight","width":36,"rise":110,"x":32,"y":88,"risers":15}"#);
+        let sheet = StairSheet::for_stair(plan, stair.view());
+        for shape in [c"u", c"spiral", c"winder", c"straight"] {
+            let mut draft = sheet.draft(stair.view(), true).unwrap();
+            draft.edit().set_flag(c"_reverse", true);
+            draft.edit().set_text(c"_shape", shape);
+            assert!(sheet.finish(plan, stair.view(), draft.edit()));
+            let top = stair_profile(plan, draft.view()).top;
+            assert!(dist(add(sheet.top[0], sheet.top[1]), add(top[0], top[1])) < 0.002);
+            assert!(!draft.view().has(c"_reverse"));
+            assert!(draft.view().is(c"type", shape));
         }
     }
 
@@ -4501,8 +3978,8 @@ mod tests {
         )
     }
 
-    fn list(items: &[String]) -> Plan {
-        Plan::new(&format!("[{}]", items.join(",")))
+    fn list(items: &[String]) -> json::Owned {
+        fixture(&format!("[{}]", items.join(",")))
     }
 
     fn pairs(spans: impl IntoIterator<Item = Range1>) -> Vec<(f64, f64)> {
@@ -4563,7 +4040,7 @@ mod tests {
 
     #[test]
     fn gaps_need_matching_height_and_width() {
-        let rail = Plan::new(&wall("r", "railing", (0.0, 0.0), (100.0, 0.0)));
+        let rail = fixture(&wall("r", "railing", (0.0, 0.0), (100.0, 0.0)));
         let door = |lo, hi, height| Arrival {
             a: v(lo, 2.0),
             b: v(hi, 2.0),
@@ -4652,12 +4129,12 @@ mod tests {
 
     #[test]
     fn rail_list_shares_newels_and_stops_at_its_limit() {
-        let owner = Plan::new(r#"{"newelSpacing":40,"balusterSpacing":5}"#);
+        let owner = fixture(r#"{"newelSpacing":40,"balusterSpacing":5}"#);
         let mut list = RailList::default();
         let run = |lo: f64, hi: f64| RailRun {
             a: v(lo, 0.0),
             b: v(hi, 0.0),
-            owner: owner.0,
+            owner: owner.view().as_ptr().cast_mut(),
             start: true,
             end: true,
             ..Default::default()
@@ -4730,7 +4207,7 @@ mod tests {
         let walls = list(&[wall("w", "", (0.0, -2.0), (50.0, -2.0))]);
         let edge = Section::level(v(0.0, 0.0), v(100.0, 0.0), v(0.0, 1.0), 9.0, Some(1), c"f1");
         let rails = |stair: &str| {
-            let o = Plan::new(stair);
+            let o = fixture(stair);
             edge.rails(o.view(), walls.view(), Vec::new)
                 .iter()
                 .map(|r| (r.a.x, r.b.x))
@@ -4752,7 +4229,7 @@ mod tests {
         assert!(found[0].lo == 0.0 && (found[0].hi - 30.5).abs() < 1e-6);
         assert!((found[1].lo - 70.25).abs() < 1e-6 && found[1].hi == 100.0);
 
-        let o = Plan::new(r#"{"railHeight":40}"#);
+        let o = fixture(r#"{"railHeight":40}"#);
         let sides = well_sides(&SQUARE, None, 1.0);
         assert_eq!(sides.len(), 4);
         let guards = sides[0].guards(o.view(), &[], None, span(10.0, 100.0), 9.0);
@@ -4840,7 +4317,7 @@ mod tests {
 
     #[test]
     fn flight_lands_on_the_nearest_landing_side() {
-        let stairs = Plan::new(
+        let stairs = fixture(
             r#"[{"type":"straight","levelId":"L"},
                 {"type":"landing","levelId":"L","x":0,"y":0,"width":80,"length":40}]"#,
         );
