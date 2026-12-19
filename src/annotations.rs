@@ -3301,7 +3301,8 @@ unsafe extern "C" fn finish_note_sketch(pts: *mut Json) {
         changed(true);
     } else {
         finish_note(
-            new_annotation(cmd, a, b, pts, null_mut::<Json>()),
+            AnnotationDraft::read(cmd, a, b, PlanRef::from_raw(pts), PlanRef::empty())
+                .map_or(null_mut(), |draft| draft.install()),
             cmd == NOTE_LEADER,
             true,
         );
@@ -3478,7 +3479,13 @@ unsafe fn label_item(save: bool) -> *mut Json {
         return if (save as i32) != 0 {
             stored_room(index)
         } else {
-            room_at_point((*app().faces.get().room.offset(index as isize)).label)
+            {
+                let faces = FaceView::from_raw(app().faces.as_ptr());
+                let Some(room) = faces.rooms().get(index as usize) else {
+                    return null_mut();
+                };
+                room_at_point(room.label)
+            }
         };
     }
     return find_id(
@@ -3565,7 +3572,8 @@ pub unsafe extern "C" fn note_click(p: V) -> bool {
     }
     if cmd == TEXT_TOOL || cmd == NOTE_MARK || cmd == NOTE_POINT || cmd == NOTE_LIST {
         finish_note(
-            new_annotation(cmd, q, q, null_mut::<Json>(), null_mut::<Json>()),
+            AnnotationDraft::read(cmd, q, q, PlanRef::empty(), PlanRef::empty())
+                .map_or(null_mut(), |draft| draft.install()),
             cmd == TEXT_TOOL || cmd == NOTE_MARK,
             cmd == TEXT_TOOL,
         );
@@ -3656,7 +3664,11 @@ pub unsafe extern "C" fn note_draw(mut a: V, mut b: V) -> bool {
         unset(opts, c"target".as_ptr().cast_mut());
         unset(opts, c"group".as_ptr().cast_mut());
     }
-    let o: *mut Json = new_annotation(cmd, a, b, null_mut::<Json>(), target);
+    let Some(draft) = AnnotationDraft::read(cmd, a, b, PlanRef::empty(), PlanRef::from_raw(target))
+    else {
+        return true;
+    };
+    let o = draft.install();
     if o.is_null() {
         return true;
     }
@@ -3671,72 +3683,76 @@ pub unsafe extern "C" fn note_draw(mut a: V, mut b: V) -> bool {
     return true;
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn note_preview() -> *mut Json {
-    let mut cmd: i32 = app().variant.get();
-    let opts: *mut Json = app().tool_options.get();
-    let mut a: V = app().end.get();
-    let b: V = app().end.get();
-    let mut target: *mut Json = null_mut::<Json>();
-    let mut pts: *mut Json = null_mut::<Json>();
-    if (note_sketch() as i32) != 0 && !app().sketch.get().is_null() {
-        a = xy(at(app().sketch.get(), 0));
-        pts = copy(app().sketch.get());
+/// # Safety
+/// The active drawing, room cache, sketch and tool settings must stay
+/// live on this editor thread until the detached draft is complete.
+pub(crate) unsafe fn preview_annotation() -> Option<json::Owned> {
+    if !editor_available() || rendering_copy() {
+        return None;
+    }
+    let editor = app();
+    let mut cmd = editor.variant.get();
+    let options = unsafe { PlanRef::from_raw(editor.tool_options.get()) };
+    let b = editor.end.get();
+    let mut a = b;
+    let mut target = PlanRef::empty();
+    let mut points = None;
+    if note_sketch() && !editor.sketch.get().is_null() {
+        let sketch = unsafe { PlanRef::from_raw(editor.sketch.get()) };
+        a = sketch.at(0).xy();
+        let mut pts = sketch.duplicate()?;
         if cmd == NOTE_CLOUD
-            && app().drag.get() == DRAG_NOTE
-            && fabs(b.x - a.x) > 6.0f64
-            && fabs(b.y - a.y) > 6.0f64
+            && editor.drag.get() == DRAG_NOTE
+            && fabs(b.x - a.x) > 6.
+            && fabs(b.y - a.y) > 6.
         {
-            push(pts, point(v(b.x, a.y)));
-            push(pts, point(b));
-            push(pts, point(v(a.x, b.y)));
-        } else if dist(xy(at(pts, count(pts) - 1)), b) > 0.5f64 {
-            push(pts, point(b));
+            for p in [v(b.x, a.y), b, v(a.x, b.y)] {
+                pts.edit().append_owned(owned_point(p));
+            }
+        } else if dist(sketch.at(sketch.count() - 1).xy(), b) > 0.5 {
+            pts.edit().append_owned(owned_point(b));
         }
+        points = Some(pts);
         if cmd != NOTE_CLOUD {
             cmd = ARROW;
         }
     } else if note_body(cmd) {
         if cmd == NOTE_RICH {
-            return null_mut::<Json>();
+            return None;
         }
-        if !get(opts, c"a".as_ptr().cast_mut()).is_null() {
-            a = pt(opts, c"a".as_ptr().cast_mut());
-        } else if app().drag.get() == 1 {
-            a = app().start.get();
+        if !options.field(c"a").is_null() {
+            a = options.point(c"a");
+        } else if editor.drag.get() == 1 {
+            a = editor.start.get();
         }
         if cmd == NOTE_LABEL {
-            target = label_item(false);
+            target = unsafe { PlanRef::from_raw(label_item(false)) };
         }
-    } else if cmd != NOTE_MARK && cmd != NOTE_POINT && cmd != NOTE_LIST {
-        return null_mut::<Json>();
+    } else if !matches!(cmd, NOTE_MARK | NOTE_POINT | NOTE_LIST) {
+        return None;
     }
-    let o: *mut Json = note_example(cmd, a, b, pts, target);
-    if !o.is_null()
-        && (is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"callout".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
+    let path = points.as_ref().map_or(PlanRef::empty(), |pts| pts.view());
+    let mut draft = unsafe { AnnotationDraft::read(cmd, a, b, path, target) }?.preview();
+    if draft.view().is(c"kind", c"callout") {
+        draft.edit().set_text(c"text", c"1");
+        draft.edit().set_text(c"lower", c"A-1");
+    }
+    if cmd == ARROW
+        && (!options.text(c"attach").is_empty() || editor.variant.get() == NOTE_ADD_LEADER)
     {
-        setstr(o, c"text".as_ptr().cast_mut(), c"1".as_ptr().cast_mut());
-        setstr(o, c"lower".as_ptr().cast_mut(), c"A-1".as_ptr().cast_mut());
+        let head = draft.view().text(c"head").to_owned();
+        draft.edit().set_text(c"tail", &head);
+        draft.edit().set_text(c"head", c"none");
     }
-    if !o.is_null()
-        && cmd == ARROW
-        && ((*text(opts, c"attach".as_ptr().cast_mut()) as i32) != 0
-            || app().variant.get() == NOTE_ADD_LEADER)
-    {
-        setstr(
-            o,
-            c"tail".as_ptr().cast_mut(),
-            text(o, c"head".as_ptr().cast_mut()),
-        );
-        setstr(o, c"head".as_ptr().cast_mut(), c"none".as_ptr().cast_mut());
-    }
-    drop(pts);
-    return o;
+    Some(draft)
+}
+
+/// # Safety
+/// Only preview the editor's active sketch on its owning thread.
+/// The caller takes ownership of the returned JSON tree.
+#[no_mangle]
+pub unsafe extern "C" fn note_preview() -> *mut Json {
+    unsafe { preview_annotation() }.map_or(null_mut(), json::Owned::into_raw)
 }
 
 #[no_mangle]

@@ -13441,7 +13441,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         || app().variant.get() == NOTE_LIST)
         && app().edit_mode.get() == 0
     {
-        if let Some(mut draft) = json::Owned::take_root(note_preview()) {
+        if let Some(mut draft) = preview_annotation() {
             let mut numbers = json::Owned::empty_object();
             numbers.edit().set_number(draft.view().id(), 1.);
             d.selected = true;

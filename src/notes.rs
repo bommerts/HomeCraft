@@ -1340,308 +1340,274 @@ pub unsafe extern "C" fn replace_text(
     );
 }
 
-unsafe fn use_(s: *mut i8, fallback: *mut i8) -> *mut i8 {
-    return (if (((*s) as i32) != 0) { s } else { fallback });
+/// A detached annotation can be previewed or installed. No references to
+/// a sketch, selected room, style, or drawing survive construction.
+pub(crate) struct AnnotationDraft {
+    body: json::Owned,
+    north: Option<f64>,
 }
 
-unsafe fn make_annotation(
-    cmd: i32,
-    a: V,
-    b: V,
-    pts: *mut Json,
-    target: *mut Json,
-    draft: bool,
-) -> *mut Json {
-    let p: *mut Json = plan();
-    let cfg: *mut Json = get(settings(p), c"textDefaults".as_ptr().cast_mut());
-    let st: *mut Json = note_style(p, null_mut::<Json>());
-    let size: f64 = number(
-        st,
-        c"size".as_ptr().cast_mut(),
-        number(cfg, c"size".as_ptr().cast_mut(), 6.0f64),
-    );
-    let kind: *mut i8 = (if (cmd == NOTE_LABEL) {
-        c"label".as_ptr().cast_mut()
-    } else {
-        (if (cmd == NOTE_NORTH) {
-            c"north".as_ptr().cast_mut()
-        } else {
-            (if (cmd == NOTE_CLOUD) {
-                c"cloud".as_ptr().cast_mut()
-            } else {
-                (if (cmd == ARROW) {
-                    c"arrow".as_ptr().cast_mut()
-                } else {
-                    (if ((cmd == NOTE_MARK) || (cmd == NOTE_POINT)) {
-                        c"marker".as_ptr().cast_mut()
-                    } else {
-                        (if (cmd == NOTE_LIST) {
-                            c"note-schedule".as_ptr().cast_mut()
-                        } else {
-                            (if (cmd == NOTE_FLAG) {
-                                c"note".as_ptr().cast_mut()
-                            } else {
-                                (if (cmd == NOTE_CALLOUT) {
-                                    c"callout".as_ptr().cast_mut()
-                                } else {
-                                    c"text".as_ptr().cast_mut()
-                                })
-                            })
-                        })
-                    })
-                })
-            })
-        })
-    });
-    let mut o: *mut Json = null_mut::<Json>();
-    if ((cmd == NOTE_LABEL) && ((target).is_null() || ((*id(target)) == 0))) {
-        return null_mut::<Json>();
-    }
-    if (!draft && (cmd == NOTE_NORTH)) {
-        let list: *mut Json = get(p, c"annotations".as_ptr().cast_mut());
+struct NoteSource<'a> {
+    library: PlanRef<'a>,
+    drawing: PlanRef<'a>,
+    level: &'a CStr,
+    temporary_rooms: PlanRef<'a>,
+    zoom: f64,
+    fine: bool,
+}
+
+impl NoteSource<'_> {
+    fn build(
+        &self,
+        cmd: i32,
+        a: V,
+        b: V,
+        points: PlanRef<'_>,
+        target: PlanRef<'_>,
+    ) -> Option<AnnotationDraft> {
+        if cmd == NOTE_LABEL && target.id().is_empty()
+            || cmd == NOTE_CLOUD && points.count() < 3
+            || cmd == ARROW && points.count() < 2
         {
-            let mut i: i32 = 0;
-            'cycle1: while (i < count(list)) {
-                if is(
-                    at(list, i),
-                    c"kind".as_ptr().cast_mut(),
-                    c"north".as_ptr().cast_mut(),
-                ) {
-                    o = at(list, i);
-                    break 'cycle1;
-                }
-                i += 1;
-            }
+            return None;
         }
-    }
-    if (((cmd == NOTE_CLOUD) && (count(pts) < 3)) || ((cmd == ARROW) && (count(pts) < 2))) {
-        return null_mut::<Json>();
-    }
-    if draft {
-        o = node(OBJECT);
-        setstr(o, c"id".as_ptr().cast_mut(), c"preview".as_ptr().cast_mut());
-        setstr(o, c"levelId".as_ptr().cast_mut(), level_id());
-    } else if (o).is_null() {
-        o = create(p, c"annotations".as_ptr().cast_mut(), level_id());
-    }
-    setstr(o, c"kind".as_ptr().cast_mut(), kind);
-    if ((cmd == NOTE_CLOUD) || (cmd == ARROW)) {
-        put(o, c"pts".as_ptr().cast_mut(), copy(pts));
-        if (cmd == NOTE_CLOUD) {
-            setnum(
-                o,
-                c"arc".as_ptr().cast_mut(),
-                number(cfg, c"cloudArc".as_ptr().cast_mut(), 15.0f64),
-            );
-        } else {
-            setstr(
-                o,
-                c"head".as_ptr().cast_mut(),
-                use_(
-                    text(cfg, c"arrow".as_ptr().cast_mut()),
-                    c"arrow".as_ptr().cast_mut(),
-                ),
-            );
-            setnum(
-                o,
-                c"size".as_ptr().cast_mut(),
-                fmax(6.0f64, (size * 1.4f64)),
-            );
-        }
-        return o;
-    }
-    setpt(o, c"at".as_ptr().cast_mut(), a);
-    setnum(o, c"size".as_ptr().cast_mut(), size);
-    if (cmd == NOTE_NORTH) {
-        setnum(
-            o,
-            c"size".as_ptr().cast_mut(),
-            number(cfg, c"northSize".as_ptr().cast_mut(), 48.0f64),
-        );
-        setstr(
-            o,
-            c"style".as_ptr().cast_mut(),
-            use_(
-                text(cfg, c"northStyle".as_ptr().cast_mut()),
-                c"classic".as_ptr().cast_mut(),
-            ),
-        );
-        if ((dist(a, b) * fmax(0.05f64, tool_zoom())) > 6.0f64) {
-            let step: f64 =
-                ((if (((app().drag_shift.get() as i32) != 0) || ((keydown(16) as i32) != 0)) {
-                    1
-                } else {
-                    5
-                }) as f64);
-            let angle: f64 =
-                ((atan2(((b).x - (a).x), ((a).y - (b).y)) * 180.0f64) / 3.141592653589793f64);
-            setnum(
-                (if ((draft as i32) != 0) {
-                    o
-                } else {
-                    settings(p)
-                }),
-                (if ((draft as i32) != 0) {
-                    c"_north".as_ptr().cast_mut()
-                } else {
-                    c"northAngle".as_ptr().cast_mut()
-                }),
-                fmod(
-                    (360.0f64 + (floor(((angle / step) + 0.5f64)) * step)),
-                    360.0f64,
-                ),
-            );
-        }
-    } else if ((cmd == NOTE_MARK) || (cmd == NOTE_POINT)) {
-        setstr(
-            o,
-            c"style".as_ptr().cast_mut(),
-            (if (cmd == NOTE_POINT) {
-                c"point".as_ptr().cast_mut()
+        let cfg = self.drawing.settings().field(c"textDefaults");
+        let option = |key: &CStr, fallback: &'static CStr| {
+            let value = cfg.text(key);
+            if value.is_empty() {
+                fallback
             } else {
-                use_(
-                    text(cfg, c"markerStyle".as_ptr().cast_mut()),
-                    c"point".as_ptr().cast_mut(),
-                )
-            }),
-        );
-        setnum(
-            o,
-            c"size".as_ptr().cast_mut(),
-            ((if (cmd == NOTE_POINT) { 8 } else { 12 }) as f64),
-        );
-    } else if (cmd == NOTE_LIST) {
-        setstr(
-            o,
-            c"title".as_ptr().cast_mut(),
-            c"Notes".as_ptr().cast_mut(),
-        );
-    } else if (((cmd == NOTE_CALLOUT) || (cmd == NOTE_FLAG)) || (cmd == NOTE_LABEL)) {
-        setpt(o, c"at".as_ptr().cast_mut(), b);
-        setpt(o, c"tip".as_ptr().cast_mut(), a);
-        if (cmd == NOTE_CALLOUT) {
-            setstr(
-                o,
-                c"shape".as_ptr().cast_mut(),
-                use_(
-                    text(cfg, c"calloutShape".as_ptr().cast_mut()),
-                    c"circle".as_ptr().cast_mut(),
-                ),
-            );
-            setstr(
-                o,
-                c"arrow".as_ptr().cast_mut(),
-                use_(
-                    text(cfg, c"arrow".as_ptr().cast_mut()),
-                    c"arrow".as_ptr().cast_mut(),
-                ),
-            );
-        } else if (cmd == NOTE_FLAG) {
-            setstr(o, c"type".as_ptr().cast_mut(), id(at(note_types(p), 0)));
-        } else {
-            let ref_: *mut Json = put(o, c"target".as_ptr().cast_mut(), node(OBJECT));
-            setstr(
-                ref_,
-                c"type".as_ptr().cast_mut(),
-                entity_type(
-                    (if ((automatic_room(target) as i32) != 0) {
-                        c"roomTags".as_ptr().cast_mut()
-                    } else {
-                        entity_group(p, target)
-                    }),
-                ),
-            );
-            setstr(ref_, c"id".as_ptr().cast_mut(), id(target));
-            setstr(
-                o,
-                c"arrow".as_ptr().cast_mut(),
-                use_(
-                    text(cfg, c"arrow".as_ptr().cast_mut()),
-                    c"arrow".as_ptr().cast_mut(),
-                ),
-            );
+                value
+            }
+        };
+        let arrow = option(c"arrow", c"arrow");
+        let style = text_style(self.library, self.drawing, PlanRef::empty());
+        let size = style.number(c"size", cfg.number(c"size", 6.));
+        let kind = match cmd {
+            NOTE_LABEL => c"label",
+            NOTE_NORTH => c"north",
+            NOTE_CLOUD => c"cloud",
+            ARROW => c"arrow",
+            NOTE_MARK | NOTE_POINT => c"marker",
+            NOTE_LIST => c"note-schedule",
+            NOTE_FLAG => c"note",
+            NOTE_CALLOUT => c"callout",
+            _ => c"text",
+        };
+        let mut body = json::Owned::empty_object();
+        let mut note = body.edit();
+        note.set_text(c"id", c"preview");
+        note.set_text(c"levelId", self.level);
+        note.set_text(c"kind", kind);
+        let mut north = None;
+        if cmd == NOTE_CLOUD || cmd == ARROW {
+            note.replace(c"pts", points.duplicate()?);
+            if cmd == NOTE_CLOUD {
+                note.set_number(c"arc", cfg.number(c"cloudArc", 15.));
+            } else {
+                note.set_text(c"head", arrow);
+                note.set_number(c"size", fmax(6., size * 1.4));
+            }
+            return Some(AnnotationDraft { body, north });
         }
-    } else {
-        setstr(o, c"style".as_ptr().cast_mut(), id(st));
-        setstr(
-            o,
-            c"align".as_ptr().cast_mut(),
-            use_(
-                text(cfg, c"align".as_ptr().cast_mut()),
-                c"left".as_ptr().cast_mut(),
-            ),
-        );
-        setstr(o, c"text".as_ptr().cast_mut(), c"".as_ptr().cast_mut());
-        if (cmd == NOTE_RICH) {
-            setbool(o, c"rich".as_ptr().cast_mut(), true);
-            setnum(
-                o,
-                c"width".as_ptr().cast_mut(),
-                (if (fabs(((a).x - (b).x)) > 2.0f64) {
-                    fabs(((a).x - (b).x))
-                } else {
-                    number(cfg, c"richWidth".as_ptr().cast_mut(), 96.0f64)
-                }),
-            );
-            setpt(
-                o,
-                c"at".as_ptr().cast_mut(),
-                v(fmin((a).x, (b).x), fmin((a).y, (b).y)),
-            );
-        } else if ((cmd == NOTE_LEADER) && (count(pts) > 1)) {
-            setbool(o, c"rich".as_ptr().cast_mut(), true);
-            let tip: V = xy(at(pts, 0));
-            let end: V = xy(at(pts, (count(pts) - 1)));
-            setpt(
-                o,
-                c"at".as_ptr().cast_mut(),
-                sub(end, v(0.0f64, (size * 0.6f64))),
-            );
-            setstr(
-                o,
-                c"align".as_ptr().cast_mut(),
-                (if (fabs(((end).x - (tip).x)) < (0.3f64 * fabs(((end).y - (tip).y)))) {
-                    c"center".as_ptr().cast_mut()
-                } else {
-                    (if ((end).x >= (tip).x) {
-                        c"left".as_ptr().cast_mut()
+        note.set_point(c"at", a);
+        note.set_number(c"size", size);
+        match cmd {
+            NOTE_NORTH => {
+                note.set_number(c"size", cfg.number(c"northSize", 48.));
+                note.set_text(c"style", option(c"northStyle", c"classic"));
+                if dist(a, b) * fmax(0.05, self.zoom) > 6. {
+                    let step = if self.fine { 1. } else { 5. };
+                    let angle = atan2(b.x - a.x, a.y - b.y) * 180. / std::f64::consts::PI;
+                    north = Some(fmod(360. + floor(angle / step + 0.5) * step, 360.));
+                }
+            }
+            NOTE_MARK | NOTE_POINT => {
+                note.set_text(
+                    c"style",
+                    if cmd == NOTE_POINT {
+                        c"point"
                     } else {
-                        c"right".as_ptr().cast_mut()
-                    })
-                }),
-            );
-            let path0: *mut Json = node(ARRAY);
-            {
-                let mut i: i32 = (count(pts) - 2);
-                while (i >= 0) {
-                    if (dist(xy(at(pts, i)), end) > 0.5f64) {
-                        push(path0, copy(at(pts, i)));
+                        option(c"markerStyle", c"point")
+                    },
+                );
+                note.set_number(c"size", if cmd == NOTE_POINT { 8. } else { 12. });
+            }
+            NOTE_LIST => note.set_text(c"title", c"Notes"),
+            NOTE_CALLOUT | NOTE_FLAG | NOTE_LABEL => {
+                note.set_point(c"at", b);
+                note.set_point(c"tip", a);
+                match cmd {
+                    NOTE_CALLOUT => {
+                        note.set_text(c"shape", option(c"calloutShape", c"circle"));
+                        note.set_text(c"arrow", arrow);
                     }
-                    i -= 1;
+                    NOTE_FLAG => note.set_text(
+                        c"type",
+                        note_choices_for(self.library, self.drawing).at(0).id(),
+                    ),
+                    _ => {
+                        let group = if self
+                            .temporary_rooms
+                            .child_index(target.as_ptr().cast_mut())
+                            .is_some()
+                        {
+                            c"roomTags"
+                        } else {
+                            entity_location(self.drawing, target).map_or(c"", |(group, _)| group)
+                        };
+                        let mut link = note.ensure_object(c"target");
+                        link.set_text(c"type", type_for_group(group));
+                        link.set_text(c"id", target.id());
+                        note.set_text(c"arrow", arrow);
+                    }
                 }
             }
-            if (count(path0) != 0) {
-                let leader: *mut Json = push(
-                    ensure(o, c"leaders".as_ptr().cast_mut(), ARRAY),
-                    node(OBJECT),
-                );
-                put(leader, c"pts".as_ptr().cast_mut(), path0);
-                setstr(
-                    leader,
-                    c"head".as_ptr().cast_mut(),
-                    use_(
-                        text(cfg, c"arrow".as_ptr().cast_mut()),
-                        c"arrow".as_ptr().cast_mut(),
-                    ),
-                );
-            } else {
-                drop(path0);
+            _ => {
+                note.set_text(c"style", style.id());
+                note.set_text(c"align", option(c"align", c"left"));
+                note.set_text(c"text", c"");
+                if cmd == NOTE_RICH {
+                    note.set_flag(c"rich", true);
+                    let width = fabs(a.x - b.x);
+                    note.set_number(
+                        c"width",
+                        if width > 2. {
+                            width
+                        } else {
+                            cfg.number(c"richWidth", 96.)
+                        },
+                    );
+                    note.set_point(c"at", v(fmin(a.x, b.x), fmin(a.y, b.y)));
+                } else if cmd == NOTE_LEADER && points.count() > 1 {
+                    let tip = points.at(0).xy();
+                    let end = points.at(points.count() - 1).xy();
+                    note.set_flag(c"rich", true);
+                    note.set_point(c"at", sub(end, v(0., size * 0.6)));
+                    let align = if fabs(end.x - tip.x) < 0.3 * fabs(end.y - tip.y) {
+                        c"center"
+                    } else if end.x >= tip.x {
+                        c"left"
+                    } else {
+                        c"right"
+                    };
+                    note.set_text(c"align", align);
+                    let mut path = json::Owned::empty_array();
+                    for i in (0..points.count() - 1).rev() {
+                        let point = points.at(i);
+                        if dist(point.xy(), end) > 0.5 {
+                            path.edit().append_owned(point.duplicate()?);
+                        }
+                    }
+                    if path.view().count() != 0 {
+                        let mut leaders = note.require_array(c"leaders");
+                        let mut leader = leaders.append_object();
+                        leader.replace(c"pts", path);
+                        leader.set_text(c"head", arrow);
+                    }
+                }
             }
         }
+        Some(AnnotationDraft { body, north })
     }
-    return o;
 }
 
+impl AnnotationDraft {
+    pub(crate) fn preview(mut self) -> json::Owned {
+        if let Some(angle) = self.north {
+            self.body.edit().set_number(c"_north", angle);
+        }
+        self.body
+    }
+
+    /// Reuse the one north arrow without changing its identity or level.
+    fn place(mut self, mut drawing: PlanEdit<'_>) -> Option<i32> {
+        if drawing.view().kind() != OBJECT {
+            return None;
+        }
+        let existing = drawing.view().field(c"annotations");
+        if !matches!(existing.kind(), NIL | ARRAY) {
+            return None;
+        }
+        let index = if self.body.view().is(c"kind", c"north") {
+            existing
+                .children()
+                .position(|o| o.is(c"kind", c"north"))
+                .map(|i| i as i32)
+        } else {
+            None
+        };
+        let mut list = drawing.require_array(c"annotations");
+        let index = if let Some(index) = index {
+            self.body.edit().unset(c"id");
+            self.body.edit().unset(c"levelId");
+            list.at(index).merge(self.body);
+            index
+        } else {
+            self.body.edit().set_text(c"id", &entity_name(b'a'));
+            let index = list.view().count();
+            if !list.append_owned(self.body) {
+                return None;
+            }
+            index
+        };
+        if let Some(angle) = self.north {
+            drawing.field(c"settings").set_number(c"northAngle", angle);
+        }
+        Some(index)
+    }
+
+    /// # Safety
+    /// Borrow the current drawing and transient room cache unchanged on
+    /// the editor thread. All input borrows end before installing a draft.
+    pub(crate) unsafe fn read(
+        cmd: i32,
+        a: V,
+        b: V,
+        points: PlanRef<'_>,
+        target: PlanRef<'_>,
+    ) -> Option<Self> {
+        if !editor_available() || rendering_copy() {
+            return None;
+        }
+        let (library, drawing, rooms) = unsafe {
+            (
+                PlanRef::from_raw(app().lib.get().data),
+                PlanRef::from_raw(plan()),
+                PlanRef::from_raw(app().room_refs.get()),
+            )
+        };
+        let level = drawing.field(c"levels").at(app().level.get()).id();
+        let source = NoteSource {
+            library,
+            drawing,
+            level,
+            temporary_rooms: rooms.field(c"roomTags"),
+            zoom: tool_zoom(),
+            fine: cmd == NOTE_NORTH && (app().drag_shift.get() || keydown(16)),
+        };
+        source.build(cmd, a, b, points, target)
+    }
+
+    /// # Safety
+    /// The editor must own this drawing exclusively. No references into
+    /// its annotation list may survive installation. The returned node
+    /// stays valid only as long as this annotation belongs to the drawing.
+    pub(crate) unsafe fn install(self) -> *mut Json {
+        if !editor_available() || rendering_copy() {
+            return null_mut();
+        }
+        let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+        let Some(index) = self.place(drawing.reborrow()) else {
+            return null_mut();
+        };
+        drawing.field(c"annotations").at(index).as_mut_ptr()
+    }
+}
+
+/// # Safety
+/// The editor owns the active drawing exclusively. The optional sketch
+/// and target must be readable before the new item is appended.
 #[no_mangle]
 pub unsafe extern "C" fn new_annotation(
     cmd: i32,
@@ -1650,9 +1616,15 @@ pub unsafe extern "C" fn new_annotation(
     pts: *mut Json,
     target: *mut Json,
 ) -> *mut Json {
-    return make_annotation(cmd, a, b, pts, target, false);
+    let draft = unsafe {
+        AnnotationDraft::read(cmd, a, b, PlanRef::from_raw(pts), PlanRef::from_raw(target))
+    };
+    draft.map_or(null_mut(), |draft| unsafe { draft.install() })
 }
 
+/// # Safety
+/// Supply readable nodes on the editor thread. The caller owns the
+/// detached preview and must release it with the JSON tree allocator.
 #[no_mangle]
 pub unsafe extern "C" fn note_example(
     cmd: i32,
@@ -1661,12 +1633,116 @@ pub unsafe extern "C" fn note_example(
     pts: *mut Json,
     target: *mut Json,
 ) -> *mut Json {
-    return make_annotation(cmd, a, b, pts, target, true);
+    unsafe { AnnotationDraft::read(cmd, a, b, PlanRef::from_raw(pts), PlanRef::from_raw(target)) }
+        .map_or(null_mut(), |draft| draft.preview().into_raw())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn annotation_source_can_be_released_before_installation() {
+        let source = json::Owned::from_bytes(
+            br#"{"walls":[{"id":"w"}],"settings":{"textDefaults":{"arrow":"dot"}},
+             "points":[{"x":5,"y":0},{"x":3,"y":4},{"x":10,"y":5},{"x":10,"y":5}]}"#,
+        )
+        .unwrap();
+        let drawing = source.view();
+        let src = NoteSource {
+            library: PlanRef::empty(),
+            drawing,
+            level: c"L1",
+            temporary_rooms: PlanRef::empty(),
+            zoom: 1.,
+            fine: false,
+        };
+        let points = drawing.field(c"points");
+        let leader = src
+            .build(
+                NOTE_LEADER,
+                V::default(),
+                V::default(),
+                points,
+                PlanRef::empty(),
+            )
+            .unwrap();
+        let label = src
+            .build(
+                NOTE_LABEL,
+                V::default(),
+                V::default(),
+                points,
+                drawing.field(c"walls").at(0),
+            )
+            .unwrap();
+        assert!(src
+            .build(
+                NOTE_LABEL,
+                V::default(),
+                V::default(),
+                points,
+                PlanRef::empty()
+            )
+            .is_none());
+        std::mem::drop(source);
+        let mut dest = json::Owned::empty_object();
+        assert_eq!(leader.place(dest.edit()), Some(0));
+        assert_eq!(label.place(dest.edit()), Some(1));
+        let notes = dest.view().field(c"annotations");
+        let leader = notes.at(0).field(c"leaders").at(0);
+        assert_eq!(leader.text(c"head"), c"dot");
+        assert_eq!(leader.field(c"pts").count(), 2);
+        assert_eq!(leader.field(c"pts").at(0).num(c"x"), 3.);
+        assert_eq!(leader.field(c"pts").at(1).num(c"x"), 5.);
+        assert_eq!(notes.at(1).field(c"target").id(), c"w");
+        assert_eq!(notes.at(1).field(c"target").text(c"type"), c"wall");
+        assert_eq!(notes.at(1).text(c"levelId"), c"L1");
+        assert_ne!(notes.at(1).id(), c"preview");
+    }
+
+    #[test]
+    fn north_preview_does_not_edit_the_drawing_and_placement_reuses_its_node() {
+        let mut plan = json::Owned::from_bytes(
+            br##"{"settings":{"northAngle":60},"annotations":[
+            {"kind":"north","id":"old","levelId":"ground","color":"#123456"}]}"##,
+        )
+        .unwrap();
+        let p = plan.view();
+        let original = p.field(c"annotations").at(0).as_ptr();
+        let build = || {
+            NoteSource {
+                library: PlanRef::empty(),
+                drawing: p,
+                level: c"other",
+                temporary_rooms: PlanRef::empty(),
+                zoom: 1.,
+                fine: false,
+            }
+            .build(
+                NOTE_NORTH,
+                v(0., 0.),
+                v(15., 0.),
+                PlanRef::empty(),
+                PlanRef::empty(),
+            )
+            .unwrap()
+        };
+        let preview = build().preview();
+        assert_eq!(preview.view().num(c"_north"), 90.);
+        assert_eq!(p.settings().num(c"northAngle"), 60.);
+        let change = build();
+        assert_eq!(change.place(plan.edit()), Some(0));
+        let list = plan.view().field(c"annotations");
+        let item = list.at(0);
+        assert_eq!(list.count(), 1);
+        assert_eq!(item.as_ptr(), original);
+        assert_eq!(item.id(), c"old");
+        assert_eq!(item.text(c"levelId"), c"ground");
+        assert_eq!(item.text(c"color"), c"#123456");
+        assert!(item.field(c"_north").is_null());
+        assert_eq!(plan.view().settings().num(c"northAngle"), 90.);
+    }
 
     #[test]
     fn macro_expansion_limits_cycles_and_total_substitutions() {
