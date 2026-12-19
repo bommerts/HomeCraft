@@ -1143,6 +1143,7 @@ struct Browser {
     pub query: [u16; 512],
     rows: Option<json::Owned>,
     tree_generation: u32,
+    history: Option<HistoryPosition>,
     pub handles: Vec<*mut c_void>,
     pub ticket: u64,
     model: ModelPreview,
@@ -1210,6 +1211,7 @@ impl Default for Browser {
             query: [0; 512],
             rows: Default::default(),
             tree_generation: 0,
+            history: None,
             handles: Default::default(),
             ticket: Default::default(),
             model: Default::default(),
@@ -1934,6 +1936,7 @@ impl Browser {
 
     fn start_rows(&mut self) {
         self.tree_generation = self.tree_generation.wrapping_add(1);
+        self.history = None;
         self.rows = Some(json::Owned::empty_array());
         self.handles.clear();
     }
@@ -2581,18 +2584,23 @@ unsafe fn project_row(
     return r;
 }
 
+/// # Safety
+/// The panel is pinned and the row, when present, is a live node.
 unsafe fn mark_open(b: *mut Browser, r: *mut Json, open: bool) {
-    if !r.is_null() && (open as i32) != 0 {
-        {
-            let mut _ms_TVi: tagTVITEMW = tagTVITEMW::default();
-            _ms_TVi.mask = 8u32;
-            _ms_TVi.hItem = handle_of(b, r);
-            _ms_TVi.stateMask = 16u32;
-            _ms_TVi.state = 16u32;
-            SendMessageW((*b).tree, (4352 + 63) as u32, 0u64, &raw mut _ms_TVi as i64);
-        }
-        setbool(r, c"open".as_ptr().cast_mut(), true);
+    if !open || r.is_null() {
+        return;
     }
+    // SAFETY: resolve and update the row before the control can replace it.
+    let mut item = tagTVITEMW {
+        mask: 8,
+        hItem: unsafe { handle_of(b, r) },
+        stateMask: 16,
+        state: 16,
+        ..Default::default()
+    };
+    unsafe { PlanEdit::from_raw(r) }.set_flag(c"open", true);
+    // SAFETY: only this stack-local item crosses the synchronous call.
+    unsafe { SendMessageW((*b).tree, 4352 + 63, 0, &raw mut item as i64) };
 }
 
 unsafe fn open_page() -> i32 {
@@ -3432,92 +3440,77 @@ unsafe fn layer_rows(b: *mut Browser) {
     );
 }
 
+/// # Safety
+/// The caller is filling the history panel on its owning thread.
 unsafe fn history_rows(b: *mut Browser) {
-    EnableWindow((*b).home, (app().doc.get().current > 0) as i32);
-    EnableWindow(
-        (*b).favorite,
-        ((app().doc.get().current < app().doc.get().last) as i32),
-    );
-    if app().doc.get().max_undos == 0 {
-        command_row(
-            b,
-            null_mut::<Json>(),
-            PREFERENCES,
-            c"Undo is turned off".as_ptr().cast_mut(),
-            c"Open Preferences and choose General to enable Undo."
-                .as_ptr()
-                .cast_mut(),
-        );
+    let Some(tree) = PanelTree::capture(b) else {
+        return;
+    };
+    let Some(list) = HistoryList::capture() else {
+        return;
+    };
+    let position = list.position;
+    let current = || tree.current() && position.active();
+    // SAFETY: the ticket pins the panel. Enabling a child can notify
+    // its parent and replace the history, the tree, or both.
+    unsafe { EnableWindow((*b).home, i32::from(position.current > 0)) };
+    if !current() {
         return;
     }
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i <= app().doc.get().last {
-            {
-                let s: *mut Snapshot =
-                    (&raw mut (*app().doc.as_ptr()).history as *mut Snapshot).offset(i as isize);
-                let mut label: [i8; 260] = [0; 260];
-                let mut key: [i8; 48] = [0; 48];
-                snprintf(
-                    &raw mut key as *mut i8,
-                    size_of::<[i8; 48]>(),
-                    c"step:%d".as_ptr().cast_mut(),
-                    i,
-                );
-                snprintf(
-                    &raw mut label as *mut i8,
-                    size_of::<[i8; 260]>(),
-                    c"%s%d. %s  %s%s".as_ptr().cast_mut(),
-                    if i == app().doc.get().current {
-                        c"Current: ".as_ptr().cast_mut()
-                    } else {
-                        c"".as_ptr().cast_mut()
-                    },
-                    i,
-                    &raw mut (*s).time_label as *mut i8,
-                    &raw mut (*s).label as *mut i8,
-                    if (*s).revision == app().doc.get().saved {
-                        c" (saved)".as_ptr().cast_mut()
-                    } else {
-                        c"".as_ptr().cast_mut()
-                    },
-                );
-                if !match_label(b, &raw mut label as *mut i8, null_mut::<i8>()) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let r: *mut Json = new_row(
-                    b,
-                    null_mut::<Json>(),
-                    NODE_STEP,
-                    &raw mut key as *mut i8,
-                    &raw mut label as *mut i8,
-                );
-                setnum(r, c"step".as_ptr().cast_mut(), i as f64);
-                setstr(
-                    r,
-                    c"hint".as_ptr().cast_mut(),
-                    if i <= app().doc.get().current {
-                        c"Return to this step. You can redo later steps until the next edit."
-                            .as_ptr()
-                            .cast_mut()
-                    } else {
-                        c"Redo through this step.".as_ptr().cast_mut()
-                    },
-                );
-                if i == app().doc.get().current {
-                    mark_open(b, r, true);
-                    snprintf(
-                        &raw mut (*b).selected as *mut i8,
-                        size_of::<[i8; 1024]>(),
-                        c"%s".as_ptr().cast_mut(),
-                        &raw mut key as *mut i8,
-                    );
-                }
+    unsafe { EnableWindow((*b).favorite, i32::from(position.current < position.last)) };
+    if !current() {
+        return;
+    }
+    if position.limit == 0 {
+        unsafe {
+            command_row(
+                b,
+                null_mut(),
+                PREFERENCES,
+                c"Undo is turned off".as_ptr().cast_mut(),
+                c"Open Preferences and choose General to enable Undo."
+                    .as_ptr()
+                    .cast_mut(),
+            )
+        };
+        return;
+    }
+    // SAFETY: all entries are owned and the query is copied before
+    // inserting anything in the native tree.
+    let query = unsafe { (*b).query };
+    unsafe { (*b).history = Some(position) };
+    for entry in list.entries {
+        if !label_matches(&query, &entry.label, c"") {
+            continue;
+        }
+        let index = entry.index;
+        let key = CString::new(format!("step:{index}")).unwrap_or_default();
+        let root = -65536isize as *mut c_void;
+        // SAFETY: the panel is pinned, and insertion copies both strings.
+        let row = unsafe { add_tree_row(b, root, NODE_STEP, &key, &entry.label) };
+        if !current() || row.is_null() {
+            return;
+        }
+        let hint = if index <= position.current {
+            c"Return to this step. You can redo later steps until the next edit."
+        } else {
+            c"Redo through this step."
+        };
+        // SAFETY: only this generation can hold the inserted row. End
+        // its mutable borrow before notifying the control.
+        {
+            let mut step = unsafe { PlanEdit::from_raw(row) };
+            step.set_number(c"step", f64::from(index));
+            step.set_text(c"hint", hint);
+        }
+        if index == position.current {
+            unsafe {
+                (*b).selected = fixed_text(&key);
+                mark_open(b, row, true)
+            };
+            if !current() {
+                return;
             }
-            i += 1;
         }
     }
 }
@@ -3637,12 +3630,12 @@ struct PropertyLine {
 
 /// Keep the panel alive and remember the exact tree being filled. A
 /// synchronous tree message may close the panel or replace all its rows.
-struct PropertyTree {
+struct PanelTree {
     owner: Rc<Panel>,
     generation: u32,
 }
 
-impl PropertyTree {
+impl PanelTree {
     fn capture(b: *mut Browser) -> Option<Self> {
         let owner = browser_owner(b)?;
         // SAFETY: the registration pins this Cell on its owning thread.
@@ -3779,7 +3772,7 @@ impl PropertyTree {
 /// # Safety
 /// The panel is registered on the editor thread and owns its controls.
 unsafe fn property_field_rows(b: *mut Browser) {
-    let Some(tree) = PropertyTree::capture(b) else {
+    let Some(tree) = PanelTree::capture(b) else {
         return;
     };
     // SAFETY: snapshot all labels and IDs before inserting any of them.
@@ -4081,7 +4074,7 @@ impl Browser {
 /// A panel can survive several complete trees. A single tree can load
 /// several fields while a control message is still on the stack.
 struct PropertyControls {
-    tree: PropertyTree,
+    tree: PanelTree,
     selection: u64,
     field: u64,
     edit: *mut c_void,
@@ -4093,7 +4086,7 @@ struct PropertyControls {
 
 impl PropertyControls {
     fn capture(b: *mut Browser, loading: bool) -> Option<Self> {
-        let tree = PropertyTree::capture(b)?;
+        let tree = PanelTree::capture(b)?;
         let owner = &tree.owner;
         if loading {
             owner
@@ -5312,7 +5305,7 @@ unsafe fn tool_page() -> PropertyPage {
 /// The current thread owns the registered panel and editor. All native
 /// insertions run after the page has released its drawing references.
 unsafe fn property_rows(b: *mut Browser) {
-    let Some(tree) = PropertyTree::capture(b) else {
+    let Some(tree) = PanelTree::capture(b) else {
         return;
     };
     let editor = app();
@@ -8294,12 +8287,12 @@ unsafe fn activate(b: *mut Browser, r: *mut Json) {
                 break 'cases1;
             }
             NODE_STEP => {
-                let pos: i32 = num(r, c"step".as_ptr().cast_mut()) as i32;
-                if pos != app().doc.get().current {
-                    cancel_drag();
-                    if travel(app().doc.as_ptr(), pos - app().doc.get().current) {
-                        select_one(null_mut::<Json>());
-                        refresh();
+                let step = PlanRef::from_raw(r);
+                let position = step.number(c"step", -1.);
+                if let Some(history) = (*b).history {
+                    if position.fract() == 0. && (0.0..=f64::from(history.last)).contains(&position)
+                    {
+                        go_to_history(history, position as i32);
                     }
                 }
                 break 'cases1;
@@ -12724,7 +12717,7 @@ fn selected_property_page_copies_labels_and_keeps_summary_order() {
 fn property_lines_survive_their_table_and_expire_with_its_tree() {
     let owner = register_panel(P_PROPERTIES).unwrap();
     let ptr = owner.state.as_ptr();
-    let tree = PropertyTree::capture(ptr).unwrap();
+    let tree = PanelTree::capture(ptr).unwrap();
     let mut table =
         json::Owned::from_bytes(br#"{"x":{"page":"Shape","label":"Radius","value":12}}"#).unwrap();
     table
@@ -12744,7 +12737,7 @@ fn property_lines_survive_their_table_and_expire_with_its_tree() {
         (*ptr).start_rows();
     }
     assert!(!tree.current());
-    let second = PropertyTree::capture(ptr).unwrap();
+    let second = PanelTree::capture(ptr).unwrap();
     unregister_panel(P_PROPERTIES, owner.ticket);
     let next = register_panel(P_PROPERTIES).unwrap();
     assert!(!second.current());

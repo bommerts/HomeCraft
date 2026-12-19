@@ -2019,6 +2019,19 @@ static int turn_on_undo(HWND h) {
     inspector_change(h, 2, L"2");
     return IDOK;
 }
+static int branch_during_history(HWND h) {
+    CHECK(!app.doc.current && SendDlgItemMessageW(h, 11, LB_GETCOUNT, 0, 0) == 3);
+    setnum(plan(), "step", 42);
+    CHECK(commit_action(&app.doc, "Edit while history is open"));
+    CHECK(app.doc.current == 1 && app.doc.last == 1);
+    return 1; // Step zero is still valid, but the old dialog is stale.
+}
+static int trim_during_history(HWND h) {
+    CHECK(app.doc.current == 2 && SendDlgItemMessageW(h, 11, LB_GETCOUNT, 0, 0) == 3);
+    history_limit(&app.doc, 1);
+    CHECK(app.doc.current == 1 && app.doc.last == 1);
+    return 1; // Trimming moved the entries without changing the revision.
+}
 static void history_commands(void) {
     command(NEW_PLAN);
     panel(P_HISTORY);
@@ -2072,6 +2085,14 @@ static void history_commands(void) {
     command(UNDO);
     command(UNDO);
     CHECK(!app.doc.current && num(plan(), "step") == 1);
+    expect_step((DialogStep){206, L"Undo History", NULL, branch_during_history});
+    command(ACTION_HISTORY);
+    CHECK(!step_count && app.doc.current == 1 && num(plan(), "step") == 42);
+    setnum(plan(), "step", 43);
+    changed(true);
+    expect_step((DialogStep){206, L"Undo History", NULL, trim_during_history});
+    command(ACTION_HISTORY);
+    CHECK(!step_count && app.doc.current == 1 && num(plan(), "step") == 43);
     unset(app.prefs, "maxUndos");
     preferences_apply();
     panel_close(P_HISTORY);

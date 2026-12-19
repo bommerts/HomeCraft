@@ -170,6 +170,7 @@ pub unsafe extern "C" fn catalog_save() -> bool {
 }
 
 thread_local! {
+    static APPLYING_HISTORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static IN_PREFERENCES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static RESET_OPTIONS: std::cell::Cell<[bool;5]> = const { std::cell::Cell::new([false;5]) };
 }
@@ -639,60 +640,72 @@ unsafe fn reset_objects() {
     drop(values);
 }
 
-unsafe fn history() {
-    let rows: *mut Json = node(ARRAY);
-    {
-        let mut i: i32 = 0;
-        while i <= app().doc.get().last {
-            {
-                let snap: *mut Snapshot =
-                    (&raw mut (*app().doc.as_ptr()).history as *mut Snapshot).offset(i as isize);
-                let mut label: [i8; 256] = [0; 256];
-                snprintf(
-                    &raw mut label as *mut i8,
-                    size_of::<[i8; 256]>(),
-                    c"%s%d. %s  %s%s".as_ptr().cast_mut(),
-                    if i == app().doc.get().current {
-                        c"Current: ".as_ptr().cast_mut()
-                    } else {
-                        c"".as_ptr().cast_mut()
-                    },
-                    i,
-                    &raw mut (*snap).time_label as *mut i8,
-                    &raw mut (*snap).label as *mut i8,
-                    if (*snap).revision == app().doc.get().saved {
-                        c" (saved)".as_ptr().cast_mut()
-                    } else {
-                        c"".as_ptr().cast_mut()
-                    },
-                );
-                list_row(
-                    rows,
-                    &raw mut label as *mut i8,
-                    if i <= app().doc.get().current {
-                        c"Return to this step. You can still redo later steps until you edit the plan.".as_ptr().cast_mut()
-                    } else {
-                        c"Redo through this step.".as_ptr().cast_mut()
-                    },
-                );
+/// # Safety
+/// The caller owns the active editor and its controls. Canceling a drag
+/// can pump messages, so check the chosen step again before traveling.
+pub(crate) unsafe fn go_to_history(position: HistoryPosition, target: i32) {
+    APPLYING_HISTORY.with(|busy| {
+        if busy.get() {
+            return;
+        }
+        let _guard = TemporaryCell::new(busy, true);
+        let Some(delta) = position.delta_to(target) else {
+            return;
+        };
+        if !position.active() {
+            return;
+        }
+        let Some(drawing) = DrawingMark::capture() else {
+            return;
+        };
+        let view = ViewMark::capture();
+        // SAFETY: no row, label or plan borrow is held across a control call.
+        unsafe { cancel_drag() };
+        if position.active() && drawing.current() && view.current() {
+            // SAFETY: travel revalidates the cursor and replaces the tree
+            // before the selection and the rest of the UI are refreshed.
+            unsafe {
+                if travel(app().doc.as_ptr(), delta) {
+                    select_one(null_mut());
+                    refresh();
+                }
             }
-            i += 1;
         }
-    }
-    let pos: i32 = ChoicePrompt::read(
+    });
+}
+
+unsafe fn history() {
+    let Some(list) = HistoryList::capture() else {
+        return;
+    };
+    let Some(drawing) = DrawingMark::capture() else {
+        return;
+    };
+    let view = ViewMark::capture();
+    let position = list.position;
+    let rows = list
+        .entries
+        .into_iter()
+        .map(|row| {
+            let hint = if row.index <= position.current {
+                c"Return to this step. You can still redo later steps until you edit the plan."
+            } else {
+                c"Redo through this step."
+            };
+            ListChoice::new(&row.label, hint, row.index, true)
+        })
+        .collect();
+    let prompt = ChoicePrompt::new(
         wide_str!("Undo History"),
-        PlanRef::from_raw(rows),
-        app().doc.get().current,
+        rows,
+        position.current,
         wide_str!("Go to Step"),
-    )
-    .show(null_mut::<c_void>());
-    drop(rows);
-    if pos >= 0 && pos != app().doc.get().current {
-        cancel_drag();
-        if travel(app().doc.as_ptr(), pos - app().doc.get().current) {
-            select_one(null_mut::<Json>());
-            refresh();
-        }
+    );
+    // SAFETY: the prompt owns all strings. Only the original view may
+    // honor the answer, even if a nested edit left the same cursor.
+    let target = unsafe { prompt.show(null_mut()) };
+    if drawing.current() && view.current() {
+        unsafe { go_to_history(position, target) };
     }
 }
 

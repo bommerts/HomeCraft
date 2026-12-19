@@ -1442,6 +1442,89 @@ impl Document {
     }
 }
 
+/// Keep only the identity and positions of the history shown by Windows.
+/// Trimming can shift positions without increasing the document revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HistoryPosition {
+    instance: u32,
+    revision: u64,
+    selected_revision: u64,
+    pub(crate) current: i32,
+    pub(crate) last: i32,
+    pub(crate) limit: i32,
+}
+
+impl HistoryPosition {
+    fn read(doc: &Document) -> Option<Self> {
+        Some(Self {
+            instance: doc.instance,
+            revision: doc.revision,
+            selected_revision: doc.current_step()?.revision,
+            current: doc.current,
+            last: doc.last,
+            limit: doc.max_undos,
+        })
+    }
+
+    pub(crate) fn active(self) -> bool {
+        on_editor_thread() && Self::read(&app().doc.get()) == Some(self)
+    }
+
+    pub(crate) fn delta_to(self, position: i32) -> Option<i32> {
+        (0..=self.last).contains(&position).then_some(())?;
+        let delta = position.checked_sub(self.current)?;
+        (delta != 0).then_some(delta)
+    }
+}
+
+pub(crate) struct HistoryEntry {
+    pub(crate) index: i32,
+    pub(crate) label: CString,
+}
+
+pub(crate) struct HistoryList {
+    pub(crate) position: HistoryPosition,
+    pub(crate) entries: Vec<HistoryEntry>,
+}
+
+impl HistoryList {
+    pub(crate) fn capture() -> Option<Self> {
+        if !on_editor_thread() {
+            return None;
+        }
+        Self::read(&app().doc.get())
+    }
+
+    fn read(doc: &Document) -> Option<Self> {
+        let position = HistoryPosition::read(doc)?;
+        let entries = doc
+            .history
+            .get(..=position.last as usize)?
+            .iter()
+            .enumerate()
+            .map(|(index, step)| {
+                let index = index as i32;
+                let mut label = Vec::with_capacity(176);
+                if index == position.current {
+                    label.extend_from_slice(b"Current: ");
+                }
+                label.extend_from_slice(format!("{index}. ").as_bytes());
+                label.extend_from_slice(fixed_cstr(&step.time_label).to_bytes());
+                label.extend_from_slice(b"  ");
+                label.extend_from_slice(fixed_cstr(&step.label).to_bytes());
+                if step.revision == doc.saved {
+                    label.extend_from_slice(b" (saved)")
+                }
+                HistoryEntry {
+                    index,
+                    label: c_text(label),
+                }
+            })
+            .collect();
+        Some(Self { position, entries })
+    }
+}
+
 fn step_label(label: &[u8]) -> [i8; 128] {
     fixed_text(if label.is_empty() {
         b"Edit plan"
@@ -4884,6 +4967,36 @@ mod tests {
         assert_eq!(old[0].references(), 1);
         assert_eq!(view[0].references(), 1);
         doc.check();
+    }
+
+    #[test]
+    fn undo_list_owns_bounded_captions_and_detects_shifted_rows() {
+        let mut doc = TestDoc::new(r#"{"walls":[]}"#);
+        doc.0.history[0].label = step_label(b"Start");
+        doc.save(r#"{"walls":[1]}"#);
+        doc.0.history[1].time_label = time_label(0, 1, 2);
+        let history = HistoryList::read(&doc.0).unwrap();
+        let position = history.position;
+        assert_eq!(position.delta_to(0), Some(-1));
+        assert_eq!(position.delta_to(1), None);
+        assert_eq!(position.delta_to(i32::MIN), None);
+        assert_eq!(position.delta_to(i32::MAX), None);
+        assert_eq!(history.entries[0].label.as_c_str(), c"0.   Start (saved)");
+        assert_eq!(
+            history.entries[1].label.as_c_str(),
+            c"Current: 1. 00:01:02  Edit"
+        );
+        unsafe { history_limit(&raw mut *doc.0, 0) };
+        assert_ne!(HistoryPosition::read(&doc.0), Some(position));
+        doc.0.history[0].label = [1; 128];
+        doc.0.history[0].time_label = [1; 12];
+        let new = HistoryList::read(&doc.0).unwrap();
+        assert_eq!(new.entries[0].label.as_c_str(), c"Current: 0.   ");
+        std::mem::drop(doc);
+        assert_eq!(
+            history.entries[1].label.as_c_str(),
+            c"Current: 1. 00:01:02  Edit"
+        );
     }
 
     #[test]
