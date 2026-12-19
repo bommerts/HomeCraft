@@ -2048,17 +2048,53 @@ unsafe fn update_texture_fields(s: &InspectorState) {
     fields.extend(dynamic);
 }
 
+/// Mixed-value edits accept the same two case-insensitive shortcuts as
+/// the Windows form. Its space class also includes U+180E.
+pub(crate) fn keep_mixed_value(text: &[u16]) -> bool {
+    let space =
+        |unit: u16| unit == 0x180e || char::from_u32(unit.into()).is_some_and(char::is_whitespace);
+    let mut text = wide_content(text);
+    while let Some((&first, rest)) = text.split_first() {
+        if !space(first) {
+            break;
+        }
+        text = rest;
+    }
+    while let Some((&last, rest)) = text.split_last() {
+        if !space(last) {
+            break;
+        }
+        text = rest;
+    }
+    let expected: &[u8] = if text.len() == 1 { b"n" } else { b"no change" };
+    text.len() == expected.len()
+        && text.iter().zip(expected).all(|(&unit, &letter)| {
+            u8::try_from(unit).is_ok_and(|ch| ch.to_ascii_lowercase() == letter)
+        })
+}
+
+/// # Safety
+/// The value is null or readable through a terminating UTF-16 zero.
 #[no_mangle]
-pub unsafe extern "C" fn no_change_text(mut value: *mut u16) -> bool {
-    while iswctype(*value, 8u16) != 0 {
-        value = value.add(1);
+pub unsafe extern "C" fn no_change_text(value: *mut u16) -> bool {
+    keep_mixed_value(unsafe { wide_units(value) })
+}
+
+#[test]
+fn mixed_value_shortcuts_check_both_ends_of_a_bounded_field() {
+    for text in [
+        "N",
+        "n",
+        "\u{180e}No Change\u{a0}",
+        "\t no chANGE  ",
+        "n\0extra",
+    ] {
+        assert!(keep_mixed_value(&text.encode_utf16().collect::<Vec<_>>()));
     }
-    let mut n: usize = wcslen(value);
-    while n != 0 && iswctype(*value.offset((n - 1usize) as isize), 8u16) != 0 {
-        n -= 1;
+    for text in ["", "  ", "name", "no changes", "no  change", "non", "ñ"] {
+        assert!(!keep_mixed_value(&text.encode_utf16().collect::<Vec<_>>()));
     }
-    return (n == 1usize && (towlower(*value) as i32) == (110u16 as i32))
-        || (n == 9usize && _wcsnicmp(value, wide_ptr!("No Change"), 9usize) == 0);
+    assert!(!keep_mixed_value(&[0xd800, 110]));
 }
 
 unsafe fn collect_fields(h: *mut c_void, state: &InspectorState) -> bool {
@@ -2130,7 +2166,7 @@ unsafe fn collect_fields(h: *mut c_void, state: &InspectorState) -> bool {
                     );
                     if !state.options.mixed.is_null()
                         && (f.type_ != LABEL || (flag(state.options.mixed, f.path) as i32) != 0)
-                        && (no_change_text(&raw mut data as *mut u16) as i32) != 0
+                        && keep_mixed_value(&data)
                     {
                         unset(state.changes(), f.path);
                         {

@@ -1156,7 +1156,7 @@ struct Browser {
     pub placement: i32,
     pub defaults_key: [i8; 64],
     pub tool_stamp: u64,
-    pub fields: *mut Json,
+    fields: Option<json::Owned>,
     pub child_family: *mut Json,
     child_icons: Option<Rc<BrowserImages>>,
     pub child_dark: bool,
@@ -1261,14 +1261,17 @@ impl Browser {
     }
 }
 
-impl Drop for Browser {
-    fn drop(&mut self) {
-        // SAFETY: the browser is detached from the UI registry, and only
-        // the last callback drops its state. Each resource belongs to this
-        // browser. Normal preview resets already clear their owned fields.
-        unsafe {
-            drop(self.fields);
-        }
+impl Browser {
+    fn property_table(&self) -> PlanRef<'_> {
+        self.fields
+            .as_ref()
+            .map_or_else(PlanRef::empty, |table| table.view())
+    }
+
+    fn edit_properties(&mut self) -> PlanEdit<'_> {
+        self.fields
+            .as_mut()
+            .map_or_else(PlanEdit::missing, |table| table.edit())
     }
 }
 
@@ -3571,328 +3574,290 @@ unsafe fn info_row(b: *mut Browser, g: *mut Json, key: *mut i8, label: *mut i8, 
 
 const B_VALUE: i32 = 76;
 const B_OPTION: i32 = 77;
-unsafe fn property_units(kind: i32) -> i32 {
-    return if kind == ROOF_PITCH
-        && (flag(settings(plan()), c"roofPitchDegrees".as_ptr().cast_mut()) as i32) != 0
-    {
-        PITCH_ANGLE
-    } else {
-        kind
-    };
+#[derive(Clone, Copy)]
+struct PropertyFormat {
+    length: LengthFormat,
+    unit: i32,
+    pitch_degrees: bool,
 }
 
-unsafe fn property_value(m: *mut Json, value: *mut i8) {
-    let v0: *mut Json = get(m, c"value".as_ptr().cast_mut());
-    let kind: i32 = property_units(num(m, c"type".as_ptr().cast_mut()) as i32);
-    let n: f64 = num(m, c"value".as_ptr().cast_mut());
-    if flag(m, c"mixed".as_ptr().cast_mut()) {
-        strcpy(value, c"Multiple values".as_ptr().cast_mut());
-        return;
+impl PropertyFormat {
+    fn read(drawing: PlanRef<'_>) -> Self {
+        Self {
+            length: LengthFormat::of(drawing),
+            unit: plan_units(drawing),
+            pitch_degrees: drawing.settings().flag(c"roofPitchDegrees"),
+        }
     }
-    if kind == CHECK_BOX {
-        strcpy(
-            value,
-            if (flag(m, c"value".as_ptr().cast_mut()) as i32) != 0 {
-                c"Yes".as_ptr().cast_mut()
-            } else {
-                c"No".as_ptr().cast_mut()
-            },
-        );
-    } else if kind == CHOICE {
-        let item: *mut Json = find_id(get(m, c"items".as_ptr().cast_mut()), str(v0));
-        snprintf(
-            value,
-            4096usize,
-            c"%s".as_ptr().cast_mut(),
-            if !item.is_null() {
-                text(item, c"label".as_ptr().cast_mut())
-            } else {
-                str(v0)
-            },
-        );
-    } else if kind == LABEL || kind == HEX_COLOR {
-        snprintf(value, 4096usize, c"%s".as_ptr().cast_mut(), str(v0));
-    } else if kind == DISTANCE || kind == POSITIVE {
-        plan_length(value, n, plan());
-    } else if kind == PAPER_LENGTH || kind == PAPER_HEIGHT {
-        format_measurement(
-            value,
-            if kind == PAPER_HEIGHT {
-                ((n * 0.718f64) / 72.0f64)
-            } else {
-                n
-            },
-            if units(plan()) >= MM { MM } else { INCHES },
-            64,
-            1,
-        );
-    } else {
-        snprintf(
-            value,
-            4096usize,
-            c"%.10g".as_ptr().cast_mut(),
-            if kind == DEGREES {
-                ((n * 180.0f64) / 3.141592653589793f64)
-            } else {
-                (if kind == PITCH_ANGLE {
-                    ((atan(n / 12.0f64) * 180.0f64) / 3.141592653589793f64)
+
+    fn units(self, kind: i32) -> i32 {
+        if kind == ROOF_PITCH && self.pitch_degrees {
+            PITCH_ANGLE
+        } else {
+            kind
+        }
+    }
+
+    fn value(self, field: PlanRef<'_>) -> CString {
+        if field.flag(c"mixed") {
+            return c"Multiple values".to_owned();
+        }
+        let value = field.text(c"value");
+        let n = field.num(c"value");
+        let kind = self.units(field.num(c"type") as i32);
+        match kind {
+            CHECK_BOX => if field.flag(c"value") { c"Yes" } else { c"No" }.to_owned(),
+            CHOICE => {
+                let item = field.field(c"items").find_id(value);
+                let label = if item.is_null() {
+                    value
+                } else {
+                    item.text(c"label")
+                };
+                bounded_label(&[label], 4095)
+            }
+            LABEL | HEX_COLOR => bounded_label(&[value], 4095),
+            DISTANCE | POSITIVE => CString::new(self.length.text(n).as_bytes()).unwrap_or_default(),
+            PAPER_LENGTH | PAPER_HEIGHT => {
+                let inches = if kind == PAPER_HEIGHT {
+                    n * 0.718 / 72.
                 } else {
                     n
-                })
-            },
-        );
+                };
+                let unit = if self.unit >= MM { MM } else { INCHES };
+                CString::new(measurement_text(inches, unit, 64, 1).as_bytes()).unwrap_or_default()
+            }
+            DEGREES => decimal_key(n * 180. / std::f64::consts::PI),
+            PITCH_ANGLE => decimal_key((n / 12.).atan() * 180. / std::f64::consts::PI),
+            _ => decimal_key(n),
+        }
+    }
+
+    fn line(self, field: PlanRef<'_>, query: &[u16]) -> Option<PropertyLine> {
+        let kind = field.num(c"type") as i32;
+        if matches!(kind, ACTION_FIELD | READ_FIELD) {
+            return None;
+        }
+        let suffix = match (kind, self.pitch_degrees) {
+            (ROOF_PITCH, true) => c" (degrees)",
+            (ROOF_PITCH, false) => c" (in 12)",
+            _ => c"",
+        };
+        let value = bounded_label(&[&self.value(field)], 800);
+        let label = bounded_label(&[field.text(c"label"), suffix, c"   ", &value], 1023);
+        let section = field.text(c"page");
+        if !label_matches(query, &label, section) {
+            return None;
+        }
+        let name = field.key()?;
+        Some(PropertyLine {
+            page: bounded_label(&[c"page:", section], 1099),
+            section: section.to_owned(),
+            key: bounded_label(&[c"prop:", name], 1099),
+            name: name.to_owned(),
+            label,
+        })
     }
 }
 
+struct PropertyLine {
+    page: CString,
+    section: CString,
+    key: CString,
+    name: CString,
+    label: CString,
+}
+
+/// Keep the panel alive and remember the exact tree being filled. A
+/// synchronous tree message may close the panel or replace all its rows.
+struct PropertyTree {
+    owner: Rc<Panel>,
+    generation: u32,
+}
+
+impl PropertyTree {
+    fn capture(b: *mut Browser) -> Option<Self> {
+        let owner = browser_owner(b)?;
+        // SAFETY: the registration pins this Cell on its owning thread.
+        let generation = unsafe { (*owner.state.as_ptr()).tree_generation };
+        Some(Self { owner, generation })
+    }
+
+    fn current(&self) -> bool {
+        registered_panel(self.owner.ticket).is_some_and(|p| Rc::ptr_eq(&self.owner,&p))
+            // SAFETY: the registered panel is pinned during this scalar read.
+            && unsafe { (*self.owner.state.as_ptr()).tree_generation == self.generation }
+    }
+
+    /// # Safety
+    /// The editor thread owns the tree control. Text is owned by the
+    /// caller and kept stable while the synchronous insertions run.
+    unsafe fn group(&self, key: &CStr, label: &CStr) -> Option<*mut Json> {
+        if !self.current() {
+            return None;
+        }
+        // SAFETY: the native insertion retains only a generation tag.
+        let row = unsafe {
+            group_row(
+                self.owner.state.as_ptr(),
+                null_mut(),
+                key.as_ptr().cast_mut(),
+                label.as_ptr().cast_mut(),
+                true,
+            )
+        };
+        (self.current() && !row.is_null()).then_some(row)
+    }
+
+    /// # Safety
+    /// The caller owns the live panel's controls on the editor thread.
+    unsafe fn insert(&self, line: PropertyLine) -> bool {
+        let Some(group) = (unsafe { self.group(&line.page, &line.section) }) else {
+            return false;
+        };
+        // SAFETY: use the group only to look up its current tree handle.
+        let state = self.owner.state.as_ptr();
+        let handle = unsafe { handle_of(state, group) };
+        let row = unsafe { add_tree_row(state, handle, NODE_FIELD, &line.key, &line.label) };
+        if !self.current() || row.is_null() {
+            return false;
+        }
+        // SAFETY: no more messages before writing to this checked row.
+        unsafe { PlanEdit::from_raw(row) }.set_text(c"field", &line.name);
+        true
+    }
+}
+
+/// # Safety
+/// The panel is registered on the editor thread and owns its controls.
 unsafe fn property_field_rows(b: *mut Browser) {
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count((*b).fields) {
-            {
-                let m: *mut Json = at((*b).fields, i);
-                let kind: i32 = num(m, c"type".as_ptr().cast_mut()) as i32;
-                if kind == ACTION_FIELD || kind == READ_FIELD {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let section: *mut i8 = text(m, c"page".as_ptr().cast_mut());
-                let mut value: [i8; 4096] = [0; 4096];
-                let mut line: [i8; 1024] = [0; 1024];
-                let mut page: [i8; 1100] = [0; 1100];
-                let mut key: [i8; 1100] = [0; 1100];
-                property_value(m, &raw mut value as *mut i8);
-                let suffix: *mut i8 = if kind == ROOF_PITCH {
-                    (if property_units(kind) == PITCH_ANGLE {
-                        c" (degrees)".as_ptr().cast_mut()
-                    } else {
-                        c" (in 12)".as_ptr().cast_mut()
-                    })
-                } else {
-                    c"".as_ptr().cast_mut()
-                };
-                format_utf8!(
-                    ((&raw mut line) as *mut i8),
-                    size_of::<[i8; 1024]>(),
-                    c"%s%s   %.800s".as_ptr().cast_mut(),
-                    text(m, c"label".as_ptr().cast_mut()),
-                    suffix,
-                    ((&raw mut value) as *mut i8)
-                );
-                if !match_label(b, &raw mut line as *mut i8, section) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                snprintf(
-                    &raw mut page as *mut i8,
-                    size_of::<[i8; 1100]>(),
-                    c"page:%s".as_ptr().cast_mut(),
-                    section,
-                );
-                snprintf(
-                    &raw mut key as *mut i8,
-                    size_of::<[i8; 1100]>(),
-                    c"prop:%s".as_ptr().cast_mut(),
-                    (*m).key,
-                );
-                let g: *mut Json = group_row(
-                    b,
-                    null_mut::<Json>(),
-                    &raw mut page as *mut i8,
-                    section,
-                    true,
-                );
-                let r: *mut Json = new_row(
-                    b,
-                    g,
-                    NODE_FIELD,
-                    &raw mut key as *mut i8,
-                    &raw mut line as *mut i8,
-                );
-                if !r.is_null() {
-                    setstr(r, c"field".as_ptr().cast_mut(), (*m).key);
-                }
-            }
-            i += 1;
+    let Some(tree) = PropertyTree::capture(b) else {
+        return;
+    };
+    // SAFETY: snapshot all labels and IDs before inserting any of them.
+    let lines: Vec<_> = unsafe {
+        let format = PropertyFormat::read(PlanRef::from_raw(plan()));
+        let state = &*b;
+        state
+            .property_table()
+            .children()
+            .filter_map(|row| format.line(row, &state.query))
+            .collect()
+    };
+    for line in lines {
+        if !unsafe { tree.insert(line) } {
+            break;
         }
     }
 }
 
-unsafe fn floor_property_rows(b: *mut Browser) {
-    let level: *mut Json = floor_data();
-    let mut f: [Setting; 3] = [
-        Setting {
-            page: wide_ptr!("Floor"),
-            path: c"name".as_ptr().cast_mut(),
-            label: wide_ptr!("Floor name"),
-            type_: LABEL,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Floor"),
-            path: c"height".as_ptr().cast_mut(),
-            label: wide_ptr!("Ceiling height"),
-            type_: POSITIVE,
-            initial: 96.0f64,
-            min: (if (is(
-                level,
-                c"kind".as_ptr().cast_mut(),
-                c"floor".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                24
+struct FloorProperties {
+    fields: json::Owned,
+    name: CString,
+    elevation: CString,
+    totals: [(&'static CStr, &'static CStr, CString); 4],
+}
+
+impl FloorProperties {
+    fn read(drawing: PlanRef<'_>, index: i32, active: FaceView<'_>) -> Self {
+        let levels = drawing.field(c"levels");
+        let level = levels.at(index);
+        let lo = if level.is(c"kind", c"floor") { 24. } else { 1. };
+        let mut fields = json::Owned::empty_object();
+        for (key, label, kind, min, max) in [
+            (c"name", c"Floor name", LABEL, 0., 0.),
+            (c"height", c"Ceiling height", POSITIVE, lo, 12000.),
+            (c"floorThickness", c"Floor thickness", DISTANCE, 0., 1200.),
+        ] {
+            let mut table = fields.edit();
+            let mut row = table.ensure_object(key);
+            row.set_text(c"page", c"Floor");
+            row.set_text(c"label", label);
+            row.set_number(c"type", f64::from(kind));
+            row.set_number(c"min", min);
+            row.set_number(c"max", max);
+            row.copy_value(c"value", level.field(key));
+        }
+        let mut total = 0.;
+        let mut current = 0.;
+        for (i, floor) in levels.children().enumerate() {
+            let area = if i as i32 == index {
+                current = active.rooms().iter().map(|room| room.area).sum::<f64>();
+                current
             } else {
-                1
-            }) as f64,
-            max: 12000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Floor"),
-            path: c"floorThickness".as_ptr().cast_mut(),
-            label: wide_ptr!("Floor thickness"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 1200.0f64,
-            ..Default::default()
-        },
-    ];
-    (*b).fields = node(OBJECT);
-    let mut g: *mut Json = group_row(
-        b,
-        null_mut::<Json>(),
-        c"page:Floor".as_ptr().cast_mut(),
-        text(level, c"name".as_ptr().cast_mut()),
-        true,
-    );
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[Setting; 3]>() / size_of::<Setting>()) as i32)) {
-            {
-                let m: *mut Json = put((*b).fields, f[i as usize].path, node(OBJECT));
-                let mut label: [i8; 128] = [0; 128];
-                WideCharToMultiByte(
-                    65001u32,
-                    0u32,
-                    f[i as usize].label,
-                    -1i32,
-                    &raw mut label as *mut i8,
-                    (size_of::<[i8; 128]>() as i32),
-                    null_mut::<i8>(),
-                    null_mut::<i32>(),
-                );
-                setstr(m, c"page".as_ptr().cast_mut(), c"Floor".as_ptr().cast_mut());
-                setstr(m, c"label".as_ptr().cast_mut(), &raw mut label as *mut i8);
-                setnum(m, c"type".as_ptr().cast_mut(), f[i as usize].type_ as f64);
-                setnum(m, c"min".as_ptr().cast_mut(), f[i as usize].min);
-                setnum(m, c"max".as_ptr().cast_mut(), f[i as usize].max);
-                put(
-                    m,
-                    c"value".as_ptr().cast_mut(),
-                    copy(get(level, f[i as usize].path)),
-                );
-            }
-            i += 1;
+                let graph = DetectedFaces::new(drawing, floor.id());
+                graph.rooms().iter().map(|room| room.area).sum::<f64>()
+            };
+            total += area;
+        }
+        let area = |n| {
+            CString::new(area_text(n, plan_units(drawing) >= MM).as_bytes()).unwrap_or_default()
+        };
+        let number = |n: usize| CString::new(n.to_string()).unwrap_or_default();
+        Self {
+            fields,
+            name: level.text(c"name").to_owned(),
+            elevation: CString::new(plan_length_text(drawing, level.num(c"elevation")).as_bytes())
+                .unwrap_or_default(),
+            totals: [
+                (
+                    c"roomCount",
+                    c"Rooms on this floor",
+                    number(active.rooms().len()),
+                ),
+                (c"floorArea", c"Area on this floor", area(current)),
+                (c"floorCount", c"Floors", number(levels.count() as usize)),
+                (c"planArea", c"Total interior area", area(total)),
+            ],
         }
     }
-    property_field_rows(b);
-    let mut value: [i8; 64] = [0; 64];
-    plan_length(
-        &raw mut value as *mut i8,
-        num(level, c"elevation".as_ptr().cast_mut()),
-        plan(),
-    );
-    info_row(
-        b,
-        g,
-        c"elevation".as_ptr().cast_mut(),
-        c"Floor elevation".as_ptr().cast_mut(),
-        &raw mut value as *mut i8,
-    );
-    let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-    let mut all: f64 = 0.0f64;
-    let mut current: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < count(levels) {
-            {
-                let mut rooms: Faces = if app().level.get() == i {
-                    app().faces.get()
-                } else {
-                    detect(plan(), id(at(levels, i)))
-                };
-                let mut area: f64 = 0.0f64;
-                {
-                    let mut j: i32 = 0;
-                    while j < rooms.n {
-                        area += (*rooms.room.offset(j as isize)).area;
-                        j += 1;
-                    }
-                }
-                all += area;
-                if app().level.get() == i {
-                    current = area;
-                } else {
-                    free_faces(&raw mut rooms);
-                }
-            }
-            i += 1;
+}
+
+/// # Safety
+/// Run on the editor thread with a live drawing, room graph and panel.
+unsafe fn floor_property_rows(b: *mut Browser) {
+    let Some(tree) = PropertyTree::capture(b) else {
+        return;
+    };
+    // SAFETY: compute areas and copy text before any control notifications.
+    let floor = unsafe {
+        FloorProperties::read(
+            PlanRef::from_raw(plan()),
+            app().level.get(),
+            FaceView::from_raw(app().faces.as_ptr()),
+        )
+    };
+    unsafe { (*b).fields = Some(floor.fields) };
+    if unsafe { tree.group(c"page:Floor", &floor.name) }.is_none() {
+        return;
+    }
+    unsafe { property_field_rows(b) };
+    let Some(group) = (unsafe { tree.group(c"page:Floor", &floor.name) }) else {
+        return;
+    };
+    // SAFETY: reacquire each group before appending to it. Its previous
+    // address could have been invalidated by the preceding notification.
+    unsafe {
+        info_row(
+            b,
+            group,
+            c"elevation".as_ptr().cast_mut(),
+            c"Floor elevation".as_ptr().cast_mut(),
+            floor.elevation.as_ptr().cast_mut(),
+        );
+        for (key, label, value) in &floor.totals {
+            let Some(group) = tree.group(c"totals", c"Plan totals") else {
+                return;
+            };
+            info_row(
+                b,
+                group,
+                key.as_ptr().cast_mut(),
+                label.as_ptr().cast_mut(),
+                value.as_ptr().cast_mut(),
+            );
         }
     }
-    g = group_row(
-        b,
-        null_mut::<Json>(),
-        c"totals".as_ptr().cast_mut(),
-        c"Plan totals".as_ptr().cast_mut(),
-        true,
-    );
-    snprintf(
-        &raw mut value as *mut i8,
-        size_of::<[i8; 64]>(),
-        c"%d".as_ptr().cast_mut(),
-        app().faces.get().n,
-    );
-    info_row(
-        b,
-        g,
-        c"roomCount".as_ptr().cast_mut(),
-        c"Rooms on this floor".as_ptr().cast_mut(),
-        &raw mut value as *mut i8,
-    );
-    format_area(&raw mut value as *mut i8, current, units(plan()));
-    info_row(
-        b,
-        g,
-        c"floorArea".as_ptr().cast_mut(),
-        c"Area on this floor".as_ptr().cast_mut(),
-        &raw mut value as *mut i8,
-    );
-    snprintf(
-        &raw mut value as *mut i8,
-        size_of::<[i8; 64]>(),
-        c"%d".as_ptr().cast_mut(),
-        count(levels),
-    );
-    info_row(
-        b,
-        g,
-        c"floorCount".as_ptr().cast_mut(),
-        c"Floors".as_ptr().cast_mut(),
-        &raw mut value as *mut i8,
-    );
-    format_area(&raw mut value as *mut i8, all, units(plan()));
-    info_row(
-        b,
-        g,
-        c"planArea".as_ptr().cast_mut(),
-        c"Total interior area".as_ptr().cast_mut(),
-        &raw mut value as *mut i8,
-    );
 }
 
 unsafe fn selection_actions(b: *mut Browser, g: *mut Json) {
@@ -3966,7 +3931,10 @@ unsafe fn selection_actions(b: *mut Browser, g: *mut Json) {
 
 unsafe fn property_item(b: *mut Browser, row: *mut Json) -> *mut Json {
     return (if num(row, c"type".as_ptr().cast_mut()) == (NODE_FIELD as f64) {
-        get((*b).fields, text(row, c"field".as_ptr().cast_mut()))
+        (*b).property_table()
+            .field(PlanRef::from_raw(row).text(c"field"))
+            .as_ptr()
+            .cast_mut()
     } else {
         null_mut::<Json>()
     });
@@ -4029,10 +3997,9 @@ unsafe fn property_load(b: *mut Browser, m: *mut Json) {
             0i64,
         ) as u32) as i32);
     } else {
-        let mut raw: [i8; 4096] = [0; 4096];
-        let mut label: [u16; 1024] = [0; 1024];
-        property_value(m, &raw mut raw as *mut i8);
-        write_wide(&mut label, fixed_cstr(&raw));
+        let raw = PropertyFormat::read(PlanRef::from_raw(plan())).value(PlanRef::from_raw(m));
+        let mut label = [0; 1024];
+        write_wide(&mut label, &raw);
         SetWindowTextW(
             input,
             if (mixed as i32) != 0 {
@@ -4072,7 +4039,7 @@ unsafe fn tool_choice_field(
     label: *mut i8,
     value: *mut i8,
 ) -> *mut Json {
-    let m: *mut Json = put((*b).fields, key, node(OBJECT));
+    let m = put((*b).edit_properties().as_mut_ptr(), key, node(OBJECT));
     setstr(
         m,
         c"page".as_ptr().cast_mut(),
@@ -4488,9 +4455,7 @@ unsafe fn property_apply(b: *mut Browser) {
     } else {
         let mut buf: [u16; 1024] = [0; 1024];
         GetWindowTextW((*b).value, buf.as_mut_ptr(), buf.len() as i32);
-        if (flag(m, c"mixed".as_ptr().cast_mut()) as i32) != 0
-            && (no_change_text(&raw mut buf as *mut u16) as i32) != 0
-        {
+        if (flag(m, c"mixed".as_ptr().cast_mut()) as i32) != 0 && keep_mixed_value(&buf) {
             property_load(b, m);
             SetFocus((*b).tree);
             return;
@@ -4499,7 +4464,7 @@ unsafe fn property_apply(b: *mut Browser) {
         let Some(parsed) = windows_input(&buf).and_then(|text| {
             setting_value(
                 &text,
-                property_units(kind),
+                PropertyFormat::read(PlanRef::from_raw(plan())).units(kind),
                 units(plan()),
                 field.num(c"min"),
                 field.num(c"max"),
@@ -4532,7 +4497,11 @@ unsafe fn property_apply(b: *mut Browser) {
         ok = (if (local as i32) != 0 {
             (apply_tool_choice((*m).key, str(value)) as i32)
         } else {
-            (visit_placement((*b).placement, (*b).fields, changes) as i32)
+            (visit_placement(
+                (*b).placement,
+                (*b).property_table().as_ptr().cast_mut(),
+                changes,
+            ) as i32)
         }) != 0;
         if ok {
             browser_refresh(P_PROPERTIES, true);
@@ -4540,7 +4509,11 @@ unsafe fn property_apply(b: *mut Browser) {
             redraw();
         }
     } else if (*(&raw mut (*b).defaults_key as *mut i8)) != 0 {
-        ok = visit_defaults(&raw mut (*b).defaults_key as *mut i8, (*b).fields, changes);
+        ok = visit_defaults(
+            &raw mut (*b).defaults_key as *mut i8,
+            (*b).property_table().as_ptr().cast_mut(),
+            changes,
+        );
         changed(ok);
     } else {
         ok = floor_settings(plan(), app().level.get(), changes);
@@ -4611,11 +4584,7 @@ unsafe fn next_placement(b: *mut Browser) {
         heading,
         true,
     );
-    (*b).fields = node(OBJECT);
-    if !visit_placement(cmd, (*b).fields, null_mut::<Json>()) {
-        drop((*b).fields);
-        (*b).fields = null_mut::<Json>();
-    }
+    (*b).fields = PropertySource::Placement(cmd).collect();
     'cases1: {
         match cmd {
             MAT_OPTIONS => {
@@ -4715,7 +4684,7 @@ unsafe fn next_placement(b: *mut Browser) {
             }
             NEW_OPENING_OPTIONS => {
                 let opening: *mut Json = opening_preset();
-                if get((*b).fields, c"style".as_ptr().cast_mut()).is_null() {
+                if !(*b).property_table().has(c"style") {
                     info_row(
                         b,
                         g,
@@ -5155,7 +5124,7 @@ unsafe fn tool_property_rows(b: *mut Browser) {
         },
         true,
     );
-    (*b).fields = node(OBJECT);
+    (*b).fields = Some(json::Owned::empty_object());
     placement_choices(b, g);
     if !section.is_null() {
         snprintf(
@@ -5286,20 +5255,20 @@ unsafe fn tool_property_rows(b: *mut Browser) {
                 }
             }
         }
-        merge_fields((*b).fields, defs);
-        drop(defs);
+        if let Some(defs) = json::Owned::take_root(defs) {
+            (*b).edit_properties().merge(defs);
+        }
     }
     property_field_rows(b);
 }
 
 unsafe fn property_rows(b: *mut Browser) {
-    drop((*b).fields);
-    (*b).fields = null_mut::<Json>();
+    (*b).fields = None;
     (*b).placement = 0;
     (*b).defaults_key[0] = 0 as i8;
     let o: *mut Json = app().sel.get();
     if app().edit_mode.get() == LAYER_PAINT {
-        (*b).fields = node(OBJECT);
+        (*b).fields = Some(json::Owned::empty_object());
         let choices: *mut Json = tool_choice_field(
             b,
             c"$paintLayer".as_ptr().cast_mut(),
@@ -5307,7 +5276,7 @@ unsafe fn property_rows(b: *mut Browser) {
             app().picked_layer.as_ptr().cast::<i8>(),
         );
         setstr(
-            get((*b).fields, c"$paintLayer".as_ptr().cast_mut()),
+            (*b).edit_properties().field(c"$paintLayer").as_mut_ptr(),
             c"page".as_ptr().cast_mut(),
             c"Layer Painter".as_ptr().cast_mut(),
         );
@@ -5409,9 +5378,9 @@ unsafe fn property_rows(b: *mut Browser) {
         );
     }
     selection_actions(b, g);
-    (*b).fields = selection_fields();
+    (*b).fields = Some(selected_fields());
     property_field_rows(b);
-    if !get((*b).fields, c"$layer".as_ptr().cast_mut()).is_null() {
+    if (*b).property_table().has(c"$layer") {
         command_row(
             b,
             null_mut::<Json>(),
@@ -12933,4 +12902,54 @@ mod catalog_tests {
         assert_eq!(loaded.size.get(), [1.41, 2.3, 3.7]);
         assert_eq!(fixed_cstr(&panel.filter_path), c"user/Materials");
     }
+}
+
+#[test]
+fn property_lines_survive_their_table_and_expire_with_its_tree() {
+    let owner = register_panel(P_PROPERTIES).unwrap();
+    let ptr = owner.state.as_ptr();
+    let tree = PropertyTree::capture(ptr).unwrap();
+    let mut table =
+        json::Owned::from_bytes(br#"{"x":{"page":"Shape","label":"Radius","value":12}}"#).unwrap();
+    table
+        .edit()
+        .field(c"x")
+        .set_number(c"type", REAL_VALUE as f64);
+    let line = PropertyFormat::read(PlanRef::empty())
+        .line(table.view().field(c"x"), &[])
+        .unwrap();
+    std::mem::drop(table);
+    assert_eq!(line.label.as_c_str(), c"Radius   12");
+    assert_eq!(line.page.as_c_str(), c"page:Shape");
+    assert_eq!(line.key.as_c_str(), c"prop:x");
+    assert!(tree.current());
+    // SAFETY: this test owns the panel on the current thread.
+    unsafe {
+        (*ptr).start_rows();
+    }
+    assert!(!tree.current());
+    let second = PropertyTree::capture(ptr).unwrap();
+    unregister_panel(P_PROPERTIES, owner.ticket);
+    let next = register_panel(P_PROPERTIES).unwrap();
+    assert!(!second.current());
+    unregister_panel(P_PROPERTIES, next.ticket);
+}
+
+#[test]
+fn property_lines_bound_text_before_combining_it_with_the_label() {
+    let mut table = json::Owned::from_bytes(br#"{"key":{"page":"Floor","label":"Name"}}"#).unwrap();
+    let mut fields = table.edit();
+    let mut row = fields.field(c"key");
+    row.set_number(c"type", f64::from(LABEL));
+    row.set_text(c"value", &CString::new("a".repeat(5000)).unwrap());
+    let format = PropertyFormat::read(PlanRef::empty());
+    assert_eq!(format.value(row.view()).count_bytes(), 4095);
+    assert_eq!(
+        format.line(row.view(), &[]).unwrap().label.count_bytes(),
+        807
+    );
+    row.set_flag(c"mixed", true);
+    let line = format.line(row.view(), wide_str!("floor")).unwrap();
+    assert_eq!(line.label.as_c_str(), c"Name   Multiple values");
+    assert!(format.line(row.view(), wide_str!("chimney")).is_none());
 }
