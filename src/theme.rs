@@ -2023,10 +2023,33 @@ impl DialogWindow<'_> {
         }
     }
 
-    pub(crate) fn end(self, accepted: bool) {
+    pub(crate) fn edit_modified(self, id: i32) -> bool {
+        if !self.is_live() {
+            return false;
+        }
+        // SAFETY: EM_GETMODIFY returns the edit control's scalar flag.
+        let changed = unsafe { SendDlgItemMessageW(self.handle, id, 184, 0, 0) };
+        self.is_live() && changed != 0
+    }
+
+    pub(crate) fn mark_edited(self, id: i32, modified: bool) {
         if self.is_live() {
+            // SAFETY: EM_SETMODIFY takes only a boolean value.
             unsafe {
-                EndDialog(self.handle, i64::from(accepted));
+                SendDlgItemMessageW(self.handle, id, 185, u64::from(modified), 0);
+            }
+        }
+    }
+
+    pub(crate) fn end(self, accepted: bool) {
+        self.end_with(i64::from(accepted));
+    }
+
+    pub(crate) fn end_with(self, result: i64) {
+        if self.is_live() {
+            // SAFETY: only the active dialog can end its own modal call.
+            unsafe {
+                EndDialog(self.handle, result);
             }
         }
     }

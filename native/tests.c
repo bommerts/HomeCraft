@@ -20972,6 +20972,9 @@ static void slice_input(HWND h, int i, const wchar_t *input) {
 static int slice_cancel(HWND h) {
     CHECK(IsDlgButtonChecked(h, 40) == BST_CHECKED && IsDlgButtonChecked(h, 41) == BST_CHECKED);
     CHECK(!flag(app.render_preview, "sliceX"));
+    uint64_t pending = json_stamp(0, app.render_preview);
+    SendMessageW(h, WM_HSCROLL, TB_THUMBTRACK, (LPARAM)GetDlgItem(h, 30));
+    CHECK(pending == json_stamp(0, app.render_preview));
     SendDlgItemMessageW(h, 20, TBM_SETPOS, TRUE, 800);
     SendMessageW(h, WM_HSCROLL, TB_THUMBTRACK, (LPARAM)GetDlgItem(h, 20));
     CHECK(flag(app.render_preview, "sliceX") && num(app.render_preview, "sliceXFrom") == -1);
@@ -20992,6 +20995,13 @@ static int slice_cancel(HWND h) {
     CHECK(flag(app.render_preview, "sliceZ"));
     CLOSE_TO(num(app.render_preview, "sliceZPos"), 10);
     return IDCANCEL;
+}
+static int slice_after_reset(HWND h) {
+    slice_input(h, 0, L"32 in");
+    CHECK(flag(app.render_preview, "sliceX"));
+    nav_reset();
+    CHECK(!app.render_preview);
+    return IDOK;
 }
 static int slice_accept(HWND h) {
     CHECK(IsDlgButtonChecked(h, 40) == BST_UNCHECKED && IsDlgButtonChecked(h, 41) == BST_UNCHECKED);
@@ -21015,6 +21025,9 @@ static void test_section_sliders(void) {
     app.yaw = .7;
     expected_dialog = 209;
     dialog_test = slice_cancel;
+    CHECK(render_command(R_SLICE));
+    CHECK(!app.render_tabs && !app.render_preview && !dialog_test);
+    dialog_test = slice_after_reset;
     CHECK(render_command(R_SLICE));
     CHECK(!app.render_tabs && !app.render_preview && !dialog_test);
     app.yaw = .7 + PI;

@@ -2654,334 +2654,342 @@ fn render_commands_cycle_in_order_and_keep_orthographic_modes_supported() {
     }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+struct SliceAxis {
+    id: i32,
+    plane: &'static std::ffi::CStr,
+    distance: &'static std::ffi::CStr,
+    side: Option<&'static std::ffi::CStr>,
+    extent: f64,
+    from_eye: bool,
+    reverse: bool,
+    manual: bool,
+    enabled: bool,
+    position: f64,
+}
+
+impl SliceAxis {
+    fn refresh(
+        &mut self,
+        window: DialogWindow<'_>,
+        loading: bool,
+        slide: Option<i32>,
+        mut patch: PlanEdit<'_>,
+    ) {
+        if slide.is_some() {
+            window.check(10 + self.id, true);
+        }
+        let on = window.checked(10 + self.id);
+        if self.side.is_some() && on && !loading && !self.enabled && !self.manual {
+            window.check(40 + self.id, self.from_eye);
+        }
+        self.enabled = on;
+        self.reverse = self.side.is_some() && window.checked(40 + self.id);
+        if let Some(value) = slide {
+            self.position = f64::from(value) * self.extent / 2000.;
+        } else if let Some(track) = self.track(window) {
+            track.set((2000. * clamp(self.position / self.extent, 0., 1.)).round() as i32);
+        }
+        if self.side.is_some() {
+            let text: &[u16] = match (self.id, self.reverse) {
+                (0, false) => wide_str!("From left"),
+                (0, true) => wide_str!("From right"),
+                (_, false) => wide_str!("From back"),
+                (_, true) => wide_str!("From front"),
+            };
+            window.child_text(10 + self.id, text);
+        }
+        if window.is_live() && (slide.is_some() || !window.edit_modified(30 + self.id)) {
+            // SAFETY: format into owned text on the editor thread, before
+            // sending any message that could close or replace the drawing.
+            let label = plan_length_text(unsafe { PlanRef::from_raw(plan()) }, self.position);
+            let mut text = [0; 64];
+            append_wide(&mut text, &label);
+            window.child_text(30 + self.id, &text);
+            window.mark_edited(30 + self.id, false);
+            window.child_text(52, wide_str!(""));
+        }
+        patch.set_flag(self.plane, on);
+        patch.set_number(self.distance, self.position);
+        if let Some(key) = self.side {
+            patch.set_number(key, if self.reverse { -1. } else { 1. });
+        }
+    }
+    fn track<'a>(&self, window: DialogWindow<'a>) -> Option<DialogSlider<'a>> {
+        // SAFETY: the section dialog provides a trackbar for each axis.
+        // Attachment also checks its class and window registration.
+        unsafe { DialogSlider::attach(window, 20 + self.id) }
+    }
+    fn load(&self, window: DialogWindow<'_>) {
+        if let Some(track) = self.track(window) {
+            track.range(0, 2000, 200);
+        }
+        window.edit_limit(30 + self.id, 127);
+        window.check(10 + self.id, self.enabled);
+        if self.side.is_some() {
+            window.check(40 + self.id, self.reverse);
+        }
+    }
+    fn reset(&mut self, window: DialogWindow<'_>) {
+        self.position = 0.;
+        self.manual = false;
+        window.mark_edited(30 + self.id, false);
+        window.check(10 + self.id, false);
+        if self.side.is_some() {
+            window.check(40 + self.id, self.from_eye);
+        }
+    }
+    fn read(&mut self, window: DialogWindow<'_>) -> bool {
+        let Some(distance) = window
+            .read_exact_child(30 + self.id, &mut [0; 128])
+            .and_then(|text| {
+                // SAFETY: no message is dispatched during this read.
+                slice_distance(&text, plan_units(unsafe { PlanRef::from_raw(plan()) }))
+            })
+        else {
+            window.child_text(52, wide_str!("Enter a valid distance of zero or more."));
+            return false;
+        };
+        self.position = distance;
+        window.mark_edited(30 + self.id, false);
+        window.check(10 + self.id, true);
+        true
+    }
+}
+
+fn slice_distance(text: &std::ffi::CStr, unit: i32) -> Option<f64> {
+    length_inches(text.to_bytes(), unit).filter(|x| (0.0..=1_000_000.).contains(x))
+}
+
 struct Sliders {
-    pub size: [f64; 3],
-    pub options: *mut Json,
-    pub reverse: [bool; 2],
-    pub manual: [bool; 2],
-    pub loading: bool,
-}
-const PLANES: [*mut i8; 3] = [
-    c"sliceX".as_ptr().cast_mut(),
-    c"sliceY".as_ptr().cast_mut(),
-    c"sliceZ".as_ptr().cast_mut(),
-];
-const AMOUNTS: [*mut i8; 3] = [
-    c"sliceXPos".as_ptr().cast_mut(),
-    c"sliceYPos".as_ptr().cast_mut(),
-    c"sliceZPos".as_ptr().cast_mut(),
-];
-const SIDES: [*mut i8; 2] = [
-    c"sliceXFrom".as_ptr().cast_mut(),
-    c"sliceYFrom".as_ptr().cast_mut(),
-];
-unsafe fn slice_preview(h: *mut c_void, s: *mut Sliders, i: i32, slide: bool) {
-    if slide {
-        CheckDlgButton(h, 10 + i, 1u32);
-    }
-    let on: bool = IsDlgButtonChecked(h, 10 + i) == 1u32;
-    if (i < 2
-        && (on as i32) != 0
-        && !(*s).loading
-        && !flag(app().render_preview.get(), PLANES[i as usize])
-        && !(*s).manual[i as usize])
-    {
-        CheckDlgButton(
-            h,
-            40 + i,
-            (if ((*s).reverse[i as usize] as i32) != 0 {
-                1
-            } else {
-                0
-            }) as u32,
-        );
-    }
-    let reverse: bool = i < 2 && IsDlgButtonChecked(h, 40 + i) == 1u32;
-    let pos: f64 = if (slide as i32) != 0 {
-        (((SendDlgItemMessageW(h, 20 + i, 1024u32, 0u64, 0i64) as f64) * (*s).size[i as usize])
-            / 2000.0f64)
-    } else {
-        num(app().render_preview.get(), AMOUNTS[i as usize])
-    };
-    if !slide {
-        SendDlgItemMessageW(
-            h,
-            20 + i,
-            (1024 + 5) as u32,
-            1u64,
-            round(2000.0f64 * clamp(pos / (*s).size[i as usize], 0.0f64, 1.0f64)) as i64,
-        );
-    }
-    if i < 2 {
-        SetDlgItemTextW(
-            h,
-            10 + i,
-            if i != 0 {
-                (if (reverse as i32) != 0 {
-                    wide_ptr!("From front")
-                } else {
-                    wide_ptr!("From back")
-                })
-            } else {
-                (if (reverse as i32) != 0 {
-                    wide_ptr!("From right")
-                } else {
-                    wide_ptr!("From left")
-                })
-            },
-        );
-    }
-    if (slide as i32) != 0 || SendDlgItemMessageW(h, 30 + i, 184u32, 0u64, 0i64) == 0 {
-        let mut buf: [i8; 64] = [0; 64];
-        let mut label: [u16; 64] = [0; 64];
-        plan_length(&raw mut buf as *mut i8, pos, plan());
-        write_wide(&mut label, fixed_cstr(&buf));
-        SetDlgItemTextW(h, 30 + i, &raw mut label as *mut u16);
-        SendDlgItemMessageW(h, 30 + i, 185u32, 0u64, 0i64);
-        SetDlgItemTextW(h, 52, wide_ptr!(""));
-    }
-    setbool(app().render_preview.get(), PLANES[i as usize], on);
-    setnum(app().render_preview.get(), AMOUNTS[i as usize], pos);
-    if i < 2 {
-        setnum(
-            app().render_preview.get(),
-            SIDES[i as usize],
-            (if (reverse as i32) != 0 { (-1i32) } else { 1 }) as f64,
-        );
-    }
-    app().rebuild.set(true);
-    redraw();
+    axes: [SliceAxis; 3],
+    patch: json::Owned,
+    preview: RenderPreview,
 }
 
-unsafe fn slice_text(h: *mut c_void, s: *mut Sliders, slot: i32) -> bool {
-    if SendDlgItemMessageW(h, 30 + slot, 184u32, 0u64, 0i64) == 0 {
-        return true;
-    }
-    let mut text0: [u16; 128] = [0; 128];
-    let mut buf: [i8; 512] = [0; 512];
-    let mut pos: f64 = 0.0;
-    GetDlgItemTextW(
-        h,
-        30 + slot,
-        &raw mut text0 as *mut u16,
-        ((size_of::<[u16; 128]>() / size_of::<u16>()) as i32),
-    );
-    if (WideCharToMultiByte(
-        65001u32,
-        128u32,
-        &raw mut text0 as *mut u16,
-        -1i32,
-        &raw mut buf as *mut i8,
-        ((size_of::<[i8; 512]>() / size_of::<i8>()) as i32),
-        null_mut::<i8>(),
-        null_mut::<i32>(),
-    ) == 0
-        || !read_length(&raw mut buf as *mut i8, units(plan()), &raw mut pos)
-        || !(fpclassify(2, 1, -1i32, -2i32, 0, pos as f64) <= 0)
-        || pos < 0.0f64
-        || pos > 1000000.0f64)
-    {
-        SetDlgItemTextW(h, 52, wide_ptr!("Enter a valid distance of zero or more."));
-        return false;
-    }
-    setnum(app().render_preview.get(), AMOUNTS[slot as usize], pos);
-    SendDlgItemMessageW(h, 30 + slot, 185u32, 0u64, 0i64);
-    CheckDlgButton(h, 10 + slot, 1u32);
-    slice_preview(h, s, slot, false);
-    return true;
-}
-
-unsafe extern "C" fn slider_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let mut s: *mut Sliders = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut Sliders);
-    if msg == 272u32 {
-        s = lp as *mut Sliders;
-        SetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            lp,
-        );
-        (*s).loading = true;
-        {
-            let mut i: i32 = 0;
-            while i < 3 {
-                {
-                    SendDlgItemMessageW(
-                        h,
-                        20 + i,
-                        (1024 + 6) as u32,
-                        1u64,
-                        (((((((0u64 & 65535u64) as u16) as u32)
-                            | ((((2000u64 & 65535u64) as u16) as u32) << 16))
-                            as i32) as u32) as i64),
-                    );
-                    SendDlgItemMessageW(h, 20 + i, (1024 + 20) as u32, 200u64, 0i64);
-                    SendDlgItemMessageW(h, 30 + i, 197u32, 127u64, 0i64);
-                    setnum(
-                        app().render_preview.get(),
-                        AMOUNTS[i as usize],
-                        num((*s).options, AMOUNTS[i as usize]),
-                    );
-                    let active: bool = flag((*s).options, PLANES[i as usize]);
-                    CheckDlgButton(h, 10 + i, (if (active as i32) != 0 { 1 } else { 0 }) as u32);
-                    if i < 2 {
-                        let reverse: bool = ((if (active as i32) != 0 {
-                            ((num((*s).options, SIDES[i as usize]) < 0.0f64) as i32)
-                        } else {
-                            ((*s).reverse[i as usize] as i32)
-                        }) != 0);
-                        CheckDlgButton(
-                            h,
-                            40 + i,
-                            (if (reverse as i32) != 0 { 1 } else { 0 }) as u32,
-                        );
-                    }
-                    slice_preview(h, s, i, false);
-                }
-                i += 1;
-            }
-        }
-        (*s).loading = false;
-        let mut parent: tagRECT = tagRECT::default();
-        let mut r: tagRECT = tagRECT::default();
-        if GetWindowRect(app().main.get(), &raw mut parent) != 0
-            && GetWindowRect(h, &raw mut r) != 0
-        {
-            SetWindowPos(
-                h,
-                null_mut::<c_void>(),
-                fmax(
-                    parent.left as f64,
-                    (((parent.right - r.right) + r.left) - 20) as f64,
-                ) as i32,
-                parent.top + 100,
-                0,
-                0,
-                (4 | 1) as u32,
-            );
-        }
-        return 1i64;
-    }
-    if s.is_null() {
-        return 0i64;
-    }
-    if msg == 276u32 && lp != 0 {
-        let i: i32 = GetDlgCtrlID(lp as *mut c_void) - 20;
-        if i >= 0 && i < 3 {
-            slice_preview(h, s, i, true);
-        }
-        return 1i64;
-    }
-    if msg != 273u32 {
-        return 0i64;
-    }
-    let cmd: i32 = ((wp & 65535u64) as u16) as i32;
-    if cmd == 1 || cmd == 51 || cmd == 2 {
-        if cmd != 2 {
-            {
-                let mut i: i32 = 0;
-                while i < 3 {
-                    if !slice_text(h, s, i) {
-                        SetFocus(GetDlgItem(h, 30 + i));
-                        SendDlgItemMessageW(h, 30 + i, 177u32, 0u64, -1i32 as i64);
-                        return 1i64;
-                    }
-                    i += 1;
-                }
-            }
-        }
-        EndDialog(h, cmd as i64);
-    } else if cmd == 50 {
-        {
-            let mut i: i32 = 0;
-            while i < 3 {
-                {
-                    setnum(app().render_preview.get(), AMOUNTS[i as usize], 0.0f64);
-                    SendDlgItemMessageW(h, 30 + i, 185u32, 0u64, 0i64);
-                    CheckDlgButton(h, 10 + i, 0u32);
-                    if i < 2 {
-                        (*s).manual[i as usize] = false;
-                        CheckDlgButton(
-                            h,
-                            40 + i,
-                            (if ((*s).reverse[i as usize] as i32) != 0 {
-                                1
-                            } else {
-                                0
-                            }) as u32,
-                        );
-                    }
-                    slice_preview(h, s, i, false);
-                }
-                i += 1;
-            }
-        }
-    } else if cmd >= 10 && cmd <= 12 {
-        if cmd < 12 && IsDlgButtonChecked(h, cmd) != 1u32 {
-            (*s).manual[(cmd - 10) as usize] = false;
-        }
-        slice_preview(h, s, cmd - 10, false);
-    } else if cmd == 40 || cmd == 41 {
-        (*s).manual[(cmd - 40) as usize] = true;
-        slice_preview(h, s, cmd - 40, false);
-    } else if (cmd >= 30 && cmd <= 32 && ((((wp >> 16) & 65535u64) as u16) as i32) == 512) {
-        slice_text(h, s, cmd - 30);
-    } else {
-        return 0i64;
-    }
-    return 1i64;
-}
-
-unsafe fn slide_view() {
+fn slice_axes(options: PlanRef<'_>, extent: ModelExtent, eye: PlanRef<'_>) -> [SliceAxis; 3] {
     let ModelExtent {
         bounds: b,
-        low: lo,
-        high: hi,
-    } = model_extent(
-        PlanRef::from_raw(scene_library().data),
-        PlanRef::from_raw(plan()),
-    );
-    let mut options = active_render_settings();
-    let mut s: Sliders = Sliders {
-        size: [
-            fmax(1.0f64, b.hi.x - b.lo.x),
-            fmax(1.0f64, b.hi.y - b.lo.y),
-            fmax(1.0f64, hi - lo),
-        ],
-        options: options.as_mut_ptr(),
-        ..Default::default()
-    };
-    let lens: *mut Json = node(OBJECT);
-    capture_camera(lens);
-    let eye: *mut Json = get(lens, c"position".as_ptr().cast_mut());
-    s.reverse[0] =
-        (b.valid as i32) != 0 && num(eye, c"x".as_ptr().cast_mut()) > (b.hi.x + b.lo.x) * 0.5f64;
-    s.reverse[1] =
-        (b.valid as i32) != 0 && num(eye, c"z".as_ptr().cast_mut()) > (b.hi.y + b.lo.y) * 0.5f64;
-    drop(lens);
-    drop(app().render_preview.get());
-    app().render_preview.set(node(OBJECT));
-    let answer: i64 = native_dialog(
-        app().instance.get(),
-        (209u16 as u64) as *mut u16,
-        app().main.get(),
-        slider_proc,
-        &raw mut s as i64,
-    );
-    let patch: *mut Json = app().render_preview.get();
-    app().render_preview.set(null_mut::<Json>());
-    if answer == 1i64 || answer == 51i64 {
-        render_change(patch);
+        low,
+        high,
+    } = extent;
+    let near_x = b.valid && eye.num(c"x") > (b.hi.x + b.lo.x) * 0.5;
+    let near_y = b.valid && eye.num(c"z") > (b.hi.y + b.lo.y) * 0.5;
+    [
+        (
+            0,
+            c"sliceX",
+            c"sliceXPos",
+            Some(c"sliceXFrom"),
+            b.hi.x - b.lo.x,
+            near_x,
+        ),
+        (
+            1,
+            c"sliceY",
+            c"sliceYPos",
+            Some(c"sliceYFrom"),
+            b.hi.y - b.lo.y,
+            near_y,
+        ),
+        (2, c"sliceZ", c"sliceZPos", None, high - low, false),
+    ]
+    .map(|(id, plane, distance, side, span, from_eye)| {
+        let enabled = options.flag(plane);
+        let reverse = if enabled {
+            side.is_some_and(|key| options.num(key) < 0.)
+        } else {
+            from_eye
+        };
+        SliceAxis {
+            id,
+            plane,
+            distance,
+            side,
+            extent: span.max(1.),
+            enabled,
+            position: options.num(distance),
+            from_eye,
+            reverse,
+            manual: false,
+        }
+    })
+}
+
+impl Sliders {
+    fn publish(&self, window: DialogWindow<'_>) {
+        if !window.is_live() || !self.preview.current() {
+            return;
+        }
+        if let Some(patch) = self.patch.view().duplicate() {
+            self.preview.update(patch);
+            app().rebuild.set(true);
+            // SAFETY: this redraw is on the active view's editor thread.
+            unsafe {
+                redraw();
+            }
+        }
     }
-    drop(patch);
+
+    fn place(window: DialogWindow<'_>) {
+        let mut parent = tagRECT::default();
+        let mut r = tagRECT::default();
+        // SAFETY: both output rectangles live through the calls. Only
+        // reposition the bound dialog if it still belongs to this form.
+        if window.is_live()
+            && unsafe { GetWindowRect(app().main.get(), &mut parent) } != 0
+            && unsafe { GetWindowRect(window.handle, &mut r) } != 0
+            && window.is_live()
+        {
+            let left = parent
+                .right
+                .saturating_sub(r.right)
+                .saturating_add(r.left)
+                .saturating_sub(20);
+            unsafe {
+                SetWindowPos(
+                    window.handle,
+                    null_mut(),
+                    parent.left.max(left),
+                    parent.top.saturating_add(100),
+                    0,
+                    0,
+                    4 | 1,
+                );
+            }
+        }
+    }
+
+    /// # Safety
+    /// Resource 209 dispatches only on the editor thread. The modal form
+    /// owns this state and defers recursive notifications while it is in use.
+    unsafe fn message(&mut self, window: DialogWindow<'_>, msg: u32, wp: u64, lp: i64) -> i64 {
+        if !self.preview.current() {
+            if matches!(msg, 272 | 273 | 276) {
+                window.end(false);
+                return 1;
+            }
+            return 0;
+        }
+        match msg {
+            272 => {
+                for axis in &mut self.axes {
+                    axis.load(window);
+                    axis.refresh(window, true, None, self.patch.edit());
+                }
+                self.publish(window);
+                Self::place(window);
+            }
+            276 if lp != 0 => {
+                for axis in &mut self.axes {
+                    if let Some(value) = axis.track(window).and_then(|bar| bar.position_from(lp)) {
+                        axis.refresh(window, false, Some(value), self.patch.edit());
+                        self.publish(window);
+                        break;
+                    }
+                }
+            }
+            273 => {
+                let cmd = (wp & 0xffff) as i32;
+                let lost_focus = (wp >> 16) & 0xffff == 512;
+                match cmd {
+                    2 => window.end(false),
+                    1 | 51 => {
+                        for axis in &mut self.axes {
+                            if window.edit_modified(30 + axis.id) {
+                                if !axis.read(window) {
+                                    window.focus_edit(30 + axis.id, true);
+                                    return 1;
+                                }
+                                axis.refresh(window, false, None, self.patch.edit());
+                            }
+                        }
+                        self.publish(window);
+                        window.end_with(i64::from(cmd));
+                    }
+                    50 => {
+                        for axis in &mut self.axes {
+                            axis.reset(window);
+                            axis.refresh(window, false, None, self.patch.edit());
+                        }
+                        self.publish(window);
+                    }
+                    _ => {
+                        let Some(axis) = self.axes.iter_mut().find(|a| {
+                            cmd == 10 + a.id
+                                || (a.side.is_some() && cmd == 40 + a.id)
+                                || (lost_focus && cmd == 30 + a.id)
+                        }) else {
+                            return 0;
+                        };
+                        if cmd == 10 + axis.id {
+                            if !window.checked(cmd) {
+                                axis.manual = false;
+                            }
+                        } else if cmd == 40 + axis.id {
+                            axis.manual = true;
+                        } else if !window.edit_modified(cmd) || !axis.read(window) {
+                            return 1;
+                        }
+                        axis.refresh(window, false, None, self.patch.edit());
+                        self.publish(window);
+                    }
+                }
+            }
+            _ => return 0,
+        }
+        1
+    }
+}
+
+/// # Safety
+/// On the editor thread with live drawing, catalog and camera state.
+unsafe fn slide_view() {
+    let Some(mark) = DrawingMark::capture() else {
+        return;
+    };
+    let view = ViewMark::capture();
+    let extent = model_extent(unsafe { PlanRef::from_raw(scene_library().data) }, unsafe {
+        PlanRef::from_raw(plan())
+    });
+    let options = unsafe { active_render_settings() };
+    let mut lens = json::Owned::empty_object();
+    unsafe {
+        capture_camera(lens.as_mut_ptr());
+    }
+    let axes = slice_axes(options.view(), extent, lens.view().field(c"position"));
+    let sliders = Sliders {
+        axes,
+        patch: json::Owned::empty_object(),
+        preview: unsafe { RenderPreview::begin() },
+    };
+    // SAFETY: this resource owns the three trackbars and their edits.
+    let (answer, sliders) = unsafe { run_form(app().main.get(), 209, sliders, Sliders::message) };
+    let patch = sliders.preview.finish();
+    let accepted = matches!(answer, 1 | 51) && patch.is_some();
+    if let Some(patch) = patch.filter(|_| accepted) {
+        unsafe {
+            change_render_settings(patch);
+        }
+    }
     app().rebuild.set(true);
-    redraw();
-    if answer == 51i64 {
-        render_dialog(R_SLICE);
+    unsafe {
+        redraw();
+    }
+    if answer == 51 && accepted && mark.same_drawing() && view.current() {
+        unsafe {
+            render_dialog(R_SLICE);
+        }
+    }
+}
+
+#[test]
+fn section_input_accepts_plan_units_and_rejects_invalid_distances() {
+    assert_eq!(slice_distance(c"2' 6 1/2\"", INCHES), Some(30.5));
+    assert_eq!(slice_distance(c"254 mm", INCHES), Some(10.));
+    assert_eq!(slice_distance(c"0", INCHES), Some(0.));
+    assert_eq!(slice_distance(c"1000000 in", INCHES), Some(1_000_000.));
+    for invalid in [c"-1", c"", c"NaN", c"1000001 in", c"4z"] {
+        assert_eq!(slice_distance(invalid, INCHES), None);
     }
 }
 
