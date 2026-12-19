@@ -1485,31 +1485,44 @@ fn gdi_color(c: u32) -> u32 {
     ((c >> 16) & 0xff) | (((c >> 8) & 0xff) << 8) | ((c & 0xff) << 16)
 }
 
-/// # Safety
-/// `dc` must be a live device context.
-unsafe fn preview_shape(dc: *mut c_void, view: DxfView, e: Item, budget: &mut i32) {
+fn preview_shape(canvas: &mut SavedDc, view: DxfView, e: Item, budget: &mut i32) {
     let ink = gdi_color(cad_paper_color(e.rgb, e.fill, false));
-    SetDCPenColor(dc, ink);
-    SetDCBrushColor(dc, ink);
     if e.kind == IMPORT_POINT || e.kind == IMPORT_LABEL {
-        let anchor = preview_pos(view, e.anchor);
-        MoveToEx(dc, anchor.x - 2, anchor.y, null_mut());
-        LineTo(dc, anchor.x + 3, anchor.y);
+        let tagPOINT { x, y } = preview_pos(view, e.anchor);
+        canvas.line(
+            tagPOINT {
+                x: x.saturating_sub(2),
+                y,
+            },
+            tagPOINT {
+                x: x.saturating_add(3),
+                y,
+            },
+            ink,
+        );
         if e.kind == IMPORT_POINT {
-            MoveToEx(dc, anchor.x, anchor.y - 2, null_mut());
-            LineTo(dc, anchor.x, anchor.y + 3);
+            canvas.line(
+                tagPOINT {
+                    x,
+                    y: y.saturating_sub(2),
+                },
+                tagPOINT {
+                    x,
+                    y: y.saturating_add(3),
+                },
+                ink,
+            );
         }
         *budget -= 2;
         return;
     }
-    let mut pts = preview_points(view, e, *budget);
-    let n = pts.len() as i32;
-    if n >= 3 && e.fill {
-        Polygon(dc, pts.as_mut_ptr(), n);
-    } else if n >= 2 {
-        Polyline(dc, pts.as_mut_ptr(), n);
+    let points = preview_points(view, e, *budget);
+    if points.len() >= 3 && e.fill {
+        canvas.polygon(&points, ink, ink);
+    } else {
+        canvas.polyline(&points, ink);
     }
-    *budget -= n;
+    *budget -= i32::try_from(points.len()).unwrap_or(i32::MAX);
 }
 
 /// The status line under the preview.
@@ -1531,12 +1544,7 @@ fn preview_caption(
     limited_text(label, 511)
 }
 
-unsafe extern "C" fn dxf_preview(
-    dc: *mut c_void,
-    mut r: tagRECT,
-    draft: *mut Json,
-    ctx: *mut c_void,
-) {
+unsafe extern "C" fn dxf_preview(dc: *mut c_void, r: tagRECT, draft: *mut Json, ctx: *mut c_void) {
     let Some(state) = InspectorContext::<ImportOptions>::lookup(ctx) else {
         return;
     };
@@ -1550,32 +1558,52 @@ unsafe extern "C" fn dxf_preview(
         return;
     };
     state.apply_mapping(&mut snapshot);
-    let draft = snapshot.view();
+    // SAFETY: the inspector lends this DC through the preview only.
+    // A failed save leaves the entire drawing state untouched.
+    let Some(mut canvas) = (unsafe { SavedDc::save(dc) }) else {
+        return;
+    };
+    // SAFETY: the registered drawing is current. No messages are dispatched
+    // during the synchronous render, and no drawing data is retained.
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    paint_import(&mut canvas, r, src, snapshot.view(), drawing);
+}
+
+fn paint_import(
+    canvas: &mut SavedDc,
+    mut r: tagRECT,
+    src: Source,
+    draft: PlanRef,
+    drawing: PlanRef,
+) {
     let job = Drawing::new(src, draft);
-    let mut tm = tagTEXTMETRICW::default();
-    GetTextMetricsW(dc, &mut tm);
-    FillRect(dc, &mut r, GetSysColorBrush(5));
-    let mut status = r;
-    r.bottom -= 3 * (tm.tmHeight + 2) + 4;
-    status.top = r.bottom;
     let size = sub(job.ext.hi, job.ext.lo);
+    let width = plan_length_text(drawing, size.x * job.scale);
+    let height = plan_length_text(drawing, size.y * job.scale);
+    let line = canvas.text_height().saturating_add(2);
+    canvas.clear_window(r);
+    let mut status = r;
+    r.bottom = r
+        .bottom
+        .saturating_sub(line.saturating_mul(3))
+        .saturating_sub(4);
+    status.top = r.bottom;
     let mut budget = 60000;
     let mut converted = 0;
     let mut z = false;
-    if job.ext.valid && r.bottom - r.top > 28 && r.right - r.left > 28 {
-        let zoom = (((r.right - r.left - 22) as f64) / size.x.max(0.001))
-            .min(((r.bottom - r.top - 22) as f64) / size.y.max(0.001));
+    let w = r.right.saturating_sub(r.left);
+    let h = r.bottom.saturating_sub(r.top);
+    if job.ext.valid && h > 28 && w > 28 {
+        let zoom =
+            (f64::from(w - 22) / size.x.max(0.001)).min(f64::from(h - 22) / size.y.max(0.001));
         let view = DxfView {
             center: mul(add(job.ext.hi, job.ext.lo), 0.5),
             origin: v(
-                ((r.left + r.right) as f64) * 0.5,
-                ((r.top + r.bottom) as f64) * 0.5,
+                (f64::from(r.left) + f64::from(r.right)) * 0.5,
+                (f64::from(r.top) + f64::from(r.bottom)) * 0.5,
             ),
             zoom,
         };
-        let saved = SaveDC(dc);
-        SelectObject(dc, GetStockObject(19));
-        SelectObject(dc, GetStockObject(18));
         for (e, &use_) in src.items().zip(&job.uses) {
             if use_ == SKIP {
                 continue;
@@ -1587,17 +1615,10 @@ unsafe extern "C" fn dxf_preview(
                 }
             }
             if budget > 0 {
-                preview_shape(dc, view, e, &mut budget);
+                preview_shape(canvas, view, e, &mut budget);
             }
         }
-        if saved != 0 {
-            RestoreDC(dc, saved);
-        }
     }
-    let mut width = [0u8; 64];
-    let mut height = [0u8; 64];
-    plan_length(width.as_mut_ptr().cast(), size.x * job.scale, plan());
-    plan_length(height.as_mut_ptr().cast(), size.y * job.scale, plan());
     let mut tip = c"";
     if !job.ext.valid {
         tip = c"No objects selected";
@@ -1618,23 +1639,15 @@ unsafe extern "C" fn dxf_preview(
         tip = c"Preview simplified";
     }
     let label = preview_caption(
-        buffer_text(&width),
-        buffer_text(&height),
+        width.as_bytes(),
+        height.as_bytes(),
         job.count,
         converted,
         tip,
     );
     let mut caption = [0u16; 512];
     write_wide(&mut caption, &label);
-    SetTextColor(dc, GetSysColor(8));
-    SetBkMode(dc, 1);
-    DrawTextW(
-        dc,
-        caption.as_mut_ptr(),
-        -1,
-        &mut status,
-        (1 | 2048 | 32768) as u32,
-    );
+    canvas.window_caption(status, &caption);
 }
 
 /// Initial import options. Fills `layers` with copies of the used layers.
@@ -1720,8 +1733,7 @@ fn unit_choices(file: &DxfHeader) -> CString {
     limited_text(text, 319)
 }
 
-/// Offset of the file name within a terminated wide path.
-///
+/// Display name for the source drawing, bounded for the inspector.
 fn source_name(path: &DrawingPath) -> CString {
     let name = String::from_utf16_lossy(path_leaf(path.units()));
     if name.len() >= 1024 {
@@ -2048,6 +2060,39 @@ mod tests {
         assert!(source
             .items()
             .all(|item| item.e.n == 0 && item.e.label.is_null()));
+    }
+
+    #[test]
+    fn preview_restores_the_parent_text_and_background_settings() {
+        let surface = MemorySurface::dib(200, 180).unwrap();
+        let dc = surface.dc();
+        let file = File::parse(ORDERED);
+        let drawing = tree("{}");
+        let draft = tree(r#"{"units":"in"}"#);
+        let bounds = tagRECT {
+            left: 0,
+            top: 0,
+            right: 200,
+            bottom: 180,
+        };
+        // SAFETY: the test surface owns the DC throughout. Each setter
+        // returns the previous setting, including after the preview.
+        unsafe {
+            SetBkMode(dc, 2);
+            SetTextColor(dc, 0x624812);
+            {
+                let mut canvas = SavedDc::save(dc).unwrap();
+                paint_import(
+                    &mut canvas,
+                    bounds,
+                    file.source(),
+                    draft.view(),
+                    drawing.view(),
+                );
+            }
+            assert_eq!(SetTextColor(dc, 0), 0x624812);
+            assert_eq!(SetBkMode(dc, 1), 2);
+        }
     }
 
     #[test]

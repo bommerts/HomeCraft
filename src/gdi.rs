@@ -1212,6 +1212,46 @@ impl SavedDc {
         }
     }
 
+    pub(crate) fn text_height(&self) -> i32 {
+        let mut metrics = tagTEXTMETRICW::default();
+        // SAFETY: GDI writes only the local metrics on this live DC.
+        unsafe {
+            GetTextMetricsW(self.dc(), &mut metrics);
+        }
+        metrics.tmHeight
+    }
+
+    pub(crate) fn clear_window(&mut self, mut bounds: tagRECT) {
+        // SAFETY: the system owns the brush. FillRect only borrows it.
+        unsafe {
+            FillRect(self.dc(), &mut bounds, GetSysColorBrush(5));
+        }
+    }
+
+    /// Center each explicit line. Keep labels literal and truncate long lines.
+    pub(crate) fn window_caption(&mut self, mut bounds: tagRECT, text: &[u16]) {
+        let text = wide_content(text);
+        let Ok(length) = i32::try_from(text.len()) else {
+            return;
+        };
+        if length == 0 {
+            return;
+        }
+        self.transparent();
+        // SAFETY: DT_MODIFYSTRING is absent. GDI reads only the supplied
+        // UTF-16 units, and the saved level restores the previous ink and mode.
+        unsafe {
+            SetTextColor(self.dc(), GetSysColor(8));
+            DrawTextW(
+                self.dc(),
+                text.as_ptr().cast_mut(),
+                length,
+                &mut bounds,
+                1 | 2048 | 32768,
+            );
+        }
+    }
+
     /// Measure and draw a centered, wrapped footer. Return the lower
     /// edge available to the diagram, with the same inset above the text.
     pub(crate) fn wrapped_footer(
