@@ -1026,222 +1026,237 @@ pub unsafe extern "C" fn cad_add_point(q: V) {
     redraw();
 }
 
-unsafe fn current_point() -> V {
-    {
-        let mut i: i32 = count(app().cad_points.get()) - 1;
-        while i >= 0 {
-            if here(at(app().cad_points.get(), i)) {
-                return xy(at(app().cad_points.get(), i));
-            }
-            i -= 1;
-        }
-    }
-    return v(0.0f64, 0.0f64);
+/// The reference point is local to the current floor. The temporary point
+/// list is independent of undo history, so watch it as well as the drawing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CadOrigin {
+    drawing: DrawingMark,
+    points: *mut Json,
+    stamp: u64,
 }
 
-unsafe fn typed_arc(values: *mut Json) -> *mut Json {
-    let c: V = v(
-        num(values, c"cx".as_ptr().cast_mut()),
-        num(values, c"cy".as_ptr().cast_mut()),
-    );
-    let r: f64 = num(values, c"r".as_ptr().cast_mut());
-    let from: f64 = num(values, c"from".as_ptr().cast_mut());
-    let mut delta: f64 = fmod(
-        num(values, c"to".as_ptr().cast_mut()) - from,
-        2.0f64 * 3.141592653589793f64,
-    );
-    if delta < 0.0f64 {
-        delta += 2.0f64 * 3.141592653589793f64;
+impl CadOrigin {
+    /// # Safety
+    /// Read the active temporary points on the editor thread.
+    unsafe fn capture() -> Option<Self> {
+        let drawing = DrawingMark::capture()?;
+        let points = app().cad_points.get();
+        let stamp = unsafe { PlanRef::from_raw(points) }.stamp(0);
+        Some(Self {
+            drawing,
+            points,
+            stamp,
+        })
     }
-    if delta < (1e-06f64 * 3.141592653589793f64) / 180.0f64 || r < 0.1f64 {
-        return null_mut::<Json>();
-    }
-    delta = fmin(delta, (359.9f64 * 3.141592653589793f64) / 180.0f64);
-    let mut a: [V; 3] = [V::default(); 3];
-    {
-        let mut i: i32 = 0;
-        while i < 3 {
-            a[i as usize] = cad_round(add(
-                c,
-                rotate(v(r, 0.0f64), (-from) - (i as f64) * delta * 0.5f64),
-            ));
-            i += 1;
-        }
-    }
-    let mut actual: f64 = 0.0;
-    let mut center: V = V::default();
-    if !arc_geometry(a[0], a[1], a[2], &raw mut center, &raw mut actual) {
-        return null_mut::<Json>();
-    }
-    return triplet(a[0], a[1], a[2]);
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
+fn last_cad_point(points: PlanRef<'_>, level: &std::ffi::CStr) -> V {
+    (0..points.count())
+        .rev()
+        .map(|i| points.at(i))
+        .find(|row| row.is(c"levelId", level))
+        .map_or_else(V::default, PlanRef::xy)
+}
+
+#[derive(Clone, Copy)]
 struct ArcInput {
-    pub ui: *mut Inspector,
-    pub points: *mut Json,
-    pub arc: [i8; 80],
+    points: [V; 3],
+    degrees: f64,
 }
-impl Default for ArcInput {
-    fn default() -> Self {
-        Self {
-            ui: null_mut(),
-            points: null_mut(),
-            arc: [0; 80],
+
+impl ArcInput {
+    fn read(values: PlanRef<'_>) -> Option<Self> {
+        use std::f64::consts::{PI, TAU};
+        let center = v(values.num(c"cx"), values.num(c"cy"));
+        let radius = values.num(c"r");
+        let from = values.num(c"from");
+        let mut sweep = fmod(values.num(c"to") - from, TAU);
+        if sweep < 0. {
+            sweep += TAU;
         }
+        if !sweep.is_finite() || !radius.is_finite() || sweep < 1e-6 * PI / 180. || radius < 0.1 {
+            return None;
+        }
+        let delta = fmin(sweep, 359.9 * PI / 180.);
+        let points = std::array::from_fn(|i| {
+            cad_round(add(
+                center,
+                rotate(v(radius, 0.), -from - i as f64 * delta * 0.5),
+            ))
+        });
+        if points.iter().any(|v| !(v.x + v.y).is_finite()) {
+            return None;
+        }
+        arc_through(points[0], points[1], points[2])?;
+        Some(Self {
+            points,
+            degrees: fmin(359.9, sweep * 180. / PI),
+        })
     }
 }
 
-unsafe extern "C" fn typed_arc_changed(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
-    let dialog: *mut ArcInput = context as *mut ArcInput;
-    let draft: *mut Json = copy((*(*dialog).ui).target);
-    merge_fields(draft, edits);
-    drop((*dialog).points);
-    (*dialog).points = typed_arc(draft);
-    (*(*dialog).ui).validation_error = if !(*dialog).points.is_null() {
-        null_mut::<u16>()
-    } else {
-        wide_ptr!("Enter a positive radius and different start and end angles.")
-    };
-    if !(*dialog).points.is_null() {
-        let mut sweep: f64 = fmod(
-            num(draft, c"to".as_ptr().cast_mut()) - num(draft, c"from".as_ptr().cast_mut()),
-            2.0f64 * 3.141592653589793f64,
-        );
-        if sweep < 0.0f64 {
-            sweep += 2.0f64 * 3.141592653589793f64;
-        }
-        snprintf(
-            &raw mut (*dialog).arc as *mut i8,
-            size_of::<[i8; 80]>(),
-            c"%.6g degrees".as_ptr().cast_mut(),
-            fmin(359.9f64, (sweep * 180.0f64) / 3.141592653589793f64),
-        );
-    } else {
-        strcpy(
-            &raw mut (*dialog).arc as *mut i8,
-            c"No arc".as_ptr().cast_mut(),
-        );
-    }
-    refresh_inspector_field(h, c"_sweep".as_ptr().cast_mut());
-    drop(draft);
+struct ArcForm {
+    initial: json::Owned,
+    result: std::cell::Cell<Option<ArcInput>>,
 }
 
-unsafe fn typed_cad(cmd: i32) {
-    let mut base: V = current_point();
-    if cmd == CAD_INPUT_POINT || cmd == CAD_INPUT_LINE {
-        let mut q: V = if cmd == CAD_INPUT_POINT {
-            base
-        } else {
-            add(base, v(120.0f64, 0.0f64))
-        };
-        if enter_location(cmd, &raw mut base, &raw mut q) {
-            if cmd == CAD_INPUT_POINT {
-                cad_add_point(q);
-            } else if !cad_line(base, q, LINE_TOOL).is_null() {
-                cad_add_point(q);
-                changed(true);
-            } else {
-                notice(wide_ptr!("Enter a line with distinct endpoints."));
-            }
-        }
+extern "C" fn typed_arc_changed(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
+    let Some(state) = InspectorContext::<ArcForm>::lookup(context) else {
         return;
+    };
+    let Some(ui) = InspectorUpdate::for_edit(h, edits, context) else {
+        return;
+    };
+    let Some(draft) = ui.draft(state.initial.view()) else {
+        return;
+    };
+    let arc = ArcInput::read(draft.view());
+    state.result.set(arc);
+    if let Some(arc) = arc {
+        ui.validation(None);
+        let text = std::ffi::CString::new(format!(
+            "{} degrees",
+            six_digits(arc.degrees).to_string_lossy()
+        ))
+        .unwrap_or_default();
+        ui.readout(c"_sweep", &text);
+    } else {
+        ui.validation(Some(wide_str!(
+            "Enter a positive radius and different start and end angles."
+        )));
+        ui.readout(c"_sweep", c"No arc");
     }
-    let draft: *mut Json = node(OBJECT);
-    setnum(draft, c"cx".as_ptr().cast_mut(), base.x);
-    setnum(draft, c"cy".as_ptr().cast_mut(), base.y);
-    setnum(draft, c"r".as_ptr().cast_mut(), 36.0f64);
-    setnum(
-        draft,
-        c"to".as_ptr().cast_mut(),
-        3.141592653589793f64 / 2.0f64,
-    );
-    let mut arc: ArcInput = ArcInput::default();
-    let mut f: [Setting; 6] = [
-        Setting {
-            page: wide_ptr!("Arc"),
-            path: c"cx".as_ptr().cast_mut(),
-            label: wide_ptr!("Center X"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -10000000.0f64,
-            max: 10000000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Arc"),
-            path: c"cy".as_ptr().cast_mut(),
-            label: wide_ptr!("Center Y"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -10000000.0f64,
-            max: 10000000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Arc"),
-            path: c"r".as_ptr().cast_mut(),
-            label: wide_ptr!("Radius"),
-            type_: POSITIVE,
-            initial: 36.0f64,
-            min: 0.1f64,
-            max: 10000000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Arc"),
-            path: c"from".as_ptr().cast_mut(),
-            label: wide_ptr!("Start angle (degrees)"),
-            type_: DEGREES,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Arc"),
-            path: c"to".as_ptr().cast_mut(),
-            label: wide_ptr!("End angle (degrees)"),
-            type_: DEGREES,
-            initial: 3.141592653589793f64 / 2.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Arc"),
-            path: c"_sweep".as_ptr().cast_mut(),
-            label: wide_ptr!("Counterclockwise sweep"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut arc.arc as *mut i8,
-            ..Default::default()
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("New CAD Arc"),
-        target: draft,
-        fields: &raw mut f as *mut Setting,
-        count: ((size_of::<[Setting; 6]>() / size_of::<Setting>()) as i32),
-        context: &raw mut arc as *mut c_void,
+}
+
+/// # Safety
+/// Open on the editor thread. The modal call borrows only the private
+/// draft, the field list and a registered context with no document links.
+unsafe fn input_arc(base: V) -> Option<ArcInput> {
+    let mut draft = json::Owned::empty_object();
+    {
+        let mut data = draft.edit();
+        data.set_number(c"cx", base.x);
+        data.set_number(c"cy", base.y);
+        data.set_number(c"r", 36.);
+        data.set_number(c"to", std::f64::consts::FRAC_PI_2);
+    }
+    let state = std::rc::Rc::new(ArcForm {
+        initial: draft.view().duplicate()?,
+        result: std::cell::Cell::new(None),
+    });
+    let context = InspectorContext::register(state.clone())?;
+    let page = wide_str!("Arc");
+    let mut fields = InspectorFields::default();
+    fields
+        .add(page, c"cx", wide_str!("Center X"), DISTANCE)
+        .range(0., -1e7, 1e7);
+    fields
+        .add(page, c"cy", wide_str!("Center Y"), DISTANCE)
+        .range(0., -1e7, 1e7);
+    fields
+        .add(page, c"r", wide_str!("Radius"), POSITIVE)
+        .range(36., 0.1, 1e7);
+    fields.add(page, c"from", wide_str!("Start angle (degrees)"), DEGREES);
+    fields
+        .add(page, c"to", wide_str!("End angle (degrees)"), DEGREES)
+        .initial(std::f64::consts::FRAC_PI_2);
+    fields
+        .add(
+            page,
+            c"_sweep",
+            wide_str!("Counterclockwise sweep"),
+            READ_FIELD,
+        )
+        .options(c"");
+    let options = Inspector {
+        context: context.token(),
         on_edit: Some(typed_arc_changed),
         ..Default::default()
     };
-    arc.ui = &raw mut ui;
-    if (inspect_settings(&raw mut ui) as i32) != 0
-        && !arc.points.is_null()
-        && !cad_create(
+    if !unsafe { fields.edit_using(wide_str!("New CAD Arc"), &mut draft, options) } {
+        return None;
+    }
+    state.result.get()
+}
+
+/// # Safety
+/// Edit the active drawing and the editor-owned CAD point list only
+/// after confirming neither changed while the inspector was open.
+unsafe fn typed_cad(cmd: i32) {
+    let Some(origin) = (unsafe { CadOrigin::capture() }) else {
+        return;
+    };
+    let base = unsafe {
+        last_cad_point(
+            PlanRef::from_raw(origin.points),
+            PlanRef::from_raw(plan())
+                .field(c"levels")
+                .at(app().level.get())
+                .id(),
+        )
+    };
+    if matches!(cmd, CAD_INPUT_POINT | CAD_INPUT_LINE) {
+        let next = if cmd == CAD_INPUT_POINT {
+            base
+        } else {
+            add(base, v(120., 0.))
+        };
+        let Some((start, point)) = (unsafe { input_location(cmd, base, next) }) else {
+            return;
+        };
+        if unsafe { CadOrigin::capture() } != Some(origin) {
+            return;
+        }
+        if cmd == CAD_INPUT_POINT {
+            unsafe { cad_add_point(point) };
+        } else if !unsafe { cad_line(start, point, LINE_TOOL) }.is_null() {
+            unsafe {
+                cad_add_point(point);
+                changed(true);
+            }
+        } else {
+            unsafe { notice(wide_ptr!("Enter a line with distinct endpoints.")) };
+        }
+        return;
+    }
+    let Some(arc) = (unsafe { input_arc(base) }) else {
+        return;
+    };
+    if unsafe { CadOrigin::capture() } != Some(origin) {
+        return;
+    }
+    let mut points = owned_ring(arc.points);
+    if !unsafe {
+        cad_create(
             plan(),
             level_id(),
             c"arc".as_ptr().cast_mut(),
-            arc.points,
+            points.as_mut_ptr(),
             false,
         )
-        .is_null()
-    {
-        cad_add_point(xy(at(arc.points, 2)));
-        changed(true);
     }
-    drop(arc.points);
-    drop(draft);
+    .is_null()
+    {
+        unsafe {
+            cad_add_point(arc.points[2]);
+            changed(true);
+        }
+    }
+}
+
+#[test]
+fn typed_arc_has_three_owned_points_and_rejects_degenerate_input() {
+    let mut draft =
+        json::Owned::from_bytes(br#"{"cx":50,"cy":120,"r":10,"from":-1.5707963267948966,"to":0}"#)
+            .unwrap();
+    let arc = ArcInput::read(draft.view()).unwrap();
+    assert_eq!(arc.degrees, 90.);
+    assert_eq!((arc.points[2].x, arc.points[2].y), (60., 120.));
+    draft.edit().set_number(c"from", 0.);
+    assert!(ArcInput::read(draft.view()).is_none());
+    draft.edit().set_number(c"to", 1.0);
+    draft.edit().set_number(c"r", 0.099);
+    assert!(ArcInput::read(draft.view()).is_none());
 }
 
 const STROKE_STYLES: &std::ffi::CStr =

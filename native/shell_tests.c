@@ -6726,6 +6726,18 @@ static int cancel_location(HWND h) {
     inspector_choose(h, 0, L"Absolute position");
     return IDCANCEL;
 }
+static int change_cad_origin(HWND h) {
+    Json *last = at(app.cad_points, count(app.cad_points) - 1);
+    CHECK(last && GetDlgItem(h, 300));
+    setnum(last, "x", num(last, "x") + 1);
+    return IDOK;
+}
+static int change_wall_source(HWND h) {
+    CHECK(GetDlgItem(h, 300));
+    setnum(settings(plan()), "northAngle", 97);
+    CHECK(commit(&app.doc));
+    return IDOK;
+}
 static void coordinate_commands(void) {
     command(NEW_PLAN);
     command(SELECT_TOOL);
@@ -6746,6 +6758,13 @@ static void coordinate_commands(void) {
     command(CAD_INPUT_ARC);
     CHECK(count(shapes) == 2 && is(at(shapes, 1), "kind", "arc") && app.doc.current == step + 2);
     CHECK(dist(xy(at(app.cad_points, 3)), v(60, 120)) < .001);
+    expect_inspector(L"New CAD Line", change_cad_origin);
+    command(CAD_INPUT_LINE);
+    CHECK(app.doc.current == step + 2 && count(shapes) == 2 && count(app.cad_points) == 4);
+    expect_inspector(L"New CAD Arc", change_cad_origin);
+    command(CAD_INPUT_ARC);
+    CHECK(app.doc.current == step + 2 && count(shapes) == 2 && count(app.cad_points) == 4);
+    CHECK(dist(xy(at(app.cad_points, 3)), v(62, 120)) < .001);
     command(CAD_CLEAR_POINTS);
     CHECK(!app.cad_points);
     command(EXTERIOR);
@@ -6764,6 +6783,12 @@ static void coordinate_commands(void) {
     expect_inspector(L"Enter Coordinates", cancel_location);
     key_event(app.canvas, VK_RETURN, false, false, false);
     CHECK(count(walls) == 1 && !app.drag && !app.chain && is(app.prefs, "walls.enterCoordinates", "absolute"));
+    app.start = v(230, 140);
+    app.end = v(350, 140);
+    app.drag = 1;
+    expect_inspector(L"Enter Coordinates", change_wall_source);
+    key_event(app.canvas, VK_TAB, false, false, false);
+    CHECK(count(walls) == 1 && num(settings(plan()), "northAngle") == 97);
     command(SELECT_TOOL);
     expect_prompt(L"Open Architect", L"Save changes", IDNO);
     command(NEW_PLAN);

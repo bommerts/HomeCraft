@@ -4511,344 +4511,325 @@ unsafe fn release_wall_press() -> bool {
     unsafe { PointerDispatch::release(app().canvas.get(), app().drag.get()) }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Coordinates {
+    Polar,
+    Absolute,
+    Relative,
+}
+
+const COORDINATE_PAIRS: [(Coordinates, [&CStr; 2]); 3] = [
+    (Coordinates::Polar, [c"distance", c"angle"]),
+    (Coordinates::Absolute, [c"x", c"y"]),
+    (Coordinates::Relative, [c"dx", c"dy"]),
+];
+
+impl Coordinates {
+    fn read(name: &CStr) -> Self {
+        match name.to_bytes() {
+            b"absolute" => Self::Absolute,
+            b"relative" => Self::Relative,
+            _ => Self::Polar,
+        }
+    }
+
+    fn key(self) -> &'static CStr {
+        match self {
+            Self::Polar => c"polar",
+            Self::Absolute => c"absolute",
+            Self::Relative => c"relative",
+        }
+    }
+
+    fn point(self, start: V, [x, y]: [f64; 2]) -> V {
+        match self {
+            Self::Polar => add(start, rotate(v(x, 0.), -y * std::f64::consts::PI / 180.)),
+            Self::Absolute => v(x, y),
+            Self::Relative => add(start, v(x, y)),
+        }
+    }
+
+    fn values(self, start: V, end: V) -> [f64; 2] {
+        let delta = sub(end, start);
+        match self {
+            Self::Polar => [length(delta), screen_angle(start, end)],
+            Self::Absolute => [end.x, end.y],
+            Self::Relative => [delta.x, delta.y],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct LocationEdit {
-    pub ui: *mut Inspector,
-    pub values: *mut Json,
-    pub start: V,
-    pub end: V,
-    pub cmd: i32,
-    pub mode: i32,
-}
-unsafe fn coordinate_mode(mode: *mut i8) -> i32 {
-    return if strcmp(mode, c"absolute".as_ptr().cast_mut()) == 0 {
-        1
-    } else {
-        (if strcmp(mode, c"relative".as_ptr().cast_mut()) == 0 {
-            2
-        } else {
-            0
-        })
-    };
+    start: V,
+    end: V,
+    mode: Coordinates,
+    line: bool,
+    values: [[f64; 2]; 3],
 }
 
-unsafe fn location_values(e: *mut LocationEdit, h: *mut c_void, edits: *mut Json) {
-    let mut keys: [*mut i8; 6] = [
-        c"distance".as_ptr().cast_mut(),
-        c"angle".as_ptr().cast_mut(),
-        c"x".as_ptr().cast_mut(),
-        c"y".as_ptr().cast_mut(),
-        c"dx".as_ptr().cast_mut(),
-        c"dy".as_ptr().cast_mut(),
-    ];
-    let mode: *mut i8 = text(edits, c"mode".as_ptr().cast_mut());
-    let was: i32 = (*e).mode;
-    let current: i32 = if (*mode as i32) != 0 {
-        coordinate_mode(mode)
-    } else {
-        was
-    };
-    let start: V = v(
-        number(edits, c"sx".as_ptr().cast_mut(), (*e).start.x),
-        number(edits, c"sy".as_ptr().cast_mut(), (*e).start.y),
-    );
-    let mut pair: [f64; 2] = [0.0; 2];
-    let mut changed0: bool = dist(start, (*e).start) > 1e-09f64;
-    {
-        let mut k: i32 = 0;
-        while k < 2 {
-            {
-                let key: *mut i8 = keys[(2 * was + k) as usize];
-                let prev: f64 = num((*e).values, key);
-                pair[k as usize] = number(edits, key, prev);
-                {
-                    let place = &raw mut changed0;
-                    *place = ((*place as i32)
-                        | ((fabs(pair[k as usize] - prev) > 1e-10f64) as i32))
-                        != 0;
-                    *place
-                };
+impl LocationEdit {
+    fn new(cmd: i32, start: V, end: V, preference: Coordinates) -> Self {
+        let mode = match cmd {
+            CAD_INPUT_LINE => Coordinates::Polar,
+            CAD_INPUT_POINT => Coordinates::Absolute,
+            _ => preference,
+        };
+        Self {
+            start,
+            end,
+            mode,
+            line: cmd == CAD_INPUT_LINE,
+            values: COORDINATE_PAIRS.map(|(kind, _)| kind.values(start, end)),
+        }
+    }
+
+    fn initial(self) -> json::Owned {
+        let mut values = json::Owned::empty_object();
+        values.edit().set_text(c"mode", self.mode.key());
+        for ((_, keys), pair) in COORDINATE_PAIRS.into_iter().zip(self.values) {
+            for (key, value) in keys.into_iter().zip(pair) {
+                values.edit().set_number(key, value);
             }
-            k += 1;
         }
+        values
     }
-    if changed0 {
-        let mut q: V = v(pair[0], pair[1]);
-        if was == 0 {
-            q = add(
-                start,
-                rotate(
-                    v(pair[0], 0.0f64),
-                    ((-pair[1]) * 3.141592653589793f64) / 180.0f64,
-                ),
-            );
+
+    fn update(&mut self, mut changes: PlanEdit<'_>) -> [[bool; 2]; 3] {
+        let inputs = changes.view();
+        let previous = self.mode;
+        if !inputs.text(c"mode").is_empty() {
+            self.mode = Coordinates::read(inputs.text(c"mode"));
         }
-        if was == 2 {
-            q = add(start, q);
-        }
-        (*e).start = start;
-        (*e).end = q;
-    }
-    let delta: V = sub((*e).end, start);
-    let mut next: [f64; 6] = [
-        length(delta),
-        screen_angle(start, (*e).end),
-        (*e).end.x,
-        (*e).end.y,
-        delta.x,
-        delta.y,
-    ];
-    {
-        let mut k: i32 = 0;
-        while (k < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
+        let start = v(
+            inputs.number(c"sx", self.start.x),
+            inputs.number(c"sy", self.start.y),
+        );
+        // Interpret any pending input using the mode that displayed it.
+        // Preserve the user's exact pair while the other two are derived.
+        for ((kind, keys), pair) in COORDINATE_PAIRS.into_iter().zip(&mut self.values) {
+            if kind != previous {
+                continue;
+            }
+            let next = [
+                inputs.number(keys[0], pair[0]),
+                inputs.number(keys[1], pair[1]),
+            ];
+            if dist(start, self.start) > 1e-9
+                || (next[0] - pair[0]).abs() > 1e-10
+                || (next[1] - pair[1]).abs() > 1e-10
             {
-                let key: *mut i8 = keys[k as usize];
-                let active: bool = k / 2 == current;
-                let value: f64 = if !h.is_null() && k / 2 == was {
-                    pair[(k % 2) as usize]
+                self.start = start;
+                self.end = kind.point(start, next);
+            }
+            *pair = next;
+        }
+
+        std::array::from_fn(|i| {
+            let (kind, keys) = COORDINATE_PAIRS[i];
+            let prior = self.values[i];
+            if kind != previous {
+                self.values[i] = kind.values(start, self.end);
+            }
+            std::array::from_fn(|j| {
+                let value = self.values[i][j];
+                changes.set_number(keys[j], value);
+                if kind == previous {
+                    self.mode != previous
                 } else {
-                    next[k as usize]
-                };
-                let update: bool = fabs(num((*e).values, key) - value) > 1e-09f64;
-                setnum((*e).values, key, value);
-                unset(edits, key);
-                if !h.is_null() {
-                    enable_inspector_field(h, key, active);
-                    if (if k / 2 != was {
-                        (update as i32)
-                    } else {
-                        ((was != current) as i32)
-                    }) != 0
-                    {
-                        refresh_inspector_field(h, key);
-                    }
+                    (prior[j] - value).abs() > 1e-9
                 }
-            }
-            k += 1;
-        }
-    }
-    (*e).mode = current;
-    if !h.is_null() {
-        (*(*e).ui).validation_error = null_mut::<u16>();
-        if fabs((*e).end.x) > 10000000.0f64 || fabs((*e).end.y) > 10000000.0f64 {
-            (*(*e).ui).validation_error =
-                wide_ptr!("The end point is outside the supported drawing area.");
-        } else if (*e).cmd == CAD_INPUT_LINE && length(delta) < 0.1f64 - 1e-08f64 {
-            (*(*e).ui).validation_error = wide_ptr!("Enter a line at least 0.1 inch long.");
-        }
-    }
-}
-
-unsafe extern "C" fn location_changed(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
-    location_values(context as *mut LocationEdit, h, edits);
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn enter_location(cmd: i32, a: *mut V, b: *mut V) -> bool {
-    let line: bool = cmd == CAD_INPUT_LINE;
-    let point0: bool = cmd == CAD_INPUT_POINT;
-    let page: *mut u16 = if (line as i32) != 0 {
-        wide_ptr!("Line")
-    } else {
-        (if (point0 as i32) != 0 {
-            wide_ptr!("Coordinate")
-        } else {
-            wide_ptr!("Location")
-        })
-    };
-    let mode: i32 = if (line as i32) != 0 {
-        0
-    } else {
-        (if (point0 as i32) != 0 {
-            1
-        } else {
-            coordinate_mode(text(
-                app().prefs.get(),
-                c"walls.enterCoordinates".as_ptr().cast_mut(),
-            ))
-        })
-    };
-    let mut modes: [*mut i8; 3] = [
-        c"polar".as_ptr().cast_mut(),
-        c"absolute".as_ptr().cast_mut(),
-        c"relative".as_ptr().cast_mut(),
-    ];
-    let o: *mut Json = node(OBJECT);
-    setstr(o, c"mode".as_ptr().cast_mut(), modes[mode as usize]);
-    let mut e: LocationEdit = LocationEdit {
-        values: o,
-        start: *a,
-        end: *b,
-        cmd: cmd,
-        mode: mode,
-        ..Default::default()
-    };
-    location_values(&raw mut e, null_mut::<c_void>(), null_mut::<Json>());
-    let mut x: [i8; 64] = [0; 64];
-    let mut y: [i8; 64] = [0; 64];
-    plan_length(&raw mut x as *mut i8, (*a).x, plan());
-    plan_length(&raw mut y as *mut i8, (*a).y, plan());
-    let mut f: [Setting; 9] = [
-        Setting {
-            page: page,
-            path: c"mode".as_ptr().cast_mut(),
-            label: wide_ptr!("Use"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"polar=Distance and angle|absolute=Absolute position|relative=From start"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: page,
-            path: c"distance".as_ptr().cast_mut(),
-            label: wide_ptr!("Distance"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 10000000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: page,
-            path: c"angle".as_ptr().cast_mut(),
-            label: wide_ptr!("Angle from east"),
-            type_: ANGLE_VALUE,
-            initial: 0.0f64,
-            min: -360i32 as f64,
-            max: 360.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: page,
-            path: c"x".as_ptr().cast_mut(),
-            label: wide_ptr!("Absolute X"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -10000000.0f64,
-            max: 10000000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: page,
-            path: c"y".as_ptr().cast_mut(),
-            label: wide_ptr!("Absolute Y"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -10000000.0f64,
-            max: 10000000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: page,
-            path: c"dx".as_ptr().cast_mut(),
-            label: wide_ptr!("X from start"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -10000000.0f64,
-            max: 10000000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: page,
-            path: c"dy".as_ptr().cast_mut(),
-            label: wide_ptr!("Y from start"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -10000000.0f64,
-            max: 10000000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: page,
-            path: c"sx".as_ptr().cast_mut(),
-            label: if (point0 as i32) != 0 {
-                wide_ptr!("Current X")
-            } else {
-                wide_ptr!("Start X")
-            },
-            type_: if (line as i32) != 0 {
-                DISTANCE
-            } else {
-                READ_FIELD
-            },
-            initial: (*a).x,
-            min: -10000000.0f64,
-            max: 10000000.0f64,
-            options: (if (line as i32) != 0 {
-                null_mut::<i8>()
-            } else {
-                (&raw mut x as *mut i8)
-            }),
-            ..Default::default()
-        },
-        Setting {
-            page: page,
-            path: c"sy".as_ptr().cast_mut(),
-            label: if (point0 as i32) != 0 {
-                wide_ptr!("Current Y")
-            } else {
-                wide_ptr!("Start Y")
-            },
-            type_: if (line as i32) != 0 {
-                DISTANCE
-            } else {
-                READ_FIELD
-            },
-            initial: (*a).y,
-            min: -10000000.0f64,
-            max: 10000000.0f64,
-            options: (if (line as i32) != 0 {
-                null_mut::<i8>()
-            } else {
-                (&raw mut y as *mut i8)
-            }),
-            ..Default::default()
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: if (line as i32) != 0 {
-            wide_ptr!("New CAD Line")
-        } else {
-            (if (point0 as i32) != 0 {
-                wide_ptr!("New CAD Point")
-            } else {
-                wide_ptr!("Enter Coordinates")
             })
-        },
-        target: o,
-        fields: &raw mut f as *mut Setting,
-        count: ((size_of::<[Setting; 9]>() / size_of::<Setting>()) as i32),
-        context: &raw mut e as *mut c_void,
+        })
+    }
+
+    fn error(self) -> Option<&'static [u16]> {
+        if !self.end.x.is_finite()
+            || !self.end.y.is_finite()
+            || self.end.x.abs() > 1e7
+            || self.end.y.abs() > 1e7
+        {
+            Some(wide_str!(
+                "The end point is outside the supported drawing area."
+            ))
+        } else if self.line && dist(self.end, self.start) < 0.1 - 1e-8 {
+            Some(wide_str!("Enter a line at least 0.1 inch long."))
+        } else {
+            None
+        }
+    }
+
+    fn result(self) -> (V, V) {
+        let end = if self.mode == Coordinates::Polar {
+            v(
+                floor(self.end.x * 1000. + 0.5) / 1000.,
+                floor(self.end.y * 1000. + 0.5) / 1000.,
+            )
+        } else {
+            self.end
+        };
+        (self.start, end)
+    }
+}
+
+extern "C" fn location_changed(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
+    let Some(state) = InspectorContext::<std::cell::Cell<LocationEdit>>::lookup(context) else {
+        return;
+    };
+    let Some(ui) = InspectorUpdate::for_edit(h, changes, context) else {
+        return;
+    };
+    let mut edit = state.get();
+    let Some(refresh) = ui.edit(|fields| edit.update(fields)) else {
+        return;
+    };
+    state.set(edit);
+    // Publish the complete result before enabling controls can send messages.
+    ui.validation(edit.error());
+    for ((kind, keys), flags) in COORDINATE_PAIRS.into_iter().zip(refresh) {
+        for (key, update) in keys.into_iter().zip(flags) {
+            ui.enable(key, kind == edit.mode);
+            if update {
+                ui.refresh(key);
+            }
+        }
+    }
+}
+
+fn coordinate_fields(cmd: i32, drawing: PlanRef<'_>, start: V) -> InspectorFields {
+    let (page, x_label, y_label): (&[u16], &[u16], &[u16]) = match cmd {
+        CAD_INPUT_LINE => (
+            wide_str!("Line"),
+            wide_str!("Start X"),
+            wide_str!("Start Y"),
+        ),
+        CAD_INPUT_POINT => (
+            wide_str!("Coordinate"),
+            wide_str!("Current X"),
+            wide_str!("Current Y"),
+        ),
+        _ => (
+            wide_str!("Location"),
+            wide_str!("Start X"),
+            wide_str!("Start Y"),
+        ),
+    };
+    let mut fields = InspectorFields::default();
+    fields
+        .add(page, c"mode", wide_str!("Use"), CHOICE)
+        .options(c"polar=Distance and angle|absolute=Absolute position|relative=From start");
+    fields
+        .add(page, c"distance", wide_str!("Distance"), DISTANCE)
+        .range(0., 0., 1e7);
+    fields
+        .add(page, c"angle", wide_str!("Angle from east"), ANGLE_VALUE)
+        .range(0., -360., 360.);
+    let fields_xy: [(&CStr, &[u16]); 4] = [
+        (c"x", wide_str!("Absolute X")),
+        (c"y", wide_str!("Absolute Y")),
+        (c"dx", wide_str!("X from start")),
+        (c"dy", wide_str!("Y from start")),
+    ];
+    for (key, label) in fields_xy {
+        fields.add(page, key, label, DISTANCE).range(0., -1e7, 1e7);
+    }
+    for (key, label, value) in [(c"sx", x_label, start.x), (c"sy", y_label, start.y)] {
+        let kind = if cmd == CAD_INPUT_LINE {
+            DISTANCE
+        } else {
+            READ_FIELD
+        };
+        let field = fields.add(page, key, label, kind).range(value, -1e7, 1e7);
+        if kind == READ_FIELD {
+            let length =
+                CString::new(plan_length_text(drawing, value).as_bytes()).unwrap_or_default();
+            field.options(&length);
+        }
+    }
+    fields
+}
+
+/// # Safety
+/// Called from the UI thread with live editor preferences and catalog.
+/// No drawing borrow or address into a dialog descriptor crosses dispatch.
+pub(crate) unsafe fn input_location(cmd: i32, start: V, end: V) -> Option<(V, V)> {
+    let source = PointerDispatch::current();
+    let preference = unsafe { PlanRef::from_raw(app().prefs.get()) }
+        .text(c"walls.enterCoordinates")
+        .to_owned();
+    let initial = LocationEdit::new(cmd, start, end, Coordinates::read(&preference));
+    let mut draft = initial.initial();
+    let mut fields = coordinate_fields(cmd, unsafe { PlanRef::from_raw(plan()) }, start);
+    let state = std::rc::Rc::new(std::cell::Cell::new(initial));
+    let context = InspectorContext::register(state.clone())?;
+    let title: &[u16] = match cmd {
+        CAD_INPUT_LINE => wide_str!("New CAD Line"),
+        CAD_INPUT_POINT => wide_str!("New CAD Point"),
+        _ => wide_str!("Enter Coordinates"),
+    };
+    let options = Inspector {
+        context: context.token(),
         on_edit: Some(location_changed),
         ..Default::default()
     };
-    e.ui = &raw mut ui;
-    let ok: bool = inspect_settings(&raw mut ui);
-    if !line && !point0 {
-        setstr(
-            app().prefs.get(),
-            c"walls.enterCoordinates".as_ptr().cast_mut(),
-            modes[e.mode as usize],
-        );
+    let accepted = unsafe { fields.edit_using(title, &mut draft, options) };
+    if PointerDispatch::current() != source {
+        return None;
     }
-    if ok {
-        (*a) = e.start;
-        (*b) = if e.mode == 0 {
-            v(
-                floor(e.end.x * 1000.0f64 + 0.5f64) / 1000.0f64,
-                floor(e.end.y * 1000.0f64 + 0.5f64) / 1000.0f64,
-            )
-        } else {
-            e.end
-        };
+    let edit = state.get();
+    if !matches!(cmd, CAD_INPUT_LINE | CAD_INPUT_POINT) {
+        // Remember the chosen wall entry mode even on Cancel. Preserve
+        // changes made from another dialog while this window was open.
+        let mut prefs = unsafe { PlanEdit::from_raw(app().prefs.get()) };
+        if prefs.view().text(c"walls.enterCoordinates") == preference.as_c_str() {
+            prefs.set_text(c"walls.enterCoordinates", edit.mode.key());
+        }
     }
-    drop(o);
-    return ok;
+    (accepted && edit.error().is_none()).then(|| edit.result())
+}
+
+/// # Safety
+/// The non-null points are readable and writable for the whole modal
+/// call. They must not belong to replaceable drawing or dialog storage.
+#[no_mangle]
+pub unsafe extern "C" fn enter_location(cmd: i32, a: *mut V, b: *mut V) -> bool {
+    if !editor_available() || a.is_null() || b.is_null() {
+        return false;
+    }
+    let Some((start, end)) = (unsafe { input_location(cmd, a.read(), b.read()) }) else {
+        return false;
+    };
+    unsafe {
+        a.write(start);
+        b.write(end);
+    }
+    true
+}
+
+#[test]
+fn pending_coordinate_changes_use_the_previous_mode_before_switching() {
+    let mut edit = LocationEdit::new(
+        CAD_INPUT_LINE,
+        v(60., -12.),
+        v(180., -12.),
+        Coordinates::Relative,
+    );
+    let mut changes = json::Owned::from_bytes(
+        br#"{"mode":"relative","sx":50,"sy":36,"distance":100,"angle":180}"#,
+    )
+    .unwrap();
+    edit.update(changes.edit());
+    assert_eq!(edit.end.x, -50.);
+    assert!((edit.end.y - 36.).abs() < 1e-9);
+    assert_eq!(changes.view().num(c"dx"), -100.);
+    changes.edit().set_number(c"dx", 0.);
+    edit.update(changes.edit());
+    assert!(edit.error().is_some());
+    changes.edit().set_number(c"dy", 84.);
+    edit.update(changes.edit());
+    assert!(edit.error().is_none());
+    assert_eq!(changes.view().num(c"angle"), 270.);
+    assert_eq!(edit.result().1.y, 120.);
 }
 
 #[no_mangle]
@@ -4856,7 +4837,7 @@ pub unsafe extern "C" fn wall_coordinates() -> bool {
     if !chain_tool() || (app().drag.get() != 1 && !app().chain.get()) {
         return false;
     }
-    let mut start: V = app().start.get();
+    let start: V = app().start.get();
     let mut b: V = app().end.get();
     if dist(start, b) < 0.5f64 {
         b = add(start, v(120.0f64, 0.0f64));
@@ -4864,8 +4845,13 @@ pub unsafe extern "C" fn wall_coordinates() -> bool {
     if !release_wall_press() {
         return true;
     }
-    if (enter_location(0, &raw mut start, &raw mut b) as i32) != 0 && dist(start, b) > 1e-06f64 {
-        chain_end(b, true);
+    let source = PointerDispatch::current();
+    let next = input_location(0, start, b);
+    if source != PointerDispatch::current() {
+        return true;
+    }
+    if let Some((_, end)) = next.filter(|(a, b)| dist(*a, *b) > 1e-6) {
+        chain_end(end, true);
     }
     app().chain_next.set(false);
     redraw();
