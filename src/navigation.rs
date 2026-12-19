@@ -656,27 +656,17 @@ struct Focus {
     pub hi: f64,
 }
 unsafe extern "C" fn focus_face(arg: *mut c_void, a: V3, b: V3, c: V3, rgb: u32) {
-    let f: *mut Focus = arg as *mut Focus;
-    if (rgb & 1073741824u32) == 0 || ((rgb & 16777215u32) as i32) >= (*(*f).book).count {
+    // SAFETY: build_view lends us the focus accumulator and a stable
+    // prefix of the material table for this one triangle.
+    let focus = unsafe { &mut *arg.cast::<Focus>() };
+    let table = unsafe { MaterialTable::read(focus.book) };
+    if !table.finish(rgb).is_some_and(|r| selected(r.owner)) {
         return;
     }
-    let ref_: *mut FinishRef = (*(*f).book)
-        .refs
-        .offset(((rgb & 16777215u32) as i32) as isize);
-    if !selected((*ref_).owner) {
-        return;
-    }
-    let mut q: [V3; 3] = [a, b, c];
-    {
-        let mut i: i32 = 0;
-        while i < 3 {
-            {
-                include(&raw mut (*f).bounds, v(q[i as usize].x, q[i as usize].z));
-                (*f).lo = fmin((*f).lo, q[i as usize].y);
-                (*f).hi = fmax((*f).hi, q[i as usize].y);
-            }
-            i += 1;
-        }
+    for p in [a, b, c] {
+        geometry::grow(&mut focus.bounds, v(p.x, p.z));
+        focus.lo = fmin(focus.lo, p.y);
+        focus.hi = fmax(focus.hi, p.y);
     }
 }
 
@@ -685,9 +675,10 @@ pub unsafe extern "C" fn nav_focus() -> bool {
     if app().sel.get().is_null() {
         return false;
     }
-    let mut book: MaterialBook = MaterialBook::default();
+    let mut book = SceneBook::default();
+    let raw = book.as_mut_ptr();
     let mut f: Focus = Focus {
-        book: &raw mut book,
+        book: raw,
         lo: 10000000000.0f64,
         hi: -10000000000.0f64,
         ..Default::default()
@@ -699,11 +690,10 @@ pub unsafe extern "C" fn nav_focus() -> bool {
         user: &raw mut f as *mut c_void,
         ceilings: true,
         glass: Triangle::new(focus_face),
-        book: &raw mut book,
+        book: raw,
         ..Default::default()
     };
     build_view(&raw mut scene, app().lens.get());
-    free_material_book(&raw mut book);
     if !f.bounds.valid {
         f.bounds = selection_bounds();
         if !f.bounds.valid {

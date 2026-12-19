@@ -370,25 +370,363 @@ pub unsafe extern "C" fn material_properties(map: *mut MaterialMap, p: *mut Json
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn free_material_map(map: *mut MaterialMap) {
-    free((*map).pixels as *mut c_void);
-    free((*map).relief as *mut c_void);
-    (*map) = MaterialMap::default();
+const MAP_LIMIT: i32 = 2048;
+const FINISH_LIMIT: i32 = 65536;
+const FINISH_MASK: u32 = 0x4000_0000;
+const SLOT_MASK: u32 = 0x00ff_ffff;
+
+fn valid_table<T>(ptr: *const T, count: i32, capacity: i32, limit: i32) -> bool {
+    (0..=limit).contains(&count)
+        && count <= capacity
+        && (capacity == 0 || (!ptr.is_null() && ptr.is_aligned()))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn free_material_book(book: *mut MaterialBook) {
-    {
-        let mut i: i32 = 0;
-        while i < (*book).n {
-            free_material_map((*book).maps.offset(i as isize));
-            i += 1;
+fn valid_book(book: &MaterialBook) -> bool {
+    valid_table(book.maps, book.n, book.cap, MAP_LIMIT)
+        && valid_table(book.refs, book.count, book.capacity, FINISH_LIMIT)
+}
+
+/// Read the initialized part of each array for one scene callback. The
+/// builder can grow either array between callbacks, so no view is cached.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MaterialTable<'a> {
+    pub maps: &'a [MaterialMap],
+    pub finishes: &'a [FinishRef],
+}
+
+impl<'a> MaterialTable<'a> {
+    /// # Safety
+    /// For 'a, the book and both initialized prefixes must be live and
+    /// unchanged. Reading the records does not license following their raw
+    /// catalog pointers or extending the lifetime of their images.
+    #[inline]
+    pub(crate) unsafe fn read(raw: *const MaterialBook) -> Self {
+        if raw.is_null() || !raw.is_aligned() {
+            return Self::default();
+        }
+        // SAFETY: the caller pins the header and its initialized entries.
+        let book = unsafe { &*raw };
+        if !valid_book(book) {
+            return Self::default();
+        }
+        Self {
+            maps: if book.n == 0 {
+                &[]
+            } else {
+                // SAFETY: checked count, capacity, alignment and pointer above.
+                unsafe { std::slice::from_raw_parts(book.maps, book.n as usize) }
+            },
+            finishes: if book.count == 0 {
+                &[]
+            } else {
+                // SAFETY: the same checks apply to the finish table.
+                unsafe { std::slice::from_raw_parts(book.refs, book.count as usize) }
+            },
         }
     }
-    free((*book).maps as *mut c_void);
-    free((*book).refs as *mut c_void);
-    (*book) = MaterialBook::default();
+
+    #[inline]
+    pub(crate) fn finish(self, code: u32) -> Option<&'a FinishRef> {
+        if code & FINISH_MASK == 0 {
+            return None;
+        }
+        self.finishes.get((code & SLOT_MASK) as usize)
+    }
+
+    #[inline]
+    pub(crate) fn map(self, index: i32) -> Option<&'a MaterialMap> {
+        self.maps.get(usize::try_from(index).ok()?)
+    }
+
+    pub(crate) fn definition(self, index: i32) -> *mut Json {
+        self.map(index).map_or(null_mut(), |map| map.def)
+    }
+}
+
+/// Owns the CRT tables and their decoded images. The plan and catalog are
+/// borrowed separately by scene_build and must still be live for decoding.
+/// The transparent representation also lets the C ABI lend its own book
+/// for one exclusive operation without transferring ownership.
+#[repr(transparent)]
+#[derive(Default)]
+pub(crate) struct SceneBook(MaterialBook);
+
+impl SceneBook {
+    pub(crate) fn as_mut_ptr(&mut self) -> *mut MaterialBook {
+        &raw mut self.0
+    }
+
+    pub(crate) fn into_raw(mut self) -> MaterialBook {
+        std::mem::take(&mut self.0)
+    }
+
+    /// # Safety
+    /// The book must have exclusive access to both CRT arrays, their
+    /// initialized entries and each width by height image. No other access
+    /// or release is allowed through the ABI until the borrow ends.
+    #[inline]
+    pub(crate) unsafe fn borrow<'a>(raw: *mut MaterialBook) -> Option<&'a mut Self> {
+        if raw.is_null() || !raw.is_aligned() {
+            return None;
+        }
+        // SAFETY: transparent header. The caller guarantees exclusive access.
+        let book = unsafe { &mut *raw.cast::<Self>() };
+        valid_book(&book.0).then_some(book)
+    }
+
+    #[inline]
+    pub(crate) fn table(&self) -> MaterialTable<'_> {
+        // SAFETY: this owner keeps the checked arrays live for the borrow.
+        unsafe { MaterialTable::read(&self.0) }
+    }
+
+    fn maps_mut(&mut self) -> &mut [MaterialMap] {
+        if self.0.n == 0 {
+            return &mut [];
+        }
+        // SAFETY: the private header changes only when a complete entry
+        // has been appended, or by a native call that upholds the contract.
+        unsafe { std::slice::from_raw_parts_mut(self.0.maps, self.0.n as usize) }
+    }
+
+    pub(crate) fn limited(&self) -> bool {
+        self.0.limited
+    }
+
+    pub(crate) fn mark_used(&mut self, code: u32) {
+        let Some(finish) = self.table().finish(code) else {
+            return;
+        };
+        if finish.used {
+            return;
+        }
+        let index = (code & SLOT_MASK) as usize;
+        // SAFETY: the immutable lookup checked this index. The record is
+        // no longer borrowed, and no growth or callback intervenes.
+        unsafe {
+            (*self.0.refs.add(index)).used = true;
+        }
+    }
+
+    fn append_map(&mut self, map: MaterialMap) -> i32 {
+        let book = &mut self.0;
+        if book.n >= MAP_LIMIT || !map.pixels.is_null() || !map.relief.is_null() {
+            book.limited = true;
+            return -1;
+        }
+        if book.n == book.cap {
+            let cap = if book.cap == 0 {
+                32
+            } else {
+                (book.cap * 2).min(MAP_LIMIT)
+            };
+            // SAFETY: resize uses the CRT and fails closed on allocation
+            // failure. cap is positive and at most MAP_LIMIT.
+            book.maps =
+                unsafe { resize(book.maps.cast(), cap as usize * size_of::<MaterialMap>()) }.cast();
+            book.cap = cap;
+        }
+        let index = book.n;
+        // SAFETY: this is the first uninitialized entry, below capacity.
+        unsafe {
+            book.maps.add(index as usize).write(map);
+        }
+        book.n += 1;
+        index
+    }
+
+    fn intern(&mut self, mut entry: FinishRef, slot: &CStr) -> u32 {
+        if self.0.count >= FINISH_LIMIT {
+            self.0.limited = true;
+            return entry.rgb;
+        }
+        for (index, r) in self.table().finishes.iter().enumerate().rev().take(24) {
+            if r.owner == entry.owner
+                && r.room == entry.room
+                && r.level == entry.level
+                && r.map == entry.map
+                && r.rgb == entry.rgb
+                && r.molding == entry.molding
+                && fixed_cstr(&r.slot) == slot
+            {
+                return FINISH_MASK | index as u32;
+            }
+        }
+        let len = slot.to_bytes().len().min(entry.slot.len() - 1);
+        for (out, &byte) in entry.slot[..len].iter_mut().zip(slot.to_bytes()) {
+            *out = byte as i8;
+        }
+        entry.slot[len] = 0;
+        let book = &mut self.0;
+        if book.count == book.capacity {
+            let cap = if book.capacity == 0 {
+                128
+            } else {
+                (book.capacity * 2).min(FINISH_LIMIT)
+            };
+            // SAFETY: exclusively owned CRT array with a bounded new size.
+            book.refs =
+                unsafe { resize(book.refs.cast(), cap as usize * size_of::<FinishRef>()) }.cast();
+            book.capacity = cap;
+        }
+        let index = book.count;
+        // SAFETY: the slot is in bounds and was not initialized yet.
+        unsafe {
+            book.refs.add(index as usize).write(entry);
+        }
+        book.count += 1;
+        FINISH_MASK | index as u32
+    }
+
+    pub(crate) fn set_texture(&mut self, index: i32, name: u32) {
+        if let Some(map) = self.maps_mut().get_mut(index as usize) {
+            map.texture = name;
+        }
+    }
+
+    pub(crate) fn upload_images(&mut self, mut upload: impl FnMut(u32, i32, i32, &mut [u32])) {
+        for map in self.maps_mut() {
+            if map.texture == 0 {
+                continue;
+            }
+            let Some(n) = image_length(map) else { continue };
+            // SAFETY: this book is the sole owner of the decoded image.
+            // The callback's slice cannot outlive the current iteration.
+            let pixels = unsafe { std::slice::from_raw_parts_mut(map.pixels, n) };
+            upload(map.texture, map.width, map.height, pixels);
+        }
+    }
+
+    pub(crate) fn image(&self, index: i32) -> Option<&[u32]> {
+        let map = self.table().map(index)?;
+        let n = image_length(map)?;
+        // SAFETY: the book retains the initialized image until this borrow ends.
+        Some(unsafe { std::slice::from_raw_parts(map.pixels, n) })
+    }
+
+    pub(crate) fn release_image(&mut self, index: i32) {
+        let Some(map) = self.maps_mut().get_mut(index as usize) else {
+            return;
+        };
+        let bytes = image_length(map).unwrap_or(0) * (4 + usize::from(!map.relief.is_null()));
+        // SAFETY: these are the two independent CRT allocations owned by
+        // the map. Clear both pointers before the export can reuse the map.
+        unsafe {
+            free(std::mem::take(&mut map.pixels).cast());
+            free(std::mem::take(&mut map.relief).cast());
+        }
+        map.prepared = false;
+        self.0.bytes = self.0.bytes.saturating_sub(bytes);
+    }
+
+    /// # Safety
+    /// The plan, catalog, and the definition selected by index must be live
+    /// on this thread throughout decoding.
+    pub(crate) unsafe fn prepare(
+        &mut self,
+        index: i32,
+        plan: *mut Json,
+        pixels: i32,
+        linework: bool,
+    ) -> bool {
+        let Some(map) = self.table().map(index) else {
+            return false;
+        };
+        if map.prepared {
+            return image_length(map).is_some();
+        }
+        let size = texture_resolution(self.0.bytes, pixels);
+        let map = &mut self.maps_mut()[index as usize];
+        let Some(size) = size else {
+            map.prepared = true;
+            self.0.limited = true;
+            return false;
+        };
+        // SAFETY: the selected map is exclusively borrowed and the caller
+        // keeps the definition and plan alive during the synchronous decode.
+        if !unsafe { material_pixels(map, plan, size, linework) } {
+            return false;
+        }
+        let Some(n) = image_length(map) else {
+            return false;
+        };
+        self.0.bytes += n * (4 + usize::from(!map.relief.is_null()));
+        true
+    }
+}
+
+fn image_length(map: &MaterialMap) -> Option<usize> {
+    if map.pixels.is_null()
+        || !map.pixels.is_aligned()
+        || !(1..=2048).contains(&map.width)
+        || !(1..=2048).contains(&map.height)
+    {
+        return None;
+    }
+    Some(map.width as usize * map.height as usize)
+}
+
+fn texture_resolution(used: usize, mut pixels: i32) -> Option<i32> {
+    if pixels > 2048 {
+        return None;
+    }
+    let remaining = (64usize * 1024 * 1024).checked_sub(used)?;
+    while pixels >= 32 {
+        if 5 * pixels as usize * pixels as usize <= remaining {
+            return Some(pixels);
+        }
+        pixels /= 2;
+    }
+    None
+}
+
+impl Drop for SceneBook {
+    fn drop(&mut self) {
+        // SAFETY: the book remains the unique owner unless into_raw took it.
+        unsafe {
+            free_material_book(&mut self.0);
+        }
+    }
+}
+
+/// # Safety
+/// The caller exclusively owns the map and both optional CRT images.
+#[no_mangle]
+pub unsafe extern "C" fn free_material_map(map: *mut MaterialMap) {
+    // SAFETY: detach the record before releasing either allocation.
+    let Some(map) = (unsafe { map.as_mut() }) else {
+        return;
+    };
+    let old = std::mem::take(map);
+    unsafe {
+        free(old.pixels.cast());
+        free(old.relief.cast());
+    }
+}
+
+/// # Safety
+/// The caller owns the CRT arrays and the images of every initialized map.
+/// Scene traversal and all outstanding borrows must have ended.
+#[no_mangle]
+pub unsafe extern "C" fn free_material_book(book: *mut MaterialBook) {
+    // SAFETY: take ownership once, including on a second call after cleanup.
+    let Some(book) = (unsafe { book.as_mut() }) else {
+        return;
+    };
+    let raw = std::mem::take(book);
+    if raw.n > 0 && valid_table(raw.maps, raw.n, raw.cap, MAP_LIMIT) {
+        // SAFETY: the validated prefix is live and no longer reachable via book.
+        for map in unsafe { std::slice::from_raw_parts_mut(raw.maps, raw.n as usize) } {
+            unsafe {
+                free_material_map(map);
+            }
+        }
+    }
+    // SAFETY: the arrays are separate CRT allocations, or null.
+    unsafe {
+        free(raw.maps.cast());
+        free(raw.refs.cast());
+    }
 }
 
 /// The map already prepared for a finish. A lamp shade also has to glow as
@@ -398,60 +736,37 @@ fn prepared_map(maps: &[MaterialMap], def: *mut Json, glow: Option<f64>) -> Opti
         .position(|map| map.def == def && glow.map_or(true, |glow| (map.glow - glow).abs() < 1e-06))
 }
 
-unsafe fn map_index(
-    book: *mut MaterialBook,
-    p: *mut Json,
-    def: *mut Json,
-    owner: *mut Json,
-) -> i32 {
+/// The plan, material definition and optional owner are borrowed from
+/// the live scene for the duration of this lookup.
+unsafe fn map_index(book: &mut SceneBook, p: *mut Json, def: *mut Json, owner: *mut Json) -> i32 {
     if def.is_null() {
-        return -1i32;
+        return -1;
     }
-    let shade: bool = is(
-        def,
-        c"id".as_ptr().cast_mut(),
-        c"furn-lampshade".as_ptr().cast_mut(),
-    );
-    let mut glow: f64 = 0.0f64;
-    let mut brightness: f64 = 1.0f64;
-    if (shade as i32) != 0
-        && (interior_lights(p, scene_view()) as i32) != 0
-        && (light_state(p, owner, &raw mut brightness) as i32) != 0
+    let shade = unsafe { PlanRef::from_raw(def) }.is(c"id", c"furn-lampshade");
+    let mut brightness = 1.;
+    let glow = if shade
+        && unsafe { interior_lights(p, scene_view()) && light_state(p, owner, &mut brightness) }
     {
-        glow = 0.9f64 * brightness;
-    }
-    // SAFETY: the book owns `n` prepared maps.
-    let maps: &[MaterialMap] = match usize::try_from((*book).n) {
-        Ok(n) if n != 0 => std::slice::from_raw_parts((*book).maps, n),
-        _ => &[],
+        0.9 * brightness
+    } else {
+        0.
     };
-    if let Some(i) = prepared_map(maps, def, shade.then_some(glow)) {
+    if let Some(i) = prepared_map(book.table().maps, def, shade.then_some(glow)) {
         return i as i32;
     }
-    if (*book).n >= 2048 {
-        (*book).limited = true;
-        return -1i32;
+    if book.0.n >= MAP_LIMIT {
+        book.0.limited = true;
+        return -1;
     }
-    if (*book).n == (*book).cap {
-        (*book).cap = if (*book).cap != 0 {
-            (2 * (*book).cap)
-        } else {
-            32
-        };
-        (*book).maps = (resize(
-            (*book).maps as *mut c_void,
-            (((*book).cap as usize) * size_of::<MaterialMap>()),
-        ) as *mut MaterialMap);
+    let mut map = MaterialMap::default();
+    // SAFETY: initialize a local record before publishing it into the book.
+    unsafe {
+        material_properties(&mut map, p, def);
     }
-    material_properties((*book).maps.offset((*book).n as isize), p, def);
     if shade {
-        (*(*book).maps.offset((*book).n as isize)).glow = glow;
+        map.glow = glow;
     }
-    return {
-        let old = (*book).n;
-        (*book).n += 1;
-        old
-    };
+    book.append_map(map)
 }
 
 fn adjacent(e: Stretch, left: bool) -> i32 {
@@ -1049,86 +1364,46 @@ pub unsafe extern "C" fn surface_finish(
     if (*name) == 0 && !base.is_null() && (*base as i32) != 0 {
         name = base;
     }
-    if (!(*s).book.is_null()
-        && (fallback & 1073741824u32) != 0
-        && ((fallback & 16777215u32) as i32) < (*(*s).book).count)
-    {
-        let ref_: *mut FinishRef = (*(*s).book)
-            .refs
-            .offset(((fallback & 16777215u32) as i32) as isize);
-        if (*name) == 0 && (*ref_).map >= 0 {
-            name = id((*(*(*s).book).maps.offset((*ref_).map as isize)).def);
+    let table = MaterialTable::read((*s).book);
+    if let Some(previous) = table.finish(fallback) {
+        if *name == 0 {
+            if let Some(map) = table.map(previous.map) {
+                name = id(map.def);
+            }
         }
-        fallback = (*ref_).rgb;
+        fallback = previous.rgb;
     }
     if (*name) == 0 {
         name = surface_default((*s).lib, (*s).plan, o, slot);
     }
     let def: *mut Json = material_def((*s).lib, (*s).plan, name);
     let rgb: u32 = base_color(def, fallback);
-    let book: *mut MaterialBook = (*s).book;
-    if book.is_null()
-        || ((*id(o)) == 0 && (*s).room < 0 && !(strcmp(slot, c"ground".as_ptr().cast_mut()) == 0))
-    {
+    // SAFETY: the scene builder holds the only writable book for this
+    // operation. The temporary read above ends before either array grows.
+    let Some(book) = (unsafe { SceneBook::borrow((*s).book) }) else {
         return rgb;
-    }
-    if (*book).count >= 65536 {
-        (*book).limited = true;
-        return rgb;
-    }
-    let index: i32 = map_index(book, (*s).plan, def, o);
-    {
-        let mut i: i32 = (*book).count - 1;
-        while i >= 0 && i >= (*book).count - 24 {
-            {
-                let r: *mut FinishRef = (*book).refs.offset(i as isize);
-                if (*r).owner == o
-                    && (*r).room == (*s).room
-                    && (*r).level == (*s).level
-                    && (*r).map == index
-                    && (*r).rgb == rgb
-                    && (*r).molding == (*s).molding
-                    && strcmp(&raw mut (*r).slot as *mut i8, slot) == 0
-                {
-                    return 1073741824u32 | (i as u32);
-                }
-            }
-            i -= 1;
-        }
-    }
-    if (*book).capacity == (*book).count {
-        (*book).capacity = if (*book).capacity != 0 {
-            ((*book).capacity * 2)
-        } else {
-            128
-        };
-        (*book).refs = (resize(
-            (*book).refs as *mut c_void,
-            (((*book).capacity as usize) * size_of::<FinishRef>()),
-        ) as *mut FinishRef);
-    }
-    let ref_: *mut FinishRef = (*book).refs.offset((*book).count as isize);
-    (*ref_) = FinishRef {
-        owner: o,
-        level: (*s).level,
-        map: index,
-        room: (*s).room,
-        rgb: rgb,
-        molding: (*s).molding,
-        ..Default::default()
     };
-    snprintf(
-        &raw mut (*ref_).slot as *mut i8,
-        size_of::<[i8; 128]>(),
-        c"%s".as_ptr().cast_mut(),
+    let slot = CStr::from_ptr(slot);
+    if *id(o) == 0 && (*s).room < 0 && slot != c"ground" {
+        return rgb;
+    }
+    if book.0.count >= FINISH_LIMIT {
+        book.0.limited = true;
+        return rgb;
+    }
+    let index = map_index(book, (*s).plan, def, o);
+    book.intern(
+        FinishRef {
+            owner: o,
+            level: (*s).level,
+            map: index,
+            room: (*s).room,
+            rgb,
+            molding: (*s).molding,
+            ..Default::default()
+        },
         slot,
-    );
-    return 1073741824u32
-        | ({
-            let old = (*book).count;
-            (*book).count += 1;
-            old
-        } as u32);
+    )
 }
 
 unsafe fn fresh_id(m: *mut Json, prefix: *mut i8) {
@@ -2880,32 +3155,34 @@ fn direct_uses(item: PlanRef<'_>, ids: &[&CStr], linked: &mut [bool]) {
 
 #[no_mangle]
 pub unsafe extern "C" fn used_materials(p: *mut Json) -> *mut Json {
-    let mut book: MaterialBook = surface_index(p, null_mut::<Json>());
+    let book = indexed_surfaces(p, null_mut());
+    let mut limited = book.limited();
+    let table = book.table();
     let rows: *mut Json = node(ARRAY);
     let paint: *mut Json = get(p, c"materials".as_ptr().cast_mut());
     let list: *mut Json = get(p, c"customMaterials".as_ptr().cast_mut());
-    let mut items: Vec<MaterialUse> = Vec::with_capacity(book.count.max(0) as usize + 1);
-    for i in 0..book.count {
-        // SAFETY: the index owns `count` surfaces and `n` maps, and a used
-        // surface refers to one of its maps.
-        let r: &FinishRef = &*book.refs.offset(i as isize);
-        let slot: Vec<u8> = fixed_text(&r.slot);
-        let slot = slot.as_slice();
+    let mut items = Vec::with_capacity(table.finishes.len() + 1);
+    for r in table.finishes {
+        let slot = fixed_cstr(&r.slot).to_bytes();
         if !r.used || r.map < 0 || slot == b"ground" {
             continue;
         }
+        let Some(map) = table.map(r.map) else {
+            limited = true;
+            continue;
+        };
         let owner = CStr::from_ptr(id(r.owner)).to_bytes();
         let key = if owner.is_empty() {
             usage_key(&room_key(r.level as usize, r.room), slot)
         } else if owner.len() > 768 {
-            book.limited = true;
+            limited = true;
             continue;
         } else {
             usage_key(owner, slot)
         };
         items.push(MaterialUse {
             key,
-            definition: (*book.maps.offset(r.map as isize)).def,
+            definition: map.def,
         });
     }
     let ground: *mut i8 = if (*text(paint, c"ground".as_ptr().cast_mut()) as i32) != 0 {
@@ -2960,14 +3237,13 @@ pub unsafe extern "C" fn used_materials(p: *mut Json) -> *mut Json {
                 let m: *mut Json = at(list, i);
                 let entry: *mut Json = material_entry(rows, m);
                 setbool(entry, c"custom".as_ptr().cast_mut(), true);
-                if book.limited {
+                if limited {
                     setbool(entry, c"limited".as_ptr().cast_mut(), true);
                 }
             }
             i += 1;
         }
     }
-    free_material_book(&raw mut book);
     if count(rows) != 0 {
         // SAFETY: `rows` is a new array which nothing else refers to yet.
         PlanEdit::from_raw(rows).sort_rows(|a, b| a.id().cmp(b.id()));
@@ -4458,5 +4734,102 @@ mod material_tests {
             assert_eq!(linked, [true, true, true, false, true]);
             drop(p);
         }
+    }
+}
+
+#[cfg(test)]
+mod book_tests {
+    use super::*;
+
+    #[test]
+    fn scene_storage_grows_without_losing_earlier_surface_ids() {
+        let mut book = SceneBook::default();
+        for i in 0..270 {
+            let map = book.append_map(MaterialMap {
+                color: i,
+                ..Default::default()
+            });
+            assert_eq!(map, i as i32);
+            let entry = FinishRef {
+                map,
+                rgb: i,
+                ..Default::default()
+            };
+            let code = book.intern(entry, c"front");
+            assert_eq!(code, FINISH_MASK | i);
+            assert_eq!(book.intern(entry, c"front"), code);
+        }
+        book.mark_used(FINISH_MASK | 42);
+        book.mark_used(FINISH_MASK | 300);
+        let table = book.table();
+        assert_eq!(table.finishes.len(), 270);
+        assert_eq!(table.maps.len(), 270);
+        assert_eq!(table.finishes.iter().filter(|r| r.used).count(), 1);
+        assert_eq!(
+            table
+                .map(table.finish(FINISH_MASK | 42).unwrap().map)
+                .unwrap()
+                .color,
+            42
+        );
+        assert!(table.finish(42).is_none());
+        assert!(table.finish(FINISH_MASK | 270).is_none());
+        for i in [-1, 270, i32::MAX] {
+            assert!(table.map(i).is_none());
+        }
+        let mut raw = book.into_raw();
+        // SAFETY: into_raw transfers both arrays, the second call sees an empty book.
+        unsafe {
+            free_material_book(&mut raw);
+            free_material_book(&mut raw);
+        }
+        assert!(raw.maps.is_null() && raw.refs.is_null());
+    }
+
+    #[test]
+    fn table_validation_rejects_invalid_counts_before_reading_entries() {
+        let mut map = MaterialMap::default();
+        for (n, cap) in [(-1, 1), (1, -1), (2, 1), (MAP_LIMIT + 1, MAP_LIMIT + 1)] {
+            let header = MaterialBook {
+                maps: &mut map,
+                n,
+                cap,
+                ..Default::default()
+            };
+            assert!(!valid_book(&header));
+        }
+        assert!(!valid_book(&MaterialBook {
+            count: 1,
+            capacity: 1,
+            ..Default::default()
+        }));
+        assert!(valid_book(&MaterialBook::default()));
+    }
+
+    #[test]
+    fn image_budget_is_checked_before_arithmetic_or_allocation() {
+        let cap = 64 * 1024 * 1024;
+        assert_eq!(texture_resolution(0, 2048), Some(2048));
+        assert_eq!(texture_resolution(cap - 5 * 128 * 128, 256), Some(128));
+        assert_eq!(texture_resolution(cap - 5 * 32 * 32 + 1, 32), None);
+        assert_eq!(texture_resolution(usize::MAX, 2048), None);
+        assert_eq!(texture_resolution(0, i32::MAX), None);
+        assert_eq!(texture_resolution(0, -1), None);
+    }
+
+    #[test]
+    fn surface_slots_are_terminated_and_component_names_remain_distinct() {
+        let mut book = SceneBook::default();
+        let first = book.intern(FinishRef::default(), c"wall");
+        let second = book.intern(FinishRef::default(), c"wall:trim");
+        assert_ne!(first, second);
+        let key = CString::new(vec![b'z'; 400]).unwrap();
+        let long = book.intern(FinishRef::default(), &key);
+        assert_eq!(
+            fixed_cstr(&book.table().finish(long).unwrap().slot)
+                .to_bytes()
+                .len(),
+            127
+        );
     }
 }

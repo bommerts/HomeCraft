@@ -643,21 +643,17 @@ impl MirrorBook {
 /// `map` must be null or point to a live material.
 #[no_mangle]
 pub unsafe extern "C" fn mirror_surface(map: *mut MaterialMap) -> bool {
-    if map.is_null() {
+    // SAFETY: the caller supplies a live map and optional definition.
+    let Some(map) = (unsafe { map.as_ref() }) else {
         return false;
-    }
-    let map = &*map;
+    };
+    reflective(map, unsafe { PlanRef::from_raw(map.def) })
+}
+
+pub(crate) fn reflective(map: &MaterialMap, definition: PlanRef<'_>) -> bool {
     (map.metal >= 0.9 && map.rough <= 0.05 && map.opacity > 0.95)
-        || is(
-            map.def,
-            c"type".as_ptr().cast_mut(),
-            c"mirror".as_ptr().cast_mut(),
-        )
-        || is(
-            map.def,
-            c"id".as_ptr().cast_mut(),
-            c"mirror".as_ptr().cast_mut(),
-        )
+        || definition.is(c"type", c"mirror")
+        || definition.is(c"id", c"mirror")
 }
 
 #[no_mangle]

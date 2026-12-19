@@ -403,13 +403,10 @@ pub unsafe extern "C" fn shown_material(p: *mut Json, hit: PaintHit) -> *mut Jso
     return catalog_material(p, shown_id(p, hit));
 }
 
-unsafe extern "C" fn note_surface(ctx: *mut c_void, a: V3, b: V3, c: V3, rgb: u32) {
-    a;
-    b;
-    c;
-    let book: *mut MaterialBook = ctx as *mut MaterialBook;
-    if ((rgb & 1073741824u32) != 0 && ((rgb & 16777215u32) as i32) < (*book).count) {
-        (*(*book).refs.offset(((rgb & 16777215u32) as i32) as isize)).used = true;
+unsafe extern "C" fn note_surface(ctx: *mut c_void, _: V3, _: V3, _: V3, rgb: u32) {
+    // SAFETY: the synchronous visitor has exclusive use of this book.
+    if let Some(book) = unsafe { SceneBook::borrow(ctx.cast()) } {
+        book.mark_used(rgb);
     }
 }
 
@@ -417,12 +414,17 @@ unsafe extern "C" fn note_surface(ctx: *mut c_void, a: V3, b: V3, c: V3, rgb: u3
 
 #[no_mangle]
 pub unsafe extern "C" fn surface_index(p: *mut Json, only_level: *mut Json) -> MaterialBook {
-    let mut book: MaterialBook = MaterialBook::default();
+    indexed_surfaces(p, only_level).into_raw()
+}
+
+pub(crate) unsafe fn indexed_surfaces(p: *mut Json, only_level: *mut Json) -> SceneBook {
+    let mut book = SceneBook::default();
+    let raw = book.as_mut_ptr();
     let mut s: Scene = Scene {
         lib: scene_library(),
         plan: p,
         triangle: Triangle::new(note_surface),
-        user: &raw mut book as *mut c_void,
+        user: raw.cast(),
         ceilings: true,
         only_level: if !only_level.is_null() {
             id(only_level)
@@ -430,7 +432,7 @@ pub unsafe extern "C" fn surface_index(p: *mut Json, only_level: *mut Json) -> M
             null_mut::<i8>()
         },
         glass: Triangle::new(note_surface),
-        book: &raw mut book,
+        book: raw,
         ..Default::default()
     };
     scene_build(&raw mut s);

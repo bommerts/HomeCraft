@@ -2482,41 +2482,22 @@ pub unsafe extern "C" fn material_pixels(
     true
 }
 
+/// # Safety
+/// Supply an exclusive scene book. The plan and all definitions used to
+/// decode its maps must remain readable on this thread.
 #[no_mangle]
 pub unsafe extern "C" fn prepare_map(
     book: *mut MaterialBook,
     index: i32,
     p: *mut Json,
-    mut pixels: i32,
+    pixels: i32,
     linework: bool,
 ) -> bool {
-    if index < 0 || index >= (*book).n {
+    // SAFETY: the ABI caller owns the tables and pins the source data.
+    let Some(mut_book) = (unsafe { SceneBook::borrow(book) }) else {
         return false;
-    }
-    let m: *mut MaterialMap = (*book).maps.offset(index as isize);
-    if (*m).prepared {
-        return ((*m).pixels != (null_mut::<c_void>() as *mut u32));
-    }
-    let limit: usize = (64u32 * 1024u32 * 1024u32) as usize;
-    while (pixels >= 32
-        && (*book).bytes
-            + (size_of::<u32>() + 1usize) * (pixels as usize) * ((pixels as u64) as usize)
-            > limit)
-    {
-        pixels /= 2;
-    }
-    if pixels < 32 {
-        (*m).prepared = true;
-        (*book).limited = true;
-        return false;
-    }
-    if !material_pixels(m, p, pixels, linework) {
-        return false;
-    }
-    (*book).bytes += ((size_of::<u32>() + ((if !(*m).relief.is_null() { 1 } else { 0 }) as usize))
-        * ((*m).width as usize)
-        * (((*m).height as u64) as usize));
-    return true;
+    };
+    unsafe { mut_book.prepare(index, p, pixels, linework) }
 }
 
 struct Studio<'a> {

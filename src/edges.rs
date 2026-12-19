@@ -1,10 +1,8 @@
 //! Feature edge extraction for the 3D views.
 //!
-//! Triangles are collected into a `FeatureMesh` (CRT memory, shared over the C
-//! ABI). `feature_edges` groups collinear triangle edges, sweeps each line to
-//! find creases and boundaries, and reports the visible segments through a C
-//! callback. `sketch_edge` is a callback that redraws each segment as two
-//! hand-drawn strokes.
+//! The renderer owns its triangles in a DrawingMesh. The C entry points
+//! accept the original CRT allocations. Both use the same crease detection,
+//! boundary extraction and hand-drawn strokes.
 use crate::*;
 use std::cmp::Ordering;
 
@@ -79,14 +77,99 @@ fn grown_capacity(cap: i32) -> i32 {
     cap.min(MAX_EDGE_FACES)
 }
 
+/// Temporary triangles for a single view. The renderer never lends the
+/// allocation to the native scene builder or to its line callbacks.
+#[derive(Default)]
+pub(crate) struct DrawingMesh {
+    faces: Vec<FeatureFace>,
+    hash: u32,
+    limited: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SketchStyle {
+    pub extend: f64,
+    pub amplitude: f64,
+    pub frequency: f64,
+}
+
+impl DrawingMesh {
+    pub(crate) fn len(&self) -> usize {
+        self.faces.len()
+    }
+
+    pub(crate) fn add(&mut self, [a, b, c]: [V3; 3], group: u32) {
+        if self.len() >= MAX_EDGE_FACES as usize {
+            self.limited = true;
+            return;
+        }
+        let Some(normal) = unit_normal(a, b, c) else {
+            return;
+        };
+        if self.faces.try_reserve(1).is_err() {
+            self.limited = true;
+            return;
+        }
+        let hash = if self.faces.is_empty() {
+            FNV_OFFSET
+        } else {
+            self.hash
+        };
+        self.hash = hash_vertex(hash_vertex(hash_vertex(hash, a), b), c);
+        self.faces.push(FeatureFace {
+            p: [a, b, c],
+            normal,
+            group,
+        });
+    }
+
+    /// Consume the faces once. The return value reports whether any geometry
+    /// was too large to include in the drawing.
+    pub(crate) fn draw(mut self, style: Option<SketchStyle>, mut line: impl FnMut(V3, V3)) -> bool {
+        let mut emit = |a, b| {
+            if let Some(style) = style {
+                if let Some(strokes) = sketch_strokes(
+                    style.extend,
+                    style.amplitude,
+                    style.frequency,
+                    &mut self.hash,
+                    a,
+                    b,
+                ) {
+                    draw_strokes(&strokes, &mut line);
+                }
+            } else {
+                line(a, b);
+            }
+        };
+        feature_segments(&self.faces, &mut self.limited, &mut emit);
+        self.limited
+    }
+}
+
+fn draw_strokes(strokes: &[Stroke], mut line: impl FnMut(V3, V3)) {
+    for stroke in strokes {
+        for pair in stroke.points[..stroke.len].windows(2) {
+            line(pair[0], pair[1]);
+        }
+    }
+}
+
 /// # Safety
 /// `mesh` must point to a valid `FeatureMesh` whose `faces` is null or a CRT
 /// allocation with room for `cap` faces, of which the first `n` are set.
 #[no_mangle]
 pub unsafe extern "C" fn edge_triangle(mesh: *mut FeatureMesh, a: V3, b: V3, c: V3, group: u32) {
+    if mesh.is_null() {
+        return;
+    }
     // SAFETY: the caller passes a valid, exclusively borrowed mesh.
     let mesh = unsafe { &mut *mesh };
-    if mesh.n >= MAX_EDGE_FACES {
+    if mesh.n < 0
+        || mesh.n > mesh.cap
+        || mesh.n >= MAX_EDGE_FACES
+        || (mesh.cap > 0 && (mesh.faces.is_null() || !mesh.faces.is_aligned()))
+    {
         mesh.limited = true;
         return;
     }
@@ -343,34 +426,47 @@ fn feature_segments(
     segments
 }
 
-/// Draws the mesh's feature edges with `draw(context, a, b)`, then frees the
-/// faces and clears the mesh, keeping only its `limited` flag.
+/// Draw and release the current batch. Faces added by a callback belong to
+/// the next batch.
 ///
 /// # Safety
-/// `mesh` must satisfy the contract of `edge_triangle`. `draw` must be null or
-/// an `extern "C" fn(*mut c_void, V3, V3)` that accepts `context`.
+/// Pass a live mesh with null or CRT-allocated face storage and a compatible
+/// function and context. The mesh must remain live through the last callback.
+/// Do not retain or access pointers to the detached face buffer.
 #[no_mangle]
 pub unsafe extern "C" fn feature_edges(
     mesh: *mut FeatureMesh,
     draw: Option<EdgeFn>,
     context: *mut c_void,
 ) -> i32 {
-    // SAFETY: the caller passes a valid, exclusively borrowed mesh.
-    let mesh = unsafe { &mut *mesh };
-    let mut segments = 0;
-    if let Some(draw) = draw.filter(|_| mesh.n > 0) {
-        // SAFETY: `n > 0`, so `faces` holds `n` initialized faces.
-        let faces = unsafe { std::slice::from_raw_parts(mesh.faces, mesh.n as usize) };
-        // SAFETY: the caller vouches that `draw` accepts `context`.
-        let mut emit = |a: V3, b: V3| unsafe { draw(context, a, b) };
-        segments = feature_segments(faces, &mut mesh.limited, &mut emit);
+    if mesh.is_null() {
+        return 0;
     }
-    // SAFETY: `faces` is null or a CRT allocation owned by the mesh.
-    unsafe { free(mesh.faces.cast()) };
-    *mesh = FeatureMesh {
-        limited: mesh.limited,
-        ..Default::default()
-    };
+    // SAFETY: detach the allocation before the first callback. A callback
+    // can build or flush another batch on the original mesh. No Rust borrow
+    // of that mesh or write to its new allocation spans a callback.
+    let mut batch = unsafe { std::mem::take(&mut *mesh) };
+    let mut segments = 0;
+    let valid = batch.n >= 0
+        && batch.n <= batch.cap
+        && batch.n <= MAX_EDGE_FACES
+        && (batch.n == 0 || (!batch.faces.is_null() && batch.faces.is_aligned()));
+    if !valid {
+        batch.limited = true;
+    } else if let Some(draw) = draw.filter(|_| batch.n > 0) {
+        // SAFETY: the detached CRT allocation holds n initialized faces and
+        // stays private to this invocation until all calls have returned.
+        let faces = unsafe { std::slice::from_raw_parts(batch.faces, batch.n as usize) };
+        // SAFETY: the C caller supplies a compatible function and context.
+        let mut emit = |a: V3, b: V3| unsafe { draw(context, a, b) };
+        segments = feature_segments(faces, &mut batch.limited, &mut emit);
+    }
+    // SAFETY: the caller keeps the mesh alive. Only the detached allocation
+    // belongs to us. Any new faces accumulated by the callback stay intact.
+    unsafe {
+        free(batch.faces.cast());
+        (*mesh).limited |= batch.limited;
+    }
     segments
 }
 
@@ -471,12 +567,8 @@ pub unsafe extern "C" fn sketch_edge(context: *mut c_void, a: V3, b: V3) {
     let Some(draw) = pen.draw else {
         return;
     };
-    for stroke in &strokes {
-        for pair in stroke.points[..stroke.len].windows(2) {
-            // SAFETY: the caller vouches that `draw` accepts `context`.
-            unsafe { draw(pen.context, pair[0], pair[1]) };
-        }
-    }
+    // SAFETY: the caller vouches that draw accepts the supplied context.
+    draw_strokes(&strokes, |p, q| unsafe { draw(pen.context, p, q) });
 }
 
 #[cfg(test)]
@@ -717,6 +809,74 @@ mod tests {
         let all: Vec<i32> = (0..many.len() as i32).collect();
         assert!(!crease(&many, &all[..MAX_LIVE_NORMALS]));
         assert!(crease(&many, &all));
+    }
+
+    #[test]
+    fn reentrant_native_draw_keeps_the_next_batch() {
+        unsafe extern "C" fn enqueue(ctx: *mut c_void, a: V3, b: V3) {
+            // SAFETY: the test gives each callback the same live header
+            // after feature_edges detached the preceding batch.
+            unsafe {
+                edge_triangle(ctx.cast(), a, b, v(0., 0., 1.), 7);
+            }
+        }
+        let mut mesh = FeatureMesh::default();
+        let ptr = &raw mut mesh;
+        // SAFETY: all callbacks complete before this local is reused.
+        unsafe {
+            edge_triangle(ptr, v(0., 0., 0.), v(1., 0., 0.), v(0., 1., 0.), 0);
+            assert_eq!(feature_edges(ptr, Some(enqueue), ptr.cast()), 3);
+            assert_eq!(mesh.n, 3);
+            assert!(!mesh.faces.is_null());
+            feature_edges(ptr, None, null_mut());
+        }
+        assert!(mesh.faces.is_null());
+    }
+
+    #[test]
+    fn rust_and_native_sketch_paths_emit_identical_coordinates() {
+        fn bits(a: V3, b: V3) -> [u64; 6] {
+            [a.x, a.y, a.z, b.x, b.y, b.z].map(f64::to_bits)
+        }
+        let mut drawing = DrawingMesh::default();
+        let mut native = FeatureMesh::default();
+        for f in cube(10.) {
+            drawing.add(f.p, f.group);
+            let [a, b, c] = f.p;
+            // SAFETY: this test owns the ABI mesh until feature_edges.
+            unsafe {
+                edge_triangle(&mut native, a, b, c, f.group);
+            }
+        }
+        assert_eq!(drawing.hash, native.hash);
+        let style = SketchStyle {
+            extend: 1.,
+            amplitude: 3.,
+            frequency: 7.,
+        };
+        let mut rust_lines = Vec::new();
+        assert!(!drawing.draw(Some(style), |a, b| rust_lines.push(bits(a, b))));
+        let mut lines = Vec::<(V3, V3)>::new();
+        let mut pen = EdgeSketch {
+            extend: style.extend,
+            amplitude: style.amplitude,
+            frequency: style.frequency,
+            seed: native.hash,
+            draw: Some(collect),
+            context: (&raw mut lines).cast(),
+        };
+        // SAFETY: the callback contexts are live for this synchronous draw.
+        unsafe {
+            feature_edges(&mut native, Some(sketch_edge), (&raw mut pen).cast());
+        }
+        assert!(!rust_lines.is_empty());
+        assert_eq!(
+            rust_lines,
+            lines
+                .into_iter()
+                .map(|(a, b)| bits(a, b))
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

@@ -1,140 +1,203 @@
 use crate::gl::{self, fixed::*};
 use crate::*;
+use std::ffi::CStr;
 
-const SOLID_LOOK: i32 = 0;
-const GHOST_LOOK: i32 = 1;
-const FIXTURE_LOOK: i32 = 2;
-const GROUND_LOOK: i32 = 3;
-const PIPE_LOOK: i32 = 4;
-const BORDER_LOOK: i32 = 5;
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Pane {
-    pub a: V3,
-    pub b: V3,
-    pub c: V3,
-    pub rgba: u32,
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum Look {
+    #[default]
+    Solid,
+    Ghost,
+    Fixture,
+    Ground,
+    Pipe,
+    Border,
 }
+
+struct Pane {
+    a: V3,
+    b: V3,
+    c: V3,
+    rgba: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct EdgeSource {
+    owner: *mut Json,
+    level: *mut Json,
+    special: Option<&'static CStr>,
+}
+
+#[derive(Default)]
+struct Outline {
+    bounds: Bounds,
+    low: f64,
+    high: f64,
+    edges: DrawingMesh,
+}
+
+const OUTLINE_LIMIT: usize = 43690;
+
+impl Outline {
+    fn add(&mut self, points: [V3; 3]) {
+        for p in points {
+            if !self.bounds.valid {
+                self.low = p.y;
+                self.high = p.y;
+            }
+            geometry::grow(&mut self.bounds, v(p.x, p.z));
+            self.low = fmin(self.low, p.y);
+            self.high = fmax(self.high, p.y);
+        }
+        if self.edges.len() < OUTLINE_LIMIT {
+            self.edges.add(points, 0);
+        }
+    }
+
+    fn corners(&self) -> [V3; 8] {
+        std::array::from_fn(|i| V3 {
+            x: if i & 1 != 0 {
+                self.bounds.hi.x + 0.5
+            } else {
+                self.bounds.lo.x - 0.5
+            },
+            y: if i & 2 != 0 {
+                self.high + 0.5
+            } else {
+                self.low - 0.5
+            },
+            z: if i & 4 != 0 {
+                self.bounds.hi.y + 0.5
+            } else {
+                self.bounds.lo.y - 0.5
+            },
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Batch {
+    look: Look,
+    index: i32,
+    transparent: bool,
+}
+
 #[derive(Default)]
 struct Display {
-    pub ghost: *mut Display,
-    pub last_owner: *mut Json,
-    pub last_look: i32,
-    pub book: MaterialBook,
-    pub active: i32,
-    pub begun: bool,
-    pub opaque: bool,
-    pub tinted: bool,
-    pub clay: u32,
-    pub glass: u32,
-    pub glass_opacity: f64,
-    pub outline: bool,
-    pub auto_member: bool,
-    pub member: *mut Timber,
-    pub proxy: Timber,
-    pub bounds: Bounds,
-    pub low: f64,
-    pub high: f64,
-    pub edges: FeatureMesh,
-    pub features: FeatureMesh,
+    ghost: Option<DrawingMesh>,
+    last_owner: *mut Json,
+    last_look: Look,
+    batch: Option<Batch>,
+    opaque: bool,
+    tinted: bool,
+    clay: u32,
+    glass: u32,
+    glass_opacity: f64,
+    outline: bool,
+    proxy: Option<Timber>,
+    selection: Outline,
+    features: DrawingMesh,
     panes: Vec<Pane>,
-    pub lines: bool,
-    pub shell: bool,
-    pub skip: bool,
-    pub cached: bool,
-    pub transparent: bool,
-    pub edge_owner: *mut Json,
-    pub edge_level: *mut Json,
-    pub special: *mut i8,
-    pub group: u32,
+    lines: bool,
+    shell: bool,
+    skip: bool,
+    edge_source: Option<EdgeSource>,
+    group: u32,
 }
-/* Upload once after compiling the list. Windows' OpenGL 1.1 implementation
-otherwise replays image conversion and mip generation for every orbit. */
+
+/// The scene builder writes the current member and material arrays directly.
+/// Keep their slots separate from the state borrowed by a triangle callback.
+struct TriangleSink {
+    book: *mut MaterialBook,
+    member: *const *mut Timber,
+    display: Display,
+}
+
+/// Close a list and restore attributes on the same frame that opened it.
+/// A zero list selects immediate drawing, still with balanced attributes.
+struct Recording<'a> {
+    _frame: &'a gl::Frame,
+    list: u32,
+}
+
+impl<'a> Recording<'a> {
+    fn begin(frame: &'a gl::Frame, list: u32, attributes: u32) -> Self {
+        if list != 0 {
+            glNewList(list, 4864);
+        }
+        glPushAttrib(attributes);
+        Self {
+            _frame: frame,
+            list,
+        }
+    }
+}
+
+impl Drop for Recording<'_> {
+    fn drop(&mut self) {
+        glPopAttrib();
+        if self.list != 0 {
+            glEndList();
+        }
+    }
+}
 
 pub(crate) fn swap_red_blue(c: u32) -> u32 {
     (c & 0xff00ff00) | ((c >> 16) & 0xff) | ((c & 0xff) << 16)
 }
 
-/// The material book owns the unique decoded pixel allocation until upload.
-unsafe fn upload_texture(map: &MaterialMap) {
-    let Some(count) = gl::pixel_count(map.width, map.height) else {
-        return;
-    };
-    if map.texture == 0 || map.pixels.is_null() || !map.pixels.is_aligned() {
-        return;
-    }
-    // SAFETY: the decoded image owns width * height initialized BGRA pixels.
-    let pixels = unsafe { std::slice::from_raw_parts_mut(map.pixels, count) };
-    gl::upload_bgra(
-        gl::TextureUpload::Reserved(map.texture),
-        map.width,
-        map.height,
-        pixels,
-    );
-}
-
-unsafe fn bind_surface(d: *mut Display, index: i32, map: *mut MaterialMap) {
-    if (*d).begun {
-        glEnd();
-    }
-    if !map.is_null()
-        && !(*map).prepared
-        && app().list.get() != 0
-        && (prepare_map(&raw mut (*d).book, index, plan(), 256, false) as i32) != 0
-    {
-        (*map).texture = gl::new_texture();
-    }
-    if !map.is_null() && (*map).texture != 0 {
-        glEnable(3553u32);
-        glBindTexture(3553u32, (*map).texture);
+fn bind_surface(map: Option<&MaterialMap>, opaque: bool, transparent: bool) {
+    if let Some(map) = map.filter(|m| m.texture != 0) {
+        glEnable(3553);
+        glBindTexture(3553, map.texture);
     } else {
-        glDisable(3553u32);
+        glDisable(3553);
     }
-    let gloss: f64 = if !map.is_null() {
-        ((1.0f64 - (*map).rough) * (0.18f64 + 0.82f64 * (*map).metal))
-    } else {
-        0.0f64
-    };
-    let mut spec: [f32; 4] = [gloss as f32, gloss as f32, gloss as f32, 1.0f32];
-    let mut emission: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32];
-    if !map.is_null() {
-        {
-            let mut i: i32 = 0;
-            while i < 3 {
-                emission[i as usize] = (((*map).glow
-                    * ((((*map).light >> (16 - 8 * i)) & 255u32) as f64))
-                    / 255.0f64) as f32;
-                i += 1;
-            }
+    let gloss = map.map_or(0., |m| (1. - m.rough) * (0.18 + 0.82 * m.metal)) as f32;
+    let spec = [gloss, gloss, gloss, 1.];
+    let mut emission = [0., 0., 0., 1.];
+    if let Some(m) = map {
+        for (channel, shift) in emission.iter_mut().zip([16, 8, 0]) {
+            *channel = (m.glow * f64::from((m.light >> shift) & 255) / 255.) as f32;
         }
     }
     gl::material(&emission, &spec);
     glMaterialf(
-        1032u32,
-        5633u32,
-        if !map.is_null() {
-            ((1.0f64 + 120.0f64 * (1.0f64 - (*map).rough)) as f32)
-        } else {
-            0.0f32
-        },
+        1032,
+        5633,
+        map.map_or(0., |m| (1. + 120. * (1. - m.rough)) as f32),
     );
-    glDepthMask((if ((*d).transparent as i32) != 0 { 0 } else { 1 }) as u8);
-    if (((*d).transparent as i32) != 0
-        || (!map.is_null()
-            && !(*d).opaque
-            && ((*map).opacity < 1.0f64 || (*map).transmission > 0.0f64 || (*map).texture != 0)))
+    glDepthMask(u8::from(!transparent));
+    if transparent
+        || (!opaque && map.is_some_and(|m| m.opacity < 1. || m.transmission > 0. || m.texture != 0))
     {
-        glEnable(3042u32);
-        glBlendFunc(770u32, 771u32);
-        glEnable(3008u32);
-        glAlphaFunc(516u32, 0.00999999977f32);
+        glEnable(3042);
+        glBlendFunc(770, 771);
+        glEnable(3008);
+        glAlphaFunc(516, 0.01);
     } else {
-        glDisable(3042u32);
-        glDisable(3008u32);
+        glDisable(3042);
+        glDisable(3008);
     }
-    (*d).active = index;
-    (*d).begun = true;
-    glBegin(4u32);
+}
+
+fn bind_xray(look: Look) {
+    glDisable(2896);
+    glDisable(3553);
+    glDisable(3008);
+    if look == Look::Border {
+        glEnable(2884);
+        glCullFace(1028);
+    } else {
+        glDisable(2884);
+    }
+    if matches!(look, Look::Ghost | Look::Fixture) {
+        glDepthMask(0);
+        glEnable(3042);
+        glBlendFunc(770, 771);
+    } else {
+        glDepthMask(1);
+        glDisable(3042);
+    }
 }
 
 fn draw_vertex(map: Option<&MaterialMap>, pos: V3, normal: V3, triangle: &[V3; 3]) {
@@ -162,479 +225,398 @@ fn selected_key() -> u64 {
     return key;
 }
 
-unsafe fn member_selected(d: *mut Display) -> bool {
-    let m: *mut Timber = (*d).member;
-    if m.is_null() {
+/// # Safety
+/// The scene supplies a live member and terminated role names. The proxy
+/// belongs to the editor and remains valid until scene traversal finishes.
+unsafe fn member_selected(member: Option<&Timber>, proxy: Option<&Timber>) -> bool {
+    let Some(m) = member else {
+        return false;
+    };
+    if !m.source.is_null() {
+        return selected(m.source);
+    }
+    let Some(proxy) = proxy else {
+        return false;
+    };
+    if proxy.parent != m.parent || proxy.role.is_null() || m.role.is_null() {
         return false;
     }
-    if !(*m).source.is_null() {
-        return selected((*m).source);
-    }
-    if !(*d).auto_member
-        || (*d).proxy.parent != (*m).parent
-        || !(strcmp((*d).proxy.role, (*m).role) == 0)
-    {
+    if unsafe { CStr::from_ptr(proxy.role) != CStr::from_ptr(m.role) } {
         return false;
     }
-    let a: V3 = plus((*m).a, times((*d).proxy.a, -1i32 as f64));
-    let b: V3 = plus((*m).b, times((*d).proxy.b, -1i32 as f64));
-    return dot3(a, a) + dot3(b, b) < 1e-05f64;
+    let a = plus(m.a, times(proxy.a, -1.));
+    let b = plus(m.b, times(proxy.b, -1.));
+    dot3(a, a) + dot3(b, b) < 1e-5
 }
 
-unsafe fn collect_edges(d: *mut Display, a: V3, b: V3, c: V3) {
-    let mut q: [V3; 3] = [a, b, c];
-    {
-        let mut i: i32 = 0;
-        while i < 3 {
-            {
-                let x: V3 = q[i as usize];
-                if !(*d).bounds.valid {
-                    (*d).low = {
-                        let value = x.y;
-                        (*d).high = value;
-                        value
-                    };
-                }
-                include(&raw mut (*d).bounds, v(x.x, x.z));
-                (*d).low = fmin((*d).low, x.y);
-                (*d).high = fmax((*d).high, x.y);
-            }
-            i += 1;
-        }
-    }
-    if (*d).edges.n < 43690 {
-        edge_triangle(&raw mut (*d).edges, a, b, c, 0u32);
-    }
-}
-
-unsafe extern "C" fn draw_edge(arg: *mut c_void, a: V3, b: V3) {
-    if !arg.is_null() {
-        let n: *mut i32 = arg as *mut i32;
-        if (*n) >= 1000000 {
-            app().feature_limited.set(true);
-            return;
-        }
-        *n += 1;
-    }
+fn draw_edge(a: V3, b: V3) {
     glVertex3d(a.x, a.y, a.z);
     glVertex3d(b.x, b.y, b.z);
 }
 
-// Share the line treatment with the depth-buffer fallback for very large plans.
+fn edge_style(mode: i32, options: PlanRef<'_>) -> DrawingEdges {
+    let overlay = matches!(mode, SHADED | CLAY | R_DUO | R_WATER);
+    let hand = mode == R_HAND || (overlay && options.flag(c"handDrawnOnTop"));
+    let color = |key: &CStr, fallback: u32| {
+        parse_color(options.text(key).to_bytes(), true).unwrap_or(fallback)
+    };
+    let ink = match mode {
+        _ if hand => color(c"hdColor", 2829099),
+        R_GLASS => (color(c"glassColor", 8365775) & 16711422) >> 1,
+        R_WATER => 4866873,
+        CLAY => 10722706,
+        LINE_MODE => 1710618,
+        _ => 2105376,
+    };
+    let alpha = match mode {
+        R_HAND => 0.92,
+        _ if hand => 0.8,
+        R_WATER => 0.72 * clamp(options.num(c"watercolorEdges"), 0., 1.),
+        R_TECH | CLAY | R_GLASS | LINE_MODE => 1.,
+        _ => 0.,
+    };
+    let key = if hand { c"hdThickness" } else { c"lineWidth" };
+    DrawingEdges {
+        hand,
+        ink,
+        alpha,
+        width: clamp(options.num(key), 0.5, 8.),
+    }
+}
 
+/// # Safety
+/// Options must be null or a readable tree for this call.
 #[no_mangle]
 pub unsafe extern "C" fn drawing_edges(mode: i32, o: *mut Json) -> DrawingEdges {
-    let overlay: bool = mode == SHADED || mode == CLAY || mode == R_DUO || mode == R_WATER;
-    let hand: bool = mode == R_HAND
-        || ((overlay as i32) != 0 && (flag(o, c"handDrawnOnTop".as_ptr().cast_mut()) as i32) != 0);
-    let ink: u32 = if (hand as i32) != 0 {
-        color(text(o, c"hdColor".as_ptr().cast_mut()), 2829099u32)
-    } else {
-        (if mode == R_GLASS {
-            ((color(text(o, c"glassColor".as_ptr().cast_mut()), 8365775u32) & 16711422u32) >> 1)
-        } else {
-            ((if mode == R_WATER {
-                4866873
-            } else {
-                (if mode == CLAY {
-                    10722706
-                } else {
-                    (if mode == LINE_MODE { 1710618 } else { 2105376 })
-                })
-            }) as u32)
-        })
-    };
-    let alpha: f64 = if (hand as i32) != 0 {
-        (if mode == R_HAND { 0.92f64 } else { 0.8f64 })
-    } else {
-        (if mode == R_WATER {
-            (0.72f64
-                * clamp(
-                    num(o, c"watercolorEdges".as_ptr().cast_mut()),
-                    0.0f64,
-                    1.0f64,
-                ))
-        } else {
-            ((if mode == R_TECH || mode == CLAY || mode == R_GLASS || mode == LINE_MODE {
-                1
-            } else {
-                0
-            }) as f64)
-        })
-    };
-    return DrawingEdges {
-        hand: hand,
-        ink: ink,
-        alpha: alpha,
-        width: clamp(
-            num(
-                o,
-                if (hand as i32) != 0 {
-                    c"hdThickness".as_ptr().cast_mut()
-                } else {
-                    c"lineWidth".as_ptr().cast_mut()
-                },
-            ),
-            0.5f64,
-            8.0f64,
-        ),
-    };
+    edge_style(mode, unsafe { PlanRef::from_raw(o) })
 }
 
-unsafe fn shell_layer(layer: *mut i8) -> bool {
-    const NAMES: [*mut i8; 33] = [
-        c"walls".as_ptr().cast_mut(),
-        c"floors".as_ptr().cast_mut(),
-        c"ceilings".as_ptr().cast_mut(),
-        c"roof".as_ptr().cast_mut(),
-        c"roofs".as_ptr().cast_mut(),
-        c"foundation".as_ptr().cast_mut(),
-        c"foundations".as_ptr().cast_mut(),
-        c"framing".as_ptr().cast_mut(),
-        c"doors".as_ptr().cast_mut(),
-        c"windows".as_ptr().cast_mut(),
-        c"stairs".as_ptr().cast_mut(),
-        c"railings".as_ptr().cast_mut(),
-        c"decks".as_ptr().cast_mut(),
-        c"porches".as_ptr().cast_mut(),
-        c"columns".as_ptr().cast_mut(),
-        c"beams".as_ptr().cast_mut(),
-        c"structure".as_ptr().cast_mut(),
-        c"soffits".as_ptr().cast_mut(),
-        c"moldings".as_ptr().cast_mut(),
-        c"trim".as_ptr().cast_mut(),
-        c"gutters".as_ptr().cast_mut(),
-        c"fascia".as_ptr().cast_mut(),
-        c"skylights".as_ptr().cast_mut(),
-        c"dormers".as_ptr().cast_mut(),
-        c"chimneys".as_ptr().cast_mut(),
-        c"ceiling-framing".as_ptr().cast_mut(),
-        c"roof-framing".as_ptr().cast_mut(),
-        c"wall-framing".as_ptr().cast_mut(),
-        c"floor-framing".as_ptr().cast_mut(),
-        c"corner-trim".as_ptr().cast_mut(),
-        c"ceiling-planes".as_ptr().cast_mut(),
-        c"slabs".as_ptr().cast_mut(),
-        c"wall-regions".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 33]>() / size_of::<*mut i8>()) as i32)) {
-            if strcmp(layer, NAMES[i as usize]) == 0 {
-                return true;
-            }
-            i += 1;
-        }
-    }
-    return false;
+fn shell_layer(layer: &CStr) -> bool {
+    matches!(
+        layer.to_bytes(),
+        b"walls"
+            | b"floors"
+            | b"ceilings"
+            | b"roof"
+            | b"roofs"
+            | b"foundation"
+            | b"foundations"
+            | b"framing"
+            | b"doors"
+            | b"windows"
+            | b"stairs"
+            | b"railings"
+            | b"decks"
+            | b"porches"
+            | b"columns"
+            | b"beams"
+            | b"structure"
+            | b"soffits"
+            | b"moldings"
+            | b"trim"
+            | b"gutters"
+            | b"fascia"
+            | b"skylights"
+            | b"dormers"
+            | b"chimneys"
+            | b"ceiling-framing"
+            | b"roof-framing"
+            | b"wall-framing"
+            | b"floor-framing"
+            | b"corner-trim"
+            | b"ceiling-planes"
+            | b"slabs"
+            | b"wall-regions"
+    )
 }
 
-unsafe fn hash_text(h: u32, s: *mut i8) -> u32 {
-    let bytes = unsafe { std::ffi::CStr::from_ptr(s) }.to_bytes();
-    bytes
+fn edge_group(layer: &CStr, level: &CStr) -> u32 {
+    layer
+        .to_bytes_with_nul()
         .iter()
-        .fold(h, |h, &byte| (h ^ u32::from(byte)).wrapping_mul(16777619))
-}
-
-unsafe fn edge_layer(d: *mut Display, ref_: *mut FinishRef) {
-    let owner: *mut Json = if !ref_.is_null() {
-        (*ref_).owner
-    } else {
-        null_mut::<Json>()
-    };
-    let level: *mut Json = if !ref_.is_null() {
-        (*ref_).level
-    } else {
-        null_mut::<Json>()
-    };
-    let mut special: *mut i8 = null_mut::<i8>();
-    if !ref_.is_null() {
-        if strcmp(
-            &raw mut (*ref_).slot as *mut i8,
-            c"ceiling".as_ptr().cast_mut(),
-        ) == 0
-        {
-            special = c"ceilings".as_ptr().cast_mut();
-        } else if strcmp(
-            &raw mut (*ref_).slot as *mut i8,
-            c"floor".as_ptr().cast_mut(),
-        ) == 0
-            || strcmp(
-                &raw mut (*ref_).slot as *mut i8,
-                c"structure".as_ptr().cast_mut(),
-            ) == 0
-        {
-            special = c"floors".as_ptr().cast_mut();
-        } else if strcmp(
-            &raw mut (*ref_).slot as *mut i8,
-            c"ground".as_ptr().cast_mut(),
-        ) == 0
-        {
-            special = c"ground".as_ptr().cast_mut();
-        }
-    }
-    if ((*d).cached as i32) != 0
-        && owner == (*d).edge_owner
-        && level == (*d).edge_level
-        && special == (*d).special
-    {
-        return;
-    }
-    (*d).cached = true;
-    (*d).edge_owner = owner;
-    (*d).edge_level = level;
-    (*d).special = special;
-    let layer: *mut i8 = if !special.is_null() {
-        special
-    } else {
-        (if !owner.is_null() {
-            object_layer(plan(), owner, default_layer(owner))
-        } else {
-            c"".as_ptr().cast_mut()
+        .chain(level.to_bytes())
+        .fold(2166136261, |hash, &b| {
+            (hash ^ u32::from(b)).wrapping_mul(16777619)
         })
-    };
-    (*d).shell = shell_layer(layer);
-    (*d).skip = strcmp(layer, c"terrain".as_ptr().cast_mut()) == 0
-        || strcmp(layer, c"ground".as_ptr().cast_mut()) == 0
-        || strcmp(layer, c"site-ground".as_ptr().cast_mut()) == 0
-        || strcmp(layer, c"water".as_ptr().cast_mut()) == 0;
-    (*d).group = hash_text(
-        hash_text(2166136261u32, layer).wrapping_mul(16777619),
-        if !level.is_null() {
-            id(level)
-        } else {
-            text(owner, c"levelId".as_ptr().cast_mut())
-        },
-    );
 }
 
-unsafe fn record_features(d: *mut Display, o: *mut Json) {
-    let mesh: *mut FeatureMesh = &raw mut (*d).features;
-    if (*mesh).n == 0 {
-        return;
+fn special_layer(slot: &CStr) -> Option<&'static CStr> {
+    match slot.to_bytes() {
+        b"ceiling" => Some(c"ceilings"),
+        b"floor" | b"structure" => Some(c"floors"),
+        b"ground" => Some(c"ground"),
+        _ => None,
     }
-    let style: DrawingEdges = drawing_edges(app().mode.get(), o);
-    let hand: bool = style.hand;
-    let mut n: i32 = 0;
-    let mut pen: EdgeSketch = EdgeSketch {
-        extend: num(o, c"hdExtend".as_ptr().cast_mut()),
-        amplitude: num(o, c"hdAmplitude".as_ptr().cast_mut()),
-        frequency: num(o, c"hdFrequency".as_ptr().cast_mut()),
-        seed: (*mesh).hash,
-        draw: Some(draw_edge),
-        context: &raw mut n as *mut c_void,
+}
+
+/// # Safety
+/// The current scene keeps the finish's owner, level and layer alive.
+unsafe fn edge_layer(d: &mut Display, finish: Option<&FinishRef>) {
+    let key = EdgeSource {
+        owner: finish.map_or(null_mut(), |r| r.owner),
+        level: finish.map_or(null_mut(), |r| r.level),
+        special: finish.and_then(|r| special_layer(fixed_cstr(&r.slot))),
     };
-    app().feature_list.set(glGenLists(1));
-    if app().feature_list.get() == 0 {
-        feature_edges(mesh, None, null_mut::<c_void>());
+    if d.edge_source == Some(key) {
         return;
     }
-    glNewList(app().feature_list.get(), 4864u32);
-    glPushAttrib(1048575u32);
-    glDisable(2896u32);
-    glDisable(3553u32);
-    glDisable(3008u32);
-    glEnable(3042u32);
-    glBlendFunc(770u32, 771u32);
-    glDepthFunc(515u32);
-    glDepthMask(0u8);
-    glDepthRange(
-        0.0f64,
-        1.0f64
-            - (if (hand as i32) != 0 {
-                8e-05f64
-            } else {
-                2.5e-05f64
-            }),
+    d.edge_source = Some(key);
+    let layer = if let Some(layer) = key.special {
+        layer
+    } else if key.owner.is_null() {
+        c""
+    } else {
+        // SAFETY: object_layer returns a terminated name borrowed from
+        // the current plan, owner, or the static fallback table.
+        unsafe { CStr::from_ptr(object_layer(plan(), key.owner, default_layer(key.owner))) }
+    };
+    let level = if key.level.is_null() {
+        unsafe { PlanRef::from_raw(key.owner) }.text(c"levelId")
+    } else {
+        unsafe { PlanRef::from_raw(key.level) }.id()
+    };
+    d.shell = shell_layer(layer);
+    d.skip = matches!(
+        layer.to_bytes(),
+        b"terrain" | b"ground" | b"site-ground" | b"water"
     );
-    let ink: u32 = style.ink;
-    glColor4ub(
-        (ink >> 16) as u8,
-        (ink >> 8) as u8,
-        ink as u8,
-        (255.0f64 * style.alpha) as u8,
-    );
+    d.group = edge_group(layer, level);
+}
+
+fn record_features(frame: &gl::Frame, mesh: DrawingMesh, options: PlanRef<'_>) {
+    if mesh.len() == 0 {
+        return;
+    }
+    let style = edge_style(app().mode.get(), options);
+    let pen = style.hand.then(|| SketchStyle {
+        extend: options.num(c"hdExtend"),
+        amplitude: options.num(c"hdAmplitude"),
+        frequency: options.num(c"hdFrequency"),
+    });
+    let list = glGenLists(1);
+    app().feature_list.set(list);
+    if list == 0 {
+        return;
+    }
+    let _recording = Recording::begin(frame, list, 1048575);
+    glDisable(2896);
+    glDisable(3553);
+    glDisable(3008);
+    glEnable(3042);
+    glBlendFunc(770, 771);
+    glDepthFunc(515);
+    glDepthMask(0);
+    glDepthRange(0., 1. - if style.hand { 8e-5 } else { 2.5e-5 });
+    let [b, g, r, _] = style.ink.to_le_bytes();
+    glColor4ub(r, g, b, (255. * style.alpha) as u8);
     glLineWidth(style.width as f32);
-    glBegin(1u32);
-    if hand {
-        feature_edges(mesh, Some(sketch_edge), &raw mut pen as *mut c_void);
+    let mut emitted = 0;
+    glBegin(1);
+    let limited = mesh.draw(pen, |a, b| {
+        if emitted >= 1_000_000 {
+            app().feature_limited.set(true);
+            return;
+        }
+        emitted += 1;
+        draw_edge(a, b);
+    });
+    glEnd();
+    if limited {
+        app().feature_limited.set(true);
+    }
+}
+
+fn ghost_edges(mesh: DrawingMesh) {
+    if mesh.len() == 0 {
+        return;
+    }
+    glDisable(2896);
+    glDisable(3553);
+    glDisable(3008);
+    glDepthMask(0);
+    glEnable(3042);
+    glBlendFunc(770, 771);
+    glLineWidth(1.);
+    glColor4ub(111, 122, 135, 102);
+    glBegin(1);
+    mesh.draw(None, draw_edge);
+    glEnd();
+}
+
+fn record_outline(frame: &gl::Frame, selection: Outline, ink: u32) {
+    if selection.edges.len() == 0 {
+        return;
+    }
+    let list = glGenLists(1);
+    app().outline_list.set(list);
+    if list == 0 {
+        return;
+    }
+    let _recording = Recording::begin(frame, list, 1048575);
+    glDisable(2896);
+    glDisable(2929);
+    glDisable(3553);
+    glEnable(3042);
+    glBlendFunc(770, 771);
+    glLineWidth(1.5);
+    let [r, g, b, _] = ink.to_le_bytes();
+    let corners = selection.corners();
+    glColor4ub(r, g, b, 235);
+    glBegin(1);
+    selection.edges.draw(None, draw_edge);
+    glColor4ub(r, g, b, 140);
+    for (i, &corner) in corners.iter().enumerate() {
+        for bit in [1, 2, 4] {
+            if i & bit != 0 {
+                draw_edge(corner, corners[i ^ bit]);
+            }
+        }
+    }
+    glEnd();
+}
+
+fn special_look(code: u32, slot: &CStr) -> Option<Look> {
+    if code & 0x0800_0000 != 0 {
+        Some(Look::Border)
+    } else if code & 0x1000_0000 != 0 {
+        Some(Look::Pipe)
+    } else if slot == c"ground" {
+        Some(Look::Ground)
     } else {
-        feature_edges(mesh, Some(draw_edge), &raw mut n as *mut c_void);
+        None
     }
-    glEnd();
-    glPopAttrib();
-    glEndList();
-    {
-        let place = app().feature_limited.as_ptr();
-        *place = ((*place as i32) | ((*mesh).limited as i32)) != 0;
-        *place
+}
+
+/// # Safety
+/// Finish records reference the current plan and frozen library. The
+/// traversal keeps them valid until the callback returns.
+unsafe fn xray_look(d: &mut Display, finish: Option<&FinishRef>, code: u32) -> Look {
+    let slot = finish.map_or(c"", |r| fixed_cstr(&r.slot));
+    if let Some(look) = special_look(code, slot) {
+        return look;
+    }
+    let Some(owner) = finish.map(|r| r.owner).filter(|p| !p.is_null()) else {
+        return Look::Ghost;
     };
-}
-
-unsafe fn ghost_edges(d: *mut Display) {
-    if (*d).edges.n == 0 {
-        return;
+    if owner == d.last_owner {
+        return d.last_look;
     }
-    glDisable(2896u32);
-    glDisable(3553u32);
-    glDisable(3008u32);
-    glDepthMask(0u8);
-    glEnable(3042u32);
-    glBlendFunc(770u32, 771u32);
-    glLineWidth(1.0f32);
-    glColor4ub(111u8, 122u8, 135u8, 102u8);
-    glBegin(1u32);
-    feature_edges(&raw mut (*d).edges, Some(draw_edge), null_mut::<c_void>());
-    glEnd();
-}
-
-unsafe fn record_outline(d: *mut Display) {
-    if (*d).edges.n == 0 {
-        return;
-    }
-    app().outline_list.set(glGenLists(1));
-    if app().outline_list.get() != 0 {
-        glNewList(app().outline_list.get(), 4864u32);
-        glPushAttrib(1048575u32);
-        glDisable(2896u32);
-        glDisable(2929u32);
-        glDisable(3553u32);
-        glEnable(3042u32);
-        glBlendFunc(770u32, 771u32);
-        glLineWidth(1.5f32);
-        let ink: u32 = drawing_colors(app().prefs.get()).line;
-        glColor4ub(
-            ((ink as u64) & 255u64) as u8,
-            (((((ink as u16) as i32) >> 8) as u64) & 255u64) as u8,
-            (((ink >> 16) as u64) & 255u64) as u8,
-            235u8,
-        );
-        glBegin(1u32);
-        feature_edges(&raw mut (*d).edges, Some(draw_edge), null_mut::<c_void>());
-        glColor4ub(
-            ((ink as u64) & 255u64) as u8,
-            (((((ink as u16) as i32) >> 8) as u64) & 255u64) as u8,
-            (((ink >> 16) as u64) & 255u64) as u8,
-            140u8,
-        );
-        let mut box_: [V3; 8] = [V3::default(); 8];
+    d.last_owner = owner;
+    d.last_look = Look::Ghost;
+    let object = unsafe { PlanRef::from_raw(owner) };
+    if !object.field(c"catalogId").is_null() {
+        let library = unsafe { PlanRef::from_raw(scene_library().data) };
+        let item = catalog_definition(library, object);
+        if !item.field(c"mep").is_null() {
+            d.last_look = Look::Solid;
+        } else if !item.field(c"fixtureProfile").is_null()
+            || !item.field(c"gasProfile").is_null()
+            || !unsafe { cabinet_type(owner) }.is_null()
         {
-            let mut i: i32 = 0;
-            while i < 8 {
-                {
-                    box_[i as usize] = V3 {
-                        x: if (i & 1) != 0 {
-                            ((*d).bounds.hi.x + 0.5f64)
-                        } else {
-                            ((*d).bounds.lo.x - 0.5f64)
-                        },
-                        y: if (i & 2) != 0 {
-                            ((*d).high + 0.5f64)
-                        } else {
-                            ((*d).low - 0.5f64)
-                        },
-                        z: if (i & 4) != 0 {
-                            ((*d).bounds.hi.y + 0.5f64)
-                        } else {
-                            ((*d).bounds.lo.y - 0.5f64)
-                        },
-                    };
-                    {
-                        let mut bit: i32 = 1;
-                        while bit <= 4 {
-                            if (i & bit) != 0 {
-                                let j: V3 = box_[(i ^ bit) as usize];
-                                glVertex3d(
-                                    box_[i as usize].x,
-                                    box_[i as usize].y,
-                                    box_[i as usize].z,
-                                );
-                                glVertex3d(j.x, j.y, j.z);
-                            }
-                            bit *= 2;
-                        }
-                    }
-                }
-                i += 1;
+            // SAFETY: mep_ports returns a new object with unique ownership.
+            let ports = unsafe { json::Owned::take_root(mep_ports(plan(), owner)) };
+            if ports.is_some_and(|p| p.view().count() > 0) {
+                d.last_look = Look::Fixture;
             }
         }
-        glEnd();
-        glPopAttrib();
-        glEndList();
-    } else {
-        feature_edges(&raw mut (*d).edges, None, null_mut::<c_void>());
     }
+    d.last_look
 }
 
-unsafe fn xray_look(d: *mut Display, ref_: *mut FinishRef, code: u32) -> i32 {
-    if (code & 134217728u32) != 0 {
-        return BORDER_LOOK;
+fn is_glass(slot: &CStr, material: Option<&MaterialMap>) -> bool {
+    slot == c"glass" || material.is_some_and(|m| m.transmission > 0.3 || m.opacity < 0.65)
+}
+
+fn maps_visible(mode: i32) -> bool {
+    !matches!(mode, CLAY | LINE_MODE | R_GLASS | R_TECH | R_HAND)
+}
+
+impl Display {
+    fn surface_color(
+        &self,
+        mode: i32,
+        batch: Batch,
+        rgb: u32,
+        map: Option<&MaterialMap>,
+        glass: bool,
+        ground: bool,
+        glowing: bool,
+    ) -> u32 {
+        match batch.look {
+            Look::Ghost => 12896978,
+            Look::Fixture => 16053751,
+            Look::Ground => 14935777,
+            Look::Border => (rgb & 16711422) >> 1,
+            Look::Pipe => rgb,
+            Look::Solid => match mode {
+                CLAY if batch.transparent => 15134451,
+                R_TECH if batch.transparent => 14543090,
+                CLAY if !self.tinted => self.clay,
+                R_HAND => 16645110,
+                LINE_MODE | R_TECH if glass => 10467017,
+                LINE_MODE | R_TECH if glowing => 16774876,
+                LINE_MODE | R_TECH if ground => 15987437,
+                R_GLASS if batch.transparent => self.glass,
+                R_GLASS => ((self.glass & 16579836) >> 2) + 12566463,
+                _ if map.is_some_and(|m| m.texture != 0) => 16777215,
+                _ => rgb,
+            },
+        }
     }
-    if (code & 268435456u32) != 0 {
-        return PIPE_LOOK;
+
+    fn opacity(&self, mode: i32, batch: Batch, map: Option<&MaterialMap>) -> f64 {
+        match batch.look {
+            Look::Ghost => 0.13,
+            Look::Fixture => 0.42,
+            Look::Solid if mode == R_GLASS => {
+                if batch.transparent {
+                    self.glass_opacity
+                } else {
+                    1.
+                }
+            }
+            Look::Solid if batch.transparent && map.is_none() => 0.3,
+            Look::Solid if !self.opaque => {
+                map.map_or(1., |m| m.opacity * (1. - m.transmission * 0.7))
+            }
+            _ => 1.,
+        }
     }
-    if !ref_.is_null()
-        && strcmp(
-            &raw mut (*ref_).slot as *mut i8,
-            c"ground".as_ptr().cast_mut(),
-        ) == 0
-    {
-        return GROUND_LOOK;
+
+    fn end_batch(&mut self) {
+        if self.batch.take().is_some() {
+            glEnd();
+        }
     }
-    let owner: *mut Json = if !ref_.is_null() {
-        (*ref_).owner
-    } else {
-        null_mut::<Json>()
-    };
-    if owner.is_null() {
-        return GHOST_LOOK;
-    }
-    if owner != (*d).last_owner {
-        (*d).last_owner = owner;
-        (*d).last_look = GHOST_LOOK;
-        if !get(owner, c"catalogId".as_ptr().cast_mut()).is_null() {
-            let it: *mut Json = definition(scene_library(), owner);
-            if !get(it, c"mep".as_ptr().cast_mut()).is_null() {
-                (*d).last_look = SOLID_LOOK;
-            } else if !get(it, c"fixtureProfile".as_ptr().cast_mut()).is_null()
-                || !get(it, c"gasProfile".as_ptr().cast_mut()).is_null()
-                || !cabinet_type(owner).is_null()
+
+    /// # Safety
+    /// The book belongs to the active scene. Its definitions and their
+    /// source plan are live for the duration of texture preparation.
+    unsafe fn begin_batch(&mut self, book: &mut SceneBook, batch: Batch) {
+        if self.batch == Some(batch) {
+            return;
+        }
+        self.end_batch();
+        if batch.look == Look::Solid {
+            if self.ghost.is_some() {
+                glEnable(2896);
+                glDisable(2884);
+                glDepthMask(1);
+            }
+            let i = batch.index;
+            if book.table().map(i).is_some_and(|m| !m.prepared)
+                && app().list.get() != 0
+                && unsafe { book.prepare(i, plan(), 256, false) }
             {
-                let ports: *mut Json = mep_ports(plan(), owner);
-                if count(ports) != 0 {
-                    (*d).last_look = FIXTURE_LOOK;
-                }
-                drop(ports);
+                book.set_texture(i, gl::new_texture());
             }
+            bind_surface(book.table().map(i), self.opaque, batch.transparent);
+        } else {
+            bind_xray(batch.look);
         }
+        self.batch = Some(batch);
+        glBegin(4);
     }
-    return (*d).last_look;
-}
-
-unsafe fn bind_xray(d: *mut Display, look: i32) {
-    if (*d).begun {
-        glEnd();
-    }
-    glDisable(2896u32);
-    glDisable(3553u32);
-    glDisable(3008u32);
-    if look == BORDER_LOOK {
-        glEnable(2884u32);
-        glCullFace(1028u32);
-    } else {
-        glDisable(2884u32);
-    }
-    if look == GHOST_LOOK || look == FIXTURE_LOOK {
-        glDepthMask(0u8);
-        glEnable(3042u32);
-        glBlendFunc(770u32, 771u32);
-    } else {
-        glDepthMask(1u8);
-        glDisable(3042u32);
-    }
-    (*d).active = (-1i32) - look;
-    (*d).begun = true;
-    glBegin(4u32);
 }
 
 /* Translucent panes must be composited after the opaque surfaces and sky.
@@ -670,7 +652,7 @@ fn save_pane(
     true
 }
 
-fn record_panes(panes: &[Pane]) {
+fn record_panes(frame: &gl::Frame, panes: &[Pane]) {
     if panes.is_empty() {
         return;
     }
@@ -679,8 +661,7 @@ fn record_panes(panes: &[Pane]) {
     if list == 0 {
         return;
     }
-    glNewList(list, 4864);
-    glPushAttrib(1048575);
+    let _recording = Recording::begin(frame, list, 1048575);
     glDisable(2896);
     glDisable(3553);
     glDisable(3008);
@@ -696,210 +677,129 @@ fn record_panes(panes: &[Pane]) {
         }
     }
     glEnd();
-    glPopAttrib();
-    glEndList();
 }
 
-unsafe extern "C" fn triangle(arg: *mut c_void, a: V3, b: V3, c: V3, mut rgb: u32) {
-    let d: *mut Display = arg as *mut Display;
-    let code: u32 = rgb;
-    let mut ref_: *mut FinishRef = null_mut::<FinishRef>();
-    let mut index: i32 = -1i32;
-    let mut active: bool = ((*d).outline as i32) != 0 && (member_selected(d) as i32) != 0;
-    if (rgb & 536870912u32) != 0 {
-        section_vertex(a);
-        section_vertex(b);
-        section_vertex(c);
-        rgb = 3749427u32;
-    }
-    if ((rgb & 1073741824u32) != 0 && ((rgb & 16777215u32) as i32) < (*d).book.count) {
-        ref_ = (*d).book.refs.offset(((rgb & 16777215u32) as i32) as isize);
-        if ((*d).outline as i32) != 0 && (selected((*ref_).owner) as i32) != 0 {
-            active = true;
-        }
-        rgb = (*ref_).rgb;
-        if app().mode.get() != CLAY
-            && app().mode.get() != LINE_MODE
-            && app().mode.get() != R_GLASS
-            && app().mode.get() != R_TECH
-            && app().mode.get() != R_HAND
-        {
-            index = (*ref_).map;
-        }
-    }
-    let look: i32 = if !(*d).ghost.is_null() {
-        xray_look(d, ref_, code)
-    } else {
-        SOLID_LOOK
+/// # Safety
+/// build_view calls this synchronously, between edits to the scene book.
+/// The drawing member, if present, is borrowed for this triangle only.
+unsafe extern "C" fn triangle(arg: *mut c_void, a: V3, b: V3, c: V3, code: u32) {
+    // SAFETY: TriangleSink and the book are separate locals kept alive by
+    // the caller. Neither is borrowed elsewhere during this invocation.
+    let sink = unsafe { &mut *arg.cast::<TriangleSink>() };
+    let Some(book) = (unsafe { SceneBook::borrow(sink.book) }) else {
+        return;
     };
-    if look != 0 {
-        index = (-1i32) - look;
+    let d = &mut sink.display;
+    let points = [a, b, c];
+    let mode = app().mode.get();
+    let mut rgb = code;
+    if code & 0x2000_0000 != 0 {
+        // SAFETY: the active frame pins the section camera and its lens.
+        for p in points {
+            unsafe {
+                section_vertex(p);
+            }
+        }
+        rgb = 3749427;
     }
-    let map: *mut MaterialMap = (if index >= 0 {
-        (*d).book.maps.offset(index as isize)
-    } else {
-        null_mut::<MaterialMap>()
-    });
-    if mirror_surface(map) {
-        mirror_face(a, b, c);
+    let table = book.table();
+    let finish = table.finish(rgb);
+    let active = d.outline
+        && (finish.is_some_and(|r| selected(r.owner))
+            || unsafe { member_selected((*sink.member).as_ref(), d.proxy.as_ref()) });
+    if let Some(r) = finish {
+        rgb = r.rgb;
     }
-    let original: *mut MaterialMap = (if !ref_.is_null() && (*ref_).map >= 0 {
-        (*d).book.maps.offset((*ref_).map as isize)
+    let look = if d.ghost.is_some() {
+        unsafe { xray_look(d, finish, code) }
     } else {
-        null_mut::<MaterialMap>()
-    });
-    let glass: bool = ((!ref_.is_null()
-        && strcmp(
-            &raw mut (*ref_).slot as *mut i8,
-            c"glass".as_ptr().cast_mut(),
-        ) == 0)
-        || (!original.is_null()
-            && ((*original).transmission > 0.3f64 || (*original).opacity < 0.65f64)));
-    if (*d).lines {
-        edge_layer(d, ref_);
-        if !(*d).skip && !glass {
-            edge_triangle(&raw mut (*d).features, a, b, c, (*d).group);
+        Look::Solid
+    };
+    let original = finish.and_then(|r| table.map(r.map));
+    let index = if look == Look::Solid && maps_visible(mode) && original.is_some() {
+        finish.map_or(-1, |r| r.map)
+    } else {
+        -1
+    };
+    if let Some(map) = table.map(index) {
+        // SAFETY: the scene holds the material definition through this draw.
+        if reflective(map, unsafe { PlanRef::from_raw(map.def) }) {
+            mirror_face(a, b, c);
         }
     }
-    let transparent: bool = (if app().mode.get() == R_GLASS {
-        ((((*d).shell as i32) != 0 || (glass as i32) != 0) as i32)
-    } else {
-        ((look == 0 && !(*d).opaque && (glass as i32) != 0) as i32)
-    }) != 0;
-    if (active as i32) != 0 && look != BORDER_LOOK {
-        collect_edges(d, a, b, c);
+    let slot = finish.map_or(c"", |r| fixed_cstr(&r.slot));
+    let glass = is_glass(slot, original);
+    if d.lines {
+        unsafe {
+            edge_layer(d, finish);
+        }
+        if !d.skip && !glass {
+            d.features.add(points, d.group);
+        }
     }
-    if (transparent as i32) != 0
-        && (*d).ghost.is_null()
+    let transparent = if mode == R_GLASS {
+        d.shell || glass
+    } else {
+        look == Look::Solid && !d.opaque && glass
+    };
+    if active && look != Look::Border {
+        d.selection.add(points);
+    }
+    if transparent
+        && d.ghost.is_none()
         && save_pane(
-            &mut (*d).panes,
-            [a, b, c],
+            &mut d.panes,
+            points,
             rgb,
-            original.as_ref(),
-            (*d).glass,
-            (*d).glass_opacity,
+            original,
+            d.glass,
+            d.glass_opacity,
         )
     {
         return;
     }
-    if !(*d).begun || index != (*d).active || ((*d).transparent as i32) != (transparent as i32) {
-        (*d).transparent = transparent;
-        if look != 0 {
-            bind_xray(d, look);
-        } else {
-            if !(*d).ghost.is_null() {
-                if (*d).begun {
-                    glEnd();
-                }
-                (*d).begun = false;
-                glEnable(2896u32);
-                glDisable(2884u32);
-                glDepthMask(1u8);
+    let ground = slot == c"ground";
+    let glowing = original.is_some_and(|m| m.glow > 0.);
+    if look == Look::Ghost {
+        if let Some(ghost) = d.ghost.as_mut().filter(|g| g.len() < OUTLINE_LIMIT) {
+            if finish.is_none_or(|r| {
+                unsafe { PlanRef::from_raw(r.owner) }
+                    .field(c"catalogId")
+                    .is_null()
+            }) {
+                ghost.add(points, 0);
             }
-            bind_surface(d, index, map);
         }
     }
-    let normal: V3 = normalized(normal3(
-        plus(b, times(a, -1i32 as f64)),
-        plus(c, times(a, -1i32 as f64)),
-    ));
-    if look == GHOST_LOOK
-        && (*(*d).ghost).edges.n < 43690
-        && (ref_.is_null() || get((*ref_).owner, c"catalogId".as_ptr().cast_mut()).is_null())
-    {
-        collect_edges((*d).ghost, a, b, c);
+    if matches!(look, Look::Pipe | Look::Border) {
+        if let Some(finish) = finish {
+            let info = unsafe { PlanRef::from_raw(run_info(finish.owner)) };
+            rgb = parse_color(info.text(c"color").to_bytes(), true).unwrap_or(rgb);
+        }
     }
-    glNormal3d(normal.x, normal.y, normal.z);
-    if look == GHOST_LOOK {
-        rgb = 12896978u32;
-    } else if look == FIXTURE_LOOK {
-        rgb = 16053751u32;
-    } else if look == GROUND_LOOK {
-        rgb = 14935777u32;
-    } else if look == PIPE_LOOK || look == BORDER_LOOK {
-        if !ref_.is_null() {
-            rgb = color(
-                text(run_info((*ref_).owner), c"color".as_ptr().cast_mut()),
-                rgb,
-            );
-        }
-        if look == BORDER_LOOK {
-            rgb = (rgb & 16711422u32) >> 1;
-        }
-    } else if (transparent as i32) != 0 && app().mode.get() == CLAY {
-        rgb = 15134451u32;
-    } else if (transparent as i32) != 0 && app().mode.get() == R_TECH {
-        rgb = 14543090u32;
-    } else if app().mode.get() == CLAY {
-        rgb = if ((*d).tinted as i32) != 0 {
-            rgb
-        } else {
-            (*d).clay
-        };
-    } else if app().mode.get() == R_HAND {
-        rgb = 16645110u32;
-    } else if app().mode.get() == LINE_MODE || app().mode.get() == R_TECH {
-        if glass {
-            rgb = 10467017u32;
-        } else if !original.is_null() && (*original).glow > 0.0f64 {
-            rgb = 16774876u32;
-        } else if !ref_.is_null()
-            && strcmp(
-                &raw mut (*ref_).slot as *mut i8,
-                c"ground".as_ptr().cast_mut(),
-            ) == 0
-        {
-            rgb = 15987437u32;
-        }
-    } else if app().mode.get() == R_GLASS {
-        rgb = if (transparent as i32) != 0 {
-            (*d).glass
-        } else {
-            ((((*d).glass & 16579836u32) >> 2) + 12566463u32)
-        };
-    } else if !map.is_null() && (*map).texture != 0 {
-        rgb = 16777215u32;
-    }
-    let opacity: f64 = if look == GHOST_LOOK {
-        0.13f64
-    } else {
-        (if look == FIXTURE_LOOK {
-            0.42f64
-        } else {
-            (if look != 0 {
-                1.0f64
-            } else {
-                (if app().mode.get() == R_GLASS {
-                    (if (transparent as i32) != 0 {
-                        (*d).glass_opacity
-                    } else {
-                        1.0f64
-                    })
-                } else {
-                    (if (transparent as i32) != 0 && map.is_null() {
-                        0.3f64
-                    } else {
-                        (if !map.is_null() && !(*d).opaque {
-                            ((*map).opacity * (1.0f64 - (*map).transmission * 0.7f64))
-                        } else {
-                            1.0f64
-                        })
-                    })
-                })
-            })
-        })
+    // Finish the read phase before preparing the map. Reacquire the
+    // material afterwards so no borrow spans a possible allocation.
+    let batch = Batch {
+        look,
+        index,
+        transparent,
     };
+    unsafe {
+        d.begin_batch(book, batch);
+    }
+    let map = book.table().map(index);
+    let normal = normalized(normal3(plus(b, times(a, -1.)), plus(c, times(a, -1.))));
+    glNormal3d(normal.x, normal.y, normal.z);
+    let rgb = d.surface_color(mode, batch, rgb, map, glass, ground, glowing);
+    let alpha = d.opacity(mode, batch, map);
     glColor4ub(
         (rgb >> 16) as u8,
         (rgb >> 8) as u8,
         rgb as u8,
-        clamp(round(255.0f64 * opacity), 0.0f64, 255.0f64) as u8,
+        clamp(round(255. * alpha), 0., 255.) as u8,
     );
-    let vertices = [a, b, c];
-    // SAFETY: a non-null map belongs to the scene's live material book.
-    let material = unsafe { map.as_ref() };
-    for vertex in vertices {
-        draw_vertex(material, vertex, normal, &vertices);
+    for vertex in points {
+        draw_vertex(map, vertex, normal, &points);
     }
 }
 
@@ -914,16 +814,9 @@ pub unsafe extern "C" fn clear_camera() {
 
 #[no_mangle]
 pub unsafe extern "C" fn orthographic_view() -> bool {
-    return app().view.get() == ISO_VIEW
-        || app().view.get() == FRONT_VIEW
-        || app().view.get() == SIDE_VIEW
-        || ((app().view.get() == FRAME_VIEW || app().view.get() == FLOOR_VIEW)
-            && (is(
-                app().lens.get(),
-                c"kind".as_ptr().cast_mut(),
-                c"orthographic".as_ptr().cast_mut(),
-            ) as i32)
-                != 0);
+    orthographic(app().view.get(), unsafe {
+        PlanRef::from_raw(app().lens.get())
+    })
 }
 
 #[no_mangle]
@@ -938,157 +831,149 @@ pub unsafe extern "C" fn current_camera() -> *mut Json {
     });
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct MeasureView {
-    pub house: ViewBox,
-    pub contents: ViewBox,
-    pub current: *mut ViewBox,
+#[derive(Default, Clone, Copy)]
+enum ViewPart {
+    #[default]
+    House,
+    Contents,
+    Ignore,
 }
-#[repr(C)]
+
+#[derive(Default)]
+struct MeasureView {
+    house: ViewBox,
+    contents: ViewBox,
+    current: ViewPart,
+}
+
+impl MeasureView {
+    fn part(&mut self, owner: PlanRef<'_>, layer: &CStr) {
+        let layer = layer.to_bytes();
+        self.house.has_frame |= matches!(layer, b"framing" | b"roof-framing");
+        self.current = match layer {
+            b"site" | b"terrain" | b"ground" => ViewPart::Ignore,
+            b"windows" | b"doors" => ViewPart::Contents,
+            _ if !owner.field(c"catalogId").is_null() => ViewPart::Contents,
+            _ => ViewPart::House,
+        };
+    }
+
+    fn triangle(&mut self, vertices: [V3; 3]) {
+        let bounds = match self.current {
+            ViewPart::House => &mut self.house,
+            ViewPart::Contents if !self.house.valid => &mut self.contents,
+            _ => return,
+        };
+        for p in vertices {
+            view_vertex(bounds, p);
+        }
+    }
+
+    fn finish(mut self, plan: PlanRef<'_>) -> ViewBox {
+        if self.house.valid {
+            return self.house;
+        }
+        if self.contents.valid {
+            return self.contents;
+        }
+        let levels = plan.field(c"levels");
+        for wall in plan.field(c"walls").children() {
+            let level = levels.find_id(wall.text(c"levelId"));
+            let y = level.num(c"elevation");
+            let a = wall.point(c"a");
+            let b = wall.point(c"b");
+            view_vertex(&mut self.house, V3 { x: a.x, y, z: a.y });
+            view_vertex(
+                &mut self.house,
+                V3 {
+                    x: b.x,
+                    y: y + wall.number(c"height", level.number(c"height", 96.)),
+                    z: b.y,
+                },
+            );
+        }
+        self.house
+    }
+}
+
 #[derive(Copy, Clone)]
 struct Overview {
-    pub target: V3,
-    pub distance: f64,
-    pub yaw: f64,
-    pub pitch: f64,
+    target: V3,
+    distance: f64,
+    yaw: f64,
+    pitch: f64,
 }
-unsafe fn view_vertex(box_: *mut ViewBox, a: V3) {
-    if (!(fpclassify(2, 1, -1i32, -2i32, 0, a.x as f64) <= 0)
-        || !(fpclassify(2, 1, -1i32, -2i32, 0, a.y as f64) <= 0)
-        || !(fpclassify(2, 1, -1i32, -2i32, 0, a.z as f64) <= 0))
-    {
+
+fn view_vertex(bounds: &mut ViewBox, p: V3) {
+    if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
         return;
     }
-    if !(*box_).valid {
-        (*box_).lo = {
-            let value = a;
-            (*box_).hi = value;
-            value
-        };
-        (*box_).valid = true;
+    if !bounds.valid {
+        bounds.lo = p;
+        bounds.hi = p;
+        bounds.valid = true;
     } else {
-        (*box_).lo = V3 {
-            x: fmin((*box_).lo.x, a.x),
-            y: fmin((*box_).lo.y, a.y),
-            z: fmin((*box_).lo.z, a.z),
+        bounds.lo = V3 {
+            x: fmin(bounds.lo.x, p.x),
+            y: fmin(bounds.lo.y, p.y),
+            z: fmin(bounds.lo.z, p.z),
         };
-        (*box_).hi = V3 {
-            x: fmax((*box_).hi.x, a.x),
-            y: fmax((*box_).hi.y, a.y),
-            z: fmax((*box_).hi.z, a.z),
+        bounds.hi = V3 {
+            x: fmax(bounds.hi.x, p.x),
+            y: fmax(bounds.hi.y, p.y),
+            z: fmax(bounds.hi.z, p.z),
         };
     }
 }
 
 unsafe extern "C" fn measure_part(
     ctx: *mut c_void,
-    level: *mut Json,
+    _level: *mut Json,
     owner: *mut Json,
     layer: *mut i8,
 ) {
-    level;
-    let m: *mut MeasureView = ctx as *mut MeasureView;
-    if strcmp(layer, c"framing".as_ptr().cast_mut()) == 0
-        || strcmp(layer, c"roof-framing".as_ptr().cast_mut()) == 0
-    {
-        (*m).house.has_frame = true;
+    // SAFETY: scene_build supplies a live accumulator, an optional owner,
+    // and a terminated layer name for the duration of this callback.
+    if layer.is_null() {
+        return;
     }
-    if strcmp(layer, c"site".as_ptr().cast_mut()) == 0
-        || strcmp(layer, c"terrain".as_ptr().cast_mut()) == 0
-        || strcmp(layer, c"ground".as_ptr().cast_mut()) == 0
-    {
-        (*m).current = null_mut::<ViewBox>();
-    } else if !get(owner, c"catalogId".as_ptr().cast_mut()).is_null()
-        || strcmp(layer, c"windows".as_ptr().cast_mut()) == 0
-        || strcmp(layer, c"doors".as_ptr().cast_mut()) == 0
-    {
-        (*m).current = &raw mut (*m).contents;
-    } else {
-        (*m).current = &raw mut (*m).house;
+    unsafe {
+        (*ctx.cast::<MeasureView>()).part(PlanRef::from_raw(owner), CStr::from_ptr(layer));
     }
 }
 
-unsafe extern "C" fn measure_vertex_range(ctx: *mut c_void, a: V3, b: V3, c: V3, rgb: u32) {
-    rgb;
-    let m: *mut MeasureView = ctx as *mut MeasureView;
-    if (*m).current.is_null()
-        || ((*m).current == (&raw mut (*m).contents) && ((*m).house.valid as i32) != 0)
-    {
-        return;
+unsafe extern "C" fn measure_vertex_range(ctx: *mut c_void, a: V3, b: V3, c: V3, _rgb: u32) {
+    // SAFETY: the scene visits one triangle at a time on the calling thread.
+    unsafe {
+        (*ctx.cast::<MeasureView>()).triangle([a, b, c]);
     }
-    view_vertex((*m).current, a);
-    view_vertex((*m).current, b);
-    view_vertex((*m).current, c);
 }
 
 unsafe fn overview_box(view: i32) -> ViewBox {
-    let mut m: MeasureView = MeasureView::default();
-    m.current = &raw mut m.house;
-    let floor0: bool = view == FLOOR_VIEW;
-    let mut s: Scene = Scene {
-        lib: scene_library(),
-        plan: plan(),
-        triangle: Triangle::new(measure_vertex_range),
-        user: &raw mut m as *mut c_void,
-        framing: view == FRAME_VIEW,
-        only_level: (if (floor0 as i32) != 0 {
-            level_id()
-        } else {
-            null_mut::<i8>()
-        }),
-        omit_roofs: floor0,
-        glass: Triangle::new(measure_vertex_range),
-        skip_terrain: true,
-        part: Some(measure_part),
-        ..Default::default()
-    };
-    scene_build(&raw mut s);
-    if m.house.valid {
-        return m.house;
+    let mut m = MeasureView::default();
+    let floor = view == FLOOR_VIEW;
+    // SAFETY: the active editor supplies a live plan, library and optional
+    // level. The scene callbacks borrow only m and cannot outlive this call.
+    unsafe {
+        let mut s = Scene {
+            lib: scene_library(),
+            plan: plan(),
+            triangle: Triangle::new(measure_vertex_range),
+            user: (&raw mut m).cast(),
+            framing: view == FRAME_VIEW,
+            only_level: if floor { level_id() } else { null_mut() },
+            omit_roofs: floor,
+            glass: Triangle::new(measure_vertex_range),
+            skip_terrain: true,
+            part: Some(measure_part),
+            ..Default::default()
+        };
+        scene_build(&mut s);
+        m.finish(PlanRef::from_raw(s.plan))
     }
-    if m.contents.valid {
-        return m.contents;
-    }
-    let walls: *mut Json = get(plan(), c"walls".as_ptr().cast_mut());
-    let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(walls) {
-            {
-                let w: *mut Json = at(walls, i);
-                let l: *mut Json = find_id(levels, text(w, c"levelId".as_ptr().cast_mut()));
-                let y: f64 = num(l, c"elevation".as_ptr().cast_mut());
-                let a: V = pt(w, c"a".as_ptr().cast_mut());
-                let b: V = pt(w, c"b".as_ptr().cast_mut());
-                view_vertex(
-                    &raw mut m.house,
-                    V3 {
-                        x: a.x,
-                        y: y,
-                        z: a.y,
-                    },
-                );
-                view_vertex(
-                    &raw mut m.house,
-                    V3 {
-                        x: b.x,
-                        y: y + number(
-                            w,
-                            c"height".as_ptr().cast_mut(),
-                            number(l, c"height".as_ptr().cast_mut(), 96.0f64),
-                        ),
-                        z: b.y,
-                    },
-                );
-            }
-            i += 1;
-        }
-    }
-    return m.house;
 }
 
-unsafe fn frame_box_view(
+fn frame_box_view(
     mut box_: ViewBox,
     direction: V3,
     fov: f64,
@@ -1146,82 +1031,51 @@ unsafe fn frame_box_view(
         pose.distance = (0.98f64 * r) / sin(fmin(half, atan(tan(half) * aspect)));
         return pose;
     }
-    let mut points: [V3; 8] = [V3::default(); 8];
-    {
-        let mut i: i32 = 0;
-        while i < 8 {
-            points[i as usize] = V3 {
-                x: if (i & 1) != 0 { box_.hi.x } else { box_.lo.x },
-                y: if (i & 2) != 0 { box_.hi.y } else { box_.lo.y },
-                z: if (i & 4) != 0 { box_.hi.z } else { box_.lo.z },
-            };
-            i += 1;
-        }
-    }
-    let span: f64 = tan(half) * 0.92f64;
-    {
-        let mut pass: i32 = 0;
-        'cycle2: while pass < 4 {
-            {
-                let mut p: [V3; 8] = [V3::default(); 8];
-                pose.distance = 1.0f64;
-                {
-                    let mut i: i32 = 0;
-                    while i < 8 {
-                        {
-                            let d: V3 = plus(points[i as usize], times(pose.target, -1i32 as f64));
-                            p[i as usize] = V3 {
-                                x: dot3(d, right),
-                                y: dot3(d, up),
-                                z: dot3(d, back),
-                            };
-                            let extent: f64 =
-                                fmax(fabs(p[i as usize].x) / aspect, fabs(p[i as usize].y));
-                            let range: f64 = if (ortho as i32) != 0 {
-                                ((extent * 1.08f64) / 0.52f64)
-                            } else {
-                                fmax(
-                                    extent / span + p[i as usize].z,
-                                    fmax(1.0f64 + p[i as usize].z, p[i as usize].z / 0.92f64),
-                                )
-                            };
-                            pose.distance = fmax(pose.distance, range);
-                        }
-                        i += 1;
-                    }
-                }
-                if (ortho as i32) != 0 || pass == 3 {
-                    break 'cycle2;
-                }
-                let mut projected: Bounds = Bounds::default();
-                {
-                    let mut i: i32 = 0;
-                    while i < 8 {
-                        {
-                            let depth: f64 = pose.distance - p[i as usize].z;
-                            if depth > 1e-06f64 {
-                                include(
-                                    &raw mut projected,
-                                    v(p[i as usize].x / depth, p[i as usize].y / depth),
-                                );
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-                if !projected.valid {
-                    break 'cycle2;
-                }
-                let shift: V = mul(add(projected.lo, projected.hi), 0.5f64 * pose.distance);
-                if fabs(shift.x) + fabs(shift.y) < 0.5f64 {
-                    break 'cycle2;
-                }
-                pose.target = plus(pose.target, plus(times(right, shift.x), times(up, shift.y)));
+    let points: [V3; 8] = std::array::from_fn(|i| V3 {
+        x: if i & 1 != 0 { box_.hi.x } else { box_.lo.x },
+        y: if i & 2 != 0 { box_.hi.y } else { box_.lo.y },
+        z: if i & 4 != 0 { box_.hi.z } else { box_.lo.z },
+    });
+    let span = tan(half) * 0.92;
+    for pass in 0..4 {
+        let points = points.map(|point| {
+            let d = plus(point, times(pose.target, -1.));
+            V3 {
+                x: dot3(d, right),
+                y: dot3(d, up),
+                z: dot3(d, back),
             }
-            pass += 1;
+        });
+        pose.distance = 1.;
+        for p in points {
+            let extent = fmax(fabs(p.x) / aspect, fabs(p.y));
+            let range = if ortho {
+                (extent * 1.08) / 0.52
+            } else {
+                fmax(extent / span + p.z, fmax(1. + p.z, p.z / 0.92))
+            };
+            pose.distance = fmax(pose.distance, range);
         }
+        if ortho || pass == 3 {
+            break;
+        }
+        let mut projected = Bounds::default();
+        for p in points {
+            let depth = pose.distance - p.z;
+            if depth > 1e-6 {
+                geometry::grow(&mut projected, v(p.x / depth, p.y / depth));
+            }
+        }
+        if !projected.valid {
+            break;
+        }
+        let shift = mul(add(projected.lo, projected.hi), 0.5 * pose.distance);
+        if fabs(shift.x) + fabs(shift.y) < 0.5 {
+            break;
+        }
+        pose.target = plus(pose.target, plus(times(right, shift.x), times(up, shift.y)));
     }
-    return pose;
+    pose
 }
 
 fn canvas_aspect() -> f64 {
@@ -1232,95 +1086,78 @@ fn canvas_aspect() -> f64 {
     };
 }
 
-unsafe fn overview_pose(view: i32, lens: *mut Json, fov: f64, box_: ViewBox) -> Overview {
-    let floor0: bool = view == FLOOR_VIEW;
-    let ortho: bool = view == FRONT_VIEW
-        || view == SIDE_VIEW
-        || view == ISO_VIEW
-        || (((floor0 as i32) != 0 || view == FRAME_VIEW)
-            && (is(
-                lens,
-                c"kind".as_ptr().cast_mut(),
-                c"orthographic".as_ptr().cast_mut(),
-            ) as i32)
-                != 0);
+fn orthographic(view: i32, lens: PlanRef<'_>) -> bool {
+    matches!(view, FRONT_VIEW | SIDE_VIEW | ISO_VIEW)
+        || (matches!(view, FLOOR_VIEW | FRAME_VIEW) && lens.is(c"kind", c"orthographic"))
+}
+
+fn overview_pose(view: i32, lens: PlanRef<'_>, fov: f64, bounds: ViewBox) -> Overview {
+    let ortho = orthographic(view, lens);
     const CORNERS: [V3; 4] = [
         V3 {
-            x: -1i32 as f64,
-            y: 1.0f64,
-            z: 1.0f64,
+            x: -1.,
+            y: 1.,
+            z: 1.,
         },
         V3 {
-            x: 1.0f64,
-            y: 1.0f64,
-            z: 1.0f64,
+            x: 1.,
+            y: 1.,
+            z: 1.,
         },
         V3 {
-            x: 1.0f64,
-            y: 1.0f64,
-            z: -1i32 as f64,
+            x: 1.,
+            y: 1.,
+            z: -1.,
         },
         V3 {
-            x: -1i32 as f64,
-            y: 1.0f64,
-            z: -1i32 as f64,
+            x: -1.,
+            y: 1.,
+            z: -1.,
         },
     ];
-    let direction: V3 = if (floor0 as i32) != 0 {
-        V3 {
-            x: -0.45f64,
-            y: 1.15f64,
-            z: 0.85f64,
-        }
-    } else {
-        (if view == FRONT_VIEW {
-            V3 {
-                x: 0.0f64,
-                y: 0.0f64,
-                z: 1.0f64,
-            }
-        } else {
-            (if view == SIDE_VIEW {
-                V3 {
-                    x: 1.0f64,
-                    y: 0.0f64,
-                    z: 0.0f64,
-                }
-            } else {
-                (if view == ISO_VIEW
-                    && !is(
-                        lens,
-                        c"view".as_ptr().cast_mut(),
-                        c"ortho-overview".as_ptr().cast_mut(),
-                    )
-                {
-                    CORNERS[isometric_corner(lens) as usize]
-                } else {
-                    (if (ortho as i32) != 0 {
-                        V3 {
-                            x: -0.55f64,
-                            y: 0.75f64,
-                            z: 1.05f64,
-                        }
-                    } else {
-                        V3 {
-                            x: -0.62f64,
-                            y: 0.43f64,
-                            z: 1.0f64,
-                        }
-                    })
-                })
-            })
-        })
+    let direction = match view {
+        FLOOR_VIEW => V3 {
+            x: -0.45,
+            y: 1.15,
+            z: 0.85,
+        },
+        FRONT_VIEW => V3 {
+            x: 0.,
+            y: 0.,
+            z: 1.,
+        },
+        SIDE_VIEW => V3 {
+            x: 1.,
+            y: 0.,
+            z: 0.,
+        },
+        ISO_VIEW if !lens.is(c"view", c"ortho-overview") => CORNERS[cameras::corner_index(lens)],
+        _ if ortho => V3 {
+            x: -0.55,
+            y: 0.75,
+            z: 1.05,
+        },
+        _ => V3 {
+            x: -0.62,
+            y: 0.43,
+            z: 1.,
+        },
     };
-    return frame_box_view(box_, direction, fov, canvas_aspect(), ortho, floor0);
+    frame_box_view(
+        bounds,
+        direction,
+        fov,
+        canvas_aspect(),
+        ortho,
+        view == FLOOR_VIEW,
+    )
 }
 
 unsafe fn set_overview() {
     app().fit_aspect.set(canvas_aspect());
     let pose: Overview = overview_pose(
         app().view.get(),
-        app().lens.get(),
+        PlanRef::from_raw(app().lens.get()),
         app().fov.get(),
         app().fit_box.get(),
     );
@@ -2662,93 +2499,99 @@ pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
         frame.reset_scene();
         mirrors_reset();
         rebuilt = true;
-        let mut ghost = Display::default();
-        let mut display: Display = Display {
-            ghost: (if (xray as i32) != 0 {
-                (&raw mut ghost)
-            } else {
-                null_mut::<Display>()
-            }),
-            opaque: flag(options, c"opaqueGlass".as_ptr().cast_mut()),
-            tinted: flag(options, c"clayUseMaterial".as_ptr().cast_mut()),
-            clay: color(text(options, c"clayColor".as_ptr().cast_mut()), 15460578u32),
-            glass: color(text(options, c"glassColor".as_ptr().cast_mut()), 8365775u32),
-            glass_opacity: num(options, c"glassOpacity".as_ptr().cast_mut()),
-            ..Display::default()
+        let mut book = SceneBook::default();
+        let raw = book.as_mut_ptr();
+        let mut member: *mut Timber = null_mut();
+        let member_slot = &raw mut member;
+        let mut sink = TriangleSink {
+            book: raw,
+            member: member_slot,
+            display: Display {
+                ghost: xray.then(DrawingMesh::default),
+                opaque: flag(options, c"opaqueGlass".as_ptr().cast_mut()),
+                tinted: flag(options, c"clayUseMaterial".as_ptr().cast_mut()),
+                clay: color(text(options, c"clayColor".as_ptr().cast_mut()), 15460578),
+                glass: color(text(options, c"glassColor".as_ptr().cast_mut()), 8365775),
+                glass_opacity: num(options, c"glassOpacity".as_ptr().cast_mut()),
+                outline: selection != 0,
+                lines: head.is_none()
+                    && !xray
+                    && edge_style(mode, PlanRef::from_raw(options)).alpha > 0.,
+                ..Default::default()
+            },
         };
         if head.is_none() && !app().printing.get() {
             section_mark_reset();
         }
-        if app().list.get() != 0 {
-            glNewList(app().list.get(), 4864u32);
+        let recording = Recording::begin(
+            frame,
+            app().list.get(),
+            8192 | 64 | 262144 | 16384 | 1 | 256 | 8 | 4,
+        );
+        if matches!(mode, R_GLASS | LINE_MODE | R_TECH | R_HAND) {
+            glDisable(2896);
         }
-        glPushAttrib((((((((8192 | 64) | 262144) | 16384) | 1) | 256) | 8) | 4) as u32);
-        if mode == R_GLASS || mode == LINE_MODE || mode == R_TECH || mode == R_HAND {
-            glDisable(2896u32);
+        let floor = head.is_none() && app().view.get() == FLOOR_VIEW;
+        if sink.display.outline && selected(app().preview_member.get()) {
+            let mut proxy = Timber::default();
+            if read_timber(plan(), app().preview_member.get(), &mut proxy) {
+                sink.display.proxy = Some(proxy);
+            }
         }
-        let mut s: Scene = Scene {
+        let mut s = Scene {
             lib: scene_library(),
             plan: plan(),
             triangle: Triangle::new(triangle),
-            user: &raw mut display as *mut c_void,
             framing: head.is_none() && app().view.get() == FRAME_VIEW,
             ceilings: walk,
-            only_level: if head.is_none() && app().view.get() == FLOOR_VIEW {
-                level_id()
-            } else {
-                null_mut::<i8>()
-            },
-            omit_roofs: head.is_none() && app().view.get() == FLOOR_VIEW,
+            only_level: if floor { level_id() } else { null_mut() },
+            omit_roofs: floor,
             glass: Triangle::new(triangle),
-            book: &raw mut display.book,
+            book: raw,
+            xray,
+            camera: camera_xz,
+            drawing_member: if sink.display.outline {
+                member_slot
+            } else {
+                null_mut()
+            },
+            user: (&raw mut sink).cast(),
+            opening_hosts: app().preview_hosts.get(),
+            camera_known: true,
             ..Default::default()
         };
-        s.xray = xray;
-        s.camera = camera_xz;
-        display.outline = selection != 0u64;
-        display.lines = head.is_none() && !xray && drawing_edges(mode, options).alpha > 0.0f64;
-        if display.outline {
-            s.drawing_member = &raw mut display.member;
-            display.auto_member = (selected(app().preview_member.get()) as i32) != 0
-                && (read_timber(plan(), app().preview_member.get(), &raw mut display.proxy) as i32)
-                    != 0;
-        }
-        s.opening_hosts = app().preview_hosts.get();
-        s.camera_known = true;
-        if (!app().printing.get() || (app().image_output.get() as i32) != 0)
-            && app().preview_hosts.get().is_null()
-        {
+        // These calls visit synchronously. No references to the sink,
+        // member slot, or book remain live across entry into the builder.
+        if (!app().printing.get() || app().image_output.get()) && s.opening_hosts.is_null() {
             draw_ground(&raw mut s, lens, app().level.get(), walk);
         }
         build_view(&raw mut s, lens);
         app().image_eye.set(camera_xz);
         app().turning_plants.set(s.turning_plants);
-        if display.begun {
-            glEnd();
+        let mut display = sink.display;
+        display.end_batch();
+        if let Some(ghost) = display.ghost {
+            ghost_edges(ghost);
         }
-        if xray {
-            ghost_edges(&raw mut ghost);
+        std::mem::drop(recording);
+        record_panes(frame, &display.panes);
+        if display.selection.edges.len() > 0 {
+            record_outline(
+                frame,
+                display.selection,
+                drawing_colors(app().prefs.get()).line,
+            );
         }
-        glPopAttrib();
-        if app().list.get() != 0 {
-            glEndList();
-        }
-        record_panes(&display.panes);
-        record_outline(&raw mut display);
-        record_features(&raw mut display, options);
+        record_features(frame, display.features, PlanRef::from_raw(options));
         app().outline_selection.set(selection);
-        if display.book.n > 0 && display.book.n <= display.book.cap && !display.book.maps.is_null()
-        {
-            // SAFETY: the finished book owns n initialized maps up to cap.
-            let maps =
-                unsafe { std::slice::from_raw_parts(display.book.maps, display.book.n as usize) };
-            for material in maps {
-                upload_texture(material);
-            }
-        }
+        // Upload once after the list closes so Windows GL does not replay
+        // image conversion and mipmap generation for every orbit.
+        book.upload_images(|name, w, h, pixels| {
+            gl::upload_bgra(gl::TextureUpload::Reserved(name), w, h, pixels);
+        });
         build_room_cards(lens, head.is_some());
-        glBindTexture(3553u32, 0u32);
-        free_material_book(&raw mut display.book);
+        glBindTexture(3553, 0);
+
         app().rebuild.set(false);
     }
     if head.is_none()
@@ -2832,7 +2675,7 @@ pub unsafe extern "C" fn capture_camera(camera: *mut Json) {
     if app().view.get() <= PLAN_VIEW {
         let pose: Overview = overview_pose(
             ORBIT_VIEW,
-            null_mut::<Json>(),
+            PlanRef::empty(),
             49.0f64,
             overview_box(ORBIT_VIEW),
         );
@@ -3362,4 +3205,102 @@ pub unsafe extern "C" fn draw_camera(dest: *mut c_void, r: tagRECT, camera: *mut
     );
     SetStretchBltMode(dest, mode);
     result > 0
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::*;
+
+    #[test]
+    fn section_ink_and_xray_priorities_are_unchanged() {
+        assert_eq!(special_look(0x1800_0000, c"ground"), Some(Look::Border));
+        assert_eq!(special_look(0x1000_0000, c"ground"), Some(Look::Pipe));
+        assert_eq!(special_look(0, c"ground"), Some(Look::Ground));
+        assert_eq!(special_look(0, c"floor"), None);
+        let mut map = MaterialMap {
+            opacity: 0.65,
+            transmission: 0.3,
+            ..Default::default()
+        };
+        assert!(!is_glass(c"finish", Some(&map)));
+        assert!(is_glass(c"glass", None));
+        map.transmission = 0.31;
+        assert!(is_glass(c"finish", Some(&map)));
+        let view = Display::default();
+        let batch = Batch {
+            look: Look::Ghost,
+            index: -1,
+            transparent: false,
+        };
+        assert_eq!(view.opacity(CLAY, batch, None), 0.13);
+        assert_eq!(
+            view.surface_color(CLAY, batch, 1, None, false, false, false),
+            12896978
+        );
+    }
+
+    #[test]
+    fn edge_groups_include_the_layer_terminator_and_the_level() {
+        assert_ne!(edge_group(c"ab", c"c"), edge_group(c"a", c"bc"));
+        assert_eq!(special_layer(c"structure"), Some(c"floors"));
+        assert!(shell_layer(c"wall-framing"));
+        assert!(!shell_layer(c"terrain"));
+        let style = edge_style(LINE_MODE, PlanRef::empty());
+        assert_eq!((style.ink, style.alpha, style.width), (1710618, 1., 0.5));
+    }
+
+    #[test]
+    fn overview_measurement_survives_moves_and_ignores_terrain_and_invalid_points() {
+        let mut measurement = MeasureView::default();
+        measurement.part(PlanRef::empty(), c"terrain");
+        measurement.triangle(
+            [V3 {
+                x: 100.,
+                y: 100.,
+                z: 100.,
+            }; 3],
+        );
+        measurement.part(PlanRef::empty(), c"doors");
+        measurement.triangle(
+            [V3 {
+                x: 50.,
+                y: 50.,
+                z: 50.,
+            }; 3],
+        );
+        measurement.part(PlanRef::empty(), c"framing");
+        let mut moved = Box::new(measurement);
+        moved.triangle([
+            V3 {
+                x: 1.,
+                y: 3.,
+                z: 2.,
+            },
+            V3 {
+                x: 6.,
+                y: 2.,
+                z: 4.,
+            },
+            V3 {
+                x: f64::NAN,
+                y: 1.,
+                z: 5.,
+            },
+        ]);
+        let bounds = moved.finish(PlanRef::empty());
+        assert!(bounds.valid && bounds.has_frame);
+        assert_eq!((bounds.lo.x, bounds.lo.y, bounds.lo.z), (1., 2., 2.));
+        assert_eq!((bounds.hi.x, bounds.hi.y, bounds.hi.z), (6., 3., 4.));
+    }
+
+    #[test]
+    fn empty_view_and_wall_fallback_keep_the_home_camera_bounds() {
+        let empty = MeasureView::default().finish(PlanRef::empty());
+        let pose = frame_box_view(empty, V3::default(), 49., 1., false, false);
+        assert_eq!(pose.distance, sqrt(1790000.));
+        let plan = json::Owned::from_bytes(br#"{"levels":[{"id":"f","elevation":18,"height":112}],"walls":[{"levelId":"f","a":{"x":1,"y":9},"b":{"x":4,"y":3}}]}"#).unwrap();
+        let bounds = MeasureView::default().finish(plan.view());
+        assert_eq!((bounds.lo.y, bounds.hi.y), (18., 130.));
+        assert_eq!((bounds.lo.z, bounds.hi.z), (3., 9.));
+    }
 }

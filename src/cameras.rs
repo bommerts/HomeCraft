@@ -23,7 +23,7 @@ pub unsafe extern "C" fn camera_defaults(p: *mut Json) -> *mut Json {
     return get(settings(p), c"cameraDefaults".as_ptr().cast_mut());
 }
 
-fn corner_index(cam: PlanRef<'_>) -> usize {
+pub(crate) fn corner_index(cam: PlanRef<'_>) -> usize {
     clamp(cam.num(c"iso"), 0.0, 3.0) as usize
 }
 

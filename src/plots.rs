@@ -486,9 +486,9 @@ unsafe fn project_scene(p: *mut Projection, o: *mut Json) {
         s.camera = camera_xz(cam, c"position".as_ptr().cast_mut());
         s.camera_known = true;
     }
-    let mut book: MaterialBook = MaterialBook::default();
+    let mut book = SceneBook::default();
     if !(*p).bounds_only && !get(cam, c"section".as_ptr().cast_mut()).is_null() {
-        s.book = &raw mut book;
+        s.book = book.as_mut_ptr();
     }
     if !cam.is_null() {
         let options: *mut Json = render_options(plan(), cam);
@@ -499,9 +499,6 @@ unsafe fn project_scene(p: *mut Projection, o: *mut Json) {
         drop(options);
     } else {
         build_view(&raw mut s, null_mut::<Json>());
-    }
-    if !s.book.is_null() {
-        free_material_book(&raw mut book);
     }
 }
 

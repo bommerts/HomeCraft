@@ -195,7 +195,7 @@ struct TraceData {
     set: TraceSettings,
     sky: Sky,
     lights: Lamps,
-    book: MaterialBook,
+    book: SceneBook,
     faces: Vec<Facet>,
     tree: Vec<Branch>,
 }
@@ -218,7 +218,7 @@ impl TraceData {
             sunlight: tint(self.sky.tint, SUNLIGHT),
             intensity: self.sky.intensity,
             lights: &self.lights.lamps[..lights as usize],
-            maps: TraceMaps::new(&self.book),
+            maps: TraceMaps::new(self.book.table()),
             mesh: self.mesh(),
             varied,
             control,
@@ -307,7 +307,7 @@ impl Job {
                 set,
                 sky: Sky::default(),
                 lights: Lamps::default(),
-                book: MaterialBook::default(),
+                book: SceneBook::default(),
                 faces: Vec::new(),
                 tree: Vec::new(),
             },
@@ -349,7 +349,6 @@ impl Drop for Job {
         // SAFETY: the job is the only owner of these values, each accepts its
         // empty state, and no worker can still hold a borrow of the job.
         unsafe {
-            free_material_book(&raw mut self.data.book);
             sky_free(&raw mut self.data.sky);
         }
     }
@@ -391,50 +390,40 @@ unsafe extern "C" fn collect(data: *mut c_void, a: V3, b: V3, c: V3, mut color0:
     if (color0 & 536870912) != 0 {
         color0 = 3749427;
     }
-    let index = (color0 & 16777215) as i32;
-    if (color0 & 1073741824) != 0 && index < (*j.book).count {
-        let ref_: *mut FinishRef = (*j.book).refs.add(index as usize);
-        let props: *mut Json = get((*ref_).owner, c"props".as_ptr().cast_mut());
-        if is(
-            props,
-            c"render".as_ptr().cast_mut(),
-            c"image".as_ptr().cast_mut(),
-        ) && option(props, c"facesCamera".as_ptr().cast_mut(), true)
-            && strncmp(
-                text((*ref_).owner, c"catalogId".as_ptr().cast_mut()),
-                c"plant-".as_ptr().cast_mut(),
-                6,
-            ) == 0
+    // SAFETY: the scene builder lends its book exclusively for this
+    // callback. Do not retain a record across image preparation.
+    let Some(book) = (unsafe { SceneBook::borrow(j.book) }) else {
+        j.failed = true;
+        return;
+    };
+    if let Some(finish) = book.table().finish(color0) {
+        let owner = PlanRef::from_raw(finish.owner);
+        let props = owner.field(c"props");
+        if props.is(c"render", c"image")
+            && props.option(c"facesCamera", true)
+            && owner.text(c"catalogId").to_bytes().starts_with(b"plant-")
         {
-            image = index + 1;
+            image = (color0 & 0xffffff) as i32 + 1;
         }
-        map = (*ref_).map;
-        color0 = (*ref_).rgb | (color0 & GLASS_BIT);
-        if map >= 0 {
-            let m: *mut MaterialMap = (*j.book).maps.add(map as usize);
-            if !(*m).prepared {
-                prepare_map(
-                    j.book,
-                    map,
-                    j.model,
-                    if strncmp(
-                        text((*m).def, c"texture".as_ptr().cast_mut()),
-                        c"asset:".as_ptr().cast_mut(),
-                        6,
-                    ) == 0
-                    {
-                        512
-                    } else {
-                        256
-                    },
-                    false,
-                );
-            }
-            if (*m).opacity < 0.5 || (*m).transmission > 0.5 {
+        color0 = finish.rgb | (color0 & GLASS_BIT);
+        if let Some(m) = book.table().map(finish.map) {
+            map = finish.map;
+            if m.opacity < 0.5 || m.transmission > 0.5 {
                 color0 |= GLASS_BIT;
-            } else if *surface_override(j.model, (*ref_).owner, (&raw mut (*ref_).slot).cast()) != 0
+            } else if *surface_override(
+                j.model,
+                finish.owner,
+                fixed_cstr(&finish.slot).as_ptr().cast_mut(),
+            ) != 0
             {
                 color0 &= !GLASS_BIT;
+            }
+            if !m.prepared {
+                let asset = PlanRef::from_raw(m.def)
+                    .text(c"texture")
+                    .to_bytes()
+                    .starts_with(b"asset:");
+                book.prepare(map, j.model, if asset { 512 } else { 256 }, false);
             }
         }
     }
@@ -698,14 +687,10 @@ impl<'a> TraceMaps<'a> {
     /// # Safety
     /// The book owns n initialized maps and their complete pixel and
     /// relief buffers. They must stay allocated and unchanged for 'a.
-    unsafe fn new(book: &'a MaterialBook) -> Self {
-        if book.maps.is_null() || book.n <= 0 {
-            return Self(Vec::new());
-        }
-        // SAFETY: the book is frozen for the lifetime of the tracer.
-        let maps = unsafe { core::slice::from_raw_parts(book.maps, book.n as usize) };
+    unsafe fn new(book: MaterialTable<'a>) -> Self {
         Self(
-            maps.iter()
+            book.maps
+                .iter()
                 .map(|m| unsafe { MaterialSample::borrow(m) })
                 .collect(),
         )
@@ -1545,7 +1530,7 @@ pub unsafe extern "C" fn walk_surface(start: V3, direction: V3, hit: *mut V3) ->
         surface: 0u32,
         ..zeroed()
     };
-    let mut book: MaterialBook = zeroed::<MaterialBook>();
+    let mut book = SceneBook::default();
     let mut scene: Scene = Scene {
         lib: app().lib.get(),
         plan: plan(),
@@ -1556,32 +1541,23 @@ pub unsafe extern "C" fn walk_surface(start: V3, direction: V3, hit: *mut V3) ->
         only_level: null_mut::<i8>(),
         omit_roofs: false,
         glass: Triangle::new(closest_model),
-        book: &raw mut book,
+        book: book.as_mut_ptr(),
         ..zeroed()
     };
     scene.camera = v(start.x, start.z);
     scene.camera_known = true;
     build_view(&raw mut scene, null_mut::<Json>());
     let mut ok: bool = pick0.distance < 1200.0f64 && pick0.normal.y >= 0.7f64;
-    if ((ok as i32) != 0
-        && (pick0.surface & 1073741824u32) != 0
-        && ((pick0.surface & 16777215u32) as i32) < book.count)
+    if book
+        .table()
+        .finish(pick0.surface)
+        .is_some_and(|r| fixed_cstr(&r.slot) == c"ceiling")
     {
-        let ref_: *mut FinishRef = book
-            .refs
-            .offset(((pick0.surface & 16777215u32) as i32) as isize);
-        if strcmp(
-            &raw mut (*ref_).slot as *mut i8,
-            c"ceiling".as_ptr().cast_mut(),
-        ) == 0
-        {
-            ok = false;
-        }
+        ok = false;
     }
     if ok {
         (*hit) = plus(start, times(pick0.ray.dir, pick0.distance));
     }
-    free_material_book(&raw mut book);
     return ok;
 }
 
@@ -1665,7 +1641,7 @@ unsafe fn model_pick(x: i32, y: i32, picked: *mut PaintHit, select_member: bool)
         surface: 0u32,
         ..zeroed()
     };
-    let mut book: MaterialBook = zeroed::<MaterialBook>();
+    let mut book = SceneBook::default();
     let mut scene: Scene = Scene {
         lib: app().lib.get(),
         plan: plan(),
@@ -1680,7 +1656,7 @@ unsafe fn model_pick(x: i32, y: i32, picked: *mut PaintHit, select_member: bool)
         }),
         omit_roofs: overview,
         glass: Triangle::new(closest_model),
-        book: &raw mut book,
+        book: book.as_mut_ptr(),
         ..zeroed()
     };
     scene.framing = app().view.get() == FRAME_VIEW;
@@ -1694,8 +1670,8 @@ unsafe fn model_pick(x: i32, y: i32, picked: *mut PaintHit, select_member: bool)
     draw_ground(&raw mut scene, camera, app().level.get(), walk);
     build_view(&raw mut scene, camera);
     drop(camera);
-    let mut success: bool = ((pick0.surface & 1073741824u32) != 0u32
-        && ((pick0.surface & 16777215u32) as i32) < book.count);
+    let table = book.table();
+    let mut success = false;
     if (pick0.wood as i32) != 0 && (select_member as i32) != 0 {
         let pos: V3 = plus(ray.origin, times(ray.dir, pick0.distance));
         (*picked) = PaintHit {
@@ -1709,52 +1685,35 @@ unsafe fn model_pick(x: i32, y: i32, picked: *mut PaintHit, select_member: bool)
             ..zeroed()
         };
         success = ((*picked).owner != (null_mut::<c_void>() as *mut Json));
-    } else if success {
-        let r: *mut FinishRef = book
-            .refs
-            .offset(((pick0.surface & 16777215u32) as i32) as isize);
+    } else if let Some(r) = table.finish(pick0.surface) {
         let position: V3 = plus(ray.origin, times(ray.dir, pick0.distance));
         (*picked) = PaintHit {
-            owner: (*r).owner,
-            level: (*r).level,
+            owner: r.owner,
+            level: r.level,
             at: V {
                 x: position.x,
                 y: position.z,
             },
-            room: (*r).room,
+            room: r.room,
             ..zeroed()
         };
         (*picked).elevation = position.y;
-        (*picked).molding = (*r).molding;
-        (*picked).source = (if (*r).map >= 0 {
-            (*book.maps.offset((*r).map as isize)).def
-        } else {
-            null_mut::<Json>()
-        });
+        (*picked).molding = r.molding;
+        (*picked).source = table.definition(r.map);
         (*picked).distance = pick0.distance;
         (*picked).normal = pick0.normal;
-        strcpy(
-            &raw mut (*picked).slot as *mut i8,
-            &raw mut (*r).slot as *mut i8,
-        );
-        let is_ground: bool = (*r).owner.is_null()
-            && strcmp(&raw mut (*r).slot as *mut i8, c"ground".as_ptr().cast_mut()) == 0;
-        if !is_ground && (*r).room < 0 && !(*r).level.is_null() {
-            let mut f: Faces = detect(plan(), id((*r).level));
-            if strcmp(&raw mut (*r).slot as *mut i8, c"left".as_ptr().cast_mut()) == 0
-                || strcmp(&raw mut (*r).slot as *mut i8, c"right".as_ptr().cast_mut()) == 0
-            {
-                (*picked).room = side_room(
-                    &raw mut f,
-                    (*r).owner,
-                    strcmp(&raw mut (*r).slot as *mut i8, c"left".as_ptr().cast_mut()) == 0,
-                    (*picked).at,
-                );
+        (*picked).slot = r.slot;
+        let slot = fixed_cstr(&r.slot);
+        let is_ground = r.owner.is_null() && slot == c"ground";
+        if !is_ground && r.room < 0 && !r.level.is_null() {
+            let mut f: Faces = detect(plan(), id(r.level));
+            if matches!(slot.to_bytes(), b"left" | b"right") {
+                (*picked).room = side_room(&mut f, r.owner, slot == c"left", (*picked).at);
             } else {
                 (*picked).room = room_at(
                     &raw mut f,
-                    if !get((*r).owner, c"x".as_ptr().cast_mut()).is_null() {
-                        xy((*r).owner)
+                    if !get(r.owner, c"x".as_ptr().cast_mut()).is_null() {
+                        xy(r.owner)
                     } else {
                         (*picked).at
                     },
@@ -1763,9 +1722,8 @@ unsafe fn model_pick(x: i32, y: i32, picked: *mut PaintHit, select_member: bool)
             free_faces(&raw mut f);
         }
         success = !(*picked).level.is_null()
-            && (!(*r).owner.is_null() || (*picked).room >= 0 || (is_ground as i32) != 0);
+            && (!r.owner.is_null() || (*picked).room >= 0 || (is_ground as i32) != 0);
     }
-    free_material_book(&raw mut book);
     return success;
 }
 
@@ -1902,7 +1860,7 @@ unsafe fn trace_scene(job: &mut Job, eye: V3, walk: bool, movie: bool) -> Option
     };
     let overview = job.view == FLOOR_VIEW && !movie;
     let control = Arc::clone(&job.control);
-    let book = &raw mut job.data.book;
+    let book = job.data.book.as_mut_ptr();
     let mut collector = Collector {
         faces: Vec::new(),
         failed: false,
@@ -2006,7 +1964,15 @@ fn turn_facet(f: &mut Facet, center: V, turn: f64) {
 /// The finish references in the job's material book must still be live.
 unsafe fn turn_plants(data: &mut TraceData, from: V, to: V) {
     for f in data.faces.iter_mut().filter(|f| f.image != 0) {
-        let owner: *mut Json = (*data.book.refs.add((f.image - 1) as usize)).owner;
+        let Some(finish) = data
+            .book
+            .table()
+            .finishes
+            .get((f.image as usize).wrapping_sub(1))
+        else {
+            continue;
+        };
+        let owner = finish.owner;
         let center: V = xy(owner);
         let next_dir = sub(to, center);
         if length(next_dir) < 1e-05 {
@@ -4162,7 +4128,7 @@ mod tests {
             ..Default::default()
         };
         // SAFETY: the complete initialized arrays stay put through both joins.
-        let maps = unsafe { TraceMaps::new(&book) };
+        let maps = unsafe { TraceMaps::new(MaterialTable::read(&book)) };
         assert!(maps.get(-1).is_none());
         assert!(maps.get(1).is_none());
         thread::scope(|scope| {
@@ -4182,7 +4148,7 @@ mod tests {
             set: settings_for(width, height),
             sky: unsafe { zeroed() },
             lights: unsafe { zeroed() },
-            book: unsafe { zeroed() },
+            book: SceneBook::default(),
             faces: random_mesh(800),
             tree: Vec::new(),
         };

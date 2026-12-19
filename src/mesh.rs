@@ -486,7 +486,7 @@ struct Model {
     options: *mut Json,
     p: *mut Json,
     owns_plan: bool,
-    book: MaterialBook,
+    book: SceneBook,
     bounds: ModelBounds,
     fail: bool,
     measuring: bool,
@@ -513,7 +513,7 @@ impl Model {
             options,
             p: null_mut(),
             owns_plan: false,
-            book: MaterialBook::default(),
+            book: SceneBook::default(),
             bounds: ModelBounds::default(),
             fail: false,
             measuring: false,
@@ -546,7 +546,6 @@ impl Drop for Model {
             if self.owns_plan {
                 drop(self.p);
             }
-            free_material_book(&raw mut self.book);
         }
     }
 }
@@ -783,21 +782,29 @@ unsafe fn flush_parts(m: &mut Model) {
 each image only once. Store the encoded PNG alongside the geometry and
 release its pixels before preparing the next material. */
 
-unsafe fn stage_texture(f: *mut c_void, book: &mut MaterialBook, mat: &mut Finish) -> bool {
-    let t: *mut MaterialMap = book.maps.offset(mat.map as isize);
-    let options: *mut Json = node(OBJECT);
-    setbool(options, c"alpha".as_ptr().cast_mut(), mat.alpha);
-    mat.start = ftell(f);
-    let ok: bool = encode_pixels(f, (*t).pixels as *mut u8, (*t).width, (*t).height, options);
-    drop(options);
-    mat.size = ftell(f) - mat.start;
-    free((*t).pixels as *mut c_void);
-    free((*t).relief as *mut c_void);
-    (*t).pixels = null_mut::<u32>();
-    (*t).relief = null_mut::<u8>();
-    (*t).prepared = false;
-    book.bytes = 0usize;
-    return ok && model_size_ok(f) && mat.size > 0;
+unsafe fn stage_texture(f: *mut c_void, book: &mut SceneBook, mat: &mut Finish) -> bool {
+    let Some(map) = book.table().map(mat.map) else {
+        return false;
+    };
+    let Some(pixels) = book.image(mat.map) else {
+        return false;
+    };
+    mat.alpha = pixels.iter().any(|pixel| (pixel >> 24) != 255);
+    let mut options = json::Owned::empty_object();
+    options.edit().set_flag(c"alpha", mat.alpha);
+    let Some(spec) = ImageSpec::new(map.width, map.height, options.view()) else {
+        return false;
+    };
+    // SAFETY: the model owns the open spool. The encoder reads the validated
+    // pixel rows synchronously and does not retain a pointer to the image.
+    let ok = unsafe {
+        mat.start = ftell(f);
+        let wrote = write_image(f, spec, pixels);
+        mat.size = ftell(f) - mat.start;
+        wrote && model_size_ok(f) && mat.size > 0
+    };
+    book.release_image(mat.map);
+    ok
 }
 
 /// The finish for a colour and map, added on first use. Returns -1 when the
@@ -835,48 +842,32 @@ unsafe fn finish_index(m: &mut Model, rgb: u32, map: i32, glass: bool) -> i32 {
         ..Default::default()
     };
     if map >= 0 {
-        let t: *mut MaterialMap = m.book.maps.offset(map as isize);
-        f.opacity = (*t).opacity;
-        if (*t).transmission > 0.01f64 && f.opacity > 0.9f64 {
-            f.opacity *= 1.0f64 - 0.75f64 * (*t).transmission;
+        let Some(t) = m.book.table().map(map) else {
+            return -1;
+        };
+        f.opacity = t.opacity;
+        if t.transmission > 0.01 && f.opacity > 0.9 {
+            f.opacity *= 1. - 0.75 * t.transmission;
         }
-        f.rough = (*t).rough;
-        f.metal = (*t).metal;
-        f.glow = (*t).light;
-        f.strength = (*t).glow;
-        if m.textures
-            && prepare_map(
-                &raw mut m.book,
-                map,
-                m.p,
-                if strncmp(
-                    text((*t).def, c"texture".as_ptr().cast_mut()),
-                    c"asset:".as_ptr().cast_mut(),
-                    6usize,
-                ) == 0
-                {
-                    1024
-                } else {
-                    512
-                },
-                false,
-            )
-        {
-            // Look the map up again in case preparing it moved the table.
-            let t: *mut MaterialMap = m.book.maps.offset(map as isize);
-            f.image = m.images;
-            m.images += 1;
-            let count: usize = usize::try_from((*t).width.wrapping_mul((*t).height)).unwrap_or(0);
-            let pixels: &[u32] = if (*t).pixels.is_null() || count == 0 {
-                &[]
+        f.rough = t.rough;
+        f.metal = t.metal;
+        f.glow = t.light;
+        f.strength = t.glow;
+        if m.textures {
+            // SAFETY: all map definitions come from this export's live
+            // plan or frozen catalog. No table borrow crosses preparation.
+            let source = PlanRef::from_raw(t.def).text(c"texture");
+            let size = if source.to_bytes().starts_with(b"asset:") {
+                1024
             } else {
-                // SAFETY: a prepared map holds width * height pixels, and
-                // nothing writes them before stage_texture releases them.
-                unsafe { std::slice::from_raw_parts((*t).pixels, count) }
+                512
             };
-            f.alpha = pixels.iter().any(|pixel| (pixel >> 24) != 255u32);
-            if !stage_texture(m.store, &mut m.book, &mut f) {
-                return -1i32;
+            if m.book.prepare(map, m.p, size, false) {
+                f.image = m.images;
+                m.images += 1;
+                if !stage_texture(m.store, &mut m.book, &mut f) {
+                    return -1;
+                }
             }
         }
     }
@@ -923,23 +914,15 @@ unsafe extern "C" fn model_face(ctx: *mut c_void, a: V3, b: V3, c: V3, mut rgb: 
     let mut glass: bool = (rgb & 2147483648u32) != 0u32;
     let mut map: i32 = -1i32;
     let mut card: bool = false;
-    if ((rgb & 1073741824u32) != 0 && ((rgb & 16777215u32) as i32) < m.book.count) {
-        let ref_: *mut FinishRef = m.book.refs.offset(((rgb & 16777215u32) as i32) as isize);
-        map = (*ref_).map;
-        rgb = (*ref_).rgb;
+    if let Some(finish) = m.book.table().finish(rgb) {
+        map = finish.map;
+        rgb = finish.rgb;
         if map >= 0 {
             glass = false;
         }
-        let props: *mut Json = get((*ref_).owner, c"props".as_ptr().cast_mut());
-        card = is(
-            props,
-            c"render".as_ptr().cast_mut(),
-            c"image".as_ptr().cast_mut(),
-        ) && strncmp(
-            text((*ref_).owner, c"catalogId".as_ptr().cast_mut()),
-            c"plant-".as_ptr().cast_mut(),
-            6usize,
-        ) == 0;
+        let owner = PlanRef::from_raw(finish.owner);
+        card = owner.field(c"props").is(c"render", c"image")
+            && owner.text(c"catalogId").to_bytes().starts_with(b"plant-");
     }
     let index: i32 = finish_index(m, rgb & 16777215u32, map, glass);
     if index < 0 {
@@ -966,11 +949,15 @@ unsafe extern "C" fn model_face(ctx: *mut c_void, a: V3, b: V3, c: V3, mut rgb: 
         ..Default::default()
     };
     if textured {
+        let Some(material) = m.book.table().map(map) else {
+            m.fail = true;
+            return;
+        };
         for i in 0..3 {
             t.uv[i] = if card {
                 card_uv(t.p[i], t.n, a, b, c)
             } else {
-                texture_uv(m.book.maps.offset(map as isize), t.p[i], t.n)
+                textures::map_uv(material, t.p[i], t.n)
             };
             if !(t.uv[i].x + t.uv[i].y).is_finite() {
                 m.fail = true;
@@ -1157,7 +1144,7 @@ unsafe fn build_model(m: &mut Model) {
         }),
         glass: Triangle::new(model_glass),
         book: (if finishes {
-            (&raw mut (*raw).book)
+            (&raw mut (*raw).book).cast()
         } else {
             null_mut::<MaterialBook>()
         }),
@@ -1167,7 +1154,7 @@ unsafe fn build_model(m: &mut Model) {
     };
     scene_build(&raw mut scene);
     flush_parts(m);
-    if m.book.limited || m.bounds.triangles == 0 {
+    if m.book.limited() || m.bounds.triangles == 0 {
         m.fail = true;
     }
 }
@@ -2063,11 +2050,7 @@ unsafe fn send_buffer(f: *mut c_void, bin: *mut c_void, base64: bool) -> bool {
 
 unsafe fn gltf_material(f: *mut c_void, m: &Model, i: i32) {
     let t: &Finish = &m.finishes[i as usize];
-    let def: *mut Json = (if t.map >= 0 {
-        (*m.book.maps.offset(t.map as isize)).def
-    } else {
-        null_mut::<Json>()
-    });
+    let def = m.book.table().definition(t.map);
     let name: *mut i8 = text(def, c"name".as_ptr().cast_mut());
     if ((*name as i32) != 0 && strlen(name) < 512usize) {
         let j: *mut Json = string_value(name);

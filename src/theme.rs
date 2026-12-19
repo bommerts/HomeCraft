@@ -11,6 +11,25 @@ pub unsafe extern "C" fn copy_text(owner: *mut c_void, s: *mut i8) -> bool {
     block.is_some_and(|data| data.give_to(owner))
 }
 
+// The native host starts with zeroed palette storage. theme_update
+// publishes the light, dark or high-contrast colors at desktop startup.
+// Offscreen drawings can run before any desktop exists.
+const STARTUP_UI: InterfacePalette = InterfacePalette {
+    chrome: 0,
+    raised: 0,
+    border: 0,
+    text: 0,
+    muted: 0,
+    hover: 0,
+    pressed: 0,
+    accent: 0,
+    active: 0,
+    inactive: 0,
+    field: 0,
+    menu: 0,
+    dark: false,
+};
+
 const LIGHT_UI: InterfacePalette = InterfacePalette {
     chrome: (((((((15790320 >> 16) & 255) as u8) as i32)
         | ((((((15790320 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
@@ -93,13 +112,13 @@ const DARK_UI: InterfacePalette = InterfacePalette {
 // belongs to the editor thread, just like the desktop fields.
 #[cfg(not(test))]
 #[export_name = "ui_palette"]
-static mut NATIVE_COLORS: InterfacePalette = LIGHT_UI;
+static mut NATIVE_COLORS: InterfacePalette = STARTUP_UI;
 
 thread_local! {
     static HIGH_CONTRAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SESSION: std::cell::RefCell<Option<json::Owned>> = const { std::cell::RefCell::new(None) };
     #[cfg(test)]
-    static TEST_COLORS: std::cell::Cell<InterfacePalette> = const { std::cell::Cell::new(LIGHT_UI) };
+    static TEST_COLORS: std::cell::Cell<InterfacePalette> = const { std::cell::Cell::new(STARTUP_UI) };
 }
 
 pub fn ui_colors() -> InterfacePalette {
