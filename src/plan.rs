@@ -4466,466 +4466,266 @@ unsafe fn dashed(d: *mut Draw, a: V, b: V, ink: u32) {
     stroke.line(&[pixel(a), pixel(b)]);
 }
 
-unsafe fn plan_rails(d: *mut Draw, list: *mut RailList, ghost: bool) {
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < (*list).n {
-            {
-                let r: RailRun = *(*list).runs.offset(i as isize);
-                let o: *mut Json = r.owner;
-                if (r.guard as i32) != 0
-                    && !object_visible(plan(), o, c"stairs".as_ptr().cast_mut(), false)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let angle: f64 = atan2(r.b.y - r.a.y, r.b.x - r.a.x);
-                let mut w: f64 = number(o, c"handrailWidth".as_ptr().cast_mut(), 2.5f64);
-                if strcmp(r.style, c"solid".as_ptr().cast_mut()) == 0 {
-                    w = number(o, c"thickness".as_ptr().cast_mut(), 4.5f64);
-                }
-                let mut q: [V; 4] = [V::default(); 4];
-                let ink: u32 = (if (ghost as i32) != 0 {
-                    ((((113u8 as i32) | (((116u8 as u16) as i32) << 8)) as u32)
-                        | ((122u8 as u32) << 16))
-                } else {
-                    ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
-                        | ((38u8 as u32) << 16))
-                });
-                footprint(
-                    mul(add(r.a, r.b), 0.5f64),
-                    angle,
-                    dist(r.a, r.b),
-                    w,
-                    &raw mut q as *mut V,
-                );
-                path(
-                    d,
-                    &q,
-                    true,
-                    ink,
-                    ((((245u8 as i32) | (((244u8 as u16) as i32) << 8)) as u32)
-                        | ((239u8 as u32) << 16)),
-                    1,
-                );
-                if (*d).dc.is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while j <= r.posts + 1 {
-                        {
-                            if (j == 0 && !r.start) || (j == r.posts + 1 && !r.end) {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let x: V =
-                                add(r.a, mul(sub(r.b, r.a), (j as f64) / ((r.posts + 1) as f64)));
-                            let sz: f64 = rail_post_width(o);
-                            footprint(x, angle, sz, sz, &raw mut q as *mut V);
-                            path(
-                                d,
-                                &q,
-                                true,
-                                ink,
-                                ((((215u8 as i32) | (((212u8 as u16) as i32) << 8)) as u32)
-                                    | ((204u8 as u32) << 16)),
-                                1,
-                            );
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
+/// A short borrow of the current drawing pass. The output mode can be
+/// a DC, a DXF stream, a selection test, a measurement or a sample.
+mod canvas {
+    use super::*;
+    pub(super) struct PlanCanvas<'a>(&'a mut Draw);
+    impl<'a> PlanCanvas<'a> {
+        /// # Safety
+        /// The editor thread owns this pass. All selected destinations
+        /// and the drawing must stay live until the borrow ends. Samples
+        /// and other editable outputs are separate from the input plan.
+        pub(super) unsafe fn bind(draw: &'a mut Draw) -> Self {
+            Self(draw)
+        }
+        pub(super) fn on_dc(&self) -> bool {
+            !self.0.dc.is_null()
+        }
+        pub(super) fn polygon(&mut self, points: &[V], ink: u32, fill: u32) {
+            // SAFETY: the pass is live and consumes the slice synchronously.
+            unsafe { path(self.0, points, true, ink, fill, 1) }
+        }
+        pub(super) fn line(&mut self, a: V, b: V, ink: u32, width: i32) {
+            // SAFETY: the two endpoints are copied into this pass.
+            unsafe { segment(self.0, a, b, ink, width) }
+        }
+        pub(super) fn dash(&mut self, a: V, b: V, ink: u32) {
+            // SAFETY: the stroke is scoped to this pass and restored on return.
+            unsafe { dashed(self.0, a, b, ink) }
+        }
+        pub(super) fn label(&mut self, at: V, text: &std::ffi::CStr, size: i32, ink: u32) {
+            // SAFETY: caption only reads this terminated string during the call.
+            unsafe { caption(self.0, at, text.as_ptr().cast_mut(), size, ink) }
         }
     }
-    free((*list).runs as *mut c_void);
-    (*list) = RailList::default();
 }
+use canvas::PlanCanvas;
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct StairPlan {
-    pub d: *mut Draw,
-    pub o: *mut Json,
-    pub layout: StairLayout,
-    pub ghost: bool,
-    pub arrow: bool,
-    pub start: [V; 2],
-    pub end: [V; 2],
-}
-unsafe fn stair_mode(st: *mut StairPlan, after: bool) -> *mut i8 {
-    if !(*st).layout.has_break || ((*st).ghost as i32) == (after as i32) {
-        return c"normal".as_ptr().cast_mut();
-    }
-    let v0: *mut i8 = text(
-        (*st).o,
-        if (after as i32) != 0 {
-            c"breakAfter".as_ptr().cast_mut()
-        } else {
-            c"breakBefore".as_ptr().cast_mut()
-        },
-    );
-    return if (*v0 as i32) != 0 {
-        v0
-    } else {
-        (if (after as i32) != 0 {
-            c"outline".as_ptr().cast_mut()
-        } else {
-            c"nothing".as_ptr().cast_mut()
-        })
-    };
-}
-
-unsafe extern "C" fn draw_tread(ctx: *mut c_void, step: *mut Tread) {
-    let st: *mut StairPlan = ctx as *mut StairPlan;
-    let d: *mut Draw = (*st).d;
-    let l: StairLayout = (*st).layout;
-    let mut a: V = mul(add((*step).front[0], (*step).front[1]), 0.5f64);
-    let mut b: V = mul(add((*step).back[0], (*step).back[1]), 0.5f64);
-    let mut normal: V = perp(unit(sub(l.break_b, l.break_a)));
-    if dot(normal, sub(b, a)) < 0.0f64 {
-        normal = mul(normal, -1i32 as f64);
-    }
-    let cut: bool =
-        (l.has_break as i32) != 0 && (*step).flight != 0 && (*step).flight == l.break_flight;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while (i < (if (cut as i32) != 0 { 2 } else { 1 })) {
-            {
-                let after: bool = (if (cut as i32) != 0 {
-                    ((i != 0) as i32)
-                } else {
-                    (((*step).index >= l.break_index) as i32)
-                }) != 0;
-                let mode: *mut i8 = stair_mode(st, after);
-                if strcmp(mode, c"nothing".as_ptr().cast_mut()) == 0 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut clipped: [V; 36] = [V::default(); 36];
-                let mut q: *mut V = (*step).points;
-                let mut n: i32 = (*step).count;
-                if cut {
-                    let norm: V = mul(
-                        normal,
-                        (if (after as i32) != 0 { 1 } else { (-1i32) }) as f64,
-                    );
-                    n = clip_polygon(
-                        q,
-                        n,
-                        norm,
-                        dot(l.break_a, norm),
-                        &raw mut clipped as *mut V,
-                        ((size_of::<[V; 36]>() / size_of::<V>()) as i32),
-                    );
-                    q = &raw mut clipped as *mut V;
-                }
-                if n < 3 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if strcmp(mode, c"outline".as_ptr().cast_mut()) == 0 && !(*d).dc.is_null() {
-                    // SAFETY: q holds the n ring points read just above.
-                    for (a, b) in ring_sides(raw_slice(q, n)) {
-                        dashed(
-                            d,
-                            a,
-                            b,
-                            ((((119u8 as i32) | (((117u8 as u16) as i32) << 8)) as u32)
-                                | ((110u8 as u32) << 16)),
-                        );
-                    }
-                } else {
-                    path(
-                        d,
-                        raw_slice(q, n),
-                        true,
-                        ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
-                            | ((38u8 as u32) << 16)),
-                        ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
-                            | ((255u8 as u32) << 16)),
-                        1,
-                    );
-                }
-            }
-            i += 1;
+fn plan_rails(canvas: &mut PlanCanvas<'_>, drawing: PlanRef<'_>, rails: &Rails<'_>, ghost: bool) {
+    let ink = rgb(if ghost { 0x71747a } else { 0x2b2a26 });
+    for piece in rails.pieces() {
+        let r = piece.run();
+        let owner = piece.owner;
+        if r.guard && !item_visible(drawing, c"stairs", owner, c"stairs", false) {
+            continue;
         }
-    }
-    if (*step).ramp {
-        segment(
-            d,
-            (*step).front[0],
-            b,
-            ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
-            1,
-        );
-        segment(
-            d,
-            (*step).front[1],
-            b,
-            ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
-            1,
-        );
-    }
-    if (*d).dc.is_null() || ((*step).landing as i32) != 0 {
-        return;
-    }
-    let after: bool = (l.has_break as i32) != 0 && (*step).start >= l.break_at;
-    if strcmp(stair_mode(st, after), c"nothing".as_ptr().cast_mut()) == 0
-        && (!l.has_break || (*step).end <= l.break_at)
-    {
-        return;
-    }
-    if ((l.has_break as i32) != 0 && l.break_at > (*step).start && l.break_at < (*step).end) {
-        let cut0: V = add(
-            a,
-            mul(
-                sub(b, a),
-                (l.break_at - (*step).start) / ((*step).end - (*step).start),
-            ),
-        );
-        if strcmp(stair_mode(st, true), c"nothing".as_ptr().cast_mut()) == 0 {
-            b = cut0;
-        }
-        if strcmp(stair_mode(st, false), c"nothing".as_ptr().cast_mut()) == 0 {
-            a = cut0;
-        }
-    }
-    if !(*st).arrow {
-        (*st).start[0] = a;
-        (*st).start[1] = b;
-        (*st).arrow = true;
-    }
-    (*st).end[0] = a;
-    (*st).end[1] = b;
-    if !(strcmp(stair_mode(st, after), c"outline".as_ptr().cast_mut()) == 0) {
-        segment(
-            d,
-            a,
-            b,
-            ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
-            1,
-        );
-    }
-    if flag((*st).o, c"showWalkline".as_ptr().cast_mut()) {
-        let off: f64 = clamp(
-            number((*st).o, c"walkline".as_ptr().cast_mut(), 12.0f64)
-                / fmax(1.0f64, num((*st).o, c"width".as_ptr().cast_mut())),
-            0.0f64,
-            1.0f64,
-        );
-        let inner: i32 = if (is(
-            (*st).o,
-            c"turn".as_ptr().cast_mut(),
-            c"left".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            0
+        let angle = atan2(r.b.y - r.a.y, r.b.x - r.a.x);
+        let width = if piece.style == c"solid" {
+            owner.number(c"thickness", 4.5)
         } else {
-            1
+            owner.number(c"handrailWidth", 2.5)
         };
-        let x: V = add(
-            (*step).front[inner as usize],
-            mul(
-                sub(
-                    (*step).front[(1 - inner) as usize],
-                    (*step).front[inner as usize],
-                ),
-                off,
-            ),
-        );
-        let y: V = add(
-            (*step).back[inner as usize],
-            mul(
-                sub(
-                    (*step).back[(1 - inner) as usize],
-                    (*step).back[inner as usize],
-                ),
-                off,
-            ),
-        );
-        dashed(
-            d,
-            x,
-            y,
-            ((((91u8 as i32) | (((103u8 as u16) as i32) << 8)) as u32) | ((120u8 as u32) << 16)),
-        );
+        let q = footprint_points(mul(add(r.a, r.b), 0.5), angle, dist(r.a, r.b), width);
+        canvas.polygon(&q, ink, rgb(0xf5f4ef));
+        if !canvas.on_dc() {
+            continue;
+        }
+        let size = post_width(owner);
+        let last = r.posts + 1;
+        for j in 0..=last {
+            if j == 0 && !r.start || j == last && !r.end {
+                continue;
+            }
+            let pos = add(r.a, mul(sub(r.b, r.a), f64::from(j) / f64::from(last)));
+            let post = footprint_points(pos, angle, size, size);
+            canvas.polygon(&post, ink, rgb(0xd7d4cc));
+        }
     }
 }
 
-unsafe fn draw_stair_layout(
-    d: *mut Draw,
-    p: *mut Json,
-    o: *mut Json,
-    above: bool,
+struct StairPlan<'a> {
+    stair: PlanRef<'a>,
     layout: StairLayout,
-) {
-    let mut st: StairPlan = StairPlan {
-        d: d,
-        o: o,
-        layout: layout,
-        ghost: above,
-        ..Default::default()
-    };
-    if (is(
-        o,
-        c"type".as_ptr().cast_mut(),
-        c"spiral".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (flag(o, c"down".as_ptr().cast_mut()) as i32) != 0
-    {
-        st.layout.has_break = false;
+    ghost: bool,
+    start: Option<[V; 2]>,
+    end: [V; 2],
+}
+impl StairPlan<'_> {
+    fn mode(&self, after: bool) -> &std::ffi::CStr {
+        if !self.layout.has_break || self.ghost == after {
+            return c"normal";
+        }
+        let value = self
+            .stair
+            .text(if after { c"breakAfter" } else { c"breakBefore" });
+        if !value.is_empty() {
+            value
+        } else if after {
+            c"outline"
+        } else {
+            c"nothing"
+        }
     }
-    let l: StairLayout = st.layout;
-    stair_layout(p, o, Some(draw_tread), &raw mut st as *mut c_void);
-    if (*d).dc.is_null() {
-        return;
-    }
-    let mut rails: RailList = RailList::default();
-    stair_rails(p, o, &raw mut rails);
-    if l.has_break {
-        let mut m: i32 = 0;
-        {
-            let mut j: i32 = 0;
-            'cycle1: while j < rails.n {
-                {
-                    let mut r: RailRun = *rails.runs.offset(j as isize);
-                    let z: f64 = l.base + l.riser * ((l.break_index as f64) + 1.5f64);
-                    if r.step > 0.001f64 && r.za < z && r.zb > z {
-                        let point0: V = add(r.a, mul(sub(r.b, r.a), (z - r.za) / (r.zb - r.za)));
-                        if above {
-                            r.a = point0;
-                            r.start = false;
-                        } else {
-                            r.b = point0;
-                            r.end = false;
-                        }
-                    } else if ((r.za >= z) as i32) != (above as i32) {
-                        {
-                            j += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    (*rails.runs.offset({
-                        let old = m;
-                        m += 1;
-                        old
-                    } as isize)) = r;
+    fn tread(&mut self, canvas: &mut PlanCanvas<'_>, step: StairStep<'_>) {
+        let layout = self.layout;
+        let ink = rgb(0x2b2a26);
+        let mut a = mul(add(step.front[0], step.front[1]), 0.5);
+        let mut b = mul(add(step.back[0], step.back[1]), 0.5);
+        let mut normal = perp(unit(sub(layout.break_b, layout.break_a)));
+        if dot(normal, sub(b, a)) < 0. {
+            normal = mul(normal, -1.);
+        }
+        let cut = layout.has_break && step.flight != 0 && step.flight == layout.break_flight;
+        for i in 0..if cut { 2 } else { 1 } {
+            let after = if cut {
+                i != 0
+            } else {
+                step.index >= layout.break_index
+            };
+            let mode = self.mode(after);
+            if mode == c"nothing" {
+                continue;
+            }
+            let mut clipped = [V::default(); 36];
+            let points = if cut {
+                let norm = mul(normal, if after { 1. } else { -1. });
+                let n = clip_into(step.points, norm, dot(layout.break_a, norm), &mut clipped);
+                &clipped[..n]
+            } else {
+                step.points
+            };
+            if points.len() < 3 {
+                continue;
+            }
+            if mode == c"outline" && canvas.on_dc() {
+                for (a, b) in ring_sides(points) {
+                    canvas.dash(a, b, rgb(0x77756e));
                 }
-                j += 1;
+            } else {
+                canvas.polygon(points, ink, rgb(0xffffff));
             }
         }
-        rails.n = m;
+        if step.ramp {
+            canvas.line(step.front[0], b, ink, 1);
+            canvas.line(step.front[1], b, ink, 1);
+        }
+        if !canvas.on_dc() || step.landing {
+            return;
+        }
+        let after = layout.has_break && step.start >= layout.break_at;
+        if self.mode(after) == c"nothing" && (!layout.has_break || step.end <= layout.break_at) {
+            return;
+        }
+        if layout.has_break && layout.break_at > step.start && layout.break_at < step.end {
+            let cut = add(
+                a,
+                mul(
+                    sub(b, a),
+                    (layout.break_at - step.start) / (step.end - step.start),
+                ),
+            );
+            if self.mode(true) == c"nothing" {
+                b = cut;
+            }
+            if self.mode(false) == c"nothing" {
+                a = cut;
+            }
+        }
+        self.start.get_or_insert([a, b]);
+        self.end = [a, b];
+        if self.mode(after) != c"outline" {
+            canvas.line(a, b, ink, 1);
+        }
+        if self.stair.flag(c"showWalkline") {
+            let off = clamp(
+                self.stair.number(c"walkline", 12.) / fmax(1., self.stair.num(c"width")),
+                0.,
+                1.,
+            );
+            let inner = usize::from(!self.stair.is(c"turn", c"left"));
+            let position =
+                |pair: [V; 2]| add(pair[inner], mul(sub(pair[1 - inner], pair[inner]), off));
+            canvas.dash(position(step.front), position(step.back), rgb(0x5b6778));
+        }
     }
-    plan_rails(d, &raw mut rails, above);
-    if l.has_break {
-        segment(
-            d,
-            l.break_a,
-            l.break_b,
-            ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
-            2,
-        );
-    }
-    let down: bool = (above as i32) != 0 || (flag(o, c"down".as_ptr().cast_mut()) as i32) != 0;
-    if st.arrow {
-        let tip: V = if (down as i32) != 0 {
-            st.start[0]
-        } else {
-            st.end[1]
-        };
-        let back: V = unit(sub(
-            if (down as i32) != 0 {
-                st.start[1]
+    fn caption(&self, canvas: &mut PlanCanvas<'_>) {
+        let ink = rgb(0x2b2a26);
+        let down = self.ghost || self.stair.flag(c"down");
+        let mut pos = self.layout.label;
+        if let Some(first) = self.start {
+            let [tip, tail] = if down {
+                first
             } else {
-                st.end[0]
-            },
-            tip,
-        ));
-        let dir: V = mul(back, clamp(10.0f64 / tool_zoom(), 2.0f64, 12.0f64));
-        let mut head: [V; 3] = [
-            add(tip, rotate(dir, 0.4f64)),
-            tip,
-            add(tip, rotate(dir, -0.4f64)),
-        ];
-        path(
-            d,
-            &head,
-            true,
-            ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
-            ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
-            1,
-        );
-    }
-    let mut label: *mut i8 = text(o, c"label".as_ptr().cast_mut());
-    if (*label) == 0 {
-        label = if (is(
-            o,
-            c"type".as_ptr().cast_mut(),
-            c"landing".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            c"LANDING".as_ptr().cast_mut()
-        } else {
-            (if (down as i32) != 0 {
-                c"DN".as_ptr().cast_mut()
+                [self.end[1], self.end[0]]
+            };
+            let back = unit(sub(tail, tip));
+            let dir = mul(back, clamp(10. / tool_zoom(), 2., 12.));
+            let head = [add(tip, rotate(dir, 0.4)), tip, add(tip, rotate(dir, -0.4))];
+            canvas.polygon(&head, ink, ink);
+            let [x, y] = if down {
+                [self.end[1], self.end[0]]
             } else {
-                c"UP".as_ptr().cast_mut()
-            })
-        };
-    }
-    let mut pos: V = l.label;
-    if st.arrow {
-        let x: V = if (down as i32) != 0 {
-            st.end[1]
+                first
+            };
+            pos = add(x, mul(unit(sub(y, x)), clamp(12. / tool_zoom(), 3., 18.)));
+        }
+        let label = self.stair.text(c"label");
+        let label = if !label.is_empty() {
+            label
+        } else if self.stair.is(c"type", c"landing") {
+            c"LANDING"
+        } else if down {
+            c"DN"
         } else {
-            st.start[0]
+            c"UP"
         };
-        let y: V = if (down as i32) != 0 {
-            st.end[0]
-        } else {
-            st.start[1]
-        };
-        pos = add(
-            x,
-            mul(
-                unit(sub(y, x)),
-                clamp(12.0f64 / tool_zoom(), 3.0f64, 18.0f64),
-            ),
-        );
+        canvas.label(pos, label, 12, ink);
     }
-    caption(
-        d,
-        pos,
-        label,
-        12,
-        ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
-    );
 }
 
+fn draw_stair_layout(
+    canvas: &mut PlanCanvas<'_>,
+    drawing: PlanRef<'_>,
+    stair: PlanRef<'_>,
+    above: bool,
+    mut layout: StairLayout,
+) {
+    if stair.is(c"type", c"spiral") || stair.flag(c"down") {
+        layout.has_break = false;
+    }
+    let mut marks = StairPlan {
+        stair,
+        layout,
+        ghost: above,
+        start: None,
+        end: [V::default(); 2],
+    };
+    visit_stair(drawing, stair, |step| marks.tread(canvas, step));
+    if !canvas.on_dc() {
+        return;
+    }
+    let mut rails = Rails::default();
+    rails.stair(drawing, stair);
+    if layout.has_break {
+        rails.clip_at(
+            layout.base + layout.riser * (f64::from(layout.break_index) + 1.5),
+            above,
+        );
+    }
+    plan_rails(canvas, drawing, &rails, above);
+    if layout.has_break {
+        canvas.line(layout.break_a, layout.break_b, rgb(0x2b2a26), 2);
+    }
+    marks.caption(canvas);
+}
+
+/// # Safety
+/// The current drawing and stair are readable during this exclusive pass.
 unsafe fn stair_plan(d: *mut Draw, o: *mut Json, above: bool) {
+    let (mut canvas, drawing, stair) = unsafe {
+        (
+            PlanCanvas::bind(&mut *d),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(o),
+        )
+    };
     draw_stair_layout(
-        d,
-        plan(),
-        o,
+        &mut canvas,
+        drawing,
+        stair,
         above,
-        stair_layout(plan(), o, None, null_mut::<c_void>()),
+        stair_profile(drawing, stair),
     );
 }
 
@@ -5039,63 +4839,46 @@ pub unsafe extern "C" fn draw_stair_example(
         dc: dc,
         ..Default::default()
     };
-    draw_stair_layout(&raw mut d, p, o, false, layout);
+    // SAFETY: the local pass and its saved DC are valid until this preview ends.
+    unsafe {
+        draw_stair_layout(
+            &mut PlanCanvas::bind(&mut d),
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(o),
+            false,
+            layout,
+        )
+    };
 }
 
-unsafe fn below_stairs(d: *mut Draw, stairs: *mut Json) {
-    if (*d).dc.is_null() || app().level.get() <= 0 {
-        return;
-    }
-    let l: *mut Json = at(
-        get(plan(), c"levels".as_ptr().cast_mut()),
-        app().level.get() - 1,
-    );
-    owner(d, null_mut::<Json>());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(stairs) {
-            {
-                let o: *mut Json = at(stairs, i);
-                if !is(o, c"levelId".as_ptr().cast_mut(), id(l))
-                    || (flag(o, c"down".as_ptr().cast_mut()) as i32) != 0
-                    || !option(o, c"displayAbove".as_ptr().cast_mut(), true)
-                    || !object_visible(plan(), o, c"stairs".as_ptr().cast_mut(), false)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if !is(
-                    o,
-                    c"displayAbove".as_ptr().cast_mut(),
-                    c"always".as_ptr().cast_mut(),
-                ) {
-                    let mut layout: StairLayout =
-                        stair_layout(plan(), o, None, null_mut::<c_void>());
-                    let x: V = mul(add(layout.top[0], layout.top[1]), 0.5f64);
-                    if room_at(app().faces.as_ptr(), x) < 0
-                        && room_at(app().faces.as_ptr(), layout.label) < 0
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                }
-                stair_plan(d, o, true);
-            }
-            i += 1;
+fn lower_stairs(
+    canvas: &mut PlanCanvas<'_>,
+    lib: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    index: i32,
+    graph: FaceView<'_>,
+) {
+    let below = drawing.field(c"levels").at(index.saturating_sub(1));
+    for stair in drawing.field(c"stairs").children() {
+        if !stair.is(c"levelId", below.id())
+            || stair.flag(c"down")
+            || !stair.option(c"displayAbove", true)
+            || !item_visible(drawing, c"stairs", stair, c"stairs", false)
+        {
+            continue;
         }
+        let layout = stair_profile(drawing, stair);
+        if !stair.is(c"displayAbove", c"always") {
+            let x = mul(add(layout.top[0], layout.top[1]), 0.5);
+            if graph.room_at(x) < 0 && graph.room_at(layout.label) < 0 {
+                continue;
+            }
+        }
+        draw_stair_layout(canvas, drawing, stair, true, layout);
     }
-    let mut guards: RailList = RailList::default();
-    well_guards(
-        plan(),
-        app().level.get(),
-        app().faces.as_ptr(),
-        &raw mut guards,
-    );
-    plan_rails(d, &raw mut guards, true);
+    let mut guards = Rails::default();
+    guards.guards(lib, drawing, index, Some(graph));
+    plan_rails(canvas, drawing, &guards, true);
 }
 
 unsafe fn roof_owner(o: *mut Json) -> *mut Json {
@@ -5622,135 +5405,62 @@ unsafe fn roof_plan(d: *mut Draw, planes: *mut Json) {
     }
 }
 
-unsafe fn deck_plan(d: *mut Draw, mut deck: Deck) {
-    let edge: u32 =
-        ((((135u8 as i32) | (((113u8 as u16) as i32) << 8)) as u32) | ((86u8 as u32) << 16));
-    let rail: u32 =
-        ((((106u8 as i32) | (((87u8 as u16) as i32) << 8)) as u32) | ((68u8 as u32) << 16));
-    if deck.n != 0 {
-        path(
-            d,
-            raw_slice(deck.outline, deck.n),
-            true,
-            ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
-            (if (deck.slab as i32) != 0 {
-                ((((221u8 as i32) | (((219u8 as u16) as i32) << 8)) as u32)
-                    | ((215u8 as u32) << 16))
-            } else {
-                ((((237u8 as i32) | (((224u8 as u16) as i32) << 8)) as u32)
-                    | ((207u8 as u32) << 16))
-            }),
-            1,
+fn deck_plan(canvas: &mut PlanCanvas<'_>, drawing: PlanRef<'_>, layout: &DeckLayout<'_>) {
+    let edge = rgb(0x877156);
+    let rail = rgb(0x6a5744);
+    let ink = rgb(0x2b2a26);
+    if !layout.outline.is_empty() {
+        canvas.polygon(
+            &layout.outline,
+            ink,
+            rgb(if layout.deck.slab { 0xdddbd7 } else { 0xede0cf }),
         );
-    }
-    if deck.n == 0 && deck.rails.n == 0 && deck.used == 0 && !deck.owner.is_null() {
-        dashed(
-            d,
-            pt(deck.owner, c"a".as_ptr().cast_mut()),
-            pt(deck.owner, c"b".as_ptr().cast_mut()),
-            rail,
-        );
-    }
+    } else if layout.rails.pieces().is_empty() && layout.parts.is_empty() && !layout.owner.is_null()
     {
-        let mut i: i32 = 0;
-        while i < deck.used {
-            {
-                let part: *mut DeckPart = deck.parts.offset(i as isize);
-                let q: *mut V = &raw mut (*part).q as *mut V;
-                'cases2: {
-                    match (*part).type_ {
-                        DK_PLANK | DK_BORDER => {
-                            if !(*d).dc.is_null() && tool_zoom() > 0.32f64 {
-                                path(d, raw_slice(q, 4), true, edge, 4294967295u32, 1);
-                            }
-                        }
-                        DK_JOINT => {
-                            segment(d, *q.offset(0isize), *q.offset(3isize), edge, 1);
-                        }
-                        DK_STEP | DK_STEP_BLOCK | DK_PAD => {
-                            path(
-                                d,
-                                raw_slice(q, 4),
-                                true,
-                                ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
-                                    | ((38u8 as u32) << 16)),
-                                (if (*part).type_ == DK_STEP {
-                                    ((((243u8 as i32) | (((237u8 as u16) as i32) << 8)) as u32)
-                                        | ((225u8 as u32) << 16))
-                                } else {
-                                    ((((225u8 as i32) | (((223u8 as u16) as i32) << 8)) as u32)
-                                        | ((219u8 as u32) << 16))
-                                }),
-                                1,
-                            );
-                        }
-                        DK_COLUMN => {
-                            path(
-                                d,
-                                raw_slice(q, 4),
-                                true,
-                                ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
-                                    | ((38u8 as u32) << 16)),
-                                ((((252u8 as i32) | (((249u8 as u16) as i32) << 8)) as u32)
-                                    | ((242u8 as u32) << 16)),
-                                1,
-                            );
-                        }
-                        DK_LINTEL => {
-                            dashed(d, *q.offset(0isize), *q.offset(1isize), rail);
-                            dashed(d, *q.offset(2isize), *q.offset(3isize), rail);
-                        }
-                        DK_GATE => {
-                            let mut hinge: [V; 2] = [V::default(); 2];
-                            let mut latch: [V; 2] = [V::default(); 2];
-                            let n: i32 = gate_leaves(
-                                part,
-                                &raw mut hinge as *mut V,
-                                &raw mut latch as *mut V,
-                            );
-                            {
-                                let mut k: i32 = 0;
-                                while k < n {
-                                    {
-                                        let arm: V = sub(latch[k as usize], hinge[k as usize]);
-                                        let mut a: V = latch[k as usize];
-                                        {
-                                            let mut j: i32 = 1;
-                                            while j <= 18 {
-                                                {
-                                                    let b: V = add(
-                                                        hinge[k as usize],
-                                                        rotate(
-                                                            arm,
-                                                            ((((if k != 0 { (-1i32) } else { 1 })
-                                                                * j)
-                                                                as f64)
-                                                                * 3.141592653589793f64)
-                                                                / 36.0f64,
-                                                        ),
-                                                    );
-                                                    segment(d, a, b, rail, 1);
-                                                    a = b;
-                                                }
-                                                j += 1;
-                                            }
-                                        }
-                                        segment(d, hinge[k as usize], a, rail, 2);
-                                    }
-                                    k += 1;
-                                }
-                            }
-                            break 'cases2;
-                        }
-                        _ => {}
+        canvas.dash(layout.owner.point(c"a"), layout.owner.point(c"b"), rail);
+    }
+    for part in &layout.parts {
+        let q = &part.q;
+        match part.type_ {
+            DK_PLANK | DK_BORDER if canvas.on_dc() && tool_zoom() > 0.32 => {
+                canvas.polygon(q, edge, u32::MAX)
+            }
+            DK_JOINT => canvas.line(q[0], q[3], edge, 1),
+            DK_STEP | DK_STEP_BLOCK | DK_PAD => canvas.polygon(
+                q,
+                ink,
+                rgb(if part.type_ == DK_STEP {
+                    0xf3ede1
+                } else {
+                    0xe1dfdb
+                }),
+            ),
+            DK_COLUMN => canvas.polygon(q, ink, rgb(0xfcf9f2)),
+            DK_LINTEL => {
+                canvas.dash(q[0], q[1], rail);
+                canvas.dash(q[2], q[3], rail);
+            }
+            DK_GATE => {
+                let (leaves, n) = gate_openings(q);
+                for (k, (hinge, latch)) in leaves.into_iter().take(n).enumerate() {
+                    let arm = sub(latch, hinge);
+                    let mut a = latch;
+                    for j in 1..=18 {
+                        let turn = if k == 0 { j } else { -j };
+                        let b = add(
+                            hinge,
+                            rotate(arm, f64::from(turn) * std::f64::consts::PI / 36.),
+                        );
+                        canvas.line(a, b, rail, 1);
+                        a = b;
                     }
+                    canvas.line(hinge, a, rail, 2);
                 }
             }
-            i += 1;
+            _ => {}
         }
     }
-    plan_rails(d, &raw mut deck.rails, false);
-    free_deck(&raw mut deck);
+    plan_rails(canvas, drawing, &layout.rails, false);
 }
 
 fn offset_sides(points: &[V], half: f64, mut output: impl FnMut(usize, V, V)) {
@@ -6646,22 +6356,20 @@ unsafe fn linework(d: *mut Draw) {
         }
     }
     {
-        let mut j: i32 = 0;
-        'cycle3: while j < app().faces.get().n {
+        let drawing = PlanRef::from_raw(plan());
+        let lib = PlanRef::from_raw(scene_library().data);
+        let graph = FaceView::from_raw(app().faces.as_ptr());
+        let tags = drawing.field(c"roomTags");
+        for (i, room) in graph.rooms().iter().enumerate() {
+            let tag = tags.resolve_child(room.tag);
+            if room_platform_kind(lib, drawing, tag).is_none()
+                || !item_visible(drawing, c"roomTags", tag, c"decks", false)
             {
-                let t: *mut Json = (*app().faces.get().room.offset(j as isize)).tag;
-                if !is_platform(plan(), t)
-                    || !object_visible(plan(), t, c"decks".as_ptr().cast_mut(), false)
-                {
-                    {
-                        j += 1;
-                        continue 'cycle3;
-                    }
-                }
-                owner(d, t);
-                deck_plan(d, deck_layout(plan(), t, app().faces.as_ptr(), j));
+                continue;
             }
-            j += 1;
+            owner(d, tag.as_ptr().cast_mut());
+            let deck = deck_shape(lib, drawing, tag, Some(graph), i as i32, false);
+            deck_plan(&mut PlanCanvas::bind(&mut *d), drawing, &deck);
         }
     }
     let mut sets: [*mut i8; 9] = [
@@ -6692,7 +6400,16 @@ unsafe fn linework(d: *mut Draw) {
             {
                 let arr: *mut Json = get(plan(), sets[k as usize]);
                 if k == 4 {
-                    below_stairs(d, arr);
+                    if !(*d).dc.is_null() && app().level.get() > 0 {
+                        owner(d, null_mut());
+                        lower_stairs(
+                            &mut PlanCanvas::bind(&mut *d),
+                            PlanRef::from_raw(scene_library().data),
+                            PlanRef::from_raw(plan()),
+                            app().level.get(),
+                            FaceView::from_raw(app().faces.as_ptr()),
+                        );
+                    }
                 }
                 if k == 1 {
                     roof_plan(d, arr);
@@ -6820,7 +6537,16 @@ unsafe fn linework(d: *mut Draw) {
                             }
                             owner_layer(d, o, layer);
                             if k == 0 {
-                                deck_plan(d, deck_layout(plan(), o, null_mut::<Faces>(), -1i32));
+                                let drawing = PlanRef::from_raw(plan());
+                                let deck = deck_shape(
+                                    PlanRef::from_raw(scene_library().data),
+                                    drawing,
+                                    PlanRef::from_raw(o),
+                                    None,
+                                    -1,
+                                    false,
+                                );
+                                deck_plan(&mut PlanCanvas::bind(&mut *d), drawing, &deck);
                                 {
                                     i += 1;
                                     continue 'cycle7;
@@ -11829,7 +11555,14 @@ unsafe fn draw_all(d: *mut Draw) {
                         && (object_visible(p, w, c"decks".as_ptr().cast_mut(), false) as i32) != 0
                     {
                         owner(d, w);
-                        deck_plan(d, deck_railing(p, w, app().faces.as_ptr()));
+                        let drawing = PlanRef::from_raw(p);
+                        let deck = deck_rails(
+                            PlanRef::from_raw(scene_library().data),
+                            drawing,
+                            PlanRef::from_raw(w),
+                            Some(FaceView::from_raw(app().faces.as_ptr())),
+                        );
+                        deck_plan(&mut PlanCanvas::bind(&mut *d), drawing, &deck);
                     }
                     {
                         i += 1;
@@ -11925,9 +11658,10 @@ unsafe fn draw_all(d: *mut Draw) {
                     c"kind".as_ptr().cast_mut(),
                     c"railing".as_ptr().cast_mut(),
                 ) {
-                    let mut list: RailList = RailList::default();
-                    railing_runs(p, w, &raw mut list);
-                    plan_rails(d, &raw mut list, false);
+                    let drawing = PlanRef::from_raw(p);
+                    let mut rails = Rails::default();
+                    rails.wall(drawing, PlanRef::from_raw(w));
+                    plan_rails(&mut PlanCanvas::bind(&mut *d), drawing, &rails, false);
                 } else if is(
                     w,
                     c"kind".as_ptr().cast_mut(),
@@ -15649,21 +15383,20 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 );
             }
         } else if app().variant.get() == DRAW_RAILING {
-            let rail: *mut Json = railing_options();
-            let mut list: RailList = RailList::default();
-            setstr(
-                rail,
-                c"kind".as_ptr().cast_mut(),
-                c"railing".as_ptr().cast_mut(),
+            let mut rail = railing_draft();
+            let drawing = PlanRef::from_raw(plan());
+            rail.edit().set_text(c"kind", c"railing");
+            rail.edit().set_text(
+                c"levelId",
+                drawing.field(c"levels").at(app().level.get()).id(),
             );
-            setstr(rail, c"levelId".as_ptr().cast_mut(), level_id());
-            setpt(rail, c"a".as_ptr().cast_mut(), a);
-            setpt(rail, c"b".as_ptr().cast_mut(), b);
-            railing_runs(plan(), rail, &raw mut list);
+            rail.edit().set_point(c"a", a);
+            rail.edit().set_point(c"b", b);
+            let mut rails = Rails::default();
+            rails.wall(drawing, rail.view());
             d.selected = true;
-            plan_rails(&raw mut d, &raw mut list, false);
+            plan_rails(&mut PlanCanvas::bind(&mut d), drawing, &rails, false);
             d.selected = false;
-            drop(rail);
         } else if app().tool.get() >= EXTERIOR && app().tool.get() <= FOUNDATION {
             pending_wall(
                 &raw mut d,

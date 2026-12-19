@@ -1991,7 +1991,7 @@ impl<'a> DeckLayout<'a> {
 
 /// Hinge and latch points of each leaf, and the number of leaves. Wide
 /// openings get a pair that meets in the middle.
-fn gate_openings(q: &[V; 4]) -> ([(V, V); 2], usize) {
+pub(crate) fn gate_openings(q: &[V; 4]) -> ([(V, V); 2], usize) {
     let a = mul(add(q[0], q[3]), 0.5);
     let b = mul(add(q[1], q[2]), 0.5);
     let gap = mul(unit(sub(b, a)), 0.5);
@@ -2010,6 +2010,9 @@ fn gate_openings(q: &[V; 4]) -> ([(V, V); 2], usize) {
 /// points, though only one is written for a single leaf.
 #[no_mangle]
 pub unsafe extern "C" fn gate_leaves(gate: *mut DeckPart, hinge: *mut V, latch: *mut V) -> i32 {
+    if gate.is_null() || hinge.is_null() || latch.is_null() {
+        return 0;
+    }
     let (leaves, n) = gate_openings(&(*gate).q);
     for (i, &(a, b)) in leaves[..n].iter().enumerate() {
         hinge.add(i).write(a);

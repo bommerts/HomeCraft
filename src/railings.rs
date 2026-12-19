@@ -1166,31 +1166,33 @@ pub unsafe extern "C" fn well_guards(
     }
 }
 
+/// # Safety
+/// Read the active editor's current drawing defaults on its owner thread.
+pub(crate) unsafe fn railing_draft() -> json::Owned {
+    // Copy the preset before preparing any editable fields.
+    let style = unsafe { wall_preset(HALF_WALL, DRAW_RAILING).as_ref() }.map(|p| p.style);
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let name = style
+        .as_ref()
+        .map(|s| fixed_cstr(s))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| rail_style(drawing.settings().field(c"stairs")));
+    let mut draft = json::Owned::empty_object();
+    draft.edit().set_number(c"height", unsafe {
+        drawing_height(HALF_WALL, DRAW_RAILING)
+    });
+    draft.edit().set_number(c"thickness", unsafe {
+        drawing_width(HALF_WALL, DRAW_RAILING)
+    });
+    draft.edit().set_text(c"railStyle", name);
+    draft
+}
+
+/// # Safety
+/// The editor thread owns the presets. The caller owns the result.
 #[no_mangle]
 pub unsafe extern "C" fn railing_options() -> *mut Json {
-    let preset: *mut WallPreset = wall_preset(HALF_WALL, DRAW_RAILING);
-    let cfg: *mut Json = get(settings(plan()), c"stairs".as_ptr().cast_mut());
-    let o: *mut Json = node(OBJECT);
-    setnum(
-        o,
-        c"height".as_ptr().cast_mut(),
-        drawing_height(HALF_WALL, DRAW_RAILING),
-    );
-    setnum(
-        o,
-        c"thickness".as_ptr().cast_mut(),
-        drawing_width(HALF_WALL, DRAW_RAILING),
-    );
-    setstr(
-        o,
-        c"railStyle".as_ptr().cast_mut(),
-        if (*(&raw mut (*preset).style as *mut i8) as i32) != 0 {
-            (&raw mut (*preset).style as *mut i8)
-        } else {
-            rail_style(PlanRef::from_raw(cfg)).as_ptr().cast_mut()
-        },
-    );
-    return o;
+    unsafe { railing_draft() }.into_raw()
 }
 
 #[no_mangle]
