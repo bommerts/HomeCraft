@@ -1139,18 +1139,6 @@ fn prune_layers(mut plan: PlanEdit<'_>) {
     remove_bindings(&mut plan, remove, Vec::new());
 }
 
-/// Resolve a known group without scanning the drawing for the owner.
-pub(crate) fn on_visible_layer(
-    drawing: PlanRef<'_>,
-    group: &CStr,
-    item: PlanRef<'_>,
-    base: &CStr,
-    three: bool,
-) -> bool {
-    let layer = assigned_layer(drawing, group, item, Some(base)).unwrap_or(base);
-    layer_visible(drawing, layer, three)
-}
-
 #[no_mangle]
 pub unsafe extern "C" fn object_visible(
     p: *mut Json,

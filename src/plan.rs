@@ -3467,6 +3467,52 @@ mod canvas {
             // SAFETY: the pass consumes only this initialized slice.
             unsafe { path(self.0, points, closed, ink, fill, width) }
         }
+        pub(super) fn duct_hatch(
+            &mut self,
+            corners: &[V; 4],
+            u: V,
+            spacing: f64,
+            supply: bool,
+            col: u32,
+        ) {
+            if !self.exporting() && spacing * tool_zoom() < 2.5 {
+                return;
+            }
+            let normal = rotate(
+                u,
+                if supply {
+                    std::f64::consts::FRAC_PI_4
+                } else {
+                    -std::f64::consts::FRAC_PI_4
+                },
+            );
+            if let Some(writer) = self.writer() {
+                writer.pattern(
+                    corners,
+                    col,
+                    atan2(normal.y, normal.x) + std::f64::consts::FRAC_PI_2,
+                    spacing,
+                    false,
+                );
+                return;
+            }
+            let ink = blend_color(PALETTE.get().background, display_color(self.0, col), 0.45);
+            let Some(pen) = Pen::solid(1, ink) else {
+                return;
+            };
+            // SAFETY: the canvas keeps its destination alive. The selected
+            // pen is restored before either the pen or the canvas can be released.
+            if !self.on_dc() {
+                return;
+            }
+            let Some(stroke) = (unsafe { pen.select(self.0.dc) }) else {
+                return;
+            };
+            hatch_segments(corners, normal, spacing, |edge| {
+                stroke.line(&edge.map(pixel));
+            });
+        }
+
         pub(super) fn hatch(&mut self, points: &[V], angle: f64, spacing: f64, ink: u32) {
             if !self.0.sample.is_null() {
                 // SAFETY: the pass owns the separate sample tree.
@@ -4853,46 +4899,6 @@ fn hatch_segments(corners: &[V; 4], normal: V, spacing: f64, mut draw: impl FnMu
     }
 }
 
-unsafe fn duct_hatch(d: *mut Draw, corners: &[V; 4], u: V, spacing: f64, supply: bool, col: u32) {
-    // SAFETY: the drawing owns its output for this operation.
-    let (writer, dc) = unsafe { ((*d).writer, (*d).dc) };
-    if writer.is_null() && spacing * tool_zoom() < 2.5 {
-        return;
-    }
-    let normal = rotate(
-        u,
-        if supply {
-            std::f64::consts::FRAC_PI_4
-        } else {
-            -std::f64::consts::FRAC_PI_4
-        },
-    );
-    if let Some(writer) = unsafe { writer.as_mut() } {
-        writer.pattern(
-            corners,
-            col,
-            atan2(normal.y, normal.x) + std::f64::consts::FRAC_PI_2,
-            spacing,
-            false,
-        );
-        return;
-    }
-    let ink = blend_color(
-        PALETTE.get().background,
-        unsafe { display_color(&*d, col) },
-        0.45,
-    );
-    let Some(pen) = Pen::solid(1, ink) else {
-        return;
-    };
-    let Some(stroke) = (unsafe { pen.select(dc) }) else {
-        return;
-    };
-    hatch_segments(corners, normal, spacing, |edge| {
-        stroke.line(&edge.map(pixel));
-    });
-}
-
 #[derive(Clone, Copy)]
 struct DuctStyle {
     flex: bool,
@@ -4900,7 +4906,7 @@ struct DuctStyle {
     rectangular: bool,
 }
 
-unsafe fn duct_plan(d: *mut Draw, style: DuctStyle, q: &[V], width: f64, col: u32) {
+fn duct_plan(canvas: &mut PlanCanvas<'_>, style: DuctStyle, q: &[V], width: f64, col: u32) {
     let n = q.len();
     if n < 2 {
         return;
@@ -4911,22 +4917,21 @@ unsafe fn duct_plan(d: *mut Draw, style: DuctStyle, q: &[V], width: f64, col: u3
         left[i] = l;
         right[i] = r;
     });
-    let on_screen = !(*d).dc.is_null();
+    let on_screen = canvas.on_dc();
     for i in 1..n {
         let corners = [left[i - 1], left[i], right[i], right[i - 1]];
         if !on_screen {
-            path(d, &corners, true, col, col, 1);
+            canvas.polygon(&corners, col, col);
         } else if style.flex {
             for (a, b) in [(left[i - 1], left[i]), (right[i - 1], right[i])] {
                 if let Some(edge) = flex_curve(a, b, width, tool_zoom()) {
-                    path(d, &edge, false, col, u32::MAX, 1);
+                    canvas.polyline(&edge, col, 1);
                 } else {
-                    segment(d, a, b, col, 1);
+                    canvas.line(a, b, col, 1);
                 }
             }
         } else {
-            duct_hatch(
-                d,
+            canvas.duct_hatch(
                 &corners,
                 unit(sub(q[i], q[i - 1])),
                 clamp(width * 0.45, 2.5, 8.),
@@ -4936,16 +4941,14 @@ unsafe fn duct_plan(d: *mut Draw, style: DuctStyle, q: &[V], width: f64, col: u3
         }
     }
     if !style.flex && on_screen {
-        path(d, left, false, col, u32::MAX, 1);
-        path(d, right, false, col, u32::MAX, 1);
+        canvas.polyline(left, col, 1);
+        canvas.polyline(right, col, 1);
         if !style.rectangular {
-            let previous = std::mem::replace(&mut (*d).dash, 3);
-            path(d, q, false, col, u32::MAX, 1);
-            (*d).dash = previous;
+            canvas.with_dash(3, |c| c.polyline(q, col, 1));
         }
     }
     for i in [0, n - 1] {
-        segment(d, left[i], right[i], col, 1);
+        canvas.line(left[i], right[i], col, 1);
     }
 }
 
@@ -5063,24 +5066,20 @@ impl RunAppearance {
     }
 }
 
-unsafe fn run_plan(d: *mut Draw, o: *mut Json, tees: i32, preview: bool) {
-    // SAFETY: the active plan, catalog and run are live only for this read.
-    // The renderer works on owned geometry and labels, even during callbacks.
-    let run = unsafe {
-        RunAppearance::read(
-            PlanRef::from_raw(scene_library().data),
-            PlanRef::from_raw(plan()),
-            PlanRef::from_raw(o),
-            preview,
-            tool_zoom(),
-        )
-    };
-    if let Some(run) = run {
-        unsafe { draw_run(d, &run, tees) }
+fn run_plan(
+    canvas: &mut PlanCanvas<'_>,
+    lib: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    run: PlanRef<'_>,
+    tees: i32,
+    preview: bool,
+) {
+    if let Some(run) = RunAppearance::read(lib, drawing, run, preview, tool_zoom()) {
+        draw_run(canvas, &run, tees);
     }
 }
 
-unsafe fn draw_run(d: *mut Draw, run: &RunAppearance, tees: i32) {
+fn draw_run(canvas: &mut PlanCanvas<'_>, run: &RunAppearance, tees: i32) {
     let q = &run.points;
     let (Some(&start), Some(&end)) = (q.first(), q.last()) else {
         return;
@@ -5092,22 +5091,21 @@ unsafe fn draw_run(d: *mut Draw, run: &RunAppearance, tees: i32) {
     };
     let duct = run.duct.is_some();
     if let Some(style) = run.duct {
-        duct_plan(d, style, q, run.width, col);
+        duct_plan(canvas, style, q, run.width, col);
     } else {
-        let previous = (*d).dash;
         if let Some(dash) = run.dash {
-            (*d).dash = dash;
+            canvas.with_dash(dash, |c| c.polyline(q, col, run.line_width));
+        } else {
+            canvas.polyline(q, col, run.line_width);
         }
-        path(d, q, false, col, u32::MAX, run.line_width);
-        (*d).dash = previous;
-        if !(*d).dc.is_null() {
+        if canvas.on_dc() {
             let radius = clamp(2.2 / fmax(tool_zoom(), 0.01), 0.6, 3.);
             for turn in q.windows(3) {
-                disk_plan(d, turn[1], radius, col, col, 1);
+                canvas.disk(turn[1], radius, col, col, 1);
             }
             for (i, point) in [start, end].into_iter().enumerate() {
                 if tees & (1 << i) != 0 {
-                    disk_plan(d, point, radius * 1.15, col, col, 1);
+                    canvas.disk(point, radius * 1.15, col, col, 1);
                 }
             }
         }
@@ -5123,38 +5121,37 @@ unsafe fn draw_run(d: *mut Draw, run: &RunAppearance, tees: i32) {
         let bg = PALETTE.get().background;
         if rect {
             let corners = footprint_points(point, 0., radius * 2., radius * 2.);
-            path(d, &corners, true, col, bg, 1);
+            canvas.polygon(&corners, col, bg);
         } else {
-            disk_plan(d, point, radius, col, bg, 1);
+            canvas.disk(point, radius, col, bg, 1);
         }
         let k = if rect { radius } else { radius * 0.7071 };
         if duct {
-            segment(d, sub(point, v(k, k)), add(point, v(k, k)), col, 1);
+            canvas.line(sub(point, v(k, k)), add(point, v(k, k)), col, 1);
         }
         if !duct && up {
-            disk_plan(d, point, radius * 0.38, col, col, 1);
+            canvas.disk(point, radius * 0.38, col, col, 1);
         } else if !duct || up {
-            segment(d, sub(point, v(k, -k)), add(point, v(k, -k)), col, 1);
+            canvas.line(sub(point, v(k, -k)), add(point, v(k, -k)), col, 1);
         }
     }
     if let Some((center, height, angle)) = run.label_position {
-        styled_caption(
-            d,
+        canvas.caption(
             center,
-            run.label.as_ptr().cast_mut(),
+            &run.label,
             height,
             col,
             angle,
             !duct,
             false,
             !run.preview,
+            6,
         );
     }
     if let Some(label) = &run.length_label {
-        caption(
-            d,
+        canvas.label(
             add(end, v(20. / tool_zoom(), -16. / tool_zoom())),
-            label.as_ptr().cast_mut(),
+            label,
             12,
             PALETTE.get().line,
         );
@@ -5204,9 +5201,11 @@ pub unsafe extern "C" fn draw_run_example(dc: *mut c_void, r: tagRECT, runs: *mu
     // then restore it after the last independent drawing command.
     unsafe {
         draw_example_walls(&mut draw, &walls);
-        for run in &items {
-            draw_run(&mut draw, run, 0);
-        }
+    }
+    // SAFETY: this example owns the DC until the viewport guard drops.
+    let mut canvas = unsafe { PlanCanvas::bind(&mut draw) };
+    for run in &items {
+        draw_run(&mut canvas, run, 0);
     }
 }
 
@@ -5694,70 +5693,43 @@ unsafe fn linework(d: *mut Draw) {
                     }
                 }
                 if k == 3 {
+                    let drawing = PlanRef::from_raw(plan());
+                    let lib = PlanRef::from_raw(scene_library().data);
+                    let level = drawing.field(c"levels").at(app().level.get()).id();
                     let tees = if !(*d).dc.is_null() {
-                        run_connections(
-                            PlanRef::from_raw(scene_library().data),
-                            PlanRef::from_raw(plan()),
-                            Some(std::ffi::CStr::from_ptr(level_id())),
-                            PlanRef::empty(),
-                        )
-                        .0
+                        run_connections(lib, drawing, Some(level), PlanRef::empty()).0
                     } else {
                         Vec::new()
                     };
-                    {
-                        let mut group: i32 = 0;
-                        while group < 2 {
+                    for pipes in [false, true] {
+                        for (index, item) in drawing.field(c"mepRuns").children().enumerate() {
+                            let info = run_definition(lib, item);
+                            if !item.is(c"levelId", level)
+                                || info.is(c"family", c"pipe") != pipes
+                                || !item_visible(
+                                    drawing,
+                                    c"mepRuns",
+                                    item,
+                                    info.text(c"layer"),
+                                    false,
+                                )
                             {
-                                {
-                                    let mut i: i32 = 0;
-                                    'cycle6: while i < count(arr) {
-                                        {
-                                            let o: *mut Json = at(arr, i);
-                                            let info: *mut Json = run_info(o);
-                                            if !here(o)
-                                                || (is(
-                                                    info,
-                                                    c"family".as_ptr().cast_mut(),
-                                                    c"pipe".as_ptr().cast_mut(),
-                                                )
-                                                    as i32)
-                                                    != group
-                                                || !object_visible(
-                                                    plan(),
-                                                    o,
-                                                    text(info, c"layer".as_ptr().cast_mut()),
-                                                    false,
-                                                )
-                                            {
-                                                {
-                                                    i += 1;
-                                                    continue 'cycle6;
-                                                }
-                                            }
-                                            owner(d, o);
-                                            run_plan(
-                                                d,
-                                                o,
-                                                i32::from(
-                                                    tees.get(i as usize)
-                                                        .copied()
-                                                        .unwrap_or_default(),
-                                                ),
-                                                false,
-                                            );
-                                        }
-                                        i += 1;
-                                    }
-                                }
+                                continue;
                             }
-                            group += 1;
+                            owner(d, item.as_ptr().cast_mut());
+                            let shape = i32::from(tees.get(index).copied().unwrap_or_default());
+                            run_plan(
+                                &mut PlanCanvas::bind(&mut *d),
+                                lib,
+                                drawing,
+                                item,
+                                shape,
+                                false,
+                            );
                         }
                     }
-                    {
-                        k += 1;
-                        continue 'cycle4;
-                    }
+                    k += 1;
+                    continue 'cycle4;
                 }
                 {
                     let mut i: i32 = 0;
@@ -9672,7 +9644,7 @@ unsafe fn camera_plan(d: &mut Draw) {
         } else {
             c"cameras"
         };
-        if !on_visible_layer(drawing, c"cameras", camera, layer, false) {
+        if !item_visible(drawing, c"cameras", camera, layer, false) {
             continue;
         }
         unsafe {
@@ -9683,7 +9655,7 @@ unsafe fn camera_plan(d: &mut Draw) {
     let tool = unsafe { PlanRef::from_raw(editor.tool_options.get()) };
     for walk in drawing.field(c"walkPaths").children() {
         if !walk.is(c"levelId", floor.id())
-            || !on_visible_layer(drawing, c"walkPaths", walk, c"walk-paths", false)
+            || !item_visible(drawing, c"walkPaths", walk, c"walk-paths", false)
         {
             continue;
         }
@@ -12513,6 +12485,67 @@ fn draw_dim_handle(canvas: &mut PlanCanvas<'_>, code: i32, p: V) {
     }
 }
 
+fn draw_path_handles(
+    canvas: &mut PlanCanvas<'_>,
+    drawing: PlanRef<'_>,
+    lib: PlanRef<'_>,
+    row: PlanRef<'_>,
+    handles: &PathHandles,
+    cad: bool,
+    dimensions: bool,
+    size: f64,
+    zoom: f64,
+) {
+    let points = &handles.points;
+    let palette = PALETTE.get();
+    if cad && dimensions && row.is(c"kind", c"line") {
+        if let [a, b] = points.as_slice() {
+            canvas.dimension(drawing, *a, *b, -18. / zoom)
+        }
+    }
+    let midpoints = !cad || row.is(c"kind", c"polyline");
+    let offset = if !dimensions {
+        None
+    } else if handles.run {
+        let half = if run_definition(lib, row).is(c"family", c"duct") {
+            outside_width(lib, row) / 2.
+        } else {
+            0.
+        };
+        Some(half + 20. / zoom)
+    } else if handles.site {
+        Some(row.num(c"width") * 0.5 + 18. / zoom)
+    } else {
+        None
+    };
+    for (i, &a) in points.iter().enumerate() {
+        canvas.polygon(
+            &footprint_points(a, 0., size, size),
+            palette.line,
+            palette.handle,
+        );
+        if !midpoints {
+            continue;
+        }
+        let next = points
+            .get(i + 1)
+            .or_else(|| (!handles.open).then_some(&points[0]));
+        let Some(&b) = next else { continue };
+        if dist(a, b) * zoom >= handles.spacing() {
+            let diamond = footprint_points(
+                mul(add(a, b), 0.5),
+                std::f64::consts::FRAC_PI_4,
+                size * 0.8,
+                size * 0.8,
+            );
+            canvas.polygon(&diamond, palette.line, palette.secondary);
+            if let Some(gap) = offset {
+                canvas.dimension(drawing, a, b, gap)
+            }
+        }
+    }
+}
+
 fn draw_grips(canvas: &mut PlanCanvas<'_>, view: GripView<'_>, size: f64, zoom: f64) {
     let palette = PALETTE.get();
     let g = &view.grips;
@@ -13206,28 +13239,30 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             dashed(&raw mut d, a, b, PALETTE.get().line);
         }
     }
-    if !app().sketch.get().is_null() && (run_drawing() as i32) != 0 {
-        let preview: *mut Json = run_preview();
-        if !preview.is_null() {
-            run_plan(&raw mut d, preview, 0, true);
-            drop(preview);
+    if !app().sketch.get().is_null() && run_drawing() {
+        let sketch = PlanRef::from_raw(app().sketch.get());
+        let drawing = PlanRef::from_raw(plan());
+        let lib = PlanRef::from_raw(scene_library().data);
+        let level = drawing.field(c"levels").at(app().level.get()).id();
+        let mut canvas = PlanCanvas::bind(&mut d);
+        if let Some(preview) = draft_run(
+            lib,
+            drawing,
+            level,
+            run_kind(app().variant.get()),
+            sketch,
+            app().end.get(),
+            app().drag_shift.get(),
+            app().drag_ctrl.get(),
+        ) {
+            run_plan(&mut canvas, lib, drawing, preview.view(), 0, true);
         }
-        let mut box_: [V; 4] = [V::default(); 4];
-        footprint(
-            xy(at(app().sketch.get(), 0)),
-            0.0f64,
-            7.0f64 / tool_zoom(),
-            7.0f64 / tool_zoom(),
-            &raw mut box_ as *mut V,
-        );
-        path(
-            &raw mut d,
-            &box_,
-            true,
-            PALETTE.get().line,
-            PALETTE.get().line,
-            1,
-        );
+        if sketch.count() > 0 {
+            let width = 7. / tool_zoom();
+            let mark = footprint_points(sketch.at(0).xy(), 0., width, width);
+            let ink = PALETTE.get().line;
+            canvas.polygon(&mark, ink, ink);
+        }
     } else if count(app().sketch.get()) != 0 && !cad_drawing() && !note_sketch() {
         let mut q: [V; 1025] = [V::default(); 1025];
         let mut n: i32 = 0;
@@ -13353,8 +13388,10 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             app().end.get(),
         );
     }
-    let grip: f64 = ((2 * PALETTE.get().handle_size + 1) as f64) / tool_zoom();
+    let zoom = tool_zoom();
+    let grip = (2. * f64::from(PALETTE.get().handle_size) + 1.) / zoom;
     let drawing = PlanRef::from_raw(plan());
+    let library = PlanRef::from_raw(scene_library().data);
     let selected_item = live_selection(
         drawing,
         PlanRef::from_raw(app().room_refs.get()),
@@ -13362,131 +13399,29 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         app().sel.get(),
     );
     let prefs = PlanRef::from_raw(app().prefs.get());
-    // Own the selected vertices for the full pass, including the drag
-    // preview. A later message may replace the automatic site boundary.
-    let handles =
-        if app().tool.get() == SELECT_TOOL && selection_count() == 1 && !app().printing.get() {
-            selected_handles(selected_item.as_ptr().cast_mut())
-        } else {
-            PathHandles::default()
-        };
-    let mut ring = handles.points;
-    let run = !ring.is_empty() && handles.run;
-    let site = !ring.is_empty() && handles.site;
-    let open_ring = !ring.is_empty() && handles.open;
+    let single = app().tool.get() == SELECT_TOOL && selection_count() == 1;
+    let dimensions = prefs.option(c"temporaryDimensions", true);
+    // Copy vertices before drawing so a site preview can refresh its cache.
+    let mut handles = if single && !app().printing.get() {
+        selected_handles(selected_item)
+    } else {
+        PathHandles::default()
+    };
     let cad_item =
         selection_count() == 1 && selected_cad(drawing, app().level.get(), selected_item);
-    if cad_item
-        && selected_item.is(c"kind", c"line")
-        && ring.len() == 2
-        && prefs.option(c"temporaryDimensions", true)
-    {
-        PlanCanvas::bind(&mut d).dimension(drawing, ring[0], ring[1], -18. / tool_zoom());
-    }
-    {
-        let mut i = 0;
-        while i < ring.len() {
-            {
-                let a: V = ring[i];
-                let b: V = ring[(i + 1) % ring.len()];
-                let mut q: [V; 4] = [V::default(); 4];
-                footprint(a, 0.0f64, grip, grip, &raw mut q as *mut V);
-                path(
-                    &raw mut d,
-                    &q,
-                    true,
-                    PALETTE.get().line,
-                    PALETTE.get().handle,
-                    1,
-                );
-                if ((!cad_item
-                    || (is(
-                        app().sel.get(),
-                        c"kind".as_ptr().cast_mut(),
-                        c"polyline".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0)
-                    && (!open_ring || i + 1 < ring.len())
-                    && dist(a, b) * tool_zoom()
-                        >= ((if (run as i32) != 0 {
-                            36
-                        } else {
-                            (if (site as i32) != 0 { 28 } else { 22 })
-                        }) as f64))
-                {
-                    footprint(
-                        mul(add(a, b), 0.5f64),
-                        3.141592653589793f64 * 0.25f64,
-                        grip * 0.8f64,
-                        grip * 0.8f64,
-                        &raw mut q as *mut V,
-                    );
-                    path(
-                        &raw mut d,
-                        &q,
-                        true,
-                        PALETTE.get().line,
-                        PALETTE.get().secondary,
-                        1,
-                    );
-                    if (run as i32) != 0
-                        && (option(
-                            app().prefs.get(),
-                            c"temporaryDimensions".as_ptr().cast_mut(),
-                            true,
-                        ) as i32)
-                            != 0
-                    {
-                        let half: f64 = if (is(
-                            run_info(app().sel.get()),
-                            c"family".as_ptr().cast_mut(),
-                            c"duct".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                        {
-                            (run_width(app().sel.get()) / 2.0f64)
-                        } else {
-                            0.0f64
-                        };
-                        PlanCanvas::bind(&mut d).dimension(
-                            drawing,
-                            a,
-                            b,
-                            half + 20.0f64 / tool_zoom(),
-                        );
-                    } else if (site as i32) != 0
-                        && (option(
-                            app().prefs.get(),
-                            c"temporaryDimensions".as_ptr().cast_mut(),
-                            true,
-                        ) as i32)
-                            != 0
-                    {
-                        PlanCanvas::bind(&mut d).dimension(
-                            drawing,
-                            a,
-                            b,
-                            number(app().sel.get(), c"width".as_ptr().cast_mut(), 0.0f64) * 0.5f64
-                                + 18.0f64 / tool_zoom(),
-                        );
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    if app().tool.get() == SELECT_TOOL
-        && selection_count() == 1
-        && (option(
-            app().prefs.get(),
-            c"temporaryDimensions".as_ptr().cast_mut(),
-            true,
-        ) as i32)
-            != 0
-    {
-        let zoom = tool_zoom();
-        let gaps =
-            dimension_clearances(unsafe { PlanRef::from_raw(plan()) }, app().sel.get(), zoom);
+    draw_path_handles(
+        &mut PlanCanvas::bind(&mut d),
+        drawing,
+        library,
+        selected_item,
+        &handles,
+        cad_item,
+        dimensions,
+        grip,
+        zoom,
+    );
+    if single && dimensions {
+        let gaps = dimension_clearances(drawing, app().sel.get(), zoom);
         let ink = PALETTE.get().line;
         let mut canvas = unsafe { PlanCanvas::bind(&mut d) };
         for gap in gaps {
@@ -13589,7 +13524,6 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         draw_grips(&mut canvas, view, grip, tool_zoom());
         center
     });
-    let library = PlanRef::from_raw(scene_library().data);
     if selection_count() == 1
         && !app().printing.get()
         && catalog_definition(library, selected_item)
@@ -14190,47 +14124,40 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     let mut canvas = unsafe { PlanCanvas::bind(&mut d) };
                     draw_dimension(&mut canvas, &layout, true);
                 }
-            } else if run {
-                let draft: *mut Json = copy(app().sel.get());
-                if app().handle.get() < 100 {
-                    translate_body(draft, sub(b, a));
+            } else if !handles.points.is_empty() && handles.run {
+                if let Some(draft) = RunDrawing::new(library, drawing, prefs).dragged(
+                    selected_item,
+                    drag,
+                    keydown(83),
+                ) {
+                    run_plan(
+                        &mut PlanCanvas::bind(&mut d),
+                        library,
+                        drawing,
+                        draft.view(),
+                        0,
+                        true,
+                    );
                 }
-                if (app().handle.get() < 100
-                    || (edit_run_handle(draft, app().handle.get(), a, b, app().drag_ctrl.get())
-                        as i32)
-                        != 0)
-                {
-                    run_plan(&raw mut d, draft, 0, true);
-                }
-                drop(draft);
-            } else if !ring.is_empty()
-                && !get(app().sel.get(), c"speed".as_ptr().cast_mut()).is_null()
-                && !get(app().sel.get(), c"points".as_ptr().cast_mut()).is_null()
+            } else if !handles.points.is_empty()
+                && selected_item.has(c"speed")
+                && selected_item.has(c"points")
             {
-                let selected = PlanRef::from_raw(plan())
-                    .field(c"walkPaths")
-                    .resolve_child(app().sel.get());
-                if let Some(mut draft) = selected.duplicate() {
-                    let handle = app().handle.get();
-                    if handle < 100 {
-                        translate_body(draft.as_mut_ptr(), sub(b, a));
-                    }
-                    if handle < 100 || edit_ring_vertex(draft.as_mut_ptr(), handle, b) {
-                        draw_walk(
-                            &mut PlanCanvas::bind(&mut d),
-                            PlanRef::from_raw(plan()),
-                            draft.view(),
-                            true,
-                            PlanRef::empty(),
-                        );
-                    }
+                let selected = drawing.field(c"walkPaths").resolve_child(app().sel.get());
+                if let Some(draft) = dragged_walk(library, drawing, selected, drag) {
+                    draw_walk(
+                        &mut PlanCanvas::bind(&mut d),
+                        drawing,
+                        draft.view(),
+                        true,
+                        PlanRef::empty(),
+                    );
                 }
-            } else if !ring.is_empty() {
-                preview_ring(&mut ring, app().handle.get(), a, b);
-                path(
-                    &raw mut d,
-                    &ring,
-                    !open_ring,
+            } else if !handles.points.is_empty() {
+                preview_ring(&mut handles.points, drag.handle, a, b);
+                PlanCanvas::bind(&mut d).path(
+                    &handles.points,
+                    !handles.open,
                     PALETTE.get().line,
                     u32::MAX,
                     2,

@@ -1359,13 +1359,51 @@ impl Target {
     }
 }
 
-struct RunDrawing<'a> {
+pub(crate) struct RunDrawing<'a> {
     lib: PlanRef<'a>,
     plan: PlanRef<'a>,
     prefs: PlanRef<'a>,
 }
 
-impl RunDrawing<'_> {
+impl<'a> RunDrawing<'a> {
+    pub(crate) fn new(lib: PlanRef<'a>, plan: PlanRef<'a>, prefs: PlanRef<'a>) -> Self {
+        Self { lib, plan, prefs }
+    }
+
+    /// A preview always owns its points, including after a failed snap.
+    pub(crate) fn dragged(
+        &self,
+        item: PlanRef<'_>,
+        drag: ShapeDrag,
+        suppress: bool,
+    ) -> Option<json::Owned> {
+        let mut draft = item.duplicate()?;
+        if drag.handle < 100 {
+            ItemTransform::resolve(self.lib, self.plan, item).apply(
+                draft.edit(),
+                Transform {
+                    delta: sub(drag.dest, drag.start),
+                    ..Default::default()
+                },
+            );
+        } else {
+            let tolerance = clamp(8. / fmax(drag.zoom, 0.01), 0.1, 48.);
+            let edit = self.handle(
+                item,
+                drag.handle,
+                drag.start,
+                drag.dest,
+                drag.ctrl,
+                tolerance,
+                suppress,
+            )?;
+            if !commit_handle(draft.edit(), edit.index, edit.leg, edit.dest, &edit.key) {
+                return None;
+            }
+        }
+        Some(draft)
+    }
+
     fn grid(&self) -> f64 {
         let default = if plan_units(self.plan) >= MM {
             10. / 25.4
@@ -2015,14 +2053,15 @@ unsafe extern "C" fn finish_run(pts: *mut Json) {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn run_drawing() -> bool {
-    return app()
-        .sketch_done
-        .get()
-        .is_some_and(|done| std::ptr::fn_addr_eq(done, finish_run as SketchDone))
+pub extern "C" fn run_drawing() -> bool {
+    editor_available()
+        && app()
+            .sketch_done
+            .get()
+            .is_some_and(|done| std::ptr::fn_addr_eq(done, finish_run as SketchDone))
         && app().view.get() == PLAN_VIEW
         && !run_kind(app().variant.get()).is_empty()
-        && app().edit_mode.get() == 0;
+        && app().edit_mode.get() == 0
 }
 
 /// # Safety
@@ -2200,33 +2239,54 @@ pub unsafe extern "C" fn run_key(key: i32) -> bool {
     return true;
 }
 
+pub(crate) fn draft_run(
+    lib: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    level: &CStr,
+    kind: &CStr,
+    sketch: PlanRef<'_>,
+    end: V,
+    shift: bool,
+    ctrl: bool,
+) -> Option<json::Owned> {
+    if sketch.kind() != ARRAY || sketch.count() == 0 || dist(sketch.at(0).xy(), end) < 0.25 {
+        return None;
+    }
+    let mut run = run_spec(lib, drawing, kind, false);
+    let mut points = sketch.duplicate()?;
+    append_run_point(points.edit(), end, shift, ctrl, c"");
+    run.edit().replace(c"pts", points);
+    run.edit().set_text(c"levelId", level);
+    Some(run)
+}
+
+/// # Safety
+/// The editor's drawing, library and active sketch must be readable.
+/// The caller receives an independent preview and owns its release.
 #[no_mangle]
 pub unsafe extern "C" fn run_preview() -> *mut Json {
-    if !run_drawing()
-        || app().sketch.get().is_null()
-        || dist(xy(at(app().sketch.get(), 0)), app().end.get()) < 0.25f64
-    {
-        return null_mut::<Json>();
-    }
-    let mut run = run_spec(
-        PlanRef::from_raw(scene_library().data),
-        PlanRef::from_raw(plan()),
-        run_kind(app().variant.get()),
-        false,
-    );
-    let Some(mut pts) = PlanRef::from_raw(app().sketch.get()).duplicate() else {
+    if !run_drawing() {
         return null_mut();
+    }
+    let editor = app();
+    let (lib, drawing, sketch) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(editor.sketch.get()),
+        )
     };
-    append_run_point(
-        pts.edit(),
-        app().end.get(),
-        app().drag_shift.get(),
-        app().drag_ctrl.get(),
-        c"",
-    );
-    run.edit().replace(c"pts", pts);
-    run.edit().set_text(c"levelId", CStr::from_ptr(level_id()));
-    run.into_raw()
+    draft_run(
+        lib,
+        drawing,
+        drawing.field(c"levels").at(editor.level.get()).id(),
+        run_kind(editor.variant.get()),
+        sketch,
+        editor.end.get(),
+        editor.drag_shift.get(),
+        editor.drag_ctrl.get(),
+    )
+    .map_or(null_mut(), json::Owned::into_raw)
 }
 
 fn default_rise(lib: PlanRef<'_>, plan: PlanRef<'_>, run: PlanRef<'_>) -> f64 {
@@ -2901,6 +2961,57 @@ mod tests {
         }}}"#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn preview_moves_the_duct_without_editing_the_sketch_or_attachments() {
+        let lib = test_library();
+        let none = PlanRef::empty();
+        let drawing = RunDrawing::new(lib.view(), none, none);
+        let points = json::Owned::from_bytes(br#"[{"x":0,"y":0}]"#).unwrap();
+        let end = v(30., 0.);
+        let mut run = draft_run(
+            lib.view(),
+            none,
+            c"L",
+            c"supply-duct",
+            points.view(),
+            end,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(points.view().count(), 1);
+        assert_eq!(run.view().field(c"pts").count(), 2);
+        run.edit().set_text(c"endAt", c"vent");
+        let stamp = run.view().stamp(0);
+        let drag = ShapeDrag {
+            start: v(5., 0.),
+            dest: v(5., 8.),
+            handle: 101,
+            shift: false,
+            ctrl: true,
+            zoom: 1.,
+        };
+        for handle in [0, 101, 102] {
+            let preview = drawing
+                .dragged(run.view(), ShapeDrag { handle, ..drag }, true)
+                .unwrap();
+            assert!(!preview.view().has(c"endAt"));
+            assert_eq!(preview.view().field(c"pts").at(1).xy().y, 8.);
+        }
+        assert!(drawing
+            .dragged(
+                run.view(),
+                ShapeDrag {
+                    handle: i32::MAX,
+                    ..drag
+                },
+                true
+            )
+            .is_none());
+        assert_eq!(run.view().stamp(0), stamp);
+        assert!(!run.view().has(c"startAt"));
     }
 
     #[test]

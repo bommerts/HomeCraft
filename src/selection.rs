@@ -1749,13 +1749,7 @@ impl PathSpec {
 
     fn grip(self, points: PlanRef<'_>, q: V, zoom: f64, radius: i32, cad: bool) -> i32 {
         let n = points.count();
-        let spacing = if self.run {
-            36.0
-        } else if self.site {
-            28.0
-        } else {
-            22.0
-        };
+        let spacing = midpoint_spacing(self.run, self.site);
         for mid in [false, true] {
             if mid && cad && !self.cad_midpoints {
                 break;
@@ -1786,6 +1780,7 @@ impl PathSpec {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct PathHandles {
     pub(crate) points: Vec<V>,
     pub(crate) open: bool,
@@ -1793,14 +1788,19 @@ pub(crate) struct PathHandles {
     pub(crate) site: bool,
 }
 
-impl Default for PathHandles {
-    fn default() -> Self {
-        Self {
-            points: Vec::new(),
-            open: false,
-            run: false,
-            site: false,
-        }
+fn midpoint_spacing(run: bool, site: bool) -> f64 {
+    if run {
+        36.
+    } else if site {
+        28.
+    } else {
+        22.
+    }
+}
+
+impl PathHandles {
+    pub(crate) fn spacing(&self) -> f64 {
+        midpoint_spacing(self.run, self.site)
     }
 }
 
@@ -1808,34 +1808,37 @@ impl Default for PathHandles {
 /// Called by the editor with a live object. Only site_perimeter may
 /// manufacture a temporary boundary. Complete that operation before taking
 /// the short read borrow passed to the consumer.
-unsafe fn read_path<T>(o: *mut Json, read: impl FnOnce(PathSpec, PlanRef<'_>) -> T) -> T {
-    let info = unsafe {
-        let object = PlanRef::from_raw(o);
-        let group = entity_location(PlanRef::from_raw(plan()), object).map_or(c"", |(key, _)| key);
-        let run = !object.is_null()
-            && !run_definition(PlanRef::from_raw(scene_library().data), object).is_null();
-        PathSpec::describe(object, group, run)
+unsafe fn read_path<T>(object: PlanRef<'_>, read: impl FnOnce(PathSpec, PlanRef<'_>) -> T) -> T {
+    let (drawing, library) = unsafe {
+        (
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(scene_library().data),
+        )
     };
+    let group = entity_location(drawing, object).map_or(c"", |(key, _)| key);
+    let run = !object.is_null() && !run_definition(library, object).is_null();
+    let info = PathSpec::describe(object, group, run);
     let points = if !info.available {
         PlanRef::empty()
     } else if info.kind == PathKind::Terrain {
-        let shape = unsafe { PlanRef::from_raw(site_perimeter(o)) };
+        let shape = unsafe { PlanRef::from_raw(site_perimeter(object.as_ptr().cast_mut())) };
         if (2..=2048).contains(&shape.count()) {
             shape
         } else {
             PlanRef::empty()
         }
     } else {
-        unsafe { PlanRef::from_raw(o) }.field(info.key())
+        object.field(info.key())
     };
     read(info, points)
 }
 
 /// # Safety
-/// The selection must be readable for this short copy on the editor thread.
-pub(crate) unsafe fn selected_handles(o: *mut Json) -> PathHandles {
+/// The active drawing and terrain cache must stay live while copying
+/// the vertices. The returned coordinates are independent of the cache.
+pub(crate) unsafe fn selected_handles(object: PlanRef<'_>) -> PathHandles {
     unsafe {
-        read_path(o, |info, list| PathHandles {
+        read_path(object, |info, list| PathHandles {
             points: list.children().map(PlanRef::xy).collect(),
             open: info.open,
             run: info.run,
@@ -1860,7 +1863,7 @@ pub unsafe extern "C" fn open_edit_path(o: *mut Json) -> bool {
 /// The caller must finish reading it before further editor operations.
 #[no_mangle]
 pub unsafe extern "C" fn editable_ring(o: *mut Json) -> *mut Json {
-    unsafe { read_path(o, |_, list| list.as_ptr().cast_mut()) }
+    unsafe { read_path(PlanRef::from_raw(o), |_, list| list.as_ptr().cast_mut()) }
 }
 
 /// # Safety
@@ -1869,7 +1872,11 @@ pub(crate) unsafe fn selected_grip(o: *mut Json, q: V) -> i32 {
     let cad = unsafe { cad_selected(o) };
     let radius = unsafe { handle_radius() };
     let zoom = tool_zoom();
-    unsafe { read_path(o, |info, points| info.grip(points, q, zoom, radius, cad)) }
+    unsafe {
+        read_path(PlanRef::from_raw(o), |info, points| {
+            info.grip(points, q, zoom, radius, cad)
+        })
+    }
 }
 
 /// # Safety
@@ -2016,6 +2023,66 @@ impl VertexEdit {
     }
 }
 
+/// Use the same vertex decoder as a committed edit, but write only
+/// to the preview. The path and its timing keys remain untouched.
+pub(crate) fn dragged_walk(
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    path: PlanRef<'_>,
+    drag: ShapeDrag,
+) -> Option<json::Owned> {
+    let info = PathSpec::describe(path, c"walkPaths", false);
+    if !info.available || info.kind != PathKind::Walk {
+        return None;
+    }
+    let mut draft = path.duplicate()?;
+    if drag.handle < 100 {
+        ItemTransform::resolve(library, drawing, path).apply(
+            draft.edit(),
+            Transform {
+                delta: sub(drag.dest, drag.start),
+                ..Default::default()
+            },
+        );
+    } else {
+        let points = path.field(info.key());
+        let edit = VertexEdit::decode(drag.handle, drag.dest, points.count())?;
+        let next = edit.draft(info, points, false)?;
+        edit.apply(draft.edit(), info, next);
+    }
+    Some(draft)
+}
+
+#[test]
+fn walk_drag_rejects_stale_handles_and_keeps_the_original_key_points() {
+    let path =
+        json::Owned::from_bytes(br#"{"speed":2,"points":[{"x":0,"y":0},{"x":24,"y":0}]}"#).unwrap();
+    let before = path.view().stamp(0);
+    let preview = |handle, dest| {
+        dragged_walk(
+            PlanRef::empty(),
+            PlanRef::empty(),
+            path.view(),
+            ShapeDrag {
+                start: v(0., 0.),
+                dest,
+                handle,
+                shift: false,
+                ctrl: false,
+                zoom: 1.,
+            },
+        )
+    };
+    let split = preview(101, v(12., 5.)).unwrap();
+    assert_eq!(split.view().field(c"points").count(), 3);
+    assert_eq!(split.view().field(c"points").at(1).xy().y, 5.);
+    assert!(preview(104, v(6., 8.)).is_none());
+    assert!(preview(102, v(0.125, 0.)).is_none());
+    let moved = preview(0, v(5., 8.)).unwrap();
+    assert_eq!(moved.view().field(c"points").at(0).xy().x, 5.);
+    assert_eq!(path.view().stamp(0), before);
+}
+
 /// # Safety
 /// Supply the current editable object on the editor thread or a detached
 /// copy used to draw a preview. The geometry is never borrowed across edits.
@@ -2028,7 +2095,7 @@ pub unsafe extern "C" fn edit_ring_vertex(o: *mut Json, handle: i32, dest: V) ->
     // terrain cache. Only a detached copy leaves this read pass.
     let arc = unsafe { PlanRef::from_raw(o) }.is(c"kind", c"arc");
     let change = unsafe {
-        read_path(o, |info, points| {
+        read_path(PlanRef::from_raw(o), |info, points| {
             let edit = VertexEdit::decode(handle, dest, points.count())?;
             let draft = if info.run {
                 None
