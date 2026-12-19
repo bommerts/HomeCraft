@@ -625,164 +625,112 @@ pub unsafe extern "C" fn basin_outline(c: Cabinet, b: Basin, grow: f64) -> *mut 
     return ring;
 }
 
+impl Footprint {
+    pub(crate) fn corners(&self) -> &[V] {
+        self.pt.get(..self.n as usize).unwrap_or_default()
+    }
+}
+
+/// Work with local coordinates and edge classifications together. The
+/// native cabinet's borrowed pointer fields are never inspected here.
+fn cabinet_footprint(c: Cabinet, kind: &CStr, props: PlanRef<'_>, counter: bool) -> Footprint {
+    let w = c.width * 0.5;
+    let d = c.depth * 0.5;
+    let mut f = Footprint::default();
+    let mut corner = |x, y, side| {
+        let index = f.n as usize;
+        f.pt[index] = cabinet_xy(c, x, y);
+        f.edge[index] = side;
+        f.n += 1;
+    };
+    corner(-w, -d, CAB_BACK);
+    corner(w, -d, CAB_SIDE);
+    match kind.to_bytes() {
+        b"corner" if !props.is(c"cornerType", c"blind") && w > 3. && d > 3. => {
+            let l = fmin(24., fmin(c.width, c.depth) - 6.);
+            corner(w, l - d, CAB_FRONT);
+            corner(l - w, l - d, CAB_FRONT);
+            corner(l - w, d, CAB_SIDE);
+            corner(-w, d, CAB_BACK);
+        }
+        b"wall-corner" => {
+            let l = fmin(12., fmin(w, d));
+            corner(w, l - d, CAB_FRONT);
+            corner(l - w, d, CAB_SIDE);
+            corner(-w, d, CAB_BACK);
+        }
+        b"end" => {
+            let cut = clamp(c.depth - 3., 0.1, fmin(c.width, c.depth));
+            corner(w, d - cut, CAB_FRONT);
+            if c.width > cut + 0.01 {
+                corner(w - cut, d, CAB_FRONT);
+                corner(-w, d, CAB_SIDE);
+            } else {
+                corner(w - cut, d, CAB_SIDE);
+            }
+        }
+        b"shelf-end" => {
+            f.n = 1;
+            for i in 0..=10 {
+                let a = (f64::from(i) * std::f64::consts::PI) / 20.;
+                let x = -w + c.width * cos(a);
+                let y = -d + c.depth * sin(a);
+                let j = f.n as usize;
+                f.pt[j] = cabinet_xy(c, x, y);
+                f.edge[j] = if i == 10 { CAB_SIDE } else { CAB_FRONT };
+                f.n += 1;
+            }
+        }
+        _ => {
+            corner(w, d, CAB_FRONT);
+            if counter {
+                let bowls = lay_out_basins(c, props, kind);
+                if let Some(b) = bowls.as_slice().first().filter(|b| b.apron) {
+                    let r = b.w * 0.5;
+                    let y = d - b.d;
+                    corner(r, d, CAB_CUT);
+                    corner(r, y, CAB_CUT);
+                    corner(-r, y, CAB_CUT);
+                    corner(-r, d, CAB_FRONT);
+                }
+            }
+            corner(-w, d, CAB_SIDE);
+        }
+    }
+    if cross(c.u, c.d) < 0. {
+        let len = f.n as usize;
+        f.pt[..len].reverse();
+        // The edge index follows the start of the edge, not its end.
+        f.edge[..len].reverse();
+        f.edge[..len].rotate_left(1);
+    }
+    f
+}
+
+pub(crate) fn cabinet_boundary<'a>(
+    lookup: SurfaceLookup<'a>,
+    item: PlanRef<'a>,
+    counter: bool,
+) -> Footprint {
+    let spec = cabinet_spec(lookup.loaded, item);
+    cabinet_footprint(
+        cabinet_dimensions(lookup, item),
+        spec.text(c"type"),
+        item.field(c"props"),
+        counter,
+    )
+}
+
+/// # Safety
+/// The native type name is terminated or null and properties are readable.
 #[no_mangle]
 pub unsafe extern "C" fn cabinet_outline(c: Cabinet, counter: bool) -> Footprint {
-    let w: f64 = c.width * 0.5f64;
-    let d: f64 = c.depth * 0.5f64;
-    let mut f: Footprint = Footprint {
-        pt: {
-            let mut values = [V::default(); 16];
-            values[0] = V { x: -w, y: -d };
-            values[1] = V { x: w, y: -d };
-            values[2] = V { x: w, y: d };
-            values[3] = V { x: -w, y: d };
-            values
-        },
-        edge: {
-            let mut values = [0; 16];
-            values[0] = CAB_BACK;
-            values[1] = CAB_SIDE;
-            values[2] = CAB_FRONT;
-            values[3] = CAB_SIDE;
-            values
-        },
-        n: 4,
+    let kind = if c.type_.is_null() {
+        c""
+    } else {
+        unsafe { CStr::from_ptr(c.type_) }
     };
-    if strcmp(c.type_, c"corner".as_ptr().cast_mut()) == 0
-        && !is(
-            c.props,
-            c"cornerType".as_ptr().cast_mut(),
-            c"blind".as_ptr().cast_mut(),
-        )
-        && w > 3.0f64
-        && d > 3.0f64
-    {
-        let l: f64 = fmin(24.0f64, fmin(c.width, c.depth) - 6.0f64);
-        f = Footprint {
-            pt: {
-                let mut values = [V::default(); 16];
-                values[0] = V { x: -w, y: -d };
-                values[1] = V { x: w, y: -d };
-                values[2] = V { x: w, y: l - d };
-                values[3] = V { x: l - w, y: l - d };
-                values[4] = V { x: l - w, y: d };
-                values[5] = V { x: -w, y: d };
-                values
-            },
-            edge: {
-                let mut values = [0; 16];
-                values[0] = CAB_BACK;
-                values[1] = CAB_SIDE;
-                values[2] = CAB_FRONT;
-                values[3] = CAB_FRONT;
-                values[4] = CAB_SIDE;
-                values[5] = CAB_BACK;
-                values
-            },
-            n: 6,
-        };
-    } else if strcmp(c.type_, c"wall-corner".as_ptr().cast_mut()) == 0 {
-        let l: f64 = fmin(12.0f64, fmin(w, d));
-        f = Footprint {
-            pt: {
-                let mut values = [V::default(); 16];
-                values[0] = V { x: -w, y: -d };
-                values[1] = V { x: w, y: -d };
-                values[2] = V { x: w, y: l - d };
-                values[3] = V { x: l - w, y: d };
-                values[4] = V { x: -w, y: d };
-                values
-            },
-            edge: {
-                let mut values = [0; 16];
-                values[0] = CAB_BACK;
-                values[1] = CAB_SIDE;
-                values[2] = CAB_FRONT;
-                values[3] = CAB_SIDE;
-                values[4] = CAB_BACK;
-                values
-            },
-            n: 5,
-        };
-    } else if strcmp(c.type_, c"end".as_ptr().cast_mut()) == 0 {
-        let cut: f64 = clamp(c.depth - 3.0f64, 0.1f64, fmin(c.width, c.depth));
-        f.pt[2] = v(w, d - cut);
-        f.pt[3] = v(w - cut, d);
-        if c.width > cut + 0.01f64 {
-            f.pt[4] = v(-w, d);
-            f.edge[3] = CAB_FRONT;
-            f.edge[4] = CAB_SIDE;
-            f.n += 1;
-        }
-    } else if strcmp(c.type_, c"shelf-end".as_ptr().cast_mut()) == 0 {
-        f.n = 12;
-        {
-            let mut i: i32 = 0;
-            while i <= 10 {
-                {
-                    f.pt[(i + 1) as usize] = v(
-                        (-w) + c.width * cos(((i as f64) * 3.141592653589793f64) / 20.0f64),
-                        (-d) + c.depth * sin(((i as f64) * 3.141592653589793f64) / 20.0f64),
-                    );
-                    f.edge[(i + 1) as usize] = if i == 10 { CAB_SIDE } else { CAB_FRONT };
-                }
-                i += 1;
-            }
-        }
-    } else if counter {
-        if let Some(bowl) = cabinet_bowls(c).as_slice().first().filter(|b| b.apron) {
-            let r: f64 = bowl.w * 0.5f64;
-            let y: f64 = d - bowl.d;
-            f = Footprint {
-                pt: {
-                    let mut values = [V::default(); 16];
-                    values[0] = V { x: -w, y: -d };
-                    values[1] = V { x: w, y: -d };
-                    values[2] = V { x: w, y: d };
-                    values[3] = V { x: r, y: d };
-                    values[4] = V { x: r, y: y };
-                    values[5] = V { x: -r, y: y };
-                    values[6] = V { x: -r, y: d };
-                    values[7] = V { x: -w, y: d };
-                    values
-                },
-                edge: {
-                    let mut values = [0; 16];
-                    values[0] = CAB_BACK;
-                    values[1] = CAB_SIDE;
-                    values[2] = CAB_FRONT;
-                    values[3] = CAB_CUT;
-                    values[4] = CAB_CUT;
-                    values[5] = CAB_CUT;
-                    values[6] = CAB_FRONT;
-                    values[7] = CAB_SIDE;
-                    values
-                },
-                n: 8,
-            };
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < f.n {
-            f.pt[i as usize] = cabinet_xy(c, f.pt[i as usize].x, f.pt[i as usize].y);
-            i += 1;
-        }
-    }
-    if cross(c.u, c.d) < 0.0f64 {
-        let mut copy0: Footprint = f;
-        {
-            let mut i: i32 = 0;
-            while i < f.n {
-                {
-                    f.pt[i as usize] = copy0.pt[(f.n - 1 - i) as usize];
-                    f.edge[i as usize] = copy0.edge[((2 * f.n - 2 - i) % f.n) as usize];
-                }
-                i += 1;
-            }
-        }
-    }
-    return f;
+    cabinet_footprint(c, kind, unsafe { PlanRef::from_raw(c.props) }, counter)
 }
 
 #[repr(C)]

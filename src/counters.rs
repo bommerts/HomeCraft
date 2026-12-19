@@ -1017,11 +1017,17 @@ unsafe fn record_top(r: &mut Run<'_>, mut t: Counter, first_cell: usize) {
         {
             continue;
         }
-        let cut = counter_cutout(o);
-        if count(cut) >= 3 && nodes(cut).all(|p| in_outline(t.outline, xy(p))) {
-            push(t.holes, cut);
-        } else {
-            drop(cut);
+        let Some(cut) = fixture_hole(unsafe { PlanRef::from_raw(scene_library().data) }, item)
+        else {
+            continue;
+        };
+        if cut.view().count() >= 3
+            && cut
+                .view()
+                .children()
+                .all(|pt| in_outline(t.outline, pt.xy()))
+        {
+            unsafe { PlanEdit::from_raw(t.holes) }.append_owned(cut);
         }
     }
     t.area = fabs(polygon_signed_area(t.outline));

@@ -2450,12 +2450,12 @@ unsafe fn snap_features(s: &mut Snap, drawing: bool) {
                             if strcmp(group, c"objects".as_ptr().cast_mut()) == 0
                                 && !cabinet_type(o).is_null()
                             {
-                                let mut outline0: Footprint = cabinet_outline(cabinet(p, o), false);
-                                snap_ring(
-                                    s,
-                                    outline0.pt.get(..outline0.n as usize).unwrap_or_default(),
-                                    drawing,
+                                let outline = cabinet_boundary(
+                                    unsafe { SurfaceLookup::active(p) },
+                                    unsafe { PlanRef::from_raw(o) },
+                                    false,
                                 );
+                                snap_ring(s, outline.corners(), drawing);
                                 if s.options.centers {
                                     snap_to(s, xy(o), 1, false, SNAP_CENTER);
                                 }

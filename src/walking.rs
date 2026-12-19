@@ -472,19 +472,14 @@ unsafe fn object_blocks(w: *mut WalkWorld, level: *mut Json) {
                             continue 'cycle1;
                         }
                     }
-                    let mut shape: Footprint = cabinet_outline(c, false);
-                    {
-                        let mut j: i32 = 0;
-                        while j < shape.n {
-                            (*w).block(
-                                shape.pt[j as usize],
-                                shape.pt[((j + 1) % shape.n) as usize],
-                                1.0f64,
-                                bottom,
-                                bottom + c.height + 2.0f64,
-                            );
-                            j += 1;
-                        }
+                    let shape = cabinet_boundary(
+                        unsafe { SurfaceLookup::active(p) },
+                        unsafe { PlanRef::from_raw(o) },
+                        false,
+                    );
+                    let points = shape.corners();
+                    for (&a, &b) in points.iter().zip(points.iter().cycle().skip(1)) {
+                        (*w).block(a, b, 1., bottom, bottom + c.height + 2.);
                     }
                 } else if is(
                     get(definition(scene_library(), o), c"fx".as_ptr().cast_mut()),

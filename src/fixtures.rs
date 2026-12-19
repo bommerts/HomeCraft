@@ -1,15 +1,5 @@
 use crate::*;
 use std::ffi::{CStr, CString};
-unsafe fn item_of(o: *mut Json) -> *mut Json {
-    return get(
-        get(scene_library().data, c"items".as_ptr().cast_mut()),
-        text(o, c"catalogId".as_ptr().cast_mut()),
-    );
-}
-
-unsafe fn fixture(o: *mut Json) -> *mut Json {
-    return get(item_of(o), c"fx".as_ptr().cast_mut());
-}
 
 fn thousandth(x: f64) -> f64 {
     return round(x * 1000.0f64) / 1000.0f64;
@@ -19,40 +9,46 @@ fn at_precision(q: V) -> V {
     return v(thousandth(q.x), thousandth(q.y));
 }
 
-unsafe fn angle_diff(angle: f64) -> f64 {
-    return remainder(angle, 2.0f64 * 3.141592653589793f64);
+fn angle_diff(angle: f64) -> f64 {
+    // SAFETY: scalar CRT remainder rounds the quotient to nearest even.
+    unsafe { remainder(angle, std::f64::consts::TAU) }
 }
 
-unsafe fn needs_surface(o: *mut Json) -> bool {
-    return (*text(item_of(o), c"special".as_ptr().cast_mut()) as i32) != 0;
+pub(crate) fn counter_item(lib: PlanRef<'_>, item: PlanRef<'_>) -> bool {
+    catalog_item(lib, item).is(c"special", c"counter")
 }
 
+pub(crate) fn carries_fixture(lib: PlanRef<'_>, parent: PlanRef<'_>, item: PlanRef<'_>) -> bool {
+    !parent.same_node(item)
+        && !parent.id().is_empty()
+        && item.field(c"host").is(c"id", parent.id())
+        && item.is(c"levelId", parent.text(c"levelId"))
+        && counter_item(lib, item)
+}
+
+/// # Safety
+/// The object and catalog are readable.
 #[no_mangle]
 pub unsafe extern "C" fn inserted_item(o: *mut Json) -> bool {
-    return is(
-        item_of(o),
-        c"special".as_ptr().cast_mut(),
-        c"counter".as_ptr().cast_mut(),
-    );
+    unsafe {
+        counter_item(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(o),
+        )
+    }
 }
 
+/// # Safety
+/// Both objects and the catalog are readable.
 #[no_mangle]
 pub unsafe extern "C" fn carries_object(parent: *mut Json, o: *mut Json) -> bool {
-    return parent != o
-        && (*id(parent) as i32) != 0
-        && (is(
-            get(o, c"host".as_ptr().cast_mut()),
-            c"id".as_ptr().cast_mut(),
-            id(parent),
-        ) as i32)
-            != 0
-        && (is(
-            o,
-            c"levelId".as_ptr().cast_mut(),
-            text(parent, c"levelId".as_ptr().cast_mut()),
-        ) as i32)
-            != 0
-        && (inserted_item(o) as i32) != 0;
+    unsafe {
+        carries_fixture(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(parent),
+            PlanRef::from_raw(o),
+        )
+    }
 }
 
 fn catalog_item<'a>(lib: PlanRef<'a>, item: PlanRef<'_>) -> PlanRef<'a> {
@@ -99,25 +95,409 @@ fn fixture_offset(spec: PlanRef<'_>) -> f64 {
     }
 }
 
-unsafe fn support_height(p: *mut Json, o: *mut Json, counter: bool) -> f64 {
-    surface_height(
-        unsafe { SurfaceLookup::active(p) },
-        unsafe { PlanRef::from_raw(o) },
-        counter,
-    )
-    .unwrap_or(f64::NAN)
-}
-
-unsafe fn over_support(p: *mut Json, o: *mut Json, pos: V) -> bool {
-    if !cabinet_type(o).is_null() {
-        let mut fp: Footprint = cabinet_outline(cabinet(p, o), true);
-        return inside(pos, &raw mut fp.pt as *mut V, fp.n);
+fn over_support<'a>(lookup: SurfaceLookup<'a>, parent: PlanRef<'a>, pos: V) -> bool {
+    if !cabinet_spec(lookup.loaded, parent).is_null() {
+        return contains(cabinet_boundary(lookup, parent, true).corners(), pos);
     }
-    let local: V = rotate(sub(pos, xy(o)), -num(o, c"rotation".as_ptr().cast_mut()));
-    return fabs(local.x) <= num(o, c"width".as_ptr().cast_mut()) * 0.5f64 + 0.0001f64
-        && fabs(local.y) <= num(o, c"depth".as_ptr().cast_mut()) * 0.5f64 + 0.0001f64;
+    let local = rotate(sub(pos, parent.xy()), -parent.num(c"rotation"));
+    fabs(local.x) <= parent.num(c"width") * 0.5 + 0.0001
+        && fabs(local.y) <= parent.num(c"depth") * 0.5 + 0.0001
 }
 
+#[derive(Clone, Copy)]
+struct Support<'a> {
+    index: i32,
+    item: PlanRef<'a>,
+    height: f64,
+}
+
+#[derive(Clone, Copy)]
+struct Mount<'a> {
+    surfaces: SurfaceLookup<'a>,
+    item: PlanRef<'a>,
+    spec: PlanRef<'a>,
+}
+
+impl<'a> Mount<'a> {
+    fn read(surfaces: SurfaceLookup<'a>, item: PlanRef<'a>) -> Self {
+        Self {
+            surfaces,
+            item,
+            spec: catalog_item(surfaces.loaded, item),
+        }
+    }
+
+    fn row(library: PlanRef<'a>, plan: PlanRef<'a>, index: i32) -> Self {
+        Self::read(
+            SurfaceLookup {
+                library,
+                loaded: library,
+                plan,
+            },
+            plan.field(c"objects").at(index),
+        )
+    }
+
+    fn counter(self) -> bool {
+        self.spec.is(c"special", c"counter")
+    }
+
+    fn height(self, parent: PlanRef<'a>) -> Option<f64> {
+        surface_height(self.surfaces, parent, self.counter())
+    }
+
+    fn same_floor(self, parent: PlanRef<'a>) -> bool {
+        !parent.same_node(self.item) && parent.is(c"levelId", self.item.text(c"levelId"))
+    }
+
+    fn support(self, pos: V) -> Option<Support<'a>> {
+        let mut lower: Option<Support<'_>> = None;
+        let mut upper: Option<Support<'_>> = None;
+        let id = self.item.id();
+        let objects = self.surfaces.plan.field(c"objects");
+        for index in 0..objects.count() {
+            let item = objects.at(index);
+            if !self.same_floor(item) || (!id.is_empty() && item.field(c"host").is(c"id", id)) {
+                continue;
+            }
+            let Some(height) = self.height(item) else {
+                continue;
+            };
+            if !over_support(self.surfaces, item, pos) {
+                continue;
+            }
+            let candidate = Support {
+                index,
+                item,
+                height,
+            };
+            // A work surface takes precedence over overhead furniture.
+            if self.counter() || item.num(c"elevation") < 12. {
+                if lower.is_none_or(|s| height > s.height) {
+                    lower = Some(candidate)
+                }
+            } else if upper.is_none_or(|s| height < s.height) {
+                upper = Some(candidate)
+            }
+        }
+        lower.or(upper)
+    }
+
+    fn builtin(self, parent: PlanRef<'a>) -> Option<Builtin> {
+        let kind = cabinet_spec(self.surfaces.loaded, parent);
+        if kind.is_null() {
+            return None;
+        }
+        let family = self.spec.field(c"fx").text(c"family");
+        let island = kind.is(c"type", c"island");
+        let props = parent.field(c"props");
+        if family.to_bytes().windows(4).any(|w| w == b"sink") {
+            Some(if kind.is(c"type", c"sink") {
+                Builtin::Clear(c"sink")
+            } else if kind.is(c"family", c"vanity") {
+                Builtin::Clear(c"vanitySink")
+            } else if island && props.is(c"fixture", c"sink") {
+                Builtin::Clear(c"fixture")
+            } else {
+                Builtin::EnsureProps
+            })
+        } else if family == c"cooktop" && island && props.is(c"fixture", c"cooktop") {
+            Some(Builtin::Clear(c"fixture"))
+        } else {
+            None
+        }
+    }
+
+    fn land(self, pos: V) -> Option<MountChange> {
+        if self.spec.text(c"special").is_empty() {
+            return None;
+        }
+        let target = self.support(pos).or_else(|| self.support(self.item.xy()));
+        let mut change = Placement::read(self.item);
+        let mut builtin = None;
+        if let Some(s) = target {
+            if self.counter() {
+                let c = cabinet_dimensions(self.surfaces, s.item);
+                let angle = s.item.num(c"rotation");
+                let pi = std::f64::consts::PI;
+                let quarter =
+                    round(angle_diff(self.item.num(c"rotation") - angle) * 2. / pi) * pi * 0.5;
+                let dx = if cabinet_spec(self.surfaces.loaded, s.item).is(c"type", c"vanity-double")
+                {
+                    let side = if dot(sub(pos, c.center), c.u) < 0. {
+                        -1.
+                    } else {
+                        1.
+                    };
+                    side * (c.width * 0.25 + 1.)
+                } else {
+                    0.
+                };
+                change.turn = Some(angle_diff(angle + quarter));
+                change.xy = Some(at_precision(cabinet_xy(c, dx, (c.seat + c.overhang) * 0.5)));
+                // Preview objects have no ID and must leave the cabinet intact.
+                if !self.item.id().is_empty() {
+                    builtin = self.builtin(s.item).map(|b| (s.index, b))
+                }
+            } else if !over_support(self.surfaces, s.item, self.item.xy()) {
+                change.xy = Some(at_precision(pos));
+            }
+        }
+        let mut result = change.attach(self.spec, target.map(|s| (s.item, s.height)), f64::NAN);
+        result.builtin = builtin;
+        Some(result)
+    }
+
+    fn follow(self, parent: PlanRef<'a>) -> Option<Follow> {
+        let host = self.item.field(c"host");
+        if host.id().is_empty()
+            || !parent.is(c"id", host.id())
+            || !parent.is(c"levelId", self.item.text(c"levelId"))
+        {
+            return None;
+        }
+        let top = self.height(parent)?;
+        let z = self.item.num(c"elevation");
+        let dz = if fabs(z - host.num(c"z")) > 0.0001 {
+            z - top
+        } else {
+            host.num(c"dz")
+        };
+        let r = parent.num(c"rotation");
+        let local = v(host.num(c"lx"), host.num(c"ly"));
+        Some(Follow {
+            xy: at_precision(add(parent.xy(), rotate(local, r))),
+            rotation: angle_diff(r + host.num(c"lr")),
+            z: thousandth(top + dz),
+            dz: thousandth(dz),
+        })
+    }
+}
+
+enum Builtin {
+    EnsureProps,
+    Clear(&'static CStr),
+}
+
+impl Builtin {
+    fn apply(self, mut parent: PlanEdit<'_>) {
+        let mut props = parent.ensure_object(c"props");
+        if let Self::Clear(name) = self {
+            props.set_text(name, c"none")
+        }
+    }
+}
+
+// Only the reads borrow the plan. Each result owns its host record and
+// identifies the cabinet by row, so editing it cannot alias the new object.
+struct Placement<'a> {
+    item: PlanRef<'a>,
+    xy: Option<V>,
+    turn: Option<f64>,
+    z: Option<f64>,
+}
+
+impl<'a> Placement<'a> {
+    fn read(item: PlanRef<'a>) -> Self {
+        Self {
+            item,
+            xy: None,
+            turn: None,
+            z: None,
+        }
+    }
+
+    fn attach(
+        mut self,
+        spec: PlanRef<'_>,
+        target: Option<(PlanRef<'_>, f64)>,
+        delta: f64,
+    ) -> MountChange {
+        if let Some((parent, top)) = target {
+            let dz = if delta.is_finite() {
+                delta
+            } else {
+                fixture_offset(spec)
+            };
+            self.z = Some(thousandth(top + dz));
+            self.remember(parent, dz)
+        } else {
+            self.detached()
+        }
+    }
+
+    fn detached(self) -> MountChange {
+        let z = self.z.unwrap_or_else(|| self.item.num(c"elevation"));
+        self.remember(PlanRef::empty(), z)
+    }
+
+    fn remember(self, parent: PlanRef<'_>, dz: f64) -> MountChange {
+        let xy = self.xy.unwrap_or_else(|| self.item.xy());
+        let r = self.turn.unwrap_or_else(|| self.item.num(c"rotation"));
+        let z = self.z.unwrap_or_else(|| self.item.num(c"elevation"));
+        let (local, lr) = if parent.is_null() {
+            (V::default(), 0.)
+        } else {
+            let a = parent.num(c"rotation");
+            (
+                at_precision(rotate(sub(xy, parent.xy()), -a)),
+                angle_diff(r - a),
+            )
+        };
+        let mut host = json::Owned::empty_object();
+        let mut h = host.edit();
+        h.set_text(c"id", parent.id());
+        h.set_number(c"lx", local.x);
+        h.set_number(c"ly", local.y);
+        h.set_number(c"lr", lr);
+        h.set_number(c"dz", thousandth(dz));
+        h.set_xy(xy);
+        h.set_number(c"r", r);
+        h.set_number(c"z", z);
+        MountChange {
+            turn: self.turn,
+            xy: self.xy,
+            z: self.z,
+            host,
+            builtin: None,
+        }
+    }
+}
+
+struct MountChange {
+    turn: Option<f64>,
+    xy: Option<V>,
+    z: Option<f64>,
+    host: json::Owned,
+    builtin: Option<(i32, Builtin)>,
+}
+
+impl MountChange {
+    fn update_parent(&mut self, mut plan: PlanEdit<'_>) {
+        if let Some((i, action)) = self.builtin.take() {
+            action.apply(plan.field(c"objects").at(i));
+        }
+    }
+
+    fn apply(self, mut item: PlanEdit<'_>) {
+        if let Some(r) = self.turn {
+            item.set_number(c"rotation", r)
+        }
+        if let Some(pos) = self.xy {
+            item.set_xy(pos)
+        }
+        if let Some(z) = self.z {
+            item.set_number(c"elevation", z)
+        }
+        item.replace(c"host", self.host);
+    }
+
+    fn apply_row(mut self, mut plan: PlanEdit<'_>, index: i32) {
+        self.update_parent(plan.reborrow());
+        self.apply(plan.field(c"objects").at(index));
+    }
+}
+
+struct Follow {
+    xy: V,
+    rotation: f64,
+    z: f64,
+    dz: f64,
+}
+
+impl Follow {
+    fn apply(self, mut item: PlanEdit<'_>) {
+        item.set_xy(self.xy);
+        item.set_number(c"rotation", self.rotation);
+        item.set_number(c"elevation", self.z);
+        let mut h = item.field(c"host");
+        h.set_xy(self.xy);
+        h.set_number(c"r", self.rotation);
+        h.set_number(c"z", self.z);
+        h.set_number(c"dz", self.dz);
+    }
+}
+
+fn sync_object(library: PlanRef<'_>, mut plan: PlanEdit<'_>, index: i32, migration: bool) {
+    let mount = Mount::row(library, plan.view(), index);
+    let item = mount.item;
+    let host = item.field(c"host");
+    if mount.spec.text(c"special").is_empty() {
+        if !host.is_null() {
+            plan.field(c"objects").at(index).unset(c"host")
+        }
+        return;
+    }
+    let pos = item.xy();
+    let z = item.num(c"elevation");
+    let mut edit = Placement::read(item);
+    if host.kind() != OBJECT || host.field(c"id").is_null() {
+        if !migration {
+            if let Some(change) = mount.land(pos) {
+                change.apply_row(plan, index)
+            }
+            return;
+        }
+        // Older files have only world coordinates. Attach near the expected
+        // surface without moving anything on first load.
+        let target = mount
+            .support(pos)
+            .filter(|s| fabs(z - s.height - fixture_offset(mount.spec)) <= 1.);
+        let change = if let Some(s) = target {
+            edit.remember(s.item, z - s.height)
+        } else {
+            edit.detached()
+        };
+        change.apply(plan.field(c"objects").at(index));
+        return;
+    }
+
+    let linked = !host.id().is_empty();
+    let parent = linked
+        .then(|| plan.view().field(c"objects").find_id(host.id()))
+        .filter(|&p| mount.same_floor(p) && mount.height(p).is_some());
+    let moved = dist(pos, host.xy()) > 0.0001
+        || fabs(angle_diff(item.num(c"rotation") - host.num(c"r"))) > 0.0001;
+    if moved || (linked && parent.is_none()) {
+        let target = mount.support(pos);
+        if target.is_none() && parent.is_some() && !mount.counter() {
+            edit.z = Some(mount.spec.number(c"elevation", z));
+        }
+        let dz = if parent.is_some() {
+            host.num(c"dz")
+        } else {
+            f64::NAN
+        };
+        let mut change = edit.attach(mount.spec, target.map(|s| (s.item, s.height)), dz);
+        if let Some(s) =
+            target.filter(|s| mount.counter() && !parent.is_some_and(|p| p.same_node(s.item)))
+        {
+            change.builtin = mount.builtin(s.item).map(|a| (s.index, a));
+        }
+        change.apply_row(plan, index);
+    } else if let Some(parent) = parent {
+        if let Some(change) = mount.follow(parent) {
+            change.apply(plan.field(c"objects").at(index))
+        }
+    } else if fabs(z - host.num(c"z")) > 0.0001 {
+        edit.detached().apply(plan.field(c"objects").at(index));
+    }
+}
+
+pub(crate) fn preview_on_support(
+    surfaces: SurfaceLookup<'_>,
+    parent: PlanRef<'_>,
+    item: PlanRef<'_>,
+) -> Option<json::Owned> {
+    let change = Mount::read(surfaces, item).follow(parent)?;
+    let mut copy = item.duplicate()?;
+    change.apply(copy.edit());
+    Some(copy)
+}
+
+/// # Safety
+/// The plan and item must be live for the lookup. A non-null height must be
+/// writable. The returned row belongs to the plan.
 #[no_mangle]
 pub unsafe extern "C" fn support_at(
     p: *mut Json,
@@ -125,388 +505,53 @@ pub unsafe extern "C" fn support_at(
     pos: V,
     height: *mut f64,
 ) -> *mut Json {
-    let objects: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    let mut lower: *mut Json = null_mut::<Json>();
-    let mut upper: *mut Json = null_mut::<Json>();
-    let counter: bool = inserted_item(o);
-    let mut below: f64 = -(1e+300f64 as f32) as f64;
-    let mut above: f64 = f64::INFINITY;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(objects) {
-            {
-                let parent: *mut Json = at(objects, i);
-                if parent == o
-                    || !is(
-                        parent,
-                        c"levelId".as_ptr().cast_mut(),
-                        text(o, c"levelId".as_ptr().cast_mut()),
-                    )
-                    || ((*id(o) as i32) != 0
-                        && (is(
-                            get(parent, c"host".as_ptr().cast_mut()),
-                            c"id".as_ptr().cast_mut(),
-                            id(o),
-                        ) as i32)
-                            != 0)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let top: f64 = support_height(p, parent, counter);
-                if (!(fpclassify(2, 1, -1i32, -2i32, 0, top as f64) <= 0)
-                    || !over_support(p, parent, pos))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if ((counter as i32) != 0
-                    || num(parent, c"elevation".as_ptr().cast_mut()) < 12.0f64)
-                {
-                    if top > below {
-                        lower = parent;
-                        below = top;
-                    }
-                } else if top < above {
-                    upper = parent;
-                    above = top;
-                }
-            }
-            i += 1;
-        }
-    }
+    let mount = unsafe { Mount::read(SurfaceLookup::active(p), PlanRef::from_raw(o)) };
+    let target = mount.support(pos);
     if !height.is_null() {
-        (*height) = if !lower.is_null() {
-            below
-        } else {
-            (if !upper.is_null() {
-                above
-            } else {
-                (f32::NAN as f64)
-            })
-        };
+        unsafe { height.write(target.map_or(f64::NAN, |s| s.height)) };
     }
-    return if !lower.is_null() { lower } else { upper };
+    target.map_or(null_mut(), |s| s.item.as_ptr().cast_mut())
 }
 
-unsafe fn remember_support(o: *mut Json, parent: *mut Json, dz: f64) {
-    let h: *mut Json = put(o, c"host".as_ptr().cast_mut(), node(OBJECT));
-    let mut local: V = V::default();
-    let mut lr: f64 = 0.0f64;
-    if !parent.is_null() {
-        local = at_precision(rotate(
-            sub(xy(o), xy(parent)),
-            -num(parent, c"rotation".as_ptr().cast_mut()),
-        ));
-        lr = angle_diff(
-            num(o, c"rotation".as_ptr().cast_mut()) - num(parent, c"rotation".as_ptr().cast_mut()),
-        );
-    }
-    setstr(h, c"id".as_ptr().cast_mut(), id(parent));
-    setnum(h, c"lx".as_ptr().cast_mut(), local.x);
-    setnum(h, c"ly".as_ptr().cast_mut(), local.y);
-    setnum(h, c"lr".as_ptr().cast_mut(), lr);
-    setnum(h, c"dz".as_ptr().cast_mut(), thousandth(dz));
-    setxy(h, xy(o));
-    setnum(
-        h,
-        c"r".as_ptr().cast_mut(),
-        num(o, c"rotation".as_ptr().cast_mut()),
-    );
-    setnum(
-        h,
-        c"z".as_ptr().cast_mut(),
-        num(o, c"elevation".as_ptr().cast_mut()),
-    );
-}
-
-unsafe fn standard_offset(o: *mut Json) -> f64 {
-    fixture_offset(unsafe { PlanRef::from_raw(item_of(o)) })
-}
-
+/// # Safety
+/// The plan, parent and object must be live. The object is exclusively
+/// editable after computing the new attachment and may be a detached draft.
 #[no_mangle]
 pub unsafe extern "C" fn attach_object(p: *mut Json, o: *mut Json, parent: *mut Json, delta: f64) {
-    let top: f64 = support_height(p, parent, inserted_item(o));
-    if (!(fpclassify(2, 1, -1i32, -2i32, 0, top as f64) <= 0) || parent == o) {
-        remember_support(
-            o,
-            null_mut::<Json>(),
-            num(o, c"elevation".as_ptr().cast_mut()),
-        );
-        return;
-    }
-    let dz: f64 = (if (fpclassify(2, 1, -1i32, -2i32, 0, delta as f64) <= 0) {
-        delta
-    } else {
-        standard_offset(o)
-    });
-    setnum(o, c"elevation".as_ptr().cast_mut(), thousandth(top + dz));
-    remember_support(o, parent, dz);
+    let mount = unsafe { Mount::read(SurfaceLookup::active(p), PlanRef::from_raw(o)) };
+    let parent = unsafe { PlanRef::from_raw(parent) };
+    let target = mount
+        .height(parent)
+        .filter(|_| !parent.same_node(mount.item))
+        .map(|h| (parent, h));
+    let change = Placement::read(mount.item).attach(mount.spec, target, delta);
+    change.apply(unsafe { PlanEdit::from_raw(o) });
 }
 
-unsafe fn remove_builtin(o: *mut Json, parent: *mut Json) {
-    let type_: *mut Json = cabinet_type(parent);
-    if type_.is_null() {
-        return;
-    }
-    let family: *mut i8 = text(fixture(o), c"family".as_ptr().cast_mut());
-    if !strstr(family, c"sink".as_ptr().cast_mut()).is_null() {
-        let opt: *mut Json = ensure(parent, c"props".as_ptr().cast_mut(), OBJECT);
-        if is(
-            type_,
-            c"type".as_ptr().cast_mut(),
-            c"sink".as_ptr().cast_mut(),
-        ) {
-            setstr(
-                opt,
-                c"sink".as_ptr().cast_mut(),
-                c"none".as_ptr().cast_mut(),
-            );
-        } else if is(
-            type_,
-            c"family".as_ptr().cast_mut(),
-            c"vanity".as_ptr().cast_mut(),
-        ) {
-            setstr(
-                opt,
-                c"vanitySink".as_ptr().cast_mut(),
-                c"none".as_ptr().cast_mut(),
-            );
-        } else if (is(
-            type_,
-            c"type".as_ptr().cast_mut(),
-            c"island".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            && (is(
-                opt,
-                c"fixture".as_ptr().cast_mut(),
-                c"sink".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-        {
-            setstr(
-                opt,
-                c"fixture".as_ptr().cast_mut(),
-                c"none".as_ptr().cast_mut(),
-            );
-        }
-    } else if strcmp(family, c"cooktop".as_ptr().cast_mut()) == 0
-        && (is(
-            type_,
-            c"type".as_ptr().cast_mut(),
-            c"island".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        && (is(
-            get(parent, c"props".as_ptr().cast_mut()),
-            c"fixture".as_ptr().cast_mut(),
-            c"cooktop".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        setstr(
-            get(parent, c"props".as_ptr().cast_mut()),
-            c"fixture".as_ptr().cast_mut(),
-            c"none".as_ptr().cast_mut(),
-        );
-    }
-}
-
+/// # Safety
+/// The plan and object must be exclusively editable. The object is a row
+/// of the plan or a detached preview, never a child of a cabinet property.
 #[no_mangle]
 pub unsafe extern "C" fn land_object(p: *mut Json, o: *mut Json, pos: V) {
-    if !needs_surface(o) {
-        return;
+    let mount = unsafe { Mount::read(SurfaceLookup::active(p), PlanRef::from_raw(o)) };
+    if let Some(mut change) = mount.land(pos) {
+        // SAFETY: no borrowed row survives the search. The two edits are
+        // sequential even for an object belonging to the plan.
+        change.update_parent(unsafe { PlanEdit::from_raw(p) });
+        change.apply(unsafe { PlanEdit::from_raw(o) });
     }
-    let mut parent: *mut Json = support_at(p, o, pos, null_mut::<f64>());
-    if parent.is_null() {
-        parent = support_at(p, o, xy(o), null_mut::<f64>());
-    }
-    if !parent.is_null() && (inserted_item(o) as i32) != 0 {
-        let c: Cabinet = cabinet(p, parent);
-        let angle: f64 = num(parent, c"rotation".as_ptr().cast_mut());
-        let quarter: f64 = round(
-            (angle_diff(num(o, c"rotation".as_ptr().cast_mut()) - angle) * 2.0f64)
-                / 3.141592653589793f64,
-        ) * 3.141592653589793f64
-            * 0.5f64;
-        let dx: f64 = (if strcmp(c.type_, c"vanity-double".as_ptr().cast_mut()) == 0 {
-            (((if dot(sub(pos, c.center), c.u) < 0.0f64 {
-                (-1i32)
-            } else {
-                1
-            }) as f64)
-                * (c.width * 0.25f64 + 1.0f64))
-        } else {
-            0.0f64
-        });
-        setnum(
-            o,
-            c"rotation".as_ptr().cast_mut(),
-            angle_diff(angle + quarter),
-        );
-        setxy(
-            o,
-            at_precision(cabinet_xy(c, dx, (c.seat + c.overhang) * 0.5f64)),
-        );
-        if (*id(o)) != 0 {
-            remove_builtin(o, parent);
-        }
-    } else if !parent.is_null() && !over_support(p, parent, xy(o)) {
-        setxy(o, at_precision(pos));
-    }
-    attach_object(p, o, parent, f32::NAN as f64);
 }
 
+/// # Safety
+/// The trees are readable, and the object must be editable after lookup.
 #[no_mangle]
 pub unsafe extern "C" fn follow_support(p: *mut Json, o: *mut Json, parent: *mut Json) -> bool {
-    let h: *mut Json = get(o, c"host".as_ptr().cast_mut());
-    if (*id(h)) == 0
-        || !is(parent, c"id".as_ptr().cast_mut(), id(h))
-        || !is(
-            parent,
-            c"levelId".as_ptr().cast_mut(),
-            text(o, c"levelId".as_ptr().cast_mut()),
-        )
-    {
+    let mount = unsafe { Mount::read(SurfaceLookup::active(p), PlanRef::from_raw(o)) };
+    let Some(change) = mount.follow(unsafe { PlanRef::from_raw(parent) }) else {
         return false;
-    }
-    let top: f64 = support_height(p, parent, inserted_item(o));
-    if !(fpclassify(2, 1, -1i32, -2i32, 0, top as f64) <= 0) {
-        return false;
-    }
-    let dz: f64 =
-        if fabs(num(o, c"elevation".as_ptr().cast_mut()) - num(h, c"z".as_ptr().cast_mut()))
-            > 0.0001f64
-        {
-            (num(o, c"elevation".as_ptr().cast_mut()) - top)
-        } else {
-            num(h, c"dz".as_ptr().cast_mut())
-        };
-    let r: f64 = num(parent, c"rotation".as_ptr().cast_mut());
-    let q: V = at_precision(add(
-        xy(parent),
-        rotate(
-            v(
-                num(h, c"lx".as_ptr().cast_mut()),
-                num(h, c"ly".as_ptr().cast_mut()),
-            ),
-            r,
-        ),
-    ));
-    setxy(o, q);
-    setnum(
-        o,
-        c"rotation".as_ptr().cast_mut(),
-        angle_diff(r + num(h, c"lr".as_ptr().cast_mut())),
-    );
-    setnum(o, c"elevation".as_ptr().cast_mut(), thousandth(top + dz));
-    setxy(h, q);
-    setnum(
-        h,
-        c"r".as_ptr().cast_mut(),
-        num(o, c"rotation".as_ptr().cast_mut()),
-    );
-    setnum(
-        h,
-        c"z".as_ptr().cast_mut(),
-        num(o, c"elevation".as_ptr().cast_mut()),
-    );
-    setnum(h, c"dz".as_ptr().cast_mut(), thousandth(dz));
-    return true;
-}
-
-unsafe fn sync_object(p: *mut Json, o: *mut Json, migration: bool) {
-    let h: *mut Json = get(o, c"host".as_ptr().cast_mut());
-    if !needs_surface(o) {
-        if !h.is_null() {
-            unset(o, c"host".as_ptr().cast_mut());
-        }
-        return;
-    }
-    if h.is_null() || (*h).kind != OBJECT || get(h, c"id".as_ptr().cast_mut()).is_null() {
-        if !migration {
-            land_object(p, o, xy(o));
-            return;
-        }
-        let mut z: f64 = 0.0;
-        let parent: *mut Json = support_at(p, o, xy(o), &raw mut z);
-        let offset: f64 = num(o, c"elevation".as_ptr().cast_mut()) - z;
-        if !parent.is_null() && fabs(offset - standard_offset(o)) <= 1.0f64 {
-            remember_support(o, parent, offset);
-        } else {
-            remember_support(
-                o,
-                null_mut::<Json>(),
-                num(o, c"elevation".as_ptr().cast_mut()),
-            );
-        }
-        return;
-    }
-    let linked: bool = (*id(h) as i32) != 0;
-    let mut parent: *mut Json = (if (linked as i32) != 0 {
-        find_id(get(p, c"objects".as_ptr().cast_mut()), id(h))
-    } else {
-        null_mut::<Json>()
-    });
-    if parent == o
-        || !is(
-            parent,
-            c"levelId".as_ptr().cast_mut(),
-            text(o, c"levelId".as_ptr().cast_mut()),
-        )
-    {
-        parent = null_mut::<Json>();
-    }
-    let top: f64 = support_height(p, parent, inserted_item(o));
-    if !(fpclassify(2, 1, -1i32, -2i32, 0, top as f64) <= 0) {
-        parent = null_mut::<Json>();
-    }
-    let moved: bool = dist(xy(o), xy(h)) > 0.0001f64
-        || fabs(angle_diff(
-            num(o, c"rotation".as_ptr().cast_mut()) - num(h, c"r".as_ptr().cast_mut()),
-        )) > 0.0001f64;
-    if (moved as i32) != 0 || ((linked as i32) != 0 && parent.is_null()) {
-        let next: *mut Json = support_at(p, o, xy(o), null_mut::<f64>());
-        if next.is_null() && !parent.is_null() && !inserted_item(o) {
-            setnum(
-                o,
-                c"elevation".as_ptr().cast_mut(),
-                number(
-                    item_of(o),
-                    c"elevation".as_ptr().cast_mut(),
-                    num(o, c"elevation".as_ptr().cast_mut()),
-                ),
-            );
-        }
-        if !next.is_null() && (inserted_item(o) as i32) != 0 && next != parent {
-            remove_builtin(o, next);
-        }
-        attach_object(
-            p,
-            o,
-            next,
-            if !parent.is_null() {
-                num(h, c"dz".as_ptr().cast_mut())
-            } else {
-                (f32::NAN as f64)
-            },
-        );
-    } else if !parent.is_null() {
-        follow_support(p, o, parent);
-    } else if fabs(num(o, c"elevation".as_ptr().cast_mut()) - num(h, c"z".as_ptr().cast_mut()))
-        > 0.0001f64
-    {
-        remember_support(
-            o,
-            null_mut::<Json>(),
-            num(o, c"elevation".as_ptr().cast_mut()),
-        );
-    }
+    };
+    change.apply(unsafe { PlanEdit::from_raw(o) });
+    true
 }
 
 fn rugs_first(mut objects: PlanEdit<'_>, library: PlanRef<'_>) {
@@ -542,97 +587,63 @@ fn order_hosts(mut objects: PlanEdit<'_>) {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn normalize_fixtures(p: *mut Json, migration: bool) {
-    attach_treatments(p, migration);
-    let objects: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    // SAFETY: the scene catalog and the editable fixture list are disjoint.
-    rugs_first(
-        PlanEdit::from_raw(objects),
-        PlanRef::from_raw(scene_library().data),
-    );
-    let mut specials: bool = false;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(objects) {
-            {
-                let o: *mut Json = at(objects, i);
-                let it: *mut Json = item_of(o);
-                let fx: *mut Json = get(it, c"fx".as_ptr().cast_mut());
-                if !get(it, c"special".as_ptr().cast_mut()).is_null()
-                    || !get(o, c"host".as_ptr().cast_mut()).is_null()
-                {
-                    specials = true;
-                }
-                if fx.is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let initial: *mut Json = get(it, c"defaultProps".as_ptr().cast_mut());
-                let mut props: *mut Json = get(o, c"props".as_ptr().cast_mut());
-                if (migration as i32) != 0 && !initial.is_null() {
-                    props = ensure(o, c"props".as_ptr().cast_mut(), OBJECT);
-                    {
-                        let mut j: i32 = 0;
-                        while j < count(initial) {
-                            {
-                                let a: *mut Json = at(initial, j);
-                                if !(*a).key.is_null()
-                                    && (*(*a).key as i32) != 95
-                                    && get(props, (*a).key).is_null()
-                                {
-                                    put(props, (*a).key, copy(a));
-                                }
-                            }
-                            j += 1;
-                        }
-                    }
-                }
-                if !get(props, c"_wall".as_ptr().cast_mut()).is_null() {
-                    unset(props, c"_wall".as_ptr().cast_mut());
-                    if !migration
-                        && (is(
-                            it,
-                            c"id".as_ptr().cast_mut(),
-                            c"fx-fireplace-masonry".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                    {
-                        masonry_wall(p, o, true);
-                    }
-                }
-                if (flag(fx, c"toCeiling".as_ptr().cast_mut()) as i32) != 0
-                    && (option(props, c"toCeiling".as_ptr().cast_mut(), true) as i32) != 0
-                {
-                    let level: *mut Json = find_id(
-                        get(p, c"levels".as_ptr().cast_mut()),
-                        text(o, c"levelId".as_ptr().cast_mut()),
-                    );
-                    let h: f64 = thousandth(
-                        num(level, c"height".as_ptr().cast_mut())
-                            - num(o, c"elevation".as_ptr().cast_mut()),
-                    );
-                    if h >= 6.0f64 {
-                        setnum(o, c"height".as_ptr().cast_mut(), h);
-                    }
+fn fit_fixtures(mut plan: PlanEdit<'_>, library: PlanRef<'_>, migration: bool) {
+    rugs_first(plan.field(c"objects"), library);
+    let mut specials = false;
+    let count = plan.view().field(c"objects").count();
+    for i in 0..count {
+        let item = plan.view().field(c"objects").at(i);
+        let spec = catalog_item(library, item);
+        specials |= !spec.field(c"special").is_null() || !item.field(c"host").is_null();
+        let fx = spec.field(c"fx");
+        if fx.is_null() {
+            continue;
+        }
+        let initial = spec.field(c"defaultProps");
+        let mut objects = plan.field(c"objects");
+        let mut item = objects.at(i);
+        if migration && !initial.is_null() {
+            let mut props = item.ensure_object(c"props");
+            for value in initial.children() {
+                let Some(name) = value.key() else { continue };
+                if !name.to_bytes().starts_with(b"_") && props.view().field(name).is_null() {
+                    props.copy_value(name, value);
                 }
             }
-            i += 1;
+        }
+        if !item.view().field(c"props").field(c"_wall").is_null() {
+            item.field(c"props").unset(c"_wall");
+            if !migration && spec.is(c"id", c"fx-fireplace-masonry") {
+                let p = plan.view();
+                if let Some(xy) = masonry_position(p, p.field(c"objects").at(i), true) {
+                    plan.field(c"objects").at(i).set_xy(xy);
+                }
+            }
+        }
+        let item = plan.view().field(c"objects").at(i);
+        if fx.flag(c"toCeiling") && item.field(c"props").option(c"toCeiling", true) {
+            let level = plan.view().field(c"levels").find_id(item.text(c"levelId"));
+            let h = thousandth(level.num(c"height") - item.num(c"elevation"));
+            if h >= 6. {
+                plan.field(c"objects").at(i).set_number(c"height", h)
+            }
         }
     }
-    if !specials {
-        return;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(objects) {
-            sync_object(p, at(objects, i), migration);
-            i += 1;
+    if specials {
+        for i in 0..count {
+            sync_object(library, plan.reborrow(), i, migration)
         }
+        order_hosts(plan.field(c"objects"));
     }
-    order_hosts(PlanEdit::from_raw(objects));
+}
+
+/// # Safety
+/// The plan is exclusively editable and distinct from the scene catalog.
+#[no_mangle]
+pub unsafe extern "C" fn normalize_fixtures(p: *mut Json, migration: bool) {
+    unsafe { attach_treatments(p, migration) };
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    fit_fixtures(unsafe { PlanEdit::from_raw(p) }, library, migration);
 }
 
 #[test]
@@ -652,96 +663,80 @@ fn floor_coverings_keep_their_order_and_children_follow_hosts() {
     );
 }
 
+pub(crate) fn fixture_hole(library: PlanRef<'_>, item: PlanRef<'_>) -> Option<json::Owned> {
+    let fx = catalog_item(library, item).field(c"fx");
+    if !fx.flag(c"cutout") || item.field(c"host").id().is_empty() {
+        return None;
+    }
+    let mut w = item.num(c"width") * 0.5 - 1.;
+    let mut d = item.num(c"depth") * 0.5 - 1.;
+    let bath = fx.is(c"family", c"bath-sink");
+    let under = item.is(c"catalogId", c"fx-sink-undermount-bath");
+    let mut cz = 0.;
+    if bath {
+        w -= if under { 0.25 } else { 0. };
+        d -= 2.;
+        cz = item.num(c"depth") * 0.5
+            - (d + if under { 0. } else { 0.75 })
+            - if under { 1. } else { 0.25 };
+    }
+    if w < 0.5 || d < 0.5 {
+        return None;
+    }
+    let cook = fx.is(c"family", c"cooktop");
+    let count = if bath {
+        40
+    } else if cook {
+        4
+    } else {
+        28
+    };
+    let mirrored = item.flag(c"mirrored");
+    let center = item.xy();
+    let rotation = item.num(c"rotation");
+    let mut ring = owned_ring((0..count).map(|i| {
+        let mut q = if bath {
+            let a = std::f64::consts::TAU * f64::from(i) / f64::from(count);
+            let x = cos(a);
+            let y = sin(a);
+            let power = if under { 3.2 } else { 2.2 };
+            let t = pow(
+                pow(fabs(x / w), power) + pow(fabs(y / d), power),
+                -1. / power,
+            );
+            v(x * t, cz + y * t)
+        } else {
+            let j = if cook { i } else { i / 7 };
+            let a = (f64::from(j - 1) + f64::from(i % 7) / 6.) * std::f64::consts::PI * 0.5;
+            let r = if cook {
+                0.
+            } else {
+                fmin(1., fmin(w, d) * 0.95)
+            };
+            let sx = if j < 2 { 1. } else { -1. };
+            let sy = if j == 0 || j == 3 { -1. } else { 1. };
+            v(sx * (w - r) + r * cos(a), sy * (d - r) + r * sin(a))
+        };
+        if mirrored {
+            q.x = -q.x
+        }
+        add(center, rotate(q, rotation))
+    }));
+    normalize_ring(ring.edit());
+    Some(ring)
+}
+
+/// # Safety
+/// The object and catalog are live. The caller owns the returned outline.
 #[no_mangle]
 pub unsafe extern "C" fn counter_cutout(o: *mut Json) -> *mut Json {
-    let fx: *mut Json = fixture(o);
-    if !flag(fx, c"cutout".as_ptr().cast_mut()) || (*id(get(o, c"host".as_ptr().cast_mut()))) == 0 {
-        return null_mut::<Json>();
+    unsafe {
+        fixture_hole(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(o),
+        )
     }
-    let mut w: f64 = num(o, c"width".as_ptr().cast_mut()) * 0.5f64 - 1.0f64;
-    let mut d: f64 = num(o, c"depth".as_ptr().cast_mut()) * 0.5f64 - 1.0f64;
-    if w < 0.5f64 || d < 0.5f64 {
-        return null_mut::<Json>();
-    }
-    let bath: bool = is(
-        fx,
-        c"family".as_ptr().cast_mut(),
-        c"bath-sink".as_ptr().cast_mut(),
-    );
-    let under: bool = is(
-        o,
-        c"catalogId".as_ptr().cast_mut(),
-        c"fx-sink-undermount-bath".as_ptr().cast_mut(),
-    );
-    let mut cz: f64 = 0.0f64;
-    if bath {
-        w -= if (under as i32) != 0 { 0.25f64 } else { 0.0f64 };
-        d -= 2.0f64;
-        cz = num(o, c"depth".as_ptr().cast_mut()) * 0.5f64
-            - (d + (if (under as i32) != 0 { 0.0f64 } else { 0.75f64 }))
-            - (if (under as i32) != 0 { 1.0f64 } else { 0.25f64 });
-        if d < 0.5f64 || w < 0.5f64 {
-            return null_mut::<Json>();
-        }
-    }
-    let pts: *mut Json = node(ARRAY);
-    let cook: bool = is(
-        fx,
-        c"family".as_ptr().cast_mut(),
-        c"cooktop".as_ptr().cast_mut(),
-    );
-    let n: i32 = if (bath as i32) != 0 {
-        40
-    } else {
-        (if (cook as i32) != 0 { 4 } else { 28 })
-    };
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let mut q: V = V::default();
-                if bath {
-                    let a: f64 = (2.0f64 * 3.141592653589793f64 * (i as f64)) / (n as f64);
-                    let x: f64 = cos(a);
-                    let y: f64 = sin(a);
-                    let power: f64 = if (under as i32) != 0 { 3.2f64 } else { 2.2f64 };
-                    let t: f64 = pow(
-                        pow(fabs(x / w), power) + pow(fabs(y / d), power),
-                        (-1.0f64) / power,
-                    );
-                    q = v(x * t, cz + y * t);
-                } else {
-                    let j: i32 = if (cook as i32) != 0 { i } else { (i / 7) };
-                    let a: f64 = (((j - 1) as f64) + ((i % 7) as f64) / 6.0f64)
-                        * 3.141592653589793f64
-                        * 0.5f64;
-                    let r: f64 = if (cook as i32) != 0 {
-                        0.0f64
-                    } else {
-                        fmin(1.0f64, fmin(w, d) * 0.95f64)
-                    };
-                    q = v(
-                        (((if j < 2 { 1 } else { (-1i32) }) as f64) * (w - r) + r * cos(a)),
-                        ((if j == 0 || j == 3 { (-1i32) } else { 1 }) as f64) * (d - r)
-                            + r * sin(a),
-                    );
-                }
-                if flag(o, c"mirrored".as_ptr().cast_mut()) {
-                    q.x = -q.x;
-                }
-                push(
-                    pts,
-                    point(add(
-                        xy(o),
-                        rotate(q, num(o, c"rotation".as_ptr().cast_mut())),
-                    )),
-                );
-            }
-            i += 1;
-        }
-    }
-    normalize_outline(pts);
-    return pts;
+    .map_or(null_mut(), json::Owned::into_raw)
 }
 
 fn replace_fixture(lib: PlanRef<'_>, mut item: PlanEdit<'_>, replacement: PlanRef<'_>) -> bool {
@@ -808,152 +803,85 @@ pub unsafe extern "C" fn fixture_replacement(p: *mut Json, o: *mut Json, item: *
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn fixture_schedule(p: *mut Json, level: *mut i8) -> *mut Json {
-    let rows: *mut Json = node(ARRAY);
-    let objects: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    {
-        let mut j: i32 = 0;
-        'cycle1: while j < count(levels) {
-            {
-                let l: *mut Json = at(levels, j);
-                if !level.is_null() && !is(l, c"id".as_ptr().cast_mut(), level) {
-                    {
-                        j += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut rooms: Faces = Faces::default();
-                let mut ready: bool = false;
-                {
-                    let mut i: i32 = 0;
-                    'cycle2: while i < count(objects) {
-                        {
-                            let o: *mut Json = at(objects, i);
-                            if !is(o, c"levelId".as_ptr().cast_mut(), id(l)) {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let fx: *mut Json = fixture(o);
-                            if fx.is_null() {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if !ready {
-                                rooms = detect(p, id(l));
-                                ready = true;
-                            }
-                            let at0: i32 = room_at(&raw mut rooms, xy(o));
-                            let room: *mut i8 = (if at0 < 0 {
-                                c"".as_ptr().cast_mut()
-                            } else {
-                                room_name(
-                                    scene_library(),
-                                    p,
-                                    (*rooms.room.offset(at0 as isize)).tag,
-                                )
-                            });
-                            let mut w: [i8; 64] = [0; 64];
-                            let mut d: [i8; 64] = [0; 64];
-                            let mut h: [i8; 64] = [0; 64];
-                            let mut size: [i8; 256] = [0; 256];
-                            let mut title: [i8; 512] = [0; 512];
-                            let mut hint: [i8; 768] = [0; 768];
-                            plan_length(
-                                &raw mut w as *mut i8,
-                                num(o, c"width".as_ptr().cast_mut()),
-                                p,
-                            );
-                            plan_length(
-                                &raw mut d as *mut i8,
-                                num(o, c"depth".as_ptr().cast_mut()),
-                                p,
-                            );
-                            plan_length(
-                                &raw mut h as *mut i8,
-                                num(o, c"height".as_ptr().cast_mut()),
-                                p,
-                            );
-                            snprintf(
-                                &raw mut size as *mut i8,
-                                size_of::<[i8; 256]>(),
-                                c"%s \xc3\x97 %s \xc3\x97 %s".as_ptr().cast_mut(),
-                                &raw mut w as *mut i8,
-                                &raw mut d as *mut i8,
-                                &raw mut h as *mut i8,
-                            );
-                            let name: *mut i8 = text(item_of(o), c"name".as_ptr().cast_mut());
-                            let kind: *mut i8 = text(fx, c"kind".as_ptr().cast_mut());
-                            snprintf(
-                                &raw mut title as *mut i8,
-                                size_of::<[i8; 512]>(),
-                                c"%s   %s   %s".as_ptr().cast_mut(),
-                                name,
-                                room,
-                                text(l, c"name".as_ptr().cast_mut()),
-                            );
-                            snprintf(
-                                &raw mut hint as *mut i8,
-                                size_of::<[i8; 768]>(),
-                                c"%s   %s   %s".as_ptr().cast_mut(),
-                                kind,
-                                &raw mut size as *mut i8,
-                                text(fx, c"spec".as_ptr().cast_mut()),
-                            );
-                            let row: *mut Json =
-                                list_row(rows, &raw mut title as *mut i8, &raw mut hint as *mut i8);
-                            setstr(row, c"id".as_ptr().cast_mut(), id(o));
-                            setstr(row, c"name".as_ptr().cast_mut(), name);
-                            setstr(row, c"kind".as_ptr().cast_mut(), kind);
-                            setstr(
-                                row,
-                                c"level".as_ptr().cast_mut(),
-                                text(l, c"name".as_ptr().cast_mut()),
-                            );
-                            setstr(row, c"size".as_ptr().cast_mut(), &raw mut size as *mut i8);
-                            setstr(row, c"room".as_ptr().cast_mut(), room);
-                            setstr(
-                                row,
-                                c"spec".as_ptr().cast_mut(),
-                                text(fx, c"spec".as_ptr().cast_mut()),
-                            );
-                            setnum(
-                                row,
-                                c"order".as_ptr().cast_mut(),
-                                (if strcmp(kind, c"Appliance".as_ptr().cast_mut()) == 0 {
-                                    0
-                                } else {
-                                    (if strcmp(kind, c"Plumbing".as_ptr().cast_mut()) == 0 {
-                                        1
-                                    } else {
-                                        2
-                                    })
-                                }) as f64,
-                            );
-                        }
-                        i += 1;
-                    }
-                }
-                if ready {
-                    free_faces(&raw mut rooms);
-                }
+pub(crate) fn fixture_table(
+    lib: PlanRef<'_>,
+    plan: PlanRef<'_>,
+    level: Option<&CStr>,
+) -> json::Owned {
+    let mut rows = json::Owned::empty_array();
+    let profiles = RoomProfiles::new(lib, lib, plan);
+    let tags = plan.field(c"roomTags");
+    let objects = plan.field(c"objects");
+    for floor in plan.field(c"levels").children() {
+        if level.is_some_and(|id| !floor.is(c"id", id)) {
+            continue;
+        }
+        let mut rooms = None;
+        for item in objects.children().filter(|o| o.is(c"levelId", floor.id())) {
+            let def = catalog_item(lib, item);
+            let fx = def.field(c"fx");
+            if fx.is_null() {
+                continue;
             }
-            j += 1;
+            let rooms = rooms.get_or_insert_with(|| DetectedFaces::new(plan, floor.id()));
+            let room = rooms
+                .room_at(item.xy())
+                .and_then(|i| rooms.rooms().get(i))
+                .map_or(c"", |r| profiles.room_name(tags.resolve_child(r.tag)));
+            let [w, d, h] = [c"width", c"depth", c"height"].map(|k| {
+                let value = plan_length_text(plan, item.num(k));
+                CString::new(value.as_bytes()).unwrap_or_default()
+            });
+            let size = bounded_label(&[&w, c" × ", &d, c" × ", &h], 255);
+            let name = def.text(c"name");
+            let kind = fx.text(c"kind");
+            let desc = fx.text(c"spec");
+            let floor_name = floor.text(c"name");
+            let title = bounded_label(&[name, c"   ", room, c"   ", floor_name], 511);
+            let hint = bounded_label(&[kind, c"   ", &size, c"   ", desc], 767);
+            let mut table = rows.edit();
+            let mut row = table.append_object();
+            row.set_text(c"label", &title);
+            row.set_text(c"hint", &hint);
+            row.set_text(c"id", item.id());
+            row.set_text(c"name", name);
+            row.set_text(c"kind", kind);
+            row.set_text(c"level", floor_name);
+            row.set_text(c"size", &size);
+            row.set_text(c"room", room);
+            row.set_text(c"spec", desc);
+            row.set_number(
+                c"order",
+                match kind.to_bytes() {
+                    b"Appliance" => 0.,
+                    b"Plumbing" => 1.,
+                    _ => 2.,
+                },
+            );
         }
     }
-    if count(rows) > 1 {
-        PlanEdit::from_raw(rows).sort_rows(|x, y| {
-            (x.num(c"order") as i32)
-                .cmp(&(y.num(c"order") as i32))
-                .then_with(|| compare_names(x.text(c"name"), y.text(c"name")))
-        });
+    rows.edit().sort_rows(|x, y| {
+        (x.num(c"order") as i32)
+            .cmp(&(y.num(c"order") as i32))
+            .then_with(|| compare_names(x.text(c"name"), y.text(c"name")))
+    });
+    rows
+}
+
+/// # Safety
+/// The plan and library are readable, and level is null or terminated.
+/// The caller owns the returned schedule.
+#[no_mangle]
+pub unsafe extern "C" fn fixture_schedule(p: *mut Json, level: *mut i8) -> *mut Json {
+    let floor = (!level.is_null()).then(|| unsafe { CStr::from_ptr(level) });
+    unsafe {
+        fixture_table(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            floor,
+        )
     }
-    return rows;
+    .into_raw()
 }
 
 #[no_mangle]
@@ -985,19 +913,25 @@ pub unsafe extern "C" fn fixture_command(cmd: i32) -> bool {
                 return true;
             }
             FX_LAND => {
-                let o: *mut Json = app().sel.get();
-                let parent: *mut Json = if !o.is_null() {
-                    support_at(plan(), o, xy(o), null_mut::<f64>())
+                let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+                let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+                let landing = drawing
+                    .view()
+                    .field(c"objects")
+                    .child_index(app().sel.get())
+                    .and_then(|index| {
+                        let mount = Mount::row(lib, drawing.view(), index);
+                        let pos = mount.item.xy();
+                        mount.support(pos)?;
+                        Some((index, mount.land(pos)?))
+                    });
+                if let Some((index, change)) = landing {
+                    change.apply_row(drawing, index);
+                    changed(true);
                 } else {
-                    null_mut::<Json>()
-                };
-                if !needs_surface(o) || parent.is_null() {
                     notice(wide_ptr!(
                         "Select a countertop fixture or a tabletop item over a supporting surface."
                     ));
-                } else {
-                    land_object(plan(), o, xy(o));
-                    changed(true);
                 }
                 return true;
             }
@@ -1050,14 +984,14 @@ pub unsafe extern "C" fn placement_preview(pos: V, fits: *mut bool) -> *mut Json
     let q: V = item_placement(item, pos, wall, &raw mut angle);
     let o: *mut Json = preview_item(p, floor_data(), item, q, angle);
     if sits {
-        if !free0 {
-            land_object(p, o, pos);
+        let mut preview = unsafe { PlanEdit::from_raw(o) };
+        if free0 {
+            Placement::read(preview.view()).detached().apply(preview);
         } else {
-            remember_support(
-                o,
-                null_mut::<Json>(),
-                num(o, c"elevation".as_ptr().cast_mut()),
-            );
+            let mount = Mount::read(unsafe { SurfaceLookup::active(p) }, preview.view());
+            if let Some(change) = mount.land(pos) {
+                change.apply(preview)
+            }
         }
     } else if fx {
         if !free0 && (is_appliance(item) as i32) != 0 {
@@ -1097,16 +1031,15 @@ pub unsafe extern "C" fn place_item(pos: V) -> *mut Json {
         let p: *mut Json = plan();
         o = create(p, c"objects".as_ptr().cast_mut(), level_id());
         merge_fields(o, draft);
-        if inserted_item(o) {
-            let parent: *mut Json = find_id(
-                get(p, c"objects".as_ptr().cast_mut()),
-                text(
-                    get(o, c"host".as_ptr().cast_mut()),
-                    c"id".as_ptr().cast_mut(),
-                ),
-            );
-            if !parent.is_null() {
-                remove_builtin(o, parent);
+        let surfaces = unsafe { SurfaceLookup::active(p) };
+        let mount = Mount::read(surfaces, unsafe { PlanRef::from_raw(o) });
+        if mount.counter() {
+            let objects = surfaces.plan.field(c"objects");
+            let host = mount.item.field(c"host").id();
+            if let Some(i) = (0..objects.count()).find(|&i| objects.at(i).is(c"id", host)) {
+                if let Some(change) = mount.builtin(objects.at(i)) {
+                    change.apply(unsafe { PlanEdit::from_raw(p) }.field(c"objects").at(i));
+                }
             }
         }
     } else if !cabinet_type(app().item.get()).is_null() {
@@ -1690,11 +1623,9 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
         }
         let lib = unsafe { PlanRef::from_raw(scene_library().data) };
         if apply_options(lib, current.reborrow(), index, draft) {
-            let item = current.view().field(c"objects").at(index);
-            let (o, pos) = (item.as_ptr().cast_mut(), item.xy());
-            // SAFETY: the checked row still belongs to the same drawing.
-            unsafe {
-                land_object(plan(), o, pos);
+            let mount = Mount::row(lib, current.view(), index);
+            if let Some(change) = mount.land(mount.item.xy()) {
+                change.apply_row(current, index)
             }
         }
         unsafe { changed(true) };
@@ -1728,17 +1659,16 @@ unsafe fn shelf_model(s: *mut Scene, o: *mut Json, base: f64) {
     let w: f64 = c.width * 0.5f64;
     let d: f64 = c.depth * 0.5f64;
     let thick: f64 = fmin(0.875f64, fmin(w, d) * 0.5f64);
-    let n: i32 = clamp(
-        round(number(
-            props,
-            c"shelves".as_ptr().cast_mut(),
-            num(
-                get(item_of(o), c"defaultProps".as_ptr().cast_mut()),
-                c"shelves".as_ptr().cast_mut(),
-            ),
-        )),
-        0.0f64,
-        12.0f64,
+    let row = unsafe { PlanRef::from_raw(o) };
+    let defaults = catalog_item(unsafe { PlanRef::from_raw(scene_library().data) }, row)
+        .field(c"defaultProps");
+    let n = clamp(
+        round(
+            row.field(c"props")
+                .number(c"shelves", defaults.num(c"shelves")),
+        ),
+        0.,
+        12.,
     ) as i32;
     let color0: u32 = surface_finish(
         s,
@@ -2680,4 +2610,90 @@ fn furniture_seating_and_hearth_edits_keep_dimensions_consistent() {
     fixture_sizes(PlanRef::empty(), fireplace.edit(), draft.view());
     assert_eq!(fireplace.view().num(c"depth"), 40.);
     assert_eq!(fireplace.view().num(c"y"), 47.);
+}
+
+#[test]
+fn landing_a_preview_keeps_the_builtin_until_committed() {
+    let lib=json::Owned::from_bytes(br#"{
+        "items":{"sink":{"special":"counter","fx":{"family":"bath-sink","counter":"in","cutout":true}}},
+        "cabinets":{"types":{"cab":{"family":"vanity","type":"vanity-double"}}}}"#).unwrap();
+    let mut plan=json::Owned::from_bytes(br#"{"objects":[
+        {"id":"cabinet","catalogId":"cab","levelId":"A","width":60,"depth":24,"height":34,"props":{"vanitySink":"double"}},
+        {"catalogId":"sink","levelId":"A","width":14,"depth":16}]}"#).unwrap();
+    let lib = lib.view();
+    let left = Mount::row(lib, plan.view(), 1).land(v(-10., 0.)).unwrap();
+    let right = Mount::row(lib, plan.view(), 1).land(v(10., 0.)).unwrap();
+    assert_eq!(left.xy.unwrap().x, -16.);
+    assert_eq!(right.xy.unwrap().x, 16.);
+    left.apply_row(plan.edit(), 1);
+    let items = plan.view().field(c"objects");
+    assert_eq!(items.at(0).field(c"props").text(c"vanitySink"), c"double");
+    assert_eq!(items.at(1).field(c"host").id(), c"cabinet");
+    assert_eq!(items.at(1).num(c"elevation"), 35.);
+    assert_eq!(fixture_hole(lib, items.at(1)).unwrap().view().count(), 40);
+    plan.edit()
+        .field(c"objects")
+        .at(1)
+        .set_text(c"id", c"basin");
+    let installed = Mount::row(lib, plan.view(), 1).land(v(10., 0.)).unwrap();
+    installed.apply_row(plan.edit(), 1);
+    let items = plan.view().field(c"objects");
+    assert_eq!(items.at(0).field(c"props").text(c"vanitySink"), c"none");
+    assert!(carries_fixture(lib, items.at(0), items.at(1)));
+}
+
+#[test]
+fn table_items_follow_a_rotated_parent_and_keep_user_height_and_extension_fields() {
+    let lib = json::Owned::from_bytes(
+        br#"{"items":{"lamp":{"special":"table"},"desk":{"surface":"table"}}}"#,
+    )
+    .unwrap();
+    let mut plan=json::Owned::from_bytes(br#"{"objects":[
+        {"id":"lamp","catalogId":"lamp","levelId":"A","x":2,"y":4,"elevation":30},
+        {"id":"wrong","catalogId":"desk","levelId":"B","height":52,"width":20,"depth":20},
+        {"id":"child","catalogId":"desk","levelId":"A","height":52,"width":20,"depth":20,"host":{"id":"lamp"}},
+        {"id":"shelf","catalogId":"desk","levelId":"A","height":6,"elevation":50,"width":20,"depth":20},
+        {"id":"table","catalogId":"desk","levelId":"A","height":38,"width":20,"depth":20}]}"#).unwrap();
+    let lib = lib.view();
+    sync_object(lib, plan.edit(), 0, true);
+    assert_eq!(
+        plan.view().field(c"objects").at(0).field(c"host").id(),
+        c"table"
+    );
+    let mut items = plan.edit().into_field(c"objects");
+    items.at(0).field(c"host").set_text(c"extra", c"saved");
+    items.at(0).set_number(c"elevation", 32.);
+    items
+        .at(4)
+        .set_number(c"rotation", std::f64::consts::FRAC_PI_2);
+    items.at(4).set_xy(v(10., 20.));
+    sync_object(lib, plan.edit(), 0, false);
+    let item = plan.view().field(c"objects").at(0);
+    assert_eq!((item.xy().x, item.xy().y), (6., 22.));
+    assert_eq!(item.field(c"host").text(c"extra"), c"saved");
+    assert_eq!(item.field(c"host").num(c"dz"), 2.);
+    plan.edit()
+        .field(c"objects")
+        .at(4)
+        .set_number(c"elevation", 5.);
+    sync_object(lib, plan.edit(), 0, false);
+    assert_eq!(plan.view().field(c"objects").at(0).num(c"elevation"), 37.);
+}
+
+#[test]
+fn migration_keeps_unlinked_positions_and_skips_private_defaults() {
+    let library=json::Owned::from_bytes(br#"{"items":{
+        "lamp":{"special":"table","fx":{"toCeiling":true},"defaultProps":{"shade":"red","_wall":1,"toCeiling":true}},
+        "desk":{"surface":30}}}"#).unwrap();
+    let mut plan=json::Owned::from_bytes(br#"{"levels":[{"id":"G","height":96}],"objects":[
+        {"id":"lamp","catalogId":"lamp","levelId":"G","x":1,"y":3,"elevation":10,"props":{"shade":"gold"}},
+        {"id":"desk","catalogId":"desk","levelId":"G","width":60,"height":36,"depth":22}]}"#).unwrap();
+    fit_fixtures(plan.edit(), library.view(), true);
+    let item = plan.view().field(c"objects").at(0);
+    assert_eq!(item.field(c"props").text(c"shade"), c"gold");
+    assert_eq!(item.field(c"props").count(), 2);
+    assert_eq!(item.num(c"height"), 86.);
+    assert_eq!(item.num(c"elevation"), 10.);
+    assert_eq!(item.field(c"host").num(c"dz"), 10.);
+    assert!(item.field(c"host").id().is_empty());
 }

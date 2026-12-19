@@ -1540,8 +1540,7 @@ fn cabinet_rows(src: Source<'_>) -> ScheduleTree {
 }
 
 fn fixture_rows(src: Source<'_>) -> ScheduleTree {
-    // SAFETY: the plan is live, and we own the new list.
-    let mut tree = unsafe { ScheduleTree::from_raw(fixture_schedule(src.plan.raw(), null_mut())) };
+    let mut tree = ScheduleTree(Some(fixture_table(src.catalog, src.plan.view(), None)));
     let mut rows = tree.edit();
     let objects = src.plan.field(c"objects");
     for i in 0..rows.view().count() {

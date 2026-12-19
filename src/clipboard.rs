@@ -643,8 +643,10 @@ pub unsafe extern "C" fn selection_clip(cutting: bool) -> *mut Json {
                             let o: *mut Json = at(a, i);
                             let mut take: bool = (selected(o) as i32) != 0
                                 && get(o, c"dormerId".as_ptr().cast_mut()).is_null();
-                            if (inserted_item(o) as i32) != 0
-                                && (*id(get(o, c"host".as_ptr().cast_mut())) as i32) != 0
+                            if counter_item(
+                                PlanRef::from_raw(scene_library().data),
+                                PlanRef::from_raw(o),
+                            ) && (*id(get(o, c"host".as_ptr().cast_mut())) as i32) != 0
                             {
                                 {
                                     let place = &raw mut take;

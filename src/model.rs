@@ -2176,7 +2176,11 @@ pub unsafe extern "C" fn erase(p: *mut Json, item: *mut Json) {
             {
                 let mut i: i32 = count(objects) - 1;
                 while i >= 0 {
-                    if carries_object(item, at(objects, i)) {
+                    if carries_fixture(
+                        PlanRef::from_raw(scene_library().data),
+                        PlanRef::from_raw(item),
+                        PlanRef::from_raw(objects).at(i),
+                    ) {
                         erase(p, at(objects, i));
                     }
                     i -= 1;

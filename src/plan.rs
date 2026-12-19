@@ -13566,12 +13566,16 @@ unsafe fn preview_supported_items(d: *mut Draw, parent: *mut Json) {
                         continue 'cycle1;
                     }
                 }
-                let draft: *mut Json = copy(o);
-                if follow_support(plan(), draft, parent) {
+                if let Some(mut draft) = unsafe {
+                    preview_on_support(
+                        SurfaceLookup::active(plan()),
+                        PlanRef::from_raw(parent),
+                        PlanRef::from_raw(o),
+                    )
+                } {
                     (*d).selected = true;
-                    symbol(d, null_mut::<Json>(), draft);
+                    symbol(d, null_mut(), draft.as_mut_ptr());
                 }
-                drop(draft);
             }
             i += 1;
         }
