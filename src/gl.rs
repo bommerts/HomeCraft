@@ -785,7 +785,10 @@ pub extern "C" fn release_gl() {
 
 /// Offscreen cameras use a separate context. Preserve both the logical
 /// editor owner and the actual WGL binding, which need not be the same.
-pub(crate) struct CameraTarget {
+pub(crate) struct CameraTarget<'a> {
+    // The saved editor owns the real camera settings and GL mirrors.
+    // Restore this target before those fields can be put back.
+    _saved: &'a EditorSnapshot,
     context: Option<Rc<Context>>,
     previous: Option<Binding>,
     surface: Rc<RefCell<MemorySurface>>,
@@ -793,8 +796,11 @@ pub(crate) struct CameraTarget {
     height: i32,
 }
 
-impl CameraTarget {
-    pub(crate) fn new(width: i32, height: i32) -> Option<Self> {
+impl<'a> CameraTarget<'a> {
+    pub(crate) fn new(saved: &'a EditorSnapshot, width: i32, height: i32) -> Option<Self> {
+        if !(1..=8192).contains(&width) || !(1..=8192).contains(&height) {
+            return None;
+        }
         let _access = Access::begin(Activity::Switching)?;
         if OFFSCREEN.get() {
             return None;
@@ -805,6 +811,7 @@ impl CameraTarget {
         OFFSCREEN.set(true);
         detach_fields();
         Some(Self {
+            _saved: saved,
             context,
             previous,
             surface,
@@ -830,7 +837,7 @@ impl CameraTarget {
         let Some(previous) = self.previous.take() else {
             return true;
         };
-        // CameraTarget is used only inside camera_image. End its frame
+        // CameraRequest consumes the target. End its frame
         // before detaching the DIB, including on early return.
         let Some(access) = Access::begin(Activity::Switching) else {
             return false;
@@ -883,7 +890,7 @@ impl CameraTarget {
     }
 }
 
-impl Drop for CameraTarget {
+impl Drop for CameraTarget<'_> {
     fn drop(&mut self) {
         self.restore();
     }
@@ -1612,9 +1619,13 @@ fn bitmap_context_stays_current_through_nested_release_and_failed_camera() {
         let texture = new_texture();
         assert_ne!(texture, 0);
         {
+            // SAFETY: this test owns the editor and its isolated context.
+            let saved = unsafe { EditorSnapshot::save() };
+            assert!(CameraTarget::new(&saved, i32::MAX, 1).is_none());
+            assert!(CameraTarget::new(&saved, 1, -2).is_none());
             let frame = Frame::begin().unwrap();
             assert!(Frame::begin().is_none());
-            assert!(CameraTarget::new(8, 8).is_none());
+            assert!(CameraTarget::new(&saved, 8, 8).is_none());
             release_texture_names();
             release_gl();
             assert_eq!(app().texture_count.get(), 1);
@@ -1629,8 +1640,8 @@ fn bitmap_context_stays_current_through_nested_release_and_failed_camera() {
             // SAFETY: this test replaces only the temporarily suspended
             // scene. Restore the native mirrors before reusing the screen.
             let saved = unsafe { EditorSnapshot::save() };
-            let target = CameraTarget::new(8, 8).unwrap();
-            assert!(CameraTarget::new(8, 8).is_none());
+            let target = CameraTarget::new(&saved, 8, 8).unwrap();
+            assert!(CameraTarget::new(&saved, 8, 8).is_none());
             let bitmap = target.render(|frame| {
                 assert!(!session.bind());
                 assert_ne!(wglGetCurrentContext(), screen.rc);

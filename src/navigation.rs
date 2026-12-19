@@ -1547,15 +1547,17 @@ unsafe fn capture_block(w: i32, h: i32) -> Option<ClipboardBlock> {
         return None;
     }
     let _busy = EditorGuard::enter();
-    let mut bitmap = if app().view.get() == PLAN_VIEW {
+    if app().view.get() != PLAN_VIEW {
+        let mut image = unsafe { CameraRequest::default().render(w, h, true) }?;
+        return ClipboardBlock::dib(w, h, image.pixels()?);
+    }
+    let mut bitmap = {
         let surface = MemorySurface::dib(w, h)?;
         let editor = app();
         let _width = TemporaryCell::new(&editor.width, w);
         let _height = TemporaryCell::new(&editor.height, h);
         render_plan(surface.dc());
         surface.finish()
-    } else {
-        camera_image(w, h, null_mut(), true)?
     };
     // SAFETY: the private bitmap is no longer selected into a DC.
     ClipboardBlock::dib(w, h, unsafe { bitmap.pixels_mut()? })

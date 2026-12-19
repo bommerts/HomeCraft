@@ -3116,7 +3116,7 @@ impl ShadowSheet {
         };
         let _drawing = EditorGuard::enter();
         if !self.study.set_minutes(time)
-            || !unsafe { draw_camera(self.surface.image.dc(), rect, null_mut()) }
+            || !unsafe { CameraRequest::default().paint(self.surface.image.dc(), rect) }
             || cancel.get()
             || !self.current()
         {

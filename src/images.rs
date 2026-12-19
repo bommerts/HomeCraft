@@ -135,7 +135,7 @@ pub unsafe extern "C" fn image_layout(o: *mut Json, three: bool, out: *mut Image
 // Both paths keep the bitmap and its backing storage together. Plan images
 // can be drawn in strips, with the encoder borrowing one strip at a time.
 enum PictureSource {
-    Camera(OwnedBitmap),
+    Camera(CameraImage),
     Plan {
         _output: PlanOutput,
         surface: MemorySurface,
@@ -176,6 +176,27 @@ fn image_rows_flip_only_complete_rows_and_preserve_the_middle() {
     assert_eq!(pixels, [4, 1, 2, 5, 6, 3]);
 }
 
+/// # Safety
+/// Render the owned pose with the current editor's scene. The destination
+/// must be a private picture draft independent of the active drawing.
+pub(crate) unsafe fn encode_camera(
+    picture: PlanEdit<'_>,
+    request: CameraRequest,
+    width: i32,
+    height: i32,
+) -> bool {
+    let Some(mut image) = (unsafe { request.render(width, height, true) }) else {
+        return false;
+    };
+    let Some(pixels) = image.pixels() else {
+        return false;
+    };
+    top_down(pixels, width, height) && jpeg_pixels(picture, pixels, width, height)
+}
+
+/// # Safety
+/// Run on the editor thread with a writable private picture and an
+/// optional camera readable until its pose has been copied.
 #[no_mangle]
 pub unsafe extern "C" fn camera_picture(
     picture: *mut Json,
@@ -183,50 +204,50 @@ pub unsafe extern "C" fn camera_picture(
     width: i32,
     height: i32,
 ) -> bool {
-    let Some(mut bitmap) = camera_image(width, height, camera, true) else {
+    if !on_editor_thread() || picture.is_null() {
+        return false;
+    }
+    let Some(request) = CameraRequest::capture(unsafe { PlanRef::from_raw(camera) }) else {
         return false;
     };
-    // SAFETY: the camera DC is detached. JPEG encoding reads the supplied
-    // frame synchronously before the owning bitmap is released.
-    let Some(pixels) = (unsafe { bitmap.pixels_mut() }) else {
-        return false;
-    };
-    top_down(pixels, width, height)
-        && jpeg_pixels(PlanEdit::from_raw(picture), pixels, width, height)
+    unsafe { encode_camera(PlanEdit::from_raw(picture), request, width, height) }
 }
 
 impl Picture {
+    /// # Safety
+    /// The editor owns its live drawing, camera tabs and graphics state.
     unsafe fn camera(size: ImageLayout) -> Option<Self> {
-        let old = app().view.get();
-        let recent = recent_camera();
-        let mut automatic = None;
-        let mut pose = null_mut();
-        if old == PLAN_VIEW {
-            if app().tiled.get()
-                && app().tiled_view.get() > PLAN_VIEW
-                && !app().lens.get().is_null()
-            {
-                app().view.set(app().tiled_view.get());
+        let editor = app();
+        let tiled = editor.view.get() == PLAN_VIEW
+            && editor.tiled.get()
+            && editor.tiled_view.get() > PLAN_VIEW
+            && !editor.lens.get().is_null();
+        let request = if editor.view.get() != PLAN_VIEW || tiled {
+            CameraRequest::default()
+        } else {
+            let recent = recent_camera();
+            if recent.view().is_null() {
+                let mut camera = unsafe { captured_camera() };
+                let defaults = unsafe { PlanRef::from_raw(plan()) }
+                    .settings()
+                    .field(c"cameraDefaults");
+                let style = camera_style(defaults, camera.view());
+                camera.edit().merge(style);
+                CameraRequest::detached(camera)
             } else {
-                pose = recent.as_ptr();
-                if pose.is_null() {
-                    let camera = automatic.insert(unsafe { captured_camera() });
-                    pose = camera.as_mut_ptr();
-                    camera_look(plan(), pose);
-                }
+                CameraRequest::capture(recent.view())?
             }
-        }
-        let image = camera_image(size.width, size.height, pose, true);
-        app().view.set(old);
-        std::mem::drop(automatic);
-        let mut bitmap = image?;
-        // SAFETY: the offscreen context and drawing DC were released.
-        if !top_down(unsafe { bitmap.pixels_mut()? }, size.width, size.height) {
+        };
+        let mut image = {
+            let _tiled = tiled.then(|| TemporaryCell::new(&editor.view, editor.tiled_view.get()));
+            unsafe { request.render(size.width, size.height, true) }?
+        };
+        if !top_down(image.pixels()?, size.width, size.height) {
             return None;
         }
         Some(Self {
             size,
-            source: PictureSource::Camera(bitmap),
+            source: PictureSource::Camera(image),
         })
     }
 
@@ -273,10 +294,9 @@ impl Picture {
         }
         let width = self.size.width as usize;
         match &mut self.source {
-            PictureSource::Camera(bitmap) => {
-                // SAFETY: a camera bitmap has no DC attached.
-                unsafe { bitmap.pixels_mut()? }.get_mut(y as usize * width..end as usize * width)
-            }
+            PictureSource::Camera(bitmap) => bitmap
+                .pixels()?
+                .get_mut((y as usize).checked_mul(width)?..(end as usize).checked_mul(width)?),
             PictureSource::Plan {
                 surface,
                 cached,

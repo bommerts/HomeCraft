@@ -2518,8 +2518,11 @@ fn picture_pixels(dim: V) -> (i32, i32) {
 /// The layout must be live with no views in use, and `o` one of its items.
 unsafe fn static_picture(layout: *mut Json, o: *mut Json, camera: *mut Json) -> bool {
     let (w, h) = picture_pixels(span(PlanRef::from_raw(o)));
-    let image = OwnedTree::new(OBJECT);
-    if !camera_picture(image.raw(), camera, w, h) {
+    let mut image = json::Owned::empty_object();
+    let Some(request) = CameraRequest::capture(unsafe { PlanRef::from_raw(camera) }) else {
+        return false;
+    };
+    if !unsafe { encode_camera(image.edit(), request, w, h) } {
         return false;
     }
     let Some(name) = embed_picture(layout, o, image.view(), false) else {

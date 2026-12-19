@@ -8730,7 +8730,7 @@ unsafe fn draw_browser_preview(b: *mut Browser, dc: *mut c_void, mut r: tagRECT)
     let selected_row = current_row(b);
     let row = selected_row.raw();
     let mut painted: bool = false;
-    if !(*b).filling && r.right - r.left > 5 && r.bottom - r.top > 5 {
+    if !(*b).filling && r.positive_extent().is_some_and(|(w, h)| w > 5 && h > 5) {
         'cases1: {
             match (*b).preview_mode {
                 SHOW_MODEL => {
@@ -8739,26 +8739,21 @@ unsafe fn draw_browser_preview(b: *mut Browser, dc: *mut c_void, mut r: tagRECT)
                 }
                 SHOW_TEXTURE => {
                     if let Some(material) = (*b).map.clone() {
-                        if let Some(mut target) = SavedDc::save(dc) {
-                            painted = material.paint(&mut target, r);
-                        }
+                        painted = material.paint(&mut saved, r);
                     }
-                    break 'cases1;
                 }
                 SHOW_VIEW => {
-                    let cam: *mut Json = find_id(
-                        get(plan(), c"cameras".as_ptr().cast_mut()),
-                        text(row, c"ref".as_ptr().cast_mut()),
-                    );
-                    painted = !cam.is_null() && (draw_camera(dc, r, cam) as i32) != 0;
-                    break 'cases1;
+                    let camera = PlanRef::from_raw(plan())
+                        .field(c"cameras")
+                        .find_id(selected_row.view().text(c"ref"));
+                    painted = !camera.is_null() && paint_camera(dc, r, camera);
                 }
                 SHOW_PAGE => {
                     painted = draw_page_thumb(dc, r, row);
                 }
                 SHOW_ROUTE => {
                     if let Some(frame) = panel_route(b).and_then(|p| p.frame()) {
-                        painted = draw_camera(dc, r, frame.as_ptr().cast_mut());
+                        painted = paint_camera(dc, r, frame.view());
                     }
                 }
                 _ => {}

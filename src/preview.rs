@@ -1072,7 +1072,7 @@ unsafe fn paint_preview(view: SpecPreview, dc: *mut c_void, r: tagRECT) -> bool 
         // the installed model synchronously on this thread.
         let rendered = unsafe {
             exchange_render_preview(Some(options));
-            let drawn = draw_camera(dc, r, null_mut());
+            let drawn = CameraRequest::default().paint(dc, r);
             exchange_render_preview(None);
             drawn
         };

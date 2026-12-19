@@ -134,7 +134,7 @@ pub(crate) fn camera_on_level(camera: PlanRef<'_>, floor: PlanRef<'_>) -> bool {
 
 /// Compute camera overrides before editing a camera that may be one of
 /// the drawing's own children.
-fn camera_style(defaults: PlanRef<'_>, cam: PlanRef<'_>) -> json::Owned {
+pub(crate) fn camera_style(defaults: PlanRef<'_>, cam: PlanRef<'_>) -> json::Owned {
     let mut style = json::Owned::empty_object();
     let mut out = style.edit();
     let ortho = cam.is(c"kind", c"orthographic");

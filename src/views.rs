@@ -1261,8 +1261,8 @@ unsafe extern "C" fn tile_proc(
         let mut r: tagRECT = tagRECT::default();
         GetClientRect(h, &raw mut r);
         if !entry.current(&view)
-            || view.pose.as_ptr().is_null()
-            || !draw_camera(dc, r, view.pose.as_ptr())
+            || view.pose.view().is_null()
+            || !paint_camera(dc, r, view.pose.view())
         {
             FillRect(dc, &raw mut r, GetSysColorBrush(5));
         }

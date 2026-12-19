@@ -3525,13 +3525,13 @@ impl PathForm {
                     theme_fill(draw.hDC, &mut draw.rcItem, ui_colors().field);
                 }
                 if let (Some(route), Some(walk)) = (&self.route, self.selected()) {
-                    let mut camera = route.frame(
+                    let camera = route.frame(
                         unsafe { PlanRef::from_raw(plan()) },
                         walk.view(),
                         self.elapsed,
                     );
                     unsafe {
-                        draw_camera(draw.hDC, draw.rcItem, camera.as_mut_ptr());
+                        CameraRequest::detached(camera).paint(draw.hDC, draw.rcItem);
                     }
                 }
             }

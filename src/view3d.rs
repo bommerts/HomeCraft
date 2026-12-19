@@ -3069,9 +3069,9 @@ fn camera_channels_and_gray_values_match_windows_bitmaps() {
 }
 
 /// # Safety
-/// The optional camera must be a live tree. The caller provides writable
-/// storage for bits and takes ownership of the returned HBITMAP, if any.
-/// Its pixels are borrowed until the bitmap is deleted.
+/// The editor thread owns the current scene. The optional camera is
+/// readable until copied. The caller supplies a writable pointer slot
+/// and owns the returned HBITMAP and its borrowed pixels until deletion.
 #[no_mangle]
 pub unsafe extern "C" fn camera_bitmap(
     w: i32,
@@ -3083,142 +3083,220 @@ pub unsafe extern "C" fn camera_bitmap(
     if bits.is_null() {
         return null_mut();
     }
-    bits.write(null_mut());
-    let Some(bitmap) = camera_image(w, h, camera, output) else {
+    // SAFETY: clear the result for every failure, including a wrong thread.
+    unsafe { bits.write(null_mut()) };
+    if !on_editor_thread() {
+        return null_mut();
+    }
+    let Some(request) = CameraRequest::capture(unsafe { PlanRef::from_raw(camera) }) else {
         return null_mut();
     };
-    let (handle, pixels) = bitmap.into_raw();
-    bits.write(pixels);
+    let Some(image) = (unsafe { request.render(w, h, output) }) else {
+        return null_mut();
+    };
+    let (handle, pixels) = image.bitmap.into_raw();
+    unsafe { bits.write(pixels) };
     handle
 }
 
 struct CameraLens;
-
 impl Drop for CameraLens {
     fn drop(&mut self) {
-        // SAFETY: the preview owns a private copy of the lens. This runs
-        // before the saved editor fields and original lens are restored.
-        unsafe {
-            clear_camera();
+        // SAFETY: only the temporary, independently owned lens is installed.
+        // The outer editor snapshot restores the original after this drop.
+        unsafe { clear_camera() };
+    }
+}
+
+/// Only created after the render context and drawing surface have been
+/// detached. No other method exposes a selectable bitmap or its handle.
+pub(crate) struct CameraImage {
+    bitmap: OwnedBitmap,
+}
+
+impl CameraImage {
+    pub(crate) fn pixels(&mut self) -> Option<&mut [u32]> {
+        // SAFETY: the private handle has no rendering or GDI users, and
+        // the exclusive borrow keeps its owner alive through the last read.
+        unsafe { self.bitmap.pixels_mut() }
+    }
+}
+
+/// Resolve the tab and copy the pose before any native drawing call.
+/// None means the current editor view with its active render settings.
+#[derive(Default)]
+pub(crate) struct CameraRequest {
+    lens: Option<json::Owned>,
+    tab: Option<i32>,
+}
+
+impl CameraRequest {
+    pub(crate) fn capture(camera: PlanRef<'_>) -> Option<Self> {
+        if camera.is_null() {
+            return Some(Self::default());
         }
+        let slot = view_slot(camera.as_ptr().cast_mut());
+        Some(Self {
+            tab: (slot > 0 && camera.id().is_empty()).then_some(slot),
+            lens: Some(camera.duplicate()?),
+        })
+    }
+
+    pub(crate) fn detached(lens: json::Owned) -> Self {
+        Self {
+            lens: Some(lens),
+            tab: None,
+        }
+    }
+
+    fn dimensions(width: i32, height: i32, reduce: bool) -> Option<(i32, i32)> {
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        if !reduce {
+            return (width <= 8192
+                && height <= 8192
+                && i64::from(width) * i64::from(height) <= 16_777_216)
+                .then_some((width, height));
+        }
+        let ratio = (2048. / f64::from(width.max(height))).min(1.);
+        let scale = |v| (f64::from(v) * ratio).round().max(1.) as i32;
+        Some((scale(width), scale(height)))
+    }
+
+    /// # Safety
+    /// Render on the editor thread with the document and its scene
+    /// resources live. The temporary state is exclusive until restoration.
+    pub(crate) unsafe fn render(self, w: i32, h: i32, output: bool) -> Option<CameraImage> {
+        if !on_editor_thread() || !(1..=8192).contains(&w) || !(1..=8192).contains(&h) {
+            return None;
+        }
+        let saved = unsafe { EditorSnapshot::save() };
+        let target = gl::CameraTarget::new(&saved, w, h)?;
+        let editor = app();
+        // SAFETY: save guards the active editor and holds the original
+        // pose until after the private camera and GL target are gone.
+        let active = unsafe { PlanRef::from_raw(saved.original().lens.get()) };
+        let original = if active.is_null() {
+            None
+        } else {
+            Some(active.duplicate()?)
+        };
+        editor.gl.set(null_mut());
+        editor
+            .lens
+            .set(original.map_or(null_mut(), json::Owned::into_raw));
+        let _lens = CameraLens;
+        editor.width.set(w);
+        editor.height.set(h);
+        editor.printing.set(true);
+        editor.image_output.set(output);
+        editor.image_failed.set(false);
+        editor.rebuild.set(true);
+        if let Some(lens) = self.lens {
+            if !unsafe { use_lens(lens) } {
+                return None;
+            }
+            editor.mode.set(SHADED);
+            // SAFETY: the snapshot suspended both real settings roots.
+            unsafe { use_camera_tab(self.tab) };
+        }
+        // SAFETY: the target binds its own context and the editor is
+        // guarded for the entire frame, including the readback.
+        let bitmap = target.render(|frame| unsafe { draw_view(frame, None) })?;
+        Some(CameraImage { bitmap })
+    }
+
+    /// # Safety
+    /// The current editor owns the scene and the destination is a live
+    /// drawing DC on this thread, independent of the offscreen bitmap.
+    pub(crate) unsafe fn paint(self, dc: *mut c_void, r: tagRECT) -> bool {
+        if !on_editor_thread() {
+            return false;
+        }
+        let _busy = EditorGuard::enter();
+        let Some(mut target) = (unsafe { SavedDc::save(dc) }) else {
+            return false;
+        };
+        let Some((width, height)) = target.device_extent(r) else {
+            return false;
+        };
+        let reduce = self.lens.is_some() || app().printing.get();
+        let Some((w, h)) = Self::dimensions(width, height, reduce) else {
+            return false;
+        };
+        let Some(mut image) = (unsafe { self.render(w, h, false) }) else {
+            return false;
+        };
+        let Some(pixels) = image
+            .pixels()
+            .and_then(|pixels| Dib32::bottom_up(w, h, pixels))
+        else {
+            return false;
+        };
+        target.stretch(r, pixels) && target.restore()
     }
 }
 
 /// # Safety
-/// camera is null or remains readable for the duration of this render.
-pub(crate) unsafe fn camera_image(
-    w: i32,
-    h: i32,
-    camera: *mut Json,
-    output: bool,
-) -> Option<OwnedBitmap> {
-    if !on_editor_thread() || !(1..=8192).contains(&w) || !(1..=8192).contains(&h) {
-        return None;
-    }
-    // Copy the lens and remember its source tab before entering the
-    // graphics driver. A nested window message may replace a tab.
-    let slot = view_slot(camera);
-    let source = unsafe { PlanRef::from_raw(camera) };
-    let tab = (slot > 0 && source.id().is_empty()).then_some(slot);
-    let lens = if source.is_null() {
-        None
-    } else {
-        Some(source.duplicate()?)
+/// The editor owns the active scene, the optional camera is readable
+/// until copied, and the destination DC stays live until return.
+pub(crate) unsafe fn paint_camera(dest: *mut c_void, r: tagRECT, camera: PlanRef<'_>) -> bool {
+    let Some(request) = CameraRequest::capture(camera) else {
+        return false;
     };
-    let saved = EditorSnapshot::save();
-    let target = gl::CameraTarget::new(w, h)?;
-    app().gl.set(null_mut());
-    app().lens.set(copy(saved.original().lens.get()));
-    let _lens = CameraLens;
-    app().width.set(w);
-    app().height.set(h);
-    app().printing.set(true);
-    app().image_output.set(output);
-    app().image_failed.set(false);
-    app().rebuild.set(true);
-    if let Some(lens) = lens {
-        if !unsafe { use_lens(lens) } {
-            return None;
-        }
-        app().mode.set(SHADED);
-        // SAFETY: the editor snapshot owns the real tab settings. This
-        // camera uses only an independent copy of the requested tab.
-        unsafe {
-            use_camera_tab(tab);
-        }
-    }
-    target.render(|frame| draw_view(frame, None))
+    unsafe { request.paint(dest, r) }
 }
 
+/// # Safety
+/// Run on the editor thread with a live destination DC and an optional
+/// readable camera. The drawing and its resources remain live throughout.
 #[no_mangle]
 pub unsafe extern "C" fn draw_camera(dest: *mut c_void, r: tagRECT, camera: *mut Json) -> bool {
-    let mut corners: [tagPOINT; 2] = [
-        tagPOINT {
-            x: r.left,
-            y: r.top,
-        },
-        tagPOINT {
-            x: r.right,
-            y: r.bottom,
-        },
-    ];
-    if LPtoDP(dest, &raw mut corners as *mut tagPOINT, 2) == 0 {
+    if !on_editor_thread() {
         return false;
     }
-    let width: i32 = corners[1].x - corners[0].x;
-    let height: i32 = corners[1].y - corners[0].y;
-    if width < 1 || height < 1 {
-        return false;
-    }
-    let ratio: f64 = if !camera.is_null() || (app().printing.get() as i32) != 0 {
-        fmin(1.0f64, 2048.0f64 / fmax(width as f64, height as f64))
-    } else {
-        1.0f64
-    };
-    if camera.is_null()
-        && !app().printing.get()
-        && (width > 8192 || height > 8192 || (width as usize) * (height as usize) > 16777216usize)
-    {
-        return false;
-    }
-    let w: i32 = fmax(1.0f64, round((width as f64) * ratio)) as i32;
-    let h: i32 = fmax(1.0f64, round((height as f64) * ratio)) as i32;
-    let Some(mut bitmap) = camera_image(w, h, camera, false) else {
-        return false;
-    };
-    // SAFETY: the camera context and memory DC have both been released.
-    let Some(pixels) = (unsafe { bitmap.pixels_mut() }) else {
-        return false;
-    };
-    let mut bi: tagBITMAPINFO = tagBITMAPINFO {
-        bmiHeader: tagBITMAPINFOHEADER {
-            biSize: (size_of::<tagBITMAPINFOHEADER>() as u32),
-            biWidth: w,
-            biHeight: h,
-            biPlanes: 1u16,
-            biBitCount: 32u16,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mode: i32 = SetStretchBltMode(dest, 4);
-    let result: i32 = StretchDIBits(
-        dest,
-        r.left,
-        r.top,
-        r.right - r.left,
-        r.bottom - r.top,
-        0,
-        0,
-        w,
-        h,
-        pixels.as_mut_ptr().cast(),
-        &raw mut bi,
-        0u32,
-        13369376u32,
+    unsafe { paint_camera(dest, r, PlanRef::from_raw(camera)) }
+}
+
+#[test]
+fn camera_output_checks_both_axes_and_reduces_prints_proportionally() {
+    let size = CameraRequest::dimensions;
+    assert_eq!(size(8192, 2048, false), Some((8192, 2048)));
+    assert_eq!(size(8192, 2049, false), None);
+    assert_eq!(size(8193, 1, false), None);
+    assert_eq!(size(i32::MAX, i32::MAX, false), None);
+    assert_eq!(size(i32::MAX, 1, true), Some((2048, 1)));
+    assert_eq!(size(3, 4096, true), Some((2, 2048)));
+    assert_eq!(size(3000, 1500, true), Some((2048, 1024)));
+    assert_eq!(size(10, -1, true), None);
+    assert_eq!(size(0, 1, false), None);
+}
+
+#[test]
+fn camera_requests_copy_the_pose_and_reject_off_thread_rendering() {
+    let source = json::Owned::from_bytes(br#"{"id":"original","target":{"x":94}}"#).unwrap();
+    let request = CameraRequest::capture(source.view()).unwrap();
+    std::mem::drop(source);
+    assert_eq!(
+        request
+            .lens
+            .as_ref()
+            .unwrap()
+            .view()
+            .field(c"target")
+            .num(c"x"),
+        94.
     );
-    SetStretchBltMode(dest, mode);
-    result > 0
+    std::thread::spawn(|| {
+        let mut bits = std::ptr::dangling_mut::<u8>();
+        // SAFETY: this thread supplies valid output storage and no camera.
+        assert!(unsafe { camera_bitmap(1, 1, null_mut(), &mut bits, false) }.is_null());
+        assert!(bits.is_null());
+        assert!(!unsafe { draw_camera(null_mut(), tagRECT::default(), null_mut()) });
+    })
+    .join()
+    .unwrap();
 }
 
 #[cfg(test)]
