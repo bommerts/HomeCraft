@@ -17529,6 +17529,26 @@ static void contour_probe(void *context, const V *q, int n, double z, bool prima
             CHECK(fabs(q[i].y) >= 59.9999);
     }
 }
+typedef struct {
+    TerrainField *field;
+    Json *settings;
+    IsoCheck outer;
+} NestedContours;
+
+static void retrace_contours(void *context, const V *path, int n, double z, bool primary) {
+    NestedContours *test = context;
+    if (!test->outer.paths) {
+        CHECK(n >= 2);
+        V a = path[0], b = path[n - 1];
+        IsoCheck inner = {.cone = true};
+        CHECK(terrain_contours(test->field, test->settings, FEET, contour_probe, &inner) == 1);
+        CHECK(inner.loops == 1 && inner.error < .25);
+        CLOSE_TO(dist(path[0], a), 0);
+        CLOSE_TO(dist(path[n - 1], b), 0);
+    }
+    contour_probe(&test->outer, path, n, z, primary);
+}
+
 static void test_terrain_contours(void) {
     double *z = resize(NULL, 101 * 101 * sizeof(double));
     TerrainField f = {
@@ -17557,6 +17577,13 @@ static void test_terrain_contours(void) {
         CHECK(terrain_contours(&f, t, FEET, contour_probe, &same) == n);
         CHECK(same.points == c.points && same.distance == c.distance);
     }
+    // A nested redraw can replace the field cache while four outer
+    // paths still use it. Both visits must see their own elevations.
+    NestedContours nested = {.field = &f, .settings = copy(t), .outer = {.cone = true}};
+    setnum(nested.settings, "contourOffset", 55);
+    CHECK(terrain_contours(&f, t, FEET, retrace_contours, &nested) == 4);
+    CHECK(nested.outer.paths == 4 && !nested.outer.loops && nested.outer.error < .25);
+    drop(nested.settings);
     setnum(t, "contourOffset", 120);
     int last = 0;
     for (int pass = 0; pass <= 6; pass++) {

@@ -6863,139 +6863,112 @@ unsafe fn linework(d: *mut Draw) {
     drop(nums);
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Contours {
-    pub draw: *mut Draw,
-    pub terrain: *mut Json,
-    pub labels: [V; 128],
-    pub count: i32,
+struct ContourLabels {
+    format: ContourFormat,
+    primary: bool,
+    secondary: bool,
+    negative: bool,
+    positions: Vec<V>,
 }
-impl Default for Contours {
-    fn default() -> Self {
+
+impl ContourLabels {
+    fn new(terrain: PlanRef<'_>, units: i32) -> Self {
         Self {
-            draw: null_mut(),
-            terrain: null_mut(),
-            labels: [Default::default(); 128],
-            count: 0,
+            format: ContourFormat::read(terrain, units),
+            primary: terrain.option(c"labelContours", true),
+            secondary: terrain.flag(c"labelSecondary"),
+            negative: terrain.flag(c"highlightNegative"),
+            positions: Vec::new(),
+        }
+    }
+
+    fn place(
+        &mut self,
+        line: &[V],
+        z: f64,
+        primary: bool,
+        ink: u32,
+        mut caption: impl FnMut(V, &std::ffi::CStr, i32, u32, f64),
+    ) {
+        const LIMIT: usize = 128;
+        let show = if primary {
+            self.primary
+        } else {
+            self.secondary
+        };
+        if !show || self.positions.len() >= LIMIT {
+            return;
+        }
+        let length = polyline_length(line);
+        let zoom = tool_zoom();
+        let pxs = 1. / fmax(0.02, zoom);
+        let size = fmax(7., (if primary { 9. } else { 7.5 }) * pxs);
+        if length < size * 6. {
+            return;
+        }
+        let count = clamp(floor(length / fmax(480., 260. * pxs)), 1., 2048.) as i32;
+        let label = self.format.label(z);
+        let color = if z < -1e-6 && self.negative {
+            0x2f2fd3
+        } else {
+            ink
+        };
+        let gap = if primary { 70. } else { 52. };
+        let mut walk = PolylineWalk::new();
+        for k in 0..count {
+            if self.positions.len() >= LIMIT {
+                break;
+            }
+            let wanted = length * (f64::from(k) + 0.5) / f64::from(count);
+            let Some((mid, mut u)) = walk.station(line, wanted) else {
+                break;
+            };
+            let p = screen(mid);
+            if p.x < 24.
+                || p.y < 12.
+                || p.x > f64::from(app().width.get()) - 24.
+                || p.y > f64::from(app().height.get()) - 12.
+                || self.positions.iter().any(|&other| dist(other, p) < gap)
+            {
+                continue;
+            }
+            self.positions.push(p);
+            if u.x < 0. {
+                u = mul(u, -1.);
+            }
+            caption(
+                mid,
+                &label,
+                clamp(round(size * zoom), 8., 96.) as i32,
+                color,
+                atan2(u.y, u.x),
+            );
         }
     }
 }
 
-unsafe extern "C" fn contour_line(ctx: *mut c_void, pts: *mut V, n: i32, z: f64, primary: bool) {
-    let c: *mut Contours = ctx as *mut Contours;
-    let d: *mut Draw = (*c).draw;
-    let t: *mut Json = (*c).terrain;
-    let mut ink: u32 = (if (primary as i32) != 0 {
-        ((((125u8 as i32) | (((114u8 as u16) as i32) << 8)) as u32) | ((78u8 as u32) << 16))
+/// # Safety
+/// Draw is the live target for this plan pass. Its text and path helpers
+/// consume their inputs before returning.
+unsafe fn contour_line(
+    d: *mut Draw,
+    labels: &mut ContourLabels,
+    line: &[V],
+    z: f64,
+    primary: bool,
+) {
+    let (ink, width) = if primary {
+        (0x4e727d, 2)
     } else {
-        ((((179u8 as i32) | (((171u8 as u16) as i32) << 8)) as u32) | ((149u8 as u32) << 16))
-    });
-    // SAFETY: the contour tracer supplies n points that stay put for this call.
-    let line = raw_slice(pts, n);
+        (0x95abb3, 1)
+    };
     for run in stroke_runs(line) {
-        // The stroke only reads its points.
-        path(
-            d,
-            &run,
-            false,
-            ink,
-            4294967295u32,
-            if (primary as i32) != 0 { 2 } else { 1 },
-        );
+        unsafe { path(d, run, false, ink, u32::MAX, width) }
     }
-    let show: bool = (if (primary as i32) != 0 {
-        (option(t, c"labelContours".as_ptr().cast_mut(), true) as i32)
-    } else {
-        (flag(t, c"labelSecondary".as_ptr().cast_mut()) as i32)
-    }) != 0;
-    if (!show || (*c).count >= ((size_of::<[V; 128]>() / size_of::<V>()) as i32)) {
-        return;
-    }
-    let length0: f64 = polyline_length(line);
-    let pxs: f64 = 1.0f64 / fmax(0.02f64, tool_zoom());
-    let size: f64 = fmax(
-        7.0f64,
-        (if (primary as i32) != 0 {
-            9.0f64
-        } else {
-            7.5f64
-        }) * pxs,
-    );
-    if length0 < size * 6.0f64 {
-        return;
-    }
-    let labels: i32 = clamp(
-        floor(length0 / fmax(480.0f64, 260.0f64 * pxs)),
-        1.0f64,
-        2048.0f64,
-    ) as i32;
-    let mut label: [i8; 64] = [0; 64];
-    contour_label(&raw mut label as *mut i8, t, units(plan()), z);
-    if (z < (-1e-06f64) && (flag(t, c"highlightNegative".as_ptr().cast_mut()) as i32) != 0) {
-        ink = ((((211u8 as i32) | (((47u8 as u16) as i32) << 8)) as u32) | ((47u8 as u32) << 16));
-    }
-    let mut walk = PolylineWalk::new();
-    {
-        let mut k: i32 = 0;
-        'cycle3: while (k < labels
-            && (*c).count < ((size_of::<[V; 128]>() / size_of::<V>()) as i32))
-        {
-            {
-                let wanted: f64 = (length0 * ((k as f64) + 0.5f64)) / (labels as f64);
-                let Some((mid, mut u)) = walk.station(line, wanted) else {
-                    break 'cycle3;
-                };
-                let p: V = screen(mid);
-                if (p.x < 24.0f64
-                    || p.y < 12.0f64
-                    || p.x > ((app().width.get() - 24) as f64)
-                    || p.y > ((app().height.get() - 12) as f64))
-                {
-                    {
-                        k += 1;
-                        continue 'cycle3;
-                    }
-                }
-                let mut clear: bool = true;
-                {
-                    let mut i: i32 = 0;
-                    'cycle5: while i < (*c).count {
-                        if (dist((*c).labels[i as usize], p)
-                            < ((if (primary as i32) != 0 { 70 } else { 52 }) as f64))
-                        {
-                            clear = false;
-                            break 'cycle5;
-                        }
-                        i += 1;
-                    }
-                }
-                if !clear {
-                    {
-                        k += 1;
-                        continue 'cycle3;
-                    }
-                }
-                (*c).labels[{
-                    let old = (*c).count;
-                    (*c).count += 1;
-                    old
-                } as usize] = p;
-                if u.x < 0.0f64 {
-                    u = mul(u, -1i32 as f64);
-                }
-                rotated_caption(
-                    d,
-                    mid,
-                    &raw mut label as *mut i8,
-                    clamp(round(size * tool_zoom()), 8.0f64, 96.0f64) as i32,
-                    ink,
-                    atan2(u.y, u.x),
-                );
-            }
-            k += 1;
-        }
-    }
+    labels.place(line, z, primary, ink, |mid, label, size, color, angle| {
+        // SAFETY: the caption borrows the terminated label synchronously.
+        unsafe { rotated_caption(d, mid, label.as_ptr().cast_mut(), size, color, angle) }
+    });
 }
 
 unsafe fn hatch_polygon(d: *mut Draw, vertices: &[V], pattern: i32, c: u32) {
@@ -7326,21 +7299,14 @@ unsafe fn terrain_plan(d: *mut Draw, t: *mut Json) {
     {
         owner_layer(d, null_mut::<Json>(), c"contours".as_ptr().cast_mut());
         (*d).selected = false;
-        let mut contours: Contours = Contours {
-            draw: d,
-            terrain: t,
-            ..Default::default()
-        };
-        let field: *mut TerrainField = terrain_field(plan());
-        let dash: i32 = (*d).dash;
+        let units = plan_units(PlanRef::from_raw(plan()));
+        let mut labels = ContourLabels::new(PlanRef::from_raw(t), units);
+        let field = terrain_field(plan());
+        let dash = (*d).dash;
         (*d).dash = 0;
-        terrain_contours(
-            field,
-            t,
-            units(plan()),
-            Some(contour_line),
-            &raw mut contours as *mut c_void,
-        );
+        visit_contours(field, t, units, |points, z, primary| {
+            contour_line(d, &mut labels, points, z, primary);
+        });
         (*d).dash = dash;
         terrain_free(field);
     }

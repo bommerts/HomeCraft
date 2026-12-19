@@ -715,8 +715,8 @@ impl TerrainGrid {
 /// # Safety
 /// `f` must point to a live field from `terrain_compute`. The field must not
 /// be released while the heights are in use.
-pub(crate) unsafe fn terrain_heights<'a>(f: *const TerrainField) -> &'a [f64] {
-    std::slice::from_raw_parts((*f).z, TerrainGrid::of(f).nodes())
+pub(crate) unsafe fn terrain_heights(f: &TerrainField) -> &[f64] {
+    std::slice::from_raw_parts(f.z, TerrainGrid::of(f).nodes())
 }
 
 fn smooth(x: f64) -> f64 {
@@ -729,7 +729,7 @@ pub unsafe extern "C" fn terrain_value(f: *mut TerrainField, at0: V) -> f64 {
     if f.is_null() {
         return 0.0;
     }
-    TerrainGrid::of(f).value(terrain_heights(f), at0)
+    TerrainGrid::of(f).value(terrain_heights(&*f), at0)
 }
 
 #[no_mangle]
@@ -2073,9 +2073,9 @@ pub unsafe extern "C" fn terrain_mesh(
         });
     }
     if let Some(visit) = contour {
-        visit_contours(f, t, units(p), |path, n, z, primary| {
-            for i in 1..n as usize {
-                visit(context, *path.add(i - 1), *path.add(i), z, primary);
+        visit_contours(f, t, units(p), |path, z, primary| {
+            for ends in path.windows(2) {
+                visit(context, ends[0], ends[1], z, primary);
             }
         });
     }

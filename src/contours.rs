@@ -2,9 +2,10 @@
 //!
 //! Each level is traced through the elevation grid, clipped to the terrain
 //! outline and smoothed. The field keeps the result until the settings change.
-use crate::terrain::{ascending, outline_points, terrain_heights, TerrainGrid};
+use crate::terrain::{ascending, terrain_heights, TerrainGrid};
 use crate::*;
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
+use std::rc::Rc;
 
 const POINT_LIMIT: usize = 524288;
 const PATH_LIMIT: usize = 65536;
@@ -25,26 +26,51 @@ struct IsoLine {
 struct ContourMap {
     points: Vec<V>,
     paths: Vec<IsoLine>,
+    settings: ContourSettings,
+}
+
+#[derive(Copy, Clone, PartialEq)]
+struct ContourSettings {
     primary: i32,
     passes: i32,
     base: f64,
     offset: f64,
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn free_contours(map: *mut c_void) {
-    if !map.is_null() {
-        // SAFETY: `visit_contours` took the map from a box, and the field that
-        // owns it is being released.
-        std::mem::drop(Box::from_raw(map.cast::<ContourMap>()));
+impl ContourSettings {
+    fn read(terrain: PlanRef<'_>, units: i32) -> Self {
+        let every = terrain.number(c"primaryEvery", if units >= MM { 4. } else { 5. });
+        let smoothing = terrain.number(c"contourSmoothing", 1.);
+        Self {
+            primary: clamp(round(every), 1., 1000.) as i32,
+            passes: clamp(round(smoothing), 0., 6.) as i32,
+            base: interval(terrain, units),
+            offset: clamp(terrain.num(c"contourOffset"), -10000000., 10000000.),
+        }
     }
 }
 
+/// # Safety
+/// Release one detached native cache handle on the field's thread.
+/// Active visitors each own a separate reference to the paths.
+#[no_mangle]
+pub unsafe extern "C" fn free_contours(map: *mut c_void) {
+    if !map.is_null() {
+        // SAFETY: contour_paths installs one boxed reference in the field.
+        unsafe { std::mem::drop(Box::from_raw(map.cast::<Rc<ContourMap>>())) }
+    }
+}
+
+fn interval(terrain: PlanRef<'_>, u: i32) -> f64 {
+    let usual = if u >= MM { 250. / 25.4 } else { 12. };
+    clamp(terrain.number(c"contourInterval", usual), 0.1, 1000000.)
+}
+
+/// # Safety
+/// Terrain is null or readable for this lookup.
 #[no_mangle]
 pub unsafe extern "C" fn contour_interval(terrain: *mut Json, u: i32) -> f64 {
-    let usual = if u >= MM { 250.0 / 25.4 } else { 12.0 };
-    let interval = number(terrain, c"contourInterval".as_ptr().cast_mut(), usual);
-    clamp(interval, 0.1, 1000000.0)
+    interval(unsafe { PlanRef::from_raw(terrain) }, u)
 }
 
 /// How many decimals it takes to write multiples of `step`, up to four.
@@ -76,43 +102,55 @@ fn metric_or_feet(z: f64, interval: f64, metric: bool) -> String {
     format!("{digits}{name}")
 }
 
-/// # Safety
-/// `out` must be writable for 64 bytes.
-unsafe fn write_label(out: *mut i8, label: &str) {
-    let n = label.len().min(LABEL_BYTES - 1);
-    out.copy_from_nonoverlapping(label.as_ptr().cast(), n);
-    out.add(n).write(0);
+#[derive(Copy, Clone)]
+pub(crate) enum ContourFormat {
+    Millimeters,
+    Meters(f64),
+    Feet(f64),
+    Inches,
+}
+impl ContourFormat {
+    pub(crate) fn read(terrain: PlanRef<'_>, units: i32) -> Self {
+        match terrain.text(c"labelUnits").to_bytes() {
+            b"mm" => Self::Millimeters,
+            b"m" => Self::Meters(interval(terrain, units)),
+            b"ft" => Self::Feet(interval(terrain, units)),
+            b"" | b"auto" if units == MM => Self::Millimeters,
+            b"" | b"auto" if units >= MM => Self::Meters(interval(terrain, units)),
+            _ => Self::Inches,
+        }
+    }
+    pub(crate) fn label(self, z: f64) -> CString {
+        if !z.is_finite() || fabs(z) > 100000000. {
+            return c"?".to_owned();
+        }
+        let text = match self {
+            Self::Millimeters => format!("{:.0} mm", floor(z * 25.4 + 0.5)),
+            Self::Meters(step) => metric_or_feet(z, step, true),
+            Self::Feet(step) => metric_or_feet(z, step, false),
+            Self::Inches => {
+                let length = measurement_text(floor(z + 0.5), FEET, 1, -1);
+                length
+                    .strip_suffix(" 0\"")
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&length)
+                    .to_owned()
+            }
+        };
+        CString::new(text).expect("numeric contour label")
+    }
 }
 
+/// # Safety
+/// Terrain is null or readable. A non-null output holds 64 writable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn contour_label(out: *mut i8, terrain: *mut Json, u: i32, z: f64) {
-    if !z.is_finite() || fabs(z) > 100000000.0 {
-        write_label(out, "?");
+    if out.is_null() {
         return;
     }
-    let chosen = CStr::from_ptr(text(terrain, c"labelUnits".as_ptr().cast_mut())).to_bytes();
-    let name: &[u8] = match chosen {
-        b"" | b"auto" if u == MM => b"mm",
-        b"" | b"auto" if u >= MM => b"m",
-        b"" | b"auto" => b"in",
-        name => name,
-    };
-    match name {
-        b"mm" => write_label(out, &format!("{:.0} mm", floor(z * 25.4 + 0.5))),
-        b"ft" | b"m" => {
-            let interval = contour_interval(terrain, u);
-            write_label(out, &metric_or_feet(z, interval, name == b"m"));
-        }
-        _ => {
-            format_length(out, floor(z + 0.5), FEET, 1);
-            // Whole feet read better without the inches.
-            let label = CStr::from_ptr(out).to_bytes();
-            if let Some(feet) = label.strip_suffix(b" 0\"").filter(|s| !s.is_empty()) {
-                let n = feet.len();
-                out.add(n).write(0);
-            }
-        }
-    }
+    let text = ContourFormat::read(unsafe { PlanRef::from_raw(terrain) }, u).label(z);
+    // SAFETY: only write the declared buffer, after reading all settings.
+    unsafe { out.cast::<[i8; LABEL_BYTES]>().write(fixed_text(&text)) };
 }
 
 #[derive(Copy, Clone)]
@@ -152,25 +190,23 @@ fn cell_at(pos: f64, start: f64, step: f64, count: usize) -> usize {
 
 /// Read the outlines as separate edges. There are none when the outlines are
 /// empty or too detailed to clip.
-///
-/// # Safety
-/// `rings` must be null or a live JSON node.
-unsafe fn ring_edges(rings: *mut Json) -> Vec<CutEdge> {
+fn ring_edges(rings: PlanRef<'_>) -> Vec<CutEdge> {
     let mut total = 0;
-    for k in 0..count(rings) {
-        let n = count(at(rings, k));
-        if n > BOUNDARY_LIMIT - total {
+    for ring in rings.children() {
+        if ring.count() > BOUNDARY_LIMIT - total {
             return Vec::new();
         }
-        total += n;
+        total += ring.count();
     }
     let mut edges = Vec::with_capacity(total as usize);
-    for k in 0..count(rings) {
-        let ring = outline_points(at(rings, k));
-        edges.extend(ring.iter().enumerate().map(|(i, &a)| CutEdge {
-            a,
-            b: ring[(i + 1) % ring.len()],
-        }));
+    for ring in rings.children() {
+        let n = ring.count();
+        for i in 0..n {
+            edges.push(CutEdge {
+                a: ring.at(i).xy(),
+                b: ring.at((i + 1) % n).xy(),
+            });
+        }
     }
     edges
 }
@@ -551,86 +587,115 @@ fn trace_contours(
     tracer.reset();
 }
 
-/// Trace the contours of a field, unless it already has them, and visit each
-/// path. Returns the number of paths.
-///
+impl ContourMap {
+    fn trace(
+        settings: ContourSettings,
+        grid: TerrainGrid,
+        heights: &[f64],
+        bounds: (f64, f64),
+        rings: PlanRef<'_>,
+    ) -> Self {
+        let clip = ring_edges(rings);
+        let (mut points, mut paths) = (Vec::new(), Vec::new());
+        if !clip.is_empty() {
+            let mut tracer = Tracer::new(grid, heights, clip, settings.passes);
+            trace_contours(
+                &mut tracer,
+                bounds,
+                settings.offset,
+                settings.base,
+                settings.primary,
+            );
+            (points, paths) = (tracer.points, tracer.paths);
+        }
+        points.shrink_to_fit();
+        paths.shrink_to_fit();
+        Self {
+            points,
+            paths,
+            settings,
+        }
+    }
+
+    fn visit(&self, mut visit: impl FnMut(&[V], f64, bool)) -> i32 {
+        let mut count = 0;
+        for path in &self.paths {
+            let Some(points) = self
+                .points
+                .get(path.first..)
+                .and_then(|tail| tail.get(..path.n))
+            else {
+                continue;
+            };
+            visit(points, path.z, path.major);
+            count += 1;
+        }
+        count
+    }
+}
+
 /// # Safety
-/// `f` must be null or a live field from `terrain_compute`, and `terrain` null
-/// or a live JSON node. The visitor must neither release the field nor change
-/// the points it is given.
+/// On the field's thread, supply a readable elevation grid with an
+/// exclusively managed cache slot. This function makes no callbacks.
+unsafe fn contour_paths(f: *mut TerrainField, settings: ContourSettings) -> Option<Rc<ContourMap>> {
+    let field = unsafe { f.as_ref() }?;
+    if !(1..=250).contains(&field.nx)
+        || !(1..=250).contains(&field.ny)
+        || field.z.is_null()
+        || field.high - field.low < 1e-9
+    {
+        return None;
+    }
+    // SAFETY: the opaque cache pointer is null or one boxed reference
+    // installed here. Copy the reference before any visitor can run.
+    let old = field.contours;
+    if let Some(current) = unsafe { old.cast::<Rc<ContourMap>>().as_ref() } {
+        if current.settings == settings {
+            return Some(Rc::clone(current));
+        }
+    }
+    let (grid, heights, rings) = unsafe {
+        (
+            TerrainGrid::of(f),
+            terrain_heights(field),
+            PlanRef::from_raw(field.rings),
+        )
+    };
+    let map = Rc::new(ContourMap::trace(
+        settings,
+        grid,
+        heights,
+        (field.low, field.high),
+        rings,
+    ));
+    // SAFETY: all borrows of the header have ended. The slot owns a
+    // different reference from the one returned to this visitor.
+    unsafe {
+        (*f).contours = Box::into_raw(Box::new(Rc::clone(&map))).cast();
+        free_contours(old);
+    }
+    Some(map)
+}
+
+/// # Safety
+/// The field and settings are readable on entry, with the cache contract
+/// of contour_paths. Callbacks may replace the field or retrace contours.
 pub(crate) unsafe fn visit_contours(
     f: *mut TerrainField,
     terrain: *mut Json,
     u: i32,
-    mut visit: impl FnMut(*mut V, i32, f64, bool),
+    visit: impl FnMut(&[V], f64, bool),
 ) -> i32 {
-    if f.is_null()
-        || (*f).nx < 1
-        || (*f).ny < 1
-        || (*f).nx > 250
-        || (*f).ny > 250
-        || (*f).high - (*f).low < 1e-09
-    {
+    let settings = ContourSettings::read(unsafe { PlanRef::from_raw(terrain) }, u);
+    let Some(map) = (unsafe { contour_paths(f, settings) }) else {
         return 0;
-    }
-    let base = contour_interval(terrain, u);
-    let offset = clamp(
-        num(terrain, c"contourOffset".as_ptr().cast_mut()),
-        -10000000.0,
-        10000000.0,
-    );
-    let every = number(
-        terrain,
-        c"primaryEvery".as_ptr().cast_mut(),
-        if u >= MM { 4.0 } else { 5.0 },
-    );
-    let primary = clamp(round(every), 1.0, 1000.0) as i32;
-    let smoothing = number(terrain, c"contourSmoothing".as_ptr().cast_mut(), 1.0);
-    let passes = clamp(round(smoothing), 0.0, 6.0) as i32;
-    let current = (*f)
-        .contours
-        .cast::<ContourMap>()
-        .as_ref()
-        .is_some_and(|map| {
-            map.base == base
-                && map.offset == offset
-                && map.passes == passes
-                && map.primary == primary
-        });
-    if !current {
-        let clip = ring_edges((*f).rings);
-        let (mut points, mut paths) = (Vec::new(), Vec::new());
-        if !clip.is_empty() {
-            let mut tracer = Tracer::new(TerrainGrid::of(f), terrain_heights(f), clip, passes);
-            trace_contours(&mut tracer, ((*f).low, (*f).high), offset, base, primary);
-            (points, paths) = (tracer.points, tracer.paths);
-        }
-        let map = ContourMap {
-            points,
-            paths,
-            primary,
-            passes,
-            base,
-            offset,
-        };
-        // The field keeps these for as long as it lives, so drop the slack.
-        let mut map = Box::new(map);
-        map.points.shrink_to_fit();
-        map.paths.shrink_to_fit();
-        free_contours((*f).contours);
-        (*f).contours = Box::into_raw(map).cast();
-    }
-    // Do not hold a borrow while the visitor runs. It may read the field.
-    let map = (*f).contours.cast::<ContourMap>();
-    let points = (*map).points.as_mut_ptr();
-    let n = (*map).paths.len();
-    for i in 0..n {
-        let line = (&(*map).paths)[i];
-        visit(points.add(line.first), line.n as i32, line.z, line.major);
-    }
-    n as i32
+    };
+    map.visit(visit)
 }
 
+/// # Safety
+/// Supply a live grid and settings or null. The visitor may read each
+/// path for that call only. Its context must live through every call.
 #[no_mangle]
 pub unsafe extern "C" fn terrain_contours(
     f: *mut TerrainField,
@@ -642,9 +707,12 @@ pub unsafe extern "C" fn terrain_contours(
     let Some(visit) = visit else {
         return 0;
     };
-    visit_contours(f, terrain, u, |path, n, z, major| {
-        visit(context, path, n, z, major)
-    })
+    // SAFETY: the map owns each read-only slice through the entire visit.
+    unsafe {
+        visit_contours(f, terrain, u, |path, z, major| {
+            visit(context, path.as_ptr(), path.len() as i32, z, major)
+        })
+    }
 }
 
 #[cfg(test)]

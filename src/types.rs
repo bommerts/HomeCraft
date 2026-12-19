@@ -3350,7 +3350,7 @@ pub struct TerrainField {
 }
 pub type GroundTriangle = unsafe extern "C" fn(*mut c_void, V, V, V);
 pub type Contour = unsafe extern "C" fn(*mut c_void, V, V, f64, bool);
-pub type ContourPath = unsafe extern "C" fn(*mut c_void, *mut V, i32, f64, bool);
+pub type ContourPath = unsafe extern "C" fn(*mut c_void, *const V, i32, f64, bool);
 pub const IMPORT_PATH: i32 = 0;
 pub const IMPORT_CIRCLE: i32 = 1;
 pub const IMPORT_ARC: i32 = 2;
